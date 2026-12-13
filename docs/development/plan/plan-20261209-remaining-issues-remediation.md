@@ -394,7 +394,34 @@
   - `crates/libra-ai/src/capture/live_checkpoint.rs`：将 `#[cfg(test)] async fn deliver()`（`L7024`）预算由 `5_000ms` 放宽至 `60_000ms`。
 - **验收标准**：
   - [x] AC1: 本地通过 SQLite + Redb+queue `agent_mcp_suite::http_test`、`live_checkpoint::tests::reasoning_`、`compat_agent_architecture_guard`（`65/65`）、`compat_matrix_alignment`（`32/32`）、`cargo +nightly fmt --all -- --check`、Redb+queue/workspace stable+nightly Clippy（`-D warnings`）、`cargo doc`、`cargo build --bin libra`，以及 Codex R36 只读终审（`P0: 0 · P1: 0 · P2: 0`，`VERDICT: PASS`）。
-  - [ ] AC2: 签名提交推送 `main` 后，远端 `Check, Build and Test`（全部 15 个 Job）、`CodeQL Advanced` 与 `CodeQL - Code Quality` 100% 全绿，发布 GitHub Release `v0.30.806`（校验 `PM-24` 全部 5 条字面声明）且 `Build and Release to R2` 全绿，并严格关闭 414 个已完全解决 Issue（保持 `#983` OPEN）。
+  - [x] AC2: 签名提交推送 `main@12a19b74b` 后，`CodeQL Advanced`（`49053862229`）、`CodeQL - Code Quality`（`49053861746`）、`compat-rustfmt`、`compat-clippy`、`compat-redundancy`、全部 6 个 `compat-offline-core` 分片以及 `compat-redb-queue-1/6`..`3/6` 全部通过（本地全量 SQLite `22,276/22,276` 与 Redb+queue `21,601/21,601` 亦一次全绿）；`compat-redb-queue-4/6`（`151190052927`，`3,541/3,542 passed`）暴露的单条 diff 斑马测试墙钟超时失败移交 `R261209-19` 收口。
 - **验证回执（`/tmp/r261209_18_precheck.log`、`/tmp/r261209_18_precheck3.log`）**：
   - `libra-ai` SQLite `capture::live_checkpoint::tests::reasoning_` `6/6`（`precheck.log`）；末次 `http_test.rs` 终改后（`precheck3.log`）：`cargo +nightly fmt --all -- --check` PASS、SQLite `agent_mcp_suite::http_test::` `72/72`、`compat_agent_architecture_guard` `65/65`、`compat_matrix_alignment` `32/32`、Redb+queue `oversized_body_is_413` `1/1` 与 `server_survives_413` `1/1`、Redb+queue 与 workspace stable/nightly `clippy -D warnings`、`cargo doc --no-deps --all-features` 与 `cargo build --bin libra` 均退出 0；
-  - Codex 审计闭环：`codex_audit_r34.txt`（`P0:0 · P1:1 · P2:0`）-> `codex_audit_r35.txt`（`P0:0 · P1:0 · P2:1`）-> `codex_audit_r36.txt`（`P0: 0 · P1: 0 · P2: 0 · VERDICT: PASS`）。
+  - Codex 审计闭环：`codex_audit_r34.txt`（`P0:0 · P1:1 · P2:0`）-> `codex_audit_r35.txt`（`P0:0 · P1:0 · P2:1`）-> `codex_audit_r36.txt`（`P0: 0 · P1: 0 · P2: 0 · VERDICT: PASS`）；Run `49053862167` 重跑通过 `compat-offline-core-1/6..5/6 + compat-offline-core`（含上次 `5/6` 两项）及 `compat-redb-queue-1/6..3/6`，唯一剩余失败 `compat-redb-queue-4/6`（`151190052927`）已转 `R261209-19`。
+
+---
+
+### [R261209-19] CI (`12a19b74b`): 预解析 `compute_move_tags_zebra_indent` 缩进分组与逆序索引、限定双引擎回放距离，并固化确定性工作量与 Debug 墙钟门禁
+
+- **Lifecycle**: `done` | **Acceptance**: `locally-accepted` | **Priority**: `P0` | **Kind**: `ci_fix` | **Depends on**: `R261209-18`
+- **触发问题（`49053862167` / Job `151190052927`，`/tmp/ci_49053862167_151190052927.log`，`3,542` 测运行 `3,541 passed / 1 failed`）**：
+  - 在自托管笔记本运行器 8 并发未优化 Debug 构建（`CARGO_PROFILE_TEST_DEBUG: 0`、`NEXTEST_TEST_THREADS: 8`）下，`compat-redb-queue-4/6` 仅余 1 条单测 3 次重试均因墙钟阈值失败：
+    - `libra command::diff::render::zebra_tests::compute_move_tags_zebra_handles_periodic_blocks_within_linear_bound`（`src/command/diff/render.rs:4317:9`）：3 次重试分别耗时 `995.98ms`、`996.56ms`、`977.86ms`（单测断言 `< 500ms`；本地桌面端为 `150–180ms`）。
+  - 根因：
+    1. `compute_move_tags_zebra_indent` 在内层候选循环（最多 `128` 候选 × `8,000` 行）中逐次重复调用 `diff_line_body`、`leading_indent`（迭代器链）与整串 `cur_rest != mat_rest` / `opp_runs.get(cur_rest)` 哈希查找；
+    2. `zebra_tests`（`< 500ms`）与同文件 `order_tests::apply_orderfile_handles_adversarial_multi_star_pattern_within_budget`（`< 5ms`）在未优化 Debug 并发环境缺少足够调度余量；
+    3. 进一步源码审计发现两项既有边界隐患：超过 512 个不同缩进组后的 `MatchLonger` / `CurrentLonger` 对称查找覆盖不足，以及双引擎 `rewind_steps` 按次数而非回放距离计数导致的低 `alnum` 区块 `Θ(n²)` 回放风险。
+- **修复内容（仅 1 个源文件 `src/command/diff/render.rs`，算法判定/限幅/交替与消光语义完全等价并修复既有边界缺陷）**：
+  - `leading_indent` 改用字节索引 `while` 循环；新增私有 `ParsedIndentLine<'a>`（`kind`、`ws`、`rest_id`、`empty_body`）、`line_alnum: Vec<usize>`、引用传参 `compute_ws_delta_parsed` 与共享辅助 `push_ws_group_runs`。
+  - 新增 `WsRunIndex` 按前导空白 `ws` 对 Run 分组并在超过 `MAX_ZEBRA_INDENT_SCAN`（`512`）组时于首轮遍历后按需构建无深度上限的逆序排序索引 `sorted_by_rev_ws`（结合 `partition_point` 范围查找 `MatchLonger` / 精确匹配、`common_suffix_len` 有界 LCP 跳跃查找 `CurrentLonger` 与空缩进 `""` 兜底）；常规 ≤512 组 diff 零额外分配与排序。
+  - 在 `compute_move_tags_zebra_exact` 与 `compute_move_tags_zebra_indent_impl` 双引擎中均按 `replay_distance = prev_len.saturating_sub(1)` 扣减回放预算（`indent` 引擎使用 `flat.len() * 4 + 256`），消除低 `alnum` 场景 `Θ(n²)` 回放，并通过 `compute_move_tags_zebra_indent_impl<const TRACK_WORK: bool>` 将生产路径（`TRACK_WORK = false`，零运行时计数开销）与测试工作量统计（`compute_move_tags_zebra_indent_with_work`）统一。
+  - 单测与门禁加固（响应 Codex R37–R41 连续复核）：
+    - `order_tests::apply_orderfile_handles_adversarial_multi_star_pattern_within_budget`：Debug 墙钟上限 `50ms`，并叠加 `apply_orderfile_with_budget(..., 2_000)` 确定性工作预算断言；
+    - `zebra_tests`：`MAX_ZEBRA_LINEAR_TEST_BUDGET = Duration::from_millis(750)`（严格低于 CI 978–996ms 退化路径并留足优化后跑批余量），并校验 `flat_indent`（`work_steps <= flat_indent.len() * 2 + 16`）、`pairs = 2_000` 周期基准及增量边际步数（`step_delta <= line_delta * MAX_ZEBRA_INDENT_CANDIDATES + MAX_ZEBRA_INDENT_SCAN * 2`）；
+    - 新增 `compute_move_tags_zebra_indent_preserves_empty_wildcard_and_incompatible_ws_semantics`、`compute_move_tags_zebra_indent_matches_compatible_run_beyond_scan_cap`（覆盖 A 重复不兼容、B 600 异构 `CurrentLonger`、C1/C2 逆向及同尾 `\t` `MatchLonger`、D1/D2 512/520/521 字节超深缩进双向对称）与 `compute_move_tags_zebra_bounds_low_alnum_rewind_replay_distance`。
+- **验收标准**：
+  - [x] AC1: 本地通过 SQLite / Redb+queue `command::diff::render::` 单测（各 `14/14`）、`nextest` 隔离进程版 `diff_test`（`190/190`）与 `range_diff_test`（`5/5`）、`compat_matrix_alignment`（`32/32`）、`cargo +nightly fmt --all -- --check`、`cargo clippy --all-targets --all-features -- -D warnings`、`cargo doc --no-deps --all-features`、`cargo build --bin libra` 与 Codex R41 只读终审（`P0: 0 · P1: 0 · P2: 0 · P3: 0 · VERDICT: PASS`）。
+  - [ ] AC2: 提交推送 `main` 后，远端 `Check, Build and Test`（全部 15 个 Job）、`CodeQL Advanced` 与 `CodeQL - Code Quality` 100% 全绿，发布 GitHub Release `v0.30.806`（校验 `PM-24` 全部 5 条字面声明）且 `Build and Release to R2` 全绿，并严格关闭 414 个已完全解决 Issue（保持 `#983` OPEN）。
+- **验证回执（`/tmp/r261209_19_precheck5.log`）**：
+  - `cargo +nightly fmt --all -- --check` PASS、SQLite `command::diff::render::` `14/14`（`0.12s`）、Redb+queue `command::diff::render::` `14/14`（`0.11s`）、`cargo nextest run --no-default-features --features storage-sqlite --test command_test -E 'test(/diff_test::/) | test(/range_diff_test::/)'` `190/190`（`47.832s`）、`compat_matrix_alignment` `32/32`（`2.12s`）、`cargo clippy --all-targets --all-features -- -D warnings` PASS、`RUSTDOCFLAGS="-D rustdoc::broken_intra_doc_links" cargo doc --no-deps --all-features` PASS、`cargo build --bin libra` PASS；
+  - Codex 只读审计闭环：`codex_audit_r37.txt`（`P0:0 · P1:0 · P2:2`）-> `r38`（`P0:0 · P1:0 · P2:2`）-> `r39`（`P0:0 · P1:0 · P2:1`）-> `r40`（`P0:0 · P1:0 · P2:1`）-> `codex_audit_r41.txt`（`P0: 0 · P1: 0 · P2: 0 · P3: 0 · VERDICT: PASS`）。

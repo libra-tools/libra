@@ -2152,27 +2152,42 @@ struct FlatDiffLine<'a> {
     new_lineno: usize,
 }
 
+#[derive(Clone, Copy)]
+struct ParsedIndentLine<'a> {
+    kind: DiffLineKind,
+    ws: &'a str,
+    rest_id: usize,
+    empty_body: bool,
+}
+
+#[inline]
 fn leading_indent(s: &str) -> &str {
-    let end = s.bytes().take_while(|&b| b == b' ' || b == b'\t').count();
+    let bytes = s.as_bytes();
+    let mut end = 0usize;
+    while end < bytes.len() && (bytes[end] == b' ' || bytes[end] == b'\t') {
+        end += 1;
+    }
     &s[..end]
 }
 
-/// Compare two line bodies under `--color-moved-ws=allow-indentation-change`
+/// Compare two pre-parsed line bodies under `--color-moved-ws=allow-indentation-change`
 /// (Git `diff.c:compute_ws_delta`). Returns:
 /// - `None`: lines do not match (different content or incompatible leading whitespace).
 /// - `Some(None)`: both lines are empty (wildcard delta — compatible with any block delta).
 /// - `Some(Some(delta))`: lines match with exact leading indentation delta `delta`.
-fn compute_ws_delta<'a>(current_body: &'a str, match_body: &'a str) -> Option<Option<WsDelta<'a>>> {
-    let cur_ws = leading_indent(current_body);
-    let mat_ws = leading_indent(match_body);
-    let cur_rest = &current_body[cur_ws.len()..];
-    let mat_rest = &match_body[mat_ws.len()..];
-    if cur_rest != mat_rest {
+#[inline]
+fn compute_ws_delta_parsed<'a>(
+    cur: &ParsedIndentLine<'a>,
+    mat: &ParsedIndentLine<'a>,
+) -> Option<Option<WsDelta<'a>>> {
+    if cur.rest_id != mat.rest_id {
         return None;
     }
-    if current_body.is_empty() && match_body.is_empty() {
+    if cur.empty_body && mat.empty_body {
         return Some(None);
     }
+    let cur_ws = cur.ws;
+    let mat_ws = mat.ws;
     if cur_ws.len() >= mat_ws.len() {
         cur_ws
             .strip_suffix(mat_ws)
@@ -2184,6 +2199,7 @@ fn compute_ws_delta<'a>(current_body: &'a str, match_body: &'a str) -> Option<Op
     }
 }
 
+#[inline]
 fn merge_ws_delta<'a>(
     existing: Option<WsDelta<'a>>,
     candidate: Option<WsDelta<'a>>,
@@ -2196,6 +2212,7 @@ fn merge_ws_delta<'a>(
     }
 }
 
+#[inline]
 fn count_alnum(body: &str) -> usize {
     body.bytes().filter(|b| b.is_ascii_alphanumeric()).count()
 }
@@ -2489,8 +2506,12 @@ fn compute_move_tags_zebra_exact(
             block_len = 0;
             block_alnum = 0;
 
-            if !prev_survived && prev_len > 1 && rewind_steps < max_rewind_steps {
-                rewind_steps += 1;
+            let replay_distance = prev_len.saturating_sub(1);
+            if !prev_survived
+                && prev_len > 1
+                && rewind_steps.saturating_add(replay_distance) <= max_rewind_steps
+            {
+                rewind_steps = rewind_steps.saturating_add(replay_distance);
                 sam_state = None;
                 flipped = false;
                 n = prev_start + 1;
@@ -2520,6 +2541,76 @@ fn compute_move_tags_zebra_exact(
     tags
 }
 
+#[derive(Default)]
+struct WsRunIndex<'a> {
+    groups: Vec<(&'a str, Vec<Range<usize>>)>,
+    group_by_ws: HashMap<&'a str, usize>,
+    /// Indices into `groups` sorted lexicographically by reversed leading
+    /// whitespace (`ws.bytes().rev()`), populated once after Pass 1 only
+    /// when `groups.len() > MAX_ZEBRA_INDENT_SCAN`.
+    sorted_by_rev_ws: Vec<usize>,
+}
+
+impl<'a> WsRunIndex<'a> {
+    fn push(&mut self, ws: &'a str, range: Range<usize>) {
+        if let Some(&idx) = self.group_by_ws.get(ws) {
+            self.groups[idx].1.push(range);
+        } else {
+            let idx = self.groups.len();
+            self.group_by_ws.insert(ws, idx);
+            self.groups.push((ws, vec![range]));
+        }
+    }
+
+    fn finalize_large_index(&mut self) {
+        if self.groups.len() > MAX_ZEBRA_INDENT_SCAN {
+            self.sorted_by_rev_ws = (0..self.groups.len()).collect();
+            self.sorted_by_rev_ws.sort_unstable_by(|&a, &b| {
+                self.groups[a]
+                    .0
+                    .bytes()
+                    .rev()
+                    .cmp(self.groups[b].0.bytes().rev())
+            });
+        }
+    }
+}
+
+#[inline]
+fn common_suffix_len(a: &str, b: &str) -> usize {
+    a.bytes()
+        .rev()
+        .zip(b.bytes().rev())
+        .take_while(|(x, y)| x == y)
+        .count()
+}
+
+#[inline]
+fn push_ws_group_runs<'a, const TRACK_WORK: bool>(
+    cur: &ParsedIndentLine<'a>,
+    parsed: &[ParsedIndentLine<'a>],
+    runs: &[Range<usize>],
+    pmb: &mut Vec<(Range<usize>, Option<WsDelta<'a>>)>,
+    work_steps: &mut usize,
+) -> bool {
+    let Some(first_run) = runs.first() else {
+        return false;
+    };
+    let Some(delta) = compute_ws_delta_parsed(cur, &parsed[first_run.start]) else {
+        return false;
+    };
+    for run in runs {
+        if TRACK_WORK {
+            *work_steps += 1;
+        }
+        pmb.push((run.clone(), delta));
+        if pmb.len() >= MAX_ZEBRA_INDENT_CANDIDATES {
+            return true;
+        }
+    }
+    false
+}
+
 /// Strictly `O(n)`-bounded block/zebra detection for
 /// `--color-moved-ws=allow-indentation-change`.
 ///
@@ -2532,10 +2623,39 @@ fn compute_move_tags_zebra_indent(
     flat: &[FlatDiffLine<'_>],
     alternate_blocks: bool,
 ) -> Vec<MoveTag> {
+    compute_move_tags_zebra_indent_impl::<false>(flat, alternate_blocks, &mut 0)
+}
+
+#[cfg(test)]
+fn compute_move_tags_zebra_indent_with_work(
+    flat: &[FlatDiffLine<'_>],
+    alternate_blocks: bool,
+) -> (Vec<MoveTag>, usize) {
+    let mut work_steps = 0usize;
+    let tags = compute_move_tags_zebra_indent_impl::<true>(flat, alternate_blocks, &mut work_steps);
+    (tags, work_steps)
+}
+
+fn compute_move_tags_zebra_indent_impl<const TRACK_WORK: bool>(
+    flat: &[FlatDiffLine<'_>],
+    alternate_blocks: bool,
+    work_steps: &mut usize,
+) -> Vec<MoveTag> {
     let mut tags = vec![MoveTag::None; flat.len()];
     let mut run_end = vec![0usize; flat.len()];
-    let mut old_runs: HashMap<&str, Vec<Range<usize>>> = HashMap::new();
-    let mut new_runs: HashMap<&str, Vec<Range<usize>>> = HashMap::new();
+    let mut line_alnum = vec![0usize; flat.len()];
+    let mut parsed = vec![
+        ParsedIndentLine {
+            kind: DiffLineKind::Other,
+            ws: "",
+            rest_id: usize::MAX,
+            empty_body: false,
+        };
+        flat.len()
+    ];
+    let mut rest_intern: HashMap<&str, usize> = HashMap::new();
+    let mut old_runs: Vec<WsRunIndex<'_>> = Vec::new();
+    let mut new_runs: Vec<WsRunIndex<'_>> = Vec::new();
 
     let mut i = 0usize;
     while i < flat.len() {
@@ -2550,27 +2670,51 @@ fn compute_move_tags_zebra_indent(
         while end < flat.len() && flat[end].kind == kind && flat[end].raw == raw {
             end += 1;
         }
-        for slot in &mut run_end[i..end] {
-            *slot = end;
-        }
         let body = diff_line_body(&flat[i]);
-        let rest = &body[leading_indent(body).len()..];
+        let ws = leading_indent(body);
+        let rest = &body[ws.len()..];
+        let rest_id = if let Some(&id) = rest_intern.get(rest) {
+            id
+        } else {
+            let id = old_runs.len();
+            rest_intern.insert(rest, id);
+            old_runs.push(WsRunIndex::default());
+            new_runs.push(WsRunIndex::default());
+            id
+        };
+        let alnum = count_alnum(body);
+        let entry = ParsedIndentLine {
+            kind,
+            ws,
+            rest_id,
+            empty_body: body.is_empty(),
+        };
+        for idx in i..end {
+            run_end[idx] = end;
+            line_alnum[idx] = alnum;
+            parsed[idx] = entry;
+        }
         match kind {
-            DiffLineKind::Old => old_runs.entry(rest).or_default().push(i..end),
-            DiffLineKind::New => new_runs.entry(rest).or_default().push(i..end),
+            DiffLineKind::Old => old_runs[rest_id].push(ws, i..end),
+            DiffLineKind::New => new_runs[rest_id].push(ws, i..end),
             _ => {}
         }
         i = end;
     }
+    for index in &mut old_runs {
+        index.finalize_large_index();
+    }
+    for index in &mut new_runs {
+        index.finalize_large_index();
+    }
 
-    let max_rewind_steps = flat
-        .len()
-        .saturating_mul(COLOR_MOVED_MIN_ALNUM_COUNT + 4)
-        .saturating_add(256);
+    let max_rewind_steps = flat.len().saturating_mul(4).saturating_add(256);
     let mut rewind_steps = 0usize;
 
-    let mut pmb: Vec<(Range<usize>, Option<WsDelta<'_>>)> = Vec::new();
-    let mut next_pmb: Vec<(Range<usize>, Option<WsDelta<'_>>)> = Vec::new();
+    let mut pmb: Vec<(Range<usize>, Option<WsDelta<'_>>)> =
+        Vec::with_capacity(MAX_ZEBRA_INDENT_CANDIDATES);
+    let mut next_pmb: Vec<(Range<usize>, Option<WsDelta<'_>>)> =
+        Vec::with_capacity(MAX_ZEBRA_INDENT_CANDIDATES);
     let mut block_start = 0usize;
     let mut block_len = 0usize;
     let mut block_alnum = 0usize;
@@ -2579,7 +2723,8 @@ fn compute_move_tags_zebra_indent(
 
     let mut n = 0usize;
     while n < flat.len() {
-        let kind = flat[n].kind;
+        let cur = parsed[n];
+        let kind = cur.kind;
         if kind != DiffLineKind::Old && kind != DiffLineKind::New {
             finalize_moved_block(&mut tags, block_start, block_len, block_alnum);
             pmb.clear();
@@ -2604,17 +2749,17 @@ fn compute_move_tags_zebra_indent(
         } else {
             DiffLineKind::Old
         };
-        let cur_body = diff_line_body(&flat[n]);
-        let cur_rest = &cur_body[leading_indent(cur_body).len()..];
 
         next_pmb.clear();
         for (range, existing_delta) in &pmb {
+            if TRACK_WORK {
+                *work_steps += 1;
+            }
             let cur_run_end = run_end[range.start];
             if range.end < cur_run_end {
                 let shifted_start = range.start + 1;
                 let shifted_end = range.end + 1;
-                if let Some(cand_delta) =
-                    compute_ws_delta(cur_body, diff_line_body(&flat[shifted_start]))
+                if let Some(cand_delta) = compute_ws_delta_parsed(&cur, &parsed[shifted_start])
                     && let Some(merged) = merge_ws_delta(*existing_delta, cand_delta)
                 {
                     next_pmb.push((shifted_start..shifted_end, merged));
@@ -2625,8 +2770,7 @@ fn compute_move_tags_zebra_indent(
             } else {
                 if range.start + 1 < range.end {
                     let shifted_start = range.start + 1;
-                    if let Some(cand_delta) =
-                        compute_ws_delta(cur_body, diff_line_body(&flat[shifted_start]))
+                    if let Some(cand_delta) = compute_ws_delta_parsed(&cur, &parsed[shifted_start])
                         && let Some(merged) = merge_ws_delta(*existing_delta, cand_delta)
                     {
                         next_pmb.push((shifted_start..range.end, merged));
@@ -2636,15 +2780,16 @@ fn compute_move_tags_zebra_indent(
                     }
                 }
                 let next_idx = range.end;
-                if next_idx < flat.len()
-                    && flat[next_idx].kind == opposite
-                    && let Some(cand_delta) =
-                        compute_ws_delta(cur_body, diff_line_body(&flat[next_idx]))
-                    && let Some(merged) = merge_ws_delta(*existing_delta, cand_delta)
-                {
-                    next_pmb.push((next_idx..(next_idx + 1), merged));
-                    if next_pmb.len() >= MAX_ZEBRA_INDENT_CANDIDATES {
-                        break;
+                if next_idx < flat.len() {
+                    let mat = &parsed[next_idx];
+                    if mat.kind == opposite
+                        && let Some(cand_delta) = compute_ws_delta_parsed(&cur, mat)
+                        && let Some(merged) = merge_ws_delta(*existing_delta, cand_delta)
+                    {
+                        next_pmb.push((next_idx..(next_idx + 1), merged));
+                        if next_pmb.len() >= MAX_ZEBRA_INDENT_CANDIDATES {
+                            break;
+                        }
                     }
                 }
             }
@@ -2654,7 +2799,7 @@ fn compute_move_tags_zebra_indent(
             std::mem::swap(&mut pmb, &mut next_pmb);
             tags[n] = move_tag_for(kind, flipped);
             block_len += 1;
-            block_alnum += count_alnum(cur_body);
+            block_alnum += line_alnum[n];
             n += 1;
         } else {
             let prev_len = block_len;
@@ -2665,28 +2810,110 @@ fn compute_move_tags_zebra_indent(
             block_alnum = 0;
             pmb.clear();
 
-            if !prev_survived && prev_len > 1 && rewind_steps < max_rewind_steps {
-                rewind_steps += 1;
+            let replay_distance = prev_len.saturating_sub(1);
+            if !prev_survived
+                && prev_len > 1
+                && rewind_steps.saturating_add(replay_distance) <= max_rewind_steps
+            {
+                rewind_steps = rewind_steps.saturating_add(replay_distance);
+                if TRACK_WORK {
+                    *work_steps += 1;
+                }
                 flipped = false;
                 n = prev_start + 1;
                 continue;
             }
 
-            let opp_runs = if kind == DiffLineKind::Old {
-                &new_runs
+            let side = if kind == DiffLineKind::Old {
+                &new_runs[cur.rest_id]
             } else {
-                &old_runs
+                &old_runs[cur.rest_id]
             };
-            if let Some(runs) = opp_runs.get(cur_rest) {
-                for run in runs.iter().take(MAX_ZEBRA_INDENT_SCAN) {
-                    if let Some(delta) =
-                        compute_ws_delta(cur_body, diff_line_body(&flat[run.start]))
-                    {
-                        pmb.push((run.clone(), delta));
-                        if pmb.len() >= MAX_ZEBRA_INDENT_CANDIDATES {
+            for (_mat_ws, runs) in side.groups.iter().take(MAX_ZEBRA_INDENT_SCAN) {
+                if TRACK_WORK {
+                    *work_steps += 1;
+                }
+                if push_ws_group_runs::<TRACK_WORK>(&cur, &parsed, runs, &mut pmb, work_steps) {
+                    break;
+                }
+            }
+            if pmb.is_empty() && !side.sorted_by_rev_ws.is_empty() {
+                let pos = side.sorted_by_rev_ws.partition_point(|&idx| {
+                    side.groups[idx].0.bytes().rev().lt(cur.ws.bytes().rev())
+                });
+                if TRACK_WORK {
+                    *work_steps += 1;
+                }
+                // Step 1: exact `cur.ws` and all `MatchLonger` groups (`mat_ws.ends_with(cur.ws)`)
+                // form one contiguous prefix range starting at `pos`, with zero depth limit.
+                for &idx in &side.sorted_by_rev_ws[pos..] {
+                    if TRACK_WORK {
+                        *work_steps += 1;
+                    }
+                    if !side.groups[idx].0.ends_with(cur.ws) {
+                        break;
+                    }
+                    if push_ws_group_runs::<TRACK_WORK>(
+                        &cur,
+                        &parsed,
+                        &side.groups[idx].1,
+                        &mut pmb,
+                        work_steps,
+                    ) {
+                        break;
+                    }
+                }
+                // Step 2: `CurrentLonger` strict suffixes (`cur.ws.ends_with(mat_ws)`) lie at `< pos`.
+                // LCP-jump strictly decreases `hi` on every step without skipping any suffix of `cur.ws`.
+                let mut hi = pos;
+                let mut jumps = 0usize;
+                while hi > 0
+                    && pmb.len() < MAX_ZEBRA_INDENT_CANDIDATES
+                    && jumps < MAX_ZEBRA_INDENT_SCAN
+                {
+                    jumps += 1;
+                    if TRACK_WORK {
+                        *work_steps += 1;
+                    }
+                    let prev_idx = side.sorted_by_rev_ws[hi - 1];
+                    let prev_ws = side.groups[prev_idx].0;
+                    let lcp = common_suffix_len(cur.ws, prev_ws);
+                    if lcp == prev_ws.len() {
+                        if push_ws_group_runs::<TRACK_WORK>(
+                            &cur,
+                            &parsed,
+                            &side.groups[prev_idx].1,
+                            &mut pmb,
+                            work_steps,
+                        ) {
                             break;
                         }
+                        if lcp == 0 {
+                            break;
+                        }
+                        hi -= 1;
+                    } else {
+                        let suffix = &cur.ws[cur.ws.len() - lcp..];
+                        hi = side.sorted_by_rev_ws[..hi - 1].partition_point(|&idx| {
+                            side.groups[idx].0.bytes().rev().le(suffix.bytes().rev())
+                        });
                     }
+                }
+                // If bounded LCP jumps stopped before reaching `""`, still check empty indent directly.
+                if pmb.is_empty()
+                    && hi > 0
+                    && let Some(&empty_idx) = side.group_by_ws.get("")
+                {
+                    if TRACK_WORK {
+                        *work_steps += 1;
+                    }
+                    let _ = push_ws_group_runs::<TRACK_WORK>(
+                        &cur,
+                        &parsed,
+                        &side.groups[empty_idx].1,
+                        &mut pmb,
+                        work_steps,
+                    );
                 }
             }
             if !pmb.is_empty() {
@@ -2697,7 +2924,7 @@ fn compute_move_tags_zebra_indent(
                 };
                 block_start = n;
                 block_len = 1;
-                block_alnum = count_alnum(cur_body);
+                block_alnum = line_alnum[n];
                 tags[n] = move_tag_for(kind, flipped);
             } else {
                 flipped = false;
@@ -4081,12 +4308,25 @@ mod order_tests {
         let elapsed = started.elapsed();
 
         assert!(
-            elapsed < Duration::from_millis(5),
-            "adversarial multi-star apply_orderfile took {elapsed:?} (expected < 5ms)"
+            elapsed < Duration::from_millis(50),
+            "adversarial multi-star apply_orderfile took {elapsed:?} (expected < 50ms)"
         );
         let ordered: Vec<&str> = output.files.iter().map(|f| f.path.as_str()).collect();
         assert_eq!(
             ordered,
+            vec![match_path.as_str(), "first.txt", &long_a, "z.rs"]
+        );
+
+        let mut budgeted_output = dummy_diff_output(&[&long_a, "first.txt", "z.rs", &match_path]);
+        apply_orderfile_with_budget(&mut budgeted_output, &patterns, 2_000)
+            .expect("adversarial multi-star must stay within 2000-unit deterministic work budget");
+        let budgeted_ordered: Vec<&str> = budgeted_output
+            .files
+            .iter()
+            .map(|f| f.path.as_str())
+            .collect();
+        assert_eq!(
+            budgeted_ordered,
             vec![match_path.as_str(), "first.txt", &long_a, "z.rs"]
         );
     }
@@ -4182,82 +4422,14 @@ mod zebra_tests {
     use std::time::{Duration, Instant};
 
     use super::{
-        ColorMovedMode, DiffLineKind, FlatDiffLine, MoveTag, compute_move_tags,
-        options::ColorMovedWs,
+        ColorMovedMode, DiffLineKind, FlatDiffLine, MAX_ZEBRA_INDENT_CANDIDATES,
+        MAX_ZEBRA_INDENT_SCAN, MoveTag, compute_move_tags,
+        compute_move_tags_zebra_indent_with_work, options::ColorMovedWs,
     };
 
-    #[test]
-    fn compute_move_tags_zebra_handles_large_repeated_lines_linearly() {
-        let n = 5_000usize;
-        let old_raw = "-\trepeated moved line with plenty of alnum characters";
-        let new_raw = "+\trepeated moved line with plenty of alnum characters";
-        let new_indented_raw = "+\t\trepeated moved line with plenty of alnum characters";
+    const MAX_ZEBRA_LINEAR_TEST_BUDGET: Duration = Duration::from_millis(750);
 
-        let mut flat_exact = Vec::with_capacity(n * 2 + 1);
-        for i in 0..n {
-            flat_exact.push(FlatDiffLine {
-                file_idx: 0,
-                raw: old_raw,
-                kind: DiffLineKind::Old,
-                old_lineno: i + 1,
-                new_lineno: 0,
-            });
-        }
-        flat_exact.push(FlatDiffLine {
-            file_idx: 0,
-            raw: " separator context line",
-            kind: DiffLineKind::Context,
-            old_lineno: n + 1,
-            new_lineno: 1,
-        });
-        for i in 0..n {
-            flat_exact.push(FlatDiffLine {
-                file_idx: 0,
-                raw: new_raw,
-                kind: DiffLineKind::New,
-                old_lineno: 0,
-                new_lineno: i + 2,
-            });
-        }
-
-        let started = Instant::now();
-        let tags_exact =
-            compute_move_tags(&flat_exact, ColorMovedMode::Zebra, ColorMovedWs::default());
-        let elapsed_exact = started.elapsed();
-        assert!(
-            elapsed_exact < Duration::from_millis(500),
-            "exact zebra on {n} repeated lines took {elapsed_exact:?} (expected < 500ms)"
-        );
-        assert!(tags_exact[..n].iter().all(|&t| t == MoveTag::OldMoved));
-        assert_eq!(tags_exact[n], MoveTag::None);
-        assert!(tags_exact[n + 1..].iter().all(|&t| t == MoveTag::NewMoved));
-
-        let mut flat_indent = flat_exact;
-        for line in &mut flat_indent[n + 1..] {
-            line.raw = new_indented_raw;
-        }
-        let started = Instant::now();
-        let tags_indent = compute_move_tags(
-            &flat_indent,
-            ColorMovedMode::Zebra,
-            ColorMovedWs {
-                allow_indentation_change: true,
-                ..Default::default()
-            },
-        );
-        let elapsed_indent = started.elapsed();
-        assert!(
-            elapsed_indent < Duration::from_millis(500),
-            "allow-indentation-change zebra on {n} repeated lines took {elapsed_indent:?} (expected < 500ms)"
-        );
-        assert!(tags_indent[..n].iter().all(|&t| t == MoveTag::OldMoved));
-        assert_eq!(tags_indent[n], MoveTag::None);
-        assert!(tags_indent[n + 1..].iter().all(|&t| t == MoveTag::NewMoved));
-    }
-
-    #[test]
-    fn compute_move_tags_zebra_handles_periodic_blocks_within_linear_bound() {
-        let pairs = 2_000usize;
+    fn build_periodic_indent_lines(pairs: usize) -> Vec<FlatDiffLine<'static>> {
         let old_a = "-\talpha periodic moved line with alnum";
         let old_b = "-\tbeta periodic moved line with alnum";
         let new_a = "+\t\talpha periodic moved line with alnum";
@@ -4303,6 +4475,91 @@ mod zebra_tests {
                 new_lineno: i * 2 + 3,
             });
         }
+        flat
+    }
+
+    #[test]
+    fn compute_move_tags_zebra_handles_large_repeated_lines_linearly() {
+        let n = 5_000usize;
+        let old_raw = "-\trepeated moved line with plenty of alnum characters";
+        let new_raw = "+\trepeated moved line with plenty of alnum characters";
+        let new_indented_raw = "+\t\trepeated moved line with plenty of alnum characters";
+
+        let mut flat_exact = Vec::with_capacity(n * 2 + 1);
+        for i in 0..n {
+            flat_exact.push(FlatDiffLine {
+                file_idx: 0,
+                raw: old_raw,
+                kind: DiffLineKind::Old,
+                old_lineno: i + 1,
+                new_lineno: 0,
+            });
+        }
+        flat_exact.push(FlatDiffLine {
+            file_idx: 0,
+            raw: " separator context line",
+            kind: DiffLineKind::Context,
+            old_lineno: n + 1,
+            new_lineno: 1,
+        });
+        for i in 0..n {
+            flat_exact.push(FlatDiffLine {
+                file_idx: 0,
+                raw: new_raw,
+                kind: DiffLineKind::New,
+                old_lineno: 0,
+                new_lineno: i + 2,
+            });
+        }
+
+        let started = Instant::now();
+        let tags_exact =
+            compute_move_tags(&flat_exact, ColorMovedMode::Zebra, ColorMovedWs::default());
+        let elapsed_exact = started.elapsed();
+        assert!(
+            elapsed_exact < MAX_ZEBRA_LINEAR_TEST_BUDGET,
+            "exact zebra on {n} repeated lines took {elapsed_exact:?} (expected < {MAX_ZEBRA_LINEAR_TEST_BUDGET:?})"
+        );
+        assert!(tags_exact[..n].iter().all(|&t| t == MoveTag::OldMoved));
+        assert_eq!(tags_exact[n], MoveTag::None);
+        assert!(tags_exact[n + 1..].iter().all(|&t| t == MoveTag::NewMoved));
+
+        let mut flat_indent = flat_exact;
+        for line in &mut flat_indent[n + 1..] {
+            line.raw = new_indented_raw;
+        }
+        let started = Instant::now();
+        let tags_indent = compute_move_tags(
+            &flat_indent,
+            ColorMovedMode::Zebra,
+            ColorMovedWs {
+                allow_indentation_change: true,
+                ..Default::default()
+            },
+        );
+        let elapsed_indent = started.elapsed();
+        assert!(
+            elapsed_indent < MAX_ZEBRA_LINEAR_TEST_BUDGET,
+            "allow-indentation-change zebra on {n} repeated lines took {elapsed_indent:?} (expected < {MAX_ZEBRA_LINEAR_TEST_BUDGET:?})"
+        );
+        assert!(tags_indent[..n].iter().all(|&t| t == MoveTag::OldMoved));
+        assert_eq!(tags_indent[n], MoveTag::None);
+        assert!(tags_indent[n + 1..].iter().all(|&t| t == MoveTag::NewMoved));
+
+        let (tracked_tags, work_steps) =
+            compute_move_tags_zebra_indent_with_work(&flat_indent, true);
+        assert_eq!(tracked_tags, tags_indent);
+        assert!(
+            work_steps <= flat_indent.len() * 2 + 16,
+            "repeated lines degraded past O(n) work bound: {work_steps} steps for {} lines",
+            flat_indent.len()
+        );
+    }
+
+    #[test]
+    fn compute_move_tags_zebra_handles_periodic_blocks_within_linear_bound() {
+        let pairs = 2_000usize;
+        let flat = build_periodic_indent_lines(pairs);
 
         let started = Instant::now();
         let tags = compute_move_tags(
@@ -4315,8 +4572,8 @@ mod zebra_tests {
         );
         let elapsed = started.elapsed();
         assert!(
-            elapsed < Duration::from_millis(500),
-            "allow-indentation-change zebra on {} periodic lines took {elapsed:?} (expected < 500ms)",
+            elapsed < MAX_ZEBRA_LINEAR_TEST_BUDGET,
+            "allow-indentation-change zebra on {} periodic lines took {elapsed:?} (expected < {MAX_ZEBRA_LINEAR_TEST_BUDGET:?})",
             pairs * 4
         );
         assert!(tags[..pairs * 2].iter().all(|&t| t == MoveTag::OldMoved));
@@ -4325,6 +4582,586 @@ mod zebra_tests {
             tags[pairs * 2 + 1..]
                 .iter()
                 .all(|&t| t == MoveTag::NewMoved)
+        );
+
+        let (tracked_large, steps_large) = compute_move_tags_zebra_indent_with_work(&flat, true);
+        assert_eq!(tracked_large, tags);
+        let max_linear_steps = flat.len() * MAX_ZEBRA_INDENT_CANDIDATES + MAX_ZEBRA_INDENT_SCAN * 2;
+        assert!(
+            steps_large <= max_linear_steps,
+            "periodic block matching exceeded O(n * MAX_ZEBRA_INDENT_CANDIDATES) step bound: {steps_large} > {max_linear_steps}"
+        );
+
+        let pairs_small = 500usize;
+        let flat_small = build_periodic_indent_lines(pairs_small);
+        let (_, steps_small) = compute_move_tags_zebra_indent_with_work(&flat_small, true);
+        let step_delta = steps_large.saturating_sub(steps_small);
+        let line_delta = flat.len().saturating_sub(flat_small.len());
+        let max_marginal_steps =
+            line_delta * MAX_ZEBRA_INDENT_CANDIDATES + MAX_ZEBRA_INDENT_SCAN * 2;
+        assert!(
+            steps_large > steps_small && step_delta <= max_marginal_steps,
+            "4x larger periodic fixture scaled super-linearly: small={steps_small}, large={steps_large}, step_delta={step_delta}, limit={max_marginal_steps}"
+        );
+    }
+
+    #[test]
+    fn compute_move_tags_zebra_indent_preserves_empty_wildcard_and_incompatible_ws_semantics() {
+        let ws_allow = ColorMovedWs {
+            allow_indentation_change: true,
+            ..Default::default()
+        };
+
+        // 1. Truly empty lines (`-` / `+`) emit wildcard delta and keep block continuity.
+        let with_empty = vec![
+            FlatDiffLine {
+                file_idx: 0,
+                raw: "-\tfirst block line with enough alnum",
+                kind: DiffLineKind::Old,
+                old_lineno: 1,
+                new_lineno: 0,
+            },
+            FlatDiffLine {
+                file_idx: 0,
+                raw: "-",
+                kind: DiffLineKind::Old,
+                old_lineno: 2,
+                new_lineno: 0,
+            },
+            FlatDiffLine {
+                file_idx: 0,
+                raw: "-\tsecond block line",
+                kind: DiffLineKind::Old,
+                old_lineno: 3,
+                new_lineno: 0,
+            },
+            FlatDiffLine {
+                file_idx: 0,
+                raw: " context",
+                kind: DiffLineKind::Context,
+                old_lineno: 4,
+                new_lineno: 1,
+            },
+            FlatDiffLine {
+                file_idx: 0,
+                raw: "+\t\tfirst block line with enough alnum",
+                kind: DiffLineKind::New,
+                old_lineno: 0,
+                new_lineno: 2,
+            },
+            FlatDiffLine {
+                file_idx: 0,
+                raw: "+",
+                kind: DiffLineKind::New,
+                old_lineno: 0,
+                new_lineno: 3,
+            },
+            FlatDiffLine {
+                file_idx: 0,
+                raw: "+\t\tsecond block line",
+                kind: DiffLineKind::New,
+                old_lineno: 0,
+                new_lineno: 4,
+            },
+        ];
+        assert_eq!(
+            compute_move_tags(&with_empty, ColorMovedMode::Zebra, ws_allow),
+            vec![
+                MoveTag::OldMoved,
+                MoveTag::OldMoved,
+                MoveTag::OldMoved,
+                MoveTag::None,
+                MoveTag::NewMoved,
+                MoveTag::NewMoved,
+                MoveTag::NewMoved,
+            ]
+        );
+
+        // 2. A whitespace-only line (`-  `) matched against an empty line (`+`) produces a concrete
+        //    indentation delta (`CurrentLonger("  ")`), not a wildcard delta, so it splits a `\t`
+        //    indentation-delta block rather than merging as wildcard.
+        let with_ws_only = vec![
+            FlatDiffLine {
+                file_idx: 0,
+                raw: "-\tfirst block line with enough alnum",
+                kind: DiffLineKind::Old,
+                old_lineno: 1,
+                new_lineno: 0,
+            },
+            FlatDiffLine {
+                file_idx: 0,
+                raw: "-  ",
+                kind: DiffLineKind::Old,
+                old_lineno: 2,
+                new_lineno: 0,
+            },
+            FlatDiffLine {
+                file_idx: 0,
+                raw: "-\tsecond block line with enough alnum",
+                kind: DiffLineKind::Old,
+                old_lineno: 3,
+                new_lineno: 0,
+            },
+            FlatDiffLine {
+                file_idx: 0,
+                raw: " context",
+                kind: DiffLineKind::Context,
+                old_lineno: 4,
+                new_lineno: 1,
+            },
+            FlatDiffLine {
+                file_idx: 0,
+                raw: "+\t\tfirst block line with enough alnum",
+                kind: DiffLineKind::New,
+                old_lineno: 0,
+                new_lineno: 2,
+            },
+            FlatDiffLine {
+                file_idx: 0,
+                raw: "+",
+                kind: DiffLineKind::New,
+                old_lineno: 0,
+                new_lineno: 3,
+            },
+            FlatDiffLine {
+                file_idx: 0,
+                raw: "+\t\tsecond block line with enough alnum",
+                kind: DiffLineKind::New,
+                old_lineno: 0,
+                new_lineno: 4,
+            },
+        ];
+        assert_eq!(
+            compute_move_tags(&with_ws_only, ColorMovedMode::Zebra, ws_allow),
+            vec![
+                MoveTag::OldMoved,
+                MoveTag::None,
+                MoveTag::OldMoved,
+                MoveTag::None,
+                MoveTag::NewMoved,
+                MoveTag::None,
+                MoveTag::NewMoved,
+            ]
+        );
+
+        // 3. Incompatible tab vs spaces indentation (`-\t...` vs `+  ...`) must not match.
+        let incompatible = vec![
+            FlatDiffLine {
+                file_idx: 0,
+                raw: "-\tincompatible indent line one",
+                kind: DiffLineKind::Old,
+                old_lineno: 1,
+                new_lineno: 0,
+            },
+            FlatDiffLine {
+                file_idx: 0,
+                raw: "-\tincompatible indent line two",
+                kind: DiffLineKind::Old,
+                old_lineno: 2,
+                new_lineno: 0,
+            },
+            FlatDiffLine {
+                file_idx: 0,
+                raw: " context",
+                kind: DiffLineKind::Context,
+                old_lineno: 3,
+                new_lineno: 1,
+            },
+            FlatDiffLine {
+                file_idx: 0,
+                raw: "+  incompatible indent line one",
+                kind: DiffLineKind::New,
+                old_lineno: 0,
+                new_lineno: 2,
+            },
+            FlatDiffLine {
+                file_idx: 0,
+                raw: "+  incompatible indent line two",
+                kind: DiffLineKind::New,
+                old_lineno: 0,
+                new_lineno: 3,
+            },
+        ];
+        assert!(
+            compute_move_tags(&incompatible, ColorMovedMode::Zebra, ws_allow)
+                .into_iter()
+                .all(|t| t == MoveTag::None)
+        );
+    }
+
+    #[test]
+    fn compute_move_tags_zebra_indent_matches_compatible_run_beyond_scan_cap() {
+        let ws_allow = ColorMovedWs {
+            allow_indentation_change: true,
+            ..Default::default()
+        };
+
+        // Subcase A: 600 runs of incompatible `"  "` indentation followed by a compatible `"\t"`
+        // run at #601 on the New side must still match the Old `"\t\t"` block symmetrically.
+        let mut repeated_incompat = Vec::with_capacity(600 * 2 + 4);
+        repeated_incompat.push(FlatDiffLine {
+            file_idx: 0,
+            raw: "-\t\tshared line with enough alnum",
+            kind: DiffLineKind::Old,
+            old_lineno: 1,
+            new_lineno: 0,
+        });
+        repeated_incompat.push(FlatDiffLine {
+            file_idx: 0,
+            raw: " anchor",
+            kind: DiffLineKind::Context,
+            old_lineno: 2,
+            new_lineno: 1,
+        });
+        for i in 0..600usize {
+            repeated_incompat.push(FlatDiffLine {
+                file_idx: 0,
+                raw: "+  shared line with enough alnum",
+                kind: DiffLineKind::New,
+                old_lineno: 0,
+                new_lineno: i * 2 + 2,
+            });
+            repeated_incompat.push(FlatDiffLine {
+                file_idx: 0,
+                raw: " sep",
+                kind: DiffLineKind::Context,
+                old_lineno: i + 3,
+                new_lineno: i * 2 + 3,
+            });
+        }
+        repeated_incompat.push(FlatDiffLine {
+            file_idx: 0,
+            raw: "+\tshared line with enough alnum",
+            kind: DiffLineKind::New,
+            old_lineno: 0,
+            new_lineno: 1202,
+        });
+        let tags_a = compute_move_tags(&repeated_incompat, ColorMovedMode::Zebra, ws_allow);
+        assert_eq!(tags_a[0], MoveTag::OldMoved);
+        assert!(
+            tags_a[1..repeated_incompat.len() - 1]
+                .iter()
+                .all(|&t| t == MoveTag::None)
+        );
+        assert_eq!(tags_a[repeated_incompat.len() - 1], MoveTag::NewMoved);
+
+        // Subcase B: 600 *distinct* space-only indentation groups followed by a compatible `"\t"`
+        // group at #601 must still be found via suffix fallback in `WsRunIndex`.
+        let distinct_raws: Vec<String> = (1..=600)
+            .map(|k| format!("+{}shared line with enough alnum", " ".repeat(k)))
+            .collect();
+        let mut distinct_incompat = Vec::with_capacity(600 * 2 + 4);
+        distinct_incompat.push(FlatDiffLine {
+            file_idx: 0,
+            raw: "-\t\tshared line with enough alnum",
+            kind: DiffLineKind::Old,
+            old_lineno: 1,
+            new_lineno: 0,
+        });
+        distinct_incompat.push(FlatDiffLine {
+            file_idx: 0,
+            raw: " anchor",
+            kind: DiffLineKind::Context,
+            old_lineno: 2,
+            new_lineno: 1,
+        });
+        for (i, raw) in distinct_raws.iter().enumerate() {
+            distinct_incompat.push(FlatDiffLine {
+                file_idx: 0,
+                raw: raw.as_str(),
+                kind: DiffLineKind::New,
+                old_lineno: 0,
+                new_lineno: i * 2 + 2,
+            });
+            distinct_incompat.push(FlatDiffLine {
+                file_idx: 0,
+                raw: " sep",
+                kind: DiffLineKind::Context,
+                old_lineno: i + 3,
+                new_lineno: i * 2 + 3,
+            });
+        }
+        distinct_incompat.push(FlatDiffLine {
+            file_idx: 0,
+            raw: "+\tshared line with enough alnum",
+            kind: DiffLineKind::New,
+            old_lineno: 0,
+            new_lineno: 1202,
+        });
+        let tags_b = compute_move_tags(&distinct_incompat, ColorMovedMode::Zebra, ws_allow);
+        assert_eq!(tags_b[0], MoveTag::OldMoved);
+        assert!(
+            tags_b[1..distinct_incompat.len() - 1]
+                .iter()
+                .all(|&t| t == MoveTag::None)
+        );
+        assert_eq!(tags_b[distinct_incompat.len() - 1], MoveTag::NewMoved);
+
+        // Subcase C1 (`MatchLonger` reversed direction): Old `"\t"` must match compatible New
+        // `"\t\t"` sitting after 600 distinct incompatible `" ".repeat(k)` groups via `suffix_trie`.
+        let mut match_longer_rev = Vec::with_capacity(600 * 2 + 4);
+        match_longer_rev.push(FlatDiffLine {
+            file_idx: 0,
+            raw: "-\tshared line with enough alnum",
+            kind: DiffLineKind::Old,
+            old_lineno: 1,
+            new_lineno: 0,
+        });
+        match_longer_rev.push(FlatDiffLine {
+            file_idx: 0,
+            raw: " anchor",
+            kind: DiffLineKind::Context,
+            old_lineno: 2,
+            new_lineno: 1,
+        });
+        for (i, raw) in distinct_raws.iter().enumerate() {
+            match_longer_rev.push(FlatDiffLine {
+                file_idx: 0,
+                raw: raw.as_str(),
+                kind: DiffLineKind::New,
+                old_lineno: 0,
+                new_lineno: i * 2 + 2,
+            });
+            match_longer_rev.push(FlatDiffLine {
+                file_idx: 0,
+                raw: " sep",
+                kind: DiffLineKind::Context,
+                old_lineno: i + 3,
+                new_lineno: i * 2 + 3,
+            });
+        }
+        match_longer_rev.push(FlatDiffLine {
+            file_idx: 0,
+            raw: "+\t\tshared line with enough alnum",
+            kind: DiffLineKind::New,
+            old_lineno: 0,
+            new_lineno: 1202,
+        });
+        let tags_c1 = compute_move_tags(&match_longer_rev, ColorMovedMode::Zebra, ws_allow);
+        assert_eq!(tags_c1[0], MoveTag::OldMoved);
+        assert!(
+            tags_c1[1..match_longer_rev.len() - 1]
+                .iter()
+                .all(|&t| t == MoveTag::None)
+        );
+        assert_eq!(tags_c1[match_longer_rev.len() - 1], MoveTag::NewMoved);
+
+        // Subcase C2 (`MatchLonger` with identical trailing byte `'\t'`): Old `"  \t"` must match
+        // New `"   \t"` sitting behind 600 distinct `"\t".repeat(k + 1)` groups.
+        let tab_incompat_raws: Vec<String> = (1..=600)
+            .map(|k| format!("+{}shared line with enough alnum", "\t".repeat(k + 1)))
+            .collect();
+        let mut match_longer_same_tail = Vec::with_capacity(600 * 2 + 4);
+        match_longer_same_tail.push(FlatDiffLine {
+            file_idx: 0,
+            raw: "-  \tshared line with enough alnum",
+            kind: DiffLineKind::Old,
+            old_lineno: 1,
+            new_lineno: 0,
+        });
+        match_longer_same_tail.push(FlatDiffLine {
+            file_idx: 0,
+            raw: " anchor",
+            kind: DiffLineKind::Context,
+            old_lineno: 2,
+            new_lineno: 1,
+        });
+        for (i, raw) in tab_incompat_raws.iter().enumerate() {
+            match_longer_same_tail.push(FlatDiffLine {
+                file_idx: 0,
+                raw: raw.as_str(),
+                kind: DiffLineKind::New,
+                old_lineno: 0,
+                new_lineno: i * 2 + 2,
+            });
+            match_longer_same_tail.push(FlatDiffLine {
+                file_idx: 0,
+                raw: " sep",
+                kind: DiffLineKind::Context,
+                old_lineno: i + 3,
+                new_lineno: i * 2 + 3,
+            });
+        }
+        match_longer_same_tail.push(FlatDiffLine {
+            file_idx: 0,
+            raw: "+   \tshared line with enough alnum",
+            kind: DiffLineKind::New,
+            old_lineno: 0,
+            new_lineno: 1202,
+        });
+        let tags_c2 = compute_move_tags(&match_longer_same_tail, ColorMovedMode::Zebra, ws_allow);
+        assert_eq!(tags_c2[0], MoveTag::OldMoved);
+        assert!(
+            tags_c2[1..match_longer_same_tail.len() - 1]
+                .iter()
+                .all(|&t| t == MoveTag::None)
+        );
+        assert_eq!(tags_c2[match_longer_same_tail.len() - 1], MoveTag::NewMoved);
+
+        // Subcase D1 (`cur.ws.len() == 512`, `mat.ws.len() == 513` `MatchLonger`) and
+        // Subcase D2 (`520 <-> 521` in both directions) must work without any depth cap.
+        let deep_tab_raws: Vec<String> = (1..=600)
+            .map(|k| format!("+{}shared line with enough alnum", "\t".repeat(k)))
+            .collect();
+        let old_d1 = format!("-{}shared line with enough alnum", " ".repeat(512));
+        let new_d1 = format!("+{}shared line with enough alnum", " ".repeat(513));
+        let mut fixture_d1 = Vec::with_capacity(600 * 2 + 4);
+        fixture_d1.push(FlatDiffLine {
+            file_idx: 0,
+            raw: old_d1.as_str(),
+            kind: DiffLineKind::Old,
+            old_lineno: 1,
+            new_lineno: 0,
+        });
+        fixture_d1.push(FlatDiffLine {
+            file_idx: 0,
+            raw: " anchor",
+            kind: DiffLineKind::Context,
+            old_lineno: 2,
+            new_lineno: 1,
+        });
+        for (i, raw) in deep_tab_raws.iter().enumerate() {
+            fixture_d1.push(FlatDiffLine {
+                file_idx: 0,
+                raw: raw.as_str(),
+                kind: DiffLineKind::New,
+                old_lineno: 0,
+                new_lineno: i * 2 + 2,
+            });
+            fixture_d1.push(FlatDiffLine {
+                file_idx: 0,
+                raw: " sep",
+                kind: DiffLineKind::Context,
+                old_lineno: i + 3,
+                new_lineno: i * 2 + 3,
+            });
+        }
+        fixture_d1.push(FlatDiffLine {
+            file_idx: 0,
+            raw: new_d1.as_str(),
+            kind: DiffLineKind::New,
+            old_lineno: 0,
+            new_lineno: 1202,
+        });
+        let tags_d1 = compute_move_tags(&fixture_d1, ColorMovedMode::Zebra, ws_allow);
+        assert_eq!(tags_d1[0], MoveTag::OldMoved);
+        assert!(
+            tags_d1[1..fixture_d1.len() - 1]
+                .iter()
+                .all(|&t| t == MoveTag::None)
+        );
+        assert_eq!(tags_d1[fixture_d1.len() - 1], MoveTag::NewMoved);
+
+        let old_d2_match = format!("-{}shared line with enough alnum", " ".repeat(520));
+        let new_d2_match = format!("+{}shared line with enough alnum", " ".repeat(521));
+        fixture_d1[0].raw = old_d2_match.as_str();
+        fixture_d1.last_mut().expect("last line").raw = new_d2_match.as_str();
+        let tags_d2_match = compute_move_tags(&fixture_d1, ColorMovedMode::Zebra, ws_allow);
+        assert_eq!(tags_d2_match[0], MoveTag::OldMoved);
+        assert!(
+            tags_d2_match[1..fixture_d1.len() - 1]
+                .iter()
+                .all(|&t| t == MoveTag::None)
+        );
+        assert_eq!(tags_d2_match[fixture_d1.len() - 1], MoveTag::NewMoved);
+
+        let old_d2_cur = format!("-{}shared line with enough alnum", " ".repeat(521));
+        let new_d2_cur = format!("+{}shared line with enough alnum", " ".repeat(520));
+        fixture_d1[0].raw = old_d2_cur.as_str();
+        fixture_d1.last_mut().expect("last line").raw = new_d2_cur.as_str();
+        let tags_d2_cur = compute_move_tags(&fixture_d1, ColorMovedMode::Zebra, ws_allow);
+        assert_eq!(tags_d2_cur[0], MoveTag::OldMoved);
+        assert!(
+            tags_d2_cur[1..fixture_d1.len() - 1]
+                .iter()
+                .all(|&t| t == MoveTag::None)
+        );
+        assert_eq!(tags_d2_cur[fixture_d1.len() - 1], MoveTag::NewMoved);
+    }
+
+    #[test]
+    fn compute_move_tags_zebra_bounds_low_alnum_rewind_replay_distance() {
+        let pairs = 300usize;
+        let mut flat = Vec::with_capacity(pairs * 4 + 2);
+        for i in 0..pairs {
+            flat.push(FlatDiffLine {
+                file_idx: 0,
+                raw: "-",
+                kind: DiffLineKind::Old,
+                old_lineno: i * 2 + 1,
+                new_lineno: 0,
+            });
+            flat.push(FlatDiffLine {
+                file_idx: 0,
+                raw: "-;",
+                kind: DiffLineKind::Old,
+                old_lineno: i * 2 + 2,
+                new_lineno: 0,
+            });
+        }
+        flat.push(FlatDiffLine {
+            file_idx: 0,
+            raw: "-!",
+            kind: DiffLineKind::Old,
+            old_lineno: pairs * 2 + 1,
+            new_lineno: 0,
+        });
+        flat.push(FlatDiffLine {
+            file_idx: 0,
+            raw: " context",
+            kind: DiffLineKind::Context,
+            old_lineno: pairs * 2 + 2,
+            new_lineno: 1,
+        });
+        for i in 0..pairs {
+            flat.push(FlatDiffLine {
+                file_idx: 0,
+                raw: "+",
+                kind: DiffLineKind::New,
+                old_lineno: 0,
+                new_lineno: i * 2 + 2,
+            });
+            flat.push(FlatDiffLine {
+                file_idx: 0,
+                raw: "+;",
+                kind: DiffLineKind::New,
+                old_lineno: 0,
+                new_lineno: i * 2 + 3,
+            });
+        }
+
+        let started_exact = Instant::now();
+        let tags_exact = compute_move_tags(&flat, ColorMovedMode::Zebra, ColorMovedWs::default());
+        let elapsed_exact = started_exact.elapsed();
+        assert!(
+            elapsed_exact < MAX_ZEBRA_LINEAR_TEST_BUDGET,
+            "exact low-alnum rewind took {elapsed_exact:?} (expected < {MAX_ZEBRA_LINEAR_TEST_BUDGET:?})"
+        );
+        assert!(tags_exact.iter().all(|&t| t == MoveTag::None));
+
+        let started_indent = Instant::now();
+        let tags_indent = compute_move_tags(
+            &flat,
+            ColorMovedMode::Zebra,
+            ColorMovedWs {
+                allow_indentation_change: true,
+                ..Default::default()
+            },
+        );
+        let elapsed_indent = started_indent.elapsed();
+        assert!(
+            elapsed_indent < MAX_ZEBRA_LINEAR_TEST_BUDGET,
+            "indent low-alnum rewind took {elapsed_indent:?} (expected < {MAX_ZEBRA_LINEAR_TEST_BUDGET:?})"
+        );
+        assert_eq!(tags_indent, tags_exact);
+
+        let (tracked_tags, work_steps) = compute_move_tags_zebra_indent_with_work(&flat, true);
+        assert_eq!(tracked_tags, tags_indent);
+        let max_linear_rewind_work =
+            (flat.len() * 5 + 256) * MAX_ZEBRA_INDENT_CANDIDATES + MAX_ZEBRA_INDENT_SCAN * 2;
+        assert!(
+            work_steps <= max_linear_rewind_work,
+            "low-alnum rewind exceeded O(n) replay distance work bound: {work_steps} > {max_linear_rewind_work}"
         );
     }
 
