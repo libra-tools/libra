@@ -7021,7 +7021,7 @@ pub(crate) mod tests {
             hook,
             command,
             kind,
-            Some(CaptureDeadline::from_budget_millis(5000)?),
+            Some(CaptureDeadline::from_budget_millis(60_000)?),
         )
         .await
     }

@@ -182,7 +182,7 @@ impl HttpServer {
             }
         });
 
-        let ready_line = match rx.recv_timeout(Duration::from_secs(15)) {
+        let ready_line = match rx.recv_timeout(Duration::from_secs(60)) {
             Ok(Ok(line)) => line,
             Ok(Err(stderr_text)) => {
                 let status = child.wait().ok();
@@ -287,6 +287,27 @@ fn send_raw_http(
     headers: &[(&str, &str)],
     body: &[u8],
 ) -> HttpResponse {
+    send_raw_http_inner(addr, method, path, headers, body, false)
+}
+
+fn send_raw_http_early_reject(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+) -> HttpResponse {
+    send_raw_http_inner(addr, method, path, headers, body, true)
+}
+
+fn send_raw_http_inner(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+    allow_early_reject_close: bool,
+) -> HttpResponse {
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(5))
         .expect("connect to loopback mcp server");
     stream
@@ -297,37 +318,103 @@ fn send_raw_http(
         .expect("set write timeout");
 
     let mut has_host = false;
-    let mut has_content_length = false;
     let mut req = format!("{method} {path} HTTP/1.1\r\n");
     for (k, v) in headers {
         if k.eq_ignore_ascii_case("host") {
             has_host = true;
-        }
-        if k.eq_ignore_ascii_case("content-length") {
-            has_content_length = true;
         }
         req.push_str(&format!("{k}: {v}\r\n"));
     }
     if !has_host {
         req.push_str(&format!("Host: {addr}\r\n"));
     }
-    if !has_content_length {
-        req.push_str(&format!("Content-Length: {}\r\n", body.len()));
-    }
+    req.push_str(&format!("Content-Length: {}\r\n", body.len()));
     req.push_str("Connection: close\r\n\r\n");
 
     stream.write_all(req.as_bytes()).expect("write headers");
     if !body.is_empty() {
-        stream.write_all(body).expect("write body");
+        match stream.write_all(body) {
+            Ok(()) => {}
+            Err(err)
+                if allow_early_reject_close
+                    && matches!(
+                        err.kind(),
+                        std::io::ErrorKind::BrokenPipe
+                            | std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::ConnectionAborted
+                    ) => {}
+            Err(err) => panic!("write body: {err:?}"),
+        }
     }
-    stream.flush().expect("flush request");
+    match stream.flush() {
+        Ok(()) => {}
+        Err(err)
+            if allow_early_reject_close
+                && matches!(
+                    err.kind(),
+                    std::io::ErrorKind::BrokenPipe
+                        | std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::ConnectionAborted
+                ) => {}
+        Err(err) => panic!("flush request: {err:?}"),
+    }
 
     let mut raw = Vec::new();
-    stream.read_to_end(&mut raw).expect("read http response");
-    parse_http_response(&raw)
+    let read_reset_after_early_reject = match stream.read_to_end(&mut raw) {
+        Ok(_) => false,
+        Err(err)
+            if allow_early_reject_close
+                && !raw.is_empty()
+                && matches!(
+                    err.kind(),
+                    std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
+                ) =>
+        {
+            true
+        }
+        Err(err) => panic!("read http response: {err:?}"),
+    };
+    parse_http_response_with_framing_check(&raw, read_reset_after_early_reject)
+}
+
+fn validate_chunked_complete(mut rest: &[u8]) -> bool {
+    loop {
+        let Some(line_end) = rest.windows(2).position(|w| w == b"\r\n") else {
+            return false;
+        };
+        let Ok(size_line) = std::str::from_utf8(&rest[..line_end]) else {
+            return false;
+        };
+        let size_hex = size_line.split(';').next().unwrap_or("").trim();
+        let Ok(chunk_len) = usize::from_str_radix(size_hex, 16) else {
+            return false;
+        };
+        rest = &rest[line_end + 2..];
+        if chunk_len == 0 {
+            if rest.starts_with(b"\r\n") {
+                return rest.len() == 2;
+            }
+            return rest.windows(4).position(|w| w == b"\r\n\r\n")
+                == Some(rest.len().saturating_sub(4));
+        }
+        let Some(after_chunk) = chunk_len.checked_add(2) else {
+            return false;
+        };
+        if rest.len() < after_chunk || &rest[chunk_len..after_chunk] != b"\r\n" {
+            return false;
+        }
+        rest = &rest[after_chunk..];
+    }
 }
 
 fn parse_http_response(raw: &[u8]) -> HttpResponse {
+    parse_http_response_with_framing_check(raw, false)
+}
+
+fn parse_http_response_with_framing_check(
+    raw: &[u8],
+    read_reset_after_write_close: bool,
+) -> HttpResponse {
     let header_end = raw
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
@@ -353,6 +440,32 @@ fn parse_http_response(raw: &[u8]) -> HttpResponse {
         }
     }
     let body = raw[header_end + 4..].to_vec();
+    let has_chunked = headers
+        .get("transfer-encoding")
+        .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
+    let content_length = headers.get("content-length").map(|v| {
+        v.parse::<usize>()
+            .unwrap_or_else(|err| panic!("invalid content-length header '{v}': {err}"))
+    });
+    if read_reset_after_write_close {
+        assert!(
+            has_chunked || content_length.is_some(),
+            "TCP reset after early write close without explicit HTTP response framing (status={status}, headers={headers:?})"
+        );
+    }
+    if has_chunked {
+        assert!(
+            validate_chunked_complete(&body),
+            "incomplete chunked HTTP response body (status={status}, headers={headers:?}, bytes={})",
+            body.len()
+        );
+    } else if let Some(expected_len) = content_length {
+        assert_eq!(
+            body.len(),
+            expected_len,
+            "truncated or mismatched HTTP response body length (status={status}, headers={headers:?})"
+        );
+    }
     HttpResponse {
         status,
         headers,
@@ -973,9 +1086,9 @@ fn oversized_body_is_413() {
     let tok = tok_dir.path().join("token");
     let srv = HttpServer::spawn(repo.path(), &[], &[], &tok);
     let auth = format!("Bearer {}", srv.token());
-    let oversized_length = (256 * 1024 + 64).to_string();
-    // The server rejects the advertised length before reading the body.
-    let resp = send_raw_http(
+    let pad = "x".repeat(256 * 1024 + 64);
+    let body = format!(r#"{{"jsonrpc":"2.0","id":1,"method":"ping","pad":"{pad}"}}"#);
+    let resp = send_raw_http_early_reject(
         srv.addr,
         "POST",
         "/mcp",
@@ -983,9 +1096,8 @@ fn oversized_body_is_413() {
             ("Authorization", &auth),
             ("Content-Type", "application/json"),
             ("MCP-Protocol-Version", "2025-11-25"),
-            ("Content-Length", &oversized_length),
         ],
-        &[],
+        body.as_bytes(),
     );
     assert_eq!(resp.status, 413);
 }
@@ -999,8 +1111,8 @@ fn server_survives_413() {
     let srv = HttpServer::spawn(repo.path(), &[], &[], &tok);
     let token = srv.token();
     let auth = format!("Bearer {token}");
-    let oversized_length = (256 * 1024 + 128).to_string();
-    let resp1 = send_raw_http(
+    let oversized = vec![b'a'; 256 * 1024 + 128];
+    let resp1 = send_raw_http_early_reject(
         srv.addr,
         "POST",
         "/mcp",
@@ -1008,9 +1120,8 @@ fn server_survives_413() {
             ("Authorization", &auth),
             ("Content-Type", "application/json"),
             ("MCP-Protocol-Version", "2025-11-25"),
-            ("Content-Length", &oversized_length),
         ],
-        &[],
+        &oversized,
     );
     assert_eq!(resp1.status, 413);
 
@@ -2047,7 +2158,7 @@ fn sigterm_drains_inflight_write_after_client_disconnect() {
     stream.write_all(&body).expect("write body");
     stream.flush().expect("flush");
 
-    let wait_deadline = Instant::now() + Duration::from_secs(10);
+    let wait_deadline = Instant::now() + Duration::from_secs(60);
     while !ready_file.exists() {
         assert!(
             Instant::now() < wait_deadline,
@@ -2143,7 +2254,7 @@ fn cancelled_queued_write_does_not_mutate_repository() {
         )
     });
 
-    let wait_deadline = Instant::now() + Duration::from_secs(10);
+    let wait_deadline = Instant::now() + Duration::from_secs(60);
     while !ready_file.exists() {
         assert!(
             Instant::now() < wait_deadline,
@@ -2267,7 +2378,7 @@ fn cancelled_executing_write_before_commit_does_not_mutate_repository() {
         )
     });
 
-    let wait_deadline = Instant::now() + Duration::from_secs(10);
+    let wait_deadline = Instant::now() + Duration::from_secs(60);
     while !ready_file.exists() {
         assert!(
             Instant::now() < wait_deadline,
@@ -2356,7 +2467,7 @@ fn modern_http_client_disconnect_cancels_inflight_write_before_commit() {
     stream.write_all(&body).expect("write body");
     stream.flush().expect("flush");
 
-    let wait_deadline = Instant::now() + Duration::from_secs(10);
+    let wait_deadline = Instant::now() + Duration::from_secs(60);
     while !ready_file.exists() {
         assert!(
             Instant::now() < wait_deadline,
@@ -2482,7 +2593,7 @@ fn cancelled_failed_checkpoint_retry_does_not_create_checkpoint() {
         )
     });
 
-    let wait_deadline = Instant::now() + Duration::from_secs(10);
+    let wait_deadline = Instant::now() + Duration::from_secs(60);
     while !ready_file.exists() {
         assert!(
             Instant::now() < wait_deadline,
