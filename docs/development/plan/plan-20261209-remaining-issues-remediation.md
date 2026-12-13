@@ -1,11 +1,11 @@
 # Remaining Open Issues & CI Closeout Remediation Plan（2026-12-09）
 
 > **计划日期**：2026-12-09；**基线**：`main@f74c8c8f`（基于 `6887ad8` + competitor audit `f74c8c8f`，`v0.30.806`，承接 `plan-20261205-open-issues-closeout.md` **203/203** 全清后的最后 4 个留置 Open Issues 深度核验结果）。
-> **覆盖留置 Open Issues（4 个）**：`#550`、`#686`、`#1052`、`#983`（另含动态 CI 修复卡 `R261209-07`、`R261209-08`、`R261209-09`、`R261209-10`、`R261209-11`、`R261209-12`、`R261209-13`、`R261209-14`、`R261209-15`、`R261209-16` 与 `R261209-17`）。
+> **覆盖留置 Open Issues（4 个）**：`#550`、`#686`、`#1052`、`#983`（另含动态 CI 修复卡 `R261209-07`、`R261209-08`、`R261209-09`、`R261209-10`、`R261209-11`、`R261209-12`、`R261209-13`、`R261209-14`、`R261209-15`、`R261209-16`、`R261209-17` 与 `R261209-18`）。
 > **明确不支持政策（用户确认，2026-12-09）**：`fetch-pack` 与顶层 `prune` 保持“确定不支持”（维持 `docs/development/gap/grit-gap.md` 与 `issues/481.md` `DEFER-04` 决策，不纳入本计划实现范围）。
 > **执行与关单策略**：全部新任务卡持续在本地开发、双后端（SQLite + pure-Redb）验证、文档与网站同步、Codex `VERDICT: PASS` 审核；待全部任务卡完成（含远端 CI 暴露问题的本地修复）后执行最终提交推送，待 GitHub Actions（`Check, Build and Test` + `CodeQL Advanced` + `CodeQL - Code Quality`）100% 全绿并发布 Release（含 `PM-24` 全部 5 条字面声明）后，严格按“正文 + 全部评论均有已完成任务卡”标准调用 `gh issue close` 关闭已完结 Issue，未满足条件者保持开启。
 
-## 任务卡总表（17 张）
+## 任务卡总表（18 张）
 
 | 卡片 | 关联 Issue | 优先级 | 类型 | 依赖 | 状态 | 标题 |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -26,6 +26,7 @@
 | `R261209-15` | CI (`21d8ff3a`) | `P0` | `ci_fix` | `R261209-14` | `done / locally-accepted` | 同步回放 `operation` 快照/视图的 `object-index` 批量标记、类型化锁竞争分类并锚定 `live_pipeline` 终端宽限测试截止时间，消除双运行器高负载竞态与超时 |
 | `R261209-16` | CI (`d1b28c5a`) | `P0` | `ci_fix` | `R261209-15` | `done / locally-accepted` | 保留持久化修复标记后将 `flush_object_index_batch_replayed` 非忙碌写拒绝归入调用失败计数而非中止前台命令，并跨 `spawn_blocking` 透传活跃 `IndexWorkScope` 与 `RetryBudgetHandle` |
 | `R261209-17` | CI (`6159cc4b`) | `P0` | `ci_fix` | `R261209-16` | `done / locally-accepted` | 放宽饱和运行器下的 `init_conversion` / `lease_tests` / `ignore_tests` 测试看门狗与 `#[cfg(test)]` 子代理未指定截止时间、同步收敛测试 `busy_timeout` 至 60s/30s，并将 `SubagentCaptureDeadline` / `SubagentDiscoveryDeadline` / `TracesMarkerDeadlineExceeded` 纳入 `capture::drain::is_retryable` |
+| `R261209-18` | CI (`477ac29d`) | `P0` | `ci_fix` | `R261209-17` | `done / locally-accepted` | 隔离 `http_test` `413` 提前拒绝专用辅助 `send_raw_http_early_reject` 与全路径 HTTP 响应帧校验、放宽就绪/预检屏障等待至 `60s`，并将 `live_checkpoint::tests::deliver` 测试超时由 `5s` 调整至 `60s` |
 
 ---
 
@@ -370,9 +371,30 @@
   - `crates/libra-ai/src/capture/drain.rs`：`is_retryable()` 补充 `crate::subagent_content::capture_deadline_exhausted(error)`、`SubagentDiscoveryDeadline`、`TracesMarkerDeadlineExceeded` 及 `"exceeded its command deadline"` 模式，保留 `SPOOL_REPLAY_CAPTURE_BUDGET = 30s` 不变；并在 `capture_spool_treats_deadline_expiration_as_retryable` 新增上述 3 类期限异常及非重试永久错误的否定断言。
 - **验收标准**：
   - [x] AC1: 本地通过 SQLite + Redb/Redb+queue 目标全套测试、`compat_agent_architecture_guard`（`65/65`）、`compat_matrix_alignment`（`32/32`）、`cargo +nightly fmt --all -- --check`、Redb/全特性 stable + nightly Clippy（`-D warnings`）、`cargo doc`、`cargo build --bin libra`，以及 Codex R33 只读终审（`P0: 0 · P1: 0 · P2: 0 · P3: 0`，`APPROVE`）。
-  - [ ] AC2: 签名提交推送 `main` 后，远端 `Check, Build and Test`（全部 15 个 Job）、`CodeQL Advanced` 与 `CodeQL - Code Quality` 100% 全绿，发布 GitHub Release `v0.30.806`（校验 `PM-24` 全部 5 条字面声明）且 `Build and Release to R2` 全绿，并严格关闭 414 个已完全解决 Issue（保持 `#983` OPEN）。
+  - [x] AC2: 签名提交推送 `main@477ac29d` 后，`Cancel superseded main Actions`（`48907774922`）、`CodeQL - Code Quality`（`48907774490`）、`CodeQL Advanced`（`48907774931`）、`compat-clippy`、`compat-redundancy`、`compat-rustfmt` 以及 `compat-offline-core-1/6` 至 `4/6` 全部通过（且 `2/6` 零失败、零抖动一次过）；`compat-offline-core-5/6`（`150675129332`，`3,656/3,658 passed, 0 flaky`）暴露的 2 项纯测试夹具失败已转 `R261209-18` 收口。
 - **验证回执（`/tmp/r261209_17_precheck.log`、`/tmp/r261209_17_precheck2.log`）**：
   - SQLite 定向：`command::init_conversion_test::` `29/29`、`subagent_content::tests::subagent_content_prune_repoints_current_source_leaf` `1/1`、`LIBRA_RUN_CAPTURE_TESTS=1 capture::drain::tests::` `4/4`、`reasoning_partial_outcome_reaches_actual_live_handlers` `1/1`、`subagent_content::tests::` `59/59`、`lease_tests::` `13/13`、`ignore_tests::` `12/12`、`db_migration_test branch_convergence::` `7/7`、`db_migration_test concurrent_` `6/6`、`agent_subagent_content_test` `6/6`、`compat_agent_architecture_guard` `65/65`、`compat_matrix_alignment` `32/32` 全绿；
   - Redb / Redb+queue 定向：`libra-core --features storage-redb` `lease_tests::` `13/13` & `ignore_tests::` `12/12`、`LIBRA_RUN_CAPTURE_TESTS=1 libra-ai --features storage-redb` & `--features storage-redb,storage-queue` `capture::drain::tests::` 各 `4/4`、`libra --features storage-redb,storage-queue` `command::init_conversion_test::` `29/29`、`libra-core` Redb clippy 与 `libra` Redb+queue clippy（`-D warnings`）全绿；
   - 末次编辑后终验：`cargo +nightly fmt --all -- --check`、`db_migration_test branch_convergence::` `7/7`、`db_migration_test concurrent_` `6/6`、workspace stable/nightly `clippy --all-targets --all-features -- -D warnings`、`RUSTDOCFLAGS="-D rustdoc::broken_intra_doc_links" cargo doc --no-deps --all-features` 与 `cargo build --bin libra` 均退出 0；
-  - Codex R33 只读审计（`codex_audit_r33.txt`）返回 `(P0: 0, P1: 0, P2: 0, P3: 0; total: 0) and APPROVE`（末次仅删去 `branch_convergence.rs` 无用 `connect` 导入并完成全量重测/Clippy）。
+  - Codex R33 只读审计（`codex_audit_r33.txt`）返回 `(P0: 0, P1: 0, P2: 0, P3: 0; total: 0) and APPROVE`（推送 `main@477ac29d` 后 `1/6..4/6` 与 CodeQL 全绿，`5/6` 仅余 2 项测试夹具失败移交 `R261209-18`）。
+
+---
+
+### [R261209-18] CI (`477ac29d`): 隔离 `http_test` `413` 提前拒绝辅助与全路径 HTTP 帧校验、放宽就绪/预检屏障等待，并上调 `live_checkpoint::tests::deliver` 超时至 60s
+
+- **Lifecycle**: `done` | **Acceptance**: `locally-accepted` | **Priority**: `P0` | **Kind**: `ci_fix` | **Depends on**: `R261209-17`
+- **触发问题（`48907775066` / Job `150675129332`，`/tmp/ci_48907775066_150675129332.log`，`3,658` 测运行 `3,656 passed / 0 flaky / 2 failed`）**：
+  1. `libra::agent_mcp_suite::http_test::oversized_body_is_413`（`tests/agent_mcp_suite/http_test.rs:315`，`3/3` 失败，`Broken pipe`）：`send_raw_http` 在写入请求头后分写 >256 KiB 请求体；当服务端根据 `Content-Length` 提前合法返回 `413 Payload Too Large` 并关闭连接时，`stream.write_all(body).expect(...)` 在读取缓冲区中已就绪的 `413` 响应前即因 `BrokenPipe` panic。
+  2. `libra-ai` `capture::live_checkpoint::tests::reasoning_actual_terminal_seal_then_store_preserves_owned_carrier`（`crates/libra-ai/src/capture/live_checkpoint.rs:7396`，`3/3` 失败，`capture checkpoint deadline elapsed before the write began`）：`#[cfg(test)]` 辅助函数 `deliver()`（`L7024`）使用硬编码 `CaptureDeadline::from_budget_millis(5000)`，在拉起真实 helper 二进制并执行检查点事务时受饱和负载影响超过 `5s`（同一测试后续 `replay_for_doctor` 已使用 `60s`）。
+- **修复内容（仅 2 个测试文件，0 生产代码改动）**：
+  - `tests/agent_mcp_suite/http_test.rs`：
+    - 经 Codex R34（发现宽容任意读取重置会掩盖截断 `200` 响应的 P1）与 R35（指出 loopback `SO_SNDBUF` 吸收完整 256 KiB 请求体后服务端提前关闭仍会触发只读端重置的 P2）迭代加固：抽取共享内核 `send_raw_http_inner(..., allow_early_reject_close)`，保留默认 `send_raw_http` 严格模式（`allow_early_reject_close = false`，写/刷/读任一步骤断连均立即 panic），并新增专用 `send_raw_http_early_reject`（`allow_early_reject_close = true`）仅用于 `oversized_body_is_413` 与 `server_survives_413`。
+    - 在 `parse_http_response` / `parse_http_response_with_framing_check`（配合 `validate_chunked_complete`）强制校验响应体 `Content-Length` 精确长度与 `Transfer-Encoding: chunked` 终结分块，且当 `early_reject` 路径发生读取重置时要求响应必须具备显式帧头且未截断。
+    - 将 `HttpServer::spawn` 就绪超时（`15s`）及 5 处 `ready_file` 轮询 `wait_deadline`（`10s`）统一放宽至 `60s`。
+  - `crates/libra-ai/src/capture/live_checkpoint.rs`：将 `#[cfg(test)] async fn deliver()`（`L7024`）预算由 `5_000ms` 放宽至 `60_000ms`。
+- **验收标准**：
+  - [x] AC1: 本地通过 SQLite + Redb+queue `agent_mcp_suite::http_test`、`live_checkpoint::tests::reasoning_`、`compat_agent_architecture_guard`（`65/65`）、`compat_matrix_alignment`（`32/32`）、`cargo +nightly fmt --all -- --check`、Redb+queue/workspace stable+nightly Clippy（`-D warnings`）、`cargo doc`、`cargo build --bin libra`，以及 Codex R36 只读终审（`P0: 0 · P1: 0 · P2: 0`，`VERDICT: PASS`）。
+  - [ ] AC2: 签名提交推送 `main` 后，远端 `Check, Build and Test`（全部 15 个 Job）、`CodeQL Advanced` 与 `CodeQL - Code Quality` 100% 全绿，发布 GitHub Release `v0.30.806`（校验 `PM-24` 全部 5 条字面声明）且 `Build and Release to R2` 全绿，并严格关闭 414 个已完全解决 Issue（保持 `#983` OPEN）。
+- **验证回执（`/tmp/r261209_18_precheck.log`、`/tmp/r261209_18_precheck3.log`）**：
+  - `libra-ai` SQLite `capture::live_checkpoint::tests::reasoning_` `6/6`（`precheck.log`）；末次 `http_test.rs` 终改后（`precheck3.log`）：`cargo +nightly fmt --all -- --check` PASS、SQLite `agent_mcp_suite::http_test::` `72/72`、`compat_agent_architecture_guard` `65/65`、`compat_matrix_alignment` `32/32`、Redb+queue `oversized_body_is_413` `1/1` 与 `server_survives_413` `1/1`、Redb+queue 与 workspace stable/nightly `clippy -D warnings`、`cargo doc --no-deps --all-features` 与 `cargo build --bin libra` 均退出 0；
+  - Codex 审计闭环：`codex_audit_r34.txt`（`P0:0 · P1:1 · P2:0`）-> `codex_audit_r35.txt`（`P0:0 · P1:0 · P2:1`）-> `codex_audit_r36.txt`（`P0: 0 · P1: 0 · P2: 0 · VERDICT: PASS`）。
