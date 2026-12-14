@@ -20,6 +20,8 @@ mod support;
 const CHILD_ENV: &str = "LIBRA_TEST_SCOPE_LEASE_CHILD";
 const READY_ENV: &str = "LIBRA_TEST_SCOPE_LEASE_READY";
 const CHILD_TEST: &str = "internal::operation::middleware::lease_tests::supervised_lease_child";
+const STARTUP_WATCHDOG_TIMEOUT: Duration = Duration::from_secs(120);
+const EXECUTION_WATCHDOG_TIMEOUT: Duration = Duration::from_secs(60);
 
 struct ChildGuard(Option<Child>);
 
@@ -81,11 +83,11 @@ fn run_case(name: &str, hold_external_lock: bool) {
     // When the existing production boundary runs, only this child may block.
     // Execution budget after ready must tolerate a saturated nextest host
     // (full suite still starves the child for >5s while keeping ready=true).
-    let startup_deadline = Instant::now() + Duration::from_secs(30);
+    let startup_deadline = Instant::now() + STARTUP_WATCHDOG_TIMEOUT;
     let mut execution_deadline = None;
     let status = loop {
         if execution_deadline.is_none() && ready_path.exists() {
-            execution_deadline = Some(Instant::now() + Duration::from_secs(30));
+            execution_deadline = Some(Instant::now() + EXECUTION_WATCHDOG_TIMEOUT);
         }
         let running = child.0.as_mut().expect("owned child");
         if let Some(status) = running.try_wait().expect("poll child") {
@@ -96,7 +98,7 @@ fn run_case(name: &str, hold_external_lock: bool) {
             running.wait().expect("reap stalled child");
             child.0.take();
             panic!(
-                "{name} exceeded startup/30-second execution watchdog; ready={}\nstdout:\n{}\nstderr:\n{}",
+                "{name} exceeded startup ({STARTUP_WATCHDOG_TIMEOUT:?}) / execution ({EXECUTION_WATCHDOG_TIMEOUT:?}) watchdog; ready={}\nstdout:\n{}\nstderr:\n{}",
                 ready_path.exists(),
                 fs::read_to_string(&stdout_path).expect("stdout"),
                 fs::read_to_string(&stderr_path).expect("stderr"),

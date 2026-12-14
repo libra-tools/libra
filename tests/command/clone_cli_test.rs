@@ -2048,3 +2048,54 @@ fn json_clone_init_output_isolation() {
         "json clone stderr should not contain fetch NDJSON progress, got: {stderr}"
     );
 }
+
+#[test]
+fn gic13_clone_template_empty_bare_and_long_path_warning() {
+    let temp = tempdir().unwrap();
+    let remote = create_remote_with_main(temp.path());
+
+    // TC-3565: `clone --template= --bare` succeeds with zero template hooks/exclude.
+    let bare_dest = temp.path().join("bare.git");
+    let output = run_libra(
+        &[
+            "clone",
+            "--template=",
+            "--bare",
+            remote.to_str().unwrap(),
+            bare_dest.to_str().unwrap(),
+        ],
+        temp.path(),
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!bare_dest.join("info/exclude").exists());
+
+    // ENAMETOOLONG (>10,000 char) template warns and still completes clone.
+    let long_tpl = "a".repeat(10_001);
+    let long_dest = temp.path().join("long-tpl-clone");
+    let long_out = run_libra(
+        &[
+            "clone",
+            &format!("--template={long_tpl}"),
+            remote.to_str().unwrap(),
+            long_dest.to_str().unwrap(),
+        ],
+        temp.path(),
+    );
+    assert_eq!(
+        long_out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&long_out.stderr)
+    );
+    let long_stderr = String::from_utf8_lossy(&long_out.stderr);
+    assert!(
+        long_stderr.contains("warning: templates not found in"),
+        "expected ENAMETOOLONG template warning, got: {long_stderr}"
+    );
+    assert!(long_dest.join(".libra").is_dir());
+}

@@ -111,7 +111,7 @@ pub fn render(s: &Desktop, cx: &Context<Desktop>, p: &Palette) -> AnyElement {
                                 .child(div().flex_1())
                                 .child(action("copy-path", "Copy path", false, cx)),
                         )
-                        .child(code(preview.1).flex_1()),
+                        .child(code(preview.1).expand()),
                 ),
         )
         .child(

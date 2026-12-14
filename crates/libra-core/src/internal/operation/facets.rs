@@ -6,14 +6,14 @@
 //! facet persists the original bytes rather than reconstructing an Index, so
 //! intent-to-add, skip-worktree, assume-unchanged, and stat bits survive.
 
-use std::io::Read;
-
 use git_internal::{hash::ObjectHash, internal::object::types::ObjectType};
 use serde_json::json;
 
 use super::{
     FacetCapture, FacetCaptureCtx, FacetDiff, FacetError, FacetName, FacetRegistry,
-    FacetRestoreCtx, RestorePolicy, facet::StateFacet,
+    FacetRestoreCtx, RestorePolicy,
+    facet::StateFacet,
+    snapshot::{IndexReadError, read_index_nofollow_bounded},
 };
 use crate::{
     internal::{sequencer, sparse, worktree_scope::RequestScope},
@@ -29,11 +29,21 @@ const MAX_RAW_INDEX_BYTES: u64 = 512 * 1024 * 1024;
 pub struct RawIndexFacet {
     scope: RequestScope,
     storage: ClientStorage,
+    max_bytes: u64,
 }
 
 impl RawIndexFacet {
     pub fn new(scope: RequestScope, storage: ClientStorage) -> Self {
-        Self { scope, storage }
+        Self {
+            scope,
+            storage,
+            max_bytes: MAX_RAW_INDEX_BYTES,
+        }
+    }
+
+    pub(super) fn with_max_bytes(mut self, max_bytes: u64) -> Self {
+        self.max_bytes = max_bytes;
+        self
     }
 }
 
@@ -49,20 +59,15 @@ impl StateFacet for RawIndexFacet {
     }
 
     fn capture(&self, _ctx: &FacetCaptureCtx) -> Result<FacetCapture, FacetError> {
-        let (present, bytes) = match std::fs::File::open(self.scope.gitdir.join("index")) {
-            Ok(file) => {
-                let mut bytes = Vec::new();
-                file.take(MAX_RAW_INDEX_BYTES.saturating_add(1))
-                    .read_to_end(&mut bytes)
-                    .map_err(|error| FacetError::Capture(error.to_string()))?;
-                if bytes.len() as u64 > MAX_RAW_INDEX_BYTES {
-                    return Err(FacetError::Capture(
-                        "raw index exceeds snapshot byte budget".to_string(),
-                    ));
-                }
-                (true, bytes)
+        let index_path = self.scope.gitdir.join("index");
+        let (present, bytes) = match read_index_nofollow_bounded(&index_path, self.max_bytes) {
+            Ok(Some(opened)) => (true, opened.bytes),
+            Ok(None) => (false, Vec::new()),
+            Err(IndexReadError::Io(detail)) => {
+                return Err(FacetError::Capture(format!(
+                    "failed to read index: {detail}"
+                )));
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (false, Vec::new()),
             Err(error) => return Err(FacetError::Capture(error.to_string())),
         };
         let oid = ObjectHash::from_type_and_data(ObjectType::Blob, &bytes);
@@ -324,8 +329,19 @@ pub fn registry_for_scope(
     scope: RequestScope,
     storage: ClientStorage,
 ) -> Result<FacetRegistry, FacetError> {
+    registry_for_scope_with_max_index_bytes(scope, storage, MAX_RAW_INDEX_BYTES)
+}
+
+pub(super) fn registry_for_scope_with_max_index_bytes(
+    scope: RequestScope,
+    storage: ClientStorage,
+    max_index_bytes: u64,
+) -> Result<FacetRegistry, FacetError> {
     let mut registry = FacetRegistry::new();
-    registry.register(Box::new(RawIndexFacet::new(scope.clone(), storage.clone())))?;
+    registry.register(Box::new(
+        RawIndexFacet::new(scope.clone(), storage.clone())
+            .with_max_bytes(max_index_bytes.min(MAX_RAW_INDEX_BYTES)),
+    ))?;
     registry.register(Box::new(SequencerFacet::new(
         scope.clone(),
         storage.clone(),

@@ -43,6 +43,12 @@ pub struct RefreshOptions {
     /// executable-bit-only change counts as "needs update" (git never
     /// silently syncs the mode during a refresh).
     pub file_mode: bool,
+    /// `--really-refresh`: re-check entries marked assume-unchanged (`CE_VALID`)
+    /// against the working tree instead of skipping them. When an
+    /// assume-unchanged entry differs from the working tree, its `CE_VALID` bit
+    /// is cleared and it is reported as needing update (matching Git's
+    /// `REFRESH_IGNORE_CE_VALID`).
+    pub ignore_valid: bool,
 }
 
 impl RefreshOptions {
@@ -1049,15 +1055,24 @@ pub fn refresh_candidates(
         }
         // Snapshot the stage-0 fields; `IndexEntry` is not `Clone`, and the
         // refresh decision must not hold the index borrow while hashing.
-        let Some((mode, hash, skip_worktree)) = index
-            .get(name, 0)
-            .map(|entry| (entry.mode, entry.hash, entry.flags.skip_worktree))
-        else {
+        let Some((mode, hash, skip_worktree, assume_valid)) = index.get(name, 0).map(|entry| {
+            (
+                entry.mode,
+                entry.hash,
+                entry.flags.skip_worktree,
+                entry.flags.assume_valid,
+            )
+        }) else {
             continue;
         };
-        crate::utils::index_ext::clear_assume_valid(index, name, 0);
         if skip_worktree {
             // CE_SKIP_WORKTREE: the user promised the worktree copy is good.
+            continue;
+        }
+        if assume_valid && !options.ignore_valid {
+            // CE_VALID (`--assume-unchanged`): `--refresh` trusts the entry
+            // without touching the working tree or clearing the bit; only
+            // `--really-refresh` (`ignore_valid = true`) re-checks it.
             continue;
         }
 
@@ -1067,6 +1082,9 @@ pub fn refresh_candidates(
             Err(_) => {
                 if options.ignore_missing {
                     continue;
+                }
+                if assume_valid {
+                    crate::utils::index_ext::clear_assume_valid(index, name, 0);
                 }
                 if !options.quiet {
                     report.missing.push(candidate.clone());
@@ -1087,6 +1105,9 @@ pub fn refresh_candidates(
             0o100000
         };
         if disk_type != mode & 0o170000 {
+            if assume_valid {
+                crate::utils::index_ext::clear_assume_valid(index, name, 0);
+            }
             if !options.quiet {
                 report.needs_update.push(candidate.clone());
                 report
@@ -1100,6 +1121,9 @@ pub fn refresh_candidates(
         if options.file_mode && disk_type == 0o100000 {
             let disk_exec = is_executable(&metadata);
             if disk_exec != (mode & 0o111 != 0) {
+                if assume_valid {
+                    crate::utils::index_ext::clear_assume_valid(index, name, 0);
+                }
                 if !options.quiet {
                     report.needs_update.push(candidate.clone());
                     report
@@ -1119,16 +1143,21 @@ pub fn refresh_candidates(
         }
         // Stat changed: re-hash with the REAL blob hash (LFS/symlink aware).
         // Only a matching hash refreshes the stat; a differing one reports
-        // needs-update without touching the entry.
+        // needs-update without touching the entry (clearing CE_VALID under
+        // `--really-refresh`).
         match crate::command::calc_file_blob_hash(&absolute) {
             Ok(actual) if actual == hash => {
-                // Refresh: keep mode/hash/flags, take the fresh stat fields.
+                // Refresh: keep mode/hash/flags (including assume_valid), take
+                // the fresh stat fields.
                 let mut refreshed = IndexEntry::new(&metadata, hash, name.to_string());
                 refreshed.mode = mode;
                 crate::utils::index_ext::update_preserving_flags(index, refreshed);
                 report.refreshed.push(candidate.clone());
             }
             _ => {
+                if assume_valid {
+                    crate::utils::index_ext::clear_assume_valid(index, name, 0);
+                }
                 if !options.quiet {
                     report.needs_update.push(candidate.clone());
                     report

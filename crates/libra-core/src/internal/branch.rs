@@ -557,6 +557,242 @@ impl Branch {
         Ok(resolved)
     }
 
+    /// List all arbitrary `refs/*` generic direct references stored in the
+    /// dedicated `generic_reference` table on an open SQLite connection/transaction
+    /// (`RBT-02`, `RBT-03`).
+    pub async fn list_generic_refs_result_with_conn<C>(
+        db: &C,
+    ) -> Result<Vec<(String, ObjectHash)>, BranchStoreError>
+    where
+        C: ConnectionTrait,
+    {
+        let stmt = Statement::from_string(
+            db.get_database_backend(),
+            "SELECT name, target_oid FROM generic_reference ORDER BY name ASC".to_string(),
+        );
+        let rows = match db.query_all_raw(stmt).await {
+            Ok(rows) => rows,
+            Err(err) if err.to_string().contains("no such table: generic_reference") => {
+                return Ok(Vec::new());
+            }
+            Err(err) => return Err(BranchStoreError::Query(err.to_string())),
+        };
+
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let name: String = row
+                .try_get_by_index(0)
+                .map_err(|err| BranchStoreError::Query(err.to_string()))?;
+            let commit_str: String = row
+                .try_get_by_index(1)
+                .map_err(|err| BranchStoreError::Query(err.to_string()))?;
+            let commit =
+                crate::internal::object_format::parse_repo_oid(&commit_str).map_err(|err| {
+                    BranchStoreError::Corrupt {
+                        name: name.clone(),
+                        detail: err.to_string(),
+                    }
+                })?;
+            out.push((name, commit));
+        }
+        Ok(out)
+    }
+
+    /// List all arbitrary `refs/*` generic direct references from a [`crate::storage::GitStore`].
+    pub async fn list_generic_refs_result_with_store(
+        store: &dyn crate::storage::GitStore,
+    ) -> Result<Vec<(String, ObjectHash)>, BranchStoreError> {
+        let rows = store
+            .list_generic_refs()
+            .await
+            .map_err(|err| BranchStoreError::Query(err.to_string()))?;
+        let mut out = Vec::with_capacity(rows.len());
+        for (name, commit_str) in rows {
+            let commit =
+                crate::internal::object_format::parse_repo_oid(&commit_str).map_err(|err| {
+                    BranchStoreError::Corrupt {
+                        name: name.clone(),
+                        detail: err.to_string(),
+                    }
+                })?;
+            out.push((name, commit));
+        }
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(out)
+    }
+
+    /// List all arbitrary `refs/*` generic direct references across both SQLite and Redb.
+    pub async fn list_generic_refs_result() -> Result<Vec<(String, ObjectHash)>, BranchStoreError> {
+        match crate::storage::runtime::detect_current_repo_backend()
+            .map_err(|err| BranchStoreError::Query(err.to_string()))?
+        {
+            crate::storage::StorageBackendKind::Sqlite => {
+                let db_conn = get_db_conn_instance().await;
+                Self::list_generic_refs_result_with_conn(&db_conn).await
+            }
+            crate::storage::StorageBackendKind::Redb => {
+                let store = crate::storage::runtime::open_current_git_store_read_only()
+                    .await
+                    .map_err(|err| BranchStoreError::Query(err.to_string()))?;
+                Self::list_generic_refs_result_with_store(store.as_ref()).await
+            }
+        }
+    }
+
+    /// Point-lookup one generic `refs/*` direct reference on an open SQLite connection.
+    pub async fn find_generic_ref_result_with_conn<C>(
+        db: &C,
+        name: &str,
+    ) -> Result<Option<ObjectHash>, BranchStoreError>
+    where
+        C: ConnectionTrait,
+    {
+        let stmt = Statement::from_sql_and_values(
+            db.get_database_backend(),
+            "SELECT target_oid FROM generic_reference WHERE name = ? LIMIT 1",
+            [name.into()],
+        );
+        let row = match db.query_one_raw(stmt).await {
+            Ok(row) => row,
+            Err(err) if err.to_string().contains("no such table: generic_reference") => {
+                return Ok(None);
+            }
+            Err(err) => return Err(BranchStoreError::Query(err.to_string())),
+        };
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let commit_str: String = row
+            .try_get_by_index(0)
+            .map_err(|err| BranchStoreError::Query(err.to_string()))?;
+        let commit =
+            crate::internal::object_format::parse_repo_oid(&commit_str).map_err(|err| {
+                BranchStoreError::Corrupt {
+                    name: name.to_string(),
+                    detail: err.to_string(),
+                }
+            })?;
+        Ok(Some(commit))
+    }
+
+    /// Point-lookup one generic `refs/*` direct reference from a [`crate::storage::GitStore`].
+    pub async fn find_generic_ref_result_with_store(
+        store: &dyn crate::storage::GitStore,
+        name: &str,
+    ) -> Result<Option<ObjectHash>, BranchStoreError> {
+        let Some(commit_str) = store
+            .get_generic_ref(name)
+            .await
+            .map_err(|err| BranchStoreError::Query(err.to_string()))?
+        else {
+            return Ok(None);
+        };
+        let commit =
+            crate::internal::object_format::parse_repo_oid(&commit_str).map_err(|err| {
+                BranchStoreError::Corrupt {
+                    name: name.to_string(),
+                    detail: err.to_string(),
+                }
+            })?;
+        Ok(Some(commit))
+    }
+
+    /// Point-lookup one generic `refs/*` direct reference across both SQLite and Redb.
+    pub async fn find_generic_ref_result(
+        name: &str,
+    ) -> Result<Option<ObjectHash>, BranchStoreError> {
+        match crate::storage::runtime::detect_current_repo_backend()
+            .map_err(|err| BranchStoreError::Query(err.to_string()))?
+        {
+            crate::storage::StorageBackendKind::Sqlite => {
+                let db_conn = get_db_conn_instance().await;
+                Self::find_generic_ref_result_with_conn(&db_conn, name).await
+            }
+            crate::storage::StorageBackendKind::Redb => {
+                let store = crate::storage::runtime::open_current_git_store_read_only()
+                    .await
+                    .map_err(|err| BranchStoreError::Query(err.to_string()))?;
+                Self::find_generic_ref_result_with_store(store.as_ref(), name).await
+            }
+        }
+    }
+
+    /// List ALL remote-tracking branches across every remote present in the ref
+    /// store (including remotes that have no `remote.<name>.*` config entry,
+    /// e.g. created via `libra update-ref refs/remotes/<r>/<branch> <oid>`).
+    pub async fn list_all_remote_branches_result_with_conn<C>(
+        db: &C,
+    ) -> Result<Vec<Self>, BranchStoreError>
+    where
+        C: ConnectionTrait,
+    {
+        let rows = reference::Entity::find()
+            .filter(reference::Column::Kind.eq(reference::ConfigKind::Branch))
+            .filter(reference::Column::Remote.is_not_null())
+            .all(db)
+            .await
+            .map_err(|err| BranchStoreError::Query(err.to_string()))?;
+
+        let mut resolved = Vec::new();
+        for row in rows {
+            if let Some(branch) = branch_from_model(row)? {
+                resolved.push(branch);
+            }
+        }
+        Ok(resolved)
+    }
+
+    /// List ALL remote-tracking branches across every remote from a [`crate::storage::GitStore`].
+    pub async fn list_all_remote_branches_result_with_store(
+        store: &dyn crate::storage::GitStore,
+    ) -> Result<Vec<Self>, BranchStoreError> {
+        let records = store
+            .list_refs(None)
+            .await
+            .map_err(|err| BranchStoreError::Query(err.to_string()))?;
+        let mut out = Vec::new();
+        for rec in records {
+            let crate::storage::RefKey::RemoteBranch { remote, name } = rec.key else {
+                continue;
+            };
+            let crate::storage::RefTarget::Direct(commit_str) = rec.target else {
+                continue;
+            };
+            let commit =
+                crate::internal::object_format::parse_repo_oid(&commit_str).map_err(|err| {
+                    BranchStoreError::Corrupt {
+                        name: name.clone(),
+                        detail: err.to_string(),
+                    }
+                })?;
+            out.push(Self {
+                name,
+                commit,
+                remote: Some(remote),
+            });
+        }
+        Ok(out)
+    }
+
+    /// List ALL remote-tracking branches across every remote (configured or
+    /// unconfigured) across both SQLite and Redb.
+    pub async fn list_all_remote_branches_result() -> Result<Vec<Self>, BranchStoreError> {
+        match crate::storage::runtime::detect_current_repo_backend()
+            .map_err(|err| BranchStoreError::Query(err.to_string()))?
+        {
+            crate::storage::StorageBackendKind::Sqlite => {
+                let db_conn = get_db_conn_instance().await;
+                Self::list_all_remote_branches_result_with_conn(&db_conn).await
+            }
+            crate::storage::StorageBackendKind::Redb => {
+                let store = crate::storage::runtime::open_current_git_store_read_only()
+                    .await
+                    .map_err(|err| BranchStoreError::Query(err.to_string()))?;
+                Self::list_all_remote_branches_result_with_store(store.as_ref()).await
+            }
+        }
+    }
+
     /// Check whether `candidate` has a D/F ref-namespace conflict with any
     /// existing branch in the same `(remote)` namespace on an open SQLite
     /// connection/transaction.
@@ -719,7 +955,9 @@ impl Branch {
                 let mut resolved = Vec::new();
                 for branch in branches {
                     match branch_from_model(branch) {
-                        Ok(Some(branch)) => resolved.push(branch),
+                        Ok(Some(branch)) => {
+                            resolved.push(branch);
+                        }
                         Ok(None) => {}
                         Err(error) => {
                             tracing::warn!(
@@ -1059,11 +1297,227 @@ impl Branch {
     }
 
     /// Branch lookup that falls back to a one-level `refs/heads/<name>`
-    /// symbolic reference (`symbolic_ref`), used only by `checkout`.
+    /// Resolve any canonical `refs/...` name (direct branch, remote branch,
+    /// remote HEAD, tag, generic `refs/*`, or multi-hop symbolic ref chain up
+    /// to 32 hops) to its target object hash on an open SQLite connection.
     ///
-    /// The symbol's target must be a local entity branch or a remote-tracking
-    /// branch; a target that is itself symbolic is treated as missing (chain
-    /// resolution is deferred to `DEFER-PM-02`).
+    /// Dangling or cyclic symbolic refs return `Ok(None)`.
+    pub async fn resolve_full_ref_oid_result_with_conn<C>(
+        db: &C,
+        full_ref: &str,
+    ) -> Result<Option<ObjectHash>, BranchStoreError>
+    where
+        C: ConnectionTrait,
+    {
+        if !full_ref.starts_with("refs/") {
+            return Ok(None);
+        }
+        let mut cur = full_ref.to_string();
+        let mut visited = std::collections::HashSet::new();
+        for _ in 0..32 {
+            if !visited.insert(cur.clone()) {
+                return Ok(None);
+            }
+            if let Some(target) = query_symbolic_ref_target(db, &cur)
+                .await
+                .map_err(|err| BranchStoreError::Query(err.to_string()))?
+            {
+                cur = target;
+                continue;
+            }
+            if let Some(local) = cur.strip_prefix("refs/heads/") {
+                return Ok(Self::find_branch_result_with_conn(db, local, None)
+                    .await?
+                    .map(|b| b.commit));
+            }
+            if let Some(rest) = cur.strip_prefix("refs/remotes/") {
+                if let Some((target_remote, target_branch)) = rest.split_once('/') {
+                    if target_branch == "HEAD" && !target_remote.is_empty() {
+                        match crate::internal::head::Head::remote_current_result_with_conn(
+                            db,
+                            target_remote,
+                        )
+                        .await?
+                        {
+                            Some(crate::internal::head::Head::Detached(oid)) => {
+                                return Ok(Some(oid));
+                            }
+                            Some(crate::internal::head::Head::Branch(next_branch)) => {
+                                cur = if next_branch.starts_with("refs/") {
+                                    next_branch
+                                } else {
+                                    format!("refs/remotes/{target_remote}/{next_branch}")
+                                };
+                                continue;
+                            }
+                            None => return Ok(None),
+                        }
+                    }
+                    // Also check direct remote branch (including multi-segment remote names).
+                    if let Some(b) =
+                        Self::find_branch_result_with_conn(db, target_branch, Some(target_remote))
+                            .await?
+                    {
+                        return Ok(Some(b.commit));
+                    }
+                }
+                return Self::find_generic_ref_result_with_conn(db, &cur).await;
+            }
+            if cur.starts_with("refs/tags/") {
+                if let Some(row) = reference::Entity::find()
+                    .filter(reference::Column::Kind.eq(reference::ConfigKind::Tag))
+                    .filter(reference::Column::Remote.is_null())
+                    .filter(reference::Column::Name.eq(cur.as_str()))
+                    .one(db)
+                    .await
+                    .map_err(|err| BranchStoreError::Query(err.to_string()))?
+                {
+                    let Some(commit_str) = row.commit else {
+                        return Ok(None);
+                    };
+                    let oid = crate::internal::object_format::parse_repo_oid(&commit_str).map_err(
+                        |err| BranchStoreError::Corrupt {
+                            name: cur.clone(),
+                            detail: err.to_string(),
+                        },
+                    )?;
+                    return Ok(Some(oid));
+                }
+                return Ok(None);
+            }
+            return Self::find_generic_ref_result_with_conn(db, &cur).await;
+        }
+        Ok(None)
+    }
+
+    /// Dual-backend counterpart of [`Branch::resolve_full_ref_oid_result_with_conn`].
+    pub async fn resolve_full_ref_oid_result(
+        full_ref: &str,
+    ) -> Result<Option<ObjectHash>, BranchStoreError> {
+        if !full_ref.starts_with("refs/") {
+            return Ok(None);
+        }
+        match crate::storage::runtime::detect_current_repo_backend()
+            .map_err(|err| BranchStoreError::Query(err.to_string()))?
+        {
+            crate::storage::StorageBackendKind::Sqlite => {
+                let db_conn = get_db_conn_instance().await;
+                Self::resolve_full_ref_oid_result_with_conn(&db_conn, full_ref).await
+            }
+            crate::storage::StorageBackendKind::Redb => {
+                let store = crate::storage::runtime::open_current_git_store_read_only()
+                    .await
+                    .map_err(|err| BranchStoreError::Query(err.to_string()))?;
+                let mut cur = full_ref.to_string();
+                let mut visited = std::collections::HashSet::new();
+                let sym_map: std::collections::HashMap<String, String> = store
+                    .list_symbolic_refs(None)
+                    .await
+                    .map_err(|err| BranchStoreError::Query(err.to_string()))?
+                    .into_iter()
+                    .collect();
+                for _ in 0..32 {
+                    if !visited.insert(cur.clone()) {
+                        return Ok(None);
+                    }
+                    if let Some(target) = sym_map.get(&cur) {
+                        cur = target.clone();
+                        continue;
+                    }
+                    if let Some(local) = cur.strip_prefix("refs/heads/") {
+                        return Ok(Self::find_branch_result_with_store(
+                            store.as_ref(),
+                            local,
+                            None,
+                        )
+                        .await?
+                        .map(|b| b.commit));
+                    }
+                    if let Some(rest) = cur.strip_prefix("refs/remotes/") {
+                        if let Some((target_remote, target_branch)) = rest.split_once('/') {
+                            if target_branch == "HEAD" && !target_remote.is_empty() {
+                                match crate::internal::head::Head::remote_current_result_with_store(
+                                    store.as_ref(),
+                                    target_remote,
+                                )
+                                .await?
+                                {
+                                    Some(crate::internal::head::Head::Detached(oid)) => {
+                                        return Ok(Some(oid));
+                                    }
+                                    Some(crate::internal::head::Head::Branch(next_branch)) => {
+                                        cur = if next_branch.starts_with("refs/") {
+                                            next_branch
+                                        } else {
+                                            format!("refs/remotes/{target_remote}/{next_branch}")
+                                        };
+                                        continue;
+                                    }
+                                    None => return Ok(None),
+                                }
+                            }
+                            if let Some(b) = Self::find_branch_result_with_store(
+                                store.as_ref(),
+                                target_branch,
+                                Some(target_remote),
+                            )
+                            .await?
+                            {
+                                return Ok(Some(b.commit));
+                            }
+                        }
+                        if let Some(raw_oid) = store
+                            .get_generic_ref(&cur)
+                            .await
+                            .map_err(|err| BranchStoreError::Query(err.to_string()))?
+                        {
+                            let oid = crate::internal::object_format::parse_repo_oid(&raw_oid)
+                                .map_err(|err| BranchStoreError::Corrupt {
+                                    name: cur.clone(),
+                                    detail: err.to_string(),
+                                })?;
+                            return Ok(Some(oid));
+                        }
+                        return Ok(None);
+                    }
+                    if cur.starts_with("refs/tags/") {
+                        let key = crate::storage::RefKey::Tag { name: cur.clone() };
+                        if let Some(crate::storage::RefTarget::Direct(raw_oid)) = store
+                            .get_ref(&key)
+                            .await
+                            .map_err(|err| BranchStoreError::Query(err.to_string()))?
+                        {
+                            let oid = crate::internal::object_format::parse_repo_oid(&raw_oid)
+                                .map_err(|err| BranchStoreError::Corrupt {
+                                    name: cur.clone(),
+                                    detail: err.to_string(),
+                                })?;
+                            return Ok(Some(oid));
+                        }
+                        return Ok(None);
+                    }
+                    if let Some(raw_oid) = store
+                        .get_generic_ref(&cur)
+                        .await
+                        .map_err(|err| BranchStoreError::Query(err.to_string()))?
+                    {
+                        let oid = crate::internal::object_format::parse_repo_oid(&raw_oid)
+                            .map_err(|err| BranchStoreError::Corrupt {
+                                name: cur.clone(),
+                                detail: err.to_string(),
+                            })?;
+                        return Ok(Some(oid));
+                    }
+                    return Ok(None);
+                }
+                Ok(None)
+            }
+        }
+    }
+
+    /// Branch lookup that falls back to a `refs/heads/<name>` symbolic
+    /// reference chain (up to 32 hops across local branches, remote-tracking
+    /// branches, remote HEAD, and generic `refs/*`), used by `checkout`.
     pub async fn find_branch_or_symref_result_with_conn<C>(
         db: &C,
         branch_name: &str,
@@ -1078,23 +1532,21 @@ impl Branch {
         if remote.is_some() {
             return Ok(None);
         }
-        let Some(target) = query_symbolic_ref_target(db, &format!("refs/heads/{branch_name}"))
+        let full_ref = format!("refs/heads/{branch_name}");
+        let Some(target) = query_symbolic_ref_target(db, &full_ref)
             .await
             .map_err(|err| BranchStoreError::Query(err.to_string()))?
         else {
             return Ok(None);
         };
-        if let Some(local) = target.strip_prefix("refs/heads/") {
-            return Self::find_branch_result_with_conn(db, local, None).await;
-        }
-        if let Some(rest) = target.strip_prefix("refs/remotes/") {
-            let Some((target_remote, target_branch)) = rest.split_once('/') else {
-                return Ok(None);
-            };
-            return Self::find_branch_result_with_conn(db, target_branch, Some(target_remote))
-                .await;
-        }
-        Ok(None)
+        let Some(commit) = Self::resolve_full_ref_oid_result_with_conn(db, &target).await? else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            name: branch_name.to_string(),
+            commit,
+            remote: None,
+        }))
     }
 
     /// Pool-acquiring counterpart of
@@ -1103,60 +1555,21 @@ impl Branch {
         branch_name: &str,
         remote: Option<&str>,
     ) -> Result<Option<Self>, BranchStoreError> {
-        match crate::storage::runtime::detect_current_repo_backend()
-            .map_err(|err| BranchStoreError::Query(err.to_string()))?
-        {
-            crate::storage::StorageBackendKind::Sqlite => {
-                let db_conn = get_db_conn_instance().await;
-                Self::find_branch_or_symref_result_with_conn(&db_conn, branch_name, remote).await
-            }
-            crate::storage::StorageBackendKind::Redb => {
-                let store = crate::storage::runtime::open_current_git_store_read_only()
-                    .await
-                    .map_err(|err| BranchStoreError::Query(err.to_string()))?;
-                if let Some(branch) =
-                    Self::find_branch_result_with_store(store.as_ref(), branch_name, remote).await?
-                {
-                    return Ok(Some(branch));
-                }
-                if remote.is_some() {
-                    return Ok(None);
-                }
-                #[cfg(feature = "storage-redb")]
-                {
-                    let storage_dir = crate::storage::runtime::current_repo_storage_dir()
-                        .map_err(|err| BranchStoreError::Query(err.to_string()))?;
-                    let git_path =
-                        crate::storage::runtime::resolve_repo_git_redb_path(&storage_dir)
-                            .map_err(|err| BranchStoreError::Query(err.to_string()))?;
-                    let redb_store = crate::storage::RedbGitStore::open_read_only(&git_path)
-                        .map_err(|err| BranchStoreError::Query(err.to_string()))?;
-                    let Some(target) = redb_store
-                        .get_symbolic_ref(&format!("refs/heads/{branch_name}"), None)
-                        .await
-                        .map_err(|err| BranchStoreError::Query(err.to_string()))?
-                    else {
-                        return Ok(None);
-                    };
-                    if let Some(local) = target.strip_prefix("refs/heads/") {
-                        return Self::find_branch_result_with_store(store.as_ref(), local, None)
-                            .await;
-                    }
-                    if let Some(rest) = target.strip_prefix("refs/remotes/") {
-                        let Some((target_remote, target_branch)) = rest.split_once('/') else {
-                            return Ok(None);
-                        };
-                        return Self::find_branch_result_with_store(
-                            store.as_ref(),
-                            target_branch,
-                            Some(target_remote),
-                        )
-                        .await;
-                    }
-                }
-                Ok(None)
-            }
+        if let Some(branch) = Self::find_branch_result(branch_name, remote).await? {
+            return Ok(Some(branch));
         }
+        if remote.is_some() {
+            return Ok(None);
+        }
+        let full_ref = format!("refs/heads/{branch_name}");
+        let Some(commit) = Self::resolve_full_ref_oid_result(&full_ref).await? else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            name: branch_name.to_string(),
+            commit,
+            remote: None,
+        }))
     }
 
     /// Pool-acquiring counterpart of [`Branch::find_branch_result_with_conn`].

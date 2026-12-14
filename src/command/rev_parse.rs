@@ -1,16 +1,21 @@
 //! Implements `rev-parse` to resolve revision names and print basic repository paths.
 
 use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    ffi::OsString,
     fs,
     io::{self, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
-use clap::Parser;
+use clap::{CommandFactory, Parser};
 use git_internal::hash::ObjectHash;
 use serde::Serialize;
 
 use crate::{
+    command::rev_list_input::{
+        normalize_full_ref_glob, normalize_short_ref_glob, ref_is_hidden, wildmatch,
+    },
     internal::{
         branch::{Branch, BranchStoreError},
         config::ConfigKv,
@@ -57,16 +62,23 @@ EXAMPLES:
 #[derive(Parser, Debug)]
 #[command(after_help = REV_PARSE_EXAMPLES)]
 pub struct RevParseArgs {
-    /// Print the repository's ref storage format. Libra always stores refs in
-    /// SQLite, so this reports `sqlite` (Git's `files`/`reftable` backends are
-    /// not implemented).
-    #[clap(long = "show-ref-storage-format")]
+    /// Print the repository's ref storage format (`files`, `reftable`, `sqlite`,
+    /// or `redb`, reflecting `extensions.refStorage` or the active backend).
+    #[clap(long = "show-ref-storage-format", alias = "show-ref-format")]
     pub show_ref_storage_format: bool,
 
     /// Show a non-ambiguous short object name. Accepts an optional length
-    /// (e.g. `--short=8`) to request a specific abbreviation.
-    #[clap(long, num_args = 0..=1, require_equals = true, default_missing_value = "7", conflicts_with_all = ["abbrev_ref", "show_toplevel"])]
-    pub short: Option<String>,
+    /// (e.g. `--short=8`) to request a specific abbreviation; repeatable (last wins).
+    /// When passed without a value, consults `core.abbrev` (defaulting to 7).
+    #[clap(
+        long,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "",
+        action = clap::ArgAction::Append,
+        conflicts_with_all = ["abbrev_ref", "show_toplevel"]
+    )]
+    pub short: Vec<String>,
 
     /// Show the branch name instead of the commit hash.
     #[clap(long = "abbrev-ref", conflicts_with_all = ["show_toplevel", "short"])]
@@ -175,6 +187,65 @@ pub struct RevParseArgs {
     #[clap(long = "no-revs")]
     pub no_revs: bool,
 
+    /// Show all refs found in `refs/`.
+    #[clap(long = "all")]
+    pub all: bool,
+
+    /// Show all local branches (`refs/heads/*`), optionally matching `=<pattern>`.
+    #[clap(
+        long = "branches",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "",
+        value_name = "PATTERN",
+        action = clap::ArgAction::Append
+    )]
+    pub branches: Vec<String>,
+
+    /// Show all tags (`refs/tags/*`), optionally matching `=<pattern>`.
+    #[clap(
+        long = "tags",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "",
+        value_name = "PATTERN",
+        action = clap::ArgAction::Append
+    )]
+    pub tags: Vec<String>,
+
+    /// Show all remote-tracking branches (`refs/remotes/*`), optionally matching `=<pattern>`.
+    #[clap(
+        long = "remotes",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "",
+        value_name = "PATTERN",
+        action = clap::ArgAction::Append
+    )]
+    pub remotes: Vec<String>,
+
+    /// Show all refs matching the shell glob pattern `<pattern>`.
+    #[clap(long = "glob", value_name = "PATTERN", action = clap::ArgAction::Append)]
+    pub glob: Vec<String>,
+
+    /// Do not include refs matching `<glob-pattern>` that the next `--all`,
+    /// `--branches`, `--tags`, `--remotes`, or `--glob` would otherwise consider.
+    #[clap(long = "exclude", value_name = "GLOB", action = clap::ArgAction::Append)]
+    pub exclude: Vec<String>,
+
+    /// Do not include refs hidden by `transfer.hideRefs` and `<section>.hideRefs`
+    /// (`fetch`, `receive`, or `uploadpack`) for the next `--all` or `--glob`.
+    #[clap(
+        long = "exclude-hidden",
+        value_name = "SECTION",
+        action = clap::ArgAction::Append
+    )]
+    pub exclude_hidden: Vec<String>,
+
+    /// Toggle negation (`^` prefix) for subsequent revision outputs.
+    #[clap(long = "not", action = clap::ArgAction::Count)]
+    pub not_count: u8,
+
     /// Revisions / arguments to parse (everything BEFORE a `--` separator).
     /// When omitted (with no query mode or `--default`), nothing is printed.
     /// Multiple arguments are each resolved (and, with the output-filter flags
@@ -259,16 +330,18 @@ pub async fn execute_safe(args: RevParseArgs, output: &OutputConfig) -> CliResul
     }
 
     if args.show_ref_storage_format {
-        // Libra has exactly one ref backend; report it truthfully instead of
-        // pretending to honour Git's `files`/`reftable` choices.
+        let format = resolve_ref_storage_format().await?;
         if output.is_json() {
             crate::utils::output::emit_json_data(
                 "rev-parse",
-                &serde_json::json!({ "ref_storage_format": "sqlite" }),
+                &serde_json::json!({
+                    "ref_storage_format": format,
+                    "ref_format": format,
+                }),
                 output,
             )?;
-        } else {
-            println!("sqlite");
+        } else if !output.quiet {
+            println!("{format}");
         }
         return Ok(());
     }
@@ -279,12 +352,16 @@ pub async fn execute_safe(args: RevParseArgs, output: &OutputConfig) -> CliResul
     // are combined with the output-filter flags is ill-defined (e.g. `--short
     // --no-revs HEAD -- file` prints nothing at all), so Libra rejects that
     // combination with a clear usage error rather than guessing.
-    if (args.verify || args.short.is_some()) && any_filter {
+    if (args.verify || !args.short.is_empty()) && any_filter {
         return Err(CliError::command_usage(
             "the output-filter flags (--flags/--no-flags/--revs-only/--no-revs) \
              cannot be combined with --verify or --short"
                 .to_string(),
         ));
+    }
+
+    if has_ref_selection_args(&args) {
+        return run_rev_parse_ref_stream(&args, any_filter, output).await;
     }
 
     // Output-filter modes (`--flags`/`--no-flags`/`--revs-only`/`--no-revs`)
@@ -318,7 +395,13 @@ pub async fn execute_safe(args: RevParseArgs, output: &OutputConfig) -> CliResul
         || args.is_shallow_repository
         || args.show_prefix
         || args.show_cdup;
-    let single_revision = (args.verify || args.short.is_some()) && !is_query_mode;
+    let single_revision = (args.verify || !args.short.is_empty()) && !is_query_mode;
+
+    // Validate `--short` / `core.abbrev` up front so invalid length values
+    // surface their exact exit-128 diagnostic instead of being rewritten into
+    // `Needed a single revision`.
+    let full_oid_len = git_internal::hash::get_hash_kind().hex_len();
+    let resolved_short_len = resolve_requested_short_len(&args.short, full_oid_len).await?;
 
     // Resolve one revision per pre-`--` SPEC:
     //   * a query mode runs once with a placeholder it ignores;
@@ -386,13 +469,21 @@ pub async fn execute_safe(args: RevParseArgs, output: &OutputConfig) -> CliResul
             }
             continue;
         }
-        match resolve_rev_parse(spec, &args).await {
+        match resolve_rev_parse(spec, &args, resolved_short_len).await {
             Ok(result) => results.push(result),
             Err(error) => {
                 // The single-revision modes fail with exit 128 when the argument
-                // does not name exactly one object; with the global `-q`/`--quiet`
-                // they fail silently with exit code 1 instead of printing.
-                if single_revision {
+                // does not name exactly one object (including `IoReadFailed`
+                // from object-shard enumeration per ADR-RP-03); with global
+                // `-q`/`--quiet` they exit silently with code 1. Genuine
+                // corruption, usage failures, and non-single-revision I/O
+                // errors propagate verbatim.
+                if single_revision
+                    && matches!(
+                        error.stable_code(),
+                        StableErrorCode::CliInvalidTarget | StableErrorCode::IoReadFailed
+                    )
+                {
                     if output.quiet {
                         return Err(CliError::silent_exit(1));
                     }
@@ -420,20 +511,30 @@ pub async fn execute_safe(args: RevParseArgs, output: &OutputConfig) -> CliResul
     }
     let stdout = std::io::stdout();
     let mut writer = stdout.lock();
+    if args.sq && !is_query_mode {
+        for result in &results {
+            if matches!(result.mode, "symbolic_full_name" | "abbrev_ref") && result.value.is_empty()
+            {
+                continue;
+            }
+            write_rev_parse_raw(&mut writer, &sq_quote(&result.value))?;
+        }
+        if saw_dashdash && !single_revision {
+            write_rev_parse_raw(&mut writer, &sq_quote("--"))?;
+            for p in &post_paths {
+                write_rev_parse_raw(&mut writer, &sq_quote(p))?;
+            }
+        }
+        flush_rev_parse_output(&mut writer)?;
+        return Ok(());
+    }
     for result in &results {
-        if result.mode == "symbolic_full_name" && result.value.is_empty() {
-            // `--symbolic-full-name` of a valid object that is not a ref prints
-            // nothing at all (not even a blank line), matching Git.
+        if matches!(result.mode, "symbolic_full_name" | "abbrev_ref") && result.value.is_empty() {
+            // `--symbolic-full-name` / `--abbrev-ref` of a valid object that is
+            // not a ref prints nothing at all (not even a blank line), matching Git.
             continue;
         }
-        // `--sq` shell-quotes the resolved object name (the `resolve`/`short`
-        // modes), matching Git; the repository-query modes are left verbatim.
-        let value = if args.sq && matches!(result.mode, "resolve" | "short") {
-            sq_quote(&result.value)
-        } else {
-            result.value.clone()
-        };
-        write_rev_parse_output(&mut writer, &value)?;
+        write_rev_parse_output(&mut writer, &result.value)?;
     }
     // After the resolved revisions, Git prints the `--` separator and each path
     // after it verbatim (so an argv can be reconstructed). The single-revision
@@ -558,6 +659,13 @@ async fn run_rev_parse_filter(args: &RevParseArgs, output: &OutputConfig) -> Cli
     }
     let stdout = std::io::stdout();
     let mut writer = stdout.lock();
+    if args.sq {
+        for token in &tokens {
+            write_rev_parse_raw(&mut writer, &sq_quote(token))?;
+        }
+        flush_rev_parse_output(&mut writer)?;
+        return Ok(());
+    }
     for token in &tokens {
         write_rev_parse_output(&mut writer, token)?;
     }
@@ -565,11 +673,32 @@ async fn run_rev_parse_filter(args: &RevParseArgs, output: &OutputConfig) -> Cli
 }
 
 /// Single-quote a value for safe shell consumption (Git's `--sq`): wrap the
-/// whole value in single quotes and escape any embedded single quote as
-/// `'\''`. Applied unconditionally (Git quotes even values with no special
-/// characters).
+/// whole value in single quotes, escape any embedded single quote as `'\''`,
+/// and append Git's trailing space (`quote.c::sq_quote_buf` / `builtin/rev-parse.c`).
 fn sq_quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "'\\''"))
+    format!("'{}' ", value.replace('\'', "'\\''"))
+}
+
+fn write_rev_parse_raw<W: Write>(writer: &mut W, value: &str) -> CliResult<()> {
+    match writer.write_all(value.as_bytes()) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        Err(error) => Err(
+            CliError::fatal(format!("failed to write rev-parse output: {error}"))
+                .with_stable_code(StableErrorCode::IoWriteFailed),
+        ),
+    }
+}
+
+fn flush_rev_parse_output<W: Write>(writer: &mut W) -> CliResult<()> {
+    match writer.flush() {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        Err(error) => Err(
+            CliError::fatal(format!("failed to flush rev-parse output: {error}"))
+                .with_stable_code(StableErrorCode::IoWriteFailed),
+        ),
+    }
 }
 
 fn write_rev_parse_output<W: Write>(writer: &mut W, value: &str) -> CliResult<()> {
@@ -583,7 +712,73 @@ fn write_rev_parse_output<W: Write>(writer: &mut W, value: &str) -> CliResult<()
     }
 }
 
-async fn resolve_rev_parse(spec: &str, args: &RevParseArgs) -> CliResult<RevParseOutput> {
+/// Resolve the effective abbreviation length requested by repeatable
+/// `--short[=<n>]` (last value wins) and cascaded `core.abbrev` config when
+/// bare `--short` is specified (`DEFER-RP-01`, `DEFER-RP-03`).
+async fn resolve_requested_short_len(
+    short_args: &[String],
+    full_len: usize,
+) -> CliResult<Option<usize>> {
+    const MIN_ABBREV: usize = 4;
+
+    let Some(last) = short_args.last() else {
+        return Ok(None);
+    };
+
+    if last.is_empty() {
+        // Bare `--short`: consult cascaded `core.abbrev` (system -> global -> local -> `-c`).
+        let configured = crate::internal::config::read_cascaded_config_value_strict(
+            crate::internal::config::LocalIdentityTarget::CurrentRepo,
+            "core.abbrev",
+        )
+        .await
+        .map_err(|err| {
+            CliError::fatal(format!("failed to read core.abbrev configuration: {err}"))
+                .with_exit_code(128)
+                .with_stable_code(StableErrorCode::IoReadFailed)
+        })?;
+        let Some(raw_cfg) = configured else {
+            return Ok(Some(SHORT_HASH_LEN));
+        };
+        let trimmed = raw_cfg.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if trimmed.is_empty() || matches!(lower.as_str(), "auto" | "true" | "yes") {
+            return Ok(Some(SHORT_HASH_LEN));
+        }
+        if matches!(lower.as_str(), "no" | "false") {
+            return Ok(Some(full_len));
+        }
+        let parsed: i64 = trimmed.parse().map_err(|_| {
+            CliError::fatal(format!(
+                "bad numeric config value '{trimmed}' for 'core.abbrev'"
+            ))
+            .with_exit_code(128)
+            .with_stable_code(StableErrorCode::CliInvalidArguments)
+        })?;
+        if parsed < MIN_ABBREV as i64 {
+            return Err(
+                CliError::fatal(format!("abbrev length out of range: {parsed}"))
+                    .with_exit_code(128)
+                    .with_stable_code(StableErrorCode::CliInvalidArguments),
+            );
+        }
+        let clamped = usize::try_from(parsed).unwrap_or(full_len).min(full_len);
+        return Ok(Some(clamped));
+    }
+
+    let parsed: usize = last.parse().map_err(|_| {
+        CliError::fatal(format!("invalid --short length: '{last}'"))
+            .with_exit_code(128)
+            .with_stable_code(StableErrorCode::CliInvalidArguments)
+    })?;
+    Ok(Some(parsed.max(MIN_ABBREV).min(full_len)))
+}
+
+async fn resolve_rev_parse(
+    spec: &str,
+    args: &RevParseArgs,
+    resolved_short_len: Option<usize>,
+) -> CliResult<RevParseOutput> {
     if let Some(mode) = &args.show_object_format {
         let value = match mode.as_str() {
             // Libra has one storage/input/output hash, so all three report it.
@@ -617,8 +812,17 @@ async fn resolve_rev_parse(spec: &str, args: &RevParseArgs) -> CliResult<RevPars
     }
 
     if args.is_inside_work_tree {
-        // A non-bare Libra repository always has a working tree we operate inside.
-        let inside = !is_bare_repository().await?;
+        let inside = if is_bare_repository().await? {
+            false
+        } else {
+            let workdir = util::try_working_dir().map_err(map_repo_path_error)?;
+            let gitdir = util::try_get_worktree_gitdir(None).map_err(map_repo_path_error)?;
+            let cwd = util::cur_dir();
+            let cwd = fs::canonicalize(&cwd).unwrap_or(cwd);
+            let workdir = fs::canonicalize(&workdir).unwrap_or(workdir);
+            let gitdir = fs::canonicalize(&gitdir).unwrap_or(gitdir);
+            util::is_sub_path(&cwd, &workdir) && !util::is_sub_path(&cwd, &gitdir)
+        };
         return Ok(RevParseOutput {
             mode: "is_inside_work_tree",
             input: None,
@@ -770,18 +974,14 @@ async fn resolve_rev_parse(spec: &str, args: &RevParseArgs) -> CliResult<RevPars
     )
     .await
     .map_err(|err| rev_parse_target_error(spec, err))?;
-    let value = if let Some(short_len) = &args.short {
-        let requested_len: usize = short_len.parse().map_err(|_| {
-            CliError::command_usage(format!("invalid --short length: '{short_len}'"))
-                .with_stable_code(StableErrorCode::CliInvalidArguments)
-        })?;
+    let value = if let Some(requested_len) = resolved_short_len {
         resolve_short_commit(&object_id, Some(requested_len)).await?
     } else {
         object_id.to_string()
     };
 
     Ok(RevParseOutput {
-        mode: if args.short.is_some() {
+        mode: if resolved_short_len.is_some() {
             "short"
         } else {
             "resolve"
@@ -808,6 +1008,12 @@ async fn resolve_abbrev_ref(spec: &str) -> CliResult<String> {
         return Ok(branch.name);
     }
 
+    if let Some(tag_name) = spec.strip_prefix("refs/tags/")
+        && find_tag_ref_named(spec, tag_name).await?
+    {
+        return Ok(tag_name.to_string());
+    }
+
     if let Some(short_name) = spec.strip_prefix("refs/remotes/")
         && resolve_remote_tracking_ref(spec, short_name).await?
     {
@@ -821,13 +1027,46 @@ async fn resolve_abbrev_ref(spec: &str) -> CliResult<String> {
         return Ok(branch.name);
     }
 
+    if find_tag_ref_named(spec, spec).await? {
+        return Ok(spec.to_string());
+    }
+
     if resolve_remote_tracking_ref(spec, spec).await? {
         return Ok(spec.to_string());
     }
 
-    Err(CliError::failure(format!("not a symbolic ref: '{spec}'"))
-        .with_stable_code(StableErrorCode::CliInvalidTarget)
-        .with_hint("use 'libra rev-parse <rev>' to resolve it to a commit hash."))
+    // Not a ref: per Git's `t1500`/`t1506` (`DEFER-RP-02`), a valid non-symbolic
+    // OID or commit expression prints nothing (exit 0), while an unresolvable
+    // spec fails with exit 128 and genuine I/O / corruption errors propagate.
+    match util::resolve_object_spec_with_options_typed(
+        spec,
+        util::ObjectSpecOptions {
+            auto_merge: false,
+            relative_tree_path: true,
+        },
+    )
+    .await
+    {
+        Ok(_) => return Ok(String::new()),
+        Err(CommitBaseError::ReadFailure(detail)) => {
+            return Err(
+                CliError::fatal(format!("failed to resolve '{spec}': {detail}"))
+                    .with_stable_code(StableErrorCode::IoReadFailed),
+            );
+        }
+        Err(CommitBaseError::CorruptReference(detail)) => {
+            return Err(
+                CliError::fatal(format!("failed to resolve '{spec}': {detail}"))
+                    .with_stable_code(StableErrorCode::RepoCorrupt),
+            );
+        }
+        Err(CommitBaseError::HeadUnborn | CommitBaseError::InvalidReference(_)) => {}
+        Err(error @ CommitBaseError::Ambiguous { .. }) => {
+            return Err(rev_parse_target_error(spec, error));
+        }
+    }
+
+    Err(unresolvable_symbolic_spec(spec))
 }
 
 /// Resolve `spec` for `--symbolic`: print it in a form as close to the original
@@ -869,7 +1108,11 @@ async fn resolve_remote_tracking_ref(spec: &str, short_name: &str) -> CliResult<
         }
     }
 
-    Ok(false)
+    let generic_full_ref = format!("refs/remotes/{short_name}");
+    Ok(Branch::find_generic_ref_result(&generic_full_ref)
+        .await
+        .map_err(|error| map_symbolic_ref_resolution_error(spec, error))?
+        .is_some())
 }
 
 /// Resolve `spec` to its full ref name for `--symbolic-full-name`, in Git's
@@ -1033,27 +1276,54 @@ async fn resolve_short_commit(
     Ok(full)
 }
 
-async fn is_bare_repository() -> CliResult<bool> {
-    use crate::internal::config::parse_git_bool;
-
-    if crate::utils::util::global_bare_context_active() {
-        return Ok(true);
-    }
-
-    match ConfigKv::get("core.bare").await {
-        Ok(Some(entry)) => parse_git_bool(&entry.value).ok_or_else(|| {
-            CliError::fatal(format!(
-                "Invalid core.bare value: '{}'. Expected true/false/yes/no/on/off/1/0",
-                entry.value
-            ))
-            .with_stable_code(StableErrorCode::RepoCorrupt)
-        }),
-        Ok(None) => Ok(false),
+async fn resolve_ref_storage_format() -> CliResult<&'static str> {
+    let key = crate::internal::ref_storage_format::CONFIG_KEY_REF_STORAGE;
+    match ConfigKv::get(key).await {
+        Ok(Some(entry)) => {
+            let parsed = crate::internal::ref_storage_format::RefStorageFormat::parse_config_value(
+                &entry.value,
+            )
+            .ok_or_else(|| {
+                CliError::fatal(format!(
+                    "invalid {key} value '{}'; expected one of: files, reftable, sqlite, redb",
+                    entry.value
+                ))
+                .with_exit_code(128)
+                .with_stable_code(StableErrorCode::RepoCorrupt)
+            })?;
+            Ok(parsed.as_str())
+        }
+        Ok(None) => {
+            match crate::storage::runtime::detect_current_repo_backend().map_err(|source| {
+                CliError::fatal(format!("failed to detect repository backend: {source}"))
+                    .with_exit_code(128)
+                    .with_stable_code(StableErrorCode::IoReadFailed)
+            })? {
+                crate::storage::StorageBackendKind::Sqlite => Ok("sqlite"),
+                crate::storage::StorageBackendKind::Redb => Ok("redb"),
+            }
+        }
         Err(error) => Err(
-            CliError::fatal(format!("Failed to read core.bare config: {error}"))
+            CliError::fatal(format!("failed to read {key} config: {error}"))
+                .with_exit_code(128)
                 .with_stable_code(StableErrorCode::IoReadFailed),
         ),
     }
+}
+
+async fn is_bare_repository() -> CliResult<bool> {
+    util::is_effective_bare_repository()
+        .await
+        .map_err(|error| match error {
+            util::BareClassificationError::InvalidCoreBare(val) => CliError::fatal(format!(
+                "Invalid core.bare value: '{val}'. Expected true/false/yes/no/on/off/1/0"
+            ))
+            .with_stable_code(StableErrorCode::RepoCorrupt),
+            util::BareClassificationError::ReadFailed(detail) => {
+                CliError::fatal(format!("Failed to read core.bare config: {detail}"))
+                    .with_stable_code(StableErrorCode::IoReadFailed)
+            }
+        })
 }
 
 fn is_shallow_repository() -> CliResult<bool> {
@@ -1072,14 +1342,13 @@ fn is_shallow_repository() -> CliResult<bool> {
 }
 
 async fn resolve_show_toplevel_path() -> CliResult<PathBuf> {
+    if is_bare_repository().await? {
+        return Err(CliError::fatal("this operation must be run in a work tree")
+            .with_stable_code(StableErrorCode::RepoStateInvalid));
+    }
     let workdir = util::try_working_dir().map_err(map_repo_path_error)?;
     let storage = util::try_get_storage_path(None).map_err(map_repo_path_error)?;
     if workdir == storage {
-        if is_bare_repository().await? {
-            return Err(CliError::fatal("this operation must be run in a work tree")
-                .with_stable_code(StableErrorCode::RepoStateInvalid));
-        }
-
         let storage = fs::canonicalize(&storage).map_err(|error| {
             CliError::io(format!(
                 "failed to resolve repository storage path '{}': {error}",
@@ -1247,6 +1516,1261 @@ fn rev_parse_target_error(spec: &str, error: CommitBaseError) -> CliError {
     }
 }
 
+// ---------------------------------------------------------------------------
+// PLM-10 (#947): ordered `--all`, `--branches`, `--tags`, `--remotes`,
+// `--glob`, `--exclude`, `--exclude-hidden`, and `--not` ref selection.
+// ---------------------------------------------------------------------------
+
+const VALID_HIDE_REF_SECTIONS: [&str; 3] = ["fetch", "receive", "uploadpack"];
+const MAX_LOOSE_REF_DEPTH: usize = 32;
+const MAX_LOOSE_REF_BYTES: u64 = 4096;
+const MAX_LOOSE_SYMREF_DEPTH: usize = 16;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RevParseStreamItem {
+    Not,
+    Exclude(String),
+    ExcludeHidden(String),
+    All,
+    Branches(Option<String>),
+    Tags(Option<String>),
+    Remotes(Option<String>),
+    Glob(String),
+    Spec(String),
+}
+
+fn is_ref_selection_token(tok: &str) -> bool {
+    matches!(
+        tok,
+        "--all" | "--not" | "--branches" | "--tags" | "--remotes"
+    ) || tok.starts_with("--branches=")
+        || tok.starts_with("--tags=")
+        || tok.starts_with("--remotes=")
+        || tok == "--glob"
+        || tok.starts_with("--glob=")
+        || tok == "--exclude"
+        || tok.starts_with("--exclude=")
+        || tok == "--exclude-hidden"
+        || tok.starts_with("--exclude-hidden=")
+}
+
+fn has_ref_selection_args(args: &RevParseArgs) -> bool {
+    if args.all
+        || !args.branches.is_empty()
+        || !args.tags.is_empty()
+        || !args.remotes.is_empty()
+        || !args.glob.is_empty()
+        || !args.exclude.is_empty()
+        || !args.exclude_hidden.is_empty()
+        || args.not_count > 0
+    {
+        return true;
+    }
+    for tok in &args.spec {
+        if tok == "--" {
+            break;
+        }
+        if is_ref_selection_token(tok) {
+            return true;
+        }
+    }
+    false
+}
+
+fn rev_parse_known_option_takes_separated_value(token: &str, cmd: &clap::Command) -> Option<bool> {
+    if let Some(body) = token.strip_prefix("--") {
+        let (name, has_eq) = match body.split_once('=') {
+            Some((n, _)) => (n, true),
+            None => (body, false),
+        };
+        if let Some(arg) = cmd.get_arguments().find(|a| {
+            a.get_long() == Some(name)
+                || a.get_all_aliases()
+                    .is_some_and(|al| al.into_iter().any(|alias| alias == name))
+        }) {
+            let takes_sep = !has_eq
+                && arg.get_action().takes_values()
+                && !arg.is_require_equals_set()
+                && arg
+                    .get_num_args()
+                    .is_none_or(|range| range.min_values() > 0);
+            return Some(takes_sep);
+        }
+        // Global root flags that may appear after `rev-parse`.
+        if matches!(
+            name,
+            "quiet" | "json" | "machine" | "no-pager" | "bare" | "verbose"
+        ) {
+            return Some(false);
+        }
+        if matches!(
+            name,
+            "output" | "color" | "progress" | "work-tree" | "json-schema"
+        ) {
+            return Some(!has_eq);
+        }
+    } else if matches!(token, "-q" | "-v") {
+        return Some(false);
+    } else if matches!(token, "-C" | "-c") {
+        return Some(true);
+    }
+    None
+}
+
+fn scan_rev_parse_stream_from_argv(
+    tokens: &[OsString],
+) -> CliResult<(Vec<RevParseStreamItem>, Vec<String>, bool)> {
+    let cmd = RevParseArgs::command();
+    let mut items = Vec::new();
+    let mut post_paths = Vec::new();
+    let mut saw_dashdash = false;
+    let mut idx = 0usize;
+
+    while idx < tokens.len() {
+        let tok = tokens[idx].to_string_lossy();
+        if tok == "--" {
+            saw_dashdash = true;
+            for rest in &tokens[idx + 1..] {
+                post_paths.push(rest.to_string_lossy().into_owned());
+            }
+            break;
+        }
+        if tok == "--all" {
+            items.push(RevParseStreamItem::All);
+            idx += 1;
+            continue;
+        }
+        if tok == "--not" {
+            items.push(RevParseStreamItem::Not);
+            idx += 1;
+            continue;
+        }
+        if tok == "--branches" {
+            items.push(RevParseStreamItem::Branches(None));
+            idx += 1;
+            continue;
+        }
+        if let Some(pat) = tok.strip_prefix("--branches=") {
+            items.push(RevParseStreamItem::Branches(Some(pat.to_string())));
+            idx += 1;
+            continue;
+        }
+        if tok == "--tags" {
+            items.push(RevParseStreamItem::Tags(None));
+            idx += 1;
+            continue;
+        }
+        if let Some(pat) = tok.strip_prefix("--tags=") {
+            items.push(RevParseStreamItem::Tags(Some(pat.to_string())));
+            idx += 1;
+            continue;
+        }
+        if tok == "--remotes" {
+            items.push(RevParseStreamItem::Remotes(None));
+            idx += 1;
+            continue;
+        }
+        if let Some(pat) = tok.strip_prefix("--remotes=") {
+            items.push(RevParseStreamItem::Remotes(Some(pat.to_string())));
+            idx += 1;
+            continue;
+        }
+        if let Some(pat) = tok.strip_prefix("--glob=") {
+            items.push(RevParseStreamItem::Glob(pat.to_string()));
+            idx += 1;
+            continue;
+        }
+        if tok == "--glob" {
+            let Some(val) = tokens.get(idx + 1) else {
+                return Err(CliError::command_usage("option '--glob' requires a value"));
+            };
+            items.push(RevParseStreamItem::Glob(val.to_string_lossy().into_owned()));
+            idx += 2;
+            continue;
+        }
+        if let Some(pat) = tok.strip_prefix("--exclude=") {
+            items.push(RevParseStreamItem::Exclude(pat.to_string()));
+            idx += 1;
+            continue;
+        }
+        if tok == "--exclude" {
+            let Some(val) = tokens.get(idx + 1) else {
+                return Err(CliError::command_usage(
+                    "option '--exclude' requires a value",
+                ));
+            };
+            items.push(RevParseStreamItem::Exclude(
+                val.to_string_lossy().into_owned(),
+            ));
+            idx += 2;
+            continue;
+        }
+        if let Some(sec) = tok.strip_prefix("--exclude-hidden=") {
+            items.push(RevParseStreamItem::ExcludeHidden(sec.to_string()));
+            idx += 1;
+            continue;
+        }
+        if tok == "--exclude-hidden" {
+            let Some(val) = tokens.get(idx + 1) else {
+                return Err(CliError::command_usage(
+                    "option '--exclude-hidden' requires a value",
+                ));
+            };
+            items.push(RevParseStreamItem::ExcludeHidden(
+                val.to_string_lossy().into_owned(),
+            ));
+            idx += 2;
+            continue;
+        }
+
+        if let Some(takes_sep) = rev_parse_known_option_takes_separated_value(&tok, &cmd) {
+            idx += if takes_sep { 2 } else { 1 };
+            continue;
+        }
+
+        items.push(RevParseStreamItem::Spec(tok.into_owned()));
+        idx += 1;
+    }
+
+    Ok((items, post_paths, saw_dashdash))
+}
+
+fn extract_rev_parse_stream(
+    args: &RevParseArgs,
+) -> CliResult<(Vec<RevParseStreamItem>, Vec<String>, bool)> {
+    let raw: Vec<OsString> = std::env::args_os().collect();
+    if let Some(pos) = raw.iter().position(|arg| arg == "rev-parse") {
+        return scan_rev_parse_stream_from_argv(&raw[pos + 1..]);
+    }
+
+    // Fallback for in-process callers (unit tests invoking `execute_safe`
+    // without a CLI `rev-parse` argv token).
+    let (pre_specs, post_paths, saw_dashdash) = split_positionals(args);
+    let mut items = Vec::new();
+    for pat in &args.exclude {
+        items.push(RevParseStreamItem::Exclude(pat.clone()));
+    }
+    for sec in &args.exclude_hidden {
+        items.push(RevParseStreamItem::ExcludeHidden(sec.clone()));
+    }
+    for _ in 0..args.not_count {
+        items.push(RevParseStreamItem::Not);
+    }
+    if args.all {
+        items.push(RevParseStreamItem::All);
+    }
+    for pat in &args.branches {
+        items.push(RevParseStreamItem::Branches(
+            (!pat.is_empty()).then(|| pat.clone()),
+        ));
+    }
+    for pat in &args.tags {
+        items.push(RevParseStreamItem::Tags(
+            (!pat.is_empty()).then(|| pat.clone()),
+        ));
+    }
+    for pat in &args.remotes {
+        items.push(RevParseStreamItem::Remotes(
+            (!pat.is_empty()).then(|| pat.clone()),
+        ));
+    }
+    for pat in &args.glob {
+        items.push(RevParseStreamItem::Glob(pat.clone()));
+    }
+    let spec_os: Vec<OsString> = pre_specs.into_iter().map(OsString::from).collect();
+    let (tail_items, _, _) = scan_rev_parse_stream_from_argv(&spec_os)?;
+    items.extend(tail_items);
+    Ok((items, post_paths, saw_dashdash))
+}
+
+async fn validate_and_load_rev_parse_hidden_rules(
+    items: &[RevParseStreamItem],
+) -> CliResult<Vec<Vec<String>>> {
+    let mut sections_to_load: Vec<&str> = Vec::new();
+    let mut pending_hidden = false;
+
+    for item in items {
+        match item {
+            RevParseStreamItem::ExcludeHidden(section) => {
+                if !VALID_HIDE_REF_SECTIONS.contains(&section.as_str()) {
+                    return Err(CliError::fatal(format!(
+                        "unsupported section for hidden refs: {section}"
+                    ))
+                    .with_exit_code(128)
+                    .with_stable_code(StableErrorCode::CliInvalidArguments));
+                }
+                if pending_hidden {
+                    return Err(CliError::fatal("--exclude-hidden= passed more than once")
+                        .with_exit_code(128)
+                        .with_stable_code(StableErrorCode::CliInvalidArguments));
+                }
+                sections_to_load.push(section.as_str());
+                pending_hidden = true;
+            }
+            RevParseStreamItem::Branches(_) => {
+                if pending_hidden {
+                    return Err(CliError::command_usage(
+                        "options '--exclude-hidden' and '--branches' cannot be used together",
+                    )
+                    .with_exit_code(129));
+                }
+            }
+            RevParseStreamItem::Tags(_) => {
+                if pending_hidden {
+                    return Err(CliError::command_usage(
+                        "options '--exclude-hidden' and '--tags' cannot be used together",
+                    )
+                    .with_exit_code(129));
+                }
+            }
+            RevParseStreamItem::Remotes(_) => {
+                if pending_hidden {
+                    return Err(CliError::command_usage(
+                        "options '--exclude-hidden' and '--remotes' cannot be used together",
+                    )
+                    .with_exit_code(129));
+                }
+            }
+            RevParseStreamItem::All | RevParseStreamItem::Glob(_) => {
+                pending_hidden = false;
+            }
+            _ => {}
+        }
+    }
+
+    let mut loaded_rules = Vec::with_capacity(sections_to_load.len());
+    for section in sections_to_load {
+        let section_key = format!("{section}.hideRefs");
+        let entries = crate::internal::config::read_cascaded_config_values_fail_closed(
+            crate::internal::config::LocalIdentityTarget::CurrentRepo,
+            &["transfer.hideRefs", &section_key],
+        )
+        .await
+        .map_err(|err| {
+            CliError::fatal(format!(
+                "failed to read hideRefs configuration from {} config: {}",
+                err.scope.as_str(),
+                err.source
+            ))
+            .with_exit_code(128)
+            .with_stable_code(StableErrorCode::IoReadFailed)
+        })?;
+        loaded_rules.push(entries.into_iter().map(|(value, _scope)| value).collect());
+    }
+    Ok(loaded_rules)
+}
+
+#[derive(Default)]
+struct RevParseRefInventory {
+    branches: Vec<(String, String)>,
+    remotes: Vec<(String, String)>,
+    tags: Vec<(String, String)>,
+    extra_refs: Vec<(String, String)>,
+}
+
+impl RevParseRefInventory {
+    fn refs_under_refs_namespace(&self) -> Vec<(String, String)> {
+        let mut refs = Vec::new();
+        for (short, oid) in &self.branches {
+            refs.push((format!("refs/heads/{short}"), oid.clone()));
+        }
+        for (short, oid) in &self.remotes {
+            refs.push((format!("refs/remotes/{short}"), oid.clone()));
+        }
+        for (short, oid) in &self.tags {
+            refs.push((format!("refs/tags/{short}"), oid.clone()));
+        }
+        for (full, oid) in &self.extra_refs {
+            refs.push((full.clone(), oid.clone()));
+        }
+        refs.sort_by(|a, b| a.0.cmp(&b.0));
+        refs.dedup_by(|a, b| a.0 == b.0);
+        refs
+    }
+}
+
+fn normalize_stored_remote_short_name(remote: &str, name: &str) -> String {
+    if let Some(rest) = name.strip_prefix("refs/remotes/") {
+        return rest.to_string();
+    }
+    let prefix = format!("{remote}/");
+    if name.starts_with(&prefix) {
+        return name.to_string();
+    }
+    format!("{remote}/{name}")
+}
+
+fn route_rev_parse_ref(full: String, oid_str: String, inv: &mut RevParseRefInventory) {
+    if let Some(short) = full.strip_prefix("refs/heads/") {
+        inv.branches.push((short.to_string(), oid_str));
+    } else if let Some(short) = full.strip_prefix("refs/remotes/") {
+        inv.remotes.push((short.to_string(), oid_str));
+    } else if let Some(short) = full.strip_prefix("refs/tags/") {
+        inv.tags.push((short.to_string(), oid_str));
+    } else if full.starts_with("refs/") {
+        inv.extra_refs.push((full, oid_str));
+    }
+}
+
+enum LooseRefEntry {
+    Direct(ObjectHash),
+    Symbolic(String),
+}
+
+fn collect_loose_refs_dir(
+    dir: &Path,
+    prefix: &str,
+    depth: usize,
+    out: &mut Vec<(String, LooseRefEntry)>,
+) -> CliResult<()> {
+    if depth > MAX_LOOSE_REF_DEPTH {
+        return Ok(());
+    }
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            return Err(CliError::fatal(format!(
+                "failed to read loose refs directory '{}': {err}",
+                dir.display()
+            ))
+            .with_exit_code(128)
+            .with_stable_code(StableErrorCode::IoReadFailed));
+        }
+    };
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|err| {
+            CliError::fatal(format!(
+                "failed to iterate loose refs directory '{}': {err}",
+                dir.display()
+            ))
+            .with_exit_code(128)
+            .with_stable_code(StableErrorCode::IoReadFailed)
+        })?;
+        paths.push(entry.path());
+    }
+    paths.sort();
+
+    for path in paths {
+        let Some(name_os) = path.file_name() else {
+            continue;
+        };
+        let Some(name) = name_os.to_str() else {
+            continue;
+        };
+        if name.ends_with(".lock") {
+            continue;
+        }
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                return Err(CliError::fatal(format!(
+                    "failed to stat loose ref '{}': {err}",
+                    path.display()
+                ))
+                .with_exit_code(128)
+                .with_stable_code(StableErrorCode::IoReadFailed));
+            }
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let full = format!("{prefix}/{name}");
+        if meta.is_dir() {
+            collect_loose_refs_dir(&path, &full, depth + 1, out)?;
+        } else if meta.is_file() {
+            if meta.len() > MAX_LOOSE_REF_BYTES {
+                return Err(CliError::fatal(format!(
+                    "loose ref '{}' exceeds maximum size",
+                    path.display()
+                ))
+                .with_exit_code(128)
+                .with_stable_code(StableErrorCode::RepoCorrupt));
+            }
+            let text = fs::read_to_string(&path).map_err(|err| {
+                CliError::fatal(format!(
+                    "failed to read loose ref '{}': {err}",
+                    path.display()
+                ))
+                .with_exit_code(128)
+                .with_stable_code(StableErrorCode::IoReadFailed)
+            })?;
+            let trimmed = text.trim();
+            if let Some(target) = trimmed.strip_prefix("ref:") {
+                let target = target.trim();
+                if !target.is_empty() {
+                    out.push((full, LooseRefEntry::Symbolic(target.to_string())));
+                }
+            } else if let Ok(oid) = crate::internal::object_format::parse_repo_oid(trimmed) {
+                out.push((full, LooseRefEntry::Direct(oid)));
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn load_rev_parse_ref_inventory(
+    need_branches: bool,
+    need_remotes: bool,
+    need_tags: bool,
+    need_all: bool,
+) -> CliResult<RevParseRefInventory> {
+    let mut inv = RevParseRefInventory::default();
+    let want_branches = need_branches || need_all;
+    let want_remotes = need_remotes || need_all;
+    let want_tags = need_tags || need_all;
+
+    let scope = crate::internal::worktree_scope::WorktreeScope::current();
+    let wt_id = scope.worktree_id();
+
+    let sym_rows: Vec<(String, String)> =
+        match crate::storage::runtime::detect_current_repo_backend().map_err(|source| {
+            CliError::fatal(format!("failed to detect repository backend: {source}"))
+                .with_exit_code(128)
+                .with_stable_code(StableErrorCode::IoReadFailed)
+        })? {
+            crate::storage::StorageBackendKind::Redb => {
+                let store = crate::storage::runtime::open_current_git_store_read_only()
+                    .await
+                    .map_err(|source| {
+                        CliError::fatal(format!("failed to open git store: {source}"))
+                            .with_exit_code(128)
+                            .with_stable_code(StableErrorCode::IoReadFailed)
+                    })?;
+                let records = store.list_refs(None).await.map_err(|source| {
+                    CliError::fatal(format!("failed to list stored references: {source}"))
+                        .with_exit_code(128)
+                        .with_stable_code(StableErrorCode::IoReadFailed)
+                })?;
+                for rec in records {
+                    match rec.key {
+                        crate::storage::RefKey::LocalBranch { name } if want_branches => {
+                            if let crate::storage::RefTarget::Direct(commit_str) = rec.target {
+                                let oid = crate::internal::object_format::parse_repo_oid(&commit_str)
+                                .map_err(|source| {
+                                    CliError::fatal(format!(
+                                        "stored branch '{name}' has invalid object id '{commit_str}': {source}"
+                                    ))
+                                    .with_exit_code(128)
+                                    .with_stable_code(StableErrorCode::RepoCorrupt)
+                                })?;
+                                inv.branches.push((name, oid.to_string()));
+                            }
+                        }
+                        crate::storage::RefKey::RemoteBranch { remote, name } if want_remotes => {
+                            if let crate::storage::RefTarget::Direct(commit_str) = rec.target {
+                                let oid = crate::internal::object_format::parse_repo_oid(&commit_str)
+                                .map_err(|source| {
+                                    CliError::fatal(format!(
+                                        "stored remote branch '{remote}/{name}' has invalid object id '{commit_str}': {source}"
+                                    ))
+                                    .with_exit_code(128)
+                                    .with_stable_code(StableErrorCode::RepoCorrupt)
+                                })?;
+                                let short = normalize_stored_remote_short_name(&remote, &name);
+                                inv.remotes.push((short, oid.to_string()));
+                            }
+                        }
+                        crate::storage::RefKey::Tag { name: stored_name } if want_tags => {
+                            let target_str = match rec.target {
+                                crate::storage::RefTarget::Direct(s)
+                                | crate::storage::RefTarget::Symbolic(s) => s,
+                            };
+                            let oid = crate::internal::object_format::parse_repo_oid(&target_str)
+                            .map_err(|source| {
+                                CliError::fatal(format!(
+                                    "stored tag '{stored_name}' has invalid object id '{target_str}': {source}"
+                                ))
+                                .with_exit_code(128)
+                                .with_stable_code(StableErrorCode::RepoCorrupt)
+                            })?;
+                            let short = stored_name
+                                .strip_prefix("refs/tags/")
+                                .unwrap_or(&stored_name)
+                                .to_string();
+                            inv.tags.push((short, oid.to_string()));
+                        }
+                        _ => {}
+                    }
+                }
+                if need_all {
+                    let generic = store.list_generic_refs().await.map_err(|source| {
+                        CliError::fatal(format!("failed to list generic references: {source}"))
+                            .with_exit_code(128)
+                            .with_stable_code(StableErrorCode::IoReadFailed)
+                    })?;
+                    for (full, target_str) in generic {
+                        let oid =
+                        crate::internal::object_format::parse_repo_oid(&target_str).map_err(
+                            |source| {
+                                CliError::fatal(format!(
+                                    "stored reference '{full}' has invalid object id '{target_str}': {source}"
+                                ))
+                                .with_exit_code(128)
+                                .with_stable_code(StableErrorCode::RepoCorrupt)
+                            },
+                        )?;
+                        route_rev_parse_ref(full, oid.to_string(), &mut inv);
+                    }
+                }
+                store.list_symbolic_refs(wt_id).await.map_err(|source| {
+                    CliError::fatal(format!("failed to list symbolic references: {source}"))
+                        .with_exit_code(128)
+                        .with_stable_code(StableErrorCode::IoReadFailed)
+                })?
+            }
+            crate::storage::StorageBackendKind::Sqlite => {
+                use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+
+                use crate::internal::model::reference;
+
+                if want_branches {
+                    for branch in Branch::list_branches_result(None).await.map_err(|source| {
+                        CliError::fatal(format!("failed to list branches: {source}"))
+                            .with_exit_code(128)
+                            .with_stable_code(StableErrorCode::IoReadFailed)
+                    })? {
+                        inv.branches.push((branch.name, branch.commit.to_string()));
+                    }
+                }
+                let db = crate::internal::db::get_db_conn_instance().await;
+                if want_remotes {
+                    let rows = reference::Entity::find()
+                        .filter(reference::Column::Kind.eq(reference::ConfigKind::Branch))
+                        .filter(reference::Column::Remote.is_not_null())
+                        .all(&db)
+                        .await
+                        .map_err(|source| {
+                            CliError::fatal(format!("failed to list remote branches: {source}"))
+                                .with_exit_code(128)
+                                .with_stable_code(StableErrorCode::IoReadFailed)
+                        })?;
+                    for row in rows {
+                        let Some(commit_str) = row.commit else {
+                            continue;
+                        };
+                        let remote = row.remote.filter(|r| !r.is_empty()).ok_or_else(|| {
+                            CliError::fatal("stored remote branch is missing its remote name")
+                                .with_exit_code(128)
+                                .with_stable_code(StableErrorCode::RepoCorrupt)
+                        })?;
+                        let name = row.name.ok_or_else(|| {
+                            CliError::fatal(format!(
+                                "stored remote branch for '{remote}' is missing its ref name"
+                            ))
+                            .with_exit_code(128)
+                            .with_stable_code(StableErrorCode::RepoCorrupt)
+                        })?;
+                        let oid =
+                        crate::internal::object_format::parse_repo_oid(&commit_str).map_err(
+                            |source| {
+                                CliError::fatal(format!(
+                                    "stored remote branch '{remote}/{name}' has invalid object id '{commit_str}': {source}"
+                                ))
+                                .with_exit_code(128)
+                                .with_stable_code(StableErrorCode::RepoCorrupt)
+                            },
+                        )?;
+                        let short = normalize_stored_remote_short_name(&remote, &name);
+                        inv.remotes.push((short, oid.to_string()));
+                    }
+                }
+                if want_tags {
+                    let rows = reference::Entity::find()
+                        .filter(reference::Column::Kind.eq(reference::ConfigKind::Tag))
+                        .all(&db)
+                        .await
+                        .map_err(|source| {
+                            CliError::fatal(format!("failed to list tags: {source}"))
+                                .with_exit_code(128)
+                                .with_stable_code(StableErrorCode::IoReadFailed)
+                        })?;
+                    for row in rows {
+                        let stored_name = row.name.ok_or_else(|| {
+                            CliError::fatal("stored tag reference is missing its name")
+                                .with_exit_code(128)
+                                .with_stable_code(StableErrorCode::RepoCorrupt)
+                        })?;
+                        let target_str = row.commit.ok_or_else(|| {
+                            CliError::fatal(format!(
+                                "stored tag '{stored_name}' is missing its object id"
+                            ))
+                            .with_exit_code(128)
+                            .with_stable_code(StableErrorCode::RepoCorrupt)
+                        })?;
+                        let oid =
+                        crate::internal::object_format::parse_repo_oid(&target_str).map_err(
+                            |source| {
+                                CliError::fatal(format!(
+                                    "stored tag '{stored_name}' has invalid object id '{target_str}': {source}"
+                                ))
+                                .with_exit_code(128)
+                                .with_stable_code(StableErrorCode::RepoCorrupt)
+                            },
+                        )?;
+                        let short = stored_name
+                            .strip_prefix("refs/tags/")
+                            .unwrap_or(&stored_name)
+                            .to_string();
+                        inv.tags.push((short, oid.to_string()));
+                    }
+                }
+                if need_all {
+                    let generic_rows = Branch::list_generic_refs_result_with_conn(&db)
+                        .await
+                        .map_err(|source| {
+                            CliError::fatal(format!("failed to list generic references: {source}"))
+                                .with_exit_code(128)
+                                .with_stable_code(StableErrorCode::IoReadFailed)
+                        })?;
+                    for (full, oid) in generic_rows {
+                        route_rev_parse_ref(full, oid.to_string(), &mut inv);
+                    }
+
+                    let ns_rows =
+                        crate::internal::protocol::namespace::list_all_namespace_refs_with_conn(
+                            &db,
+                        )
+                        .await
+                        .map_err(|source| {
+                            CliError::fatal(format!(
+                                "failed to list namespace references: {source}"
+                            ))
+                            .with_exit_code(128)
+                            .with_stable_code(StableErrorCode::IoReadFailed)
+                        })?;
+                    for entry in ns_rows {
+                        let full = entry.full_refname();
+                        let oid = crate::internal::object_format::parse_repo_oid(&entry.target_oid)
+                            .map_err(|source| {
+                                CliError::fatal(format!(
+                                "namespace reference '{full}' has invalid object id '{}': {source}",
+                                entry.target_oid
+                            ))
+                            .with_exit_code(128)
+                            .with_stable_code(StableErrorCode::RepoCorrupt)
+                            })?;
+                        route_rev_parse_ref(full, oid.to_string(), &mut inv);
+                    }
+                }
+                crate::internal::symbolic_ref::list_symbolic_refs_with_conn(&db, &scope)
+                    .await
+                    .map_err(|source| {
+                        CliError::fatal(format!("failed to list symbolic references: {source}"))
+                            .with_exit_code(128)
+                            .with_stable_code(StableErrorCode::IoReadFailed)
+                    })?
+            }
+        };
+
+    // Merge stored symbolic refs in the requested scope (`--branches`, `--tags`,
+    // `--remotes`, `--all`, `--glob`) and loose refs under `<storage>/refs/`.
+    let mut known_full: HashMap<String, String> = HashMap::new();
+    for (short, oid) in &inv.branches {
+        known_full.insert(format!("refs/heads/{short}"), oid.clone());
+    }
+    for (short, oid) in &inv.remotes {
+        known_full.insert(format!("refs/remotes/{short}"), oid.clone());
+    }
+    for (short, oid) in &inv.tags {
+        known_full.insert(format!("refs/tags/{short}"), oid.clone());
+    }
+    for (full, oid) in &inv.extra_refs {
+        known_full.insert(full.clone(), oid.clone());
+    }
+
+    for (name, _target) in sym_rows {
+        if !name.starts_with("refs/") || known_full.contains_key(&name) {
+            continue;
+        }
+        let in_scope = need_all
+            || (want_branches && name.starts_with("refs/heads/"))
+            || (want_tags && name.starts_with("refs/tags/"))
+            || (want_remotes && name.starts_with("refs/remotes/"));
+        if !in_scope {
+            continue;
+        }
+        let resolved = Branch::resolve_full_ref_oid_result(&name)
+            .await
+            .map_err(|source| {
+                let code = match source {
+                    BranchStoreError::Query(_) => StableErrorCode::IoReadFailed,
+                    _ => StableErrorCode::RepoCorrupt,
+                };
+                CliError::fatal(format!(
+                    "failed to resolve symbolic reference '{name}': {source}"
+                ))
+                .with_exit_code(128)
+                .with_stable_code(code)
+            })?;
+        if let Some(oid) = resolved {
+            let oid_str = oid.to_string();
+            known_full.insert(name.clone(), oid_str.clone());
+            route_rev_parse_ref(name, oid_str, &mut inv);
+        }
+    }
+
+    if let Ok(storage_root) = util::try_get_storage_path(None) {
+        let refs_dir = storage_root.join("refs");
+        let mut loose_raw = Vec::new();
+        if need_all {
+            collect_loose_refs_dir(&refs_dir, "refs", 0, &mut loose_raw)?;
+        } else {
+            if want_branches {
+                collect_loose_refs_dir(&refs_dir.join("heads"), "refs/heads", 0, &mut loose_raw)?;
+            }
+            if want_remotes {
+                collect_loose_refs_dir(
+                    &refs_dir.join("remotes"),
+                    "refs/remotes",
+                    0,
+                    &mut loose_raw,
+                )?;
+            }
+            if want_tags {
+                collect_loose_refs_dir(&refs_dir.join("tags"), "refs/tags", 0, &mut loose_raw)?;
+            }
+        }
+
+        let mut loose_direct: BTreeMap<String, ObjectHash> = BTreeMap::new();
+        let mut loose_sym: Vec<(String, String)> = Vec::new();
+        for (full, target) in loose_raw {
+            match target {
+                LooseRefEntry::Direct(oid) => {
+                    loose_direct.insert(full, oid);
+                }
+                LooseRefEntry::Symbolic(target_ref) => {
+                    loose_sym.push((full, target_ref));
+                }
+            }
+        }
+        for (full, oid) in &loose_direct {
+            if !known_full.contains_key(full) {
+                let oid_str = oid.to_string();
+                known_full.insert(full.clone(), oid_str.clone());
+                route_rev_parse_ref(full.clone(), oid_str, &mut inv);
+            }
+        }
+        let sym_map: HashMap<String, String> = loose_sym.iter().cloned().collect();
+        for (full, initial_target) in loose_sym {
+            if known_full.contains_key(&full) {
+                continue;
+            }
+            let mut current = initial_target;
+            let mut visited = HashSet::new();
+            visited.insert(full.clone());
+            let mut resolved_oid: Option<ObjectHash> = None;
+            for _ in 0..MAX_LOOSE_SYMREF_DEPTH {
+                if let Some(oid) = loose_direct.get(&current) {
+                    resolved_oid = Some(*oid);
+                    break;
+                }
+                if let Some(oid_str) = known_full.get(&current)
+                    && let Ok(oid) = crate::internal::object_format::parse_repo_oid(oid_str)
+                {
+                    resolved_oid = Some(oid);
+                    break;
+                }
+                if !visited.insert(current.clone()) {
+                    break;
+                }
+                if let Some(next) = sym_map.get(&current) {
+                    current = next.clone();
+                } else {
+                    resolved_oid = Branch::resolve_full_ref_oid_result(&current)
+                        .await
+                        .map_err(|source| {
+                            let code = match source {
+                                BranchStoreError::Query(_) => StableErrorCode::IoReadFailed,
+                                _ => StableErrorCode::RepoCorrupt,
+                            };
+                            CliError::fatal(format!(
+                                "failed to resolve symbolic reference '{full}': {source}"
+                            ))
+                            .with_exit_code(128)
+                            .with_stable_code(code)
+                        })?;
+                    break;
+                }
+            }
+            if let Some(oid) = resolved_oid {
+                let oid_str = oid.to_string();
+                known_full.insert(full.clone(), oid_str.clone());
+                route_rev_parse_ref(full, oid_str, &mut inv);
+            }
+        }
+    }
+
+    inv.branches.sort_by(|a, b| a.0.cmp(&b.0));
+    inv.branches.dedup_by(|a, b| a.0 == b.0);
+    inv.remotes.sort_by(|a, b| a.0.cmp(&b.0));
+    inv.remotes.dedup_by(|a, b| a.0 == b.0);
+    inv.tags.sort_by(|a, b| a.0.cmp(&b.0));
+    inv.tags.dedup_by(|a, b| a.0 == b.0);
+    inv.extra_refs.sort_by(|a, b| a.0.cmp(&b.0));
+    inv.extra_refs.dedup_by(|a, b| a.0 == b.0);
+
+    Ok(inv)
+}
+
+async fn format_ref_selection_entry(
+    full_name: &str,
+    oid: &str,
+    negated: bool,
+    args: &RevParseArgs,
+    resolved_short_len: Option<usize>,
+) -> CliResult<RevParseOutput> {
+    let prefix = if negated { "^" } else { "" };
+    if args.symbolic_full_name {
+        return Ok(RevParseOutput {
+            mode: "symbolic_full_name",
+            input: Some(full_name.to_string()),
+            value: format!("{prefix}{full_name}"),
+        });
+    }
+    if args.symbolic {
+        return Ok(RevParseOutput {
+            mode: "symbolic",
+            input: Some(full_name.to_string()),
+            value: format!("{prefix}{full_name}"),
+        });
+    }
+    if args.abbrev_ref {
+        let short = full_name
+            .strip_prefix("refs/heads/")
+            .or_else(|| full_name.strip_prefix("refs/tags/"))
+            .or_else(|| full_name.strip_prefix("refs/remotes/"))
+            .unwrap_or(full_name);
+        return Ok(RevParseOutput {
+            mode: "abbrev_ref",
+            input: Some(full_name.to_string()),
+            value: format!("{prefix}{short}"),
+        });
+    }
+    if let Some(requested_len) = resolved_short_len {
+        let hash = crate::internal::object_format::parse_repo_oid(oid).map_err(|source| {
+            CliError::fatal(format!(
+                "reference '{full_name}' has invalid object id '{oid}': {source}"
+            ))
+            .with_exit_code(128)
+            .with_stable_code(StableErrorCode::RepoCorrupt)
+        })?;
+        let abbrev = resolve_short_commit(&hash, Some(requested_len)).await?;
+        return Ok(RevParseOutput {
+            mode: "short",
+            input: Some(full_name.to_string()),
+            value: format!("{prefix}{abbrev}"),
+        });
+    }
+    Ok(RevParseOutput {
+        mode: "resolve",
+        input: Some(full_name.to_string()),
+        value: format!("{prefix}{oid}"),
+    })
+}
+
+async fn run_rev_parse_ref_stream(
+    args: &RevParseArgs,
+    any_filter: bool,
+    output: &OutputConfig,
+) -> CliResult<()> {
+    let full_oid_len = git_internal::hash::get_hash_kind().hex_len();
+    let resolved_short_len = resolve_requested_short_len(&args.short, full_oid_len).await?;
+    let (items, post_paths, saw_dashdash) = extract_rev_parse_stream(args)?;
+    let hidden_rules = validate_and_load_rev_parse_hidden_rules(&items).await?;
+
+    let mut need_branches = false;
+    let mut need_remotes = false;
+    let mut need_tags = false;
+    let mut need_all = false;
+    for item in &items {
+        match item {
+            RevParseStreamItem::All | RevParseStreamItem::Glob(_) => need_all = true,
+            RevParseStreamItem::Branches(_) => need_branches = true,
+            RevParseStreamItem::Tags(_) => need_tags = true,
+            RevParseStreamItem::Remotes(_) => need_remotes = true,
+            _ => {}
+        }
+    }
+
+    let inventory = if need_all || need_branches || need_remotes || need_tags {
+        Some(load_rev_parse_ref_inventory(need_branches, need_remotes, need_tags, need_all).await?)
+    } else {
+        None
+    };
+
+    let print_rev = !any_filter || !args.no_revs;
+    let print_flag = any_filter && !args.no_flags && !args.revs_only;
+    let print_path = !any_filter || (!args.flags && !args.revs_only);
+
+    let mut negated = false;
+    let mut pending_excludes: Vec<String> = Vec::new();
+    let mut pending_hidden: Option<&[String]> = None;
+    let mut hidden_cursor = 0usize;
+    let mut results: Vec<RevParseOutput> = Vec::new();
+
+    for item in &items {
+        match item {
+            RevParseStreamItem::Not => {
+                negated = !negated;
+            }
+            RevParseStreamItem::Exclude(pattern) => {
+                pending_excludes.push(pattern.clone());
+            }
+            RevParseStreamItem::ExcludeHidden(_) => {
+                pending_hidden = hidden_rules.get(hidden_cursor).map(Vec::as_slice);
+                hidden_cursor += 1;
+            }
+            RevParseStreamItem::All => {
+                if print_rev && let Some(inv) = inventory.as_ref() {
+                    for (full_name, oid) in inv.refs_under_refs_namespace() {
+                        if !pending_excludes
+                            .iter()
+                            .any(|pat| wildmatch(pat, &full_name))
+                            && !pending_hidden.is_some_and(|rules| ref_is_hidden(&full_name, rules))
+                        {
+                            results.push(
+                                format_ref_selection_entry(
+                                    &full_name,
+                                    &oid,
+                                    negated,
+                                    args,
+                                    resolved_short_len,
+                                )
+                                .await?,
+                            );
+                        }
+                    }
+                }
+                pending_excludes.clear();
+                pending_hidden = None;
+            }
+            RevParseStreamItem::Branches(pattern) => {
+                let glob = normalize_short_ref_glob(pattern.as_deref());
+                if print_rev && let Some(inv) = inventory.as_ref() {
+                    for (short, oid) in &inv.branches {
+                        if wildmatch(&glob, short)
+                            && !pending_excludes.iter().any(|pat| wildmatch(pat, short))
+                        {
+                            let full_name = format!("refs/heads/{short}");
+                            results.push(
+                                format_ref_selection_entry(
+                                    &full_name,
+                                    oid,
+                                    negated,
+                                    args,
+                                    resolved_short_len,
+                                )
+                                .await?,
+                            );
+                        }
+                    }
+                }
+                pending_excludes.clear();
+            }
+            RevParseStreamItem::Tags(pattern) => {
+                let glob = normalize_short_ref_glob(pattern.as_deref());
+                if print_rev && let Some(inv) = inventory.as_ref() {
+                    for (short, oid) in &inv.tags {
+                        if wildmatch(&glob, short)
+                            && !pending_excludes.iter().any(|pat| wildmatch(pat, short))
+                        {
+                            let full_name = format!("refs/tags/{short}");
+                            results.push(
+                                format_ref_selection_entry(
+                                    &full_name,
+                                    oid,
+                                    negated,
+                                    args,
+                                    resolved_short_len,
+                                )
+                                .await?,
+                            );
+                        }
+                    }
+                }
+                pending_excludes.clear();
+            }
+            RevParseStreamItem::Remotes(pattern) => {
+                let glob = normalize_short_ref_glob(pattern.as_deref());
+                if print_rev && let Some(inv) = inventory.as_ref() {
+                    for (short, oid) in &inv.remotes {
+                        if wildmatch(&glob, short)
+                            && !pending_excludes.iter().any(|pat| wildmatch(pat, short))
+                        {
+                            let full_name = format!("refs/remotes/{short}");
+                            results.push(
+                                format_ref_selection_entry(
+                                    &full_name,
+                                    oid,
+                                    negated,
+                                    args,
+                                    resolved_short_len,
+                                )
+                                .await?,
+                            );
+                        }
+                    }
+                }
+                pending_excludes.clear();
+            }
+            RevParseStreamItem::Glob(pattern) => {
+                let glob = normalize_full_ref_glob(pattern);
+                if print_rev && let Some(inv) = inventory.as_ref() {
+                    for (full_name, oid) in inv.refs_under_refs_namespace() {
+                        if wildmatch(&glob, &full_name)
+                            && !pending_excludes
+                                .iter()
+                                .any(|pat| wildmatch(pat, &full_name))
+                            && !pending_hidden.is_some_and(|rules| ref_is_hidden(&full_name, rules))
+                        {
+                            results.push(
+                                format_ref_selection_entry(
+                                    &full_name,
+                                    &oid,
+                                    negated,
+                                    args,
+                                    resolved_short_len,
+                                )
+                                .await?,
+                            );
+                        }
+                    }
+                }
+                pending_excludes.clear();
+                pending_hidden = None;
+            }
+            RevParseStreamItem::Spec(spec) => {
+                if any_filter {
+                    if spec.len() > 1 && spec.starts_with('-') {
+                        if print_flag {
+                            results.push(RevParseOutput {
+                                mode: "flag",
+                                input: Some(spec.clone()),
+                                value: spec.clone(),
+                            });
+                        }
+                        continue;
+                    }
+                    match util::resolve_object_spec_with_options_typed(
+                        spec,
+                        util::ObjectSpecOptions {
+                            auto_merge: false,
+                            relative_tree_path: true,
+                        },
+                    )
+                    .await
+                    {
+                        Ok(object_id) => {
+                            if print_rev {
+                                let value = if negated {
+                                    format!("^{object_id}")
+                                } else {
+                                    object_id.to_string()
+                                };
+                                results.push(RevParseOutput {
+                                    mode: "resolve",
+                                    input: Some(spec.clone()),
+                                    value,
+                                });
+                            }
+                        }
+                        Err(CommitBaseError::InvalidReference(_) | CommitBaseError::HeadUnborn) => {
+                            if print_path {
+                                results.push(RevParseOutput {
+                                    mode: "path",
+                                    input: Some(spec.clone()),
+                                    value: spec.clone(),
+                                });
+                            }
+                        }
+                        Err(error @ CommitBaseError::Ambiguous { .. }) => {
+                            return Err(rev_parse_target_error(spec, error));
+                        }
+                        Err(CommitBaseError::ReadFailure(detail)) => {
+                            return Err(CliError::fatal(format!(
+                                "failed to resolve '{spec}': {detail}"
+                            ))
+                            .with_stable_code(StableErrorCode::IoReadFailed));
+                        }
+                        Err(CommitBaseError::CorruptReference(detail)) => {
+                            return Err(CliError::fatal(format!(
+                                "failed to resolve '{spec}': {detail}"
+                            ))
+                            .with_stable_code(StableErrorCode::RepoCorrupt));
+                        }
+                    }
+                } else {
+                    let mut resolved = resolve_rev_parse(spec, args, resolved_short_len).await?;
+                    if negated && !resolved.value.is_empty() {
+                        resolved.value = format!("^{}", resolved.value);
+                    }
+                    results.push(resolved);
+                }
+            }
+        }
+    }
+
+    if args.verify && results.len() != 1 {
+        if output.quiet {
+            return Err(CliError::silent_exit(1));
+        }
+        return Err(CliError::fatal("Needed a single revision".to_string())
+            .with_exit_code(128)
+            .with_stable_code(StableErrorCode::CliInvalidTarget));
+    }
+
+    if output.is_json() {
+        if any_filter {
+            let mut tokens: Vec<String> = results.into_iter().map(|r| r.value).collect();
+            if saw_dashdash && print_path {
+                tokens.push("--".to_string());
+                tokens.extend(post_paths);
+            }
+            return emit_json_data("rev-parse", &tokens, output);
+        }
+        return emit_json_data("rev-parse", &results, output);
+    }
+    if output.quiet {
+        return Ok(());
+    }
+
+    let stdout = std::io::stdout();
+    let mut writer = stdout.lock();
+    if args.sq {
+        for result in &results {
+            if matches!(result.mode, "symbolic_full_name" | "abbrev_ref") && result.value.is_empty()
+            {
+                continue;
+            }
+            write_rev_parse_raw(&mut writer, &sq_quote(&result.value))?;
+        }
+        if saw_dashdash && print_path && !args.verify {
+            write_rev_parse_raw(&mut writer, &sq_quote("--"))?;
+            for p in &post_paths {
+                write_rev_parse_raw(&mut writer, &sq_quote(p))?;
+            }
+        }
+        flush_rev_parse_output(&mut writer)?;
+        return Ok(());
+    }
+    for result in &results {
+        if matches!(result.mode, "symbolic_full_name" | "abbrev_ref") && result.value.is_empty() {
+            continue;
+        }
+        write_rev_parse_output(&mut writer, &result.value)?;
+    }
+    if saw_dashdash && print_path && !args.verify {
+        write_rev_parse_output(&mut writer, "--")?;
+        for p in &post_paths {
+            write_rev_parse_output(&mut writer, p)?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::{self, Write};
@@ -1273,7 +2797,7 @@ mod tests {
     #[test]
     fn test_rev_parse_args_default() {
         let args = RevParseArgs::try_parse_from(["rev-parse"]).unwrap();
-        assert!(args.short.is_none());
+        assert!(args.short.is_empty());
         assert!(!args.abbrev_ref);
         assert!(!args.show_toplevel);
         assert!(args.spec.is_empty());
@@ -1282,10 +2806,15 @@ mod tests {
     #[test]
     fn test_rev_parse_args_short_head() {
         let args = RevParseArgs::try_parse_from(["rev-parse", "--short", "HEAD"]).unwrap();
-        // `--short` without `=<n>` takes its default_missing_value ("7"); "HEAD"
-        // is consumed as the positional spec.
-        assert_eq!(args.short.as_deref(), Some("7"));
+        // Bare `--short` records `""` so execution consults `core.abbrev`
+        // (defaulting to 7); "HEAD" is consumed as the positional spec.
+        assert_eq!(args.short, vec!["".to_string()]);
         assert_eq!(args.spec, vec!["HEAD".to_string()]);
+
+        let repeated =
+            RevParseArgs::try_parse_from(["rev-parse", "--short=5", "--short=10", "HEAD"]).unwrap();
+        assert_eq!(repeated.short, vec!["5".to_string(), "10".to_string()]);
+        assert_eq!(repeated.spec, vec!["HEAD".to_string()]);
     }
 
     #[test]
@@ -1471,5 +3000,66 @@ mod tests {
         };
 
         write_rev_parse_output(&mut writer, "abc123").expect("broken pipe should be ignored");
+    }
+
+    #[test]
+    fn plm10_show_ref_format_alias_and_ref_selection_parse() {
+        let fmt = RevParseArgs::try_parse_from(["rev-parse", "--show-ref-format"])
+            .expect("--show-ref-format alias parses");
+        assert!(fmt.show_ref_storage_format);
+
+        let sel = RevParseArgs::try_parse_from([
+            "rev-parse",
+            "--symbolic-full-name",
+            "--exclude=refs/remotes/*",
+            "--exclude-hidden=fetch",
+            "--all",
+            "--branches=feat*",
+            "--tags",
+            "--remotes=origin/*",
+            "--glob=heads/*",
+            "--not",
+        ])
+        .expect("ref selection flags parse");
+        assert!(sel.symbolic_full_name);
+        assert!(sel.all);
+        assert_eq!(sel.exclude, vec!["refs/remotes/*"]);
+        assert_eq!(sel.exclude_hidden, vec!["fetch"]);
+        assert_eq!(sel.branches, vec!["feat*"]);
+        assert_eq!(sel.tags, vec![""]);
+        assert_eq!(sel.remotes, vec!["origin/*"]);
+        assert_eq!(sel.glob, vec!["heads/*"]);
+        assert_eq!(sel.not_count, 1);
+    }
+
+    #[test]
+    fn plm10_scan_rev_parse_stream_preserves_order_and_scoping() {
+        let tokens: Vec<std::ffi::OsString> = [
+            "--symbolic-full-name",
+            "--exclude=refs/remotes/*",
+            "--all",
+            "--not",
+            "--branches=m*",
+            "HEAD",
+            "--",
+            "path.txt",
+        ]
+        .into_iter()
+        .map(std::ffi::OsString::from)
+        .collect();
+        let (items, post_paths, saw_dashdash) =
+            super::scan_rev_parse_stream_from_argv(&tokens).expect("scan stream");
+        assert!(saw_dashdash);
+        assert_eq!(post_paths, vec!["path.txt"]);
+        assert_eq!(
+            items,
+            vec![
+                super::RevParseStreamItem::Exclude("refs/remotes/*".to_string()),
+                super::RevParseStreamItem::All,
+                super::RevParseStreamItem::Not,
+                super::RevParseStreamItem::Branches(Some("m*".to_string())),
+                super::RevParseStreamItem::Spec("HEAD".to_string()),
+            ]
+        );
     }
 }

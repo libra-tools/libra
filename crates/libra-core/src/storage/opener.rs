@@ -567,8 +567,9 @@ fn map_database_error(
             role,
             detail: "unrecovered redb file cannot be repaired during read-only open".to_string(),
         },
-        DatabaseError::DatabaseAlreadyOpen => StorageBackendError::BackendInternal {
-            detail: format!("{context}: redb database is exclusively locked by another process"),
+        DatabaseError::DatabaseAlreadyOpen => StorageBackendError::DatabaseLocked {
+            role,
+            detail: format!("{context}: redb database is already open or held by another writer"),
         },
         DatabaseError::LockProtocolMismatch => StorageBackendError::BackendInternal {
             detail: format!(
@@ -666,6 +667,62 @@ mod tests {
         fn apply_cache_size(&mut self, bytes: usize) {
             self.cache_size = Some(bytes);
         }
+    }
+
+    #[test]
+    fn database_already_open_maps_to_typed_database_locked() {
+        let repo_err = map_database_error(
+            DatabaseError::DatabaseAlreadyOpen,
+            DatabaseRole::Repository,
+            "open redb writable",
+        );
+        assert!(
+            matches!(
+                repo_err,
+                StorageBackendError::DatabaseLocked {
+                    role: DatabaseRole::Repository,
+                    ..
+                }
+            ),
+            "DatabaseAlreadyOpen must map to DatabaseLocked(Repository), got {repo_err:?}"
+        );
+        assert!(repo_err.is_transient_lock_contention());
+        assert_eq!(repo_err.stable_code_str(), "LBR-IO-001");
+        let repo_msg = repo_err.to_string();
+        assert!(
+            repo_msg.contains("already open or held by another writer"),
+            "unexpected DatabaseLocked message: {repo_msg}"
+        );
+        assert!(
+            !repo_msg.contains("by another process"),
+            "DatabaseLocked message must stay accurate for in-process locks: {repo_msg}"
+        );
+
+        let capture_err = map_database_error(
+            DatabaseError::DatabaseAlreadyOpen,
+            DatabaseRole::Capture,
+            "open capture redb",
+        );
+        assert!(
+            matches!(
+                capture_err,
+                StorageBackendError::DatabaseLocked {
+                    role: DatabaseRole::Capture,
+                    ..
+                }
+            ),
+            "DatabaseAlreadyOpen must map to DatabaseLocked(Capture), got {capture_err:?}"
+        );
+        assert!(capture_err.is_transient_lock_contention());
+        assert_eq!(
+            capture_err.stable_error_code(),
+            crate::utils::error::StableErrorCode::CaptureDatabaseBusy
+        );
+
+        let non_busy = StorageBackendError::BackendInternal {
+            detail: "unexpected error".to_string(),
+        };
+        assert!(!non_busy.is_transient_lock_contention());
     }
 
     #[test]

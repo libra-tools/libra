@@ -2091,15 +2091,15 @@ PY
 |---|---|
 | `ShowArgs` 缺少 `color_moved` 字段；`show.rs` 通过 `log::generate_diff` 生成差异 | `src/command/show.rs:25-28,73-187` |
 
-**Acceptance criteria:**
+**Acceptance criteria:**（2026-12-05 Wave AA `LSD-05` 补齐 `--color-moved`/`--color-moved-ws` 前置 `LBR-CLI-002` 校验、在所有提交与 pathspec 上使 `--color-moved` 在 `--word-diff`/`--color-words`/`--word-diff-regex` 下不生效，并新增 `command::show_test::color_moved_with_word_diff` 后全部闭合）
 
-- [ ] **AC1** `libra show --color-moved --word-diff X` 退出码为 0（不再被 CLI 拒绝）。
-- [ ] **AC2** `libra show --color-moved --word-diff X` 的 diff 部分与 `libra diff --color-moved --word-diff B X` 逐字相同。
-- [ ] **AC3** `libra show --color=always --color-moved X` 的 diff 部分与 `libra diff --color=always --color-moved B X` 逐字相同。
-- [ ] **AC4** `libra show --color=always --color-moved --no-color-moved X` 的输出与不带 `--color-moved` 时逐字相同（后写者胜出）。
-- [ ] **AC5** `libra show --color=always --color-moved --color-moved-ws=ignore-all-space X` 的 diff 部分与 `libra diff` 同选项逐字相同。
-- [ ] **AC6** `libra show --color-moved=bogus X` 以 `LBR-CLI-002` 拒绝。
-- [ ] ER-06/ER-06a 同卡强制门：`Docs and compatibility impact` 所列每个文件按「文档与网站验收命令」第 1–7 步逐文件交付并验收（不计入卡特有 AC 分子）。
+- [x] **AC1** `libra show --color-moved --word-diff X` 退出码为 0（不再被 CLI 拒绝）。
+- [x] **AC2** `libra show --color-moved --word-diff X` 的 diff 部分与 `libra diff --color-moved --word-diff B X` 逐字相同。
+- [x] **AC3** `libra show --color=always --color-moved X` 的 diff 部分与 `libra diff --color=always --color-moved B X` 逐字相同。
+- [x] **AC4** `libra show --color=always --color-moved --no-color-moved X` 的输出与不带 `--color-moved` 时逐字相同（后写者胜出）。
+- [x] **AC5** `libra show --color=always --color-moved --color-moved-ws=ignore-all-space X` 的 diff 部分与 `libra diff` 同选项逐字相同。
+- [x] **AC6** `libra show --color-moved=bogus X` 以 `LBR-CLI-002` 拒绝。
+- [x] ER-06/ER-06a 同卡强制门：`Docs and compatibility impact` 所列每个文件按「文档与网站验收命令」第 1–7 步逐文件交付并验收（不计入卡特有 AC 分子）。
 
 **AC → 断言映射:**（夹具 F24：基线提交 B 与其子提交 X（X 的父提交为 B）：X 同时原样移动一段 4 行代码块 P、移动另一段 4 行代码块 Q 并在 Q 的每行插入行内空白（Q 只在 `--color-moved-ws=ignore-all-space` 下识别为移动），并在另一行替换单词；每次调用另按「验证执行协议」第 4 项断言只读不变量；本卡期望均为 Libra 自身基准，不涉及 Git 期望取得）
 
@@ -2113,9 +2113,9 @@ PY
 
 **Verification:**
 
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(=command::show_test::color_moved_with_word_diff)'`（卡特有 `(new)`，`tests/command/show_test.rs` 内新增；覆盖 AC1–AC6；按「验证执行协议」第 1–4 项执行）
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::show_test::/)'`（共享回归组：`command::show_test` 模块族；N 以运行前 list 结果为准（≥1）；按「验证执行协议」第 5 项先以同一过滤 `cargo nextest list` 核对，要求 exit 0、通过 = N、失败 = 0、跳过 = 0；不计为卡特有 AC 证据）
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::diff_test::/)'`（共享回归组：`command::diff_test` 模块族，守护 `src/command/diff/` 共享逻辑；N 以运行前 list 结果为准（≥1）；按「验证执行协议」第 5 项先以同一过滤 `cargo nextest list` 核对，要求 exit 0、通过 = N、失败 = 0、跳过 = 0；不计为卡特有 AC 证据）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(=command::show_test::color_moved_with_word_diff)'`（卡特有 `(new)`，`tests/command/show_test.rs` 内新增；覆盖 AC1–AC6；按「验证执行协议」第 1–4 项执行）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::show_test::/)'`（共享回归组：`command::show_test` 模块族；N 以运行前 list 结果为准（≥1）；按「验证执行协议」第 5 项先以同一过滤 `cargo nextest list` 核对，要求 exit 0、通过 = N、失败 = 0、跳过 = 0；不计为卡特有 AC 证据）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::diff_test::/)'`（共享回归组：`command::diff_test` 模块族，守护 `src/command/diff/` 共享逻辑；N 以运行前 list 结果为准（≥1）；按「验证执行协议」第 5 项先以同一过滤 `cargo nextest list` 核对，要求 exit 0、通过 = N、失败 = 0、跳过 = 0；不计为卡特有 AC 证据）
 
 **Full-suite trigger:** `T-1: 版本面集合同步修改 install.sh / install.ps1（ER-08 / ER-13 T-1）` | **Dependencies:** `LS-33`, `DEP-LS-01`, `DEP-LS-02`, `DEP-LS-03`
 

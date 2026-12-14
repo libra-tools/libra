@@ -8,8 +8,8 @@ use reqwest::{RequestBuilder, Response, StatusCode, header::CONTENT_TYPE};
 use url::Url;
 
 use super::{
-    DiscoveryResult, FetchStream, ProtocolClient, ProtocolVersion,
-    generate_upload_pack_content_with_capabilities, parse_discovered_references,
+    DiscoveryResult, FetchStream, ProtocolClient, ProtocolVersion, current_active_network_filter,
+    generate_upload_pack_content_with_capabilities_and_filter, parse_discovered_references,
     v2::{self, GIT_PROTOCOL_HEADER, GIT_PROTOCOL_VERSION_2},
 };
 use crate::{
@@ -506,6 +506,70 @@ impl HttpsClient {
         Ok(body)
     }
 
+    /// POST a protocol v2 `command=bundle-uri` request and return parsed
+    /// `(key, value)` pairs (`CFP-01` / `DEFER-CLN-06`), strictly capped at 1 MiB.
+    pub(crate) async fn fetch_bundle_uri_list(&self) -> Result<Vec<(String, String)>, GitError> {
+        const MAX_BUNDLE_URI_BYTES: usize = 1 << 20;
+        let url = self
+            .url
+            .join("git-upload-pack")
+            .map_err(|error| GitError::NetworkError(error.to_string()))?;
+        let req_body = v2::bundle_uri::build_request();
+        super::packet_trace::trace_pkt_line_bytes('>', &req_body);
+        let mut res = BasicAuth::send(|| {
+            let url = url.clone();
+            let body = req_body.clone();
+            async move {
+                self.client
+                    .post(url)
+                    .header(GIT_PROTOCOL_HEADER, GIT_PROTOCOL_VERSION_2)
+                    .header(CONTENT_TYPE, "application/x-git-upload-pack-request")
+                    .header(
+                        reqwest::header::ACCEPT,
+                        "application/x-git-upload-pack-result",
+                    )
+                    .body(body)
+            }
+        })
+        .await
+        .map_err(|error| {
+            GitError::NetworkError(format!(
+                "Failed to send bundle-uri request: {}",
+                redact_url_credentials(&error.to_string())
+            ))
+        })?;
+        if res.status() != 200 && res.status() != 304 {
+            return Err(GitError::NetworkError(format!(
+                "bundle-uri request failed with status code: {}",
+                res.status()
+            )));
+        }
+        if let Some(len) = res.content_length()
+            && len > MAX_BUNDLE_URI_BYTES as u64
+        {
+            return Err(GitError::NetworkError(
+                "protocol v2 bundle-uri response exceeds 1 MiB limit".to_string(),
+            ));
+        }
+        let mut collected = Vec::new();
+        while let Some(chunk) = res.chunk().await.map_err(|error| {
+            GitError::NetworkError(format!(
+                "Failed to read bundle-uri response body: {}",
+                redact_url_credentials(&error.to_string())
+            ))
+        })? {
+            if collected.len().saturating_add(chunk.len()) > MAX_BUNDLE_URI_BYTES {
+                return Err(GitError::NetworkError(
+                    "protocol v2 bundle-uri response exceeds 1 MiB limit".to_string(),
+                ));
+            }
+            collected.extend_from_slice(&chunk);
+        }
+        let raw = bytes::Bytes::from(collected);
+        super::packet_trace::trace_pkt_line_bytes('<', &raw);
+        v2::bundle_uri::parse_response(raw)
+    }
+
     /// POST $GIT_URL/git-upload-pack HTTP/1.0<br>
     /// Fetch the objects from the remote repository, which is specified by `have` and `want`.<br>
     /// `have` is the list of objects' hashes that the client already has, and `want` is the list of objects that the client wants.
@@ -550,6 +614,32 @@ impl HttpsClient {
         version: ProtocolVersion,
         hash_kind: HashKind,
     ) -> Result<FetchStream, IoError> {
+        let active_filter = current_active_network_filter();
+        self.fetch_objects_with_capabilities_and_filter(
+            have,
+            want,
+            shallow,
+            depth,
+            advertised_capabilities,
+            version,
+            hash_kind,
+            active_filter.as_deref(),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn fetch_objects_with_capabilities_and_filter(
+        &self,
+        have: &[String],
+        want: &[String],
+        shallow: &[String],
+        depth: Option<usize>,
+        advertised_capabilities: &[String],
+        version: ProtocolVersion,
+        hash_kind: HashKind,
+        filter: Option<&str>,
+    ) -> Result<FetchStream, IoError> {
         if version.is_v2() {
             // v2 replaced the want/have request line grammar with a `fetch`
             // command whose sections are delimited explicitly; the advertised
@@ -563,17 +653,19 @@ impl HttpsClient {
                 haves: have.to_vec(),
                 shallow: shallow.to_vec(),
                 depth,
+                filter: filter.map(str::to_string),
             };
             let body = v2::fetch::build_request(&advertisement, &request)?;
             return self.post_upload_pack_v2(body).await;
         }
         // POST $GIT_URL/git-upload-pack HTTP/1.0
-        let body = generate_upload_pack_content_with_capabilities(
+        let body = generate_upload_pack_content_with_capabilities_and_filter(
             have,
             want,
             shallow,
             depth,
             advertised_capabilities,
+            filter,
         )?;
         self.post_upload_pack(body).await
     }
@@ -609,6 +701,7 @@ impl HttpsClient {
             .join("git-upload-pack")
             .expect("'git-upload-pack' is a valid relative URL");
         tracing::debug!("fetch_objects with body: {:?}", body);
+        super::packet_trace::trace_pkt_line_bytes('>', &body);
 
         let res = BasicAuth::send(|| {
             let url = url.clone();
@@ -652,7 +745,10 @@ impl HttpsClient {
                 res.status()
             )));
         }
-        let result = res.bytes_stream().map_err(std::io::Error::other).boxed();
+        let result = res
+            .bytes_stream()
+            .map_err(|e| std::io::Error::other(redact_url_credentials(&e.to_string())))
+            .boxed();
 
         Ok(result)
     }

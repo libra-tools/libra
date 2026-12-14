@@ -20,7 +20,7 @@ libra index-pack [OPTIONS] [<PACK_FILE>]
 
 为了兼容脚本，Git 风格的 `--progress` 和 `--no-progress` 也会被接收。它们映射到 Libra 现有的全局进度模式，不会为 `index-pack` 增加单独的进度流。
 
-`--fix-thin` 为兼容 Git 而接收，且是 **no-op**。*thin* pack 携带 `REF_DELTA` 对象、其 base 不在 pack 内；补全它意味着从仓库解析这些 base 并追加。Libra 的 pack decoder 要求自包含 pack（无外部 delta-base 解析器）、且从不产出 thin pack，故任何能成功建索引的 pack 都没有需要追加的外部 base——这正是 Git 的 `--fix-thin` 也什么都不做的场景。真正的 thin-pack 补全（解析外部 delta base）不支持。
+使用 `--stdin --fix-thin` 时，Libra 会补全 *thin* pack（其 `REF_DELTA` 条目引用不在输入流中的外部基对象，`PLM-01`）：从本地仓库对象库递归解析缺失的外部基对象、追加到输出 pack 并重算对象计数与尾部校验和，随后生成配套 `.idx` 索引文件。对已经自包含的 pack，`--fix-thin` 不改变 pack 内容并正常建索引。
 
 这是一个低层 plumbing 命令。它由 `libra fetch` 和 `libra clone` 在通过网络接收 pack 数据后内部使用，也可以手动调用来重建缺失或损坏的索引文件。
 
@@ -35,7 +35,7 @@ libra index-pack [OPTIONS] [<PACK_FILE>]
 | `--index-version <N>` | | 强制索引格式版本（1 或 2）。 | `1` |
 | `--progress` | | 接收 Git 风格进度请求；映射到 Libra 全局 text 进度模式。 | 全局进度模式 |
 | `--no-progress` | | 接收 Git 风格进度抑制；映射到 Libra 全局 no-progress 模式。 | 全局进度模式 |
-| `--fix-thin` | | 接收 Git 的 thin-pack 补全标志。no-op：Libra 要求自包含 pack（无外部 delta-base 解析器）、从不产出 thin pack，故对它建索引的 pack 无需补全。 | 关闭 |
+| `--fix-thin` | | 通过从仓库对象库解析缺失的外部 `REF_DELTA` 基对象并追加到输出 pack 来补全 thin pack（配合 `--stdin --fix-thin`；对自包含 pack 为无操作）。 | 关闭 |
 
 ### 示例
 
@@ -59,8 +59,8 @@ libra index-pack --keep="manual recovery" pack-abc123.pack
 libra index-pack --progress pack-abc123.pack
 libra index-pack --no-progress pack-abc123.pack
 
-# 接收 Git 的 thin-pack 补全标志（对 Libra 的自包含 pack 为 no-op）
-libra index-pack --fix-thin pack-abc123.pack
+# 从 stdin 补全 thin pack（从仓库对象库解析缺失的外部 REF_DELTA 基对象）
+cat thin.pack | libra index-pack --stdin --fix-thin -o /tmp/completed.idx
 
 # 面向脚本的 JSON 输出
 libra index-pack pack-abc123.pack --json
@@ -181,7 +181,7 @@ Version 1 索引格式早于 Git 的 SHA-256 迁移，并硬编码 20 字节哈�
 | 索引版本 | `--index-version 1\|2`（默认 1） | `--index-version <N>[,<offset>]`（默认 2） | N/A |
 | 验证已有索引 | `libra verify-pack <idx>` | `verify-pack` / `index-pack --verify` | N/A |
 | `--stdin`（从 stdin 读取 pack） | `--stdin -o <idx>`；在 idx 旁边保存同 stem `.pack` | 是 | N/A |
-| `--fix-thin`（为 thin pack 添加 base） | 接受式 no-op（仅自包含 pack；无外部-base 解析器） | 是 | N/A |
+| `--fix-thin`（为 thin pack 添加 base） | 支持（`--stdin --fix-thin` 从仓库对象库解析并追加外部 `REF_DELTA` 基对象） | 是 | N/A |
 | `--keep`（创建 .keep 文件） | `--keep[=<MSG>]` | 是 | N/A |
 | `--threads`（并行解压） | 内部使用（8 线程） | `--threads=<N>` | N/A |
 | 进度标志 | 接收 `--progress` / `--no-progress`；无专属进度流 | `--progress` / `--no-progress` | N/A |

@@ -204,3 +204,174 @@ fn scratch_index_isolation_matrix() {
     ));
     assert_eq!(head_tree, scratch_tree, "scratch round-trip");
 }
+
+/// CS-21 Verification (`V1`, covering AC1–AC6): byte-exact commit object parity
+/// with Git `builtin/commit-tree.c:60-90,140-145` (`6de20f6092`) across bare
+/// stdin, `-F <file>`, single `-m`, multi-`-m`, and multi-`-m` whose first
+/// paragraph already carries trailing newlines (`61 0a 0a`).
+///
+/// Expected constants match `git commit-tree` (`6de20f6092`) with:
+/// - tree `8b00ff5b47eb4700009e06df96b1c99a22700dea` (single blob `100644 f.txt` = `base\n`)
+/// - `GIT_AUTHOR_NAME="Alice Example"` `GIT_AUTHOR_EMAIL="alice@example.com"`
+///   `GIT_AUTHOR_DATE="1700000000 +0000"`
+/// - `GIT_COMMITTER_NAME="Bob Example"` `GIT_COMMITTER_EMAIL="bob@example.com"`
+///   `GIT_COMMITTER_DATE="1700000060 +0200"`
+///
+/// Reproduction commands:
+/// - AC1: `printf 'Initial commit' | git commit-tree 8b00ff5b47eb4700009e06df96b1c99a22700dea`
+/// - AC2: `printf 'Initial commit' > msg.txt && git commit-tree -F msg.txt 8b00ff5b47eb4700009e06df96b1c99a22700dea`
+/// - AC3: `git commit-tree -m msg 8b00ff5b47eb4700009e06df96b1c99a22700dea`
+/// - AC4: `git commit-tree -m a -m b 8b00ff5b47eb4700009e06df96b1c99a22700dea`
+/// - AC5: `git commit-tree -m $'a\n\n' -m b 8b00ff5b47eb4700009e06df96b1c99a22700dea`
+/// - AC6: `git cat-file -s <AC1_OID>` -> `176`
+#[test]
+fn commit_tree_exact_message_bytes() {
+    const EXPECTED_TREE_OID: &str = "8b00ff5b47eb4700009e06df96b1c99a22700dea";
+
+    const EXPECTED_AC1_OID: &str = "5e810c109d35cb3f7b486defabb611327b5521c6";
+    const EXPECTED_AC1_BYTES: &[u8] = b"tree 8b00ff5b47eb4700009e06df96b1c99a22700dea\n\
+author Alice Example <alice@example.com> 1700000000 +0000\n\
+committer Bob Example <bob@example.com> 1700000060 +0200\n\
+\n\
+Initial commit";
+
+    const EXPECTED_AC3_OID: &str = "c99855c8af679a40b5a1a45dbccc7b487fc94618";
+    const EXPECTED_AC3_BYTES: &[u8] = b"tree 8b00ff5b47eb4700009e06df96b1c99a22700dea\n\
+author Alice Example <alice@example.com> 1700000000 +0000\n\
+committer Bob Example <bob@example.com> 1700000060 +0200\n\
+\n\
+msg\n";
+
+    const EXPECTED_AC4_OID: &str = "a1e8b13b0982a3294e449b8c3907f9d626cc8726";
+    const EXPECTED_AC4_BYTES: &[u8] = b"tree 8b00ff5b47eb4700009e06df96b1c99a22700dea\n\
+author Alice Example <alice@example.com> 1700000000 +0000\n\
+committer Bob Example <bob@example.com> 1700000060 +0200\n\
+\n\
+a\n\nb\n";
+
+    const EXPECTED_AC5_OID: &str = "c832daa677f39ccdb1134ad315c4551a4f74e1d1";
+    const EXPECTED_AC5_BYTES: &[u8] = b"tree 8b00ff5b47eb4700009e06df96b1c99a22700dea\n\
+author Alice Example <alice@example.com> 1700000000 +0000\n\
+committer Bob Example <bob@example.com> 1700000060 +0200\n\
+\n\
+a\n\n\nb\n";
+
+    const FIXED_ENV: &[(&str, &str)] = &[
+        ("GIT_AUTHOR_NAME", "Alice Example"),
+        ("GIT_AUTHOR_EMAIL", "alice@example.com"),
+        ("GIT_AUTHOR_DATE", "1700000000 +0000"),
+        ("GIT_COMMITTER_NAME", "Bob Example"),
+        ("GIT_COMMITTER_EMAIL", "bob@example.com"),
+        ("GIT_COMMITTER_DATE", "1700000060 +0200"),
+    ];
+
+    let repo = tempdir().expect("create isolated repo tempdir");
+    let p = repo.path();
+    assert_cli_success(&run_libra_command(&["init"], p), "init");
+    fs::write(p.join("f.txt"), b"base\n").expect("write f.txt");
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], p), "add f.txt");
+
+    let tree = stdout_line(&run_libra_command(&["write-tree"], p));
+    assert_eq!(tree, EXPECTED_TREE_OID, "fixed fixture tree OID");
+
+    // AC1: bare stdin without trailing newline produces exact Git bytes (no extra `\n`).
+    let ac1_out = run_libra_command_with_stdin_and_env(
+        &["commit-tree", &tree],
+        p,
+        "Initial commit",
+        FIXED_ENV,
+    );
+    assert_cli_success(&ac1_out, "AC1 commit-tree bare stdin");
+    let ac1_oid = stdout_line(&ac1_out);
+    assert_eq!(ac1_oid, EXPECTED_AC1_OID, "AC1 commit OID must match Git");
+    let ac1_raw = run_libra_command(&["cat-file", "commit", &ac1_oid], p);
+    assert_cli_success(&ac1_raw, "AC1 cat-file commit");
+    assert_eq!(
+        ac1_raw.stdout, EXPECTED_AC1_BYTES,
+        "AC1 raw commit bytes must match Git verbatim"
+    );
+
+    // AC2: `-F <file>` with no trailing newline produces identical bytes & OID to AC1.
+    let msg_file = p.join("initial-commit-msg.txt");
+    fs::write(&msg_file, b"Initial commit").expect("write message file without trailing newline");
+    let ac2_out = run_libra_command_with_env(
+        &["commit-tree", "-F", msg_file.to_str().unwrap(), &tree],
+        p,
+        FIXED_ENV,
+    );
+    assert_cli_success(&ac2_out, "AC2 commit-tree -F");
+    let ac2_oid = stdout_line(&ac2_out);
+    assert_eq!(ac2_oid, EXPECTED_AC1_OID, "AC2 OID must match AC1");
+    let ac2_raw = run_libra_command(&["cat-file", "commit", &ac2_oid], p);
+    assert_cli_success(&ac2_raw, "AC2 cat-file commit");
+    assert_eq!(
+        ac2_raw.stdout, EXPECTED_AC1_BYTES,
+        "AC2 raw commit bytes must match AC1"
+    );
+
+    // `-F -` also reads stdin verbatim without appending `\n`.
+    let dash_out = run_libra_command_with_stdin_and_env(
+        &["commit-tree", "-F", "-", &tree],
+        p,
+        "Initial commit",
+        FIXED_ENV,
+    );
+    assert_cli_success(&dash_out, "commit-tree -F -");
+    assert_eq!(stdout_line(&dash_out), EXPECTED_AC1_OID);
+
+    // AC3: `-m msg` completes the line with a single trailing `\n`.
+    let ac3_out = run_libra_command_with_env(&["commit-tree", "-m", "msg", &tree], p, FIXED_ENV);
+    assert_cli_success(&ac3_out, "AC3 commit-tree -m msg");
+    let ac3_oid = stdout_line(&ac3_out);
+    assert_eq!(ac3_oid, EXPECTED_AC3_OID, "AC3 commit OID must match Git");
+    let ac3_raw = run_libra_command(&["cat-file", "commit", &ac3_oid], p);
+    assert_cli_success(&ac3_raw, "AC3 cat-file commit");
+    assert_eq!(
+        ac3_raw.stdout, EXPECTED_AC3_BYTES,
+        "AC3 raw commit bytes must match Git"
+    );
+
+    // AC4: `-m a -m b` joins paragraphs with a blank line (`a\n\nb\n`).
+    let ac4_out =
+        run_libra_command_with_env(&["commit-tree", "-m", "a", "-m", "b", &tree], p, FIXED_ENV);
+    assert_cli_success(&ac4_out, "AC4 commit-tree -m a -m b");
+    let ac4_oid = stdout_line(&ac4_out);
+    assert_eq!(ac4_oid, EXPECTED_AC4_OID, "AC4 commit OID must match Git");
+    let ac4_raw = run_libra_command(&["cat-file", "commit", &ac4_oid], p);
+    assert_cli_success(&ac4_raw, "AC4 cat-file commit");
+    assert_eq!(
+        ac4_raw.stdout, EXPECTED_AC4_BYTES,
+        "AC4 raw commit bytes must match Git"
+    );
+
+    // AC5: `-m $'a\n\n' -m b` preserves existing trailing newlines on the first
+    // paragraph (`61 0a 0a 0a 62 0a`), matching Git `builtin/commit-tree.c:64-67`.
+    let ac5_out = run_libra_command_with_env(
+        &["commit-tree", "-m", "a\n\n", "-m", "b", &tree],
+        p,
+        FIXED_ENV,
+    );
+    assert_cli_success(&ac5_out, "AC5 commit-tree -m $'a\\n\\n' -m b");
+    let ac5_oid = stdout_line(&ac5_out);
+    assert_eq!(ac5_oid, EXPECTED_AC5_OID, "AC5 commit OID must match Git");
+    let ac5_raw = run_libra_command(&["cat-file", "commit", &ac5_oid], p);
+    assert_cli_success(&ac5_raw, "AC5 cat-file commit");
+    assert_eq!(
+        ac5_raw.stdout, EXPECTED_AC5_BYTES,
+        "AC5 raw commit bytes must preserve existing trailing newlines (61 0a 0a 0a 62 0a)"
+    );
+    assert!(
+        ac5_raw.stdout.ends_with(b"\n\na\n\n\nb\n"),
+        "AC5 message suffix mismatch: {:?}",
+        ac5_raw.stdout
+    );
+
+    // AC6: `libra cat-file -s <AC1 OID>` equals AC1 expected object byte length (176).
+    let ac6_out = run_libra_command(&["cat-file", "-s", &ac1_oid], p);
+    assert_cli_success(&ac6_out, "AC6 cat-file -s <AC1 OID>");
+    assert_eq!(
+        stdout_line(&ac6_out),
+        EXPECTED_AC1_BYTES.len().to_string(),
+        "AC6 cat-file -s must report exact byte length of AC1 object"
+    );
+}

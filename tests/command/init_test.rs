@@ -3321,32 +3321,33 @@ fn refstorage_extension_validation() {
         &run_libra_command(&["config", "set", "extensions.refstorage", "reftable"], p),
         "reftable",
     );
-    let out = run_libra_command(&["status"], p);
-    assert_ne!(out.status.code(), Some(0));
-    assert!(String::from_utf8_lossy(&out.stderr).contains("LBR-REPO-002"));
-    let count = run_libra_command(&["count-objects"], p);
-    assert_ne!(count.status.code(), Some(0));
-    assert!(String::from_utf8_lossy(&count.stderr).contains("LBR-REPO-002"));
+    assert_cli_success(&run_libra_command(&["status"], p), "v1 reftable status");
+    assert_cli_success(
+        &run_libra_command(&["count-objects"], p),
+        "v1 reftable count-objects",
+    );
     assert_cli_success(
         &run_libra_command(&["config", "unset", "extensions.refstorage"], p),
         "unset reftable",
     );
     assert_cli_success(&run_libra_command(&["status"], p), "after reftable unset");
 
-    assert_cli_success(
-        &run_libra_command(&["config", "set", "extensions.refstorage", "bogus"], p),
-        "bogus",
-    );
-    let out = run_libra_command(&["status"], p);
-    assert_ne!(out.status.code(), Some(0));
+    let bogus = run_libra_command(&["config", "set", "extensions.refstorage", "bogus"], p);
+    assert_eq!(bogus.status.code(), Some(128));
+    let bogus_stderr = String::from_utf8_lossy(&bogus.stderr);
     assert!(
-        String::from_utf8_lossy(&out.stderr).contains("invalid value for 'extensions.refstorage'")
+        bogus_stderr.contains("invalid value for 'extensions.refstorage': 'bogus'"),
+        "expected write-time invalid refstorage rejection, got: {bogus_stderr}"
+    );
+    assert_cli_success(
+        &run_libra_command(&["status"], p),
+        "status remains clean after rejected bogus refstorage write",
     );
     assert_cli_success(
         &run_libra_command(&["config", "set", "extensions.refstorage", "files"], p),
-        "repair files",
+        "set files",
     );
-    assert_cli_success(&run_libra_command(&["status"], p), "after repair");
+    assert_cli_success(&run_libra_command(&["status"], p), "after files");
 }
 
 #[test]
@@ -3357,21 +3358,22 @@ fn objectformat_extension_value_validation() {
         &run_libra_command(&["config", "set", "core.repositoryformatversion", "1"], p),
         "v1",
     );
-    assert_cli_success(
-        &run_libra_command(&["config", "set", "extensions.objectformat", "garbage"], p),
-        "garbage",
-    );
-    let out = run_libra_command(&["status"], p);
-    assert_ne!(out.status.code(), Some(0));
+    let garbage = run_libra_command(&["config", "set", "extensions.objectformat", "garbage"], p);
+    assert_eq!(garbage.status.code(), Some(128));
+    let garbage_stderr = String::from_utf8_lossy(&garbage.stderr);
     assert!(
-        String::from_utf8_lossy(&out.stderr)
-            .contains("invalid value for 'extensions.objectformat'")
+        garbage_stderr.contains("invalid value for 'extensions.objectformat': 'garbage'"),
+        "expected write-time invalid objectformat rejection, got: {garbage_stderr}"
+    );
+    assert_cli_success(
+        &run_libra_command(&["status"], p),
+        "status remains clean after rejected garbage write",
     );
     assert_cli_success(
         &run_libra_command(&["config", "set", "extensions.objectformat", "sha1"], p),
-        "repair sha1",
+        "set matching sha1",
     );
-    assert_cli_success(&run_libra_command(&["status"], p), "after sha1 repair");
+    assert_cli_success(&run_libra_command(&["status"], p), "after sha1 set");
 
     let root = tempdir().unwrap();
     let sha256 = root.path().join("s256");
@@ -3383,36 +3385,19 @@ fn objectformat_extension_value_validation() {
         "sha256 init",
     );
     super::configure_identity_via_cli(&sha256);
-    assert_cli_success(
-        &run_libra_command(
-            &["config", "set", "core.repositoryformatversion", "1"],
-            &sha256,
-        ),
-        "sha256 v1",
+    let mismatch = run_libra_command(
+        &["config", "set", "extensions.objectformat", "sha1"],
+        &sha256,
     );
-    assert_cli_success(
-        &run_libra_command(
-            &["config", "set", "extensions.objectformat", "sha1"],
-            &sha256,
-        ),
-        "mismatch",
-    );
-    let out = run_libra_command(&["status"], &sha256);
-    assert_ne!(out.status.code(), Some(0));
-    assert!(String::from_utf8_lossy(&out.stderr).contains("LBR-REPO-002"));
-    let count = run_libra_command(&["count-objects"], &sha256);
-    assert_ne!(count.status.code(), Some(0));
-    assert!(String::from_utf8_lossy(&count.stderr).contains("LBR-REPO-002"));
-    assert_cli_success(
-        &run_libra_command(
-            &["config", "set", "extensions.objectformat", "sha256"],
-            &sha256,
-        ),
-        "repair sha256",
+    assert_eq!(mismatch.status.code(), Some(128));
+    let mismatch_stderr = String::from_utf8_lossy(&mismatch.stderr);
+    assert!(
+        mismatch_stderr.contains("does not match core.objectformat 'sha256'"),
+        "expected mismatch rejection on write, got: {mismatch_stderr}"
     );
     assert_cli_success(
         &run_libra_command(&["status"], &sha256),
-        "after sha256 repair",
+        "sha256 repo stays valid after rejected mismatch write",
     );
 
     let blake = root.path().join("b3");
@@ -3424,20 +3409,6 @@ fn objectformat_extension_value_validation() {
         "blake init",
     );
     super::configure_identity_via_cli(&blake);
-    assert_cli_success(
-        &run_libra_command(
-            &["config", "set", "core.repositoryformatversion", "1"],
-            &blake,
-        ),
-        "blake v1",
-    );
-    assert_cli_success(
-        &run_libra_command(
-            &["config", "set", "extensions.objectformat", "blake3"],
-            &blake,
-        ),
-        "blake ext",
-    );
     assert_cli_success(&run_libra_command(&["status"], &blake), "blake consistent");
 }
 
@@ -3918,4 +3889,902 @@ fn in01_reinit_loop() {
     let reinit = run_libra_command(&["init", "--vault=false"], &repo);
     assert_cli_success(&reinit, "reinit with static mutual symlink loop");
     println!("IN01_BODY_REACHED=command::init_test::in01_reinit_loop");
+}
+
+#[test]
+fn gic16_init_non_sha1_writes_v1_and_extensions_objectformat() {
+    let root = tempdir().expect("create tempdir");
+
+    // SHA-1 keeps v0 and omits extensions.objectformat.
+    let sha1 = root.path().join("r_sha1");
+    assert_cli_success(
+        &run_libra_command(
+            &["init", "--vault=false", "--object-format=sha1", "r_sha1"],
+            root.path(),
+        ),
+        "init sha1",
+    );
+    let ver = run_libra_command(
+        &["config", "--local", "--get", "core.repositoryformatversion"],
+        &sha1,
+    );
+    assert_cli_success(&ver, "sha1 repositoryformatversion");
+    assert_eq!(String::from_utf8_lossy(&ver.stdout).trim(), "0");
+    let ext = run_libra_command(
+        &["config", "--local", "--get", "extensions.objectformat"],
+        &sha1,
+    );
+    assert_ne!(
+        ext.status.code(),
+        Some(0),
+        "sha1 init must not write extensions.objectformat"
+    );
+
+    // SHA-256 and BLAKE3 write v1 + extensions.objectformat + core.objectformat.
+    for (dir_name, format) in [("r_sha256", "sha256"), ("r_blake3", "blake3")] {
+        let dir = root.path().join(dir_name);
+        assert_cli_success(
+            &run_libra_command(
+                &[
+                    "init",
+                    "--vault=false",
+                    &format!("--object-format={format}"),
+                    dir_name,
+                ],
+                root.path(),
+            ),
+            &format!("init {format}"),
+        );
+        let ver = run_libra_command(
+            &["config", "--local", "--get", "core.repositoryformatversion"],
+            &dir,
+        );
+        assert_cli_success(&ver, "non-sha1 repositoryformatversion");
+        assert_eq!(String::from_utf8_lossy(&ver.stdout).trim(), "1");
+        let ext = run_libra_command(
+            &["config", "--local", "--get", "extensions.objectformat"],
+            &dir,
+        );
+        assert_cli_success(&ext, "non-sha1 extensions.objectformat");
+        assert_eq!(String::from_utf8_lossy(&ext.stdout).trim(), format);
+        let core_fmt =
+            run_libra_command(&["config", "--local", "--get", "core.objectformat"], &dir);
+        assert_cli_success(&core_fmt, "non-sha1 core.objectformat");
+        assert_eq!(String::from_utf8_lossy(&core_fmt.stdout).trim(), format);
+    }
+
+    // GIT_DEFAULT_HASH=sha256 also produces v1 + extensions.objectformat=sha256.
+    let env_dir = root.path().join("r_env_sha256");
+    assert_cli_success(
+        &super::run_libra_command_with_env(
+            &["init", "--vault=false", "r_env_sha256"],
+            root.path(),
+            &[("GIT_DEFAULT_HASH", "sha256")],
+        ),
+        "init with GIT_DEFAULT_HASH=sha256",
+    );
+    let env_ver = run_libra_command(
+        &["config", "--local", "--get", "core.repositoryformatversion"],
+        &env_dir,
+    );
+    assert_cli_success(&env_ver, "env sha256 repositoryformatversion");
+    assert_eq!(String::from_utf8_lossy(&env_ver.stdout).trim(), "1");
+    let env_ext = run_libra_command(
+        &["config", "--local", "--get", "extensions.objectformat"],
+        &env_dir,
+    );
+    assert_cli_success(&env_ext, "env sha256 extensions.objectformat");
+    assert_eq!(String::from_utf8_lossy(&env_ext.stdout).trim(), "sha256");
+}
+
+#[test]
+fn gic16_tc1706_sha256_v0_downgrade_fails_rev_parse_show_object_format() {
+    let root = tempdir().expect("create tempdir");
+    let repo = root.path().join("r");
+    assert_cli_success(
+        &run_libra_command(
+            &["init", "--vault=false", "--object-format=sha256", "r"],
+            root.path(),
+        ),
+        "init sha256 repo",
+    );
+
+    // Baseline v1 succeeds.
+    let ok = run_libra_command(&["rev-parse", "--show-object-format"], &repo);
+    assert_cli_success(&ok, "baseline rev-parse --show-object-format");
+    assert_eq!(String::from_utf8_lossy(&ok.stdout).trim(), "sha256");
+
+    // Downgrading repositoryformatversion to 0 succeeds via `config`, then
+    // `rev-parse --show-object-format` fails closed (exit 128, LBR-REPO-002).
+    assert_cli_success(
+        &run_libra_command(&["config", "core.repositoryformatversion", "0"], &repo),
+        "downgrade core.repositoryformatversion to 0",
+    );
+    let bad = run_libra_command(&["rev-parse", "--show-object-format"], &repo);
+    assert_eq!(bad.status.code(), Some(128));
+    let stderr = String::from_utf8_lossy(&bad.stderr);
+    assert!(
+        stderr.contains("LBR-REPO-002"),
+        "expected LBR-REPO-002, got: {stderr}"
+    );
+    assert!(
+        stderr.contains("repo version is 0, but v1-only extension found")
+            && stderr.contains("objectformat"),
+        "expected Git v0+v1-only diagnostic, got: {stderr}"
+    );
+
+    // Legacy v0 sha256 repo (without extensions.objectformat) continues opening cleanly.
+    assert_cli_success(
+        &run_libra_command(&["config", "--unset", "extensions.objectformat"], &repo),
+        "unset extensions.objectformat to simulate legacy v0 sha256 repo",
+    );
+    let legacy = run_libra_command(&["rev-parse", "--show-object-format"], &repo);
+    assert_cli_success(&legacy, "legacy v0 sha256 repo opens cleanly");
+    assert_eq!(String::from_utf8_lossy(&legacy.stdout).trim(), "sha256");
+    assert_cli_success(&run_libra_command(&["status"], &repo), "legacy v0 status");
+}
+
+#[test]
+fn gic16_refstorage_v0_fails_rev_parse_show_object_format() {
+    let repo = super::create_committed_repo_via_cli();
+    let p = repo.path();
+    assert_cli_success(
+        &run_libra_command(&["config", "extensions.refstorage", "files"], p),
+        "set extensions.refstorage files on v0 repo",
+    );
+    let bad = run_libra_command(&["rev-parse", "--show-object-format"], p);
+    assert_eq!(bad.status.code(), Some(128));
+    let stderr = String::from_utf8_lossy(&bad.stderr);
+    assert!(
+        stderr.contains("LBR-REPO-002"),
+        "expected LBR-REPO-002, got: {stderr}"
+    );
+    assert!(
+        stderr.contains("repo version is 0, but v1-only extension found")
+            && stderr.contains("refstorage"),
+        "expected refstorage v0+v1-only diagnostic, got: {stderr}"
+    );
+}
+
+#[test]
+fn gic01_init_ref_format_env_empty_override_and_refusal_wording() {
+    let root = tempdir().unwrap();
+
+    // Empty `--ref-format=` overrides `GIT_DEFAULT_REF_FORMAT=garbage` back to default (`TC-1709`).
+    let r_empty = root.path().join("empty-override");
+    let out_empty = run_libra_command_with_env(
+        &["init", "--ref-format=", r_empty.to_str().unwrap()],
+        root.path(),
+        &[("GIT_DEFAULT_REF_FORMAT", "garbage")],
+    );
+    assert_cli_success(
+        &out_empty,
+        "init --ref-format= overrides GIT_DEFAULT_REF_FORMAT",
+    );
+    assert!(r_empty.join(".libra").is_dir());
+
+    // `GIT_DEFAULT_REF_FORMAT=filesystem` is honored when `--ref-format` is absent.
+    let r_fs = root.path().join("env-fs");
+    let out_fs = run_libra_command_with_env(
+        &["init", "--json", r_fs.to_str().unwrap()],
+        root.path(),
+        &[("GIT_DEFAULT_REF_FORMAT", "filesystem")],
+    );
+    assert_cli_success(&out_fs, "GIT_DEFAULT_REF_FORMAT=filesystem");
+    let json: serde_json::Value = serde_json::from_slice(&out_fs.stdout).expect("valid json");
+    assert_eq!(json["data"]["ref_format"], "filesystem");
+
+    // Issue #550 (`TC-1708`): `--ref-format=files|reftable` maps cleanly to `extensions.refstorage`.
+    for fmt in ["files", "reftable"] {
+        let r_fmt = root.path().join(format!("ref-fmt-{fmt}"));
+        let out_fmt = run_libra_command(
+            &[
+                "init",
+                "--json",
+                &format!("--ref-format={fmt}"),
+                r_fmt.to_str().unwrap(),
+            ],
+            root.path(),
+        );
+        assert_cli_success(&out_fmt, &format!("init --ref-format={fmt}"));
+        let json: serde_json::Value =
+            serde_json::from_slice(&out_fmt.stdout).expect("valid json for ref-format");
+        assert_eq!(json["data"]["ref_format"], "strict");
+        let show = run_libra_command(&["rev-parse", "--show-ref-format"], &r_fmt);
+        assert_cli_success(&show, "rev-parse --show-ref-format");
+        assert_eq!(String::from_utf8_lossy(&show.stdout).trim(), fmt);
+    }
+
+    // Unknown `--ref-format=bogus` fails with exit 129 without creating target dir.
+    let r_bogus = root.path().join("ref-fmt-bogus");
+    let out_bogus = run_libra_command(
+        &["init", "--ref-format=bogus", r_bogus.to_str().unwrap()],
+        root.path(),
+    );
+    assert_eq!(out_bogus.status.code(), Some(129));
+    let stderr = String::from_utf8_lossy(&out_bogus.stderr);
+    assert!(stderr.contains("LBR-CLI-002"), "stderr={stderr}");
+    assert!(!r_bogus.exists());
+
+    // TC-2187 functional check: `update-ref --delete` deletes a branch ref cleanly.
+    let r_del = root.path().join("delete-ref");
+    assert_cli_success(
+        &run_libra_command(
+            &["init", "--template=", r_del.to_str().unwrap()],
+            root.path(),
+        ),
+        "init --template=",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Tester"], &r_del),
+        "user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "tester@example.com"], &r_del),
+        "user.email",
+    );
+    fs::write(r_del.join("a.txt"), "hello\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], &r_del), "add");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "init", "--no-verify"], &r_del),
+        "commit",
+    );
+    let head = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], &r_del).stdout)
+        .trim()
+        .to_string();
+    assert_cli_success(
+        &run_libra_command(&["update-ref", "refs/heads/tmp-del", &head], &r_del),
+        "create ref",
+    );
+    assert_cli_success(
+        &run_libra_command(&["update-ref", "-d", "refs/heads/tmp-del"], &r_del),
+        "delete ref via update-ref -d",
+    );
+    assert!(
+        !run_libra_command(&["rev-parse", "--verify", "refs/heads/tmp-del"], &r_del)
+            .status
+            .success(),
+        "deleted ref must no longer resolve"
+    );
+}
+
+#[test]
+fn cfp13_init_ref_storage_format_precedence_and_reinit_guard() {
+    let root = tempdir().unwrap();
+
+    // TC-1707: `init --ref-storage-format=files` sets `extensions.refstorage=files` & v1.
+    let r_files = root.path().join("rsf-files");
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "init",
+                "--ref-storage-format=files",
+                r_files.to_str().unwrap(),
+            ],
+            root.path(),
+        ),
+        "init --ref-storage-format=files",
+    );
+    let fmt_out = run_libra_command(&["rev-parse", "--show-ref-storage-format"], &r_files);
+    assert_cli_success(&fmt_out, "rev-parse --show-ref-storage-format");
+    assert_eq!(String::from_utf8_lossy(&fmt_out.stdout).trim(), "files");
+
+    // TC-1707: `init --ref-storage-format=reftable` persists `extensions.refstorage=reftable`
+    // and `core.repositoryformatversion=1` (tested via library `run_init` + `config --get`,
+    // while CLI post-command validation on `reftable` is verified in `cfp13_cli_reftable_end_to_end`
+    // once the `src/cli.rs` join-pass lifts `validate_repo_extensions` for `reftable`).
+    let r_reftable = root.path().join("rsf-reftable");
+    let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+    rt.block_on(async {
+        let init_args = <libra::command::init::InitArgs as clap::Parser>::parse_from([
+            "init",
+            "-q",
+            "--vault",
+            "false",
+            "--ref-storage-format=reftable",
+            r_reftable.to_str().unwrap(),
+        ]);
+        libra::command::init::execute_safe(
+            init_args,
+            &libra::utils::output::OutputConfig::default(),
+        )
+        .await
+        .expect("execute_safe --ref-storage-format=reftable");
+    });
+    let cfg_rt = run_libra_command(&["config", "--get", "extensions.refstorage"], &r_reftable);
+    assert_cli_success(&cfg_rt, "config get extensions.refstorage");
+    assert_eq!(String::from_utf8_lossy(&cfg_rt.stdout).trim(), "reftable");
+    let cfg_ver = run_libra_command(
+        &["config", "--get", "core.repositoryformatversion"],
+        &r_reftable,
+    );
+    assert_cli_success(&cfg_ver, "config get core.repositoryformatversion");
+    assert_eq!(String::from_utf8_lossy(&cfg_ver.stdout).trim(), "1");
+
+    // Unknown format via CLI fails with exact Git wording and leaves no target directory.
+    let r_garbage = root.path().join("rsf-garbage");
+    let bad_cli = run_libra_command(
+        &[
+            "init",
+            "--ref-storage-format=garbage",
+            r_garbage.to_str().unwrap(),
+        ],
+        root.path(),
+    );
+    assert!(!bad_cli.status.success());
+    let stderr_cli = String::from_utf8_lossy(&bad_cli.stderr);
+    assert!(
+        stderr_cli.contains("unknown ref storage format specified via command line: 'garbage'"),
+        "expected init CLI diagnostic, got: {stderr_cli}"
+    );
+    assert!(
+        !r_garbage.exists(),
+        "must not create target dir on invalid format"
+    );
+
+    // TC-1708 / TC-1709: `GIT_DEFAULT_REF_STORAGE_FORMAT` precedence + CLI override.
+    let r_env = root.path().join("rsf-env");
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["init", r_env.to_str().unwrap()],
+            root.path(),
+            &[("GIT_DEFAULT_REF_STORAGE_FORMAT", "files")],
+        ),
+        "GIT_DEFAULT_REF_STORAGE_FORMAT=files",
+    );
+    let env_fmt = run_libra_command(&["rev-parse", "--show-ref-storage-format"], &r_env);
+    assert_cli_success(&env_fmt, "rev-parse on env files repo");
+    assert_eq!(String::from_utf8_lossy(&env_fmt.stdout).trim(), "files");
+
+    // Empty CLI `--ref-storage-format=` overrides invalid `GIT_DEFAULT_REF_STORAGE_FORMAT`.
+    let r_reset = root.path().join("rsf-reset");
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["init", "--ref-storage-format=", r_reset.to_str().unwrap()],
+            root.path(),
+            &[("GIT_DEFAULT_REF_STORAGE_FORMAT", "garbage")],
+        ),
+        "empty --ref-storage-format= overrides env",
+    );
+    assert!(r_reset.join(".libra").is_dir());
+
+    // TC-3612 (t0001#66): mismatched reinit via `GIT_REF_STORAGE_FORMAT` or CLI fails closed.
+    let mismatch_env = run_libra_command_with_env(
+        &["init", r_files.to_str().unwrap()],
+        root.path(),
+        &[("GIT_REF_STORAGE_FORMAT", "reftable")],
+    );
+    assert!(
+        !mismatch_env.status.success(),
+        "mismatched env reinit must fail"
+    );
+    let mismatch_cli = run_libra_command(
+        &[
+            "init",
+            "--ref-storage-format=reftable",
+            r_files.to_str().unwrap(),
+        ],
+        root.path(),
+    );
+    assert!(
+        !mismatch_cli.status.success(),
+        "mismatched CLI reinit must fail"
+    );
+
+    // Matching reinit succeeds cleanly.
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["init", r_files.to_str().unwrap()],
+            root.path(),
+            &[("GIT_REF_STORAGE_FORMAT", "files")],
+        ),
+        "matching GIT_REF_STORAGE_FORMAT reinit succeeds",
+    );
+}
+
+/// CLI end-to-end test for `--ref-storage-format=reftable` (requires the
+/// coordinator `src/cli.rs` join-pass accepting `"reftable"` in
+/// `validate_repo_extensions`).
+#[test]
+fn cfp13_cli_reftable_end_to_end() {
+    let root = tempdir().unwrap();
+    let repo = root.path().join("reftable-cli");
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "init",
+                "--ref-storage-format=reftable",
+                repo.to_str().unwrap(),
+            ],
+            root.path(),
+        ),
+        "cli init --ref-storage-format=reftable",
+    );
+    let rev = run_libra_command(&["rev-parse", "--show-ref-storage-format"], &repo);
+    assert_cli_success(&rev, "cli rev-parse --show-ref-storage-format reftable");
+    assert_eq!(String::from_utf8_lossy(&rev.stdout).trim(), "reftable");
+    assert_cli_success(
+        &run_libra_command(&["status"], &repo),
+        "cli status on reftable repo",
+    );
+}
+
+/// GIC-14 (#944 / GII-04 AC6 / TC-1695): `libra --bare init` matches
+/// `libra init --bare`, and running `libra --bare <cmd>` against an existing
+/// non-bare repository NEVER mutates `core.bare` or any `config_kv` row on
+/// either SQLite or pure-Redb.
+#[test]
+fn gic14_global_bare_init_and_config_immutability() {
+    let root = tempdir().expect("tempdir");
+
+    // 1. TC-1695 (`t0001-init.sh#32`): `--bare init newdir` == `init --bare newdir2`.
+    let b1 = root.path().join("newdir");
+    let b2 = root.path().join("newdir2");
+    assert_cli_success(
+        &run_libra_command(
+            &["--bare", "init", b1.to_str().expect("utf-8 b1")],
+            root.path(),
+        ),
+        "libra --bare init newdir",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["init", "--bare", b2.to_str().expect("utf-8 b2")],
+            root.path(),
+        ),
+        "libra init --bare newdir2",
+    );
+    let top_entries = |dir: &Path| {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .expect("read_dir")
+            .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    };
+    assert_eq!(top_entries(&b1), top_entries(&b2));
+    let bare_val = run_libra_command(&["config", "--local", "--get", "core.bare"], &b1);
+    assert_cli_success(&bare_val, "get core.bare on --bare init");
+    assert_eq!(String::from_utf8_lossy(&bare_val.stdout).trim(), "true");
+
+    // 2. GII-04 AC6: `--bare` invocations against a non-bare repository NEVER
+    // mutate `core.bare` or any local config entry (SQLite + pure-Redb).
+    let nonbare = root.path().join("nonbare");
+    super::init_repo_via_cli(&nonbare);
+    let storage = nonbare.join(".libra");
+
+    let cfg_before = run_libra_command(&["config", "--local", "--list"], &nonbare);
+    assert_cli_success(&cfg_before, "config --local --list before");
+    let bare_before = run_libra_command(&["config", "--local", "--get", "core.bare"], &nonbare);
+    assert_cli_success(&bare_before, "core.bare before");
+    assert_eq!(String::from_utf8_lossy(&bare_before.stdout).trim(), "false");
+
+    // Run `--bare` inside `<r>/.libra` and via `--git-dir=<r>/.libra`.
+    let rev_in_storage =
+        run_libra_command(&["--bare", "rev-parse", "--is-bare-repository"], &storage);
+    assert_cli_success(&rev_in_storage, "--bare rev-parse in .libra");
+    assert_eq!(
+        String::from_utf8_lossy(&rev_in_storage.stdout).trim(),
+        "true"
+    );
+
+    let rev_with_git_dir = run_libra_command(
+        &[
+            "--bare",
+            "--git-dir",
+            storage.to_str().expect("utf-8 storage"),
+            "rev-parse",
+            "--is-bare-repository",
+        ],
+        root.path(),
+    );
+    assert_cli_success(&rev_with_git_dir, "--bare --git-dir rev-parse");
+    assert_eq!(
+        String::from_utf8_lossy(&rev_with_git_dir.stdout).trim(),
+        "true"
+    );
+
+    let status_in_storage = run_libra_command(&["--bare", "status"], &storage);
+    assert!(!status_in_storage.status.success());
+    let status_stderr = String::from_utf8_lossy(&status_in_storage.stderr);
+    assert!(
+        status_stderr.contains("this operation must be run in a work tree"),
+        "stderr={status_stderr}"
+    );
+    assert!(
+        status_stderr.contains("LBR-REPO-003"),
+        "stderr={status_stderr}"
+    );
+
+    let status_with_git_dir = run_libra_command(
+        &[
+            "--bare",
+            "--git-dir",
+            storage.to_str().expect("utf-8 storage"),
+            "status",
+        ],
+        root.path(),
+    );
+    assert!(!status_with_git_dir.status.success());
+    assert!(
+        String::from_utf8_lossy(&status_with_git_dir.stderr)
+            .contains("this operation must be run in a work tree")
+    );
+
+    // Config store must be byte-for-byte unchanged (`core.bare` still `false`).
+    let cfg_after = run_libra_command(&["config", "--local", "--list"], &nonbare);
+    assert_cli_success(&cfg_after, "config --local --list after");
+    assert_eq!(
+        cfg_before.stdout, cfg_after.stdout,
+        "global --bare must never mutate local config"
+    );
+    let bare_after = run_libra_command(&["config", "--local", "--get", "core.bare"], &nonbare);
+    assert_cli_success(&bare_after, "core.bare after");
+    assert_eq!(String::from_utf8_lossy(&bare_after.stdout).trim(), "false");
+}
+
+#[tokio::test]
+async fn r261209_01_init_ref_format_files_reftable_precedence_conflicts_and_reinit() {
+    let root = tempdir().unwrap();
+    let default_backend = if cfg!(feature = "storage-redb") && !cfg!(feature = "storage-sqlite") {
+        "redb"
+    } else {
+        "sqlite"
+    };
+
+    // 1. TC-1708: `--ref-format=files` overrides `GIT_DEFAULT_REF_FORMAT=reftable`
+    //    (and `GIT_DEFAULT_REF_STORAGE_FORMAT=reftable`), persisting v1 + `extensions.refstorage=files`.
+    let r_tc1708_files = root.path().join("tc1708-files");
+    let out = run_libra_command_with_env(
+        &[
+            "init",
+            "--ref-format=files",
+            r_tc1708_files.to_str().unwrap(),
+        ],
+        root.path(),
+        &[
+            ("GIT_DEFAULT_REF_FORMAT", "reftable"),
+            ("GIT_DEFAULT_REF_STORAGE_FORMAT", "reftable"),
+        ],
+    );
+    assert_cli_success(&out, "TC-1708 --ref-format=files overrides env");
+    let show = run_libra_command(&["rev-parse", "--show-ref-format"], &r_tc1708_files);
+    assert_cli_success(&show, "rev-parse --show-ref-format files");
+    assert_eq!(String::from_utf8_lossy(&show.stdout).trim(), "files");
+    let conn = open_repo_conn(&r_tc1708_files, false).await;
+    assert_eq!(
+        config_value(&conn, "core.repositoryformatversion")
+            .await
+            .as_deref(),
+        Some("1")
+    );
+    assert_eq!(
+        config_value(&conn, "extensions.refstorage")
+            .await
+            .as_deref(),
+        Some("files")
+    );
+    assert_eq!(
+        config_value(&conn, "core.initrefformat").await.as_deref(),
+        Some("strict")
+    );
+    drop(conn);
+
+    // 2. TC-1708: `--ref-format=reftable` overrides `GIT_DEFAULT_REF_FORMAT=files`
+    //    (and `GIT_DEFAULT_REF_STORAGE_FORMAT=files`).
+    let r_tc1708_reftable = root.path().join("tc1708-reftable");
+    let out = run_libra_command_with_env(
+        &[
+            "init",
+            "--ref-format=reftable",
+            r_tc1708_reftable.to_str().unwrap(),
+        ],
+        root.path(),
+        &[
+            ("GIT_DEFAULT_REF_FORMAT", "files"),
+            ("GIT_DEFAULT_REF_STORAGE_FORMAT", "files"),
+        ],
+    );
+    assert_cli_success(&out, "TC-1708 --ref-format=reftable overrides env");
+    let show = run_libra_command(&["rev-parse", "--show-ref-format"], &r_tc1708_reftable);
+    assert_cli_success(&show, "rev-parse --show-ref-format reftable");
+    assert_eq!(String::from_utf8_lossy(&show.stdout).trim(), "reftable");
+    let conn = open_repo_conn(&r_tc1708_reftable, false).await;
+    assert_eq!(
+        config_value(&conn, "core.repositoryformatversion")
+            .await
+            .as_deref(),
+        Some("1")
+    );
+    assert_eq!(
+        config_value(&conn, "extensions.refstorage")
+            .await
+            .as_deref(),
+        Some("reftable")
+    );
+    drop(conn);
+
+    // 3. `GIT_DEFAULT_REF_FORMAT=files|reftable` is honored when `--ref-format` is absent.
+    for env_fmt in ["files", "reftable"] {
+        let r_env = root.path().join(format!("env-{env_fmt}"));
+        let out = run_libra_command_with_env(
+            &["init", r_env.to_str().unwrap()],
+            root.path(),
+            &[("GIT_DEFAULT_REF_FORMAT", env_fmt)],
+        );
+        assert_cli_success(&out, &format!("GIT_DEFAULT_REF_FORMAT={env_fmt}"));
+        let show = run_libra_command(&["rev-parse", "--show-ref-storage-format"], &r_env);
+        assert_cli_success(&show, "rev-parse on env GIT_DEFAULT_REF_FORMAT repo");
+        assert_eq!(String::from_utf8_lossy(&show.stdout).trim(), env_fmt);
+    }
+
+    // 4. TC-1709: empty `--ref-format=` overrides `GIT_DEFAULT_REF_FORMAT=files|reftable|garbage`
+    //    back to Libra's backend default (`sqlite`/`redb`, v0, `extensions.refstorage` unset).
+    for env_fmt in ["files", "reftable", "garbage"] {
+        let r_reset = root.path().join(format!("tc1709-reset-{env_fmt}"));
+        let out = run_libra_command_with_env(
+            &["init", "--ref-format=", r_reset.to_str().unwrap()],
+            root.path(),
+            &[("GIT_DEFAULT_REF_FORMAT", env_fmt)],
+        );
+        assert_cli_success(&out, &format!("TC-1709 --ref-format= overrides {env_fmt}"));
+        let show = run_libra_command(&["rev-parse", "--show-ref-format"], &r_reset);
+        assert_cli_success(&show, "rev-parse on reset repo");
+        assert_eq!(
+            String::from_utf8_lossy(&show.stdout).trim(),
+            default_backend
+        );
+        let conn = open_repo_conn(&r_reset, false).await;
+        assert_eq!(
+            config_value(&conn, "core.repositoryformatversion")
+                .await
+                .as_deref(),
+            Some("0")
+        );
+        assert_eq!(config_value(&conn, "extensions.refstorage").await, None);
+        assert_eq!(
+            config_value(&conn, "core.initrefformat").await.as_deref(),
+            Some("strict")
+        );
+        drop(conn);
+    }
+
+    // 5. Explicit CLI `--ref-storage-format=files` overrides `GIT_DEFAULT_REF_FORMAT=reftable`.
+    let r_rsf_cli = root.path().join("rsf-cli-overrides-rf-env");
+    let out = run_libra_command_with_env(
+        &[
+            "init",
+            "--ref-storage-format=files",
+            r_rsf_cli.to_str().unwrap(),
+        ],
+        root.path(),
+        &[("GIT_DEFAULT_REF_FORMAT", "reftable")],
+    );
+    assert_cli_success(
+        &out,
+        "--ref-storage-format overrides GIT_DEFAULT_REF_FORMAT",
+    );
+    let show = run_libra_command(&["rev-parse", "--show-ref-format"], &r_rsf_cli);
+    assert_cli_success(&show, "rev-parse --show-ref-format");
+    assert_eq!(String::from_utf8_lossy(&show.stdout).trim(), "files");
+
+    // 6. Conflicting explicit CLI `--ref-format` and `--ref-storage-format` fail closed with exit 129 (`LBR-CLI-002`).
+    for (rf, rsf) in [
+        ("files", "reftable"),
+        ("reftable", "files"),
+        ("files", "sqlite"),
+        ("reftable", "redb"),
+    ] {
+        let r_conflict = root.path().join(format!("conflict-{rf}-{rsf}"));
+        let out = run_libra_command(
+            &[
+                "init",
+                &format!("--ref-format={rf}"),
+                &format!("--ref-storage-format={rsf}"),
+                r_conflict.to_str().unwrap(),
+            ],
+            root.path(),
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(129),
+            "expected exit 129 for --ref-format={rf} --ref-storage-format={rsf}"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("LBR-CLI-002"), "stderr={stderr}");
+        assert!(stderr.contains("conflicts with"), "stderr={stderr}");
+        assert!(!r_conflict.exists());
+    }
+
+    // 7. Matching `--ref-format` and `--ref-storage-format` succeed cleanly.
+    for fmt in ["files", "reftable"] {
+        let r_match = root.path().join(format!("match-{fmt}"));
+        let out = run_libra_command(
+            &[
+                "init",
+                &format!("--ref-format={fmt}"),
+                &format!("--ref-storage-format={fmt}"),
+                r_match.to_str().unwrap(),
+            ],
+            root.path(),
+        );
+        assert_cli_success(
+            &out,
+            &format!("matching --ref-format={fmt} + --ref-storage-format={fmt}"),
+        );
+        let show = run_libra_command(&["rev-parse", "--show-ref-format"], &r_match);
+        assert_cli_success(&show, "rev-parse --show-ref-format matching");
+        assert_eq!(String::from_utf8_lossy(&show.stdout).trim(), fmt);
+    }
+
+    // 8. Backward compatibility: `--ref-format=strict` and `--ref-format=filesystem`
+    //    override `GIT_DEFAULT_REF_FORMAT=files` back to default storage unless `--ref-storage-format` is given.
+    let r_fs = root.path().join("compat-filesystem");
+    let out = run_libra_command_with_env(
+        &[
+            "init",
+            "--json",
+            "--ref-format=filesystem",
+            r_fs.to_str().unwrap(),
+        ],
+        root.path(),
+        &[("GIT_DEFAULT_REF_FORMAT", "files")],
+    );
+    assert_cli_success(
+        &out,
+        "--ref-format=filesystem overrides GIT_DEFAULT_REF_FORMAT=files",
+    );
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).expect("valid json");
+    assert_eq!(json["data"]["ref_format"], "filesystem");
+    let show = run_libra_command(&["rev-parse", "--show-ref-format"], &r_fs);
+    assert_cli_success(&show, "rev-parse on filesystem repo");
+    assert_eq!(
+        String::from_utf8_lossy(&show.stdout).trim(),
+        default_backend
+    );
+
+    // 9. Re-initialization checks for `--ref-format=files|reftable` and `GIT_DEFAULT_REF_FORMAT`:
+    //    a) Matching `--ref-format=files` on a `files` repo succeeds.
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "init",
+                "--ref-format=files",
+                r_tc1708_files.to_str().unwrap(),
+            ],
+            root.path(),
+        ),
+        "reinit files repo with --ref-format=files",
+    );
+    //    b) Mismatching `--ref-format=reftable` on a `files` repo fails closed (exit 128).
+    let mismatch_files = run_libra_command(
+        &[
+            "init",
+            "--ref-format=reftable",
+            r_tc1708_files.to_str().unwrap(),
+        ],
+        root.path(),
+    );
+    assert_eq!(mismatch_files.status.code(), Some(128));
+    let mismatch_stderr = String::from_utf8_lossy(&mismatch_files.stderr);
+    assert!(
+        mismatch_stderr.contains("LBR-REPO-003"),
+        "{mismatch_stderr}"
+    );
+    //    c) Mismatching `--ref-format=files` on a default (`sqlite`/`redb`) repo fails closed (exit 128).
+    let r_default = root.path().join("default-repo");
+    assert_cli_success(
+        &run_libra_command(&["init", r_default.to_str().unwrap()], root.path()),
+        "init default repo",
+    );
+    let mismatch_default = run_libra_command(
+        &["init", "--ref-format=files", r_default.to_str().unwrap()],
+        root.path(),
+    );
+    assert_eq!(mismatch_default.status.code(), Some(128));
+    assert!(
+        String::from_utf8_lossy(&mismatch_default.stderr).contains("LBR-REPO-003"),
+        "{}",
+        String::from_utf8_lossy(&mismatch_default.stderr)
+    );
+    //    d) `GIT_DEFAULT_REF_FORMAT=reftable` on reinit of an existing `files` repo succeeds
+    //       and preserves `extensions.refstorage=files`.
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["init", r_tc1708_files.to_str().unwrap()],
+            root.path(),
+            &[("GIT_DEFAULT_REF_FORMAT", "reftable")],
+        ),
+        "reinit files repo ignores GIT_DEFAULT_REF_FORMAT=reftable",
+    );
+    let show = run_libra_command(&["rev-parse", "--show-ref-format"], &r_tc1708_files);
+    assert_cli_success(&show, "rev-parse after env reinit");
+    assert_eq!(String::from_utf8_lossy(&show.stdout).trim(), "files");
+    //    e) `GIT_REF_STORAGE_FORMAT=reftable` with CLI `--ref-format=files` on `files` repo succeeds (CLI wins).
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &[
+                "init",
+                "--ref-format=files",
+                r_tc1708_files.to_str().unwrap(),
+            ],
+            root.path(),
+            &[("GIT_REF_STORAGE_FORMAT", "reftable")],
+        ),
+        "CLI --ref-format=files overrides GIT_REF_STORAGE_FORMAT=reftable on reinit",
+    );
+    //    f) Conflicting CLI `--ref-format=files --ref-storage-format=reftable` on reinit fails exit 129.
+    let reinit_conflict = run_libra_command(
+        &[
+            "init",
+            "--ref-format=files",
+            "--ref-storage-format=reftable",
+            r_tc1708_files.to_str().unwrap(),
+        ],
+        root.path(),
+    );
+    assert_eq!(reinit_conflict.status.code(), Some(129));
+    assert!(
+        String::from_utf8_lossy(&reinit_conflict.stderr).contains("LBR-CLI-002"),
+        "{}",
+        String::from_utf8_lossy(&reinit_conflict.stderr)
+    );
+
+    //    g) Invalid `GIT_DEFAULT_REF_FORMAT=bogus` must NOT block fresh init when overridden by
+    //       `--ref-storage-format=<fmt>`, `--ref-storage-format=`, or `GIT_DEFAULT_REF_STORAGE_FORMAT`,
+    //       and must NOT block re-initializing an existing repo; unoverridden fresh init still fails 129.
+    let overridden_cli = root.path().join("invalid-env-overridden-cli");
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &[
+                "init",
+                "--ref-storage-format=files",
+                overridden_cli.to_str().unwrap(),
+            ],
+            root.path(),
+            &[("GIT_DEFAULT_REF_FORMAT", "bogus")],
+        ),
+        "explicit --ref-storage-format=files must ignore invalid GIT_DEFAULT_REF_FORMAT",
+    );
+    let overridden_reset = root.path().join("invalid-env-reset");
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &[
+                "init",
+                "--ref-storage-format=",
+                overridden_reset.to_str().unwrap(),
+            ],
+            root.path(),
+            &[("GIT_DEFAULT_REF_FORMAT", "bogus")],
+        ),
+        "--ref-storage-format= reset must ignore invalid GIT_DEFAULT_REF_FORMAT",
+    );
+    let overridden_env = root.path().join("invalid-env-overridden-storage-env");
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["init", overridden_env.to_str().unwrap()],
+            root.path(),
+            &[
+                ("GIT_DEFAULT_REF_STORAGE_FORMAT", "reftable"),
+                ("GIT_DEFAULT_REF_FORMAT", "bogus"),
+            ],
+        ),
+        "GIT_DEFAULT_REF_STORAGE_FORMAT must take precedence over invalid GIT_DEFAULT_REF_FORMAT",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["init", r_tc1708_files.to_str().unwrap()],
+            root.path(),
+            &[("GIT_DEFAULT_REF_FORMAT", "bogus")],
+        ),
+        "reinit must ignore invalid GIT_DEFAULT_REF_FORMAT",
+    );
+    let fresh_invalid_env = root.path().join("invalid-env-fresh");
+    let fresh_bad = run_libra_command_with_env(
+        &["init", fresh_invalid_env.to_str().unwrap()],
+        root.path(),
+        &[("GIT_DEFAULT_REF_FORMAT", "bogus")],
+    );
+    assert_eq!(fresh_bad.status.code(), Some(129));
+    assert!(!fresh_invalid_env.exists());
 }

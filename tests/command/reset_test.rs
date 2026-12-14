@@ -648,6 +648,11 @@ async fn test_reset_hard_io_failure_rolls_back_index_and_keeps_head() {
             recover: false,
             list: false,
             confirm: None,
+            intent_to_add: false,
+            unified: None,
+            inter_hunk_context: None,
+            recurse_submodules: false,
+            no_recurse_submodules: false,
         },
         &libra::utils::output::OutputConfig::default(),
     )
@@ -1038,6 +1043,11 @@ async fn test_reset_soft() {
         recover: false,
         list: false,
         confirm: None,
+        intent_to_add: false,
+        unified: None,
+        inter_hunk_context: None,
+        recurse_submodules: false,
+        no_recurse_submodules: false,
     })
     .await;
 
@@ -1095,6 +1105,11 @@ async fn test_reset_mixed() {
         recover: false,
         list: false,
         confirm: None,
+        intent_to_add: false,
+        unified: None,
+        inter_hunk_context: None,
+        recurse_submodules: false,
+        no_recurse_submodules: false,
     })
     .await;
 
@@ -1156,6 +1171,11 @@ async fn test_reset_hard() {
         recover: false,
         list: false,
         confirm: None,
+        intent_to_add: false,
+        unified: None,
+        inter_hunk_context: None,
+        recurse_submodules: false,
+        no_recurse_submodules: false,
     })
     .await;
 
@@ -1299,6 +1319,11 @@ async fn test_reset_mixed_same_target_resets_index_without_moving_head() {
             recover: false,
             list: false,
             confirm: None,
+            intent_to_add: false,
+            unified: None,
+            inter_hunk_context: None,
+            recurse_submodules: false,
+            no_recurse_submodules: false,
         },
         &libra::utils::output::OutputConfig::default(),
     )
@@ -1414,6 +1439,11 @@ async fn test_reset_hard_same_target_restores_worktree_and_removes_staged_additi
             recover: false,
             list: false,
             confirm: None,
+            intent_to_add: false,
+            unified: None,
+            inter_hunk_context: None,
+            recurse_submodules: false,
+            no_recurse_submodules: false,
         },
         &libra::utils::output::OutputConfig::default(),
     )
@@ -1562,6 +1592,11 @@ async fn test_reset_hard_removes_paths_tracked_only_by_head_tree() {
             recover: false,
             list: false,
             confirm: None,
+            intent_to_add: false,
+            unified: None,
+            inter_hunk_context: None,
+            recurse_submodules: false,
+            no_recurse_submodules: false,
         },
         &libra::utils::output::OutputConfig::default(),
     )
@@ -1613,6 +1648,11 @@ async fn test_reset_with_head_reference() {
         recover: false,
         list: false,
         confirm: None,
+        intent_to_add: false,
+        unified: None,
+        inter_hunk_context: None,
+        recurse_submodules: false,
+        no_recurse_submodules: false,
     })
     .await;
 
@@ -1669,6 +1709,11 @@ async fn test_reset_on_branch() {
                 recover: false,
                 list: false,
                 confirm: None,
+                intent_to_add: false,
+                unified: None,
+                inter_hunk_context: None,
+                recurse_submodules: false,
+                no_recurse_submodules: false,
             })
             .await;
 
@@ -1774,6 +1819,11 @@ async fn test_reset_hard_skips_ignored_directories() {
         recover: false,
         list: false,
         confirm: None,
+        intent_to_add: false,
+        unified: None,
+        inter_hunk_context: None,
+        recurse_submodules: false,
+        no_recurse_submodules: false,
     })
     .await;
 
@@ -1834,29 +1884,31 @@ fn reset_pathspec_from_file_resets_listed_paths() {
 }
 
 #[test]
-fn reset_pathspec_from_file_missing_path_errors() {
+fn reset_pathspec_from_file_missing_path_exits_zero_noop() {
     let repo = create_committed_repo_via_cli();
+    let head_before =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], repo.path()).stdout)
+            .trim()
+            .to_string();
+    let index_before = fs::read(repo.path().join(".libra/index")).unwrap();
     fs::write(repo.path().join("paths.txt"), "nonexistent.txt\n").unwrap();
     let out = run_libra_command(
         &["--json", "reset", "--pathspec-from-file=paths.txt"],
         repo.path(),
     );
+    assert_cli_success(&out, "unmatched pathspec from file must exit 0 (GAW-02)");
+    let json = parse_json_stdout(&out);
+    assert_eq!(json["data"]["files_unstaged"], 0);
+    assert_eq!(json["data"]["pathspecs"], serde_json::json!([]));
     assert_eq!(
-        out.status.code(),
-        Some(129),
-        "stdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], repo.path()).stdout)
+            .trim(),
+        head_before
     );
-    let report: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap_or_else(|error| {
-        panic!(
-            "expected stderr JSON in --json mode ({error}); exit: {:?}\nstdout: {}\nstderr: {}",
-            out.status.code(),
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        )
-    });
-    assert_eq!(report["error_code"], "LBR-CLI-003");
+    assert_eq!(
+        fs::read(repo.path().join(".libra/index")).unwrap(),
+        index_before
+    );
 }
 
 /// FIX-LTR-06: an existing but unreadable global config store degrades object
@@ -1872,14 +1924,10 @@ fn reset_json_error_stays_single_document_when_global_store_is_unreadable() {
         .join("config.db");
     fs::create_dir_all(global_db.parent().unwrap()).unwrap();
     fs::write(&global_db, b"not a sqlite database").unwrap();
-    fs::write(repo.path().join("paths.txt"), "nonexistent.txt\n").unwrap();
-    let out = run_libra_command(
-        &["--json", "reset", "--pathspec-from-file=paths.txt"],
-        repo.path(),
-    );
+    let out = run_libra_command(&["--json", "reset", "nonexistent-ref"], repo.path());
     assert_eq!(
         out.status.code(),
-        Some(129),
+        Some(128),
         "stderr: {}",
         String::from_utf8_lossy(&out.stderr)
     );
@@ -2329,10 +2377,10 @@ fn test_reset_clears_single_pick_and_revert_state_matrix() {
     // S0: `--abort` still ends the sequence (regression guard).
     let (repo, f1, f2) = seq_conflict_repo();
     let p = repo.path();
-    assert_eq!(
-        run_libra_command(&["cherry-pick", &f1], p).status.code(),
-        Some(128),
-        "S0 pick conflicts"
+    let s0_code = run_libra_command(&["cherry-pick", &f1], p).status.code();
+    assert!(
+        matches!(s0_code, Some(1 | 128)),
+        "S0 pick conflicts (got {s0_code:?})"
     );
     assert_cli_success(
         &run_libra_command(&["cherry-pick", "--abort"], p),
@@ -2348,10 +2396,10 @@ fn test_reset_clears_single_pick_and_revert_state_matrix() {
     for (row, mode) in [("S1", "--hard"), ("S2", "--mixed")] {
         let (repo, f1, f2) = seq_conflict_repo();
         let p = repo.path();
-        assert_eq!(
-            run_libra_command(&["cherry-pick", &f1], p).status.code(),
-            Some(128),
-            "{row} pick conflicts"
+        let code = run_libra_command(&["cherry-pick", &f1], p).status.code();
+        assert!(
+            matches!(code, Some(1 | 128)),
+            "{row} pick conflicts (got {code:?})"
         );
         assert_cli_success(
             &run_libra_command(&["reset", mode], p),
@@ -2384,7 +2432,7 @@ fn test_reset_clears_single_pick_and_revert_state_matrix() {
         run_libra_command(&["revert", "--no-edit", &f1], p)
             .status
             .code(),
-        Some(128),
+        Some(1),
         "S4a revert conflicts"
     );
     assert_cli_success(&run_libra_command(&["reset", "--hard"], p), "S4a reset");
@@ -2417,12 +2465,12 @@ fn test_reset_clears_single_pick_and_revert_state_matrix() {
     // S9a: a pathspec reset changes no sequence state.
     let (repo, f1, f2) = seq_conflict_repo();
     let p = repo.path();
-    assert_eq!(
-        run_libra_command(&["cherry-pick", &f1, &f2], p)
-            .status
-            .code(),
-        Some(128),
-        "S9a pick conflicts"
+    let s9a_code = run_libra_command(&["cherry-pick", &f1, &f2], p)
+        .status
+        .code();
+    assert!(
+        matches!(s9a_code, Some(1 | 128)),
+        "S9a pick conflicts (got {s9a_code:?})"
     );
     let before = super::cherry_pick_test::repo_table_rows(p, "sequence_state");
     assert_cli_success(
@@ -2438,8 +2486,9 @@ fn test_reset_clears_single_pick_and_revert_state_matrix() {
     // `--merge` resets unmerged paths to the target and concludes stopped
     // sequences (RS-04 / ADR-RS-05; covered by `rs04_pick_*` / `rs04_revert_*`).
 
-    // Natural revert conflicts use stage 0. Keep recovery while those staged
-    // markers remain; clean staged resolutions and mixed resets may conclude.
+    // Natural revert conflicts now record unmerged stages 1/2/3 (`GIC-04` AC4).
+    // Keep recovery while staged conflict markers or missing blobs remain; clean
+    // staged resolutions and mixed resets may conclude.
     for multiple in [false, true] {
         for scenario in ["markers", "resolved", "mixed", "missing-blob"] {
             let (repo, first, second) = multi_revert_repo();
@@ -2450,15 +2499,26 @@ fn test_reset_clears_single_pick_and_revert_state_matrix() {
             if multiple {
                 args.push(&second);
             }
-            assert_eq!(run_libra_command(&args, p).status.code(), Some(128));
+            assert_eq!(run_libra_command(&args, p).status.code(), Some(1));
             let sidecar_path = p.join(".libra/revert-state.json");
             let before_sidecar = fs::read(&sidecar_path).expect("natural revert stop");
             let stages = run_libra_command(&["ls-files", "--unmerged"], p);
             assert_cli_success(&stages, "natural revert conflict listing");
-            assert!(stages.stdout.is_empty(), "natural revert uses stage 0");
+            assert!(
+                !stages.stdout.is_empty(),
+                "natural revert records unmerged stages 1/2/3"
+            );
             let marker_content = fs::read(p.join("a.txt")).expect("natural conflict content");
             assert!(String::from_utf8_lossy(&marker_content).contains("<<<<<<<"));
             let index_path = p.join(".libra/index");
+            if matches!(scenario, "markers" | "missing-blob") {
+                // Stage the marker worktree file to exercise `--soft` reset's
+                // stage-0 conflict-marker / missing-blob preservation guards.
+                assert_cli_success(
+                    &run_libra_command(&["add", "a.txt"], p),
+                    "stage conflicted a.txt for --soft guard test",
+                );
+            }
             let recoverable_index = fs::read(&index_path).expect("recoverable natural index");
             if scenario == "resolved" {
                 fs::write(p.join("a.txt"), "resolved\n").expect("resolve content");
@@ -2603,7 +2663,7 @@ fn test_reset_marks_multi_revert_and_continue_refuses() {
         run_libra_command(&["revert", "--no-edit", &c1, &c2], p)
             .status
             .code(),
-        Some(128),
+        Some(1),
         "the first revert conflicts"
     );
     assert!(
@@ -2649,7 +2709,7 @@ fn test_reset_marks_multi_revert_and_continue_refuses() {
         run_libra_command(&["revert", "--no-edit", &c1, &c2], p)
             .status
             .code(),
-        Some(128)
+        Some(1)
     );
     assert_cli_success(
         &run_libra_command(&["reset", "--hard", &target], p),
@@ -2682,7 +2742,7 @@ fn test_reset_conclusion_failure_stops_before_revert_state() {
                 run_libra_command(&["revert", "--no-edit", &c1, &c2], p)
                     .status
                     .code(),
-                Some(128),
+                Some(1),
                 "the first revert conflicts"
             );
             let before = std::fs::read(p.join(".libra/revert-state.json")).expect("revert state");
@@ -2745,7 +2805,7 @@ fn test_reset_conclusion_does_not_clobber_a_reclaimed_revert_state() {
         run_libra_command(&["revert", "--no-edit", &c1, &c2], p)
             .status
             .code(),
-        Some(128),
+        Some(1),
         "the first revert conflicts"
     );
     let reclaimed = r#"{"reclaimed_by":"a concurrent revert"}"#;
@@ -2784,7 +2844,7 @@ fn test_reset_does_not_conclude_a_sequence_started_after_it() {
         run_libra_command(&["revert", "--no-edit", &c1, &c2], p)
             .status
             .code(),
-        Some(128),
+        Some(1),
         "the first revert conflicts"
     );
     let started_after = "started-after-the-reset";
@@ -2846,7 +2906,7 @@ fn test_reset_warns_when_a_stopped_state_cannot_be_read() {
             run_libra_command(&["revert", "--no-edit", &c1, &c2], p)
                 .status
                 .code(),
-            Some(128),
+            Some(1),
             "{seam}: the first revert conflicts"
         );
         let before = std::fs::read(p.join(".libra/revert-state.json")).expect("revert state");
@@ -2902,7 +2962,7 @@ fn test_reset_warns_when_a_stopped_state_cannot_be_read() {
             };
             assert_eq!(
                 run_libra_command(&args, p).status.code(),
-                Some(128),
+                Some(1),
                 "revert conflicts"
             );
             let sidecar = p.join(".libra/revert-state.json");
@@ -2977,7 +3037,7 @@ fn test_reset_warns_when_the_revert_state_cannot_be_reread() {
         run_libra_command(&["revert", "--no-edit", &c1, &c2], p)
             .status
             .code(),
-        Some(128),
+        Some(1),
         "the first revert conflicts"
     );
     let out = spawn_libra_command_with_env(
@@ -3021,7 +3081,7 @@ fn test_reset_conclusion_waits_for_a_concurrent_revert_lock_holder() {
         run_libra_command(&["revert", "--no-edit", &c1, &c2], p)
             .status
             .code(),
-        Some(128),
+        Some(1),
         "the first revert conflicts"
     );
     let lock = std::fs::OpenOptions::new()
@@ -3915,7 +3975,7 @@ macro_rules! reset_refusal_gates {
             msg = $msg,
             code = "LBR-CLI-003",
             category = "cli",
-            exit = 129
+            exit = 128
         );
     };
     (
@@ -4049,7 +4109,7 @@ macro_rules! reset_refusal_gates {
             msg = $msg,
             code = "LBR-CLI-002",
             category = "cli",
-            exit = 129
+            exit = 128
         );
     };
     (
@@ -4111,7 +4171,7 @@ macro_rules! reset_refusal_gates {
             prefix = "fatal",
             msg = $msg,
             code = "LBR-CLI-003",
-            exit = 129
+            exit = 128
         );
     };
     (
@@ -4798,11 +4858,12 @@ fn rs_f_clean_merge() -> RsFixture {
 fn rs_f_pick() -> RsFixture {
     let (temp, first, _second) = seq_conflict_repo();
     let root = temp.path().to_path_buf();
-    assert_eq!(
-        run_libra_command(&["cherry-pick", &first], &root)
-            .status
-            .code(),
-        Some(128)
+    let code = run_libra_command(&["cherry-pick", &first], &root)
+        .status
+        .code();
+    assert!(
+        matches!(code, Some(1 | 128)),
+        "cherry-pick conflict expected exit 1 or 128, got {code:?}"
     );
     RsFixture {
         _temp: temp,
@@ -4817,11 +4878,12 @@ fn rs_f_pick() -> RsFixture {
 fn rs_f_multi_pick() -> RsFixture {
     let (temp, first, second) = seq_conflict_repo();
     let root = temp.path().to_path_buf();
-    assert_eq!(
-        run_libra_command(&["cherry-pick", &first, &second], &root)
-            .status
-            .code(),
-        Some(128)
+    let code = run_libra_command(&["cherry-pick", &first, &second], &root)
+        .status
+        .code();
+    assert!(
+        matches!(code, Some(1 | 128)),
+        "multi cherry-pick conflict expected exit 1 or 128, got {code:?}"
     );
     RsFixture {
         _temp: temp,
@@ -4877,7 +4939,7 @@ fn rs_f_revert_unmerged() -> RsFixture {
         run_libra_command(&["revert", "--no-edit", &first], &root)
             .status
             .code(),
-        Some(128)
+        Some(1)
     );
     rs_install_unmerged_revert_stages(&root, &first, &original_head, &original_content);
     RsFixture {
@@ -4899,7 +4961,7 @@ fn rs_f_multi_revert_unmerged() -> RsFixture {
         run_libra_command(&["revert", "--no-edit", &first, &second], &root)
             .status
             .code(),
-        Some(128)
+        Some(1)
     );
     rs_install_unmerged_revert_stages(&root, &first, &original_head, &original_content);
     RsFixture {
@@ -6316,6 +6378,170 @@ fn reset_hard_installed_edit_and_commit_marker_recovery() {
     }
 }
 
+#[test]
+fn recovery_committed_receipt_preserves_post_commit_staged_edits() {
+    use libra::internal::worktree_io::recovery::RecoveryOutcomeKind;
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("build runtime");
+
+    // Case 1: Crash after commit receipt lands (`after_txn_commit`), user stages
+    // a new edit to the index, then recovery runs -> must preserve the staged
+    // index untouched and report `.libra/index` in `unreconciled_paths`.
+    {
+        let (fx, c1, _c2) = wc11a_two_commit_fixture();
+        let crash = fx.run(
+            &["reset", "--hard", "HEAD~1"],
+            &[("LIBRA_TEST_RESET_FAILPOINT", "after_txn_commit")],
+        );
+        assert_eq!(crash.status.code(), Some(137));
+        let uuid = fx.latest_recovery_uuid();
+        assert_eq!(
+            fx.run_ok(&["rev-parse", "HEAD"], &[], "head at c1").trim(),
+            c1
+        );
+
+        fs::write(fx.root.join("post_commit.txt"), b"staged after commit\n")
+            .expect("write post_commit.txt");
+        fx.run_ok(
+            &["add", "post_commit.txt"],
+            &[("LIBRA_TEST_RESET_BYPASS_RECOVERY_GUARD", "1")],
+            "stage post-commit file",
+        );
+        let staged_before = fx.run_ok(
+            &["diff", "--cached", "--name-only"],
+            &[("LIBRA_TEST_RESET_BYPASS_RECOVERY_GUARD", "1")],
+            "staged before recovery",
+        );
+        assert!(
+            staged_before.lines().any(|line| line == "post_commit.txt"),
+            "expected post_commit.txt staged before recovery, got: {staged_before:?}"
+        );
+
+        let scope = fx.pinned_scope();
+        let first = runtime
+            .block_on(libra::command::reset::recover_reset_hard_operation(
+                &scope, &uuid,
+            ))
+            .expect("first committed recovery");
+        assert_eq!(first.outcome, RecoveryOutcomeKind::Committed);
+        assert!(
+            first.unreconciled_paths.iter().any(|p| p == ".libra/index"),
+            "expected '.libra/index' in unreconciled_paths, got {:?}",
+            first.unreconciled_paths
+        );
+
+        let staged_after = fx.run_ok(
+            &["diff", "--cached", "--name-only"],
+            &[],
+            "staged after recovery",
+        );
+        assert!(
+            staged_after.lines().any(|line| line == "post_commit.txt"),
+            "committed recovery must preserve post-commit staged edits, got: {staged_after:?}"
+        );
+
+        // Second idempotent recovery run must still preserve the staged index
+        // and continue reporting `.libra/index` as unreconciled.
+        let second = runtime
+            .block_on(libra::command::reset::recover_reset_hard_operation(
+                &scope, &uuid,
+            ))
+            .expect("second idempotent committed recovery");
+        assert_eq!(second.outcome, RecoveryOutcomeKind::Committed);
+        assert!(
+            second
+                .unreconciled_paths
+                .iter()
+                .any(|p| p == ".libra/index"),
+            "expected '.libra/index' on second recovery, got {:?}",
+            second.unreconciled_paths
+        );
+        let staged_after_second = fx.run_ok(
+            &["diff", "--cached", "--name-only"],
+            &[],
+            "staged after second recovery",
+        );
+        assert!(
+            staged_after_second
+                .lines()
+                .any(|line| line == "post_commit.txt"),
+            "second recovery must still preserve post-commit staged edits, got: {staged_after_second:?}"
+        );
+    }
+
+    // Case 2: Normal completed `reset --hard`, followed by normal `libra add`
+    // and an idempotent recovery invocation -> staged edit must NOT be clobbered.
+    {
+        let (fx, c1, _c2) = wc11a_two_commit_fixture();
+        fx.run_ok(&["reset", "--hard", "HEAD~1"], &[], "normal reset --hard");
+        let uuid = fx.latest_recovery_uuid();
+        assert_eq!(
+            fx.run_ok(&["rev-parse", "HEAD"], &[], "head at c1").trim(),
+            c1
+        );
+
+        fs::write(fx.root.join("later.txt"), b"user staged later\n").expect("write later.txt");
+        fx.run_ok(&["add", "later.txt"], &[], "stage later.txt");
+
+        let scope = fx.pinned_scope();
+        let rec = runtime
+            .block_on(libra::command::reset::recover_reset_hard_operation(
+                &scope, &uuid,
+            ))
+            .expect("idempotent recovery after user staged later.txt");
+        assert_eq!(rec.outcome, RecoveryOutcomeKind::Committed);
+        assert!(
+            rec.unreconciled_paths.iter().any(|p| p == ".libra/index"),
+            "expected '.libra/index' in unreconciled_paths, got {:?}",
+            rec.unreconciled_paths
+        );
+        let staged = fx.run_ok(&["diff", "--cached", "--name-only"], &[], "staged files");
+        assert!(
+            staged.lines().any(|line| line == "later.txt"),
+            "idempotent recovery must preserve later.txt in index, got: {staged:?}"
+        );
+    }
+
+    // Case 3: Crash after commit receipt with missing `.libra/index` -> recovery
+    // rebuilds the target index cleanly with no `.libra/index` unreconciled entry.
+    {
+        let (fx, c1, _c2) = wc11a_two_commit_fixture();
+        let crash = fx.run(
+            &["reset", "--hard", "HEAD~1"],
+            &[("LIBRA_TEST_RESET_FAILPOINT", "after_txn_commit")],
+        );
+        assert_eq!(crash.status.code(), Some(137));
+        let uuid = fx.latest_recovery_uuid();
+        fs::remove_file(fx.root.join(".libra/index")).expect("remove index before recovery");
+
+        let scope = fx.pinned_scope();
+        let rec = runtime
+            .block_on(libra::command::reset::recover_reset_hard_operation(
+                &scope, &uuid,
+            ))
+            .expect("recovery with missing index");
+        assert_eq!(rec.outcome, RecoveryOutcomeKind::Committed);
+        assert!(
+            !rec.unreconciled_paths.iter().any(|p| p == ".libra/index"),
+            "missing index should be rebuilt cleanly, got {:?}",
+            rec.unreconciled_paths
+        );
+        assert_eq!(
+            fx.run_ok(&["rev-parse", "HEAD"], &[], "head at c1").trim(),
+            c1
+        );
+        assert!(
+            fx.run_ok(&["status", "--porcelain"], &[], "clean after rebuild")
+                .trim()
+                .is_empty(),
+            "worktree and rebuilt index should be clean"
+        );
+    }
+}
+
 // ===========================================================================
 // I670-01 (Issue #670): implicit unborn HEAD `reset` and `reset --hard`
 // ===========================================================================
@@ -7116,13 +7342,24 @@ fn rs11_exact_conflict_cleared() {
 }
 
 #[test]
-fn rs11_unmatched_dir_refused() {
+fn rs11_unmatched_dir_exits_zero_noop() {
     let (fx, _) = rs11_f_dir();
+    let head_before =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], &fx.root).stdout)
+            .trim()
+            .to_string();
+    let index_before = fs::read(fx.root.join(".libra/index")).expect("read index before");
     let out = run_libra_command(&["reset", "HEAD", "--", "nodir/"], &fx.root);
-    assert!(!out.status.success());
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    let line2 = stderr.lines().nth(1).unwrap_or("");
-    assert_eq!(line2, "Error-Code: LBR-CLI-003", "stderr: {stderr}");
+    // GAW-02 (TC-2605 / repeal of ADR-RS-12): unmatched directory pathspec exits 0 as no-op.
+    assert_cli_success(&out, "reset HEAD -- nodir/");
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], &fx.root).stdout).trim(),
+        head_before
+    );
+    assert_eq!(
+        fs::read(fx.root.join(".libra/index")).expect("read index after"),
+        index_before
+    );
 }
 
 #[test]
@@ -7485,7 +7722,7 @@ fn rs05_whole_tree_target_exit() {
     let out = run_libra_command(&["reset", "--hard", "HEAD^{tree}"], &fx.root);
     assert_eq!(
         out.status.code(),
-        Some(129),
+        Some(128),
         "stderr={}",
         String::from_utf8_lossy(&out.stderr)
     );
@@ -8380,15 +8617,18 @@ fn rs09_quoted_line_decoded() {
 #[test]
 fn rs09_nul_mode_not_decoded() {
     let fx = rs_f_pff_with_list(b"\"file\\101.t\"\0");
+    let index_before = fs::read(fx.root.join(".libra/index")).unwrap();
     let out = run_libra_command(
         &["reset", "--pathspec-from-file=list", "--pathspec-file-nul"],
         &fx.root,
     );
-    let stderr = String::from_utf8_lossy(&out.stderr);
+    // GAW-02 (TC-2605 / t7107#9): in NUL mode, `"file\101.t"` is NOT C-decoded
+    // into `fileA.t`, so it matches nothing and exits 0 without touching index.
+    assert_cli_success(&out, "rs09_nul_mode_not_decoded");
     assert_eq!(
-        stderr.lines().next().unwrap_or(""),
-        "fatal: pathspec '\"file\\101.t\"' did not match any file(s) known to libra",
-        "stderr={stderr}"
+        fs::read(fx.root.join(".libra/index")).unwrap(),
+        index_before,
+        "NUL mode must not C-decode '\"file\\101.t\"' into fileA.t"
     );
 }
 
@@ -9741,5 +9981,1858 @@ fn lf08_icase_reset_regression() {
         staged_names,
         vec!["foo/BAR.txt"],
         "only fOo/BAR.txt must be unstaged; foo/BAR.txt must remain staged"
+    );
+}
+
+/// GAW-13 / WC-10 AC5 (#1013, upstream `t/t6415-merge-dir-to-symlink.sh#1,#4,#5,#15`,
+/// TC-1926): `reset --hard main` succeeds during dir-to-symlink history transitions,
+/// and `merge -s recursive main` refuses/conflicts without losing untracked `a/b/c/e`.
+#[cfg(unix)]
+#[test]
+fn reset_hard_main_t6415_merge_keeps_untracked() {
+    use std::os::unix::fs::symlink;
+
+    let repo = tempdir().expect("create t6415 tempdir");
+    let root = repo.path();
+    init_repo_via_cli(root);
+    configure_identity_via_cli(root);
+
+    // t6415#1: create a/b/c/d, a/b-2/c/d, a/x -> commit & tag `start`,
+    // then replace directory `a/b` with symlink `a/b -> b-2` and commit on `main`.
+    fs::create_dir_all(root.join("a/b/c")).expect("mkdir a/b/c");
+    fs::create_dir_all(root.join("a/b-2/c")).expect("mkdir a/b-2/c");
+    fs::write(root.join("a/b/c/d"), "").expect("write a/b/c/d");
+    fs::write(root.join("a/b-2/c/d"), "").expect("write a/b-2/c/d");
+    fs::write(root.join("a/x"), "").expect("write a/x");
+    assert_cli_success(
+        &run_libra_command(&["add", "-A"], root),
+        "t6415#1 add start",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "start", "--no-verify"], root),
+        "t6415#1 commit start",
+    );
+    assert_cli_success(
+        &run_libra_command(&["tag", "start"], root),
+        "t6415#1 tag start",
+    );
+
+    assert_cli_success(
+        &run_libra_command(&["rm", "-rf", "a/b"], root),
+        "t6415#1 rm -rf a/b",
+    );
+    symlink("b-2", root.join("a/b")).expect("create symlink a/b -> b-2");
+    assert_cli_success(
+        &run_libra_command(&["add", "a/b"], root),
+        "t6415#1 add symlink",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["commit", "-m", "replace a/b with symlink", "--no-verify"],
+            root,
+        ),
+        "t6415#1 commit symlink on main",
+    );
+
+    // t6415#4: checkout HEAD^0, reset --hard main, checkout start^0.
+    assert_cli_success(
+        &run_libra_command(&["checkout", "HEAD^0"], root),
+        "t6415#4 checkout HEAD^0",
+    );
+    let reset_main = run_libra_command(&["reset", "--hard", "main"], root);
+    assert_cli_success(&reset_main, "t6415#4 reset --hard main");
+    assert_cli_success(
+        &run_libra_command(&["checkout", "start^0"], root),
+        "t6415#4 checkout start^0",
+    );
+
+    // t6415#5: reset --hard, edit a/x, commit & tag `baseline`.
+    assert_cli_success(
+        &run_libra_command(&["reset", "--hard"], root),
+        "t6415#5 reset --hard",
+    );
+    fs::write(root.join("a/x"), "x\n").expect("write a/x");
+    assert_cli_success(&run_libra_command(&["add", "a/x"], root), "t6415#5 add a/x");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "baseline", "--no-verify"], root),
+        "t6415#5 commit baseline",
+    );
+    assert_cli_success(
+        &run_libra_command(&["tag", "baseline"], root),
+        "t6415#5 tag baseline",
+    );
+
+    // t6415#15 (TC-1926): reset --hard, checkout baseline^0, create untracked
+    // a/b/c/e inside directory a/b, then `merge -s recursive main`.
+    assert_cli_success(
+        &run_libra_command(&["reset", "--hard"], root),
+        "t6415#15 reset --hard",
+    );
+    assert_cli_success(
+        &run_libra_command(&["checkout", "baseline^0"], root),
+        "t6415#15 checkout baseline^0",
+    );
+    fs::write(root.join("a/b/c/e"), "untracked-precious\n").expect("write untracked a/b/c/e");
+
+    let merge_out = run_libra_command(&["merge", "-s", "recursive", "main"], root);
+    assert!(
+        !merge_out.status.success(),
+        "t6415#15 merge -s recursive main must exit non-zero when untracked a/b/c/e blocks dir->symlink takeover;\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&merge_out.stdout),
+        String::from_utf8_lossy(&merge_out.stderr),
+    );
+
+    let untracked_meta =
+        fs::symlink_metadata(root.join("a/b/c/e")).expect("untracked a/b/c/e must remain on disk");
+    assert!(
+        untracked_meta.file_type().is_file(),
+        "a/b/c/e must remain a regular file"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("a/b/c/e")).expect("read a/b/c/e"),
+        "untracked-precious\n",
+        "untracked a/b/c/e contents must be preserved intact"
+    );
+
+    let sibling_meta =
+        fs::symlink_metadata(root.join("a/b-2/c/d")).expect("a/b-2/c/d must remain on disk");
+    assert!(
+        sibling_meta.file_type().is_file(),
+        "a/b-2/c/d must remain a regular file"
+    );
+}
+
+/// GAW-13 AC2 & AC3 (#1013, Comment #1 `t7512-status-help.sh` cascade chain):
+/// `reset --hard main` succeeds across conflicted merge, detached HEAD,
+/// conflicted cherry-pick, conflicted rebase, and branch switches without ever
+/// triggering `refusing to reset to locked branch 'main'`, while genuinely
+/// Libra-managed branches (`intent`, `traces`, `agent-traces`) remain locked.
+#[test]
+fn reset_hard_main_t7512_cascade_chain() {
+    let repo = tempdir().expect("create t7512 cascade tempdir");
+    let root = repo.path();
+    init_repo_via_cli(root);
+    configure_identity_via_cli(root);
+
+    fs::write(root.join("shared.txt"), "base\n").expect("write base");
+    assert_cli_success(&run_libra_command(&["add", "shared.txt"], root), "add base");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "base", "--no-verify"], root),
+        "commit base",
+    );
+
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "side"], root),
+        "switch -c side",
+    );
+    fs::write(root.join("shared.txt"), "side\n").expect("write side");
+    assert_cli_success(&run_libra_command(&["add", "shared.txt"], root), "add side");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "side change", "--no-verify"], root),
+        "commit side",
+    );
+
+    assert_cli_success(&run_libra_command(&["switch", "main"], root), "switch main");
+    fs::write(root.join("shared.txt"), "main\n").expect("write main");
+    assert_cli_success(&run_libra_command(&["add", "shared.txt"], root), "add main");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "main change", "--no-verify"], root),
+        "commit main",
+    );
+    let main_oid = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "main"], root).stdout)
+        .trim()
+        .to_string();
+
+    // 1. Conflicted merge -> `reset --hard main` succeeds and restores main.
+    let merge_conflict = run_libra_command(&["merge", "side"], root);
+    assert!(!merge_conflict.status.success(), "merge side must conflict");
+    let reset_from_merge = run_libra_command(&["reset", "--hard", "main"], root);
+    assert_cli_success(&reset_from_merge, "reset --hard main after merge conflict");
+    assert_eq!(
+        fs::read_to_string(root.join("shared.txt")).expect("read shared.txt"),
+        "main\n"
+    );
+
+    // 2. Conflicted cherry-pick -> `reset --hard main` succeeds.
+    let cp_conflict = run_libra_command(&["cherry-pick", "side"], root);
+    assert!(
+        !cp_conflict.status.success(),
+        "cherry-pick side must conflict"
+    );
+    let reset_from_cp = run_libra_command(&["reset", "--hard", "main"], root);
+    assert_cli_success(
+        &reset_from_cp,
+        "reset --hard main after cherry-pick conflict",
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("shared.txt")).expect("read shared.txt"),
+        "main\n"
+    );
+
+    // 3. Detached HEAD at `side` -> `reset --hard main` succeeds.
+    assert_cli_success(
+        &run_libra_command(&["checkout", "--detach", "side"], root),
+        "detach at side",
+    );
+    let reset_from_detached = run_libra_command(&["reset", "--hard", "main"], root);
+    assert_cli_success(&reset_from_detached, "reset --hard main from detached HEAD");
+    let head_after_detached =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], root).stdout)
+            .trim()
+            .to_string();
+    assert_eq!(head_after_detached, main_oid);
+
+    // 4. Conflicted rebase on branch `topic` -> `rebase --abort` / `reset --hard main`.
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "topic", "side"], root),
+        "switch -c topic side",
+    );
+    let rebase_conflict = run_libra_command(&["rebase", "main"], root);
+    assert!(
+        !rebase_conflict.status.success(),
+        "rebase main must conflict"
+    );
+    assert_cli_success(
+        &run_libra_command(&["rebase", "--abort"], root),
+        "rebase --abort",
+    );
+    let reset_from_topic = run_libra_command(&["reset", "--hard", "main"], root);
+    assert_cli_success(&reset_from_topic, "reset --hard main from topic");
+    assert_eq!(
+        fs::read_to_string(root.join("shared.txt")).expect("read shared.txt"),
+        "main\n"
+    );
+
+    // 5. Checked out on `main` -> `reset --hard main` succeeds.
+    assert_cli_success(&run_libra_command(&["switch", "main"], root), "switch main");
+    assert_cli_success(
+        &run_libra_command(&["reset", "--hard", "main"], root),
+        "reset --hard main while on main",
+    );
+
+    // 6. AC3: Genuinely Libra-managed branches remain locked with LBR-CLI-003 (exit 129).
+    for locked in ["intent", "traces", "agent-traces"] {
+        let out = run_libra_command(&["reset", "--hard", locked], root);
+        let (stderr, report) = parse_cli_error_stderr(&out.stderr);
+        assert_eq!(
+            out.status.code(),
+            Some(129),
+            "locked branch {locked} must exit 129: {stderr}"
+        );
+        assert_eq!(
+            report.error_code, "LBR-CLI-003",
+            "locked branch {locked} must return LBR-CLI-003: {stderr}"
+        );
+    }
+}
+
+/// GAW-02 (#536 / AC1 / TC-2605 / t7107#9): unmatched pathspecs exit 0 as a
+/// no-op leaving HEAD, index, and worktree unchanged, while escaping (`..`)
+/// and invalid pathspec syntax remain refused.
+#[test]
+fn gaw02_unmatched_pathspec_exits_zero_tc2605() {
+    let fx = rs_f_pff_with_list(b"\"file\\101.t\"\0");
+    let root = &fx.root;
+    let head_before =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], root).stdout)
+            .trim()
+            .to_string();
+    let index_before = fs::read(root.join(".libra/index")).expect("read index before");
+
+    // 1. CLI `reset -- nosuch` exits 0 without touching HEAD or index.
+    let cli_out = run_libra_command(&["reset", "--", "nosuch"], root);
+    assert_cli_success(&cli_out, "reset -- nosuch");
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], root).stdout).trim(),
+        head_before
+    );
+    assert_eq!(
+        fs::read(root.join(".libra/index")).expect("read index after cli"),
+        index_before
+    );
+
+    // 2. TC-2605 (`t7107-reset-pathspec-file.sh#9`): NUL-mode quoted item matches nothing -> exit 0.
+    let nul_out = run_libra_command(
+        &["reset", "--pathspec-from-file=list", "--pathspec-file-nul"],
+        root,
+    );
+    assert_cli_success(
+        &nul_out,
+        "reset --pathspec-from-file=list --pathspec-file-nul",
+    );
+    assert_eq!(
+        fs::read(root.join(".libra/index")).expect("read index after nul"),
+        index_before
+    );
+
+    // 3. Escaping pathspec (`..`) still fails closed with LBR-CLI-002.
+    let esc_out = run_libra_command(&["reset", "--", "../outside.txt"], root);
+    assert!(!esc_out.status.success());
+    let (_stderr, report) = parse_cli_error_stderr(&esc_out.stderr);
+    assert_eq!(report.error_code, "LBR-CLI-002");
+
+    // 4. Invalid pathspec magic syntax still fails closed.
+    let bad_magic = run_libra_command(&["reset", "--", ":(bogus)fileA.t"], root);
+    assert!(!bad_magic.status.success());
+}
+
+/// GAW-02 (#536 / AC2 / AC3 / DEFER-RS-06 / TC-2539): invalid targets,
+/// empty pathspec `""`, invalid `core.bare`, and `--end-of-options --hard`
+/// exit 128 matching Git while retaining structured error codes; unknown
+/// option `-o` (TC-2539) exits 129.
+#[test]
+fn gaw02_exit_128_alignment_and_tc2539_option_rejection() {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+
+    // 1. Invalid revision -> exit 128 + LBR-CLI-003.
+    let inv = run_libra_command(&["reset", "no-such-revision"], root);
+    let (_stderr, report) = parse_cli_error_stderr(&inv.stderr);
+    assert_eq!(inv.status.code(), Some(128));
+    assert_eq!(report.error_code, "LBR-CLI-003");
+
+    // 2. Empty pathspec `""` on command line -> exit 128 + LBR-CLI-003.
+    let empty_cli = run_libra_command(&["reset", "--", ""], root);
+    let (stderr, report) = parse_cli_error_stderr(&empty_cli.stderr);
+    assert_eq!(empty_cli.status.code(), Some(128), "stderr={stderr}");
+    assert_eq!(report.error_code, "LBR-CLI-003");
+    assert!(
+        stderr.contains("empty string is not a valid pathspec"),
+        "stderr={stderr}"
+    );
+
+    // 3. `--end-of-options --hard` -> exit 128 + LBR-CLI-003.
+    let eoo = run_libra_command(&["reset", "--end-of-options", "--hard"], root);
+    let (_stderr, report) = parse_cli_error_stderr(&eoo.stderr);
+    assert_eq!(eoo.status.code(), Some(128));
+    assert_eq!(report.error_code, "LBR-CLI-003");
+
+    // 4. Unknown option `-o` (TC-2539) -> exit 129.
+    let bad_opt = run_libra_command(&["reset", "-o"], root);
+    assert_eq!(
+        bad_opt.status.code(),
+        Some(129),
+        "reset -o must exit 129, stderr={}",
+        String::from_utf8_lossy(&bad_opt.stderr)
+    );
+
+    // 5. Invalid `core.bare=maybe` -> exit 128 + LBR-CLI-002.
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "core.bare", "maybe"], root),
+        "set core.bare=maybe",
+    );
+    let bare = run_libra_command(&["reset", "--hard", "HEAD"], root);
+    let (_stderr, report) = parse_cli_error_stderr(&bare.stderr);
+    assert_eq!(bare.status.code(), Some(128));
+    assert_eq!(report.error_code, "LBR-CLI-002");
+}
+
+/// GAW-02 (#536 / AC4 / Comment #4 TC-0077 / t4150-am.sh#75): `am` with
+/// `.gitattributes` followed by `reset --hard main` succeeds cleanly without
+/// locked-branch refusal and restores `main` state.
+#[test]
+fn gaw02_tc0077_am_gitattributes_reset_hard_main() {
+    let repo = tempdir().expect("tempdir");
+    let root = repo.path();
+    assert_cli_success(
+        &run_libra_command(&["init", "-q", "--initial-branch=main"], root),
+        "init",
+    );
+    configure_identity_via_cli(root);
+
+    fs::write(root.join(".gitattributes"), "*.txt text\n").expect("write .gitattributes");
+    fs::write(root.join("file.txt"), "line1\n").expect("write file.txt");
+    assert_cli_success(
+        &run_libra_command(&["add", ".gitattributes", "file.txt"], root),
+        "add base",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "initial", "--no-verify"], root),
+        "commit initial",
+    );
+    let main_oid = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "main"], root).stdout)
+        .trim()
+        .to_string();
+
+    // Create a patch commit on a side branch and export it via `format-patch`.
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-b", "patch-src"], root),
+        "checkout -b patch-src",
+    );
+    fs::write(root.join("file.txt"), "line1\nline2\n").expect("update file.txt");
+    assert_cli_success(
+        &run_libra_command(&["add", "file.txt"], root),
+        "add file.txt",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "add line2", "--no-verify"], root),
+        "commit line2",
+    );
+    let patch_dir = root.join("patches");
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "format-patch",
+                "-1",
+                "-o",
+                patch_dir.to_string_lossy().as_ref(),
+            ],
+            root,
+        ),
+        "format-patch",
+    );
+    let patch_file = fs::read_dir(&patch_dir)
+        .expect("read patches dir")
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .find(|p| p.extension().and_then(|s| s.to_str()) == Some("patch"))
+        .expect("generated patch file");
+
+    // Return to `main`, branch `apply-target`, run `am`, then `reset --hard main`.
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-b", "apply-target", "main"], root),
+        "checkout -b apply-target main",
+    );
+    assert_cli_success(
+        &run_libra_command(&["am", patch_file.to_string_lossy().as_ref()], root),
+        "am patch with .gitattributes",
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("file.txt")).expect("read patched file.txt"),
+        "line1\nline2\n"
+    );
+
+    // `reset --hard main` (the exact TC-0077 failure point) must succeed cleanly.
+    assert_cli_success(
+        &run_libra_command(&["reset", "--hard", "main"], root),
+        "reset --hard main",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], root).stdout).trim(),
+        main_oid
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("file.txt")).expect("read reset file.txt"),
+        "line1\n"
+    );
+}
+
+/// GAW-02 (#536 / AC4 / Comment #5 18-TC roster verification): exercises
+/// `t7107` setup (`commit --include`, `tag checkpoint`, `reset --hard checkpoint`,
+/// and quoted/NUL/unmatched/stdin pathspec-from-file, `TC-2549`/`TC-2598..TC-2606`),
+/// `--refresh` (`TC-2535`), tree-ish pathspec (`TC-2566`), and `--end-of-options`
+/// (`TC-2567`) end-to-end.
+#[test]
+fn gaw02_comment5_t7107_and_roster_verification() {
+    let repo = tempdir().expect("tempdir");
+    let root = repo.path();
+    assert_cli_success(
+        &run_libra_command(&["init", "-q", "--initial-branch=main"], root),
+        "init",
+    );
+    configure_identity_via_cli(root);
+
+    // t7107 setup: commit initial files with `--include` and tag `checkpoint`.
+    fs::write(root.join("fileA.t"), "A\n").expect("write fileA.t");
+    fs::write(root.join("fileB.t"), "B\n").expect("write fileB.t");
+    assert_cli_success(
+        &run_libra_command(&["add", "fileA.t", "fileB.t"], root),
+        "add initial",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["commit", "--include", ".", "-m", "Commit", "--no-verify"],
+            root,
+        ),
+        "commit --include .",
+    );
+    assert_cli_success(
+        &run_libra_command(&["tag", "checkpoint"], root),
+        "tag checkpoint",
+    );
+
+    // TC-2598..TC-2604: reset --hard checkpoint + pathspec-from-file (file, stdin, NUL, quoted).
+    assert_cli_success(
+        &run_libra_command(&["rm", "fileA.t", "fileB.t"], root),
+        "rm both",
+    );
+    assert_cli_success(
+        &run_libra_command(&["reset", "--hard", "checkpoint"], root),
+        "reset --hard checkpoint",
+    );
+    assert_cli_success(&run_libra_command(&["rm", "fileA.t"], root), "rm fileA.t");
+    fs::write(root.join("list"), "\"file\\101.t\"\n").expect("write quoted list");
+    assert_cli_success(
+        &run_libra_command(&["reset", "--pathspec-from-file=list"], root),
+        "reset --pathspec-from-file quoted",
+    );
+
+    // TC-2605: NUL-separated quoted name does not match -> exit 0.
+    assert_cli_success(
+        &run_libra_command(&["rm", "--cached", "fileA.t"], root),
+        "rm --cached fileA.t again",
+    );
+    fs::write(root.join("list_nul"), b"\"file\\101.t\"\0").expect("write nul list");
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "reset",
+                "--pathspec-from-file=list_nul",
+                "--pathspec-file-nul",
+            ],
+            root,
+        ),
+        "TC-2605 unmatched NUL pathspec exits 0",
+    );
+
+    // TC-2535: `--refresh` accepted and refreshes index stat cleanly.
+    assert_cli_success(
+        &run_libra_command(&["reset", "--hard", "checkpoint"], root),
+        "restore checkpoint",
+    );
+    assert_cli_success(
+        &run_libra_command(&["rm", "--cached", "fileB.t"], root),
+        "rm --cached fileB.t",
+    );
+    assert_cli_success(
+        &run_libra_command(&["reset", "--refresh", "--mixed", "HEAD"], root),
+        "TC-2535 reset --refresh --mixed HEAD",
+    );
+    let df = run_libra_command(&["diff-files", "--name-only"], root);
+    assert_cli_success(&df, "diff-files after --refresh");
+    assert!(
+        df.stdout.is_empty(),
+        "diff-files must be empty after reset --refresh: {}",
+        String::from_utf8_lossy(&df.stdout)
+    );
+
+    // TC-2566: tree-ish target with pathspec (`HEAD^{tree} -- .`).
+    assert_cli_success(
+        &run_libra_command(&["reset", "HEAD^{tree}", "--", "."], root),
+        "TC-2566 reset tree-ish with pathspec",
+    );
+
+    // TC-2567: `--end-of-options` treats `--foo` as branch ref, not option.
+    let head_oid = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], root).stdout)
+        .trim()
+        .to_string();
+    assert_cli_success(
+        &run_libra_command(&["update-ref", "refs/heads/--foo", &head_oid], root),
+        "seed refs/heads/--foo",
+    );
+    assert_cli_success(
+        &run_libra_command(&["reset", "--hard", "--end-of-options", "--foo"], root),
+        "TC-2567 reset --hard --end-of-options --foo",
+    );
+}
+
+/// GAW-02 (#536): CLI verification of `reset -N`/`--intent-to-add`,
+/// `-U`/`--inter-hunk-context` without `-p` (exit 128), and
+/// `--[no-]recurse-submodules`.
+#[test]
+fn gaw02_cli_intent_to_add_unified_and_recurse_submodules() {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+
+    fs::write(root.join("added.txt"), "hello\n").expect("write added");
+    assert_cli_success(&run_libra_command(&["add", "added.txt"], root), "add");
+    assert_cli_success(
+        &run_libra_command(&["reset", "-N", "HEAD"], root),
+        "reset -N HEAD",
+    );
+    let status_out = run_libra_command(&["status", "--porcelain"], root);
+    assert_cli_success(&status_out, "status after reset -N");
+    let status_str = String::from_utf8_lossy(&status_out.stdout);
+    assert!(
+        status_str.contains(" A added.txt"),
+        "reset -N must retain removed staged file as intent-to-add (` A`), got:\n{status_str}"
+    );
+
+    // `-U` and `--inter-hunk-context` without `-p` fail with exit 128.
+    let bad_u = run_libra_command(&["reset", "-U", "1", "HEAD"], root);
+    assert_eq!(
+        bad_u.status.code(),
+        Some(128),
+        "reset -U 1 without -p must exit 128:\n{}",
+        String::from_utf8_lossy(&bad_u.stderr)
+    );
+    let bad_ihc = run_libra_command(&["reset", "--inter-hunk-context=1", "HEAD"], root);
+    assert_eq!(
+        bad_ihc.status.code(),
+        Some(128),
+        "reset --inter-hunk-context without -p must exit 128:\n{}",
+        String::from_utf8_lossy(&bad_ihc.stderr)
+    );
+
+    // `--recurse-submodules` / `--no-recurse-submodules` accepted cleanly (last wins).
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "reset",
+                "--recurse-submodules",
+                "--no-recurse-submodules",
+                "HEAD",
+            ],
+            root,
+        ),
+        "reset --recurse-submodules --no-recurse-submodules HEAD",
+    );
+}
+
+#[test]
+fn gaw02_reset_recurse_submodules_updates_active_submodule_and_fails_closed_on_git_only() {
+    let parent = create_committed_repo_via_cli();
+    let root = parent.path();
+
+    // Initialize a real Libra submodule inside `sub/` with commits C1 and C2.
+    let sub = root.join("sub");
+    fs::create_dir_all(&sub).expect("create sub dir");
+    init_repo_via_cli(&sub);
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Sub Tester"], &sub),
+        "sub user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "sub@example.com"], &sub),
+        "sub user.email",
+    );
+    fs::write(sub.join("s.txt"), "v1\n").expect("write sub v1");
+    assert_cli_success(&run_libra_command(&["add", "s.txt"], &sub), "sub add v1");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "sub c1", "--no-verify"], &sub),
+        "sub commit c1",
+    );
+    let c1 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], &sub).stdout)
+        .trim()
+        .to_string();
+
+    fs::write(sub.join("s.txt"), "v2\n").expect("write sub v2");
+    assert_cli_success(&run_libra_command(&["add", "s.txt"], &sub), "sub add v2");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "sub c2", "--no-verify"], &sub),
+        "sub commit c2",
+    );
+    let c2 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], &sub).stdout)
+        .trim()
+        .to_string();
+    assert_ne!(c1, c2);
+
+    // Record parent commit P1 (gitlink -> C1) and P2 (gitlink -> C2).
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{c1},sub"),
+            ],
+            root,
+        ),
+        "stage gitlink c1",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "P1", "--no-verify"], root),
+        "commit P1",
+    );
+    let p1 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], root).stdout)
+        .trim()
+        .to_string();
+
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{c2},sub"),
+            ],
+            root,
+        ),
+        "stage gitlink c2",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "P2", "--no-verify"], root),
+        "commit P2",
+    );
+    let p2 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], root).stdout)
+        .trim()
+        .to_string();
+
+    let rev_head = |dir: &std::path::Path| -> String {
+        let out = run_libra_command(&["rev-parse", "HEAD"], dir);
+        assert_cli_success(&out, "rev-parse HEAD");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+
+    // 1..5. Active Libra submodule recursion uses Linux `/proc/self/fd` handle anchoring;
+    //       non-Linux platforms fail closed when an active Libra submodule is encountered.
+    #[cfg(target_os = "linux")]
+    {
+        // 1. `--hard --recurse-submodules P1` resets BOTH parent HEAD to P1 AND
+        //    active submodule HEAD (detached!) + worktree to C1, without rewriting
+        //    submodule's `refs/heads/main`.
+        assert_cli_success(
+            &run_libra_command(&["reset", "--hard", "--recurse-submodules", &p1], root),
+            "reset --hard --recurse-submodules P1",
+        );
+        assert_eq!(rev_head(root), p1);
+        assert_eq!(rev_head(&sub), c1);
+        assert_eq!(
+            fs::read_to_string(sub.join("s.txt")).expect("read s.txt"),
+            "v1\n"
+        );
+        let sub_sym = run_libra_command(&["symbolic-ref", "-q", "HEAD"], &sub);
+        assert!(
+            !sub_sym.status.success(),
+            "submodule HEAD should be detached after recursive reset, got stdout={}",
+            String::from_utf8_lossy(&sub_sym.stdout)
+        );
+        let sub_main = String::from_utf8_lossy(
+            &run_libra_command(&["rev-parse", "refs/heads/main"], &sub).stdout,
+        )
+        .trim()
+        .to_string();
+        assert_eq!(
+            sub_main, c2,
+            "submodule local branch 'main' must stay untouched at C2"
+        );
+
+        // Move back to P2 recursively so submodule is at C2.
+        assert_cli_success(
+            &run_libra_command(&["reset", "--hard", "--recurse-submodules", &p2], root),
+            "reset --hard --recurse-submodules P2",
+        );
+        assert_eq!(rev_head(root), p2);
+        assert_eq!(rev_head(&sub), c2);
+        assert_eq!(
+            fs::read_to_string(sub.join("s.txt")).expect("read s.txt"),
+            "v2\n"
+        );
+
+        // 2. `--hard --no-recurse-submodules P1` resets parent HEAD to P1 while
+        //    leaving the active submodule at C2.
+        assert_cli_success(
+            &run_libra_command(&["reset", "--hard", "--no-recurse-submodules", &p1], root),
+            "reset --hard --no-recurse-submodules P1",
+        );
+        assert_eq!(rev_head(root), p1);
+        assert_eq!(rev_head(&sub), c2);
+        assert_eq!(
+            fs::read_to_string(sub.join("s.txt")).expect("read s.txt"),
+            "v2\n"
+        );
+
+        // 3. `submodule.recurse = true` config activates recursion for `--hard`
+        //    when no CLI flag is supplied, and `--no-recurse-submodules` overrides it.
+        assert_cli_success(
+            &run_libra_command(&["reset", "--hard", "--recurse-submodules", &p2], root),
+            "restore P2",
+        );
+        assert_cli_success(
+            &run_libra_command(&["config", "submodule.recurse", "true"], root),
+            "config submodule.recurse true",
+        );
+        assert_cli_success(
+            &run_libra_command(&["reset", "--hard", &p1], root),
+            "reset --hard P1 with submodule.recurse=true",
+        );
+        assert_eq!(rev_head(root), p1);
+        assert_eq!(rev_head(&sub), c1);
+        assert_eq!(
+            fs::read_to_string(sub.join("s.txt")).expect("read s.txt"),
+            "v1\n"
+        );
+        assert_cli_success(
+            &run_libra_command(&["reset", "--hard", "--no-recurse-submodules", &p2], root),
+            "reset --hard --no-recurse-submodules P2 overrides config",
+        );
+        assert_eq!(rev_head(root), p2);
+        assert_eq!(rev_head(&sub), c1);
+        assert_cli_success(
+            &run_libra_command(&["config", "--unset", "submodule.recurse"], root),
+            "unset submodule.recurse",
+        );
+
+        // 4. `--soft` and `--mixed` with `--recurse-submodules` do not touch
+        //    submodule worktree (matching Git 2.56.0).
+        assert_cli_success(
+            &run_libra_command(&["reset", "--hard", "--recurse-submodules", &p2], root),
+            "restore P2 before mixed/soft",
+        );
+        assert_cli_success(
+            &run_libra_command(&["reset", "--mixed", "--recurse-submodules", &p1], root),
+            "reset --mixed --recurse-submodules P1",
+        );
+        assert_eq!(rev_head(root), p1);
+        assert_eq!(rev_head(&sub), c2);
+        assert_cli_success(
+            &run_libra_command(&["reset", "--soft", "--recurse-submodules", &p2], root),
+            "reset --soft --recurse-submodules P2",
+        );
+        assert_eq!(rev_head(root), p2);
+        assert_eq!(rev_head(&sub), c2);
+
+        // 5. `--keep` / `--merge` with `--recurse-submodules` refuse before mutating
+        //    parent when the submodule has dirty tracked changes, and succeed cleanly
+        //    once clean.
+        assert_cli_success(
+            &run_libra_command(&["reset", "--hard", "--recurse-submodules", &p2], root),
+            "restore P2 before keep/merge",
+        );
+        fs::write(sub.join("s.txt"), "dirty\n").expect("dirty sub");
+        let dirty_keep = run_libra_command(&["reset", "--keep", "--recurse-submodules", &p1], root);
+        assert!(
+            !dirty_keep.status.success(),
+            "reset --keep --recurse-submodules must fail when submodule is dirty"
+        );
+        assert_eq!(rev_head(root), p2, "parent HEAD must remain at P2");
+        assert_eq!(
+            fs::read_to_string(sub.join("s.txt")).expect("read dirty s.txt"),
+            "dirty\n"
+        );
+        fs::write(sub.join("s.txt"), "v2\n").expect("clean sub");
+        assert_cli_success(
+            &run_libra_command(&["reset", "--keep", "--recurse-submodules", &p1], root),
+            "clean reset --keep --recurse-submodules P1",
+        );
+        assert_eq!(rev_head(root), p1);
+        assert_eq!(rev_head(&sub), c1);
+        assert_eq!(
+            fs::read_to_string(sub.join("s.txt")).expect("read clean s.txt"),
+            "v1\n"
+        );
+        assert_cli_success(
+            &run_libra_command(&["reset", "--hard", "--recurse-submodules", &p2], root),
+            "restore P2 before uninit test",
+        );
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let unsupported =
+            run_libra_command(&["reset", "--hard", "--recurse-submodules", &p1], root);
+        assert_eq!(
+            unsupported.status.code(),
+            Some(128),
+            "non-Linux active submodule recursion must fail closed"
+        );
+        let stderr = String::from_utf8_lossy(&unsupported.stderr);
+        assert!(
+            stderr.contains("handle-anchored submodule storage recursion is not supported"),
+            "unexpected non-Linux stderr:\n{stderr}"
+        );
+        assert_eq!(rev_head(root), p2, "parent HEAD must remain at P2");
+    }
+
+    // 6. Uninitialized submodule directory (empty dir or missing dir) is skipped cleanly.
+    fs::remove_dir_all(&sub).expect("remove sub");
+    fs::create_dir_all(&sub).expect("create empty sub dir");
+    assert_cli_success(
+        &run_libra_command(&["reset", "--hard", "--recurse-submodules", &p1], root),
+        "reset --hard --recurse-submodules P1 with uninitialized sub",
+    );
+    assert_eq!(rev_head(root), p1);
+
+    // 7. Active `.git`-only submodule fails closed (exit 128) without moving parent HEAD.
+    fs::create_dir_all(sub.join(".git")).expect("create .git dir");
+    let git_only = run_libra_command(&["reset", "--hard", "--recurse-submodules", &p2], root);
+    assert_eq!(
+        git_only.status.code(),
+        Some(128),
+        "reset --hard --recurse-submodules must fail closed on .git-only submodule; stderr:\n{}",
+        String::from_utf8_lossy(&git_only.stderr)
+    );
+    assert_eq!(
+        rev_head(root),
+        p1,
+        "parent HEAD must not move when .git-only submodule preflight fails"
+    );
+}
+
+#[test]
+fn gaw02_mixed_reset_corrupt_index_fails_closed() {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+
+    fs::write(root.join("keep.txt"), "v1\n").expect("write keep.txt");
+    assert_cli_success(&run_libra_command(&["add", "keep.txt"], root), "add keep");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "add keep", "--no-verify"], root),
+        "commit keep",
+    );
+    let head_before =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], root).stdout)
+            .trim()
+            .to_string();
+
+    // Corrupt `.libra/index` on disk: mixed reset must fail closed with
+    // `LBR-REPO-002` (ResetError::IndexLoad) instead of silently treating the
+    // corrupt index as empty and overwriting it.
+    let corrupt_bytes = b"not-a-valid-index-header";
+    let index_path = root.join(".libra/index");
+    fs::write(&index_path, corrupt_bytes).expect("write corrupt index");
+
+    let out = run_libra_command(&["--json", "reset", "HEAD"], root);
+    assert_eq!(
+        out.status.code(),
+        Some(128),
+        "mixed reset on corrupt index must fail with exit 128; stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let json: serde_json::Value =
+        serde_json::from_slice(&out.stderr).expect("valid JSON error envelope");
+    assert_eq!(json["ok"], false);
+    assert_eq!(
+        json["error_code"], "LBR-REPO-002",
+        "expected RepoCorrupt (IndexLoad), got: {json}"
+    );
+    assert_eq!(
+        fs::read(&index_path).expect("read index after failed reset"),
+        corrupt_bytes,
+        "failed mixed reset must leave corrupt index untouched"
+    );
+    let head_after =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], root).stdout)
+            .trim()
+            .to_string();
+    assert_eq!(head_after, head_before, "HEAD must remain unchanged");
+
+    // Conversely, when `.libra/index` is genuinely missing (NotFound), mixed
+    // reset still succeeds and rebuilds the index from HEAD.
+    fs::remove_file(&index_path).expect("remove index");
+    assert_cli_success(
+        &run_libra_command(&["reset", "HEAD"], root),
+        "mixed reset with missing index rebuilds cleanly",
+    );
+    assert!(index_path.exists(), "rebuilt index must exist");
+    let status = run_libra_command(&["status", "--porcelain"], root);
+    assert_cli_success(&status, "status after rebuilt index");
+    assert!(
+        String::from_utf8_lossy(&status.stdout).trim().is_empty(),
+        "status should be clean after rebuilding missing index, got: {}",
+        String::from_utf8_lossy(&status.stdout)
+    );
+}
+
+/// Codex R5 #5: verify that a symlinked `.libra/index` (valid external target
+/// and dangling) and a Unix FIFO at `.libra/index` fail closed immediately
+/// without hanging across mixed reset, `--hard`, `--merge`, `--keep`, `--soft`,
+/// and pathspec reset (`reset HEAD -- a.txt`).
+#[cfg(unix)]
+#[test]
+fn gaw02_cli_reset_rejects_symlink_and_fifo_index_across_all_modes() {
+    use std::{
+        ffi::CString,
+        os::unix::{ffi::OsStrExt, fs::FileTypeExt},
+        process::Stdio,
+        time::{Duration, Instant},
+    };
+
+    fn run_libra_with_timeout(
+        args: &[&str],
+        cwd: &std::path::Path,
+        timeout: Duration,
+    ) -> std::process::Output {
+        let mut child = base_libra_command(args, cwd)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn libra binary");
+        let deadline = Instant::now() + timeout;
+        loop {
+            match child.try_wait().expect("poll libra child") {
+                Some(_) => return child.wait_with_output().expect("collect libra output"),
+                None if Instant::now() >= deadline => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!(
+                        "libra {args:?} hung for more than {timeout:?} (likely blocked on FIFO)"
+                    );
+                }
+                None => std::thread::sleep(Duration::from_millis(20)),
+            }
+        }
+    }
+
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+
+    fs::write(root.join("a.txt"), "v1\n").expect("write a.txt v1");
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], root), "add v1");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "v1", "--no-verify"], root),
+        "commit v1",
+    );
+
+    fs::write(root.join("a.txt"), "v2\n").expect("write a.txt v2");
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], root), "add v2");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "v2", "--no-verify"], root),
+        "commit v2",
+    );
+
+    let head_before =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], root).stdout)
+            .trim()
+            .to_string();
+    let index_path = root.join(".libra/index");
+    let original_index_bytes = fs::read(&index_path).expect("read original index");
+
+    let outside = tempdir().expect("outside tempdir");
+    let external_index = outside.path().join("external.index");
+    fs::write(&external_index, &original_index_bytes).expect("write external index");
+
+    let mode_invocations: &[(&str, &[&str])] = &[
+        ("mixed", &["--json", "reset", "HEAD~1"]),
+        ("hard", &["--json", "reset", "--hard", "HEAD~1"]),
+        ("merge", &["--json", "reset", "--merge", "HEAD~1"]),
+        ("keep", &["--json", "reset", "--keep", "HEAD~1"]),
+        ("soft", &["--json", "reset", "--soft", "HEAD~1"]),
+        ("pathspec", &["--json", "reset", "HEAD", "--", "a.txt"]),
+    ];
+
+    // 1. Symlink `.libra/index` pointing to a valid external index file.
+    fs::remove_file(&index_path).expect("remove real index");
+    std::os::unix::fs::symlink(&external_index, &index_path).expect("symlink index");
+
+    for (label, args) in mode_invocations {
+        let out = run_libra_with_timeout(args, root, Duration::from_secs(15));
+        assert_eq!(
+            out.status.code(),
+            Some(129),
+            "symlink index ({label}): expected exit 129 (LBR-CLI-003), stderr:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let json: serde_json::Value =
+            serde_json::from_slice(&out.stderr).expect("valid JSON error envelope");
+        assert_eq!(json["ok"], false, "symlink index ({label}): {json}");
+        assert_eq!(
+            json["error_code"], "LBR-CLI-003",
+            "symlink index ({label}): expected LBR-CLI-003, got {json}"
+        );
+        assert!(
+            json["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("refusing to reset index: index is a symbolic link"),
+            "symlink index ({label}): unexpected message {json}"
+        );
+        let head_after =
+            String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], root).stdout)
+                .trim()
+                .to_string();
+        assert_eq!(
+            head_after, head_before,
+            "symlink index ({label}): HEAD moved"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("a.txt")).expect("read a.txt"),
+            "v2\n",
+            "symlink index ({label}): worktree mutated"
+        );
+        assert_eq!(
+            fs::read(&external_index).expect("read external index"),
+            original_index_bytes,
+            "symlink index ({label}): external target mutated"
+        );
+        assert!(
+            fs::symlink_metadata(&index_path)
+                .expect("symlink metadata")
+                .file_type()
+                .is_symlink(),
+            "symlink index ({label}): symlink was replaced"
+        );
+    }
+
+    // 2. Dangling symlink `.libra/index`.
+    fs::remove_file(&index_path).expect("remove symlink");
+    std::os::unix::fs::symlink(outside.path().join("missing.index"), &index_path)
+        .expect("dangling symlink index");
+
+    for (label, args) in mode_invocations {
+        let out = run_libra_with_timeout(args, root, Duration::from_secs(15));
+        assert_eq!(
+            out.status.code(),
+            Some(129),
+            "dangling symlink ({label}): expected exit 129 (LBR-CLI-003), stderr:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let json: serde_json::Value =
+            serde_json::from_slice(&out.stderr).expect("valid JSON error envelope");
+        assert_eq!(json["ok"], false);
+        assert_eq!(
+            json["error_code"], "LBR-CLI-003",
+            "dangling symlink ({label}): expected LBR-CLI-003, got {json}"
+        );
+    }
+
+    // 3. Unix FIFO at `.libra/index` -> must fail closed immediately without blocking.
+    fs::remove_file(&index_path).expect("remove dangling symlink");
+    let c_index = CString::new(index_path.as_os_str().as_bytes()).expect("valid CString");
+    // SAFETY: `c_index` is NUL-terminated and creates a FIFO at `.libra/index`.
+    let rc = unsafe { libc::mkfifo(c_index.as_ptr(), 0o600) };
+    assert_eq!(rc, 0, "mkfifo failed: {}", std::io::Error::last_os_error());
+
+    for (label, args) in mode_invocations {
+        let out = run_libra_with_timeout(args, root, Duration::from_secs(15));
+        assert_eq!(
+            out.status.code(),
+            Some(128),
+            "FIFO index ({label}): expected exit 128, stderr:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let json: serde_json::Value =
+            serde_json::from_slice(&out.stderr).expect("valid JSON error envelope");
+        assert_eq!(json["ok"], false, "FIFO index ({label}): {json}");
+        assert_eq!(
+            json["error_code"], "LBR-REPO-002",
+            "FIFO index ({label}): expected LBR-REPO-002, got {json}"
+        );
+        assert!(
+            json["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("not a regular file"),
+            "FIFO index ({label}): expected 'not a regular file', got {json}"
+        );
+        let head_after =
+            String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], root).stdout)
+                .trim()
+                .to_string();
+        assert_eq!(head_after, head_before, "FIFO index ({label}): HEAD moved");
+        assert_eq!(
+            fs::read_to_string(root.join("a.txt")).expect("read a.txt"),
+            "v2\n",
+            "FIFO index ({label}): worktree mutated"
+        );
+        assert!(
+            fs::symlink_metadata(&index_path)
+                .expect("fifo metadata")
+                .file_type()
+                .is_fifo(),
+            "FIFO index ({label}): FIFO was replaced"
+        );
+    }
+}
+
+/// Codex R8 P1: CLI end-to-end verification that a pre-existing
+/// `.libra/index.lock` causes both `libra reset --hard` and `libra reset --mixed`
+/// to fail closed with a clear error, leaving `.libra/index`, `HEAD`, the
+/// worktree, and the pre-existing `.libra/index.lock` completely untouched.
+/// Once `.libra/index.lock` is removed, `libra reset --hard` succeeds and
+/// leaves no stale `.libra/index.lock` behind.
+#[test]
+fn test_reset_cli_respects_git_index_lock_hard_and_mixed() {
+    let repo = tempdir().expect("tempdir");
+    let root = repo.path();
+
+    assert!(
+        run_libra_command(&["init", "-q", "--initial-branch=main"], root)
+            .status
+            .success()
+    );
+    assert!(
+        run_libra_command(&["config", "user.name", "Tester"], root)
+            .status
+            .success()
+    );
+    assert!(
+        run_libra_command(&["config", "user.email", "tester@example.com"], root)
+            .status
+            .success()
+    );
+
+    fs::write(root.join("a.txt"), "v1\n").expect("write a.txt v1");
+    assert!(run_libra_command(&["add", "a.txt"], root).status.success());
+    assert!(
+        run_libra_command(&["commit", "-m", "c1", "--no-verify"], root)
+            .status
+            .success()
+    );
+    let c1 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], root).stdout)
+        .trim()
+        .to_string();
+
+    fs::write(root.join("a.txt"), "v2\n").expect("write a.txt v2");
+    assert!(run_libra_command(&["add", "a.txt"], root).status.success());
+    assert!(
+        run_libra_command(&["commit", "-m", "c2", "--no-verify"], root)
+            .status
+            .success()
+    );
+    let c2 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], root).stdout)
+        .trim()
+        .to_string();
+    assert_ne!(c1, c2);
+
+    let index_path = root.join(".libra/index");
+    let lock_path = root.join(".libra/index.lock");
+    let index_before = fs::read(&index_path).expect("read original .libra/index");
+    let sentinel = b"external-git-index-lock\n";
+    fs::write(&lock_path, sentinel).expect("create pre-existing .libra/index.lock");
+
+    for (label, args) in [
+        ("hard", &["reset", "--hard", "HEAD~1"][..]),
+        ("mixed", &["reset", "--mixed", "HEAD~1"][..]),
+    ] {
+        let out = run_libra_command(args, root);
+        assert!(
+            !out.status.success(),
+            "mode {label}: expected failure when .libra/index.lock exists"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("index.lock") && stderr.contains("File exists"),
+            "mode {label}: expected clear index.lock error on stderr, got:\n{stderr}"
+        );
+        assert_eq!(
+            fs::read(&index_path).expect("read .libra/index after refusal"),
+            index_before,
+            "mode {label}: .libra/index must remain byte-for-byte unchanged"
+        );
+        assert_eq!(
+            fs::read(&lock_path).expect("read .libra/index.lock after refusal"),
+            sentinel,
+            "mode {label}: pre-existing .libra/index.lock must remain intact"
+        );
+        let head_after =
+            String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], root).stdout)
+                .trim()
+                .to_string();
+        assert_eq!(head_after, c2, "mode {label}: HEAD must remain unchanged");
+        assert_eq!(
+            fs::read_to_string(root.join("a.txt")).expect("read a.txt"),
+            "v2\n",
+            "mode {label}: worktree file must remain unchanged"
+        );
+    }
+
+    // Remove external `.libra/index.lock` and verify `reset --hard HEAD~1`
+    // succeeds cleanly without leaving a stale `.libra/index.lock`.
+    fs::remove_file(&lock_path).expect("remove external .libra/index.lock");
+    let ok = run_libra_command(&["reset", "--hard", "HEAD~1"], root);
+    assert!(
+        ok.status.success(),
+        "reset --hard HEAD~1 must succeed after removing .libra/index.lock; stderr:\n{}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    let head_final =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], root).stdout)
+            .trim()
+            .to_string();
+    assert_eq!(head_final, c1, "HEAD must advance to c1 after reset --hard");
+    assert_eq!(
+        fs::read_to_string(root.join("a.txt")).expect("read a.txt after reset"),
+        "v1\n",
+        "worktree must reflect c1 after reset --hard"
+    );
+    assert!(
+        !lock_path.exists(),
+        "successful reset --hard must not leave a stale .libra/index.lock behind"
+    );
+}
+
+/// CSR2-14 (`t/t7104-reset-hard.sh#2-#3`, TC-2555..2556):
+/// `reset --hard` restores an unmerged stage-2 file (or symlink) `hello` over
+/// a non-empty non-submodule directory `hello/` (including nested subdirs and
+/// untracked files), keeps index/cache-tree consistent, and refuses to delete
+/// a directory containing nested `.git` / `.libra` repository metadata.
+#[test]
+fn reset_hard_replaces_non_empty_dir_over_unmerged_stage2_t7104_csr214() {
+    // 1. Exact `t7104#2-#3` scenario: unmerged D/F conflict leaves `hello` in stage 2
+    //    and non-empty directory `hello/` on disk -> `reset --hard` replaces `hello/`
+    //    with file `hello`, and `add before hello later && write-tree` matches `HEAD^{tree}`.
+    let repo = tempdir().expect("tempdir");
+    let root = repo.path();
+    init_repo_via_cli(root);
+    configure_identity_via_cli(root);
+
+    fs::write(root.join("before"), "before\n").unwrap();
+    fs::write(root.join("hello"), "hello file\n").unwrap();
+    fs::write(root.join("later"), "later\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "-A"], root), "add base");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "base", "--no-verify"], root),
+        "commit base",
+    );
+
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "side"], root),
+        "switch side",
+    );
+    assert_cli_success(&run_libra_command(&["rm", "hello"], root), "rm hello");
+    fs::create_dir_all(root.join("hello/sub")).unwrap();
+    fs::write(root.join("hello/world"), "world\n").unwrap();
+    fs::write(root.join("hello/sub/deep"), "deep\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "-A"], root), "add side");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "hello becomes dir", "--no-verify"], root),
+        "commit side",
+    );
+
+    assert_cli_success(&run_libra_command(&["switch", "main"], root), "switch main");
+    fs::write(root.join("hello"), "hello modified on main\n").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["add", "hello"], root),
+        "add modified hello",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "modify hello", "--no-verify"], root),
+        "commit main",
+    );
+    let head_tree =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD^{tree}"], root).stdout)
+            .trim()
+            .to_string();
+
+    // Merge creates a file/directory conflict where `hello` has stage 2 and `hello/` dir exists.
+    let merge_out = run_libra_command(&["merge", "side"], root);
+    assert!(!merge_out.status.success(), "D/F merge must conflict");
+    // Also place an untracked file inside the blocking `hello/` directory.
+    fs::create_dir_all(root.join("hello/untracked_sub")).unwrap();
+    fs::write(root.join("hello/untracked_sub/junk"), "junk\n").unwrap();
+
+    let reset_out = run_libra_command(&["reset", "--hard"], root);
+    assert_cli_success(&reset_out, "t7104 reset --hard over non-empty hello/");
+
+    let meta = fs::symlink_metadata(root.join("hello")).expect("lstat hello");
+    assert!(
+        meta.is_file(),
+        "hello must be a regular file after reset --hard"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("hello")).unwrap(),
+        "hello modified on main\n"
+    );
+    assert_cli_success(
+        &run_libra_command(&["add", "before", "hello", "later"], root),
+        "add before hello later",
+    );
+    let written_tree = String::from_utf8_lossy(&run_libra_command(&["write-tree"], root).stdout)
+        .trim()
+        .to_string();
+    assert_eq!(
+        written_tree, head_tree,
+        "t7104#3: write-tree after reset --hard must match HEAD^{{tree}}"
+    );
+
+    // 2. Symlink target replacing a non-empty blocking directory.
+    #[cfg(unix)]
+    {
+        let repo_sym = tempdir().expect("tempdir sym");
+        let r = repo_sym.path();
+        init_repo_via_cli(r);
+        configure_identity_via_cli(r);
+        std::os::unix::fs::symlink("dest", r.join("hello")).unwrap();
+        assert_cli_success(&run_libra_command(&["add", "hello"], r), "add symlink");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "symlink hello", "--no-verify"], r),
+            "commit symlink",
+        );
+        fs::remove_file(r.join("hello")).unwrap();
+        fs::create_dir_all(r.join("hello/nested")).unwrap();
+        fs::write(r.join("hello/nested/file"), "x\n").unwrap();
+
+        assert_cli_success(
+            &run_libra_command(&["reset", "--hard"], r),
+            "reset --hard symlink over non-empty dir",
+        );
+        assert!(
+            fs::symlink_metadata(r.join("hello"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read_link(r.join("hello")).unwrap(), Path::new("dest"));
+    }
+
+    // 3. Safety invariant: a blocking directory containing nested `.git` or `.libra`
+    //    must be REFUSED rather than silently deleted.
+    for marker in [".git", ".libra"] {
+        let repo_nested = tempdir().expect("tempdir nested");
+        let r = repo_nested.path();
+        init_repo_via_cli(r);
+        configure_identity_via_cli(r);
+        fs::write(r.join("hello"), "tracked\n").unwrap();
+        assert_cli_success(&run_libra_command(&["add", "hello"], r), "add hello");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "hello", "--no-verify"], r),
+            "commit hello",
+        );
+        fs::remove_file(r.join("hello")).unwrap();
+        fs::create_dir_all(r.join("hello").join(marker)).unwrap();
+        fs::write(r.join("hello").join(marker).join("sentinel"), "precious\n").unwrap();
+
+        let refused = run_libra_command(&["reset", "--hard"], r);
+        assert!(
+            !refused.status.success(),
+            "reset --hard must refuse deleting nested repo directory with {marker}"
+        );
+        assert_eq!(
+            fs::read_to_string(r.join("hello").join(marker).join("sentinel")).unwrap(),
+            "precious\n",
+            "nested {marker} sentinel must survive refusal"
+        );
+    }
+}
+
+fn gaw05_init_t4151_base_repo() -> (tempfile::TempDir, String) {
+    let repo = tempdir().expect("create t4151 repo");
+    let p = repo.path();
+    init_repo_via_cli(p);
+    configure_identity_via_cli(p);
+    fs::write(p.join("file-1"), "1-base\n").expect("write file-1");
+    fs::write(p.join("file-2"), "2-base\n").expect("write file-2");
+    assert_cli_success(&run_libra_command(&["add", "."], p), "add base");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "initial", "--no-verify"], p),
+        "commit initial",
+    );
+    let base = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+    (repo, base)
+}
+
+#[test]
+fn gaw05_t4151_12_unborn_orphan_reset_am_3way_conflict_and_abort() {
+    let (repo, _base) = gaw05_init_t4151_base_repo();
+    let p = repo.path();
+
+    fs::write(p.join("file-1"), "1-changed\n").expect("write file-1");
+    assert_cli_success(&run_libra_command(&["add", "file-1"], p), "add file-1");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "change file-1", "--no-verify"], p),
+        "commit change",
+    );
+    let fp = run_libra_command(&["format-patch", "-1", "--stdout", "HEAD"], p);
+    assert_cli_success(&fp, "format-patch");
+    let patch_dir = tempdir().expect("patch dir");
+    let patch_file = patch_dir.path().join("0001-change.patch");
+    fs::write(&patch_file, &fp.stdout).expect("write patch");
+
+    // 1. Exact upstream t4151#12 (TC-0081): checkout -f --orphan, reset, am -3.
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-f", "--orphan", "orphan"], p),
+        "checkout -f --orphan orphan",
+    );
+    assert_cli_success(&run_libra_command(&["reset"], p), "unborn mixed reset");
+    let staged = run_libra_command(&["ls-files"], p);
+    assert_cli_success(&staged, "ls-files after unborn reset");
+    assert!(
+        staged.stdout.is_empty(),
+        "index must be empty after unborn reset"
+    );
+
+    let am = run_libra_command(&["am", "-3", patch_file.to_str().unwrap()], p);
+    assert!(
+        !am.status.success(),
+        "am -3 must stop on conflict/overwrite on unborn branch"
+    );
+    assert_eq!(
+        fs::read_to_string(p.join("file-1")).expect("read file-1"),
+        "1-changed\n",
+        "untracked file-1 must not be overwritten"
+    );
+    let abort = run_libra_command(&["am", "--abort"], p);
+    assert_cli_success(&abort, "am --abort on unborn branch");
+    assert!(
+        !run_libra_command(&["rev-parse", "HEAD"], p)
+            .status
+            .success(),
+        "HEAD must stay unborn after abort"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["symbolic-ref", "HEAD"], p).stdout).trim(),
+        "refs/heads/orphan"
+    );
+    assert_eq!(
+        fs::read_to_string(p.join("file-1")).expect("read file-1 after abort"),
+        "1-changed\n",
+        "pre-existing untracked file-1 must survive abort"
+    );
+
+    // 2. Clean-worktree unborn variant: remove file-1, am -3 pauses, am --abort restores unborn state.
+    fs::remove_file(p.join("file-1")).expect("remove file-1");
+    let am2 = run_libra_command(&["am", "-3", patch_file.to_str().unwrap()], p);
+    assert!(
+        !am2.status.success(),
+        "am -3 must pause when target missing on unborn branch"
+    );
+    assert_cli_success(
+        &run_libra_command(&["am", "--abort"], p),
+        "abort second unborn am",
+    );
+    assert!(
+        !run_libra_command(&["rev-parse", "HEAD"], p)
+            .status
+            .success()
+    );
+}
+
+#[test]
+fn gaw05_t4151_17_and_18_am_skip_and_abort_preserve_index_stat_info() {
+    use std::time::{Duration, UNIX_EPOCH};
+
+    let (repo, base) = gaw05_init_t4151_base_repo();
+    let p = repo.path();
+
+    fs::write(p.join("file-1"), "1-patch\n").expect("write patch");
+    assert_cli_success(&run_libra_command(&["add", "file-1"], p), "add");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "patch file-1", "--no-verify"], p),
+        "commit patch",
+    );
+    let fp = run_libra_command(&["format-patch", "-1", "--stdout", "HEAD"], p);
+    assert_cli_success(&fp, "format-patch");
+    let patch_dir = tempdir().expect("patch dir");
+    let patch_file = patch_dir.path().join("0001.patch");
+    fs::write(&patch_file, &fp.stdout).expect("write patch");
+
+    assert_cli_success(
+        &run_libra_command(&["reset", "--hard", &base], p),
+        "reset base",
+    );
+    fs::write(p.join("file-1"), "1-diverged\n").expect("write diverged");
+    assert_cli_success(&run_libra_command(&["add", "file-1"], p), "add diverged");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "diverge file-1", "--no-verify"], p),
+        "commit diverged",
+    );
+
+    // Pin file-2 mtime to a fixed past epoch timestamp and refresh the index.
+    let fixed_mtime = UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+    fs::File::options()
+        .write(true)
+        .open(p.join("file-2"))
+        .expect("open file-2")
+        .set_modified(fixed_mtime)
+        .expect("set file-2 mtime");
+    assert_cli_success(
+        &run_libra_command(&["update-index", "--refresh"], p),
+        "update-index --refresh",
+    );
+    let idx_before = git_internal::internal::index::Index::load(p.join(".libra/index"))
+        .expect("load index before");
+    let entry_before = idx_before.get("file-2", 0).expect("file-2 entry before");
+    let before_mtime = entry_before.mtime.clone();
+    let before_ctime = entry_before.ctime.clone();
+
+    // t4151#17 (TC-0098): `am --skip` preserves index stat info on file-2.
+    assert!(
+        !run_libra_command(&["am", patch_file.to_str().unwrap()], p)
+            .status
+            .success()
+    );
+    assert_cli_success(&run_libra_command(&["am", "--skip"], p), "am --skip");
+    let idx_after_skip = git_internal::internal::index::Index::load(p.join(".libra/index"))
+        .expect("load index after skip");
+    let entry_after_skip = idx_after_skip
+        .get("file-2", 0)
+        .expect("file-2 entry after skip");
+    assert_eq!(
+        entry_after_skip.mtime, before_mtime,
+        "am --skip must preserve mtime"
+    );
+    assert_eq!(
+        entry_after_skip.ctime, before_ctime,
+        "am --skip must preserve ctime"
+    );
+    assert_cli_success(
+        &run_libra_command(&["diff-files", "--exit-code", "--quiet"], p),
+        "diff-files clean after am --skip",
+    );
+
+    // t4151#18 (TC-0111): `am --abort` preserves index stat info on file-2.
+    assert!(
+        !run_libra_command(&["am", patch_file.to_str().unwrap()], p)
+            .status
+            .success()
+    );
+    assert_cli_success(&run_libra_command(&["am", "--abort"], p), "am --abort");
+    let idx_after_abort = git_internal::internal::index::Index::load(p.join(".libra/index"))
+        .expect("load index after abort");
+    let entry_after_abort = idx_after_abort
+        .get("file-2", 0)
+        .expect("file-2 entry after abort");
+    assert_eq!(
+        entry_after_abort.mtime, before_mtime,
+        "am --abort must preserve mtime"
+    );
+    assert_eq!(
+        entry_after_abort.ctime, before_ctime,
+        "am --abort must preserve ctime"
+    );
+    assert_cli_success(
+        &run_libra_command(&["diff-files", "--exit-code", "--quiet"], p),
+        "diff-files clean after am --abort",
+    );
+}
+
+#[test]
+fn gaw05_t4151_19_am_abort_fails_cleanly_keeping_blocking_dir() {
+    let (repo, base) = gaw05_init_t4151_base_repo();
+    let p = repo.path();
+
+    // Patch 1 modifies file-2; Patch 2 modifies file-1 (will conflict).
+    fs::write(p.join("file-2"), "2-from-patch1\n").expect("write file-2");
+    assert_cli_success(&run_libra_command(&["add", "file-2"], p), "add p1");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "patch 1", "--no-verify"], p),
+        "commit p1",
+    );
+    fs::write(p.join("file-1"), "1-from-patch2\n").expect("write file-1");
+    assert_cli_success(&run_libra_command(&["add", "file-1"], p), "add p2");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "patch 2", "--no-verify"], p),
+        "commit p2",
+    );
+    let mbox = run_libra_command(&["format-patch", "--stdout", &format!("{base}..HEAD")], p);
+    assert_cli_success(&mbox, "format-patch series");
+    let patch_dir = tempdir().expect("patch dir");
+    let series = patch_dir.path().join("series.mbox");
+    fs::write(&series, &mbox.stdout).expect("write series");
+
+    // Diverge file-1 so patch 1 applies and patch 2 pauses.
+    assert_cli_success(
+        &run_libra_command(&["reset", "--hard", &base], p),
+        "reset base",
+    );
+    fs::write(p.join("file-1"), "1-diverged\n").expect("write diverged");
+    assert_cli_success(&run_libra_command(&["add", "file-1"], p), "add diverged");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "diverged", "--no-verify"], p),
+        "commit diverged",
+    );
+    let pre_am_head = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+
+    assert!(
+        !run_libra_command(&["am", series.to_str().unwrap()], p)
+            .status
+            .success()
+    );
+    let paused_head = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+    assert_ne!(
+        paused_head, pre_am_head,
+        "patch 1 must have committed before patch 2 paused"
+    );
+
+    // Replace file-2 with a directory `file-2/` containing user data (t4151#19 / TC-0084).
+    fs::remove_file(p.join("file-2")).expect("rm file-2");
+    fs::create_dir_all(p.join("file-2")).expect("mkdir file-2");
+    fs::write(p.join("file-2/keep.txt"), "precious\n").expect("write keep.txt");
+
+    let blocked = run_libra_command(&["am", "--abort"], p);
+    assert_eq!(
+        blocked.status.code(),
+        Some(128),
+        "am --abort must fail cleanly when blocked by file-2/"
+    );
+    assert_eq!(
+        fs::read_to_string(p.join("file-2/keep.txt")).expect("keep.txt preserved"),
+        "precious\n"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout).trim(),
+        paused_head,
+        "HEAD must stay unchanged when clean_index fails"
+    );
+
+    // Once blocking directory is removed and file-2 restored to paused HEAD, abort succeeds.
+    fs::remove_dir_all(p.join("file-2")).expect("remove blocking dir");
+    fs::write(p.join("file-2"), "2-from-patch1\n").expect("restore p1 file-2");
+    assert_cli_success(
+        &run_libra_command(&["am", "--abort"], p),
+        "abort after clearing blocker",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout).trim(),
+        pre_am_head
+    );
+    assert_eq!(
+        fs::read_to_string(p.join("file-2")).expect("restored base file-2"),
+        "2-base\n"
+    );
+}
+
+#[test]
+fn gaw05_t4151_20_am_abort_cleans_new_file_keeping_modified_file_2() {
+    let (repo, base) = gaw05_init_t4151_base_repo();
+    let p = repo.path();
+
+    // Patch 1 adds `new-file` (leaving `file-2` untouched); Patch 2 conflicts on `file-1`.
+    fs::write(p.join("new-file"), "brand-new\n").expect("write new-file");
+    assert_cli_success(&run_libra_command(&["add", "new-file"], p), "add new-file");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "add new-file", "--no-verify"], p),
+        "commit p1",
+    );
+    fs::write(p.join("file-1"), "1-from-patch2\n").expect("write file-1");
+    assert_cli_success(&run_libra_command(&["add", "file-1"], p), "add p2");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "patch 2", "--no-verify"], p),
+        "commit p2",
+    );
+    let mbox = run_libra_command(&["format-patch", "--stdout", &format!("{base}..HEAD")], p);
+    assert_cli_success(&mbox, "format-patch series");
+    let patch_dir = tempdir().expect("patch dir");
+    let series = patch_dir.path().join("series.mbox");
+    fs::write(&series, &mbox.stdout).expect("write series");
+
+    assert_cli_success(
+        &run_libra_command(&["reset", "--hard", &base], p),
+        "reset base",
+    );
+    fs::write(p.join("file-1"), "1-diverged\n").expect("write diverged");
+    assert_cli_success(&run_libra_command(&["add", "file-1"], p), "add diverged");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "diverged", "--no-verify"], p),
+        "commit diverged",
+    );
+    let pre_am_head = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+
+    assert!(
+        !run_libra_command(&["am", series.to_str().unwrap()], p)
+            .status
+            .success()
+    );
+    assert!(
+        p.join("new-file").exists(),
+        "patch 1 must have created new-file"
+    );
+
+    // Modify untouched file-2 locally while paused (t4151#20 / TC-0085).
+    fs::write(p.join("file-2"), "2-local-edit\n").expect("edit file-2");
+
+    assert_cli_success(&run_libra_command(&["am", "--abort"], p), "am --abort");
+    assert!(
+        !p.join("new-file").exists(),
+        "new-file from patch 1 must be removed"
+    );
+    assert_eq!(
+        fs::read_to_string(p.join("file-2")).expect("read file-2"),
+        "2-local-edit\n",
+        "local edit on untouched file-2 must be preserved"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout).trim(),
+        pre_am_head,
+        "HEAD must return to pre-am commit"
+    );
+}
+
+/// GIC-17 (#987 / TC-2569 / `t7103-reset-bare.sh#7`): `GIT_DIR` + `GIT_WORK_TREE`
+/// (and `--git-dir` + `--work-tree`) override `core.bare=true` so `reset --hard`
+/// populates the explicit worktree instead of failing with `WorkTreeRequired`.
+///
+/// Requires the coordinator `src/command/reset.rs` join-pass routing
+/// `reset::is_bare_repository()` through `util::is_effective_bare_repository()`.
+#[test]
+fn gic17_tc2569_reset_hard_with_explicit_work_tree_over_core_bare() {
+    let root = tempdir().expect("tempdir");
+    let src = root.path().join("src");
+    init_repo_via_cli(&src);
+    configure_identity_via_cli(&src);
+    fs::write(src.join("file"), "hello bare worktree\n").expect("write file");
+    assert_cli_success(&run_libra_command(&["add", "file"], &src), "add file");
+    assert_cli_success(
+        &run_libra_command(
+            &["commit", "-m", "initial bare commit", "--no-verify"],
+            &src,
+        ),
+        "commit initial",
+    );
+
+    let bare = root.path().join("bare.libra");
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "clone",
+                "--bare",
+                src.to_str().expect("utf-8 src"),
+                bare.to_str().expect("utf-8 bare"),
+            ],
+            root.path(),
+        ),
+        "clone --bare",
+    );
+
+    // Without GIT_WORK_TREE / --work-tree, bare `reset --hard` must still fail.
+    let bare_refusal = run_libra_command(&["reset", "--hard"], &bare);
+    assert!(!bare_refusal.status.success());
+    let bare_stderr = String::from_utf8_lossy(&bare_refusal.stderr);
+    assert!(
+        bare_stderr.contains("this operation must be run in a work tree"),
+        "expected WorkTreeRequired without GIT_WORK_TREE, got:\n{bare_stderr}"
+    );
+
+    // 1. Env vars: `GIT_WORK_TREE=$PWD/wt_env GIT_DIR=$PWD/bare.libra libra reset --hard`
+    let wt_env = root.path().join("wt_env");
+    fs::create_dir_all(&wt_env).expect("mkdir wt_env");
+    let env_reset = run_libra_command_with_env(
+        &["reset", "--hard"],
+        root.path(),
+        &[
+            ("GIT_DIR", bare.to_str().expect("utf-8 bare")),
+            ("GIT_WORK_TREE", wt_env.to_str().expect("utf-8 wt_env")),
+        ],
+    );
+    assert_cli_success(&env_reset, "TC-2569 env GIT_WORK_TREE reset --hard");
+    let env_stdout = String::from_utf8_lossy(&env_reset.stdout);
+    assert!(
+        env_stdout.contains("HEAD is now at") && env_stdout.contains("initial bare commit"),
+        "unexpected reset --hard stdout:\n{env_stdout}"
+    );
+    assert_eq!(
+        fs::read_to_string(wt_env.join("file")).expect("read wt_env/file"),
+        "hello bare worktree\n"
+    );
+
+    let env_status = run_libra_command_with_env(
+        &["status", "--short", "--no-branch"],
+        root.path(),
+        &[
+            ("GIT_DIR", bare.to_str().expect("utf-8 bare")),
+            ("GIT_WORK_TREE", wt_env.to_str().expect("utf-8 wt_env")),
+        ],
+    );
+    assert_cli_success(&env_status, "status after TC-2569 env reset --hard");
+    assert!(
+        String::from_utf8_lossy(&env_status.stdout)
+            .trim()
+            .is_empty(),
+        "expected clean status after reset --hard, got:\n{}",
+        String::from_utf8_lossy(&env_status.stdout)
+    );
+
+    // 2. CLI flags: `libra --git-dir=<bare> --work-tree=<wt_cli> reset --hard`
+    let wt_cli = root.path().join("wt_cli");
+    fs::create_dir_all(&wt_cli).expect("mkdir wt_cli");
+    let cli_reset = run_libra_command(
+        &[
+            "--git-dir",
+            bare.to_str().expect("utf-8 bare"),
+            "--work-tree",
+            wt_cli.to_str().expect("utf-8 wt_cli"),
+            "reset",
+            "--hard",
+        ],
+        root.path(),
+    );
+    assert_cli_success(&cli_reset, "TC-2569 CLI --work-tree reset --hard");
+    let cli_stdout = String::from_utf8_lossy(&cli_reset.stdout);
+    assert!(
+        cli_stdout.contains("HEAD is now at") && cli_stdout.contains("initial bare commit"),
+        "unexpected CLI reset --hard stdout:\n{cli_stdout}"
+    );
+    assert_eq!(
+        fs::read_to_string(wt_cli.join("file")).expect("read wt_cli/file"),
+        "hello bare worktree\n"
     );
 }

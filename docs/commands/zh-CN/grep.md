@@ -20,8 +20,11 @@ libra grep -f <file> [<rev>...] [[--] <path>...]
 
 `--` 之前的参数按 Git 规则从左到右解析为修订（提交、自动剥离的附注 tag、树对象、`<rev>:<path>` 树与 blob）：
 - 给出 `--` 时，`--` 前每个参数都必须解析为修订（否则报 `unable to resolve revision: <arg>`），`--` 后参数为 pathspec 且不校验存在性。
-- 未给 `--` 时，同时可解析为修订且在工作树中存在的参数报 `ambiguous argument '<arg>': both revision and filename`（请用 `--` 分隔）；首个非修订参数起进入路径段，未分隔的路径须存在或具有未转义通配符/长魔法，否则首个路径报 `ambiguous argument '<arg>': unknown revision or path not in the working tree.`，后续路径（或 `--no-index`/`--untracked` 下任意路径）报 `<arg>: no such path in the working tree.`。
-- 位置修订不能与 `--cached`（`both --cached and trees are given`）、`--tree`（`--tree cannot be used with revision arguments`）或 `--no-index`/`--untracked`（`--no-index or --untracked cannot be used with revs`）同用。表达式选项（`-e`/`--regexp`/`-f`/`--file`）须出现在位置参数之前。
+- 未给 `--` 时，同时可解析为修订且在工作树中存在的参数报 `ambiguous argument '<arg>': both revision and filename`（请用 `--` 分隔）；首个非修订参数起进入路径段，未分隔的路径须存在或具有未转义通配符/长魔法，否则首个路径报 `ambiguous argument '<arg>': unknown revision or path not in the working tree.`，后续路径（或 `--no-index`/`--untracked` 下任意路径）报 `<arg>: no such path in the working tree.`（`--no-index`/`--untracked` 下按 Git `verify_filename` 以退出码 `128` 拒绝）。
+- 位置修订不能与 `--cached`（`both --cached and trees are given`）、`--tree`（`--tree cannot be used with revision arguments`）或 `--no-index`/`--untracked`（`--no-index or --untracked cannot be used with revs`，退出码 `128`；`--no-index`/`--untracked` 下 `--` 之前出现任何位置参数均直接拒绝）同用。表达式选项（`-e`/`--regexp`/`-f`/`--file`）须出现在位置参数之前。
+- 在 `--no-index` 模式下，所有 pathspec 必须位于搜索目录树边界内（仓库内为工作树根，仓库外为当前工作目录）；`..`、`../tig` 等越界路径以 `'<path>' is outside the directory tree`（`LBR-CLI-002`，退出码 `128`，零 stdout）拒绝。目录遍历固定目录描述符（`beneath`），绝不跟随符号链接（symbolic link），打开前跳过 FIFO/套接字/设备不阻塞，并以 512 KiB 上限有界读取常规文件（Windows 运行时并发 junction 替换见 `DEFER-GR-02`，类型预检与打开之间的残余窗口说明见 `DEFER-GR-04`）。
+- 在工作树模式下，索引中存在但已从磁盘删除的已跟踪文件（`NotFound`）静默跳过，不再向 stderr 打印 `failed to stat` 告警，JSON `warnings` 保持为空数组；非 `NotFound` 读取错误（如权限拒绝）仍输出含路径的告警。
+- 人读输出按 `core.quotePath`（默认 `true`）对含特殊字符（如双引号或控制字符）的文件名执行 Git C-quoting 转义（`<rev>:` 前缀留在引号外）；`-z`/`--null` 输出原始未转义路径并以 NUL 分隔。
 
 可以通过多个 `-e` 标志提供多个模式，或通过 `-f` 从文件读取。存在多个活动模式时，只要某个文件至少有一行匹配任一模式，该文件即匹配（OR 语义）。使用 `--all-match` 时，只有每个模式都至少在该文件中匹配一次，文件才会被包含（模式之间的 AND 语义，不是行之间的 AND）。
 
@@ -33,7 +36,7 @@ libra grep -f <file> [<rev>...] [[--] <path>...]
 
 当 stdout 被管道连接且下游命令提前退出时，`libra grep` 会静默正常结束，不打印 panic/backtrace 或 `Broken pipe` 诊断。
 
-退出码遵循 Git 的 grep 合同：有匹配时退出 0；没有选中匹配时退出 1，且不打印错误诊断；grep 命令错误（例如无效正则、不支持的 `-P`、缺失 pattern 文件或无效 `--tree` 修订）退出 2。仓库模式在 Libra 仓库外运行等仓库预检错误仍使用标准 Libra fatal 退出码。
+退出码遵循 Git 的 grep 合同：有匹配时退出 0；没有选中匹配时退出 1，且不打印错误诊断；grep 命令错误（例如无效正则、缺失 pattern 文件或无效 `--tree` 修订）退出 2；对齐 Git 的 128 拒绝路径（`-O` 非工作树、`--no-index`/`--untracked` 修订/缺失/越界路径、布尔模式表达式语法错误以及无效 `color.grep.<slot>` 值）退出 128。仓库模式在 Libra 仓库外运行等仓库预检错误仍使用标准 Libra fatal 退出码。
 
 ## 模式表达式
 
@@ -42,7 +45,7 @@ libra grep -f <file> [<rev>...] [[--] <path>...]
 - **优先级：** `--not`（可重复，如 `--not --not`）> `--and` > `--or`。相邻模式之间为隐式 `--or`；开头或结尾的 `--or` 被忽略；仅给 `--or` 而无其它有效记号时，第一个位置参数仍作模式。
 - **整式取反（`-v`）：** 对整个表达式的求值结果取反。
 - **文件级 `--all-match`：** 沿顶层右结合 OR 树的右脊收集要求，每项须在文件中至少有一行命中才输出该文件命中行；位于左侧的括号组算一项，而唯一或最右侧的括号组会展开到右脊（与 Git 一致）。
-- **语法错误：** 下列 7 类错误均在搜索前以 `LBR-CLI-002`、退出码 2（Git 为 128）拒绝并零输出：`--and not preceded by pattern expression`、`--and not followed by pattern expression`、`--not not followed by pattern expression`、`--not followed by non pattern expression`、`unmatched ( for expression group`、`incomplete pattern expression group: )`、`option '<op>' must come before non-option arguments`。
+- **语法错误：** 下列 7 类错误均在搜索前以 `LBR-CLI-002`、退出码 `128`（与 Git 2.56.0 一致）拒绝并零输出：`--and not preceded by pattern expression`、`--and not followed by pattern expression`、`--not not followed by pattern expression`、`--not followed by non pattern expression`、`unmatched ( for expression group`、`incomplete pattern expression group: )`、`option '<op>' must come before non-option arguments`。
 
 ## 选项
 
@@ -60,7 +63,12 @@ libra grep -f <file> [<rev>...] [[--] <path>...]
 | 显示函数 | `-p` | `--show-function` | 在每个匹配行前输出最近的函数头，格式 `<path>=<header>`。 |
 | 函数上下文 | `-W` | `--function-context` | 输出匹配所在函数的完整范围（函数头 `=`、非匹配行 `-`、匹配行 `:`）。 |
 | 数字上下文 | `-<n>` | | 等价于 `-C <n>`（`-1`..`-9`），后出现的上下文标志生效。 |
-| Fixed string | `-F` | `--fixed-strings` | 将模式视为字面字符串，而不是正则表达式。 |
+| Fixed string | `-F` | `--fixed-strings` | 将模式视为字面字符串，而不是正则表达式；与 `-E`/`-G`/`-P` 互覆盖（后出现者生效）。 |
+| Basic regexp | `-G` | `--basic-regexp` | 使用 POSIX 基本正则表达式（BRE：`+`、`?`、`|`、`(`、`)` 未转义时为字面字符；方括号表达式如 `[\d]`、`[\w]` 按 POSIX 把 `\` 视为字面反斜杠）；与 `-E`/`-F`/`-P` 互覆盖（后出现者生效），亦可通过 `grep.patternType=basic` 配置。 |
+| Extended regexp | `-E` | `--extended-regexp` | 使用 POSIX 扩展正则表达式（ERE；`grep.patternType` 与 `grep.extendedRegexp` 未配置时的 Libra 默认方言；方括号表达式如 `[\d]`、`[\w]` 按 POSIX 把 `\` 视为字面反斜杠）；与 `-F`/`-G`/`-P` 互覆盖（后出现者生效）。 |
+| Perl regexp | `-P` | `--perl-regexp` | 经 `fancy-regex` 使用 Perl 兼容正则（支持环视、反向引用及 PCRE 字符类如 `[\d]`）；与 `-E`/`-F`/`-G` 互覆盖（后出现者生效）。 |
+| 不显示文件名 | `-h` | `--no-filename` | 隐藏匹配行与 `--count` 输出中的文件名（及 `<rev>:`）前缀；与 `-H`/`--with-filename` 互覆盖（后出现者生效）；不影响 `--heading` 标题行。查看帮助请使用 `--help`（`-h` 已绑定至 `--no-filename`）。 |
+| 显示文件名 | `-H` | `--with-filename` | 显示每个匹配的文件名前缀（默认）；与 `-h`/`--no-filename` 互覆盖（后出现者生效）。 |
 | 文本模式（二进制） | `-a` | `--text` | 将二进制文件当作文本搜索，而不是输出 `Binary file <path> matches`。与 `-I` 互覆盖（后出现者生效）。 |
 | 忽略二进制 | `-I` | | 静默地将二进制文件视为不匹配（不输出 stderr 告警）。与 `-a`/`--text` 互覆盖（后出现者生效）。 |
 | Ignore case | `-i` | `--ignore-case` | 执行大小写不敏感匹配。 |
@@ -76,7 +84,7 @@ libra grep -f <file> [<rev>...] [[--] <path>...]
 | Only matching | `-o` | `--only-matching` | 只打印行中匹配的部分，每个匹配一行（上下文行被抑制）。 |
 | Pathspec | | 尾随位置参数 | 将搜索限制到匹配给定路径的文件。 |
 | Tree | | `--tree <REVISION>` | 在指定提交树中搜索，不加 `<rev>:` 前缀（Libra 扩展；与位置 `<rev>` 互斥）。 |
-| Recurse submodules | | `--recurse-submodules` / `--no-recurse-submodules` | 互覆盖开关（后出现者生效）。所有仓库模式（工作树、`--cached`、位置 `<rev>`、`--tree`）均静默跳过 gitlink（`160000`）条目。启用 `--recurse-submodules` 时，范围内若存在已检出的子模块（工作树中 `<path>/.git` 或 `<path>/.libra` 存在），以 `LBR-UNSUPPORTED-001`（退出码 2）显式拒绝（#552），未检出的 gitlink 照常跳过；与 `--untracked` 互斥（`--untracked not supported with --recurse-submodules`，`LBR-CLI-002`，退出码 2；Git 为 128）；`--no-index` 下忽略该标志。 |
+| Recurse submodules | | `--recurse-submodules` / `--no-recurse-submodules` | 互覆盖开关（后出现者生效）。未启用 `--recurse-submodules` 时，所有仓库模式（工作树、`--cached`、位置 `<rev>`、`--tree`）均静默跳过 gitlink（`160000`）条目。启用 `--recurse-submodules` 时，Libra 在工作树、`--cached`、位置 `<rev>` 与 `--tree <rev>` 模式下递归搜索已检出的 `.libra`（SQLite/Redb）与 `.git` 子模块（对 `.git` 子模块使用有界静默 Git 索引 v2/v3/v4 解析器，强制拒绝符号链接/环路并设递归深度上限，透传模式类型参数，并对 `SKIP_WORKTREE` 条目回退索引 blob）；未检出的 gitlink 照常跳过；与 `--untracked` 互斥（`--untracked not supported with --recurse-submodules`，`LBR-CLI-002`，退出码 2；Git 为 128）；`--no-index` 下忽略该标志。 |
 | Cached | | `--cached` | 在索引（暂存区）中搜索，而不是工作树。排除 intent-to-add（`libra add -N`）占位条目（与 Git 一致；普通工作树与 `--untracked` 搜索仍读取其磁盘内容；被 ignore 的 intent-to-add 条目在 `--untracked` 下仍参与搜索）。不能与位置 `<rev>` 同用。 |
 | Untracked | | `--untracked` | 除已跟踪文件外，还搜索工作树中未跟踪、非忽略的文件。加 `--no-exclude-standard` 时也包含被忽略的文件。不能与 `--cached`、`--tree` 或位置 `<rev>` 同用。 |
 | No index | | `--no-index` | 直接搜索文件系统（给定 pathspec 或当前目录），不使用仓库或索引。路径按 pathspec 解析（支持通配符与 `:(literal)`/`:(top)`/`:(icase)`/`:(exclude)` 等魔法；重叠根只搜索一次；`--` 后缺失的字面路径按无匹配处理）。可在仓库外使用，递归遍历每个文件（包括被忽略的，跳过 `.git`/`.libra`），显示相对当前目录的路径。加 `--exclude-standard` 时套用标准忽略规则（见下）。不能与 `--cached`、`--untracked`、`--tree` 或位置 `<rev>` 同用。 |
@@ -464,20 +472,23 @@ jj 没有内置 grep 命令。用户需要使用外部工具进行文本搜索�
 | 索引搜索 | `--cached` | `--cached` | N/A |
 | 上下文行 | `-A` / `-B` / `-C` | `-C` / `-A` / `-B` | N/A |
 | 扩展正则 | `-E` / `--extended-regexp` | `-E` / `--extended-regexp` | N/A |
-| Perl 正则 | 拒绝（退出 2） | `-P` / `--perl-regexp` | N/A |
+| 基本正则 | `-G` / `--basic-regexp` | `-G` / `--basic-regexp` | N/A |
+| Perl 正则 | `-P` / `--perl-regexp`（`fancy-regex`；支持环视与反向引用） | `-P` / `--perl-regexp` | `\K`、递归与 `(*VERB)` 报用法错误（退出 2） |
+| 隐藏/显示文件名 | `-h` / `--no-filename`、`-H` / `--with-filename` | `-h` / `-H` | Libra 额外提供长别名 `--no-filename`/`--with-filename` |
+| 零字节分隔 | `-z` / `--null` | `-z` / `--null` | N/A |
 | 最大匹配数 | `-m` / `--max-count` | `-m` / `--max-count` | N/A |
 | 仅匹配部分 | `-o` / `--only-matching` | `-o` / `--only-matching` | N/A |
 | 显示函数 | `-p` / `--show-function` | `-p` / `--show-function` | N/A |
 | 最大深度 | `--max-depth <DEPTH>`、`--recursive`、`--no-recursive` | `--max-depth <DEPTH>`、`--recursive`、`--no-recursive` | 等价：`--recursive`（`-1`）、`--no-recursive`（`0`）与 `--max-depth` 按出现顺序最后者生效；含活动通配符的正向 pathspec 不受深度限制。未给 pathspec 时均从当前目录度量深度（无 pathspec 的仓库模式搜索限定到当前目录；传 `:/` 可搜索整个工作树）。 |
 | 线程 | 不支持 | `--threads` | N/A |
-| 颜色 | `--color` / `--no-color`、`color.grep`、`color.ui`、`color.grep.<slot>` | `--color` | 全局 `--color` 默认即 `auto`，显式 `--color=auto` 无法压过 `color.grep=always` |
+| 颜色 | `--color` / `--no-color`、`color.grep`、`color.ui`、`color.grep.<slot>` | `--color` | 显式 `--color=auto`/`--no-color` 覆盖 `color.grep`/`color.ui`；`color.grep.match*` 遵循 Git 声明顺序 |
 | JSON 输出 | 内置 JSON 结构 | 不支持 | N/A |
 
 注意：jj 没有内置 grep 命令。用户依赖 `grep`、`rg` 或 `ag` 等外部工具进行文本搜索。
 
 ## 颜色
 
-`libra grep` 按 Git 顺序决定是否着色：命令行 `--color` / `--no-color`（含 `NO_COLOR` / `--machine`）> `color.grep` > `color.ui` > 终端检测；JSON 输出（`--json` / `--machine`）永不着色。
+`libra grep` 按 Git 顺序决定是否着色：显式命令行 `--color[=<when>]` / `--no-color`（含显式 `--color=auto`，覆盖 `color.grep=always` 与 `color.ui=always`）> `color.grep` > `color.ui` > 终端检测；JSON 输出（`--json` / `--machine`）永不着色。
 
 - `color.grep` 与 `color.ui` 接受 `always`、`never`、`auto` 及 Git 布尔/整数值（`true`/`yes`/`on`/非零整数等同 `auto`；`false`/`no`/`off`/`0`/空值等同 `never`）；无效值在搜索前以 `LBR-CLI-002`（退出码 2）拒绝。
 - 支持的 `color.grep.<slot>` 槽位与默认值：
@@ -488,11 +499,11 @@ jj 没有内置 grep 命令。用户需要使用外部工具进行文本搜索�
   - `color.grep.context`（默认无）
   - `color.grep.selected`（默认无）
   - `color.grep.function`（默认无）
-  - `color.grep.match`（别名，同时设置 `color.grep.matchSelected` 与 `color.grep.matchContext`）
+  - `color.grep.match`（别名，同时设置 `color.grep.matchSelected` 与 `color.grep.matchContext`，并按 system → global → local → `-c` 级联与声明顺序与 `matchSelected`/`matchContext` 互覆盖）
   - `color.grep.matchSelected`（默认粗体红 `\e[1;31m`）
   - `color.grep.matchContext`（默认粗体红 `\e[1;31m`）
-- 颜色值遵循 Git 语法：属性词（`bold`、`dim`、`italic`、`ul`、`blink`、`reverse`、`strike`、`no-*`）加可选前景/背景色（颜色名、0–255、`#rrggbb`/`#rgb`、`normal`），转义序列以 `\e[m` 结束。
-- 限制：全局 `--color` 默认值即为 `auto`，因此显式 `--color=auto` 无法压过 `color.grep=always`。
+- 颜色值遵循 Git 语法：属性词（`bold`、`dim`、`italic`、`ul`、`blink`、`reverse`、`strike`、`no-*`）加可选前景/背景色（颜色名、0–255、`#rrggbb`/`#rgb`、`normal`），转义序列以 `\e[m` 结束；无效 `color.grep.<slot>` 值即使传入 `--color=never` 也在搜索前以 `LBR-CLI-002`、退出码 `128` 拒绝。
+- 已知差异：`NO_COLOR` / `TERM=dumb` 按 Libra 全局输出策略将 `auto` 降为 `never`。
 
 ## 错误处理
 
@@ -502,18 +513,29 @@ jj 没有内置 grep 命令。用户需要使用外部工具进行文本搜索�
 | 未提供模式（且没有 `-e` 或 `-f`） | Clap 参数错误 | 2 |
 | 无效正则模式 | `LBR-CLI-002`（CliInvalidArguments） | 2 |
 | 找不到修订（`--tree` 或位置 `<rev> --`） | `LBR-CLI-003`（CliInvalidTarget） | 2（Git 为 128） |
-| 歧义修订/路径、未分隔缺失路径、位置参数后出现表达式选项或修订与 `--cached`/`--tree`/`--no-index`/`--untracked` 冲突 | `LBR-CLI-002`（CliInvalidArguments） | 2（Git 为 128） |
-| 模式表达式语法错误（`--and not preceded by pattern expression`、`--and not followed by pattern expression`、`--not not followed by pattern expression`、`--not followed by non pattern expression`、`unmatched ( for expression group`、`incomplete pattern expression group: )`、`option '<op>' must come before non-option arguments`） | `LBR-CLI-002`（CliInvalidArguments） | 2（Git 为 128） |
+| 歧义修订/路径、位置参数后出现表达式选项或修订与 `--cached`/`--tree` 冲突 | `LBR-CLI-002`（CliInvalidArguments） | 2（Git 为 128） |
+| `--no-index` / `--untracked` 在 `--` 前出现位置参数（`--no-index or --untracked cannot be used with revs`） | `LBR-CLI-002`（CliInvalidArguments） | 128 |
+| `--no-index` / `--untracked` 未分隔缺失路径（`<path>: no such path in the working tree.`） | `LBR-CLI-002`（CliInvalidArguments） | 128 |
+| `--no-index` 越界目录树路径（`'<path>' is outside the directory tree`） | `LBR-CLI-002`（CliInvalidArguments） | 128 |
+| 模式表达式语法错误（`--and not preceded by pattern expression`、`--and not followed by pattern expression`、`--not not followed by pattern expression`、`--not followed by non pattern expression`、`unmatched ( for expression group`、`incomplete pattern expression group: )`、`option '<op>' must come before non-option arguments`） | `LBR-CLI-002`（CliInvalidArguments） | 128 |
 | 修订解析时的仓库读取失败 | `LBR-REPO-002`（RepoCorrupt） | 2（Git 为 128） |
 | 未找到匹配 | 仅状态信号 | 1 |
 | 在已跟踪内容上使用 `--[no-]exclude-standard`（默认 / `--cached` / `--tree`） | `LBR-CLI-002`（CliInvalidArguments） | 2 |
-| 无法读取文件（非致命） | 输出中的 warning，跳过文件 | 0 |
+| 无法读取文件（非致命；工作树缺失的已跟踪文件静默跳过） | 输出中的 warning，跳过文件 | 0 |
 | 无法读取模式文件（`-f`） | 带文件路径详情的错误 | 2 |
 | `-p` 下 `diff.<driver>.xfuncname`/`funcname` 正则无效（`Invalid regexp to look for hunk header: <pattern>`） | `LBR-CLI-002`（CliInvalidArguments） | 2（Git 为 128） |
 | `-p` 下 `diff.<driver>.xfuncname`/`funcname` 最后一行以 `!` 否定（`Last expression must not be negated: <line>`） | `LBR-CLI-002`（CliInvalidArguments） | 2（Git 为 128） |
 | `color.grep` 或 `color.ui` 布尔/模式配置无效（`bad boolean config value '<value>' for '<key>'`） | `LBR-CLI-002`（CliInvalidArguments） | 2（Git 为 128） |
-| `color.grep.<slot>` 颜色值无效（`invalid color value '<value>' for 'color.grep.<slot>'`） | `LBR-CLI-002`（CliInvalidArguments） | 2（Git 为 128） |
+| `color.grep.<slot>` 颜色值无效（`invalid color value '<value>' for 'color.grep.<slot>'`） | `LBR-CLI-002`（CliInvalidArguments） | 128 |
 | `-O`/`--open-files-in-pager` 与 `--cached`、位置 `<rev>` 或 `--tree` 同用（`--open-files-in-pager only works on the worktree`） | `LBR-CLI-002`（CliInvalidArguments） | 128 |
 | 启动 `-O` 分页器失败 | `LBR-IO-002`（IoWriteFailed） | 128 |
 | `--recurse-submodules` 与 `--untracked` 同用（`--untracked not supported with --recurse-submodules`） | `LBR-CLI-002`（CliInvalidArguments） | 2（Git 为 128） |
-| `--recurse-submodules` 范围内存在已检出子模块（`--recurse-submodules cannot search populated submodule '<path>'`） | `LBR-UNSUPPORTED-001`（Unsupported） | 2 |
+
+## Wave AD 补充说明（`GAW-09`、`PLM-05`）
+
+- `libra grep -L` / `--files-without-match` 排除 `intent-to-add`（`add -N`）与 `assume-unchanged`（`CE_VALID`）索引条目，与 Git 对齐（`GAW-09` / `#918`）。
+- 工作树 `grep` 遵守索引 `CE_VALID`（`update-index --assume-unchanged`）标记（`PLM-05` / `#540`）。
+
+## Wave AG 补充说明（`GAW-01`）
+
+- `--recurse-submodules` 现支持在工作树、`--cached`、`<rev>` 与 `--tree <rev>` 模式下递归搜索已检出的 `.libra`（SQLite/Redb）与 `.git` 子模块（`GAW-01` / `#535`），含 `.git` 有界静默索引 v2/v3/v4 解析、符号链接/环路拒绝、深度上限、模式类型透传（`TC-1640`）以及 `SKIP_WORKTREE` 索引 blob 回退（`TC-1589`）。

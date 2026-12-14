@@ -476,3 +476,242 @@ fn merge_dir_rename_rejects_unknown_configuration_before_writes() {
     assert!(!p.join("new/c").exists());
     assert!(!p.join(".libra/merge-state.json").exists());
 }
+
+/// MP2-17 (#1024 / t6423#76 / TC-1960): single transitive directory-rename
+/// conflict emits `renamed to ... in ..., inside a directory that was renamed`,
+/// preserves the 3-way content conflict on `y/d` with `Auto-merging y/d` +
+/// `CONFLICT (content)` + stages 1/2/3 + extended markers `HEAD:x/d` / `B^0:z/d`
+/// (and `diff3` base `:x/d`), and preserves cleanly merged content when non-conflicting.
+#[test]
+fn transitive_dir_rename_conflict_reports() {
+    let base_d = "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n";
+    let setup = |ours_content: &str| {
+        let repo = create_committed_repo_via_cli();
+        let p = repo.path();
+        let commit_all = |message: &str| {
+            assert_cli_success(&run_libra_command(&["add", "-A", "."], p), "stage");
+            assert_cli_success(
+                &run_libra_command(&["commit", "-m", message, "--no-verify"], p),
+                "commit",
+            );
+        };
+        std::fs::create_dir_all(p.join("x")).unwrap();
+        std::fs::create_dir_all(p.join("z")).unwrap();
+        std::fs::write(p.join("x/d"), base_d).unwrap();
+        std::fs::write(p.join("z/a"), "a\n").unwrap();
+        std::fs::write(p.join("z/b"), "b\n").unwrap();
+        commit_all("O");
+        let base_oid = head_commit(p);
+        assert_cli_success(&run_libra_command(&["branch", "B"], p), "branch B");
+
+        // HEAD (A): rename z/ -> y/ and edit x/d.
+        std::fs::rename(p.join("z"), p.join("y")).unwrap();
+        std::fs::write(p.join("x/d"), ours_content).unwrap();
+        commit_all("A");
+
+        // B: rename x/d -> z/d and append eleven.
+        assert_cli_success(&run_libra_command(&["checkout", "B"], p), "co B");
+        std::fs::remove_file(p.join("x/d")).unwrap();
+        std::fs::write(p.join("z/d"), format!("{base_d}eleven\n")).unwrap();
+        commit_all("B");
+
+        assert_cli_success(&run_libra_command(&["checkout", "main"], p), "co main");
+        (repo, base_oid)
+    };
+
+    for env in [
+        &[][..],
+        &[("LIBRA_TEST", "1"), ("LIBRA_TEST_MERGE_TREE_WALK", "flat")][..],
+    ] {
+        // 1. Conflicting 3-way hunk (TC-1960: `11` vs `eleven`).
+        let (repo, base_oid) = setup(&format!("{base_d}11\n"));
+        let p = repo.path();
+        let out = run_libra_command_with_stdin_and_env(
+            &[
+                "-c",
+                "merge.directoryRenames=conflict",
+                "merge",
+                "-s",
+                "recursive",
+                "B^0",
+            ],
+            p,
+            "",
+            env,
+        );
+        assert_eq!(out.status.code(), Some(1), "walk {env:?}: {out:?}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains(
+                "CONFLICT (file location): x/d renamed to z/d in B^0, inside a directory that was renamed in HEAD, suggesting it should perhaps be moved to y/d.\nAuto-merging y/d\nCONFLICT (content): Merge conflict in y/d\nAutomatic merge failed; fix conflicts and then commit the result."
+            ),
+            "walk {env:?} unexpected stdout:\n{stdout}"
+        );
+        assert!(
+            !stdout.contains("z/d added in"),
+            "walk {env:?} must not say 'added in':\n{stdout}"
+        );
+        let stages = index_stage_lines(p, "y/d");
+        assert_eq!(
+            stages.len(),
+            3,
+            "walk {env:?} expected stages 1/2/3: {stages:?}"
+        );
+        assert!(stages.iter().any(|l| l.contains(" 1\ty/d")), "{stages:?}");
+        assert!(stages.iter().any(|l| l.contains(" 2\ty/d")), "{stages:?}");
+        assert!(stages.iter().any(|l| l.contains(" 3\ty/d")), "{stages:?}");
+        assert_eq!(
+            std::fs::read_to_string(p.join("y/d")).unwrap(),
+            format!("{base_d}<<<<<<< HEAD:x/d\n11\n=======\neleven\n>>>>>>> B^0:z/d\n")
+        );
+
+        // 2. Same TC-1960 fixture with `merge.conflictStyle=diff3`.
+        assert_cli_success(&run_libra_command(&["merge", "--abort"], p), "abort");
+        let out_d3 = run_libra_command_with_stdin_and_env(
+            &[
+                "-c",
+                "merge.directoryRenames=conflict",
+                "-c",
+                "merge.conflictStyle=diff3",
+                "merge",
+                "-s",
+                "recursive",
+                "B^0",
+            ],
+            p,
+            "",
+            env,
+        );
+        assert_eq!(out_d3.status.code(), Some(1));
+        let base_abbrev = &base_oid[..7];
+        assert_eq!(
+            std::fs::read_to_string(p.join("y/d")).unwrap(),
+            format!(
+                "{base_d}<<<<<<< HEAD:x/d\n11\n||||||| {base_abbrev}:x/d\n=======\neleven\n>>>>>>> B^0:z/d\n"
+            )
+        );
+
+        // 3. Clean 3-way hunk under `merge.directoryRenames=conflict` (`0` + `eleven`):
+        // stages 1/2/3 remain unmerged due to directory rename conflict while worktree `y/d`
+        // holds the cleanly merged content (not raw pre-merge `B:z/d`).
+        let (clean_repo, _) = setup(&format!("0\n{base_d}"));
+        let cp = clean_repo.path();
+        let clean_out = run_libra_command_with_stdin_and_env(
+            &[
+                "-c",
+                "merge.directoryRenames=conflict",
+                "merge",
+                "-s",
+                "recursive",
+                "B^0",
+            ],
+            cp,
+            "",
+            env,
+        );
+        assert_eq!(
+            clean_out.status.code(),
+            Some(1),
+            "clean transitive: {clean_out:?}"
+        );
+        let clean_stdout = String::from_utf8_lossy(&clean_out.stdout);
+        assert!(
+            clean_stdout.contains(
+                "CONFLICT (file location): x/d renamed to z/d in B^0, inside a directory that was renamed in HEAD, suggesting it should perhaps be moved to y/d.\nAuto-merging y/d\nAutomatic merge failed; fix conflicts and then commit the result."
+            ),
+            "clean transitive stdout:\n{clean_stdout}"
+        );
+        assert_eq!(index_stage_lines(cp, "y/d").len(), 3);
+        assert_eq!(
+            std::fs::read_to_string(cp.join("y/d")).unwrap(),
+            format!("0\n{base_d}eleven\n")
+        );
+    }
+}
+
+/// MP2-17 (#1024 Comment #1 / t6423#80 / TC-1962): dual transitive directory
+/// rename emits BOTH `renamed to` `CONFLICT (file location)` lines and leaves
+/// `d/y` unmerged at stages 1/2/3 with `b/y` and `c/y` absent.
+#[test]
+fn dual_transitive_dir_rename_conflict_reports() {
+    for env in [
+        &[][..],
+        &[("LIBRA_TEST", "1"), ("LIBRA_TEST_MERGE_TREE_WALK", "flat")][..],
+    ] {
+        let repo = create_committed_repo_via_cli();
+        let p = repo.path();
+        let commit_all = |message: &str| {
+            assert_cli_success(&run_libra_command(&["add", "-A", "."], p), "stage");
+            assert_cli_success(
+                &run_libra_command(&["commit", "-m", message, "--no-verify"], p),
+                "commit",
+            );
+        };
+        std::fs::create_dir_all(p.join("a")).unwrap();
+        std::fs::create_dir_all(p.join("b")).unwrap();
+        std::fs::create_dir_all(p.join("c")).unwrap();
+        std::fs::write(p.join("a/z"), "z\n").unwrap();
+        std::fs::write(p.join("a/y"), "y\n").unwrap();
+        std::fs::write(p.join("b/x"), "x\n").unwrap();
+        std::fs::write(p.join("c/w"), "w\n").unwrap();
+        commit_all("O");
+        assert_cli_success(&run_libra_command(&["branch", "B"], p), "branch B");
+
+        // A (HEAD): a/y -> b/y, c/ -> d/.
+        std::fs::rename(p.join("a/y"), p.join("b/y")).unwrap();
+        std::fs::rename(p.join("c"), p.join("d")).unwrap();
+        commit_all("A");
+
+        // B: a/y -> c/y, b/ -> d/.
+        assert_cli_success(&run_libra_command(&["checkout", "B"], p), "co B");
+        std::fs::rename(p.join("a/y"), p.join("c/y")).unwrap();
+        std::fs::rename(p.join("b"), p.join("d")).unwrap();
+        commit_all("B");
+
+        assert_cli_success(&run_libra_command(&["checkout", "main"], p), "co main");
+        let out = run_libra_command_with_stdin_and_env(
+            &[
+                "-c",
+                "merge.directoryRenames=conflict",
+                "merge",
+                "-s",
+                "recursive",
+                "B^0",
+            ],
+            p,
+            "",
+            env,
+        );
+        assert_eq!(out.status.code(), Some(1), "walk {env:?}: {out:?}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains(
+                "CONFLICT (file location): a/y renamed to b/y in HEAD, inside a directory that was renamed in B^0, suggesting it should perhaps be moved to d/y."
+            ),
+            "walk {env:?} missing HEAD line:\n{stdout}"
+        );
+        assert!(
+            stdout.contains(
+                "CONFLICT (file location): a/y renamed to c/y in B^0, inside a directory that was renamed in HEAD, suggesting it should perhaps be moved to d/y."
+            ),
+            "walk {env:?} missing B^0 line:\n{stdout}"
+        );
+        assert!(
+            !stdout.contains("CONFLICT (add/add)"),
+            "walk {env:?} dual transitive must not degrade to add/add:\n{stdout}"
+        );
+        let stages = index_stage_lines(p, "d/y");
+        assert_eq!(
+            stages.len(),
+            3,
+            "walk {env:?} expected stages 1/2/3 on d/y: {stages:?}"
+        );
+        assert!(stages.iter().any(|l| l.contains(" 1\td/y")), "{stages:?}");
+        assert!(stages.iter().any(|l| l.contains(" 2\td/y")), "{stages:?}");
+        assert!(stages.iter().any(|l| l.contains(" 3\td/y")), "{stages:?}");
+        assert!(p.join("d/y").is_file(), "d/y must exist");
+        assert_eq!(std::fs::read_to_string(p.join("d/y")).unwrap(), "y\n");
+        assert!(!p.join("b/y").exists(), "b/y must be absent");
+        assert!(!p.join("c/y").exists(), "c/y must be absent");
+    }
+}

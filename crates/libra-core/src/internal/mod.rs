@@ -13,6 +13,8 @@ pub mod config_ownership;
 pub mod db;
 pub mod deps;
 pub mod dirty;
+pub mod filter_process;
+pub mod gitmodules;
 pub mod head;
 #[doc(hidden)]
 pub mod index_pack;
@@ -33,6 +35,7 @@ pub mod object_format;
 pub mod object_io;
 pub mod obliteration;
 pub mod operation;
+pub mod pack_bitmap;
 pub mod pack_writer;
 pub mod patch_mode;
 pub mod process_terminate;
@@ -50,6 +53,7 @@ pub mod source_scan;
 #[cfg(test)]
 mod source_scan_tests;
 pub mod sparse;
+pub mod sparse_checkout;
 #[doc(hidden)]
 pub mod status_io_worker;
 #[doc(hidden)]

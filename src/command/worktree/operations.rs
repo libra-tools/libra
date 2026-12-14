@@ -1423,6 +1423,10 @@ pub(crate) async fn gc_worktree_scoped_rows_strict(
                     .await
                     .map_err(|e| format!("delete worktree reflog: {e}"))?;
             }
+            let _ = git
+                .delete_worktree_pseudo_refs(worktree_id)
+                .await
+                .map_err(|e| format!("delete worktree pseudo_reference rows: {e}"))?;
             let _ = store
                 .delete_sequence_state(worktree_id)
                 .await
@@ -1512,6 +1516,17 @@ pub(crate) async fn gc_worktree_scoped_rows_strict(
                 .is_some();
             if has_symbolic_reference_table {
                 stmts.push("DELETE FROM symbolic_reference WHERE worktree_id = ?");
+            }
+            let has_pseudo_reference_table = conn
+                .query_one_raw(Statement::from_string(
+                    DbBackend::Sqlite,
+                    "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'pseudo_reference'",
+                ))
+                .await
+                .map_err(|e| format!("inspect pseudo_reference table: {e}"))?
+                .is_some();
+            if has_pseudo_reference_table {
+                stmts.push("DELETE FROM pseudo_reference WHERE worktree_id = ?");
             }
             let txn = conn
                 .begin()

@@ -52,7 +52,7 @@ pub fn relative_date_at(now: i64, ts: i64) -> String {
     if ts > now {
         return "in the future".to_string();
     }
-    let unit = |n: u64, word: &str| {
+    let unit = |n: u128, word: &str| {
         if n == 1 {
             format!("1 {word} ago")
         } else {
@@ -60,7 +60,7 @@ pub fn relative_date_at(now: i64, ts: i64) -> String {
         }
     };
 
-    let mut diff = (now - ts) as u64;
+    let mut diff = (i128::from(now) - i128::from(ts)) as u128;
     if diff < 90 {
         return unit(diff, "second");
     }
@@ -243,6 +243,21 @@ mod tests {
     #[test]
     fn relative_date_future_is_guarded() {
         assert_eq!(relative_date_at(1000, 2000), "in the future");
+    }
+
+    #[test]
+    fn relative_date_extreme_timestamps_never_overflow() {
+        let min_past = relative_date_at(1_700_000_000, i64::MIN);
+        assert!(
+            min_past.ends_with(" years ago"),
+            "expected years ago for i64::MIN, got: {min_past}"
+        );
+        let max_span = relative_date_at(i64::MAX, i64::MIN);
+        assert!(
+            max_span.ends_with(" years ago"),
+            "expected years ago for i64::MAX - i64::MIN, got: {max_span}"
+        );
+        assert_eq!(relative_date_at(i64::MIN, i64::MAX), "in the future");
     }
 
     /// PSF-02 (plan-20260918): the shared decoder mirrors Git's

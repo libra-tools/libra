@@ -28,7 +28,7 @@ Libra 将引用存储在 SQLite 中，而不是 loose 文件或 packed-refs 中�
 
 | 标志 | 短选项 | 说明 |
 |------|-------|-------------|
-| `--heads` | | 只显示分支（`refs/heads/`）。 |
+| `--heads` | | 严格只显示 `refs/heads/*` 下的本地分支，对齐 Git（`refs/remotes/*` 远端跟踪引用在未过滤的 `show-ref` 中列出）。 |
 | `--branches` | | Git 兼容的 `--heads` alias。 |
 | `--tags` | | 只显示标签（`refs/tags/`）。 |
 | `--head` | | 在输出中包含 `HEAD`。 |

@@ -30,7 +30,7 @@
 //!   framing (`side-band` / `side-band-64k`).
 
 use std::{
-    collections::{BTreeMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     fmt,
     io::{self, Read, Write},
     path::{Path, PathBuf},
@@ -59,7 +59,14 @@ use crate::{
     internal::{
         config::ConfigKv,
         model::reference,
-        protocol::namespace::{self, GitNamespace},
+        protocol::{
+            ObjectFilter,
+            local_client::{
+                SparseFilterResolveError, UploadPackFilterPolicy,
+                load_libra_upload_pack_filter_policy, populate_sparse_filter_rules_with_storage,
+            },
+            namespace::{self, GitNamespace},
+        },
     },
     storage::{
         StorageBackendKind,
@@ -117,6 +124,8 @@ struct AdvertisementState {
     advertised_oids: HashSet<ObjectHash>,
     /// Annotated tags visible in this namespace: `(tag_oid, peeled_target_oid)`.
     visible_annotated_tags: Vec<(ObjectHash, ObjectHash)>,
+    /// Server-side `uploadpack.allowfilter` / `uploadpackfilter.*` policy.
+    filter_policy: UploadPackFilterPolicy,
 }
 
 /// Result of peeling an annotated tag chain to its terminal non-tag target.
@@ -149,6 +158,7 @@ struct NegotiatedCapabilities {
     sideband: SidebandMode,
     ack_mode: AckMode,
     include_tag: bool,
+    filter: bool,
 }
 
 impl Default for NegotiatedCapabilities {
@@ -157,6 +167,7 @@ impl Default for NegotiatedCapabilities {
             sideband: SidebandMode::None,
             ack_mode: AckMode::Plain,
             include_tag: false,
+            filter: false,
         }
     }
 }
@@ -167,6 +178,7 @@ struct NegotiatedRequest {
     haves: Vec<ObjectHash>,
     caps: NegotiatedCapabilities,
     last_common: Option<ObjectHash>,
+    filter: Option<ObjectFilter>,
 }
 
 fn db_err(context: &str, err: impl fmt::Display) -> CliError {
@@ -193,63 +205,67 @@ pub async fn execute_safe(
     namespace_flag: Option<&str>,
     _output: &OutputConfig,
 ) -> CliResult<()> {
-    let namespace = namespace::resolve_namespace_from_env(namespace_flag).map_err(|err| {
-        CliError::fatal(err.to_string())
+    Box::pin(async move {
+        let namespace = namespace::resolve_namespace_from_env(namespace_flag).map_err(|err| {
+            CliError::fatal(err.to_string())
+                .with_exit_code(128)
+                .with_stable_code(StableErrorCode::CliInvalidArguments)
+        })?;
+
+        let storage_dir = try_get_storage_path(Some(args.directory.clone())).map_err(|err| {
+            CliError::fatal(format!(
+                "failed to open target repository '{}': {err}",
+                args.directory.display()
+            ))
             .with_exit_code(128)
-            .with_stable_code(StableErrorCode::CliInvalidArguments)
-    })?;
+            .with_stable_code(StableErrorCode::RepoNotFound)
+        })?;
 
-    let storage_dir = try_get_storage_path(Some(args.directory.clone())).map_err(|err| {
-        CliError::fatal(format!(
-            "failed to open target repository '{}': {err}",
-            args.directory.display()
-        ))
-        .with_exit_code(128)
-        .with_stable_code(StableErrorCode::RepoNotFound)
-    })?;
+        let backend =
+            crate::storage::runtime::detect_repo_backend(&storage_dir).map_err(|err| {
+                CliError::fatal(format!(
+                    "failed to detect target repository backend '{}': {err}",
+                    storage_dir.display()
+                ))
+                .with_exit_code(128)
+                .with_stable_code(StableErrorCode::IoReadFailed)
+            })?;
 
-    let backend = crate::storage::runtime::detect_repo_backend(&storage_dir).map_err(|err| {
-        CliError::fatal(format!(
-            "failed to detect target repository backend '{}': {err}",
-            storage_dir.display()
-        ))
-        .with_exit_code(128)
-        .with_stable_code(StableErrorCode::IoReadFailed)
-    })?;
+        let objects_dir = storage_dir.join("objects");
+        let storage = ClientStorage::try_init_local(objects_dir).map_err(|err| {
+            CliError::fatal(format!("failed to open target object store: {err}"))
+                .with_exit_code(128)
+                .with_stable_code(StableErrorCode::IoReadFailed)
+        })?;
 
-    let objects_dir = storage_dir.join("objects");
-    let storage = ClientStorage::try_init_local(objects_dir).map_err(|err| {
-        CliError::fatal(format!("failed to open target object store: {err}"))
-            .with_exit_code(128)
-            .with_stable_code(StableErrorCode::IoReadFailed)
-    })?;
+        let ad_state =
+            load_advertisement_state(&storage_dir, backend, namespace.as_ref(), &storage).await?;
+        git_internal::hash::set_hash_kind(ad_state.hash_kind);
 
-    let ad_state =
-        load_advertisement_state(&storage_dir, backend, namespace.as_ref(), &storage).await?;
-    git_internal::hash::set_hash_kind(ad_state.hash_kind);
+        // Phase 1: emit v0/v1 reference advertisement and flush stdout.
+        {
+            let stdout = io::stdout();
+            let mut out = stdout.lock();
+            write_advertisement(&mut out, &ad_state)?;
+        }
 
-    // Phase 1: emit v0/v1 reference advertisement and flush stdout.
-    {
-        let stdout = io::stdout();
-        let mut out = stdout.lock();
-        write_advertisement(&mut out, &ad_state)?;
-    }
+        // Phase 2: read bounded want/have/done negotiation from stdin.
+        let request = {
+            let mut stdin = io::stdin().lock();
+            let stdout = io::stdout();
+            let mut out = stdout.lock();
+            read_negotiation(&mut stdin, &mut out, &ad_state, &storage)?
+        };
+        let Some(request) = request else {
+            // Immediate EOF or empty flush after advertisement: clean read-only exit.
+            return Ok(());
+        };
 
-    // Phase 2: read bounded want/have/done negotiation from stdin.
-    let request = {
-        let mut stdin = io::stdin().lock();
-        let stdout = io::stdout();
-        let mut out = stdout.lock();
-        read_negotiation(&mut stdin, &mut out, &ad_state, &storage)?
-    };
-    let Some(request) = request else {
-        // Immediate EOF or empty flush after advertisement: clean read-only exit.
-        return Ok(());
-    };
-
-    // Phase 3: walk reachable objects (metadata-only OID list) and stream pack.
-    let object_list = collect_pack_objects(&storage, &ad_state, &request)?;
-    stream_pack_response(storage, ad_state.hash_kind, object_list, &request).await
+        // Phase 3: walk reachable objects (metadata-only OID list) and stream pack.
+        let object_list = collect_pack_objects(&storage, &ad_state, &request)?;
+        stream_pack_response(storage, ad_state.hash_kind, object_list, &request).await
+    })
+    .await
 }
 
 // ---------------------------------------------------------------------------
@@ -262,7 +278,14 @@ async fn load_advertisement_state(
     namespace: Option<&GitNamespace>,
     storage: &ClientStorage,
 ) -> CliResult<AdvertisementState> {
-    match backend {
+    let filter_policy = load_libra_upload_pack_filter_policy(storage_dir, backend, true)
+        .await
+        .map_err(|err| {
+            CliError::fatal(format!("upload-pack filter configuration error: {err}"))
+                .with_exit_code(128)
+                .with_stable_code(StableErrorCode::RepoCorrupt)
+        })?;
+    let mut state = match backend {
         StorageBackendKind::Redb => {
             if namespace.is_some() {
                 return Err(CliError::failure(
@@ -290,7 +313,9 @@ async fn load_advertisement_state(
                 .map_err(|err| db_err("open target database", err))?;
             read_upload_pack_state_with_conn(&conn, namespace, storage).await
         }
-    }
+    }?;
+    state.filter_policy = filter_policy;
+    Ok(state)
 }
 
 async fn read_hash_kind_with_store(
@@ -568,6 +593,7 @@ fn build_advertisement_state(
         symref_head,
         advertised_oids,
         visible_annotated_tags,
+        filter_policy: UploadPackFilterPolicy::default(),
     })
 }
 
@@ -656,7 +682,11 @@ fn peel_tag_chain(storage: &ClientStorage, start_oid: ObjectHash) -> CliResult<P
 // Wire protocol v0/v1 framing & negotiation
 // ---------------------------------------------------------------------------
 
-fn advertised_capabilities(hash_kind: HashKind, symref_head: Option<&str>) -> String {
+fn advertised_capabilities(
+    hash_kind: HashKind,
+    symref_head: Option<&str>,
+    allow_filter: bool,
+) -> String {
     let mut caps = vec![
         "multi_ack".to_string(),
         "multi_ack_detailed".to_string(),
@@ -666,6 +696,9 @@ fn advertised_capabilities(hash_kind: HashKind, symref_head: Option<&str>) -> St
         "no-progress".to_string(),
         "include-tag".to_string(),
     ];
+    if allow_filter {
+        caps.push("filter".to_string());
+    }
     if let Some(target) = symref_head {
         caps.push(format!("symref=HEAD:{target}"));
     }
@@ -676,7 +709,11 @@ fn advertised_capabilities(hash_kind: HashKind, symref_head: Option<&str>) -> St
 
 fn write_advertisement(out: &mut impl Write, state: &AdvertisementState) -> CliResult<()> {
     let mut buf = BytesMut::new();
-    let caps = advertised_capabilities(state.hash_kind, state.symref_head.as_deref());
+    let caps = advertised_capabilities(
+        state.hash_kind,
+        state.symref_head.as_deref(),
+        state.filter_policy.is_server_filtering_enabled(),
+    );
     if state.refs.is_empty() {
         let zero = ObjectHash::zero_str(state.hash_kind);
         add_pkt_line_string(&mut buf, format!("{zero} capabilities^{{}}\0{caps}\n"));
@@ -772,6 +809,7 @@ fn read_pkt_line_bounded(reader: &mut impl Read, total_bytes: &mut usize) -> Cli
 fn parse_client_capabilities(
     raw_caps: &str,
     hash_kind: HashKind,
+    allow_filter: bool,
 ) -> CliResult<NegotiatedCapabilities> {
     let mut caps = NegotiatedCapabilities::default();
     let expected_format = format!("object-format={}", hash_kind.as_str());
@@ -801,6 +839,14 @@ fn parse_client_capabilities(
             "include-tag" => {
                 caps.include_tag = true;
             }
+            "filter" => {
+                if !allow_filter {
+                    return Err(protocol_err(
+                        "filtering capability not negotiated: filter not allowed",
+                    ));
+                }
+                caps.filter = true;
+            }
             other if other == expected_format => {}
             other if other.starts_with("agent=") && other.len() > "agent=".len() => {}
             other => {
@@ -820,6 +866,12 @@ fn write_pkt_line(out: &mut impl Write, line: &str) -> CliResult<()> {
         .map_err(|err| write_err("write upload-pack negotiation line", err))
 }
 
+fn fail_with_wire_err(out: &mut impl Write, message: &str) -> CliError {
+    let _ = write_pkt_line(out, &format!("ERR {message}\n"));
+    let _ = out.flush();
+    protocol_err(message.to_string())
+}
+
 /// Read the bounded `want` / `have` / `done` negotiation from stdin.
 /// Returns `Ok(None)` on immediate EOF or empty flush-pkt after advertisement.
 fn read_negotiation(
@@ -833,8 +885,14 @@ fn read_negotiation(
     let mut want_seen: HashSet<ObjectHash> = HashSet::new();
     let mut caps = NegotiatedCapabilities::default();
     let mut first_want = true;
+    let mut filter: Option<ObjectFilter> = None;
+    let allow_filter = ad_state.filter_policy.is_server_filtering_enabled();
+    // Lazily populated set of objects reachable from the active namespace's
+    // advertised refs so namespaced `have` / `sparse:oid` lines cannot probe
+    // objects outside the active namespace.
+    let mut namespace_reachable: Option<HashSet<ObjectHash>> = None;
 
-    // 1. Read `want` lines until `0000` flush.
+    // 1. Read `want` lines (and optional trailing `filter` line) until `0000` flush.
     loop {
         match read_pkt_line_bounded(stdin, &mut total_bytes)? {
             PktLine::Eof => {
@@ -853,11 +911,90 @@ fn read_negotiation(
                 let text = std::str::from_utf8(&raw)
                     .map_err(|_| protocol_err("non-UTF-8 upload-pack want line"))?;
                 let line = text.strip_suffix('\n').unwrap_or(text);
+                if let Some(raw_spec) = line.strip_prefix("filter ") {
+                    if wants.is_empty() {
+                        return Err(fail_with_wire_err(
+                            stdout,
+                            &format!("expected 'want <oid>' line, got '{line}'"),
+                        ));
+                    }
+                    if !allow_filter || !caps.filter {
+                        return Err(fail_with_wire_err(
+                            stdout,
+                            &format!(
+                                "filtering capability not negotiated: filter '{}' not allowed",
+                                raw_spec.trim()
+                            ),
+                        ));
+                    }
+                    if filter.is_some() {
+                        return Err(fail_with_wire_err(
+                            stdout,
+                            "multiple filter-specs cannot be combined",
+                        ));
+                    }
+                    let mut parsed = ObjectFilter::parse_spec(raw_spec).map_err(|err| {
+                        fail_with_wire_err(
+                            stdout,
+                            &format!("invalid filter-spec '{}': {}", err.filter, err.kind),
+                        )
+                    })?;
+                    ad_state
+                        .filter_policy
+                        .validate_server_filter(&parsed, Some(raw_spec))
+                        .map_err(|msg| fail_with_wire_err(stdout, &msg))?;
+                    if parsed.has_sparse_oid() {
+                        let allowed_oids = if ad_state.namespaced {
+                            let reachable = match namespace_reachable.as_ref() {
+                                Some(set) => set,
+                                None => {
+                                    let (_, objects) = walk_reachable_objects_with_limit(
+                                        storage,
+                                        ad_state.advertised_oids.iter(),
+                                        MAX_WALK_OBJECTS,
+                                        "namespace reachability traversal",
+                                    )?;
+                                    namespace_reachable.insert(objects)
+                                }
+                            };
+                            Some(reachable)
+                        } else {
+                            None
+                        };
+                        populate_sparse_filter_rules_with_storage(
+                            &mut parsed,
+                            storage,
+                            ad_state.hash_kind,
+                            &ad_state.refs,
+                            allowed_oids,
+                        )
+                        .map_err(|err| {
+                            let msg = match err {
+                                SparseFilterResolveError::MissingOrUnreadable { filter } => {
+                                    format!("unable to resolve sparse filter '{filter}'")
+                                }
+                                SparseFilterResolveError::Invalid { filter } => {
+                                    format!("invalid sparse filter '{filter}'")
+                                }
+                            };
+                            fail_with_wire_err(stdout, &msg)
+                        })?;
+                    }
+                    filter = Some(parsed);
+                    continue;
+                }
+
                 let Some(rest) = line.strip_prefix("want ") else {
                     return Err(protocol_err(format!(
                         "expected 'want <oid>' line, got '{line}'"
                     )));
                 };
+                if filter.is_some() {
+                    return Err(fail_with_wire_err(
+                        stdout,
+                        "want lines must precede filter line",
+                    ));
+                }
 
                 let (oid_hex, cap_part) = match rest.split_once(' ') {
                     Some((oid, rest_caps)) => (oid, Some(rest_caps)),
@@ -871,7 +1008,15 @@ fn read_negotiation(
                 }
                 if first_want {
                     if let Some(raw_caps) = cap_part {
-                        caps = parse_client_capabilities(raw_caps, ad_state.hash_kind)?;
+                        caps =
+                            parse_client_capabilities(raw_caps, ad_state.hash_kind, allow_filter)
+                                .inspect_err(|err| {
+                                let msg = err.to_string();
+                                if msg.contains("filtering capability not negotiated") {
+                                    let _ = write_pkt_line(stdout, &format!("ERR {msg}\n"));
+                                    let _ = stdout.flush();
+                                }
+                            })?;
                     }
                     first_want = false;
                 }
@@ -906,10 +1051,6 @@ fn read_negotiation(
     let mut round_commons: Vec<ObjectHash> = Vec::new();
     let mut last_common: Option<ObjectHash> = None;
     let mut rounds = 0usize;
-    // Lazily populated set of objects reachable from the active namespace's
-    // advertised refs so namespaced `have` lines cannot probe objects outside
-    // the active namespace.
-    let mut namespace_reachable: Option<HashSet<ObjectHash>> = None;
 
     loop {
         match read_pkt_line_bounded(stdin, &mut total_bytes)? {
@@ -1006,6 +1147,7 @@ fn read_negotiation(
         haves,
         caps,
         last_common,
+        filter,
     }))
 }
 
@@ -1222,6 +1364,10 @@ fn collect_pack_objects_with_limit(
     let mut ordered: Vec<(ObjectHash, ObjectType)> = Vec::new();
     let mut commit_queue: VecDeque<ObjectHash> = VecDeque::new();
     let mut tree_queue: VecDeque<ObjectHash> = VecDeque::new();
+    let mut direct_tree_roots: Vec<ObjectHash> = Vec::new();
+    let mut exempt_oids: HashSet<ObjectHash> = HashSet::new();
+    let mut visited_commits: HashSet<ObjectHash> = HashSet::new();
+    let mut visited_count: usize = 0;
 
     let push_obj = |oid: ObjectHash,
                     obj_type: ObjectType,
@@ -1259,25 +1405,42 @@ fn collect_pack_objects_with_limit(
 
         match obj_type {
             ObjectType::Commit => {
+                exempt_oids.insert(want_oid);
                 if !excluded_commits.contains(&want_oid)
                     && push_obj(want_oid, ObjectType::Commit, &mut included, &mut ordered)?
                 {
+                    visited_commits.insert(want_oid);
+                    visited_count = visited_count.saturating_add(1);
                     commit_queue.push_back(want_oid);
                 }
             }
             ObjectType::Tree => {
+                exempt_oids.insert(want_oid);
                 if push_obj(want_oid, ObjectType::Tree, &mut included, &mut ordered)? {
-                    tree_queue.push_back(want_oid);
+                    visited_count = visited_count.saturating_add(1);
+                    if request.filter.is_some() {
+                        direct_tree_roots.push(want_oid);
+                    } else {
+                        tree_queue.push_back(want_oid);
+                    }
                 }
             }
             ObjectType::Blob => {
-                let _ = push_obj(want_oid, ObjectType::Blob, &mut included, &mut ordered)?;
+                exempt_oids.insert(want_oid);
+                if push_obj(want_oid, ObjectType::Blob, &mut included, &mut ordered)? {
+                    visited_count = visited_count.saturating_add(1);
+                }
             }
             ObjectType::Tag => {
+                exempt_oids.insert(want_oid);
                 let chain = peel_tag_chain(storage, want_oid)?;
                 for tag_oid in chain.tag_oids {
-                    let _ = push_obj(tag_oid, ObjectType::Tag, &mut included, &mut ordered)?;
+                    exempt_oids.insert(tag_oid);
+                    if push_obj(tag_oid, ObjectType::Tag, &mut included, &mut ordered)? {
+                        visited_count = visited_count.saturating_add(1);
+                    }
                 }
+                exempt_oids.insert(chain.target_oid);
                 match chain.target_type {
                     ObjectType::Commit => {
                         if !excluded_commits.contains(&chain.target_oid)
@@ -1288,6 +1451,8 @@ fn collect_pack_objects_with_limit(
                                 &mut ordered,
                             )?
                         {
+                            visited_commits.insert(chain.target_oid);
+                            visited_count = visited_count.saturating_add(1);
                             commit_queue.push_back(chain.target_oid);
                         }
                     }
@@ -1298,16 +1463,23 @@ fn collect_pack_objects_with_limit(
                             &mut included,
                             &mut ordered,
                         )? {
-                            tree_queue.push_back(chain.target_oid);
+                            visited_count = visited_count.saturating_add(1);
+                            if request.filter.is_some() {
+                                direct_tree_roots.push(chain.target_oid);
+                            } else {
+                                tree_queue.push_back(chain.target_oid);
+                            }
                         }
                     }
                     ObjectType::Blob => {
-                        let _ = push_obj(
+                        if push_obj(
                             chain.target_oid,
                             ObjectType::Blob,
                             &mut included,
                             &mut ordered,
-                        )?;
+                        )? {
+                            visited_count = visited_count.saturating_add(1);
+                        }
                     }
                     other => {
                         return Err(CliError::fatal(format!(
@@ -1329,6 +1501,7 @@ fn collect_pack_objects_with_limit(
         }
     }
 
+    let mut commit_tree_roots: Vec<ObjectHash> = Vec::new();
     while let Some(commit_oid) = commit_queue.pop_front() {
         let raw = storage.get(&commit_oid).map_err(|err| {
             CliError::fatal(format!("failed to read commit '{commit_oid}': {err}"))
@@ -1340,7 +1513,9 @@ fn collect_pack_objects_with_limit(
                 .with_exit_code(128)
                 .with_stable_code(StableErrorCode::RepoCorrupt)
         })?;
-        if push_obj(
+        if request.filter.is_some() {
+            commit_tree_roots.push(commit.tree_id);
+        } else if push_obj(
             commit.tree_id,
             ObjectType::Tree,
             &mut included,
@@ -1349,35 +1524,183 @@ fn collect_pack_objects_with_limit(
             tree_queue.push_back(commit.tree_id);
         }
         for parent in commit.parent_commit_ids {
-            if !excluded_commits.contains(&parent)
-                && push_obj(parent, ObjectType::Commit, &mut included, &mut ordered)?
-            {
+            if excluded_commits.contains(&parent) || !visited_commits.insert(parent) {
+                continue;
+            }
+            if let Some(active_filter) = request.filter.as_ref() {
+                visited_count = visited_count.saturating_add(1);
+                if visited_count > max_objects {
+                    return Err(CliError::fatal(format!(
+                        "upload-pack object count exceeded {max_objects}-object limit"
+                    ))
+                    .with_exit_code(128)
+                    .with_stable_code(StableErrorCode::IoReadFailed));
+                }
+                if exempt_oids.contains(&parent) || active_filter.allows_commit() {
+                    let _ = push_obj(parent, ObjectType::Commit, &mut included, &mut ordered)?;
+                }
+                commit_queue.push_back(parent);
+            } else if push_obj(parent, ObjectType::Commit, &mut included, &mut ordered)? {
                 commit_queue.push_back(parent);
             }
         }
     }
 
-    while let Some(tree_oid) = tree_queue.pop_front() {
-        let raw = storage.get(&tree_oid).map_err(|err| {
-            CliError::fatal(format!("failed to read tree '{tree_oid}': {err}"))
-                .with_exit_code(128)
-                .with_stable_code(StableErrorCode::IoReadFailed)
-        })?;
-        let tree = Tree::from_bytes(&raw, tree_oid).map_err(|err| {
-            CliError::fatal(format!("corrupt tree '{tree_oid}': {err}"))
-                .with_exit_code(128)
-                .with_stable_code(StableErrorCode::RepoCorrupt)
-        })?;
-        for item in tree.tree_items {
-            match item.mode {
-                TreeItemMode::Tree => {
-                    if push_obj(item.id, ObjectType::Tree, &mut included, &mut ordered)? {
-                        tree_queue.push_back(item.id);
+    if let Some(active_filter) = request.filter.as_ref() {
+        let walk_needed = active_filter.min_tree_depth_limit() != Some(0)
+            && (active_filter.may_keep_tree_at_or_below(0)
+                || active_filter.may_keep_blob_at_or_below(1));
+        if walk_needed {
+            let track_paths = active_filter.has_sparse_oid();
+            let needs_size = active_filter.needs_blob_size();
+            let mut filtered_queue: VecDeque<(ObjectHash, u32, String)> = commit_tree_roots
+                .into_iter()
+                .chain(direct_tree_roots)
+                .map(|root| (root, 0, String::new()))
+                .collect();
+            let mut best_depth: HashMap<(ObjectHash, String), u32> = HashMap::new();
+            let mut visited_tree_objects: HashSet<ObjectHash> = HashSet::new();
+
+            while let Some((tree_oid, depth, prefix)) = filtered_queue.pop_front() {
+                if excluded_objects.contains(&tree_oid) {
+                    continue;
+                }
+                let key_prefix = if track_paths {
+                    prefix.clone()
+                } else {
+                    String::new()
+                };
+                if best_depth
+                    .get(&(tree_oid, key_prefix.clone()))
+                    .is_some_and(|&prev| prev <= depth)
+                {
+                    continue;
+                }
+                best_depth.insert((tree_oid, key_prefix), depth);
+
+                if !included.contains(&tree_oid) && visited_tree_objects.insert(tree_oid) {
+                    visited_count = visited_count.saturating_add(1);
+                    if visited_count > max_objects {
+                        return Err(CliError::fatal(format!(
+                            "upload-pack object count exceeded {max_objects}-object limit"
+                        ))
+                        .with_exit_code(128)
+                        .with_stable_code(StableErrorCode::IoReadFailed));
                     }
                 }
-                TreeItemMode::Commit => {}
-                _ => {
-                    let _ = push_obj(item.id, ObjectType::Blob, &mut included, &mut ordered)?;
+                if exempt_oids.contains(&tree_oid) || active_filter.allows_tree_at_depth(depth) {
+                    let _ = push_obj(tree_oid, ObjectType::Tree, &mut included, &mut ordered)?;
+                }
+
+                let child_depth = depth.saturating_add(1);
+                if !active_filter.should_descend_to_depth(child_depth) {
+                    continue;
+                }
+
+                let raw = storage.get(&tree_oid).map_err(|err| {
+                    CliError::fatal(format!("failed to read tree '{tree_oid}': {err}"))
+                        .with_exit_code(128)
+                        .with_stable_code(StableErrorCode::IoReadFailed)
+                })?;
+                let tree = Tree::from_bytes(&raw, tree_oid).map_err(|err| {
+                    CliError::fatal(format!("corrupt tree '{tree_oid}': {err}"))
+                        .with_exit_code(128)
+                        .with_stable_code(StableErrorCode::RepoCorrupt)
+                })?;
+                for item in tree.tree_items {
+                    match item.mode {
+                        TreeItemMode::Tree => {
+                            let child_prefix = if track_paths {
+                                if prefix.is_empty() {
+                                    item.name
+                                } else {
+                                    format!("{prefix}/{}", item.name)
+                                }
+                            } else {
+                                String::new()
+                            };
+                            filtered_queue.push_back((item.id, child_depth, child_prefix));
+                        }
+                        TreeItemMode::Commit => {}
+                        _ => {
+                            if excluded_objects.contains(&item.id) || included.contains(&item.id) {
+                                continue;
+                            }
+                            if visited_tree_objects.insert(item.id) {
+                                visited_count = visited_count.saturating_add(1);
+                                if visited_count > max_objects {
+                                    return Err(CliError::fatal(format!(
+                                        "upload-pack object count exceeded {max_objects}-object limit"
+                                    ))
+                                    .with_exit_code(128)
+                                    .with_stable_code(StableErrorCode::IoReadFailed));
+                                }
+                            }
+                            let child_path = if track_paths {
+                                if prefix.is_empty() {
+                                    item.name
+                                } else {
+                                    format!("{prefix}/{}", item.name)
+                                }
+                            } else {
+                                String::new()
+                            };
+                            if !active_filter.may_allow_blob_at(child_depth, &child_path) {
+                                continue;
+                            }
+                            let allowed = if needs_size {
+                                let blob_raw = storage.get(&item.id).map_err(|err| {
+                                    CliError::fatal(format!(
+                                        "failed to read blob '{}': {err}",
+                                        item.id
+                                    ))
+                                    .with_exit_code(128)
+                                    .with_stable_code(StableErrorCode::IoReadFailed)
+                                })?;
+                                active_filter.allows_blob(
+                                    child_depth,
+                                    blob_raw.len() as u64,
+                                    &child_path,
+                                )
+                            } else {
+                                true
+                            };
+                            if allowed {
+                                let _ = push_obj(
+                                    item.id,
+                                    ObjectType::Blob,
+                                    &mut included,
+                                    &mut ordered,
+                                )?;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        while let Some(tree_oid) = tree_queue.pop_front() {
+            let raw = storage.get(&tree_oid).map_err(|err| {
+                CliError::fatal(format!("failed to read tree '{tree_oid}': {err}"))
+                    .with_exit_code(128)
+                    .with_stable_code(StableErrorCode::IoReadFailed)
+            })?;
+            let tree = Tree::from_bytes(&raw, tree_oid).map_err(|err| {
+                CliError::fatal(format!("corrupt tree '{tree_oid}': {err}"))
+                    .with_exit_code(128)
+                    .with_stable_code(StableErrorCode::RepoCorrupt)
+            })?;
+            for item in tree.tree_items {
+                match item.mode {
+                    TreeItemMode::Tree => {
+                        if push_obj(item.id, ObjectType::Tree, &mut included, &mut ordered)? {
+                            tree_queue.push_back(item.id);
+                        }
+                    }
+                    TreeItemMode::Commit => {}
+                    _ => {
+                        let _ = push_obj(item.id, ObjectType::Blob, &mut included, &mut ordered)?;
+                    }
                 }
             }
         }
@@ -1385,8 +1708,8 @@ fn collect_pack_objects_with_limit(
 
     // `include-tag`: include every tag object along the chain for annotated
     // tags visible in this namespace whose peeled target is included in the
-    // pack.
-    if request.caps.include_tag {
+    // pack (unless excluded by an object:type filter).
+    if request.caps.include_tag && request.filter.as_ref().is_none_or(ObjectFilter::allows_tag) {
         for &(tag_oid, peeled_target) in &ad_state.visible_annotated_tags {
             if included.contains(&peeled_target) {
                 let chain = peel_tag_chain(storage, tag_oid)?;
@@ -1560,14 +1883,20 @@ mod tests {
         let parsed = parse_client_capabilities(
             "side-band-64k multi_ack_detailed ofs-delta include-tag agent=libra/0.1",
             HashKind::Sha1,
+            false,
         )
         .expect("valid capabilities");
         assert_eq!(parsed.sideband, SidebandMode::Band64k);
         assert_eq!(parsed.ack_mode, AckMode::MultiAckDetailed);
         assert!(parsed.include_tag);
+        assert!(!parsed.filter);
 
-        assert!(parse_client_capabilities("thin-pack", HashKind::Sha1).is_err());
-        assert!(parse_client_capabilities("object-format=sha256", HashKind::Sha1).is_err());
+        assert!(parse_client_capabilities("thin-pack", HashKind::Sha1, false).is_err());
+        assert!(parse_client_capabilities("object-format=sha256", HashKind::Sha1, false).is_err());
+        assert!(parse_client_capabilities("filter", HashKind::Sha1, false).is_err());
+        let with_filter = parse_client_capabilities("side-band-64k filter", HashKind::Sha1, true)
+            .expect("filter accepted when enabled");
+        assert!(with_filter.filter);
     }
 
     #[test]
@@ -1661,12 +1990,14 @@ mod tests {
             symref_head: None,
             advertised_oids: HashSet::from([wide_tree.id]),
             visible_annotated_tags: Vec::new(),
+            filter_policy: UploadPackFilterPolicy::default(),
         };
         let req = NegotiatedRequest {
             wants: vec![wide_tree.id],
             haves: Vec::new(),
             caps: NegotiatedCapabilities::default(),
             last_common: None,
+            filter: None,
         };
         let exact_pack = collect_pack_objects_with_limit(&storage, &ad_state, &req, 9)
             .expect("exact pack limit should succeed");
@@ -1727,12 +2058,14 @@ mod tests {
             symref_head: None,
             advertised_oids: HashSet::from([depth_31_tag]),
             visible_annotated_tags: Vec::new(),
+            filter_policy: UploadPackFilterPolicy::default(),
         };
         let req_31 = NegotiatedRequest {
             wants: vec![depth_31_tag],
             haves: Vec::new(),
             caps: NegotiatedCapabilities::default(),
             last_common: None,
+            filter: None,
         };
         let pack_31 = collect_pack_objects(&storage, &ad_31, &req_31)
             .expect("depth 31 want should succeed with terminal object");
@@ -1755,12 +2088,14 @@ mod tests {
             symref_head: None,
             advertised_oids: HashSet::from([depth_32_tag, target_blob]),
             visible_annotated_tags: vec![(depth_32_tag, target_blob)],
+            filter_policy: UploadPackFilterPolicy::default(),
         };
         let req_want_32 = NegotiatedRequest {
             wants: vec![depth_32_tag],
             haves: Vec::new(),
             caps: NegotiatedCapabilities::default(),
             last_common: None,
+            filter: None,
         };
         assert!(
             collect_pack_objects(&storage, &ad_32, &req_want_32).is_err(),
@@ -1775,6 +2110,7 @@ mod tests {
                 ..NegotiatedCapabilities::default()
             },
             last_common: None,
+            filter: None,
         };
         assert!(
             collect_pack_objects(&storage, &ad_32, &req_include_tag_32).is_err(),
@@ -1809,6 +2145,7 @@ mod tests {
             symref_head: None,
             advertised_oids: HashSet::from([outer_tag, target_blob]),
             visible_annotated_tags: vec![(outer_tag, target_blob)],
+            filter_policy: UploadPackFilterPolicy::default(),
         };
         let req = NegotiatedRequest {
             wants: vec![target_blob],
@@ -1818,6 +2155,7 @@ mod tests {
                 ..NegotiatedCapabilities::default()
             },
             last_common: None,
+            filter: None,
         };
 
         let objects = collect_pack_objects(&storage, &ad_state, &req)
@@ -1826,5 +2164,107 @@ mod tests {
         assert!(oids.contains(&target_blob), "missing terminal target");
         assert!(oids.contains(&outer_tag), "missing outer tag");
         assert!(oids.contains(&inner_tag), "missing inner tag");
+    }
+
+    #[test]
+    fn upload_pack_advertisement_and_negotiation_enforce_filter_policy() {
+        use git_internal::internal::object::{commit::Commit, tree::TreeItem};
+
+        git_internal::hash::set_hash_kind(HashKind::Sha1);
+        let (_dir, storage) = test_storage();
+
+        let root_blob = store_blob(&storage, "root-content\n");
+        let sub_blob = store_blob(&storage, "sub-content-longer\n");
+        let sub_tree = Tree::from_tree_items(vec![TreeItem::new(
+            TreeItemMode::Blob,
+            sub_blob,
+            "nested.txt".to_string(),
+        )])
+        .expect("sub tree");
+        storage
+            .put(&sub_tree.id, &sub_tree.to_data().unwrap(), ObjectType::Tree)
+            .expect("put sub tree");
+        let root_tree = Tree::from_tree_items(vec![
+            TreeItem::new(TreeItemMode::Blob, root_blob, "root.txt".to_string()),
+            TreeItem::new(TreeItemMode::Tree, sub_tree.id, "sub".to_string()),
+        ])
+        .expect("root tree");
+        storage
+            .put(
+                &root_tree.id,
+                &root_tree.to_data().unwrap(),
+                ObjectType::Tree,
+            )
+            .expect("put root tree");
+        let commit = Commit::from_tree_id(root_tree.id, Vec::new(), "c1\n");
+        storage
+            .put(&commit.id, &commit.to_data().unwrap(), ObjectType::Commit)
+            .expect("put commit");
+
+        let caps_disabled = advertised_capabilities(HashKind::Sha1, None, false);
+        assert!(!caps_disabled.split(' ').any(|c| c == "filter"));
+        let caps_enabled = advertised_capabilities(HashKind::Sha1, None, true);
+        assert!(caps_enabled.split(' ').any(|c| c == "filter"));
+
+        let policy = UploadPackFilterPolicy::from_entries([
+            ("uploadpack.allowfilter", "true"),
+            ("uploadpackfilter.tree.maxDepth", "1"),
+        ])
+        .expect("policy");
+        let ad_state = AdvertisementState {
+            hash_kind: HashKind::Sha1,
+            namespaced: false,
+            refs: vec![(commit.id.to_string(), "refs/heads/main".to_string())],
+            symref_head: None,
+            advertised_oids: HashSet::from([commit.id]),
+            visible_annotated_tags: Vec::new(),
+            filter_policy: policy,
+        };
+
+        // Valid `tree:1` negotiation succeeds and omits nested subtree/blobs.
+        let mut req_buf = BytesMut::new();
+        add_pkt_line_string(&mut req_buf, format!("want {} filter\n", commit.id));
+        add_pkt_line_string(&mut req_buf, "filter tree:1\n".to_string());
+        req_buf.extend_from_slice(b"0000");
+        add_pkt_line_string(&mut req_buf, "done\n".to_string());
+
+        let mut out_ok = Vec::new();
+        let negotiated = read_negotiation(
+            &mut std::io::Cursor::new(&req_buf),
+            &mut out_ok,
+            &ad_state,
+            &storage,
+        )
+        .expect("valid tree:1 request")
+        .expect("some request");
+        assert!(negotiated.caps.filter);
+        let pack_objs = collect_pack_objects(&storage, &ad_state, &negotiated)
+            .expect("collect tree:1 pack objects");
+        let pack_oids: HashSet<ObjectHash> = pack_objs.iter().map(|(o, _)| *o).collect();
+        assert!(pack_oids.contains(&commit.id));
+        assert!(pack_oids.contains(&root_tree.id));
+        assert!(!pack_oids.contains(&root_blob));
+        assert!(!pack_oids.contains(&sub_tree.id));
+        assert!(!pack_oids.contains(&sub_blob));
+
+        // Exceeding maxDepth (`tree:2`) fails closed and writes an `ERR` pkt-line.
+        let mut req_bad = BytesMut::new();
+        add_pkt_line_string(&mut req_bad, format!("want {} filter\n", commit.id));
+        add_pkt_line_string(&mut req_bad, "filter tree:2\n".to_string());
+        req_bad.extend_from_slice(b"0000");
+        add_pkt_line_string(&mut req_bad, "done\n".to_string());
+        let mut out_bad = Vec::new();
+        let err = read_negotiation(
+            &mut std::io::Cursor::new(&req_bad),
+            &mut out_bad,
+            &ad_state,
+            &storage,
+        )
+        .expect_err("tree:2 must be rejected");
+        assert!(err.to_string().contains("exceeds maxDepth 1"));
+        assert!(
+            String::from_utf8_lossy(&out_bad).contains("ERR "),
+            "expected ERR pkt-line on wire"
+        );
     }
 }

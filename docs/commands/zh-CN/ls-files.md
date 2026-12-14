@@ -31,7 +31,7 @@ Pathspec 会相对于调用命令时的当前工作目录解析，而不是强�
 它既支持精确文件匹配、目录前缀过滤和默认通配符，也支持共享 pathspec 引擎的
 `:(top)`、`:(exclude)`、`:(icase)`、`:(literal)`、`:(glob)` magic；子目录中使用
 `:(icase)` 时保持当前目录（cwd）字面前缀，仅对 pathspec 本体折叠大小写；若 pathspec
-解析到仓库外，则会报错。resolve-undo 和 sparse-checkout 集成仍未公开。
+解析到仓库外，则会报错。索引 v4 sparse-directory 折叠条目（`--sparse`）与 resolve-undo 仍未公开；由 [`libra sparse-checkout`](sparse-checkout.md) 或 `update-index --skip-worktree` 写入的 `skip-worktree` 条目按下方规则展示。
 
 skip-worktree 条目（见 [`update-index`](update-index.md)）会出现在普通、`-t` 与
 `-v` 列表中并标为 `S`，但会被 `-d` 与 `-m` 排除（Git 不会为它们读取工作树）。
@@ -190,3 +190,11 @@ tracked-dir/alpha.txt\0tracked-dir/bravo.txt\0
 | 状态标签 | `-t` / `-v`（H/R/C/?/M/S） | `-t` / `-v`（H/S/M/R/C/K/?） | 模型不同（`-v` 的小写 assume-unchanged 不支持；`K`/`U` 不支持） |
 | 未合并条目 | `-u` / `--unmerged` | `-u` / `--unmerged` | 模型不同 |
 | 路径基 | 默认 cwd 相对；`--full-name` 按需 | `--full-name` | 一致 |
+
+## Wave AD 补充说明（`PLM-05`）
+
+- 端到端支持经 [`libra update-index --assume-unchanged`](update-index.md) 标记的 `CE_VALID` 索引条目，并在 `-v` 模式下对齐 Git 以小写状态字母展示（`PLM-05` / `#540`）。
+## Wave AE 补充说明（`PLM-06`）
+
+- 新增 `--recurse-submodules` 并提供与 Git 对齐的互斥选项诊断（如与 `--others`/`--ignored`/`--unmerged` 组合）。
+- 支持 `%(objecttype)`、`%(objectsize)` 与 `%(objectsize:padded)` 格式化原子（`TC-3345`、`TC-3405`）。

@@ -2,6 +2,19 @@
 
 use super::state::SourceState;
 
+/// One local branch observed in the repository (read-only).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BranchSummary {
+    /// Local branch name (e.g. `"main"`, `"feat/..."`).
+    pub name: String,
+    /// Full tip commit id, if the branch has at least one commit.
+    pub oid: Option<String>,
+    /// Abbreviated tip commit id (7 chars) or `"unborn"`.
+    pub short: String,
+    /// Whether `HEAD` currently points to this branch.
+    pub is_current: bool,
+}
+
 /// Repository context used by the status bar and repository views.
 ///
 /// Paths are display labels relative to the repository; absolute host paths
@@ -20,6 +33,8 @@ pub struct RepoContext {
     pub object_format: String,
     /// Pinned HEAD commit (used to keep History on the same revision).
     pub head_oid: Option<String>,
+    /// Read-only list of local branches (current branch first, then `main`/`master`, then A-Z).
+    pub branches: Vec<BranchSummary>,
 }
 
 /// One immutable snapshot of a data source.

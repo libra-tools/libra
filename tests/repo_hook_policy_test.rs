@@ -4,11 +4,14 @@
 //!
 //! **Layer:** L1 — deterministic, no external dependencies.
 
+#[cfg(feature = "storage-sqlite")]
+use std::io::Write;
+#[cfg(feature = "storage-sqlite")]
+use std::process::Stdio;
 use std::{
     fs,
-    io::Write,
     path::{Path, PathBuf},
-    process::{Command, Output, Stdio},
+    process::{Command, Output},
 };
 
 use libra::{
@@ -21,6 +24,7 @@ use libra::{
         test::{ChangeDirGuard, setup_with_new_libra_in},
     },
 };
+#[cfg(feature = "storage-sqlite")]
 use serde_json::Value;
 use serial_test::serial;
 
@@ -97,6 +101,7 @@ fn init_cli_repo(extra_env: &[(&str, &str)]) -> tempfile::TempDir {
     repo
 }
 
+#[cfg(feature = "storage-sqlite")]
 fn run_bridge_commit(repo: &Path, extra_env: &[(&str, &str)]) -> Vec<Value> {
     let body = concat!(
         r#"{"jsonrpc":"2.0","method":"initialize","params":{"protocol":{"major":1,"minor":0}},"id":1}"#,
@@ -251,14 +256,11 @@ fn cli_commit_still_runs_pre_commit() {
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[test]
 fn bridge_commit_still_runs_pre_commit() {
     // Bridge mutation dispatch (`commit.create`) currently runs on SQLite repositories.
-    let env: &[(&str, &str)] = if cfg!(feature = "storage-sqlite") {
-        &[("LIBRA_STORAGE_BACKEND", "sqlite")]
-    } else {
-        &[]
-    };
+    let env: &[(&str, &str)] = &[("LIBRA_STORAGE_BACKEND", "sqlite")];
     let repo = init_cli_repo(env);
     let marker = install_marker_hook(repo.path(), "pre-commit", "bridge-pre-marker.txt");
     fs::write(repo.path().join("f.txt"), "hello\n").expect("write file");
@@ -290,13 +292,10 @@ fn cli_commit_still_runs_post_commit() {
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[test]
 fn bridge_commit_still_runs_post_commit() {
-    let env: &[(&str, &str)] = if cfg!(feature = "storage-sqlite") {
-        &[("LIBRA_STORAGE_BACKEND", "sqlite")]
-    } else {
-        &[]
-    };
+    let env: &[(&str, &str)] = &[("LIBRA_STORAGE_BACKEND", "sqlite")];
     let repo = init_cli_repo(env);
     let marker = install_marker_hook(repo.path(), "post-commit", "bridge-post-marker.txt");
     fs::write(repo.path().join("f.txt"), "hello\n").expect("write file");

@@ -1130,7 +1130,8 @@ async fn test_rename_current_branch() {
         force_create: None,
         orphan: None,
         detach: false,
-        track: false,
+        track: None,
+        no_track: false,
         force: false,
         ignore_other_worktrees: false,
         guess: false,
@@ -1544,7 +1545,8 @@ async fn test_branch_delete_safe() {
         force_create: None,
         orphan: None,
         detach: false,
-        track: false,
+        track: None,
+        no_track: false,
         force: false,
         ignore_other_worktrees: false,
         guess: false,
@@ -1576,7 +1578,8 @@ async fn test_branch_delete_safe() {
         force_create: None,
         orphan: None,
         detach: false,
-        track: false,
+        track: None,
+        no_track: false,
         force: false,
         ignore_other_worktrees: false,
         guess: false,
@@ -1634,7 +1637,8 @@ async fn test_branch_delete_safe() {
         force_create: None,
         orphan: None,
         detach: false,
-        track: false,
+        track: None,
+        no_track: false,
         force: false,
         ignore_other_worktrees: false,
         guess: false,
@@ -1649,7 +1653,8 @@ async fn test_branch_delete_safe() {
         force_create: None,
         orphan: None,
         detach: false,
-        track: false,
+        track: None,
+        no_track: false,
         force: false,
         ignore_other_worktrees: false,
         guess: false,
@@ -1810,7 +1815,8 @@ async fn test_branch_contains_commit_filter() {
         force_create: None,
         orphan: None,
         detach: false,
-        track: false,
+        track: None,
+        no_track: false,
         force: false,
         ignore_other_worktrees: false,
         guess: false,
@@ -1832,7 +1838,8 @@ async fn test_branch_contains_commit_filter() {
         force_create: None,
         orphan: None,
         detach: false,
-        track: false,
+        track: None,
+        no_track: false,
         force: false,
         ignore_other_worktrees: false,
         guess: false,
@@ -11913,5 +11920,2571 @@ fn sy05_git_reference_diagnostics() {
         !run_libra_command(&["reflog", "exists", "refs/heads/i_am_broken"], root)
             .status
             .success()
+    );
+}
+
+// ===========================================================================
+// RBT-05 (#675): worktree '+' marker & color.branch.worktree + detached-from tag
+// ===========================================================================
+
+#[test]
+fn rbt05_worktree_marker_and_color_branch_worktree() {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+
+    assert_cli_success(&run_libra_command(&["tag", "fromtag"], root), "tag fromtag");
+    assert_cli_success(
+        &run_libra_command(&["branch", "branch-one"], root),
+        "branch branch-one",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "branch-two"], root),
+        "branch branch-two",
+    );
+
+    let wt_parent = tempdir().expect("worktree parent");
+    let wt_path = wt_parent.path().join("wt-two");
+    assert_cli_success(
+        &run_libra_command(
+            &["worktree", "add", &wt_path.to_string_lossy(), "branch-two"],
+            root,
+        ),
+        "worktree add branch-two",
+    );
+
+    // Plain listing from main worktree marks branch-two with `+ `.
+    let plain = run_libra_command(&["branch"], root);
+    assert_cli_success(&plain, "branch plain from main");
+    assert_eq!(
+        String::from_utf8_lossy(&plain.stdout),
+        "  branch-one\n+ branch-two\n* main\n",
+        "plain listing from main worktree"
+    );
+
+    // `--column=always` also preserves the `+ ` marker.
+    let col = run_libra_command(&["branch", "--column=always"], root);
+    assert_cli_success(&col, "branch --column=always from main");
+    let col_stdout = String::from_utf8_lossy(&col.stdout);
+    assert!(
+        col_stdout.contains("+ branch-two"),
+        "expected '+ branch-two' in --column output: {col_stdout:?}"
+    );
+
+    // Default `color.branch.worktree` is cyan (`\x1b[36m`).
+    let color_default = run_libra_command(&["branch", "--color=always"], root);
+    assert_cli_success(&color_default, "branch --color=always default");
+    assert_eq!(
+        color_default.stdout,
+        b"  branch-one\x1b[m\n+ \x1b[36mbranch-two\x1b[m\n* \x1b[32mmain\x1b[m\n",
+        "default worktree color stdout: {:?}",
+        String::from_utf8_lossy(&color_default.stdout)
+    );
+
+    // Custom `color.branch.worktree` overrides the default cyan slot.
+    assert_cli_success(
+        &run_libra_command(&["config", "color.branch.worktree", "yellow"], root),
+        "config color.branch.worktree yellow",
+    );
+    let color_custom = run_libra_command(&["branch", "--color=always"], root);
+    assert_cli_success(&color_custom, "branch --color=always custom");
+    assert_eq!(
+        color_custom.stdout,
+        b"  branch-one\x1b[m\n+ \x1b[33mbranch-two\x1b[m\n* \x1b[32mmain\x1b[m\n",
+        "custom worktree color stdout: {:?}",
+        String::from_utf8_lossy(&color_custom.stdout)
+    );
+
+    // From the linked worktree, `branch-two` is current (`*`) and `main` gets `+ `.
+    let wt_plain = run_libra_command(&["branch"], &wt_path);
+    assert_cli_success(&wt_plain, "branch plain from linked worktree");
+    assert_eq!(
+        String::from_utf8_lossy(&wt_plain.stdout),
+        "  branch-one\n* branch-two\n+ main\n",
+        "plain listing from linked worktree"
+    );
+    let wt_color = run_libra_command(&["branch", "--color=always"], &wt_path);
+    assert_cli_success(&wt_color, "branch --color=always from linked worktree");
+    assert_eq!(
+        wt_color.stdout,
+        b"  branch-one\x1b[m\n* \x1b[32mbranch-two\x1b[m\n+ \x1b[33mmain\x1b[m\n",
+        "color listing from linked worktree: {:?}",
+        String::from_utf8_lossy(&wt_color.stdout)
+    );
+
+    // Detached HEAD in main worktree alongside linked worktree branch-two (TC-0196).
+    assert_cli_success(
+        &run_libra_command(&["checkout", "fromtag"], root),
+        "checkout fromtag",
+    );
+    let detached_color = run_libra_command(&["branch", "--color=always"], root);
+    assert_cli_success(&detached_color, "branch --color=always detached+worktree");
+    assert_eq!(
+        detached_color.stdout,
+        b"* \x1b[32m(HEAD detached at fromtag)\x1b[m\n  branch-one\x1b[m\n+ \x1b[33mbranch-two\x1b[m\n  main\x1b[m\n",
+        "detached+worktree color stdout: {:?}",
+        String::from_utf8_lossy(&detached_color.stdout)
+    );
+}
+
+#[test]
+fn rbt05_detached_head_from_tag_and_sort_cascades() {
+    let repo = tempdir().expect("tempdir");
+    let root = repo.path();
+    assert_cli_success(&run_libra_command(&["init"], root), "init");
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Test User"], root),
+        "config user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "test@example.com"], root),
+        "config user.email",
+    );
+
+    fs::write(root.join("one.txt"), "one\n").expect("write one");
+    assert_cli_success(&run_libra_command(&["add", "one.txt"], root), "add one");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "one", "--no-verify"], root),
+        "commit one",
+    );
+    let c1_oid = libra_stdout(&["rev-parse", "HEAD"], root)
+        .trim()
+        .to_string();
+    let c1_short: String = c1_oid.chars().take(7).collect();
+    assert_cli_success(&run_libra_command(&["tag", "fromtag"], root), "tag fromtag");
+    assert_cli_success(
+        &run_libra_command(&["branch", "branch-two"], root),
+        "branch branch-two",
+    );
+
+    fs::write(root.join("two.txt"), "two\n").expect("write two");
+    assert_cli_success(&run_libra_command(&["add", "two.txt"], root), "add two");
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "commit",
+                "-m",
+                "two with a deliberately longer commit message so objectsize differs cleanly",
+                "--no-verify",
+            ],
+            root,
+        ),
+        "commit two",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "branch-temp"], root),
+        "branch branch-temp",
+    );
+    // Verify `branch -M` force rename cascade (`#675` body / TC-0153).
+    assert_cli_success(
+        &run_libra_command(&["branch", "branch-one"], root),
+        "branch branch-one",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "-M", "branch-temp", "branch-one"], root),
+        "branch -M branch-temp branch-one",
+    );
+
+    // AC2: `checkout fromtag` records `moving from main to fromtag` and renders `at fromtag`.
+    assert_cli_success(
+        &run_libra_command(&["checkout", "fromtag"], root),
+        "checkout fromtag",
+    );
+    let reflog = libra_stdout(&["reflog", "show", "-n", "1", "HEAD"], root);
+    assert!(
+        reflog.contains("moving from main to fromtag"),
+        "HEAD reflog should record target tag name, got: {reflog}"
+    );
+    assert_eq!(
+        libra_stdout(&["branch"], root),
+        "* (HEAD detached at fromtag)\n  branch-one\n  branch-two\n  main\n",
+        "branch output at fromtag"
+    );
+    assert_eq!(
+        libra_stdout(&["branch", "--format=%(refname)"], root),
+        "(HEAD detached at fromtag)\nrefs/heads/branch-one\nrefs/heads/branch-two\nrefs/heads/main\n",
+        "branch --format at fromtag"
+    );
+
+    // Advance on detached HEAD -> `(HEAD detached from fromtag)`.
+    fs::write(root.join("three.txt"), "three\n").expect("write three");
+    assert_cli_success(&run_libra_command(&["add", "three.txt"], root), "add three");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "three", "--no-verify"], root),
+        "commit three",
+    );
+    assert_eq!(
+        libra_stdout(&["branch"], root),
+        "* (HEAD detached from fromtag)\n  branch-one\n  branch-two\n  main\n",
+        "branch output after advancing from fromtag"
+    );
+
+    // TC-0298 (`t3203#24`): `--sort=[-]objectsize` with `(HEAD detached from fromtag)`.
+    assert_eq!(
+        libra_stdout(&["branch", "--sort=objectsize"], root),
+        "* (HEAD detached from fromtag)\n  branch-two\n  branch-one\n  main\n",
+        "TC-0298 --sort=objectsize"
+    );
+    assert_eq!(
+        libra_stdout(&["branch", "--sort=-objectsize"], root),
+        "* (HEAD detached from fromtag)\n  branch-one\n  main\n  branch-two\n",
+        "TC-0298 --sort=-objectsize"
+    );
+
+    // TC-0300 (`t3203#26`): `--sort=[-]version:refname` with `(HEAD detached from fromtag)`.
+    assert_eq!(
+        libra_stdout(&["branch", "--sort=version:refname"], root),
+        "* (HEAD detached from fromtag)\n  branch-one\n  branch-two\n  main\n",
+        "TC-0300 --sort=version:refname"
+    );
+    assert_eq!(
+        libra_stdout(&["branch", "--sort=-version:refname"], root),
+        "* (HEAD detached from fromtag)\n  main\n  branch-two\n  branch-one\n",
+        "TC-0300 --sort=-version:refname"
+    );
+
+    // AC2 via `switch --detach fromtag` as well, and AC3 `switch -` regression guard.
+    assert_cli_success(&run_libra_command(&["switch", "main"], root), "switch main");
+    assert_cli_success(
+        &run_libra_command(&["switch", "--detach", "fromtag"], root),
+        "switch --detach fromtag",
+    );
+    assert_eq!(
+        libra_stdout(&["branch"], root).lines().next(),
+        Some("* (HEAD detached at fromtag)")
+    );
+    assert_cli_success(
+        &run_libra_command(&["switch", "-"], root),
+        "switch - back to main",
+    );
+    assert_eq!(
+        libra_stdout(&["branch", "--show-current"], root).trim(),
+        "main",
+        "switch - must return to main"
+    );
+
+    // AC3: detaching onto a raw OID falls back to `(HEAD detached at/from <7-hex>)`.
+    assert_cli_success(
+        &run_libra_command(&["switch", "--detach", &c1_oid], root),
+        "switch --detach raw oid",
+    );
+    assert_eq!(
+        libra_stdout(&["branch"], root).lines().next(),
+        Some(format!("* (HEAD detached at {c1_short})").as_str())
+    );
+    fs::write(root.join("four.txt"), "four\n").expect("write four");
+    assert_cli_success(&run_libra_command(&["add", "four.txt"], root), "add four");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "four", "--no-verify"], root),
+        "commit four",
+    );
+    assert_eq!(
+        libra_stdout(&["branch"], root).lines().next(),
+        Some(format!("* (HEAD detached from {c1_short})").as_str())
+    );
+}
+
+// ===========================================================================
+// RBT-07 (#684): branch -d/-D and -r -d/-D shorthand (@{upstream}/@{push}/@{-N})
+// ===========================================================================
+
+#[test]
+fn rbt07_delete_shorthand_local_upstream_push_and_prior() {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+
+    // AC1: `branch -D @{upstream}` deletes local upstream (`TC-0185` / `t3204#8`).
+    assert_cli_success(
+        &run_libra_command(&["branch", "up-del"], root),
+        "create up-del",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "-u", "up-del"], root),
+        "set upstream up-del",
+    );
+    let del_u = run_libra_command(&["branch", "-D", "@{upstream}"], root);
+    assert_cli_success(&del_u, "branch -D @{upstream}");
+    assert!(
+        String::from_utf8_lossy(&del_u.stdout).contains("Deleted branch up-del (was "),
+        "stdout: {}",
+        String::from_utf8_lossy(&del_u.stdout)
+    );
+    assert!(
+        !run_libra_command(&["rev-parse", "--verify", "refs/heads/up-del"], root)
+            .status
+            .success()
+    );
+
+    // Safe `-d @{u}` refuses unmerged local upstream, succeeds when merged.
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "unmerged-up"], root),
+        "switch -c unmerged-up",
+    );
+    fs::write(root.join("u.txt"), "unmerged\n").expect("write u.txt");
+    assert_cli_success(&run_libra_command(&["add", "u.txt"], root), "add u.txt");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "unmerged", "--no-verify"], root),
+        "commit unmerged",
+    );
+    assert_cli_success(&run_libra_command(&["switch", "main"], root), "switch main");
+    assert_cli_success(
+        &run_libra_command(&["branch", "-u", "unmerged-up"], root),
+        "set upstream unmerged-up",
+    );
+    let safe_fail = run_libra_command(&["branch", "-d", "@{u}"], root);
+    assert_eq!(
+        safe_fail.status.code(),
+        Some(1),
+        "unmerged -d @{{u}} must exit 1"
+    );
+    assert!(
+        String::from_utf8_lossy(&safe_fail.stderr).contains("is not fully merged"),
+        "stderr: {}",
+        String::from_utf8_lossy(&safe_fail.stderr)
+    );
+    let force_ok = run_libra_command(&["branch", "-D", "@{u}"], root);
+    assert_cli_success(&force_ok, "branch -D @{u}");
+    assert!(String::from_utf8_lossy(&force_ok.stdout).contains("Deleted branch unmerged-up (was "));
+
+    // Safe `-d @{upstream}` on a merged local upstream succeeds.
+    assert_cli_success(
+        &run_libra_command(&["branch", "merged-up"], root),
+        "create merged-up",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "-u", "merged-up"], root),
+        "set upstream merged-up",
+    );
+    let safe_ok = run_libra_command(&["branch", "-d", "@{upstream}"], root);
+    assert_cli_success(&safe_ok, "branch -d @{upstream}");
+    assert!(String::from_utf8_lossy(&safe_ok.stdout).contains("Deleted branch merged-up (was "));
+
+    // `<branch>@{upstream}` and `@{push}` (with `push.default=upstream`) resolve local targets.
+    assert_cli_success(&run_libra_command(&["branch", "side"], root), "create side");
+    assert_cli_success(
+        &run_libra_command(&["branch", "side-up"], root),
+        "create side-up",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "-u", "side-up", "side"], root),
+        "set side upstream",
+    );
+    let del_named_up = run_libra_command(&["branch", "-D", "side@{upstream}"], root);
+    assert_cli_success(&del_named_up, "branch -D side@{upstream}");
+    assert!(String::from_utf8_lossy(&del_named_up.stdout).contains("Deleted branch side-up (was "));
+
+    assert_cli_success(
+        &run_libra_command(&["config", "push.default", "upstream"], root),
+        "config push.default upstream",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "push-target"], root),
+        "create push-target",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "-u", "push-target"], root),
+        "set upstream push-target",
+    );
+    let del_push = run_libra_command(&["branch", "-D", "@{push}"], root);
+    assert_cli_success(&del_push, "branch -D @{push}");
+    assert!(String::from_utf8_lossy(&del_push.stdout).contains("Deleted branch push-target (was "));
+
+    // `@{-1}` and `@{-1}@{upstream}` resolve prior branch & prior branch's upstream.
+    assert_cli_success(
+        &run_libra_command(&["branch", "prior-up"], root),
+        "create prior-up",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "-u", "prior-up", "side"], root),
+        "set side upstream to prior-up",
+    );
+    assert_cli_success(&run_libra_command(&["switch", "side"], root), "switch side");
+    assert_cli_success(&run_libra_command(&["switch", "main"], root), "switch main");
+    let del_prior_up = run_libra_command(&["branch", "-D", "@{-1}@{upstream}"], root);
+    assert_cli_success(&del_prior_up, "branch -D @{-1}@{upstream}");
+    assert!(
+        String::from_utf8_lossy(&del_prior_up.stdout).contains("Deleted branch prior-up (was ")
+    );
+    let del_prior = run_libra_command(&["branch", "-D", "@{-1}"], root);
+    assert_cli_success(&del_prior, "branch -D @{-1}");
+    assert!(String::from_utf8_lossy(&del_prior.stdout).contains("Deleted branch side (was "));
+}
+
+#[test]
+fn rbt07_delete_shorthand_remote_upstream_and_ambiguity_guards() {
+    let workspace = tempdir().expect("workspace");
+    let remote_dir = workspace.path().join("remote");
+    let local_dir = workspace.path().join("local");
+    fs::create_dir_all(&remote_dir).expect("mkdir remote");
+    fs::create_dir_all(&local_dir).expect("mkdir local");
+
+    // Seed local remote repo with `remote-del` and `remote-push`.
+    assert_cli_success(&run_libra_command(&["init"], &remote_dir), "init remote");
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Test User"], &remote_dir),
+        "remote user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "test@example.com"], &remote_dir),
+        "remote user.email",
+    );
+    fs::write(remote_dir.join("a.txt"), "a\n").expect("write a.txt");
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], &remote_dir), "add a");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "init", "--no-verify"], &remote_dir),
+        "commit remote",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "remote-del"], &remote_dir),
+        "remote branch remote-del",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "remote-safe"], &remote_dir),
+        "remote branch remote-safe",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "remote-push"], &remote_dir),
+        "remote branch remote-push",
+    );
+
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "clone",
+                &remote_dir.to_string_lossy(),
+                &local_dir.to_string_lossy(),
+            ],
+            workspace.path(),
+        ),
+        "clone local",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Test User"], &local_dir),
+        "local user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "test@example.com"], &local_dir),
+        "local user.email",
+    );
+
+    // AC2 (`TC-0187` / `t3204#10`): create local lookalikes matching remote upstream name.
+    assert_cli_success(
+        &run_libra_command(&["branch", "-u", "origin/remote-del"], &local_dir),
+        "set upstream origin/remote-del",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "origin/remote-del"], &local_dir),
+        "create local lookalike origin/remote-del",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "remotes/origin/remote-del"], &local_dir),
+        "create local lookalike remotes/origin/remote-del",
+    );
+
+    let local_del_remote_up = run_libra_command(&["branch", "-D", "@{upstream}"], &local_dir);
+    assert_eq!(
+        local_del_remote_up.status.code(),
+        Some(1),
+        "AC2 must fail with exit 1; stderr: {}",
+        String::from_utf8_lossy(&local_del_remote_up.stderr)
+    );
+    for must_exist in [
+        "refs/remotes/origin/remote-del",
+        "refs/heads/origin/remote-del",
+        "refs/heads/remotes/origin/remote-del",
+    ] {
+        assert_cli_success(
+            &run_libra_command(&["rev-parse", "--verify", must_exist], &local_dir),
+            &format!("AC2 ref must remain intact: {must_exist}"),
+        );
+    }
+
+    // AC3 (`TC-0186` / `t3204#9`): `-r -D @{upstream}`, `-r -d @{upstream}`, `-r -D @{push}`.
+    let r_del_up = run_libra_command(&["branch", "-r", "-D", "@{upstream}"], &local_dir);
+    assert_cli_success(&r_del_up, "branch -r -D @{upstream}");
+    assert!(
+        String::from_utf8_lossy(&r_del_up.stdout)
+            .contains("Deleted remote-tracking branch origin/remote-del (was "),
+        "stdout: {}",
+        String::from_utf8_lossy(&r_del_up.stdout)
+    );
+    assert!(
+        !run_libra_command(
+            &["rev-parse", "--verify", "refs/remotes/origin/remote-del"],
+            &local_dir
+        )
+        .status
+        .success()
+    );
+    // Lookalike local branches remain untouched.
+    assert_cli_success(
+        &run_libra_command(
+            &["rev-parse", "--verify", "refs/heads/origin/remote-del"],
+            &local_dir,
+        ),
+        "local lookalike origin/remote-del still exists",
+    );
+
+    assert_cli_success(
+        &run_libra_command(&["branch", "-u", "origin/remote-safe"], &local_dir),
+        "set upstream origin/remote-safe",
+    );
+    let r_del_safe = run_libra_command(&["branch", "-r", "-d", "@{upstream}"], &local_dir);
+    assert_cli_success(&r_del_safe, "branch -r -d @{upstream}");
+    assert!(
+        String::from_utf8_lossy(&r_del_safe.stdout)
+            .contains("Deleted remote-tracking branch origin/remote-safe (was ")
+    );
+
+    assert_cli_success(
+        &run_libra_command(&["config", "push.default", "upstream"], &local_dir),
+        "config push.default upstream",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "-u", "origin/remote-push"], &local_dir),
+        "set upstream origin/remote-push",
+    );
+    let r_del_push = run_libra_command(&["branch", "-r", "-D", "@{push}"], &local_dir);
+    assert_cli_success(&r_del_push, "branch -r -D @{push}");
+    assert!(
+        String::from_utf8_lossy(&r_del_push.stdout)
+            .contains("Deleted remote-tracking branch origin/remote-push (was ")
+    );
+
+    // AC3 (`TC-0200` / `t3204#11`): `-r -D @{-1}` and `-r -D @{upstream}` on local upstream refuse.
+    assert_cli_success(
+        &run_libra_command(&["branch", "local-up"], &local_dir),
+        "create local-up",
+    );
+    assert_cli_success(
+        &run_libra_command(&["switch", "local-up"], &local_dir),
+        "switch local-up",
+    );
+    assert_cli_success(
+        &run_libra_command(&["switch", "main"], &local_dir),
+        "switch main",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "-u", "local-up"], &local_dir),
+        "set upstream local-up",
+    );
+
+    let r_del_prior = run_libra_command(&["branch", "-r", "-D", "@{-1}"], &local_dir);
+    assert_eq!(r_del_prior.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&r_del_prior.stderr)
+            .contains("remote-tracking branch '@{-1}' not found")
+    );
+    let r_del_local_up = run_libra_command(&["branch", "-r", "-D", "@{upstream}"], &local_dir);
+    assert_eq!(r_del_local_up.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&r_del_local_up.stderr)
+            .contains("remote-tracking branch '@{upstream}' not found")
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["rev-parse", "--verify", "refs/heads/local-up"],
+            &local_dir,
+        ),
+        "local-up must remain intact",
+    );
+
+    // AC4: no upstream configured and detached HEAD fail cleanly without mutations.
+    assert_cli_success(
+        &run_libra_command(&["branch", "--unset-upstream"], &local_dir),
+        "unset upstream",
+    );
+    let no_up = run_libra_command(&["branch", "-D", "@{upstream}"], &local_dir);
+    assert_eq!(no_up.status.code(), Some(128));
+    assert!(
+        String::from_utf8_lossy(&no_up.stderr).contains("no upstream configured for branch 'main'"),
+        "stderr: {}",
+        String::from_utf8_lossy(&no_up.stderr)
+    );
+    assert_cli_success(
+        &run_libra_command(&["switch", "--detach", "HEAD"], &local_dir),
+        "detach HEAD",
+    );
+    let detached_del = run_libra_command(&["branch", "-D", "@{upstream}"], &local_dir);
+    assert_eq!(detached_del.status.code(), Some(128));
+    assert!(
+        String::from_utf8_lossy(&detached_del.stderr).contains("HEAD does not point to a branch"),
+        "stderr: {}",
+        String::from_utf8_lossy(&detached_del.stderr)
+    );
+}
+
+// ===========================================================================
+// RBT-09 (#687): 0-arg -c/--copy/-C/-M and >2-arg rename/copy exit 128
+// ===========================================================================
+
+#[test]
+fn rbt09_zero_arg_copy_rename_and_too_many_args_exit_128() {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+
+    assert_cli_success(
+        &run_libra_command(&["branch", "alpha"], root),
+        "create alpha",
+    );
+    assert_cli_success(&run_libra_command(&["branch", "beta"], root), "create beta");
+
+    // AC1: 0-arg `-m`, `-M`, `-c`, `--copy`, `-C`, `--copy-force` all exit 128 + `branch name required`.
+    for argv in [
+        &["branch", "-m"][..],
+        &["branch", "-M"][..],
+        &["branch", "-c"][..],
+        &["branch", "--copy"][..],
+        &["branch", "-C"][..],
+        &["branch", "--copy-force"][..],
+    ] {
+        let out = run_libra_command(argv, root);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            out.status.code(),
+            Some(128),
+            "0-arg {argv:?} must exit 128; stderr: {stderr}"
+        );
+        assert!(
+            stderr.contains("branch name required"),
+            "0-arg {argv:?} missing 'branch name required': {stderr}"
+        );
+    }
+
+    // JSON error envelope for 0-arg `--copy`.
+    let json_copy = run_libra_command(&["--json", "branch", "--copy"], root);
+    assert_eq!(json_copy.status.code(), Some(128));
+    let json_stderr = String::from_utf8_lossy(&json_copy.stderr);
+    assert!(
+        json_stderr.contains("branch name required"),
+        "json --copy stderr: {json_stderr}"
+    );
+
+    // AC2: >2-arg rename exits 128 with `too many arguments for a rename operation`.
+    for argv in [
+        &["branch", "-m", "alpha", "beta", "gamma"][..],
+        &["branch", "-M", "alpha", "beta", "gamma"][..],
+        &["branch", "-m", "-f", "alpha", "beta", "gamma"][..],
+    ] {
+        let out = run_libra_command(argv, root);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            out.status.code(),
+            Some(128),
+            ">2-arg {argv:?} must exit 128; stderr: {stderr}"
+        );
+        assert!(
+            stderr.contains("too many arguments for a rename operation"),
+            ">2-arg {argv:?} stderr: {stderr}"
+        );
+    }
+
+    // AC2: >2-arg copy exits 128 with `too many arguments for a copy operation`.
+    for argv in [
+        &["branch", "-c", "alpha", "beta", "gamma"][..],
+        &["branch", "--copy", "alpha", "beta", "gamma"][..],
+        &["branch", "-C", "alpha", "beta", "gamma"][..],
+        &["branch", "-c", "-f", "alpha", "beta", "gamma"][..],
+    ] {
+        let out = run_libra_command(argv, root);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            out.status.code(),
+            Some(128),
+            ">2-arg {argv:?} must exit 128; stderr: {stderr}"
+        );
+        assert!(
+            stderr.contains("too many arguments for a copy operation"),
+            ">2-arg {argv:?} stderr: {stderr}"
+        );
+    }
+
+    // Verify no branches were mutated or created.
+    assert_eq!(
+        libra_stdout(&["branch", "--format=%(refname:short)"], root),
+        "alpha\nbeta\nmain\n"
+    );
+
+    // Detached HEAD still reports `branch name required` on 0-arg `-c` / `--copy`.
+    assert_cli_success(
+        &run_libra_command(&["switch", "--detach", "HEAD"], root),
+        "detach HEAD",
+    );
+    for argv in [&["branch", "-c"][..], &["branch", "--copy"][..]] {
+        let out = run_libra_command(argv, root);
+        assert_eq!(out.status.code(), Some(128));
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("branch name required"),
+            "detached {argv:?} stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+// ===========================================================================
+// RBT-10 (#699): `--sort=[-]type` sort key and `%(type)` parity (TC-0299)
+// ===========================================================================
+
+#[test]
+fn sort_type() {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+
+    for name in ["b", "a", "c"] {
+        assert_cli_success(
+            &run_libra_command(&["branch", name], root),
+            &format!("create branch {name}"),
+        );
+    }
+
+    // AC1: `--sort=type` and `--sort=-type` both tie-break ascending by refname.
+    let asc = run_libra_command(
+        &["branch", "--sort=type", "--format=%(refname:short)"],
+        root,
+    );
+    assert_cli_success(&asc, "AC1 --sort=type");
+    assert_eq!(String::from_utf8_lossy(&asc.stdout), "a\nb\nc\nmain\n");
+
+    let desc = run_libra_command(
+        &["branch", "--sort=-type", "--format=%(refname:short)"],
+        root,
+    );
+    assert_cli_success(&desc, "AC1 --sort=-type");
+    assert_eq!(String::from_utf8_lossy(&desc.stdout), "a\nb\nc\nmain\n");
+
+    // `branch --format=%(refname:short)|%(type)` renders empty tag-header `%(type)` for commits.
+    let fmt = run_libra_command(&["branch", "--format=%(refname:short)|%(type)"], root);
+    assert_cli_success(&fmt, "branch --format %(type)");
+    assert_eq!(String::from_utf8_lossy(&fmt.stdout), "a|\nb|\nc|\nmain|\n");
+
+    // AC2: `branch.sort=type` and `branch.sort=-type` config values accepted.
+    assert_cli_success(
+        &run_libra_command(&["config", "branch.sort", "type"], root),
+        "config branch.sort=type",
+    );
+    assert_eq!(
+        libra_stdout(&["branch", "--format=%(refname:short)"], root),
+        "a\nb\nc\nmain\n"
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "branch.sort", "--", "-type"], root),
+        "config branch.sort=-type",
+    );
+    assert_eq!(
+        libra_stdout(&["branch", "--format=%(refname:short)"], root),
+        "a\nb\nc\nmain\n"
+    );
+
+    // AC2: `--no-sort --sort=type` and `--sort=-refname --no-sort --sort=type` clear prior keys.
+    assert_cli_success(
+        &run_libra_command(&["config", "branch.sort", "--", "-refname"], root),
+        "config branch.sort=-refname",
+    );
+    let reset_cfg = run_libra_command(
+        &[
+            "branch",
+            "--no-sort",
+            "--sort=type",
+            "--format=%(refname:short)",
+        ],
+        root,
+    );
+    assert_cli_success(&reset_cfg, "--no-sort --sort=type");
+    assert_eq!(
+        String::from_utf8_lossy(&reset_cfg.stdout),
+        "a\nb\nc\nmain\n"
+    );
+    let reset_cli = run_libra_command(
+        &[
+            "branch",
+            "--sort=-refname",
+            "--no-sort",
+            "--sort=type",
+            "--format=%(refname:short)",
+        ],
+        root,
+    );
+    assert_cli_success(&reset_cli, "--sort=-refname --no-sort --sort=type");
+    assert_eq!(
+        String::from_utf8_lossy(&reset_cli.stdout),
+        "a\nb\nc\nmain\n"
+    );
+
+    // AC4: invalid sort key hint includes `type`.
+    let bad = run_libra_command(&["branch", "--sort=no_such_key"], root);
+    assert!(!bad.status.success());
+    let bad_stderr = String::from_utf8_lossy(&bad.stderr);
+    assert!(
+        bad_stderr.contains("objecttype, type,"),
+        "expected 'type' in supported sort keys hint, got: {bad_stderr}"
+    );
+}
+
+// ===========================================================================
+// RBT-12 (#701): `--omit-empty` (TC-0307) & detached HEAD `--format` (TC-0304)
+// ===========================================================================
+
+#[test]
+fn rbt12_omit_empty_and_detached_format_t3203() {
+    let repo = tempdir().expect("tempdir");
+    let root = repo.path();
+    assert_cli_success(&run_libra_command(&["init"], root), "init");
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Test User"], root),
+        "config user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "test@example.com"], root),
+        "config user.email",
+    );
+
+    fs::write(root.join("one.txt"), "one\n").expect("write one");
+    assert_cli_success(&run_libra_command(&["add", "one.txt"], root), "add one");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "one", "--no-verify"], root),
+        "commit one",
+    );
+    assert_cli_success(&run_libra_command(&["tag", "fromtag"], root), "tag fromtag");
+    for name in ["ambiguous", "branch-one", "branch-two"] {
+        assert_cli_success(
+            &run_libra_command(&["branch", name], root),
+            &format!("create {name}"),
+        );
+    }
+
+    assert_cli_success(
+        &run_libra_command(&["checkout", "fromtag"], root),
+        "checkout fromtag",
+    );
+    fs::write(root.join("two.txt"), "two\n").expect("write two");
+    assert_cli_success(&run_libra_command(&["add", "two.txt"], root), "add two");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "two", "--no-verify"], root),
+        "commit two",
+    );
+
+    // AC2 (`TC-0304` / `t3203#31`): `--format="Refname is %(refname)"` starts with detached-from-tag.
+    let tc0304 = run_libra_command(&["branch", "--format=Refname is %(refname)"], root);
+    assert_cli_success(&tc0304, "TC-0304 branch --format");
+    assert_eq!(
+        String::from_utf8_lossy(&tc0304.stdout),
+        "Refname is (HEAD detached from fromtag)\n\
+         Refname is refs/heads/ambiguous\n\
+         Refname is refs/heads/branch-one\n\
+         Refname is refs/heads/branch-two\n\
+         Refname is refs/heads/main\n",
+        "TC-0304 stdout mismatch"
+    );
+
+    // AC3 (`TC-0307` / `t3203#35`): blank line preserved without `--omit-empty`, omitted with it.
+    let cond_fmt =
+        "--format=%(if:notequals=refs/heads/main)%(refname)%(then)Refname is %(refname)%(end)";
+    let with_blank = run_libra_command(&["branch", cond_fmt], root);
+    assert_cli_success(&with_blank, "TC-0307 without --omit-empty");
+    assert_eq!(
+        String::from_utf8_lossy(&with_blank.stdout),
+        "Refname is (HEAD detached from fromtag)\n\
+         Refname is refs/heads/ambiguous\n\
+         Refname is refs/heads/branch-one\n\
+         Refname is refs/heads/branch-two\n\
+         \n",
+        "without --omit-empty must preserve blank line for refs/heads/main"
+    );
+
+    let omitted = run_libra_command(&["branch", "--omit-empty", cond_fmt], root);
+    assert_cli_success(&omitted, "TC-0307 with --omit-empty");
+    assert_eq!(
+        String::from_utf8_lossy(&omitted.stdout),
+        "Refname is (HEAD detached from fromtag)\n\
+         Refname is refs/heads/ambiguous\n\
+         Refname is refs/heads/branch-one\n\
+         Refname is refs/heads/branch-two\n",
+        "with --omit-empty must drop blank line for refs/heads/main"
+    );
+
+    // AC1: `--omit-empty` conflicts with non-list actions (e.g. `-d`).
+    let conflict = run_libra_command(&["branch", "--omit-empty", "-d", "branch-one"], root);
+    assert!(
+        !conflict.status.success(),
+        "--omit-empty -d must fail; stdout: {}",
+        String::from_utf8_lossy(&conflict.stdout)
+    );
+    assert_cli_success(
+        &run_libra_command(&["rev-parse", "--verify", "refs/heads/branch-one"], root),
+        "branch-one must not be deleted",
+    );
+}
+
+/// Wave AB Codex Round 3 P2: `branch --sort=type` must propagate object read
+/// failures instead of silently collapsing unreadable refs to an empty sort key.
+#[test]
+fn branch_sort_type_propagates_missing_object_error() {
+    let repo = tempfile::tempdir().expect("tempdir");
+    let root = repo.path();
+    init_repo_via_cli(root);
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Sort Author"], root),
+        "user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "sort@example.com"], root),
+        "user.email",
+    );
+    fs::write(root.join("a.txt"), "base\n").expect("write a.txt");
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], root), "add a.txt");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "base", "--no-verify"], root),
+        "commit base",
+    );
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-b", "broken"], root),
+        "checkout -b broken",
+    );
+    fs::write(root.join("b.txt"), "broken\n").expect("write b.txt");
+    assert_cli_success(&run_libra_command(&["add", "b.txt"], root), "add b.txt");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "broken tip", "--no-verify"], root),
+        "commit broken",
+    );
+    let broken_out = run_libra_command(&["rev-parse", "HEAD"], root);
+    assert_cli_success(&broken_out, "rev-parse broken");
+    let broken_oid = String::from_utf8_lossy(&broken_out.stdout)
+        .trim()
+        .to_string();
+    assert_cli_success(
+        &run_libra_command(&["checkout", "main"], root),
+        "checkout main",
+    );
+
+    let loose_commit = root
+        .join(".libra/objects")
+        .join(&broken_oid[..2])
+        .join(&broken_oid[2..]);
+    fs::remove_file(&loose_commit).expect("remove loose commit object");
+
+    let out = run_libra_command(&["branch", "--sort=type"], root);
+    assert!(
+        !out.status.success(),
+        "branch --sort=type must fail when a ref target object is unreadable"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("failed to read object type") && stderr.contains(&broken_oid),
+        "expected contextual object read error, got:\n{stderr}"
+    );
+}
+
+// ===========================================================================
+// RBT-06 (#680) + RBT-02 DEFER-UR-06: unconfigured-remote refs & remote HEADs
+// in `branch -a/-r`, `color.branch` > `color.ui` cascade, `NO_COLOR`/`TERM=dumb`/
+// `--machine`, `color.branch.{upstream,plain}`, detached/unborn/`--column` color
+// ===========================================================================
+
+#[test]
+fn rbt06_t3205_unconfigured_remote_refs_and_heads() {
+    let repo = tempdir().expect("rbt06 t3205 repo");
+    let root = repo.path();
+    init_repo_via_cli(root);
+    configure_identity_via_cli(root);
+
+    fs::write(root.join("a.txt"), "one\n").expect("write a.txt");
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], root), "add a.txt");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "one", "--no-verify"], root),
+        "commit one",
+    );
+    assert_cli_success(&run_libra_command(&["branch", "x"], root), "branch x");
+
+    // Seed `refs/remotes/origin/main` WITHOUT configuring `remote.origin.url`
+    // (exact upstream `t3205#3` TC-0197 & `t3205#4` TC-0163 fixture).
+    assert_cli_success(
+        &run_libra_command(&["update-ref", "refs/remotes/origin/main", "HEAD"], root),
+        "update-ref refs/remotes/origin/main HEAD",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "color.branch.current", "cyan"], root),
+        "color.branch.current=cyan",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "color.branch.local", "blue"], root),
+        "color.branch.local=blue",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "color.branch.remote", "yellow"], root),
+        "color.branch.remote=yellow",
+    );
+
+    // TC-0197 (`t3205#3`): `branch --color -a` lists unconfigured remote with yellow slot.
+    let all = run_libra_command(&["branch", "--color=always", "-a"], root);
+    assert_cli_success(&all, "branch --color=always -a");
+    assert_eq!(
+        all.stdout,
+        b"* \x1b[36mmain\x1b[m\n  \x1b[34mx\x1b[m\n  \x1b[33mremotes/origin/main\x1b[m\n",
+        "TC-0197 stdout: {:?}",
+        String::from_utf8_lossy(&all.stdout)
+    );
+
+    // `branch --color -r` lists unconfigured remote without `remotes/` prefix.
+    let rem = run_libra_command(&["branch", "--color=always", "-r"], root);
+    assert_cli_success(&rem, "branch --color=always -r");
+    assert_eq!(
+        rem.stdout,
+        b"  \x1b[33morigin/main\x1b[m\n",
+        "branch -r stdout: {:?}",
+        String::from_utf8_lossy(&rem.stdout)
+    );
+
+    // TC-0163 (`t3205#4`): `branch --color -v -a` pads to longest displayed name.
+    let short = libra_stdout(&["rev-parse", "--short", "HEAD"], root)
+        .trim()
+        .to_string();
+    let verbose = run_libra_command(&["branch", "--color=always", "-v", "-a"], root);
+    assert_cli_success(&verbose, "branch --color=always -v -a");
+    let expected_v = format!(
+        "* \x1b[36mmain               \x1b[m {short} one\n  \x1b[34mx                  \x1b[m {short} one\n  \x1b[33mremotes/origin/main\x1b[m {short} one\n"
+    );
+    assert_eq!(
+        verbose.stdout,
+        expected_v.as_bytes(),
+        "TC-0163 stdout: {:?}",
+        String::from_utf8_lossy(&verbose.stdout)
+    );
+
+    // AC4: unconfigured remote symbolic HEAD (`symbolic-ref refs/remotes/origin/HEAD ...`)
+    // AND direct detached remote HEAD (`DEFER-UR-06`: `update-ref --no-deref refs/remotes/unconf/HEAD HEAD`).
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/main",
+            ],
+            root,
+        ),
+        "symbolic-ref refs/remotes/origin/HEAD",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "update-ref",
+                "--no-deref",
+                "refs/remotes/unconf/HEAD",
+                "HEAD",
+            ],
+            root,
+        ),
+        "detached refs/remotes/unconf/HEAD",
+    );
+
+    let r_plain = run_libra_command(&["branch", "-r"], root);
+    assert_cli_success(
+        &r_plain,
+        "branch -r with unconfigured symref & detached HEAD",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&r_plain.stdout),
+        "  origin/HEAD -> origin/main\n  origin/main\n  unconf/HEAD\n"
+    );
+
+    let r_color_v = run_libra_command(&["branch", "--color=always", "-r", "-v"], root);
+    assert_cli_success(&r_color_v, "branch --color=always -r -v");
+    let expected_rv = format!(
+        "  \x1b[33morigin/HEAD\x1b[m -> origin/main\n  \x1b[33morigin/main\x1b[m {short} one\n  \x1b[33munconf/HEAD\x1b[m {short} one\n"
+    );
+    assert_eq!(
+        r_color_v.stdout,
+        expected_rv.as_bytes(),
+        "branch -r -v color stdout: {:?}",
+        String::from_utf8_lossy(&r_color_v.stdout)
+    );
+}
+
+#[test]
+fn rbt06_color_cascade_env_slots_and_column_alignment() {
+    let repo = tempdir().expect("rbt06 color cascade repo");
+    let root = repo.path();
+    init_repo_via_cli(root);
+    configure_identity_via_cli(root);
+
+    // 1. Unborn HEAD respects color config & `color.branch.current` (not hardcoded `.green()`).
+    let unborn_plain = run_libra_command(&["branch"], root);
+    assert_cli_success(&unborn_plain, "unborn branch plain");
+    assert_eq!(unborn_plain.stdout, b"* main\n");
+
+    let unborn_colored = run_libra_command(
+        &[
+            "-c",
+            "color.branch=always",
+            "-c",
+            "color.branch.current=magenta",
+            "branch",
+        ],
+        root,
+    );
+    assert_cli_success(&unborn_colored, "unborn branch color.branch=always");
+    assert_eq!(unborn_colored.stdout, b"* \x1b[35mmain\x1b[m\n");
+
+    // Seed commits, a second branch, and an upstream tracking relationship.
+    fs::write(root.join("a.txt"), "one\n").expect("write a.txt");
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], root), "add a.txt");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "one", "--no-verify"], root),
+        "commit one",
+    );
+    assert_cli_success(&run_libra_command(&["branch", "feat"], root), "branch feat");
+    assert_cli_success(
+        &run_libra_command(&["update-ref", "refs/remotes/origin/main", "HEAD"], root),
+        "seed origin/main",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "branch.main.remote", "origin"], root),
+        "branch.main.remote",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "branch.main.merge", "refs/heads/main"], root),
+        "branch.main.merge",
+    );
+
+    // 2. Cascade: `color.ui=always` enables color when `color.branch` is unset.
+    let via_ui = run_libra_command(&["-c", "color.ui=always", "branch"], root);
+    assert_cli_success(&via_ui, "color.ui=always");
+    assert!(
+        via_ui.stdout.contains(&0x1b),
+        "expected ANSI under color.ui=always: {:?}",
+        String::from_utf8_lossy(&via_ui.stdout)
+    );
+
+    // `color.branch=never` overrides `color.ui=always`.
+    let branch_never = run_libra_command(
+        &[
+            "-c",
+            "color.ui=always",
+            "-c",
+            "color.branch=never",
+            "branch",
+        ],
+        root,
+    );
+    assert_cli_success(
+        &branch_never,
+        "color.branch=never overrides color.ui=always",
+    );
+    assert!(!branch_never.stdout.contains(&0x1b));
+
+    // Explicit `--color=auto` (piped) overrides `color.branch=always`.
+    let explicit_auto = run_libra_command(
+        &["-c", "color.branch=always", "branch", "--color=auto"],
+        root,
+    );
+    assert_cli_success(&explicit_auto, "--color=auto overrides color.branch=always");
+    assert!(!explicit_auto.stdout.contains(&0x1b));
+
+    // Explicit `--no-color` overrides `color.branch=always`.
+    let explicit_no_color =
+        run_libra_command(&["-c", "color.branch=always", "--no-color", "branch"], root);
+    assert_cli_success(
+        &explicit_no_color,
+        "--no-color overrides color.branch=always",
+    );
+    assert!(!explicit_no_color.stdout.contains(&0x1b));
+
+    // `NO_COLOR=1` and `TERM=dumb` suppress non-explicit `color.branch=always`,
+    // while explicit `--color=always` still wins; `--machine` never emits ANSI.
+    let no_color_env = run_libra_command_with_env(
+        &["-c", "color.branch=always", "branch"],
+        root,
+        &[("NO_COLOR", "1")],
+    );
+    assert_cli_success(&no_color_env, "NO_COLOR=1 suppresses config color");
+    assert!(!no_color_env.stdout.contains(&0x1b));
+
+    let dumb_env = run_libra_command_with_env(
+        &["-c", "color.branch=always", "branch"],
+        root,
+        &[("TERM", "dumb")],
+    );
+    assert_cli_success(&dumb_env, "TERM=dumb suppresses config color");
+    assert!(!dumb_env.stdout.contains(&0x1b));
+
+    let explicit_over_env = run_libra_command_with_env(
+        &["branch", "--color=always"],
+        root,
+        &[("NO_COLOR", "1"), ("TERM", "dumb")],
+    );
+    assert_cli_success(&explicit_over_env, "explicit --color=always wins over env");
+    assert!(explicit_over_env.stdout.contains(&0x1b));
+
+    let machine_out =
+        run_libra_command(&["--machine", "-c", "color.branch=always", "branch"], root);
+    assert_cli_success(&machine_out, "--machine suppresses ANSI");
+    assert!(!machine_out.stdout.contains(&0x1b));
+
+    // Invalid `color.branch` or `color.branch.plain` fails closed with exit 128.
+    let bad_mode = run_libra_command(&["-c", "color.branch=bogus", "branch"], root);
+    assert_eq!(bad_mode.status.code(), Some(128));
+    let bad_plain = run_libra_command(
+        &[
+            "-c",
+            "color.branch=never",
+            "-c",
+            "color.branch.plain=bogus",
+            "branch",
+        ],
+        root,
+    );
+    assert_eq!(bad_plain.status.code(), Some(128));
+
+    // 3. `color.branch.upstream` styles `[<upstream>]` in `-vv` (default blue, custom green).
+    let short = libra_stdout(&["rev-parse", "--short", "HEAD"], root)
+        .trim()
+        .to_string();
+    let vv_default = run_libra_command(&["-c", "color.branch=always", "branch", "-vv"], root);
+    assert_cli_success(&vv_default, "branch -vv default upstream color");
+    let vv_default_str = String::from_utf8_lossy(&vv_default.stdout);
+    assert!(
+        vv_default_str.contains(&format!(
+            "* \x1b[32mmain\x1b[m {short} [\x1b[34morigin/main\x1b[m] one"
+        )),
+        "expected default blue upstream color, got: {vv_default_str:?}"
+    );
+
+    let vv_custom = run_libra_command(
+        &[
+            "-c",
+            "color.branch=always",
+            "-c",
+            "color.branch.upstream=green",
+            "-c",
+            "color.branch.plain=magenta",
+            "branch",
+            "-vv",
+        ],
+        root,
+    );
+    assert_cli_success(&vv_custom, "branch -vv custom upstream color");
+    let vv_custom_str = String::from_utf8_lossy(&vv_custom.stdout);
+    assert!(
+        vv_custom_str.contains("[\x1b[32morigin/main\x1b[m]"),
+        "expected custom green upstream color, got: {vv_custom_str:?}"
+    );
+
+    // 4. `--column` renders configured colors AND aligns columns by ANSI-stripped width.
+    let col_plain = run_libra_command_with_env(
+        &["branch", "--column=always", "--color=never"],
+        root,
+        &[("COLUMNS", "80")],
+    );
+    assert_cli_success(&col_plain, "branch --column plain");
+    let col_color = run_libra_command_with_env(
+        &[
+            "-c",
+            "color.branch=always",
+            "-c",
+            "color.branch.current=yellow",
+            "-c",
+            "color.branch.local=blue",
+            "branch",
+            "--column=always",
+        ],
+        root,
+        &[("COLUMNS", "80")],
+    );
+    assert_cli_success(&col_color, "branch --column color");
+    assert_eq!(
+        col_color.stdout,
+        b"  \x1b[34mfeat\x1b[m * \x1b[33mmain\x1b[m\n",
+        "column colored output mismatch: {:?}",
+        String::from_utf8_lossy(&col_color.stdout)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&col_plain.stdout),
+        "  feat * main\n"
+    );
+
+    // 5. Detached HEAD uses `color.branch.current` (not hardcoded green).
+    assert_cli_success(
+        &run_libra_command(&["switch", "--detach", "HEAD"], root),
+        "switch --detach",
+    );
+    let det_colored = run_libra_command(
+        &[
+            "-c",
+            "color.branch=always",
+            "-c",
+            "color.branch.current=yellow",
+            "branch",
+        ],
+        root,
+    );
+    assert_cli_success(&det_colored, "detached HEAD color.branch.current=yellow");
+    let det_str = String::from_utf8_lossy(&det_colored.stdout);
+    assert!(
+        det_str.starts_with(&format!("* \x1b[33m(HEAD detached at {short})\x1b[m\n")),
+        "expected yellow detached HEAD line, got: {det_str:?}"
+    );
+}
+
+#[test]
+fn rbt08_edit_description_and_branch_ops_expand_prior_tc0284() {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+
+    // Create desc-branch and switch away to second so @{-1} == desc-branch.
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-b", "desc-branch"], root),
+        "checkout -b desc-branch",
+    );
+    std::fs::write(root.join("d.txt"), "d\n").expect("write d");
+    assert_cli_success(&run_libra_command(&["add", "d.txt"], root), "add d");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "desc commit", "--no-verify"], root),
+        "commit desc",
+    );
+    let desc_oid = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], root).stdout)
+        .trim()
+        .to_string();
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-b", "second"], root),
+        "checkout -b second",
+    );
+    std::fs::write(root.join("s.txt"), "s\n").expect("write s");
+    assert_cli_success(&run_libra_command(&["add", "s.txt"], root), "add s");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "second commit", "--no-verify"], root),
+        "commit second",
+    );
+    let second_oid =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], root).stdout)
+            .trim()
+            .to_string();
+
+    // 1. TC-0284 (t3204#15): `EDITOR=... libra branch --edit-description @{-1}`
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let editor_script = root.join("fake-editor.sh");
+        std::fs::write(
+            &editor_script,
+            "#!/bin/sh\nprintf 'prior branch description\\n' > \"$1\"\n",
+        )
+        .expect("write fake editor");
+        let mut perms = std::fs::metadata(&editor_script)
+            .expect("stat fake editor")
+            .permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&editor_script, perms).expect("chmod fake editor");
+
+        let edit = run_libra_command_with_env(
+            &["branch", "--edit-description", "@{-1}"],
+            root,
+            &[("EDITOR", editor_script.to_str().expect("editor utf8"))],
+        );
+        assert_cli_success(&edit, "branch --edit-description @{-1}");
+
+        let desc_val =
+            run_libra_command(&["config", "get", "branch.desc-branch.description"], root);
+        assert_cli_success(&desc_val, "get branch.desc-branch.description");
+        assert_eq!(
+            String::from_utf8_lossy(&desc_val.stdout).trim(),
+            "prior branch description"
+        );
+        let second_desc = run_libra_command(&["config", "get", "branch.second.description"], root);
+        assert!(
+            !second_desc.status.success(),
+            "current branch description must stay unset"
+        );
+
+        // Also verify @{-1}@{upstream} with --edit-description.
+        assert_cli_success(
+            &run_libra_command(&["branch", "upstream-branch"], root),
+            "create upstream-branch",
+        );
+        assert_cli_success(
+            &run_libra_command(
+                &["branch", "--set-upstream-to=upstream-branch", "desc-branch"],
+                root,
+            ),
+            "set upstream of desc-branch",
+        );
+        let edit_up = run_libra_command_with_env(
+            &["branch", "--edit-description", "@{-1}@{upstream}"],
+            root,
+            &[("EDITOR", editor_script.to_str().expect("editor utf8"))],
+        );
+        assert_cli_success(&edit_up, "branch --edit-description @{-1}@{upstream}");
+        let up_desc = run_libra_command(
+            &["config", "get", "branch.upstream-branch.description"],
+            root,
+        );
+        assert_cli_success(&up_desc, "get upstream-branch description");
+        assert_eq!(
+            String::from_utf8_lossy(&up_desc.stdout).trim(),
+            "prior branch description"
+        );
+    }
+
+    // 2. DEFER-BR-07: `branch -f @{-1} HEAD` moves `desc-branch` to `second_oid`.
+    assert_ne!(desc_oid, second_oid);
+    assert_cli_success(
+        &run_libra_command(&["branch", "-f", "@{-1}", "HEAD"], root),
+        "branch -f @{-1} HEAD",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "desc-branch"], root).stdout)
+            .trim(),
+        second_oid
+    );
+
+    // 3. `branch @{-1}` fails with already-exists (not invalid name).
+    let create_existing = run_libra_command(&["branch", "@{-1}"], root);
+    assert!(!create_existing.status.success());
+    let ce_stderr = String::from_utf8_lossy(&create_existing.stderr);
+    assert!(
+        ce_stderr.contains("desc-branch") && ce_stderr.contains("already exists"),
+        "expected already-exists for desc-branch, got: {ce_stderr}"
+    );
+
+    // 4. `branch -c @{-1} copied-prior` and `branch -m @{-1} renamed-prior`.
+    assert_cli_success(
+        &run_libra_command(&["branch", "-c", "@{-1}", "copied-prior"], root),
+        "branch -c @{-1} copied-prior",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "copied-prior"], root).stdout)
+            .trim(),
+        second_oid
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "-m", "@{-1}", "renamed-prior"], root),
+        "branch -m @{-1} renamed-prior",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "renamed-prior"], root).stdout)
+            .trim(),
+        second_oid
+    );
+    assert!(
+        !run_libra_command(&["rev-parse", "--verify", "refs/heads/desc-branch"], root)
+            .status
+            .success(),
+        "desc-branch must be renamed away"
+    );
+
+    // 5. Missing @{-99} fails cleanly with invalid branch name diagnostic.
+    let bad_prior = run_libra_command(&["branch", "-m", "@{-99}", "nope"], root);
+    assert!(!bad_prior.status.success());
+    let bp_stderr = String::from_utf8_lossy(&bad_prior.stderr);
+    assert!(
+        bp_stderr.contains("@{-99}"),
+        "expected diagnostic mentioning @{{-99}}, got: {bp_stderr}"
+    );
+}
+
+#[test]
+fn rbt11_branch_lists_heads_symrefs_and_t3203_ahead_behind_tc0301_tc0305() {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+
+    // Build pinned t3203 fixture:
+    // - c1 tagged `fromtag`
+    // - branch-one at c2 (1 commit ahead of fromtag)
+    // - branch-two at c1 (at fromtag)
+    // - main at c3 (2 commits ahead of fromtag)
+    // - detach HEAD at `fromtag` then advance with c_det so HEAD is
+    //   `(HEAD detached from fromtag)` and has distinct ahead-behind counts!
+    assert_cli_success(&run_libra_command(&["tag", "fromtag"], root), "tag fromtag");
+    assert_cli_success(
+        &run_libra_command(&["branch", "branch-two"], root),
+        "branch branch-two at c1",
+    );
+
+    std::fs::write(root.join("b2.txt"), "c2\n").expect("write c2");
+    assert_cli_success(&run_libra_command(&["add", "b2.txt"], root), "add c2");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c2", "--no-verify"], root),
+        "commit c2",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "branch-one"], root),
+        "branch branch-one at c2",
+    );
+    let b1_oid =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "branch-one"], root).stdout)
+            .trim()
+            .to_string();
+
+    std::fs::write(root.join("b3.txt"), "c3\n").expect("write c3");
+    assert_cli_success(&run_libra_command(&["add", "b3.txt"], root), "add c3");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c3", "--no-verify"], root),
+        "commit c3",
+    );
+
+    // Seed remote-tracking branch and refs/heads/* symbolic refs (+ dangling & cyclic).
+    assert_cli_success(
+        &run_libra_command(
+            &["update-ref", "refs/remotes/origin/branch-one", &b1_oid],
+            root,
+        ),
+        "seed origin/branch-one",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "symbolic-ref",
+                "refs/heads/ref-to-branch",
+                "refs/heads/branch-one",
+            ],
+            root,
+        ),
+        "symbolic-ref ref-to-branch",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "symbolic-ref",
+                "refs/heads/ref-to-remote",
+                "refs/remotes/origin/branch-one",
+            ],
+            root,
+        ),
+        "symbolic-ref ref-to-remote",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "symbolic-ref",
+                "refs/heads/ref-to-dangling",
+                "refs/heads/missing-target",
+            ],
+            root,
+        ),
+        "symbolic-ref ref-to-dangling",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "symbolic-ref",
+                "refs/heads/ref-to-cycle",
+                "refs/heads/ref-to-cycle",
+            ],
+            root,
+        ),
+        "symbolic-ref ref-to-cycle",
+    );
+
+    // Part A: detach HEAD AT `fromtag` (ahead-behind: branch-one/ref-to-* are `1 0`,
+    // branch-two is `0 0`, main is `2 0`).
+    assert_cli_success(
+        &run_libra_command(&["checkout", "fromtag"], root),
+        "checkout fromtag",
+    );
+
+    // 1. Default `libra branch` renders `<sym> -> <short-target>` and omits dangling/cyclic.
+    let plain = run_libra_command(&["branch"], root);
+    assert_cli_success(&plain, "branch default listing");
+    assert_eq!(
+        String::from_utf8_lossy(&plain.stdout),
+        concat!(
+            "* (HEAD detached at fromtag)\n",
+            "  branch-one\n",
+            "  branch-two\n",
+            "  main\n",
+            "  ref-to-branch -> branch-one\n",
+            "  ref-to-remote -> origin/branch-one\n",
+        )
+    );
+
+    // 2. `branch -v` renders symrefs with commit OID + subject (no `->`), matching Git.
+    let verbose = run_libra_command(&["branch", "-v"], root);
+    assert_cli_success(&verbose, "branch -v listing");
+    let v_str = String::from_utf8_lossy(&verbose.stdout);
+    let b1_short = &b1_oid[..7];
+    assert!(
+        v_str.contains("  ref-to-branch") && v_str.contains(&format!("{b1_short} c2")),
+        "branch -v should list ref-to-branch with target commit: {v_str}"
+    );
+    assert!(
+        !v_str.contains("ref-to-branch ->"),
+        "branch -v must not print '->' for local symref: {v_str}"
+    );
+
+    // 3. `%(symref)` and `%(symref:short)` reflect each symref's target.
+    let sym_fmt = run_libra_command(
+        &["branch", "--format=%(refname)|%(symref)|%(symref:short)"],
+        root,
+    );
+    assert_cli_success(&sym_fmt, "branch --format %(symref)");
+    assert_eq!(
+        String::from_utf8_lossy(&sym_fmt.stdout),
+        concat!(
+            "(HEAD detached at fromtag)||\n",
+            "refs/heads/branch-one||\n",
+            "refs/heads/branch-two||\n",
+            "refs/heads/main||\n",
+            "refs/heads/ref-to-branch|refs/heads/branch-one|branch-one\n",
+            "refs/heads/ref-to-remote|refs/remotes/origin/branch-one|origin/branch-one\n",
+        )
+    );
+
+    // 4. Filters (`--points-at`, `<pattern>`) apply to resolved `refs/heads/*` symrefs.
+    let pts = run_libra_command(&["branch", "--points-at", "branch-one"], root);
+    assert_cli_success(&pts, "branch --points-at branch-one");
+    assert_eq!(
+        String::from_utf8_lossy(&pts.stdout),
+        concat!(
+            "  branch-one\n",
+            "  ref-to-branch -> branch-one\n",
+            "  ref-to-remote -> origin/branch-one\n",
+        )
+    );
+
+    // 5. TC-0305 (t3203#32) & TC-0301 (t3203#33) with `(HEAD detached at fromtag)`:
+    //    ref-to-branch 1 0, ref-to-remote 1 0, main 2 0, branch-two 0 0.
+    let ab_default = run_libra_command(
+        &["branch", "--format=%(refname) %(ahead-behind:HEAD)"],
+        root,
+    );
+    assert_cli_success(&ab_default, "t3203#32 ahead-behind default");
+    assert_eq!(
+        String::from_utf8_lossy(&ab_default.stdout),
+        concat!(
+            "(HEAD detached at fromtag) 0 0\n",
+            "refs/heads/branch-one 1 0\n",
+            "refs/heads/branch-two 0 0\n",
+            "refs/heads/main 2 0\n",
+            "refs/heads/ref-to-branch 1 0\n",
+            "refs/heads/ref-to-remote 1 0\n",
+        )
+    );
+
+    let ab_asc = run_libra_command(
+        &[
+            "branch",
+            "--format=%(refname) %(ahead-behind:HEAD)",
+            "--sort=refname",
+            "--sort=ahead-behind:HEAD",
+        ],
+        root,
+    );
+    assert_cli_success(&ab_asc, "t3203#33 --sort=ahead-behind:HEAD");
+    assert_eq!(
+        String::from_utf8_lossy(&ab_asc.stdout),
+        concat!(
+            "(HEAD detached at fromtag) 0 0\n",
+            "refs/heads/branch-two 0 0\n",
+            "refs/heads/branch-one 1 0\n",
+            "refs/heads/ref-to-branch 1 0\n",
+            "refs/heads/ref-to-remote 1 0\n",
+            "refs/heads/main 2 0\n",
+        )
+    );
+
+    let ab_desc = run_libra_command(
+        &[
+            "branch",
+            "--format=%(refname) %(ahead-behind:HEAD)",
+            "--sort=refname",
+            "--sort=-ahead-behind:HEAD",
+        ],
+        root,
+    );
+    assert_cli_success(&ab_desc, "t3203#33 --sort=-ahead-behind:HEAD");
+    assert_eq!(
+        String::from_utf8_lossy(&ab_desc.stdout),
+        concat!(
+            "(HEAD detached at fromtag) 0 0\n",
+            "refs/heads/main 2 0\n",
+            "refs/heads/branch-one 1 0\n",
+            "refs/heads/ref-to-branch 1 0\n",
+            "refs/heads/ref-to-remote 1 0\n",
+            "refs/heads/branch-two 0 0\n",
+        )
+    );
+
+    // Part B: advance detached HEAD so label becomes `(HEAD detached from fromtag)`.
+    std::fs::write(root.join("det.txt"), "det\n").expect("write det");
+    assert_cli_success(&run_libra_command(&["add", "det.txt"], root), "add det");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "detached commit", "--no-verify"], root),
+        "commit det",
+    );
+    let from_ab = run_libra_command(
+        &[
+            "branch",
+            "--format=%(refname) %(ahead-behind:HEAD)",
+            "--sort=refname",
+            "--sort=-ahead-behind:HEAD",
+        ],
+        root,
+    );
+    assert_cli_success(&from_ab, "t3203#33 detached from fromtag");
+    assert_eq!(
+        String::from_utf8_lossy(&from_ab.stdout),
+        concat!(
+            "(HEAD detached from fromtag) 0 0\n",
+            "refs/heads/main 2 1\n",
+            "refs/heads/branch-one 1 1\n",
+            "refs/heads/ref-to-branch 1 1\n",
+            "refs/heads/ref-to-remote 1 1\n",
+            "refs/heads/branch-two 0 1\n",
+        )
+    );
+}
+
+/// CFP-03 AC5 (`TC-0180` / `t/t3200-branch.sh#188`):
+/// `libra branch --delete-merged <pattern>` with `--dry-run`, `remote.<r>.push`
+/// self-push skip, `branch.<name>.deleteMerged=false`, bare remote name via
+/// `refs/remotes/<r>/HEAD`, local upstream chain protection, branch-pattern
+/// filtering, `-i`, and `--json`.
+#[test]
+fn cfp03_branch_delete_merged_git_parity() {
+    let tmp = tempdir().expect("tempdir");
+    let origin = tmp.path().join("origin.git");
+    let custom = tmp.path().join("custom.git");
+    let work = tmp.path().join("work");
+    fs::create_dir_all(&origin).expect("mkdir origin");
+    fs::create_dir_all(&custom).expect("mkdir custom");
+    fs::create_dir_all(&work).expect("mkdir work");
+
+    assert_cli_success(
+        &run_libra_command(&["init", "--bare", origin.to_str().unwrap()], tmp.path()),
+        "init bare origin",
+    );
+    assert_cli_success(
+        &run_libra_command(&["init", "--bare", custom.to_str().unwrap()], tmp.path()),
+        "init bare custom",
+    );
+
+    init_repo_via_cli(&work);
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Delete Merged"], &work),
+        "user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "dm@example.com"], &work),
+        "user.email",
+    );
+    fs::write(work.join("base.txt"), "base\n").expect("write base");
+    assert_cli_success(&run_libra_command(&["add", "base.txt"], &work), "add base");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "base", "--no-verify"], &work),
+        "commit base",
+    );
+
+    // 1. `--dry-run` without `--delete-merged` must fail with exit 128.
+    let bad_dry = run_libra_command(&["branch", "--dry-run"], &work);
+    assert_eq!(
+        bad_dry.status.code(),
+        Some(128),
+        "expected exit 128 for --dry-run without --delete-merged, stderr={}",
+        String::from_utf8_lossy(&bad_dry.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&bad_dry.stderr).contains("--dry-run requires --delete-merged")
+    );
+
+    // 2. Push `main` to origin & custom, fetch so tracking refs exist.
+    assert_cli_success(
+        &run_libra_command(
+            &["remote", "add", "origin", origin.to_str().unwrap()],
+            &work,
+        ),
+        "remote add origin",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["remote", "add", "custom", custom.to_str().unwrap()],
+            &work,
+        ),
+        "remote add custom",
+    );
+    assert_cli_success(
+        &run_libra_command(&["push", "-u", "origin", "main"], &work),
+        "push -u origin main",
+    );
+    assert_cli_success(
+        &run_libra_command(&["push", "custom", "main"], &work),
+        "push custom main",
+    );
+    assert_cli_success(
+        &run_libra_command(&["fetch", "origin"], &work),
+        "fetch origin",
+    );
+    assert_cli_success(
+        &run_libra_command(&["fetch", "custom"], &work),
+        "fetch custom",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/main",
+            ],
+            &work,
+        ),
+        "set origin/HEAD",
+    );
+
+    // Create branches at base (merged into origin/main & custom/main):
+    // - `feat/merged`: tracks origin/main -> eligible for deletion
+    // - `feat/protected`: tracks origin/main, branch.feat/protected.deleteMerged = false -> skipped
+    // - `feat/unmerged`: tracks origin/main, has extra commit -> NOT merged
+    // - `custom-push-same`: tracks custom/main, remote.custom.push maps it to refs/heads/main -> skipped (`t3200#188`)
+    // - `chain-a` -> tracks origin/main (merged)
+    // - `chain-b` -> tracks local `chain-a` (merged)
+    // - `chain-c` -> tracks local `chain-b` (unmerged) => `chain-b` spared & upstream cleared; `chain-a` deleted!
+    // - `stay-here`: checked out so `main` is NOT current (we can verify `main` is skipped due to same-name push!)
+    assert_cli_success(
+        &run_libra_command(&["branch", "--track", "feat/merged", "origin/main"], &work),
+        "create feat/merged",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["branch", "--track", "feat/protected", "origin/main"],
+            &work,
+        ),
+        "create feat/protected",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["config", "branch.feat/protected.deleteMerged", "false"],
+            &work,
+        ),
+        "disable deleteMerged on feat/protected",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["branch", "--track", "feat/unmerged", "origin/main"],
+            &work,
+        ),
+        "create feat/unmerged",
+    );
+    assert_cli_success(
+        &run_libra_command(&["switch", "feat/unmerged"], &work),
+        "switch feat/unmerged",
+    );
+    fs::write(work.join("unmerged.txt"), "unmerged\n").expect("write unmerged");
+    assert_cli_success(
+        &run_libra_command(&["add", "unmerged.txt"], &work),
+        "add unmerged",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "unmerged", "--no-verify"], &work),
+        "commit unmerged",
+    );
+
+    // Custom push refspec redirecting `custom-push-same` to `custom`'s `main` (same as its upstream!).
+    assert_cli_success(
+        &run_libra_command(
+            &["branch", "--track", "custom-push-same", "custom/main"],
+            &work,
+        ),
+        "create custom-push-same",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "config",
+                "remote.custom.push",
+                "refs/heads/custom-push-same:refs/heads/main",
+            ],
+            &work,
+        ),
+        "set remote.custom.push",
+    );
+
+    // Local upstream chain: chain-a -> origin/main, chain-b -> chain-a, chain-c -> chain-b (unmerged)
+    assert_cli_success(
+        &run_libra_command(&["branch", "--track", "chain-a", "origin/main"], &work),
+        "create chain-a",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "--track=direct", "chain-b", "chain-a"], &work),
+        "create chain-b",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["switch", "-c", "chain-c", "--track=direct", "chain-b"],
+            &work,
+        ),
+        "create chain-c",
+    );
+    fs::write(work.join("chain.txt"), "chain-c\n").expect("write chain");
+    assert_cli_success(
+        &run_libra_command(&["add", "chain.txt"], &work),
+        "add chain",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "chain-c", "--no-verify"], &work),
+        "commit chain-c",
+    );
+
+    // Switch to an unrelated branch `stay-here` so `main` is NOT checked out.
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "stay-here", "main"], &work),
+        "switch -c stay-here",
+    );
+
+    let branch_exists = |name: &str| {
+        run_libra_command(
+            &["show-ref", "--verify", &format!("refs/heads/{name}")],
+            &work,
+        )
+        .status
+        .success()
+    };
+
+    // 3. Dry run with bare remote name `origin` (resolves via `refs/remotes/origin/HEAD` -> `origin/main`).
+    //    `chain-a` is protected here because `chain-b` (tracking `chain-a`) does not match `origin`!
+    let dry = run_libra_command(&["branch", "--dry-run", "--delete-merged", "origin"], &work);
+    assert_cli_success(&dry, "branch --dry-run --delete-merged origin");
+    let dry_out = String::from_utf8_lossy(&dry.stdout);
+    let dry_err = String::from_utf8_lossy(&dry.stderr);
+    assert!(
+        dry_out.contains("Would delete branch feat/merged"),
+        "dry-run stdout:\n{dry_out}"
+    );
+    assert!(
+        !dry_out.contains("Would delete branch chain-a"),
+        "chain-a must be protected while chain-b is not matched:\n{dry_out}"
+    );
+    assert!(
+        !dry_out.contains("Would delete branch main"),
+        "same-name main must be skipped:\n{dry_out}"
+    );
+    assert!(
+        !dry_out.contains("Would delete branch feat/unmerged"),
+        "unmerged branch must be skipped:\n{dry_out}"
+    );
+    assert!(
+        !dry_out.contains("Would delete branch chain-b"),
+        "local upstream of unmerged chain-c must be spared:\n{dry_out}"
+    );
+    assert!(
+        dry_err.contains("Skipping 'feat/protected' (branch.feat/protected.deleteMerged is false)"),
+        "expected deleteMerged=false skip notice on stderr:\n{dry_err}"
+    );
+    assert!(
+        branch_exists("feat/merged") && branch_exists("chain-a"),
+        "dry-run must not delete any branch"
+    );
+
+    // Dry run matching BOTH `origin` and `chain-a` DOES plan deleting `chain-a` while sparing `chain-b`!
+    let dry_both = run_libra_command(
+        &[
+            "branch",
+            "--dry-run",
+            "--delete-merged",
+            "origin",
+            "--delete-merged",
+            "chain-a",
+        ],
+        &work,
+    );
+    assert_cli_success(
+        &dry_both,
+        "branch --dry-run --delete-merged origin --delete-merged chain-a",
+    );
+    let dry_both_out = String::from_utf8_lossy(&dry_both.stdout);
+    assert!(
+        dry_both_out.contains("Would delete branch feat/merged")
+            && dry_both_out.contains("Would delete branch chain-a")
+            && !dry_both_out.contains("Would delete branch chain-b"),
+        "dry-run both stdout:\n{dry_both_out}"
+    );
+
+    // 4. Custom push mapping protection (`t/t3200-branch.sh#188`):
+    //    `custom-push-same` pushes to `custom/main`, so `--delete-merged custom/main` must skip it!
+    let custom_out = run_libra_command(&["branch", "--delete-merged", "custom/main"], &work);
+    assert_cli_success(&custom_out, "branch --delete-merged custom/main");
+    assert!(
+        branch_exists("custom-push-same"),
+        "branch pushing to its own upstream via remote.custom.push must not be deleted"
+    );
+
+    // Adding a negative push refspec `^refs/heads/custom-push-same` un-maps it -> now deletable!
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "config",
+                "--add",
+                "remote.custom.push",
+                "^refs/heads/custom-push-same",
+            ],
+            &work,
+        ),
+        "add negative push refspec",
+    );
+    let custom_del = run_libra_command(&["branch", "--delete-merged", "custom/main"], &work);
+    assert_cli_success(
+        &custom_del,
+        "delete custom-push-same after negative push refspec",
+    );
+    assert!(
+        !branch_exists("custom-push-same"),
+        "negative push refspec removes self-push protection, so branch must be deleted"
+    );
+
+    // 5. Real `--delete-merged origin/main` + `--delete-merged chain-a`:
+    //    deletes `feat/merged` and `chain-a`, spares `chain-b` (clearing its upstream!),
+    //    keeps `main`, `feat/protected`, `feat/unmerged`, `chain-c`, `stay-here`.
+    let real = run_libra_command(
+        &[
+            "branch",
+            "--delete-merged",
+            "origin/main",
+            "--delete-merged",
+            "chain-a",
+        ],
+        &work,
+    );
+    assert_cli_success(
+        &real,
+        "branch --delete-merged origin/main --delete-merged chain-a",
+    );
+    let real_out = String::from_utf8_lossy(&real.stdout);
+    assert!(real_out.contains("Deleted branch feat/merged"));
+    assert!(real_out.contains("Deleted branch chain-a"));
+    assert!(!branch_exists("feat/merged"));
+    assert!(!branch_exists("chain-a"));
+    assert!(branch_exists("main"), "same-name main kept");
+    assert!(branch_exists("feat/protected"), "deleteMerged=false kept");
+    assert!(branch_exists("feat/unmerged"), "unmerged kept");
+    assert!(branch_exists("chain-b"), "spared local upstream kept");
+    assert!(branch_exists("chain-c"), "unmerged child kept");
+    assert!(branch_exists("stay-here"), "current branch kept");
+
+    // `chain-b` was spared while its local upstream `chain-a` was deleted -> upstream cleared!
+    assert!(
+        !run_libra_command(&["config", "get", "branch.chain-b.remote"], &work)
+            .status
+            .success(),
+        "spared branch.chain-b.remote must be cleared when chain-a is deleted"
+    );
+    assert!(
+        !run_libra_command(&["config", "get", "branch.chain-b.merge"], &work)
+            .status
+            .success(),
+        "spared branch.chain-b.merge must be cleared when chain-a is deleted"
+    );
+
+    // 6. Redirecting `remote.origin.push` away from `refs/heads/main` allows deleting `main`!
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "config",
+                "remote.origin.push",
+                "refs/heads/*:refs/heads/published/*",
+            ],
+            &work,
+        ),
+        "redirect remote.origin.push",
+    );
+    let json_del = run_libra_command(
+        &[
+            "--json",
+            "branch",
+            "--delete-merged",
+            "origin/main",
+            "MAIN",
+            "-i",
+        ],
+        &work,
+    );
+    assert_cli_success(
+        &json_del,
+        "--json branch --delete-merged origin/main MAIN -i",
+    );
+    assert!(
+        !branch_exists("main"),
+        "main must be deleted when remote.origin.push redirects it away and -i matches MAIN"
+    );
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&json_del.stdout).expect("valid json output");
+    assert_eq!(parsed["data"]["dry_run"], false);
+    assert_eq!(parsed["data"]["deleted"][0]["name"], "main");
+}
+
+/// GIC-07 (`#686`, AC1, TC-0233 / `t/t3200-branch.sh#95`):
+/// `branch -d` and `branch -D` refuse deleting a branch held by an active
+/// `bisect` session in THIS or ANY OTHER worktree on both SQLite and pure-Redb.
+#[test]
+fn branch_delete_refuses_active_bisect_in_worktree_tc0233() {
+    let dir = tempdir().expect("tempdir");
+    let p = dir.path();
+    assert_cli_success(
+        &run_libra_command(&["init", "--initial-branch", "main"], p),
+        "init",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Test"], p),
+        "name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "test@example.com"], p),
+        "email",
+    );
+    for (idx, content) in [(1, "1\n"), (2, "2\n"), (3, "3\n")] {
+        std::fs::write(p.join("a.txt"), content).unwrap();
+        assert_cli_success(&run_libra_command(&["add", "a.txt"], p), "add");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", &format!("c{idx}"), "--no-verify"], p),
+            "commit",
+        );
+    }
+
+    // Create linked worktree `my7` at `./my7` with branch `my7` via `--git-compat -b my7`.
+    assert_cli_success(
+        &run_libra_command(&["worktree", "add", "--git-compat", "-b", "my7", "my7"], p),
+        "worktree add --git-compat -b my7 my7",
+    );
+    let wt = p.join("my7");
+    let wt_str = wt.to_str().expect("utf8 wt");
+    for (idx, content) in [(1, "w1\n"), (2, "w2\n")] {
+        std::fs::write(wt.join("w.txt"), content).unwrap();
+        assert_cli_success(
+            &run_libra_command(&["-C", wt_str, "add", "w.txt"], p),
+            "wt add",
+        );
+        assert_cli_success(
+            &run_libra_command(
+                &[
+                    "-C",
+                    wt_str,
+                    "commit",
+                    "-m",
+                    &format!("w{idx}"),
+                    "--no-verify",
+                ],
+                p,
+            ),
+            "wt commit",
+        );
+    }
+
+    // Start bisect in `my7` (detaching HEAD while recording `orig_head_name = "my7"`).
+    assert_cli_success(
+        &run_libra_command(&["-C", wt_str, "bisect", "start", "HEAD", "HEAD~2"], p),
+        "-C my7 bisect start HEAD HEAD~2",
+    );
+
+    // 1. `branch -d my7` from main worktree must fail with bisect in-use diagnostic.
+    let del_main = run_libra_command(&["branch", "-d", "my7"], p);
+    assert_eq!(del_main.status.code(), Some(1));
+    let del_main_err = String::from_utf8_lossy(&del_main.stderr);
+    assert!(
+        del_main_err.contains("cannot delete branch 'my7' used by worktree")
+            && del_main_err.contains("bisect"),
+        "expected bisect in-use error from main, got: {del_main_err}"
+    );
+
+    // 2. `branch -d my7` from inside `my7` itself must ALSO fail.
+    let del_wt = run_libra_command(&["-C", wt_str, "branch", "-d", "my7"], p);
+    assert_eq!(del_wt.status.code(), Some(1));
+    let del_wt_err = String::from_utf8_lossy(&del_wt.stderr);
+    assert!(
+        del_wt_err.contains("cannot delete branch 'my7' used by worktree")
+            && del_wt_err.contains("bisect"),
+        "expected bisect in-use error from wt, got: {del_wt_err}"
+    );
+
+    // 3. `branch -D my7` must ALSO fail while bisect holds `my7`.
+    let force_del = run_libra_command(&["branch", "-D", "my7"], p);
+    assert_eq!(force_del.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&force_del.stderr)
+            .contains("cannot delete branch 'my7' used by worktree"),
+        "branch -D must also refuse deleting bisect-held branch"
+    );
+
+    // Branch `my7` still exists.
+    assert_cli_success(
+        &run_libra_command(&["rev-parse", "--verify", "refs/heads/my7"], p),
+        "my7 still exists",
+    );
+
+    // After `bisect reset` and detaching `my7`, `branch -D my7` succeeds.
+    assert_cli_success(
+        &run_libra_command(&["-C", wt_str, "bisect", "reset"], p),
+        "-C my7 bisect reset",
+    );
+    assert_cli_success(
+        &run_libra_command(&["-C", wt_str, "switch", "--detach", "HEAD"], p),
+        "detach wt",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "-D", "my7"], p),
+        "branch -D my7 after bisect reset & detach",
+    );
+
+    // 4. Main-worktree bisect also guards its own `orig_head_name` branch against `branch -d`.
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "local-bisect"], p),
+        "switch local-bisect",
+    );
+    assert_cli_success(
+        &run_libra_command(&["bisect", "start", "HEAD", "HEAD~2"], p),
+        "main bisect start",
+    );
+    let del_local = run_libra_command(&["branch", "-d", "local-bisect"], p);
+    assert_eq!(del_local.status.code(), Some(1));
+    let del_local_err = String::from_utf8_lossy(&del_local.stderr);
+    assert!(
+        del_local_err.contains("cannot delete branch 'local-bisect' used by worktree")
+            && del_local_err.contains("bisect"),
+        "main bisect must guard local-bisect: {del_local_err}"
+    );
+}
+
+/// GIC-07 (`#686`, AC2, `DEFER-BR-02` / `t/t3200-branch.sh` #163, #164, #166, #167):
+/// global `-C` works with `branch.sort` validation (`TC-0236`), `--no-sort`
+/// (`TC-0295`/`TC-0297`), and explicit `--sort` override (`TC-0302`).
+#[test]
+fn branch_t3200_defer_br02_global_c_sort_controls_tc0236_tc0295_tc0302() {
+    let outer = tempdir().expect("outer tempdir");
+    let repo = outer.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let repo_str = repo.to_str().expect("utf8");
+
+    assert_cli_success(
+        &run_libra_command(
+            &["-C", repo_str, "init", "--initial-branch", "main"],
+            outer.path(),
+        ),
+        "-C init",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["-C", repo_str, "config", "user.name", "Test"],
+            outer.path(),
+        ),
+        "name",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["-C", repo_str, "config", "user.email", "test@example.com"],
+            outer.path(),
+        ),
+        "email",
+    );
+    std::fs::write(repo.join("a.txt"), "1\n").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["-C", repo_str, "add", "a.txt"], outer.path()),
+        "add",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["-C", repo_str, "commit", "-m", "c1", "--no-verify"],
+            outer.path(),
+        ),
+        "c1",
+    );
+    assert_cli_success(
+        &run_libra_command(&["-C", repo_str, "branch", "alpha"], outer.path()),
+        "branch alpha",
+    );
+    assert_cli_success(
+        &run_libra_command(&["-C", repo_str, "branch", "zeta"], outer.path()),
+        "branch zeta",
+    );
+
+    // TC-0295 / TC-0297 / TC-0302 (`t3200#163,#164,#166`): configured `branch.sort=-refname`,
+    // overridden by `--no-sort` and `--sort=refname`.
+    assert_cli_success(
+        &run_libra_command(
+            &["-C", repo_str, "config", "branch.sort", "-refname"],
+            outer.path(),
+        ),
+        "set branch.sort=-refname",
+    );
+    let desc = run_libra_command(
+        &["-C", repo_str, "branch", "--format=%(refname:short)"],
+        outer.path(),
+    );
+    assert_cli_success(&desc, "branch with configured -refname");
+    let desc_lines: Vec<&str> = std::str::from_utf8(&desc.stdout).unwrap().lines().collect();
+    assert_eq!(desc_lines, vec!["zeta", "main", "alpha"]);
+
+    let no_sort = run_libra_command(
+        &[
+            "-C",
+            repo_str,
+            "branch",
+            "--no-sort",
+            "--format=%(refname:short)",
+        ],
+        outer.path(),
+    );
+    assert_cli_success(&no_sort, "branch --no-sort");
+    let no_sort_lines: Vec<&str> = std::str::from_utf8(&no_sort.stdout)
+        .unwrap()
+        .lines()
+        .collect();
+    assert_eq!(no_sort_lines, vec!["alpha", "main", "zeta"]);
+
+    let asc = run_libra_command(
+        &[
+            "-C",
+            repo_str,
+            "branch",
+            "--sort=refname",
+            "--format=%(refname:short)",
+        ],
+        outer.path(),
+    );
+    assert_cli_success(&asc, "branch --sort=refname");
+    let asc_lines: Vec<&str> = std::str::from_utf8(&asc.stdout).unwrap().lines().collect();
+    assert_eq!(asc_lines, vec!["alpha", "main", "zeta"]);
+
+    // TC-0236 (`t3200#167`): invalid `branch.sort` fails with diagnostic (and `--no-sort` overrides it).
+    assert_cli_success(
+        &run_libra_command(
+            &["-C", repo_str, "config", "branch.sort", "invalid-sort-key"],
+            outer.path(),
+        ),
+        "set invalid branch.sort",
+    );
+    let bad = run_libra_command(&["-C", repo_str, "branch"], outer.path());
+    assert!(!bad.status.success(), "invalid branch.sort must fail");
+    let override_bad = run_libra_command(
+        &[
+            "-C",
+            repo_str,
+            "branch",
+            "--no-sort",
+            "--format=%(refname:short)",
+        ],
+        outer.path(),
+    );
+    assert_cli_success(&override_bad, "--no-sort overrides invalid branch.sort");
+}
+
+#[cfg(feature = "storage-sqlite")]
+#[tokio::test]
+async fn branch_delete_fails_closed_when_sqlite_bisect_table_missing() {
+    use sea_orm::{ConnectionTrait, Database, Statement};
+
+    let dir = tempdir().expect("tempdir");
+    let p = dir.path();
+    let env = [("LIBRA_STORAGE_BACKEND", "sqlite")];
+
+    assert_cli_success(
+        &run_libra_command_with_env(&["init", "--initial-branch", "main"], p, &env),
+        "init sqlite repo",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["config", "user.name", "Test"], p, &env),
+        "set name",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["config", "user.email", "test@example.com"], p, &env),
+        "set email",
+    );
+    fs::write(p.join("a.txt"), "hello\n").expect("write a.txt");
+    assert_cli_success(
+        &run_libra_command_with_env(&["add", "a.txt"], p, &env),
+        "add",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["commit", "-m", "initial", "--no-verify"], p, &env),
+        "commit",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["branch", "topic"], p, &env),
+        "create topic branch",
+    );
+
+    // Drop `bisect_state` after migrations have already run (simulating DB
+    // corruption or an incomplete migration) and verify both `-d` and `-D`
+    // fail closed without deleting `topic`.
+    let db_url = format!(
+        "sqlite://{}?mode=rw",
+        p.join(".libra").join("libra.db").display()
+    );
+    let mut opts = sea_orm::ConnectOptions::new(db_url);
+    opts.max_connections(1);
+    let db = Database::connect(opts).await.expect("connect sqlite");
+    db.execute_raw(Statement::from_string(
+        sea_orm::DatabaseBackend::Sqlite,
+        "DROP TABLE bisect_state".to_string(),
+    ))
+    .await
+    .expect("drop bisect_state");
+    db.close().await.expect("close sqlite");
+
+    for flag in ["-d", "-D"] {
+        let del = run_libra_command_with_env(&["branch", flag, "topic"], p, &env);
+        assert!(
+            !del.status.success(),
+            "branch {flag} must fail closed when bisect_state table is missing; stdout={:?} stderr={:?}",
+            String::from_utf8_lossy(&del.stdout),
+            String::from_utf8_lossy(&del.stderr),
+        );
+        let stderr = String::from_utf8_lossy(&del.stderr);
+        assert!(
+            stderr.contains("bisect"),
+            "expected bisect probe error in stderr for branch {flag}, got: {stderr}"
+        );
+        assert_cli_success(
+            &run_libra_command_with_env(&["rev-parse", "--verify", "refs/heads/topic"], p, &env),
+            "topic branch must remain intact after fail-closed delete",
+        );
+    }
+}
+
+/// CSR2-02 AC3 (#671): Upstream `t3200-branch.sh` #41–#43 (`TC-0220`, `TC-0221`,
+/// `TC-0222`) — deleting branches while on an unborn orphan branch:
+/// - Without upstream (unborn HEAD), `branch -d` refuses with `not fully merged`
+///   (never `fatal: cannot get HEAD commit`).
+/// - With a configured upstream that contains the branch, `branch -d` succeeds
+///   even when HEAD is unborn (matching Git `builtin/branch.c:check_branch_commit`).
+/// - With a configured upstream that does NOT contain the branch, `branch -d`
+///   refuses with `not fully merged`.
+#[test]
+fn csr2_02_t3200_orphan_branch_delete_sequences() {
+    let repo = tempdir().expect("tempdir");
+    let p = repo.path();
+    init_repo_via_cli(p);
+    configure_identity_via_cli(p);
+
+    fs::write(p.join("a.txt"), "c1\n").expect("write c1");
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], p), "add c1");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c1", "--no-verify"], p),
+        "commit c1",
+    );
+    let c1 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+
+    // Branch merged into main, with upstream tracking main.
+    assert_cli_success(
+        &run_libra_command(&["branch", "merged-with-upstream", &c1], p),
+        "create merged-with-upstream",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["branch", "--set-upstream-to=main", "merged-with-upstream"],
+            p,
+        ),
+        "set upstream for merged-with-upstream",
+    );
+
+    // Advance main so c1 is strictly behind main.
+    fs::write(p.join("a.txt"), "c2\n").expect("write c2");
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], p), "add c2");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c2", "--no-verify"], p),
+        "commit c2",
+    );
+
+    // Branch without upstream (at main).
+    assert_cli_success(
+        &run_libra_command(&["branch", "to-delete-no-upstream"], p),
+        "create to-delete-no-upstream",
+    );
+
+    // Diverged branch tracking main (NOT merged into main).
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-b", "unmerged-with-upstream", &c1], p),
+        "checkout -b unmerged-with-upstream",
+    );
+    fs::write(p.join("diverge.txt"), "diverge\n").expect("write diverge");
+    assert_cli_success(
+        &run_libra_command(&["add", "diverge.txt"], p),
+        "add diverge",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "diverge", "--no-verify"], p),
+        "commit diverge",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["branch", "--set-upstream-to=main", "unmerged-with-upstream"],
+            p,
+        ),
+        "set upstream for unmerged-with-upstream",
+    );
+
+    // Switch to an unborn orphan branch (t3200#41-#43).
+    assert_cli_success(
+        &run_libra_command(&["checkout", "main"], p),
+        "checkout main",
+    );
+    assert_cli_success(
+        &run_libra_command(&["checkout", "--orphan", "orphan"], p),
+        "checkout --orphan orphan",
+    );
+    assert!(
+        !run_libra_command(&["rev-parse", "--verify", "HEAD"], p)
+            .status
+            .success(),
+        "HEAD must be unborn on orphan branch"
+    );
+
+    // 1. Unborn HEAD + no upstream: `branch -d` must fail with `not fully merged` (not `cannot get HEAD commit`).
+    let del_no_up = run_libra_command(&["branch", "-d", "to-delete-no-upstream"], p);
+    assert_eq!(
+        del_no_up.status.code(),
+        Some(1),
+        "branch -d on unborn HEAD without upstream must exit 1; stderr={}",
+        String::from_utf8_lossy(&del_no_up.stderr)
+    );
+    let stderr_no_up = String::from_utf8_lossy(&del_no_up.stderr);
+    assert!(
+        stderr_no_up.contains("not fully merged"),
+        "expected 'not fully merged' diagnostic, got: {stderr_no_up}"
+    );
+    assert!(
+        !stderr_no_up.contains("cannot get HEAD commit"),
+        "must not emit 'cannot get HEAD commit': {stderr_no_up}"
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["rev-parse", "--verify", "refs/heads/to-delete-no-upstream"],
+            p,
+        ),
+        "to-delete-no-upstream must still exist",
+    );
+
+    // 2. Unborn HEAD + merged into configured upstream (`main`): `branch -d` must succeed.
+    let del_merged_up = run_libra_command(&["branch", "-d", "merged-with-upstream"], p);
+    assert_cli_success(
+        &del_merged_up,
+        "branch -d merged-with-upstream on unborn HEAD must succeed",
+    );
+    assert!(
+        !run_libra_command(
+            &["rev-parse", "--verify", "refs/heads/merged-with-upstream"],
+            p
+        )
+        .status
+        .success(),
+        "merged-with-upstream must be deleted"
+    );
+
+    // 3. Unborn HEAD + NOT merged into configured upstream (`main`): `branch -d` must fail with `not fully merged`.
+    let del_unmerged_up = run_libra_command(&["branch", "-d", "unmerged-with-upstream"], p);
+    assert_eq!(
+        del_unmerged_up.status.code(),
+        Some(1),
+        "branch -d unmerged-with-upstream must exit 1; stderr={}",
+        String::from_utf8_lossy(&del_unmerged_up.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&del_unmerged_up.stderr).contains("not fully merged"),
+        "expected 'not fully merged', got: {}",
+        String::from_utf8_lossy(&del_unmerged_up.stderr)
+    );
+
+    // 4. `branch -D` force-deletes cleanly on unborn HEAD, and cleanup `checkout main` works.
+    assert_cli_success(
+        &run_libra_command(&["branch", "-D", "to-delete-no-upstream"], p),
+        "branch -D on unborn HEAD",
+    );
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-f", "main"], p),
+        "checkout back to main from unborn orphan",
     );
 }

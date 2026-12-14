@@ -167,3 +167,68 @@ fn merge_rename_conflict_squash_finishes_as_an_ordinary_commit() {
         }
     }
 }
+
+/// CSN-13 (#982, TC-1808 / t7600#17): conflicted `merge --squash` under
+/// `commit.cleanup=scissors` inserts the 4-line Git scissors cut-line header
+/// immediately above `<cc> Conflicts:\n<cc>\t<path>` in `SQUASH_MSG` (honoring
+/// `core.commentChar`), and `commit --no-edit -a` retains that prepared block.
+#[test]
+fn csn13_conflicted_squash_scissors_cut_line_and_no_edit_commit() {
+    for (comment_char, configure_char) in [('#', false), (';', true)] {
+        let repo = tempfile::tempdir().expect("create squash scissors repo");
+        let p = repo.path();
+        assert_cli_success(
+            &run_libra_command(&["init", "--vault", "false"], p),
+            "init repo",
+        );
+        configure_identity_via_cli(p);
+        assert_cli_success(
+            &run_libra_command(&["config", "commit.cleanup", "scissors"], p),
+            "set commit.cleanup=scissors",
+        );
+        if configure_char {
+            assert_cli_success(
+                &run_libra_command(&["config", "core.commentChar", ";"], p),
+                "set core.commentChar=;",
+            );
+        }
+        commit_file(p, "shared.txt", "base\n", "base");
+        assert_cli_success(
+            &run_libra_command(&["switch", "-c", "side"], p),
+            "switch -c side",
+        );
+        commit_file(p, "shared.txt", "side\n", "side change");
+        assert_cli_success(&run_libra_command(&["switch", "main"], p), "switch main");
+        commit_file(p, "shared.txt", "main\n", "main change");
+
+        let sq = run_libra_command(&["merge", "--squash", "side"], p);
+        assert_eq!(sq.status.code(), Some(1), "expected squash conflict");
+        let squash_msg =
+            std::fs::read_to_string(p.join(".libra/SQUASH_MSG")).expect("read SQUASH_MSG");
+        let expected_block = format!(
+            "{comment_char} ------------------------ >8 ------------------------\n\
+             {comment_char} Do not modify or remove the line above.\n\
+             {comment_char} Everything below it will be ignored.\n\
+             {comment_char}\n\
+             {comment_char} Conflicts:\n\
+             {comment_char}\tshared.txt\n"
+        );
+        assert!(
+            squash_msg.contains(&expected_block),
+            "SQUASH_MSG missing scissors block for commentChar={comment_char:?}:\n{squash_msg}"
+        );
+
+        std::fs::write(p.join("shared.txt"), "resolved\n").expect("resolve conflict");
+        assert_cli_success(
+            &run_libra_command(&["commit", "--no-gpg-sign", "--no-edit", "-a"], p),
+            "commit --no-edit -a",
+        );
+        let commit = run_libra_command(&["cat-file", "-p", "HEAD"], p);
+        assert_cli_success(&commit, "cat-file -p HEAD");
+        let raw = String::from_utf8_lossy(&commit.stdout);
+        assert!(
+            raw.contains(expected_block.trim_end()),
+            "commit --no-edit -a must retain prepared SQUASH_MSG cut-line block:\n{raw}"
+        );
+    }
+}

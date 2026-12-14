@@ -204,9 +204,9 @@ pub fn classify_storage_error(error: &crate::storage::StorageBackendError) -> So
         StorageBackendError::SchemaTooNew { .. }
         | StorageBackendError::UnsupportedSchemaVersion { .. } => SourceState::SchemaNew,
         StorageBackendError::RepairAborted { .. } => SourceState::Corrupt,
-        StorageBackendError::WriteLockBusy { .. } | StorageBackendError::QueueBusy { .. } => {
-            SourceState::Busy
-        }
+        StorageBackendError::WriteLockBusy { .. }
+        | StorageBackendError::DatabaseLocked { .. }
+        | StorageBackendError::QueueBusy { .. } => SourceState::Busy,
         StorageBackendError::NotFound { .. } => SourceState::Absent,
         StorageBackendError::RefNamespaceConflict { .. } => SourceState::Corrupt,
         StorageBackendError::Io { kind, .. } => match *kind {

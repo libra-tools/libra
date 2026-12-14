@@ -48,6 +48,7 @@ flowchart TD
 - 2026-07-09（plan-20260708 P1-04）：`show --pretty/--format` 复用扩展后的 `CommitFormatter`，获得 `%b`/`%B`/`%n`/ASCII/control `%xNN`/`%%`/`%aI`/`%cI`/`%at`/`%ct`/`%D`/`%m`/color placeholders；`show -s --format=<tmpl>` 与 Git 逐字节对齐的用例纳入 `compat_pretty_format_placeholders`，`%C...` 颜色占位符按全局 `--color` 策略输出。
 - 2026-07-11（plan-20260708 P1-05d）：`show` 与 Git 一样继承 `format.pretty` 和 `log.date`；新增显式 `--date` 覆盖配置。两键复用 `src/command/log/config.rs` 的严格 local→global→system 读取器，配置错误在 pager/对象输出前 fail-closed，JSON schema 与值保持配置免疫。默认 commit/tag 日期改走共享 `format_timestamp_with`，不再由 show 私有 RFC2822 分支绕开日期模式。
 - 历史结论：当前文档应以这些提交之后的代码、测试和兼容矩阵为准；更早的迁移式文档只保留为背景，不再作为事实来源。
+- 2026-12-08 Wave AH（`CSN-04`/`GIC-02`）：接入 `i18n.logOutputEncoding` 与 `core.quotePath`。
 
 ## 当前状态
 
@@ -79,13 +80,15 @@ flowchart TD
 
 - 2026-11-23（LS-33 / #966）：新增 `show --word-diff[=<mode>]`/`--word-diff-regex`/`--color-words[=<re>]`，`show_patch` 在无路径过滤时经 `run_diff_for_service_word_diff(args, color)` 渲染，与 `libra log -p`/`libra diff` 同选项逐字一致。回归：`show_word_diff_and_color_words`（AC1–AC7）。
 
-- 2026-11-23（LS-24 / #858）：新增 `--color-moved[=<mode>]`/`--no-color-moved`/`--color-moved-ws`；`show_patch` 在渲染末尾以 `render::maybe_colorize_diff` 后处理（并对齐 `libra diff` 的尾部空行），可与 `--word-diff`/`--color-words` 组合。回归：`show_color_moved_composes_with_word_diff`（AC1–AC5）。
+- 2026-11-23（LS-24 / #858）：新增 `--color-moved[=<mode>]`/`--no-color-moved`/`--color-moved-ws`。
+- 2026-12-05（LSD-04 / #857 & LSD-05 / #858，Wave AA）：修复 `show_patch` 提前返回遮蔽 `--patience`/`--anchored` 的死代码回归，`ShowArgs::anchored` 改为可重复 `Vec<String>` 并在普通提交、根提交与 pathspec 过滤上统一转发到共享 diff 引擎；新增前置 `validate_color_moved_args` 校验 `--color-moved`/`--color-moved-ws`（非法值报 `LBR-CLI-002`，不再 `unwrap_or_default()`），并在 `--word-diff`/`--color-words`/`--word-diff-regex` 启用时对普通/根/pathspec 提交一律使 `--color-moved` 不生效（补全 `command::show_test::color_moved_with_word_diff` 与 `show_patience_anchored_matches_git_tc1302`）。
 
 - 2026-11-23（LS-25 / #862）：新增 `show --textconv`/`--no-textconv`（默认启用 textconv）；无路径过滤时经 `run_diff_for_service`（argv 带 `--textconv`/`--no-textconv`）渲染，正文与 `libra diff` 同选项一致。回归：`show_textconv_and_no_textconv`（AC1–AC5）。
 
 - 2026-11-23（LS-34 / #973）：新增 `show --diff-filter`，复用 `DiffFilter::allows`；patch 经 `run_diff_for_service` 的 `--diff-filter` argv 过滤，全部文件被过滤时整条输出为空；name-status 逐条按状态过滤。回归：`show_diff_filter_selects_files`（AC1–AC4）。
 
 - 2026-11-23（SA-06 / #731）：`--pretty=format:`/`--format=format:` 采用 Git 的分隔语义——`--no-patch` 时不再无条件追加结尾换行（`format:` 模板结果即全部输出），有补丁/统计块时保留分隔换行；`tformat:`、隐式模板与命名预设保持终止换行（#731 之外的字节对照登记 `DEFER-SA-15`）。回归：`cherry_pick_empty_drop_show_message_matches_git`（AC1–AC3，`cherry-pick --empty=drop` 后 `show --no-patch --pretty=format:%B` 与 Git 字节一致）；`show_test` + `cherry_pick_test` 132/132。
+- 2026-12-05（Wave AB：`SAA-07` #731）：补齐并验证 `DEFER-SA-15` 矩阵（`cherry-pick --empty=drop/keep`、`tformat:`、隐式 `--format=%B`、`medium`、`oneline`、`--stat`/patch 分隔符），修复 `show --pretty=format:%B` 相对 Git 2.56.0 多出一个尾随换行的偏差，关闭 `DEFER-SA-15`。
 
 ## Issue #1043 修订路径、Quiet 与索引契约
 
@@ -100,3 +103,11 @@ show --quiet with --format still prints the format and suppresses the diff
 show :path reads the index blob
 
 人读、quiet 与 JSON 三条路径共用 `map_index_spec_error`：`InvalidReference` 保持原文映射 `LBR-CLI-003`（不再改写为 `bad revision`）；`ReadFailure`（含截断或损坏的 `.libra/index` 加载失败）映射 `LBR-IO-001`（不宣称该路径返回 `LBR-REPO-002`）；`CorruptReference` 映射 `LBR-REPO-002`。
+
+- 2026-12-06（Wave AC `CSN-10` / `LSD-11`）：① `CSN-10` 新增 `--show-signature`（与 `--no-show-signature` 末次生效，覆盖 `log.showSignature`），人类模式展示验签诊断并在 `--json` 输出结构化 `signature` 对象；② `LSD-11` 分页器对齐 Git 优先级 `GIT_PAGER` > `core.pager` > `PAGER` > `less`、默认注入 `LESS=FRX`/`LV=-c` 及 `""`/`"cat"` 绕过。
+
+- 2026-12-06（Wave AD `DFP-15` / `LSD-06`）：① `DFP-15`（`#841`）接入统一 `--color-moved` `blocks`/`dimmed-zebra`/`zebra`/`plain`、`diff.colorMoved` 与 `MIN_ALNUM_COUNT=20` 回退；② `LSD-06`（`#862`）支持原始二进制 `<rev>:<path>` 的 `--textconv`/`--no-textconv`（`TC-1332`/`TC-1333`）。
+- 2026-12-06（Wave AE `DFP-28` / `#913`）：提交补丁渲染接入按驱动 `diff.<driver>.xfuncname`/`funcname` 块头函数名规则。
+## Wave AF（2026-12-07，`LSD-22` / `LSD-25` / `LSD-26`）
+
+- 新增 `--full-diff`、`--no-color-moved-ws` 与全模式 `--diff-filter`（含根提交与 exit-129 诊断）。

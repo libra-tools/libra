@@ -393,9 +393,19 @@ fn check_ignore_quiet_and_argument_rules() {
     assert_eq!(out.status.code(), Some(1), "AC2 exit");
     assert!(out.stdout.is_empty(), "AC2 stdout");
 
-    // AC3/AC4/AC5: invalid combinations are usage errors.
+    // AC3: `--quiet` with multiple pathnames matches Git's exact fatal wording and exit 128 (TC-3595).
+    let out = run_libra_command(&["check-ignore", "--quiet", "one", "two"], p);
+    assert_eq!(out.status.code(), Some(128), "AC3 exit 128");
+    assert!(out.stdout.is_empty(), "AC3 stdout empty");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("fatal: --quiet is only valid with a single pathname"),
+        "AC3 exact fatal wording: {stderr}"
+    );
+    assert!(stderr.contains("LBR-CLI-002"), "AC3 code: {stderr}");
+
+    // AC4/AC5: invalid combinations are usage errors.
     for args in [
-        vec!["check-ignore", "--quiet", "one", "two"],
         vec!["check-ignore", "--quiet", "-v", "one"],
         vec!["check-ignore", "-z", "one"],
     ] {
@@ -516,7 +526,7 @@ fn check_ignore_stdin_c_quoting() {
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
         ".gitignore:1:one\tone\n\
-a/b/.gitignore:1:!on*\t\"a/b/one two\"\n\
+a/b/.gitignore:1:!on*\ta/b/one two\n\
 a/b/.gitignore:1:!on*\t\"a/b/one\\\"three\"\n",
         "AC3"
     );
@@ -527,8 +537,15 @@ a/b/.gitignore:1:!on*\t\"a/b/one\\\"three\"\n",
         stdin_text,
     );
     assert_cli_success(&out, "AC4");
-    let text = String::from_utf8_lossy(&out.stdout).to_string();
-    assert_eq!(text.matches("::\t").count(), 2, "AC4: {text}");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        ".gitignore:1:one\tone\n\
+a/b/.gitignore:1:!on*\ta/b/one two\n\
+a/b/.gitignore:1:!on*\t\"a/b/one\\\"three\"\n\
+::\tnot-ignored\n\
+::\ta/space dir/x\n",
+        "AC4"
+    );
 
     let out = run_libra_command_with_stdin(&["check-ignore", "--stdin"], repo.path(), "\"bad");
     assert!(!out.status.success(), "AC5 must fail");
@@ -580,4 +597,285 @@ a/b/.gitignore:1:!on*\t\"a/b/one\\\"three\"\n",
     }
     drop(stdin);
     let _ = child.wait();
+}
+
+/// PLM-12 (#1035 / TC-3598 / t0008#369): global excludes (`globaltwo`) via
+/// `--stdin` from root and subdirectory, plus control-char and `core.quotePath`
+/// quoting parity.
+#[test]
+fn check_ignore_stdin_global_excludes_and_quotepath() {
+    let repo = stream_repo();
+    let p = repo.path();
+    let ext_dir = tempdir().expect("external excludes dir");
+    let global_excludes = ext_dir.path().join("global-excludes");
+    fs::write(&global_excludes, "globaltwo\n").expect("write global-excludes");
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "config",
+                "core.excludesFile",
+                global_excludes.to_str().expect("utf8 global excludes"),
+            ],
+            p,
+        ),
+        "set core.excludesFile",
+    );
+
+    // Root `--stdin` with ordinary spaces + external global excludes.
+    let input = "one\n\"a/b/one two\"\nglobaltwo\n\"a/space dir/x\"\n";
+    let out = run_libra_command_with_stdin(&["check-ignore", "-v", "-n", "--stdin"], p, input);
+    assert_cli_success(&out, "root stdin global excludes");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        format!(
+            ".gitignore:1:one\tone\n\
+a/b/.gitignore:1:!on*\ta/b/one two\n\
+{}:1:globaltwo\tglobaltwo\n\
+::\ta/space dir/x\n",
+            global_excludes.display()
+        )
+    );
+
+    // Subdirectory `--stdin` with external global excludes.
+    let sub_out = run_libra_command_with_stdin(
+        &["check-ignore", "-v", "--stdin"],
+        &p.join("a"),
+        "globaltwo\n",
+    );
+    assert_cli_success(&sub_out, "subdir stdin global excludes");
+    assert_eq!(
+        String::from_utf8_lossy(&sub_out.stdout),
+        format!("{}:1:globaltwo\tglobaltwo\n", global_excludes.display())
+    );
+
+    // Control characters and non-ASCII bytes are C-quoted under default
+    // `core.quotePath=true`, while non-ASCII passes through under `false`.
+    fs::write(p.join(".gitignore"), "one\nignored-*\ncafé*\n").expect("update .gitignore");
+    let ctrl_in = "\"ignored-\\tctrl\"\n\"ignored-\\001x\"\n\"caf\\303\\251-1\"\n";
+    let quoted_out = run_libra_command_with_stdin(&["check-ignore", "--stdin"], p, ctrl_in);
+    assert_cli_success(&quoted_out, "default quotePath=true");
+    assert_eq!(
+        String::from_utf8_lossy(&quoted_out.stdout),
+        "\"ignored-\\tctrl\"\n\"ignored-\\001x\"\n\"caf\\303\\251-1\"\n"
+    );
+
+    assert_cli_success(
+        &run_libra_command(&["config", "core.quotePath", "false"], p),
+        "set core.quotePath=false",
+    );
+    let unquoted_utf8 = run_libra_command_with_stdin(&["check-ignore", "--stdin"], p, ctrl_in);
+    assert_cli_success(&unquoted_utf8, "core.quotePath=false");
+    assert_eq!(
+        String::from_utf8_lossy(&unquoted_utf8.stdout),
+        "\"ignored-\\tctrl\"\n\"ignored-\\001x\"\ncafé-1\n"
+    );
+}
+
+/// Codex Round 1 P2 #4: `check-ignore --stdin` must fail closed (exit 128,
+/// `LBR-CLI-003`) on invalid UTF-8 bytes from C-style octal escapes or raw
+/// stdin instead of silently remapping them to U+FFFD via lossy decoding.
+#[test]
+fn check_ignore_stdin_rejects_invalid_utf8_c_escapes_and_raw_bytes() {
+    use std::{io::Write, process::Stdio};
+
+    let repo = setup_repo();
+    let p = repo.path();
+
+    // C-escaped invalid UTF-8 in streaming text mode (`\377` = 0xFF).
+    let out = run_libra_command_with_stdin(&["check-ignore", "--stdin"], p, "\"bad\\377.log\"\n");
+    assert_eq!(
+        out.status.code(),
+        Some(128),
+        "invalid UTF-8 C-escape must exit 128: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        out.stdout.is_empty(),
+        "must not emit a lossily-remapped path: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("LBR-CLI-003") && stderr.contains("not valid UTF-8"),
+        "expected LBR-CLI-003 invalid UTF-8 diagnostic: {stderr}"
+    );
+
+    // C-escaped invalid UTF-8 in `--json --stdin` mode.
+    let json_out = run_libra_command_with_stdin(
+        &["--json", "check-ignore", "--stdin"],
+        p,
+        "\"bad\\377.log\"\n",
+    );
+    assert_eq!(
+        json_out.status.code(),
+        Some(128),
+        "invalid UTF-8 C-escape in --json mode must exit 128: {}",
+        String::from_utf8_lossy(&json_out.stderr)
+    );
+    assert!(json_out.stdout.is_empty());
+    let json_stderr = String::from_utf8_lossy(&json_out.stderr);
+    assert!(
+        json_stderr.contains("LBR-CLI-003") && json_stderr.contains("not valid UTF-8"),
+        "expected LBR-CLI-003 in --json mode: {json_stderr}"
+    );
+
+    // Raw invalid UTF-8 bytes in both newline and `-z` streaming modes.
+    for (args, payload) in [
+        (
+            &["check-ignore", "--stdin"][..],
+            b"bad\xff.log\n".as_slice(),
+        ),
+        (
+            &["check-ignore", "-z", "--stdin"][..],
+            b"bad\xff.log\0".as_slice(),
+        ),
+    ] {
+        let mut child = super::base_libra_command(args, p)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn check-ignore");
+        child
+            .stdin
+            .take()
+            .expect("stdin")
+            .write_all(payload)
+            .expect("write invalid utf8 bytes");
+        let out = child.wait_with_output().expect("wait check-ignore");
+        assert_eq!(
+            out.status.code(),
+            Some(128),
+            "{args:?} raw invalid UTF-8 must exit 128: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.stdout.is_empty(), "{args:?} stdout must be empty");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("LBR-CLI-003") && stderr.contains("not valid UTF-8"),
+            "{args:?} expected LBR-CLI-003 invalid UTF-8 diagnostic: {stderr}"
+        );
+    }
+}
+
+/// Codex Round 4 P1: `check-ignore` must fail closed on invalid boolean
+/// `core.quotePath` values and on corrupt/unreadable config scopes instead of
+/// silently defaulting to `true`.
+#[test]
+fn check_ignore_fails_closed_on_invalid_or_corrupt_quotepath_config() {
+    let repo = setup_repo();
+    let p = repo.path();
+    fs::write(p.join(".gitignore"), "*.log\n").expect("write .gitignore");
+
+    // 1. Invalid boolean value for `core.quotePath` -> exit 128 + LBR-CLI-002.
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "core.quotePath", "maybe"], p),
+        "set invalid core.quotePath",
+    );
+    let bad_bool = run_libra_command(&["check-ignore", "foo.log"], p);
+    assert_eq!(
+        bad_bool.status.code(),
+        Some(128),
+        "invalid core.quotePath must exit 128: {}",
+        String::from_utf8_lossy(&bad_bool.stderr)
+    );
+    assert!(bad_bool.stdout.is_empty(), "stdout must be empty on error");
+    let bad_stderr = String::from_utf8_lossy(&bad_bool.stderr);
+    assert!(
+        bad_stderr.contains("LBR-CLI-002")
+            && bad_stderr.contains("bad boolean config value 'maybe' for 'core.quotepath'"),
+        "expected invalid boolean diagnostic: {bad_stderr}"
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "unset", "core.quotePath"], p),
+        "unset invalid core.quotePath",
+    );
+
+    // 2. Corrupt global config DB -> exit 128 + LBR-IO-001.
+    assert_cli_success(
+        &run_libra_command(&["config", "--global", "custom.ok", "v"], p),
+        "seed global config",
+    );
+    let global_dir = p.join(".libra-test-home").join(".libra");
+    let active_global_db = if global_dir.join("config.redb").exists() {
+        global_dir.join("config.redb")
+    } else {
+        global_dir.join("config.db")
+    };
+    fs::write(&active_global_db, b"corrupt-global-quotepath\x00\xff")
+        .expect("corrupt global config db");
+
+    let corrupt_out = run_libra_command(&["check-ignore", "foo.log"], p);
+    assert_eq!(
+        corrupt_out.status.code(),
+        Some(128),
+        "corrupt global config must exit 128: {}",
+        String::from_utf8_lossy(&corrupt_out.stderr)
+    );
+    assert!(
+        corrupt_out.stdout.is_empty(),
+        "stdout must be empty on corrupt config"
+    );
+    let corrupt_stderr = String::from_utf8_lossy(&corrupt_out.stderr);
+    assert!(
+        corrupt_stderr.contains("LBR-IO-001"),
+        "expected LBR-IO-001 on corrupt global config: {corrupt_stderr}"
+    );
+
+    // 3. Corrupt system config DB (with global skipped) -> exit 128 + LBR-IO-001.
+    let sys_dir = tempdir().expect("system config dir");
+    let sys_db = sys_dir.path().join("config.db");
+    let sys_db_str = sys_db.to_str().expect("utf8 system db path");
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["config", "--system", "set", "custom.ok", "v"],
+            p,
+            &[("LIBRA_CONFIG_SYSTEM_DB", sys_db_str)],
+        ),
+        "seed system config",
+    );
+    let active_sys_db = if sys_dir.path().join("config.redb").exists() {
+        sys_dir.path().join("config.redb")
+    } else {
+        sys_db.clone()
+    };
+    fs::write(&active_sys_db, b"corrupt-system-quotepath\x00\xff")
+        .expect("corrupt system config db");
+
+    let corrupt_sys = run_libra_command_with_env(
+        &["check-ignore", "foo.log"],
+        p,
+        &[
+            ("GIT_CONFIG_GLOBAL", ""),
+            ("LIBRA_CONFIG_SYSTEM_DB", sys_db_str),
+        ],
+    );
+    assert_eq!(
+        corrupt_sys.status.code(),
+        Some(128),
+        "corrupt system config must exit 128: {}",
+        String::from_utf8_lossy(&corrupt_sys.stderr)
+    );
+    assert!(
+        corrupt_sys.stdout.is_empty(),
+        "stdout must be empty on corrupt system config"
+    );
+    let corrupt_sys_stderr = String::from_utf8_lossy(&corrupt_sys.stderr);
+    assert!(
+        corrupt_sys_stderr.contains("LBR-IO-001"),
+        "expected LBR-IO-001 on corrupt system config: {corrupt_sys_stderr}"
+    );
+
+    // Explicitly disabling system scope (`GIT_CONFIG_NOSYSTEM=1`) allows check-ignore to succeed.
+    let nosys_ok = run_libra_command_with_env(
+        &["check-ignore", "foo.log"],
+        p,
+        &[
+            ("GIT_CONFIG_GLOBAL", ""),
+            ("LIBRA_CONFIG_SYSTEM_DB", sys_db_str),
+            ("GIT_CONFIG_NOSYSTEM", "1"),
+        ],
+    );
+    assert_cli_success(&nosys_ok, "check-ignore with GIT_CONFIG_NOSYSTEM=1");
+    assert_eq!(String::from_utf8_lossy(&nosys_ok.stdout), "foo.log\n");
 }

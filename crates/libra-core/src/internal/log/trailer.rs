@@ -312,6 +312,859 @@ pub fn ends_with_trailer_block(message: &str) -> bool {
     analyze_block(message, &[]).is_some()
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// Git `trailer.*` configuration & `git interpret-trailers` engine (`GIC-02`)
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Placement rule configured by `trailer.where` / `trailer.<token>.where`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TrailerWhere {
+    #[default]
+    End,
+    Start,
+    After,
+    Before,
+}
+
+impl TrailerWhere {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "end" => Some(Self::End),
+            "start" => Some(Self::Start),
+            "after" => Some(Self::After),
+            "before" => Some(Self::Before),
+            _ => None,
+        }
+    }
+}
+
+/// Duplicate-handling rule configured by `trailer.ifexists` /
+/// `trailer.<token>.ifexists`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TrailerIfExists {
+    #[default]
+    AddIfDifferentNeighbor,
+    AddIfDifferent,
+    Add,
+    Replace,
+    DoNothing,
+}
+
+impl TrailerIfExists {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "addifdifferentneighbor" => Some(Self::AddIfDifferentNeighbor),
+            "addifdifferent" => Some(Self::AddIfDifferent),
+            "add" => Some(Self::Add),
+            "replace" => Some(Self::Replace),
+            "donothing" => Some(Self::DoNothing),
+            _ => None,
+        }
+    }
+}
+
+/// Missing-key rule configured by `trailer.ifmissing` /
+/// `trailer.<token>.ifmissing`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TrailerIfMissing {
+    #[default]
+    Add,
+    DoNothing,
+}
+
+impl TrailerIfMissing {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "add" => Some(Self::Add),
+            "donothing" => Some(Self::DoNothing),
+            _ => None,
+        }
+    }
+}
+
+/// Per-token configuration from `trailer.<token>.*`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrailerTokenConfig {
+    pub token: String,
+    pub key: Option<String>,
+    pub where_: Option<TrailerWhere>,
+    pub if_exists: Option<TrailerIfExists>,
+    pub if_missing: Option<TrailerIfMissing>,
+    pub command: Option<String>,
+    pub cmd: Option<String>,
+}
+
+/// Resolved Git `trailer.*` configuration snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrailerConfig {
+    pub default_where: TrailerWhere,
+    pub default_if_exists: TrailerIfExists,
+    pub default_if_missing: TrailerIfMissing,
+    pub separators: String,
+    pub tokens: Vec<TrailerTokenConfig>,
+}
+
+impl Default for TrailerConfig {
+    fn default() -> Self {
+        Self {
+            default_where: TrailerWhere::End,
+            default_if_exists: TrailerIfExists::AddIfDifferentNeighbor,
+            default_if_missing: TrailerIfMissing::Add,
+            separators: ":".to_string(),
+            tokens: Vec::new(),
+        }
+    }
+}
+
+/// Error returned while reading `trailer.*` config or interpreting trailers.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum TrailerConfigError {
+    #[error("unknown value '{value}' for key '{key}'")]
+    InvalidValue { key: String, value: String },
+    #[error("{0}")]
+    InvalidArg(#[from] TrailerArgError),
+    #[error("trailer command for '{token}' failed: {detail}")]
+    CommandFailed { token: String, detail: String },
+    #[error("failed to read trailer configuration: {0}")]
+    ReadFailed(String),
+}
+
+impl TrailerConfig {
+    /// Parse cascaded `(key, value)` config entries (in Git evaluation order:
+    /// system → global → local → CLI `-c`) into a [`TrailerConfig`].
+    pub fn from_entries(entries: &[(String, String)]) -> Result<Self, TrailerConfigError> {
+        let mut cfg = Self::default();
+        for (raw_key, value) in entries {
+            let Some((section, remainder)) = raw_key.split_once('.') else {
+                continue;
+            };
+            if !section.eq_ignore_ascii_case("trailer") {
+                continue;
+            }
+            if let Some((token, var)) = remainder.rsplit_once('.') {
+                if token.is_empty() {
+                    continue;
+                }
+                let idx = if let Some(pos) = cfg
+                    .tokens
+                    .iter()
+                    .position(|t| t.token.eq_ignore_ascii_case(token))
+                {
+                    pos
+                } else {
+                    cfg.tokens.push(TrailerTokenConfig {
+                        token: token.to_string(),
+                        key: None,
+                        where_: None,
+                        if_exists: None,
+                        if_missing: None,
+                        command: None,
+                        cmd: None,
+                    });
+                    cfg.tokens.len() - 1
+                };
+                let entry = &mut cfg.tokens[idx];
+                match var.to_ascii_lowercase().as_str() {
+                    "key" => entry.key = Some(value.clone()),
+                    "where" => {
+                        let parsed = TrailerWhere::parse(value).ok_or_else(|| {
+                            TrailerConfigError::InvalidValue {
+                                key: raw_key.clone(),
+                                value: value.clone(),
+                            }
+                        })?;
+                        entry.where_ = Some(parsed);
+                    }
+                    "ifexists" => {
+                        let parsed = TrailerIfExists::parse(value).ok_or_else(|| {
+                            TrailerConfigError::InvalidValue {
+                                key: raw_key.clone(),
+                                value: value.clone(),
+                            }
+                        })?;
+                        entry.if_exists = Some(parsed);
+                    }
+                    "ifmissing" => {
+                        let parsed = TrailerIfMissing::parse(value).ok_or_else(|| {
+                            TrailerConfigError::InvalidValue {
+                                key: raw_key.clone(),
+                                value: value.clone(),
+                            }
+                        })?;
+                        entry.if_missing = Some(parsed);
+                    }
+                    "command" => {
+                        entry.command = Some(value.clone());
+                        entry.cmd = None;
+                    }
+                    "cmd" => {
+                        entry.cmd = Some(value.clone());
+                        entry.command = None;
+                    }
+                    _ => {}
+                }
+            } else {
+                match remainder.to_ascii_lowercase().as_str() {
+                    "where" => {
+                        cfg.default_where = TrailerWhere::parse(value).ok_or_else(|| {
+                            TrailerConfigError::InvalidValue {
+                                key: raw_key.clone(),
+                                value: value.clone(),
+                            }
+                        })?;
+                    }
+                    "ifexists" => {
+                        cfg.default_if_exists = TrailerIfExists::parse(value).ok_or_else(|| {
+                            TrailerConfigError::InvalidValue {
+                                key: raw_key.clone(),
+                                value: value.clone(),
+                            }
+                        })?;
+                    }
+                    "ifmissing" => {
+                        cfg.default_if_missing =
+                            TrailerIfMissing::parse(value).ok_or_else(|| {
+                                TrailerConfigError::InvalidValue {
+                                    key: raw_key.clone(),
+                                    value: value.clone(),
+                                }
+                            })?;
+                    }
+                    "separators" if !value.is_empty() => {
+                        cfg.separators = value.clone();
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(cfg)
+    }
+
+    /// Default output separator character (first character of `trailer.separators`,
+    /// defaulting to `':'`).
+    pub fn default_separator(&self) -> char {
+        self.separators.chars().next().unwrap_or(':')
+    }
+
+    /// Load cascaded `trailer.*` config (system → global → local → CLI `-c`)
+    /// across both SQLite and Redb stores.
+    pub async fn load(
+        local_target: crate::internal::config::LocalIdentityTarget<'_>,
+    ) -> Result<Self, TrailerConfigError> {
+        let entries =
+            crate::internal::config::read_cascaded_config_entries_by_prefix_tolerant_outer(
+                local_target,
+                "trailer.",
+            )
+            .await
+            .map_err(|err| TrailerConfigError::ReadFailed(format!("{err:#}")))?;
+        Self::from_entries(&entries)
+    }
+}
+
+/// Split a configured `trailer.<token>.key` string into
+/// `(base_key, space_before_sep, optional_explicit_sep)`.
+fn split_configured_key(raw: &str, separators: &str) -> (String, String, Option<char>) {
+    let trimmed_end = raw.trim_end_matches([' ', '\t']);
+    if let Some(last_ch) = trimmed_end.chars().last()
+        && separators.contains(last_ch)
+    {
+        let before_sep = &trimmed_end[..trimmed_end.len() - last_ch.len_utf8()];
+        let base_key = before_sep.trim_end_matches([' ', '\t']);
+        let space_before_sep = &before_sep[base_key.len()..];
+        return (
+            base_key.to_string(),
+            space_before_sep.to_string(),
+            Some(last_ch),
+        );
+    }
+    (trimmed_end.to_string(), String::new(), None)
+}
+
+fn split_trailer_line_with_separators<'a>(
+    line: &'a str,
+    separators: &str,
+) -> Option<(&'a str, &'a str, char, &'a str)> {
+    let mut key_end = 0usize;
+    for (idx, c) in line.char_indices() {
+        if c.is_ascii_alphanumeric() || c == '-' {
+            key_end = idx + c.len_utf8();
+        } else {
+            break;
+        }
+    }
+    if key_end == 0 {
+        return None;
+    }
+    let rest = &line[key_end..];
+    let after_ws = rest.trim_start_matches([' ', '\t']);
+    let ws_len = rest.len() - after_ws.len();
+    let sep = after_ws.chars().next()?;
+    if !separators.contains(sep) {
+        return None;
+    }
+    let value = after_ws[sep.len_utf8()..].trim();
+    Some((&line[..key_end], &rest[..ws_len], sep, value))
+}
+
+fn parse_cli_trailer_with_separators<'a>(
+    arg: &'a str,
+    separators: &str,
+) -> Result<(&'a str, &'a str), TrailerArgError> {
+    if arg.is_empty() {
+        return Err(TrailerArgError::Empty);
+    }
+    if let Some(first) = arg.chars().next()
+        && (first == '=' || separators.contains(first))
+    {
+        return Err(TrailerArgError::MissingKey(arg.to_string()));
+    }
+
+    let bytes = arg.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'-') {
+        i += 1;
+    }
+    let token_end = i;
+    let mut sep_idx = None;
+    let mut sep_len = 0usize;
+    if token_end > 0 {
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+            i += 1;
+        }
+        if i < bytes.len()
+            && let Some(ch) = arg[i..].chars().next()
+            && (ch == '=' || separators.contains(ch))
+        {
+            sep_idx = Some(i);
+            sep_len = ch.len_utf8();
+        }
+    }
+    match sep_idx {
+        Some(sep) => Ok((&arg[..token_end], arg[sep + sep_len..].trim())),
+        None => {
+            let trimmed = arg.trim();
+            if trimmed.is_empty() {
+                return Err(TrailerArgError::Empty);
+            }
+            Ok((trimmed, ""))
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum TrailerBlockItem {
+    Trailer {
+        key: String,
+        space_before_sep: String,
+        sep: char,
+        value: String,
+        /// Original raw lines if loaded untouched from an existing message
+        /// (preserves multi-line continuation formatting when untouched).
+        raw_lines: Option<Vec<String>>,
+    },
+    NonTrailer(String),
+}
+
+impl TrailerBlockItem {
+    fn format_lines(&self) -> Vec<String> {
+        match self {
+            Self::NonTrailer(line) => vec![line.clone()],
+            Self::Trailer {
+                key,
+                space_before_sep,
+                sep,
+                value,
+                raw_lines,
+            } => {
+                if let Some(lines) = raw_lines {
+                    return lines.clone();
+                }
+                let formatted = if value.is_empty() {
+                    format!("{key}{space_before_sep}{sep}")
+                } else if !space_before_sep.is_empty() {
+                    format!("{key}{space_before_sep}{sep}{value}")
+                } else {
+                    format!("{key}{sep} {value}")
+                };
+                vec![formatted]
+            }
+        }
+    }
+
+    fn matches_key(&self, target: &str) -> bool {
+        matches!(self, Self::Trailer { key, .. } if key.eq_ignore_ascii_case(target))
+    }
+
+    fn matches_key_and_value(&self, target_key: &str, target_value: &str) -> bool {
+        matches!(
+            self,
+            Self::Trailer { key, value, .. }
+                if key.eq_ignore_ascii_case(target_key) && value == target_value
+        )
+    }
+}
+
+fn find_matching_token<'a>(
+    raw_token: &str,
+    config: &'a TrailerConfig,
+) -> Option<&'a TrailerTokenConfig> {
+    // 1. Exact case-insensitive match on token name or configured key name.
+    if let Some(found) = config.tokens.iter().find(|t| {
+        t.token.eq_ignore_ascii_case(raw_token)
+            || t.key.as_deref().is_some_and(|k| {
+                let (base, _, _) = split_configured_key(k, &config.separators);
+                base.eq_ignore_ascii_case(raw_token)
+            })
+    }) {
+        return Some(found);
+    }
+    // 2. Prefix match (matching Git's `token_matches_item`), case-insensitive.
+    let lower_tok = raw_token.to_ascii_lowercase();
+    config.tokens.iter().find(|t| {
+        t.token.to_ascii_lowercase().starts_with(&lower_tok)
+            || t.key.as_deref().is_some_and(|k| {
+                let (base, _, _) = split_configured_key(k, &config.separators);
+                base.to_ascii_lowercase().starts_with(&lower_tok)
+            })
+    })
+}
+
+fn execute_trailer_command(
+    token: &str,
+    command: Option<&str>,
+    cmd: Option<&str>,
+    arg_value: &str,
+) -> Result<String, TrailerConfigError> {
+    let shell_script = if let Some(cmd_str) = cmd {
+        if arg_value.is_empty() {
+            cmd_str.to_string()
+        } else {
+            let quoted = format!("'{}'", arg_value.replace('\'', "'\\''"));
+            format!("{cmd_str} {quoted}")
+        }
+    } else if let Some(command_str) = command {
+        command_str.replace("$ARG", arg_value)
+    } else {
+        return Ok(arg_value.to_string());
+    };
+
+    #[cfg(unix)]
+    let output = {
+        let mut proc = std::process::Command::new("/bin/sh");
+        proc.arg("-c").arg(&shell_script);
+        if cmd.is_some() && !arg_value.is_empty() {
+            proc.arg("_").arg(arg_value);
+        }
+        proc.output()
+    };
+    #[cfg(windows)]
+    let output = std::process::Command::new("cmd")
+        .arg("/C")
+        .arg(&shell_script)
+        .output();
+
+    let output = output.map_err(|err| TrailerConfigError::CommandFailed {
+        token: token.to_string(),
+        detail: err.to_string(),
+    })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(TrailerConfigError::CommandFailed {
+            token: token.to_string(),
+            detail: if stderr.is_empty() {
+                format!("exited with {}", output.status)
+            } else {
+                stderr
+            },
+        });
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    Ok(stdout.trim_end_matches(['\r', '\n']).to_string())
+}
+
+fn parse_existing_trailer_block(
+    message: &str,
+    config: &TrailerConfig,
+) -> Option<(usize, usize, Vec<TrailerBlockItem>)> {
+    let lines: Vec<&str> = message
+        .lines()
+        .map(|line| line.strip_suffix('\r').unwrap_or(line))
+        .collect();
+    let (start, end) = locate_block(&lines)?;
+
+    let extra_keys: Vec<String> = config
+        .tokens
+        .iter()
+        .filter_map(|t| {
+            t.key
+                .as_deref()
+                .map(|k| split_configured_key(k, &config.separators).0)
+        })
+        .collect();
+
+    let mut items: Vec<TrailerBlockItem> = Vec::new();
+    let mut trailer_lines = 0usize;
+    let mut non_trailer_lines = 0usize;
+    let mut recognized = false;
+
+    for &line in &lines[start..end] {
+        if is_comment(line) {
+            items.push(TrailerBlockItem::NonTrailer(line.to_string()));
+            continue;
+        }
+        if line.starts_with(' ') || line.starts_with('\t') {
+            if let Some(TrailerBlockItem::Trailer {
+                value, raw_lines, ..
+            }) = items.last_mut()
+            {
+                let fragment = line.trim();
+                if !fragment.is_empty() {
+                    if !value.is_empty() {
+                        value.push(' ');
+                    }
+                    value.push_str(fragment);
+                }
+                if let Some(raw) = raw_lines {
+                    raw.push(line.to_string());
+                }
+            } else {
+                non_trailer_lines += 1;
+                items.push(TrailerBlockItem::NonTrailer(line.to_string()));
+            }
+            continue;
+        }
+        if RECOGNIZED_PREFIXES
+            .iter()
+            .any(|prefix| line.starts_with(prefix))
+        {
+            recognized = true;
+            trailer_lines += 1;
+            if let Some((key, space_before, sep, val)) =
+                split_trailer_line_with_separators(line, &config.separators)
+            {
+                items.push(TrailerBlockItem::Trailer {
+                    key: key.to_string(),
+                    space_before_sep: space_before.to_string(),
+                    sep,
+                    value: val.to_string(),
+                    raw_lines: Some(vec![line.to_string()]),
+                });
+            } else {
+                items.push(TrailerBlockItem::NonTrailer(line.to_string()));
+            }
+            continue;
+        }
+        match split_trailer_line_with_separators(line, &config.separators) {
+            Some((key, space_before, sep, val)) => {
+                trailer_lines += 1;
+                if extra_keys.iter().any(|k| key.eq_ignore_ascii_case(k)) {
+                    recognized = true;
+                }
+                items.push(TrailerBlockItem::Trailer {
+                    key: key.to_string(),
+                    space_before_sep: space_before.to_string(),
+                    sep,
+                    value: val.to_string(),
+                    raw_lines: Some(vec![line.to_string()]),
+                });
+            }
+            None => {
+                non_trailer_lines += 1;
+                items.push(TrailerBlockItem::NonTrailer(line.to_string()));
+            }
+        }
+    }
+
+    let qualifies = trailer_lines > 0
+        && (non_trailer_lines == 0 || (recognized && trailer_lines * 3 >= non_trailer_lines));
+    if qualifies {
+        Some((start, end, items))
+    } else {
+        None
+    }
+}
+
+struct IncomingTrailerOp {
+    key: String,
+    space_before_sep: String,
+    sep: char,
+    value: String,
+    where_: TrailerWhere,
+    if_exists: TrailerIfExists,
+    if_missing: TrailerIfMissing,
+}
+
+fn apply_trailer_op(items: &mut Vec<TrailerBlockItem>, op: IncomingTrailerOp) {
+    let exists_indices: Vec<usize> = items
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, item)| item.matches_key(&op.key).then_some(idx))
+        .collect();
+    let new_item = TrailerBlockItem::Trailer {
+        key: op.key.clone(),
+        space_before_sep: op.space_before_sep,
+        sep: op.sep,
+        value: op.value.clone(),
+        raw_lines: None,
+    };
+
+    if exists_indices.is_empty() {
+        match op.if_missing {
+            TrailerIfMissing::DoNothing => return,
+            TrailerIfMissing::Add => match op.where_ {
+                TrailerWhere::End | TrailerWhere::After => items.push(new_item),
+                TrailerWhere::Start | TrailerWhere::Before => items.insert(0, new_item),
+            },
+        }
+        return;
+    }
+
+    match op.if_exists {
+        TrailerIfExists::DoNothing => {}
+        TrailerIfExists::AddIfDifferent => {
+            if items
+                .iter()
+                .any(|item| item.matches_key_and_value(&op.key, &op.value))
+            {
+                return;
+            }
+            insert_trailer_at_where(items, new_item, op.where_, &exists_indices);
+        }
+        TrailerIfExists::AddIfDifferentNeighbor => {
+            let neighbor_matches = match op.where_ {
+                TrailerWhere::End => items
+                    .last()
+                    .is_some_and(|item| item.matches_key_and_value(&op.key, &op.value)),
+                TrailerWhere::Start => items
+                    .first()
+                    .is_some_and(|item| item.matches_key_and_value(&op.key, &op.value)),
+                TrailerWhere::After => exists_indices.last().is_some_and(|&idx| {
+                    items
+                        .get(idx)
+                        .is_some_and(|item| item.matches_key_and_value(&op.key, &op.value))
+                }),
+                TrailerWhere::Before => exists_indices.first().is_some_and(|&idx| {
+                    items
+                        .get(idx)
+                        .is_some_and(|item| item.matches_key_and_value(&op.key, &op.value))
+                }),
+            };
+            if !neighbor_matches {
+                insert_trailer_at_where(items, new_item, op.where_, &exists_indices);
+            }
+        }
+        TrailerIfExists::Add => {
+            insert_trailer_at_where(items, new_item, op.where_, &exists_indices);
+        }
+        TrailerIfExists::Replace => {
+            let first_match = exists_indices.first().copied().unwrap_or(0);
+            let mut removed_before_last = 0usize;
+            let last_match = exists_indices.last().copied().unwrap_or(items.len());
+            for &idx in &exists_indices {
+                if idx < last_match {
+                    removed_before_last += 1;
+                }
+            }
+            items.retain(|item| !item.matches_key(&op.key));
+            match op.where_ {
+                TrailerWhere::End => items.push(new_item),
+                TrailerWhere::Start => items.insert(0, new_item),
+                TrailerWhere::Before => items.insert(first_match.min(items.len()), new_item),
+                TrailerWhere::After => {
+                    let pos = last_match
+                        .saturating_sub(removed_before_last)
+                        .min(items.len());
+                    items.insert(pos, new_item);
+                }
+            }
+        }
+    }
+}
+
+fn insert_trailer_at_where(
+    items: &mut Vec<TrailerBlockItem>,
+    new_item: TrailerBlockItem,
+    where_: TrailerWhere,
+    exists_indices: &[usize],
+) {
+    match where_ {
+        TrailerWhere::End => items.push(new_item),
+        TrailerWhere::Start => items.insert(0, new_item),
+        TrailerWhere::After => {
+            if let Some(&last_idx) = exists_indices.last() {
+                items.insert((last_idx + 1).min(items.len()), new_item);
+            } else {
+                items.push(new_item);
+            }
+        }
+        TrailerWhere::Before => {
+            if let Some(&first_idx) = exists_indices.first() {
+                items.insert(first_idx.min(items.len()), new_item);
+            } else {
+                items.insert(0, new_item);
+            }
+        }
+    }
+}
+
+/// Apply `git interpret-trailers` / `git commit --trailer` semantics to
+/// `message` using `cli_args` and the cascaded [`TrailerConfig`].
+pub fn interpret_trailers(
+    message: &str,
+    cli_args: &[String],
+    config: &TrailerConfig,
+) -> Result<String, TrailerConfigError> {
+    if cli_args.is_empty() {
+        return Ok(message.to_string());
+    }
+
+    let lines: Vec<&str> = message
+        .lines()
+        .map(|line| line.strip_suffix('\r').unwrap_or(line))
+        .collect();
+    let (prefix_text, mut block_items, trailing_lines) =
+        match parse_existing_trailer_block(message, config) {
+            Some((start, end, items)) => {
+                let mut prefix_end = start;
+                while prefix_end > 0 && is_blank(lines[prefix_end - 1]) {
+                    prefix_end -= 1;
+                }
+                let prefix = lines[..prefix_end].join("\n");
+                let trailing: Vec<String> = lines[end..].iter().map(|s| (*s).to_string()).collect();
+                (prefix, items, trailing)
+            }
+            None => (
+                message.trim_end_matches(['\r', '\n']).to_string(),
+                Vec::new(),
+                Vec::new(),
+            ),
+        };
+
+    let default_sep = config.default_separator();
+
+    // 1. Configured `trailer.<token>.{command,cmd}` items run first (matching
+    //    Git's `process_trailers` order: config items before CLI `--trailer` args).
+    for token_cfg in &config.tokens {
+        if token_cfg.command.is_none() && token_cfg.cmd.is_none() {
+            continue;
+        }
+        let raw_key = token_cfg.key.as_deref().unwrap_or(&token_cfg.token);
+        let (key_name, space_before_sep, explicit_sep) =
+            split_configured_key(raw_key, &config.separators);
+        let sep = explicit_sep.unwrap_or(default_sep);
+        let val = execute_trailer_command(
+            &token_cfg.token,
+            token_cfg.command.as_deref(),
+            token_cfg.cmd.as_deref(),
+            "",
+        )?;
+        if val.is_empty() {
+            continue;
+        }
+        apply_trailer_op(
+            &mut block_items,
+            IncomingTrailerOp {
+                key: key_name,
+                space_before_sep,
+                sep,
+                value: val,
+                where_: token_cfg.where_.unwrap_or(config.default_where),
+                if_exists: token_cfg.if_exists.unwrap_or(config.default_if_exists),
+                if_missing: token_cfg.if_missing.unwrap_or(config.default_if_missing),
+            },
+        );
+    }
+
+    // 2. CLI `--trailer` operands in argv order.
+    for arg in cli_args {
+        let (raw_token, raw_val) = parse_cli_trailer_with_separators(arg, &config.separators)?;
+        let matched = find_matching_token(raw_token, config);
+        let (key_name, space_before_sep, sep, where_, if_exists, if_missing, value) =
+            if let Some(token_cfg) = matched {
+                let raw_key = token_cfg.key.as_deref().unwrap_or(&token_cfg.token);
+                let (k, ws, explicit_sep) = split_configured_key(raw_key, &config.separators);
+                let val = if token_cfg.command.is_some() || token_cfg.cmd.is_some() {
+                    let out = execute_trailer_command(
+                        &token_cfg.token,
+                        token_cfg.command.as_deref(),
+                        token_cfg.cmd.as_deref(),
+                        raw_val,
+                    )?;
+                    if out.is_empty() {
+                        continue;
+                    }
+                    out
+                } else {
+                    raw_val.to_string()
+                };
+                (
+                    k,
+                    ws,
+                    explicit_sep.unwrap_or(default_sep),
+                    token_cfg.where_.unwrap_or(config.default_where),
+                    token_cfg.if_exists.unwrap_or(config.default_if_exists),
+                    token_cfg.if_missing.unwrap_or(config.default_if_missing),
+                    val,
+                )
+            } else {
+                (
+                    raw_token.to_string(),
+                    String::new(),
+                    default_sep,
+                    config.default_where,
+                    config.default_if_exists,
+                    config.default_if_missing,
+                    raw_val.to_string(),
+                )
+            };
+
+        apply_trailer_op(
+            &mut block_items,
+            IncomingTrailerOp {
+                key: key_name,
+                space_before_sep,
+                sep,
+                value,
+                where_,
+                if_exists,
+                if_missing,
+            },
+        );
+    }
+
+    let rendered_block: Vec<String> = block_items
+        .iter()
+        .flat_map(TrailerBlockItem::format_lines)
+        .collect();
+    let block_text = rendered_block.join("\n");
+
+    let mut out = if prefix_text.is_empty() {
+        block_text
+    } else if block_text.is_empty() {
+        prefix_text
+    } else {
+        format!("{prefix_text}\n\n{block_text}")
+    };
+    let trailing_non_empty: Vec<&String> =
+        trailing_lines.iter().skip_while(|l| is_blank(l)).collect();
+    if !trailing_non_empty.is_empty() {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        for (i, line) in trailing_non_empty.iter().enumerate() {
+            if i > 0 {
+                out.push('\n');
+            }
+            out.push_str(line);
+        }
+    }
+    if message.ends_with('\n') && !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -466,5 +1319,108 @@ mod tests {
                 "parse_trailer_arg({input:?})"
             );
         }
+    }
+
+    #[test]
+    fn interpret_trailers_honors_ifexists_where_ifmissing_separators_and_token_config() {
+        let msg =
+            "subject\n\nSigned-off-by: Alice <a@example.com>\nAcked-by: Bob <b@example.com>\n";
+
+        // 1. trailer.ifexists=replace + trailer.where=end
+        let cfg = TrailerConfig::from_entries(&[
+            ("trailer.ifexists".to_string(), "replace".to_string()),
+            ("trailer.where".to_string(), "end".to_string()),
+        ])
+        .expect("parse cfg");
+        let out = interpret_trailers(
+            msg,
+            &["Signed-off-by: Carol <c@example.com>".to_string()],
+            &cfg,
+        )
+        .expect("interpret replace");
+        assert_eq!(
+            out,
+            "subject\n\nAcked-by: Bob <b@example.com>\nSigned-off-by: Carol <c@example.com>\n"
+        );
+
+        // 2. trailer.ifexists=doNothing skips duplicate key
+        let cfg = TrailerConfig::from_entries(&[(
+            "trailer.ifexists".to_string(),
+            "doNothing".to_string(),
+        )])
+        .expect("parse cfg");
+        let out = interpret_trailers(
+            msg,
+            &["Signed-off-by: Carol <c@example.com>".to_string()],
+            &cfg,
+        )
+        .expect("interpret doNothing");
+        assert_eq!(out, msg);
+
+        // 3. trailer.ifmissing=doNothing drops missing keys
+        let cfg = TrailerConfig::from_entries(&[(
+            "trailer.ifmissing".to_string(),
+            "doNothing".to_string(),
+        )])
+        .expect("parse cfg");
+        let out = interpret_trailers(msg, &["Fixes: #42".to_string()], &cfg)
+            .expect("interpret ifmissing");
+        assert_eq!(out, msg);
+
+        // 4. trailer.where=start + trailer.ifexists=addIfDifferentNeighbor
+        let cfg = TrailerConfig::from_entries(&[
+            ("trailer.where".to_string(), "start".to_string()),
+            (
+                "trailer.ifexists".to_string(),
+                "addIfDifferentNeighbor".to_string(),
+            ),
+        ])
+        .expect("parse cfg");
+        let out = interpret_trailers(
+            msg,
+            &[
+                "Signed-off-by: Alice <a@example.com>".to_string(),
+                "Reviewed-by: Dan <d@example.com>".to_string(),
+            ],
+            &cfg,
+        )
+        .expect("interpret neighbor");
+        assert_eq!(
+            out,
+            "subject\n\nReviewed-by: Dan <d@example.com>\nSigned-off-by: Alice <a@example.com>\nAcked-by: Bob <b@example.com>\n"
+        );
+
+        // 5. trailer.separators + trailer.<token>.key + trailer.<token>.command
+        let cfg = TrailerConfig::from_entries(&[
+            ("trailer.separators".to_string(), ":#".to_string()),
+            ("trailer.bug.key".to_string(), "Bug #".to_string()),
+            ("trailer.rev.key".to_string(), "Reviewed-by".to_string()),
+            (
+                "trailer.rev.command".to_string(),
+                "echo Auto Reviewer".to_string(),
+            ),
+        ])
+        .expect("parse token cfg");
+        let out = interpret_trailers("subject\n", &["bug=123".to_string()], &cfg)
+            .expect("interpret token");
+        assert!(out.contains("Reviewed-by: Auto Reviewer\n"), "out={out:?}");
+        assert!(out.contains("Bug #123\n"), "out={out:?}");
+
+        // 6. Invalid trailer.* values fail closed
+        assert!(
+            TrailerConfig::from_entries(&[(
+                "trailer.ifexists".to_string(),
+                "invalidMode".to_string()
+            )])
+            .is_err()
+        );
+        assert!(
+            TrailerConfig::from_entries(&[("trailer.where".to_string(), "nowhere".to_string())])
+                .is_err()
+        );
+        assert!(
+            TrailerConfig::from_entries(&[("trailer.ifmissing".to_string(), "skip".to_string())])
+                .is_err()
+        );
     }
 }

@@ -18,6 +18,149 @@ use crate::git_protocol::{PktFrame, read_pkt_frame};
 pub mod fetch;
 pub mod ls_refs;
 
+/// Protocol v2 `bundle-uri` command (`CFP-01` / `DEFER-CLN-06`).
+pub mod bundle_uri {
+    use std::collections::BTreeMap;
+
+    use bytes::{Bytes, BytesMut};
+    use git_internal::errors::GitError;
+
+    use crate::git_protocol::{PktFrame, add_flush_pkt, add_pkt_line_string, read_pkt_frame};
+
+    const MAX_BUNDLE_URI_RESPONSE_BYTES: usize = 1 << 20;
+    const MAX_BUNDLE_URI_RESPONSE_LINES: usize = 4096;
+
+    /// Build a protocol v2 `command=bundle-uri` request body.
+    pub fn build_request() -> Bytes {
+        let mut body = BytesMut::new();
+        add_pkt_line_string(&mut body, "command=bundle-uri\n".to_string());
+        add_pkt_line_string(
+            &mut body,
+            format!("agent=libra/{}\n", env!("CARGO_PKG_VERSION")),
+        );
+        add_flush_pkt(&mut body);
+        body.freeze()
+    }
+
+    /// Parse a protocol v2 `bundle-uri` response into ordered `(key, value)` pairs.
+    pub fn parse_response(mut body: Bytes) -> Result<Vec<(String, String)>, GitError> {
+        if body.len() > MAX_BUNDLE_URI_RESPONSE_BYTES {
+            return Err(GitError::NetworkError(
+                "protocol v2 bundle-uri response exceeds 1 MiB limit".to_string(),
+            ));
+        }
+        let mut pairs = Vec::new();
+        let mut lines = 0usize;
+        while !body.is_empty() {
+            let frame = read_pkt_frame(&mut body)
+                .map_err(|error| GitError::NetworkError(error.to_string()))?;
+            match frame {
+                PktFrame::Flush => break,
+                PktFrame::Delim | PktFrame::ResponseEnd => {
+                    return Err(GitError::NetworkError(
+                        "unexpected section marker in protocol v2 bundle-uri response".to_string(),
+                    ));
+                }
+                PktFrame::Data(payload) => {
+                    lines += 1;
+                    if lines > MAX_BUNDLE_URI_RESPONSE_LINES {
+                        return Err(GitError::NetworkError(
+                            "protocol v2 bundle-uri response exceeds line limit".to_string(),
+                        ));
+                    }
+                    let text = std::str::from_utf8(payload.as_ref()).map_err(|error| {
+                        GitError::NetworkError(format!(
+                            "invalid UTF-8 in protocol v2 bundle-uri response: {error}"
+                        ))
+                    })?;
+                    let line = text.trim_end_matches(['\r', '\n']);
+                    if line.is_empty() {
+                        continue;
+                    }
+                    let Some((key, val)) = line.split_once('=') else {
+                        return Err(GitError::NetworkError(
+                            "malformed key=value line in protocol v2 bundle-uri response"
+                                .to_string(),
+                        ));
+                    };
+                    let key = key.trim();
+                    if key.is_empty() {
+                        return Err(GitError::NetworkError(
+                            "empty key in protocol v2 bundle-uri response".to_string(),
+                        ));
+                    }
+                    pairs.push((key.to_string(), val.to_string()));
+                }
+            }
+        }
+        Ok(pairs)
+    }
+
+    fn escape_git_config_quoted(value: &str) -> String {
+        let mut out = String::with_capacity(value.len());
+        for ch in value.chars() {
+            match ch {
+                '\\' => out.push_str("\\\\"),
+                '"' => out.push_str("\\\""),
+                '\n' => out.push_str("\\n"),
+                '\t' => out.push_str("\\t"),
+                '\r' => {}
+                other => out.push(other),
+            }
+        }
+        out
+    }
+
+    /// Render flat protocol v2 `bundle-uri` key/value pairs (`bundle.version=1`,
+    /// `bundle.<id>.uri=...`, ...) as standard Git bundle-list config text so
+    /// the strict bundle-list parser validates them uniformly.
+    pub fn render_as_bundle_list_config(pairs: &[(String, String)]) -> String {
+        let mut top_level: Vec<(&str, &str)> = Vec::new();
+        let mut entries: BTreeMap<&str, Vec<(&str, &str)>> = BTreeMap::new();
+
+        for (key, value) in pairs {
+            let Some(rest) = key.strip_prefix("bundle.") else {
+                continue;
+            };
+            if let Some((id, field)) = rest.rsplit_once('.') {
+                if !id.is_empty() && !field.is_empty() {
+                    entries.entry(id).or_default().push((field, value.as_str()));
+                }
+            } else if !rest.is_empty() {
+                top_level.push((rest, value.as_str()));
+            }
+        }
+
+        let mut out = String::new();
+        if !top_level.is_empty() || !entries.is_empty() {
+            out.push_str("[bundle]\n");
+            let mut has_version = false;
+            for (field, value) in &top_level {
+                if field.eq_ignore_ascii_case("version") {
+                    has_version = true;
+                }
+                out.push_str(&format!(
+                    "\t{field} = \"{}\"\n",
+                    escape_git_config_quoted(value)
+                ));
+            }
+            if !has_version {
+                out.push_str("\tversion = 1\n");
+            }
+        }
+        for (id, fields) in entries {
+            out.push_str(&format!("[bundle \"{}\"]\n", escape_git_config_quoted(id)));
+            for (field, value) in fields {
+                out.push_str(&format!(
+                    "\t{field} = \"{}\"\n",
+                    escape_git_config_quoted(value)
+                ));
+            }
+        }
+        out
+    }
+}
+
 /// HTTP request header that negotiates the wire protocol version.
 pub const GIT_PROTOCOL_HEADER: &str = "Git-Protocol";
 

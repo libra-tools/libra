@@ -4403,7 +4403,7 @@ fn emit_repair_span(finding: &CheckpointFinding) {
 
 /// Cooperative budget for one doctor replay batch (and for a fresh one-shot
 /// manual attempt). It bounds cancellable work, not arbitrary syscalls.
-const ARTIFACT_REPLAY_BUDGET: Duration = Duration::from_secs(2);
+const ARTIFACT_REPLAY_BUDGET: Duration = Duration::from_secs(30);
 
 #[cfg(test)]
 tokio::task_local! {
@@ -8289,6 +8289,15 @@ mod tests {
             0,
             "a missing queue directory is an empty queue"
         );
+    }
+
+    #[tokio::test]
+    async fn artifact_replay_budget_defaults_to_30s_and_honors_test_override() {
+        assert_eq!(replay_budget(), Duration::from_secs(30));
+        let scoped = TEST_ARTIFACT_REPLAY_BUDGET
+            .scope(Duration::from_millis(50), async { replay_budget() })
+            .await;
+        assert_eq!(scoped, Duration::from_millis(50));
     }
 
     #[cfg(feature = "test-live-agent")]

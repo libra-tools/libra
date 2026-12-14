@@ -48,6 +48,7 @@ flowchart TD
 - 2026-12-02（issues/542 LF-08）：`restore` 路径选择最终仍走共享 pathspec 引擎的 `matches_path`，因此子目录 `:(icase)` 自动继承「保持 cwd 字面前缀、只折叠 pathspec 本体」语义。回归守卫：`restore_test::lf08_icase_restore_regression`。
 - 2026-09-20（issues/470 FM-01）：引入共享工作树 blob 原语 `src/utils/worktree_blob.rs`（复用 `StreamingAtomicFile` 的同目录临时文件 + rename）：普通文件按条目 mode 创建（`100755`→`0777`、`100644`→`0666`，内核应用进程 `umask`），替换已有文件时原子发布内容与权限并清除遗留可执行位；symlink 用临时链接 + rename 替换。`restore_target_to_file_typed`（含 LFS 本地缓存与下载路径）、`restore_conflict_merge`、遗留 `restore_to_file` 与 `restore_worktree*` 改为经原语写入；`worktree_mode_matches` 比较属主可执行位，mode-only 差异触发重写；删除固定 `0644/0755` 的 `apply_worktree_target_mode`。回归：`utils::worktree_blob` 单测 4 个 + 集成 8 个（restore/switch/checkout/merge/pull/worktree/clone）。
 - 历史结论：当前文档应以这些提交之后的代码、测试和兼容矩阵为准；更早的迁移式文档只保留为背景，不再作为事实来源。
+- 2026-12-08 Wave AH（`CSR2-01`/`CFP-17`）：解除稀疏守卫并接入 `.libra/info/sparse-checkout` 稀疏物化。
 
 ## 当前状态
 
@@ -95,3 +96,8 @@ restore --merge checks every matched path before it writes the index or the work
 **`clone --separate-git-dir` 指针布局（2026-11-20，CL-28）：** `.libra` 为 `gitdir:` 指针文件时，`src/cli.rs::command_preflight` 在分发前以 `LBR-UNSUPPORTED-001` 默认拒绝本命令，因此不会写错目录；放行名单与逐变体判定见 `docs/development/commands/_compatibility.md` 的「指针布局：命令放行清单」。
 
 reset and restore accept the main branch.
+
+- 2026-12-06（Wave AC `CSR2-15`，关闭 `CSR-25`）：`--pathspec-from-file` 与 `--pathspec-file-nul` 完成 Git 错误对齐（缺 `--pathspec-from-file` 拒止、与位置 pathspec 及 `--patch` 互斥、空文件/stdin 与空/纯 NUL 条目拒止）。
+## Wave AF（2026-12-07，`CSR2-06` / `CSR2-07` / `CSR2-08`）
+
+- `src/command/restore.rs` 接入长驻 `filter-process` 协议与并行 checkout worker + `GIT_TRACE2_EVENT` `["git", "checkout--worker"]` 追踪。

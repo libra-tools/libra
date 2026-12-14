@@ -22,7 +22,7 @@ libra status [OPTIONS] [pathspec]...
 
 在 merge、rebase、cherry-pick 冲突期间，未合并的 index stage 条目会按冲突输出，而不会被误报为未跟踪文件。porcelain v1/短格式使用 Git 风格 XY 码（例如 `UU conflict.txt`）；porcelain v2 输出带 stage mode 与 object id 的 `u <XY> ...` 记录。默认长格式在 `Unmerged paths:` 标题下列出冲突路径，并带人类可读标签（`both modified:`、`deleted by them:`、`both added:` 等）与继续/中止提示。
 
-已跟踪符号链接与普通文件参与相同的 HEAD/索引/工作树比较。`status` 将符号链接本身视为工作树对象，比较存储的链接目标字节，并将目标变化报告为修改，而不是跟随链接或将 dangling symlink 视为已删除。
+已跟踪符号链接与普通文件参与相同的 HEAD/索引/工作树比较。`status` 将符号链接本身视为工作树对象，比较存储的链接目标字节，并将目标变化报告为修改，而不是跟随链接或将 dangling symlink 视为已删除。当已跟踪目录在工作树中被普通文件替换时（例如 `dir` 变成普通文件而 `dir/file` 仍被跟踪），`libra status` 正常退出 0 并将被遮蔽的已跟踪路径（如 `dir/file`）报告为已删除（`--porcelain` 输出 ` D dir/file` 与 `?? dir`），不再以 `LBR-IO-001` 失败。
 
 当 `core.filemode=true`（Unix 默认）时，已跟踪普通文件的 owner-execute 位与索引不同而内容未变，属于仅 mode 变化，会在所有输出格式（short、long、porcelain v2、JSON）中被报告为修改；当 `core.filemode=false` 时忽略仅 mode 的差异，但条目类型变化（如普通文件被替换为符号链接）始终会被报告。非法的 `core.filemode` 值会在任何输出前使 `status` fail-closed。
 
@@ -477,7 +477,7 @@ Git 的 porcelain v1 不包含 upstream tracking 信息；porcelain v2 会添加
 | 列显示 | `git status --column` | N/A | `libra status --column`（`--no-column` 撤销） |
 | Ahead/behind 显示 | `git status -sb`（仅文本） | N/A | 人类 + JSON 中结构化 `upstream` 对象 |
 | 查找 renames | `git status -M` | 自动 | `-M[<n>]` / `--find-renames` / `--renames` |
-| 忽略 submodules | `git status --ignore-submodules` | N/A | N/A（无 submodules） |
+| 忽略 submodules | `git status --ignore-submodules` | N/A | `--ignore-submodules[=<when>]`（`none`、`untracked`、`dirty`、`all`） |
 | 结构化 JSON 输出 | N/A | N/A | `--json` / `--machine` |
 | 错误提示 | 最少 | 最少 | 每种错误类型都有可操作提示 |
 
@@ -524,3 +524,16 @@ Git 的 porcelain v1 不包含 upstream tracking 信息；porcelain v2 会添加
 已跟踪路径的任一前导分量为符号链接时，该路径按工作区已删除处理，绝不沿链接遍历；因此循环链接或指向仓库外的链接不会令 `status` 失败或被误判为未变更。
 
 `-v`/`--verbose` 在长格式后追加已暂存（HEAD↔index）unified diff；`-vv` 再追加未暂存（index↔worktree）diff，使用 Git 的 `c/`、`i/`、`w/` 前缀。
+## Wave AE 补充说明（`GIC-11`）
+
+- 对齐 `-v`（已暂存 `c/`/`i/` 差异）与 `-vv`（已暂存 `c/`/`i/` + 未暂存 `i/`/`w/` 差异）前缀与格式，完成 `GII-10` 验收闭环（`#834`）。
+
+## Wave AG 补充说明（`GIC-04`）
+
+- **参数与解析对齐（`GIC-04` / `#638`）**：支持 `-M=<score>`（含非 UTF-8 `OsStr` argv）、对齐 Git 的仅紧贴 `-u[<mode>]` 语义（`TC-3614`），并新增 `--ignore-submodules[=<when>]`。
+- **Porcelain v2 头部与冲突状态（`TC-2734`、`TC-2773`、`TC-2804`）**：按 `# branch.oid` 在前、`# branch.head` 在后的顺序输出，准确格式化 `# branch.ab +0 -0` / `+? -?` 与 `[different]`，将未合并冲突路径排除出 `staged.deleted`，并在 revert 冲突期间输出 `You are currently reverting commit <short-oid>.` 提示。
+
+## Wave AH 补充说明（`GIC-02`、`GIC-14`、`GIC-17`）
+
+- **`status.displayCommentPrefix`（`GIC-02` / `#557`）**：支持级联 `status.displayCommentPrefix`（`TC-2812`/`TC-2813`）。
+- **全局 `--bare` 与 `--work-tree`/`GIT_WORK_TREE` 优先级（`GIC-14`、`GIC-17`）**：无显式工作树时拒绝全局 `--bare`，显式 `--work-tree` 或非空 `GIT_WORK_TREE` 按 Git `setup.c` 优先级覆盖 `core.bare=true` 与全局 `--bare`。

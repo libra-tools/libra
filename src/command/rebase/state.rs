@@ -134,6 +134,59 @@ pub(crate) struct RebaseAuxState {
     /// Why an interactive rebase is paused: `edit`, `break`, or `exec`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) interactive_stop: Option<String>,
+    /// Whether `-f`/`--force-rebase` was requested at rebase start (persisted
+    /// across interactive replay, `--continue`, and `--skip`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) force_rebase: bool,
+    /// Configured merge strategy (`ort` or `recursive`) requested via `-s`/`--strategy`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) strategy: Option<String>,
+    /// Configured merge strategy option (`ours` or `theirs`) requested via
+    /// `-X`/`--strategy-option`, persisted across `--continue`/`--skip`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) strategy_option: Option<String>,
+    /// Configured `--rebase-merges` mode (`no-rebase-cousins` or `rebase-cousins`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) rebase_merges: Option<String>,
+    /// Named labels created by `label <name>` instructions during `-r`/`--rebase-merges`
+    /// or interactive rebase (`label` -> full commit OID).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) labels: BTreeMap<String, String>,
+    /// Pending `merge` instruction stopped on conflict or signing failure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) pending_merge: Option<PendingRebaseMerge>,
+    /// Pending post-editor or `edit`-amend commit rewrite stopped on signing failure
+    /// (`DEFER-SA-08`), preserving the edited message across `--continue`/`--skip`/`--abort`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) pending_rewrite: Option<PendingRebaseRewrite>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(super) struct PendingRebaseMerge {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) original_commit: Option<String>,
+    pub(super) parents: Vec<String>,
+    pub(super) message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) author_from_oid: Option<String>,
+    #[serde(default)]
+    pub(super) reword: bool,
+    #[serde(default)]
+    pub(super) message_edited: bool,
+    pub(super) previous_tip: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(super) struct PendingRebaseRewrite {
+    pub(super) original_oid: String,
+    pub(super) parents: Vec<String>,
+    pub(super) author_from_oid: String,
+    pub(super) message: String,
+    #[serde(default)]
+    pub(super) is_edit_amend: bool,
+    #[serde(default)]
+    pub(super) folded: bool,
+    pub(super) previous_tip: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -202,6 +255,10 @@ impl RebaseAuxState {
             || !self.done_instructions.is_empty()
             || self.interactive_parse_error.is_some()
             || self.interactive_todo_text.is_some()
+            || self.rebase_merges.is_some()
+            || !self.labels.is_empty()
+            || self.pending_merge.is_some()
+            || self.pending_rewrite.is_some()
     }
 
     pub(super) fn cleanup() -> Result<(), RebaseError> {
@@ -261,6 +318,32 @@ pub(crate) fn rebase_aux_gc_oids(
         if let Some(oid) = instruction.commit_oid() {
             oids.push(("done_instructions", oid.to_string()));
         }
+    }
+    for oid in aux.labels.values() {
+        oids.push(("labels", oid.clone()));
+    }
+    if let Some(pending) = &aux.pending_merge {
+        if let Some(orig) = &pending.original_commit {
+            oids.push(("pending_merge.original_commit", orig.clone()));
+        }
+        if let Some(author) = &pending.author_from_oid {
+            oids.push(("pending_merge.author_from_oid", author.clone()));
+        }
+        for parent in &pending.parents {
+            oids.push(("pending_merge.parent", parent.clone()));
+        }
+        oids.push(("pending_merge.previous_tip", pending.previous_tip.clone()));
+    }
+    if let Some(pending) = &aux.pending_rewrite {
+        oids.push(("pending_rewrite.original_oid", pending.original_oid.clone()));
+        oids.push((
+            "pending_rewrite.author_from_oid",
+            pending.author_from_oid.clone(),
+        ));
+        for parent in &pending.parents {
+            oids.push(("pending_rewrite.parent", parent.clone()));
+        }
+        oids.push(("pending_rewrite.previous_tip", pending.previous_tip.clone()));
     }
     Ok(Some(oids))
 }

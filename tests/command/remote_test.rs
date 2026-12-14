@@ -2988,6 +2988,19 @@ async fn test_t5505_add_another_remote() {
     git_ok(&["commit", "-m", "init"]);
     git_ok(&["branch", "-M", "main"]);
     git_ok(&["push", remote_dir.to_str().unwrap(), "main"]);
+    assert!(
+        std::process::Command::new("git")
+            .args([
+                "-C",
+                remote_dir.to_str().unwrap(),
+                "symbolic-ref",
+                "HEAD",
+                "refs/heads/main",
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
     git_ok(&["checkout", "-b", "dev"]);
     fs::write(work_dir.join("dev.txt"), "dev").unwrap();
     git_ok(&["add", "dev.txt"]);
@@ -3049,8 +3062,9 @@ async fn test_t5505_add_another_remote() {
         );
     }
 
-    // A8: a remote created without any fetch config (old-style) continues to
-    // fetch via the implicit default mapping and is NOT rewritten by fetch.
+    // A8 (updated for CFP-16 / #753 Git parity): a remote with no
+    // `remote.<name>.fetch` refspecs fetches only remote HEAD into FETCH_HEAD
+    // without creating `refs/remotes/<name>/*` and without rewriting config.
     assert_cli_success(
         &run_libra_command(
             &["remote", "add", "legacy", remote_path_str.as_str()],
@@ -3076,8 +3090,12 @@ async fn test_t5505_add_another_remote() {
         Branch::find_branch_result("refs/remotes/legacy/main", Some("legacy"))
             .await
             .expect("query legacy/main")
-            .is_some(),
-        "A8: legacy fetch used the implicit default mapping"
+            .is_none(),
+        "A8: fetch with empty remote.legacy.fetch must not create refs/remotes/legacy/main"
+    );
+    assert_cli_success(
+        &run_libra_command(&["rev-parse", "--verify", "FETCH_HEAD"], &repo_dir),
+        "A8: fetch with empty remote.legacy.fetch must still populate FETCH_HEAD",
     );
     assert!(
         ConfigKv::get_all("remote.legacy.fetch")

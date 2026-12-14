@@ -50,6 +50,7 @@ flowchart TD
 - 2026-07-11（plan-20260708 P1-05c）：`fetch.prune`/`remote.<name>.prune` 配置默认接入。CLI 意图三态化（`--prune`→Some(true)、`--no-prune`→Some(false)、未给→None），`resolve_prune_mode` 在两个调用点（单远程与 `--all` 循环）于联网前解析生效值；`configured_fetch_prune` 按「远程作用域优先」顺序经 `read_cascaded_config_value_strict` 读取，无效值 `LBR-CLI-002`、读取失败 `LBR-IO-001`。`fetch_repository_with_result` 签名保持 `prune: bool`。同片订正 doc-truth：`--prune` clap help 的「Before fetching」改为「After the fetch」（实现自始为 fetch 后修剪）；用户文档 FETCH_HEAD 补 tag 行形态、JSON schema 补 `forced` 与 `pruned[]` 字段、prune 行补 `refs/mr/*`、「Git ships fetch.prune=true」误导表述改写；zh-CN fetch.md 全量重写至与 EN parity（此前声称 `--prune` 未公开且缺 9 个选项与 4 个章节）。布尔解析用共享 `internal::config::parse_git_config_bool`（`git_config_bool` 语义：true/yes/on 与任意非零整数（含 k/m/g 后缀）为真、false/no/off 与 0 为假、空值按 P1-05 族约定拒绝），并同步接入 merge/commit（`history_config`）与 pull 读取器。回归：`compat_config_defaults_semantics` 新增 7 个 fetch-prune 用例——`fetch_prune_config_removes_stale_tracking_ref_without_cli_flag`、`remote_scoped_prune_config_overrides_fetch_prune`、`remote_scoped_prune_wins_across_scopes`、`fetch_cli_prune_flags_override_configured_prune`、`fetch_prune_accepts_git_numeric_booleans`、`fetch_prune_invalid_config_fails_before_fetch`、`fetch_all_invalid_prune_config_fails_before_any_fetch`——另有 `pull_rebase_accepts_git_numeric_boolean`；`compat_config_history_defaults` 新增 `history_defaults_accept_git_numeric_booleans_and_keep_only`。
 - 2026-07-13（plan-20260708 P1-06）：新增 `FetchRefspec`/`FetchRefPlan` 解析与映射层。显式 refspec 只请求并更新指定 source，`<src>:<dst>` 精确写目标；未显式指定时大小写不敏感地读取多值 `remote.<name>.fetch`（支持每侧一个匹配 `*`），没有配置才走所有 heads/mr 的默认 tracking 映射。多目标 ref + reflog + remote HEAD 在同一事务内，非 FF 需 `+`/`--force`，任一 worktree checkout 的本地目标分支拒绝写入；prune 按映射后的 tracking destination 判断存活，完整 fetch 会删除默认 source 已不再映射的 stale remote HEAD；`FETCH_HEAD` 记录全部选中 source（含 up-to-date），普通 fetch 不碰 `ORIG_HEAD`。回归：`compat_fetch_remote_refspec`。
 - 历史结论：当前文档应以这些提交之后的代码、测试和兼容矩阵为准；更早的迁移式文档只保留为背景，不再作为事实来源。
+- 2026-12-08 Wave AH（`RBT-01`/`CFP-17`/`GIC-06`）：支持 `fetch --prune-tags` 与通配标签清理、`lazy_fetch_objects` `GIT_TRACE2_PERF` `promisor`/`fetch_count` 及 `LIBRA_TRACE` 并行追踪。
 
 ## 当前状态
 
@@ -467,7 +468,13 @@ See the user-facing `fetch` page for the local-path Git `objectformat=sha256` re
 
 - 2026-11-29（issues/480 HP-06）：匿名路径/`file://`/相对路径 fetch 的 `FETCH_HEAD`-only 行为由同一测试覆盖；匿名 `--json` 的 `remotes[].remote` 为 URL、`name` 省略。pull 的匿名 tracking-ref 谓词仍未完成。
 
-- 2026-11-30（issues/976 I976-01）：`FETCH_HEAD` 可合并候选行（ADR-I976-01/02/03）——`FetchHeadRecord` 新增 `merge_candidate: bool` 并在 `build_fetch_head_records` 依据命令行显式 refspec 赋值（`--all`、配置 refspec 展开与自动跟随 tag 保持 `false`）；`format_fetch_head` 仅按 `record.merge_candidate` 渲染（`true` 输出 `<oid>\t\t<desc>`，`false` 输出 `<oid>\tnot-for-merge\t<desc>`），不再在渲染层从 `result.refspec` 二次推断；原 `format_fetch_head_marks_every_ref_not_for_merge` 改写为 `format_fetch_head_marks_config_refs_not_for_merge` 并补齐 AC1–AC16 单元/集成测试，`pseudo_ref::fetch_head` 保持优先可合并行、无候选时回退首个 advertised head 的双路径。
+- 2026-11-30（issues/976 I976-01）：`FETCH_HEAD` 可合并候选行（ADR-I976-01/02/03）——`FetchHeadRecord` 新增 `merge_candidate: bool` 并在 `build_fetch_head_records` 依据命令行显式 refspec 赋值；`format_fetch_head` 仅按 `record.merge_candidate` 渲染（`true` 输出 `<oid>\t\t<desc>`，`false` 输出 `<oid>\tnot-for-merge\t<desc>`）。
+- 2026-12-05（Wave AA：`CFP-18` #865、`CFP-21` #878、`CFP-22` #879、`CFP-23` #976）：
+  - `CFP-18`（#865）：`run_fetch`（`--all`）与 `execute_safe` 改为在返回首个失败错误前，先为所有成功的远端执行 `write_fetch_head`、释放 pack `.keep` 锁并输出人读/porcelain 报告，补齐 FP-11 AC5–AC8 回归。
+  - `CFP-21`（#878）：在 `dry_run` 与空更新早返回路径均构造 `fetch_head_records`，重写 `render_fetch_output` 统一在 stderr 输出 `From <display-remote>` 与 ` * branch/tag <name> -> FETCH_HEAD` 计划行（`show_fetch_head = write_fetch_head || dry_run`，覆盖 `--dry-run .`、`--dry-run <remote>` 与 `--dry-run --no-write-fetch-head`；非 dry-run `--no-write-fetch-head` 省略写入与计划行），移除旧版 `Already up to date with '...'` 与 `N objects fetched`，无变更配置抓取静默。
+  - `CFP-22`（#879）：`FetchRepositoryResult` 新增结构化 `rejected: Vec<FetchRefRejection>`，SQLite/Redb 更新路径捕获非快进、检出分支与标签冲突拒绝，`format_fetch_porcelain` 在返回错误前于 stdout 输出 `! <old> <new> <local-ref>` 拒绝行。
+  - `CFP-23`（#976）：`TagFetchMode::AutoFollow` 下不再把自动跟随标签传入 `build_fetch_head_records`（仍写入 `refs/tags/*`），并在 `FetchRepositoryResult.display_remote` 保留匿名 CLI 远端拼写（`.`、`../repo2`）供 `format_fetch_head` 使用（覆盖 `TC-1865` / `TC-2025`）。
+- 2026-12-05（Wave AB：`GIC-12` #875）：超过进程重试预算的仓库数据库锁争用返回 `RepositoryBusy { pending_repair_markers }`（点名繁忙数据库与待处理对象索引修复队列，不再误报 `LIBRA_STORAGE_TYPE`）；`fetch` 远端解析直接传播 DB 错误（`LBR-IO-001`）而非吞没为 `no configured remote`；非云命令的后台对象索引修复告警降级为 `tracing::debug!`，`cloud` 命令保持 `LBR-IO-002` fail-closed；全部 5 条原跳过的 `GII-15` 回归落地并通过。
 
 ## Issue #1048 `ext::` 传输拒绝合同（I1048-02）与端到端传输（I1048-04）
 
@@ -480,3 +487,19 @@ ext:: transports pass GIT_NAMESPACE and the working directory to the spawned com
 ext:: runs the command as an argument vector and does not use a shell
 
 `RemoteClient::from_spec_with_remote_and_confirmation` 在 `is_ssh_spec` 之前拦截 `ext::` 并调用 `allow_policy::evaluate_ext_policy`；缺省拒绝返回 `transport 'ext' not allowed`，在 `fetch` 经 `FetchError::InvalidRemoteSpec` 映射为 `LBR-CLI-003` 与退出码 `129`（Git 为 `fatal` / `128`），且不创建任何子进程。策略放行时构造 `SshClient::from_ext_spec(spec)`（I1048-09）：`ext_template::parse_ext_template` 按未转义空格分词并展开 `% `、`%%`、`%s`、`%S`（不支持的 `%G`/`%V` 与非法/截断转义在启动前拒绝），`SshClient::spawn_service` 直接以参数向量直启子进程（不经过 shell，元字符如 `;` 保持字面量），继承当前工作目录与 `GIT_NAMESPACE`，并导出 `GIT_EXT_SERVICE`（`git-upload-pack`/`git-receive-pack`）与 `GIT_EXT_SERVICE_NOPREFIX`（`upload-pack`/`receive-pack`）；子进程非 0 退出映射为退出码 `128`。完整 Libra 服务端 TC-2198 仍依赖 I1048-05、I1048-06 与 I1048-08。
+
+
+## Wave AC（2026-12-06，`CFP-06` / `CFP-08` / `CFP-16`）
+
+- `CFP-06`：支持自定义命名空间 `--prune` 与 `--refmap=""` 显式 `<src>:<dst>`。
+- `CFP-08`（重开并闭环 D20/PD-06）：本地 Libra 远程支持 `--depth` 与 `--unshallow`，计算真实深度边界并维护 `.libra/shallow`。
+- `CFP-16`：空 `remote.<name>.fetch` 仅拉取 `HEAD`（不回退默认分支通配映射）。
+- 2026-12-06（Wave AE `CFP-24` / `#997`、`CFP-25` / `#1000`、`MP2-08` / `#998`）：支持无目标 tag/非分支 refspec DWIM（关闭 `DEFER-I997-01`）、多 refspec 运行时失败原子回滚与 `--dry-run` 校验。
+
+## Wave AG & `R261209-02`（2026-12-08..09，`CFP-01` / `CFP-09` / `CFP-14` / `CFP-19` / `#686`）
+
+- `CFP-01`：`fetch.bundleURI`/`fetch.bundleCreationToken`、protocol v2 `bundle-uri`、`refs/bundles/*` 持久化与 `GIT_TRACE_PACKET`/`GIT_TRACE_PACKFILE`。
+- `CFP-09`：本地与 SSH fetch 消费 `remote.<name>.uploadpack`。
+- `CFP-14`：`apply_alternates_to_negotiation` 真实 alternates 协商。
+- `CFP-19`：任意 `refs/*` 自定义命名空间（`generic_reference`）本地 fetch 广告与 `--prune` 清理（`TC-1382`、`TC-1384`）。
+- `R261209-02`（`#686`）：`lazy_fetch_objects` 按严格级联读取 `promisor.quiet=true|false` 控制懒拉取进度抑制（无效布尔/读失败报错 fail-closed）；`fetch --unshallow --filter=<spec>` 支持浅克隆转部分克隆并写入 promisor / `extensions.partialClone`；`LocalClient::fetch_objects_with_unshallow` 同步校验 `uploadpack.allowfilter` / `uploadpackfilter.*`（含 `tree.maxDepth`）。

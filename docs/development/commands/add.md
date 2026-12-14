@@ -27,7 +27,7 @@
 
 ## 对比 Git 与兼容性
 
-- 兼容级别：`partial`。sparse-checkout flag unsupported
+- 兼容级别：`partial`。`--sparse` 已支持（强制校验 `.libra/info/sparse-checkout` 与 `skip-worktree` 边界，见 Wave AH `CSR2-01` / `#551`）
 
 - 当前矩阵明确仍是部分兼容；未覆盖的 Git surface 必须显式列在“还未实现的功能”。
 
@@ -75,6 +75,7 @@ flowchart TD
 - 2026-09-19（plan-20260918 OI-03）：锁等待退避与只读预检回放（ADR-OI-03）：等待改为 Git 式二次退避（1ms × attempt²，±25% 抖动，单次休眠上限 1 秒），发布方/回放方预算由 2 秒延长到 10 秒（测试构建保持 100ms）；`require_complete=false` 的命令（普通仓库命令）预检回放在 generation 锁忙时静默跳过（不等待、不告警、debug 日志），`require_complete=true`（`cloud sync`、破坏性 `agent clean`）保持阻塞等待并 fail-closed。守卫：`client_storage::tests::{lock_wait_uses_bounded_quadratic_backoff, test_lock_wait_budget_stays_short_in_test_builds, nonblocking_preflight_skips_busy_generation_lock}`；`cli::tests::preflight_replay_skips_busy_generation_lock_without_warning`；集成 `add_test::test_add_waits_for_foreign_generation_lock_holder`（W1：外部持有 5 秒后 add 成功）与 `add_test::test_status_loop_during_batch_add_emits_no_replay_warning`（W4/W5：锁忙期间 status 不等待、无回放告警）。
 - 2026-09-19（plan-20260918 OI-02）：锁持有者元数据与超时诊断（ADR-OI-02）：获取 generation 锁或分片锁成功后写入一行 JSON 元数据 `{pid, purpose, started_at_ms, invocation}`（`purpose` ∈ `marker_publication` / `queued_update` / `replay` / `deletion_fence`；写入失败仅 debug 日志，不影响加锁）；超时后读取（上限 1 KiB）并分类：同进程持有→内部争用缺陷提示（附 issue 链接）、存活的其它进程→报 pid/用途/持有时长并提示等待其结束、元数据缺失/不可读/pid 已死→无法判定；所有文案附「锁文件本身不阻塞、不要删除」说明（D4）。守卫：`client_storage::tests::{lock_timeout_reports_live_foreign_holder, lock_timeout_reports_same_process_holder（在 object_index_repair_lock_wait_is_bounded 内）, lock_timeout_without_metadata_is_undetermined, lock_metadata_write_failure_does_not_fail_acquire, lock_metadata_read_failure_falls_back_to_undetermined}`；集成 `add_test::test_add_lock_timeout_names_foreign_holder`（外部进程持 generation 锁，`add` 超时文案指名 pid+purpose）。
 - 历史结论：当前文档应以这些提交之后的代码、测试和兼容矩阵为准；更早的迁移式文档只保留为背景，不再作为事实来源。
+- 2026-12-08 Wave AH（`CSR2-01` / `#551`）：接入 `.libra/info/sparse-checkout` 规则边界校验（`add`/`--chmod`/`--renormalize` 与 `--sparse`，`t3705#16`）。
 
 ## 当前状态
 
@@ -126,3 +127,6 @@ flowchart TD
 - 2026-11-25（I667-01 / #667）：真实 `--chmod` mutation 候选复用 validation 的 stage-0 skip-worktree 事实——未带 `--sparse` 时从 chmod 候选中排除这些条目，使 sparse 拒绝（rc=1、既有 header/path/two hints）不再先改写索引；`--sparse --chmod` 与 dense chmod 行为不变。回归：`test_add_chmod_sparse_rejection_is_atomic_tc0052`（AC1–AC8）、`test_add_sparse_chmod_opt_out_tc0052`（AC9/AC10）、既有 `test_add_sparse_path_advice_matrix`/`test_add_chmod_sets_and_clears_exec_bit`；TC-0052 复跑仍因现有 sparse 提示文案与上游 Git 文案不同而 FAIL（非本卡范围）。
 
 Operation snapshots treat tracked paths with a symlink leading component as absent instead of following the link; a final symlink is hashed from its target bytes.
+## Wave AF（2026-12-07，`GIC-03` / `#611`）
+
+- 落地 `tiered.rs`/`object.rs` 就地对象哈希、`add` 规则提升与并行批写、`LIBRA_TEST_OBJECT_INDEX_REPLAY_STATS_PATH`（`GII-16` AC3）以及 `benchmark/run.sh` `--object-format` / `add_all` 场景。

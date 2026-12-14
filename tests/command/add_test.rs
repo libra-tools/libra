@@ -55,6 +55,15 @@ pub(super) fn i1062_index_oid(repo: &std::path::Path, path: &str) -> String {
         .to_owned()
 }
 
+fn lfs_object_path_for(repo: &std::path::Path, oid: &str) -> std::path::PathBuf {
+    repo.join(".libra")
+        .join("lfs")
+        .join("objects")
+        .join(&oid[..2])
+        .join(&oid[2..4])
+        .join(oid)
+}
+
 #[test]
 fn i1062_explicit_add_normalizes_without_rewriting_worktree() {
     use git_internal::{hash::HashKind, internal::index::Index, utils::HashAlgorithm};
@@ -132,6 +141,73 @@ fn i1062_explicit_rules_preserve_unset_lfs_and_symlinks() {
         i1062_ok(&repo, &["add", "link.ps1"]);
         let oid = i1062_index_oid(&repo, "link.ps1");
         assert_eq!(i1062_ok(&repo, &["cat-file", "-p", &oid]), b"target\r\n");
+    }
+}
+
+#[test]
+fn add_persists_lfs_payload_for_single_file() {
+    let temp = tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    fs::create_dir(&repo).unwrap();
+    i1062_ok(&repo, &["init"]);
+    fs::write(
+        repo.join(".gitattributes"),
+        "*.prt filter=lfs diff=lfs merge=lfs -text\n",
+    )
+    .unwrap();
+
+    let payload = b"single LFS payload\n".to_vec();
+    let source = repo.join("asset.prt");
+    fs::write(&source, &payload).unwrap();
+    let oid = libra::utils::lfs::calc_lfs_file_hash(&source).expect("hash LFS payload");
+    let object_path = lfs_object_path_for(&repo, &oid);
+
+    i1062_ok(&repo, &["add", "--dry-run", "asset.prt"]);
+    assert!(
+        !object_path.exists(),
+        "dry-run must not persist an LFS object"
+    );
+
+    i1062_ok(&repo, &["add", "asset.prt"]);
+    assert_eq!(
+        fs::read(&object_path).expect("read persisted LFS object"),
+        payload,
+        "add must persist the original LFS payload",
+    );
+    assert_eq!(fs::read(&source).unwrap(), payload);
+}
+
+#[test]
+fn add_batch_persists_all_lfs_payloads_through_staging_fanout() {
+    let temp = tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    fs::create_dir(&repo).unwrap();
+    i1062_ok(&repo, &["init"]);
+    fs::write(
+        repo.join(".libra_attributes"),
+        "*.prt filter=lfs diff=lfs merge=lfs -text\n",
+    )
+    .unwrap();
+
+    let mut expected = Vec::new();
+    // 17 total paths exceed the add batch threshold and exercise the fanout path.
+    for index in 0..16 {
+        let name = format!("part-{index:02}.prt");
+        let payload = format!("batch LFS payload {index}\n").into_bytes();
+        let source = repo.join(&name);
+        fs::write(&source, &payload).unwrap();
+        let oid = libra::utils::lfs::calc_lfs_file_hash(&source).expect("hash LFS payload");
+        expected.push((payload, lfs_object_path_for(&repo, &oid)));
+    }
+
+    i1062_ok(&repo, &["add", "."]);
+
+    for (payload, object_path) in expected {
+        assert_eq!(
+            fs::read(&object_path).expect("read persisted batch LFS object"),
+            payload,
+            "batch add must persist every LFS payload",
+        );
     }
 }
 
@@ -5700,12 +5776,28 @@ fn add_replays_object_index_markers_in_batches() {
     for index in 0..200 {
         std::fs::write(p.join(format!("f{index}.txt")), format!("{index}\n")).unwrap();
     }
-    assert_cli_success(&run_libra_command(&["add", "."], p), "add 200 files");
+    let stats_dir = tempfile::tempdir().unwrap();
+    let stats_path = stats_dir.path().join("stats");
+    let out = run_libra_command_with_env(
+        &["add", "."],
+        p,
+        &[(
+            "LIBRA_TEST_OBJECT_INDEX_REPLAY_STATS_PATH",
+            stats_path.to_str().unwrap(),
+        )],
+    );
+    assert_cli_success(&out, "add 200 files");
     let markers = p.join(".libra/object-index-repair");
     let remaining = std::fs::read_dir(&markers)
         .map(|entries| entries.count())
         .unwrap_or(0);
     assert_eq!(remaining, 0, "batch markers must be replayed");
+    let stats = std::fs::read_to_string(&stats_path)
+        .expect("debug binary should emit object-index replay stats");
+    assert_eq!(
+        stats, "enqueued=0 replay_tx=2",
+        "200 distinct blobs must replay in 2 batches with zero per-object enqueues"
+    );
 }
 
 fn setup_psf_error_repo() -> tempfile::TempDir {
@@ -7153,4 +7245,96 @@ fn cfg32_add_mode() {
         assert_cli_success(&persisted, "check persisted core.fileMode");
         assert_eq!(String::from_utf8_lossy(&persisted.stdout).trim(), "false");
     }
+}
+
+/// CSR2-01 AC4 (#551 / `t3705#16` TC-0034): `libra add`, `add --chmod=+x`, and
+/// `add --renormalize` enforce active `.libra/info/sparse-checkout` rules for
+/// untracked paths outside the sparse definition unless `--sparse` is passed,
+/// and `add --sparse --renormalize` preserves absent `skip-worktree` entries.
+#[test]
+fn csr2_01_t3705_add_sparse_rules_enforcement() {
+    let repo = tempdir().expect("tempdir");
+    let p = repo.path();
+    init_repo_via_cli(p);
+    configure_identity_via_cli(p);
+
+    fs::write(p.join("a"), "in-sparse\n").expect("write a");
+    fs::write(p.join("c"), "tracked-sparse\n").expect("write c");
+    assert_cli_success(&run_libra_command(&["add", "a", "c"], p), "add a c");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "base", "--no-verify"], p),
+        "commit base",
+    );
+
+    // Non-cone sparse checkout including only `a`.
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "core.sparseCheckout", "true"], p),
+        "core.sparseCheckout=true",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "core.sparseCheckoutCone", "false"], p),
+        "core.sparseCheckoutCone=false",
+    );
+    fs::create_dir_all(p.join(".libra/info")).expect("mkdir .libra/info");
+    fs::write(p.join(".libra/info/sparse-checkout"), "a\n").expect("write sparse-checkout");
+    assert_cli_success(
+        &run_libra_command(&["update-index", "--skip-worktree", "c"], p),
+        "mark c skip-worktree",
+    );
+    fs::remove_file(p.join("c")).expect("prune c");
+
+    // Create untracked file `b` outside the sparse definition.
+    fs::write(p.join("b"), "outside\n").expect("write b");
+
+    for argv in [
+        &["add", "b"][..],
+        &["add", "--chmod=+x", "b"][..],
+        &["add", "--renormalize", "c"][..],
+    ] {
+        let out = run_libra_command(argv, p);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "{argv:?} outside sparse definition must exit 1; stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("outside of your sparse-checkout definition")
+                && stderr.contains("--sparse"),
+            "{argv:?} expected sparse diagnostic: {stderr}"
+        );
+        let staged = run_libra_command(&["ls-files", "b"], p);
+        assert!(
+            String::from_utf8_lossy(&staged.stdout).trim().is_empty(),
+            "{argv:?} must not stage b"
+        );
+    }
+
+    // With `--sparse`, staging and `--chmod=+x` both succeed.
+    assert_cli_success(
+        &run_libra_command(&["add", "--sparse", "b"], p),
+        "add --sparse b",
+    );
+    assert_cli_success(
+        &run_libra_command(&["add", "--sparse", "--chmod=+x", "b"], p),
+        "add --sparse --chmod=+x b",
+    );
+    let stage_b = run_libra_command(&["ls-files", "--stage", "b"], p);
+    assert_cli_success(&stage_b, "ls-files --stage b");
+    assert!(
+        String::from_utf8_lossy(&stage_b.stdout).starts_with("100755 "),
+        "expected executable mode for b: {}",
+        String::from_utf8_lossy(&stage_b.stdout)
+    );
+
+    // `add --sparse --renormalize .` must NOT remove absent skip-worktree entry `c`.
+    assert_cli_success(
+        &run_libra_command(&["add", "--sparse", "--renormalize", "."], p),
+        "add --sparse --renormalize .",
+    );
+    assert!(
+        super::skip_worktree_set(p, "c"),
+        "skip-worktree entry c must survive add --sparse --renormalize"
+    );
 }

@@ -100,7 +100,7 @@ libra clone --mirror git@github.com:user/repo.git repo-mirror.git
 
 ### `--filter <spec>` / `--shallow-since <date>` / `--shallow-exclude <rev>`
 
-Git 用于*减少*传输内容的 fetch 整形标志。`--filter=blob:none` 是部分克隆：本地传输（`file://` 或 `--no-local`）只传输提交与 tree，并记录 promisor 配置（`remote.<name>.promisor=true`、`remote.<name>.partialclonefilter=blob:none`、`extensions.partialClone=<name>`，远端名取 `-o` 或 `clone.defaultRemoteName` 的生效值），缺失对象随后按需从该 promisor 远端拉取。`combine:blob:none+tree:1`（等价于 `--filter=tree:1 --filter=blob:none`，两种顺序均可）只传输提交与它们的根 tree，记录为 `remote.<name>.partialclonefilter=combine:blob:none+tree:1`。其余 filter 规格一律 fail-closed 并以 `LBR-UNSUPPORTED-001` 拒绝（`tree:<depth>`、`object:type=<type>`、`blob:limit=<n>`、`sparse:path=<path>`、`combine:...` 以及取值不同的重复 `--filter`）；`--filter=sparse:oid=<rev>:<path>` 从 `<rev>:<path>` 的 blob 读取稀疏规则，保留全部提交与 tree，只保留路径命中规则的 blob，并记录 `remote.<name>.partialclonefilter=sparse:oid=<rev>:<path>`；被过滤掉的 blob 随后按需从 promisor 远端拉取；该按需拉取与普通传输一样输出 `Receiving objects`，并遵循全局 `--progress` 设置（`auto` 只在终端绘制，`text` 始终绘制，`none` 从不绘制）。源未广告 `filter` 能力时回退为完整克隆（不写 promisor 配置）。网络远端的 filter 协商尚未实现。`--shallow-since`/`--shallow-exclude` 按日期或排除 ref 限定浅历史，但 **Libra 的 fetch 只支持用 `--depth` 主动限定浅历史**，因此这两个标志被接受但**忽略并告警**。不带 `--depth` 时会获取源中可用的历史；若源本身已浅，克隆仍为浅克隆并保留源通告的边界。`--shallow-exclude` 可多次给出。
+Git 用于*减少*传输内容的 fetch 整形标志。`--filter=blob:none` 是部分克隆：本地传输（`file://` 或 `--no-local`）只传输提交与 tree，并记录 promisor 配置（`remote.<name>.promisor=true`、`remote.<name>.partialclonefilter=blob:none`、`extensions.partialClone=<name>`，远端名取 `-o` 或 `clone.defaultRemoteName` 的生效值），缺失对象随后按需从该 promisor 远端拉取。`combine:blob:none+tree:1`（等价于 `--filter=tree:1 --filter=blob:none`，两种顺序均可）只传输提交与它们的根 tree，记录为 `remote.<name>.partialclonefilter=combine:blob:none+tree:1`。其余 filter 规格一律 fail-closed 并以 `LBR-UNSUPPORTED-001` 拒绝（`tree:<depth>`、`object:type=<type>`、`blob:limit=<n>`、`sparse:path=<path>`、`combine:...` 以及取值不同的重复 `--filter`）；`--filter=sparse:oid=<rev>:<path>` 从 `<rev>:<path>` 的 blob 读取稀疏规则，保留全部提交与 tree，只保留路径命中规则的 blob，并记录 `remote.<name>.partialclonefilter=sparse:oid=<rev>:<path>`；被过滤掉的 blob 随后按需从 promisor 远端拉取；该按需拉取与普通传输一样输出 `Receiving objects`，并遵循全局 `--progress` 设置（`auto` 只在终端绘制，`text` 始终绘制，`none` 从不绘制）。源未广告 `filter` 能力时回退为完整克隆（不写 promisor 配置）。在 `libra upload-pack` 服务端及经 `LocalClient` 的本地克隆/拉取路径上，若源仓库配置了 `uploadpack.allowfilter`、`uploadpackfilter.allow`、`uploadpackfilter.<type>.allow` 或 `uploadpackfilter.tree.maxDepth`，会严格校验过滤策略并拒绝被禁用或超深的请求（仅在完全未配置策略键时对直接本地克隆保持兼容放行）；按需 promisor 懒拉取会读取严格级联 `promisor.quiet=true|false` 配置（`R261209-02`）。`--shallow-since`/`--shallow-exclude` 按日期或排除 ref 限定浅历史，但 **Libra 的 fetch 只支持用 `--depth` 主动限定浅历史**，因此这两个标志被接受但**忽略并告警**。不带 `--depth` 时会获取源中可用的历史；若源本身已浅，克隆仍为浅克隆并保留源通告的边界。`--shallow-exclude` 可多次给出。
 
 ```bash
 libra clone --filter blob:none git@github.com:user/repo.git
@@ -109,7 +109,7 @@ libra clone --shallow-since "2 weeks ago" git@github.com:user/repo.git
 
 ### `--sparse`
 
-克隆过程中初始化 cone 模式的稀疏检出：只物化顶层文件（索引在任何写入之前就收窄，因此 `--filter=blob:none` 克隆只取回这些 blob），更深的路径保留在索引中并置上 skip-worktree 位（`libra ls-files -t` 显示为 `S`）。克隆会记录 `core.sparseCheckout=true` 与 `core.sparseCheckoutCone=true`；cone 规则文件与规则管理尚未实现，且在此类仓库中检出类命令（`checkout`、`switch`、`reset`、`restore`、`merge`、`pull`、`rebase`、`cherry-pick`、`stash`）以 `LBR-UNSUPPORTED-001` fail-closed；例外是目录重命名形状的 `merge`（我方整目录移动、他方仅新增文件），它会应用重命名并以**一次** promisor 批量拉取所需对象。
+克隆过程中初始化 cone 模式的稀疏检出：只物化顶层文件（索引在任何写入之前就收窄，因此 `--filter=blob:none` 克隆只取回这些 blob），更深的路径保留在索引中并置上 skip-worktree 位（`libra ls-files -t` 显示为 `S`）。克隆会写入 `.libra/info/sparse-checkout` 并记录 `core.sparseCheckout=true` 与 `core.sparseCheckoutCone=true`。自 Wave AH（`CSR2-01` / `CFP-17`）起，可通过 [`libra sparse-checkout`](sparse-checkout.md) 管理规则，且 `checkout`、`switch`、`reset`、`restore` 与广义部分克隆 `merge`（支持修改与多目录重命名 `t6421#2/#3` 及 `GIT_TRACE2_PERF` `promisor`/`fetch_count` 遥测）均遵循稀疏规则。
 
 ```bash
 libra clone --sparse --filter=blob:none git@github.com:user/repo.git
@@ -177,12 +177,13 @@ libra clone --reject-shallow git@github.com:user/repo.git
 
 ### `--reference <repo>` / `--reference-if-able <repo>` / `--shared`（`-s`） / `--no-shared` / `--dissociate`
 
-Git 的对象共享标志用于设置 `objects/info/alternates`，让克隆从另一个本地对象库借用对象。Libra v1 会拷贝本次获取的所有对象，但也能为**本地 Libra 源**注册受保护的对象 alternate：
+Git 的对象共享标志用于设置 `objects/info/alternates`，让克隆从其他本地对象库借用或共享对象：
 
-- `--shared`（`-s`）会将本地 Libra 源注册为 alternate，用于借用读取，并保护源对象不被 GC、驱逐或擦除。注册失败只告警，不使克隆失败；v1 已拷贝所有获取的对象，因此注册本身不节省磁盘空间。对本地 Git 或网络源显式使用 `--shared` 不生效并告警。`clone.shared=true` 可在源符合条件时默认启用。
-- `--no-shared` 覆盖 `--shared` 或配置默认值，禁止注册 alternate。`--dissociate` 也禁止注册；v1 没有需要再复制回来的借用克隆对象。
-- `--reference <repo>` 仍是 no-op 并告警：此标志尚无 fetch 侧 alternate 协商。可多次给出。
-- `--reference-if-able <repo>` 被静默忽略——这与 Git 一致：Git 对无法使用的引用静默丢弃（此处没有可用引用）。可多次给出。
+- `--reference <repo>`（可重复、自动去重，支持解析裸仓/非裸仓/`gitdir:` 指针仓）会将引用对象库写入 `objects/info/alternates`（即使同时指定 `--no-local` 也照常借用），并在 fetch 阶段经 `apply_alternates_to_negotiation` 协商已有对象以减少重复传输；缺失或无效的引用路径会 fail-closed 报错。
+- `--reference-if-able <repo>`（可重复）在引用仓库可用时行为与 `--reference` 一致，缺失或不可用时静默跳过（递归克隆子模块时亦用于查找对应子模块引用）。
+- `--shared`（`-s`）会将本地 Libra 源注册为受保护 alternate，用于借用读取并保护源对象不被 GC、驱逐或擦除（与 `--reference` 组合时自动去重）；对本地 Git 或网络源显式使用时告警。`clone.shared=true` 可在源符合条件时默认启用。
+- `--no-shared` 覆盖 `--shared` 或配置默认值。
+- `--dissociate` 保持克隆完全自包含且不保留 `objects/info/alternates`：复制所需对象而不借用 `--reference`、`--shared` 或本地源继承的 alternate。
 
 不带 `--depth` 时，克隆获取源中可用的历史；已浅源仍保留其浅边界。
 
@@ -376,9 +377,9 @@ warning: You appear to have cloned an empty repository.
 
 ## 设计动机
 
-### 没有 `--recurse-submodules`
+### `--recurse-submodules` 递归子模块支持
 
-Git 的 submodule 系统（`--recurse-submodules`）经常给开发者带来摩擦：submodule 需要独立的 fetch/checkout 循环，会创建嵌套 `.git` 目录，并破坏许多假定单一工作树的工具。Libra 不实现 submodule。对于 monorepo 工作流，所有代码都位于单个仓库中。对于多仓库组合，Libra 鼓励使用显式依赖管理（包管理器、vendoring），而不是把仓库嵌进仓库。这让 clone 操作保持简单且可预测。
+Libra 早期曾延后子模块（历史条目 D1/D4）；自 Wave AF（`GAW-04`）与 Wave AG（`CFP-01`）起已联动 [`libra submodule`](./submodule.md) 实现递归子模块克隆（`--recurse-submodules[=<pathspec>]`、`--recursive`、末次生效的 `--no-recurse-submodules`、`--shallow-submodules`、`--remote-submodules`、`--[no-]also-filter-submodules`、`clone.filterSubmodules`、`--reference-if-able` 子模块借用查找与 `-j`/`--jobs`）。详见 [`docs/development/commands/_compatibility.md`](../../development/commands/_compatibility.md) 条目 **D1** 与 **D4**。
 
 ### 克隆期间引导 vault
 
@@ -392,13 +393,9 @@ Libra 使用 `.libraignore` 作为忽略策略。非裸克隆期间，每个检�
 
 浅克隆对于 CI/CD 流水线和不需要完整历史的大型 monorepo 很重要。Libra 对能协商 shallow boundary 的 Git 远程支持 `--depth N`：历史会截断到指定提交数。depth 值在解析时校验（必须是正整数），并传递到 fetch 协议层。本地 Libra 源维持 fail-closed 返回 `LBR-REPO-002`（已决终态，见开发兼容登记 D20）。对于 `--shallow-since`/`--shallow-exclude`（以及 partial-clone 的 `--filter`）：Libra 的 fetch 只支持用 `--depth` 主动限定浅历史、无 partial-clone/promisor 支持，故这些 flag 按 no-op 接受——忽略并告警；**不应用该优化**。不带 `--depth` 时会获取源中可用的历史，但已有浅源的通告边界仍会保留。每个给出的 flag 追加一条 warning（与 Git 在服务器不支持 `--filter` 时告警回退到未过滤克隆一致）。
 
-### `--sparse` 被有意不支持
+### `--sparse` 标志
 
-稀疏检出（`git clone --sparse`、`git sparse-checkout`）被有意不实现。Sparse cone/skip-worktree 依赖 Git 管理的工作树配置，而 Libra 已将 config / HEAD / refs 迁移到 SQLite。桥接并非零成本；基于审计的决策是推迟 `--sparse`，直到出现无法通过分层云存储满足的具体 monorepo 子树检出需求。重启条件见 [`docs/development/commands/_compatibility.md`](../../development/commands/_compatibility.md) 条目 **D10**。
-
-### `--recurse-submodules` 被有意不支持
-
-按照更广泛的产品边界（没有 submodule 子命令表面），`--recurse-submodules[=<pathspec>]` 及其别名 `--recursive[=<pathspec>]` 会在发现远端与创建目标目录前被显式拒绝（`LBR-UNSUPPORTED-001`，退出 `128`），提示 Libra 不实现 submodule。`--no-recurse-submodules` 与 `--no-recursive` 作为 Git 默认值被接受（正反向选项同时出现时以最后出现者生效）。重启条件见 [`docs/development/commands/_compatibility.md`](../../development/commands/_compatibility.md) 条目 **D1**（submodule）和 **D4**（clone --recurse-submodules）。
+自 Wave AH（`CSR2-01` / `CFP-17`）起，稀疏检出（`libra clone --sparse` 与顶层 [`libra sparse-checkout`](sparse-checkout.md)）已正式重开并交付，支持 cone/non-cone `.libra/info/sparse-checkout` 规则、SQLite/Redb 双后端配置持久化以及跨命令 `skip-worktree` 语义（详见 [`docs/development/commands/_compatibility.md`](../../development/commands/_compatibility.md) 条目 **D10**）。
 
 ### `--single-branch` 标志
 
@@ -417,20 +414,20 @@ Libra 使用 `.libraignore` 作为忽略策略。非裸克隆期间，每个检�
 | 浅克隆（depth） | `--depth <n>` | N/A | Git 远程支持；本地 Libra 源 fail-closed (`LBR-REPO-002`) |
 | 按日期浅克隆 | `--shallow-since=<date>` | N/A | Git 远程按 no-op 接受（忽略+告警；仅 `--depth` 可新增深度限制；保留源浅边界） |
 | 排除浅边界 | `--shallow-exclude=<rev>` | N/A | Git 远程按 no-op 接受（忽略+告警；仅 `--depth` 可新增深度限制；保留源浅边界） |
-| 镜像克隆 | `--mirror` | N/A | `--mirror`（隐含 `--bare`；原样映射全部 `refs/*`，无 tracking ref，设 `remote.<name>.mirror` 与 `+refs/*:refs/*`） |
-| 引用仓库 | `--reference <repo>` / `--reference-if-able <repo>` | N/A | 接受式 no-op（无 fetch 侧 alternate 协商）；`--reference` 告警，`--reference-if-able` 静默 |
-| 共享对象库 | `--shared` / `-s` | N/A | 本地 Libra 源可注册受保护 alternate；v1 仍拷贝对象；其它源显式使用时告警 |
-| 从引用仓库脱离 | `--dissociate` | N/A | 禁止注册共享 alternate；获取的对象已拷贝 |
-| 禁用硬链接 | `--no-hardlinks` | N/A | N/A |
-| 递归 submodule | `--recurse-submodules` | N/A | 显式拒绝（`LBR-UNSUPPORTED-001`，退出 128）；`--no-recurse-submodules` / `--no-recursive` 按默认接受 |
+| 镜像克隆 | `--mirror` | N/A | `--mirror`（隐含 `--bare`；无 tracking ref；普通远端设 `remote.<name>.mirror=true` 与 `+refs/*:refs/*`，Mega2 代码视图远端设 `+refs/heads/*:refs/heads/*` 并排除 `refs/libra/traces`） |
+| 引用仓库 | `--reference <repo>` / `--reference-if-able <repo>` | N/A | 注册去重后的裸仓/非裸仓/gitfile alternate（`--no-local` 下亦生效）并参与 fetch 协商；`--reference-if-able` 静默跳过不可用引用 |
+| 共享对象库 | `--shared` / `-s` | N/A | 本地 Libra 源注册受保护 alternate（与 `--reference` 去重）；其它源显式使用时告警 |
+| 从引用仓库脱离 | `--dissociate` | N/A | 保持克隆自包含且不保留 `objects/info/alternates`，复制对象而不借用 |
+| 禁用硬链接 | `--no-hardlinks` | N/A | 强制复制本地对象而非硬链接 |
+| 递归 submodule | `--recurse-submodules` | N/A | 已支持（`--recurse-submodules[=<pathspec>]`、`--recursive`、`--no-recurse-submodules`、`--shallow-submodules`、`--remote-submodules`、`--[no-]also-filter-submodules`、`-j`） |
 | 浅 submodule | `--shallow-submodules` | N/A | N/A |
 | 独立 git dir | `--separate-git-dir=<dir>` | N/A | N/A（已移除） |
 | 模板目录 | `--template=<dir>` | N/A | N/A（由 init 内部处理） |
 | Quiet 模式 | `-q` / `--quiet` | `--quiet` | `--quiet`（全局标志） |
 | Verbose / 进度 | `--progress` / `--verbose` | N/A | `--progress` 是 clone 的布尔开关；裸 `--progress` 在重定向 stderr 时输出完成行；`--progress=<mode>` 选择显式全局模式；`--verbose` N/A |
 | 不检出 | `-n` / `--no-checkout` | N/A | `--no-checkout` |
-| 稀疏检出 | `--sparse` | N/A | N/A |
-| Filter（部分克隆） | `--filter=<spec>` | `blob:none` 本地传输生效（只传提交/tree + promisor 配置 + 按需拉取）；`sparse:oid=` 仅校验；其余 `LBR-UNSUPPORTED-001` | 网络远端 filter 协商未实现；`--depth` 仍可叠加 |
+| 稀疏检出 | `--sparse` | N/A | `--sparse`（cone 模式 `.libra/info/sparse-checkout` 与 `skip-worktree`） |
+| Filter（部分克隆） | `--filter=<spec>` | N/A | 支持本地与网络 filter 协商；当源仓库配置 `uploadpack.allowfilter` / `uploadpackfilter.*` 时本地克隆强制校验策略（`R261209-02`）；`--depth` 仍可叠加 |
 | Bundle URI | `--bundle-uri=<uri>` | N/A | `--bundle-uri=<uri>`（本地路径 / `file://`，单个 bundle 或 bundle list） / `--no-bundle-uri` |
 | Vault 签名引导 | N/A | N/A | 始终启用（匹配 init） |
 | SSH key 检测 | N/A | N/A | 自动检测 + 提示 |
@@ -447,7 +444,6 @@ HTTP(S) 发现发生在目标仓库创建之前。当前目录不属于 Libra �
 |------|--------|------|------|
 | 无法推断目标路径 | `LBR-CLI-002` | 129 | "please specify the destination path explicitly" |
 | `--bundle-uri` 与 `--depth` / `--shallow-since` / `--shallow-exclude` 同用 | `LBR-CLI-002` | 129（Git 退出 128） | 无（`fatal: options '--bundle-uri' and '--depth/--shallow-since/--shallow-exclude' cannot be used together`） |
-| 指定 `--recurse-submodules` / `--recursive` | `LBR-UNSUPPORTED-001` | 128 | "submodules are an intentional product boundary (see docs/development/commands/_compatibility.md D1 and D4); clone without --recurse-submodules" |
 | 克隆初始化阶段遇到损坏的远端 HEAD | `LBR-REPO-002` | 128 | "run 'libra remote set-head <remote> --auto' or verify the local repository state"（fail-closed，不写入 HEAD、分支或 reflog，不输出数据库私有路径或行内容） |
 | 目标已存在且非空 | `LBR-CLI-003` | 129 | "choose a different path or empty the directory first" |
 | 目标已包含仓库 | `LBR-REPO-003` | 128 | "the destination already contains a libra repository" |
@@ -505,8 +501,8 @@ Init 错误会通过 `InitError -> CliError` 透明转发。
 
 ## 兼容性说明
 
-- 不支持 `--recurse-submodules`；Libra 不实现 submodule
-- `--reference`/`--reference-if-able` 仍为 no-op；`--shared` 可为本地 Libra 源注册受保护 alternate，`--no-shared`/`--dissociate` 禁止注册。v1 仍拷贝本次获取的所有对象。
+- `--recurse-submodules[=<pathspec>]` / `--recursive`（含 `--shallow-submodules`、`--remote-submodules`、`--[no-]also-filter-submodules`、`-j`）现已联动 [`libra submodule`](./submodule.md) 支持递归子模块克隆
+- `--reference` / `--reference-if-able` 会注册去重后的对象 alternate（支持裸仓/非裸仓/gitfile 与 `--no-local`）并参与 fetch 协商；`--shared` 为本地 Libra 源注册受保护 alternate；`--no-shared` / `--dissociate` 保持克隆自包含且不保留 `objects/info/alternates`
 - Clone 始终引导 vault 密钥但默认不开启自动提交签名（`vault.signing` 保持未设置）；如需启用自动签名，可在克隆后配置 `commit.gpgSign=true` 或 `vault.signing=true`
 - `--depth` 值必须是正整数；0 或负数会在解析时被拒绝
 - `--no-checkout` 会设置 objects/refs/HEAD 但跳过工作区检出；若想完全不要工作树（无 `.libra` 工作区布局），改用 `--bare`
@@ -675,3 +671,33 @@ HTTP(S) 广告声明仓库为空后，仍会校验剩余的全部 pkt-line 帧�
 原因固定且不回显远端字节，不再误报为空仓库成功。重试前请核对远端 Git 服务或代理
 响应。合法空仓库、支持的 SHA-1/SHA-256 广告、既有命令 hint 和结构化错误字段保持
 原有行为。
+
+
+## Wave AC 补充说明（`CFP-08`、`CFP-12`、`CFP-15`、`CFP-16`）
+
+- **本地 Libra 浅克隆与 `--revision`（`CFP-08`，关闭 `DEFER-CL-06`）**：本地 Libra 源现支持 `--depth`、`--unshallow` 与 `--revision <rev>`（含完整 OID `--revision`），正确持久化 `.libra/shallow` 边界，并在修订缺失时输出 `fatal: remote revision '<rev>' not found`。
+- **`--single-branch [--branch] --mirror`（`CFP-12`）**：`--single-branch` 与 `--mirror`（无论是否搭配 `-b`/`--branch`）组合时仅镜像所选分支引用。
+- **`clone -c remote.<name>.fetch=<refspec>`（`CFP-15`）**：通过 `-c` 传入的 `remote.<name>.fetch` 会在首次克隆拉取中生效并持久化到目标仓库配置。
+- **分离 HEAD `--single-branch` 与空 `remote.<name>.fetch`（`CFP-16`）**：对分离 HEAD 源执行 `--single-branch` 克隆不再合成 `_detached/*` 引用；当 `remote.<name>.fetch` 为空时仅拉取 `HEAD`。
+## Wave AE 补充说明（`CFP-10`、`CFP-11`）
+
+- 支持通用重复 `--filter` 组合（`--filter=combine:...`）、输出 Git 兼容的 `GIT_TRACE` `pack-objects --filter=combine` 跟踪行，并接入网络传输的 `--filter` 协商（`CFP-10`）。
+- 对齐 `sparse:oid=` 错误文案（如 `'main:no-such-name'`），并在 Git、Libra 与网络远端统一校验稀疏过滤器（`CFP-11`）。
+## Wave AF 补充说明（`GIC-13`、`CFP-07`、`CFP-13`、`GAW-04`）
+
+- **`--template=<dir>`（`GIC-13` / `#942`）**：将模板目录透传至目标仓库初始化（`TC-3565`）。
+- **指针布局与 `--reference`（`CFP-07` / `#740`）**：移除 `pointer_layout_permits` 后，`clone --separate-git-dir` 仓库支持全部读写命令并持久化 `core.worktree`；`--reference` 与 `LocalClient::from_path` 支持 `gitdir:` 指针解析。
+- **`--ref-storage-format`（`CFP-13` / `#750`）**：支持 `files`/`reftable`/`sqlite`/`redb`，为 `files`/`reftable` 持久化 `extensions.refstorage` 与 `core.repositoryformatversion=1`。
+- **递归子模块克隆（`GAW-04` / `#552`）**：已落地 `--recurse-submodules[=<pathspec>]`/`--recursive`、`--shallow-submodules`/`--no-shallow-submodules`、`--remote-submodules`、`--also-filter-submodules`/`--no-also-filter-submodules` 与 `-j`/`--jobs <N>`，联动 [`libra submodule`](./submodule.md)。
+
+## Wave AG 补充说明（`CFP-01`、`CFP-09`、`CFP-14`）
+
+- **完整 `bundle-uri` 与线协议追踪（`CFP-01` / `#530`）**：跨 SQLite/Redb 持久化 `refs/bundles/*`，写入并消费 `fetch.bundleURI`/`fetch.bundleCreationToken`，支持有界流式 HTTP/HTTPS bundle URI、嵌套列表、SSRF 防护、protocol v2 服务端 `bundle-uri`（`transfer.bundleURI=true`）、thin/增量 bundle 及 `GIT_TRACE_PACKET`/`GIT_TRACE_PACKFILE`。
+- **裸克隆分支映射与子模块过滤透传（`CFP-01` / `#530`）**：`clone --bare` 直接将远端 `refs/heads/*` 映射至本地 `refs/heads/*` 而不再生成 `refs/remotes/origin/*`（`DEFER-CLN-08`）；子模块克隆遵循 `--[no-]also-filter-submodules`、`clone.filterSubmodules` 与 `--reference-if-able` 子模块借用查找。
+- **自定义 upload-pack（`CFP-09` / `#744`）**：本地与 SSH 传输均支持 `-u`/`--upload-pack <cmd>`，并持久化 `remote.<name>.uploadpack` 供后续 `fetch` 消费。
+- **真实 `--reference` alternates 协商（`CFP-14` / `#751`）**：支持 `--reference`/`--reference-if-able` 与 `--no-local`、bare/non-bare、可重复去重（含 `-s`）、gitfile 指针解析、真实 fetch alternate 协商与 `--local --dissociate`。
+
+## Wave AH 与 `R261209-02` 补充说明（`CSR2-01`、`CFP-17`、`#686`）
+
+- **完整稀疏检出与部分克隆联动（`#551`、`#756`）**：`clone --sparse` 写出 `.libra/info/sparse-checkout`，与顶层 [`libra sparse-checkout`](sparse-checkout.md)、稀疏 `checkout`/`switch`/`reset`/`restore`、广义稀疏部分克隆 `merge`（`t6421#2/#3`）及 `lazy_fetch_objects` 中的 `GIT_TRACE2_PERF` `promisor`/`fetch_count` 计数完整互通。
+- **服务端/本地 `uploadpackfilter.*` 策略与 `promisor.quiet`（`R261209-02` / `#686`）**：通过 `LocalClient` 进行的本地 `clone`/`fetch` 会读取源仓库的 `uploadpack.allowfilter`、`uploadpackfilter.allow`、`uploadpackfilter.<type>.allow`（覆盖 `blob:none`、`blob:limit`、`tree`、`object:type`、`sparse:oid`、`combine`）与 `uploadpackfilter.tree.maxDepth` 策略并严格拒绝被禁用或超深的过滤请求（仅在完全未配置策略键时保持兼容放行）；promisor 懒拉取过程读取严格级联 `promisor.quiet=true|false`（兼容 `-c promisor.quiet=...`）以控制是否抑制 `Receiving objects` 进度。

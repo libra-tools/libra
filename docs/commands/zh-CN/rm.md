@@ -42,7 +42,7 @@ intent-to-add 条目（`libra add -N`）只是占位，不是已暂存内容：�
 | Ignore unmatch | | `--ignore-unmatch` | 即使没有 pathspec 匹配任何文件，也以零状态退出。 |
 | Pathspec from file | | `--pathspec-from-file <FILE>` | 从文件读取共享匹配器 pathspec，每行一个。 |
 | NUL separator | | `--pathspec-file-nul` | Pathspec 文件条目使用 NUL 字节而不是换行分隔。 |
-| Sparse | | `--sparse` | 为 Git 兼容按 no-op 接受。Git 用它允许移除 sparse-checkout cone 之外的索引条目；Libra 没有 sparse-checkout 状态，故不改变任何行为。 |
+| Sparse | | `--sparse` | 允许移除位于活跃 `.libra/info/sparse-checkout` cone 之外的 `skip-worktree` 条目；未传 `--sparse` 时按 Git 语义拒绝越界移除（`CSR2-01` / `t3602`）。 |
 
 ### 选项细节
 
@@ -76,7 +76,7 @@ rm 'tests/old_test.rs'
 
 **`--pathspec-from-file`**
 
-从文件而不是命令行参数读取共享匹配器 pathspec。与 `--pathspec-file-nul` 结合时，支持包含换行或其他特殊字符的文件名：
+从文件（或 `-` 表示标准输入）而不是命令行参数读取共享匹配器 pathspec。文件与标准输入均限制上限为 16 MiB（`16777216` 字节），超过上限会在读取或修改索引及工作树之前以 `LBR-IO-001`（退出码 `128`）fail-closed 报错。按行读取时会解码 Git C 引号转义（`"..."`）；配合 `--pathspec-file-nul` 时按原始 NUL 字节分隔，安全处理包含换行或其他特殊字符的文件名。将 `--pathspec-from-file` 与位置 pathspec 同时传入会以退出码 `128`（`LBR-CLI-002`）输出 `'--pathspec-from-file' and pathspec arguments cannot be used together`；未配合 `--pathspec-from-file` 传入 `--pathspec-file-nul` 会以退出码 `128`（`LBR-CLI-002`）输出 `the option '--pathspec-file-nul' requires '--pathspec-from-file'`；空文件或空标准输入会在零写入下拒绝：
 
 ```bash
 $ libra rm --pathspec-from-file files-to-remove.txt
@@ -184,7 +184,7 @@ rm 'old_module/bar.rs'
 | Ignore unmatch | `--ignore-unmatch` | `--ignore-unmatch` | 不可用 |
 | 从文件读取 pathspec | `--pathspec-from-file` | `--pathspec-from-file` | 不可用 |
 | NUL 分隔符 | `--pathspec-file-nul` | `--pathspec-file-nul` | 不可用 |
-| Sparse | `--sparse`（按 no-op 接受） | `--sparse` | 不可用 |
+| Sparse | `--sparse`（强制校验稀疏规则） | `--sparse` | 不可用 |
 | Quiet | 全局 `--quiet` | `-q` / `--quiet` | 不可用 |
 | 别名 | `rm`, `remove`, `delete` | 仅 `rm` | `file untrack` |
 
@@ -211,3 +211,10 @@ rm reads pathspecs from stdin and validates source flags.
 rm -n uses the short flag and exits via SIGPIPE on a closed pipe.
 
 `libra rm <path>` 会移除未合并路径的全部索引阶段（含仅 stage 1 的源路径），即使工作树文件已修改也会删除；文件本就不存在时同样成功。
+## Wave AE 补充说明（`DFP-20`）
+
+- `libra rm -f` 在已跟踪文件被工作树目录替换时仍可干净从索引中移除该条目（`t4013#216`）。
+
+## Wave AH 补充说明（`CSR2-01`）
+
+- **真实稀疏检出强制校验（`#551`）**：将 `--sparse` 从 no-op 升级为完整 Git 语义——默认拒绝移除 cone 外 `skip-worktree` 条目，传入 `--sparse` 时允许移除（`t3602` / `TC-2671..TC-2674`）。

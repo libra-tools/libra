@@ -407,7 +407,8 @@ fn base_libra_command(args: &[&str], cwd: &Path) -> LimitedCommand {
         .env("LIBRA_CONFIG_SYSTEM_DB", &system_db)
         .env("LANG", "C")
         .env("LC_ALL", "C")
-        .env(LIBRA_TEST_ENV, "1");
+        .env(LIBRA_TEST_ENV, "1")
+        .env(libra::command::commit::LIBRA_NO_AUTO_MAINTENANCE_ENV, "1");
     if let Some(llvm_profile_file) = llvm_profile_file {
         // Preserve the llvm-cov profile target for child CLI processes so they
         // do not fall back to writing `default.profraw` inside the temp repo.
@@ -1078,6 +1079,7 @@ mod change_revision_provenance_test;
 mod check_attr_test;
 mod check_ignore_test;
 mod check_mailmap_test;
+mod checkout_index_test;
 mod checkout_test;
 mod cherry_pick_test;
 mod clean_test;
@@ -1088,6 +1090,7 @@ mod cloud_test;
 mod commit_autosquash_test;
 mod commit_editor_test;
 mod commit_error_test;
+mod commit_graph_test;
 mod commit_json_test;
 mod commit_test;
 mod commit_tree_test;
@@ -1099,6 +1102,7 @@ mod deps_test;
 mod deps_travel_test;
 mod describe_long_test;
 mod describe_test;
+mod diff_pairs_test;
 mod diff_plumbing_test;
 mod diff_rename_limit_test;
 mod diff_test;
@@ -1158,19 +1162,26 @@ mod memory_test;
 mod merge_base_test;
 mod merge_file_test;
 mod merge_test;
+mod merge_tree_test;
 mod mergetool_test;
 mod metadata_test;
+mod midx_layout_tc_test;
+mod mktag_test;
+mod mktree_test;
 mod mv_test;
+mod name_rev_test;
 mod notes_test;
 mod op_test;
 mod open_test;
 mod output_flags_test;
+mod pack_refs_test;
 mod plumbing_exit_contract_test;
 mod pull_json_test;
 mod pull_test;
 mod push_error_test;
 mod push_json_test;
 mod push_test;
+mod range_diff_test;
 mod read_tree_test;
 // Its editor fixtures are POSIX shell scripts with Unix executable modes.
 #[cfg(unix)]
@@ -1196,12 +1207,14 @@ mod service_test;
 mod shallow_walk_test;
 mod shared_repo_test;
 mod shortlog_test;
+mod show_branch_test;
 mod show_ref_abbrev_test;
 mod show_ref_alias_test;
 mod show_ref_deref_pattern_test;
 mod show_ref_exclude_existing_test;
 mod show_ref_test;
 mod show_test;
+mod sparse_checkout_test;
 mod sparse_view_test;
 mod stash_test;
 mod status_error_test;
@@ -1209,6 +1222,7 @@ mod status_json_test;
 mod status_test;
 #[path = "status_wave0_test.rs"]
 mod status_wave0;
+mod submodule_test;
 mod switch_error_test;
 mod switch_json_test;
 mod switch_test;
@@ -1222,6 +1236,7 @@ mod update_ref_test;
 mod upgrade_cmd_test;
 mod upload_pack_test;
 mod var_test;
+mod verify_commit_test;
 mod verify_pack_stat_test;
 mod verify_pack_test;
 mod worktree_doctor_test;

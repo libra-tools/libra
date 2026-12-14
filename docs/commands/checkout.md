@@ -6,12 +6,12 @@ Compatible with `git checkout` for common branch operations and explicit path re
 ## Synopsis
 
 ```
-libra checkout [<branch>]
+libra checkout [-f | --force | -m | --merge] [<branch>]
 libra checkout -
 libra checkout -b <name> [--track[=direct|inherit] | --no-track] [<start-point>]
 libra checkout -B <name> [--track[=direct|inherit] | --no-track] [<start-point>]
 libra checkout --track <remote>/<branch>
-libra checkout --orphan <name>
+libra checkout --orphan <new-branch> [<start-point>]
 libra checkout [<tree-ish>] [--] <pathspec>...
 libra checkout [<tree-ish>] --pathspec-from-file=<file> [--pathspec-file-nul]
 libra checkout (--ours | -2 | --theirs | -3) [--no-overlay] [--] <pathspec>...
@@ -24,13 +24,15 @@ Branch checkout uses explicit `text`/`eol` clean comparison for its clean-worktr
 
 `libra checkout` is a Git-compatibility surface that delegates to `switch` and `restore` internally. It supports the most common `git checkout` patterns: showing the current branch, switching to an existing branch, returning to the previous checkout target with `-`, creating a new branch with `-b` from HEAD or an explicit start-point, force-creating or resetting a branch with `-B` from HEAD or an explicit start-point, creating an unborn orphan branch with `--orphan`, checking out a commit to enter detached HEAD, auto-tracking remote branches, and restoring paths when an explicit `--` separator is present.
 
-For local-branch or detached checkout, including explicit branch creation/reset (`-b` / `-B`), Libra does not manage submodule contents. If the target would remove or replace a tracked gitlink (mode `160000`) whose directory is nonempty, it refuses with `LBR-CONFLICT-002` before changing HEAD, branch refs, reflogs, the index, or the working tree. This check cannot be bypassed with `--force`. Move the nested files safely aside before retrying. An empty Libra-owned directory placeholder can be removed successfully. This is Libra's protection boundary; Git's default checkout can instead leave a nonempty submodule directory in place. Remote auto-tracking is a separate composite operation: its subsequent `pull` has its own failure behavior and is not covered by this preflight guarantee.
+For local-branch or detached checkout, including explicit branch creation/reset (`-b` / `-B`), Libra does not manage submodule contents. If the target would remove or replace a tracked gitlink (mode `160000`) whose directory is nonempty, it refuses with `LBR-CONFLICT-002` before changing HEAD, branch refs, reflogs, the index, or the working tree. This check cannot be bypassed with `--force`. Move the nested files safely aside before retrying. An empty Libra-owned directory placeholder can be removed successfully. This is Libra's protection boundary; Git's default checkout can instead leave a nonempty submodule directory in place. For regular tracked directories (for example `destdir/`), ordinary `checkout` replaces a non-empty tracked directory with a tracked file when every entry inside it is removed by the switch, while refusing with `LBR-CONFLICT-002` if untracked files remain inside `destdir/`; `checkout --force` removes leftover entries inside `destdir/` and replaces it with the target file.
 
 `libra checkout -` shares the worktree-scoped HEAD navigation history used by `switch -`. A branch source follows the current tip of that local branch, while a detached source returns to the full stored commit ID. Repeating the shortcut toggles between targets. Missing, deleted, or corrupt latest navigation targets fail closed without moving HEAD or changing the index/worktree.
 
 This command exists so that developers migrating from Git can use familiar muscle memory. For new workflows, prefer `libra switch` (for branch operations) and `libra restore` (for file operations), which provide richer error messages, structured JSON output, and clearer semantics.
 
-When checking out a branch name that does not exist locally but matches a remote-tracking branch (e.g., `origin/feature`), Libra automatically creates a local tracking branch, sets upstream, and pulls -- going further than Git's auto-track by also synchronizing content immediately.
+When checking out a bare branch name that does not exist locally, Libra performs full-remote DWIM matching across all remotes (matching `switch` and Git): if exactly one remote-tracking branch matches (or `checkout.defaultRemote` selects one), Libra creates the local tracking branch directly from the local remote-tracking ref without running `pull` (`pulled: false` in `--json`). When multiple remotes have a matching tracking branch and `checkout.defaultRemote` does not disambiguate them, `checkout <name>` fails closed with `LBR-CONFLICT-002` (`'<name>' matched multiple (<N>) remote tracking branches`) instead of falling back to pathspec restoration; pass `checkout -- <name>` to restore a file of the same name.
+
+Ordinary `checkout HEAD` is a no-op that preserves local modifications and a regular file replacing a tracked directory while keeping `HEAD` attached to the current branch. Passing `--force` (`-f`) discards local tracked modifications, unlinks blocking regular files or leading directory symbolic links (without modifying the symbolic link target), and never follows a leading symbolic link when deleting paths absent from the target tree.
 
 Path restoration works with **or** without the `--` separator, like Git:
 
@@ -59,15 +61,17 @@ Checking out branches or paths materializes entries with their mode's permission
 
 ## Options
 
-When `core.sparseCheckout=true` this command fails closed with `LBR-UNSUPPORTED-001`: it would materialise the whole working tree instead of the sparse view (sparse cone materialisation is not implemented yet).
+When `core.sparseCheckout=true`, `libra checkout` honors `.libra/info/sparse-checkout` rules (cone and non-cone), preserving `skip-worktree` bits on out-of-cone paths and materializing only in-cone entries (Wave AH `CSR2-01` / `CFP-17`).
 
 | Flag | Long | Value | Description |
 |------|------|-------|-------------|
 | | `<branch>` | positional (optional) | Target branch, or `-` for the previous checkout target. Omit to show current branch. |
-| `-b` | | `<name>` | Create a new branch from `[<start-point>]` or the current HEAD and switch to it |
-| `-B` | | `<name>` | Force-create a branch from `[<start-point>]` or the current HEAD and switch to it; resets an existing branch to that commit. `-B <current-branch>` is accepted like Git: it re-points the branch you are on (at HEAD with no start-point, or at the given start-point) and prints `Switched to a new branch`. |
-| | `[<start-point>]` | positional | Optional commit, tag, or branch used with `-b` / `-B` as the new branch tip |
-| | `--orphan` | `<name>` | Create an unborn orphan branch, preserve the index/worktree, and switch HEAD to it. A separate start-point is not supported. A dirty worktree is carried over untouched (Git never switches the tree for `--orphan`), so no clean-tree check is performed and `-f` is accepted but unneeded. |
+| `-b` | | `<name>` | Create a new branch from `[<start-point>]` or the current HEAD and switch to it. On an unborn orphan branch (no commits yet) with no `<start-point>`, re-points unborn `HEAD` to `<name>` while preserving the index and worktree and leaving no ref for the prior unborn branch. |
+| `-B` | | `<name>` | Force-create a branch from `[<start-point>]` or the current HEAD and switch to it; resets an existing branch to that commit. Preserves staged or unstaged local changes that safely merge with the target tree, while refusing conflicting edits with `LBR-CONFLICT-002`. `-B <current-branch>` is accepted like Git: it re-points the branch you are on and prints `Switched to a new branch`. |
+| | `[<start-point>]` | positional | Optional commit, tag, or branch used with `-b`, `-B`, or `--orphan` as the starting tree/commit |
+| | `--orphan` | `<new-branch> [<start-point>]` | Create an unborn orphan branch and switch `HEAD` to it so the first commit has no parents. Without `<start-point>`, preserves the current index and worktree untouched. With `<start-point>`, populates the index and worktree from `<start-point>` (unknown revisions fail with `LBR-CLI-003`), refuses overwriting conflicting staged/unstaged/untracked changes with `LBR-CONFLICT-002` naming the path, and rolls back atomically on write failure (`LBR-IO-002`). |
+| `-f` | `--force` | | Proceed even if the index or worktree differs from `HEAD`, discarding local tracked changes, unlinking blocking regular files or leading directory symbolic links (without touching symbolic link targets), replacing non-empty non-submodule directories (such as `destdir/`), and resolving unmerged conflict stages back to stage 0. Never follows a leading symbolic link when removing paths. Mutually exclusive with `-m`/`--merge` (`LBR-CLI-002`). |
+| `-m` | `--merge` | | Perform a three-way merge between the current branch, the working tree/index, and the target branch when switching branches. Clean merges switch and retain the merged result; conflicts switch to the target branch, write conflict markers to the working tree, and record stages 1/2/3 in the index (use `checkout -f <branch>` to reset to stage 0). Rolls back atomically on write failure (`LBR-IO-002`). Mutually exclusive with `-f`/`--force` (`LBR-CLI-002`). |
 | `-d` | `--detach` | | Detach HEAD at the named commit even when it is a branch. With no target, detach at the current HEAD instead of showing the current branch (unborn HEAD is refused: `You are on a branch yet to be born`, `LBR-REPO-003`, exit 128). Mutually exclusive with `-b/-B/--orphan` and `--pathspec-from-file` (`LBR-CLI-002`). Does not print upstream tracking status. |
 | `-t` | `--track` | `[=direct\|inherit]` | Configure upstream tracking when creating or resetting a branch with `-b` / `-B`, or derive and create the local branch from `<remote>/<branch>` when used without `-b` / `-B` (`libra checkout --track origin/main`). Bare `-t` / `--track` is equivalent to `--track=direct` (tracks the start-point directly, using `remote = .` for a local branch). `--track=inherit` copies the upstream configuration of a local start-point branch. Invalid modes fail with `LBR-CLI-002`. When neither `--track` nor `--no-track` is given, `branch.autoSetupMerge` (`true` default, `always`, `inherit`, `false`, `simple`) controls automatic tracking. Overrides `--no-track` (last wins). |
 | | `--no-track` | | Do not configure upstream tracking when creating or resetting a branch, overriding `branch.autoSetupMerge` and any earlier `--track`. |
@@ -85,6 +89,8 @@ When `core.sparseCheckout=true` this command fails closed with `LBR-UNSUPPORTED-
 | | `--no-auto-advance` | | Stay on the current hunk after `y`/`n` in patch mode and enable `>`/`<` file navigation. Overrides `--auto-advance` (last wins). Requires `-p`/`--patch` (`LBR-CLI-002` otherwise). |
 | `-U` | `--unified` | `<n>` | Generate patch-mode hunks with `<n>` lines of context (default 3; supports `-U0`). Requires `-p`/`--patch` (`LBR-CLI-002` otherwise). |
 | | `--inter-hunk-context` | `<n>` | Show context between patch-mode hunks up to `<n>` unchanged lines, fusing close hunks into one (reusing `libra diff`'s hunk assembly). Requires `-p`/`--patch` (`LBR-CLI-002` otherwise). |
+| | `--recurse-submodules` | | Recursively update initialized submodules (`160000` gitlinks) to the target commit after checkout (toggle pair with `--no-recurse-submodules`, last wins; falls back to `submodule.recurse` config; Wave AH `CSR2-09` / `#718`). |
+| | `--no-recurse-submodules` | | Do not recursively update submodules after checkout (overrides `--recurse-submodules` and `submodule.recurse`). |
 | | `[<tree-ish>] [--] <pathspec>...` | positional | Restore paths with shared pathspec magic. Without `<tree-ish>`, restores the worktree from the index. With `<tree-ish>`, restores both index and worktree from that source. The `--` separator is optional; `--` forces path meaning when the token also names a branch. |
 
 ### Flag examples
@@ -198,11 +204,9 @@ Auto-track a remote branch:
 ```text
 branch 'feature' set up to track 'origin/feature'.
 Switched to a new branch 'feature'
-Branch 'feature' set up to track remote branch 'origin/feature'
 ```
 
-Depending on the remote state, the follow-up `pull` step may emit additional
-synchronization output.
+Libra creates the local branch directly from the existing local remote-tracking ref (including non-`origin` remotes and `checkout.defaultRemote` disambiguation) without running `pull`.
 
 Already on the target branch (no-op):
 
@@ -250,11 +254,11 @@ Example for switching to an existing local branch:
 | `show-current` | `libra checkout` with no branch |
 | `already-on` | Target branch is already checked out |
 | `switch` | Existing local branch checkout |
-| `create` | `checkout -b <branch> [<start-point>]`, `checkout -B <branch> [<start-point>]`, or `checkout --orphan <branch>` |
-| `track` | Local branch is created from `origin/<branch>` and pull is attempted |
+| `create` | `checkout -b <branch> [<start-point>]`, `checkout -B <branch> [<start-point>]`, or `checkout --orphan <new-branch> [<start-point>]` |
+| `track` | Local branch is created from a uniquely matched local remote-tracking ref (or `checkout.defaultRemote`) without pulling |
 | `restore-paths` | Explicit `checkout [<tree-ish>] -- <pathspec>...` path restoration |
 
-Remote auto-track output sets `created: true`, `pulled: true`, and includes `tracking.remote` plus `tracking.remote_branch`.
+Remote auto-track output sets `created: true`, `pulled: false`, and includes `tracking.remote` plus `tracking.remote_branch`.
 
 For `checkout --orphan`, `action` is `create`, `created` is `true`, `branch` is the unborn branch name, and `commit` / `short_commit` are `null` until the first user commit creates the branch ref.
 
@@ -303,13 +307,13 @@ restoration). `switch` and `restore` provide:
 - Fuzzy branch suggestions on typos
 - Explicit semantics (no ambiguity between "switch branch" and "restore file")
 
-### Why auto-pull on remote branch?
+### Why DWIM remote-tracking checkout uses local refs without pulling?
 
-When `libra checkout feature` finds `origin/feature` but no local `feature` branch, it creates the local branch, sets upstream tracking, and immediately pulls. This goes beyond Git's behavior (which only creates the tracking branch without pulling). The rationale:
+When `libra checkout feature` finds a unique remote-tracking branch across any configured remote (or disambiguated by `checkout.defaultRemote`) and no local `feature` branch exists, it creates the local tracking branch directly at that local remote-tracking commit without invoking `pull` (`pulled: false` in `--json`), matching Git's DWIM semantics:
 
-- **Trunk-based development**: in Libra's target workflow, checking out a remote branch implies intent to work on it, so having the latest content is almost always desired.
-- **Fewer commands for agents**: an AI agent checking out a remote branch wants working content immediately, not an empty tracking branch that requires a separate `pull`.
-- **Fail-fast**: if the pull fails (network error, merge conflict), the user learns immediately rather than discovering stale content later.
+- **Offline & deterministic**: checking out a fetched remote branch never mutates remote-tracking refs or requires network access.
+- **Multi-remote support**: works with non-`origin` remotes (such as `upstream/feature`) and fails closed with `'<name>' matched multiple (<N>) remote tracking branches` (`LBR-CONFLICT-002`) on ambiguity instead of falling back to pathspec restoration.
+- **Explicit sync**: run `libra fetch` / `libra pull` explicitly when you want to advance remote-tracking refs.
 
 ## Parameter Comparison: Libra vs Git vs jj
 
@@ -321,7 +325,7 @@ When `libra checkout feature` finds `origin/feature` but no local `feature` bran
 | Create and switch | `git checkout -b feature` | `libra checkout -b feature` | `jj new` + `jj branch create` |
 | Create from commit | `git checkout -b fix abc1234` | `libra checkout -b fix abc1234` | `jj new abc1234` + `jj branch create fix` |
 | Force-create / reset branch | `git checkout -B feature main` | `libra checkout -B feature main` | N/A |
-| Auto-track remote | `git checkout feature` (creates tracking) | `libra checkout feature` (creates tracking + pulls) | N/A |
+| Auto-track remote | `git checkout feature` (creates tracking) | `libra checkout feature` (creates tracking from local remote-tracking ref; honors `checkout.defaultRemote`) | N/A |
 | Restore files | `git checkout -- file` | `libra checkout -- file` (prefer `libra restore file`) | `jj restore` |
 | Restore files from revision | `git checkout HEAD -- file` | `libra checkout HEAD -- file` (prefer `libra restore --source HEAD -S -W file`) | `jj restore --from <revision>` |
 | Detach HEAD | `git checkout <commit>` / `git checkout --detach <branch>` | `libra checkout <commit>` / `libra checkout -d`/`--detach <branch>` | `jj edit <rev>` |
@@ -374,3 +378,28 @@ Operation snapshots treat tracked paths with a symlink leading component as abse
 same-name unborn orphan with -f clears the index. `checkout -f --orphan <same>` on the currently checked-out unborn branch exits 0, clears the index atomically via `write_atomic` (refusing symlink index paths fail-closed), keeps `HEAD` unborn on `<same>`, and preserves worktree files as untracked.
 
 same-name unborn orphan without -f clears the index. `checkout --orphan <same>` on the currently checked-out unborn branch follows the same rebuild path: exits 0, clears the index atomically, leaves `HEAD` unborn on `<same>`, and preserves worktree bytes. Committed same-name branches remain rejected with `LBR-CONFLICT-002` (exit 128), and `checkout --orphan <new-name>` continues to preserve the start-point index.
+
+
+## Wave AC Notes (`CSR2-04`, `CSR2-11`, `CSR2-12`, `CFP-05`)
+
+- `checkout -p` / `--patch` bypasses remote-tracking DWIM so patch mode always resolves its argument as a tree-ish or pathspec rather than creating a tracking branch (`CSR2-04`).
+- Ambiguous remote-tracking branch DWIM honors `advice.checkoutAmbiguousRemoteBranchName` (emitting Git-style `hint:` guidance unless disabled; `CFP-05`).
+- Same-commit `checkout -B <branch>`, `checkout --detach`, and `checkout -b <branch>` preserve staged and unstaged local changes (`CSR2-11`).
+- On an unborn `HEAD`, `checkout -b/-B <new> <start-point>` succeeds when the index matches `<start-point>` (`CSR2-12`).
+
+## Wave AD Notes (`RBT-04`, `RBT-08`, `CSR2-13`)
+
+- Supports non-`refs/heads/*` symbolic `HEAD` targets and checkout (`RBT-04` / `TC-0347`).
+- `@{-1}` expands even when the previously checked-out branch has been deleted in `-b`, `-B`, and `--orphan` (`RBT-08`).
+- Supports custom `remote.<name>.fetch` DWIM refspecs and explicit `checkout <branch> --` disambiguation without falling back to pathspec matching (`CSR2-13`).
+## Wave AF Notes (`CSR2-03`, `CSR2-06`, `CSR2-07`, `CSR2-08`)
+
+- **Unborn `--detach` & `--orphan` fixes (`CSR2-03` / `#676`)**: fixes D/F conflicts on unborn `checkout --detach` (`TC-0322`) and aligns unborn `checkout --orphan` branch listing (`TC-1787`).
+- **Long-running `filter-process` (`CSR2-06` / `#705`)**: supports Git long-running `filter.<driver>.process` smudge/clean protocol during worktree materialization.
+- **Parallel checkout workers (`CSR2-07` / `CSR2-08`)**: honors `checkout.workers` / `checkout.thresholdForParallelism` and emits Git-compatible `GIT_TRACE2_EVENT` `["git", "checkout--worker"]` events.
+
+## Wave AH Notes (`CSR2-01`, `CSR2-09`, `CFP-17`)
+
+- **Recursive submodule checkout (`CSR2-09` / `#718`)**: adds `--recurse-submodules` / `--no-recurse-submodules` (last wins; falls back to `submodule.recurse`) to recursively detach-checkout initialized `160000` submodules while failing closed on dirty submodule worktrees unless `--force` is given (`TC-0398`).
+- **`post-checkout` hook parity (`CSR2-09` / `#718`)**: exports `GIT_DIR` and `GIT_WORK_TREE` alongside `LIBRA_DIR` and `LIBRA_WORK_TREE` for unborn and committed `checkout -b` (`TC-0399`).
+- **Sparse-checkout aware materialization (`CSR2-01`, `CFP-17`)**: lifts the legacy CLI sparse guard so `checkout` honors `.libra/info/sparse-checkout` rules and preserves `skip-worktree` on out-of-cone paths without unnecessary promisor fetches.

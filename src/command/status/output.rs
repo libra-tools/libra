@@ -197,22 +197,44 @@ pub(super) async fn render_status_to_writer(
     // Standard human format
     render_human_status(data, args, &mut buffer)?;
     if args.verbose > 0 {
-        let staged = crate::command::diff::status_staged_diff_text()
+        let staged = crate::command::diff::status_staged_diff_text(args.verbose >= 2)
             .await
             .map_err(|error| CliError::failure(error.to_string()))?;
         if args.verbose == 1 {
-            buffer.push(b'\n');
-            buffer.extend_from_slice(staged.as_bytes());
+            if !staged.is_empty() {
+                if !buffer.ends_with(b"\n\n") {
+                    buffer.push(b'\n');
+                }
+                buffer.extend_from_slice(staged.as_bytes());
+                if !staged.ends_with('\n') {
+                    buffer.push(b'\n');
+                }
+            }
         } else {
-            buffer.extend_from_slice(b"\nChanges to be committed:\n");
-            buffer.extend_from_slice(staged.as_bytes());
-            buffer.extend_from_slice(
-                b"--------------------------------------------------\nChanges not staged for commit:\n",
-            );
             let unstaged = crate::command::diff::status_worktree_diff_text()
                 .await
                 .map_err(|error| CliError::failure(error.to_string()))?;
-            buffer.extend_from_slice(unstaged.as_bytes());
+            if !staged.is_empty() || !unstaged.is_empty() {
+                if !buffer.ends_with(b"\n\n") {
+                    buffer.push(b'\n');
+                }
+                if !staged.is_empty() {
+                    buffer.extend_from_slice(b"Changes to be committed:\n");
+                    buffer.extend_from_slice(staged.as_bytes());
+                    if !staged.ends_with('\n') {
+                        buffer.push(b'\n');
+                    }
+                }
+                if !unstaged.is_empty() {
+                    buffer.extend_from_slice(
+                        b"--------------------------------------------------\nChanges not staged for commit:\n",
+                    );
+                    buffer.extend_from_slice(unstaged.as_bytes());
+                    if !unstaged.ends_with('\n') {
+                        buffer.push(b'\n');
+                    }
+                }
+            }
         }
     }
     writer.write_all(&buffer).map_err(write_error)?;
@@ -270,6 +292,30 @@ fn data_with_repo_root_paths(data: &StatusData) -> StatusData {
 // ---------------------------------------------------------------------------
 
 fn render_human_status(
+    data: &StatusData,
+    args: &StatusArgs,
+    buffer: &mut Vec<u8>,
+) -> CliResult<()> {
+    if args.display_comment_prefix {
+        let mut raw = Vec::new();
+        render_human_status_inner(data, args, &mut raw)?;
+        for line in raw.split_inclusive(|&b| b == b'\n') {
+            if line == b"\n" {
+                buffer.extend_from_slice(b"#\n");
+            } else if line.starts_with(b"\t") {
+                buffer.push(b'#');
+                buffer.extend_from_slice(line);
+            } else {
+                buffer.extend_from_slice(b"# ");
+                buffer.extend_from_slice(line);
+            }
+        }
+        return Ok(());
+    }
+    render_human_status_inner(data, args, buffer)
+}
+
+fn render_human_status_inner(
     data: &StatusData,
     args: &StatusArgs,
     buffer: &mut Vec<u8>,
@@ -445,11 +491,13 @@ fn render_human_status(
         writeln!(buffer, "Unmerged paths:").map_err(write_error)?;
         writeln!(buffer, "  use \"libra add <file>...\" to mark resolution")
             .map_err(write_error)?;
-        writeln!(
-            buffer,
-            "  use \"libra merge --abort\" or the active sequencer abort command to abort"
-        )
-        .map_err(write_error)?;
+        if data.merge_state.is_some() || data.sequence_notice.is_none() {
+            writeln!(
+                buffer,
+                "  use \"libra merge --abort\" or the active sequencer abort command to abort"
+            )
+            .map_err(write_error)?;
+        }
         let entries = data
             .unmerged
             .iter()
@@ -2467,7 +2515,12 @@ fn print_branch_info(
                         _ => format!("## {tracking}"),
                     }
                 } else {
-                    format!("## {tracking}")
+                    match (u.ahead, u.behind) {
+                        (Some(ahead), Some(behind)) if ahead > 0 || behind > 0 => {
+                            format!("## {tracking} [different]")
+                        }
+                        _ => format!("## {tracking}"),
+                    }
                 }
             } else {
                 format!("## {branch}")
@@ -2483,7 +2536,8 @@ fn print_branch_info(
     Ok(())
 }
 
-/// Write branch information in porcelain v2 style.
+/// Write branch information in porcelain v2 style (`git-status(1)` order:
+/// `# branch.oid` first, `# branch.head` second, then optional upstream/ab).
 fn write_branch_info_v2(
     head: &Head,
     head_oid: Option<&ObjectHash>,
@@ -2496,6 +2550,13 @@ fn write_branch_info_v2(
         |e: io::Error| crate::utils::output::stdout_write_error("write status output", e);
     let term = if null_terminated { b"\0" } else { b"\n" };
 
+    if let Some(oid) = head_oid {
+        write!(writer, "# branch.oid {oid}").map_err(write_err)?;
+    } else {
+        write!(writer, "# branch.oid (initial)").map_err(write_err)?;
+    }
+    writer.write_all(term).map_err(write_err)?;
+
     match head {
         Head::Detached(_) => {
             write!(writer, "# branch.head (detached)").map_err(write_err)?;
@@ -2507,24 +2568,21 @@ fn write_branch_info_v2(
         }
     }
 
-    if let Some(oid) = head_oid {
-        write!(writer, "# branch.oid {oid}").map_err(write_err)?;
-    } else {
-        write!(writer, "# branch.oid (initial)").map_err(write_err)?;
-    }
-    writer.write_all(term).map_err(write_err)?;
-
     if let Some(u) = upstream {
         write!(writer, "# branch.upstream {}", u.remote_ref).map_err(write_err)?;
         writer.write_all(term).map_err(write_err)?;
-        // Like Git, `# branch.ab` is only written when the counts exist: an
-        // unborn branch or uncountable history omits the line rather than
-        // claiming `+0 -0`.
+        // Like Git (`wt-status.c:wt_porcelain_v2_print_tracking`), `# branch.ab`
+        // is only written when the counts exist (omitted for gone/unborn/uncountable).
+        // Under `--no-ahead-behind`, equal tips still report `+0 -0` while
+        // differing tips report `+? -?`.
         if !u.gone
-            && show_ahead_behind
             && let (Some(ahead), Some(behind)) = (u.ahead, u.behind)
         {
-            write!(writer, "# branch.ab +{ahead} -{behind}").map_err(write_err)?;
+            if show_ahead_behind || (ahead == 0 && behind == 0) {
+                write!(writer, "# branch.ab +{ahead} -{behind}").map_err(write_err)?;
+            } else {
+                write!(writer, "# branch.ab +? -?").map_err(write_err)?;
+            }
             writer.write_all(term).map_err(write_err)?;
         }
     }

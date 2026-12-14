@@ -182,102 +182,136 @@ pub fn get_repo_shared_mode(storage_root: &Path) -> io::Result<Option<SharedMode
     get_repo_shared_mode_inner(storage_root, true)
 }
 
-fn read_shared_mode_sqlite(db_path: PathBuf) -> io::Result<Option<String>> {
+fn read_shared_mode_sqlite_inline(db_path: &Path) -> io::Result<Option<String>> {
     match db_path.try_exists() {
         Ok(true) => {}
         Ok(false) => return Ok(None),
         Err(e) => return Err(e),
     }
 
-    std::thread::spawn(move || {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|e| io::Error::other(e.to_string()))?;
-        rt.block_on(async move {
-            // Permission reads must never migrate the schema: use a raw
-            // connection and read only the one key, tried in both spellings.
-            let conn = crate::internal::db::open_database_without_migrations(&db_path)
-                .await
-                .map_err(|e| {
-                    io::Error::other(format!(
-                        "failed to open '{}' while reading core.sharedRepository: {e}",
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| io::Error::other(e.to_string()))?;
+    rt.block_on(async move {
+        use sea_orm::{ConnectionTrait, Statement};
+
+        // Permission reads must never migrate the schema: use a raw
+        // connection and read only the one key, tried in both spellings.
+        let conn = crate::internal::db::open_database_without_migrations(db_path)
+            .await
+            .map_err(|e| {
+                io::Error::other(format!(
+                    "failed to open '{}' while reading core.sharedRepository: {e}",
+                    db_path.display()
+                ))
+            })?;
+        // Minimal fixtures and legacy pre-config_kv SQLite databases do not
+        // carry a `config_kv` table; treat true absence as unconfigured
+        // while failing closed on unexpected schema objects (e.g. a view) or
+        // SQL/corruption/busy failures.
+        let schema_row = conn
+            .query_one_raw(Statement::from_string(
+                conn.get_database_backend(),
+                "SELECT type AS obj_type FROM sqlite_master WHERE lower(name) = 'config_kv' AND type != 'trigger' LIMIT 1"
+                    .to_owned(),
+            ))
+            .await
+            .map_err(|e| {
+                io::Error::other(format!(
+                    "failed to inspect schema of '{}' while reading core.sharedRepository: {e}",
+                    db_path.display()
+                ))
+            })?;
+        let Some(schema_row) = schema_row else {
+            let _ = conn.close().await;
+            return Ok::<Option<String>, io::Error>(None);
+        };
+        let obj_type: String = schema_row.try_get_by("obj_type").map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "failed to decode sqlite_master type for 'config_kv' in '{}': {e}",
+                    db_path.display()
+                ),
+            )
+        })?;
+        if obj_type != "table" {
+            let _ = conn.close().await;
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "unexpected sqlite schema object type '{obj_type}' for 'config_kv' in '{}'",
+                    db_path.display()
+                ),
+            ));
+        }
+        let mut value = None;
+        for key in ["core.sharedRepository", "core.sharedrepository"] {
+            match crate::internal::config::ConfigKv::get_with_conn(&conn, key).await {
+                Ok(Some(entry)) => {
+                    value = Some(entry.value);
+                    break;
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    let _ = conn.close().await;
+                    return Err(io::Error::other(format!(
+                        "failed to read {key} from '{}': {e}",
                         db_path.display()
-                    ))
-                })?;
-            let mut value = None;
-            for key in ["core.sharedRepository", "core.sharedrepository"] {
-                match crate::internal::config::ConfigKv::get_with_conn(&conn, key).await {
-                    Ok(Some(entry)) => {
-                        value = Some(entry.value);
-                        break;
-                    }
-                    Ok(None) => {}
-                    Err(e) => {
-                        let _ = conn.close().await;
-                        return Err(io::Error::other(format!(
-                            "failed to read {key} from '{}': {e}",
-                            db_path.display()
-                        )));
-                    }
+                    )));
                 }
             }
-            let _ = conn.close().await;
-            Ok::<Option<String>, io::Error>(value)
-        })
+        }
+        let _ = conn.close().await;
+        Ok::<Option<String>, io::Error>(value)
     })
-    .join()
-    .map_err(|_| io::Error::other("thread panicked reading sharedRepository"))?
 }
 
 #[cfg(feature = "storage-redb")]
-fn read_shared_mode_redb(git_db_path: PathBuf) -> io::Result<Option<String>> {
+fn read_shared_mode_redb_inline(git_db_path: &Path) -> io::Result<Option<String>> {
     match git_db_path.try_exists() {
         Ok(true) => {}
         Ok(false) => return Ok(None),
         Err(e) => return Err(e),
     }
 
-    std::thread::spawn(move || {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|e| io::Error::other(e.to_string()))?;
-        rt.block_on(async move {
-            let store = crate::storage::RedbConfigStore::open_read_only(
-                &git_db_path,
-                crate::internal::db::schema::DatabaseRole::Repository,
-            )
-            .map_err(|e| {
-                io::Error::other(format!(
-                    "failed to open '{}' while reading core.sharedRepository: {e}",
-                    git_db_path.display()
-                ))
-            })?;
-            let mut value = None;
-            for key in ["core.sharedRepository", "core.sharedrepository"] {
-                match crate::internal::config::ConfigKv::get_with_store(&store, key).await {
-                    Ok(Some(entry)) => {
-                        value = Some(entry.value);
-                        break;
-                    }
-                    Ok(None) => {}
-                    Err(e) => {
-                        return Err(io::Error::other(format!(
-                            "failed to read {key} from '{}': {e}",
-                            git_db_path.display()
-                        )));
-                    }
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| io::Error::other(e.to_string()))?;
+    rt.block_on(async move {
+        let store = crate::storage::RedbConfigStore::open_read_only(
+            git_db_path,
+            crate::internal::db::schema::DatabaseRole::Repository,
+        )
+        .map_err(|e| {
+            io::Error::other(format!(
+                "failed to open '{}' while reading core.sharedRepository: {e}",
+                git_db_path.display()
+            ))
+        })?;
+        let mut value = None;
+        for key in ["core.sharedRepository", "core.sharedrepository"] {
+            match crate::internal::config::ConfigKv::get_with_store(&store, key).await {
+                Ok(Some(entry)) => {
+                    value = Some(entry.value);
+                    break;
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    return Err(io::Error::other(format!(
+                        "failed to read {key} from '{}': {e}",
+                        git_db_path.display()
+                    )));
                 }
             }
-            Ok::<Option<String>, io::Error>(value)
-        })
+        }
+        Ok::<Option<String>, io::Error>(value)
     })
-    .join()
-    .map_err(|_| io::Error::other("thread panicked reading sharedRepository"))?
 }
 
-fn read_repo_shared_mode_uncached(storage_root: &Path) -> io::Result<Option<SharedMode>> {
+fn read_repo_shared_mode_uncached_inline(storage_root: &Path) -> io::Result<Option<SharedMode>> {
     use crate::storage::{
         backend::StorageBackendKind,
         manifest::{StorageAuthority, detect_storage_authority},
@@ -291,7 +325,7 @@ fn read_repo_shared_mode_uncached(storage_root: &Path) -> io::Result<Option<Shar
         StorageAuthority::Manifest(layout) if layout.backend == StorageBackendKind::Redb => {
             #[cfg(feature = "storage-redb")]
             {
-                read_shared_mode_redb(layout.git_db_path)?
+                read_shared_mode_redb_inline(&layout.git_db_path)?
             }
             #[cfg(not(feature = "storage-redb"))]
             {
@@ -299,8 +333,10 @@ fn read_repo_shared_mode_uncached(storage_root: &Path) -> io::Result<Option<Shar
                 return Ok(None);
             }
         }
-        StorageAuthority::Manifest(layout) => read_shared_mode_sqlite(layout.git_db_path)?,
-        StorageAuthority::LegacySqlite { git_db_path } => read_shared_mode_sqlite(git_db_path)?,
+        StorageAuthority::Manifest(layout) => read_shared_mode_sqlite_inline(&layout.git_db_path)?,
+        StorageAuthority::LegacySqlite { git_db_path } => {
+            read_shared_mode_sqlite_inline(&git_db_path)?
+        }
     };
 
     match res {
@@ -313,12 +349,76 @@ fn read_repo_shared_mode_uncached(storage_root: &Path) -> io::Result<Option<Shar
     }
 }
 
+fn read_repo_shared_mode_uncached(storage_root: &Path) -> io::Result<Option<SharedMode>> {
+    let root_owned = storage_root.to_path_buf();
+    std::thread::spawn(move || read_repo_shared_mode_uncached_inline(&root_owned))
+        .join()
+        .map_err(|_| io::Error::other("thread panicked reading sharedRepository"))?
+}
+
 /// Get the shared mode for the repository containing `path`, or `None` if outside a repo.
 pub fn get_shared_mode_for_path(path: &Path) -> io::Result<Option<SharedMode>> {
     if let Some(root) = find_storage_root(path) {
         get_repo_shared_mode_inner(&root, false)
     } else {
         Ok(None)
+    }
+}
+
+/// Async, deadline-bounded counterpart to [`get_shared_mode_for_path`] for
+/// non-blocking lock acquisition (`MaintenanceLock::shared_until`).
+///
+/// Returns:
+/// - `Ok(None)` if `deadline` elapsed before database lookup completed;
+/// - `Ok(Some(mode))` if the repository shared mode resolved in time;
+/// - `Err(e)` if lookup failed within the budget.
+#[cfg_attr(
+    not(all(test, feature = "test-live-agent")),
+    allow(
+        dead_code,
+        reason = "only MaintenanceLock::shared_until consumes this helper"
+    )
+)]
+pub(crate) async fn get_shared_mode_for_path_until(
+    path: &Path,
+    deadline: std::time::Instant,
+) -> io::Result<Option<Option<SharedMode>>> {
+    if std::time::Instant::now() >= deadline {
+        return Ok(None);
+    }
+    let Some(root) = find_storage_root(path) else {
+        return Ok(Some(None));
+    };
+    check_config_read_failpoint(&root)?;
+    if let Some(mode) = get_cached_repo_shared_mode(&root)? {
+        return Ok(Some(mode));
+    }
+
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    if remaining.is_zero() {
+        return Ok(None);
+    }
+
+    // Use a detached OS thread + oneshot rather than `tokio::task::spawn_blocking`
+    // so an immediate caller timeout does not stall `Runtime::drop()` behind a
+    // SQLite busy-timeout wait.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let thread_root = root.clone();
+    std::thread::spawn(move || {
+        let res = read_repo_shared_mode_uncached_inline(&thread_root);
+        if let Ok(mode) = &res
+            && let Ok(mut cache) = REPO_SHARED_CACHE.write()
+        {
+            cache.insert(thread_root, mode.clone());
+        }
+        let _ = tx.send(res);
+    });
+
+    match tokio::time::timeout(remaining, rx).await {
+        Ok(Ok(Ok(mode))) => Ok(Some(mode)),
+        Ok(Ok(Err(err))) => Err(err),
+        Ok(Err(_)) => Err(io::Error::other("thread panicked reading sharedRepository")),
+        Err(_) => Ok(None),
     }
 }
 
@@ -1509,6 +1609,55 @@ mod tests {
             fs::metadata(&file).unwrap().permissions().mode() & 0o7777,
             0o640,
             "numeric shared repair must succeed even when owned file starts at mode 0000"
+        );
+    }
+
+    #[test]
+    fn read_shared_mode_sqlite_distinguishes_absent_table_from_wrong_object_type() {
+        use sea_orm::ConnectionTrait;
+
+        let temp = tempfile::tempdir().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let no_table = temp.path().join("no_table.db");
+        let view_instead = temp.path().join("view_instead.db");
+
+        rt.block_on(async {
+            for (path, ddl) in [
+                (&no_table, "CREATE TABLE other (id INTEGER PRIMARY KEY);"),
+                (
+                    &view_instead,
+                    "CREATE TABLE backing (k TEXT, v TEXT); CREATE VIEW config_kv AS SELECT k, v FROM backing;",
+                ),
+            ] {
+                let target = path.to_path_buf();
+                let mut opts = sea_orm::ConnectOptions::new("sqlite://shared-perm-test");
+                opts.max_connections(1);
+                opts.sqlx_logging(false);
+                opts.map_sqlx_sqlite_opts(move |sqlite_opts| {
+                    sqlite_opts.filename(&target).create_if_missing(true)
+                });
+                let conn = sea_orm::Database::connect(opts).await.unwrap();
+                conn.execute_unprepared(ddl).await.unwrap();
+                conn.close().await.unwrap();
+            }
+        });
+
+        assert_eq!(
+            read_shared_mode_sqlite_inline(&no_table).unwrap(),
+            None,
+            "absent config_kv table in minimal SQLite fixture must report unconfigured (None)"
+        );
+
+        let err = read_shared_mode_sqlite_inline(&view_instead)
+            .expect_err("view named config_kv must fail closed instead of looking absent");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            err.to_string().contains("view") && err.to_string().contains("config_kv"),
+            "unexpected error for wrong config_kv object type: {err}"
         );
     }
 }

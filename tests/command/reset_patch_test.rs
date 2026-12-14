@@ -177,12 +177,12 @@ fn test_t7105_reset_patch_matrix() {
         set_state(root, "dir/foo", "work", "work");
     }
 
-    // R4: blob / unknown targets fail closed with 129 + LBR-CLI-003.
+    // R4: blob / unknown targets fail closed with 128 + LBR-CLI-003.
     set_state(root, "dir/foo", "work", "work");
     let foo = save_state(root, "dir/foo");
     for target in ["HEAD^:dir/foo", "aaaaaaaa"] {
         let output = reset_patch(root, &[target], "y\n");
-        assert_eq!(output.status.code(), Some(129), "{target}");
+        assert_eq!(output.status.code(), Some(128), "{target}");
         let (_, report) = parse_cli_error_stderr(&output.stderr);
         assert_eq!(report.error_code, "LBR-CLI-003", "{target}");
         verify_saved(root, "dir/foo", &foo);

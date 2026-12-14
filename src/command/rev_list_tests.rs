@@ -21,25 +21,30 @@ use git_internal::{
 };
 
 use super::{
-    LoadedCommit, LoadedTag, LoadedTree, ObjectFilter, ObjectFilterSpec, ObjectWalkBudget,
-    ObjectWalkOptions, ObjectWalkSource, ParentCountFilter, PendingObject, PendingObjectKind,
-    ResolvedTarget, RevListArgs, RevListEntry, RevListEvent, RevListInputItem, RevListObject,
-    RevListOutput, RevListSelectedCommit, RevProbeResult, UninterestingObject,
-    classify_rev_list_items, classify_unsupported_options, collect_head_tree_closure_with_budget,
-    collect_reachable_commits_with_budget, collect_rev_list_events,
-    collect_rev_list_events_with_budget, commit_changes_matching_pathspecs, commit_matches_message,
-    commit_matches_parent_count, commit_prefix_marker, compute_boundary_entries_with_budget,
-    filter_commits_by_ancestry_path, format_rev_list_object, format_rev_list_object_nul,
-    include_tip_hash_with_budget, indent_commit_message, mark_cherry_equivalents_with_source,
-    oid_peels_to_commit, one_relevant_parent, parent_count_filter, parse_filter_spec,
-    parse_rev_list_count, patch_signature_from_blobs, peel_object_endpoint_with_budget,
-    ref_is_hidden, resolve_rev_list_counts, rev_list_message_filter, rev_list_spec::RevListSide,
-    rewrite_commit_parents, sort_rev_list_commits, stage_index_entries_with_budget,
-    validate_disk_usage_format, validate_nul_terminated_combinations,
-    walk_date_priority_with_budget, wildmatch, write_rev_list_header_output_with_source,
+    CompiledSparsePatterns, LoadedCommit, LoadedTag, LoadedTree, ObjectFilter, ObjectFilterSpec,
+    ObjectWalkBudget, ObjectWalkOptions, ObjectWalkSource, ParentCountFilter, PendingObject,
+    PendingObjectKind, ResolvedTarget, RevListArgs, RevListEntry, RevListEvent, RevListInputItem,
+    RevListMissingInfo, RevListObject, RevListOutput, RevListSelectedCommit, RevProbeResult,
+    UninterestingObject, classify_rev_list_items, classify_unsupported_options,
+    collect_head_tree_closure_with_budget, collect_reachable_commits_with_budget,
+    collect_rev_list_events, collect_rev_list_events_with_budget,
+    commit_changes_matching_pathspecs, commit_matches_message, commit_matches_parent_count,
+    commit_prefix_marker, compute_boundary_entries_with_budget, filter_commits_by_ancestry_path,
+    format_rev_list_object, format_rev_list_object_nul, human_bytes, include_tip_hash_with_budget,
+    indent_commit_message, mark_cherry_equivalents_with_source, oid_peels_to_commit,
+    one_relevant_parent, parent_count_filter, parse_filter_spec, parse_rev_list_count,
+    patch_signature_from_blobs, peel_object_endpoint_with_budget, ref_is_hidden,
+    resolve_rev_list_counts, rev_list_message_filter, rev_list_spec::RevListSide,
+    rewrite_commit_parents, sort_rev_list_commits, sort_rev_list_commits_topo,
+    stage_index_entries_with_budget, validate_disk_usage_format,
+    validate_nul_terminated_combinations, walk_date_priority_with_budget, wildmatch,
+    write_rev_list_header_output_with_source,
 };
 use crate::{
-    command::rev_list_input::scan_rev_list_inputs, internal::shallow::ShallowSet,
+    command::rev_list_input::{
+        git_namespace_prefix, ref_is_hidden_in_namespace, scan_rev_list_inputs,
+    },
+    internal::shallow::ShallowSet,
     utils::error::StableErrorCode,
 };
 
@@ -811,6 +816,7 @@ fn rl09_pending_explicit_before_commit_trees() {
             in_commit_order: false,
             filter: &filter,
             filter_provided_objects: false,
+            filter_print_omitted: false,
         },
     )
     .expect("walk should succeed");
@@ -873,6 +879,7 @@ fn rl11_events_interleaved() {
             in_commit_order: true,
             filter: &filter,
             filter_provided_objects: false,
+            filter_print_omitted: false,
         },
     )
     .expect("interleaved walk should succeed");
@@ -940,6 +947,7 @@ fn rev_list_objects_corrupt_root_tree_fails_closed() {
             in_commit_order: false,
             filter: &filter,
             filter_provided_objects: false,
+            filter_print_omitted: false,
         },
     )
     .err()
@@ -990,6 +998,7 @@ fn rev_list_objects_corrupt_child_tree_fails_closed_in_normal_and_depth_modes() 
                 in_commit_order: false,
                 filter: &filter,
                 filter_provided_objects: false,
+                filter_print_omitted: false,
             },
         )
         .err()
@@ -1043,6 +1052,7 @@ fn rev_list_objects_unreadable_tree_propagates_io_error() {
             in_commit_order: false,
             filter: &filter,
             filter_provided_objects: false,
+            filter_print_omitted: false,
         },
     )
     .err()
@@ -1087,6 +1097,7 @@ fn rev_list_objects_missing_tree_stops_descent_for_missing_probe() {
             in_commit_order: false,
             filter: &filter,
             filter_provided_objects: false,
+            filter_print_omitted: false,
         },
     )
     .expect("genuinely missing child tree should stop descent cleanly for --missing");
@@ -1141,6 +1152,7 @@ fn rev_list_objects_corrupt_excluded_objects_fail_closed() {
             in_commit_order: false,
             filter: &filter,
             filter_provided_objects: false,
+            filter_print_omitted: false,
         },
     )
     .err()
@@ -1169,6 +1181,7 @@ fn rev_list_objects_corrupt_excluded_objects_fail_closed() {
             in_commit_order: false,
             filter: &filter,
             filter_provided_objects: false,
+            filter_print_omitted: false,
         },
     )
     .err()
@@ -1296,6 +1309,7 @@ fn rev_list_objects_budget_enforces_per_tree_and_cumulative_byte_caps() {
         in_commit_order: false,
         filter: &filter,
         filter_provided_objects: false,
+        filter_print_omitted: false,
     };
 
     // 1. Per-tree byte cap fails closed before parsing.
@@ -1550,6 +1564,7 @@ fn rev_list_indexed_objects_and_pending_paths_enforce_walk_budget() {
             in_commit_order: false,
             filter: &filter,
             filter_provided_objects: false,
+            filter_print_omitted: false,
         },
         &mut pending_budget,
     )
@@ -1827,6 +1842,13 @@ fn rev_list_header_output_enforces_shared_budget_across_commits_and_boundaries()
         }],
         objects: Vec::new(),
         missing: Vec::new(),
+        missing_info: Vec::new(),
+        missing_print_info: false,
+        omitted: Vec::new(),
+        graph: false,
+        pretty_spec: None,
+        commit_objects: Vec::new(),
+        bitmap_disk_usage_bytes: None,
         entries: None,
         total: 2,
         count_fields: Vec::new(),
@@ -2202,12 +2224,220 @@ fn rl17_z_rejects_bitmap() {
 }
 
 #[test]
-fn rl20_unpacked_classified() {
+fn rl20_unpacked_accepted() {
     let args = RevListArgs::try_parse_from(["rev-list", "--objects", "--unpacked", "HEAD"])
         .expect("parse --unpacked");
-    let err = classify_unsupported_options(&args).expect_err("--unpacked must be classified");
+    assert!(args.unpacked);
+    classify_unsupported_options(&args).expect("--unpacked is now supported");
+}
+
+#[test]
+fn plm03_human_bytes_matches_git_strbuf_humanise() {
+    assert_eq!(human_bytes(0), "0 bytes");
+    assert_eq!(human_bytes(1), "1 byte");
+    assert_eq!(human_bytes(167), "167 bytes");
+    assert_eq!(human_bytes(1023), "1023 bytes");
+    assert_eq!(human_bytes(1024), "1.00 KiB");
+    assert_eq!(human_bytes(1248), "1.22 KiB");
+    assert_eq!(human_bytes(10188), "9.95 KiB");
+    assert_eq!(human_bytes(107754), "105.23 KiB");
+    assert_eq!(human_bytes(1107611), "1.06 MiB");
+    assert_eq!(human_bytes(1u64 << 30), "1.00 GiB");
+}
+
+#[test]
+fn plm03_sparse_oid_filter_spec_and_patterns() {
     assert_eq!(
-        err.message(),
-        "option '--unpacked' is not supported by libra rev-list"
+        parse_filter_spec("sparse:oid=HEAD:patterns").expect("parse sparse:oid"),
+        ObjectFilterSpec::SparseOid("HEAD:patterns".to_string())
     );
+    assert!(parse_filter_spec("sparse:oid=").is_err());
+
+    let p1 = CompiledSparsePatterns::parse(b"sub/\n!sub/c.txt\n");
+    assert!(!p1.allows_blob_path("a.txt"));
+    assert!(!p1.allows_blob_path("sub/c.txt"));
+    assert!(p1.allows_blob_path("sub/d.md"));
+    assert!(p1.allows_blob_path("sub/deep/e.txt"));
+
+    let p2 = CompiledSparsePatterns::parse(b"/*\n!/*/\n/sub/\n");
+    assert!(p2.allows_blob_path("a.txt"));
+    assert!(p2.allows_blob_path("sub/c.txt"));
+    assert!(!p2.allows_blob_path("other/x.txt"));
+
+    let p3 = CompiledSparsePatterns::parse(b"**/deep/**\n");
+    assert!(!p3.allows_blob_path("sub/c.txt"));
+    assert!(p3.allows_blob_path("sub/deep/e.txt"));
+}
+
+#[test]
+fn plm03_missing_info_formatting_lf_and_nul() {
+    use super::rev_list_output::{format_missing_info_lf, format_missing_info_nul};
+
+    let info_spaced = RevListMissingInfo {
+        oid: "deadbeef".to_string(),
+        path: Some("sub/b c.txt".to_string()),
+        object_type: Some("blob".to_string()),
+    };
+    assert_eq!(
+        format_missing_info_lf(&info_spaced),
+        "?deadbeef path=\"sub/b c.txt\" type=blob"
+    );
+    assert_eq!(
+        format_missing_info_nul(&info_spaced),
+        b"deadbeef\0missing=yes\0path=sub/b c.txt\0type=blob\0"
+    );
+
+    let info_root = RevListMissingInfo {
+        oid: "cafebabe".to_string(),
+        path: None,
+        object_type: Some("tree".to_string()),
+    };
+    assert_eq!(format_missing_info_lf(&info_root), "?cafebabe type=tree");
+    assert_eq!(
+        format_missing_info_nul(&info_root),
+        b"cafebabe\0missing=yes\0type=tree\0"
+    );
+}
+
+#[test]
+fn plm03_t6102_blob_entry_pointing_to_tree_and_tag_type_mismatch() {
+    let real_tree_id = test_hash(0x81);
+    let broken_tree_id = test_hash(0x82);
+    let commit_id = test_hash(0x83);
+    let blob_id = test_hash(0x84);
+    let tag_id = test_hash(0x85);
+
+    let mut source = MockObjectWalkSource::new();
+    source.trees.insert(
+        real_tree_id,
+        Tree {
+            id: real_tree_id,
+            tree_items: Vec::new(),
+        },
+    );
+    source.trees.insert(
+        broken_tree_id,
+        Tree {
+            id: broken_tree_id,
+            tree_items: vec![TreeItem::new(
+                TreeItemMode::Blob,
+                real_tree_id,
+                "fake_blob".to_string(),
+            )],
+        },
+    );
+    let mut commit = test_commit(commit_id, 10);
+    commit.tree_id = broken_tree_id;
+    source.commits.insert(commit_id, commit.clone());
+
+    let selected = vec![RevListSelectedCommit {
+        commit,
+        side: None,
+        cherry_equivalent: false,
+    }];
+    let err = match collect_rev_list_events(
+        &source,
+        &selected,
+        &ObjectWalkOptions {
+            excluded_commits: &HashSet::new(),
+            pending_objects: &[],
+            uninteresting_objects: &[],
+            provided_commits: &HashSet::new(),
+            pathspecs: &[],
+            in_commit_order: false,
+            filter: &ObjectFilter::default(),
+            filter_provided_objects: false,
+            filter_print_omitted: false,
+        },
+    ) {
+        Ok(_) => panic!("blob entry pointing to tree must fail"),
+        Err(err) => err,
+    };
+    assert!(
+        err.message()
+            .contains(&format!("{real_tree_id} is not a blob")),
+        "unexpected error: {}",
+        err.message()
+    );
+
+    // Tag declaring `type commit` pointing to a blob fails with `is not a commit`.
+    source.blobs.insert(blob_id, b"hello".to_vec());
+    let tag = git_internal::internal::object::tag::Tag::new(
+        blob_id,
+        git_internal::internal::object::types::ObjectType::Commit,
+        "badtag".to_string(),
+        git_internal::internal::object::signature::Signature::new(
+            git_internal::internal::object::signature::SignatureType::Tagger,
+            "Tester".to_string(),
+            "tester@example.com".to_string(),
+        ),
+        "bad".to_string(),
+    );
+    source.tags.insert(tag_id, tag);
+    let mut budget = ObjectWalkBudget::default();
+    let tag_err = peel_object_endpoint_with_budget(&source, tag_id, "badtag", &mut budget)
+        .expect_err("tag target type mismatch must fail");
+    assert!(
+        tag_err
+            .message()
+            .contains(&format!("{blob_id} is not a commit")),
+        "unexpected tag error: {}",
+        tag_err.message()
+    );
+}
+
+#[test]
+fn plm03_ref_is_hidden_in_namespace() {
+    let ns = git_namespace_prefix("foo").expect("namespace prefix");
+    assert_eq!(ns, "refs/namespaces/foo/");
+    let rules = vec![
+        "refs/heads/secret".to_string(),
+        "^refs/hidden".to_string(),
+        "!refs/heads/secret/public".to_string(),
+    ];
+    assert!(ref_is_hidden_in_namespace(
+        "refs/namespaces/foo/refs/heads/secret/x",
+        &rules,
+        Some(&ns)
+    ));
+    assert!(!ref_is_hidden_in_namespace(
+        "refs/namespaces/foo/refs/heads/secret/public",
+        &rules,
+        Some(&ns)
+    ));
+    assert!(ref_is_hidden_in_namespace(
+        "refs/hidden/one",
+        &rules,
+        Some(&ns)
+    ));
+    assert!(!ref_is_hidden_in_namespace(
+        "refs/heads/secret",
+        &rules,
+        Some(&ns)
+    ));
+}
+
+#[test]
+fn plm03_topo_order_does_not_interleave_branches() {
+    let c0 = test_hash(0x90);
+    let s1 = test_hash(0x91);
+    let m1 = test_hash(0x92);
+    let s2 = test_hash(0x93);
+    let mg = test_hash(0x94);
+
+    let c0_c = test_commit(c0, 1000);
+    let mut s1_c = test_commit(s1, 1010);
+    s1_c.parent_commit_ids = vec![c0];
+    let mut m1_c = test_commit(m1, 1020);
+    m1_c.parent_commit_ids = vec![c0];
+    let mut s2_c = test_commit(s2, 1030);
+    s2_c.parent_commit_ids = vec![s1];
+    let mut mg_c = test_commit(mg, 1040);
+    mg_c.parent_commit_ids = vec![m1, s2];
+
+    let mut date_sorted = vec![mg_c, s2_c, m1_c, s1_c, c0_c];
+    sort_rev_list_commits(&mut date_sorted);
+    let topo = sort_rev_list_commits_topo(date_sorted, &ShallowSet::default());
+    let ids: Vec<ObjectHash> = topo.into_iter().map(|c| c.id).collect();
+    assert_eq!(ids, vec![mg, s2, s1, m1, c0]);
 }

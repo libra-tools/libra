@@ -22,12 +22,39 @@ use super::{
 #[cfg(feature = "storage-sqlite")]
 use super::{create_committed_sqlite_repo_via_cli, init_sqlite_repo_via_cli};
 
+const CLOUD_ENV_KEYS_TO_REMOVE: &[&str] = &[
+    "LIBRA_D1_ACCOUNT_ID",
+    "LIBRA_D1_API_TOKEN",
+    "LIBRA_D1_DATABASE_ID",
+    "LIBRA_STORAGE_ENDPOINT",
+    "LIBRA_STORAGE_BUCKET",
+    "LIBRA_STORAGE_ACCESS_KEY",
+    "LIBRA_STORAGE_SECRET_KEY",
+    "LIBRA_STORAGE_TYPE",
+    "LIBRA_STORAGE_BACKEND",
+];
+
+fn isolate_offline_libra_command(cmd: &mut Command) {
+    for key in CLOUD_ENV_KEYS_TO_REMOVE {
+        cmd.env_remove(key);
+    }
+    cmd.env(libra::command::commit::LIBRA_NO_AUTO_MAINTENANCE_ENV, "1");
+}
+
+fn isolate_offline_libra_tokio_command(cmd: &mut TokioCommand) {
+    for key in CLOUD_ENV_KEYS_TO_REMOVE {
+        cmd.env_remove(key);
+    }
+    cmd.env(libra::command::commit::LIBRA_NO_AUTO_MAINTENANCE_ENV, "1");
+}
+
 fn libra_command(cwd: &std::path::Path) -> Command {
     let home = cwd.join(".libra-test-home");
     let config_home = home.join(".config");
     fs::create_dir_all(&config_home).expect("failed to create isolated HOME");
 
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_libra"));
+    isolate_offline_libra_command(&mut cmd);
     cmd.current_dir(cwd)
         .env("HOME", &home)
         .env("XDG_CONFIG_HOME", &config_home)
@@ -75,6 +102,7 @@ fn libra_tokio_command(cwd: &std::path::Path) -> TokioCommand {
     fs::create_dir_all(&config_home).expect("failed to create isolated HOME");
 
     let mut cmd = TokioCommand::new(env!("CARGO_BIN_EXE_libra"));
+    isolate_offline_libra_tokio_command(&mut cmd);
     cmd.current_dir(cwd)
         .env("HOME", &home)
         .env("XDG_CONFIG_HOME", &config_home)
@@ -992,19 +1020,17 @@ fn test_push_multi_refspec_delete_tags_and_mirror_dry_run() {
         "remote feature ref should exist after multi-refspec push"
     );
 
-    let invalid_upstream_delete_out = libra_command(&local_dir)
+    // CFP-03 AC2 (`TC-2156`): `-u` with a delete refspec (`:feature`) succeeds,
+    // deletes the remote ref, and does not create bogus upstream config.
+    let upstream_delete_out = libra_command(&local_dir)
         .env("LIBRA_SSH_COMMAND", &ssh_script)
         .args(["push", "-u", "origin", ":feature"])
         .output()
-        .expect("failed to attempt invalid upstream delete push");
+        .expect("failed to execute -u delete push");
     assert!(
-        !invalid_upstream_delete_out.status.success(),
-        "-u with a delete refspec should fail before deleting the remote ref"
-    );
-    let stderr = String::from_utf8_lossy(&invalid_upstream_delete_out.stderr);
-    assert!(
-        stderr.contains("--set-upstream only supports branch update refspecs"),
-        "unexpected invalid upstream delete stderr: {stderr}"
+        upstream_delete_out.status.success(),
+        "-u with a delete refspec should succeed: {}",
+        String::from_utf8_lossy(&upstream_delete_out.stderr)
     );
     let feature_ref_out = Command::new("git")
         .args([
@@ -1015,10 +1041,22 @@ fn test_push_multi_refspec_delete_tags_and_mirror_dry_run() {
             "refs/heads/feature",
         ])
         .output()
-        .expect("failed to inspect remote feature ref after rejected -u delete");
+        .expect("failed to inspect remote feature ref after -u delete");
     assert!(
-        feature_ref_out.status.success(),
-        "rejected -u delete must not remove the remote feature ref"
+        !feature_ref_out.status.success(),
+        "-u delete must remove the remote feature ref"
+    );
+
+    // Re-push `feature` so the subsequent `--json push origin :feature` check deletes it again.
+    let repush_feature = libra_command(&local_dir)
+        .env("LIBRA_SSH_COMMAND", &ssh_script)
+        .args(["push", "origin", "feature"])
+        .output()
+        .expect("failed to re-push feature");
+    assert!(
+        repush_feature.status.success(),
+        "re-push feature failed: {}",
+        String::from_utf8_lossy(&repush_feature.stderr)
     );
 
     let delete_out = libra_command(&local_dir)
@@ -4508,6 +4546,232 @@ fn test_push_force_overrides_force_with_lease() {
 }
 
 #[test]
+fn push_force_overrides_force_with_lease_rejection() {
+    use crate::command::{assert_cli_success, run_libra_command};
+
+    // Fixture isomorphic to `t/t5533-push-cas.sh` `setup_srcdst_basic`:
+    // `tpl` commits A->B->C; `src` clones `tpl` and detaches HEAD (so `main`
+    // is not checked out); `dst` clones `src` (`refs/remotes/origin/main` = C).
+    let setup_fixture = || {
+        let work = tempfile::tempdir().expect("work dir");
+        let tpl = work.path().join("tpl");
+        std::fs::create_dir_all(&tpl).expect("mkdir tpl");
+        assert_cli_success(&run_libra_command(&["init"], &tpl), "init tpl");
+        for (key, value) in [
+            ("user.name", "t"),
+            ("user.email", "t@t"),
+            ("commit.gpgSign", "false"),
+            ("vault.signing", "false"),
+        ] {
+            run_libra_command(&["config", "set", key, value], &tpl);
+        }
+        let mut commits = Vec::new();
+        for name in ["A", "B", "C"] {
+            std::fs::write(tpl.join("f.txt"), format!("{name}\n")).expect("write f");
+            assert_cli_success(&run_libra_command(&["add", "f.txt"], &tpl), "stage");
+            assert_cli_success(
+                &run_libra_command(&["commit", "-m", name, "--no-verify"], &tpl),
+                "commit",
+            );
+            let oid =
+                String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], &tpl).stdout)
+                    .trim()
+                    .to_string();
+            commits.push(oid);
+        }
+
+        let src = work.path().join("src");
+        assert_cli_success(
+            &run_libra_command(&["clone", "./tpl", "src"], work.path()),
+            "clone src",
+        );
+        for (key, value) in [
+            ("user.name", "t"),
+            ("user.email", "t@t"),
+            ("commit.gpgSign", "false"),
+            ("vault.signing", "false"),
+        ] {
+            run_libra_command(&["config", "set", key, value], &src);
+        }
+        assert_cli_success(
+            &run_libra_command(&["switch", "--detach", "HEAD"], &src),
+            "detach src HEAD",
+        );
+
+        let dst = work.path().join("dst");
+        assert_cli_success(
+            &run_libra_command(&["clone", "./src", "dst"], work.path()),
+            "clone dst",
+        );
+        for (key, value) in [
+            ("user.name", "t"),
+            ("user.email", "t@t"),
+            ("commit.gpgSign", "false"),
+            ("vault.signing", "false"),
+        ] {
+            run_libra_command(&["config", "set", key, value], &dst);
+        }
+        (work, src, dst, commits[1].clone(), commits[2].clone())
+    };
+    let ref_of = |repo: &std::path::Path, name: &str| {
+        String::from_utf8_lossy(&run_libra_command(&["show-ref"], repo).stdout)
+            .lines()
+            .find(|line| line.split_whitespace().nth(1) == Some(name))
+            .and_then(|line| line.split_whitespace().next())
+            .map(str::to_string)
+    };
+
+    // AC1 & AC2 (TC-2215 / t5533#3): fast-forward push with a stale lease under
+    // `--force` overrides the stale lease AND emits `(forced update)`.
+    let (_work1, src1, dst1, _b1, c1) = setup_fixture();
+    std::fs::write(dst1.join("f.txt"), "D\n").expect("write D");
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], &dst1), "stage D");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "D", "--no-verify"], &dst1),
+        "commit D",
+    );
+    let d1 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], &dst1).stdout)
+        .trim()
+        .to_string();
+    let out = run_libra_command(
+        &[
+            "push",
+            "--force",
+            &format!("--force-with-lease=main:{d1}"),
+            "origin",
+            "main",
+        ],
+        &dst1,
+    );
+    assert_cli_success(
+        &out,
+        "AC1: --force overrides stale lease on fast-forward push",
+    );
+    assert_eq!(
+        ref_of(&src1, "refs/heads/main"),
+        Some(d1.clone()),
+        "AC1: src main updated to D"
+    );
+    let stdout1 = String::from_utf8_lossy(&out.stdout);
+    let expected_forced_line = format!(
+        " + {}...{} main -> main (forced update)",
+        &c1[..7],
+        &d1[..7]
+    );
+    assert!(
+        stdout1.contains(&expected_forced_line),
+        "AC2: fast-forward stale-lease override must emit forced update line\nexpected: {expected_forced_line}\nactual:\n{stdout1}"
+    );
+
+    // AC5 & AC6: omitting `--force` rejects the exact same fast-forward stale
+    // lease with LBR-CONFLICT-002 + `stale info` and leaves remote refs intact.
+    let (_work5, src5, dst5, _b5, _c5) = setup_fixture();
+    std::fs::write(dst5.join("f.txt"), "D\n").expect("write D");
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], &dst5), "stage D");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "D", "--no-verify"], &dst5),
+        "commit D",
+    );
+    let d5 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], &dst5).stdout)
+        .trim()
+        .to_string();
+    let src5_refs_before = run_libra_command(&["show-ref"], &src5).stdout;
+    let refused = run_libra_command(
+        &[
+            "push",
+            &format!("--force-with-lease=main:{d5}"),
+            "origin",
+            "main",
+        ],
+        &dst5,
+    );
+    assert!(
+        !refused.status.success(),
+        "AC5: stale lease without --force must fail"
+    );
+    let refused_stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        refused_stderr.contains("LBR-CONFLICT-002"),
+        "AC5: expected LBR-CONFLICT-002: {refused_stderr}"
+    );
+    assert!(
+        refused_stderr.contains("stale info"),
+        "AC5: expected stale info diagnostic: {refused_stderr}"
+    );
+    assert_eq!(
+        run_libra_command(&["show-ref"], &src5).stdout,
+        src5_refs_before,
+        "AC6: remote refs must be unchanged"
+    );
+
+    // AC3 (TC-2216 / t5533#5): stale tracking ref overridden by `--force`.
+    let (_work3, src3, dst3, _b3, _c3) = setup_fixture();
+    assert_cli_success(
+        &run_libra_command(&["switch", "main"], &src3),
+        "switch src main",
+    );
+    std::fs::write(src3.join("f.txt"), "D-prime\n").expect("write D'");
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], &src3), "stage D'");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "D-prime", "--no-verify"], &src3),
+        "commit D'",
+    );
+    assert_cli_success(
+        &run_libra_command(&["switch", "--detach", "HEAD"], &src3),
+        "detach src HEAD again",
+    );
+    std::fs::write(dst3.join("f.txt"), "E\n").expect("write E");
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], &dst3), "stage E");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "E", "--no-verify"], &dst3),
+        "commit E",
+    );
+    let e3 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], &dst3).stdout)
+        .trim()
+        .to_string();
+    let out3 = run_libra_command(
+        &[
+            "push",
+            "--force",
+            "--force-with-lease=main",
+            "origin",
+            "main",
+        ],
+        &dst3,
+    );
+    assert_cli_success(&out3, "AC3: --force overrides stale tracking lease");
+    assert_eq!(
+        ref_of(&src3, "refs/heads/main"),
+        Some(e3),
+        "AC3: src main moved to E"
+    );
+    assert!(
+        String::from_utf8_lossy(&out3.stdout).contains("(forced update)"),
+        "AC3: forced update marker expected: {}",
+        String::from_utf8_lossy(&out3.stdout)
+    );
+
+    // AC4 (TC-2217 / t5533#10): stale lease force-delete deletes remote main.
+    let (_work4, src4, dst4, b4, _c4) = setup_fixture();
+    let out4 = run_libra_command(
+        &[
+            "push",
+            "--force",
+            &format!("--force-with-lease=main:{b4}"),
+            "origin",
+            ":main",
+        ],
+        &dst4,
+    );
+    assert_cli_success(&out4, "AC4: --force overrides stale lease on delete");
+    assert_eq!(
+        ref_of(&src4, "refs/heads/main"),
+        None,
+        "AC4: remote main deleted"
+    );
+}
+
+#[test]
 fn test_push_force_with_lease_resolves_rev_expressions() {
     use crate::command::{assert_cli_success, run_libra_command};
 
@@ -4652,6 +4916,55 @@ fn test_push_force_with_lease_resolves_rev_expressions() {
             .to_string();
     assert_eq!(remote_main, d, "AC6: the remote main moved to D");
     assert_ne!(remote_main, c, "AC6: it left C behind");
+
+    // AC7 (TC-2225 / t5533#8): `reset --hard HEAD^` + new commit D2 creates a
+    // non-fast-forward update; without `--force`, `--force-with-lease=main`
+    // succeeds because local tracking `origin/main` matches remote D.
+    assert_cli_success(
+        &run_libra_command(&["reset", "--hard", "HEAD^"], &w),
+        "AC7: reset --hard HEAD^",
+    );
+    std::fs::write(w.join("f.txt"), "d2\n").expect("write d2");
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], &w), "stage D2");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "D2", "--no-verify"], &w),
+        "commit D2",
+    );
+    let d2 = {
+        let out = run_libra_command(&["rev-parse", "main"], &w);
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    assert_cli_success(
+        &run_libra_command(&["push", "--force-with-lease=main", "origin", "main"], &w),
+        "AC7: non-ff push allowed when tracking lease matches remote",
+    );
+    let remote_main =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "main"], &o).stdout)
+            .trim()
+            .to_string();
+    assert_eq!(remote_main, d2, "AC7: remote main moved to D2");
+
+    // AC8: commit E on top of D2 so `main^` resolves to D2 == remote; deleting
+    // `:main` with `--force-with-lease=main:main^` succeeds without `--force`.
+    std::fs::write(w.join("f.txt"), "e\n").expect("write e");
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], &w), "stage E");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "E", "--no-verify"], &w),
+        "commit E",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["push", "--force-with-lease=main:main^", "origin", ":main"],
+            &w,
+        ),
+        "AC8: delete succeeds when rev-expr lease matches remote",
+    );
+    let remote_refs =
+        String::from_utf8_lossy(&run_libra_command(&["show-ref"], &o).stdout).into_owned();
+    assert!(
+        !remote_refs.contains("refs/heads/main"),
+        "AC8: remote main deleted, got: {remote_refs}"
+    );
 }
 
 #[test]
@@ -4975,6 +5288,7 @@ impl Ps01Fixture {
         extra_env: &[(&str, &str)],
     ) -> std::process::Output {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_libra"));
+        isolate_offline_libra_command(&mut cmd);
         cmd.args(args)
             .current_dir(cwd)
             .env("HOME", &self.home)
@@ -5708,17 +6022,16 @@ fn ps01_bare_name_tracking_row_like_dot_slash() {
         &fx.run_libra(&["push", "dst", "main"], &fx.src, &[]),
         "push dst main",
     );
+    // `DEFER-PS-10`: pushing to an anonymous target (bare name or `./dst`)
+    // writes no synthetic `refs/remotes/<arg>/*` tracking rows, matching Git.
     let rows: Vec<Ps01RefRow> = ps01_read_reference_rows(&fx.src)
         .into_iter()
-        .filter(|row| {
-            row.name
-                .as_deref()
-                .is_some_and(|name| name.starts_with("refs/remotes/"))
-        })
+        .filter(|row| row.kind == "Branch" && row.remote.is_some())
         .collect();
-    assert_eq!(rows.len(), 1, "expected 1 remote tracking row: {rows:?}");
-    assert_eq!(rows[0].name.as_deref(), Some("refs/remotes/dst/main"));
-    assert_eq!(rows[0].remote.as_deref(), Some("dst"));
+    assert!(
+        rows.is_empty(),
+        "anonymous bare-name push must not create remote tracking rows: {rows:?}"
+    );
 }
 
 #[test]
@@ -6141,6 +6454,7 @@ impl Ps02Fixture {
         extra_env: &[(&str, &str)],
     ) -> std::process::Output {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_libra"));
+        isolate_offline_libra_command(&mut cmd);
         cmd.args(args)
             .current_dir(cwd)
             .env("HOME", &self.home)
@@ -6469,7 +6783,7 @@ fn ps02_non_ff_json() -> serde_json::Value {
 fn ps02_all_non_ff__msg() {
     let fx = Ps02Fixture::new();
     fx.setup_non_ff();
-    let out = fx.run_libra(&["push", "--all", "../clean2"], &fx.src, &[]);
+    let out = fx.run_libra(&["push", "--atomic", "--all", "../clean2"], &fx.src, &[]);
     let lines = ps01_stderr_lines(&out);
     assert_eq!(
         lines.first().map(String::as_str),
@@ -6483,7 +6797,7 @@ fn ps02_all_non_ff__msg() {
 fn ps02_all_non_ff__code() {
     let fx = Ps02Fixture::new();
     fx.setup_non_ff();
-    let out = fx.run_libra(&["push", "--all", "../clean2"], &fx.src, &[]);
+    let out = fx.run_libra(&["push", "--atomic", "--all", "../clean2"], &fx.src, &[]);
     let lines = ps01_stderr_lines(&out);
     assert_eq!(
         lines.get(1).map(String::as_str),
@@ -6497,7 +6811,7 @@ fn ps02_all_non_ff__code() {
 fn ps02_all_non_ff__exit() {
     let fx = Ps02Fixture::new();
     fx.setup_non_ff();
-    let out = fx.run_libra(&["push", "--all", "../clean2"], &fx.src, &[]);
+    let out = fx.run_libra(&["push", "--atomic", "--all", "../clean2"], &fx.src, &[]);
     assert_eq!(
         out.status.code(),
         Some(128),
@@ -6511,7 +6825,7 @@ fn ps02_all_non_ff__exit() {
 fn ps02_all_non_ff__stdout() {
     let fx = Ps02Fixture::new();
     fx.setup_non_ff();
-    let out = fx.run_libra(&["push", "--all", "../clean2"], &fx.src, &[]);
+    let out = fx.run_libra(&["push", "--atomic", "--all", "../clean2"], &fx.src, &[]);
     assert!(out.stdout.is_empty(), "stdout={:?}", out.stdout);
 }
 
@@ -6521,11 +6835,11 @@ fn ps02_all_non_ff__state() {
     let fx = Ps02Fixture::new();
     fx.setup_non_ff();
     let before = fx.snapshot(&[fx.clean2.as_path()]);
-    let _out = fx.run_libra(&["push", "--all", "../clean2"], &fx.src, &[]);
+    let _out = fx.run_libra(&["push", "--atomic", "--all", "../clean2"], &fx.src, &[]);
     let after = fx.snapshot(&[fx.clean2.as_path()]);
     assert_eq!(
         before, after,
-        "non-ff refusal must not write b1 or mutate state"
+        "atomic non-ff refusal must not write b1 or mutate state"
     );
 }
 
@@ -6534,7 +6848,11 @@ fn ps02_all_non_ff__state() {
 fn ps02_all_non_ff__json() {
     let fx = Ps02Fixture::new();
     fx.setup_non_ff();
-    let out = fx.run_libra(&["--json", "push", "--all", "../clean2"], &fx.src, &[]);
+    let out = fx.run_libra(
+        &["--json", "push", "--atomic", "--all", "../clean2"],
+        &fx.src,
+        &[],
+    );
     let val: serde_json::Value = serde_json::from_slice(&out.stderr).expect("valid json");
     assert_eq!(val, ps02_non_ff_json());
 }
@@ -6544,7 +6862,11 @@ fn ps02_all_non_ff__json() {
 fn ps02_all_non_ff__machine_lines() {
     let fx = Ps02Fixture::new();
     fx.setup_non_ff();
-    let out = fx.run_libra(&["--machine", "push", "--all", "../clean2"], &fx.src, &[]);
+    let out = fx.run_libra(
+        &["--machine", "push", "--atomic", "--all", "../clean2"],
+        &fx.src,
+        &[],
+    );
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(stderr.lines().count(), 1, "stderr={stderr:?}");
 }
@@ -6554,7 +6876,11 @@ fn ps02_all_non_ff__machine_lines() {
 fn ps02_all_non_ff__machine_json() {
     let fx = Ps02Fixture::new();
     fx.setup_non_ff();
-    let out = fx.run_libra(&["--machine", "push", "--all", "../clean2"], &fx.src, &[]);
+    let out = fx.run_libra(
+        &["--machine", "push", "--atomic", "--all", "../clean2"],
+        &fx.src,
+        &[],
+    );
     let val: serde_json::Value = serde_json::from_slice(&out.stderr).expect("valid json");
     assert_eq!(val, ps02_non_ff_json());
 }
@@ -6564,7 +6890,7 @@ fn ps02_all_non_ff__machine_json() {
 fn ps02_all_non_ff__hint() {
     let fx = Ps02Fixture::new();
     fx.setup_non_ff();
-    let out = fx.run_libra(&["push", "--all", "../clean2"], &fx.src, &[]);
+    let out = fx.run_libra(&["push", "--atomic", "--all", "../clean2"], &fx.src, &[]);
     let hints: Vec<String> = ps01_stderr_lines(&out)
         .into_iter()
         .filter(|l| l.starts_with("Hint: "))
@@ -7104,35 +7430,9 @@ fn ps02_git_partial_retry_converges() {
 // Issue #531 PS-03: `-u` / `--set-upstream` with `--all`/`--branches`
 // ===========================================================================
 
-ps02_refusal_gates!(U {
-    msg_fn: ps03_set_upstream_no_repo__msg,
-    code_fn: ps03_set_upstream_no_repo__code,
-    exit_fn: ps03_set_upstream_no_repo__exit,
-    stdout_fn: ps03_set_upstream_no_repo__stdout,
-    state_fn: ps03_set_upstream_no_repo__state,
-    json_fn: ps03_set_upstream_no_repo__json,
-    machine_lines_fn: ps03_set_upstream_no_repo__machine_lines,
-    machine_json_fn: ps03_set_upstream_no_repo__machine_json,
-    argv: &["push", "-u"],
-    severity: "error",
-    prefix: "error: ",
-    msg: "--set-upstream requires a repository unless --all/--branches is given",
-});
-
-ps02_refusal_gates!(U {
-    msg_fn: ps03_all_anonymous__msg,
-    code_fn: ps03_all_anonymous__code,
-    exit_fn: ps03_all_anonymous__exit,
-    stdout_fn: ps03_all_anonymous__stdout,
-    state_fn: ps03_all_anonymous__state,
-    json_fn: ps03_all_anonymous__json,
-    machine_lines_fn: ps03_all_anonymous__machine_lines,
-    machine_json_fn: ps03_all_anonymous__machine_json,
-    argv: &["push", "-u", "--all", "../dst"],
-    severity: "error",
-    prefix: "error: ",
-    msg: "--set-upstream with --all/--branches requires a configured remote",
-});
+// `DEFER-PS-06` and `DEFER-PS-09` lifted the old refusals on `push -u` without
+// repository and `push -u --all <anonymous-target>` — verified in the
+// `cfp02_ac3_*` integration tests below.
 
 const PS03_UPSTREAM_TXN_FAIL_MSG: &str = "failed to update local tracking ref: LIBRA_TEST_BRANCH_FAIL_UPSTREAM_WRITE failpoint (branch b2)";
 
@@ -7286,7 +7586,7 @@ fn ps03_upstream_txn_fails__machine_json() {
 }
 
 #[test]
-fn ps03_all_bare_anonymous_msg() {
+fn ps03_all_bare_anonymous_sets_upstreams_atomically() {
     let fx = Ps02Fixture::new();
     let bare_dst = fx.src.join("dst");
     assert!(
@@ -7295,11 +7595,25 @@ fn ps03_all_bare_anonymous_msg() {
             .success()
     );
     let out = fx.run_libra(&["push", "-u", "--all", "dst"], &fx.src, &[]);
-    let lines = ps01_stderr_lines(&out);
-    assert_eq!(
-        lines.first().map(String::as_str),
-        Some("error: --set-upstream with --all/--branches requires a configured remote"),
-        "stderr={lines:?}"
+    assert_cli_success(&out, "push -u --all dst (anonymous bare name)");
+    let cfg = ps03_branch_config_lines(&fx);
+    for branch in ["b1", "b2", "main"] {
+        assert!(
+            cfg.contains(&format!("branch.{branch}.remote=dst")),
+            "missing branch.{branch}.remote=dst in {cfg:?}"
+        );
+        assert!(
+            cfg.contains(&format!("branch.{branch}.merge=refs/heads/{branch}")),
+            "missing branch.{branch}.merge in {cfg:?}"
+        );
+    }
+    let tracking_rows: Vec<Ps01RefRow> = ps01_read_reference_rows(&fx.src)
+        .into_iter()
+        .filter(|row| row.kind == "Branch" && row.remote.is_some())
+        .collect();
+    assert!(
+        tracking_rows.is_empty(),
+        "anonymous push -u --all must not create synthetic refs/remotes rows: {tracking_rows:?}"
     );
 }
 
@@ -8621,4 +8935,1408 @@ async fn receive_pack_advertisement_eof_is_read_only() {
             "namespaced EOF after advertisement must write zero refs: {ns_refs:?}"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// CFP-03, CFP-04, CFP-20: push defaults, HEAD/tag/+refspecs, --signed,
+// --receive-pack / push-cert hooks, remote groups, and --atomic --mirror
+// ---------------------------------------------------------------------------
+
+fn cfp_init_local_repo_with_commit(dir: &std::path::Path, file: &str, content: &str) {
+    fs::create_dir_all(dir).expect("mkdir local repo");
+    init_repo_via_cli(dir);
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "CFP Push"], dir),
+        "user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "cfp@example.com"], dir),
+        "user.email",
+    );
+    fs::write(dir.join(file), content).expect("write fixture file");
+    assert_cli_success(&run_libra_command(&["add", file], dir), "add file");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "initial", "--no-verify"], dir),
+        "commit initial",
+    );
+}
+
+fn cfp_commit_file(dir: &std::path::Path, file: &str, content: &str, msg: &str) {
+    fs::write(dir.join(file), content).expect("write file");
+    assert_cli_success(&run_libra_command(&["add", file], dir), "add file");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", msg, "--no-verify"], dir),
+        msg,
+    );
+}
+
+fn cfp_show_ref_oid(repo: &std::path::Path, refname: &str) -> Option<String> {
+    let out = run_libra_command(&["show-ref", "--verify", refname], repo);
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .next()
+        .map(str::to_string)
+}
+
+/// CFP-03 AC1: `push <remote>` without refspecs honors `push.default`
+/// (`simple`, `current`, `upstream`, `matching`, `nothing`) and
+/// `push --force-with-lease <remote>` works without an explicit refspec.
+#[test]
+fn cfp03_push_default_modes_and_force_with_lease_no_refspec() {
+    let tmp = TempDir::new().expect("tempdir");
+    let bare = tmp.path().join("upstream.git");
+    let src = tmp.path().join("src");
+    fs::create_dir_all(&bare).expect("mkdir bare");
+    assert_cli_success(
+        &run_libra_command(&["init", "--bare", bare.to_str().unwrap()], tmp.path()),
+        "init bare",
+    );
+    cfp_init_local_repo_with_commit(&src, "a.txt", "one\n");
+    assert_cli_success(
+        &run_libra_command(&["remote", "add", "origin", bare.to_str().unwrap()], &src),
+        "remote add origin",
+    );
+
+    // 1. Default `simple` with no upstream fails.
+    let no_up = run_libra_command(&["push", "origin"], &src);
+    assert!(!no_up.status.success(), "simple without upstream must fail");
+
+    // 2. `push.default = current` pushes `main` without upstream.
+    assert_cli_success(
+        &run_libra_command(&["config", "push.default", "current"], &src),
+        "set push.default=current",
+    );
+    assert_cli_success(
+        &run_libra_command(&["push", "origin"], &src),
+        "push origin with push.default=current",
+    );
+    let main_oid = cfp_show_ref_oid(&src, "refs/heads/main").expect("local main");
+    assert_eq!(cfp_show_ref_oid(&bare, "refs/heads/main"), Some(main_oid));
+
+    // 3. `push.default = nothing` rejects repository-only push.
+    assert_cli_success(
+        &run_libra_command(&["config", "push.default", "nothing"], &src),
+        "set push.default=nothing",
+    );
+    let nothing = run_libra_command(&["push", "origin"], &src);
+    assert!(!nothing.status.success(), "push.default=nothing must fail");
+
+    // 4. `push.default = upstream` pushes renamed tracking branch to upstream name.
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "local-topic"], &src),
+        "create local-topic",
+    );
+    assert_cli_success(
+        &run_libra_command(&["push", "-u", "origin", "local-topic:remote-topic"], &src),
+        "push -u local-topic:remote-topic",
+    );
+    cfp_commit_file(&src, "topic.txt", "two\n", "topic commit");
+    let topic_oid = cfp_show_ref_oid(&src, "refs/heads/local-topic").expect("local-topic");
+
+    // Under `simple` centralized, mismatched name fails!
+    assert_cli_success(
+        &run_libra_command(&["config", "push.default", "simple"], &src),
+        "set push.default=simple",
+    );
+    let mismatch = run_libra_command(&["push", "origin"], &src);
+    assert!(
+        !mismatch.status.success(),
+        "simple centralized push must fail when local and upstream names differ"
+    );
+
+    // Under `upstream`, it pushes `local-topic` to `refs/heads/remote-topic`!
+    assert_cli_success(
+        &run_libra_command(&["config", "push.default", "upstream"], &src),
+        "set push.default=upstream",
+    );
+    assert_cli_success(
+        &run_libra_command(&["push", "origin"], &src),
+        "push origin with push.default=upstream",
+    );
+    assert_eq!(
+        cfp_show_ref_oid(&bare, "refs/heads/remote-topic"),
+        Some(topic_oid)
+    );
+
+    // 5. `push.default = matching` pushes all branches matching remote names.
+    assert_cli_success(&run_libra_command(&["switch", "main"], &src), "switch main");
+    cfp_commit_file(&src, "a.txt", "two\n", "advance main");
+    let main_oid_2 = cfp_show_ref_oid(&src, "refs/heads/main").expect("main 2");
+    assert_cli_success(
+        &run_libra_command(&["config", "push.default", "matching"], &src),
+        "set push.default=matching",
+    );
+    assert_cli_success(
+        &run_libra_command(&["push", "origin"], &src),
+        "push origin with push.default=matching",
+    );
+    assert_eq!(
+        cfp_show_ref_oid(&bare, "refs/heads/main"),
+        Some(main_oid_2.clone())
+    );
+
+    // 6. `push --force-with-lease origin` without refspec succeeds after rewriting history
+    //    when remote-tracking ref matches remote tip (`t/t5533-push-cas.sh`).
+    assert_cli_success(
+        &run_libra_command(&["config", "push.default", "simple"], &src),
+        "set push.default=simple",
+    );
+    assert_cli_success(
+        &run_libra_command(&["push", "-u", "origin", "main"], &src),
+        "set main upstream",
+    );
+    assert_cli_success(
+        &run_libra_command(&["fetch", "origin"], &src),
+        "fetch origin",
+    );
+    assert_cli_success(
+        &run_libra_command(&["reset", "--hard", "HEAD~1"], &src),
+        "reset main back 1 commit",
+    );
+    cfp_commit_file(&src, "rewritten.txt", "rewritten\n", "rewritten main");
+    let rewritten_oid = cfp_show_ref_oid(&src, "refs/heads/main").expect("rewritten main");
+    assert_ne!(rewritten_oid, main_oid_2);
+    assert_cli_success(
+        &run_libra_command(&["push", "--force-with-lease", "origin"], &src),
+        "push --force-with-lease origin without refspec",
+    );
+    assert_eq!(
+        cfp_show_ref_oid(&bare, "refs/heads/main"),
+        Some(rewritten_oid)
+    );
+}
+
+/// CFP-03 AC2, AC3, AC4:
+/// - `push -u <remote> :<branch>` deletes the remote branch (`TC-2156`)
+/// - `push -u <remote> HEAD`, `push <remote> HEAD:<dst>`, detached `HEAD:<dst>` (`TC-2146`)
+/// - `push <remote> tag <name>` and `push --delete <remote> tag <name>` (`TC-2148`)
+#[test]
+fn cfp03_push_head_tag_shorthands_and_set_upstream_delete() {
+    let tmp = TempDir::new().expect("tempdir");
+    let bare = tmp.path().join("upstream.git");
+    let src = tmp.path().join("src");
+    fs::create_dir_all(&bare).expect("mkdir bare");
+    assert_cli_success(
+        &run_libra_command(&["init", "--bare", bare.to_str().unwrap()], tmp.path()),
+        "init bare",
+    );
+    cfp_init_local_repo_with_commit(&src, "f.txt", "hello\n");
+    assert_cli_success(
+        &run_libra_command(&["remote", "add", "upstream", bare.to_str().unwrap()], &src),
+        "remote add upstream",
+    );
+
+    // 1. `push -u upstream HEAD` creates `refs/heads/main` and sets upstream!
+    assert_cli_success(
+        &run_libra_command(&["push", "-u", "upstream", "HEAD"], &src),
+        "push -u upstream HEAD",
+    );
+    let main_oid = cfp_show_ref_oid(&src, "refs/heads/main").expect("local main");
+    assert_eq!(
+        cfp_show_ref_oid(&bare, "refs/heads/main"),
+        Some(main_oid.clone())
+    );
+    assert_eq!(
+        String::from_utf8_lossy(
+            &run_libra_command(&["config", "get", "branch.main.remote"], &src).stdout
+        )
+        .trim(),
+        "upstream"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(
+            &run_libra_command(&["config", "get", "branch.main.merge"], &src).stdout
+        )
+        .trim(),
+        "refs/heads/main"
+    );
+
+    // 2. `push upstream HEAD:topic_2` then `push -u upstream :topic_2` deletes it cleanly.
+    assert_cli_success(
+        &run_libra_command(&["push", "upstream", "HEAD:topic_2"], &src),
+        "push upstream HEAD:topic_2",
+    );
+    assert_eq!(
+        cfp_show_ref_oid(&bare, "refs/heads/topic_2"),
+        Some(main_oid.clone())
+    );
+    assert_cli_success(
+        &run_libra_command(&["push", "-u", "upstream", ":topic_2"], &src),
+        "push -u upstream :topic_2",
+    );
+    assert_eq!(cfp_show_ref_oid(&bare, "refs/heads/topic_2"), None);
+
+    // 3. Detached `HEAD:<dst>` succeeds, bare detached `HEAD` fails cleanly.
+    assert_cli_success(
+        &run_libra_command(&["checkout", "--detach", "HEAD"], &src),
+        "detach HEAD",
+    );
+    let bare_detached = run_libra_command(&["push", "upstream", "HEAD"], &src);
+    assert!(
+        !bare_detached.status.success(),
+        "detached bare HEAD push must fail"
+    );
+    assert_cli_success(
+        &run_libra_command(&["push", "upstream", "HEAD:from-detached"], &src),
+        "push upstream HEAD:from-detached",
+    );
+    assert_eq!(
+        cfp_show_ref_oid(&bare, "refs/heads/from-detached"),
+        Some(main_oid.clone())
+    );
+    assert_cli_success(&run_libra_command(&["switch", "main"], &src), "switch main");
+
+    // 4. `push upstream tag v1.0` and `push --delete upstream tag v1.0`.
+    assert_cli_success(
+        &run_libra_command(&["tag", "v1.0"], &src),
+        "create tag v1.0",
+    );
+    assert_cli_success(
+        &run_libra_command(&["push", "upstream", "tag", "v1.0"], &src),
+        "push upstream tag v1.0",
+    );
+    assert_eq!(
+        cfp_show_ref_oid(&bare, "refs/tags/v1.0"),
+        Some(main_oid.clone())
+    );
+    assert_cli_success(
+        &run_libra_command(&["push", "--delete", "upstream", "tag", "v1.0"], &src),
+        "push --delete upstream tag v1.0",
+    );
+    assert_eq!(cfp_show_ref_oid(&bare, "refs/tags/v1.0"), None);
+
+    // 5. Trailing lone `tag` still pushes a branch named `tag` without crashing.
+    assert_cli_success(&run_libra_command(&["branch", "tag"], &src), "branch tag");
+    assert_cli_success(
+        &run_libra_command(&["push", "upstream", "tag"], &src),
+        "push upstream tag (branch named tag)",
+    );
+    assert_eq!(cfp_show_ref_oid(&bare, "refs/heads/tag"), Some(main_oid));
+}
+
+/// CFP-04 AC2 (`TC-2157`):
+/// Leading `+` refspecs (`+noff`, `+src:dst`, `+refs/heads/*:refs/heads/*`)
+/// grant per-ref force updates without weakening non-forced sibling refspecs.
+#[test]
+fn cfp04_push_per_ref_plus_force_refspecs() {
+    let tmp = TempDir::new().expect("tempdir");
+    let bare = tmp.path().join("remote.git");
+    let src = tmp.path().join("src");
+    fs::create_dir_all(&bare).expect("mkdir bare");
+    assert_cli_success(
+        &run_libra_command(&["init", "--bare", bare.to_str().unwrap()], tmp.path()),
+        "init bare",
+    );
+    cfp_init_local_repo_with_commit(&src, "base.txt", "base\n");
+    assert_cli_success(
+        &run_libra_command(&["remote", "add", "origin", bare.to_str().unwrap()], &src),
+        "remote add origin",
+    );
+
+    // Create two branches `noff` and `other`, advance both, push to remote.
+    assert_cli_success(&run_libra_command(&["switch", "-c", "noff"], &src), "noff");
+    cfp_commit_file(&src, "noff.txt", "v1\n", "noff v1");
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "other", "main"], &src),
+        "other",
+    );
+    cfp_commit_file(&src, "other.txt", "v1\n", "other v1");
+    assert_cli_success(
+        &run_libra_command(&["push", "origin", "main", "noff", "other"], &src),
+        "initial push",
+    );
+
+    // Rewrite BOTH `noff` and `other` so both are non-ff relative to remote.
+    assert_cli_success(&run_libra_command(&["switch", "noff"], &src), "switch noff");
+    assert_cli_success(
+        &run_libra_command(&["reset", "--hard", "main"], &src),
+        "reset noff",
+    );
+    cfp_commit_file(&src, "noff.txt", "v2-diverged\n", "noff diverged");
+    let noff_new = cfp_show_ref_oid(&src, "refs/heads/noff").expect("noff new");
+
+    assert_cli_success(
+        &run_libra_command(&["switch", "other"], &src),
+        "switch other",
+    );
+    assert_cli_success(
+        &run_libra_command(&["reset", "--hard", "main"], &src),
+        "reset other",
+    );
+    cfp_commit_file(&src, "other.txt", "v2-diverged\n", "other diverged");
+    let other_new = cfp_show_ref_oid(&src, "refs/heads/other").expect("other new");
+
+    // Plain `push origin noff` must fail (non-ff).
+    assert!(
+        !run_libra_command(&["push", "origin", "noff"], &src)
+            .status
+            .success(),
+        "non-ff push without + must fail"
+    );
+
+    // Mixed `push origin +noff other` must fail because `other` is NOT forced.
+    let mixed = run_libra_command(&["push", "origin", "+noff", "other"], &src);
+    assert!(
+        !mixed.status.success(),
+        "sibling non-forced refspec `other` must still reject non-ff"
+    );
+
+    // `push origin +noff` succeeds and force-updates `refs/heads/noff`.
+    assert_cli_success(
+        &run_libra_command(&["push", "origin", "+noff"], &src),
+        "push origin +noff",
+    );
+    assert_eq!(cfp_show_ref_oid(&bare, "refs/heads/noff"), Some(noff_new));
+
+    // `push origin +other:other` succeeds.
+    assert_cli_success(
+        &run_libra_command(&["push", "origin", "+other:other"], &src),
+        "push origin +other:other",
+    );
+    assert_eq!(
+        cfp_show_ref_oid(&bare, "refs/heads/other"),
+        Some(other_new.clone())
+    );
+
+    // Rewrite `other` again and force-update via `+refs/heads/*:refs/heads/*`.
+    assert_cli_success(
+        &run_libra_command(&["reset", "--hard", "main"], &src),
+        "reset other again",
+    );
+    cfp_commit_file(&src, "other.txt", "v3-wildcard\n", "other v3");
+    let other_v3 = cfp_show_ref_oid(&src, "refs/heads/other").expect("other v3");
+    assert_ne!(other_v3, other_new);
+    assert_cli_success(
+        &run_libra_command(&["push", "origin", "+refs/heads/*:refs/heads/*"], &src),
+        "push origin +refs/heads/*:refs/heads/*",
+    );
+    assert_eq!(cfp_show_ref_oid(&bare, "refs/heads/other"), Some(other_v3));
+}
+
+/// CFP-04 AC3 & AC4 (`TC-2150`, `TC-2155`, `t/t5534-push-signed.sh#13`):
+/// `--signed=true|false|if-asked|1|0|yes|no`, `--no-signed`, `--receive-pack` /
+/// `--exec` custom wrapper, push-cert generation & verification with `gpg.program`,
+/// `receive.certNonceSeed`, and `GIT_PUSH_CERT*` environment variables in target
+/// `pre-receive`, `update`, and `post-receive` hooks.
+#[cfg(unix)]
+#[test]
+fn cfp04_push_signed_modes_receive_pack_and_cert_hooks() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let bare = tmp.path().join("signed-target.git");
+    let src = tmp.path().join("src");
+    fs::create_dir_all(&bare).expect("mkdir bare");
+    assert_cli_success(
+        &run_libra_command(&["init", "--bare", bare.to_str().unwrap()], tmp.path()),
+        "init bare target",
+    );
+    cfp_init_local_repo_with_commit(&src, "doc.txt", "v1\n");
+    assert_cli_success(
+        &run_libra_command(&["remote", "add", "origin", bare.to_str().unwrap()], &src),
+        "remote add origin",
+    );
+
+    // 1. `--signed=bogus` rejected with exit 129.
+    let bogus = run_libra_command(&["push", "--signed=bogus", "origin", "main"], &src);
+    assert_eq!(
+        bogus.status.code(),
+        Some(129),
+        "bogus --signed must exit 129"
+    );
+
+    // 2. Without `receive.certNonceSeed`:
+    //    `--signed=true` fails; `--signed=if-asked` warns and pushes cleanly;
+    //    `--signed=false` / `--signed=0` / `--signed=no` / `--no-signed` push cleanly.
+    let signed_refused = run_libra_command(&["push", "--signed=true", "origin", "main"], &src);
+    assert!(
+        !signed_refused.status.success(),
+        "--signed=true without server push-cert support must fail"
+    );
+
+    let if_asked = run_libra_command(&["push", "--signed=if-asked", "origin", "main"], &src);
+    assert_cli_success(&if_asked, "--signed=if-asked fallback");
+    assert!(
+        String::from_utf8_lossy(&if_asked.stderr).contains("does not support"),
+        "expected warning on --signed=if-asked without server support"
+    );
+
+    for flag in ["--signed=false", "--signed=0", "--signed=no", "--no-signed"] {
+        cfp_commit_file(
+            &src,
+            "doc.txt",
+            &format!("body {flag}\n"),
+            &format!("commit for {flag}"),
+        );
+        assert_cli_success(
+            &run_libra_command(&["push", flag, "origin", "main"], &src),
+            flag,
+        );
+    }
+
+    // 3. Configure deterministic mock `gpg.program`, `receive.certNonceSeed`, and
+    //    `pre-receive` / `update` / `post-receive` hooks on target!
+    let mock_gpg = tmp.path().join("mock-gpg.sh");
+    fs::write(
+        &mock_gpg,
+        r#"#!/bin/sh
+mode="sign"
+for arg in "$@"; do
+  if [ "$arg" = "--verify" ]; then
+    mode="verify"
+  fi
+done
+if [ "$mode" = "sign" ]; then
+  cat >/dev/null
+  printf '%s\n' '[GNUPG:] SIG_CREATED D 1 8 00 1700000000 0123456789ABCDEF0123456789ABCDEF01234567' >&2
+  printf '%s\n' '-----BEGIN PGP SIGNATURE-----'
+  printf '%s\n' 'mock-signature-payload'
+  printf '%s\n' '-----END PGP SIGNATURE-----'
+  exit 0
+else
+  printf '%s\n' '[GNUPG:] GOODSIG 0123456789ABCDEF Test Signer <signer@example.com>'
+  printf '%s\n' '[GNUPG:] VALIDSIG 0123456789ABCDEF0123456789ABCDEF01234567 2026-12-07 1700000000 0 4 0 1 8 00 0123456789ABCDEF0123456789ABCDEF01234567'
+  exit 0
+fi
+"#,
+    )
+    .expect("write mock-gpg");
+    fs::set_permissions(&mock_gpg, fs::Permissions::from_mode(0o755)).expect("chmod mock-gpg");
+
+    assert_cli_success(
+        &run_libra_command(&["config", "gpg.program", mock_gpg.to_str().unwrap()], &src),
+        "set src gpg.program",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["config", "gpg.program", mock_gpg.to_str().unwrap()],
+            &bare,
+        ),
+        "set target gpg.program",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "receive.certNonceSeed", "cfp04-seed"], &bare),
+        "set target receive.certNonceSeed",
+    );
+
+    let hooks_dir = bare.join("hooks");
+    fs::create_dir_all(&hooks_dir).expect("mkdir target hooks");
+    let hook_log = tmp.path().join("hook-env.log");
+    for hook in ["pre-receive", "update", "post-receive"] {
+        let hook_path = hooks_dir.join(hook);
+        fs::write(
+            &hook_path,
+            format!(
+                "#!/bin/sh\nprintf '%s|CERT=%s|STATUS=%s|NONCE=%s|NONCE_STATUS=%s|SIGNER=%s|KEY=%s\\n' \
+                 '{hook}' \"$GIT_PUSH_CERT\" \"$GIT_PUSH_CERT_STATUS\" \"$GIT_PUSH_CERT_NONCE\" \
+                 \"$GIT_PUSH_CERT_NONCE_STATUS\" \"$GIT_PUSH_CERT_SIGNER\" \"$GIT_PUSH_CERT_KEY\" >> '{}'\nexit 0\n",
+                hook_log.display()
+            ),
+        )
+        .expect("write hook");
+        fs::set_permissions(&hook_path, fs::Permissions::from_mode(0o755)).expect("chmod hook");
+    }
+
+    // 4. Signed push via local Libra path exercises in-process cert verify + hooks!
+    cfp_commit_file(&src, "doc.txt", "signed-local\n", "signed local");
+    assert_cli_success(
+        &run_libra_command(&["push", "--signed=yes", "origin", "main"], &src),
+        "push --signed=yes origin main",
+    );
+    let logged = fs::read_to_string(&hook_log).expect("read hook log");
+    for hook in ["pre-receive", "update", "post-receive"] {
+        assert!(
+            logged.lines().any(|l| {
+                l.starts_with(&format!("{hook}|CERT="))
+                    && l.contains("|STATUS=G|")
+                    && l.contains("|NONCE_STATUS=OK|")
+                    && l.contains("|SIGNER=Test Signer <signer@example.com>|")
+                    && l.contains("|KEY=0123456789ABCDEF")
+            }),
+            "hook {hook} missing expected GIT_PUSH_CERT* env vars:\n{logged}"
+        );
+    }
+
+    // 5. Custom `--receive-pack` / `--exec` wrapper invoking `libra receive-pack`
+    //    verifies wire push-cert transport through `receive_pack.rs`!
+    let wrapper_log = tmp.path().join("wrapper.log");
+    let wrapper = tmp.path().join("receive-pack-wrapper.sh");
+    let libra_bin = env!("CARGO_BIN_EXE_libra");
+    fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\necho \"INVOKED:$*\" >> '{}'\nexec '{}' receive-pack \"$@\"\n",
+            wrapper_log.display(),
+            libra_bin
+        ),
+    )
+    .expect("write receive-pack wrapper");
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).expect("chmod wrapper");
+
+    fs::write(&hook_log, "").expect("clear hook log");
+    cfp_commit_file(&src, "doc.txt", "signed-wire\n", "signed wire");
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "push",
+                "--signed=1",
+                &format!("--exec={}", wrapper.display()),
+                "origin",
+                "main",
+            ],
+            &src,
+        ),
+        "push --signed=1 --exec=<wrapper> origin main",
+    );
+    let wrapper_out = fs::read_to_string(&wrapper_log).expect("read wrapper log");
+    assert!(
+        wrapper_out.contains("INVOKED:"),
+        "custom --exec receive-pack wrapper must be invoked: {wrapper_out}"
+    );
+    let wire_logged = fs::read_to_string(&hook_log).expect("read wire hook log");
+    for hook in ["pre-receive", "update", "post-receive"] {
+        assert!(
+            wire_logged.lines().any(|l| {
+                l.starts_with(&format!("{hook}|CERT="))
+                    && l.contains("|STATUS=G|")
+                    && l.contains("|NONCE_STATUS=OK|")
+            }),
+            "receive-pack wire hook {hook} missing expected GIT_PUSH_CERT* vars:\n{wire_logged}"
+        );
+    }
+}
+
+/// CFP-20 AC1, AC2, AC3 (`TC-2145`, `TC-2158`, `t/t5543-atomic-push.sh#17`):
+/// - `remotes.<group>` fans out sequential pushes across member remotes
+/// - `push --atomic <group>` refuses cleanly with diagnostic mentioning `atomic`
+///   and leaves ALL member remotes untouched
+/// - `push --atomic --mirror <bare>` mirrors all branches + tags atomically, and
+///   `--prune` + negative refspec `^refs/heads/keep` preserves `keep` while pruning deleted refs.
+#[test]
+fn cfp20_push_remote_group_atomic_mirror_and_prune_negative_refspecs() {
+    let tmp = TempDir::new().expect("tempdir");
+    let r1 = tmp.path().join("r1.git");
+    let r2 = tmp.path().join("r2.git");
+    let mirror = tmp.path().join("mirror.git");
+    let src = tmp.path().join("src");
+    fs::create_dir_all(&r1).expect("mkdir r1");
+    fs::create_dir_all(&r2).expect("mkdir r2");
+    fs::create_dir_all(&mirror).expect("mkdir mirror");
+
+    for bare in [&r1, &r2, &mirror] {
+        assert_cli_success(
+            &run_libra_command(&["init", "--bare", bare.to_str().unwrap()], tmp.path()),
+            "init bare",
+        );
+    }
+    cfp_init_local_repo_with_commit(&src, "a.txt", "one\n");
+    assert_cli_success(
+        &run_libra_command(&["remote", "add", "r1", r1.to_str().unwrap()], &src),
+        "remote add r1",
+    );
+    assert_cli_success(
+        &run_libra_command(&["remote", "add", "r2", r2.to_str().unwrap()], &src),
+        "remote add r2",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "remotes.mygroup", "r1 r2"], &src),
+        "set remotes.mygroup",
+    );
+
+    // 1. `push --atomic mygroup main` refuses with `atomic` diagnostic and touches neither remote!
+    let atomic_group = run_libra_command(&["push", "--atomic", "mygroup", "main"], &src);
+    assert!(
+        !atomic_group.status.success(),
+        "push --atomic on remote group must fail"
+    );
+    let stderr = String::from_utf8_lossy(&atomic_group.stderr);
+    assert!(
+        stderr.to_ascii_lowercase().contains("atomic"),
+        "expected diagnostic mentioning 'atomic', got:\n{stderr}"
+    );
+    assert_eq!(cfp_show_ref_oid(&r1, "refs/heads/main"), None);
+    assert_eq!(cfp_show_ref_oid(&r2, "refs/heads/main"), None);
+
+    // 2. Non-atomic `push mygroup main` pushes to BOTH r1 and r2!
+    let group_ok = run_libra_command(&["push", "mygroup", "main"], &src);
+    assert_cli_success(&group_ok, "push mygroup main");
+    let main_oid = cfp_show_ref_oid(&src, "refs/heads/main").expect("local main");
+    assert_eq!(
+        cfp_show_ref_oid(&r1, "refs/heads/main"),
+        Some(main_oid.clone())
+    );
+    assert_eq!(
+        cfp_show_ref_oid(&r2, "refs/heads/main"),
+        Some(main_oid.clone())
+    );
+
+    // 3. `push --atomic --mirror <bare>` mirrors all branches & tags atomically (`TC-2158`).
+    assert_cli_success(&run_libra_command(&["branch", "keep"], &src), "branch keep");
+    assert_cli_success(
+        &run_libra_command(&["branch", "stale"], &src),
+        "branch stale",
+    );
+    assert_cli_success(&run_libra_command(&["tag", "v1"], &src), "tag v1");
+    assert_cli_success(
+        &run_libra_command(
+            &["push", "--atomic", "--mirror", mirror.to_str().unwrap()],
+            &src,
+        ),
+        "push --atomic --mirror",
+    );
+    assert_eq!(
+        cfp_show_ref_oid(&mirror, "refs/heads/main"),
+        Some(main_oid.clone())
+    );
+    assert_eq!(
+        cfp_show_ref_oid(&mirror, "refs/heads/keep"),
+        Some(main_oid.clone())
+    );
+    assert_eq!(
+        cfp_show_ref_oid(&mirror, "refs/heads/stale"),
+        Some(main_oid.clone())
+    );
+    assert_eq!(
+        cfp_show_ref_oid(&mirror, "refs/tags/v1"),
+        Some(main_oid.clone())
+    );
+
+    // 4. Delete both `keep` and `stale` locally, then `--prune` with negative refspec
+    //    `^refs/heads/keep` -> `stale` is pruned while `keep` is preserved!
+    assert_cli_success(
+        &run_libra_command(&["branch", "-D", "keep"], &src),
+        "delete local keep",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "-D", "stale"], &src),
+        "delete local stale",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "push",
+                "--prune",
+                mirror.to_str().unwrap(),
+                "refs/heads/*:refs/heads/*",
+                "^refs/heads/keep",
+            ],
+            &src,
+        ),
+        "push --prune with negative refspec",
+    );
+    assert_eq!(cfp_show_ref_oid(&mirror, "refs/heads/stale"), None);
+    assert_eq!(cfp_show_ref_oid(&mirror, "refs/heads/keep"), Some(main_oid));
+}
+
+/// Regression test for Codex Wave AE R1 P1 #1 (`local_push.rs`):
+/// When a local Libra target configures `core.hooksPath` pointing to a policy
+/// `pre-receive` hook, an unreadable/corrupt target config DB must fail the push
+/// closed rather than silently falling back to `.libra/hooks` and skipping the
+/// configured policy hook.
+#[cfg(all(unix, feature = "storage-sqlite"))]
+#[test]
+fn push_local_libra_fails_closed_when_target_config_corrupt_instead_of_skipping_hooks() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let config_home = home.join(".config");
+    fs::create_dir_all(&config_home).expect("mkdir config home");
+    let global_db = tmp.path().join("global.db");
+    let system_db = tmp.path().join("system.db");
+
+    let run_isolated = |args: &[&str], cwd: &Path, backend: Option<&str>| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_libra"));
+        isolate_offline_libra_command(&mut cmd);
+        cmd.current_dir(cwd)
+            .args(args)
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", &config_home)
+            .env("USERPROFILE", &home)
+            .env("LIBRA_CONFIG_GLOBAL_DB", &global_db)
+            .env("LIBRA_CONFIG_SYSTEM_DB", &system_db);
+        if let Some(b) = backend {
+            cmd.env("LIBRA_STORAGE_BACKEND", b);
+        } else {
+            cmd.env_remove("LIBRA_STORAGE_BACKEND");
+        }
+        cmd.output().expect("execute libra binary")
+    };
+
+    let src = tmp.path().join("src");
+    fs::create_dir_all(&src).expect("mkdir src");
+    assert_cli_success(&run_isolated(&["init"], &src, None), "init src");
+    assert_cli_success(
+        &run_isolated(&["config", "user.name", "Hook Tester"], &src, None),
+        "src user.name",
+    );
+    assert_cli_success(
+        &run_isolated(&["config", "user.email", "hook@example.com"], &src, None),
+        "src user.email",
+    );
+    fs::write(src.join("file.txt"), "hello\n").expect("write file.txt");
+    assert_cli_success(&run_isolated(&["add", "file.txt"], &src, None), "add");
+    assert_cli_success(
+        &run_isolated(&["commit", "-m", "initial", "--no-verify"], &src, None),
+        "commit",
+    );
+
+    let policy_hooks = tmp.path().join("policy-hooks");
+    fs::create_dir_all(&policy_hooks).expect("mkdir policy-hooks");
+    let policy_hook = policy_hooks.join("pre-receive");
+    fs::write(
+        &policy_hook,
+        "#!/bin/sh\necho 'policy hook rejected push' >&2\nexit 1\n",
+    )
+    .expect("write policy pre-receive");
+    fs::set_permissions(&policy_hook, fs::Permissions::from_mode(0o755))
+        .expect("chmod policy pre-receive");
+
+    let bare = tmp.path().join("bare-sqlite.git");
+    fs::create_dir_all(&bare).expect("mkdir bare");
+    assert_cli_success(
+        &run_isolated(
+            &["init", "--bare", bare.to_str().unwrap()],
+            tmp.path(),
+            Some("sqlite"),
+        ),
+        "init sqlite bare target",
+    );
+
+    // Plant an accepting fallback hook in the default `<bare>/hooks/pre-receive`
+    // that drops a marker if ever executed.
+    let fallback_marker = tmp.path().join("fallback-hook-ran.marker");
+    let default_hooks = bare.join("hooks");
+    fs::create_dir_all(&default_hooks).expect("mkdir default hooks");
+    let default_hook = default_hooks.join("pre-receive");
+    fs::write(
+        &default_hook,
+        format!("#!/bin/sh\ntouch '{}'\nexit 0\n", fallback_marker.display()),
+    )
+    .expect("write default pre-receive");
+    fs::set_permissions(&default_hook, fs::Permissions::from_mode(0o755))
+        .expect("chmod default pre-receive");
+
+    assert_cli_success(
+        &run_isolated(
+            &["config", "core.hooksPath", policy_hooks.to_str().unwrap()],
+            &bare,
+            Some("sqlite"),
+        ),
+        "configure core.hooksPath on bare target",
+    );
+    assert_cli_success(
+        &run_isolated(
+            &["remote", "add", "origin", bare.to_str().unwrap()],
+            &src,
+            None,
+        ),
+        "remote add origin",
+    );
+
+    // 1. Healthy target runs the `core.hooksPath` policy hook and declines the push.
+    let healthy = run_isolated(&["push", "origin", "main"], &src, None);
+    assert!(
+        !healthy.status.success(),
+        "healthy target policy hook must reject push"
+    );
+    assert!(
+        String::from_utf8_lossy(&healthy.stderr).contains("policy hook rejected push"),
+        "expected policy hook diagnostic, got:\n{}",
+        String::from_utf8_lossy(&healthy.stderr)
+    );
+    assert!(
+        !fallback_marker.exists(),
+        "default hooks dir must not execute when core.hooksPath is configured"
+    );
+
+    // 2. Corrupt target SQLite config DB (non-SQLite bytes) -> push MUST fail closed,
+    //    NEVER run the default fallback hook, and leave target refs untouched.
+    fs::write(bare.join("libra.db"), b"corrupt-sqlite-bytes").expect("corrupt bare libra.db");
+    let corrupt_out = run_isolated(&["push", "origin", "main"], &src, None);
+    assert!(
+        !corrupt_out.status.success(),
+        "push to target with corrupt config DB must fail closed"
+    );
+    assert!(
+        !fallback_marker.exists(),
+        "corrupt target config DB must never fall back to default hooks dir"
+    );
+}
+
+/// Regression test for Codex Wave AE R1 P1 #2 (`push.rs`):
+/// Reading `push.gpgSign` must fail closed on invalid/empty values or unreadable
+/// config databases instead of silently falling back to an unsigned push.
+#[test]
+fn push_gpg_sign_config_fails_closed_on_invalid_or_corrupt_config_without_unsigned_push() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let config_home = home.join(".config");
+    fs::create_dir_all(&config_home).expect("mkdir config home");
+    let global_db = tmp.path().join("global.db");
+    let system_db = tmp.path().join("system.db");
+
+    let run_isolated = |args: &[&str], cwd: &std::path::Path| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_libra"));
+        isolate_offline_libra_command(&mut cmd);
+        cmd.current_dir(cwd)
+            .args(args)
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", &config_home)
+            .env("USERPROFILE", &home)
+            .env("LIBRA_CONFIG_GLOBAL_DB", &global_db)
+            .env("LIBRA_CONFIG_SYSTEM_DB", &system_db);
+        cmd.output().expect("execute libra binary")
+    };
+
+    let bare = tmp.path().join("bare.git");
+    let src = tmp.path().join("src");
+    fs::create_dir_all(&bare).expect("mkdir bare");
+    fs::create_dir_all(&src).expect("mkdir src");
+    assert_cli_success(
+        &run_isolated(&["init", "--bare", bare.to_str().unwrap()], tmp.path()),
+        "init bare",
+    );
+    assert_cli_success(&run_isolated(&["init"], &src), "init src");
+    assert_cli_success(
+        &run_isolated(&["config", "user.name", "Sign Tester"], &src),
+        "user.name",
+    );
+    assert_cli_success(
+        &run_isolated(&["config", "user.email", "sign@example.com"], &src),
+        "user.email",
+    );
+    fs::write(src.join("a.txt"), "v1\n").expect("write a.txt");
+    assert_cli_success(&run_isolated(&["add", "a.txt"], &src), "add");
+    assert_cli_success(
+        &run_isolated(&["commit", "-m", "initial", "--no-verify"], &src),
+        "commit",
+    );
+    assert_cli_success(
+        &run_isolated(&["remote", "add", "origin", bare.to_str().unwrap()], &src),
+        "remote add origin",
+    );
+
+    let show_bare_main = || {
+        let out = run_isolated(&["show-ref", "--verify", "refs/heads/main"], &bare);
+        if out.status.success() {
+            String::from_utf8_lossy(&out.stdout)
+                .split_whitespace()
+                .next()
+                .map(str::to_string)
+        } else {
+            None
+        }
+    };
+
+    // 1. Invalid `push.gpgSign` string fails closed without pushing unsigned.
+    assert_cli_success(
+        &run_isolated(&["config", "push.gpgSign", "bogus"], &src),
+        "set push.gpgSign=bogus",
+    );
+    let bogus = run_isolated(&["push", "origin", "main"], &src);
+    assert_eq!(
+        bogus.status.code(),
+        Some(129),
+        "invalid push.gpgSign must exit 129, stderr:\n{}",
+        String::from_utf8_lossy(&bogus.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&bogus.stderr).contains("push.gpgSign"),
+        "expected push.gpgSign diagnostic, got:\n{}",
+        String::from_utf8_lossy(&bogus.stderr)
+    );
+    assert_eq!(
+        show_bare_main(),
+        None,
+        "must not push unsigned on invalid push.gpgSign"
+    );
+
+    // 2. Empty `push.gpgSign` fails closed without pushing unsigned.
+    assert_cli_success(
+        &run_isolated(&["config", "push.gpgSign", ""], &src),
+        "set push.gpgSign empty",
+    );
+    let empty = run_isolated(&["push", "origin", "main"], &src);
+    assert_eq!(
+        empty.status.code(),
+        Some(129),
+        "empty push.gpgSign must exit 129, stderr:\n{}",
+        String::from_utf8_lossy(&empty.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&empty.stderr).contains("push.gpgSign"),
+        "expected push.gpgSign diagnostic, got:\n{}",
+        String::from_utf8_lossy(&empty.stderr)
+    );
+    assert_eq!(
+        show_bare_main(),
+        None,
+        "must not push unsigned on empty push.gpgSign"
+    );
+
+    // 3. Lowercase `push.gpgsign=true` is enforced (fails because target lacks push-cert).
+    assert_cli_success(
+        &run_isolated(&["config", "--unset", "push.gpgSign"], &src),
+        "unset push.gpgSign",
+    );
+    assert_cli_success(
+        &run_isolated(&["config", "push.gpgsign", "true"], &src),
+        "set lowercase push.gpgsign=true",
+    );
+    let lower_true = run_isolated(&["push", "origin", "main"], &src);
+    assert!(
+        !lower_true.status.success(),
+        "lowercase push.gpgsign=true must refuse unsigned push when target lacks push-cert"
+    );
+    assert_eq!(
+        show_bare_main(),
+        None,
+        "must not push unsigned when push.gpgsign=true"
+    );
+
+    // 4. Unset local `push.gpgsign` and corrupt global config DB -> push MUST fail closed
+    //    instead of swallowing the config read error and pushing unsigned!
+    assert_cli_success(
+        &run_isolated(&["config", "--unset", "push.gpgsign"], &src),
+        "unset lowercase push.gpgsign",
+    );
+    fs::write(&global_db, b"corrupt-global-config-db").expect("corrupt global db");
+    let corrupt_global = run_isolated(&["push", "origin", "main"], &src);
+    assert!(
+        !corrupt_global.status.success(),
+        "push with corrupt global config DB must fail closed instead of pushing unsigned"
+    );
+    assert!(
+        String::from_utf8_lossy(&corrupt_global.stderr).contains("push.gpgSign"),
+        "expected push.gpgSign config read failure diagnostic, got:\n{}",
+        String::from_utf8_lossy(&corrupt_global.stderr)
+    );
+    assert_eq!(
+        show_bare_main(),
+        None,
+        "must not push unsigned when global config DB is corrupt"
+    );
+
+    // 5. Remove corrupt global DB and corrupt system config DB -> push MUST fail closed!
+    fs::remove_file(&global_db).expect("remove corrupt global db");
+    fs::write(&system_db, b"corrupt-system-config-db").expect("corrupt system db");
+    let corrupt_system = run_isolated(&["push", "origin", "main"], &src);
+    assert!(
+        !corrupt_system.status.success(),
+        "push with corrupt system config DB must fail closed instead of pushing unsigned"
+    );
+    assert!(
+        String::from_utf8_lossy(&corrupt_system.stderr).contains("push.gpgSign"),
+        "expected push.gpgSign config read failure diagnostic, got:\n{}",
+        String::from_utf8_lossy(&corrupt_system.stderr)
+    );
+    assert_eq!(
+        show_bare_main(),
+        None,
+        "must not push unsigned when system config DB is corrupt"
+    );
+
+    // 6. Once corrupt outer DBs are removed (genuinely absent), push succeeds cleanly.
+    fs::remove_file(&system_db).expect("remove corrupt system db");
+    assert_cli_success(
+        &run_isolated(&["push", "origin", "main"], &src),
+        "push with clean config succeeds",
+    );
+    assert!(
+        show_bare_main().is_some(),
+        "clean push must update bare target refs/heads/main"
+    );
+}
+
+// ===========================================================================
+// CFP-02 (#531): Partial push exit 1, --all on detached/empty repo,
+// push -u fallback & anonymous targets, and TTY/full progress lines
+// ===========================================================================
+
+#[test]
+fn cfp02_ac1_non_atomic_partial_push_updates_ff_rejects_non_ff_exits_1() {
+    let fx = Ps02Fixture::new();
+    fx.setup_non_ff();
+    let local_b1 = String::from_utf8_lossy(
+        &fx.run_libra(&["rev-parse", "refs/heads/b1"], &fx.src, &[])
+            .stdout,
+    )
+    .trim()
+    .to_string();
+    let remote_b2_before = fx
+        .git_refs_map(&fx.clean2)
+        .get("refs/heads/b2")
+        .cloned()
+        .expect("b2 on clean2");
+
+    let out = fx.run_libra(&["push", "--all", "../clean2"], &fx.src, &[]);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "non-atomic partial push must exit 1 (DEFER-PS-03); stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stdout.contains("b1 -> b1")
+            && stdout.contains("! [rejected]")
+            && stdout.contains("b2 -> b2 (non-fast-forward)"),
+        "stdout must show accepted b1 and rejected b2:\n{stdout}"
+    );
+    assert!(
+        stderr.contains("failed to push some refs"),
+        "stderr must report partial push failure:\n{stderr}"
+    );
+
+    let after_refs = fx.git_refs_map(&fx.clean2);
+    assert_eq!(
+        after_refs.get("refs/heads/b1").map(String::as_str),
+        Some(local_b1.as_str()),
+        "fast-forwardable ref b1 must be updated on remote during non-atomic partial push"
+    );
+    assert_eq!(
+        after_refs.get("refs/heads/b2").map(String::as_str),
+        Some(remote_b2_before.as_str()),
+        "non-fast-forward ref b2 must stay untouched on remote"
+    );
+
+    // Explicit multi-refspec non-atomic partial push behaves identically.
+    let fx2 = Ps02Fixture::new();
+    fx2.setup_non_ff();
+    let local_b1_2 = String::from_utf8_lossy(
+        &fx2.run_libra(&["rev-parse", "refs/heads/b1"], &fx2.src, &[])
+            .stdout,
+    )
+    .trim()
+    .to_string();
+    let out2 = fx2.run_libra(&["push", "../clean2", "b1", "b2"], &fx2.src, &[]);
+    assert_eq!(out2.status.code(), Some(1));
+    assert_eq!(
+        fx2.git_refs_map(&fx2.clean2)
+            .get("refs/heads/b1")
+            .map(String::as_str),
+        Some(local_b1_2.as_str())
+    );
+}
+
+#[test]
+fn cfp02_ac2_all_and_branches_on_detached_head_empty_repo_and_push_default() {
+    // 1. Detached HEAD with `remote.pushDefault` pushes all local branches via `--all` / `--branches`.
+    for flag in ["--all", "--branches"] {
+        let fx = Ps02Fixture::new();
+        let expected = fx.src_heads_map();
+        let target = if flag == "--all" {
+            &fx.clean
+        } else {
+            &fx.clean2
+        };
+        assert_cli_success(
+            &fx.run_libra(
+                &["remote", "add", "pushdest", target.to_str().unwrap()],
+                &fx.src,
+                &[],
+            ),
+            "remote add pushdest",
+        );
+        assert_cli_success(
+            &fx.run_libra(&["config", "remote.pushDefault", "pushdest"], &fx.src, &[]),
+            "set remote.pushDefault",
+        );
+        assert_cli_success(
+            &fx.run_libra(&["switch", "--detach", "HEAD"], &fx.src, &[]),
+            "detach HEAD",
+        );
+        let out = fx.run_libra(&["push", flag], &fx.src, &[]);
+        assert_cli_success(
+            &out,
+            &format!("detached push {flag} via remote.pushDefault"),
+        );
+        assert_eq!(fx.git_refs_map(target), expected);
+    }
+
+    // 2. Empty repo (unborn HEAD, zero local branches) with `origin` configured:
+    //    `libra push --all` / `--branches` succeeds cleanly (`Everything up-to-date`), no DetachedHead.
+    let tmp = TempDir::new().expect("tempdir");
+    let bare = tmp.path().join("bare.git");
+    let empty_repo = tmp.path().join("empty");
+    let git_init = std::process::Command::new("/usr/bin/git")
+        .args(["init", "-q", "--bare", bare.to_str().unwrap()])
+        .output()
+        .expect("git init bare");
+    assert!(git_init.status.success());
+    fs::create_dir_all(&empty_repo).unwrap();
+    assert_cli_success(&run_libra_command(&["init"], &empty_repo), "init empty");
+    assert_cli_success(
+        &run_libra_command(
+            &["remote", "add", "origin", bare.to_str().unwrap()],
+            &empty_repo,
+        ),
+        "remote add origin",
+    );
+    for flag in ["--all", "--branches"] {
+        let out = run_libra_command(&["push", flag], &empty_repo);
+        assert_cli_success(&out, &format!("empty repo push {flag}"));
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains("Everything up-to-date"),
+            "empty repo push {flag} should print Everything up-to-date; stdout:\n{stdout}"
+        );
+    }
+}
+
+#[test]
+fn cfp02_ac3_push_u_without_repo_and_anonymous_targets_tracking_parity() {
+    // 1. `libra push -u` without repository or `--all` uses `push.default=current` + default remote (`DEFER-PS-06`).
+    let fx = Ps02Fixture::new();
+    assert_cli_success(
+        &fx.run_libra(
+            &["remote", "add", "origin", fx.clean.to_str().unwrap()],
+            &fx.src,
+            &[],
+        ),
+        "remote add origin",
+    );
+    assert_cli_success(&fx.run_libra(&["switch", "b1"], &fx.src, &[]), "switch b1");
+    let out = fx.run_libra(&["-c", "push.default=current", "push", "-u"], &fx.src, &[]);
+    assert_cli_success(&out, "bare push -u with push.default=current");
+    let cfg = ps03_branch_config_lines(&fx);
+    assert!(cfg.contains("branch.b1.remote=origin"), "cfg={cfg:?}");
+    assert!(cfg.contains("branch.b1.merge=refs/heads/b1"), "cfg={cfg:?}");
+    // Configured remote DOES update local `refs/remotes/origin/b1` tracking row.
+    let origin_b1 = fx.run_libra(
+        &["rev-parse", "--verify", "refs/remotes/origin/b1"],
+        &fx.src,
+        &[],
+    );
+    assert_cli_success(&origin_b1, "configured remote tracking ref must exist");
+
+    // 2. `libra push -u --all ../clean2` (anonymous path) writes config atomically with zero bogus tracking rows (`DEFER-PS-09`/`10`).
+    let fx2 = Ps02Fixture::new();
+    let out2 = fx2.run_libra(&["push", "-u", "--all", "../clean2"], &fx2.src, &[]);
+    assert_cli_success(&out2, "push -u --all ../clean2");
+    let cfg2 = ps03_branch_config_lines(&fx2);
+    for branch in ["b1", "b2", "main"] {
+        assert!(
+            cfg2.contains(&format!("branch.{branch}.remote=../clean2")),
+            "cfg2={cfg2:?}"
+        );
+        assert!(
+            cfg2.contains(&format!("branch.{branch}.merge=refs/heads/{branch}")),
+            "cfg2={cfg2:?}"
+        );
+    }
+    let tracking_rows: Vec<Ps01RefRow> = ps01_read_reference_rows(&fx2.src)
+        .into_iter()
+        .filter(|row| row.kind == "Branch" && row.remote.is_some())
+        .collect();
+    assert!(
+        tracking_rows.is_empty(),
+        "anonymous path push -u --all must write config only (no refs/remotes rows): {tracking_rows:?}"
+    );
+}
+
+#[test]
+fn cfp02_ac4_push_progress_full_lines_tty_and_suppression() {
+    let fx = Ps04Fixture::new();
+    // 1. Explicit `--progress` on non-TTY emits all 5 Git progress phases (`DEFER-PS-07`).
+    let forced = fx.run_libra(&["push", "--progress", "../d", "main"], &fx.src);
+    assert_cli_success(&forced, "push --progress");
+    let stderr = String::from_utf8_lossy(&forced.stderr);
+    for expected in [
+        "Enumerating objects: 3, done.",
+        "Counting objects: 100% (3/3), done.",
+        "Compressing objects: 100% (3/3), done.",
+        "Writing objects: 100% (3/3), done.",
+        "Total 3 (delta 0), reused 0 (delta 0), pack-reused 0",
+    ] {
+        assert!(
+            stderr.lines().any(|line| line == expected),
+            "missing `{expected}` in stderr:\n{stderr}"
+        );
+    }
+
+    // 2. `--progress=text` (the same ProgressMode::Text used automatically on a TTY)
+    //    emits the progress lines without needing `--progress`, while `-q` and `--no-progress` suppress them.
+    let fx2 = Ps04Fixture::new();
+    let text_mode = fx2.run_libra(&["--progress=text", "push", "../d", "main"], &fx2.src);
+    assert_cli_success(&text_mode, "--progress=text push");
+    let text_stderr = String::from_utf8_lossy(&text_mode.stderr);
+    assert!(
+        text_stderr.contains("Enumerating objects:")
+            && text_stderr.contains("Counting objects:")
+            && text_stderr.contains("Compressing objects:")
+            && text_stderr.contains("Writing objects:")
+            && text_stderr.contains("Total "),
+        "ProgressMode::Text must emit full progress lines:\n{text_stderr}"
+    );
+
+    let fx3 = Ps04Fixture::new();
+    let quiet_text = fx3.run_libra(&["--progress=text", "push", "-q", "../d", "main"], &fx3.src);
+    assert_cli_success(&quiet_text, "--progress=text push -q");
+    let quiet_stderr = String::from_utf8_lossy(&quiet_text.stderr);
+    assert!(
+        !quiet_stderr.contains("Enumerating objects") && !quiet_stderr.contains("Writing objects"),
+        "-q must suppress automatic progress lines:\n{quiet_stderr}"
+    );
+
+    let fx4 = Ps04Fixture::new();
+    let no_prog = fx4.run_libra(
+        &["--progress=text", "push", "--no-progress", "../d", "main"],
+        &fx4.src,
+    );
+    assert_cli_success(&no_prog, "--progress=text push --no-progress");
+    let no_prog_stderr = String::from_utf8_lossy(&no_prog.stderr);
+    assert!(
+        !no_prog_stderr.contains("Enumerating objects")
+            && !no_prog_stderr.contains("Writing objects"),
+        "--no-progress must suppress automatic progress lines:\n{no_prog_stderr}"
+    );
+}
+
+#[test]
+fn push_mirror_tags_cli_rejection_writes_no_snapshot_or_operation_log() {
+    let repo = TempDir::new().expect("create temp repo");
+    assert_cli_success(
+        &libra_command(repo.path())
+            .args(["init", "--vault=false"])
+            .output()
+            .expect("init repo"),
+        "init repo",
+    );
+    assert_cli_success(
+        &libra_command(repo.path())
+            .args(["config", "user.name", "Test User"])
+            .output()
+            .expect("config user.name"),
+        "config user.name",
+    );
+    assert_cli_success(
+        &libra_command(repo.path())
+            .args(["config", "user.email", "test@example.com"])
+            .output()
+            .expect("config user.email"),
+        "config user.email",
+    );
+    fs::write(repo.path().join("a.txt"), "hello\n").expect("write a.txt");
+    assert_cli_success(
+        &libra_command(repo.path())
+            .args(["add", "a.txt"])
+            .output()
+            .expect("add a.txt"),
+        "add a.txt",
+    );
+    assert_cli_success(
+        &libra_command(repo.path())
+            .args(["commit", "-m", "initial", "--no-verify"])
+            .output()
+            .expect("commit initial"),
+        "commit initial",
+    );
+    assert_cli_success(
+        &libra_command(repo.path())
+            .args(["remote", "add", "origin", "https://example.com/repo.git"])
+            .output()
+            .expect("remote add origin"),
+        "remote add origin",
+    );
+
+    let objects_dir = repo.path().join(".libra/objects");
+    let before_objects = ps01_hash_tree(&objects_dir);
+    let before_op_log_out = libra_command(repo.path())
+        .args(["--json", "op", "log", "-n", "100"])
+        .output()
+        .expect("read op log before");
+    assert_cli_success(&before_op_log_out, "op log before");
+    let before_op_log: serde_json::Value =
+        serde_json::from_slice(&before_op_log_out.stdout).expect("parse op log json before");
+
+    for args in [
+        &["push", "--mirror", "--tags", "origin"][..],
+        &["push", "--tags"][..],
+        &["push", "--mirror"][..],
+        &["push", "--set-upstream", "origin", "main", "other"][..],
+        &["push", "origin", "a:b:c"][..],
+        &["push", "origin", "src:"][..],
+        &["push", "origin", ":bad..name"][..],
+        &["push", "origin", "refs/heads/*:refs/heads/main"][..],
+        &["push", "origin", "main:bad..name"][..],
+        &["push", "origin", "refs/libra/traces"][..],
+        &["push", "--signed=bogus", "origin", "main"][..],
+        &[
+            "push",
+            "origin",
+            "refs/heads/*:refs/heads/*",
+            "^refs/heads/secret:refs/heads/secret",
+        ][..],
+        &["push", "origin", "^refs/heads/*/*"][..],
+        &["push", "origin", "^bad..name"][..],
+        &["push", "origin", "refs/heads/*/*:refs/heads/*/*"][..],
+        &["push", "origin", "refs/libra/*:refs/libra/*"][..],
+        &["push", "origin", "refs/heads/bad..name:main"][..],
+        &["push", "origin", "bad..name"][..],
+    ] {
+        let out = libra_command(repo.path())
+            .args(args)
+            .output()
+            .expect("run rejected push");
+        assert_eq!(
+            out.status.code(),
+            Some(129),
+            "expected exit 129 for {args:?}, stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("LBR-CLI-002"),
+            "expected LBR-CLI-002 for {args:?}, got: {stderr}"
+        );
+
+        let mut json_args = vec!["--json"];
+        json_args.extend_from_slice(args);
+        let json_out = libra_command(repo.path())
+            .args(&json_args)
+            .output()
+            .expect("run rejected json push");
+        assert_eq!(json_out.status.code(), Some(129));
+        let err_json: serde_json::Value =
+            serde_json::from_slice(&json_out.stderr).unwrap_or_else(|e| {
+                panic!(
+                    "expected clean JSON stderr without warnings for {json_args:?} ({e}): {}",
+                    String::from_utf8_lossy(&json_out.stderr)
+                )
+            });
+        assert_eq!(err_json["error_code"], "LBR-CLI-002");
+        assert_eq!(err_json["exit_code"], 129);
+    }
+
+    let after_objects = ps01_hash_tree(&objects_dir);
+    assert_eq!(
+        after_objects, before_objects,
+        "exit-129 push CLI refusals must not write any pre-snapshot objects"
+    );
+
+    let after_op_log_out = libra_command(repo.path())
+        .args(["--json", "op", "log", "-n", "100"])
+        .output()
+        .expect("read op log after");
+    assert_cli_success(&after_op_log_out, "op log after");
+    let after_op_log: serde_json::Value =
+        serde_json::from_slice(&after_op_log_out.stdout).expect("parse op log json after");
+    assert_eq!(
+        after_op_log, before_op_log,
+        "exit-129 push CLI refusals must not append operation-log entries"
+    );
+
+    let repair_dir = repo.path().join(".libra/object-index-repair");
+    let repair_entries = ps01_hash_tree(&repair_dir);
+    assert!(
+        repair_entries.is_empty(),
+        "exit-129 push CLI refusals must leave zero object-index-repair markers: {repair_entries:?}"
+    );
 }

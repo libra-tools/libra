@@ -209,7 +209,11 @@ rule, recording `remote.<name>.partialclonefilter=sparse:oid=<rev>:<path>`; a fi
 blob is then fetched on demand from the promisor remote; that on-demand fetch reports
 `Receiving objects` like any other transfer, following the global `--progress` setting
 (`auto` draws it only on a terminal, `text` always, `none` never). When the source does not advertise the `filter` capability the clone falls back to a
-full clone (no promisor rows are recorded). Network filter negotiation is not implemented yet. `--shallow-since`
+full clone (no promisor rows are recorded). For local transfers (`LocalClient`) as well as
+`libra upload-pack` servers, repository `uploadpack.allowfilter`, `uploadpackfilter.allow`,
+`uploadpackfilter.<type>.allow`, and `uploadpackfilter.tree.maxDepth` rules are enforced
+when configured (remaining permissive for direct local clones only when no policy key is set);
+lazy promisor object fetches read strict cascaded `promisor.quiet=true|false` (`R261209-02`). `--shallow-since`
 and `--shallow-exclude` bound shallow history by date or excluded ref, but
 **Libra's fetch uses only `--depth` to request a new shallow cutoff**, so those two
 are accepted but **ignored, with a warning**. Without `--depth`, Libra fetches the
@@ -227,14 +231,13 @@ libra clone --shallow-since "2 weeks ago" git@github.com:user/repo.git
 Initialise a cone-mode sparse checkout during the clone: only the top-level files
 are materialised (the index is narrowed before anything is written, so a
 `--filter=blob:none` clone fetches only those blobs), while every deeper path stays in the index with the
-skip-worktree bit set (`libra ls-files -t` shows them as `S`). The clone records
-`core.sparseCheckout=true` and `core.sparseCheckoutCone=true`; cone rule files and
-rule management are not implemented yet, and the checkout-family commands
-(`checkout`, `switch`, `reset`, `restore`, `merge`, `pull`, `rebase`,
-`cherry-pick`, `stash`) fail closed with `LBR-UNSUPPORTED-001` in such a
-repository, except for `merge` of the directory-rename shape (our side moved a
-whole directory, their side only added files), which applies the rename and
-fetches every object it needs in a single promisor batch.
+skip-worktree bit set (`libra ls-files -t` shows them as `S`). The clone writes
+`.libra/info/sparse-checkout` and records `core.sparseCheckout=true` and
+`core.sparseCheckoutCone=true`. Since Wave AH (`CSR2-01` / `CFP-17`), manage
+active cones or patterns with [`libra sparse-checkout`](sparse-checkout.md);
+`checkout`, `switch`, `reset`, `restore`, and generalized partial-clone `merge`
+(with modifications and multiple directory renames, `t6421#2/#3`, plus
+`GIT_TRACE2_PERF` `promisor`/`fetch_count` telemetry) all honor the sparse rules.
 
 ```bash
 libra clone --sparse --filter=blob:none git@github.com:user/repo.git
@@ -349,25 +352,26 @@ libra clone --reject-shallow git@github.com:user/repo.git
 
 ### `--reference <repo>` / `--reference-if-able <repo>` / `--shared` (`-s`) / `--no-shared` / `--dissociate`
 
-Git's object-sharing flags, which set up `objects/info/alternates` so a clone
-borrows or shares objects with another local store. Libra copies every fetched
-object in v1, but can also register a guarded object alternate for a **local
-Libra source**:
+Git's object-sharing flags set up `objects/info/alternates` so a clone borrows or
+shares objects with another local object store:
 
-- `--shared` (`-s`) registers the local Libra source as an alternate for borrowed
-  reads and protects its objects from GC/eviction/obliteration. Registration
-  failures warn but do not fail the clone; all fetched objects were already copied,
-  so registration saves no disk space in v1. An explicit `--shared` on a local Git
-  or network source has no effect and warns. `clone.shared=true` enables this by
-  default when the source is eligible.
-- `--no-shared` disables alternate registration, overriding `--shared` or the
-  config default. `--dissociate` also disables registration; v1 has no borrowed
-  clone objects to copy back.
-- `--reference <repo>` is still a no-op with a warning: Libra has no fetch-side
-  alternate negotiation for this flag. It may be given multiple times.
-- `--reference-if-able <repo>` is silently ignored — matching Git, which silently
-  drops a reference it cannot use (here, none are usable). May be given multiple
-  times.
+- `--reference <repo>` (repeatable, deduplicated, resolves bare/non-bare/gitfile
+  object stores) registers the referenced object store(s) in `objects/info/alternates`
+  even when `--no-local` is set, and negotiates alternate objects during fetch
+  (`apply_alternates_to_negotiation`) so objects already present in the reference
+  do not need to be re-transferred. A missing or invalid reference fails closed.
+- `--reference-if-able <repo>` (repeatable) behaves like `--reference` when the
+  referenced repository exists and is usable, and silently skips missing or unusable
+  references (also used for submodule alternate lookup during recursive clone).
+- `--shared` (`-s`) registers a local Libra source as a guarded alternate for
+  borrowed reads and protects its objects from GC/eviction/obliteration (combinable
+  with `--reference` without duplicate entries). An explicit `--shared` on a local
+  Git or network source warns. `clone.shared=true` enables this by default when the
+  source is eligible.
+- `--no-shared` disables `--shared` / `clone.shared=true`.
+- `--dissociate` keeps the clone self-contained without leaving `objects/info/alternates`:
+  objects are copied rather than borrowed from `--reference`, `--shared`, or inherited
+  local alternates.
 
 Without `--depth`, clone fetches the history available from the source; an
 already-shallow source retains its shallow boundaries.
@@ -494,11 +498,10 @@ depth (`1` = direct dependencies only). It implies `--notes` (the dependency
 graph must be fetched to compute the closure) and records
 `remote.<name>.fetchNotesDeps=true` so later `libra pull` keeps the graph fresh.
 
-This is **not** partial clone (`--filter`) and **not** `--sparse` (declined,
-D10): objects are never wire-filtered — the whole pack is downloaded and the
+This is **not** partial clone (`--filter`) and **not** `--sparse`:
+objects are never wire-filtered — the whole pack is downloaded and the
 whole tree stays on disk. Only the VIEW is narrowed (`ls-files`/`status`/`diff`
-scope to the closure); reducing on-disk footprint is deferred (D18, needs the
-D10 skip-worktree machinery). Only a **local Libra source** can travel the
+scope to the closure); reducing on-disk footprint for `--deps-of` remains deferred (D18). Only a **local Libra source** can travel the
 dependency graph in v1 (D17); a network or plain-Git source clones without
 dependency scoping (subject to `--depth` and the source's shallow boundaries)
 and warns. Conflicts with `--no-checkout`/`--bare`/
@@ -639,14 +642,9 @@ Empty remote returns `"branch": null` and a warning:
 
 ## Design Rationale
 
-### No `--recurse-submodules`
+### `--recurse-submodules` support
 
-Git's submodule system (`--recurse-submodules`) is a frequent source of developer friction:
-submodules require separate fetch/checkout cycles, create nested `.git` directories, and
-break many tools that assume a single worktree. Libra does not implement submodules. For
-monorepo workflows, all code lives in a single repository. For multi-repo composition, Libra
-encourages explicit dependency management (package managers, vendoring) rather than embedding
-repositories within repositories. This keeps the clone operation simple and predictable.
+Libra initially deferred submodules (historical D1/D4), and since Wave AF (`GAW-04`) and Wave AG (`CFP-01`) implements live recursive submodule cloning (`--recurse-submodules[=<pathspec>]`, `--recursive`, last-wins `--no-recurse-submodules`, `--shallow-submodules`, `--remote-submodules`, `--[no-]also-filter-submodules`, `clone.filterSubmodules`, `--reference-if-able` submodule borrowing, and `-j`/`--jobs`) via [`libra submodule`](./submodule.md). See [`docs/development/commands/_compatibility.md`](../development/commands/_compatibility.md) entries **D1** and **D4**.
 
 ### Vault bootstrapping during clone
 
@@ -674,23 +672,11 @@ propagated to the fetch protocol layer. Local Libra sources fail closed with
 above) rather than rejected, so scripts that pass them still clone successfully.
 An already-shallow source retains its advertised boundaries without `--depth`.
 
-### `--sparse` is intentionally unsupported
+### `--sparse` flag
 
-Sparse-checkout (`git clone --sparse`, `git sparse-checkout`) is intentionally not
-implemented. Sparse cone/skip-worktree relies on Git-managed worktree configuration,
-while Libra has migrated config / HEAD / refs to SQLite. The bridge is not free, and
-the audit-driven decision is to keep `--sparse` deferred until there is a concrete
-monorepo subtree-checkout requirement that cannot be met by tiered cloud storage.
+Since Wave AH (`CSR2-01` / `CFP-17`), `libra clone --sparse` and top-level [`libra sparse-checkout`](sparse-checkout.md) are supported (reopening legacy decision **D10**). Cloning with `--sparse` initializes cone-mode sparse-checkout (`core.sparseCheckout=true`, `core.sparseCheckoutCone=true`), persists `.libra/info/sparse-checkout`, materializes top-level files while marking out-of-cone tracked entries `skip-worktree`, and integrates with `sparse-checkout`, `checkout`, `switch`, `reset`, `restore`, `merge`, `add`, `mv --sparse`, and `rm --sparse`.
 See [`docs/development/commands/_compatibility.md`](../development/commands/_compatibility.md)
-entry **D10** for the restart conditions.
-
-### `--recurse-submodules` is intentionally unsupported
-
-Per the broader product boundary on submodules (no submodule subcommand surface),
-`--recurse-submodules[=<pathspec>]` and its alias `--recursive[=<pathspec>]` are explicitly rejected before remote discovery or directory creation (`LBR-UNSUPPORTED-001`, exit `128`): the clone is rejected because Libra does not implement submodules. Passing `--no-recurse-submodules` or `--no-recursive` is accepted as Git's default no-op (when both positive and negative flags are given, the last one wins). See
-[`docs/development/commands/_compatibility.md`](../development/commands/_compatibility.md)
-entries **D1** (submodule) and **D4** (clone --recurse-submodules) for restart
-conditions.
+entry **D10** for the reopened implementation record.
 
 ### `--single-branch` flag
 
@@ -718,19 +704,19 @@ not, because its operation-log model fetches all refs by design.
 | Shallow since date | `--shallow-since=<date>` | N/A | accepted no-op for Git remotes (ignored + warning; no new cutoff except `--depth`; source shallow boundaries preserved) |
 | Shallow exclude | `--shallow-exclude=<rev>` | N/A | accepted no-op for Git remotes (ignored + warning; no new cutoff except `--depth`; source shallow boundaries preserved) |
 | Mirror clone | `--mirror` | N/A | `--mirror` (implies `--bare`, no tracking refs; ordinary remotes use `+refs/*:refs/*`, while Mega2 code-view remotes use `+refs/heads/*:refs/heads/*` and exclude `refs/libra/traces`) |
-| Reference repository | `--reference <repo>` / `--reference-if-able <repo>` | N/A | accepted no-op (no fetch-side alternate negotiation); `--reference` warns, `--reference-if-able` silent |
-| Shared object store | `--shared` / `-s` | N/A | guarded alternate for local Libra source; v1 still copies objects; explicit use on other sources warns |
-| Dissociate from reference | `--dissociate` | N/A | disables shared alternate registration; fetched objects are already copied |
+| Reference repository | `--reference <repo>` / `--reference-if-able <repo>` | N/A | registers deduplicated bare/non-bare/gitfile alternates (even under `--no-local`) and negotiates them during fetch; `--reference-if-able` skips missing/unusable references |
+| Shared object store | `--shared` / `-s` | N/A | guarded alternate for local Libra source (deduplicated with `--reference`); explicit use on other sources warns |
+| Dissociate from reference | `--dissociate` | N/A | keeps the clone self-contained without leaving `objects/info/alternates`, copying objects instead of borrowing |
 | No hardlinks | `--no-hardlinks` | N/A | Force copying local objects instead of hard-linking |
-| Recurse submodules | `--recurse-submodules` | N/A | Explicitly rejected (`LBR-UNSUPPORTED-001`, exit 128); `--no-recurse-submodules` / `--no-recursive` accepted as default |
+| Recurse submodules | `--recurse-submodules` | N/A | Supported (`--recurse-submodules[=<pathspec>]`, `--recursive`, `--no-recurse-submodules`, `--shallow-submodules`, `--remote-submodules`, `--[no-]also-filter-submodules`, `-j`) |
 | Shallow submodules | `--shallow-submodules` | N/A | N/A |
 | Separate git dir | `--separate-git-dir=<dir>` | N/A | N/A (removed) |
 | Template directory | `--template=<dir>` | N/A | N/A (handled by init internally) |
 | Quiet mode | `-q` / `--quiet` | `--quiet` | `--quiet` (global flag) |
 | Verbose / progress | `--progress` / `--verbose` | N/A | `--progress` is a boolean clone flag; bare `--progress` emits a completion line on redirected stderr; `--progress=<mode>` selects an explicit global mode; `--verbose` N/A |
 | No checkout | `-n` / `--no-checkout` | N/A | `--no-checkout` |
-| Sparse checkout | `--sparse` | N/A | N/A |
-| Filter (partial clone) | `--filter=<spec>` | N/A | accepted no-op for Git remotes (ignored + warning; no new cutoff except `--depth`; source shallow boundaries preserved) |
+| Sparse checkout | `--sparse` | N/A | `--sparse` (cone-mode `.libra/info/sparse-checkout` + `skip-worktree`) |
+| Filter (partial clone) | `--filter=<spec>` | N/A | Local & network filter negotiation supported; enforces source `uploadpack.allowfilter` & `uploadpackfilter.*` policy when configured on local clones (`R261209-02`) |
 | Bundle URI | `--bundle-uri=<uri>` | N/A | `--bundle-uri=<uri>` (local path / `file://`, single bundle or bundle list) / `--no-bundle-uri` |
 | Vault signing bootstrap | N/A | N/A | Always enabled (matches init) |
 | SSH key detection | N/A | N/A | Automatic detection + hint |
@@ -747,7 +733,6 @@ Every `CloneError` variant maps to an explicit `StableErrorCode` -- no message s
 |----------|-----------|------|------|
 | Cannot infer destination path | `LBR-CLI-002` | 129 | "please specify the destination path explicitly" |
 | `--bundle-uri` combined with `--depth` / `--shallow-since` / `--shallow-exclude` | `LBR-CLI-002` | 129 (Git exits 128) | None (`fatal: options '--bundle-uri' and '--depth/--shallow-since/--shallow-exclude' cannot be used together`) |
-| `--recurse-submodules` / `--recursive` specified | `LBR-UNSUPPORTED-001` | 128 | "submodules are an intentional product boundary (see docs/development/commands/_compatibility.md D1 and D4); clone without --recurse-submodules" |
 | Corrupt remote HEAD during clone setup | `LBR-REPO-002` | 128 | "run 'libra remote set-head <remote> --auto' or verify the local repository state" (fails closed without writing HEAD, branches, or reflog, and without exposing DB paths or raw row contents) |
 | Destination exists and is non-empty | `LBR-CLI-003` | 129 | "choose a different path or empty the directory first" |
 | Destination already contains a repo | `LBR-REPO-003` | 128 | "the destination already contains a libra repository" |
@@ -809,8 +794,8 @@ If checkout fails, the clone reports failure -- it does not silently succeed wit
 
 ## Compatibility Notes
 
-- `--recurse-submodules` is not supported; Libra does not implement submodules
-- `--reference`/`--reference-if-able` remain no-ops; `--shared` can register a guarded alternate for a local Libra source, while `--no-shared`/`--dissociate` disable registration. V1 still copies every fetched object.
+- `--recurse-submodules[=<pathspec>]` / `--recursive` (with `--shallow-submodules`, `--remote-submodules`, `--[no-]also-filter-submodules`, and `-j`) populate submodules via [`libra submodule`](./submodule.md)
+- `--reference` / `--reference-if-able` register deduplicated object alternates (including bare/non-bare/gitfile stores and under `--no-local`) and negotiate them during fetch; `--shared` registers a guarded alternate for a local Libra source; `--no-shared` / `--dissociate` keep the clone self-contained without leaving `objects/info/alternates`
 - Clone always bootstraps vault signing; use `libra config` to disable after cloning if needed
 - The `--depth` value must be a positive integer; zero or negative values are rejected at parse time
 - `--no-checkout` sets up objects/refs/HEAD but skips the working-tree checkout; use `--bare` instead when you want no working tree at all (no `.libra` worktree layout)
@@ -1037,3 +1022,33 @@ reason that does not echo the remote bytes. It is no longer reported as a
 successful empty response. Check the remote Git service or proxy response before
 retrying. Valid empty repositories, supported SHA-1/SHA-256 advertisements,
 existing command hints and structured error fields retain their behavior.
+
+
+## Wave AC Notes (`CFP-08`, `CFP-12`, `CFP-15`, `CFP-16`)
+
+- **Local Libra shallow & `--revision` (`CFP-08`, closing `DEFER-CL-06`)**: local Libra sources now support `--depth`, `--unshallow`, and `--revision <rev>` (including full-OID `--revision`), writing accurate `.libra/shallow` boundaries and reporting `fatal: remote revision '<rev>' not found` on missing revisions.
+- **`--single-branch [--branch] --mirror` (`CFP-12`)**: `--single-branch` combined with `--mirror` (with or without `-b`/`--branch`) restricts the mirrored ref set to the selected branch.
+- **`clone -c remote.<name>.fetch=<refspec>` (`CFP-15`)**: configured fetch refspecs passed via `-c` apply to the initial clone fetch and persist to the cloned repository config.
+- **Detached-HEAD `--single-branch` & empty `remote.<name>.fetch` (`CFP-16`)**: cloning a detached-HEAD source with `--single-branch` no longer synthesizes `_detached/*` refs, and an empty `remote.<name>.fetch` fetches `HEAD` only.
+## Wave AE Notes (`CFP-10`, `CFP-11`)
+
+- Supports general repeated `--filter` combinations (`--filter=combine:...`), emits the Git-compatible `GIT_TRACE` `pack-objects --filter=combine` trace line, and negotiates `--filter` capabilities over network transports (`CFP-10`).
+- Aligns `sparse:oid=` error wording (for example `'main:no-such-name'`) and validates sparse filters consistently across Git, Libra, and network remotes (`CFP-11`).
+## Wave AF Notes (`GIC-13`, `CFP-07`, `CFP-13`, `GAW-04`)
+
+- **`--template=<dir>` (`GIC-13` / `#942`)**: forwards `<dir>` to destination initialization (`TC-3565`).
+- **Pointer layout & `--reference` (`CFP-07` / `#740`)**: `pointer_layout_permits` has been removed so all read and write commands work on `clone --separate-git-dir` repositories; `core.worktree` is persisted, `--reference` resolves `gitdir:` gitfiles, and `LocalClient::from_path` supports pointer layouts.
+- **`--ref-storage-format` (`CFP-13` / `#750`)**: supports `files`, `reftable`, `sqlite`, and `redb`, recording `extensions.refstorage` + `core.repositoryformatversion=1` for `files`/`reftable` and reporting via `rev-parse --show-ref-storage-format`.
+- **Submodule recursion (`GAW-04` / `#552`)**: `--recurse-submodules[=<pathspec>]` / `--recursive` (with last-wins `--no-recurse-submodules`), `--shallow-submodules` / `--no-shallow-submodules`, `--remote-submodules`, `--also-filter-submodules` / `--no-also-filter-submodules`, and `-j` / `--jobs <N>` now populate submodules via [`libra submodule`](./submodule.md).
+
+## Wave AG Notes (`CFP-01`, `CFP-09`, `CFP-14`)
+
+- **Full `bundle-uri` & tracing (`CFP-01` / `#530`)**: persists applied bundle heads under `refs/bundles/*` across SQLite and Redb, writes/reads `fetch.bundleURI` and `fetch.bundleCreationToken`, supports bounded streaming HTTP/HTTPS bundle URIs, nested bundle lists, SSRF guards, protocol v2 server `bundle-uri` negotiation (`transfer.bundleURI=true`), thin/incremental bundles, and `GIT_TRACE_PACKET` / `GIT_TRACE_PACKFILE`.
+- **Bare clone ref mapping & submodule filter propagation (`CFP-01` / `#530`)**: `clone --bare` maps remote `refs/heads/*` directly to local `refs/heads/*` without creating `refs/remotes/origin/*` (`DEFER-CLN-08`); submodule cloning honors `--[no-]also-filter-submodules`, `clone.filterSubmodules`, and `--reference-if-able` submodule alternate lookup.
+- **Custom upload-pack (`CFP-09` / `#744`)**: accepts `-u` / `--upload-pack <cmd>` for local and SSH transports and persists `remote.<name>.uploadpack` for subsequent `libra fetch` runs.
+- **Real `--reference` alternates (`CFP-14` / `#751`)**: honors `--reference` / `--reference-if-able` with `--no-local`, bare and non-bare targets, repeatable deduplicated references (including `-s`), gitfile resolution, real fetch alternate negotiation (`apply_alternates_to_negotiation`), and `--local --dissociate`.
+
+## Wave AH & `R261209-02` Notes (`CSR2-01`, `CFP-17`, `#686`)
+
+- **Full sparse-checkout & partial-clone integration (`#551`, `#756`)**: `clone --sparse` writes `.libra/info/sparse-checkout` and works seamlessly with top-level [`libra sparse-checkout`](sparse-checkout.md), sparse `checkout`/`switch`/`reset`/`restore`, generalized sparse partial-clone `merge` (`t6421#2/#3`), and `GIT_TRACE2_PERF` `promisor`/`fetch_count` counters in `lazy_fetch_objects`.
+- **Upload-pack filter policy enforcement & `promisor.quiet` (`R261209-02` / `#686`)**: local `clone` and `fetch` transfers through `LocalClient` load the source repository's `uploadpack.allowfilter`, `uploadpackfilter.allow`, `uploadpackfilter.<type>.allow` (`blob:none`, `blob:limit`, `tree`, `object:type`, `sparse:oid`, `combine`), and `uploadpackfilter.tree.maxDepth` configuration (falling back to permissive local mode only when no policy key is set), and lazy promisor object fetches read strict cascaded `promisor.quiet=true|false` (supporting `-c promisor.quiet=...`) to control `Receiving objects` progress output.

@@ -2382,6 +2382,139 @@ macro_rules! grep_refusal_gates {
         }
     };
     (
+        UH128 $msg_fn:ident, $code_fn:ident, $exit_fn:ident, $stdout_fn:ident,
+        $json_fn:ident, $machine_lines_fn:ident, $machine_json_fn:ident, $hint_fn:ident;
+        code = $code:expr,
+        category = $cat:expr,
+        msg = $msg:expr,
+        hint = $hint:expr,
+        argv = $argv:expr,
+        env = $env:expr,
+        setup = $setup:expr
+    ) => {
+        #[test]
+        #[allow(non_snake_case)]
+        fn $msg_fn() {
+            let root = tempdir().expect("tempdir");
+            let repo = grep_fx(root.path());
+            let setup_fn: fn(&Path) = $setup;
+            setup_fn(&repo);
+            let out = gp_run_with_prefix(&repo, &[], $argv, $env);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let first = stderr.lines().next().unwrap_or("");
+            assert_eq!(first, format!("fatal: {}", $msg), "stderr:\n{stderr}");
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $code_fn() {
+            let root = tempdir().expect("tempdir");
+            let repo = grep_fx(root.path());
+            let setup_fn: fn(&Path) = $setup;
+            setup_fn(&repo);
+            let out = gp_run_with_prefix(&repo, &[], $argv, $env);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let second = stderr.lines().nth(1).unwrap_or("");
+            assert_eq!(second, format!("Error-Code: {}", $code), "stderr:\n{stderr}");
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $exit_fn() {
+            let root = tempdir().expect("tempdir");
+            let repo = grep_fx(root.path());
+            let setup_fn: fn(&Path) = $setup;
+            setup_fn(&repo);
+            let out = gp_run_with_prefix(&repo, &[], $argv, $env);
+            assert_eq!(out.status.code(), Some(128));
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $stdout_fn() {
+            let root = tempdir().expect("tempdir");
+            let repo = grep_fx(root.path());
+            let setup_fn: fn(&Path) = $setup;
+            setup_fn(&repo);
+            let out = gp_run_with_prefix(&repo, &[], $argv, $env);
+            assert!(out.stdout.is_empty(), "expected empty stdout");
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $json_fn() {
+            let root = tempdir().expect("tempdir");
+            let repo = grep_fx(root.path());
+            let setup_fn: fn(&Path) = $setup;
+            setup_fn(&repo);
+            let out = gp_run_with_prefix(&repo, &["--json"], $argv, $env);
+            let actual: serde_json::Value =
+                serde_json::from_slice(&out.stderr).expect("valid JSON stderr");
+            let expected = serde_json::json!({
+                "ok": false,
+                "error_code": $code,
+                "category": $cat,
+                "exit_code": 128,
+                "severity": "fatal",
+                "message": $msg,
+                "hints": [$hint]
+            });
+            assert_eq!(actual, expected);
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $machine_lines_fn() {
+            let root = tempdir().expect("tempdir");
+            let repo = grep_fx(root.path());
+            let setup_fn: fn(&Path) = $setup;
+            setup_fn(&repo);
+            let out = gp_run_with_prefix(&repo, &["--machine"], $argv, $env);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(stderr.lines().count(), 1, "stderr:\n{stderr}");
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $machine_json_fn() {
+            let root = tempdir().expect("tempdir");
+            let repo = grep_fx(root.path());
+            let setup_fn: fn(&Path) = $setup;
+            setup_fn(&repo);
+            let out = gp_run_with_prefix(&repo, &["--machine"], $argv, $env);
+            let line = String::from_utf8_lossy(&out.stderr);
+            let actual: serde_json::Value =
+                serde_json::from_str(line.trim()).expect("valid JSON stderr line");
+            let expected = serde_json::json!({
+                "ok": false,
+                "error_code": $code,
+                "category": $cat,
+                "exit_code": 128,
+                "severity": "fatal",
+                "message": $msg,
+                "hints": [$hint]
+            });
+            assert_eq!(actual, expected);
+        }
+
+        #[test]
+        #[allow(non_snake_case)]
+        fn $hint_fn() {
+            let root = tempdir().expect("tempdir");
+            let repo = grep_fx(root.path());
+            let setup_fn: fn(&Path) = $setup;
+            setup_fn(&repo);
+            let out = gp_run_with_prefix(&repo, &[], $argv, $env);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let expected_line = format!("Hint: {}", $hint);
+            assert_eq!(
+                stderr.lines().filter(|l| *l == expected_line).count(),
+                1,
+                "expected exact hint line in stderr:\n{stderr}"
+            );
+        }
+    };
+    (
         X $msg_fn:ident, $code_fn:ident, $exit_fn:ident, $stdout_fn:ident,
         $json_fn:ident, $machine_lines_fn:ident, $machine_json_fn:ident, $hint_fn:ident;
         msg = $msg:expr,
@@ -2537,9 +2670,9 @@ grep_refusal_gates!(
 );
 
 grep_refusal_gates!(
-    UH gp01_untracked_missing__msg, gp01_untracked_missing__code, gp01_untracked_missing__exit,
-       gp01_untracked_missing__stdout, gp01_untracked_missing__json, gp01_untracked_missing__machine_lines,
-       gp01_untracked_missing__machine_json, gp01_untracked_missing__hint;
+    UH128 gp01_untracked_missing__msg, gp01_untracked_missing__code, gp01_untracked_missing__exit,
+          gp01_untracked_missing__stdout, gp01_untracked_missing__json, gp01_untracked_missing__machine_lines,
+          gp01_untracked_missing__machine_json, gp01_untracked_missing__hint;
     code = "LBR-CLI-002", category = "cli",
     msg = "nonexist: no such path in the working tree.",
     hint = GP01_H2,
@@ -2549,9 +2682,9 @@ grep_refusal_gates!(
 );
 
 grep_refusal_gates!(
-    UH gp01_no_index_missing__msg, gp01_no_index_missing__code, gp01_no_index_missing__exit,
-       gp01_no_index_missing__stdout, gp01_no_index_missing__json, gp01_no_index_missing__machine_lines,
-       gp01_no_index_missing__machine_json, gp01_no_index_missing__hint;
+    UH128 gp01_no_index_missing__msg, gp01_no_index_missing__code, gp01_no_index_missing__exit,
+          gp01_no_index_missing__stdout, gp01_no_index_missing__json, gp01_no_index_missing__machine_lines,
+          gp01_no_index_missing__machine_json, gp01_no_index_missing__hint;
     code = "LBR-CLI-002", category = "cli",
     msg = "nonexist: no such path in the working tree.",
     hint = GP01_H2,
@@ -2584,9 +2717,9 @@ grep_refusal_gates!(
 );
 
 grep_refusal_gates!(
-    U gp01_no_index_revs__msg, gp01_no_index_revs__code, gp01_no_index_revs__exit,
-      gp01_no_index_revs__stdout, gp01_no_index_revs__json, gp01_no_index_revs__machine_lines,
-      gp01_no_index_revs__machine_json;
+    U128 gp01_no_index_revs__msg, gp01_no_index_revs__code, gp01_no_index_revs__exit,
+         gp01_no_index_revs__stdout, gp01_no_index_revs__json, gp01_no_index_revs__machine_lines,
+         gp01_no_index_revs__machine_json;
     code = "LBR-CLI-002", category = "cli",
     msg = "--no-index or --untracked cannot be used with revs",
     argv = &["grep", "--no-index", "-e", "mmap", "HEAD", "--"],
@@ -2595,9 +2728,9 @@ grep_refusal_gates!(
 );
 
 grep_refusal_gates!(
-    U gp01_untracked_revs__msg, gp01_untracked_revs__code, gp01_untracked_revs__exit,
-      gp01_untracked_revs__stdout, gp01_untracked_revs__json, gp01_untracked_revs__machine_lines,
-      gp01_untracked_revs__machine_json;
+    U128 gp01_untracked_revs__msg, gp01_untracked_revs__code, gp01_untracked_revs__exit,
+         gp01_untracked_revs__stdout, gp01_untracked_revs__json, gp01_untracked_revs__machine_lines,
+         gp01_untracked_revs__machine_json;
     code = "LBR-CLI-002", category = "cli",
     msg = "--no-index or --untracked cannot be used with revs",
     argv = &["grep", "--untracked", "-e", "mmap", "HEAD", "--"],
@@ -3343,9 +3476,9 @@ fn gp01_nested_tag_rev() {
 // ── GP-02: Pattern expressions ───────────────────────────────────────
 
 grep_refusal_gates!(
-    U gp02_and_not_preceded__msg, gp02_and_not_preceded__code, gp02_and_not_preceded__exit,
-      gp02_and_not_preceded__stdout, gp02_and_not_preceded__json, gp02_and_not_preceded__machine_lines,
-      gp02_and_not_preceded__machine_json;
+    U128 gp02_and_not_preceded__msg, gp02_and_not_preceded__code, gp02_and_not_preceded__exit,
+         gp02_and_not_preceded__stdout, gp02_and_not_preceded__json, gp02_and_not_preceded__machine_lines,
+         gp02_and_not_preceded__machine_json;
     code = "LBR-CLI-002", category = "cli",
     msg = "--and not preceded by pattern expression",
     argv = &["grep", "--and", "-e", "bar", "and.txt"],
@@ -3354,9 +3487,9 @@ grep_refusal_gates!(
 );
 
 grep_refusal_gates!(
-    U gp02_and_not_followed__msg, gp02_and_not_followed__code, gp02_and_not_followed__exit,
-      gp02_and_not_followed__stdout, gp02_and_not_followed__json, gp02_and_not_followed__machine_lines,
-      gp02_and_not_followed__machine_json;
+    U128 gp02_and_not_followed__msg, gp02_and_not_followed__code, gp02_and_not_followed__exit,
+         gp02_and_not_followed__stdout, gp02_and_not_followed__json, gp02_and_not_followed__machine_lines,
+         gp02_and_not_followed__machine_json;
     code = "LBR-CLI-002", category = "cli",
     msg = "--and not followed by pattern expression",
     argv = &["grep", "-e", "foo", "--and", "and.txt"],
@@ -3365,9 +3498,9 @@ grep_refusal_gates!(
 );
 
 grep_refusal_gates!(
-    U gp02_not_not_followed__msg, gp02_not_not_followed__code, gp02_not_not_followed__exit,
-      gp02_not_not_followed__stdout, gp02_not_not_followed__json, gp02_not_not_followed__machine_lines,
-      gp02_not_not_followed__machine_json;
+    U128 gp02_not_not_followed__msg, gp02_not_not_followed__code, gp02_not_not_followed__exit,
+         gp02_not_not_followed__stdout, gp02_not_not_followed__json, gp02_not_not_followed__machine_lines,
+         gp02_not_not_followed__machine_json;
     code = "LBR-CLI-002", category = "cli",
     msg = "--not not followed by pattern expression",
     argv = &["grep", "--not", "and.txt"],
@@ -3376,9 +3509,9 @@ grep_refusal_gates!(
 );
 
 grep_refusal_gates!(
-    U gp02_not_non_pattern__msg, gp02_not_non_pattern__code, gp02_not_non_pattern__exit,
-      gp02_not_non_pattern__stdout, gp02_not_non_pattern__json, gp02_not_non_pattern__machine_lines,
-      gp02_not_non_pattern__machine_json;
+    U128 gp02_not_non_pattern__msg, gp02_not_non_pattern__code, gp02_not_non_pattern__exit,
+         gp02_not_non_pattern__stdout, gp02_not_non_pattern__json, gp02_not_non_pattern__machine_lines,
+         gp02_not_non_pattern__machine_json;
     code = "LBR-CLI-002", category = "cli",
     msg = "--not followed by non pattern expression",
     argv = &["grep", "--not", "--and", "-e", "foo", "and.txt"],
@@ -3387,9 +3520,9 @@ grep_refusal_gates!(
 );
 
 grep_refusal_gates!(
-    U gp02_unmatched_open__msg, gp02_unmatched_open__code, gp02_unmatched_open__exit,
-      gp02_unmatched_open__stdout, gp02_unmatched_open__json, gp02_unmatched_open__machine_lines,
-      gp02_unmatched_open__machine_json;
+    U128 gp02_unmatched_open__msg, gp02_unmatched_open__code, gp02_unmatched_open__exit,
+         gp02_unmatched_open__stdout, gp02_unmatched_open__json, gp02_unmatched_open__machine_lines,
+         gp02_unmatched_open__machine_json;
     code = "LBR-CLI-002", category = "cli",
     msg = "unmatched ( for expression group",
     argv = &["grep", "(", "-e", "foo", "and.txt"],
@@ -3398,9 +3531,9 @@ grep_refusal_gates!(
 );
 
 grep_refusal_gates!(
-    U gp02_stray_close__msg, gp02_stray_close__code, gp02_stray_close__exit,
-      gp02_stray_close__stdout, gp02_stray_close__json, gp02_stray_close__machine_lines,
-      gp02_stray_close__machine_json;
+    U128 gp02_stray_close__msg, gp02_stray_close__code, gp02_stray_close__exit,
+         gp02_stray_close__stdout, gp02_stray_close__json, gp02_stray_close__machine_lines,
+         gp02_stray_close__machine_json;
     code = "LBR-CLI-002", category = "cli",
     msg = "incomplete pattern expression group: )",
     argv = &["grep", "-e", "foo", ")", "and.txt"],
@@ -5741,13 +5874,13 @@ fn gp06_and_context() {
 }
 
 grep_refusal_gates!(
-    U gp06_bad_slot_value__msg,
-    gp06_bad_slot_value__code,
-    gp06_bad_slot_value__exit,
-    gp06_bad_slot_value__stdout,
-    gp06_bad_slot_value__json,
-    gp06_bad_slot_value__machine_lines,
-    gp06_bad_slot_value__machine_json;
+    U128 gp06_bad_slot_value__msg,
+         gp06_bad_slot_value__code,
+         gp06_bad_slot_value__exit,
+         gp06_bad_slot_value__stdout,
+         gp06_bad_slot_value__json,
+         gp06_bad_slot_value__machine_lines,
+         gp06_bad_slot_value__machine_json;
     code = "LBR-CLI-002",
     category = "cli",
     msg = "invalid color value 'bogus' for 'color.grep.match'",
@@ -6244,10 +6377,8 @@ grep_refusal_gates!(
 );
 
 // =========================================================================
-// GP-10: gitlink entries and --recurse-submodules classification (ADR-GP-11)
+// GP-10 / GAW-01: gitlink entries and --recurse-submodules (ADR-GP-11 -> #535)
 // =========================================================================
-
-const GP10_H4: &str = "Libra does not search submodules yet; run libra grep inside the submodule";
 
 fn gp10_setup_fxs(repo: &Path) {
     let upd = run_libra_command(
@@ -6267,8 +6398,24 @@ fn gp10_setup_fxs(repo: &Path) {
 }
 
 fn gp10_setup_fxs_populated(repo: &Path) {
-    gp10_setup_fxs(repo);
-    fs::create_dir_all(repo.join("sm/.git")).expect("create sm/.git");
+    let sm = repo.join("sm");
+    fs::create_dir_all(&sm).expect("create sm dir");
+    super::init_repo_via_cli(&sm);
+    super::configure_identity_via_cli(&sm);
+    fs::write(sm.join("inner"), "text\n").expect("write sm/inner");
+    assert_cli_success(&run_libra_command(&["add", "inner"], &sm), "add sm/inner");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "init sm", "--no-verify"], &sm),
+        "commit sm",
+    );
+    let sm_oid = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], &sm).stdout)
+        .trim()
+        .to_string();
+    let cacheinfo = format!("160000,{sm_oid},sm");
+    let upd = run_libra_command(&["update-index", "--add", "--cacheinfo", &cacheinfo], repo);
+    assert_cli_success(&upd, "update-index add populated gitlink sm");
+    let commit = run_libra_command(&["commit", "-m", "sm", "--no-verify"], repo);
+    assert_cli_success(&commit, "commit gitlink sm");
 }
 
 #[test]
@@ -6452,71 +6599,50 @@ grep_refusal_gates!(
     setup = gp10_setup_fxs
 );
 
-grep_refusal_gates!(
-    X gp10_populated__msg, gp10_populated__code, gp10_populated__exit,
-      gp10_populated__stdout, gp10_populated__json, gp10_populated__machine_lines,
-      gp10_populated__machine_json, gp10_populated__hint;
-    msg = "--recurse-submodules cannot search populated submodule 'sm'",
-    hint = GP10_H4,
-    argv = &["grep", "--recurse-submodules", "text"],
-    env = &[],
-    setup = gp10_setup_fxs_populated
-);
+#[test]
+fn gp10_populated_searches_worktree_cached_rev_tree_and_pathspecs() {
+    let root = tempdir().expect("tempdir");
+    let repo = grep_fx(root.path());
+    gp10_setup_fxs_populated(&repo);
 
-grep_refusal_gates!(
-    X gp10_populated_cached__msg, gp10_populated_cached__code, gp10_populated_cached__exit,
-      gp10_populated_cached__stdout, gp10_populated_cached__json, gp10_populated_cached__machine_lines,
-      gp10_populated_cached__machine_json, gp10_populated_cached__hint;
-    msg = "--recurse-submodules cannot search populated submodule 'sm'",
-    hint = GP10_H4,
-    argv = &["grep", "--recurse-submodules", "--cached", "text"],
-    env = &[],
-    setup = gp10_setup_fxs_populated
-);
+    // Worktree search includes populated submodule `sm/inner`.
+    let wt = run_libra_command(&["grep", "--recurse-submodules", "text"], &repo);
+    assert_cli_success(&wt, "grep --recurse-submodules text");
+    assert_eq!(wt.stdout, b"sm/inner:text\ntext.txt:text\n");
 
-grep_refusal_gates!(
-    X gp10_populated_rev__msg, gp10_populated_rev__code, gp10_populated_rev__exit,
-      gp10_populated_rev__stdout, gp10_populated_rev__json, gp10_populated_rev__machine_lines,
-      gp10_populated_rev__machine_json, gp10_populated_rev__hint;
-    msg = "--recurse-submodules cannot search populated submodule 'sm'",
-    hint = GP10_H4,
-    argv = &["grep", "--recurse-submodules", "text", "HEAD"],
-    env = &[],
-    setup = gp10_setup_fxs_populated
-);
+    // `--cached` search includes populated submodule `sm/inner`.
+    let cached = run_libra_command(&["grep", "--recurse-submodules", "--cached", "text"], &repo);
+    assert_cli_success(&cached, "grep --recurse-submodules --cached text");
+    assert_eq!(cached.stdout, b"sm/inner:text\ntext.txt:text\n");
 
-grep_refusal_gates!(
-    X gp10_populated_inner_path__msg, gp10_populated_inner_path__code, gp10_populated_inner_path__exit,
-      gp10_populated_inner_path__stdout, gp10_populated_inner_path__json, gp10_populated_inner_path__machine_lines,
-      gp10_populated_inner_path__machine_json, gp10_populated_inner_path__hint;
-    msg = "--recurse-submodules cannot search populated submodule 'sm'",
-    hint = GP10_H4,
-    argv = &["grep", "--recurse-submodules", "text", "--", "sm/inner"],
-    env = &[],
-    setup = gp10_setup_fxs_populated
-);
+    // Positional `<rev>` search prefixes with `HEAD:sm/inner`.
+    let rev = run_libra_command(&["grep", "--recurse-submodules", "text", "HEAD"], &repo);
+    assert_cli_success(&rev, "grep --recurse-submodules text HEAD");
+    assert_eq!(rev.stdout, b"HEAD:sm/inner:text\nHEAD:text.txt:text\n");
 
-grep_refusal_gates!(
-    X gp10_populated_glob_inside__msg, gp10_populated_glob_inside__code, gp10_populated_glob_inside__exit,
-      gp10_populated_glob_inside__stdout, gp10_populated_glob_inside__json, gp10_populated_glob_inside__machine_lines,
-      gp10_populated_glob_inside__machine_json, gp10_populated_glob_inside__hint;
-    msg = "--recurse-submodules cannot search populated submodule 'sm'",
-    hint = GP10_H4,
-    argv = &["grep", "--recurse-submodules", "text", "--", "sm/*"],
-    env = &[],
-    setup = gp10_setup_fxs_populated
-);
+    // `--tree HEAD` search includes `sm/inner`.
+    let tree = run_libra_command(
+        &["grep", "--recurse-submodules", "--tree", "HEAD", "text"],
+        &repo,
+    );
+    assert_cli_success(&tree, "grep --recurse-submodules --tree HEAD text");
+    assert_eq!(tree.stdout, b"sm/inner:text\ntext.txt:text\n");
 
-grep_refusal_gates!(
-    X gp10_populated_tree__msg, gp10_populated_tree__code, gp10_populated_tree__exit,
-      gp10_populated_tree__stdout, gp10_populated_tree__json, gp10_populated_tree__machine_lines,
-      gp10_populated_tree__machine_json, gp10_populated_tree__hint;
-    msg = "--recurse-submodules cannot search populated submodule 'sm'",
-    hint = GP10_H4,
-    argv = &["grep", "--recurse-submodules", "--tree", "HEAD", "text"],
-    env = &[],
-    setup = gp10_setup_fxs_populated
-);
+    // Explicit pathspecs targeting inside the submodule (`sm/inner` and `sm/*`).
+    let inner = run_libra_command(
+        &["grep", "--recurse-submodules", "text", "--", "sm/inner"],
+        &repo,
+    );
+    assert_cli_success(&inner, "grep --recurse-submodules text -- sm/inner");
+    assert_eq!(inner.stdout, b"sm/inner:text\n");
+
+    let glob = run_libra_command(
+        &["grep", "--recurse-submodules", "text", "--", "sm/*"],
+        &repo,
+    );
+    assert_cli_success(&glob, "grep --recurse-submodules text -- sm/*");
+    assert_eq!(glob.stdout, b"sm/inner:text\n");
+}
 
 #[test]
 fn lf08c_icase_max_depth() {
@@ -6625,7 +6751,6 @@ fn gr_write_exec_script(path: &Path, body: &str) {
     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod script");
 }
 
-#[cfg(unix)]
 fn gr_isolated_home_env(home_root: &Path) -> Vec<(&'static str, String)> {
     let config_home = home_root.join(".config");
     let libra_home = home_root.join(".libra");
@@ -6646,7 +6771,6 @@ fn gr_isolated_home_env(home_root: &Path) -> Vec<(&'static str, String)> {
     ]
 }
 
-#[cfg(unix)]
 fn gr_run_with_isolated_env(
     args: &[&str],
     cwd: &Path,
@@ -7426,4 +7550,3106 @@ fn gitattributes_rev_checkin_precedence() {
     let stdout_str = String::from_utf8_lossy(&out.stdout);
     assert!(stdout_str.contains("Binary file HEAD:dz.bin matches"));
     assert!(stdout_str.contains("Binary file HEAD:raw.bin matches"));
+}
+
+// =========================================================================
+// plan-20261117-grep REL-GR-01 & Phase 2/3 VER gates (19 cards -> 27/27)
+// =========================================================================
+
+#[test]
+fn missing_worktree_entry_silent() {
+    // Fixture F04 (GR-04 / #921): missing tracked files are silently skipped in worktree mode,
+    // while non-NotFound errors (e.g., EACCES) still warn on stderr.
+    let root = tempdir().expect("tempdir");
+    let repo = root.path().join("repo");
+    fs::create_dir_all(&repo).expect("mkdir repo");
+    super::init_repo_via_cli(&repo);
+    super::configure_identity_via_cli(&repo);
+
+    fs::write(repo.join("a.txt"), "foo a\n").expect("write a.txt");
+    fs::write(repo.join("gone.txt"), "foo b\n").expect("write gone.txt");
+    fs::write(repo.join("locked.txt"), "foo c\n").expect("write locked.txt");
+    assert_cli_success(&run_libra_command(&["add", "."], &repo), "add F04");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "init", "--no-verify"], &repo),
+        "commit F04",
+    );
+
+    // Delete `gone.txt` from worktree without `libra rm`.
+    fs::remove_file(repo.join("gone.txt")).expect("remove gone.txt");
+
+    // Stage `cache-this` (not committed) then delete from worktree.
+    fs::write(repo.join("cache-this"), "only in the index\n").expect("write cache-this");
+    assert_cli_success(
+        &run_libra_command(&["add", "cache-this"], &repo),
+        "add cache-this",
+    );
+    fs::remove_file(repo.join("cache-this")).expect("remove cache-this");
+
+    // AC1: `libra grep foo` prints surviving files and empty stderr.
+    let out = run_libra_command(&["grep", "foo"], &repo);
+    assert_cli_success(&out, "GR-04 AC1");
+    assert_eq!(out.stdout, b"a.txt:foo a\nlocked.txt:foo c\n");
+    assert!(
+        out.stderr.is_empty(),
+        "expected empty stderr for missing worktree file, got: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // AC3: `--json=compact` has empty `data.warnings` array.
+    let out = run_libra_command(&["--json=compact", "grep", "foo"], &repo);
+    assert_cli_success(&out, "GR-04 AC3");
+    let json = parse_json_stdout(&out);
+    let warnings = json["data"]["warnings"]
+        .as_array()
+        .expect("expected data.warnings array");
+    assert!(
+        warnings.is_empty(),
+        "expected empty warnings, got {warnings:?}"
+    );
+
+    // AC4 & AC5: `--quiet "only in the index"` exits 1 with empty stderr.
+    let out = run_libra_command(&["grep", "--quiet", "only in the index"], &repo);
+    assert_eq!(out.status.code(), Some(1), "GR-04 AC4");
+    assert!(
+        out.stderr.is_empty(),
+        "GR-04 AC5 stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // AC6: `--quiet --cached "only in the index"` exits 0.
+    let out = run_libra_command(&["grep", "--quiet", "--cached", "only in the index"], &repo);
+    assert_eq!(out.status.code(), Some(0), "GR-04 AC6");
+
+    // AC7: `--quiet "only in the index" HEAD` exits 1 (not committed).
+    let out = run_libra_command(&["grep", "--quiet", "only in the index", "HEAD"], &repo);
+    assert_eq!(out.status.code(), Some(1), "GR-04 AC7");
+
+    // AC8: non-quiet `libra grep "only in the index"` has empty stderr.
+    let out = run_libra_command(&["grep", "only in the index"], &repo);
+    assert_eq!(out.status.code(), Some(1), "GR-04 AC8 exit");
+    assert!(
+        out.stderr.is_empty(),
+        "GR-04 AC8 stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // AC2: non-NotFound permission error emits diagnostic containing `locked.txt`.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        // SAFETY: geteuid has no preconditions.
+        let is_root = unsafe { libc::geteuid() == 0 };
+        if !is_root {
+            struct ChmodRestore(PathBuf);
+            impl Drop for ChmodRestore {
+                fn drop(&mut self) {
+                    let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o644));
+                }
+            }
+            let locked = repo.join("locked.txt");
+            let _restore = ChmodRestore(locked.clone());
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).expect("chmod 000");
+            let out = run_libra_command(&["grep", "foo"], &repo);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                stderr.contains("locked.txt"),
+                "GR-04 AC2 expected locked.txt in stderr, got: {stderr}"
+            );
+        }
+    }
+}
+
+#[test]
+fn no_index_untracked_reject_revs() {
+    // Fixture F05 (GR-05 / #922): `--no-index` / `--untracked` reject revs before `--` (exit 128)
+    // and missing unseparated paths (exit 128).
+    let root = tempdir().expect("tempdir");
+    let repo = root.path().join("repo");
+    fs::create_dir_all(&repo).expect("mkdir repo");
+    super::init_repo_via_cli(&repo);
+    super::configure_identity_via_cli(&repo);
+
+    fs::write(repo.join("f.txt"), "o1\n").expect("write f.txt");
+    assert_cli_success(&run_libra_command(&["add", "."], &repo), "add F05");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "init", "--no-verify"], &repo),
+        "commit F05",
+    );
+
+    // AC1 & AC2: `libra grep --no-index o main --` -> exit 128, `cannot be used with revs`.
+    let out = run_libra_command(&["grep", "--no-index", "o", "main", "--"], &repo);
+    assert_eq!(out.status.code(), Some(128), "GR-05 AC1");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("cannot be used with revs"),
+        "GR-05 AC2 stderr: {stderr}"
+    );
+
+    // GAW-10 (#922): `libra grep --untracked o main --` (valid rev before `--`) -> exit 128, `cannot be used with revs`.
+    let out = run_libra_command(&["grep", "--untracked", "o", "main", "--"], &repo);
+    assert_eq!(out.status.code(), Some(128), "GAW-10 untracked main --");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("cannot be used with revs"),
+        "GAW-10 untracked main -- stderr: {stderr}"
+    );
+
+    // AC3 & AC4: `libra grep --untracked o zzz --` -> exit 128, `cannot be used with revs`.
+    let out = run_libra_command(&["grep", "--untracked", "o", "zzz", "--"], &repo);
+    assert_eq!(out.status.code(), Some(128), "GR-05 AC3");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("cannot be used with revs"),
+        "GR-05 AC4 stderr: {stderr}"
+    );
+
+    // GAW-10 (#922): `libra grep --no-index o zzz --` -> exit 128, `cannot be used with revs`.
+    let out = run_libra_command(&["grep", "--no-index", "o", "zzz", "--"], &repo);
+    assert_eq!(out.status.code(), Some(128), "GAW-10 no-index zzz --");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("cannot be used with revs"),
+        "GAW-10 no-index zzz -- stderr: {stderr}"
+    );
+
+    // AC5 & GAW-10: worktree file `main` searched as path without `--` under both `--no-index`
+    // and `--untracked` even when branch `main` also exists (matches Git 2.56.0).
+    fs::write(repo.join("main"), "o in main file\n").expect("write main");
+    let out = run_libra_command(&["grep", "--no-index", "o", "main"], &repo);
+    assert_cli_success(&out, "GR-05 AC5");
+    assert_eq!(out.stdout, b"main:o in main file\n");
+
+    let out = run_libra_command(&["grep", "--untracked", "o", "main"], &repo);
+    assert_cli_success(&out, "GAW-10 untracked main file+branch");
+    assert_eq!(out.stdout, b"main:o in main file\n");
+
+    // AC6 & AC7 (GAW-10): missing file `main` without `--` exits 128 with
+    // `no such path in the working tree` under both `--untracked` and `--no-index`
+    // (matches Git 2.56.0).
+    fs::remove_file(repo.join("main")).expect("remove main");
+    let out = run_libra_command(&["grep", "--untracked", "o", "main"], &repo);
+    assert_eq!(out.status.code(), Some(128), "GR-05 AC6");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("main: no such path in the working tree"),
+        "GR-05 AC7 stderr: {stderr}"
+    );
+
+    let out = run_libra_command(&["grep", "--no-index", "o", "main"], &repo);
+    assert_eq!(out.status.code(), Some(128), "GAW-10 no-index missing main");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("main: no such path in the working tree"),
+        "GAW-10 no-index missing main stderr: {stderr}"
+    );
+
+    let out = run_libra_command(&["grep", "--untracked", "o", "zzz"], &repo);
+    assert_eq!(out.status.code(), Some(128), "GAW-10 untracked missing zzz");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("zzz: no such path in the working tree"),
+        "GAW-10 untracked missing zzz stderr: {stderr}"
+    );
+
+    // AC8: `libra grep --no-index o -- f.txt` searches `f.txt`.
+    let out = run_libra_command(&["grep", "--no-index", "o", "--", "f.txt"], &repo);
+    assert_cli_success(&out, "GR-05 AC8");
+    assert_eq!(out.stdout, b"f.txt:o1\n");
+}
+
+#[test]
+fn no_index_outside_tree_rejected() {
+    // Fixture F06 (GR-06 / #923 part 1/2): outside-repo `--no-index` rejects `../tig`, `..`, `../non`.
+    let outer = tempdir().expect("tempdir");
+    let home = outer.path().join("iso-home");
+    let non_git = outer.path().join("non/git");
+    let non_tig = outer.path().join("non/tig");
+    fs::create_dir_all(non_git.join("sub")).expect("mkdir non/git/sub");
+    fs::create_dir_all(&non_tig).expect("mkdir non/tig");
+    fs::write(non_git.join("sub/file"), "search\n").expect("write sub/file");
+    fs::write(non_git.join("in.txt"), "search\n").expect("write in.txt");
+    fs::write(non_tig.join("x"), "search\n").expect("write tig/x");
+    fs::write(outer.path().join("non/outside.txt"), "search\n").expect("write outside.txt");
+
+    // AC1, AC3, AC8: `../tig` exists outside cwd -> exit 128, exact message, empty stdout.
+    let out = gr_run_with_isolated_env(
+        &["grep", "--no-index", "search", "../tig"],
+        &non_git,
+        &home,
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(128), "GR-06 AC1");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("'../tig' is outside the directory tree"),
+        "GR-06 AC3 stderr: {stderr}"
+    );
+    assert!(
+        out.stdout.is_empty(),
+        "GR-06 AC8 (../tig) stdout must be empty"
+    );
+
+    // AC2, AC4, AC8: `..` -> exit 128, exact message, empty stdout.
+    let out = gr_run_with_isolated_env(
+        &["grep", "--no-index", "search", ".."],
+        &non_git,
+        &home,
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(128), "GR-06 AC2");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("'..' is outside the directory tree"),
+        "GR-06 AC4 stderr: {stderr}"
+    );
+    assert!(out.stdout.is_empty(), "GR-06 AC8 (..) stdout must be empty");
+
+    // AC5, AC6: missing `../non` -> exit 128, `no such path in the working tree`.
+    let out = gr_run_with_isolated_env(
+        &["grep", "--no-index", "search", "../non"],
+        &non_git,
+        &home,
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(128), "GR-06 AC5");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("no such path in the working tree"),
+        "GR-06 AC6 stderr: {stderr}"
+    );
+
+    // AC7: in-tree subpath `sub/file` matches normally.
+    let out = gr_run_with_isolated_env(
+        &["grep", "--no-index", "search", "sub/file"],
+        &non_git,
+        &home,
+        &[],
+    );
+    assert_cli_success(&out, "GR-06 AC7");
+    assert_eq!(out.stdout, b"sub/file:search\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn no_index_symlink_no_follow_and_toctou() {
+    use std::{
+        ffi::CString,
+        io::Read,
+        os::unix::fs::symlink,
+        time::{Duration, Instant},
+    };
+
+    // Fixture F24 (GR-24 / #923 part 2/2): outside symlinks, FIFOs, and oversized files.
+    let outer = tempdir().expect("tempdir");
+    let home = outer.path().join("iso-home");
+    let t = outer.path().join("t");
+    let n1 = t.join("n1");
+    let n2 = t.join("n2");
+    let n3 = t.join("n3");
+    let n4 = t.join("n4");
+    for dir in [&n1, &n2, &n3, &n4] {
+        fs::create_dir_all(dir).expect("mkdir");
+    }
+
+    fs::write(t.join("secret.txt"), "search secret\n").expect("write secret.txt");
+    let make_fifo = |p: &Path| {
+        let c = CString::new(p.as_os_str().as_encoded_bytes()).expect("cstring");
+        // SAFETY: valid NUL-terminated path passed to mkfifo.
+        let rc = unsafe { libc::mkfifo(c.as_ptr(), 0o600) };
+        assert_eq!(
+            rc,
+            0,
+            "mkfifo({}) failed: {}",
+            p.display(),
+            std::io::Error::last_os_error()
+        );
+    };
+    make_fifo(&t.join("fifo"));
+
+    // n1: only symlink to outside secret.txt
+    symlink("../secret.txt", n1.join("lnk")).expect("symlink n1/lnk");
+
+    // n2: in-tree match + symlink to outside secret.txt
+    fs::write(n2.join("in.txt"), "search in\n").expect("write n2/in.txt");
+    symlink("../secret.txt", n2.join("lnk")).expect("symlink n2/lnk");
+
+    // n4: symlink to outside fifo + in-tree fifo
+    symlink("../fifo", n4.join("lnk")).expect("symlink n4/lnk");
+    make_fifo(&n4.join("pipe"));
+
+    // n3: file larger than MAX_FILE_SIZE (512 KiB + 1 byte)
+    let mut big = b"search\n".to_vec();
+    big.resize(512 * 1024 + 1, b'a');
+    fs::write(n3.join("big.txt"), &big).expect("write n3/big.txt");
+
+    let run_with_deadline = |args: &[&str], cwd: &Path| -> (Option<i32>, Vec<u8>, Vec<u8>) {
+        let owned = gr_isolated_home_env(&home);
+        let env_refs: Vec<(&str, &str)> = owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let mut child = super::spawn_libra_command_with_env(args, cwd, &env_refs);
+        let mut stdout_pipe = child.stdout.take().expect("stdout pipe");
+        let mut stderr_pipe = child.stderr.take().expect("stderr pipe");
+        let out_thread = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stdout_pipe.read_to_end(&mut buf);
+            buf
+        });
+        let err_thread = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stderr_pipe.read_to_end(&mut buf);
+            buf
+        });
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let status = loop {
+            match child.try_wait().expect("try_wait") {
+                Some(status) => break status,
+                None if Instant::now() >= deadline => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("libra {args:?} in {} timed out after 30s", cwd.display());
+                }
+                None => std::thread::sleep(Duration::from_millis(20)),
+            }
+        };
+        let stdout = out_thread.join().expect("join stdout");
+        let stderr = err_thread.join().expect("join stderr");
+        (status.code(), stdout, stderr)
+    };
+
+    // AC1: n1 has only outside symlink -> exit 1.
+    let (code, stdout, _stderr) = run_with_deadline(&["grep", "--no-index", "search"], &n1);
+    assert_eq!(code, Some(1), "GR-24 AC1");
+    assert!(stdout.is_empty(), "GR-24 AC1 stdout must be empty");
+
+    // AC2: n2 matches only in.txt, never outside symlink.
+    let (code, stdout, _stderr) = run_with_deadline(&["grep", "--no-index", "search"], &n2);
+    assert_eq!(code, Some(0), "GR-24 AC2");
+    assert_eq!(stdout, b"in.txt:search in\n");
+
+    // AC4: n4 does not block on outside symlink FIFO or in-tree FIFO, exits 1 before deadline.
+    let (code, stdout, _stderr) = run_with_deadline(&["grep", "--no-index", "search"], &n4);
+    assert_eq!(code, Some(1), "GR-24 AC4");
+    assert!(stdout.is_empty(), "GR-24 AC4 stdout must be empty");
+
+    // AC5: n3 big.txt (> MAX_FILE_SIZE) does not enter matches.
+    let (_code, stdout, _stderr) = run_with_deadline(&["grep", "--no-index", "search"], &n3);
+    assert!(
+        !String::from_utf8_lossy(&stdout).contains("big.txt"),
+        "GR-24 AC5 expected big.txt excluded from matches, got: {}",
+        String::from_utf8_lossy(&stdout)
+    );
+}
+
+#[test]
+fn show_function() {
+    // Fixture F07 (GR-07 / #924 part 1/2): `-p`/`--show-function` and `-W`/`--function-context`.
+    let root = tempdir().expect("tempdir");
+    let repo = root.path().join("repo");
+    fs::create_dir_all(&repo).expect("mkdir repo");
+    super::init_repo_via_cli(&repo);
+    super::configure_identity_via_cli(&repo);
+
+    fs::write(
+        repo.join("code.c"),
+        "int main(void)\n{\n  return foo;\n}\nint other(void)\n{\n  bar();\n}\n",
+    )
+    .expect("write code.c");
+    fs::write(
+        repo.join("hello.c"),
+        "#include <assert.h>\n#include <stdio.h>\n\nint main(int argc, const char **argv)\n{\n\tprintf(\"Hello world.\\n\");\n\treturn 0;\n\t/* char ?? */\n}\n\n",
+    )
+    .expect("write hello.c");
+    assert_cli_success(&run_libra_command(&["add", "."], &repo), "add F07");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "init", "--no-verify"], &repo),
+        "commit F07",
+    );
+
+    // AC1: `libra grep -p -e int hello.c`
+    let expected_ac1 =
+        b"hello.c:int main(int argc, const char **argv)\nhello.c:\tprintf(\"Hello world.\\n\");\n";
+    let out = run_libra_command(&["grep", "-p", "-e", "int", "hello.c"], &repo);
+    assert_cli_success(&out, "GR-07 AC1");
+    assert_eq!(out.stdout, expected_ac1);
+
+    // AC2: `libra grep -p -n foo code.c`
+    let out = run_libra_command(&["grep", "-p", "-n", "foo", "code.c"], &repo);
+    assert_cli_success(&out, "GR-07 AC2");
+    assert_eq!(
+        out.stdout,
+        b"code.c=1=int main(void)\ncode.c:3:  return foo;\n"
+    );
+
+    // AC3: `libra grep -p main code.c`
+    let out = run_libra_command(&["grep", "-p", "main", "code.c"], &repo);
+    assert_cli_success(&out, "GR-07 AC3");
+    assert_eq!(out.stdout, b"code.c:int main(void)\n");
+
+    // AC4: `libra grep -p -n -A1 foo code.c`
+    let out = run_libra_command(&["grep", "-p", "-n", "-A1", "foo", "code.c"], &repo);
+    assert_cli_success(&out, "GR-07 AC4");
+    assert_eq!(
+        out.stdout,
+        b"code.c=1=int main(void)\n--\ncode.c:3:  return foo;\ncode.c-4-}\n"
+    );
+
+    // AC5: `libra grep --show-function -e int hello.c` == AC1
+    let out = run_libra_command(&["grep", "--show-function", "-e", "int", "hello.c"], &repo);
+    assert_cli_success(&out, "GR-07 AC5");
+    assert_eq!(out.stdout, expected_ac1);
+
+    // AC6: `libra grep -p -n -B2 foo code.c`
+    let out = run_libra_command(&["grep", "-p", "-n", "-B2", "foo", "code.c"], &repo);
+    assert_cli_success(&out, "GR-07 AC6");
+    assert_eq!(
+        out.stdout,
+        b"code.c=1=int main(void)\ncode.c-2-{\ncode.c:3:  return foo;\n"
+    );
+
+    // AC7: `libra grep -W -e int hello.c`
+    let expected_ac7 = concat!(
+        "hello.c:int main(int argc, const char **argv)\n",
+        "hello.c-{\n",
+        "hello.c:\tprintf(\"Hello world.\\n\");\n",
+        "hello.c-\treturn 0;\n",
+        "hello.c-\t/* char ?? */\n",
+        "hello.c-}\n",
+    );
+    let out = run_libra_command(&["grep", "-W", "-e", "int", "hello.c"], &repo);
+    assert_cli_success(&out, "GR-07 AC7");
+    assert_eq!(out.stdout, expected_ac7.as_bytes());
+
+    // AC8: `libra grep --function-context -e int hello.c` == AC7
+    let out = run_libra_command(
+        &["grep", "--function-context", "-e", "int", "hello.c"],
+        &repo,
+    );
+    assert_cli_success(&out, "GR-07 AC8");
+    assert_eq!(out.stdout, expected_ac7.as_bytes());
+}
+
+#[test]
+fn and_with_e_patterns() {
+    // Fixture F08 (GR-08 / #924 part 2/2): `--and` + `-e` with value-taking flags & `--no-index`.
+    let root = tempdir().expect("tempdir");
+    let repo = root.path().join("repo");
+    let non_repo = root.path().join("nonrepo");
+    let home = root.path().join("iso-home");
+    fs::create_dir_all(&repo).expect("mkdir repo");
+    fs::create_dir_all(&non_repo).expect("mkdir nonrepo");
+    super::init_repo_via_cli(&repo);
+    super::configure_identity_via_cli(&repo);
+
+    let and_content = "foo bar baz\nfoo only\nbar only\n";
+    let hello_content = "#include <assert.h>\n#include <stdio.h>\n\nint main(int argc, const char **argv)\n{\n\tprintf(\"Hello world.\\n\");\n\treturn 0;\n\t/* char ?? */\n}\n\n";
+    fs::write(repo.join("and.txt"), and_content).expect("write and.txt");
+    fs::write(repo.join("1"), "1 alone\nfoo bar baz\nfoo only\n").expect("write 1");
+    assert_cli_success(&run_libra_command(&["add", "."], &repo), "add F08");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "init", "--no-verify"], &repo),
+        "commit F08",
+    );
+
+    fs::write(non_repo.join("and.txt"), and_content).expect("write nonrepo/and.txt");
+    fs::write(non_repo.join("hello.c"), hello_content).expect("write nonrepo/hello.c");
+
+    // AC1: `libra grep -e foo --and -e bar and.txt`
+    let out = run_libra_command(
+        &["grep", "-e", "foo", "--and", "-e", "bar", "and.txt"],
+        &repo,
+    );
+    assert_cli_success(&out, "GR-08 AC1");
+    assert_eq!(out.stdout, b"and.txt:foo bar baz\n");
+
+    // AC2: `libra grep -n -e foo --and -e bar and.txt`
+    let out = run_libra_command(
+        &["grep", "-n", "-e", "foo", "--and", "-e", "bar", "and.txt"],
+        &repo,
+    );
+    assert_cli_success(&out, "GR-08 AC2");
+    assert_eq!(out.stdout, b"and.txt:1:foo bar baz\n");
+
+    // AC3: `libra grep -A 1 -e foo --and -e bar 1`
+    let out = run_libra_command(
+        &["grep", "-A", "1", "-e", "foo", "--and", "-e", "bar", "1"],
+        &repo,
+    );
+    assert_cli_success(&out, "GR-08 AC3");
+    assert_eq!(out.stdout, b"1:foo bar baz\n1-foo only\n");
+
+    // AC4: `libra grep --no-index -e foo --and -e bar and.txt` outside repo
+    let out = gr_run_with_isolated_env(
+        &[
+            "grep",
+            "--no-index",
+            "-e",
+            "foo",
+            "--and",
+            "-e",
+            "bar",
+            "and.txt",
+        ],
+        &non_repo,
+        &home,
+        &[],
+    );
+    assert_cli_success(&out, "GR-08 AC4");
+    assert_eq!(out.stdout, b"and.txt:foo bar baz\n");
+
+    // AC5: `libra grep -m 1 -e foo --and -e bar 1`
+    let out = run_libra_command(
+        &["grep", "-m", "1", "-e", "foo", "--and", "-e", "bar", "1"],
+        &repo,
+    );
+    assert_cli_success(&out, "GR-08 AC5");
+    assert_eq!(out.stdout, b"1:foo bar baz\n");
+
+    // AC6 (GAW-11 / #924): leading `--and` rejected with Git 2.56.0 exit code 128,
+    // `--and not preceded by pattern expression`, LBR-CLI-002, and empty stdout.
+    let out = gr_run_with_isolated_env(
+        &["grep", "--no-index", "--and", "-e", "bar", "and.txt"],
+        &non_repo,
+        &home,
+        &[],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(128),
+        "GR-08 AC6 expected exit 128, stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.stdout.is_empty(), "GR-08 AC6 stdout must be empty");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("--and not preceded by pattern expression"),
+        "GR-08 AC6 stderr: {stderr}"
+    );
+    assert!(stderr.contains("LBR-CLI-002"), "GR-08 AC6 stderr: {stderr}");
+
+    // GAW-11 step 2: positional leading `--and` also exits 128 like Git 2.56.0.
+    let out = gr_run_with_isolated_env(
+        &["grep", "--no-index", "--and", "bar", "and.txt"],
+        &non_repo,
+        &home,
+        &[],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(128),
+        "GAW-11 positional --and expected exit 128, stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        out.stdout.is_empty(),
+        "GAW-11 positional --and stdout must be empty"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("--and not preceded by pattern expression"),
+        "GAW-11 positional --and stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("LBR-CLI-002"),
+        "GAW-11 positional --and stderr: {stderr}"
+    );
+
+    // AC7: `libra grep --no-index -p -C3 -e int --and -e Hello hello.c`
+    let out = gr_run_with_isolated_env(
+        &[
+            "grep",
+            "--no-index",
+            "-p",
+            "-C3",
+            "-e",
+            "int",
+            "--and",
+            "-e",
+            "Hello",
+            "hello.c",
+        ],
+        &non_repo,
+        &home,
+        &[],
+    );
+    assert_cli_success(&out, "GR-08 AC7");
+    assert_eq!(
+        out.stdout,
+        concat!(
+            "hello.c-\n",
+            "hello.c=int main(int argc, const char **argv)\n",
+            "hello.c-{\n",
+            "hello.c:\tprintf(\"Hello world.\\n\");\n",
+            "hello.c-\treturn 0;\n",
+            "hello.c-\t/* char ?? */\n",
+            "hello.c-}\n",
+        )
+        .as_bytes()
+    );
+}
+
+#[test]
+fn column_reports_actual_byte_offset() {
+    // Fixture F11 (GR-11 / #927): `--column` reports 1-based byte offsets, `-b` preserved,
+    // and JSON omits `byte_offset` when `-b` is not passed.
+    let root = tempdir().expect("tempdir");
+    let repo = root.path().join("repo");
+    fs::create_dir_all(&repo).expect("mkdir repo");
+    super::init_repo_via_cli(&repo);
+    super::configure_identity_via_cli(&repo);
+
+    fs::write(
+        repo.join("file"),
+        "foo mmap bar\nfoo_mmap bar\nfoo_mmap bar mmap\nfoo mmap bar_mmap\nfoo_mmap bar mmap baz\n",
+    )
+    .expect("write file");
+    fs::write(
+        repo.join("f.txt"),
+        b"foo pat bar\npat at start\nxx pat pat\n\xc3\xa9 pat\n",
+    )
+    .expect("write f.txt");
+    fs::write(repo.join("o.txt"), "ab pat\n").expect("write o.txt");
+    assert_cli_success(&run_libra_command(&["add", "."], &repo), "add F11");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "init", "--no-verify"], &repo),
+        "commit F11",
+    );
+
+    // AC1: `libra grep --column -e mmap file`
+    let out = run_libra_command(&["grep", "--column", "-e", "mmap", "file"], &repo);
+    assert_cli_success(&out, "GR-11 AC1");
+    assert_eq!(
+        out.stdout,
+        concat!(
+            "file:5:foo mmap bar\n",
+            "file:5:foo_mmap bar\n",
+            "file:5:foo_mmap bar mmap\n",
+            "file:5:foo mmap bar_mmap\n",
+            "file:5:foo_mmap bar mmap baz\n",
+        )
+        .as_bytes()
+    );
+
+    // AC2: `libra grep --column -n -e mmap file`
+    let out = run_libra_command(&["grep", "--column", "-n", "-e", "mmap", "file"], &repo);
+    assert_cli_success(&out, "GR-11 AC2");
+    assert_eq!(
+        out.stdout,
+        concat!(
+            "file:1:5:foo mmap bar\n",
+            "file:2:5:foo_mmap bar\n",
+            "file:3:5:foo_mmap bar mmap\n",
+            "file:4:5:foo mmap bar_mmap\n",
+            "file:5:5:foo_mmap bar mmap baz\n",
+        )
+        .as_bytes()
+    );
+
+    // AC3: `libra grep --column --invert-match -w -e baz -- file`
+    let out = run_libra_command(
+        &[
+            "grep",
+            "--column",
+            "--invert-match",
+            "-w",
+            "-e",
+            "baz",
+            "--",
+            "file",
+        ],
+        &repo,
+    );
+    assert_cli_success(&out, "GR-11 AC3");
+    assert_eq!(
+        out.stdout,
+        concat!(
+            "file:1:foo mmap bar\n",
+            "file:1:foo_mmap bar\n",
+            "file:1:foo_mmap bar mmap\n",
+            "file:1:foo mmap bar_mmap\n",
+        )
+        .as_bytes()
+    );
+
+    // AC4: `libra grep --column pat f.txt` (including multi-byte UTF-8 `é`)
+    let out = run_libra_command(&["grep", "--column", "pat", "f.txt"], &repo);
+    assert_cli_success(&out, "GR-11 AC4");
+    assert_eq!(
+        out.stdout,
+        "f.txt:5:foo pat bar\nf.txt:1:pat at start\nf.txt:4:xx pat pat\nf.txt:4:é pat\n".as_bytes()
+    );
+
+    // AC5: `libra grep --column -o pat o.txt`
+    let out = run_libra_command(&["grep", "--column", "-o", "pat", "o.txt"], &repo);
+    assert_cli_success(&out, "GR-11 AC5");
+    assert_eq!(out.stdout, b"o.txt:4:pat\n");
+
+    // AC6: `libra grep -b pat f.txt`
+    let out = run_libra_command(&["grep", "-b", "pat", "f.txt"], &repo);
+    assert_cli_success(&out, "GR-11 AC6");
+    assert_eq!(
+        out.stdout,
+        "f.txt:1:4:foo pat bar\nf.txt:2:0:pat at start\nf.txt:3:3:xx pat pat\nf.txt:4:3:é pat\n"
+            .as_bytes()
+    );
+
+    // AC7: `libra grep -o -b pat f.txt`
+    let out = run_libra_command(&["grep", "-o", "-b", "pat", "f.txt"], &repo);
+    assert_cli_success(&out, "GR-11 AC7");
+    assert_eq!(
+        out.stdout,
+        b"f.txt:1:4:pat\nf.txt:2:0:pat\nf.txt:3:3:pat\nf.txt:3:7:pat\nf.txt:4:3:pat\n"
+    );
+
+    // AC8: JSON with `--column` (without `-b`) omits `byte_offset`.
+    let out = run_libra_command(
+        &["--json=compact", "grep", "--column", "pat", "f.txt"],
+        &repo,
+    );
+    assert_cli_success(&out, "GR-11 AC8");
+    let json = parse_json_stdout(&out);
+    let matches = json["data"]["matches"]
+        .as_array()
+        .expect("expected data.matches array");
+    assert_eq!(matches.len(), 4);
+    for (idx, item) in matches.iter().enumerate() {
+        assert_eq!(item["path"], "f.txt");
+        assert_eq!(item["line_number"], idx + 1);
+        assert!(
+            item.get("byte_offset").is_none(),
+            "GR-11 AC8 expected no byte_offset key, got {item}"
+        );
+    }
+}
+
+#[test]
+fn repeated_and_grouped_not() {
+    // Fixture F10 (GR-10 / #926): repeated `--not`, `--and`, `--or`, grouping, and `--column -v`.
+    let root = tempdir().expect("tempdir");
+    let repo = root.path().join("repo");
+    fs::create_dir_all(&repo).expect("mkdir repo");
+    super::init_repo_via_cli(&repo);
+    super::configure_identity_via_cli(&repo);
+
+    fs::write(repo.join("zz.txt"), "Hello world\n").expect("write zz.txt");
+    fs::write(
+        repo.join("hello_world"),
+        "Hello world\nHeLLo world\nHello_world\nHeLLo_world\n",
+    )
+    .expect("write hello_world");
+    assert_cli_success(&run_libra_command(&["add", "."], &repo), "add F10");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "init", "--no-verify"], &repo),
+        "commit F10",
+    );
+
+    // AC1: `libra grep -e ll --or --not -e _ hello_world`
+    let out = run_libra_command(
+        &[
+            "grep",
+            "-e",
+            "ll",
+            "--or",
+            "--not",
+            "-e",
+            "_",
+            "hello_world",
+        ],
+        &repo,
+    );
+    assert_cli_success(&out, "GR-10 AC1");
+    assert_eq!(
+        out.stdout,
+        b"hello_world:Hello world\nhello_world:HeLLo world\nhello_world:Hello_world\n"
+    );
+
+    // AC2: `libra grep --invert-match -e ll --or --not -e _ hello_world`
+    let out = run_libra_command(
+        &[
+            "grep",
+            "--invert-match",
+            "-e",
+            "ll",
+            "--or",
+            "--not",
+            "-e",
+            "_",
+            "hello_world",
+        ],
+        &repo,
+    );
+    assert_cli_success(&out, "GR-10 AC2");
+    assert_eq!(out.stdout, b"hello_world:HeLLo_world\n");
+
+    // AC3: `libra grep --invert-match --not -e _ --and --not -e ll hello_world`
+    let out = run_libra_command(
+        &[
+            "grep",
+            "--invert-match",
+            "--not",
+            "-e",
+            "_",
+            "--and",
+            "--not",
+            "-e",
+            "ll",
+            "hello_world",
+        ],
+        &repo,
+    );
+    assert_cli_success(&out, "GR-10 AC3");
+    assert_eq!(
+        out.stdout,
+        b"hello_world:Hello world\nhello_world:Hello_world\nhello_world:HeLLo_world\n"
+    );
+
+    // AC4: `libra grep --column --invert-match -e ll --or --not -e _ -- hello_world`
+    let out = run_libra_command(
+        &[
+            "grep",
+            "--column",
+            "--invert-match",
+            "-e",
+            "ll",
+            "--or",
+            "--not",
+            "-e",
+            "_",
+            "--",
+            "hello_world",
+        ],
+        &repo,
+    );
+    assert_cli_success(&out, "GR-10 AC4");
+    assert_eq!(out.stdout, b"hello_world:6:HeLLo_world\n");
+
+    // AC5: `libra grep --column --invert-match --not -e _ --and --not -e ll -- hello_world`
+    let out = run_libra_command(
+        &[
+            "grep",
+            "--column",
+            "--invert-match",
+            "--not",
+            "-e",
+            "_",
+            "--and",
+            "--not",
+            "-e",
+            "ll",
+            "--",
+            "hello_world",
+        ],
+        &repo,
+    );
+    assert_cli_success(&out, "GR-10 AC5");
+    assert_eq!(
+        out.stdout,
+        b"hello_world:3:Hello world\nhello_world:3:Hello_world\nhello_world:6:HeLLo_world\n"
+    );
+
+    // AC6: `libra grep -e o --and --not -e _ --and --not -e ll -- hello_world`
+    let out = run_libra_command(
+        &[
+            "grep",
+            "-e",
+            "o",
+            "--and",
+            "--not",
+            "-e",
+            "_",
+            "--and",
+            "--not",
+            "-e",
+            "ll",
+            "--",
+            "hello_world",
+        ],
+        &repo,
+    );
+    assert_cli_success(&out, "GR-10 AC6");
+    assert_eq!(out.stdout, b"hello_world:HeLLo world\n");
+
+    // AC7: `libra grep -e 'lo w' --or -e 'Lo_' --or -e zzz -- hello_world`
+    let out = run_libra_command(
+        &[
+            "grep",
+            "-e",
+            "lo w",
+            "--or",
+            "-e",
+            "Lo_",
+            "--or",
+            "-e",
+            "zzz",
+            "--",
+            "hello_world",
+        ],
+        &repo,
+    );
+    assert_cli_success(&out, "GR-10 AC7");
+    assert_eq!(
+        out.stdout,
+        b"hello_world:Hello world\nhello_world:HeLLo_world\n"
+    );
+
+    // AC8: `libra grep --not ( -e ll --or -e _ ) -- hello_world`
+    let out = run_libra_command(
+        &[
+            "grep",
+            "--not",
+            "(",
+            "-e",
+            "ll",
+            "--or",
+            "-e",
+            "_",
+            ")",
+            "--",
+            "hello_world",
+        ],
+        &repo,
+    );
+    assert_cli_success(&out, "GR-10 AC8");
+    assert_eq!(out.stdout, b"hello_world:HeLLo world\n");
+}
+
+#[test]
+fn recursive_and_no_recursive() {
+    // Fixture F12 (GR-12 / #928): `--recursive` / `--no-recursive` / `--max-depth` last-one-wins.
+    let root = tempdir().expect("tempdir");
+    let repo = root.path().join("repo");
+    fs::create_dir_all(repo.join("t/a")).expect("mkdir t/a");
+    super::init_repo_via_cli(&repo);
+    super::configure_identity_via_cli(&repo);
+
+    fs::write(repo.join("v"), "vvv\n").expect("write v");
+    fs::write(repo.join("t/v"), "vvv\n").expect("write t/v");
+    fs::write(repo.join("t/a/v"), "vvv\n").expect("write t/a/v");
+    assert_cli_success(&run_libra_command(&["add", "."], &repo), "add F12");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "init", "--no-verify"], &repo),
+        "commit F12",
+    );
+
+    let all_three = b"t/a/v:1:vvv\nt/v:1:vvv\nv:1:vvv\n";
+    let depth_one = b"t/v:1:vvv\nv:1:vvv\n";
+    let top_only = b"v:1:vvv\n";
+
+    // AC1: `--no-recursive -n -e vvv`
+    let out = run_libra_command(&["grep", "--no-recursive", "-n", "-e", "vvv"], &repo);
+    assert_cli_success(&out, "GR-12 AC1");
+    assert_eq!(out.stdout, top_only);
+
+    // AC2: `--max-depth -1 -n -e vvv` (must not treat `-1` as `-C 1`)
+    let out = run_libra_command(&["grep", "--max-depth", "-1", "-n", "-e", "vvv"], &repo);
+    assert_cli_success(&out, "GR-12 AC2");
+    assert_eq!(out.stdout, all_three);
+
+    // AC3: `-n --recursive --max-depth 1 -e vvv`
+    let out = run_libra_command(
+        &["grep", "-n", "--recursive", "--max-depth", "1", "-e", "vvv"],
+        &repo,
+    );
+    assert_cli_success(&out, "GR-12 AC3");
+    assert_eq!(out.stdout, depth_one);
+
+    // AC4: `-n --max-depth 1 --recursive -e vvv`
+    let out = run_libra_command(
+        &["grep", "-n", "--max-depth", "1", "--recursive", "-e", "vvv"],
+        &repo,
+    );
+    assert_cli_success(&out, "GR-12 AC4");
+    assert_eq!(out.stdout, all_three);
+
+    // AC5: `-n --no-recursive --max-depth 1 -e vvv`
+    let out = run_libra_command(
+        &[
+            "grep",
+            "-n",
+            "--no-recursive",
+            "--max-depth",
+            "1",
+            "-e",
+            "vvv",
+        ],
+        &repo,
+    );
+    assert_cli_success(&out, "GR-12 AC5");
+    assert_eq!(out.stdout, depth_one);
+
+    // AC6: `-n --max-depth 1 --no-recursive -e vvv`
+    let out = run_libra_command(
+        &[
+            "grep",
+            "-n",
+            "--max-depth",
+            "1",
+            "--no-recursive",
+            "-e",
+            "vvv",
+        ],
+        &repo,
+    );
+    assert_cli_success(&out, "GR-12 AC6");
+    assert_eq!(out.stdout, top_only);
+
+    // AC7: `--recursive -n -e vvv`
+    let out = run_libra_command(&["grep", "--recursive", "-n", "-e", "vvv"], &repo);
+    assert_cli_success(&out, "GR-12 AC7");
+    assert_eq!(out.stdout, all_three);
+
+    // AC8: `--max-depth 0 -n -e vvv`
+    let out = run_libra_command(&["grep", "--max-depth", "0", "-n", "-e", "vvv"], &repo);
+    assert_cli_success(&out, "GR-12 AC8");
+    assert_eq!(out.stdout, top_only);
+}
+
+#[test]
+fn pathspec_disambiguation() {
+    // Fixture F13 (GR-13 / #929): pathspec filtering, globs, missing `-- nonexistent`, and per-spec `--max-depth`.
+    let root = tempdir().expect("tempdir");
+    let repo = root.path().join("repo");
+    fs::create_dir_all(repo.join("t/a")).expect("mkdir t/a");
+    super::init_repo_via_cli(&repo);
+    super::configure_identity_via_cli(&repo);
+
+    fs::write(repo.join("v"), "vvv\n").expect("write v");
+    fs::write(repo.join("t/v"), "vvv\n").expect("write t/v");
+    fs::write(repo.join("t/a/v"), "vvv\n").expect("write t/a/v");
+    assert_cli_success(&run_libra_command(&["add", "."], &repo), "add F13");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "init", "--no-verify"], &repo),
+        "commit F13",
+    );
+
+    // AC1: `-n -e vvv -- v`
+    let out = run_libra_command(&["grep", "-n", "-e", "vvv", "--", "v"], &repo);
+    assert_cli_success(&out, "GR-13 AC1");
+    assert_eq!(out.stdout, b"v:1:vvv\n");
+
+    // AC2: `-n -e vvv -- t/*`
+    let out = run_libra_command(&["grep", "-n", "-e", "vvv", "--", "t/*"], &repo);
+    assert_cli_success(&out, "GR-13 AC2");
+    assert_eq!(out.stdout, b"t/a/v:1:vvv\nt/v:1:vvv\n");
+
+    // AC3: `-n -e vvv -- nonexistent` -> exit 1, empty stdout
+    let out = run_libra_command(&["grep", "-n", "-e", "vvv", "--", "nonexistent"], &repo);
+    assert_eq!(out.status.code(), Some(1), "GR-13 AC3");
+    assert!(out.stdout.is_empty(), "GR-13 AC3 stdout must be empty");
+
+    // AC4: `--max-depth 0 -n -e vvv -- . t`
+    let out = run_libra_command(
+        &[
+            "grep",
+            "--max-depth",
+            "0",
+            "-n",
+            "-e",
+            "vvv",
+            "--",
+            ".",
+            "t",
+        ],
+        &repo,
+    );
+    assert_cli_success(&out, "GR-13 AC4");
+    assert_eq!(out.stdout, b"t/v:1:vvv\nv:1:vvv\n");
+
+    // AC5: `-e vvv t` (without `--`)
+    let out = run_libra_command(&["grep", "-e", "vvv", "t"], &repo);
+    assert_cli_success(&out, "GR-13 AC5");
+    assert_eq!(out.stdout, b"t/a/v:vvv\nt/v:vvv\n");
+
+    // AC6: `-n -e vvv -- t`
+    let out = run_libra_command(&["grep", "-n", "-e", "vvv", "--", "t"], &repo);
+    assert_cli_success(&out, "GR-13 AC6");
+    assert_eq!(out.stdout, b"t/a/v:1:vvv\nt/v:1:vvv\n");
+
+    // AC7: `--max-depth 0 -n -e vvv -- *`
+    let out = run_libra_command(
+        &["grep", "--max-depth", "0", "-n", "-e", "vvv", "--", "*"],
+        &repo,
+    );
+    assert_cli_success(&out, "GR-13 AC7");
+    assert_eq!(out.stdout, b"t/a/v:1:vvv\nt/v:1:vvv\nv:1:vvv\n");
+
+    // AC8: `--max-depth 0 -n -e vvv -- t`
+    let out = run_libra_command(
+        &["grep", "--max-depth", "0", "-n", "-e", "vvv", "--", "t"],
+        &repo,
+    );
+    assert_cli_success(&out, "GR-13 AC8");
+    assert_eq!(out.stdout, b"t/v:1:vvv\n");
+}
+
+#[test]
+fn pattern_type_precedence_and_bre() {
+    // Fixture F14 (GR-14 / #930): `-F`/`-E`/`-G` last-one-wins, BRE literal `+`, and `grep.patternType=basic`.
+    let root = tempdir().expect("tempdir");
+    let repo = root.path().join("repo");
+    fs::create_dir_all(&repo).expect("mkdir repo");
+    super::init_repo_via_cli(&repo);
+    super::configure_identity_via_cli(&repo);
+
+    fs::write(repo.join("ab"), "a+b*c\na+bc\nabc\n").expect("write ab");
+    fs::write(repo.join("g.txt"), "abab\nabb\nab\n").expect("write g.txt");
+    assert_cli_success(&run_libra_command(&["add", "."], &repo), "add F14");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "init", "--no-verify"], &repo),
+        "commit F14",
+    );
+
+    // AC1: `-G "a+b*c" ab` -> BRE literal `+`
+    let out = run_libra_command(&["grep", "-G", "a+b*c", "ab"], &repo);
+    assert_cli_success(&out, "GR-14 AC1");
+    assert_eq!(out.stdout, b"ab:a+bc\n");
+
+    // AC2: `-F -E "a+b*c" ab` -> ERE wins
+    let out = run_libra_command(&["grep", "-F", "-E", "a+b*c", "ab"], &repo);
+    assert_cli_success(&out, "GR-14 AC2");
+    assert_eq!(out.stdout, b"ab:abc\n");
+
+    // AC3: `-F -E -G "a+b*c" ab` -> BRE wins
+    let out = run_libra_command(&["grep", "-F", "-E", "-G", "a+b*c", "ab"], &repo);
+    assert_cli_success(&out, "GR-14 AC3");
+    assert_eq!(out.stdout, b"ab:a+bc\n");
+
+    // AC4: `-E -F "a+b*c" ab` -> fixed wins
+    let out = run_libra_command(&["grep", "-E", "-F", "a+b*c", "ab"], &repo);
+    assert_cli_success(&out, "GR-14 AC4");
+    assert_eq!(out.stdout, b"ab:a+b*c\n");
+
+    // AC5: `-E -F -G "a+b*c" ab` -> BRE wins
+    let out = run_libra_command(&["grep", "-E", "-F", "-G", "a+b*c", "ab"], &repo);
+    assert_cli_success(&out, "GR-14 AC5");
+    assert_eq!(out.stdout, b"ab:a+bc\n");
+
+    // AC6: `-F -G -E "a+b*c" ab` -> ERE wins
+    let out = run_libra_command(&["grep", "-F", "-G", "-E", "a+b*c", "ab"], &repo);
+    assert_cli_success(&out, "GR-14 AC6");
+    assert_eq!(out.stdout, b"ab:abc\n");
+
+    // AC7: `-G -E -F "a+b*c" ab` -> fixed wins
+    let out = run_libra_command(&["grep", "-G", "-E", "-F", "a+b*c", "ab"], &repo);
+    assert_cli_success(&out, "GR-14 AC7");
+    assert_eq!(out.stdout, b"ab:a+b*c\n");
+
+    // AC8: `grep.patternType=basic` config default
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "grep.patternType", "basic"], &repo),
+        "set grep.patternType=basic",
+    );
+    let out = run_libra_command(&["grep", "a+b*c", "ab"], &repo);
+    assert_cli_success(&out, "GR-14 AC8");
+    assert_eq!(out.stdout, b"ab:a+bc\n");
+}
+
+#[test]
+fn perl_precedence_and_bracket_escapes() {
+    // Fixture F15 (GR-15 / #931): POSIX BRE/ERE bracket `[\d]`/`[\w]` literal sets + `-P` precedence.
+    let root = tempdir().expect("tempdir");
+    let repo = root.path().join("repo");
+    fs::create_dir_all(&repo).expect("mkdir repo");
+    super::init_repo_via_cli(&repo);
+    super::configure_identity_via_cli(&repo);
+
+    fs::write(
+        repo.join("b.txt"),
+        "123\nd\n\\\nw\nabc\n---\nab\nx(?<=a)b\n",
+    )
+    .expect("write b.txt");
+    fs::write(repo.join("d0"), "d\n0\n").expect("write d0");
+    fs::write(repo.join("d1"), "d\n0\n_\n").expect("write d1");
+    assert_cli_success(&run_libra_command(&["add", "."], &repo), "add F15");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "init", "--no-verify"], &repo),
+        "commit F15",
+    );
+
+    // AC1: `-G '[\d]' b.txt` -> literal `\` and `d`
+    let out = run_libra_command(&["grep", "-G", r"[\d]", "b.txt"], &repo);
+    assert_cli_success(&out, "GR-15 AC1");
+    assert_eq!(out.stdout, b"b.txt:d\nb.txt:\\\n");
+
+    // AC2: `-E '[\d]' d0 d1` -> `d0:d\nd1:d\n`
+    let out = run_libra_command(&["grep", "-E", r"[\d]", "d0", "d1"], &repo);
+    assert_cli_success(&out, "GR-15 AC2");
+    assert_eq!(out.stdout, b"d0:d\nd1:d\n");
+
+    // AC3: `-G '[\w]' b.txt` -> literal `\` and `w`
+    let out = run_libra_command(&["grep", "-G", r"[\w]", "b.txt"], &repo);
+    assert_cli_success(&out, "GR-15 AC3");
+    assert_eq!(out.stdout, b"b.txt:\\\nb.txt:w\n");
+
+    // AC4: `-E '[\w]' b.txt` -> literal `\` and `w`
+    let out = run_libra_command(&["grep", "-E", r"[\w]", "b.txt"], &repo);
+    assert_cli_success(&out, "GR-15 AC4");
+    assert_eq!(out.stdout, b"b.txt:\\\nb.txt:w\n");
+
+    // AC5: `-P -F '(?<=a)b' b.txt` -> `-F` wins
+    let out = run_libra_command(&["grep", "-P", "-F", "(?<=a)b", "b.txt"], &repo);
+    assert_cli_success(&out, "GR-15 AC5");
+    assert_eq!(out.stdout, b"b.txt:x(?<=a)b\n");
+
+    // AC6: `-G -F -P -E '[\d]' d0` -> `-E` wins
+    let out = run_libra_command(&["grep", "-G", "-F", "-P", "-E", r"[\d]", "d0"], &repo);
+    assert_cli_success(&out, "GR-15 AC6");
+    assert_eq!(out.stdout, b"d0:d\n");
+
+    // AC7: `-P '[\d]' b.txt` -> PCRE digit match
+    let out = run_libra_command(&["grep", "-P", r"[\d]", "b.txt"], &repo);
+    assert_cli_success(&out, "GR-15 AC7");
+    assert_eq!(out.stdout, b"b.txt:123\n");
+
+    // AC8: `-E '[\w]' d0 d1` -> exit 1, empty stdout
+    let out = run_libra_command(&["grep", "-E", r"[\w]", "d0", "d1"], &repo);
+    assert_eq!(out.status.code(), Some(1), "GR-15 AC8");
+    assert!(out.stdout.is_empty(), "GR-15 AC8 stdout must be empty");
+}
+
+#[test]
+fn rev_search_quoted_paths() {
+    // Fixture F16 (GR-16 / #932): `<rev>` with spaces/quotes in paths, C-quoting, and `-z`.
+    let root = tempdir().expect("tempdir");
+    let repo = root.path().join("repo");
+    fs::create_dir_all(repo.join("t")).expect("mkdir repo/t");
+    super::init_repo_via_cli(&repo);
+    super::configure_identity_via_cli(&repo);
+
+    fs::write(repo.join("a b"), "unusual\nhello\n").expect("write a b");
+    fs::write(repo.join("c.txt"), "unusual\nhello\n").expect("write c.txt");
+    #[cfg(unix)]
+    {
+        fs::write(repo.join("\"q\" p"), "unusual\n").expect("write \"q\" p");
+        fs::write(repo.join("t/n \"q\""), "unusual\n").expect("write t/n \"q\"");
+    }
+    assert_cli_success(&run_libra_command(&["add", "."], &repo), "add F16");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "init", "--no-verify"], &repo),
+        "commit F16",
+    );
+
+    // AC1: `libra grep hello HEAD` matches `a b` and `c.txt`.
+    let out = run_libra_command(&["grep", "hello", "HEAD"], &repo);
+    assert_cli_success(&out, "GR-16 AC1");
+    assert_eq!(out.stdout, b"HEAD:a b:hello\nHEAD:c.txt:hello\n");
+
+    // AC8: `libra grep hello HEAD -- .`
+    let out = run_libra_command(&["grep", "hello", "HEAD", "--", "."], &repo);
+    assert_cli_success(&out, "GR-16 AC8");
+    assert_eq!(out.stdout, b"HEAD:a b:hello\nHEAD:c.txt:hello\n");
+
+    #[cfg(unix)]
+    {
+        // AC2 & AC3: `libra grep unusual HEAD` C-quotes paths while keeping `HEAD:` outside quotes.
+        let expected_ac3 = concat!(
+            "HEAD:\"\\\"q\\\" p\":unusual\n",
+            "HEAD:a b:unusual\n",
+            "HEAD:c.txt:unusual\n",
+            "HEAD:\"t/n \\\"q\\\"\":unusual\n",
+        );
+        let out = run_libra_command(&["grep", "unusual", "HEAD"], &repo);
+        assert_cli_success(&out, "GR-16 AC2/AC3");
+        let stdout_str = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout_str
+                .lines()
+                .any(|l| l.starts_with("HEAD:\"\\\"q\\\" p\"")),
+            "GR-16 AC2 missing quoted path line in:\n{stdout_str}"
+        );
+        assert_eq!(out.stdout, expected_ac3.as_bytes());
+
+        // AC4: `libra grep -z unusual HEAD` uses raw unquoted paths + NUL separators.
+        let out = run_libra_command(&["grep", "-z", "unusual", "HEAD"], &repo);
+        assert_cli_success(&out, "GR-16 AC4");
+        assert_eq!(
+            out.stdout,
+            b"HEAD:\"q\" p\0unusual\nHEAD:a b\0unusual\nHEAD:c.txt\0unusual\nHEAD:t/n \"q\"\0unusual\n"
+        );
+
+        // AC5: worktree `libra grep -z unusual` uses raw unquoted paths + NUL separators.
+        let out = run_libra_command(&["grep", "-z", "unusual"], &repo);
+        assert_cli_success(&out, "GR-16 AC5");
+        assert_eq!(
+            out.stdout,
+            b"\"q\" p\0unusual\na b\0unusual\nc.txt\0unusual\nt/n \"q\"\0unusual\n"
+        );
+
+        // AC6: `libra grep unusual HEAD -- .` matches AC3 verbatim.
+        let out = run_libra_command(&["grep", "unusual", "HEAD", "--", "."], &repo);
+        assert_cli_success(&out, "GR-16 AC6");
+        assert_eq!(out.stdout, expected_ac3.as_bytes());
+
+        // AC7: in subdirectory `t`, `libra grep unusual HEAD` outputs subdirectory-relative path.
+        let out = run_libra_command(&["grep", "unusual", "HEAD"], &repo.join("t"));
+        assert_cli_success(&out, "GR-16 AC7");
+        assert_eq!(out.stdout, b"HEAD:\"n \\\"q\\\"\":unusual\n");
+    }
+}
+
+#[test]
+fn short_h_no_filename() {
+    // Fixture F17 (GR-17 / #933 + #920 AC3): `-h`/`--no-filename`, `-H`/`--with-filename`, `--heading`, `--help`, `-ah`.
+    let root = tempdir().expect("tempdir");
+    let repo = root.path().join("repo");
+    fs::create_dir_all(&repo).expect("mkdir repo");
+    super::init_repo_via_cli(&repo);
+    super::configure_identity_via_cli(&repo);
+
+    let binary_a = b"binary\0file\0m[*]c\0*\xc3\xa6\0\xc3\xb0\n";
+    fs::write(repo.join("a.txt"), "foo 1\nbar\nfoo 2\n").expect("write a.txt");
+    fs::write(repo.join("b.txt"), "foo 3\n").expect("write b.txt");
+    fs::write(repo.join("a"), binary_a).expect("write a");
+    fs::write(repo.join("ab"), "a+b*c\na+bc\nabc\n").expect("write ab");
+    assert_cli_success(&run_libra_command(&["add", "."], &repo), "add F17");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "init", "--no-verify"], &repo),
+        "commit F17",
+    );
+
+    // AC1: `libra grep -h -e b ab`
+    let out = run_libra_command(&["grep", "-h", "-e", "b", "ab"], &repo);
+    assert_cli_success(&out, "GR-17 AC1");
+    assert_eq!(out.stdout, b"a+b*c\na+bc\nabc\n");
+
+    // AC2: `libra grep --no-filename foo HEAD`
+    let out = run_libra_command(&["grep", "--no-filename", "foo", "HEAD"], &repo);
+    assert_cli_success(&out, "GR-17 AC2");
+    assert_eq!(out.stdout, b"foo 1\nfoo 2\nfoo 3\n");
+
+    // AC3: `libra grep --count -h -e b -- ab`
+    let out = run_libra_command(&["grep", "--count", "-h", "-e", "b", "--", "ab"], &repo);
+    assert_cli_success(&out, "GR-17 AC3");
+    assert_eq!(out.stdout, b"3\n");
+
+    // AC4: `libra grep --no-filename --with-filename foo`
+    let out = run_libra_command(&["grep", "--no-filename", "--with-filename", "foo"], &repo);
+    assert_cli_success(&out, "GR-17 AC4");
+    assert_eq!(out.stdout, b"a.txt:foo 1\na.txt:foo 2\nb.txt:foo 3\n");
+
+    // AC5: `libra grep -H -h foo`
+    let out = run_libra_command(&["grep", "-H", "-h", "foo"], &repo);
+    assert_cli_success(&out, "GR-17 AC5");
+    assert_eq!(out.stdout, b"foo 1\nfoo 2\nfoo 3\n");
+
+    // AC6: `libra grep -h --heading foo`
+    let out = run_libra_command(&["grep", "-h", "--heading", "foo"], &repo);
+    assert_cli_success(&out, "GR-17 AC6");
+    assert_eq!(out.stdout, b"a.txt\nfoo 1\nfoo 2\nb.txt\nfoo 3\n");
+
+    // AC7: `libra grep --help` exits 0 with `Usage: libra grep` and `--no-filename`.
+    let out = run_libra_command(&["grep", "--help"], &repo);
+    assert_eq!(out.status.code(), Some(0), "GR-17 AC7");
+    let help = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        help.contains("Usage: libra grep") && help.contains("--no-filename"),
+        "GR-17 AC7 help output:\n{help}"
+    );
+
+    // AC8: `libra grep -ah ina a` outputs raw bytes of `a` with no filename prefix.
+    let out = run_libra_command(&["grep", "-ah", "ina", "a"], &repo);
+    assert_cli_success(&out, "GR-17 AC8");
+    assert_eq!(out.stdout, binary_a);
+}
+
+#[test]
+fn color_grep_switch() {
+    // Fixture F18 (GR-18 / #934 part 1/3): global `--color` and `color.grep`/`color.ui` cascade.
+    let root = tempdir().expect("tempdir");
+    let repo = root.path().join("repo");
+    fs::create_dir_all(&repo).expect("mkdir repo");
+    super::init_repo_via_cli(&repo);
+    super::configure_identity_via_cli(&repo);
+
+    fs::write(repo.join("b.txt"), "foo 3\n").expect("write b.txt");
+    assert_cli_success(&run_libra_command(&["add", "."], &repo), "add F18");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "init", "--no-verify"], &repo),
+        "commit F18",
+    );
+
+    let colored = b"\x1b[35mb.txt\x1b[m\x1b[36m:\x1b[m\x1b[1;31mfoo\x1b[m 3\n";
+    let plain = b"b.txt:foo 3\n";
+
+    let clear_color_cfg = |repo: &Path| {
+        let _ = run_libra_command(&["config", "unset", "color.grep"], repo);
+        let _ = run_libra_command(&["config", "unset", "color.ui"], repo);
+    };
+
+    // AC1: `--color=always` in non-TTY pipe
+    clear_color_cfg(&repo);
+    let out = run_libra_command(&["grep", "--color=always", "foo", "b.txt"], &repo);
+    assert_cli_success(&out, "GR-18 AC1");
+    assert_eq!(out.stdout, colored);
+
+    // AC3: `color.grep=always` without `--color`
+    clear_color_cfg(&repo);
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "color.grep", "always"], &repo),
+        "set color.grep=always",
+    );
+    let out = run_libra_command(&["grep", "foo", "b.txt"], &repo);
+    assert_cli_success(&out, "GR-18 AC3");
+    assert_eq!(out.stdout, colored);
+
+    // AC4: `color.ui=always` when `color.grep` unset
+    clear_color_cfg(&repo);
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "color.ui", "always"], &repo),
+        "set color.ui=always",
+    );
+    let out = run_libra_command(&["grep", "foo", "b.txt"], &repo);
+    assert_cli_success(&out, "GR-18 AC4");
+    assert_eq!(out.stdout, colored);
+
+    // AC5: `color.grep=never` overrides `color.ui=always`
+    clear_color_cfg(&repo);
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "color.ui", "always"], &repo),
+        "set color.ui=always",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "color.grep", "never"], &repo),
+        "set color.grep=never",
+    );
+    let out = run_libra_command(&["grep", "foo", "b.txt"], &repo);
+    assert_cli_success(&out, "GR-18 AC5");
+    assert_eq!(out.stdout, plain);
+
+    // AC6: `--color=never` overrides `color.grep=always`
+    clear_color_cfg(&repo);
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "color.grep", "always"], &repo),
+        "set color.grep=always",
+    );
+    let out = run_libra_command(&["grep", "--color=never", "foo", "b.txt"], &repo);
+    assert_cli_success(&out, "GR-18 AC6");
+    assert_eq!(out.stdout, plain);
+
+    // AC7: bare `--color` overrides `color.grep=never`
+    clear_color_cfg(&repo);
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "color.grep", "never"], &repo),
+        "set color.grep=never",
+    );
+    let out = run_libra_command(&["grep", "--color", "foo", "b.txt"], &repo);
+    assert_cli_success(&out, "GR-18 AC7");
+    assert_eq!(out.stdout, colored);
+
+    // AC8: `--color=auto` in non-TTY pipe emits plain text when config unset
+    clear_color_cfg(&repo);
+    let out = run_libra_command(&["grep", "--color=auto", "foo", "b.txt"], &repo);
+    assert_cli_success(&out, "GR-18 AC8");
+    assert_eq!(out.stdout, plain);
+}
+
+#[cfg(unix)]
+#[test]
+fn color_grep_auto_tty() {
+    use std::{
+        io::Read,
+        time::{Duration, Instant},
+    };
+
+    use portable_pty::{CommandBuilder, PtySize, native_pty_system};
+
+    // Fixture F18 (GR-18 AC2): `--color=auto` under a pseudo-TTY (`TERM=xterm`) emits Git default ANSI colors.
+    let root = tempdir().expect("tempdir");
+    let repo = root.path().join("repo");
+    let home = root.path().join("iso-home");
+    fs::create_dir_all(&repo).expect("mkdir repo");
+    let config_home = home.join(".config");
+    let libra_home = home.join(".libra");
+    fs::create_dir_all(&config_home).expect("mkdir config_home");
+    fs::create_dir_all(&libra_home).expect("mkdir libra_home");
+
+    super::init_repo_via_cli(&repo);
+    super::configure_identity_via_cli(&repo);
+    fs::write(repo.join("b.txt"), "foo 3\n").expect("write b.txt");
+    assert_cli_success(&run_libra_command(&["add", "."], &repo), "add F18 pty");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "init", "--no-verify"], &repo),
+        "commit F18 pty",
+    );
+
+    let pair = native_pty_system()
+        .openpty(PtySize {
+            rows: 24,
+            cols: 80,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .expect("open pty");
+
+    let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_libra"));
+    for arg in ["--no-pager", "grep", "--color=auto", "foo", "b.txt"] {
+        cmd.arg(arg);
+    }
+    cmd.cwd(&repo);
+    cmd.env_clear();
+    cmd.env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin");
+    cmd.env("HOME", &home);
+    cmd.env("USERPROFILE", &home);
+    cmd.env("XDG_CONFIG_HOME", &config_home);
+    cmd.env("LIBRA_CONFIG_GLOBAL_DB", libra_home.join("config.db"));
+    cmd.env(
+        "LIBRA_CONFIG_SYSTEM_DB",
+        libra_home.join("system-config.db"),
+    );
+    cmd.env("LANG", "C");
+    cmd.env("LC_ALL", "C");
+    cmd.env("LIBRA_TEST", "1");
+    cmd.env("TERM", "xterm");
+
+    let mut child = pair.slave.spawn_command(cmd).expect("spawn under pty");
+    drop(pair.slave);
+
+    let mut reader = pair.master.try_clone_reader().expect("clone pty reader");
+    let reader_thread = std::thread::spawn(move || {
+        let mut out = Vec::new();
+        let mut buf = [0u8; 4096];
+        while let Ok(n) = reader.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            out.extend_from_slice(&buf[..n]);
+        }
+        out
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let status = loop {
+        match child.try_wait().expect("poll pty child") {
+            Some(status) => break status,
+            None if Instant::now() >= deadline => {
+                let _ = child.kill();
+                panic!("libra --no-pager grep --color=auto did not exit within 30s on PTY");
+            }
+            None => std::thread::sleep(Duration::from_millis(20)),
+        }
+    };
+    drop(pair.master);
+    let bytes = reader_thread.join().expect("join pty reader");
+
+    assert!(
+        status.success(),
+        "GR-18 AC2 expected success exit on PTY, got {status:?}; output: {:?}",
+        String::from_utf8_lossy(&bytes)
+    );
+    let expected = b"\x1b[35mb.txt\x1b[m\x1b[36m:\x1b[m\x1b[1;31mfoo\x1b[m 3\r\n";
+    assert!(
+        bytes.windows(expected.len()).any(|w| w == expected),
+        "GR-18 AC2 expected Git default ANSI bytes {:?} in PTY output {:?}",
+        String::from_utf8_lossy(expected),
+        String::from_utf8_lossy(&bytes)
+    );
+}
+
+#[test]
+fn color_grep_core_slots() {
+    // Fixture F22 (GR-22 / #934 part 2/3): `separator`, `filename`, `match`, `linenumber`, `context`, and invalid slot -> 128.
+    let root = tempdir().expect("tempdir");
+    let repo = root.path().join("repo");
+    fs::create_dir_all(&repo).expect("mkdir repo");
+    super::init_repo_via_cli(&repo);
+    super::configure_identity_via_cli(&repo);
+
+    fs::write(repo.join("a.txt"), "foo 1\nbar\nfoo 2\n").expect("write a.txt");
+    fs::write(repo.join("g.txt"), "foo\nx\ny\nz\nfoo\n").expect("write g.txt");
+    assert_cli_success(&run_libra_command(&["add", "."], &repo), "add F22");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "init", "--no-verify"], &repo),
+        "commit F22",
+    );
+
+    let set_slot = |key: &str, val: &str| {
+        assert_cli_success(
+            &run_libra_command(&["config", "set", key, val], &repo),
+            &format!("set {key}={val}"),
+        );
+    };
+    let unset_slot = |key: &str| {
+        let _ = run_libra_command(&["config", "unset", key], &repo);
+    };
+
+    // AC1: `color.grep.separator=red` colors `:` separators.
+    set_slot("color.grep.separator", "red");
+    let out = run_libra_command(&["grep", "--color=always", "-n", "foo", "a.txt"], &repo);
+    assert_cli_success(&out, "GR-22 AC1");
+    assert_eq!(
+        out.stdout,
+        concat!(
+            "\x1b[35ma.txt\x1b[m\x1b[31m:\x1b[m\x1b[32m1\x1b[m\x1b[31m:\x1b[m\x1b[1;31mfoo\x1b[m 1\n",
+            "\x1b[35ma.txt\x1b[m\x1b[31m:\x1b[m\x1b[32m3\x1b[m\x1b[31m:\x1b[m\x1b[1;31mfoo\x1b[m 2\n",
+        )
+        .as_bytes()
+    );
+
+    // AC2: `color.grep.separator=red` colors `-` context separator.
+    let out = run_libra_command(&["grep", "--color=always", "-A1", "foo", "a.txt"], &repo);
+    assert_cli_success(&out, "GR-22 AC2");
+    let lines: Vec<&[u8]> = out.stdout.split(|&b| b == b'\n').collect();
+    assert_eq!(lines[1], b"\x1b[35ma.txt\x1b[m\x1b[31m-\x1b[mbar");
+
+    // AC3: `color.grep.separator=red` colors `--` group separator.
+    let out = run_libra_command(&["grep", "--color=always", "-A1", "foo", "g.txt"], &repo);
+    assert_cli_success(&out, "GR-22 AC3");
+    let lines: Vec<&[u8]> = out.stdout.split(|&b| b == b'\n').collect();
+    assert_eq!(lines[2], b"\x1b[31m--\x1b[m");
+    unset_slot("color.grep.separator");
+
+    // AC4: `color.grep.filename=yellow`
+    set_slot("color.grep.filename", "yellow");
+    let out = run_libra_command(&["grep", "--color=always", "foo", "a.txt"], &repo);
+    assert_cli_success(&out, "GR-22 AC4");
+    for line in out.stdout.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
+        assert!(
+            line.starts_with(b"\x1b[33ma.txt\x1b[m\x1b[36m:\x1b[m"),
+            "GR-22 AC4 unexpected line: {:?}",
+            String::from_utf8_lossy(line)
+        );
+    }
+    unset_slot("color.grep.filename");
+
+    // AC5: `color.grep.match=green`
+    set_slot("color.grep.match", "green");
+    let out = run_libra_command(&["grep", "--color=always", "foo", "a.txt"], &repo);
+    assert_cli_success(&out, "GR-22 AC5");
+    let lines: Vec<&[u8]> = out.stdout.split(|&b| b == b'\n').collect();
+    assert_eq!(
+        lines[0],
+        b"\x1b[35ma.txt\x1b[m\x1b[36m:\x1b[m\x1b[32mfoo\x1b[m 1"
+    );
+    unset_slot("color.grep.match");
+
+    // AC6: `color.grep.linenumber=blue`
+    set_slot("color.grep.linenumber", "blue");
+    let out = run_libra_command(&["grep", "--color=always", "-n", "foo", "a.txt"], &repo);
+    assert_cli_success(&out, "GR-22 AC6");
+    let lines: Vec<&[u8]> = out.stdout.split(|&b| b == b'\n').collect();
+    assert_eq!(
+        lines[0],
+        b"\x1b[35ma.txt\x1b[m\x1b[36m:\x1b[m\x1b[34m1\x1b[m\x1b[36m:\x1b[m\x1b[1;31mfoo\x1b[m 1"
+    );
+    unset_slot("color.grep.linenumber");
+
+    // AC7: `color.grep.context=magenta`
+    set_slot("color.grep.context", "magenta");
+    let out = run_libra_command(&["grep", "--color=always", "-A1", "foo", "a.txt"], &repo);
+    assert_cli_success(&out, "GR-22 AC7");
+    let lines: Vec<&[u8]> = out.stdout.split(|&b| b == b'\n').collect();
+    assert_eq!(
+        lines[1],
+        b"\x1b[35ma.txt\x1b[m\x1b[36m-\x1b[m\x1b[35mbar\x1b[m"
+    );
+    unset_slot("color.grep.context");
+
+    // AC8: invalid `color.grep.match=notacolor` exits 128 with LBR-CLI-002 even under `--color=never`.
+    set_slot("color.grep.match", "notacolor");
+    let out = run_libra_command(&["grep", "--color=never", "foo", "a.txt"], &repo);
+    assert_eq!(out.status.code(), Some(128), "GR-22 AC8 exit code");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("LBR-CLI-002"), "GR-22 AC8 stderr: {stderr}");
+    unset_slot("color.grep.match");
+}
+
+#[test]
+fn color_grep_extended_slots() {
+    // Fixture F23 (GR-23 / #934 part 3/3 + #924 AC4): `function`, `selected`, `matchContext`, `matchSelected`,
+    // and upstream `t7810` color tests.
+    let root = tempdir().expect("tempdir");
+    let repo = root.path().join("repo");
+    let home = root.path().join("iso-home");
+    fs::create_dir_all(&repo).expect("mkdir repo");
+    super::init_repo_via_cli(&repo);
+    super::configure_identity_via_cli(&repo);
+
+    fs::write(
+        repo.join("code.c"),
+        "int main(void)\n{\n  foo bar;\n  bar only\n}\n",
+    )
+    .expect("write code.c");
+    fs::write(
+        repo.join("hello.c"),
+        "#include <assert.h>\n#include <stdio.h>\n\nint main(int argc, const char **argv)\n{\n\tprintf(\"Hello world.\\n\");\n\treturn 0;\n\t/* char ?? */\n}\n\n",
+    )
+    .expect("write hello.c");
+    fs::write(
+        repo.join("hello_world"),
+        "Hello world\nHeLLo world\nHello_world\nHeLLo_world\n",
+    )
+    .expect("write hello_world");
+    fs::write(
+        repo.join("space"),
+        concat!(
+            "line without leading space1\n",
+            " line with leading space1\n",
+            " line with leading space2\n",
+            " line with leading space3\n",
+            "line without leading space2\n",
+        ),
+    )
+    .expect("write space");
+    assert_cli_success(&run_libra_command(&["add", "."], &repo), "add F23");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "init", "--no-verify"], &repo),
+        "commit F23",
+    );
+
+    let all_slots = [
+        "color.grep.context",
+        "color.grep.filename",
+        "color.grep.function",
+        "color.grep.linenumber",
+        "color.grep.match",
+        "color.grep.matchContext",
+        "color.grep.matchSelected",
+        "color.grep.selected",
+        "color.grep.separator",
+    ];
+    let clear_all = |repo: &Path| {
+        for key in all_slots {
+            let _ = run_libra_command(&["config", "unset", key], repo);
+        }
+    };
+    let set_slot = |key: &str, val: &str| {
+        assert_cli_success(
+            &run_libra_command(&["config", "set", key, val], &repo),
+            &format!("set {key}={val}"),
+        );
+    };
+
+    // AC1: `color.grep.function=blue`
+    clear_all(&repo);
+    set_slot("color.grep.function", "blue");
+    let out = run_libra_command(&["grep", "--color=always", "-p", "foo", "code.c"], &repo);
+    assert_cli_success(&out, "GR-23 AC1");
+    let lines: Vec<&[u8]> = out.stdout.split(|&b| b == b'\n').collect();
+    assert_eq!(
+        lines[0],
+        b"\x1b[35mcode.c\x1b[m\x1b[36m=\x1b[m\x1b[34mint main(void)\x1b[m"
+    );
+
+    // AC2: `color.grep.selected=yellow`
+    clear_all(&repo);
+    set_slot("color.grep.selected", "yellow");
+    let out = run_libra_command(&["grep", "--color=always", "foo", "code.c"], &repo);
+    assert_cli_success(&out, "GR-23 AC2");
+    assert_eq!(
+        out.stdout,
+        b"\x1b[35mcode.c\x1b[m\x1b[36m:\x1b[m\x1b[33m  \x1b[m\x1b[1;31mfoo\x1b[m\x1b[33m bar;\x1b[m\n"
+    );
+
+    // AC3: `color.grep.matchContext=cyan`
+    clear_all(&repo);
+    set_slot("color.grep.matchContext", "cyan");
+    let out = run_libra_command(
+        &["grep", "--color=always", "-v", "-C1", "foo", "code.c"],
+        &repo,
+    );
+    assert_cli_success(&out, "GR-23 AC3");
+    let lines: Vec<&[u8]> = out.stdout.split(|&b| b == b'\n').collect();
+    assert_eq!(
+        lines[2],
+        b"\x1b[35mcode.c\x1b[m\x1b[36m-\x1b[m  \x1b[36mfoo\x1b[m bar;"
+    );
+
+    // AC4: `color.grep.matchSelected=green`
+    clear_all(&repo);
+    set_slot("color.grep.matchSelected", "green");
+    let out = run_libra_command(
+        &["grep", "--color=always", "-e", "foo", "-e", "bar", "code.c"],
+        &repo,
+    );
+    assert_cli_success(&out, "GR-23 AC4");
+    let lines: Vec<&[u8]> = out.stdout.split(|&b| b == b'\n').collect();
+    assert_eq!(
+        lines[0],
+        b"\x1b[35mcode.c\x1b[m\x1b[36m:\x1b[m  \x1b[32mfoo\x1b[m \x1b[32mbar\x1b[m;"
+    );
+
+    // AC5: upstream `t7810:1781-1787` `grep --color -e A -e B with context`
+    clear_all(&repo);
+    for key in [
+        "color.grep.context",
+        "color.grep.filename",
+        "color.grep.function",
+        "color.grep.linenumber",
+        "color.grep.matchContext",
+        "color.grep.selected",
+        "color.grep.separator",
+    ] {
+        set_slot(key, "normal");
+    }
+    set_slot("color.grep.matchSelected", "red");
+    let out = run_libra_command(
+        &[
+            "grep",
+            "--color=always",
+            "-C2",
+            "-e",
+            "with ",
+            "-e",
+            "space2",
+            "space",
+        ],
+        &repo,
+    );
+    assert_cli_success(&out, "GR-23 AC5");
+    assert_eq!(
+        out.stdout,
+        concat!(
+            "space-line without leading space1\n",
+            "space: line \x1b[31mwith \x1b[mleading space1\n",
+            "space: line \x1b[31mwith \x1b[mleading \x1b[31mspace2\x1b[m\n",
+            "space: line \x1b[31mwith \x1b[mleading space3\n",
+            "space:line without leading \x1b[31mspace2\x1b[m\n",
+        )
+        .as_bytes()
+    );
+
+    // AC6: `color.grep.match=green` sets both `matchSelected` and `matchContext`.
+    clear_all(&repo);
+    set_slot("color.grep.match", "green");
+    let out = run_libra_command(
+        &["grep", "--color=always", "-v", "-C1", "foo", "code.c"],
+        &repo,
+    );
+    assert_cli_success(&out, "GR-23 AC6");
+    let lines: Vec<&[u8]> = out.stdout.split(|&b| b == b'\n').collect();
+    assert_eq!(
+        lines[2],
+        b"\x1b[35mcode.c\x1b[m\x1b[36m-\x1b[m  \x1b[32mfoo\x1b[m bar;"
+    );
+
+    // AC7: upstream `t7810:1675-1697` `grep --color, separator`
+    clear_all(&repo);
+    for key in [
+        "color.grep.context",
+        "color.grep.filename",
+        "color.grep.function",
+        "color.grep.linenumber",
+        "color.grep.match",
+        "color.grep.selected",
+    ] {
+        set_slot(key, "normal");
+    }
+    set_slot("color.grep.separator", "red");
+    let out = run_libra_command(
+        &[
+            "grep",
+            "--color=always",
+            "-A1",
+            "-e",
+            "char",
+            "-e",
+            "lo_w",
+            "hello.c",
+            "hello_world",
+        ],
+        &repo,
+    );
+    assert_cli_success(&out, "GR-23 AC7");
+    assert_eq!(
+        out.stdout,
+        concat!(
+            "hello.c\x1b[31m:\x1b[mint main(int argc, const char **argv)\n",
+            "hello.c\x1b[31m-\x1b[m{\n",
+            "\x1b[31m--\x1b[m\n",
+            "hello.c\x1b[31m:\x1b[m\t/* char ?? */\n",
+            "hello.c\x1b[31m-\x1b[m}\n",
+            "\x1b[31m--\x1b[m\n",
+            "hello_world\x1b[31m:\x1b[mHello_world\n",
+            "hello_world\x1b[31m-\x1b[mHeLLo_world\n",
+        )
+        .as_bytes()
+    );
+
+    // AC8: upstream `t7810:1850-1871` `grep --color -e A --and -e B -p with context`
+    clear_all(&repo);
+    for key in [
+        "color.grep.context",
+        "color.grep.filename",
+        "color.grep.function",
+        "color.grep.linenumber",
+        "color.grep.matchContext",
+        "color.grep.selected",
+        "color.grep.separator",
+    ] {
+        set_slot(key, "normal");
+    }
+    set_slot("color.grep.matchSelected", "red");
+    let out = gr_run_with_isolated_env(
+        &[
+            "grep",
+            "--color=always",
+            "-p",
+            "-C3",
+            "-e",
+            "int",
+            "--and",
+            "-e",
+            "Hello",
+            "--no-index",
+            "hello.c",
+        ],
+        &repo,
+        &home,
+        &[],
+    );
+    assert_cli_success(&out, "GR-23 AC8");
+    assert_eq!(
+        out.stdout,
+        concat!(
+            "hello.c-\n",
+            "hello.c=int main(int argc, const char **argv)\n",
+            "hello.c-{\n",
+            "hello.c:\tpr\x1b[31mint\x1b[mf(\"\x1b[31mHello\x1b[m world.\\n\");\n",
+            "hello.c-\treturn 0;\n",
+            "hello.c-\t/* char ?? */\n",
+            "hello.c-}\n",
+        )
+        .as_bytes()
+    );
+    clear_all(&repo);
+}
+
+#[test]
+fn color_grep_explicit_auto_overrides_config() {
+    // GAW-12 (#934): explicit `--color=auto` overrides `color.grep=always` and `color.ui=always`
+    // in a non-TTY pipe, while omitted `--color` still honors config.
+    let root = tempdir().expect("tempdir");
+    let repo = root.path().join("repo");
+    let home = root.path().join("iso-home");
+    fs::create_dir_all(&repo).expect("mkdir repo");
+    super::init_repo_via_cli(&repo);
+    super::configure_identity_via_cli(&repo);
+
+    fs::write(repo.join("b.txt"), "foo 3\n").expect("write b.txt");
+    assert_cli_success(&run_libra_command(&["add", "."], &repo), "add GAW-12");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "init", "--no-verify"], &repo),
+        "commit GAW-12",
+    );
+
+    let colored = b"\x1b[35mb.txt\x1b[m\x1b[36m:\x1b[m\x1b[1;31mfoo\x1b[m 3\n";
+    let plain = b"b.txt:foo 3\n";
+
+    // `color.grep=always` + piped explicit `--color=auto` -> plain output (zero ANSI escapes).
+    assert_cli_success(
+        &gr_run_with_isolated_env(
+            &["config", "set", "color.grep", "always"],
+            &repo,
+            &home,
+            &[],
+        ),
+        "set color.grep=always",
+    );
+    let out =
+        gr_run_with_isolated_env(&["grep", "--color=auto", "foo", "b.txt"], &repo, &home, &[]);
+    assert_cli_success(&out, "GAW-12 AC1 grep --color=auto over color.grep=always");
+    assert_eq!(out.stdout, plain);
+
+    // Leading global `--color=auto` before subcommand behaves identically.
+    let out =
+        gr_run_with_isolated_env(&["--color=auto", "grep", "foo", "b.txt"], &repo, &home, &[]);
+    assert_cli_success(
+        &out,
+        "GAW-12 AC1 leading --color=auto over color.grep=always",
+    );
+    assert_eq!(out.stdout, plain);
+
+    // Omitted `--color` still honors `color.grep=always`.
+    let out = gr_run_with_isolated_env(&["grep", "foo", "b.txt"], &repo, &home, &[]);
+    assert_cli_success(&out, "GAW-12 AC2 omitted --color honors color.grep=always");
+    assert_eq!(out.stdout, colored);
+
+    // `color.ui=always` + piped explicit `--color=auto` -> plain output.
+    assert_cli_success(
+        &gr_run_with_isolated_env(&["config", "unset", "color.grep"], &repo, &home, &[]),
+        "unset color.grep",
+    );
+    assert_cli_success(
+        &gr_run_with_isolated_env(&["config", "set", "color.ui", "always"], &repo, &home, &[]),
+        "set color.ui=always",
+    );
+    let out =
+        gr_run_with_isolated_env(&["grep", "--color=auto", "foo", "b.txt"], &repo, &home, &[]);
+    assert_cli_success(&out, "GAW-12 AC1 grep --color=auto over color.ui=always");
+    assert_eq!(out.stdout, plain);
+
+    // Omitted `--color` still honors `color.ui=always`.
+    let out = gr_run_with_isolated_env(&["grep", "foo", "b.txt"], &repo, &home, &[]);
+    assert_cli_success(&out, "GAW-12 AC2 omitted --color honors color.ui=always");
+    assert_eq!(out.stdout, colored);
+}
+
+#[test]
+fn color_grep_match_slot_declaration_order() {
+    // GAW-12 (#934 AC3): `color.grep.match`, `color.grep.matchSelected`, and
+    // `color.grep.matchContext` follow Git's declaration/cascade order across
+    // local config and `-c` overrides on both SQLite and Redb.
+    let setup_repo = |root: &Path, name: &str| -> (PathBuf, PathBuf) {
+        let repo = root.join(name);
+        let home = root.join(format!("{name}-home"));
+        fs::create_dir_all(&repo).expect("mkdir repo");
+        super::init_repo_via_cli(&repo);
+        super::configure_identity_via_cli(&repo);
+        fs::write(repo.join("ctx.txt"), "hit one\nplain two\n").expect("write ctx.txt");
+        assert_cli_success(&run_libra_command(&["add", "."], &repo), "add ctx.txt");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "init", "--no-verify"], &repo),
+            "commit ctx.txt",
+        );
+        for key in ["color.grep.filename", "color.grep.separator"] {
+            assert_cli_success(
+                &gr_run_with_isolated_env(&["config", "set", key, "normal"], &repo, &home, &[]),
+                key,
+            );
+        }
+        (repo, home)
+    };
+
+    let root = tempdir().expect("tempdir");
+
+    // Case 1: `matchSelected=blue` declared BEFORE `match=green` -> `match` wins.
+    let (repo1, home1) = setup_repo(root.path(), "r1");
+    assert_cli_success(
+        &gr_run_with_isolated_env(
+            &["config", "set", "color.grep.matchSelected", "blue"],
+            &repo1,
+            &home1,
+            &[],
+        ),
+        "set matchSelected blue",
+    );
+    assert_cli_success(
+        &gr_run_with_isolated_env(
+            &["config", "set", "color.grep.match", "green"],
+            &repo1,
+            &home1,
+            &[],
+        ),
+        "set match green",
+    );
+    let out = gr_run_with_isolated_env(
+        &["grep", "--color=always", "hit", "ctx.txt"],
+        &repo1,
+        &home1,
+        &[],
+    );
+    assert_cli_success(&out, "GAW-12 AC3 match after matchSelected");
+    assert_eq!(out.stdout, b"ctx.txt:\x1b[32mhit\x1b[m one\n");
+
+    // Case 2: `match=green` declared BEFORE `matchSelected=blue` -> `matchSelected` wins on
+    // selected lines while `matchContext` keeps `green`.
+    let (repo2, home2) = setup_repo(root.path(), "r2");
+    assert_cli_success(
+        &gr_run_with_isolated_env(
+            &["config", "set", "color.grep.match", "green"],
+            &repo2,
+            &home2,
+            &[],
+        ),
+        "set match green",
+    );
+    assert_cli_success(
+        &gr_run_with_isolated_env(
+            &["config", "set", "color.grep.matchSelected", "blue"],
+            &repo2,
+            &home2,
+            &[],
+        ),
+        "set matchSelected blue",
+    );
+    let out = gr_run_with_isolated_env(
+        &["grep", "--color=always", "hit", "ctx.txt"],
+        &repo2,
+        &home2,
+        &[],
+    );
+    assert_cli_success(&out, "GAW-12 AC3 matchSelected after match");
+    assert_eq!(out.stdout, b"ctx.txt:\x1b[34mhit\x1b[m one\n");
+
+    // Case 3: `-c color.grep.match=yellow` overrides local `color.grep.matchSelected=blue`.
+    let out = gr_run_with_isolated_env(
+        &[
+            "-c",
+            "color.grep.match=yellow",
+            "grep",
+            "--color=always",
+            "hit",
+            "ctx.txt",
+        ],
+        &repo2,
+        &home2,
+        &[],
+    );
+    assert_cli_success(&out, "GAW-12 AC3 -c match overrides local matchSelected");
+    assert_eq!(out.stdout, b"ctx.txt:\x1b[33mhit\x1b[m one\n");
+
+    // Case 4: Multiple `-c` overrides follow declaration order in both directions.
+    let (repo3, home3) = setup_repo(root.path(), "r3");
+    let out = gr_run_with_isolated_env(
+        &[
+            "-c",
+            "color.grep.matchSelected=blue",
+            "-c",
+            "color.grep.match=green",
+            "grep",
+            "--color=always",
+            "hit",
+            "ctx.txt",
+        ],
+        &repo3,
+        &home3,
+        &[],
+    );
+    assert_cli_success(&out, "GAW-12 AC3 -c match after -c matchSelected");
+    assert_eq!(out.stdout, b"ctx.txt:\x1b[32mhit\x1b[m one\n");
+
+    let out = gr_run_with_isolated_env(
+        &[
+            "-c",
+            "color.grep.match=green",
+            "-c",
+            "color.grep.matchSelected=blue",
+            "grep",
+            "--color=always",
+            "hit",
+            "ctx.txt",
+        ],
+        &repo3,
+        &home3,
+        &[],
+    );
+    assert_cli_success(&out, "GAW-12 AC3 -c matchSelected after -c match");
+    assert_eq!(out.stdout, b"ctx.txt:\x1b[34mhit\x1b[m one\n");
+
+    // Case 5: `-v -C1` verifies `matchContext` follows `match` vs `matchContext` declaration order.
+    let out = gr_run_with_isolated_env(
+        &[
+            "-c",
+            "color.grep.matchContext=cyan",
+            "-c",
+            "color.grep.match=green",
+            "grep",
+            "--color=always",
+            "-v",
+            "-C1",
+            "hit",
+            "ctx.txt",
+        ],
+        &repo3,
+        &home3,
+        &[],
+    );
+    assert_cli_success(&out, "GAW-12 AC3 -c match overrides -c matchContext");
+    assert_eq!(
+        out.stdout,
+        b"ctx.txt-\x1b[32mhit\x1b[m one\nctx.txt:plain two\n"
+    );
+
+    let out = gr_run_with_isolated_env(
+        &[
+            "-c",
+            "color.grep.match=green",
+            "-c",
+            "color.grep.matchContext=cyan",
+            "grep",
+            "--color=always",
+            "-v",
+            "-C1",
+            "hit",
+            "ctx.txt",
+        ],
+        &repo3,
+        &home3,
+        &[],
+    );
+    assert_cli_success(&out, "GAW-12 AC3 -c matchContext overrides -c match");
+    assert_eq!(
+        out.stdout,
+        b"ctx.txt-\x1b[36mhit\x1b[m one\nctx.txt:plain two\n"
+    );
+}
+
+#[test]
+fn max_count_after_context() {
+    // Fixture F19 (GR-19 / #939): `--max-count` preserves full `-A`/`-C` trailing context window.
+    let root = tempdir().expect("tempdir");
+    let repo = root.path().join("repo");
+    fs::create_dir_all(&repo).expect("mkdir repo");
+    super::init_repo_via_cli(&repo);
+    super::configure_identity_via_cli(&repo);
+
+    fs::write(repo.join("m.txt"), "x1\nfoo a\nfoo b\nc\nd\nfoo e\nz\n").expect("write m.txt");
+    fs::write(repo.join("m2.txt"), "foo 1\nfoo 2\nfoo 3\nx\nfoo 4\n").expect("write m2.txt");
+    fs::write(
+        repo.join("file"),
+        "foo mmap bar\nfoo_mmap bar\nfoo_mmap bar mmap\nfoo mmap bar_mmap\nfoo_mmap bar mmap baz\n",
+    )
+    .expect("write file");
+    fs::write(
+        repo.join("hello.c"),
+        "#include <assert.h>\n#include <stdio.h>\n\nint main(int argc, const char **argv)\n{\n\tprintf(\"Hello world.\\n\");\n\treturn 0;\n\t/* char ?? */\n}\n\n",
+    )
+    .expect("write hello.c");
+    fs::write(repo.join("hello.ps1"), "# No-op.\nfunction dummy() {}\n").expect("write hello.ps1");
+    fs::write(repo.join("mc"), "m1\nx\nm2\ny\nz\n").expect("write mc");
+    assert_cli_success(&run_libra_command(&["add", "."], &repo), "add F19");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "init", "--no-verify"], &repo),
+        "commit F19",
+    );
+
+    // AC1: `-m 1 -A 2 foo m.txt`
+    let out = run_libra_command(&["grep", "-m", "1", "-A", "2", "foo", "m.txt"], &repo);
+    assert_cli_success(&out, "GR-19 AC1");
+    assert_eq!(out.stdout, b"m.txt:foo a\nm.txt-foo b\nm.txt-c\n");
+
+    // AC2: `-A3 --max-count 1 -e '^m' mc`
+    let out = run_libra_command(
+        &["grep", "-A3", "--max-count", "1", "-e", "^m", "mc"],
+        &repo,
+    );
+    assert_cli_success(&out, "GR-19 AC2");
+    assert_eq!(out.stdout, b"mc:m1\nmc-x\nmc-m2\nmc-y\n");
+
+    // AC3: `-A2 -m2 foo_mmap`
+    let out = run_libra_command(&["grep", "-A2", "-m2", "foo_mmap"], &repo);
+    assert_cli_success(&out, "GR-19 AC3");
+    assert_eq!(
+        out.stdout,
+        concat!(
+            "file:foo_mmap bar\n",
+            "file:foo_mmap bar mmap\n",
+            "file-foo mmap bar_mmap\n",
+            "file-foo_mmap bar mmap baz\n",
+        )
+        .as_bytes()
+    );
+
+    // AC4: `-c -m 1 foo m.txt`
+    let out = run_libra_command(&["grep", "-c", "-m", "1", "foo", "m.txt"], &repo);
+    assert_cli_success(&out, "GR-19 AC4");
+    assert_eq!(out.stdout, b"m.txt:1\n");
+
+    // AC5: `--max-count 1 --context 1 foo_mmap`
+    let out = run_libra_command(
+        &["grep", "--max-count", "1", "--context", "1", "foo_mmap"],
+        &repo,
+    );
+    assert_cli_success(&out, "GR-19 AC5");
+    assert_eq!(
+        out.stdout,
+        concat!(
+            "file-foo mmap bar\n",
+            "file:foo_mmap bar\n",
+            "file-foo_mmap bar mmap\n",
+        )
+        .as_bytes()
+    );
+
+    // AC6: `-m 2 -A 2 foo m2.txt`
+    let out = run_libra_command(&["grep", "-m", "2", "-A", "2", "foo", "m2.txt"], &repo);
+    assert_cli_success(&out, "GR-19 AC6");
+    assert_eq!(
+        out.stdout,
+        b"m2.txt:foo 1\nm2.txt:foo 2\nm2.txt-foo 3\nm2.txt-x\n"
+    );
+
+    // AC7: `-A3 --max-count 1 foo_mmap`
+    let out = run_libra_command(&["grep", "-A3", "--max-count", "1", "foo_mmap"], &repo);
+    assert_cli_success(&out, "GR-19 AC7");
+    assert_eq!(
+        out.stdout,
+        concat!(
+            "file:foo_mmap bar\n",
+            "file-foo_mmap bar mmap\n",
+            "file-foo mmap bar_mmap\n",
+            "file-foo_mmap bar mmap baz\n",
+        )
+        .as_bytes()
+    );
+
+    // AC8: `--max-count 1 --context 1 -e o -- hello.*`
+    let out = run_libra_command(
+        &[
+            "grep",
+            "--max-count",
+            "1",
+            "--context",
+            "1",
+            "-e",
+            "o",
+            "--",
+            "hello.*",
+        ],
+        &repo,
+    );
+    assert_cli_success(&out, "GR-19 AC8");
+    assert_eq!(
+        out.stdout,
+        concat!(
+            "hello.c-#include <assert.h>\n",
+            "hello.c:#include <stdio.h>\n",
+            "hello.c-\n",
+            "--\n",
+            "hello.ps1:# No-op.\n",
+            "hello.ps1-function dummy() {}\n",
+        )
+        .as_bytes()
+    );
+}
+
+#[test]
+fn max_count_negative_unlimited() {
+    // Fixture F20 (GR-20 / #941): negative `--max-count` / `-m` values are unlimited and not numeric context.
+    let root = tempdir().expect("tempdir");
+    let repo = root.path().join("repo");
+    fs::create_dir_all(&repo).expect("mkdir repo");
+    super::init_repo_via_cli(&repo);
+    super::configure_identity_via_cli(&repo);
+
+    fs::write(
+        repo.join("file"),
+        "foo mmap bar\nfoo_mmap bar\nfoo_mmap bar mmap\nfoo mmap bar_mmap\nfoo_mmap bar mmap baz\n",
+    )
+    .expect("write file");
+    fs::write(repo.join("m.txt"), "x1\nqq a\nqq b\nc\nd\nqq e\nz\n").expect("write m.txt");
+    assert_cli_success(&run_libra_command(&["add", "."], &repo), "add F20");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "init", "--no-verify"], &repo),
+        "commit F20",
+    );
+
+    let all_five = concat!(
+        "file:foo mmap bar\n",
+        "file:foo_mmap bar\n",
+        "file:foo_mmap bar mmap\n",
+        "file:foo mmap bar_mmap\n",
+        "file:foo_mmap bar mmap baz\n",
+    )
+    .as_bytes();
+
+    // AC1: `--max-count -1 foo`
+    let out = run_libra_command(&["grep", "--max-count", "-1", "foo"], &repo);
+    assert_cli_success(&out, "GR-20 AC1");
+    assert_eq!(out.stdout, all_five);
+
+    // AC2: `-m -1 foo`
+    let out = run_libra_command(&["grep", "-m", "-1", "foo"], &repo);
+    assert_cli_success(&out, "GR-20 AC2");
+    assert_eq!(out.stdout, all_five);
+
+    // AC3: `--max-count=-1 foo`
+    let out = run_libra_command(&["grep", "--max-count=-1", "foo"], &repo);
+    assert_cli_success(&out, "GR-20 AC3");
+    assert_eq!(out.stdout, all_five);
+
+    // AC4: `-m -1 -n qq m.txt` must NOT emit `-C 1` context lines.
+    let out = run_libra_command(&["grep", "-m", "-1", "-n", "qq", "m.txt"], &repo);
+    assert_cli_success(&out, "GR-20 AC4");
+    assert_eq!(out.stdout, b"m.txt:2:qq a\nm.txt:3:qq b\nm.txt:6:qq e\n");
+
+    // AC5: `--max-count -1 zzz` -> exit 1
+    let out = run_libra_command(&["grep", "--max-count", "-1", "zzz"], &repo);
+    assert_eq!(out.status.code(), Some(1), "GR-20 AC5");
+
+    // AC6: `--max-count 0 foo` -> exit 1, empty stdout
+    let out = run_libra_command(&["grep", "--max-count", "0", "foo"], &repo);
+    assert_eq!(out.status.code(), Some(1), "GR-20 AC6");
+    assert!(out.stdout.is_empty(), "GR-20 AC6 stdout must be empty");
+
+    // AC7: `-m -5 foo` -> unlimited
+    let out = run_libra_command(&["grep", "-m", "-5", "foo"], &repo);
+    assert_cli_success(&out, "GR-20 AC7");
+    assert_eq!(out.stdout, all_five);
+
+    // AC8: `--max-count 3 foo` -> first 3 lines only
+    let out = run_libra_command(&["grep", "--max-count", "3", "foo"], &repo);
+    assert_cli_success(&out, "GR-20 AC8");
+    assert_eq!(
+        out.stdout,
+        b"file:foo mmap bar\nfile:foo_mmap bar\nfile:foo_mmap bar mmap\n"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// PLM-05 (#540) + GAW-09 (#918): assume-unchanged (CE_VALID) + i-t-a grep tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn plm05_tc1590_grep_cached_ce_valid_and_skip_worktree() {
+    let root = tempdir().expect("tempdir");
+    let repo = root.path().join("repo");
+    fs::create_dir_all(&repo).expect("mkdir repo");
+    super::init_repo_via_cli(&repo);
+    super::configure_identity_via_cli(&repo);
+
+    fs::write(repo.join("both.txt"), "indexed_needle\n").expect("write both.txt");
+    assert_cli_success(&run_libra_command(&["add", "both.txt"], &repo), "add");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "init", "--no-verify"], &repo),
+        "commit",
+    );
+
+    assert_cli_success(
+        &run_libra_command(&["update-index", "--assume-unchanged", "both.txt"], &repo),
+        "mark assume-unchanged",
+    );
+    assert_cli_success(
+        &run_libra_command(&["update-index", "--skip-worktree", "both.txt"], &repo),
+        "mark skip-worktree",
+    );
+    // Modify worktree so only the index blob matches `indexed_needle`.
+    fs::write(repo.join("both.txt"), "worktree_only\n").expect("modify both.txt");
+
+    let cached = run_libra_command(&["grep", "--cached", "indexed_needle"], &repo);
+    assert_cli_success(&cached, "grep --cached on CE_VALID + SKIP_WORKTREE");
+    assert_eq!(cached.stdout, b"both.txt:indexed_needle\n");
+}
+
+#[test]
+fn plm05_tc1593_grep_assume_unchanged_skips_worktree() {
+    let root = tempdir().expect("tempdir");
+    let repo = root.path().join("repo");
+    fs::create_dir_all(&repo).expect("mkdir repo");
+    super::init_repo_via_cli(&repo);
+    super::configure_identity_via_cli(&repo);
+
+    fs::write(repo.join("a.txt"), "committed_token\n").expect("write a.txt");
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], &repo), "add");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "init", "--no-verify"], &repo),
+        "commit",
+    );
+
+    assert_cli_success(
+        &run_libra_command(&["update-index", "--assume-unchanged", "a.txt"], &repo),
+        "mark assume-unchanged",
+    );
+    fs::write(repo.join("a.txt"), "worktree_only_edit\n").expect("modify a.txt");
+
+    // Worktree-only content must NOT be searched.
+    let miss = run_libra_command(&["grep", "worktree_only_edit"], &repo);
+    assert_eq!(
+        miss.status.code(),
+        Some(1),
+        "grep must not read worktree edits for assume-unchanged entries"
+    );
+    assert!(miss.stdout.is_empty());
+
+    // Index blob content IS found (even when worktree file is modified or removed).
+    let hit = run_libra_command(&["grep", "committed_token"], &repo);
+    assert_cli_success(&hit, "grep finds index blob for assume-unchanged");
+    assert_eq!(hit.stdout, b"a.txt:committed_token\n");
+
+    fs::remove_file(repo.join("a.txt")).expect("remove a.txt from worktree");
+    let hit_deleted = run_libra_command(&["grep", "committed_token"], &repo);
+    assert_cli_success(
+        &hit_deleted,
+        "grep finds index blob even when worktree deleted",
+    );
+    assert_eq!(hit_deleted.stdout, b"a.txt:committed_token\n");
+}
+
+#[test]
+fn gaw09_grep_l_excludes_intent_to_add_and_assume_unchanged() {
+    // Upstream t/t7810-grep.sh:
+    // "grep does not report i-t-a and assume unchanged with -L"
+    let root = tempdir().expect("tempdir");
+    let repo = root.path().join("repo");
+    fs::create_dir_all(&repo).expect("mkdir repo");
+    super::init_repo_via_cli(&repo);
+    super::configure_identity_via_cli(&repo);
+
+    fs::write(repo.join("tracked.txt"), "hello\n").expect("write tracked.txt");
+    assert_cli_success(
+        &run_libra_command(&["add", "tracked.txt"], &repo),
+        "add tracked.txt",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "init", "--no-verify"], &repo),
+        "commit",
+    );
+
+    fs::write(repo.join("ita.txt"), "new content\n").expect("write ita.txt");
+    assert_cli_success(
+        &run_libra_command(&["add", "-N", "ita.txt"], &repo),
+        "add -N ita.txt",
+    );
+    assert_cli_success(
+        &run_libra_command(&["update-index", "--assume-unchanged", "ita.txt"], &repo),
+        "mark ita.txt assume-unchanged",
+    );
+
+    let wt_l = run_libra_command(&["grep", "-L", "nonexistent_string"], &repo);
+    assert_cli_success(&wt_l, "grep -L without --cached");
+    assert_eq!(
+        wt_l.stdout, b"tracked.txt\n",
+        "grep -L must exclude intent-to-add + assume-unchanged entries"
+    );
+
+    let cached_l = run_libra_command(&["grep", "-L", "--cached", "nonexistent_string"], &repo);
+    assert_cli_success(&cached_l, "grep -L --cached");
+    assert_eq!(
+        cached_l.stdout, b"tracked.txt\n",
+        "grep -L --cached must also exclude intent-to-add entries"
+    );
+}
+
+/// LF-02 / PLM-06 AC4: shared nested-repository boundary walker regression test
+/// in `grep --untracked` covering valid nested `.git` dir, empty nested `.git`,
+/// nested `.git` gitfile, and nested `.libra` repo.
+#[test]
+fn plm06_lf02_grep_untracked_respects_nested_repository_boundaries() {
+    let root_dir = tempdir().expect("tempdir");
+    let repo = root_dir.path().join("repo");
+    fs::create_dir_all(&repo).expect("mkdir repo");
+    super::init_repo_via_cli(&repo);
+    super::configure_identity_via_cli(&repo);
+
+    fs::write(repo.join("tracked.txt"), "top_needle\n").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["add", "tracked.txt"], &repo),
+        "add tracked",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "base", "--no-verify"], &repo),
+        "commit base",
+    );
+    fs::write(repo.join("untracked_top.txt"), "top_needle\n").unwrap();
+
+    // 1. Valid nested `.git` directory repo.
+    fs::create_dir_all(repo.join("nested_git/.git/objects")).unwrap();
+    fs::create_dir_all(repo.join("nested_git/.git/refs")).unwrap();
+    fs::write(repo.join("nested_git/.git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    fs::write(repo.join("nested_git/secret.txt"), "top_needle\n").unwrap();
+
+    // 2. Empty nested `.git` repo.
+    fs::create_dir_all(repo.join("empty_git/.git/objects")).unwrap();
+    fs::create_dir_all(repo.join("empty_git/.git/refs")).unwrap();
+    fs::write(repo.join("empty_git/.git/HEAD"), "ref: refs/heads/main\n").unwrap();
+
+    // 3. Nested `.git` gitfile.
+    let ext_gitdir = root_dir.path().join("ext_gitdir");
+    fs::create_dir_all(ext_gitdir.join("objects")).unwrap();
+    fs::create_dir_all(ext_gitdir.join("refs")).unwrap();
+    fs::write(ext_gitdir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    fs::create_dir_all(repo.join("nested_gitfile")).unwrap();
+    fs::write(
+        repo.join("nested_gitfile/.git"),
+        format!("gitdir: {}\n", ext_gitdir.display()),
+    )
+    .unwrap();
+    fs::write(repo.join("nested_gitfile/secret.txt"), "top_needle\n").unwrap();
+
+    // 4. Nested `.libra` repo.
+    let nested_libra = repo.join("nested_libra");
+    fs::create_dir_all(&nested_libra).unwrap();
+    super::init_repo_via_cli(&nested_libra);
+    fs::write(nested_libra.join("secret.txt"), "top_needle\n").unwrap();
+
+    let out = run_libra_command(&["grep", "--untracked", "top_needle"], &repo);
+    assert_cli_success(&out, "grep --untracked top_needle");
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut lines: Vec<&str> = text.lines().collect();
+    lines.sort();
+    assert_eq!(
+        lines,
+        vec!["tracked.txt:top_needle", "untracked_top.txt:top_needle",],
+        "grep --untracked must not descend into nested .git/.libra repositories: {text}"
+    );
+}
+
+// ============================================================================
+// GAW-01 (#535): Real `grep --recurse-submodules`, pattern-type propagation,
+// and `SKIP_WORKTREE` index-blob coverage
+// ============================================================================
+
+/// GAW-01 AC1/AC2/AC3 (`TC-1584`, `TC-1585`, `TC-1589`):
+/// Real `.libra` submodule (SQLite & pure-Redb) testing worktree edits
+/// without `--cached` (`TC-1584`), `--cached` ignoring worktree edits (`TC-1585`),
+/// `SKIP_WORKTREE` entries searched via index blobs (`TC-1589`), and `<rev>` search.
+#[test]
+fn gaw01_recurse_submodules_worktree_cached_and_skip_worktree() {
+    let root = tempdir().expect("tempdir");
+    let super_repo = root.path().join("super");
+    fs::create_dir_all(&super_repo).expect("mkdir super");
+    super::init_repo_via_cli(&super_repo);
+    super::configure_identity_via_cli(&super_repo);
+
+    fs::write(super_repo.join("top.txt"), "shared_token top\n").expect("write top.txt");
+    assert_cli_success(
+        &run_libra_command(&["add", "top.txt"], &super_repo),
+        "add top.txt",
+    );
+
+    // Create a populated `.libra` submodule inside `sub/`.
+    let sub = super_repo.join("sub");
+    fs::create_dir_all(&sub).expect("mkdir sub");
+    super::init_repo_via_cli(&sub);
+    super::configure_identity_via_cli(&sub);
+    fs::write(sub.join("a.txt"), "shared_token committed_sub\n").expect("write sub/a.txt");
+    fs::write(sub.join("sparse.txt"), "skip_worktree_secret\n").expect("write sub/sparse.txt");
+    assert_cli_success(
+        &run_libra_command(&["add", "a.txt", "sparse.txt"], &sub),
+        "add sub files",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "sub init", "--no-verify"], &sub),
+        "commit sub",
+    );
+    let sub_oid = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], &sub).stdout)
+        .trim()
+        .to_string();
+
+    // Register gitlink in superproject and commit.
+    let cacheinfo = format!("160000,{sub_oid},sub");
+    assert_cli_success(
+        &run_libra_command(
+            &["update-index", "--add", "--cacheinfo", &cacheinfo],
+            &super_repo,
+        ),
+        "register gitlink",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "add sub", "--no-verify"], &super_repo),
+        "commit super",
+    );
+
+    // Mark sub/sparse.txt with SKIP_WORKTREE and delete it from disk (TC-1589).
+    assert_cli_success(
+        &run_libra_command(&["update-index", "--skip-worktree", "sparse.txt"], &sub),
+        "mark sub/sparse.txt skip-worktree",
+    );
+    fs::remove_file(sub.join("sparse.txt")).expect("remove sub/sparse.txt from disk");
+
+    // Modify sub/a.txt in the working tree without staging (TC-1584 / TC-1585).
+    fs::write(sub.join("a.txt"), "shared_token dirty_worktree_edit\n").expect("modify sub/a.txt");
+
+    // TC-1584: without --cached considers submodule worktree modifications.
+    let wt_hit = run_libra_command(
+        &["grep", "--recurse-submodules", "dirty_worktree_edit"],
+        &super_repo,
+    );
+    assert_cli_success(&wt_hit, "TC-1584 worktree edit found");
+    assert_eq!(
+        wt_hit.stdout,
+        b"sub/a.txt:shared_token dirty_worktree_edit\n"
+    );
+
+    let wt_miss = run_libra_command(
+        &["grep", "--recurse-submodules", "committed_sub"],
+        &super_repo,
+    );
+    assert_eq!(
+        wt_miss.status.code(),
+        Some(1),
+        "TC-1584 old text not in dirty worktree"
+    );
+
+    // TC-1585: with --cached ignores worktree modifications and searches index blobs.
+    let cached_miss = run_libra_command(
+        &[
+            "grep",
+            "--recurse-submodules",
+            "--cached",
+            "dirty_worktree_edit",
+        ],
+        &super_repo,
+    );
+    assert_eq!(
+        cached_miss.status.code(),
+        Some(1),
+        "TC-1585 --cached must ignore uncommitted submodule worktree edits"
+    );
+
+    let cached_hit = run_libra_command(
+        &["grep", "--recurse-submodules", "--cached", "committed_sub"],
+        &super_repo,
+    );
+    assert_cli_success(
+        &cached_hit,
+        "TC-1585 --cached finds staged submodule content",
+    );
+    assert_eq!(cached_hit.stdout, b"sub/a.txt:shared_token committed_sub\n");
+
+    // TC-1589: --recurse-submodules --cached searches SKIP_WORKTREE index blobs.
+    let skip_cached = run_libra_command(
+        &[
+            "grep",
+            "--recurse-submodules",
+            "--cached",
+            "skip_worktree_secret",
+        ],
+        &super_repo,
+    );
+    assert_cli_success(&skip_cached, "TC-1589 --cached finds SKIP_WORKTREE blob");
+    assert_eq!(skip_cached.stdout, b"sub/sparse.txt:skip_worktree_secret\n");
+
+    // Worktree grep also falls back to index blob for absent SKIP_WORKTREE entries.
+    let skip_wt = run_libra_command(
+        &["grep", "--recurse-submodules", "skip_worktree_secret"],
+        &super_repo,
+    );
+    assert_cli_success(&skip_wt, "worktree grep falls back to SKIP_WORKTREE blob");
+    assert_eq!(skip_wt.stdout, b"sub/sparse.txt:skip_worktree_secret\n");
+
+    // Revision search (`HEAD`) prefixes with `HEAD:sub/...`.
+    let rev_hit = run_libra_command(
+        &["grep", "--recurse-submodules", "committed_sub", "HEAD"],
+        &super_repo,
+    );
+    assert_cli_success(&rev_hit, "rev grep finds submodule committed blob");
+    assert_eq!(
+        rev_hit.stdout,
+        b"HEAD:sub/a.txt:shared_token committed_sub\n"
+    );
+}
+
+/// GAW-01 AC4 (`TC-1640`): pattern-type options (`-E`, `-F`, `-G`, `-P`),
+/// `-i`, `-w`, `-v`, `-c`, `-l`, `-L`, `-n`, `--column`, and boolean
+/// expressions propagate into populated submodules.
+#[test]
+fn gaw01_tc1640_recurse_submodules_propagates_pattern_types_and_flags() {
+    let root = tempdir().expect("tempdir");
+    let super_repo = root.path().join("super");
+    fs::create_dir_all(&super_repo).expect("mkdir super");
+    super::init_repo_via_cli(&super_repo);
+    super::configure_identity_via_cli(&super_repo);
+    fs::write(super_repo.join("root.txt"), "root line\n").expect("write root.txt");
+    assert_cli_success(
+        &run_libra_command(&["add", "root.txt"], &super_repo),
+        "add root.txt",
+    );
+
+    let sub = super_repo.join("sub");
+    fs::create_dir_all(&sub).expect("mkdir sub");
+    super::init_repo_via_cli(&sub);
+    super::configure_identity_via_cli(&sub);
+    fs::write(sub.join("pat.txt"), "(foo|bar)\nfoo\nFOO_BAR\nalpha beta\n")
+        .expect("write sub/pat.txt");
+    assert_cli_success(
+        &run_libra_command(&["add", "pat.txt"], &sub),
+        "add sub/pat.txt",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "sub pat", "--no-verify"], &sub),
+        "commit sub",
+    );
+    let sub_oid = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], &sub).stdout)
+        .trim()
+        .to_string();
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{sub_oid},sub"),
+            ],
+            &super_repo,
+        ),
+        "add gitlink",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "super", "--no-verify"], &super_repo),
+        "commit super",
+    );
+
+    // -E (ERE): alternation matches `foo` and `(foo|bar)`
+    let ere = run_libra_command(
+        &["grep", "--recurse-submodules", "-E", "^(foo|baz)$"],
+        &super_repo,
+    );
+    assert_cli_success(&ere, "TC-1640 -E in submodule");
+    assert_eq!(ere.stdout, b"sub/pat.txt:foo\n");
+
+    // -F (fixed strings): literal `(foo|bar)` matches only line 1
+    let fixed = run_libra_command(
+        &["grep", "--recurse-submodules", "-F", "(foo|bar)"],
+        &super_repo,
+    );
+    assert_cli_success(&fixed, "TC-1640 -F in submodule");
+    assert_eq!(fixed.stdout, b"sub/pat.txt:(foo|bar)\n");
+
+    // -G (BRE): `\(foo\)` matches `foo`
+    let bre = run_libra_command(
+        &["grep", "--recurse-submodules", "-G", "^\\(foo\\)$"],
+        &super_repo,
+    );
+    assert_cli_success(&bre, "TC-1640 -G in submodule");
+    assert_eq!(bre.stdout, b"sub/pat.txt:foo\n");
+
+    // -P (PCRE): lookahead matches `alpha` only when followed by ` beta`
+    let pcre = run_libra_command(
+        &["grep", "--recurse-submodules", "-P", "alpha(?= beta)"],
+        &super_repo,
+    );
+    assert_cli_success(&pcre, "TC-1640 -P in submodule");
+    assert_eq!(pcre.stdout, b"sub/pat.txt:alpha beta\n");
+
+    // -n --column -i -w + boolean --and
+    let flags = run_libra_command(
+        &[
+            "grep",
+            "--recurse-submodules",
+            "-n",
+            "--column",
+            "-i",
+            "-w",
+            "-e",
+            "alpha",
+            "--and",
+            "-e",
+            "BETA",
+        ],
+        &super_repo,
+    );
+    assert_cli_success(&flags, "TC-1640 flags + boolean expr in submodule");
+    assert_eq!(flags.stdout, b"sub/pat.txt:4:1:alpha beta\n");
+
+    // -c and -L
+    let count = run_libra_command(
+        &["grep", "--recurse-submodules", "-c", "alpha"],
+        &super_repo,
+    );
+    assert_cli_success(&count, "-c in submodule");
+    assert_eq!(count.stdout, b"sub/pat.txt:1\n");
+
+    let without = run_libra_command(
+        &["grep", "--recurse-submodules", "-L", "alpha"],
+        &super_repo,
+    );
+    assert_cli_success(&without, "-L across super + submodule");
+    assert_eq!(without.stdout, b"root.txt\n");
+}
+
+/// GAW-01 AC1: nested submodules (`sub/nested/deep.txt`), `.git` submodules,
+/// and absorbed `gitdir:` pointer submodules all search cleanly.
+#[test]
+fn gaw01_recurse_submodules_nested_and_git_submodules() {
+    let root = tempdir().expect("tempdir");
+    let super_repo = root.path().join("super");
+    fs::create_dir_all(&super_repo).expect("mkdir super");
+    super::init_repo_via_cli(&super_repo);
+    super::configure_identity_via_cli(&super_repo);
+    fs::write(super_repo.join("top.txt"), "top\n").expect("write top");
+    assert_cli_success(
+        &run_libra_command(&["add", "top.txt"], &super_repo),
+        "add top",
+    );
+
+    // 1. Two-level nested `.libra` submodule: `sub/nested/deep.txt`
+    let sub = super_repo.join("sub");
+    fs::create_dir_all(&sub).expect("mkdir sub");
+    super::init_repo_via_cli(&sub);
+    super::configure_identity_via_cli(&sub);
+    let nested = sub.join("nested");
+    fs::create_dir_all(&nested).expect("mkdir nested");
+    super::init_repo_via_cli(&nested);
+    super::configure_identity_via_cli(&nested);
+    fs::write(nested.join("deep.txt"), "deep_needle\n").expect("write deep.txt");
+    assert_cli_success(
+        &run_libra_command(&["add", "deep.txt"], &nested),
+        "add deep.txt",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "nested init", "--no-verify"], &nested),
+        "commit nested",
+    );
+    let nested_oid =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], &nested).stdout)
+            .trim()
+            .to_string();
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{nested_oid},nested"),
+            ],
+            &sub,
+        ),
+        "register nested gitlink",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "sub with nested", "--no-verify"], &sub),
+        "commit sub",
+    );
+    let sub_oid = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], &sub).stdout)
+        .trim()
+        .to_string();
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{sub_oid},sub"),
+            ],
+            &super_repo,
+        ),
+        "register sub gitlink",
+    );
+
+    // 2. Real `.git` submodule alongside `.libra` submodule (created via `git`).
+    let git_sub = super_repo.join("gitsub");
+    fs::create_dir_all(&git_sub).expect("mkdir gitsub");
+    let git_init = std::process::Command::new("git")
+        .current_dir(&git_sub)
+        .args(["init", "-q"])
+        .output()
+        .expect("git init gitsub");
+    assert!(git_init.status.success(), "git init gitsub");
+    let _ = std::process::Command::new("git")
+        .current_dir(&git_sub)
+        .args(["config", "user.name", "Test"])
+        .output();
+    let _ = std::process::Command::new("git")
+        .current_dir(&git_sub)
+        .args(["config", "user.email", "test@example.com"])
+        .output();
+    fs::write(git_sub.join("g.txt"), "deep_needle from git\n").expect("write g.txt");
+    assert!(
+        std::process::Command::new("git")
+            .current_dir(&git_sub)
+            .args(["add", "g.txt"])
+            .status()
+            .expect("git add")
+            .success()
+    );
+    assert!(
+        std::process::Command::new("git")
+            .current_dir(&git_sub)
+            .args(["commit", "-q", "-m", "init gitsub"])
+            .status()
+            .expect("git commit")
+            .success()
+    );
+    let git_oid = String::from_utf8_lossy(
+        &std::process::Command::new("git")
+            .current_dir(&git_sub)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .expect("git rev-parse")
+            .stdout,
+    )
+    .trim()
+    .to_string();
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{git_oid},gitsub"),
+            ],
+            &super_repo,
+        ),
+        "register gitsub gitlink",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["commit", "-m", "super with nested and git", "--no-verify"],
+            &super_repo,
+        ),
+        "commit super",
+    );
+
+    // Worktree, --cached, and HEAD revision modes all find BOTH nested `.libra`
+    // and `.git` submodule matches!
+    let wt = run_libra_command(
+        &["grep", "--recurse-submodules", "deep_needle"],
+        &super_repo,
+    );
+    assert_cli_success(&wt, "nested + git worktree grep");
+    assert_eq!(
+        wt.stdout,
+        b"gitsub/g.txt:deep_needle from git\nsub/nested/deep.txt:deep_needle\n"
+    );
+
+    let cached = run_libra_command(
+        &["grep", "--recurse-submodules", "--cached", "deep_needle"],
+        &super_repo,
+    );
+    assert_cli_success(&cached, "nested + git --cached grep");
+    assert_eq!(
+        cached.stdout,
+        b"gitsub/g.txt:deep_needle from git\nsub/nested/deep.txt:deep_needle\n"
+    );
+
+    let rev = run_libra_command(
+        &["grep", "--recurse-submodules", "deep_needle", "HEAD"],
+        &super_repo,
+    );
+    assert_cli_success(&rev, "nested + git HEAD grep");
+    assert_eq!(
+        rev.stdout,
+        b"HEAD:gitsub/g.txt:deep_needle from git\nHEAD:sub/nested/deep.txt:deep_needle\n"
+    );
+}
+
+/// GAW-01 security guard: symlinked submodule paths fail closed without
+/// following outside the repository working tree.
+#[cfg(unix)]
+#[test]
+fn gaw01_recurse_submodules_rejects_symlink_traversal() {
+    let root = tempdir().expect("tempdir");
+    let outside = root.path().join("outside-sub");
+    fs::create_dir_all(&outside).expect("mkdir outside");
+    super::init_repo_via_cli(&outside);
+    super::configure_identity_via_cli(&outside);
+    fs::write(outside.join("secret.txt"), "leaked_secret\n").expect("write secret.txt");
+    assert_cli_success(
+        &run_libra_command(&["add", "secret.txt"], &outside),
+        "add secret",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "secret", "--no-verify"], &outside),
+        "commit secret",
+    );
+    let out_oid =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], &outside).stdout)
+            .trim()
+            .to_string();
+
+    let repo = root.path().join("repo");
+    fs::create_dir_all(&repo).expect("mkdir repo");
+    super::init_repo_via_cli(&repo);
+    super::configure_identity_via_cli(&repo);
+    fs::write(repo.join("a.txt"), "safe\n").expect("write a.txt");
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], &repo), "add a.txt");
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{out_oid},evil_sub"),
+            ],
+            &repo,
+        ),
+        "add gitlink evil_sub",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "add evil_sub", "--no-verify"], &repo),
+        "commit",
+    );
+    std::os::unix::fs::symlink(&outside, repo.join("evil_sub")).expect("symlink evil_sub");
+
+    let out = run_libra_command(&["grep", "--recurse-submodules", "leaked_secret"], &repo);
+    assert!(
+        !out.status.success(),
+        "symlinked submodule must fail closed, stdout: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert!(
+        out.stdout.is_empty(),
+        "symlinked submodule must never leak file contents"
+    );
 }

@@ -719,6 +719,7 @@ EXAMPLES:
     libra bisect terms                         Show the current old/new terms
     libra bisect view                          Show current state and remaining candidates
     libra bisect visualize                     Alias for 'view' (text state; Libra has no gitk GUI)
+    libra bisect visualize -p -- <path>        Show bisect range commits/patches via 'log'
     libra bisect run cargo test                Auto-bisect by running a test command
     libra bisect run cargo test -- --ignored   Forward flags to the test command
     libra bisect log                           Print full session log
@@ -844,6 +845,8 @@ enum BisectError {
     RunCommandSignaled,
     #[error("no more candidate commits; bisect already converged")]
     NoMoreCandidates,
+    #[error("bisect visualize requires both bad and good bounds before inspecting history")]
+    ViewBoundsMissing,
 }
 
 impl From<BisectError> for CliError {
@@ -864,6 +867,11 @@ impl From<BisectError> for CliError {
             BisectError::NoMoreCandidates => CliError::fatal(error.to_string())
                 .with_stable_code(StableErrorCode::BisectNoCandidates)
                 .with_hint("run `libra bisect view` to inspect remaining candidates"),
+            BisectError::ViewBoundsMissing => CliError::fatal(error.to_string())
+                .with_stable_code(StableErrorCode::RepoStateInvalid)
+                .with_hint(
+                    "mark bad and good commits with 'libra bisect bad' and 'libra bisect good' first",
+                ),
         }
     }
 }
@@ -881,6 +889,9 @@ pub async fn execute_safe(bisect_cmd: Bisect, output: &OutputConfig) -> CliResul
     // worktree's working directory, and `reset` restores only this worktree's
     // own HEAD. Two worktrees can bisect concurrently without interfering, so
     // the `ensure_main_worktree` guard is lifted here.
+    if let Bisect::View { args } = bisect_cmd {
+        return run_bisect_view_with_args(&args, output).await;
+    }
     let result = run_bisect(bisect_cmd).await?;
     render_bisect_output(&result, output)
 }
@@ -910,7 +921,7 @@ async fn run_bisect(bisect_cmd: Bisect) -> CliResult<BisectOutput> {
         Bisect::Skip { rev } => run_bisect_skip(rev).await,
         Bisect::Log => run_bisect_log().await,
         Bisect::Run { cmd } => run_bisect_run(cmd).await,
-        Bisect::View => run_bisect_view().await,
+        Bisect::View { .. } => run_bisect_view().await,
         Bisect::Terms {
             term_good,
             term_bad,
@@ -2151,6 +2162,171 @@ async fn run_bisect_view() -> CliResult<BisectOutput> {
     })
 }
 
+/// Split `bisect visualize` trailing arguments into `libra log` argv tokens,
+/// preserving post-`--` pathspecs (including names starting with `-` or
+/// containing spaces) without reparsing them as flags, and expanding Git's
+/// `-<N>` count shorthand before `--`.
+fn build_bisect_visualize_log_argv(args: &[String]) -> Vec<String> {
+    let mut argv = Vec::with_capacity(args.len() + 2);
+    argv.push("log".to_string());
+
+    let (before_dd, after_dd) = match args.iter().position(|arg| arg == "--") {
+        Some(idx) => (&args[..idx], Some(&args[idx + 1..])),
+        None => (args, None),
+    };
+
+    let mut expect_value = false;
+    for token in before_dd {
+        if expect_value {
+            argv.push(token.clone());
+            expect_value = false;
+            continue;
+        }
+        if let Some(digits) = token.strip_prefix('-')
+            && !digits.is_empty()
+            && digits.bytes().all(|b| b.is_ascii_digit())
+        {
+            argv.push("-n".to_string());
+            argv.push(digits.to_string());
+            continue;
+        }
+        if matches!(
+            token.as_str(),
+            "-n" | "--number"
+                | "--max-count"
+                | "--author"
+                | "--committer"
+                | "--grep"
+                | "--since"
+                | "--after"
+                | "--until"
+                | "--before"
+                | "--pretty"
+                | "--format"
+                | "--date"
+                | "--output"
+                | "--range"
+                | "--skip"
+                | "--abbrev"
+                | "--min-parents"
+                | "--max-parents"
+                | "--decorate-refs"
+                | "--decorate-refs-exclude"
+                | "--find-object"
+                | "--diff-filter"
+                | "--src-prefix"
+                | "--dst-prefix"
+                | "--word-diff-regex"
+                | "--color-moved-ws"
+                | "-U"
+                | "--unified"
+                | "-S"
+                | "-G"
+                | "-L"
+        ) {
+            expect_value = true;
+        }
+        argv.push(token.clone());
+    }
+
+    if let Some(pathspecs) = after_dd {
+        argv.push("--".to_string());
+        argv.extend(pathspecs.iter().cloned());
+    }
+
+    argv
+}
+
+/// Parse `bisect visualize <args...>` into `LogArgs` scoped to the active
+/// bisect revision range (`<bad>` and `^<good>...`, honoring `first_parent`).
+/// Returns `Ok(None)` when the forwarded arguments requested `--help`/`--version`.
+fn parse_bisect_visualize_log_args(
+    args: &[String],
+    state: &BisectState,
+) -> CliResult<
+    Option<(
+        crate::command::log::LogArgs,
+        crate::command::log::DiffFormatPositions,
+        crate::command::log::LogIdentityFilters,
+    )>,
+> {
+    use clap::{CommandFactory, FromArgMatches, error::ErrorKind};
+
+    let Some(bad) = state.bad else {
+        return Err(BisectError::ViewBoundsMissing.into());
+    };
+    if state.good.is_empty() {
+        return Err(BisectError::ViewBoundsMissing.into());
+    }
+
+    let log_argv = build_bisect_visualize_log_argv(args);
+    let matches = match crate::command::log::LogArgs::command().try_get_matches_from(&log_argv) {
+        Ok(matches) => matches,
+        Err(err) => match err.kind() {
+            ErrorKind::DisplayHelp | ErrorKind::DisplayVersion => {
+                err.print().map_err(|print_err| {
+                    CliError::fatal(format!("failed to write help output: {print_err}"))
+                })?;
+                return Ok(None);
+            }
+            _ => return Err(CliError::command_usage(err.to_string())),
+        },
+    };
+    let positions = crate::command::log::diff_format_positions(&matches);
+    let mut log_args = crate::command::log::LogArgs::from_arg_matches(&matches)
+        .map_err(|err| CliError::command_usage(err.to_string()))?;
+
+    let mut bisect_ranges = Vec::with_capacity(1 + state.good.len() + log_args.ranges.len());
+    bisect_ranges.push(bad.to_string());
+    for good in &state.good {
+        bisect_ranges.push(format!("^{good}"));
+    }
+    bisect_ranges.extend(log_args.ranges);
+    log_args.ranges = bisect_ranges;
+    if state.first_parent {
+        log_args.first_parent = true;
+    }
+
+    let identity_filters = crate::command::log::LogIdentityFilters {
+        authors: log_args.author.iter().cloned().collect(),
+        committers: log_args.committer.iter().cloned().collect(),
+    };
+    Ok(Some((log_args, positions, identity_filters)))
+}
+
+/// Handle `bisect view` / `bisect visualize` with optional `git log`-compatible
+/// arguments (e.g. `-p -- "-hello 2"`, `--stat`, `--oneline`).
+///
+/// - When `args` is empty, preserves the existing `BisectOutput::View`
+///   state summary and JSON envelope.
+/// - When `args` is non-empty, validates an active bisect session and delegates
+///   to `libra log` over the active bisect commit range (`<bad>` excluding
+///   `<good>...`, plus `--first-parent` if active), safely preserving post-`--`
+///   pathspecs that start with `-` or contain spaces.
+pub async fn run_bisect_view_with_args(args: &[String], output: &OutputConfig) -> CliResult<()> {
+    if args.is_empty() {
+        let result = run_bisect_view().await?;
+        return render_bisect_output(&result, output);
+    }
+
+    if !BisectState::has_state().await.map_err(CliError::fatal)? {
+        return Err(BisectError::NotActive.into());
+    }
+    let state = BisectState::load().await.map_err(CliError::fatal)?;
+    let Some((log_args, positions, identity_filters)) =
+        parse_bisect_visualize_log_args(args, &state)?
+    else {
+        return Ok(());
+    };
+    crate::command::log::execute_safe_with_positions_and_identity_filters(
+        log_args,
+        output,
+        positions,
+        identity_filters,
+    )
+    .await
+}
+
 /// Handle `bisect terms [--term-good|--term-bad]` — report the session's terms.
 ///
 /// Behavior (ADR-MX-11 §2):
@@ -2918,5 +3094,252 @@ mod tests {
         run_bisect_reset(None).await.unwrap();
         assert_eq!(Head::current_commit().await.unwrap().to_string(), hashes[0]);
         assert!(!BisectState::has_state().await.unwrap());
+    }
+
+    #[test]
+    fn bisect_visualize_argv_preserves_dash_space_pathspecs_and_count_shorthand() {
+        let argv = build_bisect_visualize_log_argv(&[
+            "-p".to_string(),
+            "--".to_string(),
+            "-hello 2".to_string(),
+        ]);
+        assert_eq!(argv, vec!["log", "-p", "--", "-hello 2"]);
+
+        let argv_count = build_bisect_visualize_log_argv(&[
+            "-2".to_string(),
+            "--stat".to_string(),
+            "--".to_string(),
+            "-1".to_string(),
+            "--weird file".to_string(),
+        ]);
+        assert_eq!(
+            argv_count,
+            vec!["log", "-n", "2", "--stat", "--", "-1", "--weird file"]
+        );
+
+        let argv_author = build_bisect_visualize_log_argv(&[
+            "--author".to_string(),
+            "-1".to_string(),
+            "--oneline".to_string(),
+        ]);
+        assert_eq!(argv_author, vec!["log", "--author", "-1", "--oneline"]);
+    }
+
+    #[test]
+    fn bisect_visualize_parse_builds_range_and_rejects_missing_bounds() {
+        let bad = ObjectHash::from_bytes(&[0x11; 20]).unwrap();
+        let good1 = ObjectHash::from_bytes(&[0x22; 20]).unwrap();
+        let good2 = ObjectHash::from_bytes(&[0x33; 20]).unwrap();
+        let state = BisectState {
+            orig_head: bad,
+            orig_head_name: Some("main".to_string()),
+            bad: Some(bad),
+            good: vec![good1, good2],
+            current: Some(bad),
+            skipped: vec![],
+            steps: Some(2),
+            completed: false,
+            first_parent: true,
+        };
+
+        let (log_args, _positions, _filters) = parse_bisect_visualize_log_args(
+            &["-p".to_string(), "--".to_string(), "-hello 2".to_string()],
+            &state,
+        )
+        .expect("parse visualize args")
+        .expect("expected parsed LogArgs");
+        assert!(log_args.patch);
+        assert!(log_args.first_parent);
+        assert_eq!(
+            log_args.ranges,
+            vec![bad.to_string(), format!("^{good1}"), format!("^{good2}")]
+        );
+
+        // Missing bad bound fails cleanly with RepoStateInvalid.
+        let mut no_bad = state.clone();
+        no_bad.bad = None;
+        let err = parse_bisect_visualize_log_args(&["--oneline".to_string()], &no_bad)
+            .expect_err("missing bad bound must fail");
+        assert_eq!(err.stable_code(), StableErrorCode::RepoStateInvalid);
+
+        // Missing good bound fails cleanly with RepoStateInvalid.
+        let mut no_good = state;
+        no_good.good.clear();
+        let err = parse_bisect_visualize_log_args(&["--oneline".to_string()], &no_good)
+            .expect_err("missing good bound must fail");
+        assert_eq!(err.stable_code(), StableErrorCode::RepoStateInvalid);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(cwd)]
+    async fn bisect_visualize_with_dash_space_pathspec_and_json_envelope() {
+        use crate::{
+            command::{add, commit},
+            utils::output::JsonFormat,
+        };
+
+        let temp_path = tempfile::tempdir().unwrap();
+        crate::utils::test::setup_with_new_libra_in(temp_path.path()).await;
+        let _guard = crate::utils::test::ChangeDirGuard::new(temp_path.path());
+
+        ConfigKv::set("user.name", "Bisect Visualize", false)
+            .await
+            .unwrap();
+        ConfigKv::set("user.email", "bisect@example.com", false)
+            .await
+            .unwrap();
+
+        // Outside bisect session: LBR-BISECT-001 (exit 128).
+        let err = run_bisect_view_with_args(
+            &["-p".to_string(), "--".to_string(), "-hello 2".to_string()],
+            &OutputConfig::default(),
+        )
+        .await
+        .expect_err("visualize outside session must fail");
+        assert_eq!(err.stable_code(), StableErrorCode::BisectNotActive);
+        assert_eq!(err.exit_code(), 128);
+
+        // Commit 1 (good): track `-hello 2` and `other.txt`.
+        crate::utils::test::ensure_file("-hello 2", Some("line1\n"));
+        crate::utils::test::ensure_file("other.txt", Some("other1\n"));
+        add::execute(AddArgs_all()).await;
+        commit::execute(commit::CommitArgs {
+            message: Some("Initial".to_string()),
+            disable_pre: true,
+            ..Default::default()
+        })
+        .await;
+        let c1 = Head::current_commit().await.unwrap().to_string();
+
+        // Commit 2: modify only `other.txt`.
+        crate::utils::test::ensure_file("other.txt", Some("other2\n"));
+        add::execute(AddArgs_all()).await;
+        commit::execute(commit::CommitArgs {
+            message: Some("Touch other".to_string()),
+            disable_pre: true,
+            ..Default::default()
+        })
+        .await;
+
+        // Commit 3 (bad): partial commit modifying `./-hello 2` (t6030#102 / TC-0737).
+        crate::utils::test::ensure_file("-hello 2", Some("line1\ntest line\n"));
+        commit::execute_safe(
+            commit::CommitArgs {
+                message: Some("Add test line".to_string()),
+                paths: vec!["./-hello 2".to_string()],
+                disable_pre: true,
+                ..Default::default()
+            },
+            &OutputConfig::default(),
+        )
+        .await
+        .expect("partial commit of ./-hello 2");
+        let c3 = Head::current_commit().await.unwrap().to_string();
+
+        // Start bisect without bounds first: visualize with args fails cleanly with RepoStateInvalid.
+        run_bisect_start(None, vec![], false, None, None)
+            .await
+            .unwrap();
+        let bounds_err = run_bisect_view_with_args(
+            &["-p".to_string(), "--".to_string(), "-hello 2".to_string()],
+            &OutputConfig::default(),
+        )
+        .await
+        .expect_err("missing bounds must fail cleanly");
+        assert_eq!(bounds_err.stable_code(), StableErrorCode::RepoStateInvalid);
+        run_bisect_reset(None).await.unwrap();
+
+        // Start bisect with bad = c3 and good = c1.
+        run_bisect_start(Some(c3.clone()), vec![c1.clone()], false, None, None)
+            .await
+            .unwrap();
+
+        let out_dir = tempfile::tempdir().unwrap();
+        let patch_out = out_dir.path().join("patch.txt");
+        run_bisect_view_with_args(
+            &[
+                "-p".to_string(),
+                "--output".to_string(),
+                patch_out.to_string_lossy().into_owned(),
+                "--".to_string(),
+                "-hello 2".to_string(),
+            ],
+            &OutputConfig::default(),
+        )
+        .await
+        .expect("bisect visualize -p -- \"-hello 2\" must succeed");
+        let patch_text = std::fs::read_to_string(&patch_out).unwrap();
+        assert!(
+            patch_text.contains("Add test line"),
+            "patch output must include commit touching '-hello 2':\n{patch_text}"
+        );
+        assert!(
+            patch_text.contains("+test line"),
+            "patch output must include unified diff hunk:\n{patch_text}"
+        );
+        assert!(
+            patch_text.contains("-hello 2"),
+            "patch output must reference '-hello 2':\n{patch_text}"
+        );
+        assert!(
+            !patch_text.contains("Touch other"),
+            "pathspec filter must exclude commit that only touched other.txt:\n{patch_text}"
+        );
+        assert!(
+            !patch_text.contains("Initial"),
+            "good commit must be excluded from bisect range:\n{patch_text}"
+        );
+
+        // `--oneline` without pathspec includes both c3 and c2, excludes good c1.
+        let oneline_out = out_dir.path().join("oneline.txt");
+        run_bisect_view_with_args(
+            &[
+                "--oneline".to_string(),
+                "--output".to_string(),
+                oneline_out.to_string_lossy().into_owned(),
+            ],
+            &OutputConfig::default(),
+        )
+        .await
+        .expect("bisect visualize --oneline must succeed");
+        let oneline_text = std::fs::read_to_string(&oneline_out).unwrap();
+        assert!(oneline_text.contains("Add test line"), "{oneline_text}");
+        assert!(oneline_text.contains("Touch other"), "{oneline_text}");
+        assert!(!oneline_text.contains("Initial"), "{oneline_text}");
+
+        // `--json` produces a single valid JSON envelope.
+        let json_out = out_dir.path().join("json.txt");
+        let json_cfg = OutputConfig {
+            json_format: Some(JsonFormat::Compact),
+            ..OutputConfig::default()
+        };
+        run_bisect_view_with_args(
+            &[
+                "--output".to_string(),
+                json_out.to_string_lossy().into_owned(),
+                "--".to_string(),
+                "-hello 2".to_string(),
+            ],
+            &json_cfg,
+        )
+        .await
+        .expect("bisect visualize --json must succeed");
+        let json_text = std::fs::read_to_string(&json_out).unwrap();
+        let parsed: serde_json::Value =
+            serde_json::from_str(&json_text).expect("valid JSON envelope");
+        assert_eq!(parsed["ok"], true);
+        let commits = parsed["data"]["commits"].as_array().expect("commits array");
+        assert_eq!(commits.len(), 1);
+        assert_eq!(commits[0]["subject"], "Add test line");
+
+        run_bisect_reset(None).await.unwrap();
+    }
+
+    #[allow(non_snake_case)]
+    fn AddArgs_all() -> crate::command::add::AddArgs {
+        crate::command::add::AddArgs {
+            all: true,
+            ..Default::default()
+        }
     }
 }

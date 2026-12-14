@@ -421,12 +421,17 @@ fn symbolic_ref_heads_symref_read_write_delete() {
         "refs/remotes/origin/branch1\n"
     );
 
-    // An existing entity branch cannot become a symbolic ref.
+    // A parent/child D/F collision with an existing direct branch still fails
+    // closed with `LBR-CLI-003` (whereas exact-name overwrite is permitted per
+    // RBT-04 / DEFER-SY-03).
     let collision = run_libra_command(
-        &["symbolic-ref", "refs/heads/main", "refs/heads/main"],
+        &["symbolic-ref", "refs/heads/main/child", "refs/heads/main"],
         repo.path(),
     );
-    assert!(!collision.status.success(), "entity collision must fail");
+    assert!(
+        !collision.status.success(),
+        "D/F branch collision must fail"
+    );
     assert!(
         String::from_utf8_lossy(&collision.stderr).contains("LBR-CLI-003"),
         "collision code"
@@ -769,7 +774,6 @@ fn sy02_write_validation_and_direct_conflict_zero_write() {
         ("reserved-merge-head", "MERGE_HEAD", "refs/heads/main"),
         ("empty-target", "refs/heads/sym1", ""),
         ("bad-target-lock", "refs/heads/sym1", "refs/heads/foo.lock"),
-        ("direct-branch-conflict", "refs/heads/main", "nowhere"),
         ("parent-of-direct-branch", "refs/heads/dir", "nowhere"),
         (
             "child-of-direct-branch",
@@ -1485,25 +1489,13 @@ fn sy03_direct_remote_head_symbolic_ref_rejected() {
     )
     .to_string();
 
-    // 1. `symbolic-ref set` rejected.
-    let set_err = run_libra_command(
-        &[
-            "symbolic-ref",
-            "refs/remotes/origin/HEAD",
-            "refs/remotes/origin/main",
-        ],
-        root,
-    );
-    assert_eq!(set_err.status.code(), Some(128));
-    assert!(String::from_utf8_lossy(&set_err.stderr).contains("LBR-CLI-003"));
-
-    // 2. `symbolic-ref read` rejected (not symbolic, does NOT emit OID).
+    // 1. `symbolic-ref read` rejected (not symbolic, does NOT emit OID).
     let read_err = run_libra_command(&["symbolic-ref", "refs/remotes/origin/HEAD"], root);
     assert_eq!(read_err.status.code(), Some(128));
     assert!(read_err.stdout.is_empty());
     assert!(!String::from_utf8_lossy(&read_err.stderr).contains(&head_oid));
 
-    // 3. `symbolic-ref -d` rejected (does NOT delete direct row).
+    // 2. `symbolic-ref -d` rejected (does NOT delete direct row).
     let del_err = run_libra_command(&["symbolic-ref", "-d", "refs/remotes/origin/HEAD"], root);
     assert_eq!(del_err.status.code(), Some(128));
     assert!(
@@ -1511,7 +1503,7 @@ fn sy03_direct_remote_head_symbolic_ref_rejected() {
             .contains("Cannot delete refs/remotes/origin/HEAD, not a symbolic ref")
     );
 
-    // Direct OID and reflog are completely preserved!
+    // Direct OID and reflog are completely preserved after rejected read/delete!
     let verify = run_libra_command_with_stdin(
         &["update-ref", "--stdin"],
         root,
@@ -1530,15 +1522,36 @@ fn sy03_direct_remote_head_symbolic_ref_rejected() {
         reflog_after, reflog_before,
         "remote HEAD reflog must be unchanged"
     );
+
+    // 3. RBT-04 (DEFER-SY-03): `symbolic-ref set` atomically replaces the
+    // direct remote HEAD with a symbolic remote HEAD.
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/main",
+            ],
+            root,
+        ),
+        "symbolic-ref overwrites direct remote HEAD",
+    );
+    let read_ok = run_libra_command(&["symbolic-ref", "refs/remotes/origin/HEAD"], root);
+    assert_cli_success(&read_ok, "read replaced symbolic remote HEAD");
+    assert_eq!(
+        String::from_utf8_lossy(&read_ok.stdout).trim(),
+        "refs/remotes/origin/main"
+    );
 }
 
-/// Mandatory cross-plan joint contract (SY-03 x #541 URM-01):
-/// Create a REAL symbolic `refs/remotes/origin/HEAD` via `symbolic-ref`, then
-/// verify `update-ref` update / create / delete / verify (default, `--no-deref`,
-/// and stdin `option no-deref`) ALL fail closed while preserving the symbolic
-/// target and reflog intact.
+/// SY-03 + RBT-02 + RBT-04 contract: on a symbolic remote HEAD
+/// (`refs/remotes/origin/HEAD -> refs/remotes/origin/main`), `update-ref`
+/// dereferences through the symref by default (updating `refs/remotes/origin/main`
+/// while preserving `refs/remotes/origin/HEAD`), `--no-deref` replaces the
+/// symref directly with a direct OID, and `symbolic-ref` atomically restores it
+/// back to a symbolic ref (`DEFER-SY-03`).
 #[test]
-fn sy03_symbolic_remote_head_update_ref_rejected() {
+fn sy03_symbolic_remote_head_update_ref_deref_and_noderef() {
     let repo = create_committed_repo_via_cli();
     let root = repo.path();
     let head_oid = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], root).stdout)
@@ -1558,108 +1571,61 @@ fn sy03_symbolic_remote_head_update_ref_rejected() {
         "symbolic-ref create remote HEAD",
     );
 
-    let reflog_before = String::from_utf8_lossy(
-        &run_libra_command(
-            &["--json", "reflog", "show", "refs/remotes/origin/HEAD"],
-            root,
-        )
-        .stdout,
-    )
-    .to_string();
-
-    // Direct CLI argv forms (default + --no-deref).
-    for (label, args) in [
-        (
-            "argv-update",
-            vec!["update-ref", "refs/remotes/origin/HEAD", &head_oid],
+    // 1. Default `update-ref refs/remotes/origin/HEAD <oid>` dereferences to `refs/remotes/origin/main`.
+    assert_cli_success(
+        &run_libra_command(&["update-ref", "refs/remotes/origin/HEAD", &head_oid], root),
+        "update-ref deref symbolic remote HEAD",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(
+            &run_libra_command(&["symbolic-ref", "refs/remotes/origin/HEAD"], root).stdout
         ),
-        (
-            "argv-no-deref-update",
-            vec![
+        "refs/remotes/origin/main\n"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(
+            &run_libra_command(&["rev-parse", "refs/remotes/origin/main"], root).stdout
+        )
+        .trim(),
+        head_oid
+    );
+
+    // 2. `update-ref --no-deref refs/remotes/origin/HEAD <oid>` overwrites the symref with a direct OID.
+    assert_cli_success(
+        &run_libra_command(
+            &[
                 "update-ref",
                 "--no-deref",
                 "refs/remotes/origin/HEAD",
                 &head_oid,
             ],
-        ),
-        (
-            "argv-delete",
-            vec!["update-ref", "-d", "refs/remotes/origin/HEAD"],
-        ),
-        (
-            "argv-no-deref-delete",
-            vec!["update-ref", "--no-deref", "-d", "refs/remotes/origin/HEAD"],
-        ),
-    ] {
-        let out = run_libra_command(&args, root);
-        assert!(
-            !out.status.success(),
-            "{label} must reject symbolic remote HEAD, stderr={}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
-
-    // Stdin batch forms: update / create / delete / verify (default & option no-deref).
-    for (label, stdin_body) in [
-        (
-            "stdin-update",
-            format!("update refs/remotes/origin/HEAD {head_oid}\n"),
-        ),
-        (
-            "stdin-create",
-            format!("create refs/remotes/origin/HEAD {head_oid}\n"),
-        ),
-        (
-            "stdin-delete",
-            "delete refs/remotes/origin/HEAD\n".to_string(),
-        ),
-        (
-            "stdin-verify",
-            format!("verify refs/remotes/origin/HEAD {head_oid}\n"),
-        ),
-        (
-            "stdin-noderef-update",
-            format!("option no-deref\nupdate refs/remotes/origin/HEAD {head_oid}\n"),
-        ),
-        (
-            "stdin-noderef-create",
-            format!("option no-deref\ncreate refs/remotes/origin/HEAD {head_oid}\n"),
-        ),
-        (
-            "stdin-noderef-delete",
-            "option no-deref\ndelete refs/remotes/origin/HEAD\n".to_string(),
-        ),
-        (
-            "stdin-noderef-verify",
-            format!("option no-deref\nverify refs/remotes/origin/HEAD {head_oid}\n"),
-        ),
-    ] {
-        let out = run_libra_command_with_stdin(&["update-ref", "--stdin"], root, &stdin_body);
-        assert!(
-            !out.status.success(),
-            "{label} must reject symbolic remote HEAD, stderr={}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
-
-    // Symbolic target and reflog remain completely unchanged.
-    let read = run_libra_command(&["symbolic-ref", "refs/remotes/origin/HEAD"], root);
-    assert_cli_success(&read, "symbolic remote HEAD must still exist");
-    assert_eq!(
-        String::from_utf8_lossy(&read.stdout),
-        "refs/remotes/origin/main\n"
-    );
-    let reflog_after = String::from_utf8_lossy(
-        &run_libra_command(
-            &["--json", "reflog", "show", "refs/remotes/origin/HEAD"],
             root,
-        )
-        .stdout,
-    )
-    .to_string();
+        ),
+        "update-ref --no-deref symbolic remote HEAD",
+    );
+    let read_direct = run_libra_command(&["symbolic-ref", "refs/remotes/origin/HEAD"], root);
+    assert!(
+        !read_direct.status.success(),
+        "remote HEAD should now be direct after --no-deref update"
+    );
+
+    // 3. `symbolic-ref` atomically replaces the direct remote HEAD back to symbolic (RBT-04).
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/main",
+            ],
+            root,
+        ),
+        "symbolic-ref restore symbolic remote HEAD",
+    );
     assert_eq!(
-        reflog_after, reflog_before,
-        "symbolic remote HEAD reflog must be unchanged"
+        String::from_utf8_lossy(
+            &run_libra_command(&["symbolic-ref", "refs/remotes/origin/HEAD"], root).stdout
+        ),
+        "refs/remotes/origin/main\n"
     );
 }
 
@@ -2110,4 +2076,179 @@ fn sy11_head_json_unchanged() {
     assert_eq!(json["data"]["target"], "refs/heads/main");
     assert_eq!(json["data"]["short"], "main");
     assert_eq!(json["data"]["action"], "read");
+}
+
+#[test]
+fn rbt04_symbolic_ref_overwrites_direct_refs_atomically() {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+    let head_oid = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], root).stdout)
+        .trim()
+        .to_string();
+
+    // 1. Direct local branch -> symbolic ref.
+    assert_cli_success(
+        &run_libra_command(&["branch", "direct-branch"], root),
+        "create direct-branch",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "symbolic-ref",
+                "refs/heads/direct-branch",
+                "refs/heads/main",
+            ],
+            root,
+        ),
+        "overwrite direct branch with symbolic ref",
+    );
+    let br_read = run_libra_command(&["symbolic-ref", "refs/heads/direct-branch"], root);
+    assert_cli_success(&br_read, "read overwritten branch symref");
+    assert_eq!(
+        String::from_utf8_lossy(&br_read.stdout).trim(),
+        "refs/heads/main"
+    );
+    // Deleting via symbolic-ref -d leaves NO leftover direct branch behind.
+    assert_cli_success(
+        &run_libra_command(&["symbolic-ref", "-d", "refs/heads/direct-branch"], root),
+        "delete overwritten branch symref",
+    );
+    let br_missing = run_libra_command(&["show-ref", "--verify", "refs/heads/direct-branch"], root);
+    assert!(
+        !br_missing.status.success(),
+        "direct branch must not reappear after deleting symbolic ref"
+    );
+
+    // 2. Direct tag -> symbolic ref.
+    assert_cli_success(
+        &run_libra_command(&["tag", "direct-tag", "HEAD"], root),
+        "create direct-tag",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["symbolic-ref", "refs/tags/direct-tag", "refs/heads/main"],
+            root,
+        ),
+        "overwrite direct tag with symbolic ref",
+    );
+    let tag_read = run_libra_command(&["symbolic-ref", "refs/tags/direct-tag"], root);
+    assert_cli_success(&tag_read, "read overwritten tag symref");
+    assert_eq!(
+        String::from_utf8_lossy(&tag_read.stdout).trim(),
+        "refs/heads/main"
+    );
+    assert_cli_success(
+        &run_libra_command(&["symbolic-ref", "-d", "refs/tags/direct-tag"], root),
+        "delete overwritten tag symref",
+    );
+    assert!(
+        !run_libra_command(&["show-ref", "--verify", "refs/tags/direct-tag"], root)
+            .status
+            .success(),
+        "direct tag must not reappear after deleting symbolic ref"
+    );
+
+    // 3. Direct generic ref -> symbolic ref.
+    assert_cli_success(
+        &run_libra_command(&["update-ref", "refs/odd/direct-generic", &head_oid], root),
+        "create direct generic ref",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["symbolic-ref", "refs/odd/direct-generic", "refs/heads/main"],
+            root,
+        ),
+        "overwrite direct generic ref with symbolic ref",
+    );
+    let gen_read = run_libra_command(&["symbolic-ref", "refs/odd/direct-generic"], root);
+    assert_cli_success(&gen_read, "read overwritten generic symref");
+    assert_eq!(
+        String::from_utf8_lossy(&gen_read.stdout).trim(),
+        "refs/heads/main"
+    );
+    assert_cli_success(
+        &run_libra_command(&["symbolic-ref", "-d", "refs/odd/direct-generic"], root),
+        "delete overwritten generic symref",
+    );
+    assert!(
+        !run_libra_command(&["show-ref", "--verify", "refs/odd/direct-generic"], root)
+            .status
+            .success(),
+        "direct generic ref must not reappear after deleting symbolic ref"
+    );
+
+    // 4. Direct remote HEAD -> symbolic remote HEAD.
+    assert_cli_success(
+        &run_libra_command(&["update-ref", "refs/remotes/origin/main", &head_oid], root),
+        "seed origin/main",
+    );
+    assert_cli_success(
+        &run_libra_command(&["update-ref", "refs/remotes/origin/HEAD", &head_oid], root),
+        "seed direct origin/HEAD",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/main",
+            ],
+            root,
+        ),
+        "overwrite direct remote HEAD with symbolic remote HEAD",
+    );
+    let rhead = run_libra_command(&["symbolic-ref", "refs/remotes/origin/HEAD"], root);
+    assert_cli_success(&rhead, "read overwritten remote HEAD");
+    assert_eq!(
+        String::from_utf8_lossy(&rhead.stdout).trim(),
+        "refs/remotes/origin/main"
+    );
+}
+
+#[test]
+fn rbt04_symbolic_ref_head_non_heads_target() {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+    let head_oid = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], root).stdout)
+        .trim()
+        .to_string();
+
+    assert_cli_success(
+        &run_libra_command(&["update-ref", "refs/foo", &head_oid], root),
+        "create refs/foo",
+    );
+    assert_cli_success(
+        &run_libra_command(&["symbolic-ref", "HEAD", "refs/foo"], root),
+        "symbolic-ref HEAD refs/foo",
+    );
+    let full = run_libra_command(&["symbolic-ref", "HEAD"], root);
+    assert_cli_success(&full, "read HEAD -> refs/foo");
+    assert_eq!(String::from_utf8_lossy(&full.stdout).trim(), "refs/foo");
+
+    let short = run_libra_command(&["symbolic-ref", "--short", "HEAD"], root);
+    assert_cli_success(&short, "read --short HEAD -> refs/foo");
+    assert_eq!(String::from_utf8_lossy(&short.stdout).trim(), "foo");
+
+    let no_rec = run_libra_command(&["symbolic-ref", "--no-recurse", "HEAD"], root);
+    assert_cli_success(&no_rec, "read --no-recurse HEAD -> refs/foo");
+    assert_eq!(String::from_utf8_lossy(&no_rec.stdout).trim(), "refs/foo");
+
+    // Non-`refs/` target for HEAD is refused with exit 128.
+    let bad_outside = run_libra_command(&["symbolic-ref", "HEAD", "foo"], root);
+    assert_eq!(bad_outside.status.code(), Some(128));
+    assert!(
+        String::from_utf8_lossy(&bad_outside.stderr)
+            .contains("Refusing to point HEAD outside of refs/"),
+        "stderr={}",
+        String::from_utf8_lossy(&bad_outside.stderr)
+    );
+
+    // Invalid refname under `refs/` is refused with exit 128.
+    let bad_name = run_libra_command(&["symbolic-ref", "HEAD", "refs/bad..name"], root);
+    assert_eq!(bad_name.status.code(), Some(128));
+    assert!(
+        String::from_utf8_lossy(&bad_name.stderr).contains("invalid ref"),
+        "stderr={}",
+        String::from_utf8_lossy(&bad_name.stderr)
+    );
 }

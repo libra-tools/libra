@@ -1724,6 +1724,45 @@ impl GitStateStore for SqliteGitStateStore {
         rows.iter().map(decode_workspace_record).collect()
     }
 
+    async fn list_workspace_records_page(
+        &self,
+        repo_id: &str,
+        states_filter: Option<&[WorkspaceRecordState]>,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> StorageResult<Vec<WorkspaceRecordRow>> {
+        validate_non_empty_identifier(repo_id, "workspace_record repo_id")?;
+        if limit == 0 || matches!(states_filter, Some([])) {
+            return Ok(Vec::new());
+        }
+        let backend = self.conn.get_database_backend();
+        let mut sql =
+            format!("SELECT {WORKSPACE_SELECT_COLS} FROM workspace_record WHERE repo_id = ?");
+        let mut values: Vec<Value> = vec![repo_id.into()];
+        if let Some(states) = states_filter {
+            let placeholders = vec!["?"; states.len()].join(", ");
+            sql.push_str(&format!(" AND state IN ({placeholders})"));
+            for st in states {
+                values.push(st.as_str().into());
+            }
+        }
+        if let Some(c) = cursor {
+            sql.push_str(" AND workspace_id > ?");
+            values.push(c.into());
+        }
+        sql.push_str(" ORDER BY workspace_id ASC LIMIT ?");
+        values.push((i64::try_from(limit).unwrap_or(i64::MAX)).into());
+
+        let rows = self
+            .conn
+            .query_all_raw(Statement::from_sql_and_values(backend, sql, values))
+            .await
+            .map_err(|err| {
+                map_sqlite_db_err(DatabaseRole::Repository, "list workspace_record page", err)
+            })?;
+        rows.iter().map(decode_workspace_record).collect()
+    }
+
     async fn append_operation_atomic(
         &self,
         op: &OperationRecord,

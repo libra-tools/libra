@@ -32,8 +32,18 @@ duplicates warn and are ignored, like Git); parents must load as commits.
 The message comes from repeatable `-m` paragraphs, `-F` files (`-` =
 stdin), or bare piped stdin; `-m` and `-F` may be combined (all `-m`
 paragraphs first, then `-F` — argv interleaving is not preserved,
-documented). Messages pass through byte-exact (trailer blocks from
-1.9/1.10 hash verbatim). `--json` emits `{"commit": "<oid>"}`.
+documented). Message byte and newline handling matches Git: each `-m`
+paragraph is appended verbatim and completed with a single trailing `\n`
+when not already newline-terminated, and multiple `-m` paragraphs are
+separated by an added `\n` without stripping existing trailing newlines
+(for example, `-m $'a\n\n' -m b` produces `a\n\n\nb\n`); `-F <file>`
+(`-` = stdin) and bare piped stdin are read verbatim with no trailing
+newline appended (with an added `\n` before subsequent non-first
+fragments). `-F <file>` opens non-blocking and requires a regular file
+(rejecting FIFOs, directories, sockets, and devices without blocking),
+and all message inputs share a 16 MiB cumulative size limit. Trailer
+blocks from 1.9/1.10 hash verbatim, and `--json` emits
+`{"commit": "<oid>"}`.
 
 ## Intentional differences from Git
 
@@ -41,8 +51,8 @@ documented). Messages pass through byte-exact (trailer blocks from
   — replaying foreign history with empty messages is not yet possible.
 - Commits are always unsigned in v1 (git honors `commit.gpgsign` here);
   vault signing is a recorded follow-up.
-- `GIT_AUTHOR_DATE`/`GIT_COMMITTER_DATE` are not honored yet, so OIDs are
-  not reproducible across runs (recorded follow-up).
+- Combining `-m` and `-F` appends all `-m` paragraphs before all `-F`
+  inputs rather than preserving argv interleaving.
 - A TTY with no `-m`/`-F` is a usage error rather than an interactive wait
   (agent-safe).
 

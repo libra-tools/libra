@@ -346,3 +346,210 @@ fn merge_base_multiple_query_modes() {
             .is_empty()
     );
 }
+
+/// CSR2-10 (#720 / AC3 / `TC-3443` / `t6010-merge-base.sh#8`): 3+-commit
+/// `merge-base [--all] A B C` computes Git's hypothetical-merge LCA (`merge_bases_many`),
+/// matching Git 2.56.0's exact output.
+#[test]
+fn merge_base_all_three_commits_tc3443() {
+    // Build the `t6010#8` DAG in both Libra and Git:
+    //       E
+    //      /|\
+    //     A B C
+    //    /| |\|
+    //   | | | |
+    //   M1=merge(A,B), M2=merge(B,C), M3=merge(A,C)
+    // merge-base --all M1 M2 M3:
+    // hypothetical merge of (M2, M3) reaches A, B, C;
+    // M1 reaches A and B; best common ancestors of M1 and {M2, M3} are BOTH A and B!
+    // (Whereas `--octopus M1 M2 M3` is only E.)
+    let libra_repo = tempdir().unwrap();
+    assert_cli_success(
+        &run_libra_command(&["init"], libra_repo.path()),
+        "libra init",
+    );
+    let l_tree = out_trim(&run_libra_command(&["write-tree"], libra_repo.path()));
+
+    let l_e = craft_commit(&libra_repo, &l_tree, &[], "E");
+    let l_a = craft_commit(&libra_repo, &l_tree, &[&l_e], "A");
+    let l_b = craft_commit(&libra_repo, &l_tree, &[&l_e], "B");
+    let l_c = craft_commit(&libra_repo, &l_tree, &[&l_e], "C");
+    let l_m1 = craft_commit(&libra_repo, &l_tree, &[&l_a, &l_b], "M1");
+    let l_m2 = craft_commit(&libra_repo, &l_tree, &[&l_b, &l_c], "M2");
+    let l_m3 = craft_commit(&libra_repo, &l_tree, &[&l_a, &l_c], "M3");
+
+    // Verify `--all` with 3 commits returns BOTH A and B (sorted).
+    let out_all = run_libra_command(
+        &["merge-base", "--all", &l_m1, &l_m2, &l_m3],
+        libra_repo.path(),
+    );
+    assert_cli_success(&out_all, "merge-base --all M1 M2 M3");
+    let mut got: Vec<String> = out_trim(&out_all).lines().map(str::to_string).collect();
+    got.sort();
+    let mut expected = vec![l_a.clone(), l_b.clone()];
+    expected.sort();
+    assert_eq!(
+        got, expected,
+        "merge-base --all M1 M2 M3 must return A and B"
+    );
+
+    // Verify `-a` short flag also works identically.
+    let out_short = run_libra_command(
+        &["merge-base", "-a", &l_m1, &l_m2, &l_m3],
+        libra_repo.path(),
+    );
+    assert_cli_success(&out_short, "merge-base -a M1 M2 M3");
+    let mut got_short: Vec<String> = out_trim(&out_short).lines().map(str::to_string).collect();
+    got_short.sort();
+    assert_eq!(got_short, expected);
+
+    // Without `--all`, returns exactly 1 of {A, B}.
+    let out_one = run_libra_command(&["merge-base", &l_m1, &l_m2, &l_m3], libra_repo.path());
+    assert_cli_success(&out_one, "merge-base M1 M2 M3");
+    let one_out = out_trim(&out_one);
+    let one_lines: Vec<&str> = one_out.lines().collect();
+    assert_eq!(one_lines.len(), 1);
+    assert!(
+        one_lines[0] == l_a || one_lines[0] == l_b,
+        "single base must be A or B, got {}",
+        one_lines[0]
+    );
+
+    // Confirm `--octopus` still gives strictly E (distinct from 3-commit default).
+    let out_oct = run_libra_command(
+        &["merge-base", "--all", "--octopus", &l_m1, &l_m2, &l_m3],
+        libra_repo.path(),
+    );
+    assert_cli_success(&out_oct, "merge-base --all --octopus M1 M2 M3");
+    assert_eq!(out_trim(&out_oct), l_e);
+
+    // Cross-check the exact same DAG on live Git 2.56.0!
+    let git_repo = tempdir().unwrap();
+    let run_git = |args: &[&str], stdin: &str| {
+        let mut cmd = std::process::Command::new("git");
+        cmd.args(args)
+            .current_dir(git_repo.path())
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let mut child = cmd.spawn().expect("spawn git");
+        if let Some(mut sin) = child.stdin.take() {
+            use std::io::Write;
+            sin.write_all(stdin.as_bytes()).expect("write stdin");
+        }
+        child.wait_with_output().expect("wait git")
+    };
+    assert!(run_git(&["init", "-b", "main"], "").status.success());
+    let g_tree = out_trim(&run_git(&["write-tree"], ""));
+    let craft_git = |parents: &[&str], msg: &str| {
+        let mut body = format!("tree {g_tree}\n");
+        for p in parents {
+            body.push_str(&format!("parent {p}\n"));
+        }
+        body.push_str("author Test <t@e.com> 1700000000 +0000\n");
+        body.push_str("committer Test <t@e.com> 1700000000 +0000\n\n");
+        body.push_str(msg);
+        body.push('\n');
+        let o = run_git(&["hash-object", "-t", "commit", "-w", "--stdin"], &body);
+        assert!(o.status.success());
+        out_trim(&o)
+    };
+    let g_e = craft_git(&[], "E");
+    let g_a = craft_git(&[&g_e], "A");
+    let g_b = craft_git(&[&g_e], "B");
+    let g_c = craft_git(&[&g_e], "C");
+    let g_m1 = craft_git(&[&g_a, &g_b], "M1");
+    let g_m2 = craft_git(&[&g_b, &g_c], "M2");
+    let g_m3 = craft_git(&[&g_a, &g_c], "M3");
+    let g_all = run_git(&["merge-base", "--all", &g_m1, &g_m2, &g_m3], "");
+    assert!(g_all.status.success());
+    let mut g_got: Vec<String> = out_trim(&g_all).lines().map(str::to_string).collect();
+    g_got.sort();
+    let mut g_exp = vec![g_a, g_b];
+    g_exp.sort();
+    assert_eq!(g_got, g_exp, "Git 2.56.0 reference check");
+}
+
+/// CSR2-10 (#720 / AC4 / `TC-3444..3446`, `TC-3448` / `t6010#13/#14/#15/#17`):
+/// `--is-ancestor` exit codes (0/0/1 for ancestor/self/diverged; 129 for 0 or 1
+/// args; 128 + `"--is-ancestor takes exactly two commits"` for 3+ args), plus
+/// 1-arg `--fork-point <ref>`.
+#[test]
+fn merge_base_is_ancestor_matrix_and_arity_tc3444_tc3448() {
+    let (repo, base, default_tip, feature_tip) = y_shaped_repo();
+    let p = repo.path();
+
+    // TC-3444..3446: ancestor=0, self=0, reverse/diverged=1
+    assert_eq!(
+        run_libra_command(&["merge-base", "--is-ancestor", &base, &default_tip], p)
+            .status
+            .code(),
+        Some(0),
+        "base is ancestor of default_tip"
+    );
+    assert_eq!(
+        run_libra_command(&["merge-base", "--is-ancestor", &base, &base], p)
+            .status
+            .code(),
+        Some(0),
+        "commit is ancestor of itself"
+    );
+    assert_eq!(
+        run_libra_command(&["merge-base", "--is-ancestor", &default_tip, &base], p)
+            .status
+            .code(),
+        Some(1),
+        "descendant is not ancestor of base"
+    );
+    assert_eq!(
+        run_libra_command(
+            &["merge-base", "--is-ancestor", &default_tip, &feature_tip],
+            p
+        )
+        .status
+        .code(),
+        Some(1),
+        "diverged tips are not ancestors"
+    );
+
+    // TC-3448: 0 args -> exit 129; 1 arg -> exit 129; 3 args -> exit 128 with exact message.
+    let zero = run_libra_command(&["merge-base", "--is-ancestor"], p);
+    assert_eq!(
+        zero.status.code(),
+        Some(129),
+        "0-arg --is-ancestor must exit 129"
+    );
+
+    let one = run_libra_command(&["merge-base", "--is-ancestor", &base], p);
+    assert_eq!(
+        one.status.code(),
+        Some(129),
+        "1-arg --is-ancestor must exit 129"
+    );
+
+    let three = run_libra_command(
+        &[
+            "merge-base",
+            "--is-ancestor",
+            &base,
+            &default_tip,
+            &feature_tip,
+        ],
+        p,
+    );
+    assert_eq!(
+        three.status.code(),
+        Some(128),
+        "3-arg --is-ancestor must exit 128"
+    );
+    let stderr = String::from_utf8_lossy(&three.stderr);
+    assert!(
+        stderr.contains("--is-ancestor takes exactly two commits"),
+        "3-arg --is-ancestor diagnostic mismatch:\n{stderr}"
+    );
+
+    // 1-arg `--fork-point <ref>` defaults second operand to HEAD.
+    let fp_one = run_libra_command(&["merge-base", "--fork-point", "main"], p);
+    assert_cli_success(&fp_one, "1-arg merge-base --fork-point main");
+    assert_eq!(out_trim(&fp_one), base);
+}

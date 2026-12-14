@@ -1,12 +1,14 @@
 # `libra read-tree`
 
-Read a tree object into the index — the plumbing companion to
-[`write-tree`](write-tree.md), a focused single-tree subset of `git read-tree`.
+Read one or more tree objects into the index — the plumbing companion to
+[`write-tree`](write-tree.md), supporting single-tree, `--empty`, and 2-way/3-way
+`-m` multi-tree merges.
 
 ## Synopsis
 
 ```
-libra read-tree [--index-file <PATH>] [-n | --dry-run] [-u] [-m | --reset | --prefix=<PREFIX>] <tree-ish>
+libra read-tree [--index-file <PATH>] [-n | --dry-run] [--empty]
+libra read-tree [--index-file <PATH>] [-n | --dry-run] [-u] [-m | --reset | --prefix=<PREFIX>] <tree-ish>...
 ```
 
 ## Description
@@ -29,11 +31,8 @@ two exits `128`):
   (1–3), removes entries absent from `<tree-ish>`, clears `intent-to-add`
   flags, and preserves `skip-worktree` on stage-0 entries that remain present
   in `<tree-ish>`. Without `-u`, the working tree is untouched.
-- **`-m` / `--merge`:** single-tree merge into the index. Without `-u`,
-  merges `<tree-ish>` into the current index while keeping unmentioned entries
-  and preserving v3 extended flags (`skip-worktree` / `intent-to-add`). With
-  `-u`, performs a single-tree guarded update that rejects unmerged indices,
-  dirty modified/deleted tracked files, and untracked collisions before writing.
+- **`--empty`:** empties the index without reading any `<tree-ish>` (mutually exclusive with tree arguments, `--reset`, `-m`, `--prefix`, and `-u`; `PLM-07`).
+- **`-m` / `--merge`:** single-tree, 2-way (`-m [-u] <tree1> <tree2>`), or 3-way (`-m [-u] <base> <head> <remote>`) merge into the index (`PLM-07`). Single-tree `-m` without `-u` merges `<tree-ish>` into the current index while keeping unmentioned entries and preserving v3 extended flags (`skip-worktree` / `intent-to-add`); with `-u`, performs a guarded worktree update rejecting unmerged indices, dirty tracked files, and untracked collisions before writing. Two-way `-m <tree1> <tree2>` performs Git's fast-forward index merge preserving local index modifications where safe; three-way `-m <base> <head> <remote>` populates stage 0 for cleanly resolved paths and stages 1–3 for unmerged paths (and with `-u`, materializes cleanly resolved paths while leaving conflicted paths untouched for follow-up merge resolution).
 - **`--prefix=<PREFIX>`:** reads `<tree-ish>` under `<PREFIX>` (both `sub/`
   and `sub` insert under `sub/`; empty `--prefix=` inserts at root if
   disjoint), preserving all existing index entries outside `<PREFIX>`. Rejects
@@ -95,7 +94,8 @@ read-only, no-schema-upgrade preflight:
 | Option | Description | Example |
 |--------|-------------|---------|
 | `--index-file <PATH>` | Read/write this index file instead of `.libra/index` (relative paths resolve against CWD; valid symlink targets are updated in place while preserving the symlink and its target permissions; missing parents, directories, read-only targets, and dangling symlinks fail closed before any write). | `libra read-tree --index-file scratch.idx -u --reset HEAD` |
-| `-m`, `--merge` | Single-tree merge into the index (index-only without `-u`; protective worktree update with `-u`). Mutually exclusive with `--reset` and `--prefix`. | `libra read-tree -m -u HEAD` |
+| `--empty` | Empty the index without reading any tree (cannot be combined with `<tree-ish>`). | `libra read-tree --empty` |
+| `-m`, `--merge` | Single-tree, 2-way (`<tree1> <tree2>`), or 3-way (`<base> <head> <remote>`) merge into the index (protective worktree update with `-u`). Mutually exclusive with `--reset` and `--prefix`. | `libra read-tree -m -u <base> <head> <remote>` |
 | `--reset` | Reset the index to `<tree-ish>` (clears unmerged stages and `intent-to-add`, preserves `skip-worktree` on remaining paths). Mutually exclusive with `-m` and `--prefix`. | `libra read-tree -u --reset HEAD` |
 | `-u` | Materialize working-tree changes for `--reset`, `-m`, or `--prefix` (rejected without a mode flag). | `libra read-tree -u --reset HEAD` |
 | `-n`, `--dry-run` | Validate the full index and worktree plan with zero writes (no index, worktree, DB migration, repair queue, lock, or op-log mutation). | `libra read-tree -n --reset -u HEAD` |
@@ -141,9 +141,9 @@ libra --json read-tree -n --reset -u HEAD
 | Read a tree into the index | `libra read-tree <tree>` | `git read-tree <tree>` |
 | Reset the index and working tree to a tree | `libra read-tree -u --reset <tree>` | `git read-tree -u --reset <tree>` |
 | Dry-run reset + working-tree update | `libra read-tree -n --reset -u <tree>` | `git read-tree -n --reset -u <tree>` |
-| Single-tree merge (`-m` / `-m -u`) | `libra read-tree -m [-u] <tree>` | `git read-tree -m [-u] <tree>` |
+| Multi-tree merge (`-m` / `-m -u`) | `libra read-tree -m [-u] <t1> [<t2> [<t3>]]` | `git read-tree -m [-u] <t1> [<t2> [<t3>]]` |
+| Empty the index | `libra read-tree --empty` | `git read-tree --empty` |
 | Single-tree prefix read | `libra read-tree --prefix=sub/ <tree>` | `git read-tree --prefix=sub/ <tree>` |
 | Write the index as a tree | `libra write-tree` | `git write-tree` |
 
-Deferred (not exposed): multi-tree merges (`read-tree -m <tree1> <tree2> [<tree3>]`)
-and `160000` gitlink/submodule working-tree materialization.
+Deferred: `160000` gitlink/submodule working-tree materialization.

@@ -19,8 +19,9 @@ use crate::{
 
 pub const COMPLETIONS_EXAMPLES: &str = "\
 EXAMPLES:
-    libra completions bash > /etc/bash_completion.d/libra   Install bash completion
+    libra completions bash > /etc/bash_completion.d/libra   Install static bash completion
     libra completions bash --bin-name lba                    Generate bash completion for `lba`
+    eval \"$(libra completions bash --dynamic)\"               Enable opt-in dynamic bash completion
     libra completions zsh > ~/.zsh/completions/_libra        Install zsh completion
     libra completions fish > ~/.config/fish/completions/libra.fish
     eval \"$(libra completions bash)\"                         Load into the current shell
@@ -42,6 +43,10 @@ pub struct CompletionsArgs {
         value_parser = validate_bin_name
     )]
     pub bin_name: String,
+
+    /// Generate an opt-in dynamic completion registration script that queries `libra` at tab-completion time.
+    #[arg(long = "dynamic")]
+    pub dynamic: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -63,17 +68,27 @@ pub fn execute_safe(
     cmd: clap::Command,
     output: &OutputConfig,
 ) -> crate::utils::error::CliResult<()> {
-    let script = crate::internal::completion::generate_static_script_for_bin(
-        args.shell,
-        cmd,
-        &args.bin_name,
-    )
-    .map_err(|detail| {
-        crate::utils::error::CliError::fatal(format!(
-            "static completion metadata validation failed: {detail}"
-        ))
-        .with_stable_code(crate::utils::error::StableErrorCode::InternalInvariant)
-    })?;
+    let script = if args.dynamic {
+        crate::internal::completion::generate_dynamic_registration_script_for_bin(
+            args.shell,
+            cmd,
+            &args.bin_name,
+        )
+        .map_err(|detail| {
+            crate::utils::error::CliError::fatal(format!(
+                "dynamic completion metadata validation failed: {detail}"
+            ))
+            .with_stable_code(crate::utils::error::StableErrorCode::InternalInvariant)
+        })?
+    } else {
+        crate::internal::completion::generate_static_script_for_bin(args.shell, cmd, &args.bin_name)
+            .map_err(|detail| {
+                crate::utils::error::CliError::fatal(format!(
+                    "static completion metadata validation failed: {detail}"
+                ))
+                .with_stable_code(crate::utils::error::StableErrorCode::InternalInvariant)
+            })?
+    };
 
     if output.is_json() {
         emit_json_data(

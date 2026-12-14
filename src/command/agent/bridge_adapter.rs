@@ -13,8 +13,9 @@ use git_internal::{
 use libra_ai::{
     agent_bridge::vcs_port::{
         BridgeBoundedDiffSnapshot, BridgeCommitError, BridgeCommitOutcome, BridgeCommitRequest,
-        BridgeDiffError, BridgeDiffFile, BridgeDiffOutput, BridgeDiffRequest, BridgeRestoreRequest,
-        BridgeRewindPlan, BridgeStatusError, BridgeVcsPort, register_bridge_vcs_port,
+        BridgeDiffError, BridgeDiffFile, BridgeDiffOutput, BridgeDiffRequest, BridgeQueryError,
+        BridgeRestoreRequest, BridgeRewindPlan, BridgeStatusError, BridgeVcsPort,
+        register_bridge_vcs_port,
     },
     checkpoint_input::CheckpointInputSpec,
 };
@@ -22,7 +23,14 @@ use libra_core::internal::status_types::{Changes, HeadTreeSnapshot, WorktreeStam
 
 use crate::{
     command::{
-        agent::checkpoint::{build_rewind_plan, resolve_checkpoint_input_spec},
+        agent::{
+            checkpoint::{
+                build_rewind_plan, query_checkpoint_list_page, query_checkpoint_show_data,
+                resolve_checkpoint_input_spec,
+            },
+            session::{query_session_list_page, query_session_show_data},
+            workspace::{query_workspace_list_json, query_workspace_show_json},
+        },
         commit::{
             CommitArgs, CommitError, ensure_bridge_prepared_recovery_has_no_sequences,
             resume_prepared_bridge_commit, run_commit,
@@ -35,7 +43,10 @@ use crate::{
         restore::{RestoreArgs, execute_checked_typed},
         status,
     },
-    utils::output::OutputConfig,
+    utils::{
+        error::{CliError, StableErrorCode},
+        output::OutputConfig,
+    },
 };
 
 struct RootBridgeVcsAdapter;
@@ -67,6 +78,15 @@ fn map_commit_error(error: CommitError) -> BridgeCommitError {
             BridgeCommitError::HookRefused(hook.to_string())
         }
         other => BridgeCommitError::Other(other.to_string()),
+    }
+}
+
+fn map_query_error(error: CliError) -> BridgeQueryError {
+    let stable = error.stable_code();
+    BridgeQueryError {
+        stable_code: stable.as_str(),
+        message: error.message().to_string(),
+        is_usage: stable == StableErrorCode::CliInvalidArguments,
     }
 }
 
@@ -381,5 +401,90 @@ impl BridgeVcsPort for RootBridgeVcsAdapter {
         resolve_checkpoint_input_spec(spec)
             .await
             .map_err(|error| error.to_string())
+    }
+
+    async fn query_workspace_list(
+        &self,
+        states: Vec<String>,
+        limit: Option<u64>,
+        cursor: Option<String>,
+    ) -> Result<serde_json::Value, BridgeQueryError> {
+        let states = if states.is_empty() {
+            None
+        } else {
+            Some(states)
+        };
+        query_workspace_list_json(states, limit, cursor)
+            .await
+            .map_err(map_query_error)
+    }
+
+    async fn query_workspace_show(
+        &self,
+        workspace_id: &str,
+    ) -> Result<serde_json::Value, BridgeQueryError> {
+        query_workspace_show_json(workspace_id)
+            .await
+            .map_err(map_query_error)
+    }
+
+    async fn query_trace_session_list(
+        &self,
+        agent: Option<String>,
+        state: Option<String>,
+        limit: Option<u64>,
+        cursor: Option<String>,
+    ) -> Result<serde_json::Value, BridgeQueryError> {
+        let (page, _clamp_note) = query_session_list_page(
+            agent.as_deref(),
+            state.as_deref(),
+            limit,
+            cursor.as_deref(),
+            true,
+        )
+        .await
+        .map_err(map_query_error)?;
+        serde_json::to_value(page).map_err(|err| BridgeQueryError {
+            stable_code: StableErrorCode::InternalInvariant.as_str(),
+            message: format!("failed to serialize session list page: {err}"),
+            is_usage: false,
+        })
+    }
+
+    async fn query_trace_session_show(
+        &self,
+        session_id: &str,
+    ) -> Result<serde_json::Value, BridgeQueryError> {
+        let data = query_session_show_data(session_id, 1, true)
+            .await
+            .map_err(map_query_error)?;
+        data.to_json_value().map_err(map_query_error)
+    }
+
+    async fn query_trace_checkpoint_list(
+        &self,
+        session: Option<String>,
+        limit: Option<u64>,
+        cursor: Option<String>,
+    ) -> Result<serde_json::Value, BridgeQueryError> {
+        let (page, _clamp_note) =
+            query_checkpoint_list_page(session.as_deref(), limit, cursor.as_deref(), true)
+                .await
+                .map_err(map_query_error)?;
+        serde_json::to_value(page).map_err(|err| BridgeQueryError {
+            stable_code: StableErrorCode::InternalInvariant.as_str(),
+            message: format!("failed to serialize checkpoint list page: {err}"),
+            is_usage: false,
+        })
+    }
+
+    async fn query_trace_checkpoint_show(
+        &self,
+        checkpoint_id: &str,
+    ) -> Result<serde_json::Value, BridgeQueryError> {
+        let data = query_checkpoint_show_data(checkpoint_id, false, true)
+            .await
+            .map_err(map_query_error)?;
+        Ok(data.to_json_value())
     }
 }

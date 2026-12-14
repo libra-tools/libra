@@ -65,7 +65,7 @@ Worktree materialization is mode-aware (plan issues/470 FM-02): files are create
 
 ## Options
 
-When `core.sparseCheckout=true` this command fails closed with `LBR-UNSUPPORTED-001`: it would materialise the whole working tree instead of the sparse view (sparse cone materialisation is not implemented yet).
+When `core.sparseCheckout=true`, `libra reset` honors `.libra/info/sparse-checkout` rules, preserving `skip-worktree` bits on out-of-cone paths and materializing only in-cone entries (Wave AH `CSR2-01` / `CFP-17`).
 
 Revert currently stores textual conflicts as stage-0 blobs. A whole-tree reset also checks those staged blobs at the stopped revert's conflict paths: remaining `<<<<<<<` markers or an unreadable blob preserve the revert state and emit a recovery warning. This includes `--soft` even when `ls-files --unmerged` is empty. Resolving and staging the content (or removing the path from the index), or replacing the index with a clean `--mixed`/`--hard` reset, allows conclusion. Markers left only in the working tree do not prevent a mixed reset from concluding the stop. The existing revert conflict representation and `--continue` behavior are unchanged.
 
@@ -87,6 +87,11 @@ Revert currently stores textual conflicts as stage-0 blobs. A whole-tree reset a
 | | `--recover` | optional `<uuid>` | Inspect or recover an interrupted `reset --hard` operation (pair with `--list` or `<uuid> [--confirm <path>]`) |
 | | `--list` | | With `--recover`, list recovery manifests, statuses, and remaining backup paths |
 | | `--confirm` | `<path>` | With `--recover <uuid>`, delete a single explicitly named quarantined backup file |
+| `-N` | `--intent-to-add` | | Record removed paths in a mixed reset as intent-to-add index entries (`GAW-02`) |
+| `-U` | `--unified` | `<N>` | Generate `-p`/`--patch` hunks with `<N>` lines of context (requires `-p`; `GAW-02`) |
+| | `--inter-hunk-context` | `<N>` | Show context between `-p`/`--patch` hunks up to `<N>` lines (requires `-p`; `GAW-02`) |
+| | `--recurse-submodules` | | Recursively update active submodules on reset (last one wins with `--no-recurse-submodules`; `GAW-02`) |
+| | `--no-recurse-submodules` | | Do not recursively update submodules on reset (last one wins with `--recurse-submodules`; `GAW-02`) |
 
 ### Reading pathspecs from a file
 
@@ -94,7 +99,7 @@ Revert currently stores textual conflicts as stage-0 blobs. A whole-tree reset a
 
 In default line mode, newline mode decodes C-style quoted items (entries beginning with `"`) via the same `unquote_c_style` decoder used by `libra add` (retaining its two documented divergences: accepting 1–3 octal digits and rejecting trailing bytes after the closing quote). Malformed quoting fails before any write with `LBR-IO-001` (exit 128), and a quoted item that decodes to the empty string (`""`) fails with `LBR-CLI-003` (exit 129; Git exits 128) so an empty-quoted list cannot fall through to a whole-tree reset. With `--pathspec-file-nul`, items are never quote-decoded.
 
-Combining `--pathspec-from-file` with `--patch` or with command-line pathspecs, passing `--pathspec-file-nul` without `--pathspec-from-file`, or combining `--soft`/`--hard`/`--merge`/`--keep` with pathspecs (from either source) fails closed with Git's `fatal:` wording, `LBR-CLI-002`, and exit 128. Every pathspec — from either source — is normalised relative to the working directory and rejected if it escapes the repository (`../` traversal → `LBR-CLI-002`). An unmatched pathspec is still refused with `LBR-CLI-003` (exit 129), whereas Git exits 0 (intentional divergence, ADR-RS-12).
+Combining `--pathspec-from-file` with `--patch` or with command-line pathspecs, passing `--pathspec-file-nul` without `--pathspec-from-file`, or combining `--soft`/`--hard`/`--merge`/`--keep` with pathspecs (from either source) fails closed with Git's `fatal:` wording, `LBR-CLI-002`, and exit 128. Every pathspec — from either source — is normalised relative to the working directory and rejected if it escapes the repository (`../` traversal → `LBR-CLI-002`). Unmatched pathspecs exit `0` matching Git (`TC-2605`; `GAW-02` repealed historical `ADR-RS-12`), and invalid-revision / empty-pathspec / invalid-`core.bare` errors align to exit `128`.
 
 ### Bare repositories
 
@@ -314,7 +319,7 @@ Mixed mode is the safest general-purpose reset: it un-stages changes without dis
 | `--hard` with pathspecs (`fatal: Cannot do hard reset with paths.`) | `LBR-CLI-002` | "--hard updates the working tree; omit pathspecs or use --mixed for specific paths." (exit 128) |
 | `--merge`/`--keep` with pathspecs (`fatal: Cannot do <merge\|keep> reset with paths.`) | `LBR-CLI-002` | "--merge/--keep operate on the whole tree; omit pathspecs or use --mixed for specific paths." (exit 128) |
 | Local changes would be overwritten by `--merge`/`--keep` | `LBR-CONFLICT-002` | "commit or stash the local changes, then retry the reset." |
-| Pathspec not matched (intentional divergence from Git exit 0, ADR-RS-12) | `LBR-CLI-003` | "check the path and try again." (exit 129) |
+| Pathspec not matched (matches Git; repealed `ADR-RS-12` in Wave AD `GAW-02`) | — | Exits `0` (no-op) |
 | `--pathspec-from-file` with `--patch` (`fatal: options '--pathspec-from-file' and '--patch' cannot be used together`) | `LBR-CLI-002` | -- (exit 128) |
 | `--pathspec-file-nul` without `--pathspec-from-file` (`fatal: the option '--pathspec-file-nul' requires '--pathspec-from-file'`) | `LBR-CLI-002` | -- (exit 128) |
 | `--pathspec-from-file` with command-line pathspecs (`fatal: '--pathspec-from-file' and pathspec arguments cannot be used together`) | `LBR-CLI-002` | "provide pathspecs either on the command line or via --pathspec-from-file, not both." (exit 128) |
@@ -347,4 +352,13 @@ remaining unsupported interactive options fail with `LBR-UNSUPPORTED-001`
 
 reset and restore accept the main branch.
 
-Operation snapshots treat tracked paths with a symlink leading component as absent instead of following the link; a final symlink is hashed from its target bytes.
+Operation snapshots treat tracked paths with a symlink leading component as absent instead of following the link; a final symlink is hashed from its target bytes. `reset --hard` over mutually-referential symlink loops handles leading symlinks without triggering `ELOOP`, and `reset --hard main` cleanly unwinds conflicting merge/rebase states (verified across `t6415#15` and `t7512`).
+## Wave AE Notes (`MP2-06`)
+
+- Aligns autostash preservation stderr output on reset/quit flows (`TC-1824`, `TC-1825`).
+
+## Wave AH Notes (`CSR2-01`, `CFP-17`, `CSN-04`, `GIC-14`, `GIC-17`)
+
+- **Sparse-checkout aware reset (`CSR2-01`, `CFP-17`)**: lifts the legacy CLI sparse guard so `reset` honors `.libra/info/sparse-checkout` and preserves `skip-worktree` on out-of-cone paths.
+- **Explicit `--work-tree` / `GIT_WORK_TREE` over `core.bare=true` & `--bare` (`GIC-14`, `GIC-17`)**: `GIT_WORK_TREE=<dir> GIT_DIR=<bare> libra reset --hard` populates `<dir>` per Git `setup.c` precedence (`TC-2569` / `t7103#7`), while `reset --soft` remains bare-capable and `--hard`/`--mixed`/`--merge`/`--keep` fail closed without a worktree.
+- **Commit encoding (`CSN-04` / `#762`)**: decodes `HEAD is now at ...` summaries via `i18n.logOutputEncoding`.

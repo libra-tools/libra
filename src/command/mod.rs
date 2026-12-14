@@ -27,11 +27,13 @@ pub mod check_attr;
 pub mod check_ignore;
 pub mod check_mailmap;
 pub mod checkout;
+pub mod checkout_index;
 pub mod cherry_pick;
 pub mod clean;
 pub mod clone;
 pub mod cloud;
 pub mod commit;
+pub mod commit_graph;
 pub mod commit_tree;
 pub mod completions;
 pub mod config;
@@ -41,6 +43,7 @@ pub mod credential;
 pub mod deps;
 pub mod describe;
 pub mod diff;
+pub mod diff_pairs;
 pub mod diff_plumbing;
 pub mod dirty;
 pub mod editor;
@@ -86,16 +89,22 @@ pub mod merge;
 pub mod merge_base;
 pub mod merge_file;
 pub(crate) mod merge_message;
+pub mod merge_tree;
 pub mod mergetool;
 pub mod metadata;
+pub mod mktag;
+pub mod mktree;
 pub mod multi_pack_index;
 pub mod mv;
+pub mod name_rev;
 pub mod notes;
 pub mod op;
 pub mod open;
 pub mod pack_objects;
+pub mod pack_refs;
 pub mod pull;
 pub mod push;
+pub mod range_diff;
 pub mod read_tree;
 pub mod rebase;
 pub mod rebase_todo;
@@ -124,12 +133,15 @@ pub mod sandbox;
 pub mod service;
 pub mod shortlog;
 pub mod show;
+pub mod show_branch;
 pub mod show_ref;
 mod show_ref_check;
 mod show_ref_deref;
 mod show_ref_exclude_existing;
 mod show_ref_render;
+pub mod sparse_checkout;
 pub mod sparse_view;
+pub mod submodule;
 pub mod symbolic_ref;
 pub mod tag;
 pub(crate) mod unmerged;
@@ -137,6 +149,7 @@ pub mod update_index;
 pub mod update_ref;
 pub mod upload_pack;
 pub mod var;
+pub mod verify_commit;
 pub mod verify_pack;
 mod verify_pack_decode;
 mod verify_pack_index;
@@ -258,15 +271,19 @@ struct RootLazyFetchPort;
 impl libra_core::internal::object_io::CoreLazyFetchPort for RootLazyFetchPort {
     fn lazy_fetch_missing_object(&self, hash: &ObjectHash) -> Option<Vec<u8>> {
         let hash = *hash;
+        let override_lease = crate::internal::config::capture_cli_config_override_lease();
         let fetched = std::thread::scope(|scope| {
             scope
-                .spawn(|| {
+                .spawn(move || {
                     let runtime = tokio::runtime::Builder::new_current_thread()
                         .enable_all()
                         .build()
                         .ok()?;
                     runtime
-                        .block_on(crate::command::fetch::lazy_fetch_object(&hash))
+                        .block_on(crate::internal::config::with_cli_config_override_lease(
+                            override_lease,
+                            crate::command::fetch::lazy_fetch_object(&hash),
+                        ))
                         .ok()
                 })
                 .join()
