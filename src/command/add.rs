@@ -1688,7 +1688,7 @@ fn read_worktree_entry_for_interactive(
     if !meta.is_file() {
         return Ok(None);
     }
-    let bytes = worktree_conversion::read_clean_blob_bytes(
+    let bytes = worktree_conversion::read_clean_blob_bytes_for_staging(
         abs,
         worktree_conversion::CleanMode::Normal,
         || crate::command::status_io_worker::index_has_text_crlf(index_hash),
@@ -4438,7 +4438,7 @@ async fn stage_files_batch(
                     let mut out = Vec::with_capacity(chunk.len());
                     for (idx, file, file_abs, pre_read) in chunk {
                         let res = (|| -> Result<IndexEntry, AddError> {
-                            let bytes = worktree_conversion::read_clean_blob_bytes(
+                            let bytes = worktree_conversion::read_clean_blob_bytes_for_staging(
                                 &file_abs,
                                 worktree_conversion::CleanMode::Normal,
                                 || Ok(false),
@@ -4898,7 +4898,7 @@ fn gen_blob_from_file(
     let path = path.as_ref();
     let relative = path.strip_prefix(workdir).unwrap_or(path);
     let oid = crate::command::status_io_worker::selected_index_oid(index, relative);
-    worktree_conversion::read_clean_blob_bytes(path, mode, || {
+    worktree_conversion::read_clean_blob_bytes_for_staging(path, mode, || {
         crate::command::status_io_worker::index_has_text_crlf(oid)
     })
     .map(Blob::from_content_bytes)
