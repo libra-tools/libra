@@ -1,11 +1,11 @@
 # Remaining Open Issues & CI Closeout Remediation Plan（2026-12-09）
 
-> **计划日期**：2026-12-09；**基线**：`main@f74c8c8f`（基于 `6887ad8` + competitor audit `f74c8c8f`，`v0.30.806`，承接 `plan-20261205-open-issues-closeout.md` **203/203** 全清后的最后 4 个留置 Open Issues 深度核验结果）。
-> **覆盖留置 Open Issues（4 个）**：`#550`、`#686`、`#1052`、`#983`（另含动态 CI 修复卡 `R261209-07`、`R261209-08`、`R261209-09`、`R261209-10`、`R261209-11`、`R261209-12`、`R261209-13`、`R261209-14`、`R261209-15`、`R261209-16`、`R261209-17` 与 `R261209-18`）。
+> **计划日期**：2026-12-09；**基线**：`main@f74c8c8f`（基于 `6887ad8` + competitor audit `f74c8c8f`，`v0.30.806`，后续不可变滚前至 `v0.30.807`，承接 `plan-20261205-open-issues-closeout.md` **203/203** 全清后的最后 4 个留置 Open Issues 深度核验结果）。
+> **覆盖留置 Open Issues（4 个）**：`#550`、`#686`、`#1052`、`#983`（另含动态 CI / 发布修复卡 `R261209-07`、`R261209-08`、`R261209-09`、`R261209-10`、`R261209-11`、`R261209-12`、`R261209-13`、`R261209-14`、`R261209-15`、`R261209-16`、`R261209-17`、`R261209-18`、`R261209-19` 与 `R261209-20`）。
 > **明确不支持政策（用户确认，2026-12-09）**：`fetch-pack` 与顶层 `prune` 保持“确定不支持”（维持 `docs/development/gap/grit-gap.md` 与 `issues/481.md` `DEFER-04` 决策，不纳入本计划实现范围）。
-> **执行与关单策略**：全部新任务卡持续在本地开发、双后端（SQLite + pure-Redb）验证、文档与网站同步、Codex `VERDICT: PASS` 审核；待全部任务卡完成（含远端 CI 暴露问题的本地修复）后执行最终提交推送，待 GitHub Actions（`Check, Build and Test` + `CodeQL Advanced` + `CodeQL - Code Quality`）100% 全绿并发布 Release（含 `PM-24` 全部 5 条字面声明）后，严格按“正文 + 全部评论均有已完成任务卡”标准调用 `gh issue close` 关闭已完结 Issue，未满足条件者保持开启。
+> **执行与关单策略**：全部新任务卡持续在本地开发、双后端（SQLite + pure-Redb）验证、文档与网站同步、Codex `VERDICT: PASS` 审核；待全部任务卡完成（含远端 CI 暴露问题的本地修复）后执行最终提交推送，待 GitHub Actions（`Check, Build and Test` + `CodeQL Advanced` + `CodeQL - Code Quality`）100% 全绿并发布 Release（含 `PM-24` 全部 5 条字面声明且 `Build and Release to R2` 全绿）后，严格按“正文 + 全部评论均有已完成任务卡”标准调用 `gh issue close` 关闭已完结 Issue，未满足条件者保持开启。
 
-## 任务卡总表（18 张）
+## 任务卡总表（20 张）
 
 | 卡片 | 关联 Issue | 优先级 | 类型 | 依赖 | 状态 | 标题 |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -27,6 +27,8 @@
 | `R261209-16` | CI (`d1b28c5a`) | `P0` | `ci_fix` | `R261209-15` | `done / locally-accepted` | 保留持久化修复标记后将 `flush_object_index_batch_replayed` 非忙碌写拒绝归入调用失败计数而非中止前台命令，并跨 `spawn_blocking` 透传活跃 `IndexWorkScope` 与 `RetryBudgetHandle` |
 | `R261209-17` | CI (`6159cc4b`) | `P0` | `ci_fix` | `R261209-16` | `done / locally-accepted` | 放宽饱和运行器下的 `init_conversion` / `lease_tests` / `ignore_tests` 测试看门狗与 `#[cfg(test)]` 子代理未指定截止时间、同步收敛测试 `busy_timeout` 至 60s/30s，并将 `SubagentCaptureDeadline` / `SubagentDiscoveryDeadline` / `TracesMarkerDeadlineExceeded` 纳入 `capture::drain::is_retryable` |
 | `R261209-18` | CI (`477ac29d`) | `P0` | `ci_fix` | `R261209-17` | `done / locally-accepted` | 隔离 `http_test` `413` 提前拒绝专用辅助 `send_raw_http_early_reject` 与全路径 HTTP 响应帧校验、放宽就绪/预检屏障等待至 `60s`，并将 `live_checkpoint::tests::deliver` 测试超时由 `5s` 调整至 `60s` |
+| `R261209-19` | CI (`12a19b74b`) | `P0` | `ci_fix` | `R261209-18` | `done / remote-ci-passed` | 预解析 `compute_move_tags_zebra_indent` 缩进分组与逆序索引、限定双引擎回放距离并固化工作量/墙钟门禁；推送 `4a81e54eed` 后 `Check, Build and Test` 15/15 与 CodeQL 全绿，`v0.30.806` Windows 构建失败转 `R261209-20` 滚前 |
+| `R261209-20` | Release (`49247218580`) | `P0` | `ci_fix` | `R261209-19` | `in-progress / local-precheck-passed` | 修复 `util.rs` Windows `windows_resolve_gitdir_pointer_beneath` `read_file_beneath_bounded` 编译阻断与测试覆盖、`config_store.rs` 非 Unix `role` 告警与既有 Redb Windows 测试编译错误，在 `.github/workflows/release.yml` 接入构建前真实 Windows 节点双后端 NTFS 单测门禁，并不可变滚前 `v0.30.807` 通过本地/工作流守卫全检（待 Codex R44 与远端发布关单） |
 
 ---
 
@@ -403,7 +405,7 @@
 
 ### [R261209-19] CI (`12a19b74b`): 预解析 `compute_move_tags_zebra_indent` 缩进分组与逆序索引、限定双引擎回放距离，并固化确定性工作量与 Debug 墙钟门禁
 
-- **Lifecycle**: `done` | **Acceptance**: `locally-accepted` | **Priority**: `P0` | **Kind**: `ci_fix` | **Depends on**: `R261209-18`
+- **Lifecycle**: `done` | **Acceptance**: `remote-ci-passed` | **Priority**: `P0` | **Kind**: `ci_fix` | **Depends on**: `R261209-18`
 - **触发问题（`49053862167` / Job `151190052927`，`/tmp/ci_49053862167_151190052927.log`，`3,542` 测运行 `3,541 passed / 1 failed`）**：
   - 在自托管笔记本运行器 8 并发未优化 Debug 构建（`CARGO_PROFILE_TEST_DEBUG: 0`、`NEXTEST_TEST_THREADS: 8`）下，`compat-redb-queue-4/6` 仅余 1 条单测 3 次重试均因墙钟阈值失败：
     - `libra command::diff::render::zebra_tests::compute_move_tags_zebra_handles_periodic_blocks_within_linear_bound`（`src/command/diff/render.rs:4317:9`）：3 次重试分别耗时 `995.98ms`、`996.56ms`、`977.86ms`（单测断言 `< 500ms`；本地桌面端为 `150–180ms`）。
@@ -421,7 +423,30 @@
     - 新增 `compute_move_tags_zebra_indent_preserves_empty_wildcard_and_incompatible_ws_semantics`、`compute_move_tags_zebra_indent_matches_compatible_run_beyond_scan_cap`（覆盖 A 重复不兼容、B 600 异构 `CurrentLonger`、C1/C2 逆向及同尾 `\t` `MatchLonger`、D1/D2 512/520/521 字节超深缩进双向对称）与 `compute_move_tags_zebra_bounds_low_alnum_rewind_replay_distance`。
 - **验收标准**：
   - [x] AC1: 本地通过 SQLite / Redb+queue `command::diff::render::` 单测（各 `14/14`）、`nextest` 隔离进程版 `diff_test`（`190/190`）与 `range_diff_test`（`5/5`）、`compat_matrix_alignment`（`32/32`）、`cargo +nightly fmt --all -- --check`、`cargo clippy --all-targets --all-features -- -D warnings`、`cargo doc --no-deps --all-features`、`cargo build --bin libra` 与 Codex R41 只读终审（`P0: 0 · P1: 0 · P2: 0 · P3: 0 · VERDICT: PASS`）。
-  - [ ] AC2: 提交推送 `main` 后，远端 `Check, Build and Test`（全部 15 个 Job）、`CodeQL Advanced` 与 `CodeQL - Code Quality` 100% 全绿，发布 GitHub Release `v0.30.806`（校验 `PM-24` 全部 5 条字面声明）且 `Build and Release to R2` 全绿，并严格关闭 414 个已完全解决 Issue（保持 `#983` OPEN）。
+  - [x] AC2: 提交推送 `main@4a81e54eed` 后，远端 `Check, Build and Test`（Run `49166609679` 全部 15/15 Job，于 `2026-12-14T08:38:23Z` 完成）、`CodeQL Advanced`（`49166609678`）与 `Code Quality: Push on main`（`49166609429`）已 100% 全绿，且已发布 GitHub Release `v0.30.806`（含 `PM-24` 全部 5 条字面声明）；其后 `Build and Release to R2`（Run `49247218580`）在 Windows Release 构建暴露的 `crates/libra-core/src/utils/util.rs:2837` 历史签名失配，依不可变发布规则滚前移交 `R261209-20`（`v0.30.807`）收口发布与 414 条 Issue 关单（保持 `#983` OPEN）。
 - **验证回执（`/tmp/r261209_19_precheck5.log`）**：
   - `cargo +nightly fmt --all -- --check` PASS、SQLite `command::diff::render::` `14/14`（`0.12s`）、Redb+queue `command::diff::render::` `14/14`（`0.11s`）、`cargo nextest run --no-default-features --features storage-sqlite --test command_test -E 'test(/diff_test::/) | test(/range_diff_test::/)'` `190/190`（`47.832s`）、`compat_matrix_alignment` `32/32`（`2.12s`）、`cargo clippy --all-targets --all-features -- -D warnings` PASS、`RUSTDOCFLAGS="-D rustdoc::broken_intra_doc_links" cargo doc --no-deps --all-features` PASS、`cargo build --bin libra` PASS；
-  - Codex 只读审计闭环：`codex_audit_r37.txt`（`P0:0 · P1:0 · P2:2`）-> `r38`（`P0:0 · P1:0 · P2:2`）-> `r39`（`P0:0 · P1:0 · P2:1`）-> `r40`（`P0:0 · P1:0 · P2:1`）-> `codex_audit_r41.txt`（`P0: 0 · P1: 0 · P2: 0 · P3: 0 · VERDICT: PASS`）。
+  - Codex 只读审计闭环：`codex_audit_r37.txt`（`P0:0 · P1:0 · P2:2`）-> `r38`（`P0:0 · P1:0 · P2:2`）-> `r39`（`P0:0 · P1:0 · P2:1`）-> `r40`（`P0:0 · P1:0 · P2:1`）-> `codex_audit_r41.txt`（`P0: 0 · P1: 0 · P2: 0 · P3: 0 · VERDICT: PASS`）；远端 `49166609679`（15/15）、`49166609678`、`49166609429` 全部 `completed/success`。
+
+---
+
+### [R261209-20] Release (`49247218580` / `v0.30.806`): 修复 Windows `windows_resolve_gitdir_pointer_beneath` 编译错误与 `config_store.rs` 告警并不可变滚前 `v0.30.807`
+
+- **Lifecycle**: `in-progress` | **Acceptance**: `local-precheck-passed` | **Priority**: `P0` | **Kind**: `ci_fix` | **Depends on**: `R261209-19`
+- **触发问题（`Build and Release to R2` Run `49247218580` / Job `151508031146`，`/tmp/ci_49247218580_151508031146.log`）**：
+  - `main@4a81e54eed` 于 `2026-12-14` 通过 `Check, Build and Test` 全部 15 个 Linux/macOS CI Job 并发布 GitHub Release `v0.30.806`；随后触发的 `Build and Release to R2` 在 `windows-latest`（`x86_64-pc-windows-msvc`，nightly）稳定版构建步骤失败（其余 3 个 Unix 矩阵分支因 `fail-fast: true` 取消，未上传任何 R2 制品）：
+    1. `crates/libra-core/src/utils/util.rs:2837:9`（`#[cfg(windows)] fn windows_resolve_gitdir_pointer_beneath`）：`error[E0308]` — 调用 `crate::utils::beneath::read_regular_file_beneath(dir_handle, Path::new(marker_name), 4096)` 参数类型不匹配（`beneath::read_regular_file_beneath` 签名为 `(worktree_root: &Path, dir_rel: &Path, name: &OsStr)` 且无上限参数，而此处传入已钉住目录句柄 `dir_handle: &fs::File` 与 4096 字节上限）。
+    2. `crates/libra-core/src/storage/config_store.rs:1326:5`（`open_or_create_lock_file`）：Windows 构建下 `role: DatabaseRole` 未在 `#[cfg(not(unix))]` 路径使用触发 `warning: unused variable: role`。
+    3. 后续补齐 `--tests` Windows 交叉编译门禁时发现 `crates/libra-core/src/storage/config_store.rs:5618,5667-5668,5714`（`#[cfg(all(test, windows, feature = "storage-redb"))]`）存在既有 `windows-sys` 编译错误（`Foundation::PSID` 与 `u32::from(control) & SE_DACL_PROTECTED`）。
+- **修复内容**：
+  - `crates/libra-core/src/utils/util.rs`：将 `windows_resolve_gitdir_pointer_beneath` 改用既有按目录句柄安全有界读取函数 `crate::utils::beneath::read_file_beneath_bounded(dir_handle, Path::new(marker_name), 4096)`，复用其防重解析点/逃逸与 4096 字节严格截断拒绝语义；并新增 `#[cfg(windows)]` 单测 `windows_pinned_workdir_nested_repo_pointer_respects_bounds_and_reparse_points`（覆盖有效相对 `../../external-git-dir` `.git` 指针、绝对 `libradir:` `.libra` 指针、`>4096` 字节超大标记 fail-closed、`.git` 与工作区逃逸 NTFS junction、可选文件 symlink 及 `list_workdir_files_for_ls_files_others` 边界遍历）。
+  - `crates/libra-core/src/storage/config_store.rs`：在 `open_or_create_lock_file` 入口添加 `#[cfg(not(unix))] let _ = role;` 消除非 Unix 未使用变量告警；修复既有 Windows Redb 测试块中 `Foundation::PSID`（改用 `std::ptr::null_mut()`）与 `u32::from(control) & SE_DACL_PROTECTED`（改为 `u16` 按位与 `control & SE_DACL_PROTECTED`）编译错误。
+  - `.github/workflows/release.yml`：在 `Build Dual-Channel Binaries (Windows)` 之前插入 `Run Windows pinned-workdir regression test` 门禁步骤（仅当 `matrix.target.os == 'windows'`），于真实 `windows-latest` NTFS 节点依次以 `storage-sqlite` 与 `storage-redb,storage-queue` 运行 `utils::util::test::windows_pinned_workdir_nested_repo_pointer_respects_bounds_and_reparse_points` 并强制断言 `test result: ok. 1 passed; 0 failed;`，未通过前拒绝构建及上传 Windows 制品。
+  - 不可变版本滚前（保留失败的 `v0.30.806` 标签不动，三处版本面同步推进至 `0.30.807`）：`Cargo.toml`、`install.sh`、`install.ps1` 与 `Cargo.lock`（仅 5 个工作区包从 `0.30.806` 更新至 `0.30.807`）。
+- **验收标准**：
+  - [x] AC1: 本地 13 项预检与工作流守卫全部通过（`cargo +nightly fmt --all -- --check`、`release.yml` `YAML` 与 `test-upgrade` 守卫、`compat_release_homebrew_verify` + `compat_release_rclone_env_guard` + `compat_agent_architecture_guard` + `compat_version_surface_sync` + `compat_matrix_alignment` 共 `105/105`、SQLite 与 Redb+queue `libra-core` 单测、stable & nightly `clippy --all-targets --all-features -- -D warnings`、`cargo doc --no-deps --all-features`、`RUSTUP_TOOLCHAIN=nightly cargo-zigbuild check --target x86_64-pc-windows-gnu` 双通道二进制与双后端 `libra-core --tests`，以及最终 `cargo build --bin libra`；本机为无 Windows/Wine 的 Linux 环境，故 Windows 运行时实测按架构拆入 AC2 远端门禁，第三方 `gpui-pre` 已核验 `crates/libra-gui` 无额外 Windows 条件编译且 Run `49247218580` Windows MSVC 已编过 `gpui-pre`）。
+  - [ ] AC2: Codex R44 只读终审 PASS、签名提交推送 `main` 后，远端 `Check, Build and Test`（15/15）、`CodeQL Advanced`、`Code Quality: Push on main` 100% 全绿，发布 GitHub Release `v0.30.807`（校验 `PM-24` 全部 5 条字面声明）且 `Build and Release to R2` 必须在真实 `windows-latest` NTFS 节点先行通过新增 `Run Windows pinned-workdir regression test`（SQLite 与 Redb+Queue 均 `1 passed; 0 failed`）后再完成全部平台构建/脚本/Tap/Manifest 100% 成功，并在 `#983` 评论 Milestone-1 进展（保持 OPEN）后严格关闭 414 条已解决基准 Issue（保持 `#983` 与基准后 `#1110`/`#1112`/`#1114`/`#1115` 开启）。
+- **验证回执（`/tmp/r261209_20_precheck3.log`、`/tmp/r261209_20_workflow_checks.log`）**：
+  - 本地 13 项预检（`/tmp/r261209_20_precheck3.log`）：`cargo +nightly fmt --all -- --check` PASS、`compat_version_surface_sync` `2/2`（`0.004s`）、`compat_matrix_alignment` `32/32`（`2.366s`）、`libra-core` SQLite `96/96`（`0.174s`, `1548 skipped`）、`libra-core` Redb+Queue `99/99`（`0.347s`, `1629 skipped`）、stable `clippy -D warnings` PASS（`45.55s`）、nightly `clippy -D warnings` PASS（`39.17s`）、`cargo doc --no-deps --all-features` PASS（`37.29s`）、`win zigbuild stable bin` PASS（`15.15s`）、`win zigbuild beta bin` PASS（`16.78s`）、`win zigbuild libra-core tests (sqlite)` PASS（`4.60s`）、`win zigbuild libra-core tests (redb+queue)` PASS（`25.66s`，且 `util.rs` 与 `config_store.rs` 均 0 warning）、`cargo build --bin libra` PASS（`33.48s`）。
+  - 工作流守卫复检（`/tmp/r261209_20_workflow_checks.log`）：`TEST_UPGRADE_GUARD_OK`、`YAML_OK`、`cargo +nightly fmt --all -- --check` PASS、`compat_release_homebrew_verify` + `compat_release_rclone_env_guard` + `compat_agent_architecture_guard` + `compat_version_surface_sync` + `compat_matrix_alignment` 合计 `105/105` PASS（`8.587s`）。
+  - 审计进展：Codex R42（`/tmp/codex_audit_r42.txt`，`P0:0 · P1:1 · P2:1 · P3:0`）的两项问题均已关闭；Codex R43（`/tmp/codex_audit_r43.txt`，`P0:0 · P1:1 · P2:0 · P3:0`，P2 已归零）指出新增 Windows 回归单测在 Linux 宿主机仅交叉编译而未运行时执行——现已通过在 `.github/workflows/release.yml` 中接入 fail-closed 构建前真实 `windows-latest` 双后端单测门禁将该运行验证纳入 `v0.30.807` AC2 必过门；待执行 Codex R44 只读终审。
