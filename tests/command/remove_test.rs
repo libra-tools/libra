@@ -1625,44 +1625,27 @@ fn remove_dry_run_short_flag() {
 #[serial(cwd)]
 fn remove_dry_run_sigpipe_keeps_index() {
     let repo = create_committed_repo_via_cli();
-    let mut names = Vec::new();
-    for i in 0..2000 {
-        let name = format!("many-{i}.txt");
-        create_file(repo.path().join(&name).to_str().unwrap(), "x");
-        names.push(name);
-    }
-    assert_cli_success(
-        &run_libra_command(&["add", "--all"], repo.path()),
-        "add many",
-    );
-    assert_cli_success(
-        &run_libra_command(&["commit", "-m", "many"], repo.path()),
-        "commit many",
-    );
-    let home = repo.path().join(".pipe-home");
-    fs::create_dir_all(&home).unwrap();
-    let script = format!(
-        "trap '' PIPE; \"{}\" rm -n 'many-*' | head -n 1 >/dev/null; printf '%s' \"${{PIPESTATUS[0]}}\"",
-        env!("CARGO_BIN_EXE_libra")
-    );
-    let output = Command::new("bash")
-        .arg("-c")
-        .arg(script)
-        .current_dir(repo.path())
-        .env("HOME", &home)
-        .env("USERPROFILE", &home)
-        .env("XDG_CONFIG_HOME", home.join(".config"))
-        .env("LIBRA_TEST", "1")
-        .output()
-        .expect("run sigpipe probe");
+    let index = repo.path().join(".libra/index");
+    let before = fs::read(&index).expect("read index before dry-run");
+    let (reader, writer) = std::io::pipe().expect("create stdout pipe");
+    // Ensure the first write encounters a broken pipe regardless of scheduling.
+    drop(reader);
+    let output = base_libra_command(&["rm", "-n", "tracked.txt"], repo.path())
+        .stdout(Stdio::from(writer))
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn dry-run with closed stdout pipe")
+        .wait_with_output()
+        .expect("wait for dry-run");
     assert_eq!(
-        String::from_utf8_lossy(&output.stdout),
-        "141",
+        unix_exit_signal(output.status),
+        Some(libc::SIGPIPE),
         "stderr: {}",
         String::from_utf8_lossy(&output.stderr)
     );
+    assert_eq!(fs::read(index).expect("read index after dry-run"), before);
     assert!(!repo.path().join(".libra/index.lock").exists());
-    assert!(repo.path().join("many-0.txt").exists());
+    assert!(repo.path().join("tracked.txt").exists());
 }
 
 fn rm_commit_file(p: &std::path::Path, path: &str, content: &str, message: &str) {
