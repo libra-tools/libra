@@ -18,10 +18,14 @@ use std::{
 };
 
 use flate2::{Compression, read::ZlibDecoder, write::ZlibEncoder};
+use git_internal::{
+    hash::{HashKind, ObjectHash},
+    internal::object::types::ObjectType,
+};
 
 use super::{
-    assert_cli_success, loose_object_path, parse_cli_error_stderr, parse_json_stdout,
-    run_libra_command, run_libra_command_with_stdin_and_env,
+    assert_cli_success, fixture_cache, loose_object_path, parse_cli_error_stderr,
+    parse_json_stdout, run_libra_command, run_libra_command_with_stdin_and_env,
 };
 
 /// Spawn `libra init --vault false` in a tempdir and return the `TempDir` (kept
@@ -1813,9 +1817,40 @@ struct CfF1Repo {
 }
 
 fn cf_f1_repo() -> CfF1Repo {
+    let dir = fixture_cache::standard_fixture(
+        "cat-file-f1",
+        include_bytes!("cat_file_test.rs"),
+        build_cf_f1_repo,
+    );
+    let path = dir.path().to_path_buf();
+    let tag_blob = ObjectHash::from_type_and_data_for_kind(
+        HashKind::Sha1,
+        ObjectType::Tag,
+        cf_f1_tag_payload().as_bytes(),
+    )
+    .expect("hash F1 blob tag")
+    .to_string();
+    CfF1Repo {
+        _dir: dir,
+        path,
+        tag_blob,
+    }
+}
+
+fn cf_f1_tag_payload() -> String {
+    let hello_oid =
+        ObjectHash::from_type_and_data_for_kind(HashKind::Sha1, ObjectType::Blob, b"Hello World")
+            .expect("hash F1 hello blob");
+    format!("object {hello_oid}\ntype blob\ntag bt\ntagger T <t@e> 1700000000 +0000\n\nblob tag\n")
+}
+
+fn build_cf_f1_repo() -> tempfile::TempDir {
     let dir = tempfile::tempdir().expect("create F1 tempdir");
     let path = dir.path().to_path_buf();
-    assert_cli_success(&run_libra_command(&["init"], &path), "F1 init");
+    assert_cli_success(
+        &run_libra_command(&["init", "--object-format=sha1"], &path),
+        "F1 init",
+    );
     assert_cli_success(
         &run_libra_command(&["config", "user.name", "T"], &path),
         "F1 user.name",
@@ -1863,25 +1898,14 @@ fn cf_f1_repo() -> CfF1Repo {
         &run_libra_command(&["commit", "-m", "second"], &path),
         "F1 commit second",
     );
-    let hello_oid =
-        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD:hello"], &path).stdout)
-            .trim()
-            .to_string();
-    let tag_payload = format!(
-        "object {hello_oid}\ntype blob\ntag bt\ntagger T <t@e> 1700000000 +0000\n\nblob tag\n"
-    );
+    let tag_payload = cf_f1_tag_payload();
     let tag_out = run_libra_with_stdin_bytes(
         &path,
         &["hash-object", "-t", "tag", "-w", "--stdin"],
         tag_payload.as_bytes(),
     );
     assert_cli_success(&tag_out, "F1 hash-object TAGBLOB");
-    let tag_blob = String::from_utf8_lossy(&tag_out.stdout).trim().to_string();
-    CfF1Repo {
-        _dir: dir,
-        path,
-        tag_blob,
-    }
+    dir
 }
 
 fn cf_run_with_open_stdin(argv: &[String], cwd: &std::path::Path) -> std::process::ExitStatus {

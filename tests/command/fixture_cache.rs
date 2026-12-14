@@ -39,6 +39,32 @@ static CACHE: LazyLock<io::Result<(Cache, Hash)>> = LazyLock::new(|| {
     Ok((cache, binary))
 });
 
+#[derive(Clone, Copy)]
+pub(super) struct FixtureStorage {
+    pub(super) backend: StorageBackendKind,
+    pub(super) repo: &'static str,
+    pub(super) home: &'static str,
+}
+
+impl From<StorageBackendKind> for FixtureStorage {
+    fn from(backend: StorageBackendKind) -> Self {
+        Self {
+            backend,
+            repo: "",
+            home: ".libra-test-home",
+        }
+    }
+}
+
+pub(super) fn standard_fixture(name: &str, source: &[u8], build: impl Fn() -> TempDir) -> TempDir {
+    fixture(
+        name,
+        &[source],
+        StorageBackendKind::compiled_default(),
+        build,
+    )
+}
+
 fn is_true(value: Option<&OsStr>) -> bool {
     value.and_then(OsStr::to_str).is_some_and(|value| {
         ["1", "true", "yes", "on"]
@@ -62,7 +88,7 @@ fn trace(event: &str, fixture: &str, error: Option<&io::Error>) {
 pub(super) fn fixture(
     name: &str,
     sources: &[&[u8]],
-    backend: StorageBackendKind,
+    storage: impl Into<FixtureStorage>,
     build: impl Fn() -> TempDir,
 ) -> TempDir {
     if is_true(env::var_os("LIBRA_TEST_DISABLE_FIXTURE_CACHE").as_deref()) {
@@ -70,8 +96,9 @@ pub(super) fn fixture(
     }
     let result = match &*CACHE {
         Ok((cache, binary)) => {
-            let key = fixture_key(name, sources, backend, *binary);
-            cache.materialize(name, &key, backend, &build)
+            let storage = storage.into();
+            let key = fixture_key(name, sources, storage, *binary);
+            cache.materialize(name, &key, storage, &build)
         }
         Err(error) => {
             trace("fallback", name, Some(error));
@@ -89,12 +116,20 @@ fn frame(hash: &mut Hasher, data: &[u8]) {
     hash.update(data);
 }
 
-fn fixture_key(name: &str, sources: &[&[u8]], backend: StorageBackendKind, binary: Hash) -> Hash {
+fn fixture_key(
+    name: &str,
+    sources: &[&[u8]],
+    storage: impl Into<FixtureStorage>,
+    binary: Hash,
+) -> Hash {
+    let storage = storage.into();
     let mut hash = Hasher::new();
     for part in [
         FORMAT,
         name.as_bytes(),
-        backend.as_str().as_bytes(),
+        storage.backend.as_str().as_bytes(),
+        storage.repo.as_bytes(),
+        storage.home.as_bytes(),
         binary.as_bytes(),
         &[
             u8::from(cfg!(feature = "storage-sqlite")),
@@ -253,15 +288,16 @@ impl Cache {
         &self,
         name: &str,
         key: &Hash,
-        backend: StorageBackendKind,
+        storage: impl Into<FixtureStorage>,
         build: impl FnOnce() -> TempDir,
     ) -> io::Result<TempDir> {
+        let storage = storage.into();
         let key = key.to_hex();
         let entry = self.root.join(key.as_str());
         if fs::symlink_metadata(&entry).is_ok() {
             let lock = self.entry_lock(&key)?;
             acquire(&lock, true)?;
-            if let Ok(repo) = clone_entry(&entry, &key, backend) {
+            if let Ok(repo) = clone_entry(&entry, &key, storage) {
                 trace("hit", name, None);
                 return Ok(repo);
             }
@@ -269,7 +305,7 @@ impl Cache {
 
         let lock = self.entry_lock(&key)?;
         acquire(&lock, false)?;
-        match clone_entry(&entry, &key, backend) {
+        match clone_entry(&entry, &key, storage) {
             Ok(repo) => {
                 trace("hit", name, None);
                 return Ok(repo);
@@ -303,7 +339,7 @@ impl Cache {
             }
         }
         let repo = build();
-        match self.publish(&entry, &key, &stage_prefix, backend, repo.path()) {
+        match self.publish(&entry, &key, &stage_prefix, storage, repo.path()) {
             Ok(()) => trace("built", name, None),
             Err(error) => trace("unpublished", name, Some(&error)),
         }
@@ -315,14 +351,14 @@ impl Cache {
         entry: &Path,
         key: &str,
         stage_prefix: &str,
-        backend: StorageBackendKind,
+        storage: FixtureStorage,
         repo: &Path,
     ) -> io::Result<()> {
         let stage = Builder::new().prefix(stage_prefix).tempdir_in(&self.root)?;
         let tree = stage.path().join("repo");
         fs::create_dir(&tree)?;
         let digest = copy_tree(repo, &tree, true)?;
-        validate_layout(&tree, backend)?;
+        validate_layout(&tree, storage)?;
         let ready = Manifest {
             key: key.to_owned(),
             tree: digest.to_hex().to_string(),
@@ -466,7 +502,7 @@ fn private_tempdir() -> io::Result<TempDir> {
     tempfile::tempdir()
 }
 
-fn clone_entry(entry: &Path, key: &str, backend: StorageBackendKind) -> io::Result<TempDir> {
+fn clone_entry(entry: &Path, key: &str, storage: FixtureStorage) -> io::Result<TempDir> {
     check_directory(&fs::symlink_metadata(entry)?)?;
     let manifest: Manifest = serde_json::from_slice(&read_small(&entry.join(READY))?)?;
     if manifest.key != key {
@@ -477,7 +513,7 @@ fn clone_entry(entry: &Path, key: &str, backend: StorageBackendKind) -> io::Resu
     if tree.to_hex().as_str() != manifest.tree {
         return Err(invalid("fixture cache contents do not match manifest"));
     }
-    validate_layout(copy.path(), backend)?;
+    validate_layout(copy.path(), storage)?;
     Ok(copy)
 }
 
@@ -630,12 +666,23 @@ fn sync_directory(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn validate_layout(repo: &Path, backend: StorageBackendKind) -> io::Result<()> {
+fn validate_layout(root: &Path, storage: impl Into<FixtureStorage>) -> io::Result<()> {
     use libra::storage::runtime;
 
-    let storage = repo.join(".libra");
+    let layout = storage.into();
+    if [layout.repo, layout.home].iter().any(|path| {
+        Path::new(path)
+            .components()
+            .any(|part| !matches!(part, std::path::Component::Normal(_)))
+    }) {
+        return Err(invalid(
+            "fixture storage paths must be relative to the copied tree",
+        ));
+    }
+    let backend = layout.backend;
+    let storage = root.join(layout.repo).join(".libra");
     check_file(&fs::symlink_metadata(storage.join("vault.db"))?)?;
-    let keys = repo.join(".libra-test-home/.libra/vault-keys");
+    let keys = root.join(layout.home).join(".libra/vault-keys");
     check_directory(&fs::symlink_metadata(&keys)?)?;
     let mut keys = fs::read_dir(keys)?;
     check_file(

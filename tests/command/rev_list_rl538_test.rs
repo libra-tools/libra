@@ -7,7 +7,10 @@ use std::{fs, path::PathBuf, process::Output};
 
 use tempfile::TempDir;
 
-use super::{assert_cli_success, run_libra_command_with_env, run_libra_command_with_stdin_and_env};
+use super::{
+    assert_cli_success, fixture_cache, run_libra_command_with_env,
+    run_libra_command_with_stdin_and_env,
+};
 
 struct RlFixture {
     _root: TempDir,
@@ -19,6 +22,17 @@ struct RlFixture {
 }
 
 impl RlFixture {
+    fn from_root(root: TempDir) -> Self {
+        Self {
+            repo_dir: root.path().join("repo"),
+            home_dir: root.path().join("home"),
+            xdg_dir: root.path().join("xdg"),
+            global_db: root.path().join("global.db"),
+            system_db: root.path().join("system.db"),
+            _root: root,
+        }
+    }
+
     fn run(&self, args: &[&str]) -> Output {
         let home = self.home_dir.to_string_lossy().to_string();
         let xdg = self.xdg_dir.to_string_lossy().to_string();
@@ -117,27 +131,36 @@ impl RlFixture {
     }
 }
 
+fn cached_rl_fixture(name: &str, build: impl Fn() -> TempDir) -> RlFixture {
+    let layout = fixture_cache::FixtureStorage {
+        backend: libra::storage::backend::StorageBackendKind::compiled_default(),
+        repo: "repo",
+        home: "home",
+    };
+    RlFixture::from_root(fixture_cache::fixture(
+        name,
+        &[include_bytes!("rev_list_rl538_test.rs")],
+        layout,
+        build,
+    ))
+}
+
+fn new_linear_fixture() -> RlFixture {
+    let fixture = RlFixture::from_root(tempfile::tempdir().expect("create linear fixture tempdir"));
+    fs::create_dir(&fixture.repo_dir).expect("create repo_dir");
+    fs::create_dir(&fixture.home_dir).expect("create home_dir");
+    fs::create_dir(&fixture.xdg_dir).expect("create xdg_dir");
+    fixture
+}
+
 /// GC-RL-04 fixture `rl_f1()`: 5 linear commits on `main`, file `a` set to
 /// `"1"`..`"5"` with strictly increasing timestamps.
 fn rl_f1() -> RlFixture {
-    let root = tempfile::tempdir().expect("create rl_f1 tempdir");
-    let repo_dir = root.path().join("repo");
-    let home_dir = root.path().join("home");
-    let xdg_dir = root.path().join("xdg");
-    let global_db = root.path().join("global.db");
-    let system_db = root.path().join("system.db");
-    fs::create_dir_all(&repo_dir).expect("create repo_dir");
-    fs::create_dir_all(&home_dir).expect("create home_dir");
-    fs::create_dir_all(&xdg_dir).expect("create xdg_dir");
+    cached_rl_fixture("rev-list-rl-f1", build_rl_f1)
+}
 
-    let fixture = RlFixture {
-        _root: root,
-        repo_dir,
-        home_dir,
-        xdg_dir,
-        global_db,
-        system_db,
-    };
+fn build_rl_f1() -> TempDir {
+    let fixture = new_linear_fixture();
 
     assert_cli_success(
         &fixture.run(&["init", "--initial-branch=main"]),
@@ -165,7 +188,7 @@ fn rl_f1() -> RlFixture {
         );
     }
 
-    fixture
+    fixture._root
 }
 
 fn expected_u_json(msg: &str) -> serde_json::Value {
@@ -1241,24 +1264,11 @@ fn rl19_raw_kept() {
 /// - commit `two`: adds empty `foo/file` (ts=1700000100)
 /// - annotated tag `v1.0` pointing to `two`
 fn rl_f2() -> RlFixture {
-    let root = tempfile::tempdir().expect("create rl_f2 tempdir");
-    let repo_dir = root.path().join("repo");
-    let home_dir = root.path().join("home");
-    let xdg_dir = root.path().join("xdg");
-    let global_db = root.path().join("global.db");
-    let system_db = root.path().join("system.db");
-    fs::create_dir_all(&repo_dir).expect("create repo_dir");
-    fs::create_dir_all(&home_dir).expect("create home_dir");
-    fs::create_dir_all(&xdg_dir).expect("create xdg_dir");
+    cached_rl_fixture("rev-list-rl-f2", build_rl_f2)
+}
 
-    let fixture = RlFixture {
-        _root: root,
-        repo_dir,
-        home_dir,
-        xdg_dir,
-        global_db,
-        system_db,
-    };
+fn build_rl_f2() -> TempDir {
+    let fixture = new_linear_fixture();
 
     assert_cli_success(
         &fixture.run(&["init", "--initial-branch=main"]),
@@ -1296,7 +1306,7 @@ fn rl_f2() -> RlFixture {
         "tag v1.0",
     );
 
-    fixture
+    fixture._root
 }
 
 fn rl02_expected_no_names(fx: &RlFixture) -> String {
