@@ -253,7 +253,7 @@ async fn run_lfs(cmd: LfsCmds) -> CliResult<LfsOutput> {
                     ))
                     .with_stable_code(StableErrorCode::CliInvalidTarget));
                 }
-                if !status::is_clean().await {
+                if !status::is_clean_from_status_scan().await {
                     return Err(CliError::conflict("working tree not clean")
                         .with_stable_code(StableErrorCode::ConflictOperationBlocked));
                 }
