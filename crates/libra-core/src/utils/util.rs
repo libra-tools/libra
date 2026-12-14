@@ -2833,11 +2833,9 @@ fn windows_resolve_gitdir_pointer_beneath(
     display_path: &Path,
     marker_name: &str,
 ) -> Option<PathBuf> {
-    let bytes = crate::utils::beneath::read_regular_file_in_dir(
-        dir_handle,
-        std::ffi::OsStr::new(marker_name),
-    )
-    .ok()?;
+    let bytes =
+        crate::utils::beneath::read_file_beneath_bounded(dir_handle, Path::new(marker_name), 4096)
+            .ok()?;
     let text = std::str::from_utf8(&bytes).ok()?;
     let first_line = text.lines().next()?;
     let raw_target = first_line
@@ -9678,6 +9676,206 @@ mod test {
             is_nofollow_symlink_errno(&err) || err.raw_os_error() == Some(libc::ENOTDIR),
             "expected ELOOP or ENOTDIR on symlinked dir, got: {err}"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_pinned_workdir_nested_repo_pointer_respects_bounds_and_reparse_points() {
+        let temp = tempdir().expect("tempdir");
+        let outside = temp.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("secret.txt"), b"outside").unwrap();
+
+        let external_git = temp.path().join("external-git-dir");
+        fs::create_dir_all(external_git.join("objects")).unwrap();
+        fs::create_dir_all(external_git.join("refs")).unwrap();
+        fs::write(external_git.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+
+        let external_libra = temp.path().join("external-libra-dir");
+        fs::create_dir_all(&external_libra).unwrap();
+        fs::write(external_libra.join("libra.db"), b"sqlite-placeholder").unwrap();
+
+        let outside_pointer = temp.path().join("outside-pointer.txt");
+        fs::write(
+            &outside_pointer,
+            format!("gitdir: {}\n", external_git.display()),
+        )
+        .unwrap();
+
+        let worktree = temp.path().join("worktree");
+        let valid_rel = worktree.join("valid-rel");
+        let valid_abs = worktree.join("valid-abs");
+        let oversized = worktree.join("oversized-marker");
+        let junction_marker = worktree.join("junction-marker");
+        let symlink_marker = worktree.join("symlink-file-marker");
+        for dir in [
+            &valid_rel,
+            &valid_abs,
+            &oversized,
+            &junction_marker,
+            &symlink_marker,
+        ] {
+            fs::create_dir_all(dir).unwrap();
+        }
+
+        // 1. Valid relative `gitdir:` pointer in a regular `.git` file.
+        fs::write(valid_rel.join(GIT_DIR), b"gitdir: ../../external-git-dir\n").unwrap();
+        fs::write(valid_rel.join("inner.txt"), b"nested").unwrap();
+
+        // 2. Valid absolute `libradir:` pointer in a regular `.libra` file.
+        fs::write(
+            valid_abs.join(ROOT_DIR),
+            format!("libradir: {}\n", external_libra.display()),
+        )
+        .unwrap();
+        fs::write(valid_abs.join("inner.txt"), b"nested").unwrap();
+
+        // 3. Oversized (4097 bytes > 4096 cap) `.git` pointer file must fail closed.
+        let mut big = format!("gitdir: {}\n", external_git.display()).into_bytes();
+        big.resize(4097, b'#');
+        fs::write(oversized.join(GIT_DIR), big).unwrap();
+        fs::write(oversized.join("probe.txt"), b"probe").unwrap();
+
+        // 4. NTFS directory junction masquerading as `.git` and as a top-level worktree dir.
+        let junction_dot_git = junction_marker.join(GIT_DIR);
+        let mk_dot_git = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junction_dot_git)
+            .arg(&external_git)
+            .status()
+            .expect("invoke cmd mklink /J for .git");
+        assert!(
+            mk_dot_git.success(),
+            "mklink /J for .git junction must succeed"
+        );
+        fs::write(junction_marker.join("probe.txt"), b"probe").unwrap();
+
+        let escape_junction = worktree.join("escape-junction");
+        let mk_escape = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&escape_junction)
+            .arg(&outside)
+            .status()
+            .expect("invoke cmd mklink /J for escape");
+        assert!(
+            mk_escape.success(),
+            "mklink /J for escape junction must succeed"
+        );
+
+        // 5. Optional file symlink `.git` marker when symlink creation is permitted.
+        let created_file_symlink =
+            std::os::windows::fs::symlink_file(&outside_pointer, symlink_marker.join(GIT_DIR))
+                .is_ok();
+        fs::write(symlink_marker.join("probe.txt"), b"probe").unwrap();
+
+        {
+            let wt = PinnedWorkdir::open_root(&worktree).expect("open pinned worktree");
+            let entries = wt.entries().expect("list pinned entries");
+
+            let escape_entry = entries
+                .iter()
+                .find(|entry| entry.name == OsStr::new("escape-junction"))
+                .expect("escape-junction entry");
+            assert_eq!(escape_entry.kind, PinnedEntryKind::Symlink);
+            assert!(
+                wt.open_child_dir(escape_entry)
+                    .expect("open_child_dir on junction")
+                    .is_none(),
+                "PinnedWorkdir must refuse traversing a directory junction"
+            );
+
+            let open_child = |name: &str| {
+                let entry = entries
+                    .iter()
+                    .find(|entry| entry.name == OsStr::new(name))
+                    .unwrap_or_else(|| panic!("missing entry {name}"));
+                wt.open_child_dir(entry)
+                    .unwrap_or_else(|err| panic!("open {name}: {err}"))
+                    .unwrap_or_else(|| panic!("expected directory {name}"))
+            };
+
+            let rel_child = open_child("valid-rel");
+            assert_eq!(
+                windows_resolve_gitdir_pointer_beneath(&rel_child.dir, &valid_rel, GIT_DIR),
+                Some(valid_rel.join("../../external-git-dir"))
+            );
+            assert!(
+                rel_child.is_nested_repository(&valid_rel),
+                "valid relative gitdir pointer must mark nested repository"
+            );
+
+            let abs_child = open_child("valid-abs");
+            assert_eq!(
+                windows_resolve_gitdir_pointer_beneath(&abs_child.dir, &valid_abs, ROOT_DIR),
+                Some(external_libra.clone())
+            );
+            assert!(
+                abs_child.is_nested_repository(&valid_abs),
+                "valid absolute libradir pointer must mark nested repository"
+            );
+
+            let big_child = open_child("oversized-marker");
+            assert_eq!(
+                windows_resolve_gitdir_pointer_beneath(&big_child.dir, &oversized, GIT_DIR),
+                None,
+                "pointer marker > 4096 bytes must fail closed"
+            );
+            assert!(
+                !big_child.is_nested_repository(&oversized),
+                "oversized pointer marker must not be accepted as a nested repository"
+            );
+
+            let junc_child = open_child("junction-marker");
+            assert_eq!(
+                windows_resolve_gitdir_pointer_beneath(&junc_child.dir, &junction_marker, GIT_DIR),
+                None,
+                "directory junction .git must not be read as a pointer file"
+            );
+            assert!(
+                !junc_child.is_nested_repository(&junction_marker),
+                "directory junction .git must not be treated as a valid nested repository"
+            );
+
+            if created_file_symlink {
+                let sym_child = open_child("symlink-file-marker");
+                assert_eq!(
+                    windows_resolve_gitdir_pointer_beneath(
+                        &sym_child.dir,
+                        &symlink_marker,
+                        GIT_DIR
+                    ),
+                    None,
+                    "file symlink .git marker must fail closed"
+                );
+                assert!(
+                    !sym_child.is_nested_repository(&symlink_marker),
+                    "file symlink .git marker must not be followed"
+                );
+            }
+        }
+
+        let mut listed: Vec<String> = list_workdir_files_for_ls_files_others(&worktree, false)
+            .expect("walk pinned worktree on Windows")
+            .into_iter()
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .collect();
+        listed.sort();
+        assert_eq!(
+            listed,
+            vec![
+                "escape-junction",
+                "junction-marker/probe.txt",
+                "oversized-marker/probe.txt",
+                "symlink-file-marker/probe.txt",
+                "valid-abs/",
+                "valid-rel/",
+            ],
+            "Windows pinned walker must bound valid pointer repos and reject oversized/reparse markers"
+        );
+
+        crate::utils::beneath::clear_cached_root();
+        let _ = fs::remove_dir(&junction_dot_git);
+        let _ = fs::remove_dir(&escape_junction);
     }
 
     #[test]

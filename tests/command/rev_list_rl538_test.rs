@@ -2776,6 +2776,7 @@ fn assert_glob_extra_namespaces(backend: &str) {
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[test]
 fn rl07_glob_extra_namespaces_sqlite() {
     assert_glob_extra_namespaces("sqlite");
@@ -3076,6 +3077,7 @@ fn assert_remotes_include_unconfigured_and_loose(backend: &str) {
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[test]
 fn rl07_remotes_include_unconfigured_and_loose_sqlite() {
     assert_remotes_include_unconfigured_and_loose("sqlite");
@@ -3208,6 +3210,7 @@ fn assert_branch_named_refs_prefix(backend: &str) {
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[test]
 fn rl07_branch_named_refs_prefix_sqlite() {
     assert_branch_named_refs_prefix("sqlite");

@@ -106,10 +106,10 @@ jobs:
           fi
 
   test-p1:
-    name: compat-offline-core-1/3
+    name: compat-offline-core-1/6
     # Wait for the fast static checks so heavy clippy builds do not contend
     # with the offline suite on co-located self-hosted runners. Partitioning
-    # count:1/3..3/3 serialized via `needs:` runs 100% of tests losslessly
+    # count:1/6..6/6 serialized via `needs:` runs 100% of tests losslessly
     # (0 skipped) while keeping every job well below GitHub's 360-min ceiling.
     needs: [format, clippy, redundancy]
 
@@ -198,7 +198,7 @@ jobs:
           fi
           cargo nextest --version
 
-      - name: Run tests (L1 + L2 + L3, partition 1/3)
+      - name: Run tests (L1 + L2 + L3, partition 1/6)
         env:
           HOME: ${{ runner.temp }}/libra-ci-home
           USERPROFILE: ${{ runner.temp }}/libra-ci-home
@@ -216,7 +216,7 @@ jobs:
           set -euo pipefail
           umask 0022
           cargo nextest run --no-tests=fail --lib -E 'test(/^storage::backend::tests::/)'
-          cargo nextest run --no-default-features --features storage-sqlite --all --partition count:1/3 --no-fail-fast --retries 2
+          cargo nextest run --no-default-features --features storage-sqlite --all --partition count:1/6 --no-fail-fast --retries 2
 
       - name: Clean up CI scratch
         if: always()
@@ -227,7 +227,7 @@ jobs:
           fi
 
   test-p2:
-    name: compat-offline-core-2/3
+    name: compat-offline-core-2/6
     needs: [test-p1]
 
     runs-on: [self-hosted]
@@ -294,7 +294,7 @@ jobs:
           fi
           cargo nextest --version
 
-      - name: Run tests (L1 + L2 + L3, partition 2/3)
+      - name: Run tests (L1 + L2 + L3, partition 2/6)
         env:
           HOME: ${{ runner.temp }}/libra-ci-home
           USERPROFILE: ${{ runner.temp }}/libra-ci-home
@@ -311,7 +311,292 @@ jobs:
         run: |
           set -euo pipefail
           umask 0022
-          cargo nextest run --no-default-features --features storage-sqlite --all --partition count:2/3 --no-fail-fast --retries 2
+          cargo nextest run --no-default-features --features storage-sqlite --all --partition count:2/6 --no-fail-fast --retries 2
+
+      - name: Clean up CI scratch
+        if: always()
+        shell: bash
+        run: |
+          if [ -n "${LIBRA_TEST_SCRATCH_DIR:-}" ]; then
+            rm -rf "$LIBRA_TEST_SCRATCH_DIR"
+          fi
+
+  test-p3:
+    name: compat-offline-core-3/6
+    needs: [test-p2]
+
+    runs-on: [self-hosted]
+    timeout-minutes: 360
+
+    env:
+      CARGO_TERM_COLOR: always
+      RUSTUP_TOOLCHAIN: stable
+      CARGO_HTTP_MULTIPLEXING: "false"
+      CARGO_NET_RETRY: "10"
+      CARGO_HTTP_TIMEOUT: "120"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_BUILD_JOBS: ${{ vars.LIBRA_CARGO_BUILD_JOBS || '8' }}
+      NEXTEST_TEST_THREADS: ${{ vars.LIBRA_TEST_THREADS || '8' }}
+      TOKIO_WORKER_THREADS: "4"
+      RAYON_NUM_THREADS: "4"
+      RUST_MIN_STACK: "16777216"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+        with:
+          submodules: recursive
+
+      - name: Ensure GPUI native libraries
+        shell: bash
+        run: bash .github/scripts/ensure-gpui-build-deps.sh
+
+      - name: Ensure ripgrep is available
+        shell: bash
+        run: |
+          if command -v rg >/dev/null 2>&1; then
+            rg --version
+            exit 0
+          fi
+          if [ "$(id -u)" -eq 0 ]; then SUDO=""; elif command -v sudo >/dev/null 2>&1; then SUDO="sudo"; else SUDO=""; fi
+          if command -v apt-get >/dev/null 2>&1; then $SUDO apt-get update && $SUDO apt-get install -y ripgrep
+          elif command -v dnf >/dev/null 2>&1; then $SUDO dnf install -y ripgrep
+          elif command -v yum >/dev/null 2>&1; then $SUDO yum install -y ripgrep
+          elif command -v brew >/dev/null 2>&1; then brew install ripgrep
+          else cargo install ripgrep --locked && echo "${HOME}/.cargo/bin" >> "$GITHUB_PATH"
+          fi
+          rg --version
+
+      - name: Ensure Rust toolchain is available
+        shell: bash
+        run: bash .github/scripts/ensure-rust-toolchain.sh
+
+      - name: Prepare isolated test home
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/libra-ci-home/.config"
+          chmod 700 "$RUNNER_TEMP/libra-ci-home" "$RUNNER_TEMP/libra-ci-home/.config"
+          scratch="$(mktemp -d /tmp/libra-ci-scratch.XXXXXXXX)"
+          chmod 700 "$scratch"
+          echo "LIBRA_TEST_SCRATCH_DIR=$scratch" >> "$GITHUB_ENV"
+
+      - name: Install cargo-nextest (pinned 0.9.143)
+        run: |
+          if cargo nextest --version 2>/dev/null | grep -q "^cargo-nextest 0.9.143"; then
+            echo "cargo-nextest 0.9.143 already installed"
+          else
+            cargo install cargo-nextest --version 0.9.143 --locked --force
+          fi
+          cargo nextest --version
+
+      - name: Run tests (L1 + L2 + L3, partition 3/6)
+        env:
+          HOME: ${{ runner.temp }}/libra-ci-home
+          USERPROFILE: ${{ runner.temp }}/libra-ci-home
+          XDG_CONFIG_HOME: ${{ runner.temp }}/libra-ci-home/.config
+          LIBRA_TEST_GITHUB_TOKEN: ${{ secrets.LIBRA_TEST_GITHUB_TOKEN }}
+          LIBRA_TEST_GITHUB_NAMESPACE: ${{ secrets.LIBRA_TEST_GITHUB_NAMESPACE }}
+          LIBRA_D1_ACCOUNT_ID: ${{ secrets.LIBRA_D1_ACCOUNT_ID }}
+          LIBRA_D1_API_TOKEN: ${{ secrets.LIBRA_D1_API_TOKEN }}
+          LIBRA_D1_DATABASE_ID: ${{ secrets.LIBRA_D1_DATABASE_ID }}
+          LIBRA_STORAGE_ENDPOINT: ${{ secrets.LIBRA_STORAGE_ENDPOINT }}
+          LIBRA_STORAGE_BUCKET: ${{ secrets.LIBRA_STORAGE_BUCKET }}
+          LIBRA_STORAGE_ACCESS_KEY: ${{ secrets.LIBRA_STORAGE_ACCESS_KEY }}
+          LIBRA_STORAGE_SECRET_KEY: ${{ secrets.LIBRA_STORAGE_SECRET_KEY }}
+        run: |
+          set -euo pipefail
+          umask 0022
+          cargo nextest run --no-default-features --features storage-sqlite --all --partition count:3/6 --no-fail-fast --retries 2
+
+      - name: Clean up CI scratch
+        if: always()
+        shell: bash
+        run: |
+          if [ -n "${LIBRA_TEST_SCRATCH_DIR:-}" ]; then
+            rm -rf "$LIBRA_TEST_SCRATCH_DIR"
+          fi
+
+  test-p4:
+    name: compat-offline-core-4/6
+    needs: [test-p3]
+
+    runs-on: [self-hosted]
+    timeout-minutes: 360
+
+    env:
+      CARGO_TERM_COLOR: always
+      RUSTUP_TOOLCHAIN: stable
+      CARGO_HTTP_MULTIPLEXING: "false"
+      CARGO_NET_RETRY: "10"
+      CARGO_HTTP_TIMEOUT: "120"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_BUILD_JOBS: ${{ vars.LIBRA_CARGO_BUILD_JOBS || '8' }}
+      NEXTEST_TEST_THREADS: ${{ vars.LIBRA_TEST_THREADS || '8' }}
+      TOKIO_WORKER_THREADS: "4"
+      RAYON_NUM_THREADS: "4"
+      RUST_MIN_STACK: "16777216"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+        with:
+          submodules: recursive
+
+      - name: Ensure GPUI native libraries
+        shell: bash
+        run: bash .github/scripts/ensure-gpui-build-deps.sh
+
+      - name: Ensure ripgrep is available
+        shell: bash
+        run: |
+          if command -v rg >/dev/null 2>&1; then
+            rg --version
+            exit 0
+          fi
+          if [ "$(id -u)" -eq 0 ]; then SUDO=""; elif command -v sudo >/dev/null 2>&1; then SUDO="sudo"; else SUDO=""; fi
+          if command -v apt-get >/dev/null 2>&1; then $SUDO apt-get update && $SUDO apt-get install -y ripgrep
+          elif command -v dnf >/dev/null 2>&1; then $SUDO dnf install -y ripgrep
+          elif command -v yum >/dev/null 2>&1; then $SUDO yum install -y ripgrep
+          elif command -v brew >/dev/null 2>&1; then brew install ripgrep
+          else cargo install ripgrep --locked && echo "${HOME}/.cargo/bin" >> "$GITHUB_PATH"
+          fi
+          rg --version
+
+      - name: Ensure Rust toolchain is available
+        shell: bash
+        run: bash .github/scripts/ensure-rust-toolchain.sh
+
+      - name: Prepare isolated test home
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/libra-ci-home/.config"
+          chmod 700 "$RUNNER_TEMP/libra-ci-home" "$RUNNER_TEMP/libra-ci-home/.config"
+          scratch="$(mktemp -d /tmp/libra-ci-scratch.XXXXXXXX)"
+          chmod 700 "$scratch"
+          echo "LIBRA_TEST_SCRATCH_DIR=$scratch" >> "$GITHUB_ENV"
+
+      - name: Install cargo-nextest (pinned 0.9.143)
+        run: |
+          if cargo nextest --version 2>/dev/null | grep -q "^cargo-nextest 0.9.143"; then
+            echo "cargo-nextest 0.9.143 already installed"
+          else
+            cargo install cargo-nextest --version 0.9.143 --locked --force
+          fi
+          cargo nextest --version
+
+      - name: Run tests (L1 + L2 + L3, partition 4/6)
+        env:
+          HOME: ${{ runner.temp }}/libra-ci-home
+          USERPROFILE: ${{ runner.temp }}/libra-ci-home
+          XDG_CONFIG_HOME: ${{ runner.temp }}/libra-ci-home/.config
+          LIBRA_TEST_GITHUB_TOKEN: ${{ secrets.LIBRA_TEST_GITHUB_TOKEN }}
+          LIBRA_TEST_GITHUB_NAMESPACE: ${{ secrets.LIBRA_TEST_GITHUB_NAMESPACE }}
+          LIBRA_D1_ACCOUNT_ID: ${{ secrets.LIBRA_D1_ACCOUNT_ID }}
+          LIBRA_D1_API_TOKEN: ${{ secrets.LIBRA_D1_API_TOKEN }}
+          LIBRA_D1_DATABASE_ID: ${{ secrets.LIBRA_D1_DATABASE_ID }}
+          LIBRA_STORAGE_ENDPOINT: ${{ secrets.LIBRA_STORAGE_ENDPOINT }}
+          LIBRA_STORAGE_BUCKET: ${{ secrets.LIBRA_STORAGE_BUCKET }}
+          LIBRA_STORAGE_ACCESS_KEY: ${{ secrets.LIBRA_STORAGE_ACCESS_KEY }}
+          LIBRA_STORAGE_SECRET_KEY: ${{ secrets.LIBRA_STORAGE_SECRET_KEY }}
+        run: |
+          set -euo pipefail
+          umask 0022
+          cargo nextest run --no-default-features --features storage-sqlite --all --partition count:4/6 --no-fail-fast --retries 2
+
+      - name: Clean up CI scratch
+        if: always()
+        shell: bash
+        run: |
+          if [ -n "${LIBRA_TEST_SCRATCH_DIR:-}" ]; then
+            rm -rf "$LIBRA_TEST_SCRATCH_DIR"
+          fi
+
+  test-p5:
+    name: compat-offline-core-5/6
+    needs: [test-p4]
+
+    runs-on: [self-hosted]
+    timeout-minutes: 360
+
+    env:
+      CARGO_TERM_COLOR: always
+      RUSTUP_TOOLCHAIN: stable
+      CARGO_HTTP_MULTIPLEXING: "false"
+      CARGO_NET_RETRY: "10"
+      CARGO_HTTP_TIMEOUT: "120"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_BUILD_JOBS: ${{ vars.LIBRA_CARGO_BUILD_JOBS || '8' }}
+      NEXTEST_TEST_THREADS: ${{ vars.LIBRA_TEST_THREADS || '8' }}
+      TOKIO_WORKER_THREADS: "4"
+      RAYON_NUM_THREADS: "4"
+      RUST_MIN_STACK: "16777216"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+        with:
+          submodules: recursive
+
+      - name: Ensure GPUI native libraries
+        shell: bash
+        run: bash .github/scripts/ensure-gpui-build-deps.sh
+
+      - name: Ensure ripgrep is available
+        shell: bash
+        run: |
+          if command -v rg >/dev/null 2>&1; then
+            rg --version
+            exit 0
+          fi
+          if [ "$(id -u)" -eq 0 ]; then SUDO=""; elif command -v sudo >/dev/null 2>&1; then SUDO="sudo"; else SUDO=""; fi
+          if command -v apt-get >/dev/null 2>&1; then $SUDO apt-get update && $SUDO apt-get install -y ripgrep
+          elif command -v dnf >/dev/null 2>&1; then $SUDO dnf install -y ripgrep
+          elif command -v yum >/dev/null 2>&1; then $SUDO yum install -y ripgrep
+          elif command -v brew >/dev/null 2>&1; then brew install ripgrep
+          else cargo install ripgrep --locked && echo "${HOME}/.cargo/bin" >> "$GITHUB_PATH"
+          fi
+          rg --version
+
+      - name: Ensure Rust toolchain is available
+        shell: bash
+        run: bash .github/scripts/ensure-rust-toolchain.sh
+
+      - name: Prepare isolated test home
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/libra-ci-home/.config"
+          chmod 700 "$RUNNER_TEMP/libra-ci-home" "$RUNNER_TEMP/libra-ci-home/.config"
+          scratch="$(mktemp -d /tmp/libra-ci-scratch.XXXXXXXX)"
+          chmod 700 "$scratch"
+          echo "LIBRA_TEST_SCRATCH_DIR=$scratch" >> "$GITHUB_ENV"
+
+      - name: Install cargo-nextest (pinned 0.9.143)
+        run: |
+          if cargo nextest --version 2>/dev/null | grep -q "^cargo-nextest 0.9.143"; then
+            echo "cargo-nextest 0.9.143 already installed"
+          else
+            cargo install cargo-nextest --version 0.9.143 --locked --force
+          fi
+          cargo nextest --version
+
+      - name: Run tests (L1 + L2 + L3, partition 5/6)
+        env:
+          HOME: ${{ runner.temp }}/libra-ci-home
+          USERPROFILE: ${{ runner.temp }}/libra-ci-home
+          XDG_CONFIG_HOME: ${{ runner.temp }}/libra-ci-home/.config
+          LIBRA_TEST_GITHUB_TOKEN: ${{ secrets.LIBRA_TEST_GITHUB_TOKEN }}
+          LIBRA_TEST_GITHUB_NAMESPACE: ${{ secrets.LIBRA_TEST_GITHUB_NAMESPACE }}
+          LIBRA_D1_ACCOUNT_ID: ${{ secrets.LIBRA_D1_ACCOUNT_ID }}
+          LIBRA_D1_API_TOKEN: ${{ secrets.LIBRA_D1_API_TOKEN }}
+          LIBRA_D1_DATABASE_ID: ${{ secrets.LIBRA_D1_DATABASE_ID }}
+          LIBRA_STORAGE_ENDPOINT: ${{ secrets.LIBRA_STORAGE_ENDPOINT }}
+          LIBRA_STORAGE_BUCKET: ${{ secrets.LIBRA_STORAGE_BUCKET }}
+          LIBRA_STORAGE_ACCESS_KEY: ${{ secrets.LIBRA_STORAGE_ACCESS_KEY }}
+          LIBRA_STORAGE_SECRET_KEY: ${{ secrets.LIBRA_STORAGE_SECRET_KEY }}
+        run: |
+          set -euo pipefail
+          umask 0022
+          cargo nextest run --no-default-features --features storage-sqlite --all --partition count:5/6 --no-fail-fast --retries 2
 
       - name: Clean up CI scratch
         if: always()
@@ -323,7 +608,7 @@ jobs:
 
   test:
     name: compat-offline-core
-    needs: [test-p2]
+    needs: [test-p5]
 
     runs-on: [self-hosted]
 
@@ -404,7 +689,7 @@ jobs:
           fi
           cargo nextest --version
 
-      - name: Run tests (L1 + L2 + L3, partition 3/3 + doctests)
+      - name: Run tests (L1 + L2 + L3, partition 6/6 + doctests)
         env:
           # Isolate dirs::home_dir for direct in-process tests without
           # overriding child tests that deliberately choose their own HOME.
@@ -423,7 +708,7 @@ jobs:
         run: |
           set -euo pipefail
           umask 0022
-          cargo nextest run --no-default-features --features storage-sqlite --all --partition count:3/3 --no-fail-fast --retries 2
+          cargo nextest run --no-default-features --features storage-sqlite --all --partition count:6/6 --no-fail-fast --retries 2
           cargo test --no-default-features --features storage-sqlite --doc
 
       # REMOVED 2026-08-31 — the "Run Code UI automation scenarios" step is
@@ -491,10 +776,10 @@ jobs:
   # Rollback: revert the commit that removed the job (ADR-NP-02).
 
   compat-redb-queue-p1:
-    name: compat-redb-queue-1/3
+    name: compat-redb-queue-1/6
     # Serialize all full-suite nextest jobs via `needs:` so co-located
     # self-hosted runners never contend on CPU/disk while running 100% of
-    # tests losslessly across partitions 1/3..3/3.
+    # tests losslessly across partitions 1/6..6/6.
     needs: [test]
 
     runs-on: [self-hosted]
@@ -561,7 +846,7 @@ jobs:
           fi
           cargo nextest --version
 
-      - name: Run offline core suite on redb+queue (RB-31, partition 1/3)
+      - name: Run offline core suite on redb+queue (RB-31, partition 1/6)
         env:
           HOME: ${{ runner.temp }}/libra-redb-ci-home
           USERPROFILE: ${{ runner.temp }}/libra-redb-ci-home
@@ -569,7 +854,7 @@ jobs:
         run: |
           set -euo pipefail
           umask 0022
-          cargo nextest run --no-default-features --features storage-redb,storage-queue --all --partition count:1/3 --no-fail-fast --retries 2
+          cargo nextest run --no-default-features --features storage-redb,storage-queue --all --partition count:1/6 --no-fail-fast --retries 2
 
       - name: Clean up CI scratch
         if: always()
@@ -580,7 +865,7 @@ jobs:
           fi
 
   compat-redb-queue-p2:
-    name: compat-redb-queue-2/3
+    name: compat-redb-queue-2/6
     needs: [compat-redb-queue-p1]
 
     runs-on: [self-hosted]
@@ -647,7 +932,7 @@ jobs:
           fi
           cargo nextest --version
 
-      - name: Run offline core suite on redb+queue (RB-31, partition 2/3)
+      - name: Run offline core suite on redb+queue (RB-31, partition 2/6)
         env:
           HOME: ${{ runner.temp }}/libra-redb-ci-home
           USERPROFILE: ${{ runner.temp }}/libra-redb-ci-home
@@ -655,7 +940,265 @@ jobs:
         run: |
           set -euo pipefail
           umask 0022
-          cargo nextest run --no-default-features --features storage-redb,storage-queue --all --partition count:2/3 --no-fail-fast --retries 2
+          cargo nextest run --no-default-features --features storage-redb,storage-queue --all --partition count:2/6 --no-fail-fast --retries 2
+
+      - name: Clean up CI scratch
+        if: always()
+        shell: bash
+        run: |
+          if [ -n "${LIBRA_TEST_SCRATCH_DIR:-}" ]; then
+            rm -rf "$LIBRA_TEST_SCRATCH_DIR"
+          fi
+
+  compat-redb-queue-p3:
+    name: compat-redb-queue-3/6
+    needs: [compat-redb-queue-p2]
+
+    runs-on: [self-hosted]
+    timeout-minutes: 360
+
+    env:
+      CARGO_TERM_COLOR: always
+      RUSTUP_TOOLCHAIN: stable
+      CARGO_HTTP_MULTIPLEXING: "false"
+      CARGO_NET_RETRY: "10"
+      CARGO_HTTP_TIMEOUT: "120"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_BUILD_JOBS: ${{ vars.LIBRA_CARGO_BUILD_JOBS || '8' }}
+      NEXTEST_TEST_THREADS: ${{ vars.LIBRA_TEST_THREADS || '8' }}
+      TOKIO_WORKER_THREADS: "4"
+      RAYON_NUM_THREADS: "4"
+      RUST_MIN_STACK: "16777216"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+        with:
+          submodules: recursive
+
+      - name: Ensure GPUI native libraries
+        shell: bash
+        run: bash .github/scripts/ensure-gpui-build-deps.sh
+
+      - name: Ensure ripgrep is available
+        shell: bash
+        run: |
+          if command -v rg >/dev/null 2>&1; then
+            rg --version
+            exit 0
+          fi
+          if [ "$(id -u)" -eq 0 ]; then SUDO=""; elif command -v sudo >/dev/null 2>&1; then SUDO="sudo"; else SUDO=""; fi
+          if command -v apt-get >/dev/null 2>&1; then $SUDO apt-get update && $SUDO apt-get install -y ripgrep
+          elif command -v dnf >/dev/null 2>&1; then $SUDO dnf install -y ripgrep
+          elif command -v yum >/dev/null 2>&1; then $SUDO yum install -y ripgrep
+          elif command -v brew >/dev/null 2>&1; then brew install ripgrep
+          else cargo install ripgrep --locked && echo "${HOME}/.cargo/bin" >> "$GITHUB_PATH"
+          fi
+          rg --version
+
+      - name: Ensure Rust toolchain is available
+        shell: bash
+        run: bash .github/scripts/ensure-rust-toolchain.sh
+
+      - name: Prepare isolated test home
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/libra-redb-ci-home/.config"
+          chmod 700 "$RUNNER_TEMP/libra-redb-ci-home" "$RUNNER_TEMP/libra-redb-ci-home/.config"
+          scratch="$(mktemp -d /tmp/libra-redb-ci-scratch.XXXXXXXX)"
+          chmod 700 "$scratch"
+          echo "LIBRA_TEST_SCRATCH_DIR=$scratch" >> "$GITHUB_ENV"
+
+      - name: Install cargo-nextest (pinned 0.9.143)
+        run: |
+          if cargo nextest --version 2>/dev/null | grep -q "^cargo-nextest 0.9.143"; then
+            echo "cargo-nextest 0.9.143 already installed"
+          else
+            cargo install cargo-nextest --version 0.9.143 --locked --force
+          fi
+          cargo nextest --version
+
+      - name: Run offline core suite on redb+queue (RB-31, partition 3/6)
+        env:
+          HOME: ${{ runner.temp }}/libra-redb-ci-home
+          USERPROFILE: ${{ runner.temp }}/libra-redb-ci-home
+          XDG_CONFIG_HOME: ${{ runner.temp }}/libra-redb-ci-home/.config
+        run: |
+          set -euo pipefail
+          umask 0022
+          cargo nextest run --no-default-features --features storage-redb,storage-queue --all --partition count:3/6 --no-fail-fast --retries 2
+
+      - name: Clean up CI scratch
+        if: always()
+        shell: bash
+        run: |
+          if [ -n "${LIBRA_TEST_SCRATCH_DIR:-}" ]; then
+            rm -rf "$LIBRA_TEST_SCRATCH_DIR"
+          fi
+
+  compat-redb-queue-p4:
+    name: compat-redb-queue-4/6
+    needs: [compat-redb-queue-p3]
+
+    runs-on: [self-hosted]
+    timeout-minutes: 360
+
+    env:
+      CARGO_TERM_COLOR: always
+      RUSTUP_TOOLCHAIN: stable
+      CARGO_HTTP_MULTIPLEXING: "false"
+      CARGO_NET_RETRY: "10"
+      CARGO_HTTP_TIMEOUT: "120"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_BUILD_JOBS: ${{ vars.LIBRA_CARGO_BUILD_JOBS || '8' }}
+      NEXTEST_TEST_THREADS: ${{ vars.LIBRA_TEST_THREADS || '8' }}
+      TOKIO_WORKER_THREADS: "4"
+      RAYON_NUM_THREADS: "4"
+      RUST_MIN_STACK: "16777216"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+        with:
+          submodules: recursive
+
+      - name: Ensure GPUI native libraries
+        shell: bash
+        run: bash .github/scripts/ensure-gpui-build-deps.sh
+
+      - name: Ensure ripgrep is available
+        shell: bash
+        run: |
+          if command -v rg >/dev/null 2>&1; then
+            rg --version
+            exit 0
+          fi
+          if [ "$(id -u)" -eq 0 ]; then SUDO=""; elif command -v sudo >/dev/null 2>&1; then SUDO="sudo"; else SUDO=""; fi
+          if command -v apt-get >/dev/null 2>&1; then $SUDO apt-get update && $SUDO apt-get install -y ripgrep
+          elif command -v dnf >/dev/null 2>&1; then $SUDO dnf install -y ripgrep
+          elif command -v yum >/dev/null 2>&1; then $SUDO yum install -y ripgrep
+          elif command -v brew >/dev/null 2>&1; then brew install ripgrep
+          else cargo install ripgrep --locked && echo "${HOME}/.cargo/bin" >> "$GITHUB_PATH"
+          fi
+          rg --version
+
+      - name: Ensure Rust toolchain is available
+        shell: bash
+        run: bash .github/scripts/ensure-rust-toolchain.sh
+
+      - name: Prepare isolated test home
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/libra-redb-ci-home/.config"
+          chmod 700 "$RUNNER_TEMP/libra-redb-ci-home" "$RUNNER_TEMP/libra-redb-ci-home/.config"
+          scratch="$(mktemp -d /tmp/libra-redb-ci-scratch.XXXXXXXX)"
+          chmod 700 "$scratch"
+          echo "LIBRA_TEST_SCRATCH_DIR=$scratch" >> "$GITHUB_ENV"
+
+      - name: Install cargo-nextest (pinned 0.9.143)
+        run: |
+          if cargo nextest --version 2>/dev/null | grep -q "^cargo-nextest 0.9.143"; then
+            echo "cargo-nextest 0.9.143 already installed"
+          else
+            cargo install cargo-nextest --version 0.9.143 --locked --force
+          fi
+          cargo nextest --version
+
+      - name: Run offline core suite on redb+queue (RB-31, partition 4/6)
+        env:
+          HOME: ${{ runner.temp }}/libra-redb-ci-home
+          USERPROFILE: ${{ runner.temp }}/libra-redb-ci-home
+          XDG_CONFIG_HOME: ${{ runner.temp }}/libra-redb-ci-home/.config
+        run: |
+          set -euo pipefail
+          umask 0022
+          cargo nextest run --no-default-features --features storage-redb,storage-queue --all --partition count:4/6 --no-fail-fast --retries 2
+
+      - name: Clean up CI scratch
+        if: always()
+        shell: bash
+        run: |
+          if [ -n "${LIBRA_TEST_SCRATCH_DIR:-}" ]; then
+            rm -rf "$LIBRA_TEST_SCRATCH_DIR"
+          fi
+
+  compat-redb-queue-p5:
+    name: compat-redb-queue-5/6
+    needs: [compat-redb-queue-p4]
+
+    runs-on: [self-hosted]
+    timeout-minutes: 360
+
+    env:
+      CARGO_TERM_COLOR: always
+      RUSTUP_TOOLCHAIN: stable
+      CARGO_HTTP_MULTIPLEXING: "false"
+      CARGO_NET_RETRY: "10"
+      CARGO_HTTP_TIMEOUT: "120"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_BUILD_JOBS: ${{ vars.LIBRA_CARGO_BUILD_JOBS || '8' }}
+      NEXTEST_TEST_THREADS: ${{ vars.LIBRA_TEST_THREADS || '8' }}
+      TOKIO_WORKER_THREADS: "4"
+      RAYON_NUM_THREADS: "4"
+      RUST_MIN_STACK: "16777216"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+        with:
+          submodules: recursive
+
+      - name: Ensure GPUI native libraries
+        shell: bash
+        run: bash .github/scripts/ensure-gpui-build-deps.sh
+
+      - name: Ensure ripgrep is available
+        shell: bash
+        run: |
+          if command -v rg >/dev/null 2>&1; then
+            rg --version
+            exit 0
+          fi
+          if [ "$(id -u)" -eq 0 ]; then SUDO=""; elif command -v sudo >/dev/null 2>&1; then SUDO="sudo"; else SUDO=""; fi
+          if command -v apt-get >/dev/null 2>&1; then $SUDO apt-get update && $SUDO apt-get install -y ripgrep
+          elif command -v dnf >/dev/null 2>&1; then $SUDO dnf install -y ripgrep
+          elif command -v yum >/dev/null 2>&1; then $SUDO yum install -y ripgrep
+          elif command -v brew >/dev/null 2>&1; then brew install ripgrep
+          else cargo install ripgrep --locked && echo "${HOME}/.cargo/bin" >> "$GITHUB_PATH"
+          fi
+          rg --version
+
+      - name: Ensure Rust toolchain is available
+        shell: bash
+        run: bash .github/scripts/ensure-rust-toolchain.sh
+
+      - name: Prepare isolated test home
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/libra-redb-ci-home/.config"
+          chmod 700 "$RUNNER_TEMP/libra-redb-ci-home" "$RUNNER_TEMP/libra-redb-ci-home/.config"
+          scratch="$(mktemp -d /tmp/libra-redb-ci-scratch.XXXXXXXX)"
+          chmod 700 "$scratch"
+          echo "LIBRA_TEST_SCRATCH_DIR=$scratch" >> "$GITHUB_ENV"
+
+      - name: Install cargo-nextest (pinned 0.9.143)
+        run: |
+          if cargo nextest --version 2>/dev/null | grep -q "^cargo-nextest 0.9.143"; then
+            echo "cargo-nextest 0.9.143 already installed"
+          else
+            cargo install cargo-nextest --version 0.9.143 --locked --force
+          fi
+          cargo nextest --version
+
+      - name: Run offline core suite on redb+queue (RB-31, partition 5/6)
+        env:
+          HOME: ${{ runner.temp }}/libra-redb-ci-home
+          USERPROFILE: ${{ runner.temp }}/libra-redb-ci-home
+          XDG_CONFIG_HOME: ${{ runner.temp }}/libra-redb-ci-home/.config
+        run: |
+          set -euo pipefail
+          umask 0022
+          cargo nextest run --no-default-features --features storage-redb,storage-queue --all --partition count:5/6 --no-fail-fast --retries 2
 
       - name: Clean up CI scratch
         if: always()
@@ -667,7 +1210,7 @@ jobs:
 
   compat-redb-queue:
     name: compat-redb-queue
-    needs: [compat-redb-queue-p2]
+    needs: [compat-redb-queue-p5]
 
     runs-on: [self-hosted]
 
@@ -734,7 +1277,7 @@ jobs:
           fi
           cargo nextest --version
 
-      - name: Run offline core suite on redb+queue (RB-31, partition 3/3 + doctests + stress/migration)
+      - name: Run offline core suite on redb+queue (RB-31, partition 6/6 + doctests + stress/migration)
         env:
           HOME: ${{ runner.temp }}/libra-redb-ci-home
           USERPROFILE: ${{ runner.temp }}/libra-redb-ci-home
@@ -743,7 +1286,7 @@ jobs:
           set -euo pipefail
           umask 0022
           # 1. Final partition of full offline core suite on pure storage-redb,storage-queue
-          cargo nextest run --no-default-features --features storage-redb,storage-queue --all --partition count:3/3 --no-fail-fast --retries 2
+          cargo nextest run --no-default-features --features storage-redb,storage-queue --all --partition count:6/6 --no-fail-fast --retries 2
           cargo test --no-default-features --features storage-redb,storage-queue --doc
           # 2. Explicit redb-only concurrency stress suite
           cargo nextest run --no-tests=fail --no-default-features --features storage-redb,storage-queue --test storage_concurrency_stress_test

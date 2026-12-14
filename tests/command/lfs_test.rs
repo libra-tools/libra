@@ -28,7 +28,21 @@ fn libra_command(cwd: &Path) -> Command {
         .env("HOME", &home)
         .env("XDG_CONFIG_HOME", &config_home)
         .env("USERPROFILE", &home)
-        .env_remove("LIBRA_READ_POLICY");
+        .env_remove("LIBRA_READ_POLICY")
+        .env(libra::command::commit::LIBRA_NO_AUTO_MAINTENANCE_ENV, "1");
+    for key in [
+        "LIBRA_D1_ACCOUNT_ID",
+        "LIBRA_D1_API_TOKEN",
+        "LIBRA_D1_DATABASE_ID",
+        "LIBRA_STORAGE_ENDPOINT",
+        "LIBRA_STORAGE_BUCKET",
+        "LIBRA_STORAGE_ACCESS_KEY",
+        "LIBRA_STORAGE_SECRET_KEY",
+        "LIBRA_STORAGE_TYPE",
+        "LIBRA_STORAGE_BACKEND",
+    ] {
+        cmd.env_remove(key);
+    }
     cmd
 }
 
@@ -711,6 +725,107 @@ async fn test_lfs_unlock_by_path_resolves_lock_id_via_get_locks() {
     assert_eq!(stdout["data"]["path"], "tracked.bin");
     // The id must come from the get_locks response, not from a --id arg.
     assert_eq!(stdout["data"]["id"], "lock-by-path");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_lfs_unlock_accepts_canonical_clean_status_after_mtime_only_change() {
+    let app = Router::new()
+        .route(
+            "/locks",
+            get(|| async {
+                Json(json!({
+                    "locks": [{
+                        "id": "lock-mtime-only",
+                        "path": "parts/main.prt",
+                        "locked_at": "2026-01-01T00:00:00Z",
+                        "owner": { "name": "tester" }
+                    }],
+                    "next_cursor": ""
+                }))
+            }),
+        )
+        .route(
+            "/locks/{id}/unlock",
+            post(|| async {
+                Json(json!({
+                    "lock": {
+                        "id": "lock-mtime-only",
+                        "path": "parts/main.prt",
+                        "locked_at": "2026-01-01T00:00:00Z",
+                        "owner": { "name": "tester" }
+                    }
+                }))
+            }),
+        );
+    let addr = spawn_mock_lfs_server(app).await;
+    let repo = init_repo_with_mock_remote(&format!("http://{addr}"));
+    let repo_path = repo.path().to_path_buf();
+    fs::create_dir_all(repo_path.join("parts")).expect("create parts");
+    fs::write(
+        repo_path.join("parts/main.prt"),
+        b"canonical clean status payload",
+    )
+    .expect("write LFS payload");
+    fs::write(
+        repo_path.join(".libra_attributes"),
+        "*.prt filter=lfs diff=lfs merge=lfs -text
+",
+    )
+    .expect("write attributes");
+
+    for (key, value) in [
+        ("user.name", "tester"),
+        ("user.email", "tester@example.com"),
+    ] {
+        let output = libra_command(&repo_path)
+            .args(["config", key, value])
+            .output()
+            .expect("configure identity");
+        assert!(output.status.success(), "{key}: {output:?}");
+    }
+    for args in [
+        vec!["lfs", "track", "*.prt"],
+        vec!["add", ".libra_attributes", "parts/main.prt"],
+        vec!["commit", "--no-gpg-sign", "-m", "seed LFS file"],
+    ] {
+        let output = libra_command(&repo_path)
+            .args(args)
+            .output()
+            .expect("run setup command");
+        assert!(output.status.success(), "setup failed: {output:?}");
+    }
+
+    // Re-write identical bytes after advancing mtime. The canonical status
+    // scan sees a clean tree, while the legacy clean shortcut historically saw
+    // a stat-only difference and blocked unlock.
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(repo_path.join("parts/main.prt"))
+        .expect("open LFS payload");
+    file.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(2))
+        .expect("advance mtime");
+
+    let status = libra_command(&repo_path)
+        .args(["status", "--short"])
+        .output()
+        .expect("run status");
+    assert!(status.status.success(), "status failed: {status:?}");
+    assert!(
+        status.stdout.is_empty(),
+        "canonical status must be clean: {}",
+        String::from_utf8_lossy(&status.stdout)
+    );
+
+    let unlock = libra_command(&repo_path)
+        .args(["lfs", "unlock", "parts/main.prt"])
+        .output()
+        .expect("run lfs unlock");
+    assert!(
+        unlock.status.success(),
+        "unlock must use canonical status cleanliness: {}",
+        String::from_utf8_lossy(&unlock.stderr)
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

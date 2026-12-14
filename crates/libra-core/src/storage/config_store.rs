@@ -1326,6 +1326,8 @@ fn open_or_create_lock_file(
     role: DatabaseRole,
     writable: bool,
 ) -> StorageResult<File> {
+    #[cfg(not(unix))]
+    let _ = role;
     verify_scope_dir_exists(scope_dir)?;
     let lock_path = config_migration_lock_path(scope_dir);
 
@@ -5613,7 +5615,7 @@ mod tests {
                 use std::os::windows::{ffi::OsStrExt, io::AsRawHandle};
 
                 use windows_sys::Win32::{
-                    Foundation::{LocalFree, PSID},
+                    Foundation::LocalFree,
                     Security::{
                         Authorization::{
                             ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo,
@@ -5662,8 +5664,8 @@ mod tests {
                         wide_parent.as_mut_ptr(),
                         SE_FILE_OBJECT,
                         DACL_SECURITY_INFORMATION,
-                        std::ptr::null_mut() as PSID,
-                        std::ptr::null_mut() as PSID,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
                         dacl,
                         std::ptr::null_mut(),
                     )
@@ -5709,7 +5711,7 @@ mod tests {
                 unsafe { LocalFree(sd_out) };
                 assert_ne!(ctrl_ok, 0, "read SystemConfig SD control flags");
                 assert_ne!(
-                    u32::from(control) & SE_DACL_PROTECTED,
+                    control & SE_DACL_PROTECTED,
                     0,
                     "SystemConfig store must set SE_DACL_PROTECTED to block inherited permissive parent write ACLs"
                 );

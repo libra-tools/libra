@@ -1552,7 +1552,7 @@ fn build_runner() -> MigrationRunner {
 }
 
 async fn connect_with_busy_timeout(url: &str) -> DatabaseConnection {
-    connect_with_busy_timeout_secs(url, 5).await
+    connect_with_busy_timeout_secs(url, 30).await
 }
 
 async fn connect_with_busy_timeout_secs(url: &str, secs: u64) -> DatabaseConnection {

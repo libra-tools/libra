@@ -4596,6 +4596,7 @@ async fn operation_class_for_command(
         Commands::Notes(args) if command::notes::notes_is_read_only_query(args) => {
             MutationClass::ReadOnly
         }
+        Commands::Lfs(cmd) if command::lfs::lfs_is_read_only_query(cmd) => MutationClass::ReadOnly,
         Commands::Agent(args) if agent_command_is_read_only(args) => MutationClass::ReadOnly,
         Commands::Merge(_)
         | Commands::Rebase(_)
@@ -7841,6 +7842,9 @@ async fn parse_async_scoped_inner(
         if use_central_operation_boundary && let Commands::Merge(merge_args) = &args.command {
             command::merge::preflight_before_operation_boundary(merge_args, &output).await?;
         }
+        if use_central_operation_boundary && let Commands::Push(push_args) = &args.command {
+            command::push::validate_cli_args(push_args, &output)?;
+        }
 
         let remote_prune_name = match &args.command {
             Commands::Remote(command::remote::RemoteCmds::Prune {
@@ -8300,7 +8304,7 @@ async fn parse_async_scoped_inner(
             command_future.await
         };
 
-        background_index_guard.finish().await;
+        background_index_guard.finish(command_result.is_err()).await;
 
         command_result?;
 
@@ -8732,6 +8736,23 @@ async fn finish_background_index_drain_with_probe<F, Fut>(
     emit_background_index_drain_diagnostics(state, drained, new_failures, command_handles_failures);
 }
 
+fn emit_failed_command_background_index_drain_diagnostics(
+    drained: bool,
+    failures_before: usize,
+    failures_after: usize,
+    command_handles_failures: bool,
+) {
+    let new_failures = failures_after.saturating_sub(failures_before);
+    if !command_handles_failures && (!drained || new_failures > 0) {
+        tracing::warn!(
+            target: "libra::object_index_drain",
+            failed_objects = new_failures,
+            timed_out = !drained,
+            "command already failed; suppressing post-envelope cloud object-index stderr warning so the CLI error envelope stays intact; durable repair markers remain pending for the next repository command"
+        );
+    }
+}
+
 struct BackgroundIndexDrainGuard {
     failures_before: usize,
     command_handles_failures: bool,
@@ -8751,7 +8772,7 @@ impl BackgroundIndexDrainGuard {
         }
     }
 
-    async fn finish(self) {
+    async fn finish(self, command_failed: bool) {
         const DRAIN_BUDGET: Duration = Duration::from_secs(BACKGROUND_INDEX_DRAIN_BUDGET_SECS);
         #[cfg(debug_assertions)]
         if let Ok(path) = std::env::var("LIBRA_TEST_OBJECT_INDEX_GENERATION_LOCK_COUNT_PATH") {
@@ -8764,6 +8785,15 @@ impl BackgroundIndexDrainGuard {
             Instant::now() + DRAIN_BUDGET,
         )
         .await;
+        if command_failed {
+            emit_failed_command_background_index_drain_diagnostics(
+                drained,
+                self.failures_before,
+                self.failure_scope.failure_count(),
+                self.command_handles_failures,
+            );
+            return;
+        }
         finish_background_index_drain_with_probe(
             drained,
             self.failures_before,
@@ -9317,6 +9347,48 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn operation_class_for_command_lfs_matrix() {
+        use crate::internal::operation::MutationClass;
+
+        let cases: &[(&[&str], MutationClass)] = &[
+            (&["libra", "lfs", "locks"], MutationClass::ReadOnly),
+            (&["libra", "lfs", "ls-files"], MutationClass::ReadOnly),
+            (&["libra", "lfs", "track"], MutationClass::ReadOnly),
+            (
+                &["libra", "lfs", "track", "*.bin"],
+                MutationClass::RepoMutation,
+            ),
+            (
+                &["libra", "lfs", "untrack", "*.bin"],
+                MutationClass::RepoMutation,
+            ),
+            (
+                &["libra", "lfs", "lock", "a.bin"],
+                MutationClass::RepoMutation,
+            ),
+            (
+                &["libra", "lfs", "unlock", "a.bin"],
+                MutationClass::RepoMutation,
+            ),
+        ];
+
+        for (argv, expected) in cases {
+            let cli = Cli::try_parse_from(*argv).unwrap_or_else(|e| {
+                panic!("parse {argv:?}: {e}");
+            });
+            assert_eq!(
+                operation_class_for_command(&cli.command).await,
+                *expected,
+                "operation class for {argv:?}"
+            );
+            assert!(
+                !command_has_existing_operation_boundary(&cli.command),
+                "{argv:?} must use the central operation boundary"
+            );
+        }
+    }
+
     /// WT-08 (ADR-WT-06): an omitted `stash` subcommand is rewritten to
     /// `stash push`; known subcommands and other commands are untouched.
     #[test]
@@ -9577,12 +9649,11 @@ mod tests {
         }
     }
 
-    #[test]
-    #[serial(cwd, env, warning_tracker)]
-    fn background_index_quiet_diagnostic_names_counts() {
+    fn capture_object_index_drain_warn_events<F: FnOnce()>(
+        f: F,
+    ) -> Vec<(tracing::Level, Vec<(String, String)>)> {
         use std::sync::{Arc, Mutex};
 
-        use command::cloud::CloudBackupConfiguration;
         use tracing::{Event, Level, Metadata, Subscriber, field::Visit, span};
 
         #[derive(Default)]
@@ -9638,8 +9709,18 @@ mod tests {
         let subscriber = WarnCapture {
             events: Arc::clone(&events),
         };
+        tracing::subscriber::with_default(subscriber, f);
+        events.lock().expect("lock captured").clone()
+    }
+
+    #[test]
+    #[serial(cwd, env, warning_tracker)]
+    fn background_index_quiet_diagnostic_names_counts() {
+        use command::cloud::CloudBackupConfiguration;
+        use tracing::Level;
+
         output::reset_warning_tracker();
-        tracing::subscriber::with_default(subscriber, || {
+        let captured = capture_object_index_drain_warn_events(|| {
             emit_background_index_drain_diagnostics(
                 CloudBackupConfiguration::NotConfigured,
                 false,
@@ -9651,7 +9732,6 @@ mod tests {
             !output::warning_was_emitted(),
             "NotConfigured must not trigger post-envelope warning tracker"
         );
-        let captured = events.lock().expect("lock captured");
         assert_eq!(
             captured.len(),
             1,
@@ -9673,6 +9753,54 @@ mod tests {
                 .any(|(k, v)| k == "timed_out" && v == "true"),
             "warn event must record timed_out=true: {:?}",
             captured[0].1
+        );
+    }
+
+    #[test]
+    #[serial(cwd, env, warning_tracker)]
+    fn failed_command_drain_suppresses_stderr_warning_and_logs_tracing() {
+        use tracing::Level;
+
+        output::reset_warning_tracker();
+        let captured = capture_object_index_drain_warn_events(|| {
+            emit_failed_command_background_index_drain_diagnostics(false, 2, 8, false);
+        });
+        assert!(
+            !output::warning_was_emitted(),
+            "failed command drain must never emit post-envelope stderr warnings"
+        );
+        assert_eq!(
+            captured.len(),
+            1,
+            "failed command drain with new failures/timeout must emit one tracing::warn! event"
+        );
+        assert_eq!(captured[0].0, Level::WARN);
+        assert!(
+            captured[0]
+                .1
+                .iter()
+                .any(|(k, v)| k == "failed_objects" && v == "6"),
+            "warn event must record failed_objects=6: {:?}",
+            captured[0].1
+        );
+        assert!(
+            captured[0]
+                .1
+                .iter()
+                .any(|(k, v)| k == "timed_out" && v == "true"),
+            "warn event must record timed_out=true: {:?}",
+            captured[0].1
+        );
+
+        output::reset_warning_tracker();
+        let clean = capture_object_index_drain_warn_events(|| {
+            emit_failed_command_background_index_drain_diagnostics(true, 4, 4, false);
+            emit_failed_command_background_index_drain_diagnostics(false, 4, 5, true);
+        });
+        assert!(!output::warning_was_emitted());
+        assert!(
+            clean.is_empty(),
+            "drained zero-failure or self-handled command must emit no warn event: {clean:?}"
         );
     }
 

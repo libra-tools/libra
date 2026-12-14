@@ -7479,6 +7479,10 @@ fn promote_pack_across_devices(
     }
 }
 
+fn sync_spooled_pack(path: &Path) -> io::Result<()> {
+    fs::OpenOptions::new().write(true).open(path)?.sync_all()
+}
+
 /// Verify a spooled temporary pack file in streaming fashion, acquire the pack
 /// locks in order (`PackKeepHold` → `PackInstallLock` → `PackPinGuard`), handle
 /// existing `pack-{checksum}.pack` collisions (idempotent reuse or fail-closed
@@ -7657,13 +7661,13 @@ async fn write_pack_and_index_from_file(
             })?;
         }
         // Sync after the permission change so a crash cannot publish a pack
-        // whose durable mode is still tempfile's private 0600.
-        fs::File::open(spool_path)
-            .and_then(|file| file.sync_all())
-            .map_err(|source| FetchError::PackWrite {
-                path: pack_file.clone(),
-                source,
-            })?;
+        // whose durable mode is still tempfile's private 0600. Windows rejects
+        // FlushFileBuffers on a read-only handle with ACCESS_DENIED, so open
+        // the spool with write access before syncing.
+        sync_spooled_pack(spool_path).map_err(|source| FetchError::PackWrite {
+            path: pack_file.clone(),
+            source,
+        })?;
         match fs::rename(spool_path, &pack_file) {
             Ok(()) => {
                 spool_guard.disarm();
@@ -14865,6 +14869,14 @@ mod tests {
             list_tmp_pack_files(&pack_dir).is_empty(),
             "sideband-3 error must not leak tmp_pack_* files"
         );
+    }
+
+    #[test]
+    fn sync_spooled_pack_opens_with_write_access() {
+        let temp = tempdir().expect("temporary directory");
+        let spool = temp.path().join("tmp_pack_sync");
+        std::fs::write(&spool, b"pack").expect("write spool");
+        super::sync_spooled_pack(&spool).expect("sync spooled pack");
     }
 
     #[tokio::test]

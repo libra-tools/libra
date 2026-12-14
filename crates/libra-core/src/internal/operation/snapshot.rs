@@ -568,12 +568,13 @@ impl WorkspaceSnapshotter {
         match result {
             Ok(outcome) => {
                 let stored_objects = storage.pending_object_index_batch_count();
-                storage.end_object_index_batch().map_err(|error| {
-                    SnapshotError::MarkerBatchFlush {
+                storage
+                    .end_object_index_batch_replayed()
+                    .await
+                    .map_err(|error| SnapshotError::MarkerBatchFlush {
                         stored_objects,
                         message: error.to_string(),
-                    }
-                })?;
+                    })?;
                 Ok(outcome)
             }
             Err(error) => {

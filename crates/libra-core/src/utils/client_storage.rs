@@ -359,6 +359,54 @@ pub struct ObjectIndexRepairOutcome {
     pub remaining: bool,
 }
 
+#[derive(Debug)]
+enum ObjectIndexRepairError {
+    TransientBusy(String),
+    Permanent(String),
+}
+
+impl ObjectIndexRepairError {
+    fn from_storage_error(
+        error: crate::storage::error::StorageBackendError,
+        message: String,
+    ) -> Self {
+        if error.is_transient_lock_contention() {
+            Self::TransientBusy(message)
+        } else {
+            Self::Permanent(message)
+        }
+    }
+
+    fn from_io_error(error: io::Error, message: String) -> Self {
+        if matches!(
+            error.kind(),
+            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+        ) {
+            Self::TransientBusy(message)
+        } else {
+            Self::Permanent(message)
+        }
+    }
+
+    fn from_sqlite_message(message: String) -> Self {
+        let lower = message.to_ascii_lowercase();
+        if is_sqlite_busy_message(&lower)
+            || lower.contains("database is busy")
+            || lower.contains("sqlite_busy")
+        {
+            Self::TransientBusy(message)
+        } else {
+            Self::Permanent(message)
+        }
+    }
+
+    fn into_message(self) -> String {
+        match self {
+            Self::TransientBusy(message) | Self::Permanent(message) => message,
+        }
+    }
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct PendingObjectIndexUpdate {
@@ -1089,6 +1137,51 @@ fn flush_pending_object_index_batch(key: &Path) -> io::Result<()> {
     Ok(())
 }
 
+fn can_batch_index_update(first: &IndexUpdateMsg, next: &IndexUpdateMsg) -> bool {
+    next.db_path == first.db_path && next.retry_budget.same_budget_as(&first.retry_budget)
+}
+
+fn collect_consumer_batch_from_rx(
+    rx: &mut Receiver<IndexUpdateMsg>,
+    first: IndexUpdateMsg,
+    defer_batching: bool,
+) -> (Vec<IndexUpdateMsg>, Option<IndexUpdateMsg>) {
+    let mut batch = vec![first];
+    let mut pending_next = None;
+    if !defer_batching {
+        while batch.len() < INDEX_REPAIR_MARKER_BATCH {
+            match rx.try_recv() {
+                Ok(next) if can_batch_index_update(&batch[0], &next) => batch.push(next),
+                Ok(other) => {
+                    pending_next = Some(other);
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+    }
+    (batch, pending_next)
+}
+
+fn group_by_retry_budget<T>(
+    items: Vec<T>,
+    budget_of: impl Fn(&T) -> &RetryBudgetHandle,
+) -> Vec<Vec<T>> {
+    let mut groups: Vec<(RetryBudgetHandle, Vec<T>)> = Vec::new();
+    for item in items {
+        let item_budget = budget_of(&item);
+        if let Some((_, group)) = groups
+            .iter_mut()
+            .find(|(group_budget, _)| group_budget.same_budget_as(item_budget))
+        {
+            group.push(item);
+        } else {
+            groups.push((item_budget.clone(), vec![item]));
+        }
+    }
+    groups.into_iter().map(|(_, group)| group).collect()
+}
+
 async fn run_index_update_consumer(mut rx: Receiver<IndexUpdateMsg>) {
     let mut pending_next: Option<IndexUpdateMsg> = None;
     loop {
@@ -1100,26 +1193,15 @@ async fn run_index_update_consumer(mut rx: Receiver<IndexUpdateMsg>) {
             },
         };
 
-        let mut batch = vec![first];
         #[cfg(any(test, feature = "test-support"))]
-        let defer_batching = test_object_index_faults(&batch[0].db_path)
+        let defer_batching = test_object_index_faults(&first.db_path)
             .consumer_delay
             .is_some();
         #[cfg(not(any(test, feature = "test-support")))]
         let defer_batching = false;
 
-        if !defer_batching {
-            while batch.len() < INDEX_REPAIR_MARKER_BATCH {
-                match rx.try_recv() {
-                    Ok(next) if next.db_path == batch[0].db_path => batch.push(next),
-                    Ok(other) => {
-                        pending_next = Some(other);
-                        break;
-                    }
-                    Err(_) => break,
-                }
-            }
-        }
+        let (batch, next_pending) = collect_consumer_batch_from_rx(&mut rx, first, defer_batching);
+        pending_next = next_pending;
 
         // Guards ensure decrement happens on drop (scope exit or panic) for
         // every message in the batch.
@@ -1276,61 +1358,63 @@ async fn apply_queued_index_update_batch(batch: &[IndexUpdateMsg]) {
         return;
     }
 
-    let live_msgs: Vec<&IndexUpdateMsg> = live.iter().map(|(msg, _)| *msg).collect();
-    if let Err(error) = update_object_index_msgs_batch(&db_path, &live_msgs).await {
-        for (msg, _) in &live {
-            record_index_update_failure(msg);
-        }
-        tracing::warn!(
-            "Failed to batch-update {} object_index row(s) in {}: {}",
-            live.len(),
-            db_path.display(),
-            error
-        );
-        return;
-    }
-
-    // Retire every marker whose row just committed, syncing each unique parent
-    // directory at most once when `--sync-data` is enabled.
     let mut parents_to_sync: BTreeMap<PathBuf, Vec<&IndexUpdateMsg>> = BTreeMap::new();
     let sync_data = crate::utils::atomic_write::sync_data_enabled();
-    for (msg, marker_path) in &live {
-        #[cfg(any(test, feature = "test-support"))]
-        if test_object_index_faults(&db_path).marker_retirement_failure {
-            record_index_update_failure(msg);
+    for group in group_by_retry_budget(live, |(msg, _)| &msg.retry_budget) {
+        let group_msgs: Vec<&IndexUpdateMsg> = group.iter().map(|(msg, _)| *msg).collect();
+        if let Err(error) = update_object_index_msgs_batch(&db_path, &group_msgs).await {
+            for (msg, _) in &group {
+                record_index_update_failure(msg);
+            }
             tracing::warn!(
-                "Object index updated for {}, but its repair marker '{}' could not be retired: injected object-index repair marker retirement failure",
-                msg.hash,
-                marker_path.display()
+                "Failed to batch-update {} object_index row(s) in {}: {}",
+                group.len(),
+                db_path.display(),
+                error
             );
             continue;
         }
-        match fs::remove_file(marker_path) {
-            Ok(()) => {
-                if sync_data {
-                    if let Some(parent) = marker_path.parent() {
-                        parents_to_sync
-                            .entry(parent.to_path_buf())
-                            .or_default()
-                            .push(*msg);
-                    } else {
-                        record_index_update_failure(msg);
-                        tracing::warn!(
-                            "Object index repair marker has no parent directory: {}",
-                            marker_path.display()
-                        );
-                    }
-                }
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => {
+
+        // Retire every marker whose row just committed, syncing each unique parent
+        // directory at most once when `--sync-data` is enabled.
+        for (msg, marker_path) in &group {
+            #[cfg(any(test, feature = "test-support"))]
+            if test_object_index_faults(&db_path).marker_retirement_failure {
                 record_index_update_failure(msg);
                 tracing::warn!(
-                    "Object index updated for {}, but its repair marker '{}' could not be retired: {}",
+                    "Object index updated for {}, but its repair marker '{}' could not be retired: injected object-index repair marker retirement failure",
                     msg.hash,
-                    marker_path.display(),
-                    error
+                    marker_path.display()
                 );
+                continue;
+            }
+            match fs::remove_file(marker_path) {
+                Ok(()) => {
+                    if sync_data {
+                        if let Some(parent) = marker_path.parent() {
+                            parents_to_sync
+                                .entry(parent.to_path_buf())
+                                .or_default()
+                                .push(*msg);
+                        } else {
+                            record_index_update_failure(msg);
+                            tracing::warn!(
+                                "Object index repair marker has no parent directory: {}",
+                                marker_path.display()
+                            );
+                        }
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    record_index_update_failure(msg);
+                    tracing::warn!(
+                        "Object index updated for {}, but its repair marker '{}' could not be retired: {}",
+                        msg.hash,
+                        marker_path.display(),
+                        error
+                    );
+                }
             }
         }
     }
@@ -1484,8 +1568,7 @@ fn retry_jitter_seed(attempt: usize) -> u64 {
 #[derive(Clone, Debug)]
 struct RetryBudgetHandle {
     budget_ms: u64,
-    started_at: Arc<std::sync::OnceLock<Instant>>,
-    deadline: Arc<std::sync::OnceLock<Instant>>,
+    spent_us: Arc<AtomicU64>,
 }
 
 impl RetryBudgetHandle {
@@ -1498,46 +1581,61 @@ impl RetryBudgetHandle {
     fn with_budget_ms(budget_ms: u64) -> Self {
         Self {
             budget_ms: budget_ms.min(OBJECT_INDEX_RETRY_BUDGET_MAX_MS),
-            started_at: Arc::new(std::sync::OnceLock::new()),
-            deadline: Arc::new(std::sync::OnceLock::new()),
+            spent_us: Arc::new(AtomicU64::new(0)),
         }
     }
 
-    fn start_if_needed(&self, now: Instant) -> (Instant, Instant) {
-        let started = *self.started_at.get_or_init(|| now);
-        let deadline = *self
-            .deadline
-            .get_or_init(|| started + Duration::from_millis(self.budget_ms));
-        (started, deadline)
+    fn budget_us(&self) -> u64 {
+        self.budget_ms.saturating_mul(1_000)
     }
 
-    fn remaining(&self, now: Instant) -> Duration {
-        let (_, deadline) = self.start_if_needed(now);
-        deadline.saturating_duration_since(now)
+    fn remaining(&self) -> Duration {
+        let spent = self.spent_us.load(Ordering::Relaxed);
+        Duration::from_micros(self.budget_us().saturating_sub(spent))
     }
 
-    fn elapsed(&self, now: Instant) -> Duration {
-        let (started, _) = self.start_if_needed(now);
-        now.saturating_duration_since(started)
+    fn elapsed(&self) -> Duration {
+        Duration::from_micros(self.spent_us.load(Ordering::Relaxed))
+    }
+
+    fn record_sleep(&self, slept: Duration) {
+        let cap = self.budget_us();
+        if cap == 0 || slept.is_zero() {
+            return;
+        }
+        let delta_us = u64::try_from(slept.as_micros())
+            .unwrap_or(cap)
+            .max(1)
+            .min(cap);
+        let _ = self
+            .spent_us
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                Some(cur.saturating_add(delta_us).min(cap))
+            });
     }
 
     fn budget_ms(&self) -> u64 {
         self.budget_ms
     }
 
+    fn same_budget_as(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.spent_us, &other.spent_us)
+    }
+
     #[cfg(test)]
     fn shares_deadline_with(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.deadline, &other.deadline)
+        self.same_budget_as(other)
     }
 }
 
 // Each top-level embedded CLI invocation owns a distinct failure counter and
-// wall-clock retry budget handle. Queue messages clone those handles at enqueue
+// retry sleep-budget handle. Queue messages clone those handles at enqueue
 // time, so a task that finishes after the 60-second foreground budget cannot
 // charge the next invocation, and N objects in one invocation share a single
-// sleep deadline. Direct library callers outside a CLI invocation keep
-// `retry_budget: None` on the global fallback scope so every top-level call
-// gets a fresh deadline and re-reads `LIBRA_OBJECT_INDEX_RETRY_BUDGET_MS`.
+// cumulative backoff budget without charging unrelated foreground runtime. Direct
+// library callers outside a CLI invocation keep `retry_budget: None` on the
+// global fallback scope so every top-level call gets a fresh budget and
+// re-reads `LIBRA_OBJECT_INDEX_RETRY_BUDGET_MS`.
 #[derive(Clone)]
 struct IndexWorkScope {
     failures: Arc<AtomicUsize>,
@@ -2632,6 +2730,26 @@ impl ClientStorage {
         Ok(())
     }
 
+    /// Close the innermost publication batch; at depth 0 persist all
+    /// accumulated markers under one generation lock and replay them
+    /// synchronously in bounded pages without enqueueing background tasks
+    /// that can contend with subsequent foreground database writes.
+    pub async fn end_object_index_batch_replayed(&self) -> io::Result<usize> {
+        if let Some(failure) = self.rejected_failure() {
+            return Err(storage_config_io_error(failure));
+        }
+        if let Some(key) = Self::index_db_path_from_base(&self.base_path) {
+            let done = with_object_index_batch_state(&key, |state| {
+                state.depth = state.depth.saturating_sub(1);
+                state.depth == 0
+            });
+            if done {
+                return self.flush_object_index_batch_replayed().await;
+            }
+        }
+        Ok(0)
+    }
+
     /// Discard the innermost publication batch without publishing. Used on
     /// error paths: nothing was enqueued, so nothing durable is lost; the
     /// stored payloads stay in place and a retry re-registers them via
@@ -2665,6 +2783,14 @@ impl ClientStorage {
 
     /// Persist the pending batch's durable markers and replay them immediately
     /// in bounded pages, without enqueueing one background message per object.
+    ///
+    /// Durable marker persistence fails closed (`Err`), whereas post-persistence
+    /// replay failures (database busy, write-rejection triggers, locked shard
+    /// markers, or pre-existing marker errors) must NOT abort foreground Git
+    /// or operation commands: markers remain on disk, each unrepaired marker is
+    /// attributed to the active invocation's `background_index_failure_count`
+    /// for CLI drain warnings / `--exit-code-on-warning` / fail-closed
+    /// `cloud sync`, and the next repository command preflight replays them.
     pub async fn flush_object_index_batch_replayed(&self) -> io::Result<usize> {
         if let Some(failure) = self.rejected_failure() {
             return Err(storage_config_io_error(failure));
@@ -2677,15 +2803,65 @@ impl ClientStorage {
             return Ok(0);
         }
         let count = msgs.len();
-        persist_index_repair_marker_batch(&msgs).map_err(object_index_marker_registration_error)?;
-        // A transiently locked database is not an `add` failure: the durable
-        // markers remain and the next command's repair preflight retries them.
-        loop {
-            let Ok(outcome) = Self::repair_pending_object_index_updates(&key).await else {
-                break;
-            };
-            if !outcome.remaining {
-                break;
+        let marker_paths = persist_index_repair_marker_batch(&msgs)
+            .map_err(object_index_marker_registration_error)?;
+        // A post-persistence replay failure (busy DB, locked marker shard, or
+        // DB write error) leaves durable repair markers on disk; the caller
+        // succeeds after accounting any unrepaired markers so CLI drain
+        // diagnostics and fail-closed `cloud sync` observe them accurately.
+        let max_pages = count
+            .div_ceil(INDEX_REPAIR_BATCH_SIZE)
+            .saturating_add(1_024);
+        let mut completed_all_pages = false;
+        let mut replay_error: Option<ObjectIndexRepairError> = None;
+        for _ in 0..max_pages {
+            match Self::repair_pending_object_index_updates_with_lock_policy(&key, false).await {
+                Ok(Some(outcome)) if !outcome.remaining => {
+                    completed_all_pages = true;
+                    break;
+                }
+                Ok(Some(outcome)) if outcome.repaired == 0 => break,
+                Ok(Some(_)) => {}
+                Ok(None) => break,
+                Err(error) => {
+                    replay_error = Some(error);
+                    break;
+                }
+            }
+        }
+        if !completed_all_pages {
+            let mut seen_unrepaired: HashSet<&Path> = HashSet::with_capacity(marker_paths.len());
+            let mut unrepaired_count = 0usize;
+            for (msg, marker_path) in msgs.iter().zip(marker_paths.iter()) {
+                let still_pending = !matches!(
+                    fs::symlink_metadata(marker_path),
+                    Err(err) if err.kind() == io::ErrorKind::NotFound
+                );
+                if seen_unrepaired.insert(marker_path.as_path()) && still_pending {
+                    record_index_update_failure(msg);
+                    unrepaired_count += 1;
+                }
+            }
+            if let Some(error) = replay_error {
+                let reason = match error {
+                    ObjectIndexRepairError::TransientBusy(_) => "transient contention",
+                    ObjectIndexRepairError::Permanent(_) => "object-index replay error",
+                };
+                tracing::warn!(
+                    db_path = %key.display(),
+                    batch_size = count,
+                    unrepaired_markers = unrepaired_count,
+                    reason,
+                    error = %error.into_message(),
+                    "Deferred synchronous batch object-index replay; durable repair markers remain pending"
+                );
+            } else if unrepaired_count > 0 {
+                tracing::warn!(
+                    db_path = %key.display(),
+                    batch_size = count,
+                    unrepaired_markers = unrepaired_count,
+                    "Deferred remaining object-index repair markers after bounded replay"
+                );
             }
         }
         Ok(count)
@@ -2752,6 +2928,7 @@ impl ClientStorage {
     ) -> Result<ObjectIndexRepairOutcome, String> {
         Self::repair_pending_object_index_updates_with_lock_policy(db_path, false)
             .await
+            .map_err(ObjectIndexRepairError::into_message)
             .map(|page| page.expect("the blocking variant always replays instead of skipping"))
     }
 
@@ -2763,13 +2940,57 @@ impl ClientStorage {
     pub async fn repair_pending_object_index_updates_if_uncontended(
         db_path: &Path,
     ) -> Result<Option<ObjectIndexRepairOutcome>, String> {
-        Self::repair_pending_object_index_updates_with_lock_policy(db_path, true).await
+        Self::repair_pending_object_index_updates_with_lock_policy(db_path, true)
+            .await
+            .map_err(ObjectIndexRepairError::into_message)
+    }
+
+    async fn load_pending_object_index_page(
+        db_path: &Path,
+        expected_oid_len: usize,
+        skip_when_busy: bool,
+    ) -> Result<Option<PendingObjectIndexPage>, ObjectIndexRepairError> {
+        let load_path = db_path.to_path_buf();
+        let scope = current_index_work_scope();
+        let replay_budget = active_or_fresh_retry_budget();
+        tokio::task::spawn_blocking(move || {
+            let generation_lock = if skip_when_busy {
+                let Some(lock) = try_acquire_index_repair_lock_file(
+                    &index_repair_generation_lock_path(&load_path)?,
+                    "replay",
+                )?
+                else {
+                    return Ok(None);
+                };
+                lock
+            } else {
+                acquire_index_repair_generation_lock(&load_path, "replay")?
+            };
+            load_pending_object_index_updates(
+                &load_path,
+                expected_oid_len,
+                generation_lock,
+                &scope,
+                &replay_budget,
+            )
+            .map(Some)
+        })
+        .await
+        .map_err(|error| {
+            ObjectIndexRepairError::Permanent(format!(
+                "object-index repair marker reader failed: {error}"
+            ))
+        })?
+        .map_err(|error| {
+            let message = format!("failed to read object-index repair markers: {error}");
+            ObjectIndexRepairError::from_io_error(error, message)
+        })
     }
 
     async fn repair_pending_object_index_updates_with_lock_policy(
         db_path: &Path,
         skip_when_busy: bool,
-    ) -> Result<Option<ObjectIndexRepairOutcome>, String> {
+    ) -> Result<Option<ObjectIndexRepairOutcome>, ObjectIndexRepairError> {
         let db_path = db_path.to_path_buf();
         let storage_dir = db_path
             .parent()
@@ -2777,10 +2998,11 @@ impl ClientStorage {
             .unwrap_or_else(|| PathBuf::from("."));
         let backend =
             crate::storage::runtime::detect_repo_backend(&storage_dir).map_err(|err| {
-                format!(
+                let message = format!(
                     "failed to detect repository backend for object index repair at {}: {err}",
                     storage_dir.display()
-                )
+                );
+                ObjectIndexRepairError::from_storage_error(err, message)
             })?;
         match backend {
             crate::storage::StorageBackendKind::Redb => {
@@ -2788,26 +3010,28 @@ impl ClientStorage {
                     crate::storage::runtime::open_repo_config_store_read_only(&storage_dir)
                         .await
                         .map_err(|err| {
-                            format!(
+                            let message = format!(
                                 "failed to open repository config store {} for repair: {err}",
                                 storage_dir.display()
-                            )
+                            );
+                            ObjectIndexRepairError::from_storage_error(err, message)
                         })?;
-                let object_format = crate::internal::config::ConfigKv::get_with_store(
-                    &*config_store,
-                    "core.objectformat",
-                )
-                .await
-                .map_err(|error| {
-                    format!("failed to read core.objectformat for object-index repair: {error}")
-                })?
-                .map(|entry| entry.value)
-                .unwrap_or_else(|| "sha1".to_string());
+                let object_format =
+                    crate::storage::ConfigStore::get(config_store.as_ref(), "core.objectformat")
+                        .await
+                        .map_err(|error| {
+                            let message = format!(
+                                "failed to read core.objectformat for object-index repair: {error}"
+                            );
+                            ObjectIndexRepairError::from_storage_error(error, message)
+                        })?
+                        .map(|entry| entry.value)
+                        .unwrap_or_else(|| "sha1".to_string());
                 let kind = crate::internal::object_format::parse_config_value(object_format.trim())
                     .map_err(|_| {
-                        format!(
+                        ObjectIndexRepairError::Permanent(format!(
                             "unsupported core.objectformat '{object_format}' while validating object-index repair markers"
-                        )
+                        ))
                     })?;
                 let expected_oid_len = match kind {
                     git_internal::hash::HashKind::Sha1 => 40,
@@ -2815,27 +3039,13 @@ impl ClientStorage {
                         64
                     }
                 };
-                let load_path = db_path.clone();
-                let page = tokio::task::spawn_blocking(move || {
-                    let generation_lock = if skip_when_busy {
-                        let Some(lock) = try_acquire_index_repair_lock_file(
-                            &index_repair_generation_lock_path(&load_path)?,
-                            "replay",
-                        )?
-                        else {
-                            return Ok(None);
-                        };
-                        lock
-                    } else {
-                        acquire_index_repair_generation_lock(&load_path, "replay")?
-                    };
-                    load_pending_object_index_updates(&load_path, expected_oid_len, generation_lock)
-                        .map(Some)
-                })
-                .await
-                .map_err(|error| format!("object-index repair marker reader failed: {error}"))?
-                .map_err(|error| format!("failed to read object-index repair markers: {error}"))?;
-                let Some(page) = page else {
+                let Some(page) = Self::load_pending_object_index_page(
+                    &db_path,
+                    expected_oid_len,
+                    skip_when_busy,
+                )
+                .await?
+                else {
                     return Ok(None);
                 };
                 if page.updates.is_empty() {
@@ -2844,21 +3054,24 @@ impl ClientStorage {
                         remaining: page.has_more,
                     }));
                 }
-                let repo_id = crate::internal::config::ConfigKv::get_with_store(
-                    &*config_store,
-                    "libra.repoid",
-                )
-                .await
-                .map_err(|err| format!("failed to read libra.repoid for repair: {err}"))?
-                .map(|e| e.value)
-                .unwrap_or_else(|| "unknown-repo".to_string());
+                let repo_id =
+                    crate::storage::ConfigStore::get(config_store.as_ref(), "libra.repoid")
+                        .await
+                        .map_err(|err| {
+                            let message = format!("failed to read libra.repoid for repair: {err}");
+                            ObjectIndexRepairError::from_storage_error(err, message)
+                        })?
+                        .map(|e| e.value)
+                        .unwrap_or_else(|| "unknown-repo".to_string());
+                drop(config_store);
                 let git_store = crate::storage::runtime::open_git_store_read_write(&storage_dir)
                     .await
                     .map_err(|err| {
-                        format!(
+                        let message = format!(
                             "failed to open repository git store {} for repair: {err}",
                             storage_dir.display()
-                        )
+                        );
+                        ObjectIndexRepairError::from_storage_error(err, message)
                     })?;
                 let created_at = chrono::Utc::now().timestamp();
                 let records: Vec<crate::storage::git_store::ObjectIndexRecord> = page
@@ -2876,15 +3089,18 @@ impl ClientStorage {
                 git_store
                     .upsert_object_index_batch(&records)
                     .await
-                    .map_err(|err| format!("failed to upsert redb object_index batch: {err}"))?;
+                    .map_err(|err| {
+                        let message = format!("failed to upsert redb object_index batch: {err}");
+                        ObjectIndexRepairError::from_storage_error(err, message)
+                    })?;
                 let mut repaired = 0usize;
                 for entry in &page.updates {
                     if let Some(marker_path) = entry.marker_path.as_deref() {
                         retire_index_repair_marker(&db_path, marker_path).map_err(|err| {
-                            format!(
+                            ObjectIndexRepairError::Permanent(format!(
                                 "failed to retire object-index repair marker '{}': {err}",
                                 marker_path.display()
-                            )
+                            ))
                         })?;
                     }
                     repaired += 1;
@@ -2896,13 +3112,22 @@ impl ClientStorage {
             }
             crate::storage::StorageBackendKind::Sqlite => {
                 let db_path_str = db_path.to_str().ok_or_else(|| {
-                    format!(
+                    ObjectIndexRepairError::Permanent(format!(
                         "database path is not valid UTF-8 for object index repair: {}",
                         db_path.display()
-                    )
+                    ))
                 })?;
-                let db_conn =
-                    establish_connection_with_lock_timeout(db_path_str, Duration::from_millis(200))
+                let connect_budget = active_or_fresh_retry_budget();
+                let (db_conn, expected_oid_len) = retry_sqlite_busy_with_budget(
+                    &db_path,
+                    "connection and schema metadata read during object-index repair",
+                    &connect_budget,
+                    !skip_when_busy,
+                    || async {
+                        let db_conn = establish_connection_with_lock_timeout(
+                            db_path_str,
+                            Duration::from_millis(200),
+                        )
                         .await
                         .map_err(|error| {
                             format!(
@@ -2910,34 +3135,26 @@ impl ClientStorage {
                                 db_path.display()
                             )
                         })?;
-                let expected_oid_len = expected_index_repair_oid_len(&db_conn).await?;
-                let load_path = db_path.clone();
-                let page = tokio::task::spawn_blocking(move || {
-                    let generation_lock = if skip_when_busy {
-                        let Some(lock) = try_acquire_index_repair_lock_file(
-                            &index_repair_generation_lock_path(&load_path)?,
-                            "replay",
-                        )?
-                        else {
-                            return Ok(None);
-                        };
-                        lock
-                    } else {
-                        acquire_index_repair_generation_lock(&load_path, "replay")?
-                    };
-                    load_pending_object_index_updates(&load_path, expected_oid_len, generation_lock)
-                        .map(Some)
-                })
+                        let expected_oid_len = expected_index_repair_oid_len(&db_conn).await?;
+                        Ok((db_conn, expected_oid_len))
+                    },
+                )
                 .await
-                .map_err(|error| format!("object-index repair marker reader failed: {error}"))?
-                .map_err(|error| format!("failed to read object-index repair markers: {error}"))?;
-                let Some(page) = page else {
+                .map_err(ObjectIndexRepairError::from_sqlite_message)?;
+                let Some(page) = Self::load_pending_object_index_page(
+                    &db_path,
+                    expected_oid_len,
+                    skip_when_busy,
+                )
+                .await?
+                else {
                     // Generation lock busy: this replay was deliberately skipped.
                     return Ok(None);
                 };
                 apply_pending_object_index_page(&db_conn, &db_path, page)
                     .await
                     .map(Some)
+                    .map_err(ObjectIndexRepairError::from_sqlite_message)
             }
         }
     }
@@ -4718,10 +4935,7 @@ async fn read_config_env_value_once(
                     crate::storage::runtime::open_repo_config_store_read_only(parent)
                         .await
                         .map_err(|error| ConfigReadFailure {
-                            busy: matches!(
-                                error,
-                                crate::storage::error::StorageBackendError::WriteLockBusy { .. }
-                            ),
+                            busy: error.is_transient_lock_contention(),
                             message: format!(
                                 "failed to connect to local config '{}': {error}",
                                 db_path.display()
@@ -4963,6 +5177,51 @@ async fn expected_index_repair_oid_len(db_conn: &DatabaseConnection) -> Result<u
     })
 }
 
+async fn retry_sqlite_busy_with_budget<T, F, Fut>(
+    db_path: &Path,
+    stage: &'static str,
+    budget: &RetryBudgetHandle,
+    allow_retry: bool,
+    mut op: F,
+) -> Result<T, String>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, String>>,
+{
+    let mut attempt: usize = 0;
+    loop {
+        attempt += 1;
+        match op().await {
+            Ok(value) => return Ok(value),
+            Err(error) => {
+                if !allow_retry || !is_sqlite_busy_message(&error) {
+                    return Err(error);
+                }
+                let remaining = budget.remaining();
+                if remaining.is_zero() {
+                    return Err(error);
+                }
+                let delay = compute_object_index_retry_delay(
+                    attempt,
+                    retry_jitter_seed(attempt),
+                    remaining,
+                );
+                tracing::debug!(
+                    db_path = %db_path.display(),
+                    stage,
+                    attempt,
+                    delay_ms = delay.as_millis() as u64,
+                    error = %error,
+                    "Retrying object-index repair step after transient SQLite lock"
+                );
+                let sleep_started = Instant::now();
+                tokio::time::sleep(delay).await;
+                budget.record_sleep(sleep_started.elapsed().max(delay));
+            }
+        }
+    }
+}
+
 /// Apply one loaded replay page to the object index, retiring each durable
 /// marker after its row update commits. Shared by the blocking and the
 /// uncontended preflight variants.
@@ -4981,12 +5240,19 @@ async fn apply_pending_object_index_page(
     if test_object_index_faults(db_path).update_failure {
         return Err("injected object index update failure".to_string());
     }
-    let repo_id = resolve_repo_id_for_index(db_conn).await?;
     let replay_budget = page
         .updates
         .first()
         .map(|msg| msg.retry_budget.clone())
         .unwrap_or_else(active_or_fresh_retry_budget);
+    let repo_id = retry_sqlite_busy_with_budget(
+        db_path,
+        "repo_id resolution during object-index repair",
+        &replay_budget,
+        true,
+        || resolve_repo_id_for_index(db_conn),
+    )
+    .await?;
     let mut repaired = 0;
     for batch in page.updates.chunks(INDEX_REPAIR_BATCH_SIZE) {
         update_object_index_batch_with_budget(db_conn, db_path, &repo_id, batch, &replay_budget)
@@ -5014,6 +5280,8 @@ fn load_pending_object_index_updates(
     db_path: &Path,
     expected_oid_len: usize,
     generation_lock: ObjectIndexRepairLock,
+    scope: &IndexWorkScope,
+    replay_budget: &RetryBudgetHandle,
 ) -> io::Result<PendingObjectIndexPage> {
     scavenge_index_repair_staging(db_path)?;
     let marker_dir = db_path
@@ -5142,7 +5410,6 @@ fn load_pending_object_index_updates(
     }
     marker_paths.sort_by(|left, right| left.0.cmp(&right.0));
 
-    let replay_budget = active_or_fresh_retry_budget();
     let mut pending = Vec::with_capacity(marker_paths.len());
     for (marker_path, marker_lock) in marker_paths {
         let mut file = match fs::File::open(&marker_path) {
@@ -5190,8 +5457,8 @@ fn load_pending_object_index_updates(
             db_path: db_path.to_path_buf(),
             marker_path: Some(marker_path),
             _marker_lock: Some(marker_lock),
-            failure_counter: current_index_failure_counter(),
-            pending_counter: current_index_pending_counter(),
+            failure_counter: Arc::clone(&scope.failures),
+            pending_counter: Arc::clone(&scope.pending),
             retry_budget: replay_budget.clone(),
         });
     }
@@ -5367,8 +5634,7 @@ async fn update_object_index_batch_with_budget<T: std::borrow::Borrow<IndexUpdat
                 if error.starts_with("object-index database disappeared during durable repair:") {
                     return Err(error);
                 }
-                let now = Instant::now();
-                let remaining = budget.remaining(now);
+                let remaining = budget.remaining();
                 if remaining.is_zero() {
                     let failed_markers = updates
                         .iter()
@@ -5377,7 +5643,7 @@ async fn update_object_index_batch_with_budget<T: std::borrow::Borrow<IndexUpdat
                     tracing::warn!(
                         db_path = %db_path.display(),
                         attempts = attempt,
-                        elapsed_ms = budget.elapsed(now).as_millis() as u64,
+                        elapsed_ms = budget.elapsed().as_millis() as u64,
                         budget_ms = budget.budget_ms(),
                         failed_objects = updates.len(),
                         failed_markers,
@@ -5399,7 +5665,9 @@ async fn update_object_index_batch_with_budget<T: std::borrow::Borrow<IndexUpdat
                     error = %error,
                     "Retrying durable object-index repair batch after transient failure"
                 );
+                let sleep_started = Instant::now();
                 tokio::time::sleep(delay).await;
+                budget.record_sleep(sleep_started.elapsed().max(delay));
             }
         }
     }
@@ -5424,30 +5692,45 @@ async fn resolve_repo_id_for_index(db_conn: &DatabaseConnection) -> Result<Strin
     }
 }
 
-async fn update_object_index_msgs_batch(
+trait ObjectIndexBatchRunner {
+    fn run_batch<'a>(
+        &'a mut self,
+        db_path: &'a Path,
+        updates: &'a [&'a IndexUpdateMsg],
+    ) -> impl std::future::Future<Output = Result<(), String>> + Send + 'a;
+}
+
+struct LiveObjectIndexBatchRunner;
+
+impl ObjectIndexBatchRunner for LiveObjectIndexBatchRunner {
+    fn run_batch<'a>(
+        &'a mut self,
+        db_path: &'a Path,
+        updates: &'a [&'a IndexUpdateMsg],
+    ) -> impl std::future::Future<Output = Result<(), String>> + Send + 'a {
+        update_object_index_msgs_batch_once(db_path, updates)
+    }
+}
+
+async fn retry_object_index_msgs_single_budget<R>(
     db_path: &Path,
     updates: &[&IndexUpdateMsg],
-) -> Result<(), String> {
+    budget: &RetryBudgetHandle,
+    runner: &mut R,
+) -> Result<(), String>
+where
+    R: ObjectIndexBatchRunner + Send,
+{
     if updates.is_empty() {
         return Ok(());
     }
-    #[cfg(any(test, feature = "test-support"))]
-    if test_object_index_faults(db_path).update_failure {
-        return Err("injected object index update failure".to_string());
-    }
-
-    let budget = updates
-        .first()
-        .map(|msg| msg.retry_budget.clone())
-        .unwrap_or_else(active_or_fresh_retry_budget);
     let mut attempt: usize = 0;
     loop {
         attempt += 1;
-        match update_object_index_msgs_batch_once(db_path, updates).await {
+        match runner.run_batch(db_path, updates).await {
             Ok(()) => return Ok(()),
             Err(err) => {
-                let now = Instant::now();
-                let remaining = budget.remaining(now);
+                let remaining = budget.remaining();
                 if remaining.is_zero() {
                     let failed_markers = updates
                         .iter()
@@ -5456,7 +5739,7 @@ async fn update_object_index_msgs_batch(
                     tracing::warn!(
                         db_path = %db_path.display(),
                         attempts = attempt,
-                        elapsed_ms = budget.elapsed(now).as_millis() as u64,
+                        elapsed_ms = budget.elapsed().as_millis() as u64,
                         budget_ms = budget.budget_ms(),
                         failed_objects = updates.len(),
                         failed_markers,
@@ -5478,10 +5761,65 @@ async fn update_object_index_msgs_batch(
                     error = %err,
                     "Retrying batched object index update after transient failure"
                 );
+                let sleep_started = Instant::now();
                 tokio::time::sleep(delay).await;
+                budget.record_sleep(sleep_started.elapsed().max(delay));
             }
         }
     }
+}
+
+async fn retry_object_index_msgs_by_budget<R>(
+    db_path: &Path,
+    updates: &[&IndexUpdateMsg],
+    runner: &mut R,
+) -> Result<(), String>
+where
+    R: ObjectIndexBatchRunner + Send,
+{
+    let Some(first) = updates.first() else {
+        return Ok(());
+    };
+    if updates
+        .iter()
+        .all(|msg| msg.retry_budget.same_budget_as(&first.retry_budget))
+    {
+        return retry_object_index_msgs_single_budget(
+            db_path,
+            updates,
+            &first.retry_budget,
+            runner,
+        )
+        .await;
+    }
+
+    let mut first_err: Option<String> = None;
+    for group in group_by_retry_budget(updates.to_vec(), |msg| &msg.retry_budget) {
+        let group_budget = group[0].retry_budget.clone();
+        if let Err(err) =
+            retry_object_index_msgs_single_budget(db_path, &group, &group_budget, runner).await
+            && first_err.is_none()
+        {
+            first_err = Some(err);
+        }
+    }
+    first_err.map_or(Ok(()), Err)
+}
+
+async fn update_object_index_msgs_batch(
+    db_path: &Path,
+    updates: &[&IndexUpdateMsg],
+) -> Result<(), String> {
+    if updates.is_empty() {
+        return Ok(());
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    if test_object_index_faults(db_path).update_failure {
+        return Err("injected object index update failure".to_string());
+    }
+
+    let mut runner = LiveObjectIndexBatchRunner;
+    retry_object_index_msgs_by_budget(db_path, updates, &mut runner).await
 }
 
 async fn update_object_index_msgs_batch_once(
@@ -5605,14 +5943,13 @@ async fn update_object_index_with_budget(
         match update_object_index_once(db_path, o_id, o_type, o_size).await {
             Ok(()) => return Ok(()),
             Err(err) => {
-                let now = Instant::now();
-                let remaining = budget.remaining(now);
+                let remaining = budget.remaining();
                 if remaining.is_zero() {
                     tracing::warn!(
                         db_path = %db_path.display(),
                         object_id = o_id,
                         attempts = attempt,
-                        elapsed_ms = budget.elapsed(now).as_millis() as u64,
+                        elapsed_ms = budget.elapsed().as_millis() as u64,
                         budget_ms = budget.budget_ms(),
                         failed_objects = 1usize,
                         failed_markers = 1usize,
@@ -5635,7 +5972,9 @@ async fn update_object_index_with_budget(
                     error = %err,
                     "Retrying object index update after transient failure"
                 );
+                let sleep_started = Instant::now();
                 tokio::time::sleep(delay).await;
+                budget.record_sleep(sleep_started.elapsed().max(delay));
             }
         }
     }
@@ -5822,9 +6161,10 @@ async fn update_object_index_once(
 #[cfg(test)]
 mod tests {
     use std::{
+        collections::HashMap,
         ffi::OsString,
         fs,
-        path::PathBuf,
+        path::{Path, PathBuf},
         sync::{
             Arc,
             atomic::{AtomicUsize, Ordering},
@@ -10518,14 +10858,14 @@ mod tests {
             "distinct invocations must have distinct deadline handles"
         );
 
-        // Exhausting scope A's deadline must not affect scope B.
+        // Exhausting scope A's budget must not affect scope B.
         super::ACTIVE_INDEX_WORK_SCOPE
             .scope(
                 super::IndexWorkScope::for_invocation_with_budget(budget_a.clone()),
                 async {
                     let h = super::active_or_fresh_retry_budget();
                     assert!(h.shares_deadline_with(&budget_a));
-                    assert_eq!(h.remaining(Instant::now()), Duration::ZERO);
+                    assert_eq!(h.remaining(), Duration::ZERO);
                 },
             )
             .await;
@@ -10537,12 +10877,38 @@ mod tests {
                     let h = super::active_or_fresh_retry_budget();
                     assert!(h.shares_deadline_with(&budget_b));
                     assert!(
-                        h.remaining(Instant::now()) > Duration::from_secs(4),
+                        h.remaining() > Duration::from_secs(4),
                         "second invocation must start with a fresh budget"
                     );
                 },
             )
             .await;
+    }
+
+    #[test]
+    fn object_index_retry_budget_counts_retry_sleep_not_unrelated_foreground_time() {
+        let budget = super::RetryBudgetHandle::with_budget_ms(200);
+        let cloned = budget.clone();
+        assert!(budget.shares_deadline_with(&cloned));
+
+        budget.record_sleep(Duration::from_millis(50));
+        assert_eq!(budget.remaining(), Duration::from_millis(150));
+
+        // Foreground command work longer than the full 200ms retry budget must
+        // not consume retry sleep budget before later objects flush/enqueue.
+        std::thread::sleep(Duration::from_millis(220));
+        assert_eq!(
+            budget.remaining(),
+            Duration::from_millis(150),
+            "unrelated foreground elapsed time must not shrink retry sleep budget"
+        );
+        assert_eq!(cloned.remaining(), Duration::from_millis(150));
+
+        budget.record_sleep(Duration::from_millis(150));
+        assert_eq!(budget.remaining(), Duration::ZERO);
+        assert_eq!(cloned.remaining(), Duration::ZERO);
+        assert_eq!(budget.elapsed(), Duration::from_millis(200));
+        assert_eq!(cloned.elapsed(), Duration::from_millis(200));
     }
 
     #[test]
@@ -10559,35 +10925,42 @@ mod tests {
         );
     }
 
+    fn make_test_index_update_msg(
+        hash: &str,
+        db_path: &Path,
+        retry_budget: super::RetryBudgetHandle,
+    ) -> super::IndexUpdateMsg {
+        super::IndexUpdateMsg {
+            hash: hash.to_string(),
+            obj_type: "blob".to_string(),
+            size: 10,
+            db_path: db_path.to_path_buf(),
+            marker_path: None,
+            _marker_lock: None,
+            failure_counter: super::current_index_failure_counter(),
+            pending_counter: super::current_index_pending_counter(),
+            retry_budget,
+        }
+    }
+
     #[tokio::test]
     async fn object_index_queue_message_carries_enqueue_budget() {
         let invocation_budget = super::RetryBudgetHandle::with_budget_ms(1_500);
+        let db_path = PathBuf::from("/tmp/fake.db");
         super::ACTIVE_INDEX_WORK_SCOPE
             .scope(
                 super::IndexWorkScope::for_invocation_with_budget(invocation_budget.clone()),
                 async {
-                    let msg1 = super::IndexUpdateMsg {
-                        hash: "0123456789abcdef0123456789abcdef01234567".to_string(),
-                        obj_type: "blob".to_string(),
-                        size: 10,
-                        db_path: PathBuf::from("/tmp/fake.db"),
-                        marker_path: None,
-                        _marker_lock: None,
-                        failure_counter: super::current_index_failure_counter(),
-                        pending_counter: super::current_index_pending_counter(),
-                        retry_budget: super::active_or_fresh_retry_budget(),
-                    };
-                    let msg2 = super::IndexUpdateMsg {
-                        hash: "abcdef0123456789abcdef0123456789abcdef01".to_string(),
-                        obj_type: "blob".to_string(),
-                        size: 12,
-                        db_path: PathBuf::from("/tmp/fake.db"),
-                        marker_path: None,
-                        _marker_lock: None,
-                        failure_counter: super::current_index_failure_counter(),
-                        pending_counter: super::current_index_pending_counter(),
-                        retry_budget: super::active_or_fresh_retry_budget(),
-                    };
+                    let msg1 = make_test_index_update_msg(
+                        "0123456789abcdef0123456789abcdef01234567",
+                        &db_path,
+                        super::active_or_fresh_retry_budget(),
+                    );
+                    let msg2 = make_test_index_update_msg(
+                        "abcdef0123456789abcdef0123456789abcdef01",
+                        &db_path,
+                        super::active_or_fresh_retry_budget(),
+                    );
                     assert!(
                         msg1.retry_budget.shares_deadline_with(&invocation_budget),
                         "enqueued message must share the invoking scope's Arc deadline"
@@ -10599,5 +10972,712 @@ mod tests {
                 },
             )
             .await;
+    }
+
+    #[tokio::test]
+    async fn object_index_consumer_batching_splits_distinct_retry_budgets() {
+        let db_path = PathBuf::from("/tmp/same-repo.db");
+        let budget_a = super::RetryBudgetHandle::with_budget_ms(1_000);
+        let budget_b = super::RetryBudgetHandle::with_budget_ms(1_000);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+
+        for (hash, budget) in [
+            ("a111111111111111111111111111111111111111", budget_a.clone()),
+            ("a222222222222222222222222222222222222222", budget_a.clone()),
+            ("b111111111111111111111111111111111111111", budget_b),
+            ("a333333333333333333333333333333333333333", budget_a),
+        ] {
+            tx.send(make_test_index_update_msg(hash, &db_path, budget))
+                .await
+                .expect("send message");
+        }
+        drop(tx);
+
+        let first_a = rx.recv().await.expect("first A message");
+        let (batch1, pending1) = super::collect_consumer_batch_from_rx(&mut rx, first_a, false);
+        assert_eq!(
+            batch1
+                .iter()
+                .map(|msg| msg.hash.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "a111111111111111111111111111111111111111",
+                "a222222222222222222222222222222222222222",
+            ]
+        );
+        let first_b = pending1.expect("B message queued as pending_next");
+        assert_eq!(first_b.hash, "b111111111111111111111111111111111111111");
+
+        let (batch2, pending2) = super::collect_consumer_batch_from_rx(&mut rx, first_b, false);
+        assert_eq!(
+            batch2
+                .iter()
+                .map(|msg| msg.hash.as_str())
+                .collect::<Vec<_>>(),
+            vec!["b111111111111111111111111111111111111111"]
+        );
+        let trailing_a = pending2.expect("trailing A message queued as pending_next");
+        assert_eq!(trailing_a.hash, "a333333333333333333333333333333333333333");
+
+        let (batch3, pending3) = super::collect_consumer_batch_from_rx(&mut rx, trailing_a, false);
+        assert_eq!(
+            batch3
+                .iter()
+                .map(|msg| msg.hash.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a333333333333333333333333333333333333333"]
+        );
+        assert!(pending3.is_none());
+    }
+
+    struct FailFirstAttemptRunner {
+        attempts: HashMap<String, usize>,
+        succeeded: Vec<String>,
+    }
+
+    impl FailFirstAttemptRunner {
+        fn new() -> Self {
+            Self {
+                attempts: HashMap::new(),
+                succeeded: Vec::new(),
+            }
+        }
+    }
+
+    impl super::ObjectIndexBatchRunner for FailFirstAttemptRunner {
+        async fn run_batch<'a>(
+            &'a mut self,
+            _db_path: &'a Path,
+            updates: &'a [&'a super::IndexUpdateMsg],
+        ) -> Result<(), String> {
+            let mut group_attempt = 0usize;
+            for msg in updates {
+                let count = self.attempts.entry(msg.hash.clone()).or_default();
+                *count += 1;
+                group_attempt = group_attempt.max(*count);
+            }
+            if group_attempt == 1 {
+                Err("database is locked".to_string())
+            } else {
+                for msg in updates {
+                    self.succeeded.push(msg.hash.clone());
+                }
+                Ok(())
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn object_index_mixed_retry_budget_batch_does_not_starve_fresh_handle() {
+        let db_path = PathBuf::from("/tmp/mixed-budget.db");
+        let exhausted = super::RetryBudgetHandle::with_budget_ms(0);
+        let fresh = super::RetryBudgetHandle::with_budget_ms(500);
+        let msg_exhausted = make_test_index_update_msg(
+            "1111111111111111111111111111111111111111",
+            &db_path,
+            exhausted.clone(),
+        );
+        let msg_fresh = make_test_index_update_msg(
+            "2222222222222222222222222222222222222222",
+            &db_path,
+            fresh.clone(),
+        );
+
+        let mut mixed_runner = FailFirstAttemptRunner::new();
+        let mixed_err = super::retry_object_index_msgs_by_budget(
+            &db_path,
+            &[&msg_exhausted, &msg_fresh],
+            &mut mixed_runner,
+        )
+        .await;
+
+        assert!(
+            mixed_err.is_err(),
+            "exhausted budget group must report its failure"
+        );
+        assert_eq!(
+            mixed_runner.attempts.get(&msg_exhausted.hash).copied(),
+            Some(1)
+        );
+        assert_eq!(mixed_runner.attempts.get(&msg_fresh.hash).copied(), Some(2));
+        assert_eq!(mixed_runner.succeeded, vec![msg_fresh.hash.clone()]);
+        assert_eq!(exhausted.elapsed(), Duration::ZERO);
+        assert!(fresh.elapsed() > Duration::ZERO);
+
+        let fresh_a = super::RetryBudgetHandle::with_budget_ms(500);
+        let fresh_b = super::RetryBudgetHandle::with_budget_ms(500);
+        let msg_a = make_test_index_update_msg(
+            "3333333333333333333333333333333333333333",
+            &db_path,
+            fresh_a.clone(),
+        );
+        let msg_b = make_test_index_update_msg(
+            "4444444444444444444444444444444444444444",
+            &db_path,
+            fresh_b.clone(),
+        );
+        let mut fresh_runner = FailFirstAttemptRunner::new();
+        let both_ok = super::retry_object_index_msgs_by_budget(
+            &db_path,
+            &[&msg_a, &msg_b],
+            &mut fresh_runner,
+        )
+        .await;
+        assert!(
+            both_ok.is_ok(),
+            "two fresh handles must both retry and succeed: {both_ok:?}"
+        );
+        assert_eq!(fresh_runner.attempts.get(&msg_a.hash).copied(), Some(2));
+        assert_eq!(fresh_runner.attempts.get(&msg_b.hash).copied(), Some(2));
+        assert!(fresh_a.elapsed() > Duration::ZERO);
+        assert!(fresh_b.elapsed() > Duration::ZERO);
+    }
+
+    #[tokio::test]
+    async fn nested_end_object_index_batch_replayed_defers_until_outermost_and_retires_markers() {
+        let storage = tempdir().expect("create storage dir");
+        let db_path = storage.path().join(crate::utils::util::DATABASE);
+        let db_conn = db::create_database(
+            db_path
+                .to_str()
+                .expect("temporary database path should be UTF-8"),
+        )
+        .await
+        .expect("create database");
+        ConfigKv::set_with_conn(&db_conn, "libra.repoid", "nested-replayed-repo", false)
+            .await
+            .expect("set repo id");
+        let objects = storage.path().join("objects");
+        fs::create_dir_all(&objects).expect("create object directory");
+        let client = ClientStorage::try_init_local(objects).expect("storage");
+
+        let publications_before = super::batched_marker_publication_count(&db_path);
+        ClientStorage::with_background_index_failure_scope(async {
+            let failures_before = ClientStorage::background_index_failure_count();
+            client.begin_object_index_batch();
+            client.begin_object_index_batch();
+            let mut oids = Vec::new();
+            for index in 0..5 {
+                let blob = Blob::from_content(&format!("nested replayed payload {index}"));
+                oids.push(blob.id.to_string());
+                client
+                    .put(&blob.id, &blob.data, blob.get_type())
+                    .expect("store object inside nested batch");
+            }
+            let inner = client
+                .end_object_index_batch_replayed()
+                .await
+                .expect("inner batch close returns Ok(0)");
+            assert_eq!(inner, 0, "inner close must defer publication until depth 0");
+            assert_eq!(
+                super::batched_marker_publication_count(&db_path) - publications_before,
+                0,
+                "inner close must not publish markers yet"
+            );
+            assert_eq!(
+                super::count_pending_object_index_repair_markers(storage.path()),
+                0
+            );
+            assert_eq!(
+                object_index::Entity::find()
+                    .filter(object_index::Column::RepoId.eq("nested-replayed-repo"))
+                    .count(&db_conn)
+                    .await
+                    .expect("count rows after inner close"),
+                0
+            );
+            assert_eq!(
+                super::current_index_pending_counter().load(super::Ordering::SeqCst),
+                0,
+                "synchronous replay path must not enqueue background tasks on inner close"
+            );
+
+            let outer = client
+                .end_object_index_batch_replayed()
+                .await
+                .expect("outer batch close publishes and replays synchronously");
+            assert_eq!(outer, 5);
+            assert_eq!(
+                super::batched_marker_publication_count(&db_path) - publications_before,
+                1,
+                "outer close must publish once under one generation lock"
+            );
+            assert_eq!(
+                super::count_pending_object_index_repair_markers(storage.path()),
+                0,
+                "all durable markers must be retired immediately after outer close"
+            );
+            assert_eq!(
+                super::current_index_pending_counter().load(super::Ordering::SeqCst),
+                0,
+                "outer close must not enqueue background index tasks"
+            );
+            assert_eq!(
+                ClientStorage::background_index_failure_count(),
+                failures_before,
+                "clean synchronous replay must record zero failures"
+            );
+            for oid in oids {
+                let row = object_index::Entity::find()
+                    .filter(object_index::Column::RepoId.eq("nested-replayed-repo"))
+                    .filter(object_index::Column::OId.eq(&oid))
+                    .one(&db_conn)
+                    .await
+                    .expect("query object_index without waiting for background tasks");
+                assert!(
+                    row.is_some(),
+                    "object {oid} must already be committed synchronously"
+                );
+            }
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn flush_object_index_batch_replayed_records_non_busy_replay_failures_without_aborting_command()
+     {
+        let storage = tempdir().expect("create storage dir");
+        let db_path = storage.path().join(crate::utils::util::DATABASE);
+        let db_conn = db::create_database(
+            db_path
+                .to_str()
+                .expect("temporary database path should be UTF-8"),
+        )
+        .await
+        .expect("create database");
+        ConfigKv::set_with_conn(&db_conn, "libra.repoid", "non-busy-replay-repo", false)
+            .await
+            .expect("set repo id");
+        let objects = storage.path().join("objects");
+        fs::create_dir_all(&objects).expect("create object directory");
+        let client = ClientStorage::try_init_local(objects).expect("storage");
+
+        ClientStorage::with_background_index_failure_scope(async {
+            // 1. Post-persistence DB/update faults must NOT abort foreground Git/operation
+            // commands; instead durable markers stay on disk and each unrepaired marker
+            // increments `background_index_failure_count` for CLI/cloud diagnostics.
+            let failures_before = ClientStorage::background_index_failure_count();
+            client.begin_object_index_batch();
+            for index in 0..2 {
+                let blob = Blob::from_content(&format!("faulted replay payload {index}"));
+                client
+                    .put(&blob.id, &blob.data, blob.get_type())
+                    .expect("store object inside faulted batch");
+            }
+            let replayed = {
+                let _faults = super::install_test_object_index_faults(
+                    &db_path,
+                    super::ObjectIndexTestFaults {
+                        update_failure: true,
+                        ..Default::default()
+                    },
+                );
+                client
+                    .end_object_index_batch_replayed()
+                    .await
+                    .expect("post-persistence update failure must not abort foreground command")
+            };
+            assert_eq!(replayed, 2);
+            assert_eq!(
+                ClientStorage::background_index_failure_count(),
+                failures_before + 2,
+                "both unrepaired markers must be recorded in invocation failure count"
+            );
+            assert_eq!(
+                super::count_pending_object_index_repair_markers(storage.path()),
+                2,
+                "durable markers must stay on disk when replay fails"
+            );
+            let recovered = ClientStorage::repair_pending_object_index_updates(&db_path)
+                .await
+                .expect("repair succeeds once fault clears");
+            assert_eq!(recovered.repaired, 2);
+            assert_eq!(
+                super::count_pending_object_index_repair_markers(storage.path()),
+                0
+            );
+
+            // 2. Malformed pre-existing markers also defer cleanly without aborting
+            // foreground writes, record the unrepaired batch item, keep markers intact,
+            // and still cause strict blocking repair (`cloud sync`) to fail closed.
+            let marker_dir = storage.path().join(super::INDEX_REPAIR_MARKER_DIR);
+            fs::create_dir_all(&marker_dir).expect("create marker dir");
+            let broken_marker = marker_dir.join("broken.json");
+            fs::write(&broken_marker, b"{}").expect("write malformed marker");
+            let failures_before_broken = ClientStorage::background_index_failure_count();
+            client.begin_object_index_batch();
+            let blob = Blob::from_content("valid payload alongside broken marker");
+            client
+                .put(&blob.id, &blob.data, blob.get_type())
+                .expect("store valid object");
+            let queued = client.end_object_index_batch_replayed().await.expect(
+                "malformed marker during replay must defer instead of aborting foreground command",
+            );
+            assert_eq!(queued, 1);
+            assert_eq!(
+                ClientStorage::background_index_failure_count(),
+                failures_before_broken + 1,
+                "unrepaired valid marker must be recorded in invocation failure count"
+            );
+            let valid_marker = marker_dir.join(format!("{}.blob.json", blob.id));
+            assert!(
+                valid_marker.is_file(),
+                "valid durable marker must remain on disk alongside malformed marker"
+            );
+            let broken_err = ClientStorage::repair_pending_object_index_updates(&db_path)
+                .await
+                .expect_err("strict blocking preflight repair (cloud sync) must still fail closed");
+            assert!(
+                broken_err.contains("invalid object-index repair marker filename"),
+                "unexpected malformed marker error: {broken_err}"
+            );
+        })
+        .await;
+    }
+
+    #[cfg(feature = "storage-sqlite")]
+    #[tokio::test]
+    #[serial(cwd, env)]
+    async fn flush_object_index_batch_replayed_defers_when_sqlite_database_is_busy() {
+        let _retry_budget = ScopedEnvVar::set("LIBRA_OBJECT_INDEX_RETRY_BUDGET_MS", "0");
+        let repo = tempdir().expect("create repo dir");
+        let storage_dir = repo.path().join(".libra");
+        fs::create_dir_all(&storage_dir).expect("create .libra");
+        let db_path = storage_dir.join(crate::utils::util::DATABASE);
+        let db_conn = db::create_database(
+            db_path
+                .to_str()
+                .expect("temporary database path should be UTF-8"),
+        )
+        .await
+        .expect("create database");
+        ConfigKv::set_with_conn(&db_conn, "libra.repoid", "sqlite-busy-replay-repo", false)
+            .await
+            .expect("set repo id");
+        let objects = storage_dir.join("objects");
+        fs::create_dir_all(&objects).expect("create object directory");
+        let client = ClientStorage::try_init_local(objects).expect("storage");
+
+        let release = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let release_clone = Arc::clone(&release);
+        let busy_probe = repo.path().join("busy-probe");
+        fs::create_dir_all(&busy_probe).expect("create busy probe dir");
+        let locker = hold_repository_write_lock(repo.path(), move || {
+            release_clone.load(super::Ordering::SeqCst)
+        });
+
+        ClientStorage::with_background_index_failure_scope(async {
+            let failures_before = ClientStorage::background_index_failure_count();
+            client.begin_object_index_batch();
+            let mut oids = Vec::new();
+            for index in 0..2 {
+                let blob = Blob::from_content(&format!("sqlite busy payload {index}"));
+                oids.push(blob.id.to_string());
+                client
+                    .put(&blob.id, &blob.data, blob.get_type())
+                    .expect("store object while database write lock is held");
+            }
+            let queued = client
+                .end_object_index_batch_replayed()
+                .await
+                .expect("transient SQLite busy must defer cleanly and return Ok(count)");
+            assert_eq!(queued, 2);
+            assert_eq!(
+                ClientStorage::background_index_failure_count(),
+                failures_before + 2,
+                "both SQLite busy deferred markers must increment failure count"
+            );
+            assert_eq!(
+                super::count_pending_object_index_repair_markers(&storage_dir),
+                2,
+                "transient SQLite busy must retain durable markers for preflight replay"
+            );
+
+            release.store(true, super::Ordering::SeqCst);
+            locker.join().expect("join locker thread");
+            let outcome = ClientStorage::repair_pending_object_index_updates(&db_path)
+                .await
+                .expect("repair deferred markers once SQLite lock releases");
+            assert_eq!(outcome.repaired, 2);
+            assert_eq!(
+                super::count_pending_object_index_repair_markers(&storage_dir),
+                0
+            );
+            for oid in oids {
+                assert!(
+                    object_index::Entity::find()
+                        .filter(object_index::Column::RepoId.eq("sqlite-busy-replay-repo"))
+                        .filter(object_index::Column::OId.eq(&oid))
+                        .one(&db_conn)
+                        .await
+                        .expect("query object_index after deferred replay")
+                        .is_some()
+                );
+            }
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn flush_object_index_batch_replayed_stops_immediately_on_zero_progress_locked_markers() {
+        let storage = tempdir().expect("create storage dir");
+        let db_path = storage.path().join(crate::utils::util::DATABASE);
+        let db_conn = db::create_database(
+            db_path
+                .to_str()
+                .expect("temporary database path should be UTF-8"),
+        )
+        .await
+        .expect("create database");
+        ConfigKv::set_with_conn(&db_conn, "libra.repoid", "zero-progress-replay-repo", false)
+            .await
+            .expect("set repo id");
+        let objects = storage.path().join("objects");
+        fs::create_dir_all(&objects).expect("create object directory");
+        let client = ClientStorage::try_init_local(objects).expect("storage");
+
+        ClientStorage::with_background_index_failure_scope(async {
+            let locked_blob = Blob::from_content("locked shard payload");
+            let locked_oid = locked_blob.id.to_string();
+            let mut unlocked_index = 0usize;
+            let unlocked_blob = loop {
+                let candidate =
+                    Blob::from_content(&format!("unlocked shard payload {unlocked_index}"));
+                let candidate_oid = candidate.id.to_string();
+                if super::index_repair_lock_shard(&candidate_oid).unwrap()
+                    != super::index_repair_lock_shard(&locked_oid).unwrap()
+                {
+                    break candidate;
+                }
+                unlocked_index += 1;
+            };
+            let unlocked_oid = unlocked_blob.id.to_string();
+
+            let shard_lock =
+                super::acquire_index_repair_lock(&db_path, &locked_oid, "test-writer")
+                    .expect("hold shard lock for locked blob");
+
+            let failures_before = ClientStorage::background_index_failure_count();
+            let locks_before = super::test_generation_lock_acquisition_count(&db_path);
+            client.begin_object_index_batch();
+            client
+                .put(&locked_blob.id, &locked_blob.data, locked_blob.get_type())
+                .expect("store locked shard object");
+            client
+                .put(
+                    &unlocked_blob.id,
+                    &unlocked_blob.data,
+                    unlocked_blob.get_type(),
+                )
+                .expect("store unlocked shard object");
+            let started = Instant::now();
+            let count = client
+                .end_object_index_batch_replayed()
+                .await
+                .expect("locked shard marker must defer without hanging");
+            assert_eq!(count, 2);
+            assert_eq!(
+                ClientStorage::background_index_failure_count(),
+                failures_before + 1,
+                "only the unrepaired locked-shard marker may increment failure count"
+            );
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "zero-progress replay page must break immediately"
+            );
+            let locks_used = super::test_generation_lock_acquisition_count(&db_path) - locks_before;
+            assert!(
+                locks_used <= 3,
+                "must execute at most publish + progress page + single zero-progress stop, used {locks_used} generation locks"
+            );
+            assert!(
+                object_index::Entity::find()
+                    .filter(object_index::Column::RepoId.eq("zero-progress-replay-repo"))
+                    .filter(object_index::Column::OId.eq(&unlocked_oid))
+                    .one(&db_conn)
+                    .await
+                    .expect("query unlocked row")
+                    .is_some(),
+                "unlocked marker must still be repaired before stopping"
+            );
+            assert_eq!(
+                super::count_pending_object_index_repair_markers(storage.path()),
+                1,
+                "only the contended locked marker must remain pending"
+            );
+
+            drop(shard_lock);
+            let outcome = ClientStorage::repair_pending_object_index_updates(&db_path)
+                .await
+                .expect("repair remaining locked marker once released");
+            assert_eq!(outcome.repaired, 1);
+            assert!(!outcome.remaining);
+            assert_eq!(
+                super::count_pending_object_index_repair_markers(storage.path()),
+                0
+            );
+            assert!(
+                object_index::Entity::find()
+                    .filter(object_index::Column::RepoId.eq("zero-progress-replay-repo"))
+                    .filter(object_index::Column::OId.eq(&locked_oid))
+                    .one(&db_conn)
+                    .await
+                    .expect("query unlocked locked-oid row")
+                    .is_some()
+            );
+        })
+        .await;
+    }
+
+    #[test]
+    fn object_index_repair_error_classifies_transient_storage_and_io_errors() {
+        let locked = super::ObjectIndexRepairError::from_storage_error(
+            crate::storage::error::StorageBackendError::DatabaseLocked {
+                role: crate::internal::db::schema::DatabaseRole::Repository,
+                detail: "redb exclusively locked".to_string(),
+            },
+            "locked".to_string(),
+        );
+        assert!(matches!(
+            locked,
+            super::ObjectIndexRepairError::TransientBusy(_)
+        ));
+
+        let busy = super::ObjectIndexRepairError::from_storage_error(
+            crate::storage::error::StorageBackendError::WriteLockBusy {
+                role: crate::internal::db::schema::DatabaseRole::Repository,
+                waited_ms: 25,
+            },
+            "busy".to_string(),
+        );
+        assert!(matches!(
+            busy,
+            super::ObjectIndexRepairError::TransientBusy(_)
+        ));
+
+        let internal = super::ObjectIndexRepairError::from_storage_error(
+            crate::storage::error::StorageBackendError::BackendInternal {
+                detail: "corrupt header".to_string(),
+            },
+            "internal".to_string(),
+        );
+        assert!(matches!(
+            internal,
+            super::ObjectIndexRepairError::Permanent(_)
+        ));
+
+        let timed_out = super::ObjectIndexRepairError::from_io_error(
+            std::io::Error::new(std::io::ErrorKind::TimedOut, "repair lock timeout"),
+            "timed out".to_string(),
+        );
+        assert!(matches!(
+            timed_out,
+            super::ObjectIndexRepairError::TransientBusy(_)
+        ));
+    }
+
+    #[cfg(feature = "storage-redb")]
+    #[tokio::test]
+    async fn flush_object_index_batch_replayed_defers_when_redb_database_is_exclusively_locked() {
+        let storage = tempdir().expect("create storage dir");
+        let paths = crate::storage::runtime::init_redb_repository_storage(storage.path())
+            .await
+            .expect("init redb storage");
+        let config_store =
+            crate::storage::runtime::open_repo_config_store_read_write(storage.path())
+                .await
+                .expect("open redb config store");
+        crate::storage::ConfigStore::set(
+            config_store.as_ref(),
+            "libra.repoid",
+            "redb-locked-replay-repo",
+            false,
+        )
+        .await
+        .expect("set repo id");
+        drop(config_store);
+
+        let objects = storage.path().join("objects");
+        fs::create_dir_all(&objects).expect("create object directory");
+        let client = ClientStorage::try_init_local(objects).expect("storage");
+        let db_path = storage.path().join(crate::utils::util::DATABASE);
+
+        ClientStorage::with_background_index_failure_scope(async {
+            let failures_before = ClientStorage::background_index_failure_count();
+            client.begin_object_index_batch();
+            let mut oids = Vec::new();
+            for index in 0..2 {
+                let blob = Blob::from_content(&format!("redb locked payload {index}"));
+                oids.push(blob.id.to_string());
+                client
+                    .put(&blob.id, &blob.data, blob.get_type())
+                    .expect("store object before redb exclusive lock is acquired");
+            }
+
+            let exclusive_lock = redb::Builder::new()
+                .set_cache_size(16 * 1024 * 1024)
+                .open(&paths.git_db_path)
+                .expect("acquire exclusive redb lock");
+
+            assert!(matches!(
+                crate::storage::runtime::open_repo_config_store_read_only(storage.path()).await,
+                Err(crate::storage::error::StorageBackendError::DatabaseLocked {
+                    role: crate::internal::db::schema::DatabaseRole::Repository,
+                    ..
+                })
+            ));
+            assert!(matches!(
+                crate::storage::runtime::open_git_store_read_write(storage.path()).await,
+                Err(crate::storage::error::StorageBackendError::DatabaseLocked {
+                    role: crate::internal::db::schema::DatabaseRole::Repository,
+                    ..
+                })
+            ));
+
+            let queued = client
+                .end_object_index_batch_replayed()
+                .await
+                .expect("exclusive redb lock must defer cleanly and return Ok(count)");
+            assert_eq!(queued, 2);
+            assert_eq!(
+                ClientStorage::background_index_failure_count(),
+                failures_before + 2,
+                "both Redb DatabaseLocked deferred markers must increment failure count"
+            );
+            assert_eq!(
+                super::count_pending_object_index_repair_markers(storage.path()),
+                2,
+                "exclusive redb lock must retain durable markers for preflight replay"
+            );
+
+            drop(exclusive_lock);
+            let outcome = ClientStorage::repair_pending_object_index_updates(&db_path)
+                .await
+                .expect("repair deferred markers once redb lock releases");
+            assert_eq!(outcome.repaired, 2);
+            assert!(!outcome.remaining);
+            assert_eq!(
+                super::count_pending_object_index_repair_markers(storage.path()),
+                0
+            );
+
+            let git_store = crate::storage::runtime::open_git_store_read_only(storage.path())
+                .await
+                .expect("open redb git store");
+            for oid in oids {
+                assert!(
+                    crate::storage::GitStore::get_object_index(
+                        git_store.as_ref(),
+                        "redb-locked-replay-repo",
+                        &oid,
+                    )
+                    .await
+                    .expect("read redb object_index row")
+                    .is_some(),
+                    "deferred object {oid} must exist in redb object_index after replay"
+                );
+            }
+        })
+        .await;
     }
 }

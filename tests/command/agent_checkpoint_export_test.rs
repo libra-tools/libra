@@ -220,6 +220,31 @@ async fn connect_catalog_db(repo: &Path) -> DatabaseConnection {
         .expect("connect capture database")
 }
 
+async fn drain_and_reconcile_seeded_object_index(repo: &Path) {
+    assert!(
+        ClientStorage::wait_for_background_tasks_until(
+            std::time::Instant::now() + Duration::from_secs(60)
+        )
+        .await,
+        "seeded checkpoint object indexing did not finish within 60 seconds"
+    );
+    let db_path = repo.join(".libra").join(libra::utils::util::DATABASE);
+    let mut reconciled = false;
+    for _ in 0..100 {
+        let outcome = ClientStorage::repair_pending_object_index_updates(&db_path)
+            .await
+            .expect("reconcile seeded checkpoint object-index repair markers");
+        if !outcome.remaining {
+            reconciled = true;
+            break;
+        }
+    }
+    assert!(
+        reconciled,
+        "seeded checkpoint object-index repair markers did not reconcile within 100 replay pages"
+    );
+}
+
 /// Seed a stopped session plus a real E4-libra checkpoint whose transcript
 /// embeds `SECRET`, and return the checkpoint id.
 async fn seed_checkpoint_with_secret(repo: &Path) -> String {
@@ -298,6 +323,7 @@ async fn seed_checkpoint_with_secret(repo: &Path) -> String {
     .await
     .expect("retire seeded checkpoint writer marker");
     conn.close().await.expect("close seed conn");
+    drain_and_reconcile_seeded_object_index(repo).await;
     checkpoint_id
 }
 
@@ -378,6 +404,7 @@ async fn seed_og13_legacy_checkpoint(repo: &Path, transcript: &[u8]) -> String {
     .expect("retire seeded checkpoint writer marker");
     drop(history);
     conn.close().await.expect("close seed conn");
+    drain_and_reconcile_seeded_object_index(repo).await;
     checkpoint_id
 }
 
@@ -761,14 +788,8 @@ async fn seed_temporary_gc_checkpoint(repo: &Path) -> (String, ObjectHash) {
     clear_traces_inflight_marker_if_generation(&conn, "sess-x", &id, &written.marker_generation)
         .await
         .expect("retire temporary GC marker");
-    assert!(
-        ClientStorage::wait_for_background_tasks_until(
-            std::time::Instant::now() + Duration::from_secs(10)
-        )
-        .await,
-        "temporary GC fixture indexing must settle"
-    );
     conn.close().await.expect("close temporary GC database");
+    drain_and_reconcile_seeded_object_index(repo).await;
     (id, written.commit_hash)
 }
 

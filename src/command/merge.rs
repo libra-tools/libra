@@ -7455,6 +7455,12 @@ async fn apply_fast_forward_merge(
             sparse_rules.as_ref(),
         )
         .map_err(PullMergeError::TreeCreate)?;
+        if sparse_rules.is_none() {
+            crate::utils::index_ext::preserve_skip_worktree_from(
+                &current_index,
+                &mut rebuilt_index,
+            );
+        }
         prefetch_missing_materialized_blobs_for_merge(&rebuilt_index).await?;
         let empty_index = Index::new();
         if sparse_rules.is_some() {
@@ -13530,6 +13536,9 @@ async fn reset_index_and_workdir_to_tree(tree_id: &ObjectHash) -> Result<(), Pul
         sparse_rules.as_ref(),
     )
     .map_err(PullMergeError::TreeCreate)?;
+    if sparse_rules.is_none() {
+        crate::utils::index_ext::preserve_skip_worktree_from(&current_index, &mut rebuilt_index);
+    }
     prefetch_missing_materialized_blobs_for_merge(&rebuilt_index).await?;
     if sparse_rules.is_some() {
         let mut materialized_current = Index::new();
