@@ -697,11 +697,19 @@ fn remote_spec_is_plain_local_path(spec: &str) -> bool {
 
 /// Git `git_url_basename`: last path component, then drop `.git` / `.bundle`.
 fn clone_url_basename(url: &str) -> Option<String> {
-    let url = url.trim_end_matches('/');
+    let url = url.trim_end_matches(['/', '\\']);
     if url.is_empty() {
         return None;
     }
-    let name = url.rsplit_once('/').map(|(_, name)| name).unwrap_or(url);
+    // Accept both URL separators and native Windows path separators. A
+    // backslash inside a URL is not a valid unescaped path separator, so
+    // treating it like `/` cannot change standard http/ssh/file URL results,
+    // while `D:\Temp\repo` and `..\repo` now infer the same basename.
+    let name = url.rsplit(['/', '\\']).next().unwrap_or(url);
+    if name.ends_with(':') {
+        // A drive root such as `C:\` has no repository basename.
+        return None;
+    }
     let name = name.strip_suffix(".git").unwrap_or(name);
     let name = name.strip_suffix(".bundle").unwrap_or(name);
     if name.is_empty() || name == "." || name == ".." {
@@ -5486,6 +5494,36 @@ mod tests {
         );
         assert_eq!(inferred_clone_destination("/tmp/..", false), None);
         assert_eq!(inferred_clone_destination("/tmp/.git", true), None);
+        assert_eq!(
+            inferred_clone_destination(r"D:\Temp\src-repo", false).as_deref(),
+            Some("src-repo")
+        );
+        assert_eq!(
+            inferred_clone_destination(r"D:\Temp\src-repo\", true).as_deref(),
+            Some("src-repo.git")
+        );
+        assert_eq!(
+            inferred_clone_destination(r"..\src-repo", false).as_deref(),
+            Some("src-repo")
+        );
+        assert_eq!(
+            inferred_clone_destination(r"D:\Temp\src-repo.git", false).as_deref(),
+            Some("src-repo")
+        );
+        assert_eq!(
+            inferred_clone_destination(r"D:\Temp\src-repo.bundle", true).as_deref(),
+            Some("src-repo.git")
+        );
+        assert_eq!(
+            inferred_clone_destination("git@host:org/repo.git", false).as_deref(),
+            Some("repo")
+        );
+        assert_eq!(
+            inferred_clone_destination("file:///D:/Temp/src-repo.git/", false).as_deref(),
+            Some("src-repo")
+        );
+        assert_eq!(inferred_clone_destination(r"C:\", false), None);
+        assert_eq!(inferred_clone_destination(r"D:\Temp\..", false), None);
     }
 
     #[test]

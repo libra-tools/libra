@@ -312,9 +312,8 @@ pub(crate) async fn add_worktree_locked(
     // creating the directory first would leave an unregistered one behind on
     // the refusal path.
     {
-        let candidate = util::worktree_instance_id(
-            &std::fs::canonicalize(&target).unwrap_or_else(|_| target.clone()),
-        );
+        let candidate =
+            util::worktree_instance_id(&canonicalize(&target).unwrap_or_else(|_| target.clone()));
         if let Some(conflict) = state.identity_conflict_with(&candidate) {
             return Err(WorktreeError::OperationBlocked(format!(
                 "cannot register worktree '{}': {conflict}",
@@ -1680,7 +1679,7 @@ pub(crate) fn resolve_entry_worktree_id(path: &str, is_main: bool) -> Option<Str
             return Some(id.to_string());
         }
     }
-    let canonical = fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path));
+    let canonical = canonicalize(path).unwrap_or_else(|_| PathBuf::from(path));
     Some(util::worktree_instance_id(&canonical))
 }
 
@@ -3239,11 +3238,39 @@ async fn remove_worktree_delete_dir(
         // participate in the same lock as ChangeDirGuard.
         #[cfg(test)]
         let _cwd_lock = crate::utils::test::cwd_lock_guard();
-        if let Ok(cwd) = env::current_dir()
-            && cwd.starts_with(target)
-            && let Some(parent) = target.parent()
-        {
-            let _ = env::set_current_dir(parent);
+        if let Ok(cwd) = env::current_dir() {
+            // Registry targets are canonicalized and may carry `\\?\` on
+            // Windows while `current_dir()` is spelled `D:\...`. Compare the
+            // normalized/canonicalized forms so removal from inside the
+            // worktree always leaves the directory before deletion.
+            let target_canon = fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
+            let cwd_canon = fs::canonicalize(&cwd).unwrap_or(cwd);
+            let target_cmp = util::normalize_path_for_comparison(&target_canon);
+            let cwd_cmp = util::normalize_path_for_comparison(&cwd_canon);
+            if cwd_cmp.starts_with(&target_cmp) {
+                // Never leave the process inside `.libra/worktree/linked/...`:
+                // managed containers are metadata, not discoverable
+                // repositories, and later registry writes call storage_path().
+                // The registered main worktree is both outside the deleted
+                // directory and a valid repository root.
+                let main_root = state
+                    .entries
+                    .iter()
+                    .find(|entry| entry.is_main)
+                    .map(|entry| PathBuf::from(&entry.path))
+                    .filter(|path| {
+                        path.is_dir()
+                            && !util::normalize_path_for_comparison(path).starts_with(&target_cmp)
+                    });
+                if let Some(destination) = main_root.as_deref().or_else(|| target.parent()) {
+                    env::set_current_dir(destination).map_err(|error| {
+                        WorktreeError::IoWrite(format!(
+                            "failed to leave worktree directory '{}' before deletion: {error}",
+                            target.display()
+                        ))
+                    })?;
+                }
+            }
         }
     }
     #[cfg(windows)]

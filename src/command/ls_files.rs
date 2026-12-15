@@ -1143,6 +1143,7 @@ fn collect_ls_files_exclude_patterns(args: &LsFilesArgs) -> CliResult<Vec<String
                 .with_stable_code(StableErrorCode::IoReadFailed)
                 .with_hint("check the --exclude-from path")
         })?;
+        let contents = util::strip_utf8_bom_str(&contents);
         for line in contents.lines() {
             let trimmed = line.trim_end_matches('\r');
             if trimmed.is_empty() || trimmed.trim_start().starts_with('#') {

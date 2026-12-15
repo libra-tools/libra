@@ -3651,9 +3651,11 @@ fn git_conversion_hint(location: &utils::util::GitRepositoryLocation) -> String 
     } else {
         "libra init --from-git-repository ."
     };
-    let current = utils::util::cur_dir()
-        .canonicalize()
-        .unwrap_or_else(|_| utils::util::cur_dir());
+    let current = utils::util::normalize_canonical_path(
+        utils::util::cur_dir()
+            .canonicalize()
+            .unwrap_or_else(|_| utils::util::cur_dir()),
+    );
 
     if current == location.root {
         format!("run '{command}' to convert this Git repository to Libra.")

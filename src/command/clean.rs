@@ -256,7 +256,13 @@ async fn run_clean(
     // never traverse sibling directories outside `cwd`.
     let cwd = std::env::current_dir().unwrap_or_else(|_| workdir_root.clone());
     let scan_root = if pathspecs.is_none() {
-        match pathdiff::diff_paths(&cwd, &workdir_root) {
+        // A canonicalized managed-worktree root may carry `\\?\` on Windows,
+        // while the process cwd is spelled `D:\...`. Relativize normalized
+        // forms so invoking `clean` in a subdirectory never falls back to the
+        // entire repository root.
+        let cwd_cmp = util::normalize_path_for_comparison(&cwd);
+        let workdir_cmp = util::normalize_path_for_comparison(&workdir_root);
+        match pathdiff::diff_paths(&cwd_cmp, &workdir_cmp) {
             Some(rel)
                 if !rel.as_os_str().is_empty()
                     && !rel
@@ -916,7 +922,8 @@ fn is_entry_ignored_at_level(
     layers: &crate::internal::layer::ExclusionSnapshot,
 ) -> bool {
     if let Some(matcher) = exclude_matcher {
-        match matcher.matched(abs_path, is_dir) {
+        let candidate = util::normalize_path_for_comparison(abs_path);
+        match matcher.matched(&candidate, is_dir) {
             ignore::Match::Ignore(_) => return true,
             ignore::Match::Whitelist(_) => return false,
             ignore::Match::None => {}
