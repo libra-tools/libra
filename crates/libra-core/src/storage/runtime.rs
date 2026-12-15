@@ -60,6 +60,8 @@ pub fn has_redb_storage_markers(storage_dir: &Path) -> bool {
 /// internal facades and Track B tests can exercise an already-initialized `redb`
 /// repository directly; CLI entry points enforce [`StorageBackendKind::resolve`].
 pub fn detect_repo_backend(common_storage: &Path) -> StorageResult<StorageBackendKind> {
+    crate::utils::util::check_protected_repository_path(common_storage)
+        .map_err(|err| StorageBackendError::io("resolve repository backend", err))?;
     match detect_storage_authority(common_storage)? {
         StorageAuthority::Manifest(layout) => Ok(layout.backend),
         StorageAuthority::LegacySqlite { .. } => Ok(StorageBackendKind::Sqlite),
@@ -546,6 +548,8 @@ pub async fn open_current_repo_metadata_store_read_write() -> StorageResult<Arc<
 pub async fn init_redb_repository_storage(
     common_storage: &Path,
 ) -> StorageResult<RedbGenerationPaths> {
+    crate::utils::util::check_protected_repository_path(common_storage)
+        .map_err(|err| StorageBackendError::io("initialize redb repository", err))?;
     let redb_dir = common_storage.join(REDB_SUBDIR);
     let private_dir = common_storage.join(PRIVATE_SUBDIR);
     fs::create_dir_all(&redb_dir)

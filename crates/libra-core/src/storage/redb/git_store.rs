@@ -1082,6 +1082,8 @@ impl RedbGitStore {
     /// so partially initialized database files are never exposed at `path`.
     pub fn create(path: impl AsRef<Path>) -> StorageResult<Self> {
         let path = path.as_ref();
+        crate::utils::util::check_protected_repository_path(path)
+            .map_err(|err| StorageBackendError::io("create redb git store", err))?;
         if fs::symlink_metadata(path).is_ok() {
             return Err(StorageBackendError::Io {
                 context: "create redb git store",

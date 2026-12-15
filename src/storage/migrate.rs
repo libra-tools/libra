@@ -1277,6 +1277,8 @@ pub async fn quiesce_sqlite_source(
     db_path: &Path,
     role: DatabaseRole,
 ) -> StorageResult<QuiescedSqliteConnection> {
+    crate::utils::util::check_protected_repository_path(db_path)
+        .map_err(|err| StorageBackendError::io("quiesce sqlite source", err))?;
     validate_repository_forward_role(role)?;
     let expected_meta = validate_sqlite_file_metadata(db_path, role)?;
 
@@ -1370,6 +1372,8 @@ async fn prepare_sqlite_quiescence_no_mutate_inner(
     #[cfg(test)] hooks: &QuiesceTestHooks<'_>,
     #[cfg(test)] observer: &mut Option<&mut dyn Phase1TestObserver>,
 ) -> StorageResult<PreparedSqliteQuiescence> {
+    crate::utils::util::check_protected_repository_path(db_path)
+        .map_err(|err| StorageBackendError::io("quiesce sqlite source", err))?;
     let options = SqliteConnectOptions::new()
         .filename(db_path)
         .create_if_missing(false)
@@ -2111,6 +2115,8 @@ async fn finalize_forward_repository_sqlite_sources(
 pub async fn quiesce_forward_repository_sqlite_sources(
     common_storage: &Path,
 ) -> StorageResult<QuiescedRepositorySqliteSources> {
+    crate::utils::util::check_protected_repository_path(common_storage)
+        .map_err(|err| StorageBackendError::io("quiesce repository sqlite sources", err))?;
     #[cfg(test)]
     let mut no_observer: Option<&mut dyn Phase1TestObserver> = None;
     let prepared = prepare_forward_repository_sqlite_sources_no_mutate(
@@ -3288,6 +3294,8 @@ async fn quiesce_forward_repository_phase1_inner(
     #[cfg(test)] hooks: &Phase1NonSqliteTestHooks<'_>,
     #[cfg(test)] observer: &mut Option<&mut dyn Phase1TestObserver>,
 ) -> StorageResult<ForwardPhase1QuiesceGuard> {
+    crate::utils::util::check_protected_repository_path(common_storage)
+        .map_err(|err| StorageBackendError::io("quiesce repository phase 1", err))?;
     if !validate_existing_dir_no_mutate(
         common_storage,
         false,

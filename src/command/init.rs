@@ -317,6 +317,16 @@ impl From<InitError> for CliError {
                     .with_stable_code(stable_code)
                     .with_hint(error.recovery_hint())
             }
+            InitError::Io(error)
+                if error.get_ref().is_some_and(|detail| {
+                    detail.is::<crate::utils::util::ProtectedRepositoryStorage>()
+                }) =>
+            {
+                CliError::fatal(
+                    "protected Libra repository storage; use an isolated test repository or an installed Libra release",
+                )
+                .with_stable_code(StableErrorCode::RepoStateInvalid)
+            }
             InitError::Io(error) => match error.kind() {
                 io::ErrorKind::InvalidInput => CliError::command_usage(error.to_string())
                     .with_stable_code(StableErrorCode::CliInvalidArguments),
@@ -740,6 +750,7 @@ pub fn preflight_conversion_retry(args: &InitArgs) -> Result<Option<PathBuf>, In
     refuse_bare_symlink_conversion_marker(&current_dir, &args.repo_directory, args.bare)?;
     let target_dir = resolve_init_target(&current_dir, &args.repo_directory)?;
     let root_dir = storage_root(&target_dir, args.bare);
+    crate::utils::util::check_protected_repository_path(&root_dir)?;
     if init_conversion::read_marker(&root_dir).is_none() {
         return Ok(None);
     }
@@ -783,6 +794,7 @@ async fn run_init_internal(
     let current_dir = cur_dir();
     let target_dir = resolve_init_target(&current_dir, &args.repo_directory)?;
     let root_dir = storage_root(&target_dir, args.bare);
+    crate::utils::util::check_protected_repository_path(&root_dir)?;
 
     // Git layout/storage options that are documented intentional differences
     // (ADR-IN-07/ADR-IN-08, D25): refuse at the parse boundary with a migration

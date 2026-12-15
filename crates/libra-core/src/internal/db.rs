@@ -232,6 +232,7 @@ pub(crate) async fn open_connection_without_schema_management_within(
     busy_timeout: Duration,
     open_timeout: Duration,
 ) -> Result<DatabaseConnection, IOError> {
+    crate::utils::util::check_protected_repository_path(Path::new(db_path))?;
     if !Path::new(db_path).exists() {
         return Err(IOError::new(
             ErrorKind::NotFound,
@@ -651,6 +652,7 @@ pub(crate) fn schema_upgrade_allowed() -> bool {
 }
 
 pub async fn get_db_conn_instance_for_path(db_path: &Path) -> io::Result<DbConn> {
+    crate::utils::util::check_protected_repository_path(db_path)?;
     get_or_init_db_conn_instance(db_path.to_path_buf()).await
 }
 
@@ -894,6 +896,7 @@ pub fn sqlite_readonly_url(db_path: &str) -> String {
 pub async fn open_database_readonly_without_migrations(
     db_path: &Path,
 ) -> io::Result<DatabaseConnection> {
+    crate::utils::util::check_protected_repository_path(db_path)?;
     if !db_path.exists() {
         return Err(IOError::new(
             ErrorKind::NotFound,
@@ -916,6 +919,7 @@ pub async fn open_database_readonly_without_migrations(
 /// exactly as stored, without triggering the automatic upgrade that
 /// [`establish_connection`] performs.
 pub async fn open_database_without_migrations(db_path: &Path) -> io::Result<DatabaseConnection> {
+    crate::utils::util::check_protected_repository_path(db_path)?;
     if !db_path.exists() {
         return Err(IOError::new(
             ErrorKind::NotFound,

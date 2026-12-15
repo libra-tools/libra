@@ -754,7 +754,149 @@ fn try_get_paths_full_with_storage_lookup(
     path: Option<PathBuf>,
     explicit_storage_lookup: bool,
 ) -> Result<(PathBuf, PathBuf, PathBuf), io::Error> {
+    let paths = discover_repository_paths(path, explicit_storage_lookup)?;
+    check_protected_repository_path(&paths.0)?;
+    if paths.0 != paths.2 {
+        check_protected_repository_path(&paths.2)?;
+    }
+    Ok(paths)
+}
+
+pub(crate) const OFFICIAL_RELEASE_BUILD: bool = cfg!(libra_official_release);
+
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct ProtectedRepositoryStorage(String);
+
+#[cfg(test)]
+impl ProtectedRepositoryStorage {
+    pub(crate) fn new(message: impl Into<String>) -> Self {
+        Self(message.into())
+    }
+}
+
+fn source_repository_storage() -> io::Result<Vec<PathBuf>> {
+    let workspace = Path::new(env!("LIBRA_WORKSPACE_ROOT"));
+    let marker = workspace.join(ROOT_DIR);
+    let gitdir = match fs::symlink_metadata(&marker) {
+        Ok(meta) if meta.is_file() => resolve_dot_libra_pointer(workspace)
+            .ok_or_else(|| io::Error::other("cannot resolve source checkout .libra pointer"))?,
+        Ok(_) => marker,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let gitdir = gitdir.canonicalize()?;
+    let common = worktree_common_storage(&gitdir)?.canonicalize()?;
+    Ok(vec![gitdir, common])
+}
+
+/// Check the resolved storage as well as callers that open a file by path.
+pub fn check_protected_repository_path(path: &Path) -> io::Result<()> {
+    static SOURCE_STORAGE: std::sync::OnceLock<Result<Vec<PathBuf>, String>> =
+        std::sync::OnceLock::new();
+    let additional = env::var_os("LIBRA_PROTECTED_REPO_STORAGE");
+    if OFFICIAL_RELEASE_BUILD && additional.is_none() {
+        return Ok(());
+    }
+    let source = if OFFICIAL_RELEASE_BUILD {
+        &[][..]
+    } else {
+        SOURCE_STORAGE
+            .get_or_init(|| source_repository_storage().map_err(|error| error.to_string()))
+            .as_ref()
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    ProtectedRepositoryStorage(
+                        "cannot verify source repository protection boundary".to_owned(),
+                    ),
+                )
+            })?
+            .as_slice()
+    };
+    let mut additional_paths = Vec::new();
+    for path in additional.iter().flat_map(env::split_paths) {
+        if !path.is_absolute() || !path.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                ProtectedRepositoryStorage(
+                    "LIBRA_PROTECTED_REPO_STORAGE must contain existing absolute storage directories".to_owned(),
+                ),
+            ));
+        }
+        let canon = path.canonicalize().map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                ProtectedRepositoryStorage(
+                    "cannot verify LIBRA_PROTECTED_REPO_STORAGE protection boundary".to_owned(),
+                ),
+            )
+        })?;
+        if canon.join("commondir").exists() {
+            let common = worktree_common_storage(&canon)
+                .and_then(|dir| dir.canonicalize())
+                .map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        ProtectedRepositoryStorage(
+                            "cannot verify LIBRA_PROTECTED_REPO_STORAGE commondir boundary"
+                                .to_owned(),
+                        ),
+                    )
+                })?;
+            additional_paths.push(common);
+        }
+        additional_paths.push(canon);
+    }
+    let additional = additional_paths;
+    if source.is_empty() && additional.is_empty() {
+        return Ok(());
+    }
+    let resolved = canonicalize_deepest_existing(path)?;
+    for storage in source.iter().chain(additional.iter()) {
+        let inside_storage = resolved.strip_prefix(storage).is_ok_and(|relative| {
+            relative.as_os_str().is_empty()
+                || relative.components().next().is_some_and(|part| {
+                    matches!(
+                        part.as_os_str().to_str(),
+                        Some(
+                            "libra.db"
+                                | "libra.redb"
+                                | "git.redb"
+                                | "config.redb"
+                                | "redb"
+                                | "private"
+                                | "storage-format.json"
+                        )
+                    )
+                })
+        });
+        let same_sqlite_file = !inside_storage
+            && [storage.join(DATABASE), storage.join("private/capture.db")]
+                .into_iter()
+                .filter_map(|db| db.canonicalize().ok())
+                .any(|db| crate::utils::path_case::same_file_entry(&resolved, &db));
+        if inside_storage || same_sqlite_file {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                ProtectedRepositoryStorage(
+                    "protected Libra repository storage; use an isolated test repository or an installed Libra release"
+                        .to_owned(),
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn discover_repository_paths(
+    path: Option<PathBuf>,
+    explicit_storage_lookup: bool,
+) -> Result<(PathBuf, PathBuf, PathBuf), io::Error> {
     if let Some(git_dir) = GLOBAL_GIT_DIR_OVERRIDE.get() {
+        if git_dir.join("commondir").exists() {
+            check_protected_repository_path(&worktree_common_storage(git_dir)?)?;
+        }
         let work_tree = GLOBAL_WORK_TREE_OVERRIDE
             .get()
             .cloned()

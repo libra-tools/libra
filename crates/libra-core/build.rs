@@ -12,4 +12,9 @@ fn main() {
         workspace_root.display()
     );
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-env-changed=LIBRA_OFFICIAL_RELEASE_BUILD");
+    println!("cargo:rustc-check-cfg=cfg(libra_official_release)");
+    if std::env::var("LIBRA_OFFICIAL_RELEASE_BUILD").as_deref() == Ok("1") {
+        println!("cargo:rustc-cfg=libra_official_release");
+    }
 }

@@ -277,6 +277,25 @@ impl WorktreeScope {
         Self::replace_request_scope(RequestScope::resolve(workdir))
     }
 
+    /// Preserve protection failures while allowing existing diagnostics to own
+    /// ordinary missing or invalid worktree layouts.
+    pub fn pin_request_scope_with_protection(
+        workdir: PathBuf,
+    ) -> std::io::Result<ScopeOverrideGuard> {
+        let scope = match RequestScope::try_resolve(workdir) {
+            Ok(scope) => scope,
+            Err(error)
+                if error.get_ref().is_some_and(|detail| {
+                    detail.is::<crate::utils::util::ProtectedRepositoryStorage>()
+                }) =>
+            {
+                return Err(error);
+            }
+            Err(_) => None,
+        };
+        Ok(Self::replace_request_scope(scope))
+    }
+
     fn replace_request_scope(next: Option<RequestScope>) -> ScopeOverrideGuard {
         context::replace(next)
     }

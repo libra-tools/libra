@@ -336,6 +336,8 @@ async fn uid01_corrupt_and_schema_old() {
 #[test]
 #[serial(cwd)]
 fn uid01_busy_state_is_rendered() {
+    let dir = tempdir().expect("temp dir");
+    let _guard = test::ChangeDirGuard::new(dir.path());
     let handle = DataHandle::spawn_with(|_| {
         Box::pin(async move {
             Ok(ReadOutcome::new(
@@ -355,6 +357,8 @@ fn uid01_busy_state_is_rendered() {
 #[test]
 #[serial(cwd)]
 fn uid01_worker_thread_identity() {
+    let dir = tempdir().expect("temp dir");
+    let _guard = test::ChangeDirGuard::new(dir.path());
     let executed: std::sync::Arc<std::sync::Mutex<Option<thread::ThreadId>>> =
         std::sync::Arc::new(std::sync::Mutex::new(None));
     let recorded = std::sync::Arc::clone(&executed);

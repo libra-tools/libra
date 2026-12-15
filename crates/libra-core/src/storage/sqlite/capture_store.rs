@@ -147,6 +147,8 @@ async fn connect_sqlite_capture(
     read_only: bool,
     busy_timeout: Duration,
 ) -> StorageResult<DatabaseConnection> {
+    crate::utils::util::check_protected_repository_path(db_path)
+        .map_err(|err| StorageBackendError::io("open sqlite capture database", err))?;
     let filename = std::path::absolute(db_path)
         .map_err(|err| StorageBackendError::io("resolve sqlite capture path", err))?;
     if filename.to_str().is_none() {
@@ -312,6 +314,8 @@ impl SqliteCaptureStore {
     /// cancellation-safe RAII guard so neither errors nor dropped futures leave
     /// behind a stale destination file.
     pub async fn create(path: impl AsRef<Path>) -> StorageResult<Self> {
+        crate::utils::util::check_protected_repository_path(path.as_ref())
+            .map_err(|err| StorageBackendError::io("create sqlite capture database", err))?;
         let path = path.as_ref().to_path_buf();
         let parent = path
             .parent()

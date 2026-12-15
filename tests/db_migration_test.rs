@@ -10770,3 +10770,91 @@ async fn sy14_conflict_query_plans_use_indexes() {
         );
     }
 }
+
+#[test]
+fn protected_linked_worktree_storage_is_refused_without_modifying_database() {
+    let root = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let init = check_rebuild_libra(home.path())
+        .current_dir(root.path())
+        .args(["init"])
+        .output()
+        .unwrap();
+    assert!(
+        init.status.success(),
+        "{}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+    let database = root.path().join(".libra").join("libra.db");
+    let before = std::fs::read(&database).unwrap();
+
+    let linked = tempfile::tempdir().unwrap();
+    let local = linked.path().join(".libra");
+    std::fs::create_dir(&local).unwrap();
+    let common = database.parent().unwrap();
+    std::fs::write(local.join("commondir"), common.to_str().unwrap()).unwrap();
+    std::fs::write(local.join("worktree_id"), "schema-guard-fixture\n").unwrap();
+    let child = linked.path().join("nested");
+    std::fs::create_dir(&child).unwrap();
+
+    let result = check_rebuild_libra(home.path())
+        .current_dir(&child)
+        .env("LIBRA_PROTECTED_REPO_STORAGE", common)
+        .args(["status"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(!result.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("protected Libra repository storage"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("LBR-REPO-003"), "{stderr}");
+    assert!(
+        !stderr.contains(&common.display().to_string()),
+        "CLI refusal must not leak protected storage path: {stderr}"
+    );
+    assert_eq!(std::fs::read(&database).unwrap(), before);
+
+    // `init` targeting the protected root must also fail with LBR-REPO-003.
+    let init_protected = check_rebuild_libra(home.path())
+        .current_dir(root.path())
+        .env("LIBRA_PROTECTED_REPO_STORAGE", common)
+        .args(["init"])
+        .output()
+        .unwrap();
+    let init_stderr = String::from_utf8_lossy(&init_protected.stderr);
+    assert!(!init_protected.status.success(), "{init_stderr}");
+    assert!(init_stderr.contains("LBR-REPO-003"), "{init_stderr}");
+    assert!(
+        !init_stderr.contains(&common.display().to_string()),
+        "init refusal must not leak protected storage path: {init_stderr}"
+    );
+    assert_eq!(std::fs::read(&database).unwrap(), before);
+
+    // Ambient-free commands (such as `completions` and `logfile`) must still
+    // succeed when invoked from inside a protected directory.
+    let completions = check_rebuild_libra(home.path())
+        .current_dir(&child)
+        .env("LIBRA_PROTECTED_REPO_STORAGE", common)
+        .args(["completions", "bash"])
+        .output()
+        .unwrap();
+    assert!(
+        completions.status.success(),
+        "{}",
+        String::from_utf8_lossy(&completions.stderr)
+    );
+    let logfile = check_rebuild_libra(home.path())
+        .current_dir(&child)
+        .env("LIBRA_PROTECTED_REPO_STORAGE", common)
+        .args(["logfile"])
+        .output()
+        .unwrap();
+    assert!(
+        logfile.status.success(),
+        "{}",
+        String::from_utf8_lossy(&logfile.stderr)
+    );
+    assert_eq!(std::fs::read(&database).unwrap(), before);
+}

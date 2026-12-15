@@ -108,6 +108,8 @@ impl SqliteConfigStore {
     /// schema migrations or creating files.
     pub async fn open_read_only(path: impl AsRef<Path>, role: DatabaseRole) -> StorageResult<Self> {
         validate_config_role(role)?;
+        crate::utils::util::check_protected_repository_path(path.as_ref())
+            .map_err(|err| StorageBackendError::io("open sqlite config store read-only", err))?;
         let filename = std::path::absolute(path.as_ref())
             .map_err(|err| StorageBackendError::io("resolve sqlite read-only path", err))?;
         if filename.to_str().is_none() {

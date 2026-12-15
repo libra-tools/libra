@@ -227,6 +227,11 @@ async fn run_cli_with_gate(
     }
 
     let scope = resolve_migration_scope(&args)?;
+    if let MigrationScope::Repository(storage) = &scope {
+        libra::utils::util::check_protected_repository_path(storage).map_err(|error| {
+            StorageBackendError::io("resolve repository migration source", error)
+        })?;
+    }
 
     if args.dry_run {
         let report = match &scope {
