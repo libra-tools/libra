@@ -26,7 +26,7 @@ use crate::{
     git_protocol::PKT_LINE_PROTOCOL_ERROR_PREFIX,
     internal::{
         branch::{self, Branch},
-        config::{ConfigKv, LocalIdentityTarget, RemoteConfig},
+        config::{ConfigKeyIdentity, ConfigKv, LocalIdentityTarget, RemoteConfig},
         db::get_db_conn_instance,
         head::Head,
         protocol::{DiscoveryResult, ObjectFilter},
@@ -234,12 +234,15 @@ pub struct CloneArgs {
     #[clap(long = "filter", value_name = "spec", action = clap::ArgAction::Append)]
     pub filter: Vec<String>,
 
-    /// Ref storage format for the new repository (Git's
-    /// `--ref-storage-format <format>`). Libra stores refs in SQLite, so only
-    /// `sqlite` is accepted; `files`/`reftable` are not implemented and unknown
-    /// formats are a usage error.
+    /// Reference storage format metadata for the new repository (`files`,
+    /// `reftable`, `sqlite`, or `redb`).
     #[clap(long = "ref-storage-format", value_name = "format")]
     pub ref_storage_format: Option<String>,
+
+    /// Copy hook and exclude templates from `template-directory` instead of
+    /// using the built-in defaults (empty `--template=` skips default templates).
+    #[clap(long = "template", value_name = "TEMPLATE-DIRECTORY")]
+    pub template: Option<String>,
 
     /// Initialise a cone-mode sparse checkout: only the top-level files are
     /// materialised and every deeper entry stays in the index with the
@@ -302,9 +305,8 @@ pub struct CloneArgs {
     #[clap(long = "no-bundle-uri", overrides_with_all = ["bundle_uri", "no_bundle_uri"])]
     pub no_bundle_uri: bool,
 
-    /// Explicitly rejected: Libra does not implement Git submodules (D1/D4).
-    /// Hidden from `--help`; accepts optional `=<pathspec>` so it is classified
-    /// with `LBR-UNSUPPORTED-001` instead of an unknown option.
+    /// Initialize and clone submodules after creating the superproject,
+    /// optionally restricted to `<pathspec>`.
     #[clap(
         long = "recurse-submodules",
         alias = "recursive",
@@ -312,21 +314,55 @@ pub struct CloneArgs {
         num_args = 0..=1,
         require_equals = true,
         default_missing_value = "",
-        hide = true,
         action = clap::ArgAction::Set,
         overrides_with_all = ["recurse_submodules", "no_recurse_submodules"]
     )]
     pub recurse_submodules: Option<String>,
 
-    /// Explicitly accepted as Git's default (no submodules); cancels an earlier
-    /// `--recurse-submodules` / `--recursive`. Hidden from `--help`.
+    /// Do not initialize or clone submodules; cancels an earlier
+    /// `--recurse-submodules` or `--recursive`.
     #[clap(
         long = "no-recurse-submodules",
         alias = "no-recursive",
-        hide = true,
         overrides_with_all = ["recurse_submodules", "no_recurse_submodules"]
     )]
     pub no_recurse_submodules: bool,
+
+    /// Clone submodules with a shallow history of depth 1.
+    #[clap(long = "shallow-submodules", overrides_with = "no_shallow_submodules")]
+    pub shallow_submodules: bool,
+
+    /// Disable forced depth-1 shallow cloning for submodules.
+    #[clap(long = "no-shallow-submodules", overrides_with = "shallow_submodules")]
+    pub no_shallow_submodules: bool,
+
+    /// Use each submodule's configured remote tracking branch instead of the
+    /// superproject's recorded gitlink commit.
+    #[clap(long = "remote-submodules")]
+    pub remote_submodules: bool,
+
+    /// Apply any partial-clone object filter to cloned submodules as well.
+    #[clap(
+        long = "also-filter-submodules",
+        overrides_with = "no_also_filter_submodules"
+    )]
+    pub also_filter_submodules: bool,
+
+    /// Do not propagate object filters to cloned submodules.
+    #[clap(
+        long = "no-also-filter-submodules",
+        overrides_with = "also_filter_submodules"
+    )]
+    pub no_also_filter_submodules: bool,
+
+    /// Number of submodule clones to run concurrently.
+    #[clap(short = 'j', long = "jobs", value_name = "N")]
+    pub jobs: Option<usize>,
+
+    /// Path to `git-upload-pack` on the remote side (Git's `-u`/`--upload-pack`).
+    /// Persists `remote.<name>.uploadpack` in the cloned repository config.
+    #[clap(short = 'u', long = "upload-pack", value_name = "upload-pack")]
+    pub upload_pack: Option<String>,
 }
 
 /// `--reject-shallow`: refuse a clone that ended up shallow without the user
@@ -341,22 +377,286 @@ pub struct CloneArgs {
 /// cannot advertise shallow boundaries (accepted end state, D20). The common cases still match Git:
 /// `--reject-shallow` alone rejects a shallow result, and a full clone of a
 /// non-shallow source is allowed.
-/// Warn when `--reference` was given: fetch does not yet use that repository's
-/// objects as alternates. `--shared` is handled by the local clone hook, which
-/// records an alternate when sharing is safe. `--reference-if-able` and
-/// `--dissociate` remain silent when they do not affect this fetch path.
-fn object_alternates_warning(args: &CloneArgs) -> Option<String> {
-    // `--reference` is still a genuine no-op (copy-avoidance deferred).
-    // `--shared` messaging is handled at the clone hook (took-effect vs
-    // can't-share), so it is NOT warned here.
-    if args.reference.is_empty() {
-        return None;
+/// `--reference`, `--reference-if-able`, `--shared`, and `--dissociate` are
+/// honored directly by clone's alternate registration and fetch negotiation
+/// (`CFP-14`), so no stale no-op warning is emitted here.
+fn object_alternates_warning(_args: &CloneArgs) -> Option<String> {
+    None
+}
+
+/// Resolve a `--reference` / `--reference-if-able` path (worktree directory,
+/// bare repository, or `.libra`/`.git` `gitdir:` pointer file) to its canonical
+/// `<gitdir>/objects` directory.
+fn resolve_reference_objects_dir(path: &Path) -> Option<PathBuf> {
+    let gitdir = util::resolve_repo_gitdir(path)?;
+    let objects = gitdir.join("objects");
+    if objects.is_dir() {
+        Some(fs::canonicalize(&objects).unwrap_or(objects))
+    } else {
+        None
     }
-    Some(
-        "--reference has no effect: Libra has no fetch-side alternate negotiation yet and \
-         always copies every object into the clone (use 'libra alternates add' to borrow)"
-            .to_string(),
-    )
+}
+
+/// Resolve and deduplicate all `--reference` (required) and
+/// `--reference-if-able` (optional) object directories in insertion order.
+fn resolve_clone_reference_objects(
+    args: &CloneArgs,
+    original_dir: &Path,
+) -> Result<Vec<PathBuf>, CloneError> {
+    let resolve_raw = |raw: &str| -> PathBuf {
+        let p = PathBuf::from(raw);
+        if p.is_absolute() {
+            p
+        } else {
+            original_dir.join(p)
+        }
+    };
+    let mut resolved = Vec::new();
+    let mut seen: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+
+    for raw in &args.reference {
+        let candidate = resolve_raw(raw);
+        let Some(objects_dir) = resolve_reference_objects_dir(&candidate) else {
+            return Err(CloneError::SetupFailed {
+                message: format!("reference repository '{raw}' is not a local repository"),
+            });
+        };
+        if seen.insert(objects_dir.clone()) {
+            resolved.push(objects_dir);
+        }
+    }
+
+    for raw in &args.reference_if_able {
+        let candidate = resolve_raw(raw);
+        if let Some(objects_dir) = resolve_reference_objects_dir(&candidate)
+            && seen.insert(objects_dir.clone())
+        {
+            resolved.push(objects_dir);
+        }
+    }
+
+    Ok(resolved)
+}
+
+/// Materialize every object reachable from the cloned repository that currently
+/// resides only in registered `objects/info/alternates` into the clone's own
+/// local object store (`dest_objects`), then remove `objects/info/alternates`
+/// so `clone --reference ... --dissociate` borrows during fetch while leaving a
+/// 100% self-contained repository (`CFP-14`).
+async fn dissociate_reference_alternates(
+    dest_objects: &Path,
+    extra_roots: &[git_internal::hash::ObjectHash],
+    hash_kind: git_internal::hash::HashKind,
+    allow_partial_missing: bool,
+) -> Result<(), CloneError> {
+    let mut roots: Vec<git_internal::hash::ObjectHash> = extra_roots.to_vec();
+
+    let local_branches =
+        Branch::list_branches_result(None)
+            .await
+            .map_err(|error| CloneError::SetupFailed {
+                message: format!("failed to list local branches during --dissociate: {error}"),
+            })?;
+    roots.extend(local_branches.into_iter().map(|b| b.commit));
+
+    let remote_branches = Branch::list_all_remote_branches_result()
+        .await
+        .map_err(|error| CloneError::SetupFailed {
+            message: format!("failed to list remote branches during --dissociate: {error}"),
+        })?;
+    roots.extend(remote_branches.into_iter().map(|b| b.commit));
+
+    let remote_heads = Head::list_all_remote_heads_result()
+        .await
+        .map_err(|error| CloneError::SetupFailed {
+            message: format!("failed to list remote HEADs during --dissociate: {error}"),
+        })?;
+    for (_, head) in remote_heads {
+        if let Head::Detached(oid) = head {
+            roots.push(oid);
+        }
+    }
+
+    if let Some(head_oid) =
+        Head::current_commit_result()
+            .await
+            .map_err(|error| CloneError::SetupFailed {
+                message: format!("failed to read HEAD during --dissociate: {error}"),
+            })?
+    {
+        roots.push(head_oid);
+    }
+
+    let raw_tags = command::show_ref::list_raw_tag_refs_for_show_ref()
+        .await
+        .map_err(|error| CloneError::SetupFailed {
+            message: format!("failed to list tags during --dissociate: {error}"),
+        })?;
+    roots.extend(raw_tags.into_iter().map(|(_, oid)| oid));
+
+    let generic_refs =
+        Branch::list_generic_refs_result()
+            .await
+            .map_err(|error| CloneError::SetupFailed {
+                message: format!("failed to list generic refs during --dissociate: {error}"),
+            })?;
+    roots.extend(generic_refs.into_iter().map(|(_, oid)| oid));
+
+    dissociate_reachable_objects_from_roots(dest_objects, &roots, hash_kind, allow_partial_missing)
+}
+
+fn dissociate_reachable_objects_from_roots(
+    dest_objects: &Path,
+    roots: &[git_internal::hash::ObjectHash],
+    hash_kind: git_internal::hash::HashKind,
+    allow_partial_missing: bool,
+) -> Result<(), CloneError> {
+    use std::collections::{HashSet, VecDeque};
+
+    use git_internal::internal::object::{
+        ObjectTrait,
+        commit::Commit,
+        tag::Tag,
+        tree::{Tree, TreeItemMode},
+        types::ObjectType,
+    };
+
+    // Collect shallow boundaries so we never walk beyond shallow grafts.
+    let mut shallow_boundaries: HashSet<git_internal::hash::ObjectHash> = HashSet::new();
+    if let Some(storage_root) = dest_objects.parent()
+        && let Ok(shallow_contents) = fs::read_to_string(storage_root.join("shallow"))
+    {
+        for line in shallow_contents.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(oid) = crate::internal::object_format::parse_hex_for_kind(hash_kind, trimmed)
+            {
+                shallow_boundaries.insert(oid);
+            }
+        }
+    }
+
+    const MAX_DISSOCIATE_STRUCTURAL_BYTES: u64 = 64 * 1024 * 1024;
+    let combined_local = crate::utils::storage::local::LocalStorage::open_no_create_with_alternates(
+        dest_objects.to_path_buf(),
+    );
+    let local_storage =
+        crate::utils::client_storage::ClientStorage::try_init_local(dest_objects.to_path_buf())
+            .map_err(|error| CloneError::SetupFailed {
+                message: format!(
+                    "could not open local object store '{}' for --dissociate: {error}",
+                    dest_objects.display()
+                ),
+            })?;
+
+    let mut visited: HashSet<git_internal::hash::ObjectHash> = HashSet::new();
+    let mut queue: VecDeque<git_internal::hash::ObjectHash> = VecDeque::new();
+    for &oid in roots {
+        if visited.insert(oid) {
+            queue.push_back(oid);
+        }
+    }
+
+    while let Some(oid) = queue.pop_front() {
+        let obj_type = match local_storage.get_object_type_bounded(&oid) {
+            Ok(ObjectType::Blob) => continue,
+            Ok(local_type) => local_type,
+            Err(git_internal::errors::GitError::ObjectNotFound(_)) => {
+                match combined_local.copy_object_from_alternates_streaming(&oid, dest_objects) {
+                    Ok(ObjectType::Blob) => continue,
+                    Ok(copied_type) => copied_type,
+                    Err(git_internal::errors::GitError::ObjectNotFound(_))
+                        if allow_partial_missing =>
+                    {
+                        continue;
+                    }
+                    Err(error) => {
+                        return Err(CloneError::SetupFailed {
+                            message: format!(
+                                "failed to materialize borrowed object {oid} during --dissociate: {error}"
+                            ),
+                        });
+                    }
+                }
+            }
+            Err(error) => {
+                return Err(CloneError::SetupFailed {
+                    message: format!(
+                        "failed to inspect local object {oid} during --dissociate: {error}"
+                    ),
+                });
+            }
+        };
+
+        let (data, _) = local_storage
+            .get_typed_bounded_sync(&oid, MAX_DISSOCIATE_STRUCTURAL_BYTES)
+            .map_err(|error| CloneError::SetupFailed {
+                message: format!(
+                    "failed to read local {obj_type} object {oid} during --dissociate: {error}"
+                ),
+            })?;
+
+        match obj_type {
+            ObjectType::Commit => {
+                let commit =
+                    Commit::from_bytes(&data, oid).map_err(|error| CloneError::SetupFailed {
+                        message: format!(
+                            "failed to parse commit {oid} during --dissociate: {error}"
+                        ),
+                    })?;
+                if visited.insert(commit.tree_id) {
+                    queue.push_back(commit.tree_id);
+                }
+                if !shallow_boundaries.contains(&oid) {
+                    for parent in commit.parent_commit_ids {
+                        if visited.insert(parent) {
+                            queue.push_back(parent);
+                        }
+                    }
+                }
+            }
+            ObjectType::Tree => {
+                let tree =
+                    Tree::from_bytes(&data, oid).map_err(|error| CloneError::SetupFailed {
+                        message: format!("failed to parse tree {oid} during --dissociate: {error}"),
+                    })?;
+                for item in tree.tree_items {
+                    if item.mode == TreeItemMode::Commit {
+                        continue;
+                    }
+                    if visited.insert(item.id) {
+                        queue.push_back(item.id);
+                    }
+                }
+            }
+            ObjectType::Tag => {
+                let tag = Tag::from_bytes(&data, oid).map_err(|error| CloneError::SetupFailed {
+                    message: format!("failed to parse tag {oid} during --dissociate: {error}"),
+                })?;
+                if visited.insert(tag.object_hash) {
+                    queue.push_back(tag.object_hash);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let alternates_file = dest_objects.join("info").join("alternates");
+    match fs::remove_file(&alternates_file) {
+        Ok(()) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(CloneError::SetupFailed {
+                message: format!(
+                    "could not remove '{}' during --dissociate: {error}",
+                    alternates_file.display()
+                ),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Warnings for fetch-shaping flags Libra cannot honor (`--filter`,
@@ -421,19 +721,31 @@ fn inferred_clone_destination(url: &str, bare: bool) -> Option<String> {
     }
 }
 
-/// A plain filesystem Git path uses Git's local-clone rules: `--depth`,
+/// A plain filesystem Git or Libra path uses Git's local-clone rules: `--depth`,
 /// `--shallow-since`, `--shallow-exclude`, and `--filter` are ignored.
-/// `file://` and `--no-local` keep transport semantics. A local Libra source
-/// stays on the fail-closed path (D20).
-fn uses_local_clone_semantics(args: &CloneArgs, remote_client: &fetch::RemoteClient) -> bool {
+/// `file://`, `--no-local`, and shallow local sources keep transport semantics
+/// so shallow boundaries are preserved.
+fn uses_local_clone_semantics(
+    args: &CloneArgs,
+    remote_client: &fetch::RemoteClient,
+    discovery: &crate::internal::protocol::DiscoveryResult,
+) -> bool {
+    if args.upload_pack.is_some() {
+        return false;
+    }
     match remote_client {
         fetch::RemoteClient::Bundle(_) => {
             remote_spec_is_plain_local_path(&args.remote_repo) && !args.no_local
         }
-        fetch::RemoteClient::Local(client) if !client.is_libra_source() => {
-            // A shallow Git source must use the transport so its `.git/shallow`
+        fetch::RemoteClient::Local(client) => {
+            // A shallow local source must use the transport so its shallow
             // boundaries are copied (git `builtin/clone.c:1333-1340`).
-            if git_source_is_shallow(client.repo_path()) {
+            let source_is_shallow = if client.is_libra_source() {
+                !discovery.shallow_boundaries.is_empty()
+            } else {
+                git_source_is_shallow(client.repo_path())
+            };
+            if source_is_shallow {
                 return false;
             }
             remote_spec_is_plain_local_path(&args.remote_repo) && !args.no_local
@@ -582,8 +894,14 @@ async fn apply_sparse_cone_clone() -> Result<(), CloneError> {
                     let path = format!("{prefix}{}", item.name);
                     if matches!(item.mode, TreeItemMode::Tree) {
                         walk(item.id, &format!("{path}/"), index)?;
-                    } else if matches!(item.mode, TreeItemMode::Blob) {
-                        let mut entry = git_internal::internal::index::IndexEntry {
+                    } else {
+                        let mode = match item.mode {
+                            TreeItemMode::BlobExecutable => 0o100755,
+                            TreeItemMode::Link => 0o120000,
+                            TreeItemMode::Commit => 0o160000,
+                            _ => 0o100644,
+                        };
+                        let entry = git_internal::internal::index::IndexEntry {
                             ctime: git_internal::internal::index::Time::from_system_time(
                                 std::time::UNIX_EPOCH,
                             ),
@@ -592,20 +910,13 @@ async fn apply_sparse_cone_clone() -> Result<(), CloneError> {
                             ),
                             dev: 0,
                             ino: 0,
-                            mode: 0o100644,
+                            mode,
                             uid: 0,
                             gid: 0,
                             size: 0,
                             hash: item.id,
                             flags: git_internal::internal::index::Flags::new(path.len() as u16),
                             name: path.clone(),
-                        };
-                        entry.mode = if matches!(item.mode, TreeItemMode::BlobExecutable) {
-                            0o100755
-                        } else if matches!(item.mode, TreeItemMode::Link) {
-                            0o120000
-                        } else {
-                            0o100644
                         };
                         index.add(entry);
                     }
@@ -663,6 +974,21 @@ async fn apply_sparse_cone_clone() -> Result<(), CloneError> {
     for dir in dirs {
         let _ = std::fs::remove_dir(&dir);
     }
+    // Persist `.libra/info/sparse-checkout` with the initial cone-mode root rules
+    // (`/*` and `!/*/`) so `sparse-checkout`, `checkout`, `switch`, `reset`,
+    // `restore`, `mv`, `rm`, `add`, and `merge` share one authoritative rule file.
+    let worktree_gitdir = crate::utils::util::try_get_worktree_gitdir(None).map_err(|source| {
+        CloneError::SetupFailed {
+            message: format!("failed to locate worktree metadata dir for --sparse: {source}"),
+        }
+    })?;
+    crate::internal::sparse_checkout::write_rules_file(
+        &worktree_gitdir,
+        &crate::internal::sparse_checkout::SparseCheckoutRules::cone_root_only(),
+    )
+    .map_err(|source| CloneError::SetupFailed {
+        message: format!("failed to write sparse-checkout rules for --sparse: {source}"),
+    })?;
     Ok(())
 }
 
@@ -691,138 +1017,118 @@ fn source_detached_head_oid(discovery: &DiscoveryResult) -> Option<git_internal:
 
 /// Normalize the command-line `--filter` values into a transfer filter.
 ///
-/// One `blob:none` is honoured; one `sparse:oid=` is validated but not applied;
-/// everything else (including several differing values) fails closed.
+/// Supports `blob:none`, `blob:limit=<n>[kmg]`, `tree:<depth>`,
+/// `object:type=<commit|tag|tree|blob>`, `sparse:oid=<spec>`, and arbitrary
+/// `combine:<f1>+<f2>+...` combinations, deduplicating repeated identical
+/// filters while preserving order (`CFP-10`).
 fn normalize_clone_filter(filters: &[String]) -> Result<Option<ObjectFilter>, CloneError> {
-    let mut specs = filters
-        .iter()
-        .map(|filter| filter.trim().to_string())
-        .filter(|filter| !filter.is_empty())
-        .collect::<Vec<_>>();
-    if specs.is_empty() {
-        return Ok(None);
-    }
-    // An explicit `combine:a+b` is the same request as `--filter=a --filter=b`.
-    if specs.len() == 1
-        && let Some(body) = specs[0].strip_prefix("combine:")
-    {
-        specs = body.split('+').map(str::to_string).collect();
-    }
-    specs.sort();
-    let normalized = specs.iter().map(String::as_str).collect::<Vec<_>>();
-    match normalized.as_slice() {
-        ["blob:none"] => Ok(Some(ObjectFilter::BlobNone)),
-        ["blob:none", "tree:1"] => Ok(Some(ObjectFilter::BlobNoneTreeDepth1)),
-        [spec] if spec.starts_with("sparse:oid=") => Ok(None),
-        [spec] => Err(CloneError::UnsupportedFilter {
-            filter: (*spec).to_string(),
-            kind: "unsupported filter",
-        }),
-        _ => Err(CloneError::UnsupportedFilter {
-            filter: normalized.join("+"),
-            kind: "unsupported filter combination",
-        }),
+    ObjectFilter::parse_many(filters).map_err(|error| CloneError::UnsupportedFilter {
+        filter: error.filter,
+        kind: error.kind,
+    })
+}
+
+/// Thread-local hash-kind guard for synchronous foreign/local object store reads.
+struct CloneHashKindGuard {
+    previous: git_internal::hash::HashKind,
+}
+
+impl CloneHashKindGuard {
+    fn switch_to(kind: git_internal::hash::HashKind) -> Self {
+        let previous = git_internal::hash::get_hash_kind();
+        git_internal::hash::set_hash_kind(kind);
+        Self { previous }
     }
 }
 
-/// Validate a `sparse:oid=<rev>:<path>` filter against a local Libra source.
+impl Drop for CloneHashKindGuard {
+    fn drop(&mut self) {
+        git_internal::hash::set_hash_kind(self.previous);
+    }
+}
+
+/// Recursively validate and populate any `sparse:oid=<spec>` sub-filters
+/// against a local Libra or Git source before the destination directory is
+/// created (`CFP-11`). For network remotes, the `sparse:oid=<spec>` filter is
+/// preserved verbatim and negotiated on the wire so the remote upload-pack
+/// validates and enforces it.
+fn populate_sparse_oid_filters(
+    filter: &mut ObjectFilter,
+    remote_client: &fetch::RemoteClient,
+    discovery: &DiscoveryResult,
+) -> Result<(), CloneError> {
+    match filter {
+        ObjectFilter::SparseOid { spec, rules } => {
+            *rules = validate_sparse_oid_filter(remote_client, discovery, spec)?;
+            Ok(())
+        }
+        ObjectFilter::Combine(parts) => {
+            for part in parts {
+                populate_sparse_oid_filters(part, remote_client, discovery)?;
+            }
+            Ok(())
+        }
+        ObjectFilter::BlobNone
+        | ObjectFilter::BlobLimit(_)
+        | ObjectFilter::TreeDepth(_)
+        | ObjectFilter::ObjectType(_) => Ok(()),
+    }
+}
+
+/// Validate a `sparse:oid=<spec>` filter against a local Libra or Git source.
+///
+/// Uses the raw OID expression `spec` (e.g. `main:no-such-name`, `main`) in
+/// diagnostics so error messages match Git's exact wording (`CFP-11`).
 fn validate_sparse_oid_filter(
     remote_client: &fetch::RemoteClient,
     discovery: &DiscoveryResult,
     spec: &str,
-    filter: &str,
 ) -> Result<Vec<String>, CloneError> {
     let fetch::RemoteClient::Local(client) = remote_client else {
+        // Network remotes validate and evaluate `filter sparse:oid=<spec>` on
+        // the server during upload-pack negotiation (`CFP-10` / `CFP-11`).
         return Ok(Vec::new());
     };
-    if !client.is_libra_source() {
-        return Ok(Vec::new());
-    }
-    let (rev, path) = match spec.split_once(':') {
-        Some((rev, path)) => (rev, path),
-        None => (spec, ""),
-    };
-    if path.is_empty() {
-        return Err(CloneError::SparseFilterInvalid {
-            filter: filter.to_string(),
+    let _hash_guard = CloneHashKindGuard::switch_to(discovery.hash_kind);
+    let objects_dir = client.object_storage_dir();
+    if !objects_dir.is_dir() {
+        return Err(CloneError::SparseBlobUnreadable {
+            filter: spec.to_string(),
         });
     }
-    let commit_oid = discovery
+    let storage = crate::utils::client_storage::ClientStorage::init_local_existing_with_alternates(
+        objects_dir,
+    );
+    let refs: Vec<(String, String)> = discovery
         .refs
         .iter()
-        .find(|reference| {
-            reference._ref == rev
-                || reference._ref == format!("refs/heads/{rev}")
-                || reference._ref == format!("refs/tags/{rev}")
-        })
-        .and_then(|reference| crate::internal::object_format::parse_repo_oid(&reference._hash).ok())
-        .ok_or_else(|| CloneError::SparseBlobUnreadable {
-            filter: filter.to_string(),
-        })?;
-    let storage = crate::utils::client_storage::ClientStorage::try_init_local(
-        client.repo_path().join("objects"),
+        .map(|r| (r._hash.clone(), r._ref.clone()))
+        .collect();
+    crate::internal::protocol::local_client::resolve_sparse_filter_rules(
+        &storage,
+        discovery.hash_kind,
+        &refs,
+        spec,
+        None,
     )
-    .map_err(|_| CloneError::SparseBlobUnreadable {
-        filter: filter.to_string(),
-    })?;
-    let blob_oid = find_blob_in_commit(&storage, &commit_oid, path).map_err(|_| {
-        CloneError::SparseBlobUnreadable {
-            filter: filter.to_string(),
+    .map_err(|err| {
+        match err {
+        crate::internal::protocol::local_client::SparseFilterResolveError::MissingOrUnreadable {
+            filter,
+        } => CloneError::SparseBlobUnreadable { filter },
+        crate::internal::protocol::local_client::SparseFilterResolveError::Invalid { filter } => {
+            CloneError::SparseFilterInvalid { filter }
         }
-    })?;
-    let bytes = storage
-        .get(&blob_oid)
-        .map_err(|_| CloneError::SparseBlobUnreadable {
-            filter: filter.to_string(),
-        })?;
-    let text = String::from_utf8_lossy(&bytes);
-    if text.contains('\0') {
-        return Err(CloneError::SparseFilterInvalid {
-            filter: filter.to_string(),
-        });
     }
-    let rules = text
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty() && !line.starts_with('#'))
-        .map(str::to_string)
-        .collect::<Vec<_>>();
-    if rules.is_empty() {
-        return Err(CloneError::SparseFilterInvalid {
-            filter: filter.to_string(),
-        });
-    }
-    Ok(rules)
-}
-
-/// Resolve `<path>` inside the commit's tree, returning the blob id.
-fn find_blob_in_commit(
-    storage: &crate::utils::client_storage::ClientStorage,
-    commit_oid: &git_internal::hash::ObjectHash,
-    path: &str,
-) -> Result<git_internal::hash::ObjectHash, String> {
-    use git_internal::internal::object::{ObjectTrait, commit::Commit, tree::Tree};
-    let commit_bytes = storage.get(commit_oid).map_err(|error| error.to_string())?;
-    let commit =
-        Commit::from_bytes(&commit_bytes, *commit_oid).map_err(|error| error.to_string())?;
-    let mut current = commit.tree_id;
-    for component in path.trim_matches('/').split('/') {
-        let tree_bytes = storage.get(&current).map_err(|error| error.to_string())?;
-        let tree = Tree::from_bytes(&tree_bytes, current).map_err(|error| error.to_string())?;
-        let entry = tree
-            .tree_items
-            .iter()
-            .find(|item| item.name == component)
-            .ok_or_else(|| format!("'{path}' not found in the commit tree"))?;
-        current = entry.id;
-    }
-    Ok(current)
+    })
 }
 
 fn clone_fetch_option_warnings(args: &CloneArgs, local_clone: bool) -> Vec<String> {
     // A plain local path copies every object even when the transport is used, so
     // its fetch-optimization options are reported as local-clone no-ops.
-    let plain_local_source = remote_spec_is_plain_local_path(&args.remote_repo) && !args.no_local;
+    let plain_local_source = remote_spec_is_plain_local_path(&args.remote_repo)
+        && !args.no_local
+        && args.upload_pack.is_none();
     if local_clone || plain_local_source {
         local_clone_ignored_option_warnings(args)
     } else {
@@ -832,17 +1138,6 @@ fn clone_fetch_option_warnings(args: &CloneArgs, local_clone: bool) -> Vec<Strin
 
 fn unsupported_fetch_optimization_warnings(args: &CloneArgs) -> Vec<String> {
     let mut warnings = Vec::new();
-    if args
-        .filter
-        .iter()
-        .any(|filter| filter.trim().starts_with("sparse:oid="))
-    {
-        warnings.push(
-            "--filter=sparse:oid is validated but not applied: Libra clones the full object set \
-             for this spec"
-                .to_string(),
-        );
-    }
     if args.shallow_since.is_some() {
         warnings.push(
             "--shallow-since is ignored: Libra bounds shallow history only by --depth, so the date \
@@ -876,7 +1171,8 @@ impl CloneArgs {
     }
 }
 
-/// Parse `-c <key>=<value>` entries, refusing a missing `=` or an empty key.
+/// Parse `-c <key>=<value>` entries, refusing a missing `=` or an invalid
+/// `<section>[.<subsection>].<variable>` configuration key.
 fn parse_clone_config(entries: &[String]) -> Result<Vec<(String, String)>, CloneError> {
     entries
         .iter()
@@ -887,7 +1183,7 @@ fn parse_clone_config(entries: &[String]) -> Result<Vec<(String, String)>, Clone
                     .ok_or_else(|| CloneError::InvalidConfigEntry {
                         entry: entry.clone(),
                     })?;
-            if key.trim().is_empty() {
+            if key.trim().is_empty() || ConfigKeyIdentity::parse(key).is_err() {
                 return Err(CloneError::InvalidConfigEntry {
                     entry: entry.clone(),
                 });
@@ -895,6 +1191,66 @@ fn parse_clone_config(entries: &[String]) -> Result<Vec<(String, String)>, Clone
             Ok((key.to_string(), value.to_string()))
         })
         .collect()
+}
+
+/// Persist mirror config entries (`remote.<name>.url`, `.mirror`), the default
+/// `remote.<name>.fetch` mapping, and explicit `-c` overrides into the newly
+/// initialized repository config, propagating any storage write failure
+/// immediately before fetching.
+async fn persist_clone_config_entries<FSet, FutSet, FAdd, FutAdd>(
+    mirror_url: Option<&str>,
+    remote_name: &str,
+    default_fetch_spec: Option<&str>,
+    config_overrides: &[(String, String)],
+    mut set_config: FSet,
+    mut add_config: FAdd,
+) -> Result<(), CloneError>
+where
+    FSet: FnMut(String, String) -> FutSet,
+    FutSet: std::future::Future<Output = anyhow::Result<()>>,
+    FAdd: FnMut(String, String) -> FutAdd,
+    FutAdd: std::future::Future<Output = anyhow::Result<()>>,
+{
+    let remote_fetch_key = format!("remote.{remote_name}.fetch");
+    if let Some(url) = mirror_url {
+        let url_key = format!("remote.{remote_name}.url");
+        set_config(url_key.clone(), url.to_string())
+            .await
+            .map_err(|error| CloneError::SetupFailed {
+                message: format!("failed to write config '{url_key}': {error}"),
+            })?;
+    }
+    if let Some(spec) = default_fetch_spec {
+        add_config(remote_fetch_key.clone(), spec.to_string())
+            .await
+            .map_err(|error| CloneError::SetupFailed {
+                message: format!("failed to write config '{remote_fetch_key}': {error}"),
+            })?;
+    }
+    if mirror_url.is_some() {
+        let mirror_key = format!("remote.{remote_name}.mirror");
+        set_config(mirror_key.clone(), "true".to_string())
+            .await
+            .map_err(|error| CloneError::SetupFailed {
+                message: format!("failed to write config '{mirror_key}': {error}"),
+            })?;
+    }
+
+    // `-c <key>=<value>`: record every entry in the new repository's config in
+    // command-line order (Git writes the same values into the clone).
+    for (key, value) in config_overrides {
+        if key.eq_ignore_ascii_case(&remote_fetch_key) && default_fetch_spec == Some(value.as_str())
+        {
+            continue;
+        }
+        add_config(key.clone(), value.clone())
+            .await
+            .map_err(|error| CloneError::SetupFailed {
+                message: format!("failed to write config '{key}': {error}"),
+            })?;
+    }
+
+    Ok(())
 }
 
 /// Start point selected by `-b`/`--branch` (or default remote HEAD) during
@@ -934,36 +1290,20 @@ fn clone_fetch_branch(
     discovery: &DiscoveryResult,
     single_branch: bool,
 ) -> Option<String> {
-    if let Some(revision) = args.revision.as_deref() {
-        // Fetch exactly the requested ref. A tag (or any non-head ref) needs an
-        // explicit destination; the revision clone deletes the persisted row
-        // again right after the checkout.
-        if revision.starts_with("refs/heads/") {
-            return Some(revision.to_string());
-        }
-        // Tag destinations are rejected by the fetch refspec validator, so map
-        // the tag onto a temporary remote-tracking destination; the revision
-        // clone deletes that ref right after the checkout.
-        let remote = args.origin.clone().unwrap_or_else(|| "origin".to_string());
-        return Some(format!("{revision}:refs/remotes/{remote}/_revision"));
-    }
-    if let Some(branch) = args.branch.clone() {
-        if !args.mirror
-            && matches!(
-                resolve_clone_branch_arg(discovery, &branch),
-                Some(CloneStartPoint::Tag(_))
-            )
-        {
-            return if single_branch {
-                Some(format!("+refs/tags/{branch}:refs/tags/{branch}"))
-            } else {
-                None
-            };
-        }
-        return Some(branch);
+    if args.mirror || args.revision.is_some() {
+        return None;
     }
     if !single_branch {
         return None;
+    }
+    if let Some(branch) = args.branch.clone() {
+        if matches!(
+            resolve_clone_branch_arg(discovery, &branch),
+            Some(CloneStartPoint::Tag(_))
+        ) {
+            return Some(format!("+refs/tags/{branch}:refs/tags/{branch}"));
+        }
+        return Some(branch);
     }
     let remote_head = discovery
         .refs
@@ -977,6 +1317,89 @@ fn clone_fetch_branch(
         .cloned()
         .collect::<Vec<_>>();
     fetch::resolve_remote_default_branch(&discovery.capabilities, &ref_heads, remote_head.as_ref())
+}
+
+/// Resolve `--revision=<rev>` against advertised remote refs or a full commit
+/// OID (CFP-08 / DEFER-CL-06), returning the commit OID to check out as a
+/// detached HEAD.
+fn resolve_clone_revision(
+    revision: &str,
+    remote_client: &fetch::RemoteClient,
+    discovery: &DiscoveryResult,
+) -> Result<git_internal::hash::ObjectHash, CloneError> {
+    if let Some(reference) = discovery
+        .refs
+        .iter()
+        .find(|reference| reference._ref == revision && !reference._ref.ends_with("^{}"))
+    {
+        let peeled_ref = format!("{revision}^{{}}");
+        let target_hex = discovery
+            .refs
+            .iter()
+            .find(|candidate| candidate._ref == peeled_ref)
+            .map(|candidate| candidate._hash.as_str())
+            .unwrap_or(reference._hash.as_str());
+        let oid =
+            crate::internal::object_format::parse_hex_for_kind(discovery.hash_kind, target_hex)
+                .map_err(|_| CloneError::RevisionNotFound {
+                    revision: revision.to_string(),
+                })?;
+        if reference._ref.starts_with("refs/tags/")
+            && let fetch::RemoteClient::Local(client) = remote_client
+            && let Some(peeled) = client.resolve_commit_oid(&oid, discovery.hash_kind)
+        {
+            return Ok(peeled);
+        }
+        return Ok(oid);
+    }
+
+    if let Ok(oid) =
+        crate::internal::object_format::parse_hex_for_kind(discovery.hash_kind, revision)
+    {
+        if let Some(reference) = discovery.refs.iter().find(|reference| {
+            !reference._ref.ends_with("^{}") && reference._hash.eq_ignore_ascii_case(revision)
+        }) {
+            let peeled_ref = format!("{}^{{}}", reference._ref);
+            if let Some(peeled) = discovery
+                .refs
+                .iter()
+                .find(|candidate| candidate._ref == peeled_ref)
+                .and_then(|candidate| {
+                    crate::internal::object_format::parse_hex_for_kind(
+                        discovery.hash_kind,
+                        &candidate._hash,
+                    )
+                    .ok()
+                })
+            {
+                return Ok(peeled);
+            }
+            if let fetch::RemoteClient::Local(client) = remote_client
+                && let Some(peeled) = client.resolve_commit_oid(&oid, discovery.hash_kind)
+            {
+                return Ok(peeled);
+            }
+            return Ok(oid);
+        }
+        if let fetch::RemoteClient::Local(client) = remote_client {
+            if let Some(commit_oid) = client.resolve_commit_oid(&oid, discovery.hash_kind) {
+                return Ok(commit_oid);
+            }
+        } else if discovery.capabilities.iter().any(|cap| {
+            matches!(
+                cap.as_str(),
+                "allow-tip-sha1-in-want"
+                    | "allow-reachable-sha1-in-want"
+                    | "allow-any-sha1-in-want"
+            )
+        }) {
+            return Ok(oid);
+        }
+    }
+
+    Err(CloneError::RevisionNotFound {
+        revision: revision.to_string(),
+    })
 }
 
 fn clone_should_reject_shallow(
@@ -1127,7 +1550,7 @@ pub enum CloneError {
     SeparateGitDirWithBare,
     #[error("failed to move repository metadata for --separate-git-dir: {message}")]
     SeparateGitDirFailed { message: String },
-    #[error("remote revision '{revision}' was not advertised by the source repository")]
+    #[error("remote revision '{revision}' not found")]
     RevisionNotFound { revision: String },
     #[error("invalid configuration entry '{entry}': expected <key>=<value>")]
     InvalidConfigEntry { entry: String },
@@ -1135,8 +1558,6 @@ pub enum CloneError {
     HardlinkFailed { message: String },
     #[error("object filter '{filter}' is not supported ({kind})")]
     UnsupportedFilter { filter: String, kind: &'static str },
-    #[error("ref storage format '{format}' is not supported; libra stores refs in sqlite")]
-    UnsupportedRefStorageFormat { format: String },
     #[error("unknown ref storage format '{format}'")]
     UnknownRefStorageFormat { format: String },
     #[error("unable to access sparse blob in '{filter}'")]
@@ -1151,8 +1572,6 @@ pub enum CloneError {
         "options '--bundle-uri' and '--depth/--shallow-since/--shallow-exclude' cannot be used together"
     )]
     BundleUriWithShallow,
-    #[error("--recurse-submodules is not supported: Libra does not implement submodules")]
-    RecurseSubmodulesUnsupported,
     #[error("failed to resolve remote HEAD for '{remote}'")]
     RemoteHeadState { remote: String, corrupt: bool },
 }
@@ -1235,15 +1654,8 @@ impl From<CloneError> for CliError {
                 .with_hint(
                     "the Cloudflare publish site host was removed; clone a git remote or use `libra cloud` for repository backup.",
                 ),
-            CloneError::UnsupportedRefStorageFormat { ref format } => {
-                CliError::command_usage(format!(
-                    "ref storage format '{format}' is not supported; libra stores refs in sqlite"
-                ))
-                .with_stable_code(crate::utils::error::StableErrorCode::Unsupported)
-                .with_hint("supported ref storage format: sqlite")
-            }
             CloneError::UnknownRefStorageFormat { ref format } => {
-                CliError::command_usage(format!("unknown ref storage format '{format}'"))
+                CliError::fatal(format!("unknown ref storage format '{format}'"))
                     .with_stable_code(crate::utils::error::StableErrorCode::CliInvalidArguments)
             }
             CloneError::SparseBlobUnreadable { ref filter } => {
@@ -1259,7 +1671,10 @@ impl From<CloneError> for CliError {
                     "object filter '{filter}' is not supported ({kind})"
                 ))
                 .with_stable_code(crate::utils::error::StableErrorCode::Unsupported)
-                .with_hint("supported filters today: blob:none, sparse:oid=<rev>:<path>")
+                .with_hint(
+                    "supported filters: blob:none, blob:limit=<n>, tree:<depth>, \
+                     object:type=<type>, sparse:oid=<rev>:<path>, combine:<f1>+<f2>",
+                )
             }
             CloneError::HardlinkFailed { ref message } => CliError::fatal(format!(
                 "local object transfer failed: {message}"
@@ -1270,11 +1685,13 @@ impl From<CloneError> for CliError {
             ))
             .with_stable_code(crate::utils::error::StableErrorCode::CliInvalidArguments)
             .with_hint("pass `-c <key>=<value>`; the key must not be empty"),
-            CloneError::RevisionNotFound { ref revision } => CliError::command_usage(format!(
-                "remote revision '{revision}' was not advertised by the source repository"
+            CloneError::RevisionNotFound { ref revision } => CliError::fatal(format!(
+                "remote revision '{revision}' not found"
             ))
             .with_stable_code(crate::utils::error::StableErrorCode::CliInvalidTarget)
-            .with_hint("pass a ref the remote advertises (for example refs/heads/main or refs/tags/v1)"),
+            .with_hint(
+                "pass a ref or commit OID present in the remote (for example refs/heads/main, refs/tags/v1, or a full commit OID)",
+            ),
             CloneError::SeparateGitDirWithBare => CliError::command_usage(error.to_string())
                 .with_stable_code(StableErrorCode::CliInvalidArguments)
                 .with_hint("drop either `--bare`/`--mirror` or `--separate-git-dir`"),
@@ -1289,11 +1706,6 @@ impl From<CloneError> for CliError {
                 ),
             CloneError::BundleUriWithShallow => CliError::fatal(error.to_string())
                 .with_stable_code(StableErrorCode::CliInvalidArguments),
-            CloneError::RecurseSubmodulesUnsupported => CliError::failure(error.to_string())
-                .with_stable_code(StableErrorCode::Unsupported)
-                .with_hint(
-                    "submodules are an intentional product boundary (see docs/development/commands/_compatibility.md D1 and D4); clone without --recurse-submodules",
-                ),
             CloneError::RemoteHeadState { remote, corrupt } => {
                 if corrupt {
                     CliError::fatal(format!(
@@ -1513,6 +1925,14 @@ fn map_fetch_error(source: fetch::FetchError) -> CliError {
         fetch::FetchError::TagObjectProbe { .. }
         | fetch::FetchError::StorageConfig { .. } => CliError::fatal(source.to_string())
             .with_stable_code(StableErrorCode::IoReadFailed),
+        fetch::FetchError::LazyObjectProbe { source: probe, .. } => {
+            fetch::map_lazy_object_probe_error(&source, probe)
+        }
+        fetch::FetchError::PartialCloneRollbackFailed {
+            remote,
+            written_keys,
+            ..
+        } => fetch::map_partial_clone_rollback_error(&source, remote, written_keys),
         _ => CliError::fatal(source.to_string())
             .with_stable_code(StableErrorCode::NetworkUnavailable)
             .with_hint("network error during transfer; check connectivity and retry"),
@@ -1774,7 +2194,8 @@ fn collect_object_files(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> Resu
 }
 
 /// Rewrite relative `objects/info/alternates` entries to absolute paths, like
-/// Git's `copy_alternates` (the clone must not resolve them against itself).
+/// Git's `copy_alternates` (the clone must not resolve them against itself),
+/// preserving and deduplicating any entries already registered in `dest_objects`.
 fn rewrite_alternates_absolute(source_objects: &Path, dest_objects: &Path) -> Result<(), String> {
     let source = source_objects.join("info").join("alternates");
     let dest = dest_objects.join("info").join("alternates");
@@ -1782,18 +2203,33 @@ fn rewrite_alternates_absolute(source_objects: &Path, dest_objects: &Path) -> Re
         return Ok(());
     };
     let mut rewritten = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    if let Ok(existing) = fs::read_to_string(&dest) {
+        for line in existing.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let key = fs::canonicalize(trimmed).unwrap_or_else(|_| PathBuf::from(trimmed));
+            if seen.insert(key) {
+                rewritten.push(trimmed.to_string());
+            }
+        }
+    }
     for line in contents.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
-        if Path::new(trimmed).is_absolute() {
-            rewritten.push(trimmed.to_string());
-            continue;
-        }
-        let resolved = source_objects.join(trimmed);
+        let resolved = if Path::new(trimmed).is_absolute() {
+            PathBuf::from(trimmed)
+        } else {
+            source_objects.join(trimmed)
+        };
         let absolute = fs::canonicalize(&resolved).unwrap_or(resolved);
-        rewritten.push(absolute.display().to_string());
+        if seen.insert(absolute.clone()) {
+            rewritten.push(absolute.display().to_string());
+        }
     }
     let mut body = rewritten.join("\n");
     if !body.is_empty() {
@@ -1820,7 +2256,7 @@ fn contains_initialized_repo(metadata_root: &Path) -> bool {
 /// initial checkout never depends on pointer discovery. `git_dir` must be
 /// absent or an empty directory; on failure the metadata is put back so the
 /// destination is never left half-relocated.
-fn relocate_libra_dir(worktree: &Path, git_dir: &Path) -> Result<(), String> {
+async fn relocate_libra_dir(worktree: &Path, git_dir: &Path) -> Result<(), String> {
     let storage = worktree.join(util::ROOT_DIR);
     if !storage.is_dir() {
         return Err(format!(
@@ -1828,6 +2264,7 @@ fn relocate_libra_dir(worktree: &Path, git_dir: &Path) -> Result<(), String> {
             storage.display()
         ));
     }
+    ensure_disjoint_relocation_paths(&storage, git_dir).map_err(|error| error.to_string())?;
     if git_dir.exists() {
         if !git_dir.is_dir() || !util::is_empty_dir(git_dir) {
             return Err(format!(
@@ -1869,7 +2306,10 @@ fn relocate_libra_dir(worktree: &Path, git_dir: &Path) -> Result<(), String> {
         }
     }
 
-    let pointer = format!("gitdir: {}\n", git_dir.display());
+    let canonical_git_dir = git_dir
+        .canonicalize()
+        .unwrap_or_else(|_| git_dir.to_path_buf());
+    let pointer = format!("gitdir: {}\n", canonical_git_dir.display());
     if let Err(error) = fs::write(&storage, pointer) {
         // Put the metadata back so a failed clone is not left half-relocated.
         let _ = fs::rename(git_dir, &storage);
@@ -1878,30 +2318,179 @@ fn relocate_libra_dir(worktree: &Path, git_dir: &Path) -> Result<(), String> {
             storage.display()
         ));
     }
+
+    // CFP-07 (#740 / TC-2194): persist `core.worktree` in the relocated config
+    // store on both SQLite and pure-Redb so commands invoked from the separate
+    // gitdir or via `GIT_DIR` resolve back to the worktree cleanly.
+    let canonical_worktree = worktree
+        .canonicalize()
+        .unwrap_or_else(|_| worktree.to_path_buf());
+    crate::internal::gitmodules::set_storage_config(
+        &canonical_git_dir,
+        "core.worktree",
+        &canonical_worktree.to_string_lossy(),
+    )
+    .await
+    .map_err(|error| format!("could not record core.worktree in relocated config: {error}"))?;
+    Ok(())
+}
+
+/// Resolve a relocation path that may not exist yet by canonicalizing the
+/// deepest existing ancestor (resolving symlinks) and normalizing remaining
+/// components. Rejects dangling symlinks and non-directory intermediates.
+fn resolve_relocation_path(path: &Path) -> io::Result<PathBuf> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        env::current_dir()?.join(path)
+    };
+    #[cfg(windows)]
+    let absolute = util::normalize_abs_path(&absolute);
+    let mut resolved = PathBuf::new();
+    let mut missing = Vec::<std::ffi::OsString>::new();
+    let mut components = absolute.components().peekable();
+    while let Some(component) = components.next() {
+        match component {
+            std::path::Component::Prefix(prefix) => resolved.push(prefix.as_os_str()),
+            std::path::Component::RootDir => resolved.push(component.as_os_str()),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if missing.pop().is_none() {
+                    resolved.pop();
+                }
+            }
+            std::path::Component::Normal(name) => {
+                if !missing.is_empty() {
+                    missing.push(name.to_os_string());
+                    continue;
+                }
+                let candidate = resolved.join(name);
+                match fs::canonicalize(&candidate) {
+                    Ok(real) => {
+                        if components.peek().is_some() && !fs::metadata(&real)?.is_dir() {
+                            return Err(io::Error::new(
+                                io::ErrorKind::NotADirectory,
+                                format!(
+                                    "path component '{}' is not a directory",
+                                    candidate.display()
+                                ),
+                            ));
+                        }
+                        resolved = real;
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                        match fs::symlink_metadata(&candidate) {
+                            Err(missing_error)
+                                if missing_error.kind() == io::ErrorKind::NotFound =>
+                            {
+                                missing.push(name.to_os_string());
+                            }
+                            Err(other) => return Err(other),
+                            Ok(_) => {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::InvalidInput,
+                                    format!(
+                                        "cannot resolve path through dangling symlink '{}'",
+                                        candidate.display()
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+    }
+    for name in missing {
+        resolved.push(name);
+    }
+    Ok(resolved)
+}
+
+fn ensure_disjoint_relocation_paths(src: &Path, dst: &Path) -> io::Result<()> {
+    let canon_src = if src.exists() {
+        fs::canonicalize(src)?
+    } else {
+        resolve_relocation_path(src)?
+    };
+    let canon_dst = resolve_relocation_path(dst)?;
+    if canon_dst == canon_src {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "--separate-git-dir '{}' cannot be the same as source metadata directory '{}'",
+                canon_dst.display(),
+                canon_src.display()
+            ),
+        ));
+    }
+    if canon_dst.starts_with(&canon_src) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "--separate-git-dir '{}' cannot be nested inside source metadata directory '{}'",
+                canon_dst.display(),
+                canon_src.display()
+            ),
+        ));
+    }
+    if canon_src.starts_with(&canon_dst) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "--separate-git-dir '{}' cannot contain source metadata directory '{}'",
+                canon_dst.display(),
+                canon_src.display()
+            ),
+        ));
+    }
     Ok(())
 }
 
 /// Recursive directory copy used when the metadata cannot be renamed across
-/// filesystems (symlinks, including `objects/info/alternates`, are recreated).
+/// filesystems (symlinks, including `objects/info/alternates`, are recreated
+/// without following them, and special files are rejected fail-closed).
 fn copy_dir_recursive(from: &Path, to: &Path) -> io::Result<()> {
+    ensure_disjoint_relocation_paths(from, to)?;
+    copy_dir_recursive_inner(from, to)
+}
+
+fn copy_dir_recursive_inner(from: &Path, to: &Path) -> io::Result<()> {
     fs::create_dir_all(to)?;
     for entry in fs::read_dir(from)? {
         let entry = entry?;
+        let src_path = entry.path();
         let target = to.join(entry.file_name());
         let file_type = entry.file_type()?;
-        if file_type.is_dir() {
-            copy_dir_recursive(&entry.path(), &target)?;
-        } else if file_type.is_symlink() {
-            let link = fs::read_link(entry.path())?;
+        if file_type.is_symlink() {
             #[cfg(unix)]
-            std::os::unix::fs::symlink(&link, &target)?;
+            {
+                let link = fs::read_link(&src_path)?;
+                std::os::unix::fs::symlink(&link, &target)?;
+            }
             #[cfg(not(unix))]
             {
-                let _ = link;
-                fs::copy(entry.path(), &target)?;
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    format!(
+                        "refusing to follow symlink '{}' during metadata relocation on this platform",
+                        src_path.display()
+                    ),
+                ));
             }
+        } else if file_type.is_dir() {
+            copy_dir_recursive_inner(&src_path, &target)?;
+        } else if file_type.is_file() {
+            fs::copy(&src_path, &target)?;
         } else {
-            fs::copy(entry.path(), &target)?;
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "refusing to copy special file '{}' during metadata relocation",
+                    src_path.display()
+                ),
+            ));
         }
     }
     Ok(())
@@ -2015,6 +2604,90 @@ fn clear_directory_contents(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Context propagated from a superproject `clone --recurse-submodules` down
+/// into nested `clone::execute_safe` invocations made by
+/// `command::submodule::run_clone_recurse_submodules`.
+#[derive(Debug, Clone)]
+struct CloneSubmodulePropagation {
+    super_workdir: PathBuf,
+    filter_specs: Vec<String>,
+    force_no_local: bool,
+    reference_roots: Vec<PathBuf>,
+    dissociate: bool,
+}
+
+tokio::task_local! {
+    static CLONE_SUBMODULE_PROPAGATION: CloneSubmodulePropagation;
+}
+
+fn parse_git_bool_value(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => Some(true),
+        "false" | "0" | "no" | "off" | "" => Some(false),
+        _ => None,
+    }
+}
+
+fn apply_submodule_clone_propagation(args: &mut CloneArgs, original_dir: &Path) {
+    let _ = CLONE_SUBMODULE_PROPAGATION.try_with(|prop| {
+        if !prop.filter_specs.is_empty() && args.filter.is_empty() {
+            args.filter = prop.filter_specs.clone();
+            if prop.force_no_local {
+                args.no_local = true;
+            }
+        }
+        if prop.dissociate {
+            args.dissociate = true;
+        }
+        if !prop.reference_roots.is_empty()
+            && args.reference.is_empty()
+            && args.reference_if_able.is_empty()
+            && let Some(raw_dest) = args.local_path.as_deref()
+        {
+            let dest_path = {
+                let p = PathBuf::from(raw_dest);
+                if p.is_absolute() {
+                    p
+                } else {
+                    original_dir.join(p)
+                }
+            };
+            let rel_path = dest_path
+                .strip_prefix(&prop.super_workdir)
+                .ok()
+                .map(Path::to_path_buf)
+                .or_else(|| {
+                    let canon_super = fs::canonicalize(&prop.super_workdir).ok()?;
+                    let parent = dest_path.parent()?;
+                    let file_name = dest_path.file_name()?;
+                    let canon_parent = fs::canonicalize(parent).ok()?;
+                    canon_parent
+                        .join(file_name)
+                        .strip_prefix(&canon_super)
+                        .ok()
+                        .map(Path::to_path_buf)
+                });
+            if let Some(rel_sub) = rel_path {
+                for ref_root in &prop.reference_roots {
+                    let direct_candidate = ref_root.join(&rel_sub);
+                    if resolve_reference_objects_dir(&direct_candidate).is_some() {
+                        args.reference_if_able
+                            .push(direct_candidate.to_string_lossy().into_owned());
+                        continue;
+                    }
+                    if let Some(ref_gitdir) = util::resolve_repo_gitdir(ref_root) {
+                        let modules_candidate = ref_gitdir.join("modules").join(&rel_sub);
+                        if resolve_reference_objects_dir(&modules_candidate).is_some() {
+                            args.reference_if_able
+                                .push(modules_candidate.to_string_lossy().into_owned());
+                        }
+                    }
+                }
+            }
+        }
+    });
+}
+
 // ---------------------------------------------------------------------------
 // Public entry points
 // ---------------------------------------------------------------------------
@@ -2043,50 +2716,54 @@ pub async fn execute(args: CloneArgs) {
 /// This is the **rendering layer**: it calls `execute_clone()` to get a
 /// `CloneOutput` and then renders it according to the `OutputConfig`.
 pub async fn execute_safe(mut args: CloneArgs, output: &OutputConfig) -> CliResult<()> {
-    // `-o`/`--origin` becomes a config key and a `refs/remotes/<name>/*` ref
-    // component, so reject invalid names up front (before touching the
-    // filesystem) rather than writing a malformed key/ref.
-    if let Some(name) = &args.origin {
-        validate_remote_name(name)?;
-    }
-
-    // `--mirror` implies `--bare`: the mirror is a bare repository whose refs
-    // mirror the source. Set it before dispatch so every bare-aware code path
-    // (layout, no checkout, cloud rejection) treats a mirror as bare.
-    if args.mirror {
-        args.bare = true;
-    }
-
-    let original_dir = util::cur_dir();
-    // §C.4.2: same as `init` — the target repository does not exist yet, and
-    // clone creates it, enters it and checks out INSIDE it. A pin from an
-    // enclosing repository would send the checkout's index write there.
-    let scope = crate::internal::worktree_scope::WorktreeScope::unpinned();
-    let (result, cleanup_warning) = execute_clone(&args, &original_dir, output).await;
-    drop(scope);
-
-    // Always restore the working directory.
-    if env::current_dir().ok().as_ref() != Some(&original_dir) {
-        #[cfg(test)]
-        let _cwd_lock = crate::utils::test::cwd_lock_guard();
-        env::set_current_dir(&original_dir).map_err(|source| {
-            CliError::from(CloneError::RestoreDirectory {
-                path: original_dir.clone(),
-                source,
-            })
-        })?;
-    }
-
-    match result {
-        Ok(clone_output) => render_clone_result(&clone_output, output),
-        Err(error) => {
-            let mut cli_error = CliError::from(error);
-            if let Some(warning) = cleanup_warning {
-                cli_error = cli_error.with_priority_hint(warning);
-            }
-            Err(cli_error)
+    Box::pin(async move {
+        // `-o`/`--origin` becomes a config key and a `refs/remotes/<name>/*` ref
+        // component, so reject invalid names up front (before touching the
+        // filesystem) rather than writing a malformed key/ref.
+        if let Some(name) = &args.origin {
+            validate_remote_name(name)?;
         }
-    }
+
+        // `--mirror` implies `--bare`: the mirror is a bare repository whose refs
+        // mirror the source. Set it before dispatch so every bare-aware code path
+        // (layout, no checkout, cloud rejection) treats a mirror as bare.
+        if args.mirror {
+            args.bare = true;
+        }
+
+        let original_dir = util::cur_dir();
+        apply_submodule_clone_propagation(&mut args, &original_dir);
+        // §C.4.2: same as `init` — the target repository does not exist yet, and
+        // clone creates it, enters it and checks out INSIDE it. A pin from an
+        // enclosing repository would send the checkout's index write there.
+        let scope = crate::internal::worktree_scope::WorktreeScope::unpinned();
+        let (result, cleanup_warning) = execute_clone(&args, &original_dir, output).await;
+        drop(scope);
+
+        // Always restore the working directory.
+        if env::current_dir().ok().as_ref() != Some(&original_dir) {
+            #[cfg(test)]
+            let _cwd_lock = crate::utils::test::cwd_lock_guard();
+            env::set_current_dir(&original_dir).map_err(|source| {
+                CliError::from(CloneError::RestoreDirectory {
+                    path: original_dir.clone(),
+                    source,
+                })
+            })?;
+        }
+
+        match result {
+            Ok(clone_output) => render_clone_result(&clone_output, output),
+            Err(error) => {
+                let mut cli_error = CliError::from(error);
+                if let Some(warning) = cleanup_warning {
+                    cli_error = cli_error.with_priority_hint(warning);
+                }
+                Err(cli_error)
+            }
+        }
+    })
+    .await
 }
 
 /// Render the successful clone result to stdout / stderr.
@@ -2161,7 +2838,13 @@ async fn execute_clone(
     original_dir: &Path,
     output: &OutputConfig,
 ) -> (Result<CloneOutput, CloneError>, Option<String>) {
-    match execute_clone_inner(args, original_dir, output).await {
+    match crate::internal::protocol::packet_trace::with_trace_context(
+        "clone",
+        original_dir,
+        execute_clone_inner(args, original_dir, output),
+    )
+    .await
+    {
         Ok(clone_output) => (Ok(clone_output), None),
         Err((error, cleanup_warning)) => (Err(error), cleanup_warning),
     }
@@ -2175,8 +2858,26 @@ async fn execute_clone_inner(
     original_dir: &Path,
     output: &OutputConfig,
 ) -> Result<CloneOutput, (CloneError, Option<String>)> {
-    if args.recurse_submodules.is_some() {
-        return Err((CloneError::RecurseSubmodulesUnsupported, None));
+    if args.also_filter_submodules && !args.no_also_filter_submodules {
+        if args.filter.is_empty() {
+            return Err((
+                CloneError::SetupFailed {
+                    message: "the option '--also-filter-submodules' requires '--filter'"
+                        .to_string(),
+                },
+                None,
+            ));
+        }
+        if args.recurse_submodules.is_none() || args.no_recurse_submodules {
+            return Err((
+                CloneError::SetupFailed {
+                    message:
+                        "the option '--also-filter-submodules' requires '--recurse-submodules'"
+                            .to_string(),
+                },
+                None,
+            ));
+        }
     }
 
     if args.bundle_uri.is_some()
@@ -2198,33 +2899,30 @@ async fn execute_clone_inner(
         return Err((CloneError::SeparateGitDirWithBare, None));
     }
 
-    // Filters this build does not implement fail closed instead of silently
-    // cloning everything (Git's `list-objects-filter` validation).
-    if let Some(format) = args.ref_storage_format.as_deref() {
-        match format.trim() {
-            // The only backend Libra implements; nothing to negotiate.
-            "sqlite" => {}
-            "files" | "reftable" => {
-                return Err((
-                    CloneError::UnsupportedRefStorageFormat {
-                        format: format.trim().to_string(),
-                    },
-                    None,
-                ));
-            }
-            other => {
-                return Err((
-                    CloneError::UnknownRefStorageFormat {
-                        format: other.to_string(),
-                    },
-                    None,
-                ));
-            }
-        }
+    // CFP-13 (#750): accept `files`, `reftable`, `sqlite`, and `redb`; reject
+    // unknown formats before creating the destination directory (`TC-0639`).
+    if let Some(format) = args.ref_storage_format.as_deref()
+        && crate::internal::ref_storage_format::RefStorageFormat::parse(
+            format,
+            crate::internal::ref_storage_format::RefStorageFormatSource::CloneCli,
+        )
+        .is_err()
+    {
+        return Err((
+            CloneError::UnknownRefStorageFormat {
+                format: format.to_string(),
+            },
+            None,
+        ));
     }
 
     let mut object_filter = match normalize_clone_filter(&args.filter) {
         Ok(filter) => filter,
+        Err(error) => return Err((error, None)),
+    };
+
+    let resolved_reference_objects = match resolve_clone_reference_objects(args, original_dir) {
+        Ok(objects) => objects,
         Err(error) => return Err((error, None)),
     };
 
@@ -2255,6 +2953,25 @@ async fn execute_clone_inner(
         local_path.join(util::ROOT_DIR)
     };
 
+    if let Some(raw_git_dir) = args.separate_git_dir.as_deref() {
+        let candidate_git_dir = {
+            let path = PathBuf::from(raw_git_dir);
+            if path.is_absolute() {
+                path
+            } else {
+                original_dir.join(path)
+            }
+        };
+        if let Err(error) = ensure_disjoint_relocation_paths(&metadata_root, &candidate_git_dir) {
+            return Err((
+                CloneError::SeparateGitDirFailed {
+                    message: error.to_string(),
+                },
+                None,
+            ));
+        }
+    }
+
     if crate::internal::protocol::mega2_traces::is_traces_locator_url(&args.remote_repo) {
         return Err((CloneError::TracesLocatorRefused, None));
     }
@@ -2264,34 +2981,43 @@ async fn execute_clone_inner(
         eprintln!("Connecting to {} ...", args.remote_repo);
     }
 
-    let host_key_confirmation =
-        crate::internal::protocol::ssh_client::host_key_confirmation_for_output(output);
-    let (remote_client, discovery) = fetch::discover_remote_with_name_and_confirmation(
-        &remote_repo,
-        None,
-        host_key_confirmation,
-    )
-    .await
-    .map_err(|source| (CloneError::DiscoverRemote { source }, None))?;
-
-    // `--filter=sparse:oid=<rev>:<path>` is validated against the source before
-    // the destination exists, like Git's `list-objects-filter` setup.
-    for filter in &args.filter {
-        if let Some(spec) = filter.trim().strip_prefix("sparse:oid=") {
-            match validate_sparse_oid_filter(&remote_client, &discovery, spec, filter.trim()) {
-                Ok(rules) => {
-                    object_filter = Some(ObjectFilter::SparseOid {
-                        spec: filter.trim().to_string(),
-                        rules,
-                    });
-                }
-                Err(error) => return Err((error, None)),
-            }
-        }
+    if let Some(raw_up) = args.upload_pack.as_deref()
+        && raw_up.trim().is_empty()
+    {
+        return Err((
+            CloneError::SetupFailed {
+                message: "upload-pack command cannot be empty".to_string(),
+            },
+            None,
+        ));
     }
 
-    // Inspect a local Git source's `.git/shallow` before creating the dest so
-    // `--reject-shallow` and corrupt metadata leave no partial clone behind.
+    let host_key_confirmation =
+        crate::internal::protocol::ssh_client::host_key_confirmation_for_output(output);
+    let (remote_client, discovery) =
+        fetch::discover_remote_with_name_and_confirmation_and_upload_pack(
+            &remote_repo,
+            None,
+            host_key_confirmation,
+            args.upload_pack.as_deref(),
+        )
+        .await
+        .map_err(|source| (CloneError::DiscoverRemote { source }, None))?;
+
+    // `--filter=sparse:oid=<rev>:<path>` (standalone or inside `combine:`) is
+    // validated against local Libra and Git sources before the destination
+    // exists, like Git's `list-objects-filter` setup (`CFP-11`).
+    if let Some(filter) = object_filter.as_mut()
+        && let Err(error) = populate_sparse_oid_filters(filter, &remote_client, &discovery)
+    {
+        return Err((error, None));
+    }
+
+    // Inspect a local Git/Libra source's shallow metadata before creating the
+    // dest so `--reject-shallow` and corrupt metadata leave no partial clone behind.
+    if !discovery.shallow_boundaries.is_empty() && args.reject_shallow {
+        return Err((CloneError::RejectShallow, None));
+    }
     match inspect_local_git_shallow(&remote_client) {
         Ok(set) if !set.oids().is_empty() && args.reject_shallow => {
             return Err((CloneError::RejectShallow, None));
@@ -2299,6 +3025,16 @@ async fn execute_clone_inner(
         Err(source) => return Err((CloneError::SourceShallow { source }, None)),
         _ => {}
     }
+
+    // Validate `--revision=<ref-or-oid>` before creating the destination
+    // directory so a missing revision fails cleanly with no leftover directory.
+    let resolved_revision_oid = match args.revision.as_deref() {
+        Some(revision) => match resolve_clone_revision(revision, &remote_client, &discovery) {
+            Ok(oid) => Some(oid),
+            Err(error) => return Err((error, None)),
+        },
+        None => None,
+    };
 
     // --- Step 3: Destination pre-checks ---
     if metadata_root.exists() && contains_initialized_repo(&metadata_root) {
@@ -2364,6 +3100,8 @@ async fn execute_clone_inner(
         original_dir,
         output,
         object_filter,
+        resolved_revision_oid,
+        &resolved_reference_objects,
     )
     .await
     .map_err(|error| {
@@ -2533,6 +3271,8 @@ async fn clone_into_destination(
     original_dir: &Path,
     output: &OutputConfig,
     object_filter: Option<ObjectFilter>,
+    resolved_revision_oid: Option<git_internal::hash::ObjectHash>,
+    resolved_reference_objects: &[PathBuf],
 ) -> Result<CloneOutput, CloneError> {
     // `--separate-git-dir` is resolved against the caller's directory; the
     // metadata move itself happens after the initial checkout below.
@@ -2545,10 +3285,9 @@ async fn clone_into_destination(
         }
     });
 
-    // lore.md 2.11: resolve the effective `--shared` decision BEFORE cwd
-    // changes into the new (empty) clone — a per-repo `clone.shared` in the
-    // directory being cloned FROM should count, and the fresh clone has no
-    // config yet.
+    // lore.md 2.11: resolve the effective `--shared`, `clone.filterSubmodules`,
+    // and `transfer.bundleURI` decisions BEFORE cwd changes into the new (empty)
+    // clone — a per-repo or global config in the caller context should count.
     let config_shared = crate::internal::config::read_cascaded_config_value(
         clone_config_local_target(),
         "clone.shared",
@@ -2556,9 +3295,27 @@ async fn clone_into_destination(
     .await
     .ok()
     .flatten()
-    .map(|v| matches!(v.trim(), "true" | "1" | "yes" | "on"))
+    .and_then(|v| parse_git_bool_value(&v))
     .unwrap_or(false);
     let effective_shared = !args.dissociate && !args.no_shared && (args.shared || config_shared);
+    let cascaded_filter_submodules = crate::internal::config::read_cascaded_config_value(
+        clone_config_local_target(),
+        "clone.filterSubmodules",
+    )
+    .await
+    .ok()
+    .flatten()
+    .and_then(|v| parse_git_bool_value(&v))
+    .unwrap_or(false);
+    let cascaded_transfer_bundle_uri = crate::internal::config::read_cascaded_config_value(
+        clone_config_local_target(),
+        "transfer.bundleURI",
+    )
+    .await
+    .ok()
+    .flatten()
+    .and_then(|v| parse_git_bool_value(&v))
+    .unwrap_or(false);
 
     #[cfg(test)]
     let _cwd_lock = crate::utils::test::cwd_lock_guard();
@@ -2574,113 +3331,70 @@ async fn clone_into_destination(
         eprintln!("Initializing repository ...");
     }
 
-    let init_output = command::init::run_init(command::init::InitArgs {
-        bare: args.bare,
-        template: None,
-        initial_branch: args.branch.clone(),
-        repo_directory: local_path.to_string_lossy().into_owned(),
-        quiet: true,
-        shared: None,
-        object_format: Some(object_format.clone()),
-        ref_format: None,
-        separate_git_dir: None,
-        separate_libra_dir: None,
-        recurse_submodules: false,
-        from_git_repository: None,
-        vault: true,
-    })
+    // GIC-13 (#942 / TC-3565): resolve relative `--template` against caller's
+    // original cwd before `init` runs inside `local_path`, preserving empty
+    // `--template=` so `init` skips built-in default templates.
+    let resolved_template = args.template.as_deref().map(|raw| {
+        if raw.is_empty() {
+            String::new()
+        } else {
+            let p = Path::new(raw);
+            if p.is_absolute() {
+                raw.to_string()
+            } else {
+                original_dir.join(p).to_string_lossy().into_owned()
+            }
+        }
+    });
+
+    let init_output = command::init::run_init(
+        command::init::InitArgs {
+            bare: args.bare,
+            template: resolved_template,
+            initial_branch: args.branch.clone(),
+            repo_directory: local_path.to_string_lossy().into_owned(),
+            quiet: true,
+            shared: None,
+            object_format: Some(object_format.clone()),
+            ref_format: None,
+            separate_git_dir: None,
+            separate_libra_dir: None,
+            recurse_submodules: false,
+            from_git_repository: None,
+            vault: true,
+        }
+        .with_ref_storage_format(args.ref_storage_format.clone()),
+    )
     .await
     .map_err(|source| CloneError::InitializeRepository { source })?;
 
-    // `-c <key>=<value>`: record every entry in the new repository's config in
-    // command-line order (Git writes the same values into the clone).
-    for (key, value) in &parse_clone_config(&args.config)? {
-        let _ = ConfigKv::add(key, value, false).await;
-    }
-
-    // `--bundle-uri=<uri>` (CLN-05 / CLN-06 / CLN-07 / ADR-CLN-05..07): apply
-    // a local/file:// bundle or bundle list after init and before fetching from
-    // the remote; all failures degrade to redacted warnings, and verified heads
-    // and retained objects participate in fetch negotiation.
-    let mut bundle_warnings = Vec::new();
-    let (bundle_uri_output, bundle_verification) = match args.bundle_uri.as_deref() {
-        Some(raw_uri) if !raw_uri.is_empty() => {
-            let applied =
-                crate::command::bundle::bundle_uri::apply_bundle_uri(raw_uri, original_dir).await;
-            bundle_warnings.extend(applied.warnings);
-            let verification = (!applied.verification.heads.is_empty()
-                || !applied.verification.objects.is_empty())
-            .then_some(applied.verification);
-            let output = Some(CloneBundleUriOutput {
-                uri: applied.uri,
-                applied: applied
-                    .applied
-                    .into_iter()
-                    .map(|(name, oid)| CloneBundleAppliedHead { name, oid })
-                    .collect(),
-            });
-            (output, verification)
-        }
-        _ => (None, None),
-    };
-
-    // `--reference <R>` / `--reference-if-able <R>`: register the reference's
-    // object store as an alternate of the fresh clone so its objects can be
-    // borrowed. `--reference` requires the path to exist; `--reference-if-able`
-    // silently skips a missing one.
-    let mut reference_alternate = false;
-    // `--dissociate` keeps the clone self-contained: never register (or borrow
-    // from) the reference store.
-    if !args.no_local && !args.dissociate {
-        let mut references: Vec<PathBuf> = args
-            .reference
-            .iter()
-            .map(PathBuf::from)
-            .filter(|path| path.exists())
-            .collect();
-        references.extend(
-            args.reference_if_able
-                .iter()
-                .map(PathBuf::from)
-                .filter(|path| path.exists()),
-        );
-        if let Some(reference) = references.first() {
-            let source_objects = if reference.join(util::ROOT_DIR).is_dir() {
-                reference.join(util::ROOT_DIR).join("objects")
-            } else {
-                reference.join("objects")
-            };
-            if source_objects.is_dir() {
-                let dest_objects = local_path.join(util::ROOT_DIR).join("objects");
-                let info = dest_objects.join("info");
-                fs::create_dir_all(&info).map_err(|error| CloneError::SetupFailed {
-                    message: format!("could not create '{}': {error}", info.display()),
-                })?;
-                let absolute = fs::canonicalize(&source_objects).unwrap_or(source_objects);
-                reference_alternate = true;
-                fs::write(info.join("alternates"), format!("{}\n", absolute.display())).map_err(
-                    |error| CloneError::SetupFailed {
-                        message: format!("could not register the reference alternate: {error}"),
-                    },
-                )?;
-            }
-        }
-    }
-
-    // --- Step 5: Fetch objects ---
-    if !output.quiet && !output.is_json() {
-        eprintln!("Fetching objects ...");
-    }
-
-    // `--no-progress` suppresses the fetch's "Receiving objects" meter during
-    // the clone, matching `git clone --no-progress`.
-    let child_output = output.child_output_config();
-    let child_output =
-        fetch::apply_no_progress(&child_output, args.no_progress).unwrap_or(child_output);
-    // `-o`/`--origin` names the remote (and its tracking refs); defaults to
-    // `origin`. `setup_repository` threads `remote_config.name` through the
-    // `refs/remotes/<name>/*` refs, `branch.<b>.remote`, and `remote.<name>.url`.
+    // Resolve remote name and default fetch refspec BEFORE applying `-c`
+    // overrides so `-c remote.<name>.fetch=<refspec>` appends onto the clone's
+    // default fetch mapping and takes effect during the initial clone fetch
+    // (Git `builtin/clone.c` ordering, CFP-15).
     let config_overrides = parse_clone_config(&args.config)?;
+    let effective_filter_submodules = if args.also_filter_submodules {
+        true
+    } else if args.no_also_filter_submodules {
+        false
+    } else if let Some(val) = config_overrides.iter().rev().find_map(|(k, v)| {
+        k.eq_ignore_ascii_case("clone.filterSubmodules")
+            .then(|| parse_git_bool_value(v))
+            .flatten()
+    }) {
+        val
+    } else {
+        cascaded_filter_submodules
+    };
+    let effective_transfer_bundle_uri = config_overrides
+        .iter()
+        .rev()
+        .find_map(|(k, v)| {
+            k.eq_ignore_ascii_case("transfer.bundleURI")
+                .then(|| parse_git_bool_value(v))
+                .flatten()
+        })
+        .unwrap_or(cascaded_transfer_bundle_uri);
     // `--origin` wins over `-c clone.defaultRemoteName`, which wins over the
     // global default and finally `origin` (Git's `clone.defaultRemoteName`).
     let remote_name = if let Some(origin) = args.origin.clone() {
@@ -2705,17 +3419,169 @@ async fn clone_into_destination(
         name: remote_name.clone(),
         url: remote_url.to_string(),
     };
-    // Capture the fetch result so the clone can report transfer counts
-    // (`objects_fetched`/`bytes_received`) in its structured output. `dry_run`
-    // and `force` are always false for a clone into a fresh repository.
     // `--depth` / `--shallow-*` imply `--single-branch` unless
     // `--no-single-branch` (git `builtin/clone.c:1025-1028`). Resolve HEAD's
     // branch so a flag-less `--single-branch` still writes one refspec.
     let single_branch = args.effective_single_branch() || args.revision.is_some();
+    let detached_head_oid =
+        if !args.mirror && args.single_branch && args.branch.is_none() && args.revision.is_none() {
+            source_detached_head_oid(discovery)
+        } else {
+            None
+        };
+    let detached_source = detached_head_oid.is_some();
     let fetch_branch = clone_fetch_branch(args, discovery, single_branch);
-    // A plain local Git path ignores `--depth` (git local-clone). `file://`
-    // and `--no-local` keep the transport depth.
-    let local_clone = uses_local_clone_semantics(args, remote_client);
+
+    let default_fetch_spec: Option<String> = if args.mirror {
+        Some(crate::internal::protocol::mega2_traces::mirror_fetch_refspec(remote_url).to_string())
+    } else if args.bare || args.revision.is_some() || detached_source {
+        None
+    } else if !single_branch {
+        Some(format!("+refs/heads/*:refs/remotes/{remote_name}/*"))
+    } else if let Some(branch) = args.branch.as_deref() {
+        match resolve_clone_branch_arg(discovery, branch) {
+            Some(CloneStartPoint::Tag(tag_name)) => {
+                Some(format!("+refs/tags/{tag_name}:refs/tags/{tag_name}"))
+            }
+            Some(CloneStartPoint::Branch(branch_name)) => Some(format!(
+                "+refs/heads/{branch_name}:refs/remotes/{remote_name}/{branch_name}"
+            )),
+            _ => None,
+        }
+    } else {
+        fetch_branch.as_deref().map(|branch_name| {
+            format!("+refs/heads/{branch_name}:refs/remotes/{remote_name}/{branch_name}")
+        })
+    };
+    persist_clone_config_entries(
+        args.mirror.then_some(remote_config.url.as_str()),
+        &remote_name,
+        default_fetch_spec.as_deref(),
+        &config_overrides,
+        |key, value| async move { ConfigKv::set(&key, &value, false).await },
+        |key, value| async move { ConfigKv::add(&key, &value, false).await },
+    )
+    .await?;
+    if let Some(upload_pack) = args
+        .upload_pack
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let uploadpack_key = format!("remote.{remote_name}.uploadpack");
+        ConfigKv::set(&uploadpack_key, upload_pack, false)
+            .await
+            .map_err(|error| CloneError::SetupFailed {
+                message: format!("failed to write config '{uploadpack_key}': {error}"),
+            })?;
+    }
+
+    // `--bundle-uri=<uri>` (CLN-05..07 / CFP-01 DEFER-CLN-01..07): apply
+    // explicit local/file:// or http(s):// bundle/list, or server-advertised
+    // protocol v2 `bundle-uri` list when `transfer.bundleURI=true`. All
+    // failures degrade to redacted warnings; verified heads persist under
+    // `refs/bundles/*`, creationToken lists persist `fetch.bundleURI` and
+    // `fetch.bundleCreationToken`, and objects participate in fetch negotiation.
+    let mut bundle_warnings = Vec::new();
+    let applied_bundle_uri = match args.bundle_uri.as_deref() {
+        Some(raw_uri) if !raw_uri.is_empty() => {
+            Some(crate::command::bundle::bundle_uri::apply_bundle_uri(raw_uri, original_dir).await)
+        }
+        None if !args.no_bundle_uri
+            && effective_transfer_bundle_uri
+            && args.depth.is_none()
+            && args.shallow_since.is_none()
+            && args.shallow_exclude.is_empty()
+            && discovery.version == crate::internal::protocol::ProtocolVersion::V2
+            && discovery
+                .capabilities
+                .iter()
+                .any(|cap| cap == "bundle-uri" || cap.starts_with("bundle-uri=")) =>
+        {
+            match remote_client.fetch_bundle_uri_list().await {
+                Ok(pairs) if !pairs.is_empty() => Some(
+                    crate::command::bundle::bundle_uri::apply_server_bundle_list(
+                        &pairs, remote_url,
+                    )
+                    .await,
+                ),
+                Ok(_) => None,
+                Err(error) => {
+                    bundle_warnings.push(format!(
+                        "failed to fetch server bundle-uri list from '{}': {error}",
+                        crate::utils::redact::redact_url_credentials(remote_url)
+                    ));
+                    None
+                }
+            }
+        }
+        _ => None,
+    };
+    let (bundle_uri_output, bundle_verification) = match applied_bundle_uri {
+        Some(applied) => {
+            if applied.uses_creation_token_heuristic
+                && let Some(max_token) = applied.max_creation_token
+            {
+                let _ = ConfigKv::set("fetch.bundleURI", &applied.uri, false).await;
+                let _ =
+                    ConfigKv::set("fetch.bundleCreationToken", &max_token.to_string(), false).await;
+            }
+            bundle_warnings.extend(applied.warnings);
+            let verification = (!applied.verification.heads.is_empty()
+                || !applied.verification.objects.is_empty())
+            .then_some(applied.verification);
+            let output = Some(CloneBundleUriOutput {
+                uri: applied.uri,
+                applied: applied
+                    .applied
+                    .into_iter()
+                    .map(|(name, oid)| CloneBundleAppliedHead { name, oid })
+                    .collect(),
+            });
+            (output, verification)
+        }
+        None => (None, None),
+    };
+
+    // `--reference <R>` / `--reference-if-able <R>` (`CFP-14`): register ALL
+    // resolved, deduplicated reference object stores as alternates of the fresh
+    // clone BEFORE fetching, regardless of `--no-local` or `--dissociate`
+    // (matching Git: `--no-local` prevents hardlinking from the source, NOT
+    // borrowing from `--reference`; `--dissociate` still borrows during fetch
+    // and then copies borrowed objects locally and removes `alternates`).
+    let dest_objects = if args.bare {
+        local_path.join("objects")
+    } else {
+        local_path.join(util::ROOT_DIR).join("objects")
+    };
+    if !resolved_reference_objects.is_empty() {
+        let info = dest_objects.join("info");
+        fs::create_dir_all(&info).map_err(|error| CloneError::SetupFailed {
+            message: format!("could not create '{}': {error}", info.display()),
+        })?;
+        let mut body = String::new();
+        for objects_dir in resolved_reference_objects {
+            body.push_str(&objects_dir.display().to_string());
+            body.push('\n');
+        }
+        fs::write(info.join("alternates"), body).map_err(|error| CloneError::SetupFailed {
+            message: format!("could not register the reference alternates: {error}"),
+        })?;
+    }
+
+    // --- Step 5: Fetch objects ---
+    if !output.quiet && !output.is_json() {
+        eprintln!("Fetching objects ...");
+    }
+
+    // `--no-progress` suppresses the fetch's "Receiving objects" meter during
+    // the clone, matching `git clone --no-progress`.
+    let child_output = output.child_output_config();
+    let child_output =
+        fetch::apply_no_progress(&child_output, args.no_progress).unwrap_or(child_output);
+    // A plain local Git or Libra path ignores `--depth` (git local-clone).
+    // `file://`, `--no-local`, and shallow sources keep transport depth.
+    let local_clone = uses_local_clone_semantics(args, remote_client, discovery);
     // `git clone` fetches ALL tags by default; `--no-tags` skips them and records
     // `remote.<name>.tagOpt=--no-tags` so later fetches also skip tags.
     // Single-branch transport clones follow only tags pointing into the fetched
@@ -2735,37 +3601,43 @@ async fn clone_into_destination(
     // A plain local path copies every object, so an object filter cannot apply;
     // the local-clone warning already reports that, and no promisor rows are
     // written (Git warns and clones in full here too).
-    let plain_local_source = remote_spec_is_plain_local_path(&args.remote_repo) && !args.no_local;
+    let plain_local_source = remote_spec_is_plain_local_path(&args.remote_repo)
+        && !args.no_local
+        && args.upload_pack.is_none();
+    let mut filter_warnings: Vec<String> = Vec::new();
+    // A remote that does not advertise the `filter` capability cannot be
+    // partially cloned: warn and fall back to a full clone instead of promising
+    // a promisor remote that cannot serve missing objects (`CFP-10`).
     let object_filter = if plain_local_source {
         None
+    } else if let Some(filter) = object_filter {
+        let server_supports_filter = !upload_pack_advertises_no_filter()
+            && match remote_client {
+                fetch::RemoteClient::Local(client) if !client.uses_custom_upload_pack() => true,
+                fetch::RemoteClient::Local(_)
+                | fetch::RemoteClient::Http(_)
+                | fetch::RemoteClient::Ssh(_)
+                | fetch::RemoteClient::Git(_) => {
+                    crate::internal::protocol::server_advertises_filter(
+                        &discovery.capabilities,
+                        discovery.version,
+                    )
+                }
+                fetch::RemoteClient::Bundle(_) => false,
+            };
+        if server_supports_filter {
+            Some(filter)
+        } else {
+            filter_warnings
+                .push(crate::internal::protocol::FILTER_NOT_RECOGNIZED_WARNING.to_string());
+            None
+        }
     } else {
-        object_filter
-    };
-    if args.mirror {
-        let _ = ConfigKv::set(
-            &format!("remote.{remote_name}.url"),
-            &remote_config.url,
-            false,
-        )
-        .await;
-        let _ = ConfigKv::add(
-            &format!("remote.{remote_name}.fetch"),
-            crate::internal::protocol::mega2_traces::mirror_fetch_refspec(remote_url),
-            false,
-        )
-        .await;
-        let _ = ConfigKv::set(&format!("remote.{remote_name}.mirror"), "true", false).await;
-    }
-    // A remote that does not advertise the `filter` capability cannot be
-    // partially cloned: fall back to a full clone (Git warns and does the same)
-    // instead of promising a promisor remote that cannot serve missing objects.
-    let object_filter = if upload_pack_advertises_no_filter() {
         None
-    } else {
-        object_filter
     };
-    if let Some(filter) = &object_filter {
-        let spec = filter.config_value();
+    let wire_filter_spec = object_filter.as_ref().map(ObjectFilter::config_value);
+    let is_partial_clone = wire_filter_spec.is_some();
+    if let Some(spec) = wire_filter_spec.as_deref() {
         let _ = ConfigKv::set(&format!("remote.{remote_name}.promisor"), "true", false).await;
         let _ = ConfigKv::set(
             &format!("remote.{remote_name}.partialclonefilter"),
@@ -2775,183 +3647,236 @@ async fn clone_into_destination(
         .await;
         let _ = ConfigKv::set("extensions.partialClone", &remote_name, false).await;
     }
-    let fetch_result = if reference_alternate {
-        // Every object is borrowed from the reference: record the advertised
-        // tracking refs directly and transfer nothing (`objects_fetched == 0`).
-        for reference in discovery
-            .refs
-            .iter()
-            .filter(|reference| reference._ref.starts_with("refs/heads/"))
-        {
-            let name = reference._ref.trim_start_matches("refs/heads/").to_string();
-            Branch::update_branch(
-                &format!("refs/remotes/{remote_name}/{name}"),
-                &reference._hash,
-                Some(&remote_name),
-            )
-            .await
-            .map_err(|error| CloneError::SetupFailed {
-                message: format!("could not record tracking ref '{name}': {error}"),
-            })?;
-        }
-        if !args.mirror
-            && let Some(branch) = args.branch.as_deref()
-            && let Some(CloneStartPoint::Tag(tag_name)) =
-                resolve_clone_branch_arg(discovery, branch)
-            && let Some(tag_ref) = discovery
-                .refs
-                .iter()
-                .find(|reference| reference._ref == format!("refs/tags/{tag_name}"))
-        {
-            let git_store = crate::storage::runtime::open_current_git_store_read_write()
-                .await
-                .map_err(|error| CloneError::SetupFailed {
-                    message: format!("could not open repository git store: {error}"),
-                })?;
-            let key = crate::storage::git_store::RefKey::Tag {
-                name: format!("refs/tags/{tag_name}"),
-            };
-            let target = crate::storage::git_store::RefTarget::Direct(tag_ref._hash.clone());
-            git_store
-                .update_ref_cas(&key, None, Some(&target), &[])
-                .await
-                .map_err(|error| CloneError::SetupFailed {
-                    message: format!("could not record tag ref '{tag_name}': {error}"),
-                })?;
-        }
-        fetch::FetchRepositoryResult::borrowed(remote_name.clone(), remote_url.to_string())
-    } else {
-        let mut primary = fetch::fetch_repository_with_result(
-            remote_config.clone(),
-            fetch_branch.clone(),
-            single_branch,
-            fetch_depth,
-            false,
-            Some(clone_tag_mode),
-            false,
-            // A fresh clone has no remote-tracking refs to prune.
-            false,
-            // A fresh clone has no tags to prune.
-            false,
-            // `--deps-of` needs the dependency graph to compute the closure, so it
-            // implies `--notes`; a plain clone never fetches notes (Git parity).
-            !args.deps_of.is_empty(),
-            &child_output,
-            false,
-            None,
-            &[],
-            false,
-            object_filter.clone(),
-            bundle_verification.as_ref(),
-        )
-        .await
-        .map_err(|source| CloneError::FetchFailed { source })?;
-
-        // When cloning `-b <tag>` without `--single-branch` (e.g. combined with
-        // `--no-tags` or when the primary branch fetch did not pull the tag),
-        // explicitly fetch the selected tag ref so checkout never fails with
-        // RemoteBranchNotFound while keeping non-single-branch branch fetching
-        // and `--no-tags` intact for all other tags.
-        if !args.mirror
-            && !single_branch
-            && let Some(branch) = args.branch.as_deref()
-            && let Some(CloneStartPoint::Tag(tag_name)) =
-                resolve_clone_branch_arg(discovery, branch)
-        {
-            let already_fetched = crate::internal::tag::find_tag_ref(&tag_name)
-                .await
-                .map_err(|error| CloneError::SetupFailed {
-                    message: format!("failed to inspect fetched tag '{tag_name}': {error}"),
-                })?
-                .is_some();
-            if !already_fetched {
-                let tag_fetch = fetch::fetch_repository_with_result(
+    let fetch_result =
+        crate::internal::protocol::with_active_network_filter(wire_filter_spec, async {
+            if let Some(revision_oid) = resolved_revision_oid {
+                fetch::fetch_revision_oid_for_clone(
                     remote_config.clone(),
-                    Some(format!("+refs/tags/{tag_name}:refs/tags/{tag_name}")),
-                    true,
+                    revision_oid.to_string(),
+                    fetch_depth,
+                    !args.deps_of.is_empty(),
+                    &child_output,
+                    object_filter.clone(),
+                    bundle_verification.as_ref(),
+                )
+                .await
+                .map_err(|source| CloneError::FetchFailed { source })
+            } else if detached_source {
+                // Fetch only the source's detached HEAD without creating any
+                // `refs/remotes/<name>/*` tracking refs (CFP-16).
+                fetch::fetch_repository_with_result(
+                    remote_config.clone(),
+                    None,
+                    false,
                     fetch_depth,
                     false,
-                    Some(fetch::TagFetchMode::NoTags),
+                    Some(clone_tag_mode),
                     false,
                     false,
                     false,
+                    !args.deps_of.is_empty(),
+                    &child_output,
                     false,
+                    Some(""),
+                    &[],
+                    false,
+                    object_filter.clone(),
+                    bundle_verification.as_ref(),
+                )
+                .await
+                .map_err(|source| CloneError::FetchFailed { source })
+            } else if args.bare && !args.mirror {
+                // `DEFER-CLN-08`: a bare clone maps remote `refs/heads/*`
+                // directly into local `refs/heads/*` without creating
+                // `refs/remotes/<name>/*` or persisting `remote.<name>.fetch`.
+                let mut bare_refspecs = Vec::new();
+                if !single_branch {
+                    bare_refspecs.push("+refs/heads/*:refs/heads/*".to_string());
+                    if let Some(branch) = args.branch.as_deref()
+                        && let Some(CloneStartPoint::Tag(tag_name)) =
+                            resolve_clone_branch_arg(discovery, branch)
+                    {
+                        bare_refspecs.push(format!("+refs/tags/{tag_name}:refs/tags/{tag_name}"));
+                    }
+                } else if let Some(branch) = args.branch.as_deref() {
+                    match resolve_clone_branch_arg(discovery, branch) {
+                        Some(CloneStartPoint::Tag(tag_name)) => {
+                            bare_refspecs
+                                .push(format!("+refs/tags/{tag_name}:refs/tags/{tag_name}"));
+                        }
+                        Some(CloneStartPoint::Branch(branch_name)) => {
+                            bare_refspecs.push(format!(
+                                "+refs/heads/{branch_name}:refs/heads/{branch_name}"
+                            ));
+                        }
+                        _ => {
+                            bare_refspecs.push("+refs/heads/*:refs/heads/*".to_string());
+                        }
+                    }
+                } else if let Some(branch_name) = fetch_branch.as_deref() {
+                    bare_refspecs.push(format!(
+                        "+refs/heads/{branch_name}:refs/heads/{branch_name}"
+                    ));
+                } else {
+                    bare_refspecs.push("+refs/heads/*:refs/heads/*".to_string());
+                }
+                let explicit_fetch_key = format!("remote.{remote_name}.fetch");
+                for (key, value) in &config_overrides {
+                    if key.eq_ignore_ascii_case(&explicit_fetch_key) && !value.trim().is_empty() {
+                        bare_refspecs.push(value.clone());
+                    }
+                }
+                fetch::fetch_refspecs_for_clone(
+                    remote_config.clone(),
+                    bare_refspecs,
+                    fetch_depth,
+                    clone_tag_mode,
+                    !args.deps_of.is_empty(),
+                    &child_output,
+                    object_filter.clone(),
+                    bundle_verification.as_ref(),
+                )
+                .await
+                .map_err(|source| CloneError::FetchFailed { source })
+            } else {
+                // `remote.<name>.fetch` already contains the clone's default mapping
+                // (including `+refs/*:refs/*` for `--mirror` or the single-branch spec
+                // for `--single-branch`) followed by any `-c remote.<name>.fetch=...`
+                // overrides, so passing `branch = None, single_branch = false` expands
+                // all configured refspecs in one fetch (CFP-12 / CFP-15).
+                let mut primary = fetch::fetch_repository_with_result(
+                    remote_config.clone(),
+                    None,
+                    false,
+                    fetch_depth,
+                    false,
+                    Some(clone_tag_mode),
+                    false,
+                    // A fresh clone has no remote-tracking refs to prune.
+                    false,
+                    // A fresh clone has no tags to prune.
+                    false,
+                    // `--deps-of` needs the dependency graph to compute the closure, so it
+                    // implies `--notes`; a plain clone never fetches notes (Git parity).
+                    !args.deps_of.is_empty(),
                     &child_output,
                     false,
                     None,
                     &[],
                     false,
-                    object_filter,
+                    object_filter.clone(),
                     bundle_verification.as_ref(),
                 )
                 .await
                 .map_err(|source| CloneError::FetchFailed { source })?;
-                primary.objects_fetched = primary
-                    .objects_fetched
-                    .saturating_add(tag_fetch.objects_fetched);
-                primary.bytes_received = primary
-                    .bytes_received
-                    .saturating_add(tag_fetch.bytes_received);
-                tag_fetch.release_pack_pin();
+
+                // When cloning `-b <tag>` without `--single-branch` (e.g. combined with
+                // `--no-tags` or when the primary branch fetch did not pull the tag),
+                // explicitly fetch the selected tag ref so checkout never fails with
+                // RemoteBranchNotFound while keeping non-single-branch branch fetching
+                // and `--no-tags` intact for all other tags.
+                if !args.mirror
+                    && !single_branch
+                    && let Some(branch) = args.branch.as_deref()
+                    && let Some(CloneStartPoint::Tag(tag_name)) =
+                        resolve_clone_branch_arg(discovery, branch)
+                {
+                    let already_fetched = crate::internal::tag::find_tag_ref(&tag_name)
+                        .await
+                        .map_err(|error| CloneError::SetupFailed {
+                            message: format!("failed to inspect fetched tag '{tag_name}': {error}"),
+                        })?
+                        .is_some();
+                    if !already_fetched {
+                        let tag_fetch = fetch::fetch_repository_with_result(
+                            remote_config.clone(),
+                            Some(format!("+refs/tags/{tag_name}:refs/tags/{tag_name}")),
+                            true,
+                            fetch_depth,
+                            false,
+                            Some(fetch::TagFetchMode::NoTags),
+                            false,
+                            false,
+                            false,
+                            false,
+                            &child_output,
+                            false,
+                            None,
+                            &[],
+                            false,
+                            object_filter,
+                            bundle_verification.as_ref(),
+                        )
+                        .await
+                        .map_err(|source| CloneError::FetchFailed { source })?;
+                        primary.objects_fetched = primary
+                            .objects_fetched
+                            .saturating_add(tag_fetch.objects_fetched);
+                        primary.bytes_received = primary
+                            .bytes_received
+                            .saturating_add(tag_fetch.bytes_received);
+                        tag_fetch.release_pack_pin();
+                    }
+                }
+                Ok(primary)
             }
-        }
-        primary
-    };
+        })
+        .await?;
     // Clone owns this fresh repository exclusively; the fetch's ref updates
     // landed inside — release the pack's `.keep` pin now.
     fetch_result.release_pack_pin();
 
-    // A detached source HEAD cloned with `--single-branch` (and no `--branch`)
-    // reproduces that detached HEAD: no local branch and no remote-tracking
-    // branch is invented for it.
-    let detached_source = args.single_branch && args.branch.is_none() && args.revision.is_none();
-    let detached_head_oid = if detached_source {
-        source_detached_head_oid(discovery)
-    } else {
-        None
-    };
-    let detached_source = detached_source && detached_head_oid.is_some();
     let detached_target: Option<(git_internal::hash::ObjectHash, Option<String>)> =
-        if let Some(revision) = &args.revision {
-            let oid = discovery
-                .refs
-                .iter()
-                .find(|reference| reference._ref == *revision)
-                .and_then(|reference| {
-                    crate::internal::object_format::parse_repo_oid(&reference._hash).ok()
-                })
-                .ok_or_else(|| CloneError::RevisionNotFound {
-                    revision: revision.clone(),
-                })?;
-            Some((oid, Some(revision.clone())))
+        if let Some(oid) = resolved_revision_oid {
+            Some((oid, args.revision.clone()))
         } else if detached_source {
             detached_head_oid.map(|oid| (oid, None))
         } else {
             None
         };
 
+    // `--reference` + `--dissociate` (`CFP-14`): fetch already borrowed objects
+    // from the reference alternates above; now materialize every reachable
+    // borrowed object into the clone's local object store and remove
+    // `objects/info/alternates` before checkout / early returns.
+    if args.dissociate && !resolved_reference_objects.is_empty() {
+        let mut extra_roots = Vec::new();
+        if let Some((oid, _)) = detached_target {
+            extra_roots.push(oid);
+        }
+        for upd in &fetch_result.refs_updated {
+            if let Ok(oid) = crate::internal::object_format::parse_hex_for_kind(
+                discovery.hash_kind,
+                &upd.new_oid,
+            ) {
+                extra_roots.push(oid);
+            }
+        }
+        dissociate_reference_alternates(
+            &dest_objects,
+            &extra_roots,
+            discovery.hash_kind,
+            is_partial_clone,
+        )
+        .await?;
+    }
+
     // `--revision` (and the detached-source form): check out exactly that
     // commit as a detached HEAD. No local branch, tag or remote-tracking ref is
-    // created, and `remote.<name>.fetch` is never written.
+    // created, and `remote.<name>.fetch` is never written (CFP-08 / CFP-16).
     if let Some((oid, revision_label)) = detached_target {
+        let oid = match revision_label.as_deref() {
+            Some(label) => peel_tag_to_commit_oid(&oid.to_string(), label)?,
+            None => oid,
+        };
         // Record the remote URL so a later `libra fetch` still finds it; no
-        // `remote.<name>.fetch` refspec is written for a detached clone.
-        let _ = ConfigKv::set(&format!("remote.{remote_name}.url"), remote_url, false).await;
-        // The clone tracks no branch, so a later fetch must not invent a
-        // remote-tracking branch: the recorded refspec names a source ref that
-        // no repository advertises (a ref whose name is a commit id).
-        // The clone tracks no branch, so a later fetch records the remote's
-        // branches under a private namespace instead of inventing
-        // `refs/remotes/<name>/<branch>`.
-        if revision_label.is_none() {
-            let no_branch_spec = format!("+refs/heads/*:refs/remotes/{remote_name}/_detached/*");
-            let _ = ConfigKv::add(
-                &format!("remote.{remote_name}.fetch"),
-                &no_branch_spec,
-                false,
-            )
-            .await;
-        }
+        // `remote.<name>.fetch` refspec is written for a detached or revision clone.
+        let url_key = format!("remote.{remote_name}.url");
+        ConfigKv::set(&url_key, remote_url, false)
+            .await
+            .map_err(|error| CloneError::SetupFailed {
+                message: format!("failed to write config '{url_key}': {error}"),
+            })?;
         Head::update(Head::Detached(oid), None).await;
         if !args.bare && !args.no_checkout {
             crate::command::switch::restore_to_commit(oid, output)
@@ -2984,6 +3909,7 @@ async fn clone_into_destination(
         })?;
         let mut warnings = init_output.warnings.clone();
         warnings.extend(bundle_warnings);
+        warnings.extend(filter_warnings);
         return Ok(CloneOutput {
             path: local_path.to_string_lossy().into_owned(),
             bare: args.bare,
@@ -3040,7 +3966,9 @@ async fn clone_into_destination(
         CloneStartPoint::Default
     };
     let setup_result = if args.mirror {
-        setup_mirror_repository(&remote_config, discovery).await?
+        setup_mirror_repository(&remote_config, discovery, args.branch.as_deref()).await?
+    } else if args.bare {
+        setup_bare_repository(&remote_config, discovery, start_point).await?
     } else {
         setup_repository(
             remote_config.clone(),
@@ -3059,8 +3987,16 @@ async fn clone_into_destination(
     if args.sparse && !args.bare && !args.no_checkout {
         apply_sparse_cone_clone().await?;
         materialize_cone_entries()?;
-        let _ = ConfigKv::set("core.sparseCheckout", "true", false).await;
-        let _ = ConfigKv::set("core.sparseCheckoutCone", "true", false).await;
+        ConfigKv::set("core.sparseCheckout", "true", false)
+            .await
+            .map_err(|source| CloneError::SetupFailed {
+                message: format!("failed to set core.sparseCheckout=true: {source}"),
+            })?;
+        ConfigKv::set("core.sparseCheckoutCone", "true", false)
+            .await
+            .map_err(|source| CloneError::SetupFailed {
+                message: format!("failed to set core.sparseCheckoutCone=true: {source}"),
+            })?;
     }
 
     // lore.md 2.11: auto-register the source as an object alternate for a LOCAL
@@ -3125,6 +4061,7 @@ async fn clone_into_destination(
 
     let mut warnings = init_output.warnings.clone();
     warnings.extend(bundle_warnings);
+    warnings.extend(filter_warnings);
     warnings.extend(shared_warnings);
     warnings.extend(object_alternates_warning(args));
     warnings.extend(clone_fetch_option_warnings(args, local_clone));
@@ -3146,11 +4083,13 @@ async fn clone_into_destination(
     }
 
     // A plain local path (and an explicit `--local`) hands the local Libra
-    // source's object store to the clone; `file://` and `--no-local` keep the
-    // transport semantics and never hard-link. This runs before any
-    // `--separate-git-dir` relocation, so the destination objects still live in
-    // the worktree.
+    // source's object store to the clone; `file://`, `--no-local`, `--reference`
+    // (when borrowing), and `--dissociate` on a source with inherited alternates
+    // keep the transport pack intact and never hardlink or copy alternates.
     if !args.no_local
+        && args.upload_pack.is_none()
+        && fetch_depth.is_none()
+        && resolved_reference_objects.is_empty()
         && remote_spec_is_plain_local_path(&args.remote_repo)
         && let fetch::RemoteClient::Local(client) = remote_client
         && client.is_libra_source()
@@ -3161,15 +4100,90 @@ async fn clone_into_destination(
         } else {
             local_path.join(util::ROOT_DIR).join("objects")
         };
-        adopt_local_objects(
-            &source_objects,
-            &dest_objects,
-            args.local,
-            !args.no_hardlinks,
-        )
-        .map_err(|message| CloneError::HardlinkFailed { message })?;
-        rewrite_alternates_absolute(&source_objects, &dest_objects)
+        let source_has_alternates = source_objects.join("info").join("alternates").exists();
+        if !args.dissociate || !source_has_alternates {
+            adopt_local_objects(
+                &source_objects,
+                &dest_objects,
+                args.local,
+                !args.no_hardlinks,
+            )
             .map_err(|message| CloneError::HardlinkFailed { message })?;
+        }
+        if !args.dissociate {
+            rewrite_alternates_absolute(&source_objects, &dest_objects)
+                .map_err(|message| CloneError::HardlinkFailed { message })?;
+        }
+    }
+
+    // GAW-04 (#552): preserve `0o160000` gitlink entries from HEAD into the
+    // cloned index (and create empty mount directories), and when
+    // `--recurse-submodules` was requested, recursively initialize and populate
+    // submodules before restoring cwd or relocating `--separate-git-dir`.
+    if !args.bare && !args.no_checkout {
+        let clone_storage = local_path.join(util::ROOT_DIR);
+        command::submodule::ensure_head_gitlinks_in_index_and_worktree(local_path, &clone_storage)
+            .await
+            .map_err(|error| CloneError::SetupFailed {
+                message: format!("failed to register gitlink entries after clone: {error}"),
+            })?;
+        if let Some(sub_spec) = args.recurse_submodules.as_deref()
+            && !args.no_recurse_submodules
+        {
+            let pathspecs = if sub_spec.is_empty() {
+                Vec::new()
+            } else {
+                vec![sub_spec.to_string()]
+            };
+            let sub_opts = command::submodule::CloneSubmoduleOptions {
+                pathspecs,
+                shallow_submodules: args.shallow_submodules && !args.no_shallow_submodules,
+                remote_submodules: args.remote_submodules,
+                jobs: args.jobs,
+                quiet: output.quiet,
+            };
+            let resolve_ref_root = |raw: &str| -> PathBuf {
+                let p = PathBuf::from(raw);
+                if p.is_absolute() {
+                    p
+                } else {
+                    original_dir.join(p)
+                }
+            };
+            let mut reference_roots = Vec::new();
+            for raw in &args.reference {
+                reference_roots.push(resolve_ref_root(raw));
+            }
+            for raw in &args.reference_if_able {
+                reference_roots.push(resolve_ref_root(raw));
+            }
+            let propagation = CloneSubmodulePropagation {
+                super_workdir: local_path.to_path_buf(),
+                filter_specs: if effective_filter_submodules && !args.filter.is_empty() {
+                    args.filter.clone()
+                } else {
+                    Vec::new()
+                },
+                force_no_local: args.no_local
+                    || !remote_spec_is_plain_local_path(&args.remote_repo),
+                reference_roots,
+                dissociate: args.dissociate,
+            };
+            CLONE_SUBMODULE_PROPAGATION
+                .scope(
+                    propagation,
+                    command::submodule::run_clone_recurse_submodules(
+                        local_path,
+                        &clone_storage,
+                        &sub_opts,
+                        output,
+                    ),
+                )
+                .await
+                .map_err(|error| CloneError::SetupFailed {
+                    message: format!("failed to populate submodules during clone: {error}"),
+                })?;
+        }
     }
 
     // Restore original directory before returning.
@@ -3182,7 +4196,7 @@ async fn clone_into_destination(
     // move it to the requested directory now that the checkout is complete and
     // leave the `gitdir:` pointer file in its place.
     if let Some(git_dir) = &separate_git_dir
-        && let Err(message) = relocate_libra_dir(local_path, git_dir)
+        && let Err(message) = relocate_libra_dir(local_path, git_dir).await
     {
         return Err(CloneError::SeparateGitDirFailed { message });
     }
@@ -3229,6 +4243,7 @@ pub(crate) struct SetupResult {
 async fn setup_mirror_repository(
     remote_config: &RemoteConfig,
     discovery: &DiscoveryResult,
+    requested_branch: Option<&str>,
 ) -> Result<SetupResult, CloneError> {
     let _ = ConfigKv::set(
         &format!("remote.{}.url", remote_config.name),
@@ -3254,31 +4269,34 @@ async fn setup_mirror_repository(
         remote_head.as_ref(),
     );
 
-    let head = match (remote_head.as_ref(), default_branch) {
-        (Some(advertised), Some(name))
-            if ref_heads.iter().any(|reference| {
-                reference._ref == format!("refs/heads/{name}")
-                    && reference._hash == advertised._hash
-            }) =>
-        {
-            Head::Branch(name)
-        }
-        (Some(advertised), _) => {
-            let oid = crate::internal::object_format::parse_repo_oid(&advertised._hash).map_err(
-                |error| CloneError::SetupFailed {
-                    message: format!(
-                        "mirror HEAD '{}' is not a valid object id: {error}",
-                        advertised._hash
-                    ),
-                },
-            )?;
-            Head::Detached(oid)
-        }
-        _ => {
-            return Ok(SetupResult {
-                branch_name: None,
-                detached_head: false,
-            });
+    let head = if let Some(branch) = requested_branch {
+        Head::Branch(branch.to_string())
+    } else {
+        match (remote_head.as_ref(), default_branch) {
+            (Some(advertised), Some(name))
+                if ref_heads.iter().any(|reference| {
+                    reference._ref == format!("refs/heads/{name}")
+                        && reference._hash == advertised._hash
+                }) =>
+            {
+                Head::Branch(name)
+            }
+            (Some(advertised), _) => {
+                let oid = crate::internal::object_format::parse_repo_oid(&advertised._hash)
+                    .map_err(|error| CloneError::SetupFailed {
+                        message: format!(
+                            "mirror HEAD '{}' is not a valid object id: {error}",
+                            advertised._hash
+                        ),
+                    })?;
+                Head::Detached(oid)
+            }
+            _ => {
+                return Ok(SetupResult {
+                    branch_name: None,
+                    detached_head: false,
+                });
+            }
         }
     };
     let detached_head = matches!(head, Head::Detached(_));
@@ -3295,6 +4313,353 @@ async fn setup_mirror_repository(
         branch_name,
         detached_head,
     })
+}
+
+/// Configure a `--bare` (non-`--mirror`) repository after fetching remote
+/// `refs/heads/*` directly into local `refs/heads/*` (`DEFER-CLN-08`).
+///
+/// Matches Git's `git clone --bare`:
+/// - Writes `remote.<name>.url` only (no `remote.<name>.fetch` and no
+///   `branch.<name>.{remote,merge}` tracking config).
+/// - Leaves zero `refs/remotes/<name>/*` refs.
+/// - Points bare `HEAD` at the selected/default branch (or detached commit for
+///   `-b <tag>` or a detached source `HEAD`), recording the initial clone
+///   reflog entry on both SQLite and Redb.
+async fn setup_bare_repository(
+    remote_config: &RemoteConfig,
+    discovery: &DiscoveryResult,
+    start_point: CloneStartPoint,
+) -> Result<SetupResult, CloneError> {
+    let backend = crate::storage::runtime::detect_current_repo_backend().map_err(|error| {
+        CloneError::SetupFailed {
+            message: format!("failed to detect repository backend: {error}"),
+        }
+    })?;
+
+    let remote_head = discovery
+        .refs
+        .iter()
+        .find(|reference| reference._ref == "HEAD")
+        .cloned();
+    let ref_heads = discovery
+        .refs
+        .iter()
+        .filter(|reference| reference._ref.starts_with("refs/heads/"))
+        .cloned()
+        .collect::<Vec<_>>();
+    let default_branch = fetch::resolve_remote_default_branch(
+        &discovery.capabilities,
+        &ref_heads,
+        remote_head.as_ref(),
+    );
+
+    match backend {
+        crate::storage::StorageBackendKind::Redb => {
+            let git_store = crate::storage::runtime::open_current_git_store_read_write()
+                .await
+                .map_err(|error| CloneError::SetupFailed {
+                    message: format!("failed to open repository git store: {error}"),
+                })?;
+            let config_store = crate::storage::runtime::open_current_repo_config_store_read_write()
+                .await
+                .map_err(|error| CloneError::SetupFailed {
+                    message: format!("failed to open repository config store: {error}"),
+                })?;
+
+            ConfigKv::set_with_store(
+                &*config_store,
+                &format!("remote.{}.url", remote_config.name),
+                &remote_config.url,
+                false,
+            )
+            .await
+            .map_err(|error| CloneError::SetupFailed {
+                message: format!(
+                    "failed to persist remote.{}.url: {error}",
+                    remote_config.name
+                ),
+            })?;
+
+            let (head_target, new_oid, setup_result) = match start_point {
+                CloneStartPoint::Tag(tag_name) => {
+                    let tag_ref =
+                        crate::internal::tag::find_tag_ref_with_store(&*git_store, &tag_name)
+                            .await
+                            .map_err(|error| CloneError::SetupFailed {
+                                message: format!("failed to look up tag '{tag_name}': {error}"),
+                            })?
+                            .ok_or_else(|| CloneError::RemoteBranchNotFound {
+                                branch: tag_name.clone(),
+                                remote: remote_config.name.clone(),
+                            })?;
+                    let target_oid_str = tag_ref.target.ok_or_else(|| CloneError::SetupFailed {
+                        message: format!("tag '{tag_name}' has no target object id"),
+                    })?;
+                    let commit_oid = peel_tag_to_commit_oid(&target_oid_str, &tag_name)?;
+                    (
+                        Some(crate::storage::git_store::RefTarget::Direct(
+                            commit_oid.to_string(),
+                        )),
+                        Some(commit_oid.to_string()),
+                        SetupResult {
+                            branch_name: None,
+                            detached_head: true,
+                        },
+                    )
+                }
+                CloneStartPoint::Branch(branch_name) => {
+                    let local_branch =
+                        Branch::find_branch_result_with_store(&*git_store, &branch_name, None)
+                            .await
+                            .map_err(|source| CloneError::LocalBranchState { source })?
+                            .ok_or_else(|| CloneError::RemoteBranchNotFound {
+                                branch: branch_name.clone(),
+                                remote: remote_config.name.clone(),
+                            })?;
+                    (
+                        Some(crate::storage::git_store::RefTarget::Symbolic(
+                            branch_name.clone(),
+                        )),
+                        Some(local_branch.commit.to_string()),
+                        SetupResult {
+                            branch_name: Some(branch_name),
+                            detached_head: false,
+                        },
+                    )
+                }
+                CloneStartPoint::Default => {
+                    let resolved_branch = if let Some(name) = default_branch {
+                        Branch::find_branch_result_with_store(&*git_store, &name, None)
+                            .await
+                            .map_err(|source| CloneError::LocalBranchState { source })?
+                            .map(|branch| (name, branch.commit.to_string()))
+                    } else {
+                        None
+                    };
+                    if let Some((name, commit_hex)) = resolved_branch {
+                        (
+                            Some(crate::storage::git_store::RefTarget::Symbolic(name.clone())),
+                            Some(commit_hex),
+                            SetupResult {
+                                branch_name: Some(name),
+                                detached_head: false,
+                            },
+                        )
+                    } else if let Some(advertised) = remote_head.as_ref() {
+                        let oid = crate::internal::object_format::parse_repo_oid(&advertised._hash)
+                            .map_err(|error| CloneError::SetupFailed {
+                                message: format!(
+                                    "bare HEAD '{}' is not a valid object id: {error}",
+                                    advertised._hash
+                                ),
+                            })?;
+                        (
+                            Some(crate::storage::git_store::RefTarget::Direct(
+                                oid.to_string(),
+                            )),
+                            Some(oid.to_string()),
+                            SetupResult {
+                                branch_name: None,
+                                detached_head: true,
+                            },
+                        )
+                    } else {
+                        (
+                            None,
+                            None,
+                            SetupResult {
+                                branch_name: None,
+                                detached_head: false,
+                            },
+                        )
+                    }
+                }
+            };
+
+            if let (Some(target), Some(new_oid)) = (head_target, new_oid) {
+                let context = ReflogContext {
+                    old_oid: ObjectHash::zero_str(git_internal::hash::get_hash_kind()).to_string(),
+                    new_oid,
+                    action: ReflogAction::Clone {
+                        from: remote_config.url.clone(),
+                    },
+                };
+                let head_reflog = crate::internal::reflog::Reflog::build_reflog_write_with_store(
+                    &*config_store,
+                    &context,
+                    crate::internal::reflog::HEAD,
+                )
+                .await
+                .map_err(|error| CloneError::SetupFailed {
+                    message: error.to_string(),
+                })?;
+                let head_key = crate::storage::git_store::RefKey::LocalHead {
+                    worktree_id: crate::utils::util::current_worktree_id(),
+                };
+                let existing_head = git_store.get_ref(&head_key).await.map_err(|error| {
+                    CloneError::SetupFailed {
+                        message: error.to_string(),
+                    }
+                })?;
+                match git_store
+                    .update_ref_cas(
+                        &head_key,
+                        existing_head.as_ref(),
+                        Some(&target),
+                        &[head_reflog],
+                    )
+                    .await
+                    .map_err(|error| CloneError::SetupFailed {
+                        message: error.to_string(),
+                    })? {
+                    crate::storage::git_store::RefCasOutcome::Applied { .. } => {}
+                    crate::storage::git_store::RefCasOutcome::CasConflict { .. } => {
+                        return Err(CloneError::SetupFailed {
+                            message: "concurrent modification detected while setting bare HEAD"
+                                .to_string(),
+                        });
+                    }
+                }
+            }
+            Ok(setup_result)
+        }
+        crate::storage::StorageBackendKind::Sqlite => {
+            let (head_update, new_oid, setup_result) = match start_point {
+                CloneStartPoint::Tag(tag_name) => {
+                    let tag_ref = crate::internal::tag::find_tag_ref(&tag_name)
+                        .await
+                        .map_err(|error| CloneError::SetupFailed {
+                            message: format!("failed to look up tag '{tag_name}': {error}"),
+                        })?
+                        .ok_or_else(|| CloneError::RemoteBranchNotFound {
+                            branch: tag_name.clone(),
+                            remote: remote_config.name.clone(),
+                        })?;
+                    let target_oid_str = tag_ref.target.ok_or_else(|| CloneError::SetupFailed {
+                        message: format!("tag '{tag_name}' has no target object id"),
+                    })?;
+                    let commit_oid = peel_tag_to_commit_oid(&target_oid_str, &tag_name)?;
+                    (
+                        Some(Head::Detached(commit_oid)),
+                        Some(commit_oid.to_string()),
+                        SetupResult {
+                            branch_name: None,
+                            detached_head: true,
+                        },
+                    )
+                }
+                CloneStartPoint::Branch(branch_name) => {
+                    let local_branch = Branch::find_branch_result(&branch_name, None)
+                        .await
+                        .map_err(|source| CloneError::LocalBranchState { source })?
+                        .ok_or_else(|| CloneError::RemoteBranchNotFound {
+                            branch: branch_name.clone(),
+                            remote: remote_config.name.clone(),
+                        })?;
+                    (
+                        Some(Head::Branch(branch_name.clone())),
+                        Some(local_branch.commit.to_string()),
+                        SetupResult {
+                            branch_name: Some(branch_name),
+                            detached_head: false,
+                        },
+                    )
+                }
+                CloneStartPoint::Default => {
+                    let resolved_branch = if let Some(name) = default_branch {
+                        Branch::find_branch_result(&name, None)
+                            .await
+                            .map_err(|source| CloneError::LocalBranchState { source })?
+                            .map(|branch| (name, branch.commit.to_string()))
+                    } else {
+                        None
+                    };
+                    if let Some((name, commit_hex)) = resolved_branch {
+                        (
+                            Some(Head::Branch(name.clone())),
+                            Some(commit_hex),
+                            SetupResult {
+                                branch_name: Some(name),
+                                detached_head: false,
+                            },
+                        )
+                    } else if let Some(advertised) = remote_head.as_ref() {
+                        let oid = crate::internal::object_format::parse_repo_oid(&advertised._hash)
+                            .map_err(|error| CloneError::SetupFailed {
+                                message: format!(
+                                    "bare HEAD '{}' is not a valid object id: {error}",
+                                    advertised._hash
+                                ),
+                            })?;
+                        (
+                            Some(Head::Detached(oid)),
+                            Some(oid.to_string()),
+                            SetupResult {
+                                branch_name: None,
+                                detached_head: true,
+                            },
+                        )
+                    } else {
+                        (
+                            None,
+                            None,
+                            SetupResult {
+                                branch_name: None,
+                                detached_head: false,
+                            },
+                        )
+                    }
+                }
+            };
+
+            let remote_name_owned = remote_config.name.clone();
+            let remote_url_owned = remote_config.url.clone();
+            if let (Some(head), Some(new_oid)) = (head_update, new_oid) {
+                let context = ReflogContext {
+                    old_oid: ObjectHash::zero_str(git_internal::hash::get_hash_kind()).to_string(),
+                    new_oid,
+                    action: ReflogAction::Clone {
+                        from: remote_url_owned.clone(),
+                    },
+                };
+                with_reflog(
+                    context,
+                    move |txn: &DatabaseTransaction| {
+                        Box::pin(async move {
+                            Head::update_result_with_conn(txn, head, None)
+                                .await
+                                .map_err(|error| sea_orm::DbErr::Custom(error.to_string()))?;
+                            ConfigKv::set_with_conn(
+                                txn,
+                                &format!("remote.{remote_name_owned}.url"),
+                                &remote_url_owned,
+                                false,
+                            )
+                            .await
+                            .map_err(|error| sea_orm::DbErr::Custom(error.to_string()))?;
+                            Ok(())
+                        })
+                    },
+                    false,
+                )
+                .await
+                .map_err(|error| CloneError::SetupFailed {
+                    message: format!("failed to configure bare repository: {error}"),
+                })?;
+            } else {
+                ConfigKv::set(
+                    &format!("remote.{remote_name_owned}.url"),
+                    &remote_url_owned,
+                    false,
+                )
+                .await
+                .map_err(|error| CloneError::SetupFailed {
+                    message: format!("failed to persist remote.{remote_name_owned}.url: {error}"),
+                })?;
+            }
+            Ok(setup_result)
+        }
+    }
 }
 
 /// Legacy promote-from-tracking helper retained for unit coverage of the
@@ -3530,19 +4895,19 @@ pub(crate) async fn setup_repository(
                     None
                 };
                 if let Some(spec) = spec {
-                    ConfigKv::add_with_store(
-                        &*config_store,
-                        &format!("remote.{}.fetch", remote_config.name),
-                        &spec,
-                        false,
-                    )
-                    .await
-                    .map_err(|error| CloneError::SetupFailed {
-                        message: format!(
-                            "failed to persist remote.{}.fetch: {error}",
-                            remote_config.name
-                        ),
-                    })?;
+                    let fetch_key = format!("remote.{}.fetch", remote_config.name);
+                    let existing = ConfigKv::get_all_with_store(&*config_store, &fetch_key)
+                        .await
+                        .map_err(|error| CloneError::SetupFailed {
+                            message: format!("failed to inspect {fetch_key}: {error}"),
+                        })?;
+                    if !existing.iter().any(|entry| entry.value == spec) {
+                        ConfigKv::add_with_store(&*config_store, &fetch_key, &spec, false)
+                            .await
+                            .map_err(|error| CloneError::SetupFailed {
+                                message: format!("failed to persist {fetch_key}: {error}"),
+                            })?;
+                    }
                 }
                 drop(git_store);
                 drop(config_store);
@@ -3710,13 +5075,15 @@ pub(crate) async fn setup_repository(
                     None
                 };
                 if let Some(spec) = spec {
-                    let _ = ConfigKv::add_with_store(
-                        &*config_store,
-                        &format!("remote.{}.fetch", remote_config.name),
-                        &spec,
-                        false,
-                    )
-                    .await;
+                    let fetch_key = format!("remote.{}.fetch", remote_config.name);
+                    let already_present = ConfigKv::get_all_with_store(&*config_store, &fetch_key)
+                        .await
+                        .map(|entries| entries.iter().any(|entry| entry.value == spec))
+                        .unwrap_or(false);
+                    if !already_present {
+                        let _ = ConfigKv::add_with_store(&*config_store, &fetch_key, &spec, false)
+                            .await;
+                    }
                 }
                 drop(git_store);
                 drop(config_store);
@@ -3808,14 +5175,18 @@ pub(crate) async fn setup_repository(
                                 None
                             };
                             if let Some(spec) = spec {
-                                ConfigKv::add_with_conn(
-                                    txn,
-                                    &format!("remote.{}.fetch", remote_config.name),
-                                    &spec,
-                                    false,
-                                )
-                                .await
-                                .map_err(|error| sea_orm::DbErr::Custom(error.to_string()))?;
+                                let fetch_key = format!("remote.{}.fetch", remote_config.name);
+                                let existing =
+                                    ConfigKv::get_all_with_conn(txn, &fetch_key).await.map_err(
+                                        |error| sea_orm::DbErr::Custom(error.to_string()),
+                                    )?;
+                                if !existing.iter().any(|entry| entry.value == spec) {
+                                    ConfigKv::add_with_conn(txn, &fetch_key, &spec, false)
+                                        .await
+                                        .map_err(|error| {
+                                            sea_orm::DbErr::Custom(error.to_string())
+                                        })?;
+                                }
                             }
                             Ok(())
                         })
@@ -3956,13 +5327,15 @@ pub(crate) async fn setup_repository(
                                 None
                             };
                             if let Some(spec) = spec {
-                                let _ = ConfigKv::add_with_conn(
-                                    txn,
-                                    &format!("remote.{}.fetch", remote_config.name),
-                                    &spec,
-                                    false,
-                                )
-                                .await;
+                                let fetch_key = format!("remote.{}.fetch", remote_config.name);
+                                let already_present = ConfigKv::get_all_with_conn(txn, &fetch_key)
+                                    .await
+                                    .map(|entries| entries.iter().any(|entry| entry.value == spec))
+                                    .unwrap_or(false);
+                                if !already_present {
+                                    let _ = ConfigKv::add_with_conn(txn, &fetch_key, &spec, false)
+                                        .await;
+                                }
                             }
                             Ok(())
                         })
@@ -4721,5 +6094,393 @@ mod tests {
             reason: "unsupported remote scheme 'ftp'".to_string(),
         });
         assert_eq!(url_err.stable_code(), StableErrorCode::CliInvalidTarget);
+    }
+
+    #[tokio::test]
+    async fn persist_clone_config_entries_propagates_write_errors() {
+        let overrides = vec![
+            (
+                "remote.origin.fetch".to_string(),
+                "+refs/grab/*:refs/grab/*".to_string(),
+            ),
+            ("core.foo".to_string(), "bar".to_string()),
+        ];
+
+        // Failure writing the default remote.<name>.fetch mapping aborts before any -c override.
+        let mut written = Vec::new();
+        let err = persist_clone_config_entries(
+            None,
+            "origin",
+            Some("+refs/heads/*:refs/remotes/origin/*"),
+            &overrides,
+            |_key, _value| async { Ok(()) },
+            |key, value| {
+                written.push((key, value));
+                async { Err(anyhow::anyhow!("disk full")) }
+            },
+        )
+        .await
+        .expect_err("default fetch spec write error must propagate");
+        assert_eq!(written.len(), 1);
+        assert!(
+            matches!(err, CloneError::SetupFailed { ref message } if message.contains("failed to write config 'remote.origin.fetch'") && message.contains("disk full")),
+            "unexpected error: {err:?}"
+        );
+
+        // Failure writing mirror remote.<name>.url or remote.<name>.mirror propagates immediately.
+        let err = persist_clone_config_entries(
+            Some("https://example.invalid/repo.git"),
+            "origin",
+            Some("+refs/*:refs/*"),
+            &[],
+            |key, _value| async move {
+                if key == "remote.origin.url" {
+                    Err(anyhow::anyhow!("url write failed"))
+                } else {
+                    Ok(())
+                }
+            },
+            |_key, _value| async { Ok(()) },
+        )
+        .await
+        .expect_err("mirror url write error must propagate");
+        assert!(
+            matches!(err, CloneError::SetupFailed { ref message } if message.contains("failed to write config 'remote.origin.url'")),
+            "unexpected error: {err:?}"
+        );
+
+        let err = persist_clone_config_entries(
+            Some("https://example.invalid/repo.git"),
+            "origin",
+            Some("+refs/*:refs/*"),
+            &[],
+            |key, _value| async move {
+                if key == "remote.origin.mirror" {
+                    Err(anyhow::anyhow!("mirror flag write failed"))
+                } else {
+                    Ok(())
+                }
+            },
+            |_key, _value| async { Ok(()) },
+        )
+        .await
+        .expect_err("mirror flag write error must propagate");
+        assert!(
+            matches!(err, CloneError::SetupFailed { ref message } if message.contains("failed to write config 'remote.origin.mirror'")),
+            "unexpected error: {err:?}"
+        );
+
+        // Failure writing a -c override aborts before subsequent overrides are written.
+        let mut written = Vec::new();
+        let err = persist_clone_config_entries(
+            None,
+            "origin",
+            Some("+refs/heads/*:refs/remotes/origin/*"),
+            &overrides,
+            |_key, _value| async { Ok(()) },
+            |key, value| {
+                let fail = key == "remote.origin.fetch" && value == "+refs/grab/*:refs/grab/*";
+                written.push((key, value));
+                async move {
+                    if fail {
+                        Err(anyhow::anyhow!("readonly database"))
+                    } else {
+                        Ok(())
+                    }
+                }
+            },
+        )
+        .await
+        .expect_err("-c override write error must propagate");
+        assert_eq!(
+            written.len(),
+            2,
+            "must stop immediately on the failing -c entry without writing later keys"
+        );
+        assert!(
+            matches!(err, CloneError::SetupFailed { ref message } if message.contains("failed to write config 'remote.origin.fetch'") && message.contains("readonly database")),
+            "unexpected error: {err:?}"
+        );
+
+        // Duplicate default fetch spec in -c is deduplicated cleanly.
+        let mut written = Vec::new();
+        persist_clone_config_entries(
+            None,
+            "origin",
+            Some("+refs/heads/*:refs/remotes/origin/*"),
+            &[(
+                "Remote.origin.Fetch".to_string(),
+                "+refs/heads/*:refs/remotes/origin/*".to_string(),
+            )],
+            |_key, _value| async { Ok(()) },
+            |key, value| {
+                written.push((key, value));
+                async { Ok(()) }
+            },
+        )
+        .await
+        .expect("deduplicated write must succeed");
+        assert_eq!(written.len(), 1);
+    }
+
+    #[test]
+    fn test_normalize_clone_filter_general_dedup_and_combine() {
+        assert_eq!(normalize_clone_filter(&[]).expect("empty"), None);
+
+        let dup = normalize_clone_filter(&["blob:none".to_string(), "blob:none".to_string()])
+            .expect("duplicate blob:none");
+        assert_eq!(dup, Some(ObjectFilter::BlobNone));
+
+        let combined = normalize_clone_filter(&["blob:none".to_string(), "tree:1".to_string()])
+            .expect("combine blob:none + tree:1");
+        assert_eq!(
+            combined.as_ref().map(ObjectFilter::config_value).as_deref(),
+            Some("combine:blob:none+tree:1")
+        );
+
+        let limit = normalize_clone_filter(&["blob:limit=2k".to_string()]).expect("blob:limit=2k");
+        assert_eq!(limit, Some(ObjectFilter::BlobLimit(2048)));
+
+        let obj_type =
+            normalize_clone_filter(&["object:type=tree".to_string()]).expect("object:type=tree");
+        assert_eq!(
+            obj_type,
+            Some(ObjectFilter::ObjectType(
+                git_internal::internal::object::types::ObjectType::Tree
+            ))
+        );
+
+        let multi = normalize_clone_filter(&[
+            "blob:limit=1k".to_string(),
+            "tree:2".to_string(),
+            "sparse:oid=main:sp+1".to_string(),
+        ])
+        .expect("multi-filter combine");
+        assert_eq!(
+            multi.as_ref().map(ObjectFilter::config_value).as_deref(),
+            Some("combine:blob:limit=1024+tree:2+sparse:oid=main:sp%2b1")
+        );
+
+        assert!(normalize_clone_filter(&["sparse:path=/tmp/x".to_string()]).is_err());
+        assert!(normalize_clone_filter(&["combine:".to_string()]).is_err());
+        assert!(normalize_clone_filter(&["object:type=invalid".to_string()]).is_err());
+    }
+
+    #[test]
+    fn copy_dir_recursive_rejects_nested_and_overlapping_destinations() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let src = tmp.path().join("work/.libra");
+        fs::create_dir_all(&src).expect("create src");
+        fs::write(src.join("HEAD"), "ref: refs/heads/main\n").expect("write HEAD");
+
+        let nested = src.join("nested");
+        let err = copy_dir_recursive(&src, &nested).expect_err("nested destination must fail");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(
+            !nested.exists(),
+            "nested destination must not be created on rejection"
+        );
+
+        let err_same = copy_dir_recursive(&src, &src).expect_err("same destination must fail");
+        assert_eq!(err_same.kind(), io::ErrorKind::InvalidInput);
+
+        let err_parent =
+            copy_dir_recursive(&src, &tmp.path().join("work")).expect_err("ancestor dst must fail");
+        assert_eq!(err_parent.kind(), io::ErrorKind::InvalidInput);
+
+        #[cfg(unix)]
+        {
+            let alias = tmp.path().join("alias-to-libra");
+            std::os::unix::fs::symlink(&src, &alias).expect("create symlink alias");
+            let err_alias = copy_dir_recursive(&src, &alias.join("nested"))
+                .expect_err("symlink-nested destination must fail");
+            assert_eq!(err_alias.kind(), io::ErrorKind::InvalidInput);
+            assert!(!src.join("nested").exists());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_dir_recursive_preserves_symlinks_and_rejects_special_files() {
+        use std::{ffi::CString, os::unix::ffi::OsStrExt};
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let outside = tmp.path().join("outside-secret.txt");
+        fs::write(&outside, "secret-payload\n").expect("write outside secret");
+
+        let src = tmp.path().join("src-meta");
+        let dst = tmp.path().join("dst-meta");
+        fs::create_dir_all(src.join("objects/info")).expect("create src/objects/info");
+        fs::write(src.join("regular.txt"), "hello\n").expect("write regular");
+        std::os::unix::fs::symlink(&outside, src.join("objects/info/ext-link"))
+            .expect("create ext symlink");
+        std::os::unix::fs::symlink("/nonexistent/dangling-target", src.join("dangling-link"))
+            .expect("create dangling symlink");
+
+        copy_dir_recursive(&src, &dst).expect("copy with symlinks must succeed");
+
+        assert_eq!(
+            fs::read_to_string(dst.join("regular.txt")).expect("read regular copy"),
+            "hello\n"
+        );
+        let copied_ext_meta =
+            fs::symlink_metadata(dst.join("objects/info/ext-link")).expect("ext-link metadata");
+        assert!(
+            copied_ext_meta.file_type().is_symlink(),
+            "symlink inside metadata dir must be recreated as symlink, not dereferenced"
+        );
+        assert_eq!(
+            fs::read_link(dst.join("objects/info/ext-link")).expect("read_link ext-link"),
+            outside
+        );
+        let copied_dangling_meta =
+            fs::symlink_metadata(dst.join("dangling-link")).expect("dangling-link metadata");
+        assert!(
+            copied_dangling_meta.file_type().is_symlink(),
+            "dangling symlink inside metadata dir must be preserved as symlink"
+        );
+        assert_eq!(
+            fs::read_link(dst.join("dangling-link")).expect("read_link dangling-link"),
+            PathBuf::from("/nonexistent/dangling-target")
+        );
+
+        let fifo_src = tmp.path().join("fifo-src");
+        let fifo_dst = tmp.path().join("fifo-dst");
+        fs::create_dir_all(&fifo_src).expect("create fifo_src");
+        let fifo_path = fifo_src.join("pipe");
+        let fifo_c = CString::new(fifo_path.as_os_str().as_bytes()).expect("fifo cstring");
+        // SAFETY: `fifo_c` is a valid NUL-terminated path string.
+        assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
+        let err = copy_dir_recursive(&fifo_src, &fifo_dst)
+            .expect_err("FIFO special file must be rejected fail-closed");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn dissociate_reference_alternates_partial_missing_corrupt_and_local_probe_errors() {
+        use git_internal::internal::object::{
+            ObjectTrait,
+            commit::Commit,
+            signature::{Signature, SignatureType},
+            tree::{Tree, TreeItem, TreeItemMode},
+            types::ObjectType,
+        };
+
+        let build_fixture = |root: &Path| {
+            let alt_objects = root.join("alt-objects");
+            let dest_objects = root.join("dest-objects");
+            fs::create_dir_all(dest_objects.join("info")).expect("mkdir dest info");
+            fs::write(
+                dest_objects.join("info").join("alternates"),
+                format!("{}\n", alt_objects.display()),
+            )
+            .expect("write alternates");
+
+            let alt_store =
+                crate::utils::client_storage::ClientStorage::try_init_local(alt_objects.clone())
+                    .expect("init alt store");
+            let blob_bytes = b"dissociate-blob-payload\n";
+            let blob_id =
+                git_internal::hash::ObjectHash::from_type_and_data(ObjectType::Blob, blob_bytes);
+            let tree = Tree::from_tree_items(vec![TreeItem::new(
+                TreeItemMode::Blob,
+                blob_id,
+                "file.txt".to_string(),
+            )])
+            .expect("build tree");
+            let tree_bytes = tree.to_data().expect("serialize tree");
+            alt_store
+                .put(&tree.id, &tree_bytes, ObjectType::Tree)
+                .expect("put tree in alt");
+
+            let author = Signature::new(
+                SignatureType::Author,
+                "Test".to_string(),
+                "test@example.com".to_string(),
+            );
+            let committer = Signature::new(
+                SignatureType::Committer,
+                "Test".to_string(),
+                "test@example.com".to_string(),
+            );
+            let commit = Commit::new(author, committer, tree.id, vec![], "msg\n");
+            let commit_bytes = commit.to_data().expect("serialize commit");
+            alt_store
+                .put(&commit.id, &commit_bytes, ObjectType::Commit)
+                .expect("put commit in alt");
+
+            (alt_objects, dest_objects, commit.id, tree.id, blob_id)
+        };
+
+        // 1. Partial clone (`allow_partial_missing = true`) with genuinely missing blob (`ObjectNotFound`)
+        //    succeeds, copies commit + tree locally, and removes `objects/info/alternates`.
+        let missing_dir = tempfile::tempdir().expect("tempdir missing");
+        let (_alt1, dest1, commit1, tree1, _blob1) = build_fixture(missing_dir.path());
+        let alt_file1 = dest1.join("info").join("alternates");
+        dissociate_reachable_objects_from_roots(
+            &dest1,
+            &[commit1],
+            git_internal::hash::HashKind::Sha1,
+            true,
+        )
+        .expect("missing promisor blob should be tolerated when allow_partial_missing=true");
+        assert!(
+            !alt_file1.exists(),
+            "successful partial dissociation must remove objects/info/alternates"
+        );
+        let local1 =
+            crate::utils::client_storage::ClientStorage::try_init_local(dest1).expect("local1");
+        assert!(local1.exist(&commit1) && local1.exist(&tree1));
+
+        // 2. Partial clone (`allow_partial_missing = true`) with CORRUPT alternate blob must FAIL CLOSED
+        //    and retain `objects/info/alternates`.
+        let corrupt_alt_dir = tempfile::tempdir().expect("tempdir corrupt alt");
+        let (alt2, dest2, commit2, _tree2, blob2) = build_fixture(corrupt_alt_dir.path());
+        let hex2 = blob2.to_string();
+        let corrupt_alt_blob = alt2.join(&hex2[..2]).join(&hex2[2..]);
+        fs::create_dir_all(corrupt_alt_blob.parent().expect("parent")).expect("mkdir fanout");
+        fs::write(&corrupt_alt_blob, b"corrupt-zlib-bytes").expect("write corrupt alt blob");
+        let alt_file2 = dest2.join("info").join("alternates");
+        let err2 = dissociate_reachable_objects_from_roots(
+            &dest2,
+            &[commit2],
+            git_internal::hash::HashKind::Sha1,
+            true,
+        )
+        .expect_err("corrupt alternate object must fail closed even on partial clone");
+        assert!(
+            err2.to_string()
+                .contains("failed to materialize borrowed object"),
+            "unexpected error: {err2}"
+        );
+        assert!(
+            alt_file2.exists(),
+            "failed dissociation must retain objects/info/alternates"
+        );
+
+        // 3. Local type-probe error (corrupt local loose object) must FAIL CLOSED and retain
+        //    `objects/info/alternates`.
+        let corrupt_local_dir = tempfile::tempdir().expect("tempdir corrupt local");
+        let (_alt3, dest3, commit3, _tree3, blob3) = build_fixture(corrupt_local_dir.path());
+        let hex3 = blob3.to_string();
+        let corrupt_local_blob = dest3.join(&hex3[..2]).join(&hex3[2..]);
+        fs::create_dir_all(corrupt_local_blob.parent().expect("parent")).expect("mkdir fanout");
+        fs::write(&corrupt_local_blob, b"corrupt-local-header").expect("write corrupt local blob");
+        let alt_file3 = dest3.join("info").join("alternates");
+        let err3 = dissociate_reachable_objects_from_roots(
+            &dest3,
+            &[commit3],
+            git_internal::hash::HashKind::Sha1,
+            true,
+        )
+        .expect_err("local type-probe error must fail closed");
+        assert!(
+            err3.to_string().contains("failed to inspect local object"),
+            "unexpected error: {err3}"
+        );
+        assert!(
+            alt_file3.exists(),
+            "local probe failure must retain objects/info/alternates"
+        );
     }
 }

@@ -1053,32 +1053,46 @@ fn repair_pending_warning_is_cloud_neutral_without_configured_cloud() {
     let corrupt_marker = marker_dir.join("0000000000000000000000000000000000000000.json");
     std::fs::write(&corrupt_marker, "{not valid json").expect("write corrupt marker");
 
+    // GIC-12 AC3: non-cloud exit-0 repository commands must NOT print object-index
+    // repair drain warnings to stderr (even under `--exit-code-on-warning`).
     let status_out = run_libra_command_with_stdin_and_env(
         &["--exit-code-on-warning", "status", "--short"],
         p,
         "",
         &cleared_cloud_env,
     );
+    assert_cli_success(
+        &status_out,
+        "non-cloud status must exit 0 without stderr repair drain warnings",
+    );
+    let status_stderr = String::from_utf8_lossy(&status_out.stderr);
+    assert!(
+        !status_stderr.contains("durable object-index repair")
+            && !status_stderr.contains("replayed ")
+            && status_stderr.trim().is_empty(),
+        "non-cloud exit-0 command must not emit repair warnings on stderr: {status_stderr}"
+    );
+
+    // `cloud sync` (`require_complete == true`) must still fail closed with LBR-IO-002
+    // and a cloud-neutral pending-repair diagnostic.
+    let cloud_out =
+        run_libra_command_with_stdin_and_env(&["cloud", "sync"], p, "", &cleared_cloud_env);
     assert_eq!(
-        status_out.status.code(),
-        Some(9),
-        "preflight replay failure must still exit 9 under --exit-code-on-warning even without cloud config; stderr={}",
-        String::from_utf8_lossy(&status_out.stderr)
+        cloud_out.status.code(),
+        Some(128),
+        "cloud sync must fail closed on corrupt repair marker; stderr={}",
+        String::from_utf8_lossy(&cloud_out.stderr)
     );
-    let stderr = String::from_utf8_lossy(&status_out.stderr);
-    let warning_line = stderr
-        .lines()
-        .find(|line| line.contains("durable object-index repair is still pending"))
-        .unwrap_or_else(|| {
-            panic!("expected cloud-neutral repair pending warning in stderr: {stderr}")
-        });
+    let cloud_stderr = String::from_utf8_lossy(&cloud_out.stderr);
     assert!(
-        !warning_line.to_ascii_lowercase().contains("cloud"),
-        "preflight replay warning must be cloud-neutral: {warning_line}"
+        cloud_stderr.contains("LBR-IO-002"),
+        "expected LBR-IO-002 on cloud preflight failure: {cloud_stderr}"
     );
     assert!(
-        warning_line.contains("the next repository command will retry it, and strict sync plus destructive agent cleanup stay fail-closed until repair succeeds"),
-        "preflight replay warning must include shared next-step guidance: {warning_line}"
+        cloud_stderr.contains(
+            "cannot run this operation while durable local object-index repair is pending"
+        ),
+        "expected cloud-neutral fail-closed pending-repair diagnostic: {cloud_stderr}"
     );
 
     // Clean up corrupt marker and verify `cloud status` still succeeds with zero cloud config.

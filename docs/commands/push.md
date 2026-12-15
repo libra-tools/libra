@@ -93,8 +93,9 @@ matching lease allows non-fast-forward updates and deletions.
 
 `--force` and `--force-with-lease` may be combined: `--force` overrides a stale
 lease (or a non-fast-forward rejection) and performs the update, marking it as a
-forced update in the human output (`(forced update)`). Without `--force`, a lease
-mismatch still refuses the update.
+forced update in the human output (`(forced update)`) even when the underlying
+ref update is a fast-forward. Without `--force`, a lease mismatch still refuses
+the update (`LBR-CONFLICT-002` with `stale info`).
 
 Pushing into a local Libra repository that has the target branch checked out
 consults the target's `receive.denyCurrentBranch`: `warn` updates the branch and
@@ -107,9 +108,10 @@ as a hidden stdio server with `--namespace` or `GIT_NAMESPACE`, `receive-pack` a
 A repository-only push (`libra push <remote>`) uses every `remote.<name>.push`
 value, in configuration order, through the same engine as command-line refspecs
 (wildcards and negative refspecs included). An explicit command-line refspec — or
-`--tags`/`--mirror` — ignores that configuration. Without either, a repository-only
-push is refused (`repository-only push requires a refspec, --tags, or --mirror`,
-`LBR-CLI-002`; Git falls back to `push.default` instead — an intentional difference).
+`--tags`/`--mirror` — ignores that configuration. When neither explicit refspecs
+nor `remote.<name>.push` is configured, Libra falls back to `push.default`
+(`simple` by default, supporting `nothing`, `current`, `upstream`/`tracking`,
+`simple`, and `matching`) and honors `push.autoSetupRemote=true` (`CFP-03`).
 
 ### `--prune` / wildcard / negative refspecs
 
@@ -137,7 +139,7 @@ nor a Libra repository fails with `remote '<name>' not found` (`LBR-CLI-003`).
 | `-u`, `--set-upstream` | Set the upstream tracking branch after a successful push. When combined with `--all`/`--branches`, sets upstream for every selected branch (including already up-to-date branches) and allows omitting `<repository>` (falling back to `branch.<current>.remote`); requires a configured remote. All upstream keys are written atomically in one transaction (on failure nothing is written, unlike Git which writes per-branch and continues on failure). Human output still prints `branch '<b>' set up to track '<remote>/<rb>'` lines after `Everything up-to-date`, suppressed under `-q`. | `libra push -u --all` |
 | `-f`, `--force` | Allow non-fast-forward updates that overwrite remote history. | `libra push --force origin main` |
 | `-d`, `--delete` | Delete the named remote refs (each `<refspec>` is rewritten to a `:<ref>` deletion). Short names resolve against the refs the remote advertises — `refs/heads/<name>` first, then `refs/tags/<name>`; an ambiguous name is refused. Requires at least one ref; conflicts with `--set-upstream`/`--tags`/`--mirror`. | `libra push -d origin feature-x` |
-| `--force-with-lease[=<ref>[:<expect>]]` | Allow a non-fast-forward update only if the remote ref still matches the expected OID (the tracking-ref OID by default, or an explicit `<expect>`). Conflicts with `--force`. | `libra push --force-with-lease origin main` |
+| `--force-with-lease[=<ref>[:<expect>]]` | Allow a non-fast-forward update only if the remote ref still matches the expected OID (the tracking-ref OID by default, or an explicit `<expect>`). May be combined with `--force`, which overrides stale-lease rejections and reports `(forced update)` even on fast-forward overrides. | `libra push --force-with-lease origin main` |
 | `--force-if-includes` | With `--force-with-lease` (All/Ref forms): additionally require the remote-tracking tip to be integrated locally (reachable from the pushed branch's reflog). Silent no-op with the exact lease form or without a lease (Git parity). |
 | `--thin` | Send REF_DELTA entries against server-known bases (the advertised old tips) — smaller packs on large-blob edits; the server completes them (`index-pack --fix-thin`). Self-contained packs remain the default (unlike git). |
 | `--no-verify` | Bypass the `pre-push` hook. Accepted for compatibility; **no-op** (Libra's push runs no client-side `pre-push` hook, so there is nothing to bypass). | `libra push --no-verify origin main` |
@@ -832,3 +834,13 @@ ls-remote lists namespace refs with their full refs/namespaces prefix
 ext:: with --namespace pushes and lists refs inside that namespace
 
 By default, `ext::` remote specs are denied before SSH spec parsing and before any child process is spawned. `push` rejects denied `ext::` remotes with `LBR-CLI-002` and exit code `129` (message includes `transport 'ext' not allowed`), which is an intentional compatibility difference from Git's `fatal` exit code `128`. When allowed by policy (`protocol.ext.allow`, `protocol.allow`, or `GIT_ALLOW_PROTOCOL`), Libra expands the `ext::` command template via `git-remote-ext` rules without a shell, sets `GIT_EXT_SERVICE` and `GIT_EXT_SERVICE_NOPREFIX`, and passes `GIT_NAMESPACE` and the working directory to the spawned command. Namespaced references stored in `namespace_reference` participate in atomic single-ref CAS, GC roots, `fsck` target verification, cloud metadata backup/restore, and full `refs/namespaces/...` listing via `ls-remote`. Combined with hidden stdio servers `receive-pack` (`I1048-06`) and `upload-pack` (`I1048-08`), `ext::` with `--namespace` pushes and lists refs inside that namespace end to end (`I1048-07`).
+## Wave AE Notes (`CFP-03`, `CFP-04`, `CFP-20`)
+
+- Supports `push.default` fallback (`nothing`, `current`, `upstream`/`tracking`, `simple`, `matching`), `push.autoSetupRemote`, `HEAD` refspecs, `tag <name>` shorthand, and `-u :<branch>` deletion (`CFP-03`).
+- Supports `+` forced refspecs, `--signed[=<true|false|if-asked>]` / `--no-signed`, `--receive-pack` / `--exec` push-certificate delivery and server-side receive hooks, and aligned multi-remote DWIM track hints (`CFP-04`).
+- Expands `remotes.<group>` push groups and rejects combining `--atomic` with a remote group (`TC-2158`, `TC-2266`; `CFP-20`).
+## Wave AF Notes (`CFP-02` — closes `#531`)
+
+- **Non-atomic partial push (`DEFER-PS-03`)**: without `--atomic`, fast-forward refs update while rejected refs report `! [rejected]` and exit with status `1`.
+- **Default push remote precedence (`DEFER-PS-04/06`)**: resolves `branch.<name>.pushRemote` > `remote.pushDefault` > `branch.<name>.remote`, and aligns detached-HEAD / empty-repository `--all` / `--branches` handling.
+- **Anonymous `-u` & progress (`DEFER-PS-07/09/10`)**: bare/anonymous `-u` writes atomic config-only upstream entries without polluting `refs/remotes/*`, and TTY pushes automatically emit Git-aligned 5-line progress output.

@@ -55,14 +55,14 @@ const ROOT_AFTER_HELP: &str = concat!(
     "\
 Command Groups:
   Repository Setup        init, clone, config, completions
-  Working Tree            status, add, rm, mv, restore, clean, stash, dirty, layer, sparse-view, hydrate",
+  Working Tree            status, add, rm, mv, restore, clean, stash, dirty, layer, sparse-view, sparse-checkout, hydrate",
     media_group_entry!(),
-    ", lfs, ls-files, check-ignore, check-attr, check-mailmap, worktree
-  History Inspection      log, shortlog, show, show-ref, format-patch, ls-remote, ls-tree, diff, grep, blame, describe, notes, archive, revision
+    ", lfs, ls-files, check-ignore, check-attr, check-mailmap, worktree, submodule
+  History Inspection      log, shortlog, show, show-ref, show-branch, format-patch, ls-remote, ls-tree, diff, range-diff, grep, blame, describe, name-rev, notes, archive, revision
   Commit And Branching    commit, branch, switch, checkout, tag, merge, mergetool, rebase, reset, cherry-pick, revert, am, rerere, metadata
   Remote And Cloud        remote, fetch, pull, push, open, cloud, cache, credential, bundle, auth, login, logout, whoami, mega2
   AI And Automation       automation, memory, sandbox, agent, review, investigate, service
-  Maintenance And Plumbing fsck, gc, maintenance, repack, logfile, upgrade, cat-file, hash-object, write-tree, read-tree, update-index, update-ref, merge-file, merge-base, fmt-merge-msg, apply, mailinfo, diff-tree, diff-index, diff-files, fast-export, fast-import, replace, verify-pack, count-objects, rev-parse, rev-list, symbolic-ref, var, reflog, bisect, for-each-ref, commit-tree, file, alternates, deps
+  Maintenance And Plumbing fsck, gc, maintenance, repack, pack-refs, commit-graph, logfile, upgrade, cat-file, hash-object, write-tree, mktree, mktag, read-tree, checkout-index, update-index, update-ref, merge-tree, merge-file, merge-base, fmt-merge-msg, apply, mailinfo, diff-tree, diff-index, diff-files, diff-pairs, fast-export, fast-import, replace, verify-commit, verify-pack, count-objects, rev-parse, rev-list, symbolic-ref, var, reflog, bisect, for-each-ref, commit-tree, file, alternates, deps
   Desktop                 ui
 
 Help Topics:
@@ -331,7 +331,7 @@ async fn validate_repository_format_for_storage(
         return Ok(());
     }
     for (key, value) in extensions {
-        match key.as_str() {
+        match key.to_ascii_lowercase().as_str() {
             "extensions.objectformat" => {
                 let Ok(parsed) = crate::internal::object_format::parse_config_value(&value) else {
                     return Err(CliError::fatal(format!(
@@ -347,13 +347,7 @@ async fn validate_repository_format_for_storage(
                 }
             }
             "extensions.refstorage" => match value.as_str() {
-                "files" => {}
-                "reftable" => {
-                    return Err(CliError::fatal(
-                        "extensions.refstorage 'reftable' is not supported".to_string(),
-                    )
-                    .with_stable_code(crate::utils::error::StableErrorCode::RepoCorrupt));
-                }
+                "files" | "reftable" => {}
                 other => {
                     return Err(CliError::fatal(format!(
                         "invalid value for 'extensions.refstorage': {other}"
@@ -361,6 +355,16 @@ async fn validate_repository_format_for_storage(
                     .with_stable_code(crate::utils::error::StableErrorCode::RepoCorrupt));
                 }
             },
+            "extensions.partialclone" => {
+                if value.trim().is_empty() {
+                    return Err(
+                        CliError::fatal(format!("invalid value for '{key}': {value}"))
+                            .with_stable_code(crate::utils::error::StableErrorCode::RepoCorrupt),
+                    );
+                }
+            }
+            // Git's built-in test/no-op extensions (`t0410#3`): valid in v1 repos.
+            "extensions.noop" | "extensions.noop-without-value" => {}
             _ => {
                 return Err(CliError::fatal(format!(
                     "repo version is 1, but extension '{key}' is not supported"
@@ -474,7 +478,10 @@ pub fn sanitize_git_dir_and_work_tree_argv(argv: &[std::ffi::OsString]) -> Vec<s
             index += 1;
             continue;
         }
-        if matches!(text, "-c" | "-C" | "--max-connections" | "--namespace") {
+        if matches!(
+            text,
+            "-c" | "-C" | "--max-connections" | "--namespace" | "--attr-source"
+        ) {
             out.push(argv[index].clone());
             if let Some(value) = argv.get(index + 1) {
                 out.push(value.clone());
@@ -551,10 +558,15 @@ pub fn error_render_argv() -> Option<Vec<std::ffi::OsString>> {
     ERROR_RENDER_ARGV.lock().ok().and_then(|slot| slot.clone())
 }
 
-async fn expand_git_aliases(
-    mut argv: Vec<std::ffi::OsString>,
-) -> CliResult<Vec<std::ffi::OsString>> {
-    use crate::internal::config::{LocalIdentityTarget, read_cascaded_config_value_strict};
+enum AliasExpansionOutcome {
+    Argv(Vec<std::ffi::OsString>),
+    Shell(crate::internal::config::ShellAliasInvocation),
+}
+
+async fn expand_git_aliases(mut argv: Vec<std::ffi::OsString>) -> CliResult<AliasExpansionOutcome> {
+    use crate::internal::config::{
+        prepare_shell_alias_invocation, resolve_alias_value_with_git_fallback,
+    };
 
     let command = <Cli as clap::CommandFactory>::command();
     let builtins: std::collections::HashSet<String> = command
@@ -564,8 +576,32 @@ async fn expand_git_aliases(
                 .chain(sub.get_all_aliases().map(str::to_string))
         })
         .collect();
+
+    // Collect any inline leading `-c <key>=<value>` specs before the subcommand so
+    // `libra -c alias.foo='!echo hi' foo` resolves before clap parses `cli_config_overrides`.
+    let inline_overrides = collect_leading_cli_config_overrides(&argv)?;
+    let resolve_alias = |name: &str| {
+        let inline = inline_overrides.clone();
+        let name_owned = name.to_string();
+        async move {
+            let fut = resolve_alias_value_with_git_fallback(&name_owned);
+            if inline.is_empty() {
+                fut.await
+            } else {
+                crate::internal::config::with_cli_config_overrides(std::sync::Arc::new(inline), fut)
+                    .await
+            }
+        }
+    };
+
     for _ in 0..16 {
-        let Some(name) = argv.get(1).and_then(|arg| arg.to_str()) else {
+        let Some((cmd_idx, after_sep)) = find_subcommand_index(&argv) else {
+            break;
+        };
+        if after_sep {
+            break;
+        }
+        let Some(name) = argv.get(cmd_idx).and_then(|arg| arg.to_str()) else {
             break;
         };
         if name.starts_with('-')
@@ -574,47 +610,108 @@ async fn expand_git_aliases(
         {
             break;
         }
-        let key = format!("alias.{name}");
-        let Some(value) = read_cascaded_config_value_strict(LocalIdentityTarget::CurrentRepo, &key)
-            .await
-            .map_err(|error| {
-                CliError::fatal(format!("failed to read {key}: {error}"))
-                    .with_stable_code(crate::utils::error::StableErrorCode::IoReadFailed)
-            })?
+        let Some(value) = resolve_alias(name).await.map_err(|error| {
+            CliError::fatal(format!("failed to read alias.{name}: {error}"))
+                .with_stable_code(crate::utils::error::StableErrorCode::IoReadFailed)
+        })?
         else {
             break;
         };
         if value.starts_with('!') {
-            return Err(
-                CliError::command_usage(format!("shell alias '{name}' is not supported"))
-                    .with_stable_code(crate::utils::error::StableErrorCode::CliInvalidArguments),
-            );
+            let extra_args = argv[cmd_idx + 1..].to_vec();
+            return Ok(AliasExpansionOutcome::Shell(
+                prepare_shell_alias_invocation(&value, extra_args),
+            ));
         }
         let expanded = tokenize_alias_value(&value).map_err(|message| {
             CliError::command_usage(format!("invalid alias '{name}': {message}"))
                 .with_stable_code(crate::utils::error::StableErrorCode::CliInvalidArguments)
         })?;
-        argv.splice(1..2, expanded.into_iter().map(std::ffi::OsString::from));
+        argv.splice(
+            cmd_idx..=cmd_idx,
+            expanded.into_iter().map(std::ffi::OsString::from),
+        );
     }
-    if let Some(name) = argv.get(1).and_then(|arg| arg.to_str())
+
+    if let Some((cmd_idx, false)) = find_subcommand_index(&argv)
+        && let Some(name) = argv.get(cmd_idx).and_then(|arg| arg.to_str())
         && !name.starts_with('-')
         && !builtins.contains(name)
         && lookup_declined_top_level_command(name).is_none()
-        && read_cascaded_config_value_strict(
-            LocalIdentityTarget::CurrentRepo,
-            &format!("alias.{name}"),
-        )
-        .await
-        .ok()
-        .flatten()
-        .is_some()
+        && resolve_alias(name).await.ok().flatten().is_some()
     {
         return Err(
             CliError::command_usage("alias expansion exceeded 16 levels".to_string())
                 .with_stable_code(crate::utils::error::StableErrorCode::CliInvalidArguments),
         );
     }
-    Ok(argv)
+    Ok(AliasExpansionOutcome::Argv(argv))
+}
+
+fn collect_leading_cli_config_overrides(
+    argv: &[std::ffi::OsString],
+) -> CliResult<crate::internal::config::CliConfigOverrides> {
+    let Some((limit, _)) = find_subcommand_index(argv) else {
+        return Ok(crate::internal::config::CliConfigOverrides::default());
+    };
+    let mut specs = Vec::new();
+    let mut i = 1usize;
+    while i < limit {
+        let Some(arg) = argv[i].to_str() else {
+            i += 1;
+            continue;
+        };
+        if arg == "-c" {
+            if let Some(val) = argv.get(i + 1).and_then(|v| v.to_str()) {
+                specs.push(val.to_string());
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(rest) = arg.strip_prefix("-c") {
+            let spec = rest.strip_prefix('=').unwrap_or(rest);
+            specs.push(spec.to_string());
+        }
+        i += 1;
+    }
+    if specs.is_empty() {
+        return Ok(crate::internal::config::CliConfigOverrides::default());
+    }
+    crate::internal::config::CliConfigOverrides::parse_all(&specs).map_err(|err| {
+        CliError::command_usage(err.to_string())
+            .with_stable_code(crate::utils::error::StableErrorCode::CliInvalidArguments)
+    })
+}
+
+fn execute_shell_alias(inv: crate::internal::config::ShellAliasInvocation) -> CliResult<()> {
+    let mut cmd = crate::internal::config::build_shell_alias_command(&inv).map_err(|err| {
+        CliError::command_usage(format!("invalid shell alias invocation: {err}"))
+            .with_stable_code(crate::utils::error::StableErrorCode::CliInvalidArguments)
+    })?;
+    crate::utils::trace::propagate_trace_env(&mut cmd);
+    crate::utils::trace::emit_shell_alias_trace(
+        cmd.get_program(),
+        &inv.shell_body,
+        &inv.extra_args,
+    );
+    let status = cmd.status().map_err(|err| {
+        CliError::fatal(format!("failed to execute shell alias: {err}"))
+            .with_stable_code(crate::utils::error::StableErrorCode::IoReadFailed)
+    })?;
+    if status.success() {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    let code = {
+        use std::os::unix::process::ExitStatusExt;
+        status
+            .code()
+            .or_else(|| status.signal().map(|sig| 128 + sig))
+            .unwrap_or(1)
+    };
+    #[cfg(not(unix))]
+    let code = status.code().unwrap_or(1);
+    Err(CliError::silent_exit(code))
 }
 
 fn tokenize_alias_value(value: &str) -> Result<Vec<String>, &'static str> {
@@ -750,21 +847,37 @@ fn extract_git_dir_and_work_tree_overrides(
     }
     if git_dir.is_none()
         && let Some(value) = std::env::var_os("GIT_DIR")
+        && !value.is_empty()
     {
         git_dir = Some(std::path::PathBuf::from(value));
     }
     if work_tree.is_none()
         && let Some(value) = std::env::var_os("GIT_WORK_TREE")
+        && !value.is_empty()
     {
         work_tree = Some(std::path::PathBuf::from(value));
     }
     if let Some(git_dir) = git_dir {
+        let git_dir = if git_dir.is_absolute() {
+            git_dir
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(&git_dir))
+                .unwrap_or(git_dir)
+        };
         if !git_dir.is_dir() {
             return Err(CliError::repo_not_found());
         }
         crate::utils::util::set_global_git_dir_override(git_dir);
     }
     if let Some(work_tree) = work_tree {
+        let work_tree = if work_tree.is_absolute() {
+            work_tree
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(&work_tree))
+                .unwrap_or(work_tree)
+        };
         if !work_tree.is_dir() {
             return Err(CliError::fatal(format!(
                 "cannot use '{}' as a work tree: not a directory",
@@ -775,145 +888,6 @@ fn extract_git_dir_and_work_tree_overrides(
         crate::utils::util::set_global_work_tree_override(work_tree);
     }
     Ok(argv)
-}
-
-static EXTERNAL_STRATEGY: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
-
-pub fn take_external_strategy() -> Option<String> {
-    EXTERNAL_STRATEGY
-        .lock()
-        .ok()
-        .and_then(|mut slot| slot.take())
-}
-
-pub fn external_strategy_pending() -> bool {
-    EXTERNAL_STRATEGY
-        .lock()
-        .ok()
-        .is_some_and(|slot| slot.is_some())
-}
-
-fn top_level_merge_subcommand_index(argv: &[std::ffi::OsString]) -> Option<usize> {
-    let (index, after_double_dash) = find_subcommand_index(argv)?;
-    if after_double_dash {
-        return None;
-    }
-    (argv.get(index).and_then(|arg| arg.to_str()) == Some("merge")).then_some(index)
-}
-
-fn extract_single_external_strategy(
-    mut argv: Vec<std::ffi::OsString>,
-) -> Result<Vec<std::ffi::OsString>, CliError> {
-    let Some(merge_index) = top_level_merge_subcommand_index(&argv) else {
-        return Ok(argv);
-    };
-    let mut strategies: Vec<(String, usize, usize)> = Vec::new();
-    let mut index = merge_index + 1;
-    while index < argv.len() {
-        let text = argv[index].to_string_lossy();
-        if text == "--" {
-            break;
-        }
-        if text == "-s" || text == "--strategy" {
-            if let Some(value) = argv.get(index + 1) {
-                strategies.push((value.to_string_lossy().into_owned(), index, 2));
-                index += 2;
-                continue;
-            }
-        } else if let Some(value) = text.strip_prefix("--strategy=") {
-            strategies.push((value.to_string(), index, 1));
-        }
-        index += 1;
-    }
-    if strategies.len() != 1 {
-        return Ok(argv);
-    }
-    let (name, start, count) = &strategies[0];
-    let builtin = matches!(
-        name.as_str(),
-        "ort" | "recursive" | "resolve" | "ours" | "octopus"
-    );
-    let valid = !name.is_empty()
-        && name != "."
-        && name != ".."
-        && name
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'));
-    if builtin || !valid {
-        return Ok(argv);
-    }
-    let executable = format!("git-merge-{name}");
-    let found = std::env::var_os("PATH").is_some_and(|path| {
-        std::env::split_paths(&path).any(|dir| dir.join(&executable).is_file())
-    });
-    if !found {
-        return Err(
-            CliError::command_usage(format!("Could not find merge strategy '{name}'."))
-                .with_stable_code(crate::utils::error::StableErrorCode::CliInvalidArguments)
-                .with_exit_code(1),
-        );
-    }
-    if let Ok(mut slot) = EXTERNAL_STRATEGY.lock() {
-        *slot = Some(name.clone());
-    }
-    argv.drain(*start..*start + *count);
-    Ok(argv)
-}
-
-fn reject_external_strategy_chain(argv: &[std::ffi::OsString]) -> Result<(), CliError> {
-    let Some(merge_index) = top_level_merge_subcommand_index(argv) else {
-        return Ok(());
-    };
-    let mut strategies: Vec<String> = Vec::new();
-    let mut index = merge_index + 1;
-    while index < argv.len() {
-        let text = argv[index].to_string_lossy();
-        if text == "--" {
-            break;
-        }
-        if text == "-s" || text == "--strategy" {
-            if let Some(value) = argv.get(index + 1) {
-                strategies.push(value.to_string_lossy().into_owned());
-                index += 2;
-                continue;
-            }
-        } else if let Some(value) = text.strip_prefix("--strategy=") {
-            strategies.push(value.to_string());
-        }
-        index += 1;
-    }
-    if strategies.len() < 2 {
-        return Ok(());
-    }
-    let builtin = |name: &str| matches!(name, "ort" | "recursive" | "resolve" | "ours" | "octopus");
-    let Some(external) = strategies.iter().find(|name| !builtin(name)) else {
-        return Ok(());
-    };
-    let valid = !external.is_empty()
-        && external != "."
-        && external != ".."
-        && external
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'));
-    if !valid {
-        return Ok(());
-    }
-    let executable = format!("git-merge-{external}");
-    let found = std::env::var_os("PATH").is_some_and(|path| {
-        std::env::split_paths(&path).any(|dir| dir.join(&executable).is_file())
-    });
-    if !found {
-        return Err(CliError::command_usage(format!(
-            "Could not find merge strategy '{external}'."
-        ))
-        .with_stable_code(crate::utils::error::StableErrorCode::CliInvalidArguments)
-        .with_exit_code(1));
-    }
-    Err(CliError::failure(format!(
-        "external merge strategy '{external}' cannot be combined with other strategies"
-    ))
-    .with_stable_code(crate::utils::error::StableErrorCode::Unsupported)
-    .with_hint("use the external strategy alone, without other '-s' values"))
 }
 
 fn strip_empty_leading_dash_c(mut argv: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsString> {
@@ -961,8 +935,8 @@ pub(crate) struct Cli {
     current_dir: Vec<std::path::PathBuf>,
 
     /// Pass a configuration parameter for this invocation only (repeatable,
-    /// before the subcommand). Accepts `-c <key>=<value>` or `-c<key>=<value>`;
-    /// the last occurrence for a given key wins.
+    /// before the subcommand). Accepts `-c <key>=<value>`, `-c<key>=<value>`,
+    /// or valueless `-c <key>`; the last occurrence for a given key wins.
     #[arg(
         short = 'c',
         value_name = "key>=<value",
@@ -975,6 +949,21 @@ pub(crate) struct Cli {
     /// (Git's global `--bare`).
     #[arg(long = "bare")]
     bare: bool,
+
+    /// Read `.gitattributes` from this tree-ish instead of the working tree
+    /// (Git's global `--attr-source=<tree-ish>`, overrides `GIT_ATTR_SOURCE`).
+    #[arg(long = "attr-source", value_name = "TREE-ISH")]
+    attr_source: Option<String>,
+
+    /// Do not use replacement refs to replace repository objects
+    /// (Git's global `--no-replace-objects`).
+    #[arg(long = "no-replace-objects")]
+    no_replace_objects: bool,
+
+    /// Do not fetch missing objects from promisor remotes on demand
+    /// (Git's global `--no-lazy-fetch`).
+    #[arg(long = "no-lazy-fetch")]
+    no_lazy_fetch: bool,
 
     /// Emit machine-readable JSON to stdout.
     /// Use `--json` alone for pretty output, or `--json=compact` / `--json=ndjson`
@@ -1002,9 +991,10 @@ pub(crate) struct Cli {
     #[arg(long, global = true)]
     no_pager: bool,
 
-    /// When to use terminal colors. `--color` without a value means `always`
-    /// (Git's `--color[=<when>]`); the `=` is required when a value is given so
-    /// `libra --color <subcommand>` never swallows the subcommand.
+    /// When to use terminal colors (default: auto). `--color` without a value
+    /// means `always` (Git's `--color[=<when>]`); the `=` is required when a
+    /// value is given so `libra --color <subcommand>` never swallows the
+    /// subcommand.
     /// Also respects the NO_COLOR environment variable (see <https://no-color.org>).
     #[arg(
         long,
@@ -1013,10 +1003,9 @@ pub(crate) struct Cli {
         num_args = 0..=1,
         require_equals = true,
         default_missing_value = "always",
-        default_value = "auto",
         value_parser = ["auto", "never", "always"],
     )]
-    color: String,
+    color: Option<String>,
 
     /// Disable terminal colors.
     /// Equivalent to --color=never and takes precedence over --color.
@@ -1026,7 +1015,7 @@ pub(crate) struct Cli {
     /// Suppress standard stdout output; keep warnings/errors on stderr.
     /// This includes primary command results, unlike some Git per-command
     /// `--quiet` flags that only suppress informational chatter.
-    #[arg(long, short = 'q', global = true)]
+    #[arg(long, short = 'q', global = true, overrides_with = "quiet")]
     quiet: bool,
 
     /// Return non-zero exit code (exit 9) when a warning is emitted.
@@ -1152,6 +1141,11 @@ enum Commands {
         after_help = command::worktree::WORKTREE_EXAMPLES
     )]
     Worktree(command::worktree::WorktreeArgs),
+    #[command(
+        about = "Initialize, update or inspect submodules",
+        after_help = command::submodule::SUBMODULE_EXAMPLES
+    )]
+    Submodule(command::submodule::SubmoduleArgs),
 
     #[command(about = "Show commit logs", alias = "hist", alias = "history")]
     Log(command::log::LogArgs),
@@ -1213,6 +1207,12 @@ enum Commands {
     )]
     SparseView(command::sparse_view::SparseViewArgs),
     #[command(
+        name = "sparse-checkout",
+        about = "Reduce your working tree to a subset of tracked files",
+        after_help = command::sparse_checkout::SPARSE_CHECKOUT_EXAMPLES
+    )]
+    SparseCheckout(command::sparse_checkout::SparseCheckoutArgs),
+    #[command(
         about = "Branch/repo metadata key-value store (Libra extension)",
         after_help = command::metadata::METADATA_EXAMPLES
     )]
@@ -1255,6 +1255,11 @@ enum Commands {
     #[command(about = "List references in a local repository")]
     ShowRef(command::show_ref::ShowRefArgs),
     #[command(
+        about = "Show branches and their commits",
+        after_help = command::show_branch::SHOW_BRANCH_EXAMPLES
+    )]
+    ShowBranch(command::show_branch::ShowBranchArgs),
+    #[command(
         about = "Generate mbox-formatted patch files from commits",
         after_help = command::format_patch::FORMAT_PATCH_EXAMPLES
     )]
@@ -1294,6 +1299,11 @@ enum Commands {
     RevList(command::rev_list::RevListArgs),
     #[command(about = "Show changes between commits, commit and working tree, etc")]
     Diff(command::diff::DiffArgs),
+    #[command(
+        about = "Compare two commit ranges (e.g., two versions of a rebase branch)",
+        after_help = command::range_diff::RANGE_DIFF_EXAMPLES
+    )]
+    RangeDiff(command::range_diff::RangeDiffArgs),
     #[command(about = "Search for patterns in tracked files")]
     Grep(command::grep::GrepArgs),
     #[command(about = "Show author and history of each line of a file")]
@@ -1303,6 +1313,11 @@ enum Commands {
         alias = "desc"
     )]
     Describe(command::describe::DescribeArgs),
+    #[command(
+        about = "Find symbolic names for given revisions",
+        after_help = command::name_rev::NAME_REV_EXAMPLES
+    )]
+    NameRev(command::name_rev::NameRevArgs),
     #[command(
         about = "Add, show, list, or remove notes attached to commits",
         after_help = command::notes::NOTES_EXAMPLES
@@ -1358,6 +1373,16 @@ enum Commands {
     )]
     WriteTree(command::write_tree::WriteTreeArgs),
     #[command(
+        about = "Build a tree-object from ls-tree formatted text (git mktree)",
+        after_help = command::mktree::MKTREE_EXAMPLES
+    )]
+    Mktree(command::mktree::MktreeArgs),
+    #[command(
+        about = "Create a tag object with extra validation",
+        after_help = command::mktag::MKTAG_EXAMPLES
+    )]
+    Mktag(command::mktag::MktagArgs),
+    #[command(
         about = "Create a commit object from an existing tree (plumbing; no ref updates)",
         after_help = command::commit_tree::COMMIT_TREE_EXAMPLES,
         name = "commit-tree"
@@ -1369,6 +1394,11 @@ enum Commands {
     )]
     ReadTree(command::read_tree::ReadTreeArgs),
     #[command(
+        about = "Copy files from the index to the working tree (git checkout-index)",
+        after_help = command::checkout_index::CHECKOUT_INDEX_EXAMPLES
+    )]
+    CheckoutIndex(command::checkout_index::CheckoutIndexArgs),
+    #[command(
         about = "Modify the index directly (add/remove/cacheinfo)",
         after_help = command::update_index::UPDATE_INDEX_EXAMPLES
     )]
@@ -1378,6 +1408,11 @@ enum Commands {
         after_help = command::update_ref::UPDATE_REF_EXAMPLES
     )]
     UpdateRef(command::update_ref::UpdateRefArgs),
+    #[command(
+        about = "Check the GPG or SSH signature of commits",
+        after_help = command::verify_commit::VERIFY_COMMIT_EXAMPLES
+    )]
+    VerifyCommit(command::verify_commit::VerifyCommitArgs),
     #[command(about = "Validate pack index files against pack archives")]
     VerifyPack(command::verify_pack::VerifyPackArgs),
     #[command(about = "Count unpacked number of objects and their disk consumption")]
@@ -1408,6 +1443,11 @@ enum Commands {
     )]
     MergeFile(command::merge_file::MergeFileArgs),
     #[command(
+        about = "Perform a merge without touching the index or working tree",
+        after_help = command::merge_tree::MERGE_TREE_EXAMPLES
+    )]
+    MergeTree(command::merge_tree::MergeTreeArgs),
+    #[command(
         about = "Find the best common ancestor(s) of two commits",
         after_help = command::merge_base::MERGE_BASE_EXAMPLES
     )]
@@ -1437,6 +1477,11 @@ enum Commands {
         after_help = command::diff_plumbing::DIFF_FILES_EXAMPLES
     )]
     DiffFiles(command::diff_plumbing::DiffFilesArgs),
+    #[command(
+        about = "Compute diff output from pre-computed raw diff pairs (git diff-pairs)",
+        after_help = command::diff_pairs::DIFF_PAIRS_EXAMPLES
+    )]
+    DiffPairs(command::diff_pairs::DiffPairsArgs),
     #[command(
         about = "Vault-backed Git credential helper (fill/store/erase)",
         after_help = command::credential::CREDENTIAL_EXAMPLES
@@ -1479,6 +1524,17 @@ enum Commands {
         after_help = command::repack::REPACK_EXAMPLES
     )]
     Repack(command::repack::RepackArgs),
+    #[command(
+        about = "Pack heads and tags for efficient repository access",
+        after_help = command::pack_refs::PACK_REFS_EXAMPLES
+    )]
+    PackRefs(command::pack_refs::PackRefsArgs),
+    #[command(
+        name = "commit-graph",
+        about = "Write and verify Git commit-graph files",
+        after_help = command::commit_graph::COMMIT_GRAPH_EXAMPLES
+    )]
+    CommitGraph(command::commit_graph::CommitGraphArgs),
     #[command(about = "Revert some existing commits")]
     Revert(command::revert::RevertArgs),
     #[command(
@@ -1726,7 +1782,15 @@ pub enum Bisect {
         about = "Show the current bisect state and remaining candidates",
         visible_alias = "visualize"
     )]
-    View,
+    View {
+        #[arg(
+            trailing_var_arg = true,
+            allow_hyphen_values = true,
+            value_name = "ARG",
+            help = "Optional git-log display options and pathspecs (e.g. -p -- <path>)"
+        )]
+        args: Vec<String>,
+    },
     #[command(about = "Show the current bisect terms")]
     Terms {
         #[arg(
@@ -2064,22 +2128,30 @@ fn maybe_run_cli_override_lifecycle_hook(
 /// The CANONICAL subcommand name for telemetry: the raw argv token resolved
 /// through clap's own metadata (aliases like `br` canonicalize to `branch`).
 /// Never derived from user argv content beyond the subcommand token itself.
+fn canonical_command_name_from_argv(
+    argv: &[std::ffi::OsString],
+    root_cmd: &clap::Command,
+) -> Option<String> {
+    let (index, after_double_dash) = find_subcommand_index(argv)?;
+    if after_double_dash {
+        return None;
+    }
+    let token = argv.get(index)?.to_str()?;
+    root_cmd
+        .get_subcommands()
+        .find(|candidate| {
+            candidate.get_name() == token || candidate.get_all_aliases().any(|alias| alias == token)
+        })
+        .map(|candidate| candidate.get_name().to_string())
+}
+
 fn canonical_command_name(args: Option<&[&str]>) -> Option<String> {
     let argv: Vec<std::ffi::OsString> = match args {
         Some(args) => args.iter().map(std::ffi::OsString::from).collect(),
         None => env::args_os().collect(),
     };
-    let (index, after_double_dash) = find_subcommand_index(&argv)?;
-    if after_double_dash {
-        return None;
-    }
-    let token = argv.get(index)?.to_str()?;
     let cli = <Cli as clap::CommandFactory>::command();
-    cli.get_subcommands()
-        .find(|candidate| {
-            candidate.get_name() == token || candidate.get_all_aliases().any(|alias| alias == token)
-        })
-        .map(|candidate| candidate.get_name().to_string())
+    canonical_command_name_from_argv(&argv, &cli)
 }
 
 /// Rewrite Git-style `-<n>` shortcuts into the long-form `-n <n>` flag, but only when
@@ -2236,7 +2308,7 @@ fn rewrite_rev_list_count_args(
 
     let mut idx = rev_list_index + 1;
     while idx < args.len() {
-        if args[idx] == "--" {
+        if args[idx] == "--" || args[idx] == "--end-of-options" {
             out.extend(args[idx..].iter().cloned());
             break;
         }
@@ -2526,6 +2598,235 @@ fn rewrite_clone_progress_args(args: Vec<std::ffi::OsString>) -> Vec<std::ffi::O
     out
 }
 
+/// Rewrite `libra pull` short `-r<value>` options and `-q`/`-v` verbosity order
+/// before clap parses `Cli` (issues/532 ADR-PL-03 / PL-04, ADR-PL-06 / PL-07).
+///
+/// Only acts when the resolved subcommand is `pull` (never touches other
+/// subcommands or tokens after `--`):
+/// - Short `-r` follows Git's `PARSE_OPT_OPTARG` rule: `-r` alone becomes
+///   `--rebase`, and `-r<rest>` (including `-rtrue`, `-ri`, `-rv`) becomes
+///   `--rebase=<rest>`.
+/// - Short bundles whose characters before `r` (or in full when no `r` is
+///   present) are strictly `q`/`v` (e.g. `-qv`, `-vq`, `-vv`, `-qri`) fold
+///   their `q`/`v` flags into Git's `OPT__VERBOSITY` counter in argv order and
+///   rewrite any trailing `r...` in place.
+/// - Root-level `-q`/`--quiet` before `pull` and post-`pull` `-q`/`--quiet`/
+///   `-v`/`--verbose` (before `--`) are folded using Git's rule (`-v` resets a
+///   negative verbosity to `1` else increments; `-q` resets a positive
+///   verbosity to `-1` else decrements), stripped from their original
+///   positions, and when the final verbosity is non-zero a single `--quiet` or
+///   `--verbose` is inserted immediately after `pull`.
+fn rewrite_pull_args(args: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsString> {
+    let Some((pull_index, from_double_dash)) = find_subcommand_index(&args) else {
+        return args;
+    };
+    if from_double_dash || !matches!(args.get(pull_index), Some(name) if name == "pull") {
+        return args;
+    }
+
+    let root_cmd = <Cli as clap::CommandFactory>::command();
+    let mut verbosity: i32 = 0;
+    let apply_quiet = |v: &mut i32| {
+        if *v > 0 {
+            *v = -1;
+        } else {
+            *v -= 1;
+        }
+    };
+    let apply_verbose = |v: &mut i32| {
+        if *v < 0 {
+            *v = 1;
+        } else {
+            *v += 1;
+        }
+    };
+
+    let mut prefix_out: Vec<std::ffi::OsString> = Vec::with_capacity(pull_index + 2);
+    if let Some(first) = args.first() {
+        prefix_out.push(first.clone());
+    }
+    let mut index = 1usize;
+    while index < pull_index {
+        let tok = &args[index];
+        if tok == "-q" || tok == "--quiet" {
+            apply_quiet(&mut verbosity);
+            index += 1;
+            continue;
+        }
+        prefix_out.push(tok.clone());
+        if tok
+            .to_str()
+            .is_some_and(|s| root_option_takes_separate_value(&root_cmd, s))
+            && index + 1 < pull_index
+        {
+            prefix_out.push(args[index + 1].clone());
+            index += 2;
+            continue;
+        }
+        index += 1;
+    }
+    // Keep the `pull` subcommand token itself.
+    prefix_out.push(args[pull_index].clone());
+
+    let mut post_out: Vec<std::ffi::OsString> = Vec::with_capacity(args.len() - pull_index);
+    let mut after_double_dash = false;
+    let rest = &args[pull_index + 1..];
+    let mut offset = 0usize;
+    while offset < rest.len() {
+        let arg = &rest[offset];
+        if after_double_dash {
+            post_out.push(arg.clone());
+            offset += 1;
+            continue;
+        }
+        if arg == "--" {
+            after_double_dash = true;
+            post_out.push(arg.clone());
+            offset += 1;
+            continue;
+        }
+        if matches!(arg.to_str(), Some("--depth" | "--progress")) {
+            post_out.push(arg.clone());
+            if let Some(next) = rest.get(offset + 1) {
+                post_out.push(next.clone());
+                offset += 2;
+            } else {
+                offset += 1;
+            }
+            continue;
+        }
+        if arg == "-q" || arg == "--quiet" {
+            apply_quiet(&mut verbosity);
+            offset += 1;
+            continue;
+        }
+        if arg == "-v" || arg == "--verbose" {
+            apply_verbose(&mut verbosity);
+            offset += 1;
+            continue;
+        }
+        if let Some(s) = arg.to_str()
+            && s.starts_with('-')
+            && !s.starts_with("--")
+            && s.len() > 1
+        {
+            let chars_str = &s[1..];
+            if let Some(r_pos) = chars_str.find('r') {
+                let before_r = &chars_str[..r_pos];
+                if before_r.bytes().all(|b| b == b'q' || b == b'v') {
+                    for b in before_r.bytes() {
+                        if b == b'q' {
+                            apply_quiet(&mut verbosity);
+                        } else {
+                            apply_verbose(&mut verbosity);
+                        }
+                    }
+                    let value = &chars_str[r_pos + 1..];
+                    if value.is_empty() {
+                        post_out.push(std::ffi::OsString::from("--rebase"));
+                    } else {
+                        post_out.push(std::ffi::OsString::from(format!("--rebase={value}")));
+                    }
+                    offset += 1;
+                    continue;
+                }
+            } else if chars_str.bytes().all(|b| b == b'q' || b == b'v') {
+                for b in chars_str.bytes() {
+                    if b == b'q' {
+                        apply_quiet(&mut verbosity);
+                    } else {
+                        apply_verbose(&mut verbosity);
+                    }
+                }
+                offset += 1;
+                continue;
+            }
+        }
+        post_out.push(arg.clone());
+        offset += 1;
+    }
+
+    if verbosity < 0 {
+        prefix_out.push(std::ffi::OsString::from("--quiet"));
+    } else if verbosity > 0 {
+        prefix_out.push(std::ffi::OsString::from("--verbose"));
+    }
+    prefix_out.extend(post_out);
+    prefix_out
+}
+
+/// Resolve effective `quiet` for `libra am` by comparing the last command-line
+/// position of `-q`/`--quiet` (root or subcommand) against `--no-quiet` via
+/// `clap::ArgMatches::indices_of` (issues/547 AM-08).
+///
+/// `--machine` ALWAYS forces `quiet = true` and is never overridden by
+/// `--no-quiet` (preserving the `OutputConfig::resolve` contract).
+fn resolve_am_quiet_from_argv(
+    args_quiet: bool,
+    args_machine: bool,
+    am_no_quiet: bool,
+    argv: &[std::ffi::OsString],
+) -> CliResult<bool> {
+    if args_machine {
+        return Ok(true);
+    }
+    if !am_no_quiet {
+        return Ok(args_quiet);
+    }
+    if !args_quiet {
+        return Ok(false);
+    }
+    let Some((am_index, from_double_dash)) = find_subcommand_index(argv) else {
+        return Ok(args_quiet);
+    };
+    if from_double_dash || !matches!(argv.get(am_index), Some(name) if name == "am") {
+        return Ok(args_quiet);
+    }
+    let mut root_cmd = <Cli as clap::CommandFactory>::command();
+    root_cmd.build();
+    let am_cmd = root_cmd
+        .find_subcommand("am")
+        .ok_or_else(|| {
+            CliError::fatal("failed to locate `am` command definition for quiet resolution")
+                .with_stable_code(crate::utils::error::StableErrorCode::InternalInvariant)
+        })?
+        .clone();
+    let am_matches = am_cmd
+        .try_get_matches_from(&argv[am_index..])
+        .map_err(|error| {
+            CliError::fatal(format!(
+                "failed to recover `am` quiet option order after successful CLI parsing: {error}"
+            ))
+            .with_stable_code(crate::utils::error::StableErrorCode::InternalInvariant)
+        })?;
+    let last_no_quiet = (am_matches.value_source("no_quiet")
+        == Some(clap::parser::ValueSource::CommandLine))
+    .then(|| {
+        am_matches
+            .indices_of("no_quiet")
+            .and_then(|indices| indices.max())
+    })
+    .flatten();
+    let last_sub_quiet = (am_matches.value_source("quiet")
+        == Some(clap::parser::ValueSource::CommandLine))
+    .then(|| {
+        am_matches
+            .indices_of("quiet")
+            .and_then(|indices| indices.max())
+    })
+    .flatten();
+    match (last_sub_quiet, last_no_quiet) {
+        // A `-q`/`--quiet` appeared after `am`: compare indices in the same
+        // subcommand argv slice; last one wins.
+        (Some(q_idx), Some(nq_idx)) => Ok(q_idx > nq_idx),
+        // Only root-level `-q`/`--quiet` appeared (before `am`), while
+        // `--no-quiet` appeared after `am`: `--no-quiet` wins.
+        (None, Some(_)) => Ok(false),
+        // Defensive fallback if `--no-quiet` wasn't matched.
+        (_, None) => Ok(args_quiet),
+    }
+}
+
 fn rewrite_reset_pathspec_separator_args(args: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsString> {
     let subcommand = find_subcommand_index(&args);
     let Some((reset_index, from_double_dash)) = subcommand else {
@@ -2741,7 +3042,13 @@ fn reset_has_positional_target_before_separator(
 fn reset_flag_takes_separate_value(arg: &str) -> bool {
     matches!(
         arg,
-        "--pathspec-from-file" | "--color" | "--progress" | "--max-connections"
+        "--pathspec-from-file"
+            | "--color"
+            | "--progress"
+            | "--max-connections"
+            | "-U"
+            | "--unified"
+            | "--inter-hunk-context"
     )
 }
 
@@ -2872,10 +3179,11 @@ fn is_joined_non_utf8_root_option(root_cmd: &clap::Command, token: &std::ffi::Os
 }
 
 fn check_protected_raw_override_bytes(raw_operand: &[u8]) -> CliResult<()> {
-    let Some(eq_pos) = raw_operand.iter().position(|&b| b == b'=') else {
-        return Ok(());
+    let key_bytes = match raw_operand.iter().position(|&b| b == b'=') {
+        Some(eq_pos) => &raw_operand[..eq_pos],
+        None => raw_operand,
     };
-    let Ok(raw_key) = std::str::from_utf8(&raw_operand[..eq_pos]) else {
+    let Ok(raw_key) = std::str::from_utf8(key_bytes) else {
         return Ok(());
     };
     if crate::internal::config::is_protected_cli_override_key(raw_key) {
@@ -3504,83 +3812,15 @@ fn repair_invocation_refused_without_confirmation(
     !(*confirm || (*migrate_layout || *index_paths) && *dry_run)
 }
 
-/// Locate a `gitdir:` pointer layout rooted at (or above) the current
-/// directory: `libra clone --separate-git-dir` leaves `<worktree>/.libra` as a
-/// pointer file instead of a storage directory.
-fn pointer_layout_storage() -> Option<std::path::PathBuf> {
-    let mut dir = std::env::current_dir().ok()?;
-    loop {
-        if let Some(target) = crate::utils::util::resolve_dot_libra_pointer(&dir) {
-            return Some(target);
-        }
-        // A real `.libra` directory ends the climb: this is the normal layout.
-        if dir.join(crate::utils::util::ROOT_DIR).exists() {
-            return None;
-        }
-        if !dir.pop() {
-            return None;
-        }
-    }
-}
-
-/// Whether `command` may run when the repository metadata lives behind a
-/// `gitdir:` pointer file. Only commands whose storage adaptation exists
-/// today are allowed; everything else would write into the wrong directory, so
-/// it is refused until its own pointer-layout card lands.
-fn pointer_layout_permits(command: &Commands) -> bool {
-    match command {
-        Commands::Clone(_)
-        | Commands::Status(_)
-        | Commands::Log(_)
-        | Commands::CatFile(_)
-        | Commands::Upgrade(_)
-        | Commands::Ui(_)
-        | Commands::Login(_)
-        | Commands::Whoami(_)
-        | Commands::Logout(_)
-        | Commands::Completions(_) => true,
-        Commands::Alternates(args) => {
-            matches!(args.command, command::alternates::AlternatesCommand::List)
-        }
-        // Only the bare listing form; every ref-writing form is refused.
-        Commands::Branch(args) => {
-            args.subcommand.is_none()
-                && args.new_branch.is_none()
-                && args.commit_hash.is_none()
-                && !args.force
-                && !args.create_reflog
-                && args.delete.is_none()
-                && args.delete_safe.is_none()
-                && args.set_upstream_to.is_none()
-                && !args.no_track
-                && args.unset_upstream.is_none()
-                && args.edit_description.is_none()
-                && args.rename.is_empty()
-                && args.rename_force.is_empty()
-                && args.copy.is_empty()
-                && args.copy_force.is_empty()
-        }
-        _ => false,
-    }
-}
-
 /// The checkout-family commands materialise the whole tree, so a sparse
 /// checkout (`core.sparseCheckout=true`) is not implemented for them yet: they
 /// fail closed instead of silently writing files outside the sparse view.
 async fn enforce_sparse_checkout_guard(command: &Commands) -> CliResult<()> {
     let guarded = matches!(
         command,
-        Commands::Checkout(_)
-            | Commands::Switch(_)
-            | Commands::Reset(_)
-            | Commands::Restore(_)
-            // `merge` decides for itself: a sparse checkout still supports the
-            // directory-rename shape (CL-20), and everything else is refused
-            // before any write.
-            | Commands::Pull(_)
-            | Commands::Rebase(_)
-            | Commands::CherryPick(_)
-            | Commands::Stash(_)
+        // `checkout`, `switch`, `reset`, `restore`, and `merge` now honor
+        // active `.libra/info/sparse-checkout` rules (`CFP-17` / `CSR2-01`).
+        Commands::Pull(_) | Commands::Rebase(_) | Commands::CherryPick(_) | Commands::Stash(_)
     );
     if !guarded {
         return Ok(());
@@ -3613,19 +3853,6 @@ async fn enforce_sparse_checkout_guard(command: &Commands) -> CliResult<()> {
 }
 
 fn command_preflight(command: &Commands, structured_output: bool) -> CliResult<CommandPreflight> {
-    if pointer_layout_storage().is_some() && !pointer_layout_permits(command) {
-        return Err(CliError::command_usage(
-            "this command is not available when the repository metadata lives in a \
-             `--separate-git-dir` directory (`.libra` is a `gitdir:` pointer file)",
-        )
-        .with_stable_code(crate::utils::error::StableErrorCode::Unsupported)
-        .with_hint(
-            "only `status`, `log`, `cat-file`, the no-argument `branch` listing, `alternates list`, \
-             `clone`, `upgrade`, `ui`, `login`, `whoami`, `logout` and `completions` are available \
-             in this layout today",
-        ));
-    }
-
     match command {
         // Hook frames are untrusted input. All installed `libra hooks` and
         // legacy hidden `libra agent hooks` entries resolve storage lazily,
@@ -3711,6 +3938,22 @@ fn command_preflight(command: &Commands, structured_output: bool) -> CliResult<C
             )),
             Err(_) => Ok(CommandPreflight::sha1_without_repo()),
         },
+        Commands::CommitGraph(args)
+            if matches!(
+                &args.command,
+                command::commit_graph::CommitGraphSubcommand::Write(w) if w.object_dir.is_some()
+            ) || matches!(
+                &args.command,
+                command::commit_graph::CommitGraphSubcommand::Verify(v) if v.object_dir.is_some()
+            ) =>
+        {
+            match utils::util::try_get_storage_path(None) {
+                Ok(storage) => Ok(CommandPreflight::repo_hash_kind_without_schema_guard(
+                    storage,
+                )),
+                Err(_) => Ok(CommandPreflight::sha1_without_repo()),
+            }
+        }
         // `read-tree -n` / `--dry-run` (issues/543 RT-03) validates the
         // target tree and worktree plan without mutating the index, working
         // tree, database schema, or durable object-index repair queue.
@@ -3724,6 +3967,23 @@ fn command_preflight(command: &Commands, structured_output: bool) -> CliResult<C
         // `grep --no-index` searches the filesystem directly and works outside a
         // repository, so it needs no storage/hash-kind preflight.
         Commands::Grep(args) if args.no_index => Ok(CommandPreflight::none()),
+        // `diff --no-index` (explicit or implicit two-path comparison outside any
+        // repository, DFP-18 / #849) still uses repo preflight when inside a repo
+        // (for hash kind and config), and falls back to SHA-1 without a repo when
+        // no repository is discovered.
+        Commands::Diff(args) if args.no_index => match utils::util::try_get_storage_path(None) {
+            Ok(storage) => Ok(CommandPreflight::repo(storage)),
+            Err(_) => Ok(CommandPreflight::sha1_without_repo()),
+        },
+        Commands::Diff(args) if args.is_implicit_outside_repo_no_index() => {
+            match utils::util::try_get_storage_path(None) {
+                Ok(storage) => Ok(CommandPreflight::repo(storage)),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    Ok(CommandPreflight::sha1_without_repo())
+                }
+                Err(error) => Err(repo_resolution_error(error, None)),
+            }
+        }
         Commands::Archive(args) if args.list => Ok(CommandPreflight::none()),
         #[cfg(unix)]
         Commands::Worktree(command::worktree::WorktreeArgs {
@@ -3937,6 +4197,7 @@ fn command_scope(command: &Commands) -> CommandScope {
         | Commands::Dirty(_)
         | Commands::Checkout(_)
         | Commands::Switch(_)
+        | Commands::CheckoutIndex(_)
         | Commands::Mergetool(_)
         | Commands::MergeFile(_)
         | Commands::Apply(_)
@@ -3976,6 +4237,27 @@ fn command_scope(command: &Commands) -> CommandScope {
                 ReadOnly
             } else {
                 Worktree
+            }
+        }
+        Commands::SparseCheckout(args) => {
+            if matches!(
+                args.command,
+                command::sparse_checkout::SparseCheckoutSubcommand::List
+                    | command::sparse_checkout::SparseCheckoutSubcommand::CheckRules(_)
+            ) {
+                ReadOnly
+            } else {
+                Worktree
+            }
+        }
+        Commands::CommitGraph(args) => {
+            if matches!(
+                args.command,
+                command::commit_graph::CommitGraphSubcommand::Verify(_)
+            ) {
+                ReadOnly
+            } else {
+                Repository
             }
         }
         Commands::Layer(args) => {
@@ -4055,6 +4337,20 @@ fn command_scope(command: &Commands) -> CommandScope {
             }
             _ => Repository,
         },
+        Commands::Submodule(args) => match &args.command {
+            None
+            | Some(
+                command::submodule::SubmoduleSubcommand::Status(_)
+                | command::submodule::SubmoduleSubcommand::Summary(_),
+            ) => ReadOnly,
+            Some(
+                command::submodule::SubmoduleSubcommand::Init(_)
+                | command::submodule::SubmoduleSubcommand::Sync(_)
+                | command::submodule::SubmoduleSubcommand::SetUrl(_)
+                | command::submodule::SubmoduleSubcommand::SetBranch(_),
+            ) => Repository,
+            _ => Composite,
+        },
 
         // ── Repository: refs, config, object store, registries ────────────
         Commands::Init(_)
@@ -4069,6 +4365,7 @@ fn command_scope(command: &Commands) -> CommandScope {
         | Commands::Remote(_)
         | Commands::Push(_)
         | Commands::Repack(_)
+        | Commands::PackRefs(_)
         | Commands::Maintenance(_)
         | Commands::Gc(_)
         | Commands::Fsck(_)
@@ -4087,6 +4384,8 @@ fn command_scope(command: &Commands) -> CommandScope {
         | Commands::Credential(_)
         | Commands::HashObject(_)
         | Commands::WriteTree(_)
+        | Commands::Mktree(_)
+        | Commands::Mktag(_)
         | Commands::CommitTree(_)
         | Commands::FastImport(_)
         | Commands::IndexPack(_)
@@ -4094,6 +4393,13 @@ fn command_scope(command: &Commands) -> CommandScope {
         | Commands::MultiPackIndex(_)
         | Commands::ReceivePack(_)
         | Commands::Bundle(_) => Repository,
+        Commands::MergeTree(args) => {
+            if args.trivial_merge {
+                ReadOnly
+            } else {
+                Repository
+            }
+        }
         Commands::Cloud(args) => {
             if args.is_managed() {
                 ReadOnly
@@ -4122,18 +4428,22 @@ fn command_scope(command: &Commands) -> CommandScope {
         | Commands::LsRemote(_)
         | Commands::UploadPack(_)
         | Commands::ShowRef(_)
+        | Commands::ShowBranch(_)
         | Commands::ForEachRef(_)
         | Commands::RevParse(_)
         | Commands::RevList(_)
         | Commands::Diff(_)
+        | Commands::RangeDiff(_)
         | Commands::DiffTree(_)
         | Commands::DiffIndex(_)
         | Commands::DiffFiles(_)
+        | Commands::DiffPairs(_)
         | Commands::MergeBase(_)
         | Commands::FmtMergeMsg(_)
         | Commands::Grep(_)
         | Commands::Blame(_)
         | Commands::Describe(_)
+        | Commands::NameRev(_)
         | Commands::Show(_)
         | Commands::Shortlog(_)
         | Commands::CatFile(_)
@@ -4144,6 +4454,7 @@ fn command_scope(command: &Commands) -> CommandScope {
         | Commands::Archive(_)
         | Commands::FormatPatch(_)
         | Commands::Mailinfo(_)
+        | Commands::VerifyCommit(_)
         | Commands::VerifyPack(_)
         | Commands::CountObjects(_)
         | Commands::Completions(_)
@@ -4184,12 +4495,12 @@ async fn operation_class_for_command(
     if matches!(command, Commands::Mega2(_)) {
         return MutationClass::ExternalOrUnknown;
     }
-    // `commit --dry-run` and `commit --porcelain` are previews: the command
-    // deliberately uses ephemeral blob/cache state and promises not to
-    // publish an operation or durable snapshot of its own.
+    // `commit --dry-run`, `--porcelain`, `--short`, and `--long` are previews:
+    // the command deliberately uses ephemeral blob/cache state and promises not
+    // to publish an operation or durable snapshot of its own.
     if matches!(
         command,
-        Commands::Commit(args) if args.dry_run || args.porcelain
+        Commands::Commit(args) if args.dry_run || args.porcelain || args.short || args.long
     ) {
         return MutationClass::ReadOnly;
     }
@@ -4285,6 +4596,7 @@ async fn operation_class_for_command(
         Commands::Notes(args) if command::notes::notes_is_read_only_query(args) => {
             MutationClass::ReadOnly
         }
+        Commands::Lfs(cmd) if command::lfs::lfs_is_read_only_query(cmd) => MutationClass::ReadOnly,
         Commands::Agent(args) if agent_command_is_read_only(args) => MutationClass::ReadOnly,
         Commands::Merge(_)
         | Commands::Rebase(_)
@@ -4311,6 +4623,10 @@ async fn operation_class_for_command(
         Commands::Agent(_) | Commands::Review(_) | Commands::Investigate(_) => {
             MutationClass::LibraStateMutation
         }
+        Commands::Submodule(command::submodule::SubmoduleArgs {
+            command: Some(command::submodule::SubmoduleSubcommand::Foreach(_)),
+            ..
+        }) => MutationClass::ExternalOrUnknown,
         _ => match command_scope(command) {
             CommandScope::ReadOnly => MutationClass::ReadOnly,
             CommandScope::Worktree => MutationClass::WorkspaceMutation,
@@ -4329,6 +4645,8 @@ fn command_has_existing_operation_boundary(command: &Commands) -> bool {
         Commands::Op(_)
             | Commands::Config(_)
             | Commands::Repack(_)
+            | Commands::PackRefs(_)
+            | Commands::CommitGraph(_)
             | Commands::Maintenance(_)
             | Commands::Gc(_)
             | Commands::File(_)
@@ -4387,6 +4705,7 @@ async fn command_blocked_by_reset_recovery(command: &Commands) -> bool {
         Commands::ReadTree(args) => !args.dry_run,
         Commands::Restore(_)
         | Commands::Checkout(_)
+        | Commands::CheckoutIndex(_)
         | Commands::Switch(_)
         | Commands::Apply(_)
         | Commands::UpdateIndex(_)
@@ -4401,6 +4720,11 @@ async fn command_blocked_by_reset_recovery(command: &Commands) -> bool {
             command::sparse_view::SparseViewCommand::List
                 | command::sparse_view::SparseViewCommand::Status
         ),
+        Commands::SparseCheckout(args) => !matches!(
+            args.command,
+            command::sparse_checkout::SparseCheckoutSubcommand::List
+                | command::sparse_checkout::SparseCheckoutSubcommand::CheckRules(_)
+        ),
         Commands::Layer(args) => !matches!(
             args.command,
             command::layer::LayerCommand::List | command::layer::LayerCommand::Status
@@ -4408,12 +4732,15 @@ async fn command_blocked_by_reset_recovery(command: &Commands) -> bool {
         Commands::SymbolicRef(args) => args.target.is_some(),
 
         // ── Composite / sequencer / remote sync ───────────────────────────
-        Commands::Commit(args) => !(args.dry_run || args.porcelain),
+        Commands::Commit(args) => !(args.dry_run || args.porcelain || args.short || args.long),
         Commands::Merge(args) => !args.dry_run,
         Commands::Rebase(_) | Commands::CherryPick(_) | Commands::Revert(_) | Commands::Am(_) => {
             true
         }
-        Commands::Bisect(sub) => !matches!(sub, Bisect::Log | Bisect::View | Bisect::Terms { .. }),
+        Commands::Bisect(sub) => !matches!(
+            sub,
+            Bisect::Log | Bisect::View { .. } | Bisect::Terms { .. }
+        ),
         Commands::Fetch(_) | Commands::Pull(_) => true,
         Commands::Stash(sub) => !matches!(sub, Stash::List | Stash::Show { .. }),
         Commands::Automation(args) => !matches!(
@@ -4434,6 +4761,8 @@ async fn command_blocked_by_reset_recovery(command: &Commands) -> bool {
         | Commands::Push(_)
         | Commands::FastImport(_)
         | Commands::WriteTree(_)
+        | Commands::Mktree(_)
+        | Commands::Mktag(_)
         | Commands::CommitTree(_)
         | Commands::PackObjects(_)
         | Commands::MultiPackIndex(_)
@@ -4497,13 +4826,26 @@ async fn command_blocked_by_reset_recovery(command: &Commands) -> bool {
             #[cfg(unix)]
             command::worktree::WorktreeSubcommand::Umount { .. } => true,
         },
+        Commands::Submodule(args) => !matches!(
+            &args.command,
+            None | Some(
+                command::submodule::SubmoduleSubcommand::Status(_)
+                    | command::submodule::SubmoduleSubcommand::Summary(_)
+            )
+        ),
         Commands::Config(args) => !config_command_is_read_only(args),
         Commands::HashObject(args) => args.write,
         Commands::IndexPack(_)
         | Commands::Gc(_)
         | Commands::Repack(_)
+        | Commands::PackRefs(_)
         | Commands::Maintenance(_)
         | Commands::File(_) => true,
+        Commands::MergeTree(args) => !args.trivial_merge,
+        Commands::CommitGraph(args) => matches!(
+            args.command,
+            command::commit_graph::CommitGraphSubcommand::Write(_)
+        ),
         Commands::Cloud(args) => {
             !args.is_managed()
                 && !matches!(
@@ -4542,18 +4884,22 @@ async fn command_blocked_by_reset_recovery(command: &Commands) -> bool {
         | Commands::LsRemote(_)
         | Commands::UploadPack(_)
         | Commands::ShowRef(_)
+        | Commands::ShowBranch(_)
         | Commands::ForEachRef(_)
         | Commands::RevParse(_)
         | Commands::RevList(_)
         | Commands::Diff(_)
+        | Commands::RangeDiff(_)
         | Commands::DiffTree(_)
         | Commands::DiffIndex(_)
         | Commands::DiffFiles(_)
+        | Commands::DiffPairs(_)
         | Commands::MergeBase(_)
         | Commands::FmtMergeMsg(_)
         | Commands::Grep(_)
         | Commands::Blame(_)
         | Commands::Describe(_)
+        | Commands::NameRev(_)
         | Commands::Show(_)
         | Commands::Shortlog(_)
         | Commands::CatFile(_)
@@ -4564,6 +4910,7 @@ async fn command_blocked_by_reset_recovery(command: &Commands) -> bool {
         | Commands::Archive(_)
         | Commands::FormatPatch(_)
         | Commands::Mailinfo(_)
+        | Commands::VerifyCommit(_)
         | Commands::VerifyPack(_)
         | Commands::CountObjects(_)
         | Commands::Completions(_)
@@ -4639,6 +4986,8 @@ async fn operation_metadata_for_command(
                 format!("delete branch {name}")
             } else if let Some(name) = &args.delete_safe {
                 format!("delete branch {name}")
+            } else if !args.delete_merged.is_empty() {
+                format!("delete merged branches ({})", args.delete_merged.join(", "))
             } else if !args.rename.is_empty() {
                 let parts: Vec<&str> = args
                     .rename
@@ -4674,6 +5023,40 @@ async fn operation_metadata_for_command(
             }
         }
         Commands::Stash(Stash::Pop { .. }) => "stash pop mutation".to_string(),
+        Commands::Submodule(args) => match &args.command {
+            Some(command::submodule::SubmoduleSubcommand::Add(_)) => {
+                "submodule add mutation".to_string()
+            }
+            Some(command::submodule::SubmoduleSubcommand::Init(_)) => {
+                "submodule init mutation".to_string()
+            }
+            Some(command::submodule::SubmoduleSubcommand::Update(_)) => {
+                "submodule update mutation".to_string()
+            }
+            Some(command::submodule::SubmoduleSubcommand::Deinit(_)) => {
+                "submodule deinit mutation".to_string()
+            }
+            Some(command::submodule::SubmoduleSubcommand::Foreach(_)) => {
+                "submodule foreach".to_string()
+            }
+            Some(command::submodule::SubmoduleSubcommand::Sync(_)) => {
+                "submodule sync mutation".to_string()
+            }
+            Some(command::submodule::SubmoduleSubcommand::SetUrl(_)) => {
+                "submodule set-url mutation".to_string()
+            }
+            Some(command::submodule::SubmoduleSubcommand::SetBranch(_)) => {
+                "submodule set-branch mutation".to_string()
+            }
+            Some(command::submodule::SubmoduleSubcommand::Absorbgitdirs(_)) => {
+                "submodule absorbgitdirs mutation".to_string()
+            }
+            None
+            | Some(
+                command::submodule::SubmoduleSubcommand::Status(_)
+                | command::submodule::SubmoduleSubcommand::Summary(_),
+            ) => "submodule mutation".to_string(),
+        },
         _ => format!("{command_name} mutation"),
     };
     // A successful import must verify this exact digest again before writing.
@@ -4778,6 +5161,8 @@ fn command_holds_shared_maintenance_lock(command: &Commands) -> bool {
         command,
         Commands::Maintenance(_)
             | Commands::Repack(_)
+            | Commands::PackRefs(_)
+            | Commands::CommitGraph(_)
             | Commands::Gc(_)
             | Commands::Cache(_)
             | Commands::File(_)
@@ -4876,15 +5261,17 @@ async fn repair_pending_object_index_updates_before_command(
         ))
         .with_stable_code(utils::error::StableErrorCode::IoWriteFailed)
         .with_hint("rerun the command until the bounded repair queue is empty; if it does not shrink, inspect the repository database and repair-marker directory.")),
-        // Only warn when this preflight made forward progress. A no-progress
-        // remaining queue is retried by the next command; warning on silent
-        // status exits (e.g. grep exit 1) would corrupt Git-compatible stderr.
+        // Non-cloud repository commands do not pollute exit-0 stderr with
+        // object-index repair drain notices; route them to debug tracing while
+        // keeping `require_complete == true` (`cloud` / `agent clean`) fail-closed.
         Ok(Some(outcome)) if outcome.remaining && outcome.repaired > 0 => {
-            utils::error::emit_warning(format_repair_pending_warning(
-                RepairPendingWarning::Partial {
+            tracing::debug!(
+                repaired = outcome.repaired,
+                "{}",
+                format_repair_pending_warning(RepairPendingWarning::Partial {
                     repaired: outcome.repaired,
-                },
-            ));
+                })
+            );
             Ok(())
         }
         Ok(Some(outcome)) if outcome.remaining => {
@@ -4901,9 +5288,10 @@ async fn repair_pending_object_index_updates_before_command(
         .with_stable_code(utils::error::StableErrorCode::IoWriteFailed)
         .with_hint("resolve the repository database or repair-marker error, then rerun the command.")),
         Err(error) => {
-            utils::error::emit_warning(format_repair_pending_warning(
-                RepairPendingWarning::Failed { error: &error },
-            ));
+            tracing::debug!(
+                "{}",
+                format_repair_pending_warning(RepairPendingWarning::Failed { error: &error })
+            );
             Ok(())
         }
     }
@@ -4999,7 +5387,9 @@ fn apply_global_runtime_flags(args: &Cli) -> CliResult<()> {
 }
 
 async fn enforce_global_config_schema_policy(command: &Commands) -> CliResult<()> {
-    if matches!(command, Commands::RevList(args) if !args.exclude_hidden.is_empty()) {
+    if matches!(command, Commands::RevList(args) if !args.exclude_hidden.is_empty())
+        || matches!(command, Commands::Archive(args) if args.list)
+    {
         return Ok(());
     }
     let issues = utils::client_storage::inspect_configuration_schema_issues().await;
@@ -5146,7 +5536,7 @@ async fn sequencer_control_for(
         } else {
             SequencerControl::Start(SequenceKind::Rebase)
         }),
-        Commands::Am(args) => Some(if args.continue_am {
+        Commands::Am(args) => Some(if args.continue_am || args.retry {
             SequencerControl::AmContinue
         } else if args.skip {
             SequencerControl::AmSkip
@@ -5238,6 +5628,7 @@ fn pin_invocation_scope() -> crate::internal::worktree_scope::ScopeOverrideGuard
 fn prepare_cli_invocation_state() {
     utils::output::reset_warning_tracker();
     utils::client_storage::reset_global_config_schema_future_warning_for_invocation();
+    crate::utils::attributes::set_cli_attr_source(None);
     // Pick up `LIBRA_SYNC_DATA` so atomic object writes fsync when requested
     // (lore.md §7.7; the `--sync-data` flag of §0.5 layers on top).
     utils::atomic_write::init_sync_data_from_env();
@@ -5285,27 +5676,297 @@ pub struct DeclinedTopLevelCommand {
 }
 
 /// Centralized exact-match table for intentionally declined top-level commands
-/// (ADR-SC-01, ADR-SM-01).
-pub const DECLINED_TOP_LEVEL_COMMANDS: &[DeclinedTopLevelCommand] = &[
-    DeclinedTopLevelCommand {
-        command: "sparse-checkout",
-        message: "sparse-checkout is intentionally unsupported in Libra (D10): Libra does not materialize sparse working trees or evaluate core.sparseCheckout patterns",
-        hints: &[
-            "to filter display output only (saves view config, does not materialize the working tree), run: libra sparse-view set 'src/**' 'docs/**' (see docs/commands/sparse-checkout.md)",
-            "to mark an already-tracked index entry with skip-worktree and stage explicit updates (index-only; untracked paths fail), run: libra update-index --skip-worktree <tracked-path> and libra add --sparse <tracked-path>",
-        ],
-        docs_anchor: "D10",
-    },
-    DeclinedTopLevelCommand {
-        command: "submodule",
-        message: "submodule is intentionally unsupported in Libra (D1): Libra does not execute any submodule operation or manage .gitmodules",
-        hints: &[
-            "for an independent clone into a non-existent directory (does not run parent submodule init/update or pin the parent gitlink), run: libra clone <submodule-url> <independent-dir> (see docs/commands/submodule.md)",
-            "for composed dependencies, use a package manager or vendoring (existing 160000 gitlink entries are preserved and are not checked out)",
-        ],
-        docs_anchor: "D1",
-    },
-];
+/// (ADR-SC-01).
+pub const DECLINED_TOP_LEVEL_COMMANDS: &[DeclinedTopLevelCommand] = &[];
+
+/// GIC-14 (#944 AC3): refuse worktree-required commands when global `--bare`
+/// is active without an explicit `--work-tree` / `GIT_WORK_TREE` override,
+/// before any command mutates HEAD, index, working tree, or `core.bare`.
+fn enforce_global_bare_worktree_guard(
+    command: &Commands,
+    argv: &[std::ffi::OsString],
+    root_cmd: &clap::Command,
+    grep_resolution: &command::grep::argv::GrepArgvResolution,
+) -> CliResult<()> {
+    if !utils::util::global_bare_context_active() || utils::util::has_explicit_work_tree_override()
+    {
+        return Ok(());
+    }
+    if command_requires_work_tree(command, argv, root_cmd, grep_resolution) {
+        return Err(CliError::fatal("this operation must be run in a work tree")
+            .with_stable_code(utils::error::StableErrorCode::RepoStateInvalid));
+    }
+    Ok(())
+}
+
+/// Exhaustive Git `NEED_WORK_TREE` classification for global `--bare` preflight.
+fn command_requires_work_tree(
+    command: &Commands,
+    argv: &[std::ffi::OsString],
+    root_cmd: &clap::Command,
+    grep_resolution: &command::grep::argv::GrepArgvResolution,
+) -> bool {
+    match command {
+        Commands::Status(_)
+        | Commands::Add(_)
+        | Commands::Commit(_)
+        | Commands::Checkout(_)
+        | Commands::CheckoutIndex(_)
+        | Commands::Switch(_)
+        | Commands::Restore(_)
+        | Commands::Rm(_)
+        | Commands::Mv(_)
+        | Commands::Merge(_)
+        | Commands::Rebase(_)
+        | Commands::Stash(_)
+        | Commands::Clean(_)
+        | Commands::CherryPick(_)
+        | Commands::Revert(_)
+        | Commands::Am(_)
+        | Commands::Bisect(_)
+        | Commands::Submodule(_)
+        | Commands::Pull(_)
+        | Commands::DiffFiles(_)
+        | Commands::Mergetool(_)
+        | Commands::Rerere(_)
+        | Commands::Hydrate(_)
+        | Commands::Dirty(_)
+        | Commands::Layer(_)
+        | Commands::SparseCheckout(_) => true,
+
+        Commands::Diff(diff_args) => !diff_bypasses_work_tree(diff_args, argv, root_cmd),
+        Commands::Grep(grep_args) => !grep_bypasses_work_tree(grep_args, grep_resolution, argv),
+        Commands::Reset(reset_args) => {
+            !(reset_args.soft
+                && reset_args.pathspecs.is_empty()
+                && !reset_args.pathspec_separator
+                && reset_args.pathspec_from_file.is_none()
+                && !reset_args.patch)
+        }
+        Commands::Apply(apply_args) => {
+            !(apply_args.cached || apply_args.stat || apply_args.numstat || apply_args.summary)
+        }
+        Commands::DiffIndex(diff_index_args) => !diff_index_args.cached,
+
+        Commands::Init(_)
+        | Commands::Clone(_)
+        | Commands::Config(_)
+        | Commands::Lfs(_)
+        | Commands::LsFiles(_)
+        | Commands::Worktree(_)
+        | Commands::Log(_)
+        | Commands::Logfile(_)
+        | Commands::Upgrade(_)
+        | Commands::Ui(_)
+        | Commands::Cache(_)
+        | Commands::File(_)
+        | Commands::Alternates(_)
+        | Commands::Deps(_)
+        | Commands::SparseView(_)
+        | Commands::Metadata(_)
+        | Commands::Memory(_)
+        | Commands::Auth(_)
+        | Commands::Login(_)
+        | Commands::Whoami(_)
+        | Commands::Logout(_)
+        | Commands::Revision(_)
+        | Commands::Service(_)
+        | Commands::Shortlog(_)
+        | Commands::Show(_)
+        | Commands::ShowRef(_)
+        | Commands::ShowBranch(_)
+        | Commands::RangeDiff(_)
+        | Commands::NameRev(_)
+        | Commands::FormatPatch(_)
+        | Commands::Mailinfo(_)
+        | Commands::ForEachRef(_)
+        | Commands::LsRemote(_)
+        | Commands::LsTree(_)
+        | Commands::SymbolicRef(_)
+        | Commands::Var(_)
+        | Commands::RevParse(_)
+        | Commands::RevList(_)
+        | Commands::Blame(_)
+        | Commands::Describe(_)
+        | Commands::Notes(_)
+        | Commands::CatFile(_)
+        | Commands::CheckIgnore(_)
+        | Commands::CheckAttr(_)
+        | Commands::CheckMailmap(_)
+        | Commands::FastExport(_)
+        | Commands::Bundle(_)
+        | Commands::FastImport(_)
+        | Commands::Completions(_)
+        | Commands::Archive(_)
+        | Commands::HashObject(_)
+        | Commands::WriteTree(_)
+        | Commands::Mktree(_)
+        | Commands::Mktag(_)
+        | Commands::CommitTree(_)
+        | Commands::ReadTree(_)
+        | Commands::UpdateIndex(_)
+        | Commands::UpdateRef(_)
+        | Commands::VerifyCommit(_)
+        | Commands::VerifyPack(_)
+        | Commands::CountObjects(_)
+        | Commands::Branch(_)
+        | Commands::Tag(_)
+        | Commands::MergeFile(_)
+        | Commands::MergeTree(_)
+        | Commands::MergeBase(_)
+        | Commands::FmtMergeMsg(_)
+        | Commands::DiffTree(_)
+        | Commands::DiffPairs(_)
+        | Commands::Credential(_)
+        | Commands::Push(_)
+        | Commands::Fetch(_)
+        | Commands::Fsck(_)
+        | Commands::Gc(_)
+        | Commands::Maintenance(_)
+        | Commands::Repack(_)
+        | Commands::PackRefs(_)
+        | Commands::CommitGraph(_)
+        | Commands::Replace(_)
+        | Commands::Reflog(_)
+        | Commands::Op(_)
+        | Commands::Remote(_)
+        | Commands::Open(_)
+        | Commands::Cloud(_)
+        | Commands::Mega2(_)
+        | Commands::Automation(_)
+        | Commands::Sandbox(_)
+        | Commands::Agent(_)
+        | Commands::Review(_)
+        | Commands::Investigate(_)
+        | Commands::IndexPack(_)
+        | Commands::PackObjects(_)
+        | Commands::MultiPackIndex(_)
+        | Commands::ReceivePack(_)
+        | Commands::UploadPack(_)
+        | Commands::Hooks(_) => false,
+        #[cfg(feature = "fastcdc")]
+        Commands::Media(_) => false,
+    }
+}
+
+fn diff_bypasses_work_tree(
+    diff_args: &command::diff::DiffArgs,
+    argv: &[std::ffi::OsString],
+    root_cmd: &clap::Command,
+) -> bool {
+    if diff_args.no_index
+        || diff_args.staged
+        || (diff_args.old.is_some() && diff_args.new.is_some())
+    {
+        return true;
+    }
+    let Some((sub_idx, _)) = find_subcommand_index(argv) else {
+        return false;
+    };
+    let mut built = root_cmd.clone();
+    built.build();
+    let Some(diff_cmd) = built.find_subcommand("diff") else {
+        return false;
+    };
+    let mut positionals_before_dashdash = 0usize;
+    let mut has_dotdot_range = false;
+    let mut i = sub_idx + 1;
+    while i < argv.len() {
+        let Some(tok) = argv[i].to_str() else {
+            positionals_before_dashdash += 1;
+            i += 1;
+            continue;
+        };
+        if tok == "--" {
+            break;
+        }
+        if let Some(long_name) = tok.strip_prefix("--") {
+            if !long_name.contains('=') {
+                let takes_val = diff_cmd.get_arguments().any(|arg| {
+                    (arg.get_long() == Some(long_name)
+                        || arg
+                            .get_all_aliases()
+                            .is_some_and(|aliases| aliases.into_iter().any(|a| a == long_name)))
+                        && arg.get_num_args().is_some_and(|r| r.min_values() >= 1)
+                        && !arg.is_require_equals_set()
+                });
+                if takes_val {
+                    i = (i + 2).min(argv.len());
+                    continue;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if tok.starts_with('-') && tok.len() > 1 {
+            if tok.len() == 2 {
+                let short_ch = tok.chars().nth(1);
+                let takes_val = short_ch.is_some_and(|ch| {
+                    diff_cmd.get_arguments().any(|arg| {
+                        (arg.get_short() == Some(ch)
+                            || arg
+                                .get_all_short_aliases()
+                                .is_some_and(|aliases| aliases.into_iter().any(|a| a == ch)))
+                            && arg.get_num_args().is_some_and(|r| r.min_values() >= 1)
+                            && !arg.is_require_equals_set()
+                    })
+                });
+                if takes_val {
+                    i = (i + 2).min(argv.len());
+                    continue;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        positionals_before_dashdash += 1;
+        if tok.contains("..") {
+            has_dotdot_range = true;
+        }
+        i += 1;
+    }
+    has_dotdot_range || positionals_before_dashdash >= 2
+}
+
+fn grep_bypasses_work_tree(
+    grep_args: &command::grep::GrepArgs,
+    grep_resolution: &command::grep::argv::GrepArgvResolution,
+    argv: &[std::ffi::OsString],
+) -> bool {
+    if grep_args.no_index {
+        return true;
+    }
+    if let Some((sub_idx, _)) = find_subcommand_index(argv) {
+        for tok in &argv[sub_idx + 1..] {
+            let Some(s) = tok.to_str() else {
+                continue;
+            };
+            if s == "--" {
+                break;
+            }
+            if s == "--cached" || s == "--tree" || s.starts_with("--tree=") {
+                return true;
+            }
+        }
+    }
+    let has_explicit_pattern = grep_resolution.expr_tokens.iter().any(|tok| {
+        matches!(
+            tok.kind,
+            command::grep::argv::GrepExprTokenKind::Regexp(_)
+                | command::grep::argv::GrepExprTokenKind::PatternFile(_)
+        )
+    });
+    let before_dashdash = grep_resolution
+        .raw_positionals
+        .iter()
+        .take_while(|p| !matches!(p, command::grep::argv::GrepRawPositional::DashDash))
+        .count();
+    if has_explicit_pattern {
+        before_dashdash >= 1
+    } else {
+        before_dashdash >= 2
+    }
+}
 
 fn lookup_declined_top_level_command(name: &str) -> Option<&'static DeclinedTopLevelCommand> {
     DECLINED_TOP_LEVEL_COMMANDS
@@ -5335,17 +5996,6 @@ pub const DECLINED_INTERACTIVE_FLAGS: &[DeclinedInteractiveFlag] = &[
         hints: &[
             "see D15 in docs/development/commands/_compatibility.md",
             "use 'libra add -p' or 'libra add <pathspec>'",
-        ],
-        docs_anchor: "D15",
-    },
-    DeclinedInteractiveFlag {
-        command: "commit",
-        nested: None,
-        flags: &["-p", "--patch", "--interactive"],
-        message: "interactive commit is not supported",
-        hints: &[
-            "see D15 in docs/development/commands/_compatibility.md",
-            "stage paths with 'libra add <pathspec>' then commit",
         ],
         docs_anchor: "D15",
     },
@@ -5392,17 +6042,6 @@ pub const DECLINED_INTERACTIVE_FLAGS: &[DeclinedInteractiveFlag] = &[
             "use 'libra stash push -m <message>' or 'libra stash push -- <pathspec>'",
         ],
         docs_anchor: "D15",
-    },
-    DeclinedInteractiveFlag {
-        command: "rebase",
-        nested: None,
-        flags: &["-r", "--rebase-merges"],
-        message: "rebase --rebase-merges is not supported",
-        hints: &[
-            "see D16 in docs/development/commands/_compatibility.md",
-            "linear history can use 'libra rebase -i'",
-        ],
-        docs_anchor: "D16",
     },
 ];
 
@@ -5514,13 +6153,6 @@ pub fn lookup_declined_interactive(
 
 fn classify_parse_error(argv: &[std::ffi::OsString], err: &clap::Error) -> CliError {
     let rendered = err.to_string();
-    if rendered.contains("external merge strategy '") {
-        return CliError::failure(
-            "external merge strategies are not supported by this release".to_string(),
-        )
-        .with_stable_code(utils::error::StableErrorCode::Unsupported)
-        .with_hint("use one of the built-in strategies");
-    }
     if let Some(index) = rendered.find("Could not find merge strategy '") {
         let tail = &rendered[index..];
         let message = tail
@@ -6689,6 +7321,26 @@ async fn maybe_execute_in_scope_cli_override_hook() -> CliResult<bool> {
 }
 
 async fn parse_async_scoped(argv: Vec<std::ffi::OsString>) -> CliResult<()> {
+    let trace2_session = std::sync::Arc::new(utils::trace2::Trace2Session::from_env());
+    trace2_session.emit_version();
+    trace2_session.emit_start(&argv);
+    let result = utils::trace2::with_session(
+        trace2_session.clone(),
+        Box::pin(parse_async_scoped_inner(argv, trace2_session.clone())),
+    )
+    .await;
+    let exit_code = match &result {
+        Ok(()) => 0,
+        Err(err) => err.exit_code(),
+    };
+    trace2_session.emit_exit(exit_code);
+    result
+}
+
+async fn parse_async_scoped_inner(
+    argv: Vec<std::ffi::OsString>,
+    trace2_session: std::sync::Arc<utils::trace2::Trace2Session>,
+) -> CliResult<()> {
     // Reset per-invocation warnings before early rejection so stale warnings
     // from prior in-process calls can never surface on protected-key errors
     // (ADR-CFG-05, CO-15).
@@ -6697,7 +7349,16 @@ async fn parse_async_scoped(argv: Vec<std::ffi::OsString>) -> CliResult<()> {
     // BEFORE alias expansion, rewrites, clap parsing, or any persistent config/
     // repository file open (ADR-CFG-02, ADR-CFG-05, CO-14, CO-27, CO-28, CO-15).
     reject_protected_root_config_overrides(&argv)?;
-    let argv = expand_git_aliases(argv).await?;
+    let argv_before_alias = argv.clone();
+    let argv = match expand_git_aliases(argv).await? {
+        AliasExpansionOutcome::Argv(expanded) => expanded,
+        AliasExpansionOutcome::Shell(inv) => return execute_shell_alias(inv),
+    };
+    if argv != argv_before_alias {
+        utils::trace::emit_expanded_builtin_trace(&argv);
+    } else {
+        utils::trace::emit_builtin_trace_if_not_emitted(&argv);
+    }
     remember_error_render_argv(&argv);
     let argv = extract_git_dir_and_work_tree_overrides(argv)?;
     let argv = rewrite_short_number_args(argv, "log");
@@ -6714,7 +7375,9 @@ async fn parse_async_scoped(argv: Vec<std::ffi::OsString>) -> CliResult<()> {
     let argv = rewrite_fsck_progress_args(argv)?;
     let argv = rewrite_push_progress_args(argv);
     let argv = rewrite_clone_progress_args(argv);
+    let argv = rewrite_pull_args(argv);
     let argv = rewrite_reset_pathspec_separator_args(argv);
+    let argv = command::checkout::rewrite_checkout_pathspec_separator_args(argv);
     let argv = rewrite_show_pathspec_separator_args(argv);
     // §B.4.3 (R0-4): rewrite the status/st argument slice so Git's raw
     // `--find-renames` grammar survives clap and the three rename spellings
@@ -6724,7 +7387,12 @@ async fn parse_async_scoped(argv: Vec<std::ffi::OsString>) -> CliResult<()> {
     let status_resolution = command::status::normalize_status_argv(argv.clone(), &root_cmd);
     let grep_resolution =
         command::grep::argv::normalize_grep_argv(status_resolution.argv.clone(), &root_cmd);
-    let argv = rewrite_bare_stash_args(grep_resolution.argv.clone())?;
+    let archive_subcommand = find_subcommand_index(&grep_resolution.argv);
+    let archive_projection = command::archive::argv::project_archive_argv(
+        grep_resolution.argv.clone(),
+        archive_subcommand,
+    );
+    let argv = rewrite_bare_stash_args(archive_projection.argv.clone())?;
     let (argv, log_identity_filters) = normalize_log_identity_patterns(argv);
     // Same reasoning as above, for the consumers below that inspect argv.
     let utf8_argv = utf8_argv_view(&argv);
@@ -6734,8 +7402,6 @@ async fn parse_async_scoped(argv: Vec<std::ffi::OsString>) -> CliResult<()> {
         return print_error_codes_help();
     }
     let argv = strip_empty_leading_dash_c(argv);
-    let argv = extract_single_external_strategy(argv)?;
-    reject_external_strategy_chain(&argv)?;
     let raw_before_normalize = argv.clone();
     command::config::check_upgrade_raw_argv(&raw_before_normalize)?;
     let argv = normalize_legacy_config_argv(argv, &root_cmd);
@@ -6755,6 +7421,9 @@ async fn parse_async_scoped(argv: Vec<std::ffi::OsString>) -> CliResult<()> {
             _ => return Err(classify_parse_error(&argv, &err)),
         },
     };
+    if let Some(cmd_name) = canonical_command_name_from_argv(&argv, &root_cmd) {
+        trace2_session.emit_cmd_name(&cmd_name);
+    }
     if matches!(args.command, Commands::Ui(_)) && !args.config_overrides.is_empty() {
         return Err(ui_config_override_error());
     }
@@ -6790,11 +7459,14 @@ async fn parse_async_scoped(argv: Vec<std::ffi::OsString>) -> CliResult<()> {
                 ));
             }
         }
-        if args.bare {
-            crate::utils::util::set_global_bare_context(true);
-            if let Commands::Init(init) = &mut args.command {
-                init.bare = true;
-            }
+        crate::utils::util::set_global_bare_context(args.bare);
+        if args.bare
+            && let Commands::Init(init) = &mut args.command
+        {
+            init.bare = true;
+        }
+        if let Some(ref attr_source) = args.attr_source {
+            crate::utils::attributes::set_cli_attr_source(Some(attr_source.clone()));
         }
         for directory in &args.current_dir {
             if directory.as_os_str().is_empty() {
@@ -6885,10 +7557,11 @@ async fn parse_async_scoped(argv: Vec<std::ffi::OsString>) -> CliResult<()> {
         }
         if is_agent_hook_entry {
             apply_global_runtime_flags(&args)?;
+            let color_explicit = args.no_color || args.color.is_some();
             let color = if args.no_color {
                 "never"
             } else {
-                args.color.as_str()
+                args.color.as_deref().unwrap_or("auto")
             };
             let output = OutputConfig::resolve(
                 args.json.as_deref(),
@@ -6900,6 +7573,7 @@ async fn parse_async_scoped(argv: Vec<std::ffi::OsString>) -> CliResult<()> {
                 &args.progress,
             );
             output.apply_color_override();
+            utils::output::set_explicit_color(color_explicit);
             utils::output::set_structured_output(output.is_json());
             return match args.command {
                 Commands::Hooks(cmd_args) => {
@@ -7016,6 +7690,7 @@ async fn parse_async_scoped(argv: Vec<std::ffi::OsString>) -> CliResult<()> {
             if let Commands::Reset(reset_args) = &args.command {
                 command::reset::validate_core_bare_preflight(reset_args).await?;
             }
+            enforce_global_bare_worktree_guard(&args.command, &argv, &root_cmd, &grep_resolution)?;
             let recovery_gitdir = crate::internal::worktree_scope::WorktreeScope::request_scope()
                 .map(|scope| scope.gitdir)
                 .unwrap_or_else(|| storage.to_path_buf());
@@ -7100,21 +7775,28 @@ async fn parse_async_scoped(argv: Vec<std::ffi::OsString>) -> CliResult<()> {
             _ => None,
         };
         // Resolve global output flags into a single config before dispatching.
+        let color_explicit = args.no_color || args.color.is_some();
         let color = if args.no_color {
             "never"
         } else {
-            args.color.as_str()
+            args.color.as_deref().unwrap_or("auto")
+        };
+        let effective_quiet = if let Commands::Am(ref am_args) = args.command {
+            resolve_am_quiet_from_argv(args.quiet, args.machine, am_args.no_quiet, &argv)?
+        } else {
+            args.quiet
         };
         let output = OutputConfig::resolve(
             args.json.as_deref(),
             args.machine,
             args.no_pager,
             color,
-            args.quiet,
+            effective_quiet,
             args.exit_code_on_warning,
             &args.progress,
         );
         output.apply_color_override();
+        utils::output::set_explicit_color(color_explicit);
         // Warnings raised from here on (including repository preflight, which
         // runs before the command itself) are delivered through the structured
         // envelope when one is being rendered, instead of onto stderr.
@@ -7160,6 +7842,9 @@ async fn parse_async_scoped(argv: Vec<std::ffi::OsString>) -> CliResult<()> {
         if use_central_operation_boundary && let Commands::Merge(merge_args) = &args.command {
             command::merge::preflight_before_operation_boundary(merge_args, &output).await?;
         }
+        if use_central_operation_boundary && let Commands::Push(push_args) = &args.command {
+            command::push::validate_cli_args(push_args, &output)?;
+        }
 
         let remote_prune_name = match &args.command {
             Commands::Remote(command::remote::RemoteCmds::Prune {
@@ -7178,7 +7863,10 @@ async fn parse_async_scoped(argv: Vec<std::ffi::OsString>) -> CliResult<()> {
         } else {
             None
         };
-        let command_future = Box::pin(async {
+        let auto_maintenance_slot = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let no_replace_objects = args.no_replace_objects;
+        let no_lazy_fetch = args.no_lazy_fetch;
+        let raw_command_future = async {
             match args.command {
                 Commands::Init(cmd_args) => {
                     let original_dir = utils::util::cur_dir();
@@ -7268,6 +7956,9 @@ async fn parse_async_scoped(argv: Vec<std::ffi::OsString>) -> CliResult<()> {
                 Commands::SparseView(cmd_args) => {
                     command::sparse_view::execute_safe(cmd_args, &output).await?
                 }
+                Commands::SparseCheckout(cmd_args) => {
+                    command::sparse_checkout::execute_safe(cmd_args, &output).await?
+                }
                 Commands::Metadata(cmd_args) => {
                     command::metadata::execute_safe(cmd_args, &output).await?
                 }
@@ -7294,11 +7985,16 @@ async fn parse_async_scoped(argv: Vec<std::ffi::OsString>) -> CliResult<()> {
                 Commands::ShowRef(cmd_args) => {
                     command::show_ref::execute_safe(cmd_args, &output).await?
                 }
+                Commands::ShowBranch(cmd_args) => {
+                    command::show_branch::execute_safe(cmd_args, &output).await?
+                }
                 Commands::FormatPatch(cmd_args) => {
                     command::format_patch::execute_safe(cmd_args, &output).await?
                 }
                 Commands::Am(cmd_args) => command::am::execute_safe(cmd_args, &output).await?,
-                Commands::Mailinfo(cmd_args) => command::mailinfo::execute_safe(cmd_args, &output)?,
+                Commands::Mailinfo(cmd_args) => {
+                    command::mailinfo::execute_safe(cmd_args, &output).await?
+                }
                 Commands::ForEachRef(cmd_args) => {
                     command::for_each_ref::execute_safe(cmd_args, &output).await?
                 }
@@ -7334,6 +8030,9 @@ async fn parse_async_scoped(argv: Vec<std::ffi::OsString>) -> CliResult<()> {
                 Commands::MergeFile(cmd_args) => {
                     command::merge_file::execute_safe(cmd_args, &output).await?
                 }
+                Commands::MergeTree(cmd_args) => {
+                    command::merge_tree::execute_safe(cmd_args, &output).await?
+                }
                 Commands::MergeBase(cmd_args) => {
                     command::merge_base::execute_safe(cmd_args, &output).await?
                 }
@@ -7351,6 +8050,9 @@ async fn parse_async_scoped(argv: Vec<std::ffi::OsString>) -> CliResult<()> {
                 }
                 Commands::DiffFiles(cmd_args) => {
                     command::diff_plumbing::execute_files_safe(cmd_args, &output).await?
+                }
+                Commands::DiffPairs(cmd_args) => {
+                    command::diff_pairs::execute_safe(cmd_args, &output).await?
                 }
                 Commands::Credential(cmd_args) => {
                     command::credential::execute_safe(cmd_args, &output).await?
@@ -7370,6 +8072,9 @@ async fn parse_async_scoped(argv: Vec<std::ffi::OsString>) -> CliResult<()> {
                 Commands::Mv(cmd_args) => command::mv::execute_safe(cmd_args, &output).await?,
                 Commands::Describe(cmd_args) => {
                     command::describe::execute_safe(cmd_args, &output).await?
+                }
+                Commands::NameRev(cmd_args) => {
+                    command::name_rev::execute_safe(cmd_args, &output).await?
                 }
                 Commands::Notes(cmd_args) => {
                     command::notes::execute_safe(cmd_args, &output, &utf8_argv).await?
@@ -7405,11 +8110,20 @@ async fn parse_async_scoped(argv: Vec<std::ffi::OsString>) -> CliResult<()> {
                 Commands::WriteTree(cmd_args) => {
                     command::write_tree::execute_safe(cmd_args, &output).await?
                 }
+                Commands::Mktree(cmd_args) => {
+                    command::mktree::execute_safe(cmd_args, &output).await?
+                }
+                Commands::Mktag(cmd_args) => {
+                    command::mktag::execute_safe(cmd_args, &output).await?
+                }
                 Commands::CommitTree(cmd_args) => {
                     command::commit_tree::execute_safe(cmd_args, &output).await?
                 }
                 Commands::ReadTree(cmd_args) => {
                     command::read_tree::execute_safe(cmd_args, &output).await?
+                }
+                Commands::CheckoutIndex(cmd_args) => {
+                    command::checkout_index::execute_safe(cmd_args, &output).await?
                 }
                 Commands::UpdateIndex(cmd_args) => {
                     command::update_index::execute_safe(cmd_args, &output).await?
@@ -7418,10 +8132,18 @@ async fn parse_async_scoped(argv: Vec<std::ffi::OsString>) -> CliResult<()> {
                     command::update_ref::execute_safe(cmd_args, &output).await?
                 }
                 Commands::Archive(cmd_args) => {
-                    command::archive::execute_safe(cmd_args, &output).await?
+                    command::archive::execute_safe_with_projection(
+                        cmd_args,
+                        archive_projection.is_archive.then_some(&archive_projection),
+                        &output,
+                    )
+                    .await?
                 }
                 Commands::HashObject(cmd_args) => {
                     command::hash_object::execute_safe(cmd_args, &output).await?
+                }
+                Commands::VerifyCommit(cmd_args) => {
+                    command::verify_commit::execute_safe(cmd_args, &output).await?
                 }
                 Commands::VerifyPack(cmd_args) => {
                     command::verify_pack::execute_safe(cmd_args, &output).await?
@@ -7469,12 +8191,22 @@ async fn parse_async_scoped(argv: Vec<std::ffi::OsString>) -> CliResult<()> {
                 Commands::Repack(cmd_args) => {
                     command::repack::execute_safe(cmd_args, &output).await?
                 }
+                Commands::PackRefs(cmd_args) => {
+                    command::pack_refs::execute_safe(cmd_args, &output).await?
+                }
+                Commands::CommitGraph(cmd_args) => {
+                    command::commit_graph::execute_safe(cmd_args, &output).await?
+                }
                 Commands::Diff(cmd_args) => command::diff::execute_safe(cmd_args, &output).await?,
+                Commands::RangeDiff(cmd_args) => {
+                    command::range_diff::execute_safe(cmd_args, &output).await?
+                }
                 Commands::Grep(cmd_args) => {
                     command::grep::execute_safe_with_resolution(
                         cmd_args,
                         &output,
                         grep_resolution.is_grep.then_some(&grep_resolution),
+                        color_explicit,
                     )
                     .await?
                 }
@@ -7503,6 +8235,9 @@ async fn parse_async_scoped(argv: Vec<std::ffi::OsString>) -> CliResult<()> {
                 Commands::Worktree(cmd_args) => {
                     command::worktree::execute_safe(cmd_args, &output).await?
                 }
+                Commands::Submodule(cmd_args) => {
+                    command::submodule::execute_safe(cmd_args, &output).await?
+                }
                 Commands::Cloud(cmd_args) => {
                     command::cloud::execute_safe(cmd_args, &output).await?
                 }
@@ -7526,7 +8261,17 @@ async fn parse_async_scoped(argv: Vec<std::ffi::OsString>) -> CliResult<()> {
                 }
             }
             Ok(())
-        });
+        };
+        let command_future = Box::pin(libra_core::utils::util::with_lazy_fetch_suppressed_if(
+            no_lazy_fetch,
+            libra_core::internal::replace::with_peel_suppressed_if(
+                no_replace_objects,
+                command::commit::with_auto_maintenance_request_slot(
+                    auto_maintenance_slot.clone(),
+                    raw_command_future,
+                ),
+            ),
+        ));
         let command_result: CliResult<()> = if let Some(scope) =
             crate::internal::worktree_scope::WorktreeScope::request_scope()
             && !matches!(
@@ -7559,9 +8304,24 @@ async fn parse_async_scoped(argv: Vec<std::ffi::OsString>) -> CliResult<()> {
             command_future.await
         };
 
-        background_index_guard.finish().await;
+        background_index_guard.finish(command_result.is_err()).await;
 
         command_result?;
+
+        // ADR-CS-03 (CS-25a / CS-25i / CS-25e / CS-25b): Release the
+        // command-level shared maintenance lock before spawning post-commit
+        // automatic maintenance so the child `maintenance run --auto` can
+        // immediately acquire `MaintenanceLock::exclusive` without deadlocking
+        // against its parent. `run_with_operation` has already finished, so
+        // `ScopeLease` is released too.
+        let pending_auto_maintenance = auto_maintenance_slot
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take());
+        if let Some(request) = pending_auto_maintenance {
+            maintenance_lock.take();
+            run_post_commit_auto_maintenance(request).await;
+        }
 
         // Check only after the queue outcome has been recorded, so
         // --exit-code-on-warning also covers durable pending index repair.
@@ -7580,6 +8340,241 @@ async fn parse_async_scoped(argv: Vec<std::ffi::OsString>) -> CliResult<()> {
             dispatch_future,
         )
         .await
+    }
+}
+
+const TEST_ENV_SENTINEL: &str = "LIBRA_TEST";
+const TEST_MAINTENANCE_SPAWN_PROGRAM_ENV: &str = "LIBRA_TEST_MAINTENANCE_SPAWN_PROGRAM";
+
+/// Decide whether post-commit automatic maintenance is enabled according to
+/// Git `run-command.c:1961-1966` (`ADR-CS-03` / `CS-25a`).
+///
+/// - If `maintenance.auto` is configured, its boolean value decides (ignoring
+///   `gc.auto`).
+/// - Otherwise, enabled iff `gc.auto` is unset or parses to an integer `> 0`.
+async fn is_post_commit_auto_maintenance_enabled() -> bool {
+    use crate::internal::config::{
+        LocalIdentityTarget, parse_git_config_bool, parse_git_config_int,
+        read_cascaded_config_value_strict,
+    };
+
+    match read_cascaded_config_value_strict(LocalIdentityTarget::CurrentRepo, "maintenance.auto")
+        .await
+    {
+        Ok(Some(raw)) => match parse_git_config_bool(&raw) {
+            Some(enabled) => return enabled,
+            None => {
+                tracing::debug!(
+                    value = %raw,
+                    "ignoring invalid boolean value for maintenance.auto during post-commit auto-maintenance"
+                );
+                return false;
+            }
+        },
+        Ok(None) => {}
+        Err(err) => {
+            tracing::debug!(
+                error = %format!("{err:#}"),
+                "failed to read maintenance.auto during post-commit auto-maintenance"
+            );
+            return false;
+        }
+    }
+
+    match read_cascaded_config_value_strict(LocalIdentityTarget::CurrentRepo, "gc.auto").await {
+        Ok(Some(raw)) => {
+            let normalized = raw.trim().to_ascii_lowercase();
+            match parse_git_config_int(&normalized) {
+                Some(threshold) => threshold > 0,
+                None => {
+                    tracing::debug!(
+                        value = %raw,
+                        "ignoring invalid integer value for gc.auto during post-commit auto-maintenance"
+                    );
+                    false
+                }
+            }
+        }
+        Ok(None) => true,
+        Err(err) => {
+            tracing::debug!(
+                error = %format!("{err:#}"),
+                "failed to read gc.auto during post-commit auto-maintenance"
+            );
+            false
+        }
+    }
+}
+
+/// Resolve whether post-commit automatic maintenance should pass `--detach` or
+/// `--no-detach`, following Git `run-command.c:1974-1982` (`CS-25a`, `CS-25i`,
+/// `CS-25e`):
+///
+/// 1. `maintenance.autoDetach` (wins when configured)
+/// 2. `gc.autoDetach` (fallback when `maintenance.autoDetach` is unset)
+/// 3. default `true` (`--detach`)
+async fn resolve_post_commit_auto_detach() -> bool {
+    use crate::internal::config::{
+        LocalIdentityTarget, parse_git_config_bool, read_cascaded_config_value_strict,
+    };
+
+    match read_cascaded_config_value_strict(
+        LocalIdentityTarget::CurrentRepo,
+        "maintenance.autoDetach",
+    )
+    .await
+    {
+        Ok(Some(raw)) => {
+            if let Some(detach) = parse_git_config_bool(&raw) {
+                return detach;
+            }
+            tracing::debug!(
+                value = %raw,
+                "ignoring invalid boolean value for maintenance.autoDetach during post-commit auto-maintenance"
+            );
+            return true;
+        }
+        Ok(None) => {}
+        Err(err) => {
+            tracing::debug!(
+                error = %format!("{err:#}"),
+                "failed to read maintenance.autoDetach during post-commit auto-maintenance"
+            );
+        }
+    }
+
+    match read_cascaded_config_value_strict(LocalIdentityTarget::CurrentRepo, "gc.autoDetach").await
+    {
+        Ok(Some(raw)) => {
+            if let Some(detach) = parse_git_config_bool(&raw) {
+                return detach;
+            }
+            tracing::debug!(
+                value = %raw,
+                "ignoring invalid boolean value for gc.autoDetach during post-commit auto-maintenance"
+            );
+        }
+        Ok(None) => {}
+        Err(err) => {
+            tracing::debug!(
+                error = %format!("{err:#}"),
+                "failed to read gc.autoDetach during post-commit auto-maintenance"
+            );
+        }
+    }
+
+    true
+}
+
+fn resolve_auto_maintenance_program_from(
+    test_sentinel: Option<&str>,
+    override_program: Option<&std::ffi::OsStr>,
+) -> std::io::Result<std::path::PathBuf> {
+    if test_sentinel == Some("1")
+        && let Some(program) = override_program
+        && !program.is_empty()
+    {
+        return Ok(std::path::PathBuf::from(program));
+    }
+    std::env::current_exe()
+}
+
+fn resolve_auto_maintenance_program() -> std::io::Result<std::path::PathBuf> {
+    resolve_auto_maintenance_program_from(
+        std::env::var(TEST_ENV_SENTINEL).ok().as_deref(),
+        std::env::var_os(TEST_MAINTENANCE_SPAWN_PROGRAM_ENV).as_deref(),
+    )
+}
+
+fn build_auto_maintenance_command_args(
+    git_dir: Option<&Path>,
+    work_tree: Option<&Path>,
+    bare: bool,
+    config_overrides: Option<&crate::internal::config::CliConfigOverrides>,
+    quiet: bool,
+    detach: bool,
+) -> (Vec<std::ffi::OsString>, [&'static str; 5]) {
+    let quiet_flag = if quiet { "--quiet" } else { "--no-quiet" };
+    let detach_flag = if detach { "--detach" } else { "--no-detach" };
+    let git_args = ["maintenance", "run", "--auto", quiet_flag, detach_flag];
+
+    let mut args = Vec::with_capacity(git_args.len() + 8);
+    if let Some(git_dir) = git_dir {
+        args.push(std::ffi::OsString::from("--git-dir"));
+        args.push(git_dir.as_os_str().to_os_string());
+    }
+    if let Some(work_tree) = work_tree {
+        args.push(std::ffi::OsString::from("--work-tree"));
+        args.push(work_tree.as_os_str().to_os_string());
+    }
+    if bare {
+        args.push(std::ffi::OsString::from("--bare"));
+    }
+    if let Some(overrides) = config_overrides {
+        for entry in overrides.entries() {
+            if !command::maintenance::is_safe_maintenance_forwarded_config_key(&entry.raw_key) {
+                continue;
+            }
+            args.push(std::ffi::OsString::from("-c"));
+            args.push(std::ffi::OsString::from(format!(
+                "{}={}",
+                entry.raw_key, entry.value
+            )));
+        }
+    }
+    for arg in git_args {
+        args.push(std::ffi::OsString::from(arg));
+    }
+    (args, git_args)
+}
+
+/// Spawn `libra maintenance run --auto` after a successful non-preview commit
+/// (`ADR-CS-03`, `CS-25a`, `CS-25i`, `CS-25e`).
+///
+/// Mirrors Git `builtin/commit.c:1965`: neither spawn failure nor a non-zero
+/// maintenance exit status ever propagates to `libra commit`'s exit code.
+async fn run_post_commit_auto_maintenance(request: command::commit::AutoMaintenanceRequest) {
+    if !is_post_commit_auto_maintenance_enabled().await {
+        return;
+    }
+
+    let detach = resolve_post_commit_auto_detach().await;
+    let program = match resolve_auto_maintenance_program() {
+        Ok(program) => program,
+        Err(err) => {
+            tracing::debug!(
+                error = %err,
+                "failed to resolve executable for post-commit auto-maintenance"
+            );
+            return;
+        }
+    };
+
+    let overrides = crate::internal::config::current_cli_config_overrides();
+    let (cmd_args, git_args) = build_auto_maintenance_command_args(
+        crate::utils::util::global_git_dir_override(),
+        crate::utils::util::global_work_tree_override(),
+        crate::utils::util::global_bare_context_active(),
+        overrides.as_deref(),
+        request.quiet,
+        detach,
+    );
+
+    let mut cmd = std::process::Command::new(&program);
+    if let Ok(cwd) = std::env::current_dir() {
+        cmd.current_dir(cwd);
+    }
+    cmd.args(cmd_args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+
+    if let Err(err) = utils::trace2::run_traced_git_child(&mut cmd, &git_args) {
+        tracing::debug!(
+            program = %program.display(),
+            error = %err,
+            "post-commit auto-maintenance subprocess failed to spawn"
+        );
     }
 }
 
@@ -7741,6 +8736,23 @@ async fn finish_background_index_drain_with_probe<F, Fut>(
     emit_background_index_drain_diagnostics(state, drained, new_failures, command_handles_failures);
 }
 
+fn emit_failed_command_background_index_drain_diagnostics(
+    drained: bool,
+    failures_before: usize,
+    failures_after: usize,
+    command_handles_failures: bool,
+) {
+    let new_failures = failures_after.saturating_sub(failures_before);
+    if !command_handles_failures && (!drained || new_failures > 0) {
+        tracing::warn!(
+            target: "libra::object_index_drain",
+            failed_objects = new_failures,
+            timed_out = !drained,
+            "command already failed; suppressing post-envelope cloud object-index stderr warning so the CLI error envelope stays intact; durable repair markers remain pending for the next repository command"
+        );
+    }
+}
+
 struct BackgroundIndexDrainGuard {
     failures_before: usize,
     command_handles_failures: bool,
@@ -7760,7 +8772,7 @@ impl BackgroundIndexDrainGuard {
         }
     }
 
-    async fn finish(self) {
+    async fn finish(self, command_failed: bool) {
         const DRAIN_BUDGET: Duration = Duration::from_secs(BACKGROUND_INDEX_DRAIN_BUDGET_SECS);
         #[cfg(debug_assertions)]
         if let Ok(path) = std::env::var("LIBRA_TEST_OBJECT_INDEX_GENERATION_LOCK_COUNT_PATH") {
@@ -7773,6 +8785,15 @@ impl BackgroundIndexDrainGuard {
             Instant::now() + DRAIN_BUDGET,
         )
         .await;
+        if command_failed {
+            emit_failed_command_background_index_drain_diagnostics(
+                drained,
+                self.failures_before,
+                self.failure_scope.failure_count(),
+                self.command_handles_failures,
+            );
+            return;
+        }
         finish_background_index_drain_with_probe(
             drained,
             self.failures_before,
@@ -7996,6 +9017,10 @@ mod tests {
             ),
             (
                 &["libra", "alternates", "prune", "--dry-run"],
+                CommandScope::Repository,
+            ),
+            (
+                &["libra", "branch", "--delete-merged", "main", "--dry-run"],
                 CommandScope::Repository,
             ),
             (
@@ -8254,6 +9279,116 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn operation_boundary_for_submodule_subcommands() {
+        use crate::internal::operation::MutationClass;
+
+        let cases: &[(&[&str], MutationClass)] = &[
+            (&["libra", "submodule"], MutationClass::ReadOnly),
+            (&["libra", "submodule", "status"], MutationClass::ReadOnly),
+            (&["libra", "submodule", "summary"], MutationClass::ReadOnly),
+            (
+                &[
+                    "libra",
+                    "submodule",
+                    "add",
+                    "https://example.com/sub.git",
+                    "sub",
+                ],
+                MutationClass::RepoMutation,
+            ),
+            (&["libra", "submodule", "init"], MutationClass::RepoMutation),
+            (
+                &["libra", "submodule", "update", "--init"],
+                MutationClass::RepoMutation,
+            ),
+            (
+                &["libra", "submodule", "deinit", "sub"],
+                MutationClass::RepoMutation,
+            ),
+            (&["libra", "submodule", "sync"], MutationClass::RepoMutation),
+            (
+                &[
+                    "libra",
+                    "submodule",
+                    "set-url",
+                    "sub",
+                    "https://example.com/new.git",
+                ],
+                MutationClass::RepoMutation,
+            ),
+            (
+                &["libra", "submodule", "set-branch", "-b", "main", "sub"],
+                MutationClass::RepoMutation,
+            ),
+            (
+                &["libra", "submodule", "absorbgitdirs"],
+                MutationClass::RepoMutation,
+            ),
+            (
+                &["libra", "submodule", "foreach", "echo ok"],
+                MutationClass::ExternalOrUnknown,
+            ),
+        ];
+
+        for (argv, expected) in cases {
+            let cli = Cli::try_parse_from(*argv).unwrap_or_else(|e| {
+                panic!("parse {argv:?}: {e}");
+            });
+            assert_eq!(
+                operation_class_for_command(&cli.command).await,
+                *expected,
+                "operation class for {argv:?}"
+            );
+            assert!(
+                !command_has_existing_operation_boundary(&cli.command),
+                "{argv:?} must use the central operation boundary"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn operation_class_for_command_lfs_matrix() {
+        use crate::internal::operation::MutationClass;
+
+        let cases: &[(&[&str], MutationClass)] = &[
+            (&["libra", "lfs", "locks"], MutationClass::ReadOnly),
+            (&["libra", "lfs", "ls-files"], MutationClass::ReadOnly),
+            (&["libra", "lfs", "track"], MutationClass::ReadOnly),
+            (
+                &["libra", "lfs", "track", "*.bin"],
+                MutationClass::RepoMutation,
+            ),
+            (
+                &["libra", "lfs", "untrack", "*.bin"],
+                MutationClass::RepoMutation,
+            ),
+            (
+                &["libra", "lfs", "lock", "a.bin"],
+                MutationClass::RepoMutation,
+            ),
+            (
+                &["libra", "lfs", "unlock", "a.bin"],
+                MutationClass::RepoMutation,
+            ),
+        ];
+
+        for (argv, expected) in cases {
+            let cli = Cli::try_parse_from(*argv).unwrap_or_else(|e| {
+                panic!("parse {argv:?}: {e}");
+            });
+            assert_eq!(
+                operation_class_for_command(&cli.command).await,
+                *expected,
+                "operation class for {argv:?}"
+            );
+            assert!(
+                !command_has_existing_operation_boundary(&cli.command),
+                "{argv:?} must use the central operation boundary"
+            );
+        }
+    }
+
     /// WT-08 (ADR-WT-06): an omitted `stash` subcommand is rewritten to
     /// `stash push`; known subcommands and other commands are untouched.
     #[test]
@@ -8409,6 +9544,10 @@ mod tests {
             ),
             (&["libra", "am", "--abort"], Some(SequencerControl::AmAbort)),
             (
+                &["libra", "am", "--retry"],
+                Some(SequencerControl::AmContinue),
+            ),
+            (
                 &["libra", "bisect", "reset"],
                 Some(SequencerControl::BisectReset),
             ),
@@ -8510,12 +9649,11 @@ mod tests {
         }
     }
 
-    #[test]
-    #[serial(cwd, env, warning_tracker)]
-    fn background_index_quiet_diagnostic_names_counts() {
+    fn capture_object_index_drain_warn_events<F: FnOnce()>(
+        f: F,
+    ) -> Vec<(tracing::Level, Vec<(String, String)>)> {
         use std::sync::{Arc, Mutex};
 
-        use command::cloud::CloudBackupConfiguration;
         use tracing::{Event, Level, Metadata, Subscriber, field::Visit, span};
 
         #[derive(Default)]
@@ -8571,8 +9709,18 @@ mod tests {
         let subscriber = WarnCapture {
             events: Arc::clone(&events),
         };
+        tracing::subscriber::with_default(subscriber, f);
+        events.lock().expect("lock captured").clone()
+    }
+
+    #[test]
+    #[serial(cwd, env, warning_tracker)]
+    fn background_index_quiet_diagnostic_names_counts() {
+        use command::cloud::CloudBackupConfiguration;
+        use tracing::Level;
+
         output::reset_warning_tracker();
-        tracing::subscriber::with_default(subscriber, || {
+        let captured = capture_object_index_drain_warn_events(|| {
             emit_background_index_drain_diagnostics(
                 CloudBackupConfiguration::NotConfigured,
                 false,
@@ -8584,7 +9732,6 @@ mod tests {
             !output::warning_was_emitted(),
             "NotConfigured must not trigger post-envelope warning tracker"
         );
-        let captured = events.lock().expect("lock captured");
         assert_eq!(
             captured.len(),
             1,
@@ -8606,6 +9753,54 @@ mod tests {
                 .any(|(k, v)| k == "timed_out" && v == "true"),
             "warn event must record timed_out=true: {:?}",
             captured[0].1
+        );
+    }
+
+    #[test]
+    #[serial(cwd, env, warning_tracker)]
+    fn failed_command_drain_suppresses_stderr_warning_and_logs_tracing() {
+        use tracing::Level;
+
+        output::reset_warning_tracker();
+        let captured = capture_object_index_drain_warn_events(|| {
+            emit_failed_command_background_index_drain_diagnostics(false, 2, 8, false);
+        });
+        assert!(
+            !output::warning_was_emitted(),
+            "failed command drain must never emit post-envelope stderr warnings"
+        );
+        assert_eq!(
+            captured.len(),
+            1,
+            "failed command drain with new failures/timeout must emit one tracing::warn! event"
+        );
+        assert_eq!(captured[0].0, Level::WARN);
+        assert!(
+            captured[0]
+                .1
+                .iter()
+                .any(|(k, v)| k == "failed_objects" && v == "6"),
+            "warn event must record failed_objects=6: {:?}",
+            captured[0].1
+        );
+        assert!(
+            captured[0]
+                .1
+                .iter()
+                .any(|(k, v)| k == "timed_out" && v == "true"),
+            "warn event must record timed_out=true: {:?}",
+            captured[0].1
+        );
+
+        output::reset_warning_tracker();
+        let clean = capture_object_index_drain_warn_events(|| {
+            emit_failed_command_background_index_drain_diagnostics(true, 4, 4, false);
+            emit_failed_command_background_index_drain_diagnostics(false, 4, 5, true);
+        });
+        assert!(!output::warning_was_emitted());
+        assert!(
+            clean.is_empty(),
+            "drained zero-failure or self-handled command must emit no warn event: {clean:?}"
         );
     }
 
@@ -8655,6 +9850,111 @@ mod tests {
             "failure replay warning must not mention cloud: {msg}"
         );
         assert!(msg.contains(OBJECT_INDEX_REPAIR_NEXT_STEP));
+    }
+
+    mod object_index_repair {
+        use super::*;
+
+        /// GII-15 AC4 / GIC-12 AC3: with 10 replayable markers (> page cap 3),
+        /// non-cloud preflight replays one bounded page silently (zero stderr
+        /// warnings), while `Commands::Cloud` (`require_complete == true`) still
+        /// fails closed with `LBR-IO-002`.
+        #[tokio::test]
+        async fn pending_backlog_keeps_cloud_fail_closed() {
+            let cli = Cli::try_parse_from(["libra", "cloud", "sync"]).expect("parse cloud sync");
+            assert!(
+                command_requires_complete_object_index(&cli.command),
+                "Commands::Cloud must require complete object-index repair"
+            );
+
+            let storage = tempfile::tempdir().expect("create storage dir");
+            let db_path = storage.path().join(crate::utils::util::DATABASE);
+            #[cfg(feature = "storage-sqlite")]
+            {
+                let db_conn = db::create_database(
+                    db_path
+                        .to_str()
+                        .expect("temporary database path should be UTF-8"),
+                )
+                .await
+                .expect("create sqlite database");
+                ConfigKv::set_with_conn(&db_conn, "libra.repoid", "cli-backlog-repo", false)
+                    .await
+                    .expect("set repo id");
+                ConfigKv::set_with_conn(&db_conn, "core.objectformat", "sha1", false)
+                    .await
+                    .expect("set objectformat");
+                db_conn.close().await.expect("close sqlite database");
+            }
+            #[cfg(not(feature = "storage-sqlite"))]
+            {
+                crate::storage::runtime::init_redb_repository_storage(storage.path())
+                    .await
+                    .expect("init redb repository storage");
+                let store =
+                    crate::storage::runtime::open_repo_config_store_read_write(storage.path())
+                        .await
+                        .expect("open redb repo config store");
+                ConfigKv::set_with_store(store.as_ref(), "libra.repoid", "cli-backlog-repo", false)
+                    .await
+                    .expect("set repo id");
+                ConfigKv::set_with_store(store.as_ref(), "core.objectformat", "sha1", false)
+                    .await
+                    .expect("set objectformat");
+                drop(store);
+            }
+
+            let marker_dir = storage.path().join("object-index-repair");
+            std::fs::create_dir_all(&marker_dir).expect("create marker dir");
+            for idx in 1u32..=10 {
+                let oid = format!("{idx:040x}");
+                let marker = serde_json::json!({
+                    "schema_version": 1,
+                    "o_id": oid,
+                    "o_type": "blob",
+                    "o_size": 4,
+                });
+                let path = marker_dir.join(format!("{oid}.blob.json"));
+                std::fs::write(
+                    &path,
+                    serde_json::to_vec(&marker).expect("serialize marker"),
+                )
+                .expect("write marker");
+            }
+
+            let _cap =
+                crate::utils::client_storage::install_test_object_index_page_cap(&db_path, 3);
+
+            // Non-cloud command preflight (`require_complete = false`): replays 3 markers
+            // and succeeds without recording any stderr warning.
+            let warnings_before = crate::utils::output::pending_warning_messages().len();
+            repair_pending_object_index_updates_before_command(storage.path(), false)
+                .await
+                .expect("non-cloud bounded preflight must succeed");
+            assert_eq!(
+                crate::utils::output::pending_warning_messages().len(),
+                warnings_before,
+                "non-cloud preflight partial replay must not emit warnings"
+            );
+
+            // Cloud command preflight (`require_complete = true`): 7 markers remain (> cap 3),
+            // so preflight must fail closed with LBR-IO-002.
+            let err = repair_pending_object_index_updates_before_command(storage.path(), true)
+                .await
+                .expect_err("cloud preflight must fail closed when backlog exceeds one page");
+            assert_eq!(
+                err.stable_code(),
+                crate::utils::error::StableErrorCode::IoWriteFailed,
+                "expected LBR-IO-002, got: {err}"
+            );
+            assert!(
+                err.message().contains(
+                    "cannot run this operation while durable local object-index repair is pending"
+                ),
+                "unexpected cloud preflight error message: {}",
+                err.message()
+            );
+        }
     }
 
     #[test]
@@ -9032,158 +10332,6 @@ mod tests {
                 "main"
             ])
         );
-    }
-
-    /// Collect one parseable sample per top-level subcommand. Required
-    /// arguments are synthesized from clap metadata so the table keeps covering
-    /// every `Commands` variant as the CLI grows (CL-28 AC5/AC6).
-    fn pointer_layout_samples() -> Vec<(String, Vec<String>, Option<String>)> {
-        fn required_argv(cmd: &clap::Command, argv: &mut Vec<String>) {
-            for arg in cmd.get_arguments() {
-                if !arg.is_required_set() {
-                    continue;
-                }
-                if let Some(long) = arg.get_long() {
-                    argv.push(format!("--{long}"));
-                    if arg.get_action().takes_values() {
-                        argv.push("x".to_string());
-                    }
-                } else if let Some(short) = arg.get_short() {
-                    argv.push(format!("-{short}"));
-                    if arg.get_action().takes_values() {
-                        argv.push("x".to_string());
-                    }
-                } else {
-                    argv.push("x".to_string());
-                }
-            }
-        }
-
-        let root = <Cli as clap::CommandFactory>::command();
-        let mut samples = Vec::new();
-        for sub in root
-            .get_subcommands()
-            .filter(|cmd| cmd.get_name() != "help")
-        {
-            let name = sub.get_name().to_string();
-            let mut argv = vec![name.clone()];
-            // Commands with subcommands get their first verb (except `branch`,
-            // whose bare listing is the allowlisted form).
-            let mut chosen_sub = None;
-            if name != "branch"
-                && let Some(child) = sub.get_subcommands().next()
-            {
-                argv.push(child.get_name().to_string());
-                required_argv(child, &mut argv);
-                if let Some(grand) = child.get_subcommands().next() {
-                    argv.push(grand.get_name().to_string());
-                    required_argv(grand, &mut argv);
-                }
-                chosen_sub = Some(child.get_name().to_string());
-            } else {
-                required_argv(sub, &mut argv);
-            }
-            // Commands whose required shape is an argument group or a fixed
-            // value namespace rather than a plain required argument.
-            match name.as_str() {
-                "metadata" => {
-                    argv.clear();
-                    argv.extend([
-                        "metadata".to_string(),
-                        "get".to_string(),
-                        "--repo".to_string(),
-                        "x".to_string(),
-                    ]);
-                }
-                "completions" => {
-                    argv.clear();
-                    argv.extend(["completions".to_string(), "bash".to_string()]);
-                }
-                _ => {}
-            }
-            samples.push((name, argv, chosen_sub));
-        }
-        samples
-    }
-
-    #[test]
-    fn pointer_layout_allowlist_matches_commands() {
-        use std::collections::BTreeSet;
-
-        let samples = pointer_layout_samples();
-
-        // AC6: the sample table covers every top-level `Commands` variant.
-        let all: BTreeSet<String> = <Cli as clap::CommandFactory>::command()
-            .get_subcommands()
-            .filter(|cmd| cmd.get_name() != "help")
-            .map(|cmd| cmd.get_name().to_string())
-            .collect();
-        let covered: BTreeSet<String> = samples.iter().map(|(name, _, _)| name.clone()).collect();
-        assert_eq!(all, covered);
-
-        let mut unparseable: Vec<String> = Vec::new();
-        // AC5: every sample's verdict matches the allowlist. Samples whose
-        // required positionals clap does not expose through `is_required_set`
-        // get dummy positionals appended until they parse.
-        for (name, argv, chosen_sub) in &samples {
-            let mut argv = argv.clone();
-            let mut parsed = Cli::try_parse_from(
-                std::iter::once("libra").chain(argv.iter().map(String::as_str)),
-            );
-            while parsed.is_err() && argv.len() < 8 {
-                argv.push("x".to_string());
-                parsed = Cli::try_parse_from(
-                    std::iter::once("libra").chain(argv.iter().map(String::as_str)),
-                );
-            }
-            let parsed = match parsed {
-                Ok(parsed) => parsed,
-                Err(error) => {
-                    unparseable.push(format!("{name}: {error}"));
-                    continue;
-                }
-            };
-            let expected = match name.as_str() {
-                "clone" | "status" | "log" | "cat-file" | "upgrade" | "ui" | "login" | "whoami"
-                | "logout" | "completions" | "branch" => true,
-                "alternates" => chosen_sub.as_deref() == Some("list"),
-                _ => false,
-            };
-            assert_eq!(
-                pointer_layout_permits(&parsed.command),
-                expected,
-                "sample `{}` verdict",
-                argv.join(" ")
-            );
-        }
-
-        assert!(
-            unparseable.is_empty(),
-            "unparseable pointer-layout samples:\n{}",
-            unparseable.join("\n")
-        );
-
-        // AC5 (explicit forms): `branch` only as the bare listing, `alternates`
-        // only as `list`.
-        for (argv, expected) in [
-            (vec!["branch"], true),
-            (vec!["branch", "newbranch"], false),
-            (vec!["branch", "-D", "x"], false),
-            (vec!["branch", "-m", "a", "b"], false),
-            (vec!["alternates", "list"], true),
-            (vec!["alternates", "add", "p"], false),
-            (vec!["alternates", "remove", "p"], false),
-            (vec!["alternates", "prune"], false),
-        ] {
-            let parsed = Cli::try_parse_from(std::iter::once("libra").chain(argv.iter().copied()))
-                .unwrap_or_else(|error| panic!("`{}` must parse: {error}", argv.join(" ")));
-            assert_eq!(
-                pointer_layout_permits(&parsed.command),
-                expected,
-                "`{}` verdict",
-                argv.join(" ")
-            );
-        }
     }
 
     #[test]
@@ -9828,15 +10976,18 @@ mod tests {
 
     #[test]
     fn declined_interactive_table_covers_every_docs_anchor() {
+        assert!(!DECLINED_INTERACTIVE_FLAGS.is_empty());
         assert!(
             DECLINED_INTERACTIVE_FLAGS
                 .iter()
                 .all(|entry| entry.docs_anchor == "D15" || entry.docs_anchor == "D16")
         );
+        // D16 (`rebase -r`) has graduated into a real implementation; remaining
+        // entries are D15 interactive-mode refusals.
         assert!(
             DECLINED_INTERACTIVE_FLAGS
                 .iter()
-                .any(|entry| entry.docs_anchor == "D16")
+                .any(|entry| entry.docs_anchor == "D15")
         );
     }
 
@@ -9859,6 +11010,16 @@ mod tests {
                     && (entry.flags.contains(&"-p") || entry.flags.contains(&"--patch"))
             }),
             "checkout -p/--patch must no longer appear in DECLINED_INTERACTIVE_FLAGS"
+        );
+    }
+
+    #[test]
+    fn declined_interactive_table_omits_commit_interactive_and_patch() {
+        assert!(
+            !DECLINED_INTERACTIVE_FLAGS
+                .iter()
+                .any(|entry| entry.command == "commit"),
+            "commit -p/--patch/--interactive must no longer appear in DECLINED_INTERACTIVE_FLAGS"
         );
     }
 
@@ -10082,6 +11243,21 @@ mod tests {
             ("sparse-view", vec!["libra", "sparse-view", "list"], false),
             ("sparse-view", vec!["libra", "sparse-view", "status"], false),
             ("sparse-view", vec!["libra", "sparse-view", "disable"], true),
+            (
+                "sparse-checkout",
+                vec!["libra", "sparse-checkout", "list"],
+                false,
+            ),
+            (
+                "sparse-checkout",
+                vec!["libra", "sparse-checkout", "check-rules"],
+                false,
+            ),
+            (
+                "sparse-checkout",
+                vec!["libra", "sparse-checkout", "disable"],
+                true,
+            ),
             ("layer", vec!["libra", "layer", "list"], false),
             ("layer", vec!["libra", "layer", "status"], false),
             (
@@ -10147,6 +11323,7 @@ mod tests {
             ("push", vec!["libra", "push"], true),
             ("fast-import", vec!["libra", "fast-import"], true),
             ("write-tree", vec!["libra", "write-tree"], true),
+            ("mktree", vec!["libra", "mktree"], true),
             (
                 "commit-tree",
                 vec!["libra", "commit-tree", "deadbeef"],
@@ -10283,6 +11460,20 @@ mod tests {
             ("index-pack", vec!["libra", "index-pack", "a.pack"], true),
             ("gc", vec!["libra", "gc"], true),
             ("repack", vec!["libra", "repack"], true),
+            ("pack-refs", vec!["libra", "pack-refs"], true),
+            (
+                "commit-graph",
+                vec!["libra", "commit-graph", "verify"],
+                false,
+            ),
+            ("commit-graph", vec!["libra", "commit-graph", "write"], true),
+            ("submodule", vec!["libra", "submodule", "status"], false),
+            ("submodule", vec!["libra", "submodule", "summary"], false),
+            (
+                "submodule",
+                vec!["libra", "submodule", "update", "--init"],
+                true,
+            ),
             ("maintenance", vec!["libra", "maintenance", "run"], true),
             (
                 "file",
@@ -10333,22 +11524,53 @@ mod tests {
             ("ls-tree", vec!["libra", "ls-tree", "HEAD"], false),
             ("ls-remote", vec!["libra", "ls-remote", "origin"], false),
             ("show-ref", vec!["libra", "show-ref"], false),
+            ("show-branch", vec!["libra", "show-branch"], false),
             ("for-each-ref", vec!["libra", "for-each-ref"], false),
             ("rev-parse", vec!["libra", "rev-parse", "HEAD"], false),
             ("rev-list", vec!["libra", "rev-list", "HEAD"], false),
             ("diff", vec!["libra", "diff"], false),
+            (
+                "range-diff",
+                vec!["libra", "range-diff", "HEAD~1...HEAD"],
+                false,
+            ),
             ("diff-tree", vec!["libra", "diff-tree", "HEAD"], false),
             ("diff-index", vec!["libra", "diff-index", "HEAD"], false),
             ("diff-files", vec!["libra", "diff-files"], false),
+            ("diff-pairs", vec!["libra", "diff-pairs", "-z"], false),
             (
                 "merge-base",
                 vec!["libra", "merge-base", "HEAD", "HEAD"],
                 false,
             ),
+            (
+                "merge-tree",
+                vec!["libra", "merge-tree", "main", "topic"],
+                true,
+            ),
+            (
+                "merge-tree",
+                vec![
+                    "libra",
+                    "merge-tree",
+                    "--trivial-merge",
+                    "base",
+                    "main",
+                    "topic",
+                ],
+                false,
+            ),
+            (
+                "checkout-index",
+                vec!["libra", "checkout-index", "-a"],
+                true,
+            ),
+            ("mktag", vec!["libra", "mktag"], true),
             ("fmt-merge-msg", vec!["libra", "fmt-merge-msg"], false),
             ("grep", vec!["libra", "grep", "pat"], false),
             ("blame", vec!["libra", "blame", "a.txt"], false),
             ("describe", vec!["libra", "describe"], false),
+            ("name-rev", vec!["libra", "name-rev", "HEAD"], false),
             ("show", vec!["libra", "show"], false),
             ("shortlog", vec!["libra", "shortlog"], false),
             ("cat-file", vec!["libra", "cat-file", "-t", "HEAD"], false),
@@ -10371,6 +11593,11 @@ mod tests {
             ("archive", vec!["libra", "archive", "HEAD"], false),
             ("format-patch", vec!["libra", "format-patch", "-1"], false),
             ("mailinfo", vec!["libra", "mailinfo", "msg", "patch"], false),
+            (
+                "verify-commit",
+                vec!["libra", "verify-commit", "HEAD"],
+                false,
+            ),
             ("verify-pack", vec!["libra", "verify-pack", "a.idx"], false),
             ("count-objects", vec!["libra", "count-objects"], false),
             ("completions", vec!["libra", "completions", "bash"], false),
@@ -11042,16 +12269,18 @@ mod tests {
             crate::utils::error::StableErrorCode::Unsupported
         );
 
-        // Declined top-level command after root `-c` still resolves to `sparse-checkout`.
+        // `sparse-checkout` after root `-c` now parses as a supported top-level
+        // command (`CSR2-01`), so missing subcommand yields a usage error rather
+        // than `Unsupported`.
         let sc_argv = os_vec(&["libra", "-c", "core.a=1", "sparse-checkout"]);
-        let sc_err = Cli::try_parse_from(sc_argv.clone()).expect_err("sparse-checkout declined");
+        let sc_err = Cli::try_parse_from(sc_argv.clone()).expect_err("sparse-checkout missing sub");
         let sc_classified = classify_parse_error(&sc_argv, &sc_err);
         assert_eq!(
             sc_classified.stable_code(),
-            crate::utils::error::StableErrorCode::Unsupported
+            crate::utils::error::StableErrorCode::CliInvalidArguments
         );
 
-        // Operand spelling `sparse-checkout` must NOT trigger declined top-level error;
+        // Operand spelling `sparse-checkout` must NOT confuse root `-c` parsing;
         // the real subcommand is `status`.
         let status_argv = os_vec(&["libra", "-c", "sparse-checkout", "status", "--bogus"]);
         let status_err = Cli::try_parse_from(status_argv.clone()).expect_err("status --bogus");
@@ -11463,13 +12692,12 @@ mod tests {
         const CANARY: &str = "CANARY_NO_OPEN_14";
 
         // 1. Task-local persistent-config-open observer proves ZERO persistent config
-        // DB opens occur across all five reserved namespaces, including an alias-like
+        // DB opens occur across the reserved namespaces (`include.path` and
+        // `includeIf.*` are now evaluated per `GIC-02`), including an alias-like
         // command name and a nonexistent `-C` directory.
         for (key, extra_args) in [
             ("core.objectformat", &["status"][..]),
             ("upgrade.mode", &["status"][..]),
-            ("include.path", &["my-alias-557"][..]),
-            ("includeIf.onbranch:main.path", &["status"][..]),
             ("auth.token.github", &["auth", "status"][..]),
         ] {
             let override_arg = format!("{key}={CANARY}");
@@ -11544,6 +12772,349 @@ mod tests {
             );
             assert_eq!(opens, 0);
         }
+    }
+
+    fn project_archive_for_test(args: &[&str]) -> command::archive::argv::ArchiveArgvProjection {
+        let raw: Vec<std::ffi::OsString> = args.iter().map(std::ffi::OsString::from).collect();
+        let sub = find_subcommand_index(&raw);
+        command::archive::argv::project_archive_argv(raw, sub)
+    }
+
+    #[test]
+    fn ar03_argv_projection_order() {
+        use command::archive::argv::ArchiveOrderedEvent;
+        let proj = project_archive_for_test(&[
+            "libra",
+            "archive",
+            "--prefix=one/",
+            "--add-file=untracked",
+            "--prefix=two/",
+            "--add-file=dir/untracked",
+            "--prefix=",
+            "HEAD",
+        ]);
+        assert!(proj.is_archive);
+        assert_eq!(
+            proj.events,
+            vec![
+                ArchiveOrderedEvent::Prefix(std::ffi::OsString::from("one/")),
+                ArchiveOrderedEvent::AddFile {
+                    path: std::ffi::OsString::from("untracked"),
+                    prefix: Some(std::ffi::OsString::from("one/")),
+                },
+                ArchiveOrderedEvent::Prefix(std::ffi::OsString::from("two/")),
+                ArchiveOrderedEvent::AddFile {
+                    path: std::ffi::OsString::from("dir/untracked"),
+                    prefix: Some(std::ffi::OsString::from("two/")),
+                },
+                ArchiveOrderedEvent::Prefix(std::ffi::OsString::from("")),
+            ]
+        );
+        assert_eq!(proj.final_tree_prefix, None);
+    }
+
+    #[test]
+    fn ar03_argv_projection_separate_values() {
+        use command::archive::argv::ArchiveOrderedEvent;
+        let proj = project_archive_for_test(&[
+            "libra",
+            "archive",
+            "--prefix",
+            "one/",
+            "--add-file",
+            "untracked",
+            "--prefix",
+            "two/",
+            "--add-virtual-file",
+            "hello:world",
+            "--prefix",
+            "",
+            "HEAD",
+        ]);
+        assert!(proj.is_archive);
+        assert_eq!(
+            proj.events,
+            vec![
+                ArchiveOrderedEvent::Prefix(std::ffi::OsString::from("one/")),
+                ArchiveOrderedEvent::AddFile {
+                    path: std::ffi::OsString::from("untracked"),
+                    prefix: Some(std::ffi::OsString::from("one/")),
+                },
+                ArchiveOrderedEvent::Prefix(std::ffi::OsString::from("two/")),
+                ArchiveOrderedEvent::AddVirtualFile {
+                    spec: std::ffi::OsString::from("hello:world"),
+                    prefix: Some(std::ffi::OsString::from("two/")),
+                },
+                ArchiveOrderedEvent::Prefix(std::ffi::OsString::from("")),
+            ]
+        );
+        assert_eq!(proj.final_tree_prefix, None);
+        // Verify clap accepts the projected argv with separated values cleanly.
+        let parsed = Cli::try_parse_from(&proj.argv).expect("clap should accept projected argv");
+        assert!(matches!(parsed.command, Commands::Archive(_)));
+    }
+
+    #[test]
+    fn ar18_cli_end_of_options_stops_numeric_rewrite() {
+        let proj = project_archive_for_test(&[
+            "libra",
+            "archive",
+            "--format=zip",
+            "HEAD",
+            "--end-of-options",
+            "-0",
+        ]);
+        assert!(proj.is_archive);
+        assert!(proj.saw_end_of_options);
+        assert_eq!(proj.compression_level, None);
+        assert!(!proj.has_compression_level_flag);
+        assert_eq!(
+            proj.post_terminator_positionals,
+            vec![std::ffi::OsString::from("-0")]
+        );
+        let parsed = Cli::try_parse_from(&proj.argv).expect("clap should parse post-marker -0");
+        match parsed.command {
+            Commands::Archive(a) => {
+                assert_eq!(a.compression_level, None);
+                assert_eq!(a.treeish, Some(std::ffi::OsString::from("HEAD")));
+                assert_eq!(a.paths, vec![std::ffi::OsString::from("-0")]);
+            }
+            other => panic!("expected Archive, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn ar05_cli_zero_level() {
+        let proj = project_archive_for_test(&["libra", "archive", "-0", "HEAD"]);
+        assert!(proj.is_archive);
+        assert_eq!(proj.compression_level, Some(0));
+        assert!(proj.has_compression_level_flag);
+        let parsed = Cli::try_parse_from(&proj.argv).expect("clap should parse -0");
+        match parsed.command {
+            Commands::Archive(a) => assert_eq!(a.compression_level, Some(0)),
+            other => panic!("expected Archive, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn ar05_cli_nine_level() {
+        let proj = project_archive_for_test(&["libra", "archive", "-9", "HEAD"]);
+        assert!(proj.is_archive);
+        assert_eq!(proj.compression_level, Some(9));
+        let parsed = Cli::try_parse_from(&proj.argv).expect("clap should parse -9");
+        match parsed.command {
+            Commands::Archive(a) => assert_eq!(a.compression_level, Some(9)),
+            other => panic!("expected Archive, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn ar05_cli_last_numeric_wins() {
+        let proj = project_archive_for_test(&["libra", "archive", "-0", "-9", "-3", "HEAD"]);
+        assert_eq!(proj.compression_level, Some(3));
+        let parsed = Cli::try_parse_from(&proj.argv).expect("clap should parse repeated -N");
+        match parsed.command {
+            Commands::Archive(a) => assert_eq!(a.compression_level, Some(3)),
+            other => panic!("expected Archive, got {other:?}"),
+        }
+
+        let mixed =
+            project_archive_for_test(&["libra", "archive", "--compression-level=9", "-0", "HEAD"]);
+        assert_eq!(mixed.compression_level, Some(0));
+        let parsed_mixed = Cli::try_parse_from(&mixed.argv).expect("clap parses mixed levels");
+        match parsed_mixed.command {
+            Commands::Archive(a) => assert_eq!(a.compression_level, Some(0)),
+            other => panic!("expected Archive, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn ar05_cli_double_dash_stops_numeric_rewrite() {
+        let proj =
+            project_archive_for_test(&["libra", "archive", "--format=zip", "HEAD", "--", "-0"]);
+        assert!(proj.is_archive);
+        assert!(!proj.saw_end_of_options);
+        assert_eq!(proj.compression_level, None);
+        assert!(!proj.has_compression_level_flag);
+        assert_eq!(
+            proj.post_terminator_positionals,
+            vec![std::ffi::OsString::from("-0")]
+        );
+        let parsed = Cli::try_parse_from(&proj.argv).expect("clap should parse post-dash -0");
+        match parsed.command {
+            Commands::Archive(a) => {
+                assert_eq!(a.compression_level, None);
+                assert_eq!(a.treeish, Some(std::ffi::OsString::from("HEAD")));
+                assert_eq!(a.paths, vec![std::ffi::OsString::from("-0")]);
+            }
+            other => panic!("expected Archive, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn pl04_rewrite_short_r_value() {
+        assert_eq!(
+            rewrite_pull_args(os_vec(&["libra", "pull", "-ri", ".", "side"])),
+            os_vec(&["libra", "pull", "--rebase=i", ".", "side"])
+        );
+    }
+
+    #[test]
+    fn pl04_rewrite_bundle_q_then_r() {
+        assert_eq!(
+            rewrite_pull_args(os_vec(&["libra", "pull", "-qri", ".", "side"])),
+            os_vec(&["libra", "pull", "--quiet", "--rebase=i", ".", "side"])
+        );
+    }
+
+    #[test]
+    fn pl04_rewrite_stops_at_double_dash() {
+        let input = os_vec(&["libra", "pull", ".", "side", "--", "-ri"]);
+        assert_eq!(rewrite_pull_args(input.clone()), input);
+    }
+
+    #[test]
+    fn pl04_rewrite_other_commands_untouched() {
+        let input = os_vec(&["libra", "log", "-r1"]);
+        assert_eq!(rewrite_pull_args(input.clone()), input);
+    }
+
+    #[test]
+    fn pl07_rewrite_global_q_then_pull_v() {
+        assert_eq!(
+            rewrite_pull_args(os_vec(&["libra", "-q", "pull", "-v", "../parent"])),
+            os_vec(&["libra", "pull", "--verbose", "../parent"])
+        );
+    }
+
+    #[test]
+    fn pl07_rewrite_qri() {
+        assert_eq!(
+            rewrite_pull_args(os_vec(&["libra", "pull", "-qri", ".", "side"])),
+            os_vec(&["libra", "pull", "--quiet", "--rebase=i", ".", "side"])
+        );
+    }
+
+    #[test]
+    fn pl07_rewrite_after_double_dash_untouched() {
+        let input = os_vec(&["libra", "pull", ".", "side", "--", "-v"]);
+        assert_eq!(rewrite_pull_args(input.clone()), input);
+    }
+
+    #[test]
+    fn pl07_rewrite_other_commands_untouched() {
+        let input = os_vec(&["libra", "fetch", "-q", "-v", "origin"]);
+        assert_eq!(rewrite_pull_args(input.clone()), input);
+    }
+
+    #[test]
+    fn am08_resolve_quiet_cross_layer_and_machine() {
+        let check = |raw: &[&str], expected_quiet: bool| {
+            let argv = os_vec(raw);
+            let parsed = Cli::try_parse_from(argv.clone()).expect("am argv must parse");
+            let Commands::Am(ref am_args) = parsed.command else {
+                panic!("expected Commands::Am for {raw:?}");
+            };
+            let actual =
+                resolve_am_quiet_from_argv(parsed.quiet, parsed.machine, am_args.no_quiet, &argv)
+                    .expect("resolve am quiet");
+            assert_eq!(actual, expected_quiet, "argv={raw:?}");
+        };
+        check(&["libra", "-q", "am", "--no-quiet"], false);
+        check(&["libra", "-C", "/tmp", "-q", "am", "--no-quiet"], false);
+        check(&["libra", "am", "--quiet", "--no-quiet"], false);
+        check(&["libra", "am", "--no-quiet", "--quiet"], true);
+        check(&["libra", "am", "--no-quiet", "-q"], true);
+        check(&["libra", "-q", "am", "--no-quiet", "-q"], true);
+        check(
+            &["libra", "-q", "am", "--no-quiet", "--quiet", "--no-quiet"],
+            false,
+        );
+        check(&["libra", "--machine", "am", "--no-quiet"], true);
+    }
+
+    #[test]
+    fn auto_maintenance_program_override_requires_libra_test_sentinel() {
+        use std::ffi::OsStr;
+
+        let current = std::env::current_exe().expect("current_exe");
+        let custom = OsStr::new("/nonexistent/test-maintenance-program");
+
+        assert_eq!(
+            resolve_auto_maintenance_program_from(None, Some(custom)).expect("no sentinel"),
+            current
+        );
+        assert_eq!(
+            resolve_auto_maintenance_program_from(Some("0"), Some(custom)).expect("zero sentinel"),
+            current
+        );
+        assert_eq!(
+            resolve_auto_maintenance_program_from(Some("1"), Some(OsStr::new("")))
+                .expect("empty override"),
+            current
+        );
+        assert_eq!(
+            resolve_auto_maintenance_program_from(Some("1"), Some(custom))
+                .expect("active sentinel + override"),
+            std::path::PathBuf::from(custom)
+        );
+    }
+
+    #[test]
+    fn auto_maintenance_command_args_forward_repo_context_and_keep_trace_argv_git_compatible() {
+        let overrides = crate::internal::config::CliConfigOverrides::parse_all(&[
+            "gc.auto=1".to_string(),
+            "http.extraHeader=Authorization: Bearer super-secret-token".to_string(),
+            "credential.helper=store".to_string(),
+            "core.sshCommand=evil".to_string(),
+            "maintenance.autoDetach=false".to_string(),
+        ])
+        .expect("parse overrides");
+        let (args, git_args) = build_auto_maintenance_command_args(
+            Some(Path::new("/repo/.libra")),
+            Some(Path::new("/repo")),
+            true,
+            Some(&overrides),
+            false,
+            false,
+        );
+        assert!(
+            args.iter().all(|a| {
+                let s = a.to_string_lossy();
+                !s.contains("super-secret-token")
+                    && !s.contains("extraHeader")
+                    && !s.contains("credential.helper")
+                    && !s.contains("sshCommand")
+            }),
+            "auto-maintenance child argv must never expose non-allowlisted or sensitive -c values: {args:?}"
+        );
+        assert_eq!(
+            git_args,
+            ["maintenance", "run", "--auto", "--no-quiet", "--no-detach"]
+        );
+        let rendered: Vec<String> = args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            rendered,
+            vec![
+                "--git-dir",
+                "/repo/.libra",
+                "--work-tree",
+                "/repo",
+                "--bare",
+                "-c",
+                "gc.auto=1",
+                "-c",
+                "maintenance.autoDetach=false",
+                "maintenance",
+                "run",
+                "--auto",
+                "--no-quiet",
+                "--no-detach",
+            ]
+        );
     }
 }
 

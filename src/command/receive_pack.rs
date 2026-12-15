@@ -348,16 +348,36 @@ pub async fn execute_safe(
         load_advertisement_state(&storage_dir, backend, namespace.as_ref()).await?;
     git_internal::hash::set_hash_kind(hash_kind);
 
+    let hook_config = load_receive_hook_config(&storage_dir, backend).await?;
+    let advertised_nonce = hook_config.nonce_seed.as_deref().map(|seed| {
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        crate::internal::protocol::local_push::generate_cert_nonce(seed, &args.directory, now_secs)
+    });
+
     // Phase 1: emit v0/v1 reference advertisement and flush stdout.
     {
         let stdout = io::stdout();
         let mut out = stdout.lock();
-        write_advertisement(&mut out, hash_kind, &advertised_refs)?;
+        write_advertisement(
+            &mut out,
+            hash_kind,
+            &advertised_refs,
+            advertised_nonce.as_deref(),
+        )?;
     }
 
-    // Phase 2: read bounded command pkt-lines from stdin.
+    // Phase 2: read bounded command pkt-lines (or signed `push-cert` block) from stdin.
     let mut stdin = io::stdin().lock();
-    let Some(parsed) = read_command_section(&mut stdin, hash_kind, namespace.as_ref())? else {
+    let Some(parsed) = read_command_section(
+        &mut stdin,
+        hash_kind,
+        namespace.as_ref(),
+        advertised_nonce.as_deref(),
+    )?
+    else {
         // Immediate EOF or empty flush after advertisement: read-only exit.
         return Ok(());
     };
@@ -421,20 +441,147 @@ pub async fn execute_safe(
         }
     }
 
+    // Phase 4.5: if a push certificate was supplied, persist it as a blob and
+    // verify its nonce + OpenPGP signature, then run target `pre-receive` and
+    // per-ref `update` hooks with `GIT_PUSH_CERT*` env vars.
+    let cert_env = if let Some(ref cert) = parsed.push_cert {
+        Some(
+            crate::internal::protocol::local_push::verify_and_store_push_cert(
+                &storage,
+                hash_kind,
+                &args.directory,
+                cert,
+                hook_config.nonce_seed.as_deref(),
+                hook_config.nonce_slop,
+                hook_config.gpg_program.as_deref(),
+            )
+            .map_err(protocol_err)?,
+        )
+    } else {
+        None
+    };
+
+    let hooks_dir = crate::internal::protocol::local_push::resolve_target_hooks_dir(
+        &storage_dir,
+        hook_config.hooks_path.as_deref(),
+    );
+    let hook_lines: Vec<(String, String, String)> = parsed
+        .commands
+        .iter()
+        .map(|cmd| {
+            (
+                cmd.old_oid.clone(),
+                cmd.new_oid.clone(),
+                cmd.refname.clone(),
+            )
+        })
+        .collect();
+
+    if let Err(reason) = crate::internal::protocol::local_push::run_pre_receive_hook(
+        &storage_dir,
+        &hooks_dir,
+        &hook_lines,
+        cert_env.as_ref(),
+    ) {
+        let statuses: Vec<RefUpdateStatus> = parsed
+            .commands
+            .iter()
+            .map(|cmd| RefUpdateStatus::Ng {
+                refname: cmd.refname.clone(),
+                reason: reason.clone(),
+            })
+            .collect();
+        drop(pack_keep_guard);
+        if parsed.want_report_status {
+            let stdout = io::stdout();
+            let mut out = stdout.lock();
+            write_report_status(&mut out, &statuses)?;
+        }
+        return Ok(());
+    }
+
+    let mut update_allowed_commands = Vec::with_capacity(parsed.commands.len());
+    let mut pre_rejected_statuses: Vec<(usize, RefUpdateStatus)> = Vec::new();
+    let mut allowed_indices: Vec<usize> = Vec::with_capacity(parsed.commands.len());
+    for (idx, cmd) in parsed.commands.iter().enumerate() {
+        match crate::internal::protocol::local_push::run_update_hook(
+            &storage_dir,
+            &hooks_dir,
+            &cmd.refname,
+            &cmd.old_oid,
+            &cmd.new_oid,
+            cert_env.as_ref(),
+        ) {
+            Ok(()) => {
+                allowed_indices.push(idx);
+                update_allowed_commands.push(cmd.clone());
+            }
+            Err(reason) => {
+                pre_rejected_statuses.push((
+                    idx,
+                    RefUpdateStatus::Ng {
+                        refname: cmd.refname.clone(),
+                        reason,
+                    },
+                ));
+            }
+        }
+    }
+
     // Phase 5: re-read live ref state and apply single-ref CAS updates with
     // policy enforcement (while `pack_keep_guard` still pins the pack).
-    let statuses = apply_ref_updates(
-        &storage_dir,
-        backend,
-        namespace.as_ref(),
-        hash_kind,
-        &storage,
-        &parsed.commands,
-    )
-    .await?;
+    let applied_statuses = if update_allowed_commands.is_empty() {
+        Vec::new()
+    } else {
+        apply_ref_updates(
+            &storage_dir,
+            backend,
+            namespace.as_ref(),
+            hash_kind,
+            &storage,
+            &update_allowed_commands,
+        )
+        .await?
+    };
+
+    let mut ordered_statuses: Vec<Option<RefUpdateStatus>> = vec![None; parsed.commands.len()];
+    for (idx, status) in pre_rejected_statuses {
+        if let Some(slot) = ordered_statuses.get_mut(idx) {
+            *slot = Some(status);
+        }
+    }
+    for (idx, status) in allowed_indices.into_iter().zip(applied_statuses) {
+        if let Some(slot) = ordered_statuses.get_mut(idx) {
+            *slot = Some(status);
+        }
+    }
+    let statuses: Vec<RefUpdateStatus> = ordered_statuses.into_iter().flatten().collect();
 
     // Release our `.keep` pin now that all ref updates have completed.
     drop(pack_keep_guard);
+
+    // Run `post-receive` hook for refs that succeeded.
+    let succeeded_lines: Vec<(String, String, String)> = parsed
+        .commands
+        .iter()
+        .zip(statuses.iter())
+        .filter_map(|(cmd, status)| match status {
+            RefUpdateStatus::Ok(_) => Some((
+                cmd.old_oid.clone(),
+                cmd.new_oid.clone(),
+                cmd.refname.clone(),
+            )),
+            RefUpdateStatus::Ng { .. } => None,
+        })
+        .collect();
+    if !succeeded_lines.is_empty() {
+        crate::internal::protocol::local_push::run_post_receive_hook(
+            &storage_dir,
+            &hooks_dir,
+            &succeeded_lines,
+            cert_env.as_ref(),
+        );
+    }
 
     // Phase 6: emit `report-status` using the client's unprefixed refnames.
     if parsed.want_report_status {
@@ -446,24 +593,107 @@ pub async fn execute_safe(
     Ok(())
 }
 
+struct ReceiveHookConfig {
+    nonce_seed: Option<String>,
+    nonce_slop: Option<u64>,
+    gpg_program: Option<String>,
+    hooks_path: Option<String>,
+}
+
+async fn load_receive_hook_config(
+    storage_dir: &Path,
+    backend: StorageBackendKind,
+) -> CliResult<ReceiveHookConfig> {
+    match backend {
+        StorageBackendKind::Redb => {
+            let cs = crate::storage::runtime::open_repo_config_store_read_only(storage_dir)
+                .await
+                .map_err(|err| db_err("open target config store", err))?;
+            let nonce_seed = ConfigKv::get_with_store(&*cs, "receive.certNonceSeed")
+                .await
+                .ok()
+                .flatten()
+                .map(|e| e.value);
+            let nonce_slop = ConfigKv::get_with_store(&*cs, "receive.certNonceSlop")
+                .await
+                .ok()
+                .flatten()
+                .and_then(|e| e.value.trim().parse::<u64>().ok());
+            let gpg_program = ConfigKv::get_with_store(&*cs, "gpg.program")
+                .await
+                .ok()
+                .flatten()
+                .map(|e| e.value);
+            let hooks_path = ConfigKv::get_with_store(&*cs, "core.hooksPath")
+                .await
+                .ok()
+                .flatten()
+                .map(|e| e.value);
+            Ok(ReceiveHookConfig {
+                nonce_seed,
+                nonce_slop,
+                gpg_program,
+                hooks_path,
+            })
+        }
+        StorageBackendKind::Sqlite => {
+            let db_path = storage_dir.join("libra.db");
+            let db = crate::internal::db::get_db_conn_instance_for_path(&db_path)
+                .await
+                .map_err(|err| db_err("open target database", err))?;
+            let nonce_seed = ConfigKv::get_with_conn(&db, "receive.certNonceSeed")
+                .await
+                .ok()
+                .flatten()
+                .map(|e| e.value);
+            let nonce_slop = ConfigKv::get_with_conn(&db, "receive.certNonceSlop")
+                .await
+                .ok()
+                .flatten()
+                .and_then(|e| e.value.trim().parse::<u64>().ok());
+            let gpg_program = ConfigKv::get_with_conn(&db, "gpg.program")
+                .await
+                .ok()
+                .flatten()
+                .map(|e| e.value);
+            let hooks_path = ConfigKv::get_with_conn(&db, "core.hooksPath")
+                .await
+                .ok()
+                .flatten()
+                .map(|e| e.value);
+            Ok(ReceiveHookConfig {
+                nonce_seed,
+                nonce_slop,
+                gpg_program,
+                hooks_path,
+            })
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Wire framing helpers
 // ---------------------------------------------------------------------------
 
-fn advertised_capabilities(hash_kind: HashKind) -> String {
-    format!(
+fn advertised_capabilities(hash_kind: HashKind, push_cert_nonce: Option<&str>) -> String {
+    let mut caps = format!(
         "report-status delete-refs object-format={}",
         hash_kind.as_str()
-    )
+    );
+    if let Some(nonce) = push_cert_nonce {
+        caps.push_str(&format!(" push-cert={nonce}"));
+    }
+    caps
 }
 
 fn write_advertisement(
     out: &mut impl Write,
     hash_kind: HashKind,
     refs: &[(String, String)],
+    push_cert_nonce: Option<&str>,
 ) -> CliResult<()> {
     let mut buf = BytesMut::new();
-    let caps = advertised_capabilities(hash_kind);
+    let caps = advertised_capabilities(hash_kind, push_cert_nonce);
     if refs.is_empty() {
         let zero = ObjectHash::zero_str(hash_kind);
         add_pkt_line_string(&mut buf, format!("{zero} capabilities^{{}}\0{caps}\n"));
@@ -528,6 +758,7 @@ fn write_unpack_failure_status(
 struct ParsedCommandSection {
     commands: Vec<UpdateCommand>,
     want_report_status: bool,
+    push_cert: Option<crate::internal::protocol::local_push::LocalPushCert>,
 }
 
 enum PktReadOutcome {
@@ -590,10 +821,56 @@ fn is_valid_wire_oid(oid: &str, hash_kind: HashKind, zero_oid: &str) -> bool {
         && crate::internal::object_format::parse_hex_for_kind(hash_kind, oid).is_ok()
 }
 
+fn parse_one_update_command(
+    cmd_line: &str,
+    hash_kind: HashKind,
+    zero_oid: &str,
+    namespace: Option<&GitNamespace>,
+    seen_refs: &mut HashSet<String>,
+) -> CliResult<UpdateCommand> {
+    let parts: Vec<&str> = cmd_line.split(' ').collect();
+    if parts.len() != 3 {
+        return Err(protocol_err(format!(
+            "malformed receive-pack command '{cmd_line}': expected '<old-oid> <new-oid> <refname>'"
+        )));
+    }
+    let (old_oid, new_oid, refname) = (parts[0], parts[1], parts[2]);
+    if !is_valid_wire_oid(old_oid, hash_kind, zero_oid)
+        || !is_valid_wire_oid(new_oid, hash_kind, zero_oid)
+    {
+        return Err(protocol_err(format!(
+            "malformed object id in receive-pack command '{cmd_line}'"
+        )));
+    }
+    if old_oid == zero_oid && new_oid == zero_oid {
+        return Err(protocol_err(format!(
+            "malformed receive-pack command '{cmd_line}': both old and new OIDs are zero"
+        )));
+    }
+    if namespace.is_none() && !refname.starts_with("refs/") {
+        return Err(protocol_err(format!(
+            "invalid receive-pack refname '{refname}': refname must start with 'refs/'"
+        )));
+    }
+    namespace::validate_namespaced_refname(refname).map_err(|err| protocol_err(err.to_string()))?;
+    if !seen_refs.insert(refname.to_string()) {
+        return Err(protocol_err(format!(
+            "duplicate ref '{refname}' in receive-pack command list"
+        )));
+    }
+    Ok(UpdateCommand {
+        old_oid: old_oid.to_string(),
+        new_oid: new_oid.to_string(),
+        refname: refname.to_string(),
+        zero_oid: zero_oid.to_string(),
+    })
+}
+
 fn read_command_section(
     input: &mut impl Read,
     hash_kind: HashKind,
     namespace: Option<&GitNamespace>,
+    advertised_nonce: Option<&str>,
 ) -> CliResult<Option<ParsedCommandSection>> {
     let zero_oid = ObjectHash::zero_str(hash_kind);
     let expected_obj_fmt_cap = format!("object-format={}", hash_kind.as_str());
@@ -619,6 +896,7 @@ fn read_command_section(
                 return Ok(Some(ParsedCommandSection {
                     commands,
                     want_report_status,
+                    push_cert: None,
                 }));
             }
             PktReadOutcome::Data(payload) => {
@@ -653,7 +931,13 @@ fn read_command_section(
                     for token in cap_str.trim_end_matches(['\r', '\n']).split_whitespace() {
                         if token == "report-status" {
                             want_report_status = true;
-                        } else if token == "delete-refs" || token == expected_obj_fmt_cap {
+                        } else if token == "delete-refs"
+                            || token == expected_obj_fmt_cap
+                            || token == "quiet"
+                            || token.starts_with("agent=")
+                            || (advertised_nonce.is_some()
+                                && (token == "push-cert" || token.starts_with("push-cert=")))
+                        {
                             // Advertised capability accepted.
                         } else {
                             return Err(protocol_err(format!(
@@ -666,44 +950,110 @@ fn read_command_section(
                 let cmd_str = std::str::from_utf8(cmd_bytes)
                     .map_err(|_| protocol_err("non-UTF-8 command line in receive-pack"))?;
                 let cmd_line = cmd_str.trim_end_matches('\n');
-                let parts: Vec<&str> = cmd_line.split(' ').collect();
-                if parts.len() != 3 {
-                    return Err(protocol_err(format!(
-                        "malformed receive-pack command '{cmd_line}': expected '<old-oid> <new-oid> <refname>'"
-                    )));
-                }
-                let (old_oid, new_oid, refname) = (parts[0], parts[1], parts[2]);
-                if !is_valid_wire_oid(old_oid, hash_kind, &zero_oid)
-                    || !is_valid_wire_oid(new_oid, hash_kind, &zero_oid)
-                {
-                    return Err(protocol_err(format!(
-                        "malformed object id in receive-pack command '{cmd_line}'"
-                    )));
-                }
-                if old_oid == zero_oid && new_oid == zero_oid {
-                    return Err(protocol_err(format!(
-                        "malformed receive-pack command '{cmd_line}': both old and new OIDs are zero"
-                    )));
-                }
-                if namespace.is_none() && !refname.starts_with("refs/") {
-                    return Err(protocol_err(format!(
-                        "invalid receive-pack refname '{refname}': refname must start with 'refs/'"
-                    )));
-                }
-                namespace::validate_namespaced_refname(refname)
-                    .map_err(|err| protocol_err(err.to_string()))?;
-                if !seen_refs.insert(refname.to_string()) {
-                    return Err(protocol_err(format!(
-                        "duplicate ref '{refname}' in receive-pack command list"
-                    )));
+
+                // Signed push certificate block (`push-cert\0<caps>` ... `push-cert-end\n` `0000`).
+                if is_first && cmd_line == "push-cert" {
+                    if advertised_nonce.is_none() {
+                        return Err(protocol_err(
+                            "client sent push-cert when server did not advertise it",
+                        ));
+                    }
+                    let mut in_header = true;
+                    let mut in_signature = false;
+                    let mut cert_body = String::new();
+                    let mut signature = String::new();
+                    let mut got_nonce: Option<String> = None;
+
+                    loop {
+                        match read_one_pkt_line(input)? {
+                            PktReadOutcome::Eof => {
+                                return Err(protocol_err(
+                                    "unexpected EOF inside receive-pack push-cert",
+                                ));
+                            }
+                            PktReadOutcome::Flush => {
+                                return Err(protocol_err(
+                                    "unexpected flush-pkt before push-cert-end",
+                                ));
+                            }
+                            PktReadOutcome::Data(cert_pkt) => {
+                                total_bytes = total_bytes.saturating_add(cert_pkt.len());
+                                if total_bytes > MAX_COMMAND_SECTION_BYTES {
+                                    return Err(protocol_err(format!(
+                                        "receive-pack command section exceeds {MAX_COMMAND_SECTION_BYTES}-byte limit"
+                                    )));
+                                }
+                                let line_str = std::str::from_utf8(&cert_pkt)
+                                    .map_err(|_| protocol_err("non-UTF-8 line inside push-cert"))?;
+                                if line_str.trim_end_matches('\n') == "push-cert-end" {
+                                    break;
+                                }
+                                if !in_signature
+                                    && line_str.starts_with("-----BEGIN PGP SIGNATURE-----")
+                                {
+                                    in_signature = true;
+                                }
+                                if in_signature {
+                                    signature.push_str(line_str);
+                                } else {
+                                    cert_body.push_str(line_str);
+                                    let trimmed = line_str.trim_end_matches('\n');
+                                    if in_header {
+                                        if trimmed.is_empty() {
+                                            in_header = false;
+                                        } else if let Some(nonce_val) =
+                                            trimmed.strip_prefix("nonce ")
+                                        {
+                                            got_nonce = Some(nonce_val.to_string());
+                                        }
+                                    } else if !trimmed.is_empty() {
+                                        if commands.len() >= MAX_COMMAND_COUNT {
+                                            return Err(protocol_err(format!(
+                                                "receive-pack command count exceeds {MAX_COMMAND_COUNT} limit"
+                                            )));
+                                        }
+                                        commands.push(parse_one_update_command(
+                                            trimmed,
+                                            hash_kind,
+                                            &zero_oid,
+                                            namespace,
+                                            &mut seen_refs,
+                                        )?);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // Consume trailing flush-pkt terminating the command section.
+                    match read_one_pkt_line(input)? {
+                        PktReadOutcome::Flush => {}
+                        PktReadOutcome::Eof if commands.is_empty() => return Ok(None),
+                        _ => {
+                            return Err(protocol_err("expected flush-pkt after push-cert-end"));
+                        }
+                    }
+                    if commands.is_empty() {
+                        return Ok(None);
+                    }
+                    return Ok(Some(ParsedCommandSection {
+                        commands,
+                        want_report_status,
+                        push_cert: Some(crate::internal::protocol::local_push::LocalPushCert {
+                            cert_body,
+                            signature,
+                            nonce: got_nonce,
+                            advertised_nonce: advertised_nonce.map(str::to_string),
+                        }),
+                    }));
                 }
 
-                commands.push(UpdateCommand {
-                    old_oid: old_oid.to_string(),
-                    new_oid: new_oid.to_string(),
-                    refname: refname.to_string(),
-                    zero_oid: zero_oid.clone(),
-                });
+                commands.push(parse_one_update_command(
+                    cmd_line,
+                    hash_kind,
+                    &zero_oid,
+                    namespace,
+                    &mut seen_refs,
+                )?);
             }
         }
     }

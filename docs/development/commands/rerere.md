@@ -43,3 +43,4 @@
 
 - 改进本命令前先阅读 [docs/development/commands/_general.md](_general.md)。
 - diff 与回放必须继续复用 `diffy`；回放只能在三方合并 clean 时写回，任何冲突都必须保留当前工作树字节不变。
+- 2026-12-08（Wave AG `DFP-01` / `#529`）：采用原生 `.libra/rr-cache` 存储与自动更新/清理，并接入 `am -3` 冲突记录/回放（`TC-0076`/`0096`/`0107`）。

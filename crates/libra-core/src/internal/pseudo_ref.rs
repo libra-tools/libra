@@ -169,6 +169,13 @@ impl WorktreePseudoRefs {
     /// `--continue` that treats an unreadable sequence as "nothing in
     /// progress" would start a second one over the first.
     pub async fn resolve(&self, which: PseudoRef) -> Result<Option<ResolvedPseudoRef>, String> {
+        if let Some(oid) = read_explicit_pseudo_ref_for_scope(&self.scope, which).await? {
+            return Ok(Some(ResolvedPseudoRef {
+                name: which.name(),
+                oid,
+                source: "pseudo_reference",
+            }));
+        }
         match which {
             PseudoRef::OrigHead => self.orig_head().await,
             PseudoRef::MergeHead => Ok(self.merge_head()?),
@@ -209,11 +216,31 @@ impl WorktreePseudoRefs {
         // it is the only answer that cannot mislead a `--continue`.
         let mut found: Vec<ResolvedPseudoRef> = Vec::new();
         if let Some(state) = crate::internal::sequencer::load_for_scope(&self.scope).await? {
-            found.push(ResolvedPseudoRef {
-                name: PseudoRef::OrigHead.name(),
-                oid: state.head_orig,
-                source: "sequence_state",
-            });
+            let trimmed = state.head_orig.trim();
+            // SAA-06: an unborn-start sequence encodes `head_orig = None` as
+            // an all-zero OID; suppress it so `ORIG_HEAD` never projects a
+            // synthetic null object id.
+            if !trimmed.is_empty() && !trimmed.bytes().all(|b| b == b'0') {
+                found.push(ResolvedPseudoRef {
+                    name: PseudoRef::OrigHead.name(),
+                    oid: state.head_orig,
+                    source: "sequence_state",
+                });
+            }
+        } else if let Some(am_state) =
+            crate::internal::sequencer::load_am_for_scope(&self.scope).await?
+        {
+            let trimmed = am_state.head_orig.trim();
+            // SAA-10: a paused `am` session projects `ORIG_HEAD` when started
+            // from a born commit, and suppresses all-zero `head_orig` on unborn
+            // starts without raising `unknown sequence kind 'am'`.
+            if !trimmed.is_empty() && !trimmed.bytes().all(|b| b == b'0') {
+                found.push(ResolvedPseudoRef {
+                    name: PseudoRef::OrigHead.name(),
+                    oid: am_state.head_orig,
+                    source: "sequence_state",
+                });
+            }
         }
         if let Some(oid) = read_rebase_row_for_scope(&self.scope)
             .await?
@@ -404,6 +431,40 @@ impl WorktreePseudoRefs {
             source: "FETCH_HEAD (advertised head; libra fetch designates no merge target)",
         }))
     }
+
+    /// Resolve ALL mergeable entries in `FETCH_HEAD` in file order (CFP-25 / `#1000`).
+    ///
+    /// Returns every line whose second tab-separated field is empty
+    /// (`<oid>\t\t<desc>`), excluding `not-for-merge` entries. Preserves
+    /// single-entry [`WorktreePseudoRefs::resolve`] (`rev-parse FETCH_HEAD`)
+    /// compatibility while enabling `merge FETCH_HEAD` to expand multiple
+    /// fetched heads into an octopus merge.
+    pub fn resolve_fetch_head_all_mergeable(&self) -> Result<Vec<ResolvedPseudoRef>, String> {
+        let path = self.gitdir()?.join("FETCH_HEAD");
+        let contents = match std::fs::read_to_string(&path) {
+            Ok(contents) => contents,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => {
+                return Err(format!("cannot read '{}': {error}", path.display()));
+            }
+        };
+        let mut entries = Vec::new();
+        for line in contents.lines() {
+            let mut fields = line.split('\t');
+            let Some(oid) = fields.next().map(str::trim).filter(|oid| !oid.is_empty()) else {
+                continue;
+            };
+            let mergeable = fields.next().is_none_or(|flag| flag.trim().is_empty());
+            if mergeable {
+                entries.push(ResolvedPseudoRef {
+                    name: PseudoRef::FetchHead.name(),
+                    oid: oid.to_string(),
+                    source: "FETCH_HEAD",
+                });
+            }
+        }
+        Ok(entries)
+    }
 }
 
 /// Exactly one store may define a pseudo-ref in one scope.
@@ -520,6 +581,47 @@ fn read_revert_state_for_pseudo_refs(
     let state: PseudoRefRevertState = serde_json::from_str(&data)
         .map_err(|error| format!("failed to parse {}: {error}", path.display()))?;
     Ok(Some((state.orig_head, state.reverted_commit)))
+}
+
+async fn read_explicit_pseudo_ref_for_scope(
+    scope: &WorktreeScope,
+    which: PseudoRef,
+) -> Result<Option<String>, String> {
+    use sea_orm::{ConnectionTrait, DbBackend, Statement};
+
+    match crate::storage::runtime::detect_current_repo_backend().map_err(|e| e.to_string())? {
+        crate::storage::StorageBackendKind::Redb => {
+            let store = crate::storage::runtime::open_current_git_store_read_only()
+                .await
+                .map_err(|e| format!("failed to open git store: {e}"))?;
+            store
+                .get_pseudo_ref(which.name(), scope.worktree_id())
+                .await
+                .map_err(|e| format!("failed to load pseudo_reference: {e}"))
+        }
+        crate::storage::StorageBackendKind::Sqlite => {
+            let db = crate::internal::sequencer::request_db_checked().await?;
+            let stmt = Statement::from_sql_and_values(
+                DbBackend::Sqlite,
+                "SELECT target_oid FROM pseudo_reference WHERE name = ? AND COALESCE(worktree_id, '') = ? LIMIT 1;",
+                [which.name().into(), scope.storage_key().into()],
+            );
+            let row = match db.query_one_raw(stmt).await {
+                Ok(row) => row,
+                Err(err) if err.to_string().contains("no such table: pseudo_reference") => {
+                    return Ok(None);
+                }
+                Err(err) => return Err(format!("failed to load pseudo_reference: {err}")),
+            };
+            let Some(row) = row else {
+                return Ok(None);
+            };
+            let target_oid: String = row
+                .try_get_by_index(0)
+                .map_err(|e| format!("failed to read pseudo_reference target_oid: {e}"))?;
+            Ok(Some(target_oid))
+        }
+    }
 }
 
 async fn read_rebase_row_for_scope(
@@ -1273,5 +1375,60 @@ mod tests {
             .expect("resolve FETCH_HEAD")
             .expect("fallback advertised head should resolve");
         assert_eq!(resolved.oid, "4444444444444444444444444444444444444444");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(cwd, env)]
+    async fn fetch_head_all_mergeable_filters_not_for_merge_and_preserves_order() {
+        let repo = tempfile::tempdir().expect("repo");
+        let _cd = crate::utils::test::ChangeDirGuard::new(repo.path());
+        crate::utils::test::setup_with_new_libra_in(repo.path()).await;
+
+        let pseudo = WorktreePseudoRefs::new(WorktreeScope::Main);
+        assert!(
+            pseudo
+                .resolve_fetch_head_all_mergeable()
+                .expect("missing FETCH_HEAD")
+                .is_empty()
+        );
+
+        let fetch_head = repo
+            .path()
+            .join(crate::utils::util::ROOT_DIR)
+            .join("FETCH_HEAD");
+        std::fs::write(
+            &fetch_head,
+            concat!(
+                "1111111111111111111111111111111111111111\tnot-for-merge\tbranch 'main' of origin\n",
+                "2222222222222222222222222222222222222222\t\tbranch 'left' of .\n",
+                "3333333333333333333333333333333333333333\tnot-for-merge\ttag 'v1.0' of .\n",
+                "4444444444444444444444444444444444444444\t\tbranch 'right' of .\n",
+            ),
+        )
+        .expect("write FETCH_HEAD");
+
+        let mergeable = pseudo
+            .resolve_fetch_head_all_mergeable()
+            .expect("resolve all mergeable");
+        let oids: Vec<&str> = mergeable.iter().map(|entry| entry.oid.as_str()).collect();
+        assert_eq!(
+            oids,
+            vec![
+                "2222222222222222222222222222222222222222",
+                "4444444444444444444444444444444444444444",
+            ]
+        );
+
+        std::fs::write(
+            &fetch_head,
+            "1111111111111111111111111111111111111111\tnot-for-merge\tbranch 'main' of origin\n",
+        )
+        .expect("write only not-for-merge");
+        assert!(
+            pseudo
+                .resolve_fetch_head_all_mergeable()
+                .expect("only not-for-merge")
+                .is_empty()
+        );
     }
 }

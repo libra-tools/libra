@@ -721,6 +721,74 @@ pub(crate) fn rename_file_at_replacing(
     )
 }
 
+/// Rename a single child entry (regular file, directory, or symlink/reparse leaf)
+/// strictly relative to already-pinned, non-reparse `source_parent` and
+/// `destination_parent` directory handles via `NtSetInformationFile(FileRenameInformation)`.
+///
+/// Opens `source_name` with `FILE_OPEN_REPARSE_POINT` so a tracked symlink leaf
+/// itself is moved without following its target, while both parent handles are
+/// verified to be ordinary non-reparse directories.
+pub fn rename_entry_beneath_parents(
+    source_parent: &File,
+    source_name: &OsStr,
+    destination_parent: &File,
+    destination_name: &OsStr,
+    replace: bool,
+) -> io::Result<()> {
+    validate_component(source_name)?;
+    validate_component(destination_name)?;
+    let source_parent_info = information(source_parent)?;
+    if source_parent_info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0
+        || source_parent_info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    {
+        return Err(invalid(
+            "rename source parent must be an ordinary pinned directory",
+        ));
+    }
+    let destination_info = information(destination_parent)?;
+    if destination_info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0
+        || destination_info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    {
+        return Err(invalid(
+            "rename destination must be an ordinary pinned directory",
+        ));
+    }
+    let source = open_relative_handle(
+        source_parent,
+        source_name,
+        FILE_READ_ATTRIBUTES | DELETE,
+        FILE_OPEN,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        null(),
+        0,
+        false,
+    )?;
+    let name: Vec<_> = destination_name.encode_wide().collect();
+    let length = std::mem::size_of::<FILE_RENAME_INFORMATION>() + name.len() * 2;
+    let mut buffer = vec![0usize; length.div_ceil(std::mem::size_of::<usize>())];
+    let info = buffer.as_mut_ptr().cast::<FILE_RENAME_INFORMATION>();
+    let mut status_block = IO_STATUS_BLOCK::default();
+    // SAFETY: `buffer` is `usize`-aligned and sized for `FILE_RENAME_INFORMATION`
+    // plus `name`; `source` and `destination_parent` remain live for the call.
+    let status = unsafe {
+        (*info).Anonymous.ReplaceIfExists = replace;
+        (*info).RootDirectory = destination_parent.as_raw_handle();
+        (*info).FileNameLength = (name.len() * 2) as u32;
+        std::ptr::copy_nonoverlapping(name.as_ptr(), (*info).FileName.as_mut_ptr(), name.len());
+        NtSetInformationFile(
+            source.as_raw_handle(),
+            &mut status_block,
+            info.cast(),
+            length as u32,
+            FileRenameInformation,
+        )
+    };
+    if status < 0 {
+        return Err(nt_error(status));
+    }
+    Ok(())
+}
+
 fn rename_entry_kind_at(
     source_parent: &File,
     source_name: &OsStr,

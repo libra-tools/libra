@@ -373,8 +373,8 @@ async fn hash_object_partial_write_failure_still_reports_pending_index_repair() 
     assert_eq!(report.error_code, "LBR-IO-001");
     assert!(human.contains("failed to read 'missing.txt'"));
     assert!(
-        human.contains("durable repair queue"),
-        "the primary error must retain the repair warning: {human}"
+        !human.contains("durable repair queue"),
+        "failed command must keep its primary CLI error envelope free of post-envelope drain warnings: {human}"
     );
 
     let marker = repo
@@ -382,6 +382,16 @@ async fn hash_object_partial_write_failure_still_reports_pending_index_repair() 
         .join(".libra/object-index-repair")
         .join("fe4f02ad058b43f6ed467fdf65b935107529564b.blob.json");
     assert!(marker.is_file(), "failed indexing must remain repairable");
+    let blocked_sync = run_libra_command(&["cloud", "sync"], repo.path());
+    assert_eq!(blocked_sync.status.code(), Some(128));
+    let (sync_human, sync_report) = parse_cli_error_stderr(&blocked_sync.stderr);
+    assert_eq!(sync_report.error_code, "LBR-IO-002");
+    assert!(
+        sync_human.contains(
+            "cannot run this operation while durable local object-index repair is pending"
+        ),
+        "cloud sync must fail closed while partial-write repair is pending: {sync_human}"
+    );
     set_object_index_write_rejection(repo.path(), false).await;
     assert_cli_success(
         &run_libra_command(&["status", "--short"], repo.path()),

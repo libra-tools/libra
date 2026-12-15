@@ -131,12 +131,95 @@ impl GrepMatcher {
     }
 }
 
+/// Translate the body of a POSIX BRE/ERE bracket expression (`[...]`) into
+/// syntax accepted by Rust's `regex` crate.
+///
+/// In POSIX BRE and ERE, backslash (`\`) is a literal character inside `[...]`
+/// (never an escape sequence, so `[\d]` is the 2-character set `{\, d}`, not
+/// PCRE digits), a leading `]` immediately after `[` or `[^` is a literal `]`,
+/// and POSIX classes such as `[:digit:]` are preserved verbatim. Rust's `regex`
+/// crate treats `\`, nested `[`, and doubled `--`/`&&`/`~~` specially inside
+/// character classes, so this helper escapes them to match POSIX semantics.
+fn escape_posix_bracket_body(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    out: &mut String,
+) {
+    if chars.next_if_eq(&'^').is_some() {
+        out.push('^');
+    }
+    if chars.next_if_eq(&']').is_some() {
+        out.push_str(r"\]");
+    }
+    while let Some(ch) = chars.next() {
+        match ch {
+            ']' => {
+                out.push(']');
+                return;
+            }
+            '\\' => {
+                out.push_str(r"\\");
+            }
+            '[' => {
+                if let Some(&marker @ (':' | '.' | '=')) = chars.peek() {
+                    out.push('[');
+                    out.push(marker);
+                    let _ = chars.next();
+                    while let Some(inner) = chars.next() {
+                        out.push(inner);
+                        if inner == marker && chars.next_if_eq(&']').is_some() {
+                            out.push(']');
+                            break;
+                        }
+                    }
+                } else {
+                    out.push_str(r"\[");
+                }
+            }
+            '-' if chars.peek() == Some(&'-') => {
+                out.push_str(r"\-");
+            }
+            '&' if chars.peek() == Some(&'&') => {
+                out.push_str(r"\&");
+            }
+            '~' if chars.peek() == Some(&'~') => {
+                out.push_str(r"\~");
+            }
+            other => out.push(other),
+        }
+    }
+}
+
+/// Translate POSIX extended regex to Rust `regex` syntax by preserving POSIX
+/// bracket expression rules (notably literal `\` inside `[...]`, so `[\d]` and
+/// `[\w]` are character sets rather than PCRE shorthand classes).
+pub fn posix_ere_to_rust_regex(pattern: &str) -> String {
+    let mut out = String::with_capacity(pattern.len());
+    let mut chars = pattern.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' => {
+                out.push('\\');
+                if let Some(next) = chars.next() {
+                    out.push(next);
+                }
+            }
+            '[' => {
+                out.push('[');
+                escape_posix_bracket_body(&mut chars, &mut out);
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 /// Translate POSIX basic regex to the extended dialect the `regex` crate
-/// speaks: unescaped ERE operators become escaped literals, while the BRE
-/// escaped forms (`\(`, `\+`, …) become their ERE operators.
+/// speaks: unescaped ERE operators outside bracket expressions become escaped
+/// literals, the BRE escaped forms (`\(`, `\+`, …) become their ERE operators,
+/// and POSIX bracket expressions (`[...]`) treat `\` as a literal character.
 pub fn bre_to_ere(pattern: &str) -> String {
     let mut out = String::with_capacity(pattern.len());
-    let mut chars = pattern.chars();
+    let mut chars = pattern.chars().peekable();
     while let Some(ch) = chars.next() {
         match ch {
             '\\' => match chars.next() {
@@ -147,6 +230,10 @@ pub fn bre_to_ere(pattern: &str) -> String {
                 }
                 None => out.push('\\'),
             },
+            '[' => {
+                out.push('[');
+                escape_posix_bracket_body(&mut chars, &mut out);
+            }
             '(' | ')' | '{' | '}' | '+' | '?' | '|' => {
                 out.push('\\');
                 out.push(ch);
@@ -182,33 +269,195 @@ pub fn resolve_pattern_type(
 /// Check if a Perl regex contains constructs not supported by fancy-regex
 /// (ADR-LG-09).
 fn check_unsupported_pcre_syntax(pattern: &str) -> Option<&'static str> {
-    // 1. Unescaped \K (reset match start / keepout).
-    let mut in_escape = false;
-    for ch in pattern.chars() {
-        if in_escape {
-            if ch == 'K' {
-                return Some(r"\K");
+    let bytes = pattern.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    let mut in_class = false;
+    let mut in_quote = false;
+    // Track extended-mode (`(?x)`) scope across parentheses so `# ...\n`
+    // comments active under `(?x)` / `(?x:...)` are skipped without leaking
+    // past the enclosing group or `(?-x)`.
+    let mut current_x = false;
+    let mut x_stack: Vec<bool> = Vec::new();
+
+    while i < len {
+        if in_quote {
+            if bytes[i] == b'\\' && i + 1 < len && bytes[i + 1] == b'E' {
+                in_quote = false;
+                i += 2;
+            } else {
+                i += 1;
             }
-            in_escape = false;
-        } else if ch == '\\' {
-            in_escape = true;
+            continue;
         }
-    }
 
-    // 2. (*VERB) constructs, e.g. (*FAIL), (*ACCEPT), (*SKIP).
-    if pattern.contains("(*") {
-        return Some("(*VERB)");
-    }
-
-    // 3. PCRE recursion: (?R), (?0), (?1), (?P>name).
-    if let Some(idx) = pattern.find("(?") {
-        let rest = &pattern[idx + 2..];
-        if rest.starts_with('R')
-            || rest.starts_with('P')
-            || rest.chars().next().is_some_and(|c| c.is_ascii_digit())
-        {
-            return Some("recursion");
+        if bytes[i] == b'\\' {
+            if i + 1 < len {
+                let next = bytes[i + 1];
+                if next == b'Q' {
+                    in_quote = true;
+                } else if !in_class && next == b'K' {
+                    // 1. Unescaped `\K` outside character classes and `\Q...\E`.
+                    return Some(r"\K");
+                }
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
         }
+
+        if in_class {
+            if bytes[i] == b'[' && i + 1 < len && matches!(bytes[i + 1], b':' | b'.' | b'=') {
+                let delim = bytes[i + 1];
+                let mut j = i + 2;
+                let mut closed_at = None;
+                while j + 1 < len {
+                    if bytes[j] == delim && bytes[j + 1] == b']' {
+                        closed_at = Some(j + 2);
+                        break;
+                    }
+                    j += 1;
+                }
+                if let Some(next_i) = closed_at {
+                    i = next_i;
+                    continue;
+                }
+            }
+            if bytes[i] == b']' {
+                in_class = false;
+            }
+            i += 1;
+            continue;
+        }
+
+        if current_x && bytes[i] == b'#' {
+            // Extended-mode line comment `# ...\n` runs until newline or EOF.
+            match bytes[i + 1..].iter().position(|&b| b == b'\n') {
+                Some(nl_rel) => i = i + 1 + nl_rel + 1,
+                None => break,
+            }
+            continue;
+        }
+
+        if bytes[i] == b'[' {
+            in_class = true;
+            i += 1;
+            // Leading `^` negates the class; a `]` immediately after `[` or `[^`
+            // is a literal class member rather than closing the class.
+            if i < len && bytes[i] == b'^' {
+                i += 1;
+            }
+            if i < len && bytes[i] == b']' {
+                i += 1;
+            }
+            continue;
+        }
+
+        if bytes[i] == b')' {
+            if let Some(prev_x) = x_stack.pop() {
+                current_x = prev_x;
+            }
+            i += 1;
+            continue;
+        }
+
+        if bytes[i] == b'(' {
+            if i + 1 < len {
+                match bytes[i + 1] {
+                    // 2. `(*VERB)` constructs outside escapes, comments, and
+                    //    character classes, e.g. `(*FAIL)`, `(*ACCEPT)`, `(*SKIP)`.
+                    b'*' => return Some("(*VERB)"),
+                    b'?' => {
+                        let rest = &bytes[i + 2..];
+                        if rest.starts_with(b"#") {
+                            // PCRE inline comment `(?#...)` ends at the first `)`.
+                            if let Some(close_rel) = rest[1..].iter().position(|&b| b == b')') {
+                                i = i + 3 + close_rel + 1;
+                                continue;
+                            }
+                            break;
+                        }
+                        // 3. PCRE recursion / subroutine calls: `(?R)`, `(?0)`, `(?1)`,
+                        //    `(?+1)`, `(?-1)`, `(?P>name)`, `(?&name)`.
+                        //    Supported Python-style named captures `(?P<name>...)` and
+                        //    backreferences `(?P=name)` remain allowed.
+                        let is_recursion = rest.starts_with(b"R")
+                            || rest.starts_with(b"P>")
+                            || rest.starts_with(b"&")
+                            || rest.first().is_some_and(u8::is_ascii_digit)
+                            || matches!(rest, [b'+' | b'-', b'0'..=b'9', ..]);
+                        if is_recursion {
+                            return Some("recursion");
+                        }
+
+                        // Parse inline / scoped flag groups such as `(?x)`,
+                        // `(?-x)`, `(?x:...)`, `(?ix-m:...)` to track `x` scope.
+                        let mut j = i + 2;
+                        let mut neg = false;
+                        let mut next_x = current_x;
+                        let mut saw_flag = false;
+                        let mut valid_flags = true;
+                        let mut flag_term = None;
+                        while j < len {
+                            let b = bytes[j];
+                            if current_x && matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+                                j += 1;
+                                continue;
+                            }
+                            match b {
+                                b'i' | b'm' | b's' | b'U' | b'u' => {
+                                    saw_flag = true;
+                                    j += 1;
+                                }
+                                b'x' => {
+                                    saw_flag = true;
+                                    next_x = !neg;
+                                    j += 1;
+                                }
+                                b'-' if !neg => {
+                                    neg = true;
+                                    j += 1;
+                                }
+                                b')' if saw_flag => {
+                                    flag_term = Some((b')', j + 1));
+                                    break;
+                                }
+                                b':' => {
+                                    flag_term = Some((b':', j + 1));
+                                    break;
+                                }
+                                _ => {
+                                    valid_flags = false;
+                                    break;
+                                }
+                            }
+                        }
+
+                        if valid_flags && let Some((term, next_i)) = flag_term {
+                            if term == b')' {
+                                current_x = next_x;
+                            } else {
+                                x_stack.push(current_x);
+                                current_x = next_x;
+                            }
+                            i = next_i;
+                            continue;
+                        }
+
+                        x_stack.push(current_x);
+                        i += 2;
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            x_stack.push(current_x);
+            i += 1;
+            continue;
+        }
+
+        i += 1;
     }
 
     None
@@ -265,7 +514,7 @@ pub fn compile_grep_patterns_with_options(
                 _ => {
                     let mut translated = match kind {
                         GrepPatternType::Fixed => regex::escape(pattern),
-                        GrepPatternType::Extended => pattern.clone(),
+                        GrepPatternType::Extended => posix_ere_to_rust_regex(pattern),
                         GrepPatternType::Basic => bre_to_ere(pattern),
                         GrepPatternType::Perl => unreachable!(),
                     };
@@ -389,6 +638,88 @@ mod tests {
         let err =
             compile_grep_patterns(&[r"(?R)".into()], GrepPatternType::Perl, false).unwrap_err();
         assert!(err.to_string().contains("recursion"));
+
+        let err = compile_grep_patterns(&[r"(?P>word)".into()], GrepPatternType::Perl, false)
+            .unwrap_err();
+        assert!(err.to_string().contains("recursion"));
+
+        let err =
+            compile_grep_patterns(&[r"(?i)(?R)".into()], GrepPatternType::Perl, false).unwrap_err();
+        assert!(err.to_string().contains("recursion"));
+
+        let err =
+            compile_grep_patterns(&[r"(?&sub)".into()], GrepPatternType::Perl, false).unwrap_err();
+        assert!(err.to_string().contains("recursion"));
+    }
+
+    #[test]
+    fn perl_dialect_allows_named_captures_and_verb_like_character_classes() {
+        // Python-style named capture `(?P<name>...)` and backreference `(?P=name)`
+        // are supported by fancy-regex and must not be misclassified as `(?P>name)`.
+        let named = compile_grep_patterns(
+            &[r"(?P<word>foo)(?P=word)".into()],
+            GrepPatternType::Perl,
+            false,
+        )
+        .expect("named capture and backreference compile");
+        assert!(named[0].is_match("foofoo").unwrap());
+        assert!(!named[0].is_match("foobar").unwrap());
+
+        // `(*` inside a character class or escaped must not trigger `(*VERB)`.
+        let char_class = compile_grep_patterns(&[r"[(*)]".into()], GrepPatternType::Perl, false)
+            .expect("character class containing (* compiles");
+        assert!(char_class[0].is_match("(").unwrap());
+        assert!(char_class[0].is_match("*").unwrap());
+        assert!(char_class[0].is_match(")").unwrap());
+        assert!(!char_class[0].is_match("a").unwrap());
+
+        let escaped = compile_grep_patterns(&[r"\(\*foo".into()], GrepPatternType::Perl, false)
+            .expect("escaped (* compiles");
+        assert!(escaped[0].is_match("(*foo").unwrap());
+
+        // Unsetting flags like `(?-i)` must not be mistaken for `(?-1)` recursion.
+        let flag_unset =
+            compile_grep_patterns(&[r"(?i)a(?-i)Foo".into()], GrepPatternType::Perl, false)
+                .expect("flag unset compiles");
+        assert!(flag_unset[0].is_match("AFoo").unwrap());
+        assert!(flag_unset[0].is_match("aFoo").unwrap());
+        assert!(!flag_unset[0].is_match("Afoo").unwrap());
+
+        // Extended-mode `(?x)` `# ...\n` comments may contain arbitrary text
+        // including `(*FAIL)`, `\K`, or `(?R)`.
+        let ext_comment = compile_grep_patterns(
+            &["(?x)# (*FAIL) \\K (?R)\nfoo".into()],
+            GrepPatternType::Perl,
+            false,
+        )
+        .expect("extended-mode comment compiles");
+        assert!(ext_comment[0].is_match("foo").unwrap());
+        assert!(!ext_comment[0].is_match("bar").unwrap());
+
+        let scoped_ext = compile_grep_patterns(
+            &["(?x:# (*FAIL)\nfoo)bar".into()],
+            GrepPatternType::Perl,
+            false,
+        )
+        .expect("scoped extended-mode comment compiles");
+        assert!(scoped_ext[0].is_match("foobar").unwrap());
+
+        // Outside the `(?x:...)` scope or after `(?-x)` / `\#`, `#` is no
+        // longer a comment so `(*FAIL)` must still be rejected.
+        for rejected in [
+            "(?x:# comment\nfoo)#(*FAIL)",
+            "((?x)# (*FAIL)\nfoo)#(*FAIL)",
+            "(?x)(?-x)#(*FAIL)",
+            r"(?x)\#(*FAIL)",
+            "(?x)[#](*FAIL)",
+        ] {
+            let err = compile_grep_patterns(&[rejected.into()], GrepPatternType::Perl, false)
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("(*VERB)"),
+                "expected (*VERB) rejection for '{rejected}', got: {err}"
+            );
+        }
     }
 
     #[test]
@@ -410,5 +741,40 @@ mod tests {
         let input = "abababababababababababababababababababababababababababab";
         let err = matcher.is_match(input).unwrap_err();
         assert!(err.to_string().contains("backtracking"));
+    }
+
+    #[test]
+    fn posix_bracket_escapes_treat_backslash_literally_in_bre_and_ere() {
+        for dialect in [GrepPatternType::Basic, GrepPatternType::Extended] {
+            let d_set = compile_grep_patterns(&[r"[\d]".into()], dialect, false).expect(r"[\d]");
+            assert!(d_set[0].is_match("d").unwrap());
+            assert!(d_set[0].is_match(r"\").unwrap());
+            assert!(!d_set[0].is_match("0").unwrap());
+            assert!(!d_set[0].is_match("123").unwrap());
+
+            let w_set = compile_grep_patterns(&[r"[\w]".into()], dialect, false).expect(r"[\w]");
+            assert!(w_set[0].is_match("w").unwrap());
+            assert!(w_set[0].is_match(r"\").unwrap());
+            assert!(!w_set[0].is_match("d").unwrap());
+            assert!(!w_set[0].is_match("0").unwrap());
+            assert!(!w_set[0].is_match("_").unwrap());
+
+            let posix_class =
+                compile_grep_patterns(&["[[:digit:]]".into()], dialect, false).expect("[:digit:]");
+            assert!(posix_class[0].is_match("0").unwrap());
+            assert!(!posix_class[0].is_match("d").unwrap());
+
+            let leading_close =
+                compile_grep_patterns(&["[]a]".into()], dialect, false).expect("[]a]");
+            assert!(leading_close[0].is_match("]").unwrap());
+            assert!(leading_close[0].is_match("a").unwrap());
+            assert!(!leading_close[0].is_match("b").unwrap());
+        }
+
+        // Perl dialect keeps PCRE `\d` inside `[...]`.
+        let pcre_d = compile_grep_patterns(&[r"[\d]".into()], GrepPatternType::Perl, false)
+            .expect("PCRE [\\d]");
+        assert!(pcre_d[0].is_match("123").unwrap());
+        assert!(!pcre_d[0].is_match("d").unwrap());
     }
 }

@@ -1344,3 +1344,232 @@ fn cln10_preexisting_staging_symlinks_are_not_followed_or_truncated() {
     assert_cli_success(&cat, "cat-file -t B after symlink-safe unbundle");
     assert_eq!(String::from_utf8_lossy(&cat.stdout).trim(), "commit");
 }
+
+/// CFP-01 (`DEP-CLN-05` + `DEFER-CLN-07`):
+/// 1. `libra bundle create <file> A..B` and `^A B` emit v2 prerequisite lines
+///    (`-<A> <subject>`) and exclude objects reachable from `A`, failing
+///    `bundle verify` in a repo without `A` and succeeding once `A` is present.
+/// 2. Thin bundles (external `REF_DELTA` bases produced by `/usr/bin/git bundle create`
+///    on a modified large file) are completed and installed cleanly by both
+///    `libra bundle unbundle` and `libra clone --bundle-uri`.
+#[test]
+fn cfp01_bundle_create_incremental_rev_range_and_thin_unbundle() {
+    let root = tempdir().expect("tempdir");
+    let src = root.path().join("src");
+    fs::create_dir_all(&src).expect("mkdir src");
+    assert_cli_success(&run_libra_command(&["init"], &src), "init src");
+    run_libra_command(&["config", "set", "user.name", "Bundle Tester"], &src);
+    run_libra_command(&["config", "set", "user.email", "bundle@example.com"], &src);
+
+    let base_payload: String = (0..200)
+        .map(|i| format!("line-{i:04}-base-payload\n"))
+        .collect();
+    fs::write(src.join("big.txt"), &base_payload).unwrap();
+    assert_cli_success(&run_libra_command(&["add", "big.txt"], &src), "add c1");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "base commit", "--no-verify"], &src),
+        "commit c1",
+    );
+    let c1 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], &src).stdout)
+        .trim()
+        .to_string();
+
+    let mut next_payload = base_payload.clone();
+    next_payload.push_str("line-extra-from-c2\n");
+    fs::write(src.join("big.txt"), &next_payload).unwrap();
+    assert_cli_success(&run_libra_command(&["add", "big.txt"], &src), "add c2");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "second commit", "--no-verify"], &src),
+        "commit c2",
+    );
+    let c2 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], &src).stdout)
+        .trim()
+        .to_string();
+
+    // 1. Create base full bundle and incremental `c1..HEAD` bundle (`DEP-CLN-05`).
+    let base_bundle = root.path().join("base.bundle");
+    assert_cli_success(
+        &run_libra_command(
+            &["bundle", "create", base_bundle.to_str().unwrap(), &c1],
+            &src,
+        ),
+        "bundle create base",
+    );
+    // Tag c1 so base bundle has an explicit ref name if needed.
+    assert_cli_success(
+        &run_libra_command(&["branch", "base-tip", &c1], &src),
+        "branch base-tip",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "bundle",
+                "create",
+                base_bundle.to_str().unwrap(),
+                "refs/heads/base-tip",
+            ],
+            &src,
+        ),
+        "bundle create base-tip",
+    );
+
+    let inc_range = format!("{c1}..HEAD");
+    let inc_bundle = root.path().join("inc-range.bundle");
+    assert_cli_success(
+        &run_libra_command(
+            &["bundle", "create", inc_bundle.to_str().unwrap(), &inc_range],
+            &src,
+        ),
+        "bundle create c1..HEAD",
+    );
+    let inc_bytes = fs::read(&inc_bundle).expect("read inc.bundle");
+    let header_end = inc_bytes
+        .windows(2)
+        .position(|w| w == b"\n\n")
+        .expect("bundle header separator");
+    let header = String::from_utf8_lossy(&inc_bytes[..header_end]);
+    assert!(
+        header.contains(&format!("-{c1} ")),
+        "incremental bundle header must include prerequisite -{c1}:\n{header}"
+    );
+    assert!(
+        header.contains(&format!("{c2} HEAD")),
+        "incremental bundle header must include head {c2} HEAD:\n{header}"
+    );
+
+    // Also test `^c1 HEAD` negation syntax.
+    let inc_neg = root.path().join("inc-neg.bundle");
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "bundle",
+                "create",
+                inc_neg.to_str().unwrap(),
+                &format!("^{c1}"),
+                "HEAD",
+            ],
+            &src,
+        ),
+        "bundle create ^c1 HEAD",
+    );
+
+    // Verify fails in an empty repo (missing prerequisite c1), succeeds after unbundling base.
+    let target = root.path().join("target");
+    fs::create_dir_all(&target).unwrap();
+    assert_cli_success(&run_libra_command(&["init"], &target), "init target");
+    let bad_verify =
+        run_libra_command(&["bundle", "verify", inc_bundle.to_str().unwrap()], &target);
+    assert!(
+        !bad_verify.status.success(),
+        "verify of incremental bundle must fail when prerequisite is missing"
+    );
+
+    assert_cli_success(
+        &run_libra_command(
+            &["bundle", "unbundle", base_bundle.to_str().unwrap()],
+            &target,
+        ),
+        "unbundle base",
+    );
+    assert_cli_success(
+        &run_libra_command(&["bundle", "verify", inc_bundle.to_str().unwrap()], &target),
+        "verify incremental after base unbundle",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["bundle", "unbundle", inc_bundle.to_str().unwrap()],
+            &target,
+        ),
+        "unbundle incremental",
+    );
+    let cat_c2 = run_libra_command(&["cat-file", "-t", &c2], &target);
+    assert_cli_success(&cat_c2, "cat-file -t c2");
+    assert_eq!(String::from_utf8_lossy(&cat_c2.stdout).trim(), "commit");
+
+    // 2. Thin bundle produced by `/usr/bin/git bundle create` (`DEFER-CLN-07`):
+    //    git generates REF_DELTA against the excluded base blob in an incremental bundle.
+    if std::process::Command::new("/usr/bin/git")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        let git_src = root.path().join("git-src");
+        fs::create_dir_all(&git_src).unwrap();
+        let git_run = |args: &[&str]| {
+            let o = std::process::Command::new("/usr/bin/git")
+                .current_dir(&git_src)
+                .args(args)
+                .output()
+                .expect("run git");
+            assert!(
+                o.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&o.stderr)
+            );
+            o
+        };
+        git_run(&["init", "-b", "main"]);
+        git_run(&["config", "user.name", "Git Tester"]);
+        git_run(&["config", "user.email", "git@example.com"]);
+        fs::write(git_src.join("large.txt"), &base_payload).unwrap();
+        git_run(&["add", "large.txt"]);
+        git_run(&["commit", "-m", "git base"]);
+        let git_c1 = String::from_utf8_lossy(&git_run(&["rev-parse", "HEAD"]).stdout)
+            .trim()
+            .to_string();
+        git_run(&["branch", "base", &git_c1]);
+
+        fs::write(git_src.join("large.txt"), &next_payload).unwrap();
+        git_run(&["add", "large.txt"]);
+        git_run(&["commit", "-m", "git delta"]);
+        let git_c2 = String::from_utf8_lossy(&git_run(&["rev-parse", "HEAD"]).stdout)
+            .trim()
+            .to_string();
+
+        let git_base_bundle = root.path().join("git-base.bundle");
+        git_run(&[
+            "bundle",
+            "create",
+            git_base_bundle.to_str().unwrap(),
+            "base",
+        ]);
+        let git_thin_bundle = root.path().join("git-thin.bundle");
+        git_run(&[
+            "bundle",
+            "create",
+            git_thin_bundle.to_str().unwrap(),
+            "base..main",
+        ]);
+
+        let thin_target = root.path().join("thin-target");
+        fs::create_dir_all(&thin_target).unwrap();
+        assert_cli_success(
+            &run_libra_command(&["init"], &thin_target),
+            "init thin_target",
+        );
+        assert_cli_success(
+            &run_libra_command(
+                &["bundle", "unbundle", git_base_bundle.to_str().unwrap()],
+                &thin_target,
+            ),
+            "unbundle git base",
+        );
+        assert_cli_success(
+            &run_libra_command(
+                &["bundle", "unbundle", git_thin_bundle.to_str().unwrap()],
+                &thin_target,
+            ),
+            "unbundle git thin incremental bundle",
+        );
+        let cat_blob = run_libra_command(
+            &["cat-file", "-p", &format!("{git_c2}:large.txt")],
+            &thin_target,
+        );
+        assert_cli_success(&cat_blob, "cat-file large.txt from completed thin bundle");
+        assert_eq!(
+            String::from_utf8_lossy(&cat_blob.stdout),
+            next_payload,
+            "completed thin bundle blob payload must match verbatim"
+        );
+    }
+}

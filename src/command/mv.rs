@@ -1,17 +1,34 @@
-//! Implementation of `git mv` command, which moves/renames files and directories in the working directory and updates the index accordingly.
+//! Implementation of `git mv` command, which moves/renames files and directories in the working directory and updates the index accordingly, with full Git sparse-checkout semantics (`CSR2-01` / `#551`).
 use std::{
-    collections::HashSet,
-    path::{Path, PathBuf},
+    collections::{BTreeSet, HashSet},
+    ffi::OsStr,
+    fs::File,
+    io,
+    path::{Component, Path, PathBuf},
 };
 
 use clap::Parser;
-use git_internal::internal::index::Index;
+use git_internal::{
+    hash::ObjectHash,
+    internal::{
+        index::{Flags, Index, IndexEntry},
+        object::blob::Blob,
+    },
+};
 use serde::Serialize;
 
 use crate::{
-    command::calc_file_blob_hash,
+    command::{
+        calc_regular_file_blob_hash_from_file,
+        sparse_checkout::{materialize_entry_nofollow, worktree_entry_matches_index},
+    },
+    internal::sparse_checkout::{
+        SparseCheckoutRules, format_update_sparse_path_message, load_active_rules,
+        should_emit_update_sparse_path_advice,
+    },
     utils::{
-        error::{CliError, CliResult},
+        beneath,
+        error::{CliError, CliResult, StableErrorCode},
         output::{OutputConfig, emit_json_data},
         path, util,
     },
@@ -22,7 +39,7 @@ use crate::{
 /// `mv` accepts `<source>... <destination>` with optional `--dry-run`,
 /// `--force`, `--verbose`, `--skip-errors`, and `--sparse`. The banner
 /// covers the rename, move-into-dir, multi-source, dry-run, force-overwrite,
-/// skip-errors, sparse no-op, and JSON-for-agents forms so users can map
+/// skip-errors, sparse-checkout move, and JSON-for-agents forms so users can map
 /// intent to invocation without reading the design doc.
 /// Cross-cutting `--help` EXAMPLES rollout per
 /// `docs/development/commands/_general.md` item B.
@@ -34,7 +51,7 @@ EXAMPLES:
     libra mv -n old.txt new.txt           Dry-run: preview the rename without touching the index
     libra mv -f stale.txt fresh.txt       Overwrite the destination if it already exists
     libra mv -k missing.txt tracked.txt dest/    Skip invalid sources and move the valid ones
-    libra mv --sparse old.txt new.txt     Accept Git's sparse-checkout flag as a no-op
+    libra mv --sparse out/a.txt out/b.txt Allow moving paths outside the sparse-checkout cone
     libra mv -v old.txt new.txt           Verbose: print each move as it happens
     libra mv --json src/foo.rs src/bar.rs    Structured JSON output for agents";
 
@@ -60,21 +77,46 @@ pub struct MvArgs {
     #[clap(short = 'k', long = "skip-errors")]
     pub skip_errors: bool,
 
-    /// Accept Git's sparse-checkout flag. Libra has no sparse-checkout state, so this is a no-op.
+    /// Allow moving files and directories into or out of the sparse-checkout cone.
     #[clap(long)]
     pub sparse: bool,
+}
+
+#[derive(Debug, Clone)]
+struct IndexMoveOp {
+    src: PathBuf,
+    dst: PathBuf,
+    /// Desired `skip_worktree` flag on the destination index entry.
+    dst_skip_worktree: bool,
+    /// Whether `dst` exists on disk and should be re-stat'd/re-hashed into the index.
+    rehash_from_disk: bool,
+    /// Whether `dst` must be materialized onto disk from the index blob (out-of-cone -> in-cone).
+    materialize_dst: bool,
 }
 
 #[derive(Default)]
 struct MovePlan {
     fs_moves: Vec<(PathBuf, PathBuf)>,
-    index_updates: Vec<(PathBuf, PathBuf)>,
+    /// Empty subdirectories to create at the destination (preserving empty subdirs during sparse directory moves).
+    fs_dir_creations: Vec<PathBuf>,
+    /// On-disk files to remove (in-cone clean files moved to an out-of-cone sparse path).
+    fs_removals: Vec<PathBuf>,
+    /// Workdir-relative source directories (deepest-first) to prune after per-entry sparse directory moves.
+    fs_empty_dir_removals: Vec<PathBuf>,
+    index_updates: Vec<IndexMoveOp>,
+    /// Dirty files moved outside sparse cone that remain non-sparse on disk.
+    dirty_out_of_cone: Vec<String>,
 }
 
 impl MovePlan {
     fn extend(&mut self, mut other: MovePlan) {
         self.fs_moves.append(&mut other.fs_moves);
+        self.fs_dir_creations.append(&mut other.fs_dir_creations);
+        self.fs_removals.append(&mut other.fs_removals);
+        self.fs_empty_dir_removals
+            .append(&mut other.fs_empty_dir_removals);
         self.index_updates.append(&mut other.index_updates);
+        self.dirty_out_of_cone.append(&mut other.dirty_out_of_cone);
     }
 }
 
@@ -95,6 +137,10 @@ struct MvOutput {
     /// dropped. Empty (and omitted from JSON) when nothing was skipped.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     skipped: Vec<MvSkipped>,
+    /// Paths refused because they lie outside the sparse-checkout definition
+    /// without `--sparse`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    sparse_paths: Vec<String>,
 }
 
 /// A source dropped by `-k`/`--skip-errors`, paired with why it was skipped.
@@ -102,6 +148,17 @@ struct MvOutput {
 struct MvSkipped {
     source: String,
     reason: String,
+}
+
+enum MvError {
+    Message(String),
+    SparseRefused(Vec<String>),
+}
+
+impl From<String> for MvError {
+    fn from(msg: String) -> Self {
+        Self::Message(msg)
+    }
 }
 
 pub async fn execute(args: MvArgs) {
@@ -115,28 +172,109 @@ pub async fn execute(args: MvArgs) {
 /// updates the index accordingly.
 pub async fn execute_safe(args: MvArgs, output: &OutputConfig) -> CliResult<()> {
     util::require_repo().map_err(|_| CliError::repo_not_found())?;
-    let result = execute_inner(args, output).await.map_err(|error| {
-        if error.contains("is beyond a symbolic link") {
-            CliError::command_usage(error.strip_prefix("fatal: ").unwrap_or(&error).to_string())
-                .with_stable_code(crate::utils::error::StableErrorCode::CliInvalidTarget)
-        } else {
-            CliError::from_legacy_string(error)
+    let dry_run = args.dry_run;
+    let force = args.force;
+    let verbose = args.verbose;
+    match execute_inner(args, output).await {
+        Ok(result) => {
+            if output.is_json() {
+                emit_json_data("mv", &result, output)?;
+            }
+            Ok(())
         }
-    })?;
-    if output.is_json() {
-        emit_json_data("mv", &result, output)?;
+        Err(MvError::SparseRefused(sparse_paths)) => {
+            if output.is_json() {
+                let payload = MvOutput {
+                    moves: Vec::new(),
+                    index_updates: Vec::new(),
+                    dry_run,
+                    forced: force,
+                    verbose,
+                    skipped: Vec::new(),
+                    sparse_paths,
+                };
+                emit_json_data("mv", &payload, output)?;
+            } else {
+                let emit_advice = should_emit_update_sparse_path_advice().await;
+                eprint!(
+                    "{}",
+                    format_update_sparse_path_message(&sparse_paths, emit_advice)
+                );
+            }
+            Err(CliError::silent_exit(1))
+        }
+        Err(MvError::Message(error)) => {
+            if error.contains("is beyond a symbolic link") {
+                Err(CliError::command_usage(
+                    error.strip_prefix("fatal: ").unwrap_or(&error).to_string(),
+                )
+                .with_stable_code(StableErrorCode::CliInvalidTarget))
+            } else {
+                Err(CliError::from_legacy_string(error))
+            }
+        }
     }
-    Ok(())
 }
 
-async fn execute_inner(args: MvArgs, output: &OutputConfig) -> Result<MvOutput, String> {
-    // If the user just types `git mv` without enough arguments, print usage information instead of an error message.
-    if args.paths.len() < 2 {
-        return Err(
-            "usage: libra mv [<options>] <source>... <destination>\n\n-v, --verbose         be verbose\n-n, --dry-run         dry run\n-f, --force           force move/rename even if target exists\n-k, --skip-errors     skip invalid sources\n    --sparse          accept Git sparse-checkout flag as no-op"
-                .to_string(),
-        );
+fn index_has_dir_prefix(index: &Index, rel_dir: &str) -> bool {
+    if rel_dir.is_empty() || rel_dir == "." {
+        return true;
     }
+    let prefix = format!("{}/", rel_dir.trim_end_matches('/'));
+    index
+        .tracked_entries(0)
+        .into_iter()
+        .any(|entry| entry.name.starts_with(&prefix))
+}
+
+fn clone_index_entry(entry: &IndexEntry) -> IndexEntry {
+    IndexEntry {
+        ctime: entry.ctime.clone(),
+        mtime: entry.mtime.clone(),
+        dev: entry.dev,
+        ino: entry.ino,
+        mode: entry.mode,
+        uid: entry.uid,
+        gid: entry.gid,
+        size: entry.size,
+        hash: entry.hash,
+        flags: git_internal::internal::index::Flags {
+            assume_valid: entry.flags.assume_valid,
+            extended: entry.flags.extended,
+            stage: entry.flags.stage,
+            name_length: entry.flags.name_length,
+            skip_worktree: entry.flags.skip_worktree,
+            intent_to_add: entry.flags.intent_to_add,
+        },
+        name: entry.name.clone(),
+    }
+}
+
+fn index_entries_under_dir(index: &Index, rel_dir: &str) -> Vec<IndexEntry> {
+    let prefix = format!("{}/", rel_dir.trim_end_matches('/'));
+    index
+        .tracked_entries(0)
+        .into_iter()
+        .filter(|entry| entry.name.starts_with(&prefix))
+        .map(clone_index_entry)
+        .collect()
+}
+
+fn dst_is_in_sparse_cone(rules: Option<&SparseCheckoutRules>, dst_rel: &str) -> bool {
+    rules.is_none_or(|r| r.matches_path(dst_rel))
+}
+
+async fn execute_inner(args: MvArgs, output: &OutputConfig) -> Result<MvOutput, MvError> {
+    if args.paths.len() < 2 {
+        return Err(MvError::Message(
+            "usage: libra mv [<options>] <source>... <destination>\n\n-v, --verbose         be verbose\n-n, --dry-run         dry run\n-f, --force           force move/rename even if target exists\n-k, --skip-errors     skip invalid sources\n    --sparse          allow updating entries outside of the sparse-checkout cone"
+                .to_string(),
+        ));
+    }
+
+    let sparse_rules = load_active_rules()
+        .await
+        .map_err(|err| MvError::Message(format!("fatal: {err}")))?;
 
     let paths: Vec<PathBuf> = args.paths.iter().map(PathBuf::from).collect();
     let sources: Vec<PathBuf> = paths[0..paths.len() - 1]
@@ -145,39 +283,66 @@ async fn execute_inner(args: MvArgs, output: &OutputConfig) -> Result<MvOutput, 
         .collect();
     let destination = to_absolute_path(&paths[paths.len() - 1]);
 
+    let workdir = util::working_dir();
+    let workdir_root = beneath::open_root(&workdir).map_err(|err| {
+        MvError::Message(format!(
+            "fatal: failed to open working tree root '{}': {err}",
+            workdir.display()
+        ))
+    })?;
+
     for src in &sources {
         validate_path_within_workdir(src)?;
     }
     validate_path_within_workdir(&destination)?;
-    reject_destination_beyond_symlink(&destination)?;
-
-    // Check if the destination is a directory (if it exists), which affects how we handle multiple sources.
-    let destination_is_dir = destination.is_dir();
-    // If there are multiple sources, the destination must be an existing directory.
-    if sources.len() > 1 && !destination_is_dir {
-        return Err(format!(
-            "fatal: destination '{}' is not a directory",
+    reject_path_beyond_symlink(&workdir_root, &destination, "destination")?;
+    let raw_dst_has_trailing_sep = args
+        .paths
+        .last()
+        .is_some_and(|raw| raw.ends_with('/') || raw.ends_with(std::path::MAIN_SEPARATOR));
+    let dst_meta = lstat_worktree_entry(&workdir_root, &destination, "destination")?;
+    if raw_dst_has_trailing_sep && dst_meta.as_ref().is_some_and(|m| m.is_symlink) {
+        return Err(MvError::Message(format!(
+            "fatal: destination is beyond a symbolic link: '{}'",
             util::to_workdir_path(&destination).display()
-        ));
+        )));
     }
 
-    // Check the validity of all sources and collect the valid move operations.
-    let mut move_plan = MovePlan::default();
     let index_file = path::index();
     let mut index = match Index::load(&index_file) {
         Ok(index) => index,
         Err(err) => {
-            return Err(format!("fatal: failed to load index: {err}"));
+            return Err(MvError::Message(format!(
+                "fatal: failed to load index: {err}"
+            )));
         }
     };
+
+    let dst_rel_str = util::path_to_string(&util::to_workdir_path(&destination));
+    let destination_is_real_dir = dst_meta.as_ref().is_some_and(|m| m.is_dir && !m.is_symlink);
+    let destination_is_dir = destination_is_real_dir || index_has_dir_prefix(&index, &dst_rel_str);
+    if sources.len() > 1 && !destination_is_dir {
+        return Err(MvError::Message(format!(
+            "fatal: destination '{}' is not a directory",
+            util::to_workdir_path(&destination).display()
+        )));
+    }
+
+    let mut move_plan = MovePlan::default();
     let mut skipped: Vec<MvSkipped> = Vec::new();
+    let mut sparse_refused: Vec<String> = Vec::new();
+
     for src in &sources {
         match validate_source_and_collect_moves(
+            &workdir_root,
             src,
             &destination,
             destination_is_dir,
             &index,
             args.force,
+            args.sparse,
+            sparse_rules.as_ref(),
+            &mut sparse_refused,
         ) {
             Ok(plan) => {
                 if args.skip_errors && plan_targets_existing_planned_destination(&move_plan, &plan)
@@ -198,19 +363,27 @@ async fn execute_inner(args: MvArgs, output: &OutputConfig) -> Result<MvOutput, 
                 continue;
             }
             Err(err) => {
-                return Err(err);
+                return Err(MvError::Message(err));
             }
         }
     }
 
-    if has_duplicate_target(&move_plan.fs_moves) {
-        return Err(format!(
+    if !sparse_refused.is_empty() {
+        sparse_refused.sort();
+        sparse_refused.dedup();
+        return Err(MvError::SparseRefused(sparse_refused));
+    }
+
+    if has_duplicate_target(&move_plan) {
+        return Err(MvError::Message(format!(
             "fatal: multiple sources moving to the same target path, source={}, destination={}",
             util::to_workdir_path(&sources[sources.len() - 1]).display(),
             util::to_workdir_path(&destination).display()
-        ));
+        )));
     }
+
     perform_moves(
+        &workdir_root,
         move_plan,
         args.verbose,
         args.dry_run,
@@ -219,109 +392,465 @@ async fn execute_inner(args: MvArgs, output: &OutputConfig) -> Result<MvOutput, 
         &mut index,
         output,
     )
+    .await
+    .map_err(MvError::Message)
 }
 
-/// Strip a leading `fatal: ` from a validation error so the reason reads cleanly
-/// when it is reported as a skipped-source diagnostic rather than a fatal error.
 fn strip_fatal_prefix(message: &str) -> String {
     message
         .strip_prefix("fatal: ")
         .unwrap_or(message)
         .to_string()
 }
-/// Git refuses a destination whose parent path traverses a symbolic link:
-/// writing through it would escape the logical path the index records.
-fn reject_destination_beyond_symlink(destination: &Path) -> Result<(), String> {
-    let workdir = util::working_dir();
-    let Ok(relative) = destination.strip_prefix(&workdir) else {
+
+fn is_beneath_symlink_error(err: &io::Error) -> bool {
+    if beneath::is_beneath_reparse_or_escape_error(err) {
+        return true;
+    }
+    #[cfg(unix)]
+    if matches!(err.raw_os_error(), Some(libc::ELOOP) | Some(libc::EXDEV)) {
+        return true;
+    }
+    false
+}
+
+fn reject_path_beyond_symlink(workdir_root: &File, path: &Path, role: &str) -> Result<(), String> {
+    let rel = util::to_workdir_path(path);
+    let Some(parent) = rel.parent() else {
         return Ok(());
     };
-    let Some(parent) = relative.parent() else {
-        return Ok(());
-    };
-    let mut current = workdir;
+    let mut current = PathBuf::new();
     for component in parent.components() {
-        current.push(component);
-        if std::fs::symlink_metadata(&current).is_ok_and(|meta| meta.file_type().is_symlink()) {
-            return Err(format!(
-                "fatal: destination is beyond a symbolic link: '{}'",
-                util::to_workdir_path(destination).display()
-            ));
+        match component {
+            Component::CurDir => continue,
+            Component::Normal(name) => current.push(name),
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(format!(
+                    "fatal: '{}' is outside of the repository",
+                    rel.display()
+                ));
+            }
+        }
+        match beneath::lstat_beneath(workdir_root, &current) {
+            Ok(meta) if meta.is_symlink => {
+                return Err(format!(
+                    "fatal: {role} is beyond a symbolic link: '{}'",
+                    rel.display()
+                ));
+            }
+            Ok(meta) if !meta.is_dir => {
+                return Ok(());
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(err) if is_beneath_symlink_error(&err) => {
+                return Err(format!(
+                    "fatal: {role} is beyond a symbolic link: '{}'",
+                    rel.display()
+                ));
+            }
+            Err(err) => {
+                return Err(format!(
+                    "fatal: failed to inspect {role} ancestor '{}': {err}",
+                    current.display()
+                ));
+            }
         }
     }
     Ok(())
 }
 
-/// Validates a source path and builds the move plan.
-///
-/// Returns:
-/// - `Ok(MovePlan)`: a move plan with move pairs.
-///   - `fs_moves`: filesystem move pairs `(src_abs, dst_abs)`.
-///   - `index_updates`: index update pairs `(src_abs, dst_abs)`.
-///   - Both source and destination paths in pairs are absolute paths.
-/// - `Err(String)`: a formatted fatal error message for invalid input or unsupported move.
+fn lstat_worktree_entry(
+    workdir_root: &File,
+    path: &Path,
+    role: &str,
+) -> Result<Option<beneath::RawLstat>, String> {
+    reject_path_beyond_symlink(workdir_root, path, role)?;
+    let rel = util::to_workdir_path(path);
+    match beneath::lstat_beneath(workdir_root, &rel) {
+        Ok(meta) => Ok(Some(meta)),
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(err) if is_beneath_symlink_error(&err) => Err(format!(
+            "fatal: {role} is beyond a symbolic link: '{}'",
+            rel.display()
+        )),
+        Err(err) => Err(format!(
+            "fatal: failed to inspect {role} '{}': {err}",
+            rel.display()
+        )),
+    }
+}
+
+#[derive(Default)]
+struct DiskDirTree {
+    /// Workdir-relative paths of all non-directory entries (regular files, symlinks)
+    /// beneath `src_rel`, never traversing directory symlinks.
+    files: Vec<PathBuf>,
+    /// Workdir-relative paths of empty subdirectories strictly beneath `src_rel`.
+    empty_subdirs: Vec<PathBuf>,
+    /// Workdir-relative paths of all visited directories in post-order (deepest children first,
+    /// ending with `src_rel` itself) for bottom-up empty-directory cleanup.
+    all_dirs: Vec<PathBuf>,
+}
+
+fn collect_dir_tree_beneath(workdir_root: &File, src_rel: &Path) -> io::Result<DiskDirTree> {
+    fn visit(
+        workdir_root: &File,
+        rel_dir: &Path,
+        is_root: bool,
+        out: &mut DiskDirTree,
+    ) -> io::Result<()> {
+        let dir_fd = beneath::open_beneath(workdir_root, rel_dir)?;
+        let iter_fd = dir_fd.try_clone()?;
+        let mut names: Vec<std::ffi::OsString> = Vec::new();
+        for entry in beneath::read_dir_fd(iter_fd)? {
+            let entry = entry?;
+            if entry.name == OsStr::new(".") || entry.name == OsStr::new("..") {
+                continue;
+            }
+            names.push(entry.name);
+        }
+        names.sort();
+
+        let mut has_any_child = false;
+        for name in names {
+            has_any_child = true;
+            if name == OsStr::new(util::ROOT_DIR) || name == OsStr::new(util::GIT_DIR) {
+                continue;
+            }
+            let meta = beneath::lstat_beneath(&dir_fd, Path::new(&name))?;
+            let child_rel = rel_dir.join(&name);
+            if meta.is_dir && !meta.is_symlink {
+                visit(workdir_root, &child_rel, false, out)?;
+            } else {
+                out.files.push(child_rel);
+            }
+        }
+        if !has_any_child && !is_root {
+            out.empty_subdirs.push(rel_dir.to_path_buf());
+        }
+        out.all_dirs.push(rel_dir.to_path_buf());
+        Ok(())
+    }
+
+    let mut out = DiskDirTree::default();
+    visit(workdir_root, src_rel, true, &mut out)?;
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn validate_source_and_collect_moves(
+    workdir_root: &File,
     src: &Path,
     destination: &Path,
     destination_is_dir: bool,
     index: &Index,
     force: bool,
+    allow_sparse: bool,
+    sparse_rules: Option<&SparseCheckoutRules>,
+    sparse_refused: &mut Vec<String>,
 ) -> Result<MovePlan, String> {
-    if !src.exists() {
-        return Err(format!(
-            "fatal: bad source, source={}, destination={}",
-            util::to_workdir_path(src).display(),
-            util::to_workdir_path(destination).display()
-        ));
-    }
+    let src_rel = util::to_workdir_path(src);
+    let src_rel_str = util::path_to_string(&src_rel);
+    let src_meta = lstat_worktree_entry(workdir_root, src, "source")?;
+    let src_exists_on_disk = src_meta.is_some();
+    let src_is_disk_dir = src_meta.as_ref().is_some_and(|m| m.is_dir && !m.is_symlink);
+    let src_index_entry = index.get(&src_rel_str, 0);
+    let src_is_index_dir = index_has_dir_prefix(index, &src_rel_str);
 
     if src == destination {
         return Err(format!(
             "fatal: can not move directory into itself, source={}, destination={}",
-            util::to_workdir_path(src).display(),
+            src_rel.display(),
             util::to_workdir_path(destination).display()
         ));
     }
 
-    if src.is_dir() {
-        // Case-only DIRECTORY rename on a case-insensitive FS: `mv Dir dir`
-        // makes the destination stat resolve to the source itself — without
-        // this check it would route into move-INTO-directory (`dir/Dir`).
+    if !src_exists_on_disk {
+        // Sparse-only file in index (`skip_worktree = true`).
+        if let Some(entry) = src_index_entry
+            && entry.flags.skip_worktree
+        {
+            return plan_sparse_only_file_move(
+                workdir_root,
+                src,
+                &src_rel_str,
+                destination,
+                destination_is_dir,
+                index,
+                force,
+                allow_sparse,
+                sparse_rules,
+                sparse_refused,
+            );
+        }
+        // Sparse-only directory in index (all/some entries marked `skip_worktree`).
+        if src_is_index_dir {
+            let entries = index_entries_under_dir(index, &src_rel_str);
+            if entries.iter().any(|e| e.flags.skip_worktree) {
+                return plan_sparse_only_dir_move(
+                    workdir_root,
+                    src,
+                    &src_rel_str,
+                    &entries,
+                    destination,
+                    destination_is_dir,
+                    index,
+                    force,
+                    allow_sparse,
+                    sparse_rules,
+                    sparse_refused,
+                );
+            }
+        }
+        return Err(format!(
+            "fatal: bad source, source={}, destination={}",
+            src_rel.display(),
+            util::to_workdir_path(destination).display()
+        ));
+    }
+
+    if src_is_disk_dir {
         if destination_is_dir
+            && lstat_worktree_entry(workdir_root, destination, "destination")?
+                .is_some_and(|m| m.is_dir && !m.is_symlink)
             && crate::utils::path_case::is_case_only_pair(
-                &util::path_to_string(&util::to_workdir_path(src)),
+                &src_rel_str,
                 &util::path_to_string(&util::to_workdir_path(destination)),
             )
             && crate::utils::path_case::same_file_entry(src, destination)
         {
-            return plan_case_only_directory_rename(src, destination, index);
+            return plan_case_only_directory_rename(
+                src,
+                destination,
+                index,
+                allow_sparse,
+                sparse_rules,
+                sparse_refused,
+            );
         }
-        return validate_source_directory(src, destination, destination_is_dir, index);
+        return validate_source_directory(
+            workdir_root,
+            src,
+            destination,
+            destination_is_dir,
+            index,
+            force,
+            allow_sparse,
+            sparse_rules,
+            sparse_refused,
+        );
     }
 
-    validate_source_file(src, destination, destination_is_dir, index, force)
+    validate_source_file(
+        workdir_root,
+        src,
+        destination,
+        destination_is_dir,
+        index,
+        force,
+        allow_sparse,
+        sparse_rules,
+        sparse_refused,
+    )
 }
-/// Validates a source directory and builds the directory move plan.
-///
-/// Returns:
-/// - `Ok(MovePlan)`: directory move plan where each pair is `(src_abs, dst_abs)`.
-/// - `Err(String)`: a formatted fatal error message.
-fn validate_source_directory(
+
+#[allow(clippy::too_many_arguments)]
+fn plan_sparse_only_file_move(
+    workdir_root: &File,
     src: &Path,
+    src_rel_str: &str,
     destination: &Path,
     destination_is_dir: bool,
     index: &Index,
+    force: bool,
+    allow_sparse: bool,
+    sparse_rules: Option<&SparseCheckoutRules>,
+    sparse_refused: &mut Vec<String>,
 ) -> Result<MovePlan, String> {
-    if !destination_is_dir {
-        // A single directory source may be renamed to a new, nonexistent path
-        // (`mv dir folder`). Only an existing non-directory target is invalid.
-        if destination.exists() {
+    if is_conflicted_in_index(index, src) {
+        return Err(format!(
+            "fatal: conflicted, source={}, destination={}",
+            src_rel_str,
+            util::to_workdir_path(destination).display()
+        ));
+    }
+    let target = if destination_is_dir {
+        let src_name = src.file_name().ok_or_else(|| {
+            format!(
+                "fatal: bad source, source={}, destination={}",
+                src_rel_str,
+                util::to_workdir_path(destination).display()
+            )
+        })?;
+        destination.join(src_name)
+    } else {
+        destination.to_path_buf()
+    };
+    let dst_rel_str = util::path_to_string(&util::to_workdir_path(&target));
+    if !allow_sparse {
+        sparse_refused.push(src_rel_str.to_string());
+        return Ok(MovePlan::default());
+    }
+    check_destination_collision(workdir_root, src, &target, &dst_rel_str, index, force)?;
+    let dst_in_cone = dst_is_in_sparse_cone(sparse_rules, &dst_rel_str);
+    Ok(MovePlan {
+        index_updates: vec![IndexMoveOp {
+            src: src.to_path_buf(),
+            dst: target,
+            dst_skip_worktree: !dst_in_cone,
+            rehash_from_disk: false,
+            materialize_dst: dst_in_cone,
+        }],
+        ..MovePlan::default()
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_sparse_only_dir_move(
+    workdir_root: &File,
+    src: &Path,
+    src_rel_str: &str,
+    entries: &[IndexEntry],
+    destination: &Path,
+    destination_is_dir: bool,
+    index: &Index,
+    force: bool,
+    allow_sparse: bool,
+    sparse_rules: Option<&SparseCheckoutRules>,
+    sparse_refused: &mut Vec<String>,
+) -> Result<MovePlan, String> {
+    let target_dir = if destination_is_dir {
+        let src_name = src.file_name().ok_or_else(|| {
+            format!(
+                "fatal: bad source, source={}, destination={}",
+                src_rel_str,
+                util::to_workdir_path(destination).display()
+            )
+        })?;
+        if destination.starts_with(src) {
+            return Err(format!(
+                "fatal: can not move directory into itself, source={}, destination={}",
+                src_rel_str,
+                util::to_workdir_path(destination).display()
+            ));
+        }
+        destination.join(src_name)
+    } else {
+        if lstat_worktree_entry(workdir_root, destination, "destination")?.is_some() {
             return Err(format!(
                 "fatal: destination '{}' is not a directory",
                 util::to_workdir_path(destination).display()
             ));
         }
-        return plan_case_only_directory_rename(src, destination, index);
+        destination.to_path_buf()
+    };
+
+    if !allow_sparse {
+        sparse_refused.push(src_rel_str.to_string());
+        return Ok(MovePlan::default());
+    }
+
+    let prefix = format!("{}/", src_rel_str.trim_end_matches('/'));
+    let mut plan = MovePlan::default();
+    for entry in entries {
+        let Some(suffix) = entry.name.strip_prefix(&prefix) else {
+            continue;
+        };
+        let entry_src_abs = util::workdir_to_absolute(Path::new(&entry.name));
+        let entry_dst_abs = target_dir.join(suffix);
+        let entry_dst_rel = util::path_to_string(&util::to_workdir_path(&entry_dst_abs));
+        check_destination_collision(
+            workdir_root,
+            &entry_src_abs,
+            &entry_dst_abs,
+            &entry_dst_rel,
+            index,
+            force,
+        )?;
+        let dst_in_cone = dst_is_in_sparse_cone(sparse_rules, &entry_dst_rel);
+        plan.index_updates.push(IndexMoveOp {
+            src: entry_src_abs,
+            dst: entry_dst_abs,
+            dst_skip_worktree: !dst_in_cone,
+            rehash_from_disk: false,
+            materialize_dst: dst_in_cone,
+        });
+    }
+    Ok(plan)
+}
+
+fn check_destination_collision(
+    workdir_root: &File,
+    src: &Path,
+    target: &Path,
+    dst_rel_str: &str,
+    index: &Index,
+    force: bool,
+) -> Result<(), String> {
+    let src_rel_str = util::path_to_string(&util::to_workdir_path(src));
+    if let Some(meta) = lstat_worktree_entry(workdir_root, target, "destination")? {
+        let case_only = crate::utils::path_case::is_case_only_pair(&src_rel_str, dst_rel_str)
+            && crate::utils::path_case::same_file_entry(src, target);
+        if !case_only {
+            if !force {
+                return Err(format!(
+                    "fatal: destination already exists, source={}, destination={}",
+                    src_rel_str, dst_rel_str
+                ));
+            }
+            if !(meta.is_file || meta.is_symlink) {
+                return Err(format!(
+                    "fatal: cannot overwrite, source={}, destination={}",
+                    src_rel_str, dst_rel_str
+                ));
+            }
+        }
+    } else if index.tracked(dst_rel_str, 0) && !force {
+        return Err(format!(
+            "fatal: destination already exists, source={}, destination={}",
+            src_rel_str, dst_rel_str
+        ));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_source_directory(
+    workdir_root: &File,
+    src: &Path,
+    destination: &Path,
+    destination_is_dir: bool,
+    index: &Index,
+    force: bool,
+    allow_sparse: bool,
+    sparse_rules: Option<&SparseCheckoutRules>,
+    sparse_refused: &mut Vec<String>,
+) -> Result<MovePlan, String> {
+    if !destination_is_dir {
+        if lstat_worktree_entry(workdir_root, destination, "destination")?.is_some() {
+            return Err(format!(
+                "fatal: destination '{}' is not a directory",
+                util::to_workdir_path(destination).display()
+            ));
+        }
+        return plan_directory_rename_with_sparse(
+            workdir_root,
+            src,
+            destination,
+            index,
+            force,
+            allow_sparse,
+            sparse_rules,
+            sparse_refused,
+        );
     }
 
     let src_name = src.file_name().ok_or_else(|| {
@@ -340,7 +869,12 @@ fn validate_source_directory(
         ));
     }
 
-    if destination.join(src_name).exists() {
+    let target_dir = destination.join(src_name);
+    let target_dir_rel = util::path_to_string(&util::to_workdir_path(&target_dir));
+    if (lstat_worktree_entry(workdir_root, &target_dir, "destination")?.is_some()
+        || index_has_dir_prefix(index, &target_dir_rel))
+        && !force
+    {
         return Err(format!(
             "fatal: destination already exists, source={}, destination={}",
             util::to_workdir_path(src).display(),
@@ -348,32 +882,300 @@ fn validate_source_directory(
         ));
     }
 
-    resolve_move_directory(src, destination, index)
+    plan_directory_rename_with_sparse(
+        workdir_root,
+        src,
+        &target_dir,
+        index,
+        force,
+        allow_sparse,
+        sparse_rules,
+        sparse_refused,
+    )
 }
-/// Validates a source file and builds the file move plan.
-///
-/// Returns:
-/// - `Ok(MovePlan)`: file move plan where each pair is `(src_abs, dst_abs)`.
-/// - `Err(String)`: a formatted fatal error message.
+
+#[allow(clippy::too_many_arguments)]
+fn plan_directory_rename_with_sparse(
+    workdir_root: &File,
+    src: &Path,
+    target_dir: &Path,
+    index: &Index,
+    force: bool,
+    allow_sparse: bool,
+    sparse_rules: Option<&SparseCheckoutRules>,
+    sparse_refused: &mut Vec<String>,
+) -> Result<MovePlan, String> {
+    let workdir = util::working_dir();
+    let src_rel = util::to_workdir_path(src);
+    let src_rel_str = util::path_to_string(&src_rel);
+    let target_dir_rel = util::to_workdir_path(target_dir);
+    let target_dir_rel_str = util::path_to_string(&target_dir_rel);
+
+    let index_entries = index_entries_under_dir(index, &src_rel_str);
+    let disk_tree = collect_dir_tree_beneath(workdir_root, &src_rel).map_err(|err| {
+        if is_beneath_symlink_error(&err) {
+            format!(
+                "fatal: source is beyond a symbolic link: '{}'",
+                src_rel.display()
+            )
+        } else {
+            format!(
+                "fatal: failed to list source directory, source={}, destination={}, error={}",
+                src_rel.display(),
+                target_dir_rel.display(),
+                err
+            )
+        }
+    })?;
+
+    let mut tracked_entries = index_entries;
+    if tracked_entries.is_empty() {
+        // Preserve existing behavior for directories containing tracked files found on disk
+        // (or empty tracked directories moved into an existing dir).
+        for file in &disk_tree.files {
+            let key = util::path_to_string(file);
+            if let Some(entry) = index.get(&key, 0) {
+                tracked_entries.push(clone_index_entry(entry));
+            }
+        }
+    }
+
+    // Check whether any entry is sparse or moves outside the sparse cone.
+    let prefix = format!("{}/", src_rel_str.trim_end_matches('/'));
+    let any_sparse_boundary = tracked_entries.iter().any(|entry| {
+        if entry.flags.skip_worktree {
+            return true;
+        }
+        if let Some(suffix) = entry.name.strip_prefix(&prefix) {
+            let dst_key = format!("{}/{}", target_dir_rel_str.trim_end_matches('/'), suffix);
+            return !dst_is_in_sparse_cone(sparse_rules, &dst_key);
+        }
+        false
+    });
+
+    if any_sparse_boundary && !allow_sparse {
+        for entry in &tracked_entries {
+            if entry.flags.skip_worktree {
+                sparse_refused.push(entry.name.clone());
+            } else if let Some(suffix) = entry.name.strip_prefix(&prefix) {
+                let dst_key = format!("{}/{}", target_dir_rel_str.trim_end_matches('/'), suffix);
+                if !dst_is_in_sparse_cone(sparse_rules, &dst_key) {
+                    sparse_refused.push(dst_key);
+                }
+            }
+        }
+        return Ok(MovePlan::default());
+    }
+
+    if !any_sparse_boundary {
+        // Pure in-cone (or non-sparse repo) directory move: keep fast whole-directory
+        // fs rename so untracked files and empty subdirs move with the directory.
+        let mut index_updates = Vec::new();
+        for file in &disk_tree.files {
+            let key = util::path_to_string(file);
+            if index.tracked(&key, 0) {
+                let rel_inside = util::to_relative(file, src);
+                let dst_abs = target_dir.join(rel_inside);
+                index_updates.push(IndexMoveOp {
+                    src: util::workdir_to_absolute(file),
+                    dst: dst_abs,
+                    dst_skip_worktree: false,
+                    rehash_from_disk: true,
+                    materialize_dst: false,
+                });
+            }
+        }
+        if index_updates.is_empty()
+            && lstat_worktree_entry(workdir_root, target_dir, "destination")?.is_none()
+            && !destination_parent_exists_only(workdir_root, src, target_dir)?
+        {
+            // Match existing behavior for `mv dir newname`: requires at least one tracked file.
+            return Err(format!(
+                "fatal: not under version control, source={}, destination={}",
+                src_rel.display(),
+                target_dir_rel.display()
+            ));
+        }
+        return Ok(MovePlan {
+            fs_moves: vec![(src.to_path_buf(), target_dir.to_path_buf())],
+            index_updates,
+            ..MovePlan::default()
+        });
+    }
+
+    // Sparse-aware per-entry directory move (`--sparse` was passed).
+    let mut plan = MovePlan::default();
+    let mut tracked_paths: HashSet<String> = HashSet::with_capacity(tracked_entries.len());
+    for entry in &tracked_entries {
+        tracked_paths.insert(entry.name.clone());
+        let Some(suffix) = entry.name.strip_prefix(&prefix) else {
+            continue;
+        };
+        let entry_src_abs = util::workdir_to_absolute(Path::new(&entry.name));
+        let entry_dst_abs = target_dir.join(suffix);
+        let entry_dst_rel = util::path_to_string(&util::to_workdir_path(&entry_dst_abs));
+        reject_path_beyond_symlink(workdir_root, &entry_src_abs, "source")?;
+        check_destination_collision(
+            workdir_root,
+            &entry_src_abs,
+            &entry_dst_abs,
+            &entry_dst_rel,
+            index,
+            force,
+        )?;
+
+        let src_on_disk = lstat_worktree_entry(workdir_root, &entry_src_abs, "source")?.is_some();
+        let dst_in_cone = dst_is_in_sparse_cone(sparse_rules, &entry_dst_rel);
+
+        if src_on_disk {
+            if dst_in_cone {
+                plan.fs_moves
+                    .push((entry_src_abs.clone(), entry_dst_abs.clone()));
+                plan.index_updates.push(IndexMoveOp {
+                    src: entry_src_abs,
+                    dst: entry_dst_abs,
+                    dst_skip_worktree: false,
+                    rehash_from_disk: true,
+                    materialize_dst: false,
+                });
+            } else {
+                let is_clean =
+                    worktree_entry_matches_index(&workdir, Path::new(&entry.name), entry)
+                        .map_err(|err| format!("fatal: {}", err.message()))?;
+                if is_clean {
+                    plan.fs_removals.push(entry_src_abs.clone());
+                    plan.index_updates.push(IndexMoveOp {
+                        src: entry_src_abs,
+                        dst: entry_dst_abs,
+                        dst_skip_worktree: true,
+                        rehash_from_disk: false,
+                        materialize_dst: false,
+                    });
+                } else {
+                    plan.fs_moves
+                        .push((entry_src_abs.clone(), entry_dst_abs.clone()));
+                    plan.dirty_out_of_cone.push(entry_dst_rel);
+                    plan.index_updates.push(IndexMoveOp {
+                        src: entry_src_abs,
+                        dst: entry_dst_abs,
+                        dst_skip_worktree: false,
+                        rehash_from_disk: true,
+                        materialize_dst: false,
+                    });
+                }
+            }
+        } else {
+            plan.index_updates.push(IndexMoveOp {
+                src: entry_src_abs,
+                dst: entry_dst_abs,
+                dst_skip_worktree: !dst_in_cone,
+                rehash_from_disk: false,
+                materialize_dst: dst_in_cone,
+            });
+        }
+    }
+
+    // Move untracked disk files (and symlinks) that live beneath `src` alongside the
+    // tracked entries so no untracked children are stranded at the source directory.
+    for file_rel in &disk_tree.files {
+        let file_key = util::path_to_string(file_rel);
+        if tracked_paths.contains(&file_key) {
+            continue;
+        }
+        let Some(suffix) = file_key.strip_prefix(&prefix) else {
+            continue;
+        };
+        let untracked_src_abs = util::workdir_to_absolute(file_rel);
+        let untracked_dst_abs = target_dir.join(suffix);
+        let untracked_dst_rel = util::path_to_string(&util::to_workdir_path(&untracked_dst_abs));
+        reject_path_beyond_symlink(workdir_root, &untracked_src_abs, "source")?;
+        check_destination_collision(
+            workdir_root,
+            &untracked_src_abs,
+            &untracked_dst_abs,
+            &untracked_dst_rel,
+            index,
+            force,
+        )?;
+        plan.fs_moves.push((untracked_src_abs, untracked_dst_abs));
+    }
+
+    // Preserve empty subdirectories under `src` at the destination.
+    for empty_dir_rel in &disk_tree.empty_subdirs {
+        let dir_key = util::path_to_string(empty_dir_rel);
+        let Some(suffix) = dir_key.strip_prefix(&prefix) else {
+            continue;
+        };
+        let dst_dir_abs = target_dir.join(suffix);
+        let dst_dir_rel_str = util::path_to_string(&util::to_workdir_path(&dst_dir_abs));
+        if let Some(meta) = lstat_worktree_entry(workdir_root, &dst_dir_abs, "destination")? {
+            if !meta.is_dir || meta.is_symlink {
+                return Err(format!(
+                    "fatal: cannot overwrite, source={}, destination={}",
+                    dir_key, dst_dir_rel_str
+                ));
+            }
+            if !force {
+                return Err(format!(
+                    "fatal: destination already exists, source={}, destination={}",
+                    dir_key, dst_dir_rel_str
+                ));
+            }
+        }
+        plan.fs_dir_creations.push(dst_dir_abs);
+    }
+
+    // Remove the now-empty source subdirectories (deepest-first, ending with `src`).
+    plan.fs_empty_dir_removals.extend(disk_tree.all_dirs);
+
+    Ok(plan)
+}
+
+fn destination_parent_exists_only(
+    workdir_root: &File,
+    src: &Path,
+    target_dir: &Path,
+) -> Result<bool, String> {
+    let Some(src_name) = src.file_name() else {
+        return Ok(false);
+    };
+    if target_dir.file_name() != Some(src_name) {
+        return Ok(false);
+    }
+    let Some(parent) = target_dir.parent() else {
+        return Ok(false);
+    };
+    Ok(lstat_worktree_entry(workdir_root, parent, "destination")?
+        .is_some_and(|m| m.is_dir && !m.is_symlink))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn validate_source_file(
+    workdir_root: &File,
     src: &Path,
     destination: &Path,
     destination_is_dir: bool,
     index: &Index,
     force: bool,
+    allow_sparse: bool,
+    sparse_rules: Option<&SparseCheckoutRules>,
+    sparse_refused: &mut Vec<String>,
 ) -> Result<MovePlan, String> {
-    if !index.tracked(&util::path_to_string(&util::to_workdir_path(src)), 0) {
+    let workdir = util::working_dir();
+    let src_rel = util::to_workdir_path(src);
+    let src_rel_str = util::path_to_string(&src_rel);
+    let Some(src_entry) = index.get(&src_rel_str, 0) else {
         return Err(format!(
             "fatal: not under version control, source={}, destination={}",
-            util::to_workdir_path(src).display(),
+            src_rel.display(),
             util::to_workdir_path(destination).display()
         ));
-    }
+    };
 
     if is_conflicted_in_index(index, src) {
         return Err(format!(
             "fatal: conflicted, source={}, destination={}",
-            util::to_workdir_path(src).display(),
+            src_rel.display(),
             util::to_workdir_path(destination).display()
         ));
     }
@@ -382,7 +1184,7 @@ fn validate_source_file(
         let src_name = src.file_name().ok_or_else(|| {
             format!(
                 "fatal: bad source, source={}, destination={}",
-                util::to_workdir_path(src).display(),
+                src_rel.display(),
                 util::to_workdir_path(destination).display()
             )
         })?;
@@ -390,39 +1192,65 @@ fn validate_source_file(
     } else {
         destination.to_path_buf()
     };
+    let dst_rel_str = util::path_to_string(&util::to_workdir_path(&target));
 
-    if let Ok(meta) = std::fs::symlink_metadata(&target) {
-        // Case-only rename on a case-insensitive FS: the destination stat
-        // resolves to the SOURCE itself (same inode, fold-equal path). This
-        // is the DELIBERATE case-rename mechanism (lore.md 1.14) — allowed
-        // without --force, and perform_moves must never remove_file it (the
-        // old --force path deleted the source's own inode: data loss).
-        let case_only = crate::utils::path_case::is_case_only_pair(
-            &util::path_to_string(&util::to_workdir_path(src)),
-            &util::path_to_string(&util::to_workdir_path(&target)),
-        ) && crate::utils::path_case::same_file_entry(src, &target);
-        if !case_only {
-            if !force {
-                return Err(format!(
-                    "fatal: destination already exists, source={}, destination={}",
-                    util::to_workdir_path(src).display(),
-                    util::to_workdir_path(&target).display()
-                ));
-            }
-            let file_type = meta.file_type();
-            if !(file_type.is_file() || file_type.is_symlink()) {
-                return Err(format!(
-                    "fatal: cannot overwrite, source={}, destination={}",
-                    util::to_workdir_path(src).display(),
-                    util::to_workdir_path(&target).display()
-                ));
-            }
+    let src_is_skip = src_entry.flags.skip_worktree;
+    let dst_in_cone = dst_is_in_sparse_cone(sparse_rules, &dst_rel_str);
+    let dst_is_skip = index
+        .get(&dst_rel_str, 0)
+        .is_some_and(|e| e.flags.skip_worktree);
+
+    if !allow_sparse && (src_is_skip || !dst_in_cone || dst_is_skip) {
+        if src_is_skip {
+            sparse_refused.push(src_rel_str);
+        } else {
+            sparse_refused.push(dst_rel_str);
         }
+        return Ok(MovePlan::default());
+    }
+
+    check_destination_collision(workdir_root, src, &target, &dst_rel_str, index, force)?;
+
+    if !dst_in_cone {
+        let is_clean = worktree_entry_matches_index(&workdir, &src_rel, src_entry)
+            .map_err(|err| format!("fatal: {}", err.message()))?;
+        if is_clean {
+            return Ok(MovePlan {
+                fs_removals: vec![src.to_path_buf()],
+                index_updates: vec![IndexMoveOp {
+                    src: src.to_path_buf(),
+                    dst: target,
+                    dst_skip_worktree: true,
+                    rehash_from_disk: false,
+                    materialize_dst: false,
+                }],
+                ..MovePlan::default()
+            });
+        }
+        return Ok(MovePlan {
+            fs_moves: vec![(src.to_path_buf(), target.clone())],
+            index_updates: vec![IndexMoveOp {
+                src: src.to_path_buf(),
+                dst: target,
+                dst_skip_worktree: false,
+                rehash_from_disk: true,
+                materialize_dst: false,
+            }],
+            dirty_out_of_cone: vec![dst_rel_str],
+            ..MovePlan::default()
+        });
     }
 
     Ok(MovePlan {
         fs_moves: vec![(src.to_path_buf(), target.clone())],
-        index_updates: vec![(src.to_path_buf(), target)],
+        index_updates: vec![IndexMoveOp {
+            src: src.to_path_buf(),
+            dst: target,
+            dst_skip_worktree: false,
+            rehash_from_disk: true,
+            materialize_dst: false,
+        }],
+        ..MovePlan::default()
     })
 }
 
@@ -443,74 +1271,46 @@ fn validate_path_within_workdir(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Builds a move plan for a directory source.
-/// - Moves the whole directory in the filesystem (tracked + untracked + empty dirs).
-/// - Updates the index only for tracked files under the source directory.
-/// - Untracked files are moved with the directory rename and are not added to the index.
-///
-/// Returns:
-/// - `Ok(MovePlan)`: move plan with absolute-path pairs `(src_abs, dst_abs)`.
-/// - `Err(String)`: a formatted fatal error message.
-fn resolve_move_directory(src: &Path, dst: &Path, index: &Index) -> Result<MovePlan, String> {
-    let src_name = src.file_name().ok_or_else(|| {
-        format!(
-            "fatal: bad source, source={}, destination={}",
-            util::to_workdir_path(src).display(),
-            util::to_workdir_path(dst).display()
-        )
-    })?;
-    let target_dir = dst.join(src_name);
-
-    let files = util::list_files(src).map_err(|err| {
-        format!(
-            "fatal: failed to list source directory, source={}, destination={}, error={}",
-            util::to_workdir_path(src).display(),
-            util::to_workdir_path(dst).display(),
-            err
-        )
-    })?;
-
-    let tracked_updates: Vec<(PathBuf, PathBuf)> = files
-        .into_iter()
-        .filter(|file| index.tracked(&util::path_to_string(file), 0))
-        .map(|file| {
-            let relative_path = util::to_relative(&file, src);
-            (
-                util::workdir_to_absolute(&file),
-                util::workdir_to_absolute(target_dir.join(relative_path)),
-            )
-        })
-        .collect();
-
-    Ok(MovePlan {
-        fs_moves: vec![(src.to_path_buf(), target_dir)],
-        index_updates: tracked_updates,
-    })
-}
-
-/// Checks whether the source file is conflicted in the index.
 fn is_conflicted_in_index(index: &Index, src: &Path) -> bool {
     let src_str = util::path_to_string(&util::to_workdir_path(src));
     (1..=3).any(|stage| index.tracked(&src_str, stage))
 }
-/// Checks whether multiple move operations target the same destination path.
-/// Case-only directory rename plan: one fs rename `Dir` → `dir`, with every
-/// tracked entry under the old prefix rekeyed to the new prefix.
+
 fn plan_case_only_directory_rename(
     src: &Path,
     destination: &Path,
     index: &Index,
+    allow_sparse: bool,
+    sparse_rules: Option<&SparseCheckoutRules>,
+    sparse_refused: &mut Vec<String>,
 ) -> Result<MovePlan, String> {
     let src_rel = util::to_workdir_path(src);
     let dst_rel = util::to_workdir_path(destination);
     let mut index_updates = Vec::new();
     for tracked in index.tracked_files() {
         if let Ok(suffix) = tracked.strip_prefix(&src_rel) {
-            index_updates.push((
-                util::workdir_to_absolute(&tracked),
-                util::workdir_to_absolute(dst_rel.join(suffix)),
-            ));
+            let src_key = util::path_to_string(&tracked);
+            let dst_path_rel = dst_rel.join(suffix);
+            let dst_key = util::path_to_string(&dst_path_rel);
+            let src_skip = index
+                .get(&src_key, 0)
+                .is_some_and(|e| e.flags.skip_worktree);
+            let dst_in_cone = dst_is_in_sparse_cone(sparse_rules, &dst_key);
+            if !allow_sparse && (src_skip || !dst_in_cone) {
+                sparse_refused.push(if src_skip { src_key } else { dst_key });
+                continue;
+            }
+            index_updates.push(IndexMoveOp {
+                src: util::workdir_to_absolute(&tracked),
+                dst: util::workdir_to_absolute(&dst_path_rel),
+                dst_skip_worktree: !dst_in_cone,
+                rehash_from_disk: !src_skip && dst_in_cone,
+                materialize_dst: src_skip && dst_in_cone,
+            });
         }
+    }
+    if !sparse_refused.is_empty() {
+        return Ok(MovePlan::default());
     }
     if index_updates.is_empty() {
         return Err(format!(
@@ -522,13 +1322,25 @@ fn plan_case_only_directory_rename(
     Ok(MovePlan {
         fs_moves: vec![(src.to_path_buf(), destination.to_path_buf())],
         index_updates,
+        ..MovePlan::default()
     })
 }
 
-fn has_duplicate_target(moves: &[(PathBuf, PathBuf)]) -> bool {
+fn has_duplicate_target(plan: &MovePlan) -> bool {
     let mut target_paths = HashSet::new();
-    for (_, target) in moves {
+    for (_, target) in &plan.fs_moves {
         if !target_paths.insert(target.clone()) {
+            return true;
+        }
+    }
+    for dir_target in &plan.fs_dir_creations {
+        if !target_paths.insert(dir_target.clone()) {
+            return true;
+        }
+    }
+    let mut idx_targets = HashSet::new();
+    for op in &plan.index_updates {
+        if !idx_targets.insert(op.dst.clone()) {
             return true;
         }
     }
@@ -541,7 +1353,23 @@ fn plan_targets_existing_planned_destination(existing: &MovePlan, candidate: &Mo
             .fs_moves
             .iter()
             .any(|(_, existing_target)| existing_target == candidate_target)
-    })
+            || existing
+                .fs_dir_creations
+                .iter()
+                .any(|existing_dir| existing_dir == candidate_target)
+    }) || candidate.fs_dir_creations.iter().any(|candidate_dir| {
+        existing
+            .fs_moves
+            .iter()
+            .any(|(_, existing_target)| existing_target == candidate_dir)
+            || existing
+                .fs_dir_creations
+                .iter()
+                .any(|existing_dir| existing_dir == candidate_dir)
+    }) || candidate
+        .index_updates
+        .iter()
+        .any(|cand| existing.index_updates.iter().any(|ex| ex.dst == cand.dst))
 }
 
 fn remove_index_entry_all_stages(index: &mut Index, path: &str) {
@@ -550,7 +1378,444 @@ fn remove_index_entry_all_stages(index: &mut Index, path: &str) {
     }
 }
 
-fn perform_moves(
+fn clone_entry_with_new_name(
+    source_entry: &IndexEntry,
+    new_name: String,
+    skip_worktree: bool,
+) -> IndexEntry {
+    let name_len = new_name.len().min(0x0FFF) as u16;
+    IndexEntry {
+        ctime: source_entry.ctime.clone(),
+        mtime: source_entry.mtime.clone(),
+        dev: source_entry.dev,
+        ino: source_entry.ino,
+        mode: source_entry.mode,
+        uid: source_entry.uid,
+        gid: source_entry.gid,
+        size: source_entry.size,
+        hash: source_entry.hash,
+        flags: Flags {
+            assume_valid: source_entry.flags.assume_valid,
+            extended: skip_worktree || source_entry.flags.intent_to_add,
+            stage: 0,
+            name_length: name_len,
+            skip_worktree,
+            intent_to_add: source_entry.flags.intent_to_add,
+        },
+        name: new_name,
+    }
+}
+
+#[cfg(unix)]
+fn split_parent_and_leaf(rel: &Path) -> io::Result<(Option<PathBuf>, std::ffi::CString)> {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+
+    let mut parts = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(name) => parts.push(name.to_os_string()),
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "worktree path must be relative without '..'",
+                ));
+            }
+        }
+    }
+    let leaf = parts.pop().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "worktree path has no final component",
+        )
+    })?;
+    let c_leaf = CString::new(leaf.as_bytes()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "worktree path contains interior NUL",
+        )
+    })?;
+    let parent = if parts.is_empty() {
+        None
+    } else {
+        let mut pb = PathBuf::new();
+        for p in parts {
+            pb.push(p);
+        }
+        Some(pb)
+    };
+    Ok((parent, c_leaf))
+}
+
+#[cfg(unix)]
+fn rename_beneath(
+    workdir_root: &File,
+    src_rel: &Path,
+    dst_rel: &Path,
+    case_only: bool,
+) -> Result<(), String> {
+    use std::{ffi::CString, os::fd::AsRawFd};
+
+    let (src_parent, c_src_leaf) = split_parent_and_leaf(src_rel)
+        .map_err(|e| format!("fatal: invalid source path '{}': {e}", src_rel.display()))?;
+    let (dst_parent, c_dst_leaf) = split_parent_and_leaf(dst_rel).map_err(|e| {
+        format!(
+            "fatal: invalid destination path '{}': {e}",
+            dst_rel.display()
+        )
+    })?;
+
+    let src_dir = beneath::open_beneath(
+        workdir_root,
+        src_parent.as_deref().unwrap_or(Path::new(".")),
+    )
+    .map_err(|err| {
+        if is_beneath_symlink_error(&err) {
+            format!("fatal: source is beyond a symbolic link: '{}'", src_rel.display())
+        } else {
+            format!(
+                "fatal: failed to open source parent directory, source={}, destination={}, error={}",
+                src_rel.display(),
+                dst_rel.display(),
+                err
+            )
+        }
+    })?;
+    let dst_dir = beneath::open_beneath(
+        workdir_root,
+        dst_parent.as_deref().unwrap_or(Path::new(".")),
+    )
+    .map_err(|err| {
+        if is_beneath_symlink_error(&err) {
+            format!(
+                "fatal: destination is beyond a symbolic link: '{}'",
+                dst_rel.display()
+            )
+        } else {
+            format!(
+                "fatal: failed to open destination parent directory, source={}, destination={}, error={}",
+                src_rel.display(),
+                dst_rel.display(),
+                err
+            )
+        }
+    })?;
+
+    let mut src_st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `src_dir` is a verified pinned directory fd beneath `workdir_root`
+    // and `c_src_leaf` is a single-component NUL-terminated name; `AT_SYMLINK_NOFOLLOW`
+    // never follows symlinks.
+    if unsafe {
+        libc::fstatat(
+            src_dir.as_raw_fd(),
+            c_src_leaf.as_ptr(),
+            &mut src_st,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } != 0
+    {
+        let err = io::Error::last_os_error();
+        return Err(format!(
+            "fatal: failed to move, source={}, destination={}, error={}",
+            src_rel.display(),
+            dst_rel.display(),
+            err
+        ));
+    }
+
+    // SAFETY: both `src_dir` and `dst_dir` are pinned directory fds verified beneath
+    // `workdir_root` without following any symlink ancestors; `renameat` operates
+    // directly on the leaf entries without following symlinks.
+    let rc = unsafe {
+        libc::renameat(
+            src_dir.as_raw_fd(),
+            c_src_leaf.as_ptr(),
+            dst_dir.as_raw_fd(),
+            c_dst_leaf.as_ptr(),
+        )
+    };
+    if rc == 0 {
+        return Ok(());
+    }
+    let err = io::Error::last_os_error();
+
+    if case_only {
+        let mut tmp_name_chosen: Option<(String, CString)> = None;
+        for attempt in 0..64u32 {
+            let candidate = format!(".libra-mv-{}-{attempt}-tmp", std::process::id());
+            let Ok(c_cand) = CString::new(candidate.as_str()) else {
+                continue;
+            };
+            let mut tmp_st: libc::stat = unsafe { std::mem::zeroed() };
+            let stat_rc = unsafe {
+                libc::fstatat(
+                    dst_dir.as_raw_fd(),
+                    c_cand.as_ptr(),
+                    &mut tmp_st,
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            };
+            if stat_rc != 0 && io::Error::last_os_error().kind() == io::ErrorKind::NotFound {
+                tmp_name_chosen = Some((candidate, c_cand));
+                break;
+            }
+        }
+        if let Some((tmp_display, c_tmp)) = tmp_name_chosen {
+            let step1 = unsafe {
+                libc::renameat(
+                    src_dir.as_raw_fd(),
+                    c_src_leaf.as_ptr(),
+                    dst_dir.as_raw_fd(),
+                    c_tmp.as_ptr(),
+                )
+            };
+            if step1 == 0 {
+                let step2 = unsafe {
+                    libc::renameat(
+                        dst_dir.as_raw_fd(),
+                        c_tmp.as_ptr(),
+                        dst_dir.as_raw_fd(),
+                        c_dst_leaf.as_ptr(),
+                    )
+                };
+                if step2 == 0 {
+                    return Ok(());
+                }
+                let step2_err = io::Error::last_os_error();
+                let restore = unsafe {
+                    libc::renameat(
+                        dst_dir.as_raw_fd(),
+                        c_tmp.as_ptr(),
+                        src_dir.as_raw_fd(),
+                        c_src_leaf.as_ptr(),
+                    )
+                };
+                if restore != 0 {
+                    let restore_err = io::Error::last_os_error();
+                    return Err(format!(
+                        "fatal: case rename failed mid-way and the file could not \
+                         be restored: it is at '{}' (intended '{}'); step error={}, \
+                         restore error={}",
+                        tmp_display,
+                        dst_rel.display(),
+                        step2_err,
+                        restore_err
+                    ));
+                }
+            }
+        }
+    }
+
+    Err(format!(
+        "fatal: failed to move, source={}, destination={}, error={}",
+        src_rel.display(),
+        dst_rel.display(),
+        err
+    ))
+}
+
+#[cfg(windows)]
+fn split_windows_parent_and_leaf(
+    rel: &Path,
+) -> Result<(Option<PathBuf>, std::ffi::OsString), String> {
+    let mut components: Vec<std::ffi::OsString> = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            std::path::Component::Normal(part) => components.push(part.to_os_string()),
+            std::path::Component::CurDir => {}
+            _ => {
+                return Err(format!(
+                    "path '{}' must be relative to the worktree",
+                    rel.display()
+                ));
+            }
+        }
+    }
+    let Some(leaf) = components.pop() else {
+        return Err(format!("path '{}' has no file name", rel.display()));
+    };
+    let parent = if components.is_empty() {
+        None
+    } else {
+        let mut pb = PathBuf::new();
+        for part in components {
+            pb.push(part);
+        }
+        Some(pb)
+    };
+    Ok((parent, leaf))
+}
+
+#[cfg(windows)]
+fn rename_beneath(
+    workdir_root: &File,
+    src_rel: &Path,
+    dst_rel: &Path,
+    case_only: bool,
+) -> Result<(), String> {
+    let (src_parent, src_leaf) = split_windows_parent_and_leaf(src_rel)
+        .map_err(|e| format!("fatal: invalid source path '{}': {e}", src_rel.display()))?;
+    let (dst_parent, dst_leaf) = split_windows_parent_and_leaf(dst_rel).map_err(|e| {
+        format!(
+            "fatal: invalid destination path '{}': {e}",
+            dst_rel.display()
+        )
+    })?;
+
+    let src_dir = beneath::open_beneath(
+        workdir_root,
+        src_parent.as_deref().unwrap_or(Path::new(".")),
+    )
+    .map_err(|err| {
+        if is_beneath_symlink_error(&err) {
+            format!("fatal: source is beyond a symbolic link: '{}'", src_rel.display())
+        } else {
+            format!(
+                "fatal: failed to open source parent directory, source={}, destination={}, error={}",
+                src_rel.display(),
+                dst_rel.display(),
+                err
+            )
+        }
+    })?;
+    let dst_dir = beneath::open_beneath(
+        workdir_root,
+        dst_parent.as_deref().unwrap_or(Path::new(".")),
+    )
+    .map_err(|err| {
+        if is_beneath_symlink_error(&err) {
+            format!(
+                "fatal: destination is beyond a symbolic link: '{}'",
+                dst_rel.display()
+            )
+        } else {
+            format!(
+                "fatal: failed to open destination parent directory, source={}, destination={}, error={}",
+                src_rel.display(),
+                dst_rel.display(),
+                err
+            )
+        }
+    })?;
+
+    let err = match libra_core::utils::windows_fs::rename_entry_beneath_parents(
+        &src_dir, &src_leaf, &dst_dir, &dst_leaf, true,
+    ) {
+        Ok(()) => return Ok(()),
+        Err(err) => err,
+    };
+
+    if case_only {
+        let mut tmp_name = None;
+        for attempt in 0..64u32 {
+            let candidate_name = format!(".libra-mv-{}-{attempt}-tmp", std::process::id());
+            let candidate_rel = match &dst_parent {
+                Some(parent) => parent.join(&candidate_name),
+                None => PathBuf::from(&candidate_name),
+            };
+            if matches!(
+                beneath::lstat_beneath(workdir_root, &candidate_rel),
+                Err(e) if e.kind() == io::ErrorKind::NotFound
+            ) {
+                tmp_name = Some((candidate_name, candidate_rel));
+                break;
+            }
+        }
+        if let Some((candidate_name, candidate_rel)) = tmp_name
+            && libra_core::utils::windows_fs::rename_entry_beneath_parents(
+                &src_dir,
+                &src_leaf,
+                &dst_dir,
+                std::ffi::OsStr::new(&candidate_name),
+                false,
+            )
+            .is_ok()
+        {
+            match libra_core::utils::windows_fs::rename_entry_beneath_parents(
+                &dst_dir,
+                std::ffi::OsStr::new(&candidate_name),
+                &dst_dir,
+                &dst_leaf,
+                true,
+            ) {
+                Ok(()) => return Ok(()),
+                Err(step2) => {
+                    if let Err(restore) =
+                        libra_core::utils::windows_fs::rename_entry_beneath_parents(
+                            &dst_dir,
+                            std::ffi::OsStr::new(&candidate_name),
+                            &src_dir,
+                            &src_leaf,
+                            false,
+                        )
+                    {
+                        return Err(format!(
+                            "fatal: case rename failed mid-way and the file could not \
+                             be restored: it is at '{}' (intended '{}'); step error={}, \
+                             restore error={}",
+                            candidate_rel.display(),
+                            dst_rel.display(),
+                            step2,
+                            restore
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    Err(format!(
+        "fatal: failed to move, source={}, destination={}, error={}",
+        src_rel.display(),
+        dst_rel.display(),
+        err
+    ))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn rename_beneath(
+    _workdir_root: &File,
+    src_rel: &Path,
+    dst_rel: &Path,
+    _case_only: bool,
+) -> Result<(), String> {
+    Err(format!(
+        "fatal: handle-relative worktree rename from '{}' to '{}' is unsupported on this platform",
+        src_rel.display(),
+        dst_rel.display()
+    ))
+}
+
+fn prune_empty_ancestors_beneath(workdir_root: &File, rel_dir: &Path) {
+    let mut cur_rel = rel_dir.to_path_buf();
+    while !cur_rel.as_os_str().is_empty() {
+        if beneath::remove_empty_dir_beneath(workdir_root, &cur_rel).is_err() {
+            break;
+        }
+        if !cur_rel.pop() {
+            break;
+        }
+    }
+}
+
+fn calc_blob_hash_beneath(
+    workdir: &Path,
+    workdir_root: &File,
+    rel: &Path,
+) -> io::Result<ObjectHash> {
+    let meta = beneath::lstat_beneath(workdir_root, rel)?;
+    if meta.is_symlink {
+        let target = beneath::read_symlink_beneath(workdir_root, rel)?;
+        return Ok(Blob::from_content_bytes(target).id);
+    }
+    let mut file = beneath::open_file_beneath_blocking(workdir_root, rel)?;
+    calc_regular_file_blob_hash_from_file(&mut file, workdir, workdir_root, rel)?
+        .ok_or_else(|| io::Error::other("file size changed concurrently while hashing"))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn perform_moves(
+    workdir_root: &File,
     plan: MovePlan,
     verbose: bool,
     dry_run: bool,
@@ -560,43 +1825,94 @@ fn perform_moves(
     output: &OutputConfig,
 ) -> Result<MvOutput, String> {
     let mut moved_count = 0usize;
+    let workdir = util::working_dir();
 
-    // `-k`/`--skip-errors` stays silent on stderr in human mode (matching Git's
-    // `mv -k`); the dropped sources are surfaced only via `MvOutput.skipped` in
-    // the structured `--json`/`--machine` output.
+    let output_moves = if plan.fs_moves.is_empty() {
+        index_ops_for_output(&plan.index_updates)
+    } else {
+        move_pairs_for_output(&plan.fs_moves)
+    };
     let output_result = MvOutput {
-        moves: move_pairs_for_output(&plan.fs_moves),
-        index_updates: move_pairs_for_output(&plan.index_updates),
+        moves: output_moves,
+        index_updates: index_ops_for_output(&plan.index_updates),
         dry_run,
         forced: force,
         verbose,
         skipped,
+        sparse_paths: Vec::new(),
     };
+
+    if dry_run {
+        if !output.is_json() && !output.quiet {
+            for (src, dst) in &plan.fs_moves {
+                let src_wd = util::to_workdir_path(src);
+                let dst_wd = util::to_workdir_path(dst);
+                println!(
+                    "Checking rename of '{}' to '{}'",
+                    src_wd.display(),
+                    dst_wd.display()
+                );
+                println!("Renaming {} to {}", src_wd.display(), dst_wd.display());
+            }
+            if plan.fs_moves.is_empty() {
+                for op in &plan.index_updates {
+                    let src_wd = util::to_workdir_path(&op.src);
+                    let dst_wd = util::to_workdir_path(&op.dst);
+                    println!(
+                        "Checking rename of '{}' to '{}'",
+                        src_wd.display(),
+                        dst_wd.display()
+                    );
+                    println!("Renaming {} to {}", src_wd.display(), dst_wd.display());
+                }
+            }
+        }
+        return Ok(output_result);
+    }
+
+    // Batch-prefetch any missing promisor blobs needed to materialize out-of-cone -> in-cone moves.
+    let materialize_oids: BTreeSet<ObjectHash> = plan
+        .index_updates
+        .iter()
+        .filter(|op| op.materialize_dst)
+        .filter_map(|op| {
+            let src_rel = util::path_to_string(&util::to_workdir_path(&op.src));
+            index.get(&src_rel, 0).map(|e| e.hash)
+        })
+        .collect();
+    if !materialize_oids.is_empty()
+        && let Ok(storage) = util::try_objects_storage()
+    {
+        let missing: Vec<ObjectHash> = materialize_oids
+            .into_iter()
+            .filter(|oid| storage.get_object_type(oid).is_err())
+            .collect();
+        if !missing.is_empty() {
+            crate::command::fetch::lazy_fetch_objects(&missing)
+                .await
+                .map_err(|err| {
+                    format!(
+                        "fatal: failed to fetch {} missing blob(s) for mv: {err}",
+                        missing.len()
+                    )
+                })?;
+        }
+    }
 
     for (src, dst) in &plan.fs_moves {
         let src_workdir = util::to_workdir_path(src);
         let dst_workdir = util::to_workdir_path(dst);
 
-        // If it's a dry run, we just print the move operations without performing them.
-        if dry_run {
-            if !output.is_json() && !output.quiet {
-                println!(
-                    "Checking rename of '{}' to '{}'",
-                    src_workdir.display(),
-                    dst_workdir.display()
-                );
-                println!(
-                    "Renaming {} to {}",
-                    src_workdir.display(),
-                    dst_workdir.display()
-                );
-            }
-            continue;
-        }
-        // For actual move, we first check if the parent directory of the destination exists, if not, we try to create it.
-        if let Some(parent) = dst.parent()
-            && let Err(err) = std::fs::create_dir_all(parent)
+        if let Some(parent) = dst_workdir.parent()
+            && !parent.as_os_str().is_empty()
+            && let Err(err) = beneath::ensure_dir_beneath(workdir_root, parent, None)
         {
+            if is_beneath_symlink_error(&err) {
+                return Err(format!(
+                    "fatal: destination is beyond a symbolic link: '{}'",
+                    dst_workdir.display()
+                ));
+            }
             return Err(format!(
                 "fatal: failed to create destination directory, source={}, destination={}, error={}",
                 src_workdir.display(),
@@ -605,87 +1921,28 @@ fn perform_moves(
             ));
         }
 
-        // Case-only pair (fold-equal path, same inode): the destination IS
-        // the source — force-removing it would delete the only copy.
         let case_only = crate::utils::path_case::is_case_only_pair(
             &util::path_to_string(&src_workdir),
             &util::path_to_string(&dst_workdir),
         ) && crate::utils::path_case::same_file_entry(src, dst);
         if force
             && !case_only
-            && let Ok(meta) = std::fs::symlink_metadata(dst)
+            && let Some(meta) = lstat_worktree_entry(workdir_root, dst, "destination")?
+            && (meta.is_file || meta.is_symlink)
+            && let Err(err) = beneath::remove_file_or_symlink_beneath(workdir_root, &dst_workdir)
         {
-            let file_type = meta.file_type();
-            if (file_type.is_file() || file_type.is_symlink())
-                && let Err(err) = std::fs::remove_file(dst)
-            {
-                return Err(format!(
-                    "fatal: failed to remove destination before force move, source={}, destination={}, error={}",
-                    src_workdir.display(),
-                    dst_workdir.display(),
-                    err
-                ));
-            }
+            return Err(format!(
+                "fatal: failed to remove destination before force move, source={}, destination={}, error={}",
+                src_workdir.display(),
+                dst_workdir.display(),
+                err
+            ));
         }
 
-        // Perform the move operation in the filesystem. A direct rename is
-        // an atomic in-place case change on APFS/NTFS (Git relies on this);
-        // fall back to a two-step rename through a temp name only when the
-        // direct rename fails for a case-only pair.
-        if let Err(e) = std::fs::rename(src, dst) {
-            let mut renamed = false;
-            if case_only {
-                // Collision-free temp name in the same directory: rename(2)
-                // REPLACES an existing destination, so a predictable temp
-                // path could destroy an unrelated file. Probe candidates
-                // until one is genuinely absent; give up (source untouched)
-                // rather than ever overwriting.
-                let mut tmp = None;
-                for attempt in 0..64u32 {
-                    let candidate = dst
-                        .with_file_name(format!(".libra-mv-{}-{attempt}-tmp", std::process::id()));
-                    if std::fs::symlink_metadata(&candidate).is_err() {
-                        tmp = Some(candidate);
-                        break;
-                    }
-                }
-                if let Some(tmp) = tmp
-                    && std::fs::rename(src, &tmp).is_ok()
-                {
-                    match std::fs::rename(&tmp, dst) {
-                        Ok(()) => renamed = true,
-                        Err(step2) => {
-                            // Restore rather than leaving the temp name; if
-                            // even the restore fails, say EXACTLY where the
-                            // file is — never fail silently with a strand.
-                            if let Err(restore) = std::fs::rename(&tmp, src) {
-                                return Err(format!(
-                                    "fatal: case rename failed mid-way and the file could not \
-                                     be restored: it is at '{}' (intended '{}'); step error={}, \
-                                     restore error={}",
-                                    tmp.display(),
-                                    dst_workdir.display(),
-                                    step2,
-                                    restore
-                                ));
-                            }
-                        }
-                    }
-                }
-            }
-            if !renamed {
-                return Err(format!(
-                    "fatal: failed to move, source={}, destination={}, error={}",
-                    src_workdir.display(),
-                    dst_workdir.display(),
-                    e
-                ));
-            }
-        }
+        rename_beneath(workdir_root, &src_workdir, &dst_workdir, case_only)?;
 
         moved_count += 1;
 
-        // Print the move operation if verbose is enabled.
         if verbose && !output.is_json() && !output.quiet {
             println!(
                 "Renaming {} to {}",
@@ -695,58 +1952,154 @@ fn perform_moves(
         }
     }
 
-    if dry_run {
-        return Ok(output_result);
+    // Create destination empty subdirectories preserved during sparse directory moves.
+    for dst_dir in &plan.fs_dir_creations {
+        let dst_dir_workdir = util::to_workdir_path(dst_dir);
+        if let Err(err) = beneath::ensure_dir_beneath(workdir_root, &dst_dir_workdir, None) {
+            if is_beneath_symlink_error(&err) {
+                return Err(format!(
+                    "fatal: destination is beyond a symbolic link: '{}'",
+                    dst_dir_workdir.display()
+                ));
+            }
+            return Err(format!(
+                "fatal: failed to create destination directory '{}': {err}",
+                dst_dir_workdir.display()
+            ));
+        }
+        moved_count += 1;
     }
 
-    // Update index only after all filesystem moves succeeded.
-    for (src, dst) in &plan.index_updates {
-        let src_rel = util::path_to_string(&util::to_workdir_path(src));
-        let dst_workdir = util::to_workdir_path(dst);
+    // Remove clean in-cone files that moved out-of-cone into sparse-only entries.
+    for removal in &plan.fs_removals {
+        let removal_workdir = util::to_workdir_path(removal);
+        if let Err(err) = beneath::remove_file_or_symlink_beneath(workdir_root, &removal_workdir)
+            && err.kind() != io::ErrorKind::NotFound
+        {
+            return Err(format!(
+                "fatal: failed to remove '{}' while moving outside sparse cone: {err}",
+                removal_workdir.display()
+            ));
+        }
+        if let Some(parent) = removal_workdir.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            prune_empty_ancestors_beneath(workdir_root, parent);
+        }
+        moved_count += 1;
+    }
+
+    // Remove empty source directories left behind after per-entry sparse directory moves.
+    for rel_dir in &plan.fs_empty_dir_removals {
+        if !rel_dir.as_os_str().is_empty() {
+            let _ = beneath::remove_empty_dir_beneath(workdir_root, rel_dir);
+        }
+    }
+
+    // Update index entries (and materialize any out-of-cone -> in-cone moves).
+    for op in &plan.index_updates {
+        let src_rel = util::path_to_string(&util::to_workdir_path(&op.src));
+        let dst_workdir = util::to_workdir_path(&op.dst);
         let dst_rel = util::path_to_string(&dst_workdir);
 
         remove_index_entry_all_stages(index, &dst_rel);
 
         if let Some(source_entry) = index.remove(&src_rel, 0) {
-            // Stat BEFORE hashing the moved file — see verified_index_entry
-            // (2026-08-06 R0-8 review).
-            let pre_read = std::fs::symlink_metadata(dst).ok();
-            let new_entry = calc_file_blob_hash(dst)
+            if op.materialize_dst {
+                if force
+                    && let Some(meta) = lstat_worktree_entry(workdir_root, &op.dst, "destination")?
+                    && (meta.is_file || meta.is_symlink)
+                {
+                    beneath::remove_file_or_symlink_beneath(workdir_root, &dst_workdir).map_err(
+                        |err| {
+                            format!(
+                                "fatal: failed to remove destination '{}' before materializing: {err}",
+                                dst_rel
+                            )
+                        },
+                    )?;
+                }
+                let mat_entry = clone_entry_with_new_name(&source_entry, dst_rel.clone(), false);
+                materialize_entry_nofollow(&workdir, &dst_workdir, &mat_entry)
+                    .map_err(|err| format!("fatal: {}", err.message()))?;
+                let pre_read = std::fs::symlink_metadata(&op.dst).ok();
+                let mut entry = crate::command::verified_index_entry(
+                    &dst_workdir,
+                    mat_entry.hash,
+                    &workdir,
+                    pre_read.as_ref(),
+                )
                 .map_err(|err| {
                     format!(
-                        "failed to calculate hash for moved file, source={}, destination={}, error={}",
-                        src_rel, dst_rel, err
+                        "fatal: failed to build index entry for materialized file '{}': {err}",
+                        dst_rel
                     )
-                })
-                .and_then(|hash| {
-                    crate::command::verified_index_entry(
-                        &dst_workdir,
-                        hash,
-                        &util::working_dir(),
-                        pre_read.as_ref(),
-                    )
+                })?;
+                entry.mode = source_entry.mode;
+                entry.flags.skip_worktree = false;
+                entry.flags.intent_to_add = source_entry.flags.intent_to_add;
+                index.add(entry);
+            } else if op.rehash_from_disk {
+                let pre_read = std::fs::symlink_metadata(&op.dst).ok();
+                let new_entry = calc_blob_hash_beneath(&workdir, workdir_root, &dst_workdir)
                     .map_err(|err| {
                         format!(
-                            "failed to build index entry for moved file, source={}, destination={}, error={}",
+                            "failed to calculate hash for moved file, source={}, destination={}, error={}",
                             src_rel, dst_rel, err
                         )
                     })
-                });
-
-            match new_entry {
-                Ok(mut entry) => {
-                    entry.flags.skip_worktree = source_entry.flags.skip_worktree;
-                    entry.flags.intent_to_add = source_entry.flags.intent_to_add;
-                    index.add(entry);
+                    .and_then(|hash| {
+                        crate::command::verified_index_entry(
+                            &dst_workdir,
+                            hash,
+                            &workdir,
+                            pre_read.as_ref(),
+                        )
+                        .map_err(|err| {
+                            format!(
+                                "failed to build index entry for moved file, source={}, destination={}, error={}",
+                                src_rel, dst_rel, err
+                            )
+                        })
+                    });
+                match new_entry {
+                    Ok(mut entry) => {
+                        entry.flags.skip_worktree = op.dst_skip_worktree;
+                        entry.flags.intent_to_add = source_entry.flags.intent_to_add;
+                        index.add(entry);
+                    }
+                    Err(err) => {
+                        return Err(format!("fatal: {err}"));
+                    }
                 }
-                Err(err) => {
-                    return Err(format!("fatal: {err}"));
-                }
+            } else {
+                let entry =
+                    clone_entry_with_new_name(&source_entry, dst_rel.clone(), op.dst_skip_worktree);
+                index.add(entry);
             }
+            moved_count += 1;
         }
     }
 
-    // After performing all moves, save the index if there were any moves.
+    if !plan.dirty_out_of_cone.is_empty() && !output.is_json() && !output.quiet {
+        eprintln!(
+            "The following paths have been moved outside the\n\
+             sparse-checkout definition but are not sparse due to local\n\
+             modifications."
+        );
+        for p in &plan.dirty_out_of_cone {
+            eprintln!("{p}");
+        }
+        if should_emit_update_sparse_path_advice().await {
+            eprintln!(
+                "hint: To correct the sparsity of these paths, do the following:\n\
+                 hint: * Use \"libra add --sparse <paths>\" to update the index\n\
+                 hint: * Use \"libra sparse-checkout reapply\" to apply the sparsity rules\n\
+                 hint: Disable this message with \"libra config set advice.updateSparsePath false\""
+            );
+        }
+    }
+
     if moved_count > 0
         && let Err(e) = crate::utils::index_tx::publish(index, &path::index())
     {
@@ -762,6 +2115,15 @@ fn move_pairs_for_output(pairs: &[(PathBuf, PathBuf)]) -> Vec<MovePair> {
         .map(|(source, destination)| MovePair {
             source: util::to_workdir_path(source).display().to_string(),
             destination: util::to_workdir_path(destination).display().to_string(),
+        })
+        .collect()
+}
+
+fn index_ops_for_output(ops: &[IndexMoveOp]) -> Vec<MovePair> {
+    ops.iter()
+        .map(|op| MovePair {
+            source: util::to_workdir_path(&op.src).display().to_string(),
+            destination: util::to_workdir_path(&op.dst).display().to_string(),
         })
         .collect()
 }

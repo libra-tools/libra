@@ -85,3 +85,5 @@ flowchart TD
 - 2026-11-23（PM-39 / #989）：新增 `validate_merge_modes`，在 `Merge` 分派与取锁之前拒绝：多个控制形式、控制形式配 `-s/--strategy`（`cannot mix --commit, --abort, --quit or -s/--strategy`）、控制形式带位置 ref（`too many arguments...`），均 `LBR-CLI-002`；移除 clap 层 `conflicts_with`（其错误不含稳定码）。回归：`notes_merge_mode_validation`（AC1–AC8，含既有锁存在时仍报 CLI-002）；`notes_test` 85/85。
 
 - 2026-11-23（PM-34 / #988）：`resolve_notes_ref` 增加 `GIT_NOTES_REF` 层（`--ref` > `GIT_NOTES_REF` > `core.notesRef` > 默认），取值 trim 后非空即原样使用；`get-ref` 原样回显，其余子命令仍以 `validate_notes_ref` 在任何读写前拒绝非 `refs/notes/` 值（`LBR-CLI-002`）。回归：`notes_default_ref_follows_env`（AC1–AC6）；`notes_test` 86/86。
+
+- 2026-12-06（Wave AC `CSN-14` / #988，关闭 `DEFER-PM-08`）：`refs/notes/*` 纳入 `for-each-ref` 枚举并与 `update-ref refs/notes/*` 双向同步；`--ref` 统一经 `expand_notes_ref` 展开短名；只读 `show`/`list` 支持 tree-ish/reflog 目标；`-C`/`-F`/`copy`/`show` 全链路二进制安全。

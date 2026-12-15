@@ -95,7 +95,9 @@ and still adds no erase-line sequences.
 ### `--output=<file>`
 
 `--output=<file>` writes the human-readable log to `<file>` and leaves stdout
-empty. An existing regular file is overwritten in place — same inode, same
+empty. When combined with `-q`/`--quiet` (e.g., `libra log -p -q --output=log.txt`),
+`-q`/`--quiet` suppresses preceding diff flags while still writing the commit headers
+to `<file>` and leaving stdout empty. An existing regular file is overwritten in place — same inode, same
 permissions, truncated through the verified descriptor, like Git's
 `xfopen(path, "w")` — while a directory target fails with `LBR-IO-002`. Any path
 whose final target lives inside the repository metadata directory `.libra/` is
@@ -161,35 +163,41 @@ libra log -R -p -1
 
 `--after=<date>` is a visible alias of `--since` and `--before=<date>` of `--until`;
 both spellings parse and fail identically (an unparseable date stays `LBR-CLI-002`,
-exit 129).
+exit 129). Repeated `--since`/`--after` flags and repeated `--until`/`--before` flags
+use last-one-wins semantics, and accept RFC 2822 dates, raw `<timestamp> <tz>` values,
+and `@<timestamp>` epochs in addition to ISO/RFC 3339 and relative expressions.
 
 ```bash
 libra log --after=2026-01-15 --oneline
 libra log --before=2026-02-15 --oneline
 ```
 
-### `--no-walk[=<mode>]`
+### `--no-walk[=<mode>]` / `--do-walk`
 
 With `--no-walk` log shows only the commits named on the command line and does not
 walk their ancestry. The bare flag (=`--no-walk=sorted`) orders them by commit time,
 newest first; `--no-walk=unsorted` keeps the command-line order. Any other mode is
-rejected with `LBR-CLI-002`.
+rejected with `LBR-CLI-002`. `--do-walk` re-enables normal ancestry traversal, overriding
+an earlier `--no-walk` (last-one-wins in both human and `--json` modes).
 
 ```bash
 libra log --no-walk --format=%H <commit-a> <commit-b>
 libra log --no-walk=unsorted --oneline <commit-a> <commit-b>
+libra log --no-walk --do-walk --oneline
 ```
 
-### `--tags[=<pattern>]`
+### `--tags[=<pattern>]` / `--no-tags`
 
 `--tags` pretends every ref under `refs/tags/` is listed on the command line: without
 an explicit revision it replaces the implicit `HEAD` start, and the pattern (Git
 wildmatch) restricts the tags taken. Combine it with `--no-walk` to list exactly the
-tagged commits.
+tagged commits. `--no-tags` cancels an earlier `--tags` (last-one-wins in both human
+and `--json` modes).
 
 ```bash
 libra log --tags --oneline
 libra log --tags='v*' --no-walk --format=%H
+libra log --tags --no-tags --oneline
 ```
 
 ### `--no-abbrev`
@@ -285,11 +293,12 @@ the indented message.
 ### `--date=<format>`
 
 Select the human-readable author/committer date mode. Supported modes are
-`default`, `short`, `iso`/`iso8601`, `iso-strict`/`iso8601-strict`, `human`,
+`default`, `short`, `iso`/`iso8601`, `iso-strict`/`iso8601-strict`, `human`
+(using Git's full relative/human date branches for `%ah`/`%ch` and `--date=human`),
 `rfc`/`rfc2822`, `unix`, `raw`, and `format:<strftime>` (the spec passes through
 verbatim, case-sensitively). `log.date` supplies the default for human `log` and
 `show` output; an explicit `--date` wins. Valid Git modes that this renderer does
-not yet implement (`relative`, `human`, `local`, and `auto:*`) are rejected when
+not yet implement (`relative`, `local`, and `auto:*`) are rejected when
 configured instead of being silently ignored. Dates in structured JSON keep
 their schema-defined RFC3339 representation.
 
@@ -591,16 +600,22 @@ In `--json` output every commit carries an additive `trailers` array
 
 ### `--since <DATE>`
 
-Show commits more recent than the specified date.
+Show commits more recent than the specified date. Accepts `YYYY-MM-DD`,
+`YYYY-MM-DD HH:MM:SS ±HHMM`, RFC 3339, RFC 2822, ISO 8601 basic numeric offsets
+(`YYYY-MM-DDTHH:MM:SS±HHMM`), raw `<timestamp> <tz>`, `@<timestamp>`, Unix timestamps,
+and relative expressions. Repeated `--since`/`--after` flags follow last-one-wins semantics.
 
 ```bash
 libra log --since 2026-01-01
+libra log --since 2026-01-01T12:00:00+0530
 libra log --since "2 weeks ago"
 ```
 
 ### `--until <DATE>`
 
-Show commits older than the specified date.
+Show commits older than the specified date. Accepts the same date formats as
+`--since` (including RFC 2822, raw `<timestamp> <tz>`, `@<timestamp>`, and
+`YYYY-MM-DDTHH:MM:SS±HHMM`), and repeated `--until`/`--before` flags follow last-one-wins semantics.
 
 ```bash
 libra log --until 2026-03-01
@@ -649,9 +664,11 @@ still wins, and a `format.pretty=raw` default does not suppress it.
 
 `log.excludeDecoration` (repeatable) excludes matching refs from the decorations; an
 explicit `--decorate-refs` replaces that configured filter. An empty value is Git's
-empty exclusion pattern: every ref is hidden but the `HEAD` marker remains. Libra
-cannot represent Git's valueless `[log] excludeDecoration` key (config values are
-`NOT NULL`), so Git's `missing value` diagnostic has no equivalent here.
+empty exclusion pattern: every ref is hidden but the `HEAD` marker remains. A valueless
+`log.excludeDecoration` key (via `-c log.excludeDecoration`, `--file`, or persistent
+config) emits Git's exact `error: missing value for 'log.excludeDecoration'` diagnostic
+to stderr while exiting `0` and preserving decorations (`LSD-08` / `#951`), and a
+valueless `log.decorate` key resolves to `short` (`LSD-07` / `#950`).
 
 Decorations include remote-tracking refs (`origin/main`) between tags and local
 branch names, matching Git's ordering.
@@ -862,13 +879,15 @@ recorded identities. (Git's opposite `--mailmap` is not implemented.)
 libra log --no-mailmap
 ```
 
-### `--no-show-signature`
+### `--show-signature` / `--no-show-signature`
 
-Do not display the GPG signature of signed commits. Accepted no-op for Git
-parity: Libra's log never displays commit signatures inline, so it already
-matches the default. (Git's opposite `--show-signature` is not implemented.)
+Verify and display the OpenPGP or SSH signature of signed commits (last-one-wins,
+overriding cascaded `log.showSignature`; `CSN-10`). When active under `--json`,
+each commit entry includes a structured `signature` object. See also
+[`libra verify-commit`](verify-commit.md).
 
 ```bash
+libra log --show-signature -n 5
 libra log --no-show-signature
 ```
 
@@ -878,7 +897,9 @@ Best-effort continuation of a file's history across renames. Paths are
 normalized from the current directory to the repository root. With
 `log.follow=true`, the same traversal is enabled automatically when exactly one
 positional path names an existing file; a single directory remains a normal
-directory filter. `--follow <FILE>` and `--no-follow` override the config. The
+directory filter. `--follow` and `--no-follow` are last-one-wins (no flag conflict)
+and override the config; when `--follow` remains active with 0 or more than 1
+pathspec, the command exits `128` (`--follow requires exactly one pathspec`). The
 config applies to human and JSON commit selection. Rename matching is exact-blob
 best effort, so content-changing and complex/non-linear renames remain outside
 the compatibility promise.
@@ -1113,8 +1134,8 @@ were used to choose the abbreviation length.
 
 ### `--follow`
 
-`--follow` is a boolean flag: the single pathspec names the file whose history is
-traced through renames. No pathspec, or more than one, fails with `LBR-CLI-002`
+`--follow` is a boolean flag (last-one-wins with `--no-follow`): the single pathspec names the file whose history is
+traced through renames. No pathspec, or more than one, fails with exit `128` (`LBR-CLI-002`)
 and Git's wording `--follow requires exactly one pathspec`. The deprecated
 `--follow=<FILE>` spelling keeps working for existing scripts and is equivalent
 to `--follow -- <FILE>`.
@@ -1238,3 +1259,35 @@ flag only affects the human rendering layer.
 > `gitdir: <dir>` pointer file (created by `libra clone --separate-git-dir`), this
 > command resolves the real metadata directory and reads `<dir>/libra.db` and
 > `<dir>/objects` instead of `<worktree>/.libra`.
+
+
+## Pager Precedence (Wave AC `LSD-11`)
+
+- Interactive paging follows Git precedence `GIT_PAGER` > `core.pager` > `PAGER` > default `less`, setting `LESS=FRX` and `LV=-c` when unset and bypassing paging when resolved to `""` or `"cat"`.
+
+## Wave AD Notes (`DFP-15`, `LSD-09`, `LSD-10`, `LSD-14`, `LSD-16`)
+
+- Unified `--color-moved` (`blocks`/`dimmed-zebra`/`zebra`/`plain`, `diff.colorMoved`, `MIN_ALNUM_COUNT=20` rewind) shared across `diff`, `log`, and `show` (`DFP-15`).
+- `--simplify-by-decoration` uses iterative Kahn's topological sort with parent rewriting, pre-limit filtering, and hidden-ref awareness (`LSD-09`).
+- Decoration resolution adds `ReferenceKind::Other` and `Stash`, preserves left-to-right `--clear-decorations` CLI ordering (clearing earlier decoration filters while retaining later ones), and fails closed on invalid `log.initialDecorationSet` values (`LSD-10`).
+- Supports `color.decorate.stash`, `color.decorate.grafted`, canonical SGR ordering, and `refs/stash` + grafted decorations (`LSD-14`).
+- `-L` supports `+count` and `-count` line counts, tree-based EOF and cannot-be-traced checks, plus `--full-diff` with Git's pre-path exit-128 guard when combined with `-L` (`LSD-16`).
+## Wave AE Notes (`DFP-28`)
+
+- Applies per-driver `diff.<driver>.xfuncname` and `diff.<driver>.funcname` hunk-header patterns in `libra log -p`.
+## Wave AF Notes (`CSR2-03`, `LSD-03`, `LSD-19`, `LSD-21`..`LSD-26`)
+
+- **Combined merge diff & color-moved (`LSD-03`, `LSD-25`)**: colorizes combined `diff --cc` headers/hunks with `--stat` column alignment and `--color-moved` (`blocks`/`zebra`/`dimmed-zebra`), adds `--no-color-moved-ws` (`DEFER-DIFF-14`).
+- **Diff format flags (`LSD-19`, `LSD-21`, `LSD-22`)**: adds `--summary`, `--line-prefix=<prefix>`, `--binary`, `--inter-hunk-context=<n>`, `--output-indicator-new`/`old`/`context`, and `--full-diff`; aligns `--word-diff*` with `-L`, `--no-prefix`, and root commits; and validates `-L` diff-format incompatibilities before path checks (exit `128`).
+- **Filtering, reversal & `-L` (`CSR2-03`, `LSD-23`, `LSD-24`, `LSD-26`)**: `--find-object` resolves abbreviated OIDs/specs and rejects non-blob/tree objects (exit `128`); `-R` performs genuine diff-input reversal (including `-L -R`); `-L` fixes unborn orphan repos (`TC-1787`), exact renames, and clean-merge skipping; and `--diff-filter` applies per-file across all modes (including root commits, hyphen values, and exit-`129` `unknown change class` diagnostics).
+
+## Wave AG Notes (`GAW-05`, `LSD-07`, `LSD-08`, `LSD-27`)
+
+- **Valueless decoration config (`LSD-07`, `LSD-08`)**: valueless `log.decorate` resolves to `short` (`#950`), and valueless `log.excludeDecoration` emits exact Git `error: missing value for 'log.excludeDecoration'` to stderr with exit `0` and decorations preserved (`#951`).
+- **Reflog walking & `GIT_REFLOG_ACTION` (`LSD-27` / `#1040`)**: `GIT_REFLOG_ACTION` is honored across SQLite and Redb reflog writers with Git-exact rebase `%gs` subjects (`TC-3456` verified under Option B / `ADR-I1040-03`).
+- **Non-commit parent diagnostic (`GAW-05` / `#670`)**: emits Git-aligned `"not a commit"` diagnostics on commits with non-commit parent objects (`TC-3498` / `t6102#8`).
+
+## Wave AH Notes (`LSD-15`, `CSN-04`)
+
+- **Replace decoration & `GIT_REPLACE_REF_BASE` (`LSD-15` / `#960`)**: honors `GIT_REPLACE_REF_BASE` globally and colors the `(replaced)` decoration marker using `color.decorate.grafted` (`TC-1735`/`TC-1736`).
+- **Commit encoding transcoding (`CSN-04` / `#762`)**: decodes commits carrying `encoding <charset>` headers safely via `RawCommit` into `i18n.logOutputEncoding` (defaulting to UTF-8).

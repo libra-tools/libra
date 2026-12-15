@@ -20,13 +20,13 @@ COMMIT=$(libra commit-tree "$TREE" -p HEAD -m "composed")
 libra update-ref refs/heads/topic "$COMMIT"
 ```
 
-`<tree>` 接受 tree OID；commit-ish/refs/tags 会 peel 到其 tree（这是已记录的 Libra 对 Git 的超集）。`-p` 可重复（保持顺序；重复 parent 会警告并忽略，类似 Git）；parent 必须能作为 commit 加载。message 来自可重复的 `-m` 段落、`-F` 文件（`-` = stdin）或裸管道 stdin；`-m` 与 `-F` 可组合（所有 `-m` 段落在前，然后是 `-F` — argv 交错顺序不保留，已记录）。message 按字节精确保留（1.9/1.10 trailer block 会逐字节参与哈希）。`--json` 输出 `{"commit": "<oid>"}`。
+`<tree>` 接受 tree OID；commit-ish/refs/tags 会 peel 到其 tree（这是已记录的 Libra 对 Git 的超集）。`-p` 可重复（保持顺序；重复 parent 会警告并忽略，类似 Git）；parent 必须能作为 commit 加载。message 来自可重复的 `-m` 段落、`-F` 文件（`-` = stdin）或裸管道 stdin；`-m` 与 `-F` 可组合（所有 `-m` 段落在前，然后是 `-F` — argv 交错顺序不保留，已记录）。消息字节与换行语义对齐 Git：每段 `-m` 原样追加并在未以换行结尾时补单个 `\n`，多段 `-m` 之间追加单个 `\n` 分隔且不先剥除已有尾随换行（例如 `-m $'a\n\n' -m b` 生成 `a\n\n\nb\n`）；`-F <file>`（`-` = stdin）与裸管道 stdin 原样读取、不追加尾随换行（若前面已有非空内容，则先追加单个 `\n` 分隔）。`-F <file>` 以非阻塞方式打开并校验为普通文件（遇到 FIFO、目录、socket 或设备立即拒绝而不阻塞），全部消息来源共享 16 MiB 累计大小上限。1.9/1.10 trailer block 会逐字节参与哈希；`--json` 输出 `{"commit": "<oid>"}`。
 
 ## 与 Git 的有意差异
 
 - 拒绝空 message（仓库级规则；git plumbing 接受空 message）— 目前还不能重放带空 message 的外部历史。
 - v1 中 commit 永远不签名（git 在这里会遵守 `commit.gpgsign`）；vault 签名是已记录的后续项。
-- 还不支持 `GIT_AUTHOR_DATE`/`GIT_COMMITTER_DATE`，所以 OID 不能跨运行复现（已记录后续项）。
+- 同时使用 `-m` 与 `-F` 时，所有 `-m` 段落先于 `-F` 拼接，不保留 argv 交错顺序。
 - TTY 中没有 `-m`/`-F` 会成为用法错误，而不是交互式等待（agent-safe）。
 
 ## 退出码

@@ -181,21 +181,41 @@ pub enum BranchOutput {
         detached: bool,
         commit: Option<String>,
     },
+    /// `--delete-merged` (with optional `--dry-run`) result.
+    #[serde(rename = "delete-merged")]
+    DeleteMerged {
+        dry_run: bool,
+        deleted: Vec<BranchDeleteMergedEntry>,
+        #[serde(skip_serializing)]
+        skipped_by_config: Vec<String>,
+    },
+}
+
+/// One branch selected by `libra branch --delete-merged`.
+#[derive(Debug, Clone, Serialize)]
+pub struct BranchDeleteMergedEntry {
+    pub name: String,
+    pub commit: String,
 }
 
 impl BranchOutput {
     fn mutated_repo_state(&self) -> bool {
-        matches!(
-            self,
+        match self {
             Self::Create { .. }
-                | Self::Reset { .. }
-                | Self::Delete { .. }
-                | Self::Rename { .. }
-                | Self::Copy { .. }
-                | Self::SetUpstream { .. }
-                | Self::UnsetUpstream { .. }
-                | Self::EditDescription { .. }
-        )
+            | Self::Reset { .. }
+            | Self::Delete { .. }
+            | Self::Rename { .. }
+            | Self::Copy { .. }
+            | Self::SetUpstream { .. }
+            | Self::UnsetUpstream { .. }
+            | Self::EditDescription { .. } => true,
+            Self::DeleteMerged {
+                dry_run, deleted, ..
+            } => !*dry_run && !deleted.is_empty(),
+            Self::List { .. } | Self::SetUpstreamUnchanged { .. } | Self::ShowCurrent { .. } => {
+                false
+            }
+        }
     }
 }
 
@@ -205,12 +225,21 @@ impl BranchOutput {
 pub struct BranchListEntry {
     pub name: String,
     pub current: bool,
+    /// True when this local branch is currently checked out in ANOTHER linked
+    /// or main worktree (Git's `+ ` marker and `color.branch.worktree`).
+    #[serde(skip_serializing)]
+    pub checked_out_worktree: bool,
     pub commit: String,
     #[serde(skip_serializing)]
     pub display_name: String,
     /// Uncolored human label (used by the `--column` layout). Omitted from JSON.
     #[serde(skip_serializing)]
     pub plain_name: String,
+    /// For symbolic refs (`refs/heads/*` symrefs and `refs/remotes/*/HEAD`),
+    /// the resolved canonical target refname (drives `%(symref)` in `--format`
+    /// and ` -> <short>` rendering in non-verbose human output). Omitted from JSON.
+    #[serde(skip_serializing)]
+    pub symref_target: Option<String>,
 }
 
 // action options are mutually exclusive with query options
@@ -404,7 +433,7 @@ impl clap::Args for BranchSortCliArgs {
                 .help(
                     "Sort the listed branches by key: `refname` (default), `version:refname` / \
                      `v:refname` (numeric-aware), `committerdate` / `creatordate` / `authordate`, \
-                     `objecttype`, `objectsize`, `objectname`, or `ahead-behind:<committish>`. \
+                     `objecttype`, `type`, `objectsize`, `objectname`, or `ahead-behind:<committish>`. \
                      A leading `-` reverses. Repeatable: later keys have higher priority and \
                      earlier keys break ties. Implies --list.",
                 ),
@@ -485,6 +514,25 @@ pub struct BranchArgs {
     /// safe delete branch (checks if merged before deletion)
     #[clap(short = 'd', long = "delete", group = "action")]
     pub delete_safe: Option<String>,
+
+    /// Delete local branches whose configured upstream matches `<pattern>` and
+    /// whose tip is reachable from that upstream (repeatable).
+    #[clap(
+        long = "delete-merged",
+        group = "action",
+        value_name = "pattern",
+        action = clap::ArgAction::Append,
+        conflicts_with_all = ["remotes", "set_upstream_to"]
+    )]
+    pub delete_merged: Vec<String>,
+
+    /// With `--delete-merged`, only print which branches would be deleted.
+    #[clap(long = "dry-run", overrides_with = "no_dry_run")]
+    pub dry_run: bool,
+
+    /// Cancel an earlier `--dry-run`.
+    #[clap(long = "no-dry-run", overrides_with = "dry_run")]
+    pub no_dry_run: bool,
 
     /// Set the branch's tracking information so UPSTREAM is considered its
     /// upstream. An optional positional branch name selects which local branch
@@ -645,7 +693,7 @@ pub struct BranchArgs {
     pub sort: Option<Vec<String>>,
 
     /// Sorting and name comparisons ignore case where applicable.
-    #[clap(short = 'i', long = "ignore-case", group = "query")]
+    #[clap(short = 'i', long = "ignore-case")]
     pub ignore_case: bool,
 
     /// Render each branch with a for-each-ref format string (e.g.
@@ -654,6 +702,11 @@ pub struct BranchArgs {
     /// --list.
     #[clap(long, group = "query", value_name = "format")]
     pub format: Option<String>,
+
+    /// Do not print a newline after formatted refs that expand to an empty
+    /// string (Git's `--omit-empty`). Implies --list.
+    #[clap(long = "omit-empty", group = "query")]
+    pub omit_empty: bool,
 
     /// Display the branch list in columns. Modes: `always`, `auto` (only when
     /// stdout is a terminal), `never`. Bare `--column` means `always`.
@@ -725,6 +778,7 @@ impl BranchArgs {
             || !self.effective_cli_sort_keys().is_empty()
             || self.effective_no_sort()
             || self.format.is_some()
+            || self.omit_empty
     }
 
     /// True when `-m`/`--move` or `-M`/`--move-force` was requested.
@@ -1105,6 +1159,7 @@ async fn execute_reset_safe(args: BranchResetArgs, output: &OutputConfig) -> Cli
         None,
         0,
         None,
+        false,
         BranchVerboseAbbrev::Width(crate::utils::text::SHORT_HASH_LEN),
     )
     .await?;
@@ -1321,13 +1376,19 @@ pub async fn execute_safe(args: BranchArgs, output: &OutputConfig) -> CliResult<
         }
         None => {}
     }
+    if args.dry_run && args.delete_merged.is_empty() {
+        return Err(CliError::fatal("--dry-run requires --delete-merged")
+            .with_stable_code(StableErrorCode::CliInvalidArguments)
+            .with_exit_code(128));
+    }
     // Reserved verb guard: when flags force clap into the positional parse
     // (`branch -v diff`, `branch --no-column diff main`, …), the `diff` token
     // lands in `new_branch` — refuse rather than silently create a branch
     // literally named `diff` (documented; escape hatch: `libra switch -c diff`).
-    // List mode treats positionals as wildcard patterns, so `branch --list diff`
-    // is allowed.
+    // List mode and `--delete-merged` treat positionals as wildcard patterns,
+    // so `branch --list diff` and `branch --delete-merged origin/main diff` are allowed.
     if !args.implies_list_mode()
+        && args.delete_merged.is_empty()
         && !args.remotes
         && !args.all
         && !args.is_rename_mode()
@@ -1384,6 +1445,7 @@ pub async fn execute_safe(args: BranchArgs, output: &OutputConfig) -> CliResult<
         args.column.as_deref(),
         args.verbose,
         args.format.as_deref(),
+        args.omit_empty,
         verbose_abbrev,
     )
     .await?;
@@ -1444,6 +1506,11 @@ enum BranchError {
     /// operation verb, `.1` the branch, `.2` the other worktree's id/path.
     #[error("Cannot {0} branch '{1}': it is checked out at worktree '{2}'")]
     CheckedOutElsewhere(&'static str, String, String),
+
+    /// The branch is the original branch (`orig_head_name`) of an active
+    /// `bisect` session in this or another worktree (`GIC-07` / `TC-0233`).
+    #[error("cannot delete branch '{0}' used by worktree at '{1}' for bisect")]
+    UsedByBisect(String, String),
 
     #[error("the branch '{0}' is not fully merged")]
     NotFullyMerged(String),
@@ -1535,8 +1602,11 @@ enum BranchError {
     #[error("failed to edit branch description: {0}")]
     EditorFailed(String),
 
-    #[error("too many arguments")]
+    #[error("too many arguments for a rename operation")]
     RenameTooManyArgs,
+
+    #[error("too many arguments for a copy operation")]
+    CopyTooManyArgs,
 
     #[error("too many arguments")]
     CreateTooManyArgs,
@@ -1638,6 +1708,12 @@ impl From<BranchError> for CliError {
             .with_hint(
                 "switch that worktree to another branch first, or run the command there",
             ),
+            BranchError::UsedByBisect(name, worktree) => CliError::failure(format!(
+                "cannot delete branch '{name}' used by worktree at '{worktree}' for bisect"
+            ))
+            .with_stable_code(StableErrorCode::ConflictOperationBlocked)
+            .with_exit_code(1)
+            .with_hint("finish or reset the bisect session first ('libra bisect reset')"),
             BranchError::NotFullyMerged(name) => {
                 CliError::failure(format!("the branch '{name}' is not fully merged"))
                     .with_stable_code(StableErrorCode::RepoStateInvalid)
@@ -1698,7 +1774,7 @@ impl From<BranchError> for CliError {
             ))
             .with_stable_code(StableErrorCode::CliInvalidArguments)
             .with_hint(
-                "supported keys: refname, version:refname (v:refname), committerdate, creatordate, authordate, objecttype, objectsize, objectname, ahead-behind:<committish>, each reversible with a leading '-'",
+                "supported keys: refname, version:refname (v:refname), committerdate, creatordate, authordate, objecttype, type, objectsize, objectname, ahead-behind:<committish>, each reversible with a leading '-'",
             ),
             BranchError::InvalidSortConfig { key, value } => {
                 CliError::command_usage(format!(
@@ -1782,9 +1858,18 @@ impl From<BranchError> for CliError {
                 CliError::fatal(format!("failed to load commit {commit}: {detail}"))
                     .with_stable_code(StableErrorCode::RepoCorrupt)
             }
-            BranchError::RenameTooManyArgs => CliError::command_usage("too many arguments")
-                .with_stable_code(StableErrorCode::CliInvalidArguments)
-                .with_hint("usage: libra branch -m [old-name] new-name"),
+            BranchError::RenameTooManyArgs => {
+                CliError::fatal("too many arguments for a rename operation")
+                    .with_stable_code(StableErrorCode::CliInvalidArguments)
+                    .with_exit_code(128)
+                    .with_hint("usage: libra branch -m [old-name] new-name")
+            }
+            BranchError::CopyTooManyArgs => {
+                CliError::fatal("too many arguments for a copy operation")
+                    .with_stable_code(StableErrorCode::CliInvalidArguments)
+                    .with_exit_code(128)
+                    .with_hint("usage: libra branch -c [old-name] new-name")
+            }
             BranchError::CreateTooManyArgs => CliError::command_usage("too many arguments")
                 .with_stable_code(StableErrorCode::CliInvalidArguments)
                 .with_hint("usage: libra branch <new-branch> [<start-point>]"),
@@ -1816,6 +1901,47 @@ async fn checked_out_elsewhere_or_refuse(branch: &str) -> Result<Option<String>,
         .map_err(|error| {
             BranchError::StorageQueryFailed(format!(
                 "cannot determine whether branch '{branch}' is checked out in another worktree: \
+                 {error}"
+            ))
+        })
+}
+
+fn resolve_worktree_display_path(worktree_id: &str) -> String {
+    let Ok(common_storage) = crate::utils::util::try_get_storage_path(None) else {
+        return worktree_id.to_string();
+    };
+    if worktree_id == "(main)" {
+        return common_storage
+            .parent()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| worktree_id.to_string());
+    }
+    let gitdir_file = common_storage
+        .join("worktrees")
+        .join(worktree_id)
+        .join("gitdir");
+    if let Ok(raw) = std::fs::read_to_string(&gitdir_file) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let pointer_path = std::path::Path::new(trimmed);
+            if let Some(checkout_dir) = pointer_path.parent() {
+                return checkout_dir.display().to_string();
+            }
+            return trimmed.to_string();
+        }
+    }
+    worktree_id.to_string()
+}
+
+/// Fail-closed check for whether `branch` is held by an active `bisect`
+/// session in THIS or ANY OTHER worktree (`GIC-07` / `TC-0233` / `t3200#95`).
+async fn used_by_bisect_or_refuse(branch: &str) -> Result<Option<String>, BranchError> {
+    Head::branch_used_by_bisect_anywhere_result(branch)
+        .await
+        .map(|opt| opt.map(|wt| resolve_worktree_display_path(&wt)))
+        .map_err(|error| {
+            BranchError::StorageQueryFailed(format!(
+                "cannot determine whether branch '{branch}' is used by an active bisect session: \
                  {error}"
             ))
         })
@@ -2142,6 +2268,9 @@ pub(crate) enum BranchMode {
     Create,
     DeleteForce,
     DeleteSafe,
+    DeleteMerged {
+        dry_run: bool,
+    },
     ShowCurrent,
     UnsetUpstream,
     EditDescription,
@@ -2159,6 +2288,7 @@ impl BranchMode {
             self,
             Self::ShowCurrent
                 | Self::List
+                | Self::DeleteMerged { dry_run: true }
                 | Self::SetUpstream {
                     idempotent: true,
                     ..
@@ -2192,6 +2322,11 @@ pub(crate) fn branch_mode_structural(args: &BranchArgs) -> BranchMode {
             BranchMode::CopyForce
         } else {
             BranchMode::Copy
+        };
+    }
+    if !args.delete_merged.is_empty() {
+        return BranchMode::DeleteMerged {
+            dry_run: args.dry_run,
         };
     }
     if args.delete.is_some() {
@@ -2413,18 +2548,14 @@ fn clean_branch_description(raw: &str) -> String {
 async fn load_remote_branches_with_conn<C: ConnectionTrait>(
     db: &C,
 ) -> Result<Vec<Branch>, BranchError> {
-    let remote_configs = ConfigKv::all_remote_configs_with_conn(db)
+    // Validate remote configuration readability so corrupted/unreadable config
+    // still surfaces `BranchError::ConfigReadFailed`.
+    let _ = ConfigKv::all_remote_configs_with_conn(db)
         .await
         .map_err(|e| branch_config_read_error("remote configuration", e))?;
-    let mut remote_branches = Vec::new();
-    for remote in remote_configs {
-        remote_branches.extend(
-            Branch::list_branches_result_with_conn(db, Some(&remote.name))
-                .await
-                .map_err(map_branch_store_error)?,
-        );
-    }
-    Ok(remote_branches)
+    Branch::list_all_remote_branches_result_with_conn(db)
+        .await
+        .map_err(map_branch_store_error)
 }
 
 /// Convenience wrapper around [`load_remote_branches_with_conn`] that uses
@@ -2434,21 +2565,15 @@ async fn load_remote_branches() -> Result<Vec<Branch>, BranchError> {
         .map_err(|e| BranchError::StorageQueryFailed(e.to_string()))?
     {
         crate::storage::StorageBackendKind::Redb => {
-            let remote_configs = ConfigKv::all_remote_configs()
+            let _ = ConfigKv::all_remote_configs()
                 .await
                 .map_err(|e| branch_config_read_error("remote configuration", e))?;
             let git_store = crate::storage::runtime::open_current_git_store_read_only()
                 .await
                 .map_err(|e| BranchError::StorageQueryFailed(e.to_string()))?;
-            let mut remote_branches = Vec::new();
-            for remote in remote_configs {
-                remote_branches.extend(
-                    Branch::list_branches_result_with_store(&*git_store, Some(&remote.name))
-                        .await
-                        .map_err(map_branch_store_error)?,
-                );
-            }
-            Ok(remote_branches)
+            Branch::list_all_remote_branches_result_with_store(&*git_store)
+                .await
+                .map_err(map_branch_store_error)
         }
         crate::storage::StorageBackendKind::Sqlite => {
             let db = get_db_conn_instance().await;
@@ -2470,11 +2595,34 @@ async fn load_remote_branches() -> Result<Vec<Branch>, BranchError> {
 ///   [`BranchError::InvalidCommit`] tagged with the current HEAD label so
 ///   the user sees something actionable.
 /// - Branch/reflog write failures map to [`BranchError::RefUpdateFailed`].
+async fn should_write_branch_reflog(create_reflog: bool) -> bool {
+    if create_reflog {
+        return true;
+    }
+    match crate::internal::config::read_cascaded_config_value_strict(
+        crate::internal::config::LocalIdentityTarget::CurrentRepo,
+        "core.logAllRefUpdates",
+    )
+    .await
+    {
+        Ok(Some(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.eq_ignore_ascii_case("always") {
+                true
+            } else {
+                crate::internal::config::parse_git_bool(trimmed).unwrap_or(true)
+            }
+        }
+        _ => true,
+    }
+}
+
 async fn create_branch_impl(
     new_branch: String,
     branch_or_commit: Option<String>,
     record_operation: bool,
     force: bool,
+    create_reflog: bool,
 ) -> Result<BranchOutput, BranchError> {
     tracing::debug!("create branch: {} from {:?}", new_branch, branch_or_commit);
 
@@ -2546,6 +2694,7 @@ async fn create_branch_impl(
 
     let mut previous_commit = None;
     if record_operation {
+        let write_reflog = should_write_branch_reflog(create_reflog).await;
         match crate::storage::runtime::detect_current_repo_backend()
             .map_err(|error| BranchError::StorageQueryFailed(error.to_string()))?
         {
@@ -2660,16 +2809,22 @@ async fn create_branch_impl(
                         },
                     },
                 };
-                let reflog_write = crate::internal::reflog::Reflog::build_reflog_write_with_store(
-                    &*config_store,
-                    &context,
-                    &format!("refs/heads/{new_branch}"),
-                )
-                .await
-                .map_err(|error| BranchError::RefUpdateFailed {
-                    branch: new_branch.clone(),
-                    detail: error.to_string(),
-                })?;
+                let reflogs = if write_reflog {
+                    vec![
+                        crate::internal::reflog::Reflog::build_reflog_write_with_store(
+                            &*config_store,
+                            &context,
+                            &format!("refs/heads/{new_branch}"),
+                        )
+                        .await
+                        .map_err(|error| BranchError::RefUpdateFailed {
+                            branch: new_branch.clone(),
+                            detail: error.to_string(),
+                        })?,
+                    ]
+                } else {
+                    Vec::new()
+                };
                 let new_target = RefTarget::Direct(commit_id_display.clone());
                 let expected_target = if force {
                     existing_target.as_ref()
@@ -2677,7 +2832,7 @@ async fn create_branch_impl(
                     None
                 };
                 match git_store
-                    .update_ref_cas(&key, expected_target, Some(&new_target), &[reflog_write])
+                    .update_ref_cas(&key, expected_target, Some(&new_target), &reflogs)
                     .await
                     .map_err(|error| match error {
                         crate::storage::error::StorageBackendError::RefNamespaceConflict {
@@ -2828,16 +2983,18 @@ async fn create_branch_impl(
                             },
                         },
                     };
-                    crate::internal::reflog::Reflog::insert_single_entry(
-                        &transaction,
-                        &context,
-                        &format!("refs/heads/{branch_for_operation}"),
-                    )
-                    .await
-                    .map_err(|error| BranchError::RefUpdateFailed {
-                        branch: branch_for_operation.clone(),
-                        detail: format!("could not write branch reflog: {error}"),
-                    })?;
+                    if write_reflog {
+                        crate::internal::reflog::Reflog::insert_single_entry(
+                            &transaction,
+                            &context,
+                            &format!("refs/heads/{branch_for_operation}"),
+                        )
+                        .await
+                        .map_err(|error| BranchError::RefUpdateFailed {
+                            branch: branch_for_operation.clone(),
+                            detail: format!("could not write branch reflog: {error}"),
+                        })?;
+                    }
                     Ok::<Option<String>, BranchError>(old_commit)
                 }
                 .await;
@@ -3053,6 +3210,16 @@ async fn resolve_existing_remote_tracking_spec(
             return Ok(Some((short.to_string(), branch, found.commit)));
         }
     }
+    // CSR2-13 (#724): evaluate custom `remote.<name>.fetch` refspecs for both
+    // `<remote>/<branch>` specs and custom destination tracking refs
+    // (e.g. `refs/remotes/other_b/baz`, `refs/remotes/extra_dir/repo_c/extra_dir/spam`,
+    // `refs/repo_d/eggs`).
+    if let Some(found) = super::switch::resolve_custom_fetch_remote_tracking_spec(spec)
+        .await
+        .map_err(|err| BranchError::DelegatedCli(CliError::from(err)))?
+    {
+        return Ok(Some(found));
+    }
     Ok(None)
 }
 
@@ -3253,6 +3420,46 @@ pub(crate) async fn plan_checkout_branch_tracking(
         .map_err(CliError::from)
 }
 
+/// Plan upstream tracking for an already-resolved DWIM remote-tracking target
+/// (`CSR2-13` / `#724`), including remotes with custom `remote.<name>.fetch`
+/// refspecs (e.g. `refs/remotes/other_b/*`, `refs/repo_d/*`).
+pub(crate) async fn plan_dwim_branch_tracking(
+    new_branch: &str,
+    remote: &str,
+    remote_branch: &str,
+    track: Option<BranchTrackMode>,
+    no_track: bool,
+) -> CliResult<Option<PlannedBranchUpstream>> {
+    if no_track {
+        return Ok(None);
+    }
+    let should_track = match track {
+        Some(BranchTrackMode::Direct) => true,
+        Some(BranchTrackMode::Inherit) => {
+            emit_warning(format!(
+                "asked to inherit tracking from '{remote}/{remote_branch}', but no remote is set"
+            ));
+            false
+        }
+        None => match read_auto_setup_merge().await.map_err(CliError::from)? {
+            AutoSetupMerge::False => false,
+            AutoSetupMerge::Simple => remote_branch == new_branch,
+            AutoSetupMerge::True | AutoSetupMerge::Always => true,
+            AutoSetupMerge::Inherit => true,
+        },
+    };
+    if !should_track {
+        return Ok(None);
+    }
+    let display = format_upstream_ref(remote, remote_branch);
+    Ok(Some(PlannedBranchUpstream {
+        remote: remote.to_string(),
+        merge: remote_branch.to_string(),
+        local: false,
+        display,
+    }))
+}
+
 /// Persist a previously planned upstream configuration onto `branch`.
 pub(crate) async fn apply_planned_branch_upstream(
     branch: &str,
@@ -3324,7 +3531,113 @@ fn map_branch_name_interpret_error(
     }
 }
 
+fn parse_prior_branch_selector_nth(raw: &str) -> Option<usize> {
+    let inner = raw.strip_prefix("@{")?.strip_suffix('}')?;
+    if inner.contains("@{") || inner.contains('}') {
+        return None;
+    }
+    let digits = inner.strip_prefix('-')?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let nth = digits.parse::<usize>().ok()?;
+    (nth >= 1).then_some(nth)
+}
+
+fn parse_reflog_checkout_source(message: &str) -> Option<&str> {
+    let movement = message.strip_prefix("moving from ")?;
+    let (from, to) = movement.rsplit_once(" to ")?;
+    if from.is_empty() || to.is_empty() {
+        return None;
+    }
+    Some(from)
+}
+
+fn reflog_source_looks_detached(source: &str, old_oid: &str) -> bool {
+    source.len() >= 4
+        && source.len() <= old_oid.len()
+        && source.bytes().all(|b| b.is_ascii_hexdigit())
+        && old_oid.starts_with(source)
+}
+
+/// Resolve an exact `@{-N}` branch-name shorthand from the current worktree's
+/// `HEAD` reflog — even if that prior branch was subsequently deleted (so
+/// `checkout -b @{-1}` and `branch @{-1}` can recreate it, matching Git
+/// `t2018#11` / `RBT-08`).
+///
+/// Returns `Ok(None)` when `raw` is not a `@{-N}` selector, when the N-th prior
+/// checkout was detached, or when fewer than `N` navigation entries exist in
+/// `HEAD`'s reflog. Storage read failures are propagated cleanly.
+pub(crate) async fn resolve_prior_branch_name_even_if_deleted(
+    raw: &str,
+) -> Result<Option<String>, CliError> {
+    let Some(nth) = parse_prior_branch_selector_nth(raw) else {
+        return Ok(None);
+    };
+    let entries = match crate::storage::runtime::detect_current_repo_backend().map_err(|error| {
+        CliError::fatal(format!(
+            "failed to detect repository backend while resolving '{raw}': {error}"
+        ))
+        .with_stable_code(StableErrorCode::IoReadFailed)
+    })? {
+        crate::storage::StorageBackendKind::Redb => {
+            let store = crate::storage::runtime::open_current_git_store_read_only()
+                .await
+                .map_err(|error| {
+                    CliError::fatal(format!(
+                        "failed to open reflog store while resolving '{raw}': {error}"
+                    ))
+                    .with_stable_code(StableErrorCode::IoReadFailed)
+                })?;
+            crate::internal::reflog::Reflog::find_all_with_store(&*store, "HEAD")
+                .await
+                .map_err(|error| {
+                    CliError::fatal(format!(
+                        "failed to read HEAD reflog while resolving '{raw}': {error}"
+                    ))
+                    .with_stable_code(StableErrorCode::IoReadFailed)
+                })?
+        }
+        crate::storage::StorageBackendKind::Sqlite => {
+            let db = get_db_conn_instance().await;
+            crate::internal::reflog::Reflog::find_all(&db, "HEAD")
+                .await
+                .map_err(|error| {
+                    CliError::fatal(format!(
+                        "failed to read HEAD reflog while resolving '{raw}': {error}"
+                    ))
+                    .with_stable_code(StableErrorCode::IoReadFailed)
+                })?
+        }
+    };
+
+    let Some(entry) = entries
+        .into_iter()
+        .filter(|entry| {
+            (entry.action == "switch" || entry.action == "checkout")
+                && parse_reflog_checkout_source(&entry.message).is_some()
+        })
+        .nth(nth - 1)
+    else {
+        return Ok(None);
+    };
+
+    let Some(source) = parse_reflog_checkout_source(&entry.message) else {
+        return Ok(None);
+    };
+    if reflog_source_looks_detached(source, &entry.old_oid) {
+        return Ok(None);
+    }
+    Ok(Some(source.to_string()))
+}
+
 async fn interpret_local_branch_name(raw: &str) -> Result<String, BranchError> {
+    if let Some(local_name) = resolve_prior_branch_name_even_if_deleted(raw)
+        .await
+        .map_err(BranchError::DelegatedCli)?
+    {
+        return Ok(local_name);
+    }
     if let Some(full_ref) = crate::utils::util::resolve_push_spec(raw)
         .await
         .map_err(|error| map_branch_name_interpret_error(raw, error))?
@@ -3355,6 +3668,127 @@ async fn interpret_upstream_target_branch_name(raw: &str) -> Result<String, Bran
     interpret_local_branch_name(raw).await
 }
 
+fn map_delete_branch_name_interpret_error(
+    raw: &str,
+    remote_mode: bool,
+    error: crate::utils::util::CommitBaseError,
+) -> BranchError {
+    match error {
+        crate::utils::util::CommitBaseError::ReadFailure(detail) => BranchError::DelegatedCli(
+            CliError::fatal(detail).with_stable_code(StableErrorCode::IoReadFailed),
+        ),
+        crate::utils::util::CommitBaseError::CorruptReference(detail) => BranchError::DelegatedCli(
+            CliError::fatal(detail).with_stable_code(StableErrorCode::RepoCorrupt),
+        ),
+        crate::utils::util::CommitBaseError::InvalidReference(detail) => {
+            if detail.starts_with("invalid reference:")
+                || detail.starts_with("no @{-")
+                || detail.starts_with("invalid prior checkout selector")
+                || detail.ends_with(" does not refer to a branch")
+            {
+                if remote_mode {
+                    BranchError::RemoteDeleteNotFound(raw.to_string())
+                } else {
+                    BranchError::DeleteNotFound {
+                        name: raw.to_string(),
+                        similar: Vec::new(),
+                    }
+                }
+            } else {
+                BranchError::DelegatedCli(
+                    CliError::fatal(detail).with_stable_code(StableErrorCode::RepoStateInvalid),
+                )
+            }
+        }
+        _ => {
+            if remote_mode {
+                BranchError::RemoteDeleteNotFound(raw.to_string())
+            } else {
+                BranchError::DeleteNotFound {
+                    name: raw.to_string(),
+                    similar: Vec::new(),
+                }
+            }
+        }
+    }
+}
+
+/// Resolve `@{push}`, `@{upstream}`/`@{u}`, and `@{-N}` branch-name shorthand
+/// for `libra branch -d`/`-D` and `-r -d`/`-r -D` (`RBT-07` / `#684`).
+///
+/// - When `remote_mode == false`, only `refs/heads/<local>` targets are
+///   accepted; a remote-tracking `@{upstream}`/`@{push}` fails closed with
+///   [`BranchError::DeleteNotFound`] (exit 1) so local lookalike branches
+///   (`origin/<name>`, `remotes/origin/<name>`) are never touched (`t3204#10`).
+/// - When `remote_mode == true`, only `refs/remotes/<remote>/<branch>` targets
+///   from `@{upstream}`/`@{push}` are accepted; local upstreams and `@{-N}`
+///   fail closed with [`BranchError::RemoteDeleteNotFound`] (`t3204#11`).
+async fn interpret_delete_branch_name(raw: &str, remote_mode: bool) -> Result<String, BranchError> {
+    if let Some(full_ref) = crate::utils::util::resolve_push_spec(raw)
+        .await
+        .map_err(|error| map_delete_branch_name_interpret_error(raw, remote_mode, error))?
+    {
+        return if remote_mode {
+            full_ref
+                .strip_prefix("refs/remotes/")
+                .map(str::to_string)
+                .ok_or_else(|| BranchError::RemoteDeleteNotFound(raw.to_string()))
+        } else {
+            full_ref
+                .strip_prefix("refs/heads/")
+                .map(str::to_string)
+                .ok_or_else(|| BranchError::DeleteNotFound {
+                    name: raw.to_string(),
+                    similar: Vec::new(),
+                })
+        };
+    }
+
+    match crate::utils::util::resolve_upstream_spec(raw).await {
+        Ok(Some(crate::utils::util::UpstreamRef::Local(local_name))) => {
+            return if remote_mode {
+                Err(BranchError::RemoteDeleteNotFound(raw.to_string()))
+            } else {
+                Ok(local_name)
+            };
+        }
+        Ok(Some(crate::utils::util::UpstreamRef::Remote { remote, branch })) => {
+            return if remote_mode {
+                Ok(format!("{remote}/{branch}"))
+            } else {
+                Err(BranchError::DeleteNotFound {
+                    name: raw.to_string(),
+                    similar: Vec::new(),
+                })
+            };
+        }
+        Ok(None) => {}
+        Err(error) => {
+            return Err(map_delete_branch_name_interpret_error(
+                raw,
+                remote_mode,
+                error,
+            ));
+        }
+    }
+
+    if !remote_mode {
+        match crate::utils::util::resolve_prior_branch_name(raw).await {
+            Ok(Some(local_name)) => return Ok(local_name),
+            Ok(None) => {}
+            Err(error) => {
+                return Err(map_delete_branch_name_interpret_error(
+                    raw,
+                    remote_mode,
+                    error,
+                ));
+            }
+        }
+    }
+
+    Ok(raw.to_string())
+}
+
 async fn create_branch_with_optional_track(
     new_branch: String,
     args: &BranchArgs,
@@ -3372,6 +3806,7 @@ async fn create_branch_with_optional_track(
         args.commit_hash.clone(),
         true,
         args.force,
+        args.create_reflog,
     )
     .await?;
     match planned {
@@ -3439,6 +3874,9 @@ async fn delete_branch_impl(branch_name: String, force: bool) -> Result<BranchOu
                     other,
                 ));
             }
+            if let Some(bisect_wt) = used_by_bisect_or_refuse(&branch_name).await? {
+                return Err(BranchError::UsedByBisect(branch_name, bisect_wt));
+            }
             let deleted_target =
                 crate::internal::symbolic_ref::delete_branch_symbolic_ref_with_reflog(&branch_name)
                     .await
@@ -3489,28 +3927,65 @@ async fn delete_branch_impl(branch_name: String, force: bool) -> Result<BranchOu
             other,
         ));
     }
+    // GIC-07 / TC-0233 (`t3200#95`): refuse to delete a branch currently held
+    // by an active `bisect` session in THIS or ANY OTHER worktree.
+    if let Some(bisect_wt) = used_by_bisect_or_refuse(&branch_name).await? {
+        return Err(BranchError::UsedByBisect(branch_name, bisect_wt));
+    }
 
     if !force {
         let head_commit = match head {
             Head::Branch(_) => Head::current_commit_result()
                 .await
-                .map_err(map_head_commit_store_error)?
-                .ok_or_else(|| {
-                    BranchError::DelegatedCli(
-                        CliError::fatal("cannot get HEAD commit")
-                            .with_stable_code(StableErrorCode::RepoStateInvalid),
-                    )
-                })?,
-            Head::Detached(commit_hash) => commit_hash,
+                .map_err(map_head_commit_store_error)?,
+            Head::Detached(commit_hash) => Some(commit_hash),
+        };
+        let upstream = resolve_upstream_for_delete_merged(&branch_name).await?;
+        let is_merged_into = |tip: &ObjectHash| -> Result<bool, BranchError> {
+            crate::internal::merge_base::is_ancestor(&branch.commit, tip).map_err(|err| {
+                BranchError::DelegatedCli(
+                    CliError::fatal(format!(
+                        "failed to check merge ancestry for branch '{branch_name}': {err}"
+                    ))
+                    .with_stable_code(StableErrorCode::IoReadFailed),
+                )
+            })
         };
 
-        let head_reachable = get_reachable_commits(head_commit.to_string(), None)
-            .await
-            .map_err(BranchError::DelegatedCli)?;
-        let head_commit_ids: std::collections::HashSet<_> =
-            head_reachable.iter().map(|c| c.id).collect();
-        if !head_commit_ids.contains(&branch.commit) {
-            return Err(BranchError::NotFullyMerged(branch_name));
+        if let Some(up) = upstream {
+            let merged_into_upstream = is_merged_into(&up.upstream_commit)?;
+            let merged_into_head = match head_commit {
+                Some(ref hc) => is_merged_into(hc)?,
+                None => false,
+            };
+            if merged_into_upstream {
+                if head_commit.is_some() && !merged_into_head {
+                    crate::utils::error::emit_warning(format!(
+                        "deleting branch '{branch_name}' that has been merged to '{}', but not yet merged to HEAD",
+                        up.upstream_full
+                    ));
+                }
+            } else {
+                if merged_into_head {
+                    crate::utils::error::emit_warning(format!(
+                        "not deleting branch '{branch_name}' that is not yet merged to '{}', even though it is merged to HEAD",
+                        up.upstream_full
+                    ));
+                }
+                return Err(BranchError::NotFullyMerged(branch_name));
+            }
+        } else {
+            let merged_into_head = match head_commit {
+                Some(ref hc) => is_merged_into(hc)?,
+                // On an unborn HEAD (e.g. `checkout --orphan orphan` in t3200#41-#43),
+                // no commit is reachable from HEAD, so any branch without a merged
+                // upstream is reported as "not fully merged" rather than failing with
+                // "cannot get HEAD commit".
+                None => false,
+            };
+            if !merged_into_head {
+                return Err(BranchError::NotFullyMerged(branch_name));
+            }
         }
     }
 
@@ -3991,10 +4466,13 @@ async fn rename_branch_impl(
     let (old_name, new_name) = match args.len() {
         0 => return Err(BranchError::RenameMissingName),
         1 => match Head::current().await {
-            Head::Branch(name) => (name, args[0].clone()),
+            Head::Branch(name) => (name, interpret_local_branch_name(&args[0]).await?),
             Head::Detached(_) => return Err(detached_head_branch_error()),
         },
-        2 => (args[0].clone(), args[1].clone()),
+        2 => (
+            interpret_local_branch_name(&args[0]).await?,
+            interpret_local_branch_name(&args[1]).await?,
+        ),
         _ => return Err(BranchError::RenameTooManyArgs),
     };
 
@@ -4901,11 +5379,14 @@ async fn copy_branch_impl(args: &[String], force: bool) -> Result<BranchOutput, 
     let (old_name, new_name) = match args.len() {
         0 => return Err(BranchError::RenameMissingName),
         1 => match Head::current().await {
-            Head::Branch(name) => (name, args[0].clone()),
+            Head::Branch(name) => (name, interpret_local_branch_name(&args[0]).await?),
             Head::Detached(_) => return Err(detached_head_branch_error()),
         },
-        2 => (args[0].clone(), args[1].clone()),
-        _ => return Err(BranchError::RenameTooManyArgs),
+        2 => (
+            interpret_local_branch_name(&args[0]).await?,
+            interpret_local_branch_name(&args[1]).await?,
+        ),
+        _ => return Err(BranchError::CopyTooManyArgs),
     };
 
     if !is_valid_git_branch_name(&new_name) {
@@ -5801,6 +6282,59 @@ async fn copy_branch_impl(args: &[String], force: bool) -> Result<BranchOutput, 
     Ok(BranchOutput::Copy { old_name, new_name })
 }
 
+/// Return the set of local branch short names currently checked out as HEAD in
+/// any worktree OTHER than the current worktree (`RBT-05` / `#675`).
+async fn branches_checked_out_in_other_worktrees() -> Result<HashSet<String>, BranchError> {
+    let current_scope = WorktreeScope::current();
+    let own_worktree_id = current_scope.worktree_id();
+    let mut branches = HashSet::new();
+    match crate::storage::runtime::detect_current_repo_backend()
+        .map_err(|e| BranchError::StorageQueryFailed(e.to_string()))?
+    {
+        crate::storage::StorageBackendKind::Redb => {
+            let store = crate::storage::runtime::open_current_git_store_read_only()
+                .await
+                .map_err(|e| BranchError::StorageQueryFailed(e.to_string()))?;
+            let heads = store
+                .list_all_local_heads()
+                .await
+                .map_err(|e| BranchError::StorageQueryFailed(e.to_string()))?;
+            for rec in heads {
+                if rec.key.worktree_id() != own_worktree_id
+                    && let crate::storage::RefTarget::Symbolic(name) = rec.target
+                    && !name.is_empty()
+                {
+                    let short = name.strip_prefix("refs/heads/").unwrap_or(&name);
+                    branches.insert(short.to_string());
+                }
+            }
+        }
+        crate::storage::StorageBackendKind::Sqlite => {
+            use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+
+            use crate::internal::model::reference;
+
+            let db = get_db_conn_instance().await;
+            let rows = reference::Entity::find()
+                .filter(reference::Column::Kind.eq(reference::ConfigKind::Head))
+                .filter(reference::Column::Remote.is_null())
+                .all(&db)
+                .await
+                .map_err(|e| BranchError::StorageQueryFailed(e.to_string()))?;
+            for row in rows {
+                if row.worktree_id.as_deref() != own_worktree_id
+                    && let Some(name) = row.name
+                    && !name.is_empty()
+                {
+                    let short = name.strip_prefix("refs/heads/").unwrap_or(&name);
+                    branches.insert(short.to_string());
+                }
+            }
+        }
+    }
+    Ok(branches)
+}
+
 /// Return `true` if `name` matches any Git-style wildcard pattern in `patterns`
 /// (`wildmatch` with flags = 0, optionally folded when `ignore_case` is set).
 fn matches_any_branch_pattern(name: &str, patterns: &[&str], ignore_case: bool) -> bool {
@@ -5870,6 +6404,60 @@ async fn collect_branch_output(args: &BranchArgs) -> Result<BranchOutput, Branch
             .map_err(map_branch_store_error)?,
         BranchListMode::Remote => vec![],
     };
+    let mut local_symref_targets: HashMap<String, String> = HashMap::new();
+    if matches!(list_mode, BranchListMode::Local | BranchListMode::All) {
+        let existing_local: HashSet<String> =
+            local_branches.iter().map(|b| b.name.clone()).collect();
+        let sym_rows = crate::internal::symbolic_ref::list_symbolic_refs(&WorktreeScope::Main)
+            .await
+            .map_err(|err| BranchError::StorageQueryFailed(err.to_string()))?;
+        for (full_name, _immediate_target) in sym_rows {
+            let Some(short_name) = full_name.strip_prefix("refs/heads/") else {
+                continue;
+            };
+            if existing_local.contains(short_name) {
+                continue;
+            }
+            let resolved = match crate::internal::symbolic_ref::resolve_symbolic_ref(
+                &full_name,
+                &WorktreeScope::Main,
+                true,
+            )
+            .await
+            {
+                Ok(resolved) => resolved,
+                Err(
+                    crate::internal::symbolic_ref::SymbolicRefResolveError::Cycle { .. }
+                    | crate::internal::symbolic_ref::SymbolicRefResolveError::MaxDepthExceeded {
+                        ..
+                    }
+                    | crate::internal::symbolic_ref::SymbolicRefResolveError::NotSymbolic { .. }
+                    | crate::internal::symbolic_ref::SymbolicRefResolveError::DetachedHeadTarget {
+                        ..
+                    },
+                ) => continue,
+                Err(
+                    crate::internal::symbolic_ref::SymbolicRefResolveError::Database(detail)
+                    | crate::internal::symbolic_ref::SymbolicRefResolveError::Corrupt(detail),
+                ) => {
+                    return Err(BranchError::StorageQueryFailed(detail));
+                }
+            };
+            let Some(commit) = Branch::resolve_full_ref_oid_result(&resolved.final_target)
+                .await
+                .map_err(map_branch_store_error)?
+            else {
+                // Dangling symbolic ref: skip cleanly matching Git.
+                continue;
+            };
+            local_symref_targets.insert(short_name.to_string(), resolved.final_target);
+            local_branches.push(Branch {
+                name: short_name.to_string(),
+                commit,
+                remote: None,
+            });
+        }
+    }
     let mut remote_branches = if matches!(list_mode, BranchListMode::Remote | BranchListMode::All)
         && forked_matchers.is_empty()
     {
@@ -5948,15 +6536,26 @@ async fn collect_branch_output(args: &BranchArgs) -> Result<BranchOutput, Branch
     }
     let local_branches_empty = local_branches.is_empty();
 
+    let other_worktree_branches = if !local_branches.is_empty() {
+        branches_checked_out_in_other_worktrees().await?
+    } else {
+        HashSet::new()
+    };
+
     let current_name = head_name.as_deref();
     let mut entries = Vec::new();
     for branch in local_branches {
+        let is_current = current_name == Some(branch.name.as_str());
+        let checked_out_worktree = !is_current && other_worktree_branches.contains(&branch.name);
+        let symref_target = local_symref_targets.get(&branch.name).cloned();
         entries.push(BranchListEntry {
-            current: current_name == Some(branch.name.as_str()),
+            current: is_current,
+            checked_out_worktree,
             commit: branch.commit.to_string(),
             display_name: branch.name.clone(),
             plain_name: branch.name.clone(),
             name: branch.name,
+            symref_target,
         });
     }
     for branch in &remote_branches {
@@ -5971,6 +6570,7 @@ async fn collect_branch_output(args: &BranchArgs) -> Result<BranchOutput, Branch
             .unwrap_or_else(|| branch.name.clone());
         entries.push(BranchListEntry {
             current: false,
+            checked_out_worktree: false,
             commit: branch.commit.to_string(),
             display_name: match list_mode {
                 BranchListMode::All => plain_name.clone().red().to_string(),
@@ -5978,40 +6578,43 @@ async fn collect_branch_output(args: &BranchArgs) -> Result<BranchOutput, Branch
             },
             plain_name,
             name: canonical_name,
+            symref_target: None,
         });
     }
 
     // Git `branch -a`/`-r` insert `[<remotes>/]<remote>/HEAD -> <remote>/<branch>`
-    // for each cached remote HEAD symref (issues/474 CL-15 / M-BRA D1–D2).
+    // for each cached remote HEAD symref AND `[<remotes>/]<remote>/HEAD` for direct
+    // (detached) remote HEAD refs (`DEFER-UR-06`), regardless of whether
+    // `remote.<name>.url` is configured (`RBT-06`).
     if matches!(list_mode, BranchListMode::Remote | BranchListMode::All)
         && forked_matchers.is_empty()
     {
-        let remote_configs = ConfigKv::all_remote_configs()
+        let _ = ConfigKv::all_remote_configs()
             .await
             .map_err(|e| branch_config_read_error("remote configuration", e))?;
         let backend = crate::storage::runtime::detect_current_repo_backend()
             .map_err(|e| BranchError::StorageQueryFailed(e.to_string()))?;
-        for remote in remote_configs {
-            let remote_head = match backend {
-                crate::storage::StorageBackendKind::Redb => {
-                    let store = crate::storage::runtime::open_current_git_store_read_only()
-                        .await
-                        .map_err(|e| BranchError::StorageQueryFailed(e.to_string()))?;
-                    Head::remote_current_result_with_store(&*store, &remote.name)
-                        .await
-                        .map_err(|e| BranchError::StorageQueryFailed(e.to_string()))
-                }
-                crate::storage::StorageBackendKind::Sqlite => {
-                    let db = get_db_conn_instance().await;
-                    Head::remote_current_result_with_conn(&db, &remote.name)
-                        .await
-                        .map_err(|e| BranchError::StorageQueryFailed(e.to_string()))
-                }
-            };
+        let remote_heads = match backend {
+            crate::storage::StorageBackendKind::Redb => {
+                let store = crate::storage::runtime::open_current_git_store_read_only()
+                    .await
+                    .map_err(|e| BranchError::StorageQueryFailed(e.to_string()))?;
+                Head::list_all_remote_heads_result_with_store(&*store)
+                    .await
+                    .map_err(|e| BranchError::StorageQueryFailed(e.to_string()))?
+            }
+            crate::storage::StorageBackendKind::Sqlite => {
+                let db = get_db_conn_instance().await;
+                Head::list_all_remote_heads_result_with_conn(&db)
+                    .await
+                    .map_err(|e| BranchError::StorageQueryFailed(e.to_string()))?
+            }
+        };
+        for (remote_name, remote_head) in remote_heads {
             match remote_head {
-                Ok(Some(Head::Branch(target))) => {
+                Head::Branch(target) => {
                     if !list_patterns.is_empty() {
-                        let remote_head_short = format!("{}/HEAD", remote.name);
+                        let remote_head_short = format!("{remote_name}/HEAD");
                         if !matches_any_branch_pattern(
                             &remote_head_short,
                             &list_patterns,
@@ -6020,26 +6623,72 @@ async fn collect_branch_output(args: &BranchArgs) -> Result<BranchOutput, Branch
                             continue;
                         }
                     }
-                    let target_ref = remote_tracking_refname(&remote.name, &target);
+                    let target_ref = remote_tracking_refname(&remote_name, &target);
                     let Some(target_branch) = remote_branches.iter().find(|branch| {
-                        remote_tracking_refname(&remote.name, &branch.name) == target_ref
+                        branch.remote.as_deref() == Some(remote_name.as_str())
+                            && remote_tracking_refname(&remote_name, &branch.name) == target_ref
                     }) else {
                         // Target was filtered out (--contains/--points-at/…) or is missing.
                         continue;
                     };
                     let short_target = remote_tracking_short_name(&target);
                     let plain_name =
-                        remote_head_symlink_plain_name(list_mode, &remote.name, &short_target);
+                        remote_head_symlink_plain_name(list_mode, &remote_name, &short_target);
                     entries.push(BranchListEntry {
                         current: false,
+                        checked_out_worktree: false,
                         commit: target_branch.commit.to_string(),
                         display_name: plain_name.clone().red().to_string(),
                         plain_name,
-                        name: format!("refs/remotes/{}/HEAD", remote.name),
+                        name: format!("refs/remotes/{remote_name}/HEAD"),
+                        symref_target: Some(target_ref),
                     });
                 }
-                Ok(Some(Head::Detached(_)) | None) => {}
-                Err(error) => return Err(error),
+                Head::Detached(oid) => {
+                    if !list_patterns.is_empty() {
+                        let remote_head_short = format!("{remote_name}/HEAD");
+                        if !matches_any_branch_pattern(
+                            &remote_head_short,
+                            &list_patterns,
+                            args.ignore_case,
+                        ) {
+                            continue;
+                        }
+                    }
+                    if let Some(points_at) = points_at
+                        && oid != points_at
+                    {
+                        continue;
+                    }
+                    let mut synthetic = vec![Branch {
+                        name: "HEAD".to_string(),
+                        commit: oid,
+                        remote: Some(remote_name.clone()),
+                    }];
+                    filter_branches_result(&mut synthetic, &contains_set, &no_contains_set)?;
+                    if let Some(set) = &merged_set {
+                        synthetic.retain(|branch| set.contains(&branch.commit));
+                    }
+                    if let Some(set) = &no_merged_set {
+                        synthetic.retain(|branch| !set.contains(&branch.commit));
+                    }
+                    if synthetic.is_empty() {
+                        continue;
+                    }
+                    let plain_name = match list_mode {
+                        BranchListMode::All => format!("remotes/{remote_name}/HEAD"),
+                        _ => format!("{remote_name}/HEAD"),
+                    };
+                    entries.push(BranchListEntry {
+                        current: false,
+                        checked_out_worktree: false,
+                        commit: oid.to_string(),
+                        display_name: plain_name.clone().red().to_string(),
+                        plain_name,
+                        name: format!("refs/remotes/{remote_name}/HEAD"),
+                        symref_target: None,
+                    });
+                }
             }
         }
     }
@@ -6105,6 +6754,13 @@ async fn run_branch(args: &BranchArgs) -> Result<BranchOutput, BranchError> {
 
     // Shared with `branch_is_read_only_query` so census and dispatch agree.
     let mode = resolve_branch_mode(args).await;
+    if args.dry_run && args.delete_merged.is_empty() {
+        return Err(BranchError::DelegatedCli(
+            CliError::fatal("--dry-run requires --delete-merged")
+                .with_stable_code(StableErrorCode::CliInvalidArguments)
+                .with_exit_code(128),
+        ));
+    }
     if args.git_compat && !matches!(mode, BranchMode::Rename) {
         return Err(BranchError::GitCompatUnsupported(
             "--git-compat is only supported with 'branch -m' on the current 'main' branch"
@@ -6154,22 +6810,25 @@ async fn run_branch(args: &BranchArgs) -> Result<BranchOutput, BranchError> {
             let Some(branch_to_delete) = args.delete.clone() else {
                 return Err(BranchError::RenameMissingName);
             };
+            let resolved = interpret_delete_branch_name(&branch_to_delete, args.remotes).await?;
             if args.remotes {
-                delete_remote_branch_impl(branch_to_delete, true).await
+                delete_remote_branch_impl(resolved, true).await
             } else {
-                delete_branch_impl(branch_to_delete, true).await
+                delete_branch_impl(resolved, true).await
             }
         }
         BranchMode::DeleteSafe => {
             let Some(branch_to_delete) = args.delete_safe.clone() else {
                 return Err(BranchError::RenameMissingName);
             };
+            let resolved = interpret_delete_branch_name(&branch_to_delete, args.remotes).await?;
             if args.remotes {
-                delete_remote_branch_impl(branch_to_delete, false).await
+                delete_remote_branch_impl(resolved, false).await
             } else {
-                delete_branch_impl(branch_to_delete, false).await
+                delete_branch_impl(resolved, false).await
             }
         }
+        BranchMode::DeleteMerged { dry_run } => delete_merged_branches_impl(args, dry_run).await,
         BranchMode::ShowCurrent => {
             let head = Head::current().await;
             let output = match head {
@@ -6206,7 +6865,7 @@ async fn run_branch(args: &BranchArgs) -> Result<BranchOutput, BranchError> {
                     Head::Branch(name) => name,
                     Head::Detached(_) => return Err(detached_head_branch_error()),
                 },
-                Some(branch) => branch.to_string(),
+                Some(raw) => interpret_upstream_target_branch_name(raw).await?,
             };
             let set = edit_description_impl(&branch).await?;
             Ok(BranchOutput::EditDescription { branch, set })
@@ -6221,10 +6880,37 @@ async fn run_branch(args: &BranchArgs) -> Result<BranchOutput, BranchError> {
     }
 }
 
+/// Strip ANSI CSI SGR escape sequences (`\x1b[...m`) so display-width
+/// calculations align colorized branch entries cleanly in `--column` mode.
+fn strip_ansi_sgr(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'[' {
+            i += 2;
+            while i < bytes.len() && !(0x40..=0x7e).contains(&bytes[i]) {
+                i += 1;
+            }
+            if i < bytes.len() {
+                i += 1;
+            }
+            continue;
+        }
+        if let Some(ch) = input[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
 /// Lay out branch list entries (each already prefixed with the current-branch
 /// marker) in dense column-major order to fit `width`, matching
-/// `git branch --column`. Column mode uses plain (uncolored) names so the width
-/// calculation is accurate.
+/// `git branch --column`. Width is measured on ANSI-stripped text so colorized
+/// entries align identically to plain ones.
 fn format_branch_columns(entries: &[String], width: usize) -> String {
     use unicode_width::UnicodeWidthStr;
 
@@ -6232,13 +6918,13 @@ fn format_branch_columns(entries: &[String], width: usize) -> String {
         return String::new();
     }
     // Git's `--column=column` uses one padding space after the widest rendered
-    // entry (display width, so CJK/combining names align) and packs as many
-    // slots per line as fit in `COLUMNS`.
-    let max_len = entries
+    // entry (display width, so CJK/combining names and ANSI colors align) and
+    // packs as many slots per line as fit in `COLUMNS`.
+    let widths: Vec<usize> = entries
         .iter()
-        .map(|entry| UnicodeWidthStr::width(entry.as_str()))
-        .max()
-        .unwrap_or(0);
+        .map(|entry| UnicodeWidthStr::width(strip_ansi_sgr(entry).as_str()))
+        .collect();
+    let max_len = widths.iter().copied().max().unwrap_or(0);
     let col_width = max_len + 1;
     let cols = std::cmp::max(1, width / col_width).min(entries.len());
     let rows = entries.len().div_ceil(cols);
@@ -6254,7 +6940,7 @@ fn format_branch_columns(entries: &[String], width: usize) -> String {
             line.push_str(entry);
             let is_last_on_row = (c + 1 == cols) || (c + 1) * rows + r >= entries.len();
             if !is_last_on_row {
-                let pad = col_width.saturating_sub(UnicodeWidthStr::width(entry.as_str()));
+                let pad = col_width.saturating_sub(widths[idx]);
                 line.push_str(&" ".repeat(pad));
             }
         }
@@ -6362,6 +7048,7 @@ async fn branch_verbose_suffix(
     commit_hash: &str,
     verbose: u8,
     abbrev: BranchVerboseAbbrev,
+    upstream_color: Option<&str>,
 ) -> String {
     let short = format_branch_oid(commit_hash, abbrev);
     let subject = crate::internal::object_format::parse_repo_oid(commit_hash)
@@ -6377,9 +7064,9 @@ async fn branch_verbose_suffix(
         })
         .unwrap_or_default();
     let upstream = if verbose >= 2 {
-        branch_upstream_segment(branch_name, commit_hash, true).await
+        branch_upstream_segment(branch_name, commit_hash, true, upstream_color).await
     } else if verbose == 1 && !branch_name.is_empty() {
-        branch_upstream_segment(branch_name, commit_hash, false).await
+        branch_upstream_segment(branch_name, commit_hash, false, None).await
     } else {
         None
     };
@@ -6397,7 +7084,8 @@ async fn branch_verbose_suffix(
 
 /// Resolve the upstream-tracking segment for a local branch.
 /// - `include_upstream_name == true` (`-vv`): returns `[<upstream>: ahead N, behind M]`
-///   or `[<upstream>]` for any branch with a configured upstream.
+///   or `[<upstream>]` for any branch with a configured upstream, styling
+///   `<upstream>` with `upstream_color` (and `GIT_COLOR_RESET`) when active.
 /// - `include_upstream_name == false` (`-v`): returns `[ahead N]` / `[behind M]` /
 ///   `[ahead N, behind M]` only when the branch is ahead or behind its upstream
 ///   (matching `git branch -v`).
@@ -6405,6 +7093,7 @@ async fn branch_upstream_segment(
     branch_name: &str,
     branch_commit: &str,
     include_upstream_name: bool,
+    upstream_color: Option<&str>,
 ) -> Option<String> {
     let remote = ConfigKv::get(&format!("branch.{branch_name}.remote"))
         .await
@@ -6451,13 +7140,17 @@ async fn branch_upstream_segment(
             _ => None,
         };
     }
+    let formatted_upstream = match upstream_color {
+        Some(color) => format!("{color}{upstream_display}{GIT_COLOR_RESET}"),
+        None => upstream_display,
+    };
     let segment = match counts {
         Some((ahead, behind)) if ahead > 0 && behind > 0 => {
-            format!("[{upstream_display}: ahead {ahead}, behind {behind}]")
+            format!("[{formatted_upstream}: ahead {ahead}, behind {behind}]")
         }
-        Some((ahead, _)) if ahead > 0 => format!("[{upstream_display}: ahead {ahead}]"),
-        Some((_, behind)) if behind > 0 => format!("[{upstream_display}: behind {behind}]"),
-        _ => format!("[{upstream_display}]"),
+        Some((ahead, _)) if ahead > 0 => format!("[{formatted_upstream}: ahead {ahead}]"),
+        Some((_, behind)) if behind > 0 => format!("[{formatted_upstream}: behind {behind}]"),
+        _ => format!("[{formatted_upstream}]"),
     };
     Some(segment)
 }
@@ -6478,6 +7171,7 @@ async fn render_branch_output(
     column: Option<&str>,
     verbose: u8,
     format: Option<&str>,
+    omit_empty: bool,
     verbose_abbrev: BranchVerboseAbbrev,
 ) -> CliResult<()> {
     if output.is_json() {
@@ -6517,12 +7211,7 @@ async fn render_branch_output(
                 sort_entries_default_refname(&mut sorted, *ignore_case);
             }
 
-            use std::io::IsTerminal;
-            let color_enabled = match output.color {
-                crate::utils::output::ColorChoice::Always => true,
-                crate::utils::output::ColorChoice::Never => false,
-                crate::utils::output::ColorChoice::Auto => std::io::stdout().is_terminal(),
-            };
+            let color_enabled = resolve_branch_color_enabled(output).await?;
 
             let detached_label = match detached_head.as_deref() {
                 Some(oid) => Some(detached_head_label(oid).await),
@@ -6536,11 +7225,11 @@ async fn render_branch_output(
             // When HEAD is detached (and not suppressed by `-r`/patterns),
             // prepend Git's detached HEAD pseudo-entry first (BR-21 / BR-23).
             if let Some(fmt) = format {
-                let mut refs: Vec<(String, String)> =
+                let mut refs: Vec<(String, String, Option<String>)> =
                     Vec::with_capacity(sorted.len() + usize::from(detached_label.is_some()));
                 if let (Some(oid), Some(label)) = (detached_head.as_ref(), detached_label.as_ref())
                 {
-                    refs.push((label.clone(), oid.clone()));
+                    refs.push((label.clone(), oid.clone(), None));
                 }
                 for b in &sorted {
                     let refname = if b.name.starts_with("refs/") {
@@ -6548,9 +7237,9 @@ async fn render_branch_output(
                     } else {
                         format!("refs/heads/{}", b.name)
                     };
-                    refs.push((refname, b.commit.clone()));
+                    refs.push((refname, b.commit.clone(), b.symref_target.clone()));
                 }
-                let lines = super::for_each_ref::render_ref_format_lines(
+                let lines = super::for_each_ref::render_ref_format_lines_with_symrefs(
                     &refs,
                     fmt,
                     color_enabled,
@@ -6558,13 +7247,23 @@ async fn render_branch_output(
                 )
                 .await?;
                 for line in lines {
-                    println!("{line}");
+                    if !omit_empty || !line.is_empty() {
+                        println!("{line}");
+                    }
                 }
                 return Ok(());
             }
 
+            // Validate and load `color.branch.*` slots fail-closed even when
+            // coloring is disabled (matches Git's config validation behavior).
+            let branch_colors = load_branch_list_colors(color_enabled).await?;
+
             if *show_unborn_head && let Some(head_name) = head_name {
-                println!("* {}", head_name.green());
+                if let Some(colors) = &branch_colors {
+                    println!("* {}{head_name}{GIT_COLOR_RESET}", colors.current);
+                } else {
+                    println!("* {head_name}");
+                }
             }
             if branches.is_empty() && detached_label.is_none() {
                 return Ok(());
@@ -6578,16 +7277,50 @@ async fn render_branch_output(
                 None => false,
             };
             if column_enabled {
-                // Plain names (current branch marked `* `) laid out in columns.
+                // Entries (current branch marked `* `, other worktrees `+ `) laid out in columns.
                 let mut entries: Vec<String> = Vec::new();
                 if let Some(label) = detached_label.as_ref() {
-                    entries.push(format!("* {label}"));
+                    if let Some(colors) = &branch_colors {
+                        entries.push(format!("* {}{label}{GIT_COLOR_RESET}", colors.current));
+                    } else {
+                        entries.push(format!("* {label}"));
+                    }
                 }
                 entries.extend(sorted.iter().map(|branch| {
-                    if branch.current {
-                        format!("* {}", branch.plain_name)
+                    let prefix = if branch.current {
+                        "* "
+                    } else if branch.checked_out_worktree {
+                        "+ "
                     } else {
-                        format!("  {}", branch.plain_name)
+                        "  "
+                    };
+                    if let Some(colors) = &branch_colors {
+                        if is_remote_head_symlink(branch)
+                            && let Some((head_part, arrow_target)) =
+                                branch.plain_name.split_once(" -> ")
+                        {
+                            format!(
+                                "{prefix}{}{head_part}{GIT_COLOR_RESET} -> {arrow_target}",
+                                colors.remote
+                            )
+                        } else if let Some(sym_target) = &branch.symref_target {
+                            let arrow_target = super::symbolic_ref::shorten_ref_name(sym_target);
+                            let slot = slot_for_branch_entry(colors, branch);
+                            format!(
+                                "{prefix}{slot}{}{GIT_COLOR_RESET} -> {arrow_target}",
+                                branch.plain_name
+                            )
+                        } else {
+                            let slot = slot_for_branch_entry(colors, branch);
+                            format!("{prefix}{slot}{}{GIT_COLOR_RESET}", branch.plain_name)
+                        }
+                    } else if !is_remote_head_symlink(branch)
+                        && let Some(sym_target) = &branch.symref_target
+                    {
+                        let arrow_target = super::symbolic_ref::shorten_ref_name(sym_target);
+                        format!("{prefix}{} -> {arrow_target}", branch.plain_name)
+                    } else {
+                        format!("{prefix}{}", branch.plain_name)
                     }
                 }));
                 let width = super::tag::column_layout_width();
@@ -6602,36 +7335,78 @@ async fn render_branch_output(
                     let name = format_list_name_column(label, name_width, verbose >= 1);
                     let suffix = if verbose >= 1 {
                         if let Some(oid) = detached_head.as_ref() {
-                            branch_verbose_suffix("", oid, verbose, verbose_abbrev).await
+                            branch_verbose_suffix("", oid, verbose, verbose_abbrev, None).await
                         } else {
                             String::new()
                         }
                     } else {
                         String::new()
                     };
-                    println!("* {}{suffix}", name.green());
+                    if let Some(colors) = &branch_colors {
+                        println!("* {}{name}{GIT_COLOR_RESET}{suffix}", colors.current);
+                    } else {
+                        println!("* {name}{suffix}");
+                    }
                 }
-                let branch_colors = load_branch_list_colors(color_enabled).await?;
                 for branch in sorted {
+                    let prefix = if branch.current {
+                        "* "
+                    } else if branch.checked_out_worktree {
+                        "+ "
+                    } else {
+                        "  "
+                    };
                     // Remote HEAD symlinks never carry `-v`/`-vv` tip metadata
                     // (matches `git branch -a -v`: `remotes/origin/HEAD -> …`).
-                    let suffix = if verbose >= 1 && !is_remote_head_symlink(&branch) {
-                        branch_verbose_suffix(&branch.name, &branch.commit, verbose, verbose_abbrev)
-                            .await
+                    if is_remote_head_symlink(&branch)
+                        && let Some((head_part, arrow_target)) =
+                            branch.plain_name.split_once(" -> ")
+                    {
+                        let name = format_list_name_column(head_part, name_width, verbose >= 1);
+                        if let Some(colors) = &branch_colors {
+                            println!(
+                                "{prefix}{}{name}{GIT_COLOR_RESET} -> {arrow_target}",
+                                colors.remote
+                            );
+                        } else {
+                            println!("{prefix}{name} -> {arrow_target}");
+                        }
+                        continue;
+                    }
+                    // Non-verbose local symbolic branch (`refs/heads/<sym> -> <target>`):
+                    // matches `git branch` (`  ref-to-branch -> branch-one`); under
+                    // `-v`/`-vv`, Git drops `-> ...` and prints commit OID + subject.
+                    if verbose == 0
+                        && let Some(sym_target) = &branch.symref_target
+                    {
+                        let arrow_target = super::symbolic_ref::shorten_ref_name(sym_target);
+                        if let Some(colors) = &branch_colors {
+                            let slot = slot_for_branch_entry(colors, &branch);
+                            println!(
+                                "{prefix}{slot}{}{GIT_COLOR_RESET} -> {arrow_target}",
+                                branch.plain_name
+                            );
+                        } else {
+                            println!("{prefix}{} -> {arrow_target}", branch.plain_name);
+                        }
+                        continue;
+                    }
+                    let suffix = if verbose >= 1 {
+                        branch_verbose_suffix(
+                            &branch.name,
+                            &branch.commit,
+                            verbose,
+                            verbose_abbrev,
+                            branch_colors.as_ref().map(|c| c.upstream.as_str()),
+                        )
+                        .await
                     } else {
                         String::new()
                     };
                     let name =
                         format_list_name_column(&branch.plain_name, name_width, verbose >= 1);
-                    let prefix = if branch.current { "* " } else { "  " };
                     if let Some(colors) = &branch_colors {
-                        let slot = if branch.current {
-                            &colors.current
-                        } else if is_remote_list_entry(&branch) {
-                            &colors.remote
-                        } else {
-                            &colors.local
-                        };
+                        let slot = slot_for_branch_entry(colors, &branch);
                         println!("{prefix}{slot}{name}{GIT_COLOR_RESET}{suffix}");
                     } else {
                         println!("{prefix}{name}{suffix}");
@@ -6702,6 +7477,23 @@ async fn render_branch_output(
                 println!("{name}");
             }
         }
+        BranchOutput::DeleteMerged {
+            dry_run,
+            deleted,
+            skipped_by_config,
+        } => {
+            for skipped in skipped_by_config {
+                eprintln!("Skipping '{skipped}' (branch.{skipped}.deleteMerged is false)");
+            }
+            for entry in deleted {
+                let verb = if *dry_run { "Would delete" } else { "Deleted" };
+                println!(
+                    "{verb} branch {} (was {}).",
+                    entry.name,
+                    short_display_hash(&entry.commit)
+                );
+            }
+        }
     }
 
     Ok(())
@@ -6763,7 +7555,7 @@ pub async fn create_branch_safe(
     new_branch: String,
     branch_or_commit: Option<String>,
 ) -> CliResult<()> {
-    create_branch_impl(new_branch, branch_or_commit, false, false)
+    create_branch_impl(new_branch, branch_or_commit, false, false, false)
         .await
         .map(|_| ())
         .map_err(CliError::from)?;
@@ -6853,6 +7645,7 @@ pub async fn list_branches(
         args.column.as_deref(),
         args.verbose,
         args.format.as_deref(),
+        args.omit_empty,
         BranchVerboseAbbrev::Width(crate::utils::text::SHORT_HASH_LEN),
     )
     .await
@@ -6931,11 +7724,98 @@ const GIT_COLOR_RESET: &str = "\x1b[m";
 const DEFAULT_BRANCH_COLOR_CURRENT: &str = "\x1b[32m";
 const DEFAULT_BRANCH_COLOR_LOCAL: &str = "";
 const DEFAULT_BRANCH_COLOR_REMOTE: &str = "\x1b[31m";
+const DEFAULT_BRANCH_COLOR_WORKTREE: &str = "\x1b[36m";
+const DEFAULT_BRANCH_COLOR_UPSTREAM: &str = "\x1b[34m";
+const DEFAULT_BRANCH_COLOR_PLAIN: &str = "";
 
 struct BranchListColors {
     current: String,
     local: String,
     remote: String,
+    worktree: String,
+    upstream: String,
+    plain: String,
+}
+
+fn slot_for_branch_entry<'a>(colors: &'a BranchListColors, branch: &BranchListEntry) -> &'a str {
+    if branch.current {
+        &colors.current
+    } else if branch.checked_out_worktree {
+        &colors.worktree
+    } else if is_remote_list_entry(branch) {
+        &colors.remote
+    } else if branch.name.starts_with("refs/") && !branch.name.starts_with("refs/heads/") {
+        &colors.plain
+    } else {
+        &colors.local
+    }
+}
+
+async fn read_branch_color_when(
+    key: &str,
+) -> CliResult<Option<crate::utils::git_color::GitColorWhen>> {
+    let raw = crate::internal::config::read_cascaded_config_value_strict(
+        crate::internal::config::LocalIdentityTarget::CurrentRepo,
+        key,
+    )
+    .await
+    .map_err(|error| {
+        CliError::fatal(format!("failed to read config '{key}': {error:#}"))
+            .with_stable_code(StableErrorCode::IoReadFailed)
+    })?;
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    crate::utils::git_color::parse_git_color_when(&raw)
+        .map(Some)
+        .ok_or_else(|| {
+            CliError::fatal(format!("bad boolean config value '{raw}' for '{key}'"))
+                .with_stable_code(StableErrorCode::CliInvalidArguments)
+                .with_exit_code(128)
+        })
+}
+
+fn should_color_branch_with_tty(
+    output: &OutputConfig,
+    color_explicit: bool,
+    is_tty: bool,
+    color_branch: Option<crate::utils::git_color::GitColorWhen>,
+    color_ui: Option<crate::utils::git_color::GitColorWhen>,
+) -> bool {
+    use crate::utils::{git_color::GitColorWhen, output::ColorChoice};
+    if output.is_json() || output.quiet {
+        return false;
+    }
+    if color_explicit {
+        return match output.color {
+            ColorChoice::Always => true,
+            ColorChoice::Never => false,
+            ColorChoice::Auto => is_tty,
+        };
+    }
+    match output.color {
+        ColorChoice::Always => true,
+        ColorChoice::Never => false,
+        ColorChoice::Auto => match color_branch.or(color_ui) {
+            Some(GitColorWhen::Always) => true,
+            Some(GitColorWhen::Never) => false,
+            Some(GitColorWhen::Auto) | None => is_tty,
+        },
+    }
+}
+
+async fn resolve_branch_color_enabled(output: &OutputConfig) -> CliResult<bool> {
+    use std::io::IsTerminal;
+    let color_branch = read_branch_color_when("color.branch").await?;
+    let color_ui = read_branch_color_when("color.ui").await?;
+    let color_explicit = crate::utils::output::explicit_color_active();
+    Ok(should_color_branch_with_tty(
+        output,
+        color_explicit,
+        std::io::stdout().is_terminal(),
+        color_branch,
+        color_ui,
+    ))
 }
 
 async fn resolve_branch_color_slot(key: &str, default_ansi: &str) -> CliResult<String> {
@@ -6949,22 +7829,36 @@ async fn resolve_branch_color_slot(key: &str, default_ansi: &str) -> CliResult<S
             .with_stable_code(StableErrorCode::IoReadFailed)
     })?;
     match raw {
-        Some(spec) => super::for_each_ref::color_spec_to_ansi(spec.trim()),
+        Some(spec) => super::for_each_ref::color_spec_to_ansi(spec.trim()).map_err(|err| {
+            CliError::fatal(format!(
+                "invalid color value '{}' for '{key}': {}",
+                spec.trim(),
+                err.message()
+            ))
+            .with_stable_code(StableErrorCode::CliInvalidArguments)
+            .with_exit_code(128)
+        }),
         None => Ok(default_ansi.to_string()),
     }
 }
 
 async fn load_branch_list_colors(color_enabled: bool) -> CliResult<Option<BranchListColors>> {
-    if !color_enabled {
-        return Ok(None);
-    }
-    Ok(Some(BranchListColors {
+    let slots = BranchListColors {
         current: resolve_branch_color_slot("color.branch.current", DEFAULT_BRANCH_COLOR_CURRENT)
             .await?,
         local: resolve_branch_color_slot("color.branch.local", DEFAULT_BRANCH_COLOR_LOCAL).await?,
         remote: resolve_branch_color_slot("color.branch.remote", DEFAULT_BRANCH_COLOR_REMOTE)
             .await?,
-    }))
+        worktree: resolve_branch_color_slot("color.branch.worktree", DEFAULT_BRANCH_COLOR_WORKTREE)
+            .await?,
+        upstream: resolve_branch_color_slot("color.branch.upstream", DEFAULT_BRANCH_COLOR_UPSTREAM)
+            .await?,
+        plain: resolve_branch_color_slot("color.branch.plain", DEFAULT_BRANCH_COLOR_PLAIN).await?,
+    };
+    if !color_enabled {
+        return Ok(None);
+    }
+    Ok(Some(slots))
 }
 
 async fn configured_branch_sort() -> Result<Option<String>, BranchError> {
@@ -7048,7 +7942,18 @@ fn sort_entries_default_refname(entries: &mut [BranchListEntry], ignore_case: bo
 fn list_name_column_width(detached_label: Option<&str>, branches: &[BranchListEntry]) -> usize {
     branches
         .iter()
-        .map(|branch| branch.plain_name.chars().count())
+        .map(|branch| {
+            let col_name = if is_remote_head_symlink(branch) {
+                branch
+                    .plain_name
+                    .split_once(" -> ")
+                    .map(|(head_part, _)| head_part)
+                    .unwrap_or(&branch.plain_name)
+            } else {
+                branch.plain_name.as_str()
+            };
+            col_name.chars().count()
+        })
         .chain(detached_label.map(|label| label.chars().count()))
         .max()
         .unwrap_or(0)
@@ -7062,9 +7967,37 @@ fn format_list_name_column(name: &str, width: usize, pad: bool) -> String {
     }
 }
 
-/// Build Git's `(HEAD detached at <7-hex>)` or `(HEAD detached from <7-hex>)`
+/// Format the target label from a HEAD navigation reflog message
+/// (`moving from <from> to <to>`). Preserves tag/ref names (e.g. `fromtag`)
+/// while abbreviating raw OIDs and falling back to the abbreviated OID for
+/// `HEAD`, `@`, or revision expressions containing `^`/`~`/`@{`.
+fn format_detached_target_label(raw_to: &str, nav_new_oid: &str) -> String {
+    let trimmed = raw_to.trim();
+    if trimmed.is_empty()
+        || trimmed == "HEAD"
+        || trimmed == "@"
+        || trimmed.contains('^')
+        || trimmed.contains('~')
+        || trimmed.contains("@{")
+    {
+        return short_display_hash(nav_new_oid).to_string();
+    }
+    if trimmed.len() >= 4
+        && trimmed.len() <= nav_new_oid.len()
+        && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+        && nav_new_oid.starts_with(&trimmed.to_ascii_lowercase())
+    {
+        return short_display_hash(nav_new_oid).to_string();
+    }
+    trimmed
+        .strip_prefix("refs/tags/")
+        .unwrap_or(trimmed)
+        .to_string()
+}
+
+/// Build Git's `(HEAD detached at <label>)` or `(HEAD detached from <label>)`
 /// label for a detached HEAD at `oid` by inspecting the newest switch/checkout
-/// entry in the current worktree's HEAD reflog (BR-21 / #701).
+/// entry in the current worktree's HEAD reflog (BR-21 / #701, RBT-05 / #675).
 async fn detached_head_label(oid: &str) -> String {
     let nav = match crate::storage::runtime::detect_current_repo_backend() {
         Ok(crate::storage::StorageBackendKind::Redb) => {
@@ -7088,11 +8021,16 @@ async fn detached_head_label(oid: &str) -> String {
         Err(_) => None,
     };
     if let Some(entry) = nav {
-        let origin_short = short_display_hash(&entry.new_oid);
+        let label = entry
+            .message
+            .strip_prefix("moving from ")
+            .and_then(|rest| rest.rsplit_once(" to "))
+            .map(|(_, to)| format_detached_target_label(to, &entry.new_oid))
+            .unwrap_or_else(|| short_display_hash(&entry.new_oid).to_string());
         if entry.new_oid == oid {
-            format!("(HEAD detached at {origin_short})")
+            format!("(HEAD detached at {label})")
         } else {
-            format!("(HEAD detached from {origin_short})")
+            format!("(HEAD detached from {label})")
         }
     } else {
         format!("(HEAD detached at {})", short_display_hash(oid))
@@ -7106,6 +8044,7 @@ enum BranchSortField {
     CommitterDate,
     AuthorDate,
     ObjectType,
+    TagHeaderType,
     ObjectSize,
     ObjectName,
     AheadBehind(ObjectHash),
@@ -7143,6 +8082,7 @@ async fn parse_branch_sort_key(
             "committerdate" | "creatordate" => BranchSortField::CommitterDate,
             "authordate" => BranchSortField::AuthorDate,
             "objecttype" => BranchSortField::ObjectType,
+            "type" => BranchSortField::TagHeaderType,
             "objectsize" => BranchSortField::ObjectSize,
             "objectname" => BranchSortField::ObjectName,
             _ => {
@@ -7231,6 +8171,9 @@ async fn sort_branch_entries_multi(
     let need_object_type = parsed_keys
         .iter()
         .any(|k| matches!(k.field, BranchSortField::ObjectType));
+    let need_tag_header_type = parsed_keys
+        .iter()
+        .any(|k| matches!(k.field, BranchSortField::TagHeaderType));
     let need_object_size = parsed_keys
         .iter()
         .any(|k| matches!(k.field, BranchSortField::ObjectSize));
@@ -7282,6 +8225,61 @@ async fn sort_branch_entries_multi(
                 .map(object_type_label)
                 .unwrap_or("commit");
             object_types.insert(entry.commit.clone(), ty);
+        }
+    }
+
+    let mut tag_header_types: HashMap<String, &'static str> = HashMap::new();
+    if need_tag_header_type {
+        for entry in entries.iter() {
+            if tag_header_types.contains_key(&entry.commit) {
+                continue;
+            }
+            let hash = crate::internal::object_format::parse_repo_oid(&entry.commit).map_err(
+                |source| {
+                    BranchError::DelegatedCli(
+                        CliError::fatal(format!(
+                            "ref '{}' has an invalid object id '{}': {source}",
+                            entry.name, entry.commit
+                        ))
+                        .with_stable_code(StableErrorCode::RepoCorrupt),
+                    )
+                },
+            )?;
+            let storage = crate::utils::util::objects_storage().map_err(|source| {
+                BranchError::DelegatedCli(
+                    CliError::fatal(format!(
+                        "failed to open object storage while sorting ref '{}': {source}",
+                        entry.name
+                    ))
+                    .with_stable_code(StableErrorCode::IoReadFailed),
+                )
+            })?;
+            let obj_type = storage.get_object_type(&hash).map_err(|source| {
+                BranchError::DelegatedCli(
+                    CliError::fatal(format!(
+                        "failed to read object type for {hash} (ref '{}'): {source}",
+                        entry.name
+                    ))
+                    .with_stable_code(StableErrorCode::IoReadFailed),
+                )
+            })?;
+            let ty = if obj_type == git_internal::internal::object::types::ObjectType::Tag {
+                let tag = load_object::<git_internal::internal::object::tag::Tag>(&hash).map_err(
+                    |source| {
+                        BranchError::DelegatedCli(
+                            CliError::fatal(format!(
+                                "failed to read tag object {hash} for ref '{}': {source}",
+                                entry.name
+                            ))
+                            .with_stable_code(StableErrorCode::IoReadFailed),
+                        )
+                    },
+                )?;
+                object_type_label(tag.object_type)
+            } else {
+                ""
+            };
+            tag_header_types.insert(entry.commit.clone(), ty);
         }
     }
 
@@ -7347,6 +8345,11 @@ async fn sort_branch_entries_multi(
                 BranchSortField::ObjectType => {
                     let ta = object_types.get(&a.commit).copied().unwrap_or("commit");
                     let tb = object_types.get(&b.commit).copied().unwrap_or("commit");
+                    ta.cmp(tb)
+                }
+                BranchSortField::TagHeaderType => {
+                    let ta = tag_header_types.get(&a.commit).copied().unwrap_or("");
+                    let tb = tag_header_types.get(&b.commit).copied().unwrap_or("");
                     ta.cmp(tb)
                 }
                 BranchSortField::ObjectSize => {
@@ -7561,6 +8564,502 @@ async fn filter_branches_by_forked(
         }
     }
     Ok(kept)
+}
+
+async fn resolve_delete_merged_literal_branch(raw: &str) -> Result<String, BranchError> {
+    if let Ok(resolved) = resolve_forked_literal_branch(raw).await {
+        return Ok(resolved);
+    }
+    if let Some(head_branch) = remote_head_branch(raw).await?
+        && remote_tracking_exists(raw, &head_branch).await?
+    {
+        return Ok(format!("refs/remotes/{raw}/{head_branch}"));
+    }
+    Err(BranchError::InvalidForkedPattern(raw.to_string()))
+}
+
+async fn resolve_delete_merged_matchers(
+    patterns: &[String],
+) -> Result<Vec<ForkedMatcher>, BranchError> {
+    let mut matchers = Vec::with_capacity(patterns.len());
+    for raw in patterns {
+        if is_forked_glob_pattern(raw) {
+            if raw.starts_with("refs/") {
+                matchers.push(ForkedMatcher::Glob {
+                    pattern: raw.clone(),
+                    match_full_ref: true,
+                });
+            } else if raw.starts_with("remotes/") || raw.starts_with("heads/") {
+                matchers.push(ForkedMatcher::Glob {
+                    pattern: format!("refs/{raw}"),
+                    match_full_ref: true,
+                });
+            } else {
+                matchers.push(ForkedMatcher::Glob {
+                    pattern: raw.clone(),
+                    match_full_ref: false,
+                });
+            }
+        } else {
+            let resolved = resolve_delete_merged_literal_branch(raw).await?;
+            matchers.push(ForkedMatcher::ExactRef(resolved));
+        }
+    }
+    Ok(matchers)
+}
+
+fn refspec_wildcard_capture(pattern: &str, name: &str) -> Option<String> {
+    let (prefix, suffix) = pattern.split_once('*')?;
+    let rest = name.strip_prefix(prefix)?;
+    let captured = rest.strip_suffix(suffix)?;
+    Some(captured.to_string())
+}
+
+fn refspec_negative_matches(pattern: &str, refname: &str) -> bool {
+    if pattern.contains('*') {
+        refspec_wildcard_capture(pattern, refname).is_some()
+    } else {
+        refname == pattern || refname == format!("refs/heads/{pattern}")
+    }
+}
+
+fn normalize_branch_ref_for_spec(raw: &str) -> String {
+    if raw.starts_with("refs/") {
+        raw.to_string()
+    } else {
+        format!("refs/heads/{raw}")
+    }
+}
+
+/// Map `source_ref` (full `refs/...`) through a sequence of fetch refspecs
+/// (`+src:dst` / `src:dst` / `^exclude`), returning the first matching local
+/// destination ref.
+fn map_ref_through_fetch_refspecs(refspecs: &[String], source_ref: &str) -> Option<String> {
+    let negatives: Vec<&str> = refspecs
+        .iter()
+        .filter_map(|spec| spec.trim().strip_prefix('^'))
+        .filter(|pat| !pat.is_empty())
+        .collect();
+    if negatives
+        .iter()
+        .any(|pat| refspec_negative_matches(pat, source_ref))
+    {
+        return None;
+    }
+    for raw in refspecs {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with('^') {
+            continue;
+        }
+        let body = trimmed.strip_prefix('+').unwrap_or(trimmed);
+        let Some((src, dst)) = body.split_once(':') else {
+            continue;
+        };
+        if src.is_empty() || dst.is_empty() {
+            continue;
+        }
+        let mapped = if src.contains('*') && dst.contains('*') {
+            refspec_wildcard_capture(src, source_ref)
+                .map(|captured| dst.replacen('*', &captured, 1))
+        } else if src == source_ref {
+            Some(dst.to_string())
+        } else {
+            None
+        };
+        if let Some(dst_ref) = mapped {
+            if negatives
+                .iter()
+                .any(|pat| refspec_negative_matches(pat, &dst_ref))
+            {
+                continue;
+            }
+            return Some(dst_ref);
+        }
+    }
+    None
+}
+
+/// Compute remote-side ref(s) that pushing local `refs/heads/<branch>` to
+/// `remote` would update according to `remote.<remote>.push` (or the default
+/// same-name ref when no push refspecs are configured).
+fn map_branch_through_push_refspecs(push_specs: &[String], branch_name: &str) -> Vec<String> {
+    let full_src = format!("refs/heads/{branch_name}");
+    if push_specs.is_empty() {
+        return vec![full_src];
+    }
+    let negatives: Vec<&str> = push_specs
+        .iter()
+        .filter_map(|spec| spec.trim().strip_prefix('^'))
+        .filter(|pat| !pat.is_empty())
+        .collect();
+    if negatives
+        .iter()
+        .any(|pat| refspec_negative_matches(pat, &full_src))
+    {
+        return Vec::new();
+    }
+    let mut results = Vec::new();
+    for raw in push_specs {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with('^') {
+            continue;
+        }
+        let body = trimmed.strip_prefix('+').unwrap_or(trimmed);
+        let (src, dst) = match body.split_once(':') {
+            Some((s, d)) => (s, d),
+            None => (body, body),
+        };
+        if src.is_empty() || dst.is_empty() {
+            continue;
+        }
+        let mapped = if src.contains('*') {
+            refspec_wildcard_capture(src, &full_src).map(|captured| {
+                if dst.contains('*') {
+                    dst.replacen('*', &captured, 1)
+                } else {
+                    dst.to_string()
+                }
+            })
+        } else {
+            let src_full = normalize_branch_ref_for_spec(src);
+            if src_full == full_src {
+                Some(normalize_branch_ref_for_spec(dst))
+            } else {
+                None
+            }
+        };
+        if let Some(dst_raw) = mapped {
+            let dst_full = normalize_branch_ref_for_spec(&dst_raw);
+            if !negatives
+                .iter()
+                .any(|pat| refspec_negative_matches(pat, &dst_full))
+            {
+                results.push(dst_full);
+            }
+        }
+    }
+    results
+}
+
+async fn read_remote_refspecs(remote: &str, key: &str) -> Result<Vec<String>, BranchError> {
+    let prefix = format!("remote.{remote}.");
+    let entries = ConfigKv::get_var_all_case_insensitive(&prefix, key)
+        .await
+        .map_err(|e| branch_config_read_error(format!("remote.{remote}.{key}"), e))?;
+    Ok(entries
+        .into_iter()
+        .map(|entry| entry.value)
+        .filter(|val| !val.trim().is_empty())
+        .collect())
+}
+
+struct ResolvedBranchUpstream {
+    remote: String,
+    merge_full: String,
+    upstream_full: String,
+    upstream_short: String,
+    upstream_commit: ObjectHash,
+    local_upstream_name: Option<String>,
+    fetch_specs: Vec<String>,
+}
+
+async fn resolve_upstream_for_delete_merged(
+    branch_name: &str,
+) -> Result<Option<ResolvedBranchUpstream>, BranchError> {
+    let remote = ConfigKv::get(&format!("branch.{branch_name}.remote"))
+        .await
+        .map_err(|e| branch_config_read_error(format!("branch.{branch_name}.remote"), e))?
+        .map(|entry| entry.value);
+    let merge = ConfigKv::get(&format!("branch.{branch_name}.merge"))
+        .await
+        .map_err(|e| branch_config_read_error(format!("branch.{branch_name}.merge"), e))?
+        .map(|entry| entry.value);
+    let (Some(remote), Some(merge_raw)) = (remote, merge) else {
+        return Ok(None);
+    };
+    if remote.is_empty() || merge_raw.is_empty() {
+        return Ok(None);
+    }
+    let merge_full = normalize_branch_ref_for_spec(&merge_raw);
+    if remote == "." {
+        let local_name = merge_full
+            .strip_prefix("refs/heads/")
+            .unwrap_or(&merge_full)
+            .to_string();
+        let Some(target) = Branch::find_branch_result(&local_name, None)
+            .await
+            .map_err(map_branch_store_error)?
+        else {
+            return Ok(None);
+        };
+        return Ok(Some(ResolvedBranchUpstream {
+            remote,
+            merge_full: format!("refs/heads/{local_name}"),
+            upstream_full: format!("refs/heads/{local_name}"),
+            upstream_short: local_name.clone(),
+            upstream_commit: target.commit,
+            local_upstream_name: Some(local_name),
+            fetch_specs: Vec::new(),
+        }));
+    }
+
+    let mut fetch_specs = read_remote_refspecs(&remote, "fetch").await?;
+    if fetch_specs.is_empty() {
+        fetch_specs.push(format!("+refs/heads/*:refs/remotes/{remote}/*"));
+    }
+    let Some(upstream_full) = map_ref_through_fetch_refspecs(&fetch_specs, &merge_full) else {
+        return Ok(None);
+    };
+    let target_branch =
+        if let Some(rest) = upstream_full.strip_prefix(&format!("refs/remotes/{remote}/")) {
+            match Branch::find_branch_result(&upstream_full, Some(&remote))
+                .await
+                .map_err(map_branch_store_error)?
+            {
+                Some(found) => Some(found),
+                None => Branch::find_branch_result(rest, Some(&remote))
+                    .await
+                    .map_err(map_branch_store_error)?,
+            }
+        } else {
+            Branch::find_branch_result(&upstream_full, None)
+                .await
+                .map_err(map_branch_store_error)?
+        };
+    let Some(target) = target_branch else {
+        return Ok(None);
+    };
+    let upstream_short = upstream_full
+        .strip_prefix("refs/remotes/")
+        .unwrap_or(&upstream_full)
+        .to_string();
+    Ok(Some(ResolvedBranchUpstream {
+        remote,
+        merge_full,
+        upstream_full,
+        upstream_short,
+        upstream_commit: target.commit,
+        local_upstream_name: None,
+        fetch_specs,
+    }))
+}
+
+async fn read_branch_delete_merged_flag(branch_name: &str) -> Result<bool, BranchError> {
+    let key = format!("branch.{branch_name}.deleteMerged");
+    let raw = crate::internal::config::read_cascaded_config_value_strict(
+        crate::internal::config::LocalIdentityTarget::CurrentRepo,
+        &key,
+    )
+    .await
+    .map_err(|e| {
+        BranchError::DelegatedCli(
+            CliError::fatal(format!("failed to read config '{key}': {e}"))
+                .with_stable_code(StableErrorCode::IoReadFailed),
+        )
+    })?;
+    let Some(val) = raw else {
+        return Ok(true);
+    };
+    crate::internal::config::parse_git_config_bool(&val).ok_or_else(|| {
+        BranchError::DelegatedCli(
+            CliError::fatal(format!("bad boolean config value '{val}' for '{key}'"))
+                .with_stable_code(StableErrorCode::CliInvalidArguments)
+                .with_exit_code(128),
+        )
+    })
+}
+
+/// Delete local branches whose configured upstream matches `--delete-merged <pattern>`
+/// and whose tip is reachable from that upstream (Git 2.56 `branch --delete-merged`,
+/// `CFP-03` / `TC-0180` / `t/t3200-branch.sh#188`).
+async fn delete_merged_branches_impl(
+    args: &BranchArgs,
+    dry_run: bool,
+) -> Result<BranchOutput, BranchError> {
+    let matchers = resolve_delete_merged_matchers(&args.delete_merged).await?;
+    let branch_patterns = args.positional_list_patterns();
+    let current_branch = match Head::current().await {
+        Head::Branch(name) => Some(name),
+        Head::Detached(_) => None,
+    };
+
+    let mut local_branches: Vec<Branch> = Branch::list_branches_result(None)
+        .await
+        .map_err(map_branch_store_error)?
+        .into_iter()
+        .filter(|b| !b.name.starts_with("refs/"))
+        .collect();
+    local_branches.sort_by(|a, b| a.name.cmp(&b.name));
+
+    // Pre-resolve every local branch's upstream once so both candidate selection
+    // and local-upstream protection use the same snapshot.
+    let mut upstreams: HashMap<String, ResolvedBranchUpstream> = HashMap::new();
+    for branch in &local_branches {
+        if let Some(up) = resolve_upstream_for_delete_merged(&branch.name).await? {
+            upstreams.insert(branch.name.clone(), up);
+        }
+    }
+
+    let mut reachable_cache: HashMap<ObjectHash, HashSet<ObjectHash>> = HashMap::new();
+    let mut push_specs_cache: HashMap<String, Vec<String>> = HashMap::new();
+    let mut initial_candidates: Vec<(String, ObjectHash)> = Vec::new();
+    let mut skipped_by_config: Vec<String> = Vec::new();
+
+    for branch in &local_branches {
+        if !branch_patterns.is_empty()
+            && !matches_any_branch_pattern(&branch.name, &branch_patterns, args.ignore_case)
+        {
+            continue;
+        }
+        let Some(upstream) = upstreams.get(&branch.name) else {
+            continue;
+        };
+        if !matchers.iter().any(|matcher| {
+            matcher.matches(
+                &upstream.upstream_full,
+                &upstream.upstream_short,
+                args.ignore_case,
+            )
+        }) {
+            continue;
+        }
+        if branch::is_ai_managed_branch(&branch.name) {
+            continue;
+        }
+        if current_branch.as_deref() == Some(branch.name.as_str()) {
+            continue;
+        }
+        if checked_out_elsewhere_or_refuse(&branch.name)
+            .await?
+            .is_some()
+        {
+            continue;
+        }
+
+        // Skip branches where pushing to `branch.<name>.remote` would update
+        // the branch's own upstream ref (determined from `remote.<r>.push` and
+        // `remote.<r>.fetch`).
+        if upstream.remote != "." {
+            if !push_specs_cache.contains_key(&upstream.remote) {
+                let specs = read_remote_refspecs(&upstream.remote, "push").await?;
+                push_specs_cache.insert(upstream.remote.clone(), specs);
+            }
+            let push_specs = push_specs_cache
+                .get(&upstream.remote)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let pushed_targets = map_branch_through_push_refspecs(push_specs, &branch.name);
+            let would_update_upstream = pushed_targets.iter().any(|pushed_ref| {
+                pushed_ref == &upstream.merge_full
+                    || map_ref_through_fetch_refspecs(&upstream.fetch_specs, pushed_ref).as_deref()
+                        == Some(upstream.upstream_full.as_str())
+            });
+            if would_update_upstream {
+                continue;
+            }
+        }
+
+        // Check if branch tip is reachable from its upstream tip.
+        let is_merged = if branch.commit == upstream.upstream_commit {
+            true
+        } else {
+            if let std::collections::hash_map::Entry::Vacant(entry) =
+                reachable_cache.entry(upstream.upstream_commit)
+            {
+                let reachable = get_reachable_commits(upstream.upstream_commit.to_string(), None)
+                    .await
+                    .map_err(BranchError::DelegatedCli)?;
+                entry.insert(reachable.into_iter().map(|c| c.id).collect());
+            }
+            reachable_cache
+                .get(&upstream.upstream_commit)
+                .is_some_and(|set| set.contains(&branch.commit))
+        };
+        if !is_merged {
+            continue;
+        }
+
+        if !read_branch_delete_merged_flag(&branch.name).await? {
+            skipped_by_config.push(branch.name.clone());
+            continue;
+        }
+
+        initial_candidates.push((branch.name.clone(), branch.commit));
+    }
+
+    // Pass 2: a branch is not deleted if it is the local upstream of any branch
+    // not in `initial_candidates`. If such a spared local-upstream branch has
+    // its own local upstream deleted by this operation, clear its upstream.
+    let candidate_names: HashSet<String> = initial_candidates
+        .iter()
+        .map(|(name, _)| name.clone())
+        .collect();
+    let mut protected_local_upstreams: HashSet<String> = HashSet::new();
+    for branch in &local_branches {
+        if candidate_names.contains(&branch.name) {
+            continue;
+        }
+        if let Some(upstream) = upstreams.get(&branch.name)
+            && let Some(local_up) = &upstream.local_upstream_name
+        {
+            protected_local_upstreams.insert(local_up.clone());
+        }
+    }
+
+    let to_delete: Vec<(String, ObjectHash)> = initial_candidates
+        .iter()
+        .filter(|(name, _)| !protected_local_upstreams.contains(name))
+        .cloned()
+        .collect();
+    let deleted_names: HashSet<String> = to_delete.iter().map(|(name, _)| name.clone()).collect();
+
+    let spared_to_clear_upstream: Vec<String> = initial_candidates
+        .iter()
+        .filter(|(name, _)| protected_local_upstreams.contains(name))
+        .filter(|(name, _)| {
+            upstreams
+                .get(name)
+                .and_then(|up| up.local_upstream_name.as_deref())
+                .is_some_and(|local_up| deleted_names.contains(local_up))
+        })
+        .map(|(name, _)| name.clone())
+        .collect();
+
+    if !dry_run {
+        for (name, _) in &to_delete {
+            Branch::delete_branch_result(name, None)
+                .await
+                .map_err(map_branch_store_error)?;
+            for suffix in ["remote", "merge", "deleteMerged", "description"] {
+                let key = format!("branch.{name}.{suffix}");
+                ConfigKv::unset_all(&key)
+                    .await
+                    .map_err(|e| branch_config_write_error(&key, e))?;
+            }
+        }
+        for spared in &spared_to_clear_upstream {
+            for suffix in ["remote", "merge"] {
+                let key = format!("branch.{spared}.{suffix}");
+                ConfigKv::unset_all(&key)
+                    .await
+                    .map_err(|e| branch_config_write_error(&key, e))?;
+            }
+        }
+    }
+
+    let deleted = to_delete
+        .into_iter()
+        .map(|(name, commit)| BranchDeleteMergedEntry {
+            name,
+            commit: commit.to_string(),
+        })
+        .collect();
+
+    Ok(BranchOutput::DeleteMerged {
+        dry_run,
+        deleted,
+        skipped_by_config,
+    })
 }
 
 /// For `--merged`/`--no-merged`: resolve each target spec and return the union
@@ -8108,7 +9607,19 @@ mod tests {
         );
         assert_eq!(
             BranchError::RenameTooManyArgs.to_string(),
-            "too many arguments",
+            "too many arguments for a rename operation",
+        );
+        assert_eq!(
+            BranchError::CopyTooManyArgs.to_string(),
+            "too many arguments for a copy operation",
+        );
+        assert_eq!(
+            CliError::from(BranchError::RenameTooManyArgs).exit_code(),
+            128
+        );
+        assert_eq!(
+            CliError::from(BranchError::CopyTooManyArgs).exit_code(),
+            128
         );
     }
 
@@ -8238,9 +9749,11 @@ mod tests {
         BranchListEntry {
             name: name.to_string(),
             current: false,
+            checked_out_worktree: false,
             commit: any_hash().to_string(),
             display_name: plain.to_string(),
             plain_name: plain.to_string(),
+            symref_target: None,
         }
     }
 
@@ -8562,6 +10075,12 @@ mod tests {
             }
             async fn set(&self, _key: &str, _value: &str, _encrypted: bool) -> StorageResult<()> {
                 Ok(())
+            }
+            async fn apply_batch(
+                &self,
+                _ops: &[crate::storage::ConfigBatchOp],
+            ) -> StorageResult<Vec<crate::storage::ConfigBatchAppliedOp>> {
+                Ok(Vec::new())
             }
             async fn add(&self, _key: &str, _value: &str, _encrypted: bool) -> StorageResult<()> {
                 Err(io_err("injected add failure"))

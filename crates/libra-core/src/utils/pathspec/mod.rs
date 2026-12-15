@@ -13,7 +13,7 @@ use std::{
 
 use regex::{Regex, RegexBuilder};
 
-use crate::utils::util;
+use crate::utils::{attributes::AttributeState, util};
 
 static LITERAL_PATHSPECS: AtomicBool = AtomicBool::new(false);
 
@@ -53,6 +53,74 @@ pub enum PathspecError {
     InvalidPattern { spec: String, detail: String },
 }
 
+/// Errors produced while parsing a `--pathspec-from-file` byte stream.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum PathspecFileError {
+    #[error("pathspec list contains a non-UTF-8 entry")]
+    InvalidUtf8,
+    #[error("line is badly quoted: {detail}: {line}")]
+    BadlyQuoted { line: String, detail: String },
+}
+
+/// Parse a Git `--pathspec-from-file` byte stream into UTF-8 pathspec strings.
+///
+/// Mirrors Git's `parse_pathspec_file`:
+/// - When `nul` is `true`, entries are split on `\0` and kept verbatim (no
+///   CR stripping and no C-style unquoting).
+/// - When `nul` is `false`, entries are split on `\n` with a single preceding
+///   `\r` stripped (CRLF), without requiring a trailing delimiter; lines
+///   starting with `"` are C-style unquoted via [`crate::utils::text::decode_c_quoted`]
+///   (malformed quotes fail with `line is badly quoted`).
+/// - Empty entries (including `""` in non-NUL mode) are omitted.
+pub fn parse_pathspec_file(data: &[u8], nul: bool) -> Result<Vec<String>, PathspecFileError> {
+    let mut pathspecs = Vec::new();
+    if nul {
+        for entry in data.split(|byte| *byte == 0) {
+            if let Some(text) = parse_pathspec_file_entry(entry, false)? {
+                pathspecs.push(text);
+            }
+        }
+    } else {
+        for raw in data.split_inclusive(|byte| *byte == b'\n') {
+            let entry = match raw.strip_suffix(b"\n") {
+                Some(line) => line.strip_suffix(b"\r").unwrap_or(line),
+                None => raw,
+            };
+            if let Some(text) = parse_pathspec_file_entry(entry, true)? {
+                pathspecs.push(text);
+            }
+        }
+    }
+    Ok(pathspecs)
+}
+
+fn parse_pathspec_file_entry(
+    entry: &[u8],
+    decode_quotes: bool,
+) -> Result<Option<String>, PathspecFileError> {
+    if entry.is_empty() {
+        return Ok(None);
+    }
+    let text = std::str::from_utf8(entry).map_err(|_| PathspecFileError::InvalidUtf8)?;
+    if !decode_quotes {
+        return Ok(Some(text.to_string()));
+    }
+    match crate::utils::text::decode_c_quoted(text) {
+        Ok(Some(decoded)) => {
+            if decoded.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(decoded))
+            }
+        }
+        Ok(None) => Ok(Some(text.to_string())),
+        Err(detail) => Err(PathspecFileError::BadlyQuoted {
+            line: text.to_string(),
+            detail,
+        }),
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct PathspecSet {
     specs: Vec<Pathspec>,
@@ -66,6 +134,40 @@ pub struct PathspecDepthRoot {
     icase: bool,
 }
 
+/// Single attribute match constraint parsed from `:(attr:...)` pathspec magic.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AttrConstraint {
+    /// Attribute must be explicitly set (`attr`).
+    Set,
+    /// Attribute must be explicitly unset (`-attr`).
+    Unset,
+    /// Attribute must have an exact string value (`attr=value`).
+    Value(String),
+    /// Attribute must be unspecified (`!attr`).
+    Unspecified,
+}
+
+/// Attribute requirement attached to a `:(attr:...)` pathspec item.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttrMatch {
+    pub name: String,
+    pub constraint: AttrConstraint,
+}
+
+impl AttrMatch {
+    /// Return whether `state` satisfies this attribute constraint.
+    pub fn matches(&self, state: &AttributeState) -> bool {
+        match &self.constraint {
+            AttrConstraint::Set => matches!(state, AttributeState::Set),
+            AttrConstraint::Unset => matches!(state, AttributeState::Unset),
+            AttrConstraint::Unspecified => matches!(state, AttributeState::Unspecified),
+            AttrConstraint::Value(expected) => {
+                matches!(state, AttributeState::Value(actual) if actual == expected)
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct Pathspec {
     raw: String,
@@ -74,6 +176,7 @@ struct Pathspec {
     exclude: bool,
     icase: bool,
     has_long_magic: bool,
+    attrs: Vec<AttrMatch>,
 }
 
 #[derive(Debug, Clone)]
@@ -91,7 +194,7 @@ enum PathMatcher {
     },
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 struct Magic {
     top: bool,
     exclude: bool,
@@ -99,6 +202,7 @@ struct Magic {
     literal: bool,
     glob: bool,
     has_long_magic: bool,
+    attrs: Vec<AttrMatch>,
 }
 
 impl PathspecSet {
@@ -137,6 +241,11 @@ impl PathspecSet {
         self.has_positive
     }
 
+    /// Whether any spec in this set uses `:(attr:...)` magic.
+    pub fn has_attr_magic(&self) -> bool {
+        self.specs.iter().any(|spec| !spec.attrs.is_empty())
+    }
+
     /// Whether this set is exactly one positive repository-root prefix and
     /// therefore selects the whole tree, including a legitimately empty tree.
     pub fn is_full_tree_match(&self) -> bool {
@@ -146,21 +255,29 @@ impl PathspecSet {
                 normalized,
                 matcher: PathMatcher::Prefix { .. },
                 exclude: false,
+                attrs,
                 ..
-            }] if normalized.is_empty()
+            }] if normalized.is_empty() && attrs.is_empty()
         )
     }
 
     pub fn matches_path(&self, path: impl AsRef<Path>) -> bool {
+        let path_ref = path.as_ref();
+        if self.has_attr_magic() {
+            return self.matches_path_with_attrs(path_ref, |candidate, attr_name| {
+                crate::utils::attributes::attribute_state_for_path(attr_name, candidate)
+                    .unwrap_or(AttributeState::Unspecified)
+            });
+        }
         if self.specs.is_empty() {
             return true;
         }
 
-        let path = normalize_candidate(path.as_ref());
+        let normalized = normalize_candidate(path_ref);
         let positive = if self.has_positive {
             self.specs
                 .iter()
-                .any(|spec| !spec.exclude && spec.matcher.matches(&path))
+                .any(|spec| !spec.exclude && spec.matcher.matches(&normalized))
         } else {
             true
         };
@@ -168,7 +285,32 @@ impl PathspecSet {
             && !self
                 .specs
                 .iter()
-                .any(|spec| spec.exclude && spec.matcher.matches(&path))
+                .any(|spec| spec.exclude && spec.matcher.matches(&normalized))
+    }
+
+    /// Match `path` against this pathspec set, evaluating any `:(attr:...)`
+    /// constraints with `eval_attr(path, attr_name)`.
+    pub fn matches_path_with_attrs<F>(&self, path: impl AsRef<Path>, mut eval_attr: F) -> bool
+    where
+        F: FnMut(&Path, &str) -> AttributeState,
+    {
+        if self.specs.is_empty() {
+            return true;
+        }
+
+        let raw_path = path.as_ref();
+        let normalized = normalize_candidate(raw_path);
+        let positive = if self.has_positive {
+            self.specs.iter().any(|spec| {
+                !spec.exclude && spec.matches_with_attrs(&normalized, raw_path, &mut eval_attr)
+            })
+        } else {
+            true
+        };
+        positive
+            && !self.specs.iter().any(|spec| {
+                spec.exclude && spec.matches_with_attrs(&normalized, raw_path, &mut eval_attr)
+            })
     }
 
     pub fn unmatched_positive<I, P>(&self, paths: I) -> Option<&str>
@@ -257,7 +399,11 @@ impl PathspecSet {
     /// Return plain positive prefix pathspecs that can be passed to older
     /// command engines as a pre-filter without changing behavior.
     pub fn plain_positive_prefixes(&self) -> Option<Vec<PathBuf>> {
-        if self.specs.iter().any(|spec| spec.exclude) {
+        if self
+            .specs
+            .iter()
+            .any(|spec| spec.exclude || !spec.attrs.is_empty())
+        {
             return None;
         }
         let mut prefixes = Vec::new();
@@ -476,7 +622,20 @@ impl Pathspec {
             exclude: magic.exclude,
             icase,
             has_long_magic: magic.has_long_magic,
+            attrs: magic.attrs,
         })
+    }
+
+    fn matches_with_attrs<F>(&self, normalized: &str, raw_path: &Path, eval_attr: &mut F) -> bool
+    where
+        F: FnMut(&Path, &str) -> AttributeState,
+    {
+        if !self.matcher.matches(normalized) {
+            return false;
+        }
+        self.attrs
+            .iter()
+            .all(|attr| attr.matches(&eval_attr(raw_path, &attr.name)))
     }
 
     fn depth_root(&self) -> PathspecDepthRoot {
@@ -577,7 +736,7 @@ fn parse_magic(raw: &str) -> Result<(Magic, &str), PathspecError> {
     let Some(long) = rest.strip_prefix('(') else {
         return Ok((Magic::default(), raw));
     };
-    let Some(close) = long.find(')') else {
+    let Some(close) = find_unescaped_close_paren(long) else {
         return Err(PathspecError::InvalidPattern {
             spec: raw.to_string(),
             detail: "missing ')' after pathspec magic".to_string(),
@@ -590,7 +749,11 @@ fn parse_magic(raw: &str) -> Result<(Magic, &str), PathspecError> {
     };
     let magic_words = &long[..close];
     if !magic_words.is_empty() {
-        for word in magic_words.split(',') {
+        for word in split_unescaped(magic_words, ',') {
+            if let Some(attr_spec) = word.strip_prefix("attr:") {
+                parse_attr_magic_spec(raw, attr_spec, &mut magic.attrs)?;
+                continue;
+            }
             match word {
                 "top" => magic.top = true,
                 "exclude" => magic.exclude = true,
@@ -608,6 +771,135 @@ fn parse_magic(raw: &str) -> Result<(Magic, &str), PathspecError> {
     }
 
     Ok((magic, &long[close + 1..]))
+}
+
+/// Find the closing `)` of a `:(...)` pathspec magic block, respecting
+/// backslash escapes inside `attr:...` values (e.g. `:(attr:val=a\)b)`).
+fn find_unescaped_close_paren(input: &str) -> Option<usize> {
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 2,
+            b')' => return Some(i),
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+/// Split `input` on unescaped occurrences of ASCII byte `delim`.
+fn split_unescaped(input: &str, delim: char) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut escaped = false;
+    for (idx, ch) in input.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if ch == delim {
+            parts.push(&input[start..idx]);
+            start = idx + ch.len_utf8();
+        }
+    }
+    parts.push(&input[start..]);
+    parts
+}
+
+/// Unescape `\<ch>` sequences in an attribute value parsed from `:(attr:...)`.
+fn unescape_attr_value(raw_spec: &str, value: &str) -> Result<String, PathspecError> {
+    let mut out = String::with_capacity(value.len());
+    let mut chars = value.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            let Some(next) = chars.next() else {
+                return Err(PathspecError::InvalidPattern {
+                    spec: raw_spec.to_string(),
+                    detail: "trailing backslash in attr magic value".to_string(),
+                });
+            };
+            out.push(next);
+        } else {
+            out.push(ch);
+        }
+    }
+    Ok(out)
+}
+
+/// Validate an attribute name against Git's `attr_name_valid` rules.
+fn is_valid_attr_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    if first == b'-' {
+        return false;
+    }
+    let valid_byte = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.');
+    valid_byte(first) && bytes.all(valid_byte)
+}
+
+/// Parse one `attr:<SPEC>` magic word (Git `pathspec.c:parse_attr_match`).
+fn parse_attr_magic_spec(
+    raw_spec: &str,
+    attr_spec: &str,
+    out: &mut Vec<AttrMatch>,
+) -> Result<(), PathspecError> {
+    let mut count = 0usize;
+    for token in split_unescaped(attr_spec, ' ') {
+        if token.is_empty() {
+            continue;
+        }
+        let (name, constraint) = if let Some(rest) = token.strip_prefix('-') {
+            if rest.contains('=') {
+                return Err(PathspecError::InvalidPattern {
+                    spec: raw_spec.to_string(),
+                    detail: format!("invalid unset attr '{token}': cannot specify a value"),
+                });
+            }
+            (rest, AttrConstraint::Unset)
+        } else if let Some(rest) = token.strip_prefix('!') {
+            if rest.contains('=') {
+                return Err(PathspecError::InvalidPattern {
+                    spec: raw_spec.to_string(),
+                    detail: format!("invalid unspecified attr '{token}': cannot specify a value"),
+                });
+            }
+            (rest, AttrConstraint::Unspecified)
+        } else if let Some((name, raw_val)) = token.split_once('=') {
+            let val = unescape_attr_value(raw_spec, raw_val)?;
+            (name, AttrConstraint::Value(val))
+        } else {
+            (token, AttrConstraint::Set)
+        };
+
+        if !is_valid_attr_name(name) {
+            return Err(PathspecError::InvalidPattern {
+                spec: raw_spec.to_string(),
+                detail: format!("invalid attribute name '{name}' in attr pathspec magic"),
+            });
+        }
+
+        out.push(AttrMatch {
+            name: name.to_string(),
+            constraint,
+        });
+        count += 1;
+    }
+
+    if count == 0 {
+        return Err(PathspecError::InvalidPattern {
+            spec: raw_spec.to_string(),
+            detail: "attr pathspec magic requires at least one attribute".to_string(),
+        });
+    }
+
+    Ok(())
 }
 
 struct ResolvedBody {
@@ -628,6 +920,30 @@ pub fn resolve_literal_cwd_parts(
 ) -> Result<(String, String), PathspecError> {
     let resolved = resolve_body(raw, body, top, current_dir, workdir)?;
     Ok((resolved.literal_prefix, resolved.body_suffix))
+}
+
+/// Return whether a plain path argument resolves outside `workdir` (`DIFF-45`).
+///
+/// Pathspec magic prefixes (`:(...)`, `:/`, `:!`, `:^`) return `false` so they
+/// remain handled by the normal pathspec parser rather than triggering implicit
+/// `--no-index` comparison.
+pub fn is_path_outside_workdir(raw: &str, current_dir: &Path, workdir: &Path) -> bool {
+    if raw.starts_with(":(")
+        || raw.starts_with(":/")
+        || raw.starts_with(":!")
+        || raw.starts_with(":^")
+    {
+        return false;
+    }
+    let body_path = Path::new(raw);
+    let absolute = if body_path.is_absolute() {
+        body_path.to_path_buf()
+    } else {
+        current_dir.join(body_path)
+    };
+    let normalized_abs = normalize_lexical(&absolute);
+    let normalized_workdir = normalize_lexical(workdir);
+    !util::is_sub_path(&normalized_abs, &normalized_workdir)
 }
 
 fn resolve_body(
@@ -1216,5 +1532,163 @@ mod tests {
         let err = PathspecSet::from_workdir(&[":(icase)../../outside".to_string()], &cwd, workdir)
             .expect_err("pathspec escaping repository must fail");
         assert!(matches!(err, PathspecError::OutsideRepository { .. }));
+    }
+
+    #[test]
+    fn is_path_outside_workdir_classifies_relative_absolute_and_magic_paths() {
+        let workdir = Path::new("/tmp/ws/repo");
+        let sub = workdir.join("sub");
+
+        assert!(!is_path_outside_workdir("a.txt", workdir, workdir));
+        assert!(!is_path_outside_workdir("sub/a.txt", workdir, workdir));
+        assert!(!is_path_outside_workdir("../a.txt", &sub, workdir));
+        assert!(is_path_outside_workdir("../out/o.txt", workdir, workdir));
+        assert!(is_path_outside_workdir("../../out/o.txt", &sub, workdir));
+        assert!(is_path_outside_workdir("/other/file.txt", workdir, workdir));
+        assert!(!is_path_outside_workdir(
+            "/tmp/ws/repo/sub/f.txt",
+            workdir,
+            workdir
+        ));
+        assert!(is_path_outside_workdir(
+            "/tmp/ws/repo-other/f.txt",
+            workdir,
+            workdir
+        ));
+        // Pathspec magic tokens are never treated as literal outside paths.
+        assert!(!is_path_outside_workdir(
+            ":(exclude)../out/o.txt",
+            workdir,
+            workdir
+        ));
+        assert!(!is_path_outside_workdir(":/a.txt", workdir, workdir));
+        assert!(!is_path_outside_workdir(":!a.txt", workdir, workdir));
+        assert!(!is_path_outside_workdir(":^a.txt", workdir, workdir));
+    }
+
+    #[test]
+    fn parse_pathspec_file_forms() {
+        // AC1: LF input.
+        assert_eq!(
+            parse_pathspec_file(b"fileA.t\nfileB.t\n", false).expect("LF"),
+            vec!["fileA.t", "fileB.t"]
+        );
+        // AC2: CRLF input.
+        assert_eq!(
+            parse_pathspec_file(b"fileA.t\r\nfileB.t\r\n", false).expect("CRLF"),
+            vec!["fileA.t", "fileB.t"]
+        );
+        // AC3: no trailing delimiter.
+        assert_eq!(
+            parse_pathspec_file(b"fileA.t\nfileB.t", false).expect("no trailing LF"),
+            vec!["fileA.t", "fileB.t"]
+        );
+        // AC4: NUL mode with space and embedded newline.
+        assert_eq!(
+            parse_pathspec_file(b"file a.t\0file\nb.t\0", true).expect("NUL"),
+            vec!["file a.t", "file\nb.t"]
+        );
+        // AC5: non-NUL multi-byte octal escapes `"\303\251.txt"` -> `é.txt`.
+        let unquoted =
+            parse_pathspec_file(b"\"\\303\\251.txt\"", false).expect("octal UTF-8 unquote");
+        assert_eq!(unquoted, vec!["é.txt"]);
+        assert_eq!(
+            unquoted[0].as_bytes(),
+            &[0xC3, 0xA9, 0x2E, 0x74, 0x78, 0x74]
+        );
+        // AC6: NUL mode keeps quoted input literal without unquoting.
+        assert_eq!(
+            parse_pathspec_file(b"\"\\303\\251.txt\"", true).expect("NUL literal"),
+            vec!["\"\\303\\251.txt\""]
+        );
+        // AC7: non-NUL badly quoted line returns error containing `line is badly quoted`.
+        let err = parse_pathspec_file(b"\"abc", false).expect_err("badly quoted must fail");
+        assert!(
+            err.to_string().contains("line is badly quoted"),
+            "unexpected error: {err}"
+        );
+        // AC8: non-NUL escapes `\\`, `\"`, `\n`.
+        let escaped =
+            parse_pathspec_file(b"\"a\\\\b\\\"c\\nd\"", false).expect("backslash/quote/newline");
+        assert_eq!(escaped, vec!["a\\b\"c\nd"]);
+        assert_eq!(escaped[0].as_bytes(), b"a\\b\"c\nd");
+    }
+
+    #[test]
+    fn attr_pathspec_magic_parses_and_evaluates_all_constraints() {
+        let workdir = Path::new("/repo");
+        let set = PathspecSet::from_workdir(
+            &[
+                ":(attr:files_named_a -binary !skip tag=v1\\,2)".to_string(),
+                ":(exclude,attr:secret)".to_string(),
+            ],
+            workdir,
+            workdir,
+        )
+        .expect("parse attr pathspec");
+        assert!(set.has_attr_magic());
+        assert!(!set.is_full_tree_match());
+        assert!(set.plain_positive_prefixes().is_none());
+
+        let eval = |path: &Path, attr: &str| -> AttributeState {
+            match (path.to_str(), attr) {
+                (Some("a/a"), "files_named_a") => AttributeState::Set,
+                (Some("a/a"), "binary") => AttributeState::Unset,
+                (Some("a/a"), "skip") => AttributeState::Unspecified,
+                (Some("a/a"), "tag") => AttributeState::Value("v1,2".to_string()),
+                (Some("a/secret"), "files_named_a") => AttributeState::Set,
+                (Some("a/secret"), "binary") => AttributeState::Unset,
+                (Some("a/secret"), "tag") => AttributeState::Value("v1,2".to_string()),
+                (Some("a/secret"), "secret") => AttributeState::Set,
+                (Some("a/wrong"), "files_named_a") => AttributeState::Set,
+                (Some("a/wrong"), "binary") => AttributeState::Set,
+                (Some("a/wrong"), "tag") => AttributeState::Value("v1,2".to_string()),
+                _ => AttributeState::Unspecified,
+            }
+        };
+
+        assert!(set.matches_path_with_attrs("a/a", eval));
+        assert!(
+            !set.matches_path_with_attrs("a/secret", eval),
+            "exclude+attr must reject secret file"
+        );
+        assert!(
+            !set.matches_path_with_attrs("a/wrong", eval),
+            "-binary must reject file where binary is set"
+        );
+        assert!(!set.matches_path_with_attrs("b/b", eval));
+
+        // Combined with path prefix and icase.
+        let scoped = PathspecSet::from_workdir(
+            &[":(top,icase,attr:keep)SUB/".to_string()],
+            &workdir.join("nested"),
+            workdir,
+        )
+        .expect("parse top+icase+attr");
+        assert!(scoped.matches_path_with_attrs("sub/item.txt", |_, attr| {
+            if attr == "keep" {
+                AttributeState::Set
+            } else {
+                AttributeState::Unspecified
+            }
+        }));
+        assert!(!scoped.matches_path_with_attrs("other/item.txt", |_, _| AttributeState::Set));
+
+        // Invalid attr specs fail closed with InvalidPattern.
+        for bad in [
+            ":(attr:)",
+            ":(attr:   )",
+            ":(attr:-foo=bar)",
+            ":(attr:!foo=bar)",
+            ":(attr:bad$name)",
+            ":(attr:val=trailing\\)",
+        ] {
+            let err = PathspecSet::from_workdir(&[bad.to_string()], workdir, workdir)
+                .expect_err(&format!("{bad} must fail"));
+            assert!(
+                matches!(err, PathspecError::InvalidPattern { .. }),
+                "expected InvalidPattern for {bad}, got {err:?}"
+            );
+        }
     }
 }

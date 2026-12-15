@@ -70,11 +70,23 @@ impl TokenBucket {
     }
 }
 
+fn effective_burst_capacity() -> u64 {
+    #[cfg(debug_assertions)]
+    if std::env::var("LIBRA_TEST").ok().as_deref() == Some("1")
+        && let Ok(raw) = std::env::var("LIBRA_MCP_TEST_RATE_CAPACITY")
+        && let Ok(cap) = raw.parse::<u64>()
+        && cap > 0
+    {
+        return cap;
+    }
+    TOOL_CALL_BURST_CAPACITY
+}
+
 fn process_limiter() -> &'static Mutex<TokenBucket> {
     static TOOL_CALL_LIMITER: OnceLock<Mutex<TokenBucket>> = OnceLock::new();
     TOOL_CALL_LIMITER.get_or_init(|| {
         Mutex::new(TokenBucket::new(
-            TOOL_CALL_BURST_CAPACITY,
+            effective_burst_capacity(),
             TOOL_CALL_REFILL_PER_SEC,
         ))
     })

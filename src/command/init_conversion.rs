@@ -1429,7 +1429,7 @@ pub fn wait_for_resume_file() {
         return;
     };
     let path = PathBuf::from(path);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
     while std::time::Instant::now() < deadline {
         if path.exists() {
             return;

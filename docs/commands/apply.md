@@ -135,3 +135,21 @@ apply --binary is a compatibility no-op for binary patches.
 apply rebuilds full-index binary patches without payload.
 
 With `--3way`, a payloadless full-index binary patch whose target does not match the preimage falls back to three-way merging when both the preimage and postimage blobs are present in the object store: on conflict, `libra apply` exits 1, keeps ours in the working tree, and records stages 1 (pre), 2 (ours), and 3 (post) in the index; missing preimage or postimage blobs fail without modifying the working tree or index.
+
+
+## Corrupt Patch Diagnostics & Rename/Copy Summaries (Wave AC `SAA-09`)
+
+- Malformed text and binary patches report Git-exact `error: corrupt patch at <file>:<line>` (including `<stdin>:<line>` and under `--stat`, `--numstat`, and `--summary`).
+- `--summary` renders `rename` and `copy` lines using Git's brace prefix folding (`{old => new}`).
+
+## Wave AD Notes (`SAA-01`)
+
+- The shared patch preprocessing pipeline supports Git's full `WhitespaceMode` set (`nowarn`, `warn`, `fix`, `strip`, `error`, and `error-all`), used directly by `apply` and `am --whitespace`.
+## Wave AE Notes (`DFP-22`)
+
+- Exposes `--whitespace=<mode>` (`nowarn`, `warn`, `fix`, `strip`, `error`, `error-all`), honoring `apply.whitespace` and `core.whitespace` configuration rules.
+- Supports applying non-rename cross-path `--no-index` patches (`a/pre` -> `b/post`, `t4065#5`).
+
+## Wave AG Notes (`GAW-08`)
+
+- Implements full Git C-style octal and backslash quoted-path unescaping (`\"`, `\\`, `\a`/`\b`/`\f`/`\n`/`\r`/`\t`/`\v`, and 3-digit octal UTF-8 sequences such as `\303\274`), closing `DEFER-AP-01` (`TC-3106` / `t4120#9`) while continuing to reject `\000`, invalid UTF-8, invalid escapes, and traversal escapes with zero writes.

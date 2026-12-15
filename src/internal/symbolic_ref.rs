@@ -662,7 +662,21 @@ async fn direct_ref_exists_with_conn<C: ConnectionTrait>(
             .one(conn)
             .await
             .map_err(|err| SymbolicRefResolveError::Database(err.to_string()))?;
-        return Ok(found.is_some());
+        if found.is_some() {
+            return Ok(true);
+        }
+        let stmt = sea_orm::Statement::from_sql_and_values(
+            conn.get_database_backend(),
+            "SELECT 1 FROM generic_reference WHERE name = ? LIMIT 1",
+            [name.into()],
+        );
+        match conn.query_one_raw(stmt).await {
+            Ok(row) => return Ok(row.is_some()),
+            Err(err) if err.to_string().contains("no such table: generic_reference") => {
+                return Ok(false);
+            }
+            Err(err) => return Err(SymbolicRefResolveError::Database(err.to_string())),
+        }
     }
 
     Ok(false)
@@ -672,7 +686,7 @@ async fn direct_ref_exists_with_conn<C: ConnectionTrait>(
 /// - local `HEAD` (`reference` `Head` row for `scope`),
 /// - remote `refs/remotes/<remote>/HEAD` (`reference` remote `Head` row via URM-01),
 /// - generic symbolic refs (`symbolic_reference`),
-/// - direct refs (`Branch` / `Tag` in `reference`), and
+/// - direct refs (`Branch` / `Tag` in `reference` and `generic_reference`), and
 /// - missing/dangling targets.
 ///
 /// Database and corruption errors always propagate as `Err(...)` and are never
@@ -684,9 +698,14 @@ pub async fn inspect_hop_with_conn<C: ConnectionTrait>(
 ) -> Result<RefHop, SymbolicRefResolveError> {
     if name == "HEAD" {
         return match Head::current_for_scope_result_with_conn(conn, scope).await {
-            Ok(Head::Branch(branch)) => Ok(RefHop::Symbolic {
-                target: format!("refs/heads/{branch}"),
-            }),
+            Ok(Head::Branch(branch)) => {
+                let target = if branch.starts_with("refs/") {
+                    branch
+                } else {
+                    format!("refs/heads/{branch}")
+                };
+                Ok(RefHop::Symbolic { target })
+            }
             Ok(Head::Detached(_)) => Ok(RefHop::DetachedHead),
             Err(err) => Err(map_branch_store_err_to_resolve(err)),
         };
@@ -694,9 +713,14 @@ pub async fn inspect_hop_with_conn<C: ConnectionTrait>(
 
     if let Some(remote) = remote_head_remote(name) {
         return match Head::remote_current_result_with_conn(conn, remote).await {
-            Ok(Some(Head::Branch(branch))) => Ok(RefHop::Symbolic {
-                target: format!("refs/remotes/{remote}/{branch}"),
-            }),
+            Ok(Some(Head::Branch(branch))) => {
+                let target = if branch.starts_with("refs/") {
+                    branch
+                } else {
+                    format!("refs/remotes/{remote}/{branch}")
+                };
+                Ok(RefHop::Symbolic { target })
+            }
             Ok(Some(Head::Detached(_))) => Ok(RefHop::DetachedHead),
             Ok(None) => Ok(RefHop::Missing),
             Err(err) => Err(map_branch_store_err_to_resolve(err)),
@@ -934,6 +958,259 @@ pub async fn find_symbolic_ref(
             }
         }
     }
+}
+
+/// Dual-backend facade: list all generic symbolic references visible to `scope`
+/// (shared `refs/*` rows with `worktree_id = NULL` plus root-level rows bound
+/// to `scope`), deterministically ordered by `name ASC`.
+pub async fn list_symbolic_refs(
+    scope: &WorktreeScope,
+) -> Result<Vec<(String, String)>, SymbolicRefError> {
+    let wt_id = scope.worktree_id();
+    match crate::storage::runtime::detect_current_repo_backend()
+        .map_err(|err| SymbolicRefError::Database(err.to_string()))?
+    {
+        crate::storage::StorageBackendKind::Sqlite => {
+            let db = crate::internal::db::get_db_conn_instance().await;
+            list_symbolic_refs_with_conn(&db, scope).await
+        }
+        crate::storage::StorageBackendKind::Redb => {
+            #[cfg(feature = "storage-redb")]
+            {
+                use crate::storage::GitStore;
+                let storage_dir = crate::storage::runtime::current_repo_storage_dir()
+                    .map_err(|err| SymbolicRefError::Database(err.to_string()))?;
+                let git_path = crate::storage::runtime::resolve_repo_git_redb_path(&storage_dir)
+                    .map_err(|err| SymbolicRefError::Database(err.to_string()))?;
+                let store = crate::storage::RedbGitStore::open_read_only(&git_path)
+                    .map_err(|err| SymbolicRefError::Database(err.to_string()))?;
+                store
+                    .list_symbolic_refs(wt_id)
+                    .await
+                    .map_err(|err| SymbolicRefError::Database(err.to_string()))
+            }
+            #[cfg(not(feature = "storage-redb"))]
+            {
+                let _ = wt_id;
+                Err(SymbolicRefError::Database(
+                    "redb backend requires the `storage-redb` feature".to_string(),
+                ))
+            }
+        }
+    }
+}
+
+/// List all generic symbolic references visible to `scope` on `conn`, ordered
+/// deterministically by `name ASC`.
+pub async fn list_symbolic_refs_with_conn<C: ConnectionTrait>(
+    conn: &C,
+    scope: &WorktreeScope,
+) -> Result<Vec<(String, String)>, SymbolicRefError> {
+    let backend = conn.get_database_backend();
+    let stmt = match scope.worktree_id() {
+        None => sea_orm::Statement::from_string(
+            backend,
+            "SELECT name, target FROM symbolic_reference WHERE worktree_id IS NULL ORDER BY name ASC"
+                .to_string(),
+        ),
+        Some(wt) => sea_orm::Statement::from_sql_and_values(
+            backend,
+            "SELECT name, target FROM symbolic_reference \
+             WHERE (substr(name, 1, 5) = 'refs/' AND worktree_id IS NULL) \
+                OR (substr(name, 1, 5) <> 'refs/' AND worktree_id = ?) \
+             ORDER BY name ASC",
+            [wt.into()],
+        ),
+    };
+    let rows = match conn.query_all_raw(stmt).await {
+        Ok(rows) => rows,
+        Err(err)
+            if err
+                .to_string()
+                .contains("no such table: symbolic_reference") =>
+        {
+            return Ok(Vec::new());
+        }
+        Err(err) => return Err(SymbolicRefError::Database(err.to_string())),
+    };
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let name: String = row
+            .try_get("", "name")
+            .map_err(|err| SymbolicRefError::Database(err.to_string()))?;
+        let target: String = row
+            .try_get("", "target")
+            .map_err(|err| SymbolicRefError::Database(err.to_string()))?;
+        out.push((name, target));
+    }
+    Ok(out)
+}
+
+fn batch_target_for_generic_symref(name: &str) -> crate::storage::UpdateRefBatchTarget {
+    use crate::storage::UpdateRefBatchTarget;
+    if let Some(local) = name.strip_prefix("refs/heads/") {
+        return UpdateRefBatchTarget::LocalBranch {
+            name: local.to_string(),
+        };
+    }
+    if let Some(tag) = name.strip_prefix("refs/tags/") {
+        return UpdateRefBatchTarget::Tag {
+            name: tag.to_string(),
+        };
+    }
+    if let Some(rest) = name.strip_prefix("refs/remotes/")
+        && let Some((remote, branch)) = rest.split_once('/')
+        && !remote.is_empty()
+        && !branch.is_empty()
+    {
+        return UpdateRefBatchTarget::RemoteBranch {
+            remote: remote.to_string(),
+            name: branch.to_string(),
+        };
+    }
+    if name.starts_with("refs/") {
+        return UpdateRefBatchTarget::Generic {
+            name: name.to_string(),
+        };
+    }
+    UpdateRefBatchTarget::RootSymref {
+        name: name.to_string(),
+    }
+}
+
+async fn apply_single_symref_update_batch(
+    name: &str,
+    batch_target: crate::storage::UpdateRefBatchTarget,
+    target: &str,
+    worktree_id: Option<String>,
+) -> Result<(), SymbolicRefError> {
+    use crate::storage::{
+        GitStore, UpdateRefBatchCommand, UpdateRefBatchOp, UpdateRefBatchOutcome,
+        UpdateRefBatchRejection, UpdateRefBatchRequest, UpdateRefLogMeta,
+    };
+
+    let req = UpdateRefBatchRequest {
+        worktree_id,
+        hash_kind: git_internal::hash::get_hash_kind(),
+        reflog_meta: UpdateRefLogMeta {
+            committer_name: None,
+            committer_email: None,
+            timestamp: chrono::Utc::now().timestamp(),
+            action: "symbolic-ref".to_string(),
+            message: format!("symbolic-ref: {name} -> {target}"),
+        },
+        commands: vec![UpdateRefBatchCommand {
+            target: batch_target,
+            op: UpdateRefBatchOp::SymrefUpdate {
+                new_target: target.to_string(),
+                expected: None,
+            },
+            no_deref: true,
+        }],
+        notes_sync: Vec::new(),
+    };
+
+    let outcome = match crate::storage::runtime::detect_current_repo_backend()
+        .map_err(|err| SymbolicRefError::Database(err.to_string()))?
+    {
+        crate::storage::StorageBackendKind::Sqlite => {
+            #[cfg(feature = "storage-sqlite")]
+            {
+                let db = crate::internal::db::get_db_conn_instance().await;
+                let store = crate::storage::SqliteGitStore::from_connection(db, false);
+                store
+                    .apply_update_ref_batch_atomic(&req)
+                    .await
+                    .map_err(|err| SymbolicRefError::Database(err.to_string()))?
+            }
+            #[cfg(not(feature = "storage-sqlite"))]
+            {
+                return Err(SymbolicRefError::Database(
+                    "sqlite backend requires the `storage-sqlite` feature".to_string(),
+                ));
+            }
+        }
+        crate::storage::StorageBackendKind::Redb => {
+            #[cfg(feature = "storage-redb")]
+            {
+                let storage_dir = crate::storage::runtime::current_repo_storage_dir()
+                    .map_err(|err| SymbolicRefError::Database(err.to_string()))?;
+                let git_path = crate::storage::runtime::resolve_repo_git_redb_path(&storage_dir)
+                    .map_err(|err| SymbolicRefError::Database(err.to_string()))?;
+                let store = crate::storage::RedbGitStore::open_read_write(&git_path)
+                    .map_err(|err| SymbolicRefError::Database(err.to_string()))?;
+                store
+                    .apply_update_ref_batch_atomic(&req)
+                    .await
+                    .map_err(|err| SymbolicRefError::Database(err.to_string()))?
+            }
+            #[cfg(not(feature = "storage-redb"))]
+            {
+                return Err(SymbolicRefError::Database(
+                    "redb backend requires the `storage-redb` feature".to_string(),
+                ));
+            }
+        }
+    };
+
+    match outcome {
+        UpdateRefBatchOutcome::Applied(_) => Ok(()),
+        UpdateRefBatchOutcome::Rejected { rejection, .. } => match rejection {
+            UpdateRefBatchRejection::NamespaceConflict {
+                ref_name,
+                conflicting,
+            } => Err(SymbolicRefError::Conflict {
+                name: ref_name,
+                detail: format!("cannot lock ref: '{conflicting}' exists"),
+            }),
+            UpdateRefBatchRejection::Storage(detail) if detail.contains("SY-14 guard:") => {
+                Err(SymbolicRefError::Conflict {
+                    name: name.to_string(),
+                    detail,
+                })
+            }
+            UpdateRefBatchRejection::Storage(detail) => Err(SymbolicRefError::Database(detail)),
+            other => Err(SymbolicRefError::Conflict {
+                name: name.to_string(),
+                detail: format!("{other:?}"),
+            }),
+        },
+    }
+}
+
+/// Dual-backend facade (`RBT-04` / `DEFER-SY-03`): atomically set a generic
+/// symbolic ref, replacing any exact-name direct ref (local branch, remote
+/// branch, tag, or generic `refs/*`) inside a single SQLite/Redb transaction
+/// while still rejecting parent/child D/F collisions via SY-14 guards.
+pub async fn upsert_symbolic_ref_replacing_direct(
+    name: &str,
+    target: &str,
+    scope: &WorktreeScope,
+) -> Result<(), SymbolicRefError> {
+    let (_, worktree_id) = bind_worktree_scope(name, scope)?;
+    validate_symbolic_ref_target(target)?;
+    let batch_target = batch_target_for_generic_symref(name);
+    apply_single_symref_update_batch(name, batch_target, target, worktree_id).await
+}
+
+/// Dual-backend facade (`RBT-04` / `DEFER-SY-03`): atomically set symbolic
+/// `refs/remotes/<remote>/HEAD`, replacing an existing direct (detached OID)
+/// remote HEAD inside a single SQLite/Redb write transaction.
+pub async fn upsert_remote_head_symbolic_replacing_direct(
+    remote: &str,
+    target: &str,
+) -> Result<(), SymbolicRefError> {
+    validate_symbolic_ref_target(target)?;
+    let full_name = format!("refs/remotes/{remote}/HEAD");
+    apply_single_symref_update_batch(
+        &full_name,
+        crate::storage::UpdateRefBatchTarget::RemoteHead {
+            remote: remote.to_string(),
+        },
+        target,
+        None,
+    )
+    .await
 }
 
 /// Dual-backend facade: atomically insert or update a generic symbolic ref in
@@ -2156,5 +2433,92 @@ mod tests {
                 .await
                 .expect("no-recurse on self-reference returns self target");
         assert_eq!(self_no_rec.final_target, "refs/heads/self-ref");
+    }
+
+    #[tokio::test]
+    async fn rbt04_list_symbolic_refs_respects_worktree_scope_and_order() {
+        let conn = memory_repo_conn().await;
+        let main = WorktreeScope::Main;
+        let wt_a = WorktreeScope::Linked("wt-a".to_string());
+        let wt_b = WorktreeScope::Linked("wt-b".to_string());
+
+        create_with_conn(&conn, "refs/heads/z-alias", "refs/heads/main", &wt_a)
+            .await
+            .expect("create shared z-alias");
+        create_with_conn(&conn, "refs/heads/a-alias", "refs/heads/main", &main)
+            .await
+            .expect("create shared a-alias");
+        create_with_conn(&conn, "DANGLING_HEAD", "refs/heads/main-missing", &main)
+            .await
+            .expect("create main DANGLING_HEAD");
+        create_with_conn(&conn, "DANGLING_HEAD", "refs/heads/wt-a-missing", &wt_a)
+            .await
+            .expect("create wt-a DANGLING_HEAD");
+        create_with_conn(&conn, "OTHER_HEAD", "refs/heads/wt-b-target", &wt_b)
+            .await
+            .expect("create wt-b OTHER_HEAD");
+
+        let main_list = list_symbolic_refs_with_conn(&conn, &main)
+            .await
+            .expect("list main symrefs");
+        assert_eq!(
+            main_list,
+            vec![
+                (
+                    "DANGLING_HEAD".to_string(),
+                    "refs/heads/main-missing".to_string()
+                ),
+                (
+                    "refs/heads/a-alias".to_string(),
+                    "refs/heads/main".to_string()
+                ),
+                (
+                    "refs/heads/z-alias".to_string(),
+                    "refs/heads/main".to_string()
+                ),
+            ]
+        );
+
+        let wt_a_list = list_symbolic_refs_with_conn(&conn, &wt_a)
+            .await
+            .expect("list wt-a symrefs");
+        assert_eq!(
+            wt_a_list,
+            vec![
+                (
+                    "DANGLING_HEAD".to_string(),
+                    "refs/heads/wt-a-missing".to_string()
+                ),
+                (
+                    "refs/heads/a-alias".to_string(),
+                    "refs/heads/main".to_string()
+                ),
+                (
+                    "refs/heads/z-alias".to_string(),
+                    "refs/heads/main".to_string()
+                ),
+            ]
+        );
+
+        let wt_b_list = list_symbolic_refs_with_conn(&conn, &wt_b)
+            .await
+            .expect("list wt-b symrefs");
+        assert_eq!(
+            wt_b_list,
+            vec![
+                (
+                    "OTHER_HEAD".to_string(),
+                    "refs/heads/wt-b-target".to_string()
+                ),
+                (
+                    "refs/heads/a-alias".to_string(),
+                    "refs/heads/main".to_string()
+                ),
+                (
+                    "refs/heads/z-alias".to_string(),
+                    "refs/heads/main".to_string()
+                ),
+            ]
+        );
     }
 }

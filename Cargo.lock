@@ -1918,6 +1918,9 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "97bf4965940c2382204c0ded6dd3dd48c0c4e872f1e76fb1bf94f45991a2cb6a"
 dependencies = [
  "clap",
+ "clap_lex",
+ "is_executable",
+ "shlex",
 ]
 
 [[package]]
@@ -6017,6 +6020,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "is_executable"
+version = "1.0.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "82cb6a9f675da968c63b6208c641b9dca58fc0133ae53375736b1767b0cab8bd"
+dependencies = [
+ "windows-sys 0.59.0",
+]
+
+[[package]]
 name = "is_terminal_polyfill"
 version = "1.70.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6504,7 +6516,7 @@ checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 
 [[package]]
 name = "libra"
-version = "0.30.806"
+version = "0.30.807"
 dependencies = [
  "anyhow",
  "assert_cmd",
@@ -6525,6 +6537,7 @@ dependencies = [
  "diffs",
  "diffy",
  "dirs 6.0.0",
+ "encoding_rs",
  "errno",
  "fancy-regex 0.16.2",
  "fastcdc",
@@ -6611,10 +6624,11 @@ dependencies = [
 
 [[package]]
 name = "libra-ai"
-version = "0.30.806"
+version = "0.30.807"
 dependencies = [
  "anyhow",
  "async-trait",
+ "axum",
  "base64 0.22.1",
  "chrono",
  "clap",
@@ -6625,6 +6639,8 @@ dependencies = [
  "futures",
  "git-internal",
  "hex",
+ "hyper",
+ "hyper-util",
  "ignore",
  "libc",
  "libra-core",
@@ -6661,7 +6677,7 @@ dependencies = [
 
 [[package]]
 name = "libra-core"
-version = "0.30.806"
+version = "0.30.807"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -6676,6 +6692,7 @@ dependencies = [
  "crc32c",
  "crc32fast",
  "dirs 6.0.0",
+ "encoding_rs",
  "errno",
  "fancy-regex 0.16.2",
  "fastcdc",
@@ -6742,7 +6759,7 @@ dependencies = [
 
 [[package]]
 name = "libra-gui"
-version = "0.30.806"
+version = "0.30.807"
 dependencies = [
  "anyhow",
  "chrono",
@@ -6765,7 +6782,7 @@ dependencies = [
 
 [[package]]
 name = "libra-model"
-version = "0.30.806"
+version = "0.30.807"
 dependencies = [
  "sea-orm",
  "serde",

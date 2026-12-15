@@ -366,43 +366,61 @@ async fn test_checkout_new_branch_with_dirty_worktree_returns_error() {
     .await
     .expect("initial commit should succeed");
 
-    // Stage a change without committing — working tree is "dirty"
-    test::ensure_file("dirty.txt", Some("uncommitted"));
+    // Second commit modifying `base.txt` so checking out the earlier commit
+    // (`HEAD~1`) conflicts with local uncommitted changes to `base.txt`.
+    test::ensure_file("base.txt", Some("base-v2"));
     add::execute_safe(
-        AddArgs {
-            intent_to_add: false,
-            sparse: false,
-            pathspec: vec!["dirty.txt".into()],
+        AddArgs::try_parse_from(["add", "base.txt"]).unwrap(),
+        &OutputConfig::default(),
+    )
+    .await
+    .expect("add base v2 should succeed");
+    commit::execute_safe(
+        commit::CommitArgs {
+            message: Some("second".into()),
+            file: None,
+            allow_empty: false,
+            conventional: false,
+            no_edit: false,
+            amend: false,
+            signoff: false,
+            disable_pre: true,
             all: false,
-            update: false,
-            refresh: false,
-            verbose: false,
-            force: false,
-            dry_run: false,
-            ignore_errors: false,
-            pathspec_from_file: None,
-            pathspec_file_nul: false,
-            chmod: None,
-            renormalize: false,
-            ignore_missing: false,
-            resolved: false,
-            patch: false,
-            auto_advance: false,
-            no_auto_advance: false,
+            no_verify: false,
+            author: None,
+            ..Default::default()
         },
+        &OutputConfig::default(),
+    )
+    .await
+    .expect("second commit should succeed");
+
+    // Stage an uncommitted change to `base.txt` (which differs between HEAD and HEAD~1).
+    test::ensure_file("base.txt", Some("local-dirty"));
+    add::execute_safe(
+        AddArgs::try_parse_from(["add", "base.txt"]).unwrap(),
         &OutputConfig::default(),
     )
     .await
     .expect("add dirty file should succeed");
 
+    // Same-commit `checkout -b same` preserves dirty changes (Git parity / CSR2-12).
+    checkout::execute_safe(
+        CheckoutArgs::try_parse_from(["checkout", "-b", "same"]).unwrap(),
+        &OutputConfig::default(),
+    )
+    .await
+    .expect("same-commit checkout -b should preserve local changes");
+
+    // Switching to an older commit (`HEAD~1`) that modifies `base.txt` must fail.
     let result = checkout::execute_safe(
-        CheckoutArgs::try_parse_from(["checkout", "-b", "new"]).unwrap(),
+        CheckoutArgs::try_parse_from(["checkout", "-b", "new", "HEAD~1"]).unwrap(),
         &OutputConfig::default(),
     )
     .await;
     assert!(
         result.is_err(),
-        "checkout should fail when worktree is dirty"
+        "checkout -b to conflicting commit should fail when worktree is dirty"
     );
     let err = result.unwrap_err();
     assert!(
@@ -581,7 +599,64 @@ async fn test_checkout_existing_branch_with_unstaged_dirty_worktree_returns_erro
     .await
     .expect("initial commit should succeed");
 
-    branch::create_branch(String::from("other"), get_current_branch().await).await;
+    checkout::execute_safe(
+        CheckoutArgs::try_parse_from(["checkout", "-b", "other"]).unwrap(),
+        &OutputConfig::default(),
+    )
+    .await
+    .expect("create other branch");
+    test::ensure_file("base.txt", Some("other base"));
+    add::execute_safe(
+        AddArgs {
+            intent_to_add: false,
+            sparse: false,
+            pathspec: vec!["base.txt".into()],
+            all: false,
+            update: false,
+            refresh: false,
+            verbose: false,
+            force: false,
+            dry_run: false,
+            ignore_errors: false,
+            pathspec_from_file: None,
+            pathspec_file_nul: false,
+            chmod: None,
+            renormalize: false,
+            ignore_missing: false,
+            resolved: false,
+            patch: false,
+            auto_advance: false,
+            no_auto_advance: false,
+        },
+        &OutputConfig::default(),
+    )
+    .await
+    .expect("stage other base.txt");
+    commit::execute_safe(
+        commit::CommitArgs {
+            message: Some("other change".into()),
+            file: None,
+            allow_empty: false,
+            conventional: false,
+            no_edit: false,
+            amend: false,
+            signoff: false,
+            disable_pre: true,
+            all: false,
+            no_verify: false,
+            author: None,
+            ..Default::default()
+        },
+        &OutputConfig::default(),
+    )
+    .await
+    .expect("commit on other");
+    checkout::execute_safe(
+        CheckoutArgs::try_parse_from(["checkout", "main"]).unwrap(),
+        &OutputConfig::default(),
+    )
+    .await
+    .expect("switch back to main");
 
     test::ensure_file("base.txt", Some("base\nlocal change"));
 
@@ -595,8 +670,7 @@ async fn test_checkout_existing_branch_with_unstaged_dirty_worktree_returns_erro
     }
     let err = result.unwrap_err();
     assert!(
-        err.message()
-            .contains("local changes would be overwritten by checkout"),
+        err.message().contains("would be overwritten by checkout"),
         "error should preserve checkout dirty-worktree wording, got: {}",
         err.message()
     );
@@ -1701,12 +1775,24 @@ fn eol_consumer_checkout_accepts_clean_representation_and_preserves_real_edits(a
         status_test::i1062_fast_forward_scripts,
     };
     for dirty in [false, true] {
-        let (temp, tip) = if auto {
+        let (temp, _orig_tip) = if auto {
             super::status_test::i861_fast_forward_scripts()
         } else {
             i1062_fast_forward_scripts()
         };
         let repo = temp.path().join("repo");
+        // Advance `upstream` so `probe.ps1` differs between `main` and `upstream`:
+        // under Git 2-way merge (`CSR-18`/`CSR-20`), a clean CRLF representation
+        // still switches cleanly while a real edit to `probe.ps1` is refused.
+        i1062_ok(&repo, &["checkout", "upstream"]);
+        std::fs::write(repo.join("probe.ps1"), b"one\ntwo\nupstream\n").unwrap();
+        i1062_ok(&repo, &["add", "probe.ps1"]);
+        i1062_ok(&repo, &["commit", "--no-verify", "-m", "upstream probe"]);
+        let tip = i1062_ok(&repo, &["rev-parse", "HEAD"]);
+        i1062_ok(&repo, &["checkout", "main"]);
+        for name in ["probe.ps1", "probe.bat", "probe.cmd"] {
+            std::fs::write(repo.join(name), b"one\r\ntwo\r\n").unwrap();
+        }
         if dirty {
             std::fs::write(repo.join("probe.ps1"), b"real change\r\n").unwrap();
         }
@@ -2906,40 +2992,49 @@ fn i676_ac07_deleted_ref_verify_nonzero() {
     );
 }
 
+// CSR2-03 (#676): unified Git 2-way merge from unborn HEAD.
+// Non-conflicting staged-only paths (absent from target tree) carry over
+// staged; genuine target-tree conflicts still exit 128 (`LBR-CONFLICT-002`)
+// and keep HEAD on the unborn orphan branch.
 #[test]
 fn i676_ac09_nonmatching_index_exits_128() {
     let repo = tempdir().expect("tempdir");
     i676_setup_equivalent_orphan_fixture(repo.path());
-    fs::write(repo.path().join("extra.txt"), "extra\n").expect("write extra.txt");
+    // Conflicting staged content on tracked target path `f` must fail closed.
+    fs::write(repo.path().join("f"), "conflicting\n").expect("write conflicting f");
     assert_cli_success(
-        &run_libra_command(&["add", "extra.txt"], repo.path()),
-        "add extra.txt",
+        &run_libra_command(&["add", "f"], repo.path()),
+        "stage conflicting f",
     );
     let out = run_libra_command(&["checkout", "main"], repo.path());
     assert_eq!(out.status.code(), Some(128));
 }
 
 #[test]
-fn i676_ac10_nonmatching_index_code_lbr_repo_003() {
+fn i676_ac10_nonmatching_index_code_lbr_conflict_002() {
     let repo = tempdir().expect("tempdir");
     i676_setup_equivalent_orphan_fixture(repo.path());
-    fs::write(repo.path().join("extra.txt"), "extra\n").expect("write extra.txt");
+    fs::write(repo.path().join("f"), "conflicting\n").expect("write conflicting f");
     assert_cli_success(
-        &run_libra_command(&["add", "extra.txt"], repo.path()),
-        "add extra.txt",
+        &run_libra_command(&["add", "f"], repo.path()),
+        "stage conflicting f",
     );
     let out = run_libra_command(&["checkout", "main"], repo.path());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("LBR-REPO-003"));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("LBR-CONFLICT-002"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 #[test]
 fn i676_ac11_nonmatching_index_keeps_head() {
     let repo = tempdir().expect("tempdir");
     i676_setup_equivalent_orphan_fixture(repo.path());
-    fs::write(repo.path().join("extra.txt"), "extra\n").expect("write extra.txt");
+    fs::write(repo.path().join("f"), "conflicting\n").expect("write conflicting f");
     assert_cli_success(
-        &run_libra_command(&["add", "extra.txt"], repo.path()),
-        "add extra.txt",
+        &run_libra_command(&["add", "f"], repo.path()),
+        "stage conflicting f",
     );
     let _ = run_libra_command(&["checkout", "main"], repo.path());
     let cur = run_libra_command(&["branch", "--show-current"], repo.path());
@@ -2947,131 +3042,103 @@ fn i676_ac11_nonmatching_index_keeps_head() {
 }
 
 #[test]
-fn i676_ac12_detach_equivalent_unborn_exits_128() {
+fn i676_ac12_detach_equivalent_unborn_succeeds() {
     let repo = tempdir().expect("tempdir");
-    i676_setup_equivalent_orphan_fixture(repo.path());
+    let main_oid = i676_setup_equivalent_orphan_fixture(repo.path());
     let out = run_libra_command(&["checkout", "--detach", "main"], repo.path());
-    assert_eq!(out.status.code(), Some(128));
-}
-
-#[test]
-fn i676_ac13_detach_equivalent_unborn_keeps_head() {
-    let repo = tempdir().expect("tempdir");
-    i676_setup_equivalent_orphan_fixture(repo.path());
-    let _ = run_libra_command(&["checkout", "--detach", "main"], repo.path());
+    assert_cli_success(&out, "checkout --detach main from equivalent unborn");
+    assert_eq!(csr_libra_rev_parse(repo.path(), "HEAD"), main_oid);
     let cur = run_libra_command(&["branch", "--show-current"], repo.path());
-    assert_eq!(String::from_utf8_lossy(&cur.stdout).trim(), "orphan");
+    assert!(String::from_utf8_lossy(&cur.stdout).trim().is_empty());
 }
 
 #[test]
-fn i676_ac14_detach_equivalent_unborn_code_lbr_repo_003() {
+fn i676_ac13_unborn_staged_only_extra_path_preserved() {
     let repo = tempdir().expect("tempdir");
     i676_setup_equivalent_orphan_fixture(repo.path());
-    let out = run_libra_command(&["checkout", "--detach", "main"], repo.path());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("LBR-REPO-003"));
+    fs::write(repo.path().join("extra.txt"), "extra\n").expect("write extra.txt");
+    assert_cli_success(
+        &run_libra_command(&["add", "extra.txt"], repo.path()),
+        "add extra.txt",
+    );
+    let out = run_libra_command(&["checkout", "main"], repo.path());
+    assert_cli_success(&out, "checkout main preserving extra.txt");
+    let status = run_libra_command(&["status", "--porcelain"], repo.path());
+    assert_cli_success(&status, "status --porcelain");
+    assert!(
+        String::from_utf8_lossy(&status.stdout).contains("A  extra.txt"),
+        "expected staged extra.txt preserved, got:\n{}",
+        String::from_utf8_lossy(&status.stdout)
+    );
 }
 
 #[test]
-fn i676_ac15_matching_index_dirty_worktree_exits_128() {
+fn i676_ac14_detach_unborn_preserves_staged_world_tc0321() {
+    let repo = tempdir().expect("tempdir");
+    let main_oid = i676_setup_equivalent_orphan_fixture(repo.path());
+    fs::write(repo.path().join("world"), "world\n").expect("write world");
+    assert_cli_success(
+        &run_libra_command(&["add", "world"], repo.path()),
+        "add world",
+    );
+    let out = run_libra_command(&["checkout", "--detach", "main"], repo.path());
+    assert_cli_success(&out, "checkout --detach main with staged world");
+    assert_eq!(csr_libra_rev_parse(repo.path(), "HEAD"), main_oid);
+    let status = run_libra_command(&["status", "--porcelain"], repo.path());
+    assert_cli_success(&status, "status --porcelain");
+    assert!(
+        String::from_utf8_lossy(&status.stdout).contains("A  world"),
+        "expected staged world preserved, got:\n{}",
+        String::from_utf8_lossy(&status.stdout)
+    );
+}
+
+#[test]
+fn i676_ac15_matching_index_dirty_worktree_preserves_edit() {
     let repo = tempdir().expect("tempdir");
     i676_setup_equivalent_orphan_fixture(repo.path());
     fs::write(repo.path().join("f"), "dirty\n").expect("modify f");
     let out = run_libra_command(&["checkout", "main"], repo.path());
-    assert_eq!(out.status.code(), Some(128));
+    assert_cli_success(&out, "checkout main preserving dirty worktree edit");
+    assert_eq!(
+        fs::read_to_string(repo.path().join("f")).expect("read f"),
+        "dirty\n"
+    );
+    let status = run_libra_command(&["status", "--porcelain"], repo.path());
+    assert_cli_success(&status, "status --porcelain");
+    assert!(
+        String::from_utf8_lossy(&status.stdout).contains(" M f"),
+        "expected unstaged edit preserved, got:\n{}",
+        String::from_utf8_lossy(&status.stdout)
+    );
 }
 
 #[test]
-fn i676_ac16_matching_index_dirty_worktree_code_lbr_repo_003() {
-    let repo = tempdir().expect("tempdir");
-    i676_setup_equivalent_orphan_fixture(repo.path());
-    fs::write(repo.path().join("f"), "dirty\n").expect("modify f");
-    let out = run_libra_command(&["checkout", "main"], repo.path());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("LBR-REPO-003"));
-}
-
-#[test]
-fn i676_ac17_matching_index_dirty_worktree_keeps_head() {
-    let repo = tempdir().expect("tempdir");
-    i676_setup_equivalent_orphan_fixture(repo.path());
-    fs::write(repo.path().join("f"), "dirty\n").expect("modify f");
-    let _ = run_libra_command(&["checkout", "main"], repo.path());
-    let cur = run_libra_command(&["branch", "--show-current"], repo.path());
-    assert_eq!(String::from_utf8_lossy(&cur.stdout).trim(), "orphan");
-}
-
-#[test]
-fn i676_ac18_switch_equivalent_unborn_exits_128() {
+fn i676_ac18_switch_equivalent_unborn_succeeds() {
     let repo = tempdir().expect("tempdir");
     i676_setup_equivalent_orphan_fixture(repo.path());
     let out = run_libra_command(&["switch", "main"], repo.path());
-    assert_eq!(out.status.code(), Some(128));
-}
-
-#[test]
-fn i676_ac19_switch_equivalent_unborn_code_lbr_repo_003() {
-    let repo = tempdir().expect("tempdir");
-    i676_setup_equivalent_orphan_fixture(repo.path());
-    let out = run_libra_command(&["switch", "main"], repo.path());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("LBR-REPO-003"));
-}
-
-#[test]
-fn i676_ac20_switch_equivalent_unborn_keeps_head() {
-    let repo = tempdir().expect("tempdir");
-    i676_setup_equivalent_orphan_fixture(repo.path());
-    let _ = run_libra_command(&["switch", "main"], repo.path());
+    assert_cli_success(&out, "switch main from equivalent unborn");
     let cur = run_libra_command(&["branch", "--show-current"], repo.path());
-    assert_eq!(String::from_utf8_lossy(&cur.stdout).trim(), "orphan");
+    assert_eq!(String::from_utf8_lossy(&cur.stdout).trim(), "main");
 }
 
 #[test]
-fn i676_ac21_raw_oid_equivalent_unborn_exits_128() {
+fn i676_ac21_raw_oid_equivalent_unborn_succeeds() {
     let repo = tempdir().expect("tempdir");
     let main_oid = i676_setup_equivalent_orphan_fixture(repo.path());
     let out = run_libra_command(&["checkout", &main_oid], repo.path());
-    assert_eq!(out.status.code(), Some(128));
+    assert_cli_success(&out, "checkout raw oid from equivalent unborn");
+    assert_eq!(csr_libra_rev_parse(repo.path(), "HEAD"), main_oid);
 }
 
 #[test]
-fn i676_ac22_raw_oid_equivalent_unborn_code_lbr_repo_003() {
+fn i676_ac24_tag_equivalent_unborn_succeeds() {
     let repo = tempdir().expect("tempdir");
     let main_oid = i676_setup_equivalent_orphan_fixture(repo.path());
-    let out = run_libra_command(&["checkout", &main_oid], repo.path());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("LBR-REPO-003"));
-}
-
-#[test]
-fn i676_ac23_raw_oid_equivalent_unborn_keeps_head() {
-    let repo = tempdir().expect("tempdir");
-    let main_oid = i676_setup_equivalent_orphan_fixture(repo.path());
-    let _ = run_libra_command(&["checkout", &main_oid], repo.path());
-    let cur = run_libra_command(&["branch", "--show-current"], repo.path());
-    assert_eq!(String::from_utf8_lossy(&cur.stdout).trim(), "orphan");
-}
-
-#[test]
-fn i676_ac24_tag_equivalent_unborn_exits_128() {
-    let repo = tempdir().expect("tempdir");
-    i676_setup_equivalent_orphan_fixture(repo.path());
     let out = run_libra_command(&["checkout", "v676"], repo.path());
-    assert_eq!(out.status.code(), Some(128));
-}
-
-#[test]
-fn i676_ac25_tag_equivalent_unborn_code_lbr_repo_003() {
-    let repo = tempdir().expect("tempdir");
-    i676_setup_equivalent_orphan_fixture(repo.path());
-    let out = run_libra_command(&["checkout", "v676"], repo.path());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("LBR-REPO-003"));
-}
-
-#[test]
-fn i676_ac26_tag_equivalent_unborn_keeps_head() {
-    let repo = tempdir().expect("tempdir");
-    i676_setup_equivalent_orphan_fixture(repo.path());
-    let _ = run_libra_command(&["checkout", "v676"], repo.path());
-    let cur = run_libra_command(&["branch", "--show-current"], repo.path());
-    assert_eq!(String::from_utf8_lossy(&cur.stdout).trim(), "orphan");
+    assert_cli_success(&out, "checkout tag from equivalent unborn");
+    assert_eq!(csr_libra_rev_parse(repo.path(), "HEAD"), main_oid);
 }
 
 #[test]
@@ -7993,4 +8060,5421 @@ fn checkout_path_disambiguation_propagates_config_and_index_errors() {
         bad_idx_err.contains("LBR-IO-001"),
         "expected LBR-IO-001 for corrupt index, got stderr={bad_idx_err:?}"
     );
+}
+
+// =========================================================================
+// CSR-11..CSR-20 / CSR-29 / CSR-15a / CSR-30 integration tests
+// =========================================================================
+
+fn csr_libra_rev_parse(root: &Path, spec: &str) -> String {
+    let out = run_libra_command(&["rev-parse", spec], root);
+    assert_cli_success(&out, &format!("libra rev-parse {spec}"));
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+fn csr_git_rev_parse(root: &Path, spec: &str) -> String {
+    let out = csr_run_git_bytes(root, &["rev-parse", spec], None);
+    assert!(
+        out.status.success(),
+        "git rev-parse {spec} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+fn csr_libra_head_sym(root: &Path) -> Option<String> {
+    let out = run_libra_command(&["symbolic-ref", "HEAD"], root);
+    if out.status.success() {
+        Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    } else {
+        None
+    }
+}
+
+/// Fixture F11 (#712): C1 (`a.txt`="A1\n"), C2 (`a.txt`="A2\n", `dir/f`="F\n"),
+/// branch `old` at C1, then `mv dir untracked && ln -s untracked dir` + `u.txt`="U\n".
+#[cfg(unix)]
+fn csr11_setup_pair() -> (tempfile::TempDir, tempfile::TempDir, String) {
+    let libra_repo = tempdir().expect("csr11 libra tempdir");
+    let git_repo = tempdir().expect("csr11 git tempdir");
+    let lp = libra_repo.path();
+    let gp = git_repo.path();
+
+    // Libra repo
+    init_repo_via_cli(lp);
+    configure_identity_via_cli(lp);
+    fs::write(lp.join("a.txt"), "A1\n").expect("write a.txt");
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], lp), "libra add a1");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "C1", "--no-verify"], lp),
+        "libra commit C1",
+    );
+    let c1 = csr_libra_rev_parse(lp, "HEAD");
+    assert_cli_success(
+        &run_libra_command(&["branch", "old"], lp),
+        "libra branch old",
+    );
+    fs::write(lp.join("a.txt"), "A2\n").expect("write a2");
+    fs::create_dir_all(lp.join("dir")).expect("mkdir dir");
+    fs::write(lp.join("dir/f"), "F\n").expect("write dir/f");
+    assert_cli_success(
+        &run_libra_command(&["add", "a.txt", "dir/f"], lp),
+        "libra add C2",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "C2", "--no-verify"], lp),
+        "libra commit C2",
+    );
+    fs::rename(lp.join("dir"), lp.join("untracked")).expect("mv dir untracked");
+    std::os::unix::fs::symlink("untracked", lp.join("dir")).expect("symlink dir");
+    fs::write(lp.join("u.txt"), "U\n").expect("write u.txt");
+
+    // Git repo
+    csr_init_git_repo(gp);
+    fs::write(gp.join("a.txt"), "A1\n").expect("git write a1");
+    assert!(
+        csr_run_git_bytes(gp, &["add", "a.txt"], None)
+            .status
+            .success()
+    );
+    assert!(
+        csr_run_git_bytes(gp, &["commit", "-q", "-m", "C1"], None)
+            .status
+            .success()
+    );
+    assert!(
+        csr_run_git_bytes(gp, &["branch", "old"], None)
+            .status
+            .success()
+    );
+    fs::write(gp.join("a.txt"), "A2\n").expect("git write a2");
+    fs::create_dir_all(gp.join("dir")).expect("git mkdir dir");
+    fs::write(gp.join("dir/f"), "F\n").expect("git write dir/f");
+    assert!(
+        csr_run_git_bytes(gp, &["add", "a.txt", "dir/f"], None)
+            .status
+            .success()
+    );
+    assert!(
+        csr_run_git_bytes(gp, &["commit", "-q", "-m", "C2"], None)
+            .status
+            .success()
+    );
+    fs::rename(gp.join("dir"), gp.join("untracked")).expect("git mv dir untracked");
+    std::os::unix::fs::symlink("untracked", gp.join("dir")).expect("git symlink dir");
+    fs::write(gp.join("u.txt"), "U\n").expect("git write u.txt");
+
+    (libra_repo, git_repo, c1)
+}
+
+/// CSR-11 (V1 / AC1–AC3): `checkout -f HEAD~1` does not follow a leading symlink
+/// when deleting tracked paths absent from the target tree.
+#[test]
+fn force_checkout_does_not_follow_leading_symlink() {
+    #[cfg(not(unix))]
+    {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        let (libra_repo, git_repo, c1) = csr11_setup_pair();
+        let lp = libra_repo.path();
+        let gp = git_repo.path();
+        let ext_before = csr_worktree_snapshot(&lp.join("untracked"));
+
+        let git_out = csr_run_git_bytes(gp, &["checkout", "-f", "HEAD~1"], None);
+        assert!(
+            git_out.status.success(),
+            "git checkout -f HEAD~1 failed: {}",
+            String::from_utf8_lossy(&git_out.stderr)
+        );
+
+        let libra_out = run_libra_command(&["checkout", "-f", "HEAD~1"], lp);
+        assert_cli_success(&libra_out, "AC1 libra checkout -f HEAD~1");
+
+        // AC1: `untracked/` unchanged
+        assert_eq!(
+            csr_worktree_snapshot(&lp.join("untracked")),
+            ext_before,
+            "AC1 untracked/ must not be modified through leading symlink"
+        );
+        // AC2: worktree + index match Git
+        assert_eq!(
+            csr_worktree_snapshot(lp),
+            csr_worktree_snapshot(gp),
+            "AC2 worktree must match Git"
+        );
+        assert_eq!(
+            csr03_libra_index_snapshot(lp),
+            csr03_git_index_snapshot(gp),
+            "AC2 index must match Git"
+        );
+        // AC3: detached HEAD at C1
+        assert_eq!(csr_libra_head_sym(lp), None, "AC3 HEAD must be detached");
+        assert_eq!(
+            csr_libra_rev_parse(lp, "HEAD"),
+            c1,
+            "AC3 HEAD must equal C1"
+        );
+    }
+}
+
+/// Fixture F12 (#713): C0 (`main`) has `f.txt` lines 1..=10, branch `other` (C1)
+/// changes line 2 to `O2`; local edit either changes line 9 to `L9` (clean) or
+/// line 2 to `L2` (conflict).
+fn csr12_setup_pair(conflict: bool) -> (tempfile::TempDir, tempfile::TempDir, String) {
+    let base_text = (1..=10).map(|n| format!("{n}\n")).collect::<String>();
+    let other_text = base_text.replace("2\n", "O2\n");
+    let local_text = if conflict {
+        base_text.replace("2\n", "L2\n")
+    } else {
+        base_text.replace("9\n", "L9\n")
+    };
+
+    let libra_repo = tempdir().expect("csr12 libra tempdir");
+    let git_repo = tempdir().expect("csr12 git tempdir");
+    let lp = libra_repo.path();
+    let gp = git_repo.path();
+
+    init_repo_via_cli(lp);
+    configure_identity_via_cli(lp);
+    fs::write(lp.join("f.txt"), &base_text).expect("write base f.txt");
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], lp), "add base");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "C0", "--no-verify"], lp),
+        "commit C0",
+    );
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-b", "other"], lp),
+        "checkout -b other",
+    );
+    fs::write(lp.join("f.txt"), &other_text).expect("write other f.txt");
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], lp), "add other");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "C1", "--no-verify"], lp),
+        "commit C1",
+    );
+    assert_cli_success(
+        &run_libra_command(&["checkout", "main"], lp),
+        "back to main",
+    );
+    fs::write(lp.join("f.txt"), &local_text).expect("write local f.txt");
+
+    csr_init_git_repo(gp);
+    fs::write(gp.join("f.txt"), &base_text).expect("git write base");
+    assert!(
+        csr_run_git_bytes(gp, &["add", "f.txt"], None)
+            .status
+            .success()
+    );
+    assert!(
+        csr_run_git_bytes(gp, &["commit", "-q", "-m", "C0"], None)
+            .status
+            .success()
+    );
+    assert!(
+        csr_run_git_bytes(gp, &["checkout", "-q", "-b", "other"], None)
+            .status
+            .success()
+    );
+    fs::write(gp.join("f.txt"), &other_text).expect("git write other");
+    assert!(
+        csr_run_git_bytes(gp, &["add", "f.txt"], None)
+            .status
+            .success()
+    );
+    assert!(
+        csr_run_git_bytes(gp, &["commit", "-q", "-m", "C1"], None)
+            .status
+            .success()
+    );
+    assert!(
+        csr_run_git_bytes(gp, &["checkout", "-q", "main"], None)
+            .status
+            .success()
+    );
+    fs::write(gp.join("f.txt"), &local_text).expect("git write local");
+
+    (libra_repo, git_repo, other_text)
+}
+
+/// CSR-12 (V1 / AC1–AC7): `checkout -m other` merges clean changes, creates
+/// stages 1/2/3 & conflict markers on conflict, resolves back to stage 0 under
+/// `checkout -f other`, and rejects `-f -m`.
+#[test]
+fn merge_checkout_creates_conflict_stages() {
+    // AC1 & AC2: clean merge
+    {
+        let (libra_repo, git_repo, _other_text) = csr12_setup_pair(false);
+        let lp = libra_repo.path();
+        let gp = git_repo.path();
+
+        let git_out = csr_run_git_bytes(gp, &["checkout", "-m", "other"], None);
+        assert!(
+            git_out.status.success(),
+            "git clean checkout -m failed: {}",
+            String::from_utf8_lossy(&git_out.stderr)
+        );
+        let libra_out = run_libra_command(&["checkout", "-m", "other"], lp);
+        assert_cli_success(&libra_out, "AC1 libra checkout -m other");
+
+        assert_eq!(
+            csr_libra_head_sym(lp).as_deref(),
+            Some("refs/heads/other"),
+            "AC1 HEAD must point to refs/heads/other"
+        );
+        assert_eq!(
+            csr_worktree_snapshot(lp),
+            csr_worktree_snapshot(gp),
+            "AC2 worktree must match Git"
+        );
+        assert_eq!(
+            csr03_libra_index_snapshot(lp),
+            csr03_git_index_snapshot(gp),
+            "AC2 index must match Git"
+        );
+    }
+
+    // AC3, AC4, AC5, AC6: conflicted merge then `checkout -f other`
+    {
+        let (libra_repo, git_repo, other_text) = csr12_setup_pair(true);
+        let lp = libra_repo.path();
+        let gp = git_repo.path();
+
+        let _git_out = csr_run_git_bytes(gp, &["checkout", "-m", "other"], None);
+        let _libra_out = run_libra_command(&["checkout", "-m", "other"], lp);
+
+        // AC3: HEAD points to refs/heads/other
+        assert_eq!(
+            csr_libra_head_sym(lp).as_deref(),
+            Some("refs/heads/other"),
+            "AC3 HEAD must switch to refs/heads/other even on conflict"
+        );
+        // AC4: f.txt bytes match Git verbatim and contain conflict markers
+        let libra_bytes = fs::read(lp.join("f.txt")).expect("read libra f.txt");
+        let git_bytes = fs::read(gp.join("f.txt")).expect("read git f.txt");
+        let libra_str = String::from_utf8_lossy(&libra_bytes);
+        assert!(
+            libra_str.contains("<<<<<<<")
+                && libra_str.contains("=======")
+                && libra_str.contains(">>>>>>>"),
+            "AC4 conflict markers missing: {libra_str}"
+        );
+        assert_eq!(
+            libra_bytes,
+            git_bytes,
+            "AC4 f.txt bytes must match Git verbatim:\nlibra:\n{}\ngit:\n{}",
+            String::from_utf8_lossy(&libra_bytes),
+            String::from_utf8_lossy(&git_bytes)
+        );
+        // AC5: ls-files --stage -- f.txt matches Git (3 lines, stages 1/2/3)
+        let libra_stage = run_libra_command(&["ls-files", "--stage", "--", "f.txt"], lp);
+        assert_cli_success(&libra_stage, "libra ls-files --stage -- f.txt");
+        let git_stage = csr_run_git_bytes(gp, &["ls-files", "--stage", "--", "f.txt"], None);
+        assert!(git_stage.status.success(), "git ls-files --stage");
+        let libra_stage_out = String::from_utf8_lossy(&libra_stage.stdout).into_owned();
+        let git_stage_out = String::from_utf8_lossy(&git_stage.stdout).into_owned();
+        assert_eq!(
+            libra_stage_out.lines().count(),
+            3,
+            "AC5 expected 3 stage lines, got:\n{libra_stage_out}"
+        );
+        assert_eq!(
+            libra_stage_out, git_stage_out,
+            "AC5 ls-files --stage must match Git"
+        );
+
+        // AC6: `checkout -f other` resolves back to single stage 0 entry == C1
+        let force_out = run_libra_command(&["checkout", "-f", "other"], lp);
+        assert_cli_success(&force_out, "AC6 libra checkout -f other");
+        let resolved_stage = run_libra_command(&["ls-files", "--stage", "--", "f.txt"], lp);
+        assert_cli_success(&resolved_stage, "AC6 ls-files after force");
+        let resolved_lines: Vec<_> = String::from_utf8_lossy(&resolved_stage.stdout)
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(
+            resolved_lines.len(),
+            1,
+            "AC6 expected exactly 1 stage 0 entry, got: {resolved_lines:?}"
+        );
+        assert!(
+            resolved_lines[0].contains(" 0\t"),
+            "AC6 expected stage 0 entry, got: {:?}",
+            resolved_lines[0]
+        );
+        assert_eq!(
+            fs::read_to_string(lp.join("f.txt")).expect("read resolved f.txt"),
+            other_text,
+            "AC6 f.txt must equal C1 content"
+        );
+    }
+
+    // AC7: `-f -m other` rejected with LBR-CLI-002 and state unchanged
+    {
+        let (libra_repo, _gr, _other_text) = csr12_setup_pair(true);
+        let lp = libra_repo.path();
+        let before = csr_libra_snapshot(lp);
+        let out = run_libra_command(&["checkout", "-f", "-m", "other"], lp);
+        assert!(!out.status.success(), "AC7 -f -m must fail");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("Error-Code: LBR-CLI-002"),
+            "AC7 expected LBR-CLI-002, got stderr:\n{stderr}"
+        );
+        assert_eq!(
+            csr_libra_snapshot(lp),
+            before,
+            "AC7 state must be unchanged"
+        );
+    }
+}
+
+/// CSR-12 (V2 / AC8): injected failure after writing merged index rolls back
+/// HEAD, refs, index, and worktree verbatim with `LBR-IO-002`.
+#[test]
+fn merge_checkout_failure_rolls_back() {
+    let (libra_repo, _gr, _other_text) = csr12_setup_pair(false);
+    let lp = libra_repo.path();
+    let before = csr_libra_snapshot(lp);
+
+    let out = run_libra_command_with_env(
+        &["checkout", "-m", "other"],
+        lp,
+        &[
+            ("LIBRA_TEST", "1"),
+            ("LIBRA_TEST_CHECKOUT_MERGE_FAIL_AFTER_INDEX", "1"),
+        ],
+    );
+    assert!(!out.status.success(), "AC8 injected failure must fail");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("Error-Code: LBR-IO-002"),
+        "AC8 expected LBR-IO-002, got stderr:\n{stderr}"
+    );
+    assert_eq!(
+        csr_libra_snapshot(lp),
+        before,
+        "AC8 state must roll back verbatim"
+    );
+}
+
+/// Fixture F13 (#714): `main` C1 has `dir/file`="D\n" and `F.t`="T1\n"; worktree
+/// replaces `dir/` with regular file `dir`="X\n" and modifies `F.t`="T2\n".
+fn csr13_setup_pair() -> (tempfile::TempDir, tempfile::TempDir) {
+    let libra_repo = tempdir().expect("csr13 libra tempdir");
+    let git_repo = tempdir().expect("csr13 git tempdir");
+    let lp = libra_repo.path();
+    let gp = git_repo.path();
+
+    init_repo_via_cli(lp);
+    configure_identity_via_cli(lp);
+    fs::create_dir_all(lp.join("dir")).expect("mkdir dir");
+    fs::write(lp.join("dir/file"), "D\n").expect("write dir/file");
+    fs::write(lp.join("F.t"), "T1\n").expect("write F.t");
+    assert_cli_success(
+        &run_libra_command(&["add", "dir/file", "F.t"], lp),
+        "libra add",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "C1", "--no-verify"], lp),
+        "libra commit C1",
+    );
+    fs::remove_dir_all(lp.join("dir")).expect("rm -r dir");
+    fs::write(lp.join("dir"), "X\n").expect("write file dir");
+    fs::write(lp.join("F.t"), "T2\n").expect("modify F.t");
+
+    csr_init_git_repo(gp);
+    fs::create_dir_all(gp.join("dir")).expect("git mkdir dir");
+    fs::write(gp.join("dir/file"), "D\n").expect("git write dir/file");
+    fs::write(gp.join("F.t"), "T1\n").expect("git write F.t");
+    assert!(
+        csr_run_git_bytes(gp, &["add", "dir/file", "F.t"], None)
+            .status
+            .success()
+    );
+    assert!(
+        csr_run_git_bytes(gp, &["commit", "-q", "-m", "C1"], None)
+            .status
+            .success()
+    );
+    fs::remove_dir_all(gp.join("dir")).expect("git rm -r dir");
+    fs::write(gp.join("dir"), "X\n").expect("git write file dir");
+    fs::write(gp.join("F.t"), "T2\n").expect("git modify F.t");
+
+    (libra_repo, git_repo)
+}
+
+/// CSR-13 (V1 / AC1–AC5): tracked directory replaced by a regular file does not
+/// fail `status` with `LBR-IO-001`, matches `git status --porcelain`, and plain
+/// `checkout HEAD` is a no-op preserving worktree, index, and branch attachment.
+#[test]
+fn tracked_dir_replaced_by_file_status_and_noop() {
+    let (libra_repo, git_repo) = csr13_setup_pair();
+    let lp = libra_repo.path();
+    let gp = git_repo.path();
+
+    // AC1: `libra status` exit 0, no LBR-IO-001
+    let status_out = run_libra_command(&["status"], lp);
+    assert_cli_success(&status_out, "AC1 libra status");
+    assert!(
+        !String::from_utf8_lossy(&status_out.stderr).contains("Error-Code: LBR-IO-001"),
+        "AC1 stderr must not contain LBR-IO-001"
+    );
+
+    // AC2: `libra status --porcelain` matches `git status --porcelain`
+    let libra_porcelain = run_libra_command(&["status", "--porcelain"], lp);
+    assert_cli_success(&libra_porcelain, "AC2 libra status --porcelain");
+    let git_porcelain = csr_run_git_bytes(gp, &["status", "--porcelain"], None);
+    assert!(git_porcelain.status.success(), "git status --porcelain");
+    let lp_stdout = String::from_utf8_lossy(&libra_porcelain.stdout);
+    let gp_stdout = String::from_utf8_lossy(&git_porcelain.stdout);
+    assert!(
+        lp_stdout.contains(" D dir/file"),
+        "AC2 expected ' D dir/file' in porcelain output, got:\n{lp_stdout}"
+    );
+    assert_eq!(lp_stdout, gp_stdout, "AC2 porcelain output must match Git");
+
+    // AC3–AC5: plain `libra checkout HEAD` exits 0, preserves wt/idx and main branch
+    let wt_before = csr_worktree_snapshot(lp);
+    let idx_before = csr03_libra_index_snapshot(lp);
+    let co_out = run_libra_command(&["checkout", "HEAD"], lp);
+    assert_cli_success(&co_out, "AC3 libra checkout HEAD");
+    assert_eq!(
+        csr_worktree_snapshot(lp),
+        wt_before,
+        "AC4 worktree unchanged"
+    );
+    assert_eq!(
+        csr03_libra_index_snapshot(lp),
+        idx_before,
+        "AC4 index unchanged"
+    );
+    assert_eq!(
+        csr_libra_head_sym(lp).as_deref(),
+        Some("refs/heads/main"),
+        "AC5 HEAD must remain on refs/heads/main"
+    );
+}
+
+/// CSR-29 (V1 / AC1–AC2): `checkout --force HEAD` removes the blocking regular
+/// file `dir`, restores `dir/file` and `F.t`, and keeps `HEAD` attached to `main`.
+#[test]
+fn force_head_recovers_dir_and_ft() {
+    let (libra_repo, git_repo) = csr13_setup_pair();
+    let lp = libra_repo.path();
+    let gp = git_repo.path();
+
+    let git_out = csr_run_git_bytes(gp, &["checkout", "--force", "HEAD"], None);
+    assert!(
+        git_out.status.success(),
+        "git checkout --force HEAD failed: {}",
+        String::from_utf8_lossy(&git_out.stderr)
+    );
+    let libra_out = run_libra_command(&["checkout", "--force", "HEAD"], lp);
+    assert_cli_success(&libra_out, "AC1 libra checkout --force HEAD");
+
+    assert_eq!(
+        csr_worktree_snapshot(lp),
+        csr_worktree_snapshot(gp),
+        "AC1 worktree must match Git"
+    );
+    assert_eq!(
+        csr03_libra_index_snapshot(lp),
+        csr03_git_index_snapshot(gp),
+        "AC1 index must match Git"
+    );
+    assert_eq!(
+        csr_libra_head_sym(lp).as_deref(),
+        Some("refs/heads/main"),
+        "AC2 HEAD must stay attached to refs/heads/main"
+    );
+}
+
+/// Fixture F14 (#715): `main` has `dir/file`="F\n", branch `t` changes `dir/file`
+/// to "F2\n"; worktree replaces `dir` with a symlink to external `<ext>` (`e`="E\n").
+#[cfg(unix)]
+fn csr14_setup_pair() -> (
+    tempfile::TempDir,
+    tempfile::TempDir,
+    tempfile::TempDir,
+    tempfile::TempDir,
+) {
+    let libra_repo = tempdir().expect("csr14 libra tempdir");
+    let git_repo = tempdir().expect("csr14 git tempdir");
+    let libra_ext = tempdir().expect("csr14 libra ext");
+    let git_ext = tempdir().expect("csr14 git ext");
+    let lp = libra_repo.path();
+    let gp = git_repo.path();
+
+    fs::write(libra_ext.path().join("e"), "E\n").expect("write libra ext/e");
+    fs::write(git_ext.path().join("e"), "E\n").expect("write git ext/e");
+
+    init_repo_via_cli(lp);
+    configure_identity_via_cli(lp);
+    fs::create_dir_all(lp.join("dir")).expect("mkdir dir");
+    fs::write(lp.join("dir/file"), "F\n").expect("write dir/file");
+    assert_cli_success(&run_libra_command(&["add", "dir/file"], lp), "add F");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "main", "--no-verify"], lp),
+        "commit main",
+    );
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-b", "t"], lp),
+        "checkout -b t",
+    );
+    fs::write(lp.join("dir/file"), "F2\n").expect("write F2");
+    assert_cli_success(&run_libra_command(&["add", "dir/file"], lp), "add F2");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "t", "--no-verify"], lp),
+        "commit t",
+    );
+    assert_cli_success(
+        &run_libra_command(&["checkout", "main"], lp),
+        "back to main",
+    );
+    fs::remove_dir_all(lp.join("dir")).expect("rm -r dir");
+    std::os::unix::fs::symlink(libra_ext.path(), lp.join("dir")).expect("symlink dir");
+
+    csr_init_git_repo(gp);
+    fs::create_dir_all(gp.join("dir")).expect("git mkdir dir");
+    fs::write(gp.join("dir/file"), "F\n").expect("git write F");
+    assert!(
+        csr_run_git_bytes(gp, &["add", "dir/file"], None)
+            .status
+            .success()
+    );
+    assert!(
+        csr_run_git_bytes(gp, &["commit", "-q", "-m", "main"], None)
+            .status
+            .success()
+    );
+    assert!(
+        csr_run_git_bytes(gp, &["checkout", "-q", "-b", "t"], None)
+            .status
+            .success()
+    );
+    fs::write(gp.join("dir/file"), "F2\n").expect("git write F2");
+    assert!(
+        csr_run_git_bytes(gp, &["add", "dir/file"], None)
+            .status
+            .success()
+    );
+    assert!(
+        csr_run_git_bytes(gp, &["commit", "-q", "-m", "t"], None)
+            .status
+            .success()
+    );
+    assert!(
+        csr_run_git_bytes(gp, &["checkout", "-q", "main"], None)
+            .status
+            .success()
+    );
+    fs::remove_dir_all(gp.join("dir")).expect("git rm -r dir");
+    std::os::unix::fs::symlink(git_ext.path(), gp.join("dir")).expect("git symlink dir");
+
+    (libra_repo, git_repo, libra_ext, git_ext)
+}
+
+/// CSR-14 (V1 / AC1–AC3): `checkout --force HEAD` replaces a leading directory
+/// symlink with a real directory without modifying `<ext>`, and non-force
+/// `checkout t` never writes into `<ext>`.
+#[test]
+fn force_replaces_leading_dir_symlink() {
+    #[cfg(not(unix))]
+    {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        // AC1 & AC2: `checkout --force HEAD`
+        {
+            let (libra_repo, git_repo, libra_ext, _git_ext) = csr14_setup_pair();
+            let lp = libra_repo.path();
+            let gp = git_repo.path();
+            let ext_before = csr_worktree_snapshot(libra_ext.path());
+
+            let git_out = csr_run_git_bytes(gp, &["checkout", "--force", "HEAD"], None);
+            assert!(
+                git_out.status.success(),
+                "git checkout --force HEAD failed: {}",
+                String::from_utf8_lossy(&git_out.stderr)
+            );
+            let libra_out = run_libra_command(&["checkout", "--force", "HEAD"], lp);
+            assert_cli_success(&libra_out, "AC1 libra checkout --force HEAD");
+
+            let dir_meta = fs::symlink_metadata(lp.join("dir")).expect("lstat dir");
+            assert!(
+                dir_meta.is_dir() && !dir_meta.file_type().is_symlink(),
+                "AC1 dir must be a real directory"
+            );
+            assert_eq!(
+                csr_worktree_snapshot(lp),
+                csr_worktree_snapshot(gp),
+                "AC1 worktree must match Git"
+            );
+            assert_eq!(
+                csr03_libra_index_snapshot(lp),
+                csr03_git_index_snapshot(gp),
+                "AC1 index must match Git"
+            );
+            assert_eq!(
+                csr_worktree_snapshot(libra_ext.path()),
+                ext_before,
+                "AC2 external symlink target must not be modified"
+            );
+        }
+
+        // AC3: non-force `checkout t` must not touch `<ext>`
+        {
+            let (libra_repo, _git_repo, libra_ext, _git_ext) = csr14_setup_pair();
+            let lp = libra_repo.path();
+            let ext_before = csr_worktree_snapshot(libra_ext.path());
+
+            let _out = run_libra_command(&["checkout", "t"], lp);
+            assert_eq!(
+                csr_worktree_snapshot(libra_ext.path()),
+                ext_before,
+                "AC3 non-force checkout must never write into symlink target <ext>"
+            );
+        }
+    }
+}
+
+/// Fixture F15 (#716): `main` C1 (`a.txt`="A1\n") -> C2 (`a.txt`="A2\n", `b.txt`="B\n"),
+/// branch `s1` from C1 adding `n.txt`="N\n".
+fn csr15_setup_pair() -> (tempfile::TempDir, tempfile::TempDir, String, String) {
+    let libra_repo = tempdir().expect("csr15 libra tempdir");
+    let git_repo = tempdir().expect("csr15 git tempdir");
+    let lp = libra_repo.path();
+    let gp = git_repo.path();
+
+    init_repo_via_cli(lp);
+    configure_identity_via_cli(lp);
+    fs::write(lp.join("a.txt"), "A1\n").expect("write A1");
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], lp), "add A1");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "C1", "--no-verify"], lp),
+        "commit C1",
+    );
+    let l_c1 = csr_libra_rev_parse(lp, "HEAD");
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-b", "s1"], lp),
+        "create s1",
+    );
+    fs::write(lp.join("n.txt"), "N\n").expect("write N");
+    assert_cli_success(&run_libra_command(&["add", "n.txt"], lp), "add N");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "C3", "--no-verify"], lp),
+        "commit C3",
+    );
+    assert_cli_success(
+        &run_libra_command(&["checkout", "main"], lp),
+        "back to main",
+    );
+    fs::write(lp.join("a.txt"), "A2\n").expect("write A2");
+    fs::write(lp.join("b.txt"), "B\n").expect("write B");
+    assert_cli_success(&run_libra_command(&["add", "a.txt", "b.txt"], lp), "add C2");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "C2", "--no-verify"], lp),
+        "commit C2",
+    );
+
+    csr_init_git_repo(gp);
+    fs::write(gp.join("a.txt"), "A1\n").expect("git write A1");
+    assert!(
+        csr_run_git_bytes(gp, &["add", "a.txt"], None)
+            .status
+            .success()
+    );
+    assert!(
+        csr_run_git_bytes(gp, &["commit", "-q", "-m", "C1"], None)
+            .status
+            .success()
+    );
+    let g_c1 = csr_git_rev_parse(gp, "HEAD");
+    assert!(
+        csr_run_git_bytes(gp, &["checkout", "-q", "-b", "s1"], None)
+            .status
+            .success()
+    );
+    fs::write(gp.join("n.txt"), "N\n").expect("git write N");
+    assert!(
+        csr_run_git_bytes(gp, &["add", "n.txt"], None)
+            .status
+            .success()
+    );
+    assert!(
+        csr_run_git_bytes(gp, &["commit", "-q", "-m", "C3"], None)
+            .status
+            .success()
+    );
+    assert!(
+        csr_run_git_bytes(gp, &["checkout", "-q", "main"], None)
+            .status
+            .success()
+    );
+    fs::write(gp.join("a.txt"), "A2\n").expect("git write A2");
+    fs::write(gp.join("b.txt"), "B\n").expect("git write B");
+    assert!(
+        csr_run_git_bytes(gp, &["add", "a.txt", "b.txt"], None)
+            .status
+            .success()
+    );
+    assert!(
+        csr_run_git_bytes(gp, &["commit", "-q", "-m", "C2"], None)
+            .status
+            .success()
+    );
+
+    (libra_repo, git_repo, l_c1, g_c1)
+}
+
+/// CSR-15 (V1 / AC1–AC6): `checkout --orphan <new-branch> [<start-point>]`
+/// populates index and worktree from `<start-point>`, creates root commit on
+/// first commit, rejects unknown start-point with `LBR-CLI-003`, and preserves
+/// index/worktree when `<start-point>` is omitted.
+#[test]
+fn orphan_with_start_point() {
+    // Control: Git without start-point retains `b.txt`
+    let git_no_sp_wt = {
+        let (_lr, git_repo, _lc1, _gc1) = csr15_setup_pair();
+        let gp = git_repo.path();
+        assert!(
+            csr_run_git_bytes(gp, &["checkout", "--orphan", "fresh2"], None)
+                .status
+                .success()
+        );
+        csr_worktree_snapshot(gp)
+    };
+
+    // AC1–AC4: `checkout --orphan fresh C1` then `commit -m root`
+    {
+        let (libra_repo, git_repo, l_c1, g_c1) = csr15_setup_pair();
+        let lp = libra_repo.path();
+        let gp = git_repo.path();
+
+        let git_out = csr_run_git_bytes(gp, &["checkout", "--orphan", "fresh", &g_c1], None);
+        assert!(
+            git_out.status.success(),
+            "git checkout --orphan fresh C1 failed: {}",
+            String::from_utf8_lossy(&git_out.stderr)
+        );
+        let git_sp_wt = csr_worktree_snapshot(gp);
+        assert_ne!(
+            git_sp_wt, git_no_sp_wt,
+            "control: orphan with C1 must differ from orphan without start-point"
+        );
+
+        let libra_out = run_libra_command(&["checkout", "--orphan", "fresh", &l_c1], lp);
+        assert_cli_success(&libra_out, "AC1 libra checkout --orphan fresh C1");
+
+        // AC1: HEAD symbolic to refs/heads/fresh and unborn
+        assert_eq!(
+            csr_libra_head_sym(lp).as_deref(),
+            Some("refs/heads/fresh"),
+            "AC1 HEAD must point to refs/heads/fresh"
+        );
+        assert!(
+            !run_libra_command(&["show-ref", "--verify", "refs/heads/fresh"], lp)
+                .status
+                .success(),
+            "AC1 refs/heads/fresh must be unborn"
+        );
+        // AC2 & AC3: index and worktree match Git
+        assert_eq!(
+            csr03_libra_index_snapshot(lp),
+            csr03_git_index_snapshot(gp),
+            "AC2 index must match Git"
+        );
+        assert_eq!(
+            csr_worktree_snapshot(lp),
+            git_sp_wt,
+            "AC3 worktree must match Git"
+        );
+        // AC4: first commit is a root commit (no `parent ` line)
+        let commit_out = run_libra_command(&["commit", "-m", "root", "--no-verify"], lp);
+        assert_cli_success(&commit_out, "AC4 libra commit -m root");
+        let cat_out = run_libra_command(&["cat-file", "-p", "HEAD"], lp);
+        assert_cli_success(&cat_out, "AC4 cat-file -p HEAD");
+        let cat_text = String::from_utf8_lossy(&cat_out.stdout);
+        assert!(
+            !cat_text.lines().any(|line| line.starts_with("parent ")),
+            "AC4 root commit must have no parent line, got:\n{cat_text}"
+        );
+    }
+
+    // AC5: invalid start-point rejected with LBR-CLI-003, state unchanged
+    {
+        let (libra_repo, _gr, _lc1, _gc1) = csr15_setup_pair();
+        let lp = libra_repo.path();
+        let before = csr_libra_snapshot(lp);
+        let out = run_libra_command(&["checkout", "--orphan", "bad", "nosuch"], lp);
+        assert!(!out.status.success(), "AC5 unknown start-point must fail");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("Error-Code: LBR-CLI-003"),
+            "AC5 expected LBR-CLI-003, got stderr:\n{stderr}"
+        );
+        assert_eq!(
+            csr_libra_snapshot(lp),
+            before,
+            "AC5 state must be unchanged"
+        );
+    }
+
+    // AC6: without start-point, index and worktree are preserved
+    {
+        let (libra_repo, _gr, _lc1, _gc1) = csr15_setup_pair();
+        let lp = libra_repo.path();
+        let wt_before = csr_worktree_snapshot(lp);
+        let idx_before = csr03_libra_index_snapshot(lp);
+        let out = run_libra_command(&["checkout", "--orphan", "fresh2"], lp);
+        assert_cli_success(&out, "AC6 libra checkout --orphan fresh2");
+        assert_eq!(
+            csr_worktree_snapshot(lp),
+            wt_before,
+            "AC6 worktree preserved"
+        );
+        assert_eq!(
+            csr03_libra_index_snapshot(lp),
+            idx_before,
+            "AC6 index preserved"
+        );
+        assert_eq!(
+            csr_libra_head_sym(lp).as_deref(),
+            Some("refs/heads/fresh2"),
+            "AC6 HEAD symbolic to refs/heads/fresh2"
+        );
+    }
+}
+
+/// CSR-15a (V1 / AC1–AC5): orphan start-point refuses overwriting staged,
+/// unstaged, and untracked changes with `LBR-CONFLICT-002` (listing the path),
+/// and rolls back atomically with `LBR-IO-002` on injected mid-write failure.
+#[test]
+fn orphan_start_point_dirty_conflict_and_rollback() {
+    // AC1 & AC4: staged modification to `a.txt`
+    {
+        let (libra_repo, _gr, l_c1, _gc1) = csr15_setup_pair();
+        let lp = libra_repo.path();
+        fs::write(lp.join("a.txt"), "S\n").expect("write S");
+        assert_cli_success(&run_libra_command(&["add", "a.txt"], lp), "stage a.txt");
+        let before = csr_libra_snapshot(lp);
+        let out = run_libra_command(&["checkout", "--orphan", "o1", &l_c1], lp);
+        assert!(!out.status.success(), "AC1 staged conflict must fail");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("Error-Code: LBR-CONFLICT-002"),
+            "AC1 expected LBR-CONFLICT-002, got:\n{stderr}"
+        );
+        assert!(
+            stderr.contains("a.txt"),
+            "AC4 stderr must list conflicting path a.txt, got:\n{stderr}"
+        );
+        assert_eq!(csr_libra_snapshot(lp), before, "AC1 state unchanged");
+    }
+
+    // AC2: unstaged modification to `a.txt`
+    {
+        let (libra_repo, _gr, l_c1, _gc1) = csr15_setup_pair();
+        let lp = libra_repo.path();
+        fs::write(lp.join("a.txt"), "W\n").expect("write W");
+        let before = csr_libra_snapshot(lp);
+        let out = run_libra_command(&["checkout", "--orphan", "o2", &l_c1], lp);
+        assert!(!out.status.success(), "AC2 unstaged conflict must fail");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("Error-Code: LBR-CONFLICT-002"),
+            "AC2 expected LBR-CONFLICT-002, got:\n{stderr}"
+        );
+        assert_eq!(csr_libra_snapshot(lp), before, "AC2 state unchanged");
+    }
+
+    // AC3: untracked `n.txt` overwritten by `s1`
+    {
+        let (libra_repo, _gr, _l_c1, _gc1) = csr15_setup_pair();
+        let lp = libra_repo.path();
+        fs::write(lp.join("n.txt"), "U\n").expect("write U");
+        let before = csr_libra_snapshot(lp);
+        let out = run_libra_command(&["checkout", "--orphan", "o3", "s1"], lp);
+        assert!(!out.status.success(), "AC3 untracked overwrite must fail");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("Error-Code: LBR-CONFLICT-002"),
+            "AC3 expected LBR-CONFLICT-002, got:\n{stderr}"
+        );
+        assert_eq!(csr_libra_snapshot(lp), before, "AC3 state unchanged");
+        assert_eq!(
+            fs::read_to_string(lp.join("n.txt")).expect("read n.txt"),
+            "U\n",
+            "AC3 n.txt preserved"
+        );
+    }
+
+    // AC5: injected failure after writing index rolls back verbatim with LBR-IO-002
+    {
+        let (libra_repo, _gr, l_c1, _gc1) = csr15_setup_pair();
+        let lp = libra_repo.path();
+        let before = csr_libra_snapshot(lp);
+        let out = run_libra_command_with_env(
+            &["checkout", "--orphan", "o5", &l_c1],
+            lp,
+            &[
+                ("LIBRA_TEST", "1"),
+                ("LIBRA_TEST_CHECKOUT_ORPHAN_FAIL_AFTER_INDEX", "1"),
+            ],
+        );
+        assert!(!out.status.success(), "AC5 injected failure must fail");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("Error-Code: LBR-IO-002"),
+            "AC5 expected LBR-IO-002, got:\n{stderr}"
+        );
+        assert_eq!(
+            csr_libra_snapshot(lp),
+            before,
+            "AC5 state must roll back verbatim"
+        );
+    }
+}
+
+/// CSR-16 (V1 / AC1–AC4): `checkout -b another` on an unborn orphan branch `o`
+/// switches unborn `HEAD` to `refs/heads/another`, preserves index/worktree,
+/// leaves no `refs/heads/o`, and keeps normal committed `-b` unchanged.
+#[test]
+fn checkout_b_from_unborn_orphan() {
+    // AC1–AC3: unborn orphan `o` -> `checkout -b another`
+    {
+        let libra_repo = tempdir().expect("csr16 libra tempdir");
+        let git_repo = tempdir().expect("csr16 git tempdir");
+        let lp = libra_repo.path();
+        let gp = git_repo.path();
+
+        init_repo_via_cli(lp);
+        configure_identity_via_cli(lp);
+        fs::write(lp.join("a.txt"), "A\n").expect("write a.txt");
+        assert_cli_success(&run_libra_command(&["add", "a.txt"], lp), "add a.txt");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "C1", "--no-verify"], lp),
+            "commit C1",
+        );
+        assert_cli_success(
+            &run_libra_command(&["checkout", "--orphan", "o"], lp),
+            "checkout --orphan o",
+        );
+
+        csr_init_git_repo(gp);
+        fs::write(gp.join("a.txt"), "A\n").expect("git write a.txt");
+        assert!(
+            csr_run_git_bytes(gp, &["add", "a.txt"], None)
+                .status
+                .success()
+        );
+        assert!(
+            csr_run_git_bytes(gp, &["commit", "-q", "-m", "C1"], None)
+                .status
+                .success()
+        );
+        assert!(
+            csr_run_git_bytes(gp, &["checkout", "--orphan", "o"], None)
+                .status
+                .success()
+        );
+        assert!(
+            csr_run_git_bytes(gp, &["checkout", "-b", "another"], None)
+                .status
+                .success()
+        );
+
+        let wt_before = csr_worktree_snapshot(lp);
+        let idx_before = csr03_libra_index_snapshot(lp);
+        let out = run_libra_command(&["checkout", "-b", "another"], lp);
+        assert_cli_success(&out, "AC1 libra checkout -b another on unborn orphan");
+
+        assert_eq!(
+            csr_libra_head_sym(lp).as_deref(),
+            Some("refs/heads/another"),
+            "AC2 HEAD symbolic to refs/heads/another"
+        );
+        assert!(
+            !run_libra_command(&["show-ref", "--verify", "refs/heads/another"], lp)
+                .status
+                .success(),
+            "AC2 refs/heads/another must be unborn"
+        );
+        assert!(
+            !run_libra_command(&["show-ref", "--verify", "refs/heads/o"], lp)
+                .status
+                .success(),
+            "AC3 refs/heads/o must not exist"
+        );
+        assert_eq!(
+            csr_worktree_snapshot(lp),
+            wt_before,
+            "AC2 worktree unchanged"
+        );
+        assert_eq!(
+            csr03_libra_index_snapshot(lp),
+            idx_before,
+            "AC2 index unchanged"
+        );
+    }
+
+    // AC4: normal committed `main` -> `checkout -b n2`
+    {
+        let libra_repo = tempdir().expect("csr16 committed tempdir");
+        let lp = libra_repo.path();
+        init_repo_via_cli(lp);
+        configure_identity_via_cli(lp);
+        fs::write(lp.join("a.txt"), "A\n").expect("write a.txt");
+        assert_cli_success(&run_libra_command(&["add", "a.txt"], lp), "add a.txt");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "C1", "--no-verify"], lp),
+            "commit C1",
+        );
+        let c1 = csr_libra_rev_parse(lp, "HEAD");
+        assert_cli_success(
+            &run_libra_command(&["checkout", "-b", "n2"], lp),
+            "AC4 libra checkout -b n2",
+        );
+        assert_eq!(
+            csr_libra_rev_parse(lp, "refs/heads/n2"),
+            c1,
+            "AC4 refs/heads/n2 must point to C1"
+        );
+    }
+}
+
+/// CSR-17 (V1 / AC1–AC3): multi-remote DWIM ambiguity fails with
+/// `LBR-CONFLICT-002` and `'topic' matched multiple (2) remote tracking branches`
+/// without falling back to pathspec restoration, while `checkout -- topic`
+/// still restores the file.
+#[test]
+fn dwim_ambiguous_remote_does_not_fallback_to_pathspec() {
+    let root = tempdir().expect("csr17 root tempdir");
+    let o1_dir = root.path().join("o1");
+    let o2_dir = root.path().join("o2");
+    let r_dir = root.path().join("repo");
+    fs::create_dir_all(&o1_dir).expect("mkdir o1");
+    fs::create_dir_all(&o2_dir).expect("mkdir o2");
+    fs::create_dir_all(&r_dir).expect("mkdir repo");
+
+    // Remote O1: branch `topic` with `o1.txt`="1\n"
+    csr_init_git_repo(&o1_dir);
+    assert!(
+        csr_run_git_bytes(&o1_dir, &["checkout", "-q", "-b", "topic"], None)
+            .status
+            .success()
+    );
+    fs::write(o1_dir.join("o1.txt"), "1\n").expect("write o1.txt");
+    assert!(
+        csr_run_git_bytes(&o1_dir, &["add", "o1.txt"], None)
+            .status
+            .success()
+    );
+    assert!(
+        csr_run_git_bytes(&o1_dir, &["commit", "-q", "-m", "O1"], None)
+            .status
+            .success()
+    );
+
+    // Remote O2: branch `topic` with `o2.txt`="2\n"
+    csr_init_git_repo(&o2_dir);
+    assert!(
+        csr_run_git_bytes(&o2_dir, &["checkout", "-q", "-b", "topic"], None)
+            .status
+            .success()
+    );
+    fs::write(o2_dir.join("o2.txt"), "2\n").expect("write o2.txt");
+    assert!(
+        csr_run_git_bytes(&o2_dir, &["add", "o2.txt"], None)
+            .status
+            .success()
+    );
+    assert!(
+        csr_run_git_bytes(&o2_dir, &["commit", "-q", "-m", "O2"], None)
+            .status
+            .success()
+    );
+
+    // Local Libra repo R: tracked file `topic`="T\n", modified to "M\n"
+    init_repo_via_cli(&r_dir);
+    configure_identity_via_cli(&r_dir);
+    fs::write(r_dir.join("topic"), "T\n").expect("write topic");
+    assert_cli_success(&run_libra_command(&["add", "topic"], &r_dir), "add topic");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "Cr", "--no-verify"], &r_dir),
+        "commit Cr",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["remote", "add", "origin", &o1_dir.to_string_lossy()],
+            &r_dir,
+        ),
+        "remote add origin",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["remote", "add", "upstream", &o2_dir.to_string_lossy()],
+            &r_dir,
+        ),
+        "remote add upstream",
+    );
+    assert_cli_success(
+        &run_libra_command(&["fetch", "origin"], &r_dir),
+        "fetch origin",
+    );
+    assert_cli_success(
+        &run_libra_command(&["fetch", "upstream"], &r_dir),
+        "fetch upstream",
+    );
+    fs::write(r_dir.join("topic"), "M\n").expect("modify topic");
+
+    // AC1 & AC2: `checkout topic` fails with LBR-CONFLICT-002 + count, state unchanged
+    let before = csr_libra_snapshot(&r_dir);
+    let out = run_libra_command(&["checkout", "topic"], &r_dir);
+    assert!(!out.status.success(), "AC1 checkout topic must fail");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("Error-Code: LBR-CONFLICT-002"),
+        "AC1 expected LBR-CONFLICT-002, got:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("'topic' matched multiple (2) remote tracking branches"),
+        "AC2 expected count wording, got:\n{stderr}"
+    );
+    assert_eq!(csr_libra_snapshot(&r_dir), before, "AC1 state unchanged");
+    assert_eq!(
+        fs::read_to_string(r_dir.join("topic")).expect("read topic"),
+        "M\n",
+        "AC1 file topic must not be overwritten"
+    );
+
+    // AC3: explicit `checkout -- topic` restores `topic` to "T\n"
+    let restore_out = run_libra_command(&["checkout", "--", "topic"], &r_dir);
+    assert_cli_success(&restore_out, "AC3 libra checkout -- topic");
+    assert_eq!(
+        fs::read_to_string(r_dir.join("topic")).expect("read restored topic"),
+        "T\n",
+        "AC3 checkout -- topic must restore tracked content"
+    );
+}
+
+/// Fixture F18 (#723): on `topic`, C0 (`a.txt`="A\n", `b.txt`="B0\n") -> C1
+/// (`b.txt`="B1\n"); `stage_conflict=false` stages `a.txt`="AS\n", `true` stages `b.txt`="BS\n".
+fn csr18_setup_pair(
+    stage_conflict: bool,
+) -> (tempfile::TempDir, tempfile::TempDir, String, String) {
+    let libra_repo = tempdir().expect("csr18 libra tempdir");
+    let git_repo = tempdir().expect("csr18 git tempdir");
+    let lp = libra_repo.path();
+    let gp = git_repo.path();
+
+    init_repo_via_cli(lp);
+    configure_identity_via_cli(lp);
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-b", "topic"], lp),
+        "libra checkout -b topic",
+    );
+    fs::write(lp.join("a.txt"), "A\n").expect("write A");
+    fs::write(lp.join("b.txt"), "B0\n").expect("write B0");
+    assert_cli_success(&run_libra_command(&["add", "a.txt", "b.txt"], lp), "add C0");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "C0", "--no-verify"], lp),
+        "commit C0",
+    );
+    let l_c0 = csr_libra_rev_parse(lp, "HEAD");
+    fs::write(lp.join("b.txt"), "B1\n").expect("write B1");
+    assert_cli_success(&run_libra_command(&["add", "b.txt"], lp), "add C1");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "C1", "--no-verify"], lp),
+        "commit C1",
+    );
+    if stage_conflict {
+        fs::write(lp.join("b.txt"), "BS\n").expect("write BS");
+        assert_cli_success(&run_libra_command(&["add", "b.txt"], lp), "stage BS");
+    } else {
+        fs::write(lp.join("a.txt"), "AS\n").expect("write AS");
+        assert_cli_success(&run_libra_command(&["add", "a.txt"], lp), "stage AS");
+    }
+
+    csr_init_git_repo(gp);
+    assert!(
+        csr_run_git_bytes(gp, &["checkout", "-q", "-b", "topic"], None)
+            .status
+            .success()
+    );
+    fs::write(gp.join("a.txt"), "A\n").expect("git write A");
+    fs::write(gp.join("b.txt"), "B0\n").expect("git write B0");
+    assert!(
+        csr_run_git_bytes(gp, &["add", "a.txt", "b.txt"], None)
+            .status
+            .success()
+    );
+    assert!(
+        csr_run_git_bytes(gp, &["commit", "-q", "-m", "C0"], None)
+            .status
+            .success()
+    );
+    let g_c0 = csr_git_rev_parse(gp, "HEAD");
+    fs::write(gp.join("b.txt"), "B1\n").expect("git write B1");
+    assert!(
+        csr_run_git_bytes(gp, &["add", "b.txt"], None)
+            .status
+            .success()
+    );
+    assert!(
+        csr_run_git_bytes(gp, &["commit", "-q", "-m", "C1"], None)
+            .status
+            .success()
+    );
+    if stage_conflict {
+        fs::write(gp.join("b.txt"), "BS\n").expect("git write BS");
+        assert!(
+            csr_run_git_bytes(gp, &["add", "b.txt"], None)
+                .status
+                .success()
+        );
+    } else {
+        fs::write(gp.join("a.txt"), "AS\n").expect("git write AS");
+        assert!(
+            csr_run_git_bytes(gp, &["add", "a.txt"], None)
+                .status
+                .success()
+        );
+    }
+
+    (libra_repo, git_repo, l_c0, g_c0)
+}
+
+/// CSR-18 (V1 / AC1–AC4): `checkout -B topic C0` resets `topic` to `C0`, keeps
+/// `HEAD` attached to `refs/heads/topic`, preserves staged mergeable `a.txt`,
+/// and refuses conflicting staged `b.txt` with `LBR-CONFLICT-002`.
+#[test]
+fn force_branch_b_preserves_staged_mergeable_changes() {
+    // AC1–AC3: mergeable staged change preserved
+    {
+        let (libra_repo, git_repo, l_c0, g_c0) = csr18_setup_pair(false);
+        let lp = libra_repo.path();
+        let gp = git_repo.path();
+
+        let git_out = csr_run_git_bytes(gp, &["checkout", "-B", "topic", &g_c0], None);
+        assert!(
+            git_out.status.success(),
+            "git checkout -B topic C0 failed: {}",
+            String::from_utf8_lossy(&git_out.stderr)
+        );
+        let libra_out = run_libra_command(&["checkout", "-B", "topic", &l_c0], lp);
+        assert_cli_success(&libra_out, "AC1 libra checkout -B topic C0");
+
+        assert_eq!(
+            csr_libra_rev_parse(lp, "refs/heads/topic"),
+            l_c0,
+            "AC1 refs/heads/topic must be reset to C0"
+        );
+        assert_eq!(
+            csr_libra_head_sym(lp).as_deref(),
+            Some("refs/heads/topic"),
+            "AC2 HEAD must stay attached to refs/heads/topic"
+        );
+        assert_eq!(
+            csr03_libra_index_snapshot(lp),
+            csr03_git_index_snapshot(gp),
+            "AC3 index must match Git"
+        );
+        assert_eq!(
+            csr_worktree_snapshot(lp),
+            csr_worktree_snapshot(gp),
+            "AC3 worktree must match Git"
+        );
+    }
+
+    // AC4: conflicting staged change rejected with LBR-CONFLICT-002
+    {
+        let (libra_repo, _gr, l_c0, _g_c0) = csr18_setup_pair(true);
+        let lp = libra_repo.path();
+        let before = csr_libra_snapshot(lp);
+        let out = run_libra_command(&["checkout", "-B", "topic", &l_c0], lp);
+        assert!(
+            !out.status.success(),
+            "AC4 conflicting checkout -B must fail"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("Error-Code: LBR-CONFLICT-002"),
+            "AC4 expected LBR-CONFLICT-002, got:\n{stderr}"
+        );
+        assert_eq!(csr_libra_snapshot(lp), before, "AC4 state unchanged");
+    }
+}
+
+/// CSR-19 (V1 / AC1–AC8): `checkout <branch>` DWIM-resolves any unique remote
+/// (including non-`origin`), honors `checkout.defaultRemote`, uses the local
+/// remote-tracking ref without running `pull`, and emits `pulled: false` +
+/// `tracking.remote` in `--json`.
+#[test]
+fn dwim_single_non_origin_remote() {
+    let setup_f19 = |with_origin: bool| {
+        let root = tempdir().expect("csr19 root tempdir");
+        let u_dir = root.path().join("upstream_remote");
+        let o_dir = root.path().join("origin_remote");
+        let l_dir = root.path().join("libra_repo");
+        let g_dir = root.path().join("git_repo");
+        fs::create_dir_all(&u_dir).expect("mkdir u");
+        fs::create_dir_all(&o_dir).expect("mkdir o");
+        fs::create_dir_all(&l_dir).expect("mkdir l");
+        fs::create_dir_all(&g_dir).expect("mkdir g");
+
+        // Remote U: branch `feat` at U1 (`f.txt`="F1\n")
+        csr_init_git_repo(&u_dir);
+        assert!(
+            csr_run_git_bytes(&u_dir, &["checkout", "-q", "-b", "feat"], None)
+                .status
+                .success()
+        );
+        fs::write(u_dir.join("f.txt"), "F1\n").expect("write F1");
+        assert!(
+            csr_run_git_bytes(&u_dir, &["add", "f.txt"], None)
+                .status
+                .success()
+        );
+        assert!(
+            csr_run_git_bytes(&u_dir, &["commit", "-q", "-m", "U1"], None)
+                .status
+                .success()
+        );
+        let u1 = csr_git_rev_parse(&u_dir, "HEAD");
+
+        // Remote O: branch `feat` at O1 (`f.txt`="O1\n")
+        csr_init_git_repo(&o_dir);
+        assert!(
+            csr_run_git_bytes(&o_dir, &["checkout", "-q", "-b", "feat"], None)
+                .status
+                .success()
+        );
+        fs::write(o_dir.join("f.txt"), "O1\n").expect("write O1");
+        assert!(
+            csr_run_git_bytes(&o_dir, &["add", "f.txt"], None)
+                .status
+                .success()
+        );
+        assert!(
+            csr_run_git_bytes(&o_dir, &["commit", "-q", "-m", "O1"], None)
+                .status
+                .success()
+        );
+        let o1 = csr_git_rev_parse(&o_dir, "HEAD");
+        assert_ne!(u1, o1);
+
+        // Libra repo R
+        init_repo_via_cli(&l_dir);
+        configure_identity_via_cli(&l_dir);
+        fs::write(l_dir.join("r.txt"), "R\n").expect("write R");
+        assert_cli_success(&run_libra_command(&["add", "r.txt"], &l_dir), "add r.txt");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "R", "--no-verify"], &l_dir),
+            "commit R",
+        );
+        assert_cli_success(
+            &run_libra_command(
+                &["remote", "add", "upstream", &u_dir.to_string_lossy()],
+                &l_dir,
+            ),
+            "remote add upstream",
+        );
+        assert_cli_success(
+            &run_libra_command(&["fetch", "upstream"], &l_dir),
+            "fetch upstream",
+        );
+        if with_origin {
+            assert_cli_success(
+                &run_libra_command(
+                    &["remote", "add", "origin", &o_dir.to_string_lossy()],
+                    &l_dir,
+                ),
+                "remote add origin",
+            );
+            assert_cli_success(
+                &run_libra_command(&["fetch", "origin"], &l_dir),
+                "fetch origin",
+            );
+        }
+
+        // Git repo G
+        csr_init_git_repo(&g_dir);
+        fs::write(g_dir.join("r.txt"), "R\n").expect("git write R");
+        assert!(
+            csr_run_git_bytes(&g_dir, &["add", "r.txt"], None)
+                .status
+                .success()
+        );
+        assert!(
+            csr_run_git_bytes(&g_dir, &["commit", "-q", "-m", "R"], None)
+                .status
+                .success()
+        );
+        assert!(
+            csr_run_git_bytes(
+                &g_dir,
+                &["remote", "add", "upstream", &u_dir.to_string_lossy()],
+                None,
+            )
+            .status
+            .success()
+        );
+        assert!(
+            csr_run_git_bytes(&g_dir, &["fetch", "-q", "upstream"], None)
+                .status
+                .success()
+        );
+        if with_origin {
+            assert!(
+                csr_run_git_bytes(
+                    &g_dir,
+                    &["remote", "add", "origin", &o_dir.to_string_lossy()],
+                    None,
+                )
+                .status
+                .success()
+            );
+            assert!(
+                csr_run_git_bytes(&g_dir, &["fetch", "-q", "origin"], None)
+                    .status
+                    .success()
+            );
+        }
+
+        (root, u_dir, l_dir, g_dir, u1, o1)
+    };
+
+    // AC1, AC2, AC3, AC8: unique non-origin remote `upstream/feat`
+    {
+        let (_root, _u, l_dir, g_dir, u1, _o1) = setup_f19(false);
+        assert!(
+            csr_run_git_bytes(&g_dir, &["checkout", "feat"], None)
+                .status
+                .success()
+        );
+        let out = run_libra_command(&["checkout", "feat"], &l_dir);
+        assert_cli_success(&out, "AC1 libra checkout feat");
+
+        assert_eq!(
+            csr_libra_rev_parse(&l_dir, "refs/heads/feat"),
+            u1,
+            "AC1 feat must equal U1"
+        );
+        assert_eq!(
+            csr_libra_rev_parse(&l_dir, "refs/heads/feat"),
+            csr_libra_rev_parse(&l_dir, "refs/remotes/upstream/feat"),
+            "AC1 feat must match upstream/feat"
+        );
+        assert_eq!(
+            csr_libra_head_sym(&l_dir).as_deref(),
+            Some("refs/heads/feat"),
+            "AC2 HEAD symbolic to refs/heads/feat"
+        );
+        assert_eq!(
+            csr_libra_config_get(&l_dir, "branch.feat.remote"),
+            csr_git_config_get(&g_dir, "branch.feat.remote"),
+            "AC3 branch.feat.remote"
+        );
+        assert_eq!(
+            csr_libra_config_get(&l_dir, "branch.feat.remote").as_deref(),
+            Some("upstream")
+        );
+        assert_eq!(
+            csr_libra_config_get(&l_dir, "branch.feat.merge"),
+            csr_git_config_get(&g_dir, "branch.feat.merge"),
+            "AC3 branch.feat.merge"
+        );
+        assert_eq!(
+            csr_libra_config_get(&l_dir, "branch.feat.merge").as_deref(),
+            Some("refs/heads/feat")
+        );
+        assert_eq!(
+            csr_worktree_snapshot(&l_dir),
+            csr_worktree_snapshot(&g_dir),
+            "AC8 worktree must match Git"
+        );
+        assert_eq!(
+            csr03_libra_index_snapshot(&l_dir),
+            csr03_git_index_snapshot(&g_dir),
+            "AC8 index must match Git"
+        );
+    }
+
+    // AC4: both `origin/feat` and `upstream/feat` with `checkout.defaultRemote=upstream`
+    {
+        let (_root, _u, l_dir, _g_dir, u1, o1) = setup_f19(true);
+        assert_cli_success(
+            &run_libra_command(
+                &["config", "set", "checkout.defaultRemote", "upstream"],
+                &l_dir,
+            ),
+            "set checkout.defaultRemote",
+        );
+        let out = run_libra_command(&["checkout", "feat"], &l_dir);
+        assert_cli_success(&out, "AC4 checkout feat with defaultRemote=upstream");
+        let feat = csr_libra_rev_parse(&l_dir, "refs/heads/feat");
+        assert_eq!(feat, u1, "AC4 feat must point to U1");
+        assert_ne!(feat, o1, "AC4 feat must not point to O1");
+    }
+
+    // AC5: remote advances to U2 after fetch -> checkout uses local U1 without pulling
+    {
+        let (_root, u_dir, l_dir, g_dir, u1, _o1) = setup_f19(false);
+        fs::write(u_dir.join("f.txt"), "F2\n").expect("write F2");
+        assert!(
+            csr_run_git_bytes(&u_dir, &["add", "f.txt"], None)
+                .status
+                .success()
+        );
+        assert!(
+            csr_run_git_bytes(&u_dir, &["commit", "-q", "-m", "U2"], None)
+                .status
+                .success()
+        );
+        let u2 = csr_git_rev_parse(&u_dir, "HEAD");
+        assert_ne!(u1, u2);
+
+        assert!(
+            csr_run_git_bytes(&g_dir, &["checkout", "feat"], None)
+                .status
+                .success()
+        );
+        let out = run_libra_command(&["checkout", "feat"], &l_dir);
+        assert_cli_success(&out, "AC5 checkout feat after remote advance");
+        assert_eq!(
+            csr_libra_rev_parse(&l_dir, "refs/heads/feat"),
+            u1,
+            "AC5 feat must stay at local U1 (no pull)"
+        );
+        assert_eq!(
+            csr_libra_rev_parse(&l_dir, "refs/remotes/upstream/feat"),
+            u1,
+            "AC5 refs/remotes/upstream/feat must stay at U1"
+        );
+        assert_eq!(
+            csr_git_rev_parse(&g_dir, "refs/heads/feat"),
+            u1,
+            "AC5 control: Git stays at U1"
+        );
+    }
+
+    // AC6 & AC7: `--json checkout feat` emits `pulled: false` and `tracking.remote == "upstream"`
+    {
+        let (_root, _u, l_dir, _g_dir, _u1, _o1) = setup_f19(false);
+        let out = run_libra_command(&["--json", "checkout", "feat"], &l_dir);
+        assert_cli_success(&out, "AC6 --json checkout feat");
+        let json = parse_json_stdout(&out);
+        assert_eq!(
+            json["data"]["pulled"],
+            serde_json::json!(false),
+            "AC6 data.pulled must be false: {json}"
+        );
+        assert_eq!(
+            json["data"]["tracking"]["remote"],
+            serde_json::json!("upstream"),
+            "AC7 data.tracking.remote must be upstream: {json}"
+        );
+    }
+}
+
+/// Fixture F20 (#1008): `source-conflict` has `destdir/foo` + `one`, `rd`/`rdb`
+/// has file `destdir`="stuff\n"; worktree edits `keep.txt`="KL\n" + untracked
+/// `n.txt`="N\n", optionally adding untracked `destdir/u.txt`="U\n".
+fn csr20_setup_pair(with_untracked_in_destdir: bool) -> (tempfile::TempDir, tempfile::TempDir) {
+    let libra_repo = tempdir().expect("csr20 libra tempdir");
+    let git_repo = tempdir().expect("csr20 git tempdir");
+    let lp = libra_repo.path();
+    let gp = git_repo.path();
+
+    // Libra repo
+    init_repo_via_cli(lp);
+    configure_identity_via_cli(lp);
+    fs::write(lp.join("base"), "base\n").expect("write base");
+    assert_cli_success(&run_libra_command(&["add", "base"], lp), "add base");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "base", "--no-verify"], lp),
+        "commit base",
+    );
+    assert_cli_success(
+        &run_libra_command(&["checkout", "--orphan", "rd"], lp),
+        "orphan rd",
+    );
+    assert_cli_success(&run_libra_command(&["rm", "-rf", "."], lp), "rm -rf .");
+    fs::create_dir_all(lp.join("one")).expect("mkdir one");
+    fs::write(lp.join("one/file"), "stuff\n").expect("write one/file");
+    fs::write(lp.join("keep.txt"), "K\n").expect("write keep.txt");
+    assert_cli_success(
+        &run_libra_command(&["add", "one/file", "keep.txt"], lp),
+        "add Common",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "Common", "--no-verify"], lp),
+        "commit Common",
+    );
+    assert_cli_success(
+        &run_libra_command(&["mv", "one/file", "destdir"], lp),
+        "mv one/file destdir",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "rd", "--no-verify"], lp),
+        "commit rd",
+    );
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-b", "source-conflict", "HEAD~1"], lp),
+        "checkout -b source-conflict HEAD~1",
+    );
+    assert_cli_success(&run_libra_command(&["rm", "-rf", "one"], lp), "rm -rf one");
+    fs::write(lp.join("one"), "").expect("write empty one");
+    fs::create_dir_all(lp.join("destdir")).expect("mkdir destdir");
+    fs::write(lp.join("destdir/foo"), "").expect("write destdir/foo");
+    assert_cli_success(&run_libra_command(&["add", "-A"], lp), "add -A");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "source-conflict", "--no-verify"], lp),
+        "commit source-conflict",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "rdb", "rd"], lp),
+        "branch rdb rd",
+    );
+    fs::write(lp.join("keep.txt"), "KL\n").expect("edit keep.txt");
+    fs::write(lp.join("n.txt"), "N\n").expect("write n.txt");
+    if with_untracked_in_destdir {
+        fs::write(lp.join("destdir/u.txt"), "U\n").expect("write destdir/u.txt");
+    }
+
+    // Git repo
+    csr_init_git_repo(gp);
+    fs::write(gp.join("base"), "base\n").expect("git write base");
+    assert!(
+        csr_run_git_bytes(gp, &["add", "base"], None)
+            .status
+            .success()
+    );
+    assert!(
+        csr_run_git_bytes(gp, &["commit", "-q", "-m", "base"], None)
+            .status
+            .success()
+    );
+    assert!(
+        csr_run_git_bytes(gp, &["checkout", "-q", "--orphan", "rd"], None)
+            .status
+            .success()
+    );
+    assert!(
+        csr_run_git_bytes(gp, &["rm", "-rf", "-q", "."], None)
+            .status
+            .success()
+    );
+    fs::create_dir_all(gp.join("one")).expect("git mkdir one");
+    fs::write(gp.join("one/file"), "stuff\n").expect("git write one/file");
+    fs::write(gp.join("keep.txt"), "K\n").expect("git write keep.txt");
+    assert!(
+        csr_run_git_bytes(gp, &["add", "one/file", "keep.txt"], None)
+            .status
+            .success()
+    );
+    assert!(
+        csr_run_git_bytes(gp, &["commit", "-q", "-m", "Common"], None)
+            .status
+            .success()
+    );
+    assert!(
+        csr_run_git_bytes(gp, &["mv", "one/file", "destdir"], None)
+            .status
+            .success()
+    );
+    assert!(
+        csr_run_git_bytes(gp, &["commit", "-q", "-m", "rd"], None)
+            .status
+            .success()
+    );
+    assert!(
+        csr_run_git_bytes(
+            gp,
+            &["checkout", "-q", "-b", "source-conflict", "HEAD~1"],
+            None
+        )
+        .status
+        .success()
+    );
+    assert!(
+        csr_run_git_bytes(gp, &["rm", "-rf", "-q", "one"], None)
+            .status
+            .success()
+    );
+    fs::write(gp.join("one"), "").expect("git write empty one");
+    fs::create_dir_all(gp.join("destdir")).expect("git mkdir destdir");
+    fs::write(gp.join("destdir/foo"), "").expect("git write destdir/foo");
+    assert!(csr_run_git_bytes(gp, &["add", "-A"], None).status.success());
+    assert!(
+        csr_run_git_bytes(gp, &["commit", "-q", "-m", "source-conflict"], None)
+            .status
+            .success()
+    );
+    assert!(
+        csr_run_git_bytes(gp, &["branch", "rdb", "rd"], None)
+            .status
+            .success()
+    );
+    fs::write(gp.join("keep.txt"), "KL\n").expect("git edit keep.txt");
+    fs::write(gp.join("n.txt"), "N\n").expect("git write n.txt");
+    if with_untracked_in_destdir {
+        fs::write(gp.join("destdir/u.txt"), "U\n").expect("git write destdir/u.txt");
+    }
+
+    (libra_repo, git_repo)
+}
+
+/// CSR-20 (V1 / AC1, AC3, AC5): ordinary `checkout -q rd^0` replaces non-empty
+/// tracked `destdir/` with file `destdir`, keeps local edits & untracked files,
+/// detaches at `rd`, and refuses with `LBR-CONFLICT-002` when `destdir/` has an
+/// untracked file.
+#[test]
+fn replace_non_empty_tracked_dir_with_file() {
+    // AC1 & AC5: tracked-only `destdir/` replaced cleanly
+    {
+        let (libra_repo, git_repo) = csr20_setup_pair(false);
+        let lp = libra_repo.path();
+        let gp = git_repo.path();
+        let rd_oid = csr_libra_rev_parse(lp, "rd");
+
+        let git_out = csr_run_git_bytes(gp, &["checkout", "-q", "rd^0"], None);
+        assert!(
+            git_out.status.success(),
+            "git checkout -q rd^0 failed: {}",
+            String::from_utf8_lossy(&git_out.stderr)
+        );
+        let libra_out = run_libra_command(&["checkout", "-q", "rd^0"], lp);
+        assert_cli_success(&libra_out, "AC1 libra checkout -q rd^0");
+
+        assert_eq!(
+            csr_worktree_snapshot(lp),
+            csr_worktree_snapshot(gp),
+            "AC1 worktree must match Git"
+        );
+        assert_eq!(
+            csr03_libra_index_snapshot(lp),
+            csr03_git_index_snapshot(gp),
+            "AC1 index must match Git"
+        );
+        assert_eq!(csr_libra_head_sym(lp), None, "AC5 HEAD must be detached");
+        assert_eq!(csr_libra_rev_parse(lp, "HEAD"), rd_oid, "AC5 HEAD == rd");
+    }
+
+    // AC3: untracked file inside `destdir/` fails with LBR-CONFLICT-002
+    {
+        let (libra_repo, _gr) = csr20_setup_pair(true);
+        let lp = libra_repo.path();
+        let before = csr_libra_snapshot(lp);
+        let out = run_libra_command(&["checkout", "-q", "rd^0"], lp);
+        assert!(!out.status.success(), "AC3 untracked in destdir/ must fail");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("Error-Code: LBR-CONFLICT-002"),
+            "AC3 expected LBR-CONFLICT-002, got:\n{stderr}"
+        );
+        assert_eq!(csr_libra_snapshot(lp), before, "AC3 state unchanged");
+        assert_eq!(
+            fs::read_to_string(lp.join("destdir/u.txt")).expect("read destdir/u.txt"),
+            "U\n",
+            "AC3 destdir/u.txt preserved"
+        );
+    }
+}
+
+/// CSR-30 (V1 / AC1–AC2, AC5): `checkout --force rd^0` replaces non-empty
+/// `destdir/` containing untracked `destdir/u.txt` with file `destdir`, matches
+/// Git worktree & index, and detaches HEAD at `rd`.
+#[test]
+fn force_replace_non_empty_dir_with_file() {
+    let (libra_repo, git_repo) = csr20_setup_pair(true);
+    let lp = libra_repo.path();
+    let gp = git_repo.path();
+    let rd_oid = csr_libra_rev_parse(lp, "rd");
+
+    let git_out = csr_run_git_bytes(gp, &["checkout", "--force", "rd^0"], None);
+    assert!(
+        git_out.status.success(),
+        "git checkout --force rd^0 failed: {}",
+        String::from_utf8_lossy(&git_out.stderr)
+    );
+    let libra_out = run_libra_command(&["checkout", "--force", "rd^0"], lp);
+    assert_cli_success(&libra_out, "AC1 libra checkout --force rd^0");
+
+    assert!(lp.join("destdir").is_file(), "AC1 destdir must be a file");
+    assert_eq!(
+        fs::read_to_string(lp.join("destdir")).expect("read destdir"),
+        "stuff\n",
+        "AC1 destdir content must be stuff\\n"
+    );
+    assert_eq!(
+        csr_worktree_snapshot(lp),
+        csr_worktree_snapshot(gp),
+        "AC2 worktree must match Git"
+    );
+    assert_eq!(
+        csr03_libra_index_snapshot(lp),
+        csr03_git_index_snapshot(gp),
+        "AC2 index must match Git"
+    );
+    assert_eq!(csr_libra_head_sym(lp), None, "AC5 HEAD must be detached");
+    assert_eq!(csr_libra_rev_parse(lp, "HEAD"), rd_oid, "AC5 HEAD == rd");
+}
+
+/// Wave-V Finding #4: `checkout -m` refuses FIFO local files, symlink ancestors,
+/// and swapped symlink leaves fail-closed without hanging, reading external
+/// secrets, or writing outside the worktree.
+#[cfg(unix)]
+#[test]
+fn checkout_merge_refuses_fifo_and_symlink_escape_fail_closed() {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+
+    // Sub-test A: FIFO replacing a tracked local file must fail closed promptly (no hang).
+    {
+        let repo = tempdir().expect("fifo repo tempdir");
+        let lp = repo.path();
+        init_repo_via_cli(lp);
+        configure_identity_via_cli(lp);
+        fs::write(lp.join("f.txt"), "base\n").expect("write base");
+        assert_cli_success(&run_libra_command(&["add", "f.txt"], lp), "add base");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "C0", "--no-verify"], lp),
+            "commit C0",
+        );
+        assert_cli_success(
+            &run_libra_command(&["checkout", "-b", "other"], lp),
+            "checkout -b other",
+        );
+        fs::write(lp.join("f.txt"), "other\n").expect("write other");
+        assert_cli_success(&run_libra_command(&["add", "f.txt"], lp), "add other");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "C1", "--no-verify"], lp),
+            "commit C1",
+        );
+        assert_cli_success(
+            &run_libra_command(&["checkout", "main"], lp),
+            "back to main",
+        );
+
+        fs::remove_file(lp.join("f.txt")).expect("remove f.txt");
+        let c_fifo = CString::new(lp.join("f.txt").as_os_str().as_bytes()).expect("fifo CString");
+        // SAFETY: `c_fifo` is a valid NUL-terminated path in our test tempdir.
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+
+        let head_before = csr_libra_head_sym(lp);
+        let index_before = csr03_libra_index_snapshot(lp);
+        let out = run_libra_command(&["checkout", "-m", "other"], lp);
+        assert!(
+            !out.status.success(),
+            "checkout -m on FIFO must fail closed"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("non-regular"),
+            "expected non-regular refusal, got:\n{stderr}"
+        );
+        assert_eq!(
+            csr_libra_head_sym(lp),
+            head_before,
+            "HEAD must remain on main"
+        );
+        assert_eq!(
+            csr03_libra_index_snapshot(lp),
+            index_before,
+            "index must remain unchanged"
+        );
+    }
+
+    // Sub-test B: Symlink ancestor pointing outside the worktree must fail closed
+    // without reading or writing files in the external target directory.
+    {
+        let repo = tempdir().expect("symlink ancestor repo tempdir");
+        let outside = tempdir().expect("outside tempdir");
+        let lp = repo.path();
+        let ext = outside.path();
+        fs::write(ext.join("f.txt"), "EXTERNAL_SECRET\n").expect("write ext f.txt");
+
+        init_repo_via_cli(lp);
+        configure_identity_via_cli(lp);
+        fs::create_dir_all(lp.join("sub")).expect("mkdir sub");
+        fs::write(lp.join("sub/f.txt"), "line1\nline2\n").expect("write base sub/f.txt");
+        assert_cli_success(&run_libra_command(&["add", "sub/f.txt"], lp), "add base");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "C0", "--no-verify"], lp),
+            "commit C0",
+        );
+        assert_cli_success(
+            &run_libra_command(&["checkout", "-b", "other"], lp),
+            "checkout -b other",
+        );
+        fs::write(lp.join("sub/f.txt"), "line1-other\nline2\n").expect("write other sub/f.txt");
+        fs::write(lp.join("sub/new.txt"), "created-on-other\n").expect("write sub/new.txt");
+        assert_cli_success(&run_libra_command(&["add", "."], lp), "add other");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "C1", "--no-verify"], lp),
+            "commit C1",
+        );
+        assert_cli_success(
+            &run_libra_command(&["checkout", "main"], lp),
+            "back to main",
+        );
+
+        fs::remove_dir_all(lp.join("sub")).expect("remove sub dir");
+        std::os::unix::fs::symlink(ext, lp.join("sub")).expect("symlink sub -> ext");
+
+        let head_before = csr_libra_head_sym(lp);
+        let index_before = csr03_libra_index_snapshot(lp);
+        let out = run_libra_command(&["checkout", "-m", "other"], lp);
+        assert!(
+            !out.status.success(),
+            "checkout -m through symlink ancestor must fail closed"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("symbolic link ancestor")
+                || stderr.contains("would be overwritten by checkout"),
+            "expected symlink ancestor / overwrite refusal, got:\n{stderr}"
+        );
+        assert_eq!(
+            fs::read_to_string(ext.join("f.txt")).expect("read ext f.txt"),
+            "EXTERNAL_SECRET\n",
+            "external file must not be modified"
+        );
+        assert!(
+            !ext.join("new.txt").exists(),
+            "checkout -m must never create files outside the worktree"
+        );
+        assert_eq!(
+            csr_libra_head_sym(lp),
+            head_before,
+            "HEAD must remain on main"
+        );
+        assert_eq!(
+            csr03_libra_index_snapshot(lp),
+            index_before,
+            "index must remain unchanged"
+        );
+    }
+
+    // Sub-test C: Swapped symlink leaf replacing a tracked regular file must fail
+    // closed without importing external file content into the merge or object store.
+    {
+        let repo = tempdir().expect("symlink leaf repo tempdir");
+        let outside = tempdir().expect("outside leaf tempdir");
+        let lp = repo.path();
+        let secret_file = outside.path().join("secret.txt");
+        fs::write(&secret_file, "TOP_SECRET_DATA\n").expect("write secret");
+
+        init_repo_via_cli(lp);
+        configure_identity_via_cli(lp);
+        fs::write(lp.join("f.txt"), "base\n").expect("write base");
+        assert_cli_success(&run_libra_command(&["add", "f.txt"], lp), "add base");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "C0", "--no-verify"], lp),
+            "commit C0",
+        );
+        assert_cli_success(
+            &run_libra_command(&["checkout", "-b", "other"], lp),
+            "checkout -b other",
+        );
+        fs::write(lp.join("f.txt"), "other\n").expect("write other");
+        assert_cli_success(&run_libra_command(&["add", "f.txt"], lp), "add other");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "C1", "--no-verify"], lp),
+            "commit C1",
+        );
+        assert_cli_success(
+            &run_libra_command(&["checkout", "main"], lp),
+            "back to main",
+        );
+
+        fs::remove_file(lp.join("f.txt")).expect("remove f.txt");
+        std::os::unix::fs::symlink(&secret_file, lp.join("f.txt")).expect("symlink f.txt");
+
+        let head_before = csr_libra_head_sym(lp);
+        let index_before = csr03_libra_index_snapshot(lp);
+        let out = run_libra_command(&["checkout", "-m", "other"], lp);
+        assert!(
+            !out.status.success(),
+            "checkout -m on swapped symlink leaf must fail closed"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("symbolic link"),
+            "expected symbolic link refusal, got:\n{stderr}"
+        );
+        assert_eq!(
+            fs::read_to_string(&secret_file).expect("read secret"),
+            "TOP_SECRET_DATA\n"
+        );
+        assert_eq!(
+            csr_libra_head_sym(lp),
+            head_before,
+            "HEAD must remain on main"
+        );
+        assert_eq!(
+            csr03_libra_index_snapshot(lp),
+            index_before,
+            "index must remain unchanged"
+        );
+    }
+}
+
+/// Wave-V Finding #14: `checkout -m` enforces per-file and aggregate byte limits
+/// fail-closed before mutating HEAD/index/worktree, and spools payloads above the
+/// in-memory threshold into `.libra/tmp` with RAII cleanup.
+#[test]
+fn checkout_merge_enforces_byte_budget_and_spools_cleanly() {
+    let repo = tempdir().expect("budget repo tempdir");
+    let lp = repo.path();
+    init_repo_via_cli(lp);
+    configure_identity_via_cli(lp);
+
+    let line_base = format!("{}\n", "a".repeat(80));
+    let line_other = format!("other-{}\n", "a".repeat(74));
+    let line_local = format!("local-{}\n{}\n", "b".repeat(74), "a".repeat(80));
+
+    for name in ["f1.txt", "f2.txt", "f3.txt"] {
+        fs::write(lp.join(name), format!("{line_base}middle\nend\n")).expect("write base");
+    }
+    assert_cli_success(&run_libra_command(&["add", "."], lp), "add base");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "C0", "--no-verify"], lp),
+        "commit C0",
+    );
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-b", "other"], lp),
+        "checkout -b other",
+    );
+    for name in ["f1.txt", "f2.txt", "f3.txt"] {
+        fs::write(lp.join(name), format!("{line_base}middle\n{line_other}")).expect("write other");
+    }
+    assert_cli_success(&run_libra_command(&["add", "."], lp), "add other");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "C1", "--no-verify"], lp),
+        "commit C1",
+    );
+    assert_cli_success(
+        &run_libra_command(&["checkout", "main"], lp),
+        "back to main",
+    );
+    for name in ["f1.txt", "f2.txt", "f3.txt"] {
+        fs::write(lp.join(name), format!("{line_local}middle\nend\n")).expect("write local");
+    }
+
+    let before = csr_libra_snapshot(lp);
+
+    // 1. Per-file byte limit exceeded -> fail closed, HEAD/index/worktree untouched.
+    let per_file_out = run_libra_command_with_env(
+        &["checkout", "-m", "other"],
+        lp,
+        &[
+            ("LIBRA_TEST", "1"),
+            ("LIBRA_TEST_CHECKOUT_MERGE_MAX_FILE_BYTES", "64"),
+        ],
+    );
+    assert!(
+        !per_file_out.status.success(),
+        "exceeding per-file byte limit must fail"
+    );
+    let per_file_stderr = String::from_utf8_lossy(&per_file_out.stderr);
+    assert!(
+        per_file_stderr.contains("per-file limit"),
+        "expected per-file limit message, got:\n{per_file_stderr}"
+    );
+    assert_eq!(
+        csr_libra_snapshot(lp),
+        before,
+        "per-file refusal must leave HEAD/index/worktree untouched"
+    );
+
+    // 2. Aggregate byte limit exceeded across multiple files -> fail closed, untouched.
+    let agg_out = run_libra_command_with_env(
+        &["checkout", "-m", "other"],
+        lp,
+        &[
+            ("LIBRA_TEST", "1"),
+            ("LIBRA_TEST_CHECKOUT_MERGE_MAX_FILE_BYTES", "512"),
+            ("LIBRA_TEST_CHECKOUT_MERGE_MAX_TOTAL_BYTES", "300"),
+        ],
+    );
+    assert!(
+        !agg_out.status.success(),
+        "exceeding aggregate byte limit must fail"
+    );
+    let agg_stderr = String::from_utf8_lossy(&agg_out.stderr);
+    assert!(
+        agg_stderr.contains("aggregate byte limit"),
+        "expected aggregate byte limit message, got:\n{agg_stderr}"
+    );
+    assert_eq!(
+        csr_libra_snapshot(lp),
+        before,
+        "aggregate refusal must leave HEAD/index/worktree untouched"
+    );
+
+    // 3. Low in-memory threshold forces spooling to `.libra/tmp`, merges cleanly,
+    //    and RAII drop removes the spool directory after completion.
+    let spool_out = run_libra_command_with_env(
+        &["checkout", "-m", "other"],
+        lp,
+        &[
+            ("LIBRA_TEST", "1"),
+            ("LIBRA_TEST_CHECKOUT_MERGE_IN_MEMORY_BYTES", "16"),
+        ],
+    );
+    assert_cli_success(&spool_out, "spooled checkout -m must succeed");
+    assert_eq!(
+        csr_libra_head_sym(lp).as_deref(),
+        Some("refs/heads/other"),
+        "HEAD must switch to other"
+    );
+    let expected_merged = format!("{line_local}middle\n{line_other}");
+    for name in ["f1.txt", "f2.txt", "f3.txt"] {
+        assert_eq!(
+            fs::read_to_string(lp.join(name)).expect("read merged file"),
+            expected_merged,
+            "spooled merge output for {name} must be exact"
+        );
+    }
+    let tmp_dir = lp.join(".libra/tmp");
+    if tmp_dir.exists() {
+        let leftover: Vec<_> = fs::read_dir(&tmp_dir)
+            .expect("read .libra/tmp")
+            .filter_map(Result::ok)
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("checkout-merge-spool-")
+            })
+            .collect();
+        assert!(
+            leftover.is_empty(),
+            "RAII Drop must clean up spool dirs, found: {leftover:?}"
+        );
+    }
+}
+
+/// Wave-V Codex R2 Finding #4: `checkout -m` must charge base/target/index blob
+/// reads against the aggregate byte budget so multiple dirty paths with tiny
+/// local files and tiny merged outputs cannot bypass `max_total_bytes`.
+#[test]
+fn checkout_merge_blob_reads_enforce_aggregate_budget_with_tiny_local_files() {
+    let repo = tempdir().expect("blob budget repo tempdir");
+    let lp = repo.path();
+    init_repo_via_cli(lp);
+    configure_identity_via_cli(lp);
+
+    let big_line = "x".repeat(76);
+    for name in ["d1.txt", "d2.txt", "d3.txt", "d4.txt"] {
+        fs::write(lp.join(name), format!("a\n{big_line}\n")).expect("write base");
+    }
+    assert_cli_success(&run_libra_command(&["add", "."], lp), "add base");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "C0", "--no-verify"], lp),
+        "commit C0",
+    );
+
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-b", "other"], lp),
+        "checkout -b other",
+    );
+    for name in ["d1.txt", "d2.txt", "d3.txt", "d4.txt"] {
+        fs::write(lp.join(name), format!("b\n{big_line}\n")).expect("write other");
+    }
+    assert_cli_success(&run_libra_command(&["add", "."], lp), "add other");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "C1", "--no-verify"], lp),
+        "commit C1",
+    );
+
+    assert_cli_success(
+        &run_libra_command(&["checkout", "main"], lp),
+        "back to main",
+    );
+    // Delete the large line locally so every local file is only 2 bytes (`a\n`)
+    // and every clean 3-way merge output would also be only 2 bytes (`b\n`) —
+    // 16 bytes combined across all 4 files, while base+target blobs total 632 bytes.
+    for name in ["d1.txt", "d2.txt", "d3.txt", "d4.txt"] {
+        fs::write(lp.join(name), "a\n").expect("write tiny local");
+    }
+
+    let before = csr_libra_snapshot(lp);
+
+    let out = run_libra_command_with_env(
+        &["checkout", "-m", "other"],
+        lp,
+        &[
+            ("LIBRA_TEST", "1"),
+            ("LIBRA_TEST_CHECKOUT_MERGE_MAX_FILE_BYTES", "256"),
+            ("LIBRA_TEST_CHECKOUT_MERGE_MAX_TOTAL_BYTES", "200"),
+        ],
+    );
+    assert!(
+        !out.status.success(),
+        "cumulative base/target blob reads exceeding aggregate budget must fail closed"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("aggregate byte limit"),
+        "expected aggregate byte limit diagnostic, got:\n{stderr}"
+    );
+    assert_eq!(
+        csr_libra_snapshot(lp),
+        before,
+        "aggregate blob budget refusal must leave HEAD/index/worktree untouched"
+    );
+}
+
+/// CSR2-05 (#704 / TC-2130 / `t/t5150-request-pull.sh#3-#4`):
+/// `libra checkout <annotated-tag>` from a detached HEAD (without `--no-overlay`)
+/// peels the annotated tag to its target commit, exits 0, detaches HEAD at the
+/// peeled commit, and restores worktree & index matching Git 2.56.0. Also covers
+/// lightweight tags, nested annotated tags (tag -> tag -> commit), and tags
+/// sharing a prefix with existing tracked files.
+#[test]
+fn checkout_annotated_tag_from_detached_head_tc2130() {
+    let libra_repo = tempdir().expect("libra tempdir");
+    let git_repo = tempdir().expect("git tempdir");
+    let lp = libra_repo.path();
+    let gp = git_repo.path();
+
+    init_repo_via_cli(lp);
+    configure_identity_via_cli(lp);
+
+    assert!(
+        csr_run_git_bytes(gp, &["init", "-b", "main"], None)
+            .status
+            .success()
+    );
+    assert!(
+        csr_run_git_bytes(gp, &["config", "user.name", "Test User"], None)
+            .status
+            .success()
+    );
+    assert!(
+        csr_run_git_bytes(gp, &["config", "user.email", "test@example.com"], None)
+            .status
+            .success()
+    );
+
+    // Commit 1 (C1) with a file sharing the prefix of tag `initial`.
+    for root in [lp, gp] {
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::write(root.join("file.txt"), "v1\n").unwrap();
+        fs::write(root.join("initial.txt"), "prefix-file\n").unwrap();
+        fs::write(root.join("sub/only-v1.txt"), "only-v1\n").unwrap();
+    }
+    assert_cli_success(&run_libra_command(&["add", "."], lp), "libra add C1");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "C1", "--no-verify"], lp),
+        "libra commit C1",
+    );
+    assert!(csr_run_git_bytes(gp, &["add", "."], None).status.success());
+    assert!(
+        csr_run_git_bytes(gp, &["commit", "-m", "C1"], None)
+            .status
+            .success()
+    );
+
+    let l_c1 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], lp).stdout)
+        .trim()
+        .to_string();
+    let g_c1 = String::from_utf8_lossy(&csr_run_git_bytes(gp, &["rev-parse", "HEAD"], None).stdout)
+        .trim()
+        .to_string();
+
+    // Create lightweight tag `lt-initial`, annotated tag `initial`, and nested
+    // annotated tag `nested-initial` pointing to `initial`.
+    assert_cli_success(
+        &run_libra_command(&["tag", "lt-initial"], lp),
+        "libra tag lt-initial",
+    );
+    assert_cli_success(
+        &run_libra_command(&["tag", "-a", "-m", "initial tag", "initial"], lp),
+        "libra tag -a initial",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["tag", "-a", "-m", "nested tag", "nested-initial", "initial"],
+            lp,
+        ),
+        "libra tag -a nested-initial",
+    );
+    assert!(
+        csr_run_git_bytes(gp, &["tag", "lt-initial"], None)
+            .status
+            .success()
+    );
+    assert!(
+        csr_run_git_bytes(gp, &["tag", "-a", "-m", "initial tag", "initial"], None)
+            .status
+            .success()
+    );
+    assert!(
+        csr_run_git_bytes(
+            gp,
+            &["tag", "-a", "-m", "nested tag", "nested-initial", "initial"],
+            None,
+        )
+        .status
+        .success()
+    );
+
+    // Confirm annotated and nested tag object OIDs differ from C1 commit OID.
+    let l_initial_oid =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "initial"], lp).stdout)
+            .trim()
+            .to_string();
+    let l_nested_oid =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "nested-initial"], lp).stdout)
+            .trim()
+            .to_string();
+    assert_ne!(
+        l_initial_oid, l_c1,
+        "annotated tag 'initial' OID must differ from C1"
+    );
+    assert_ne!(
+        l_nested_oid, l_initial_oid,
+        "nested tag 'nested-initial' OID must differ from 'initial'"
+    );
+    assert_ne!(
+        l_nested_oid, l_c1,
+        "nested tag 'nested-initial' OID must differ from C1"
+    );
+
+    // Commit 2 (C2) and Commit 3 (C3).
+    for root in [lp, gp] {
+        fs::write(root.join("file.txt"), "v2\n").unwrap();
+        fs::remove_file(root.join("sub/only-v1.txt")).unwrap();
+        fs::write(root.join("extra.txt"), "v2-extra\n").unwrap();
+    }
+    assert_cli_success(&run_libra_command(&["add", "-A"], lp), "libra add C2");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "C2", "--no-verify"], lp),
+        "libra commit C2",
+    );
+    assert!(csr_run_git_bytes(gp, &["add", "-A"], None).status.success());
+    assert!(
+        csr_run_git_bytes(gp, &["commit", "-m", "C2"], None)
+            .status
+            .success()
+    );
+
+    for root in [lp, gp] {
+        fs::write(root.join("file.txt"), "v3\n").unwrap();
+    }
+    assert_cli_success(&run_libra_command(&["add", "-A"], lp), "libra add C3");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "C3", "--no-verify"], lp),
+        "libra commit C3",
+    );
+    assert!(csr_run_git_bytes(gp, &["add", "-A"], None).status.success());
+    assert!(
+        csr_run_git_bytes(gp, &["commit", "-m", "C3"], None)
+            .status
+            .success()
+    );
+
+    for (label, detach_from, tag_name) in [
+        ("annotated tag (TC-2130 / t5150#4)", "HEAD^", "initial"),
+        ("lightweight tag from detached HEAD", "main", "lt-initial"),
+        (
+            "nested annotated tag from detached HEAD",
+            "main",
+            "nested-initial",
+        ),
+    ] {
+        // First detach HEAD (mirroring t5150#3 before #4).
+        assert_cli_success(
+            &run_libra_command(&["checkout", "--detach", detach_from], lp),
+            &format!("{label}: libra detach"),
+        );
+        assert!(
+            csr_run_git_bytes(gp, &["checkout", "--detach", detach_from], None)
+                .status
+                .success(),
+            "{label}: git detach"
+        );
+
+        let l_out = run_libra_command(&["checkout", tag_name], lp);
+        assert_cli_success(&l_out, &format!("{label}: libra checkout {tag_name}"));
+        let g_out = csr_run_git_bytes(gp, &["checkout", tag_name], None);
+        assert!(g_out.status.success(), "{label}: git checkout {tag_name}");
+
+        // HEAD must remain detached and resolve to peeled commit C1.
+        let l_sym = run_libra_command(&["symbolic-ref", "HEAD"], lp);
+        assert!(
+            !l_sym.status.success(),
+            "{label}: HEAD must be detached after checking out tag"
+        );
+        let l_head = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], lp).stdout)
+            .trim()
+            .to_string();
+        let g_head =
+            String::from_utf8_lossy(&csr_run_git_bytes(gp, &["rev-parse", "HEAD"], None).stdout)
+                .trim()
+                .to_string();
+        assert_eq!(l_head, l_c1, "{label}: libra HEAD must peel to C1");
+        assert_eq!(g_head, g_c1, "{label}: git HEAD must peel to C1");
+
+        assert_eq!(
+            csr_worktree_snapshot(lp),
+            csr_worktree_snapshot(gp),
+            "{label}: worktree snapshot must match Git 2.56"
+        );
+        assert_eq!(
+            csr03_libra_index_snapshot(lp),
+            csr03_git_index_snapshot(gp),
+            "{label}: index snapshot must match Git 2.56"
+        );
+
+        // Return to `main` so next sub-case starts from a clean known state.
+        assert_cli_success(&run_libra_command(&["checkout", "main"], lp), "return main");
+        assert!(
+            csr_run_git_bytes(gp, &["checkout", "main"], None)
+                .status
+                .success()
+        );
+    }
+}
+
+/// GIC-08 (#717 / TC-0357 / `t/t2017-checkout-orphan.sh#6`):
+/// verifies `config --default ""` implicit get AND confirms that
+/// `checkout --orphan gamma` and `checkout --orphan eta <start-point>` ignore
+/// `branch.autosetupmerge=always`, point `symbolic-ref HEAD` to the new orphan
+/// ref, and leave `HEAD^` unresolvable on both SQLite and pure-Redb.
+#[test]
+fn issue_717_checkout_orphan_ignores_autosetupmerge_and_config_default() {
+    let libra_repo = tempdir().expect("libra tempdir");
+    let git_repo = tempdir().expect("git tempdir");
+    let lp = libra_repo.path();
+    let gp = git_repo.path();
+
+    init_repo_via_cli(lp);
+    configure_identity_via_cli(lp);
+    assert!(
+        csr_run_git_bytes(gp, &["init", "-b", "main"], None)
+            .status
+            .success()
+    );
+    assert!(
+        csr_run_git_bytes(gp, &["config", "user.name", "Test User"], None)
+            .status
+            .success()
+    );
+    assert!(
+        csr_run_git_bytes(gp, &["config", "user.email", "test@example.com"], None)
+            .status
+            .success()
+    );
+
+    // Commit 1 on `main`, Commit 2 on `alpha`, then return to `main`.
+    for root in [lp, gp] {
+        fs::write(root.join("a.txt"), "c1\n").unwrap();
+    }
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], lp), "libra add c1");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c1", "--no-verify"], lp),
+        "libra commit c1",
+    );
+    assert!(
+        csr_run_git_bytes(gp, &["add", "a.txt"], None)
+            .status
+            .success()
+    );
+    assert!(
+        csr_run_git_bytes(gp, &["commit", "-m", "c1"], None)
+            .status
+            .success()
+    );
+
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-b", "alpha"], lp),
+        "libra branch alpha",
+    );
+    assert!(
+        csr_run_git_bytes(gp, &["checkout", "-b", "alpha"], None)
+            .status
+            .success()
+    );
+    for root in [lp, gp] {
+        fs::write(root.join("a.txt"), "c2\n").unwrap();
+        fs::write(root.join("b.txt"), "alpha\n").unwrap();
+    }
+    assert_cli_success(&run_libra_command(&["add", "."], lp), "libra add c2");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c2", "--no-verify"], lp),
+        "libra commit c2",
+    );
+    assert!(csr_run_git_bytes(gp, &["add", "."], None).status.success());
+    assert!(
+        csr_run_git_bytes(gp, &["commit", "-m", "c2"], None)
+            .status
+            .success()
+    );
+    assert_cli_success(
+        &run_libra_command(&["checkout", "main"], lp),
+        "libra back to main",
+    );
+    assert!(
+        csr_run_git_bytes(gp, &["checkout", "main"], None)
+            .status
+            .success()
+    );
+
+    // Enable `branch.autoSetupMerge=always` (and also verify lowercase
+    // `branch.autosetupmerge` lookup via `config --default ""`).
+    assert_cli_success(
+        &run_libra_command(&["config", "branch.autoSetupMerge", "always"], lp),
+        "libra set branch.autoSetupMerge",
+    );
+    assert!(
+        csr_run_git_bytes(gp, &["config", "branch.autosetupmerge", "always"], None)
+            .status
+            .success()
+    );
+
+    // AC1 positive control: `config --default ""` returns existing value when present.
+    let l_asm = run_libra_command(&["config", "--default", "", "branch.autoSetupMerge"], lp);
+    assert_cli_success(&l_asm, "libra config --default existing key");
+    assert_eq!(String::from_utf8_lossy(&l_asm.stdout), "always\n");
+
+    let assert_orphan_state = |branch: &str| {
+        for key in [
+            format!("branch.{branch}.merge"),
+            format!("branch.{branch}.remote"),
+        ] {
+            let l_cfg = run_libra_command(&["config", "--default", "", &key], lp);
+            assert_cli_success(&l_cfg, &format!("libra config --default '' {key}"));
+            let g_cfg = csr_run_git_bytes(gp, &["config", "--default", "", &key], None);
+            assert!(g_cfg.status.success(), "git config --default '' {key}");
+            assert_eq!(
+                String::from_utf8_lossy(&l_cfg.stdout),
+                "\n",
+                "libra {key} must default to empty line"
+            );
+            assert_eq!(
+                l_cfg.stdout, g_cfg.stdout,
+                "libra config --default '' {key} must match Git"
+            );
+        }
+
+        let l_sym = run_libra_command(&["symbolic-ref", "HEAD"], lp);
+        assert_cli_success(&l_sym, &format!("libra symbolic-ref HEAD ({branch})"));
+        let g_sym = csr_run_git_bytes(gp, &["symbolic-ref", "HEAD"], None);
+        assert!(g_sym.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&l_sym.stdout).trim(),
+            format!("refs/heads/{branch}")
+        );
+        assert_eq!(l_sym.stdout, g_sym.stdout);
+
+        let l_parent = run_libra_command(&["rev-parse", "--verify", "HEAD^"], lp);
+        let g_parent = csr_run_git_bytes(gp, &["rev-parse", "--verify", "HEAD^"], None);
+        assert!(
+            !l_parent.status.success(),
+            "libra rev-parse --verify HEAD^ must fail on unborn {branch}"
+        );
+        assert!(
+            !g_parent.status.success(),
+            "git rev-parse --verify HEAD^ must fail on unborn {branch}"
+        );
+    };
+
+    // AC2/AC3 step 1: `checkout --orphan gamma` (no start-point).
+    assert_cli_success(
+        &run_libra_command(&["checkout", "--orphan", "gamma"], lp),
+        "libra checkout --orphan gamma",
+    );
+    assert!(
+        csr_run_git_bytes(gp, &["checkout", "--orphan", "gamma"], None)
+            .status
+            .success(),
+        "git checkout --orphan gamma"
+    );
+    assert_orphan_state("gamma");
+
+    // AC2/AC3 step 2: return to `main`, then `checkout --orphan eta alpha` (with start-point).
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-f", "main"], lp),
+        "libra checkout -f main",
+    );
+    assert!(
+        csr_run_git_bytes(gp, &["checkout", "-f", "main"], None)
+            .status
+            .success(),
+        "git checkout -f main"
+    );
+    assert_cli_success(
+        &run_libra_command(&["checkout", "--orphan", "eta", "alpha"], lp),
+        "libra checkout --orphan eta alpha",
+    );
+    assert!(
+        csr_run_git_bytes(gp, &["checkout", "--orphan", "eta", "alpha"], None)
+            .status
+            .success(),
+        "git checkout --orphan eta alpha"
+    );
+    assert_orphan_state("eta");
+    assert_eq!(
+        csr_worktree_snapshot(lp),
+        csr_worktree_snapshot(gp),
+        "checkout --orphan eta alpha worktree must match Git"
+    );
+
+    // Positive control: `checkout -b tracked-control alpha` DOES record tracking
+    // under `branch.autosetupmerge=always`, proving only `--orphan` skips it.
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-f", "main"], lp),
+        "libra checkout -f main before positive control",
+    );
+    assert!(
+        csr_run_git_bytes(gp, &["checkout", "-f", "main"], None)
+            .status
+            .success()
+    );
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-b", "tracked-control", "alpha"], lp),
+        "libra checkout -b tracked-control alpha",
+    );
+    assert!(
+        csr_run_git_bytes(gp, &["checkout", "-b", "tracked-control", "alpha"], None)
+            .status
+            .success()
+    );
+    for (key, expected) in [
+        ("branch.tracked-control.merge", "refs/heads/alpha\n"),
+        ("branch.tracked-control.remote", ".\n"),
+    ] {
+        let l_cfg = run_libra_command(&["config", "--default", "", key], lp);
+        assert_cli_success(&l_cfg, &format!("libra config --default '' {key}"));
+        let g_cfg = csr_run_git_bytes(gp, &["config", "--default", "", key], None);
+        assert!(g_cfg.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&l_cfg.stdout),
+            expected,
+            "positive control {key} must be set by branch.autosetupmerge=always"
+        );
+        assert_eq!(l_cfg.stdout, g_cfg.stdout);
+    }
+}
+
+/// CSR2-04 (#702 / TC-0408 / `t/t2024-checkout-dwim.sh#6`): `checkout -p foo`
+/// with multiple remotes carrying `foo` must skip remote-tracking DWIM,
+/// emit zero `^hint: ` lines on stderr, exit 0, and leave `status -uno` clean.
+#[test]
+fn checkout_patch_multiple_remotes_no_dwim_advice_tc0408() {
+    let root = tempdir().expect("csr2-04 root tempdir");
+    let repo_a = root.path().join("repo_a");
+    let repo_b = root.path().join("repo_b");
+    let libra_dir = root.path().join("libra_work");
+    let git_dir = root.path().join("git_work");
+    for d in [&repo_a, &repo_b, &libra_dir, &git_dir] {
+        fs::create_dir_all(d).expect("mkdir");
+    }
+
+    // Remote repo_a: main + branch `foo`
+    csr_init_git_repo(&repo_a);
+    fs::write(repo_a.join("file.txt"), "base\n").expect("write base");
+    assert!(
+        csr_run_git_bytes(&repo_a, &["add", "file.txt"], None)
+            .status
+            .success()
+    );
+    assert!(
+        csr_run_git_bytes(&repo_a, &["commit", "-q", "-m", "base"], None)
+            .status
+            .success()
+    );
+    assert!(
+        csr_run_git_bytes(&repo_a, &["checkout", "-q", "-b", "foo"], None)
+            .status
+            .success()
+    );
+    fs::write(repo_a.join("foo_a.txt"), "a\n").expect("write foo_a");
+    assert!(
+        csr_run_git_bytes(&repo_a, &["add", "foo_a.txt"], None)
+            .status
+            .success()
+    );
+    assert!(
+        csr_run_git_bytes(&repo_a, &["commit", "-q", "-m", "foo_a"], None)
+            .status
+            .success()
+    );
+    assert!(
+        csr_run_git_bytes(&repo_a, &["checkout", "-q", "main"], None)
+            .status
+            .success()
+    );
+
+    // Remote repo_b: main + divergent branch `foo`
+    csr_init_git_repo(&repo_b);
+    fs::write(repo_b.join("file.txt"), "base\n").expect("write base b");
+    assert!(
+        csr_run_git_bytes(&repo_b, &["add", "file.txt"], None)
+            .status
+            .success()
+    );
+    assert!(
+        csr_run_git_bytes(&repo_b, &["commit", "-q", "-m", "base_b"], None)
+            .status
+            .success()
+    );
+    assert!(
+        csr_run_git_bytes(&repo_b, &["checkout", "-q", "-b", "foo"], None)
+            .status
+            .success()
+    );
+    fs::write(repo_b.join("foo_b.txt"), "b\n").expect("write foo_b");
+    assert!(
+        csr_run_git_bytes(&repo_b, &["add", "foo_b.txt"], None)
+            .status
+            .success()
+    );
+    assert!(
+        csr_run_git_bytes(&repo_b, &["commit", "-q", "-m", "foo_b"], None)
+            .status
+            .success()
+    );
+    assert!(
+        csr_run_git_bytes(&repo_b, &["checkout", "-q", "main"], None)
+            .status
+            .success()
+    );
+
+    // Set up Libra working repo with both remotes fetched and `main` checked out.
+    init_repo_via_cli(&libra_dir);
+    configure_identity_via_cli(&libra_dir);
+    assert_cli_success(
+        &run_libra_command(
+            &["remote", "add", "repo_a", &repo_a.to_string_lossy()],
+            &libra_dir,
+        ),
+        "remote add repo_a",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["remote", "add", "repo_b", &repo_b.to_string_lossy()],
+            &libra_dir,
+        ),
+        "remote add repo_b",
+    );
+    assert_cli_success(
+        &run_libra_command(&["fetch", "repo_a"], &libra_dir),
+        "fetch repo_a",
+    );
+    assert_cli_success(
+        &run_libra_command(&["fetch", "repo_b"], &libra_dir),
+        "fetch repo_b",
+    );
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-b", "main", "repo_a/main"], &libra_dir),
+        "checkout -b main repo_a/main",
+    );
+
+    // Set up matching Git 2.56.0 repo for parity comparison.
+    csr_init_git_repo(&git_dir);
+    assert!(
+        csr_run_git_bytes(
+            &git_dir,
+            &["remote", "add", "repo_a", &repo_a.to_string_lossy()],
+            None
+        )
+        .status
+        .success()
+    );
+    assert!(
+        csr_run_git_bytes(
+            &git_dir,
+            &["remote", "add", "repo_b", &repo_b.to_string_lossy()],
+            None
+        )
+        .status
+        .success()
+    );
+    assert!(
+        csr_run_git_bytes(&git_dir, &["fetch", "repo_a"], None)
+            .status
+            .success()
+    );
+    assert!(
+        csr_run_git_bytes(&git_dir, &["fetch", "repo_b"], None)
+            .status
+            .success()
+    );
+    assert!(
+        csr_run_git_bytes(
+            &git_dir,
+            &["checkout", "-q", "-b", "main", "repo_a/main"],
+            None
+        )
+        .status
+        .success()
+    );
+
+    // Case 1: `foo` absent from index (exact t2024#6 scenario).
+    let g_out = csr_run_git_bytes(&git_dir, &["checkout", "-p", "foo"], Some(b""));
+    let l_out = run_libra_command_with_stdin(&["checkout", "-p", "foo"], &libra_dir, "");
+    assert_eq!(
+        l_out.status.code(),
+        g_out.status.code(),
+        "exit code must match Git (0)"
+    );
+    assert_cli_success(&l_out, "libra checkout -p foo must exit 0");
+    let l_stderr = String::from_utf8_lossy(&l_out.stderr);
+    assert!(
+        !l_stderr
+            .lines()
+            .any(|line| line.starts_with("hint: ") || line.starts_with("Hint:")),
+        "checkout -p foo must emit zero hint lines, got:\n{l_stderr}"
+    );
+    assert_eq!(
+        csr_libra_head_sym(&libra_dir).as_deref(),
+        Some("refs/heads/main"),
+        "HEAD must stay on main"
+    );
+    let status = run_libra_command(&["status", "-uno", "--porcelain"], &libra_dir);
+    assert_cli_success(&status, "status -uno --porcelain");
+    assert!(
+        String::from_utf8_lossy(&status.stdout).trim().is_empty(),
+        "status -uno must remain clean, got: {}",
+        String::from_utf8_lossy(&status.stdout)
+    );
+
+    // Case 2: `foo` present as a tracked file in index -> still skips DWIM cleanly.
+    fs::write(libra_dir.join("foo"), "local-foo\n").expect("write foo");
+    assert_cli_success(&run_libra_command(&["add", "foo"], &libra_dir), "add foo");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "track foo", "--no-verify"], &libra_dir),
+        "commit foo",
+    );
+    let l_out_tracked = run_libra_command_with_stdin(&["checkout", "-p", "foo"], &libra_dir, "");
+    assert_cli_success(&l_out_tracked, "checkout -p foo when tracked must exit 0");
+    let stderr_tracked = String::from_utf8_lossy(&l_out_tracked.stderr);
+    assert!(
+        !stderr_tracked
+            .lines()
+            .any(|line| line.starts_with("hint: ") || line.starts_with("Hint:")),
+        "checkout -p foo (tracked) must emit zero hint lines, got:\n{stderr_tracked}"
+    );
+}
+
+/// CSR2-11 (#721 / TC-0407 / `t/t2024-checkout-dwim.sh#5`): multi-remote DWIM
+/// emits lowercase `^hint: ` advice by default (referencing `checkout --track`),
+/// suppresses all hint lines when `advice.checkoutAmbiguousRemoteBranchName=false`
+/// (via `-c` or persistent config), and keeps `--json` clean.
+#[test]
+fn dwim_ambiguous_remote_advice_config_tc0407() {
+    let root = tempdir().expect("csr2-11 root tempdir");
+    let o1_dir = root.path().join("repo_a");
+    let o2_dir = root.path().join("repo_b");
+    let r_dir = root.path().join("repo");
+    for d in [&o1_dir, &o2_dir, &r_dir] {
+        fs::create_dir_all(d).expect("mkdir");
+    }
+
+    for (dir, content) in [(&o1_dir, "a\n"), (&o2_dir, "b\n")] {
+        csr_init_git_repo(dir);
+        fs::write(dir.join("base.txt"), "base\n").expect("write base");
+        assert!(
+            csr_run_git_bytes(dir, &["add", "base.txt"], None)
+                .status
+                .success()
+        );
+        assert!(
+            csr_run_git_bytes(dir, &["commit", "-q", "-m", "base"], None)
+                .status
+                .success()
+        );
+        assert!(
+            csr_run_git_bytes(dir, &["checkout", "-q", "-b", "foo"], None)
+                .status
+                .success()
+        );
+        fs::write(dir.join("foo.txt"), content).expect("write foo");
+        assert!(
+            csr_run_git_bytes(dir, &["add", "foo.txt"], None)
+                .status
+                .success()
+        );
+        assert!(
+            csr_run_git_bytes(dir, &["commit", "-q", "-m", "foo"], None)
+                .status
+                .success()
+        );
+        assert!(
+            csr_run_git_bytes(dir, &["checkout", "-q", "main"], None)
+                .status
+                .success()
+        );
+    }
+
+    init_repo_via_cli(&r_dir);
+    configure_identity_via_cli(&r_dir);
+    assert_cli_success(
+        &run_libra_command(
+            &["remote", "add", "repo_a", &o1_dir.to_string_lossy()],
+            &r_dir,
+        ),
+        "remote add repo_a",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["remote", "add", "repo_b", &o2_dir.to_string_lossy()],
+            &r_dir,
+        ),
+        "remote add repo_b",
+    );
+    assert_cli_success(
+        &run_libra_command(&["fetch", "repo_a"], &r_dir),
+        "fetch repo_a",
+    );
+    assert_cli_success(
+        &run_libra_command(&["fetch", "repo_b"], &r_dir),
+        "fetch repo_b",
+    );
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-b", "main", "repo_a/main"], &r_dir),
+        "checkout -b main repo_a/main",
+    );
+
+    let before = csr_libra_snapshot(&r_dir);
+
+    // AC1: default (unset) emits error + lowercase `^hint: ` advice mentioning `checkout --track`.
+    let out_default = run_libra_command(&["checkout", "foo"], &r_dir);
+    assert!(
+        !out_default.status.success(),
+        "AC1 default checkout foo must fail"
+    );
+    let stderr_default = String::from_utf8_lossy(&out_default.stderr);
+    assert!(
+        stderr_default.contains("'foo' matched multiple (2) remote tracking branches"),
+        "AC1 missing count wording:\n{stderr_default}"
+    );
+    assert!(
+        stderr_default
+            .lines()
+            .any(|line| line.starts_with("hint: ")),
+        "AC1 must emit lowercase '^hint: ' line:\n{stderr_default}"
+    );
+    assert!(
+        stderr_default
+            .lines()
+            .any(|line| line.starts_with("hint: ") && line.contains("checkout --track")),
+        "AC1 hint must mention 'checkout --track':\n{stderr_default}"
+    );
+    assert_eq!(csr_libra_snapshot(&r_dir), before, "AC1 repo unchanged");
+
+    // AC2a: `-c advice.checkoutAmbiguousRemoteBranchName=false` suppresses all hint lines.
+    let out_cli_false = run_libra_command(
+        &[
+            "-c",
+            "advice.checkoutAmbiguousRemoteBranchName=false",
+            "checkout",
+            "foo",
+        ],
+        &r_dir,
+    );
+    assert!(!out_cli_false.status.success(), "AC2a must still fail");
+    let stderr_cli_false = String::from_utf8_lossy(&out_cli_false.stderr);
+    assert!(
+        stderr_cli_false.contains("'foo' matched multiple (2) remote tracking branches"),
+        "AC2a must still emit ambiguity error:\n{stderr_cli_false}"
+    );
+    assert!(
+        !stderr_cli_false
+            .lines()
+            .any(|line| line.starts_with("hint: ") || line.starts_with("Hint:")),
+        "AC2a must emit zero hint lines:\n{stderr_cli_false}"
+    );
+    assert_eq!(csr_libra_snapshot(&r_dir), before, "AC2a repo unchanged");
+
+    // AC3: `--json` stays valid JSON with no stray `hint:` text leaking into stdout/stderr.
+    let out_json = run_libra_command(&["--json", "checkout", "foo"], &r_dir);
+    assert!(!out_json.status.success(), "AC3 --json must fail");
+    assert!(
+        out_json.stdout.is_empty(),
+        "AC3 --json stdout must stay empty on error"
+    );
+    let json_stderr = String::from_utf8_lossy(&out_json.stderr);
+    let parsed: serde_json::Value = serde_json::from_str(json_stderr.trim())
+        .unwrap_or_else(|e| panic!("AC3 stderr must be valid JSON, got:\n{json_stderr}\nerr={e}"));
+    assert_eq!(parsed["ok"], false);
+    assert_eq!(parsed["error_code"], "LBR-CONFLICT-002");
+
+    // AC2b: persistent config `advice.checkoutAmbiguousRemoteBranchName=false` suppresses hints
+    // in both human and JSON modes.
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "config",
+                "set",
+                "advice.checkoutAmbiguousRemoteBranchName",
+                "false",
+            ],
+            &r_dir,
+        ),
+        "set advice config false",
+    );
+    let out_cfg_false = run_libra_command(&["checkout", "foo"], &r_dir);
+    assert!(!out_cfg_false.status.success(), "AC2b must still fail");
+    let stderr_cfg_false = String::from_utf8_lossy(&out_cfg_false.stderr);
+    assert!(
+        stderr_cfg_false.contains("'foo' matched multiple (2) remote tracking branches"),
+        "AC2b must emit error:\n{stderr_cfg_false}"
+    );
+    assert!(
+        !stderr_cfg_false
+            .lines()
+            .any(|line| line.starts_with("hint: ") || line.starts_with("Hint:")),
+        "AC2b must emit zero hint lines:\n{stderr_cfg_false}"
+    );
+    let out_json_false = run_libra_command(&["--json", "checkout", "foo"], &r_dir);
+    let json_false_stderr = String::from_utf8_lossy(&out_json_false.stderr);
+    let parsed_false: serde_json::Value = serde_json::from_str(json_false_stderr.trim())
+        .unwrap_or_else(|e| panic!("AC3 false JSON parse failed:\n{json_false_stderr}\nerr={e}"));
+    assert!(
+        parsed_false.get("hints").is_none()
+            || parsed_false["hints"]
+                .as_array()
+                .is_some_and(|arr| arr.is_empty()),
+        "JSON hints must be omitted when advice=false, got: {parsed_false}"
+    );
+
+    // Invalid boolean config value fails closed with exit 128.
+    let out_bad = run_libra_command(
+        &[
+            "-c",
+            "advice.checkoutAmbiguousRemoteBranchName=bogus",
+            "checkout",
+            "foo",
+        ],
+        &r_dir,
+    );
+    assert_eq!(out_bad.status.code(), Some(128));
+}
+
+/// CFP-05 (#719 / TC-0389 / `t/t2015-checkout-unborn.sh#4`): from an unborn
+/// HEAD, `checkout -b/-B <new> <start-point>` succeeds when staged entries
+/// match `<start-point>` identically, and fails closed (`LBR-CONFLICT-002`)
+/// when staged entries differ or an untracked file collides.
+#[test]
+fn checkout_unborn_create_branch_matching_index_tc0389() {
+    let root = tempdir().expect("cfp-05 root tempdir");
+    let parent = root.path().join("parent");
+    fs::create_dir_all(&parent).expect("mkdir parent");
+    init_repo_via_cli(&parent);
+    configure_identity_via_cli(&parent);
+    fs::write(parent.join("file"), "content\n").expect("write file");
+    assert_cli_success(
+        &run_libra_command(&["add", "file"], &parent),
+        "parent add file",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "initial", "--no-verify"], &parent),
+        "parent commit",
+    );
+    let parent_oid = csr_libra_rev_parse(&parent, "HEAD");
+
+    let make_unborn_child = |name: &str| {
+        let dir = root.path().join(name);
+        fs::create_dir_all(&dir).expect("mkdir child");
+        init_repo_via_cli(&dir);
+        configure_identity_via_cli(&dir);
+        assert_cli_success(
+            &run_libra_command(&["fetch", &parent.to_string_lossy(), "main:origin"], &dir),
+            "fetch parent main:origin",
+        );
+        dir
+    };
+
+    // AC1 & AC3: `checkout -b new origin` with identical staged file succeeds.
+    {
+        let child = make_unborn_child("child_b");
+        fs::write(child.join("file"), "content\n").expect("write matching file");
+        assert_cli_success(
+            &run_libra_command(&["add", "file"], &child),
+            "stage matching file",
+        );
+
+        let out = run_libra_command(&["checkout", "-b", "new", "origin"], &child);
+        assert_cli_success(&out, "AC1 checkout -b new origin");
+        assert_eq!(
+            csr_libra_head_sym(&child).as_deref(),
+            Some("refs/heads/new")
+        );
+        assert_eq!(csr_libra_rev_parse(&child, "HEAD"), parent_oid);
+        assert_eq!(
+            fs::read_to_string(child.join("file")).expect("read file"),
+            "content\n"
+        );
+        let status = run_libra_command(&["status", "--porcelain"], &child);
+        assert_cli_success(&status, "status clean after checkout -b");
+        assert!(
+            String::from_utf8_lossy(&status.stdout).trim().is_empty(),
+            "status must be clean, got: {}",
+            String::from_utf8_lossy(&status.stdout)
+        );
+    }
+
+    // AC1 (-B variant): `checkout -B new origin` with identical staged file succeeds.
+    {
+        let child = make_unborn_child("child_big_b");
+        fs::write(child.join("file"), "content\n").expect("write matching file");
+        assert_cli_success(
+            &run_libra_command(&["add", "file"], &child),
+            "stage matching file",
+        );
+
+        let out = run_libra_command(&["checkout", "-B", "new", "origin"], &child);
+        assert_cli_success(&out, "AC1 checkout -B new origin");
+        assert_eq!(
+            csr_libra_head_sym(&child).as_deref(),
+            Some("refs/heads/new")
+        );
+        assert_eq!(csr_libra_rev_parse(&child, "HEAD"), parent_oid);
+    }
+
+    // AC2a: differing staged file fails closed with LBR-CONFLICT-002 and leaves HEAD unborn.
+    {
+        let child = make_unborn_child("child_diff");
+        fs::write(child.join("file"), "different\n").expect("write differing file");
+        assert_cli_success(
+            &run_libra_command(&["add", "file"], &child),
+            "stage differing file",
+        );
+
+        let out = run_libra_command(&["checkout", "-b", "new", "origin"], &child);
+        assert!(
+            !out.status.success(),
+            "AC2a differing staged entry must fail"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("Error-Code: LBR-CONFLICT-002"),
+            "AC2a expected LBR-CONFLICT-002, got:\n{stderr}"
+        );
+        assert!(
+            !run_libra_command(&["show-ref", "--verify", "refs/heads/new"], &child)
+                .status
+                .success(),
+            "AC2a must not create branch new"
+        );
+        assert_eq!(
+            fs::read_to_string(child.join("file")).expect("read file"),
+            "different\n"
+        );
+        assert!(
+            !run_libra_command(&["rev-parse", "--verify", "HEAD"], &child)
+                .status
+                .success(),
+            "AC2a HEAD must remain unborn"
+        );
+    }
+
+    // AC2b: untracked file colliding with start-point fails closed with LBR-CONFLICT-002.
+    {
+        let child = make_unborn_child("child_untracked");
+        fs::write(child.join("file"), "content\n").expect("write untracked file");
+
+        let out = run_libra_command(&["checkout", "-b", "new", "origin"], &child);
+        assert!(!out.status.success(), "AC2b untracked overwrite must fail");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("Error-Code: LBR-CONFLICT-002"),
+            "AC2b expected LBR-CONFLICT-002, got:\n{stderr}"
+        );
+        assert!(
+            !run_libra_command(&["show-ref", "--verify", "refs/heads/new"], &child)
+                .status
+                .success(),
+            "AC2b must not create branch new"
+        );
+        assert_eq!(
+            fs::read_to_string(child.join("file")).expect("read untracked file"),
+            "content\n"
+        );
+    }
+}
+
+/// CSR2-12 (#723 / AC1, AC3): same-commit `checkout -B`, `checkout --detach`,
+/// and `checkout -b` preserve staged additions, staged modifications, staged
+/// deletions (including `rm --cached`), unstaged edits, and staged D/F
+/// replacements, while still rejecting unmerged index stages 1..=3.
+#[test]
+fn checkout_same_commit_preserves_staged_and_unstaged() {
+    let repo = tempdir().expect("csr2-12 same-commit tempdir");
+    let p = repo.path();
+    init_repo_via_cli(p);
+    configure_identity_via_cli(p);
+    fs::create_dir_all(p.join("dir")).expect("mkdir dir");
+    fs::write(p.join("a.txt"), "a0\n").expect("write a");
+    fs::write(p.join("b.txt"), "b0\n").expect("write b");
+    fs::write(p.join("c.txt"), "c0\n").expect("write c");
+    fs::write(p.join("dir/f.txt"), "f0\n").expect("write dir/f");
+    assert_cli_success(&run_libra_command(&["add", "."], p), "add initial");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c0", "--no-verify"], p),
+        "commit c0",
+    );
+    let c0 = csr_libra_rev_parse(p, "HEAD");
+
+    // Stage add, modify, delete, cached-delete, plus an unstaged modification.
+    fs::write(p.join("added.txt"), "new\n").expect("write added");
+    assert_cli_success(&run_libra_command(&["add", "added.txt"], p), "stage added");
+    fs::write(p.join("a.txt"), "a1\n").expect("modify a");
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], p), "stage a");
+    assert_cli_success(&run_libra_command(&["rm", "b.txt"], p), "rm b");
+    assert_cli_success(
+        &run_libra_command(&["rm", "--cached", "c.txt"], p),
+        "rm --cached c",
+    );
+    fs::write(p.join("dir/f.txt"), "f-unstaged\n").expect("dirty dir/f");
+
+    // 1. Same-commit `checkout -B testing main`
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-B", "testing", "main"], p),
+        "same-commit checkout -B testing main",
+    );
+    assert_eq!(csr_libra_head_sym(p).as_deref(), Some("refs/heads/testing"));
+    assert_eq!(csr_libra_rev_parse(p, "HEAD"), c0);
+
+    // 2. Same-commit `checkout --detach HEAD`
+    assert_cli_success(
+        &run_libra_command(&["checkout", "--detach", "HEAD"], p),
+        "same-commit checkout --detach HEAD",
+    );
+    assert_eq!(csr_libra_head_sym(p), None);
+    assert_eq!(csr_libra_rev_parse(p, "HEAD"), c0);
+
+    // 3. Same-commit `checkout -b fresh HEAD`
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-b", "fresh", "HEAD"], p),
+        "same-commit checkout -b fresh HEAD",
+    );
+    assert_eq!(csr_libra_head_sym(p).as_deref(), Some("refs/heads/fresh"));
+
+    // All staged and unstaged edits must survive intact.
+    let status = run_libra_command(&["status", "--porcelain"], p);
+    assert_cli_success(&status, "status after same-commit transitions");
+    let st = String::from_utf8_lossy(&status.stdout);
+    assert!(st.contains("M  a.txt"), "staged mod a.txt lost:\n{st}");
+    assert!(
+        st.contains("A  added.txt"),
+        "staged add added.txt lost:\n{st}"
+    );
+    assert!(st.contains("D  b.txt"), "staged del b.txt lost:\n{st}");
+    assert!(st.contains("?? c.txt"), "cached del c.txt lost:\n{st}");
+    assert!(
+        st.contains(" M dir/f.txt"),
+        "unstaged dir/f.txt lost:\n{st}"
+    );
+    let cached_diff = run_libra_command(&["diff", "--cached", "--name-status"], p);
+    assert_cli_success(&cached_diff, "diff --cached --name-status");
+    let cached_str = String::from_utf8_lossy(&cached_diff.stdout);
+    assert!(
+        cached_str.contains("D\tc.txt"),
+        "cached del c.txt must remain staged deleted in index:\n{cached_str}"
+    );
+    assert_eq!(fs::read_to_string(p.join("c.txt")).expect("read c"), "c0\n");
+
+    // 4. Staged D/F replacement on same-commit `checkout -B`
+    assert_cli_success(&run_libra_command(&["reset", "--hard", &c0], p), "reset c0");
+    assert_cli_success(&run_libra_command(&["rm", "-r", "dir"], p), "rm -r dir");
+    fs::write(p.join("dir"), "now-a-file\n").expect("write file dir");
+    assert_cli_success(&run_libra_command(&["add", "dir"], p), "stage file dir");
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-B", "df-test", &c0], p),
+        "same-commit checkout -B with staged D/F",
+    );
+    assert_eq!(
+        fs::read_to_string(p.join("dir")).expect("read dir file"),
+        "now-a-file\n"
+    );
+
+    // 5. Unmerged stages 1..=3 are STILL rejected even on same-commit `checkout --detach`.
+    assert_cli_success(
+        &run_libra_command(&["reset", "--hard", &c0], p),
+        "reset for unmerged",
+    );
+    let blob_id = String::from_utf8_lossy(
+        &run_libra_command_with_stdin(&["hash-object", "-w", "--stdin"], p, "conflict\n").stdout,
+    )
+    .trim()
+    .to_string();
+    let idx_spec = format!(
+        "100644 {blob_id} 1\ta.txt\n100644 {blob_id} 2\ta.txt\n100644 {blob_id} 3\ta.txt\n"
+    );
+    assert_cli_success(
+        &run_libra_command_with_stdin(&["update-index", "--index-info"], p, &idx_spec),
+        "inject unmerged stages",
+    );
+    let unmerged_out = run_libra_command(&["checkout", "--detach", &c0], p);
+    assert!(
+        !unmerged_out.status.success(),
+        "unmerged stages must still block same-commit checkout --detach"
+    );
+}
+
+/// CSR2-12 (#723 / AC2): `t/t6433-merge-toplevel.sh#13-#15` (`TC-2023`/`2024`/`2026`)
+/// and `t/t3420-rebase-autostash.sh#51` (`TC-2506`): unrelated unstaged edits on
+/// files identical between HEAD and target are preserved by `checkout -B`/`-b`,
+/// while conflicting unstaged edits are refused.
+#[test]
+fn checkout_b_preserves_unrelated_unstaged_t6433_t3420() {
+    let repo = tempdir().expect("csr2-12 t6433/t3420 tempdir");
+    let p = repo.path();
+    init_repo_via_cli(p);
+    configure_identity_via_cli(p);
+
+    fs::write(p.join("file0"), "base0\n").expect("write file0");
+    fs::write(p.join("other.txt"), "other0\n").expect("write other0");
+    assert_cli_success(&run_libra_command(&["add", "."], p), "add base");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "base", "--no-verify"], p),
+        "commit base",
+    );
+
+    // Branch `two` changes only `other.txt`, leaving `file0` identical.
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-b", "two"], p),
+        "checkout -b two",
+    );
+    fs::write(p.join("other.txt"), "other-two\n").expect("write other-two");
+    assert_cli_success(
+        &run_libra_command(&["add", "other.txt"], p),
+        "add other-two",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "two", "--no-verify"], p),
+        "commit two",
+    );
+    let two_oid = csr_libra_rev_parse(p, "HEAD");
+
+    // Switch back to `main` and advance with an unrelated file.
+    assert_cli_success(
+        &run_libra_command(&["checkout", "main"], p),
+        "checkout main",
+    );
+    fs::write(p.join("main_only.txt"), "m\n").expect("write main_only");
+    assert_cli_success(
+        &run_libra_command(&["add", "main_only.txt"], p),
+        "add main_only",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "main1", "--no-verify"], p),
+        "commit main1",
+    );
+
+    // Unstaged edit to `file0` (identical in main & two).
+    fs::write(p.join("file0"), "local-edit\n").expect("dirty file0");
+
+    // t3420#51 (`TC-2506`): `checkout -b not-the-feature-branch two` preserves `file0`.
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-b", "not-the-feature-branch", "two"], p),
+        "checkout -b preserves unrelated unstaged file0",
+    );
+    assert_eq!(csr_libra_rev_parse(p, "HEAD"), two_oid);
+    assert_eq!(
+        fs::read_to_string(p.join("file0")).expect("read file0"),
+        "local-edit\n"
+    );
+    let st1 =
+        String::from_utf8_lossy(&run_libra_command(&["status", "--short"], p).stdout).into_owned();
+    assert!(st1.contains(" M file0"), "expected ' M file0', got:\n{st1}");
+
+    // t6433#13-#15 (`TC-2023`/`2024`/`2026`): `checkout -B main two` preserves `file0`.
+    assert_cli_success(
+        &run_libra_command(&["checkout", "main"], p),
+        "switch back to main preserving file0",
+    );
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-B", "main", "two"], p),
+        "checkout -B main two preserves unrelated unstaged file0",
+    );
+    assert_eq!(csr_libra_rev_parse(p, "refs/heads/main"), two_oid);
+    assert_eq!(
+        fs::read_to_string(p.join("file0")).expect("read file0"),
+        "local-edit\n"
+    );
+
+    // Genuinely conflicting unstaged edit (`other.txt` differs between commits) is STILL refused.
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-b", "three"], p),
+        "checkout -b three",
+    );
+    fs::write(p.join("other.txt"), "other-three\n").expect("write other-three");
+    assert_cli_success(
+        &run_libra_command(&["add", "other.txt"], p),
+        "add other-three",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "three", "--no-verify"], p),
+        "commit three",
+    );
+    fs::write(p.join("other.txt"), "conflicting-local\n").expect("dirty other.txt");
+    let bad = run_libra_command(&["checkout", "-B", "main", "two"], p);
+    assert!(
+        !bad.status.success(),
+        "conflicting unstaged edit must be refused"
+    );
+    assert!(
+        String::from_utf8_lossy(&bad.stderr).contains("Error-Code: LBR-CONFLICT-002"),
+        "expected LBR-CONFLICT-002, got:\n{}",
+        String::from_utf8_lossy(&bad.stderr)
+    );
+}
+
+/// CSR2-10 (#720 / AC2): `TC-0403` (`checkout -B <branch> <rev>...`),
+/// `TC-2284`/`2416` (`checkout -b <branch> <rev>^`), and `TC-2318..2320`
+/// (`checkout -b/-B <branch> <tag>` after deleting branch `<branch>` while tag
+/// `<branch>` remains), verified against Git 2.56.0.
+#[test]
+fn checkout_b_threedot_caret_and_tag_startpoints_tc0403_tc2284_tc2318() {
+    let root = tempdir().expect("csr2-10 checkout startpoints tempdir");
+    let lp = root.path().join("libra");
+    let gp = root.path().join("git");
+    fs::create_dir_all(&lp).expect("mkdir lp");
+    fs::create_dir_all(&gp).expect("mkdir gp");
+
+    init_repo_via_cli(&lp);
+    configure_identity_via_cli(&lp);
+    csr_init_git_repo(&gp);
+
+    // Build identical Y-history + tag in both Libra and Git.
+    let commit_both = |file: &str, content: &str, msg: &str| {
+        fs::write(lp.join(file), content).expect("write l");
+        assert_cli_success(&run_libra_command(&["add", file], &lp), "l add");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", msg, "--no-verify"], &lp),
+            "l commit",
+        );
+        fs::write(gp.join(file), content).expect("write g");
+        assert!(
+            csr_run_git_bytes(&gp, &["add", file], None)
+                .status
+                .success()
+        );
+        assert!(
+            csr_run_git_bytes(&gp, &["commit", "-q", "-m", msg], None)
+                .status
+                .success()
+        );
+    };
+
+    commit_both("a.txt", "c0\n", "C0");
+    let l_c0 = csr_libra_rev_parse(&lp, "HEAD");
+    let g_c0 = csr_git_rev_parse(&gp, "HEAD");
+
+    commit_both("a.txt", "c1\n", "C1");
+    let l_c1 = csr_libra_rev_parse(&lp, "HEAD");
+    let g_c1 = csr_git_rev_parse(&gp, "HEAD");
+
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-b", "topic"], &lp),
+        "l branch topic",
+    );
+    assert!(
+        csr_run_git_bytes(&gp, &["checkout", "-q", "-b", "topic"], None)
+            .status
+            .success()
+    );
+    commit_both("t.txt", "t1\n", "T1");
+    let l_t1 = csr_libra_rev_parse(&lp, "HEAD");
+    let g_t1 = csr_git_rev_parse(&gp, "HEAD");
+
+    assert_cli_success(&run_libra_command(&["checkout", "main"], &lp), "l main");
+    assert!(
+        csr_run_git_bytes(&gp, &["checkout", "-q", "main"], None)
+            .status
+            .success()
+    );
+    commit_both("m.txt", "m1\n", "M1");
+
+    // 1. TC-0403 (`t2018#13`): `checkout -B reset-base topic...` lands on merge-base C1.
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-B", "reset-base", "topic..."], &lp),
+        "l checkout -B reset-base topic...",
+    );
+    assert!(
+        csr_run_git_bytes(&gp, &["checkout", "-B", "reset-base", "topic..."], None)
+            .status
+            .success(),
+        "g checkout -B reset-base topic..."
+    );
+    assert_eq!(csr_libra_rev_parse(&lp, "HEAD"), l_c1);
+    assert_eq!(csr_git_rev_parse(&gp, "HEAD"), g_c1);
+    assert_eq!(csr_worktree_snapshot(&lp), csr_worktree_snapshot(&gp));
+
+    // 2. TC-2284/2416 (`t3400#6/#14`): `checkout -b parent-branch main^` lands on C1;
+    //    `checkout -b grand-branch main~2` / `C1^` lands on C0.
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-b", "parent-branch", "main^"], &lp),
+        "l checkout -b parent-branch main^",
+    );
+    assert!(
+        csr_run_git_bytes(&gp, &["checkout", "-b", "parent-branch", "main^"], None)
+            .status
+            .success()
+    );
+    assert_eq!(csr_libra_rev_parse(&lp, "HEAD"), l_c1);
+    assert_eq!(csr_git_rev_parse(&gp, "HEAD"), g_c1);
+
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-b", "root-branch", "parent-branch^"], &lp),
+        "l checkout -b root-branch parent-branch^",
+    );
+    assert!(
+        csr_run_git_bytes(
+            &gp,
+            &["checkout", "-b", "root-branch", "parent-branch^"],
+            None
+        )
+        .status
+        .success()
+    );
+    assert_eq!(csr_libra_rev_parse(&lp, "HEAD"), l_c0);
+    assert_eq!(csr_git_rev_parse(&gp, "HEAD"), g_c0);
+
+    // 3. TC-2318..2320 (`t3400#22/#23/#24`): create tag `topic`, delete branch `topic`,
+    //    then `checkout -b topic topic` and `checkout -B topic topic` resolve the tag.
+    assert_cli_success(
+        &run_libra_command(&["tag", "topic", "topic"], &lp),
+        "l tag topic",
+    );
+    assert!(
+        csr_run_git_bytes(&gp, &["tag", "topic", "topic"], None)
+            .status
+            .success()
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "-D", "topic"], &lp),
+        "l branch -D topic",
+    );
+    assert!(
+        csr_run_git_bytes(&gp, &["branch", "-D", "topic"], None)
+            .status
+            .success()
+    );
+
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-b", "topic", "topic"], &lp),
+        "l checkout -b topic topic (from tag)",
+    );
+    assert!(
+        csr_run_git_bytes(&gp, &["checkout", "-b", "topic", "topic"], None)
+            .status
+            .success()
+    );
+    assert_eq!(csr_libra_rev_parse(&lp, "HEAD"), l_t1);
+    assert_eq!(csr_git_rev_parse(&gp, "HEAD"), g_t1);
+
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-B", "topic", "refs/tags/topic"], &lp),
+        "l checkout -B topic refs/tags/topic",
+    );
+    assert!(
+        csr_run_git_bytes(&gp, &["checkout", "-B", "topic", "refs/tags/topic"], None)
+            .status
+            .success()
+    );
+    assert_eq!(csr_libra_rev_parse(&lp, "HEAD"), l_t1);
+    assert_eq!(csr_git_rev_parse(&gp, "HEAD"), g_t1);
+}
+
+#[test]
+fn rbt04_checkout_without_refs_heads_prefix_tc0347() {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-b", "branch1"], root),
+        "checkout -b branch1",
+    );
+    std::fs::write(root.join("b1.txt"), "branch1\n").expect("write b1");
+    assert_cli_success(&run_libra_command(&["add", "b1.txt"], root), "add b1");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "branch1 commit", "--no-verify"], root),
+        "commit b1",
+    );
+    let b1_oid = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], root).stdout)
+        .trim()
+        .to_string();
+    assert_cli_success(
+        &run_libra_command(
+            &["update-ref", "refs/remotes/origin/branch1", &b1_oid],
+            root,
+        ),
+        "seed origin/branch1",
+    );
+    assert_cli_success(
+        &run_libra_command(&["update-ref", "refs/custom_branch", &b1_oid], root),
+        "seed refs/custom_branch",
+    );
+    assert_cli_success(
+        &run_libra_command(&["checkout", "main"], root),
+        "checkout main",
+    );
+    let main_oid = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], root).stdout)
+        .trim()
+        .to_string();
+
+    // 1. t2018#2: `refs/heads/a-branch -> refs/remotes/origin/branch1`, repeated `checkout -f a-branch`.
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "symbolic-ref",
+                "refs/heads/a-branch",
+                "refs/remotes/origin/branch1",
+            ],
+            root,
+        ),
+        "symbolic-ref a-branch",
+    );
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-f", "a-branch"], root),
+        "1st checkout -f a-branch",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], root).stdout).trim(),
+        b1_oid
+    );
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-f", "a-branch"], root),
+        "2nd checkout -f a-branch",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], root).stdout).trim(),
+        b1_oid
+    );
+
+    // 2. Multi-hop symbolic branch chain: `refs/heads/chained -> refs/heads/a-branch -> refs/remotes/origin/branch1`.
+    assert_cli_success(
+        &run_libra_command(&["checkout", "main"], root),
+        "back to main",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["symbolic-ref", "refs/heads/chained", "refs/heads/a-branch"],
+            root,
+        ),
+        "symbolic-ref chained",
+    );
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-f", "chained"], root),
+        "checkout -f chained",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], root).stdout).trim(),
+        b1_oid
+    );
+
+    // 3. Direct ref without `refs/heads/` prefix: `checkout custom_branch` and `checkout refs/custom_branch`.
+    assert_cli_success(
+        &run_libra_command(&["checkout", "main"], root),
+        "return to main",
+    );
+    assert_cli_success(
+        &run_libra_command(&["checkout", "custom_branch"], root),
+        "checkout custom_branch (refs/custom_branch)",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], root).stdout).trim(),
+        b1_oid
+    );
+    assert_cli_success(
+        &run_libra_command(&["checkout", "main"], root),
+        "return to main before refs/custom_branch",
+    );
+    assert_cli_success(
+        &run_libra_command(&["checkout", "refs/custom_branch"], root),
+        "checkout refs/custom_branch",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], root).stdout).trim(),
+        b1_oid
+    );
+
+    // 4. Non-`refs/heads/*` HEAD (`symbolic-ref HEAD refs/custom_branch`), then `checkout main` and `checkout -b from-nonheads`.
+    assert_cli_success(
+        &run_libra_command(&["symbolic-ref", "HEAD", "refs/custom_branch"], root),
+        "symbolic-ref HEAD refs/custom_branch",
+    );
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-b", "from-nonheads"], root),
+        "checkout -b from-nonheads from non-heads HEAD",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], root).stdout).trim(),
+        b1_oid
+    );
+    assert_cli_success(
+        &run_libra_command(&["symbolic-ref", "HEAD", "refs/custom_branch"], root),
+        "re-point HEAD to refs/custom_branch",
+    );
+    assert_cli_success(
+        &run_libra_command(&["checkout", "main"], root),
+        "checkout main from non-heads HEAD",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], root).stdout).trim(),
+        main_oid
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["symbolic-ref", "HEAD"], root).stdout).trim(),
+        "refs/heads/main"
+    );
+
+    // 5. Unborn non-`refs/heads/*` HEAD (`symbolic-ref HEAD refs/missing`), then `checkout -f main`.
+    assert_cli_success(
+        &run_libra_command(&["symbolic-ref", "HEAD", "refs/missing"], root),
+        "symbolic-ref HEAD refs/missing",
+    );
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-f", "main"], root),
+        "checkout -f main from unborn non-heads HEAD",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["symbolic-ref", "HEAD"], root).stdout).trim(),
+        "refs/heads/main"
+    );
+}
+
+#[test]
+fn rbt08_checkout_b_and_big_b_expand_prior_tc0391() {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+
+    // Switch main -> branch1 -> branch2 so @{-1} == branch1.
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-b", "branch1"], root),
+        "checkout -b branch1",
+    );
+    std::fs::write(root.join("f1.txt"), "1\n").expect("write f1");
+    assert_cli_success(&run_libra_command(&["add", "f1.txt"], root), "add f1");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c1", "--no-verify"], root),
+        "commit c1",
+    );
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-b", "branch2"], root),
+        "checkout -b branch2",
+    );
+    std::fs::write(root.join("f2.txt"), "2\n").expect("write f2");
+    assert_cli_success(&run_libra_command(&["add", "f2.txt"], root), "add f2");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c2", "--no-verify"], root),
+        "commit c2",
+    );
+    let c2_oid = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], root).stdout)
+        .trim()
+        .to_string();
+
+    // 1. TC-0391 (t2018#11): `checkout -b @{-1}` expands `@{-1}` to `branch1`
+    // and fails with exit 128 + `a branch named 'branch1' already exists`.
+    let dup = run_libra_command(&["checkout", "-b", "@{-1}"], root);
+    assert_eq!(
+        dup.status.code(),
+        Some(128),
+        "expected exit 128, stderr={}",
+        String::from_utf8_lossy(&dup.stderr)
+    );
+    let dup_stderr = String::from_utf8_lossy(&dup.stderr);
+    assert!(
+        dup_stderr.contains("a branch named 'branch1' already exists"),
+        "expected already-exists for branch1, got: {dup_stderr}"
+    );
+
+    // 2. `checkout -B @{-1}` resets `branch1` to HEAD (c2) and switches to it.
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-B", "@{-1}"], root),
+        "checkout -B @{-1}",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(
+            &run_libra_command(&["symbolic-ref", "--short", "HEAD"], root).stdout
+        )
+        .trim(),
+        "branch1"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "branch1"], root).stdout).trim(),
+        c2_oid
+    );
+
+    // 3. Delete prior branch `branch2` (now @{-1}) and recreate via `checkout -b @{-1}`.
+    assert_cli_success(
+        &run_libra_command(&["branch", "-D", "branch2"], root),
+        "delete branch2",
+    );
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-b", "@{-1}"], root),
+        "checkout -b @{-1} recreates deleted branch2",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(
+            &run_libra_command(&["symbolic-ref", "--short", "HEAD"], root).stdout
+        )
+        .trim(),
+        "branch2"
+    );
+
+    // 4. Unresolvable `@{-99}` fails with invalid branch name diagnostic.
+    let bad = run_libra_command(&["checkout", "-b", "@{-99}"], root);
+    assert!(!bad.status.success());
+    assert!(
+        String::from_utf8_lossy(&bad.stderr).contains("'@{-99}' is not a valid branch name"),
+        "stderr={}",
+        String::from_utf8_lossy(&bad.stderr)
+    );
+}
+
+/// CSR2-13 (#724 / TC-0411 / TC-0416 / TC-0417): custom `remote.<name>.fetch`
+/// DWIM refspecs resolve `baz` (`refs/remotes/other_b/*`), `spam`
+/// (`refs/remotes/extra_dir/repo_c/extra_dir/*`), and `eggs` (`refs/repo_d/*`)
+/// and record `branch.<name>.remote` + `branch.<name>.merge = refs/heads/<name>`.
+#[test]
+fn checkout_dwim_custom_refspec_tc0411_tc0416_tc0417() {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+    let oid = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], root).stdout)
+        .trim()
+        .to_string();
+
+    for (remote, refspec, tracking_ref) in [
+        (
+            "repo_b",
+            "+refs/heads/*:refs/remotes/other_b/*",
+            "refs/remotes/other_b/baz",
+        ),
+        (
+            "repo_c",
+            "+refs/heads/*:refs/remotes/extra_dir/repo_c/extra_dir/*",
+            "refs/remotes/extra_dir/repo_c/extra_dir/spam",
+        ),
+        ("repo_d", "+refs/heads/*:refs/repo_d/*", "refs/repo_d/eggs"),
+    ] {
+        assert_cli_success(
+            &run_libra_command(&["remote", "add", remote, "/nonexistent"], root),
+            "remote add",
+        );
+        assert_cli_success(
+            &run_libra_command(
+                &["config", "set", &format!("remote.{remote}.fetch"), refspec],
+                root,
+            ),
+            "set custom fetch refspec",
+        );
+        assert_cli_success(
+            &run_libra_command(&["update-ref", tracking_ref, &oid], root),
+            "seed custom tracking ref",
+        );
+    }
+
+    for (branch_name, expected_remote) in
+        [("baz", "repo_b"), ("spam", "repo_c"), ("eggs", "repo_d")]
+    {
+        assert_cli_success(
+            &run_libra_command(&["checkout", branch_name], root),
+            &format!("checkout {branch_name}"),
+        );
+        assert_eq!(
+            String::from_utf8_lossy(
+                &run_libra_command(&["symbolic-ref", "--short", "HEAD"], root).stdout
+            )
+            .trim(),
+            branch_name
+        );
+        assert_eq!(
+            csr_libra_config_get(root, &format!("branch.{branch_name}.remote")).as_deref(),
+            Some(expected_remote),
+            "branch.{branch_name}.remote mismatch"
+        );
+        assert_eq!(
+            csr_libra_config_get(root, &format!("branch.{branch_name}.merge")).as_deref(),
+            Some(format!("refs/heads/{branch_name}").as_str()),
+            "branch.{branch_name}.merge mismatch"
+        );
+    }
+}
+
+/// CSR2-13 (#724 / TC-0420): when a same-named file `spam` exists alongside a
+/// custom-refspec tracking branch `spam`, `checkout spam` (without `--`) fails
+/// with exit 128 disambiguation error, whereas `checkout spam --` (via the
+/// explicit double-dash sentinel) creates the tracking branch `spam`.
+#[test]
+fn checkout_branch_double_dash_tc0420() {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+    let oid = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], root).stdout)
+        .trim()
+        .to_string();
+
+    assert_cli_success(
+        &run_libra_command(&["remote", "add", "repo_c", "/nonexistent"], root),
+        "remote add repo_c",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "config",
+                "set",
+                "remote.repo_c.fetch",
+                "+refs/heads/*:refs/remotes/extra_dir/repo_c/extra_dir/*",
+            ],
+            root,
+        ),
+        "set repo_c fetch refspec",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "update-ref",
+                "refs/remotes/extra_dir/repo_c/extra_dir/spam",
+                &oid,
+            ],
+            root,
+        ),
+        "seed custom spam tracking ref",
+    );
+
+    // Create untracked local file `spam` colliding with tracking branch `spam`.
+    fs::write(root.join("spam"), "local-file-content\n").expect("write spam file");
+
+    let ambig = run_libra_command(&["checkout", "spam"], root);
+    assert_eq!(
+        ambig.status.code(),
+        Some(128),
+        "checkout spam without -- must fail with exit 128, stderr={}",
+        String::from_utf8_lossy(&ambig.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&ambig.stderr)
+            .contains("'spam' could be both a local file and a tracking branch"),
+        "expected ambiguity diagnostic, got:\n{}",
+        String::from_utf8_lossy(&ambig.stderr)
+    );
+
+    // Explicit `--` disambiguates `spam` as a branch via `src/cli.rs`'s
+    // `rewrite_checkout_pathspec_separator_args` hook.
+    assert_cli_success(
+        &run_libra_command(&["checkout", "spam", "--"], root),
+        "checkout spam --",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(
+            &run_libra_command(&["symbolic-ref", "--short", "HEAD"], root).stdout
+        )
+        .trim(),
+        "spam"
+    );
+    assert_eq!(
+        csr_libra_config_get(root, "branch.spam.remote").as_deref(),
+        Some("repo_c")
+    );
+    assert_eq!(
+        csr_libra_config_get(root, "branch.spam.merge").as_deref(),
+        Some("refs/heads/spam")
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("spam")).expect("read local spam file"),
+        "local-file-content\n",
+        "untracked local file must remain intact"
+    );
+}
+
+/// CFP-04 AC1 (`TC-0334` / `t/t2027-checkout-track.sh#5`):
+/// When two remotes both advertise `trunk`, `libra checkout trunk` must fail
+/// with Git's ambiguous remote-tracking branch diagnostic and emit
+/// `hint: .*checkout --track` (not `switch --track`).
+#[test]
+fn cfp04_checkout_ambiguous_remote_branch_hint_uses_checkout() {
+    let dir = tempdir().expect("tempdir");
+    let seed = dir.path().join("seed");
+    let src1 = dir.path().join("src1.git");
+    let src2 = dir.path().join("src2.git");
+    let work = dir.path().join("work");
+    fs::create_dir_all(&seed).expect("mkdir seed");
+    fs::create_dir_all(&src1).expect("mkdir src1");
+    fs::create_dir_all(&src2).expect("mkdir src2");
+    fs::create_dir_all(&work).expect("mkdir work");
+
+    init_repo_via_cli(&seed);
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Checkout Test"], &seed),
+        "user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "checkout@example.com"], &seed),
+        "user.email",
+    );
+    fs::write(seed.join("f.txt"), "one\n").expect("write f.txt");
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], &seed), "add f.txt");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "one", "--no-verify"], &seed),
+        "commit one",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "one"], &seed),
+        "create branch one",
+    );
+
+    assert_cli_success(
+        &run_libra_command(&["init", "--bare", src1.to_str().unwrap()], dir.path()),
+        "init bare src1",
+    );
+    assert_cli_success(
+        &run_libra_command(&["init", "--bare", src2.to_str().unwrap()], dir.path()),
+        "init bare src2",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["push", src1.to_str().unwrap(), "one:refs/heads/trunk"],
+            &seed,
+        ),
+        "push src1 trunk",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["push", src2.to_str().unwrap(), "one:refs/heads/trunk"],
+            &seed,
+        ),
+        "push src2 trunk",
+    );
+
+    init_repo_via_cli(&work);
+    assert_cli_success(
+        &run_libra_command(
+            &["remote", "add", "-f", "r1", src1.to_str().unwrap()],
+            &work,
+        ),
+        "remote add -f r1",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["remote", "add", "-f", "r2", src2.to_str().unwrap()],
+            &work,
+        ),
+        "remote add -f r2",
+    );
+
+    let out = run_libra_command(&["checkout", "trunk"], &work);
+    assert!(!out.status.success(), "ambiguous checkout trunk must fail");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("matched multiple") && stderr.contains("checkout --track"),
+        "expected ambiguous checkout --track hint, got:\n{stderr}"
+    );
+    assert!(
+        stderr
+            .lines()
+            .any(|line| line.starts_with("hint:") && line.contains("checkout --track")),
+        "expected 'hint: .*checkout --track' line, got:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("switch --track"),
+        "checkout must not suggest 'switch --track':\n{stderr}"
+    );
+}
+
+/// CSR2-03 AC2 (`TC-0321` / `t/t2011-checkout-invalid-head.sh#7`):
+/// `checkout --detach main` from an unborn D/F-colliding HEAD
+/// (`symbolic-ref HEAD refs/heads/outer` while `refs/heads/outer/inner` exists)
+/// with staged `world` (and empty/non-conflicting index) exits 0, detaches at
+/// `main`, restores `main`'s tree, and keeps `world` staged.
+#[test]
+fn checkout_unborn_df_head_detach_preserves_staged_world_tc0321() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+    fs::write(p.join("tracked.txt"), "from-main\n").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["add", "tracked.txt"], p),
+        "add tracked",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "main commit", "--no-verify"], p),
+        "commit main",
+    );
+    let main_oid = csr_libra_rev_parse(p, "main");
+
+    // Create `outer/inner` branch and point HEAD to unborn D/F name `refs/heads/outer`.
+    assert_cli_success(
+        &run_libra_command(&["branch", "outer/inner", "main"], p),
+        "branch outer/inner",
+    );
+    assert_cli_success(
+        &run_libra_command(&["symbolic-ref", "HEAD", "refs/heads/outer"], p),
+        "symbolic-ref HEAD refs/heads/outer",
+    );
+    // Clear tracked file from index/worktree and stage unrelated `world`.
+    assert_cli_success(
+        &run_libra_command(&["rm", "-f", "tracked.txt"], p),
+        "rm tracked.txt",
+    );
+    fs::write(p.join("world"), "hello world\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "world"], p), "add world");
+
+    let detach = run_libra_command(&["checkout", "--detach", "main"], p);
+    assert_cli_success(&detach, "checkout --detach main from D/F unborn HEAD");
+
+    assert_eq!(csr_libra_rev_parse(p, "HEAD"), main_oid);
+    assert_eq!(
+        fs::read_to_string(p.join("tracked.txt")).unwrap(),
+        "from-main\n"
+    );
+    assert_eq!(
+        fs::read_to_string(p.join("world")).unwrap(),
+        "hello world\n"
+    );
+    let status = run_libra_command(&["status", "--porcelain"], p);
+    assert_cli_success(&status, "status --porcelain");
+    let status_text = String::from_utf8_lossy(&status.stdout);
+    assert!(
+        status_text.contains("A  world"),
+        "expected world to remain staged, got:\n{status_text}"
+    );
+}
+
+/// CSR2-03 AC3 (`TC-0389` / `t/t2015-checkout-unborn.sh#4`):
+/// `checkout -b new origin` from unborn HEAD preserves non-conflicting
+/// staged-only entries in addition to absorbing index entries matching `origin`.
+#[test]
+fn checkout_unborn_create_branch_preserves_extra_staged_tc0389() {
+    let root = tempdir().expect("root tempdir");
+    let parent = root.path().join("parent");
+    let child = root.path().join("child");
+    fs::create_dir_all(&parent).unwrap();
+    fs::create_dir_all(&child).unwrap();
+    init_repo_via_cli(&parent);
+    configure_identity_via_cli(&parent);
+    fs::write(parent.join("file"), "content\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "file"], &parent), "add file");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "initial", "--no-verify"], &parent),
+        "commit initial",
+    );
+    let parent_oid = csr_libra_rev_parse(&parent, "HEAD");
+
+    init_repo_via_cli(&child);
+    configure_identity_via_cli(&child);
+    assert_cli_success(
+        &run_libra_command(&["fetch", &parent.to_string_lossy(), "main:origin"], &child),
+        "fetch main:origin",
+    );
+    fs::write(child.join("file"), "content\n").unwrap();
+    fs::write(child.join("staged_extra"), "keep-me\n").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["add", "file", "staged_extra"], &child),
+        "stage matching file and extra file",
+    );
+
+    let out = run_libra_command(&["checkout", "-b", "new", "origin"], &child);
+    assert_cli_success(&out, "checkout -b new origin preserving staged_extra");
+    assert_eq!(
+        csr_libra_head_sym(&child).as_deref(),
+        Some("refs/heads/new")
+    );
+    assert_eq!(csr_libra_rev_parse(&child, "HEAD"), parent_oid);
+    let status = run_libra_command(&["status", "--porcelain"], &child);
+    assert_cli_success(&status, "status --porcelain");
+    assert!(
+        String::from_utf8_lossy(&status.stdout).contains("A  staged_extra"),
+        "expected staged_extra preserved, got:\n{}",
+        String::from_utf8_lossy(&status.stdout)
+    );
+}
+
+/// CSR2-03 AC5 (`TC-1787` / `t/t4211-line-log.sh#88` + unborn `branch` listing
+/// + `#676` orphan-checkout cascade checks).
+#[test]
+fn checkout_unborn_branch_listing_and_line_log_tc1787() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+
+    // Unborn orphan branch: `libra branch` only lists committed refs/heads/*,
+    // while `libra branch --show-current` reports the unborn branch name.
+    assert_cli_success(
+        &run_libra_command(&["checkout", "--orphan", "parent-oids"], p),
+        "checkout --orphan parent-oids",
+    );
+    let branch_list = run_libra_command(&["branch"], p);
+    assert_cli_success(&branch_list, "branch on unborn orphan");
+    let list_out = String::from_utf8_lossy(&branch_list.stdout);
+    assert!(
+        list_out.contains("main") && !list_out.contains("parent-oids"),
+        "unborn branch must not be listed by `libra branch`, got:\n{list_out}"
+    );
+    let show_cur = run_libra_command(&["branch", "--show-current"], p);
+    assert_cli_success(&show_cur, "branch --show-current on unborn orphan");
+    assert_eq!(
+        String::from_utf8_lossy(&show_cur.stdout).trim(),
+        "parent-oids"
+    );
+
+    // Unborn reset --hard + commits on orphan branch + `log -L ... --format=` (`t4211#88`).
+    assert_cli_success(
+        &run_libra_command(&["reset", "--hard"], p),
+        "unborn reset --hard",
+    );
+    // Unborn `reset --hard` clears the index while keeping worktree files untouched (ADR-I670-01);
+    // remove `tracked.txt` from the orphan worktree so switching back to `main` later stays clean.
+    let _ = fs::remove_file(p.join("tracked.txt"));
+    fs::write(p.join("file.c"), "line1\nline2\nline3\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "file.c"], p), "add file.c");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "root-c1", "--no-verify"], p),
+        "commit root-c1",
+    );
+    fs::write(p.join("file.c"), "line1\nline2-mod\nline3\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "file.c"], p), "add file.c v2");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "child-c2", "--no-verify"], p),
+        "commit child-c2",
+    );
+
+    let log_out = run_libra_command(
+        &[
+            "log",
+            "-L",
+            "2,2:file.c",
+            "-s",
+            "--format=%s",
+            "parent-oids",
+        ],
+        p,
+    );
+    assert_cli_success(&log_out, "log -L 2,2:file.c --format=%s");
+    let log_stdout = String::from_utf8_lossy(&log_out.stdout);
+    assert!(
+        log_stdout.contains("child-c2") && log_stdout.contains("root-c1"),
+        "expected line-log commits, got:\n{log_stdout}"
+    );
+
+    // Cascade verification: switch back to `main`, copy branch, delete symref,
+    // and switch to another orphan and back (`#676` comment TCs).
+    assert_cli_success(
+        &run_libra_command(&["checkout", "main"], p),
+        "checkout main",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "--copy", "parent-oids", "parent-copy"], p),
+        "branch --copy",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "-D", "parent-copy"], p),
+        "branch -D parent-copy",
+    );
+}
+
+/// Helper to count Git-compatible `checkout--worker` child_start events in a
+/// `GIT_TRACE2_EVENT` JSONL log (`CSR2-07` / `CSR2-08`).
+fn count_checkout_worker_starts(trace_path: &std::path::Path) -> usize {
+    let content = fs::read_to_string(trace_path).expect("read GIT_TRACE2_EVENT file");
+    let mut starts = 0usize;
+    let mut started_ids = std::collections::HashSet::new();
+    let mut exited_ids = std::collections::HashSet::new();
+    for line in content.lines() {
+        let val: serde_json::Value =
+            serde_json::from_str(line).expect("each trace2 event line must be valid JSON");
+        if val["event"] == "child_start"
+            && val["argv"] == serde_json::json!(["git", "checkout--worker"])
+        {
+            starts += 1;
+            if let Some(id) = val["child_id"].as_u64() {
+                started_ids.insert(id);
+            }
+        } else if val["event"] == "child_exit"
+            && let Some(id) = val["child_id"].as_u64()
+            && started_ids.contains(&id)
+        {
+            assert_eq!(val["code"], 0, "checkout--worker must exit 0: {line}");
+            exited_ids.insert(id);
+        }
+    }
+    assert_eq!(
+        started_ids, exited_ids,
+        "every checkout--worker child_start must have a matching child_exit"
+    );
+    starts
+}
+
+/// CSR2-06 (`TC-0314` / `t/t0021-conversion.sh#38` / `#705`):
+/// Long-running `filter.<driver>.process` delayed checkout restores deleted
+/// tracked filtered files while preserving untracked files, omits
+/// `Filtering content` under `--no-progress`, emits `Filtering content` under
+/// `--quiet --progress`, and fails closed when a required filter crashes.
+#[test]
+fn checkout_delayed_filter_progress_tc0314() {
+    #[cfg(not(unix))]
+    {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let script_dir = tempdir().expect("filter script tempdir");
+        let delay_script = script_dir.path().join("delay-filter.py");
+        fs::write(
+            &delay_script,
+            r#"#!/usr/bin/env python3
+import sys
+
+def read_pkt():
+    hdr = sys.stdin.buffer.read(4)
+    if not hdr or len(hdr) < 4:
+        return None
+    n = int(hdr, 16)
+    if n == 0:
+        return b""
+    return sys.stdin.buffer.read(n - 4)
+
+def write_pkt(data):
+    sys.stdout.buffer.write(f"{len(data) + 4:04x}".encode() + data)
+
+def flush():
+    sys.stdout.buffer.write(b"0000")
+    sys.stdout.buffer.flush()
+
+def read_headers():
+    h = {}
+    while True:
+        pkt = read_pkt()
+        if pkt is None:
+            return None
+        if pkt == b"":
+            return h
+        line = pkt.decode().rstrip("\n")
+        if "=" in line:
+            k, v = line.split("=", 1)
+            h[k] = v
+        else:
+            h[line] = ""
+
+def read_body():
+    out = bytearray()
+    while True:
+        pkt = read_pkt()
+        if pkt is None or pkt == b"":
+            break
+        out.extend(pkt)
+    return bytes(out)
+
+read_headers()
+write_pkt(b"git-filter-server\n")
+write_pkt(b"version=2\n")
+flush()
+read_headers()
+write_pkt(b"capability=clean\n")
+write_pkt(b"capability=smudge\n")
+write_pkt(b"capability=delay\n")
+flush()
+
+delayed = {}
+while True:
+    hdr = read_headers()
+    if hdr is None:
+        break
+    cmd = hdr.get("command")
+    if cmd == "smudge":
+        body = read_body()
+        path = hdr["pathname"]
+        if hdr.get("can-delay") == "1" and path not in delayed:
+            delayed[path] = b"SMUDGED:" + body
+            write_pkt(b"status=delayed\n")
+            flush()
+        else:
+            payload = delayed.pop(path, b"SMUDGED:" + body)
+            write_pkt(b"status=success\n")
+            flush()
+            if payload:
+                write_pkt(payload)
+            flush()
+            flush()
+    elif cmd == "list_available_blobs":
+        for p in sorted(delayed.keys()):
+            write_pkt(f"pathname={p}\n".encode())
+        flush()
+        write_pkt(b"status=success\n")
+        flush()
+"#,
+        )
+        .expect("write delay script");
+        let mut perms = fs::metadata(&delay_script).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&delay_script, perms).unwrap();
+
+        let repo = tempdir().expect("tc0314 repo tempdir");
+        let p = repo.path();
+        init_repo_via_cli(p);
+        configure_identity_via_cli(p);
+        assert_cli_success(
+            &run_libra_command(
+                &[
+                    "config",
+                    "filter.delay.process",
+                    &delay_script.to_string_lossy(),
+                ],
+                p,
+            ),
+            "config filter.delay.process",
+        );
+        assert_cli_success(
+            &run_libra_command(&["config", "filter.delay.required", "true"], p),
+            "config filter.delay.required",
+        );
+        fs::write(p.join(".gitattributes"), "*.r filter=delay\n").unwrap();
+        fs::write(p.join("test-delay10.r"), "raw payload\n").unwrap();
+        assert_cli_success(
+            &run_libra_command(&["add", ".gitattributes", "test-delay10.r"], p),
+            "add filtered files",
+        );
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "init", "--no-verify"], p),
+            "commit init",
+        );
+
+        // Delete tracked filtered file with an untracked file present.
+        fs::remove_file(p.join("test-delay10.r")).unwrap();
+        fs::write(p.join("untracked"), "keep untracked\n").unwrap();
+
+        // 1. `checkout --no-progress .`: restores filtered file, omits `Filtering content`.
+        let no_prog = run_libra_command(&["checkout", "--no-progress", "."], p);
+        assert_cli_success(&no_prog, "checkout --no-progress .");
+        assert_eq!(
+            fs::read_to_string(p.join("test-delay10.r")).unwrap(),
+            "SMUDGED:raw payload\n"
+        );
+        assert_eq!(
+            fs::read_to_string(p.join("untracked")).unwrap(),
+            "keep untracked\n"
+        );
+        let no_prog_err = String::from_utf8_lossy(&no_prog.stderr);
+        assert!(
+            !no_prog_err.contains("Filtering content"),
+            "--no-progress must suppress Filtering content, got:\n{no_prog_err}"
+        );
+
+        // 2. `checkout --quiet --progress .`: restores filtered file, emits `Filtering content`.
+        fs::remove_file(p.join("test-delay10.r")).unwrap();
+        let quiet_prog = run_libra_command(&["checkout", "--quiet", "--progress", "."], p);
+        assert_cli_success(&quiet_prog, "checkout --quiet --progress .");
+        assert_eq!(
+            fs::read_to_string(p.join("test-delay10.r")).unwrap(),
+            "SMUDGED:raw payload\n"
+        );
+        assert_eq!(
+            fs::read_to_string(p.join("untracked")).unwrap(),
+            "keep untracked\n"
+        );
+        let quiet_prog_err = String::from_utf8_lossy(&quiet_prog.stderr);
+        assert!(
+            quiet_prog_err.contains("Filtering content:"),
+            "--quiet --progress must emit Filtering content, got:\n{quiet_prog_err}"
+        );
+
+        // 3. Malformed/crashing required filter fails closed without corrupting worktree.
+        let crash_script = script_dir.path().join("crash-filter.sh");
+        fs::write(&crash_script, "#!/bin/sh\nexit 1\n").unwrap();
+        let mut cperms = fs::metadata(&crash_script).unwrap().permissions();
+        cperms.set_mode(0o755);
+        fs::set_permissions(&crash_script, cperms).unwrap();
+
+        fs::remove_file(p.join("test-delay10.r")).unwrap();
+        let fail_out = run_libra_command(
+            &[
+                "-c",
+                &format!("filter.delay.process={}", crash_script.display()),
+                "-c",
+                "filter.delay.required=true",
+                "checkout",
+                "--no-progress",
+                ".",
+            ],
+            p,
+        );
+        assert!(
+            !fail_out.status.success(),
+            "required crashing filter must fail closed"
+        );
+        assert!(
+            !p.join("test-delay10.r").exists(),
+            "failed required filter must not write corrupt output"
+        );
+        assert_eq!(
+            fs::read_to_string(p.join("untracked")).unwrap(),
+            "keep untracked\n"
+        );
+    }
+}
+
+/// CSR2-07 (`TC-0352` / `t/t2080-parallel-checkout-basics.sh#9` / `#714`):
+/// With `checkout.workers=2` and `checkout.thresholdForParallelism=0`,
+/// `checkout HEAD` (no-op when tracked dir `D` is replaced by file `D` and
+/// `F.t` is modified) dispatches 0 workers, while `checkout --force HEAD`
+/// removes blocking file `D`, restores `D/A.t`, `D/B.t`, and `F.t`, and
+/// dispatches 2 parallel checkout workers recorded in `GIT_TRACE2_EVENT`.
+#[test]
+fn checkout_parallel_workers_tc0352() {
+    let repo = tempdir().expect("tc0352 repo tempdir");
+    let p = repo.path();
+    init_repo_via_cli(p);
+    configure_identity_via_cli(p);
+
+    fs::create_dir_all(p.join("D")).unwrap();
+    fs::write(p.join("D/A.t"), "A\n").unwrap();
+    fs::write(p.join("D/B.t"), "B\n").unwrap();
+    fs::write(p.join("F.t"), "F\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "."], p), "add D and F.t");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "init", "--no-verify"], p),
+        "commit init",
+    );
+
+    // Replace tracked dir `D/` with regular file `D` and modify `F.t`.
+    fs::remove_dir_all(p.join("D")).unwrap();
+    fs::write(p.join("D"), "blocking file\n").unwrap();
+    fs::write(p.join("F.t"), "modified\n").unwrap();
+
+    let trace_dir = tempdir().expect("trace2 tempdir");
+    let trace_noop = trace_dir.path().join("noop.jsonl");
+    let noop_out = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .current_dir(p)
+        .env("GIT_TRACE2_EVENT", &trace_noop)
+        .args([
+            "-c",
+            "checkout.workers=2",
+            "-c",
+            "checkout.thresholdForParallelism=0",
+            "checkout",
+            "HEAD",
+        ])
+        .output()
+        .expect("run checkout HEAD");
+    assert_cli_success(&noop_out, "checkout HEAD noop");
+    assert_eq!(
+        count_checkout_worker_starts(&trace_noop),
+        0,
+        "no-op checkout HEAD must dispatch 0 parallel workers"
+    );
+    assert!(
+        p.join("D").is_file(),
+        "blocking file D stays untouched on noop"
+    );
+
+    let trace_force = trace_dir.path().join("force.jsonl");
+    let force_out = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .current_dir(p)
+        .env("GIT_TRACE2_EVENT", &trace_force)
+        .args([
+            "-c",
+            "checkout.workers=2",
+            "-c",
+            "checkout.thresholdForParallelism=0",
+            "checkout",
+            "--force",
+            "HEAD",
+        ])
+        .output()
+        .expect("run checkout --force HEAD");
+    assert_cli_success(&force_out, "checkout --force HEAD");
+    assert_eq!(
+        count_checkout_worker_starts(&trace_force),
+        2,
+        "checkout --force HEAD must dispatch 2 parallel workers"
+    );
+    assert!(p.join("D").is_dir(), "D must be restored as directory");
+    assert_eq!(fs::read_to_string(p.join("D/A.t")).unwrap(), "A\n");
+    assert_eq!(fs::read_to_string(p.join("D/B.t")).unwrap(), "B\n");
+    assert_eq!(fs::read_to_string(p.join("F.t")).unwrap(), "F\n");
+}
+
+/// CSR2-07 AC3 (`TC-1901` / `t/t6402-merge-rename.sh#16` / `#714`):
+/// Reverse file->directory typechange (`checkout -q <c1>` where HEAD tracks
+/// regular file `dir` and `<c1>` tracks directory `dir/f`) removes `dir`,
+/// creates `dir/f`, keeps unrelated files intact, never emits `LBR-IO-001`,
+/// and enables subsequent `reset --hard` and D/F merge steps.
+#[test]
+fn checkout_file_to_dir_typechange_tc1901() {
+    let repo = tempdir().expect("tc1901 repo tempdir");
+    let p = repo.path();
+    init_repo_via_cli(p);
+    configure_identity_via_cli(p);
+
+    // c1: tracked directory `dir/f` + unrelated `u`.
+    fs::create_dir_all(p.join("dir")).unwrap();
+    fs::write(p.join("dir/f"), "inside dir\n").unwrap();
+    fs::write(p.join("u"), "unrelated\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "."], p), "add c1");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c1 dir/f", "--no-verify"], p),
+        "commit c1",
+    );
+    let c1 = csr_libra_rev_parse(p, "HEAD");
+
+    // Branch `side` from c1 adding `side.txt`.
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-b", "side"], p),
+        "checkout -b side",
+    );
+    fs::write(p.join("side.txt"), "side change\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "side.txt"], p), "add side.txt");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "side", "--no-verify"], p),
+        "commit side",
+    );
+
+    // Return to `main` and replace `dir/f` with regular file `dir` (c2).
+    assert_cli_success(
+        &run_libra_command(&["checkout", "main"], p),
+        "checkout main",
+    );
+    assert_cli_success(&run_libra_command(&["rm", "dir/f"], p), "rm dir/f");
+    if p.join("dir").exists() {
+        fs::remove_dir_all(p.join("dir")).unwrap();
+    }
+    fs::write(p.join("dir"), "now a regular file\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "dir"], p), "add file dir");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c2 file dir", "--no-verify"], p),
+        "commit c2",
+    );
+    let c2 = csr_libra_rev_parse(p, "HEAD");
+
+    // Reverse typechange: `checkout -q <c1>` replaces file `dir` with `dir/f`.
+    let out = run_libra_command(&["checkout", "-q", &c1], p);
+    assert_cli_success(&out, "checkout -q c1 (file -> dir typechange)");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !stderr.contains("LBR-IO-001"),
+        "reverse typechange must not emit LBR-IO-001:\n{stderr}"
+    );
+    assert!(p.join("dir").is_dir(), "dir must become a directory");
+    assert_eq!(fs::read_to_string(p.join("dir/f")).unwrap(), "inside dir\n");
+    assert_eq!(fs::read_to_string(p.join("u")).unwrap(), "unrelated\n");
+
+    // Verify `reset --hard <c2>` and `reset --hard <c1>` and subsequent merge.
+    assert_cli_success(
+        &run_libra_command(&["reset", "--hard", &c2], p),
+        "reset --hard c2",
+    );
+    assert!(p.join("dir").is_file());
+    assert_cli_success(
+        &run_libra_command(&["reset", "--hard", &c1], p),
+        "reset --hard c1",
+    );
+    assert_eq!(fs::read_to_string(p.join("dir/f")).unwrap(), "inside dir\n");
+    assert_cli_success(
+        &run_libra_command(&["merge", "side"], p),
+        "merge side after file->dir checkout",
+    );
+    assert_eq!(
+        fs::read_to_string(p.join("side.txt")).unwrap(),
+        "side change\n"
+    );
+}
+
+/// CSR2-08 (`TC-0353` / `t/t2080-parallel-checkout-basics.sh#10` / `#715`):
+/// Under `checkout.workers=2` and `checkout.thresholdForParallelism=0`,
+/// `checkout --force HEAD` replaces a leading-directory symlink `D -> untracked`
+/// with a real directory `D/`, restores `D/A.t` and `D/B.t` via 2 parallel
+/// checkout workers (recorded in `GIT_TRACE2_EVENT`), and never touches
+/// `untracked/`; non-force checkout fails closed with 0 workers.
+#[test]
+fn checkout_force_leading_dir_symlink_parallel_workers_tc0353() {
+    #[cfg(not(unix))]
+    {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        let repo = tempdir().expect("tc0353 repo tempdir");
+        let p = repo.path();
+        init_repo_via_cli(p);
+        configure_identity_via_cli(p);
+
+        fs::create_dir_all(p.join("D")).unwrap();
+        fs::write(p.join("D/A.t"), "A1\n").unwrap();
+        fs::write(p.join("D/B.t"), "B1\n").unwrap();
+        assert_cli_success(&run_libra_command(&["add", "."], p), "add D/A.t D/B.t");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "main", "--no-verify"], p),
+            "commit main",
+        );
+
+        // Create branch `other` modifying D/A.t so non-force checkout has work to do.
+        assert_cli_success(
+            &run_libra_command(&["checkout", "-b", "other"], p),
+            "checkout -b other",
+        );
+        fs::write(p.join("D/A.t"), "A2\n").unwrap();
+        assert_cli_success(&run_libra_command(&["add", "D/A.t"], p), "add A2");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "other", "--no-verify"], p),
+            "commit other",
+        );
+        assert_cli_success(
+            &run_libra_command(&["checkout", "main"], p),
+            "checkout main",
+        );
+
+        // Replace directory `D` with symlink `D -> untracked`.
+        fs::create_dir_all(p.join("untracked")).unwrap();
+        fs::write(p.join("untracked/keep.txt"), "precious\n").unwrap();
+        fs::remove_dir_all(p.join("D")).unwrap();
+        std::os::unix::fs::symlink("untracked", p.join("D")).unwrap();
+
+        let trace_dir = tempdir().expect("tc0353 trace2 tempdir");
+
+        // 1. Non-force checkout fails closed with 0 workers and untouched `untracked/`.
+        let trace_nonforce = trace_dir.path().join("nonforce.jsonl");
+        let nonforce_out = Command::new(env!("CARGO_BIN_EXE_libra"))
+            .current_dir(p)
+            .env("GIT_TRACE2_EVENT", &trace_nonforce)
+            .args([
+                "-c",
+                "checkout.workers=2",
+                "-c",
+                "checkout.thresholdForParallelism=0",
+                "checkout",
+                "other",
+            ])
+            .output()
+            .expect("run non-force checkout");
+        assert!(
+            !nonforce_out.status.success(),
+            "non-force checkout with leading dir symlink must fail closed"
+        );
+        assert_eq!(
+            count_checkout_worker_starts(&trace_nonforce),
+            0,
+            "refused non-force checkout must dispatch 0 workers"
+        );
+        assert!(
+            fs::symlink_metadata(p.join("D"))
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "D must remain a symlink after failed non-force checkout"
+        );
+        assert!(!p.join("untracked/A.t").exists());
+        assert_eq!(
+            fs::read_to_string(p.join("untracked/keep.txt")).unwrap(),
+            "precious\n"
+        );
+
+        // 2. Force checkout replaces symlink `D` with real dir, restores `D/A.t`
+        //    & `D/B.t` via 2 parallel workers, and leaves `untracked/` untouched.
+        let trace_force = trace_dir.path().join("force.jsonl");
+        let force_out = Command::new(env!("CARGO_BIN_EXE_libra"))
+            .current_dir(p)
+            .env("GIT_TRACE2_EVENT", &trace_force)
+            .args([
+                "-c",
+                "checkout.workers=2",
+                "-c",
+                "checkout.thresholdForParallelism=0",
+                "checkout",
+                "--force",
+                "HEAD",
+            ])
+            .output()
+            .expect("run force checkout");
+        assert_cli_success(&force_out, "checkout --force HEAD (leading dir symlink)");
+        assert_eq!(
+            count_checkout_worker_starts(&trace_force),
+            2,
+            "checkout --force HEAD with leading dir symlink must dispatch 2 parallel workers"
+        );
+        let d_meta = fs::symlink_metadata(p.join("D")).unwrap();
+        assert!(
+            !d_meta.file_type().is_symlink(),
+            "D must no longer be a symlink"
+        );
+        assert!(d_meta.is_dir(), "D must be a real directory");
+        assert_eq!(fs::read_to_string(p.join("D/A.t")).unwrap(), "A1\n");
+        assert_eq!(fs::read_to_string(p.join("D/B.t")).unwrap(), "B1\n");
+        assert!(!p.join("untracked/A.t").exists());
+        assert!(!p.join("untracked/B.t").exists());
+        assert_eq!(
+            fs::read_to_string(p.join("untracked/keep.txt")).unwrap(),
+            "precious\n"
+        );
+    }
+}
+
+/// GIC-09 AC2 & AC3 (`TC-1065`, `TC-1308`, `TC-2239`, `TC-2537`, `TC-3398`):
+/// Verify `checkout -B <branch>` never misparses `<branch>` as a pathspec
+/// (unborn HEAD, existing branch, detached HEAD, file colliding with branch
+/// name), and verify `--git-dir` / `--work-tree` flows for `add .`, `config`,
+/// `reset`, and `core.worktree`.
+#[test]
+fn gic09_tc1065_checkout_b_and_git_dir_flows() {
+    let root = tempdir().expect("tempdir");
+
+    // 1. `checkout -B master` on unborn HEAD, with a file named `master`,
+    //    from detached HEAD, and resetting an existing branch.
+    let repo = root.path().join("co-repo");
+    fs::create_dir_all(&repo).expect("mkdir co-repo");
+    init_repo_via_cli(&repo);
+    configure_identity_via_cli(&repo);
+
+    let unborn_b = run_libra_command(&["checkout", "-B", "master"], &repo);
+    assert_cli_success(&unborn_b, "checkout -B master on unborn HEAD");
+    let sym = run_libra_command(&["symbolic-ref", "HEAD"], &repo);
+    assert_cli_success(&sym, "symbolic-ref HEAD");
+    assert_eq!(
+        String::from_utf8_lossy(&sym.stdout).trim(),
+        "refs/heads/master"
+    );
+
+    fs::write(repo.join("master"), "file named master\n").expect("write master file");
+    assert_cli_success(&run_libra_command(&["add", "master"], &repo), "add master");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c1", "--no-verify"], &repo),
+        "commit c1",
+    );
+    assert_cli_success(
+        &run_libra_command(&["checkout", "--detach", "HEAD"], &repo),
+        "detach HEAD",
+    );
+    // Even with a tracked file named `master` and detached HEAD, `-B master`
+    // must switch/reset branch `master`, never failing with LBR-CLI-003.
+    let reset_b = run_libra_command(&["checkout", "-B", "master"], &repo);
+    assert_cli_success(&reset_b, "checkout -B master with file named master");
+    let sym2 = run_libra_command(&["symbolic-ref", "HEAD"], &repo);
+    assert_cli_success(&sym2, "symbolic-ref HEAD after -B");
+    assert_eq!(
+        String::from_utf8_lossy(&sym2.stdout).trim(),
+        "refs/heads/master"
+    );
+
+    // 2. TC-1065 / TC-1308 (`t4018#88`): `libra --git-dir=<dir> add .` from an
+    //    external fixture directory (cwd = external worktree).
+    let ext_wt = root.path().join("external-wt");
+    fs::create_dir_all(&ext_wt).expect("mkdir external-wt");
+    fs::write(ext_wt.join("fixture.c"), "int main() { return 0; }\n").expect("write fixture.c");
+    let ext_git = root.path().join("ext-repo");
+    fs::create_dir_all(&ext_git).expect("mkdir ext-repo");
+    init_repo_via_cli(&ext_git);
+    configure_identity_via_cli(&ext_git);
+    let ext_git_dir = ext_git.join(".libra");
+    let add_ext = run_libra_command(
+        &[
+            "--git-dir",
+            ext_git_dir.to_str().unwrap(),
+            "--work-tree",
+            ext_wt.to_str().unwrap(),
+            "add",
+            ".",
+        ],
+        &ext_wt,
+    );
+    assert_cli_success(&add_ext, "TC-1065/1308 --git-dir --work-tree add .");
+    let ls_ext = run_libra_command(
+        &[
+            "--git-dir",
+            ext_git_dir.to_str().unwrap(),
+            "--work-tree",
+            ext_wt.to_str().unwrap(),
+            "ls-files",
+        ],
+        &ext_wt,
+    );
+    assert_cli_success(&ls_ext, "ls-files after external add .");
+    assert_eq!(String::from_utf8_lossy(&ls_ext.stdout).trim(), "fixture.c");
+
+    // 3. TC-2239: `--git-dir=no-thin/.libra config receive.unpacklimit 0`
+    let no_thin = root.path().join("no-thin");
+    fs::create_dir_all(&no_thin).expect("mkdir no-thin");
+    init_repo_via_cli(&no_thin);
+    let no_thin_dir = no_thin.join(".libra");
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "--git-dir",
+                no_thin_dir.to_str().unwrap(),
+                "config",
+                "receive.unpacklimit",
+                "0",
+            ],
+            root.path(),
+        ),
+        "TC-2239 --git-dir config receive.unpacklimit 0",
+    );
+    let get_unpack = run_libra_command(
+        &[
+            "--git-dir",
+            no_thin_dir.to_str().unwrap(),
+            "config",
+            "--get",
+            "receive.unpacklimit",
+        ],
+        root.path(),
+    );
+    assert_cli_success(&get_unpack, "get receive.unpacklimit");
+    assert_eq!(String::from_utf8_lossy(&get_unpack.stdout).trim(), "0");
+
+    // 4. TC-2537: `--git-dir` + `--work-tree` `reset` from outside worktree
+    let outside = root.path().join("outside");
+    fs::create_dir_all(&outside).expect("mkdir outside");
+    fs::write(repo.join("staged.txt"), "staged\n").expect("write staged.txt");
+    assert_cli_success(
+        &run_libra_command(&["add", "staged.txt"], &repo),
+        "add staged",
+    );
+    let reset_out = run_libra_command(
+        &[
+            "--git-dir",
+            repo.join(".libra").to_str().unwrap(),
+            "--work-tree",
+            repo.to_str().unwrap(),
+            "reset",
+            "HEAD",
+        ],
+        &outside,
+    );
+    assert_cli_success(&reset_out, "TC-2537 --git-dir --work-tree reset HEAD");
+
+    // 5. TC-3398: `--git-dir=repo.git config core.worktree ...`
+    let bare = root.path().join("repo.git");
+    fs::create_dir_all(&bare).expect("mkdir repo.git");
+    assert_cli_success(
+        &run_libra_command(&["init", "--bare"], &bare),
+        "init --bare",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "--git-dir",
+                bare.to_str().unwrap(),
+                "config",
+                "core.worktree",
+                ext_wt.to_str().unwrap(),
+            ],
+            root.path(),
+        ),
+        "TC-3398 --git-dir config core.worktree",
+    );
+    let get_wt = run_libra_command(
+        &[
+            "--git-dir",
+            bare.to_str().unwrap(),
+            "config",
+            "--get",
+            "core.worktree",
+        ],
+        root.path(),
+    );
+    assert_cli_success(&get_wt, "get core.worktree");
+    assert_eq!(
+        String::from_utf8_lossy(&get_wt.stdout).trim(),
+        ext_wt.to_str().unwrap()
+    );
+}
+
+/// CSR2-09 AC1 (#718 / TC-0398 / `t2080#1`): `checkout --recurse-submodules`,
+/// `--no-recurse-submodules`, `submodule.recurse`, `--force` override on dirty
+/// submodule, and `.git`-backed submodule interop.
+#[test]
+fn checkout_recurse_submodules_tc0398() {
+    let root = tempdir().expect("tempdir");
+    let sup = root.path().join("super");
+    let sub = sup.join("sub");
+    fs::create_dir_all(&sub).expect("mkdir super/sub");
+
+    // Initialize superproject and Libra submodule.
+    init_repo_via_cli(&sup);
+    configure_identity_via_cli(&sup);
+    init_repo_via_cli(&sub);
+    configure_identity_via_cli(&sub);
+
+    // Commit S1 inside `sub`.
+    fs::write(sub.join("sub.txt"), "sub-v1\n").expect("write sub v1");
+    assert_cli_success(&run_libra_command(&["add", "sub.txt"], &sub), "sub add v1");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "S1", "--no-verify"], &sub),
+        "sub commit S1",
+    );
+    let s1 = csr_libra_rev_parse(&sub, "HEAD");
+
+    // Record S1 gitlink on superproject branch B1.
+    fs::write(sup.join("root.txt"), "B1\n").expect("write root B1");
+    assert_cli_success(
+        &run_libra_command(&["add", "root.txt"], &sup),
+        "add root B1",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{s1},sub"),
+            ],
+            &sup,
+        ),
+        "stage gitlink S1",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "B1", "--no-verify"], &sup),
+        "commit B1",
+    );
+    assert_cli_success(&run_libra_command(&["branch", "B1"], &sup), "branch B1");
+
+    // Advance `sub` to S2 and record gitlink S2 on superproject branch B2.
+    fs::write(sub.join("sub.txt"), "sub-v2\n").expect("write sub v2");
+    assert_cli_success(&run_libra_command(&["add", "sub.txt"], &sub), "sub add v2");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "S2", "--no-verify"], &sub),
+        "sub commit S2",
+    );
+    let s2 = csr_libra_rev_parse(&sub, "HEAD");
+    assert_ne!(s1, s2);
+
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-b", "B2"], &sup),
+        "checkout -b B2",
+    );
+    fs::write(sup.join("root.txt"), "B2\n").expect("write root B2");
+    assert_cli_success(
+        &run_libra_command(&["add", "root.txt"], &sup),
+        "add root B2",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["update-index", "--cacheinfo", &format!("160000,{s2},sub")],
+            &sup,
+        ),
+        "stage gitlink S2",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "B2", "--no-verify"], &sup),
+        "commit B2",
+    );
+
+    // 1. Explicit `--recurse-submodules` moves `sub` back to S1.
+    let co_b1 = run_libra_command(&["checkout", "--recurse-submodules", "B1"], &sup);
+    assert_cli_success(&co_b1, "checkout --recurse-submodules B1");
+    assert_eq!(fs::read_to_string(sup.join("root.txt")).unwrap(), "B1\n");
+    assert_eq!(csr_libra_rev_parse(&sub, "HEAD"), s1);
+    assert_eq!(fs::read_to_string(sub.join("sub.txt")).unwrap(), "sub-v1\n");
+
+    // 2. `submodule.recurse=true` automatically updates `sub` to S2.
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "submodule.recurse", "true"], &sup),
+        "set submodule.recurse=true",
+    );
+    assert_cli_success(
+        &run_libra_command(&["checkout", "B2"], &sup),
+        "checkout B2 with submodule.recurse=true",
+    );
+    assert_eq!(csr_libra_rev_parse(&sub, "HEAD"), s2);
+    assert_eq!(fs::read_to_string(sub.join("sub.txt")).unwrap(), "sub-v2\n");
+
+    // 3. `--no-recurse-submodules` overrides `submodule.recurse=true`.
+    assert_cli_success(
+        &run_libra_command(&["checkout", "--no-recurse-submodules", "B1"], &sup),
+        "checkout --no-recurse-submodules B1",
+    );
+    assert_eq!(fs::read_to_string(sup.join("root.txt")).unwrap(), "B1\n");
+    assert_eq!(
+        csr_libra_rev_parse(&sub, "HEAD"),
+        s2,
+        "--no-recurse-submodules must leave submodule at S2"
+    );
+
+    // 4. Dirty submodule refuses without `--force` when target gitlink differs (S2 -> S1),
+    //    and succeeds with `--force`.
+    assert_cli_success(
+        &run_libra_command(&["checkout", "--no-recurse-submodules", "B2"], &sup),
+        "switch superproject back to B2 while sub stays at S2",
+    );
+    fs::write(sub.join("sub.txt"), "dirty-sub\n").expect("dirty sub");
+    let dirty_co = run_libra_command(&["checkout", "--recurse-submodules", "B1"], &sup);
+    assert!(
+        !dirty_co.status.success(),
+        "dirty submodule must block non-force checkout --recurse-submodules"
+    );
+    let force_co = run_libra_command(&["checkout", "--force", "--recurse-submodules", "B1"], &sup);
+    assert_cli_success(&force_co, "checkout --force --recurse-submodules B1");
+    assert_eq!(csr_libra_rev_parse(&sub, "HEAD"), s1);
+    assert_eq!(fs::read_to_string(sub.join("sub.txt")).unwrap(), "sub-v1\n");
+
+    // 5. `.git`-backed submodule interop when `/usr/bin/git` is available.
+    if std::path::Path::new("/usr/bin/git").is_file() {
+        let sup_git = root.path().join("super_with_git_sub");
+        let sub_git = sup_git.join("gsub");
+        fs::create_dir_all(&sub_git).expect("mkdir gsub");
+        init_repo_via_cli(&sup_git);
+        configure_identity_via_cli(&sup_git);
+        csr_init_git_repo(&sub_git);
+
+        fs::write(sub_git.join("g.txt"), "g1\n").expect("write g1");
+        assert!(
+            csr_run_git_bytes(&sub_git, &["add", "g.txt"], None)
+                .status
+                .success()
+        );
+        assert!(
+            csr_run_git_bytes(&sub_git, &["commit", "-q", "-m", "G1"], None)
+                .status
+                .success()
+        );
+        let g1 = csr_git_rev_parse(&sub_git, "HEAD");
+
+        assert_cli_success(
+            &run_libra_command(
+                &[
+                    "update-index",
+                    "--add",
+                    "--cacheinfo",
+                    &format!("160000,{g1},gsub"),
+                ],
+                &sup_git,
+            ),
+            "stage gsub G1",
+        );
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "G1-sup", "--no-verify"], &sup_git),
+            "commit G1-sup",
+        );
+        assert_cli_success(
+            &run_libra_command(&["branch", "GB1"], &sup_git),
+            "branch GB1",
+        );
+
+        fs::write(sub_git.join("g.txt"), "g2\n").expect("write g2");
+        assert!(
+            csr_run_git_bytes(&sub_git, &["add", "g.txt"], None)
+                .status
+                .success()
+        );
+        assert!(
+            csr_run_git_bytes(&sub_git, &["commit", "-q", "-m", "G2"], None)
+                .status
+                .success()
+        );
+        let g2 = csr_git_rev_parse(&sub_git, "HEAD");
+
+        assert_cli_success(
+            &run_libra_command(&["checkout", "-b", "GB2"], &sup_git),
+            "checkout -b GB2",
+        );
+        assert_cli_success(
+            &run_libra_command(
+                &["update-index", "--cacheinfo", &format!("160000,{g2},gsub")],
+                &sup_git,
+            ),
+            "stage gsub G2",
+        );
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "G2-sup", "--no-verify"], &sup_git),
+            "commit G2-sup",
+        );
+
+        assert_cli_success(
+            &run_libra_command(&["checkout", "--recurse-submodules", "GB1"], &sup_git),
+            "checkout --recurse-submodules GB1 (.git sub)",
+        );
+        assert_eq!(csr_git_rev_parse(&sub_git, "HEAD"), g1);
+        assert_eq!(fs::read_to_string(sub_git.join("g.txt")).unwrap(), "g1\n");
+    }
+}
+
+/// CSR2-09 AC2 (#718 / TC-0399 / `t5403#3`): `post-checkout` hook invocation on
+/// unborn `checkout -b`, normal branch checkout, file checkout (`flag=0`),
+/// `GIT_DIR` env propagation, and `core.hooksPath`.
+#[cfg(unix)]
+#[test]
+fn checkout_b_post_checkout_hook_tc0399() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let repo = tempdir().expect("tempdir");
+    let p = repo.path();
+    init_repo_via_cli(p);
+    configure_identity_via_cli(p);
+
+    let log_file = p.join("post-checkout.log");
+    let hook_path = p.join(".libra/hooks/post-checkout");
+    fs::create_dir_all(hook_path.parent().unwrap()).expect("mkdir hooks");
+    fs::write(
+        &hook_path,
+        format!(
+            "#!/bin/sh\necho \"$1 $2 $3|$GIT_DIR\" >> \"{}\"\n",
+            log_file.display()
+        ),
+    )
+    .expect("write post-checkout hook");
+    fs::set_permissions(&hook_path, fs::Permissions::from_mode(0o755)).expect("chmod hook");
+
+    // 1. Unborn `checkout -b new1` -> old=0000..., new=0000..., flag=1, GIT_DIR set.
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-b", "new1"], p),
+        "unborn checkout -b new1",
+    );
+    let zero_oid = "0".repeat(40);
+    let log1 = fs::read_to_string(&log_file).expect("read hook log after unborn checkout -b");
+    let lines1: Vec<&str> = log1.lines().collect();
+    assert_eq!(lines1.len(), 1, "expected 1 hook line: {log1}");
+    let (args1, git_dir1) = lines1[0].split_once('|').expect("pipe separator");
+    assert_eq!(args1, format!("{zero_oid} {zero_oid} 1"));
+    assert!(
+        git_dir1.ends_with(".libra"),
+        "expected GIT_DIR to point to .libra, got: {git_dir1}"
+    );
+
+    // 2. Commit C1, then `checkout -b new2` -> old=C1, new=C1, flag=1.
+    fs::write(p.join("a.txt"), "hello\n").expect("write a.txt");
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], p), "add a.txt");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "C1", "--no-verify"], p),
+        "commit C1",
+    );
+    let c1 = csr_libra_rev_parse(p, "HEAD");
+
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-b", "new2"], p),
+        "committed checkout -b new2",
+    );
+    let log2 = fs::read_to_string(&log_file).expect("read hook log after committed checkout -b");
+    let lines2: Vec<&str> = log2.lines().collect();
+    assert_eq!(lines2.len(), 2, "expected 2 hook lines: {log2}");
+    let (args2, _) = lines2[1].split_once('|').expect("pipe separator");
+    assert_eq!(args2, format!("{c1} {c1} 1"));
+
+    // 3. File checkout `checkout -- a.txt` -> old=C1, new=C1, flag=0.
+    fs::write(p.join("a.txt"), "modified\n").expect("edit a.txt");
+    assert_cli_success(
+        &run_libra_command(&["checkout", "--", "a.txt"], p),
+        "file checkout -- a.txt",
+    );
+    let log3 = fs::read_to_string(&log_file).expect("read hook log after file checkout");
+    let lines3: Vec<&str> = log3.lines().collect();
+    assert_eq!(lines3.len(), 3, "expected 3 hook lines: {log3}");
+    let (args3, _) = lines3[2].split_once('|').expect("pipe separator");
+    assert_eq!(args3, format!("{c1} {c1} 0"));
+
+    // 4. Custom `core.hooksPath` overrides `.libra/hooks`.
+    let custom_hooks = tempdir().expect("custom hooks dir");
+    let custom_log = p.join("custom-hook.log");
+    let custom_hook = custom_hooks.path().join("post-checkout");
+    fs::write(
+        &custom_hook,
+        format!(
+            "#!/bin/sh\necho \"custom:$1:$2:$3\" >> \"{}\"\n",
+            custom_log.display()
+        ),
+    )
+    .expect("write custom hook");
+    fs::set_permissions(&custom_hook, fs::Permissions::from_mode(0o755)).expect("chmod custom");
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "config",
+                "set",
+                "core.hooksPath",
+                custom_hooks.path().to_str().unwrap(),
+            ],
+            p,
+        ),
+        "set core.hooksPath",
+    );
+    assert_cli_success(
+        &run_libra_command(&["checkout", "new1"], p),
+        "checkout new1 with core.hooksPath",
+    );
+    let custom_text = fs::read_to_string(&custom_log).expect("read custom hook log");
+    assert_eq!(custom_text.trim(), format!("custom:{c1}:{c1}:1"));
+}
+
+/// CSR2-09 Comment #3 cascades: unborn `checkout -b` (`t3436#10/#3` TC-2384/2453)
+/// and `checkout --orphan` + `update-ref` (`t1400#12/#13` TC-3171/3172).
+#[test]
+fn checkout_unborn_cascades_t3436_and_t1400() {
+    // 1. t3436#10/#3 shape: unborn `checkout -b topic` -> commit -> branch -> rebase.
+    let repo1 = tempdir().expect("tempdir 1");
+    let p1 = repo1.path();
+    init_repo_via_cli(p1);
+    configure_identity_via_cli(p1);
+
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-b", "topic"], p1),
+        "unborn checkout -b topic",
+    );
+    assert_eq!(
+        csr_libra_head_sym(p1).as_deref(),
+        Some("refs/heads/topic"),
+        "HEAD must be attached to refs/heads/topic"
+    );
+    fs::write(p1.join("base.txt"), "base\n").expect("write base");
+    assert_cli_success(&run_libra_command(&["add", "base.txt"], p1), "add base");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "base", "--no-verify"], p1),
+        "commit base",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "upstream"], p1),
+        "branch upstream",
+    );
+    fs::write(p1.join("topic.txt"), "topic\n").expect("write topic");
+    assert_cli_success(&run_libra_command(&["add", "topic.txt"], p1), "add topic");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "topic", "--no-verify"], p1),
+        "commit topic",
+    );
+    assert_cli_success(
+        &run_libra_command(&["checkout", "upstream"], p1),
+        "checkout upstream",
+    );
+    fs::write(p1.join("up.txt"), "up\n").expect("write up");
+    assert_cli_success(&run_libra_command(&["add", "up.txt"], p1), "add up");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "up", "--no-verify"], p1),
+        "commit up",
+    );
+    assert_cli_success(
+        &run_libra_command(&["checkout", "topic"], p1),
+        "checkout topic",
+    );
+    assert_cli_success(
+        &run_libra_command(&["rebase", "upstream"], p1),
+        "rebase topic onto upstream",
+    );
+    assert!(p1.join("up.txt").exists() && p1.join("topic.txt").exists());
+
+    // 2. t1400#12/#13 shape: `checkout --orphan orphan-main` -> `update-ref`.
+    let repo2 = tempdir().expect("tempdir 2");
+    let p2 = repo2.path();
+    init_repo_via_cli(p2);
+    configure_identity_via_cli(p2);
+    fs::write(p2.join("init.txt"), "init\n").expect("write init");
+    assert_cli_success(&run_libra_command(&["add", "init.txt"], p2), "add init");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "init", "--no-verify"], p2),
+        "commit init",
+    );
+    let init_oid = csr_libra_rev_parse(p2, "HEAD");
+
+    assert_cli_success(
+        &run_libra_command(&["checkout", "--orphan", "orphan-main"], p2),
+        "checkout --orphan orphan-main",
+    );
+    assert!(
+        !run_libra_command(&["rev-parse", "--verify", "HEAD"], p2)
+            .status
+            .success(),
+        "orphan-main starts unborn"
+    );
+    assert_cli_success(
+        &run_libra_command(&["update-ref", "refs/heads/orphan-main", &init_oid], p2),
+        "update-ref refs/heads/orphan-main",
+    );
+    assert_eq!(csr_libra_rev_parse(p2, "HEAD"), init_oid);
 }

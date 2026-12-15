@@ -48,6 +48,7 @@ flowchart TD
 - 2026-07-09（plan-20260708 P0-11）：路径恢复委托的 restore 现在保留 tree item mode，`checkout HEAD -- <symlink>` 会在支持平台恢复真实 symlink；链接目标来自 blob 字节，不跟随或打开目标路径。回归守卫：`compat_symlink_basic`。
 - 2026-07-09（plan-20260708 P1-01）：显式路径恢复 `checkout [<tree-ish>] -- <pathspec>...` 继续委托 restore，但 restore 侧已统一接入共享 pathspec engine；因此 checkout path mode 支持 plain prefix、wildcard、`:(top)`/`:/`、`:(glob)`、`:(literal)`、`:(icase)`、`:(exclude)`、`:!`、`:^`，并按 `core.ignorecase` 作为默认大小写策略；wildcard-looking pattern 仍匹配同名字面路径或目录前缀（Git bracket-file / bracket-directory 行为）。回归守卫：`compat_pathspec_magic::checkout_path_mode_honors_shared_pathspec_magic`。
 - 历史结论：当前文档应以这些提交之后的代码、测试和兼容矩阵为准；更早的迁移式文档只保留为背景，不再作为事实来源。当前源码已公开 `[<branch>]`、`-b <new_branch> [<start-point>]`、`-B <new_branch> [<start-point>]`、`--orphan <new_branch>`、`checkout <commit>` / `-d`/`--detach` detached HEAD 与 `-- <pathspec>`。
+- 2026-12-08 Wave AH（`CSR2-01`/`CSR2-09`/`CFP-17`）：新增 `--[no-]recurse-submodules` 与 `submodule.recurse` 配置、向 `post-checkout` 导出 `GIT_DIR`/`GIT_WORK_TREE`，并解除稀疏守卫接入 `.libra/info/sparse-checkout` 物化。
 
 ## 当前状态
 
@@ -131,3 +132,30 @@ same-name unborn orphan without -f clears the index.
 ## `--track=direct|inherit`、`--no-track`、`branch.autoSetupMerge` 与裸 `--track`（CSR-10 / CSR-10a / #709）
 
 `CheckoutArgs.track` 升级为 `Option<branch::BranchTrackMode>`（复用 `branch::parse_track_mode`，`num_args = 0..=1, require_equals = true, default_missing_value = "direct"`，与新增 `--no-track` 互覆盖）；`branch.rs` 新增共享 `pub(crate)` 规划与持久化入口 `plan_checkout_branch_tracking`、`apply_planned_branch_upstream`、`resolve_remote_tracking_for_checkout`，统一处理 `--track=direct`、`--track=inherit`、`--no-track`、裸 `--track` 与 `branch.autoSetupMerge`（`true`/`always`/`inherit`/`false`/`simple`），非法 `--track=<bad>` 以 `LBR-CLI-002` 拒绝；无 `-b`/`-B` 的 `checkout --track <remote>/<branch>` 自动推导本地分支名并创建追踪分支。回归：`checkout_test::track_inherit_and_auto_setup_merge`、`checkout_test::bare_track_matches_direct`。
+
+## CSR-11..CSR-22 / CSR-29 / CSR-15a / CSR-30（2026-12-04）
+
+- **逐组件符号链接不跟随与 `--force` D/F 恢复（CSR-11 / CSR-13 / CSR-29 / CSR-14 / CSR-20 / CSR-30）**：`restore::remove_worktree_path_nofollow` 使用 pinned `beneath::open_root`/`open_beneath`/`lstat_beneath`/`unlinkat` 对删除路径做逐组件无跟随检查（绝不经前导符号链接删除外部文件）；`restore::prepare_worktree_ancestors_for_write` 在 `--force` 下仅 unlink 挡路普通文件或前导目录符号链接（不触碰链接目标）并重建真实目录，非 `--force` 绝不穿过前导符号链接写入；`preflight_worktree_directory_transitions` 与 `restore_worktree_tracked` 保持非空 submodule gitlink 保护，允许普通模式在目录内全部条目皆为计划删除时用目标文件替换非空目录（如 `destdir/`），目录内含未跟踪文件时以 `LBR-CONFLICT-002` 拒绝、`--force` 下清理后替换；普通 `checkout HEAD` 为保留工作区与当前分支的 no-op、`checkout --force HEAD` 恢复被替换的目录与本地改动并保持分支附着。
+- **`checkout -m`/`--merge` 合并切换（CSR-12）**：`CheckoutArgs` 新增 `-m`/`--merge`（与 `-f`/`--force` 互斥 `LBR-CLI-002`），复用 `merge::merge_checkout_bytes` 对当前 `HEAD`/本地修改/目标树执行三方合并；无冲突直接保留合并结果，冲突时切换 `HEAD`、写冲突标记并在索引记录 stage 1/2/3（随后 `checkout -f <branch>` 清回 stage 0）；经 `WorktreeRestoreSnapshot` 在写入失败（含 debug 注入点 `LIBRA_TEST_CHECKOUT_MERGE_FAIL_AFTER_INDEX=1` → `LBR-IO-002`）时完整回滚。
+- **`checkout --orphan <new-branch> [<start-point>]` 与 dirty 保护/回滚（CSR-15 / CSR-15a）**：移除对 `--orphan <start-point>` 的拒绝；未知 `<start-point>` 返回 `LBR-CLI-003`；与当前 `HEAD` 做 2-way 覆盖检查（已暂存/未暂存/未跟踪冲突以 `LBR-CONFLICT-002` 拒绝并列出冲突路径）；经 `WorktreeRestoreSnapshot` 回滚写入中途失败（含 `LIBRA_TEST_CHECKOUT_ORPHAN_FAIL_AFTER_INDEX=1` → `LBR-IO-002`），成功后设置 unborn `HEAD`（首次 `commit` 生成无父提交的 root commit）。
+- **unborn orphan 分支上的 `checkout -b`（CSR-16）**：在无提交的 unborn `HEAD` 上不带 `<start-point>` 执行 `checkout -b <new>` 时直接把 unborn `HEAD` 改指向 `<new>`，保留索引与工作区且不留原分支引用。
+- **全远端 DWIM 与多远端歧义不回退 pathspec（CSR-17 / CSR-19）**：`disambiguate_path_argument` 先于 `index_matches_path` 调用 `switch::resolve_checkout_dwim_remote`，多远端匹配直接以 `LBR-CONFLICT-002` 报告 `'<name>' matched multiple (<N>) remote tracking branches`（不再回退为 pathspec，`checkout -- <name>` 仍可显式恢复文件）；唯一远端匹配或经 `checkout.defaultRemote` 消歧选中时，直接按本地远程跟踪引用建分支并设置上游，不再执行 `pull`（`--json` 恒 `pulled: false` 并填充 `tracking.remote`）。
+- **2-way 预检保留可合并改动（CSR-18）**：`switch::ensure_switch_clean_or_force_with_plan` 对跨提交切换执行 Git 2-way merge 预检，在 `checkout -B <branch> <start-point>` 等场景保留目标树未触及的已暂存/未暂存改动（冲突时 `LBR-CONFLICT-002` 拒绝并保持仓库状态不变）。
+
+
+## Wave AC（2026-12-06，`CSR2-04` / `CSR2-11` / `CSR2-12` / `CFP-05`）
+
+- `CSR2-04`：`checkout -p`/`--patch` 旁路远端跟踪 DWIM。
+- `CFP-05`：多远端 DWIM 歧义遵循 `advice.checkoutAmbiguousRemoteBranchName` 并输出 `hint:` 提示。
+- `CSR2-11`：同提交 `checkout -B`/`--detach`/`-b` 保留暂存与工作区改动。
+- `CSR2-12`：unborn `HEAD` 下索引匹配 `<start-point>` 时允许 `checkout -b/-B <new> <start-point>`。
+
+## Wave AD（2026-12-06，`RBT-04` / `RBT-08` / `CSR2-13`）
+
+- `RBT-04`（`#556`）：支持非 `refs/heads/*` 符号 `HEAD` 与检出（`TC-0347`）。
+- `RBT-08`（`#685`）：`-b`/`-B`/`--orphan` 即使上一个分支已删除仍展开 `@{-1}`。
+- `CSR2-13`（`#724`）：支持自定义 `remote.<name>.fetch` DWIM refspec 与 `checkout <branch> --` 显式分隔（新增隐藏标记 `has_double_dash`）。
+## Wave AF（2026-12-07，`CSR2-03` / `CSR2-06` / `CSR2-07` / `CSR2-08`）
+
+- 修复未出生 `checkout --detach` D/F 冲突（`TC-0322`）与 `checkout --orphan` 分支列表（`TC-1787`）。
+- 接入 `crates/libra-core/src/internal/filter_process.rs` 长驻 `filter-process` 协议，并落地并行 checkout worker 与 `GIT_TRACE2_EVENT` `["git", "checkout--worker"]` 事件追踪。

@@ -74,6 +74,8 @@ pub struct ResetResourceRecord {
     pub target_blob_oid: Option<String>,
     pub target_mode: Option<u32>,
     pub installed_identity: Option<FilePhysicalIdentity>,
+    #[serde(default)]
+    pub created_parent_dirs: Vec<String>,
     pub outcome: ResourceRecoveryOutcome,
     pub conflict_detail: Option<String>,
 }

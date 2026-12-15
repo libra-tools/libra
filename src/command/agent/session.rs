@@ -186,21 +186,21 @@ async fn derive_tool_calls(
 }
 
 #[derive(Debug, Serialize)]
-struct SessionRow {
-    session_id: String,
-    agent_kind: String,
-    state: String,
-    working_dir: String,
-    started_at: i64,
-    last_event_at: i64,
+pub struct SessionRow {
+    pub session_id: String,
+    pub agent_kind: String,
+    pub state: String,
+    pub working_dir: String,
+    pub started_at: i64,
+    pub last_event_at: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
-    capture_status: Option<String>,
+    pub capture_status: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    capture_error_code: Option<String>,
+    pub capture_error_code: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    capture_error_stage: Option<String>,
+    pub capture_error_stage: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    capture_failed_at: Option<i64>,
+    pub capture_failed_at: Option<i64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -401,6 +401,7 @@ pub(crate) use crate::internal::ai::session::query::{
 /// started_at, session_id,] limit`. Keyset shape matches the index:
 /// `(started_at DESC, session_id ASC)` — see
 /// [`super::checkpoint::encode_page_cursor`].
+#[cfg_attr(not(feature = "storage-sqlite"), allow(dead_code))]
 pub(super) fn session_page_sql(with_agent: bool, with_state: bool, with_cursor: bool) -> String {
     let mut sql = String::from(SESSION_PAGE_COLUMNS);
     if with_agent {
@@ -421,70 +422,164 @@ pub(super) fn session_page_sql(with_agent: bool, with_state: bool, with_cursor: 
 /// pre-pagination output) plus `next_cursor` — the opaque `--cursor`
 /// token for the next page, `null` once the listing is exhausted.
 #[derive(Debug, Serialize)]
-struct SessionListPage {
-    schema_version: u32,
-    sessions: Vec<SessionRow>,
-    next_cursor: Option<String>,
+pub struct SessionListPage {
+    pub schema_version: u32,
+    pub sessions: Vec<SessionRow>,
+    pub next_cursor: Option<String>,
 }
 
-async fn list(args: SessionListArgs, output: &OutputConfig) -> CliResult<()> {
-    let (limit, clamp_note) = resolve_page_limit(args.limit);
-    if let Some(note) = &clamp_note {
-        eprintln!("{note}");
+/// Shared session-show query payload used by both `libra agent session show`
+/// and MCP `libra_trace_session_show` (GC-02).
+pub struct SessionShowData {
+    pub session: SessionRow,
+    provider_session_id: String,
+    #[cfg_attr(not(feature = "storage-sqlite"), allow(dead_code))]
+    terminal_capture: Option<CaptureTerminalDiagnostic>,
+    #[cfg_attr(not(feature = "storage-sqlite"), allow(dead_code))]
+    summary: Option<SessionSummaryView>,
+    #[cfg_attr(not(feature = "storage-sqlite"), allow(dead_code))]
+    commit_links: Option<SessionCommitLinks>,
+}
+
+impl SessionShowData {
+    /// Serialize the exact `data` payload emitted by `libra --json agent session show`.
+    pub fn to_json_value(&self) -> CliResult<serde_json::Value> {
+        if self.terminal_capture.is_some() {
+            serde_json::to_value(SessionShowOutput {
+                session: &self.session,
+                terminal_capture: self.terminal_capture.as_ref(),
+                summary: self.summary.as_ref(),
+                commit_links: self.commit_links.as_ref(),
+            })
+            .map_err(|e| CliError::fatal(format!("failed to serialize agent_session: {e}")))
+        } else {
+            serde_json::to_value(&self.session)
+                .map_err(|e| CliError::fatal(format!("failed to serialize agent_session: {e}")))
+        }
     }
+}
+
+#[cfg(feature = "storage-redb")]
+pub(super) fn is_capture_store_missing(err: &crate::storage::error::StorageBackendError) -> bool {
+    matches!(
+        err,
+        crate::storage::error::StorageBackendError::NotFound { .. }
+            | crate::storage::error::StorageBackendError::Io {
+                kind: std::io::ErrorKind::NotFound,
+                ..
+            }
+    )
+}
+
+#[cfg(feature = "storage-sqlite")]
+pub(super) async fn open_sqlite_capture_for_query(
+    storage: &Path,
+    readonly_only: bool,
+) -> CliResult<sea_orm::DatabaseConnection> {
+    match crate::storage::runtime::detect_repo_backend(storage).map_err(CliError::from)? {
+        StorageBackendKind::Redb => Err(CliError::internal(
+            "open_sqlite_capture_for_query called for Redb repository",
+        )),
+        StorageBackendKind::Sqlite => {
+            if !readonly_only {
+                return store::open_current().await.map_err(|error| {
+                    CliError::fatal(format!("failed to open the capture database: {error}"))
+                });
+            }
+            match store::open_readonly(storage, store::COMMAND_BUSY_TIMEOUT).await {
+                Ok(conn) => Ok(conn),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    let repo_db = storage.join(crate::utils::util::DATABASE);
+                    if !repo_db.is_file() {
+                        return Err(CliError::fatal(
+                            "repository database file does not exist".to_string(),
+                        ));
+                    }
+                    let filename = std::path::absolute(&repo_db).map_err(|err| {
+                        CliError::fatal(format!(
+                            "cannot resolve repository database path '{}': {err}",
+                            repo_db.display()
+                        ))
+                    })?;
+                    let mut options =
+                        sea_orm::ConnectOptions::new("sqlite://capture-fallback-readonly");
+                    options.max_connections(1);
+                    options.sqlx_logging(false);
+                    options.map_sqlx_sqlite_pool_opts(crate::internal::db::sqlite_pool_options);
+                    options.map_sqlx_sqlite_opts(move |opts| {
+                        opts.filename(&filename)
+                            .read_only(true)
+                            .create_if_missing(false)
+                            .busy_timeout(std::time::Duration::from_millis(500))
+                    });
+                    sea_orm::Database::connect(options).await.map_err(|err| {
+                        CliError::fatal(format!(
+                            "failed to open repository database read-only: {err}"
+                        ))
+                    })
+                }
+                Err(error) => Err(CliError::fatal(format!(
+                    "failed to open the capture database: {error}"
+                ))),
+            }
+        }
+    }
+}
+
+/// Shared keyset-paginated query for `agent session list` and MCP
+/// `libra_trace_session_list` (MC-12 / GC-02).
+pub async fn query_session_list_page(
+    agent: Option<&str>,
+    state: Option<&str>,
+    limit: Option<u64>,
+    cursor: Option<&str>,
+    readonly_only: bool,
+) -> CliResult<(SessionListPage, Option<String>)> {
+    let (limit, clamp_note) = resolve_page_limit(limit);
     // Decode the cursor before touching the database so a malformed value
     // is a pure usage error.
-    let cursor = args.cursor.as_deref().map(decode_page_cursor).transpose()?;
+    let cursor = cursor.map(decode_page_cursor).transpose()?;
 
     let storage =
         crate::utils::util::try_get_storage_path(None).map_err(|_| CliError::repo_not_found())?;
 
-    match crate::storage::runtime::detect_repo_backend(&storage).map_err(CliError::from)? {
+    let page = match crate::storage::runtime::detect_repo_backend(&storage)
+        .map_err(CliError::from)?
+    {
         StorageBackendKind::Redb => {
             #[cfg(feature = "storage-redb")]
             {
-                let capture = crate::storage::runtime::open_capture_store_read_only(&storage)
-                    .await
-                    .map_err(CliError::from)?;
-                let normalized_agent =
-                    args.agent
-                        .as_deref()
-                        .map(|agent| match AgentKind::from_cli_slug(agent) {
-                            Some(kind) => kind.as_db_str().to_string(),
-                            None => agent.to_string(),
-                        });
-                let mut rows = capture
-                    .list_sessions_by_started_desc()
-                    .await
-                    .map_err(CliError::from)?;
-                rows.sort_by(|a, b| {
-                    b.started_at
-                        .cmp(&a.started_at)
-                        .then_with(|| a.session_id.cmp(&b.session_id))
+                let _ = readonly_only;
+                let capture =
+                    match crate::storage::runtime::open_capture_store_read_only(&storage).await {
+                        Ok(capture) => capture,
+                        Err(err) if is_capture_store_missing(&err) => {
+                            return Ok((
+                                SessionListPage {
+                                    schema_version: PAGE_SCHEMA_VERSION,
+                                    sessions: Vec::new(),
+                                    next_cursor: None,
+                                },
+                                clamp_note,
+                            ));
+                        }
+                        Err(err) => return Err(CliError::from(err)),
+                    };
+                let normalized_agent = agent.map(|agent| match AgentKind::from_cli_slug(agent) {
+                    Some(kind) => kind.as_db_str().to_string(),
+                    None => agent.to_string(),
                 });
+                let rows = capture
+                    .list_sessions_page(
+                        normalized_agent.as_deref(),
+                        state,
+                        cursor.as_ref().map(|(ts, id)| (*ts, id.as_str())),
+                        limit as usize + 1,
+                    )
+                    .await
+                    .map_err(CliError::from)?;
                 let mut out: Vec<SessionRow> = rows
                     .into_iter()
-                    .filter(|row| {
-                        if let Some(agent) = &normalized_agent
-                            && row.agent_kind.as_str() != agent.as_str()
-                        {
-                            return false;
-                        }
-                        if let Some(state) = &args.state
-                            && row.state.as_str() != state.as_str()
-                        {
-                            return false;
-                        }
-                        if let Some((cursor_ts, cursor_id)) = &cursor
-                            && !(row.started_at < *cursor_ts
-                                || (row.started_at == *cursor_ts
-                                    && row.session_id.as_str() > cursor_id.as_str()))
-                        {
-                            return false;
-                        }
-                        true
-                    })
-                    .take(limit as usize + 1)
                     .map(|row| SessionRow {
                         session_id: row.session_id,
                         agent_kind: row.agent_kind.as_str().to_string(),
@@ -505,62 +600,56 @@ async fn list(args: SessionListArgs, output: &OutputConfig) -> CliResult<()> {
                 } else {
                     None
                 };
-                emit_list(
-                    &SessionListPage {
-                        schema_version: PAGE_SCHEMA_VERSION,
-                        sessions: out,
-                        next_cursor,
-                    },
-                    output,
-                )
+                SessionListPage {
+                    schema_version: PAGE_SCHEMA_VERSION,
+                    sessions: out,
+                    next_cursor,
+                }
             }
             #[cfg(not(feature = "storage-redb"))]
             {
-                let _ = (limit, cursor, output);
-                Err(
+                let _ = (agent, state, limit, cursor, readonly_only);
+                return Err(
                     crate::storage::error::StorageBackendError::UnsupportedBackend {
                         requested: "redb".to_string(),
                         detail: "this Libra binary was compiled without `storage-redb`".to_string(),
                     }
                     .into_cli_error(),
-                )
+                );
             }
         }
         StorageBackendKind::Sqlite => {
             #[cfg(feature = "storage-sqlite")]
             {
-                let conn = store::open_current().await.map_err(|error| {
-                    CliError::fatal(format!("failed to open the capture database: {error}"))
-                })?;
+                let conn = open_sqlite_capture_for_query(&storage, readonly_only).await?;
                 let backend = conn.get_database_backend();
 
                 if !table_exists(&conn, "agent_session").await? {
-                    return emit_list(
-                        &SessionListPage {
+                    return Ok((
+                        SessionListPage {
                             schema_version: PAGE_SCHEMA_VERSION,
                             sessions: Vec::new(),
                             next_cursor: None,
                         },
-                        output,
-                    );
+                        clamp_note,
+                    ));
                 }
 
-                let sql =
-                    session_page_sql(args.agent.is_some(), args.state.is_some(), cursor.is_some());
+                let sql = session_page_sql(agent.is_some(), state.is_some(), cursor.is_some());
                 let mut values: Vec<sea_orm::Value> = Vec::new();
-                if let Some(agent) = &args.agent {
+                if let Some(agent) = agent {
                     // The CLI accepts hyphenated slugs (`claude-code`) but the database
                     // stores the snake_case `agent_kind` (`claude_code`). Translate to
                     // the storage form so a `--agent claude-code` filter actually
                     // matches rows. Codex review P1 #6.
                     let normalized = match AgentKind::from_cli_slug(agent) {
                         Some(kind) => kind.as_db_str().to_string(),
-                        None => agent.clone(),
+                        None => agent.to_string(),
                     };
                     values.push(normalized.into());
                 }
-                if let Some(state) = &args.state {
-                    values.push(state.clone().into());
+                if let Some(state) = state {
+                    values.push(state.to_string().into());
                 }
                 if let Some((timestamp, id)) = &cursor {
                     values.push((*timestamp).into());
@@ -607,32 +696,36 @@ async fn list(args: SessionListArgs, output: &OutputConfig) -> CliResult<()> {
                 } else {
                     None
                 };
-                emit_list(
-                    &SessionListPage {
-                        schema_version: PAGE_SCHEMA_VERSION,
-                        sessions: out,
-                        next_cursor,
-                    },
-                    output,
-                )
+                SessionListPage {
+                    schema_version: PAGE_SCHEMA_VERSION,
+                    sessions: out,
+                    next_cursor,
+                }
             }
             #[cfg(not(feature = "storage-sqlite"))]
             {
-                let _ = (limit, cursor, output);
-                Err(
+                let _ = (agent, state, limit, cursor, readonly_only);
+                return Err(
                     crate::storage::error::StorageBackendError::UnsupportedBackend {
                         requested: "sqlite".to_string(),
                         detail: "this Libra binary was compiled without `storage-sqlite`"
                             .to_string(),
                     }
                     .into_cli_error(),
-                )
+                );
             }
         }
-    }
+    };
+    Ok((page, clamp_note))
 }
 
-async fn show(args: SessionShowArgs, output: &OutputConfig) -> CliResult<()> {
+/// Shared by-id session query for `agent session show` and MCP
+/// `libra_trace_session_show` (MC-12 / GC-02). Never reads transcript bodies.
+pub async fn query_session_show_data(
+    session_id: &str,
+    commit_page: u16,
+    readonly_only: bool,
+) -> CliResult<SessionShowData> {
     let storage =
         crate::utils::util::try_get_storage_path(None).map_err(|_| CliError::repo_not_found())?;
 
@@ -640,26 +733,30 @@ async fn show(args: SessionShowArgs, output: &OutputConfig) -> CliResult<()> {
         StorageBackendKind::Redb => {
             #[cfg(feature = "storage-redb")]
             {
-                let capture = crate::storage::runtime::open_capture_store_read_only(&storage)
-                    .await
-                    .map_err(CliError::from)?;
+                let _ = (commit_page, readonly_only);
+                let capture =
+                    match crate::storage::runtime::open_capture_store_read_only(&storage).await {
+                        Ok(capture) => capture,
+                        Err(err) if is_capture_store_missing(&err) => {
+                            return Err(CliError::fatal(format!(
+                                "no captured session matches id '{session_id}'"
+                            )));
+                        }
+                        Err(err) => return Err(CliError::from(err)),
+                    };
                 let rec = capture
-                    .get_session(&args.session_id)
+                    .get_session(session_id)
                     .await
                     .map_err(CliError::from)?
                     .ok_or_else(|| {
-                        CliError::fatal(format!(
-                            "no captured session matches id '{}'",
-                            args.session_id
-                        ))
+                        CliError::fatal(format!("no captured session matches id '{session_id}'"))
                     })?;
                 let capture_diag = capture_diagnostic_from_metadata(&rec.metadata_json);
-                let agent_kind = rec.agent_kind.as_str().to_string();
                 let payload = SessionRow {
-                    session_id: rec.session_id.clone(),
-                    agent_kind: agent_kind.clone(),
+                    session_id: rec.session_id,
+                    agent_kind: rec.agent_kind.as_str().to_string(),
                     state: rec.state.as_str().to_string(),
-                    working_dir: rec.working_dir.clone(),
+                    working_dir: rec.working_dir,
                     started_at: rec.started_at,
                     last_event_at: rec.last_event_at,
                     capture_status: capture_diag.status,
@@ -667,42 +764,17 @@ async fn show(args: SessionShowArgs, output: &OutputConfig) -> CliResult<()> {
                     capture_error_stage: capture_diag.error_stage,
                     capture_failed_at: capture_diag.failed_at,
                 };
-                let transcript = if let Some(path) = args.extract_transcript.as_deref() {
-                    Some(extract_transcript_from_capture_identity(
-                        &agent_kind,
-                        &rec.session_id,
-                        &rec.working_dir,
-                        &rec.provider_session_id,
-                        path,
-                    )?)
-                } else {
-                    None
-                };
-                if output.is_json()
-                    && let Some(transcript) = transcript
-                {
-                    return emit_json_data(
-                        "agent_session",
-                        &SessionTranscriptExtractionOutput {
-                            session: payload,
-                            extracted_transcript: transcript,
-                        },
-                        output,
-                    );
-                }
-                emit_one(&payload, output)?;
-                if let Some(transcript) = transcript
-                    && !output.quiet
-                    && !output.is_json()
-                {
-                    println!("transcript     : {}", transcript.output_path);
-                    println!("transcript_len : {} bytes", transcript.bytes);
-                }
-                Ok(())
+                Ok(SessionShowData {
+                    session: payload,
+                    provider_session_id: rec.provider_session_id,
+                    terminal_capture: None,
+                    summary: None,
+                    commit_links: None,
+                })
             }
             #[cfg(not(feature = "storage-redb"))]
             {
-                let _ = (args, output);
+                let _ = (session_id, commit_page, readonly_only);
                 Err(
                     crate::storage::error::StorageBackendError::UnsupportedBackend {
                         requested: "redb".to_string(),
@@ -715,15 +787,12 @@ async fn show(args: SessionShowArgs, output: &OutputConfig) -> CliResult<()> {
         StorageBackendKind::Sqlite => {
             #[cfg(feature = "storage-sqlite")]
             {
-                let conn = store::open_current().await.map_err(|error| {
-                    CliError::fatal(format!("failed to open the capture database: {error}"))
-                })?;
+                let conn = open_sqlite_capture_for_query(&storage, readonly_only).await?;
                 let backend = conn.get_database_backend();
 
                 if !table_exists(&conn, "agent_session").await? {
                     return Err(CliError::fatal(format!(
-                        "no captured session matches '{}': agent_session table not yet present (run `libra init`?)",
-                        args.session_id
+                        "no captured session matches '{session_id}': agent_session table not yet present (run `libra init`?)"
                     )));
                 }
 
@@ -737,7 +806,7 @@ async fn show(args: SessionShowArgs, output: &OutputConfig) -> CliResult<()> {
                             THEN '{{}}' ELSE COALESCE(metadata_json, '{{}}') END AS metadata_json \
                      FROM agent_session WHERE session_id = ? LIMIT 1"
                     ),
-                    [args.session_id.clone().into()],
+                    [session_id.into()],
                 );
                 let snapshot = conn.begin().await.map_err(|e| {
                     CliError::fatal(format!("failed to start session diagnostic read: {e}"))
@@ -757,7 +826,7 @@ async fn show(args: SessionShowArgs, output: &OutputConfig) -> CliResult<()> {
                     Some(
                         CaptureCatalogStore::terminal_diagnostic_for_session(
                             &snapshot,
-                            &args.session_id,
+                            session_id,
                             chrono::Utc::now().timestamp_millis(),
                         )
                         .await
@@ -771,7 +840,7 @@ async fn show(args: SessionShowArgs, output: &OutputConfig) -> CliResult<()> {
                 let summary_read = if terminal_capture.is_some() {
                     Some(match crate::utils::util::try_get_storage_path(None) {
                         Ok(storage) => {
-                            SessionSummaryRead::prepare(&snapshot, &storage, &args.session_id).await
+                            SessionSummaryRead::prepare(&snapshot, &storage, session_id).await
                         }
                         Err(_) => Err(anyhow::anyhow!("session summary storage is unavailable")),
                     })
@@ -779,10 +848,7 @@ async fn show(args: SessionShowArgs, output: &OutputConfig) -> CliResult<()> {
                     None
                 };
                 let commit_links = if terminal_capture.is_some() {
-                    Some(
-                        read_session_commit_links(&snapshot, &args.session_id, args.commit_page)
-                            .await,
-                    )
+                    Some(read_session_commit_links(&snapshot, session_id, commit_page).await)
                 } else {
                     None
                 };
@@ -797,8 +863,7 @@ async fn show(args: SessionShowArgs, output: &OutputConfig) -> CliResult<()> {
                 match row {
                     Some(row) => {
                         let metadata_json =
-                            match decode_session_show_text(&row, "metadata_json", &args.session_id)
-                            {
+                            match decode_session_show_text(&row, "metadata_json", session_id) {
                                 Ok(value) => value,
                                 // The catalog already made malformed Codex metadata explicit.
                                 // Keep that unavailable diagnostic visible even for invalid UTF-8.
@@ -812,137 +877,45 @@ async fn show(args: SessionShowArgs, output: &OutputConfig) -> CliResult<()> {
                                 Err(error) => return Err(error),
                             };
                         let capture = capture_diagnostic_from_metadata(&metadata_json);
-                        let session_id =
-                            decode_session_show_text(&row, "session_id", &args.session_id)?;
-                        let agent_kind =
-                            decode_session_show_text(&row, "agent_kind", &args.session_id)?;
-                        let provider_session_id = decode_session_show_text(
-                            &row,
-                            "provider_session_id",
-                            &args.session_id,
-                        )?;
+                        let row_session_id =
+                            decode_session_show_text(&row, "session_id", session_id)?;
+                        let agent_kind = decode_session_show_text(&row, "agent_kind", session_id)?;
+                        let provider_session_id =
+                            decode_session_show_text(&row, "provider_session_id", session_id)?;
                         let working_dir =
-                            decode_session_show_text(&row, "working_dir", &args.session_id)?;
+                            decode_session_show_text(&row, "working_dir", session_id)?;
                         let payload = SessionRow {
-                            session_id: session_id.clone(),
-                            agent_kind: agent_kind.clone(),
-                            state: decode_session_show_text(&row, "state", &args.session_id)?,
-                            working_dir: working_dir.clone(),
-                            started_at: decode_session_show_i64(
-                                &row,
-                                "started_at",
-                                &args.session_id,
-                            )?,
+                            session_id: row_session_id,
+                            agent_kind,
+                            state: decode_session_show_text(&row, "state", session_id)?,
+                            working_dir,
+                            started_at: decode_session_show_i64(&row, "started_at", session_id)?,
                             last_event_at: decode_session_show_i64(
                                 &row,
                                 "last_event_at",
-                                &args.session_id,
+                                session_id,
                             )?,
                             capture_status: capture.status,
                             capture_error_code: capture.error_code,
                             capture_error_stage: capture.error_stage,
                             capture_failed_at: capture.failed_at,
                         };
-                        let transcript = if let Some(path) = args.extract_transcript.as_deref() {
-                            Some(extract_transcript_from_capture_identity(
-                                &agent_kind,
-                                &session_id,
-                                &working_dir,
-                                &provider_session_id,
-                                path,
-                            )?)
-                        } else {
-                            None
-                        };
-                        if output.is_json()
-                            && let Some(transcript) = transcript
-                        {
-                            return emit_json_data(
-                                "agent_session",
-                                &SessionTranscriptExtractionOutput {
-                                    session: payload,
-                                    extracted_transcript: transcript,
-                                },
-                                output,
-                            );
-                        }
-                        if output.is_json() && terminal_capture.is_some() {
-                            emit_json_data(
-                                "agent_session",
-                                &SessionShowOutput {
-                                    session: &payload,
-                                    terminal_capture: terminal_capture.as_ref(),
-                                    summary: summary.as_ref(),
-                                    commit_links: commit_links.as_ref(),
-                                },
-                                output,
-                            )?;
-                        } else {
-                            emit_one(&payload, output)?;
-                            if !output.quiet
-                                && let Some(summary) = summary.as_ref()
-                            {
-                                emit_summary(summary);
-                            }
-                            if !output.quiet
-                                && let Some(terminal) = terminal_capture
-                            {
-                                println!("terminal_state: {}", terminal.status);
-                                println!("terminal_owner: {}", terminal.owner);
-                                println!("terminal_reason: {}", terminal.reason);
-                                println!("terminal_superseded: {}", terminal.superseded);
-                                if terminal.status == "completed" {
-                                    println!(
-                                        "terminal_help : receipt completed; inspect checkpoint show/export for thinking availability"
-                                    );
-                                } else {
-                                    println!(
-                                        "terminal_help : inspect `libra agent doctor`; repair requires the original worktree/workspace and explicit `--repair`"
-                                    );
-                                }
-                            }
-                            if !output.quiet
-                                && let Some(links) = &commit_links
-                            {
-                                println!(
-                                    "commit_links: {} (page {}; evidence completeness unknown)",
-                                    links.links.len(),
-                                    links.page
-                                );
-                                for link in &links.links {
-                                    println!("  {} {}", link.hash_kind, link.commit_oid);
-                                }
-                                if links.has_more {
-                                    println!("  more: use --commit-page {}", links.page + 1);
-                                }
-                                if links.page_limit_reached {
-                                    println!(
-                                        "  page limit reached; additional links are outside this bounded view"
-                                    );
-                                }
-                                if links.evidence_state != "available" {
-                                    println!("  link evidence: unavailable for the current scope");
-                                }
-                            }
-                        }
-                        if let Some(transcript) = transcript
-                            && !output.quiet
-                            && !output.is_json()
-                        {
-                            println!("transcript     : {}", transcript.output_path);
-                            println!("transcript_len : {} bytes", transcript.bytes);
-                        }
-                        Ok(())
+                        Ok(SessionShowData {
+                            session: payload,
+                            provider_session_id,
+                            terminal_capture,
+                            summary,
+                            commit_links,
+                        })
                     }
                     None => Err(CliError::fatal(format!(
-                        "no captured session matches id '{}'",
-                        args.session_id
+                        "no captured session matches id '{session_id}'"
                     ))),
                 }
             }
             #[cfg(not(feature = "storage-sqlite"))]
             {
-                let _ = (args, output);
+                let _ = (session_id, commit_page, readonly_only);
                 Err(
                     crate::storage::error::StorageBackendError::UnsupportedBackend {
                         requested: "sqlite".to_string(),
@@ -954,6 +927,113 @@ async fn show(args: SessionShowArgs, output: &OutputConfig) -> CliResult<()> {
             }
         }
     }
+}
+
+async fn list(args: SessionListArgs, output: &OutputConfig) -> CliResult<()> {
+    let (page, clamp_note) = query_session_list_page(
+        args.agent.as_deref(),
+        args.state.as_deref(),
+        args.limit,
+        args.cursor.as_deref(),
+        false,
+    )
+    .await?;
+    if let Some(note) = &clamp_note {
+        eprintln!("{note}");
+    }
+    emit_list(&page, output)
+}
+
+async fn show(args: SessionShowArgs, output: &OutputConfig) -> CliResult<()> {
+    let data = query_session_show_data(&args.session_id, args.commit_page, false).await?;
+    let transcript = if let Some(path) = args.extract_transcript.as_deref() {
+        Some(extract_transcript_from_capture_identity(
+            &data.session.agent_kind,
+            &data.session.session_id,
+            &data.session.working_dir,
+            &data.provider_session_id,
+            path,
+        )?)
+    } else {
+        None
+    };
+    if output.is_json()
+        && let Some(transcript) = transcript
+    {
+        return emit_json_data(
+            "agent_session",
+            &SessionTranscriptExtractionOutput {
+                session: data.session,
+                extracted_transcript: transcript,
+            },
+            output,
+        );
+    }
+    if output.is_json() && data.terminal_capture.is_some() {
+        emit_json_data(
+            "agent_session",
+            &SessionShowOutput {
+                session: &data.session,
+                terminal_capture: data.terminal_capture.as_ref(),
+                summary: data.summary.as_ref(),
+                commit_links: data.commit_links.as_ref(),
+            },
+            output,
+        )?;
+    } else {
+        emit_one(&data.session, output)?;
+        if !output.quiet
+            && let Some(summary) = data.summary.as_ref()
+        {
+            emit_summary(summary);
+        }
+        if !output.quiet
+            && let Some(terminal) = data.terminal_capture
+        {
+            println!("terminal_state: {}", terminal.status);
+            println!("terminal_owner: {}", terminal.owner);
+            println!("terminal_reason: {}", terminal.reason);
+            println!("terminal_superseded: {}", terminal.superseded);
+            if terminal.status == "completed" {
+                println!(
+                    "terminal_help : receipt completed; inspect checkpoint show/export for thinking availability"
+                );
+            } else {
+                println!(
+                    "terminal_help : inspect `libra agent doctor`; repair requires the original worktree/workspace and explicit `--repair`"
+                );
+            }
+        }
+        if !output.quiet
+            && let Some(links) = &data.commit_links
+        {
+            println!(
+                "commit_links: {} (page {}; evidence completeness unknown)",
+                links.links.len(),
+                links.page
+            );
+            for link in &links.links {
+                println!("  {} {}", link.hash_kind, link.commit_oid);
+            }
+            if links.has_more {
+                println!("  more: use --commit-page {}", links.page + 1);
+            }
+            if links.page_limit_reached {
+                println!("  page limit reached; additional links are outside this bounded view");
+            }
+            if links.evidence_state != "available" {
+                println!("  link evidence: unavailable for the current scope");
+            }
+        }
+    }
+    if let Some(transcript) = transcript
+        && !output.quiet
+        && !output.is_json()
+    {
+        println!("transcript     : {}", transcript.output_path);
+        println!("transcript_len : {} bytes", transcript.bytes);
+    }
+    Ok(())
 }
 
 #[cfg_attr(not(feature = "storage-sqlite"), allow(dead_code))]

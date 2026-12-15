@@ -453,3 +453,6 @@ Note: jj does not have a bisect command. Users who need binary search debugging 
 | `LBR-BISECT-001` | `bad`, `good`, `skip`, `log`, `view`, `run` or `terms` invoked without a bisect session (`NOT_IN_BISECT`); exit 128. `reset` without a session is NOT an error: it prints `We are not bisecting.` and exits 0. |
 | `LBR-BISECT-002` | `bisect run` command exited with code ≥ 128 or was killed by a signal (`BISECT_RUN_FAILED`) |
 | `LBR-BISECT-003` | `bisect run` cannot advance because no candidate commits remain (`BISECT_NO_CANDIDATES`) |
+## Wave AE Notes (`CSN-02`)
+
+- `libra bisect visualize` / `libra bisect view` forwards extra arguments (such as `-p -- <path>`, including pathspecs starting with `-` or containing spaces) directly to the underlying log viewer (`DEFER-CS-02`).

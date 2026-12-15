@@ -7,7 +7,7 @@ mod expr;
 use std::{
     collections::HashMap,
     fs,
-    io::{BufRead, IsTerminal},
+    io::{BufRead, IsTerminal, Read},
     path::{Path, PathBuf},
 };
 
@@ -18,6 +18,7 @@ use ignore::{
     Match,
     gitignore::{Gitignore, GitignoreBuilder},
 };
+use libra_core::internal::status_types::quote_pathname;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 use serde::Serialize;
 
@@ -26,6 +27,7 @@ use crate::{
     internal::{db, model::object_index},
     utils::{
         attributes::AttributeState,
+        beneath,
         error::{CliError, CliResult, StableErrorCode},
         git_color::{
             GIT_COLOR_CYAN, GIT_COLOR_GREEN, GIT_COLOR_MAGENTA, GIT_COLOR_RED_BOLD,
@@ -44,6 +46,7 @@ use crate::{
 
 #[derive(Debug)]
 enum GrepReadError {
+    SilentSkip,
     Skippable(String),
     Fatal(String),
 }
@@ -76,6 +79,7 @@ EXAMPLES:
 /// Search for patterns in tracked files in the working tree, index, or commit trees.
 #[derive(Parser, Debug)]
 #[command(
+    disable_help_flag = true,
     after_help = GREP_EXAMPLES,
     override_usage = "libra grep [OPTIONS] [-e] <PATTERN> [<rev>...] [[--] <path>...]"
 )]
@@ -245,9 +249,10 @@ pub struct GrepArgs {
     #[clap(long)]
     column: bool,
 
-    /// Recurse into submodules. Accepted for Git parity; silently skips
-    /// unpopulated gitlinks and refuses populated submodules in scope until
-    /// submodule search lands. Paired with `--no-recurse-submodules`; last wins.
+    /// Recursively search in each populated submodule (both `.libra` and `.git`
+    /// repositories) in scope across worktree, `--cached`, and tree/revision
+    /// modes. Unpopulated gitlinks are silently skipped. Paired with
+    /// `--no-recurse-submodules`; last wins.
     #[clap(
         long = "recurse-submodules",
         overrides_with_all = ["recurse_submodules", "no_recurse_submodules"]
@@ -392,6 +397,28 @@ pub struct GrepArgs {
         require_equals = true
     )]
     open_files_in_pager: Option<String>,
+
+    /// Suppress the file name prefix on output lines.
+    /// Paired with `-H`/`--with-filename`; the last one given wins.
+    #[clap(
+        short = 'h',
+        long = "no-filename",
+        overrides_with_all = ["no_filename", "with_filename"]
+    )]
+    no_filename: bool,
+
+    /// Print the file name for each match (the default).
+    /// Paired with `-h`/`--no-filename`; the last one given wins.
+    #[clap(
+        short = 'H',
+        long = "with-filename",
+        overrides_with_all = ["no_filename", "with_filename"]
+    )]
+    with_filename: bool,
+
+    /// Print help.
+    #[clap(long = "help", action = clap::ArgAction::Help, help = "Print help")]
+    help: Option<bool>,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -534,7 +561,7 @@ impl GrepAttributeReader {
             let configured = util::optional_cascaded_config_path("core.attributesFile", &workdir)
                 .or_else(|| util::xdg_config_home("attributes"));
             if let Some(attr_path) = configured
-                && let Ok(contents) = fs::read_to_string(&attr_path)
+                && let Some(contents) = read_attr_file_safe(&attr_path)
             {
                 rules.extend(parse_grep_attr_contents(&contents, &workdir));
             }
@@ -551,7 +578,7 @@ impl GrepAttributeReader {
                 for name in [".gitattributes", ".libra_attributes"] {
                     let file_path = dir.join(name);
                     if fs::symlink_metadata(&file_path).is_ok() {
-                        if let Ok(contents) = fs::read_to_string(&file_path) {
+                        if let Some(contents) = read_attr_file_safe(&file_path) {
                             rules.extend(parse_grep_attr_contents(&contents, &dir));
                         }
                     } else if allow_index_fallback
@@ -580,7 +607,7 @@ impl GrepAttributeReader {
         if self.info_rules.is_none() {
             let mut rules = Vec::new();
             for info_path in util::worktree_info_file_paths(&workdir, "attributes") {
-                if let Ok(contents) = fs::read_to_string(&info_path) {
+                if let Some(contents) = read_attr_file_safe(&info_path) {
                     rules.extend(parse_grep_attr_contents(&contents, &workdir));
                 }
             }
@@ -731,6 +758,15 @@ enum GrepRenderItem {
     Binary(usize),
 }
 
+/// Structured entry for human-mode rendering of file lists and binary notices
+/// so C-quoting applies only to the path component while JSON stays raw.
+#[derive(Debug, Clone)]
+struct GrepDisplayEntry {
+    revision: Option<String>,
+    path: String,
+    apply_cwd_display: bool,
+}
+
 /// Internal representation of a file to search, with optional blob hash for tree/index searches.
 struct SearchFile {
     /// Path used for display/output. Relative to the working-directory root for
@@ -743,10 +779,22 @@ struct SearchFile {
     apply_cwd_display: bool,
     /// Blob hash for tree/index searches (None for working tree / `--no-index`).
     blob_hash: Option<git_internal::hash::ObjectHash>,
+    /// Index blob fallback for `SKIP_WORKTREE` worktree entries when the file
+    /// is absent from disk.
+    fallback_blob_hash: Option<git_internal::hash::ObjectHash>,
+    /// Optional explicit objects directory for reading submodule blobs via
+    /// read-only `LocalStorage` (None uses the current superproject store).
+    objects_dir: Option<PathBuf>,
     /// Absolute path to read content from, used by `--no-index` (which may run
     /// outside a repository, where the working-dir resolution would panic). When
     /// `None`, the on-disk read resolves `path` against the repository working dir.
     read_override: Option<PathBuf>,
+    /// Pinned root directory for `beneath` fd-relative opening (worktree root or
+    /// `--no-index` traversal boundary).
+    beneath_root: Option<PathBuf>,
+    /// Relative path beneath `beneath_root` for `beneath::lstat_beneath` and
+    /// `open_beneath_regular_file`.
+    beneath_rel: Option<PathBuf>,
     /// Attribute lookup mode for this candidate (ADR-GP-07).
     attr_mode: GrepAttrMode,
     /// Optional explicit path used for attribute queries (e.g. `<rev>:<path>` blobs
@@ -806,11 +854,20 @@ pub struct GrepOutput {
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub binary_matches: Vec<String>,
     /// Warnings about skipped or unreadable files.
-    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    #[serde(default)]
     pub warnings: Vec<GrepWarning>,
     /// File-ordered human render entries interleaving text matches and binary match notices.
     #[serde(skip)]
     render_items: Vec<GrepRenderItem>,
+    /// Structured display metadata parallel to `binary_matches`.
+    #[serde(skip)]
+    binary_display_entries: Vec<GrepDisplayEntry>,
+    /// Structured display metadata parallel to `files_with_matches`.
+    #[serde(skip)]
+    files_with_matches_entries: Vec<GrepDisplayEntry>,
+    /// Structured display metadata parallel to `files_without_matches`.
+    #[serde(skip)]
+    files_without_matches_entries: Vec<GrepDisplayEntry>,
     /// Display paths of selected files for `-O`/`--open-files-in-pager`.
     #[serde(skip)]
     pager_files: Vec<String>,
@@ -935,7 +992,13 @@ pub async fn execute(args: GrepArgs) {
 /// Safe entry point that returns structured [`CliResult`] instead of printing
 /// errors and exiting. Searches for pattern matches in tracked files.
 pub async fn execute_safe(args: GrepArgs, output: &OutputConfig) -> CliResult<()> {
-    execute_safe_with_resolution(args, output, None).await
+    execute_safe_with_resolution(
+        args,
+        output,
+        None,
+        crate::utils::output::explicit_color_active(),
+    )
+    .await
 }
 
 /// Safe entry point with raw argv pre-scan resolution (ADR-GP-02).
@@ -943,42 +1006,73 @@ pub(crate) async fn execute_safe_with_resolution(
     mut args: GrepArgs,
     output: &OutputConfig,
     resolution: Option<&argv::GrepArgvResolution>,
+    color_explicit: bool,
 ) -> CliResult<()> {
     // `(` and `)` are boolean-expression tokens, not pathspecs (ADR-LG-08).
     args.pathspec.retain(|entry| entry != "(" && entry != ")");
     // `-<n>` is a numeric shorthand for `-C <n>`; the last context flag wins.
-    let argv_list: Vec<String> = if let Some(res) = resolution {
-        res.argv
-            .iter()
-            .skip(1)
-            .map(|s| s.to_string_lossy().into_owned())
-            .collect()
+    // When `argv::normalize_grep_argv` ran, it already distinguished standalone
+    // `-1`..`-9` from values of value-taking options (`-m -1`, `--max-depth -1`).
+    if let Some(res) = resolution {
+        if let Some(count) = res.numeric_context {
+            args.context = Some(count);
+        }
     } else {
-        std::env::args().skip(1).collect()
-    };
-    let mut numeric: Option<(usize, usize)> = None;
-    let mut explicit: Option<usize> = None;
-    for (index, arg) in argv_list.iter().enumerate() {
-        if arg == "--" {
-            break;
+        let argv_list: Vec<String> = std::env::args().skip(1).collect();
+        let mut numeric: Option<(usize, usize)> = None;
+        let mut explicit: Option<usize> = None;
+        let mut idx = 0usize;
+        while idx < argv_list.len() {
+            let arg = &argv_list[idx];
+            if arg == "--" {
+                break;
+            }
+            if matches!(
+                arg.as_str(),
+                "-A" | "-B"
+                    | "-C"
+                    | "-m"
+                    | "-e"
+                    | "-f"
+                    | "--after-context"
+                    | "--before-context"
+                    | "--context"
+                    | "--max-count"
+                    | "--max-depth"
+                    | "--tree"
+                    | "--regexp"
+                    | "--file"
+            ) {
+                if matches!(
+                    arg.as_str(),
+                    "-A" | "-B" | "-C" | "--after-context" | "--before-context" | "--context"
+                ) {
+                    explicit = Some(idx);
+                }
+                idx += 2;
+                continue;
+            }
+            if arg.starts_with("--after-context=")
+                || arg.starts_with("--before-context=")
+                || arg.starts_with("--context=")
+                || arg.starts_with("-A")
+                || arg.starts_with("-B")
+                || arg.starts_with("-C")
+            {
+                explicit = Some(idx);
+            } else if let Some(rest) = arg.strip_prefix('-')
+                && rest.len() == 1
+                && rest.chars().all(|ch| ('1'..='9').contains(&ch))
+            {
+                numeric = Some((idx, rest.parse().unwrap_or(1)));
+            }
+            idx += 1;
         }
-        if let Some(rest) = arg.strip_prefix('-')
-            && rest.len() == 1
-            && rest.chars().all(|ch| ('1'..='9').contains(&ch))
+        if let Some((position, count)) = numeric
+            && explicit.is_none_or(|explicit| position > explicit)
         {
-            numeric = Some((index, rest.parse().unwrap_or(1)));
+            args.context = Some(count);
         }
-        if matches!(
-            arg.as_str(),
-            "-A" | "-B" | "-C" | "--after-context" | "--before-context" | "--context"
-        ) {
-            explicit = Some(index);
-        }
-    }
-    if let Some((position, count)) = numeric
-        && explicit.is_none_or(|explicit| position > explicit)
-    {
-        args.context = Some(count);
     }
     // `--no-index` greps the filesystem directly and does not require a repository.
     if !args.no_index {
@@ -988,7 +1082,11 @@ pub(crate) async fn execute_safe_with_resolution(
     let dialect = resolve_grep_pattern_type(&args).await?;
     let color_config = resolve_grep_color_config()
         .await
-        .map_err(|error| error.with_exit_code(2))?;
+        .map_err(|error| match error {
+            GrepRunError::Command(err) => err.with_exit_code(2),
+            GrepRunError::Exact(err) => err,
+        })?;
+    let quote_path = resolve_grep_quote_path().await;
     let result = run_grep(&args, resolution)
         .await
         .map_err(|error| match error {
@@ -1014,7 +1112,15 @@ pub(crate) async fn execute_safe_with_resolution(
         return run_open_files_in_pager(&pager_cmd, &result.pager_files);
     }
     let has_selected_results = has_selected_results(&args, &result);
-    render_grep_output(&args, &result, output, dialect, &color_config)?;
+    render_grep_output(
+        &args,
+        &result,
+        output,
+        color_explicit,
+        dialect,
+        &color_config,
+        quote_path,
+    )?;
 
     if has_selected_results {
         Ok(())
@@ -1051,6 +1157,84 @@ fn has_selected_results(args: &GrepArgs, result: &GrepOutput) -> bool {
 
 /// Maximum file size to search (512KB, matching Git's core.bigFileThreshold default).
 const MAX_FILE_SIZE: u64 = 512 * 1024;
+/// Maximum size for `-f <pattern-file>` inputs (1 MiB).
+const MAX_PATTERN_FILE_SIZE: u64 = 1024 * 1024;
+/// Maximum size for `.gitattributes` / `.libra_attributes` files read by grep (512 KiB).
+const MAX_ATTR_FILE_SIZE: u64 = 512 * 1024;
+/// Maximum total pattern operands accepted in a single grep invocation.
+const MAX_PATTERN_COUNT: usize = 4096;
+/// Maximum combined byte length across all pattern operands in a single grep
+/// invocation (4 MiB), bounding both compilation cost and emitted `GrepOutput`.
+const MAX_TOTAL_PATTERN_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum directory recursion depth for `--no-index` filesystem walks.
+const MAX_NO_INDEX_DEPTH: usize = 256;
+/// Maximum total filesystem entries inspected during a `--no-index` walk.
+const MAX_NO_INDEX_ENTRIES: usize = 1_000_000;
+/// Maximum emitted match rows buffered in a single grep invocation.
+const MAX_OUTPUT_ROWS: usize = 1_000_000;
+/// Maximum cumulative payload bytes buffered across emitted grep output items
+/// (64 MiB), bounding memory even when many files contain long matching lines.
+const MAX_OUTPUT_BYTES: usize = 64 * 1024 * 1024;
+
+/// Tracks cumulative buffered output bytes so `grep` fails closed instead of
+/// exhausting memory when matching large numbers of long lines.
+struct OutputBudget {
+    used: usize,
+    max: usize,
+}
+
+impl OutputBudget {
+    fn new(max: usize) -> Self {
+        Self { used: 0, max }
+    }
+
+    fn reserve(&mut self, bytes: usize) -> CliResult<()> {
+        let next = self.used.checked_add(bytes).ok_or_else(|| {
+            CliError::fatal(format!(
+                "grep output exceeds maximum buffered byte limit ({} bytes)",
+                self.max
+            ))
+            .with_stable_code(StableErrorCode::IoWriteFailed)
+        })?;
+        if next > self.max {
+            return Err(CliError::fatal(format!(
+                "grep output exceeds maximum buffered byte limit ({} bytes)",
+                self.max
+            ))
+            .with_stable_code(StableErrorCode::IoWriteFailed));
+        }
+        self.used = next;
+        Ok(())
+    }
+}
+
+fn push_warning_bounded(
+    warnings: &mut Vec<GrepWarning>,
+    budget: &mut OutputBudget,
+    path: String,
+    message: String,
+) -> CliResult<()> {
+    budget.reserve(path.len().saturating_add(message.len()))?;
+    warnings.push(GrepWarning { path, message });
+    Ok(())
+}
+
+fn validate_aggregate_pattern_bytes(patterns: &[String]) -> CliResult<usize> {
+    let mut total = 0usize;
+    for pattern in patterns {
+        total = total.checked_add(pattern.len()).ok_or_else(|| {
+            grep_usage_error(format!(
+                "aggregate pattern size exceeds maximum allowed ({MAX_TOTAL_PATTERN_BYTES} bytes)"
+            ))
+        })?;
+        if total > MAX_TOTAL_PATTERN_BYTES {
+            return Err(grep_usage_error(format!(
+                "aggregate pattern size exceeds maximum allowed ({MAX_TOTAL_PATTERN_BYTES} bytes)"
+            )));
+        }
+    }
+    Ok(total)
+}
 
 /// Check if content appears to be binary (contains NUL bytes).
 fn is_binary(content: &[u8]) -> bool {
@@ -1201,36 +1385,49 @@ fn apply_function_context(
     use std::collections::BTreeMap;
 
     if args.function_context {
-        let mut rows: BTreeMap<usize, (String, Option<char>, Option<usize>)> = BTreeMap::new();
-        for (line_number, line, byte_off, is_context, _, col) in &entries {
-            if *is_context {
-                rows.entry(*line_number)
-                    .or_insert((line.clone(), Some('-'), *col));
-                continue;
-            }
-            let index = line_number.saturating_sub(1);
-            let (start, end) = crate::utils::funcname::function_range(lines, index);
-            for (offset, body) in lines[start..end].iter().enumerate() {
-                let number = start + offset + 1;
-                let (prefix, row_col) = if start + offset == index {
-                    (None, *col)
-                } else if offset == 0 {
-                    (Some('='), None)
-                } else {
-                    (Some('-'), None)
-                };
-                let _ = byte_off;
-                rows.entry(number)
-                    .or_insert((body.to_string(), prefix, row_col));
+        let mut rows: BTreeMap<usize, GrepRow> = BTreeMap::new();
+        // Insert actual matches first so overlapping function ranges never
+        // downgrade another matching line from `:` to `-`.
+        let mut match_line_numbers: Vec<usize> = Vec::new();
+        for entry in &entries {
+            if !entry.3 {
+                match_line_numbers.push(entry.0);
+                rows.insert(entry.0, entry.clone());
             }
         }
-        return rows
-            .into_iter()
-            .map(|(number, (line, prefix, col))| {
-                let is_context = prefix == Some('-');
-                (number, line, 0, is_context, prefix, col)
-            })
-            .collect();
+        for entry in &entries {
+            if entry.3 {
+                rows.entry(entry.0)
+                    .or_insert_with(|| (entry.0, entry.1.clone(), 0, true, Some('-'), entry.5));
+            }
+        }
+        for line_number in match_line_numbers {
+            let index = line_number.saturating_sub(1);
+            if index >= lines.len() {
+                continue;
+            }
+            let start = rule.header_index_before(lines, index).unwrap_or(0);
+            let mut end = ((start + 1)..lines.len())
+                .find(|&idx| rule.is_header(lines[idx]))
+                .unwrap_or(lines.len());
+            // Git's `-W` trims trailing blank lines between functions (and at EOF)
+            // without dropping blank lines strictly before the match or inside the body.
+            while end > index + 1 && lines[end - 1].is_empty() {
+                end -= 1;
+            }
+            let start_is_header = rule.is_header(lines[start]);
+            for (offset, body) in lines[start..end].iter().enumerate() {
+                let number = start + offset + 1;
+                let (is_ctx, prefix) = if offset == 0 && start_is_header {
+                    (false, Some('='))
+                } else {
+                    (true, Some('-'))
+                };
+                rows.entry(number)
+                    .or_insert_with(|| (number, (*body).to_string(), 0, is_ctx, prefix, None));
+            }
+        }
+        return rows.into_values().collect();
     }
 
     let mut rows: BTreeMap<usize, GrepRow> = BTreeMap::new();
@@ -1436,17 +1633,23 @@ fn push_newline_split_pattern(
     raw: &str,
     operands: &mut Vec<String>,
     tokens: &mut Vec<expr::ExprToken>,
-) {
+) -> CliResult<()> {
     for fragment in raw.split('\n') {
+        if operands.len() >= MAX_PATTERN_COUNT {
+            return Err(grep_usage_error(format!(
+                "pattern count exceeds maximum allowed ({MAX_PATTERN_COUNT})"
+            )));
+        }
         operands.push(fragment.to_string());
         tokens.push(expr::ExprToken::Operand(operands.len() - 1));
     }
+    Ok(())
 }
 
 async fn resolve_grep_inputs(
     args: &GrepArgs,
     resolution: Option<&argv::GrepArgvResolution>,
-) -> CliResult<ResolvedGrepInputs> {
+) -> Result<ResolvedGrepInputs, GrepRunError> {
     let Some(res) = resolution else {
         let (patterns, expression) = build_pattern_expression(args)?;
         return Ok(ResolvedGrepInputs {
@@ -1460,7 +1663,8 @@ async fn resolve_grep_inputs(
     if let Some(opt) = &res.first_expr_option_after_positional {
         return Err(grep_usage_error(format!(
             "option '{opt}' must come before non-option arguments"
-        )));
+        ))
+        .into());
     }
 
     let mut operands: Vec<String> = Vec::new();
@@ -1470,15 +1674,18 @@ async fn resolve_grep_inputs(
     for tok in &res.expr_tokens {
         match &tok.kind {
             argv::GrepExprTokenKind::Regexp(pat) => {
-                push_newline_split_pattern(pat, &mut operands, &mut tokens);
+                push_newline_split_pattern(pat, &mut operands, &mut tokens)?;
                 has_effective_expr_token = true;
             }
             argv::GrepExprTokenKind::PatternFile(file) => {
-                let content = fs::read_to_string(file).map_err(|e| {
-                    CliError::fatal(format!("failed to read pattern file '{}': {}", file, e))
-                        .with_stable_code(StableErrorCode::IoReadFailed)
-                })?;
+                let content = read_pattern_file_safe(file)?;
                 for line in content.lines().filter(|line| !line.is_empty()) {
+                    if operands.len() >= MAX_PATTERN_COUNT {
+                        return Err(grep_usage_error(format!(
+                            "pattern count exceeds maximum allowed ({MAX_PATTERN_COUNT})"
+                        ))
+                        .into());
+                    }
                     operands.push(line.to_string());
                     tokens.push(expr::ExprToken::Operand(operands.len() - 1));
                     has_effective_expr_token = true;
@@ -1512,7 +1719,7 @@ async fn resolve_grep_inputs(
             pos_slice = &pos_slice[1..];
         }
         let Some(first) = pos_slice.first() else {
-            return Err(grep_usage_error("at least one search pattern is required"));
+            return Err(grep_usage_error("at least one search pattern is required").into());
         };
         let positional_pattern = match first {
             argv::GrepRawPositional::Arg(s) => s.clone(),
@@ -1523,13 +1730,13 @@ async fn resolve_grep_inputs(
         if tokens.iter().all(|t| *t == expr::ExprToken::Or) {
             tokens.clear();
         }
-        push_newline_split_pattern(&positional_pattern, &mut operands, &mut tokens);
+        push_newline_split_pattern(&positional_pattern, &mut operands, &mut tokens)?;
     }
 
-    let expression = expr::parse_expression(&tokens)?;
+    let expression = expr::parse_expression(&tokens).map_err(GrepRunError::Exact)?;
 
     if operands.is_empty() {
-        return Err(grep_usage_error("at least one search pattern is required"));
+        return Err(grep_usage_error("at least one search pattern is required").into());
     }
 
     // Split remaining positionals at the first `--`.
@@ -1560,8 +1767,9 @@ async fn resolve_grep_inputs(
 
     if args.no_index || args.untracked {
         if seen_dashdash && !before_dashdash.is_empty() {
-            return Err(grep_usage_error(
-                "--no-index or --untracked cannot be used with revs",
+            return Err(GrepRunError::Exact(
+                grep_usage_error("--no-index or --untracked cannot be used with revs")
+                    .with_exit_code(128),
             ));
         }
         paths_before_dashdash = before_dashdash;
@@ -1572,12 +1780,13 @@ async fn resolve_grep_inputs(
                 Err(GrepRevResolveFailure::ReadFailure(detail)) => {
                     return Err(grep_corrupt_error(format!(
                         "failed to resolve revision '{arg}': {detail}"
-                    )));
+                    ))
+                    .into());
                 }
                 Err(GrepRevResolveFailure::NotRevision) => {
-                    return Err(grep_target_error(format!(
-                        "unable to resolve revision: {arg}"
-                    )));
+                    return Err(
+                        grep_target_error(format!("unable to resolve revision: {arg}")).into(),
+                    );
                 }
             }
         }
@@ -1589,14 +1798,16 @@ async fn resolve_grep_inputs(
                         return Err(grep_usage_hint_error(
                             format!("ambiguous argument '{arg}': both revision and filename"),
                             HINT_DASH_DASH,
-                        ));
+                        )
+                        .into());
                     }
                     revs.push(rev);
                 }
                 Err(GrepRevResolveFailure::ReadFailure(detail)) => {
                     return Err(grep_corrupt_error(format!(
                         "failed to resolve revision '{arg}': {detail}"
-                    )));
+                    ))
+                    .into());
                 }
                 Err(GrepRevResolveFailure::NotRevision) => {
                     paths_before_dashdash.extend(before_dashdash[idx..].iter().cloned());
@@ -1608,12 +1819,10 @@ async fn resolve_grep_inputs(
 
     if !revs.is_empty() {
         if args.cached {
-            return Err(grep_usage_error("both --cached and trees are given"));
+            return Err(grep_usage_error("both --cached and trees are given").into());
         }
         if args.tree.is_some() {
-            return Err(grep_usage_error(
-                "--tree cannot be used with revision arguments",
-            ));
+            return Err(grep_usage_error("--tree cannot be used with revision arguments").into());
         }
     }
 
@@ -1626,12 +1835,17 @@ async fn resolve_grep_inputs(
                             "ambiguous argument '{arg}': unknown revision or path not in the working tree."
                         ),
                         HINT_DASH_DASH,
-                    ));
+                    )
+                    .into());
                 }
-                return Err(grep_usage_hint_error(
+                let err = grep_usage_hint_error(
                     format!("{arg}: no such path in the working tree."),
                     HINT_NO_SUCH_PATH,
-                ));
+                );
+                if args.no_index || args.untracked {
+                    return Err(GrepRunError::Exact(err.with_exit_code(128)));
+                }
+                return Err(err.into());
             }
         }
     }
@@ -1685,6 +1899,7 @@ async fn run_grep(
     }
     let dialect = resolve_grep_pattern_type(args).await?;
     let patterns = resolved.patterns;
+    let total_pattern_bytes = validate_aggregate_pattern_bytes(&patterns)?;
     let expression = resolved.expression;
     let matcher = build_matcher(&patterns, args, dialect)?;
     let funcname_rules = if args.show_function || args.function_context {
@@ -1717,10 +1932,20 @@ async fn run_grep(
     let mut counts: Vec<GrepCount> = Vec::new();
     let mut files_with_matches: Vec<String> = Vec::new();
     let mut files_without_matches: Vec<String> = Vec::new();
+    let mut files_with_matches_entries: Vec<GrepDisplayEntry> = Vec::new();
+    let mut files_without_matches_entries: Vec<GrepDisplayEntry> = Vec::new();
     let mut binary_matches: Vec<String> = Vec::new();
+    let mut binary_display_entries: Vec<GrepDisplayEntry> = Vec::new();
     let mut render_items: Vec<GrepRenderItem> = Vec::new();
     let mut pager_files: Vec<String> = Vec::new();
     let mut warnings: Vec<GrepWarning> = Vec::new();
+    let mut output_budget = OutputBudget::new(MAX_OUTPUT_BYTES);
+    // Charge emitted pattern metadata (`GrepOutput.patterns`, duplicated
+    // `GrepOutput.pattern`, and `context`) before buffering file results.
+    let emitted_header_bytes = total_pattern_bytes
+        .saturating_add(patterns.first().map_or(0, String::len))
+        .saturating_add(context_label.len());
+    output_budget.reserve(emitted_header_bytes)?;
     let mut total_matches = 0usize;
     let mut matched_file_count = 0usize;
 
@@ -1732,13 +1957,16 @@ async fn run_grep(
             &path_str,
             search_file.apply_cwd_display,
         );
+        let display_entry = GrepDisplayEntry {
+            revision: search_file.revision.clone(),
+            path: path_str.clone(),
+            apply_cwd_display: search_file.apply_cwd_display,
+        };
         let content = match read_file_content(search_file).await {
             Ok(c) => c,
+            Err(GrepReadError::SilentSkip) => continue,
             Err(GrepReadError::Skippable(message)) => {
-                warnings.push(GrepWarning {
-                    path: display_name,
-                    message,
-                });
+                push_warning_bounded(&mut warnings, &mut output_budget, display_name, message)?;
                 continue;
             }
             Err(GrepReadError::Fatal(message)) => {
@@ -1775,8 +2003,17 @@ async fn run_grep(
                 } else {
                     path_str.clone()
                 };
+                let rev_len = search_file.revision.as_ref().map_or(0, String::len);
+                output_budget.reserve(
+                    entry_name
+                        .len()
+                        .saturating_add(path_str.len())
+                        .saturating_add(rev_len),
+                )?;
                 files_without_matches.push(entry_name);
+                files_without_matches_entries.push(display_entry);
                 if args.open_files_in_pager.is_some() {
+                    output_budget.reserve(display_name.len())?;
                     pager_files.push(display_name);
                 }
             }
@@ -1816,6 +2053,7 @@ async fn run_grep(
             0
         };
 
+        let rev_len = search_file.revision.as_ref().map_or(0, String::len);
         if match_count == 0 {
             if args.files_without_matches {
                 let entry_name = if search_file.revision.is_some() {
@@ -1823,14 +2061,23 @@ async fn run_grep(
                 } else {
                     path_str.clone()
                 };
+                output_budget.reserve(
+                    entry_name
+                        .len()
+                        .saturating_add(path_str.len())
+                        .saturating_add(rev_len),
+                )?;
                 files_without_matches.push(entry_name);
+                files_without_matches_entries.push(display_entry);
                 if args.open_files_in_pager.is_some() {
+                    output_budget.reserve(display_name.len())?;
                     pager_files.push(display_name);
                 }
             }
         } else {
             matched_file_count += 1;
             if args.open_files_in_pager.is_some() && !args.files_without_matches {
+                output_budget.reserve(display_name.len())?;
                 pager_files.push(display_name.clone());
             }
             if args.files_with_matches {
@@ -1839,8 +2086,16 @@ async fn run_grep(
                 } else {
                     path_str.clone()
                 };
+                output_budget.reserve(
+                    entry_name
+                        .len()
+                        .saturating_add(path_str.len())
+                        .saturating_add(rev_len),
+                )?;
                 files_with_matches.push(entry_name);
+                files_with_matches_entries.push(display_entry);
             } else if args.count {
+                output_budget.reserve(path_str.len().saturating_add(rev_len))?;
                 counts.push(GrepCount {
                     path: path_str.clone(),
                     revision: search_file.revision.clone(),
@@ -1848,8 +2103,15 @@ async fn run_grep(
                     apply_cwd_display: search_file.apply_cwd_display,
                 });
             } else if file_is_binary {
+                output_budget.reserve(
+                    display_name
+                        .len()
+                        .saturating_add(path_str.len())
+                        .saturating_add(rev_len),
+                )?;
                 let idx = binary_matches.len();
                 binary_matches.push(display_name);
+                binary_display_entries.push(display_entry);
                 render_items.push(GrepRenderItem::Binary(idx));
             } else {
                 let file_matches = if args.show_function || args.function_context {
@@ -1880,6 +2142,19 @@ async fn run_grep(
                         let is_function = prefix == Some('=');
                         let spans = find_line_match_fragments(&line, &matcher)?;
                         for (start, end) in spans {
+                            if matches.len() >= MAX_OUTPUT_ROWS {
+                                return Err(CliError::fatal(format!(
+                                    "grep output exceeds maximum row limit ({MAX_OUTPUT_ROWS})"
+                                ))
+                                .with_stable_code(StableErrorCode::IoWriteFailed)
+                                .into());
+                            }
+                            let frag_len = end.saturating_sub(start);
+                            output_budget.reserve(
+                                frag_len
+                                    .saturating_add(path_str.len())
+                                    .saturating_add(rev_len),
+                            )?;
                             let idx = matches.len();
                             matches.push(GrepMatch {
                                 path: path_str.clone(),
@@ -1898,6 +2173,18 @@ async fn run_grep(
                     }
                 } else {
                     for (line_num, line, byte_off, is_ctx, prefix, col) in file_matches {
+                        if matches.len() >= MAX_OUTPUT_ROWS {
+                            return Err(CliError::fatal(format!(
+                                "grep output exceeds maximum row limit ({MAX_OUTPUT_ROWS})"
+                            ))
+                            .with_stable_code(StableErrorCode::IoWriteFailed)
+                            .into());
+                        }
+                        output_budget.reserve(
+                            line.len()
+                                .saturating_add(path_str.len())
+                                .saturating_add(rev_len),
+                        )?;
                         let is_function = prefix == Some('=');
                         let idx = matches.len();
                         matches.push(GrepMatch {
@@ -1945,6 +2232,9 @@ async fn run_grep(
         binary_matches,
         warnings,
         render_items,
+        binary_display_entries,
+        files_with_matches_entries,
+        files_without_matches_entries,
         pager_files,
     })
 }
@@ -1959,19 +2249,15 @@ fn collect_patterns(args: &GrepArgs) -> CliResult<Vec<String>> {
     patterns.extend(args.regexp.iter().cloned());
 
     for pattern_file in &args.pattern_file {
-        let content = fs::read_to_string(pattern_file).map_err(|e| {
-            CliError::fatal(format!(
-                "failed to read pattern file '{}': {}",
-                pattern_file, e
-            ))
-            .with_stable_code(StableErrorCode::IoReadFailed)
-        })?;
-        patterns.extend(
-            content
-                .lines()
-                .filter(|line| !line.is_empty())
-                .map(ToString::to_string),
-        );
+        let content = read_pattern_file_safe(pattern_file)?;
+        for line in content.lines().filter(|line| !line.is_empty()) {
+            if patterns.len() >= MAX_PATTERN_COUNT {
+                return Err(grep_usage_error(format!(
+                    "pattern count exceeds maximum allowed ({MAX_PATTERN_COUNT})"
+                )));
+            }
+            patterns.push(line.to_string());
+        }
     }
 
     if patterns.is_empty() {
@@ -1980,6 +2266,12 @@ fn collect_patterns(args: &GrepArgs) -> CliResult<Vec<String>> {
                 .with_stable_code(StableErrorCode::CliInvalidArguments),
         );
     }
+    if patterns.len() > MAX_PATTERN_COUNT {
+        return Err(grep_usage_error(format!(
+            "pattern count exceeds maximum allowed ({MAX_PATTERN_COUNT})"
+        )));
+    }
+    validate_aggregate_pattern_bytes(&patterns)?;
 
     Ok(patterns)
 }
@@ -2063,18 +2355,19 @@ fn build_matcher(
 
 /// Rebuild `-e`/`--and`/`--or`/`--not`/`(`/`)` in command-line order when
 /// invoked directly without the CLI argv pre-scanner.
-fn build_pattern_expression(args: &GrepArgs) -> CliResult<(Vec<String>, expr::Expr)> {
+fn build_pattern_expression(args: &GrepArgs) -> Result<(Vec<String>, expr::Expr), GrepRunError> {
     if !args.pattern_file.is_empty() {
         let patterns = collect_patterns(args)?;
         if patterns.is_empty() {
             return Err(
                 CliError::command_usage("at least one search pattern is required")
-                    .with_stable_code(StableErrorCode::CliInvalidArguments),
+                    .with_stable_code(StableErrorCode::CliInvalidArguments)
+                    .into(),
             );
         }
         let tokens: Vec<expr::ExprToken> =
             (0..patterns.len()).map(expr::ExprToken::Operand).collect();
-        let expression = expr::parse_expression(&tokens)?;
+        let expression = expr::parse_expression(&tokens).map_err(GrepRunError::Exact)?;
         return Ok((patterns, expression));
     }
     let argv: Vec<String> = std::env::args().skip(1).collect();
@@ -2100,20 +2393,24 @@ fn build_pattern_expression(args: &GrepArgs) -> CliResult<(Vec<String>, expr::Ex
             ")" => tokens.push(expr::ExprToken::RParen),
             "-e" | "--regexp" => {
                 if let Some(value) = argv.get(index + 1) {
-                    push_newline_split_pattern(value, &mut operands, &mut tokens);
+                    push_newline_split_pattern(value, &mut operands, &mut tokens)?;
                     index += 1;
                 }
             }
+            "-A" | "-B" | "-C" | "-m" | "-f" | "--after-context" | "--before-context"
+            | "--context" | "--max-count" | "--max-depth" | "--tree" | "--file" => {
+                index += 1;
+            }
             _ => {
                 if let Some(value) = arg.strip_prefix("--regexp=") {
-                    push_newline_split_pattern(value, &mut operands, &mut tokens);
+                    push_newline_split_pattern(value, &mut operands, &mut tokens)?;
                 } else if let Some(value) = arg.strip_prefix("-e").filter(|v| !v.is_empty()) {
-                    push_newline_split_pattern(value, &mut operands, &mut tokens);
+                    push_newline_split_pattern(value, &mut operands, &mut tokens)?;
                 } else if !arg.starts_with('-')
                     && !positional_used
                     && pattern.as_deref() == Some(arg.as_str())
                 {
-                    push_newline_split_pattern(arg, &mut operands, &mut tokens);
+                    push_newline_split_pattern(arg, &mut operands, &mut tokens)?;
                     positional_used = true;
                 }
             }
@@ -2124,13 +2421,14 @@ fn build_pattern_expression(args: &GrepArgs) -> CliResult<(Vec<String>, expr::Ex
     if operands.is_empty() && tokens.is_empty() {
         return Err(
             CliError::command_usage("at least one search pattern is required")
-                .with_stable_code(StableErrorCode::CliInvalidArguments),
+                .with_stable_code(StableErrorCode::CliInvalidArguments)
+                .into(),
         );
     }
     if tokens.is_empty() {
         tokens = (0..operands.len()).map(expr::ExprToken::Operand).collect();
     }
-    let expression = expr::parse_expression(&tokens)?;
+    let expression = expr::parse_expression(&tokens).map_err(GrepRunError::Exact)?;
     Ok((operands, expression))
 }
 
@@ -2215,11 +2513,12 @@ async fn get_search_files(
     args: &GrepArgs,
     revs: &[ResolvedGrepRev],
     pathspec: &[String],
-) -> CliResult<(Vec<SearchFile>, Option<Index>, usize)> {
+) -> Result<(Vec<SearchFile>, Option<Index>, usize), GrepRunError> {
     if args.untracked && args.tree.is_some() {
         return Err(
             CliError::command_usage("--untracked cannot be used with a --tree revision")
-                .with_stable_code(StableErrorCode::CliInvalidArguments),
+                .with_stable_code(StableErrorCode::CliInvalidArguments)
+                .into(),
         );
     }
 
@@ -2234,7 +2533,7 @@ async fn get_search_files(
         )
     } else if !revs.is_empty() {
         (
-            get_revision_files(revs, pathspec, args.recurse_submodules)?,
+            get_revision_files(revs, pathspec, args.recurse_submodules).await?,
             None,
             0,
         )
@@ -2587,17 +2886,59 @@ fn non_glob_dir_prefix(norm: &str) -> PathBuf {
     out
 }
 
-fn get_no_index_files(pathspec: &[String], apply_ignore: bool) -> CliResult<Vec<SearchFile>> {
-    use walkdir::WalkDir;
+fn no_index_outside_tree_error(spec: &str) -> GrepRunError {
+    GrepRunError::Exact(
+        CliError::fatal(format!("'{spec}' is outside the directory tree"))
+            .with_stable_code(StableErrorCode::CliInvalidTarget)
+            .with_exit_code(128),
+    )
+}
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DirentKind {
+    Dir,
+    RegularFile,
+    Skip,
+    Unknown,
+}
+
+fn classify_beneath_d_type(d_type: u8) -> DirentKind {
+    #[cfg(unix)]
+    {
+        if d_type == libc::DT_DIR {
+            DirentKind::Dir
+        } else if d_type == libc::DT_REG {
+            DirentKind::RegularFile
+        } else if d_type == libc::DT_UNKNOWN {
+            DirentKind::Unknown
+        } else {
+            // DT_LNK, DT_FIFO, DT_CHR, DT_BLK, DT_SOCK, etc.: skip without opening.
+            DirentKind::Skip
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        match d_type {
+            4 => DirentKind::Dir,
+            8 => DirentKind::RegularFile,
+            0 => DirentKind::Unknown,
+            _ => DirentKind::Skip,
+        }
+    }
+}
+
+fn get_no_index_files(
+    pathspec: &[String],
+    apply_ignore: bool,
+) -> Result<Vec<SearchFile>, GrepRunError> {
     let cwd = util::cur_dir();
     let repo_root = util::try_working_dir().ok();
     let layers = crate::internal::layer::ExclusionSnapshot::for_request();
 
-    // Compile pathspecs via shared PathspecSet (ADR-GP-02 #5). Inside a repo,
-    // use the worktree root so `:(top)` and `../` work identically to Git.
-    // Outside a repo (or when a literal path sits outside the repo), fall back
-    // to cwd-based or raw filesystem traversal.
+    // Compile pathspecs via shared PathspecSet (ADR-GP-02 #5, GR-06). Inside a
+    // repo, the worktree root is the boundary so `:(top)` and repo-internal
+    // `../` work identically to Git; outside a repo, `cwd` is the boundary and
+    // any escaping pathspec (`..`, `../tig`, etc.) fails closed with exit 128.
     let (pathset, base_dir, in_repo): (Option<PathspecSet>, PathBuf, bool) = if pathspec.is_empty()
     {
         (None, cwd.clone(), false)
@@ -2606,23 +2947,28 @@ fn get_no_index_files(pathspec: &[String], apply_ignore: bool) -> CliResult<Vec<
     {
         match PathspecSet::from_workdir(pathspec, &cwd, workdir) {
             Ok(set) => (Some(set), workdir.clone(), true),
-            Err(PathspecError::OutsideRepository { .. }) => (None, cwd.clone(), false),
-            Err(err) => return Err(pathspec_error_to_cli(err)),
+            Err(PathspecError::OutsideRepository { spec, .. }) => {
+                return Err(no_index_outside_tree_error(&spec));
+            }
+            Err(err) => return Err(pathspec_error_to_cli(err).into()),
         }
     } else {
         match PathspecSet::from_workdir(pathspec, &cwd, &cwd) {
             Ok(set) => (Some(set), cwd.clone(), false),
-            Err(PathspecError::OutsideRepository { .. }) => (None, cwd.clone(), false),
-            Err(err) => return Err(pathspec_error_to_cli(err)),
+            Err(PathspecError::OutsideRepository { spec, .. }) => {
+                return Err(no_index_outside_tree_error(&spec));
+            }
+            Err(err) => return Err(pathspec_error_to_cli(err).into()),
         }
     };
 
-    let mut roots: Vec<PathBuf> = Vec::new();
+    let base_dir_norm = lexical_normalize(&base_dir);
+    let mut roots: Vec<(PathBuf, String)> = Vec::new();
     if pathspec.is_empty() {
-        roots.push(cwd.clone());
+        roots.push((lexical_normalize(&cwd), ".".to_string()));
     } else if let Some(ref set) = pathset {
         if !set.has_positive() {
-            roots.push(cwd.clone());
+            roots.push((lexical_normalize(&cwd), ".".to_string()));
         } else {
             for raw in pathspec {
                 let Some((norm, icase)) = set.positive_spec_match_path(raw) else {
@@ -2630,130 +2976,245 @@ fn get_no_index_files(pathspec: &[String], apply_ignore: bool) -> CliResult<Vec<
                 };
                 let root = if icase {
                     if in_repo {
-                        let rel_to_cwd = pathdiff::diff_paths(base_dir.join(norm), &cwd)
+                        let rel_to_cwd = pathdiff::diff_paths(base_dir_norm.join(norm), &cwd)
                             .unwrap_or_else(|| PathBuf::from(norm));
                         let up = leading_parent_dir_prefix(&rel_to_cwd);
                         lexical_normalize(&cwd.join(up))
                     } else {
                         let (body, is_top) = strip_magic_prefix(raw);
                         if is_top {
-                            cwd.clone()
+                            lexical_normalize(&cwd)
                         } else {
                             let up = leading_parent_dir_prefix(&lexical_normalize(Path::new(body)));
                             lexical_normalize(&cwd.join(up))
                         }
                     }
                 } else if is_literal_magic_spec(raw) {
-                    lexical_normalize(&base_dir.join(norm))
+                    lexical_normalize(&base_dir_norm.join(norm))
                 } else {
                     let prefix = non_glob_dir_prefix(norm);
-                    lexical_normalize(&base_dir.join(prefix))
+                    lexical_normalize(&base_dir_norm.join(prefix))
                 };
-                if !roots.contains(&root) {
-                    roots.push(root);
+                if !roots.iter().any(|(existing, _)| existing == &root) {
+                    roots.push((root, raw.clone()));
                 }
-            }
-        }
-    } else {
-        for spec in pathspec {
-            let path = PathBuf::from(spec);
-            let root = if path.is_absolute() {
-                lexical_normalize(&path)
-            } else {
-                lexical_normalize(&cwd.join(path))
-            };
-            if !roots.contains(&root) {
-                roots.push(root);
             }
         }
     }
 
+    // Pin the boundary root directory descriptor so traversal cannot follow
+    // symlinks or escape the directory tree (GR-24).
+    let base_root_fd = beneath::open_root(&base_dir_norm).map_err(|err| {
+        CliError::command_usage(format!(
+            "failed to read '{}': {err}",
+            base_dir_norm.display()
+        ))
+        .with_stable_code(StableErrorCode::CliInvalidTarget)
+    })?;
+
     let mut files = Vec::new();
-    for root in roots {
-        match fs::symlink_metadata(&root) {
-            Ok(_) => {}
+    let mut inspected_entries = 0usize;
+    let mut visited_dirs: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+
+    for (root_abs, raw_label) in roots {
+        let Ok(root_rel) = root_abs.strip_prefix(&base_dir_norm) else {
+            return Err(no_index_outside_tree_error(&raw_label));
+        };
+        let root_rel = root_rel.to_path_buf();
+
+        let root_stat = match beneath::lstat_beneath(&base_root_fd, &root_rel) {
+            Ok(stat) => stat,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 // ADR-GP-02 #5: a missing literal path after `--` matches no files.
+                continue;
+            }
+            Err(err) if beneath::is_beneath_reparse_or_escape_error(&err) => {
                 continue;
             }
             Err(err) => {
                 return Err(CliError::command_usage(format!(
                     "failed to read '{}': {err}",
-                    root.display()
+                    root_abs.display()
                 ))
-                .with_stable_code(StableErrorCode::CliInvalidTarget));
+                .with_stable_code(StableErrorCode::CliInvalidTarget)
+                .into());
             }
-        }
+        };
 
         // ADR-GR-01 decision roots: a traversal root inside the worktree uses
         // the worktree root (root ignore files apply from subdirectories); a
         // root outside any worktree is its own decision root and must not read
         // ignore files above it.
         let decision_root = match &repo_root {
-            Some(workdir) if util::is_sub_path(&root, workdir) => workdir.clone(),
-            _ => root.clone(),
+            Some(workdir) if util::is_sub_path(&root_abs, workdir) => workdir.clone(),
+            _ => root_abs.clone(),
         };
-        let walker = WalkDir::new(&root).into_iter().filter_entry(|entry| {
-            // Prune the repository metadata directories.
-            if entry.file_type().is_dir()
-                && matches!(entry.file_name().to_str(), Some(".git" | ".libra"))
+
+        let maybe_push_file = |rel_to_base: PathBuf, files: &mut Vec<SearchFile>| {
+            if let Some(ref set) = pathset
+                && !set.matches_path(&rel_to_base)
             {
-                return false;
+                return;
             }
-            // `--exclude-standard`: prune ignored directories so we never
-            // descend into (and never re-check) their contents.
-            if apply_ignore
-                && entry.file_type().is_dir()
-                && entry.depth() > 0
-                && util::check_gitignore_with_layers_as_dir(
-                    &decision_root,
-                    entry.path(),
-                    &layers,
-                    true,
-                )
-            {
-                return false;
-            }
-            true
-        });
-        for entry in walker {
-            let entry = entry.map_err(|error| {
-                CliError::command_usage(format!("failed to read '{}': {error}", root.display()))
-                    .with_stable_code(StableErrorCode::CliInvalidTarget)
-            })?;
-            // Skip directories and symlinks; only regular files are searched.
-            if !entry.file_type().is_file() {
-                continue;
-            }
-            if let Some(ref set) = pathset {
-                let rel_to_base = pathdiff::diff_paths(entry.path(), &base_dir)
-                    .unwrap_or_else(|| entry.path().to_path_buf());
-                if !set.matches_path(&rel_to_base) {
-                    continue;
-                }
-            }
-            // `--exclude-standard`: skip ignored files.
+            let absolute = if rel_to_base.as_os_str().is_empty() {
+                base_dir_norm.clone()
+            } else {
+                base_dir_norm.join(&rel_to_base)
+            };
             if apply_ignore
                 && util::check_gitignore_with_layers_as_dir(
                     &decision_root,
-                    entry.path(),
+                    &absolute,
                     &layers,
                     false,
                 )
             {
-                continue;
+                return;
             }
-            let absolute = entry.path().to_path_buf();
             let display = pathdiff::diff_paths(&absolute, &cwd).unwrap_or_else(|| absolute.clone());
             files.push(SearchFile {
                 path: display,
                 revision: None,
                 apply_cwd_display: false,
                 blob_hash: None,
+                fallback_blob_hash: None,
+                objects_dir: None,
                 read_override: Some(absolute.clone()),
+                beneath_root: Some(base_dir_norm.clone()),
+                beneath_rel: Some(rel_to_base),
                 attr_mode: GrepAttrMode::WorktreeOnly,
                 attr_path: Some(absolute),
             });
+        };
+
+        if root_stat.is_symlink {
+            continue;
+        }
+        if root_stat.is_file {
+            inspected_entries += 1;
+            if inspected_entries > MAX_NO_INDEX_ENTRIES {
+                return Err(CliError::fatal(format!(
+                    "--no-index traversal exceeded maximum entry limit ({MAX_NO_INDEX_ENTRIES})"
+                ))
+                .with_stable_code(StableErrorCode::IoReadFailed)
+                .into());
+            }
+            maybe_push_file(root_rel, &mut files);
+            continue;
+        }
+        if !root_stat.is_dir {
+            continue;
+        }
+
+        let mut stack: Vec<(PathBuf, usize)> = vec![(root_rel, 0)];
+        while let Some((dir_rel, depth)) = stack.pop() {
+            if !visited_dirs.insert(dir_rel.clone()) {
+                continue;
+            }
+            let dir_fd = match beneath::open_beneath(&base_root_fd, &dir_rel) {
+                Ok(fd) => fd,
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::NotFound
+                        || beneath::is_beneath_reparse_or_escape_error(&err) =>
+                {
+                    continue;
+                }
+                #[cfg(unix)]
+                Err(err) if err.raw_os_error() == Some(libc::ELOOP) => continue,
+                Err(err) => {
+                    return Err(CliError::command_usage(format!(
+                        "failed to read '{}': {err}",
+                        base_dir_norm.join(&dir_rel).display()
+                    ))
+                    .with_stable_code(StableErrorCode::CliInvalidTarget)
+                    .into());
+                }
+            };
+            let entries = beneath::read_dir_fd(dir_fd).map_err(|err| {
+                CliError::command_usage(format!(
+                    "failed to read '{}': {err}",
+                    base_dir_norm.join(&dir_rel).display()
+                ))
+                .with_stable_code(StableErrorCode::CliInvalidTarget)
+            })?;
+
+            for entry in entries {
+                let dirent = entry.map_err(|err| {
+                    CliError::command_usage(format!(
+                        "failed to read '{}': {err}",
+                        base_dir_norm.join(&dir_rel).display()
+                    ))
+                    .with_stable_code(StableErrorCode::CliInvalidTarget)
+                })?;
+                inspected_entries += 1;
+                if inspected_entries > MAX_NO_INDEX_ENTRIES {
+                    return Err(CliError::fatal(format!(
+                        "--no-index traversal exceeded maximum entry limit ({MAX_NO_INDEX_ENTRIES})"
+                    ))
+                    .with_stable_code(StableErrorCode::IoReadFailed)
+                    .into());
+                }
+                let child_rel = if dir_rel.as_os_str().is_empty() {
+                    PathBuf::from(&dirent.name)
+                } else {
+                    dir_rel.join(&dirent.name)
+                };
+                let kind = match classify_beneath_d_type(dirent.d_type) {
+                    DirentKind::Unknown => {
+                        match beneath::lstat_beneath(&base_root_fd, &child_rel) {
+                            Ok(stat) if stat.is_symlink => DirentKind::Skip,
+                            Ok(stat) if stat.is_dir => DirentKind::Dir,
+                            Ok(stat) if stat.is_file => DirentKind::RegularFile,
+                            Ok(_) => DirentKind::Skip,
+                            Err(err)
+                                if err.kind() == std::io::ErrorKind::NotFound
+                                    || beneath::is_beneath_reparse_or_escape_error(&err) =>
+                            {
+                                DirentKind::Skip
+                            }
+                            Err(err) => {
+                                return Err(CliError::command_usage(format!(
+                                    "failed to read '{}': {err}",
+                                    base_dir_norm.join(&child_rel).display()
+                                ))
+                                .with_stable_code(StableErrorCode::CliInvalidTarget)
+                                .into());
+                            }
+                        }
+                    }
+                    other => other,
+                };
+
+                match kind {
+                    DirentKind::Dir => {
+                        if matches!(dirent.name.to_str(), Some(".git" | ".libra")) {
+                            continue;
+                        }
+                        if depth >= MAX_NO_INDEX_DEPTH {
+                            return Err(CliError::fatal(format!(
+                                "--no-index directory depth exceeded limit ({MAX_NO_INDEX_DEPTH})"
+                            ))
+                            .with_stable_code(StableErrorCode::IoReadFailed)
+                            .into());
+                        }
+                        if apply_ignore
+                            && util::check_gitignore_with_layers_as_dir(
+                                &decision_root,
+                                &base_dir_norm.join(&child_rel),
+                                &layers,
+                                true,
+                            )
+                        {
+                            continue;
+                        }
+                        stack.push((child_rel, depth + 1));
+                    }
+                    DirentKind::RegularFile => {
+                        maybe_push_file(child_rel, &mut files);
+                    }
+                    DirentKind::Skip | DirentKind::Unknown => {}
+                }
+            }
         }
     }
 
@@ -2762,7 +3223,7 @@ fn get_no_index_files(pathspec: &[String], apply_ignore: bool) -> CliResult<Vec<
     Ok(files)
 }
 
-fn get_revision_files(
+async fn get_revision_files(
     revs: &[ResolvedGrepRev],
     pathspec: &[String],
     recurse_submodules: bool,
@@ -2783,7 +3244,11 @@ fn get_revision_files(
                     revision: Some(rev.raw_name.clone()),
                     apply_cwd_display: false,
                     blob_hash: Some(*blob_id),
+                    fallback_blob_hash: None,
+                    objects_dir: None,
                     read_override: None,
+                    beneath_root: None,
+                    beneath_rel: None,
                     attr_mode,
                     attr_path: attr_path.clone(),
                 });
@@ -2800,10 +3265,10 @@ fn get_revision_files(
                     .map_err(|e| {
                         grep_corrupt_error(format!("failed to expand tree '{}': {}", tree_id, e))
                     })?;
-                let gitlinks: Vec<PathBuf> = all_items
+                let gitlinks: Vec<(PathBuf, git_internal::hash::ObjectHash)> = all_items
                     .iter()
                     .filter(|(_, _, mode)| *mode == TreeItemMode::Commit)
-                    .map(|(path, _, _)| path.clone())
+                    .map(|(path, oid, _)| (path.clone(), *oid))
                     .collect();
                 all_items.retain(|(_, _, mode)| *mode != TreeItemMode::Commit);
                 all_items.sort_by(|a, b| a.0.cmp(&b.0));
@@ -2817,7 +3282,11 @@ fn get_revision_files(
                         work,
                     )
                 } else if pathspec.is_empty() {
-                    (None, PathBuf::new(), PathBuf::new())
+                    (
+                        None,
+                        PathBuf::new(),
+                        util::try_working_dir().unwrap_or_default(),
+                    )
                 } else {
                     (
                         Some(
@@ -2825,26 +3294,11 @@ fn get_revision_files(
                                 .map_err(pathspec_error_to_cli)?,
                         ),
                         PathBuf::new(),
-                        PathBuf::new(),
+                        util::try_working_dir().unwrap_or_default(),
                     )
                 };
 
-                if recurse_submodules && !gitlinks.is_empty() {
-                    let effective_set = match &pathspecs {
-                        Some(set) => set.clone(),
-                        None => PathspecSet::from_workdir(&[], Path::new(""), Path::new(""))
-                            .map_err(pathspec_error_to_cli)?,
-                    };
-                    check_populated_gitlinks(
-                        true,
-                        &gitlinks,
-                        &effective_set,
-                        pathspec,
-                        &cur_dir,
-                        &working_dir,
-                    )?;
-                }
-
+                let mut rev_files = Vec::new();
                 for (item_path, blob_hash, _) in all_items {
                     if let Some(ref set) = pathspecs
                         && !set.is_empty()
@@ -2852,16 +3306,44 @@ fn get_revision_files(
                     {
                         continue;
                     }
-                    files.push(SearchFile {
+                    rev_files.push(SearchFile {
                         path: item_path,
                         revision: Some(rev.raw_name.clone()),
                         apply_cwd_display: *apply_cwd_scope,
                         blob_hash: Some(blob_hash),
+                        fallback_blob_hash: None,
+                        objects_dir: None,
                         read_override: None,
+                        beneath_root: None,
+                        beneath_rel: None,
                         attr_mode: *attr_mode,
                         attr_path: None,
                     });
                 }
+
+                if recurse_submodules && !gitlinks.is_empty() && !working_dir.as_os_str().is_empty()
+                {
+                    let effective_set = match &pathspecs {
+                        Some(set) => set.clone(),
+                        None => PathspecSet::from_workdir(&[], Path::new(""), Path::new(""))
+                            .map_err(pathspec_error_to_cli)?,
+                    };
+                    let sub_files = collect_submodule_tree_files(
+                        &gitlinks,
+                        &effective_set,
+                        pathspec,
+                        &cur_dir,
+                        &working_dir,
+                        Some(rev.raw_name.clone()),
+                        *apply_cwd_scope,
+                        *attr_mode,
+                    )
+                    .await?;
+                    rev_files.extend(sub_files);
+                    rev_files.sort_by(|a, b| a.path.cmp(&b.path));
+                }
+
+                files.extend(rev_files);
             }
         }
     }
@@ -2881,8 +3363,11 @@ fn get_working_tree_files_with_untracked(
     let pathspecs = compile_repo_pathspecs(pathspec)?;
 
     let (mut files, _) = tracked_files_from_index(&index, &pathspecs, false);
-    let tracked: std::collections::HashSet<PathBuf> =
-        files.iter().map(|file| file.path.clone()).collect();
+    let tracked: std::collections::HashSet<PathBuf> = index
+        .tracked_entries(0)
+        .into_iter()
+        .map(|entry| PathBuf::from(&entry.name))
+        .collect();
 
     // `list_workdir_files` returns non-ignored working-tree files (tracked and
     // untracked); `list_workdir_files_unfiltered` also returns ignored files
@@ -2897,16 +3382,21 @@ fn get_working_tree_files_with_untracked(
         CliError::fatal(format!("failed to list working tree: {error}"))
             .with_stable_code(StableErrorCode::IoReadFailed)
     })?;
+    let workdir = util::working_dir();
     for path in worktree {
         if tracked.contains(&path) {
             continue;
         }
         if pathspecs.matches_path(&path) {
             files.push(SearchFile {
+                beneath_root: Some(workdir.clone()),
+                beneath_rel: Some(path.clone()),
                 path,
                 revision: None,
                 apply_cwd_display: true,
                 blob_hash: None,
+                fallback_blob_hash: None,
+                objects_dir: None,
                 read_override: None,
                 attr_mode: GrepAttrMode::WorktreeOrIndex,
                 attr_path: None,
@@ -2943,16 +3433,16 @@ async fn get_tree_files(
     })?;
 
     // Expand tree entries without emitting gitlink warnings; separate out
-    // gitlinks (`160000`) for silent skipping / `--recurse-submodules` checks.
+    // gitlinks (`160000`) for silent skipping / `--recurse-submodules` search.
     let mut all_items =
         crate::utils::object_ext::try_get_plain_items_with_mode(&tree).map_err(|e| {
             CliError::fatal(format!("failed to expand tree '{}': {}", commit.tree_id, e))
                 .with_stable_code(StableErrorCode::RepoCorrupt)
         })?;
-    let gitlinks: Vec<PathBuf> = all_items
+    let gitlinks: Vec<(PathBuf, git_internal::hash::ObjectHash)> = all_items
         .iter()
         .filter(|(_, _, mode)| *mode == TreeItemMode::Commit)
-        .map(|(path, _, _)| path.clone())
+        .map(|(path, oid, _)| (path.clone(), *oid))
         .collect();
     all_items.retain(|(_, _, mode)| *mode != TreeItemMode::Commit);
     all_items.sort_by(|a, b| a.0.cmp(&b.0));
@@ -2960,16 +3450,8 @@ async fn get_tree_files(
     let cur_dir = util::cur_dir();
     let working_dir = util::working_dir();
     let pathspecs = scoped_repo_pathspecs(pathspec, &cur_dir, &working_dir)?;
-    check_populated_gitlinks(
-        recurse_submodules,
-        &gitlinks,
-        &pathspecs,
-        pathspec,
-        &cur_dir,
-        &working_dir,
-    )?;
 
-    let files: Vec<SearchFile> = if pathspecs.is_empty() {
+    let mut files: Vec<SearchFile> = if pathspecs.is_empty() {
         all_items
             .into_iter()
             .map(|(path, blob_hash, _)| SearchFile {
@@ -2977,7 +3459,11 @@ async fn get_tree_files(
                 revision: None,
                 apply_cwd_display: true,
                 blob_hash: Some(blob_hash),
+                fallback_blob_hash: None,
+                objects_dir: None,
                 read_override: None,
+                beneath_root: None,
+                beneath_rel: None,
                 attr_mode: GrepAttrMode::WorktreeOnly,
                 attr_path: None,
             })
@@ -2991,12 +3477,32 @@ async fn get_tree_files(
                 revision: None,
                 apply_cwd_display: true,
                 blob_hash: Some(blob_hash),
+                fallback_blob_hash: None,
+                objects_dir: None,
                 read_override: None,
+                beneath_root: None,
+                beneath_rel: None,
                 attr_mode: GrepAttrMode::WorktreeOnly,
                 attr_path: None,
             })
             .collect()
     };
+
+    if recurse_submodules && !gitlinks.is_empty() {
+        let sub_files = collect_submodule_tree_files(
+            &gitlinks,
+            &pathspecs,
+            pathspec,
+            &cur_dir,
+            &working_dir,
+            None,
+            true,
+            GrepAttrMode::WorktreeOnly,
+        )
+        .await?;
+        files.extend(sub_files);
+        files.sort_by(|a, b| a.path.cmp(&b.path));
+    }
 
     Ok(files)
 }
@@ -3010,15 +3516,19 @@ fn get_index_files(
     let cur_dir = util::cur_dir();
     let working_dir = util::working_dir();
     let pathspecs = scoped_repo_pathspecs(pathspec, &cur_dir, &working_dir)?;
-    let (files, gitlinks) = tracked_files_from_index(&index, &pathspecs, true);
-    check_populated_gitlinks(
-        recurse_submodules,
-        &gitlinks,
-        &pathspecs,
-        pathspec,
-        &cur_dir,
-        &working_dir,
-    )?;
+    let (mut files, gitlinks) = tracked_files_from_index(&index, &pathspecs, true);
+    if recurse_submodules && !gitlinks.is_empty() {
+        let sub_files = collect_submodule_index_files(
+            &gitlinks,
+            &pathspecs,
+            pathspec,
+            &cur_dir,
+            &working_dir,
+            true,
+        )?;
+        files.extend(sub_files);
+        files.sort_by(|a, b| a.path.cmp(&b.path));
+    }
     Ok((files, index))
 }
 
@@ -3031,15 +3541,19 @@ fn get_working_tree_files(
     let cur_dir = util::cur_dir();
     let working_dir = util::working_dir();
     let pathspecs = scoped_repo_pathspecs(pathspec, &cur_dir, &working_dir)?;
-    let (files, gitlinks) = tracked_files_from_index(&index, &pathspecs, false);
-    check_populated_gitlinks(
-        recurse_submodules,
-        &gitlinks,
-        &pathspecs,
-        pathspec,
-        &cur_dir,
-        &working_dir,
-    )?;
+    let (mut files, gitlinks) = tracked_files_from_index(&index, &pathspecs, false);
+    if recurse_submodules && !gitlinks.is_empty() {
+        let sub_files = collect_submodule_index_files(
+            &gitlinks,
+            &pathspecs,
+            pathspec,
+            &cur_dir,
+            &working_dir,
+            false,
+        )?;
+        files.extend(sub_files);
+        files.sort_by(|a, b| a.path.cmp(&b.path));
+    }
     Ok((files, index))
 }
 
@@ -3052,6 +3566,12 @@ fn load_index() -> CliResult<Index> {
 
 const GITLINK_MODE_MASK: u32 = 0o170000;
 const GITLINK_MODE_VALUE: u32 = 0o160000;
+/// Maximum nested submodule recursion depth (`GAW-01` cycle/depth guard).
+const MAX_SUBMODULE_DEPTH: usize = 16;
+/// Maximum byte length of a `.libra` / `.git` gitdir pointer file (4 KiB).
+const MAX_SUBMODULE_GITDIR_FILE_BYTES: usize = 4096;
+/// Maximum directory depth when expanding a submodule commit tree.
+const MAX_SUBMODULE_TREE_DEPTH: usize = 256;
 
 fn is_gitlink_mode(mode: u32) -> bool {
     (mode & GITLINK_MODE_MASK) == GITLINK_MODE_VALUE
@@ -3182,62 +3702,845 @@ fn gitlink_in_scope(
     Ok(positive_matches)
 }
 
-fn check_populated_gitlinks(
-    recurse_submodules: bool,
-    gitlinks: &[PathBuf],
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SubmoduleDirIdentity {
+    #[cfg(unix)]
+    Unix(u64, u64),
+    Path(PathBuf),
+}
+
+struct SubmoduleHandle {
+    workdir: PathBuf,
+    objects_dir: PathBuf,
+    index_path: PathBuf,
+    identity: SubmoduleDirIdentity,
+}
+
+fn dir_identity_from_fd(dir_fd: &fs::File, fallback_path: &Path) -> SubmoduleDirIdentity {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(meta) = dir_fd.metadata() {
+            return SubmoduleDirIdentity::Unix(meta.dev(), meta.ino());
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = dir_fd;
+    SubmoduleDirIdentity::Path(
+        fs::canonicalize(fallback_path).unwrap_or_else(|_| fallback_path.to_path_buf()),
+    )
+}
+
+fn dir_identity_for_root(root_path: &Path) -> SubmoduleDirIdentity {
+    if let Ok(root_fd) = beneath::open_root(root_path) {
+        return dir_identity_from_fd(&root_fd, root_path);
+    }
+    SubmoduleDirIdentity::Path(
+        fs::canonicalize(root_path).unwrap_or_else(|_| root_path.to_path_buf()),
+    )
+}
+
+fn parse_submodule_pointer_dir(sub_workdir: &Path, raw: &[u8]) -> Option<PathBuf> {
+    let text = std::str::from_utf8(raw).ok()?;
+    let first_line = text.lines().next()?.trim();
+    let target = first_line
+        .strip_prefix("gitdir:")
+        .or_else(|| first_line.strip_prefix("libradir:"))?
+        .trim();
+    if target.is_empty() {
+        return None;
+    }
+    let target_path = Path::new(target);
+    let resolved = if target_path.is_absolute() {
+        lexical_normalize(target_path)
+    } else {
+        lexical_normalize(&sub_workdir.join(target_path))
+    };
+    let meta = fs::symlink_metadata(&resolved).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return None;
+    }
+    Some(resolved)
+}
+
+/// Validate `gitlink_rel` beneath `parent_workdir` (no-follow symlink safety,
+/// depth cap, cycle check) and open its populated `.libra` or `.git` storage.
+/// Returns `Ok(None)` for unpopulated gitlinks, and `Err(...)` fail-closed on
+/// symlink traversal, invalid paths, cycles, or depth exhaustion.
+fn open_populated_submodule(
+    parent_workdir: &Path,
+    gitlink_rel: &Path,
+    display_path: &str,
+    depth: usize,
+    ancestors: &[SubmoduleDirIdentity],
+) -> CliResult<Option<SubmoduleHandle>> {
+    if depth >= MAX_SUBMODULE_DEPTH {
+        return Err(CliError::fatal(format!(
+            "submodule recursion depth exceeded limit ({MAX_SUBMODULE_DEPTH}) at '{display_path}'"
+        ))
+        .with_stable_code(StableErrorCode::IoReadFailed));
+    }
+
+    let rel_norm = normalize_repo_rel_path(gitlink_rel);
+    crate::internal::gitmodules::validate_submodule_path(&rel_norm).map_err(|err| {
+        CliError::fatal(format!("invalid submodule path '{display_path}': {err}"))
+            .with_stable_code(StableErrorCode::CliInvalidTarget)
+    })?;
+
+    let parent_fd = match beneath::open_root(parent_workdir) {
+        Ok(fd) => fd,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(CliError::fatal(format!(
+                "failed to open parent worktree for submodule '{display_path}': {err}"
+            ))
+            .with_stable_code(StableErrorCode::IoReadFailed));
+        }
+    };
+
+    let stat = match beneath::lstat_beneath(&parent_fd, gitlink_rel) {
+        Ok(stat) => stat,
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Ok(None);
+        }
+        Err(err) if beneath::is_beneath_reparse_or_escape_error(&err) => {
+            return Err(CliError::fatal(format!(
+                "submodule path '{display_path}' traverses a symbolic link"
+            ))
+            .with_stable_code(StableErrorCode::CliInvalidTarget));
+        }
+        #[cfg(unix)]
+        Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
+            return Err(CliError::fatal(format!(
+                "submodule path '{display_path}' traverses a symbolic link"
+            ))
+            .with_stable_code(StableErrorCode::CliInvalidTarget));
+        }
+        Err(err) => {
+            return Err(CliError::fatal(format!(
+                "failed to inspect submodule '{display_path}': {err}"
+            ))
+            .with_stable_code(StableErrorCode::IoReadFailed));
+        }
+    };
+
+    if stat.is_symlink {
+        return Err(CliError::fatal(format!(
+            "submodule path '{display_path}' is a symbolic link"
+        ))
+        .with_stable_code(StableErrorCode::CliInvalidTarget));
+    }
+    if !stat.is_dir {
+        return Ok(None);
+    }
+
+    let sub_dir_fd = match beneath::open_beneath(&parent_fd, gitlink_rel) {
+        Ok(fd) => fd,
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Ok(None);
+        }
+        Err(err) if beneath::is_beneath_reparse_or_escape_error(&err) => {
+            return Err(CliError::fatal(format!(
+                "submodule path '{display_path}' traverses a symbolic link"
+            ))
+            .with_stable_code(StableErrorCode::CliInvalidTarget));
+        }
+        #[cfg(unix)]
+        Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
+            return Err(CliError::fatal(format!(
+                "submodule path '{display_path}' traverses a symbolic link"
+            ))
+            .with_stable_code(StableErrorCode::CliInvalidTarget));
+        }
+        Err(err) => {
+            return Err(CliError::fatal(format!(
+                "failed to open submodule directory '{display_path}': {err}"
+            ))
+            .with_stable_code(StableErrorCode::IoReadFailed));
+        }
+    };
+
+    let sub_workdir = parent_workdir.join(gitlink_rel);
+    let identity = dir_identity_from_fd(&sub_dir_fd, &sub_workdir);
+    if ancestors.contains(&identity) {
+        return Err(CliError::fatal(format!(
+            "submodule recursion cycle detected at '{display_path}'"
+        ))
+        .with_stable_code(StableErrorCode::CliInvalidTarget));
+    }
+
+    // Probe `.libra` (SQLite/Redb) first, then `.git` (standard Git submodule),
+    // supporting both embedded directories and absorbed `gitdir:`/`libradir:`
+    // pointer files without following symlinks on the marker itself.
+    let mut storage_dir: Option<PathBuf> = None;
+    for marker in [util::ROOT_DIR, util::GIT_DIR] {
+        let marker_stat = match beneath::lstat_beneath(&sub_dir_fd, Path::new(marker)) {
+            Ok(stat) => stat,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                continue;
+            }
+            Err(err) if beneath::is_beneath_reparse_or_escape_error(&err) => {
+                return Err(CliError::fatal(format!(
+                    "submodule metadata '{display_path}/{marker}' traverses a symbolic link"
+                ))
+                .with_stable_code(StableErrorCode::CliInvalidTarget));
+            }
+            #[cfg(unix)]
+            Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
+                return Err(CliError::fatal(format!(
+                    "submodule metadata '{display_path}/{marker}' traverses a symbolic link"
+                ))
+                .with_stable_code(StableErrorCode::CliInvalidTarget));
+            }
+            Err(_) => continue,
+        };
+        if marker_stat.is_symlink {
+            return Err(CliError::fatal(format!(
+                "submodule metadata '{display_path}/{marker}' is a symbolic link"
+            ))
+            .with_stable_code(StableErrorCode::CliInvalidTarget));
+        }
+        let candidate = if marker_stat.is_dir {
+            Some(sub_workdir.join(marker))
+        } else if marker_stat.is_file {
+            beneath::read_file_beneath_bounded(
+                &sub_dir_fd,
+                Path::new(marker),
+                MAX_SUBMODULE_GITDIR_FILE_BYTES,
+            )
+            .ok()
+            .and_then(|bytes| parse_submodule_pointer_dir(&sub_workdir, &bytes))
+        } else {
+            None
+        };
+        if let Some(dir) = candidate
+            && dir.join("objects").is_dir()
+        {
+            storage_dir = Some(dir);
+            break;
+        }
+    }
+
+    let Some(storage_dir) = storage_dir else {
+        return Ok(None);
+    };
+    Ok(Some(SubmoduleHandle {
+        workdir: sub_workdir,
+        objects_dir: storage_dir.join("objects"),
+        index_path: storage_dir.join("index"),
+        identity,
+    }))
+}
+
+/// Lightweight stage-0 submodule index entry parsed without invoking
+/// `git-internal`'s `Index::load` extension logger (which prints extension
+/// signatures like `"TREE"` to stdout on real `.git` indexes).
+struct SubmoduleIndexEntry {
+    name: String,
+    mode: u32,
+    hash: git_internal::hash::ObjectHash,
+    assume_valid: bool,
+    intent_to_add: bool,
+    skip_worktree: bool,
+}
+
+const MAX_SUBMODULE_INDEX_BYTES: usize = 64 * 1024 * 1024;
+
+/// Parse stage-0 entries from a `.libra/index` or `.git/index` (v2/v3/v4) file
+/// silently with a bounded, no-follow read. Returns an empty vector when the
+/// index file does not exist.
+fn read_submodule_index_entries(
+    index_path: &Path,
+    display_prefix: &str,
+) -> CliResult<Vec<SubmoduleIndexEntry>> {
+    let Some(storage_dir) = index_path.parent() else {
+        return Ok(Vec::new());
+    };
+    let Some(file_name) = index_path.file_name() else {
+        return Ok(Vec::new());
+    };
+    let root = match crate::utils::beneath::open_root(storage_dir) {
+        Ok(root) => root,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => {
+            return Err(CliError::fatal(format!(
+                "failed to open storage directory for submodule '{display_prefix}': {err}"
+            ))
+            .with_stable_code(StableErrorCode::IoReadFailed));
+        }
+    };
+    let data = match crate::utils::beneath::read_file_beneath_bounded(
+        &root,
+        Path::new(file_name),
+        MAX_SUBMODULE_INDEX_BYTES,
+    ) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => {
+            return Err(CliError::fatal(format!(
+                "failed to read index for submodule '{display_prefix}': {err}"
+            ))
+            .with_stable_code(StableErrorCode::IoReadFailed));
+        }
+    };
+    if data.is_empty() {
+        return Ok(Vec::new());
+    }
+    if data.len() < 12 || &data[0..4] != b"DIRC" {
+        return Err(CliError::fatal(format!(
+            "invalid index header for submodule '{display_prefix}'"
+        ))
+        .with_stable_code(StableErrorCode::RepoCorrupt));
+    }
+    let version = u32::from_be_bytes([data[4], data[5], data[6], data[7]]);
+    if !(2..=4).contains(&version) {
+        return Err(CliError::fatal(format!(
+            "unsupported index version {version} for submodule '{display_prefix}'"
+        ))
+        .with_stable_code(StableErrorCode::RepoCorrupt));
+    }
+    let num_entries = u32::from_be_bytes([data[8], data[9], data[10], data[11]]) as usize;
+    let hash_kind = git_internal::hash::get_hash_kind();
+    let hash_len = hash_kind.size();
+
+    let mut pos = 12usize;
+    let mut entries = Vec::with_capacity(num_entries.min(4096));
+    let mut prev_name: Vec<u8> = Vec::new();
+
+    for _ in 0..num_entries {
+        let entry_start = pos;
+        let fixed_end = entry_start.checked_add(40 + hash_len + 2).ok_or_else(|| {
+            CliError::fatal(format!("truncated index for submodule '{display_prefix}'"))
+                .with_stable_code(StableErrorCode::RepoCorrupt)
+        })?;
+        if fixed_end > data.len() {
+            return Err(CliError::fatal(format!(
+                "truncated index entry for submodule '{display_prefix}'"
+            ))
+            .with_stable_code(StableErrorCode::RepoCorrupt));
+        }
+
+        let mode = u32::from_be_bytes([
+            data[entry_start + 24],
+            data[entry_start + 25],
+            data[entry_start + 26],
+            data[entry_start + 27],
+        ]);
+        let oid_slice = &data[entry_start + 40..entry_start + 40 + hash_len];
+        let hash = git_internal::hash::ObjectHash::from_bytes_for_kind(hash_kind, oid_slice)
+            .map_err(|err| {
+                CliError::fatal(format!(
+                    "invalid object id in index for submodule '{display_prefix}': {err}"
+                ))
+                .with_stable_code(StableErrorCode::RepoCorrupt)
+            })?;
+        let flags_off = entry_start + 40 + hash_len;
+        let flags = u16::from_be_bytes([data[flags_off], data[flags_off + 1]]);
+        let assume_valid = (flags & 0x8000) != 0;
+        let extended = (flags & 0x4000) != 0;
+        let stage = ((flags >> 12) & 0x3) as u8;
+        let name_len = (flags & 0x0fff) as usize;
+        pos = fixed_end;
+
+        let (intent_to_add, skip_worktree) = if version >= 3 && extended {
+            if pos + 2 > data.len() {
+                return Err(CliError::fatal(format!(
+                    "truncated extended flags in index for submodule '{display_prefix}'"
+                ))
+                .with_stable_code(StableErrorCode::RepoCorrupt));
+            }
+            let ext = u16::from_be_bytes([data[pos], data[pos + 1]]);
+            pos += 2;
+            ((ext & 0x2000) != 0, (ext & 0x4000) != 0)
+        } else {
+            (false, false)
+        };
+
+        let name_bytes: Vec<u8> = if version == 4 {
+            // Git index v4 path prefix compression: varint strip_len + NUL-terminated suffix.
+            if pos >= data.len() {
+                return Err(CliError::fatal(format!(
+                    "truncated v4 path in index for submodule '{display_prefix}'"
+                ))
+                .with_stable_code(StableErrorCode::RepoCorrupt));
+            }
+            let mut b = data[pos];
+            pos += 1;
+            let mut strip_len = (b & 0x7f) as usize;
+            while (b & 0x80) != 0 {
+                if pos >= data.len() {
+                    return Err(CliError::fatal(format!(
+                        "truncated v4 varint in index for submodule '{display_prefix}'"
+                    ))
+                    .with_stable_code(StableErrorCode::RepoCorrupt));
+                }
+                b = data[pos];
+                pos += 1;
+                strip_len = strip_len
+                    .checked_add(1)
+                    .and_then(|v| v.checked_shl(7))
+                    .map(|v| v | ((b & 0x7f) as usize))
+                    .ok_or_else(|| {
+                        CliError::fatal(format!(
+                            "corrupt v4 varint in index for submodule '{display_prefix}'"
+                        ))
+                        .with_stable_code(StableErrorCode::RepoCorrupt)
+                    })?;
+            }
+            let nul_rel = data[pos..].iter().position(|&ch| ch == 0).ok_or_else(|| {
+                CliError::fatal(format!(
+                    "unterminated v4 path in index for submodule '{display_prefix}'"
+                ))
+                .with_stable_code(StableErrorCode::RepoCorrupt)
+            })?;
+            let suffix = &data[pos..pos + nul_rel];
+            pos += nul_rel + 1;
+            if strip_len > prev_name.len() {
+                return Err(CliError::fatal(format!(
+                    "invalid v4 prefix strip length in index for submodule '{display_prefix}'"
+                ))
+                .with_stable_code(StableErrorCode::RepoCorrupt));
+            }
+            let keep = prev_name.len() - strip_len;
+            let mut full = Vec::with_capacity(keep + suffix.len());
+            full.extend_from_slice(&prev_name[..keep]);
+            full.extend_from_slice(suffix);
+            prev_name = full.clone();
+            full
+        } else {
+            let name_end = if name_len < 0x0fff {
+                let end = pos.checked_add(name_len).ok_or_else(|| {
+                    CliError::fatal(format!(
+                        "truncated entry name in index for submodule '{display_prefix}'"
+                    ))
+                    .with_stable_code(StableErrorCode::RepoCorrupt)
+                })?;
+                if end > data.len() {
+                    return Err(CliError::fatal(format!(
+                        "truncated entry name in index for submodule '{display_prefix}'"
+                    ))
+                    .with_stable_code(StableErrorCode::RepoCorrupt));
+                }
+                end
+            } else {
+                let nul_rel = data[pos..].iter().position(|&ch| ch == 0).ok_or_else(|| {
+                    CliError::fatal(format!(
+                        "unterminated entry name in index for submodule '{display_prefix}'"
+                    ))
+                    .with_stable_code(StableErrorCode::RepoCorrupt)
+                })?;
+                pos + nul_rel
+            };
+            let raw = data[pos..name_end].to_vec();
+            let entry_len_without_nul = name_end - entry_start;
+            let pad = 8 - (entry_len_without_nul % 8);
+            pos = name_end.checked_add(pad).ok_or_else(|| {
+                CliError::fatal(format!(
+                    "truncated padding in index for submodule '{display_prefix}'"
+                ))
+                .with_stable_code(StableErrorCode::RepoCorrupt)
+            })?;
+            if pos > data.len() {
+                return Err(CliError::fatal(format!(
+                    "truncated padding in index for submodule '{display_prefix}'"
+                ))
+                .with_stable_code(StableErrorCode::RepoCorrupt));
+            }
+            raw
+        };
+
+        if stage == 0 {
+            let name = String::from_utf8(name_bytes).map_err(|err| {
+                CliError::fatal(format!(
+                    "non-utf8 entry path in index for submodule '{display_prefix}': {err}"
+                ))
+                .with_stable_code(StableErrorCode::RepoCorrupt)
+            })?;
+            entries.push(SubmoduleIndexEntry {
+                name,
+                mode,
+                hash,
+                assume_valid,
+                intent_to_add,
+                skip_worktree,
+            });
+        }
+    }
+
+    Ok(entries)
+}
+
+/// Recursively collect tracked/cached `SearchFile` entries from populated
+/// submodules (supporting nested submodules, `.libra` SQLite/Redb and `.git`
+/// stores, `CE_VALID`, and `SKIP_WORKTREE`).
+fn collect_submodule_index_files(
+    root_gitlinks: &[(PathBuf, git_internal::hash::ObjectHash)],
     pathspecs: &PathspecSet,
     raw_pathspecs: &[String],
     cur_dir: &Path,
-    working_dir: &Path,
-) -> CliResult<()> {
-    if !recurse_submodules || gitlinks.is_empty() {
-        return Ok(());
+    super_workdir: &Path,
+    include_blob_hash: bool,
+) -> CliResult<Vec<SearchFile>> {
+    struct IndexSubmoduleTask {
+        parent_workdir: PathBuf,
+        gitlink_rel: PathBuf,
+        full_prefix: PathBuf,
+        depth: usize,
+        ancestors: Vec<SubmoduleDirIdentity>,
     }
-    let mut sorted = gitlinks.to_vec();
-    sorted.sort();
-    sorted.dedup();
-    for gitlink in sorted {
-        if !gitlink_in_scope(&gitlink, pathspecs, raw_pathspecs, cur_dir, working_dir)? {
+
+    let root_identity = dir_identity_for_root(super_workdir);
+    let mut sorted = root_gitlinks.to_vec();
+    sorted.sort_by(|a, b| a.0.cmp(&b.0));
+    sorted.dedup_by(|a, b| a.0 == b.0);
+
+    let mut stack: Vec<IndexSubmoduleTask> = sorted
+        .into_iter()
+        .rev()
+        .map(|(rel, _)| IndexSubmoduleTask {
+            parent_workdir: super_workdir.to_path_buf(),
+            full_prefix: rel.clone(),
+            gitlink_rel: rel,
+            depth: 0,
+            ancestors: vec![root_identity.clone()],
+        })
+        .collect();
+
+    let mut files = Vec::new();
+    while let Some(task) = stack.pop() {
+        if !gitlink_in_scope(
+            &task.full_prefix,
+            pathspecs,
+            raw_pathspecs,
+            cur_dir,
+            super_workdir,
+        )? {
             continue;
         }
-        let abs = util::workdir_to_absolute(&gitlink);
-        if abs.join(".git").exists() || abs.join(".libra").exists() {
-            let display = normalize_repo_rel_path(&gitlink);
-            return Err(CliError::failure(format!(
-                "--recurse-submodules cannot search populated submodule '{display}'"
-            ))
-            .with_stable_code(StableErrorCode::Unsupported)
-            .with_hint(
-                "Libra does not search submodules yet; run libra grep inside the submodule",
-            ));
+        let display_prefix = normalize_repo_rel_path(&task.full_prefix);
+        let Some(handle) = open_populated_submodule(
+            &task.parent_workdir,
+            &task.gitlink_rel,
+            &display_prefix,
+            task.depth,
+            &task.ancestors,
+        )?
+        else {
+            continue;
+        };
+
+        let sub_entries = read_submodule_index_entries(&handle.index_path, &display_prefix)?;
+
+        let mut nested_gitlinks: Vec<PathBuf> = Vec::new();
+        for entry in sub_entries {
+            let read_from_index = include_blob_hash || entry.assume_valid;
+            if entry.intent_to_add && (read_from_index || entry.skip_worktree) {
+                continue;
+            }
+            if is_gitlink_mode(entry.mode) {
+                nested_gitlinks.push(PathBuf::from(&entry.name));
+                continue;
+            }
+            let full_path = task.full_prefix.join(&entry.name);
+            if !pathspecs.is_empty() && !pathspecs.matches_path(&full_path) {
+                continue;
+            }
+            let entry_rel = PathBuf::from(&entry.name);
+            files.push(SearchFile {
+                beneath_root: (!read_from_index).then(|| handle.workdir.clone()),
+                beneath_rel: (!read_from_index).then_some(entry_rel),
+                path: full_path,
+                revision: None,
+                apply_cwd_display: true,
+                blob_hash: read_from_index.then_some(entry.hash),
+                fallback_blob_hash: (!read_from_index && entry.skip_worktree).then_some(entry.hash),
+                objects_dir: Some(handle.objects_dir.clone()),
+                read_override: None,
+                attr_mode: GrepAttrMode::WorktreeOrIndex,
+                attr_path: None,
+            });
+        }
+
+        if !nested_gitlinks.is_empty() {
+            nested_gitlinks.sort();
+            nested_gitlinks.dedup();
+            let mut next_ancestors = task.ancestors;
+            next_ancestors.push(handle.identity);
+            for nested_rel in nested_gitlinks.into_iter().rev() {
+                let next_prefix = task.full_prefix.join(&nested_rel);
+                stack.push(IndexSubmoduleTask {
+                    parent_workdir: handle.workdir.clone(),
+                    gitlink_rel: nested_rel,
+                    full_prefix: next_prefix,
+                    depth: task.depth + 1,
+                    ancestors: next_ancestors.clone(),
+                });
+            }
         }
     }
-    Ok(())
+
+    Ok(files)
+}
+
+/// Expand all blob entries and nested gitlink entries from `root_tree_id`
+/// inside a submodule's read-only `LocalStorage` without touching the parent
+/// repository store.
+async fn expand_submodule_tree(
+    storage: &crate::utils::storage::local::LocalStorage,
+    root_tree_id: &git_internal::hash::ObjectHash,
+    display_prefix: &str,
+) -> CliResult<(
+    Vec<(PathBuf, git_internal::hash::ObjectHash)>,
+    Vec<(PathBuf, git_internal::hash::ObjectHash)>,
+)> {
+    use git_internal::internal::object::{
+        ObjectTrait,
+        tree::{Tree, TreeItemMode},
+        types::ObjectType,
+    };
+
+    use crate::utils::storage::Storage;
+
+    let mut blobs = Vec::new();
+    let mut gitlinks = Vec::new();
+    let mut stack: Vec<(git_internal::hash::ObjectHash, PathBuf, usize)> =
+        vec![(*root_tree_id, PathBuf::new(), 0)];
+
+    while let Some((tree_id, dir_prefix, depth)) = stack.pop() {
+        if depth > MAX_SUBMODULE_TREE_DEPTH {
+            return Err(grep_corrupt_error(format!(
+                "tree depth exceeded limit ({MAX_SUBMODULE_TREE_DEPTH}) in submodule '{display_prefix}'"
+            )));
+        }
+        let (bytes, obj_type) = storage.get(&tree_id).await.map_err(|err| {
+            grep_corrupt_error(format!(
+                "unable to read tree '{tree_id}' in submodule '{display_prefix}': {err}"
+            ))
+        })?;
+        if obj_type != ObjectType::Tree {
+            return Err(grep_corrupt_error(format!(
+                "object '{tree_id}' in submodule '{display_prefix}' is not a tree"
+            )));
+        }
+        let tree = Tree::from_bytes(&bytes, tree_id).map_err(|err| {
+            grep_corrupt_error(format!(
+                "failed to parse tree '{tree_id}' in submodule '{display_prefix}': {err}"
+            ))
+        })?;
+        for item in tree.tree_items.into_iter().rev() {
+            let entry_path = if dir_prefix.as_os_str().is_empty() {
+                PathBuf::from(&item.name)
+            } else {
+                dir_prefix.join(&item.name)
+            };
+            match item.mode {
+                TreeItemMode::Tree => {
+                    stack.push((item.id, entry_path, depth + 1));
+                }
+                TreeItemMode::Commit => {
+                    gitlinks.push((entry_path, item.id));
+                }
+                TreeItemMode::Blob | TreeItemMode::BlobExecutable | TreeItemMode::Link => {
+                    blobs.push((entry_path, item.id));
+                }
+            }
+        }
+    }
+
+    blobs.sort_by(|a, b| a.0.cmp(&b.0));
+    gitlinks.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok((blobs, gitlinks))
+}
+
+/// Recursively collect `SearchFile` entries from populated submodules for a
+/// commit/tree revision search (`libra grep --recurse-submodules <pat> <rev>`
+/// or `--tree <rev>`).
+#[allow(clippy::too_many_arguments)]
+async fn collect_submodule_tree_files(
+    root_gitlinks: &[(PathBuf, git_internal::hash::ObjectHash)],
+    pathspecs: &PathspecSet,
+    raw_pathspecs: &[String],
+    cur_dir: &Path,
+    super_workdir: &Path,
+    revision: Option<String>,
+    apply_cwd_display: bool,
+    attr_mode: GrepAttrMode,
+) -> CliResult<Vec<SearchFile>> {
+    use git_internal::internal::object::{ObjectTrait, commit::Commit, types::ObjectType};
+
+    use crate::utils::storage::{Storage, local::LocalStorage};
+
+    struct TreeSubmoduleTask {
+        parent_workdir: PathBuf,
+        gitlink_rel: PathBuf,
+        full_prefix: PathBuf,
+        commit_oid: git_internal::hash::ObjectHash,
+        depth: usize,
+        ancestors: Vec<SubmoduleDirIdentity>,
+    }
+
+    let root_identity = dir_identity_for_root(super_workdir);
+    let mut sorted = root_gitlinks.to_vec();
+    sorted.sort_by(|a, b| a.0.cmp(&b.0));
+    sorted.dedup_by(|a, b| a.0 == b.0);
+
+    let mut stack: Vec<TreeSubmoduleTask> = sorted
+        .into_iter()
+        .rev()
+        .map(|(rel, commit_oid)| TreeSubmoduleTask {
+            parent_workdir: super_workdir.to_path_buf(),
+            full_prefix: rel.clone(),
+            gitlink_rel: rel,
+            commit_oid,
+            depth: 0,
+            ancestors: vec![root_identity.clone()],
+        })
+        .collect();
+
+    let mut files = Vec::new();
+    while let Some(task) = stack.pop() {
+        if !gitlink_in_scope(
+            &task.full_prefix,
+            pathspecs,
+            raw_pathspecs,
+            cur_dir,
+            super_workdir,
+        )? {
+            continue;
+        }
+        let display_prefix = normalize_repo_rel_path(&task.full_prefix);
+        let Some(handle) = open_populated_submodule(
+            &task.parent_workdir,
+            &task.gitlink_rel,
+            &display_prefix,
+            task.depth,
+            &task.ancestors,
+        )?
+        else {
+            continue;
+        };
+
+        let storage = LocalStorage::open_no_create_with_alternates(handle.objects_dir.clone());
+        let (commit_bytes, obj_type) = storage.get(&task.commit_oid).await.map_err(|err| {
+            grep_corrupt_error(format!(
+                "unable to read commit '{}' in submodule '{}': {err}",
+                task.commit_oid, display_prefix
+            ))
+        })?;
+        if obj_type != ObjectType::Commit {
+            return Err(grep_corrupt_error(format!(
+                "gitlink '{}' in submodule '{}' does not point to a commit",
+                task.commit_oid, display_prefix
+            )));
+        }
+        let commit = Commit::from_bytes(&commit_bytes, task.commit_oid).map_err(|err| {
+            grep_corrupt_error(format!(
+                "failed to parse commit '{}' in submodule '{}': {err}",
+                task.commit_oid, display_prefix
+            ))
+        })?;
+
+        let (blobs, nested_gitlinks) =
+            expand_submodule_tree(&storage, &commit.tree_id, &display_prefix).await?;
+        for (entry_rel, blob_oid) in blobs {
+            let full_path = task.full_prefix.join(&entry_rel);
+            if !pathspecs.is_empty() && !pathspecs.matches_path(&full_path) {
+                continue;
+            }
+            files.push(SearchFile {
+                path: full_path,
+                revision: revision.clone(),
+                apply_cwd_display,
+                blob_hash: Some(blob_oid),
+                fallback_blob_hash: None,
+                objects_dir: Some(handle.objects_dir.clone()),
+                read_override: None,
+                beneath_root: None,
+                beneath_rel: None,
+                attr_mode,
+                attr_path: None,
+            });
+        }
+
+        if !nested_gitlinks.is_empty() {
+            let mut next_ancestors = task.ancestors;
+            next_ancestors.push(handle.identity);
+            for (nested_rel, nested_oid) in nested_gitlinks.into_iter().rev() {
+                let next_prefix = task.full_prefix.join(&nested_rel);
+                stack.push(TreeSubmoduleTask {
+                    parent_workdir: handle.workdir.clone(),
+                    gitlink_rel: nested_rel,
+                    full_prefix: next_prefix,
+                    commit_oid: nested_oid,
+                    depth: task.depth + 1,
+                    ancestors: next_ancestors.clone(),
+                });
+            }
+        }
+    }
+
+    Ok(files)
 }
 
 fn tracked_files_from_index(
     index: &Index,
     pathspecs: &PathspecSet,
     include_blob_hash: bool,
-) -> (Vec<SearchFile>, Vec<PathBuf>) {
+) -> (
+    Vec<SearchFile>,
+    Vec<(PathBuf, git_internal::hash::ObjectHash)>,
+) {
     let mut files = Vec::new();
     let mut gitlinks = Vec::new();
+    let workdir = util::working_dir();
     for entry in index.tracked_entries(0) {
-        if include_blob_hash && entry.flags.intent_to_add {
+        // Git `builtin/grep.c:grep_cache`:
+        // - Under `--cached`, skip `intent-to-add` entries (placeholder only)
+        //   and read index blobs for all others (including entries carrying
+        //   both `CE_VALID` and `SKIP_WORKTREE`, TC-1589 / TC-1590).
+        // - Under worktree grep, entries carrying `CE_VALID` (`assume_valid`)
+        //   are read from the index blob rather than the working tree
+        //   (TC-1593); if `intent_to_add` is ALSO set on an `assume_valid`
+        //   entry, skip it completely so `grep -L` excludes it (#918 / GAW-09).
+        // - Entries carrying `SKIP_WORKTREE` read from disk if present and
+        //   fall back to their index blob when absent from the working tree.
+        let read_from_index = include_blob_hash || entry.flags.assume_valid;
+        if entry.flags.intent_to_add && (read_from_index || entry.flags.skip_worktree) {
             continue;
         }
         if is_gitlink_mode(entry.mode) {
-            gitlinks.push(PathBuf::from(&entry.name));
+            gitlinks.push((PathBuf::from(&entry.name), entry.hash));
             continue;
         }
         if !pathspecs.matches_path(&entry.name) {
             continue;
         }
+        let rel = PathBuf::from(&entry.name);
         files.push(SearchFile {
-            path: PathBuf::from(&entry.name),
+            beneath_root: (!read_from_index).then(|| workdir.clone()),
+            beneath_rel: (!read_from_index).then(|| rel.clone()),
+            path: rel,
             revision: None,
             apply_cwd_display: true,
-            blob_hash: include_blob_hash.then_some(entry.hash),
+            blob_hash: read_from_index.then_some(entry.hash),
+            fallback_blob_hash: (!read_from_index && entry.flags.skip_worktree)
+                .then_some(entry.hash),
+            objects_dir: None,
             read_override: None,
             attr_mode: GrepAttrMode::WorktreeOrIndex,
             attr_path: None,
@@ -3293,48 +4596,286 @@ fn pathspec_error_to_cli(error: PathspecError) -> CliError {
     }
 }
 
-/// Read file content from working tree or from a blob object.
-async fn read_file_content(search_file: &SearchFile) -> Result<Vec<u8>, GrepReadError> {
-    let content = if let Some(blob_hash) = &search_file.blob_hash {
-        ensure_blob_within_size_limit(blob_hash).await?;
+/// Open a regular file beneath a pinned directory fd using `O_NOFOLLOW |
+/// O_NONBLOCK | O_CLOEXEC` and `fstat` regular-file verification, then clear
+/// `O_NONBLOCK` for subsequent reads (`GR-24` AC7 opening step).
+fn open_beneath_regular_file(root_fd: &fs::File, rel: &Path) -> Result<fs::File, GrepReadError> {
+    match beneath::open_file_beneath_blocking(root_fd, rel) {
+        Ok(file) => Ok(file),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Err(GrepReadError::SilentSkip),
+        Err(err) if beneath::is_beneath_reparse_or_escape_error(&err) => Err(
+            GrepReadError::Skippable("skipped symbolic link".to_string()),
+        ),
+        #[cfg(unix)]
+        Err(err) if err.raw_os_error() == Some(libc::ELOOP) => Err(GrepReadError::Skippable(
+            "skipped symbolic link".to_string(),
+        )),
+        Err(err) if err.kind() == std::io::ErrorKind::InvalidInput => Err(
+            GrepReadError::Skippable("skipped non-regular file".to_string()),
+        ),
+        Err(err) => Err(GrepReadError::Skippable(format!(
+            "failed to read file: {err}"
+        ))),
+    }
+}
 
-        // Read from blob object (tree/index search)
-        let blob: git_internal::internal::object::blob::Blob = load_object(blob_hash)
-            .map_err(|e| GrepReadError::Fatal(format!("failed to load blob: {}", e)))?;
-        blob.data
+/// Read at most `max_bytes` from `reader`, checking `declared_len` before
+/// reading and bounding consumption to `max_bytes + 1` bytes via `Read::take`
+/// so concurrent growth after metadata checks fails closed without unbounded
+/// allocation (`GR-24` AC6/AC8).
+fn read_bounded_content<R: Read>(
+    reader: R,
+    declared_len: u64,
+    max_bytes: u64,
+) -> Result<Vec<u8>, GrepReadError> {
+    if declared_len > max_bytes {
+        return Err(GrepReadError::Skippable(format!(
+            "file too large ({declared_len} bytes, max {max_bytes} bytes)"
+        )));
+    }
+    let initial_cap = usize::try_from(declared_len.min(max_bytes)).unwrap_or(0);
+    let mut buf = Vec::with_capacity(initial_cap);
+    let mut limited = reader.take(max_bytes.saturating_add(1));
+    let mut chunk = [0u8; 8192];
+    loop {
+        match limited.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                if buf.len() as u64 > max_bytes {
+                    return Err(GrepReadError::Skippable(format!(
+                        "file too large ({} bytes, max {max_bytes} bytes)",
+                        buf.len()
+                    )));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => {
+                return Err(GrepReadError::Skippable(format!(
+                    "failed to read file: {err}"
+                )));
+            }
+        }
+    }
+    if buf.len() as u64 > max_bytes {
+        return Err(GrepReadError::Skippable(format!(
+            "file too large ({} bytes, max {max_bytes} bytes)",
+            buf.len()
+        )));
+    }
+    Ok(buf)
+}
+
+/// Read a `-f <pattern-file>` safely via pinned parent dirfd (`O_NOFOLLOW |
+/// O_NONBLOCK | O_CLOEXEC` + `fstat` regular check) and strict byte budget.
+fn read_pattern_file_safe(raw_path: &str) -> CliResult<String> {
+    let path = Path::new(raw_path);
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
     } else {
-        // Read from working tree (or the `--no-index` absolute override).
-        let abs_path = match &search_file.read_override {
-            Some(absolute) => absolute.clone(),
-            None => util::workdir_to_absolute(&search_file.path),
+        util::cur_dir().join(path)
+    };
+    let abs = lexical_normalize(&abs);
+    let (Some(parent), Some(file_name)) = (abs.parent(), abs.file_name()) else {
+        return Err(CliError::fatal(format!(
+            "failed to read pattern file '{raw_path}': invalid file path"
+        ))
+        .with_stable_code(StableErrorCode::IoReadFailed));
+    };
+    let parent_fd = beneath::open_root(parent).map_err(|e| {
+        CliError::fatal(format!("failed to read pattern file '{raw_path}': {e}"))
+            .with_stable_code(StableErrorCode::IoReadFailed)
+    })?;
+    let file =
+        beneath::open_file_beneath_blocking(&parent_fd, Path::new(file_name)).map_err(|e| {
+            CliError::fatal(format!("failed to read pattern file '{raw_path}': {e}"))
+                .with_stable_code(StableErrorCode::IoReadFailed)
+        })?;
+    let declared_len = file
+        .metadata()
+        .map_err(|e| {
+            CliError::fatal(format!("failed to read pattern file '{raw_path}': {e}"))
+                .with_stable_code(StableErrorCode::IoReadFailed)
+        })?
+        .len();
+    let bytes = read_bounded_content(file, declared_len, MAX_PATTERN_FILE_SIZE).map_err(|e| {
+        let detail = match e {
+            GrepReadError::SilentSkip => "not found".to_string(),
+            GrepReadError::Skippable(msg) | GrepReadError::Fatal(msg) => msg,
         };
+        CliError::fatal(format!(
+            "failed to read pattern file '{raw_path}': {detail}"
+        ))
+        .with_stable_code(StableErrorCode::IoReadFailed)
+    })?;
+    String::from_utf8(bytes).map_err(|e| {
+        CliError::fatal(format!("failed to read pattern file '{raw_path}': {e}"))
+            .with_stable_code(StableErrorCode::IoReadFailed)
+    })
+}
 
-        let metadata = std::fs::symlink_metadata(&abs_path)
-            .map_err(|e| GrepReadError::Skippable(format!("failed to stat file: {}", e)))?;
+/// Read an attribute file safely via pinned parent dirfd (`O_NOFOLLOW |
+/// O_NONBLOCK | O_CLOEXEC` + `fstat` regular check) and strict size budget so
+/// FIFOs or huge attribute files cannot hang or OOM grep.
+fn read_attr_file_safe(path: &Path) -> Option<String> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        util::cur_dir().join(path)
+    };
+    let abs = lexical_normalize(&abs);
+    let (parent, file_name) = (abs.parent()?, abs.file_name()?);
+    let parent_fd = beneath::open_root(parent).ok()?;
+    let file = beneath::open_file_beneath_blocking(&parent_fd, Path::new(file_name)).ok()?;
+    let declared_len = file.metadata().ok()?.len();
+    let bytes = read_bounded_content(file, declared_len, MAX_ATTR_FILE_SIZE).ok()?;
+    String::from_utf8(bytes).ok()
+}
 
-        let file_type = metadata.file_type();
-        if file_type.is_symlink() {
-            return Err(GrepReadError::Skippable(
-                "skipped symbolic link".to_string(),
-            ));
-        }
-        if !file_type.is_file() {
-            return Err(GrepReadError::Skippable(
-                "skipped non-regular file".to_string(),
-            ));
-        }
+async fn read_blob_content(
+    blob_hash: &git_internal::hash::ObjectHash,
+    objects_dir: Option<&Path>,
+) -> Result<Vec<u8>, GrepReadError> {
+    if let Some(sub_objects_dir) = objects_dir {
+        use git_internal::internal::object::types::ObjectType;
 
-        // Check file size before reading
-        if metadata.len() > MAX_FILE_SIZE {
+        use crate::utils::storage::{Storage, local::LocalStorage};
+
+        if let Some(size) = read_loose_blob_size_in(sub_objects_dir, blob_hash)?
+            && size > MAX_FILE_SIZE
+        {
             return Err(GrepReadError::Skippable(format!(
                 "file too large ({} bytes, max {} bytes)",
-                metadata.len(),
-                MAX_FILE_SIZE
+                size, MAX_FILE_SIZE
             )));
         }
+        let storage = LocalStorage::open_no_create_with_alternates(sub_objects_dir.to_path_buf());
+        let (bytes, obj_type) = storage
+            .get_with_limit(blob_hash, MAX_FILE_SIZE)
+            .await
+            .map_err(|err| {
+                let msg = err.to_string();
+                if msg.contains("exceeds") || msg.contains("limit") {
+                    GrepReadError::Skippable(format!(
+                        "file too large (max {} bytes): {msg}",
+                        MAX_FILE_SIZE
+                    ))
+                } else {
+                    GrepReadError::Fatal(format!("failed to load blob '{}': {msg}", blob_hash))
+                }
+            })?;
+        if obj_type != ObjectType::Blob {
+            return Err(GrepReadError::Skippable(
+                "skipped non-blob object".to_string(),
+            ));
+        }
+        return Ok(bytes);
+    }
 
-        std::fs::read(&abs_path)
-            .map_err(|e| GrepReadError::Skippable(format!("failed to read file: {}", e)))?
+    ensure_blob_within_size_limit(blob_hash).await?;
+    let blob: git_internal::internal::object::blob::Blob = load_object(blob_hash)
+        .map_err(|e| GrepReadError::Fatal(format!("failed to load blob: {}", e)))?;
+    Ok(blob.data)
+}
+
+/// Read file content from working tree, `--no-index`, or a blob object.
+///
+/// Worktree and `--no-index` candidates always go through:
+/// 1. pinned root fd (`beneath::open_root`) + no-follow type pre-check (`beneath::lstat_beneath`),
+/// 2. TOCTOU-resistant opening step (`open_beneath_regular_file`), and
+/// 3. bounded stream read (`read_bounded_content`).
+async fn read_file_content(search_file: &SearchFile) -> Result<Vec<u8>, GrepReadError> {
+    let content = if let Some(blob_hash) = &search_file.blob_hash {
+        read_blob_content(blob_hash, search_file.objects_dir.as_deref()).await?
+    } else {
+        let (beneath_root, beneath_rel) =
+            match (&search_file.beneath_root, &search_file.beneath_rel) {
+                (Some(root), Some(rel)) => (root.clone(), rel.clone()),
+                _ => match &search_file.read_override {
+                    Some(absolute) => {
+                        let norm = lexical_normalize(absolute);
+                        let parent = norm
+                            .parent()
+                            .ok_or_else(|| {
+                                GrepReadError::Skippable("invalid search path".to_string())
+                            })?
+                            .to_path_buf();
+                        let name = norm
+                            .file_name()
+                            .ok_or_else(|| {
+                                GrepReadError::Skippable("invalid search path".to_string())
+                            })?
+                            .into();
+                        (parent, name)
+                    }
+                    None => (util::working_dir(), search_file.path.clone()),
+                },
+            };
+
+        let disk_read = (|| -> Result<Vec<u8>, GrepReadError> {
+            let root_fd = match beneath::open_root(&beneath_root) {
+                Ok(fd) => fd,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(GrepReadError::SilentSkip);
+                }
+                Err(err) => {
+                    return Err(GrepReadError::Skippable(format!(
+                        "failed to stat file: {err}"
+                    )));
+                }
+            };
+
+            let stat = match beneath::lstat_beneath(&root_fd, &beneath_rel) {
+                Ok(stat) => stat,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(GrepReadError::SilentSkip);
+                }
+                Err(err) if beneath::is_beneath_reparse_or_escape_error(&err) => {
+                    return Err(GrepReadError::Skippable(
+                        "skipped symbolic link".to_string(),
+                    ));
+                }
+                Err(err) => {
+                    return Err(GrepReadError::Skippable(format!(
+                        "failed to stat file: {err}"
+                    )));
+                }
+            };
+
+            if stat.is_symlink {
+                return Err(GrepReadError::Skippable(
+                    "skipped symbolic link".to_string(),
+                ));
+            }
+            if !stat.is_file {
+                return Err(GrepReadError::Skippable(
+                    "skipped non-regular file".to_string(),
+                ));
+            }
+            if stat.len > MAX_FILE_SIZE {
+                return Err(GrepReadError::Skippable(format!(
+                    "file too large ({} bytes, max {} bytes)",
+                    stat.len, MAX_FILE_SIZE
+                )));
+            }
+
+            let file = open_beneath_regular_file(&root_fd, &beneath_rel)?;
+            let declared_len = file
+                .metadata()
+                .map_err(|e| GrepReadError::Skippable(format!("failed to stat file: {e}")))?
+                .len();
+            read_bounded_content(file, declared_len, MAX_FILE_SIZE)
+        })();
+
+        match disk_read {
+            Ok(bytes) => bytes,
+            Err(GrepReadError::SilentSkip)
+                if let Some(fallback_oid) = search_file.fallback_blob_hash.as_ref() =>
+            {
+                read_blob_content(fallback_oid, search_file.objects_dir.as_deref()).await?
+            }
+            Err(err) => return Err(err),
+        }
     };
 
     if content.len() as u64 > MAX_FILE_SIZE {
@@ -3425,17 +4966,37 @@ async fn lookup_indexed_blob_size(
 fn read_loose_blob_size(
     blob_hash: &git_internal::hash::ObjectHash,
 ) -> Result<Option<u64>, GrepReadError> {
-    let object_path = path::objects()
-        .join(&blob_hash.to_string()[0..2])
-        .join(&blob_hash.to_string()[2..]);
-    if !object_path.exists() {
-        return Ok(None);
-    }
+    read_loose_blob_size_in(&path::objects(), blob_hash)
+}
 
-    let raw = std::fs::read(&object_path)
-        .map_err(|e| GrepReadError::Fatal(format!("failed to read object: {}", e)))?;
-    let decoder = ZlibDecoder::new(raw.as_slice());
-    let mut reader = std::io::BufReader::new(decoder);
+fn read_loose_blob_size_in(
+    objects_dir: &Path,
+    blob_hash: &git_internal::hash::ObjectHash,
+) -> Result<Option<u64>, GrepReadError> {
+    let hex = blob_hash.to_string();
+    let rel = PathBuf::from(&hex[0..2]).join(&hex[2..]);
+    let root_fd = match beneath::open_root(objects_dir) {
+        Ok(fd) => fd,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(GrepReadError::Fatal(format!(
+                "failed to open objects directory: {err}"
+            )));
+        }
+    };
+    let file = match beneath::open_file_beneath_blocking(&root_fd, &rel) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(GrepReadError::Fatal(format!(
+                "failed to read object: {err}"
+            )));
+        }
+    };
+    // Stream only the zlib-decompressed object header (`blob <size>\0`, capped
+    // at 128 bytes) so oversized loose blobs are rejected before full read.
+    let decoder = ZlibDecoder::new(file);
+    let mut reader = std::io::BufReader::new(decoder.take(128));
     let mut header = Vec::new();
     reader
         .read_until(0, &mut header)
@@ -3641,6 +5202,55 @@ fn format_entry_display(
     }
 }
 
+/// Format an entry for human output, applying Git C-quoting to the path
+/// component when `-z`/`--null` is not active (keeping `<rev>:` outside quotes).
+fn format_entry_display_human(
+    args: &GrepArgs,
+    revision: Option<&str>,
+    path: &str,
+    apply_cwd_display: bool,
+    quote_path: bool,
+) -> String {
+    let maybe_quote = |raw: &str| -> String {
+        if args.null {
+            raw.to_string()
+        } else {
+            quote_pathname(Path::new(raw), quote_path)
+        }
+    };
+    if let Some(rev) = revision {
+        if path.is_empty() {
+            return rev.to_string();
+        }
+        let rel = if apply_cwd_display {
+            display_path(args, path)
+        } else {
+            std::borrow::Cow::Borrowed(path)
+        };
+        let rendered = maybe_quote(&rel);
+        format!("{rev}:{rendered}")
+    } else if apply_cwd_display {
+        let rel = display_path(args, path);
+        maybe_quote(&rel)
+    } else {
+        maybe_quote(path)
+    }
+}
+
+async fn resolve_grep_quote_path() -> bool {
+    let local_target = if util::require_repo().is_ok() {
+        crate::internal::config::LocalIdentityTarget::CurrentRepo
+    } else {
+        crate::internal::config::LocalIdentityTarget::None
+    };
+    crate::internal::config::read_cascaded_config_value_strict(local_target, "core.quotePath")
+        .await
+        .ok()
+        .flatten()
+        .and_then(|raw| crate::internal::config::parse_git_config_bool(&raw))
+        .unwrap_or(true)
+}
+
 /// Git `grep` color palette resolved from defaults and `color.grep.<slot>` config.
 #[derive(Debug, Clone)]
 struct GrepColorPalette {
@@ -3680,9 +5290,25 @@ struct GrepColorConfig {
 }
 
 impl GrepColorConfig {
-    fn should_color(&self, output: &OutputConfig) -> bool {
+    fn should_color(&self, output: &OutputConfig, color_explicit: bool) -> bool {
+        self.should_color_with_tty(output, color_explicit, std::io::stdout().is_terminal())
+    }
+
+    fn should_color_with_tty(
+        &self,
+        output: &OutputConfig,
+        color_explicit: bool,
+        is_tty: bool,
+    ) -> bool {
         if output.is_json() {
             return false;
+        }
+        if color_explicit {
+            return match output.color {
+                ColorChoice::Always => true,
+                ColorChoice::Never => false,
+                ColorChoice::Auto => is_tty,
+            };
         }
         match output.color {
             ColorChoice::Always => true,
@@ -3690,7 +5316,7 @@ impl GrepColorConfig {
             ColorChoice::Auto => match self.color_grep.or(self.color_ui) {
                 Some(GitColorWhen::Always) => true,
                 Some(GitColorWhen::Never) => false,
-                Some(GitColorWhen::Auto) | None => std::io::stdout().is_terminal(),
+                Some(GitColorWhen::Auto) | None => is_tty,
             },
         }
     }
@@ -3718,7 +5344,7 @@ async fn read_grep_color_when(
 async fn read_grep_color_slot(
     local_target: crate::internal::config::LocalIdentityTarget<'_>,
     key: &str,
-) -> CliResult<Option<String>> {
+) -> Result<Option<String>, GrepRunError> {
     let raw = crate::internal::config::read_cascaded_config_value_strict(local_target, key)
         .await
         .map_err(|err| {
@@ -3729,12 +5355,15 @@ async fn read_grep_color_slot(
         return Ok(None);
     };
     parse_git_color(&raw).map(Some).map_err(|err| {
-        CliError::fatal(format!("invalid color value '{}' for '{key}'", err.value()))
-            .with_stable_code(StableErrorCode::CliInvalidArguments)
+        GrepRunError::Exact(
+            CliError::fatal(format!("invalid color value '{}' for '{key}'", err.value()))
+                .with_stable_code(StableErrorCode::CliInvalidArguments)
+                .with_exit_code(128),
+        )
     })
 }
 
-async fn resolve_grep_color_config() -> CliResult<GrepColorConfig> {
+async fn resolve_grep_color_config() -> Result<GrepColorConfig, GrepRunError> {
     let local_target = if util::require_repo().is_ok() {
         crate::internal::config::LocalIdentityTarget::CurrentRepo
     } else {
@@ -3766,15 +5395,40 @@ async fn resolve_grep_color_config() -> CliResult<GrepColorConfig> {
     if let Some(val) = read_grep_color_slot(local_target, "color.grep.function").await? {
         palette.function = val;
     }
-    if let Some(val) = read_grep_color_slot(local_target, "color.grep.match").await? {
-        palette.match_selected = val.clone();
-        palette.match_context = val;
-    }
-    if let Some(val) = read_grep_color_slot(local_target, "color.grep.matchSelected").await? {
-        palette.match_selected = val;
-    }
-    if let Some(val) = read_grep_color_slot(local_target, "color.grep.matchContext").await? {
-        palette.match_context = val;
+    let match_entries = crate::internal::config::read_cascaded_config_entries_strict(
+        local_target,
+        &[
+            "color.grep.match",
+            "color.grep.matchSelected",
+            "color.grep.matchContext",
+        ],
+    )
+    .await
+    .map_err(|err| {
+        CliError::fatal(format!("failed to read config 'color.grep.match*': {err}"))
+            .with_stable_code(StableErrorCode::IoReadFailed)
+    })?;
+    for (key, raw) in match_entries {
+        let val = parse_git_color(&raw).map_err(|err| {
+            GrepRunError::Exact(
+                CliError::fatal(format!("invalid color value '{}' for '{key}'", err.value()))
+                    .with_stable_code(StableErrorCode::CliInvalidArguments)
+                    .with_exit_code(128),
+            )
+        })?;
+        match key.as_str() {
+            "color.grep.match" => {
+                palette.match_selected = val.clone();
+                palette.match_context = val;
+            }
+            "color.grep.matchSelected" => {
+                palette.match_selected = val;
+            }
+            "color.grep.matchContext" => {
+                palette.match_context = val;
+            }
+            _ => {}
+        }
     }
 
     Ok(GrepColorConfig {
@@ -3823,8 +5477,10 @@ fn render_grep_output(
     args: &GrepArgs,
     result: &GrepOutput,
     output: &OutputConfig,
+    color_explicit: bool,
     dialect: GrepPatternType,
     color_config: &GrepColorConfig,
+    quote_path: bool,
 ) -> CliResult<()> {
     for _warning in &result.warnings {
         record_warning();
@@ -3843,7 +5499,7 @@ fn render_grep_output(
     }
 
     let mut pager = Pager::with_config(output)?;
-    let should_color = color_config.should_color(output);
+    let should_color = color_config.should_color(output, color_explicit);
     let palette = should_color.then_some(&color_config.palette);
     let matcher = should_color
         .then(|| build_matcher(&result.patterns, args, dialect))
@@ -3851,66 +5507,123 @@ fn render_grep_output(
     let is_revisions = result.context == "revisions";
 
     if args.files_with_matches {
-        for file in result.files_with_matches.as_ref().unwrap_or(&Vec::new()) {
-            let file = if is_revisions {
-                std::borrow::Cow::Borrowed(file.as_str())
-            } else {
-                display_path(args, file)
-            };
-            let rendered_file = match palette {
-                Some(p) => colorize_token(&file, &p.filename),
-                None => file.into_owned(),
-            };
-            if args.null {
-                pager.write_str(&format!("{rendered_file}\0"))?;
-            } else {
-                pager.write_line(&rendered_file)?;
+        if !result.files_with_matches_entries.is_empty() {
+            for entry in &result.files_with_matches_entries {
+                let file = format_entry_display_human(
+                    args,
+                    entry.revision.as_deref(),
+                    &entry.path,
+                    entry.apply_cwd_display,
+                    quote_path,
+                );
+                let rendered_file = match palette {
+                    Some(p) => colorize_token(&file, &p.filename),
+                    None => file,
+                };
+                if args.null {
+                    pager.write_str(&format!("{rendered_file}\0"))?;
+                } else {
+                    pager.write_line(&rendered_file)?;
+                }
+            }
+        } else {
+            for file in result.files_with_matches.as_ref().unwrap_or(&Vec::new()) {
+                let file = if is_revisions {
+                    std::borrow::Cow::Borrowed(file.as_str())
+                } else {
+                    display_path(args, file)
+                };
+                let quoted = if args.null {
+                    file.into_owned()
+                } else {
+                    quote_pathname(Path::new(file.as_ref()), quote_path)
+                };
+                let rendered_file = match palette {
+                    Some(p) => colorize_token(&quoted, &p.filename),
+                    None => quoted,
+                };
+                if args.null {
+                    pager.write_str(&format!("{rendered_file}\0"))?;
+                } else {
+                    pager.write_line(&rendered_file)?;
+                }
             }
         }
     } else if args.files_without_matches {
-        for file in result.files_without_matches.as_ref().unwrap_or(&Vec::new()) {
-            let file = if is_revisions {
-                std::borrow::Cow::Borrowed(file.as_str())
-            } else {
-                display_path(args, file)
-            };
-            let rendered_file = match palette {
-                Some(p) => colorize_token(&file, &p.filename),
-                None => file.into_owned(),
-            };
-            if args.null {
-                pager.write_str(&format!("{rendered_file}\0"))?;
-            } else {
-                pager.write_line(&rendered_file)?;
+        if !result.files_without_matches_entries.is_empty() {
+            for entry in &result.files_without_matches_entries {
+                let file = format_entry_display_human(
+                    args,
+                    entry.revision.as_deref(),
+                    &entry.path,
+                    entry.apply_cwd_display,
+                    quote_path,
+                );
+                let rendered_file = match palette {
+                    Some(p) => colorize_token(&file, &p.filename),
+                    None => file,
+                };
+                if args.null {
+                    pager.write_str(&format!("{rendered_file}\0"))?;
+                } else {
+                    pager.write_line(&rendered_file)?;
+                }
+            }
+        } else {
+            for file in result.files_without_matches.as_ref().unwrap_or(&Vec::new()) {
+                let file = if is_revisions {
+                    std::borrow::Cow::Borrowed(file.as_str())
+                } else {
+                    display_path(args, file)
+                };
+                let quoted = if args.null {
+                    file.into_owned()
+                } else {
+                    quote_pathname(Path::new(file.as_ref()), quote_path)
+                };
+                let rendered_file = match palette {
+                    Some(p) => colorize_token(&quoted, &p.filename),
+                    None => quoted,
+                };
+                if args.null {
+                    pager.write_str(&format!("{rendered_file}\0"))?;
+                } else {
+                    pager.write_line(&rendered_file)?;
+                }
             }
         }
     } else if args.count {
         let sep = if args.null { '\0' } else { ':' };
         let rendered_sep = format_sep(sep, palette);
         for count in result.counts.as_ref().unwrap_or(&Vec::new()) {
-            let file = format_entry_display(
-                args,
-                count.revision.as_deref(),
-                &count.path,
-                count.apply_cwd_display,
-            );
-            let rendered_file = match palette {
-                Some(p) => colorize_token(&file, &p.filename),
-                None => file,
-            };
-            pager.write_line(&format!("{rendered_file}{rendered_sep}{}", count.count))?;
+            if args.no_filename {
+                pager.write_line(&count.count.to_string())?;
+            } else {
+                let file = format_entry_display_human(
+                    args,
+                    count.revision.as_deref(),
+                    &count.path,
+                    count.apply_cwd_display,
+                    quote_path,
+                );
+                let rendered_file = match palette {
+                    Some(p) => colorize_token(&file, &p.filename),
+                    None => file,
+                };
+                pager.write_line(&format!("{rendered_file}{rendered_sep}{}", count.count))?;
+            }
         }
     } else {
         // Regular match output with optional highlighting and -A/-B/-C context.
         // Match lines use ':' separators; context lines use '-'. A "--" line
         // separates non-adjacent context groups (Git's behavior).
         let (before, after) = context_window(args);
-        let context_active = before > 0 || after > 0;
+        let context_active = before > 0 || after > 0 || args.function_context;
         // `overrides_with` makes each `--x`/`--no-x` pair last-one-wins, so the
         // positive field already reflects the effective state.
         let heading = args.heading;
         let do_break = args.break_;
-        let mut prev: Option<(String, usize, bool)> = None;
+        let mut prev: Option<(String, usize)> = None;
         let matches_slice = result.matches.as_deref().unwrap_or(&[]);
         let fallback_items: Vec<GrepRenderItem> = if result.render_items.is_empty() {
             (0..matches_slice.len())
@@ -3929,7 +5642,18 @@ fn render_grep_output(
         for item in items {
             let match_item = match *item {
                 GrepRenderItem::Binary(bin_idx) => {
-                    let displayed = &result.binary_matches[bin_idx];
+                    let displayed = if let Some(entry) = result.binary_display_entries.get(bin_idx)
+                    {
+                        format_entry_display_human(
+                            args,
+                            entry.revision.as_deref(),
+                            &entry.path,
+                            entry.apply_cwd_display,
+                            quote_path,
+                        )
+                    } else {
+                        result.binary_matches[bin_idx].clone()
+                    };
                     if prev.is_some() {
                         if do_break {
                             pager.write_line("")?;
@@ -3938,27 +5662,28 @@ fn render_grep_output(
                         }
                     }
                     pager.write_line(&format!("Binary file {displayed} matches"))?;
-                    prev = Some((displayed.clone(), 0, false));
+                    prev = Some((displayed, 0));
                     continue;
                 }
                 GrepRenderItem::Match(match_idx) => &matches_slice[match_idx],
             };
-            let displayed = format_entry_display(
+            let displayed = format_entry_display_human(
                 args,
                 match_item.revision.as_deref(),
                 &match_item.path,
                 match_item.apply_cwd_display,
+                quote_path,
             );
             let new_file = prev
                 .as_ref()
-                .map(|(prev_path, _, _)| *prev_path != displayed)
+                .map(|(prev_path, _)| *prev_path != displayed)
                 .unwrap_or(true);
 
             if new_file {
                 // File-group boundary. `--break` inserts a blank line between
                 // files; otherwise preserve Git's "--" separator between context
                 // groups across files when context is active. `--heading` prints
-                // the file name as a standalone heading line.
+                // the file name as a standalone heading line (unaffected by `-h`).
                 if prev.is_some() {
                     if do_break {
                         pager.write_line("")?;
@@ -3974,8 +5699,7 @@ fn render_grep_output(
                     pager.write_line(&rendered_heading)?;
                 }
             } else if context_active
-                && let Some((_, prev_line, prev_was_function)) = &prev
-                && !prev_was_function
+                && let Some((_, prev_line)) = &prev
                 && match_item.line_number > *prev_line + 1
             {
                 // Non-adjacent context group within the same file.
@@ -4011,8 +5735,8 @@ fn render_grep_output(
                 match_item.line.clone()
             };
 
-            // `--heading` drops the per-line file-name prefix.
-            let prefix = if heading {
+            // `--heading` and `-h`/`--no-filename` drop the per-line file-name prefix.
+            let prefix = if heading || args.no_filename {
                 String::new()
             } else {
                 let rendered_file = match palette {
@@ -4049,7 +5773,7 @@ fn render_grep_output(
             };
             pager.write_line(&formatted)?;
 
-            prev = Some((displayed, match_item.line_number, match_item.is_function));
+            prev = Some((displayed, match_item.line_number));
         }
     }
 
@@ -4226,10 +5950,10 @@ mod tests {
             ExprToken::Operand(2),
         ];
         let parsed = parse_expression(&tokens).unwrap();
-        match parsed {
+        match &parsed {
             Expr::Or(left, right) => {
-                assert!(matches!(*left, Expr::Operand(0)));
-                assert!(matches!(*right, Expr::And(_, _)));
+                assert!(matches!(**left, Expr::Operand(0)));
+                assert!(matches!(**right, Expr::And(_, _)));
             }
             other => panic!("unexpected tree: {other:?}"),
         }
@@ -4608,5 +6332,358 @@ mod tests {
         let none = parse(&["libra", "grep", "hit"]);
         assert_eq!(none.open_files_in_pager, None);
         assert_eq!(none.pattern.as_deref(), Some("hit"));
+    }
+
+    #[test]
+    fn bounded_read_rejects_growth_after_metadata() {
+        // AC6: declared_len == MAX_FILE_SIZE, actual stream has MAX_FILE_SIZE + 1 bytes.
+        let grown = vec![b'a'; (MAX_FILE_SIZE + 1) as usize];
+        let err = read_bounded_content(std::io::Cursor::new(grown), MAX_FILE_SIZE, MAX_FILE_SIZE)
+            .expect_err("grown file exceeding MAX_FILE_SIZE must be rejected");
+        assert!(
+            matches!(err, GrepReadError::Skippable(ref msg) if msg.contains("file too large")),
+            "expected Skippable file-too-large error, got {err:?}"
+        );
+
+        // AC8: counting reader that fails with a distinguishable error if cumulative
+        // requested bytes ever exceed `MAX_FILE_SIZE + 1`.
+        struct CountingReader {
+            consumed: u64,
+            limit: u64,
+        }
+        impl Read for CountingReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.consumed >= self.limit {
+                    return Err(std::io::Error::other(
+                        "unbounded reader exceeded MAX_FILE_SIZE + 1",
+                    ));
+                }
+                let remaining = (self.limit - self.consumed) as usize;
+                let to_write = buf.len().min(remaining);
+                buf[..to_write].fill(b'x');
+                self.consumed += to_write as u64;
+                Ok(to_write)
+            }
+        }
+
+        let mut reader = CountingReader {
+            consumed: 0,
+            limit: MAX_FILE_SIZE + 1,
+        };
+        let err = read_bounded_content(&mut reader, MAX_FILE_SIZE, MAX_FILE_SIZE)
+            .expect_err("stream exceeding MAX_FILE_SIZE must return Skippable");
+        assert!(
+            matches!(err, GrepReadError::Skippable(ref msg) if msg.contains("file too large")),
+            "expected Skippable file-too-large error, got {err:?}"
+        );
+        assert!(
+            reader.consumed <= MAX_FILE_SIZE + 1,
+            "bounded read consumed {} bytes (> {})",
+            reader.consumed,
+            MAX_FILE_SIZE + 1
+        );
+
+        // Boundary check: exact MAX_FILE_SIZE succeeds cleanly.
+        let exact = vec![b'z'; MAX_FILE_SIZE as usize];
+        let ok = read_bounded_content(std::io::Cursor::new(exact), MAX_FILE_SIZE, MAX_FILE_SIZE)
+            .expect("exact MAX_FILE_SIZE file must succeed");
+        assert_eq!(ok.len() as u64, MAX_FILE_SIZE);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn no_index_open_after_symlink_swap_is_refused() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let outside = dir.path().join("outside.txt");
+        let tree_root = dir.path().join("tree");
+        fs::create_dir_all(&tree_root).expect("create tree root");
+        fs::write(&outside, "outside secret\n").expect("write outside");
+
+        let target = tree_root.join("f");
+        fs::write(&target, "inside\n").expect("write regular file f");
+
+        // Pin the directory root before swapping `f` with an outside symlink.
+        let root_fd = beneath::open_root(&tree_root).expect("pin tree root");
+        let pre = beneath::lstat_beneath(&root_fd, Path::new("f")).expect("lstat regular file");
+        assert!(pre.is_file && !pre.is_symlink);
+
+        fs::remove_file(&target).expect("remove f");
+        symlink(&outside, &target).expect("swap f with symlink to outside");
+
+        let err = open_beneath_regular_file(&root_fd, Path::new("f"))
+            .expect_err("symlink swap after pre-check must be refused");
+        assert!(
+            matches!(err, GrepReadError::Skippable(_)),
+            "expected Skippable rejection on symlink swap, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn recursive_flags_last_one_wins() {
+        let parse_depth = |raw: &[&str]| -> Option<i64> {
+            let args = GrepArgs::try_parse_from(raw)
+                .unwrap_or_else(|e| panic!("failed to parse {raw:?}: {e}"));
+            effective_max_depth(&args)
+        };
+
+        // AC1: --no-recursive => 0
+        assert_eq!(
+            parse_depth(&["grep", "--no-recursive", "-e", "vvv"]),
+            Some(0)
+        );
+        // AC7: --recursive => unlimited (-1)
+        assert_eq!(parse_depth(&["grep", "--recursive", "-e", "vvv"]), Some(-1));
+        // AC3: --recursive --max-depth 1 => 1
+        assert_eq!(
+            parse_depth(&["grep", "--recursive", "--max-depth", "1", "-e", "vvv"]),
+            Some(1)
+        );
+        // AC4: --max-depth 1 --recursive => unlimited (-1)
+        assert_eq!(
+            parse_depth(&["grep", "--max-depth", "1", "--recursive", "-e", "vvv"]),
+            Some(-1)
+        );
+        // AC5: --no-recursive --max-depth 1 => 1
+        assert_eq!(
+            parse_depth(&["grep", "--no-recursive", "--max-depth", "1", "-e", "vvv"]),
+            Some(1)
+        );
+        // AC6: --max-depth 1 --no-recursive => 0
+        assert_eq!(
+            parse_depth(&["grep", "--max-depth", "1", "--no-recursive", "-e", "vvv"]),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn filename_flags_last_one_wins() {
+        // AC1: `-h` and `--no-filename` suppress filename prefix.
+        let short_h = GrepArgs::try_parse_from(["grep", "-h", "foo"]).expect("-h");
+        assert!(short_h.no_filename);
+        assert!(!short_h.with_filename);
+
+        let long_no =
+            GrepArgs::try_parse_from(["grep", "--no-filename", "foo"]).expect("--no-filename");
+        assert!(long_no.no_filename);
+        assert!(!long_no.with_filename);
+
+        // AC4: `-h -H` and `--no-filename --with-filename` restore filename prefix.
+        let h_then_cap_h = GrepArgs::try_parse_from(["grep", "-h", "-H", "foo"]).expect("-h -H");
+        assert!(!h_then_cap_h.no_filename);
+        assert!(h_then_cap_h.with_filename);
+
+        let no_then_with =
+            GrepArgs::try_parse_from(["grep", "--no-filename", "--with-filename", "foo"])
+                .expect("--no-filename --with-filename");
+        assert!(!no_then_with.no_filename);
+        assert!(no_then_with.with_filename);
+
+        // AC5: `-H -h` and `--with-filename --no-filename` suppress filename prefix.
+        let cap_h_then_h = GrepArgs::try_parse_from(["grep", "-H", "-h", "foo"]).expect("-H -h");
+        assert!(cap_h_then_h.no_filename);
+        assert!(!cap_h_then_h.with_filename);
+
+        let with_then_no =
+            GrepArgs::try_parse_from(["grep", "--with-filename", "--no-filename", "foo"])
+                .expect("--with-filename --no-filename");
+        assert!(with_then_no.no_filename);
+        assert!(!with_then_no.with_filename);
+
+        // AC7: `--help` still triggers help display containing `--no-filename`.
+        let help_err = GrepArgs::try_parse_from(["grep", "--help"])
+            .expect_err("--help must return DisplayHelp");
+        assert_eq!(help_err.kind(), clap::error::ErrorKind::DisplayHelp);
+        let rendered = help_err.to_string();
+        assert!(
+            rendered.contains("--no-filename"),
+            "help output missing --no-filename:\n{rendered}"
+        );
+    }
+
+    #[test]
+    fn argv_numeric_context_ignores_option_values() {
+        use std::ffi::OsString;
+
+        use clap::CommandFactory;
+
+        use crate::cli::Cli;
+
+        let resolve = |raw: &[&str]| -> Option<usize> {
+            let root = Cli::command();
+            let input: Vec<OsString> = raw.iter().map(OsString::from).collect();
+            argv::normalize_grep_argv(input, &root).numeric_context
+        };
+
+        assert_eq!(
+            resolve(&["libra", "grep", "--max-depth", "-1", "foo"]),
+            None
+        );
+        assert_eq!(resolve(&["libra", "grep", "-m", "-1", "foo"]), None);
+        assert_eq!(
+            resolve(&["libra", "grep", "--max-count", "-5", "foo"]),
+            None
+        );
+        assert_eq!(resolve(&["libra", "grep", "-e", "-1", "file"]), None);
+        assert_eq!(resolve(&["libra", "grep", "foo", "--", "-1"]), None);
+        assert_eq!(resolve(&["libra", "grep", "-2", "foo"]), Some(2));
+        assert_eq!(resolve(&["libra", "grep", "-2", "-C", "1", "foo"]), None);
+        assert_eq!(resolve(&["libra", "grep", "-C", "1", "-2", "foo"]), Some(2));
+    }
+
+    #[test]
+    fn expr_depth_and_token_limits_enforced() {
+        // Excessively nested parentheses fail closed instead of overflowing the stack.
+        let mut deep = Vec::new();
+        for _ in 0..80 {
+            deep.push(expr::ExprToken::LParen);
+        }
+        deep.push(expr::ExprToken::Operand(0));
+        for _ in 0..80 {
+            deep.push(expr::ExprToken::RParen);
+        }
+        assert!(
+            expr::parse_expression(&deep).is_err(),
+            "excessive expression nesting must be rejected"
+        );
+
+        // Excessively long token stream fails closed.
+        let huge = vec![expr::ExprToken::Operand(0); 5000];
+        assert!(
+            expr::parse_expression(&huge).is_err(),
+            "excessive expression token count must be rejected"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_pattern_file_safe_rejects_fifo_without_blocking() {
+        use std::ffi::CString;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fifo = dir.path().join("pat.fifo");
+        let c_fifo = CString::new(fifo.as_os_str().as_encoded_bytes()).expect("cstring");
+        // SAFETY: valid NUL-terminated path passed to mkfifo.
+        let rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo failed: {}", std::io::Error::last_os_error());
+
+        let err = read_pattern_file_safe(fifo.to_str().expect("utf8 path"))
+            .expect_err("FIFO pattern file must fail closed without blocking");
+        assert_eq!(err.stable_code(), StableErrorCode::IoReadFailed);
+    }
+
+    #[test]
+    fn output_budget_enforces_cumulative_byte_limit() {
+        let mut budget = OutputBudget::new(1024);
+        budget.reserve(600).expect("within budget");
+        budget.reserve(424).expect("exact budget boundary");
+        let err = budget
+            .reserve(1)
+            .expect_err("exceeding cumulative output budget must fail closed");
+        assert_eq!(err.stable_code(), StableErrorCode::IoWriteFailed);
+
+        let mut overflow = OutputBudget::new(1024);
+        overflow.reserve(10).expect("seed");
+        let err = overflow
+            .reserve(usize::MAX)
+            .expect_err("overflowing reserve must fail closed");
+        assert_eq!(err.stable_code(), StableErrorCode::IoWriteFailed);
+
+        let mut warnings = Vec::new();
+        let mut warn_budget = OutputBudget::new(32);
+        push_warning_bounded(
+            &mut warnings,
+            &mut warn_budget,
+            "a.bin".to_string(),
+            "too large".to_string(),
+        )
+        .expect("first warning within budget");
+        assert_eq!(warnings.len(), 1);
+        let err = push_warning_bounded(
+            &mut warnings,
+            &mut warn_budget,
+            "b.bin".to_string(),
+            "x".repeat(32),
+        )
+        .expect_err("warning exceeding output budget must fail closed");
+        assert_eq!(err.stable_code(), StableErrorCode::IoWriteFailed);
+        assert_eq!(
+            warnings.len(),
+            1,
+            "rejected warning must not be appended past the cap"
+        );
+
+        let exact = vec!["a".repeat(MAX_TOTAL_PATTERN_BYTES)];
+        assert_eq!(
+            validate_aggregate_pattern_bytes(&exact).expect("exact pattern budget allowed"),
+            MAX_TOTAL_PATTERN_BYTES
+        );
+        let over = vec!["a".repeat(MAX_TOTAL_PATTERN_BYTES), "b".to_string()];
+        let err = validate_aggregate_pattern_bytes(&over)
+            .expect_err("aggregate pattern bytes over cap must be rejected");
+        assert_eq!(err.stable_code(), StableErrorCode::CliInvalidArguments);
+    }
+
+    #[test]
+    fn grep_color_explicit_auto_overrides_config() {
+        let auto_output = OutputConfig {
+            color: ColorChoice::Auto,
+            ..Default::default()
+        };
+        let never_output = OutputConfig {
+            color: ColorChoice::Never,
+            ..Default::default()
+        };
+        let always_output = OutputConfig {
+            color: ColorChoice::Always,
+            ..Default::default()
+        };
+        let json_output = OutputConfig {
+            json_format: Some(crate::utils::output::JsonFormat::Pretty),
+            color: ColorChoice::Always,
+            ..Default::default()
+        };
+
+        let grep_always = GrepColorConfig {
+            color_grep: Some(GitColorWhen::Always),
+            color_ui: None,
+            palette: GrepColorPalette::default(),
+        };
+        let ui_always = GrepColorConfig {
+            color_grep: None,
+            color_ui: Some(GitColorWhen::Always),
+            palette: GrepColorPalette::default(),
+        };
+        let grep_never = GrepColorConfig {
+            color_grep: Some(GitColorWhen::Never),
+            color_ui: Some(GitColorWhen::Always),
+            palette: GrepColorPalette::default(),
+        };
+        let ui_never = GrepColorConfig {
+            color_grep: None,
+            color_ui: Some(GitColorWhen::Never),
+            palette: GrepColorPalette::default(),
+        };
+
+        // Explicit `--color=auto` bypasses `color.grep` and `color.ui` in both pipe and TTY.
+        assert!(!grep_always.should_color_with_tty(&auto_output, true, false));
+        assert!(grep_always.should_color_with_tty(&auto_output, true, true));
+        assert!(!ui_always.should_color_with_tty(&auto_output, true, false));
+        assert!(grep_never.should_color_with_tty(&auto_output, true, true));
+        assert!(!grep_never.should_color_with_tty(&auto_output, true, false));
+        assert!(ui_never.should_color_with_tty(&auto_output, true, true));
+
+        // Omitted `--color` falls back to `color.grep` > `color.ui` > TTY.
+        assert!(grep_always.should_color_with_tty(&auto_output, false, false));
+        assert!(ui_always.should_color_with_tty(&auto_output, false, false));
+        assert!(!grep_never.should_color_with_tty(&auto_output, false, true));
+        assert!(!ui_never.should_color_with_tty(&auto_output, false, true));
+
+        // Explicit `--color=always` / `--color=never` and JSON mode still take precedence.
+        assert!(grep_never.should_color_with_tty(&always_output, true, false));
+        assert!(!grep_always.should_color_with_tty(&never_output, true, true));
+        assert!(!grep_always.should_color_with_tty(&never_output, false, true));
+        assert!(!grep_always.should_color_with_tty(&json_output, true, true));
     }
 }

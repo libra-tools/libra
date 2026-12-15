@@ -7,9 +7,12 @@ deliberately NOT named `sparse-checkout`: it NEVER touches the working tree.
 ## Compatibility
 
 - Level: `intentionally-different`.
-- The MATERIALIZING forms — the top-level `sparse-checkout` command and
-  `clone --sparse` — remain declined (D10). `mv --sparse` / `rm --sparse` stay
-  accepted no-ops (skip-worktree cone membership, still unimplemented).
+- For working-tree materialization with `skip-worktree` and `.libra/info/sparse-checkout`
+  rules (cone or non-cone), use [`libra sparse-checkout`](sparse-checkout.md) and
+  `libra clone --sparse` (delivered in Wave AH `CSR2-01` / `CFP-17`, reopening legacy D10);
+  `mv --sparse` and `rm --sparse` enforce full sparse-checkout semantics. `libra sparse-view`
+  remains the strictly read-only, commit-safe display filter complement that never modifies
+  the working tree.
 
 ## Design
 
@@ -59,7 +62,8 @@ libra sparse-view disable                  # off (patterns kept)
 libra sparse-view clear                    # drop all patterns and disable
 ```
 
-## Deferred (not v1)
+## Scope Boundary
 
-Cone mode (auto-including parent dirs + full subtrees); any materialization
-(that is the declined D10 sparse-checkout).
+`libra sparse-view` intentionally stays read-only and never materializes or prunes
+working-tree files; for cone/non-cone working-tree materialization, use
+[`libra sparse-checkout`](sparse-checkout.md).

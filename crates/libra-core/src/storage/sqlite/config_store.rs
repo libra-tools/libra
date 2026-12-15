@@ -26,9 +26,9 @@ use crate::{
     storage::{
         backend::StorageBackendKind,
         config_store::{
-            ConfigEntry, ConfigStore, LegacyConfigEntry, MetadataCasOutcome, MetadataEntryRecord,
-            MetadataStore, SchemaVersionReceipt, key_in_section, validate_config_role,
-            validate_metadata_role, validate_section_name,
+            ConfigBatchAppliedOp, ConfigBatchOp, ConfigEntry, ConfigStore, LegacyConfigEntry,
+            MetadataCasOutcome, MetadataEntryRecord, MetadataStore, SchemaVersionReceipt,
+            key_in_section, validate_config_role, validate_metadata_role, validate_section_name,
         },
         error::{StorageBackendError, StorageResult},
         sqlite::map_sqlite_db_err,
@@ -214,6 +214,187 @@ impl SqliteConfigStore {
             .await
             .map_err(|err| map_sqlite_db_err(self.role, "inspect sqlite table existence", err))
     }
+
+    async fn find_case_insensitive_in_txn(
+        role: DatabaseRole,
+        txn: &sea_orm::DatabaseTransaction,
+        key: &str,
+    ) -> StorageResult<Vec<config_kv::Model>> {
+        let all_rows = config_kv::Entity::find()
+            .order_by_asc(config_kv::Column::Id)
+            .all(txn)
+            .await
+            .map_err(|err| {
+                map_sqlite_db_err(role, "scan config_kv for case-insensitive lookup", err)
+            })?;
+        Ok(all_rows
+            .into_iter()
+            .filter(|row| row.key.eq_ignore_ascii_case(key))
+            .collect())
+    }
+
+    async fn apply_set_in_txn(
+        role: DatabaseRole,
+        txn: &sea_orm::DatabaseTransaction,
+        key: &str,
+        value: &str,
+        encrypted: bool,
+    ) -> StorageResult<Vec<ConfigEntry>> {
+        let key_owned = key.to_owned();
+        let value_owned = value.to_owned();
+        let matched = Self::find_case_insensitive_in_txn(role, txn, &key_owned).await?;
+        let previous: Vec<ConfigEntry> = matched.iter().map(config_entry_from_model).collect();
+        let mut exact: Vec<config_kv::Model> = Vec::new();
+        let mut other_cased: Vec<config_kv::Model> = Vec::new();
+        for row in matched {
+            if row.key == key_owned {
+                exact.push(row);
+            } else {
+                other_cased.push(row);
+            }
+        }
+        if exact.len() > 1 {
+            return Err(StorageBackendError::BackendInternal {
+                detail: "cannot set multi-valued config key; use unset_all or add".to_string(),
+            });
+        }
+
+        let has_existing_encrypted = exact.iter().any(|row| row.encrypted != 0)
+            || other_cased.iter().any(|row| row.encrypted != 0);
+        if !encrypted && has_existing_encrypted {
+            return Err(StorageBackendError::BackendInternal {
+                detail: "cannot replace an encrypted configuration value with plaintext"
+                    .to_string(),
+            });
+        }
+        for row in other_cased {
+            row.delete(txn)
+                .await
+                .map_err(|err| map_sqlite_db_err(role, "delete other-cased config_kv", err))?;
+        }
+
+        if let Some(row) = exact.into_iter().next() {
+            let mut active: config_kv::ActiveModel = row.into();
+            active.value = Set(value_owned);
+            active.encrypted = Set(i32::from(encrypted));
+            active
+                .update(txn)
+                .await
+                .map_err(|err| map_sqlite_db_err(role, "update config_kv", err))?;
+        } else {
+            let active = config_kv::ActiveModel {
+                key: Set(key_owned),
+                value: Set(value_owned),
+                encrypted: Set(i32::from(encrypted)),
+                ..Default::default()
+            };
+            active
+                .insert(txn)
+                .await
+                .map_err(|err| map_sqlite_db_err(role, "insert config_kv", err))?;
+        }
+        Ok(previous)
+    }
+
+    async fn apply_set_if_absent_in_txn(
+        role: DatabaseRole,
+        txn: &sea_orm::DatabaseTransaction,
+        key: &str,
+        value: &str,
+        encrypted: bool,
+    ) -> StorageResult<ConfigBatchAppliedOp> {
+        let matched = Self::find_case_insensitive_in_txn(role, txn, key).await?;
+        let previous: Vec<ConfigEntry> = matched.iter().map(config_entry_from_model).collect();
+        if !previous.is_empty() {
+            return Ok(ConfigBatchAppliedOp {
+                applied: false,
+                previous,
+            });
+        }
+        let active = config_kv::ActiveModel {
+            key: Set(key.to_owned()),
+            value: Set(value.to_owned()),
+            encrypted: Set(i32::from(encrypted)),
+            ..Default::default()
+        };
+        active
+            .insert(txn)
+            .await
+            .map_err(|err| map_sqlite_db_err(role, "insert config_kv set_if_absent", err))?;
+        Ok(ConfigBatchAppliedOp {
+            applied: true,
+            previous,
+        })
+    }
+
+    async fn apply_unset_all_in_txn(
+        role: DatabaseRole,
+        txn: &sea_orm::DatabaseTransaction,
+        key: &str,
+    ) -> StorageResult<Vec<ConfigEntry>> {
+        let rows = config_kv::Entity::find()
+            .filter(config_kv::Column::Key.eq(key))
+            .order_by_asc(config_kv::Column::Id)
+            .all(txn)
+            .await
+            .map_err(|err| map_sqlite_db_err(role, "query config_kv for unset_all", err))?;
+        let previous: Vec<ConfigEntry> = rows.iter().map(config_entry_from_model).collect();
+        if !rows.is_empty() {
+            config_kv::Entity::delete_many()
+                .filter(config_kv::Column::Key.eq(key))
+                .exec(txn)
+                .await
+                .map_err(|err| {
+                    map_sqlite_db_err(role, "delete_many config_kv for unset_all", err)
+                })?;
+        }
+        Ok(previous)
+    }
+
+    async fn apply_restore_if_eq_in_txn(
+        role: DatabaseRole,
+        txn: &sea_orm::DatabaseTransaction,
+        expected_key: &str,
+        expected_value: &str,
+        expected_encrypted: bool,
+        restore_entries: &[ConfigEntry],
+    ) -> StorageResult<ConfigBatchAppliedOp> {
+        let matched = Self::find_case_insensitive_in_txn(role, txn, expected_key).await?;
+        let previous: Vec<ConfigEntry> = matched.iter().map(config_entry_from_model).collect();
+        let should_restore = matches!(
+            matched.as_slice(),
+            [row]
+                if row.key == expected_key
+                    && row.value == expected_value
+                    && (row.encrypted != 0) == expected_encrypted
+        );
+        if !should_restore {
+            return Ok(ConfigBatchAppliedOp {
+                applied: false,
+                previous,
+            });
+        }
+        for row in matched {
+            row.delete(txn).await.map_err(|err| {
+                map_sqlite_db_err(role, "delete config_kv for restore_if_eq", err)
+            })?;
+        }
+        for entry in restore_entries {
+            let active = config_kv::ActiveModel {
+                key: Set(entry.key.clone()),
+                value: Set(entry.value.clone()),
+                encrypted: Set(i32::from(entry.encrypted)),
+                ..Default::default()
+            };
+            active.insert(txn).await.map_err(|err| {
+                map_sqlite_db_err(role, "insert config_kv for restore_if_eq", err)
+            })?;
+        }
+        Ok(ConfigBatchAppliedOp {
+            applied: true,
+            previous,
+        })
+    }
 }
 
 fn config_entry_from_model(row: &config_kv::Model) -> ConfigEntry {
@@ -327,73 +508,75 @@ impl ConfigStore for SqliteConfigStore {
     async fn set(&self, key: &str, value: &str, encrypted: bool) -> StorageResult<()> {
         self.ensure_writable()?;
         let role = self.role;
-        let key_owned = key.to_owned();
-        let value_owned = value.to_owned();
         let txn = begin_write_transaction(&self.conn)
             .await
             .map_err(|err| map_sqlite_db_err(role, "begin set transaction", err))?;
-
-        let all_rows = config_kv::Entity::find()
-            .order_by_asc(config_kv::Column::Id)
-            .all(&txn)
-            .await
-            .map_err(|err| {
-                map_sqlite_db_err(role, "scan config_kv for case-insensitive set", err)
-            })?;
-        let mut exact: Vec<config_kv::Model> = Vec::new();
-        let mut other_cased: Vec<config_kv::Model> = Vec::new();
-        for row in all_rows {
-            if row.key == key_owned {
-                exact.push(row);
-            } else if row.key.eq_ignore_ascii_case(&key_owned) {
-                other_cased.push(row);
-            }
-        }
-        if exact.len() > 1 {
-            return Err(StorageBackendError::BackendInternal {
-                detail: "cannot set multi-valued config key; use unset_all or add".to_string(),
-            });
-        }
-
-        let has_existing_encrypted = exact.iter().any(|row| row.encrypted != 0)
-            || other_cased.iter().any(|row| row.encrypted != 0);
-        if !encrypted && has_existing_encrypted {
-            return Err(StorageBackendError::BackendInternal {
-                detail: "cannot replace an encrypted configuration value with plaintext"
-                    .to_string(),
-            });
-        }
-        for row in other_cased {
-            row.delete(&txn)
-                .await
-                .map_err(|err| map_sqlite_db_err(role, "delete other-cased config_kv", err))?;
-        }
-
-        if let Some(row) = exact.into_iter().next() {
-            let mut active: config_kv::ActiveModel = row.into();
-            active.value = Set(value_owned);
-            active.encrypted = Set(i32::from(encrypted));
-            active
-                .update(&txn)
-                .await
-                .map_err(|err| map_sqlite_db_err(role, "update config_kv", err))?;
-        } else {
-            let active = config_kv::ActiveModel {
-                key: Set(key_owned),
-                value: Set(value_owned),
-                encrypted: Set(i32::from(encrypted)),
-                ..Default::default()
-            };
-            active
-                .insert(&txn)
-                .await
-                .map_err(|err| map_sqlite_db_err(role, "insert config_kv", err))?;
-        }
-
+        Self::apply_set_in_txn(role, &txn, key, value, encrypted).await?;
         txn.commit()
             .await
             .map_err(|err| map_sqlite_db_err(role, "commit set transaction", err))?;
         Ok(())
+    }
+
+    async fn apply_batch(&self, ops: &[ConfigBatchOp]) -> StorageResult<Vec<ConfigBatchAppliedOp>> {
+        self.ensure_writable()?;
+        if ops.is_empty() {
+            return Ok(Vec::new());
+        }
+        let role = self.role;
+        let txn = begin_write_transaction(&self.conn)
+            .await
+            .map_err(|err| map_sqlite_db_err(role, "begin config batch transaction", err))?;
+        let mut outcomes = Vec::with_capacity(ops.len());
+        for op in ops {
+            let outcome = match op {
+                ConfigBatchOp::Set {
+                    key,
+                    value,
+                    encrypted,
+                } => {
+                    let previous =
+                        Self::apply_set_in_txn(role, &txn, key, value, *encrypted).await?;
+                    ConfigBatchAppliedOp {
+                        applied: true,
+                        previous,
+                    }
+                }
+                ConfigBatchOp::SetIfAbsent {
+                    key,
+                    value,
+                    encrypted,
+                } => Self::apply_set_if_absent_in_txn(role, &txn, key, value, *encrypted).await?,
+                ConfigBatchOp::UnsetAll { key } => {
+                    let previous = Self::apply_unset_all_in_txn(role, &txn, key).await?;
+                    ConfigBatchAppliedOp {
+                        applied: !previous.is_empty(),
+                        previous,
+                    }
+                }
+                ConfigBatchOp::RestoreIfEq {
+                    expected_key,
+                    expected_value,
+                    expected_encrypted,
+                    restore_entries,
+                } => {
+                    Self::apply_restore_if_eq_in_txn(
+                        role,
+                        &txn,
+                        expected_key,
+                        expected_value,
+                        *expected_encrypted,
+                        restore_entries,
+                    )
+                    .await?
+                }
+            };
+            outcomes.push(outcome);
+        }
+        txn.commit()
+            .await
+            .map_err(|err| map_sqlite_db_err(role, "commit config batch transaction", err))?;
+        Ok(outcomes)
     }
 
     async fn add(&self, key: &str, value: &str, encrypted: bool) -> StorageResult<()> {
@@ -472,17 +655,11 @@ impl ConfigStore for SqliteConfigStore {
         let txn = begin_write_transaction(&self.conn)
             .await
             .map_err(|err| map_sqlite_db_err(role, "begin unset_all transaction", err))?;
-
-        let result = config_kv::Entity::delete_many()
-            .filter(config_kv::Column::Key.eq(key))
-            .exec(&txn)
-            .await
-            .map_err(|err| map_sqlite_db_err(role, "delete_many config_kv for unset_all", err))?;
-
+        let removed = Self::apply_unset_all_in_txn(role, &txn, key).await?.len();
         txn.commit()
             .await
             .map_err(|err| map_sqlite_db_err(role, "commit unset_all transaction", err))?;
-        Ok(result.rows_affected as usize)
+        Ok(removed)
     }
 
     async fn cas_plaintext_values(

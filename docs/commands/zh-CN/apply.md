@@ -103,3 +103,21 @@ apply --binary is a compatibility no-op for binary patches.
 apply rebuilds full-index binary patches without payload.
 
 配合 `--3way` 应用无载荷 full-index 二进制补丁且当前目标不匹配 preimage 时，若对象库同时包含 preimage 与 postimage blob，会触发三方回退：二进制内容冲突时退出 1、工作区保留 ours 版本，并在索引中写入 stage 1（pre）、stage 2（ours）、stage 3（post）；缺失 preimage 或 postimage blob 时直接拒绝且不修改工作区与索引。
+
+
+## 损坏补丁诊断与重命名/拷贝摘要（Wave AC `SAA-09`）
+
+- 畸形文本与二进制补丁输出与 Git 一致的 `error: corrupt patch at <file>:<line>`（包含 `<stdin>:<line>`，并覆盖 `--stat`/`--numstat`/`--summary`）。
+- `--summary` 按 Git 花括号前缀折叠规则（`{old => new}`）输出 `rename` / `copy` 摘要行。
+
+## Wave AD 补充说明（`SAA-01`）
+
+- 共享补丁预处理管线完整支持 Git 的全套 `WhitespaceMode`（`nowarn`、`warn`、`fix`、`strip`、`error`、`error-all`），同时服务 `apply` 与 `am --whitespace`。
+## Wave AE 补充说明（`DFP-22`）
+
+- 新增 `--whitespace=<mode>`（`nowarn`、`warn`、`fix`、`strip`、`error`、`error-all`），并遵守 `apply.whitespace` 与 `core.whitespace` 配置规则。
+- 支持应用跨路径非重命名 `--no-index` 补丁（`a/pre` -> `b/post`，`t4065#5`）。
+
+## Wave AG 补充说明（`GAW-08`）
+
+- 完整支持 Git C 风格八进制与反斜杠引号路径解转义（`\"`、`\\`、`\a`/`\b`/`\f`/`\n`/`\r`/`\t`/`\v` 与三位八进制 UTF-8 序列如 `\303\274`），关闭 `DEFER-AP-01`（`TC-3106` / `t4120#9`），同时继续零写入拒绝 `\000`、非法 UTF-8/转义与路径逃逸。

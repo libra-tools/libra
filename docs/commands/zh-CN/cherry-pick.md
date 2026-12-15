@@ -50,7 +50,7 @@ libra cherry-pick (--continue | --skip | --abort | --quit)
 
 ## 选项
 
-当 `core.sparseCheckout=true` 时本命令以 `LBR-UNSUPPORTED-001` fail-closed：它会围绕整棵树改写工作区（或索引/stash），而不是稀疏视图（稀疏 cone 物化尚未实现）。
+当 `core.sparseCheckout=true` 时本命令以 `LBR-UNSUPPORTED-001` fail-closed：`cherry-pick` 的稀疏重写尚未实现（请先 `sparse-checkout disable` 或在完整检出下运行）。
 
 ### `-n`, `--no-commit`
 
@@ -328,3 +328,17 @@ Cherry-pick revision 使用 sidecar Change ID 投影和类型化 predecessor 谱
 
 - `--continue` 不会重新提交已在序列外结束的停止项
 - 冲突标记以缩写提交与主题标注被 pick 的一侧
+
+
+## Wave AC 补充说明（`SAA-03`、`SAA-04`、`SAA-06`）
+
+- `--empty=<stop|drop|keep>` 拒绝与 sequencer 控制选项（`--continue`/`--skip`/`--abort`/`--quit`）组合，支持显式 `--empty=stop` 与多提交空提交停止恢复（`SAA-03`）。
+- 修订范围遵循 `rev-list --reverse` 非线性顺序并支持 `..B`、`A..`、`A...B`、`^A B`，对齐 Git >= 2.21 的 `-m` / `--mainline` 语义（`SAA-04`）。
+- `--rerere-autoupdate` / `--no-rerere-autoupdate` 校验互斥并跨多次冲突 `--continue` 持久化；支持常规 unborn `HEAD` cherry-pick（在 unborn `HEAD` 上抑制写入 `ORIG_HEAD`）以及 `--ff` 暂存条目保护（`SAA-06`）。
+
+## Wave AD 补充说明（`MP2-21`）
+
+- 发生冲突的 `libra cherry-pick` 与 `libra cherry-pick -n` / `--no-commit` 现统一返回对齐 Git 的退出码 `1`（`MP2-21` / `#1028`）。
+## Wave AE 补充说明（`PLM-07`）
+
+- 对齐冲突提示文案（`could not apply <short>... <subject>` 与 Git 风格恢复提示）、未出生 HEAD `--abort` 清理、`--continue` 空补丁 `--empty` 处理以及 `-x`/`-s` 页脚格式。

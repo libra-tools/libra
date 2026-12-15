@@ -37,9 +37,9 @@ Batch 模式逐行读取 stdin，并在读取下一行之前先输出当前行�
 | `-s` | | 打印对象大小（字节）。 |
 | `-p` | | 美化打印对象内容。 |
 | `-e` | | 检查对象是否存在。不带 `--json` 时仅退出状态（0 = 存在，1 = 缺失），无 stdout；带 `--json`/`--machine` 时输出 `{ "exists": bool }`，并保持相同退出码。 |
-| `--batch-check[=<fmt>]` | | 从 stdin 逐行读对象名，输出 `<sha> <type> <size>`（无法解析时输出 `<input> missing`）。可选格式原子：`%(objectname)`、`%(objecttype)`、`%(objectsize)`、`%(objectmode)`（tree/index 路径解析出的 6 位八进制 mode，其余情况为空）、`%(rest)`（stdin batch 模式中首个 ASCII 空格或制表符之后的内容；`--batch-command` 与 `--batch-all-objects` 下为空）及 `%%`（字面 `%`）。格式串在读取 stdin 前预检：`%(deltabase)` 与 `%(objectsize:disk)` 显式报不支持（`LBR-UNSUPPORTED-001`，退出 128），未知或未闭合原子报 `fatal: bad cat-file format: …`（`LBR-CLI-002`，退出 128）。 |
-| `--batch[=<fmt>]` | | 同 `--batch-check`，并附加 raw 对象内容与换行。 |
-| `--batch-command[=<fmt>]` | | 从 stdin 逐行读命令：`info <object>`（仅 header）或 `contents <object>`（header + 内容）。`flush` 命令仅在 `--buffer` 下有效。 |
+| `--batch-check[=<fmt>]` | | 从 stdin 逐行读对象名，输出 `<sha> <type> <size>`（无法解析时输出 `<input> missing`；空输入行输出 ` missing`）。可选格式原子：`%(objectname)`、`%(objecttype)`、`%(objectsize)`、`%(objectmode)`（tree/index 路径解析出的 6 位八进制 mode，其余情况为空）、`%(rest)`（stdin batch 模式中首个 ASCII 空格或制表符之后的内容；`--batch-command` 与 `--batch-all-objects` 下为空）及 `%%`（字面 `%`）。格式串在读取 stdin 前预检：`%(deltabase)` 与 `%(objectsize:disk)` 显式报不支持（`LBR-UNSUPPORTED-001`，退出 128），未知或未闭合原子报 `fatal: bad cat-file format: …`（`LBR-CLI-002`，退出 128）。 |
+| `--batch[=<fmt>]` | | 同 `--batch-check`，并附加 raw 对象内容与换行（空输入行输出 ` missing`）。 |
+| `--batch-command[=<fmt>]` | | 从 stdin 逐行读命令：`info <object>`（仅 header）或 `contents <object>`（header + 内容）。`flush` 命令仅在 `--buffer` 下有效；空输入行以 `fatal: empty command in input` 失败（`LBR-CLI-002`，退出码 128）。 |
 | `--buffer` | | 对 batch 输出做块缓冲，而不是每个对象 flush 一次（覆盖先前的 `--no-buffer`）。配合 `--batch-command` 时命令先排队，仅在显式 `flush`（或输入结束）时执行；这使 `flush` 生效。需配合 batch 模式（否则报 `'--buffer' requires a batch mode`，退出 129）。 |
 | `--no-buffer` | | 每个对象后立即 flush batch 输出而非块缓冲（覆盖先前的 `--buffer`；在 `--batch-command` 中禁用 `flush`）。需配合 batch 模式（否则报 `'--buffer' requires a batch mode`，退出 129）。 |
 | `-z` | | 在 batch 模式（`--batch`、`--batch-check`、`--batch-command`）中按 NUL 分隔读取 stdin 输入；除非同时给出 `-Z`，否则输出仍以换行分隔。需配合 batch 模式（否则报 `'-z' requires a batch mode`，退出 129）。 |
@@ -290,3 +290,12 @@ Git 的 batch 模式从 stdin 读取对象 ID（或命令）以批量检查。Li
 
 
 > 支持 `--separate-git-dir` 指针布局：当 `<worktree>/.libra` 是指向 `<dir>` 的 `gitdir:` 指针文件（由 `libra clone --separate-git-dir` 创建）时，本命令会解析真实元数据目录并读取 `<dir>/libra.db` 与 `<dir>/objects`，而不是 `<worktree>/.libra`。
+## Wave AE 补充说明（`CSN-03`）
+
+- 透明遵守 `refs/replace/*`（或 `GIT_REPLACE_REF_BASE` 指定的命名空间，默认 `refs/replace/`）中的对象替换记录。
+- 支持通过全局 `--no-replace-objects` 标志或 `GIT_NO_REPLACE_OBJECTS=1` 禁用替换解析（关闭 `DEFER-PM-07`）。
+## Wave AF 补充说明（`PLM-02` — 收口 `#537`）
+
+- **格式原子（`DEFER-CF-01`）**：批处理格式串新增 `%(deltabase)` 与 `%(objectsize:disk)`。
+- **过滤器与 Mailmap（`DEFER-CF-02/03`）**：公开支持 `--textconv`、`--filters`、`--path <PATH>`、`--use-mailmap`/`--mailmap`/`--no-use-mailmap`、`--filter=<spec>`、`--unordered` 与 `--allow-unknown-type`。
+- **批处理模式与动词（`DEFER-CF-03/04/06`）**：支持空格式 `--batch=`/`--batch-check=`、`--batch-all-objects --batch-command`、`mailmap` 与遵循 `transfer.advertiseObjectInfo` 的 `remote-object-info` 动词，以及 `GIT_TEST_CAT_FILE_NO_FLUSH_ON_EXIT`。

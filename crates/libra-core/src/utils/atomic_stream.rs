@@ -81,12 +81,16 @@ impl StreamingAtomicFile {
     /// Symlinks and concurrent creators fail without replacing the destination.
     #[cfg(feature = "fastcdc")]
     pub(crate) fn persist_create_new(mut self, target: &Path) -> io::Result<()> {
-        let parent = target.parent().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("atomic stream target has no parent: {}", target.display()),
-            )
-        })?;
+        let parent = match target.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            Some(_) => Path::new("."),
+            None => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("atomic stream target has no parent: {}", target.display()),
+                ));
+            }
+        };
         ensure_dir_exists(parent, self.sync)?;
         match fs::symlink_metadata(target) {
             Ok(meta) if meta.file_type().is_symlink() => {
@@ -141,12 +145,16 @@ impl StreamingAtomicFile {
     where
         F: FnOnce() -> io::Result<()>,
     {
-        let parent = target.parent().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("atomic stream target has no parent: {}", target.display()),
-            )
-        })?;
+        let parent = match target.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            Some(_) => Path::new("."),
+            None => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("atomic stream target has no parent: {}", target.display()),
+                ));
+            }
+        };
         ensure_dir_exists(parent, self.sync)?;
         self.temporary.flush()?;
         if self.sync {

@@ -331,10 +331,26 @@ pub(crate) fn conflict_kind_name(kind: &ConflictKind) -> &'static str {
         ConflictKind::RenameSourceOnly { .. } => "rename-rename",
         ConflictKind::RenameMerged { kind, .. } => match kind {
             RenameConflictKind::RenameRename => "rename-rename",
-            RenameConflictKind::Content => "content",
+            RenameConflictKind::AddAdd => "content",
             RenameConflictKind::DirectoryRename => "directory-rename",
         },
         ConflictKind::DirectorySplit { .. } => "directory-rename",
+    }
+}
+
+/// Git's human `CONFLICT (<label>): Merge conflict in <path>` label for
+/// content-level conflicts, distinguishing base-less `add/add` collisions from
+/// three-way `content` conflicts while keeping the `--dry-run --json`
+/// `conflict_kinds` schema unchanged.
+pub(crate) fn human_content_conflict_label(kind: &ConflictKind) -> Option<&'static str> {
+    match kind {
+        ConflictKind::BothChanged { base: None, .. }
+        | ConflictKind::RenameMerged {
+            kind: RenameConflictKind::AddAdd,
+            ..
+        } => Some("add/add"),
+        ConflictKind::BothChanged { base: Some(_), .. } => Some("content"),
+        _ => None,
     }
 }
 
@@ -418,8 +434,60 @@ pub(crate) fn write_conflict_markers(
             theirs_blob.data
         }
         // The directory kept the original path; `path` here is already the
-        // file's `unique_path`, and its content is written verbatim — Git
-        // moves the file, it does not mark it up.
+        // file's `unique_path`. For a conflicting rename/directory merge
+        // (MP2-15), render the 3-way conflict markers with extended labels; for
+        // a clean or one-sided moved file, write the blob verbatim.
+        ConflictKind::FileDirectory {
+            content_conflict: Some(cc),
+            ..
+        } => {
+            let merged_mode = if cc.ours.mode == cc.theirs.mode {
+                cc.ours.mode
+            } else if cc.ours.mode == cc.base.mode {
+                cc.theirs.mode
+            } else {
+                cc.ours.mode
+            };
+            let bytes = if let Some(rendered) = cc.rendered {
+                load_object::<Blob>(&rendered.hash)
+                    .map(|blob| blob.data)
+                    .map_err(|error| error.to_string())?
+            } else {
+                let ours_blob: Blob =
+                    load_object(&cc.ours.hash).map_err(|error| error.to_string())?;
+                let theirs_blob: Blob =
+                    load_object(&cc.theirs.hash).map_err(|error| error.to_string())?;
+                match cc.driver {
+                    BuiltinMergeDriver::Binary => ours_blob.data,
+                    BuiltinMergeDriver::Union => {
+                        let base_data = load_object::<Blob>(&cc.base.hash)
+                            .map_err(|error| error.to_string())?
+                            .data;
+                        match merge_bytes_with_refined_driver_labeled(
+                            cc.driver,
+                            &base_data,
+                            &ours_blob.data,
+                            &theirs_blob.data,
+                            None,
+                            conflict_style,
+                            0,
+                            labels.as_marker_labels(),
+                        )? {
+                            BuiltinMergeOutcome::Clean(bytes)
+                            | BuiltinMergeOutcome::Conflict(bytes) => bytes,
+                        }
+                    }
+                    BuiltinMergeDriver::Text => both_changed_conflict_content(
+                        Some(cc.base.hash),
+                        &ours_blob.data,
+                        &theirs_blob.data,
+                        labels,
+                        conflict_style,
+                    )?,
+                }
+            };
+            return write_workdir_entry(workdir, path, merged_mode, &bytes);
+        }
         ConflictKind::FileDirectory { file, .. } => {
             let blob: Blob = load_object(&file.hash).map_err(|error| error.to_string())?;
             blob.data

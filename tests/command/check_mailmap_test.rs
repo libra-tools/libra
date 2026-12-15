@@ -280,3 +280,199 @@ fn check_mailmap_issue1042_untrimmed_email() {
         "<  bugs@company.xx  >\n"
     );
 }
+
+// ---------------------------------------------------------------------------
+// mailmap.blob support, precedence, and fail-closed error propagation
+// ---------------------------------------------------------------------------
+
+#[test]
+fn check_mailmap_honors_mailmap_blob_and_source_precedence() {
+    let repo = init_repo_with_mailmap("Worktree Name <wt@x.com> <shared@x.com>\n");
+    let p = repo.path();
+
+    assert!(
+        run_libra_command(&["config", "user.name", "Author"], p)
+            .status
+            .success()
+    );
+    assert!(
+        run_libra_command(&["config", "user.email", "author@x.com"], p)
+            .status
+            .success()
+    );
+
+    // Commit a blob to serve as `mailmap.blob` (overrides `.mailmap` for <shared@x.com>
+    // and adds <blobonly@x.com>).
+    fs::write(
+        p.join("team.mailmap"),
+        "Blob Name <blob@x.com> <shared@x.com>\nBlob Only <bo@x.com> <blobonly@x.com>\n",
+    )
+    .unwrap();
+    assert!(
+        run_libra_command(&["add", "team.mailmap"], p)
+            .status
+            .success()
+    );
+    assert!(
+        run_libra_command(&["commit", "-m", "add team mailmap", "--no-verify"], p)
+            .status
+            .success()
+    );
+    assert!(
+        run_libra_command(&["config", "mailmap.blob", "HEAD:team.mailmap"], p)
+            .status
+            .success()
+    );
+
+    // `mailmap.blob` overrides worktree `.mailmap` and resolves blob-only mappings.
+    let res_shared = run_libra_command(&["check-mailmap", "Old <shared@x.com>"], p);
+    assert_eq!(
+        res_shared.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&res_shared.stderr)
+    );
+    assert_eq!(out(&res_shared), "Blob Name <blob@x.com>");
+
+    let res_blob_only = run_libra_command(&["check-mailmap", "Old <blobonly@x.com>"], p);
+    assert_eq!(res_blob_only.status.code(), Some(0));
+    assert_eq!(out(&res_blob_only), "Blob Only <bo@x.com>");
+
+    // `mailmap.file` overrides both `.mailmap` and `mailmap.blob`.
+    fs::write(
+        p.join("override.mailmap"),
+        "File Name <file@x.com> <shared@x.com>\n",
+    )
+    .unwrap();
+    assert!(
+        run_libra_command(&["config", "mailmap.file", "override.mailmap"], p)
+            .status
+            .success()
+    );
+    let res_file_override = run_libra_command(&["check-mailmap", "Old <shared@x.com>"], p);
+    assert_eq!(res_file_override.status.code(), Some(0));
+    assert_eq!(out(&res_file_override), "File Name <file@x.com>");
+    // Entries only in `mailmap.blob` remain active.
+    let res_still_blob = run_libra_command(&["check-mailmap", "Old <blobonly@x.com>"], p);
+    assert_eq!(res_still_blob.status.code(), Some(0));
+    assert_eq!(out(&res_still_blob), "Blob Only <bo@x.com>");
+}
+
+#[test]
+fn check_mailmap_and_cat_file_fail_closed_on_invalid_configured_mailmap_blob() {
+    let repo = init_repo_with_mailmap("");
+    let p = repo.path();
+
+    assert!(
+        run_libra_command(&["config", "user.name", "Original"], p)
+            .status
+            .success()
+    );
+    assert!(
+        run_libra_command(&["config", "user.email", "orig@x.com"], p)
+            .status
+            .success()
+    );
+    fs::write(p.join("a.txt"), "hello\n").unwrap();
+    assert!(run_libra_command(&["add", "a.txt"], p).status.success());
+    assert!(
+        run_libra_command(&["commit", "-m", "init", "--no-verify"], p)
+            .status
+            .success()
+    );
+
+    // 1. Missing/unresolvable explicit `mailmap.blob` must fail closed (exit 128).
+    assert!(
+        run_libra_command(&["config", "mailmap.blob", "HEAD:does-not-exist"], p)
+            .status
+            .success()
+    );
+    let cm_missing = run_libra_command(&["check-mailmap", "Original <orig@x.com>"], p);
+    assert_eq!(
+        cm_missing.status.code(),
+        Some(128),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&cm_missing.stdout),
+        String::from_utf8_lossy(&cm_missing.stderr)
+    );
+    assert!(cm_missing.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&cm_missing.stderr).contains("mailmap.blob"),
+        "stderr={}",
+        String::from_utf8_lossy(&cm_missing.stderr)
+    );
+
+    let cf_missing = run_libra_command(&["cat-file", "--use-mailmap", "-p", "HEAD"], p);
+    assert_eq!(
+        cf_missing.status.code(),
+        Some(128),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&cf_missing.stdout),
+        String::from_utf8_lossy(&cf_missing.stderr)
+    );
+    assert!(cf_missing.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&cf_missing.stderr).contains("mailmap.blob"),
+        "stderr={}",
+        String::from_utf8_lossy(&cf_missing.stderr)
+    );
+
+    // 2. Non-blob explicit `mailmap.blob` (pointing to a commit `HEAD`) must fail closed (exit 128).
+    assert!(
+        run_libra_command(&["config", "mailmap.blob", "HEAD"], p)
+            .status
+            .success()
+    );
+    let cm_commit = run_libra_command(&["check-mailmap", "Original <orig@x.com>"], p);
+    assert_eq!(cm_commit.status.code(), Some(128));
+    assert!(cm_commit.stdout.is_empty());
+    let cm_commit_err = String::from_utf8_lossy(&cm_commit.stderr);
+    assert!(
+        cm_commit_err.contains("expected a blob"),
+        "expected non-blob error, got: {cm_commit_err}"
+    );
+
+    let cf_commit = run_libra_command(&["cat-file", "--use-mailmap", "-p", "HEAD"], p);
+    assert_eq!(cf_commit.status.code(), Some(128));
+    assert!(cf_commit.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&cf_commit.stderr).contains("expected a blob"),
+        "stderr={}",
+        String::from_utf8_lossy(&cf_commit.stderr)
+    );
+
+    // 3. Unresolvable full OID explicit `mailmap.blob` must fail closed (exit 128).
+    assert!(
+        run_libra_command(
+            &[
+                "config",
+                "mailmap.blob",
+                "0000000000000000000000000000000000000001"
+            ],
+            p
+        )
+        .status
+        .success()
+    );
+    let cm_oid = run_libra_command(&["check-mailmap", "Original <orig@x.com>"], p);
+    assert_eq!(cm_oid.status.code(), Some(128));
+    assert!(cm_oid.stdout.is_empty());
+}
+
+#[test]
+fn check_mailmap_bare_repo_implicit_head_mailmap_absent_is_silent() {
+    let bare = tempdir().unwrap();
+    assert!(
+        run_libra_command(&["init", "--bare", "--vault", "false"], bare.path())
+            .status
+            .success()
+    );
+    let res = run_libra_command(&["check-mailmap", "Alice <alice@example.com>"], bare.path());
+    assert_eq!(
+        res.status.code(),
+        Some(0),
+        "bare repo without mailmap.blob or HEAD:.mailmap should pass through silently, stderr={}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    assert_eq!(out(&res), "Alice <alice@example.com>");
+}

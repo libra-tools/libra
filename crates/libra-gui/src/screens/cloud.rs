@@ -1,5 +1,8 @@
 //! Cloud backup, remotes and trace-ref sharing presentation.
-use ely_gpui_component::theme::Palette;
+use ely_gpui_component::{
+    forms::{Choice, Select},
+    theme::{ControlSize, Palette},
+};
 use gpui::{
     AnyElement, Context, InteractiveElement, IntoElement, ParentElement,
     StatefulInteractiveElement, Styled, px,
@@ -96,7 +99,22 @@ pub fn render(s: &Desktop, cx: &Context<Desktop>, p: &Palette) -> AnyElement {
                             "Agent capture refs never leave this machine unless you push them here.",
                             p,
                         ))
-                        .child(field("TO", "origin ⌄", p))
+                        .child(
+                            column()
+                                .gap_1p5()
+                                .child(super::super::widgets::label("Remote", p))
+                                .child(
+                                    Select::new(
+                                        "cloud-trace-remote",
+                                        [
+                                            Choice::new("origin", "origin"),
+                                            Choice::new("mega", "mega"),
+                                        ],
+                                    )
+                                    .size(ControlSize::Sm)
+                                    .selected("origin"),
+                                ),
+                        )
                         .child(action("trace-refs-push", "Push trace refs", true, cx))
                         .child(code("libra agent push --remote origin")),
                 )

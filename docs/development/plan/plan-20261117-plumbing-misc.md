@@ -2610,15 +2610,15 @@ PY
 
 **夹具:** F17：仓库根 `.gitignore`=`one\nignored-*\n`、`a/.gitignore`=`two*\n*three\n`、`a/b/.gitignore`=`!on*\n!two\n`（`t0008` 同构）；所有调用显式传入固定的 HOME、`XDG_CONFIG_HOME` 与 `LIBRA_CONFIG_GLOBAL_DB`（不随 cwd 变化）：无 stdin 输入的调用经 `run_libra_command_with_env`，需 stdin 输入的非流式调用经 `run_libra_command_with_stdin_and_env`（`tests/command/mod.rs:439-466`，以管道写入给定字节后关闭 stdin）。 本卡用例 cwd 为仓库根；`stdin.txt` 依次为 `one`、`"a/b/one two"`、`"a/b/one\"three"`、`not-ignored`、`"a/space dir/x"` 五行。流式用例以 `tests/command/mod.rs` 的 `base_libra_command` 构造子进程（同样设置上述三个环境变量，stdin/stdout 为管道，stdin 在读取期间保持打开），每条读取设 10 秒超时。
 
-**Acceptance criteria:**
-- [ ] **AC1** `libra check-ignore -n -v --stdin` 子进程在写入 `one\n` 且 stdin 仍打开时，10 秒内输出首行 `.gitignore:1:one\tone`。
-- [ ] **AC2** 随后写入 `two\n`（stdin 仍打开），10 秒内输出第二行 `::\ttwo`。
-- [ ] **AC3** `libra check-ignore -v --stdin < stdin.txt` 输出三行（解引号后匹配、按需加引号）。
-- [ ] **AC4** `libra check-ignore -v -n --stdin < stdin.txt` 另输出两条 `::` 行。
-- [ ] **AC5** stdin 为 `"bad` 时 `libra check-ignore --stdin` 以 `LBR-CLI-002` 失败。
-- [ ] **AC6** NUL 分隔输入 `one`、`a/b/one"x`、`not-ignored` 时 `libra check-ignore -z -v --stdin` 输出不加引号的 NUL 字段序列。
-- [ ] **AC7** `libra check-ignore -z -v --stdin` 子进程在写入 `one` 加一个 NUL 且 stdin 仍打开时，10 秒内输出字段 `.gitignore`、`1`、`one`、`one`（各后接一个 NUL）。
-- [ ] **文档 AC**（ER-06/ER-06a 同卡强制门，不计入 AC 分子）：`Docs and compatibility impact` 所列每个文件按「文档与网站验收命令」逐文件验收；文档关键字：`--stdin`。
+**Acceptance criteria:**（2026-12-05 Wave AA `PLM-12` 补修 `quote_c_style` `ch < ' '` 空格不加引号、遵循 `core.quotePath` 并修复测试断言后全部闭合）
+- [x] **AC1** `libra check-ignore -n -v --stdin` 子进程在写入 `one\n` 且 stdin 仍打开时，10 秒内输出首行 `.gitignore:1:one\tone`。
+- [x] **AC2** 随后写入 `two\n`（stdin 仍打开），10 秒内输出第二行 `::\ttwo`。
+- [x] **AC3** `libra check-ignore -v --stdin < stdin.txt` 输出三行（解引号后匹配、按需加引号）。
+- [x] **AC4** `libra check-ignore -v -n --stdin < stdin.txt` 另输出两条 `::` 行。
+- [x] **AC5** stdin 为 `"bad` 时 `libra check-ignore --stdin` 以 `LBR-CLI-002` 失败。
+- [x] **AC6** NUL 分隔输入 `one`、`a/b/one"x`、`not-ignored` 时 `libra check-ignore -z -v --stdin` 输出不加引号的 NUL 字段序列。
+- [x] **AC7** `libra check-ignore -z -v --stdin` 子进程在写入 `one` 加一个 NUL 且 stdin 仍打开时，10 秒内输出字段 `.gitignore`、`1`、`one`、`one`（各后接一个 NUL）。
+- [x] **文档 AC**（ER-06/ER-06a 同卡强制门，不计入 AC 分子）：`Docs and compatibility impact` 所列每个文件按「文档与网站验收命令」逐文件验收；文档关键字：`--stdin`。
 
 **AC → 断言映射:**（AC 与映射表述同一谓词；成功类映射中的 `exit 0` 为读取输出的前提；失败类映射以退出码非 0 为前提并断言 stderr 含稳定码）
 - AC1 → `command::check_ignore_test::check_ignore_stdin_streams_each_line`：在关闭 stdin 之前读到的第一行逐字等于 `.gitignore:1:one\tone`
@@ -2633,9 +2633,9 @@ PY
 **失败路径不变量:** N/A（被测命令只读；见「验证执行协议」第 4 项）
 
 **Verification:**
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(=command::check_ignore_test::check_ignore_stdin_streams_each_line)'` `(new)`：覆盖 AC1–AC2、AC7（按「验证执行协议」第 1–3 项：先以同一前缀与过滤 `cargo nextest list` 恰列出该 1 个测试，运行后 exit 0、运行 = 通过 = 1、失败 = 0；nextest 摘要的 skipped 含被过滤排除的用例，只记录）
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(=command::check_ignore_test::check_ignore_stdin_c_quoting)'` `(new)`：覆盖 AC3–AC6（按「验证执行协议」第 1–3 项：先以同一前缀与过滤 `cargo nextest list` 恰列出该 1 个测试，运行后 exit 0、运行 = 通过 = 1、失败 = 0；nextest 摘要的 skipped 含被过滤排除的用例，只记录）
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::check_ignore_test::/)'`（共享回归组：`command::check_ignore_test` 模块族（含 `stdin_reads_pathnames`、`z_uses_nul_delimiters`）；N 以运行前 list 结果为准（≥ 1）；按「验证执行协议」第 5 项先以同一前缀与过滤 `cargo nextest list` 核对，要求 exit 0、运行 = 通过 = N、失败 = 0，skipped 只记录；不计为卡特有 AC 证据）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(=command::check_ignore_test::check_ignore_stdin_streams_each_line)'` `(new)`：覆盖 AC1–AC2、AC7（按「验证执行协议」第 1–3 项：先以同一前缀与过滤 `cargo nextest list` 恰列出该 1 个测试，运行后 exit 0、运行 = 通过 = 1、失败 = 0；nextest 摘要的 skipped 含被过滤排除的用例，只记录）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(=command::check_ignore_test::check_ignore_stdin_c_quoting)'` `(new)`：覆盖 AC3–AC6（按「验证执行协议」第 1–3 项：先以同一前缀与过滤 `cargo nextest list` 恰列出该 1 个测试，运行后 exit 0、运行 = 通过 = 1、失败 = 0；nextest 摘要的 skipped 含被过滤排除的用例，只记录）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::check_ignore_test::/)'`（共享回归组：`command::check_ignore_test` 模块族（含 `stdin_reads_pathnames`、`z_uses_nul_delimiters`）；N 以运行前 list 结果为准（≥ 1）；按「验证执行协议」第 5 项先以同一前缀与过滤 `cargo nextest list` 核对，要求 exit 0、运行 = 通过 = N、失败 = 0，skipped 只记录；不计为卡特有 AC 证据）
 
 **Full-suite trigger:** T-1: 版本面集合同步修改 `install.sh` / `install.ps1`（ER-08；ER-13 T-1）
 **Dependencies:** `PM-17`、`DEP-PM-11`
@@ -2672,15 +2672,15 @@ PY
 
 **夹具:** F17：仓库根 `.gitignore`=`one\nignored-*\n`、`a/.gitignore`=`two*\n*three\n`、`a/b/.gitignore`=`!on*\n!two\n`（`t0008` 同构）；所有调用显式传入固定的 HOME、`XDG_CONFIG_HOME` 与 `LIBRA_CONFIG_GLOBAL_DB`（不随 cwd 变化）：无 stdin 输入的调用经 `run_libra_command_with_env`，需 stdin 输入的非流式调用经 `run_libra_command_with_stdin_and_env`（`tests/command/mod.rs:439-466`，以管道写入给定字节后关闭 stdin）。 本卡用例 cwd 为仓库根。
 
-**Acceptance criteria:**
-- [ ] **AC1** `libra check-ignore --quiet one` 的 stdout 为空并以 0 退出。
-- [ ] **AC2** `libra check-ignore --quiet not-ignored` 的结果（退出码, stdout）为 (1, 空)。
-- [ ] **AC3** `libra check-ignore --quiet one two` 以 `LBR-CLI-002` 失败。
-- [ ] **AC4** `libra check-ignore --quiet -v one` 以 `LBR-CLI-002` 失败。
-- [ ] **AC5** `libra check-ignore -z one`（无 `--stdin`）以 `LBR-CLI-002` 失败。
-- [ ] **AC6** `libra check-ignore -v a/b/one`（命中否定规则 `!on*`）输出该匹配行并以 0 退出。
-- [ ] **AC7** `printf 'one\n' | libra check-ignore --quiet --stdin` 合法且 stdout 为空。
-- [ ] **文档 AC**（ER-06/ER-06a 同卡强制门，不计入 AC 分子）：`Docs and compatibility impact` 所列每个文件按「文档与网站验收命令」逐文件验收；文档关键字：`--quiet`。
+**Acceptance criteria:**（2026-12-05 Wave AA `PLM-12` 对齐 `--quiet` 多路径 `fatal: --quiet is only valid with a single pathname` exit 128 后全部闭合）
+- [x] **AC1** `libra check-ignore --quiet one` 的 stdout 为空并以 0 退出。
+- [x] **AC2** `libra check-ignore --quiet not-ignored` 的结果（退出码, stdout）为 (1, 空)。
+- [x] **AC3** `libra check-ignore --quiet one two` 以 `LBR-CLI-002` 失败。
+- [x] **AC4** `libra check-ignore --quiet -v one` 以 `LBR-CLI-002` 失败。
+- [x] **AC5** `libra check-ignore -z one`（无 `--stdin`）以 `LBR-CLI-002` 失败。
+- [x] **AC6** `libra check-ignore -v a/b/one`（命中否定规则 `!on*`）输出该匹配行并以 0 退出。
+- [x] **AC7** `printf 'one\n' | libra check-ignore --quiet --stdin` 合法且 stdout 为空。
+- [x] **文档 AC**（ER-06/ER-06a 同卡强制门，不计入 AC 分子）：`Docs and compatibility impact` 所列每个文件按「文档与网站验收命令」逐文件验收；文档关键字：`--quiet`。
 
 **AC → 断言映射:**（AC 与映射表述同一谓词；成功类映射中的 `exit 0` 为读取输出的前提；失败类映射以退出码非 0 为前提并断言 stderr 含稳定码）
 - AC1 → `command::check_ignore_test::check_ignore_quiet_and_argument_rules`：exit 0；stdout 为空
@@ -2695,8 +2695,8 @@ PY
 **失败路径不变量:** N/A（被测命令只读；见「验证执行协议」第 4 项）
 
 **Verification:**
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(=command::check_ignore_test::check_ignore_quiet_and_argument_rules)'` `(new)`：覆盖 AC1–AC7（按「验证执行协议」第 1–3 项：先以同一前缀与过滤 `cargo nextest list` 恰列出该 1 个测试，运行后 exit 0、运行 = 通过 = 1、失败 = 0；nextest 摘要的 skipped 含被过滤排除的用例，只记录）
-- [ ] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::check_ignore_test::/)'`（共享回归组：`command::check_ignore_test` 模块族（含 `non_matching_requires_verbose_and_lists_unmatched`、`whitelisted_path_is_not_ignored`）；N 以运行前 list 结果为准（≥ 1）；按「验证执行协议」第 5 项先以同一前缀与过滤 `cargo nextest list` 核对，要求 exit 0、运行 = 通过 = N、失败 = 0，skipped 只记录；不计为卡特有 AC 证据）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(=command::check_ignore_test::check_ignore_quiet_and_argument_rules)'` `(new)`：覆盖 AC1–AC7（按「验证执行协议」第 1–3 项：先以同一前缀与过滤 `cargo nextest list` 恰列出该 1 个测试，运行后 exit 0、运行 = 通过 = 1、失败 = 0；nextest 摘要的 skipped 含被过滤排除的用例，只记录）
+- [x] `source .env.test && cargo nextest run --test command_test -E 'test(/^command::check_ignore_test::/)'`（共享回归组：`command::check_ignore_test` 模块族（含 `non_matching_requires_verbose_and_lists_unmatched`、`whitelisted_path_is_not_ignored`）；N 以运行前 list 结果为准（≥ 1）；按「验证执行协议」第 5 项先以同一前缀与过滤 `cargo nextest list` 核对，要求 exit 0、运行 = 通过 = N、失败 = 0，skipped 只记录；不计为卡特有 AC 证据）
 
 **Full-suite trigger:** T-1: 版本面集合同步修改 `install.sh` / `install.ps1`（ER-08；ER-13 T-1）
 **Dependencies:** `PM-31`、`DEP-PM-11`
@@ -3049,9 +3049,9 @@ Result 只允许 `PASS` 或 `FAIL`（历史行中的 `ERROR` 为当时网络中�
 |---|---|---|---|---|
 | DEFER-PM-01 | 未列入本批 17 个 issue 的其它 plumbing 子命令对齐 | 超出范围 | 后续按需立项 | 后续对应计划（尚未排期） |
 | DEFER-PM-02 | `symbolic_ref` 表的其余消费者：`branch` 列表/删除/改名、`for-each-ref`、`show-ref`、`rev-parse`/`log` 对符号引用分支的解析、在符号引用分支上提交（现被触发器拒绝）、`symbolic-ref HEAD` 对二级符号引用的递归展开、`checkout` 对链式符号引用（目标本身仍是符号引用）的解析、`op` 日志快照对 `symbolic_ref` 的覆盖、`refs/tags/*` 等其它命名空间的符号引用 | `#711` 只要求 `symbolic-ref` 与 `checkout -f`（ADR-PM-03） | 需要全量 ref 遍历支持符号引用时 | 后续 ref 存储计划（尚未排期） |
-| DEFER-PM-03 | `#717` 的 `checkout --orphan` 与 `branch.autosetupmerge`、`HEAD^` 子项 | 属 `checkout`/`rev-parse` 行为轴 | 规划 `checkout --orphan` 兼容修复时 | 后续 checkout 兼容计划（尚未排期） |
-| DEFER-PM-04 | `#1020`：`tag` 对 blob/tree/tag 对象创建轻量与附注标签，及相应 `--points-at`/`--contains` 查询（撤回的 `PM-13a`/`PM-13b`/`REL-PM-13`） | 会产生 Libra `clone` 无法传输的仓库，`issues/498.md` 的 `ADR-TT-01` 仍有效（ADR-PM-05） | `DEFER-TT-01`/`DEFER-TT-05` 的传输修复立项 | 后续 tag/传输计划（尚未排期）；`#1020` 保持 open |
-| DEFER-PM-05 | Libra 分页器遵循 `GIT_PAGER`/`core.pager`/`PAGER`（`#995` 验收 2 的分页器部分、TC-3592..3594） | 改变全局分页器行为，超出 `var` 范围（`CLAUDE.md` 现定「分页命令恒为 `less -R -F`」） | 分页器行为对齐立项时 | 后续分页器计划（尚未排期）；`#995` 保持 open |
+| DEFER-PM-03 | ~~`#717` 的 `checkout --orphan` 与 `branch.autosetupmerge`、`HEAD^` 子项~~ **已关闭（2026-12-05 Wave AA `GIC-08`）** | 属 `checkout`/`rev-parse` 行为轴；`GIC-08` 已补齐 `t2017#6`（`TC-0357`）SQLite/pure-Redb 端到端回归并验证通过 | 已满足（`GIC-08` `done / locally-accepted`） | [`plan-20261205-global-init-config-infra.md`](plan-20261205-global-init-config-infra.md)（`GIC-08`，已闭环） |
+| DEFER-PM-04 | ~~`#1020`：`tag` 对 blob/tree/tag 对象创建轻量与附注标签，及相应 `--points-at`/`--contains` 查询~~ **已关闭（2026-12-05 Wave AA `RBT-13`，取代 `ADR-TT-01`/`ADR-PM-05`）** | 下游存储/传输与列举路径已支持 `TagObject::Tree`/`Blob`，`RBT-13` 已放开轻量/附注/签名非提交对象标签与 Git reflog 文案 | 已满足（`RBT-13` `done / locally-accepted`） | [`plan-20261205-refs-branch-tag.md`](plan-20261205-refs-branch-tag.md)（`RBT-13`，已闭环） |
+| DEFER-PM-05 | ~~Libra 分页器遵循 `GIT_PAGER`/`core.pager`/`PAGER`（`#995` 验收 2 的分页器部分、TC-3592..3594）~~ **已关闭（2026-12-05 Wave AA `PLM-11`）** | `PLM-11` 已在 `pager.rs` 与 `var.rs` 统一实现 `GIT_PAGER` > 级联 `core.pager` > `PAGER` > `less` 优先级与默认 `LESS=FRX`/`LV=-c` | 已满足（`PLM-11` `done / locally-accepted`） | [`plan-20261205-plumbing-misc.md`](plan-20261205-plumbing-misc.md)（`PLM-11`，已闭环） |
 | DEFER-PM-06 | 系统级属性文件与 `GIT_ATTR_NOSYSTEM`（`var GIT_ATTR_SYSTEM` 现恒退出 1） | Libra 无系统属性来源 | 需要系统级属性时 | 后续属性计划（尚未排期） |
 | DEFER-PM-07 | `#758`/`t6050` 中 `replace.rs` 之外的阻断：`update-ref refs/replace/*`、`cat-file` 尊重 replace、`--no-replace-objects`/`GIT_NO_REPLACE_OBJECTS`、签名提交 | 分属 `update-ref`（`issues/541.md`）、`cat-file`、签名计划 | 对应计划交付后重跑 `t6050` | `issues/541.md` 与后续计划；`#758` 保持 open |
 | DEFER-PM-08 | `#988` 的全局 `-c <key>=<value>` 选项、`--ref=refs/heads/x` 展开为 `refs/notes/refs/heads/x`（TC-2062）、notes 在 `for-each-ref` 中可见 | 全局选项与 notes 存储模型属其它行为轴 | 全局 `-c` 立项时 | 后续 CLI 计划（尚未排期）；`#988` 保持 open |

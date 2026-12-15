@@ -1,6 +1,9 @@
 //! Implements `for-each-ref` to enumerate refs with filtering and formatting.
 
-use std::{collections::HashMap, io::IsTerminal};
+use std::{
+    collections::{HashMap, HashSet},
+    io::IsTerminal,
+};
 
 use clap::Parser;
 use git_internal::{
@@ -70,15 +73,21 @@ pub struct ForEachRefArgs {
     #[clap(long)]
     pub all: bool,
 
+    /// Include root-level refs (`HEAD`, worktree pseudo-refs such as
+    /// `ORIG_HEAD`/`CHERRY_PICK_HEAD`, and resolved root symbolic refs) in
+    /// addition to `refs/*`; dangling root symrefs are omitted.
+    #[clap(long = "include-root-refs")]
+    pub include_root_refs: bool,
+
     /// Custom output format with %(atoms)
     #[clap(long, value_name = "FORMAT")]
     pub format: Option<String>,
 
     /// Sort output by key: `refname`, `objectname`, `version:refname`
-    /// (alias `v:refname`), `objectsize`, the dereference keys `*objectname` /
-    /// `*objecttype` / `*objectsize` (an annotated tag's target), or the date
-    /// keys `committerdate` / `authordate` / `creatordate`; prefix with `-` to
-    /// reverse.
+    /// (alias `v:refname`), `objectsize`, `type` (tag-header target type), the
+    /// dereference keys `*objectname` / `*objecttype` / `*objectsize` (an
+    /// annotated tag's target), or the date keys `committerdate` / `authordate`
+    /// / `creatordate`; prefix with `-` to reverse.
     #[clap(long, value_name = "KEY")]
     pub sort: Option<String>,
 
@@ -339,87 +348,310 @@ async fn run_for_each_ref(_args: &ForEachRefArgs) -> CliResult<Vec<RefEntry>> {
 
     let show_all = _args.all || (!_args.heads && !_args.tags && !_args.remotes);
     let mut entries = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
 
     if show_all || _args.heads {
         let branches = Branch::list_branches_result(None)
             .await
             .map_err(branch_error)?;
         for branch in branches {
-            entries.push(direct_ref_entry(
-                format!("refs/heads/{}", branch.name),
-                branch.commit.to_string(),
-                "commit",
-            ));
-        }
-    }
-
-    if show_all || _args.remotes {
-        let remotes = ConfigKv::all_remote_configs().await.map_err(|source| {
-            CliError::fatal(format!("failed to list remotes: {source}"))
-                .with_stable_code(StableErrorCode::IoReadFailed)
-        })?;
-        for remote in remotes {
-            let branches = Branch::list_branches_result(Some(&remote.name))
-                .await
-                .map_err(branch_error)?;
-            for branch in &branches {
-                let refname = if branch.name.starts_with("refs/remotes/") {
-                    branch.name.clone()
-                } else {
-                    format!("refs/remotes/{}/{}", remote.name, branch.name)
-                };
+            let refname = format!("refs/heads/{}", branch.name);
+            if seen.insert(refname.clone()) {
                 entries.push(direct_ref_entry(
                     refname,
                     branch.commit.to_string(),
                     "commit",
                 ));
             }
+        }
+    }
 
-            // A configured remote HEAD (`refs/remotes/<remote>/HEAD`, e.g. via
-            // `remote set-head`) is a symbolic ref. Git lists it with the object
-            // its target resolves to and exposes the target via `%(symref)`.
-            let remote_head = Head::remote_current_result(&remote.name)
-                .await
-                .map_err(|error| {
-                    CliError::fatal(format!(
-                        "failed to resolve remote HEAD for '{}': {error}",
-                        remote.name
-                    ))
+    if show_all || _args.remotes {
+        let remote_branches = Branch::list_all_remote_branches_result()
+            .await
+            .map_err(branch_error)?;
+        let mut remote_branch_map: HashMap<String, String> = HashMap::new();
+        for branch in &remote_branches {
+            let Some(remote) = branch.remote.as_deref() else {
+                continue;
+            };
+            let refname = if branch.name.starts_with("refs/remotes/") {
+                branch.name.clone()
+            } else {
+                format!("refs/remotes/{remote}/{}", branch.name)
+            };
+            let oid = branch.commit.to_string();
+            remote_branch_map.insert(refname.clone(), oid.clone());
+            if seen.insert(refname.clone()) {
+                entries.push(direct_ref_entry(refname, oid, "commit"));
+            }
+        }
+
+        // Resolve BOTH symbolic (`Head::Branch`) and direct detached
+        // (`Head::Detached`) remote HEADs across every remote present in the
+        // ref store (including unconfigured remotes).
+        let remote_heads = Head::list_all_remote_heads_result()
+            .await
+            .map_err(|error| {
+                CliError::fatal(format!("failed to list remote HEADs: {error}"))
                     .with_stable_code(StableErrorCode::RepoCorrupt)
-                })?;
-            if let Some(Head::Branch(target_branch)) = remote_head {
-                let target = if target_branch.starts_with("refs/") {
-                    target_branch
-                } else {
-                    format!("refs/remotes/{}/{}", remote.name, target_branch)
-                };
-                // Resolve the target's object from the branches just enumerated;
-                // skip a dangling HEAD whose target ref does not exist.
-                let target_short = target
-                    .strip_prefix(&format!("refs/remotes/{}/", remote.name))
-                    .unwrap_or(&target);
-                if let Some(b) = branches.iter().find(|b| {
-                    b.name == target_short
-                        || b.name == target
-                        || format!("refs/remotes/{}/{}", remote.name, b.name) == target
-                }) {
-                    entries.push(symbolic_ref_entry(
-                        format!("refs/remotes/{}/HEAD", remote.name),
-                        target,
-                        b.commit.to_string(),
-                    ));
+            })?;
+        for (remote, remote_head) in remote_heads {
+            let head_refname = format!("refs/remotes/{remote}/HEAD");
+            match remote_head {
+                Head::Branch(target_branch) => {
+                    let target = if target_branch.starts_with("refs/") {
+                        target_branch
+                    } else {
+                        format!("refs/remotes/{remote}/{target_branch}")
+                    };
+                    if let Some(oid) = remote_branch_map.get(&target)
+                        && seen.insert(head_refname.clone())
+                    {
+                        entries.push(symbolic_ref_entry(head_refname, target, oid.clone()));
+                    }
+                }
+                Head::Detached(oid) => {
+                    if seen.insert(head_refname.clone()) {
+                        entries.push(direct_ref_entry(head_refname, oid.to_string(), "commit"));
+                    }
                 }
             }
         }
     }
 
+    fn get_or_init_obj_storage(
+        slot: &mut Option<crate::utils::client_storage::ClientStorage>,
+    ) -> CliResult<&crate::utils::client_storage::ClientStorage> {
+        if slot.is_none() {
+            let initialized = util::try_objects_storage().map_err(|err| {
+                CliError::fatal(format!("failed to open object storage: {err}"))
+                    .with_stable_code(StableErrorCode::IoReadFailed)
+            })?;
+            *slot = Some(initialized);
+        }
+        slot.as_ref().ok_or_else(|| {
+            CliError::fatal("object storage was not initialized")
+                .with_stable_code(StableErrorCode::InternalInvariant)
+        })
+    }
+
+    let mut obj_storage: Option<crate::utils::client_storage::ClientStorage> = None;
+
     if show_all || _args.tags {
-        let tags = tag::list().await.map_err(|source| {
-            CliError::fatal(format!("failed to list tags: {source}"))
+        let raw_tags = crate::command::show_ref::list_raw_tag_refs_for_show_ref().await?;
+        for (refname, oid) in raw_tags {
+            if !seen.insert(refname.clone()) {
+                continue;
+            }
+            let storage = get_or_init_obj_storage(&mut obj_storage)?;
+            let objtype = probe_ref_object_type(storage, &refname, &oid)?;
+            let mut entry = direct_ref_entry(refname, oid.to_string(), objtype);
+            if objtype == "tag"
+                && let Ok(parsed_tag) = load_object::<GitTag>(&oid)
+            {
+                entry.points_at.push(parsed_tag.object_hash.to_string());
+            }
+            entries.push(entry);
+        }
+    }
+
+    if show_all {
+        let generic_refs = Branch::list_generic_refs_result()
+            .await
+            .map_err(branch_error)?;
+        for (refname, oid) in generic_refs {
+            if !seen.insert(refname.clone()) {
+                continue;
+            }
+            let storage = get_or_init_obj_storage(&mut obj_storage)?;
+            let objtype = probe_ref_object_type(storage, &refname, &oid)?;
+            let mut entry = direct_ref_entry(refname, oid.to_string(), objtype);
+            if objtype == "tag"
+                && let Ok(parsed_tag) = load_object::<GitTag>(&oid)
+            {
+                entry.points_at.push(parsed_tag.object_hash.to_string());
+            }
+            entries.push(entry);
+        }
+
+        // Include any loose `.libra/refs/replace*/*` (and active
+        // `GIT_REPLACE_REF_BASE`) entries not already present in the ref DB,
+        // using pinned O_NOFOLLOW directory traversal and bounded OID reads.
+        if let Ok(storage_dir) = util::try_get_storage_path(None)
+            && let Ok(replace_namespaces) =
+                crate::command::update_ref::list_loose_replace_namespaces_no_follow(&storage_dir)
+        {
+            for base in replace_namespaces {
+                let Ok(Some(pinned)) =
+                    crate::command::update_ref::PinnedReplaceDir::open(&storage_dir, &base, false)
+                else {
+                    continue;
+                };
+                let Ok(oid_entries) = pinned.list_oid_entries_bounded() else {
+                    continue;
+                };
+                for (name, oid) in oid_entries {
+                    let refname = format!("{base}/{name}");
+                    if !seen.insert(refname.clone()) {
+                        continue;
+                    }
+                    let storage = get_or_init_obj_storage(&mut obj_storage)?;
+                    let objtype = probe_ref_object_type(storage, &refname, &oid)?;
+                    entries.push(direct_ref_entry(refname, oid.to_string(), objtype));
+                }
+            }
+        }
+    }
+
+    let scope = crate::internal::worktree_scope::WorktreeScope::for_request();
+
+    // When `--include-root-refs` is active, include worktree-scoped pseudo-refs
+    // (`ORIG_HEAD`, `CHERRY_PICK_HEAD`, `MERGE_HEAD`, `REVERT_HEAD`,
+    // `REBASE_HEAD`, `FETCH_HEAD`, `AUTO_MERGE`, `MERGE_AUTOSTASH`, plus any
+    // writable `RefKey::PseudoRef` matching Git's root-ref syntax) and detached
+    // `HEAD` before symbolic-ref resolution so root symrefs targeting `HEAD` or
+    // pseudo-refs can resolve cleanly.
+    let mut head_symref_target: Option<String> = None;
+    if _args.include_root_refs {
+        let pseudo_refs = crate::internal::pseudo_ref::WorktreePseudoRefs::new(scope.clone())
+            .resolve_all()
+            .await
+            .map_err(|detail| {
+                CliError::fatal(format!("failed to read worktree pseudo-refs: {detail}"))
+                    .with_stable_code(StableErrorCode::IoReadFailed)
+            })?;
+        for pr in pseudo_refs {
+            let refname = pr.name.to_string();
+            if !is_root_ref(&refname) || !seen.insert(refname.clone()) {
+                continue;
+            }
+            let oid = crate::internal::object_format::parse_repo_oid(&pr.oid).map_err(|err| {
+                CliError::fatal(format!(
+                    "corrupt pseudo-ref '{refname}' object id '{}': {err}",
+                    pr.oid
+                ))
+                .with_stable_code(StableErrorCode::RepoCorrupt)
+            })?;
+            let storage = get_or_init_obj_storage(&mut obj_storage)?;
+            let objtype = probe_ref_object_type(storage, &refname, &oid)?;
+            entries.push(direct_ref_entry(refname, oid.to_string(), objtype));
+        }
+
+        // Also scan stored worktree `RefKey::PseudoRef` rows (e.g.
+        // `BISECT_EXPECTED_REV`, `NOTES_MERGE_REF`) across SQLite and Redb.
+        for (refname, oid) in list_stored_pseudo_refs_for_scope(&scope).await? {
+            if !is_root_ref(&refname) || !seen.insert(refname.clone()) {
+                continue;
+            }
+            let storage = get_or_init_obj_storage(&mut obj_storage)?;
+            let objtype = probe_ref_object_type(storage, &refname, &oid)?;
+            entries.push(direct_ref_entry(refname, oid.to_string(), objtype));
+        }
+
+        match Head::current_result().await.map_err(|err| {
+            CliError::fatal(format!("failed to read HEAD: {err}"))
+                .with_stable_code(StableErrorCode::RepoCorrupt)
+        })? {
+            Head::Detached(oid) => {
+                if seen.insert("HEAD".to_string()) {
+                    let storage = get_or_init_obj_storage(&mut obj_storage)?;
+                    let objtype = probe_ref_object_type(storage, "HEAD", &oid)?;
+                    entries.push(direct_ref_entry(
+                        "HEAD".to_string(),
+                        oid.to_string(),
+                        objtype,
+                    ));
+                }
+            }
+            Head::Branch(stored) => {
+                let target = if stored.starts_with("refs/") {
+                    stored
+                } else {
+                    format!("refs/heads/{stored}")
+                };
+                head_symref_target = Some(target);
+            }
+        }
+    }
+
+    // Enumerate resolved `refs/*` symbolic references matching the active scope
+    // and (under `--include-root-refs`) `HEAD` + resolved root-level symrefs,
+    // silently omitting unborn `HEAD` and dangling/cyclic symrefs.
+    let sym_rows = crate::internal::symbolic_ref::list_symbolic_refs(&scope)
+        .await
+        .map_err(|err| {
+            CliError::fatal(format!("failed to list symbolic refs: {err}"))
                 .with_stable_code(StableErrorCode::IoReadFailed)
         })?;
-        for t in tags {
-            entries.push(tag_ref_entry(&t));
+    if !sym_rows.is_empty() || head_symref_target.is_some() {
+        let mut direct_map: HashMap<String, (String, String)> = entries
+            .iter()
+            .map(|e| {
+                (
+                    e.refname.clone(),
+                    (e.objectname.clone(), e.objecttype.clone()),
+                )
+            })
+            .collect();
+        // Ensure local branches are available as resolution targets for `HEAD`
+        // or root symrefs even when `--heads` wasn't explicitly included.
+        if _args.include_root_refs && !(show_all || _args.heads) {
+            let branches = Branch::list_branches_result(None)
+                .await
+                .map_err(branch_error)?;
+            for branch in branches {
+                direct_map
+                    .entry(format!("refs/heads/{}", branch.name))
+                    .or_insert_with(|| (branch.commit.to_string(), "commit".to_string()));
+            }
+        }
+        let mut sym_map: HashMap<String, String> = sym_rows.iter().cloned().collect();
+        for entry in &entries {
+            if let Some(target) = &entry.symref {
+                sym_map
+                    .entry(entry.refname.clone())
+                    .or_insert_with(|| target.clone());
+            }
+        }
+        if let Some(head_target) = &head_symref_target {
+            sym_map.insert("HEAD".to_string(), head_target.clone());
+        }
+
+        if head_symref_target.is_some()
+            && !seen.contains("HEAD")
+            && let Some((final_target, oid, objtype)) =
+                resolve_symref_target_info("HEAD", &sym_map, &direct_map)
+            && seen.insert("HEAD".to_string())
+        {
+            let mut entry = symbolic_ref_entry("HEAD".to_string(), final_target, oid);
+            entry.objecttype = objtype;
+            entries.push(entry);
+        }
+
+        for (name, _immediate_target) in &sym_rows {
+            if seen.contains(name) {
+                continue;
+            }
+            let in_scope = if name.starts_with("refs/") {
+                show_all
+                    || (_args.heads && name.starts_with("refs/heads/"))
+                    || (_args.remotes && name.starts_with("refs/remotes/"))
+                    || (_args.tags && name.starts_with("refs/tags/"))
+            } else {
+                _args.include_root_refs && is_root_ref(name)
+            };
+            if !in_scope {
+                continue;
+            }
+            if let Some((final_target, oid, objtype)) =
+                resolve_symref_target_info(name, &sym_map, &direct_map)
+                && seen.insert(name.clone())
+            {
+                let mut entry = symbolic_ref_entry(name.clone(), final_target, oid);
+                entry.objecttype = objtype;
+                entries.push(entry);
+            }
         }
     }
 
@@ -462,7 +694,7 @@ async fn run_for_each_ref(_args: &ForEachRefArgs) -> CliResult<Vec<RefEntry>> {
             !_args
                 .exclude
                 .iter()
-                .any(|pattern| matches_ref_pattern(&entry.refname, pattern))
+                .any(|pattern| matches_exclude_pattern(&entry.refname, pattern))
         });
     }
 
@@ -486,6 +718,8 @@ async fn run_for_each_ref(_args: &ForEachRefArgs) -> CliResult<Vec<RefEntry>> {
         sort_entries_by_deref_objectname(&mut entries, reverse)?;
     } else if let Some(reverse) = sort.and_then(parse_deref_objecttype_sort_key) {
         sort_entries_by_deref_objecttype(&mut entries, reverse)?;
+    } else if let Some(reverse) = sort.and_then(parse_tag_header_type_sort_key) {
+        sort_entries_by_tag_header_type(&mut entries, reverse)?;
     } else if let Some(reverse) = sort.and_then(parse_deref_objectsize_sort_key) {
         sort_entries_by_deref_objectsize(&mut entries, reverse)?;
     } else {
@@ -497,10 +731,35 @@ async fn run_for_each_ref(_args: &ForEachRefArgs) -> CliResult<Vec<RefEntry>> {
     Ok(entries)
 }
 
+fn map_ancestry_error(err: crate::internal::tag::CommitAncestryError) -> CliError {
+    match err {
+        crate::internal::tag::CommitAncestryError::Cycle => {
+            CliError::fatal("commit ancestry contains a cycle")
+                .with_exit_code(128)
+                .with_stable_code(StableErrorCode::RepoCorrupt)
+        }
+        crate::internal::tag::CommitAncestryError::Shallow(source) => {
+            CliError::fatal(source.to_string())
+                .with_exit_code(128)
+                .with_stable_code(StableErrorCode::RepoCorrupt)
+                .with_hint(source.hint())
+        }
+        crate::internal::tag::CommitAncestryError::NotACommit { oid, kind } => {
+            CliError::fatal(format!("object {oid} is a {kind}, not a commit"))
+                .with_exit_code(128)
+                .with_stable_code(StableErrorCode::RepoCorrupt)
+        }
+        crate::internal::tag::CommitAncestryError::LoadCommit(source) => {
+            CliError::fatal(format!("storage broken, object not found: {source}"))
+                .with_exit_code(128)
+                .with_stable_code(StableErrorCode::RepoCorrupt)
+        }
+    }
+}
+
 /// Keep (or, when `want` is false, drop) refs whose commit has `target` as an
 /// ancestor — i.e. the ref "contains" `target` (`--contains`/`--no-contains`).
-/// A ref's commit is its peeled commit id (see [`peeled_commit`]); reachability
-/// reuses `log::get_reachable_commits`, so this walks history once per ref.
+/// Uses cycle-checked ancestry traversal so replace/graft cycles fail closed.
 async fn retain_refs_containing(
     entries: Vec<RefEntry>,
     target: &str,
@@ -509,10 +768,14 @@ async fn retain_refs_containing(
     let mut kept = Vec::with_capacity(entries.len());
     for entry in entries {
         let contains = match peeled_commit(&entry) {
-            Some(commit) => crate::command::log::get_reachable_commits(commit.clone(), None)
-                .await?
-                .iter()
-                .any(|reachable| reachable.id.to_string().as_str() == target),
+            Some(commit) => {
+                let start = crate::internal::object_format::parse_repo_oid(commit)
+                    .map_err(|_| invalid_object_name(commit))?;
+                crate::internal::tag::collect_reachable_commits_checked(start, None)
+                    .map_err(map_ancestry_error)?
+                    .iter()
+                    .any(|reachable| reachable.id.to_string().as_str() == target)
+            }
             None => false,
         };
         if contains == want {
@@ -532,9 +795,11 @@ async fn retain_refs_merged_into(
     target: &str,
     want: bool,
 ) -> CliResult<Vec<RefEntry>> {
+    let start = crate::internal::object_format::parse_repo_oid(target)
+        .map_err(|_| invalid_object_name(target))?;
     let reachable: std::collections::HashSet<String> =
-        crate::command::log::get_reachable_commits(target.to_string(), None)
-            .await?
+        crate::internal::tag::collect_reachable_commits_checked(start, None)
+            .map_err(map_ancestry_error)?
             .iter()
             .map(|commit| commit.id.to_string())
             .collect();
@@ -727,8 +992,182 @@ fn branch_error(source: crate::internal::branch::BranchStoreError) -> CliError {
         .with_stable_code(StableErrorCode::IoReadFailed)
 }
 
+fn probe_ref_object_type(
+    storage: &crate::utils::client_storage::ClientStorage,
+    refname: &str,
+    oid: &ObjectHash,
+) -> CliResult<&'static str> {
+    match storage.get_object_type_bounded(oid) {
+        Ok(ObjectType::Commit) => Ok("commit"),
+        Ok(ObjectType::Tree) => Ok("tree"),
+        Ok(ObjectType::Blob) => Ok("blob"),
+        Ok(ObjectType::Tag) => Ok("tag"),
+        Ok(other) => Err(CliError::fatal(format!(
+            "ref '{refname}' points to unsupported object type '{other:?}'"
+        ))
+        .with_stable_code(StableErrorCode::RepoCorrupt)),
+        Err(err) => Err(CliError::fatal(format!(
+            "failed to inspect object '{oid}' for ref '{refname}': {err}"
+        ))
+        .with_stable_code(StableErrorCode::RepoCorrupt)),
+    }
+}
+
+/// Match Git's `refs.c::is_root_ref` predicate: `HEAD`, well-known root
+/// pseudo-refs, or valid all-uppercase pseudoref syntax ending with `_HEAD`.
+fn is_root_ref(name: &str) -> bool {
+    if matches!(
+        name,
+        "HEAD" | "AUTO_MERGE" | "BISECT_EXPECTED_REV" | "NOTES_MERGE_REF" | "MERGE_AUTOSTASH"
+    ) {
+        return true;
+    }
+    let Some(prefix) = name.strip_suffix("_HEAD") else {
+        return false;
+    };
+    !prefix.is_empty() && prefix.bytes().all(|b| b.is_ascii_uppercase() || b == b'_')
+}
+
+async fn list_stored_pseudo_refs_for_scope(
+    scope: &crate::internal::worktree_scope::WorktreeScope,
+) -> CliResult<Vec<(String, git_internal::hash::ObjectHash)>> {
+    use crate::storage::StorageBackendKind;
+
+    let wt_id = scope.worktree_id();
+    let backend = crate::storage::runtime::detect_current_repo_backend().map_err(|err| {
+        CliError::fatal(format!("failed to list pseudo-refs: {err}"))
+            .with_stable_code(StableErrorCode::IoReadFailed)
+    })?;
+    let rows = match backend {
+        StorageBackendKind::Sqlite => {
+            #[cfg(feature = "storage-sqlite")]
+            {
+                use crate::storage::GitStore;
+                let db = crate::internal::db::get_db_conn_instance().await;
+                let store = crate::storage::SqliteGitStore::from_connection(db, true);
+                store.list_pseudo_refs(wt_id).await.map_err(|err| {
+                    CliError::fatal(format!("failed to list pseudo-refs: {err}"))
+                        .with_stable_code(StableErrorCode::IoReadFailed)
+                })?
+            }
+            #[cfg(not(feature = "storage-sqlite"))]
+            {
+                let _ = wt_id;
+                Vec::new()
+            }
+        }
+        StorageBackendKind::Redb => {
+            let store = crate::storage::runtime::open_current_git_store_read_only()
+                .await
+                .map_err(|err| {
+                    CliError::fatal(format!("failed to list pseudo-refs: {err}"))
+                        .with_stable_code(StableErrorCode::IoReadFailed)
+                })?;
+            store.list_pseudo_refs(wt_id).await.map_err(|err| {
+                CliError::fatal(format!("failed to list pseudo-refs: {err}"))
+                    .with_stable_code(StableErrorCode::IoReadFailed)
+            })?
+        }
+    };
+    let mut out = Vec::with_capacity(rows.len());
+    for (name, raw_oid) in rows {
+        let oid = crate::internal::object_format::parse_repo_oid(&raw_oid).map_err(|err| {
+            CliError::fatal(format!(
+                "corrupt pseudo-ref '{name}' object id '{raw_oid}': {err}"
+            ))
+            .with_stable_code(StableErrorCode::RepoCorrupt)
+        })?;
+        out.push((name, oid));
+    }
+    Ok(out)
+}
+
+fn resolve_symref_target_info(
+    start: &str,
+    sym_map: &HashMap<String, String>,
+    direct_map: &HashMap<String, (String, String)>,
+) -> Option<(String, String, String)> {
+    let mut cur = sym_map.get(start)?.as_str();
+    let mut visited = HashSet::new();
+    visited.insert(start);
+    for _ in 0..32 {
+        if !visited.insert(cur) {
+            return None;
+        }
+        if let Some(next) = sym_map.get(cur) {
+            cur = next.as_str();
+            continue;
+        }
+        return direct_map
+            .get(cur)
+            .map(|(oid, objtype)| (cur.to_string(), oid.clone(), objtype.clone()));
+    }
+    None
+}
+
+/// Pathname-aware wildcard matching matching Git's `WM_PATHNAME` semantics for
+/// refname globs: `*` and `?` do not cross `/`, while `**` matches across `/`.
+fn wildcard_matches_pathname(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    fn rec(p: &[char], t: &[char], pi: usize, ti: usize, memo: &mut [Vec<Option<bool>>]) -> bool {
+        if let Some(cached) = memo[pi][ti] {
+            return cached;
+        }
+        let ans = if pi == p.len() {
+            ti == t.len()
+        } else if p[pi] == '*' {
+            let is_double = pi + 1 < p.len() && p[pi + 1] == '*';
+            if is_double {
+                // `**` matches zero or more chars including `/`.
+                rec(p, t, pi + 2, ti, memo) || (ti < t.len() && rec(p, t, pi, ti + 1, memo))
+            } else {
+                // Single `*` matches zero or more non-`/` chars.
+                rec(p, t, pi + 1, ti, memo)
+                    || (ti < t.len() && t[ti] != '/' && rec(p, t, pi, ti + 1, memo))
+            }
+        } else if p[pi] == '?' {
+            ti < t.len() && t[ti] != '/' && rec(p, t, pi + 1, ti + 1, memo)
+        } else {
+            ti < t.len() && p[pi] == t[ti] && rec(p, t, pi + 1, ti + 1, memo)
+        };
+        memo[pi][ti] = Some(ans);
+        ans
+    }
+    let mut memo = vec![vec![None; t.len() + 1]; p.len() + 1];
+    rec(&p, &t, 0, 0, &mut memo)
+}
+
 fn matches_ref_pattern(refname: &str, pattern: &str) -> bool {
-    refname == pattern || refname.ends_with(pattern) || refname.contains(pattern)
+    if pattern.contains('*') || pattern.contains('?') {
+        return wildcard_matches_pathname(pattern, refname);
+    }
+    if !refname.contains('/') || is_root_ref(pattern) {
+        return refname == pattern;
+    }
+    let trimmed = pattern.trim_end_matches('/');
+    if pattern == "refs" || pattern.starts_with("refs/") {
+        return refname == trimmed
+            || (!trimmed.is_empty() && refname.starts_with(&format!("{trimmed}/")));
+    }
+    refname == pattern
+        || (!trimmed.is_empty() && refname.starts_with(&format!("{trimmed}/")))
+        || refname.ends_with(pattern)
+        || refname.contains(pattern)
+}
+
+fn matches_exclude_pattern(refname: &str, pattern: &str) -> bool {
+    if pattern.contains('*') || pattern.contains('?') {
+        return wildcard_matches_pathname(pattern, refname);
+    }
+    if !refname.contains('/') || is_root_ref(pattern) {
+        return refname == pattern;
+    }
+    let trimmed = pattern.trim_end_matches('/');
+    refname == pattern
+        || (!trimmed.is_empty() && refname.starts_with(&format!("{trimmed}/")))
+        || refname.ends_with(pattern)
+        || refname.contains(pattern)
 }
 
 /// A date-based `--sort` key. `committerdate`/`authordate` use the (peeled)
@@ -866,6 +1305,15 @@ fn parse_deref_objecttype_sort_key(sort: &str) -> Option<bool> {
     }
 }
 
+/// Recognise the `type` (tag-header target type) sort key.
+fn parse_tag_header_type_sort_key(sort: &str) -> Option<bool> {
+    match sort.strip_prefix('-') {
+        Some("type") => Some(true),
+        _ if sort == "type" => Some(false),
+        _ => None,
+    }
+}
+
 /// Recognise the `*objectsize` (dereferenced object size) sort key.
 fn parse_deref_objectsize_sort_key(sort: &str) -> Option<bool> {
     match sort.strip_prefix('-') {
@@ -873,6 +1321,24 @@ fn parse_deref_objectsize_sort_key(sort: &str) -> Option<bool> {
         _ if sort == "*objectsize" => Some(false),
         _ => None,
     }
+}
+
+/// Sort entries by `type` (a tag object's recorded `type` header value, empty
+/// for non-tag objects); ties break by refname ascending even when reversed.
+fn sort_entries_by_tag_header_type(entries: &mut [RefEntry], reverse: bool) -> CliResult<()> {
+    let mut types: Vec<&'static str> = Vec::with_capacity(entries.len());
+    for entry in entries.iter() {
+        types.push(ref_tag_header_type(entry)?);
+    }
+    let mut order: Vec<usize> = (0..entries.len()).collect();
+    order.sort_by(|&a, &b| {
+        let primary = types[a].cmp(types[b]);
+        let primary = if reverse { primary.reverse() } else { primary };
+        primary.then_with(|| entries[a].refname.cmp(&entries[b].refname))
+    });
+    let reordered: Vec<RefEntry> = order.into_iter().map(|i| entries[i].clone()).collect();
+    entries.clone_from_slice(&reordered);
+    Ok(())
 }
 
 /// Sort entries by `*objecttype` (the type of the object an annotated tag
@@ -1024,6 +1490,31 @@ fn ref_deref_objectname(entry: &RefEntry) -> CliResult<String> {
     Ok(ref_deref_target(entry)?
         .map(|(hash, _)| hash.to_string())
         .unwrap_or_default())
+}
+
+/// Git's `%(type)`: for an annotated tag object, the value of its `type` header
+/// (`"commit"`, `"tree"`, `"blob"`, or `"tag"` for nested tags); empty for
+/// non-tag objects (commits, trees, blobs).
+fn ref_tag_header_type(entry: &RefEntry) -> CliResult<&'static str> {
+    if entry.objecttype != "tag" {
+        return Ok("");
+    }
+    let hash =
+        crate::internal::object_format::parse_repo_oid(&entry.objectname).map_err(|source| {
+            CliError::fatal(format!(
+                "ref '{}' has an invalid object id '{}': {source}",
+                entry.refname, entry.objectname
+            ))
+            .with_stable_code(StableErrorCode::RepoCorrupt)
+        })?;
+    let tag = load_object::<GitTag>(&hash).map_err(|source| {
+        CliError::fatal(format!(
+            "failed to read tag object {hash} for ref '{}': {source}",
+            entry.refname
+        ))
+        .with_stable_code(StableErrorCode::IoReadFailed)
+    })?;
+    Ok(object_type_name(tag.object_type))
 }
 
 /// Git's `%(*objecttype)`: the type of the object an annotated tag dereferences
@@ -1528,7 +2019,7 @@ fn render_output(
 pub(crate) fn validate_ref_format(format: &str) -> CliResult<()> {
     validate_contents_lines_atoms(format)?;
     let dummy_entry = direct_ref_entry("refs/tags/dummy".to_string(), "0".repeat(40), "commit");
-    const DUMMY_ATOMS: [(&str, &str); 37] = [
+    const DUMMY_ATOMS: [(&str, &str); 39] = [
         ("worktreepath", ""),
         ("raw:size", ""),
         ("raw", ""),
@@ -1542,6 +2033,8 @@ pub(crate) fn validate_ref_format(format: &str) -> CliResult<()> {
         ("*objectname", ""),
         ("*objecttype", ""),
         ("*objectsize", ""),
+        ("type", ""),
+        ("tag", ""),
         ("HEAD", ""),
         ("upstream:short", ""),
         ("upstream", ""),
@@ -1642,6 +2135,7 @@ async fn render_ref_entries_format_lines(
 ///
 /// When `detached_head_refname` is `Some(label)` and HEAD is detached, `%(HEAD)`
 /// marks the pseudo-entry whose `refname` equals `label` with `*` (BR-21).
+#[allow(dead_code)]
 pub(crate) async fn render_ref_format_lines(
     refs: &[(String, String)],
     format: &str,
@@ -1653,6 +2147,27 @@ pub(crate) async fn render_ref_format_lines(
         .iter()
         .map(|(refname, objectname)| {
             direct_ref_entry(refname.clone(), objectname.clone(), "commit")
+        })
+        .collect();
+    render_ref_entries_format_lines(&mut entries, format, color_enabled, detached_head_refname)
+        .await
+}
+
+/// Variant of [`render_ref_format_lines`] that preserves `%(symref)` targets
+/// for symbolic branch entries (e.g. `refs/heads/ref-to-branch` and
+/// `refs/remotes/<remote>/HEAD`, `RBT-11` / `#700`).
+pub(crate) async fn render_ref_format_lines_with_symrefs(
+    refs: &[(String, String, Option<String>)],
+    format: &str,
+    color_enabled: bool,
+    detached_head_refname: Option<&str>,
+) -> CliResult<Vec<String>> {
+    validate_ref_format(format)?;
+    let mut entries: Vec<RefEntry> = refs
+        .iter()
+        .map(|(refname, objectname, symref)| match symref {
+            Some(target) => symbolic_ref_entry(refname.clone(), target.clone(), objectname.clone()),
+            None => direct_ref_entry(refname.clone(), objectname.clone(), "commit"),
         })
         .collect();
     render_ref_entries_format_lines(&mut entries, format, color_enabled, detached_head_refname)
@@ -1717,6 +2232,12 @@ fn render_format(
         String::new()
     };
     let deref_objectname_short: String = deref_objectname.chars().take(7).collect();
+    // `%(type)`: tag-header target type (`""` for non-tag objects); computed lazily.
+    let tag_header_type = if format.contains("%(type)") {
+        ref_tag_header_type(entry)?
+    } else {
+        ""
+    };
     // `%(*objecttype)` / `%(*objectsize)`: the type / byte size of the object an
     // annotated tag dereferences to (empty for non-tag refs); computed lazily.
     let deref_objecttype = if format.contains("%(*objecttype)") {
@@ -1754,7 +2275,7 @@ fn render_format(
     // Commit-field atoms (`%(subject)`, author/committer name+email) require
     // loading the ref's object. Load it once, only when at least one such atom
     // is present, to avoid extra object reads.
-    const COMMIT_FIELD_ATOMS: [&str; 19] = [
+    const COMMIT_FIELD_ATOMS: [&str; 20] = [
         "%(subject)",
         "%(contents)",
         "%(contents:subject)",
@@ -1774,6 +2295,7 @@ fn render_format(
         "%(parent)",
         "%(parent:short)",
         "%(numparent)",
+        "%(tag)",
     ];
     // Date `:<format>` modifiers (e.g. `%(committerdate:iso)`) and bare
     // `%(creatordate)` also need the loaded object but are not exact members of
@@ -1786,7 +2308,9 @@ fn render_format(
     ];
     let needs_fields = COMMIT_FIELD_ATOMS.iter().any(|a| format.contains(a))
         || DATE_ATOM_PREFIXES.iter().any(|p| format.contains(p))
-        || format.contains("%(contents:lines=");
+        || format.contains("%(contents:lines=")
+        || format.contains("%(trailers")
+        || format.contains("%(contents:trailers");
     let fields = if needs_fields {
         commit_fields_for(entry)
     } else {
@@ -1810,7 +2334,7 @@ fn render_format(
     // Atom name (inside `%(...)`) -> value. Single-pass substitution below
     // writes each value literally, so a value containing `%(` is never
     // re-parsed as an atom and never trips the unknown-atom check.
-    let atoms: [(&str, &str); 37] = [
+    let atoms: [(&str, &str); 39] = [
         ("worktreepath", worktreepath.as_str()),
         ("raw:size", raw_size.as_str()),
         ("raw", raw.as_str()),
@@ -1824,6 +2348,8 @@ fn render_format(
         ("*objectname", deref_objectname.as_str()),
         ("*objecttype", deref_objecttype.as_str()),
         ("*objectsize", deref_objectsize.as_str()),
+        ("type", tag_header_type),
+        ("tag", fields.tag_name.as_str()),
         ("HEAD", head_marker),
         ("upstream:short", upstream_short),
         ("upstream", upstream),
@@ -2079,6 +2605,14 @@ fn render_fragment_inner(
         } else if let Some(raw) = token.strip_prefix("contents:lines=") {
             let nlines = parse_contents_lines_arg(raw)?;
             let value = format_contents_lines(contents_for_lines, nlines);
+            push_field(&mut out, &value, quote);
+        } else if let Some(opts_str) = strip_trailers_atom(token) {
+            let parsed = parse_trailers_options(opts_str)?;
+            let value = if validate_only {
+                String::new()
+            } else {
+                format_trailers_atom(contents_for_lines, &parsed)
+            };
             push_field(&mut out, &value, quote);
         } else if let Some(value) = date_atom_value(token, date_ctx) {
             push_field(&mut out, &value, quote);
@@ -2389,6 +2923,230 @@ fn format_contents_lines(contents: &str, nlines: u32) -> String {
     out
 }
 
+/// Extract the option substring from a `%(trailers[:opts])` or
+/// `%(contents:trailers[:opts])` atom token.
+fn strip_trailers_atom(token: &str) -> Option<&str> {
+    if token == "trailers" || token == "contents:trailers" {
+        Some("")
+    } else if let Some(opts) = token.strip_prefix("trailers:") {
+        Some(opts)
+    } else {
+        token.strip_prefix("contents:trailers:")
+    }
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct TrailersOptions {
+    only: bool,
+    unfold: bool,
+    value_only: bool,
+    key_only: bool,
+    keys: Vec<String>,
+    separator: Option<String>,
+    key_value_separator: Option<String>,
+}
+
+fn unknown_trailers_arg_error(arg: &str) -> CliError {
+    CliError::fatal(format!("unknown %(trailers) argument: {arg}"))
+        .with_stable_code(StableErrorCode::CliInvalidArguments)
+        .with_exit_code(128)
+}
+
+fn parse_trailer_bool(val: &str, raw_part: &str) -> CliResult<bool> {
+    match val.to_ascii_lowercase().as_str() {
+        "true" | "yes" | "on" | "1" => Ok(true),
+        "false" | "no" | "off" | "0" => Ok(false),
+        _ => Err(unknown_trailers_arg_error(raw_part)),
+    }
+}
+
+fn decode_hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Expand `%xHH` hex byte escapes in `separator=` / `key_value_separator=`,
+/// matching Git's `strbuf_expand_literal_cb` used by `%(trailers:...)`.
+fn decode_trailer_separator(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 3 < bytes.len()
+            && bytes[i + 1] == b'x'
+            && let (Some(hi), Some(lo)) = (
+                decode_hex_nibble(bytes[i + 2]),
+                decode_hex_nibble(bytes[i + 3]),
+            )
+        {
+            out.push((hi << 4) | lo);
+            i += 4;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out)
+        .unwrap_or_else(|err| String::from_utf8_lossy(&err.into_bytes()).into_owned())
+}
+
+fn parse_trailers_options(opts: &str) -> CliResult<TrailersOptions> {
+    let mut parsed = TrailersOptions::default();
+    if opts.is_empty() {
+        return Ok(parsed);
+    }
+    for part in opts.split(',') {
+        if part == "only" {
+            parsed.only = true;
+        } else if let Some(val) = part.strip_prefix("only=") {
+            parsed.only = parse_trailer_bool(val, part)?;
+        } else if part == "unfold" {
+            parsed.unfold = true;
+        } else if let Some(val) = part.strip_prefix("unfold=") {
+            parsed.unfold = parse_trailer_bool(val, part)?;
+        } else if part == "valueonly" {
+            parsed.value_only = true;
+        } else if let Some(val) = part.strip_prefix("valueonly=") {
+            parsed.value_only = parse_trailer_bool(val, part)?;
+        } else if part == "keyonly" {
+            parsed.key_only = true;
+        } else if let Some(val) = part.strip_prefix("keyonly=") {
+            parsed.key_only = parse_trailer_bool(val, part)?;
+        } else if let Some(raw_key) = part.strip_prefix("key=") {
+            let trimmed = raw_key.trim_end_matches(':').trim_end_matches([' ', '\t']);
+            if trimmed.is_empty() {
+                return Err(unknown_trailers_arg_error(part));
+            }
+            parsed.keys.push(trimmed.to_string());
+        } else if let Some(raw_sep) = part.strip_prefix("separator=") {
+            parsed.separator = Some(decode_trailer_separator(raw_sep));
+        } else if let Some(raw_sep) = part.strip_prefix("key_value_separator=") {
+            parsed.key_value_separator = Some(decode_trailer_separator(raw_sep));
+        } else {
+            return Err(unknown_trailers_arg_error(part));
+        }
+    }
+    Ok(parsed)
+}
+
+fn split_raw_trailer_line(line: &str) -> Option<(&str, &str)> {
+    let mut key_end = 0;
+    for (idx, c) in line.char_indices() {
+        if c.is_ascii_alphanumeric() || c == '-' {
+            key_end = idx + c.len_utf8();
+        } else {
+            break;
+        }
+    }
+    if key_end == 0 {
+        return None;
+    }
+    let after_ws = line[key_end..].trim_start_matches([' ', '\t']);
+    let value = after_ws.strip_prefix(':')?;
+    Some((&line[..key_end], value.trim()))
+}
+
+enum TrailerBlockItem<'a> {
+    Trailer {
+        key: &'a str,
+        first_value: &'a str,
+        continuations: Vec<&'a str>,
+    },
+    NonTrailer(&'a str),
+}
+
+/// Format RFC822 trailers extracted from an unsigned commit or annotated tag
+/// message for `%(trailers[:opts])`, reusing `trailer::trailer_block` for
+/// Git-exact trailer block qualification.
+fn format_trailers_atom(unsigned_message: &str, opts: &TrailersOptions) -> String {
+    let Some(raw_lines) = crate::internal::log::trailer::trailer_block(unsigned_message) else {
+        return String::new();
+    };
+    let mut items: Vec<TrailerBlockItem<'_>> = Vec::with_capacity(raw_lines.len());
+    for line in &raw_lines {
+        if line.starts_with(' ') || line.starts_with('\t') {
+            if let Some(TrailerBlockItem::Trailer { continuations, .. }) = items.last_mut() {
+                continuations.push(line.as_str());
+            } else {
+                items.push(TrailerBlockItem::NonTrailer(line.as_str()));
+            }
+        } else if let Some((key, first_value)) = split_raw_trailer_line(line.as_str()) {
+            items.push(TrailerBlockItem::Trailer {
+                key,
+                first_value,
+                continuations: Vec::new(),
+            });
+        } else {
+            items.push(TrailerBlockItem::NonTrailer(line.as_str()));
+        }
+    }
+
+    let mut emitted: Vec<String> = Vec::new();
+    for item in items {
+        match item {
+            TrailerBlockItem::NonTrailer(line) => {
+                if !opts.only && opts.keys.is_empty() {
+                    emitted.push(line.to_string());
+                }
+            }
+            TrailerBlockItem::Trailer {
+                key,
+                first_value,
+                continuations,
+            } => {
+                if !opts.keys.is_empty() && !opts.keys.iter().any(|k| key.eq_ignore_ascii_case(k)) {
+                    continue;
+                }
+                let mut value = first_value.to_string();
+                if opts.unfold {
+                    for cont in continuations {
+                        let frag = cont.trim();
+                        if !frag.is_empty() {
+                            if !value.is_empty() {
+                                value.push(' ');
+                            }
+                            value.push_str(frag);
+                        }
+                    }
+                } else {
+                    for cont in continuations {
+                        value.push('\n');
+                        value.push_str(cont);
+                    }
+                }
+                let rendered = if opts.key_only && opts.value_only {
+                    String::new()
+                } else if opts.key_only {
+                    key.to_string()
+                } else if opts.value_only {
+                    value
+                } else if let Some(kv_sep) = opts.key_value_separator.as_deref() {
+                    format!("{key}{kv_sep}{value}")
+                } else if value.is_empty() {
+                    format!("{key}:")
+                } else {
+                    format!("{key}: {value}")
+                };
+                emitted.push(rendered);
+            }
+        }
+    }
+
+    if emitted.is_empty() {
+        return String::new();
+    }
+    if let Some(sep) = opts.separator.as_deref() {
+        emitted.join(sep)
+    } else {
+        format!("{}\n", emitted.join("\n"))
+    }
+}
+
 /// Commit-field atom values for one ref. `author_*`/`committer_*` are populated
 /// only for refs pointing directly at a commit (empty for annotated tags, which
 /// carry a tagger rather than an author, and for trees/blobs); `subject` is the
@@ -2431,6 +3189,9 @@ struct CommitFields {
     parent_short: String,
     /// `%(numparent)`: the commit's parent count (empty for a non-commit).
     numparent: String,
+    /// `%(tag)`: the annotated tag object's `tag` header value (empty for
+    /// lightweight tags and non-tag refs).
+    tag_name: String,
 }
 
 /// Load the ref's object (once) and extract its commit-field atom values.
@@ -2496,6 +3257,7 @@ fn commit_fields_for(entry: &RefEntry) -> CommitFields {
                     tagger_date: format_timestamp_with(t.tagger.timestamp as i64, ""),
                     tagger_ts: Some(t.tagger.timestamp as i64),
                     creator_ts: Some(t.tagger.timestamp as i64),
+                    tag_name: t.tag_name.clone(),
                     ..CommitFields::default()
                 }
             }
@@ -2738,10 +3500,20 @@ fn message_body(message: &str) -> String {
 }
 
 /// The `:short` form of a ref name: strip the well-known namespace prefix
-/// (`refs/heads/`, `refs/tags/`, `refs/remotes/`), falling back to stripping a
-/// leading `refs/`, otherwise the name unchanged.
+/// (`refs/heads/`, `refs/tags/`, `refs/remotes/`), shorten
+/// `refs/remotes/<remote>/HEAD` to `<remote>` (matching Git's
+/// `shorten_unambiguous_ref`), falling back to stripping a leading `refs/`,
+/// otherwise returning the name unchanged.
 fn short_refname(refname: &str) -> String {
-    for prefix in ["refs/heads/", "refs/tags/", "refs/remotes/"] {
+    if let Some(rest) = refname.strip_prefix("refs/remotes/") {
+        if let Some(remote) = rest.strip_suffix("/HEAD")
+            && !remote.is_empty()
+        {
+            return remote.to_string();
+        }
+        return rest.to_string();
+    }
+    for prefix in ["refs/heads/", "refs/tags/"] {
         if let Some(rest) = refname.strip_prefix(prefix) {
             return rest.to_string();
         }
@@ -2935,7 +3707,8 @@ mod contents_lines_tests {
     #[test]
     fn validate_ref_format_rejects_unknown_atoms() {
         assert!(
-            super::validate_ref_format("%(refname:short) %(objecttype) %(*objecttype)").is_ok()
+            super::validate_ref_format("%(refname:short) %(objecttype) %(*objecttype) %(tag)")
+                .is_ok()
         );
         assert!(
             super::validate_ref_format(
@@ -2943,12 +3716,64 @@ mod contents_lines_tests {
             )
             .is_ok()
         );
-        let err = super::validate_ref_format("%(trailers)").unwrap_err();
-        assert_eq!(err.exit_code(), 129);
-        assert_eq!(err.message(), "unsupported for-each-ref format atom");
+        assert!(super::validate_ref_format("%(trailers)").is_ok());
+        assert!(
+            super::validate_ref_format(
+                "%(trailers:only,unfold,valueonly,key=Signed-off-by,separator=%x2c )"
+            )
+            .is_ok()
+        );
+        assert!(super::validate_ref_format("%(trailers:keyonly,key_value_separator=%x3d)").is_ok());
+        assert!(super::validate_ref_format("%(contents:trailers:only)").is_ok());
+        let bad_trailer = super::validate_ref_format("%(trailers:bogus)").unwrap_err();
+        assert_eq!(bad_trailer.exit_code(), 128);
+        assert_eq!(bad_trailer.message(), "unknown %(trailers) argument: bogus");
         let err2 = super::validate_ref_format("%(no_such_atom)").unwrap_err();
         assert_eq!(err2.exit_code(), 129);
         assert_eq!(err2.message(), "unsupported for-each-ref format atom");
+    }
+
+    #[test]
+    fn format_trailers_atom_matches_git_options() {
+        let msg = "subject\n\nbody\n\nSigned-off-by: Alice <a@b>\nReviewed-by: Bob\n  continued\nnon-trailer line\nAcked-by: Carol <c@d>\n";
+        let default_opts = super::parse_trailers_options("").unwrap();
+        assert_eq!(
+            super::format_trailers_atom(msg, &default_opts),
+            "Signed-off-by: Alice <a@b>\nReviewed-by: Bob\n  continued\nnon-trailer line\nAcked-by: Carol <c@d>\n"
+        );
+
+        let only_unfold = super::parse_trailers_options("only,unfold").unwrap();
+        assert_eq!(
+            super::format_trailers_atom(msg, &only_unfold),
+            "Signed-off-by: Alice <a@b>\nReviewed-by: Bob continued\nAcked-by: Carol <c@d>\n"
+        );
+
+        let filtered = super::parse_trailers_options(
+            "key=reviewed-by:,key=signed-off-by,unfold,valueonly,separator=%x2c ",
+        )
+        .unwrap();
+        assert_eq!(
+            super::format_trailers_atom(msg, &filtered),
+            "Alice <a@b>, Bob continued"
+        );
+
+        let key_only = super::parse_trailers_options("only,keyonly,separator=%x2c").unwrap();
+        assert_eq!(
+            super::format_trailers_atom(msg, &key_only),
+            "Signed-off-by,Reviewed-by,Acked-by"
+        );
+
+        let custom_kv =
+            super::parse_trailers_options("only,unfold,key_value_separator=%x3d").unwrap();
+        assert_eq!(
+            super::format_trailers_atom(msg, &custom_kv),
+            "Signed-off-by=Alice <a@b>\nReviewed-by=Bob continued\nAcked-by=Carol <c@d>\n"
+        );
+
+        assert_eq!(
+            super::format_trailers_atom("single paragraph only", &default_opts),
+            ""
+        );
     }
 
     #[test]

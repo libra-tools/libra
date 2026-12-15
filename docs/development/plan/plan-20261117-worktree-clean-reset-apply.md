@@ -1386,7 +1386,7 @@ PY
 - [x] AC2：detached HEAD 时 `libra reset main` 结果同 AC1。（`reset_main_branch_succeeds` / `restore_source_main_succeeds`）
 - [x] AC3：当前在分支上时，`libra reset --hard main` 使 HEAD、索引与工作区完全匹配 `main` 树。（`reset_main_branch_succeeds` / `restore_source_main_succeeds`）
 - [x] AC4：detached HEAD 时 `libra reset --hard main` 结果同 AC3。（`reset_main_branch_succeeds` / `restore_source_main_succeeds`）
-- [ ] AC5：（仅 Unix：上游前置含符号链接提交）上游 `t6415#15`（`TC-1926`，以 `reset --hard main` 建立前置后的 `merge -s recursive` 冲突保护）等价场景通过。
+- [x] AC5：（仅 Unix：上游前置含符号链接提交）上游 `t6415#15`（`TC-1926`，以 `reset --hard main` 建立前置后的 `merge -s recursive` 冲突保护）等价场景通过。（2026-12-05 Wave AB `GAW-13` `reset_hard_main_t6415_merge_keeps_untracked` 通过）
 - [ ] AC6：上游 `t4108#17`（`TC-1186`）以 `reset --hard main` 开头的完整流程通过（消费 `WC-09a`）。
 - [x] AC7：`libra restore --source=main <path>` 成功恢复该路径。（`reset_main_branch_succeeds` / `restore_source_main_succeeds`）
 - [x] AC8：`internal::branch::tests::is_locked_revision_strips_suffixes` 改为断言 `main` 与 `main~1` 不再锁定，而 `traces`、`agent-traces`、`intent` 及其 `~`/`^`/`@` 后缀仍锁定。（`reset_main_branch_succeeds` / `restore_source_main_succeeds`）
@@ -1406,7 +1406,7 @@ PY
 
 **Verification:**
 - [x] 具名测试：`source .env.test && cargo nextest run --test command_test -E 'test(=command::reset_test::reset_main_branch_succeeds)'` (new)（通过）（按「验证执行协议」第 1–4 条；覆盖 AC1–AC4）
-- [ ] 具名测试（仅 Unix）：`source .env.test && cargo nextest run --test command_test -E 'test(=command::reset_test::reset_hard_main_t6415_merge_keeps_untracked)'` (new)（按「验证执行协议」第 1–4 条与第 8 条；覆盖 AC5）
+- [x] 具名测试（仅 Unix）：`source .env.test && cargo nextest run --test command_test -E 'test(=command::reset_test::reset_hard_main_t6415_merge_keeps_untracked)'` (new)（Wave AB `GAW-13` 双后端通过；覆盖 AC5）
 - [ ] 具名测试：`source .env.test && cargo nextest run --test command_test -E 'test(=command::reset_test::reset_hard_main_t4108_binary_threeway)'` (new)（按「验证执行协议」第 1–4 条；覆盖 AC6）
 - [x] 具名测试：`source .env.test && cargo nextest run --test command_test -E 'test(=command::restore_test::restore_source_main_succeeds)'` (new)（通过）（按「验证执行协议」第 1–4 条；覆盖 AC7）
 - [x] 具名测试：`source .env.test && cargo nextest run --lib -E 'test(=internal::branch::tests::is_locked_revision_strips_suffixes)'`（通过）（按「验证执行协议」第 1–4 条；覆盖 AC8；既有测试按 ADR-WC-01 修改）

@@ -4857,15 +4857,12 @@ mod tests {
             None,
             "rejected restore must not write partial regular refs into Redb store"
         );
-        assert_eq!(
+        assert!(
             git_store
-                .get_ref(&RefKey::RemoteBranch {
-                    remote: "origin".to_string(),
-                    name: "refs/namespaces/ns/refs/heads/main".to_string(),
-                })
+                .list_refs(None)
                 .await
-                .expect("get remote ref"),
-            None,
+                .expect("list refs")
+                .is_empty(),
             "malformed namespaced ref must never be installed as a remote branch in Redb"
         );
     }

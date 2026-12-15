@@ -47,6 +47,7 @@
 
 - 2026-07-02（`lore.md` Phase 0 / 0.7）：滚动日志 + `logfile info`；新增
   `tracing-appender` 依赖与 `utils::log_config` 模块。
+- 2026-12-08 Wave AH（`GIC-06` / `#663`）：补齐 `LIBRA_TRACE`/`GIT_TRACE` 完整参数追踪、密钥脱敏、`run_command`/`exec`、`0o600` `O_NOFOLLOW` 文件落盘与跨进程继承。
 
 ## 当前状态
 

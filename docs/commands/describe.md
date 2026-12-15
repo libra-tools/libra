@@ -324,3 +324,7 @@ search, but this has not been a problem in practice.
 | `--contains` target has no descendant tag | `LBR-REPO-003` | 128 |
 | `--long --abbrev=0` | `LBR-CLI-002` | 129 |
 | Failed to read refs or objects | `LBR-IO-001` / `LBR-REPO-002` | 128 |
+
+## Wave AD Notes (`LSD-02`)
+
+- `libra describe --all --match <pattern>` matches candidate refs with Git wildmatch and excludes refs outside tags, local branches, and remote-tracking branches (`TC-1035` / `TC-1040`; `LSD-02`).

@@ -7,11 +7,7 @@ use std::{
 };
 
 use async_trait::async_trait;
-use git_internal::{
-    errors::GitError,
-    hash::{HashKind, ObjectHash},
-    internal::object::types::ObjectType,
-};
+use git_internal::{errors::GitError, hash::ObjectHash, internal::object::types::ObjectType};
 use lru_mem::{HeapSize, LruCache};
 
 use super::{EvictReport, EvictRequest, Storage, local::LocalStorage, remote::RemoteStorage};
@@ -45,29 +41,17 @@ pub fn verify_fetched_object(
     let type_bytes = obj_type.to_data().map_err(|e| {
         GitError::InvalidObjectInfo(format!("unknown object type for fetched object: {e}"))
     })?;
-    // Reframe as a git object: "<type> <len>\0<content>".
-    let mut framed = Vec::with_capacity(type_bytes.len() + data.len() + 24);
-    framed.extend_from_slice(&type_bytes);
-    framed.push(b' ');
-    framed.extend_from_slice(data.len().to_string().as_bytes());
-    framed.push(0);
-    framed.extend_from_slice(data);
-
-    let computed = match expected.kind() {
-        HashKind::Sha1 => {
-            use sha1::{Digest, Sha1};
-            ObjectHash::Sha1(Sha1::digest(&framed).into())
-        }
-        HashKind::Sha256 => {
-            use sha2::{Digest, Sha256};
-            ObjectHash::Sha256(Sha256::digest(&framed).into())
-        }
-        HashKind::Blake3 => {
-            let mut hasher = git_internal::utils::HashAlgorithm::new_for_kind(HashKind::Blake3);
-            hasher.update(&framed);
-            hasher.finalize_object_hash()
-        }
-    };
+    // Hash "<type> <len>\0<content>" incrementally in place without allocating a
+    // framed buffer copy.
+    let mut len_buf = [0u8; 24];
+    let len_bytes = format_usize_decimal(data.len(), &mut len_buf);
+    let mut hasher = git_internal::utils::HashAlgorithm::new_for_kind(expected.kind());
+    hasher.update(&type_bytes);
+    hasher.update(b" ");
+    hasher.update(len_bytes);
+    hasher.update(b"\0");
+    hasher.update(data);
+    let computed = hasher.finalize_object_hash();
 
     if &computed == expected {
         Ok(())
@@ -76,6 +60,19 @@ pub fn verify_fetched_object(
             "remote object {expected} failed integrity check: {obj_type} payload hashes to {computed}"
         )))
     }
+}
+
+fn format_usize_decimal(mut value: usize, buf: &mut [u8; 24]) -> &[u8] {
+    let mut pos = buf.len();
+    loop {
+        pos -= 1;
+        buf[pos] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    &buf[pos..]
 }
 
 /// Wrapper for cached file to handle deletion on eviction
@@ -795,6 +792,7 @@ impl Storage for TieredStorage {
 mod tests {
     use std::io::Write;
 
+    use git_internal::hash::HashKind;
     use serial_test::serial;
     use tempfile::tempdir;
 
@@ -846,6 +844,24 @@ mod tests {
 
         assert!(verify_fetched_object(&expected, ObjectType::Blob, data).is_ok());
         assert!(verify_fetched_object(&expected, ObjectType::Blob, b"tampered").is_err());
+    }
+
+    #[test]
+    fn verify_fetched_object_matches_and_mismatches_blake3() {
+        use git_internal::hash::set_hash_kind_for_test;
+
+        let data = b"hello blake3 libra";
+        let expected_blake3 = {
+            let _guard = set_hash_kind_for_test(HashKind::Blake3);
+            ObjectHash::from_type_and_data(ObjectType::Blob, data)
+        };
+        assert!(matches!(expected_blake3, ObjectHash::Blake3(_)));
+
+        // Verify both under ambient BLAKE3 and under ambient SHA-1 (worker thread default).
+        let _ambient_sha1 = set_hash_kind_for_test(HashKind::Sha1);
+        assert!(verify_fetched_object(&expected_blake3, ObjectType::Blob, data).is_ok());
+        assert!(verify_fetched_object(&expected_blake3, ObjectType::Blob, b"tampered").is_err());
+        assert!(verify_fetched_object(&expected_blake3, ObjectType::Commit, data).is_err());
     }
 
     /// Regression: `ClientStorage::get` runs the tiered fetch on a spawned

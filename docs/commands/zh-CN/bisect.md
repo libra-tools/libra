@@ -449,3 +449,6 @@ Bisect 会话可能跨越数小时或数天，因为用户要测试每个候选�
 | `LBR-BISECT-001` | 在没有 bisect 会话时调用 `bad`、`good`、`skip`、`log`、`view`、`run` 或 `terms`（`NOT_IN_BISECT`）；exit 128。没有会话的 `reset` 不是错误：它输出 `We are not bisecting.` 并 exit 0。 |
 | `LBR-BISECT-002` | `bisect run` 命令退出码 >= 128 或被信号杀死（`BISECT_RUN_FAILED`） |
 | `LBR-BISECT-003` | `bisect run` 因没有候选提交而无法推进（`BISECT_NO_CANDIDATES`） |
+## Wave AE 补充说明（`CSN-02`）
+
+- `libra bisect visualize` / `libra bisect view` 支持将附加参数（如 `-p -- <path>`，含破折号开头或带空格的 pathspec）透传至底层日志查看器（关闭 `DEFER-CS-02`）。

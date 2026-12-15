@@ -2104,6 +2104,54 @@ impl CaptureStore for SqliteCaptureStore {
         rows.iter().map(decode_agent_session).collect()
     }
 
+    async fn list_sessions_page(
+        &self,
+        agent_kind: Option<&str>,
+        state: Option<&str>,
+        cursor: Option<(i64, &str)>,
+        limit: usize,
+    ) -> StorageResult<Vec<AgentSessionRecord>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut sql = String::from(
+            "SELECT session_id, agent_kind, provider_session_id, thread_id, state, \
+                    working_dir, worktree_id, parent_commit, parent_session_id, \
+                    metadata_json, redaction_report, started_at, last_event_at, stopped_at, \
+                    schema_version, sync_revision, repo_id, workspace_id, workspace_fence, \
+                    scope_state \
+             FROM agent_session WHERE 1=1",
+        );
+        let mut values: Vec<Value> = Vec::new();
+        if let Some(agent) = agent_kind {
+            sql.push_str(" AND agent_kind = ?");
+            values.push(agent.into());
+        }
+        if let Some(st) = state {
+            sql.push_str(" AND state = ?");
+            values.push(st.into());
+        }
+        if let Some((cursor_ts, cursor_id)) = cursor {
+            sql.push_str(" AND (started_at < ? OR (started_at = ? AND session_id > ?))");
+            values.push(cursor_ts.into());
+            values.push(cursor_ts.into());
+            values.push(cursor_id.into());
+        }
+        sql.push_str(" ORDER BY started_at DESC, session_id ASC LIMIT ?");
+        values.push((i64::try_from(limit).unwrap_or(i64::MAX)).into());
+
+        let rows = self
+            .conn
+            .query_all_raw(Statement::from_sql_and_values(
+                self.conn.get_database_backend(),
+                sql,
+                values,
+            ))
+            .await
+            .map_err(|err| map_sqlite_db_err(DatabaseRole::Capture, "list sessions page", err))?;
+        rows.iter().map(decode_agent_session).collect()
+    }
+
     async fn list_sessions_for_memory(&self) -> StorageResult<Vec<AgentSessionMemoryRecord>> {
         let rows = self
             .conn
@@ -2267,6 +2315,49 @@ impl CaptureStore for SqliteCaptureStore {
             .await
             .map_err(|err| {
                 map_sqlite_db_err(DatabaseRole::Capture, "list checkpoints by session", err)
+            })?;
+        rows.iter().map(decode_agent_checkpoint).collect()
+    }
+
+    async fn list_checkpoints_page(
+        &self,
+        session_id: Option<&str>,
+        cursor: Option<(i64, &str)>,
+        limit: usize,
+    ) -> StorageResult<Vec<AgentCheckpointRecord>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut sql = String::from(
+            "SELECT checkpoint_id, session_id, parent_checkpoint_id, scope, parent_commit, \
+                    tree_oid, metadata_blob_oid, traces_commit, tool_use_id, \
+                    subagent_session_id, description, created_at, sync_revision \
+             FROM agent_checkpoint WHERE 1=1",
+        );
+        let mut values: Vec<Value> = Vec::new();
+        if let Some(sid) = session_id {
+            sql.push_str(" AND session_id = ?");
+            values.push(sid.into());
+        }
+        if let Some((cursor_ts, cursor_id)) = cursor {
+            sql.push_str(" AND (created_at < ? OR (created_at = ? AND checkpoint_id > ?))");
+            values.push(cursor_ts.into());
+            values.push(cursor_ts.into());
+            values.push(cursor_id.into());
+        }
+        sql.push_str(" ORDER BY created_at DESC, checkpoint_id ASC LIMIT ?");
+        values.push((i64::try_from(limit).unwrap_or(i64::MAX)).into());
+
+        let rows = self
+            .conn
+            .query_all_raw(Statement::from_sql_and_values(
+                self.conn.get_database_backend(),
+                sql,
+                values,
+            ))
+            .await
+            .map_err(|err| {
+                map_sqlite_db_err(DatabaseRole::Capture, "list checkpoints page", err)
             })?;
         rows.iter().map(decode_agent_checkpoint).collect()
     }

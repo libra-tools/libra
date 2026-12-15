@@ -76,3 +76,7 @@ libra --json logfile info
 ## 与 Git 对比
 
 Git 没有等价命令；这是 Libra 的诊断扩展（类似 Lore 的 `logfile`），在 [`COMPATIBILITY.md`](../../../COMPATIBILITY.md) 中分类为 `intentionally-different`。
+
+## Wave AH 补充说明（`GIC-06`）
+
+- **完整 `LIBRA_TRACE` / `GIT_TRACE` 兼容（`#663`）**：`LIBRA_TRACE`（优先于 `GIT_TRACE`）支持 Git shell 引号 `trace: built-in:` 参数输出（含密钥/URL/查询参数脱敏）、`trace: run_command:`/`trace: exec:` 子进程追踪、跨进程环境继承、`O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC` `0o600` 文件落盘及并行 `fetch` 任务追踪（`t3701#73`、`TC-0038..TC-0042`）。

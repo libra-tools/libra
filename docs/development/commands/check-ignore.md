@@ -62,4 +62,5 @@
 
 - 2026-11-23（PM-20 / #1035）：新增前置校验——`-z` 需 `--stdin`、`--quiet` 多路径或与 `-v` 同用均 `LBR-CLI-002`；退出码在 `-v` 下改为「任一路径有命中规则」（含否定规则，`entry.source.is_some()`），`--quiet` 保持仅按 ignored 判定；既有 `z_uses_nul_delimiters` 改为经 `--stdin` + NUL 输入。回归：`check_ignore_quiet_and_argument_rules`（AC1–AC7）；`check_ignore_test` 15/15。
 
-- 2026-11-23（PM-31 / #1035）：`--stdin` 改为 `stream_stdin` 流式路径（逐行/逐 NUL 记录读取，逐条 `write_entry` + `flush`；`--json` 仍走缓冲路径）；新增 `unquote_c_style`（`\a\b\f\n\r\t\v\\\"` 与八进制，非法输入 `LBR-CLI-002`）与 `quote_c_style`（仅在含空白/引号/反斜杠/控制字符时加引号）；`-z -v` 输出四列各自 NUL 字段；渲染统一走 `write_entry`。回归：`check_ignore_stdin_streams_each_line`（AC1–AC2）、`check_ignore_stdin_c_quoting`（AC3–AC7）；`check_ignore_test` 17/17。
+- 2026-11-23（PM-31 / #1035）：`--stdin` 改为 `stream_stdin` 流式路径（逐行/逐 NUL 记录读取，逐条 `write_entry` + `flush`；`--json` 仍走缓冲路径）；新增 `unquote_c_style`（`\a\b\f\n\r\t\v\\\"` 与八进制，非法输入 `LBR-CLI-002`）与 `quote_c_style`；`-z -v` 输出四列各自 NUL 字段；渲染统一走 `write_entry`。回归：`check_ignore_stdin_streams_each_line`（AC1–AC2）、`check_ignore_stdin_c_quoting`（AC3–AC7）；`check_ignore_test` 17/17。
+- 2026-12-05（PLM-12 / #1035，Wave AA）：修复 `quote_c_style` 将 `ch <= ' '` 改为 `ch < ' '`（普通 ASCII 空格不再加双引号，且遵循 `core.quotePath`）；`--quiet` 多路径改输出 Git 精确诊断 `fatal: --quiet is only valid with a single pathname`（exit 128 / `LBR-CLI-002`），补全 `PM-20`/`PM-31` 回归断言。
