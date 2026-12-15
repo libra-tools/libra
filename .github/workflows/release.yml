@@ -14,6 +14,10 @@ env:
 jobs:
   build-and-upload:
     runs-on: ${{ matrix.target.runner }}
+    env:
+      # Override .cargo/config.toml's 16 GiB [build] jobs = 2 guardrail on
+      # GitHub-hosted release runners so dual-channel builds keep full speed.
+      CARGO_BUILD_JOBS: ${{ vars.LIBRA_CARGO_BUILD_JOBS || '4' }}
     permissions:
       contents: read
       id-token: write # only to obtain short-term upload URLs from the broker
