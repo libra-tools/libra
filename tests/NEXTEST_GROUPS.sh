@@ -81,7 +81,9 @@ emit() {
     printf '%s\n' "# plan-20260827 NP-01 / ADR-NP-01: union external-resource mutual-exclusion group."
     printf '%s\n' "# plan-20260827 NP-02: profiles carry runner behavior only (groups/threads/junit/timeouts);"
     printf '%s\n' "# Cargo features and env always travel with the command line."
+    printf '%s\n' "# plan-20261204 MEM16-01: default test-threads = 4 caps 16 GiB RAM test concurrency (override with --test-threads)."
     printf '\n%s\n%s\n' "[test-groups.external]" "max-threads = 1"
+    printf '\n%s\n%s\n' "[profile.default]" "test-threads = 4"
     printf '\n%s\n%s\n' "[profile.default.junit]" 'path = "junit.xml"'
     LC_ALL=C sort "$TMP" | while IFS="$(printf '\t')" read -r kind name; do
         printf '\n%s\n' "[[profile.default.overrides]]"
