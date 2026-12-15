@@ -16,7 +16,7 @@ use libra::{
 use serial_test::serial;
 
 use super::{
-    assert_cli_success, configure_identity_via_cli, create_committed_repo_via_cli,
+    assert_cli_success, configure_identity_via_cli, create_committed_repo_via_cli, fixture_cache,
     init_repo_via_cli, parse_cli_error_stderr, parse_json_stdout, run_libra_command,
     run_libra_command_with_env, run_libra_command_with_stdin, run_libra_command_with_stdin_and_env,
 };
@@ -2877,6 +2877,14 @@ fn test_merge_conflict_is_line_level() {
 /// Build a one-line both-modified conflict repo (`shared.txt`) with `feature`
 /// diverging from `main`, without running the merge yet.
 fn create_diverged_repo_for_conflict() -> tempfile::TempDir {
+    fixture_cache::standard_fixture(
+        "merge-diverged-conflict",
+        include_bytes!("merge_test.rs"),
+        build_diverged_repo_for_conflict,
+    )
+}
+
+fn build_diverged_repo_for_conflict() -> tempfile::TempDir {
     let temp_repo = create_committed_repo_via_cli();
     let p = temp_repo.path();
     commit_file(
@@ -3818,6 +3826,14 @@ fn test_merge_restart_refuses_staged_no_commit_merge() {
 
 /// Diverged repo WITHOUT conflicts: feature edits its own file.
 fn create_diverged_repo_clean() -> tempfile::TempDir {
+    fixture_cache::standard_fixture(
+        "merge-diverged-clean",
+        include_bytes!("merge_test.rs"),
+        build_diverged_repo_clean,
+    )
+}
+
+fn build_diverged_repo_clean() -> tempfile::TempDir {
     let temp_repo = create_committed_repo_via_cli();
     let p = temp_repo.path();
     commit_file(p, "base.txt", "base\n", "base");
@@ -5903,6 +5919,14 @@ fn merge_gitlink_fast_forward_rebase_refuses_before_moving_the_ref() {
 /// both sides look divergent, relative to `b` the `f` edits do. Only the
 /// recursive ancestor (`f=1, g=1`) explains both sides' history.
 fn create_crisscross_repo() -> tempfile::TempDir {
+    fixture_cache::standard_fixture(
+        "merge-crisscross",
+        include_bytes!("merge_test.rs"),
+        build_crisscross_repo,
+    )
+}
+
+fn build_crisscross_repo() -> tempfile::TempDir {
     let repo = create_committed_repo_via_cli();
     let p = repo.path();
     std::fs::write(p.join("f.txt"), "0\n").expect("write f");
@@ -15607,7 +15631,7 @@ fn merge_rename_add_collision_emits_add_add_and_auto_merging() {
 #[test]
 fn merge_preserves_mtime_for_unchanged_paths() {
     for strategy in [&["-s", "recursive"][..], &[][..]] {
-        let repo = create_diverged_repo_clean();
+        let repo = build_diverged_repo_clean();
         let p = repo.path();
         let stamp =
             std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);

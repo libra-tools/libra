@@ -4082,7 +4082,22 @@ fn tag_target_read_failure_e5_no_writes() {
 // + reusable GC-TG-04/05 fixture F1, tag533_state, and tag_refusal_gates!
 // ===========================================================================
 
+fn cached_tag_fixture(name: &str, build: impl Fn() -> tempfile::TempDir) -> tempfile::TempDir {
+    // All eight builders and their derived steps live in this source file.
+    // Include the whole family so a base change also invalidates every child.
+    fixture_cache::fixture(
+        name,
+        &[include_bytes!("tag_test.rs")],
+        libra::storage::backend::StorageBackendKind::compiled_default(),
+        build,
+    )
+}
+
 fn tag533_f1() -> tempfile::TempDir {
+    cached_tag_fixture("tag533_f1", build_tag533_f1)
+}
+
+fn build_tag533_f1() -> tempfile::TempDir {
     let repo = tempdir().expect("create F1 tempdir");
     let root = repo.path();
     init_repo_via_cli(root);
@@ -4936,7 +4951,11 @@ fn tg02_json_patterns() {
 // ===========================================================================
 
 fn tag533_fn() -> tempfile::TempDir {
-    let repo = tag533_f1();
+    cached_tag_fixture("tag533_fn", build_tag533_fn)
+}
+
+fn build_tag533_fn() -> tempfile::TempDir {
+    let repo = build_tag533_f1();
     let root = repo.path();
 
     let msg_file = root.join(".multi_msg");
@@ -5171,6 +5190,10 @@ fn tg03_json_message_unchanged() {
 // ===========================================================================
 
 fn tag533_fcase() -> tempfile::TempDir {
+    cached_tag_fixture("tag533_fcase", build_tag533_fcase)
+}
+
+fn build_tag533_fcase() -> tempfile::TempDir {
     let repo = tempdir().expect("create Fcase tempdir");
     let root = repo.path();
     init_repo_via_cli(root);
@@ -5955,7 +5978,11 @@ fn tg06_json_none() {
 // ===========================================================================
 
 fn tag533_fsig() -> tempfile::TempDir {
-    let repo = tag533_f1();
+    cached_tag_fixture("tag533_fsig", build_tag533_fsig)
+}
+
+fn build_tag533_fsig() -> tempfile::TempDir {
+    let repo = build_tag533_f1();
     let root = repo.path();
     assert_cli_success(
         &run_libra_command(&["config", "vault.signing", "true"], root),
@@ -5973,7 +6000,11 @@ fn tag533_fsig() -> tempfile::TempDir {
 }
 
 fn tag533_fsig_with_bad() -> tempfile::TempDir {
-    let repo = tag533_fsig();
+    cached_tag_fixture("tag533_fsig_with_bad", build_tag533_fsig_with_bad)
+}
+
+fn build_tag533_fsig_with_bad() -> tempfile::TempDir {
+    let repo = build_tag533_fsig();
     let root = repo.path();
     let raw = libra_stdout(&["cat-file", "-p", "sg1"], root);
     let tampered =
@@ -6495,7 +6526,11 @@ fn tg08_force_valid() {
 // ---------------------------------------------------------------------------
 
 fn tag533_fsort() -> tempfile::TempDir {
-    let repo = tag533_f1();
+    cached_tag_fixture("tag533_fsort", build_tag533_fsort)
+}
+
+fn build_tag533_fsort() -> tempfile::TempDir {
+    let repo = build_tag533_f1();
     for name in ["foo1.3", "foo1.6", "foo1.10"] {
         assert_cli_success(
             &run_libra_command(&["tag", name], repo.path()),
@@ -6685,6 +6720,10 @@ fn tg09_bad_config_cleared() {
 // ---------------------------------------------------------------------------
 
 fn tag533_fver() -> tempfile::TempDir {
+    cached_tag_fixture("tag533_fver", build_tag533_fver)
+}
+
+fn build_tag533_fver() -> tempfile::TempDir {
     let repo = create_committed_repo_via_cli();
     for name in [
         "v1.001", "v1.01", "v1.010", "v1.09", "v1.0", "v1.0-rc1", "v1.0.0", "v1.0a", "v1.1",
@@ -9290,6 +9329,10 @@ fn tg15_utc_date() {
 // ============================================================================
 
 fn tag533_fcol() -> tempfile::TempDir {
+    cached_tag_fixture("tag533_fcol", build_tag533_fcol)
+}
+
+fn build_tag533_fcol() -> tempfile::TempDir {
     let repo = tempdir().expect("create Fcol tempdir");
     let root = repo.path();
     init_repo_via_cli(root);

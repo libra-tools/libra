@@ -238,6 +238,12 @@ git diff --name-only origin/main...HEAD | \
 
 ## 4.1 Wave 1：命令与兼容性（必跑）
 
+`command_test` 在 `tag_test`、`merge_test`、`rev_list_test`、`reset_test` 和 `cat_file_test` 中复用指定的 CLI fixture。每个用例仍使用独立临时仓库，复制时成对保留测试 HOME（通常是 `.libra-test-home`）与 `.libra/vault.db`，以便读取 vault unseal key。新增 fixture 时，应把 builder、共享 helper 以外的传递依赖以及读入的 fixture 文件用 `include_bytes!` 纳入键。依赖绝对路径、唯一身份、worktree 注册、文件时间戳或测试 `init` 行为的 fixture 应继续每次创建。测试需要符号链接时，可在独立副本上创建链接。
+
+- `LIBRA_TEST_DISABLE_FIXTURE_CACHE=1` 强制重新构造。`true`、`yes`、`on` 同样禁用，大小写不限。`0`、`false` 或未设置时启用。
+- `LIBRA_TEST_FIXTURE_CACHE_DIR` 可指定父目录可信的绝对路径。CI 在作业的私有临时目录下创建缓存，随作业结束清理。Linux/macOS 本地默认使用用户缓存目录，缺少时使用系统临时目录中的用户私有子目录。Windows 默认使用用户缓存目录。本地发布条目保留七天，由后续测试运行清理。
+- `LIBRA_TEST_FIXTURE_CACHE_TRACE=1` 输出构建、命中、修复和回退信息。性能对照使用同一测试二进制及线程数，依次运行禁用缓存、空缓存根和复用缓存根，并核对空根有构建、热根有命中。
+
 ```bash
 cargo test --test command_test -- --test-threads=1
 

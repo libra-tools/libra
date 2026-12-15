@@ -185,8 +185,10 @@ jobs:
           mkdir -p "$RUNNER_TEMP/libra-ci-home/.config"
           chmod 700 "$RUNNER_TEMP/libra-ci-home" "$RUNNER_TEMP/libra-ci-home/.config"
           scratch="$(mktemp -d /tmp/libra-ci-scratch.XXXXXXXX)"
+          scratch="$(cd "$scratch" && pwd -P)"
           chmod 700 "$scratch"
           echo "LIBRA_TEST_SCRATCH_DIR=$scratch" >> "$GITHUB_ENV"
+          echo "LIBRA_TEST_FIXTURE_CACHE_DIR=$scratch/cli-fixtures" >> "$GITHUB_ENV"
 
       - name: Check compatibility matrix drift
         run: cargo test --no-default-features --features storage-sqlite --test compat_matrix_alignment compatibility_matrix_matches_cli_commands -- --exact
@@ -286,8 +288,10 @@ jobs:
           mkdir -p "$RUNNER_TEMP/libra-ci-home/.config"
           chmod 700 "$RUNNER_TEMP/libra-ci-home" "$RUNNER_TEMP/libra-ci-home/.config"
           scratch="$(mktemp -d /tmp/libra-ci-scratch.XXXXXXXX)"
+          scratch="$(cd "$scratch" && pwd -P)"
           chmod 700 "$scratch"
           echo "LIBRA_TEST_SCRATCH_DIR=$scratch" >> "$GITHUB_ENV"
+          echo "LIBRA_TEST_FIXTURE_CACHE_DIR=$scratch/cli-fixtures" >> "$GITHUB_ENV"
 
       - name: Install cargo-nextest (pinned 0.9.143)
         run: |
@@ -382,8 +386,10 @@ jobs:
           mkdir -p "$RUNNER_TEMP/libra-ci-home/.config"
           chmod 700 "$RUNNER_TEMP/libra-ci-home" "$RUNNER_TEMP/libra-ci-home/.config"
           scratch="$(mktemp -d /tmp/libra-ci-scratch.XXXXXXXX)"
+          scratch="$(cd "$scratch" && pwd -P)"
           chmod 700 "$scratch"
           echo "LIBRA_TEST_SCRATCH_DIR=$scratch" >> "$GITHUB_ENV"
+          echo "LIBRA_TEST_FIXTURE_CACHE_DIR=$scratch/cli-fixtures" >> "$GITHUB_ENV"
 
       - name: Install cargo-nextest (pinned 0.9.143)
         run: |
@@ -478,8 +484,10 @@ jobs:
           mkdir -p "$RUNNER_TEMP/libra-ci-home/.config"
           chmod 700 "$RUNNER_TEMP/libra-ci-home" "$RUNNER_TEMP/libra-ci-home/.config"
           scratch="$(mktemp -d /tmp/libra-ci-scratch.XXXXXXXX)"
+          scratch="$(cd "$scratch" && pwd -P)"
           chmod 700 "$scratch"
           echo "LIBRA_TEST_SCRATCH_DIR=$scratch" >> "$GITHUB_ENV"
+          echo "LIBRA_TEST_FIXTURE_CACHE_DIR=$scratch/cli-fixtures" >> "$GITHUB_ENV"
 
       - name: Install cargo-nextest (pinned 0.9.143)
         run: |
@@ -574,8 +582,10 @@ jobs:
           mkdir -p "$RUNNER_TEMP/libra-ci-home/.config"
           chmod 700 "$RUNNER_TEMP/libra-ci-home" "$RUNNER_TEMP/libra-ci-home/.config"
           scratch="$(mktemp -d /tmp/libra-ci-scratch.XXXXXXXX)"
+          scratch="$(cd "$scratch" && pwd -P)"
           chmod 700 "$scratch"
           echo "LIBRA_TEST_SCRATCH_DIR=$scratch" >> "$GITHUB_ENV"
+          echo "LIBRA_TEST_FIXTURE_CACHE_DIR=$scratch/cli-fixtures" >> "$GITHUB_ENV"
 
       - name: Install cargo-nextest (pinned 0.9.143)
         run: |
@@ -682,8 +692,10 @@ jobs:
           # _work tree inherits the runner service's umask (0002). /tmp is
           # sticky, so a scratch under it always qualifies.
           scratch="$(mktemp -d /tmp/libra-ci-scratch.XXXXXXXX)"
+          scratch="$(cd "$scratch" && pwd -P)"
           chmod 700 "$scratch"
           echo "LIBRA_TEST_SCRATCH_DIR=$scratch" >> "$GITHUB_ENV"
+          echo "LIBRA_TEST_FIXTURE_CACHE_DIR=$scratch/cli-fixtures" >> "$GITHUB_ENV"
 
       # plan-20260827 NP-04 / GC-NP-04: pinned nextest install, idempotent.
       - name: Install cargo-nextest (pinned 0.9.143)
@@ -843,8 +855,10 @@ jobs:
           mkdir -p "$RUNNER_TEMP/libra-redb-ci-home/.config"
           chmod 700 "$RUNNER_TEMP/libra-redb-ci-home" "$RUNNER_TEMP/libra-redb-ci-home/.config"
           scratch="$(mktemp -d /tmp/libra-redb-ci-scratch.XXXXXXXX)"
+          scratch="$(cd "$scratch" && pwd -P)"
           chmod 700 "$scratch"
           echo "LIBRA_TEST_SCRATCH_DIR=$scratch" >> "$GITHUB_ENV"
+          echo "LIBRA_TEST_FIXTURE_CACHE_DIR=$scratch/cli-fixtures" >> "$GITHUB_ENV"
 
       - name: Install cargo-nextest (pinned 0.9.143)
         run: |
@@ -930,8 +944,10 @@ jobs:
           mkdir -p "$RUNNER_TEMP/libra-redb-ci-home/.config"
           chmod 700 "$RUNNER_TEMP/libra-redb-ci-home" "$RUNNER_TEMP/libra-redb-ci-home/.config"
           scratch="$(mktemp -d /tmp/libra-redb-ci-scratch.XXXXXXXX)"
+          scratch="$(cd "$scratch" && pwd -P)"
           chmod 700 "$scratch"
           echo "LIBRA_TEST_SCRATCH_DIR=$scratch" >> "$GITHUB_ENV"
+          echo "LIBRA_TEST_FIXTURE_CACHE_DIR=$scratch/cli-fixtures" >> "$GITHUB_ENV"
 
       - name: Install cargo-nextest (pinned 0.9.143)
         run: |
@@ -1017,8 +1033,10 @@ jobs:
           mkdir -p "$RUNNER_TEMP/libra-redb-ci-home/.config"
           chmod 700 "$RUNNER_TEMP/libra-redb-ci-home" "$RUNNER_TEMP/libra-redb-ci-home/.config"
           scratch="$(mktemp -d /tmp/libra-redb-ci-scratch.XXXXXXXX)"
+          scratch="$(cd "$scratch" && pwd -P)"
           chmod 700 "$scratch"
           echo "LIBRA_TEST_SCRATCH_DIR=$scratch" >> "$GITHUB_ENV"
+          echo "LIBRA_TEST_FIXTURE_CACHE_DIR=$scratch/cli-fixtures" >> "$GITHUB_ENV"
 
       - name: Install cargo-nextest (pinned 0.9.143)
         run: |
@@ -1104,8 +1122,10 @@ jobs:
           mkdir -p "$RUNNER_TEMP/libra-redb-ci-home/.config"
           chmod 700 "$RUNNER_TEMP/libra-redb-ci-home" "$RUNNER_TEMP/libra-redb-ci-home/.config"
           scratch="$(mktemp -d /tmp/libra-redb-ci-scratch.XXXXXXXX)"
+          scratch="$(cd "$scratch" && pwd -P)"
           chmod 700 "$scratch"
           echo "LIBRA_TEST_SCRATCH_DIR=$scratch" >> "$GITHUB_ENV"
+          echo "LIBRA_TEST_FIXTURE_CACHE_DIR=$scratch/cli-fixtures" >> "$GITHUB_ENV"
 
       - name: Install cargo-nextest (pinned 0.9.143)
         run: |
@@ -1191,8 +1211,10 @@ jobs:
           mkdir -p "$RUNNER_TEMP/libra-redb-ci-home/.config"
           chmod 700 "$RUNNER_TEMP/libra-redb-ci-home" "$RUNNER_TEMP/libra-redb-ci-home/.config"
           scratch="$(mktemp -d /tmp/libra-redb-ci-scratch.XXXXXXXX)"
+          scratch="$(cd "$scratch" && pwd -P)"
           chmod 700 "$scratch"
           echo "LIBRA_TEST_SCRATCH_DIR=$scratch" >> "$GITHUB_ENV"
+          echo "LIBRA_TEST_FIXTURE_CACHE_DIR=$scratch/cli-fixtures" >> "$GITHUB_ENV"
 
       - name: Install cargo-nextest (pinned 0.9.143)
         run: |
@@ -1279,8 +1301,10 @@ jobs:
           mkdir -p "$RUNNER_TEMP/libra-redb-ci-home/.config"
           chmod 700 "$RUNNER_TEMP/libra-redb-ci-home" "$RUNNER_TEMP/libra-redb-ci-home/.config"
           scratch="$(mktemp -d /tmp/libra-redb-ci-scratch.XXXXXXXX)"
+          scratch="$(cd "$scratch" && pwd -P)"
           chmod 700 "$scratch"
           echo "LIBRA_TEST_SCRATCH_DIR=$scratch" >> "$GITHUB_ENV"
+          echo "LIBRA_TEST_FIXTURE_CACHE_DIR=$scratch/cli-fixtures" >> "$GITHUB_ENV"
 
       - name: Install cargo-nextest (pinned 0.9.143)
         run: |

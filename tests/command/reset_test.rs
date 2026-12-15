@@ -3404,6 +3404,30 @@ struct RsFixture {
 }
 
 fn rs_f_lin() -> RsFixture {
+    let repo = fixture_cache::standard_fixture(
+        "reset-rs-linear",
+        include_bytes!("reset_test.rs"),
+        build_rs_f_lin,
+    );
+    let root = repo.path().to_path_buf();
+    let revisions = libra_stdout(&["rev-parse", "HEAD^", "HEAD"], &root);
+    let mut revisions = revisions.lines();
+    let one = revisions
+        .next()
+        .expect("linear fixture parent ID")
+        .to_owned();
+    let two = revisions.next().expect("linear fixture tip ID").to_owned();
+    RsFixture {
+        _temp: repo,
+        _extra: None,
+        root,
+        bare: false,
+        one,
+        two,
+    }
+}
+
+fn build_rs_f_lin() -> tempfile::TempDir {
     let repo = tempdir().expect("tempdir");
     let root = repo.path().to_path_buf();
     init_repo_via_cli(&root);
@@ -3419,28 +3443,13 @@ fn rs_f_lin() -> RsFixture {
         &run_libra_command(&["commit", "-m", "one", "--no-verify"], &root),
         "commit one",
     );
-    let one = libra_stdout(&["rev-parse", "HEAD"], &root)
-        .trim()
-        .to_string();
-
     fs::write(root.join("file1"), "a1\nb1\n").expect("update file1");
     assert_cli_success(&run_libra_command(&["add", "file1"], &root), "add two");
     assert_cli_success(
         &run_libra_command(&["commit", "-m", "two", "--no-verify"], &root),
         "commit two",
     );
-    let two = libra_stdout(&["rev-parse", "HEAD"], &root)
-        .trim()
-        .to_string();
-
-    RsFixture {
-        _temp: repo,
-        _extra: None,
-        root,
-        bare: false,
-        one,
-        two,
-    }
+    repo
 }
 
 fn rs_f_bare() -> RsFixture {
@@ -7743,6 +7752,14 @@ reset_refusal_gates!(
 // ============================================================================
 
 fn i659_single_commit_repo() -> tempfile::TempDir {
+    fixture_cache::standard_fixture(
+        "reset-i659-single-commit",
+        include_bytes!("reset_test.rs"),
+        build_i659_single_commit_repo,
+    )
+}
+
+fn build_i659_single_commit_repo() -> tempfile::TempDir {
     let repo = tempdir().expect("tempdir");
     let root = repo.path();
     init_repo_via_cli(root);
