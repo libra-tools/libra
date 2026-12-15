@@ -1,5 +1,13 @@
 # Repository-level cargo configuration.
 #
+# [build] jobs = 2 — caps default compiler parallelism so 16 GiB RAM
+# contributor machines can run bare `cargo test` / `cargo nextest run
+# --workspace` without swap-thrashing deadlocks (plan-20261204 MEM16-01).
+# CI (`.github/workflows/base.yml`) and high-RAM hosts override this via
+# `CARGO_BUILD_JOBS=<N>` or `-j <N>` / `--build-jobs <N>`.
+[build]
+jobs = 2
+
 # RUST_MIN_STACK — thread stack floor for processes cargo launches (tests,
 # build scripts). Debug-build async call chains in this crate carry large
 # stack frames; `command_test`'s switch/detach path crossed the 2 MiB
@@ -16,6 +24,12 @@
 # cargo-launched processes; release frames are far smaller).
 [env]
 RUST_MIN_STACK = "33554432"
+#
+# RUST_TEST_THREADS — caps default libtest runtime thread concurrency for
+# bare `cargo test` invocations on 16 GiB hosts (plan-20261204 MEM16-01).
+# Intentionally NOT `force`d: exporting `RUST_TEST_THREADS=<N>` or passing
+# `-- --test-threads=<N>` overrides this default.
+RUST_TEST_THREADS = "4"
 #
 # LIBSQLITE3_FLAGS — extra compile options for the bundled SQLite, read by
 # libsqlite3-sys. SQLITE_DEFAULT_MEMSTATUS=0 turns off SQLite's memory-usage

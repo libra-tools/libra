@@ -27,7 +27,7 @@ EXAMPLES:
 #[command(after_help = MERGE_BASE_EXAMPLES)]
 pub struct MergeBaseArgs {
     /// Print all lowest common ancestors, not just one.
-    #[clap(long)]
+    #[clap(short = 'a', long)]
     pub all: bool,
 
     /// Test whether the first commit is an ancestor of the second (exit 0/1)
@@ -37,7 +37,7 @@ pub struct MergeBaseArgs {
 
     /// Print the best common ancestor of all the given commits (Git's
     /// `--octopus`).
-    #[clap(long, conflicts_with_all = ["all", "is_ancestor", "independent", "fork_point"])]
+    #[clap(long, conflicts_with_all = ["is_ancestor", "independent", "fork_point"])]
     pub octopus: bool,
 
     /// Print those given commits that do not have another given commit as an
@@ -101,10 +101,30 @@ pub(crate) async fn fork_point_base(
     } else {
         format!("refs/heads/{reference}")
     };
-    let db = crate::internal::db::get_db_conn_instance().await;
-    let logs = Reflog::find_all(&db, &ref_name)
-        .await
-        .map_err(|error| fatal(format!("failed to read reflog for '{ref_name}': {error}")))?;
+    let logs = match crate::storage::runtime::detect_current_repo_backend()
+        .map_err(|error| fatal(format!("failed to detect repository backend: {error}")))?
+    {
+        crate::storage::StorageBackendKind::Redb => {
+            let store = crate::storage::runtime::open_current_git_store_read_only()
+                .await
+                .map_err(|error| {
+                    fatal(format!(
+                        "failed to open reflog store for '{ref_name}': {error}"
+                    ))
+                })?;
+            Reflog::find_all_with_store(&*store, &ref_name)
+                .await
+                .map_err(|error| {
+                    fatal(format!("failed to read reflog for '{ref_name}': {error}"))
+                })?
+        }
+        crate::storage::StorageBackendKind::Sqlite => {
+            let db = crate::internal::db::get_db_conn_instance().await;
+            Reflog::find_all(&db, &ref_name).await.map_err(|error| {
+                fatal(format!("failed to read reflog for '{ref_name}': {error}"))
+            })?
+        }
+    };
     let internal_err = |error: merge_base::MergeBaseError| match &error {
         merge_base::MergeBaseError::Shallow(shallow) => CliError::fatal(error.to_string())
             .with_exit_code(128)
@@ -151,11 +171,32 @@ pub async fn execute_safe(args: MergeBaseArgs, output: &OutputConfig) -> CliResu
     // `--fork-point` are alternatives; clap rejects the flag pairs, this guard
     // catches the argument-count rules).
     if args.is_ancestor && args.all {
-        return Err(usage(
-            "--is-ancestor and --all cannot be combined".to_string(),
-        ));
+        return Err(
+            CliError::command_usage("--is-ancestor and --all cannot be combined")
+                .with_stable_code(StableErrorCode::CliInvalidArguments),
+        );
     }
-    if args.commits.len() < 2 {
+    if args.is_ancestor {
+        if args.commits.len() < 2 {
+            return Err(
+                CliError::command_usage("merge-base --is-ancestor requires two commits")
+                    .with_stable_code(StableErrorCode::CliInvalidArguments),
+            );
+        }
+        if args.commits.len() > 2 {
+            return Err(CliError::fatal("--is-ancestor takes exactly two commits")
+                .with_stable_code(StableErrorCode::CliInvalidArguments)
+                .with_exit_code(128));
+        }
+    } else if args.fork_point {
+        if args.commits.is_empty() || args.commits.len() > 2 {
+            return Err(CliError::command_usage(format!(
+                "merge-base --fork-point requires one or two commits, got {}",
+                args.commits.len()
+            ))
+            .with_stable_code(StableErrorCode::CliInvalidArguments));
+        }
+    } else if args.commits.len() < 2 {
         return Err(usage(if args.octopus || args.independent {
             format!(
                 "merge-base {} requires at least two commits, got {}",
@@ -168,16 +209,10 @@ pub async fn execute_safe(args: MergeBaseArgs, output: &OutputConfig) -> CliResu
             )
         } else {
             format!(
-                "merge-base requires exactly two commits, got {}",
+                "merge-base requires at least two commits, got {}",
                 args.commits.len()
             )
         }));
-    }
-    if !args.octopus && !args.independent && args.commits.len() != 2 {
-        return Err(usage(format!(
-            "merge-base requires exactly two commits, got {}",
-            args.commits.len()
-        )));
     }
 
     let internal_err = |error: merge_base::MergeBaseError| match &error {
@@ -226,8 +261,16 @@ pub async fn execute_safe(args: MergeBaseArgs, output: &OutputConfig) -> CliResu
     }
 
     if args.fork_point {
-        let a = resolve_commit(&args.commits[0]).await?;
-        let fork = crate::command::merge_base::fork_point_base(&a, &args.commits[1]).await?;
+        // Git's argument order is `<ref> [<commit>]`: the first operand
+        // selects the reflog, the second is the commit to test ancestry
+        // against (HEAD when omitted).
+        let reference = args.commits[0].clone();
+        let commit = if args.commits.len() > 1 {
+            resolve_commit(&args.commits[1]).await?
+        } else {
+            resolve_commit("HEAD").await?
+        };
+        let fork = crate::command::merge_base::fork_point_base(&commit, &reference).await?;
         match fork {
             Some(id) => {
                 emit_bases(&[id.to_string()], output)?;
@@ -237,10 +280,9 @@ pub async fn execute_safe(args: MergeBaseArgs, output: &OutputConfig) -> CliResu
         }
     }
 
-    let a = resolve_commit(&args.commits[0]).await?;
-    let b = resolve_commit(&args.commits[1]).await?;
-
     if args.is_ancestor {
+        let a = resolve_commit(&args.commits[0]).await?;
+        let b = resolve_commit(&args.commits[1]).await?;
         let yes = merge_base::is_ancestor(&a, &b).map_err(internal_err)?;
         if output.is_json() {
             emit_json_data(
@@ -259,7 +301,15 @@ pub async fn execute_safe(args: MergeBaseArgs, output: &OutputConfig) -> CliResu
         };
     }
 
-    let bases = merge_base::merge_bases(&a, &b).map_err(internal_err)?;
+    let mut resolved = Vec::with_capacity(args.commits.len());
+    for commit in &args.commits {
+        resolved.push(resolve_commit(commit).await?);
+    }
+    let bases = if resolved.len() == 2 {
+        merge_base::merge_bases(&resolved[0], &resolved[1]).map_err(internal_err)?
+    } else {
+        merge_base::merge_bases_many(&resolved[0], &resolved[1..]).map_err(internal_err)?
+    };
     let printed: Vec<String> = if args.all {
         bases.iter().map(|id| id.to_string()).collect()
     } else {

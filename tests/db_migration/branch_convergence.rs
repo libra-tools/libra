@@ -6,9 +6,7 @@ use libra::internal::db;
 use sea_orm::ConnectionTrait;
 use tokio::sync::Barrier;
 
-use super::{
-    MigrationRunner, all_builtin_runner, builtin_migrations, column_exists, connect, table_exists,
-};
+use super::{MigrationRunner, all_builtin_runner, builtin_migrations, column_exists, table_exists};
 
 #[path = "branch_convergence/fixtures.rs"]
 mod fixtures;
@@ -22,7 +20,7 @@ use fixtures::{
 #[test]
 fn combined_registry_keeps_both_original_migrations_and_adds_a_forward_barrier() {
     let migrations = builtin_migrations();
-    assert_eq!(migrations.len(), 74);
+    assert_eq!(migrations.len(), 80);
     let tail: Vec<_> = migrations
         .iter()
         .filter(|migration| migration.version >= OPERATION_V2)
@@ -51,6 +49,12 @@ fn combined_registry_keeps_both_original_migrations_and_adds_a_forward_barrier()
             (2026103001, "agent_kind_hermes"),
             (2026103101, "agent_kind_pi"),
             (2026111702, "symbolic_ref"),
+            (2026120101, "symbolic_reference"),
+            (2026120102, "namespace_reference"),
+            (2026120201, "agent_mcp_store"),
+            (2026120301, "symbolic_reference_canonical"),
+            (2026120302, "symbolic_reference_triggers"),
+            (2026120601, "pseudo_reference"),
         ]
     );
     let commit = migrations
@@ -58,7 +62,12 @@ fn combined_registry_keeps_both_original_migrations_and_adds_a_forward_barrier()
         .find(|migration| migration.version == 2026102201)
         .expect("session commit migration");
     assert!(commit.down.is_none(), "CX-11 stays forward-only");
-    assert_eq!(migrations.last().unwrap().version, 2026111702);
+    let ns = migrations
+        .iter()
+        .find(|migration| migration.version == 2026120102)
+        .expect("namespace_reference migration");
+    assert!(ns.down.is_none(), "I1048-05 stays forward-only");
+    assert_eq!(migrations.last().unwrap().version, 2026120601);
     assert!(migrations.last().unwrap().down.is_some());
 }
 
@@ -101,6 +110,12 @@ async fn change_identity_prefix_index_repair_replays_after_old_receipt() {
             2026103001,
             2026103101,
             2026111702,
+            2026120101,
+            2026120102,
+            2026120201,
+            2026120301,
+            2026120302,
+            2026120601,
         ]
     );
 
@@ -155,7 +170,7 @@ async fn config_branch_ordinary_open_catches_up_operations_without_rewriting_rec
     assert_eq!(rows(&conn, "config").await, config);
     assert_eq!(rows(&conn, "config_kv").await, modern);
     let after = receipts(&conn).await;
-    assert_eq!(after.len(), 74);
+    assert_eq!(after.len(), 80);
     for (version, name) in [
         (OPERATION_V2, "operation_v2"),
         (CONVERGENCE, "operation_v2_branch_convergence"),
@@ -176,6 +191,12 @@ async fn config_branch_ordinary_open_catches_up_operations_without_rewriting_rec
         (2026103001, "agent_kind_hermes"),
         (2026103101, "agent_kind_pi"),
         (2026111702, "symbolic_ref"),
+        (2026120101, "symbolic_reference"),
+        (2026120102, "namespace_reference"),
+        (2026120201, "agent_mcp_store"),
+        (2026120301, "symbolic_reference_canonical"),
+        (2026120302, "symbolic_reference_triggers"),
+        (2026120601, "pseudo_reference"),
     ] {
         assert_eq!(after.iter().find(|row| row.0 == version).unwrap().1, name);
     }
@@ -185,7 +206,7 @@ async fn config_branch_ordinary_open_catches_up_operations_without_rewriting_rec
             "changed original receipt {receipt:?}"
         );
     }
-    assert_eq!(after.last().unwrap().0, 2026111702);
+    assert_eq!(after.last().unwrap().0, 2026120601);
     let unchanged = snapshot(&conn).await;
     conn.close().await.unwrap();
     let reopened = db::establish_connection(path.to_str().unwrap())
@@ -242,6 +263,12 @@ async fn operation_v2_branch_keeps_modern_rows_without_recopying() {
             2026103001,
             2026103101,
             2026111702,
+            2026120101,
+            2026120102,
+            2026120201,
+            2026120301,
+            2026120302,
+            2026120601,
         ]
     );
     assert_eq!(operation_rows_without_boundary_columns(&conn).await, modern);
@@ -320,9 +347,11 @@ async fn convergence_barrier_refuses_rollback_below_the_old_binary_tip_atomicall
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn concurrent_config_branch_upgraders_claim_the_copy_and_barrier_once() {
     // Given two callers that both observed max0601 before either claims 0801.
-    let (_dir, path, left) = branch_database(CONFIG_REPAIR).await;
+    let (_dir, path, setup) = branch_database(CONFIG_REPAIR).await;
+    setup.close().await.unwrap();
     let url = format!("sqlite://{}", path.display());
-    let right = connect(&url).await;
+    let left = super::connect_with_busy_timeout_secs(&url, 60).await;
+    let right = super::connect_with_busy_timeout_secs(&url, 60).await;
     let rendezvous = Arc::new(Barrier::new(2));
     let other = Arc::clone(&rendezvous);
     let first = all_builtin_runner().unwrap();
@@ -364,7 +393,13 @@ async fn concurrent_config_branch_upgraders_claim_the_copy_and_barrier_once() {
             2026103001,
             2026103101,
             2026111702,
+            2026120101,
+            2026120102,
+            2026120201,
+            2026120301,
+            2026120302,
+            2026120601,
         ]
     );
-    assert_eq!(receipts(&left).await.len(), 74);
+    assert_eq!(receipts(&left).await.len(), 80);
 }

@@ -19,6 +19,21 @@ porcelain 输出、冲突处理或 plumbing 语法等特定 Git-compatible 表�
 |------|--------|------|
 | `--json` | `-J` | 输出 JSON（格式：`pretty`、`compact`、`ndjson`） |
 | `--machine` | | 严格机器模式（隐含 `--json=ndjson --no-pager --color=never --quiet`） |
+| `-C <path>` | | 运行命令前按顺序切换到 `<path>`；可重复并位于其它全局标志之后。空路径不切换。 |
+| `-c <key>[=<value>]` | | 仅在本次调用中覆盖配置键值（仅限子命令前的根级全局选项，区别于 `diff`/`grep`/`shortlog`/`ls-files`/`commit`/`branch` 的本地 `-c`；可重复、后出现者生效；支持无等号无值键 `-c <key>`；受保护键以 `LBR-CLI-002` 及无值脱敏诊断 fail-closed 拒绝）。 |
+| `--bare` | | 本次调用把当前目录视为裸仓库（不写入 `core.bare`）；与 `init` 组合等价于 `init --bare`；未提供 `--work-tree`/`GIT_WORK_TREE` 时在变更前拒绝需要工作树的命令（`diff` 修订对比、`grep` 修订搜索、`reset --soft`、`apply`、`diff-index` 除外）。 |
+| `--git-dir=<path>` / `--git-dir <path>` | | 使用 `<path>` 作为仓库存储目录。 |
+| `--work-tree=<path>` / `--work-tree <path>` | | 使用 `<path>` 作为工作树（按 Git `setup.c` 优先级覆盖 `core.bare=true` 与全局 `--bare`）。 |
+| `--attr-source=<tree-ish>` | | 从 `<tree-ish>`（含有限深度 tag 剥离）读取 `.gitattributes` / `.libra_attributes` 而非工作树；覆盖 `GIT_ATTR_SOURCE`。 |
+| `--no-lazy-fetch` | | 本次调用禁用按需 promisor 惰性拉取缺失对象；与 `GIT_NO_LAZY_FETCH` 配套。 |
+| `--no-replace-objects` | | 本次调用绕过 `refs/replace/*` 对象替换；与 `GIT_NO_REPLACE_OBJECTS` 和 `GIT_REPLACE_REF_BASE` 配套。 |
+| `GIT_DIR` | env | 仓库存储目录；被 `--git-dir` 覆盖。 |
+| `GIT_WORK_TREE` | env | 非空工作树根；被 `--work-tree` 覆盖，并覆盖 `core.bare=true` 与全局 `--bare`。 |
+| `GIT_ATTR_SOURCE` | env | 默认属性来源 `<tree-ish>`；被 `--attr-source` 覆盖。 |
+| `GIT_NO_LAZY_FETCH` | env | 设为真值（`1`/`true`/`yes`/`on`）时禁用 promisor 惰性拉取。 |
+| `GIT_REFLOG_ACTION` | env | 覆盖 reflog 写者记录的动作前缀（如 `rebase`）。 |
+| `LIBRA_TRACE` / `GIT_TRACE` | env | 启用 Git 兼容的 `trace: built-in:`（含 shell 引号参数与密钥/URL 脱敏）、`trace: run_command:`/`trace: exec:`、子进程环境继承及 `0o600` `O_NOFOLLOW` 文件落盘（`LIBRA_TRACE` 优先于 `GIT_TRACE`）。 |
+| `alias.<name>` | config | 未匹配内置子命令时按 `-c`/local/global/system 配置（含只读 Git 布局 `[alias]` 回退）展开，支持 POSIX 风格引号；`!` 前缀 shell 别名在仓库根目录通过平台 shell 执行并设置 `GIT_PREFIX` 与透传退出码。 |
 | `--no-pager` | | 禁用分页器（`less`） |
 | `--color` | | 何时使用颜色（`auto`、`never`、`always`） |
 | `--no-color` | | 禁用颜色；等价于 `--color=never` |
@@ -47,6 +62,7 @@ porcelain 输出、冲突处理或 plumbing 语法等特定 Git-compatible 表�
 | 命令 | 别名 | 说明 | 文档 |
 |------|------|------|------|
 | `libra add` | | 将工作树文件更改暂存到索引 | [add.md](add.md) |
+| `libra checkout-index` | | 从暂存区（index）复制文件到工作树（`git checkout-index`） | [checkout-index.md](checkout-index.md) |
 | `libra rm` | `remove`、`delete` | 从工作树和/或索引移除文件 | [rm.md](rm.md) |
 | `libra mv` | | 移动或重命名文件、目录或符号链接 | [mv.md](mv.md) |
 | `libra restore` | `unstage` | 恢复工作树文件，或从索引取消暂存 | [restore.md](restore.md) |
@@ -71,13 +87,16 @@ porcelain 输出、冲突处理或 plumbing 语法等特定 Git-compatible 表�
 | `libra shortlog` | `slog` | 按作者汇总可达提交 | [shortlog.md](shortlog.md) |
 | `libra show` | | 显示提交、标签、树、blob 或 `REV:path` 内容 | [show.md](show.md) |
 | `libra diff` | | 比较 HEAD、索引、工作树或两个 revisions 之间的差异 | [diff.md](diff.md) |
-| `libra diff-tree` | | 比较两个 trees（git diff-tree） | [diff-tree.md](diff-tree.md) |
+| `libra diff-tree` | | 比较两个 trees 或合并提交（`-c`/`--cc`、`--combined-all-paths`、`-z`、`-C`） | [diff-tree.md](diff-tree.md) |
 | `libra diff-index` | | 比较一个 tree 与工作树（git diff-index） | [diff-index.md](diff-index.md) |
 | `libra diff-files` | | 比较 index 与工作树（git diff-files） | [diff-files.md](diff-files.md) |
+| `libra diff-pairs` | | 从 stdin 读取 NUL 分隔原始 diff 文件对并生成 diff 输出（git diff-pairs） | [diff-pairs.md](diff-pairs.md) |
 | `libra fast-export` | | 把多 ref/range 历史、tag 与 notes 导出为 Git fast-import 流 | [fast-export.md](fast-export.md) |
 | `libra fast-import` | | 原子发布 refs 地导入 quoted/inline/tag/notes fast-import 流 | [fast-import.md](fast-import.md) |
 | `libra blame` | | 将文件每一行追溯到引入它的提交 | [blame.md](blame.md) |
 | `libra describe` | `desc` | 找到最近的可达标签，并格式化为 `tag-N-g<abbrev>` | [describe.md](describe.md) |
+| `libra name-rev` | | 为给定修订查找符号引用相对名称（`git name-rev`） | [name-rev.md](name-rev.md) |
+| `libra range-diff` | | 对比两个提交范围（`git range-diff`） | [range-diff.md](range-diff.md) |
 | `libra grep` | | 在已跟踪文件中搜索模式，支持正则、revision 和 index | [grep.md](grep.md) |
 | `libra reflog` | | 查看、删除或检查引用变更日志是否存在 | [reflog.md](reflog.md) |
 | `libra rev-list` | | 列出从 revision 可达的 commit objects | [rev-list.md](rev-list.md) |
@@ -92,6 +111,7 @@ porcelain 输出、冲突处理或 plumbing 语法等特定 Git-compatible 表�
 | `libra tag` | | 创建、列出或删除轻量标签和附注标签 | [tag.md](tag.md) |
 | `libra switch` | `sw` | 切换分支、创建新分支或分离 HEAD，并提供模糊建议 | [switch.md](switch.md) |
 | `libra checkout` | | 分支兼容表面和显式 `--` 路径恢复别名；优先使用 `switch` / `restore` | [checkout.md](checkout.md) |
+| `libra show-branch` | | 展示多个分支及其提交祖先矩阵（`git show-branch`） | [show-branch.md](show-branch.md) |
 
 ### 历史操作
 
@@ -101,7 +121,9 @@ porcelain 输出、冲突处理或 plumbing 语法等特定 Git-compatible 表�
 | `libra merge` | | 将分支快进合并到当前分支 | [merge.md](merge.md) |
 | `libra mergetool` | | 使用已配置的外部工具解决普通内容冲突 | [mergetool.md](mergetool.md) |
 | `libra merge-file` | | 对三个文件做三路合并（git merge-file） | [merge-file.md](merge-file.md) |
+| `libra fmt-merge-msg` | | 从 `FETCH_HEAD` 或 stdin 生成合并提交消息 | [fmt-merge-msg.md](fmt-merge-msg.md) |
 | `libra merge-base` | | 查找两个提交的最佳共同祖先 | [merge-base.md](merge-base.md) |
+| `libra merge-tree` | | 不触碰索引与工作树的纯内存三方合并（`git merge-tree`） | [merge-tree.md](merge-tree.md) |
 | `libra rebase` | `rb` | 在另一个基底 tip 上重新应用提交，并支持冲突解决 | [rebase.md](rebase.md) |
 | `libra cherry-pick` | `cp` | 将已有提交的更改应用到当前分支 | [cherry-pick.md](cherry-pick.md) |
 | `libra revert` | | 创建新提交以撤销指定提交的更改 | [revert.md](revert.md) |
@@ -157,9 +179,12 @@ porcelain 输出、冲突处理或 plumbing 语法等特定 Git-compatible 表�
 | `libra fsck` | | 校验 Libra 仓库中 objects、refs 和 index 的完整性 | [fsck.md](fsck.md) |
 | `libra hash-object` | | 从文件或标准输入计算 Git-compatible blob object IDs | [hash-object.md](hash-object.md) |
 | `libra write-tree` | | 把当前 index 写成一个 tree object | [write-tree.md](write-tree.md) |
+| `libra mktree` | | 从 stdin 读取 `ls-tree` 格式条目构建树对象（`-z`、`--missing`、`--batch`） | [mktree.md](mktree.md) |
+| `libra mktag` | | 对标签对象文本执行额外校验并写入对象库（`git mktag`） | [mktag.md](mktag.md) |
 | `libra read-tree` | | 把一个 tree object 读入 index（仅 index） | [read-tree.md](read-tree.md) |
 | `libra update-index` | | 直接修改 index（add/remove/cacheinfo） | [update-index.md](update-index.md) |
-| `libra update-ref` | | 安全地更新、创建或删除 refs/heads/<branch> ref | [update-ref.md](update-ref.md) |
+| `libra update-ref` | | 安全地更新、创建或删除引用、worktree 作用域伪引用及符号引用（支持 `--stdin`） | [update-ref.md](update-ref.md) |
+| `libra verify-commit` | | 校验提交的 OpenPGP（GPG / 仓库 Vault）或 SSH 签名 | [verify-commit.md](verify-commit.md) |
 | `libra verify-pack` | | 对照 pack archives 验证 pack index files | [verify-pack.md](verify-pack.md) |
 | `libra count-objects` | | 清点松散对象及磁盘占用（`-v`、`-H`） | [count-objects.md](count-objects.md) |
 | `libra show-ref` | | 列出本地 refs（branches、tags、HEAD）及其 object IDs | [show-ref.md](show-ref.md) |
@@ -172,6 +197,8 @@ porcelain 输出、冲突处理或 plumbing 语法等特定 Git-compatible 表�
 | Git 命令 | Libra 状态 | 安全工作流 | 文档 |
 |----------|------------|------------|------|
 | `git send-email` | 没有 `libra send-email`；Libra 不执行 SMTP 投递 | 用 `libra format-patch` 生成，再用 stock Git 或其他 mailer 校验/发送 | [send-email.md](send-email.md) |
+| `git fetch-pack` | 明确不支持（`LBR-CLI-001`，退出 129）；协议协商已内嵌 | 直接使用 [`libra fetch`](fetch.md) 或 [`libra clone`](clone.md) | [fetch.md](fetch.md) |
+| `git prune` | 明确不支持顶层命令（`LBR-CLI-001`，退出 129） | 使用 [`libra gc`](gc.md) / [`libra repack`](repack.md) / [`libra maintenance`](maintenance.md)（`run --task gc`），或 `libra remote prune` / `worktree prune` / `notes prune` | [prune.md](prune.md) |
 
 ### 其它已注册命令
 
@@ -181,6 +208,7 @@ porcelain 输出、冲突处理或 plumbing 语法等特定 Git-compatible 表�
 |---|---|---|---|
 | `libra alternates` | 公开命令 | 管理借用对象的替代对象库 | [alternates.md](alternates.md) |
 | `libra archive` | 公开命令 | 从指定 tree 创建归档 | [archive.md](archive.md) |
+| `libra commit-graph` | 公开命令 | 写入与校验 Git `CGPH` v1 commit-graph 文件及 split 链 | [commit-graph.md](commit-graph.md) |
 | `libra deps` | 公开命令 | 管理文件依赖图 | [deps.md](deps.md) |
 | `libra file` | 公开命令 | 对象级操作与 payload 清除 | [file.md](file.md) |
 | `libra for-each-ref` | 公开命令 | 按格式和筛选条件遍历引用 | [for-each-ref.md](for-each-ref.md) |
@@ -199,9 +227,13 @@ porcelain 输出、冲突处理或 plumbing 语法等特定 Git-compatible 表�
 | `libra notes` | 公开命令 | 管理提交附注 | [notes.md](notes.md) |
 | `libra op` | 公开命令 | 查看与恢复命令级操作历史 | [op.md](op.md) |
 | `libra pack-objects` | 隐藏 plumbing | 从 stdin 对象 ID 创建 pack | [pack-objects.md](pack-objects.md) |
+| `libra pack-refs` | 公开命令 | 将松散引用原子打包至 `.libra/packed-refs` | [pack-refs.md](pack-refs.md) |
+| `libra multi-pack-index` | 隐藏 plumbing | 写入多包索引（`objects/pack/multi-pack-index`） | [multi-pack-index.md](multi-pack-index.md) |
 | `libra repack` | 公开命令 | 把仓库对象组合成 pack | [repack.md](repack.md) |
 | `libra review` | 公开命令 | 运行只读外部 agent 代码评审 | [review.md](review.md) |
+| `libra sparse-checkout` | 公开命令 | 按 cone/non-cone 规则将工作树裁剪为已跟踪文件子集 | [sparse-checkout.md](sparse-checkout.md) |
 | `libra sparse-view` | 公开命令 | 管理只读稀疏视图筛选器 | [sparse-view.md](sparse-view.md) |
+| `libra submodule` | 公开命令 | 初始化、更新与管理嵌套子模块仓库 | [submodule.md](submodule.md) |
 | `libra ui` | 命令始终存在；桌面窗口始终编入 | 打开桌面窗口 | [ui.md](ui.md) |
 | `libra upgrade` | 公开命令 | 检查签名稳定通道并更新安装 | [upgrade.md](upgrade.md) |
 | `libra whoami` | 公开命令 | 查询当前 Libra host 会话身份 | [whoami.md](whoami.md) |
@@ -252,7 +284,7 @@ Libra 的命令行接口基于以下原则设计：
 1. **在合理处保持 Git 兼容** — 大多数命令复用 Git 的标志名和行为，让既有肌肉记忆可以直接迁移。
 2. **结构化输出是一等能力** — `--json` 和 `--machine` 是全局标志，并且随着每个命令表面现代化逐步启用结构化输出。各命令页面会记录当前稳定的机器可读契约。
 3. **SQLite 优先于扁平文件** — Refs、config 和 metadata 存储在 SQLite 中，以获得事务一致性和原子更新。
-4. **默认安全** — 默认启用 vault-backed signing 和 secret encryption，而不是要求用户显式选择。
+4. **默认安全** — 开箱提供 vault-backed secret encryption 与预置的仓库 PGP 密钥（提交签名按需通过 `-S`/`--gpg-sign`、`commit.gpgSign=true` 或 `vault.signing=true` 开启，与 Git 默认不签名对齐）。
 5. **显式优先于隐式** — `clean` 等命令要求 `-f` 或 `-n`；`status --exit-code` 是显式 opt-in，而不是 Git 中含糊的退出码行为。
 6. **可操作的错误** — 每个错误都包含稳定代码（`LBR-*`）、人类可读消息和解决提示。
 7. **AI 原生开发** — 外部 Agent 捕获（`libra agent`）把 Claude/Codex/OpenCode 会话观测为版本化 checkpoint；只读 `review` / `investigate` 运行受监督的 agent（`libra code` Web UI 已于 0.23.0 移除）。

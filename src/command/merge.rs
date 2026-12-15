@@ -31,20 +31,22 @@ use super::{
 };
 use crate::{
     command::{
-        commit::{CleanupMode, cleanup_commit_message, parse_cleanup_mode},
+        commit::{CleanupMode, cleanup_commit_message_with_comment_char, parse_cleanup_mode},
         editor,
+        merge_message::{MergeTarget, MergeTargetKind, decorated_label, format_default_subject},
     },
     common_utils::{format_commit_msg, parse_commit_msg},
     info_println,
     internal::{
         branch::{Branch, BranchStoreError},
-        config::ConfigKv,
+        config::{ConfigKv, LocalIdentityTarget, read_cascaded_config_value_strict},
         db::get_db_conn_instance,
         head::Head,
         merge_base,
         reflog::{ReflogAction, ReflogContext, with_reflog},
         repo_hooks::{
-            RepoHook, replay_repo_hook_output, run_advisory_repo_hook, run_repo_hook_with_io,
+            RepoHook, replay_repo_hook_output, run_advisory_repo_hook,
+            run_repo_hook_with_io_and_env,
         },
         tree_plumbing,
     },
@@ -75,8 +77,9 @@ pub(crate) use autostash::{
     MergeAutostash, conclude_merge_after_commit, conclude_stopped_merge, snapshot_stopped_merge,
 };
 use autostash::{
-    preflight_held_autostash, prepare_merge_autostash, resolve_pending_autostash,
-    resolve_pending_autostash_with, store_pending_autostash, verify_autostash_ownership,
+    StoreAutostashReason, preflight_held_autostash, prepare_merge_autostash,
+    resolve_pending_autostash, resolve_pending_autostash_with, store_pending_autostash,
+    verify_autostash_ownership,
 };
 pub(crate) use conflict::*;
 pub(crate) use content::*;
@@ -85,9 +88,7 @@ pub(crate) use output::{
     clear_squash_message, load_squash_message, merge_commit_message, merge_commit_parents,
 };
 pub(crate) use rename_merge::*;
-pub(crate) use state::{
-    MergeState, merge_in_progress, merge_state_for_pseudo_refs, merge_state_gc_oids,
-};
+pub(crate) use state::{MergeState, merge_in_progress, merge_state_gc_oids};
 pub(crate) use tree_merge::*;
 pub(crate) use virtual_base::*;
 pub(crate) use workdir::*;
@@ -137,6 +138,53 @@ pub enum MergeStrategy {
     Resolve,
     /// Record the merge relationship while retaining the current HEAD tree.
     Ours,
+    /// Git's octopus driver: multi-head staging, or a trivial single-head merge.
+    Octopus,
+}
+
+/// CLI-requested merge strategy: either a built-in strategy or an external
+/// `git-merge-<name>` executable resolved on `PATH` (MP2-20 / `#1027`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RequestedMergeStrategy {
+    Builtin(MergeStrategy),
+    External(String),
+}
+
+impl RequestedMergeStrategy {
+    pub(crate) fn name(&self) -> &str {
+        match self {
+            Self::Builtin(strategy) => strategy.name(),
+            Self::External(name) => name.as_str(),
+        }
+    }
+}
+
+pub(crate) fn parse_merge_strategy_cli(name: &str) -> Result<RequestedMergeStrategy, String> {
+    use clap::ValueEnum as _;
+    if let Ok(strategy) = MergeStrategy::from_str(name, true) {
+        return Ok(RequestedMergeStrategy::Builtin(strategy));
+    }
+    let valid = !name.is_empty()
+        && name != "."
+        && name != ".."
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'));
+    if !valid {
+        return Err(format!("invalid merge strategy name '{name}'"));
+    }
+    let executable = format!("git-merge-{name}");
+    let found = std::env::var_os("PATH").is_some_and(|path| {
+        std::env::split_paths(&path).any(|dir| {
+            let candidate = dir.join(&executable);
+            candidate.is_file()
+        })
+    });
+    if !found {
+        Err(format!("Could not find merge strategy '{name}'."))
+    } else {
+        Ok(RequestedMergeStrategy::External(name.to_string()))
+    }
 }
 
 impl MergeStrategy {
@@ -146,6 +194,7 @@ impl MergeStrategy {
             Self::Recursive => "recursive",
             Self::Resolve => "resolve",
             Self::Ours => "ours",
+            Self::Octopus => "octopus",
         }
     }
 
@@ -215,9 +264,9 @@ impl MergeWhitespace {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct MergeInputNormalization {
-    whitespace: Option<MergeWhitespace>,
-    renormalize: bool,
+pub(crate) struct MergeInputNormalization {
+    pub(crate) whitespace: Option<MergeWhitespace>,
+    pub(crate) renormalize: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -279,11 +328,11 @@ pub struct MergeArgs {
     #[arg(long, conflicts_with_all = [
         "branch", "continue_merge", "abort", "restart", "ff", "ff_only", "no_ff",
         "strategy", "strategy_option", "allow_unrelated_histories", "log", "no_log",
-        "message", "file", "into_name", "cleanup", "edit", "squash", "no_commit",
+        "message", "file", "into_name", "cleanup", "edit", "squash", "no_squash", "no_commit",
         "no_verify", "autostash", "no_autostash", "no_edit", "stat", "no_stat",
         "no_progress", "verify_signatures",
         "no_verify_signatures", "rerere_autoupdate", "no_rerere_autoupdate", "gpg_sign", "no_gpg_sign",
-        "signoff", "dry_run",
+        "signoff", "no_signoff", "dry_run",
     ])]
     pub quit: bool,
 
@@ -293,7 +342,7 @@ pub struct MergeArgs {
     /// which paths). No index, worktree, HEAD, reflog, object, or merge-state
     /// write happens. Exits 0 for a clean preview and 1 when the merge would
     /// conflict.
-    #[arg(long = "dry-run", conflicts_with_all = ["continue_merge", "abort", "restart", "squash", "no_commit"])]
+    #[arg(long = "dry-run", conflicts_with_all = ["continue_merge", "abort", "restart", "squash", "no_squash", "no_commit"])]
     pub dry_run: bool,
 
     /// Restart the in-progress conflicted merge from scratch (Libra extension,
@@ -305,7 +354,7 @@ pub struct MergeArgs {
     /// `--allow-unrelated-histories` permission but otherwise uses default
     /// merge options (an original `-m`/`--no-ff`/`--squash`/`--no-commit` is
     /// not replayed).
-    #[arg(long, conflicts_with_all = ["branch", "continue_merge", "abort", "ff", "ff_only", "no_ff", "message", "file", "into_name", "cleanup", "edit", "squash", "no_commit", "verify_signatures"])]
+    #[arg(long, conflicts_with_all = ["branch", "continue_merge", "abort", "ff", "ff_only", "no_ff", "message", "file", "into_name", "cleanup", "edit", "squash", "no_squash", "no_commit", "verify_signatures"])]
     pub restart: bool,
 
     /// Refuse to merge unless the current branch can fast-forward to the
@@ -323,12 +372,12 @@ pub struct MergeArgs {
 
     /// Select one or more merge strategies in fallback order. `recursive` is
     /// an alias for `ort`; `resolve` disables recursive bases and renames.
-    #[arg(short = 's', long = "strategy", value_enum, action = clap::ArgAction::Append, conflicts_with_all = ["continue_merge", "abort", "restart", "strategy_option"])]
-    pub strategy: Vec<MergeStrategy>,
+    #[arg(short = 's', long = "strategy", value_parser = parse_merge_strategy_cli, action = clap::ArgAction::Append, conflicts_with_all = ["continue_merge", "abort", "restart"])]
+    pub strategy: Vec<RequestedMergeStrategy>,
 
     /// Pass an option to the default three-way merge. Favor and renormalize
     /// toggles use their last value; whitespace comparison flags compose.
-    #[arg(short = 'X', long = "strategy-option", value_enum, action = clap::ArgAction::Append, conflicts_with_all = ["continue_merge", "abort", "restart", "strategy"])]
+    #[arg(short = 'X', long = "strategy-option", value_enum, action = clap::ArgAction::Append, conflicts_with_all = ["continue_merge", "abort", "restart"])]
     pub strategy_option: Vec<MergeStrategyOption>,
 
     /// Permit a merge when the histories have no common ancestor.
@@ -382,13 +431,23 @@ pub struct MergeArgs {
 
     /// Merge changes but stage the result without committing or moving HEAD
     /// (no merge info recorded); finalize with a normal `commit`.
-    #[arg(long, conflicts_with_all = ["continue_merge", "abort"])]
+    #[arg(long, overrides_with_all = ["squash", "no_squash"], conflicts_with_all = ["continue_merge", "abort"])]
     pub squash: bool,
+
+    /// Perform a regular merge and commit the result, overriding `--squash`
+    /// and `branch.<name>.mergeOptions`. Last one wins with `--squash`.
+    #[arg(long = "no-squash", overrides_with_all = ["squash", "no_squash"], conflicts_with_all = ["continue_merge", "abort"])]
+    pub no_squash: bool,
 
     /// Perform the merge and stage the result but stop before committing,
     /// recording merge state; finalize with `libra merge --continue`.
-    #[arg(long = "no-commit", conflicts_with_all = ["squash", "continue_merge", "abort"])]
+    #[arg(long = "no-commit", overrides_with = "commit", conflicts_with_all = ["squash", "no_squash", "continue_merge", "abort"])]
     pub no_commit: bool,
+
+    /// Force the merge commit even when `branch.<name>.mergeOptions` asks to
+    /// stop before committing (Git's `--commit`).
+    #[arg(long = "commit", overrides_with = "no_commit", conflicts_with_all = ["continue_merge", "abort"])]
+    pub commit: bool,
 
     /// Skip every `.libra/hooks` lifecycle hook for this merge. With
     /// `--continue`, this bypasses the pending commit/message/post hooks.
@@ -418,7 +477,7 @@ pub struct MergeArgs {
     /// pre-merge HEAD vs the new commit). Git shows this by default; Libra
     /// defaults to no diffstat, so `--stat` opts in. Toggle pair with
     /// `--no-stat`/`-n`; the last one wins.
-    #[arg(long = "stat", overrides_with = "no_stat")]
+    #[arg(long = "stat", overrides_with_all = ["stat", "no_stat"])]
     pub stat: bool,
 
     /// Be verbose: print the merge's diffstat. Git passes `-v` through to the
@@ -430,7 +489,7 @@ pub struct MergeArgs {
 
     /// Do not show a diffstat at the end of the merge (Libra's default).
     /// Accepted for Git parity. Toggle pair with `--stat`; the last one wins.
-    #[arg(short = 'n', long = "no-stat", overrides_with = "stat")]
+    #[arg(short = 'n', long = "no-stat", overrides_with_all = ["stat", "no_stat"])]
     pub no_stat: bool,
 
     /// Do not show a progress meter. Accepted for Git parity and is a no-op:
@@ -439,15 +498,17 @@ pub struct MergeArgs {
     #[arg(long = "no-progress")]
     pub no_progress: bool,
 
-    /// Verify that every tip commit being merged carries a valid PGP signature,
-    /// aborting the merge if any tip is unsigned or has a bad signature.
-    /// Like `tag -v`, only signatures made by this repository's vault PGP key can
-    /// be validated (Libra has no external GPG keyring), so a commit signed
-    /// elsewhere — or with an SSH signature — is treated as not verifiable.
+    /// Verify that every tip commit being merged carries a valid OpenPGP or SSH
+    /// signature meeting the required trust floor (`max(gpg.minTrustLevel, marginal)`),
+    /// aborting the merge if any tip is unsigned, bad, or insufficiently trusted.
+    /// OpenPGP signatures are verified via `gpg.program` when configured or the
+    /// repository vault PGP key otherwise; SSH signatures are verified via
+    /// `gpg.ssh.program` (default `ssh-keygen`) against `gpg.ssh.allowedSignersFile`
+    /// (honoring committer timestamp `-Overify-time` and `gpg.ssh.revocationFile`).
     #[arg(long = "verify-signatures", overrides_with = "no_verify_signatures", conflicts_with_all = ["continue_merge", "abort"])]
     pub verify_signatures: bool,
 
-    /// Do not verify that the merged commits carry a valid GPG signature (the
+    /// Do not verify that the merged commits carry a valid signature (the
     /// default). The inverse of `--verify-signatures`; last one wins.
     #[arg(long = "no-verify-signatures", overrides_with = "verify_signatures")]
     pub no_verify_signatures: bool,
@@ -462,20 +523,35 @@ pub struct MergeArgs {
     #[arg(long = "no-rerere-autoupdate", overrides_with = "rerere_autoupdate")]
     pub no_rerere_autoupdate: bool,
 
-    /// Force vault-signing of the merge commit.
-    #[arg(short = 'S', long = "gpg-sign", overrides_with = "no_gpg_sign", conflicts_with_all = ["abort", "restart", "squash", "dry_run"])]
+    /// Force cryptographic signing of the merge commit (using `gpg.program`,
+    /// `gpg.format=ssh`, or the repository vault PGP key).
+    #[arg(short = 'S', long = "gpg-sign", overrides_with = "no_gpg_sign", conflicts_with_all = ["abort", "restart", "squash", "no_squash", "dry_run"])]
     pub gpg_sign: bool,
 
-    /// Do not vault-sign the merge commit. This takes precedence over
-    /// `commit.gpgSign` and the `vault.signing` default.
-    #[arg(long = "no-gpg-sign", overrides_with = "gpg_sign", conflicts_with_all = ["abort", "restart", "squash", "dry_run"])]
+    /// Do not sign the merge commit. This takes precedence over
+    /// `commit.gpgSign` and explicit `vault.signing=true`.
+    #[arg(long = "no-gpg-sign", overrides_with = "gpg_sign", conflicts_with_all = ["abort", "restart", "squash", "no_squash", "dry_run"])]
     pub no_gpg_sign: bool,
 
     /// Append a `Signed-off-by` trailer, using the resolved committer identity.
     /// Git reserves `-s` for selecting a merge strategy, so merge exposes no
     /// short spelling for this option.
-    #[arg(long, conflicts_with_all = ["abort", "restart", "squash", "dry_run"])]
+    #[arg(
+        long,
+        overrides_with_all = ["signoff", "no_signoff"],
+        conflicts_with_all = ["abort", "restart", "squash", "no_squash", "dry_run"]
+    )]
     pub signoff: bool,
+
+    /// Do not append a `Signed-off-by` trailer, overriding `--signoff`,
+    /// `merge.signoff`, and `branch.<name>.mergeOptions`. Last one wins with
+    /// `--signoff`.
+    #[arg(
+        long = "no-signoff",
+        overrides_with_all = ["signoff", "no_signoff"],
+        conflicts_with_all = ["abort", "restart", "squash", "no_squash", "dry_run"]
+    )]
+    pub no_signoff: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -733,6 +809,9 @@ pub(crate) struct PullMergeOptions {
     /// Append a `Signed-off-by` trailer to the merge commit after the final
     /// message-processing hooks have run. `pull` always leaves this false.
     pub signoff: bool,
+    /// Resolved diffstat printing choice (`--stat` / `-n` / `branch.<name>.mergeOptions`
+    /// / `merge.stat`), persisted in `MergeState` for `--continue` and `--restart`.
+    pub show_stat: Option<bool>,
     /// Per-invocation rerere staging policy. `None` inherits
     /// `rerere.autoUpdate`; explicit values are persisted for conflict recovery.
     pub rerere_autoupdate: Option<bool>,
@@ -754,6 +833,9 @@ pub(crate) struct PullMergeOptions {
     /// Read-only sink used only while comparing repeated public `merge -s`
     /// strategies. Pull and ordinary one-strategy merges leave it absent.
     pub strategy_evaluation: Option<StrategyEvaluationSink>,
+    /// True when invoked from `libra pull`, so fast-forward reflog entries use
+    /// `ReflogAction::Pull` (`pull: fast-forward`) instead of `merge ...`.
+    pub from_pull: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -806,6 +888,8 @@ pub(crate) enum PullMergeError {
     InvalidAutostashConfig(String),
     #[error("{0} - not something we can merge")]
     InvalidTarget(String),
+    #[error("{0}")]
+    InvalidOptions(String),
     #[error("failed to load merge target '{commit_id}': {detail}")]
     TargetLoad { commit_id: String, detail: String },
     #[error("failed to load current commit '{commit_id}': {detail}")]
@@ -821,9 +905,17 @@ pub(crate) enum PullMergeError {
     )]
     OctopusConflict { target: String, paths: String },
     #[error(
-        "merge strategy '{strategy}' handles one target only; omit '-s' to use the automatic octopus strategy, or use '-s ours'"
+        "Not handling anything other than two heads merge.\nMerge with strategy {strategy} failed."
     )]
-    OctopusStrategyUnsupported { strategy: String },
+    TwoHeadOnlyStrategyFailed { strategy: String },
+    #[error("Merge with strategy octopus failed.")]
+    OctopusMergeFailed,
+    #[error("No merge strategy handled the merge.")]
+    NoStrategyHandled,
+    #[error("Merge with strategy {name} failed.")]
+    ExternalStrategyFailed { name: String },
+    #[error("Merge with strategy {name} failed.")]
+    ExternalStrategyUnhandled { name: String },
     /// A three-way merge input carries a gitlink the merge would have to
     /// arbitrate. Refused before any index/worktree write (ADR-MG-01) rather
     /// than silently dropped from the merge result the way it used to be.
@@ -831,6 +923,7 @@ pub(crate) enum PullMergeError {
     GitlinkUnsupported(GitlinkNotSupported),
     /// A sparse checkout (`core.sparseCheckout=true`) can only merge the
     /// directory-rename shape today; everything else stays fail-closed.
+    #[allow(dead_code)]
     #[error(
         "this merge is not supported in a sparse checkout yet: only a directory \
          rename combined with additions on the other side can be merged"
@@ -873,15 +966,23 @@ pub(crate) enum PullMergeError {
     #[error("you must resolve all merge conflicts before continuing")]
     UnresolvedConflicts,
     #[error("uncommitted changes, cannot merge")]
-    DirtyWorktree,
+    ContinueDirty,
+    #[error("{0}")]
+    FastForwardRefusal(String),
     #[error(
         "cannot inspect worktree before merge: {0}; fix the unreadable or unsafe path and retry"
     )]
     WorktreeCheck(String),
     #[error("untracked working tree file would be overwritten by merge: {path}")]
     UntrackedOverwrite { path: String },
+    #[error("Updating the following directories would lose untracked files in them:\n\t{dir}")]
+    UntrackedDirectoryOverwrite { dir: String },
     #[error("non-fast-forward merge refused (current {current}, target {target})")]
-    NonFastForward { current: String, target: String },
+    NonFastForward {
+        current: String,
+        target: String,
+        show_advice: bool,
+    },
     #[error("failed to load merge state: {0}")]
     StateLoad(String),
     #[error("failed to save merge state: {0}")]
@@ -914,6 +1015,8 @@ pub(crate) enum PullMergeError {
     Restore(String),
     #[error("commit {commit} does not have a GPG signature")]
     UnsignedMergeCommit { commit: String },
+    #[error("commit {commit} has an untrusted GPG signature, allegedly by \"{signer}\"")]
+    UntrustedMergeSignature { commit: String, signer: String },
     #[error("commit {commit} has a bad GPG signature")]
     BadMergeSignature { commit: String },
     #[error("failed to verify the signature of the merged commit: {0}")]
@@ -930,22 +1033,34 @@ pub(crate) enum PullMergeError {
         "invalid merge message cleanup mode '{0}' (expected strip/whitespace/verbatim/scissors/default)"
     )]
     InvalidCleanup(String),
-    #[error("failed to edit merge commit message: {0}")]
+    #[error("Not committing merge; use 'libra commit' to complete the merge.")]
     Editor(String),
+    #[error("{}", format_dirty_merge_refusal(paths, strategy.as_deref()))]
+    DirtyOverlap {
+        paths: String,
+        strategy: Option<String>,
+    },
+    #[error("{}", format_dirty_merge_refusal(paths, strategy.as_deref()))]
+    DirtyStaged {
+        paths: String,
+        strategy: Option<String>,
+    },
     #[error(transparent)]
     HistoryConfig(#[from] crate::command::history_config::HistoryConfigError),
 }
 
-pub(crate) type MergeError = PullMergeError;
-
-fn merge_worktree_check_error(error: switch::SwitchError) -> PullMergeError {
-    match error {
-        switch::SwitchError::DirtyUnstaged | switch::SwitchError::DirtyUncommitted => {
-            PullMergeError::DirtyWorktree
-        }
-        other => PullMergeError::WorktreeCheck(other.to_string()),
+fn format_dirty_merge_refusal(paths: &str, strategy: Option<&str>) -> String {
+    match strategy {
+        Some(strategy) => format!(
+            "Your local changes to the following files would be overwritten by merge:\n  {paths}\nMerge with strategy {strategy} failed."
+        ),
+        None => format!(
+            "Your local changes to the following files would be overwritten by merge:\n  {paths}"
+        ),
     }
 }
+
+pub(crate) type MergeError = PullMergeError;
 
 impl From<PullMergeError> for CliError {
     fn from(error: PullMergeError) -> Self {
@@ -956,6 +1071,8 @@ impl From<PullMergeError> for CliError {
             }
             PullMergeError::InvalidTarget(..) => CliError::command_usage(error.to_string())
                 .with_stable_code(StableErrorCode::CliInvalidTarget),
+            PullMergeError::InvalidOptions(_) => CliError::command_usage(error.to_string())
+                .with_stable_code(StableErrorCode::CliInvalidArguments),
             PullMergeError::TargetLoad { .. }
             | PullMergeError::CurrentLoad { .. }
             | PullMergeError::History(..)
@@ -983,7 +1100,19 @@ impl From<PullMergeError> for CliError {
                 CliError::failure(format!("{error}: {detail}"))
                     .with_stable_code(StableErrorCode::IoReadFailed)
             }
-            PullMergeError::OctopusStrategyUnsupported { .. } => {
+            PullMergeError::ExternalStrategyFailed { .. } => CliError::failure(error.to_string())
+                .with_stable_code(StableErrorCode::ConflictOperationBlocked)
+                .with_exit_code(1),
+            PullMergeError::ExternalStrategyUnhandled { .. } => CliError::failure(error.to_string())
+                .with_stable_code(StableErrorCode::ConflictOperationBlocked)
+                .with_exit_code(2),
+            PullMergeError::NoStrategyHandled => CliError::failure(error.to_string())
+                .with_stable_code(StableErrorCode::ConflictOperationBlocked)
+                .with_exit_code(2),
+            PullMergeError::TwoHeadOnlyStrategyFailed { .. } => CliError::failure(error.to_string())
+                .with_stable_code(StableErrorCode::ConflictOperationBlocked)
+                .with_exit_code(2),
+            PullMergeError::OctopusMergeFailed => {
                 CliError::failure(error.to_string())
                     .with_stable_code(StableErrorCode::Unsupported)
             }
@@ -1004,9 +1133,10 @@ impl From<PullMergeError> for CliError {
                     "or drop the gitlink entry from the branches being merged so no submodule decision is needed",
                 ),
             PullMergeError::UnsignedMergeCommit { .. }
+            | PullMergeError::UntrustedMergeSignature { .. }
             | PullMergeError::BadMergeSignature { .. } => CliError::failure(error.to_string())
                 .with_stable_code(StableErrorCode::RepoStateInvalid)
-                .with_hint("the tip commit could not be verified against the vault PGP key")
+                .with_hint("the tip commit signature could not be verified or did not meet the required trust level")
                 .with_hint("re-run without --verify-signatures to merge without verification"),
             PullMergeError::SignatureCheck(..) => CliError::failure(error.to_string())
                 .with_stable_code(StableErrorCode::RepoStateInvalid)
@@ -1031,21 +1161,40 @@ impl From<PullMergeError> for CliError {
                 .with_stable_code(StableErrorCode::RepoStateInvalid)
                 .with_hint("set GIT_EDITOR, core.editor, VISUAL, or EDITOR")
                 .with_hint("or omit --edit to accept the resolved merge message"),
-            PullMergeError::NonFastForward { .. } => CliError::failure(error.to_string())
-                .with_stable_code(StableErrorCode::ConflictOperationBlocked)
-                .with_hint("run 'libra pull' without --ff-only to allow a merge commit")
-                .with_hint("or run 'libra pull --rebase' to replay local commits"),
+            PullMergeError::NonFastForward {
+                show_advice: true, ..
+            } => CliError::fatal(
+                "Not possible to fast-forward, aborting.\n\nDiverging branches can't be fast-forwarded, you need to either:\n\n  git merge --no-ff\n  git rebase\n",
+            )
+            .with_stable_code(StableErrorCode::ConflictOperationBlocked)
+            .with_hint("run 'libra pull' without --ff-only to allow a merge commit")
+            .with_hint("or run 'libra pull --rebase' to replay local commits"),
+            PullMergeError::NonFastForward {
+                show_advice: false, ..
+            } => CliError::fatal("Not possible to fast-forward, aborting.")
+                .with_stable_code(StableErrorCode::ConflictOperationBlocked),
             PullMergeError::Conflicts { squash: true, .. } => CliError::failure(error.to_string())
                 .with_stable_code(StableErrorCode::ConflictOperationBlocked)
+                .with_exit_code(1)
                 .with_hint("resolve conflicts, stage the resolved paths with 'libra add', then run 'libra commit'"),
-            PullMergeError::Conflicts { squash: false, .. }
-            | PullMergeError::DirtyWorktree
+            PullMergeError::Conflicts { squash: false, .. } => CliError::failure(error.to_string())
+                .with_stable_code(StableErrorCode::ConflictOperationBlocked)
+                .with_exit_code(1)
+                .with_hint("resolve conflicts, then run 'libra merge --continue'")
+                .with_hint("or run 'libra merge --abort' to restore the pre-merge state"),
+            PullMergeError::FastForwardRefusal(..) => CliError::failure(error.to_string())
+                .with_stable_code(StableErrorCode::ConflictOperationBlocked)
+                .with_exit_code(1),
+            PullMergeError::ContinueDirty => CliError::failure(error.to_string())
+                .with_stable_code(StableErrorCode::ConflictOperationBlocked),
+            PullMergeError::DirtyOverlap { .. }
+            | PullMergeError::DirtyStaged { .. }
             | PullMergeError::UntrackedOverwrite { .. }
+            | PullMergeError::UntrackedDirectoryOverwrite { .. }
             | PullMergeError::MergeInProgress
             | PullMergeError::UnresolvedConflicts => CliError::failure(error.to_string())
                 .with_stable_code(StableErrorCode::ConflictOperationBlocked)
-                .with_hint("resolve conflicts, then run 'libra merge --continue'")
-                .with_hint("or run 'libra merge --abort' to restore the pre-merge state"),
+                .with_exit_code(2),
             PullMergeError::NoMergeInProgress => CliError::failure(error.to_string())
                 .with_stable_code(StableErrorCode::RepoStateInvalid)
                 .with_hint("start a merge with 'libra merge <branch>'"),
@@ -1081,8 +1230,16 @@ impl From<PullMergeError> for CliError {
                 CliError::fatal(error.to_string()).with_stable_code(StableErrorCode::IoReadFailed)
             }
             PullMergeError::HistoryConfig(
-                crate::command::history_config::HistoryConfigError::Read { .. },
-            ) => CliError::fatal(error.to_string()).with_stable_code(StableErrorCode::IoReadFailed),
+                crate::command::history_config::HistoryConfigError::Read { key, .. },
+            ) => {
+                let cli_err = CliError::fatal(error.to_string())
+                    .with_stable_code(StableErrorCode::IoReadFailed);
+                if key == "vault.signing" {
+                    cli_err.with_hint("check vault configuration with 'libra config --list'")
+                } else {
+                    cli_err
+                }
+            }
             PullMergeError::HistoryConfig(
                 crate::command::history_config::HistoryConfigError::Invalid { .. },
             ) => CliError::command_usage(error.to_string())
@@ -1157,10 +1314,7 @@ pub async fn execute_safe(args: MergeArgs, output: &OutputConfig) -> CliResult<(
         crate::internal::sequencer::SequenceKind::Merge,
     )
     .await?;
-    // `args` is moved into `run_merge`; capture the diffstat opt-in first.
-    // `-v` implies the diffstat, but `--no-stat` (Git) still suppresses it.
-    let show_stat = args.stat || (args.verbose && !args.no_stat);
-    let result = run_merge(args, output).await.map_err(merge_error_to_cli)?;
+    let (result, show_stat) = run_merge(args, output).await.map_err(merge_error_to_cli)?;
     render_merge_output(&result, output)?;
     maybe_print_merge_stat(show_stat, &result, output).await;
     // `--dry-run` that would conflict: the summary (human or JSON) has been
@@ -1182,25 +1336,46 @@ pub(crate) async fn preflight_before_operation_boundary(
     args: &MergeArgs,
     _output: &OutputConfig,
 ) -> CliResult<()> {
+    if let Some(into_name) = args.into_name.as_deref()
+        && let Err(message) = crate::command::merge_message::validate_into_name(into_name)
+    {
+        return Err(CliError::from(PullMergeError::InvalidOptions(message)));
+    }
+    if args
+        .strategy
+        .iter()
+        .any(|strategy| matches!(strategy, RequestedMergeStrategy::External(_)))
+    {
+        return Ok(());
+    }
     if args.dry_run
-        || args.branch.is_empty()
         || args.continue_merge
         || args.abort
         || args.restart
         || args.quit
-        || args.strategy.contains(&MergeStrategy::Ours)
+        || args
+            .strategy
+            .contains(&RequestedMergeStrategy::Builtin(MergeStrategy::Ours))
     {
         return Ok(());
     }
+
+    let raw_targets: Vec<String> = if args.branch.is_empty() {
+        match resolve_default_merge_upstream().await? {
+            Some(upstream) => vec![upstream],
+            None => return Ok(()),
+        }
+    } else {
+        args.branch.clone()
+    };
+    let targets = expand_merge_branch_args(&raw_targets).await?;
 
     let current_index = Index::load(path::index()).map_err(|error| {
         CliError::fatal(format!("failed to load index: {error}"))
             .with_stable_code(StableErrorCode::IoReadFailed)
     })?;
-    for target_ref in &args.branch {
-        let target_id = resolve_merge_target(target_ref)
-            .await
-            .map_err(|_| PullMergeError::InvalidTarget(target_ref.clone()))?;
+    for target_ref in &targets {
+        let target_id = resolve_merge_target(target_ref).await?.oid;
         let target_commit: Commit =
             load_object(&target_id).map_err(|error| PullMergeError::TargetLoad {
                 commit_id: target_id.to_string(),
@@ -1208,11 +1383,24 @@ pub(crate) async fn preflight_before_operation_boundary(
             })?;
         let (target_items, target_gitlinks) = commit_tree_split_for_merge(&target_commit)?;
         let target_gitlink_paths: Vec<PathBuf> = target_gitlinks.keys().cloned().collect();
-        ensure_no_untracked_conflicts(
+        if let Err(error) = ensure_no_untracked_conflicts(
             &current_index,
             &worktree_paths_to_write(&target_items),
             &target_gitlink_paths,
-        )?;
+        ) {
+            let fast_forward = match Head::current_commit().await {
+                Some(current) => crate::internal::merge_base::merge_bases(&current, &target_id)
+                    .map(|bases| bases.len() == 1 && bases[0] == current)
+                    .unwrap_or(false),
+                None => false,
+            };
+            let error = if fast_forward {
+                PullMergeError::FastForwardRefusal(error.to_string())
+            } else {
+                error
+            };
+            return Err(CliError::from(error));
+        }
     }
     Ok(())
 }
@@ -1242,7 +1430,119 @@ async fn maybe_print_merge_stat(show_stat: bool, result: &MergeOutput, output: &
     }
 }
 
-async fn run_merge(args: MergeArgs, output: &OutputConfig) -> Result<MergeOutput, MergeError> {
+async fn resolve_merge_show_stat(args: &MergeArgs) -> Result<bool, MergeError> {
+    if args.stat {
+        Ok(true)
+    } else if args.no_stat {
+        Ok(false)
+    } else if args.verbose {
+        Ok(true)
+    } else {
+        Ok(crate::command::history_config::merge_stat()
+            .await?
+            .unwrap_or(false))
+    }
+}
+
+async fn resolve_merge_signoff(args: &MergeArgs) -> Result<bool, MergeError> {
+    if args.signoff {
+        Ok(true)
+    } else if args.no_signoff {
+        Ok(false)
+    } else {
+        Ok(crate::command::history_config::merge_signoff()
+            .await?
+            .unwrap_or(false))
+    }
+}
+
+/// Map a remote ref (e.g. `refs/heads/main`) through configured `remote.<name>.fetch`
+/// refspecs (e.g. `+refs/heads/*:refs/remotes/origin/*`) to its local tracking ref.
+fn map_remote_ref_via_fetch_specs(remote_ref: &str, fetch_specs: &[String]) -> Option<String> {
+    for raw_spec in fetch_specs {
+        let spec = raw_spec.trim();
+        if spec.is_empty() || spec.starts_with('^') {
+            continue;
+        }
+        let spec = spec.strip_prefix('+').unwrap_or(spec);
+        let Some((src, dst)) = spec.split_once(':') else {
+            continue;
+        };
+        if dst.is_empty() {
+            continue;
+        }
+        if let (Some((src_prefix, src_suffix)), Some((dst_prefix, dst_suffix))) =
+            (src.split_once('*'), dst.split_once('*'))
+        {
+            if let Some(rest) = remote_ref.strip_prefix(src_prefix)
+                && let Some(mid) = rest.strip_suffix(src_suffix)
+            {
+                return Some(format!("{dst_prefix}{mid}{dst_suffix}"));
+            }
+        } else if src == remote_ref {
+            return Some(dst.to_string());
+        }
+    }
+    None
+}
+
+/// Resolve Git's default upstream merge target (`builtin/merge.c::default_to_upstream`)
+/// when `libra merge` is invoked without positional branch arguments.
+async fn resolve_default_merge_upstream() -> Result<Option<String>, MergeError> {
+    let branch_name = match Head::current_result()
+        .await
+        .map_err(|error| PullMergeError::HeadResolve(error.to_string()))?
+    {
+        Head::Branch(name) => name,
+        Head::Detached(_) => return Ok(None),
+    };
+    let Some(branch_config) = ConfigKv::branch_config(&branch_name)
+        .await
+        .map_err(|error| {
+            PullMergeError::History(format!(
+                "failed to read upstream config for branch '{branch_name}': {error}"
+            ))
+        })?
+    else {
+        return Ok(None);
+    };
+    let remote = branch_config.remote.trim();
+    let merge = branch_config.merge.trim();
+    if remote.is_empty() || merge.is_empty() {
+        return Ok(None);
+    }
+    let full_remote_ref = if merge.starts_with("refs/") {
+        merge.to_string()
+    } else {
+        format!("refs/heads/{merge}")
+    };
+    if remote == "." {
+        return Ok(Some(full_remote_ref));
+    }
+    let fetch_key = format!("remote.{remote}.fetch");
+    let fetch_specs: Vec<String> = ConfigKv::get_all(&fetch_key)
+        .await
+        .map_err(|error| {
+            PullMergeError::History(format!(
+                "failed to read remote fetch config '{fetch_key}': {error}"
+            ))
+        })?
+        .into_iter()
+        .map(|entry| entry.value)
+        .collect();
+    if let Some(mapped) = map_remote_ref_via_fetch_specs(&full_remote_ref, &fetch_specs) {
+        return Ok(Some(mapped));
+    }
+    let short_merge = full_remote_ref
+        .strip_prefix("refs/heads/")
+        .unwrap_or(&full_remote_ref);
+    Ok(Some(format!("refs/remotes/{remote}/{short_merge}")))
+}
+
+async fn run_merge(
+    mut args: MergeArgs,
+    output: &OutputConfig,
+) -> Result<(MergeOutput, bool), MergeError> {
     // `--restart` operates on the saved merge state alone; clap guarantees no
     // branch positional or option flags accompany it (conflicts_with_all).
     if args.restart {
@@ -1252,7 +1552,7 @@ async fn run_merge(args: MergeArgs, output: &OutputConfig) -> Result<MergeOutput
     // does not call the abort/reset path, because its contract is to retain
     // the current index stages and conflict-marked working tree.
     if args.quit {
-        return run_merge_quit(output).await;
+        return Ok((run_merge_quit(output).await?, false));
     }
     if let Some(cleanup) = &args.cleanup
         && parse_cleanup_mode(cleanup).is_none()
@@ -1275,8 +1575,51 @@ async fn run_merge(args: MergeArgs, output: &OutputConfig) -> Result<MergeOutput
     } else {
         None
     };
-    match (args.branch.as_slice(), args.continue_merge, args.abort) {
-        (branches, false, false) if !branches.is_empty() => {
+    let mut branch_args = args.branch.clone();
+    if branch_args.is_empty()
+        && !args.continue_merge
+        && !args.abort
+        && let Some(upstream) = resolve_default_merge_upstream().await?
+    {
+        branch_args.push(upstream);
+    }
+    match (branch_args.as_slice(), args.continue_merge, args.abort) {
+        (raw_branches, false, false) if !raw_branches.is_empty() => {
+            let expanded_branches = expand_merge_branch_args(raw_branches).await?;
+            let branches = expanded_branches.as_slice();
+            let current_branch = match Head::current_result()
+                .await
+                .map_err(|error| PullMergeError::HeadResolve(error.to_string()))?
+            {
+                Head::Branch(name) => Some(name),
+                Head::Detached(_) => None,
+            };
+            if let Some(branch) = current_branch.as_deref() {
+                apply_branch_merge_options(&mut args, branch).await?;
+            } else {
+                validate_effective_merge_args(&args)?;
+            }
+            let show_stat = resolve_merge_show_stat(&args).await?;
+            let signoff = resolve_merge_signoff(&args).await?;
+            if let Some(cleanup) = &args.cleanup
+                && parse_cleanup_mode(cleanup).is_none()
+            {
+                return Err(MergeError::InvalidCleanup(cleanup.clone()));
+            }
+            let message_override = match message_override {
+                Some(msg) => Some(msg),
+                None => match &args.file {
+                    Some(path) => Some(read_merge_message(Path::new(path))?),
+                    None => args.message.clone(),
+                },
+            };
+            let explicit_signing_policy = match explicit_signing_policy {
+                Some(policy) => Some(policy),
+                None if args.gpg_sign || args.no_gpg_sign => {
+                    Some(signing::resolve_signing_policy(args.gpg_sign, args.no_gpg_sign).await?)
+                }
+                None => None,
+            };
             let requested_strategies = args.strategy.clone();
             let strategy_options = parse_merge_strategy_options(&args.strategy_option);
             let (ff_only, no_ff) = if args.ff_only {
@@ -1296,6 +1639,11 @@ async fn run_merge(args: MergeArgs, output: &OutputConfig) -> Result<MergeOutput
                     Some(crate::command::history_config::MergeFastForward::Only) => (true, false),
                 }
             };
+            if args.squash && no_ff {
+                return Err(PullMergeError::InvalidOptions(
+                    "options '--squash' and '--no-ff.' cannot be used together".to_string(),
+                ));
+            }
             let verify_signatures = if args.verify_signatures {
                 true
             } else if args.no_verify_signatures {
@@ -1312,10 +1660,14 @@ async fn run_merge(args: MergeArgs, output: &OutputConfig) -> Result<MergeOutput
             } else {
                 crate::command::history_config::merge_log_limit().await?
             };
+            let first_builtin = match requested_strategies.first() {
+                Some(RequestedMergeStrategy::Builtin(builtin)) => Some(*builtin),
+                _ => None,
+            };
             let options = PullMergeOptions {
                 ff_only,
                 no_ff,
-                strategy: requested_strategies.first().copied(),
+                strategy: first_builtin,
                 favor: strategy_options.favor,
                 whitespace: strategy_options.whitespace,
                 renormalize: strategy_options.renormalize,
@@ -1332,7 +1684,8 @@ async fn run_merge(args: MergeArgs, output: &OutputConfig) -> Result<MergeOutput
                 verify_signatures,
                 merge_log,
                 dry_run: args.dry_run,
-                signoff: args.signoff,
+                signoff,
+                show_stat: Some(show_stat),
                 rerere_autoupdate: rerere_autoupdate_override(
                     args.rerere_autoupdate,
                     args.no_rerere_autoupdate,
@@ -1350,8 +1703,9 @@ async fn run_merge(args: MergeArgs, output: &OutputConfig) -> Result<MergeOutput
                 },
                 preserve_held_autostash: false,
                 strategy_evaluation: None,
+                from_pull: false,
             };
-            if let [branch] = branches {
+            let summary = if let [branch] = branches {
                 if requested_strategies.len() > 1 {
                     run_merge_with_strategy_fallback(
                         branch,
@@ -1359,39 +1713,65 @@ async fn run_merge(args: MergeArgs, output: &OutputConfig) -> Result<MergeOutput
                         output,
                         options,
                         &requested_strategies,
+                        &args.strategy_option,
                     )
-                    .await
+                    .await?
                 } else {
-                    let selected = requested_strategies
-                        .first()
-                        .copied()
-                        .unwrap_or(MergeStrategy::Ort);
-                    run_merge_for_pull_with_options(branch, branch, output, options)
-                        .await
-                        .map(|summary| attach_selected_strategy(summary, selected.name()))
+                    match requested_strategies.first() {
+                        Some(RequestedMergeStrategy::External(name)) => {
+                            run_external_merge_strategy(
+                                name,
+                                branches,
+                                &options,
+                                &args.strategy_option,
+                                output,
+                                true,
+                            )
+                            .await?
+                        }
+                        Some(RequestedMergeStrategy::Builtin(selected)) => {
+                            let summary =
+                                run_merge_for_pull_with_options(branch, branch, output, options)
+                                    .await?;
+                            attach_selected_strategy(summary, selected.name())
+                        }
+                        None => {
+                            let summary =
+                                run_merge_for_pull_with_options(branch, branch, output, options)
+                                    .await?;
+                            attach_selected_strategy(summary, MergeStrategy::Ort.name())
+                        }
+                    }
                 }
             } else {
-                match requested_strategies.as_slice() {
-                    [] => run_octopus_merge(branches, output, options)
-                        .await
-                        .map(|summary| attach_selected_strategy(summary, "octopus")),
-                    [MergeStrategy::Ours] => run_octopus_merge(branches, output, options)
-                        .await
-                        .map(|summary| attach_selected_strategy(summary, "ours")),
-                    [strategy] => Err(PullMergeError::OctopusStrategyUnsupported {
-                        strategy: strategy.name().to_string(),
-                    }),
-                    _ => Err(PullMergeError::OctopusStrategyUnsupported {
-                        strategy: requested_strategies
-                            .iter()
-                            .map(|strategy| strategy.name())
-                            .collect::<Vec<_>>()
-                            .join(", "),
-                    }),
-                }
-            }
+                run_multi_head_merge(
+                    branches,
+                    output,
+                    options,
+                    &requested_strategies,
+                    &args.strategy_option,
+                )
+                .await?
+            };
+            Ok((summary, show_stat))
         }
         ([], true, false) => {
+            let show_stat_override = if args.stat {
+                Some(true)
+            } else if args.no_stat {
+                Some(false)
+            } else if args.verbose {
+                Some(true)
+            } else {
+                None
+            };
+            let signoff_override = if args.signoff {
+                Some(true)
+            } else if args.no_signoff {
+                Some(false)
+            } else {
+                None
+            };
             run_merge_continue(
                 output,
                 args.no_verify,
@@ -1399,14 +1779,773 @@ async fn run_merge(args: MergeArgs, output: &OutputConfig) -> Result<MergeOutput
                 args.cleanup,
                 args.edit,
                 explicit_signing_policy,
-                args.signoff,
+                signoff_override,
+                show_stat_override,
             )
             .await
         }
-        ([], false, true) => run_merge_abort(output).await,
+        ([], false, true) => Ok((run_merge_abort(output).await?, false)),
         ([], false, false) => Err(MergeError::MissingAction),
         _ => Err(MergeError::ConflictingAction),
     }
+}
+
+/// Expand any `"FETCH_HEAD"` merge argument into all mergeable entries from
+/// `.libra/FETCH_HEAD` (CFP-25 / `#1000` / `DEFER-I976-01`).
+///
+/// - 0 mergeable entries -> `InvalidTarget("FETCH_HEAD")` (`not something we can merge`)
+/// - 1 mergeable entry   -> preserves `"FETCH_HEAD"` for the standard 2-parent/FF path
+/// - >=2 entries         -> expands into individual commit OIDs for octopus merge
+async fn expand_merge_branch_args(raw: &[String]) -> Result<Vec<String>, PullMergeError> {
+    let mut expanded = Vec::with_capacity(raw.len());
+    for target in raw {
+        if target == crate::internal::pseudo_ref::PseudoRef::FetchHead.name() {
+            let entries = crate::internal::pseudo_ref::WorktreePseudoRefs::for_request()
+                .resolve_fetch_head_all_mergeable()
+                .map_err(PullMergeError::History)?;
+            if entries.is_empty() {
+                return Err(PullMergeError::InvalidTarget(target.clone()));
+            }
+            if entries.len() == 1 {
+                expanded.push(target.clone());
+            } else {
+                for entry in entries {
+                    expanded.push(entry.oid);
+                }
+            }
+        } else {
+            expanded.push(target.clone());
+        }
+    }
+    Ok(expanded)
+}
+
+enum ExternalAttemptOutcome {
+    Clean(MergeOutput),
+    Conflict { score: StrategyEvaluationScore },
+    Unhandled,
+}
+
+async fn rewind_tree_to_pristine_head() -> Result<(), PullMergeError> {
+    let reset_args = <crate::command::reset::ResetArgs as clap::Parser>::try_parse_from([
+        "reset", "--hard", "HEAD",
+    ])
+    .map_err(|error| PullMergeError::WorkdirReset(error.to_string()))?;
+    let quiet = OutputConfig {
+        quiet: true,
+        ..Default::default()
+    };
+    crate::command::reset::execute_safe_internal(reset_args, &quiet)
+        .await
+        .map_err(|error| PullMergeError::WorkdirReset(error.render()))
+}
+
+fn score_external_conflict_index(current_commit: &Commit) -> StrategyEvaluationScore {
+    let Ok(index) = Index::load(path::index()) else {
+        return StrategyEvaluationScore {
+            differing_files: usize::MAX / 2,
+            unmerged_entries: usize::MAX / 2,
+        };
+    };
+    let unmerged_entries = (1..=3)
+        .map(|stage| index.tracked_entries(stage).len())
+        .sum();
+    let differing_files = commit_tree_items_with_gitlinks(current_commit)
+        .ok()
+        .map(|head_items| {
+            let mut stage0 = HashMap::new();
+            for entry in index.tracked_entries(0) {
+                if let Ok(mode) = index_mode_to_tree_item_mode(entry.mode) {
+                    stage0.insert(
+                        PathBuf::from(&entry.name),
+                        MergeTreeEntry {
+                            hash: entry.hash,
+                            mode,
+                        },
+                    );
+                }
+            }
+            count_item_map_changes(&head_items, &stage0)
+        })
+        .unwrap_or(0);
+    StrategyEvaluationScore {
+        differing_files,
+        unmerged_entries,
+    }
+}
+
+async fn resolve_merge_message(
+    current: &Commit,
+    targets: &[(MergeTarget, Commit)],
+    head_name: &str,
+    settings: MergeMessageSettings<'_>,
+    skip_hooks: bool,
+    output: &OutputConfig,
+) -> Result<String, PullMergeError> {
+    let initial = if targets.len() == 1 {
+        build_initial_merge_message(current.id, &targets[0].0, head_name, settings).await?
+    } else {
+        build_initial_octopus_message(current, targets, head_name, settings).await?
+    };
+    run_merge_message_lifecycle(
+        &initial,
+        settings.cleanup,
+        settings.edit,
+        skip_hooks,
+        output,
+    )
+    .await
+}
+
+async fn run_external_merge_strategy(
+    name: &str,
+    branches: &[String],
+    options: &PullMergeOptions,
+    strategy_options: &[MergeStrategyOption],
+    output: &OutputConfig,
+    manage_autostash: bool,
+) -> Result<MergeOutput, MergeError> {
+    match attempt_external_merge_strategy(
+        name,
+        branches,
+        options,
+        strategy_options,
+        output,
+        true,
+        manage_autostash,
+    )
+    .await?
+    {
+        ExternalAttemptOutcome::Clean(summary) => Ok(summary),
+        ExternalAttemptOutcome::Conflict { .. } => Err(MergeError::ExternalStrategyFailed {
+            name: name.to_string(),
+        }),
+        ExternalAttemptOutcome::Unhandled => Err(MergeError::ExternalStrategyUnhandled {
+            name: name.to_string(),
+        }),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn attempt_external_merge_strategy(
+    name: &str,
+    branches: &[String],
+    options: &PullMergeOptions,
+    strategy_options: &[MergeStrategyOption],
+    output: &OutputConfig,
+    record_conflict_state: bool,
+    manage_autostash: bool,
+) -> Result<ExternalAttemptOutcome, MergeError> {
+    if MergeState::load_optional_sync()
+        .map_err(PullMergeError::StateLoad)?
+        .is_some()
+    {
+        return Err(PullMergeError::MergeInProgress);
+    }
+    if branches.is_empty() {
+        return Err(MergeError::MissingAction);
+    }
+    let current_id = Head::current_commit()
+        .await
+        .ok_or(MergeError::HeadResolve("HEAD is unborn".to_string()))?;
+    let current_commit: Commit =
+        load_object(&current_id).map_err(|error| MergeError::CurrentLoad {
+            commit_id: current_id.to_string(),
+            detail: error.to_string(),
+        })?;
+    let mut resolved_targets = Vec::with_capacity(branches.len());
+    for branch in branches {
+        let resolved = resolve_merge_target(branch).await?;
+        let target_commit: Commit =
+            load_object(&resolved.oid).map_err(|error| MergeError::TargetLoad {
+                commit_id: resolved.oid.to_string(),
+                detail: error.to_string(),
+            })?;
+        if options.verify_signatures {
+            let signer = verify_merge_commit_signature(&target_commit).await?;
+            if !output.quiet && !output.is_json() {
+                println!(
+                    "Commit {} has a good GPG signature by {signer}",
+                    target_commit
+                        .id
+                        .to_string()
+                        .chars()
+                        .take(7)
+                        .collect::<String>()
+                );
+            }
+        }
+        resolved_targets.push((resolved, target_commit));
+    }
+
+    let mut bases = if resolved_targets.len() == 1 {
+        crate::internal::merge_base::merge_bases(&current_id, &resolved_targets[0].1.id)
+            .map_err(|error| MergeError::History(error.to_string()))?
+    } else {
+        let mut tips = Vec::with_capacity(resolved_targets.len() + 1);
+        tips.push(current_id);
+        tips.extend(resolved_targets.iter().map(|(_, commit)| commit.id));
+        crate::internal::merge_base::octopus_merge_bases(&tips)
+            .map_err(|error| MergeError::History(error.to_string()))?
+    };
+    if bases.is_empty() && !options.allow_unrelated_histories {
+        return Err(MergeError::UnrelatedHistories);
+    }
+    bases.sort_by_key(|base| base.to_string());
+
+    if resolved_targets.len() == 1 {
+        let target_commit = &resolved_targets[0].1;
+        if bases.contains(&target_commit.id) {
+            return Ok(ExternalAttemptOutcome::Clean(PullMergeSummary {
+                strategy: "already-up-to-date".to_string(),
+                selected_strategy: None,
+                old_commit: Some(current_id.to_string()),
+                commit: None,
+                files_changed: 0,
+                up_to_date: true,
+                parents: Vec::new(),
+                conflicted_paths: Vec::new(),
+                aborted: false,
+                continued: false,
+                dry_run: options.dry_run,
+                would_conflict: false,
+                conflict_kinds: Vec::new(),
+                autostash: None,
+            }));
+        }
+        let head_is_sole_base = bases.len() == 1 && bases[0] == current_id;
+        if head_is_sole_base && !options.no_ff && !options.squash && !options.no_commit {
+            let files_changed = count_changed_files(Some(&current_commit), target_commit)?;
+            if manage_autostash && !options.dry_run {
+                prepare_merge_autostash(options, output).await?;
+            }
+            if !options.dry_run {
+                apply_fast_forward_merge(
+                    target_commit.clone(),
+                    &branches[0],
+                    options.from_pull,
+                    output,
+                )
+                .await?;
+            }
+            let autostash = if manage_autostash && !options.dry_run {
+                resolve_pending_autostash(output, false).await
+            } else {
+                None
+            };
+            return Ok(ExternalAttemptOutcome::Clean(PullMergeSummary {
+                strategy: "fast-forward".to_string(),
+                selected_strategy: None,
+                old_commit: Some(current_id.to_string()),
+                commit: Some(target_commit.id.to_string()),
+                files_changed,
+                up_to_date: false,
+                parents: Vec::new(),
+                conflicted_paths: Vec::new(),
+                aborted: false,
+                continued: false,
+                dry_run: options.dry_run,
+                would_conflict: false,
+                conflict_kinds: Vec::new(),
+                autostash,
+            }));
+        }
+        if options.ff_only && !head_is_sole_base {
+            let show_advice = crate::command::history_config::advice_diverging().await?;
+            return Err(PullMergeError::NonFastForward {
+                current: current_id.to_string(),
+                target: target_commit.id.to_string(),
+                show_advice,
+            });
+        }
+    }
+
+    let head_name = current_head_name().await?;
+    let message_settings = MergeMessageSettings::from_pull_options(options);
+    let initial_message = if resolved_targets.len() == 1 {
+        build_initial_merge_message(
+            current_id,
+            &resolved_targets[0].0,
+            &head_name,
+            message_settings,
+        )
+        .await?
+    } else {
+        build_initial_octopus_message(
+            &current_commit,
+            &resolved_targets,
+            &head_name,
+            message_settings,
+        )
+        .await?
+    };
+
+    if manage_autostash && !options.dry_run {
+        prepare_merge_autostash(options, output).await?;
+    }
+
+    let mut command = std::process::Command::new(format!("git-merge-{name}"));
+    for option in strategy_options {
+        command.arg(external_strategy_option_name(*option));
+    }
+    for base in &bases {
+        command.arg(base.to_string());
+    }
+    command.arg("--").arg("HEAD");
+    for (_, target_commit) in &resolved_targets {
+        command.arg(target_commit.id.to_string());
+    }
+    command
+        .current_dir(util::working_dir())
+        .env(
+            crate::internal::operation::middleware::OPERATION_SCOPE_LEASE_HELD_ENV,
+            "1",
+        )
+        .env(
+            crate::internal::operation::middleware::REPOSITORY_REF_LEASE_HELD_ENV,
+            "1",
+        )
+        .stdout(if output.is_json() || output.quiet {
+            std::process::Stdio::null()
+        } else {
+            std::process::Stdio::inherit()
+        })
+        .stderr(if output.is_json() || output.quiet {
+            std::process::Stdio::null()
+        } else {
+            std::process::Stdio::inherit()
+        });
+    let status = command
+        .status()
+        .map_err(|error| MergeError::ExternalStrategyFailed {
+            name: format!("{name} ({error})"),
+        })?;
+    let primary_target_ref = branches[0].clone();
+    let primary_target_id = resolved_targets[0].1.id;
+    let extra_target_ids: Vec<String> = resolved_targets
+        .iter()
+        .skip(1)
+        .map(|(_, commit)| commit.id.to_string())
+        .collect();
+    let extra_target_refs: Vec<String> = branches.iter().skip(1).cloned().collect();
+
+    if !status.success() {
+        if status.code() == Some(1) {
+            if !record_conflict_state {
+                let score = score_external_conflict_index(&current_commit);
+                rewind_tree_to_pristine_head().await?;
+                return Ok(ExternalAttemptOutcome::Conflict { score });
+            }
+            let conflict_message =
+                finalize_merge_message(&initial_message, message_settings.cleanup, false).await?;
+            let conflicted_paths = Index::load(path::index())
+                .map(|index| unresolved_conflicted_paths(&index, &[]))
+                .unwrap_or_default();
+            let conflict_path_bufs: Vec<PathBuf> =
+                conflicted_paths.iter().map(PathBuf::from).collect();
+            let comment_char = merge_comment_char().await?;
+            let use_scissors = merge_uses_scissors_for_conflicts(message_settings.cleanup).await?;
+            let conflict_message = append_conflict_comments_with_options(
+                &conflict_message,
+                &conflict_path_bufs,
+                comment_char,
+                use_scissors,
+            );
+            let merge_state = MergeState {
+                head_name,
+                orig_head: current_id.to_string(),
+                target: primary_target_id.to_string(),
+                target_ref: primary_target_ref,
+                targets: extra_target_ids,
+                target_refs: extra_target_refs,
+                base: bases.first().map(ToString::to_string),
+                strategy: None,
+                external_strategy: Some(name.to_string()),
+                allow_unrelated_histories: options.allow_unrelated_histories,
+                skip_hooks: options.skip_hooks,
+                signing_policy: options.signing_policy,
+                signoff: options.signoff,
+                show_stat: options.show_stat,
+                rerere_autoupdate: options.rerere_autoupdate,
+                conflicted_paths,
+                message: Some(conflict_message.clone()),
+                auto_merge: None,
+            };
+            merge_state.save()?;
+            if let Ok(msg_path) = merge_message_path() {
+                write_merge_message(&msg_path, &conflict_message)?;
+            }
+            if manage_autostash && !options.dry_run {
+                let _ = resolve_pending_autostash(output, false).await;
+            }
+            return Err(MergeError::ExternalStrategyFailed {
+                name: name.to_string(),
+            });
+        }
+        rewind_tree_to_pristine_head().await?;
+        if manage_autostash && !options.dry_run {
+            let _ = resolve_pending_autostash(output, false).await;
+        }
+        if record_conflict_state {
+            return Err(MergeError::ExternalStrategyUnhandled {
+                name: name.to_string(),
+            });
+        }
+        return Ok(ExternalAttemptOutcome::Unhandled);
+    }
+
+    let index =
+        Index::load(path::index()).map_err(|error| MergeError::IndexLoad(error.to_string()))?;
+    let items = index_tree_items(&index)?;
+    let tree_id = create_tree_from_items_map(&items).map_err(MergeError::TreeCreate)?;
+    let files_changed =
+        count_item_map_changes(&commit_tree_items_with_gitlinks(&current_commit)?, &items);
+
+    let mut parent_ids = Vec::with_capacity(resolved_targets.len() + 1);
+    parent_ids.push(current_id);
+    parent_ids.extend(resolved_targets.iter().map(|(_, commit)| commit.id));
+
+    if options.squash {
+        let target_ids: Vec<ObjectHash> = resolved_targets
+            .iter()
+            .map(|(_, commit)| commit.id)
+            .collect();
+        let comment_char = merge_comment_char().await?;
+        record_squash_message_for_targets(current_id, &target_ids, &[], comment_char, false)?;
+        let autostash = if manage_autostash && !options.dry_run {
+            resolve_pending_autostash(output, false).await
+        } else {
+            None
+        };
+        return Ok(ExternalAttemptOutcome::Clean(PullMergeSummary {
+            strategy: "squash".to_string(),
+            selected_strategy: Some(name.to_string()),
+            old_commit: Some(current_id.to_string()),
+            commit: None,
+            files_changed,
+            up_to_date: false,
+            parents: Vec::new(),
+            conflicted_paths: Vec::new(),
+            aborted: false,
+            continued: false,
+            dry_run: false,
+            would_conflict: false,
+            conflict_kinds: Vec::new(),
+            autostash,
+        }));
+    }
+
+    if options.no_commit {
+        let resolved_message =
+            finalize_merge_message(&initial_message, message_settings.cleanup, false).await?;
+        MergeState {
+            head_name,
+            orig_head: current_id.to_string(),
+            target: primary_target_id.to_string(),
+            target_ref: primary_target_ref,
+            targets: extra_target_ids,
+            target_refs: extra_target_refs,
+            base: bases.first().map(ToString::to_string),
+            strategy: None,
+            external_strategy: Some(name.to_string()),
+            allow_unrelated_histories: options.allow_unrelated_histories,
+            skip_hooks: options.skip_hooks,
+            signing_policy: options.signing_policy,
+            signoff: options.signoff,
+            show_stat: options.show_stat,
+            rerere_autoupdate: options.rerere_autoupdate,
+            conflicted_paths: Vec::new(),
+            message: Some(resolved_message),
+            auto_merge: None,
+        }
+        .save()?;
+        let autostash = if manage_autostash && !options.dry_run {
+            resolve_pending_autostash(output, false).await
+        } else {
+            None
+        };
+        return Ok(ExternalAttemptOutcome::Clean(PullMergeSummary {
+            strategy: "no-commit".to_string(),
+            selected_strategy: Some(name.to_string()),
+            old_commit: Some(current_id.to_string()),
+            commit: None,
+            files_changed,
+            up_to_date: false,
+            parents: parent_ids.iter().map(ToString::to_string).collect(),
+            conflicted_paths: Vec::new(),
+            aborted: false,
+            continued: false,
+            dry_run: false,
+            would_conflict: false,
+            conflict_kinds: Vec::new(),
+            autostash,
+        }));
+    }
+
+    if !options.skip_hooks {
+        run_pre_merge_commit_hook(output).await?;
+    }
+    let message = resolve_merge_message(
+        &current_commit,
+        &resolved_targets,
+        &head_name,
+        message_settings,
+        options.skip_hooks,
+        output,
+    )
+    .await?;
+    let policy = match options.signing_policy {
+        Some(policy) => policy,
+        None => signing::resolve_signing_policy(false, false).await?,
+    };
+    let merge_commit = build_merge_commit(
+        tree_id,
+        parent_ids.clone(),
+        &message,
+        policy,
+        options.signoff,
+    )
+    .await?;
+    save_object(&merge_commit, &merge_commit.id)
+        .map_err(|error| MergeError::CommitSave(error.to_string()))?;
+    let upstream = branches.join(", ");
+    update_head_with_reflog(&head_name, merge_commit.id, &upstream, name).await?;
+    reset_index_and_workdir_to_tree(&tree_id).await?;
+    run_advisory_repo_hook(RepoHook::PostCommit, &[], None, output).await;
+    let autostash = if manage_autostash && !options.dry_run {
+        resolve_pending_autostash(output, false).await
+    } else {
+        None
+    };
+    Ok(ExternalAttemptOutcome::Clean(PullMergeSummary {
+        strategy: "external".to_string(),
+        selected_strategy: Some(name.to_string()),
+        old_commit: Some(current_id.to_string()),
+        commit: Some(merge_commit.id.to_string()),
+        files_changed,
+        up_to_date: false,
+        parents: parent_ids.iter().map(ToString::to_string).collect(),
+        conflicted_paths: Vec::new(),
+        aborted: false,
+        continued: false,
+        dry_run: false,
+        would_conflict: false,
+        conflict_kinds: Vec::new(),
+        autostash,
+    }))
+}
+
+fn external_strategy_option_name(option: MergeStrategyOption) -> &'static str {
+    match option {
+        MergeStrategyOption::Ours => "--ours",
+        MergeStrategyOption::Theirs => "--theirs",
+        MergeStrategyOption::IgnoreSpaceChange => "--ignore-space-change",
+        MergeStrategyOption::IgnoreAllSpace => "--ignore-all-space",
+        MergeStrategyOption::IgnoreSpaceAtEol => "--ignore-space-at-eol",
+        MergeStrategyOption::IgnoreCrAtEol => "--ignore-cr-at-eol",
+        MergeStrategyOption::Renormalize => "--renormalize",
+        MergeStrategyOption::NoRenormalize => "--no-renormalize",
+    }
+}
+
+async fn merge_comment_char() -> Result<char, MergeError> {
+    let value =
+        read_cascaded_config_value_strict(LocalIdentityTarget::CurrentRepo, "core.commentChar")
+            .await
+            .map_err(|error| {
+                MergeError::HistoryConfig(
+                    crate::command::history_config::HistoryConfigError::Read {
+                        key: "core.commentChar".to_string(),
+                        detail: format!("{error:#}"),
+                    },
+                )
+            })?;
+    Ok(match value.as_deref() {
+        None | Some("auto") => '#',
+        Some(raw) => {
+            let mut chars = raw.chars();
+            match (chars.next(), chars.next()) {
+                (Some(ch), None) if ch != '\n' => ch,
+                _ => '#',
+            }
+        }
+    })
+}
+
+async fn merge_configured_cleanup() -> Result<Option<CleanupMode>, MergeError> {
+    let value =
+        read_cascaded_config_value_strict(LocalIdentityTarget::CurrentRepo, "commit.cleanup")
+            .await
+            .map_err(|error| {
+                MergeError::HistoryConfig(
+                    crate::command::history_config::HistoryConfigError::Read {
+                        key: "commit.cleanup".to_string(),
+                        detail: format!("{error:#}"),
+                    },
+                )
+            })?;
+    match value {
+        Some(raw) => parse_cleanup_mode(&raw)
+            .map(Some)
+            .ok_or(MergeError::InvalidCleanup(raw)),
+        None => Ok(None),
+    }
+}
+
+async fn merge_uses_scissors_for_conflicts(cli_cleanup: Option<&str>) -> Result<bool, MergeError> {
+    if let Some(raw) = cli_cleanup {
+        let mode =
+            parse_cleanup_mode(raw).ok_or_else(|| MergeError::InvalidCleanup(raw.to_string()))?;
+        return Ok(mode == CleanupMode::Scissors);
+    }
+    Ok(merge_configured_cleanup().await? == Some(CleanupMode::Scissors))
+}
+
+fn validate_effective_merge_args(args: &MergeArgs) -> Result<(), MergeError> {
+    if let Some(into_name) = args.into_name.as_deref() {
+        crate::command::merge_message::validate_into_name(into_name)
+            .map_err(MergeError::InvalidOptions)?;
+    }
+    if args.squash && args.no_commit {
+        return Err(MergeError::InvalidOptions(
+            "options '--squash' and '--no-commit' cannot be used together".to_string(),
+        ));
+    }
+    if args.squash && args.commit && !args.no_commit {
+        return Err(MergeError::InvalidOptions(
+            "options '--squash' and '--commit.' cannot be used together".to_string(),
+        ));
+    }
+    if args.squash && args.no_ff {
+        return Err(MergeError::InvalidOptions(
+            "options '--squash' and '--no-ff.' cannot be used together".to_string(),
+        ));
+    }
+    if args.squash && args.dry_run {
+        return Err(MergeError::InvalidOptions(
+            "options '--squash' and '--dry-run' cannot be used together".to_string(),
+        ));
+    }
+    if args.squash && (args.gpg_sign || args.no_gpg_sign) {
+        return Err(MergeError::InvalidOptions(
+            "options '--squash' and '--gpg-sign'/'--no-gpg-sign' cannot be used together"
+                .to_string(),
+        ));
+    }
+    if args.squash && args.signoff {
+        return Err(MergeError::InvalidOptions(
+            "options '--squash' and '--signoff' cannot be used together".to_string(),
+        ));
+    }
+    if args.squash && args.no_signoff {
+        return Err(MergeError::InvalidOptions(
+            "options '--squash' and '--no-signoff' cannot be used together".to_string(),
+        ));
+    }
+    if args.edit && args.dry_run {
+        return Err(MergeError::InvalidOptions(
+            "options '--edit' and '--dry-run' cannot be used together".to_string(),
+        ));
+    }
+    if args.autostash && args.dry_run {
+        return Err(MergeError::InvalidOptions(
+            "options '--autostash' and '--dry-run' cannot be used together".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn merge_branch_options_into_args(args: &mut MergeArgs, cfg: MergeArgs) -> Result<(), MergeError> {
+    // Precedence (ADR-I978-03): default < branch.<name>.mergeOptions < explicit CLI.
+    if !args.ff && !args.no_ff && !args.ff_only {
+        args.ff = cfg.ff;
+        args.no_ff = cfg.no_ff;
+        args.ff_only = cfg.ff_only;
+    }
+    if !args.squash && !args.no_squash {
+        args.squash = cfg.squash;
+        args.no_squash = cfg.no_squash;
+    }
+    if !args.commit && !args.no_commit {
+        args.commit = cfg.commit;
+        args.no_commit = cfg.no_commit;
+    }
+    if args.log.is_none() && !args.no_log {
+        args.log = cfg.log;
+        args.no_log = cfg.no_log;
+    }
+    if !args.edit && !args.no_edit {
+        args.edit = cfg.edit;
+        args.no_edit = cfg.no_edit;
+    }
+    if !args.stat && !args.no_stat {
+        args.stat = cfg.stat;
+        args.no_stat = cfg.no_stat;
+    }
+    if !args.verify_signatures && !args.no_verify_signatures {
+        args.verify_signatures = cfg.verify_signatures;
+        args.no_verify_signatures = cfg.no_verify_signatures;
+    }
+    if !args.autostash && !args.no_autostash {
+        args.autostash = cfg.autostash;
+        args.no_autostash = cfg.no_autostash;
+    }
+    if !args.rerere_autoupdate && !args.no_rerere_autoupdate {
+        args.rerere_autoupdate = cfg.rerere_autoupdate;
+        args.no_rerere_autoupdate = cfg.no_rerere_autoupdate;
+    }
+    if !args.gpg_sign && !args.no_gpg_sign {
+        args.gpg_sign = cfg.gpg_sign;
+        args.no_gpg_sign = cfg.no_gpg_sign;
+    }
+    if !args.signoff && !args.no_signoff {
+        args.signoff = cfg.signoff;
+        args.no_signoff = cfg.no_signoff;
+    }
+    if args.strategy.is_empty() {
+        args.strategy = cfg.strategy;
+    }
+    if !cfg.strategy_option.is_empty() {
+        let mut combined = cfg.strategy_option;
+        combined.append(&mut args.strategy_option);
+        args.strategy_option = combined;
+    }
+    if args.message.is_none() && args.file.is_none() {
+        args.message = cfg.message;
+        args.file = cfg.file;
+    }
+    if args.into_name.is_none() {
+        args.into_name = cfg.into_name;
+    }
+    if args.cleanup.is_none() {
+        args.cleanup = cfg.cleanup;
+    }
+    args.allow_unrelated_histories |= cfg.allow_unrelated_histories;
+    args.no_verify |= cfg.no_verify;
+    args.verbose |= cfg.verbose;
+    args.no_progress |= cfg.no_progress;
+    args.dry_run |= cfg.dry_run;
+
+    validate_effective_merge_args(args)
+}
+
+async fn apply_branch_merge_options(args: &mut MergeArgs, branch: &str) -> Result<(), MergeError> {
+    let tokens = crate::command::history_config::branch_merge_options(branch).await?;
+    if tokens.is_empty() {
+        return validate_effective_merge_args(args);
+    }
+    let key = format!("branch.{branch}.mergeOptions");
+    let argv = std::iter::once("merge").chain(tokens.iter().map(String::as_str));
+    let cfg = MergeArgs::try_parse_from(argv).map_err(|_| {
+        MergeError::HistoryConfig(
+            crate::command::history_config::HistoryConfigError::Invalid {
+                key,
+                value: tokens.join(" "),
+                expected: "a space-separated option list",
+            },
+        )
+    })?;
+    merge_branch_options_into_args(args, cfg)
 }
 
 const fn rerere_autoupdate_override(enabled: bool, disabled: bool) -> Option<bool> {
@@ -1420,6 +2559,9 @@ const fn rerere_autoupdate_override(enabled: bool, disabled: bool) -> Option<boo
 }
 
 fn attach_selected_strategy(mut summary: PullMergeSummary, selected: &str) -> PullMergeSummary {
+    if summary.selected_strategy.as_deref() == Some("in-index") {
+        return summary;
+    }
     if !matches!(
         summary.strategy.as_str(),
         "fast-forward" | "already-up-to-date" | "abort"
@@ -1434,57 +2576,427 @@ fn attach_selected_strategy(mut summary: PullMergeSummary, selected: &str) -> Pu
 /// clean strategy is then executed once for real. If every strategy conflicts,
 /// the lowest Git `evaluate_result()` score is replayed, with the later
 /// strategy winning a tie (`builtin/merge.c`, git@3cb9185f6).
+fn strategy_unhandled(error: &PullMergeError) -> bool {
+    matches!(
+        error,
+        PullMergeError::DirtyOverlap { .. }
+            | PullMergeError::DirtyStaged { .. }
+            | PullMergeError::UntrackedOverwrite { .. }
+            | PullMergeError::UntrackedDirectoryOverwrite { .. }
+            | PullMergeError::FastForwardRefusal(..)
+            | PullMergeError::OctopusMergeFailed
+            | PullMergeError::TwoHeadOnlyStrategyFailed { .. }
+            | PullMergeError::ExternalStrategyUnhandled { .. }
+    )
+}
+
+async fn validate_multi_head_targets_before_attempt(
+    branches: &[String],
+) -> Result<(), PullMergeError> {
+    if MergeState::load_optional_sync()
+        .map_err(PullMergeError::StateLoad)?
+        .is_some()
+    {
+        return Err(PullMergeError::MergeInProgress);
+    }
+    let initial_index =
+        Index::load(path::index()).map_err(|error| PullMergeError::IndexLoad(error.to_string()))?;
+    let unresolved = unresolved_conflicted_paths(&initial_index, &[]);
+    if !unresolved.is_empty() {
+        return Err(PullMergeError::Conflicts {
+            paths: unresolved.join(", "),
+            squash: true,
+        });
+    }
+    let _current_id = Head::current_commit()
+        .await
+        .ok_or(PullMergeError::OctopusUnbornHead)?;
+    for branch in branches {
+        let resolved = resolve_merge_target(branch).await?;
+        let _: Commit = load_object(&resolved.oid).map_err(|error| PullMergeError::TargetLoad {
+            commit_id: resolved.oid.to_string(),
+            detail: error.to_string(),
+        })?;
+    }
+    Ok(())
+}
+
+/// Dispatch multi-head merges across default `octopus`, explicit single
+/// strategies (failing two-head-only strategies with Git's exit-2 diagnostics
+/// and autostash restoration, or running an external strategy across all
+/// heads), and multi-`-s` fallback chains (MP2-18 / `#1025`, MP2-20 / `#1027`).
+async fn run_multi_head_merge(
+    branches: &[String],
+    output: &OutputConfig,
+    options: PullMergeOptions,
+    requested_strategies: &[RequestedMergeStrategy],
+    strategy_options: &[MergeStrategyOption],
+) -> Result<PullMergeSummary, PullMergeError> {
+    match requested_strategies {
+        [] => {
+            let summary = run_octopus_merge_with_autostash(branches, output, options, true).await?;
+            Ok(attach_selected_strategy(summary, "octopus"))
+        }
+        [RequestedMergeStrategy::Builtin(MergeStrategy::Ours)] => {
+            let summary = run_octopus_merge_with_autostash(branches, output, options, true).await?;
+            Ok(attach_selected_strategy(summary, "ours"))
+        }
+        [RequestedMergeStrategy::Builtin(MergeStrategy::Octopus)] => {
+            let summary = run_octopus_merge_with_autostash(branches, output, options, true).await?;
+            Ok(attach_selected_strategy(summary, "octopus"))
+        }
+        [RequestedMergeStrategy::External(name)] => {
+            run_external_merge_strategy(name, branches, &options, strategy_options, output, true)
+                .await
+        }
+        [RequestedMergeStrategy::Builtin(strategy)] => {
+            validate_multi_head_targets_before_attempt(branches).await?;
+            if !options.dry_run {
+                prepare_merge_autostash(&options, output).await?;
+                let _ = resolve_pending_autostash(output, false).await;
+            }
+            Err(PullMergeError::TwoHeadOnlyStrategyFailed {
+                strategy: strategy.name().to_string(),
+            })
+        }
+        strategies => {
+            run_multi_head_merge_with_strategy_fallback(
+                branches,
+                output,
+                options,
+                strategies,
+                strategy_options,
+            )
+            .await
+        }
+    }
+}
+
+async fn run_multi_head_merge_with_strategy_fallback(
+    branches: &[String],
+    output: &OutputConfig,
+    options: PullMergeOptions,
+    strategies: &[RequestedMergeStrategy],
+    strategy_options: &[MergeStrategyOption],
+) -> Result<PullMergeSummary, PullMergeError> {
+    validate_multi_head_targets_before_attempt(branches).await?;
+    if !options.dry_run {
+        prepare_merge_autostash(&options, output).await?;
+    }
+    let mut any_unhandled = false;
+    let mut best_external_conflict: Option<(String, StrategyEvaluationScore)> = None;
+    let mut outcome: Result<PullMergeSummary, PullMergeError> = Err(PullMergeError::History(
+        "no merge strategy produced an outcome".to_string(),
+    ));
+
+    for (idx, strategy) in strategies.iter().enumerate() {
+        if idx > 0 && !output.is_json() && !output.quiet {
+            println!("Rewinding the tree to pristine...");
+        }
+        if !output.is_json() && !output.quiet {
+            println!("Trying merge strategy {}...", strategy.name());
+        }
+        match strategy {
+            RequestedMergeStrategy::Builtin(
+                MergeStrategy::Ort | MergeStrategy::Recursive | MergeStrategy::Resolve,
+            ) => {
+                if !output.is_json() {
+                    eprintln!("error: Not handling anything other than two heads merge.");
+                }
+                any_unhandled = true;
+            }
+            RequestedMergeStrategy::Builtin(
+                builtin @ (MergeStrategy::Octopus | MergeStrategy::Ours),
+            ) => {
+                let mut attempt = options.clone();
+                attempt.strategy = Some(*builtin);
+                attempt.autostash = Some(false);
+                match run_octopus_merge_with_autostash(branches, output, attempt, false).await {
+                    Ok(summary) => {
+                        outcome = Ok(attach_selected_strategy(summary, builtin.name()));
+                        break;
+                    }
+                    Err(error)
+                        if strategy_unhandled(&error)
+                            || matches!(error, PullMergeError::OctopusConflict { .. }) =>
+                    {
+                        any_unhandled = true;
+                    }
+                    Err(error) => {
+                        outcome = Err(error);
+                        break;
+                    }
+                }
+            }
+            RequestedMergeStrategy::External(name) => {
+                let mut attempt = options.clone();
+                attempt.autostash = Some(false);
+                match attempt_external_merge_strategy(
+                    name,
+                    branches,
+                    &attempt,
+                    strategy_options,
+                    output,
+                    false,
+                    false,
+                )
+                .await
+                {
+                    Ok(ExternalAttemptOutcome::Clean(summary)) => {
+                        outcome = Ok(summary);
+                        break;
+                    }
+                    Ok(ExternalAttemptOutcome::Conflict { score }) => {
+                        if best_external_conflict
+                            .as_ref()
+                            .is_none_or(|(_, current)| score.replaces(*current))
+                        {
+                            best_external_conflict = Some((name.clone(), score));
+                        }
+                    }
+                    Ok(ExternalAttemptOutcome::Unhandled) => {
+                        any_unhandled = true;
+                    }
+                    Err(error) => {
+                        outcome = Err(error);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if outcome.is_err() && matches!(&outcome, Err(PullMergeError::History(_))) {
+        if let Some((name, _)) = best_external_conflict {
+            if !output.is_json() && !output.quiet {
+                println!("Using the {name} strategy to prepare resolving by hand.");
+            }
+            let mut selected = options.clone();
+            selected.autostash = Some(false);
+            outcome = run_external_merge_strategy(
+                &name,
+                branches,
+                &selected,
+                strategy_options,
+                output,
+                false,
+            )
+            .await;
+        } else if any_unhandled {
+            outcome = Err(PullMergeError::NoStrategyHandled);
+        }
+    }
+
+    let autostash = if options.dry_run {
+        None
+    } else {
+        resolve_pending_autostash(output, false).await
+    };
+    match outcome {
+        Ok(mut summary) => {
+            summary.autostash = autostash;
+            Ok(summary)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 async fn run_merge_with_strategy_fallback(
     target_ref: &str,
     upstream: &str,
     output: &OutputConfig,
     options: PullMergeOptions,
-    strategies: &[MergeStrategy],
+    strategies: &[RequestedMergeStrategy],
+    strategy_options: &[MergeStrategyOption],
 ) -> Result<PullMergeSummary, PullMergeError> {
-    let mut best: Option<(MergeStrategy, StrategyEvaluationScore)> = None;
+    let manage_outer_autostash = !options.dry_run
+        && strategies
+            .iter()
+            .any(|strategy| matches!(strategy, RequestedMergeStrategy::External(_)));
+    if manage_outer_autostash {
+        prepare_merge_autostash(&options, output).await?;
+    }
+    let mut best: Option<(RequestedMergeStrategy, StrategyEvaluationScore)> = None;
     let mut probe_output = output.clone();
     probe_output.quiet = true;
+    let mut any_unhandled = false;
+    let single_branch = [target_ref.to_string()];
+    let mut outcome: Option<Result<PullMergeSummary, PullMergeError>> = None;
 
-    for strategy in strategies {
+    for (idx, strategy) in strategies.iter().enumerate() {
+        if idx > 0 && !output.is_json() && !output.quiet {
+            println!("Rewinding the tree to pristine...");
+        }
         if !output.is_json() && !output.quiet {
             println!("Trying merge strategy {}...", strategy.name());
         }
-        let sink = StrategyEvaluationSink::default();
-        let mut probe = options.clone();
-        probe.strategy = Some(*strategy);
-        probe.dry_run = true;
-        probe.autostash = Some(false);
-        probe.strategy_evaluation = Some(sink.clone());
-        let summary =
-            run_merge_for_pull_with_options(target_ref, upstream, &probe_output, probe).await?;
-        if !summary.would_conflict {
-            let mut selected = options.clone();
-            selected.strategy = Some(*strategy);
-            return run_merge_for_pull_with_options(target_ref, upstream, output, selected)
+        match strategy {
+            RequestedMergeStrategy::Builtin(builtin) => {
+                let sink = StrategyEvaluationSink::default();
+                let mut probe = options.clone();
+                probe.strategy = Some(*builtin);
+                probe.dry_run = true;
+                probe.autostash = Some(false);
+                probe.strategy_evaluation = Some(sink.clone());
+                let summary = match run_merge_for_pull_with_options(
+                    target_ref,
+                    upstream,
+                    &probe_output,
+                    probe,
+                )
                 .await
-                .map(|summary| attach_selected_strategy(summary, strategy.name()));
-        }
+                {
+                    Ok(summary) => summary,
+                    Err(error) if strategy_unhandled(&error) => {
+                        any_unhandled = true;
+                        continue;
+                    }
+                    Err(error) => {
+                        outcome = Some(Err(error));
+                        break;
+                    }
+                };
+                if !summary.would_conflict {
+                    let mut selected = options.clone();
+                    selected.strategy = Some(*builtin);
+                    if manage_outer_autostash {
+                        selected.autostash = Some(false);
+                    }
+                    match run_merge_for_pull_with_options(
+                        target_ref,
+                        upstream,
+                        &probe_output,
+                        selected,
+                    )
+                    .await
+                    {
+                        Ok(summary) => {
+                            outcome = Some(Ok(attach_selected_strategy(summary, builtin.name())));
+                            break;
+                        }
+                        Err(error) if strategy_unhandled(&error) => {
+                            any_unhandled = true;
+                            continue;
+                        }
+                        Err(error) => {
+                            outcome = Some(Err(error));
+                            break;
+                        }
+                    }
+                }
 
-        let score = sink.score()?;
-        if best.is_none_or(|(_, current)| score.replaces(current)) {
-            best = Some((*strategy, score));
+                let score = match sink.score() {
+                    Ok(score) => score,
+                    Err(error) => {
+                        outcome = Some(Err(error));
+                        break;
+                    }
+                };
+                if best
+                    .as_ref()
+                    .is_none_or(|(_, current)| score.replaces(*current))
+                {
+                    best = Some((RequestedMergeStrategy::Builtin(*builtin), score));
+                }
+            }
+            RequestedMergeStrategy::External(name) => {
+                let mut attempt = options.clone();
+                attempt.autostash = Some(false);
+                match attempt_external_merge_strategy(
+                    name,
+                    &single_branch,
+                    &attempt,
+                    strategy_options,
+                    output,
+                    false,
+                    false,
+                )
+                .await
+                {
+                    Ok(ExternalAttemptOutcome::Clean(summary)) => {
+                        outcome = Some(Ok(summary));
+                        break;
+                    }
+                    Ok(ExternalAttemptOutcome::Conflict { score }) => {
+                        if best
+                            .as_ref()
+                            .is_none_or(|(_, current)| score.replaces(*current))
+                        {
+                            best = Some((RequestedMergeStrategy::External(name.clone()), score));
+                        }
+                    }
+                    Ok(ExternalAttemptOutcome::Unhandled) => {
+                        any_unhandled = true;
+                    }
+                    Err(error) => {
+                        outcome = Some(Err(error));
+                        break;
+                    }
+                }
+            }
         }
     }
 
-    let (strategy, _) = best.ok_or_else(|| {
-        PullMergeError::History("no merge strategy produced an outcome".to_string())
-    })?;
-    if !output.is_json() && !output.quiet {
-        println!(
-            "Using the {} strategy to prepare resolving by hand.",
-            strategy.name()
-        );
+    let final_outcome = match outcome {
+        Some(result) => result,
+        None => {
+            let Some((strategy, _)) = best else {
+                let err = if any_unhandled {
+                    PullMergeError::NoStrategyHandled
+                } else {
+                    PullMergeError::History("no merge strategy produced an outcome".to_string())
+                };
+                if manage_outer_autostash {
+                    let _ = resolve_pending_autostash(output, false).await;
+                }
+                return Err(err);
+            };
+            if !output.is_json() && !output.quiet {
+                println!(
+                    "Using the {} strategy to prepare resolving by hand.",
+                    strategy.name()
+                );
+            }
+            match strategy {
+                RequestedMergeStrategy::Builtin(builtin) => {
+                    let mut selected = options;
+                    selected.strategy = Some(builtin);
+                    if manage_outer_autostash {
+                        selected.autostash = Some(false);
+                    }
+                    run_merge_for_pull_with_options(target_ref, upstream, output, selected)
+                        .await
+                        .map(|summary| attach_selected_strategy(summary, builtin.name()))
+                }
+                RequestedMergeStrategy::External(name) => {
+                    let mut selected = options;
+                    selected.autostash = Some(false);
+                    run_external_merge_strategy(
+                        &name,
+                        &single_branch,
+                        &selected,
+                        strategy_options,
+                        output,
+                        false,
+                    )
+                    .await
+                }
+            }
+        }
+    };
+
+    if manage_outer_autostash {
+        let autostash = resolve_pending_autostash(output, false).await;
+        match final_outcome {
+            Ok(mut summary) => {
+                summary.autostash = autostash;
+                Ok(summary)
+            }
+            Err(error) => Err(error),
+        }
+    } else {
+        final_outcome
     }
-    let mut selected = options;
-    selected.strategy = Some(strategy);
-    run_merge_for_pull_with_options(target_ref, upstream, output, selected)
-        .await
-        .map(|summary| attach_selected_strategy(summary, strategy.name()))
 }
 
 /// Build a merge commit that carries the repository's configured identity.
@@ -1524,6 +3036,12 @@ async fn build_merge_commit(
     } else {
         message.to_string()
     };
+    let map_sign_err = |error: crate::command::commit::CommitError| match error {
+        crate::command::commit::CommitError::HistoryConfig(err) => {
+            PullMergeError::HistoryConfig(err)
+        }
+        other => PullMergeError::CommitSigning(other.to_string()),
+    };
     let gpg_signature = match signing_policy {
         crate::command::history_config::CommitSigningPolicy::Disable => None,
         crate::command::history_config::CommitSigningPolicy::Force => {
@@ -1536,7 +3054,7 @@ async fn build_merge_commit(
                 true,
             )
             .await
-            .map_err(|error| PullMergeError::CommitSigning(error.to_string()))?
+            .map_err(map_sign_err)?
         }
         crate::command::history_config::CommitSigningPolicy::InheritVault => {
             crate::command::commit::vault_sign_commit(
@@ -1548,7 +3066,7 @@ async fn build_merge_commit(
                 false,
             )
             .await
-            .map_err(|error| PullMergeError::CommitSigning(error.to_string()))?
+            .map_err(map_sign_err)?
         }
     };
     Ok(Commit::new(
@@ -1570,12 +3088,23 @@ async fn run_blocking_merge_hook(
     writable_message_file: Option<&Path>,
     output: &OutputConfig,
 ) -> Result<(), PullMergeError> {
-    let Some(hook_output) = run_repo_hook_with_io(hook, args, None, writable_message_file)
-        .await
-        .map_err(|error| PullMergeError::RepositoryHook {
-            hook: hook.as_str(),
-            detail: error.to_string(),
-        })?
+    run_blocking_merge_hook_with_env(hook, args, writable_message_file, &[], output).await
+}
+
+async fn run_blocking_merge_hook_with_env(
+    hook: RepoHook,
+    args: &[String],
+    writable_message_file: Option<&Path>,
+    extra_env: &[(&str, &str)],
+    output: &OutputConfig,
+) -> Result<(), PullMergeError> {
+    let Some(hook_output) =
+        run_repo_hook_with_io_and_env(hook, args, None, writable_message_file, extra_env)
+            .await
+            .map_err(|error| PullMergeError::RepositoryHook {
+                hook: hook.as_str(),
+                detail: error.to_string(),
+            })?
     else {
         return Ok(());
     };
@@ -1607,12 +3136,23 @@ async fn run_blocking_merge_hook(
     Ok(())
 }
 
-async fn run_merge_message_hooks(
-    message: &str,
+/// Run the Git merge message lifecycle in exact order:
+/// 1. Write initial merge message to `MERGE_MSG`.
+/// 2. Run `prepare-commit-msg <MERGE_MSG> merge` (even with `--no-verify`;
+///    skipped only by `LIBRA_NO_HOOKS=1`), passing `GIT_EDITOR=:` when `!edit`
+///    or the resolved editor command when `edit`.
+/// 3. If `edit`, open the editor on the hook-prepared `MERGE_MSG`.
+/// 4. Run cleanup (`finalize_merge_message`) and persist the finalized message.
+/// 5. Unless `skip_commit_msg_hook` (`--no-verify`), run `commit-msg <MERGE_MSG>`.
+async fn run_merge_message_lifecycle(
+    initial_message: &str,
+    cleanup: Option<&str>,
+    edit: bool,
+    skip_commit_msg_hook: bool,
     output: &OutputConfig,
 ) -> Result<String, PullMergeError> {
     let message_path = merge_message_path()?;
-    write_merge_message(&message_path, message)?;
+    write_merge_message(&message_path, initial_message)?;
     let message_path_arg = message_path
         .to_str()
         .ok_or_else(|| PullMergeError::RepositoryHook {
@@ -1623,46 +3163,102 @@ async fn run_merge_message_hooks(
             ),
         })?
         .to_string();
-    run_blocking_merge_hook(
+
+    let resolved_editor = if edit {
+        editor::resolve_editor().await
+    } else {
+        None
+    };
+    let mut prepare_env: Vec<(&str, &str)> = Vec::new();
+    if edit {
+        if let Some(cmd) = resolved_editor.as_deref() {
+            prepare_env.push(("GIT_EDITOR", cmd));
+        }
+    } else {
+        prepare_env.push(("GIT_EDITOR", ":"));
+    }
+
+    run_blocking_merge_hook_with_env(
         RepoHook::PrepareCommitMsg,
         &[message_path_arg.clone(), "merge".to_string()],
         Some(&message_path),
+        &prepare_env,
         output,
     )
     .await?;
-    run_blocking_merge_hook(
-        RepoHook::CommitMsg,
-        &[message_path_arg],
-        Some(&message_path),
-        output,
-    )
-    .await?;
-    let message = read_merge_message(&message_path)?;
-    if message.trim().is_empty() {
-        return Err(PullMergeError::RepositoryHook {
-            hook: RepoHook::CommitMsg.as_str(),
-            detail: "hook left the merge commit message empty".to_string(),
-        });
+    let prepared = read_merge_message(&message_path)?;
+    let edited = if edit {
+        edit_merge_message(&prepared).await?
+    } else {
+        prepared
+    };
+    let cleaned = finalize_merge_message(&edited, cleanup, edit).await?;
+    write_merge_message(&message_path, &cleaned)?;
+    if !skip_commit_msg_hook {
+        run_blocking_merge_hook(
+            RepoHook::CommitMsg,
+            &[message_path_arg],
+            Some(&message_path),
+            output,
+        )
+        .await?;
+        let final_msg = read_merge_message(&message_path)?;
+        if final_msg.trim().is_empty() {
+            return Err(PullMergeError::RepositoryHook {
+                hook: RepoHook::CommitMsg.as_str(),
+                detail: "hook left the merge commit message empty".to_string(),
+            });
+        }
+        return Ok(final_msg);
     }
-    Ok(message)
+    Ok(cleaned)
 }
 
-/// Verify `commit`'s PGP signature for a `--verify-signatures` merge, returning
-/// a typed abort error when it is unsigned or the signature does not validate
-/// against the vault PGP key. Run on the already-loaded tip commit (before any
-/// state mutation) so the verified object is exactly the one being merged.
-async fn verify_merge_commit_signature(commit: &Commit) -> Result<(), MergeError> {
-    use crate::command::commit::{CommitSignatureStatus, verify_commit_signature};
+/// Verify `commit`'s OpenPGP or SSH signature for a `--verify-signatures`
+/// merge, enforcing both `gpg.minTrustLevel` and merge's built-in `marginal`
+/// floor (whichever is stricter). Run on the already-loaded tip commit (before
+/// any state mutation) so the verified object is exactly the one being merged.
+async fn verify_merge_commit_signature(commit: &Commit) -> Result<String, MergeError> {
+    use crate::command::{
+        commit::{CommitSignatureStatus, SignatureTrustLevel, verify_commit_signature_detailed},
+        history_config::{HistoryConfigError, gpg_min_trust_level},
+    };
 
-    match verify_commit_signature(commit).await {
-        Ok(CommitSignatureStatus::Good) => Ok(()),
-        Ok(CommitSignatureStatus::Unsigned) => Err(MergeError::UnsignedMergeCommit {
+    let configured_min_trust = match gpg_min_trust_level().await {
+        Ok(level) => level,
+        Err(HistoryConfigError::Invalid { value, .. }) => {
+            return Err(MergeError::InvalidOptions(format!(
+                "invalid value for 'gpg.mintrustlevel': '{value}'"
+            )));
+        }
+        Err(err) => return Err(MergeError::HistoryConfig(err)),
+    };
+    let required_min_trust = configured_min_trust
+        .unwrap_or(SignatureTrustLevel::Undefined)
+        .max(SignatureTrustLevel::Marginal);
+
+    let verification = verify_commit_signature_detailed(commit)
+        .await
+        .map_err(|error| MergeError::SignatureCheck(error.to_string()))?;
+    for warning in verification.warnings {
+        eprintln!("warning: {warning}");
+    }
+    match verification.status {
+        CommitSignatureStatus::Good { trust } if trust >= required_min_trust => Ok(verification
+            .signer
+            .unwrap_or_else(|| "unknown signer".to_string())),
+        CommitSignatureStatus::Good { .. } => Err(MergeError::UntrustedMergeSignature {
+            commit: commit.id.to_string(),
+            signer: verification
+                .signer
+                .unwrap_or_else(|| "unknown signer".to_string()),
+        }),
+        CommitSignatureStatus::Bad => Err(MergeError::BadMergeSignature {
             commit: commit.id.to_string(),
         }),
-        Ok(CommitSignatureStatus::Bad) => Err(MergeError::BadMergeSignature {
+        CommitSignatureStatus::Unsigned => Err(MergeError::UnsignedMergeCommit {
             commit: commit.id.to_string(),
         }),
-        Err(error) => Err(MergeError::SignatureCheck(error.to_string())),
     }
 }
 
@@ -1689,10 +3285,11 @@ enum OctopusTreeOutcome {
     },
 }
 
-async fn run_octopus_merge(
+async fn run_octopus_merge_with_autostash(
     branches: &[String],
     output: &OutputConfig,
     options: PullMergeOptions,
+    manage_autostash: bool,
 ) -> Result<PullMergeSummary, PullMergeError> {
     if MergeState::load_optional_sync()
         .map_err(PullMergeError::StateLoad)?
@@ -1720,17 +3317,22 @@ async fn run_octopus_merge(
         })?;
     let mut requested = Vec::with_capacity(branches.len());
     for branch in branches {
-        let id = resolve_merge_target(branch)
-            .await
-            .map_err(|_| PullMergeError::InvalidTarget(branch.clone()))?;
+        let resolved = resolve_merge_target(branch).await?;
+        let id = resolved.oid;
         let commit: Commit = load_object(&id).map_err(|error| PullMergeError::TargetLoad {
             commit_id: id.to_string(),
             detail: error.to_string(),
         })?;
         if options.verify_signatures {
-            verify_merge_commit_signature(&commit).await?;
+            let signer = verify_merge_commit_signature(&commit).await?;
+            if !output.quiet && !output.is_json() {
+                println!(
+                    "Commit {} has a good GPG signature by {signer}",
+                    commit.id.to_string().chars().take(7).collect::<String>()
+                );
+            }
         }
-        requested.push((branch.clone(), commit));
+        requested.push((resolved, commit));
     }
 
     // Git's `reduce_parents`: reduce HEAD and every requested tip together,
@@ -1744,13 +3346,17 @@ async fn run_octopus_merge(
         .map_err(|error| PullMergeError::History(error.to_string()))?;
     let reduced_set: HashSet<ObjectHash> = reduced.into_iter().collect();
     let mut selected_ids = HashSet::new();
-    let targets: Vec<(String, Commit)> = requested
+    let resolved_targets: Vec<(MergeTarget, Commit)> = requested
         .into_iter()
         .filter(|(_, commit)| {
             commit.id != current.id
                 && reduced_set.contains(&commit.id)
                 && selected_ids.insert(commit.id)
         })
+        .collect();
+    let targets: Vec<(String, Commit)> = resolved_targets
+        .iter()
+        .map(|(target, commit)| (target.literal.clone(), commit.clone()))
         .collect();
 
     if targets.is_empty() {
@@ -1782,6 +3388,7 @@ async fn run_octopus_merge(
         }
     }
     if options.ff_only {
+        let show_advice = crate::command::history_config::advice_diverging().await?;
         return Err(PullMergeError::NonFastForward {
             current: current.id.to_string(),
             target: targets
@@ -1789,19 +3396,17 @@ async fn run_octopus_merge(
                 .map(|(_, commit)| commit.id.to_string())
                 .collect::<Vec<_>>()
                 .join(","),
+            show_advice,
         });
     }
 
     let head_name = current_head_name().await?;
     let target_refs: Vec<String> = targets.iter().map(|(name, _)| name.clone()).collect();
     let upstream = target_refs.join(", ");
-    let resolved_message = resolve_octopus_message(
-        &current,
-        &targets,
-        &head_name,
-        MergeMessageSettings::from_pull_options(&options),
-    )
-    .await?;
+    let message_settings = MergeMessageSettings::from_pull_options(&options);
+    let initial_message =
+        build_initial_octopus_message(&current, &resolved_targets, &head_name, message_settings)
+            .await?;
 
     let tree_outcome = if options.strategy == Some(MergeStrategy::Ours) {
         let (mut items, gitlinks) = commit_tree_split_for_merge(&current)?;
@@ -1900,11 +3505,16 @@ async fn run_octopus_merge(
 
     // No target has touched the repository yet. Only now, after every round is
     // known to be clean, may autostash reset the worktree for the real apply.
-    prepare_merge_autostash(&options, output).await?;
+    if manage_autostash {
+        prepare_merge_autostash(&options, output).await?;
+    }
+    let octopus_strategy = if options.strategy == Some(MergeStrategy::Ours) {
+        "ours"
+    } else {
+        "octopus"
+    };
     let result: Result<PullMergeSummary, PullMergeError> = async {
-        switch::ensure_clean_status(output)
-            .await
-            .map_err(merge_worktree_check_error)?;
+        ensure_no_staged_changes_before_merge(Some(octopus_strategy)).await?;
         let current_index = Index::load(path::index())
             .map_err(|error| PullMergeError::IndexLoad(error.to_string()))?;
         let paths_to_write = worktree_paths_to_write(&tree.items);
@@ -1922,6 +3532,13 @@ async fn run_octopus_merge(
             .filter(|path| !is_gitlink_index_path(&current_index, path).unwrap_or(false))
             .collect();
         refuse_symlink_traversal(&util::working_dir(), &paths_to_write, &removals)?;
+        ensure_no_overlapping_unstaged(
+            &current_index,
+            &tree.items,
+            &removals,
+            &[],
+            Some(octopus_strategy),
+        )?;
         for (branch, outcome) in &tree.rename_outcomes {
             announce_rename_notices(&outcome.notes, &outcome.limited, branch, output);
         }
@@ -1930,7 +3547,9 @@ async fn run_octopus_merge(
             create_tree_from_items_map(&tree.items).map_err(PullMergeError::TreeCreate)?;
 
         if options.squash {
-            reset_index_and_workdir_to_tree(&tree_id)?;
+            let resolved_message =
+                finalize_merge_message(&initial_message, message_settings.cleanup, false).await?;
+            reset_index_and_workdir_to_tree(&tree_id).await?;
             record_squash_message(&resolved_message)?;
             let summary = PullMergeSummary {
                 strategy: "squash".to_string(),
@@ -1959,7 +3578,9 @@ async fn run_octopus_merge(
         parent_ids.push(current.id);
         parent_ids.extend(target_ids.iter().copied());
         if options.no_commit {
-            reset_index_and_workdir_to_tree(&tree_id)?;
+            let resolved_message =
+                finalize_merge_message(&initial_message, message_settings.cleanup, false).await?;
+            reset_index_and_workdir_to_tree(&tree_id).await?;
             MergeState {
                 head_name: head_name.clone(),
                 orig_head: current.id.to_string(),
@@ -1973,9 +3594,11 @@ async fn run_octopus_merge(
                 skip_hooks: options.skip_hooks,
                 signing_policy: options.signing_policy,
                 signoff: options.signoff,
+                show_stat: options.show_stat,
                 rerere_autoupdate: options.rerere_autoupdate,
                 conflicted_paths: Vec::new(),
                 message: Some(resolved_message),
+                external_strategy: None,
                 auto_merge: None,
             }
             .save()?;
@@ -1998,23 +3621,41 @@ async fn run_octopus_merge(
             return Ok(summary);
         }
 
-        let message = if !options.skip_hooks {
+        if !options.skip_hooks {
             run_pre_merge_commit_hook(output).await?;
-            switch::ensure_clean_status(output)
-                .await
-                .map_err(merge_worktree_check_error)?;
-            ensure_no_untracked_conflicts(&current_index, &paths_to_write, &gitlink_paths)?;
+            ensure_no_staged_changes_before_merge(Some(octopus_strategy)).await?;
+            let hooked_index = Index::load(path::index())
+                .map_err(|error| PullMergeError::IndexLoad(error.to_string()))?;
             refuse_symlink_traversal(&util::working_dir(), &paths_to_write, &removals)?;
-            let message = run_merge_message_hooks(&resolved_message, output).await?;
-            switch::ensure_clean_status(output)
-                .await
-                .map_err(merge_worktree_check_error)?;
-            ensure_no_untracked_conflicts(&current_index, &paths_to_write, &gitlink_paths)?;
-            refuse_symlink_traversal(&util::working_dir(), &paths_to_write, &removals)?;
-            message
-        } else {
-            resolved_message
-        };
+            ensure_no_overlapping_unstaged(
+                &hooked_index,
+                &tree.items,
+                &removals,
+                &[],
+                Some(octopus_strategy),
+            )?;
+            ensure_no_untracked_conflicts(&hooked_index, &paths_to_write, &gitlink_paths)?;
+        }
+        let message = run_merge_message_lifecycle(
+            &initial_message,
+            message_settings.cleanup,
+            message_settings.edit,
+            options.skip_hooks,
+            output,
+        )
+        .await?;
+        ensure_no_staged_changes_before_merge(Some(octopus_strategy)).await?;
+        let hooked_index = Index::load(path::index())
+            .map_err(|error| PullMergeError::IndexLoad(error.to_string()))?;
+        refuse_symlink_traversal(&util::working_dir(), &paths_to_write, &removals)?;
+        ensure_no_overlapping_unstaged(
+            &hooked_index,
+            &tree.items,
+            &removals,
+            &[],
+            Some(octopus_strategy),
+        )?;
+        ensure_no_untracked_conflicts(&hooked_index, &paths_to_write, &gitlink_paths)?;
         let merge_commit = build_merge_commit(
             tree_id,
             parent_ids.clone(),
@@ -2037,10 +3678,8 @@ async fn run_octopus_merge(
             strategy,
         )
         .await?;
-        reset_index_and_workdir_to_tree(&tree_id)?;
-        if !options.skip_hooks {
-            run_advisory_repo_hook(RepoHook::PostCommit, &[], None, output).await;
-        }
+        reset_index_and_workdir_to_tree(&tree_id).await?;
+        run_advisory_repo_hook(RepoHook::PostCommit, &[], None, output).await;
 
         Ok(PullMergeSummary {
             strategy: strategy.to_string(),
@@ -2060,11 +3699,15 @@ async fn run_octopus_merge(
         })
     }
     .await;
-    let autostash = resolve_pending_autostash(output, false).await;
+    let autostash = if manage_autostash {
+        resolve_pending_autostash(output, false).await
+    } else {
+        None
+    };
     match result {
         Ok(mut summary) => {
             summary.autostash = autostash;
-            if !options.skip_hooks && merge_completed_for_post_hook(&summary) {
+            if merge_completed_for_post_hook(&summary) {
                 let squash = if summary.strategy == "squash" {
                     "1"
                 } else {
@@ -2079,39 +3722,62 @@ async fn run_octopus_merge(
     }
 }
 
-async fn resolve_octopus_message(
+async fn build_initial_octopus_message(
     current: &Commit,
-    targets: &[(String, Commit)],
+    targets: &[(MergeTarget, Commit)],
     head_name: &str,
     settings: MergeMessageSettings<'_>,
 ) -> Result<String, PullMergeError> {
-    let names = targets
-        .iter()
-        .map(|(name, _)| format!("'{name}'"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let mut message = settings.message_override.cloned().unwrap_or_else(|| {
-        format!(
-            "Merge branches {names} into {}",
-            settings.into_name.unwrap_or(head_name)
-        )
-    });
-    for (name, target) in targets {
+    if let Some(raw) = settings.cleanup
+        && parse_cleanup_mode(raw).is_none()
+    {
+        return Err(MergeError::InvalidCleanup(raw.to_string()));
+    }
+    let names = if targets.len() >= 2
+        && targets
+            .iter()
+            .all(|(target, _)| target.kind == MergeTargetKind::Branch)
+    {
+        let quoted: Vec<String> = targets
+            .iter()
+            .map(|(target, _)| format!("'{}'", target.name))
+            .collect();
+        let branch_list = match quoted.as_slice() {
+            [one, two] => format!("{one} and {two}"),
+            many => match many.split_last() {
+                Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
+                None => String::new(),
+            },
+        };
+        format!("branches {branch_list}")
+    } else {
+        targets
+            .iter()
+            .map(|(target, _)| decorated_label(&target.kind, &target.name))
+            .collect::<Vec<String>>()
+            .join(", ")
+    };
+    let destination = settings.into_name.unwrap_or(head_name);
+    let suppress = merge_should_suppress_destination(head_name, settings.into_name).await?;
+    let default_message = if suppress {
+        format!("Merge {names}")
+    } else {
+        format!("Merge {names} into {destination}")
+    };
+    let mut message = settings
+        .message_override
+        .cloned()
+        .unwrap_or(default_message);
+    for (target, _) in targets {
         message = crate::command::merge_message::append_shortlog(
             message,
             current.id,
-            target.id,
-            name,
+            target,
             settings.merge_log,
         )
         .map_err(PullMergeError::History)?;
     }
-    let message = if settings.edit {
-        edit_merge_message(&message).await?
-    } else {
-        message
-    };
-    finalize_merge_message(&message, settings.cleanup, settings.edit)
+    Ok(message)
 }
 
 fn commit_tree_items_with_gitlinks(
@@ -2177,6 +3843,7 @@ async fn prepare_octopus_tree(
         skip_hooks: options.skip_hooks,
         signing_policy: signing_policy_from_options(options)?,
         signoff: false,
+        show_stat: options.show_stat,
         rerere_autoupdate: options.rerere_autoupdate,
         // Every blob remains in `VirtualBlobs` until all heads are clean.
         dry_run: true,
@@ -2323,7 +3990,6 @@ pub(crate) async fn run_merge_for_pull_with_options(
         }),
         ..options
     };
-    let skip_hooks = options.skip_hooks;
     if MergeState::load_optional_sync()
         .map_err(PullMergeError::StateLoad)?
         .is_some()
@@ -2349,16 +4015,26 @@ pub(crate) async fn run_merge_for_pull_with_options(
     // object writes and stale-sidecar recovery below. The loaded commit is
     // passed through to the merge itself, so the verified object is exactly
     // the merged object (no time-of-check/time-of-use re-resolution gap).
-    let commit_hash = resolve_merge_target(target_ref)
-        .await
-        .map_err(|_| PullMergeError::InvalidTarget(upstream.to_string()))?;
+    let resolved_target = resolve_merge_target(target_ref).await?;
+    let commit_hash = resolved_target.oid;
     let target_commit: Commit =
         load_object(&commit_hash).map_err(|error| PullMergeError::TargetLoad {
             commit_id: commit_hash.to_string(),
             detail: error.to_string(),
         })?;
     if options.verify_signatures {
-        verify_merge_commit_signature(&target_commit).await?;
+        let signer = verify_merge_commit_signature(&target_commit).await?;
+        if !output.quiet && !output.is_json() {
+            println!(
+                "Commit {} has a good GPG signature by {signer}",
+                target_commit
+                    .id
+                    .to_string()
+                    .chars()
+                    .take(7)
+                    .collect::<String>()
+            );
+        }
     }
     // ADR-MG-01: refuse a submodule-arbitrating merge here, ahead of the
     // autostash below — its stash commit, sidecar and worktree reset are
@@ -2425,8 +4101,20 @@ pub(crate) async fn run_merge_for_pull_with_options(
     prepare_merge_autostash(&options, output).await?;
 
     let dry_run = options.dry_run;
+    let squash_requested = options.squash;
+    let squash_is_fast_forward = if squash_requested {
+        match (Head::current_commit().await, target_commit.id) {
+            (Some(current), target) => crate::internal::merge_base::merge_bases(&current, &target)
+                .map(|bases| bases.len() == 1 && bases[0] == current)
+                .unwrap_or(false),
+            _ => false,
+        }
+    } else {
+        false
+    };
     let result = run_merge_for_pull_inner(
         target_commit,
+        &resolved_target,
         upstream,
         output,
         options,
@@ -2438,7 +4126,12 @@ pub(crate) async fn run_merge_for_pull_with_options(
     // (conflict / --no-commit). The merge outcome itself is never changed.
     // Skipped for `--dry-run`, which took no autostash and must not apply or
     // promote a held one either.
-    let autostash_outcome = if dry_run {
+    let keep_for_squash_commit = squash_requested
+        && !dry_run
+        && !squash_is_fast_forward
+        && (matches!(&result, Err(PullMergeError::Conflicts { squash: true, .. }))
+            || matches!(&result, Ok(summary) if summary.strategy == "squash"));
+    let autostash_outcome = if dry_run || keep_for_squash_commit {
         None
     } else {
         resolve_pending_autostash(
@@ -2450,7 +4143,7 @@ pub(crate) async fn run_merge_for_pull_with_options(
     match result {
         Ok(mut summary) => {
             summary.autostash = autostash_outcome;
-            if !skip_hooks && merge_completed_for_post_hook(&summary) {
+            if merge_completed_for_post_hook(&summary) {
                 let squash = if summary.strategy == "squash" {
                     "1"
                 } else {
@@ -2595,7 +4288,6 @@ fn merge_is_fast_forward(
         && options.strategy != Some(MergeStrategy::Ours)
         && !options.no_ff
         && !options.squash
-        && !options.no_commit
 }
 
 /// Sparse-checkout / promisor gate for the merge WRAPPER.
@@ -2764,6 +4456,7 @@ async fn run_merge_for_pull_inner(
     // `run_merge_for_pull_with_options` BEFORE autostash/recovery mutations;
     // reusing the same loaded object keeps verify-and-merge TOCTOU-free.
     target_commit: Commit,
+    resolved_target: &MergeTarget,
     upstream: &str,
     output: &OutputConfig,
     options: PullMergeOptions,
@@ -2778,7 +4471,8 @@ async fn run_merge_for_pull_inner(
         // `--dry-run`: report the fast-forward preview without applying it
         // (count_changed_files is read-only).
         if !options.dry_run {
-            apply_fast_forward_merge(target_commit.clone(), upstream, output).await?;
+            apply_fast_forward_merge(target_commit.clone(), upstream, options.from_pull, output)
+                .await?;
         }
         return Ok(PullMergeSummary {
             strategy: "fast-forward".to_string(),
@@ -2832,7 +4526,8 @@ async fn run_merge_for_pull_inner(
         let files_changed = count_changed_files(Some(&current_commit), &target_commit)?;
         // `--dry-run`: report the fast-forward preview without applying it.
         if !options.dry_run {
-            apply_fast_forward_merge(target_commit.clone(), upstream, output).await?;
+            apply_fast_forward_merge(target_commit.clone(), upstream, options.from_pull, output)
+                .await?;
         }
         return Ok(PullMergeSummary {
             strategy: "fast-forward".to_string(),
@@ -2859,9 +4554,11 @@ async fn run_merge_for_pull_inner(
     // fast-forward branch above and is allowed (Git accepts `merge.ff=only` +
     // `--squash` when the target is fast-forwardable).
     if options.ff_only && !merge_head_is_sole_base(&bases, &current_commit) {
+        let show_advice = crate::command::history_config::advice_diverging().await?;
         return Err(PullMergeError::NonFastForward {
             current: current_commit.id.to_string(),
             target: target_commit.id.to_string(),
+            show_advice,
         });
     }
 
@@ -2876,6 +4573,7 @@ async fn run_merge_for_pull_inner(
         skip_hooks: options.skip_hooks,
         signing_policy: signing_policy_from_options(&options)?,
         signoff: options.signoff,
+        show_stat: options.show_stat,
         rerere_autoupdate: options.rerere_autoupdate,
         dry_run: options.dry_run,
         strategy: options.strategy,
@@ -2891,12 +4589,26 @@ async fn run_merge_for_pull_inner(
     };
     match options.strategy {
         Some(MergeStrategy::Ours) => {
-            perform_ours_merge(current_commit, target_commit, upstream, merge_options).await
+            perform_ours_merge(
+                current_commit,
+                target_commit,
+                resolved_target,
+                upstream,
+                merge_options,
+            )
+            .await
         }
-        None | Some(MergeStrategy::Ort | MergeStrategy::Recursive | MergeStrategy::Resolve) => {
+        None
+        | Some(
+            MergeStrategy::Ort
+            | MergeStrategy::Recursive
+            | MergeStrategy::Resolve
+            | MergeStrategy::Octopus,
+        ) => {
             perform_three_way_merge(
                 current_commit,
                 target_commit,
+                resolved_target,
                 bases,
                 upstream,
                 merge_options,
@@ -2935,6 +4647,7 @@ struct ThreeWayMergeOptions<'a> {
     skip_hooks: bool,
     signing_policy: crate::command::history_config::CommitSigningPolicy,
     signoff: bool,
+    show_stat: Option<bool>,
     rerere_autoupdate: Option<bool>,
     /// Preview only: compute the outcome, write nothing (lore.md §1.3).
     dry_run: bool,
@@ -3013,6 +4726,7 @@ pub(crate) async fn merge_rebase_trees(
         skip_hooks: false,
         signing_policy: crate::command::history_config::CommitSigningPolicy::Disable,
         signoff: false,
+        show_stat: None,
         rerere_autoupdate: None,
         dry_run: false,
         strategy: None,
@@ -3095,11 +4809,20 @@ pub(crate) async fn merge_rebase_trees(
             &mut virtual_blobs,
         ),
     )?;
-    for (path, kind) in &rename_report.forced {
-        merge_result.merged_items.remove(path);
-        merge_result.conflicts.retain(|(other, _)| other != path);
-        merge_result.conflicts.push((path.clone(), *kind));
-    }
+    apply_forced_rename_conflicts(
+        &rename_report.forced,
+        options.dry_run,
+        &base_items,
+        &our_items,
+        &their_items,
+        &mut merge_result.merged_items,
+        &mut merge_result.conflicts,
+    );
+    apply_blocked_rename_content_conflicts(
+        &rename_report.blocked_merges,
+        &mut merge_result.merged_items,
+        &mut merge_result.conflicts,
+    );
     for (path, gitlink) in &passthrough_gitlinks {
         merge_result.merged_items.insert(
             path.clone(),
@@ -3136,11 +4859,15 @@ pub(crate) async fn merge_rebase_trees(
             squash: true,
             upstream: replay_label.clone(),
             marker_labels: GitConflictLabels::for_rebase_replay(&replay_label),
+            rename_labels: HashMap::new(),
+            comment_char: merge_comment_char().await?,
+            use_scissors: false,
             base: recorded_merge_base(base_commits),
             allow_unrelated_histories: false,
             skip_hooks: false,
             signing_policy: crate::command::history_config::CommitSigningPolicy::Disable,
             signoff: false,
+            show_stat: None,
             rerere_autoupdate: None,
             strategy: None,
             ours: ours.id,
@@ -3151,7 +4878,8 @@ pub(crate) async fn merge_rebase_trees(
             our_items,
             their_items,
             conflict_style,
-        })?;
+        })
+        .await?;
         return Ok(RebaseTreeMergeOutcome::Conflicted { paths });
     }
 
@@ -3193,71 +4921,105 @@ impl<'a> MergeMessageSettings<'a> {
     }
 }
 
-/// Apply an explicitly requested cleanup mode, or the normal edited-message
-/// comment removal. The result is validated before merge state is written so a
-/// later `--continue` never inherits an empty message.
-fn finalize_merge_message(
+/// Apply an explicitly requested cleanup mode (or `commit.cleanup` config
+/// fallback) honoring `core.commentChar`. The result is validated before merge
+/// state is written so a later `--continue` never inherits an empty message.
+fn finalize_merge_message_with_config(
     message: &str,
     cleanup: Option<&str>,
+    configured_cleanup: Option<CleanupMode>,
+    comment_char: char,
     edited: bool,
 ) -> Result<String, MergeError> {
-    let cleaned = match cleanup {
-        Some(raw) => {
-            let mode = parse_cleanup_mode(raw)
-                .ok_or_else(|| MergeError::InvalidCleanup(raw.to_string()))?;
-            let mode = if !edited && matches!(mode, CleanupMode::Default | CleanupMode::Scissors) {
-                CleanupMode::Whitespace
-            } else {
-                mode
-            };
-            cleanup_commit_message(message, mode)
-        }
-        None if edited => message
-            .lines()
-            .filter(|line| !line.starts_with('#'))
-            .collect::<Vec<_>>()
-            .join("\n")
-            .trim()
-            .to_string(),
-        None => message.to_string(),
+    let (mode, cleanup_is_explicit) = match cleanup {
+        Some(raw) => (
+            parse_cleanup_mode(raw).ok_or_else(|| MergeError::InvalidCleanup(raw.to_string()))?,
+            true,
+        ),
+        None => (configured_cleanup.unwrap_or(CleanupMode::Default), false),
     };
+    let effective_mode = if !edited {
+        match mode {
+            CleanupMode::Default => CleanupMode::Whitespace,
+            CleanupMode::Scissors if !cleanup_is_explicit => CleanupMode::Whitespace,
+            other => other,
+        }
+    } else {
+        mode
+    };
+    let mut cleaned =
+        cleanup_commit_message_with_comment_char(message, effective_mode, comment_char);
     if cleaned.trim().is_empty() {
         return Err(MergeError::EmptyMessage);
+    }
+    if effective_mode != CleanupMode::Verbatim && !cleaned.ends_with('\n') {
+        cleaned.push('\n');
     }
     Ok(cleaned)
 }
 
-async fn resolve_merge_message(
+async fn finalize_merge_message(
+    message: &str,
+    cleanup: Option<&str>,
+    edited: bool,
+) -> Result<String, MergeError> {
+    let comment_char = merge_comment_char().await?;
+    let configured_cleanup = if cleanup.is_none() {
+        merge_configured_cleanup().await?
+    } else {
+        None
+    };
+    finalize_merge_message_with_config(message, cleanup, configured_cleanup, comment_char, edited)
+}
+
+async fn build_initial_merge_message(
     current: ObjectHash,
-    target: ObjectHash,
-    upstream: &str,
+    target: &MergeTarget,
     head_name: &str,
     settings: MergeMessageSettings<'_>,
 ) -> Result<String, PullMergeError> {
-    let message = match settings.message_override {
+    if let Some(raw) = settings.cleanup
+        && parse_cleanup_mode(raw).is_none()
+    {
+        return Err(MergeError::InvalidCleanup(raw.to_string()));
+    }
+    match settings.message_override {
         Some(message) => crate::command::merge_message::append_shortlog(
             message.clone(),
             current,
             target,
-            upstream,
             settings.merge_log,
         )
         .map_err(PullMergeError::History),
-        None => crate::command::merge_message::default_message(
-            current,
-            target,
-            upstream,
-            settings.into_name.unwrap_or(head_name),
-            settings.merge_log,
-        )
-        .map_err(PullMergeError::History),
-    }?;
-    let message = if settings.edit {
-        edit_merge_message(&message).await?
-    } else {
-        message
-    };
-    finalize_merge_message(&message, settings.cleanup, settings.edit)
+        None => {
+            let destination = settings.into_name.unwrap_or(head_name);
+            let suppress = merge_should_suppress_destination(head_name, settings.into_name).await?;
+            crate::command::merge_message::default_message(
+                current,
+                target,
+                (!suppress).then_some(destination),
+                settings.merge_log,
+            )
+            .map_err(PullMergeError::History)
+        }
+    }
+}
+
+async fn merge_should_suppress_destination(
+    head_name: &str,
+    into_name: Option<&str>,
+) -> Result<bool, PullMergeError> {
+    let destination = into_name.unwrap_or(head_name);
+    crate::command::merge_message::should_suppress_destination(destination)
+        .await
+        .map_err(|detail| {
+            PullMergeError::HistoryConfig(
+                crate::command::history_config::HistoryConfigError::Read {
+                    key: "merge.suppressDest".to_string(),
+                    detail,
+                },
+            )
+        })
 }
 
 /// Git's `ours` merge strategy records the target as a second parent while
@@ -3267,26 +5029,42 @@ async fn resolve_merge_message(
 async fn perform_ours_merge(
     current_commit: Commit,
     target_commit: Commit,
+    resolved_target: &MergeTarget,
     upstream: &str,
     options: ThreeWayMergeOptions<'_>,
 ) -> Result<PullMergeSummary, PullMergeError> {
     if !options.dry_run {
-        switch::ensure_clean_status(options.output)
-            .await
-            .map_err(merge_worktree_check_error)?;
+        ensure_no_staged_changes_before_merge(Some("ours")).await?;
+        let current_index = Index::load(path::index())
+            .map_err(|error| PullMergeError::IndexLoad(error.to_string()))?;
+        let (mut ours_items, ours_gitlinks) = commit_tree_split_for_merge(&current_commit)?;
+        for (path, hash) in ours_gitlinks {
+            ours_items.insert(
+                path,
+                MergeTreeEntry {
+                    hash,
+                    mode: TreeItemMode::Commit,
+                },
+            );
+        }
+        ensure_no_overlapping_unstaged(&current_index, &ours_items, &[], &[], Some("ours"))?;
     }
 
     let head_name = current_head_name().await?;
-    let resolved_message = resolve_merge_message(
+    let message_settings = MergeMessageSettings::from_three_way_options(&options);
+    let initial_message = build_initial_merge_message(
         current_commit.id,
-        target_commit.id,
-        upstream,
+        resolved_target,
         &head_name,
-        MergeMessageSettings::from_three_way_options(&options),
+        message_settings,
     )
     .await?;
 
     if options.dry_run {
+        if !message_settings.edit {
+            let _ =
+                finalize_merge_message(&initial_message, message_settings.cleanup, false).await?;
+        }
         return Ok(PullMergeSummary {
             strategy: "ours".to_string(),
             selected_strategy: None,
@@ -3306,7 +5084,13 @@ async fn perform_ours_merge(
     }
 
     if options.squash {
-        record_squash_message(&resolved_message)?;
+        record_squash_message_for_targets(
+            current_commit.id,
+            &[target_commit.id],
+            &[],
+            merge_comment_char().await?,
+            false,
+        )?;
         return Ok(PullMergeSummary {
             strategy: "squash".to_string(),
             selected_strategy: None,
@@ -3326,6 +5110,8 @@ async fn perform_ours_merge(
     }
 
     if options.no_commit {
+        let resolved_message =
+            finalize_merge_message(&initial_message, message_settings.cleanup, false).await?;
         MergeState {
             head_name: head_name.clone(),
             orig_head: current_commit.id.to_string(),
@@ -3339,9 +5125,11 @@ async fn perform_ours_merge(
             skip_hooks: options.skip_hooks,
             signing_policy: Some(options.signing_policy),
             signoff: options.signoff,
+            show_stat: options.show_stat,
             rerere_autoupdate: options.rerere_autoupdate,
             conflicted_paths: Vec::new(),
             message: Some(resolved_message),
+            external_strategy: None,
             auto_merge: None,
         }
         .save()?;
@@ -3363,19 +5151,19 @@ async fn perform_ours_merge(
         });
     }
 
-    let message = if !options.skip_hooks {
+    if !options.skip_hooks {
         run_pre_merge_commit_hook(options.output).await?;
-        switch::ensure_clean_status(options.output)
-            .await
-            .map_err(merge_worktree_check_error)?;
-        let message = run_merge_message_hooks(&resolved_message, options.output).await?;
-        switch::ensure_clean_status(options.output)
-            .await
-            .map_err(merge_worktree_check_error)?;
-        message
-    } else {
-        resolved_message
-    };
+        ensure_no_staged_changes_before_merge(Some("ours")).await?;
+    }
+    let message = run_merge_message_lifecycle(
+        &initial_message,
+        message_settings.cleanup,
+        message_settings.edit,
+        options.skip_hooks,
+        options.output,
+    )
+    .await?;
+    ensure_no_staged_changes_before_merge(Some("ours")).await?;
     let merge_commit = build_merge_commit(
         current_commit.tree_id,
         vec![current_commit.id, target_commit.id],
@@ -3387,10 +5175,8 @@ async fn perform_ours_merge(
     save_object(&merge_commit, &merge_commit.id)
         .map_err(|error| PullMergeError::CommitSave(error.to_string()))?;
     update_head_with_reflog(&head_name, merge_commit.id, upstream, "ours").await?;
-    reset_index_and_workdir_to_tree(&current_commit.tree_id)?;
-    if !options.skip_hooks {
-        run_advisory_repo_hook(RepoHook::PostCommit, &[], None, options.output).await;
-    }
+    reset_index_and_workdir_to_tree(&current_commit.tree_id).await?;
+    run_advisory_repo_hook(RepoHook::PostCommit, &[], None, options.output).await;
 
     Ok(PullMergeSummary {
         strategy: "ours".to_string(),
@@ -3413,20 +5199,51 @@ async fn perform_ours_merge(
 async fn perform_three_way_merge(
     current_commit: Commit,
     target_commit: Commit,
+    resolved_target: &MergeTarget,
     base_commits: Vec<Commit>,
     upstream: &str,
     options: ThreeWayMergeOptions<'_>,
 ) -> Result<PullMergeSummary, PullMergeError> {
     // `--dry-run` never writes, so it may preview on a dirty tree (documented:
     // the preview does not validate worktree cleanliness — a real merge may
-    // still refuse). Every other path must start clean.
+    // still refuse). Every other path refuses staged index differences up front
+    // and checks unstaged edits against only the paths the merge touches.
+    let strategy_name = Some(options.strategy.unwrap_or(MergeStrategy::Ort).name());
     if !options.dry_run {
-        switch::ensure_clean_status(options.output)
-            .await
-            .map_err(merge_worktree_check_error)?;
+        ensure_no_staged_changes_before_merge(strategy_name).await?;
     }
 
     let head_name = current_head_name().await?;
+    if options.strategy == Some(MergeStrategy::Octopus) {
+        // Git's single-head octopus only tries `read_tree_trivial`, and never
+        // with `--no-commit`. A fast-forward was already handled above.
+        let trivial = !options.no_commit
+            && match base_commits.first() {
+                Some(base) => resolve_in_index_is_trivial(base, &current_commit, &target_commit)?,
+                None => true,
+            };
+        if !trivial {
+            return Err(PullMergeError::OctopusMergeFailed);
+        }
+    }
+    let in_index_trivial = if options.strategy == Some(MergeStrategy::Resolve)
+        && !options.no_commit
+        && !options.dry_run
+    {
+        if !options.output.quiet && !options.output.is_json() {
+            println!("Trying really trivial in-index merge...");
+        }
+        let trivial = match base_commits.first() {
+            Some(base) => resolve_in_index_is_trivial(base, &current_commit, &target_commit)?,
+            None => true,
+        };
+        if !options.output.quiet && !options.output.is_json() {
+            println!("{}", if trivial { "Wonderful." } else { "Nope." });
+        }
+        trivial
+    } else {
+        false
+    };
     // MG-03: a merge against ONE real base (or none) walks the three trees
     // incrementally, opening only the directories the sides disagree about.
     // The recursive fold of several bases (MG-02) has already read every input
@@ -3438,6 +5255,7 @@ async fn perform_three_way_merge(
         && let Some(summary) = perform_incremental_three_way_merge(
             current_commit.clone(),
             target_commit.clone(),
+            resolved_target,
             base_commits.first(),
             head_name.clone(),
             upstream,
@@ -3511,51 +5329,66 @@ async fn perform_three_way_merge(
     } else {
         Vec::new()
     };
-    let rename_report = detect_and_apply_renames(
-        &mut base_items,
-        &mut our_items,
-        &mut their_items,
-        &rename_config,
-        conflict_style,
-        (
-            df_branch_label(MergeSide::Ours, upstream).as_str(),
-            upstream,
-        ),
-        &mut TreeMergeContext::top_level_with_options(
+    let mut auto_merged_paths = BTreeSet::new();
+    let rename_report = {
+        let mut rename_context = TreeMergeContext::top_level_with_options(
             &options,
             conflict_style,
             upstream,
             &mut virtual_blobs,
-        ),
-    )?;
+        );
+        let report = detect_and_apply_renames(
+            &mut base_items,
+            &mut our_items,
+            &mut their_items,
+            &rename_config,
+            conflict_style,
+            (
+                df_branch_label(MergeSide::Ours, upstream).as_str(),
+                upstream,
+            ),
+            &mut rename_context,
+        )?;
+        auto_merged_paths.extend(rename_context.auto_merged_paths);
+        report
+    };
 
     // Under `--dry-run`, auto-merged blobs are computed in memory only
     // (persist=false) so the preview writes nothing to the object store —
     // under tiered storage a `save_object` would even upload to the remote.
     // The virtual ancestor obeys the same rule: its blobs stay in
     // `virtual_blobs` and its one-shot tree/commit are not materialized.
-    let mut merge_result = merge_tree_items(
-        &base_items,
-        &our_items,
-        &their_items,
-        &mut TreeMergeContext::top_level_with_options(
+    let mut merge_result = {
+        let mut merge_context = TreeMergeContext::top_level_with_options(
             &options,
             conflict_style,
             upstream,
             &mut virtual_blobs,
-        ),
-    )?;
+        );
+        let result = merge_tree_items(&base_items, &our_items, &their_items, &mut merge_context)?;
+        auto_merged_paths.extend(merge_context.auto_merged_paths);
+        result
+    };
     // MG-06: conflicts the ordinary match must not decide for itself. A
     // rename/rename(1to2)'s destinations look like one-sided adds to it, its
     // source like a clean delete, and a rename/delete whose content never
     // changed like a clean delete too — all three are PATH-level conflicts for
     // Git. Applied after the match so the paths carry the rename pass's
     // verdict, exactly as the pruned walk's `settle` does.
-    for (path, kind) in &rename_report.forced {
-        merge_result.merged_items.remove(path);
-        merge_result.conflicts.retain(|(other, _)| other != path);
-        merge_result.conflicts.push((path.clone(), *kind));
-    }
+    apply_forced_rename_conflicts(
+        &rename_report.forced,
+        options.dry_run,
+        &base_items,
+        &our_items,
+        &their_items,
+        &mut merge_result.merged_items,
+        &mut merge_result.conflicts,
+    );
+    apply_blocked_rename_content_conflicts(
+        &rename_report.blocked_merges,
+        &mut merge_result.merged_items,
+        &mut merge_result.conflicts,
+    );
     let merge_result = merge_result;
     // A rename THEIRS made moves a file ours still had at the old path: the
     // remapped comparison sees the same entry on both sides, so the move
@@ -3650,38 +5483,48 @@ async fn perform_three_way_merge(
         });
     }
 
-    // Resolve the final merge message ONCE, up front — `-m` override or the
-    // generated default including the `merge.log` shortlog — so the conflict
-    // and `--no-commit` states persist it and `merge --continue` replays it
-    // instead of regenerating a plain message (which would drop `-m` and the
-    // configured shortlog).
-    let resolved_message = resolve_merge_message(
+    // Build the initial merge message up front (`-m` override or default +
+    // `merge.log` shortlog) and validate `--cleanup`; hooks and optional
+    // `--edit` execute only on the committing path in Git order
+    // (`pre-merge-commit` -> `prepare-commit-msg` -> editor -> cleanup -> `commit-msg`).
+    let message_settings = MergeMessageSettings::from_three_way_options(&options);
+    let initial_message = build_initial_merge_message(
         current_commit.id,
-        target_commit.id,
-        upstream,
+        resolved_target,
         &head_name,
-        MergeMessageSettings::from_three_way_options(&options),
+        message_settings,
     )
     .await?;
 
     if !merge_result.conflicts.is_empty() {
+        let resolved_message =
+            finalize_merge_message(&initial_message, message_settings.cleanup, false).await?;
         if let Some(error) = deferred_conflict_style_error.take() {
             return Err(pull_conflict_style_error(error));
         }
+        let marker_labels =
+            GitConflictLabels::for_merge(upstream, recorded_merge_base(&base_commits).as_ref());
+        let rename_labels = rename_marker_labels(
+            &rename_report.decisions,
+            &rename_report.relocated_rename_paths,
+            &marker_labels,
+            &placements,
+        );
         write_conflicted_merge_state(MergeConflictInput {
             head_name,
             message: resolved_message,
             squash: options.squash,
             upstream: upstream.to_string(),
-            marker_labels: GitConflictLabels::for_merge(
-                upstream,
-                recorded_merge_base(&base_commits).as_ref(),
-            ),
+            marker_labels,
+            rename_labels,
+            comment_char: merge_comment_char().await?,
+            use_scissors: merge_uses_scissors_for_conflicts(message_settings.cleanup).await?,
             base: recorded_merge_base(&base_commits),
             allow_unrelated_histories: options.allow_unrelated_histories,
             skip_hooks: options.skip_hooks,
             signing_policy: options.signing_policy,
             signoff: options.signoff,
+            show_stat: options.show_stat,
             rerere_autoupdate: options.rerere_autoupdate,
             strategy: options.strategy,
             ours: current_commit.id,
@@ -3692,12 +5535,24 @@ async fn perform_three_way_merge(
             our_items,
             their_items,
             conflict_style,
-        })?;
+        })
+        .await?;
         // Announced only now: the writer's preflight (untracked collisions,
         // symlink traversal, directory takeover) may still refuse the merge,
         // and Git prints nothing when it does. The rename notices wait for the
         // same moment and print first, so the decision that shaped the conflict
         // is read before the conflict itself.
+        let rename_delete_dests = rename_delete_destinations(&rename_report.notes);
+        let auto_merged_df_paths: HashSet<&Path> = rename_report
+            .blocked_merges
+            .iter()
+            .filter_map(|(path, outcome)| match outcome {
+                BlockedRenameMerge::Clean {
+                    auto_merged: true, ..
+                } => Some(path.as_path()),
+                _ => None,
+            })
+            .collect();
         announce_resolve_rename_notices(&resolve_rename_notices, upstream, options.output);
         announce_rename_notices(
             &rename_report.notes,
@@ -3705,7 +5560,15 @@ async fn perform_three_way_merge(
             upstream,
             options.output,
         );
-        announce_df_conflicts(&placements, upstream, options.output);
+        announce_merge_conflicts(
+            &placements,
+            upstream,
+            &rename_delete_dests,
+            &auto_merged_df_paths,
+            &auto_merged_paths,
+            options.squash,
+            options.output,
+        );
         // rerere: record the preimage of each merge conflict just written and
         // replay a recorded resolution if one matches. A no-op unless
         // `rerere.enabled`; an explicit per-invocation choice overrides config.
@@ -3741,6 +5604,13 @@ async fn perform_three_way_merge(
         .filter(|path| !is_gitlink_index_path(&current_index, path).unwrap_or(false))
         .collect();
     refuse_symlink_traversal(&util::working_dir(), &paths_to_write, &flat_removals)?;
+    ensure_no_overlapping_unstaged(
+        &current_index,
+        &merge_result.merged_items,
+        &flat_removals,
+        &[],
+        strategy_name,
+    )?;
     // The preflight passed, so the merge will happen: the rename notices can be
     // printed now (Codex R12 P2 — a refused merge prints no rename decision).
     announce_resolve_rename_notices(&resolve_rename_notices, upstream, options.output);
@@ -3750,7 +5620,9 @@ async fn perform_three_way_merge(
         upstream,
         options.output,
     );
+    announce_clean_auto_merges(&auto_merged_paths, options.output);
 
+    remove_prefix_files(&mut merge_result.merged_items);
     let tree_id = create_tree_from_items_map(&merge_result.merged_items)
         .map_err(PullMergeError::TreeCreate)?;
 
@@ -3758,8 +5630,14 @@ async fn perform_three_way_merge(
         // `--squash`: update the index/worktree to the merged tree but do not
         // create a commit or move HEAD, leaving the result staged for a normal
         // `commit`. No MERGE_HEAD/merge info is recorded (matches Git).
-        reset_index_and_workdir_to_tree(&tree_id)?;
-        record_squash_message(&resolved_message)?;
+        reset_index_and_workdir_to_tree(&tree_id).await?;
+        record_squash_message_for_targets(
+            current_commit.id,
+            &[target_commit.id],
+            &[],
+            merge_comment_char().await?,
+            false,
+        )?;
         return Ok(PullMergeSummary {
             strategy: "squash".to_string(),
             selected_strategy: None,
@@ -3779,12 +5657,14 @@ async fn perform_three_way_merge(
     }
 
     if options.no_commit {
+        let resolved_message =
+            finalize_merge_message(&initial_message, message_settings.cleanup, false).await?;
         // `--no-commit`: stage the (conflict-free) merged tree but stop before
         // committing, recording a MergeState with no conflicted paths so
         // `libra merge --continue` finalizes the two-parent commit. (Unlike Git,
         // a plain `commit` would record only one parent, so the result must be
         // finalized via `merge --continue`.)
-        reset_index_and_workdir_to_tree(&tree_id)?;
+        reset_index_and_workdir_to_tree(&tree_id).await?;
         MergeState {
             head_name: head_name.clone(),
             orig_head: current_commit.id.to_string(),
@@ -3798,9 +5678,11 @@ async fn perform_three_way_merge(
             skip_hooks: options.skip_hooks,
             signing_policy: Some(options.signing_policy),
             signoff: options.signoff,
+            show_stat: options.show_stat,
             rerere_autoupdate: options.rerere_autoupdate,
             conflicted_paths: Vec::new(),
-            message: Some(resolved_message.clone()),
+            message: Some(resolved_message),
+            external_strategy: None,
             auto_merge: None,
         }
         .save()?;
@@ -3822,29 +5704,87 @@ async fn perform_three_way_merge(
         });
     }
 
-    let message = if !options.skip_hooks {
+    if !options.skip_hooks {
         run_pre_merge_commit_hook(options.output).await?;
-        switch::ensure_clean_status(options.output)
-            .await
-            .map_err(merge_worktree_check_error)?;
+        ensure_no_staged_changes_before_merge(strategy_name).await?;
+        let hooked_index = Index::load(path::index())
+            .map_err(|error| PullMergeError::IndexLoad(error.to_string()))?;
+        // A hook may also plant an IGNORED symlink (invisible to the untracked
+        // scan) where the merge writes: recheck the traversal too, before HEAD.
+        refuse_symlink_traversal(&util::working_dir(), &paths_to_write, &flat_removals)?;
+        ensure_no_overlapping_unstaged(
+            &hooked_index,
+            &merge_result.merged_items,
+            &flat_removals,
+            &[],
+            strategy_name,
+        )?;
         // The hook may create an untracked path after the merge result was
         // computed. Recheck before saving the commit or moving HEAD; relying
         // on the reset-time guard would detect the collision too late and
         // leave a partially completed merge.
-        ensure_no_untracked_conflicts(&current_index, &paths_to_write, &gitlink_paths)?;
-        // A hook may also plant an IGNORED symlink (invisible to the untracked
-        // scan) where the merge writes: recheck the traversal too, before HEAD.
-        refuse_symlink_traversal(&util::working_dir(), &paths_to_write, &flat_removals)?;
-        let message = run_merge_message_hooks(&resolved_message, options.output).await?;
-        switch::ensure_clean_status(options.output)
-            .await
-            .map_err(merge_worktree_check_error)?;
-        ensure_no_untracked_conflicts(&current_index, &paths_to_write, &gitlink_paths)?;
-        refuse_symlink_traversal(&util::working_dir(), &paths_to_write, &flat_removals)?;
-        message
-    } else {
-        resolved_message
+        ensure_no_untracked_conflicts(&hooked_index, &paths_to_write, &gitlink_paths)?;
+    }
+    let message = match run_merge_message_lifecycle(
+        &initial_message,
+        message_settings.cleanup,
+        message_settings.edit,
+        options.skip_hooks,
+        options.output,
+    )
+    .await
+    {
+        Ok(message) => message,
+        Err(error @ PullMergeError::Editor(_)) => {
+            // Git applies the merge to the index/worktree before it opens the
+            // editor. If the editor fails on a clean, non-squash merge, leave
+            // that result plus merge state behind so `commit`, `--continue`,
+            // or `--abort` can finish it.
+            let prepared_fallback = merge_message_path()
+                .ok()
+                .and_then(|p| read_merge_message(&p).ok())
+                .filter(|m| !m.trim().is_empty())
+                .unwrap_or_else(|| initial_message.clone());
+            let fallback =
+                finalize_merge_message(&prepared_fallback, message_settings.cleanup, false).await?;
+            reset_index_and_workdir_to_tree(&tree_id).await?;
+            MergeState {
+                head_name: head_name.clone(),
+                orig_head: current_commit.id.to_string(),
+                target: target_commit.id.to_string(),
+                target_ref: upstream.to_string(),
+                targets: Vec::new(),
+                target_refs: Vec::new(),
+                base: recorded_merge_base(&base_commits).map(|base| base.to_string()),
+                strategy: options.strategy,
+                allow_unrelated_histories: options.allow_unrelated_histories,
+                skip_hooks: options.skip_hooks,
+                signing_policy: Some(options.signing_policy),
+                signoff: options.signoff,
+                show_stat: options.show_stat,
+                rerere_autoupdate: options.rerere_autoupdate,
+                conflicted_paths: Vec::new(),
+                message: Some(fallback),
+                external_strategy: None,
+                auto_merge: None,
+            }
+            .save()?;
+            return Err(error);
+        }
+        Err(error) => return Err(error),
     };
+    ensure_no_staged_changes_before_merge(strategy_name).await?;
+    let hooked_index =
+        Index::load(path::index()).map_err(|error| PullMergeError::IndexLoad(error.to_string()))?;
+    refuse_symlink_traversal(&util::working_dir(), &paths_to_write, &flat_removals)?;
+    ensure_no_overlapping_unstaged(
+        &hooked_index,
+        &merge_result.merged_items,
+        &flat_removals,
+        &[],
+        strategy_name,
+    )?;
+    ensure_no_untracked_conflicts(&hooked_index, &paths_to_write, &gitlink_paths)?;
     let merge_commit = build_merge_commit(
         tree_id,
         vec![current_commit.id, target_commit.id],
@@ -3862,14 +5802,12 @@ async fn perform_three_way_merge(
         options.strategy.map_or("three-way", MergeStrategy::name),
     )
     .await?;
-    reset_index_and_workdir_to_tree(&tree_id)?;
-    if !options.skip_hooks {
-        run_advisory_repo_hook(RepoHook::PostCommit, &[], None, options.output).await;
-    }
+    reset_index_and_workdir_to_tree(&tree_id).await?;
+    run_advisory_repo_hook(RepoHook::PostCommit, &[], None, options.output).await;
 
     Ok(PullMergeSummary {
         strategy: "three-way".to_string(),
-        selected_strategy: None,
+        selected_strategy: in_index_trivial.then(|| "in-index".to_string()),
         old_commit: Some(current_commit.id.to_string()),
         commit: Some(merge_commit.id.to_string()),
         files_changed,
@@ -3948,6 +5886,56 @@ pub(crate) async fn conflict_style_from_config() -> Result<ConflictStyle, Confli
     }
 }
 
+/// Three-way content merge helper shared with `checkout -m` (`CSR-12`, GC-02).
+///
+/// Reuses `merge`'s refined text merge implementation and honors
+/// `merge.conflictStyle`, returning `(merged_bytes, is_clean)`.
+pub(crate) async fn merge_checkout_bytes(
+    base: &[u8],
+    ours: &[u8],
+    theirs: &[u8],
+    ours_label: &str,
+    theirs_label: &str,
+) -> Result<(Vec<u8>, bool), CliError> {
+    let style = match conflict_style_from_config().await {
+        Ok(style) => style,
+        Err(ConflictStyleError::Invalid(value)) => {
+            return Err(CliError::fatal(format!(
+                "invalid value '{value}' for 'merge.conflictStyle'"
+            ))
+            .with_stable_code(StableErrorCode::CliInvalidArguments));
+        }
+        Err(ConflictStyleError::Read(detail)) => {
+            return Err(
+                CliError::fatal(format!("failed to read merge.conflictStyle: {detail}"))
+                    .with_stable_code(StableErrorCode::IoReadFailed),
+            );
+        }
+    };
+    let outcome = merge_bytes_with_refined_driver_labeled(
+        BuiltinMergeDriver::Text,
+        base,
+        ours,
+        theirs,
+        None,
+        style,
+        0,
+        ConflictMarkerLabels {
+            ours: ours_label,
+            base: "base",
+            theirs: theirs_label,
+        },
+    )
+    .map_err(|detail| {
+        CliError::fatal(format!("failed to merge file contents: {detail}"))
+            .with_stable_code(StableErrorCode::InternalInvariant)
+    })?;
+    Ok(match outcome {
+        BuiltinMergeOutcome::Clean(bytes) => (bytes, true),
+        BuiltinMergeOutcome::Conflict(bytes) => (bytes, false),
+    })
+}
+
 fn pull_conflict_style_error(error: ConflictStyleError) -> PullMergeError {
     match error {
         ConflictStyleError::Invalid(value) => PullMergeError::InvalidConflictStyle(value),
@@ -3964,6 +5952,13 @@ struct MergeConflictInput {
     upstream: String,
     /// Worktree / AUTO_MERGE conflict-marker labels (HF-04 / ADR-HF-05).
     marker_labels: GitConflictLabels,
+    /// Per-path extended labels for rename destinations whose input paths differ.
+    rename_labels: HashMap<PathBuf, GitConflictLabels>,
+    /// `core.commentChar` used for conflict comment blocks.
+    comment_char: char,
+    /// Whether `commit.cleanup=scissors` (or `--cleanup=scissors`) is active so
+    /// conflicted `MERGE_MSG`/`SQUASH_MSG` includes the Git scissors header.
+    use_scissors: bool,
     /// Real common ancestor, or `None` for the virtual empty base used by an
     /// unrelated-history merge.
     base: Option<ObjectHash>,
@@ -3971,6 +5966,7 @@ struct MergeConflictInput {
     skip_hooks: bool,
     signing_policy: crate::command::history_config::CommitSigningPolicy,
     signoff: bool,
+    show_stat: Option<bool>,
     rerere_autoupdate: Option<bool>,
     /// Explicit backend selected for this conflict. `None` retains the
     /// historical implicit-ort state schema.
@@ -4012,8 +6008,16 @@ fn strategy_evaluation_score(
                 // This path-level conflict is represented by a resolved
                 // stage-0 entry rather than by unmerged stages.
                 ConflictKind::DirectorySplit { .. } => 0,
-                ConflictKind::FileDirectory { base_file, .. } => {
-                    usize::from(base_file.is_some()) + 1
+                ConflictKind::FileDirectory {
+                    base_file,
+                    content_conflict,
+                    ..
+                } => {
+                    if content_conflict.is_some() {
+                        3
+                    } else {
+                        usize::from(base_file.is_some()) + 1
+                    }
                 }
                 _ => [base_items, our_items, their_items]
                     .into_iter()
@@ -4032,18 +6036,112 @@ fn strategy_evaluation_score(
     }
 }
 
-fn write_conflicted_merge_state(input: MergeConflictInput) -> Result<(), PullMergeError> {
+fn rename_marker_labels(
+    decisions: &[RenameDecision],
+    relocated_rename_paths: &HashMap<(PathBuf, MergeSide), PathBuf>,
+    marker_labels: &GitConflictLabels,
+    placements: &[(PathBuf, ConflictKind, Option<PathBuf>)],
+) -> HashMap<PathBuf, GitConflictLabels> {
+    let mut labels = HashMap::new();
+    for decision in decisions {
+        let (ours_path, theirs_path) = match &decision.declined {
+            None | Some(RenameDeclined::DestinationBlocked) => match decision.side {
+                MergeSide::Ours => (
+                    relocated_rename_paths
+                        .get(&(decision.new.clone(), MergeSide::Ours))
+                        .unwrap_or(&decision.new),
+                    &decision.old,
+                ),
+                MergeSide::Theirs => (
+                    &decision.old,
+                    relocated_rename_paths
+                        .get(&(decision.new.clone(), MergeSide::Theirs))
+                        .unwrap_or(&decision.new),
+                ),
+            },
+            Some(RenameDeclined::SameDestination) => (
+                relocated_rename_paths
+                    .get(&(decision.new.clone(), MergeSide::Ours))
+                    .unwrap_or(&decision.new),
+                relocated_rename_paths
+                    .get(&(decision.new.clone(), MergeSide::Theirs))
+                    .unwrap_or(&decision.new),
+            ),
+            _ => continue,
+        };
+        let entry = GitConflictLabels {
+            ours: format!("{}:{}", marker_labels.ours, ours_path.display()),
+            base: format!("{}:{}", marker_labels.base, decision.old.display()),
+            theirs: format!("{}:{}", marker_labels.theirs, theirs_path.display()),
+        };
+        labels.insert(decision.new.clone(), entry.clone());
+        for (target, _, original) in placements {
+            if original.as_deref() == Some(decision.new.as_path()) {
+                labels.insert(target.clone(), entry.clone());
+            }
+        }
+    }
+    labels
+}
+
+fn add_sparse_blob_index_entry(
+    index: &mut Index,
+    path: &Path,
+    item: MergeTreeEntry,
+    stage: u8,
+    skip_worktree: bool,
+) -> Result<(), PullMergeError> {
+    if !skip_worktree {
+        return add_blob_index_entry(index, path, item, stage);
+    }
+    let size = if item.mode == TreeItemMode::Commit {
+        0
+    } else {
+        crate::utils::util::try_objects_storage()
+            .ok()
+            .and_then(|storage| storage.decoded_object_sizes(&[item.hash]).ok())
+            .and_then(|sizes| sizes.first().copied().flatten())
+            .map(|sz| u32::try_from(sz).unwrap_or(u32::MAX))
+            .unwrap_or(0)
+    };
+    let mut entry = git_internal::internal::index::IndexEntry::new_from_blob(
+        path_to_index_key(path)?.to_string(),
+        item.hash,
+        size,
+    );
+    entry.mode = tree_item_mode_to_index_mode(item.mode)?;
+    entry.flags.stage = stage;
+    entry.flags.skip_worktree = true;
+    entry.flags.extended = true;
+    index.add(entry);
+    Ok(())
+}
+
+async fn write_conflicted_merge_state(input: MergeConflictInput) -> Result<(), PullMergeError> {
     let current_index =
         Index::load(path::index()).map_err(|error| PullMergeError::IndexLoad(error.to_string()))?;
+    let sparse_rules = crate::internal::sparse_checkout::load_active_rules()
+        .await
+        .map_err(|error| PullMergeError::IndexLoad(error.to_string()))?;
+    let is_in_cone = |path: &Path| -> bool {
+        sparse_rules.as_ref().is_none_or(|rules| {
+            let key = path.to_string_lossy().replace('\\', "/");
+            rules.matches_path(&key)
+        })
+    };
 
     // MG-04: a D/F conflict's file is placed at its `unique_path`; every other
     // conflict stays at its own path. `placements` is the single source for
     // the unmerged path list, the untracked-collision check, the index stages
     // and the working-tree writes below.
+    // Conflicted entries ALWAYS materialize to the worktree even outside the
+    // sparse cone (`CSR2-01` AC5) so the user can resolve conflict markers.
     let placements = input.placements;
+    let squash_pair = input.squash.then_some((input.ours, input.theirs));
     let conflict_paths: Vec<PathBuf> = placements.iter().map(|(path, _, _)| path.clone()).collect();
     let paths_to_write: Vec<PathBuf> = worktree_paths_to_write(&input.merged_items)
         .into_iter()
+        .filter(|path| is_in_cone(path))
         .chain(conflict_paths.iter().cloned())
         .collect();
     let gitlink_paths: Vec<PathBuf> = input
@@ -4054,16 +6152,37 @@ fn write_conflicted_merge_state(input: MergeConflictInput) -> Result<(), PullMer
         .collect();
     ensure_no_untracked_conflicts(&current_index, &paths_to_write, &gitlink_paths)?;
     let conflict_set: HashSet<PathBuf> = conflict_paths.iter().cloned().collect();
-    // What this merge REMOVES: tracked now, absent from the result. Nothing
-    // else is ever unlinked — a path only the history knew (untracked or
-    // recreated since) is not the merge's to delete.
+    // What this merge REMOVES: tracked now (and materialized, i.e., not
+    // `skip-worktree`), absent from the result or moved out of the sparse cone.
+    // Nothing else is ever unlinked — a path only the history knew (untracked
+    // or recreated since) is not the merge's to delete.
     let removals: Vec<PathBuf> = current_index
         .tracked_files()
         .into_iter()
-        .filter(|path| !conflict_set.contains(path) && !input.merged_items.contains_key(path))
+        .filter(|path| {
+            let currently_skip = path_to_index_key(path)
+                .ok()
+                .and_then(|key| current_index.get(key, 0))
+                .is_some_and(|entry| entry.flags.skip_worktree);
+            !currently_skip
+                && !conflict_set.contains(path)
+                && (!input.merged_items.contains_key(path) || !is_in_cone(path))
+        })
         .filter(|path| !is_gitlink_index_path(&current_index, path).unwrap_or(false))
         .collect();
+    let conflict_check_paths: Vec<PathBuf> = placements
+        .iter()
+        .flat_map(|(path, _, original)| std::iter::once(path.clone()).chain(original.clone()))
+        .collect();
+    let strategy_name = Some(input.strategy.unwrap_or(MergeStrategy::Ort).name());
     refuse_symlink_traversal(&util::working_dir(), &paths_to_write, &removals)?;
+    ensure_no_overlapping_unstaged(
+        &current_index,
+        &input.merged_items,
+        &removals,
+        &conflict_check_paths,
+        strategy_name,
+    )?;
 
     let workdir = util::working_dir();
     // Create the automatic conflict-result tree before publishing the state
@@ -4076,13 +6195,42 @@ fn write_conflicted_merge_state(input: MergeConflictInput) -> Result<(), PullMer
             &input.merged_items,
             &placements,
             &input.marker_labels,
+            &input.rename_labels,
             input.conflict_style,
         )?)
     };
 
     let mut index = Index::new();
     for (path, entry) in &input.merged_items {
-        add_blob_index_entry(&mut index, path, *entry, 0)?;
+        let skip_wt = !is_in_cone(path);
+        if let Some(existing) = current_index.get(path_to_index_key(path)?, 0)
+            && existing.hash == entry.hash
+            && existing.mode == tree_item_mode_to_index_mode(entry.mode)?
+        {
+            let extended = existing.flags.extended || skip_wt || existing.flags.intent_to_add;
+            index.add(git_internal::internal::index::IndexEntry {
+                ctime: existing.ctime.clone(),
+                mtime: existing.mtime.clone(),
+                dev: existing.dev,
+                ino: existing.ino,
+                mode: existing.mode,
+                uid: existing.uid,
+                gid: existing.gid,
+                size: existing.size,
+                hash: existing.hash,
+                flags: git_internal::internal::index::Flags {
+                    assume_valid: existing.flags.assume_valid,
+                    extended,
+                    stage: existing.flags.stage,
+                    name_length: existing.flags.name_length,
+                    skip_worktree: skip_wt,
+                    intent_to_add: existing.flags.intent_to_add,
+                },
+                name: existing.name.clone(),
+            });
+        } else {
+            add_sparse_blob_index_entry(&mut index, path, *entry, 0, skip_wt)?;
+        }
     }
     for (path, kind, original) in &placements {
         // A moved modify/delete conflict is still looked up where the sides
@@ -4094,24 +6242,35 @@ fn write_conflicted_merge_state(input: MergeConflictInput) -> Result<(), PullMer
             add_blob_index_entry(&mut index, path, *content, 0)?;
             continue;
         }
+        if let ConflictKind::RenameSourceOnly { entry } = kind {
+            add_blob_index_entry(&mut index, path, *entry, 1)?;
+            continue;
+        }
         if let ConflictKind::FileDirectory {
             file,
             file_side,
             base_file,
+            content_conflict,
             ..
         } = kind
         {
-            // Git's stage layout for the moved file (`merge-ort.c:4100-4198`):
-            // the file's own side carries it, the base's FILE (if any) is
-            // stage 1, and every directory-side stage is zeroed — absent here.
-            if let Some(base_file) = base_file {
-                add_blob_index_entry(&mut index, path, *base_file, 1)?;
+            if let Some(cc) = content_conflict {
+                add_blob_index_entry(&mut index, path, cc.base, 1)?;
+                add_blob_index_entry(&mut index, path, cc.ours, 2)?;
+                add_blob_index_entry(&mut index, path, cc.theirs, 3)?;
+            } else {
+                // Git's stage layout for the moved file (`merge-ort.c:4100-4198`):
+                // the file's own side carries it, the base's FILE (if any) is
+                // stage 1, and every directory-side stage is zeroed — absent here.
+                if let Some(base_file) = base_file {
+                    add_blob_index_entry(&mut index, path, *base_file, 1)?;
+                }
+                let stage = match file_side {
+                    MergeSide::Ours => 2,
+                    MergeSide::Theirs => 3,
+                };
+                add_blob_index_entry(&mut index, path, *file, stage)?;
             }
-            let stage = match file_side {
-                MergeSide::Ours => 2,
-                MergeSide::Theirs => 3,
-            };
-            add_blob_index_entry(&mut index, path, *file, stage)?;
             continue;
         }
         // An empty-directory marker (the flat view's `Tree` entry) is not a
@@ -4147,23 +6306,36 @@ fn write_conflicted_merge_state(input: MergeConflictInput) -> Result<(), PullMer
         skip_hooks: input.skip_hooks,
         signing_policy: Some(input.signing_policy),
         signoff: input.signoff,
+        show_stat: input.show_stat,
         rerere_autoupdate: input.rerere_autoupdate,
         conflicted_paths: conflict_paths
             .iter()
             .map(|path| path.display().to_string())
             .collect(),
-        message: Some(append_conflict_comments(&input.message, &conflict_paths)),
+        message: Some(append_conflict_comments_with_options(
+            &input.message,
+            &conflict_paths,
+            input.comment_char,
+            input.use_scissors,
+        )),
+        external_strategy: None,
         auto_merge: auto_merge.map(|tree| tree.to_string()),
     };
     // Git builtin/merge.c writes merge state only for a non-squash result.
     // A squash's staged resolution must be committed with one parent.
     if !input.squash {
         state.save()?;
+        if let Some(msg) = state.message.as_deref()
+            && let Ok(msg_path) = merge_message_path()
+        {
+            write_merge_message(&msg_path, msg)?;
+        }
     }
 
-    if let Err(error) = index.save(path::index()) {
+    if let Err(error) = crate::utils::index_tx::publish(&index, &path::index()) {
         if !input.squash {
             let _ = MergeState::cleanup();
+            remove_merge_message_file();
         }
         return Err(PullMergeError::IndexSave(error.to_string()));
     }
@@ -4192,6 +6364,21 @@ fn write_conflicted_merge_state(input: MergeConflictInput) -> Result<(), PullMer
         if entry.mode == TreeItemMode::Commit {
             continue;
         }
+        // Out-of-cone clean entries keep `skip-worktree` and are not written to
+        // the working tree.
+        if !is_in_cone(path) {
+            continue;
+        }
+        // Unchanged relative to HEAD/index stage 0 (and already materialized):
+        // skip rewriting so unrelated local worktree edits and file mtimes
+        // survive conflicted merges.
+        if let Some(current) = current_index.get(path_to_index_key(path)?, 0)
+            && !current.flags.skip_worktree
+            && current.hash == entry.hash
+            && current.mode == tree_item_mode_to_index_mode(entry.mode)?
+        {
+            continue;
+        }
         let blob: Blob = load_object(&entry.hash).map_err(|error| {
             PullMergeError::WorkdirReset(format!(
                 "failed to load merged blob {} for '{}': {error}",
@@ -4204,6 +6391,9 @@ fn write_conflicted_merge_state(input: MergeConflictInput) -> Result<(), PullMer
     }
 
     for (path, kind, original) in &placements {
+        if matches!(kind, ConflictKind::RenameSourceOnly { .. }) {
+            continue;
+        }
         // A moved file is left in the tree verbatim — Git's "Version HEAD of
         // foo~HEAD left in tree" — whether it is a one-sided add or the
         // surviving side of a modify/delete conflict.
@@ -4221,14 +6411,21 @@ fn write_conflicted_merge_state(input: MergeConflictInput) -> Result<(), PullMer
                 .map_err(PullMergeError::WorkdirReset)?;
             continue;
         }
-        write_conflict_markers(
-            &workdir,
-            path,
-            &input.marker_labels,
-            *kind,
-            input.conflict_style,
-        )
-        .map_err(PullMergeError::WorkdirReset)?;
+        let labels = input
+            .rename_labels
+            .get(path)
+            .unwrap_or(&input.marker_labels);
+        write_conflict_markers(&workdir, path, labels, *kind, input.conflict_style)
+            .map_err(PullMergeError::WorkdirReset)?;
+    }
+    if let Some((ours, theirs)) = squash_pair {
+        record_squash_message_for_targets(
+            ours,
+            &[theirs],
+            &conflict_paths,
+            input.comment_char,
+            input.use_scissors,
+        )?;
     }
 
     Ok(())
@@ -4239,6 +6436,10 @@ fn write_conflicted_merge_state(input: MergeConflictInput) -> Result<(), PullMer
 /// checkout of `foo~HEAD` does).
 fn moved_file_content(kind: &ConflictKind) -> Option<MergeTreeEntry> {
     match kind {
+        ConflictKind::FileDirectory {
+            content_conflict: Some(_),
+            ..
+        } => None,
         ConflictKind::FileDirectory { file, .. } => Some(*file),
         ConflictKind::OursModifiedTheirsDeleted { ours } => Some(MergeTreeEntry {
             hash: *ours,
@@ -4256,6 +6457,7 @@ fn moved_file_content(kind: &ConflictKind) -> Option<MergeTreeEntry> {
         // A split-directory conflict is not relocated either; its optional
         // resolved stage-0 entry is handled directly by the writer.
         ConflictKind::DirectorySplit { .. } => None,
+        ConflictKind::RenameSourceOnly { .. } => None,
     }
 }
 
@@ -4314,6 +6516,7 @@ async fn count_changes_following_renames(
     Ok(raw.saturating_sub(detected.matches.len()))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_merge_continue(
     output: &OutputConfig,
     skip_hooks_for_continue: bool,
@@ -4321,8 +6524,9 @@ async fn run_merge_continue(
     cleanup: Option<String>,
     edit: bool,
     signing_policy_override: Option<crate::command::history_config::CommitSigningPolicy>,
-    signoff_for_continue: bool,
-) -> Result<MergeOutput, MergeError> {
+    signoff_override: Option<bool>,
+    show_stat_override: Option<bool>,
+) -> Result<(MergeOutput, bool), MergeError> {
     refuse_ambiguous_common_merge_state()?;
     let held_autostash = preflight_held_autostash()?;
     let state = MergeState::load_required()?;
@@ -4330,7 +6534,18 @@ async fn run_merge_continue(
         Some(policy) => policy,
         None => signing::resolve_signing_policy(false, false).await?,
     };
-    let signoff = state.signoff || signoff_for_continue;
+    let signoff = signoff_override.unwrap_or(state.signoff);
+    let show_stat = match show_stat_override.or(state.show_stat) {
+        Some(show) => show,
+        None => {
+            let mut fallback = MergeArgs::try_parse_from(["merge"])
+                .map_err(|err| MergeError::InvalidOptions(err.to_string()))?;
+            if !state.head_name.is_empty() && state.head_name != "HEAD" {
+                apply_branch_merge_options(&mut fallback, &state.head_name).await?;
+            }
+            resolve_merge_show_stat(&fallback).await?
+        }
+    };
     ensure_no_unstaged_changes_for_continue()?;
     let skip_hooks = state.skip_hooks || skip_hooks_for_continue;
     let index =
@@ -4383,24 +6598,45 @@ async fn run_merge_continue(
     // message resolved at merge start (including its source/cleanup result);
     // states written by older binaries carry no message and keep the plain
     // form. `--edit` may then replace either starting point.
-    let message = message_override
-        .or_else(|| state.message.clone())
-        .unwrap_or_else(|| format!("Merge {} into {}", state.target_ref, state.head_name));
-    let message = if edit {
-        edit_merge_message(&message).await?
-    } else {
-        message
+    let initial_message = match message_override.or_else(|| state.message.clone()) {
+        Some(existing) => existing,
+        None => {
+            let fallback_target = match resolve_merge_target(&state.target_ref).await {
+                Ok(resolved) => resolved,
+                Err(_) => MergeTarget {
+                    kind: MergeTargetKind::Commit,
+                    name: state.target.clone(),
+                    literal: state.target_ref.clone(),
+                    oid: targets.first().copied().unwrap_or(orig_head),
+                    tag_message: None,
+                },
+            };
+            let suppress = merge_should_suppress_destination(&state.head_name, None).await?;
+            format_default_subject(
+                &fallback_target.kind,
+                &fallback_target.name,
+                (!suppress).then_some(state.head_name.as_str()),
+            )
+        }
     };
-    let message = finalize_merge_message(&message, cleanup.as_deref(), edit)?;
-    let message = if !skip_hooks {
+    if let Some(raw) = cleanup.as_deref()
+        && parse_cleanup_mode(raw).is_none()
+    {
+        return Err(MergeError::InvalidCleanup(raw.to_string()));
+    }
+    if !skip_hooks {
         run_pre_merge_commit_hook(output).await?;
         ensure_no_unstaged_changes_for_continue()?;
-        let message = run_merge_message_hooks(&message, output).await?;
-        ensure_no_unstaged_changes_for_continue()?;
-        message
-    } else {
-        message
-    };
+    }
+    let message = run_merge_message_lifecycle(
+        &initial_message,
+        cleanup.as_deref(),
+        edit,
+        skip_hooks,
+        output,
+    )
+    .await?;
+    ensure_no_unstaged_changes_for_continue()?;
     let mut parent_ids = Vec::with_capacity(targets.len() + 1);
     parent_ids.push(orig_head);
     parent_ids.extend(targets.iter().copied());
@@ -4430,8 +6666,9 @@ async fn run_merge_continue(
         reflog_strategy,
     )
     .await?;
-    reset_index_and_workdir_to_tree(&tree_id)?;
+    reset_index_and_workdir_to_tree(&tree_id).await?;
     MergeState::cleanup()?;
+    remove_merge_message_file();
     // Merge concluded: re-apply the held autostash onto the finalized tree
     // (clean → dropped; conflict → promoted to the stash list with a notice).
     // The control's pre-mutation snapshot is what is consumed (W2 r6 #4).
@@ -4439,9 +6676,7 @@ async fn run_merge_continue(
         Some(snapshot) => resolve_pending_autostash_with(output, snapshot, false).await,
         None => None,
     };
-    if !skip_hooks {
-        run_advisory_repo_hook(RepoHook::PostCommit, &[], None, output).await;
-    }
+    run_advisory_repo_hook(RepoHook::PostCommit, &[], None, output).await;
 
     let summary = PullMergeSummary {
         strategy: strategy.to_string(),
@@ -4459,17 +6694,15 @@ async fn run_merge_continue(
         conflict_kinds: Vec::new(),
         autostash,
     };
-    if !skip_hooks {
-        run_advisory_repo_hook(RepoHook::PostMerge, &["0".to_string()], None, output).await;
-    }
-    Ok(summary)
+    run_advisory_repo_hook(RepoHook::PostMerge, &["0".to_string()], None, output).await;
+    Ok((summary, show_stat))
 }
 
 fn ensure_no_unstaged_changes_for_continue() -> Result<(), PullMergeError> {
     let unstaged = status::changes_to_be_staged()
         .map_err(|error| PullMergeError::IndexLoad(error.to_string()))?;
     if !unstaged.modified.is_empty() || !unstaged.deleted.is_empty() {
-        return Err(PullMergeError::DirtyWorktree);
+        return Err(PullMergeError::ContinueDirty);
     }
     Ok(())
 }
@@ -4490,7 +6723,7 @@ async fn restore_pre_merge_state(
             commit_id: orig_head.to_string(),
             detail: error.to_string(),
         })?;
-    reset_index_and_workdir_to_tree(&original_commit.tree_id)?;
+    reset_index_and_workdir_to_tree(&original_commit.tree_id).await?;
     // MG-04: a D/F conflict placed a file at `<path>~<branch>` — a path the
     // pre-merge tree never tracked, so the reset above leaves it behind. Every
     // recorded conflict path the restored index does not track is such a
@@ -4518,6 +6751,7 @@ async fn restore_pre_merge_state(
         }
     }
     MergeState::cleanup()?;
+    remove_merge_message_file();
     Ok(orig_head)
 }
 
@@ -4531,7 +6765,7 @@ async fn restore_pre_merge_state(
 /// permission are persisted and replayed. Other original options such as
 /// `-m`/`--no-ff`/`--squash`/`--no-commit` are not persisted in [`MergeState`]
 /// and are not replayed (documented limitation).
-async fn run_merge_restart(output: &OutputConfig) -> Result<MergeOutput, MergeError> {
+async fn run_merge_restart(output: &OutputConfig) -> Result<(MergeOutput, bool), MergeError> {
     refuse_ambiguous_common_merge_state()?;
     let _held_autostash = preflight_held_autostash()?;
     let state = MergeState::load_required()?;
@@ -4541,6 +6775,17 @@ async fn run_merge_restart(output: &OutputConfig) -> Result<MergeOutput, MergeEr
     if state.conflicted_paths.is_empty() {
         return Err(MergeError::RestartWithoutConflicts);
     }
+    let show_stat = match state.show_stat {
+        Some(persisted) => persisted,
+        None => {
+            let mut fallback = MergeArgs::try_parse_from(["merge"])
+                .map_err(|err| MergeError::InvalidOptions(err.to_string()))?;
+            if !state.head_name.is_empty() && state.head_name != "HEAD" {
+                apply_branch_merge_options(&mut fallback, &state.head_name).await?;
+            }
+            resolve_merge_show_stat(&fallback).await?
+        }
+    };
     let target = state.target.clone();
     let target_ref = state.target_ref.clone();
     let persisted_strategy = state.strategy;
@@ -4560,12 +6805,14 @@ async fn run_merge_restart(output: &OutputConfig) -> Result<MergeOutput, MergeEr
         skip_hooks: state.skip_hooks,
         signing_policy: state.signing_policy,
         signoff: state.signoff,
+        show_stat: Some(show_stat),
         rerere_autoupdate: state.rerere_autoupdate,
         ..PullMergeOptions::default()
     };
-    run_merge_for_pull_with_options(&target, &target_ref, output, options)
+    let summary = run_merge_for_pull_with_options(&target, &target_ref, output, options)
         .await
-        .map(|summary| attach_selected_strategy(summary, selected_strategy.name()))
+        .map(|summary| attach_selected_strategy(summary, selected_strategy.name()))?;
+    Ok((summary, show_stat))
 }
 
 /// Refuse a control action on a COMMON-storage merge sidecar whose owner cannot
@@ -4669,8 +6916,11 @@ async fn run_merge_quit(output: &OutputConfig) -> Result<MergeOutput, MergeError
         .transpose()?;
 
     MergeState::cleanup()?;
+    remove_merge_message_file();
     let autostash = match held_autostash {
-        Some((snapshot, oid)) => store_pending_autostash(output, &snapshot, &oid).await,
+        Some((snapshot, oid)) => {
+            store_pending_autostash(output, &snapshot, &oid, StoreAutostashReason::Quit).await
+        }
         None => None,
     };
 
@@ -4692,17 +6942,180 @@ async fn run_merge_quit(output: &OutputConfig) -> Result<MergeOutput, MergeError
     })
 }
 
-async fn resolve_merge_target(target_ref: &str) -> Result<ObjectHash, Box<dyn std::error::Error>> {
-    if let Some(remote) = target_ref.strip_prefix("refs/remotes/")
-        && let Some((remote_name, _)) = remote.split_once('/')
-        && let Some(branch) = Branch::find_branch_result(target_ref, Some(remote_name))
+async fn resolve_remote_tracking_target(
+    short_name: &str,
+) -> Result<Option<MergeTarget>, PullMergeError> {
+    let mut slash_idx = 0usize;
+    while let Some(rel) = short_name[slash_idx..].find('/') {
+        let split = slash_idx + rel;
+        let remote = &short_name[..split];
+        let branch_part = &short_name[split + 1..];
+        if !remote.is_empty() && !branch_part.is_empty() {
+            let full_ref = format!("refs/remotes/{short_name}");
+            let found = match Branch::find_branch_result(&full_ref, Some(remote)).await {
+                Ok(Some(branch)) => Some(branch),
+                Ok(None) => Branch::find_branch_result(branch_part, Some(remote))
+                    .await
+                    .map_err(|error: BranchStoreError| {
+                        PullMergeError::History(error.to_string())
+                    })?,
+                Err(error) => return Err(PullMergeError::History(error.to_string())),
+            };
+            if let Some(branch) = found {
+                return Ok(Some(MergeTarget {
+                    kind: MergeTargetKind::RemoteTracking {
+                        remote: remote.to_string(),
+                    },
+                    name: short_name.to_string(),
+                    literal: short_name.to_string(),
+                    oid: branch.commit,
+                    tag_message: None,
+                }));
+            }
+        }
+        slash_idx = split + 1;
+    }
+    Ok(None)
+}
+
+async fn resolve_tag_target(tag_name: &str) -> Result<Option<MergeTarget>, PullMergeError> {
+    let tag_ref = crate::internal::tag::find_tag_ref(tag_name)
+        .await
+        .map_err(|error| PullMergeError::ObjectLoad {
+            object_id: format!("tag '{tag_name}'"),
+            detail: error.to_string(),
+        })?;
+    let Some(tag_ref) = tag_ref else {
+        return Ok(None);
+    };
+    let raw_oid_str = tag_ref.target.ok_or_else(|| PullMergeError::ObjectLoad {
+        object_id: format!("tag '{tag_name}'"),
+        detail: "tag reference is missing target object id".to_string(),
+    })?;
+    let raw_oid =
+        crate::internal::object_format::parse_repo_oid(&raw_oid_str).map_err(|error| {
+            PullMergeError::ObjectLoad {
+                object_id: format!("tag '{tag_name}' ({raw_oid_str})"),
+                detail: error.to_string(),
+            }
+        })?;
+    let peeled = crate::command::merge_message::peel_to_commit_with_tag_message(raw_oid).map_err(
+        |error| match error {
+            crate::command::merge_message::PeelTagError::Storage(detail) => {
+                PullMergeError::ObjectLoad {
+                    object_id: format!("tag '{tag_name}' ({raw_oid})"),
+                    detail,
+                }
+            }
+            crate::command::merge_message::PeelTagError::ObjectLoad { oid, detail } => {
+                PullMergeError::ObjectLoad {
+                    object_id: format!("tag '{tag_name}' ({oid})"),
+                    detail,
+                }
+            }
+            crate::command::merge_message::PeelTagError::NonCommitTarget { .. } => {
+                PullMergeError::InvalidTarget(tag_name.to_string())
+            }
+            crate::command::merge_message::PeelTagError::DepthLimitExceeded { .. } => {
+                PullMergeError::ObjectLoad {
+                    object_id: format!("tag '{tag_name}' ({raw_oid})"),
+                    detail: "annotated tag nesting exceeded depth limit".to_string(),
+                }
+            }
+        },
+    )?;
+    Ok(Some(MergeTarget {
+        kind: MergeTargetKind::Tag,
+        name: tag_name.to_string(),
+        literal: tag_name.to_string(),
+        oid: peeled.commit_oid,
+        tag_message: peeled.tag_message,
+    }))
+}
+
+async fn resolve_merge_target(target_ref: &str) -> Result<MergeTarget, PullMergeError> {
+    if target_ref == crate::internal::pseudo_ref::PseudoRef::FetchHead.name() {
+        let resolved = crate::internal::pseudo_ref::WorktreePseudoRefs::for_request()
+            .resolve_fetch_head_all_mergeable()
+            .map_err(PullMergeError::History)?;
+        let Some(entry) = resolved.into_iter().next() else {
+            return Err(PullMergeError::InvalidTarget(target_ref.to_string()));
+        };
+        let commit_id = get_target_commit(&entry.oid)
             .await
-            .map_err(|error: BranchStoreError| Box::new(error) as Box<dyn std::error::Error>)?
-    {
-        return Ok(branch.commit);
+            .map_err(|_| PullMergeError::InvalidTarget(target_ref.to_string()))?;
+        return Ok(MergeTarget {
+            kind: MergeTargetKind::Commit,
+            name: commit_id.to_string(),
+            literal: target_ref.to_string(),
+            oid: commit_id,
+            tag_message: None,
+        });
     }
 
-    get_target_commit(target_ref).await
+    if let Some(branch_name) = target_ref.strip_prefix("refs/heads/")
+        && let Some(branch) = Branch::find_branch_result(branch_name, None)
+            .await
+            .map_err(|error: BranchStoreError| PullMergeError::History(error.to_string()))?
+    {
+        return Ok(MergeTarget {
+            kind: MergeTargetKind::Branch,
+            name: branch_name.to_string(),
+            literal: branch_name.to_string(),
+            oid: branch.commit,
+            tag_message: None,
+        });
+    }
+
+    if let Some(tag_name) = target_ref.strip_prefix("refs/tags/")
+        && let Some(target) = resolve_tag_target(tag_name).await?
+    {
+        return Ok(target);
+    }
+
+    if let Some(remote_rest) = target_ref.strip_prefix("refs/remotes/")
+        && let Some(target) = resolve_remote_tracking_target(remote_rest).await?
+    {
+        return Ok(target);
+    }
+
+    // DWIM short-name classification (ADR-I974-01 / AC24):
+    // branch-first (`refs/heads/<name>`) -> `refs/tags/<name>` -> `refs/remotes/<name>` -> raw ref/OID.
+    if !target_ref.starts_with("refs/") {
+        if let Some(branch) = Branch::find_branch_result(target_ref, None)
+            .await
+            .map_err(|error: BranchStoreError| PullMergeError::History(error.to_string()))?
+        {
+            return Ok(MergeTarget {
+                kind: MergeTargetKind::Branch,
+                name: target_ref.to_string(),
+                literal: target_ref.to_string(),
+                oid: branch.commit,
+                tag_message: None,
+            });
+        }
+
+        if let Some(target) = resolve_tag_target(target_ref).await? {
+            return Ok(target);
+        }
+
+        if target_ref.contains('/')
+            && let Some(target) = resolve_remote_tracking_target(target_ref).await?
+        {
+            return Ok(target);
+        }
+    }
+
+    let commit_id = get_target_commit(target_ref)
+        .await
+        .map_err(|_| PullMergeError::InvalidTarget(target_ref.to_string()))?;
+    Ok(MergeTarget {
+        kind: MergeTargetKind::Commit,
+        name: commit_id.to_string(),
+        literal: target_ref.to_string(),
+        oid: commit_id,
+        tag_message: None,
+    })
 }
 
 /// EVERY merge base of `lhs` and `rhs`, in the ascending-hex order
@@ -4765,33 +7178,147 @@ fn select_strategy_bases<T>(mut bases: Vec<T>, strategy: Option<MergeStrategy>) 
 async fn apply_fast_forward_merge(
     target_commit: Commit,
     target_branch_name: &str,
+    from_pull: bool,
     output: &OutputConfig,
 ) -> Result<(), PullMergeError> {
-    switch::ensure_clean_status(output)
-        .await
-        .map_err(merge_worktree_check_error)?;
+    let backend = crate::storage::runtime::detect_current_repo_backend()
+        .map_err(|e| PullMergeError::HeadResolve(e.to_string()))?;
+    let (old_oid_opt, current_head_state) = match backend {
+        crate::storage::StorageBackendKind::Redb => {
+            let store = crate::storage::runtime::open_current_git_store_read_only()
+                .await
+                .map_err(|e| PullMergeError::HeadResolve(e.to_string()))?;
+            let old_oid_opt = Head::current_commit_result_with_store(&*store)
+                .await
+                .map_err(|e| PullMergeError::HeadResolve(e.to_string()))?;
+            let current_head_state = Head::current_result_with_store(&*store)
+                .await
+                .map_err(|e| PullMergeError::HeadResolve(e.to_string()))?;
+            (old_oid_opt, current_head_state)
+        }
+        crate::storage::StorageBackendKind::Sqlite => {
+            let db = get_db_conn_instance().await;
+            let old_oid_opt = Head::current_commit_result_with_conn(&db)
+                .await
+                .map_err(|e| PullMergeError::HeadResolve(e.to_string()))?;
+            let current_head_state = Head::current_result_with_conn(&db)
+                .await
+                .map_err(|e| PullMergeError::HeadResolve(e.to_string()))?;
+            (old_oid_opt, current_head_state)
+        }
+    };
+
+    if old_oid_opt.is_some() {
+        ensure_no_staged_changes_before_merge(None)
+            .await
+            .map_err(|error| match error {
+                PullMergeError::DirtyStaged { .. } => {
+                    PullMergeError::FastForwardRefusal(error.to_string())
+                }
+                other => other,
+            })?;
+    }
     let (target_items, target_gitlinks) = commit_tree_split(&target_commit)?;
     let current_index =
         Index::load(path::index()).map_err(|error| PullMergeError::IndexLoad(error.to_string()))?;
+    let mut target_all = target_items.clone();
+    for (path, hash) in &target_gitlinks {
+        target_all.insert(
+            path.clone(),
+            MergeTreeEntry {
+                hash: *hash,
+                mode: TreeItemMode::Commit,
+            },
+        );
+    }
+
+    // `DEFER-PL-09`: on an unborn branch (`old_oid_opt.is_none()`), Git allows
+    // a fast-forward merge / pull when staged entries do not collide with the
+    // incoming tree, preserving those staged entries in the resulting index.
+    let unborn_staged_entries = if old_oid_opt.is_none() {
+        let mut staged = Vec::new();
+        for entry in current_index.tracked_entries(0) {
+            let entry_path = PathBuf::from(&entry.name);
+            let mut collides = false;
+            if let Some(target_entry) = target_all.get(&entry_path) {
+                let target_mode = tree_item_mode_to_index_mode(target_entry.mode)?;
+                if entry.hash != target_entry.hash || entry.mode != target_mode {
+                    collides = true;
+                }
+            } else {
+                for target_path in target_all.keys() {
+                    if target_path.starts_with(&entry_path) || entry_path.starts_with(target_path) {
+                        collides = true;
+                        break;
+                    }
+                }
+            }
+            if collides {
+                return Err(PullMergeError::FastForwardRefusal(format!(
+                    "Your local changes to the following files would be overwritten by merge:\n\t{}\nPlease commit your changes or stash them before you merge.",
+                    entry.name
+                )));
+            }
+            staged.push(clone_index_entry(entry));
+        }
+        staged
+    } else {
+        Vec::new()
+    };
+
+    let removals: Vec<PathBuf> = if old_oid_opt.is_none() {
+        Vec::new()
+    } else {
+        current_index
+            .tracked_files()
+            .into_iter()
+            .filter(|path| !target_all.contains_key(path))
+            .collect()
+    };
+    ensure_no_overlapping_unstaged(&current_index, &target_all, &removals, &[], None).map_err(
+        |error| match error {
+            PullMergeError::DirtyOverlap { .. } => {
+                PullMergeError::FastForwardRefusal(error.to_string())
+            }
+            other => other,
+        },
+    )?;
+    let current_gitlinks: GitlinkEntries = current_index
+        .tracked_entries(0)
+        .into_iter()
+        .filter(|entry| entry.mode & 0o170000 == 0o160000)
+        .map(|entry| (PathBuf::from(&entry.name), entry.hash))
+        .collect();
+    let gitlinks_changed = current_gitlinks != target_gitlinks;
+    let has_unrelated_dirty = {
+        let unstaged = status::changes_to_be_staged()
+            .map_err(|error| PullMergeError::WorktreeCheck(error.to_string()))?;
+        !unstaged.modified.is_empty() || !unstaged.deleted.is_empty()
+    };
     let paths_to_write: Vec<PathBuf> = target_items.keys().cloned().collect();
     // A fast-forward materializes the target tree, gitlinks included: a plain
     // file sitting exactly at a submodule path would be replaced by `restore`'s
     // directory placeholder, so it has to be refused here, before HEAD moves.
     let gitlink_paths: Vec<PathBuf> = target_gitlinks.keys().cloned().collect();
-    ensure_no_untracked_conflicts(&current_index, &paths_to_write, &gitlink_paths)?;
+    ensure_no_untracked_conflicts(&current_index, &paths_to_write, &gitlink_paths).map_err(
+        |error| match error {
+            PullMergeError::UntrackedOverwrite { .. }
+            | PullMergeError::UntrackedDirectoryOverwrite { .. } => {
+                PullMergeError::FastForwardRefusal(error.to_string())
+            }
+            other => other,
+        },
+    )?;
 
-    let db = get_db_conn_instance().await;
-
-    let old_oid_opt = Head::current_commit_result_with_conn(&db)
-        .await
-        .map_err(|e| PullMergeError::HeadResolve(e.to_string()))?;
-    let current_head_state = Head::current_result_with_conn(&db)
-        .await
-        .map_err(|e| PullMergeError::HeadResolve(e.to_string()))?;
-
-    let action = ReflogAction::Merge {
-        branch: target_branch_name.to_string(),
-        policy: "fast-forward".to_string(),
+    let action = if old_oid_opt.is_none() {
+        ReflogAction::InitialPull
+    } else if from_pull {
+        ReflogAction::Pull
+    } else {
+        ReflogAction::Merge {
+            branch: target_branch_name.to_string(),
+            policy: "fast-forward".to_string(),
+        }
     };
     let context = ReflogContext {
         // If there was no previous commit, this is an initial commit merge (e.g., on an empty branch).
@@ -4812,39 +7339,175 @@ async fn apply_fast_forward_merge(
         .await
         .map_err(|error| PullMergeError::Restore(error.to_string()))?;
 
-    // Use `with_reflog`. A merge operation should log for the branch.
-    if let Err(e) = with_reflog(
-        context,
-        move |txn: &sea_orm::DatabaseTransaction| {
-            Box::pin(async move {
-                match &current_head_state {
-                    Head::Branch(branch_name) => {
-                        Branch::update_branch_with_conn(
-                            txn,
-                            branch_name,
-                            &target_commit.id.to_string(),
-                            None,
+    match backend {
+        crate::storage::StorageBackendKind::Redb => {
+            use crate::storage::git_store::{RefCasOutcome, RefKey, RefTarget};
+
+            let git_store = crate::storage::runtime::open_current_git_store_read_write()
+                .await
+                .map_err(|e| PullMergeError::HeadUpdate(e.to_string()))?;
+            let cfg_store = crate::storage::runtime::open_current_repo_config_store_read_write()
+                .await
+                .map_err(|e| PullMergeError::HeadUpdate(e.to_string()))?;
+            let wt_id = crate::utils::util::current_worktree_id();
+            let head_log = crate::internal::reflog::Reflog::build_reflog_write_with_store(
+                &*cfg_store,
+                &context,
+                "HEAD",
+            )
+            .await
+            .map_err(|e| PullMergeError::HeadUpdate(e.to_string()))?;
+            let (key, reflogs) = match &current_head_state {
+                Head::Branch(branch_name) => {
+                    let branch_log =
+                        crate::internal::reflog::Reflog::build_reflog_write_with_store(
+                            &*cfg_store,
+                            &context,
+                            &format!("refs/heads/{branch_name}"),
                         )
-                        .await?;
-                    }
-                    Head::Detached(_) => {
-                        // Merging into a detached HEAD is unusual but possible. We just move HEAD.
-                        Head::update_result_with_conn(txn, Head::Detached(target_commit.id), None)
-                            .await
-                            .map_err(|error| sea_orm::DbErr::Custom(error.to_string()))?;
-                    }
+                        .await
+                        .map_err(|e| PullMergeError::HeadUpdate(e.to_string()))?;
+                    (
+                        RefKey::LocalBranch {
+                            name: branch_name.clone(),
+                        },
+                        vec![head_log, branch_log],
+                    )
                 }
-                Ok(())
-            })
-        },
-        true,
-    )
-    .await
-    {
-        return Err(PullMergeError::HeadUpdate(e.to_string()));
+                Head::Detached(_) => (RefKey::LocalHead { worktree_id: wt_id }, vec![head_log]),
+            };
+            let existing = git_store
+                .get_ref(&key)
+                .await
+                .map_err(|e| PullMergeError::HeadUpdate(e.to_string()))?;
+            let new_target = RefTarget::Direct(target_commit.id.to_string());
+            match git_store
+                .update_ref_cas(&key, existing.as_ref(), Some(&new_target), &reflogs)
+                .await
+                .map_err(|e| PullMergeError::HeadUpdate(e.to_string()))?
+            {
+                RefCasOutcome::Applied { .. } => {}
+                RefCasOutcome::CasConflict { .. } => {
+                    return Err(PullMergeError::HeadUpdate(
+                        "concurrent modification while updating HEAD during fast-forward merge"
+                            .to_string(),
+                    ));
+                }
+            }
+        }
+        crate::storage::StorageBackendKind::Sqlite => {
+            // Use `with_reflog`. A merge operation should log for the branch.
+            if let Err(e) = with_reflog(
+                context,
+                move |txn: &sea_orm::DatabaseTransaction| {
+                    Box::pin(async move {
+                        match &current_head_state {
+                            Head::Branch(branch_name) => {
+                                Branch::update_branch_with_conn(
+                                    txn,
+                                    branch_name,
+                                    &target_commit.id.to_string(),
+                                    None,
+                                )
+                                .await?;
+                            }
+                            Head::Detached(_) => {
+                                // Merging into a detached HEAD is unusual but possible. We just move HEAD.
+                                Head::update_result_with_conn(
+                                    txn,
+                                    Head::Detached(target_commit.id),
+                                    None,
+                                )
+                                .await
+                                .map_err(|error| sea_orm::DbErr::Custom(error.to_string()))?;
+                            }
+                        }
+                        Ok(())
+                    })
+                },
+                true,
+            )
+            .await
+            {
+                return Err(PullMergeError::HeadUpdate(e.to_string()));
+            }
+        }
     }
 
     // Only restore the working directory *after* the pointers have been updated.
+    // When HEAD was unborn and carried non-overlapping staged entries
+    // (`DEFER-PL-09`), materialize the incoming tree without removing staged
+    // files and merge the preserved staged entries into the resulting index.
+    if old_oid_opt.is_none() && !unborn_staged_entries.is_empty() {
+        let target_tree: Tree =
+            load_object(&target_commit.tree_id).map_err(|error| PullMergeError::TreeLoad {
+                tree_id: target_commit.tree_id.to_string(),
+                detail: error.to_string(),
+            })?;
+        let sparse_rules = crate::internal::sparse_checkout::load_active_rules()
+            .await
+            .map_err(|error| PullMergeError::IndexLoad(error.to_string()))?;
+        let mut rebuilt_index = Index::new();
+        reset::rebuild_index_from_tree_with_sparse(
+            &target_tree,
+            &mut rebuilt_index,
+            "",
+            sparse_rules.as_ref(),
+        )
+        .map_err(PullMergeError::TreeCreate)?;
+        if sparse_rules.is_none() {
+            crate::utils::index_ext::preserve_skip_worktree_from(
+                &current_index,
+                &mut rebuilt_index,
+            );
+        }
+        prefetch_missing_materialized_blobs_for_merge(&rebuilt_index).await?;
+        let empty_index = Index::new();
+        if sparse_rules.is_some() {
+            let mut materialized_new = Index::new();
+            for entry in rebuilt_index.tracked_entries(0) {
+                if !entry.flags.skip_worktree {
+                    materialized_new.add(clone_index_entry(entry));
+                }
+            }
+            reset_workdir_tracked_only(&empty_index, &materialized_new)?;
+        } else {
+            reset_workdir_tracked_only(&empty_index, &rebuilt_index)?;
+        }
+        let mut merged_index = Index::new();
+        for entry in rebuilt_index.tracked_entries(0) {
+            if let Some(existing) = current_index.get(&entry.name, 0)
+                && existing.hash == entry.hash
+                && existing.mode == entry.mode
+                && existing.flags.skip_worktree == entry.flags.skip_worktree
+            {
+                merged_index.add(clone_index_entry(existing));
+            } else {
+                merged_index.add(clone_index_entry(entry));
+            }
+        }
+        for staged_entry in unborn_staged_entries {
+            if merged_index.get(&staged_entry.name, 0).is_none() {
+                merged_index.add(staged_entry);
+            }
+        }
+        crate::utils::index_tx::publish(&merged_index, &path::index())
+            .map_err(|error| PullMergeError::IndexSave(error.to_string()))?;
+        return Ok(());
+    }
+    // When HEAD was already born and no submodule pointer changed (or when the
+    // worktree carries unrelated dirty edits that must survive the fast-forward),
+    // update only changed/removed paths so unrelated local edits and unchanged
+    // mtimes are preserved. Otherwise use `restore` (which also manages empty
+    // submodule directory placeholders and unborn-branch checkouts).
+    if old_oid_opt.is_some() && (!gitlinks_changed || has_unrelated_dirty) {
+        reset_index_and_workdir_to_tree(&target_commit.tree_id).await?;
+        return Ok(());
+    }
+    // Suppress restore's own `Updated <n> path(s) from HEAD` stdout report so
+    // fast-forward `merge` and `pull` match Git's clean stdout contract (PL-12).
+    let mut restore_output = output.child_output_config();
+    restore_output.quiet = true;
     restore::execute_safe(
         RestoreArgs {
             overlay: false,
@@ -4862,7 +7525,7 @@ async fn apply_fast_forward_merge(
             pathspec_file_nul: false,
             no_progress: false,
         },
-        &output.child_output_config(),
+        &restore_output,
     )
     .await
     .map_err(|error| PullMergeError::Restore(error.to_string()))?;
@@ -5110,7 +7773,10 @@ fn flat_merge_blob_map(
             let path = format!("{prefix}{}", item.name);
             if matches!(item.mode, TreeItemMode::Tree) {
                 walk(item.id, &format!("{path}/"), out)?;
-            } else if matches!(item.mode, TreeItemMode::Blob) {
+            } else if matches!(
+                item.mode,
+                TreeItemMode::Blob | TreeItemMode::BlobExecutable | TreeItemMode::Link
+            ) {
                 out.insert(path, item.id);
             }
         }
@@ -5149,37 +7815,282 @@ fn merge_map_changes<'a>(
         .collect()
 }
 
-/// Guard a sparse-checkout merge and prefetch the objects it needs.
+/// Collect the minimal set of missing blobs a non-sparse partial-clone merge
+/// actually requires (`GAW-08` / `TC-0733`), avoiding fetches of blobs whose
+/// paths were untouched by the incoming branch (`base == theirs`) or unrelated
+/// to the merge.
+fn collect_minimal_partial_merge_missing(
+    base_commits: &[git_internal::internal::object::commit::Commit],
+    base_map: &std::collections::BTreeMap<String, ObjectHash>,
+    our_map: &std::collections::BTreeMap<String, ObjectHash>,
+    their_map: &std::collections::BTreeMap<String, ObjectHash>,
+    storage: &crate::utils::client_storage::ClientStorage,
+) -> Result<Vec<ObjectHash>, PullMergeError> {
+    let mut needed = std::collections::BTreeSet::new();
+
+    if base_commits.len() > 1 {
+        // Multi-base recursive fold: collect blobs from all bases plus any path
+        // that differs across ours/theirs/first base.
+        for base_commit in base_commits {
+            let map = flat_merge_blob_map(base_commit)?;
+            for (path, oid) in &map {
+                if our_map.get(path) != Some(oid) || their_map.get(path) != Some(oid) {
+                    needed.insert(*oid);
+                }
+            }
+        }
+        for (path, oid) in their_map {
+            if our_map.get(path) != Some(oid) {
+                needed.insert(*oid);
+                if let Some(our_oid) = our_map.get(path) {
+                    needed.insert(*our_oid);
+                }
+            }
+        }
+    } else if base_commits.is_empty() {
+        // Unrelated histories: need every blob from theirs (and conflicting ours)
+        // that differs from ours.
+        for (path, their_oid) in their_map {
+            if our_map.get(path) != Some(their_oid) {
+                needed.insert(*their_oid);
+                if let Some(our_oid) = our_map.get(path) {
+                    needed.insert(*our_oid);
+                }
+            }
+        }
+    } else {
+        let mut ours_deleted_theirs_modified = false;
+        let mut theirs_deleted_ours_modified = false;
+
+        for (path, their_oid) in their_map {
+            let base_oid = base_map.get(path);
+            let our_oid = our_map.get(path);
+            if base_oid == Some(their_oid) || our_oid == Some(their_oid) {
+                continue;
+            }
+            needed.insert(*their_oid);
+            if let Some(base_oid) = base_oid {
+                needed.insert(*base_oid);
+                if our_oid.is_none() {
+                    ours_deleted_theirs_modified = true;
+                }
+            }
+            if let Some(our_oid) = our_oid {
+                needed.insert(*our_oid);
+            }
+        }
+
+        for (path, base_oid) in base_map {
+            if !their_map.contains_key(path)
+                && let Some(our_oid) = our_map.get(path)
+                && our_oid != base_oid
+            {
+                needed.insert(*base_oid);
+                needed.insert(*our_oid);
+                theirs_deleted_ours_modified = true;
+            }
+        }
+
+        if ours_deleted_theirs_modified {
+            for (path, our_oid) in our_map {
+                if !base_map.contains_key(path) {
+                    needed.insert(*our_oid);
+                }
+            }
+        }
+        if theirs_deleted_ours_modified {
+            for (path, their_oid) in their_map {
+                if !base_map.contains_key(path) {
+                    needed.insert(*their_oid);
+                }
+            }
+        }
+    }
+
+    Ok(needed
+        .into_iter()
+        .filter(|oid| storage.get_object_type(oid).is_err())
+        .collect())
+}
+
+async fn resolve_sparse_merge_preflight_config_with<FPartial, FutPartial, FSparse, FutSparse>(
+    read_partial: FPartial,
+    read_sparse: FSparse,
+) -> Result<(Option<String>, bool), PullMergeError>
+where
+    FPartial: FnOnce() -> FutPartial,
+    FutPartial: std::future::Future<Output = anyhow::Result<Option<crate::internal::config::ConfigKvEntry>>>,
+    FSparse: FnOnce() -> FutSparse,
+    FutSparse: std::future::Future<Output = anyhow::Result<Option<String>>>,
+{
+    let partial_remote = match read_partial().await.map_err(|error| {
+        PullMergeError::HistoryConfig(crate::command::history_config::HistoryConfigError::Read {
+            key: "extensions.partialClone".to_string(),
+            detail: format!("{error:#}"),
+        })
+    })? {
+        Some(entry) if entry.is_valueless() => {
+            return Err(PullMergeError::HistoryConfig(
+                crate::command::history_config::HistoryConfigError::Invalid {
+                    key: "extensions.partialClone".to_string(),
+                    value: String::new(),
+                    expected: "a remote name",
+                },
+            ));
+        }
+        Some(entry) => Some(entry.value),
+        None => None,
+    };
+    let sparse = match read_sparse().await.map_err(|error| {
+        PullMergeError::HistoryConfig(crate::command::history_config::HistoryConfigError::Read {
+            key: "core.sparseCheckout".to_string(),
+            detail: format!("{error:#}"),
+        })
+    })? {
+        Some(value) => crate::internal::config::parse_git_config_bool(&value).ok_or_else(|| {
+            PullMergeError::HistoryConfig(
+                crate::command::history_config::HistoryConfigError::Invalid {
+                    key: "core.sparseCheckout".to_string(),
+                    value,
+                    expected: "a boolean",
+                },
+            )
+        })?,
+        None => false,
+    };
+    Ok((partial_remote, sparse))
+}
+
+/// Collect the minimal set of missing blobs a sparse partial-clone merge
+/// actually requires (`CFP-17` / `TC-0734` / `TC-0735`), avoiding fetches of
+/// untouched out-of-cone blobs (`base == ours == theirs`) while fetching every
+/// blob required for rename / directory-rename detection, 3-way content merges,
+/// and in-cone working-tree updates in one batch.
+fn collect_minimal_sparse_merge_missing(
+    base_commits: &[git_internal::internal::object::commit::Commit],
+    base_map: &std::collections::BTreeMap<String, ObjectHash>,
+    our_map: &std::collections::BTreeMap<String, ObjectHash>,
+    their_map: &std::collections::BTreeMap<String, ObjectHash>,
+    sparse_rules: Option<&crate::internal::sparse_checkout::SparseCheckoutRules>,
+    storage: &crate::utils::client_storage::ClientStorage,
+) -> Result<Vec<ObjectHash>, PullMergeError> {
+    if base_commits.len() != 1 {
+        return collect_minimal_partial_merge_missing(
+            base_commits,
+            base_map,
+            our_map,
+            their_map,
+            storage,
+        );
+    }
+
+    let our_changes = merge_map_changes(base_map, our_map);
+    let their_changes = merge_map_changes(base_map, their_map);
+
+    let ours_has_deletes = our_changes
+        .iter()
+        .any(|(_, before, after)| before.is_some() && after.is_none());
+    let ours_has_adds = our_changes
+        .iter()
+        .any(|(_, before, after)| before.is_none() && after.is_some());
+    let theirs_has_deletes = their_changes
+        .iter()
+        .any(|(_, before, after)| before.is_some() && after.is_none());
+    let theirs_has_adds = their_changes
+        .iter()
+        .any(|(_, before, after)| before.is_none() && after.is_some());
+
+    let theirs_modifies_our_deleted = their_changes.iter().any(|(path, before, after)| {
+        before.is_some() && after.is_some() && !our_map.contains_key(*path)
+    });
+    let ours_modifies_their_deleted = our_changes.iter().any(|(path, before, after)| {
+        before.is_some() && after.is_some() && !their_map.contains_key(*path)
+    });
+
+    let ours_renames_matter =
+        ours_has_deletes && ours_has_adds && (theirs_has_adds || theirs_modifies_our_deleted);
+    let theirs_renames_matter =
+        theirs_has_deletes && theirs_has_adds && (ours_has_adds || ours_modifies_their_deleted);
+
+    let mut needed = std::collections::BTreeSet::new();
+
+    for (path, base_oid, their_oid) in &their_changes {
+        let our_oid = our_map.get(*path);
+        let in_cone = sparse_rules.is_none_or(|rules| rules.matches_path(path));
+        if our_oid == *their_oid && !in_cone {
+            continue;
+        }
+        let both_sides_changed = our_oid != *base_oid;
+        if both_sides_changed || ours_renames_matter || theirs_renames_matter {
+            if let Some(oid) = base_oid {
+                needed.insert(**oid);
+            }
+            if let Some(oid) = our_oid {
+                needed.insert(*oid);
+            }
+            if let Some(oid) = their_oid {
+                needed.insert(**oid);
+            }
+        } else if in_cone && let Some(oid) = their_oid {
+            needed.insert(**oid);
+        }
+    }
+
+    for (_, base_oid, our_oid) in &our_changes {
+        if ours_renames_matter || (theirs_renames_matter && base_oid.is_some() && our_oid.is_some())
+        {
+            if let Some(oid) = base_oid {
+                needed.insert(**oid);
+            }
+            if let Some(oid) = our_oid {
+                needed.insert(**oid);
+            }
+        }
+    }
+
+    Ok(needed
+        .into_iter()
+        .filter(|oid| storage.get_object_type(oid).is_err())
+        .collect())
+}
+
+/// Prefetch the blobs a partial-clone merge (sparse or full) actually needs.
 ///
-/// Sparse checkouts support exactly one shape today (Git's t6421#2): our side
-/// renamed whole directories (blobs preserved) while their side only added
-/// files. Any modification, deletion on their side, or path collision stays
-/// fail-closed. In both sparse and non-sparse partial clones the blobs this
-/// merge needs are fetched in ONE batch.
+/// In both sparse and non-sparse partial clones the blobs required for rename
+/// detection, 3-way merges, and in-cone working-tree materialization are
+/// fetched in ONE batch and reported via `GIT_TRACE2_PERF` (`fetch_count`).
 async fn ensure_sparse_merge_supported(
     ours: &git_internal::internal::object::commit::Commit,
     theirs: &git_internal::internal::object::commit::Commit,
     base_commits: &[git_internal::internal::object::commit::Commit],
 ) -> Result<(), PullMergeError> {
-    let partial = crate::internal::config::ConfigKv::get("extensions.partialClone")
-        .await
-        .ok()
-        .flatten()
-        .is_some();
-    let sparse = crate::internal::config::ConfigKv::get("core.sparseCheckout")
-        .await
-        .ok()
-        .flatten()
-        .map(|entry| {
-            matches!(
-                entry.value.trim().to_ascii_lowercase().as_str(),
-                "true" | "1" | "yes" | "on"
+    let (partial_remote, sparse) = resolve_sparse_merge_preflight_config_with(
+        || crate::internal::config::ConfigKv::get("extensions.partialClone"),
+        || async {
+            if let Some(entry) =
+                crate::internal::config::current_cli_config_override_last("core.sparseCheckout")
+            {
+                return Ok(Some(entry.to_config_kv_entry().value));
+            }
+            crate::internal::config::read_cascaded_config_value_strict(
+                crate::internal::config::LocalIdentityTarget::CurrentRepo,
+                "core.sparseCheckout",
             )
-        })
-        .unwrap_or(false);
-    if !partial && !sparse {
+            .await
+        },
+    )
+    .await?;
+    let partial = partial_remote.is_some();
+    if !partial {
         return Ok(());
     }
+    let sparse_rules = if sparse {
+        crate::internal::sparse_checkout::load_active_rules()
+            .await
+            .map_err(|error| PullMergeError::MergePrefetchFailed(error.to_string()))?
+    } else {
+        None
+    };
     let base_map = match base_commits.first() {
         Some(base) => flat_merge_blob_map(base)?,
         None => std::collections::BTreeMap::new(),
@@ -5187,69 +8098,48 @@ async fn ensure_sparse_merge_supported(
     let our_map = flat_merge_blob_map(ours)?;
     let their_map = flat_merge_blob_map(theirs)?;
 
-    if sparse && !base_commits.is_empty() {
-        let our_changes = merge_map_changes(&base_map, &our_map);
-        let their_changes = merge_map_changes(&base_map, &their_map);
-        // Our side: a directory rename — every change is a delete or an add
-        // inside exactly one source and one destination directory, and the two
-        // sides carry the same relative paths (content may change).
-        let mut removed_parents = std::collections::BTreeSet::new();
-        let mut added_parents = std::collections::BTreeSet::new();
-        let mut removed_suffixes = std::collections::BTreeSet::new();
-        let mut added_suffixes = std::collections::BTreeSet::new();
-        let mut ours_ok = true;
-        for (path, before, after) in &our_changes {
-            let Some((top, rest)) = path.split_once('/') else {
-                ours_ok = false;
-                continue;
-            };
-            match (before, after) {
-                (Some(_), None) => {
-                    removed_parents.insert(top.to_string());
-                    removed_suffixes.insert(rest.to_string());
-                }
-                (None, Some(_)) => {
-                    added_parents.insert(top.to_string());
-                    added_suffixes.insert(rest.to_string());
-                }
-                _ => ours_ok = false,
-            }
-        }
-        let ours_ok = ours_ok
-            && removed_parents.len() == 1
-            && added_parents.len() == 1
-            && removed_suffixes == added_suffixes;
-        // Their side: additions only.
-        let theirs_ok = their_changes
-            .iter()
-            .all(|(_, before, after)| before.is_none() && after.is_some());
-        let no_collision = their_changes
-            .iter()
-            .all(|(path, _, _)| !our_map.contains_key(*path));
-        if !ours_ok || !theirs_ok || !no_collision {
-            return Err(PullMergeError::SparseMergeUnsupported);
-        }
-    }
-
-    // One batch for every blob this merge reads from the other side.
+    // One batch for every blob this merge needs.
     let storage = crate::utils::util::try_objects_storage()
         .map_err(|error| PullMergeError::MergePrefetchFailed(error.to_string()))?;
-    // The merge reads both sides' files, so prefetch their union in one batch.
-    let missing = our_map
-        .values()
-        .chain(their_map.values())
-        .filter(|oid| storage.get_object_type(oid).is_err())
-        .copied()
-        .collect::<std::collections::BTreeSet<_>>()
-        .into_iter()
-        .collect::<Vec<_>>();
+    let missing = if sparse {
+        collect_minimal_sparse_merge_missing(
+            base_commits,
+            &base_map,
+            &our_map,
+            &their_map,
+            sparse_rules.as_ref(),
+            &storage,
+        )?
+    } else {
+        collect_minimal_partial_merge_missing(
+            base_commits,
+            &base_map,
+            &our_map,
+            &their_map,
+            &storage,
+        )?
+    };
     if missing.is_empty() {
         return Ok(());
     }
-    crate::command::fetch::lazy_fetch_objects(&missing)
-        .await
-        .map_err(|error| PullMergeError::MergePrefetchFailed(error.to_string()))?;
-    Ok(())
+    let trace_guard = partial_remote
+        .as_deref()
+        .map(|remote| crate::utils::trace2::start_promisor_fetch(remote, missing.len() as u64));
+    let fetch_result = crate::command::fetch::lazy_fetch_objects(&missing).await;
+    match fetch_result {
+        Ok(_) => {
+            if let Some(guard) = trace_guard {
+                guard.finish(0);
+            }
+            Ok(())
+        }
+        Err(error) => {
+            if let Some(guard) = trace_guard {
+                guard.finish(128);
+            }
+            Err(PullMergeError::MergePrefetchFailed(error.to_string()))
+        }
+    }
 }
 
 fn commit_tree_split_for_merge(
@@ -5326,13 +8216,31 @@ async fn update_head_with_reflog(
     target_branch_name: &str,
     policy: &str,
 ) -> Result<(), PullMergeError> {
-    let db = get_db_conn_instance().await;
-    let old_oid_opt = Head::current_commit_result_with_conn(&db)
-        .await
+    let backend = crate::storage::runtime::detect_current_repo_backend()
         .map_err(|error| PullMergeError::HeadResolve(error.to_string()))?;
-    let action = ReflogAction::Merge {
-        branch: target_branch_name.to_string(),
-        policy: policy.to_string(),
+    let old_oid_opt = match backend {
+        crate::storage::StorageBackendKind::Redb => {
+            let store = crate::storage::runtime::open_current_git_store_read_only()
+                .await
+                .map_err(|error| PullMergeError::HeadResolve(error.to_string()))?;
+            Head::current_commit_result_with_store(&*store)
+                .await
+                .map_err(|error| PullMergeError::HeadResolve(error.to_string()))?
+        }
+        crate::storage::StorageBackendKind::Sqlite => {
+            let db = get_db_conn_instance().await;
+            Head::current_commit_result_with_conn(&db)
+                .await
+                .map_err(|error| PullMergeError::HeadResolve(error.to_string()))?
+        }
+    };
+    let action = if old_oid_opt.is_none() {
+        ReflogAction::InitialPull
+    } else {
+        ReflogAction::Merge {
+            branch: target_branch_name.to_string(),
+            policy: policy.to_string(),
+        }
     };
     let context = ReflogContext {
         old_oid: old_oid_opt.map_or(
@@ -5343,27 +8251,86 @@ async fn update_head_with_reflog(
         action,
     };
 
-    let head_name = head_name.to_string();
-    with_reflog(
-        context,
-        move |txn: &sea_orm::DatabaseTransaction| {
-            let head_name = head_name.clone();
-            Box::pin(async move {
-                if head_name == "HEAD" {
-                    Head::update_result_with_conn(txn, Head::Detached(new_oid), None)
-                        .await
-                        .map_err(|error| sea_orm::DbErr::Custom(error.to_string()))?;
-                } else {
-                    Branch::update_branch_with_conn(txn, &head_name, &new_oid.to_string(), None)
-                        .await?;
-                }
-                Ok(())
-            })
-        },
-        true,
-    )
-    .await
-    .map_err(|error| PullMergeError::HeadUpdate(error.to_string()))
+    match backend {
+        crate::storage::StorageBackendKind::Redb => {
+            use crate::storage::git_store::{RefCasOutcome, RefKey, RefTarget};
+
+            let git_store = crate::storage::runtime::open_current_git_store_read_write()
+                .await
+                .map_err(|error| PullMergeError::HeadUpdate(error.to_string()))?;
+            let cfg_store = crate::storage::runtime::open_current_repo_config_store_read_write()
+                .await
+                .map_err(|error| PullMergeError::HeadUpdate(error.to_string()))?;
+            let wt_id = crate::utils::util::current_worktree_id();
+            let head_log = crate::internal::reflog::Reflog::build_reflog_write_with_store(
+                &*cfg_store,
+                &context,
+                "HEAD",
+            )
+            .await
+            .map_err(|error| PullMergeError::HeadUpdate(error.to_string()))?;
+            let (key, reflogs) = if head_name == "HEAD" {
+                (RefKey::LocalHead { worktree_id: wt_id }, vec![head_log])
+            } else {
+                let branch_log = crate::internal::reflog::Reflog::build_reflog_write_with_store(
+                    &*cfg_store,
+                    &context,
+                    &format!("refs/heads/{head_name}"),
+                )
+                .await
+                .map_err(|error| PullMergeError::HeadUpdate(error.to_string()))?;
+                (
+                    RefKey::LocalBranch {
+                        name: head_name.to_string(),
+                    },
+                    vec![head_log, branch_log],
+                )
+            };
+            let existing = git_store
+                .get_ref(&key)
+                .await
+                .map_err(|error| PullMergeError::HeadUpdate(error.to_string()))?;
+            let new_target = RefTarget::Direct(new_oid.to_string());
+            match git_store
+                .update_ref_cas(&key, existing.as_ref(), Some(&new_target), &reflogs)
+                .await
+                .map_err(|error| PullMergeError::HeadUpdate(error.to_string()))?
+            {
+                RefCasOutcome::Applied { .. } => Ok(()),
+                RefCasOutcome::CasConflict { .. } => Err(PullMergeError::HeadUpdate(
+                    "concurrent modification while updating HEAD during merge".to_string(),
+                )),
+            }
+        }
+        crate::storage::StorageBackendKind::Sqlite => {
+            let head_name = head_name.to_string();
+            with_reflog(
+                context,
+                move |txn: &sea_orm::DatabaseTransaction| {
+                    let head_name = head_name.clone();
+                    Box::pin(async move {
+                        if head_name == "HEAD" {
+                            Head::update_result_with_conn(txn, Head::Detached(new_oid), None)
+                                .await
+                                .map_err(|error| sea_orm::DbErr::Custom(error.to_string()))?;
+                        } else {
+                            Branch::update_branch_with_conn(
+                                txn,
+                                &head_name,
+                                &new_oid.to_string(),
+                                None,
+                            )
+                            .await?;
+                        }
+                        Ok(())
+                    })
+                },
+                true,
+            )
+            .await
+            .map_err(|error| PullMergeError::HeadUpdate(error.to_string()))
+        }
+    }
 }
 
 fn object_hash_from_state(field: &str, value: &str) -> Result<ObjectHash, PullMergeError> {
@@ -5416,6 +8383,11 @@ pub(crate) enum ConflictKind {
         /// `modify-delete` and announced with Git's second line. Kept a
         /// conflict even under `-X ours/theirs`, as Git does (verified).
         modify_delete: bool,
+        /// MP2-15 (#1016): when a `DestinationBlocked` rename/directory
+        /// three-way content merge conflicted, carry all three stages plus the
+        /// merge driver state so `<dest>~<side>` gets stages 1/2/3 and extended
+        /// conflict markers (`HEAD:<new>` / `<base>:<old>` / `<other>:<old>`).
+        content_conflict: Option<FileDirectoryContentConflict>,
     },
     /// MG-06: a rename path conflict with its final worktree content already
     /// rendered. Stage entries remain in the remapped input maps: a colliding
@@ -5429,18 +8401,44 @@ pub(crate) enum ConflictKind {
     DirectorySplit {
         content: MergeTreeEntry,
     },
+    /// The old source of a rename/rename(1to2): stage 1 only, no worktree file.
+    RenameSourceOnly {
+        entry: MergeTreeEntry,
+    },
+}
+
+/// Three-way content conflict payload attached to a relocated `FileDirectory`
+/// entry when a `DestinationBlocked` rename/directory merge had conflicting hunks.
+#[derive(Debug, Copy, Clone)]
+pub(crate) struct FileDirectoryContentConflict {
+    pub(crate) base: MergeTreeEntry,
+    pub(crate) ours: MergeTreeEntry,
+    pub(crate) theirs: MergeTreeEntry,
+    pub(crate) driver: BuiltinMergeDriver,
+    pub(crate) rendered: Option<MergeTreeEntry>,
+}
+
+/// Outcome of merging a `DestinationBlocked` rename/directory file before D/F
+/// relocation places it at `<dest>~<side>`.
+#[derive(Debug, Copy, Clone)]
+pub(crate) enum BlockedRenameMerge {
+    Clean {
+        entry: MergeTreeEntry,
+        auto_merged: bool,
+    },
+    Conflict(FileDirectoryContentConflict),
 }
 
 /// A path conflict retains its stages even when its content is already settled.
 #[derive(Debug, Copy, Clone)]
 pub(crate) enum RenameConflictKind {
     RenameRename,
-    Content,
+    AddAdd,
     DirectoryRename,
 }
 
 /// Which merge input a D/F file came from.
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum MergeSide {
     Ours,
     Theirs,
@@ -5498,6 +8496,9 @@ fn try_merge_blob_contents(
         || !is_regular_file_mode(theirs.mode)
     {
         return Ok(BlobMergeAttempt::NotApplicable);
+    }
+    if context.depth == 0 {
+        context.auto_merged_paths.insert(path.to_path_buf());
     }
     let (merged_mode, mode_clean) = if ours.mode == theirs.mode {
         (ours.mode, true)
@@ -6070,6 +9071,21 @@ pub(crate) fn builtin_merge_driver_for_path(
     )
 }
 
+/// Resolve the effective built-in driver for a repository-relative path using an
+/// explicit attributes source (such as `<branch1>`'s tree during in-memory
+/// `merge-tree`), honoring `--attr-source` and repo/global attributes rules.
+pub(crate) fn builtin_merge_driver_for_path_from(
+    path: &Path,
+    default_driver: Option<&str>,
+    attr_source: attributes::AttributeSourceKind<'_>,
+) -> BuiltinMergeDriver {
+    let merge_attr = attributes::all_attribute_states_for_path_from(path, attr_source)
+        .into_iter()
+        .find(|(name, _)| name == "merge")
+        .map(|(_, state)| state);
+    select_builtin_merge_driver(merge_attr, default_driver)
+}
+
 /// Read `merge.default` through the same strict local-to-system cascade used
 /// by the other merge configuration. The caller decides whether it is inside
 /// a repository; merge-file outside a repository must not consult config.
@@ -6169,10 +9185,10 @@ pub(crate) enum NormalizedOutputSection {
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct MergeContentOptions {
-    favor: Option<MergeFavor>,
-    conflict_style: ConflictStyle,
-    extra_marker_size: usize,
-    normalization: MergeInputNormalization,
+    pub(crate) favor: Option<MergeFavor>,
+    pub(crate) conflict_style: ConflictStyle,
+    pub(crate) extra_marker_size: usize,
+    pub(crate) normalization: MergeInputNormalization,
 }
 
 /// Apply one built-in low-level driver without MG-10 presentation refinement.
@@ -6270,6 +9286,9 @@ pub(crate) struct TreeMergeContext<'a> {
     ancestor_label: String,
     ours_label: String,
     theirs_label: String,
+    /// Depth-0 paths on which a non-trivial content merge ran, emitted as
+    /// `Auto-merging <path>` progress lines on stdout when the merge proceeds.
+    pub(crate) auto_merged_paths: BTreeSet<PathBuf>,
     /// Blobs this merge (and, inside the recursive fold, every level below it)
     /// synthesized WITHOUT writing them, consulted by [`load_merge_blob`] ahead
     /// of the object store.
@@ -6302,6 +9321,7 @@ impl TreeMergeContext<'_> {
             ancestor_label: "base".to_string(),
             ours_label: "HEAD".to_string(),
             theirs_label: "theirs".to_string(),
+            auto_merged_paths: BTreeSet::new(),
             virtual_blobs,
         }
     }
@@ -6323,6 +9343,7 @@ impl TreeMergeContext<'_> {
             ancestor_label: "base".to_string(),
             ours_label: "HEAD".to_string(),
             theirs_label: theirs_label.to_string(),
+            auto_merged_paths: BTreeSet::new(),
             virtual_blobs,
         }
     }
@@ -6369,6 +9390,7 @@ impl TreeMergeContext<'_> {
             ancestor_label: "merged common ancestors".to_string(),
             ours_label: VIRTUAL_OURS_LABEL.to_string(),
             theirs_label: VIRTUAL_THEIRS_LABEL.to_string(),
+            auto_merged_paths: BTreeSet::new(),
             virtual_blobs,
         }
     }
@@ -7366,7 +10388,7 @@ pub(crate) struct MergeRenameConfig {
 /// is the default: infer the destination, but leave every relocated path
 /// unmerged so the user explicitly confirms it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DirectoryRenameMode {
+pub(crate) enum DirectoryRenameMode {
     False,
     Conflict,
     True,
@@ -7675,22 +10697,22 @@ pub(crate) struct ResolveRenameNotice {
 /// kept separately because it is a split-directory conflict, not a rename.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DirectoryRename {
-    old: PathBuf,
-    new: PathBuf,
-    side: MergeSide,
+    pub(crate) old: PathBuf,
+    pub(crate) new: PathBuf,
+    pub(crate) side: MergeSide,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DirectoryRenameSplit {
-    old: PathBuf,
-    destinations: Vec<PathBuf>,
-    side: MergeSide,
+    pub(crate) old: PathBuf,
+    pub(crate) destinations: Vec<PathBuf>,
+    pub(crate) side: MergeSide,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct DirectoryRenamePlan {
-    renames: Vec<DirectoryRename>,
-    splits: Vec<DirectoryRenameSplit>,
+    pub(crate) renames: Vec<DirectoryRename>,
+    pub(crate) splits: Vec<DirectoryRenameSplit>,
 }
 
 /// Aggregate per-file rename pairs into provisional directory renames.
@@ -7700,7 +10722,7 @@ pub(crate) struct DirectoryRenamePlan {
 /// count wins; a tied highest count is a split. This is Git's
 /// `get_provisional_directory_renames` rule — it is deliberately a plurality,
 /// not a strict-majority test.
-fn infer_provisional_directory_renames(
+pub(crate) fn infer_provisional_directory_renames(
     matches: &[rename_detect::RenameMatch],
     side: MergeSide,
 ) -> DirectoryRenamePlan {
@@ -8250,12 +11272,22 @@ pub(crate) enum RenameConflictNote {
     /// nested conflict markers.` — `merge-ort.c:3169-3178`, printed ONLY when
     /// the rename's OWN content merge came out unclean.
     Collision { old: PathBuf, new: PathBuf },
+    /// `CONFLICT (file/directory): directory in the way of <path> from <side>;
+    /// moving it to <moved> instead.`
+    DirectoryInWay {
+        path: PathBuf,
+        branch: MergeSide,
+        moved: PathBuf,
+    },
     /// A path added by the non-renaming side follows an inferred directory
-    /// rename. `conflict` distinguishes `merge.directoryRenames=conflict`
+    /// rename. `renamed_from` is `Some(orig)` when the relocated path was itself
+    /// a per-file rename from `orig -> old` (transitive directory rename,
+    /// MP2-17 / #1024). `conflict` distinguishes `merge.directoryRenames=conflict`
     /// from the automatic `true` mode.
     DirectoryMove {
         old: PathBuf,
         new: PathBuf,
+        renamed_from: Option<PathBuf>,
         added_side: MergeSide,
         rename_side: MergeSide,
         conflict: bool,
@@ -8304,6 +11336,17 @@ pub(crate) struct RenameOutcome {
     /// whose content never changed (which the plain match would call a clean
     /// delete).
     forced: Vec<(PathBuf, ConflictKind)>,
+    /// MP2-13 / MP2-15: destination-blocked rename/directory merges
+    /// (`new_path -> clean merged entry or 3-way content conflict`).
+    blocked_merges: HashMap<PathBuf, BlockedRenameMerge>,
+    /// MP2-13: source paths consumed by handled `DestinationBlocked` merges so
+    /// stale incremental D/F candidates at the source path are dropped.
+    consumed_blocked_sources: HashSet<PathBuf>,
+    /// MP2-17 (#1024): pre-directory-rename destination paths for transitive
+    /// renames (`(relocated_path, renaming_side) -> original_dest`), so extended
+    /// conflict markers display `<side>:<original_dest>` (e.g. `B^0:z/d`)
+    /// rather than the post-relocation path `y/d`.
+    relocated_rename_paths: HashMap<(PathBuf, MergeSide), PathBuf>,
 }
 
 /// Detect renames on both sides and rewrite the maps in place. Returns the
@@ -8502,7 +11545,17 @@ fn resolve_df_conflicts(
                 .get(&path)
                 .is_some_and(|entry| entry.mode != TreeItemMode::Tree)
             {
-                merged.retain(|other, _| other == &path || !other.starts_with(&path));
+                let start =
+                    entries.partition_point(|(candidate, _)| candidate.as_path() < path.as_path());
+                for (entry_path, _) in &entries[start..] {
+                    if entry_path == &path {
+                        continue;
+                    }
+                    if !entry_path.starts_with(&path) {
+                        break;
+                    }
+                    merged.remove(entry_path);
+                }
             }
             continue;
         }
@@ -8512,6 +11565,7 @@ fn resolve_df_conflicts(
             file_side,
             base_file,
             modify_delete,
+            content_conflict: None,
         };
         if let Some(&slot) = modify_delete_slots.get(&path) {
             conflicts[slot].1 = kind(true);
@@ -8530,6 +11584,237 @@ fn resolve_df_conflicts(
         }
     }
     Ok(delta)
+}
+
+/// Remove any entry from `merged_items` whose path is a strict directory
+/// ancestor of another entry in `merged_items`, in O(total path components)
+/// time rather than O(N²).
+fn remove_prefix_files(merged_items: &mut HashMap<PathBuf, MergeTreeEntry>) {
+    if merged_items.len() < 2 {
+        return;
+    }
+    let mut strict_ancestors: HashSet<&Path> = HashSet::new();
+    for path in merged_items.keys() {
+        for ancestor in path.ancestors().skip(1) {
+            if !strict_ancestors.insert(ancestor) {
+                // Every ancestor of `ancestor` is already present.
+                break;
+            }
+        }
+    }
+    let prefix_files: Vec<PathBuf> = merged_items
+        .keys()
+        .filter(|path| strict_ancestors.contains(path.as_path()))
+        .cloned()
+        .collect();
+    for path in prefix_files {
+        merged_items.remove(&path);
+    }
+}
+
+/// Apply forced rename conflicts (`rename_report.forced`) onto `merged_items`
+/// and `conflicts` in O(N + F) time instead of rescanning all merged and
+/// conflicted paths per forced conflict.
+fn apply_forced_rename_conflicts(
+    forced: &[(PathBuf, ConflictKind)],
+    dry_run: bool,
+    base_items: &HashMap<PathBuf, MergeTreeEntry>,
+    our_items: &HashMap<PathBuf, MergeTreeEntry>,
+    their_items: &HashMap<PathBuf, MergeTreeEntry>,
+    merged_items: &mut HashMap<PathBuf, MergeTreeEntry>,
+    conflicts: &mut Vec<(PathBuf, ConflictKind)>,
+) {
+    if forced.is_empty() {
+        return;
+    }
+
+    // Track every strict directory ancestor of all paths present in
+    // `merged_items` or `conflicts`. Each non-skipped forced conflict moves
+    // `path` into `conflicts` (even if removed from `merged_items`), so the
+    // set of occupied paths only grows during the pass.
+    let mut strict_ancestors: HashSet<PathBuf> = HashSet::new();
+    let record_ancestors = |strict_ancestors: &mut HashSet<PathBuf>, path: &Path| {
+        for ancestor in path.ancestors().skip(1) {
+            if !strict_ancestors.insert(ancestor.to_path_buf()) {
+                break;
+            }
+        }
+    };
+    for path in merged_items.keys() {
+        record_ancestors(&mut strict_ancestors, path);
+    }
+    for (path, _) in conflicts.iter() {
+        record_ancestors(&mut strict_ancestors, path);
+    }
+
+    let mut slots: Vec<Option<(PathBuf, ConflictKind)>> = conflicts.drain(..).map(Some).collect();
+    let mut by_path: HashMap<PathBuf, Vec<usize>> = HashMap::with_capacity(slots.len());
+    for (idx, slot) in slots.iter().enumerate() {
+        if let Some((path, _)) = slot {
+            by_path.entry(path.clone()).or_default().push(idx);
+        }
+    }
+
+    let replace_conflict = |path: &PathBuf,
+                            kind: ConflictKind,
+                            merged_items: &mut HashMap<PathBuf, MergeTreeEntry>,
+                            slots: &mut Vec<Option<(PathBuf, ConflictKind)>>,
+                            by_path: &mut HashMap<PathBuf, Vec<usize>>,
+                            strict_ancestors: &mut HashSet<PathBuf>| {
+        merged_items.remove(path);
+        if let Some(existing_indices) = by_path.remove(path) {
+            for idx in existing_indices {
+                slots[idx] = None;
+            }
+        }
+        let new_idx = slots.len();
+        slots.push(Some((path.clone(), kind)));
+        by_path.insert(path.clone(), vec![new_idx]);
+        record_ancestors(strict_ancestors, path);
+    };
+
+    for (path, kind) in forced {
+        if dry_run && matches!(kind, ConflictKind::RenameSourceOnly { .. }) {
+            continue;
+        }
+        // CSR-21 (#1008): a forced rename/delete (or type-changed) conflict
+        // whose destination path is blocked by a surviving directory in the
+        // merge result must relocate to `<path>~<side>` (`FileDirectory`) with
+        // both stage 1 (`base_file`) and stage 2/3 (`file`), matching the
+        // incremental walk and Git's `merge-ort`.
+        if matches!(
+            kind,
+            ConflictKind::OursModifiedTheirsDeleted { .. }
+                | ConflictKind::TheirsModifiedOursDeleted { .. }
+        ) {
+            let already_df = by_path.get(path).is_some_and(|indices| {
+                indices
+                    .iter()
+                    .any(|&idx| matches!(slots[idx], Some((_, ConflictKind::FileDirectory { .. }))))
+            });
+            if already_df {
+                continue;
+            }
+            let dir_in_way = strict_ancestors.contains(path.as_path());
+            if dir_in_way {
+                let (file_side, side_items) = match kind {
+                    ConflictKind::OursModifiedTheirsDeleted { .. } => (MergeSide::Ours, our_items),
+                    ConflictKind::TheirsModifiedOursDeleted { .. } => {
+                        (MergeSide::Theirs, their_items)
+                    }
+                    _ => unreachable!(),
+                };
+                if let Some(&file) = side_items
+                    .get(path)
+                    .filter(|entry| entry.mode != TreeItemMode::Tree)
+                {
+                    let base_file = base_items
+                        .get(path)
+                        .copied()
+                        .filter(|entry| entry.mode != TreeItemMode::Tree);
+                    replace_conflict(
+                        path,
+                        ConflictKind::FileDirectory {
+                            file,
+                            file_side,
+                            base_file,
+                            modify_delete: true,
+                            content_conflict: None,
+                        },
+                        merged_items,
+                        &mut slots,
+                        &mut by_path,
+                        &mut strict_ancestors,
+                    );
+                    continue;
+                }
+            }
+        }
+        if matches!(
+            kind,
+            ConflictKind::RenameMerged {
+                kind: RenameConflictKind::DirectoryRename,
+                ..
+            }
+        ) {
+            // MP2-17 (#1024): a forced `DirectoryRename` conflict must never
+            // clobber a real 3-way content (or add/add) conflict already
+            // produced by `merge_tree_items` on the relocated path; and if
+            // `merge_tree_items` merged the relocated path cleanly, retain the
+            // merged blob instead of the stale pre-merge side blob.
+            if by_path.contains_key(path) {
+                continue;
+            }
+            if let Some(&merged_entry) = merged_items.get(path) {
+                replace_conflict(
+                    path,
+                    ConflictKind::RenameMerged {
+                        content: merged_entry,
+                        kind: RenameConflictKind::DirectoryRename,
+                    },
+                    merged_items,
+                    &mut slots,
+                    &mut by_path,
+                    &mut strict_ancestors,
+                );
+                continue;
+            }
+        }
+        replace_conflict(
+            path,
+            *kind,
+            merged_items,
+            &mut slots,
+            &mut by_path,
+            &mut strict_ancestors,
+        );
+    }
+
+    conflicts.extend(slots.into_iter().flatten());
+}
+
+/// MP2-15 (#1016): upgrade relocated `FileDirectory` entries whose
+/// `DestinationBlocked` rename/directory three-way merge had conflicting hunks
+/// so `<dest>~<side>` receives stages 1/2/3 and extended conflict markers.
+fn apply_blocked_rename_content_conflicts(
+    blocked_merges: &HashMap<PathBuf, BlockedRenameMerge>,
+    merged_items: &mut HashMap<PathBuf, MergeTreeEntry>,
+    conflicts: &mut Vec<(PathBuf, ConflictKind)>,
+) {
+    for (path, outcome) in blocked_merges {
+        let BlockedRenameMerge::Conflict(cc) = *outcome else {
+            continue;
+        };
+        let mut upgraded = false;
+        for (conflict_path, kind) in conflicts.iter_mut() {
+            if conflict_path == path
+                && let ConflictKind::FileDirectory {
+                    base_file,
+                    content_conflict,
+                    ..
+                } = kind
+            {
+                *base_file = Some(cc.base);
+                *content_conflict = Some(cc);
+                upgraded = true;
+                break;
+            }
+        }
+        if !upgraded {
+            merged_items.remove(path);
+            conflicts.retain(|(conflict_path, _)| conflict_path != path);
+            conflicts.push((
+                path.clone(),
+                ConflictKind::BothChanged {
+                    base: Some(cc.base.hash),
+                    ours: cc.ours.hash,
+                    theirs: cc.theirs.hash,
+                    driver: cc.driver,
+                    rendered: cc.rendered,
+                },
+            ));
+        }
+    }
 }
 
 /// Open just enough of a carried subtree that CONTAINS one of `paths` for a
@@ -8783,56 +12068,417 @@ fn conflict_reports(
         .collect()
 }
 
-/// Git's messages for a D/F collision, printed once per moved file — the
-/// file/directory line and, when the moved entry is a modify/delete conflict,
-/// Git's modify/delete line for the MOVED name (`merge-ort.c:4374`; verified
-/// against `git merge`). Human output only: `--json`/`--machine` keep stdout
-/// machine-clean and report the conflict through the error envelope.
-fn announce_df_conflicts(
-    placements: &[(PathBuf, ConflictKind, Option<PathBuf>)],
-    upstream: &str,
-    output: &OutputConfig,
-) {
-    if output.is_json() {
+fn rename_delete_destinations(notes: &[RenameConflictNote]) -> HashSet<&Path> {
+    notes
+        .iter()
+        .filter_map(|note| match note {
+            RenameConflictNote::RenameDelete { new, .. } => Some(new.as_path()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn announce_clean_auto_merges(auto_merged_paths: &BTreeSet<PathBuf>, output: &OutputConfig) {
+    if output.is_json() || output.quiet {
         return;
     }
-    for (target, kind, original) in placements {
-        let Some(original) = original else {
+    for path in auto_merged_paths {
+        info_println!(output, "Auto-merging {}", path.display());
+    }
+}
+
+/// Git's human progress lines for all conflict placements in sorted target-path
+/// order: cleanly auto-merged paths, file/directory relocations (with
+/// `Auto-merging <target>` when a three-way content merge ran on a relocated
+/// rename, and any relocated modify/delete line), plain modify/delete lines,
+/// content and add/add conflicts, optional squash notice, and the trailing
+/// `Automatic merge failed;` / autostash pop hint.
+fn announce_merge_conflicts(
+    placements: &[(PathBuf, ConflictKind, Option<PathBuf>)],
+    upstream: &str,
+    rename_delete_dests: &HashSet<&Path>,
+    auto_merged_df_paths: &HashSet<&Path>,
+    auto_merged_paths: &BTreeSet<PathBuf>,
+    squash: bool,
+    output: &OutputConfig,
+) {
+    if output.is_json() || output.quiet {
+        return;
+    }
+    let mut ordered: Vec<&(PathBuf, ConflictKind, Option<PathBuf>)> = placements.iter().collect();
+    ordered.sort_by(|left, right| left.0.cmp(&right.0));
+    let df_original_paths: HashSet<&Path> = ordered
+        .iter()
+        .filter_map(|(_, kind, original)| df_file_side(kind).and(original.as_deref()))
+        .collect();
+    let content_conflict_targets: HashSet<&Path> = ordered
+        .iter()
+        .filter_map(|(target, kind, original)| {
+            (original.is_none() && human_content_conflict_label(kind).is_some())
+                .then_some(target.as_path())
+        })
+        .collect();
+    let clean_auto_merged: Vec<&Path> = auto_merged_paths
+        .iter()
+        .map(PathBuf::as_path)
+        .filter(|path| {
+            !df_original_paths.contains(path) && !content_conflict_targets.contains(path)
+        })
+        .collect();
+    let mut clean_iter = clean_auto_merged.into_iter().peekable();
+
+    for (target, kind, original) in ordered {
+        while let Some(&clean_path) = clean_iter.peek() {
+            if clean_path <= target.as_path() {
+                info_println!(output, "Auto-merging {}", clean_path.display());
+                clean_iter.next();
+            } else {
+                break;
+            }
+        }
+        if let Some(original) = original
+            && let Some(file_side) = df_file_side(kind)
+        {
+            info_println!(
+                output,
+                "CONFLICT (file/directory): directory in the way of {} from {}; moving it to {} instead.",
+                original.display(),
+                df_branch_label(file_side, upstream),
+                target.display()
+            );
+            if matches!(
+                kind,
+                ConflictKind::FileDirectory {
+                    content_conflict: Some(_),
+                    ..
+                }
+            ) {
+                info_println!(output, "Auto-merging {}", target.display());
+                info_println!(
+                    output,
+                    "CONFLICT (content): Merge conflict in {}",
+                    target.display()
+                );
+                continue;
+            }
+            if auto_merged_df_paths.contains(original.as_path()) {
+                info_println!(output, "Auto-merging {}", target.display());
+            }
+            if rename_delete_dests.contains(original.as_path()) {
+                // `announce_rename_notices` already emitted `CONFLICT (rename/delete)`
+                // for this path; Git does not emit an additional `modify/delete` line
+                // for the relocated name (`CSR-21`, #1008).
+                continue;
+            }
+            let (deleted_in, modified_in) = match (kind, file_side) {
+                (
+                    ConflictKind::FileDirectory {
+                        modify_delete: true,
+                        ..
+                    },
+                    MergeSide::Ours,
+                ) => (upstream, "HEAD"),
+                (
+                    ConflictKind::FileDirectory {
+                        modify_delete: true,
+                        ..
+                    },
+                    MergeSide::Theirs,
+                ) => ("HEAD", upstream),
+                _ => continue,
+            };
+            info_println!(
+                output,
+                "CONFLICT (modify/delete): {target} deleted in {deleted_in} and modified in {modified_in}.  Version {modified_in} of {target} left in tree.",
+                target = target.display()
+            );
+            continue;
+        }
+        match kind {
+            ConflictKind::OursModifiedTheirsDeleted { .. }
+                if !rename_delete_dests.contains(target.as_path()) =>
+            {
+                info_println!(
+                    output,
+                    "CONFLICT (modify/delete): {path} deleted in {upstream} and modified in HEAD.  Version HEAD of {path} left in tree.",
+                    path = target.display()
+                );
+                continue;
+            }
+            ConflictKind::TheirsModifiedOursDeleted { .. }
+                if !rename_delete_dests.contains(target.as_path()) =>
+            {
+                info_println!(
+                    output,
+                    "CONFLICT (modify/delete): {path} deleted in HEAD and modified in {upstream}.  Version {upstream} of {path} left in tree.",
+                    path = target.display()
+                );
+                continue;
+            }
+            _ => {}
+        }
+        let Some(label) = human_content_conflict_label(kind) else {
             continue;
         };
-        let Some(file_side) = df_file_side(kind) else {
-            continue;
-        };
+        info_println!(output, "Auto-merging {}", target.display());
         info_println!(
             output,
-            "CONFLICT (file/directory): directory in the way of {} from {}; moving it to {} instead.",
-            original.display(),
-            df_branch_label(file_side, upstream),
+            "CONFLICT ({label}): Merge conflict in {}",
             target.display()
         );
-        let (deleted_in, modified_in) = match (kind, file_side) {
-            (
-                ConflictKind::FileDirectory {
-                    modify_delete: true,
-                    ..
-                },
-                MergeSide::Ours,
-            ) => (upstream, "HEAD"),
-            (
-                ConflictKind::FileDirectory {
-                    modify_delete: true,
-                    ..
-                },
-                MergeSide::Theirs,
-            ) => ("HEAD", upstream),
-            _ => continue,
-        };
+    }
+    for clean_path in clean_iter {
+        info_println!(output, "Auto-merging {}", clean_path.display());
+    }
+    if squash {
+        info_println!(output, "Squash commit -- not updating HEAD");
+    }
+    info_println!(
+        output,
+        "Automatic merge failed; fix conflicts and then commit the result."
+    );
+    let held = MergeAutostash::load_optional_sync_in_gitdir(&util::request_storage_path())
+        .ok()
+        .flatten()
+        .is_some();
+    if held {
         info_println!(
             output,
-            "CONFLICT (modify/delete): {target} deleted in {deleted_in} and modified in {modified_in}.  Version {modified_in} of {target} left in tree.",
-            target = target.display()
+            "When finished, apply stashed changes with `libra stash pop`"
         );
     }
+}
+
+/// `resolve`'s "really trivial" test: no path is changed on both sides unless
+/// both sides made the same change. Such a merge needs no file-level merge.
+fn resolve_in_index_is_trivial(
+    base: &Commit,
+    ours: &Commit,
+    theirs: &Commit,
+) -> Result<bool, PullMergeError> {
+    let (base_items, _) = commit_tree_split(base)?;
+    let (our_items, _) = commit_tree_split(ours)?;
+    let (their_items, _) = commit_tree_split(theirs)?;
+    let paths: HashSet<&PathBuf> = base_items
+        .keys()
+        .chain(our_items.keys())
+        .chain(their_items.keys())
+        .collect();
+    for path in paths {
+        let base_entry = base_items.get(path);
+        let our_entry = our_items.get(path);
+        let their_entry = their_items.get(path);
+        let ours_changed = our_entry != base_entry;
+        let theirs_changed = their_entry != base_entry;
+        if ours_changed && theirs_changed && our_entry != their_entry {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Refuse staged index differences up front without dumping `status` to stdout,
+/// and refuse only unstaged dirty paths that the merge would actually rewrite,
+/// remove, or mark conflicted so unrelated local edits survive.
+async fn ensure_no_staged_changes_before_merge(
+    strategy: Option<&str>,
+) -> Result<(), PullMergeError> {
+    let staged = status::changes_to_be_committed_safe()
+        .await
+        .map_err(|error| PullMergeError::WorktreeCheck(error.to_string()))?;
+    if staged.is_empty() {
+        return Ok(());
+    }
+    let mut paths: Vec<String> = staged
+        .new
+        .into_iter()
+        .chain(staged.modified)
+        .chain(staged.deleted)
+        .map(|path| path.display().to_string())
+        .collect();
+    paths.sort();
+    paths.dedup();
+    Err(PullMergeError::DirtyStaged {
+        paths: paths.join("\n  "),
+        strategy: strategy.map(ToString::to_string),
+    })
+}
+
+fn ensure_no_overlapping_unstaged(
+    index: &Index,
+    merged_items: &HashMap<PathBuf, MergeTreeEntry>,
+    removals: &[PathBuf],
+    conflict_paths: &[PathBuf],
+    strategy: Option<&str>,
+) -> Result<(), PullMergeError> {
+    let unstaged = status::changes_to_be_staged()
+        .map_err(|error| PullMergeError::WorktreeCheck(error.to_string()))?;
+    let dirty: HashSet<PathBuf> = unstaged
+        .modified
+        .into_iter()
+        .chain(unstaged.deleted)
+        .collect();
+    if dirty.is_empty() {
+        return Ok(());
+    }
+    let removal_set: HashSet<&Path> = removals.iter().map(PathBuf::as_path).collect();
+    let conflict_set: HashSet<&Path> = conflict_paths.iter().map(PathBuf::as_path).collect();
+    let mut overlap: Vec<PathBuf> = dirty
+        .into_iter()
+        .filter(|path| {
+            is_gitlink_index_path(index, path).unwrap_or(false)
+                || removal_set.contains(path.as_path())
+                || conflict_set.contains(path.as_path())
+                || merged_items.get(path).is_some_and(|entry| {
+                    index
+                        .get(path_to_index_key(path).unwrap_or(""), 0)
+                        .is_none_or(|current| {
+                            current.hash != entry.hash
+                                || current.mode
+                                    != tree_item_mode_to_index_mode(entry.mode).unwrap_or(0)
+                        })
+                })
+        })
+        .collect();
+    if overlap.is_empty() {
+        return Ok(());
+    }
+    overlap.sort();
+    Err(PullMergeError::DirtyOverlap {
+        paths: overlap
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect::<Vec<_>>()
+            .join("\n  "),
+        strategy: strategy.map(ToString::to_string),
+    })
+}
+
+fn merged_entry_at_incremental(
+    source: &mut dyn TreeSource,
+    merged_items: &HashMap<PathBuf, MergeTreeEntry>,
+    path: &Path,
+) -> Result<Option<MergeTreeEntry>, PullMergeError> {
+    if let Some(entry) = merged_items.get(path) {
+        return Ok((entry.mode != TreeItemMode::Tree).then_some(*entry));
+    }
+    for ancestor in path.ancestors().skip(1) {
+        if ancestor.as_os_str().is_empty() {
+            break;
+        }
+        let Some(entry) = merged_items.get(ancestor) else {
+            continue;
+        };
+        if entry.mode != TreeItemMode::Tree {
+            return Ok(None);
+        }
+        let Ok(rel) = path.strip_prefix(ancestor) else {
+            return Ok(None);
+        };
+        let mut current_tree_id = entry.hash;
+        let mut comps = rel.components().peekable();
+        while let Some(comp) = comps.next() {
+            let Some(name) = comp.as_os_str().to_str() else {
+                return Ok(None);
+            };
+            let tree = source.tree(&current_tree_id)?;
+            let Some(item) = tree.tree_items.iter().find(|item| item.name == name) else {
+                return Ok(None);
+            };
+            if comps.peek().is_none() {
+                return Ok((item.mode != TreeItemMode::Tree).then_some(MergeTreeEntry {
+                    hash: item.id,
+                    mode: item.mode,
+                }));
+            }
+            if item.mode != TreeItemMode::Tree {
+                return Ok(None);
+            }
+            current_tree_id = item.id;
+        }
+        return Ok(None);
+    }
+    Ok(None)
+}
+
+fn ensure_no_overlapping_unstaged_incremental(
+    source: &mut dyn TreeSource,
+    index: &Index,
+    merged_items: &HashMap<PathBuf, MergeTreeEntry>,
+    conflict_paths: &[PathBuf],
+    strategy: Option<&str>,
+) -> Result<(), PullMergeError> {
+    let unstaged = status::changes_to_be_staged()
+        .map_err(|error| PullMergeError::WorktreeCheck(error.to_string()))?;
+    let dirty: HashSet<PathBuf> = unstaged
+        .modified
+        .into_iter()
+        .chain(unstaged.deleted)
+        .collect();
+    if dirty.is_empty() {
+        return Ok(());
+    }
+    let conflict_set: HashSet<&Path> = conflict_paths.iter().map(PathBuf::as_path).collect();
+    let mut overlap = Vec::new();
+    for path in dirty {
+        if is_gitlink_index_path(index, &path)? || conflict_set.contains(path.as_path()) {
+            overlap.push(path);
+            continue;
+        }
+        let merged_entry = merged_entry_at_incremental(source, merged_items, &path)?;
+        let current = index.get(path_to_index_key(&path).unwrap_or(""), 0);
+        let touches = match (current, merged_entry) {
+            (_, None) => true,
+            (None, Some(_)) => true,
+            (Some(current), Some(entry)) => {
+                current.hash != entry.hash
+                    || current.mode != tree_item_mode_to_index_mode(entry.mode).unwrap_or(0)
+            }
+        };
+        if touches {
+            overlap.push(path);
+        }
+    }
+    if overlap.is_empty() {
+        return Ok(());
+    }
+    overlap.sort();
+    // Refuse symlinked leading directories before reporting DirtyOverlap so
+    // replacing a tracked directory with an ignored symlink cannot be masked
+    // as a plain unstaged deletion (`has_symlink_leading_path`).
+    let workdir = util::working_dir();
+    for path in &overlap {
+        let mut current = path.parent();
+        while let Some(dir) = current {
+            if dir.as_os_str().is_empty() {
+                break;
+            }
+            let dir_removed_as_symlink = path_to_index_key(dir)
+                .ok()
+                .and_then(|key| index.get(key, 0))
+                .is_some_and(|entry| (entry.mode & 0o170000) == 0o120000)
+                && merged_entry_at_incremental(source, merged_items, dir)?.is_none();
+            if !dir_removed_as_symlink
+                && std::fs::symlink_metadata(workdir.join(dir))
+                    .is_ok_and(|meta| meta.file_type().is_symlink())
+            {
+                return Err(PullMergeError::WorkdirReset(format!(
+                    "refusing to touch '{}' through the symbolic link '{}'",
+                    path.display(),
+                    dir.display()
+                )));
+            }
+            current = dir.parent();
+        }
+    }
+    Err(PullMergeError::DirtyOverlap {
+        paths: overlap
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect::<Vec<_>>()
+            .join("\n  "),
+        strategy: strategy.map(ToString::to_string),
+    })
 }
 
 /// ADR-MG-01 over three trees WITHOUT flattening them: the read-only gate the
@@ -8921,6 +12567,7 @@ fn gitlink_gate_walk(
 async fn perform_incremental_three_way_merge(
     current_commit: Commit,
     target_commit: Commit,
+    resolved_target: &MergeTarget,
     base_commit: Option<&Commit>,
     head_name: String,
     upstream: &str,
@@ -8952,19 +12599,25 @@ async fn perform_incremental_three_way_merge(
             Ok(style) => (style, None),
             Err(error) => (ConflictStyle::Merge, Some(error)),
         };
-    let (walk, passthrough_gitlinks) = incremental_merge_trees(
-        &mut source,
-        base_tree,
-        ours_tree,
-        theirs_tree,
-        &mut TreeMergeContext::top_level_with_options(
+    let mut auto_merged_paths = BTreeSet::new();
+    let (walk, passthrough_gitlinks) = {
+        let mut walk_context = TreeMergeContext::top_level_with_options(
             &options,
             conflict_style,
             upstream,
             &mut virtual_blobs,
-        ),
-        rename_config.enabled,
-    )?;
+        );
+        let walked = incremental_merge_trees(
+            &mut source,
+            base_tree,
+            ours_tree,
+            theirs_tree,
+            &mut walk_context,
+            rename_config.enabled,
+        )?;
+        auto_merged_paths.extend(walk_context.auto_merged_paths);
+        walked
+    };
     if incremental_may_need_flat_directory_renames(
         &walk.rename_sources,
         &walk.rename_dests,
@@ -9000,11 +12653,13 @@ async fn perform_incremental_three_way_merge(
         &mut merged_items,
         &mut conflicts,
         &mut files_changed,
+        &mut auto_merged_paths,
         &mut rename_context,
         conflict_style,
         upstream,
         base_tree,
     )?;
+    auto_merged_paths.extend(rename_context.auto_merged_paths);
     // Now the result is complete, so the collisions are settled last: an
     // accepted rename may have emptied a directory that was in the way, and it
     // may equally have CONSUMED the file that made a collision in the first
@@ -9027,9 +12682,67 @@ async fn perform_incremental_three_way_merge(
         })
         .flatten()
         .collect();
+    // CSR-21 (#1008): when a declined rename/delete (or source type-change)
+    // collides with a directory at the destination path, carry the renamed
+    // source's base entry onto the D/F candidate so `<dest>~<side>` records
+    // both stage 1 (base) and stage 2/3 (file) just like Git.
+    let mut rename_source_bases: HashMap<&Path, MergeTreeEntry> = HashMap::new();
+    let has_declined_source_conflict = rename_decisions.decisions.iter().any(|decision| {
+        matches!(
+            decision.declined,
+            Some(RenameDeclined::SourceDeleted | RenameDeclined::SourceTypeChanged)
+        )
+    });
+    if has_declined_source_conflict {
+        let source_maps: [HashMap<&Path, MergeTreeEntry>; 2] = [
+            walk.rename_sources[0]
+                .iter()
+                .map(|(path, base_entry, _)| (path.as_path(), *base_entry))
+                .collect(),
+            walk.rename_sources[1]
+                .iter()
+                .map(|(path, base_entry, _)| (path.as_path(), *base_entry))
+                .collect(),
+        ];
+        for decision in &rename_decisions.decisions {
+            if !matches!(
+                decision.declined,
+                Some(RenameDeclined::SourceDeleted | RenameDeclined::SourceTypeChanged)
+            ) {
+                continue;
+            }
+            let side_idx = match decision.side {
+                MergeSide::Ours => 0,
+                MergeSide::Theirs => 1,
+            };
+            if let Some(&base_entry) = source_maps[side_idx].get(decision.old.as_path()) {
+                rename_source_bases.insert(decision.new.as_path(), base_entry);
+            }
+        }
+    }
     let df_candidates: Vec<DfCandidate> = df_candidates
         .into_iter()
-        .filter(|candidate| !renamed_paths.contains(candidate.path.as_path()))
+        .filter(|candidate| {
+            !renamed_paths.contains(candidate.path.as_path())
+                && !rename_decisions
+                    .consumed_blocked_sources
+                    .contains(&candidate.path)
+        })
+        .map(|mut candidate| {
+            if let Some(BlockedRenameMerge::Clean {
+                entry: merged_entry,
+                ..
+            }) = rename_decisions.blocked_merges.get(&candidate.path)
+            {
+                candidate.file = *merged_entry;
+            }
+            if candidate.base_file.is_none()
+                && let Some(&base_entry) = rename_source_bases.get(candidate.path.as_path())
+            {
+                candidate.base_file = Some(base_entry);
+            }
+            candidate
+        })
         .collect();
     settle_incremental_df_conflicts(
         &mut source,
@@ -9038,6 +12751,11 @@ async fn perform_incremental_three_way_merge(
         df_candidates,
         &mut files_changed,
     )?;
+    apply_blocked_rename_content_conflicts(
+        &rename_decisions.blocked_merges,
+        &mut merged_items,
+        &mut conflicts,
+    );
 
     if !conflicts.is_empty()
         && let Some(error) = deferred_conflict_style_error.take()
@@ -9112,16 +12830,19 @@ async fn perform_incremental_three_way_merge(
         }));
     }
 
-    let resolved_message = resolve_merge_message(
+    let strategy_name = Some(options.strategy.unwrap_or(MergeStrategy::Ort).name());
+    let message_settings = MergeMessageSettings::from_three_way_options(&options);
+    let initial_message = build_initial_merge_message(
         current_commit.id,
-        target_commit.id,
-        upstream,
+        resolved_target,
         &head_name,
-        MergeMessageSettings::from_three_way_options(&options),
+        message_settings,
     )
     .await?;
 
     if !conflicts.is_empty() {
+        let resolved_message =
+            finalize_merge_message(&initial_message, message_settings.cleanup, false).await?;
         // The conflict path writes per-file index entries and worktree files,
         // so EVERY carried subtree is expanded here — the conflicted index
         // lists every file. Reads here are O(tree), as the flattening path's
@@ -9164,6 +12885,18 @@ async fn perform_incremental_three_way_merge(
                 &mut virtual_blobs,
             ),
         )?;
+        let mut conflict_paths_seen: HashSet<PathBuf> =
+            conflicts.iter().map(|(path, _)| path.clone()).collect();
+        for (path, kind) in &replayed_forced {
+            if options.dry_run && matches!(kind, ConflictKind::RenameSourceOnly { .. }) {
+                continue;
+            }
+            if conflict_paths_seen.insert(path.clone()) {
+                merged_items.remove(path);
+                conflicts.push((path.clone(), *kind));
+            }
+        }
+        remove_prefix_files(&mut merged_items);
         conflicts.sort_by(|(left, _), (right, _)| left.cmp(right));
         let placements = conflict_placements(
             &conflicts,
@@ -9176,17 +12909,28 @@ async fn perform_incremental_three_way_merge(
             upstream,
         );
         report_incremental_walk_stats();
+        let marker_labels = GitConflictLabels::for_merge(upstream, recorded_base.as_ref());
+        let rename_labels = rename_marker_labels(
+            &rename_decisions.decisions,
+            &rename_decisions.relocated_rename_paths,
+            &marker_labels,
+            &placements,
+        );
         write_conflicted_merge_state(MergeConflictInput {
             head_name,
             message: resolved_message,
             squash: options.squash,
             upstream: upstream.to_string(),
-            marker_labels: GitConflictLabels::for_merge(upstream, recorded_base.as_ref()),
+            marker_labels,
+            rename_labels,
+            comment_char: merge_comment_char().await?,
+            use_scissors: merge_uses_scissors_for_conflicts(message_settings.cleanup).await?,
             base: recorded_base,
             allow_unrelated_histories: options.allow_unrelated_histories,
             skip_hooks: options.skip_hooks,
             signing_policy: options.signing_policy,
             signoff: options.signoff,
+            show_stat: options.show_stat,
             rerere_autoupdate: options.rerere_autoupdate,
             strategy: options.strategy,
             ours: current_commit.id,
@@ -9197,17 +12941,37 @@ async fn perform_incremental_three_way_merge(
             our_items,
             their_items,
             conflict_style,
-        })?;
+        })
+        .await?;
         // Announced only now: the writer's preflight (untracked collisions,
         // symlink traversal, directory takeover) may still refuse the merge,
         // and Git prints nothing when it does. Same for the rename notices.
+        let rename_delete_dests = rename_delete_destinations(&rename_decisions.notes);
+        let auto_merged_df_paths: HashSet<&Path> = rename_decisions
+            .blocked_merges
+            .iter()
+            .filter_map(|(path, outcome)| match outcome {
+                BlockedRenameMerge::Clean {
+                    auto_merged: true, ..
+                } => Some(path.as_path()),
+                _ => None,
+            })
+            .collect();
         announce_rename_notices(
             &rename_decisions.notes,
             &rename_decisions.limited,
             upstream,
             options.output,
         );
-        announce_df_conflicts(&placements, upstream, options.output);
+        announce_merge_conflicts(
+            &placements,
+            upstream,
+            &rename_delete_dests,
+            &auto_merged_df_paths,
+            &auto_merged_paths,
+            options.squash,
+            options.output,
+        );
         if let Err(error) = crate::command::rerere::auto_update(options.rerere_autoupdate).await {
             tracing::warn!("rerere auto-update after merge conflict failed: {error}");
         }
@@ -9236,6 +13000,13 @@ async fn perform_incremental_three_way_merge(
         &adopted_aware_write_paths(&mut source, &merged_items, &introduced, &current_index)?,
         &gitlink_paths,
     )?;
+    ensure_no_overlapping_unstaged_incremental(
+        &mut source,
+        &current_index,
+        &merged_items,
+        &[],
+        strategy_name,
+    )?;
     // The preflight passed, so the merge will happen: the rename notices can be
     // printed now (Codex R12 P2 — a refused merge prints no rename decision).
     announce_rename_notices(
@@ -9244,6 +13015,7 @@ async fn perform_incremental_three_way_merge(
         upstream,
         options.output,
     );
+    announce_clean_auto_merges(&auto_merged_paths, options.output);
 
     // No readability pass over adopted subtrees here — see the invariant on
     // `incremental_merge_trees`: every tree the walk left unopened is one HEAD
@@ -9254,8 +13026,14 @@ async fn perform_incremental_three_way_merge(
 
     if options.squash {
         report_incremental_walk_stats();
-        reset_index_and_workdir_to_tree(&tree_id)?;
-        record_squash_message(&resolved_message)?;
+        reset_index_and_workdir_to_tree(&tree_id).await?;
+        record_squash_message_for_targets(
+            current_commit.id,
+            &[target_commit.id],
+            &[],
+            merge_comment_char().await?,
+            false,
+        )?;
         return Ok(Some(PullMergeSummary {
             strategy: "squash".to_string(),
             selected_strategy: None,
@@ -9275,8 +13053,10 @@ async fn perform_incremental_three_way_merge(
     }
 
     if options.no_commit {
+        let resolved_message =
+            finalize_merge_message(&initial_message, message_settings.cleanup, false).await?;
         report_incremental_walk_stats();
-        reset_index_and_workdir_to_tree(&tree_id)?;
+        reset_index_and_workdir_to_tree(&tree_id).await?;
         MergeState {
             head_name: head_name.clone(),
             orig_head: current_commit.id.to_string(),
@@ -9290,9 +13070,11 @@ async fn perform_incremental_three_way_merge(
             skip_hooks: options.skip_hooks,
             signing_policy: Some(options.signing_policy),
             signoff: options.signoff,
+            show_stat: options.show_stat,
             rerere_autoupdate: options.rerere_autoupdate,
             conflicted_paths: Vec::new(),
-            message: Some(resolved_message.clone()),
+            message: Some(resolved_message),
+            external_strategy: None,
             auto_merge: None,
         }
         .save()?;
@@ -9314,31 +13096,85 @@ async fn perform_incremental_three_way_merge(
         }));
     }
 
-    let message = if !options.skip_hooks {
+    if !options.skip_hooks {
         run_pre_merge_commit_hook(options.output).await?;
-        switch::ensure_clean_status(options.output)
-            .await
-            .map_err(merge_worktree_check_error)?;
+        ensure_no_staged_changes_before_merge(strategy_name).await?;
+        let hooked_index = Index::load(path::index())
+            .map_err(|error| PullMergeError::IndexLoad(error.to_string()))?;
+        ensure_no_overlapping_unstaged_incremental(
+            &mut source,
+            &hooked_index,
+            &merged_items,
+            &[],
+            strategy_name,
+        )?;
         // The hook may have created an untracked path — under an adopted
         // subtree included — after the first check: recompute, do not reuse.
         ensure_no_untracked_conflicts(
-            &current_index,
-            &adopted_aware_write_paths(&mut source, &merged_items, &introduced, &current_index)?,
+            &hooked_index,
+            &adopted_aware_write_paths(&mut source, &merged_items, &introduced, &hooked_index)?,
             &gitlink_paths,
         )?;
-        let message = run_merge_message_hooks(&resolved_message, options.output).await?;
-        switch::ensure_clean_status(options.output)
-            .await
-            .map_err(merge_worktree_check_error)?;
-        ensure_no_untracked_conflicts(
-            &current_index,
-            &adopted_aware_write_paths(&mut source, &merged_items, &introduced, &current_index)?,
-            &gitlink_paths,
-        )?;
-        message
-    } else {
-        resolved_message
+    }
+    let message = match run_merge_message_lifecycle(
+        &initial_message,
+        message_settings.cleanup,
+        message_settings.edit,
+        options.skip_hooks,
+        options.output,
+    )
+    .await
+    {
+        Ok(message) => message,
+        Err(error @ PullMergeError::Editor(_)) => {
+            let prepared_fallback = merge_message_path()
+                .ok()
+                .and_then(|p| read_merge_message(&p).ok())
+                .filter(|m| !m.trim().is_empty())
+                .unwrap_or_else(|| initial_message.clone());
+            let fallback =
+                finalize_merge_message(&prepared_fallback, message_settings.cleanup, false).await?;
+            reset_index_and_workdir_to_tree(&tree_id).await?;
+            MergeState {
+                head_name: head_name.clone(),
+                orig_head: current_commit.id.to_string(),
+                target: target_commit.id.to_string(),
+                target_ref: upstream.to_string(),
+                targets: Vec::new(),
+                target_refs: Vec::new(),
+                base: recorded_base.map(|base| base.to_string()),
+                strategy: options.strategy,
+                allow_unrelated_histories: options.allow_unrelated_histories,
+                skip_hooks: options.skip_hooks,
+                signing_policy: Some(options.signing_policy),
+                signoff: options.signoff,
+                show_stat: options.show_stat,
+                rerere_autoupdate: options.rerere_autoupdate,
+                conflicted_paths: Vec::new(),
+                message: Some(fallback),
+                external_strategy: None,
+                auto_merge: None,
+            }
+            .save()?;
+            return Err(error);
+        }
+        Err(error) => return Err(error),
     };
+    ensure_no_staged_changes_before_merge(strategy_name).await?;
+    let hooked_index =
+        Index::load(path::index()).map_err(|error| PullMergeError::IndexLoad(error.to_string()))?;
+    ensure_no_overlapping_unstaged_incremental(
+        &mut source,
+        &hooked_index,
+        &merged_items,
+        &[],
+        strategy_name,
+    )?;
+    ensure_no_untracked_conflicts(
+        &hooked_index,
+        &adopted_aware_write_paths(&mut source, &merged_items, &introduced, &hooked_index)?,
+        &gitlink_paths,
+    )?;
     let merge_commit = build_merge_commit(
         tree_id,
         vec![current_commit.id, target_commit.id],
@@ -9360,7 +13196,7 @@ async fn perform_incremental_three_way_merge(
     // leaves the merge result checked out and staged under the OLD HEAD, with
     // no merge state — visible as staged changes, recoverable by committing or
     // resetting. Git writes index/worktree first as well.
-    reset_index_and_workdir_to_tree(&tree_id)?;
+    reset_index_and_workdir_to_tree(&tree_id).await?;
     save_object(&merge_commit, &merge_commit.id)
         .map_err(|error| PullMergeError::CommitSave(error.to_string()))?;
     update_head_with_reflog(
@@ -9370,9 +13206,7 @@ async fn perform_incremental_three_way_merge(
         options.strategy.map_or("three-way", MergeStrategy::name),
     )
     .await?;
-    if !options.skip_hooks {
-        run_advisory_repo_hook(RepoHook::PostCommit, &[], None, options.output).await;
-    }
+    run_advisory_repo_hook(RepoHook::PostCommit, &[], None, options.output).await;
 
     Ok(Some(PullMergeSummary {
         strategy: "three-way".to_string(),
@@ -9611,19 +13445,138 @@ pub(crate) fn create_tree_from_items_map(
     tree_plumbing::write_tree_from_leaves(leaves).map_err(|error| error.to_string())
 }
 
-fn reset_index_and_workdir_to_tree(tree_id: &ObjectHash) -> Result<(), PullMergeError> {
+fn clone_index_entry(
+    entry: &git_internal::internal::index::IndexEntry,
+) -> git_internal::internal::index::IndexEntry {
+    git_internal::internal::index::IndexEntry {
+        ctime: entry.ctime.clone(),
+        mtime: entry.mtime.clone(),
+        dev: entry.dev,
+        ino: entry.ino,
+        mode: entry.mode,
+        uid: entry.uid,
+        gid: entry.gid,
+        size: entry.size,
+        hash: entry.hash,
+        flags: git_internal::internal::index::Flags {
+            assume_valid: entry.flags.assume_valid,
+            extended: entry.flags.extended,
+            stage: entry.flags.stage,
+            name_length: entry.flags.name_length,
+            skip_worktree: entry.flags.skip_worktree,
+            intent_to_add: entry.flags.intent_to_add,
+        },
+        name: entry.name.clone(),
+    }
+}
+
+async fn prefetch_missing_materialized_blobs_for_merge(
+    rebuilt_index: &Index,
+) -> Result<(), PullMergeError> {
+    let partial_remote = match crate::internal::config::ConfigKv::get_var_case_insensitive(
+        "extensions.",
+        "partialclone",
+    )
+    .await
+    .map_err(|error| {
+        PullMergeError::HistoryConfig(crate::command::history_config::HistoryConfigError::Read {
+            key: "extensions.partialClone".to_string(),
+            detail: format!("{error:#}"),
+        })
+    })? {
+        Some(entry) if !entry.is_valueless() => Some(entry.value),
+        _ => None,
+    };
+    let Some(remote) = partial_remote else {
+        return Ok(());
+    };
+    let storage = crate::utils::util::try_objects_storage()
+        .map_err(|error| PullMergeError::MergePrefetchFailed(error.to_string()))?;
+    let mut missing = std::collections::BTreeSet::new();
+    for entry in rebuilt_index.tracked_entries(0) {
+        if entry.flags.skip_worktree || (entry.mode & 0o170000) == 0o160000 {
+            continue;
+        }
+        if storage.get_object_type(&entry.hash).is_err() {
+            missing.insert(entry.hash);
+        }
+    }
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let missing_vec: Vec<ObjectHash> = missing.into_iter().collect();
+    let trace_guard = crate::utils::trace2::start_promisor_fetch(&remote, missing_vec.len() as u64);
+    match crate::command::fetch::lazy_fetch_objects(&missing_vec).await {
+        Ok(_) => {
+            trace_guard.finish(0);
+            Ok(())
+        }
+        Err(error) => {
+            trace_guard.finish(128);
+            Err(PullMergeError::MergePrefetchFailed(error.to_string()))
+        }
+    }
+}
+
+async fn reset_index_and_workdir_to_tree(tree_id: &ObjectHash) -> Result<(), PullMergeError> {
     let tree: Tree = load_object(tree_id).map_err(|error| PullMergeError::TreeLoad {
         tree_id: tree_id.to_string(),
         detail: error.to_string(),
     })?;
     let current_index =
         Index::load(path::index()).map_err(|error| PullMergeError::IndexLoad(error.to_string()))?;
+    let sparse_rules = crate::internal::sparse_checkout::load_active_rules()
+        .await
+        .map_err(|error| PullMergeError::IndexLoad(error.to_string()))?;
+    let mut rebuilt_index = Index::new();
+    reset::rebuild_index_from_tree_with_sparse(
+        &tree,
+        &mut rebuilt_index,
+        "",
+        sparse_rules.as_ref(),
+    )
+    .map_err(PullMergeError::TreeCreate)?;
+    if sparse_rules.is_none() {
+        crate::utils::index_ext::preserve_skip_worktree_from(&current_index, &mut rebuilt_index);
+    }
+    prefetch_missing_materialized_blobs_for_merge(&rebuilt_index).await?;
+    if sparse_rules.is_some() {
+        let mut materialized_current = Index::new();
+        for stage in 0u8..=3 {
+            for entry in current_index.tracked_entries(stage) {
+                if stage != 0 || !entry.flags.skip_worktree {
+                    materialized_current.add(clone_index_entry(entry));
+                }
+            }
+        }
+        let mut materialized_new = Index::new();
+        for entry in rebuilt_index.tracked_entries(0) {
+            if !entry.flags.skip_worktree {
+                materialized_new.add(clone_index_entry(entry));
+            }
+        }
+        reset_workdir_tracked_only(&materialized_current, &materialized_new)?;
+    } else {
+        reset_workdir_tracked_only(&current_index, &rebuilt_index)?;
+    }
+    // MP2-19 (#1026): carry over stage-0 stat cache entries from `current_index`
+    // for every unchanged `(hash, mode)` path so skipped-rewrite files keep
+    // their clean stat cache (and unrelated dirty files retain their pre-merge
+    // stat mismatch so `libra status` continues reporting them accurately).
     let mut new_index = Index::new();
-    reset::rebuild_index_from_tree(&tree, &mut new_index, "")
-        .map_err(PullMergeError::TreeCreate)?;
-    reset_workdir_tracked_only(&current_index, &new_index)?;
-    new_index
-        .save(path::index())
+    for entry in rebuilt_index.tracked_entries(0) {
+        if let Some(existing) = current_index.get(&entry.name, 0)
+            && existing.hash == entry.hash
+            && existing.mode == entry.mode
+            && existing.flags.skip_worktree == entry.flags.skip_worktree
+        {
+            new_index.add(clone_index_entry(existing));
+        } else {
+            new_index.add(clone_index_entry(entry));
+        }
+    }
+    crate::utils::index_tx::publish(&new_index, &path::index())
+        .map(|_| ())
         .map_err(|error| PullMergeError::IndexSave(error.to_string()))
 }
 
@@ -9632,6 +13585,15 @@ fn is_gitlink_index_path(index: &Index, path: &Path) -> Result<bool, PullMergeEr
     Ok(index
         .get(path_to_index_key(path)?, 0)
         .is_some_and(|entry| entry.mode & 0o170000 == 0o160000))
+}
+
+pub(crate) fn has_unmerged_index_entries() -> Result<bool, String> {
+    let index_path = path::index();
+    if !index_path.exists() {
+        return Ok(false);
+    }
+    let index = Index::load(&index_path).map_err(|error| error.to_string())?;
+    Ok(has_unmerged_entries(&index))
 }
 
 fn has_unmerged_entries(index: &Index) -> bool {
@@ -9904,6 +13866,7 @@ mod repository_fixture {
         ];
         let previous = keys.map(env::var_os);
         let mut paths = None;
+        #[cfg(feature = "storage-sqlite")]
         let mut pool = None;
         let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
             let fixture = MergeTestRepository::new();
@@ -9911,13 +13874,16 @@ mod repository_fixture {
                 fixture.repo.path().to_path_buf(),
                 fixture.config.root().to_path_buf(),
             ));
-            let conn = fixture
-                ._runtime
-                .block_on(crate::internal::db::get_db_conn_instance_for_path(
-                    &fixture.repo_path.join(ROOT_DIR).join(DATABASE),
-                ))
-                .expect("fixture's cached repository connection");
-            pool = Some(conn.get_sqlite_connection_pool().clone());
+            #[cfg(feature = "storage-sqlite")]
+            {
+                let conn = fixture
+                    ._runtime
+                    .block_on(crate::internal::db::get_db_conn_instance_for_path(
+                        &fixture.repo_path.join(ROOT_DIR).join(DATABASE),
+                    ))
+                    .expect("fixture's cached repository connection");
+                pool = Some(conn.get_sqlite_connection_pool().clone());
+            }
             assert_eq!(
                 env::current_dir()
                     .expect("fixture CWD")
@@ -9944,6 +13910,7 @@ mod repository_fixture {
         assert_eq!(env::current_dir().expect("restored CWD"), original_cwd);
         assert_eq!(keys.map(env::var_os), previous);
         assert_eq!(git_internal::hash::get_hash_kind(), HashKind::Sha256);
+        #[cfg(feature = "storage-sqlite")]
         assert!(
             pool.expect("fixture pool was acquired").is_closed(),
             "cached pool must close before cleanup"
@@ -10017,6 +13984,23 @@ mod driver {
         assert_eq!(
             result,
             BuiltinMergeOutcome::Clean(b"top\nours\ntheirs\nbottom\n".to_vec())
+        );
+
+        // M554-02: union without trailing LF inserts a separator newline
+        // between ours and theirs without adding a trailing LF after theirs.
+        let no_eof_lf = merge_bytes_with_refined_driver(
+            BuiltinMergeDriver::Union,
+            b"line1\nline2\nline3",
+            b"line1\nline2\nline3x",
+            b"line1\nline2\nline3y",
+            None,
+            ConflictStyle::Merge,
+            0,
+        )
+        .expect("union driver without trailing LF");
+        assert_eq!(
+            no_eof_lf,
+            BuiltinMergeOutcome::Clean(b"line1\nline2\nline3x\nline3y".to_vec())
         );
     }
 
@@ -10693,9 +14677,11 @@ mod tests {
             skip_hooks: false,
             signing_policy: None,
             signoff: false,
+            show_stat: None,
             rerere_autoupdate: None,
             conflicted_paths: vec!["shared.txt".into()],
             message: Some(message.clone()),
+            external_strategy: None,
             auto_merge: None,
         };
         assert_eq!(merge_commit_message(&state), message);
@@ -10860,9 +14846,11 @@ mod tests {
             skip_hooks: false,
             signing_policy: None,
             signoff: false,
+            show_stat: None,
             rerere_autoupdate: Some(false),
             conflicted_paths: Vec::new(),
             message: None,
+            external_strategy: None,
             auto_merge: None,
         };
         let mut value = serde_json::to_value(state).expect("serialize merge state");
@@ -11132,6 +15120,7 @@ mod tests {
             PullMergeError::NonFastForward {
                 current: "1111111".to_string(),
                 target: "2222222".to_string(),
+                show_advice: true,
             }
             .to_string(),
             "non-fast-forward merge refused (current 1111111, target 2222222)",
@@ -11300,6 +15289,843 @@ mod tests {
             .expect_err("both submodules diverged");
 
         assert_eq!(refusal.path, PathBuf::from("a/sub"));
+    }
+
+    #[cfg(feature = "storage-redb")]
+    #[tokio::test]
+    #[serial_test::serial(cwd, env)]
+    async fn redb_merge_rebase_cherry_pick_and_bisect_workflows() {
+        use std::path::Path;
+
+        use clap::Parser;
+        use git_internal::hash::ObjectHash;
+
+        use super::{MergeArgs, execute_safe};
+        use crate::{
+            command::{add, bisect, branch, cherry_pick, commit, init, merge_base, rebase, switch},
+            internal::{config::ConfigKv, head::Head},
+            utils::{output::OutputConfig, test::ChangeDirGuard},
+        };
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let repo_dir = tmp.path().join("merge-workflows-redb");
+        std::fs::create_dir_all(&repo_dir).expect("mkdir repo");
+        let output = OutputConfig::default();
+
+        init::execute_safe(
+            init::InitArgs::try_parse_from([
+                "init",
+                "-q",
+                "-b",
+                "main",
+                repo_dir.to_string_lossy().as_ref(),
+            ])
+            .expect("parse init"),
+            &output,
+        )
+        .await
+        .expect("init redb repo");
+
+        let _cwd = ChangeDirGuard::new(&repo_dir);
+        let dot_libra = repo_dir.join(".libra");
+        assert!(!dot_libra.join("libra.db").exists());
+
+        ConfigKv::set("user.name", "Merge Tester", false)
+            .await
+            .expect("set user.name");
+        ConfigKv::set("user.email", "merge@example.com", false)
+            .await
+            .expect("set user.email");
+
+        // Helper to write, stage, and commit a file.
+        async fn commit_file(
+            repo_dir: &Path,
+            name: &str,
+            content: &str,
+            msg: &str,
+            output: &OutputConfig,
+        ) -> ObjectHash {
+            std::fs::write(repo_dir.join(name), content).expect("write file");
+            add::execute_safe(
+                add::AddArgs::try_parse_from(["add", name]).expect("parse add"),
+                output,
+            )
+            .await
+            .expect("add file");
+            commit::execute_safe(
+                commit::CommitArgs {
+                    message: Some(msg.to_string()),
+                    ..commit::CommitArgs::default()
+                },
+                output,
+            )
+            .await
+            .expect("commit file");
+            Head::current_commit().await.expect("HEAD commit")
+        }
+
+        // Base commit c0 on main.
+        let c0 = commit_file(&repo_dir, "shared.txt", "base\n", "c0 base", &output).await;
+
+        // 1. AC1: Fast-forward merge + 3-way merge + conflict pause/abort + merge-base.
+        branch::execute_safe(
+            branch::BranchArgs::try_parse_from(["branch", "ff-branch"]).expect("parse branch"),
+            &output,
+        )
+        .await
+        .expect("branch ff-branch");
+        switch::execute_safe(
+            switch::SwitchArgs::try_parse_from(["switch", "ff-branch"]).expect("parse switch"),
+            &output,
+        )
+        .await
+        .expect("switch ff-branch");
+        let c_ff = commit_file(&repo_dir, "ff.txt", "ff\n", "c_ff", &output).await;
+        switch::execute_safe(
+            switch::SwitchArgs::try_parse_from(["switch", "main"]).expect("parse switch main"),
+            &output,
+        )
+        .await
+        .expect("switch main");
+        execute_safe(
+            MergeArgs::try_parse_from(["merge", "ff-branch"]).expect("parse ff merge"),
+            &output,
+        )
+        .await
+        .expect("fast-forward merge on redb");
+        assert_eq!(Head::current_commit().await, Some(c_ff));
+
+        // 3-way clean merge.
+        branch::execute_safe(
+            branch::BranchArgs::try_parse_from(["branch", "side"]).expect("parse branch side"),
+            &output,
+        )
+        .await
+        .expect("branch side");
+        let c_main_2 = commit_file(&repo_dir, "main_only.txt", "m\n", "main side", &output).await;
+        switch::execute_safe(
+            switch::SwitchArgs::try_parse_from(["switch", "side"]).expect("parse switch side"),
+            &output,
+        )
+        .await
+        .expect("switch side");
+        let c_side_1 = commit_file(&repo_dir, "side_only.txt", "s\n", "side work", &output).await;
+        switch::execute_safe(
+            switch::SwitchArgs::try_parse_from(["switch", "main"]).expect("parse switch main"),
+            &output,
+        )
+        .await
+        .expect("switch main");
+        merge_base::execute_safe(
+            merge_base::MergeBaseArgs::try_parse_from([
+                "merge-base",
+                &c_main_2.to_string(),
+                &c_side_1.to_string(),
+            ])
+            .expect("parse merge-base"),
+            &output,
+        )
+        .await
+        .expect("merge-base on redb");
+        execute_safe(
+            MergeArgs::try_parse_from(["merge", "side", "-m", "merge side"]).expect("parse merge"),
+            &output,
+        )
+        .await
+        .expect("3-way merge on redb");
+        assert!(repo_dir.join("side_only.txt").is_file());
+
+        // 2. AC3: Cherry-pick (clean pick + conflict pause + abort).
+        branch::execute_safe(
+            branch::BranchArgs::try_parse_from(["branch", "pick-src"]).expect("parse branch"),
+            &output,
+        )
+        .await
+        .expect("branch pick-src");
+        switch::execute_safe(
+            switch::SwitchArgs::try_parse_from(["switch", "pick-src"]).expect("parse switch"),
+            &output,
+        )
+        .await
+        .expect("switch pick-src");
+        let c_pick = commit_file(
+            &repo_dir,
+            "picked.txt",
+            "pick payload\n",
+            "pick me",
+            &output,
+        )
+        .await;
+        switch::execute_safe(
+            switch::SwitchArgs::try_parse_from(["switch", "main"]).expect("parse switch main"),
+            &output,
+        )
+        .await
+        .expect("switch main");
+        cherry_pick::execute_safe(
+            cherry_pick::CherryPickArgs::try_parse_from(["cherry-pick", &c_pick.to_string()])
+                .expect("parse cherry-pick"),
+            &output,
+        )
+        .await
+        .expect("cherry-pick on redb");
+        assert!(repo_dir.join("picked.txt").is_file());
+
+        // 3. AC2: Rebase (clean replay + conflict pause + --continue + --abort).
+        branch::execute_safe(
+            branch::BranchArgs::try_parse_from(["branch", "reb-topic"]).expect("parse branch"),
+            &output,
+        )
+        .await
+        .expect("branch reb-topic");
+        let _c_main_reb = commit_file(
+            &repo_dir,
+            "shared.txt",
+            "main-change\n",
+            "main edit",
+            &output,
+        )
+        .await;
+        switch::execute_safe(
+            switch::SwitchArgs::try_parse_from(["switch", "reb-topic"]).expect("parse switch"),
+            &output,
+        )
+        .await
+        .expect("switch reb-topic");
+        let _c_topic_clean = commit_file(
+            &repo_dir,
+            "topic_clean.txt",
+            "clean\n",
+            "topic clean",
+            &output,
+        )
+        .await;
+        let _c_topic_conflict = commit_file(
+            &repo_dir,
+            "shared.txt",
+            "topic-conflict\n",
+            "topic conflict",
+            &output,
+        )
+        .await;
+
+        // Rebase onto main should pause with conflict on shared.txt.
+        let reb_res = rebase::execute_safe(
+            rebase::RebaseArgs::try_parse_from(["rebase", "main"]).expect("parse rebase"),
+            &output,
+        )
+        .await;
+        assert!(reb_res.is_err(), "rebase must pause on conflict");
+        // Resolve conflict and `--continue`.
+        std::fs::write(repo_dir.join("shared.txt"), "resolved\n").expect("resolve shared.txt");
+        add::execute_safe(
+            add::AddArgs::try_parse_from(["add", "shared.txt"]).expect("parse add resolved"),
+            &output,
+        )
+        .await
+        .expect("add resolved");
+        rebase::execute_safe(
+            rebase::RebaseArgs::try_parse_from(["rebase", "--continue"])
+                .expect("parse rebase --continue"),
+            &output,
+        )
+        .await
+        .expect("rebase --continue on redb");
+        assert_eq!(
+            std::fs::read_to_string(repo_dir.join("shared.txt")).expect("read shared.txt"),
+            "resolved\n"
+        );
+
+        // 4. AC4: Bisect `start` / `bad` / `good` / `reset` roundtrip on Redb.
+        switch::execute_safe(
+            switch::SwitchArgs::try_parse_from(["switch", "main"]).expect("parse switch main"),
+            &output,
+        )
+        .await
+        .expect("switch main");
+        let bad_tip = Head::current_commit().await.expect("main tip");
+        bisect::execute_safe(
+            crate::cli::Bisect::Start {
+                bad: Some(bad_tip.to_string()),
+                good: vec![c0.to_string()],
+                good_opt: None,
+                first_parent: false,
+                term_old: Vec::new(),
+                term_new: Vec::new(),
+            },
+            &output,
+        )
+        .await
+        .expect("bisect start on redb");
+        assert!(
+            bisect::BisectState::has_state()
+                .await
+                .expect("bisect has_state")
+        );
+        bisect::execute_safe(crate::cli::Bisect::Reset { rev: None }, &output)
+            .await
+            .expect("bisect reset on redb");
+        assert!(
+            !bisect::BisectState::has_state()
+                .await
+                .expect("bisect cleared after reset")
+        );
+        assert_eq!(Head::current_commit().await, Some(bad_tip));
+
+        assert!(
+            !dot_libra.join("libra.db").exists(),
+            "merge/rebase/cherry-pick/bisect on Redb must never create libra.db"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // issues/974 I974-01: target classification unit tests (AC1-AC4, AC24, AC35)
+    // -----------------------------------------------------------------------
+
+    async fn setup_classification_repo() -> Result<
+        (
+            tempfile::TempDir,
+            crate::utils::test::ChangeDirGuard,
+            ObjectHash,
+        ),
+        String,
+    > {
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        crate::utils::test::setup_with_new_libra_in(dir.path()).await;
+        let guard = crate::utils::test::ChangeDirGuard::new(dir.path());
+        crate::internal::config::ConfigKv::set("user.name", "Tester", false)
+            .await
+            .map_err(|e| e.to_string())?;
+        crate::internal::config::ConfigKv::set("user.email", "tester@example.com", false)
+            .await
+            .map_err(|e| e.to_string())?;
+        let blob = Blob::from_content("hello\n");
+        save_object(&blob, &blob.id).map_err(|e| e.to_string())?;
+        let tree =
+            Tree::from_tree_items(vec![git_internal::internal::object::tree::TreeItem::new(
+                TreeItemMode::Blob,
+                blob.id,
+                "a.txt".to_string(),
+            )])
+            .map_err(|e| e.to_string())?;
+        save_object(&tree, &tree.id).map_err(|e| e.to_string())?;
+        let sig = git_internal::internal::object::signature::Signature::new(
+            git_internal::internal::object::signature::SignatureType::Author,
+            "Tester".to_string(),
+            "tester@example.com".to_string(),
+        );
+        let commit = Commit::new(sig.clone(), sig, tree.id, vec![], "init\n");
+        save_object(&commit, &commit.id).map_err(|e| e.to_string())?;
+        Branch::update_branch("main", &commit.id.to_string(), None)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok((dir, guard, commit.id))
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(cwd, env, hash_kind)]
+    async fn classify_local_branch_target() -> Result<(), String> {
+        let (_dir, _guard, commit_id) = setup_classification_repo().await?;
+        Branch::update_branch("side", &commit_id.to_string(), None)
+            .await
+            .map_err(|e| e.to_string())?;
+        let resolved = resolve_merge_target("side")
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(resolved.kind, MergeTargetKind::Branch);
+        assert_eq!(resolved.name, "side");
+        assert_eq!(resolved.oid, commit_id);
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(cwd, env, hash_kind)]
+    async fn classify_tag_target() -> Result<(), String> {
+        let (_dir, _guard, commit_id) = setup_classification_repo().await?;
+        crate::internal::tag::create("v1", None, false, false)
+            .await
+            .map_err(|e| format!("{e:?}"))?;
+        let resolved = resolve_merge_target("v1")
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(resolved.kind, MergeTargetKind::Tag);
+        assert_eq!(resolved.name, "v1");
+        assert_eq!(resolved.oid, commit_id);
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(cwd, env, hash_kind)]
+    async fn classify_remote_tracking_target() -> Result<(), String> {
+        let (_dir, _guard, commit_id) = setup_classification_repo().await?;
+        Branch::update_branch(
+            "refs/remotes/origin/x",
+            &commit_id.to_string(),
+            Some("origin"),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        let resolved = resolve_merge_target("refs/remotes/origin/x")
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(
+            resolved.kind,
+            MergeTargetKind::RemoteTracking {
+                remote: "origin".to_string()
+            }
+        );
+        assert_eq!(resolved.name, "origin/x");
+        assert_eq!(resolved.oid, commit_id);
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(cwd, env, hash_kind)]
+    async fn classify_raw_oid_target() -> Result<(), String> {
+        let (_dir, _guard, commit_id) = setup_classification_repo().await?;
+        let hex = commit_id.to_string();
+        let resolved = resolve_merge_target(&hex)
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(resolved.kind, MergeTargetKind::Commit);
+        assert_eq!(resolved.name, hex);
+        assert_eq!(resolved.oid, commit_id);
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(cwd, env, hash_kind)]
+    async fn classify_dwim_order_branch_first() -> Result<(), String> {
+        let (_dir, _guard, commit_id) = setup_classification_repo().await?;
+        Branch::update_branch("ambig", &commit_id.to_string(), None)
+            .await
+            .map_err(|e| e.to_string())?;
+        crate::internal::tag::create("ambig", None, false, false)
+            .await
+            .map_err(|e| format!("{e:?}"))?;
+        let resolved = resolve_merge_target("ambig")
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(
+            resolved.kind,
+            MergeTargetKind::Branch,
+            "branch-first DWIM must classify ambiguous name as Branch"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(cwd, env, hash_kind)]
+    async fn classify_remote_short_name() -> Result<(), String> {
+        let (_dir, _guard, commit_id) = setup_classification_repo().await?;
+        Branch::update_branch(
+            "refs/remotes/origin/x",
+            &commit_id.to_string(),
+            Some("origin"),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        let resolved = resolve_merge_target("origin/x")
+            .await
+            .map_err(|e| e.to_string())?;
+        assert_eq!(
+            resolved.kind,
+            MergeTargetKind::RemoteTracking {
+                remote: "origin".to_string()
+            }
+        );
+        assert_eq!(resolved.name, "origin/x");
+        assert_eq!(resolved.oid, commit_id);
+        Ok(())
+    }
+
+    // ------------------------------------------------------------------------
+    // Issue #978 (I978-01) & Issue #984 (I984-01): mergeOptions & --no-squash
+    // ------------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn merge_options_ignore_other_branch() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let repo_dir = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo_dir).expect("mkdir repo");
+        crate::command::init::execute_safe(
+            crate::command::init::InitArgs::try_parse_from([
+                "init",
+                "-q",
+                "--vault",
+                "false",
+                "-b",
+                "main",
+                repo_dir.to_string_lossy().as_ref(),
+            ])
+            .expect("parse InitArgs"),
+            &OutputConfig::default(),
+        )
+        .await
+        .expect("init repo");
+        let _cwd = crate::utils::test::ChangeDirGuard::new(&repo_dir);
+        crate::internal::config::ConfigKv::set(
+            "branch.other.mergeOptions",
+            "--no-ff --squash",
+            false,
+        )
+        .await
+        .expect("set other branch mergeOptions");
+        let mut args = MergeArgs::try_parse_from(["merge", "left"]).expect("parse MergeArgs");
+        apply_branch_merge_options(&mut args, "main")
+            .await
+            .expect("apply for main");
+        assert!(!args.no_ff, "other branch --no-ff must not apply to main");
+        assert!(!args.squash, "other branch --squash must not apply to main");
+    }
+
+    #[test]
+    fn merge_args_has_no_squash_default_false() {
+        let args = MergeArgs::try_parse_from(["merge", "left"]).expect("parse");
+        assert!(!args.no_squash);
+        assert!(!args.squash);
+    }
+
+    #[test]
+    fn squash_flag_sets_squash() {
+        let args = MergeArgs::try_parse_from(["merge", "--squash", "left"]).expect("parse");
+        assert!(args.squash);
+        assert!(!args.no_squash);
+    }
+
+    #[test]
+    fn no_squash_flag_clears_squash() {
+        let args = MergeArgs::try_parse_from(["merge", "--no-squash", "left"]).expect("parse");
+        assert!(!args.squash);
+        assert!(args.no_squash);
+    }
+
+    #[test]
+    fn squash_then_no_squash_last_wins() {
+        let args =
+            MergeArgs::try_parse_from(["merge", "--squash", "--no-squash", "left"]).expect("parse");
+        assert!(!args.squash);
+        assert!(args.no_squash);
+    }
+
+    #[test]
+    fn no_squash_then_squash_last_wins() {
+        let args =
+            MergeArgs::try_parse_from(["merge", "--no-squash", "--squash", "left"]).expect("parse");
+        assert!(args.squash);
+        assert!(!args.no_squash);
+    }
+
+    #[test]
+    fn no_squash_conflicts_with_continue() {
+        assert!(MergeArgs::try_parse_from(["merge", "--no-squash", "--continue"]).is_err());
+    }
+
+    #[test]
+    fn no_squash_conflicts_with_abort() {
+        assert!(MergeArgs::try_parse_from(["merge", "--no-squash", "--abort"]).is_err());
+    }
+
+    #[test]
+    fn no_squash_conflicts_with_no_commit() {
+        assert!(
+            MergeArgs::try_parse_from(["merge", "--no-squash", "--no-commit", "left"]).is_err()
+        );
+    }
+
+    #[test]
+    fn no_squash_conflicts_with_dry_run() {
+        assert!(MergeArgs::try_parse_from(["merge", "--no-squash", "--dry-run", "left"]).is_err());
+    }
+
+    #[test]
+    fn no_squash_conflicts_with_restart() {
+        assert!(MergeArgs::try_parse_from(["merge", "--no-squash", "--restart"]).is_err());
+    }
+
+    #[test]
+    fn no_squash_conflicts_with_quit() {
+        assert!(MergeArgs::try_parse_from(["merge", "--no-squash", "--quit"]).is_err());
+    }
+
+    #[test]
+    fn no_squash_conflicts_with_gpg_sign() {
+        assert!(MergeArgs::try_parse_from(["merge", "--no-squash", "--gpg-sign", "left"]).is_err());
+        assert!(MergeArgs::try_parse_from(["merge", "--no-squash", "-S", "left"]).is_err());
+    }
+
+    #[test]
+    fn no_squash_conflicts_with_no_gpg_sign() {
+        assert!(
+            MergeArgs::try_parse_from(["merge", "--no-squash", "--no-gpg-sign", "left"]).is_err()
+        );
+    }
+
+    #[test]
+    fn no_squash_conflicts_with_signoff() {
+        assert!(MergeArgs::try_parse_from(["merge", "--no-squash", "--signoff", "left"]).is_err());
+    }
+
+    #[test]
+    fn no_signoff_last_option_wins_and_conflicts_match_signoff() {
+        let off_last = MergeArgs::try_parse_from(["merge", "--signoff", "--no-signoff", "left"])
+            .expect("parse --signoff --no-signoff");
+        assert!(!off_last.signoff);
+        assert!(off_last.no_signoff);
+
+        let on_last = MergeArgs::try_parse_from(["merge", "--no-signoff", "--signoff", "left"])
+            .expect("parse --no-signoff --signoff");
+        assert!(on_last.signoff);
+        assert!(!on_last.no_signoff);
+
+        let with_continue = MergeArgs::try_parse_from(["merge", "--continue", "--no-signoff"])
+            .expect("parse --continue --no-signoff");
+        assert!(with_continue.continue_merge);
+        assert!(with_continue.no_signoff);
+
+        for invalid in [
+            vec!["merge", "--no-signoff", "--abort"],
+            vec!["merge", "--no-signoff", "--restart"],
+            vec!["merge", "--no-signoff", "--squash", "left"],
+            vec!["merge", "--no-signoff", "--no-squash", "left"],
+            vec!["merge", "--no-signoff", "--dry-run", "left"],
+            vec!["merge", "--no-signoff", "--quit"],
+        ] {
+            assert!(
+                MergeArgs::try_parse_from(invalid.clone()).is_err(),
+                "expected clap conflict for {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn merge_branch_options_signoff_and_stat_cli_precedence() {
+        // CLI --no-signoff overrides configured --signoff.
+        let mut args =
+            MergeArgs::try_parse_from(["merge", "--no-signoff", "left"]).expect("cli args");
+        let cfg = MergeArgs::try_parse_from(["merge", "--signoff"]).expect("cfg args");
+        merge_branch_options_into_args(&mut args, cfg).expect("merge options");
+        assert!(!args.signoff);
+        assert!(args.no_signoff);
+
+        // Configured --signoff applies when CLI specifies neither.
+        let mut args = MergeArgs::try_parse_from(["merge", "left"]).expect("cli args");
+        let cfg = MergeArgs::try_parse_from(["merge", "--signoff"]).expect("cfg args");
+        merge_branch_options_into_args(&mut args, cfg).expect("merge options");
+        assert!(args.signoff);
+        assert!(!args.no_signoff);
+
+        // CLI -n overrides configured --stat and -v.
+        let mut args = MergeArgs::try_parse_from(["merge", "-n", "left"]).expect("cli args");
+        let cfg = MergeArgs::try_parse_from(["merge", "--stat", "-v"]).expect("cfg args");
+        merge_branch_options_into_args(&mut args, cfg).expect("merge options");
+        assert!(!args.stat);
+        assert!(args.no_stat);
+
+        // CLI --stat overrides configured -n.
+        let mut args = MergeArgs::try_parse_from(["merge", "--stat", "left"]).expect("cli args");
+        let cfg = MergeArgs::try_parse_from(["merge", "-n"]).expect("cfg args");
+        merge_branch_options_into_args(&mut args, cfg).expect("merge options");
+        assert!(args.stat);
+        assert!(!args.no_stat);
+    }
+
+    #[test]
+    fn validate_effective_merge_args_rejects_invalid_into_name() {
+        for bad in ["", "   ", "bad\nname", "bad\rname", "bad\0name"] {
+            let args = MergeArgs::try_parse_from(["merge", "--into-name", bad, "left"])
+                .expect("clap accepts raw string");
+            let err = validate_effective_merge_args(&args).expect_err("must reject invalid name");
+            assert!(matches!(err, MergeError::InvalidOptions(_)), "{err}");
+        }
+    }
+
+    /// CS-03d AC8 (#783) + MP2-12 (#1004): `verify_merge_commit_signature`
+    /// rejects a commit signed by an imported but untrusted GPG key (ownertrust
+    /// undefined) with `MergeError::UntrustedMergeSignature` and Git's
+    /// `has an untrusted GPG signature, allegedly by` wording.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial(cwd, env)]
+    async fn verify_merge_signature_rejects_untrusted_gpg_program() {
+        use std::{io::Write, os::unix::fs::PermissionsExt};
+
+        use git_internal::internal::object::{ObjectTrait, types::ObjectType};
+
+        let has_gpg = std::process::Command::new("sh")
+            .args(["-c", "command -v gpg >/dev/null 2>&1"])
+            .status()
+            .is_ok_and(|s| s.success());
+        assert!(has_gpg, "required host tool 'gpg' is not installed");
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let repo_dir = tmp.path().join("repo");
+        let home_dir = tmp.path().join("home");
+        std::fs::create_dir_all(&repo_dir).expect("mkdir repo");
+        std::fs::create_dir_all(&home_dir).expect("mkdir home");
+        let global_db = home_dir.join(".libra").join("config.db");
+        let system_db = home_dir.join(".libra").join("system-config.db");
+
+        let _home_guard = crate::utils::test::ScopedEnvVar::set("HOME", &home_dir);
+        let _global_guard =
+            crate::utils::test::ScopedEnvVar::set("LIBRA_CONFIG_GLOBAL_DB", &global_db);
+        let _system_guard =
+            crate::utils::test::ScopedEnvVar::set("LIBRA_CONFIG_SYSTEM_DB", &system_db);
+
+        crate::command::init::execute_safe(
+            crate::command::init::InitArgs::try_parse_from([
+                "init",
+                "-q",
+                "--vault",
+                "false",
+                "-b",
+                "main",
+                repo_dir.to_string_lossy().as_ref(),
+            ])
+            .expect("parse InitArgs"),
+            &OutputConfig::default(),
+        )
+        .await
+        .expect("init repo");
+        let _cwd_guard = crate::utils::test::ChangeDirGuard::new(&repo_dir);
+
+        let gnupg_home = tmp.path().join("gnupg");
+        std::fs::create_dir_all(&gnupg_home).expect("mkdir gnupg");
+        std::fs::set_permissions(&gnupg_home, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod gnupg");
+        std::fs::write(gnupg_home.join("gpg.conf"), "trust-model direct\n")
+            .expect("write gpg.conf");
+        let _gnupg_guard = crate::utils::test::ScopedEnvVar::set("GNUPGHOME", &gnupg_home);
+
+        let gen_out = std::process::Command::new("gpg")
+            .args([
+                "--batch",
+                "--passphrase",
+                "",
+                "--quick-generate-key",
+                "Untrusted U <u@example.com>",
+                "default",
+                "default",
+                "never",
+            ])
+            .env("GNUPGHOME", &gnupg_home)
+            .output()
+            .expect("gpg keygen U");
+        assert!(gen_out.status.success(), "gpg keygen U failed");
+
+        let fpr_out = std::process::Command::new("gpg")
+            .args(["--with-colons", "--fingerprint", "u@example.com"])
+            .env("GNUPGHOME", &gnupg_home)
+            .output()
+            .expect("gpg fingerprint U");
+        assert!(fpr_out.status.success(), "gpg fingerprint U failed");
+        let fpr = String::from_utf8_lossy(&fpr_out.stdout)
+            .lines()
+            .find_map(|line| {
+                let cols: Vec<&str> = line.split(':').collect();
+                (cols.first() == Some(&"fpr") && cols.len() > 9).then(|| cols[9].to_string())
+            })
+            .expect("parse fingerprint U");
+
+        // Set ownertrust to 2 (undefined / untrusted).
+        let mut trust_child = std::process::Command::new("gpg")
+            .args(["--import-ownertrust"])
+            .env("GNUPGHOME", &gnupg_home)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn gpg import-ownertrust");
+        if let Some(mut stdin) = trust_child.stdin.take() {
+            stdin
+                .write_all(format!("{fpr}:2:\n").as_bytes())
+                .expect("write ownertrust 2");
+        }
+        let trust_out = trust_child.wait_with_output().expect("wait ownertrust");
+        assert!(trust_out.status.success(), "gpg import-ownertrust failed");
+
+        let empty_tree = ObjectHash::from_type_and_data(ObjectType::Tree, &[]);
+        let payload = format!(
+            "tree {empty_tree}\nauthor U <u@example.com> 1700000000 +0000\ncommitter U <u@example.com> 1700000000 +0000\n\nuntrusted commit\n"
+        );
+        let mut sign_child = std::process::Command::new("gpg")
+            .args(["--status-fd=2", "-bsau", &fpr])
+            .env("GNUPGHOME", &gnupg_home)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn gpg sign");
+        if let Some(mut stdin) = sign_child.stdin.take() {
+            stdin.write_all(payload.as_bytes()).expect("write payload");
+        }
+        let sign_out = sign_child.wait_with_output().expect("wait gpg sign");
+        assert!(sign_out.status.success(), "gpg sign failed");
+        let sig_str = String::from_utf8(sign_out.stdout).expect("utf8 sig");
+        let mut gpgsig = String::from("gpgsig ");
+        for (i, line) in sig_str.trim_end_matches(['\r', '\n']).lines().enumerate() {
+            if i > 0 {
+                gpgsig.push_str("\n ");
+            }
+            gpgsig.push_str(line);
+        }
+        let raw = format!(
+            "tree {empty_tree}\nauthor U <u@example.com> 1700000000 +0000\ncommitter U <u@example.com> 1700000000 +0000\n{gpgsig}\n\nuntrusted commit\n"
+        )
+        .into_bytes();
+        let oid = ObjectHash::from_type_and_data(ObjectType::Commit, &raw);
+        let commit_z = Commit::from_bytes(&raw, oid).expect("parse untrusted commit Z");
+
+        crate::internal::config::ConfigKv::set("gpg.program", "gpg", false)
+            .await
+            .expect("set gpg.program=gpg");
+
+        let err = verify_merge_commit_signature(&commit_z)
+            .await
+            .expect_err("untrusted GPG commit Z must be rejected");
+        assert!(
+            matches!(err, MergeError::UntrustedMergeSignature { .. }),
+            "expected UntrustedMergeSignature for untrusted commit Z, got {err:?}"
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.contains("has an untrusted GPG signature, allegedly by"),
+            "expected untrusted GPG diagnostic, got: {msg}"
+        );
+        assert!(
+            msg.contains("Untrusted U <u@example.com>"),
+            "expected signer identity in untrusted GPG diagnostic, got: {msg}"
+        );
+    }
+
+    #[test]
+    fn map_remote_ref_via_fetch_specs_handles_wildcards_exact_and_negations() {
+        let default_specs = vec!["+refs/heads/*:refs/remotes/origin/*".to_string()];
+        assert_eq!(
+            map_remote_ref_via_fetch_specs("refs/heads/main", &default_specs),
+            Some("refs/remotes/origin/main".to_string())
+        );
+        assert_eq!(
+            map_remote_ref_via_fetch_specs("refs/heads/feature/x", &default_specs),
+            Some("refs/remotes/origin/feature/x".to_string())
+        );
+        let custom_specs = vec![
+            "^refs/heads/ignored".to_string(),
+            "refs/heads/release:refs/remotes/custom/rel".to_string(),
+            "+refs/heads/*:refs/remotes/custom/*".to_string(),
+        ];
+        assert_eq!(
+            map_remote_ref_via_fetch_specs("refs/heads/release", &custom_specs),
+            Some("refs/remotes/custom/rel".to_string())
+        );
+        assert_eq!(
+            map_remote_ref_via_fetch_specs("refs/heads/main", &custom_specs),
+            Some("refs/remotes/custom/main".to_string())
+        );
+        assert_eq!(
+            map_remote_ref_via_fetch_specs("refs/tags/v1", &default_specs),
+            None
+        );
     }
 }
 
@@ -13859,6 +18685,7 @@ mod df {
                 modify_delete: true,
                 base_file: Some(b),
                 file: f,
+                content_conflict: None,
             } if b == base && f == ours
         ));
         let occupied = df_occupied_names(&[], &merged, &conflicts);
@@ -13954,6 +18781,7 @@ mod df {
                 file_side: MergeSide::Ours,
                 base_file: None,
                 modify_delete: false,
+                content_conflict: None,
             },
         )];
         let occupied = df_occupied_names(&[], &merged, &conflicts);
@@ -14008,6 +18836,148 @@ mod df {
         assert_eq!(conflicts.len(), N);
         assert_eq!(delta, N as isize);
         assert_eq!(merged.len(), N, "only the leaves remain");
+    }
+
+    /// Wave-V Finding #15: `remove_prefix_files` strips file entries that are
+    /// strict directory ancestors of another entry in O(total path components)
+    /// time rather than an O(N²) nested scan, while keeping non-prefix siblings
+    /// (e.g. `d0` vs `d00`, `foo` vs `foobar`) intact.
+    #[test]
+    fn remove_prefix_files_scales_linearly_and_preserves_non_prefix_siblings() {
+        const N: usize = 3000;
+        let leaf_entry = file("leaf\n");
+        let mut merged = HashMap::with_capacity(N * 5);
+        for i in 0..N {
+            merged.insert(PathBuf::from(format!("d{i}")), leaf_entry);
+            merged.insert(PathBuf::from(format!("d{i}/sub")), leaf_entry);
+            merged.insert(PathBuf::from(format!("d{i}/sub/leaf.txt")), leaf_entry);
+            merged.insert(PathBuf::from(format!("d{i}extra")), leaf_entry);
+            merged.insert(PathBuf::from(format!("d{i}_sibling")), leaf_entry);
+        }
+
+        remove_prefix_files(&mut merged);
+
+        assert_eq!(merged.len(), N * 3);
+        for i in 0..N {
+            assert!(!merged.contains_key(Path::new(&format!("d{i}"))));
+            assert!(!merged.contains_key(Path::new(&format!("d{i}/sub"))));
+            assert!(merged.contains_key(Path::new(&format!("d{i}/sub/leaf.txt"))));
+            assert!(merged.contains_key(Path::new(&format!("d{i}extra"))));
+            assert!(merged.contains_key(Path::new(&format!("d{i}_sibling"))));
+        }
+    }
+
+    /// Wave-V Finding #15: forced rename/delete conflict D/F relocation runs in
+    /// linear time across thousands of merged paths and preserves stage 1+2
+    /// `FileDirectory` semantics (`CSR-21`) as well as dry-run filtering.
+    #[test]
+    fn apply_forced_rename_conflicts_scales_linearly_and_relocates_df() {
+        const N: usize = 2000;
+        let mut base = HashMap::with_capacity(N);
+        let mut ours = HashMap::with_capacity(N);
+        let theirs = HashMap::new();
+        let mut merged = HashMap::with_capacity(N * 2);
+        let mut forced = Vec::with_capacity(N * 2);
+
+        for i in 0..N {
+            let base_entry = file(&format!("base-{i}\n"));
+            let our_entry = file(&format!("ours-{i}\n"));
+            let dir_path = PathBuf::from(format!("destdir_{i}"));
+            let child_path = PathBuf::from(format!("destdir_{i}/child.txt"));
+            let plain_path = PathBuf::from(format!("plain_{i}"));
+
+            base.insert(dir_path.clone(), base_entry);
+            ours.insert(dir_path.clone(), our_entry);
+            merged.insert(child_path, file("child\n"));
+            merged.insert(plain_path.clone(), our_entry);
+
+            forced.push((
+                dir_path,
+                ConflictKind::OursModifiedTheirsDeleted {
+                    ours: our_entry.hash,
+                },
+            ));
+            forced.push((
+                plain_path,
+                ConflictKind::OursModifiedTheirsDeleted {
+                    ours: our_entry.hash,
+                },
+            ));
+            forced.push((
+                PathBuf::from(format!("src_{i}")),
+                ConflictKind::RenameSourceOnly { entry: base_entry },
+            ));
+        }
+
+        let mut conflicts = Vec::new();
+        apply_forced_rename_conflicts(
+            &forced,
+            true,
+            &base,
+            &ours,
+            &theirs,
+            &mut merged,
+            &mut conflicts,
+        );
+
+        assert_eq!(conflicts.len(), N * 2);
+        assert_eq!(merged.len(), N, "all surviving child files stay in merged");
+
+        let df_count = conflicts
+            .iter()
+            .filter(|(p, kind)| {
+                p.to_string_lossy().starts_with("destdir_")
+                    && matches!(
+                        kind,
+                        ConflictKind::FileDirectory {
+                            file_side: MergeSide::Ours,
+                            base_file: Some(_),
+                            modify_delete: true,
+                            ..
+                        }
+                    )
+            })
+            .count();
+        assert_eq!(df_count, N);
+
+        let plain_count = conflicts
+            .iter()
+            .filter(|(p, kind)| {
+                p.to_string_lossy().starts_with("plain_")
+                    && matches!(kind, ConflictKind::OursModifiedTheirsDeleted { .. })
+            })
+            .count();
+        assert_eq!(plain_count, N);
+    }
+
+    /// Wave-V Finding #15: non-colliding D/F candidates prune empty-directory
+    /// markers beneath them via sorted range lookup without rescanning `merged`.
+    #[test]
+    fn resolve_df_conflicts_non_colliding_pruning_scales_linearly() {
+        const N: usize = 3000;
+        let mut merged = HashMap::with_capacity(N * 2);
+        let mut candidates = Vec::with_capacity(N);
+        for i in 0..N {
+            let entry = file(&format!("keep-{i}\n"));
+            merged.insert(PathBuf::from(format!("f{i}")), entry);
+            merged.insert(PathBuf::from(format!("f{i}/empty")), marker(i as u8));
+            candidates.push(DfCandidate {
+                path: PathBuf::from(format!("f{i}")),
+                file_side: MergeSide::Ours,
+                file: entry,
+                base_file: None,
+                base_present: true,
+            });
+        }
+        let mut conflicts = Vec::new();
+        let delta = resolve(&mut merged, &mut conflicts, candidates);
+        assert_eq!(delta, 0);
+        assert!(conflicts.is_empty());
+        assert_eq!(merged.len(), N);
+        for i in 0..N {
+            assert!(merged.contains_key(Path::new(&format!("f{i}"))));
+            assert!(!merged.contains_key(Path::new(&format!("f{i}/empty"))));
+        }
     }
 
     /// The post-pass moves a file only when the directory is in the way, and
@@ -14183,8 +19153,11 @@ mod rename_conflict {
             "both destinations are conflicts the ordinary match must not decide: {forced_paths:?}"
         );
         assert!(
-            !forced_paths.contains(&Path::new("old")),
-            "the source is not a conflict: {forced_paths:?}"
+            forced.iter().any(|(path, kind)| {
+                path == Path::new("old")
+                    && matches!(kind, ConflictKind::RenameSourceOnly { entry } if *entry == base_entry)
+            }),
+            "the source stays at stage 1 via RenameSourceOnly: {forced:?}"
         );
         assert!(matches!(
             notes.as_slice(),
@@ -14264,5 +19237,326 @@ mod rename_conflict {
             notes.is_empty(),
             "Git prints no rename line for a type change: {notes:?}"
         );
+    }
+
+    /// MP2-20: verify `RequestedMergeStrategy` clap parsing and in-process
+    /// multi-`-s` external strategy fallback chains directly through
+    /// `MergeArgs::try_parse_from` + `execute_safe` (independent of the
+    /// coordinator's `src/cli.rs` join-pass cleanup).
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial(cwd, env, hash_kind)]
+    async fn mp2_20_external_strategy_cli_parse_and_chain_fallback() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let bin = tempfile::tempdir().expect("tempdir bin");
+        let fail2 = bin.path().join("git-merge-fail2");
+        fs::write(&fail2, "#!/bin/sh\necho broken > shared.txt\nexit 2\n").expect("write fail2");
+        fs::set_permissions(&fail2, fs::Permissions::from_mode(0o755)).expect("chmod fail2");
+
+        let fail2b = bin.path().join("git-merge-fail2b");
+        fs::write(&fail2b, "#!/bin/sh\nexit 2\n").expect("write fail2b");
+        fs::set_permissions(&fail2b, fs::Permissions::from_mode(0o755)).expect("chmod fail2b");
+
+        let prev_path = std::env::var_os("PATH");
+        let combined_path = format!(
+            "{}:{}",
+            bin.path().display(),
+            prev_path
+                .as_deref()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default()
+        );
+        // SAFETY: serialized via `#[serial_test::serial(cwd, env, hash_kind)]`.
+        unsafe { std::env::set_var("PATH", &combined_path) };
+
+        let parsed = <super::MergeArgs as clap::Parser>::try_parse_from([
+            "merge", "-s", "fail2", "-s", "ours", "topic",
+        ])
+        .expect("parse multi-strategy with external strategy");
+        assert_eq!(
+            parsed.strategy,
+            vec![
+                super::RequestedMergeStrategy::External("fail2".to_string()),
+                super::RequestedMergeStrategy::Builtin(super::MergeStrategy::Ours),
+            ]
+        );
+
+        let missing = <super::MergeArgs as clap::Parser>::try_parse_from([
+            "merge",
+            "-s",
+            "nonexistent_strat_xyz",
+            "-s",
+            "ours",
+            "topic",
+        ]);
+        assert!(
+            missing
+                .unwrap_err()
+                .to_string()
+                .contains("Could not find merge strategy 'nonexistent_strat_xyz'."),
+            "missing strategy must report Git diagnostic"
+        );
+
+        // Execute `-s fail2 -s ours` in-process on a diverged repository.
+        let repo = tempfile::tempdir().expect("tempdir repo");
+        let _cwd = crate::utils::test::ChangeDirGuard::new(repo.path());
+        crate::command::init::execute_safe(
+            <crate::command::init::InitArgs as clap::Parser>::try_parse_from(["init"])
+                .expect("init args"),
+            &crate::utils::output::OutputConfig {
+                quiet: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("init repo");
+        crate::internal::config::ConfigKv::set("user.name", "Test User", false)
+            .await
+            .expect("user.name");
+        crate::internal::config::ConfigKv::set("user.email", "test@example.com", false)
+            .await
+            .expect("user.email");
+        let quiet = crate::utils::output::OutputConfig {
+            quiet: true,
+            ..Default::default()
+        };
+
+        fs::write(repo.path().join("shared.txt"), "base\n").expect("write base");
+        crate::command::add::execute_safe(
+            <crate::command::add::AddArgs as clap::Parser>::try_parse_from(["add", "shared.txt"])
+                .expect("add args"),
+            &quiet,
+        )
+        .await
+        .expect("add base");
+        crate::command::commit::execute_safe(
+            <crate::command::commit::CommitArgs as clap::Parser>::try_parse_from([
+                "commit",
+                "-m",
+                "base",
+                "--no-verify",
+            ])
+            .expect("commit args"),
+            &quiet,
+        )
+        .await
+        .expect("commit base");
+
+        crate::command::branch::execute_safe(
+            <crate::command::branch::BranchArgs as clap::Parser>::try_parse_from([
+                "branch", "topic",
+            ])
+            .expect("branch args"),
+            &quiet,
+        )
+        .await
+        .expect("branch topic");
+
+        fs::write(repo.path().join("shared.txt"), "ours\n").expect("write ours");
+        crate::command::add::execute_safe(
+            <crate::command::add::AddArgs as clap::Parser>::try_parse_from(["add", "shared.txt"])
+                .expect("add args"),
+            &quiet,
+        )
+        .await
+        .expect("add ours");
+        crate::command::commit::execute_safe(
+            <crate::command::commit::CommitArgs as clap::Parser>::try_parse_from([
+                "commit",
+                "-m",
+                "ours",
+                "--no-verify",
+            ])
+            .expect("commit args"),
+            &quiet,
+        )
+        .await
+        .expect("commit ours");
+        let main_before = crate::internal::head::Head::current_commit()
+            .await
+            .expect("main head");
+
+        crate::command::switch::execute_safe(
+            <crate::command::switch::SwitchArgs as clap::Parser>::try_parse_from([
+                "switch", "topic",
+            ])
+            .expect("switch args"),
+            &quiet,
+        )
+        .await
+        .expect("switch topic");
+        fs::write(repo.path().join("shared.txt"), "theirs\n").expect("write theirs");
+        crate::command::add::execute_safe(
+            <crate::command::add::AddArgs as clap::Parser>::try_parse_from(["add", "shared.txt"])
+                .expect("add args"),
+            &quiet,
+        )
+        .await
+        .expect("add theirs");
+        crate::command::commit::execute_safe(
+            <crate::command::commit::CommitArgs as clap::Parser>::try_parse_from([
+                "commit",
+                "-m",
+                "theirs",
+                "--no-verify",
+            ])
+            .expect("commit args"),
+            &quiet,
+        )
+        .await
+        .expect("commit theirs");
+
+        crate::command::switch::execute_safe(
+            <crate::command::switch::SwitchArgs as clap::Parser>::try_parse_from([
+                "switch", "main",
+            ])
+            .expect("switch main"),
+            &quiet,
+        )
+        .await
+        .expect("switch main");
+
+        // All-unhandled chain returns exit 2 ("No merge strategy handled the merge.").
+        let err = super::execute_safe(
+            <super::MergeArgs as clap::Parser>::try_parse_from([
+                "merge", "-s", "fail2", "-s", "fail2b", "topic",
+            ])
+            .expect("parse all-unhandled"),
+            &quiet,
+        )
+        .await
+        .expect_err("all-unhandled chain must fail");
+        assert_eq!(err.exit_code(), 2);
+        assert!(
+            err.render()
+                .contains("No merge strategy handled the merge."),
+            "{}",
+            err.render()
+        );
+        assert_eq!(
+            fs::read_to_string(repo.path().join("shared.txt")).expect("read shared.txt"),
+            "ours\n",
+            "failed external strategy edits must be rewound to pristine HEAD"
+        );
+        assert_eq!(
+            crate::internal::head::Head::current_commit()
+                .await
+                .expect("head after fail"),
+            main_before
+        );
+
+        // `-s fail2 -s ours` falls back to `ours` cleanly.
+        super::execute_safe(parsed, &quiet)
+            .await
+            .expect("-s fail2 -s ours must succeed");
+        let merged_head = crate::internal::head::Head::current_commit()
+            .await
+            .expect("merged head");
+        assert_ne!(merged_head, main_before);
+        let merged_commit: Commit = load_object(&merged_head).expect("load merged commit");
+        assert_eq!(merged_commit.parent_commit_ids.len(), 2);
+        assert_eq!(
+            fs::read_to_string(repo.path().join("shared.txt")).expect("read shared.txt"),
+            "ours\n"
+        );
+
+        // Restore PATH.
+        // SAFETY: serialized via `#[serial_test::serial(cwd, env, hash_kind)]`.
+        unsafe {
+            match prev_path {
+                Some(old) => std::env::set_var("PATH", old),
+                None => std::env::remove_var("PATH"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn sparse_merge_preflight_config_propagates_errors_and_handles_valueless_bool() {
+        use crate::{
+            command::history_config::HistoryConfigError,
+            internal::config::{ConfigKvEntry, VALUELESS_CONFIG_SENTINEL},
+        };
+
+        // 1. Valueless `core.sparseCheckout` sentinel is treated as `true`.
+        let (partial, sparse) = super::resolve_sparse_merge_preflight_config_with(
+            || async { Ok(None) },
+            || async { Ok(Some(VALUELESS_CONFIG_SENTINEL.to_string())) },
+        )
+        .await
+        .expect("valueless core.sparseCheckout must parse as true");
+        assert_eq!(partial, None);
+        assert!(
+            sparse,
+            "valueless core.sparseCheckout must enable sparse mode"
+        );
+
+        // 2. Standard Git booleans and integer bools work via shared parser.
+        let (partial, sparse) = super::resolve_sparse_merge_preflight_config_with(
+            || async {
+                Ok(Some(ConfigKvEntry {
+                    key: "extensions.partialClone".to_string(),
+                    value: "origin".to_string(),
+                    encrypted: false,
+                }))
+            },
+            || async { Ok(Some("0".to_string())) },
+        )
+        .await
+        .expect("false core.sparseCheckout with partialClone must succeed");
+        assert_eq!(partial.as_deref(), Some("origin"));
+        assert!(!sparse);
+
+        // 3. Malformed `core.sparseCheckout` fails closed.
+        let err = super::resolve_sparse_merge_preflight_config_with(
+            || async { Ok(None) },
+            || async { Ok(Some("not-a-bool".to_string())) },
+        )
+        .await
+        .expect_err("malformed core.sparseCheckout must fail closed");
+        assert!(matches!(
+            err,
+            super::PullMergeError::HistoryConfig(HistoryConfigError::Invalid { ref key, .. })
+                if key == "core.sparseCheckout"
+        ));
+
+        // 4. `extensions.partialClone` read error propagates fail-closed.
+        let err = super::resolve_sparse_merge_preflight_config_with(
+            || async { Err(anyhow::anyhow!("sqlite config_kv missing")) },
+            || async { Ok(None) },
+        )
+        .await
+        .expect_err("extensions.partialClone read error must fail closed");
+        assert!(matches!(
+            err,
+            super::PullMergeError::HistoryConfig(HistoryConfigError::Read { ref key, .. })
+                if key == "extensions.partialClone"
+        ));
+
+        // 5. `core.sparseCheckout` read error propagates fail-closed.
+        let err = super::resolve_sparse_merge_preflight_config_with(
+            || async { Ok(None) },
+            || async { Err(anyhow::anyhow!("config db unreadable")) },
+        )
+        .await
+        .expect_err("core.sparseCheckout read error must fail closed");
+        assert!(matches!(
+            err,
+            super::PullMergeError::HistoryConfig(HistoryConfigError::Read { ref key, .. })
+                if key == "core.sparseCheckout"
+        ));
+
+        // 6. Valueless `extensions.partialClone` fails closed instead of passing sentinel.
+        let err = super::resolve_sparse_merge_preflight_config_with(
+            || async { Ok(Some(ConfigKvEntry::valueless("extensions.partialClone"))) },
+            || async { Ok(None) },
+        )
+        .await
+        .expect_err("valueless extensions.partialClone must fail closed");
+        assert!(matches!(
+            err,
+            super::PullMergeError::HistoryConfig(HistoryConfigError::Invalid { ref key, .. })
+                if key == "extensions.partialClone"
+        ));
     }
 }

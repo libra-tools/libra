@@ -15,7 +15,10 @@ use std::path::Path;
 /// relative paths. Mirrors the `ls-remote` heuristic and Git's local-path
 /// transport (see `ADR-HP-05`).
 pub fn is_anonymous_repository_spec(spec: &str) -> bool {
-    if super::ssh_client::is_ssh_spec(spec) || url::Url::parse(spec).is_ok() {
+    if super::allow_policy::is_ext_spec(spec)
+        || super::ssh_client::is_ssh_spec(spec)
+        || url::Url::parse(spec).is_ok()
+    {
         return true;
     }
     // `.` and `..` name the current / parent repository directory directly.
@@ -30,10 +33,24 @@ pub fn is_anonymous_repository_spec(spec: &str) -> bool {
         || spec.starts_with("..\\")
 }
 
+/// Whether `spec` names an existing path on disk relative to the current
+/// working directory (`ADR-PS-01`).
+///
+/// Used by `push` after confirming that `spec` is not a configured remote and
+/// that reading remote configuration succeeded: an existing directory (bare Git
+/// repo, Libra repo, or non-repo directory) is forwarded as an anonymous local
+/// path instead of failing with `remote '<name>' not found`.
+pub fn is_existing_local_repository_arg(spec: &str) -> bool {
+    Path::new(spec).exists()
+}
+
 /// Whether `path` is a Libra repository: a working-tree checkout carries a
-/// `.libra` directory, a bare one keeps `libra.db` at its root.
+/// `.libra` directory, a bare one keeps `libra.db` or Redb storage markers at
+/// its root.
 fn is_libra_repository_dir(path: &Path) -> bool {
-    path.join(".libra").is_dir() || path.join("libra.db").is_file()
+    path.join(".libra").is_dir()
+        || path.join("libra.db").is_file()
+        || crate::storage::runtime::has_redb_storage_markers(path)
 }
 
 /// Opt-in variant of [`is_anonymous_repository_spec`] that also treats a bare
@@ -99,7 +116,8 @@ pub fn canonical_repository_url(spec: &str) -> String {
 /// it is not persisted anywhere. Falls back to the whole spec when there is no
 /// path separator, and to the spec itself when the last component is empty.
 pub fn anonymous_remote_name(spec: &str) -> String {
-    let trimmed = spec.trim_end_matches(['/', '\\']);
+    let redacted = crate::utils::redact::redact_url_credentials(spec);
+    let trimmed = redacted.trim_end_matches(['/', '\\']);
     // Prefer the last path separator; for SSH `host:path` specs, fall back to ':'.
     let sep_index = trimmed.rfind(['/', '\\']).or_else(|| trimmed.rfind(':'));
     let candidate = match sep_index {

@@ -200,8 +200,26 @@ fn ambiguous_guess_remote_maps_to_conflict_with_disambiguation_hints() {
 #[test]
 fn dirty_unstaged_returns_exit_128_with_repo_state_error() {
     let repo = create_committed_repo_via_cli();
-    let _ = run_libra_command(&["switch", "-c", "other"], repo.path());
-    let _ = run_libra_command(&["switch", "main"], repo.path());
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "other"], repo.path()),
+        "switch -c other",
+    );
+    std::fs::write(repo.path().join("tracked.txt"), "other branch content\n").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["add", "tracked.txt"], repo.path()),
+        "add tracked.txt on other",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["commit", "-m", "other tracked", "--no-verify"],
+            repo.path(),
+        ),
+        "commit on other",
+    );
+    assert_cli_success(
+        &run_libra_command(&["switch", "main"], repo.path()),
+        "switch back to main",
+    );
 
     std::fs::write(repo.path().join("tracked.txt"), "modified content\n").unwrap();
 
@@ -209,17 +227,32 @@ fn dirty_unstaged_returns_exit_128_with_repo_state_error() {
     assert_cli_error_contract(
         &output,
         128,
-        StableErrorCode::RepoStateInvalid,
-        "unstaged changes, can't switch branch",
-        &["commit or stash your changes before switching"],
+        StableErrorCode::ConflictOperationBlocked,
+        "Your local changes to the following files would be overwritten by checkout:\n\ttracked.txt",
+        &["Please commit your changes or stash them before you switch branches."],
     );
 }
 
 #[test]
 fn dirty_uncommitted_returns_exit_128_with_repo_state_error() {
     let repo = create_committed_repo_via_cli();
-    let _ = run_libra_command(&["switch", "-c", "other"], repo.path());
-    let _ = run_libra_command(&["switch", "main"], repo.path());
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "other"], repo.path()),
+        "switch -c other",
+    );
+    std::fs::write(repo.path().join("new.txt"), "other branch new content\n").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["add", "new.txt"], repo.path()),
+        "add new.txt on other",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "other new", "--no-verify"], repo.path()),
+        "commit new.txt on other",
+    );
+    assert_cli_success(
+        &run_libra_command(&["switch", "main"], repo.path()),
+        "switch back to main",
+    );
 
     std::fs::write(repo.path().join("new.txt"), "new content\n").unwrap();
     let add = run_libra_command(&["add", "new.txt"], repo.path());
@@ -229,9 +262,9 @@ fn dirty_uncommitted_returns_exit_128_with_repo_state_error() {
     assert_cli_error_contract(
         &output,
         128,
-        StableErrorCode::RepoStateInvalid,
-        "uncommitted changes, can't switch branch",
-        &["commit or stash your changes before switching"],
+        StableErrorCode::ConflictOperationBlocked,
+        "Your local changes to the following files would be overwritten by checkout:\n\tnew.txt",
+        &["Please commit your changes or stash them before you switch branches."],
     );
 }
 

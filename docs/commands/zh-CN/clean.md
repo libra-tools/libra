@@ -73,10 +73,14 @@ Removing notes.txt
 
 **`-e` / `--exclude <pattern>`**
 
-为本次调用添加额外排除模式（使用 Git ignore 语法）。可多次传递以叠加模式：
+为本次调用添加额外的忽略规则（Git `EXC_CMDL` 语义，使用 Git ignore 语法）。可多次传递以叠加规则，`!` 否定模式遵循 Git 的最后匹配优先规则：
+
+- 在默认模式或 `-x` 下，命中 `-e` 的路径会被排除在删除集之外。
+- 在 `-X`（仅删除被忽略文件）下，`-e` 会将命中的未跟踪文件/目录**加入**待清理的忽略集合（同时继续保护已跟踪文件、单 `-f` 下的嵌套仓库以及 `libra layer` overlay）。
 
 ```bash
 libra clean -f --exclude '*.log' --exclude 'tmp/**'
+libra clean -f -d -X -e src
 ```
 
 **组合 `-n` 和 `-f`**：两个标志都传递时，dry-run 优先，不会删除文件。
@@ -179,3 +183,19 @@ Git 的交互式 clean 模式会显示菜单来选择文件。Libra 面向 AI �
 | 索引损坏或未跟踪扫描失败 | `LBR-IO-001` | 128 |
 | 路径解析到工作树外部 | `LBR-CONFLICT-002` | 128 |
 | 文件删除失败 | `LBR-IO-002` | 128 |
+
+clean prints cwd-relative paths while JSON stays repo-root-relative.
+
+clean honors core.excludesfile case-insensitively.
+
+clean skips untracked directories without -d.
+
+clean -ff removes nested repositories with -d.
+
+clean honors clean.requireForce.
+
+clean -e matches directory and basename prefixes.
+## Wave AF 补充说明（`GAW-06`）
+
+- **`read_dir` 前排除目录剪枝（`GAW-06` / `#735`）**：`clean -ffdxn -e <dir>` 在调用 `read_dir` 前剪枝被排除目录，并在 `GIT_TRACE2_PERF` 中统计 `directories-visited`（`TC-0558`）。
+- **嵌套仓库移除（`TC-0552`）**：`clean -f -f -d` 在 SQLite 与 Redb 双后端上一致移除未跟踪的嵌套仓库。

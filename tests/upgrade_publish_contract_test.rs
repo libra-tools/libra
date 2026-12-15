@@ -10,8 +10,12 @@
 
 use base64::Engine as _;
 use libra::internal::upgrade::{
-    manifest::{MAX_ARTIFACT_BYTES, ManifestError, SIGNATURE_DOMAIN_PREFIX, verify_envelope_bytes},
+    manifest::{
+        MAX_ARTIFACT_BYTES, ManifestError, SIGNATURE_DOMAIN_PREFIX, verify_envelope_bytes,
+        verify_envelope_bytes_for_channel,
+    },
     platform::Platform,
+    settings::UpgradeChannel,
     trusted_keys::TrustedKey,
 };
 
@@ -589,4 +593,333 @@ fn up01_anti_vv_placeholder_contract() {
         .unwrap();
     assert_eq!(object_key, "libra/releases/v0.20.3/libra-linux-amd64");
     assert!(!url.contains("vv") && !object_key.contains("vv"));
+}
+
+// ── DEP-CH-01 / CH-01b / CH-04b dual-channel contract vectors ────────────────
+// Consumes the version-controlled `up01-channel-vectors-v1.json` handover from
+// `../libra-backend/tests/fixtures/up01-channel-vectors-v1.json`. Existing
+// `stable` vectors in `up01-transition-vectors-v1.json` above remain untouched
+// and byte-identical.
+
+const CHANNEL_VECTOR_FILE: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/data/up01-channel-vectors-v1.json"
+);
+const CHANNEL_VECTOR_FILE_SHA256: &str =
+    "64687e557b56f0d420ad48af500df30c13f736b730a7f72497024772b8893fa9";
+const CHANNEL_VECTOR_REQUIRED_IDS: [&str; 6] = [
+    "beta-publish-first-control-revision-1",
+    "beta-publish-upgrade-inherits-controls",
+    "beta-renew-applied-below-60d",
+    "beta-publish-reject-stable-pre-state",
+    "stable-publish-reject-beta-pre-state",
+    "publish-reject-invalid-channel",
+];
+
+fn channel_vector_document() -> serde_json::Value {
+    let raw = std::fs::read(CHANNEL_VECTOR_FILE).expect("DEP-CH-01 channel vector file present");
+    use sha2::Digest as _;
+    let digest = hex::encode(sha2::Sha256::digest(&raw));
+    assert_eq!(
+        digest, CHANNEL_VECTOR_FILE_SHA256,
+        "channel vector fixture digest drifted from the pinned handover"
+    );
+    serde_json::from_slice(&raw).expect("channel vector file is valid JSON")
+}
+
+fn verified_for_channel(
+    doc: &serde_json::Value,
+    vector: &serde_json::Value,
+    expected_channel: UpgradeChannel,
+) -> libra::internal::upgrade::manifest::VerifiedManifest {
+    let envelope_bytes = serde_json::to_vec(&vector["envelope"]).unwrap();
+    let manifest =
+        verify_envelope_bytes_for_channel(&envelope_bytes, &vector_trust(doc), expected_channel)
+            .unwrap_or_else(|e| {
+                panic!(
+                    "channel vector '{}' must verify for '{}': {e}",
+                    vector["id"], expected_channel
+                )
+            });
+    assert_eq!(manifest.channel, expected_channel);
+    assert_eq!(manifest.signer_key_id, VECTOR_TEST_KEY_ID);
+    let digest_hex: String = manifest
+        .payload_digest
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    assert_eq!(
+        digest_hex, vector["payload_digest_sha256"],
+        "channel vector '{}' payload digest",
+        vector["id"]
+    );
+    manifest
+}
+
+#[test]
+fn up01_channel_vector_fixture_matches_the_backend_handover_when_present() {
+    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(root) = std::env::var("LIBRA_BACKEND_CHECKOUT") {
+        candidates.push(std::path::PathBuf::from(root));
+    }
+    candidates.push(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../libra-backend"));
+    let Some(backend_fixture) = candidates
+        .iter()
+        .map(|root| root.join("tests/fixtures/up01-channel-vectors-v1.json"))
+        .find(|path| path.is_file())
+    else {
+        eprintln!("skipped (no sibling libra-backend checkout; set LIBRA_BACKEND_CHECKOUT)");
+        return;
+    };
+    let backend_bytes = std::fs::read(&backend_fixture).expect("backend channel fixture readable");
+    let client_bytes = std::fs::read(CHANNEL_VECTOR_FILE).expect("client channel fixture readable");
+    assert_eq!(
+        backend_bytes,
+        client_bytes,
+        "the client channel handover copy drifted from the backend fixture at {}",
+        backend_fixture.display()
+    );
+}
+
+#[test]
+fn up01_channel_vector_schema_is_complete() {
+    let doc = channel_vector_document();
+    assert_eq!(doc["schema_version"], 1);
+    let digest = doc["vectors_digest_sha256"].as_str().unwrap();
+    assert_eq!(digest.len(), 64);
+    assert!(digest.bytes().all(|b| b.is_ascii_hexdigit()));
+    let _ = vector_trust(&doc);
+
+    let ids: Vec<&str> = vectors(&doc)
+        .iter()
+        .map(|v| v["id"].as_str().expect("vector id"))
+        .collect();
+    assert_eq!(
+        ids.len(),
+        CHANNEL_VECTOR_REQUIRED_IDS.len(),
+        "channel vector corpus size"
+    );
+    for required in CHANNEL_VECTOR_REQUIRED_IDS {
+        assert!(
+            ids.contains(&required),
+            "missing required channel vector '{required}'"
+        );
+    }
+
+    for vector in vectors(&doc) {
+        let id = vector["id"].as_str().expect("vector id");
+        assert!(
+            matches!(
+                vector["operation"].as_str(),
+                Some("publish" | "renew" | "emergency")
+            ),
+            "channel vector '{id}' operation"
+        );
+        assert!(
+            vector.get("pre_state").is_some(),
+            "channel vector '{id}' pre_state"
+        );
+        assert!(vector["now_seconds"].is_i64() || vector["now_seconds"].is_u64());
+        assert!(
+            vector["evidence"]
+                .as_str()
+                .is_some_and(|e| e.contains("release-manifest-transitions.test.ts")),
+            "channel vector '{id}' cites backend test evidence"
+        );
+    }
+}
+
+#[test]
+fn up01_beta_accepted_vectors_verify_and_reject_cross_channel_verification() {
+    let doc = channel_vector_document();
+    let trust = vector_trust(&doc);
+    let mut accepted = 0;
+
+    for vector in vectors(&doc) {
+        if vector["expected"]["outcome"] != "accepted" {
+            continue;
+        }
+        accepted += 1;
+        assert_eq!(
+            vector["asserts"]["expected_channel"].as_str(),
+            Some("beta"),
+            "vector '{}' expected_channel",
+            vector["id"]
+        );
+
+        let manifest = verified_for_channel(&doc, vector, UpgradeChannel::Beta);
+        let result = &vector["result_payload"];
+        let now = vector["now_seconds"].as_i64().unwrap();
+
+        assert_eq!(manifest.channel, UpgradeChannel::Beta);
+        assert_eq!(result["channel"].as_str(), Some("beta"));
+        assert_eq!(manifest.version_raw, result["version"].as_str().unwrap());
+        assert_eq!(
+            manifest.control_revision,
+            result["control_revision"].as_u64().unwrap()
+        );
+        assert_eq!(manifest.paused, result["paused"].as_bool().unwrap());
+        assert_eq!(
+            manifest.min_key_generation,
+            result["min_key_generation"].as_u64().unwrap() as u32
+        );
+        assert_eq!(manifest.published_at, now);
+        assert_eq!(manifest.expires_at, now + MANIFEST_LIFETIME_SECONDS);
+
+        let expected_revoked: Vec<&str> = result["revoked_versions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        let got_revoked: Vec<String> = manifest
+            .revoked_versions
+            .iter()
+            .map(|v| v.to_string())
+            .collect();
+        assert_eq!(got_revoked, expected_revoked);
+
+        let expected_artifacts = result["artifacts"].as_array().unwrap();
+        assert_eq!(manifest.artifacts.len(), expected_artifacts.len());
+        for row in expected_artifacts {
+            let platform = Platform::parse(row["platform"].as_str().unwrap()).unwrap();
+            let artifact = manifest.artifact_for(platform).unwrap();
+            let expected_url = format!(
+                "https://download.libra.tools/libra/releases/beta/v{}/libra-{platform}",
+                manifest.version_raw
+            );
+            assert_eq!(artifact.url, row["url"].as_str().unwrap());
+            assert_eq!(artifact.url, expected_url);
+            assert_eq!(artifact.sha256, row["sha256"].as_str().unwrap());
+            assert_eq!(artifact.size, row["size"].as_u64().unwrap());
+        }
+
+        // Cross-channel negative assertion: verifying the exact same signed beta
+        // envelope with `UpgradeChannel::Stable` (and the default wrapper) must
+        // fail closed.
+        let envelope_bytes = serde_json::to_vec(&vector["envelope"]).unwrap();
+        assert!(
+            matches!(
+                verify_envelope_bytes_for_channel(&envelope_bytes, &trust, UpgradeChannel::Stable),
+                Err(ManifestError::PayloadInvalid(_))
+            ),
+            "beta vector '{}' must be rejected when expecting Stable",
+            vector["id"]
+        );
+        assert!(
+            matches!(
+                verify_envelope_bytes(&envelope_bytes, &trust),
+                Err(ManifestError::PayloadInvalid(_))
+            ),
+            "beta vector '{}' must be rejected by default Stable verify_envelope_bytes",
+            vector["id"]
+        );
+    }
+    assert_eq!(
+        accepted, 3,
+        "exactly the three accepted beta vectors must verify"
+    );
+
+    // Pin specific beta transition invariants from the 3 accepted vectors.
+    let first = vector_by_id(&doc, "beta-publish-first-control-revision-1");
+    let m = verified_for_channel(&doc, first, UpgradeChannel::Beta);
+    assert_eq!(m.control_revision, 1);
+    assert!(!m.paused);
+    assert!(m.revoked_versions.is_empty());
+    let linux_url = &m.artifact_for(Platform::LinuxAmd64).unwrap().url;
+    assert_eq!(
+        linux_url,
+        "https://download.libra.tools/libra/releases/beta/v0.30.1/libra-linux-amd64"
+    );
+    assert_eq!(first["asserts"]["linux_amd64_url"], linux_url.as_str());
+    assert_eq!(
+        first["asserts"]["linux_amd64_object_key"],
+        "libra/releases/beta/v0.30.1/libra-linux-amd64"
+    );
+
+    let upgrade = vector_by_id(&doc, "beta-publish-upgrade-inherits-controls");
+    let pre = &upgrade["pre_state"];
+    let m = verified_for_channel(&doc, upgrade, UpgradeChannel::Beta);
+    assert_eq!(
+        m.control_revision,
+        pre["control_revision"].as_u64().unwrap() + 1
+    );
+    assert_eq!(m.paused, pre["paused"].as_bool().unwrap());
+
+    let renew = vector_by_id(&doc, "beta-renew-applied-below-60d");
+    let pre = &renew["pre_state"];
+    let m = verified_for_channel(&doc, renew, UpgradeChannel::Beta);
+    assert_eq!(m.version_raw, pre["version"].as_str().unwrap());
+    assert_eq!(
+        m.control_revision,
+        pre["control_revision"].as_u64().unwrap() + 1
+    );
+    for row in pre["artifacts"].as_array().unwrap() {
+        let platform = Platform::parse(row["platform"].as_str().unwrap()).unwrap();
+        let artifact = m.artifact_for(platform).unwrap();
+        assert_eq!(artifact.url, row["url"].as_str().unwrap());
+        assert_eq!(artifact.sha256, row["sha256"].as_str().unwrap());
+        assert_eq!(artifact.size, row["size"].as_u64().unwrap());
+    }
+
+    // Reverse cross-channel check: every signed stable vector from the stable
+    // handover must fail closed when verified expecting `UpgradeChannel::Beta`.
+    let stable_doc = vector_document();
+    let stable_trust = vector_trust(&stable_doc);
+    for vector in vectors(&stable_doc) {
+        if vector["expected"]["outcome"] != "accepted" {
+            continue;
+        }
+        let envelope_bytes = serde_json::to_vec(&vector["envelope"]).unwrap();
+        assert!(
+            matches!(
+                verify_envelope_bytes_for_channel(
+                    &envelope_bytes,
+                    &stable_trust,
+                    UpgradeChannel::Beta
+                ),
+                Err(ManifestError::PayloadInvalid(_))
+            ),
+            "stable vector '{}' must be rejected when expecting Beta",
+            vector["id"]
+        );
+    }
+}
+
+#[test]
+fn up01_channel_rejected_vectors_carry_no_envelope_and_pin_reasons() {
+    let doc = channel_vector_document();
+    let expected_rejections = [
+        ("beta-publish-reject-stable-pre-state", "channel_mismatch"),
+        ("stable-publish-reject-beta-pre-state", "channel_mismatch"),
+        ("publish-reject-invalid-channel", "invalid_channel"),
+    ];
+
+    for (id, expected_reason) in expected_rejections {
+        let vector = vector_by_id(&doc, id);
+        assert_eq!(
+            vector["expected"]["outcome"].as_str(),
+            Some("rejected"),
+            "vector '{id}' outcome"
+        );
+        assert_eq!(
+            vector["expected"]["reason"].as_str(),
+            Some(expected_reason),
+            "vector '{id}' reason"
+        );
+        assert!(
+            vector.get("envelope").is_none() && vector.get("result_payload").is_none(),
+            "rejected channel vector '{id}' must carry no signed envelope"
+        );
+    }
+
+    let rejected_count = vectors(&doc)
+        .iter()
+        .filter(|v| v["expected"]["outcome"] == "rejected")
+        .count();
+    assert_eq!(
+        rejected_count,
+        expected_rejections.len(),
+        "expected exactly the three rejected channel vectors"
+    );
 }

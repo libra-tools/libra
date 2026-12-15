@@ -1,6 +1,6 @@
 # `libra var`
 
-Print Libra's identity variables (`GIT_AUTHOR_IDENT`, `GIT_COMMITTER_IDENT`).
+Print Libra's logical variables (`GIT_COMMITTER_IDENT`, `GIT_AUTHOR_IDENT`, `GIT_EDITOR`, `GIT_SEQUENCE_EDITOR`, `GIT_PAGER`, `GIT_DEFAULT_BRANCH`, `GIT_SHELL_PATH`, `GIT_ATTR_SYSTEM`, `GIT_ATTR_GLOBAL`, `GIT_CONFIG_SYSTEM`, `GIT_CONFIG_GLOBAL`).
 
 ## Synopsis
 
@@ -42,12 +42,7 @@ Both variables therefore report exactly what `libra commit` would write; the
 cross-role fallbacks and the "environment before config" order are Libra's
 documented, intentional differences from Git.
 
-`-l` lists the supported variables as `NAME=value` lines in the order
-`GIT_COMMITTER_IDENT`, `GIT_AUTHOR_IDENT`, skipping variables whose identity
-cannot be resolved (Git's behaviour for `var -l`). Unknown names, a missing name
-and extra arguments are `LBR-CLI-002`; a missing identity is `LBR-AUTH-001`; the
-command needs a repository (`LBR-REPO-001` outside one, an intentional
-difference from Git).
+`-l` lists every resolvable variable as `NAME=value` lines in Git's order (`GIT_COMMITTER_IDENT`, `GIT_AUTHOR_IDENT`, `GIT_EDITOR`, `GIT_SEQUENCE_EDITOR`, `GIT_PAGER`, `GIT_DEFAULT_BRANCH`, `GIT_SHELL_PATH`, `GIT_ATTR_SYSTEM`, `GIT_ATTR_GLOBAL`, `GIT_CONFIG_SYSTEM`, `GIT_CONFIG_GLOBAL`), skipping variables that cannot be resolved, followed by cascaded configuration `<key>=<value>` entries (matching Git's `var -l`). Unknown names, a missing name, and extra arguments print `usage: git var (-l | <variable>)` (`LBR-CLI-002`); a missing identity is `LBR-AUTH-001`; the command needs a repository (`LBR-REPO-001` outside one, an intentional difference from Git).
 
 `GIT_EDITOR` reports the editor `libra commit` would launch: `GIT_EDITOR` >
 `core.editor` > `VISUAL` > `EDITOR`. With none of them set, a usable `TERM`
@@ -56,22 +51,25 @@ stdout. `GIT_SEQUENCE_EDITOR` reports the `rebase -i` chain first
 (`GIT_SEQUENCE_EDITOR` > `sequence.editor`, then the `GIT_EDITOR` resolution) and
 uses the same terminal fallback.
 
-`GIT_PAGER` reports the pager command Libra would spawn (`less -R -F`, or `cat`
-when `LIBRA_PAGER=never`); Libra deliberately ignores `GIT_PAGER`, `core.pager`
-and `PAGER`. `GIT_DEFAULT_BRANCH` reports `init.defaultBranch` when set and
-`main` otherwise. `GIT_ATTR_GLOBAL` reports the expanded `core.attributesFile`
-or the XDG/HOME default (`<XDG_CONFIG_HOME or ~/.config>/git/attributes`), and
-`GIT_ATTR_SYSTEM` is always unavailable (exit 1, empty stdout) because Libra has
-no system attributes file. `var -l` prints every resolvable variable in Git's
-order and skips the ones that cannot be resolved.
+`GIT_PAGER` and Libra's shared pager follow Git's precedence: `LIBRA_PAGER=never`
+(forces `cat`) > `GIT_PAGER` > cascaded `core.pager` (honoring `-c`) > `PAGER` >
+`less`. Explicitly empty values or `cat` resolve to `cat`, and spawning a pager
+sets default `LESS=FRX` and `LV=-c` when unset. `GIT_DEFAULT_BRANCH` reports
+`init.defaultBranch` when set and `main` otherwise. `GIT_SHELL_PATH` reports the
+POSIX shell path (`/bin/sh` on Unix). `GIT_ATTR_GLOBAL` reports the expanded
+`core.attributesFile` or the XDG/HOME default (`<XDG_CONFIG_HOME or ~/.config>/git/attributes`),
+and `GIT_ATTR_SYSTEM` is always unavailable (exit 1, empty stdout) because Libra
+has no system attributes file. `GIT_CONFIG_SYSTEM` reports the system config
+path (respecting `GIT_CONFIG_NOSYSTEM`, which exits 1 silently when truthy) and
+`GIT_CONFIG_GLOBAL` reports the global config path.
 
 ## Options
 
 | Option | Description |
 |--------|-------------|
-| `-l`, `--list` | List every supported variable as `NAME=value` |
+| `-l`, `--list` | List every resolvable logical variable and cascaded config entry as `NAME=value` |
 | `--json` | Global flag: emit a `{"command":"var","data":…,"ok":true}` envelope |
-| `<NAME>` | `GIT_COMMITTER_IDENT` or `GIT_AUTHOR_IDENT` |
+| `<NAME>` | Logical variable name (e.g. `GIT_COMMITTER_IDENT`, `GIT_AUTHOR_IDENT`, `GIT_EDITOR`, `GIT_SEQUENCE_EDITOR`, `GIT_PAGER`, `GIT_DEFAULT_BRANCH`, `GIT_SHELL_PATH`, `GIT_ATTR_GLOBAL`, `GIT_CONFIG_SYSTEM`, `GIT_CONFIG_GLOBAL`) |
 
 ## Examples
 

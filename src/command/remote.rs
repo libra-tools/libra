@@ -416,14 +416,15 @@ impl From<RemoteError> for CliError {
                     .with_hint("fetch the remote first, or run 'libra remote -v' to inspect remotes")
             }
             RemoteError::Discovery { remote, source } => {
-                let is_ssh_auth = matches!(
+                let is_typed_ssh_discovery_error = matches!(
                     &source,
                     fetch::FetchError::Discovery {
                         source: git_internal::errors::GitError::IOError(error),
                         ..
                     } if crate::internal::protocol::ssh_client::is_ssh_public_key_authentication_failed(error)
+                        || crate::internal::protocol::ssh_client::is_ssh_connection_failed(error)
                 );
-                if is_ssh_auth {
+                if is_typed_ssh_discovery_error {
                     CliError::from(source)
                 } else {
                     CliError::fatal(format!("failed to query remote '{remote}': {source}"))
@@ -847,21 +848,50 @@ async fn run_add_remote(
     // `remote set-head`, this is written unconditionally at add time (the
     // tracking ref does not exist yet, matching Git's `remote add -m`).
     if let Some(branch) = &master {
-        let db = get_db_conn_instance().await;
-        let txn_name = name.clone();
-        let txn_branch = branch.clone();
-        write_transaction::<_, _, (), DbErr>(&db, move |txn| {
-            Box::pin(async move {
-                Head::update_result_with_conn(txn, Head::Branch(txn_branch), Some(&txn_name))
+        match crate::storage::runtime::detect_current_repo_backend().map_err(|e| {
+            RemoteError::ConfigWrite {
+                detail: e.to_string(),
+            }
+        })? {
+            crate::storage::StorageBackendKind::Redb => {
+                let store = crate::storage::runtime::open_current_git_store_read_write()
                     .await
-                    .map_err(|e| DbErr::Custom(e.to_string()))?;
-                Ok(())
-            })
-        })
-        .await
-        .map_err(|e| RemoteError::ConfigWrite {
-            detail: e.to_string(),
-        })?;
+                    .map_err(|e| RemoteError::ConfigWrite {
+                        detail: e.to_string(),
+                    })?;
+                Head::update_for_scope_result_with_store(
+                    &*store,
+                    Head::Branch(branch.clone()),
+                    Some(&name),
+                    &crate::internal::worktree_scope::WorktreeScope::Main,
+                )
+                .await
+                .map_err(|e| RemoteError::ConfigWrite {
+                    detail: e.to_string(),
+                })?;
+            }
+            crate::storage::StorageBackendKind::Sqlite => {
+                let db = get_db_conn_instance().await;
+                let txn_name = name.clone();
+                let txn_branch = branch.clone();
+                write_transaction::<_, _, (), DbErr>(&db, move |txn| {
+                    Box::pin(async move {
+                        Head::update_result_with_conn(
+                            txn,
+                            Head::Branch(txn_branch),
+                            Some(&txn_name),
+                        )
+                        .await
+                        .map_err(|e| DbErr::Custom(e.to_string()))?;
+                        Ok(())
+                    })
+                })
+                .await
+                .map_err(|e| RemoteError::ConfigWrite {
+                    detail: e.to_string(),
+                })?;
+            }
+        }
     }
 
     // `-f`/`--fetch`: pull from the new remote right after registering it. The
@@ -904,79 +934,247 @@ async fn run_rename_remote(old: String, new: String) -> Result<RemoteOutput, Rem
         .map(|e| e.value == old)
         .unwrap_or(false);
 
-    let db = get_db_conn_instance().await;
-    let old_for_txn = old.clone();
-    let new_for_txn = new.clone();
-    let new_for_error = new.clone();
-    write_transaction::<_, _, (), anyhow::Error>(&db, move |txn| {
-        Box::pin(async move {
-            let target_rows = reference::Entity::find()
-                .filter(reference::Column::Remote.eq(&new_for_txn))
-                .all(txn)
-                .await?;
-            // A refspec can create `refs/remotes/<new>/...` rows whose `remote`
-            // column still names the *source* remote, so also match by name.
-            use sea_orm::Condition;
-            let prefixed_rows = reference::Entity::find()
-                .filter(
-                    Condition::any()
-                        .add(reference::Column::Name.like(format!("refs/remotes/{new_for_txn}/%")))
-                        .add(reference::Column::Name.like(format!("{new_for_txn}/%"))),
-                )
-                .all(txn)
-                .await?;
-            if !target_rows.is_empty() || !prefixed_rows.is_empty() {
-                return Err(anyhow::anyhow!(
-                    "tracking reference namespace for remote '{}' already exists",
-                    new_for_txn
-                ));
-            }
-
-            ConfigKv::rename_remote_with_conn(txn, &old_for_txn, &new_for_txn).await?;
-
-            let old_tracking_prefix = format!("refs/remotes/{old_for_txn}/");
-            let new_tracking_prefix = format!("refs/remotes/{new_for_txn}/");
-            let rows = reference::Entity::find()
-                .filter(reference::Column::Remote.eq(&old_for_txn))
-                .all(txn)
-                .await?;
-            for row in rows {
-                let mut active: reference::ActiveModel = row.into();
-                active.remote = Set(Some(new_for_txn.clone()));
-                if let Some(name) = active.name.as_ref()
-                    && let Some(suffix) = name.strip_prefix(&old_tracking_prefix)
-                {
-                    active.name = Set(Some(format!("{new_tracking_prefix}{suffix}")));
-                }
-                active.update(txn).await?;
-            }
-
-            let reflog_rows = reflog::Entity::find()
-                .filter(reflog::Column::RefName.starts_with(&old_tracking_prefix))
-                .all(txn)
-                .await?;
-            for row in reflog_rows {
-                let new_ref_name =
-                    row.ref_name
-                        .replacen(&old_tracking_prefix, &new_tracking_prefix, 1);
-                let mut active: reflog::ActiveModel = row.into();
-                active.ref_name = Set(new_ref_name);
-                active.update(txn).await?;
-            }
-            Ok(())
-        })
-    })
-    .await
-    .map_err(|error| {
-        let detail = error.to_string();
-        if detail.contains("SSH key namespace for remote") {
-            RemoteError::SshKeyNamespaceExists {
-                name: new_for_error,
-            }
-        } else {
-            RemoteError::ConfigWrite { detail }
+    match crate::storage::runtime::detect_current_repo_backend().map_err(|error| {
+        RemoteError::ConfigRead {
+            detail: error.to_string(),
         }
-    })?;
+    })? {
+        crate::storage::StorageBackendKind::Redb => {
+            use crate::storage::git_store::{RefKey, ReflogWrite};
+
+            let git_store = crate::storage::runtime::open_current_git_store_read_write()
+                .await
+                .map_err(|error| RemoteError::ConfigWrite {
+                    detail: error.to_string(),
+                })?;
+            let config_store = crate::storage::runtime::open_current_repo_config_store_read_write()
+                .await
+                .map_err(|error| RemoteError::ConfigWrite {
+                    detail: error.to_string(),
+                })?;
+
+            let all_refs =
+                git_store
+                    .list_refs(None)
+                    .await
+                    .map_err(|error| RemoteError::ConfigRead {
+                        detail: error.to_string(),
+                    })?;
+            let generic_refs =
+                git_store
+                    .list_generic_refs()
+                    .await
+                    .map_err(|error| RemoteError::ConfigRead {
+                        detail: error.to_string(),
+                    })?;
+            let new_tracking_prefix = format!("refs/remotes/{new}/");
+            let new_short_prefix = format!("{new}/");
+            let namespace_conflict = all_refs.iter().any(|rec| match &rec.key {
+                RefKey::RemoteHead { remote } => remote == &new,
+                RefKey::RemoteBranch { remote, name } => {
+                    remote == &new
+                        || name.starts_with(&new_tracking_prefix)
+                        || name.starts_with(&new_short_prefix)
+                }
+                RefKey::LocalBranch { name } => {
+                    name.starts_with(&new_tracking_prefix) || name.starts_with(&new_short_prefix)
+                }
+                _ => false,
+            }) || generic_refs.iter().any(|(name, _)| {
+                name.starts_with(&new_tracking_prefix) || name.starts_with(&new_short_prefix)
+            });
+            if namespace_conflict {
+                return Err(RemoteError::ConfigWrite {
+                    detail: format!(
+                        "tracking reference namespace for remote '{}' already exists",
+                        new
+                    ),
+                });
+            }
+
+            ConfigKv::rename_remote_with_store(&*config_store, &old, &new)
+                .await
+                .map_err(|error| {
+                    let detail = error.to_string();
+                    if detail.contains("SSH key namespace for remote") {
+                        RemoteError::SshKeyNamespaceExists { name: new.clone() }
+                    } else {
+                        RemoteError::ConfigWrite { detail }
+                    }
+                })?;
+
+            let old_tracking_prefix = format!("refs/remotes/{old}/");
+            for rec in all_refs {
+                match &rec.key {
+                    RefKey::RemoteHead { remote } if remote == &old => {
+                        let new_key = RefKey::RemoteHead {
+                            remote: new.clone(),
+                        };
+                        git_store
+                            .update_ref_cas(&new_key, None, Some(&rec.target), &[])
+                            .await
+                            .map_err(|error| RemoteError::ConfigWrite {
+                                detail: error.to_string(),
+                            })?;
+                        git_store
+                            .update_ref_cas(&rec.key, Some(&rec.target), None, &[])
+                            .await
+                            .map_err(|error| RemoteError::ConfigWrite {
+                                detail: error.to_string(),
+                            })?;
+                    }
+                    RefKey::RemoteBranch { remote, name } if remote == &old => {
+                        let new_name = name
+                            .strip_prefix(&old_tracking_prefix)
+                            .map(|suffix| format!("{new_tracking_prefix}{suffix}"))
+                            .unwrap_or_else(|| name.clone());
+                        let old_ref_name = if name.starts_with("refs/") {
+                            name.clone()
+                        } else {
+                            format!("{old_tracking_prefix}{name}")
+                        };
+                        let new_ref_name =
+                            old_ref_name.replacen(&old_tracking_prefix, &new_tracking_prefix, 1);
+                        let existing_reflogs = git_store
+                            .list_reflog(&old_ref_name, None, None)
+                            .await
+                            .map_err(|error| RemoteError::ConfigRead {
+                                detail: error.to_string(),
+                            })?;
+                        let old_reflog_ids: Vec<i64> =
+                            existing_reflogs.iter().map(|entry| entry.id).collect();
+                        // `list_reflog` is newest-first; reverse so oldest entries are appended first.
+                        let migrated_reflogs: Vec<ReflogWrite> = existing_reflogs
+                            .into_iter()
+                            .rev()
+                            .map(|entry| ReflogWrite {
+                                ref_name: new_ref_name.clone(),
+                                old_oid: entry.old_oid,
+                                new_oid: entry.new_oid,
+                                timestamp: entry.timestamp,
+                                committer_name: entry.committer_name,
+                                committer_email: entry.committer_email,
+                                action: entry.action,
+                                message: entry.message,
+                                worktree_id: None,
+                            })
+                            .collect();
+                        let new_key = RefKey::RemoteBranch {
+                            remote: new.clone(),
+                            name: new_name,
+                        };
+                        git_store
+                            .update_ref_cas(&new_key, None, Some(&rec.target), &migrated_reflogs)
+                            .await
+                            .map_err(|error| RemoteError::ConfigWrite {
+                                detail: error.to_string(),
+                            })?;
+                        git_store
+                            .update_ref_cas(&rec.key, Some(&rec.target), None, &[])
+                            .await
+                            .map_err(|error| RemoteError::ConfigWrite {
+                                detail: error.to_string(),
+                            })?;
+                        if !old_reflog_ids.is_empty() {
+                            git_store
+                                .delete_reflog_entries(&old_ref_name, None, &old_reflog_ids)
+                                .await
+                                .map_err(|error| RemoteError::ConfigWrite {
+                                    detail: error.to_string(),
+                                })?;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        crate::storage::StorageBackendKind::Sqlite => {
+            let db = get_db_conn_instance().await;
+            let old_for_txn = old.clone();
+            let new_for_txn = new.clone();
+            let new_for_error = new.clone();
+            write_transaction::<_, _, (), anyhow::Error>(&db, move |txn| {
+                Box::pin(async move {
+                    let target_rows = reference::Entity::find()
+                        .filter(reference::Column::Remote.eq(&new_for_txn))
+                        .all(txn)
+                        .await?;
+                    // A refspec can create `refs/remotes/<new>/...` rows whose `remote`
+                    // column still names the *source* remote, so also match by name.
+                    use sea_orm::Condition;
+                    let prefixed_rows = reference::Entity::find()
+                        .filter(
+                            Condition::any()
+                                .add(
+                                    reference::Column::Name
+                                        .like(format!("refs/remotes/{new_for_txn}/%")),
+                                )
+                                .add(reference::Column::Name.like(format!("{new_for_txn}/%"))),
+                        )
+                        .all(txn)
+                        .await?;
+                    let generic_refs = Branch::list_generic_refs_result_with_conn(txn).await?;
+                    let new_tracking_prefix_check = format!("refs/remotes/{new_for_txn}/");
+                    let new_short_prefix_check = format!("{new_for_txn}/");
+                    let has_generic_conflict = generic_refs.iter().any(|(name, _)| {
+                        name.starts_with(&new_tracking_prefix_check)
+                            || name.starts_with(&new_short_prefix_check)
+                    });
+                    if !target_rows.is_empty() || !prefixed_rows.is_empty() || has_generic_conflict
+                    {
+                        return Err(anyhow::anyhow!(
+                            "tracking reference namespace for remote '{}' already exists",
+                            new_for_txn
+                        ));
+                    }
+
+                    ConfigKv::rename_remote_with_conn(txn, &old_for_txn, &new_for_txn).await?;
+
+                    let old_tracking_prefix = format!("refs/remotes/{old_for_txn}/");
+                    let new_tracking_prefix = format!("refs/remotes/{new_for_txn}/");
+                    let rows = reference::Entity::find()
+                        .filter(reference::Column::Remote.eq(&old_for_txn))
+                        .all(txn)
+                        .await?;
+                    for row in rows {
+                        let mut active: reference::ActiveModel = row.into();
+                        active.remote = Set(Some(new_for_txn.clone()));
+                        if let Some(name) = active.name.as_ref()
+                            && let Some(suffix) = name.strip_prefix(&old_tracking_prefix)
+                        {
+                            active.name = Set(Some(format!("{new_tracking_prefix}{suffix}")));
+                        }
+                        active.update(txn).await?;
+                    }
+
+                    let reflog_rows = reflog::Entity::find()
+                        .filter(reflog::Column::RefName.starts_with(&old_tracking_prefix))
+                        .all(txn)
+                        .await?;
+                    for row in reflog_rows {
+                        let new_ref_name =
+                            row.ref_name
+                                .replacen(&old_tracking_prefix, &new_tracking_prefix, 1);
+                        let mut active: reflog::ActiveModel = row.into();
+                        active.ref_name = Set(new_ref_name);
+                        active.update(txn).await?;
+                    }
+                    Ok(())
+                })
+            })
+            .await
+            .map_err(|error| {
+                let detail = error.to_string();
+                if detail.contains("SSH key namespace for remote") {
+                    RemoteError::SshKeyNamespaceExists {
+                        name: new_for_error,
+                    }
+                } else {
+                    RemoteError::ConfigWrite { detail }
+                }
+            })?;
+        }
+    }
 
     // Git parity: a global/system-scoped `remote.pushDefault` that names the
     // renamed remote is left unchanged and warned about; only a local-scope
@@ -995,18 +1193,23 @@ async fn run_rename_remote(old: String, new: String) -> Result<RemoteOutput, Rem
 /// just-renamed remote that no longer exists. The global value is left
 /// unchanged; only the message is emitted, matching Git `handle_push_default`.
 async fn warn_if_global_push_default_dangles(old: &str) -> Result<(), RemoteError> {
-    let global_db = match ScopedConfig::get_connection(ConfigScope::Global).await {
-        Ok(db) => db,
-        // No global configuration database (or it is unreadable): nothing
-        // to warn about.
-        Err(_) => return Ok(()),
-    };
     let global_pd =
-        ConfigKv::get_var_case_insensitive_with_conn(&global_db, "remote.", "pushDefault")
+        match ScopedConfig::get_var_case_insensitive(ConfigScope::Global, "remote.", "pushDefault")
             .await
-            .map_err(|e| RemoteError::ConfigRead {
-                detail: e.to_string(),
-            })?;
+        {
+            Ok(entry) => entry,
+            // No global configuration database (or it is unreadable): nothing
+            // to warn about.
+            Err(err)
+                if err.starts_with("NOT_FOUND:")
+                    || err.starts_with("UNREADABLE:")
+                    || err.starts_with("Could not determine config path")
+                    || err.starts_with("Failed to connect") =>
+            {
+                return Ok(());
+            }
+            Err(detail) => return Err(RemoteError::ConfigRead { detail }),
+        };
     if global_pd.as_ref().map(|e| e.value.as_str()) == Some(old) {
         emit_warning(format!(
             "the global configuration remote.pushDefault now names the non-existent remote '{old}'"
@@ -1280,29 +1483,6 @@ async fn fetch_remote_by_name(name: &str, output: &OutputConfig) -> Result<(), R
     Ok(())
 }
 
-/// Build the set of branch names a remote currently advertises, normalised into
-/// the local remote-tracking display form used by [`classify_stale_tracking_branches`]:
-/// `<branch>` for `refs/heads/<branch>` and `mr/<x>` for `refs/mr/<x>`. Peeled
-/// (`^{}`) and tag refs are ignored — they are not tracked under
-/// `refs/remotes/<name>/*`. Shared by `remote prune` and `fetch --prune` so both
-/// derive the live-branch set identically.
-pub(crate) fn remote_advertised_branch_names(refs: &[DiscRef]) -> HashSet<String> {
-    refs.iter()
-        .filter_map(|reference| {
-            reference
-                ._ref
-                .strip_prefix("refs/heads/")
-                .map(String::from)
-                .or_else(|| {
-                    reference
-                        ._ref
-                        .strip_prefix("refs/mr/")
-                        .map(|mr| format!("mr/{mr}"))
-                })
-        })
-        .collect()
-}
-
 /// Classify which locally-stored remote-tracking branches under
 /// `refs/remotes/<name>/*` are stale — i.e. the remote no longer advertises a
 /// matching `refs/heads/<branch>` (or `refs/mr/<x>`). The cached
@@ -1317,17 +1497,21 @@ pub(crate) fn classify_stale_tracking_branches(
     let prefix = format!("refs/remotes/{name}/");
     let mut stale_branches = Vec::new();
     for local_branch in local_remote_branches {
-        if local_branch.name == head_ref {
+        if local_branch.name == "HEAD" || local_branch.name == head_ref {
             continue;
         }
-        let Some(branch_name) = local_branch.name.strip_prefix(&prefix) else {
+        let branch_name = if let Some(stripped) = local_branch.name.strip_prefix(&prefix) {
+            stripped
+        } else if !local_branch.name.starts_with("refs/") {
+            local_branch.name.as_str()
+        } else {
             continue;
         };
-        if remote_branch_names.contains(branch_name) {
+        if branch_name == "HEAD" || remote_branch_names.contains(branch_name) {
             continue;
         }
         stale_branches.push(RemotePruneEntry {
-            remote_ref: local_branch.name.clone(),
+            remote_ref: format!("{prefix}{branch_name}"),
             branch: format!("{name}/{branch_name}"),
         });
     }
@@ -1371,6 +1555,8 @@ async fn run_prune_remote(name: String, dry_run: bool) -> Result<RemoteOutput, R
                     detail: other.to_string(),
                 },
             })?;
+
+    let _ = collect_local_tracking_refs(&name, &local_remote_branches)?;
 
     let stale_branches =
         classify_stale_tracking_branches(&name, &remote_branch_names, &local_remote_branches);
@@ -1579,38 +1765,93 @@ async fn run_show_remote(name: String, no_query: bool) -> Result<RemoteOutput, R
 /// Read the cached remote HEAD branch from `refs/remotes/<name>/HEAD` (a `Head`
 /// row). A detached or absent remote HEAD yields `None`.
 async fn load_cached_remote_head(name: &str) -> Result<Option<String>, RemoteError> {
-    let db = get_db_conn_instance().await;
-    Head::remote_current_result_with_conn(&db, name)
-        .await
-        .map_err(|error| RemoteError::BranchList {
+    let head = match crate::storage::runtime::detect_current_repo_backend().map_err(|error| {
+        RemoteError::BranchList {
             detail: error.to_string(),
-        })
-        .map(|head| match head {
-            Some(Head::Branch(branch)) => Some(branch),
-            Some(Head::Detached(_)) | None => None,
-        })
+        }
+    })? {
+        crate::storage::StorageBackendKind::Redb => {
+            let store = crate::storage::runtime::open_current_git_store_read_only()
+                .await
+                .map_err(|error| RemoteError::BranchList {
+                    detail: error.to_string(),
+                })?;
+            Head::remote_current_result_with_store(&*store, name)
+                .await
+                .map_err(|error| RemoteError::BranchList {
+                    detail: error.to_string(),
+                })?
+        }
+        crate::storage::StorageBackendKind::Sqlite => {
+            let db = get_db_conn_instance().await;
+            Head::remote_current_result_with_conn(&db, name)
+                .await
+                .map_err(|error| RemoteError::BranchList {
+                    detail: error.to_string(),
+                })?
+        }
+    };
+    Ok(match head {
+        Some(Head::Branch(branch)) => Some(branch),
+        Some(Head::Detached(_)) | None => None,
+    })
+}
+
+/// Normalize locally-stored remote-tracking [`Branch`] entries for `<name>`
+/// into `short branch name -> commit OID`, skipping the synthetic `HEAD` ref
+/// and failing closed with [`RemoteError::BranchCorrupt`] when duplicate short
+/// and full (`refs/remotes/<name>/<branch>`) entries exist for the same branch.
+fn collect_local_tracking_refs(
+    name: &str,
+    branches: &[Branch],
+) -> Result<HashMap<String, String>, RemoteError> {
+    let prefix = format!("refs/remotes/{name}/");
+    let head_ref = format!("{prefix}HEAD");
+    let mut refs = HashMap::new();
+    for branch in branches {
+        if branch.name == "HEAD" || branch.name == head_ref {
+            continue;
+        }
+        let short = if let Some(stripped) = branch.name.strip_prefix(&prefix) {
+            stripped
+        } else if !branch.name.starts_with("refs/") {
+            branch.name.as_str()
+        } else {
+            continue;
+        };
+        if short == "HEAD" {
+            continue;
+        }
+        if refs
+            .insert(short.to_string(), branch.commit.to_string())
+            .is_some()
+        {
+            return Err(RemoteError::BranchCorrupt {
+                name: format!("{prefix}{short}"),
+                detail: format!(
+                    "corrupt reference store: duplicate short and full remote-tracking branch entries for '{prefix}{short}'"
+                ),
+            });
+        }
+    }
+    Ok(refs)
 }
 
 /// Collect the cached remote-tracking branch OIDs for `<name>` as
 /// `short branch name -> commit OID`, skipping the synthetic `HEAD` ref.
 async fn load_local_tracking_refs(name: &str) -> Result<HashMap<String, String>, RemoteError> {
-    let prefix = format!("refs/remotes/{name}/");
-    let head_ref = format!("{prefix}HEAD");
     let branches = Branch::list_branches_result(Some(name))
         .await
-        .map_err(|error| RemoteError::BranchList {
-            detail: error.to_string(),
+        .map_err(|error| match error {
+            BranchStoreError::Query(detail) => RemoteError::BranchList { detail },
+            BranchStoreError::Corrupt { name, detail } => {
+                RemoteError::BranchCorrupt { name, detail }
+            }
+            other => RemoteError::BranchList {
+                detail: other.to_string(),
+            },
         })?;
-    let mut refs = HashMap::new();
-    for branch in branches {
-        if branch.name == head_ref {
-            continue;
-        }
-        if let Some(short) = branch.name.strip_prefix(&prefix) {
-            refs.insert(short.to_string(), branch.commit.to_string());
-        }
-    }
-    Ok(refs)
+    collect_local_tracking_refs(name, &branches)
 }
 
 /// Classify branches online by comparing the remote's advertised heads against
@@ -1751,28 +1992,57 @@ async fn run_set_branches(
         .collect();
 
     let key = format!("remote.{name}.fetch");
-    let db = get_db_conn_instance().await;
-    let txn_key = key.clone();
-    let txn_refspecs = refspecs.clone();
-    write_transaction::<_, _, (), DbErr>(&db, move |txn| {
-        Box::pin(async move {
+    match crate::storage::runtime::detect_current_repo_backend().map_err(|e| {
+        RemoteError::ConfigWrite {
+            detail: e.to_string(),
+        }
+    })? {
+        crate::storage::StorageBackendKind::Redb => {
+            let store = crate::storage::runtime::open_current_repo_config_store_read_write()
+                .await
+                .map_err(|e| RemoteError::ConfigWrite {
+                    detail: e.to_string(),
+                })?;
             if !add {
-                ConfigKv::unset_all_with_conn(txn, &txn_key)
+                ConfigKv::unset_all_with_store(&*store, &key)
                     .await
-                    .map_err(|e| DbErr::Custom(e.to_string()))?;
+                    .map_err(|e| RemoteError::ConfigWrite {
+                        detail: e.to_string(),
+                    })?;
             }
-            for spec in &txn_refspecs {
-                ConfigKv::add_with_conn(txn, &txn_key, spec, false)
+            for spec in &refspecs {
+                ConfigKv::add_with_store(&*store, &key, spec, false)
                     .await
-                    .map_err(|e| DbErr::Custom(e.to_string()))?;
+                    .map_err(|e| RemoteError::ConfigWrite {
+                        detail: e.to_string(),
+                    })?;
             }
-            Ok(())
-        })
-    })
-    .await
-    .map_err(|e| RemoteError::ConfigWrite {
-        detail: e.to_string(),
-    })?;
+        }
+        crate::storage::StorageBackendKind::Sqlite => {
+            let db = get_db_conn_instance().await;
+            let txn_key = key.clone();
+            let txn_refspecs = refspecs.clone();
+            write_transaction::<_, _, (), DbErr>(&db, move |txn| {
+                Box::pin(async move {
+                    if !add {
+                        ConfigKv::unset_all_with_conn(txn, &txn_key)
+                            .await
+                            .map_err(|e| DbErr::Custom(e.to_string()))?;
+                    }
+                    for spec in &txn_refspecs {
+                        ConfigKv::add_with_conn(txn, &txn_key, spec, false)
+                            .await
+                            .map_err(|e| DbErr::Custom(e.to_string()))?;
+                    }
+                    Ok(())
+                })
+            })
+            .await
+            .map_err(|e| RemoteError::ConfigWrite {
+                detail: e.to_string(),
+            })?;
+        }
+    }
 
     Ok(RemoteOutput::SetBranches {
         name,
@@ -1792,26 +2062,60 @@ async fn run_set_head(
     branch: Option<String>,
 ) -> Result<RemoteOutput, RemoteError> {
     ensure_remote_exists(&name).await?;
-    let db = get_db_conn_instance().await;
+    let backend = crate::storage::runtime::detect_current_repo_backend().map_err(|e| {
+        RemoteError::ConfigWrite {
+            detail: e.to_string(),
+        }
+    })?;
 
     if delete {
-        let txn_name = name.clone();
-        db.transaction::<_, (), DbErr>(move |txn| {
-            Box::pin(async move {
-                // Remote HEAD is a `Head` row (refs/remotes/<name>/HEAD), not a
-                // `Branch` row — delete it directly. Absent row is a no-op.
-                reference::Entity::delete_many()
-                    .filter(reference::Column::Kind.eq(reference::ConfigKind::Head))
-                    .filter(reference::Column::Remote.eq(txn_name))
-                    .exec(txn)
-                    .await?;
-                Ok(())
-            })
-        })
-        .await
-        .map_err(|e| RemoteError::ConfigWrite {
-            detail: e.to_string(),
-        })?;
+        match backend {
+            crate::storage::StorageBackendKind::Redb => {
+                let store = crate::storage::runtime::open_current_git_store_read_write()
+                    .await
+                    .map_err(|e| RemoteError::ConfigWrite {
+                        detail: e.to_string(),
+                    })?;
+                let key = crate::storage::git_store::RefKey::RemoteHead {
+                    remote: name.clone(),
+                };
+                if let Some(existing) =
+                    store
+                        .get_ref(&key)
+                        .await
+                        .map_err(|e| RemoteError::ConfigWrite {
+                            detail: e.to_string(),
+                        })?
+                {
+                    let _ = store
+                        .update_ref_cas(&key, Some(&existing), None, &[])
+                        .await
+                        .map_err(|e| RemoteError::ConfigWrite {
+                            detail: e.to_string(),
+                        })?;
+                }
+            }
+            crate::storage::StorageBackendKind::Sqlite => {
+                let db = get_db_conn_instance().await;
+                let txn_name = name.clone();
+                db.transaction::<_, (), DbErr>(move |txn| {
+                    Box::pin(async move {
+                        // Remote HEAD is a `Head` row (refs/remotes/<name>/HEAD), not a
+                        // `Branch` row — delete it directly. Absent row is a no-op.
+                        reference::Entity::delete_many()
+                            .filter(reference::Column::Kind.eq(reference::ConfigKind::Head))
+                            .filter(reference::Column::Remote.eq(txn_name))
+                            .exec(txn)
+                            .await?;
+                        Ok(())
+                    })
+                })
+                .await
+                .map_err(|e| RemoteError::ConfigWrite {
+                    detail: e.to_string(),
+                })?;
+            }
+        }
         return Ok(RemoteOutput::SetHead {
             name,
             mode: SetHeadMode::Delete,
@@ -1851,20 +2155,42 @@ async fn run_set_head(
         });
     }
 
-    let txn_name = name.clone();
-    let txn_branch = branch.clone();
-    write_transaction::<_, _, (), DbErr>(&db, move |txn| {
-        Box::pin(async move {
-            Head::update_result_with_conn(txn, Head::Branch(txn_branch), Some(&txn_name))
+    match backend {
+        crate::storage::StorageBackendKind::Redb => {
+            let store = crate::storage::runtime::open_current_git_store_read_write()
                 .await
-                .map_err(|e| DbErr::Custom(e.to_string()))?;
-            Ok(())
-        })
-    })
-    .await
-    .map_err(|e| RemoteError::ConfigWrite {
-        detail: e.to_string(),
-    })?;
+                .map_err(|e| RemoteError::ConfigWrite {
+                    detail: e.to_string(),
+                })?;
+            Head::update_for_scope_result_with_store(
+                &*store,
+                Head::Branch(branch.clone()),
+                Some(&name),
+                &crate::internal::worktree_scope::WorktreeScope::Main,
+            )
+            .await
+            .map_err(|e| RemoteError::ConfigWrite {
+                detail: e.to_string(),
+            })?;
+        }
+        crate::storage::StorageBackendKind::Sqlite => {
+            let db = get_db_conn_instance().await;
+            let txn_name = name.clone();
+            let txn_branch = branch.clone();
+            write_transaction::<_, _, (), DbErr>(&db, move |txn| {
+                Box::pin(async move {
+                    Head::update_result_with_conn(txn, Head::Branch(txn_branch), Some(&txn_name))
+                        .await
+                        .map_err(|e| DbErr::Custom(e.to_string()))?;
+                    Ok(())
+                })
+            })
+            .await
+            .map_err(|e| RemoteError::ConfigWrite {
+                detail: e.to_string(),
+            })?;
+        }
+    }
 
     Ok(RemoteOutput::SetHead {
         name,
@@ -2390,5 +2716,100 @@ mod tests {
                 "{argv:?}"
             );
         }
+    }
+
+    #[test]
+    fn remote_discovery_preserves_ssh_connection_failure() {
+        use crate::internal::protocol::ssh_client::{
+            SshConnectionFailed, SshConnectionFailureKind,
+        };
+
+        let failure = SshConnectionFailed::new(SshConnectionFailureKind::TimedOut);
+        let cli_err = CliError::from(RemoteError::Discovery {
+            remote: "origin".to_string(),
+            source: fetch::FetchError::Discovery {
+                remote: "git@github.com:libra-tools/libra.git/".to_string(),
+                source: git_internal::errors::GitError::IOError(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    failure,
+                )),
+            },
+        });
+        assert_eq!(cli_err.stable_code(), StableErrorCode::NetworkUnavailable);
+        assert_eq!(cli_err.message(), failure.message());
+        assert_eq!(
+            cli_err
+                .hints()
+                .iter()
+                .map(|hint| hint.as_str())
+                .collect::<Vec<_>>(),
+            [failure.hint()]
+        );
+    }
+
+    #[test]
+    fn collect_local_tracking_refs_rejects_duplicate_short_and_full_entries() {
+        use git_internal::{hash::ObjectHash, internal::object::types::ObjectType};
+
+        let oid_short = ObjectHash::from_type_and_data(ObjectType::Commit, b"commit-short");
+        let oid_full = ObjectHash::from_type_and_data(ObjectType::Commit, b"commit-full");
+        let oid_main = ObjectHash::from_type_and_data(ObjectType::Commit, b"commit-main");
+
+        let make_branch = |name: &str, commit: ObjectHash| Branch {
+            name: name.to_string(),
+            commit,
+            remote: Some("origin".to_string()),
+        };
+
+        // 1. Duplicate short (`side`) + legacy full (`refs/remotes/origin/side`)
+        //    entries must fail closed with `RemoteError::BranchCorrupt` instead
+        //    of silently overwriting each other.
+        let dup_short_first = vec![
+            make_branch("side", oid_short),
+            make_branch("refs/remotes/origin/side", oid_full),
+        ];
+        let err = collect_local_tracking_refs("origin", &dup_short_first)
+            .expect_err("duplicate short + full tracking entries must return BranchCorrupt");
+        match &err {
+            RemoteError::BranchCorrupt { name, detail } => {
+                assert_eq!(name, "refs/remotes/origin/side");
+                assert!(
+                    detail.contains("duplicate short and full remote-tracking branch entries"),
+                    "unexpected detail: {detail}"
+                );
+            }
+            other => panic!("expected RemoteError::BranchCorrupt, got {other:?}"),
+        }
+        assert_eq!(
+            CliError::from(err).stable_code(),
+            StableErrorCode::RepoCorrupt
+        );
+
+        // 2. Reversed order (full first, then short) and nested branch names
+        //    also fail closed with `RemoteError::BranchCorrupt`.
+        let dup_full_first = vec![
+            make_branch("refs/remotes/origin/feature/side", oid_full),
+            make_branch("feature/side", oid_short),
+        ];
+        let err_rev = collect_local_tracking_refs("origin", &dup_full_first)
+            .expect_err("duplicate full + short nested entries must return BranchCorrupt");
+        assert!(matches!(
+            err_rev,
+            RemoteError::BranchCorrupt { ref name, .. } if name == "refs/remotes/origin/feature/side"
+        ));
+
+        // 3. Distinct short + full branches and synthetic HEAD refs normalize cleanly.
+        let distinct = vec![
+            make_branch("HEAD", oid_main),
+            make_branch("refs/remotes/origin/HEAD", oid_main),
+            make_branch("main", oid_main),
+            make_branch("refs/remotes/origin/side", oid_full),
+            make_branch("refs/remotes/other/side", oid_short),
+        ];
+        let normalized = collect_local_tracking_refs("origin", &distinct)
+            .expect("distinct tracking refs must normalize cleanly");
+        assert_eq!(normalized.len(), 2);
+        assert_eq!(normalized.get("main"), Some(&oid_main.to_string()));
+        assert_eq!(normalized.get("side"), Some(&oid_full.to_string()));
     }
 }

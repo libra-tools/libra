@@ -47,6 +47,8 @@ flowchart TD
 
 ## 实现历史
 
+- 2026-12-01（issues/979 I979-01，ADR-I979-01/02/03）：`FormatType::Custom` 扩为 `{ template, terminator: Terminator::{None, Newline} }`，`parse_pretty_format` 将 `format:` 映射为 `Terminator::None`、`tformat:` 与裸模板映射为 `Terminator::Newline`；`log` 渲染路径对 `Terminator::Newline` 在记录末尾补单换行、对 `Terminator::None` 仅在多提交间插分隔换行且末条不补换行（`--null` 下 `format:` 为 `<rendered>\0`、`tformat:` 为 `<rendered>\n\0`，`--graph` 保持单行换行）；`shortlog` 仅同步枚举构造，不解析 `format:` 前缀也不追加终止符。回归：`command::log::tests::parse_*`、`internal::log::formatter::tests::body_placeholder_*`、`command::log_test::*`（16 项）、`command::show_test::*`（10 项）、`command::shortlog_test::*`（2 项）。
+- 2026-12-01（DIFF-11 / #913）：`generate_diff_with_options` 在生成 commit diff 后调用 `diff::append_function_context_with_regex(..., None, false)`，为 `log -p`、`show` 与 `format-patch` 的 `@@` hunk 头附加默认函数上下文（三者不读取按路径 diff driver 的 `diff.<driver>.xfuncname`，见 `DEFER-DIFF-15`）。回归：`log_test::log_p_and_show_emit_hunk_function_context`（AC3–AC4）。
 - 2026-11-20（LS-01 / #949）：`create_reference_commit_map` 对附注 tag 由单层解引用改为沿整条 tag 链迭代剥皮（`util::peel_to_non_tag_typed`），嵌套 tag 的每一层都装饰目标提交；显式 `--format`/`--pretty` 含 `%D`/`%d` 时在无终端也请求装饰（short，除非 `--decorate=full`/`log.decorate=full` 选择 full），且不受 `--decorate=no`/`--no-decorate` 影响（与 Git 一致）；配置 `format.pretty` 中的 `%D`/`%d` 请求不在本卡范围。回归：`command::log_test::decorate_nested_annotated_tags`（含 200 层链）。
 
 - 本节依据本地 main 分支提交历史重写，筛选与该命令实现、测试或文档路径直接相关的提交；以下是归纳后的实现脉络。
@@ -59,6 +61,7 @@ flowchart TD
 - 2026-07-09（plan-20260708 P1-04）：`CommitFormatter` 的自定义模板从链式 `replace` 改为单次扫描 renderer，补齐 `%b`/`%B`/`%n`/ASCII/control `%xNN`/`%%`/`%aI`/`%cI`/`%at`/`%ct`/`%D`/`%m`/常见 `%C...` color placeholders，并按 Git 规则保留未知占位符字面量；`log -z` 支持 NUL 记录与 `--name-only`/`--name-status` 路径字段，`--name-only --format=%s` 的提交文本与路径区块分隔对齐 Git。回归覆盖：`compat_pretty_format_placeholders`。
 - 2026-07-11（plan-20260708 P1-05d，log 展示默认片）：`format.pretty`、`log.date`、`log.follow` 接入严格 local→global→system 级联；CLI `--oneline`/`--pretty`/`--format`、`--date`、`--follow`/`--no-follow` 分别优先。`format.pretty` 同步作用于 `show`；`log.follow=true` 仅在恰好一个位置路径时自动启用，human/JSON 选择一致，子目录路径先规范化到仓库根。核对既有实现时发现 `--follow` 在重命名提交未切换父路径，现改为反向 exact-blob 状态机：只选当前 tree 已消失的父路径、稳定排序候选，不会把保留源文件的 copy 误判为 rename；每个提交携带的历史路径同步驱动 name-status、stat/shortstat、patch、quiet 验证与 JSON。可跨纯重命名但仍不承诺内容变化/复杂非线性重命名。空值、未知裸 pretty 名、未支持 date mode、无效布尔与 local/global 读取失败均在输出前 fail-closed；system scope 保持既有跳过契约。回归覆盖：`compat_config_defaults_semantics::log_defaults` / `log_default_errors` / `log_follow_defaults`。
 - 历史结论：当前文档应以这些提交之后的代码、测试和兼容矩阵为准；更早的迁移式文档只保留为背景，不再作为事实来源。
+- 2026-12-08 Wave AH（`LSD-15`/`CSN-04`）：全局接入 `GIT_REPLACE_REF_BASE`、`color.decorate.grafted` 着色 `(replaced)`，以及 `RawCommit` + `i18n.logOutputEncoding` 转码。
 
 ## 当前状态
 
@@ -166,3 +169,49 @@ flowchart TD
 - 2026-11-23（LS-27 / #973）：新增 `log --diff-filter`，复用 `diff::parse_diff_filter`/`apply_diff_filter`（提升为 `pub(crate)`），提交级过滤经 `commit_diff_output` 应用，根提交按 `A`；非法字母 `LBR-CLI-002`。回归：`log_diff_filter_selects_commits`（AC1–AC4）。
 
 - 2026-11-25（I957-01 / #957）：共享 `CommitFormatter` 新增固定签名日期占位符 `%as/%ai/%ah`（作者）与 `%cs/%ci/%ch`（提交者），按签名自带时区输出（short/ISO/human），不受 `--date` 影响；`%ad/%cd` 改为时区感知并新增 `--date=human`（同日 `Tue 10:00 +0000`、同年 `Tue Nov 10 10:00`、跨年 `Nov 24 2025`），`--date=short/iso/iso-strict/human` 与对应固定 token 逐字一致；`%ad --date=format:` 仍生效，未知 `%q` 保持原样。回归：`formatter::fixed_date_tests`（6 个固定 token、bypass、tformat/reference、日期模式对照）、`compat_pretty_format_placeholders`（log/show/shortlog 与 Git 逐字）；5/5 兼容用例与 15/15 formatter 单测通过。
+
+- 2026-12-01（I1040-01 / #1040）：新增 `-g` / `--walk-reflogs`（`LogArgs.walk_reflogs`、`validate_walk_reflogs_args`、`execute_walk_reflogs`），支持按 `(timestamp DESC, id DESC)` 跨 SQLite 与 Redb 读出所选引用（默认 `HEAD`、裸分支解析为 `refs/heads/<name>`）的 reflog，并在进入 `CommitFormatter` 前展开 `%gs`（对 `%` 转义为 `%%`）、在默认格式 `commit` 行后插入 `Reflog:`（取 reflog committer 身份）与 `Reflog message:` 两行；对 `--graph`、`--reverse`、负端范围、`--json`、`--machine`、`--oneline` 提前 fail-closed 拒绝（零 stdout）。log -g lists reflog entries newest first。回归：`log_test::log_issue1040_reflog_*`（8 门）。
+
+- 2026-12-01（I1040-04 / #1040）：细化 `validate_walk_reflogs_args` 的 128 类互斥合同（`--graph`、`--reverse` 与 `A..B`/`A...B`/`^X` 负端修订范围均以退出码 128、`LBR-CLI-002` 与 Git 对齐 stderr 拒绝）。
+log -g rejects graph, reverse, and history ranges
+回归：`log_test::log_issue1040_reflog_{graph,reverse,range}_{exit,stderr}` 与 `range_{symmetric,negative}_exit`（8 门）。
+
+- 2026-12-01（I1040-05 / #1040）：锁定 `validate_walk_reflogs_args` 的 129 类输出模式拒绝合同：`log -g --oneline`、`--json log -g`、`--machine log -g` 均在行走前以退出码 129、`LBR-CLI-002`、空 stdout 与对应 stderr 拒绝；`--json log -g --graph` 保持 128 互斥优先。
+log -g rejects json and machine output
+回归：`log_test::log_issue1040_reflog_{oneline_exit,json_exit,json_stderr,json_stdout,machine_exit,machine_stderr,machine_stdout,json_graph_exit}`（8 门）。
+
+- 2026-12-01（I1040-02 / #1040）：在既有 `GraphState`（保留 `render(&mut self, &Commit) -> GraphRender` 签名，不新增第二套渲染器）基础上新增 `GraphState::padding_line` 与 `apply_graph_to_message`，为多行格式（如 `--format=%s%n%b`）续行与正文行交错补齐 `trailing` / padding 列前缀，并以 `init --initial-branch=A` 的 `t6016` 全图历史逐行锁定 `t6016:53-72` 版面。
+log --graph draws Git-style connector rows for merges and forks
+回归：`log_test::log_issue1040_graph_{t6016_all,linear,merge_commit_row,merge_post_row,octopus_row,body_padding,render_prefix,parent_after_child}`（8 门）。
+
+- 2026-12-01（I1040-07 / #1040）：将 `graph_topo_order` 前移至 `select_log_commits` 之前运行（`--skip`/`-n` 按拓扑序列截断，而非按提交者日期序列），并在显式多 tip 输入（`!args.all && ranges.len() > 1`）时按 CLI 顺序将初始 tip 压入 LIFO 栈，保证交错日期合并历史、多 tip 顺序、`--skip` 与 `-n` 全部对齐拓扑顺序。
+log --graph keeps topological order across interleaved dates
+回归：`log_test::log_issue1040_graph_{interleaved_dates,multi_tip_lifo,skip,limit}`（4 门）。
+
+- 2026-12-04（#545 AR-06 / ADR-AR-06-date）：共享 `crates/libra-core/src/internal/log/date_parser.rs::parse_date` 在保留既有日期格式与 RFC 3339 解析分支不变的前提下新增 `%Y-%m-%dT%H:%M:%S%z` 分支，使 `log --since`/`--until` 与 `archive --mtime` 共同支持 ISO 8601 basic 数字偏移（`YYYY-MM-DDTHH:MM:SS±HHMM`）并继续拒绝非法偏移（如 `-2500`）。回归：`internal::log::date_parser::tests::ar06_date_parser_*`（4 门）与 `ar06_log_since_t_basic_offset`。
+- 2026-12-05（Wave AB：`LSD-12` #956、`LSD-13` #957、`LSD-17` #962、`LSD-18` #963、`LSD-20` #965）：
+  - `LSD-12`（#956）：新增 `--do-walk` 与 `--no-tags`，分别与 `--no-walk`/`--tags` 构成后出现优先（last-one-wins，覆盖人类与 `--json` 输出）。
+  - `LSD-13`（#957）：补全 `%ah`/`%ch` 与 `--date=human` 的完整 Git human/relative 日期分支（关闭 `issues/957.md` 的 `DEFER-957-01/02`）。
+  - `LSD-17`（#962）：`--follow` 与 `--no-follow` 改为后出现优先（不再 clap 冲突），并将 `--follow` 路径数不为 1 的校验失败统一为退出码 `128`。
+  - `LSD-18`（#963）：`log -q/--quiet --output=<file>` 抑制前置 diff 标志（如 `-p`/`--stat`），仍将提交头写入 `<file>` 且保持 stdout 为空。
+  - `LSD-20`（#965）：`--since`/`--after` 与 `--until`/`--before` 改为后出现优先，且日期解析新增 RFC 2822、原始 `<ts> <tz>` 与 `@<ts>` 支持。
+
+- 2026-12-06（Wave AC `CSN-10` / `LSD-11`）：① `CSN-10` 新增 `--show-signature`（与 `--no-show-signature` 末次生效，覆盖 `log.showSignature`），人类输出展示 OpenPGP/SSH 验签信息，`--json` 附带结构化 `signature` 对象；② `LSD-11` 分页器对齐 `GIT_PAGER` > `core.pager` > `PAGER` > `less`、默认注入 `LESS=FRX`/`LV=-c` 与 `""`/`"cat"` 绕过。
+
+## Wave AD（2026-12-06，`DFP-15` / `LSD-09` / `LSD-10` / `LSD-14` / `LSD-16`）
+
+- `DFP-15`（`#841`）：统一 `--color-moved`（`blocks`/`dimmed-zebra`/`zebra`/`plain`、`diff.colorMoved`、`MIN_ALNUM_COUNT=20` 回退）。
+- `LSD-09`（`#953`）：`--simplify-by-decoration` 迭代 Kahn 拓扑排序父提交重写、pre-limit 过滤与隐藏引用处理。
+- `LSD-10`（`#954`）：新增 `ReferenceKind::Other`/`Stash`、`--clear-decorations` 从左到右 CLI 顺序与 `log.initialDecorationSet` fail-closed。
+- `LSD-14`（`#959`）：新增 `color.decorate.stash`、`color.decorate.grafted`、规范 SGR 顺序与 `refs/stash`/grafted 装饰。
+- `LSD-16`（`#961`）：`-L` `+count`/`-count`、基于树的 EOF/cannot-be-traced 校验及新增 `--full-diff`（`-L --full-diff` 路径前 exit-128 守卫）。
+- 2026-12-06（Wave AE `DFP-28` / `#913`）：`log -p` 接入按驱动 `diff.<driver>.xfuncname`/`funcname` 块头函数名规则。
+## Wave AF（2026-12-07，`CSR2-03` / `LSD-03` / `LSD-19` / `LSD-21`..`LSD-26`）
+
+- 交付 `--cc -p --stat --color-moved`、`--summary`、`--word-diff*` + `-L`、`--line-prefix`/`--binary`/`--inter-hunk-context`/`--output-indicator-{new,old,context}`/`--full-diff`、`--find-object`、`log -R` / `-L -R`、`--no-color-moved-ws` 与全模式 `--diff-filter`。
+
+## Wave AG（2026-12-08，`GAW-05` / `LSD-07` / `LSD-08` / `LSD-27`）
+
+- `LSD-07`（`#950`）与 `LSD-08`（`#951`）：接入无值 `log.decorate` → `DecorateOptions::Short` 及无值 `log.excludeDecoration` 向 stderr 输出 `error: missing value for 'log.excludeDecoration'`（退出 `0` 且保留装饰）。
+- `LSD-27`（`#1040`）：双后端 reflog 写入尊重 `GIT_REFLOG_ACTION` 与 Git 精确 rebase `%gs`，完成 `TC-3456`（Option B / `ADR-I1040-03`）收口。
+- `GAW-05`（`#670`）：非提交父对象输出 Git 对齐 `"not a commit"` 诊断（`TC-3498` / `t6102#8`）。

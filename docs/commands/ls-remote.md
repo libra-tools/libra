@@ -3,10 +3,10 @@
 List references advertised by a remote repository without downloading objects or updating local refs.
 
 ```bash
-libra ls-remote [OPTIONS] <repository> [patterns...]
+libra ls-remote [OPTIONS] [<repository> [patterns...]]
 ```
 
-`<repository>` can be a configured remote name when run inside a Libra repository, a URL, or a local Git/Libra repository path.
+`<repository>` can be a configured remote name when run inside a Libra repository, a URL, or a local Git/Libra repository path. When omitted, ls-remote without a repository uses the only remote or origin, printing `From <url>` (credential-redacted) to stderr after discovery succeeds unless `--quiet`, `--json`, or `--get-url` is active. If no remote is configured — or multiple remotes exist without `origin` — `ls-remote` exits with status `128` (`LBR-REPO-003`). Unlike Git's `-q`, which only suppresses the `From <url>` line, Libra's global `-q`/`--quiet` suppresses both the `From` line and stdout ref listing.
 
 ## Options
 
@@ -19,6 +19,7 @@ libra ls-remote [OPTIONS] <repository> [patterns...]
 | `--exit-code` | Exit with status 2 when discovery succeeds but no refs match | `libra ls-remote --exit-code origin main` |
 | `--sort <KEY>` | Sort refs by `refname`, `-refname`, `version:refname`, or `-version:refname` | `libra ls-remote --sort=version:refname --tags origin` |
 | `--symref` | Print symbolic-ref targets advertised by the remote (e.g. `ref: refs/heads/main\tHEAD`) above the matching ref | `libra ls-remote --symref origin` |
+| `--upload-pack <EXEC>` | Override built-in upload-pack with a local executable for local path or `file://` repositories (rejected with exit 129 on network URLs) | `libra ls-remote --upload-pack=./helper /path/to/repo.git` |
 | `patterns...` | Match full ref names or trailing path components; `*` and `?` follow Git-style glob behavior and can match `/` | `libra ls-remote origin main 'refs/heads/*'` |
 
 ## Human Output
@@ -102,6 +103,8 @@ HTTP(S) discovery also works outside a local Libra repository: without repositor
 | Repository/config read failure | `LBR-IO-001` | 128 | -- |
 | Named remote not found, invalid or unsupported URL, or invalid ref pattern | `LBR-CLI-003` | 129 | Use `libra remote -v` to inspect configured remotes |
 | Unsupported sort key | `LBR-CLI-002` | 129 | Use `--sort=refname` or `--sort=version:refname` |
+| `--upload-pack` with network URL, bundle file, empty path, or leading `-` program path | `LBR-CLI-002` | 129 | `--upload-pack` only supports local directory paths and `file://` URLs, and rejects program paths starting with `-` |
+| `--upload-pack` helper missing or exiting non-zero | `LBR-NET-001` | 128 | Check that the helper executable exists and succeeds |
 | Other remote authentication or authorization rejection | `LBR-AUTH-002` | 128 | Check SSH key / HTTP credentials and repository access rights |
 | SSH public-key rejection during discovery | `LBR-AUTH-002` | 128 | Check the selected key, SSH agent and repository access; see the [SSH setup guide](https://libra.tools/en/docs/getting-started/ssh) |
 | Network or transport failure | `LBR-NET-001` | 128 | Check the remote URL and network connectivity |
@@ -118,6 +121,19 @@ HTTP(S) discovery also works outside a local Libra repository: without repositor
 - `ls-remote` performs only protocol discovery (the in-process equivalent of `git-upload-pack --advertise-refs` for local Git repositories — Libra reads their refs directly).
 - It does not write objects, remote-tracking refs, config, or working-tree files.
 - `--heads` and `--tags` can be combined to show both branch and tag refs while excluding `HEAD`.
+- `--upload-pack=<program>` applies only to local repository paths and `file://` URLs (network URLs such as `https://` or `ssh://` and bundle files exit `129` with `LBR-CLI-002`). Unlike Git, which runs `<prog> '<path>'` through a shell and reads the advertisement before writing flush, Libra executes the helper directly with an argument vector (no shell, so shell metacharacters are treated literally) and writes the `0000` flush packet and closes stdin before reading up to 16 MiB (`16777216` bytes) of pkt-line advertisement (exceeding the limit or malformed pkt-line exits `128` with `LBR-NET-002`). Missing helper programs and helpers that exit non-zero after printing a complete advertisement both fail with `LBR-NET-001` (exit `128`), and program paths starting with `-` are rejected before spawning with `LBR-CLI-002` (exit `129`). Intentional differences from Git: Git's `connect.c` only rejects leading `-` on repository paths rather than `--upload-pack` program paths, and Git's `disconnect_git` ignores a non-zero helper exit status when a complete advertisement was received. Furthermore, if the helper exceeds the 16 MiB limit, sends a malformed pkt-line header, or produces no advertisement bytes for 5 consecutive seconds after stdin is closed, Libra kills and waits on the helper before exiting `128` (`LBR-NET-002`); this 5-second read-idle timeout is an intentional difference from Git, which imposes no idle timeout.
+
+upload-pack is a program path plus the resolved repository, not a shell command
+
+upload-pack failures exit 128 and a program path starting with a dash is rejected
+
+upload-pack kills a helper that hangs or sends a bad advertisement
+
+- For plain local paths ending in `/.git` (without `--upload-pack`, and excluding `file://` URLs and SSH specs), when `<dir>/.git` does not exist (`symlink_metadata` returns `NotFound`) and `<dir>/.libra` contains a Libra repository, `ls-remote` opens `<dir>` while keeping the original `<dir>/.git` URL in `From <url>`, `--get-url`, `--json`, and diagnostics. A real `.git` directory or symlink (including a dangling symlink) is never replaced. `fetch`, `pull`, `clone`, and `push` do not apply this alias and still fail on a missing `.git` path without modifying the sibling `.libra` repository.
+
+a missing .git path opens the sibling Libra repository
+
+fetch and push still fail on a missing .git path
 - `--get-url` exits before protocol discovery and prints the same redacted URL form used by remote diagnostics.
 - `--exit-code` is a silent script signal: no matches returns status 2 without rendering an error.
 - `--symref` prints a `ref: <target>\t<name>` line above a symbolic ref's own OID line when its name survives the active filters. Advertised `symref=` capabilities remain authoritative. If a transport omits that capability (notably a local Libra source), Libra derives `HEAD` from the advertised HEAD OID and branch tips using the same deterministic resolver as fetch (OID match, then `main`, `master`, first branch). JSON reports the same result in `symrefs[]`.
@@ -179,19 +195,30 @@ with fixed protocol reasons. HTTP(S) discovery/advertisement framing is unchange
 
 ## SSH authentication and captured diagnostics
 
-Libra invokes SSH with `BatchMode=yes` for non-interactive, non-TTY, JSON and
-machine callers. In a human terminal with an effective `ask` policy
-(`ssh.strictHostKeyChecking` unset or `ask`), a first connection to an unknown
-SSH host shows a Git-compatible fingerprint confirmation prompt; accepting it
-writes the host key to your OpenSSH known-hosts destination and the original
-command continues, while rejecting, EOF or a changed host key fails closed.
+Libra **always** invokes SSH transport with `BatchMode=yes`. Interactive
+host-key confirmation is a separate Libra prompt enabled **only** in human
+output mode (never `--json` or `--machine`) when `stdin`, `stdout`, and
+`stderr` are all real TTYs (no environment override), when both Libra's policy
+and OpenSSH's effective `ssh -G` policy for the same transport options resolve
+to `ask`, when `UserKnownHostsFile` is not disabled (`none` or `/dev/null`),
+and when neither `ProxyCommand` nor `ProxyJump` is active. On a first
+connection to an unknown host, Libra runs bounded (`64 KiB` per stream)
+`ssh -G` and `ssh-keyscan`, wire-validates each scanned key (`ssh-ed25519`,
+`ssh-rsa`, `ecdsa-sha2-nistp256/384/521`), and binds each displayed algorithm
+and SHA-256 fingerprint to its validated record: entering `yes` appends all
+displayed validated keys, entering a single SHA-256 fingerprint (optional
+case-insensitive `SHA256:` prefix, **case-sensitive** Base64 body, unique match
+only) appends only that matching key, existing `known_hosts` bytes are
+preserved, and rejecting, EOF, ambiguous/unmatched input, or a changed host key
+fails closed (write I/O errors warn about possible partial writes and never
+retry).
 Libra never prompts for a private-key passphrase - load or unlock an encrypted
 key in `ssh-agent` before retrying. For host trust, verify the fingerprint
-through a trusted provider console or another trusted channel before manually
-updating `~/.ssh/known_hosts`, or make a separate interactive SSH connection and
-compare the displayed fingerprint. For example, `ssh -T git@github.com` uses
-GitHub; use the actual repository SSH user, host and port. Do not accept a
-fingerprint that has not been verified.
+through a trusted provider console or another trusted channel before accepting
+or manually updating `~/.ssh/known_hosts`, or make a separate interactive SSH
+connection and compare the displayed fingerprint. For example,
+`ssh -T git@github.com` uses GitHub; use the actual repository SSH user, host
+and port. Do not accept a fingerprint that has not been verified.
 
 For the strict discovery-only public-key rejection above, the fixed hint asks you
 to check `libra config list --ssh-keys`, your SSH agent and repository access, and
@@ -204,9 +231,14 @@ patch release, whichever is later, automation should accept both `LBR-AUTH-002`
 and the legacy `LBR-NET-002` for this SSH discovery failure.
 
 `ssh.strictHostKeyChecking` retains its existing `ask`, `yes`, `accept-new` and
-`no` values. `ask` leaves that SSH option to the user's SSH configuration;
-`BatchMode=yes` still prevents interactive decisions. Explicit values are
-forwarded to SSH. Choose a host-trust policy appropriate to your repository.
+`no` values. `ask` leaves that SSH option to the user's SSH configuration (OpenSSH's
+effective `ssh -G` policy still governs whether Libra's prompt is eligible);
+`BatchMode=yes` still prevents OpenSSH interactive decisions. Explicit values
+are forwarded to SSH. Unreadable or corrupt config stores and invalid
+`ssh.strictHostKeyChecking` values in any scope fail closed before spawning SSH
+or `ssh-keyscan`, preserving config-error classification (`LBR-IO-001` for read
+failures, `LBR-CLI-002` for invalid values) with the key name, scope, and
+repair hint. Choose a host-trust policy appropriate to your repository.
 
 SSH stderr is always captured, including in terminal sessions. It is drained
 from process startup, retaining at most 64 KiB while counting and hashing the
@@ -296,3 +328,19 @@ reason that does not echo the remote bytes. It is no longer reported as a
 successful empty response. Check the remote Git service or proxy response before
 retrying. Valid empty repositories, supported SHA-1/SHA-256 advertisements,
 existing command hints and structured error fields retain their behavior.
+
+## `ext::` Transport Policy
+
+ext:: transport follows the configured policy
+
+ext:: denial does not spawn a child
+
+ext:: transports pass GIT_NAMESPACE and the working directory to the spawned command
+
+ext:: runs the command as an argument vector and does not use a shell
+
+ls-remote lists namespace refs with their full refs/namespaces prefix
+
+ext:: with --namespace pushes and lists refs inside that namespace
+
+By default, `ext::` remote specs are denied before SSH spec parsing and before any child process is spawned. `ls-remote` rejects denied `ext::` remotes with `LBR-CLI-003` and exit code `129` (message includes `transport 'ext' not allowed`), which is an intentional compatibility difference from Git's `fatal` exit code `128`. When allowed by policy (`protocol.ext.allow`, `protocol.allow`, or `GIT_ALLOW_PROTOCOL`), Libra expands the `ext::` command template via `git-remote-ext` rules without a shell, sets `GIT_EXT_SERVICE` and `GIT_EXT_SERVICE_NOPREFIX`, and passes `GIT_NAMESPACE` and the working directory to the spawned command. Combined with hidden stdio servers `receive-pack` (`I1048-06`) and `upload-pack` (`I1048-08`), `ext::` with `--namespace` pushes and lists refs inside that namespace (`I1048-07`), while direct local `ls-remote` against a SQLite Libra repository lists `namespace_reference` rows with their full `refs/namespaces/<ns>/...` prefix and keeps default branches and tags unprefixed.

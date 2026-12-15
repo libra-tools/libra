@@ -142,8 +142,7 @@ async fn test_remote_add_duplicate_name_returns_error() {
 #[tokio::test]
 #[serial(cwd)]
 async fn test_remote_add_cold_config_flags() {
-    use libra::internal::{db::get_db_conn_instance, model::reference};
-    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+    use libra::storage::{git_store::RefKey, runtime::open_git_store_read_only};
 
     let repo_dir = tempdir().unwrap();
     test::setup_with_new_libra_in(repo_dir.path()).await;
@@ -197,11 +196,13 @@ async fn test_remote_add_cold_config_flags() {
 
     // -m writes the remote HEAD (a Head row keyed by the remote name), even
     // though the tracking ref does not exist yet.
-    let db = get_db_conn_instance().await;
-    let head_row = reference::Entity::find()
-        .filter(reference::Column::Kind.eq(reference::ConfigKind::Head))
-        .filter(reference::Column::Remote.eq("origin".to_string()))
-        .one(&db)
+    let store = open_git_store_read_only(&p.join(".libra"))
+        .await
+        .expect("open git store");
+    let head_row = store
+        .get_ref(&RefKey::RemoteHead {
+            remote: "origin".to_string(),
+        })
         .await
         .expect("query remote HEAD");
     assert!(head_row.is_some(), "-m writes refs/remotes/origin/HEAD");
@@ -1532,7 +1533,7 @@ async fn test_remote_prune_does_not_report_success_when_delete_fails() {
             .success()
     );
 
-    let db_path = repo_dir.join(".libra").join("libra.db");
+    let db_path = repo_storage_db_path(&repo_dir.join(".libra"));
     let original_mode = fs::metadata(&db_path).unwrap().permissions().mode();
     fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o444)).unwrap();
     let output = run_libra_command(&["remote", "prune", "origin"], &repo_dir);
@@ -2987,6 +2988,19 @@ async fn test_t5505_add_another_remote() {
     git_ok(&["commit", "-m", "init"]);
     git_ok(&["branch", "-M", "main"]);
     git_ok(&["push", remote_dir.to_str().unwrap(), "main"]);
+    assert!(
+        std::process::Command::new("git")
+            .args([
+                "-C",
+                remote_dir.to_str().unwrap(),
+                "symbolic-ref",
+                "HEAD",
+                "refs/heads/main",
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
     git_ok(&["checkout", "-b", "dev"]);
     fs::write(work_dir.join("dev.txt"), "dev").unwrap();
     git_ok(&["add", "dev.txt"]);
@@ -3048,8 +3062,9 @@ async fn test_t5505_add_another_remote() {
         );
     }
 
-    // A8: a remote created without any fetch config (old-style) continues to
-    // fetch via the implicit default mapping and is NOT rewritten by fetch.
+    // A8 (updated for CFP-16 / #753 Git parity): a remote with no
+    // `remote.<name>.fetch` refspecs fetches only remote HEAD into FETCH_HEAD
+    // without creating `refs/remotes/<name>/*` and without rewriting config.
     assert_cli_success(
         &run_libra_command(
             &["remote", "add", "legacy", remote_path_str.as_str()],
@@ -3075,8 +3090,12 @@ async fn test_t5505_add_another_remote() {
         Branch::find_branch_result("refs/remotes/legacy/main", Some("legacy"))
             .await
             .expect("query legacy/main")
-            .is_some(),
-        "A8: legacy fetch used the implicit default mapping"
+            .is_none(),
+        "A8: fetch with empty remote.legacy.fetch must not create refs/remotes/legacy/main"
+    );
+    assert_cli_success(
+        &run_libra_command(&["rev-parse", "--verify", "FETCH_HEAD"], &repo_dir),
+        "A8: fetch with empty remote.legacy.fetch must still populate FETCH_HEAD",
     );
     assert!(
         ConfigKv::get_all("remote.legacy.fetch")
@@ -3210,4 +3229,150 @@ async fn test_remote_rename_global_push_default_warns_and_is_unchanged() {
         .expect("read local pushDefault")
         .map(|e| e.value);
     assert!(local_pd.is_none(), "R2: no local pushDefault created");
+}
+
+// issues/541 URM-01: remote show -n fails closed on remote HEAD SELECT error with zero writes.
+#[cfg(feature = "storage-sqlite")]
+#[test]
+fn urm01_remote_head_select_failure() {
+    use sea_orm::{ConnectionTrait, Database, Statement};
+
+    let repo = tempdir().expect("tempdir");
+    let p = repo.path();
+    let env = [("LIBRA_STORAGE_BACKEND", "sqlite")];
+    assert_cli_success(
+        &run_libra_command_with_env(&["init", "--vault=false"], p, &env),
+        "init",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["config", "user.name", "A U Thor"], p, &env),
+        "name",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["config", "user.email", "a@b.c"], p, &env),
+        "email",
+    );
+    fs::write(p.join("a.txt"), "a\n").expect("write");
+    assert_cli_success(
+        &run_libra_command_with_env(&["add", "a.txt"], p, &env),
+        "add",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["commit", "-m", "c", "--no-verify"], p, &env),
+        "commit",
+    );
+    let oid = String::from_utf8_lossy(
+        &run_libra_command_with_env(&["rev-parse", "HEAD"], p, &env).stdout,
+    )
+    .trim()
+    .to_string();
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["remote", "add", "origin", "https://example.com/r.git"],
+            p,
+            &env,
+        ),
+        "remote add",
+    );
+
+    let url = format!(
+        "sqlite://{}?mode=rw",
+        p.join(".libra").join("libra.db").display()
+    );
+    let rt = tokio::runtime::Runtime::new().expect("runtime");
+    let snapshot = || {
+        let u = url.clone();
+        rt.block_on(async move {
+            let mut opts = sea_orm::ConnectOptions::new(u);
+            opts.sqlx_logging(false);
+            let db = Database::connect(opts).await.expect("connect");
+            let refs = db
+                .query_all_raw(Statement::from_string(
+                    sea_orm::DatabaseBackend::Sqlite,
+                    "SELECT id, COALESCE(name,''), kind, COALESCE(\"commit\",''), COALESCE(remote,'') \
+                     FROM reference_backing ORDER BY id"
+                        .to_string(),
+                ))
+                .await
+                .expect("query refs");
+            let logs = db
+                .query_all_raw(Statement::from_string(
+                    sea_orm::DatabaseBackend::Sqlite,
+                    "SELECT id, ref_name, old_oid, new_oid, action FROM reflog ORDER BY id"
+                        .to_string(),
+                ))
+                .await
+                .expect("query reflogs");
+            let refs_s: Vec<String> = refs
+                .into_iter()
+                .map(|r| {
+                    format!(
+                        "{}|{}|{}|{}|{}",
+                        r.try_get_by_index::<i64>(0).unwrap_or_default(),
+                        r.try_get_by_index::<String>(1).unwrap_or_default(),
+                        r.try_get_by_index::<String>(2).unwrap_or_default(),
+                        r.try_get_by_index::<String>(3).unwrap_or_default(),
+                        r.try_get_by_index::<String>(4).unwrap_or_default()
+                    )
+                })
+                .collect();
+            let logs_s: Vec<String> = logs
+                .into_iter()
+                .map(|r| {
+                    format!(
+                        "{}|{}|{}|{}|{}",
+                        r.try_get_by_index::<i64>(0).unwrap_or_default(),
+                        r.try_get_by_index::<String>(1).unwrap_or_default(),
+                        r.try_get_by_index::<String>(2).unwrap_or_default(),
+                        r.try_get_by_index::<String>(3).unwrap_or_default(),
+                        r.try_get_by_index::<String>(4).unwrap_or_default()
+                    )
+                })
+                .collect();
+            db.close().await.ok();
+            (refs_s, logs_s)
+        })
+    };
+
+    rt.block_on(async {
+        let mut opts = sea_orm::ConnectOptions::new(url.clone());
+        opts.sqlx_logging(false);
+        let db = Database::connect(opts).await.expect("connect");
+        for sql in [
+            format!(
+                "INSERT INTO reference (`name`, `kind`, `commit`, `remote`) VALUES ('refs/remotes/origin/main', 'Branch', '{oid}', 'origin')"
+            ),
+            "INSERT INTO reference (`name`, `kind`, `commit`, `remote`) VALUES ('main', 'Head', NULL, 'origin')".to_string(),
+            "ALTER TABLE reference RENAME TO reference_backing".to_string(),
+            "CREATE VIEW reference AS \
+             SELECT id, \
+               CASE WHEN kind = 'Head' AND remote IS NOT NULL \
+                 THEN CAST(abs(-9223372036854775808) AS TEXT) \
+                 ELSE name END AS name, \
+               kind, \"commit\", remote, worktree_id \
+             FROM reference_backing"
+                .to_string(),
+        ] {
+            db.execute_raw(Statement::from_string(sea_orm::DatabaseBackend::Sqlite, sql))
+                .await
+                .expect("exec fault setup sql");
+        }
+        db.close().await.ok();
+    });
+
+    let before = snapshot();
+    let out = run_libra_command_with_env(&["remote", "show", "-n", "origin"], p, &env);
+    assert!(
+        !out.status.success(),
+        "remote show -n must fail on remote HEAD SELECT error; stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!stderr.contains("panicked"), "must not panic: {stderr}");
+    assert_eq!(
+        snapshot(),
+        before,
+        "remote show SELECT error must write zero refs/reflogs"
+    );
 }

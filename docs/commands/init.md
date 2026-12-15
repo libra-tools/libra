@@ -10,11 +10,20 @@ libra init [OPTIONS] [DIRECTORY]
 
 ## Description
 
-`libra init` creates a new Libra repository, seeds the SQLite-backed metadata in
-`.libra/libra.db`, configures `HEAD`, and optionally imports an existing local Git repository.
+`libra init` creates a new Libra repository, initializes its metadata storage
+(SQLite `.libra/libra.db` by default on the `stable` release channel and in
+default `storage-sqlite` source builds; or Redb by default on the `beta`
+dual-backend release channel via `.libra/redb/git.gen-00000001.redb`,
+`.libra/private/capture.gen-00000001.redb`, `.libra/storage-format.json`, and
+`0400` `.libra/private/capture-spool/{tmp,ready,quarantine}` tombstones — where
+`LIBRA_STORAGE_BACKEND=sqlite` still selects SQLite for new repositories and
+existing SQLite repositories remain readable), configures `HEAD`, and optionally
+imports an existing local Git repository. Existing repositories migrate
+bidirectionally with `libra-migrate --to redb` or `libra-migrate --to sqlite`.
 
 Running `libra init` in an existing directory creates a `.libra` subdirectory with the
-object store, SQLite database, default configuration, HEAD pointing to the initial branch,
+object store, metadata database (SQLite by default on `stable`; Redb by default on
+`beta`, or SQLite when `LIBRA_STORAGE_BACKEND=sqlite` is set), default configuration, HEAD pointing to the initial branch,
 and (by default) a vault-backed PGP signing key. If `DIRECTORY` is given and does not exist,
 it is created first.
 
@@ -37,9 +46,14 @@ configuration, `HEAD`, refs, objects, vault, and repository id are otherwise unt
 Opening the database can still apply schema migrations; preserving data does not
 mean preserving the old database schema.
 `--initial-branch` that differs from the existing HEAD is ignored (with a warning).
-A different `--object-format` is refused with `LBR-CLI-002` before any layout or
-database side effect. `--from-git-repository` is rejected on an already-initialized
-repository.
+A different `--object-format` fails closed with `LBR-REPO-003` (exit 128) before any layout or
+database side effect (on SQLite, the comparison opens the repository database read-only with
+`mode=ro` and no schema migrations). If the existing repository carries an unknown stored
+`core.objectformat`, re-initialization also fails closed with `LBR-REPO-002` (exit 128) via the
+same read-only, no-migration check—never falling back to `sha1` or performing layout top-up.
+`--from-git-repository` is rejected on an already-initialized repository.
+
+On Unix, reinitialization handles a static pair of symbolic links that point to each other. During the working-copy snapshot scan, Libra inspects symbolic links and Windows reparse points without following their targets (`lstat_with_reparse_beneath` using `FILE_FLAG_OPEN_REPARSE_POINT` and `beneath` handle validation, bypassing stat short-circuits on reparse entries and failing closed on unsupported tags such as cloud placeholders) so static mutual loops, self-loops, dangling links, and Windows reparse/junction targets never escape the worktree root or trigger `ELOOP`; existing `init` path/layout guards remain unchanged.
 
 Initializing a repository whose storage root is the Libra home itself (`$LIBRA_HOME`,
 default `~/.libra`), or a path inside the global configuration directory
@@ -135,6 +149,18 @@ libra init --initial-branch trunk
 
 Set the object hash algorithm for a **fresh** repository. Accepted values are
 `sha1` (default), `sha256`, and `blake3` (Libra extension; not a Git object format).
+When `--object-format` is omitted for a fresh repository, Libra resolves the default
+format from the cascade `--object-format` > `GIT_DEFAULT_HASH` >
+`init.defaultObjectFormat` (strict `local` -> `global` -> `system` config cascade) >
+`sha1`.
+
+- An unrecognized `init.defaultObjectFormat` config value prints a warning
+  (`unknown hash algorithm '<value>'; falling back to sha1`) and falls back to `sha1`.
+- An unrecognized `GIT_DEFAULT_HASH` environment value fails closed with
+  `LBR-CLI-002` (exit 129) before creating the target directory or any `.libra` files.
+- Re-initialization and `--from-git-repository` do **not** consult `GIT_DEFAULT_HASH`
+  or `init.defaultObjectFormat`; re-initialization preserves the existing format and
+  Git conversion preserves the source repository's format.
 
 ```bash
 libra init --object-format sha256
@@ -144,16 +170,27 @@ libra init --object-format blake3
 Convert (`--from-git-repository`) is SHA-1 Git → SHA-1 Libra only. Passing
 `--object-format sha256` or `blake3` with Convert, or converting a SHA-256 Git
 source, fails closed with `LBR-CLI-002` before any target write. Re-running
-`init` on an existing repository refuses a different `--object-format` the same
-way; create a new repository instead.
+`init` on an existing repository with a different `--object-format` fails closed
+with `LBR-REPO-003` (exit 128) before any layout or database side effect (via a
+read-only `mode=ro`, no-migration comparison connection on SQLite); create a new
+repository instead. If the existing repository stores an unrecognized
+`core.objectformat` value, re-initialization fails closed with `LBR-REPO-002`
+(exit 128) before any layout top-up or schema migration rather than treating it
+as `sha1`.
 
 ### `--from-git-repository <PATH>`
 
 Import objects and refs from an existing local Git repository. The source must contain
-valid `HEAD`, `config`, and `objects` structures. An `origin` remote is configured pointing
+valid `HEAD`, `config`, and `objects` structures. `<PATH>` may be a normal working tree,
+a bare Git directory, a working tree whose `.git` is a `gitdir:` pointer file (for example
+created by `git init --separate-git-dir`), or the `gitdir:` pointer file path itself;
+relative `gitdir:` targets resolve against the pointer file's parent directory. Malformed
+pointer files or pointers to a linked worktree's private gitdir (missing `config` and
+`objects`) fail closed with `LBR-CLI-003` (exit 129) before creating the target directory.
+An `origin` remote is configured pointing
 to the imported branch layout, and the JSON/human result reports the source `HEAD` branch.
-`init.defaultBranch` is not consulted for this conversion path. Empty Git repositories
-(no refs) produce an error.
+`init.defaultBranch`, `GIT_DEFAULT_HASH`, and `init.defaultObjectFormat` are not consulted
+for this conversion path. Empty Git repositories (no refs) produce an error.
 
 For non-bare imports, Libra converts every `.gitignore` it can see into a sibling
 `.libraignore`. Existing user-owned `.libraignore` files are preserved and reported as
@@ -169,31 +206,38 @@ libra init --from-git-repository ../old-project
 ```
 
 **Interruption and recovery.** The conversion is protected by a marker in the storage
-root (`CONVERSION_IN_PROGRESS`), installed after the initial layout and removed only
-after everything succeeded:
+root (`CONVERSION_IN_PROGRESS`), installed right after the minimal storage root is
+created — **before** `prepare_repository_layout`, database creation, or any other target
+write — with directory `fsync` error propagation (if writing or syncing the marker fails,
+any newly created storage root or target directory is removed immediately). The marker is
+removed only as the last write after conversion and vault setup succeed:
 
-- after the marker is installed, an ordinary conversion error rolls back the
-  metadata created by this run; on Unix, SIGINT/SIGTERM also triggers rollback.
-  The conversion can then be retried immediately. An existing bare target
-  directory and its unrelated user files remain in place; the same protection
-  applies when the target path contains symlinks or `..`. User files and the
-  source `.git` are never touched. On Windows, Libra closes the new repository
-  database pool before deleting its SQLite files. If closing fails or times
-  out after 10 seconds, Libra keeps the marker and reports manual recovery
-  steps instead of attempting a partial rollback. Windows has no signal
-  rollback handler; an interrupted process may leave the marker and requires
-  the recovery steps below;
-- a hard kill (SIGKILL, OOM, power loss) leaves the marker behind. Until it is cleared,
+- on any ordinary conversion error, or on Unix `SIGINT` (exit `130`) / `SIGTERM` (exit `143`),
+  Libra rolls back the paths recorded in the marker's `created` list in reverse order —
+  including the storage root, a newly created target directory, vault credentials/files, and
+  every newly generated root or nested `.libraignore` (each registered before it is written).
+  The conversion can then be retried immediately. Pre-existing user files, pre-existing user
+  `.libraignore` files, an existing bare target directory's unrelated contents, and the
+  source `.git` are never touched (including when the target path contains symlinks or `..`).
+  If rollback deletion fails (for example due to read-only subdirectories), the original
+  error code is preserved, `CONVERSION_IN_PROGRESS` is kept on disk, and a cleanup-failure
+  warning plus manual recovery command (`mv <storage> <storage>.incomplete-<timestamp>`) are
+  reported. On Windows, Libra closes the new repository database pool before deleting its
+  SQLite files (keeping the marker and reporting manual recovery if closing fails or times
+  out after 10 seconds), and has no signal rollback handler;
+- a hard kill (`SIGKILL`, OOM, power loss) leaves the marker behind. Until it is cleared,
   other commands refuse instead of presenting the repository as empty: while the
   recorded owner is still running they return `LBR-CONFLICT-002`, and after the
   hard kill they return `LBR-REPO-003` ("incomplete Git conversion");
 - retrying `libra init --from-git-repository <same-source>` after a hard kill verifies that
-  the recorded owner process is gone and that the source still matches, renames the
-  incomplete storage root to a sibling `<storage>.incomplete-<timestamp>` (**never
-  deletes it**), and converts from scratch. For an existing bare target, that aside
-  contains its pre-existing user files; inspect it before removing anything. The aside
-  path is reported in the warnings;
-- on macOS, conversions started by a v0.30.85 build record enough owner
+  the marker is valid (`version: 1`), the storage root is not a symlink, the recorded owner
+  process is gone, and the canonical source still matches; it then atomically renames the
+  incomplete storage root to a sibling `<storage>.incomplete-<timestamp>` (appending `-1`,
+  `-2`, … on collision so an existing aside directory is never overwritten, and **never
+  deleting it**), converts from scratch, and reports the aside path in output and JSON
+  `warnings` (review the aside directory before deleting it; for an existing bare target,
+  that aside also contains pre-existing user files);
+- on macOS, conversions started by a v0.30.85+ build record enough owner
   identity to recognize an exited process, so the same-source retry can
   recover after a hard kill in the same boot session.
   The earlier published `v0.31.0` binary predates this fix; see the
@@ -203,7 +247,13 @@ after everything succeeded:
   has exited; confirm no conversion is running on any host, then follow the
   `LBR-REPO-003` manual-recovery guidance instead of deleting the storage root;
 - a retry is refused when the conversion owner is still running (`LBR-CONFLICT-002`), and
-  when the recorded source differs from the one being converted (`LBR-REPO-003`).
+  when the marker is corrupt/unknown version, the storage root is a symlink, the owner
+  cannot be verified, or the recorded source differs from the one being converted
+  (`LBR-REPO-003`).
+- **Legacy unmarked partial repositories (pre-marker builds):** if an older binary left an
+  incomplete `.libra` without `CONVERSION_IN_PROGRESS`, recover manually by moving it aside
+  and retrying: `mv .libra .libra.incomplete && libra init --from-git-repository <source>`
+  (then inspect `.libra.incomplete` and remove it once confirmed).
 
 ### `--vault <BOOL>`
 
@@ -218,8 +268,19 @@ libra init --vault false
 ### `--template <PATH>`
 
 Path to a template directory whose contents are copied into the new `.libra` directory.
-An empty value (`--template=`) means "no template", like Git: nothing is copied and the
-built-in `info/exclude` + hook templates are skipped.
+When `--template` is omitted, Libra resolves the template directory from the cascade
+`--template` > `GIT_TEMPLATE_DIR` > `init.templateDir` (strict `local` -> `global` ->
+`system` config cascade with leading `~/` expanded to `HOME`) > built-in defaults.
+An empty value (`--template=`) means "no template", like Git: nothing is copied, the
+environment/config cascade is skipped, and the built-in `info/exclude` + hook templates
+are omitted. An explicit `--template <PATH>` pointing to a missing or unreadable path
+(including an over-long `ENAMETOOLONG` name) prints `warning: templates not found in <path>`
+and initializes the same no-template layout instead of failing; a missing `GIT_TEMPLATE_DIR`
+or `init.templateDir` target fails with `LBR-IO-001` (`TemplateNotFound`, exit 128), and
+an unreadable local/global config database while reading `init.templateDir` fails with
+`LBR-IO-001` (matching `init.defaultBranch`). Git-specific files inside a template such as
+`config` are copied as ordinary files and never applied as Libra database configuration
+(intentional difference, ADR-IN-03).
 
 The template can never be copied into itself. A template that **is** the target
 repository is refused with a CLI error (`LBR-CLI-002`), and a template that **contains**
@@ -246,7 +307,7 @@ Specify that the repository is to be shared amongst several users (mirrors the G
 `everybody`, `2`, or an octal file mode such as `0660`, `0640`, `0600`, or `0664`.
 
 `group`/`true`/`1` is recorded in `core.sharedRepository` as `1`; `all`/`world`/`everybody`/`2`
-is recorded as `2`; octal modes are masked with `0666` and persisted in `0%o` format (e.g. `0660`).
+is recorded as `2`; octal modes are masked with `0666` and persisted in `0%o` format (e.g. `0660`, `0666`). For example, `libra init --shared=0666 repo` leaves repository directories traversable (`2777`) and storage files such as `storage-format.json` (and `.libra/libra.db` on SQLite builds) at `0666`.
 `umask`/`false`/`0` does not persist `core.sharedRepository` and removes any existing value on
 re-initialization. Legacy Libra values (`group`, `all`, `umask`, `false`, `0775`) remain fully
 readable and are rewritten to the Git format upon re-initialization. When `--shared` is omitted,
@@ -259,7 +320,8 @@ such as `0400` or `0200` are rejected with `LBR-CLI-002` before any files are cr
 Permissions for files and directories are computed separately aligning with Git's `calc_shared_perm`:
 - Regular files receive shared bits overlay (`0660` for `group`, `0664` for `all`/`everybody`; numeric modes replace the lower 9 bits). Executable files copy read bits to execute bits (`mode |= (mode & 0444) >> 2`).
 - Directories copy read bits to execute bits for directory traversal and receive the setgid bit (`02000`) whenever group access is present (`group`, `all`, or numeric mode with group read/write).
-- The configured shared mode applies to all post-init writes: new loose objects (`0444`/`0440`) and their fanout directories (`2775`/`2750`), repack output (`.pack` and `.idx` files `0444`), the repository database (`libra.db`) and its SQLite sidecars (`0664`/`0640`), and the index file (`0664`/`0640`).
+- The configured shared mode applies to all post-init writes: new loose objects (`0444`/`0440`) and their fanout directories (`2775`/`2750`), repack output (`.pack` and `.idx` files `0444` and `objects/pack` `2775`), the repository database (`libra.db`) and its SQLite sidecars (`0664`/`0640`), the index file (`0664`/`0640`), and post-init metadata write points (`COMMIT_EDITMSG`, `info/operation-pointer.json`, scope lease directories, `maintenance.lock`, `object-index-repair*`, and stash metadata directories). Unshared repositories (`umask`/`false`/`0` or unset) leave post-init objects and fanout directories at the process umask default without setting setgid.
+- Post-init shared-permission helpers fail closed with path context instead of silently ignoring errors: failures reading `core.sharedRepository` surface `LBR-IO-001` (exit 128), and `chmod` failures on loose objects, packs/indexes, database creation/write transactions, index writes, `COMMIT_EDITMSG`, lease directories, `maintenance.lock`, or object-index repair paths surface `LBR-IO-002` (exit 128). Operation pointer (`info/operation-pointer.json`) and stash directory shared-mode failures also propagate without being ignored.
 - Private signing keys in `vault.db` and its SQLite sidecars are strictly excluded and remain owner-only.
 - Symlinks within the repository layout are never followed during permission sweeps.
 
@@ -275,9 +337,17 @@ libra init --shared=0660 shared-repo
 
 ### `--ref-format <FORMAT>`
 
-Select the branch-name validation rules. Accepted values: `strict` (default) and
-`filesystem`. Libra stores refs in SQLite, so Git's storage backends `files` and
-`reftable` are rejected with a hint (intentional difference, D25).
+Select the reference storage format or branch-name validation rules. Accepted values: `files`, `reftable`, `strict` (default), and `filesystem` (`--ref-format=` with an empty value clears/resets `GIT_DEFAULT_REF_FORMAT`, matching Git).
+
+- Passing `files` or `reftable` (directly or via `GIT_DEFAULT_REF_FORMAT`) maps directly to the corresponding Git-compatible reference storage format (`extensions.refstorage=files|reftable` and `core.repositoryformatversion=1`), enforcing fail-closed mismatch guards on re-initialization (`TC-1708` / `TC-1709`, `#550`).
+- Passing `strict` or `filesystem` preserves backward-compatible Libra branch-name validation rules (`strict` / `filesystem`).
+- Combining conflicting `--ref-format` and `--ref-storage-format` values fails with `LBR-CLI-002` (exit `129`).
+
+```bash
+libra init --ref-format=files my-repo
+libra init --ref-format=reftable my-reftable-repo
+libra init --ref-format= my-default-repo
+```
 
 ### `-q, --quiet`
 
@@ -317,7 +387,7 @@ Success output uses past tense:
 ```text
 Initialized empty Libra repository in /path/to/repo/.libra
   branch: main
-  signing: enabled
+  signing: disabled
 ```
 
 `--quiet` suppresses both progress and the final success summary.
@@ -344,7 +414,7 @@ Example:
     "object_format": "sha1",
     "ref_format": "strict",
     "repo_id": "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
-    "vault_signing": true,
+    "vault_signing": false,
     "converted_from": null,
     "ssh_key_detected": "/Users/alice/.ssh/id_ed25519",
     "warnings": [],
@@ -378,18 +448,9 @@ PGP signing is enabled at `init` time, generating a key automatically. Developer
 not need signing can opt out with `--vault false`, but the secure-by-default path means
 new repositories are immediately ready for verified workflows without additional setup.
 
-### No `--separate-git-dir` / `--separate-libra-dir`
+### `--separate-git-dir <PATH>` vs removed `--separate-libra-dir`
 
-Git supports decoupling the `.git` directory from the worktree via `--separate-git-dir`,
-creating a `gitdir:` pointer file. This feature is rarely used, adds complexity to every
-path-resolution routine, and creates subtle breakage when the pointer file or target
-directory is moved independently. Libra removed this feature in favor of always co-locating
-`.libra/` with the worktree root, simplifying the repository discovery algorithm and
-eliminating a source of user confusion.
-
-Both flags are still *parsed*: passing them fails with `LBR-CLI-002` (exit 129) and a
-migration hint instead of a generic "unexpected argument" error (intentional difference
-D25). **Migrating a Git repository that uses `--separate-git-dir`** only needs:
+As of Wave AF (`CFP-07` / `#740`), non-bare `libra init --separate-git-dir <PATH>` is **supported**: repository metadata is stored at `<PATH>`, `<worktree>/.libra` is written as a `gitdir:` pointer file, `core.worktree` is persisted, and full read/write commands run in that pointer layout (`--bare --separate-git-dir` remains refused). Legacy `--separate-libra-dir` remains parsed and refused with `LBR-CLI-002` (exit `129`) and a migration hint (`D25` intentional difference). **Migrating an existing separate-layout or Git `--separate-git-dir` repository** can also run:
 
 ```bash
 libra init --from-git-repository <worktree> <new-dir>
@@ -446,7 +507,7 @@ rather than ongoing cohabitation.
 | Object hash format | `git init --object-format=sha256` | Inherits from Git backend | `libra init --object-format sha256` |
 | Template directory | `git init --template=<dir>` | N/A | `libra init --template <dir>` |
 | Shared permissions | `git init --shared[=<mode>]` | N/A | `libra init --shared[=<mode>]` |
-| Separate storage dir | `git init --separate-git-dir=<dir>` | `jj git init --colocate` | Removed |
+| Separate storage dir | `git init --separate-git-dir=<dir>` | `jj git init --colocate` | `libra init --separate-git-dir <dir>` (non-bare; `--separate-libra-dir` removed) |
 | Import from Git repo | N/A (use `git clone --local`) | `jj git init --git-repo <path>` | `libra init --from-git-repository <path>` |
 | Vault / signing bootstrap | N/A (manual GPG/SSH setup) | N/A | `libra init --vault <bool>` (default: true) |
 | Ref storage format | `git init --ref-format=<format>` (Git 2.45+) | N/A | `libra init --ref-format <format>` |
@@ -462,9 +523,16 @@ Every `InitError` variant maps to an explicit `StableErrorCode`.
 |----------|-----------|------|------|
 | Invalid argument (bad branch name, bad format) | `LBR-CLI-002` | 129 | varies by argument |
 | Empty or invalid `init.defaultBranch` | `LBR-CLI-002` | 129 | fix the local/global value or use `--initial-branch <name>` |
-| Unreadable local/global default config | `LBR-IO-001` | 128 | pass `--initial-branch <name>` to bypass the lookup, or repair the config database named in the error (`libra config --global` cannot repair a repository's local database) |
+| Unreadable local/global default config (including `init.templateDir`, `init.defaultObjectFormat`, and post-init `core.sharedRepository` reads) | `LBR-IO-001` | 128 | pass the explicit CLI flag to bypass the lookup, or repair the config database named in the error (`libra config --global` cannot repair a repository's local database) |
+| Post-init shared-permission `chmod` failure (objects, pack/idx, database/write txn, index, `COMMIT_EDITMSG`, lease dirs, `maintenance.lock`, or object-index repair paths) | `LBR-IO-002` | 128 | inspect permissions or filesystem state on the reported path and retry |
 | Storage root is the Libra home (`~/.libra`) | `LBR-CLI-002` | 129 | "choose a project subdirectory, e.g. `libra init <project>`" |
-| `--from-git-repository` on an already-initialized repo | `LBR-CLI-002` | 129 | "convert into a fresh directory instead" |
+| `--from-git-repository` on an ordinary already-initialized repo | `LBR-CLI-002` | 129 | "convert into a fresh directory instead" |
+| Re-initializing with a different `--object-format` | `LBR-REPO-003` | 128 | "create a new repository with `libra init --object-format <format>` instead" |
+| Re-initializing a repository whose stored `core.objectformat` is unknown (read-only, no-migration check before any layout top-up; never falls back to `sha1`) | `LBR-REPO-002` | 128 | inspect or repair `core.objectformat` (supported values: `sha1`, `sha256`, `blake3`) |
+| Required storage path exists but is not a directory (`.libra` for non-bare; `objects`, `info`, or `hooks` for bare; checked before reinit banner and writes; bare `libra.db` is a file by design) | `LBR-REPO-002` | 128 | "remove or relocate the file, or choose a different target directory" |
+| `--from-git-repository` while another Git conversion is in progress | `LBR-CONFLICT-002` | 128 | "let the running conversion finish, or terminate it and retry" |
+| `--from-git-repository` retry refused (corrupt/unknown marker, symlink storage root, unverifiable owner, or source mismatch) | `LBR-REPO-003` | 128 | manual recovery command (`mv <storage> <storage>.incomplete-<ts>`) |
+| Conversion rollback cleanup failed (warning appended) | (primary code) | 128 | warning with failed paths + manual recovery command; `CONVERSION_IN_PROGRESS` preserved |
 | Source Git repository not found | `LBR-IO-001` | 128 | -- |
 | Source is not a valid Git repository | `LBR-CLI-003` | 129 | "a valid Git repository must contain HEAD, config, and objects" |
 | Template directory not found | `LBR-IO-001` | 128 | -- |
@@ -476,9 +544,11 @@ Every `InitError` variant maps to an explicit `StableErrorCode`.
 
 ## Vault And Identity
 
-- Vault-backed signing is enabled by default
+- `libra init` initializes the repository vault and PGP key by default, but does not enable automatic commit signing (`vault.signing` is left unset, JSON reports `"vault_signing": false`, and human output prints `signing: disabled`)
+- To enable automatic commit signing, set `libra config commit.gpgSign true` or `libra config vault.signing true`, or sign individual commits with `libra commit -S` / `--gpg-sign` (precedence: last CLI signing flag > `commit.gpgSign` > explicit `vault.signing=true` > unsigned)
 - `--vault false` skips vault setup and writes `vault.signing=false`
-- When vault signing is enabled, Libra resolves identity from:
+- Existing repositories that already have `vault.signing=true` keep that setting on re-initialization
+- When initializing the vault PGP key, Libra resolves identity from:
   1. target repository local config
   2. global config
   3. `GIT_COMMITTER_*`, `GIT_AUTHOR_*`, `EMAIL`, `LIBRA_COMMITTER_*`
@@ -494,23 +564,41 @@ This is intentionally less strict than `libra commit`: missing identity does not
 - the source path must point to a valid local Git repository
 - `converted_from` in JSON output reports the canonical source Git directory
 - empty Git repositories fail with a repo-state error because there are no refs to import
+- failures and Unix `SIGINT`/`SIGTERM` roll back the newly created storage root, target directory (if created by this run), vault artifacts, and generated root/nested `.libraignore` files while keeping user files and the source `.git` intact; rollback failures preserve the original error code, keep `CONVERSION_IN_PROGRESS`, and print a warning with a manual recovery command
+- hard-killed conversions can be safely retried with the same source (moving the incomplete storage root aside to `<storage>.incomplete-<ts>`, or `-1`/`-2`… on collision); for legacy unmarked partial `.libra` directories, run `mv .libra .libra.incomplete && libra init --from-git-repository <source>`
 
 ## Compatibility Notes
 
-- `--separate-libra-dir` and `--separate-git-dir` are removed
-- non-bare repositories always use the standard `.libra/` layout inside the worktree
-- historical repositories that used a `gitdir:` `.libra` link file are no longer detected
+- `--separate-libra-dir` is removed (`D25` intentional difference; fails with `LBR-CLI-002` and migration hint). Non-bare `--separate-git-dir <PATH>` is supported (`CFP-07`), writing a `gitdir:` pointer file and persisting `core.worktree`.
+- Non-bare repositories without `--separate-git-dir` use the standard `.libra/` directory inside the worktree.
 
-Migration for old separate-layout repositories:
+Migration for old separate-layout repositories (`--separate-libra-dir`):
 
 ```bash
 rm .libra
 mv /path/to/separate/storage .libra
 ```
 
+> Pointer layout (`--separate-git-dir`): since Wave AF (`CFP-07`), `pointer_layout_permits` restrictions are removed and full read/write commands operate on `gitdir:` pointer layouts.
 
-> `clone --separate-git-dir` pointer layout: when `<worktree>/.libra` is a `gitdir:`
-> pointer file, this command is refused with `LBR-UNSUPPORTED-001` before any index,
-> `HEAD` or ref write. Only `status`, `log`, `cat-file`, the no-argument `branch`
-> listing, `alternates list`, `clone`, `upgrade`, `ui`, `login`, `whoami`, `logout` and
-> `completions` run in that layout.
+reinit warns with git's ignored initial-branch line.
+
+Repository commands validate `core.repositoryformatversion` and `extensions.*` before running: a version above 1, a version-0 repository carrying `extensions.objectformat`, or a version-1 repository carrying an unsupported extension fails with `LBR-REPO-002`. `config` is exempt so the offending keys can be repaired.
+
+Version 1 also validates `extensions.objectformat` against `core.objectformat` (invalid or mismatched values are `LBR-REPO-002`) and `extensions.refstorage` (`files` and `reftable` accepted, other values invalid).
+
+## Wave AE Notes (`GIC-16`)
+
+- Repositories initialized with non-SHA-1 object formats (`sha256` / `blake3`) now record `core.repositoryformatversion=1` together with `extensions.objectformat=<format>` (`TC-1706`).
+- Recognizes and accepts Git's `extensions.noop` (and `extensions.noop-no-arg`) no-op repository extensions alongside `extensions.objectformat` and `extensions.refstorage`.
+
+## Wave AF & `R261209-01` Notes (`GIC-01`, `CFP-07`, `CFP-13`, `#550`)
+
+- **`--ref-format=files|reftable` & `GIT_DEFAULT_REF_FORMAT` (`GIC-01` + `R261209-01` / `#550`)**: `--ref-format=files|reftable` and `GIT_DEFAULT_REF_FORMAT=files|reftable` (plus empty `--ref-format=` reset) now map directly to the corresponding reference storage format (`extensions.refstorage=files|reftable` + `core.repositoryformatversion=1`) with fail-closed re-initialization mismatch checks while keeping `--ref-format=strict|filesystem` backward compatibility (`TC-1708`/`TC-1709`); `snapshot.rs` closes `DEFER-IN-01` (`beneath` hardening) and `DEFER-IN-03` (Windows reparse-point `FILE_FLAG_OPEN_REPARSE_POINT`/`beneath` no-follow & stat short-circuit bypass).
+- **`--separate-git-dir` pointer layout (`CFP-07` / `#740`)**: non-bare `init --separate-git-dir <PATH>` creates repository metadata at `<PATH>`, writes a `gitdir:` pointer file at `<worktree>/.libra`, and persists `core.worktree` (`--bare --separate-git-dir` remains refused); full read and write commands now operate on pointer layouts (`pointer_layout_permits` removed).
+- **`--ref-storage-format` (`CFP-13` / `#750`)**: accepts `files`, `reftable`, `sqlite`, or `redb` (and `GIT_DEFAULT_REF_STORAGE_FORMAT` / `GIT_REF_STORAGE_FORMAT`), persisting `extensions.refstorage` and `core.repositoryformatversion=1` for Git compatibility formats (`files`/`reftable`) with fail-closed re-initialization mismatch checks.
+
+## Wave AH Notes (`GIC-02`, `GIC-14`)
+
+- **Conditional include preflight on re-init (`GIC-02` / `#557`)**: evaluates bounded `-c include.path` and `-c includeIf.{onbranch,gitdir,gitdir/i}` on re-initialization, failing closed with `fatal: bad config line <N> in file <path>` before any repo mutation on malformed included files (`TC-1703`).
+- **Global `--bare` inheritance & immutability (`GIC-14` / `#944`)**: `libra --bare init <dir>` creates an identical bare repository to `libra init --bare <dir>`, and running `libra --bare <cmd>` against an existing non-bare repository never mutates `core.bare` in `config_kv`.

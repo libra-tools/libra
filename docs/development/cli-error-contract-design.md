@@ -39,7 +39,11 @@ commands.
 Separately, Libra's newer root-level output flags use a stricter global
 contract than Git's per-command flags. In particular, global `--quiet`
 suppresses stdout entirely, including primary command results; callers that
-still need success payloads should use `--json` / `--machine`.
+still need success payloads should use `--json` / `--machine`. As a registered
+exception for `libra show` (issue #1043), `show --quiet with --format still prints the format and suppresses the diff`
+(for commits with an explicit CLI `--format`, `--pretty`, or `--oneline`,
+after full quiet validation succeeds; bare `--quiet`, `format.pretty` config
+only, annotated tags, trees, and blobs still emit empty stdout).
 
 ## Design Summary
 
@@ -249,6 +253,11 @@ The following changes are usually backward compatible:
 
 If a published stable code must change, the change should be documented
 explicitly as a breaking change.
+
+Current `config` category codes (`LBR-CONFIG-001`, `LBR-UPGRADE-001`, and
+`LBR-CLOUD-001`) map to the default fatal exit code `128` (and fine-grained
+exit code `8` under `LIBRA_FINE_EXIT_CODES=1`); the historical table under
+`### Exit code semantics` is preserved unchanged for RFC provenance.
 
 ## Migration Guidance
 

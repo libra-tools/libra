@@ -835,7 +835,7 @@ PY
 ### Task CL-23: 适配 `util.rs`/`alternates.rs` 指针布局并使四个基本命令可用（#740）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `done` / `complete`（2026-11-20：新增 `util::resolve_dot_libra_pointer`，仓库发现（`try_get_paths_full_with_storage_lookup`）、`info/*` 候选与 `alternates` 的 objects 解析都跟随 `.libra` 的 `gitdir:` 指针；`status`、`log -n 1`、`cat-file -t HEAD` 与无参 `branch` 在指针布局下可用，`libra alternates add <W>` 记录 `<G>/objects`；`command::clone_test::test_clone_separate_git_dir_pointer_commands` 覆盖 AC1–AC5，nextest 1 run / 1 passed / 0 failed；共享回归 `command::status_test::*` 80 passed / 0 failed；`cargo +nightly fmt --all --check` 与 `cargo clippy --all-targets --all-features -- -D warnings` 均 exit 0；`sh tests/NEXTEST_GROUPS.sh` 后 `.config/nextest.toml` 无变化。本卡为 `REL-CL-01` 家族子卡（无版本 bump，C/D 由 `CL-25` 承接；写 ref 的默认拒绝由 `CL-28` 承接，本卡未放行任何写命令）；按用户 2026-11-20 指令在 `main` 提交推送。）
+**Lifecycle / Acceptance:** `retired` / `superseded`（同文件前面已有同名权威任务；本重复/旧版条目不参与交付与计数。）
 **Description:** 自 `CL-04` 拆出（G-09）。在 `src/utils/util.rs:278,314-324,791-803,1269,1464` 与 `src/command/alternates.rs:91` 解析 `.libra` `gitdir:` 指针，并使 `status`、`log`、`cat-file` 与无参数 `branch` 在该布局下退出 0，`libra alternates add <W>` 解析到 `<G>/objects`。会改 ref 的 `branch` 以及其余子命令由 `CL-28` 默认拒绝（按 G-09 自本卡拆出 `CL-28`）。
 **Out of scope:** 默认拒绝（`CL-28`）；会改 ref 的 `branch`（`CL-28`）；`libra init --separate-git-dir`（保留 D25）。
 **Current evidence:**
@@ -883,7 +883,7 @@ PY
 ### Task CL-28: 在指针布局下拒绝未适配的写命令（#740）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `done` / `complete`（2026-11-20：`src/cli.rs::command_preflight` 在分发前对`.libra` 为 `gitdir:` 指针的布局默认拒绝未适配命令（`LBR-UNSUPPORTED-001`，且不改索引/`HEAD`/ref）；放行 `clone`/`status`/`log`/`cat-file`/`upgrade`/`ui`/`login`/`whoami`/`logout`/`completions`、`alternates list` 与无参数 `branch` 列表。`command::clone_test::test_clone_separate_git_dir_default_deny` 覆盖 AC1–AC4（含索引/引用/工作区快照不变）；`cli::tests::pointer_layout_allowlist_matches_commands` 覆盖 AC5–AC6（逐变体样本表 + 变体名集合相等）。`cargo +nightly fmt --all --check` 与 `cargo clippy --all-targets --all-features -- -D warnings` 均 exit 0；`sh tests/NEXTEST_GROUPS.sh` 后 `.config/nextest.toml` 无变化。本卡为 `REL-CL-01` 家族子卡（无版本 bump，C/D 由 `CL-25` 承接）；按用户 2026-11-20 指令在 `main` 提交推送。）
+**Lifecycle / Acceptance:** `retired` / `superseded`（同文件前面已有同名权威任务；本重复/旧版条目不参与交付与计数。）
 **Description:** 自 `CL-23` 拆出（G-09）。在 `src/cli.rs` `command_preflight`（:1755+）中，当 `.libra` 是 `gitdir:` 指针时默认拒绝。放行名单只有：`clone`；`status`；`log`；`cat-file`；不改 alternates 存储的 `alternates` 子命令；无参数的 `branch`；以及不读写当前仓库的 `upgrade`、`ui`、`login`、`whoami`、`logout`、`completions`（`command_preflight` 对它们返回 `CommandPreflight::none()`，`src/cli.rs:1771-1800`）。`init` 不在放行名单：它会检查并重新初始化既有 `.libra`（`src/command/init.rs:1293` `reinitialize_existing`、`:1697` `ensure_storage_paths_are_directories` 要求 `.libra` 为目录），在指针布局下按默认拒绝处理。会修改 alternates 存储的子命令不在放行名单里。其余 `Commands::*` 变体退出非零，并且不改索引、`HEAD` 或 ref。`_compatibility.md` 的表必须列出每一个变体（文档内容，随 ER-06 文档门逐文件核对）；代码中的指针布局判定由本卡新增的单元测试 `cli::tests::pointer_layout_allowlist_matches_commands` 以命令行样本表核对（AC5–AC6）。本卡是 `REL-CL-01` 子卡 3/4，不单独推送。
 **Out of scope:** 指针发现与只读基本命令（`CL-23`）；把被拒绝的命令改造成真正的指针布局（`DEFER-CL-02`）；稀疏 cone 护栏（`CL-26`/`CL-27`）。
 **Current evidence:**
@@ -933,7 +933,7 @@ PY
 ### Task CL-25: 发布 `REL-CL-01`（`clone --separate-git-dir` 指针布局家族发布点）（#740）
 
 **Task type:** `release`
-**Lifecycle / Acceptance:** `done` / `remote-pending`（2026-11-20：`REL-CL-01` 家族发布点。三张子卡 `CL-04`（`2335f3f`+`d9189cc`）、`CL-23`（`05698cd`）、`CL-28`（`5d3079f`）均已是本卡受测提交的祖先；版本面 patch 0.30.218 → 0.30.219（`Cargo.toml`/`install.sh`/`install.ps1` + `Cargo.lock`），`compat_version_surface_sync` 2 passed；家族聚合守卫 3 passed（`test_clone_separate_git_dir_and_bare_mutex`、`test_clone_separate_git_dir_pointer_commands`、`test_clone_separate_git_dir_default_deny`）；`cargo build --release --bin libra` exit 0。按用户 2026-11-20 指令：全量 `T-2` 未执行（3.5「不进行全量测试」），PR/`gh pr merge` 流程由「main 直接提交推送」替代（3.1），`gh release create` 与 tag 尚未执行（需用户批准后补）。`remote-pending` 指远端发布流水线与 Release 产物仍待用户批准。
+**Lifecycle / Acceptance:** `retired` / `superseded`（同文件前面已有同名权威任务；本重复/旧版条目不参与交付与计数。）
 **Description:** 聚合 `REL-CL-01` 家族子卡 `CL-04`、`CL-23` 与 `CL-28`（不引入新生产代码变更），执行 `patch + 1`、`compat_version_surface_sync` 三处版本面同步、工具链刷新 `Cargo.lock`、全量 `T-2` 门禁、`cargo build --release` 与 `gh release create`；其中 `patch + 1` 版本面同步与 `compat_version_surface_sync` 属 ER-04 C 组强制门（模板 C 组 ①–②），`release.yml` 等远端结果属 ER-04 D 组门（见「执行检查必备需求」），均不计入本卡 G-03 计数。对外发布指针布局、四个只读基本命令，以及 `CL-28` 对未放行子命令的默认拒绝；发布后承载三张子卡本地 `cf` 网站提交的推送与部署核验（「文档与网站验收命令」第 6–7 步，收口 `DEP-CL-15` 窗口）。
 **Out of scope:** 任何新增功能代码实现；`libra init --separate-git-dir`（`DEFER-CL-02`）。
 **Current evidence:**
@@ -985,7 +985,7 @@ PY
 ### Task CL-05: 支持 `libra clone --revision=<rev>` 单修订克隆（#741）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `done` / `complete`（2026-11-20：`CloneArgs` 新增 `--revision=<REV>`，与 `--branch`/`--mirror` 互斥（clap `conflicts_with_all`，`LBR-CLI-002`）；`refs/heads/*` 以单分支 refspec 抓取，其它引用（如 `refs/tags/v0`）映射到临时 `refs/remotes/<n>/_revision` 目的地抓取（fetch 层不接受 tag 目的地）；抓取后置 `Head::Detached(advertised OID)` 并用 `switch::restore_to_commit` 物化工作区，随后删除 `refs/remotes/<n>/*` 的 Branch 行与全部 Tag 行、跳过 `setup_repository`（因此不写 `remote.<n>.fetch`）。新增 `CloneError::RevisionNotFound`（`LBR-CLI-003`）。`test_clone_revision_single_rev`（AC1–AC6）与 `test_clone_revision_conflicts`（AC7–AC8）nextest **2 passed / 0 failed**；`cargo +nightly fmt --all --check` exit 0。按用户 2026-11-20 指令在 `main` 直接提交推送、不等 CI。）
+**Lifecycle / Acceptance:** `retired` / `superseded`（同文件前面已有同名权威任务；本重复/旧版条目不参与交付与计数。）
 **Description:** 为 `CloneArgs` 新增 `--revision=<rev>`（本卡验收引用名形式：`#741` 的 `--bare --revision=refs/heads/main` 与非裸 `refs/tags/v0`（指向 `S1`）；完整 OID 形式与不存在修订的报错见 `DEFER-CL-06`），在 `clone.rs` 与 `fetch.rs`/`protocol` 层仅拉取指定单个修订并检出为游离 HEAD，并与 `--branch`/`--mirror` 互斥。
 **Out of scope:** `--depth` 浅历史截断本身（由既有实现承接）。
 **Current evidence:**
@@ -1039,7 +1039,7 @@ PY
 ### Task CL-06: 支持 `libra clone -c <key=value>` 配置覆盖与 `clone.defaultRemoteName`（#752）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `done` / `complete`（2026-11-20：`CloneArgs` 新增可重复 `-c`/`--config <key=value>`；init 后按命令行顺序写入新仓库配置（多值追加，`config get --all` 得 `1\n2\n`）；`clone.defaultRemoteName` 在初始 fetch 前解析：显式 `--origin` > `-c clone.defaultRemoteName` > 全局 `clone.defaultRemoteName` > `origin`；空键以 `LBR-CLI-002` 拒绝（`CloneError::InvalidConfigEntry`）。`command::clone_test::test_clone_config_overrides` 覆盖 AC1–AC6，nextest 1 passed / 0 failed；`cargo +nightly fmt --all --check` exit 0。按用户 2026-11-20 指令在 `main` 直接提交推送。）
+**Lifecycle / Acceptance:** `retired` / `superseded`（同文件前面已有同名权威任务；本重复/旧版条目不参与交付与计数。）
 **Description:** 为 `CloneArgs` 新增可重复 `-c` / `--config <key=value>`，在初始化目标仓库后写入新仓库配置；其中 `clone.defaultRemoteName` 在初始 fetch 前生效（以 AC3–AC5 的远端跟踪引用观测），其它配置项对本次初始 fetch/checkout 的即时影响不在本卡验收（`DEFER-CL-07`），同时支持 `clone.defaultRemoteName` 并确保显式 `--origin` 优先于 `-c clone.defaultRemoteName`。
 **Out of scope:** 非 `clone` 子命令的全局配置覆盖。
 **Current evidence:**
@@ -1145,7 +1145,7 @@ PY
 ### Task CL-08: 实现 `libra clone -l` / `--local` 硬链接本地对象（#743）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（2026-11-20：本地 Libra 源的对象传输改为「整体接管对象存储」：`adopt_local_objects` 先清空 fetch 产生的目标对象布局，再按源目录逐文件 `hard_link`（同一文件系统 → 共享 inode），首次失败后回退复制（Git `builtin/clone.c:365-369`），显式 `--local` 失败即 `LBR-IO-002`；`info/alternates` 由 `rewrite_alternates_absolute` 把相对条目改写为绝对路径；源对象目录出现符号链接即 fail-closed；`--no-local` 跳过该步骤；`LIBRA_TEST=1` 下的 `LIBRA_TEST_CLONE_HARDLINK_FAIL=first` 为注入接缝。`command::clone_test::test_clone_local_hardlinks_and_no_local` 覆盖 AC1、AC3、AC4、AC5，nextest 1 passed；`clone_test` 全模块 **55 passed / 0 failed**。**AC2（相对 alternates 夹具的端到端用例）尚未落地**，代码路径已实现，故本卡保持 `in-progress`/`locally-accepted`。）
+**Lifecycle / Acceptance:** `retired` / `superseded`（同文件前面已有同名权威任务；本重复/旧版条目不参与交付与计数。）
 **Description:** 当从本地 Libra 仓库（`.libra` 源）执行 `libra clone`（默认或 `-l`/`--local`，未传 `--no-local`）且源与目标在同一文件系统时，使用 `std::fs::hard_link` 链接松散/pack 对象文件（对象目录中的 `info/alternates` 不按普通文件复制或硬链接，而按 Git `copy_alternates` 把相对条目改写为绝对路径写入目标，AC2；按 Git `builtin/clone.c:350-372`：默认本地路径在某个对象硬链接失败时改为复制，并对其后对象不再尝试硬链接；显式 `-l`/`--local` 时硬链接失败即以 `LBR-IO-002` 拒绝；`clone.rs:125-128` 对完整本地 Git 源的 `--depth`/`--filter` 警告为既有行为，本卡不改；本地 Git 源（`.git` 目录）沿用既有复制路径，其硬链接登记 `DEFER-CL-09`）。对象目录树中遇到任何符号链接（目录根 `.libra/objects`、子目录或对象文件）时 fail-closed 拒绝（Git `builtin/clone.c:328-330`），禁止跟随链接读取仓库外内容；复制或硬链接之前先核对源仓库元数据目录（普通仓库为 `<S>/.libra`，裸仓库为 `<S>` 本身；对应 Git 在 `clone_local`→`copy_or_link_directory` 中传给 `die_upon_dubious_ownership` 的 `src_repo`，`builtin/clone.c:381-389,298`）的属主与当前用户一致，不一致即 fail-closed 拒绝，对象目录不能代替这一检查（Libra 无 `safe.directory` 例外配置，本卡不新增）；以本卡新增的测试接缝 `LIBRA_TEST_CLONE_FOREIGN_OWNER=1`（仅 `LIBRA_TEST=1` 时读取，只作用于对源仓库元数据目录的属主判定，对象目录等其它路径的判定不受影响，因而只检查对象目录的实现不会拒绝）验收（AC7）；硬链接之后按 Git `builtin/clone.c:343-361` 用 `lstat` 比对新链接与遍历时观察到的源文件元数据（mode、inode、设备号、大小、uid、gid），不一致即以 `LBR-REPO-003` 拒绝（防遍历与链接之间源文件被替换），以本卡新增的测试接缝 `LIBRA_TEST_CLONE_SWAP_BEFORE_LINK=first`（仅 `LIBRA_TEST=1` 时读取：在记录第一个对象文件的元数据之后、对其调用 `hard_link` 之前，把该源文件替换为内容不同的新普通文件）验收（AC8）；复制回退路径与 Git 相同不另做竞态检测（源仓库属主已由 AC7 限定为当前用户）；默认本地路径与显式 `--local` 共用同一遍历与检查（AC6 对三种位置 × 两种调用形式共 6 个样本逐一验收，任何位置在任一调用形式下漏检都会使 AC6 失败）。硬链接失败回退以本卡新增的测试接缝 `LIBRA_TEST_CLONE_HARDLINK_FAIL=first`（仅 `LIBRA_TEST=1` 时读取，使本次克隆的第一次 `hard_link` 调用失败）注入。（先于 `CL-07` 落地以使 `--no-hardlinks` 可实测验证。）
 **Out of scope:** `--no-hardlinks` 标志（`CL-07`）与 `--reference`（`CL-10`）。
 **Current evidence:**
@@ -2687,7 +2687,7 @@ PY
 ### Task CL-01: 修复 `libra clone --progress` 布尔解析（含重定向 stderr 输出 `%`）（#737）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `done` / `complete`（2026-11-20：`0.30.211`；targeted `command::clone_test::test_clone_boolean_progress_does_not_consume_url` + `test_clone_help_documents_boolean_progress` 2/2，lib `clone_progress_rewrite*` + `index_pack_progress_rewrite*` 11/11；Codex R6 `VERDICT: PASS`；主仓与网站文档已同步；远端 CI 未等待，按用户 2026-11-20 指令 local C/D）
+**Lifecycle / Acceptance:** `retired` / `superseded`（同文件前面已有同名权威任务；本重复/旧版条目不参与交付与计数。）
 **Description:** 按 ADR-CL-01 修复 `libra clone --progress <url>` 将 `<url>` 当成 `--progress` 参数值消费的问题，同时兼容 `clone.rs:111-112` 既有的 `--no-progress` 处理器（不将其提前改写为全局 `--progress=none` 以免绕过原有处理），并确保 `--progress` 在 stderr 重定向至非 TTY 时仍输出 `%` 进度。
 **Out of scope:** 非 `clone` 子命令的全局 `--progress=<mode>` 语义（永久非目标）。
 **Current evidence:**
@@ -2733,7 +2733,7 @@ PY
 ### Task CL-02: 支持 `libra clone -n` 短标志（`--no-checkout`）（#739）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `done` / `complete`（2026-11-20：`CloneArgs::no_checkout` 增补 `short = 'n'`，`libra clone -n` 跳过工作区检出；`command::clone_test::test_clone_short_n_skips_checkout` 覆盖 AC1–AC4，nextest 1 run / 1 passed / 0 failed；共享回归 `test_clone_json_reports_fetch_transfer_counts` 1 passed；`compat_version_surface_sync` 2 passed；`cargo +nightly fmt --all --check` exit 0；`sh tests/NEXTEST_GROUPS.sh` 后 `.config/nextest.toml` 无变化（新用例未进 serial registry）；版本面 patch 0.30.212 → 0.30.213。按用户 2026-11-20 指令在 `main` 直接提交推送、不等 CI。）
+**Lifecycle / Acceptance:** `retired` / `superseded`（同文件前面已有同名权威任务；本重复/旧版条目不参与交付与计数。）
 **Description:** 为 `CloneArgs::no_checkout` 添加 `short = 'n'`，支持 `libra clone -n <url>` 跳过工作区检出，且 stdout 与 stderr 合并输出中匹配 `Clon` 的行恰为 1 行（`#739` 验收第 3 条，对应 Git `t/t5601-clone.sh#4`）。
 **Out of scope:** `--no-checkout` 内部检出跳过逻辑（由既有实现承接）。
 **Current evidence:**
@@ -2779,7 +2779,7 @@ PY
 ### Task CL-03: 支持 `libra clone --no-reject-shallow` 否定标志（#738）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `done` / `complete`（2026-11-20：`CloneArgs` 新增 `--no-reject-shallow`，与 `--reject-shallow` 互为 `overrides_with`（后出现者生效，单独 `--no-reject-shallow` 为默认 no-op）；`command::clone_test::test_clone_no_reject_shallow_overrides_reject_shallow` 覆盖 AC1–AC2（有效 Git 浅源：`--reject-shallow --no-reject-shallow` 退出 0；反向顺序以 `LBR-REPO-003` 拒绝且目标不留 `.libra`），nextest 1 run / 1 passed / 0 failed；共享回归 `test_clone_from_shallow_git_source_matrix` 1 passed；`compat_version_surface_sync` 2 passed；`cargo +nightly fmt --all --check` 与 `cargo clippy --all-targets --all-features -- -D warnings` 均 exit 0；`sh tests/NEXTEST_GROUPS.sh` 后 `.config/nextest.toml` 无变化；版本面 patch 0.30.214 → 0.30.215。按用户 2026-11-20 指令在 `main` 直接提交推送、不等 CI。）
+**Lifecycle / Acceptance:** `retired` / `superseded`（同文件前面已有同名权威任务；本重复/旧版条目不参与交付与计数。）
 **Description:** 为 `CloneArgs` 新增 `--no-reject-shallow` 与 `--reject-shallow` 互相 `overrides_with`（last-one-wins）。
 **Out of scope:** `--reject-shallow` 自身检测逻辑（由既有实现承接）。
 **Current evidence:**
@@ -2821,7 +2821,7 @@ PY
 ### Task CL-04: 支持 `libra clone --separate-git-dir` 并输出与 `--bare` 互斥信息（#740）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `done` / `complete`（2026-11-20：`CloneArgs` 新增 `--separate-git-dir <DIR>`；克隆（含初始检出）先在 `<workdir>/.libra` 内完成，检出后把元数据迁移到 `<DIR>` 并在工作区留下 `gitdir: <DIR>` 指针文件（`relocate_libra_dir`，rename 失败时回退为递归复制，指针写入失败则回滚）；`--bare`/`--mirror` 组合在创建任何目录前以 `LBR-CLI-002` + Git 原文 `options '--bare' and '--separate-git-dir' cannot be used together` 拒绝；`command::clone_test::test_clone_separate_git_dir_and_bare_mutex` 覆盖 AC1–AC8，nextest 1 run / 1 passed / 0 failed；共享回归 `test_clone_bare_and_mirror_default_names_and_layout` 1 passed；`cargo +nightly fmt --all --check` 与 `cargo clippy --all-targets --all-features -- -D warnings` 均 exit 0；`sh tests/NEXTEST_GROUPS.sh` 后 `.config/nextest.toml` 无变化。本卡为 `REL-CL-01` 家族子卡（无版本 bump，C/D 由 `CL-25` 承接）；按用户 2026-11-20 指令在 `main` 直接提交推送。）
+**Lifecycle / Acceptance:** `retired` / `superseded`（同文件前面已有同名权威任务；本重复/旧版条目不参与交付与计数。）
 **Description:** 按 ADR-CL-05 为 `CloneArgs` 新增 `--separate-git-dir <dir>`，将仓库元数据目录初始化至 `<dir>` 并在 `<workdir>/.libra` 写入 `gitdir: <dir>` 指针文件（复用 `src/utils/convert.rs:242-252` 与 `src/utils/util.rs:265`），（`clone` 自身的初始检出须在写入指针文件之前完成或显式使用 `<dir>` 作为仓库路径，不依赖 `CL-23` 的指针发现），同时在 `--bare`/`--mirror` 与 `--separate-git-dir` 组合时输出 Git 兼容的互斥错误提示并清理失败新建目录。（按 G-09 拆出 `CL-23` 承接指针发现；`CL-28`（写命令 fail-closed）再自 `CL-23` 拆出。）
 **Out of scope:** 指针发现与四个基本命令（`CL-23`）；写命令 fail-closed（`CL-28`）；`libra init --separate-git-dir`（保留 D25）。
 **Current evidence:**
@@ -2875,7 +2875,7 @@ PY
 ### Task CL-23: 适配 `util.rs`/`alternates.rs` 指针布局并使四个基本命令可用（#740）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `done` / `complete`（2026-11-20：新增 `util::resolve_dot_libra_pointer`，仓库发现（`try_get_paths_full_with_storage_lookup`）、`info/*` 候选与 `alternates` 的 objects 解析都跟随 `.libra` 的 `gitdir:` 指针；`status`、`log -n 1`、`cat-file -t HEAD` 与无参 `branch` 在指针布局下可用，`libra alternates add <W>` 记录 `<G>/objects`；`command::clone_test::test_clone_separate_git_dir_pointer_commands` 覆盖 AC1–AC5，nextest 1 run / 1 passed / 0 failed；共享回归 `command::status_test::*` 80 passed / 0 failed；`cargo +nightly fmt --all --check` 与 `cargo clippy --all-targets --all-features -- -D warnings` 均 exit 0；`sh tests/NEXTEST_GROUPS.sh` 后 `.config/nextest.toml` 无变化。本卡为 `REL-CL-01` 家族子卡（无版本 bump，C/D 由 `CL-25` 承接；写 ref 的默认拒绝由 `CL-28` 承接，本卡未放行任何写命令）；按用户 2026-11-20 指令在 `main` 提交推送。）
+**Lifecycle / Acceptance:** `retired` / `superseded`（同文件前面已有同名权威任务；本重复/旧版条目不参与交付与计数。）
 **Description:** 自 `CL-04` 拆出（G-09）。在 `src/utils/util.rs:278,314-324,791-803,1269,1464` 与 `src/command/alternates.rs:91` 解析 `.libra` `gitdir:` 指针，并使 `status`、`log`、`cat-file` 与无参数 `branch` 在该布局下退出 0，`libra alternates add <W>` 解析到 `<G>/objects`。会改 ref 的 `branch` 以及其余子命令由 `CL-28` 默认拒绝（按 G-09 自本卡拆出 `CL-28`）。
 **Out of scope:** 默认拒绝（`CL-28`）；会改 ref 的 `branch`（`CL-28`）；`libra init --separate-git-dir`（保留 D25）。
 **Current evidence:**
@@ -2923,7 +2923,7 @@ PY
 ### Task CL-28: 在指针布局下拒绝未适配的写命令（#740）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `done` / `complete`（2026-11-20：`src/cli.rs::command_preflight` 在分发前对`.libra` 为 `gitdir:` 指针的布局默认拒绝未适配命令（`LBR-UNSUPPORTED-001`，且不改索引/`HEAD`/ref）；放行 `clone`/`status`/`log`/`cat-file`/`upgrade`/`ui`/`login`/`whoami`/`logout`/`completions`、`alternates list` 与无参数 `branch` 列表。`command::clone_test::test_clone_separate_git_dir_default_deny` 覆盖 AC1–AC4（含索引/引用/工作区快照不变）；`cli::tests::pointer_layout_allowlist_matches_commands` 覆盖 AC5–AC6（逐变体样本表 + 变体名集合相等）。`cargo +nightly fmt --all --check` 与 `cargo clippy --all-targets --all-features -- -D warnings` 均 exit 0；`sh tests/NEXTEST_GROUPS.sh` 后 `.config/nextest.toml` 无变化。本卡为 `REL-CL-01` 家族子卡（无版本 bump，C/D 由 `CL-25` 承接）；按用户 2026-11-20 指令在 `main` 提交推送。）
+**Lifecycle / Acceptance:** `retired` / `superseded`（同文件前面已有同名权威任务；本重复/旧版条目不参与交付与计数。）
 **Description:** 自 `CL-23` 拆出（G-09）。在 `src/cli.rs` `command_preflight`（:1755+）中，当 `.libra` 是 `gitdir:` 指针时默认拒绝。放行名单只有：`clone`；`status`；`log`；`cat-file`；不改 alternates 存储的 `alternates` 子命令；无参数的 `branch`；以及不读写当前仓库的 `upgrade`、`ui`、`login`、`whoami`、`logout`、`completions`（`command_preflight` 对它们返回 `CommandPreflight::none()`，`src/cli.rs:1771-1800`）。`init` 不在放行名单：它会检查并重新初始化既有 `.libra`（`src/command/init.rs:1293` `reinitialize_existing`、`:1697` `ensure_storage_paths_are_directories` 要求 `.libra` 为目录），在指针布局下按默认拒绝处理。会修改 alternates 存储的子命令不在放行名单里。其余 `Commands::*` 变体退出非零，并且不改索引、`HEAD` 或 ref。`_compatibility.md` 的表必须列出每一个变体（文档内容，随 ER-06 文档门逐文件核对）；代码中的指针布局判定由本卡新增的单元测试 `cli::tests::pointer_layout_allowlist_matches_commands` 以命令行样本表核对（AC5–AC6）。本卡是 `REL-CL-01` 子卡 3/4，不单独推送。
 **Out of scope:** 指针发现与只读基本命令（`CL-23`）；把被拒绝的命令改造成真正的指针布局（`DEFER-CL-02`）；稀疏 cone 护栏（`CL-26`/`CL-27`）。
 **Current evidence:**
@@ -2973,7 +2973,7 @@ PY
 ### Task CL-25: 发布 `REL-CL-01`（`clone --separate-git-dir` 指针布局家族发布点）（#740）
 
 **Task type:** `release`
-**Lifecycle / Acceptance:** `done` / `remote-pending`（2026-11-20：`REL-CL-01` 家族发布点。三张子卡 `CL-04`（`2335f3f`+`d9189cc`）、`CL-23`（`05698cd`）、`CL-28`（`5d3079f`）均已是本卡受测提交的祖先；版本面 patch 0.30.218 → 0.30.219（`Cargo.toml`/`install.sh`/`install.ps1` + `Cargo.lock`），`compat_version_surface_sync` 2 passed；家族聚合守卫 3 passed（`test_clone_separate_git_dir_and_bare_mutex`、`test_clone_separate_git_dir_pointer_commands`、`test_clone_separate_git_dir_default_deny`）；`cargo build --release --bin libra` exit 0。按用户 2026-11-20 指令：全量 `T-2` 未执行（3.5「不进行全量测试」），PR/`gh pr merge` 流程由「main 直接提交推送」替代（3.1），`gh release create` 与 tag 尚未执行（需用户批准后补）。`remote-pending` 指远端发布流水线与 Release 产物仍待用户批准。
+**Lifecycle / Acceptance:** `retired` / `superseded`（同文件前面已有同名权威任务；本重复/旧版条目不参与交付与计数。）
 **Description:** 聚合 `REL-CL-01` 家族子卡 `CL-04`、`CL-23` 与 `CL-28`（不引入新生产代码变更），执行 `patch + 1`、`compat_version_surface_sync` 三处版本面同步、工具链刷新 `Cargo.lock`、全量 `T-2` 门禁、`cargo build --release` 与 `gh release create`；其中 `patch + 1` 版本面同步与 `compat_version_surface_sync` 属 ER-04 C 组强制门（模板 C 组 ①–②），`release.yml` 等远端结果属 ER-04 D 组门（见「执行检查必备需求」），均不计入本卡 G-03 计数。对外发布指针布局、四个只读基本命令，以及 `CL-28` 对未放行子命令的默认拒绝；发布后承载三张子卡本地 `cf` 网站提交的推送与部署核验（「文档与网站验收命令」第 6–7 步，收口 `DEP-CL-15` 窗口）。
 **Out of scope:** 任何新增功能代码实现；`libra init --separate-git-dir`（`DEFER-CL-02`）。
 **Current evidence:**
@@ -3025,7 +3025,7 @@ PY
 ### Task CL-05: 支持 `libra clone --revision=<rev>` 单修订克隆（#741）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `done` / `complete`（2026-11-20：`CloneArgs` 新增 `--revision=<REV>`，与 `--branch`/`--mirror` 互斥（clap `conflicts_with_all`，`LBR-CLI-002`）；`refs/heads/*` 以单分支 refspec 抓取，其它引用（如 `refs/tags/v0`）映射到临时 `refs/remotes/<n>/_revision` 目的地抓取（fetch 层不接受 tag 目的地）；抓取后置 `Head::Detached(advertised OID)` 并用 `switch::restore_to_commit` 物化工作区，随后删除 `refs/remotes/<n>/*` 的 Branch 行与全部 Tag 行、跳过 `setup_repository`（因此不写 `remote.<n>.fetch`）。新增 `CloneError::RevisionNotFound`（`LBR-CLI-003`）。`test_clone_revision_single_rev`（AC1–AC6）与 `test_clone_revision_conflicts`（AC7–AC8）nextest **2 passed / 0 failed**；`cargo +nightly fmt --all --check` exit 0。按用户 2026-11-20 指令在 `main` 直接提交推送、不等 CI。）
+**Lifecycle / Acceptance:** `retired` / `superseded`（同文件前面已有同名权威任务；本重复/旧版条目不参与交付与计数。）
 **Description:** 为 `CloneArgs` 新增 `--revision=<rev>`（本卡验收引用名形式：`#741` 的 `--bare --revision=refs/heads/main` 与非裸 `refs/tags/v0`（指向 `S1`）；完整 OID 形式与不存在修订的报错见 `DEFER-CL-06`），在 `clone.rs` 与 `fetch.rs`/`protocol` 层仅拉取指定单个修订并检出为游离 HEAD，并与 `--branch`/`--mirror` 互斥。
 **Out of scope:** `--depth` 浅历史截断本身（由既有实现承接）。
 **Current evidence:**
@@ -3079,7 +3079,7 @@ PY
 ### Task CL-06: 支持 `libra clone -c <key=value>` 配置覆盖与 `clone.defaultRemoteName`（#752）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `done` / `complete`（2026-11-20：`CloneArgs` 新增可重复 `-c`/`--config <key=value>`；init 后按命令行顺序写入新仓库配置（多值追加，`config get --all` 得 `1\n2\n`）；`clone.defaultRemoteName` 在初始 fetch 前解析：显式 `--origin` > `-c clone.defaultRemoteName` > 全局 `clone.defaultRemoteName` > `origin`；空键以 `LBR-CLI-002` 拒绝（`CloneError::InvalidConfigEntry`）。`command::clone_test::test_clone_config_overrides` 覆盖 AC1–AC6，nextest 1 passed / 0 failed；`cargo +nightly fmt --all --check` exit 0。按用户 2026-11-20 指令在 `main` 直接提交推送。）
+**Lifecycle / Acceptance:** `retired` / `superseded`（同文件前面已有同名权威任务；本重复/旧版条目不参与交付与计数。）
 **Description:** 为 `CloneArgs` 新增可重复 `-c` / `--config <key=value>`，在初始化目标仓库后写入新仓库配置；其中 `clone.defaultRemoteName` 在初始 fetch 前生效（以 AC3–AC5 的远端跟踪引用观测），其它配置项对本次初始 fetch/checkout 的即时影响不在本卡验收（`DEFER-CL-07`），同时支持 `clone.defaultRemoteName` 并确保显式 `--origin` 优先于 `-c clone.defaultRemoteName`。
 **Out of scope:** 非 `clone` 子命令的全局配置覆盖。
 **Current evidence:**
@@ -3129,7 +3129,7 @@ PY
 ### Task CL-08: 实现 `libra clone -l` / `--local` 硬链接本地对象（#743）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `retired` / `superseded`（同文件前面已有同名权威任务；本重复/旧版条目不参与交付与计数。）
 **Description:** 当从本地 Libra 仓库（`.libra` 源）执行 `libra clone`（默认或 `-l`/`--local`，未传 `--no-local`）且源与目标在同一文件系统时，使用 `std::fs::hard_link` 链接松散/pack 对象文件（对象目录中的 `info/alternates` 不按普通文件复制或硬链接，而按 Git `copy_alternates` 把相对条目改写为绝对路径写入目标，AC2；按 Git `builtin/clone.c:350-372`：默认本地路径在某个对象硬链接失败时改为复制，并对其后对象不再尝试硬链接；显式 `-l`/`--local` 时硬链接失败即以 `LBR-IO-002` 拒绝；`clone.rs:125-128` 对完整本地 Git 源的 `--depth`/`--filter` 警告为既有行为，本卡不改；本地 Git 源（`.git` 目录）沿用既有复制路径，其硬链接登记 `DEFER-CL-09`）。对象目录树中遇到任何符号链接（目录根 `.libra/objects`、子目录或对象文件）时 fail-closed 拒绝（Git `builtin/clone.c:328-330`），禁止跟随链接读取仓库外内容；复制或硬链接之前先核对源仓库元数据目录（普通仓库为 `<S>/.libra`，裸仓库为 `<S>` 本身；对应 Git 在 `clone_local`→`copy_or_link_directory` 中传给 `die_upon_dubious_ownership` 的 `src_repo`，`builtin/clone.c:381-389,298`）的属主与当前用户一致，不一致即 fail-closed 拒绝，对象目录不能代替这一检查（Libra 无 `safe.directory` 例外配置，本卡不新增）；以本卡新增的测试接缝 `LIBRA_TEST_CLONE_FOREIGN_OWNER=1`（仅 `LIBRA_TEST=1` 时读取，只作用于对源仓库元数据目录的属主判定，对象目录等其它路径的判定不受影响，因而只检查对象目录的实现不会拒绝）验收（AC7）；硬链接之后按 Git `builtin/clone.c:343-361` 用 `lstat` 比对新链接与遍历时观察到的源文件元数据（mode、inode、设备号、大小、uid、gid），不一致即以 `LBR-REPO-003` 拒绝（防遍历与链接之间源文件被替换），以本卡新增的测试接缝 `LIBRA_TEST_CLONE_SWAP_BEFORE_LINK=first`（仅 `LIBRA_TEST=1` 时读取：在记录第一个对象文件的元数据之后、对其调用 `hard_link` 之前，把该源文件替换为内容不同的新普通文件）验收（AC8）；复制回退路径与 Git 相同不另做竞态检测（源仓库属主已由 AC7 限定为当前用户）；默认本地路径与显式 `--local` 共用同一遍历与检查（AC6 对三种位置 × 两种调用形式共 6 个样本逐一验收，任何位置在任一调用形式下漏检都会使 AC6 失败）。硬链接失败回退以本卡新增的测试接缝 `LIBRA_TEST_CLONE_HARDLINK_FAIL=first`（仅 `LIBRA_TEST=1` 时读取，使本次克隆的第一次 `hard_link` 调用失败）注入。（先于 `CL-07` 落地以使 `--no-hardlinks` 可实测验证。）
 **Out of scope:** `--no-hardlinks` 标志（`CL-07`）与 `--reference`（`CL-10`）。
 **Current evidence:**
@@ -3185,7 +3185,7 @@ PY
 ### Task CL-07: 支持 `libra clone --no-hardlinks` 标志（#742）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `retired` / `superseded`（同文件前面已有同名权威任务；本重复/旧版条目不参与交付与计数。）
 **Description:** 在 `CL-08` 硬链接落地后，为 `CloneArgs` 新增 `--no-hardlinks` 标志，强制复制本地对象而非创建硬链接（验证目标与源对象 inode 明确不同）。
 **Out of scope:** `-l`/`--local` 硬链接实现（已由 `CL-08` 交付）。
 **Current evidence:**
@@ -3227,7 +3227,7 @@ PY
 ### Task CL-09: 支持 `libra clone` 的 `<path>.git` 后缀回退解析（含 `file://`）（#744）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `retired` / `superseded`（同文件前面已有同名权威任务；本重复/旧版条目不参与交付与计数。）
 **Description:** 当 `libra clone <path>` 或 `libra clone file://<path>` 指定的源路径不存在时，按 Git 约定回退探测 `<path>.git`（落点为 `LocalClient::from_path` 的路径解析，`local_client.rs:308`；不改 `fetch.rs`），且 `file://` URL 保持不创建硬链接语义。
 **Out of scope:** HTTP/SSH 远端 URL 重定向（永久非目标）。
 **Current evidence:**
@@ -3273,7 +3273,7 @@ PY
 ### Task CL-10: 实现 `clone --reference` / `--reference-if-able` alternates 借用（#751）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `retired` / `superseded`（同文件前面已有同名权威任务；本重复/旧版条目不参与交付与计数。）
 **Description:** 复用既有 alternates 支持（`src/command/alternates.rs` 与 `clone.rs:1554-1735` `--shared` 注册逻辑）使 `--reference <ref>`（及 `--reference-if-able`）真正注册 `objects/info/alternates` 并在 `fetch` / 协商阶段借用参考库对象以跳过重复传输（并将过时测试 `test_clone_object_alternates_flags_are_noops` 重命名/重写为 `test_clone_reference_alternates_borrows_objects` 与 `test_clone_reference_if_able_and_invalid_repo`）。（按 G-09 自本卡拆出 `CL-18` 处理 `--dissociate`。）
 **Out of scope:** `--dissociate`（由 `CL-18` 承接）。
 **Current evidence:**
@@ -3323,7 +3323,7 @@ PY
 ### Task CL-18: 实现 `clone --dissociate` 拷贝借用对象并解除 alternates（#751）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `retired` / `superseded`（同文件前面已有同名权威任务；本重复/旧版条目不参与交付与计数。）
 **Description:** 自 `CL-10` 拆出：在 `clone --reference <ref> --dissociate` 与 `clone --shared --dissociate` 完成后，分别补全本地缺失对象拷贝并移除 `objects/info/alternates`，保证两种克隆库都完全独立。`--shared --dissociate` 已由既有实现以「不注册 alternates」处理（`src/command/clone.rs:178-182,1567`），`CL-08` 之后其对象按本地克隆规则硬链接或复制——两者都使目标在删除源后完整可读（与 Git 默认本地克隆的硬链接独立性一致），本卡对它只补回归验收（AC4–AC5），不要求对象为独立副本；`--reference --dissociate` 依赖 `CL-10` 新增的借用，是本卡的实现部分。
 **Out of scope:** `--reference` 初始借用协商（`CL-10`）。
 **Current evidence:**
@@ -3372,7 +3372,7 @@ PY
 ### Task CL-12: 校验并拒绝无效 `sparse:` filter 规格（#748）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `retired` / `superseded`（同文件前面已有同名权威任务；本重复/旧版条目不参与交付与计数。）
 **Description:** 在 `clone --filter=sparse:...` 时由传输/协议与本地客户端层（`local_client.rs`、`protocol/mod.rs`、`clone.rs`）校验 sparse filter 表达式（覆盖 `#748` 的两类可解析失败情形：指向不存在 OID 与指向非 blob 对象），输出 Git 兼容错误消息并清理新建目标目录（将旧 `test_clone_unsupported_fetch_optimizations_warn_and_full_clone` 重命名为 `test_clone_rejects_invalid_sparse_filter`；旧用例中与 `--filter` 无关的 `--shallow-since`/`--shallow-exclude` 警告断言原样保留在重写后的用例中，不计入本卡 AC）。本卡发布提交上，以下尚未实现的 filter 以 `LBR-UNSUPPORTED-001` 拒绝：`--filter=blob:none`（AC7 过渡断言，由 `CL-13` 同卡改写）与有效 `sparse:oid`（AC6 过渡断言，由 `CL-29` 同卡改写）；Git 定义而本计划不实现的单独 filter（`tree:<n>`、`object:type=<type>`、`blob:limit=<n>` 等）由解析器默认拒绝：除 `blob:none`、`sparse:oid=`（及 `CL-13`/`CL-24` 处理的组合形式）外的规格一律以 `LBR-UNSUPPORTED-001` 拒绝，自本卡起持续成立、后继卡不改写（AC5 以样本表验收，`DEFER-CL-10`），不静默全量克隆。
 **Out of scope:** promisor lazy fetch（`CL-19`）；多 `--filter` 组合与协商（`CL-13`）。
 **Current evidence:**
@@ -3424,7 +3424,7 @@ PY
 ### Task CL-13: 实现 `--filter=blob:none` 协商、promisor 配置写入与未实现组合 fail-closed（#746, #754）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `retired` / `superseded`（同文件前面已有同名权威任务；本重复/旧版条目不参与交付与计数。）
 **Description:** 将 `CloneArgs::filter` 从 `Option<String>` 改为 `Vec<String>` 以便识别重复 `--filter`：在本卡先支持单个 `--filter=blob:none`（对实际远端名 `<remote_name>` 尊重 `-o`/`--origin` 与 `CL-06` 的 `clone.defaultRemoteName`，写入 `remote.<remote_name>.promisor=true`、`remote.<remote_name>.partialclonefilter` 与 `extensions.partialClone=<remote_name>`，并在本地传输（`local_client.rs:586` 的 `fetch_objects` 及其 Libra 源对象遍历，经 `fetch.rs`/`protocol/mod.rs` 的公共过滤规格）应用 `blob:none` 过滤；网络客户端（`git_client.rs`/`https_client.rs`/`ssh_client.rs`）的 filter 协商延后至 `DEFER-CL-08`（本计划不验收网络远端上的 `--filter` 行为））；在 `CL-24` 落地前，若传入 `combine:*` 或多个取值不同的 `--filter` 则明确 `fail-closed` 拒绝（避免中间发布版本静默忽略组合过滤），远端不广告 `filter` 能力时同样拒绝（本卡新增测试接缝 `LIBRA_TEST_UPLOAD_PACK_NO_FILTER=1`，仅 `LIBRA_TEST=1` 时读取）；本卡同卡改写 `CL-12` 测试的 AC7 过渡断言。（按 G-09 拆出 `CL-19` 先行落地对象读取层按需 lazy fetch，拆出 `CL-24` 承接 `combine:blob:none+tree:1` 传输与无能力回退，拆出 `CL-21` 承接 `Receiving objects` 进度与端到端 lazy fetch 验收。）
 **Out of scope:** 对象读取触发的按需 lazy fetch（`CL-19`）；`combine:blob:none+tree:1` 根树过滤与远端无能力回退（`CL-24`）；`Receiving objects` 进度与端到端 `cat-file` 验证（`CL-21`）。
 **Current evidence:**
@@ -3477,7 +3477,7 @@ PY
 ### Task CL-24: 实现 `combine:blob:none+tree:1` 过滤传输与无能力回退（#746, #754）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `retired` / `superseded`（同文件前面已有同名权威任务；本重复/旧版条目不参与交付与计数。）
 **Description:** 自 `CL-13` 拆出：在 `local_client.rs`、`fetch.rs`、`protocol/mod.rs` 与 `clone.rs` 应用 `combine:blob:none+tree:1` 树深过滤（仅下载根 tree 与 commits；显式 `combine:` 的两种顺序与重复 `--filter` 的两种顺序都按该组合处理，其余组合持续以 `LBR-UNSUPPORTED-001` 拒绝，AC8，`DEFER-CL-10`），并实现远端未广告 `filter` 能力时的安全回退全量克隆（`blob:none` 与本卡组合形式均适用，AC7；是否输出 Git 式回退警告不属本卡契约，本卡不承诺其文案）；同卡改写 `CL-13` 测试的 AC5–AC7 过渡断言（`CL-12` 对无效 `sparse:` 与 AC5 样本表（单独 `tree:<n>`、`object:type=`、`blob:limit=`）的拒绝断言保留：本卡只接受与 `blob:none` 组合的 `tree:1`，见 `DEFER-CL-10`）。（按 G-09 拆出 `CL-29` 承接 `sparse:oid` 过滤与预期缺失对象边界。）
 **Out of scope:** promisor 配置写入（`CL-13`）；`Receiving objects` 进度与端到端 `cat-file` 验证（`CL-21`）。
 **Current evidence:**
@@ -3532,7 +3532,7 @@ PY
 ### Task CL-29: 实现 `sparse:oid` 过滤与预期缺失对象边界（#748；`PM-33`/`t5616#33` 前置）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `retired` / `superseded`（同文件前面已有同名权威任务；本重复/旧版条目不参与交付与计数。）
 **Description:** 自 `CL-24` 拆出：在 `clone.rs`、`fetch.rs`、`protocol/mod.rs` 与 `local_client.rs` 实现 `--filter=sparse:oid=<object-expression>` 的传输、稀疏对象闭包与 promisor 预期缺失元数据。对象表达式必须解析为包含稀疏匹配规则的 blob（不是 tree）；并同卡改写 `CL-12` 测试的 AC6 过渡断言（有效 `sparse:oid` 改为断言克隆成功）；使部分克隆能够表达并保留 Git `sparse:oid` 过滤边界，供 `PM-33`（自 `PM-03` 拆出，见 `DEP-CL-14`）的 `t5616#33`/`TC-0625` `--missing=print|allow-promisor|error` 验收消费。
 **Out of scope:** `rev-list --missing=<action>` 命令行为（`PM-33`）；`Receiving objects` 进度与最终 `cat-file` 收口（`CL-21`）。
 **Current evidence:**
@@ -3583,7 +3583,7 @@ PY
 ### Task CL-21: 实现部分克隆 `Receiving objects` 进度与端到端 lazy fetch 验证（#754）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `retired` / `superseded`（同文件前面已有同名权威任务；本重复/旧版条目不参与交付与计数。）
 **Description:** 自 `CL-13` 拆出：按需拉取（`CL-19` 的 lazy fetch）在进度开启时向 stderr 输出 `Receiving objects`（`#754`，对应 Git `t/t0410-partial-clone.sh#38`；全局 `--progress=none` 时不输出；终端判定沿用全局 `--progress` 的 `auto` 语义，测试以伪终端覆盖），并打通真实 `libra clone --filter=blob:none file://...` 后执行 `libra cat-file -p <rev>:<path>` 端到端按需 lazy fetch 完整链路。
 **Out of scope:** `--filter` 协商与 promisor 配置写入（`CL-13`）；`cat-file` 单对象读写层底层接线（`CL-19`）。
 **Current evidence:**
@@ -3637,7 +3637,7 @@ PY
 ### Task CL-19: 实现 promisor 缺失对象读取触发按需 lazy fetch（#754）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `retired` / `superseded`（同文件前面已有同名权威任务；本重复/旧版条目不参与交付与计数。）
 **Description:** 自 `CL-13` 拆出并前置至 `CL-12`/`CL-13` 之前：在对象读取与存储回退层（`src/utils/storage/local.rs`、`src/utils/object_ext.rs`、`src/command/fetch.rs`、`src/internal/protocol/local_client.rs`、`src/command/cat_file.rs`）实现 promisor 按 `extensions.partialClone` / `remote.<name>.promisor=true` 按需拉取单对象（按 OID；取回的对象按内容计算 OID 后写入对象库，天然以 OID 寻址；复用现有 `LocalClient` 与 `ProtocolClient` 传输接口），使 `libra cat-file -p <rev>:<path>` 在预置 promisor 夹具中自动 lazy fetch 缺失对象（进度输出由 `CL-21` 交付），且在 `--offline` 或 `LIBRA_READ_POLICY=local` 下 fail-closed 不发起网络请求；本卡新增测试接缝 `LIBRA_TEST_TRACE_LAZY_FETCH`（仅 `LIBRA_TEST=1` 时读取，每次发起按需拉取请求前向 stderr 写一行 `libra-test: lazy-fetch want=<n>`），供 AC6/AC8 与 `CL-20` 观测拉取次数。
 **Out of scope:** `clone --filter` CLI 解析与写入 promisor 配置（`CL-13`）。
 **Current evidence:**
@@ -3691,7 +3691,7 @@ PY
 ### Task CL-14: 支持 `clone --ref-storage-format` 与 `rev-parse --show-ref-storage-format`（#750）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `retired` / `superseded`（同文件前面已有同名权威任务；本重复/旧版条目不参与交付与计数。）
 **Description:** 按 ADR-CL-04 在 `src/command/clone.rs` 新增 `--ref-storage-format=<format>` 解析（接受 `sqlite`，对未实现的 `files`/`reftable` 或未知格式 fail-closed 报错，不修改 `src/command/init.rs` 与 D25），并为 `RevParseArgs` 新增 `--show-ref-storage-format` 如实输出 `sqlite`（并在 `COMPATIBILITY.md` 记为 `intentionally-different`，`files`/`reftable` 存储后端延后至 `DEFER-CL-01`）。
 **Out of scope:** 修改 `init --ref-format`（保留 D25）；实现 Git `files` 或 `reftable` ref 存储后端（`DEFER-CL-01`）。
 **Current evidence:**
@@ -3743,7 +3743,7 @@ PY
 ### Task CL-15: 修复 `clone --single-branch` 从游离 HEAD 克隆错误创建 `refs/remotes/origin/main`（#753）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `retired` / `superseded`（同文件前面已有同名权威任务；本重复/旧版条目不参与交付与计数。）
 **Description:** 当源仓库处于游离 HEAD 且执行 `libra clone --single-branch`（未指定 `--branch`）时，仅建立游离 HEAD 而不虚构 `refs/remotes/origin/main`，且后续执行 `libra fetch` 同样不会创建 `refs/remotes/origin/main`。
 **Out of scope:** 正常有分支 HEAD 的 `--single-branch` 克隆（由既有实现承接）。
 **Current evidence:**
@@ -3789,7 +3789,7 @@ PY
 ### Task CL-26: 在 `cli.rs` 为稀疏工作区的检出类命令增加 `fail-closed` 护栏（#756）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `retired` / `superseded`（同文件前面已有同名权威任务；本重复/旧版条目不参与交付与计数。）
 **Description:** 自 `CL-16` 拆出并前置（G-09）：在 `src/cli.rs` `command_preflight`（:1755+）中，对未适配稀疏 cone 的检出类命令建立 `core.sparseCheckout=true` 中央 `fail-closed` 护栏。本卡只覆盖 `checkout`、`switch`、`reset`、`restore`。本卡拆出 `CL-27`，由它承接 `merge`、`pull`、`rebase`、`cherry-pick`、`stash`。
 **Out of scope:** `merge`/`pull`/`rebase`/`cherry-pick`/`stash` 护栏（`CL-27`）；`clone --sparse` cone 物化（`CL-16`）；`merge` 解禁（`CL-20`）；全量 cone 适配（`DEFER-CL-04`）。
 **Current evidence:**
@@ -3835,7 +3835,7 @@ PY
 ### Task CL-27: 在 `cli.rs` 为稀疏工作区的历史类命令增加 `fail-closed` 护栏（#756）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `retired` / `superseded`（同文件前面已有同名权威任务；本重复/旧版条目不参与交付与计数。）
 **Description:** 自 `CL-26` 拆出（G-09）：在同一 `command_preflight` 护栏上覆盖 `merge`、`pull`、`rebase`、`cherry-pick`、`stash`。只有目录重命名合并的解禁由 `CL-20` 承接，其它 `merge` 继续拒绝；本卡 AC1 使用内容修改合并夹具，因而在最终树上继续成立。
 **Out of scope:** `checkout`/`switch`/`reset`/`restore`（`CL-26`）；`merge` 稀疏 lazy fetch 解禁（`CL-20`）。
 **Current evidence:**
@@ -3883,7 +3883,7 @@ PY
 ### Task CL-16: 支持 `libra clone --sparse` 工作区 cone 物化与 skip-worktree 初始化（#756）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `retired` / `superseded`（同文件前面已有同名权威任务；本重复/旧版条目不参与交付与计数。）
 **Description:** 按 ADR-CL-03 为 `CloneArgs` 新增 `--sparse`（并把 `clone.rs:215-224` 的 `--deps-of` 帮助说明中 `NOT --sparse (declined D10)` 字样改为现行说明，由 AC7 验收），局部修订 D10（同步 `COMPATIBILITY.md` 与 `docs/development/commands/_compatibility.md`），在 `src/command/clone.rs` 与 `src/internal/sparse/mod.rs`（新增只含顶层的 cone 成员判定供克隆物化使用，复用索引 skip-worktree 位，无 SQLite schema 变更）初始化 `core.sparseCheckout=true`、`core.sparseCheckoutCone=true`、工作区顶层文件物化及 skip-worktree 索引位；本卡的稀疏状态即这两个配置与 skip-worktree 位，不写入、不启用只读的 `sparse-view` 显示过滤（启用后 `ls-files` 会隐藏 skip-worktree 条目，与 AC5 矛盾；2026-11-18 以 libra 0.30.207 实测 `sparse-view set '/*' '!/*/'` 后 `ls-files -t` 不再列出 `S sub/b.txt`），Git `info/sparse-checkout` 式 cone 规则文件的持久化与规则管理随 `DEFER-CL-04`；在 `src/command/status.rs:563` 仅为 `status` 跳过 `warn_sparse_checkout_unsupported_once`（保留 `add.rs:532`/`commit.rs:3017`/`diff.rs:851` 的既有告警，不改变 `add`/`commit`/`diff` 行为）；本卡不对 `--sparse` 与 `--filter` 的组合另加限制：`#756` 要求的 `--sparse --filter=blob:none` 组合由 `CL-20` 验收（AC1），其余组合不在本计划验收范围（`DEFER-CL-05`）；稀疏仓库中的检出类与历史类写入命令此时仍由 `CL-26`/`CL-27` 拒绝。（G-09：本卡拆出 `CL-20`、`CL-26`、`CL-27`。）
 **Out of scope:** 未适配命令 `fail-closed` 护栏（`CL-26`）；`--sparse --filter=blob:none` 组合及目录重命名合并 lazy fetch（`CL-20`）；`checkout`/`switch`/`reset` 全量 cone 过滤扩展（`DEFER-CL-04`）；独立 `libra sparse-checkout` 子命令（永久非目标）。
 **Current evidence:**
@@ -3935,7 +3935,7 @@ PY
 ### Task CL-20: 实现 `clone --sparse` 部分克隆与目录重命名合并按需 lazy fetch（#756）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `retired` / `superseded`（同文件前面已有同名权威任务；本重复/旧版条目不参与交付与计数。）
 **Description:** 自 `CL-16` 拆出：在 `src/command/clone.rs` 打通 `--sparse --filter=blob:none` 的稀疏部分克隆（与 `CL-16` 的 cone 初始化叠加）并在 `src/cli.rs` `command_preflight` 只为目录重命名合并解开 `core.sparseCheckout=true` 护栏，内容修改、删除和冲突合并继续拒绝，同时在 `src/command/merge.rs`、`src/command/merge/rename_merge.rs`、`src/command/merge/tree_merge.rs` 与 `src/command/fetch.rs` 中新增批量多 OID `fetch_objects_batch` 预取 helper 并打通 `clone --sparse --filter=blob:none`（cone 模式，AC7–AC8）及目录重命名合并时的单次批量按需 lazy fetch（对应 `#756` 的 `TC-0734`，即 Git `t/t6421-merge-partial-clone.sh#2`：1 次拉取取回 6 个对象；拉取次数与对象数经 `CL-19` 新增的 stderr 测试接缝 `LIBRA_TEST_TRACE_LAZY_FETCH`（仅 `LIBRA_TEST=1` 时读取）观测），确保稀疏工作区合并时不会遗漏重命名目标文件。
 **Out of scope:** `--sparse` 基础 cone 初始化与 skip-worktree（`CL-16`）；`checkout`/`switch`/`reset` 护栏（`CL-26`/`DEFER-CL-04`）；`#756` 验收第 4 条（完整 `t6421#2` 需在稀疏仓库内 `checkout`，随 `DEFER-CL-04`）；离线模式下按需拉取被拒绝（`CL-19` AC5–AC6）。
 **Current evidence:**
@@ -3991,7 +3991,7 @@ PY
 ### Task CL-17: 确保默认 `libra clone` 正确持久化 `remote.<name>.fetch`（#876）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `retired` / `superseded`（同文件前面已有同名权威任务；本重复/旧版条目不参与交付与计数。）
 **Description:** 修复默认 `libra clone` 未写入标准 `remote.<name>.fetch=+refs/heads/*:refs/remotes/<name>/*` 配置的缺口（当前仅 `--single-branch` 在 `clone.rs:2043-2054` 写入，`remote add` 已在 `remote.rs:822-834` 写入；`--revision` 克隆不写入，见 AC3），避免后续向 `remote.<name>.fetch` 追加 refspec 后 `fetch --prune` 发生越界修剪。
 **Out of scope:** `fetch --prune` 端到端（`#541` 与 `FP-15` 未就绪）。该场景只登记在 `DEFER-CL-03`，本卡不预置 `#[ignore]` 测试，也不把启用该测试拆成另一张实现卡。非 `--revision` 的 `--bare` 克隆的 refspec 持久化与 `refs/remotes/<name>/*` 布局维持现状（`PM-33` 依赖，见 `DEP-CL-14`）。
 **Current evidence:**

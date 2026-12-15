@@ -50,7 +50,7 @@ libra cherry-pick (--continue | --skip | --abort | --quit)
 
 ## 选项
 
-当 `core.sparseCheckout=true` 时本命令以 `LBR-UNSUPPORTED-001` fail-closed：它会围绕整棵树改写工作区（或索引/stash），而不是稀疏视图（稀疏 cone 物化尚未实现）。
+当 `core.sparseCheckout=true` 时本命令以 `LBR-UNSUPPORTED-001` fail-closed：`cherry-pick` 的稀疏重写尚未实现（请先 `sparse-checkout disable` 或在完整检出下运行）。
 
 ### `-n`, `--no-commit`
 
@@ -97,9 +97,9 @@ libra cherry-pick -m 1 <merge-commit>
 
 当被 pick 的提交是 HEAD 的直接单父子提交、且未设置任何会重写提交的修饰符（如 `-x`/`-s`/`-e`/`-m`）时，直接将 HEAD 快进到该提交，而不重放或重写它（无 hash 漂移）。
 
-### `-S`, `--gpg-sign`
+### `-S`, `--gpg-sign` / `--no-gpg-sign`
 
-使用 libra vault 签名密钥对 cherry-pick 出的提交签名。无论 `vault.signing` 配置默认值如何，显式请求时都会签名。若 vault 无可用签名密钥，则该 pick 失败，而不会产出未签名提交。
+使用 libra vault 签名密钥对 cherry-pick 出的提交签名（或显式抑制签名）。`-S`/`--gpg-sign` 在配置关闭时仍强制签名，`--no-gpg-sign` 在配置开启时抑制签名，两者同时出现时最后一个生效。未传显式标志时，`commit.gpgSign` 优先于 `vault.signing`（后者接受 Git bool-or-int 写法 `true`/`yes`/`on`/`1`/`1k` 及否定形式 `false`/`no`/`off`/`0`），二者均未配置时默认不签名。序列启动时会把本次签名决策快照进 sequencer 状态，冲突后 `--continue` 沿用启动时的判定而不受中途配置修改影响。配置读取失败（`LBR-IO-001`）、非布尔值（`LBR-CLI-002`）或缺少仓库 unseal key（`LBR-AUTH-001`）一律 fail-closed，不写 commit 对象且 `HEAD` 保持不变，绝不静默产出未签名提交。
 
 ### `--allow-empty`
 
@@ -328,3 +328,17 @@ Cherry-pick revision 使用 sidecar Change ID 投影和类型化 predecessor 谱
 
 - `--continue` 不会重新提交已在序列外结束的停止项
 - 冲突标记以缩写提交与主题标注被 pick 的一侧
+
+
+## Wave AC 补充说明（`SAA-03`、`SAA-04`、`SAA-06`）
+
+- `--empty=<stop|drop|keep>` 拒绝与 sequencer 控制选项（`--continue`/`--skip`/`--abort`/`--quit`）组合，支持显式 `--empty=stop` 与多提交空提交停止恢复（`SAA-03`）。
+- 修订范围遵循 `rev-list --reverse` 非线性顺序并支持 `..B`、`A..`、`A...B`、`^A B`，对齐 Git >= 2.21 的 `-m` / `--mainline` 语义（`SAA-04`）。
+- `--rerere-autoupdate` / `--no-rerere-autoupdate` 校验互斥并跨多次冲突 `--continue` 持久化；支持常规 unborn `HEAD` cherry-pick（在 unborn `HEAD` 上抑制写入 `ORIG_HEAD`）以及 `--ff` 暂存条目保护（`SAA-06`）。
+
+## Wave AD 补充说明（`MP2-21`）
+
+- 发生冲突的 `libra cherry-pick` 与 `libra cherry-pick -n` / `--no-commit` 现统一返回对齐 Git 的退出码 `1`（`MP2-21` / `#1028`）。
+## Wave AE 补充说明（`PLM-07`）
+
+- 对齐冲突提示文案（`could not apply <short>... <subject>` 与 Git 风格恢复提示）、未出生 HEAD `--abort` 清理、`--continue` 空补丁 `--empty` 处理以及 `-x`/`-s` 页脚格式。

@@ -17,13 +17,15 @@ Libra 用 `--ai*` 标志扩展了经典命令，用于检查存储在 `libra/int
 
 必须且只能指定一个模式标志。
 
-未给出任何模式标志时，双位置参数 `<type> <object>` 形式输出剥离到 `<type>`（`blob`/`tree`/`commit`/`tag`）的**原始字节**：附注标签按目标逐层剥离，`tree` 请求会把提交剥离到其 tree（tree 为二进制对象，不是 `-p` 列表）。无法剥离到该类型为 `LBR-CLI-003`，未知类型为 `LBR-CLI-002`；任何模式标志（`-t`/`-s`/`-p`/`-e`/`--batch*`/`--ai*`）与双位置形式同用都以 `LBR-CLI-002` 拒绝（校验先于全部模式分派）。Git 模式（`-t`、`-s`、`-p`、`-e`）需要位置 `OBJECT` 参数。AI 模式（`--ai`、`--ai-type`、`--ai-list`、`--ai-list-types`）忽略 `OBJECT`，并在 AI history 分支上操作。
+未给出任何模式标志时，双位置参数 `<type> <object>` 形式（如 `libra cat-file commit HEAD`）输出剥离到 `<type>`（`blob`/`tree`/`commit`/`tag`）的**原始字节**（不追加换行）：附注标签按目标逐层剥离（请求 `blob` 时可剥离指向 blob 的 tag），请求 `tree` 时把提交剥离到其 tree（tree 为二进制对象，不是 `-p` 列表）。先解析 `<object>` 再校验 `<type>`：对象名无法解析时以 `LBR-CLI-003`（退出 129）报 `Not a valid object name <object>`；类型名非法（区分大小写）时按 D 型以 `LBR-CLI-002`、退出 `128` 报 `invalid object type "<type>"`；无法剥离到该类型时按 T 型以 `LBR-CLI-003`（退出 129）报 `libra cat-file <object>: bad file`（与 Git 退出 128 属有意差异）。无模式标志给出 1 个或 3+ 个位置参数时以 `LBR-CLI-002`（退出 129）报 `only two arguments allowed in <type> <object> mode, not <n>`。Git 选项模式（`-t`/`-s`/`-p`/`-e`）缺对象时报 `<object> required with '-<c>'`，多于 1 个位置参数时报 `too many arguments`（均为 `LBR-CLI-002`、退出 129）。Batch 模式（`--batch`/`--batch-check`/`--batch-command`，含 `--batch-all-objects`）不接受位置参数，在读取 stdin 之前以 `LBR-CLI-002`（退出 129）报 `batch modes take no arguments`；`--json`/`--machine` 下 `<type> <object>` 输出 `{"mode":"raw","object":<参数>,"object_type":<type>,"hash":<oid>,"size":<字节数>,"content_base64":<标准 base64>}`。AI 模式（`--ai`/`--ai-type`/`--ai-list`/`--ai-list-types`）忽略单个位置 `OBJECT`（给 2+ 个位置参数仍以 `LBR-CLI-002` 拒绝），并在 AI history 分支上操作。
 
-Git 对象模式与 batch 输入复用 `rev-parse` 的严格 resolver：支持 ref/唯一 OID 前缀、`@`、parent 导航、typed/递归 peel、数字 reflog selector 与 `REV:path`。resolver 必须消费完整输入，因此 `HEAD^{tree}junk` 这类非法后缀会被拒绝，不会只解析一部分。
+Git 对象模式与 batch 输入复用 `rev-parse` 的严格 resolver：支持 ref/唯一 OID 前缀、`@`、parent 导航、typed/递归 peel、数字 reflog selector 与 `REV:path`，并启用前导 `./`/`../` 相对 tree path（相对当前目录解析，越出工作树时失败；其它命令暂不支持相对 tree path）。resolver 必须消费完整输入，因此 `HEAD^{tree}junk` 这类非法后缀会被拒绝，不会只解析一部分。
+
+Colons inside a ^{/pattern} search are not path separators.
 
 Batch 模式仅把不可解析或不存在的名称输出为 `<input> missing`。ref 数据库读取失败或对象损坏/不可读会让命令以结构化错误失败，避免把存储损坏静默伪装成缺失对象。
 
-Batch 模式逐行读取 stdin，并在读取下一行之前先输出当前行的结果。不带 `--buffer` 时每条结果立即 flush，因此调用方可以保持一个 `cat-file --batch` 进程常驻，通过管道交互式查询。输入按原始字节处理：非 UTF-8 的行无法命名任何对象（ref、对象 id 与 tree 条目名均为 UTF-8），会原样回显字节并输出 `<input> missing`，而不会中止整个 batch。
+Batch 模式逐行读取 stdin，并在读取下一行之前先输出当前行的结果。`--batch` 与 `--batch-check` 不会修剪输入行中的空白（仅去掉行尾 `\n` 与紧邻的 `\r`，对齐 Git）：首尾空格均保留为对象名的一部分，空行输出 ` missing`（此前依赖自动修剪空白的调用方需自行修剪输入）。不带 `--buffer` 时每条结果立即 flush，因此调用方可以保持一个 `cat-file --batch` 进程常驻，通过管道交互式查询。输入按原始字节处理：非 UTF-8 的行无法命名任何对象（ref、对象 id 与 tree 条目名均为 UTF-8），会原样回显字节并输出 `<input> missing`，而不会中止整个 batch。
 
 非 squash 合并因冲突暂停时，`AUTO_MERGE` 也可作为对象 spec，表示含冲突标记的自动结果 tree。它只在该 merge state 的生命周期内存在；干净合并和 squash 合并不会创建它。历史伪引用（`ORIG_HEAD`、`MERGE_HEAD`、`CHERRY_PICK_HEAD`、`REVERT_HEAD`、`REBASE_HEAD`、`FETCH_HEAD`）仍不参与对象解析。
 
@@ -35,16 +37,21 @@ Batch 模式逐行读取 stdin，并在读取下一行之前先输出当前行�
 | `-s` | | 打印对象大小（字节）。 |
 | `-p` | | 美化打印对象内容。 |
 | `-e` | | 检查对象是否存在。不带 `--json` 时仅退出状态（0 = 存在，1 = 缺失），无 stdout；带 `--json`/`--machine` 时输出 `{ "exists": bool }`，并保持相同退出码。 |
-| `--batch-check[=<fmt>]` | | 从 stdin 逐行读对象名，输出 `<sha> <type> <size>`（无法解析时输出 `<input> missing`）。可选格式原子 `%(objectname)`/`%(objecttype)`/`%(objectsize)`。 |
-| `--batch[=<fmt>]` | | 同 `--batch-check`，并附加 raw 对象内容与换行。 |
-| `--batch-command[=<fmt>]` | | 从 stdin 逐行读命令：`info <object>`（仅 header）或 `contents <object>`（header + 内容）。`flush` 命令仅在 `--buffer` 下有效。 |
-| `--buffer` | | 对 batch 输出做块缓冲，而不是每个对象 flush 一次。配合 `--batch-command` 时命令先排队，仅在显式 `flush`（或输入结束）时执行；这使 `flush` 生效。需配合 batch 模式。 |
-| `--batch-all-objects` | | 配合 `--batch`/`--batch-check`，对存储中每个对象（loose + packed）按 id 排序处理，替代从 stdin 读取。 |
+| `--batch-check[=<fmt>]` | | 从 stdin 逐行读对象名，输出 `<sha> <type> <size>`（无法解析时输出 `<input> missing`；空输入行输出 ` missing`）。可选格式原子：`%(objectname)`、`%(objecttype)`、`%(objectsize)`、`%(objectmode)`（tree/index 路径解析出的 6 位八进制 mode，其余情况为空）、`%(rest)`（stdin batch 模式中首个 ASCII 空格或制表符之后的内容；`--batch-command` 与 `--batch-all-objects` 下为空）及 `%%`（字面 `%`）。格式串在读取 stdin 前预检：`%(deltabase)` 与 `%(objectsize:disk)` 显式报不支持（`LBR-UNSUPPORTED-001`，退出 128），未知或未闭合原子报 `fatal: bad cat-file format: …`（`LBR-CLI-002`，退出 128）。 |
+| `--batch[=<fmt>]` | | 同 `--batch-check`，并附加 raw 对象内容与换行（空输入行输出 ` missing`）。 |
+| `--batch-command[=<fmt>]` | | 从 stdin 逐行读命令：`info <object>`（仅 header）或 `contents <object>`（header + 内容）。`flush` 命令仅在 `--buffer` 下有效；空输入行以 `fatal: empty command in input` 失败（`LBR-CLI-002`，退出码 128）。 |
+| `--buffer` | | 对 batch 输出做块缓冲，而不是每个对象 flush 一次（覆盖先前的 `--no-buffer`）。配合 `--batch-command` 时命令先排队，仅在显式 `flush`（或输入结束）时执行；这使 `flush` 生效。需配合 batch 模式（否则报 `'--buffer' requires a batch mode`，退出 129）。 |
+| `--no-buffer` | | 每个对象后立即 flush batch 输出而非块缓冲（覆盖先前的 `--buffer`；在 `--batch-command` 中禁用 `flush`）。需配合 batch 模式（否则报 `'--buffer' requires a batch mode`，退出 129）。 |
+| `-z` | | 在 batch 模式（`--batch`、`--batch-check`、`--batch-command`）中按 NUL 分隔读取 stdin 输入；除非同时给出 `-Z`，否则输出仍以换行分隔。需配合 batch 模式（否则报 `'-z' requires a batch mode`，退出 129）。 |
+| `-Z` | | 在 batch 模式（`--batch`、`--batch-check`、`--batch-command`）中对输入与输出都使用 NUL 分隔（包括 `--batch` / `contents` 原始对象内容之后）。同时给出时覆盖 `-z`。需配合 batch 模式（否则报 `'-Z' requires a batch mode`，退出 129）。 |
+| `--batch-all-objects` | | 配合 `--batch`/`--batch-check`，对存储中每个对象（loose + packed）按 id 排序处理，替代从 stdin 读取。需配合 batch 模式（否则报 `'--batch-all-objects' requires a batch mode`，退出 129）；与 `--batch-command` 同用当前显式不支持（`LBR-UNSUPPORTED-001`，退出 128）。 |
+| `--follow-symlinks` | | 在 batch 模式（`--batch`、`--batch-check`、`--batch-command`）中只读对象树跟随 `<tree-ish>:<path>` 内的符号链接（最多 40 次，不访问工作区文件系统）；index 形式（`:<path>`）不跟随。四种特殊输出不受格式串影响：`dangling <len>`、`loop <len>`、`notdir <len>`（附输入名）与 `symlink <len>`（附越界路径），以换行或 `-Z` 下的 NUL 分隔。覆盖先前的 `--no-follow-symlinks`。需配合 batch 模式（否则报 `'--follow-symlinks' requires a batch mode`，退出 129）。 |
+| `--no-follow-symlinks` | | 在 batch 模式中不跟随符号链接（覆盖先前的 `--follow-symlinks`）；单独用于非 batch 模式时作为无操作接受。 |
 | `--ai <ID>` | | 按 ID 美化打印 AI 对象。接受 `TYPE:ID` 以消除歧义。 |
 | `--ai-type <ID>` | | 打印给定 ID 的 AI 对象类型。 |
 | `--ai-list <TYPE>` | | 列出给定类型的所有 AI 对象（例如 `intent`、`patchset`、`event`）。 |
 | `--ai-list-types` | | 列出 history 分支中存在的所有 AI 对象类型。 |
-| `<OBJECT>` | | Git 对象 spec：哈希/ref、typed peel、数字 reflog selector 或 `REV:path`。`-t`/`-s`/`-p`/`-e` 必需；`--ai*` 模式忽略；batch 模式改从 stdin 读取对象 spec。 |
+| `[<TYPE>] <OBJECT>` | | Git 对象 spec：哈希/ref、typed peel、数字 reflog selector 或 `REV:path`。`-t`/`-s`/`-p`/`-e` 必需（缺失报 `<object> required with '-<c>'`，多余报 `too many arguments`）；batch 模式拒绝位置参数（`batch modes take no arguments`）；`--ai*` 模式忽略单个位置参数；无模式标志时传两个参数 `<TYPE> <OBJECT>`（如 `libra cat-file commit HEAD`）。 |
 
 ### 示例
 
@@ -222,7 +229,9 @@ Libra 的 AI 代理基础设施将流程产物（intents、plans、tasks、runs�
 
 ### Batch 模式与结构化输出
 
-Git 的 batch 模式从 stdin 读取对象 ID（或命令）以批量检查。Libra 已公开 `--batch-check`、`--batch` 和 `--batch-command`（后者逐行分发 `info`/`contents`），三者共享同一个逐对象 formatter，并支持可选的 `=<format>` 原子展开。`--batch-all-objects`（配合 `--batch`/`--batch-check`）遍历存储中的每个对象——loose 加 packed——按 id 排序，替代从 stdin 读取。对代理而言，仍推荐 `--json`——它在一次调用中返回类型化字段。Batch 输入是流式处理的：每一行都在读取下一行之前得到响应（无 `--buffer` 时立即 flush），非 UTF-8 行输出 `missing` 而不会让 batch 失败。`--buffer` 已支持（对输出做块缓冲而非逐对象 flush；配合 `--batch-command` 时命令排队直到显式 `flush` 或输入结束——这使 `flush` 生效；无 `--buffer` 时 `flush` 像 Git 一样被拒绝，且 `--buffer` 需配合 batch 模式）。`--follow-symlinks` 未公开。
+Git 的 batch 模式从 stdin 读取对象 ID（或命令）以批量检查。Libra 已公开 `--batch-check`、`--batch` 和 `--batch-command`（后者逐行分发 `info <object>`、`contents <object>` 与 `flush`），三者共享同一个逐对象 formatter，并支持可选的 `=<format>` 原子展开。`--batch-all-objects`（配合 `--batch`/`--batch-check`）遍历存储中的每个对象——loose 加 packed——按 id 排序，替代从 stdin 读取。对代理而言，仍推荐 `--json`——它在一次调用中返回类型化字段。Batch 输入是流式处理的：每一行都在读取下一行之前得到响应（无 `--buffer` 时立即 flush），非 UTF-8 行输出 `missing` 而不会让 batch 失败。`--buffer` / `--no-buffer`（后者覆盖前者）控制缓冲（对输出做块缓冲而非逐对象 flush；配合 `--batch-command` 时命令排队直到显式 `flush` 或输入结束——这使 `flush` 生效；无 `--buffer` 时 `flush` 以 `fatal: flush is only for --buffer mode` 退出 128，且 `--buffer`/`--no-buffer` 需配合 batch 模式）。`--follow-symlinks` / `--no-follow-symlinks` 用于在 batch 模式下解析 `<tree-ish>:<path>` 时跟随对象树内符号链接。当 batch 格式串含 `%(rest)`（而非转义后的 `%%(rest)`）时，`--batch` 与 `--batch-check` 在 UTF-8 校验之前按首个 ASCII 空格或制表符切分输入行（仅跳过连续空格/制表符，`\v`/`\f` 等不作为分隔符），仅解析前段对象名并把后段原始字节原样写入 `%(rest)`（即使后段含非 UTF-8 字节；`--batch-command` 中 `%(rest)` 恒为空）。
+
+在 `--batch-command` 模式下，每行按 Git 命令表（`contents`、`info`、`flush`）解析：`contents`/`info` 的参数为单个空格之后的全部内容，原样传递、不做空白修剪（例如 `info  HEAD` 按 ` HEAD` 解析，`info HEAD extra` 按 `HEAD extra` 解析）。六类非法输入在刷出此前有效行的响应后以 `fatal:`（`LBR-CLI-002`、退出码 `128`）终止：`empty command in input`、`whitespace before command: '<行>'`、`unknown command: '<行>'`、`info requires arguments` / `contents requires arguments`、`flush takes no arguments`、`flush is only for --buffer mode`。Git 的 `mailmap` 与 `remote-object-info` 命令暂不支持，按未知命令拒绝。
 
 ### `-e` 在 `--json` 下如何表现？
 
@@ -238,25 +247,55 @@ Git 的 batch 模式从 stdin 读取对象 ID（或命令）以批量检查。Li
 | 打印对象大小 | `-s` | `-s` | N/A |
 | 美化打印内容 | `-p` | `-p` | N/A（blob 使用 `jj file show`） |
 | 检查存在性 | `-e` | `-e` | N/A |
-| Batch 模式 | `--batch`, `--batch-check`, `--batch-command`, `--batch-all-objects`（带可选 `=<format>`），逐行流式处理且输入按字节安全处理，`--buffer` | `--batch`, `--batch-check`, `--batch-command`, `--batch-all-objects`, `--buffer` | N/A |
+| Batch 模式 | `--batch`, `--batch-check`, `--batch-command`, `--batch-all-objects`（支持 `%(objectname)`/`%(objecttype)`/`%(objectsize)`/`%(objectmode)`/`%(rest)`/`%%` 原子；`%(deltabase)`/`%(objectsize:disk)` 显式拒绝），逐行流式处理且输入按字节安全处理，`--buffer`、`-z`/`-Z`、`--follow-symlinks` | `--batch`, `--batch-check`, `--batch-command`, `--batch-all-objects`, `--buffer`, `-z`/`-Z`, `--follow-symlinks` | N/A |
 | AI 对象检查 | `--ai`, `--ai-type` | N/A | N/A |
 | AI 对象列出 | `--ai-list`, `--ai-list-types` | N/A | N/A |
 | JSON 输出 | `--json` | 无 | 无 |
 | 对象解析 | SHA-1/SHA-256、refs、`@`、`^N`/`~N`、typed/递归 peel、数字 reflog selector、`REV:path` | 完整 rev-parse 语法 | Change IDs、revsets |
-| `--filters` | 否 | `--filters`（与外部格式互转） | N/A |
-| `--textconv` | 否 | `--textconv` | N/A |
+| `--filters` | 显式拒绝（`LBR-UNSUPPORTED-001`） | `--filters`（与外部格式互转） | N/A |
+| `--textconv` | 显式拒绝（`LBR-UNSUPPORTED-001`） | `--textconv` | N/A |
+
+### 不支持的 Git 选项
+
+以下 Git `cat-file` 选项在 `--help` 中隐藏，并在其它参数校验与读取 stdin 之前以
+`LBR-UNSUPPORTED-001`（退出码 `128`、`error: option '<选项>' is not supported by libra cat-file`，
+提示 `see the cat-file row of COMPATIBILITY.md for the supported option set`）显式拒绝：
+
+- `--textconv`
+- `--filters`
+- `--path=<path>`
+- `--use-mailmap`
+- `--mailmap`
+- `--filter=<filter-spec>`
+- `--allow-unknown-type`
+- `--unordered`
+
+仅选择 Git 默认行为的六个否定形式作为隐藏无操作接受：`--no-use-mailmap`、
+`--no-mailmap`、`--no-unordered`、`--no-filter`、`--no-path` 与
+`--no-allow-unknown-type`。（Git 不存在 `--no-textconv` / `--no-filters`，不接受。）
 
 ## 错误处理
 
 | 场景 | StableErrorCode | 退出码 |
 |----------|-----------------|------|
-| 无效对象 / 修订 | `LBR-CLI-003` | 129 |
-| 不支持的参数组合 | `LBR-CLI-002` | 129 |
+| 无效对象 / 修订或无法剥离（`Not a valid object name …`、`libra cat-file <object>: bad file`，T 型） | `LBR-CLI-003` | 129 |
+| `<type> <object>` 非法类型名（`invalid object type "<type>"`，D 型，对齐 Git `die()`） | `LBR-CLI-002` | 128 |
+| `--batch-command` 输入错误（`empty command in input`、`whitespace before command: '…'`、`unknown command: '…'`、`info requires arguments`、`contents requires arguments`、`flush takes no arguments`、`flush is only for --buffer mode`，D 型，对齐 Git `die()`） | `LBR-CLI-002` | 128 |
+| 非法 batch 格式串（`bad cat-file format: unknown atom '…'` / `unterminated atom`，D 型，读取 stdin 前校验） | `LBR-CLI-002` | 128 |
+| 不支持的 batch 格式原子（`%(deltabase)`、`%(objectsize:disk)`，X 型，读取 stdin 前校验） | `LBR-UNSUPPORTED-001` | 128 |
+| 位置参数个数 / 模式组合错误（`only two arguments allowed in <type> <object> mode, not <n>`、`too many arguments`、`<object> required with '-<c>'`、`batch modes take no arguments`、`<object> is required for Git object modes`，U/C 型） | `LBR-CLI-002` | 129 |
 | 无法读取对象数据 | `LBR-IO-001` / `LBR-REPO-002` | 128 |
 
-> 退出码说明：无法解析的对象名与无效参数组合退出 `129`（`LBR-CLI-003` / `LBR-CLI-002`），
-> 这是与 Git `128` 的有意差异（ADR-PL-02）。`-e` 存在性探测保持与 Git 完全一致：
-> 存在 `0`，格式正确但缺失 `1`（静默），非法名称 `129`。
+> 退出码说明：无法解析的对象名与无法剥离（T 型）退出 `129`（`LBR-CLI-003`），与 Git `128` 属有意差异（ADR-PL-02）；Git 以 `die()` 拒绝的类型/内容错误（D 型，如 `invalid object type "<type>"`）以 `LBR-CLI-002` 退出 `128`；用法与参数个数错误（U/C 型）以 `LBR-CLI-002` 退出 `129`。`-e` 存在性探测保持与 Git 完全一致：存在 `0`，格式正确但缺失 `1`（静默），非法名称 `129`。
 
 
 > 支持 `--separate-git-dir` 指针布局：当 `<worktree>/.libra` 是指向 `<dir>` 的 `gitdir:` 指针文件（由 `libra clone --separate-git-dir` 创建）时，本命令会解析真实元数据目录并读取 `<dir>/libra.db` 与 `<dir>/objects`，而不是 `<worktree>/.libra`。
+## Wave AE 补充说明（`CSN-03`）
+
+- 透明遵守 `refs/replace/*`（或 `GIT_REPLACE_REF_BASE` 指定的命名空间，默认 `refs/replace/`）中的对象替换记录。
+- 支持通过全局 `--no-replace-objects` 标志或 `GIT_NO_REPLACE_OBJECTS=1` 禁用替换解析（关闭 `DEFER-PM-07`）。
+## Wave AF 补充说明（`PLM-02` — 收口 `#537`）
+
+- **格式原子（`DEFER-CF-01`）**：批处理格式串新增 `%(deltabase)` 与 `%(objectsize:disk)`。
+- **过滤器与 Mailmap（`DEFER-CF-02/03`）**：公开支持 `--textconv`、`--filters`、`--path <PATH>`、`--use-mailmap`/`--mailmap`/`--no-use-mailmap`、`--filter=<spec>`、`--unordered` 与 `--allow-unknown-type`。
+- **批处理模式与动词（`DEFER-CF-03/04/06`）**：支持空格式 `--batch=`/`--batch-check=`、`--batch-all-objects --batch-command`、`mailmap` 与遵循 `transfer.advertiseObjectInfo` 的 `remote-object-info` 动词，以及 `GIT_TEST_CAT_FILE_NO_FLUSH_ON_EXIT`。

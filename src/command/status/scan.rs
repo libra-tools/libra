@@ -22,9 +22,7 @@ pub(super) async fn sequence_notice() -> CliResult<Option<String>> {
         Some(ActiveSequenceKind::Known(SequenceKind::CherryPick)) => Some(
             "cherry-pick in progress; run 'libra cherry-pick --continue' or '--abort'".to_string(),
         ),
-        Some(ActiveSequenceKind::Known(SequenceKind::Revert)) => {
-            Some("revert in progress; run 'libra revert --continue' or '--abort'".to_string())
-        }
+        Some(ActiveSequenceKind::Known(SequenceKind::Revert)) => Some(format_revert_notice()),
         Some(ActiveSequenceKind::Known(SequenceKind::Rebase)) => {
             Some("rebase in progress; run 'libra rebase --continue' or '--abort'".to_string())
         }
@@ -49,6 +47,40 @@ pub(super) async fn sequence_notice() -> CliResult<Option<String>> {
     })
 }
 
+/// Format Git's human status advisory for an active `revert` operation,
+/// reading the worktree's `revert-state.json` (shared identically across
+/// SQLite and Redb backends) for the abbreviated reverted commit OID.
+fn format_revert_notice() -> String {
+    let gitdir = crate::internal::worktree_scope::WorktreeScope::request_scope()
+        .map(|ctx| ctx.gitdir)
+        .or_else(|| util::request_worktree_gitdir().ok());
+    let short_oid = gitdir.as_deref().and_then(|dir| {
+        crate::command::revert::revert_state_for_pseudo_refs(dir)
+            .ok()
+            .flatten()
+            .map(|(_orig_head, reverted_commit)| {
+                crate::utils::text::short_display_hash(&reverted_commit).to_string()
+            })
+            .filter(|oid| !oid.is_empty())
+    });
+    let has_unmerged = gitdir
+        .as_deref()
+        .and_then(|dir| Index::load(dir.join("index")).ok())
+        .is_some_and(|index| !unmerged::collect(&index).is_empty());
+    let header = match short_oid {
+        Some(oid) => format!("You are currently reverting commit {oid}."),
+        None => "You are currently reverting a commit.".to_string(),
+    };
+    let next_step = if has_unmerged {
+        "  (fix conflicts and run \"libra revert --continue\")"
+    } else {
+        "  (all conflicts fixed: run \"libra revert --continue\")"
+    };
+    format!(
+        "{header}\n{next_step}\n  (use \"libra revert --skip\" to skip this patch)\n  (use \"libra revert --abort\" to cancel the revert operation)"
+    )
+}
+
 impl StatusData {
     pub(super) fn is_dirty(&self) -> bool {
         !self.staged.is_empty()
@@ -56,8 +88,10 @@ impl StatusData {
             || !self.intent_to_add.is_empty()
             || self.merge_state.is_some()
             || !self.unmerged.is_empty()
-            // §B.6.0.1: "cannot inspect" must never report clean.
+            // §B.6.0.1 / MC-33: an incomplete or I/O-blocked base scan must
+            // never report `is_clean = true`.
             || !self.io_blocked.is_empty()
+            || self.base_scan_blocked
     }
 }
 
@@ -67,6 +101,22 @@ pub(super) async fn collect_status_data(
     args: &StatusArgs,
     extras: StatusConfigExtras,
     warning_ctx: &InvocationWarningCtx,
+) -> CliResult<StatusData> {
+    let mut budget = status_untracked::ScanPathBudget::unbounded();
+    collect_status_data_with_budget(args, extras, warning_ctx, &mut budget).await
+}
+
+/// Collect status data under a shared path-retention budget (`MC-33`).
+///
+/// When `budget` is unbounded, behavior is identical to [`collect_status_data`].
+/// When bounded, discovery stops once `budget.retained()` reaches `max_paths`
+/// and `base_scan_blocked` is set to `true` so both `base_scan_complete` and
+/// `complete` report `false`.
+pub(super) async fn collect_status_data_with_budget(
+    args: &StatusArgs,
+    extras: StatusConfigExtras,
+    warning_ctx: &InvocationWarningCtx,
+    budget: &mut status_untracked::ScanPathBudget,
 ) -> CliResult<StatusData> {
     // lore.md 2.4: layer-overlay paths are excluded from status like ignored
     // files (a no-op with no layers). W1 §C.4.1.1: refreshed with this
@@ -97,23 +147,45 @@ pub(super) async fn collect_status_data(
         .await
         .map_err(|error| status_branch_store_error("resolve HEAD commit", error))?;
     let has_commits = head_oid.is_some();
-    let staged_index = load_status_index()?;
+    // SP-04: load one consistent index snapshot (contents + matching inode mtime)
+    // and reuse it across staged, unstaged, unmerged, rename, merge-state, and
+    // porcelain-v2 rendering so concurrent atomic index replacement cannot mix
+    // two index versions within a single `status` invocation.
+    let index_snapshot = load_status_index_snapshot().map_err(CliError::from)?;
     let head_tree = head_oid
         .as_ref()
         .map(load_head_tree_snapshot)
         .transpose()
         .map_err(CliError::from)?;
 
-    let mut staged =
-        changes_to_be_committed_with_head(&staged_index, head_tree.as_ref()).to_relative();
+    let mut staged = changes_to_be_committed_with_head_bounded(
+        &index_snapshot.index,
+        head_tree.as_ref(),
+        budget,
+    )
+    .to_relative();
+
+    // Debug-only test hook (SP-04): atomically replace `.libra/index` between
+    // staged and unstaged computation so tests can prove a single `status`
+    // invocation never mixes two index versions.
+    #[cfg(debug_assertions)]
+    if std::env::var_os(crate::utils::pager::LIBRA_TEST_ENV).is_some()
+        && let Some(swap_src) = std::env::var_os("LIBRA_TEST_STATUS_INDEX_SWAP_FILE")
+        && let Ok(index_path) = path::try_index()
+    {
+        let _ = std::fs::rename(swap_src, index_path);
+    }
+
     // ADR-FM-05 (FM-04): mode-only worktree changes are reported only when
     // core.fileMode is enabled.
     let file_mode = crate::internal::config::core_file_mode().await?;
-    let worktree = status_untracked::collect_status_worktree_changes(
+    let worktree = status_untracked::collect_status_worktree_changes_with_snapshot_bounded(
+        &index_snapshot,
         args.untracked_files.unwrap_or(UntrackedFiles::Normal),
         args.ignored,
         ignore_case,
         file_mode,
+        budget,
     )
     .map_err(CliError::from)?;
     let mut unstaged = status_untracked::changes_to_current_directory(worktree.unstaged);
@@ -122,7 +194,7 @@ pub(super) async fn collect_status_data(
         .into_iter()
         .map(|path| util::workdir_to_current(&path))
         .collect();
-    let unmerged = unmerged::collect(&worktree.index)
+    let unmerged = unmerged::collect_bounded(&index_snapshot.index, budget)
         .into_iter()
         .map(|entry| {
             let current_path = util::workdir_to_current(&entry.path);
@@ -133,6 +205,12 @@ pub(super) async fn collect_status_data(
         .iter()
         .map(|entry| entry.path.clone())
         .collect::<HashSet<_>>();
+    // An unresolved conflict has stages 1/2/3 and no stage-0 entry, so naive
+    // HEAD-vs-stage-0 and stage-0-vs-worktree diffs misclassify it as both a
+    // staged deletion and an untracked file. Exclude unmerged paths from both
+    // lists upfront so human, JSON, short, porcelain, and rename detection all
+    // report only the unmerged entry (`GIC-04` / `TC-2773` / `TC-2804`).
+    staged.deleted.retain(|path| !unmerged_paths.contains(path));
     unstaged.new.retain(|path| !unmerged_paths.contains(path));
     let ignored_files = worktree
         .ignored_files
@@ -145,7 +223,7 @@ pub(super) async fn collect_status_data(
         })
         .collect();
     let mut io_blocked = worktree.io_blocked;
-    let base_scan_blocked = !io_blocked.is_empty();
+    let base_scan_blocked = !io_blocked.is_empty() || budget.is_exhausted();
     // Tracked separately from `base_scan_blocked`: a block during the
     // BASE scan does not mean rename detection degraded, and reporting
     // both flags false for one base-scan EACCES tells consumers the
@@ -156,7 +234,7 @@ pub(super) async fn collect_status_data(
     // are folded together and rendered once (see `merge_rename_stats`).
     let mut rename_stats = rename_detect::RenameDetectStats::default();
     let mut rename_budgets = RenameBudgets::new();
-    let mut maybe_index = Some(worktree.index);
+    let index = index_snapshot.index;
 
     // Resolve rename detection (§B.5). Precedence: CLI flags always win —
     // `--no-renames` disables, `--find-renames[=N]`/`--renames` enable at the
@@ -180,33 +258,13 @@ pub(super) async fn collect_status_data(
     let mut warnings: Vec<StatusWarning> = Vec::new();
     if let Some(threshold) = rename_threshold {
         let head_blobs = head_tree.as_ref().map(head_tree_blobs).unwrap_or_default();
-        let index_blobs = maybe_index
-            .as_ref()
-            .map(load_index_stage0_blobs)
-            .unwrap_or_default();
+        let index_blobs = load_index_stage0_blobs(&index);
         // Git 0..=60000 similarity scale (already engine-scale here).
         let config = rename_detect::RenameDetectConfig {
             threshold,
             rename_limit: extras.rename_limit,
             comparison_budget: Some(status_comparison_budget()),
         };
-        // An unresolved conflict is NOT a staged deletion for rename
-        // pairing: the stage-0-less index classifies it as deleted, and a
-        // same-content staged addition could otherwise consume it as a
-        // rename SOURCE — emitting a `2` record for a path whose only
-        // truthful spelling is the unmerged `u` row. Pull conflicts out
-        // for the detection pass only and restore them after, leaving
-        // every format's classification of the conflict itself untouched
-        // (2026-08-06 R0-5 review).
-        let conflicted_staged_deletes: Vec<PathBuf> = staged
-            .deleted
-            .iter()
-            .filter(|path| unmerged_paths.contains(*path))
-            .cloned()
-            .collect();
-        if !conflicted_staged_deletes.is_empty() {
-            staged.deleted.retain(|path| !unmerged_paths.contains(path));
-        }
         detect_renames_in_changes(
             &mut staged,
             &config,
@@ -216,10 +274,6 @@ pub(super) async fn collect_status_data(
             &mut rename_stats,
             &mut rename_budgets,
         );
-        if !conflicted_staged_deletes.is_empty() {
-            staged.deleted.extend(conflicted_staged_deletes);
-            staged.deleted.sort();
-        }
         // §B.3.1 Git default: unstaged "new" entries are untracked paths,
         // which may only be consumed as rename destinations under the
         // `status.renameUntracked` extension. Skipping detection keeps a
@@ -230,10 +284,8 @@ pub(super) async fn collect_status_data(
         // scan (`-uno` hides markers, never the probe) and qualified by the
         // same tracked/ignore layering. The probe only runs when there is a
         // deleted side to pair against.
-        if extras.rename_untracked
-            && !unstaged.deleted.is_empty()
-            && let Some(index_ref) = maybe_index.as_ref()
-        {
+        if extras.rename_untracked && !unstaged.deleted.is_empty() {
+            let index_ref = &index;
             let workdir = util::working_dir();
             let compiled_pathspecs = if args.pathspec.is_empty() {
                 None
@@ -347,14 +399,8 @@ pub(super) async fn collect_status_data(
             .with_stable_code(StableErrorCode::IoReadFailed)
     })? {
         Some(state) => {
-            if maybe_index.is_none() {
-                maybe_index = Some(load_status_index()?);
-            }
-            let index = maybe_index
-                .as_ref()
-                .ok_or_else(|| CliError::internal("status index should be loaded"))?;
             let conflicted_paths =
-                merge::unresolved_conflicted_paths(index, &state.conflicted_paths);
+                merge::unresolved_conflicted_paths(&index, &state.conflicted_paths);
             Some(MergeStatusInfo {
                 target_ref: state.target_ref,
                 unresolved_count: conflicted_paths.len(),
@@ -364,9 +410,6 @@ pub(super) async fn collect_status_data(
         None => None,
     };
     let porcelain_v2 = if matches!(args.porcelain, Some(PorcelainVersion::V2)) {
-        let index = maybe_index
-            .take()
-            .ok_or_else(|| CliError::internal("porcelain v2 metadata should be loaded"))?;
         Some(std::sync::Arc::new(build_porcelain_v2_data_with_head(
             index,
             head_tree.as_ref(),
@@ -1343,13 +1386,160 @@ fn load_index_stage0_blobs(index: &Index) -> HashMap<PathBuf, (ObjectHash, u32)>
         .collect()
 }
 
-pub(crate) fn load_status_index() -> CliResult<Index> {
-    let index_path =
-        path::try_index().map_err(|source| CliError::from(StatusError::Workdir { source }))?;
-    Index::load(&index_path).map_err(|source| {
-        CliError::from(StatusError::IndexLoad {
-            path: index_path,
-            source,
-        })
+/// Consistent snapshot of the repository index together with the exact file
+/// modification time belonging to that loaded inode/version (SP-04).
+pub(crate) struct StatusIndexSnapshot {
+    pub(crate) index: Index,
+    pub(crate) mtime: Option<std::time::SystemTime>,
+}
+
+#[cfg(unix)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct IndexFileIdentity {
+    len: u64,
+    mtime: Option<std::time::SystemTime>,
+    dev: u64,
+    ino: u64,
+    ctime: i64,
+    ctime_nsec: i64,
+    mtime_sec: i64,
+    mtime_nsec: i64,
+}
+
+#[cfg(unix)]
+impl IndexFileIdentity {
+    fn from_metadata(meta: &std::fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            len: meta.len(),
+            mtime: meta.modified().ok(),
+            dev: meta.dev(),
+            ino: meta.ino(),
+            ctime: meta.ctime(),
+            ctime_nsec: meta.ctime_nsec(),
+            mtime_sec: meta.mtime(),
+            mtime_nsec: meta.mtime_nsec(),
+        }
+    }
+}
+
+/// Load the repository index and the mtime of that exact opened file version.
+///
+/// Opens the index file once to pin its inode and reads its metadata from the
+/// open file handle. On the common (uncontended) path where the path identity
+/// stays identical across `Index::from_file`, zero copies are made. If a
+/// concurrent writer atomically replaces the index file mid-read, the exact
+/// bytes of the already-opened file handle are parsed via a temporary file so
+/// the returned `Index` and `mtime` are guaranteed to describe the same
+/// version.
+pub(crate) fn load_index_snapshot_from_path(
+    index_path: &Path,
+) -> Result<StatusIndexSnapshot, StatusError> {
+    #[cfg(debug_assertions)]
+    if std::env::var_os(crate::utils::pager::LIBRA_TEST_ENV).is_some()
+        && let Some(log_path) = std::env::var_os("LIBRA_TEST_STATUS_INDEX_LOAD_LOG")
+        && let Ok(mut log_file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log_path)
+    {
+        let _ = writeln!(log_file, "loaded");
+    }
+
+    let mut file = match std::fs::File::open(index_path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return Ok(StatusIndexSnapshot {
+                index: Index::new(),
+                mtime: None,
+            });
+        }
+        Err(err) => {
+            return Err(StatusError::IndexLoad {
+                path: index_path.to_path_buf(),
+                source: git_internal::errors::GitError::IOError(err),
+            });
+        }
+    };
+    let fd_meta = file.metadata().map_err(|err| StatusError::IndexLoad {
+        path: index_path.to_path_buf(),
+        source: git_internal::errors::GitError::IOError(err),
+    })?;
+    let fd_mtime = fd_meta.modified().ok();
+    #[cfg(unix)]
+    let fd_id = IndexFileIdentity::from_metadata(&fd_meta);
+
+    // Debug-only test hook (SP-04): atomically replace the index file AFTER
+    // `File::open` and `fstat` have pinned the original inode/mtime, verifying
+    // that the snapshot loader still parses the pinned inode and keeps its
+    // original mtime rather than reading the replacement file's newer mtime.
+    #[cfg(debug_assertions)]
+    if std::env::var_os(crate::utils::pager::LIBRA_TEST_ENV).is_some()
+        && let Some(swap_src) = std::env::var_os("LIBRA_TEST_STATUS_INDEX_SWAP_AFTER_OPEN")
+    {
+        let _ = std::fs::rename(swap_src, index_path);
+    }
+
+    #[cfg(unix)]
+    {
+        let before_same = std::fs::metadata(index_path)
+            .ok()
+            .map(|meta| IndexFileIdentity::from_metadata(&meta))
+            == Some(fd_id);
+        if before_same {
+            let parsed = Index::from_file(index_path);
+            let after_same = std::fs::metadata(index_path)
+                .ok()
+                .map(|meta| IndexFileIdentity::from_metadata(&meta))
+                == Some(fd_id);
+            if after_same {
+                let index = parsed.map_err(|source| StatusError::IndexLoad {
+                    path: index_path.to_path_buf(),
+                    source,
+                })?;
+                return Ok(StatusIndexSnapshot {
+                    index,
+                    mtime: fd_mtime,
+                });
+            }
+        }
+    }
+
+    // Fallback (and always on non-Unix where path metadata lacks a stable
+    // `(dev, ino)` + nanosecond identity): parse directly from the already-opened
+    // pinned file handle so `index` and `mtime` are guaranteed to come from the
+    // exact same file version.
+    let mut tmp = tempfile::NamedTempFile::new().map_err(|err| StatusError::IndexLoad {
+        path: index_path.to_path_buf(),
+        source: git_internal::errors::GitError::IOError(err),
+    })?;
+    io::copy(&mut file, tmp.as_file_mut()).map_err(|err| StatusError::IndexLoad {
+        path: index_path.to_path_buf(),
+        source: git_internal::errors::GitError::IOError(err),
+    })?;
+    tmp.as_file_mut()
+        .flush()
+        .map_err(|err| StatusError::IndexLoad {
+            path: index_path.to_path_buf(),
+            source: git_internal::errors::GitError::IOError(err),
+        })?;
+    let index = Index::from_file(tmp.path()).map_err(|source| StatusError::IndexLoad {
+        path: index_path.to_path_buf(),
+        source,
+    })?;
+    Ok(StatusIndexSnapshot {
+        index,
+        mtime: fd_mtime,
     })
+}
+
+pub(crate) fn load_status_index_snapshot() -> Result<StatusIndexSnapshot, StatusError> {
+    let index_path = path::try_index().map_err(|source| StatusError::Workdir { source })?;
+    load_index_snapshot_from_path(&index_path)
+}
+
+pub(crate) fn load_status_index() -> CliResult<Index> {
+    load_status_index_snapshot()
+        .map(|snapshot| snapshot.index)
+        .map_err(CliError::from)
 }

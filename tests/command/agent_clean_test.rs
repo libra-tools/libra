@@ -3,6 +3,8 @@
 //! The clean command is destructive over the external-agent checkpoint catalog,
 //! so the stopped-vs-active session boundary is part of the command contract.
 
+#![cfg(feature = "storage-sqlite")]
+
 use std::{path::Path, str::FromStr, sync::Arc, time::Duration};
 
 use git_internal::{
@@ -27,7 +29,7 @@ use sea_orm::{ConnectOptions, ConnectionTrait, Database, DatabaseConnection, Sta
 
 use super::{
     assert_cli_success, init_repo_via_cli, parse_json_stdout, run_libra_command,
-    run_libra_command_with_stdin,
+    run_libra_command_with_stdin_and_env,
 };
 
 const OBJECT_INDEX_REJECTION_TRIGGER: &str = "test_reject_object_index_write";
@@ -217,24 +219,40 @@ async fn seed_checkpoint_commit(
     .expect("insert real agent_checkpoint");
 
     // This helper writes through HistoryManager outside a CLI invocation, so
-    // its index work intentionally uses the direct-library FIFO lane. Wait for
-    // this repository's durable markers to retire before a test invokes
-    // destructive cleanup; otherwise the test exercises preflight backlog
-    // refusal instead of the traces/catalog condition it was built to assert.
-    let marker_dir = repo_path.join("object-index-repair");
-    for _ in 0..400 {
-        let marker_count = std::fs::read_dir(&marker_dir)
-            .map(|entries| entries.count())
-            .unwrap_or(0);
-        if marker_count == 0 {
-            return written.commit_hash.to_string();
+    // its index work intentionally uses the direct-library FIFO lane. Under
+    // heavy SQLite contention the background queue can exhaust its 2s retry
+    // budget and retain durable repair markers after `wait_for_background_tasks`
+    // sees `PENDING_TASKS == 0`; drain and replay any leftovers synchronously
+    // just as top-level CLI preflight does before destructive cleanup tests run.
+    tokio::task::spawn_blocking(ClientStorage::wait_for_background_tasks)
+        .await
+        .expect("wait for background object-index tasks");
+    let db_path = repo_path.join(libra::utils::util::DATABASE);
+    let mut reconciled = false;
+    for _ in 0..100 {
+        let outcome = ClientStorage::repair_pending_object_index_updates(&db_path)
+            .await
+            .expect("reconcile seeded checkpoint object-index repair markers");
+        if !outcome.remaining {
+            reconciled = true;
+            break;
         }
-        tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    panic!(
-        "seeded checkpoint object-index markers did not retire within 10 seconds: {}",
+    assert!(
+        reconciled,
+        "seeded checkpoint object-index repair markers did not reconcile within 100 replay pages"
+    );
+    let marker_dir = repo_path.join("object-index-repair");
+    let marker_count = std::fs::read_dir(&marker_dir)
+        .map(|entries| entries.count())
+        .unwrap_or(0);
+    assert_eq!(
+        marker_count,
+        0,
+        "seeded checkpoint object-index markers remain after replay: {}",
         marker_dir.display()
     );
+    written.commit_hash.to_string()
 }
 
 /// Storage root (`.libra`) of the database behind `conn`.
@@ -1042,10 +1060,11 @@ async fn agent_clean_fails_closed_until_pending_index_marker_repairs() {
     conn.close().await.expect("close seed connection");
 
     set_object_index_write_rejection(repo.path(), true).await;
-    let indexed = run_libra_command_with_stdin(
+    let indexed = run_libra_command_with_stdin_and_env(
         &["hash-object", "--stdin", "-w"],
         repo.path(),
         "marker retirement must fence cleanup",
+        &[("LIBRA_D1_ACCOUNT_ID", "test-account")],
     );
     assert_cli_success(
         &indexed,

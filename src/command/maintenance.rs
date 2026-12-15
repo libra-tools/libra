@@ -24,7 +24,8 @@ use std::{
     fs,
     io::{self, Write},
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
+    process::{Command, Stdio},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use clap::{Parser, Subcommand, ValueEnum};
@@ -69,11 +70,25 @@ const MAINTENANCE_LAST_RUN_KEY: &str = "maintenance.last-run";
 const DEFAULT_LOOSE_OBJECT_THRESHOLD: usize = 100;
 const DEFAULT_PACK_COUNT_THRESHOLD: usize = 5;
 const LOOSE_OBJECT_AGE_SECONDS: u64 = 14 * 24 * 60 * 60; // 2 weeks
+/// Default bounded wait duration when `maintenance run --auto` contends on
+/// `MaintenanceLock::exclusive` (ADR-CS-03 / CS-25f).
+const AUTO_LOCK_WAIT_DEFAULT: Duration = Duration::from_secs(30);
+const AUTO_LOCK_BACKOFF_INITIAL: Duration = Duration::from_millis(25);
+const AUTO_LOCK_BACKOFF_MAX: Duration = Duration::from_millis(250);
+const TEST_PAUSE_POLL_INTERVAL: Duration = Duration::from_millis(20);
+const TEST_PAUSE_SAFETY_LIMIT: Duration = Duration::from_secs(120);
+const TEST_ENV_SENTINEL: &str = "LIBRA_TEST";
+const TEST_PAUSE_FILE_ENV: &str = "LIBRA_TEST_MAINTENANCE_PAUSE_FILE";
+const TEST_LOCK_WAIT_MS_ENV: &str = "LIBRA_TEST_MAINTENANCE_LOCK_WAIT_MS";
+const TEST_LOCK_WAIT_MARK_ENV: &str = "LIBRA_TEST_MAINTENANCE_LOCK_WAIT_MARK";
+const TEST_FORCE_FAIL_ENV: &str = "LIBRA_TEST_MAINTENANCE_FORCE_FAIL";
 
 /// `--help` examples shown in `libra maintenance --help` output.
 pub const MAINTENANCE_EXAMPLES: &str = "\
  EXAMPLES:
      libra maintenance run                         Run all maintenance tasks
+     libra maintenance run --auto                  Run tasks whose automatic condition is met
+     libra maintenance run --auto --detach         Detach automatic maintenance into the background
      libra maintenance run --task gc               Run only the garbage-collection task
      libra maintenance run --task loose-objects    Pack old loose objects
      libra maintenance run --dry-run               Show what would be done, without changes
@@ -89,12 +104,24 @@ pub enum MaintenanceSubcommand {
         /// Task to run (may be given multiple times). Defaults to all tasks.
         #[arg(long, value_enum)]
         task: Vec<MaintenanceTask>,
+        /// Only run tasks whose automatic trigger condition is met.
+        #[arg(long)]
+        auto: bool,
         /// Report what would be done without making any changes.
         #[arg(long)]
         dry_run: bool,
-        /// Suppress progress output.
-        #[arg(short, long)]
+        /// Suppress progress output (overrides earlier --no-quiet).
+        #[arg(short, long, overrides_with_all = ["quiet", "no_quiet"])]
         quiet: bool,
+        /// Show progress output (overrides earlier -q/--quiet).
+        #[arg(long = "no-quiet", overrides_with_all = ["quiet", "no_quiet"])]
+        no_quiet: bool,
+        /// Run maintenance tasks in a detached background process (overrides earlier --no-detach).
+        #[arg(long, overrides_with_all = ["detach", "no_detach"])]
+        detach: bool,
+        /// Run maintenance tasks in the foreground (default; overrides earlier --detach).
+        #[arg(long = "no-detach", overrides_with_all = ["detach", "no_detach"])]
+        no_detach: bool,
     },
     /// Register the current repository for periodic maintenance.
     Register {
@@ -198,9 +225,27 @@ pub async fn execute_safe(args: MaintenanceArgs, output: &OutputConfig) -> CliRe
     match args.command {
         MaintenanceSubcommand::Run {
             task,
+            auto,
             dry_run,
             quiet,
-        } => run_tasks(&task, dry_run, quiet, output).await,
+            no_quiet,
+            detach,
+            no_detach,
+        } => {
+            run_tasks(
+                RunOptions {
+                    tasks: &task,
+                    auto,
+                    dry_run,
+                    quiet,
+                    no_quiet,
+                    detach,
+                    no_detach,
+                },
+                output,
+            )
+            .await
+        }
         MaintenanceSubcommand::Register { schedule } => register(&schedule, output).await,
         MaintenanceSubcommand::Unregister => unregister(output).await,
         MaintenanceSubcommand::Status => status(output).await,
@@ -213,16 +258,443 @@ pub async fn execute_safe(args: MaintenanceArgs, output: &OutputConfig) -> CliRe
 // Run tasks
 // ---------------------------------------------------------------------------
 
-async fn run_tasks(
-    tasks: &[MaintenanceTask],
+struct RunOptions<'a> {
+    tasks: &'a [MaintenanceTask],
+    auto: bool,
     dry_run: bool,
     quiet: bool,
-    output: &OutputConfig,
+    no_quiet: bool,
+    detach: bool,
+    no_detach: bool,
+}
+
+fn resolve_quiet(quiet: bool, no_quiet: bool, output_quiet: bool) -> bool {
+    if no_quiet {
+        false
+    } else if quiet {
+        true
+    } else {
+        output_quiet
+    }
+}
+
+fn resolve_detach(detach: bool, no_detach: bool) -> bool {
+    if no_detach { false } else { detach }
+}
+
+fn is_test_mode() -> bool {
+    std::env::var(TEST_ENV_SENTINEL).as_deref() == Ok("1")
+}
+
+fn is_test_force_fail_enabled() -> bool {
+    is_test_mode() && std::env::var(TEST_FORCE_FAIL_ENV).as_deref() == Ok("1")
+}
+
+fn resolve_auto_lock_wait_duration() -> Duration {
+    if is_test_mode()
+        && let Ok(raw) = std::env::var(TEST_LOCK_WAIT_MS_ENV)
+        && let Ok(ms) = raw.trim().parse::<u64>()
+    {
+        return Duration::from_millis(ms);
+    }
+    AUTO_LOCK_WAIT_DEFAULT
+}
+
+fn write_test_lock_wait_mark() {
+    if !is_test_mode() {
+        return;
+    }
+    let Some(mark_os) = std::env::var_os(TEST_LOCK_WAIT_MARK_ENV) else {
+        return;
+    };
+    if mark_os.is_empty() {
+        return;
+    }
+    let mark_path = PathBuf::from(mark_os);
+    if let Some(parent) = mark_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = crate::utils::atomic_write::write_atomic(&mark_path, b"", false);
+}
+
+async fn maybe_wait_for_test_pause() -> CliResult<()> {
+    if !is_test_mode() {
+        return Ok(());
+    }
+    let Some(pause_os) = std::env::var_os(TEST_PAUSE_FILE_ENV) else {
+        return Ok(());
+    };
+    if pause_os.is_empty() {
+        return Ok(());
+    }
+    let pause_path = PathBuf::from(&pause_os);
+    let mut pid_os = pause_os;
+    pid_os.push(".pid");
+    let pid_path = PathBuf::from(pid_os);
+    if let Some(parent) = pid_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = fs::create_dir_all(parent);
+    }
+    let pid_text = format!("{}\n", std::process::id());
+    crate::utils::atomic_write::write_atomic(&pid_path, pid_text.as_bytes(), false).map_err(
+        |e| {
+            CliError::fatal(format!(
+                "failed to write maintenance pause pid file '{}': {e}",
+                pid_path.display()
+            ))
+            .with_stable_code(StableErrorCode::IoWriteFailed)
+        },
+    )?;
+
+    let deadline = Instant::now() + TEST_PAUSE_SAFETY_LIMIT;
+    while pause_path.exists() && Instant::now() < deadline {
+        tokio::time::sleep(TEST_PAUSE_POLL_INTERVAL).await;
+    }
+    Ok(())
+}
+
+fn count_pack_files(repo_path: &Path) -> CliResult<usize> {
+    let pack_dir = repo_path.join("objects").join("pack");
+    if !pack_dir.exists() {
+        return Ok(0);
+    }
+    match fs::read_dir(&pack_dir) {
+        Ok(entries) => Ok(entries
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().extension().is_some_and(|ext| ext == "pack"))
+            .count()),
+        Err(e) => Err(CliError::fatal(format!(
+            "failed to read pack directory: {e}"
+        ))),
+    }
+}
+
+/// Evaluate Git-style `maybe_run_task` auto conditions (CS-25, CS-25c, CS-25h).
+///
+/// Only tasks that define an automatic condition and whose condition evaluates
+/// to `true` are retained:
+/// - `loose-objects`: total loose object count >= `DEFAULT_LOOSE_OBJECT_THRESHOLD` (100;
+///   fixed threshold, does not read `maintenance.loose-objects.auto`).
+/// - `incremental-repack`: pack file count >= `DEFAULT_PACK_COUNT_THRESHOLD` (5).
+/// - `gc`: `gc.auto` (default 6700) is positive and loose object count >= `gc.auto`
+///   (`gc.auto <= 0` disables only `gc`).
+/// - `pack-refs`, `commit-graph`, `prefetch`, `cache-evict`: no auto condition
+///   defined, never selected under `--auto`.
+async fn filter_auto_tasks(
+    candidates: &[MaintenanceTask],
+    repo_path: &Path,
+) -> CliResult<Vec<MaintenanceTask>> {
+    let mut loose_count_cache: Option<usize> = None;
+    let mut pack_count_cache: Option<usize> = None;
+    let mut selected = Vec::new();
+
+    for task in candidates {
+        let should_run = match task {
+            MaintenanceTask::LooseObjects => {
+                let loose_count = match loose_count_cache {
+                    Some(c) => c,
+                    None => {
+                        let c = list_loose_objects(repo_path)
+                            .map_err(|e| {
+                                CliError::fatal(format!("failed to list loose objects: {e}"))
+                            })?
+                            .len();
+                        loose_count_cache = Some(c);
+                        c
+                    }
+                };
+                loose_count >= DEFAULT_LOOSE_OBJECT_THRESHOLD
+            }
+            MaintenanceTask::IncrementalRepack => {
+                let pack_count = match pack_count_cache {
+                    Some(c) => c,
+                    None => {
+                        let c = count_pack_files(repo_path)?;
+                        pack_count_cache = Some(c);
+                        c
+                    }
+                };
+                pack_count >= DEFAULT_PACK_COUNT_THRESHOLD
+            }
+            MaintenanceTask::Gc => {
+                let threshold = crate::command::gc::gc_auto_threshold().await?;
+                if threshold <= 0 {
+                    false
+                } else {
+                    let loose_count = match loose_count_cache {
+                        Some(c) => c,
+                        None => {
+                            let c = list_loose_objects(repo_path)
+                                .map_err(|e| {
+                                    CliError::fatal(format!("failed to list loose objects: {e}"))
+                                })?
+                                .len();
+                            loose_count_cache = Some(c);
+                            c
+                        }
+                    };
+                    (loose_count as i64) >= threshold
+                }
+            }
+            MaintenanceTask::PackRefs
+            | MaintenanceTask::CommitGraph
+            | MaintenanceTask::Prefetch
+            | MaintenanceTask::CacheEvict => false,
+        };
+
+        if should_run {
+            selected.push(task.clone());
+        }
+    }
+
+    Ok(selected)
+}
+
+/// Acquire `MaintenanceLock::exclusive` for `maintenance run --auto` using a
+/// bounded backoff retry loop (CS-25f).
+///
+/// Returns `Ok(None)` when the lock remains contended at the deadline so the
+/// caller can exit cleanly (exit code 0) without running any tasks.
+async fn acquire_auto_maintenance_lock(
+    repo_path: &Path,
+) -> CliResult<Option<crate::internal::maintenance_lock::MaintenanceLock>> {
+    let max_wait = resolve_auto_lock_wait_duration();
+    let deadline = Instant::now() + max_wait;
+    let mut backoff = AUTO_LOCK_BACKOFF_INITIAL;
+    let mut marked_wait = false;
+
+    loop {
+        if let Some(lock) = crate::internal::maintenance_lock::MaintenanceLock::try_exclusive(
+            repo_path,
+            Duration::ZERO,
+        )? {
+            return Ok(Some(lock));
+        }
+
+        if !marked_wait {
+            marked_wait = true;
+            write_test_lock_wait_mark();
+        }
+
+        let now = Instant::now();
+        if now >= deadline {
+            return Ok(None);
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        tokio::time::sleep(backoff.min(remaining)).await;
+        backoff = (backoff * 2).min(AUTO_LOCK_BACKOFF_MAX);
+    }
+}
+
+/// Strict closed allowlist of non-sensitive `-c` config keys safe to forward to a
+/// maintenance child process via argv (preventing auth headers, credentials, hooks, or
+/// arbitrary user overrides from leaking into `/proc/<pid>/cmdline`).
+pub(crate) fn is_safe_maintenance_forwarded_config_key(raw_key: &str) -> bool {
+    let lower = raw_key.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "maintenance.auto"
+            | "maintenance.autodetach"
+            | "maintenance.enabled"
+            | "maintenance.strategy"
+            | "maintenance.schedule"
+            | "maintenance.commit-graph.auto"
+            | "maintenance.commit-graph.enabled"
+            | "maintenance.gc.auto"
+            | "maintenance.gc.enabled"
+            | "maintenance.incremental-repack.auto"
+            | "maintenance.incremental-repack.enabled"
+            | "maintenance.loose-objects.auto"
+            | "maintenance.loose-objects.enabled"
+            | "maintenance.pack-refs.auto"
+            | "maintenance.pack-refs.enabled"
+            | "maintenance.prefetch.auto"
+            | "maintenance.prefetch.enabled"
+            | "gc.auto"
+            | "gc.autodetach"
+            | "gc.autopacklimit"
+            | "gc.pruneexpire"
+            | "gc.reflogexpire"
+            | "gc.reflogexpireunreachable"
+            | "gc.aggressivedepth"
+            | "gc.aggressivewindow"
+            | "gc.packrefs"
+            | "gc.writecommitgraph"
+            | "pack.window"
+            | "pack.depth"
+            | "pack.compression"
+            | "pack.threads"
+            | "pack.packsizelimit"
+            | "pack.writebitmaps"
+            | "repack.writebitmaps"
+            | "repack.packkeptobjects"
+            | "repack.usedeltabaseoffset"
+            | "commitgraph.generationversion"
+            | "commitgraph.changedpaths"
+            | "commitgraph.readchangedpaths"
+            | "core.commitgraph"
+            | "core.compression"
+            | "core.loosecompression"
+            | "core.multipackindex"
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_detached_maintenance_args(
+    git_dir: Option<&Path>,
+    work_tree: Option<&Path>,
+    bare: bool,
+    config_overrides: Option<&crate::internal::config::CliConfigOverrides>,
+    explicit_tasks: &[MaintenanceTask],
+    auto: bool,
+    dry_run: bool,
+    effective_quiet: bool,
+) -> Vec<std::ffi::OsString> {
+    let mut args = Vec::new();
+    if let Some(git_dir) = git_dir {
+        args.push(std::ffi::OsString::from("--git-dir"));
+        args.push(git_dir.as_os_str().to_os_string());
+    }
+    if let Some(work_tree) = work_tree {
+        args.push(std::ffi::OsString::from("--work-tree"));
+        args.push(work_tree.as_os_str().to_os_string());
+    }
+    if bare {
+        args.push(std::ffi::OsString::from("--bare"));
+    }
+
+    if let Some(overrides) = config_overrides {
+        for entry in overrides.entries() {
+            if !is_safe_maintenance_forwarded_config_key(&entry.raw_key) {
+                continue;
+            }
+            args.push(std::ffi::OsString::from("-c"));
+            args.push(std::ffi::OsString::from(format!(
+                "{}={}",
+                entry.raw_key, entry.value
+            )));
+        }
+    }
+
+    args.push(std::ffi::OsString::from("maintenance"));
+    args.push(std::ffi::OsString::from("run"));
+    for task in explicit_tasks {
+        args.push(std::ffi::OsString::from("--task"));
+        args.push(std::ffi::OsString::from(task.to_string()));
+    }
+    if auto {
+        args.push(std::ffi::OsString::from("--auto"));
+    }
+    if dry_run {
+        args.push(std::ffi::OsString::from("--dry-run"));
+    }
+    if effective_quiet {
+        args.push(std::ffi::OsString::from("--quiet"));
+    } else {
+        args.push(std::ffi::OsString::from("--no-quiet"));
+    }
+    args.push(std::ffi::OsString::from("--no-detach"));
+    args
+}
+
+/// Spawn a detached background `libra maintenance run --no-detach ...` worker
+/// with null stdio and a new session so parent pipes and signals never block or
+/// terminate the worker (CS-25d).
+fn spawn_detached_maintenance_run(
+    explicit_tasks: &[MaintenanceTask],
+    auto: bool,
+    dry_run: bool,
+    effective_quiet: bool,
 ) -> CliResult<()> {
+    let exe = std::env::current_exe().map_err(|e| {
+        CliError::fatal(format!(
+            "failed to locate current libra executable for detached maintenance: {e}"
+        ))
+        .with_stable_code(StableErrorCode::IoReadFailed)
+    })?;
+    let cwd = std::env::current_dir().map_err(|e| {
+        CliError::fatal(format!(
+            "failed to determine working directory for detached maintenance: {e}"
+        ))
+        .with_stable_code(StableErrorCode::IoReadFailed)
+    })?;
+
+    let mut cmd = Command::new(&exe);
+    cmd.current_dir(&cwd);
+    // Do not leak caller's trace2 event file into the detached background worker.
+    cmd.env_remove("GIT_TRACE2_EVENT")
+        .env_remove("GIT_TRACE2")
+        .env_remove("GIT_TRACE2_PERF");
+
+    let overrides = crate::internal::config::current_cli_config_overrides();
+    cmd.args(build_detached_maintenance_args(
+        crate::utils::util::global_git_dir_override(),
+        crate::utils::util::global_work_tree_override(),
+        crate::utils::util::global_bare_context_active(),
+        overrides.as_deref(),
+        explicit_tasks,
+        auto,
+        dry_run,
+        effective_quiet,
+    ));
+
+    // Redirect all stdio to null so parent callers capturing stdout/stderr
+    // pipes observe immediate EOF when the parent exits.
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        // SAFETY: `setsid()` is async-signal-safe per POSIX.1-2008 and places
+        // the detached child into a fresh session/process group.
+        unsafe {
+            cmd.pre_exec(|| {
+                let _ = libc::setsid();
+                Ok(())
+            });
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS);
+    }
+
+    let _child = cmd.spawn().map_err(|e| {
+        CliError::fatal(format!(
+            "failed to spawn detached maintenance worker '{}': {e}",
+            exe.display()
+        ))
+        .with_stable_code(StableErrorCode::IoWriteFailed)
+    })?;
+    Ok(())
+}
+
+async fn run_tasks(opts: RunOptions<'_>, output: &OutputConfig) -> CliResult<()> {
     let repo_path = try_get_storage_path(None)
         .map_err(|e| CliError::repo_not_found().with_hint(e.to_string()))?;
 
-    let selected = if tasks.is_empty() {
+    let effective_quiet = resolve_quiet(opts.quiet, opts.no_quiet, output.quiet);
+    let effective_detach = resolve_detach(opts.detach, opts.no_detach);
+    let mut effective_output = output.clone();
+    effective_output.quiet = effective_quiet;
+
+    if opts.auto && is_test_force_fail_enabled() {
+        return Err(CliError::failure(
+            "maintenance run --auto forced failure (LIBRA_TEST_MAINTENANCE_FORCE_FAIL)",
+        )
+        .with_exit_code(1));
+    }
+
+    let candidates = if opts.tasks.is_empty() {
         vec![
             MaintenanceTask::Gc,
             MaintenanceTask::LooseObjects,
@@ -232,8 +704,58 @@ async fn run_tasks(
             MaintenanceTask::Prefetch,
         ]
     } else {
-        tasks.to_vec()
+        opts.tasks.to_vec()
     };
+
+    let selected = if opts.auto {
+        filter_auto_tasks(&candidates, &repo_path).await?
+    } else {
+        candidates
+    };
+
+    if opts.auto && selected.is_empty() {
+        if effective_output.is_json() {
+            let data = MaintenanceRunOutput {
+                dry_run: opts.dry_run,
+                tasks: Vec::new(),
+                overall_success: true,
+            };
+            return emit_json_data("maintenance.run", &data, &effective_output);
+        }
+        return Ok(());
+    }
+
+    if effective_detach {
+        spawn_detached_maintenance_run(opts.tasks, opts.auto, opts.dry_run, effective_quiet)?;
+        return Ok(());
+    }
+
+    if !opts.dry_run {
+        maybe_wait_for_test_pause().await?;
+    }
+
+    let _auto_exclusive_lock = if opts.auto && !opts.dry_run {
+        match acquire_auto_maintenance_lock(&repo_path).await? {
+            Some(lock) => Some(lock),
+            None => {
+                if effective_output.is_json() {
+                    let data = MaintenanceRunOutput {
+                        dry_run: opts.dry_run,
+                        tasks: Vec::new(),
+                        overall_success: true,
+                    };
+                    return emit_json_data("maintenance.run", &data, &effective_output);
+                }
+                return Ok(());
+            }
+        }
+    } else {
+        None
+    };
+
+    let dry_run = opts.dry_run;
+    let quiet = effective_quiet;
+    let output = &effective_output;
 
     let mut results = Vec::with_capacity(selected.len());
     let mut overall_success = true;
@@ -540,60 +1062,10 @@ fn write_prune_candidate_ledger(
     })
 }
 
-/// plan-20260714 Part C W0 (§C.11 release gate): does this repository have any
-/// LINKED worktree besides the main one?
-///
-/// Object deletion is only safe when every worktree's reachability roots are
-/// collected. Until the typed `GcObjectSource` inventory covers linked private
-/// indexes / held sidecars / operation-view pointers, deletion paths fail
-/// closed whenever this returns true. A registry read failure is treated as
-/// "yes" (fail closed) rather than silently enabling a prune. Also consulted
-/// by `rebase`'s legacy-sidecar adoption gate (§C.4.2), which must fail
-/// closed on ambiguous ownership.
-pub(crate) fn repository_has_linked_worktrees() -> bool {
-    match crate::command::worktree::run_list_worktrees() {
-        Ok(list) => list.worktrees.iter().any(|entry| !entry.is_main),
-        Err(_) => true,
-    }
-}
-
-/// Whether this repository has EVER registered a linked worktree (§C.4.3
-/// linked-history rule).
-///
-/// Currently-registered entries are not enough for the ambiguous-sidecar
-/// decision: a linked worktree that has been fully removed leaves no entry, so
-/// a common-storage sidecar whose owner might have been that worktree would
-/// look unambiguously main's. The registry records the history durably
-/// (`linked_history`), and a promoted pre-v3 registry records it as UNKNOWN
-/// rather than "never" — because a pre-v3 removal left nothing to read. The
-/// generation counter is a second witness.
-///
-/// This is the SINGLE helper behind every legacy read/adopt/delete decision
-/// (rebase state, rerere `MERGE_RR`), so the answer cannot differ between the
-/// path that adopts and the path that deletes.
-///
-/// Fail-closed: an unreadable registry answers "yes".
-pub(crate) fn repository_had_linked_worktrees() -> bool {
-    if repository_has_linked_worktrees() {
-        return true;
-    }
-    let registry = crate::utils::util::storage_path().join("worktrees.json");
-    let raw = match std::fs::read_to_string(&registry) {
-        // No registry: a single-worktree repository that never had one.
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return false,
-        Ok(raw) => raw,
-        // Exists but unreadable — an unknown answer, which is evidence.
-        Err(_) => return true,
-    };
-    // Through the VALIDATED parser, not ad-hoc JSON: it is the one place that
-    // knows a pre-v3 registry's history is `Unknown` rather than `Never`, and
-    // that a v1 shape predates every generation.
-    match crate::command::worktree::WorktreeState::parse(raw.as_bytes()) {
-        Ok(state) => state.ever_had_linked_worktree(),
-        // Unparseable: evidence.
-        Err(_) => true,
-    }
-}
+#[allow(unused_imports)]
+pub(crate) use libra_core::internal::worktree_registry::{
+    repository_had_linked_worktrees, repository_has_linked_worktrees,
+};
 
 async fn run_gc(
     repo_path: &Path,
@@ -650,10 +1122,73 @@ async fn run_gc(
     // `cleanup_pending` marker does NOT defer: it fully lists its owned
     // OIDs, which the roots walk keeps alive; doctor retires the row.
     if !dry_run {
-        let db_conn = db::get_db_conn_instance().await;
-        let now_ms = chrono::Utc::now().timestamp_millis();
-        let live =
-            crate::internal::ai::history::list_live_traces_inflight_markers(&db_conn, now_ms)
+        match crate::storage::runtime::detect_current_repo_backend().map_err(|e| {
+            CliError::fatal(format!("failed to detect repository backend: {e}"))
+                .with_stable_code(StableErrorCode::IoReadFailed)
+        })? {
+            crate::storage::StorageBackendKind::Redb => {
+                // Under Redb, check traces-inflight markers via MetadataStore
+                // without opening `libra.db`.
+                let meta_store =
+                    crate::storage::runtime::open_current_repo_metadata_store_read_only()
+                        .await
+                        .map_err(|e| {
+                            CliError::fatal(format!(
+                                "failed to open metadata store for traces-inflight check: {e}"
+                            ))
+                            .with_stable_code(StableErrorCode::IoReadFailed)
+                        })?;
+                let entries = meta_store
+                    .list_metadata_scope(
+                        crate::internal::metadata::MetadataScope::AgentTracesInflight.as_str(),
+                    )
+                    .await
+                    .map_err(|_| {
+                        CliError::fatal(
+                            "traces-inflight markers cannot be trusted before pruning; inspect them with `libra agent doctor`"
+                                .to_string(),
+                        )
+                        .with_stable_code(StableErrorCode::RepoCorrupt)
+                    })?;
+                let now_ms = chrono::Utc::now().timestamp_millis();
+                let mut live_ordinary = 0usize;
+                for row in entries {
+                    let marker: crate::internal::ai::history::TracesInflightMarker =
+                        serde_json::from_str(&row.value).map_err(|_| {
+                            CliError::fatal(
+                                "traces-inflight markers cannot be trusted before pruning; inspect them with `libra agent doctor`"
+                                    .to_string(),
+                            )
+                            .with_stable_code(StableErrorCode::RepoCorrupt)
+                        })?;
+                    if marker.is_live(now_ms) && !marker.cleanup_pending {
+                        live_ordinary += 1;
+                    }
+                }
+                if live_ordinary > 0 {
+                    return Ok(TaskResult {
+                        task: "gc".to_string(),
+                        success: true,
+                        objects_removed: 0,
+                        objects_packed: 0,
+                        refs_packed: 0,
+                        packs_repacked: 0,
+                        object_index_rows_removed: 0,
+                        message: format!(
+                            "deferred loose-object prune: {live_ordinary} live traces-inflight \
+                              marker(s) — an agent write is in flight and may hold uncataloged \
+                              objects; the marker TTL bounds this, re-run after it completes or \
+                              expires"
+                        ),
+                    });
+                }
+            }
+            crate::storage::StorageBackendKind::Sqlite => {
+                let db_conn = db::get_db_conn_instance().await;
+                let now_ms = chrono::Utc::now().timestamp_millis();
+                let live = crate::internal::ai::history::list_live_traces_inflight_markers(
+                    &db_conn, now_ms,
+                )
                 .await
                 .map_err(|_| {
                     CliError::fatal(
@@ -662,34 +1197,25 @@ async fn run_gc(
                     )
                     .with_stable_code(StableErrorCode::RepoCorrupt)
                 })?;
-        // Only LIVE ordinary markers defer: their write window may hold
-        // objects not yet listed anywhere (window A), and their TTL bounds
-        // the deferral — an abandoned writer's marker expires and prune
-        // resumes on the next run. A `cleanup_pending` marker fully LISTS
-        // its owned OIDs (`created_oids`) — those are already rooted by the
-        // reachability walk, so it must NOT park prune forever (it never
-        // expires by design; `libra agent doctor` retires it).
-        // Liveness is centrally BOUNDED in `TracesInflightMarker::is_live`
-        // (clamped start + 24h TTL cap), which the listing above already
-        // applied — only the cleanup_pending exclusion is local here (those
-        // rows list their owned OIDs exhaustively; rooting suffices).
-        let live_ordinary = live.iter().filter(|m| !m.cleanup_pending).count();
-        if live_ordinary > 0 {
-            return Ok(TaskResult {
-                task: "gc".to_string(),
-                success: true,
-                objects_removed: 0,
-                objects_packed: 0,
-                refs_packed: 0,
-                packs_repacked: 0,
-                object_index_rows_removed: 0,
-                message: format!(
-                    "deferred loose-object prune: {live_ordinary} live traces-inflight \
-                      marker(s) — an agent write is in flight and may hold uncataloged \
-                      objects; the marker TTL bounds this, re-run after it completes or \
-                      expires"
-                ),
-            });
+                let live_ordinary = live.iter().filter(|m| !m.cleanup_pending).count();
+                if live_ordinary > 0 {
+                    return Ok(TaskResult {
+                        task: "gc".to_string(),
+                        success: true,
+                        objects_removed: 0,
+                        objects_packed: 0,
+                        refs_packed: 0,
+                        packs_repacked: 0,
+                        object_index_rows_removed: 0,
+                        message: format!(
+                            "deferred loose-object prune: {live_ordinary} live traces-inflight \
+                              marker(s) — an agent write is in flight and may hold uncataloged \
+                              objects; the marker TTL bounds this, re-run after it completes or \
+                              expires"
+                        ),
+                    });
+                }
+            }
         }
     }
 
@@ -831,14 +1357,61 @@ async fn run_gc(
     let object_index_rows_removed = if pruned_oids.is_empty() {
         0
     } else if dry_run {
-        let db_conn = db::get_db_conn_instance().await;
-        crate::utils::client_storage::count_object_index_rows_with_conn(&db_conn, &pruned_oids)
-            .await
-            .map_err(|e| {
-                CliError::fatal(format!(
-                    "failed to count object_index rows for pruned objects: {e}"
-                ))
-            })?
+        match crate::storage::runtime::detect_current_repo_backend().map_err(|e| {
+            CliError::fatal(format!("failed to detect repository backend: {e}"))
+                .with_stable_code(StableErrorCode::IoReadFailed)
+        })? {
+            crate::storage::StorageBackendKind::Redb => {
+                let git_store = crate::storage::runtime::open_current_git_store_read_only()
+                    .await
+                    .map_err(|e| {
+                        CliError::fatal(format!(
+                            "failed to open git store to count object_index rows: {e}"
+                        ))
+                    })?;
+                let cfg_store = crate::storage::runtime::open_current_repo_config_store_read_only()
+                    .await
+                    .map_err(|e| {
+                        CliError::fatal(format!(
+                            "failed to open config store to count object_index rows: {e}"
+                        ))
+                    })?;
+                if let Some(repo_id) =
+                    crate::internal::config::ConfigKv::get_with_store(&*cfg_store, "libra.repoid")
+                        .await
+                        .map_err(|e| CliError::fatal(format!("failed to read repo_id: {e}")))?
+                {
+                    let mut count = 0u64;
+                    for oid in &pruned_oids {
+                        if git_store
+                            .get_object_index(&repo_id.value, oid)
+                            .await
+                            .ok()
+                            .flatten()
+                            .is_some()
+                        {
+                            count += 1;
+                        }
+                    }
+                    count
+                } else {
+                    0u64
+                }
+            }
+            crate::storage::StorageBackendKind::Sqlite => {
+                let db_conn = db::get_db_conn_instance().await;
+                crate::utils::client_storage::count_object_index_rows_with_conn(
+                    &db_conn,
+                    &pruned_oids,
+                )
+                .await
+                .map_err(|e| {
+                    CliError::fatal(format!(
+                        "failed to count object_index rows for pruned objects: {e}"
+                    ))
+                })?
+            }
+        }
     } else {
         // §C.4.3 writer-vs-deleter: the deletion phase runs under the
         // repository maintenance lock, held EXCLUSIVELY.
@@ -911,13 +1484,7 @@ async fn run_gc(
             });
         }
 
-        let db_conn = db::get_db_conn_instance().await;
-        // The last word on reachability. No publisher can be running, so this
-        // needs no transaction of its own — and must not have one: the walk
-        // loads every commit and tree in the repository, and holding a
-        // database read lock across it would block ref writers for the whole
-        // traversal (§C.10 keeps database transactions short).
-        let still_reachable = collect_reachable_objects_with_conn(&storage, &db_conn).await?;
+        let still_reachable = collect_reachable_objects(&storage).await?;
         let mut final_targets: Vec<(&String, &std::path::PathBuf)> = Vec::new();
         let mut final_oids: Vec<String> = Vec::new();
         let mut resurrected_oids: Vec<String> = Vec::new();
@@ -956,21 +1523,63 @@ async fn run_gc(
         }
 
         // Catalogue FIRST, and committed before the first unlink — the two
-        // steps are ordered, not wrapped. A catalogue that has already
-        // dropped rows for objects still on disk merely UNDER-advertises,
-        // which `agent doctor` rebuilds; the inverse — unlinking inside a
-        // transaction that then rolls back — would restore rows advertising
-        // bytes that are gone, and nothing repairs that from the inside.
+        // steps are ordered, not wrapped.
         let rows = if final_oids.is_empty() {
             0
         } else {
-            crate::utils::client_storage::remove_object_index_rows_with_conn(&db_conn, &final_oids)
-                .await
-                .map_err(|e| {
-                    CliError::fatal(format!(
-                        "failed to remove object_index rows for pruned objects: {e}"
-                    ))
-                })?
+            match crate::storage::runtime::detect_current_repo_backend().map_err(|e| {
+                CliError::fatal(format!("failed to detect repository backend: {e}"))
+                    .with_stable_code(StableErrorCode::IoReadFailed)
+            })? {
+                crate::storage::StorageBackendKind::Redb => {
+                    let git_store = crate::storage::runtime::open_current_git_store_read_write()
+                        .await
+                        .map_err(|e| {
+                            CliError::fatal(format!(
+                                "failed to open git store to remove object_index rows: {e}"
+                            ))
+                        })?;
+                    let cfg_store =
+                        crate::storage::runtime::open_current_repo_config_store_read_only()
+                            .await
+                            .map_err(|e| {
+                                CliError::fatal(format!(
+                                    "failed to open config store to remove object_index rows: {e}"
+                                ))
+                            })?;
+                    if let Some(repo_id) = crate::internal::config::ConfigKv::get_with_store(
+                        &*cfg_store,
+                        "libra.repoid",
+                    )
+                    .await
+                    .map_err(|e| CliError::fatal(format!("failed to read repo_id: {e}")))?
+                    {
+                        git_store
+                            .delete_object_index_rows(&repo_id.value, &final_oids)
+                            .await
+                            .map_err(|e| {
+                                CliError::fatal(format!(
+                                    "failed to remove object_index rows for pruned objects: {e}"
+                                ))
+                            })? as u64
+                    } else {
+                        0u64
+                    }
+                }
+                crate::storage::StorageBackendKind::Sqlite => {
+                    let db_conn = db::get_db_conn_instance().await;
+                    crate::utils::client_storage::remove_object_index_rows_with_conn(
+                        &db_conn,
+                        &final_oids,
+                    )
+                    .await
+                    .map_err(|e| {
+                        CliError::fatal(format!(
+                            "failed to remove object_index rows for pruned objects: {e}"
+                        ))
+                    })?
+                }
+            }
         };
 
         // The catalogue no longer claims these objects, so unlinking them can
@@ -1280,14 +1889,136 @@ async fn run_loose_objects(
 // Pack-refs task
 // ---------------------------------------------------------------------------
 
+/// Options controlling `pack-refs` execution (`CSR2-03` / `#676`).
+#[derive(Debug, Clone)]
+pub(crate) struct PackRefsOptions {
+    pub all: bool,
+    pub prune: bool,
+    pub auto: bool,
+    pub dry_run: bool,
+    pub includes: Vec<String>,
+    pub excludes: Vec<String>,
+}
+
+impl Default for PackRefsOptions {
+    fn default() -> Self {
+        Self {
+            all: true,
+            prune: true,
+            auto: false,
+            dry_run: false,
+            includes: Vec::new(),
+            excludes: Vec::new(),
+        }
+    }
+}
+
 pub(crate) async fn run_pack_refs(
     repo_path: &Path,
     dry_run: bool,
+    quiet: bool,
+    output: &OutputConfig,
+) -> CliResult<TaskResult> {
+    let options = PackRefsOptions {
+        all: true,
+        prune: true,
+        auto: false,
+        dry_run,
+        includes: Vec::new(),
+        excludes: Vec::new(),
+    };
+    run_pack_refs_with_options(repo_path, &options, quiet, output).await
+}
+
+pub(crate) async fn run_pack_refs_with_options(
+    repo_path: &Path,
+    options: &PackRefsOptions,
+    quiet: bool,
+    output: &OutputConfig,
+) -> CliResult<TaskResult> {
+    run_pack_refs_with_options_hook(repo_path, options, quiet, output, || {}).await
+}
+
+async fn run_pack_refs_with_options_hook<F>(
+    repo_path: &Path,
+    options: &PackRefsOptions,
     _quiet: bool,
     _output: &OutputConfig,
-) -> CliResult<TaskResult> {
-    let refs_dir = repo_path.join("refs").join("heads");
-    if !refs_dir.exists() {
+    before_prune: F,
+) -> CliResult<TaskResult>
+where
+    F: FnOnce(),
+{
+    use std::collections::BTreeMap;
+
+    // 1. Collect loose ref files under `.libra/refs/` (without following symlinks).
+    let refs_root = repo_path.join("refs");
+    let mut loose_refs: BTreeMap<String, (String, PathBuf)> = BTreeMap::new();
+    if fs::symlink_metadata(&refs_root).is_ok_and(|meta| meta.is_dir()) {
+        collect_loose_refs_nofollow(&refs_root, &refs_root, &mut loose_refs)
+            .map_err(|e| CliError::fatal(format!("failed to collect loose refs: {e}")))?;
+    }
+
+    // 2. Collect DB-backed refs when operating on the active repository,
+    //    explicitly supporting both SQLite and pure-Redb backends.
+    let mut db_refs: BTreeMap<String, String> = BTreeMap::new();
+    let active_repo_matches = try_get_storage_path(None)
+        .ok()
+        .is_some_and(|active| active == repo_path);
+    if active_repo_matches {
+        let records = list_repo_refs_dual_backend().await?;
+        for rec in records {
+            let crate::storage::RefTarget::Direct(raw_oid) = rec.target else {
+                continue;
+            };
+            let Ok(oid) = crate::internal::object_format::parse_repo_oid(&raw_oid) else {
+                continue;
+            };
+            let full_name = match rec.key {
+                crate::storage::RefKey::LocalBranch { name } => {
+                    if name.starts_with("refs/") {
+                        name
+                    } else {
+                        format!("refs/heads/{name}")
+                    }
+                }
+                crate::storage::RefKey::RemoteBranch { remote, name } => {
+                    if name.starts_with("refs/") {
+                        name
+                    } else {
+                        format!("refs/remotes/{remote}/{name}")
+                    }
+                }
+                crate::storage::RefKey::Tag { name } => {
+                    if name.starts_with("refs/") {
+                        name
+                    } else {
+                        format!("refs/tags/{name}")
+                    }
+                }
+                crate::storage::RefKey::LocalHead { .. }
+                | crate::storage::RefKey::RemoteHead { .. } => continue,
+            };
+            db_refs.insert(full_name, oid.to_string());
+        }
+    }
+
+    // 3. Apply `--all`, `--include`, and `--exclude` selection rules.
+    let mut selected_loose: Vec<(String, String, PathBuf)> = Vec::new();
+    for (name, (oid, abs_path)) in loose_refs {
+        if matches_pack_refs_filter(&name, options) {
+            selected_loose.push((name, oid, abs_path));
+        }
+    }
+    let mut selected_db: Vec<(String, String)> = Vec::new();
+    for (name, oid) in db_refs {
+        if matches_pack_refs_filter(&name, options) {
+            selected_db.push((name, oid));
+        }
+    }
+
+    // `--auto`: skip rewriting when there are no loose refs needing packing.
+    if options.auto && selected_loose.is_empty() {
         return Ok(TaskResult {
             task: "pack-refs".to_string(),
             success: true,
@@ -1296,15 +2027,22 @@ pub(crate) async fn run_pack_refs(
             refs_packed: 0,
             packs_repacked: 0,
             object_index_rows_removed: 0,
-            message: "no refs/heads directory".to_string(),
+            message: "no loose refs require automatic packing".to_string(),
         });
     }
 
-    let mut refs: HashMap<String, String> = HashMap::new();
-    collect_refs(&refs_dir, &refs_dir, &mut refs)
-        .map_err(|e| CliError::fatal(format!("failed to collect refs: {e}")))?;
+    let total_selected = {
+        let mut names: HashSet<&str> = HashSet::new();
+        for (name, _, _) in &selected_loose {
+            names.insert(name.as_str());
+        }
+        for (name, _) in &selected_db {
+            names.insert(name.as_str());
+        }
+        names.len()
+    };
 
-    if refs.is_empty() {
+    if total_selected == 0 {
         return Ok(TaskResult {
             task: "pack-refs".to_string(),
             success: true,
@@ -1313,73 +2051,710 @@ pub(crate) async fn run_pack_refs(
             refs_packed: 0,
             packs_repacked: 0,
             object_index_rows_removed: 0,
-            message: "no loose refs to pack".to_string(),
+            message: "no refs to pack".to_string(),
         });
     }
 
+    if options.dry_run {
+        return Ok(TaskResult {
+            task: "pack-refs".to_string(),
+            success: true,
+            objects_removed: 0,
+            objects_packed: 0,
+            refs_packed: total_selected,
+            packs_repacked: 0,
+            object_index_rows_removed: 0,
+            message: format!("would pack {total_selected} refs into packed-refs"),
+        });
+    }
+
+    // 4. Load existing `packed-refs` (preserving previously packed refs and
+    //    their peeled tag lines) and merge newly packed entries.
     let packed_refs_path = repo_path.join("packed-refs");
-
-    if dry_run {
-        return Ok(TaskResult {
-            task: "pack-refs".to_string(),
-            success: true,
-            objects_removed: 0,
-            objects_packed: 0,
-            refs_packed: refs.len(),
-            packs_repacked: 0,
-            object_index_rows_removed: 0,
-            message: format!("would pack {} refs into packed-refs", refs.len()),
-        });
-    }
-
-    // Append to existing packed-refs if present
-    let mut existing: HashMap<String, String> = HashMap::new();
+    let mut packed: BTreeMap<String, (String, Option<String>)> = BTreeMap::new();
     if packed_refs_path.exists() {
         let content = fs::read_to_string(&packed_refs_path)
             .map_err(|e| CliError::fatal(format!("failed to read packed-refs: {e}")))?;
-        for line in content.lines() {
-            let line = line.trim();
+        let mut last_ref: Option<String> = None;
+        for raw_line in content.lines() {
+            let line = raw_line.trim();
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
+            if let Some(peeled) = line.strip_prefix('^') {
+                if let Some(ref prev_name) = last_ref
+                    && let Some(entry) = packed.get_mut(prev_name)
+                {
+                    entry.1 = Some(peeled.to_string());
+                }
+                continue;
+            }
             if let Some((hash, name)) = line.split_once(' ') {
-                existing.insert(name.to_string(), hash.to_string());
+                packed.insert(name.to_string(), (hash.to_string(), None));
+                last_ref = Some(name.to_string());
             }
         }
     }
 
-    // Merge new refs, overwriting existing ones
-    for (name, hash) in refs {
-        existing.insert(name, hash);
+    for (name, oid) in selected_db {
+        let peeled = if name.starts_with("refs/tags/") {
+            peel_tag_oid_for_packed_refs(&oid)
+        } else {
+            None
+        };
+        packed.insert(name, (oid, peeled));
+    }
+    for (name, oid, _) in &selected_loose {
+        let peeled = if name.starts_with("refs/tags/") {
+            peel_tag_oid_for_packed_refs(oid)
+        } else {
+            None
+        };
+        packed.insert(name.clone(), (oid.clone(), peeled));
     }
 
-    // Write packed-refs
-    let mut file = fs::File::create(&packed_refs_path)
-        .map_err(|e| CliError::fatal(format!("failed to create packed-refs: {e}")))?;
-    if let Err(e) = writeln!(file, "# packed-refs with peeled tags") {
-        return Err(CliError::fatal(format!("failed to write packed-refs: {e}")));
+    // 5. Write `packed-refs` atomically via `packed-refs.lock` + rename.
+    let lock_path = repo_path.join("packed-refs.lock");
+    let mut lock_file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&lock_path)
+        .map_err(|e| {
+            CliError::fatal(format!("unable to create '{}': {e}", lock_path.display()))
+                .with_stable_code(StableErrorCode::IoWriteFailed)
+        })?;
+    let write_res = (|| -> io::Result<()> {
+        writeln!(lock_file, "# pack-refs with: peeled fully-peeled sorted")?;
+        for (name, (hash, peeled)) in &packed {
+            writeln!(lock_file, "{hash} {name}")?;
+            if let Some(peeled_oid) = peeled {
+                writeln!(lock_file, "^{peeled_oid}")?;
+            }
+        }
+        lock_file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&lock_path);
+        return Err(CliError::fatal(format!("failed to write packed-refs: {e}"))
+            .with_stable_code(StableErrorCode::IoWriteFailed));
     }
-    for (name, hash) in &existing {
-        if let Err(e) = writeln!(file, "{hash} {name}") {
-            return Err(CliError::fatal(format!("failed to write packed-refs: {e}")));
+    drop(lock_file);
+    if let Err(e) = fs::rename(&lock_path, &packed_refs_path) {
+        let _ = fs::remove_file(&lock_path);
+        return Err(
+            CliError::fatal(format!("failed to publish packed-refs: {e}"))
+                .with_stable_code(StableErrorCode::IoWriteFailed),
+        );
+    }
+
+    before_prune();
+
+    // 6. Prune packed loose ref files when `--prune` is active (default).
+    //    Acquire `<ref>.lock` and re-verify the loose ref under the lock before
+    //    unlinking so concurrent ref updates are never lost.
+    let mut pruned_count = 0usize;
+    if options.prune && !selected_loose.is_empty() {
+        for (_, expected_oid, abs_path) in &selected_loose {
+            let pruned =
+                prune_loose_ref_if_unchanged(&refs_root, abs_path, expected_oid).map_err(|e| {
+                    CliError::fatal(format!(
+                        "failed to prune loose ref '{}': {e}",
+                        abs_path.display()
+                    ))
+                    .with_stable_code(StableErrorCode::IoWriteFailed)
+                })?;
+            if pruned {
+                pruned_count += 1;
+                prune_empty_loose_ref_parents(abs_path, &refs_root);
+            }
         }
     }
-
-    // Remove packed loose ref files
-    let mut removed_count = 0;
-    remove_packed_refs(&refs_dir, &refs_dir, &mut removed_count)
-        .map_err(|e| CliError::fatal(format!("failed to remove packed refs: {e}")))?;
 
     Ok(TaskResult {
         task: "pack-refs".to_string(),
         success: true,
-        objects_removed: 0,
+        objects_removed: pruned_count,
         objects_packed: 0,
-        refs_packed: removed_count,
+        refs_packed: total_selected,
         packs_repacked: 0,
         object_index_rows_removed: 0,
-        message: format!("packed {removed_count} refs"),
+        message: format!("packed {total_selected} refs (pruned {pruned_count} loose)"),
     })
+}
+
+pub(crate) async fn list_repo_refs_dual_backend() -> CliResult<Vec<crate::storage::RefRecord>> {
+    let backend = crate::storage::runtime::detect_current_repo_backend().map_err(|e| {
+        CliError::fatal(format!("failed to detect repository backend: {e}"))
+            .with_stable_code(StableErrorCode::IoReadFailed)
+    })?;
+    match backend {
+        crate::storage::StorageBackendKind::Sqlite => {
+            #[cfg(feature = "storage-sqlite")]
+            {
+                use crate::storage::GitStore;
+                let db = db::get_db_conn_instance().await;
+                let store = crate::storage::SqliteGitStore::from_connection(db, true);
+                store.list_refs(None).await.map_err(|e| {
+                    CliError::fatal(format!("failed to list repository references: {e}"))
+                        .with_stable_code(StableErrorCode::IoReadFailed)
+                })
+            }
+            #[cfg(not(feature = "storage-sqlite"))]
+            {
+                Err(
+                    CliError::fatal("sqlite storage backend is not enabled in this build")
+                        .with_stable_code(StableErrorCode::IoReadFailed),
+                )
+            }
+        }
+        crate::storage::StorageBackendKind::Redb => {
+            let store = crate::storage::runtime::open_current_git_store_read_only()
+                .await
+                .map_err(|e| {
+                    CliError::fatal(format!("failed to open repository git store: {e}"))
+                        .with_stable_code(StableErrorCode::IoReadFailed)
+                })?;
+            store.list_refs(None).await.map_err(|e| {
+                CliError::fatal(format!("failed to list repository references: {e}"))
+                    .with_stable_code(StableErrorCode::IoReadFailed)
+            })
+        }
+    }
+}
+
+fn peel_tag_oid_for_packed_refs(raw_oid: &str) -> Option<String> {
+    let mut current = crate::internal::object_format::parse_repo_oid(raw_oid).ok()?;
+    let mut peeled = None;
+    for _ in 0..64 {
+        let Ok(tag) = crate::command::load_object::<GitTag>(&current) else {
+            break;
+        };
+        current = tag.object_hash;
+        peeled = Some(current.to_string());
+    }
+    peeled
+}
+
+fn matches_pack_refs_filter(ref_name: &str, options: &PackRefsOptions) -> bool {
+    let included = if options.all {
+        true
+    } else if !options.includes.is_empty() {
+        options
+            .includes
+            .iter()
+            .any(|pat| pack_refs_pattern_matches(pat, ref_name))
+    } else {
+        ref_name.starts_with("refs/tags/")
+    };
+    if !included {
+        return false;
+    }
+    !options
+        .excludes
+        .iter()
+        .any(|pat| pack_refs_pattern_matches(pat, ref_name))
+}
+
+fn pack_refs_pattern_matches(pattern: &str, ref_name: &str) -> bool {
+    if pattern.is_empty() {
+        return false;
+    }
+    if pattern == ref_name {
+        return true;
+    }
+    if pattern.ends_with('/') {
+        return ref_name.starts_with(pattern);
+    }
+    if !pattern.contains('*') && !pattern.contains('?') {
+        return ref_name
+            .strip_prefix(pattern)
+            .is_some_and(|rest| rest.starts_with('/'));
+    }
+    glob_wildcard_match(pattern.as_bytes(), ref_name.as_bytes())
+}
+
+fn glob_wildcard_match(pattern: &[u8], text: &[u8]) -> bool {
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+    while ti < text.len() {
+        if pi < pattern.len() && (pattern[pi] == b'?' || pattern[pi] == text[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < pattern.len() && pattern[pi] == b'*' {
+            star_pi = Some(pi);
+            star_ti = ti;
+            pi += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < pattern.len() && pattern[pi] == b'*' {
+        pi += 1;
+    }
+    pi == pattern.len()
+}
+
+const MAX_LOOSE_REF_BYTES: u64 = 4096;
+
+fn parse_direct_loose_ref_oid(bytes: &[u8]) -> Option<String> {
+    if bytes.len() as u64 > MAX_LOOSE_REF_BYTES {
+        return None;
+    }
+    let text = std::str::from_utf8(bytes).ok()?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.starts_with("ref:") {
+        return None;
+    }
+    let oid = crate::internal::object_format::parse_repo_oid(trimmed).ok()?;
+    Some(oid.to_string())
+}
+
+fn collect_loose_refs_nofollow(
+    refs_root: &Path,
+    current: &Path,
+    out: &mut std::collections::BTreeMap<String, (String, PathBuf)>,
+) -> io::Result<()> {
+    use std::io::Read;
+
+    for entry in fs::read_dir(current)? {
+        let entry = entry?;
+        if entry.file_name().to_string_lossy().ends_with(".lock") {
+            continue;
+        }
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            collect_loose_refs_nofollow(refs_root, &path, out)?;
+        } else if meta.is_file() {
+            let file = fs::File::open(&path)?;
+            let mut buf = Vec::new();
+            file.take(MAX_LOOSE_REF_BYTES + 1).read_to_end(&mut buf)?;
+            let Some(oid) = parse_direct_loose_ref_oid(&buf) else {
+                continue;
+            };
+            let rel = path.strip_prefix(refs_root).unwrap_or(&path);
+            let rel_posix = rel.to_string_lossy().replace('\\', "/");
+            out.insert(format!("refs/{rel_posix}"), (oid, path));
+        }
+    }
+    Ok(())
+}
+
+/// Prune a single packed loose ref file only if we can exclusively lock
+/// `<loose_ref>.lock` and verify under that lock that the loose ref is still
+/// a regular non-symbolic ref with the exact OID written into `packed-refs`.
+///
+/// Returns `Ok(true)` if the loose ref was unlinked, or `Ok(false)` if pruning
+/// was skipped safely (e.g., locked by a concurrent writer, modified to a new
+/// OID, replaced with a symref/symlink, or already removed).
+#[doc(hidden)]
+pub fn prune_loose_ref_if_unchanged(
+    refs_root: &Path,
+    abs_path: &Path,
+    expected_oid: &str,
+) -> io::Result<bool> {
+    let expected_normalized = crate::internal::object_format::parse_repo_oid(expected_oid.trim())
+        .map(|oid| oid.to_string())
+        .unwrap_or_else(|_| expected_oid.trim().to_string());
+
+    #[cfg(unix)]
+    {
+        prune_loose_ref_if_unchanged_unix(refs_root, abs_path, &expected_normalized)
+    }
+
+    #[cfg(not(unix))]
+    {
+        prune_loose_ref_if_unchanged_non_unix(refs_root, abs_path, &expected_normalized)
+    }
+}
+
+#[cfg(unix)]
+fn prune_loose_ref_if_unchanged_unix(
+    refs_root: &Path,
+    abs_path: &Path,
+    expected_oid: &str,
+) -> io::Result<bool> {
+    use std::{
+        ffi::{CString, OsStr},
+        io::Read,
+        os::{
+            fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd},
+            unix::ffi::OsStrExt,
+        },
+        path::Component,
+    };
+
+    struct PinnedLockGuard<'a> {
+        parent_fd: BorrowedFd<'a>,
+        lock_name: CString,
+        _lock_fd: OwnedFd,
+    }
+
+    impl Drop for PinnedLockGuard<'_> {
+        fn drop(&mut self) {
+            // SAFETY: `parent_fd` is borrowed live for `'a` and `lock_name` is NUL-terminated.
+            unsafe {
+                libc::unlinkat(self.parent_fd.as_raw_fd(), self.lock_name.as_ptr(), 0);
+            }
+        }
+    }
+
+    let Ok(rel) = abs_path.strip_prefix(refs_root) else {
+        return Ok(false);
+    };
+    let mut components: Vec<&OsStr> = Vec::new();
+    for component in rel.components() {
+        match component {
+            Component::Normal(seg) => components.push(seg),
+            _ => return Ok(false),
+        }
+    }
+    let Some((leaf, parents)) = components.split_last() else {
+        return Ok(false);
+    };
+
+    let refs_root_cstr = CString::new(refs_root.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL byte in refs root path"))?;
+    let dir_flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    // SAFETY: `refs_root_cstr` is a valid NUL-terminated path string.
+    let root_raw = unsafe { libc::open(refs_root_cstr.as_ptr(), dir_flags) };
+    if root_raw < 0 {
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::NotFound
+            || matches!(err.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR))
+        {
+            return Ok(false);
+        }
+        return Err(err);
+    }
+    // SAFETY: `root_raw >= 0` is a newly opened directory descriptor owned exclusively here.
+    let mut dir_fd = unsafe { OwnedFd::from_raw_fd(root_raw) };
+
+    for seg in parents {
+        let seg_cstr = CString::new(seg.as_bytes()).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "NUL byte in ref path component",
+            )
+        })?;
+        // SAFETY: `dir_fd` is a valid pinned directory descriptor and `seg_cstr` is NUL-terminated.
+        let next_raw = unsafe { libc::openat(dir_fd.as_raw_fd(), seg_cstr.as_ptr(), dir_flags) };
+        if next_raw < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::NotFound
+                || matches!(err.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR))
+            {
+                return Ok(false);
+            }
+            return Err(err);
+        }
+        // SAFETY: `next_raw >= 0` is a newly opened directory descriptor owned exclusively here.
+        dir_fd = unsafe { OwnedFd::from_raw_fd(next_raw) };
+    }
+
+    let leaf_cstr = CString::new(leaf.as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL byte in ref leaf name"))?;
+    let mut lock_bytes = Vec::with_capacity(leaf.as_bytes().len() + b".lock".len());
+    lock_bytes.extend_from_slice(leaf.as_bytes());
+    lock_bytes.extend_from_slice(b".lock");
+    let lock_cstr = CString::new(lock_bytes)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL byte in ref lock name"))?;
+
+    let lock_flags =
+        libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    // SAFETY: `dir_fd` is a valid pinned directory descriptor and `lock_cstr` is NUL-terminated.
+    let lock_raw =
+        unsafe { libc::openat(dir_fd.as_raw_fd(), lock_cstr.as_ptr(), lock_flags, 0o600) };
+    if lock_raw < 0 {
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::AlreadyExists
+            || err.kind() == io::ErrorKind::NotFound
+            || matches!(err.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR))
+        {
+            return Ok(false);
+        }
+        return Err(err);
+    }
+    // SAFETY: `lock_raw >= 0` is exclusively owned here; `dir_fd` outlives `_lock_guard`.
+    let lock_guard = PinnedLockGuard {
+        parent_fd: unsafe { BorrowedFd::borrow_raw(dir_fd.as_raw_fd()) },
+        lock_name: lock_cstr,
+        _lock_fd: unsafe { OwnedFd::from_raw_fd(lock_raw) },
+    };
+
+    let ref_flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK;
+    // SAFETY: `dir_fd` is a valid pinned directory descriptor and `leaf_cstr` is NUL-terminated.
+    let ref_raw = unsafe { libc::openat(dir_fd.as_raw_fd(), leaf_cstr.as_ptr(), ref_flags) };
+    if ref_raw < 0 {
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::NotFound
+            || matches!(
+                err.raw_os_error(),
+                Some(libc::ELOOP | libc::EISDIR | libc::ENOTDIR)
+            )
+        {
+            return Ok(false);
+        }
+        return Err(err);
+    }
+    // SAFETY: `ref_raw >= 0` is exclusively owned here.
+    let file = fs::File::from(unsafe { OwnedFd::from_raw_fd(ref_raw) });
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Ok(false);
+    }
+    let mut buf = Vec::new();
+    file.take(MAX_LOOSE_REF_BYTES + 1).read_to_end(&mut buf)?;
+
+    let Some(current_oid) = parse_direct_loose_ref_oid(&buf) else {
+        return Ok(false);
+    };
+    if current_oid != expected_oid {
+        return Ok(false);
+    }
+
+    // SAFETY: `dir_fd` is a valid pinned directory descriptor and `leaf_cstr` is NUL-terminated.
+    if unsafe { libc::unlinkat(dir_fd.as_raw_fd(), leaf_cstr.as_ptr(), 0) } != 0 {
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::NotFound {
+            return Ok(false);
+        }
+        return Err(err);
+    }
+
+    // Fsync the pinned parent directory before releasing `<ref>.lock` so the
+    // unlink is durable before another ref writer can acquire the lock.
+    // SAFETY: `dir_fd` is a valid open directory descriptor.
+    if unsafe { libc::fsync(dir_fd.as_raw_fd()) } != 0 {
+        let err = io::Error::last_os_error();
+        if !matches!(
+            err.raw_os_error(),
+            Some(libc::EINVAL | libc::EROFS | libc::EOPNOTSUPP)
+        ) {
+            return Err(err);
+        }
+    }
+
+    drop(lock_guard);
+    Ok(true)
+}
+
+#[cfg(not(unix))]
+fn prune_loose_ref_if_unchanged_non_unix(
+    refs_root: &Path,
+    abs_path: &Path,
+    expected_oid: &str,
+) -> io::Result<bool> {
+    use std::{io::Read, path::Component};
+
+    struct PathLockGuard {
+        path: PathBuf,
+        file: Option<fs::File>,
+    }
+
+    impl Drop for PathLockGuard {
+        fn drop(&mut self) {
+            self.file.take();
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+
+    let Ok(rel) = abs_path.strip_prefix(refs_root) else {
+        return Ok(false);
+    };
+    if rel
+        .components()
+        .any(|component| !matches!(component, Component::Normal(_)))
+        || rel.as_os_str().is_empty()
+    {
+        return Ok(false);
+    }
+    let mut cur = refs_root.to_path_buf();
+    if let Some(parent_rel) = rel.parent() {
+        for component in parent_rel.components() {
+            cur.push(component.as_os_str());
+            let meta = match fs::symlink_metadata(&cur) {
+                Ok(meta) => meta,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+                Err(err) => return Err(err),
+            };
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Ok(false);
+            }
+        }
+    }
+
+    let mut lock_os = abs_path.as_os_str().to_os_string();
+    lock_os.push(".lock");
+    let lock_path = PathBuf::from(lock_os);
+    let lock_file = match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&lock_path)
+    {
+        Ok(file) => file,
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::AlreadyExists | io::ErrorKind::NotFound
+            ) =>
+        {
+            return Ok(false);
+        }
+        Err(err) => return Err(err),
+    };
+    let lock_guard = PathLockGuard {
+        path: lock_path,
+        file: Some(lock_file),
+    };
+
+    let meta = match fs::symlink_metadata(abs_path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err),
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Ok(false);
+    }
+
+    let file = match fs::File::open(abs_path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err),
+    };
+    let mut buf = Vec::new();
+    file.take(MAX_LOOSE_REF_BYTES + 1).read_to_end(&mut buf)?;
+
+    let Some(current_oid) = parse_direct_loose_ref_oid(&buf) else {
+        return Ok(false);
+    };
+    if current_oid != expected_oid {
+        return Ok(false);
+    }
+
+    match fs::remove_file(abs_path) {
+        Ok(()) => {
+            drop(lock_guard);
+            Ok(true)
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+fn prune_empty_loose_ref_parents(file_path: &Path, refs_root: &Path) {
+    let Ok(rel) = file_path.strip_prefix(refs_root) else {
+        return;
+    };
+    let mut components: Vec<&std::ffi::OsStr> = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            std::path::Component::Normal(part) => components.push(part),
+            _ => return,
+        }
+    }
+    if components.len() < 2 {
+        return;
+    }
+    let parent_segments = &components[..components.len() - 1];
+
+    #[cfg(unix)]
+    prune_empty_loose_ref_parents_unix(refs_root, parent_segments);
+
+    #[cfg(not(unix))]
+    prune_empty_loose_ref_parents_non_unix(refs_root, parent_segments);
+}
+
+#[cfg(unix)]
+fn prune_empty_loose_ref_parents_unix(refs_root: &Path, parent_segments: &[&std::ffi::OsStr]) {
+    use std::{
+        ffi::CString,
+        os::unix::{
+            ffi::OsStrExt,
+            io::{AsRawFd, FromRawFd, OwnedFd},
+        },
+    };
+
+    let Ok(refs_root_cstr) = CString::new(refs_root.as_os_str().as_bytes()) else {
+        return;
+    };
+    let dir_flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    // SAFETY: `refs_root_cstr` is a valid NUL-terminated path string.
+    let root_raw = unsafe { libc::open(refs_root_cstr.as_ptr(), dir_flags) };
+    if root_raw < 0 {
+        return;
+    }
+    // SAFETY: `root_raw >= 0` is a newly opened directory descriptor owned exclusively here.
+    let mut cur_fd = unsafe { OwnedFd::from_raw_fd(root_raw) };
+
+    // Walk every ancestor segment from `refs_root` with `O_DIRECTORY | O_NOFOLLOW`
+    // so any symlinked ancestor halts traversal immediately without touching
+    // anything outside the repository.
+    let mut pinned_chain: Vec<(OwnedFd, CString)> = Vec::with_capacity(parent_segments.len());
+    for seg in parent_segments {
+        let Ok(seg_cstr) = CString::new(seg.as_bytes()) else {
+            return;
+        };
+        // SAFETY: `cur_fd` is a valid pinned directory fd and `seg_cstr` is NUL-terminated.
+        let next_raw = unsafe { libc::openat(cur_fd.as_raw_fd(), seg_cstr.as_ptr(), dir_flags) };
+        if next_raw < 0 {
+            return;
+        }
+        // SAFETY: `next_raw >= 0` is a newly opened directory descriptor owned exclusively here.
+        let next_fd = unsafe { OwnedFd::from_raw_fd(next_raw) };
+        pinned_chain.push((cur_fd, seg_cstr));
+        cur_fd = next_fd;
+    }
+    // Drop the deepest child fd before unlinking it via its pinned parent.
+    drop(cur_fd);
+
+    while let Some((parent_fd, leaf_cstr)) = pinned_chain.pop() {
+        // SAFETY: `parent_fd` is a valid pinned directory fd and `leaf_cstr` is NUL-terminated.
+        if unsafe {
+            libc::unlinkat(
+                parent_fd.as_raw_fd(),
+                leaf_cstr.as_ptr(),
+                libc::AT_REMOVEDIR,
+            )
+        } != 0
+        {
+            break;
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn prune_empty_loose_ref_parents_non_unix(refs_root: &Path, parent_segments: &[&std::ffi::OsStr]) {
+    for depth in (1..=parent_segments.len()).rev() {
+        let mut cursor = refs_root.to_path_buf();
+        let Ok(root_meta) = fs::symlink_metadata(&cursor) else {
+            return;
+        };
+        if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+            return;
+        }
+        for seg in &parent_segments[..depth] {
+            cursor.push(seg);
+            let Ok(meta) = fs::symlink_metadata(&cursor) else {
+                return;
+            };
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return;
+            }
+        }
+        if fs::remove_dir(&cursor).is_err() {
+            break;
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1619,9 +2994,8 @@ async fn run_incremental_repack(
             ),
         });
     }
-    let repack_db = db::get_db_conn_instance().await;
     let first_pass: HashSet<ObjectHash> = all_hashes.iter().copied().collect();
-    let second_pass = collect_reachable_objects_with_conn(&storage, &repack_db).await?;
+    let second_pass = collect_reachable_objects(&storage).await?;
     if !second_pass.is_subset(&first_pass) {
         // Same honesty rule as the contention path above: the consolidated
         // pack exists on disk, so the counts must say so. Only the old-pack
@@ -1721,7 +3095,7 @@ async fn run_incremental_repack(
 // Commit-graph task
 // ---------------------------------------------------------------------------
 
-async fn run_commit_graph(
+pub(crate) async fn run_commit_graph(
     _repo_path: &Path,
     dry_run: bool,
     _quiet: bool,
@@ -1803,7 +3177,9 @@ async fn run_commit_graph(
 
 /// Topological generation numbers: `gen(c) = 1 + max(gen(parents))`, roots = 1.
 /// Iterates to a fixpoint (converges in O(history depth) passes).
-fn compute_generations(commits: &HashMap<ObjectHash, Commit>) -> HashMap<ObjectHash, u32> {
+pub(crate) fn compute_generations(
+    commits: &HashMap<ObjectHash, Commit>,
+) -> HashMap<ObjectHash, u32> {
     let mut generations: HashMap<ObjectHash, u32> = commits.keys().map(|k| (*k, 1u32)).collect();
     loop {
         let mut changed = false;
@@ -1832,7 +3208,7 @@ fn compute_generations(commits: &HashMap<ObjectHash, Commit>) -> HashMap<ObjectH
 /// trailing checksum, matching Git's format. The OID width, header hash version,
 /// and trailer digest follow the repository's hash kind (SHA-1 or SHA-256).
 /// Blake3 returns `None` — there is no Git-compatible blake3 CGPH hash_version.
-fn build_commit_graph(commits: &HashMap<ObjectHash, Commit>) -> Option<Vec<u8>> {
+pub(crate) fn build_commit_graph(commits: &HashMap<ObjectHash, Commit>) -> Option<Vec<u8>> {
     /// Sentinel parent slot meaning "no parent" (GRAPH_PARENT_NONE).
     const GRAPH_PARENT_NONE: u32 = 0x7000_0000;
     /// In a CDAT second-parent slot, this high bit means "more than two parents:
@@ -2336,8 +3712,586 @@ async fn stop(output: &OutputConfig) -> CliResult<()> {
 pub(crate) async fn collect_reachable_objects(
     storage: &ClientStorage,
 ) -> CliResult<HashSet<ObjectHash>> {
-    let db_conn = db::get_db_conn_instance().await;
-    collect_reachable_objects_with_conn(storage, &db_conn).await
+    match crate::storage::runtime::detect_current_repo_backend().map_err(|e| {
+        CliError::fatal(format!("failed to detect repository backend: {e}"))
+            .with_stable_code(StableErrorCode::IoReadFailed)
+    })? {
+        crate::storage::StorageBackendKind::Redb => collect_reachable_objects_redb(storage).await,
+        crate::storage::StorageBackendKind::Sqlite => {
+            let db_conn = db::get_db_conn_instance().await;
+            collect_reachable_objects_with_conn(storage, &db_conn).await
+        }
+    }
+}
+
+async fn collect_reachable_objects_redb(storage: &ClientStorage) -> CliResult<HashSet<ObjectHash>> {
+    let mut reachable: HashSet<ObjectHash> = HashSet::new();
+    let storage_root = crate::utils::util::request_storage_path();
+    let storage_root = storage_root.as_path();
+    let boundaries = shallow_boundaries(storage_root)?;
+    let boundaries = &boundaries;
+
+    let git_store = crate::storage::runtime::open_git_store_read_only(storage_root)
+        .await
+        .map_err(|e| {
+            CliError::fatal(format!("failed to open git store for GC roots: {e}"))
+                .with_stable_code(StableErrorCode::IoReadFailed)
+        })?;
+    let state_store = crate::storage::runtime::open_git_state_store_read_only(storage_root)
+        .await
+        .map_err(|e| {
+            CliError::fatal(format!("failed to open git state store for GC roots: {e}"))
+                .with_stable_code(StableErrorCode::IoReadFailed)
+        })?;
+
+    // 1. All refs and worktree heads.
+    for rec in git_store.list_refs(None).await.map_err(|e| {
+        CliError::fatal(format!("failed to load refs: {e}"))
+            .with_stable_code(StableErrorCode::IoReadFailed)
+    })? {
+        if let crate::storage::RefTarget::Direct(oid) = rec.target {
+            let hash = parse_object_hash(&oid).ok_or_else(|| {
+                CliError::fatal(format!("reference contains invalid object id '{oid}'"))
+                    .with_stable_code(StableErrorCode::RepoCorrupt)
+            })?;
+            walk_reachable(&hash, storage, boundaries, &mut reachable)?;
+        }
+    }
+    for rec in git_store.list_all_local_heads().await.map_err(|e| {
+        CliError::fatal(format!("failed to load local heads: {e}"))
+            .with_stable_code(StableErrorCode::IoReadFailed)
+    })? {
+        if let crate::storage::RefTarget::Direct(oid) = rec.target {
+            let hash = parse_object_hash(&oid).ok_or_else(|| {
+                CliError::fatal(format!("HEAD contains invalid object id '{oid}'"))
+                    .with_stable_code(StableErrorCode::RepoCorrupt)
+            })?;
+            walk_reachable(&hash, storage, boundaries, &mut reachable)?;
+        }
+    }
+    for (ref_name, oid) in git_store.list_generic_refs().await.map_err(|e| {
+        CliError::fatal(format!("failed to load generic refs: {e}"))
+            .with_stable_code(StableErrorCode::IoReadFailed)
+    })? {
+        let hash = parse_object_hash(&oid).ok_or_else(|| {
+            CliError::fatal(format!(
+                "generic reference '{ref_name}' contains invalid object id '{oid}'"
+            ))
+            .with_stable_code(StableErrorCode::RepoCorrupt)
+        })?;
+        walk_reachable(&hash, storage, boundaries, &mut reachable)?;
+    }
+
+    // 2. All reflogs.
+    let is_null_oid = |oid: &str| oid.chars().all(|c| c == '0');
+    for entry in git_store.list_all_reflogs().await.map_err(|e| {
+        CliError::fatal(format!("failed to load reflogs: {e}"))
+            .with_stable_code(StableErrorCode::IoReadFailed)
+    })? {
+        for (field, oid) in [("old", &entry.old_oid), ("new", &entry.new_oid)] {
+            if is_null_oid(oid) {
+                continue;
+            }
+            let hash = parse_object_hash(oid).ok_or_else(|| {
+                CliError::fatal(format!(
+                    "reflog entry {} contains invalid {field} object id '{oid}'",
+                    entry.id
+                ))
+                .with_stable_code(StableErrorCode::RepoCorrupt)
+            })?;
+            walk_reachable(&hash, storage, boundaries, &mut reachable)?;
+        }
+    }
+
+    // 3. All notes blobs.
+    for note in git_store.list_all_notes().await.map_err(|e| {
+        CliError::fatal(format!("failed to load notes GC roots: {e}"))
+            .with_stable_code(StableErrorCode::IoReadFailed)
+    })? {
+        if !note.blob.trim().is_empty() && !is_null_oid(note.blob.trim()) {
+            let hash = parse_object_hash(note.blob.trim()).ok_or_else(|| {
+                CliError::fatal(format!(
+                    "notes.blob contains invalid object id '{}' while computing GC roots",
+                    note.blob
+                ))
+                .with_stable_code(StableErrorCode::RepoCorrupt)
+            })?;
+            walk_reachable(&hash, storage, boundaries, &mut reachable)?;
+        }
+    }
+
+    // 4. Sequencer, rebase, and bisect state roots across all worktrees.
+    let walk_strict_oid = |table: &str,
+                           column: &str,
+                           raw: &str,
+                           reachable: &mut HashSet<ObjectHash>|
+     -> CliResult<()> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || is_null_oid(trimmed) {
+            return Ok(());
+        }
+        let hash = parse_object_hash(trimmed).ok_or_else(|| {
+            CliError::fatal(format!(
+                "{table}.{column} contains invalid object id '{trimmed}' while computing GC roots"
+            ))
+            .with_stable_code(StableErrorCode::RepoCorrupt)
+        })?;
+        walk_reachable(&hash, storage, boundaries, reachable)
+    };
+    let walk_v2_view_oid = |table: &str,
+                            column: &str,
+                            raw: &str,
+                            reachable: &mut HashSet<ObjectHash>|
+     -> CliResult<()> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || is_null_oid(trimmed) {
+            return Ok(());
+        }
+        let hash = parse_object_hash(trimmed).ok_or_else(|| {
+            CliError::fatal(format!(
+                "{table}.{column} contains invalid object id '{trimmed}' while computing GC roots"
+            ))
+            .with_stable_code(StableErrorCode::RepoCorrupt)
+        })?;
+        walk_reachable(&hash, storage, boundaries, reachable)?;
+        walk_v2_operation_view(&hash, storage, boundaries, reachable)
+    };
+
+    for seq in state_store.list_sequence_states().await.map_err(|e| {
+        CliError::fatal(format!("failed to load sequence_state GC roots: {e}"))
+            .with_stable_code(StableErrorCode::IoReadFailed)
+    })? {
+        walk_strict_oid(
+            "sequence_state",
+            "head_orig",
+            &seq.head_orig,
+            &mut reachable,
+        )?;
+        walk_strict_oid(
+            "sequence_state",
+            "current_oid",
+            &seq.current_oid,
+            &mut reachable,
+        )?;
+        // SAA-10: `am` rows store mail source labels in `todo`, not commit OIDs.
+        if seq.kind != "am" {
+            for line in seq.todo.lines() {
+                walk_strict_oid("sequence_state", "todo", line, &mut reachable)?;
+            }
+        }
+        walk_payload_oids(&seq.payload, storage, boundaries, &mut reachable)?;
+    }
+    for reb in state_store.list_rebase_states().await.map_err(|e| {
+        CliError::fatal(format!("failed to load rebase_state GC roots: {e}"))
+            .with_stable_code(StableErrorCode::IoReadFailed)
+    })? {
+        walk_strict_oid("rebase_state", "onto", &reb.onto, &mut reachable)?;
+        walk_strict_oid("rebase_state", "orig_head", &reb.orig_head, &mut reachable)?;
+        walk_strict_oid(
+            "rebase_state",
+            "current_head",
+            &reb.current_head,
+            &mut reachable,
+        )?;
+        if let Some(stopped) = reb.stopped_sha.as_deref() {
+            walk_strict_oid("rebase_state", "stopped_sha", stopped, &mut reachable)?;
+        }
+        for (column, list) in [("todo", &reb.todo), ("done", &reb.done)] {
+            for line in list.lines() {
+                walk_strict_oid("rebase_state", column, line, &mut reachable)?;
+            }
+        }
+    }
+    for bis in state_store.list_bisect_states().await.map_err(|e| {
+        CliError::fatal(format!("failed to load bisect_state GC roots: {e}"))
+            .with_stable_code(StableErrorCode::IoReadFailed)
+    })? {
+        walk_strict_oid("bisect_state", "orig_head", &bis.orig_head, &mut reachable)?;
+        if let Some(bad) = bis.bad.as_deref() {
+            walk_strict_oid("bisect_state", "bad", bad, &mut reachable)?;
+        }
+        if let Some(current) = bis.current.as_deref() {
+            walk_strict_oid("bisect_state", "current", current, &mut reachable)?;
+        }
+        let good_oids: Vec<String> = serde_json::from_str(&bis.good).map_err(|error| {
+            CliError::fatal(format!(
+                "bisect_state.good contains invalid JSON while computing GC roots: {error}"
+            ))
+            .with_stable_code(StableErrorCode::RepoCorrupt)
+        })?;
+        for oid in good_oids {
+            walk_strict_oid("bisect_state", "good", &oid, &mut reachable)?;
+        }
+        if let Some(skipped_json) = bis.skipped.as_deref()
+            && !skipped_json.trim().is_empty()
+        {
+            let skipped_oids: Vec<String> =
+                serde_json::from_str(skipped_json).map_err(|error| {
+                    CliError::fatal(format!(
+                        "bisect_state.skipped contains invalid JSON while computing GC roots: {error}"
+                    ))
+                    .with_stable_code(StableErrorCode::RepoCorrupt)
+                })?;
+            for oid in skipped_oids {
+                walk_strict_oid("bisect_state", "skipped", &oid, &mut reachable)?;
+            }
+        }
+    }
+
+    // 4b. Registered GitStateStore roots: operation views/predecessor maps,
+    // operation journals, change lineage, and active workspace base commits.
+    for journal in state_store
+        .list_all_operation_journals()
+        .await
+        .map_err(|e| {
+            CliError::fatal(format!("failed to load operation_journal GC roots: {e}"))
+                .with_stable_code(StableErrorCode::IoReadFailed)
+        })?
+    {
+        if let Some(oid) = journal.pre_view_oid.as_deref() {
+            walk_strict_oid("operation_journal", "pre_view_oid", oid, &mut reachable)?;
+        }
+        if let Some(oid) = journal.target_view_oid.as_deref() {
+            walk_strict_oid("operation_journal", "target_view_oid", oid, &mut reachable)?;
+        }
+    }
+
+    let config_store = crate::storage::runtime::open_repo_config_store_read_only(storage_root)
+        .await
+        .map_err(|e| {
+            CliError::fatal(format!("failed to open config store for GC roots: {e}"))
+                .with_stable_code(StableErrorCode::IoReadFailed)
+        })?;
+    let repo_id = crate::internal::config::ConfigKv::get_with_store(&*config_store, "libra.repoid")
+        .await
+        .map_err(|e| {
+            CliError::fatal(format!("failed to read libra.repoid for GC roots: {e}"))
+                .with_stable_code(StableErrorCode::IoReadFailed)
+        })?
+        .map(|entry| entry.value)
+        .filter(|value| !value.trim().is_empty());
+
+    if let Some(repo_id) = repo_id.as_deref() {
+        for (op, _parents) in state_store.list_operations(repo_id).await.map_err(|e| {
+            CliError::fatal(format!("failed to load operation GC roots: {e}"))
+                .with_stable_code(StableErrorCode::IoReadFailed)
+        })? {
+            walk_v2_view_oid(
+                "operation",
+                "pre_view_oid",
+                &op.pre_view_oid,
+                &mut reachable,
+            )?;
+            walk_v2_view_oid(
+                "operation",
+                "post_view_oid",
+                &op.post_view_oid,
+                &mut reachable,
+            )?;
+            if let Some(pred_map) = op.predecessor_map_oid.as_deref() {
+                walk_strict_oid("operation", "predecessor_map_oid", pred_map, &mut reachable)?;
+            }
+        }
+
+        let identities = state_store
+            .list_change_identities_by_prefix(repo_id, "")
+            .await
+            .map_err(|e| {
+                CliError::fatal(format!("failed to load change_identity GC roots: {e}"))
+                    .with_stable_code(StableErrorCode::IoReadFailed)
+            })?;
+        for identity in identities {
+            let revisions = state_store
+                .list_change_revisions(&identity.change_id)
+                .await
+                .map_err(|e| {
+                    CliError::fatal(format!("failed to load change_revision GC roots: {e}"))
+                        .with_stable_code(StableErrorCode::IoReadFailed)
+                })?;
+            for rev in revisions {
+                walk_strict_oid(
+                    "change_revision",
+                    "commit_oid",
+                    &rev.commit_oid,
+                    &mut reachable,
+                )?;
+                let preds = state_store
+                    .list_change_predecessors(&rev.commit_oid)
+                    .await
+                    .map_err(|e| {
+                        CliError::fatal(format!("failed to load change_predecessor GC roots: {e}"))
+                            .with_stable_code(StableErrorCode::IoReadFailed)
+                    })?;
+                for pred in preds {
+                    walk_strict_oid(
+                        "change_predecessor",
+                        "successor_oid",
+                        &pred.successor_oid,
+                        &mut reachable,
+                    )?;
+                    walk_strict_oid(
+                        "change_predecessor",
+                        "predecessor_oid",
+                        &pred.predecessor_oid,
+                        &mut reachable,
+                    )?;
+                }
+            }
+        }
+
+        for ws in state_store
+            .list_workspace_records(repo_id, None)
+            .await
+            .map_err(|e| {
+                CliError::fatal(format!("failed to load workspace_record GC roots: {e}"))
+                    .with_stable_code(StableErrorCode::IoReadFailed)
+            })?
+        {
+            if matches!(
+                ws.state,
+                crate::storage::WorkspaceRecordState::Provisioning
+                    | crate::storage::WorkspaceRecordState::Active
+                    | crate::storage::WorkspaceRecordState::Releasing
+                    | crate::storage::WorkspaceRecordState::Orphaned
+            ) && let Some(base_commit) = ws.base_commit.as_deref()
+            {
+                walk_strict_oid(
+                    "workspace_record",
+                    "base_commit",
+                    base_commit,
+                    &mut reachable,
+                )?;
+            }
+        }
+    }
+
+    // 4c. Registered CaptureStore roots: agent sessions, checkpoints, and
+    // bridge checkpoints.
+    match crate::storage::runtime::open_capture_store_read_only(storage_root).await {
+        Ok(capture_store) => {
+            let sessions = capture_store
+                .list_sessions_by_started_desc()
+                .await
+                .map_err(|e| {
+                    CliError::fatal(format!("failed to load agent_session GC roots: {e}"))
+                        .with_stable_code(StableErrorCode::IoReadFailed)
+                })?;
+            for session in sessions {
+                if let Some(parent) = session.parent_commit.as_deref() {
+                    walk_strict_oid("agent_session", "parent_commit", parent, &mut reachable)?;
+                }
+                let checkpoints = capture_store
+                    .list_checkpoints_by_session(&session.session_id)
+                    .await
+                    .map_err(|e| {
+                        CliError::fatal(format!("failed to load agent_checkpoint GC roots: {e}"))
+                            .with_stable_code(StableErrorCode::IoReadFailed)
+                    })?;
+                for cp in checkpoints {
+                    if let Some(parent) = cp.parent_commit.as_deref() {
+                        walk_strict_oid(
+                            "agent_checkpoint",
+                            "parent_commit",
+                            parent,
+                            &mut reachable,
+                        )?;
+                    }
+                    walk_strict_oid("agent_checkpoint", "tree_oid", &cp.tree_oid, &mut reachable)?;
+                    walk_strict_oid(
+                        "agent_checkpoint",
+                        "metadata_blob_oid",
+                        &cp.metadata_blob_oid,
+                        &mut reachable,
+                    )?;
+                    walk_strict_oid(
+                        "agent_checkpoint",
+                        "traces_commit",
+                        &cp.traces_commit,
+                        &mut reachable,
+                    )?;
+                }
+            }
+
+            let bridge_events = capture_store
+                .list_bridge_events_by_time()
+                .await
+                .map_err(|e| {
+                    CliError::fatal(format!("failed to load agent_bridge_event GC roots: {e}"))
+                        .with_stable_code(StableErrorCode::IoReadFailed)
+                })?;
+            let mut bridge_sessions = HashSet::new();
+            for event in bridge_events {
+                bridge_sessions.insert(event.bridge_session_id);
+            }
+            for bridge_session_id in bridge_sessions {
+                let bridge_checkpoints = capture_store
+                    .list_bridge_checkpoints(&bridge_session_id)
+                    .await
+                    .map_err(|e| {
+                        CliError::fatal(format!(
+                            "failed to load agent_bridge_checkpoint GC roots: {e}"
+                        ))
+                        .with_stable_code(StableErrorCode::IoReadFailed)
+                    })?;
+                for bcp in bridge_checkpoints {
+                    if let Some(target_oid) = bcp.target_oid.as_deref() {
+                        walk_strict_oid(
+                            "agent_bridge_checkpoint",
+                            "target_oid",
+                            target_oid,
+                            &mut reachable,
+                        )?;
+                    }
+                }
+            }
+        }
+        Err(crate::storage::StorageBackendError::NotFound { .. }) => {}
+        Err(err) => {
+            return Err(CliError::fatal(format!(
+                "failed to open the capture catalog for GC roots: {err}"
+            ))
+            .with_stable_code(StableErrorCode::IoReadFailed));
+        }
+    }
+
+    // 4d. MetadataStore roots: live/cleanup_pending traces-inflight markers
+    // and user metadata scopes.
+    let meta_store = crate::storage::runtime::open_repo_metadata_store_read_only(storage_root)
+        .await
+        .map_err(|e| {
+            CliError::fatal(format!("failed to open metadata store for GC roots: {e}"))
+                .with_stable_code(StableErrorCode::IoReadFailed)
+        })?;
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let inflight_rows = meta_store
+        .list_metadata_scope(crate::internal::metadata::MetadataScope::AgentTracesInflight.as_str())
+        .await
+        .map_err(|_| {
+            CliError::fatal(
+                "traces-inflight markers cannot be trusted while computing GC roots; destructive maintenance stopped and `libra agent doctor` must inspect them"
+                    .to_string(),
+            )
+            .with_stable_code(StableErrorCode::RepoCorrupt)
+        })?;
+    for row in inflight_rows {
+        let marker: crate::internal::ai::history::TracesInflightMarker =
+            serde_json::from_str(&row.value).map_err(|_| {
+                CliError::fatal(
+                    "traces-inflight markers cannot be trusted while computing GC roots; destructive maintenance stopped and `libra agent doctor` must inspect them"
+                        .to_string(),
+                )
+                .with_stable_code(StableErrorCode::RepoCorrupt)
+            })?;
+        if marker.is_live(now_ms) || marker.cleanup_pending {
+            let value = serde_json::to_value(&marker).map_err(|_| {
+                CliError::fatal(
+                    "traces-inflight marker cannot be re-encoded while computing GC roots; inspect it with `libra agent doctor`"
+                        .to_string(),
+                )
+                .with_stable_code(StableErrorCode::InternalInvariant)
+            })?;
+            walk_json_value_oids(value, storage, boundaries, &mut reachable)?;
+        }
+    }
+    for scope in [
+        crate::internal::metadata::MetadataScope::Branch,
+        crate::internal::metadata::MetadataScope::AgentImportIndexRepair,
+    ] {
+        let rows = meta_store
+            .list_metadata_scope(scope.as_str())
+            .await
+            .map_err(|e| {
+                CliError::fatal(format!("failed to load metadata_kv GC roots: {e}"))
+                    .with_stable_code(StableErrorCode::IoReadFailed)
+            })?;
+        for row in rows {
+            walk_payload_oids(&row.value, storage, boundaries, &mut reachable)?;
+        }
+    }
+
+    // 5. Held autostashes, worktree sidecars, stash roots, and all worktree indexes.
+    for gitdir in worktree_gitdir_roots(storage_root)? {
+        let merge_autostash =
+            crate::command::merge::MergeAutostash::load_optional_sync_in_gitdir(&gitdir)
+                .map_err(|error| {
+                    CliError::fatal(format!("failed to load merge autostash GC root: {error}"))
+                        .with_stable_code(StableErrorCode::IoReadFailed)
+                })?
+                .map(|held| {
+                    parse_object_hash(&held.stash_commit).ok_or_else(|| {
+                        CliError::fatal(format!(
+                            "merge-autostash.json contains invalid object id '{}'",
+                            held.stash_commit
+                        ))
+                        .with_stable_code(StableErrorCode::RepoCorrupt)
+                    })
+                })
+                .transpose()?;
+        let rebase_autostash = crate::command::rebase::held_autostash_oid_in_gitdir(&gitdir)?;
+        for held in [merge_autostash, rebase_autostash].into_iter().flatten() {
+            walk_reachable(&held, storage, boundaries, &mut reachable)?;
+        }
+    }
+    collect_worktree_sidecar_roots(storage_root, storage, boundaries, &mut reachable)?;
+    let stash_roots = crate::command::stash::gc_roots(storage_root).map_err(|error| {
+        CliError::fatal(format!("failed to load stash GC roots: {error}"))
+            .with_stable_code(StableErrorCode::IoReadFailed)
+    })?;
+    for oid in stash_roots {
+        walk_reachable(&oid, storage, boundaries, &mut reachable)?;
+    }
+    for index_path in worktree_index_roots(storage_root)? {
+        let index_exists = index_path.try_exists().map_err(|error| {
+            CliError::fatal(format!(
+                "failed to inspect index GC root '{}': {error}",
+                index_path.display()
+            ))
+            .with_stable_code(StableErrorCode::IoReadFailed)
+        })?;
+        if !index_exists {
+            continue;
+        }
+        let index = git_internal::internal::index::Index::load(&index_path).map_err(|error| {
+            CliError::fatal(format!(
+                "failed to read index GC root '{}': {error}",
+                index_path.display()
+            ))
+            .with_stable_code(StableErrorCode::IoReadFailed)
+        })?;
+        for stage in 0..=3 {
+            for entry in index.tracked_entries(stage) {
+                if entry.mode == 0o160000 {
+                    continue;
+                }
+                match storage.get_object_type(&entry.hash) {
+                    Ok(_) => {}
+                    Err(git_internal::errors::GitError::ObjectNotFound(_)) => {
+                        return Err(CliError::fatal(format!(
+                            "index GC root '{}' entry '{}' (stage {stage}) names object {}, \
+                              which does not exist — pruning would delete the remaining \
+                              anchors of state that is already damaged",
+                            index_path.display(),
+                            entry.name,
+                            entry.hash
+                        ))
+                        .with_stable_code(StableErrorCode::RepoCorrupt));
+                    }
+                    Err(error) => {
+                        return Err(CliError::fatal(format!(
+                            "failed to probe index GC root '{}' entry '{}' ({}): {error}",
+                            index_path.display(),
+                            entry.name,
+                            entry.hash
+                        ))
+                        .with_stable_code(StableErrorCode::IoReadFailed));
+                    }
+                }
+                reachable.insert(entry.hash);
+            }
+        }
+    }
+
+    Ok(reachable)
 }
 
 /// [`collect_reachable_objects`] on a caller-supplied connection.
@@ -2390,6 +4344,32 @@ where
             // looking unreachable (gc could then prune live objects).
             walk_reachable(&hash, storage, boundaries, &mut reachable)?;
         }
+    }
+
+    // I1048-11: include Repository-only `namespace_reference` rows as GC roots
+    // so objects referenced by namespaced refs are never pruned.
+    let ns_refs = crate::internal::protocol::namespace::list_all_namespace_refs_with_conn(db_conn)
+        .await
+        .map_err(|e| CliError::fatal(format!("failed to load namespace refs: {e}")))?;
+    for entry in ns_refs {
+        let hash = parse_object_hash(&entry.target_oid).ok_or_else(|| {
+            CliError::fatal(format!(
+                "namespace reference '{}' contains invalid object id '{}'",
+                entry.full_refname(),
+                entry.target_oid
+            ))
+            .with_stable_code(StableErrorCode::RepoCorrupt)
+        })?;
+        walk_reachable(&hash, storage, boundaries, &mut reachable)?;
+    }
+
+    // Include arbitrary `generic_reference` (`refs/*`) rows as GC roots so
+    // objects named by custom ref namespaces are never pruned after reflogs expire.
+    let generic_refs = crate::internal::branch::Branch::list_generic_refs_result_with_conn(db_conn)
+        .await
+        .map_err(|e| CliError::fatal(format!("failed to load generic refs: {e}")))?;
+    for (_ref_name, hash) in generic_refs {
+        walk_reachable(&hash, storage, boundaries, &mut reachable)?;
     }
 
     // Collect from reflogs
@@ -3572,24 +5552,40 @@ async fn collect_registered_store_roots<C: sea_orm::ConnectionTrait>(
         // A database that is not a repository's `libra.db` (an in-memory or
         // fixture file) has no paired capture catalog.
         let storage_root = crate::internal::db::connection_storage_root(db).await.ok();
-        if let Some(storage_root) = storage_root.filter(|storage_root| {
-            crate::internal::ai::capture::store::capture_database_path(storage_root).is_file()
-        }) {
-            let capture = crate::internal::ai::capture::store::open_readonly(
-                &storage_root,
-                crate::internal::ai::capture::store::COMMAND_BUSY_TIMEOUT,
-            )
-            .await
-            .map_err(|err| {
-                CliError::fatal(format!(
-                    "failed to open the capture catalog for GC roots: {err}"
-                ))
-                .with_stable_code(StableErrorCode::IoReadFailed)
-            })?;
-            Box::pin(collect_registered_store_roots(
-                &capture, storage, boundaries, reachable,
-            ))
-            .await?;
+        if let Some(storage_root) = storage_root {
+            match crate::storage::runtime::detect_repo_backend(&storage_root) {
+                Ok(crate::storage::StorageBackendKind::Redb) => {
+                    // Redb capture roots are collected through `CaptureStore` on the
+                    // Redb GC path; never open `.libra/private/capture.db` via SQLite.
+                }
+                Ok(crate::storage::StorageBackendKind::Sqlite) => {
+                    if crate::internal::ai::capture::store::capture_database_path(&storage_root)
+                        .is_file()
+                    {
+                        let capture = crate::internal::ai::capture::store::open_readonly(
+                            &storage_root,
+                            crate::internal::ai::capture::store::COMMAND_BUSY_TIMEOUT,
+                        )
+                        .await
+                        .map_err(|err| {
+                            CliError::fatal(format!(
+                                "failed to open the capture catalog for GC roots: {err}"
+                            ))
+                            .with_stable_code(StableErrorCode::IoReadFailed)
+                        })?;
+                        Box::pin(collect_registered_store_roots(
+                            &capture, storage, boundaries, reachable,
+                        ))
+                        .await?;
+                    }
+                }
+                Err(err) => {
+                    return Err(CliError::fatal(format!(
+                        "failed to detect repository backend while computing GC roots: {err}"
+                    ))
+                    .with_stable_code(StableErrorCode::IoReadFailed));
+                }
+            }
         }
     }
 
@@ -4136,16 +6132,17 @@ async fn collect_sequencer_state_roots<C: sea_orm::ConnectionTrait>(
     //    payload (lenient JSON scan) ─────────────────────────────────────────
     match db
         .query_all_raw(stmt_of(
-            "SELECT worktree_id, head_orig, current_oid, todo, payload FROM sequence_state",
+            "SELECT worktree_id, kind, head_orig, current_oid, todo, payload FROM sequence_state",
         ))
         .await
     {
         Ok(rows) => {
             for row in rows {
-                let head_orig: String = row.try_get_by_index(1).map_err(state_row_error)?;
-                let current_oid: String = row.try_get_by_index(2).map_err(state_row_error)?;
-                let todo: String = row.try_get_by_index(3).map_err(state_row_error)?;
-                let payload: String = row.try_get_by_index(4).map_err(state_row_error)?;
+                let kind: String = row.try_get_by_index(1).map_err(state_row_error)?;
+                let head_orig: String = row.try_get_by_index(2).map_err(state_row_error)?;
+                let current_oid: String = row.try_get_by_index(3).map_err(state_row_error)?;
+                let todo: String = row.try_get_by_index(4).map_err(state_row_error)?;
+                let payload: String = row.try_get_by_index(5).map_err(state_row_error)?;
                 for cell in [&head_orig, &current_oid] {
                     if !is_null_oid(cell) {
                         walk_cell(
@@ -4158,15 +6155,18 @@ async fn collect_sequencer_state_roots<C: sea_orm::ConnectionTrait>(
                         )?;
                     }
                 }
-                for line in todo.lines() {
-                    walk_cell(
-                        "sequence_state",
-                        "todo",
-                        line,
-                        storage,
-                        boundaries,
-                        reachable,
-                    )?;
+                // SAA-10: `am` rows store mail source labels in `todo`, not commit OIDs.
+                if kind != "am" {
+                    for line in todo.lines() {
+                        walk_cell(
+                            "sequence_state",
+                            "todo",
+                            line,
+                            storage,
+                            boundaries,
+                            reachable,
+                        )?;
+                    }
                 }
                 walk_payload_oids(&payload, storage, boundaries, reachable)?;
             }
@@ -4556,47 +6556,6 @@ pub(crate) fn cleanup_empty_dirs(dir: &Path) -> io::Result<()> {
             && iter.next().is_none()
         {
             let _ = fs::remove_dir(&path);
-        }
-    }
-    Ok(())
-}
-
-/// Collect all refs under `refs_dir`, storing them as (ref_name, hash) pairs.
-fn collect_refs(base: &Path, current: &Path, refs: &mut HashMap<String, String>) -> io::Result<()> {
-    for entry in fs::read_dir(current)? {
-        let entry = entry?;
-        let path = entry.path();
-        if path.is_dir() {
-            collect_refs(base, &path, refs)?;
-        } else if path.is_file() {
-            let hash = fs::read_to_string(&path)?.trim().to_string();
-            let relative = path.strip_prefix(base).unwrap_or(&path);
-            let name = relative.to_string_lossy().replace('\\', "/");
-            if !hash.is_empty() {
-                refs.insert(name, hash);
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Remove loose ref files that have been packed.
-#[allow(clippy::only_used_in_recursion)]
-fn remove_packed_refs(base: &Path, current: &Path, count: &mut usize) -> io::Result<()> {
-    for entry in fs::read_dir(current)? {
-        let entry = entry?;
-        let path = entry.path();
-        if path.is_dir() {
-            remove_packed_refs(base, &path, count)?;
-            // Remove empty directory
-            if let Ok(mut iter) = fs::read_dir(&path)
-                && iter.next().is_none()
-            {
-                let _ = fs::remove_dir(&path);
-            }
-        } else if path.is_file() {
-            fs::remove_file(&path)?;
-            *count += 1;
         }
     }
     Ok(())
@@ -5491,6 +7450,22 @@ mod tests {
                 "the repository SQLite database; ref/object inventory lives in its tables, not in on-disk object files",
             ),
             (
+                "libra.redb",
+                "the Redb repository database; ref/object inventory lives in its tables, not in file-joined object paths",
+            ),
+            (
+                "tmp",
+                "ephemeral staging directory (such as checkout-restore rollback snapshots); holds temporary working-tree copies cleaned up on drop, never Git object ids or GC roots",
+            ),
+            (
+                "redb",
+                "the Redb backend directory; its database files are read through the storage backend, not as file-backed GC roots",
+            ),
+            (
+                "storage-format.json",
+                "the storage backend manifest; it records backend metadata and digests, not object roots",
+            ),
+            (
                 "private",
                 "repository-private capture key material and worker advisory locks; no object ids",
             ),
@@ -5531,6 +7506,18 @@ mod tests {
             (
                 "tmp/commit-preview",
                 "scratch directory for commit previews",
+            ),
+            (
+                "switch-orphan-recovery",
+                "ephemeral rollback snapshot directory for `switch --orphan` (`CSR-18`); deleted on completion and its pre-orphan objects remain reachable via refs/reflog",
+            ),
+            (
+                "switch-orphan-staging",
+                "ephemeral same-filesystem worktree staging directory used for lossless clean `switch --orphan` rollback; holds raw worktree files and no object ids",
+            ),
+            (
+                "backups",
+                "leaf directory under reset --hard crash-recovery staging (`WC-11a`); holds raw worktree file copies and no object ids",
             ),
             (
                 "automations.toml",
@@ -5612,6 +7599,86 @@ mod tests {
             (
                 "git-rebase-todo",
                 "temporary sequence-editor buffer under rebase-merge/; cleaned up after edit",
+            ),
+            (
+                "REPLACE_EDITMSG",
+                "temporary replace --edit editor buffer; contains no durable object roots and is cleaned up after edit",
+            ),
+            (
+                "capture.db.tmp",
+                "temporary SQLite reverse-migration staging copy of capture.db under private/; atomically renamed into capture.db or unlinked on completion",
+            ),
+            (
+                "config-worktree",
+                "per-worktree configuration overlay directory under the local gitdir; holds config settings, no object ids",
+            ),
+            (
+                "logs",
+                "foreign Git-target reflog directory (local_push_git) and sandbox runtime log directory; reflog OIDs in a foreign Git target live outside the Libra object store and are never a Libra GC root",
+            ),
+            (
+                "packed-refs.lock",
+                "temporary lockfile used when rewriting a foreign Git target's packed-refs (local_push_git); no Libra GC roots",
+            ),
+            (
+                "lfs",
+                "parent directory of the LFS content store (`lfs/objects`) — separate from the Git object store",
+            ),
+            (
+                "remove-intents",
+                "worktree removal intent markers under `worktrees/remove-intents`; contains no Git object roots",
+            ),
+            (
+                "vault",
+                "repository vault secrets directory (checked by managed cloud restore); contains no Git object roots",
+            ),
+            (
+                "libra.redb",
+                "legacy single-file Redb repository database marker; ref/object inventory lives in its tables, not in on-disk object files",
+            ),
+            (
+                "redb",
+                "Redb repository database generation directory (`redb/git.gen-*.redb` etc.); ref/object inventory lives in its tables, not in on-disk object files",
+            ),
+            (
+                "storage-format.json",
+                "repository storage backend format manifest (`sqlite`/`redb` active generation metadata); contains no Git object ids",
+            ),
+            (
+                "mcp",
+                "MCP write-session advisory locks (`actors/*.write.lock`, `repo.write.lock`) and Redb MCP session store (`store.redb`); contains no on-disk Git object files",
+            ),
+            (
+                "store.redb",
+                "MCP write-session Redb database under `mcp/store.redb`; tracks MCP sessions/intents/quotas, not on-disk Git object files",
+            ),
+            (
+                "modules",
+                "absorbed submodule repository container under `.libra/modules/<name>`; each submodule owns an independent object store rather than superproject GC roots",
+            ),
+            (
+                "replace",
+                "chained path component of `storage.join(\"refs\").join(\"replace\")`; the replace-ref directory itself is inventoried as TracedRoot at `<storage>/refs/replace`",
+            ),
+            (
+                "replace-ref.lock",
+                "advisory lockfile guarding `refs/replace` mutations (`replace` / `update-ref`); contains no Git object roots",
+            ),
+            (
+                "gitdir",
+                "worktree admin `gitdir` back-pointer file storing the linked worktree filesystem path, not Git object IDs",
+            ),
+            (
+                "rebase-apply-mode",
+                "sequencer mode marker file indicating active `am`/`rebase` apply mode, not Git object IDs",
+            ),
+            (
+                "rr-cache",
+                "`rerere` conflict resolution cache directory storing preimage/postimage text snapshots, not Git object IDs",
+            ),
+            (
+                "sparse-checkout",
+                "`.libra/info/sparse-checkout` pattern file defining sparse working-tree cone/non-cone pathspec rules, not Git object IDs",
             ),
         ];
 
@@ -5696,18 +7763,22 @@ mod tests {
             );
         }
 
-        for name in &found {
-            let inventoried = classified.iter().any(|entry| entry == name);
-            let excluded = NOT_AN_OBJECT_SOURCE.iter().any(|(entry, _)| entry == name);
-            assert!(
-                inventoried || excluded,
-                "production code creates `<storage>/{name}`, which is in neither \
-                  GC_OBJECT_FILE_SOURCE_INVENTORY nor NOT_AN_OBJECT_SOURCE. Classify it: \
-                  if it can hold object ids give it a row (TracedRoot / AntiRoot / \
-                  Boundary / IndexOnly / NonRoot with the reason), otherwise add it to \
-                  the exclusion list (plan-20260714 §C.4.3)"
-            );
-        }
+        let unclassified: Vec<&str> = found
+            .iter()
+            .filter(|name| {
+                !classified.iter().any(|entry| entry == *name)
+                    && !NOT_AN_OBJECT_SOURCE.iter().any(|(entry, _)| entry == *name)
+            })
+            .map(String::as_str)
+            .collect();
+        assert!(
+            unclassified.is_empty(),
+            "production code creates `<storage>/{unclassified:?}`, which are in neither \
+              GC_OBJECT_FILE_SOURCE_INVENTORY nor NOT_AN_OBJECT_SOURCE. Classify each: \
+              if it can hold object ids give it a row (TracedRoot / AntiRoot / \
+              Boundary / IndexOnly / NonRoot with the reason), otherwise add it to \
+              the exclusion list (plan-20260714 §C.4.3)"
+        );
 
         // And the exclusion list stays honest: an entry nothing creates is
         // stale, and an entry that is ALSO inventoried is a contradiction —
@@ -6099,5 +8170,616 @@ mod tests {
         assert!(fixture.roots().await.is_empty());
         assert!(fixture.reads().is_empty());
         fixture.assert_private_value_retained(&repaired).await;
+    }
+
+    #[cfg(feature = "storage-redb")]
+    #[tokio::test]
+    #[serial_test::serial(cwd, env)]
+    async fn redb_transport_maintenance_and_readonly_commands() {
+        use clap::Parser;
+
+        use crate::{
+            command::{
+                add, bundle, cat_file, commit, control_lock, fast_export, fast_import, fetch, gc,
+                grep, init, push, remote,
+            },
+            internal::{branch::Branch, config::ConfigKv, head::Head},
+            utils::{output::OutputConfig, test::ChangeDirGuard},
+        };
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let output = OutputConfig {
+            pager: false,
+            ..OutputConfig::default()
+        };
+
+        // 1. Initialize source pure-redb repo and create 2 commits + tag + note.
+        let src_dir = tmp.path().join("src-redb");
+        std::fs::create_dir_all(&src_dir).expect("mkdir src");
+        init::execute_safe(
+            init::InitArgs::try_parse_from([
+                "init",
+                "-q",
+                "-b",
+                "main",
+                src_dir.to_string_lossy().as_ref(),
+            ])
+            .expect("parse init src"),
+            &output,
+        )
+        .await
+        .expect("init src redb");
+
+        let _cwd = ChangeDirGuard::new(&src_dir);
+        let src_libra = src_dir.join(".libra");
+        assert!(!src_libra.join("libra.db").exists());
+
+        ConfigKv::set("user.name", "Redb Maintainer", false)
+            .await
+            .expect("set user.name");
+        ConfigKv::set("user.email", "maint@example.com", false)
+            .await
+            .expect("set user.email");
+
+        std::fs::write(src_dir.join("hello.txt"), b"hello redb world\n").expect("write hello.txt");
+        add::execute_safe(
+            add::AddArgs::try_parse_from(["add", "hello.txt"]).expect("parse add"),
+            &output,
+        )
+        .await
+        .expect("add hello.txt");
+        commit::execute_safe(
+            commit::CommitArgs {
+                message: Some("initial redb commit".to_string()),
+                ..commit::CommitArgs::default()
+            },
+            &output,
+        )
+        .await
+        .expect("commit #1");
+        let c1 = Head::current_commit().await.expect("c1");
+
+        // 2. Strictly read-only commands: `cat-file`, `grep`, `fast-export` (AC2).
+        cat_file::execute_safe(
+            cat_file::CatFileArgs::try_parse_from(["cat-file", "-t", &c1.to_string()])
+                .expect("parse cat-file"),
+            &output,
+        )
+        .await
+        .expect("cat-file -t on redb");
+        let pattern_file = tmp.path().join("grep-patterns.txt");
+        std::fs::write(&pattern_file, "redb\n").expect("write grep pattern file");
+        grep::execute_safe(
+            grep::GrepArgs::try_parse_from([
+                "grep",
+                "--cached",
+                "-f",
+                pattern_file.to_string_lossy().as_ref(),
+            ])
+            .expect("parse grep"),
+            &output,
+        )
+        .await
+        .expect("grep on redb");
+
+        fast_export::execute_safe(
+            fast_export::FastExportArgs::try_parse_from(["fast-export", "--all"])
+                .expect("parse fast-export"),
+            &output,
+        )
+        .await
+        .expect("fast-export on redb");
+
+        // 3. `bundle create`, `control_lock::resolve_control_scope`, `gc`, `maintenance` (AC1).
+        let bundle_file = tmp.path().join("repo.bundle");
+        bundle::execute_safe(
+            bundle::BundleArgs::try_parse_from([
+                "bundle",
+                "create",
+                bundle_file.to_string_lossy().as_ref(),
+                "HEAD",
+            ])
+            .expect("parse bundle create"),
+            &output,
+        )
+        .await
+        .expect("bundle create on redb");
+        assert!(bundle_file.is_file());
+
+        let scope = control_lock::resolve_control_scope(&src_dir, None)
+            .await
+            .expect("resolve_control_scope on redb");
+        assert!(!scope.repo_id.is_empty());
+
+        gc::execute_safe(
+            gc::GcArgs::try_parse_from(["gc"]).expect("parse gc"),
+            &output,
+        )
+        .await
+        .expect("gc on redb");
+
+        execute_safe(
+            MaintenanceArgs::try_parse_from(["maintenance", "run", "--task=gc"])
+                .expect("parse maintenance run"),
+            &output,
+        )
+        .await
+        .expect("maintenance run --task=gc on redb");
+
+        // 4. `fast-import`, `fetch`, and `push` onto a second pure-redb repo (AC1).
+        let dst_dir = tmp.path().join("dst-redb");
+        std::fs::create_dir_all(&dst_dir).expect("mkdir dst");
+        init::execute_safe(
+            init::InitArgs::try_parse_from([
+                "init",
+                "-q",
+                "-b",
+                "main",
+                dst_dir.to_string_lossy().as_ref(),
+            ])
+            .expect("parse init dst"),
+            &output,
+        )
+        .await
+        .expect("init dst redb");
+        let import_file = tmp.path().join("import.fi");
+        std::fs::write(
+            &import_file,
+            "blob\nmark :1\ndata 4\nhi!\n\ncommit refs/heads/imported\nmark :2\nauthor Tester <t@example.com> 1700000000 +0000\ncommitter Tester <t@example.com> 1700000000 +0000\ndata 10\nimported!\nM 100644 :1 imp.txt\ndone\n",
+        )
+        .expect("write import.fi");
+        {
+            let _dst_cwd = ChangeDirGuard::new(&dst_dir);
+            fast_import::execute_safe(
+                fast_import::FastImportArgs::try_parse_from([
+                    "fast-import",
+                    "--input",
+                    import_file.to_string_lossy().as_ref(),
+                ])
+                .expect("parse fast-import"),
+                &output,
+            )
+            .await
+            .expect("fast-import on redb");
+            let imported = Branch::find_branch_result("imported", None)
+                .await
+                .expect("find imported branch")
+                .expect("imported branch exists");
+            assert_ne!(imported.commit.to_string(), "");
+
+            // Register src as remote and fetch.
+            remote::execute_safe(
+                remote::RemoteCmds::Add {
+                    name: "origin".to_string(),
+                    url: src_dir.to_string_lossy().to_string(),
+                    fetch: false,
+                    track: Vec::new(),
+                    master: None,
+                    tags: false,
+                    no_tags: false,
+                    mirror: None,
+                },
+                &output,
+            )
+            .await
+            .expect("add origin remote");
+            fetch::execute_safe(
+                fetch::FetchArgs::try_parse_from(["fetch", "origin"]).expect("parse fetch"),
+                &output,
+            )
+            .await
+            .expect("fetch origin on redb");
+            assert!(!dst_dir.join(".libra/libra.db").exists());
+        }
+
+        // Push a new branch from src -> bare redb remote.
+        let bare_dir = tmp.path().join("bare-redb.libra");
+        std::fs::create_dir_all(&bare_dir).expect("mkdir bare");
+        init::execute_safe(
+            init::InitArgs::try_parse_from([
+                "init",
+                "--bare",
+                "-q",
+                "-b",
+                "main",
+                bare_dir.to_string_lossy().as_ref(),
+            ])
+            .expect("parse init bare"),
+            &output,
+        )
+        .await
+        .expect("init bare redb");
+        remote::execute_safe(
+            remote::RemoteCmds::Add {
+                name: "bare".to_string(),
+                url: bare_dir.to_string_lossy().to_string(),
+                fetch: false,
+                track: Vec::new(),
+                master: None,
+                tags: false,
+                no_tags: false,
+                mirror: None,
+            },
+            &output,
+        )
+        .await
+        .expect("add bare remote");
+        push::execute_safe(
+            push::PushArgs::try_parse_from(["push", "bare", "main"]).expect("parse push"),
+            &output,
+        )
+        .await
+        .expect("push bare main on redb");
+        assert!(!bare_dir.join("libra.db").exists());
+        assert!(!src_libra.join("libra.db").exists());
+
+        // 5. AC3: Read-only commands fail closed on corrupt/unrepaired git.redb without upgrading to writable.
+        let broken_dir = tmp.path().join("broken-ro-redb");
+        std::fs::create_dir_all(&broken_dir).expect("mkdir broken");
+        init::execute_safe(
+            init::InitArgs::try_parse_from([
+                "init",
+                "-q",
+                "-b",
+                "main",
+                broken_dir.to_string_lossy().as_ref(),
+            ])
+            .expect("parse init broken"),
+            &output,
+        )
+        .await
+        .expect("init broken redb");
+        let git_redb = broken_dir.join(".libra/redb/git.gen-00000001.redb");
+        // Flip the redb clean-shutdown flag / corrupt header to trigger read-only fail-closed.
+        let mut raw_bytes = std::fs::read(&git_redb).expect("read git.redb");
+        let mid = raw_bytes.len().min(64);
+        for b in &mut raw_bytes[..mid] {
+            *b ^= 0xFF;
+        }
+        std::fs::write(&git_redb, &raw_bytes).expect("corrupt git.redb copy");
+        let snapshot_before = std::fs::read(&git_redb).expect("snapshot before");
+        {
+            let _broken_cwd = ChangeDirGuard::new(&broken_dir);
+            let export_err = fast_export::execute_safe(
+                fast_export::FastExportArgs::try_parse_from(["fast-export", "--all"])
+                    .expect("parse fast-export broken"),
+                &output,
+            )
+            .await;
+            assert!(
+                export_err.is_err(),
+                "fast-export must fail closed on broken redb"
+            );
+
+            let grep_err = grep::execute_safe(
+                grep::GrepArgs::try_parse_from([
+                    "grep",
+                    "--cached",
+                    "-f",
+                    pattern_file.to_string_lossy().as_ref(),
+                ])
+                .expect("parse grep broken"),
+                &output,
+            )
+            .await;
+            assert!(
+                grep_err.is_err()
+                    || crate::storage::runtime::open_current_git_store_read_only()
+                        .await
+                        .is_err(),
+                "read-only grep / git store must fail closed on broken redb"
+            );
+
+            let ro_open = crate::storage::runtime::open_current_git_store_read_only().await;
+            assert!(ro_open.is_err(), "read-only opener must fail closed");
+        }
+        let snapshot_after = std::fs::read(&git_redb).expect("snapshot after");
+        assert_eq!(
+            snapshot_before, snapshot_after,
+            "strictly read-only commands must never mutate or upgrade git.redb on failure"
+        );
+    }
+
+    #[test]
+    fn maintenance_run_flag_parsing_last_one_wins() {
+        let parsed = MaintenanceArgs::try_parse_from(["maintenance", "run", "--auto"])
+            .expect("parse --auto");
+        match parsed.command {
+            MaintenanceSubcommand::Run {
+                auto,
+                quiet,
+                no_quiet,
+                detach,
+                no_detach,
+                ..
+            } => {
+                assert!(auto);
+                assert!(!resolve_quiet(quiet, no_quiet, false));
+                assert!(resolve_quiet(quiet, no_quiet, true));
+                assert!(!resolve_detach(detach, no_detach));
+            }
+            other => panic!("expected Run, got {other:?}"),
+        }
+
+        let parsed = MaintenanceArgs::try_parse_from([
+            "maintenance",
+            "run",
+            "--auto",
+            "--quiet",
+            "--no-quiet",
+        ])
+        .expect("parse --quiet --no-quiet");
+        match parsed.command {
+            MaintenanceSubcommand::Run {
+                quiet, no_quiet, ..
+            } => {
+                assert!(!resolve_quiet(quiet, no_quiet, false));
+                assert!(!resolve_quiet(quiet, no_quiet, true));
+            }
+            other => panic!("expected Run, got {other:?}"),
+        }
+
+        let parsed = MaintenanceArgs::try_parse_from([
+            "maintenance",
+            "run",
+            "--auto",
+            "--no-quiet",
+            "--quiet",
+        ])
+        .expect("parse --no-quiet --quiet");
+        match parsed.command {
+            MaintenanceSubcommand::Run {
+                quiet, no_quiet, ..
+            } => {
+                assert!(resolve_quiet(quiet, no_quiet, false));
+                assert!(resolve_quiet(quiet, no_quiet, true));
+            }
+            other => panic!("expected Run, got {other:?}"),
+        }
+
+        let parsed = MaintenanceArgs::try_parse_from([
+            "maintenance",
+            "run",
+            "--auto",
+            "--detach",
+            "--no-detach",
+        ])
+        .expect("parse --detach --no-detach");
+        match parsed.command {
+            MaintenanceSubcommand::Run {
+                detach, no_detach, ..
+            } => {
+                assert!(!resolve_detach(detach, no_detach));
+            }
+            other => panic!("expected Run, got {other:?}"),
+        }
+
+        let parsed = MaintenanceArgs::try_parse_from([
+            "maintenance",
+            "run",
+            "--auto",
+            "--no-detach",
+            "--detach",
+        ])
+        .expect("parse --no-detach --detach");
+        match parsed.command {
+            MaintenanceSubcommand::Run {
+                detach, no_detach, ..
+            } => {
+                assert!(resolve_detach(detach, no_detach));
+            }
+            other => panic!("expected Run, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn detached_maintenance_args_forward_repo_overrides_and_config() {
+        let overrides = crate::internal::config::CliConfigOverrides::parse_all(&[
+            "gc.auto=256".to_string(),
+            "http.extraHeader=Authorization: Bearer super-secret-token".to_string(),
+            "credential.helper=store".to_string(),
+            "core.hooksPath=/tmp/evil".to_string(),
+        ])
+        .expect("parse cli config override");
+        let args = build_detached_maintenance_args(
+            Some(Path::new("/abs/repo/.libra")),
+            Some(Path::new("/abs/worktree")),
+            true,
+            Some(&overrides),
+            &[MaintenanceTask::LooseObjects],
+            true,
+            false,
+            true,
+        );
+        let strings: Vec<String> = args
+            .into_iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            strings.iter().all(|a| !a.contains("super-secret-token")
+                && !a.contains("extraHeader")
+                && !a.contains("credential.helper")
+                && !a.contains("hooksPath")),
+            "detached maintenance argv must never forward non-allowlisted or sensitive -c overrides: {strings:?}"
+        );
+        assert_eq!(
+            strings,
+            vec![
+                "--git-dir",
+                "/abs/repo/.libra",
+                "--work-tree",
+                "/abs/worktree",
+                "--bare",
+                "-c",
+                "gc.auto=256",
+                "maintenance",
+                "run",
+                "--task",
+                "loose-objects",
+                "--auto",
+                "--quiet",
+                "--no-detach",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn pack_refs_prune_preserves_concurrently_modified_symref_symlink_and_locked_loose_refs()
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo_path = dir.path().join(".libra");
+        let heads = repo_path.join("refs/heads");
+        fs::create_dir_all(&heads).expect("create refs/heads");
+
+        let old_oid = "1111111111111111111111111111111111111111";
+        let new_oid = "2222222222222222222222222222222222222222";
+
+        let unchanged = heads.join("unchanged");
+        let raced_oid = heads.join("raced-oid");
+        let raced_symref = heads.join("raced-symref");
+        let raced_locked = heads.join("raced-locked");
+        #[cfg(unix)]
+        let raced_symlink = heads.join("raced-symlink");
+        #[cfg(unix)]
+        let outside_target = dir.path().join("outside-secret");
+
+        for p in [&unchanged, &raced_oid, &raced_symref, &raced_locked] {
+            fs::write(p, format!("{old_oid}\n")).expect("write loose ref");
+        }
+        #[cfg(unix)]
+        {
+            fs::write(&raced_symlink, format!("{old_oid}\n")).expect("write symlink candidate");
+            fs::write(&outside_target, format!("{old_oid}\n")).expect("write outside target");
+        }
+
+        let options = PackRefsOptions {
+            all: true,
+            prune: true,
+            auto: false,
+            dry_run: false,
+            includes: Vec::new(),
+            excludes: Vec::new(),
+        };
+
+        let raced_oid_clone = raced_oid.clone();
+        let raced_symref_clone = raced_symref.clone();
+        let raced_locked_lock = heads.join("raced-locked.lock");
+        let raced_locked_lock_clone = raced_locked_lock.clone();
+        #[cfg(unix)]
+        let raced_symlink_clone = raced_symlink.clone();
+        #[cfg(unix)]
+        let outside_target_clone = outside_target.clone();
+
+        let task = run_pack_refs_with_options_hook(
+            &repo_path,
+            &options,
+            true,
+            &OutputConfig::default(),
+            move || {
+                // Simulate concurrent ref mutations occurring after `packed-refs`
+                // is published and before loose-ref pruning runs.
+                fs::write(&raced_oid_clone, format!("{new_oid}\n")).expect("update raced-oid");
+                fs::write(&raced_symref_clone, "ref: refs/heads/unchanged\n")
+                    .expect("convert raced-symref");
+                fs::write(&raced_locked_lock_clone, b"").expect("create concurrent lockfile");
+                #[cfg(unix)]
+                {
+                    fs::remove_file(&raced_symlink_clone).expect("remove original ref");
+                    std::os::unix::fs::symlink(&outside_target_clone, &raced_symlink_clone)
+                        .expect("swap loose ref to symlink");
+                }
+            },
+        )
+        .await
+        .expect("run_pack_refs_with_options_hook");
+
+        // Only `unchanged` may be pruned; all concurrently modified/locked refs survive.
+        assert_eq!(task.objects_removed, 1);
+        assert!(
+            !unchanged.exists(),
+            "unchanged packed loose ref must be pruned"
+        );
+        assert!(
+            !heads.join("unchanged.lock").exists(),
+            "prune lockfile for unchanged ref must be cleaned up"
+        );
+        assert_eq!(
+            fs::read_to_string(&raced_oid)
+                .expect("raced-oid must survive")
+                .trim(),
+            new_oid,
+            "concurrently updated loose ref must NOT be deleted"
+        );
+        assert_eq!(
+            fs::read_to_string(&raced_symref)
+                .expect("raced-symref must survive")
+                .trim(),
+            "ref: refs/heads/unchanged",
+            "loose ref converted to symref must NOT be deleted"
+        );
+        assert_eq!(
+            fs::read_to_string(&raced_locked)
+                .expect("raced-locked must survive")
+                .trim(),
+            old_oid,
+            "locked loose ref must NOT be deleted"
+        );
+        assert!(
+            raced_locked_lock.exists(),
+            "concurrent writer's .lock file must NOT be deleted by pack-refs"
+        );
+        #[cfg(unix)]
+        {
+            assert!(
+                fs::symlink_metadata(&raced_symlink)
+                    .expect("raced-symlink must survive")
+                    .file_type()
+                    .is_symlink(),
+                "loose ref swapped to symlink must NOT be unlinked"
+            );
+            assert!(
+                outside_target.exists(),
+                "symlink target outside refs must remain intact"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prune_empty_loose_ref_parents_does_not_follow_symlink_ancestor() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let refs_root = dir.path().join("refs");
+        let real_nested = refs_root.join("heads/topic/sub");
+        fs::create_dir_all(&real_nested).expect("create real nested dir");
+
+        // Normal empty ancestor chain under `refs_root` is pruned up to `refs_root`.
+        prune_empty_loose_ref_parents(&real_nested.join("leaf"), &refs_root);
+        assert!(refs_root.is_dir(), "refs_root itself must remain");
+        assert!(
+            !refs_root.join("heads").exists(),
+            "empty real parents under refs_root must be pruned"
+        );
+
+        // Symlinked ancestor pointing to an external directory with an empty child
+        // must NEVER traverse through the symlink or remove the external child.
+        let outside_root = dir.path().join("outside");
+        let outside_empty_child = outside_root.join("empty-child");
+        fs::create_dir_all(&outside_empty_child).expect("create external empty dir");
+        fs::create_dir_all(refs_root.join("heads")).expect("create refs/heads");
+        let symlink_ancestor = refs_root.join("heads/escaped");
+        std::os::unix::fs::symlink(&outside_root, &symlink_ancestor)
+            .expect("create symlink ancestor");
+
+        prune_empty_loose_ref_parents(&symlink_ancestor.join("empty-child/leaf"), &refs_root);
+        assert!(
+            outside_empty_child.is_dir(),
+            "external empty directory behind symlinked ancestor must NEVER be removed"
+        );
+        assert!(
+            fs::symlink_metadata(&symlink_ancestor)
+                .expect("symlink ancestor must remain untouched")
+                .file_type()
+                .is_symlink()
+        );
     }
 }

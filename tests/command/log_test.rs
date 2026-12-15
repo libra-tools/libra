@@ -10,17 +10,11 @@ use git_internal::{
     hash::ObjectHash,
     internal::object::{blob::Blob, commit::Commit, tree::Tree},
 };
-use libra::{
-    internal::{
-        db::{get_db_conn_instance, get_db_conn_instance_for_path},
-        model::reference,
-    },
-    utils::{object_ext::TreeExt, output::OutputConfig, pager::LIBRA_PAGER_ENV, util},
-};
-use sea_orm::{
-    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseBackend, EntityTrait, QueryFilter, Set,
-    Statement,
-};
+#[cfg(feature = "storage-sqlite")]
+use libra::internal::{db::get_db_conn_instance, model::reference};
+use libra::utils::{object_ext::TreeExt, output::OutputConfig, pager::LIBRA_PAGER_ENV, util};
+#[cfg(feature = "storage-sqlite")]
+use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
 use serial_test::serial;
 
 use super::*;
@@ -1483,6 +1477,7 @@ fn test_log_skip_omits_leading_commits() {
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 #[serial(cwd)]
 async fn test_log_corrupt_head_reference_returns_repo_corrupt() {
@@ -1545,6 +1540,8 @@ async fn test_log_quiet_does_not_initialize_pager() {
     let _guard = ChangeDirGuard::new(repo.path());
     let missing_bin_dir = tempdir().unwrap();
     let _path = test::ScopedEnvVar::set("PATH", missing_bin_dir.path());
+    let _git_pager = test::ScopedEnvVar::unset("GIT_PAGER");
+    let _env_pager = test::ScopedEnvVar::unset("PAGER");
     let _pager = test::ScopedEnvVar::set(LIBRA_PAGER_ENV, "always");
 
     let args = LogArgs::try_parse_from(["libra", "--oneline"]).unwrap();
@@ -1666,6 +1663,7 @@ fn test_log_invalid_decorate_uses_command_usage_error() {
     assert_eq!(report.message, "invalid --decorate option: bogus");
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 #[serial(cwd)]
 async fn test_log_decorate_no_skips_corrupt_reference_map() {
@@ -2227,6 +2225,8 @@ async fn test_log_patch_no_pathspec() {
         let old_path = std::env::var("PATH").unwrap_or_default();
         let new_path = format!("{}:{}", bin_dir.display(), old_path);
         let _path = test::ScopedEnvVar::set("PATH", &new_path);
+        let _git_pager = test::ScopedEnvVar::unset("GIT_PAGER");
+        let _env_pager = test::ScopedEnvVar::unset("PAGER");
         let _pager = test::ScopedEnvVar::set(LIBRA_PAGER_ENV, "always");
 
         let args = LogArgs::try_parse_from(["libra", "--number", "2", "-p"]).unwrap();
@@ -2327,6 +2327,8 @@ async fn test_log_patch_with_pathspec() {
         let old_path = std::env::var("PATH").unwrap_or_default();
         let new_path = format!("{}:{}", bin_dir.display(), old_path);
         let _path = test::ScopedEnvVar::set("PATH", &new_path);
+        let _git_pager = test::ScopedEnvVar::unset("GIT_PAGER");
+        let _env_pager = test::ScopedEnvVar::unset("PAGER");
         let _pager = test::ScopedEnvVar::set(LIBRA_PAGER_ENV, "always");
 
         let args = LogArgs::try_parse_from(["libra", "-p", "A.txt"]).unwrap();
@@ -6754,67 +6756,35 @@ fn test_log_perl_regexp_grep() {
 }
 
 fn log_readonly_snapshot(repo: &std::path::Path) -> String {
+    use libra::storage::runtime::open_git_store_read_only;
     use sha2::{Digest, Sha256};
+
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .expect("build snapshot runtime");
-    let database_path = repo.join(".libra").join(libra::utils::util::DATABASE);
+    let storage_dir = repo.join(".libra");
     let (references, notes) = runtime.block_on(async {
-        let db = get_db_conn_instance_for_path(&database_path)
+        let store = open_git_store_read_only(&storage_dir)
             .await
-            .expect("open repository database");
-        let references = db
-            .query_all_raw(Statement::from_string(
-                DatabaseBackend::Sqlite,
-                "SELECT * FROM reference ORDER BY id",
-            ))
+            .expect("open repository git store");
+        let mut ref_rows: Vec<String> = store
+            .list_refs(None)
             .await
-            .expect("snapshot reference rows");
-        let notes = db
-            .query_all_raw(Statement::from_string(
-                DatabaseBackend::Sqlite,
-                "SELECT * FROM notes ORDER BY id",
-            ))
+            .expect("snapshot reference rows")
+            .into_iter()
+            .map(|r| format!("{:?}|{:?}", r.key, r.target))
+            .collect();
+        ref_rows.sort();
+        let mut note_rows: Vec<String> = store
+            .list_all_notes()
             .await
-            .expect("snapshot notes rows");
-        let references = references
-            .iter()
-            .map(|row| {
-                format!(
-                    "{}|{:?}|{:?}|{:?}|{:?}|{:?}",
-                    row.try_get::<i64>("", "id").expect("reference id"),
-                    row.try_get::<Option<String>>("", "name")
-                        .expect("reference name"),
-                    row.try_get::<Option<String>>("", "kind")
-                        .expect("reference kind"),
-                    row.try_get::<Option<String>>("", "commit")
-                        .expect("reference commit"),
-                    row.try_get::<Option<String>>("", "remote")
-                        .expect("reference remote"),
-                    row.try_get::<Option<String>>("", "worktree_id")
-                        .expect("reference worktree_id"),
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        let notes = notes
-            .iter()
-            .map(|row| {
-                format!(
-                    "{}|{:?}|{:?}|{:?}",
-                    row.try_get::<i64>("", "id").expect("notes id"),
-                    row.try_get::<Option<String>>("", "notes_ref")
-                        .expect("notes ref"),
-                    row.try_get::<Option<String>>("", "object")
-                        .expect("notes object"),
-                    row.try_get::<Option<String>>("", "blob")
-                        .expect("notes blob"),
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        (references, notes)
+            .expect("snapshot notes rows")
+            .into_iter()
+            .map(|n| format!("{}|{}|{}", n.notes_ref, n.object, n.blob))
+            .collect();
+        note_rows.sort();
+        (ref_rows.join("\n"), note_rows.join("\n"))
     });
     let mut snapshot = format!("reference:{references}\nnotes:{notes}\nrefs-files:\n");
     let refs_root = repo.join(".libra").join("refs");
@@ -7359,19 +7329,27 @@ fn log_clear_decorations_and_initial_decoration_set() {
         .trim()
         .to_string();
     // Libra has no command that writes a `refs/notes/*` reference row, so the
-    // fixture inserts one directly (the `reference` table accepts full names).
-    let db = p.join(".libra/libra.db");
-    let script = format!(
-        "import sqlite3\ncon=sqlite3.connect({db:?})\ncon.execute('INSERT INTO \"reference\" (\"name\",\"kind\",\"commit\",\"remote\") VALUES (?,?,?,?)',('refs/notes/custom','Branch',{oid:?},None))\ncon.commit()\n",
-        db = db.to_string_lossy(),
-        oid = oid
-    );
-    let status = std::process::Command::new("python3")
-        .arg("-c")
-        .arg(&script)
-        .status()
-        .expect("python3 available");
-    assert!(status.success(), "seeding the notes reference");
+    // fixture inserts one directly (the `reference` store accepts full names).
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let store = libra::storage::runtime::open_git_store_read_write(&p.join(".libra"))
+            .await
+            .expect("open git store");
+        store
+            .update_ref_cas(
+                &libra::storage::git_store::RefKey::LocalBranch {
+                    name: "refs/notes/custom".to_string(),
+                },
+                None,
+                Some(&libra::storage::git_store::RefTarget::Direct(oid.clone())),
+                &[],
+            )
+            .await
+            .expect("seeding the notes reference");
+    });
 
     let decoration = |args: &[&str]| {
         let out = run_libra_command(args, p);
@@ -8656,17 +8634,17 @@ fn line_range_argument_diagnostics() {
         )
     };
 
-    // AC1: pathspec plus `-L` is a usage error.
+    // AC1: pathspec plus `-L` fails with Git's exit 128 pathspec diagnostic (LSD-16).
     let (code, stderr) = run(&["log", "-L", "1,1:f.txt", "--", "f.txt"]);
-    assert_eq!(code, Some(129), "AC1 exit: {stderr}");
+    assert_eq!(code, Some(128), "AC1 exit: {stderr}");
     assert!(stderr.contains("LBR-CLI-002"), "AC1 code: {stderr}");
     assert!(
         stderr.contains("-L<range>:<file> cannot be used with pathspec"),
         "AC1 wording: {stderr}"
     );
-    // AC2: `--follow` plus `-L` is a usage error.
+    // AC2: `--follow` plus `-L` fails with Git's exit 128 pathspec diagnostic (LSD-17).
     let (code, stderr) = run(&["log", "-L", "1,1:f.txt", "--follow"]);
-    assert_eq!(code, Some(129), "AC2 exit: {stderr}");
+    assert_eq!(code, Some(128), "AC2 exit: {stderr}");
     assert!(stderr.contains("LBR-CLI-002"), "AC2 code: {stderr}");
     assert!(
         stderr.contains("--follow requires exactly one pathspec"),
@@ -8676,9 +8654,9 @@ fn line_range_argument_diagnostics() {
     let (code, stderr) = run(&["log", "-L", "foo"]);
     assert_eq!(code, Some(129), "AC3 exit: {stderr}");
     assert!(stderr.contains("LBR-CLI-002"), "AC3 code: {stderr}");
-    // AC4: a tracked file that does not exist is a target error.
+    // AC4: a tracked file that does not exist in the commit tree fails with exit 128 (LSD-16).
     let (code, stderr) = run(&["log", "-L", "1,1:nofile"]);
-    assert_eq!(code, Some(129), "AC4 exit: {stderr}");
+    assert_eq!(code, Some(128), "AC4 exit: {stderr}");
     assert!(stderr.contains("LBR-CLI-003"), "AC4 code: {stderr}");
     assert!(
         stderr.contains("There is no path nofile in the commit"),
@@ -9389,20 +9367,30 @@ fn color_moved_ws_modes_parse_and_clear() {
 fn color_moved_ws_allow_indentation_change() {
     use super::{assert_cli_success, run_libra_command};
 
-    // Fixture: `aaa` moves down and gains four spaces of indentation.
+    // Fixture: a 20+-alnum line moves down and gains four spaces of indentation
+    // (Git 2.56.0's default `--color-moved` is `zebra`, which requires >= 20 alnum
+    // chars per moved block).
     let work = tempfile::tempdir().expect("work dir");
     let repo = work.path().join("r");
     std::fs::create_dir_all(&repo).expect("mkdir repo");
     assert_cli_success(&run_libra_command(&["init"], &repo), "init");
     run_libra_command(&["config", "set", "user.name", "t"], &repo);
     run_libra_command(&["config", "set", "user.email", "t@t"], &repo);
-    std::fs::write(repo.join("f.txt"), "keep\naaa\nkeep2\nkeep3\n").expect("write base");
+    std::fs::write(
+        repo.join("f.txt"),
+        "keep\nmoved_line_for_indentation_test_0123456789\nkeep2\nkeep3\n",
+    )
+    .expect("write base");
     assert_cli_success(&run_libra_command(&["add", "f.txt"], &repo), "add base");
     assert_cli_success(
         &run_libra_command(&["commit", "-m", "c1", "--no-verify"], &repo),
         "commit c1",
     );
-    std::fs::write(repo.join("f.txt"), "keep\nkeep2\nkeep3\n    aaa\n").expect("write move");
+    std::fs::write(
+        repo.join("f.txt"),
+        "keep\nkeep2\nkeep3\n    moved_line_for_indentation_test_0123456789\n",
+    )
+    .expect("write move");
     assert_cli_success(&run_libra_command(&["add", "f.txt"], &repo), "add move");
     assert_cli_success(
         &run_libra_command(&["commit", "-m", "c2", "--no-verify"], &repo),
@@ -9466,20 +9454,29 @@ fn color_moved_ws_allow_indentation_change() {
 fn log_color_moved_reuses_diff_engine() {
     use super::{assert_cli_success, run_libra_command};
 
-    // Fixture: `aaa` moves from the top to the bottom unchanged.
+    // Fixture: a >=20-alnum line moves from the top to the bottom unchanged
+    // so Git 2.56.0's default `zebra` mode colors it as moved.
     let work = tempfile::tempdir().expect("work dir");
     let repo = work.path().join("r");
     std::fs::create_dir_all(&repo).expect("mkdir repo");
     assert_cli_success(&run_libra_command(&["init"], &repo), "init");
     run_libra_command(&["config", "set", "user.name", "t"], &repo);
     run_libra_command(&["config", "set", "user.email", "t@t"], &repo);
-    std::fs::write(repo.join("f.txt"), "aaa\nkeep\nkeep2\nkeep3\nkeep4\n").expect("write base");
+    std::fs::write(
+        repo.join("f.txt"),
+        "moved_line_for_zebra_parity_0123456789\nkeep\nkeep2\nkeep3\nkeep4\n",
+    )
+    .expect("write base");
     assert_cli_success(&run_libra_command(&["add", "f.txt"], &repo), "add base");
     assert_cli_success(
         &run_libra_command(&["commit", "-m", "c1", "--no-verify"], &repo),
         "commit c1",
     );
-    std::fs::write(repo.join("f.txt"), "keep\nkeep2\nkeep3\nkeep4\naaa\n").expect("write move");
+    std::fs::write(
+        repo.join("f.txt"),
+        "keep\nkeep2\nkeep3\nkeep4\nmoved_line_for_zebra_parity_0123456789\n",
+    )
+    .expect("write move");
     assert_cli_success(&run_libra_command(&["add", "f.txt"], &repo), "add move");
     assert_cli_success(
         &run_libra_command(&["commit", "-m", "c2", "--no-verify"], &repo),
@@ -9670,7 +9667,7 @@ fn word_diff_and_color_words() {
     // AC3: `--color-words` colours the changed tokens.
     assert_eq!(
         patch_body(&["--color=always", "--color-words"]),
-        "\u{1b}[31mfoo_bar\u{1b}[0m\u{1b}[32mfoo_BAR\u{1b}[0m baz \u{1b}[31mqux\u{1b}[0m\u{1b}[32mQUX\u{1b}[0m\n",
+        "\u{1b}[31mfoo_bar\u{1b}[m\u{1b}[32mfoo_BAR\u{1b}[m baz \u{1b}[31mqux\u{1b}[m\u{1b}[32mQUX\u{1b}[m\n",
         "AC3"
     );
     // AC4: an explicit word regex changes the token boundaries.
@@ -9682,7 +9679,7 @@ fn word_diff_and_color_words() {
     // AC5: the regex also applies to `--color-words=<regex>`.
     assert_eq!(
         patch_body(&["--color=always", "--color-words=[A-Za-z]+"]),
-        "foo_\u{1b}[31mbar\u{1b}[0m\u{1b}[32mBAR\u{1b}[0m baz \u{1b}[31mqux\u{1b}[0m\u{1b}[32mQUX\u{1b}[0m\n",
+        "foo_\u{1b}[31mbar\u{1b}[m\u{1b}[32mBAR\u{1b}[m baz \u{1b}[31mqux\u{1b}[m\u{1b}[32mQUX\u{1b}[m\n",
         "AC5"
     );
     // AC6: `--color-words` wins over `--word-diff=plain`.
@@ -9758,7 +9755,7 @@ fn show_word_diff_and_color_words() {
     // AC3: colour-words.
     assert_eq!(
         body(&["--color=always", "--color-words"]),
-        "\u{1b}[31mfoo_bar\u{1b}[0m\u{1b}[32mfoo_BAR\u{1b}[0m baz \u{1b}[31mqux\u{1b}[0m\u{1b}[32mQUX\u{1b}[0m\n",
+        "\u{1b}[31mfoo_bar\u{1b}[m\u{1b}[32mfoo_BAR\u{1b}[m baz \u{1b}[31mqux\u{1b}[m\u{1b}[32mQUX\u{1b}[m\n",
         "AC3"
     );
     // AC4: explicit regex.
@@ -9770,7 +9767,7 @@ fn show_word_diff_and_color_words() {
     // AC5: regex colour-words.
     assert_eq!(
         body(&["--color=always", "--color-words=[A-Za-z]+"]),
-        "foo_\u{1b}[31mbar\u{1b}[0m\u{1b}[32mBAR\u{1b}[0m baz \u{1b}[31mqux\u{1b}[0m\u{1b}[32mQUX\u{1b}[0m\n",
+        "foo_\u{1b}[31mbar\u{1b}[m\u{1b}[32mBAR\u{1b}[m baz \u{1b}[31mqux\u{1b}[m\u{1b}[32mQUX\u{1b}[m\n",
         "AC5"
     );
     // AC6: `--color-words` wins over `--word-diff=plain`.
@@ -9798,13 +9795,21 @@ fn show_color_moved_composes_with_word_diff() {
     assert_cli_success(&run_libra_command(&["init"], &repo), "init");
     run_libra_command(&["config", "set", "user.name", "t"], &repo);
     run_libra_command(&["config", "set", "user.email", "t@t"], &repo);
-    std::fs::write(repo.join("f.txt"), "aaa\nkeep\nkeep2\nkeep3\nkeep4\n").expect("write base");
+    std::fs::write(
+        repo.join("f.txt"),
+        "moved_line_for_show_word_diff_0123456789\nkeep\nkeep2\nkeep3\nkeep4\n",
+    )
+    .expect("write base");
     assert_cli_success(&run_libra_command(&["add", "f.txt"], &repo), "add base");
     assert_cli_success(
         &run_libra_command(&["commit", "-m", "c1", "--no-verify"], &repo),
         "commit c1",
     );
-    std::fs::write(repo.join("f.txt"), "keep\nkeep2\nkeep3\nkeep4\naaa\n").expect("write move");
+    std::fs::write(
+        repo.join("f.txt"),
+        "keep\nkeep2\nkeep3\nkeep4\nmoved_line_for_show_word_diff_0123456789\n",
+    )
+    .expect("write move");
     assert_cli_success(&run_libra_command(&["add", "f.txt"], &repo), "add move");
     assert_cli_success(
         &run_libra_command(&["commit", "-m", "c2", "--no-verify"], &repo),
@@ -10077,5 +10082,5784 @@ fn show_diff_filter_selects_files() {
     assert!(
         String::from_utf8_lossy(&bad.stderr).contains("LBR-CLI-002"),
         "AC4 code"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// I979-01 (#979): `--pretty=format:` separator vs `tformat:` terminator
+// ---------------------------------------------------------------------------
+
+fn setup_i979_log_repo(subjects: &[&str]) -> tempfile::TempDir {
+    use super::{
+        assert_cli_success, configure_identity_via_cli, init_repo_via_cli, run_libra_command,
+    };
+
+    let repo = tempfile::tempdir().expect("tempdir");
+    init_repo_via_cli(repo.path());
+    configure_identity_via_cli(repo.path());
+    for (idx, subject) in subjects.iter().enumerate() {
+        let name = if idx == 0 {
+            "f".to_string()
+        } else {
+            format!("f{idx}")
+        };
+        std::fs::write(repo.path().join(&name), format!("line{idx}\n")).expect("write file");
+        assert_cli_success(&run_libra_command(&["add", &name], repo.path()), "add");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", subject, "--no-verify"], repo.path()),
+            "commit",
+        );
+    }
+    repo
+}
+
+#[test]
+fn format_multi_commit_separator_is_one_newline() {
+    use super::{assert_cli_success, run_libra_command};
+
+    let repo = setup_i979_log_repo(&["one", "two"]);
+    let out = run_libra_command(&["log", "--pretty=format:%s"], repo.path());
+    assert_cli_success(&out, "log --pretty=format:%s");
+    assert_eq!(out.stdout, b"two\none");
+}
+
+#[test]
+fn tformat_multi_commit_terminates_each() {
+    use super::{assert_cli_success, run_libra_command};
+
+    let repo = setup_i979_log_repo(&["one", "two"]);
+    let out = run_libra_command(&["log", "--pretty=tformat:%s"], repo.path());
+    assert_cli_success(&out, "log --pretty=tformat:%s");
+    assert_eq!(out.stdout, b"two\none\n");
+}
+
+#[test]
+fn medium_output_unchanged_by_terminator_work() {
+    use super::{assert_cli_success, run_libra_command};
+
+    let repo = setup_i979_log_repo(&["only subject"]);
+    let out = run_libra_command(&["log", "--color=never", "--pretty=medium"], repo.path());
+    assert_cli_success(&out, "log --pretty=medium");
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.starts_with("commit "), "{text}");
+    assert!(text.contains("\nAuthor: "), "{text}");
+    assert!(text.contains("\nDate:   "), "{text}");
+    assert!(text.ends_with("\n\n    only subject\n"), "{text}");
+}
+
+#[test]
+fn format_alias_matches_pretty_format() {
+    use super::{assert_cli_success, run_libra_command};
+
+    let repo = setup_i979_log_repo(&["one", "two"]);
+    let via_format = run_libra_command(&["log", "--format=format:%s"], repo.path());
+    let via_pretty = run_libra_command(&["log", "--pretty=format:%s"], repo.path());
+    assert_cli_success(&via_format, "log --format=format:%s");
+    assert_cli_success(&via_pretty, "log --pretty=format:%s");
+    assert_eq!(via_format.stdout, via_pretty.stdout);
+}
+
+#[test]
+fn format_name_only_exact_bytes() {
+    use super::{assert_cli_success, run_libra_command};
+
+    let repo = setup_i979_log_repo(&["only subject"]);
+    let out = run_libra_command(
+        &[
+            "log",
+            "-1",
+            "--color=never",
+            "--pretty=format:%s",
+            "--name-only",
+        ],
+        repo.path(),
+    );
+    assert_cli_success(&out, "log --pretty=format:%s --name-only");
+    assert_eq!(out.stdout, b"only subject\n\nf\n");
+}
+
+#[test]
+fn tformat_name_only_exact_bytes() {
+    use super::{assert_cli_success, run_libra_command};
+
+    let repo = setup_i979_log_repo(&["only subject"]);
+    let out = run_libra_command(
+        &[
+            "log",
+            "-1",
+            "--color=never",
+            "--pretty=tformat:%s",
+            "--name-only",
+        ],
+        repo.path(),
+    );
+    assert_cli_success(&out, "log --pretty=tformat:%s --name-only");
+    assert_eq!(out.stdout, b"only subject\n\nf\n");
+}
+
+#[test]
+fn format_stat_exact_bytes() {
+    use super::{assert_cli_success, run_libra_command};
+
+    let repo = setup_i979_log_repo(&["only subject"]);
+    let out = run_libra_command(
+        &["log", "-1", "--color=never", "--pretty=format:%s", "--stat"],
+        repo.path(),
+    );
+    assert_cli_success(&out, "log --pretty=format:%s --stat");
+    assert_eq!(
+        out.stdout,
+        b"only subject\n f | 1 +\n 1 file changed, 1 insertion(+)\n"
+    );
+}
+
+#[test]
+fn tformat_stat_exact_bytes() {
+    use super::{assert_cli_success, run_libra_command};
+
+    let repo = setup_i979_log_repo(&["only subject"]);
+    let out = run_libra_command(
+        &[
+            "log",
+            "-1",
+            "--color=never",
+            "--pretty=tformat:%s",
+            "--stat",
+        ],
+        repo.path(),
+    );
+    assert_cli_success(&out, "log --pretty=tformat:%s --stat");
+    assert_eq!(
+        out.stdout,
+        b"only subject\n f | 1 +\n 1 file changed, 1 insertion(+)\n"
+    );
+}
+
+#[test]
+fn format_null_exact_bytes() {
+    use super::{assert_cli_success, run_libra_command};
+
+    let repo = setup_i979_log_repo(&["only subject"]);
+    let out = run_libra_command(&["log", "-1", "--pretty=format:%s", "--null"], repo.path());
+    assert_cli_success(&out, "log --pretty=format:%s --null");
+    assert_eq!(out.stdout, b"only subject\0");
+}
+
+#[test]
+fn tformat_null_exact_bytes() {
+    use super::{assert_cli_success, run_libra_command};
+
+    let repo = setup_i979_log_repo(&["only subject"]);
+    let out = run_libra_command(&["log", "-1", "--pretty=tformat:%s", "--null"], repo.path());
+    assert_cli_success(&out, "log --pretty=tformat:%s --null");
+    assert_eq!(out.stdout, b"only subject\n\0");
+}
+
+#[test]
+fn format_notes_does_not_append_block() {
+    use super::{assert_cli_success, run_libra_command};
+
+    let repo = setup_i979_log_repo(&["only subject"]);
+    assert_cli_success(
+        &run_libra_command(
+            &["notes", "add", "-m", "attached note", "HEAD"],
+            repo.path(),
+        ),
+        "notes add",
+    );
+    let out = run_libra_command(&["log", "-1", "--pretty=format:%s", "--notes"], repo.path());
+    assert_cli_success(&out, "log --pretty=format:%s --notes");
+    assert_eq!(out.stdout, b"only subject");
+}
+
+#[test]
+fn format_graph_exact_bytes() {
+    use super::{assert_cli_success, run_libra_command};
+
+    let repo = setup_i979_log_repo(&["only subject"]);
+    let out = run_libra_command(
+        &["log", "--color=never", "--graph", "--pretty=format:%s"],
+        repo.path(),
+    );
+    assert_cli_success(&out, "log --graph --pretty=format:%s");
+    assert_eq!(out.stdout, b"* only subject\n");
+}
+
+#[test]
+fn tformat_graph_exact_bytes() {
+    use super::{assert_cli_success, run_libra_command};
+
+    let repo = setup_i979_log_repo(&["only subject"]);
+    let out = run_libra_command(
+        &["log", "--color=never", "--graph", "--pretty=tformat:%s"],
+        repo.path(),
+    );
+    assert_cli_success(&out, "log --graph --pretty=tformat:%s");
+    assert_eq!(out.stdout, b"* only subject\n");
+}
+
+#[test]
+fn format_multi_commit_last_has_no_newline() {
+    use super::{assert_cli_success, run_libra_command};
+
+    let repo = setup_i979_log_repo(&["one", "two"]);
+    let out = run_libra_command(&["log", "--pretty=format:%s"], repo.path());
+    assert_cli_success(&out, "log --pretty=format:%s");
+    assert_ne!(
+        out.stdout.last().copied(),
+        Some(b'\n'),
+        "AC31: last record must not end with newline"
+    );
+    assert_eq!(out.stdout, b"two\none");
+}
+
+#[test]
+fn format_alias_has_no_trailing_newline() {
+    use super::{assert_cli_success, run_libra_command};
+
+    let repo = setup_i979_log_repo(&["one", "two"]);
+    let out = run_libra_command(&["log", "--format=format:%s"], repo.path());
+    assert_cli_success(&out, "log --format=format:%s");
+    assert_ne!(out.stdout.last().copied(), Some(b'\n'));
+    assert_eq!(out.stdout, b"two\none");
+}
+
+#[test]
+fn pretty_format_has_no_trailing_newline() {
+    use super::{assert_cli_success, run_libra_command};
+
+    let repo = setup_i979_log_repo(&["one", "two"]);
+    let out = run_libra_command(&["log", "--pretty=format:%s"], repo.path());
+    assert_cli_success(&out, "log --pretty=format:%s");
+    assert_ne!(out.stdout.last().copied(), Some(b'\n'));
+    assert_eq!(out.stdout, b"two\none");
+}
+
+// ===========================================================================
+// Issue #1040 I1040-01: `log -g` / `--walk-reflogs` newest-first reflog walk
+// ===========================================================================
+
+fn i1040_setup_two_commit_repo() -> tempfile::TempDir {
+    use super::{assert_cli_success, init_repo_via_cli, run_libra_command};
+
+    let repo = tempfile::tempdir().expect("create i1040 repo");
+    let p = repo.path();
+    init_repo_via_cli(p);
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Reflog Committer"], p),
+        "config user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "reflog@example.com"], p),
+        "config user.email",
+    );
+    std::fs::write(p.join("a.txt"), "first\n").expect("write first");
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], p), "add first");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "first", "--no-verify"], p),
+        "commit first",
+    );
+    std::fs::write(p.join("a.txt"), "second\n").expect("write second");
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], p), "add second");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "second", "--no-verify"], p),
+        "commit second",
+    );
+    repo
+}
+
+fn i1040_reflog_summaries(repo: &std::path::Path, ref_arg: Option<&str>) -> Vec<String> {
+    use super::{assert_cli_success, run_libra_command};
+
+    let mut argv = vec!["reflog"];
+    if let Some(r) = ref_arg {
+        argv.push(r);
+    }
+    let out = run_libra_command(&argv, repo);
+    assert_cli_success(&out, &format!("libra {argv:?}"));
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|line| {
+            // `libra reflog` lines have format: `<oid> <ref>@{<n>}: <action>: <message>`
+            line.split_once("}: ")
+                .map(|(_, rest)| rest.to_string())
+                .unwrap_or_else(|| panic!("unexpected reflog line format: {line}"))
+        })
+        .collect()
+}
+
+#[test]
+fn log_issue1040_reflog_subject_newest() {
+    use super::{assert_cli_success, run_libra_command};
+
+    let repo = i1040_setup_two_commit_repo();
+    let summaries = i1040_reflog_summaries(repo.path(), None);
+    let out = run_libra_command(&["log", "-g", "--format=%gs", "-1"], repo.path());
+    assert_cli_success(&out, "log -g --format=%gs -1");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim_end_matches('\n'),
+        summaries[0]
+    );
+}
+
+#[test]
+fn log_issue1040_reflog_order() {
+    use super::{assert_cli_success, run_libra_command};
+
+    let repo = i1040_setup_two_commit_repo();
+    let summaries = i1040_reflog_summaries(repo.path(), None);
+    assert!(summaries.len() >= 2, "expected at least 2 reflog entries");
+    let out = run_libra_command(&["log", "-g", "--format=%gs", "-2"], repo.path());
+    assert_cli_success(&out, "log -g --format=%gs -2");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let out_lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(out_lines.len(), 2, "expected 2 lines, got: {out_lines:?}");
+    assert_eq!(out_lines[0], summaries[0]);
+    assert_eq!(out_lines[1], summaries[1]);
+    assert_ne!(out_lines[0], out_lines[1]);
+}
+
+#[test]
+fn log_issue1040_reflog_branch_selector() {
+    use super::{assert_cli_success, run_libra_command};
+
+    let repo = i1040_setup_two_commit_repo();
+    let p = repo.path();
+    assert_cli_success(&run_libra_command(&["switch", "-c", "B"], p), "switch -c B");
+    std::fs::write(p.join("b.txt"), "branch-b\n").expect("write b");
+    assert_cli_success(&run_libra_command(&["add", "b.txt"], p), "add b");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "on-branch-B", "--no-verify"], p),
+        "commit on B",
+    );
+    assert_cli_success(&run_libra_command(&["switch", "main"], p), "switch main");
+
+    let b_summaries = i1040_reflog_summaries(p, Some("refs/heads/B"));
+    assert!(!b_summaries.is_empty(), "refs/heads/B must have reflog");
+    let out = run_libra_command(&["log", "-g", "--format=%gs", "-1", "B"], p);
+    assert_cli_success(&out, "log -g --format=%gs -1 B");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim_end_matches('\n'),
+        b_summaries[0]
+    );
+}
+
+#[test]
+fn log_issue1040_reflog_header_line() {
+    use super::{assert_cli_success, run_libra_command};
+
+    let repo = i1040_setup_two_commit_repo();
+    let out = run_libra_command(&["log", "-g", "-1"], repo.path());
+    assert_cli_success(&out, "log -g -1");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert!(
+        lines.len() >= 2 && lines[0].starts_with("commit "),
+        "unexpected log -g output:\n{stdout}"
+    );
+    assert!(
+        lines[1].starts_with("Reflog: HEAD@{0} ("),
+        "expected Reflog header right after commit line, got:\n{stdout}"
+    );
+}
+
+#[test]
+fn log_issue1040_reflog_message_line() {
+    use super::{assert_cli_success, run_libra_command};
+
+    let repo = i1040_setup_two_commit_repo();
+    let summaries = i1040_reflog_summaries(repo.path(), None);
+    let out = run_libra_command(&["log", "-g", "-1"], repo.path());
+    assert_cli_success(&out, "log -g -1");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert!(lines.len() >= 3, "unexpected log -g output:\n{stdout}");
+    assert_eq!(lines[2], format!("Reflog message: {}", summaries[0]));
+}
+
+#[test]
+fn log_issue1040_reflog_committer_identity() {
+    use super::{assert_cli_success, run_libra_command};
+
+    let repo = i1040_setup_two_commit_repo();
+    let p = repo.path();
+    std::fs::write(p.join("a.txt"), "third-diff-author\n").expect("write third");
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], p), "add third");
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "commit",
+                "-m",
+                "third",
+                "--author",
+                "Different Author <author@example.com>",
+                "--no-verify",
+            ],
+            p,
+        ),
+        "commit with distinct author",
+    );
+
+    let out = run_libra_command(&["log", "-g", "-1"], p);
+    assert_cli_success(&out, "log -g -1");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let reflog_line = stdout
+        .lines()
+        .nth(1)
+        .unwrap_or_else(|| panic!("missing Reflog line in:\n{stdout}"));
+    assert_eq!(
+        reflog_line, "Reflog: HEAD@{0} (Reflog Committer <reflog@example.com>)",
+        "Reflog header must carry reflog committer identity, not commit author"
+    );
+}
+
+#[test]
+fn log_issue1040_reflog_same_timestamp_id_order() {
+    use super::{assert_cli_success, run_libra_command};
+
+    let repo = i1040_setup_two_commit_repo();
+    let p = repo.path();
+    let head_oid = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+
+    // Insert two reflog entries with the exact same timestamp via GitStore
+    // (works identically on both SQLite and Redb backends without cwd mutation).
+    let storage = p.join(".libra");
+    let same_ts = 1_900_000_000_i64;
+    let oid_clone = head_oid.clone();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("build runtime");
+    rt.block_on(async move {
+        let store = libra::storage::runtime::open_git_store_read_write(&storage)
+            .await
+            .expect("open git_store");
+        let key = libra::storage::RefKey::LocalBranch {
+            name: "main".to_string(),
+        };
+        let current = store
+            .get_ref(&key)
+            .await
+            .expect("get main ref")
+            .expect("main ref exists");
+        let older_entry = libra::storage::ReflogWrite {
+            ref_name: "HEAD".to_string(),
+            old_oid: oid_clone.clone(),
+            new_oid: oid_clone.clone(),
+            timestamp: same_ts,
+            committer_name: "Reflog Committer".to_string(),
+            committer_email: "reflog@example.com".to_string(),
+            action: "commit".to_string(),
+            message: "same-ts-smaller-id".to_string(),
+            worktree_id: None,
+        };
+        let newer_entry = libra::storage::ReflogWrite {
+            ref_name: "HEAD".to_string(),
+            old_oid: oid_clone.clone(),
+            new_oid: oid_clone,
+            timestamp: same_ts,
+            committer_name: "Reflog Committer".to_string(),
+            committer_email: "reflog@example.com".to_string(),
+            action: "commit".to_string(),
+            message: "same-ts-larger-id".to_string(),
+            worktree_id: None,
+        };
+        store
+            .update_ref_cas(
+                &key,
+                Some(&current),
+                Some(&current),
+                &[older_entry, newer_entry],
+            )
+            .await
+            .expect("append same-timestamp reflog entries");
+    });
+
+    let out = run_libra_command(&["log", "-g", "--format=%gs", "-2"], p);
+    assert_cli_success(&out, "log -g --format=%gs -2");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(
+        lines,
+        vec!["commit: same-ts-larger-id", "commit: same-ts-smaller-id"],
+        "larger id must precede smaller id when timestamps match"
+    );
+}
+
+#[test]
+fn log_issue1040_reflog_unsupported_guard() {
+    use super::run_libra_command;
+
+    let repo = i1040_setup_two_commit_repo();
+    let p = repo.path();
+    let guarded: &[&[&str]] = &[
+        &["log", "-g", "--graph"],
+        &["log", "-g", "--reverse"],
+        &["log", "-g", "HEAD~1..HEAD"],
+        &["--json", "log", "-g"],
+        &["--machine", "log", "-g"],
+        &["log", "-g", "--oneline"],
+    ];
+
+    for argv in guarded {
+        let out = run_libra_command(argv, p);
+        assert!(
+            !out.status.success(),
+            "expected non-zero exit for guarded {argv:?}, stdout={}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        assert!(
+            out.stdout.is_empty(),
+            "expected empty stdout for guarded {argv:?}, got: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+}
+
+#[test]
+fn log_issue1040_reflog_zero_count_emits_empty() {
+    use super::{assert_cli_success, run_libra_command};
+
+    let repo = i1040_setup_two_commit_repo();
+    let out = run_libra_command(&["log", "-g", "-n", "0"], repo.path());
+    assert_cli_success(&out, "log -g -n 0");
+    assert!(
+        out.stdout.is_empty(),
+        "log -g -n 0 must emit empty stdout, got: {:?}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}
+
+// ===========================================================================
+// Issue #1040 I1040-04: `log -g` 128-class mutual exclusions
+// ===========================================================================
+
+#[test]
+fn log_issue1040_reflog_graph_exit() {
+    use super::run_libra_command;
+
+    let repo = i1040_setup_two_commit_repo();
+    let out = run_libra_command(&["log", "-g", "--graph"], repo.path());
+    assert_eq!(out.status.code(), Some(128));
+}
+
+#[test]
+fn log_issue1040_reflog_graph_stderr() {
+    use super::run_libra_command;
+
+    let repo = i1040_setup_two_commit_repo();
+    let out = run_libra_command(&["log", "-g", "--graph"], repo.path());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("options '--graph' and '--walk-reflogs' cannot be used together"),
+        "unexpected stderr: {stderr}"
+    );
+}
+
+#[test]
+fn log_issue1040_reflog_reverse_exit() {
+    use super::run_libra_command;
+
+    let repo = i1040_setup_two_commit_repo();
+    let out = run_libra_command(&["log", "-g", "--reverse"], repo.path());
+    assert_eq!(out.status.code(), Some(128));
+}
+
+#[test]
+fn log_issue1040_reflog_reverse_stderr() {
+    use super::run_libra_command;
+
+    let repo = i1040_setup_two_commit_repo();
+    let out = run_libra_command(&["log", "-g", "--reverse"], repo.path());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("options '--reverse' and '--walk-reflogs' cannot be used together"),
+        "unexpected stderr: {stderr}"
+    );
+}
+
+#[test]
+fn log_issue1040_reflog_range_exit() {
+    use super::run_libra_command;
+
+    let repo = i1040_setup_two_commit_repo();
+    let out = run_libra_command(&["log", "-g", "HEAD~1..HEAD"], repo.path());
+    assert_eq!(out.status.code(), Some(128));
+}
+
+#[test]
+fn log_issue1040_reflog_range_stderr() {
+    use super::run_libra_command;
+
+    let repo = i1040_setup_two_commit_repo();
+    let out = run_libra_command(&["log", "-g", "HEAD~1..HEAD"], repo.path());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("cannot combine --walk-reflogs with history-limiting options"),
+        "unexpected stderr: {stderr}"
+    );
+}
+
+#[test]
+fn log_issue1040_reflog_range_symmetric_exit() {
+    use super::run_libra_command;
+
+    let repo = i1040_setup_two_commit_repo();
+    let out = run_libra_command(&["log", "-g", "HEAD~1...HEAD"], repo.path());
+    assert_eq!(out.status.code(), Some(128));
+}
+
+#[test]
+fn log_issue1040_reflog_range_negative_exit() {
+    use super::run_libra_command;
+
+    let repo = i1040_setup_two_commit_repo();
+    let out = run_libra_command(&["log", "-g", "^HEAD"], repo.path());
+    assert_eq!(out.status.code(), Some(128));
+}
+
+// ===========================================================================
+// Issue #1040 I1040-05: `log -g` rejects --oneline, --json, and --machine
+// ===========================================================================
+
+#[test]
+fn log_issue1040_reflog_oneline_exit() {
+    use super::run_libra_command;
+
+    let repo = i1040_setup_two_commit_repo();
+    let out = run_libra_command(&["log", "-g", "--oneline"], repo.path());
+    assert_eq!(out.status.code(), Some(129));
+}
+
+#[test]
+fn log_issue1040_reflog_json_exit() {
+    use super::run_libra_command;
+
+    let repo = i1040_setup_two_commit_repo();
+    let out = run_libra_command(&["--json", "log", "-g"], repo.path());
+    assert_eq!(out.status.code(), Some(129));
+}
+
+#[test]
+fn log_issue1040_reflog_json_stderr() {
+    use super::run_libra_command;
+
+    let repo = i1040_setup_two_commit_repo();
+    let out = run_libra_command(&["--json", "log", "-g"], repo.path());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("--walk-reflogs is not supported with --json"),
+        "unexpected stderr: {stderr}"
+    );
+}
+
+#[test]
+fn log_issue1040_reflog_json_stdout() {
+    use super::run_libra_command;
+
+    let repo = i1040_setup_two_commit_repo();
+    let out = run_libra_command(&["--json", "log", "-g"], repo.path());
+    assert!(
+        out.stdout.is_empty(),
+        "expected empty stdout, got: {:?}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}
+
+#[test]
+fn log_issue1040_reflog_machine_exit() {
+    use super::run_libra_command;
+
+    let repo = i1040_setup_two_commit_repo();
+    let out = run_libra_command(&["--machine", "log", "-g"], repo.path());
+    assert_eq!(out.status.code(), Some(129));
+}
+
+#[test]
+fn log_issue1040_reflog_machine_stderr() {
+    use super::run_libra_command;
+
+    let repo = i1040_setup_two_commit_repo();
+    let out = run_libra_command(&["--machine", "log", "-g"], repo.path());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("--walk-reflogs is not supported with --machine"),
+        "unexpected stderr: {stderr}"
+    );
+}
+
+#[test]
+fn log_issue1040_reflog_machine_stdout() {
+    use super::run_libra_command;
+
+    let repo = i1040_setup_two_commit_repo();
+    let out = run_libra_command(&["--machine", "log", "-g"], repo.path());
+    assert!(
+        out.stdout.is_empty(),
+        "expected empty stdout, got: {:?}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}
+
+#[test]
+fn log_issue1040_reflog_json_graph_exit() {
+    use super::run_libra_command;
+
+    let repo = i1040_setup_two_commit_repo();
+    let out = run_libra_command(&["--json", "log", "-g", "--graph"], repo.path());
+    assert_eq!(out.status.code(), Some(128));
+}
+
+// ===========================================================================
+// Issue #1040 I1040-02: `--graph` Git layout & t6016 full history
+// ===========================================================================
+
+fn i1040_commit_at(
+    repo: &std::path::Path,
+    file: &str,
+    content: &str,
+    message: &str,
+    epoch_secs: u64,
+    tag_name: Option<&str>,
+) {
+    use super::{assert_cli_success, run_libra_command, run_libra_command_with_env};
+
+    std::fs::write(repo.join(file), content).expect("write commit file");
+    assert_cli_success(&run_libra_command(&["add", file], repo), "add file");
+    let ts = format!("{epoch_secs} +0000");
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["commit", "-m", message, "--no-verify"],
+            repo,
+            &[("GIT_AUTHOR_DATE", &ts), ("GIT_COMMITTER_DATE", &ts)],
+        ),
+        &format!("commit {message}"),
+    );
+    if let Some(tag) = tag_name {
+        assert_cli_success(&run_libra_command(&["tag", tag], repo), "tag commit");
+    }
+}
+
+fn i1040_init_repo_with_branch(initial_branch: &str) -> tempfile::TempDir {
+    use super::{assert_cli_success, run_libra_command};
+
+    let repo = tempfile::tempdir().expect("create i1040 graph repo");
+    let p = repo.path();
+    assert_cli_success(
+        &run_libra_command(&["init", "--initial-branch", initial_branch], p),
+        "init initial branch",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Graph Tester"], p),
+        "config user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "graph@example.com"], p),
+        "config user.email",
+    );
+    repo
+}
+
+fn i1040_setup_t6016_repo() -> tempfile::TempDir {
+    use super::{assert_cli_success, run_libra_command, run_libra_command_with_env};
+
+    let repo = i1040_init_repo_with_branch("A");
+    let p = repo.path();
+    let base: u64 = 1_700_000_000;
+
+    // 3 commits on branch A
+    i1040_commit_at(p, "foo.txt", "A1\n", "A1", base + 60, Some("A1"));
+    i1040_commit_at(p, "bar.txt", "A2\n", "A2", base + 120, Some("A2"));
+    i1040_commit_at(p, "bar.txt", "A3\n", "A3", base + 180, Some("A3"));
+
+    // 2 commits on branch B, started from A1
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-b", "B", "A1"], p),
+        "checkout B",
+    );
+    i1040_commit_at(p, "foo.txt", "B1\n", "B1", base + 240, Some("B1"));
+    i1040_commit_at(p, "abc.txt", "B2\n", "B2", base + 300, Some("B2"));
+
+    // 2 commits on branch C, started from A2
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-b", "C", "A2"], p),
+        "checkout C",
+    );
+    i1040_commit_at(p, "xyz.txt", "C1\n", "C1", base + 360, Some("C1"));
+    i1040_commit_at(p, "xyz.txt", "C2\n", "C2", base + 420, Some("C2"));
+
+    // Octopus merge B and C into branch A
+    assert_cli_success(&run_libra_command(&["checkout", "A"], p), "checkout A");
+    let ts_a4 = format!("{} +0000", base + 480);
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["merge", "B", "C", "-m", "A4", "--no-verify"],
+            p,
+            &[("GIT_AUTHOR_DATE", &ts_a4), ("GIT_COMMITTER_DATE", &ts_a4)],
+        ),
+        "octopus merge A4",
+    );
+    assert_cli_success(&run_libra_command(&["tag", "A4"], p), "tag A4");
+
+    i1040_commit_at(p, "bar.txt", "A5\n", "A5", base + 540, Some("A5"));
+
+    // More commits on C, then merge -s ours C into A
+    assert_cli_success(
+        &run_libra_command(&["checkout", "C"], p),
+        "checkout C again",
+    );
+    i1040_commit_at(p, "foo.txt", "C3\n", "C3", base + 600, Some("C3"));
+    i1040_commit_at(p, "bar.txt", "C4\n", "C4", base + 660, Some("C4"));
+    assert_cli_success(
+        &run_libra_command(&["checkout", "A"], p),
+        "checkout A again",
+    );
+    let ts_a6 = format!("{} +0000", base + 720);
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["merge", "-s", "ours", "C", "-m", "A6", "--no-verify"],
+            p,
+            &[("GIT_AUTHOR_DATE", &ts_a6), ("GIT_COMMITTER_DATE", &ts_a6)],
+        ),
+        "merge -s ours A6",
+    );
+    assert_cli_success(&run_libra_command(&["tag", "A6"], p), "tag A6");
+
+    i1040_commit_at(p, "bar.txt", "A7\n", "A7", base + 780, Some("A7"));
+    repo
+}
+
+#[test]
+fn log_issue1040_graph_t6016_all() {
+    use super::{assert_cli_success, run_libra_command};
+
+    let repo = i1040_setup_t6016_repo();
+    let out = run_libra_command(&["log", "--graph", "--format=%s", "--all"], repo.path());
+    assert_cli_success(&out, "log --graph --format=%s --all");
+    let actual: Vec<String> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(|line| line.trim_end().to_string())
+        .collect();
+    let expected: Vec<&str> = vec![
+        "* A7", "*   A6", "|\\", "| * C4", "| * C3", "* | A5", "| |", "|  \\", "*-. | A4",
+        "|\\ \\|", "| | * C2", "| | * C1", "| * | B2", "| * | B1", "* | | A3", "| |/", "|/|",
+        "* | A2", "|/", "* A1",
+    ];
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn log_issue1040_graph_linear() {
+    use super::{assert_cli_success, run_libra_command};
+
+    let repo = i1040_init_repo_with_branch("main");
+    let p = repo.path();
+    let base: u64 = 1_700_000_000;
+    i1040_commit_at(p, "a.txt", "1\n", "one", base + 60, None);
+    i1040_commit_at(p, "a.txt", "2\n", "two", base + 120, None);
+    i1040_commit_at(p, "a.txt", "3\n", "three", base + 180, None);
+
+    let out = run_libra_command(&["log", "--graph", "--format=%s"], p);
+    assert_cli_success(&out, "log --graph --format=%s linear");
+    let lines: Vec<String> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(lines, vec!["* three", "* two", "* one"]);
+}
+
+fn i1040_setup_two_parent_merge_repo() -> tempfile::TempDir {
+    use super::{assert_cli_success, run_libra_command, run_libra_command_with_env};
+
+    let repo = i1040_init_repo_with_branch("main");
+    let p = repo.path();
+    let base: u64 = 1_700_000_000;
+    i1040_commit_at(p, "base.txt", "base\n", "base", base + 60, None);
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-b", "side"], p),
+        "checkout side",
+    );
+    i1040_commit_at(
+        p,
+        "side.txt",
+        "side\n",
+        "side1\n\nside body",
+        base + 120,
+        None,
+    );
+    assert_cli_success(
+        &run_libra_command(&["checkout", "main"], p),
+        "checkout main",
+    );
+    i1040_commit_at(
+        p,
+        "main.txt",
+        "main\n",
+        "main1\n\nmain body",
+        base + 180,
+        None,
+    );
+    let ts_merge = format!("{} +0000", base + 240);
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["merge", "--no-ff", "side", "-m", "merge2", "--no-verify"],
+            p,
+            &[
+                ("GIT_AUTHOR_DATE", &ts_merge),
+                ("GIT_COMMITTER_DATE", &ts_merge),
+            ],
+        ),
+        "merge side",
+    );
+    repo
+}
+
+#[test]
+fn log_issue1040_graph_merge_commit_row() {
+    use super::{assert_cli_success, run_libra_command};
+
+    let repo = i1040_setup_two_parent_merge_repo();
+    let out = run_libra_command(&["log", "--graph", "--format=%s", "--all"], repo.path());
+    assert_cli_success(&out, "log --graph merge commit row");
+    let first_line = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .next()
+        .unwrap_or("")
+        .to_string();
+    assert!(
+        first_line.starts_with("*   "),
+        "two-parent merge row must start with '*   ', got: {first_line:?}"
+    );
+}
+
+#[test]
+fn log_issue1040_graph_merge_post_row() {
+    use super::{assert_cli_success, run_libra_command};
+
+    let repo = i1040_setup_two_parent_merge_repo();
+    let out = run_libra_command(&["log", "--graph", "--format=%s", "--all"], repo.path());
+    assert_cli_success(&out, "log --graph merge post row");
+    let second_line = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .nth(1)
+        .unwrap_or("")
+        .trim_end()
+        .to_string();
+    assert_eq!(second_line, "|\\");
+}
+
+#[test]
+fn log_issue1040_graph_octopus_row() {
+    use super::{assert_cli_success, run_libra_command, run_libra_command_with_env};
+
+    let repo = i1040_init_repo_with_branch("main");
+    let p = repo.path();
+    let base: u64 = 1_700_000_000;
+    i1040_commit_at(p, "base.txt", "base\n", "base", base + 60, None);
+    assert_cli_success(&run_libra_command(&["checkout", "-b", "b1"], p), "b1");
+    i1040_commit_at(p, "b1.txt", "1\n", "b1", base + 120, None);
+    assert_cli_success(&run_libra_command(&["checkout", "main"], p), "main");
+    assert_cli_success(&run_libra_command(&["checkout", "-b", "b2"], p), "b2");
+    i1040_commit_at(p, "b2.txt", "2\n", "b2", base + 180, None);
+    assert_cli_success(&run_libra_command(&["checkout", "main"], p), "main2");
+    i1040_commit_at(p, "m.txt", "m\n", "m1", base + 240, None);
+    let ts = format!("{} +0000", base + 300);
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["merge", "--no-ff", "b1", "b2", "-m", "octo", "--no-verify"],
+            p,
+            &[("GIT_AUTHOR_DATE", &ts), ("GIT_COMMITTER_DATE", &ts)],
+        ),
+        "octopus merge",
+    );
+
+    let out = run_libra_command(&["log", "--graph", "--format=%s", "--all"], p);
+    assert_cli_success(&out, "log --graph octopus");
+    let first_line = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .next()
+        .unwrap_or("")
+        .to_string();
+    assert!(
+        first_line.starts_with("*-."),
+        "octopus merge row must start with '*-.', got: {first_line:?}"
+    );
+}
+
+#[test]
+fn log_issue1040_graph_body_padding() {
+    use super::{assert_cli_success, run_libra_command};
+
+    let repo = i1040_setup_two_parent_merge_repo();
+    let out = run_libra_command(&["log", "--graph", "--format=%s%n%b", "--all"], repo.path());
+    assert_cli_success(&out, "log --graph --format=%s%n%b");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let body_line = stdout
+        .lines()
+        .find(|line| line.contains("side body"))
+        .unwrap_or_else(|| panic!("missing side body line in output:\n{stdout}"));
+    assert!(
+        body_line.starts_with("| "),
+        "parallel-column body line must start with '| ', got: {body_line:?}\nfull output:\n{stdout}"
+    );
+}
+
+#[test]
+fn log_issue1040_graph_render_prefix() {
+    use git_internal::{
+        hash::ObjectHash,
+        internal::object::{
+            commit::Commit,
+            signature::{Signature, SignatureType},
+        },
+    };
+    use libra::command::log::GraphState;
+
+    let tree_id = ObjectHash::from_bytes(&[1u8; 20]).expect("valid tree hash");
+    let author = Signature::new(
+        SignatureType::Author,
+        "Graph Tester".to_string(),
+        "graph@example.com".to_string(),
+    );
+    let committer = Signature::new(
+        SignatureType::Committer,
+        "Graph Tester".to_string(),
+        "graph@example.com".to_string(),
+    );
+    let parent = Commit::new(author.clone(), committer.clone(), tree_id, vec![], "parent");
+    let child = Commit::new(author, committer, tree_id, vec![parent.id], "child");
+
+    let mut state = GraphState::new();
+    let rendered = state.render(&child);
+    assert!(
+        rendered.prefix.starts_with("* "),
+        "GraphState::render prefix on linear history must start with '* ', got: {:?}",
+        rendered.prefix
+    );
+}
+
+#[test]
+fn log_issue1040_graph_parent_after_child() {
+    use super::{assert_cli_success, run_libra_command};
+
+    let repo = i1040_init_repo_with_branch("main");
+    let p = repo.path();
+    // Parent timestamp is strictly LATER than child timestamp.
+    i1040_commit_at(
+        p,
+        "a.txt",
+        "parent\n",
+        "parent-newer-ts",
+        1_700_010_000,
+        None,
+    );
+    i1040_commit_at(p, "a.txt", "child\n", "child-older-ts", 1_700_000_000, None);
+
+    let out = run_libra_command(&["log", "--graph", "--format=%s"], p);
+    assert_cli_success(&out, "log --graph parent after child");
+    let lines: Vec<String> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(lines, vec!["* child-older-ts", "* parent-newer-ts"]);
+}
+
+/// I1040-07 shared fixture: Root -> A1 -> A2 (on `main`) and Root -> B1 -> B2
+/// (on `side`), with interleaved committer dates (`A1 < B1 < B2 < A2 < M`),
+/// then `main` merges `side` to form `M`. Date order is `M, A2, B2, B1, A1, Root`,
+/// whereas topological (`--graph`) order is `M, B2, B1, A2, A1, Root`.
+fn i1040_setup_interleaved_merge_repo() -> tempfile::TempDir {
+    use super::{assert_cli_success, run_libra_command, run_libra_command_with_env};
+
+    let repo = i1040_init_repo_with_branch("main");
+    let p = repo.path();
+    let base: u64 = 1_700_000_000;
+
+    i1040_commit_at(p, "root.txt", "root\n", "Root", base + 60, Some("Root"));
+    i1040_commit_at(p, "a.txt", "a1\n", "A1", base + 120, Some("A1"));
+
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-b", "side", "Root"], p),
+        "checkout side from Root",
+    );
+    i1040_commit_at(p, "b.txt", "b1\n", "B1", base + 180, Some("B1"));
+    i1040_commit_at(p, "b.txt", "b2\n", "B2", base + 240, Some("B2"));
+
+    assert_cli_success(
+        &run_libra_command(&["checkout", "main"], p),
+        "checkout main",
+    );
+    i1040_commit_at(p, "a.txt", "a2\n", "A2", base + 300, Some("A2"));
+
+    let ts_merge = format!("{} +0000", base + 360);
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["merge", "--no-ff", "side", "-m", "M", "--no-verify"],
+            p,
+            &[
+                ("GIT_AUTHOR_DATE", &ts_merge),
+                ("GIT_COMMITTER_DATE", &ts_merge),
+            ],
+        ),
+        "merge side into main as M",
+    );
+    assert_cli_success(&run_libra_command(&["tag", "M"], p), "tag M");
+    repo
+}
+
+/// Extract commit subjects from `log --graph --format=%s` output (skipping
+/// pure connector rows that carry no `*` commit marker).
+fn i1040_extract_graph_subjects(stdout: &[u8]) -> Vec<String> {
+    String::from_utf8_lossy(stdout)
+        .lines()
+        .filter_map(|line| {
+            let star = line.find('*')?;
+            let after_star = &line[star + 1..];
+            // Skip octopus edge marker `-.` if any, then take trimmed subject.
+            let subject = after_star
+                .trim_start_matches([' ', '-', '.', '|', '/', '\\'])
+                .trim();
+            (!subject.is_empty()).then(|| subject.to_string())
+        })
+        .collect()
+}
+
+#[test]
+fn log_issue1040_graph_interleaved_dates() {
+    use super::{assert_cli_success, run_libra_command};
+
+    let repo = i1040_setup_interleaved_merge_repo();
+    let out = run_libra_command(&["log", "--graph", "--format=%s", "--all"], repo.path());
+    assert_cli_success(&out, "log --graph --format=%s --all interleaved");
+    let subjects = i1040_extract_graph_subjects(&out.stdout);
+    assert_eq!(subjects, vec!["M", "B2", "B1", "A2", "A1", "Root"]);
+}
+
+#[test]
+fn log_issue1040_graph_multi_tip_lifo() {
+    use super::{assert_cli_success, run_libra_command};
+
+    let repo = i1040_setup_interleaved_merge_repo();
+    let p = repo.path();
+
+    let out_ab = run_libra_command(&["log", "--graph", "--format=%s", "A2", "B2"], p);
+    assert_cli_success(&out_ab, "log --graph A2 B2");
+    let subjects_ab = i1040_extract_graph_subjects(&out_ab.stdout);
+    assert_eq!(subjects_ab.first().map(String::as_str), Some("B2"));
+
+    let out_ba = run_libra_command(&["log", "--graph", "--format=%s", "B2", "A2"], p);
+    assert_cli_success(&out_ba, "log --graph B2 A2");
+    let subjects_ba = i1040_extract_graph_subjects(&out_ba.stdout);
+    assert_eq!(subjects_ba.first().map(String::as_str), Some("A2"));
+}
+
+#[test]
+fn log_issue1040_graph_skip() {
+    use super::{assert_cli_success, run_libra_command};
+
+    let repo = i1040_setup_interleaved_merge_repo();
+    let out = run_libra_command(
+        &["log", "--graph", "--format=%s", "--skip", "1", "--all"],
+        repo.path(),
+    );
+    assert_cli_success(&out, "log --graph --skip 1 --all");
+    let subjects = i1040_extract_graph_subjects(&out.stdout);
+    assert_eq!(subjects.first().map(String::as_str), Some("B2"));
+}
+
+#[test]
+fn log_issue1040_graph_limit() {
+    use super::{assert_cli_success, run_libra_command};
+
+    let repo = i1040_setup_interleaved_merge_repo();
+    let out = run_libra_command(
+        &["log", "--graph", "--format=%s", "-n", "2", "--all"],
+        repo.path(),
+    );
+    assert_cli_success(&out, "log --graph -n 2 --all");
+    let subjects = i1040_extract_graph_subjects(&out.stdout);
+    assert_eq!(subjects, vec!["M", "B2"]);
+}
+
+/// DIFF-11 (V3 / AC3–AC4; #913): `libra show HEAD` and `libra log -p -1` emit
+/// Git-compatible hunk-header function context (`@@ -4,3 +4,6 @@ C`).
+#[test]
+fn log_p_and_show_emit_hunk_function_context() {
+    use std::process::Command;
+
+    use super::{
+        assert_cli_success, configure_identity_via_cli, init_repo_via_cli, run_libra_command,
+    };
+
+    let extract_hunk_lines = |output: &[u8]| -> Vec<String> {
+        String::from_utf8_lossy(output)
+            .lines()
+            .filter(|line| line.starts_with("@@ "))
+            .map(str::to_string)
+            .collect()
+    };
+
+    let libra_repo = tempfile::tempdir().expect("libra F11 tempdir");
+    let lp = libra_repo.path();
+    init_repo_via_cli(lp);
+    configure_identity_via_cli(lp);
+    std::fs::write(lp.join("file"), "A\nB\nC\nD\nE\nF\n").expect("write libra C1");
+    assert_cli_success(&run_libra_command(&["add", "file"], lp), "libra add C1");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "C1", "--no-verify"], lp),
+        "libra commit C1",
+    );
+    std::fs::write(lp.join("file"), "A\nB\nC\nD\nE\nF\nG\nH\nI\n").expect("write libra C2");
+    assert_cli_success(&run_libra_command(&["add", "file"], lp), "libra add C2");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "C2", "--no-verify"], lp),
+        "libra commit C2",
+    );
+
+    let git_repo = tempfile::tempdir().expect("git F11 tempdir");
+    let gp = git_repo.path();
+    let run_git = |args: &[&str]| -> std::process::Output {
+        Command::new("git")
+            .args(args)
+            .current_dir(gp)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .expect("spawn git")
+    };
+    assert!(run_git(&["init", "-q"]).status.success());
+    assert!(run_git(&["config", "user.name", "T"]).status.success());
+    assert!(run_git(&["config", "user.email", "t@e"]).status.success());
+    std::fs::write(gp.join("file"), "A\nB\nC\nD\nE\nF\n").expect("write git C1");
+    assert!(run_git(&["add", "file"]).status.success());
+    assert!(run_git(&["commit", "-q", "-m", "C1"]).status.success());
+    std::fs::write(gp.join("file"), "A\nB\nC\nD\nE\nF\nG\nH\nI\n").expect("write git C2");
+    assert!(run_git(&["add", "file"]).status.success());
+    assert!(run_git(&["commit", "-q", "-m", "C2"]).status.success());
+
+    // AC3: `libra show HEAD`
+    let g_show = run_git(&["show", "HEAD"]);
+    assert!(g_show.status.success(), "git show HEAD");
+    let l_show = run_libra_command(&["show", "HEAD"], lp);
+    assert_cli_success(&l_show, "DIFF-11 AC3 libra show HEAD");
+    let l_show_hunks = extract_hunk_lines(&l_show.stdout);
+    let g_show_hunks = extract_hunk_lines(&g_show.stdout);
+    assert_eq!(l_show_hunks, vec!["@@ -4,3 +4,6 @@ C".to_string()]);
+    assert_eq!(
+        l_show_hunks, g_show_hunks,
+        "DIFF-11 AC3 show HEAD hunk header must match Git"
+    );
+
+    // AC4: `libra log -p -1`
+    let g_log = run_git(&["log", "-p", "-1"]);
+    assert!(g_log.status.success(), "git log -p -1");
+    let l_log = run_libra_command(&["log", "-p", "-1"], lp);
+    assert_cli_success(&l_log, "DIFF-11 AC4 libra log -p -1");
+    let l_log_hunks = extract_hunk_lines(&l_log.stdout);
+    let g_log_hunks = extract_hunk_lines(&g_log.stdout);
+    assert_eq!(l_log_hunks, vec!["@@ -4,3 +4,6 @@ C".to_string()]);
+    assert_eq!(
+        l_log_hunks, g_log_hunks,
+        "DIFF-11 AC4 log -p -1 hunk header must match Git"
+    );
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Issue #557 (CO-05): Root `-c` compatibility with `log` dual clap parse
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn cfg05_patch_then_no_patch() {
+    let repo = lo_f1_repo();
+    let baseline = run_libra_command(
+        &["log", "-n", "1", "--format=%s", "-p", "--no-patch"],
+        repo.path(),
+    );
+    assert_cli_success(&baseline, "baseline log -p --no-patch");
+
+    let output = run_libra_command(
+        &[
+            "-c",
+            "test.order=1",
+            "log",
+            "-n",
+            "1",
+            "--format=%s",
+            "-p",
+            "--no-patch",
+        ],
+        repo.path(),
+    );
+    assert_cli_success(&output, "root -c + log -p --no-patch");
+    assert_eq!(output.stdout, baseline.stdout);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(stdout.trim(), "fourth");
+    assert!(
+        !stdout.contains("diff --git") && !stdout.contains("@@"),
+        "trailing --no-patch must clear earlier -p: {stdout}"
+    );
+}
+
+#[test]
+fn cfg05_no_patch_then_patch() {
+    let repo = lo_f1_repo();
+    let baseline = run_libra_command(&["log", "-n", "1", "--format=%s", "-s", "-p"], repo.path());
+    assert_cli_success(&baseline, "baseline log -s -p");
+
+    let output = run_libra_command(
+        &[
+            "-ctest.order=1",
+            "log",
+            "-n",
+            "1",
+            "--format=%s",
+            "-s",
+            "-p",
+        ],
+        repo.path(),
+    );
+    assert_cli_success(&output, "joined root -c + log -s -p");
+    assert_eq!(output.stdout, baseline.stdout);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.starts_with("fourth\n"),
+        "expected commit subject first, got: {stdout}"
+    );
+    assert!(
+        stdout.contains("diff --git") && stdout.contains("@@"),
+        "trailing -p after -s must render patch: {stdout}"
+    );
+}
+
+#[test]
+fn cfg05_override_log_conflict() {
+    let repo = lo_f1_repo();
+    let output = run_libra_command(
+        &[
+            "-c",
+            "test.order=1",
+            "log",
+            "-n",
+            "1",
+            "--format=%s",
+            "-s",
+            "--name-only",
+        ],
+        repo.path(),
+    );
+    assert_eq!(output.status.code(), Some(129));
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let expected = format!("fatal: {LO01_REFUSAL_MESSAGE}");
+    assert_eq!(
+        stderr.lines().next(),
+        Some(expected.as_str()),
+        "expected original log conflict message rather than secondary parse error: {stderr}"
+    );
+    assert_eq!(stderr.lines().nth(1), Some("Error-Code: LBR-CLI-002"));
+    assert!(
+        !stderr.contains("failed to recover log option order"),
+        "must not fail secondary clap parse: {stderr}"
+    );
+}
+
+// ============================================================================
+// LSD-12 (#956 / TC-1731, TC-1732): --do-walk and --no-tags last-one-wins
+// ============================================================================
+
+#[test]
+fn log_do_walk_and_no_tags_precedence_tc1731_tc1732() {
+    use std::process::Command;
+
+    let work = tempfile::tempdir().expect("work dir");
+    let repo = work.path().join("libra_repo");
+    let git_repo = work.path().join("git_repo");
+    let home = work.path().join("home");
+    std::fs::create_dir_all(&repo).expect("mkdir libra repo");
+    std::fs::create_dir_all(&git_repo).expect("mkdir git repo");
+    std::fs::create_dir_all(&home).expect("mkdir home");
+
+    assert_cli_success(&run_libra_command(&["init"], &repo), "libra init");
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "user.name", "A"], &repo),
+        "user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "user.email", "a@a"], &repo),
+        "user.email",
+    );
+
+    let git = |args: &[&str], ts: &str| {
+        let mut cmd = Command::new("git");
+        cmd.args(args)
+            .current_dir(&git_repo)
+            .env("HOME", &home)
+            .env("LC_ALL", "C")
+            .env("GIT_AUTHOR_NAME", "A")
+            .env("GIT_AUTHOR_EMAIL", "a@a")
+            .env("GIT_COMMITTER_NAME", "A")
+            .env("GIT_COMMITTER_EMAIL", "a@a")
+            .env("GIT_AUTHOR_DATE", ts)
+            .env("GIT_COMMITTER_DATE", ts);
+        let out = cmd.output().expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out
+    };
+    git(&["init", "-q", "-b", "main"], "1700000000 +0000");
+
+    let mut libra_ids = Vec::new();
+    let mut git_ids = Vec::new();
+    for (idx, ts) in ["1700000000 +0000", "1700001000 +0000", "1700002000 +0000"]
+        .iter()
+        .enumerate()
+    {
+        let msg = format!("c{}", idx + 1);
+        std::fs::write(repo.join("f.txt"), format!("{msg}\n")).expect("write libra f");
+        assert_cli_success(&run_libra_command(&["add", "f.txt"], &repo), "libra add");
+        assert_cli_success(
+            &run_libra_command_with_env(
+                &["commit", "-m", &msg, "--no-verify"],
+                &repo,
+                &[("GIT_AUTHOR_DATE", ts), ("GIT_COMMITTER_DATE", ts)],
+            ),
+            "libra commit",
+        );
+        let head = run_libra_command(&["rev-parse", "HEAD"], &repo);
+        assert_cli_success(&head, "libra rev-parse HEAD");
+        libra_ids.push(String::from_utf8_lossy(&head.stdout).trim().to_string());
+
+        std::fs::write(git_repo.join("f.txt"), format!("{msg}\n")).expect("write git f");
+        git(&["add", "f.txt"], ts);
+        git(&["commit", "-q", "-m", &msg], ts);
+        let ghead = git(&["rev-parse", "HEAD"], ts);
+        git_ids.push(String::from_utf8_lossy(&ghead.stdout).trim().to_string());
+    }
+    let (c1, c2, c3) = (
+        libra_ids[0].clone(),
+        libra_ids[1].clone(),
+        libra_ids[2].clone(),
+    );
+
+    // Nested annotated tag chain: tag2 -> tag1 -> c1, plus lightweight v2 -> c2.
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["tag", "-a", "tag1", &c1, "-m", "t1"],
+            &repo,
+            &[
+                ("GIT_AUTHOR_DATE", "1700003000 +0000"),
+                ("GIT_COMMITTER_DATE", "1700003000 +0000"),
+            ],
+        ),
+        "libra tag1",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["tag", "-a", "tag2", "tag1", "-m", "t2"],
+            &repo,
+            &[
+                ("GIT_AUTHOR_DATE", "1700004000 +0000"),
+                ("GIT_COMMITTER_DATE", "1700004000 +0000"),
+            ],
+        ),
+        "libra tag2",
+    );
+    assert_cli_success(
+        &run_libra_command(&["tag", "v2", &c2], &repo),
+        "libra tag v2",
+    );
+
+    git(
+        &["tag", "-a", "-m", "t1", "tag1", &git_ids[0]],
+        "1700003000 +0000",
+    );
+    git(
+        &["tag", "-a", "-m", "t2", "tag2", "tag1"],
+        "1700004000 +0000",
+    );
+    git(&["tag", "v2", &git_ids[1]], "1700004000 +0000");
+
+    let run_out = |args: &[&str]| {
+        let out = run_libra_command(args, &repo);
+        assert_cli_success(&out, &format!("libra {args:?}"));
+        String::from_utf8_lossy(&out.stdout).to_string()
+    };
+
+    // AC1: --no-walk --do-walk walks full ancestry; --do-walk --no-walk restricts to named commit.
+    assert_eq!(
+        run_out(&["log", "--no-walk", "--do-walk", "--format=%s"]),
+        String::from_utf8_lossy(
+            &git(
+                &["log", "--no-walk", "--do-walk", "--format=%s"],
+                "1700004000 +0000"
+            )
+            .stdout
+        ),
+        "AC1 --no-walk --do-walk must match Git"
+    );
+    assert_eq!(
+        run_out(&["log", "--do-walk", "--no-walk", "--format=%s"]),
+        String::from_utf8_lossy(
+            &git(
+                &["log", "--do-walk", "--no-walk", "--format=%s"],
+                "1700004000 +0000"
+            )
+            .stdout
+        ),
+        "AC1 --do-walk --no-walk must match Git"
+    );
+    assert_eq!(
+        run_out(&[
+            "log",
+            "--no-walk=unsorted",
+            "--no-walk=sorted",
+            "--format=%H",
+            &c1,
+            &c3
+        ]),
+        format!("{c3}\n{c1}\n"),
+        "AC1 repeated --no-walk last-one-wins (sorted)"
+    );
+    assert_eq!(
+        run_out(&[
+            "log",
+            "--no-walk=sorted",
+            "--no-walk=unsorted",
+            "--format=%H",
+            &c1,
+            &c3
+        ]),
+        format!("{c1}\n{c3}\n"),
+        "AC1 repeated --no-walk last-one-wins (unsorted)"
+    );
+
+    // AC2: --tags --no-tags falls back to HEAD; --no-tags --tags=<glob> re-enables tags.
+    assert_eq!(
+        run_out(&["log", "--tags", "--no-tags", "--format=%s"]),
+        "c3\nc2\nc1\n",
+        "AC2 --tags --no-tags falls back to HEAD"
+    );
+    assert_eq!(
+        run_out(&["log", "--no-walk", "--tags", "--no-tags", "--format=%s"]),
+        "c3\n",
+        "AC2 --no-walk --tags --no-tags restricts to HEAD only"
+    );
+    assert_eq!(
+        run_out(&["log", "--no-walk", "--no-tags", "--tags=v*", "--format=%s"]),
+        "c2\n",
+        "AC2 --no-tags --tags=v* re-enables matching tags"
+    );
+
+    // AC3: JSON output honors --no-walk/--do-walk and --tags/--no-tags.
+    let json_walk = run_libra_command(&["--json", "log", "--no-walk", "--do-walk"], &repo);
+    assert_cli_success(&json_walk, "json --no-walk --do-walk");
+    let json_val: serde_json::Value =
+        serde_json::from_slice(&json_walk.stdout).expect("parse json");
+    assert_eq!(
+        json_val["data"]["commits"].as_array().map(Vec::len),
+        Some(3),
+        "AC3 json --no-walk --do-walk walks full ancestry"
+    );
+
+    let json_no_tags = run_libra_command(
+        &["--json", "log", "--no-walk", "--tags", "--no-tags"],
+        &repo,
+    );
+    assert_cli_success(&json_no_tags, "json --no-walk --tags --no-tags");
+    let json_no_tags_val: serde_json::Value =
+        serde_json::from_slice(&json_no_tags.stdout).expect("parse json");
+    assert_eq!(
+        json_no_tags_val["data"]["commits"].as_array().map(Vec::len),
+        Some(1),
+        "AC3 json --no-walk --tags --no-tags returns HEAD only"
+    );
+
+    // AC3: nested annotated tag chain with --no-walk --tags --pretty='%H %d' --decorate=full.
+    let libra_nested = run_out(&[
+        "log",
+        "--no-walk",
+        "--tags",
+        "--pretty=%H %d",
+        "--decorate=full",
+    ]);
+    let git_nested = String::from_utf8_lossy(
+        &git(
+            &[
+                "log",
+                "--no-walk",
+                "--tags",
+                "--pretty=%H %d",
+                "--decorate=full",
+            ],
+            "1700004000 +0000",
+        )
+        .stdout,
+    )
+    .to_string();
+    // Normalize object IDs to logical labels so hashes compare cleanly.
+    let normalize = |text: &str, ids: &[String]| {
+        text.replace(&ids[0], "<C1>")
+            .replace(&ids[1], "<C2>")
+            .replace(&ids[2], "<C3>")
+    };
+    assert_eq!(
+        normalize(&libra_nested, &libra_ids),
+        normalize(&git_nested, &git_ids),
+        "AC3 nested annotated tag chain --no-walk --tags --pretty='%H %d' --decorate=full must match Git"
+    );
+}
+
+// ============================================================================
+// LSD-13 (#957 / TC-1733): full Git human/relative date branches for %ah/%ch/--date=human
+// ============================================================================
+
+#[test]
+fn log_pretty_date_placeholders_and_human_date_tc1733() {
+    use std::process::Command;
+
+    use chrono::Timelike;
+
+    let work = tempfile::tempdir().expect("work dir");
+    let repo = work.path().join("libra_repo");
+    let git_repo = work.path().join("git_repo");
+    let home = work.path().join("home");
+    std::fs::create_dir_all(&repo).expect("mkdir libra repo");
+    std::fs::create_dir_all(&git_repo).expect("mkdir git repo");
+    std::fs::create_dir_all(&home).expect("mkdir home");
+
+    // Pick a TZ whose local wall clock is safely between 04:00 and 22:59 so
+    // same-day offsets (-13m, -2h, +120s) never straddle local midnight.
+    let now_utc = chrono::Utc::now();
+    let tz_env = if (4..=22).contains(&now_utc.hour()) {
+        "UTC"
+    } else {
+        "CST-8"
+    };
+    let now = now_utc.timestamp();
+
+    assert_cli_success(&run_libra_command(&["init"], &repo), "libra init");
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "user.name", "A"], &repo),
+        "user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "user.email", "a@a"], &repo),
+        "user.email",
+    );
+
+    let run_git = |args: &[&str], author_date: &str, committer_date: &str| {
+        let mut cmd = Command::new("git");
+        cmd.args(args)
+            .current_dir(&git_repo)
+            .env("HOME", &home)
+            .env("LC_ALL", "C")
+            .env("TZ", tz_env)
+            .env("GIT_AUTHOR_NAME", "A")
+            .env("GIT_AUTHOR_EMAIL", "a@a")
+            .env("GIT_COMMITTER_NAME", "A")
+            .env("GIT_COMMITTER_EMAIL", "a@a")
+            .env("GIT_AUTHOR_DATE", author_date)
+            .env("GIT_COMMITTER_DATE", committer_date);
+        let out = cmd.output().expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).to_string()
+    };
+
+    run_git(
+        &["init", "-q", "-b", "main"],
+        "1700000000 +0000",
+        "1700000000 +0000",
+    );
+
+    // Timestamps spaced cleanly away from rounding thresholds:
+    // 1. Multi-year old with single-digit day & non-UTC offset
+    // 2. Same year, outside 5-day window (6 days ago if day-of-year >= 10, else +6 days)
+    // 3. Recent 2 days ago in non-UTC offset (-0500)
+    // 4. Recent 2 hours ago (110m -> "2 hours ago", 20m margin to next threshold)
+    // 5. Recent 13 minutes ago (760s sampled right before the commit -> "13 minutes ago", ~49s margin)
+    // 6. Future same-day (+120s sampled right before the commit -> "in the future")
+    let local_tz = if tz_env == "UTC" { "+0000" } else { "+0800" };
+    let same_year_other_day = if chrono::Datelike::ordinal(&now_utc) >= 10 {
+        now - 6 * 86_400
+    } else {
+        now + 6 * 86_400
+    };
+    let mut cases = vec![
+        (
+            "old-year",
+            "1599134400 +0200".to_string(),
+            "1700000000 -0330".to_string(),
+        ),
+        (
+            "same-year-far",
+            format!("{same_year_other_day} {local_tz}"),
+            format!("{same_year_other_day} +0500"),
+        ),
+        (
+            "two-days-diff-tz",
+            format!("{} -0500", now - 2 * 86_400),
+            format!("{} {local_tz}", now - 2 * 86_400),
+        ),
+        (
+            "two-hours-ago",
+            format!("{} {local_tz}", now - 110 * 60),
+            format!("{} {local_tz}", now - 110 * 60),
+        ),
+    ];
+
+    let commit_pair = |label: &str, author_date: &str, committer_date: &str| {
+        std::fs::write(repo.join("f.txt"), format!("{label}\n")).expect("write libra f");
+        assert_cli_success(&run_libra_command(&["add", "f.txt"], &repo), "libra add");
+        assert_cli_success(
+            &run_libra_command_with_env(
+                &["commit", "-m", label, "--no-verify"],
+                &repo,
+                &[
+                    ("TZ", tz_env),
+                    ("GIT_AUTHOR_DATE", author_date),
+                    ("GIT_COMMITTER_DATE", committer_date),
+                ],
+            ),
+            "libra commit",
+        );
+
+        std::fs::write(git_repo.join("f.txt"), format!("{label}\n")).expect("write git f");
+        run_git(&["add", "f.txt"], author_date, committer_date);
+        run_git(&["commit", "-q", "-m", label], author_date, committer_date);
+    };
+
+    for (label, author_date, committer_date) in &cases {
+        commit_pair(label, author_date, committer_date);
+    }
+    // Sample wall clock after earlier commits so slow CI subprocess startup does
+    // not push "13 minutes ago" (threshold 810s) to "14 minutes ago".
+    let now_recent = chrono::Utc::now().timestamp();
+    cases.push((
+        "thirteen-min-ago",
+        format!("{} {local_tz}", now_recent - 13 * 60 + 20),
+        format!("{} {local_tz}", now_recent - 13 * 60 + 20),
+    ));
+    cases.push((
+        "future-same-day",
+        format!("{} {local_tz}", now_recent + 120),
+        format!("{} {local_tz}", now_recent + 120),
+    ));
+    for (label, author_date, committer_date) in &cases[4..] {
+        commit_pair(label, author_date, committer_date);
+    }
+
+    let libra_log = |args: &[&str]| {
+        let out = run_libra_command_with_env(args, &repo, &[("TZ", tz_env)]);
+        assert_cli_success(&out, &format!("libra {args:?}"));
+        String::from_utf8_lossy(&out.stdout).to_string()
+    };
+
+    // AC1 & AC2: fixed placeholders %as/%cs/%ai/%ci/%ah/%ch ignore --date=raw and match Git byte-for-byte.
+    let fixed_fmt = "--format=%s|%as|%cs|%ai|%ci|%ah|%ch";
+    let libra_fixed = libra_log(&["log", "--date=raw", fixed_fmt]);
+    let git_fixed = run_git(
+        &["log", "--date=raw", fixed_fmt],
+        "1700000000 +0000",
+        "1700000000 +0000",
+    );
+    assert_eq!(
+        libra_fixed, git_fixed,
+        "AC1/AC2 fixed date tokens under --date=raw must match Git"
+    );
+    assert!(
+        libra_fixed.contains("thirteen-min-ago|") && libra_fixed.contains("|13 minutes ago|"),
+        "expected relative '13 minutes ago' branch in %ah/%ch: {libra_fixed}"
+    );
+    assert!(
+        libra_fixed.contains("two-hours-ago|") && libra_fixed.contains("|2 hours ago|"),
+        "expected relative '2 hours ago' branch in %ah/%ch: {libra_fixed}"
+    );
+    assert!(
+        libra_fixed.contains("future-same-day|") && libra_fixed.contains("|in the future|"),
+        "expected 'in the future' branch in %ah/%ch: {libra_fixed}"
+    );
+    assert!(
+        libra_fixed.contains("Sep 3 2020"),
+        "expected unpadded single-digit day 'Sep 3 2020': {libra_fixed}"
+    );
+
+    // AC2: %ad/%cd honor --date=short|iso|human and match Git byte-for-byte.
+    for mode in ["short", "iso", "human"] {
+        let date_flag = format!("--date={mode}");
+        let libra_out = libra_log(&["log", &date_flag, "--format=%s|%ad|%cd"]);
+        let git_out = run_git(
+            &["log", &date_flag, "--format=%s|%ad|%cd"],
+            "1700000000 +0000",
+            "1700000000 +0000",
+        );
+        assert_eq!(
+            libra_out, git_out,
+            "AC2 %ad/%cd with {date_flag} must match Git"
+        );
+    }
+
+    // AC2: --pretty=reference matches tformat:%h (%s, %as) (t4205#106).
+    let ref_out = libra_log(&["log", "--pretty=reference"]);
+    let tfmt_out = libra_log(&["log", "--pretty=tformat:%h (%s, %as)"]);
+    assert_eq!(ref_out, tfmt_out, "AC2 --pretty=reference parity");
+}
+
+// ============================================================================
+// LSD-17 (#962 / TC-1737): --follow/--no-follow last-one-wins & exit-128
+// ============================================================================
+
+#[test]
+fn log_follow_no_follow_last_wins_and_exit_128_tc1737() {
+    let work = tempfile::tempdir().expect("work dir");
+    let repo = work.path().join("r");
+    std::fs::create_dir_all(&repo).expect("mkdir repo");
+    assert_cli_success(&run_libra_command(&["init"], &repo), "init");
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "user.name", "t"], &repo),
+        "user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "user.email", "t@t"], &repo),
+        "user.email",
+    );
+
+    std::fs::write(repo.join("a.c"), "int main() {\n  return 0;\n}\n").expect("write a.c");
+    assert_cli_success(&run_libra_command(&["add", "a.c"], &repo), "add a.c");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c1", "--no-verify"], &repo),
+        "commit c1",
+    );
+    assert_cli_success(
+        &run_libra_command(&["mv", "a.c", "b.c"], &repo),
+        "mv a.c b.c",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c2", "--no-verify"], &repo),
+        "commit c2",
+    );
+    std::fs::write(repo.join("b.c"), "int main() {\n  return 1;\n}\n").expect("edit b.c");
+    assert_cli_success(&run_libra_command(&["add", "b.c"], &repo), "add b.c");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c3", "--no-verify"], &repo),
+        "commit c3",
+    );
+
+    let out = |args: &[&str]| {
+        let res = run_libra_command(args, &repo);
+        assert_cli_success(&res, &format!("libra {args:?}"));
+        String::from_utf8_lossy(&res.stdout).to_string()
+    };
+
+    // AC1: --follow --no-follow cancels --follow (stops at rename commit c2).
+    assert_eq!(
+        out(&["log", "--follow", "--no-follow", "--format=%s", "--", "b.c"]),
+        "c3\nc2\n",
+        "AC1 --follow --no-follow must stop at rename"
+    );
+    // AC1: --follow --no-follow with zero pathspecs succeeds (no clap conflict, no pathspec error).
+    assert_eq!(
+        out(&["log", "--follow", "--no-follow", "--format=%s"]),
+        "c3\nc2\nc1\n",
+        "AC1 --follow --no-follow with no pathspec must succeed"
+    );
+    // AC1: --no-follow --follow re-enables rename following across c1.
+    assert_eq!(
+        out(&["log", "--no-follow", "--follow", "--format=%s", "--", "b.c"]),
+        "c3\nc2\nc1\n",
+        "AC1 --no-follow --follow must follow across rename"
+    );
+
+    // AC2: --follow with 0 paths, 2 paths, or -L exits 128 with Git wording.
+    for bad in [
+        vec!["log", "--follow"],
+        vec!["log", "--follow", "--", "a.c", "b.c"],
+        vec!["log", "-L1,1:b.c", "--follow"],
+        vec!["log", "--follow", "-L1,1:b.c"],
+        vec!["log", "--no-follow", "--follow"],
+    ] {
+        let res = run_libra_command(&bad, &repo);
+        assert_eq!(
+            res.status.code(),
+            Some(128),
+            "AC2 {bad:?} must exit 128: {}",
+            String::from_utf8_lossy(&res.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&res.stderr);
+        assert!(
+            stderr.contains("fatal: --follow requires exactly one pathspec"),
+            "AC2 {bad:?} stderr: {stderr}"
+        );
+    }
+
+    // AC3: log.follow=true enables following, overridden by --no-follow; deprecated --follow=<FILE> works.
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "log.follow", "true"], &repo),
+        "set log.follow=true",
+    );
+    assert_eq!(
+        out(&["log", "--format=%s", "--", "b.c"]),
+        "c3\nc2\nc1\n",
+        "AC3 log.follow=true follows renames"
+    );
+    assert_eq!(
+        out(&["log", "--no-follow", "--format=%s", "--", "b.c"]),
+        "c3\nc2\n",
+        "AC3 --no-follow overrides log.follow=true"
+    );
+    assert_eq!(
+        out(&["log", "--follow=b.c", "--format=%s"]),
+        "c3\nc2\nc1\n",
+        "AC3 deprecated --follow=<FILE> still works"
+    );
+}
+
+// ============================================================================
+// LSD-18 (#963 / TC-1745): --output=<file> interaction with -q/--quiet
+// ============================================================================
+
+#[test]
+fn log_output_with_quiet_matches_git_tc1745() {
+    use std::process::Command;
+
+    let work = tempfile::tempdir().expect("work dir");
+    let repo = work.path().join("libra_repo");
+    let git_repo = work.path().join("git_repo");
+    let home = work.path().join("home");
+    std::fs::create_dir_all(&repo).expect("mkdir libra repo");
+    std::fs::create_dir_all(&git_repo).expect("mkdir git repo");
+    std::fs::create_dir_all(&home).expect("mkdir home");
+
+    assert_cli_success(&run_libra_command(&["init"], &repo), "libra init");
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "user.name", "A"], &repo),
+        "user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "user.email", "a@a"], &repo),
+        "user.email",
+    );
+
+    let git = |args: &[&str]| {
+        let mut cmd = Command::new("git");
+        cmd.args(args)
+            .current_dir(&git_repo)
+            .env("HOME", &home)
+            .env("LC_ALL", "C")
+            .env("TZ", "UTC")
+            .env("GIT_AUTHOR_NAME", "A")
+            .env("GIT_AUTHOR_EMAIL", "a@a")
+            .env("GIT_COMMITTER_NAME", "A")
+            .env("GIT_COMMITTER_EMAIL", "a@a")
+            .env("GIT_AUTHOR_DATE", "1700000000 +0000")
+            .env("GIT_COMMITTER_DATE", "1700000000 +0000");
+        let out = cmd.output().expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out
+    };
+    git(&["init", "-q", "-b", "main"]);
+
+    let v1 = "int main() {\n    return 0;\n}\n";
+    let v2 = "int main() {\n    return 1;\n}\n";
+    for (content, msg) in [(v1, "init"), (v2, "edit")] {
+        std::fs::write(repo.join("b.c"), content).expect("write libra b.c");
+        assert_cli_success(&run_libra_command(&["add", "b.c"], &repo), "libra add");
+        assert_cli_success(
+            &run_libra_command_with_env(
+                &["commit", "-m", msg, "--no-verify"],
+                &repo,
+                &[
+                    ("GIT_AUTHOR_DATE", "1700000000 +0000"),
+                    ("GIT_COMMITTER_DATE", "1700000000 +0000"),
+                ],
+            ),
+            "libra commit",
+        );
+
+        std::fs::write(git_repo.join("b.c"), content).expect("write git b.c");
+        git(&["add", "b.c"]);
+        git(&["commit", "-q", "-m", msg]);
+    }
+
+    // AC1: -q --output=out.txt and --quiet --output=out.txt write headers only and empty stdout.
+    std::fs::write(repo.join("out.txt"), "stale content\n").expect("seed out.txt");
+    let q_out = run_libra_command(&["log", "-q", "--format=%s", "--output=out.txt"], &repo);
+    assert_cli_success(&q_out, "libra log -q --output=out.txt");
+    assert!(q_out.stdout.is_empty(), "AC1 stdout must be empty");
+
+    let git_q = git(&["log", "-q", "--format=%s", "--output=out.txt"]);
+    assert!(git_q.stdout.is_empty());
+    assert_eq!(
+        std::fs::read_to_string(repo.join("out.txt")).expect("read libra out.txt"),
+        std::fs::read_to_string(git_repo.join("out.txt")).expect("read git out.txt"),
+        "AC1 log -q --output must match Git"
+    );
+
+    let quiet_out = run_libra_command(
+        &["log", "--quiet", "--format=%s", "--output=out_quiet.txt"],
+        &repo,
+    );
+    assert_cli_success(&quiet_out, "libra log --quiet --output=out_quiet.txt");
+    assert!(quiet_out.stdout.is_empty());
+    assert_eq!(
+        std::fs::read_to_string(repo.join("out_quiet.txt")).expect("read out_quiet.txt"),
+        "edit\ninit\n"
+    );
+
+    // AC1: -p -q --output=out_pq.txt suppresses patch output and writes commit headers only.
+    let pq_out = run_libra_command(
+        &["log", "-p", "-q", "--format=%s", "--output=out_pq.txt"],
+        &repo,
+    );
+    assert_cli_success(&pq_out, "libra log -p -q --output=out_pq.txt");
+    assert!(pq_out.stdout.is_empty());
+    let pq_content = std::fs::read_to_string(repo.join("out_pq.txt")).expect("read out_pq.txt");
+    assert_eq!(pq_content, "edit\ninit\n", "AC1 -p -q must suppress patch");
+
+    // Step 2: -q -p --output=out_qp.txt allows later -p to re-enable patch.
+    let qp_out = run_libra_command(
+        &["log", "-q", "-p", "--format=%s", "--output=out_qp.txt"],
+        &repo,
+    );
+    assert_cli_success(&qp_out, "libra log -q -p --output=out_qp.txt");
+    assert!(qp_out.stdout.is_empty());
+    let qp_content = std::fs::read_to_string(repo.join("out_qp.txt")).expect("read out_qp.txt");
+    assert!(
+        qp_content.contains("diff --git a/b.c b/b.c"),
+        "later -p after -q should emit patch: {qp_content}"
+    );
+
+    // AC2: invalid targets fail with the same LBR-IO-002 diagnostic under -q.
+    let bad_dir = run_libra_command(&["log", "-q", "--output=nonexistent/dir/out.txt"], &repo);
+    assert!(!bad_dir.status.success(), "AC2 unwritable parent must fail");
+    assert!(
+        String::from_utf8_lossy(&bad_dir.stderr).contains("LBR-IO-002"),
+        "AC2 unwritable parent code: {}",
+        String::from_utf8_lossy(&bad_dir.stderr)
+    );
+
+    let bad_meta = run_libra_command(&["log", "-q", "--output=.libra/out.txt"], &repo);
+    assert!(!bad_meta.status.success(), "AC2 .libra target must fail");
+    assert!(
+        String::from_utf8_lossy(&bad_meta.stderr).contains("LBR-IO-002"),
+        "AC2 .libra target code: {}",
+        String::from_utf8_lossy(&bad_meta.stderr)
+    );
+
+    std::fs::create_dir_all(repo.join("sub_dir")).expect("mkdir sub_dir");
+    let bad_is_dir = run_libra_command(&["log", "-q", "--output=sub_dir"], &repo);
+    assert!(
+        !bad_is_dir.status.success(),
+        "AC2 directory target must fail"
+    );
+    assert!(
+        String::from_utf8_lossy(&bad_is_dir.stderr).contains("LBR-IO-002"),
+        "AC2 directory target code: {}",
+        String::from_utf8_lossy(&bad_is_dir.stderr)
+    );
+
+    // AC3: root global `libra --quiet log` without --output remains silent.
+    let global_quiet = run_libra_command(&["--quiet", "log", "--format=%s"], &repo);
+    assert_cli_success(&global_quiet, "libra --quiet log");
+    assert!(
+        global_quiet.stdout.is_empty(),
+        "AC3 root --quiet log without --output must keep stdout empty"
+    );
+
+    // AC4: log --output=line.log -L :main:b.c writes line-log output with empty stdout.
+    let line_out = run_libra_command(
+        &["log", "--output=line.log", "-L", ":main:b.c", "--format=%s"],
+        &repo,
+    );
+    assert_cli_success(&line_out, "libra log --output=line.log -L :main:b.c");
+    assert!(line_out.stdout.is_empty(), "AC4 stdout must be empty");
+    let line_content = std::fs::read_to_string(repo.join("line.log")).expect("read line.log");
+    assert!(
+        line_content.contains("edit")
+            && line_content.contains("diff --git a/b.c b/b.c")
+            && line_content.contains("+    return 1;"),
+        "AC4 line-log file contents: {line_content}"
+    );
+}
+
+// ============================================================================
+// LSD-20 (#965 / TC-1760): --since/--after & --until/--before last-one-wins + -L
+// ============================================================================
+
+#[test]
+fn log_since_after_until_before_last_wins_and_line_log_tc1760() {
+    use std::process::Command;
+
+    let work = tempfile::tempdir().expect("work dir");
+    let repo = work.path().join("libra_repo");
+    let git_repo = work.path().join("git_repo");
+    let home = work.path().join("home");
+    std::fs::create_dir_all(&repo).expect("mkdir libra repo");
+    std::fs::create_dir_all(&git_repo).expect("mkdir git repo");
+    std::fs::create_dir_all(&home).expect("mkdir home");
+
+    assert_cli_success(&run_libra_command(&["init"], &repo), "libra init");
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "user.name", "A"], &repo),
+        "user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "user.email", "a@a"], &repo),
+        "user.email",
+    );
+
+    let git = |args: &[&str], ts: &str| {
+        let mut cmd = Command::new("git");
+        cmd.args(args)
+            .current_dir(&git_repo)
+            .env("HOME", &home)
+            .env("LC_ALL", "C")
+            .env("TZ", "UTC")
+            .env("GIT_AUTHOR_NAME", "A")
+            .env("GIT_AUTHOR_EMAIL", "a@a")
+            .env("GIT_COMMITTER_NAME", "A")
+            .env("GIT_COMMITTER_EMAIL", "a@a")
+            .env("GIT_AUTHOR_DATE", ts)
+            .env("GIT_COMMITTER_DATE", ts);
+        let out = cmd.output().expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).to_string()
+    };
+    git(&["init", "-q", "-b", "main"], "1700000000 +0000");
+
+    let commits = [
+        (
+            "c1",
+            "1700000000 +0000",
+            "int func1() {\n    return 1;\n}\n\nint func2() {\n    return 10;\n}\n",
+        ),
+        (
+            "c2",
+            "1700003600 +0000",
+            "int func1() {\n    return 1;\n}\n\nint func2() {\n    return 20;\n}\n",
+        ),
+        (
+            "c3",
+            "1700007200 +0000",
+            "int func1() {\n    return 2;\n}\n\nint func2() {\n    return 30;\n}\n",
+        ),
+    ];
+
+    for (msg, ts, body) in commits {
+        std::fs::write(repo.join("file.c"), body).expect("write libra file.c");
+        assert_cli_success(&run_libra_command(&["add", "file.c"], &repo), "libra add");
+        assert_cli_success(
+            &run_libra_command_with_env(
+                &["commit", "-m", msg, "--no-verify"],
+                &repo,
+                &[("GIT_AUTHOR_DATE", ts), ("GIT_COMMITTER_DATE", ts)],
+            ),
+            "libra commit",
+        );
+
+        std::fs::write(git_repo.join("file.c"), body).expect("write git file.c");
+        git(&["add", "file.c"], ts);
+        git(&["commit", "-q", "-m", msg], ts);
+    }
+
+    let libra_out = |args: &[&str]| {
+        let out = run_libra_command(args, &repo);
+        assert_cli_success(&out, &format!("libra {args:?}"));
+        String::from_utf8_lossy(&out.stdout).to_string()
+    };
+
+    // AC1: combining --since/--after and --until/--before resolves last-one-wins matching Git.
+    for args in [
+        vec![
+            "log",
+            "--format=%s",
+            "--since=1700003600",
+            "--after=1700000000",
+        ],
+        vec![
+            "log",
+            "--format=%s",
+            "--after=1700000000",
+            "--since=1700003600",
+        ],
+        vec![
+            "log",
+            "--format=%s",
+            "--until=1700000000",
+            "--before=1700003600",
+        ],
+        vec![
+            "log",
+            "--format=%s",
+            "--before=1700003600",
+            "--until=1700000000",
+        ],
+        vec!["log", "--format=%s", "--before=1700003600 +0500"],
+        vec!["log", "--format=%s", "--before=@1700003600"],
+        vec![
+            "log",
+            "--format=%s",
+            "--before=Tue, 14 Nov 2023 23:13:20 +0000",
+        ],
+    ] {
+        assert_eq!(
+            libra_out(&args),
+            git(&args, "1700007200 +0000"),
+            "AC1 {args:?} must match Git"
+        );
+    }
+
+    // AC2: invalid dates on all four spellings fail with 'invalid date format'.
+    for flag in [
+        "--since=not-a-date",
+        "--after=not-a-date",
+        "--until=not-a-date",
+        "--before=not-a-date",
+    ] {
+        let res = run_libra_command(&["log", flag], &repo);
+        assert_eq!(res.status.code(), Some(129), "AC2 {flag} exit code");
+        let stderr = String::from_utf8_lossy(&res.stderr);
+        assert!(
+            stderr.contains("invalid date format"),
+            "AC2 {flag} stderr must contain 'invalid date format': {stderr}"
+        );
+    }
+
+    // AC3: -L:func2:file.c --before=<ts> --no-patch --format=%h (TC-1760 / t4211#54).
+    let libra_line_before = libra_out(&[
+        "log",
+        "--format=%s",
+        "--no-patch",
+        "-L:func2:file.c",
+        "--before=1700003600",
+    ]);
+    let git_line_before = git(
+        &[
+            "log",
+            "--format=%s",
+            "--no-patch",
+            "-L:func2:file.c",
+            "--before=1700003600",
+        ],
+        "1700007200 +0000",
+    );
+    assert_eq!(
+        libra_line_before, git_line_before,
+        "AC3 -L:func2:file.c --before=<ts> must match Git"
+    );
+    let libra_short_hashes = libra_out(&[
+        "log",
+        "--format=%h",
+        "--no-patch",
+        "-L:func2:file.c",
+        "--before=1700003600",
+    ]);
+    assert_eq!(
+        libra_short_hashes.lines().count(),
+        2,
+        "AC3 expected 2 abbreviated hashes for c2 and c1: {libra_short_hashes}"
+    );
+}
+
+/// Wave AB Codex Round 1 P1: a symlinked parent pointing into `.libra/` must
+/// not bypass the metadata-directory guard in `log --output=<path>`.
+#[cfg(unix)]
+#[test]
+fn log_output_rejects_symlinked_parent_pointing_into_metadata_dir() {
+    let repo = tempdir().expect("tempdir");
+    let p = repo.path();
+    init_repo_via_cli(p);
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Log Guard"], p),
+        "user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "log@example.com"], p),
+        "user.email",
+    );
+    fs::write(p.join("a.txt"), "hello\n").expect("write a.txt");
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], p), "add a.txt");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "initial", "--no-verify"], p),
+        "commit initial",
+    );
+
+    std::os::unix::fs::symlink(".libra", p.join("alias")).expect("symlink alias -> .libra");
+    let index_path = p.join(".libra/index");
+    let index_before = fs::read(&index_path).expect("read .libra/index before");
+
+    // 1. Existing single-link metadata file via symlinked parent must fail without truncation.
+    let existing = run_libra_command(&["log", "-q", "--output=alias/index"], p);
+    assert!(
+        !existing.status.success(),
+        "log --output=alias/index must fail closed"
+    );
+    let existing_err = String::from_utf8_lossy(&existing.stderr);
+    assert!(
+        existing_err.contains("LBR-IO-002") && existing_err.contains("metadata directory"),
+        "expected metadata guard error for alias/index: {existing_err}"
+    );
+    assert_eq!(
+        fs::read(&index_path).expect("read .libra/index after"),
+        index_before,
+        ".libra/index must not be truncated"
+    );
+
+    // 2. Non-existent file beneath symlinked parent must fail without creating it.
+    let created = run_libra_command(&["log", "--output=alias/new-file.log"], p);
+    assert!(
+        !created.status.success(),
+        "log --output=alias/new-file.log must fail closed"
+    );
+    let created_err = String::from_utf8_lossy(&created.stderr);
+    assert!(
+        created_err.contains("LBR-IO-002") && created_err.contains("metadata directory"),
+        "expected metadata guard error for alias/new-file.log: {created_err}"
+    );
+    assert!(
+        !p.join(".libra/new-file.log").exists(),
+        ".libra/new-file.log must not be created"
+    );
+}
+
+/// Wave AB Codex Round 2 P1: `inode_reachable_from` must follow symlinked
+/// directories inside `.libra/` (with cycle safety) and fail closed whenever
+/// metadata directory traversal encounters an unreadable entry.
+#[cfg(unix)]
+#[test]
+fn log_output_inode_guard_follows_symlinked_metadata_dirs_and_fails_closed() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let repo = tempdir().expect("tempdir");
+    let p = repo.path();
+    init_repo_via_cli(p);
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Log Guard"], p),
+        "user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "log@example.com"], p),
+        "user.email",
+    );
+    fs::write(p.join("a.txt"), "hello\n").expect("write a.txt");
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], p), "add a.txt");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "initial", "--no-verify"], p),
+        "commit initial",
+    );
+
+    // 1. Symlinked directory inside `.libra/` (plus a self-cycle to verify
+    //    termination) pointing to an external directory containing a file
+    //    hard-linked to the `--output` target must refuse without truncation.
+    let ext_dir = tempdir().expect("external dir");
+    let protected_file = ext_dir.path().join("protected.dat");
+    fs::write(&protected_file, "keep-me-intact\n").expect("write protected.dat");
+    let hardlink_out = p.join("outside-hardlink.log");
+    fs::hard_link(&protected_file, &hardlink_out).expect("hard_link protected.dat");
+    std::os::unix::fs::symlink(ext_dir.path(), p.join(".libra/ext-link"))
+        .expect("symlink .libra/ext-link");
+    std::os::unix::fs::symlink(p.join(".libra"), p.join(".libra/self-cycle"))
+        .expect("symlink .libra/self-cycle");
+
+    let symdir_res = run_libra_command(&["log", "-q", "--output=outside-hardlink.log"], p);
+    assert!(
+        !symdir_res.status.success(),
+        "log --output targeting hardlink reachable through symlinked dir in .libra must fail"
+    );
+    assert_eq!(
+        fs::read_to_string(&protected_file).expect("read protected.dat after"),
+        "keep-me-intact\n",
+        "protected file must not be truncated"
+    );
+
+    // Remove the symlinked dir so a clean normal output works when metadata is readable.
+    fs::remove_file(p.join(".libra/ext-link")).expect("remove ext-link");
+    fs::remove_file(p.join(".libra/self-cycle")).expect("remove self-cycle");
+
+    // 2. Unreadable directory inside `.libra/`:
+    //    - A normal single-link `--output` file does not need a `.libra/` scan
+    //      and succeeds cleanly in O(1).
+    //    - A hard-linked (`nlink > 1`) `--output` file triggers the bounded
+    //      metadata scan and fails closed without truncating.
+    let single_link_file = p.join("single-link-out.log");
+    fs::write(&single_link_file, "stale-single\n").expect("write single-link-out.log");
+    let hardlinked_file = p.join("existing-out.log");
+    fs::write(&hardlinked_file, "original-bytes\n").expect("write existing-out.log");
+    fs::hard_link(&hardlinked_file, p.join("existing-out-twin.log"))
+        .expect("hard_link existing-out.log");
+    let unreadable = p.join(".libra/unreadable-subdir");
+    fs::create_dir(&unreadable).expect("mkdir unreadable-subdir");
+    fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).expect("chmod 000");
+
+    // Only enforce when the OS actually denies reads (e.g. non-root user).
+    let read_blocked = fs::read_dir(&unreadable).is_err();
+    if read_blocked {
+        let single_res =
+            run_libra_command(&["log", "--oneline", "--output=single-link-out.log"], p);
+        let unreadable_res = run_libra_command(&["log", "-q", "--output=existing-out.log"], p);
+        // Restore permissions before assertions so TempDir cleanup always succeeds.
+        let _ = fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o755));
+        assert_cli_success(
+            &single_res,
+            "single-link --output must not scan .libra/ or fail on unrelated unreadable dirs",
+        );
+        assert!(
+            fs::read_to_string(&single_link_file)
+                .expect("read single-link-out.log")
+                .contains("initial"),
+            "single-link --output should have written commit log"
+        );
+        assert!(
+            !unreadable_res.status.success(),
+            "incomplete metadata inode scan for hard-linked target must fail closed"
+        );
+        let stderr = String::from_utf8_lossy(&unreadable_res.stderr);
+        assert!(
+            stderr.contains("LBR-IO-002") && stderr.contains("aliases repository metadata"),
+            "expected fail-closed inode scan diagnostic: {stderr}"
+        );
+        assert_eq!(
+            fs::read_to_string(&hardlinked_file).expect("read existing-out.log after"),
+            "original-bytes\n",
+            "existing hard-linked output file must not be truncated when inode scan fails"
+        );
+    } else {
+        let _ = fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o755));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn log_tty_pty_matches_piped_without_no_pager_tc1730() {
+    use std::{
+        io::Read,
+        os::unix::fs::PermissionsExt,
+        time::{Duration, Instant},
+    };
+
+    use portable_pty::{CommandBuilder, PtySize, native_pty_system};
+
+    use super::{assert_cli_success, run_libra_command};
+
+    let work = tempfile::tempdir().expect("work dir");
+    let repo = work.path().join("r");
+    let home = work.path().join("iso-home");
+    let config_home = home.join(".config");
+    let libra_home = home.join(".libra");
+    let fake_bin = work.path().join("fake-bin");
+    fs::create_dir_all(&repo).expect("mkdir repo");
+    fs::create_dir_all(&config_home).expect("mkdir config_home");
+    fs::create_dir_all(&libra_home).expect("mkdir libra_home");
+    fs::create_dir_all(&fake_bin).expect("mkdir fake-bin");
+
+    super::init_repo_via_cli(&repo);
+    super::configure_identity_via_cli(&repo);
+    for index in 0..3 {
+        let name = format!("f{index}.txt");
+        fs::write(repo.join(&name), format!("line{index}\n")).expect("write");
+        assert_cli_success(&run_libra_command(&["add", &name], &repo), "add");
+        let message = format!("c{index}");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", &message, "--no-verify"], &repo),
+            "commit",
+        );
+    }
+
+    let run_pty = |args: &[&str], extra_env: &[(&str, &str)], path_env: &str| -> Vec<u8> {
+        let pair = native_pty_system()
+            .openpty(PtySize {
+                rows: 24,
+                cols: 80,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .expect("open pty");
+
+        let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_libra"));
+        for arg in args {
+            cmd.arg(arg);
+        }
+        cmd.cwd(&repo);
+        cmd.env_clear();
+        cmd.env("PATH", path_env);
+        cmd.env("HOME", &home);
+        cmd.env("USERPROFILE", &home);
+        cmd.env("XDG_CONFIG_HOME", &config_home);
+        cmd.env("LIBRA_CONFIG_GLOBAL_DB", libra_home.join("config.db"));
+        cmd.env(
+            "LIBRA_CONFIG_SYSTEM_DB",
+            libra_home.join("system-config.db"),
+        );
+        cmd.env("LANG", "C");
+        cmd.env("LC_ALL", "C");
+        cmd.env("TERM", "vt100");
+        if let Ok(backend) = std::env::var("LIBRA_STORAGE_BACKEND") {
+            cmd.env("LIBRA_STORAGE_BACKEND", backend);
+        }
+        // Explicitly do NOT set LIBRA_TEST and do NOT pass --no-pager.
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+
+        let mut child = pair.slave.spawn_command(cmd).expect("spawn under pty");
+        drop(pair.slave);
+
+        let mut reader = pair.master.try_clone_reader().expect("clone pty reader");
+        let reader_thread = std::thread::spawn(move || {
+            let mut out = Vec::new();
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = reader.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                out.extend_from_slice(&buf[..n]);
+            }
+            out
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let status = loop {
+            if let Some(status) = child.try_wait().expect("try_wait") {
+                break status;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "PTY command timed out for args {args:?}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert!(
+            status.success(),
+            "PTY command failed for args {args:?}: {status:?}"
+        );
+        drop(pair.master);
+        reader_thread.join().expect("join pty reader")
+    };
+
+    let to_onlcr = |bytes: &[u8]| -> Vec<u8> {
+        let mut out = Vec::with_capacity(bytes.len() + 16);
+        for &b in bytes {
+            if b == b'\n' {
+                out.push(b'\r');
+            }
+            out.push(b);
+        }
+        out
+    };
+
+    let piped_colored = run_libra_command(&["log", "--color", "--oneline", "--decorate"], &repo);
+    assert_cli_success(&piped_colored, "piped --color --oneline --decorate");
+    let expected_colored_pty = to_onlcr(&piped_colored.stdout);
+
+    let default_path = "/usr/bin:/bin:/usr/sbin:/sbin";
+
+    // AC1: Real PTY (TERM=vt100, without --no-pager, without LIBRA_TEST) with GIT_PAGER=cat
+    // and PAGER=cat matches piped `log --color --oneline --decorate` modulo ONLCR,
+    // with zero stray CR, ESC[m, or ESC[K.
+    for (label, env_vars) in [
+        ("GIT_PAGER=cat", vec![("GIT_PAGER", "cat")]),
+        ("PAGER=cat", vec![("PAGER", "cat")]),
+    ] {
+        let pty_out = run_pty(&["log", "--oneline"], &env_vars, default_path);
+        assert_eq!(
+            pty_out, expected_colored_pty,
+            "{label}: PTY bytes must match piped colored decorated output modulo ONLCR"
+        );
+        assert!(
+            !pty_out.windows(3).any(|w| w == b"\x1b[K"),
+            "{label}: PTY output must not contain ESC[K"
+        );
+    }
+
+    // AC3: `-c core.pager=cat` and persisted `core.pager=""` honor config on both SQLite & Redb.
+    let cli_cfg_pty = run_pty(
+        &["-c", "core.pager=cat", "log", "--oneline"],
+        &[],
+        default_path,
+    );
+    assert_eq!(
+        cli_cfg_pty, expected_colored_pty,
+        "-c core.pager=cat must disable less and match piped output modulo ONLCR"
+    );
+
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "core.pager", ""], &repo),
+        "set core.pager empty",
+    );
+    let empty_cfg_pty = run_pty(&["log", "--oneline"], &[], default_path);
+    assert_eq!(
+        empty_cfg_pty, expected_colored_pty,
+        "core.pager='' must disable pager and match piped output modulo ONLCR"
+    );
+
+    // AC2: `--no-color` and `--color=never` on a real PTY emit zero ESC (0x1b) bytes.
+    for color_args in [
+        &["log", "--oneline", "--no-color"][..],
+        &["log", "--oneline", "--color=never"][..],
+    ] {
+        let pty_plain = run_pty(color_args, &[], default_path);
+        assert!(
+            !pty_plain.contains(&0x1b),
+            "{color_args:?} on PTY must emit zero ESC bytes, got: {:?}",
+            String::from_utf8_lossy(&pty_plain)
+        );
+        assert!(
+            !pty_plain.starts_with(b"\r"),
+            "{color_args:?} on PTY must not emit leading stray CR"
+        );
+    }
+
+    // Remove core.pager so default `less` is resolved, and verify via a fake `less`
+    // in PATH that LESS=FRX and LV=-c are injected when unset.
+    assert_cli_success(
+        &run_libra_command(&["config", "unset", "core.pager"], &repo),
+        "unset core.pager",
+    );
+    let less_env_record = work.path().join("less-env.txt");
+    let fake_less = fake_bin.join("less");
+    fs::write(
+        &fake_less,
+        format!(
+            "#!/bin/sh\nprintf 'LESS=%s LV=%s' \"$LESS\" \"$LV\" > \"{}\"\nexec cat\n",
+            less_env_record.display()
+        ),
+    )
+    .expect("write fake less");
+    fs::set_permissions(&fake_less, fs::Permissions::from_mode(0o755)).expect("chmod fake less");
+    let fake_path = format!("{}:{default_path}", fake_bin.display());
+    let default_less_pty = run_pty(&["log", "--oneline"], &[], &fake_path);
+    assert_eq!(
+        default_less_pty, expected_colored_pty,
+        "default pager path must pass exact colored decorated output through less"
+    );
+    assert_eq!(
+        fs::read_to_string(&less_env_record).expect("read captured LESS/LV"),
+        "LESS=FRX LV=-c",
+        "default less pager must receive LESS=FRX and LV=-c"
+    );
+}
+
+/// CSN-10 (#783): `log --show-signature`, `--no-show-signature` last-flag-wins,
+/// `log.showSignature` config (including invalid bool `LBR-CLI-002`), `--oneline`,
+/// and `--json` signature metadata.
+#[cfg(unix)]
+#[test]
+fn log_show_signature_and_config_toggle() {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::{assert_cli_success, run_libra_command, run_libra_command_with_env};
+
+    let work = tempfile::tempdir().expect("work dir");
+    let repo = work.path().join("repo");
+    fs::create_dir_all(&repo).expect("mkdir repo");
+    super::init_repo_via_cli(&repo);
+    super::configure_identity_via_cli(&repo);
+
+    let fake_gpg = work.path().join("fake-gpg");
+    fs::write(
+        &fake_gpg,
+        "#!/bin/sh\n\
+         case \"$*\" in\n\
+         *--verify*)\n\
+             echo '[GNUPG:] NEWSIG'\n\
+             echo '[GNUPG:] GOODSIG 13B6F51ECDDE430D C O Mitter <committer@example.com>'\n\
+             echo '[GNUPG:] TRUST_ULTIMATE 0 pgp'\n\
+             echo 'gpg: Good signature from \"C O Mitter <committer@example.com>\" [ultimate]' >&2\n\
+             exit 0\n\
+             ;;\n\
+         *)\n\
+             echo '[GNUPG:] SIG_CREATED D 1 2 00 1234567890 13B6F51ECDDE430D' >&2\n\
+             echo '-----BEGIN PGP SIGNATURE-----'\n\
+             echo ''\n\
+             echo 'fake-sig'\n\
+             echo '-----END PGP SIGNATURE-----'\n\
+             exit 0\n\
+             ;;\n\
+         esac\n",
+    )
+    .expect("write fake-gpg");
+    fs::set_permissions(&fake_gpg, fs::Permissions::from_mode(0o755)).expect("chmod fake-gpg");
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "config",
+                "set",
+                "gpg.program",
+                fake_gpg.to_str().expect("utf8"),
+            ],
+            &repo,
+        ),
+        "set gpg.program",
+    );
+
+    assert_cli_success(
+        &run_libra_command(
+            &["commit", "--allow-empty", "--no-verify", "-m", "unsigned-1"],
+            &repo,
+        ),
+        "commit unsigned",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "commit",
+                "-S",
+                "--allow-empty",
+                "--no-verify",
+                "-m",
+                "signed-2",
+            ],
+            &repo,
+        ),
+        "commit signed",
+    );
+
+    let shown = run_libra_command(&["log", "--show-signature"], &repo);
+    assert_cli_success(&shown, "log --show-signature");
+    let shown_str = String::from_utf8_lossy(&shown.stdout);
+    assert!(
+        shown_str
+            .contains("gpg: Good signature from \"C O Mitter <committer@example.com>\" [ultimate]"),
+        "log --show-signature must display GPG output:\n{shown_str}"
+    );
+    // Unsigned parent commit must still appear cleanly without spurious signature lines.
+    assert!(shown_str.contains("unsigned-1"), "{shown_str}");
+
+    // Last flag wins: `--show-signature --no-show-signature` hides; `--no-show-signature --show-signature` shows.
+    let hidden = run_libra_command(&["log", "--show-signature", "--no-show-signature"], &repo);
+    assert_cli_success(&hidden, "log --show-signature --no-show-signature");
+    assert!(
+        !String::from_utf8_lossy(&hidden.stdout).contains("gpg: Good signature"),
+        "--no-show-signature must suppress signature output"
+    );
+
+    let reenabled = run_libra_command(&["log", "--no-show-signature", "--show-signature"], &repo);
+    assert_cli_success(&reenabled, "log --no-show-signature --show-signature");
+    assert!(
+        String::from_utf8_lossy(&reenabled.stdout).contains("gpg: Good signature"),
+        "later --show-signature must re-enable signature output"
+    );
+
+    // `log.showSignature=true` config (SQLite + Redb + `-c`).
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "log.showSignature", "true"], &repo),
+        "set log.showSignature=true",
+    );
+    let via_cfg = run_libra_command(&["log", "-1"], &repo);
+    assert_cli_success(&via_cfg, "log with log.showSignature=true");
+    assert!(
+        String::from_utf8_lossy(&via_cfg.stdout).contains("gpg: Good signature"),
+        "log.showSignature=true must enable signature verification"
+    );
+
+    let override_cfg = run_libra_command(&["log", "-1", "--no-show-signature"], &repo);
+    assert_cli_success(&override_cfg, "log --no-show-signature overrides config");
+    assert!(
+        !String::from_utf8_lossy(&override_cfg.stdout).contains("gpg: Good signature"),
+        "--no-show-signature must override log.showSignature=true"
+    );
+
+    // `--oneline --decorate --show-signature`.
+    let oneline = run_libra_command(
+        &[
+            "log",
+            "-1",
+            "--oneline",
+            "--decorate=short",
+            "--show-signature",
+        ],
+        &repo,
+    );
+    assert_cli_success(&oneline, "log --oneline --decorate --show-signature");
+    let oneline_str = String::from_utf8_lossy(&oneline.stdout);
+    assert!(
+        oneline_str.contains("gpg: Good signature") && oneline_str.contains("signed-2"),
+        "oneline --show-signature output: {oneline_str}"
+    );
+
+    // `--json --show-signature`.
+    let json_out = run_libra_command(&["--json", "log", "-2", "--show-signature"], &repo);
+    assert_cli_success(&json_out, "log --json --show-signature");
+    let json: serde_json::Value = serde_json::from_slice(&json_out.stdout).expect("valid JSON");
+    assert_eq!(json["data"]["commits"][0]["signature"]["status"], "good");
+    assert_eq!(
+        json["data"]["commits"][0]["signature"]["signer"],
+        "C O Mitter <committer@example.com>"
+    );
+    assert_eq!(
+        json["data"]["commits"][1]["signature"]["status"],
+        "unsigned"
+    );
+
+    // Invalid `log.showSignature=bogus` fails closed with `LBR-CLI-002`.
+    let bad =
+        run_libra_command_with_env(&["-c", "log.showSignature=bogus", "log", "-1"], &repo, &[]);
+    assert!(!bad.status.success(), "invalid log.showSignature must fail");
+    assert!(
+        String::from_utf8_lossy(&bad.stderr).contains("LBR-CLI-002"),
+        "expected LBR-CLI-002: {}",
+        String::from_utf8_lossy(&bad.stderr)
+    );
+}
+
+/// LSD-10 (TC-1727 / TC-1728 / t4202#78,#79): hidden ref namespaces via
+/// `update-ref` (`refs/hidden/*`, `refs/rewritten/*`, `refs/prefetch/*`),
+/// `--clear-decorations` CLI ordering (clearing earlier `--decorate-refs` /
+/// `--decorate-refs-exclude` while keeping later filters), and fail-closed
+/// `log.initialDecorationSet` validation.
+#[test]
+fn log_clear_decorations_and_initial_decoration_set_tc1727_tc1728() {
+    use super::{assert_cli_success, run_libra_command};
+
+    let work = tempfile::tempdir().expect("work dir");
+    let repo = work.path().join("r");
+    std::fs::create_dir_all(&repo).expect("mkdir repo");
+    assert_cli_success(&run_libra_command(&["init"], &repo), "init");
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "user.name", "Test"], &repo),
+        "user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "user.email", "test@example.com"], &repo),
+        "user.email",
+    );
+    std::fs::write(repo.join("a.txt"), "one\n").expect("write a");
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], &repo), "add");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c1", "--no-verify"], &repo),
+        "commit c1",
+    );
+    let c1 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], &repo).stdout)
+        .trim()
+        .to_string();
+
+    assert_cli_success(&run_libra_command(&["tag", "v1", &c1], &repo), "tag v1");
+    assert_cli_success(
+        &run_libra_command(&["update-ref", "refs/remotes/origin/main", &c1], &repo),
+        "remote ref",
+    );
+    assert_cli_success(
+        &run_libra_command(&["update-ref", "refs/hidden/one", &c1], &repo),
+        "hidden ref",
+    );
+    assert_cli_success(
+        &run_libra_command(&["update-ref", "refs/rewritten/one", &c1], &repo),
+        "rewritten ref",
+    );
+    assert_cli_success(
+        &run_libra_command(&["update-ref", "refs/prefetch/one", &c1], &repo),
+        "prefetch ref",
+    );
+
+    let line = |args: &[&str]| {
+        let out = run_libra_command(args, &repo);
+        assert_cli_success(&out, &format!("libra {args:?}"));
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+
+    // Default hides refs/hidden/*, refs/rewritten/*, refs/prefetch/* (never
+    // misclassifying them as local branches).
+    assert_eq!(
+        line(&["log", "--decorate=short", "--pretty=tformat:%s%d"]),
+        "c1 (HEAD -> main, tag: v1, origin/main)"
+    );
+
+    // TC-1727: `--clear-decorations` exposes all hidden namespaces in Git's
+    // exact full-refname descending order.
+    let expected_all_short = "c1 (HEAD -> main, tag: v1, refs/rewritten/one, origin/main, refs/prefetch/one, refs/hidden/one)";
+    assert_eq!(
+        line(&[
+            "log",
+            "--decorate=short",
+            "--clear-decorations",
+            "--pretty=tformat:%s%d",
+        ]),
+        expected_all_short
+    );
+    assert_eq!(
+        line(&[
+            "log",
+            "--decorate=full",
+            "--clear-decorations",
+            "--pretty=tformat:%s%d",
+        ]),
+        "c1 (HEAD -> refs/heads/main, tag: refs/tags/v1, refs/rewritten/one, refs/remotes/origin/main, refs/prefetch/one, refs/hidden/one)"
+    );
+
+    // `-c log.initialDecorationSet=all` and `=default` match Git.
+    assert_eq!(
+        line(&[
+            "-c",
+            "log.initialDecorationSet=all",
+            "log",
+            "--decorate=short",
+            "--pretty=tformat:%s%d",
+        ]),
+        expected_all_short
+    );
+    assert_eq!(
+        line(&[
+            "-c",
+            "log.initialDecorationSet=default",
+            "log",
+            "--decorate=short",
+            "--pretty=tformat:%s%d",
+        ]),
+        "c1 (HEAD -> main, tag: v1, origin/main)"
+    );
+
+    // TC-1728: `--clear-decorations` clears earlier `--decorate-refs-exclude`
+    // and `--decorate-refs`, while keeping exclusions given AFTER it AND still
+    // relaxing the default namespace filter.
+    assert_eq!(
+        line(&[
+            "log",
+            "--decorate=short",
+            "--decorate-refs-exclude=refs/tags/*",
+            "--clear-decorations",
+            "--decorate-refs-exclude=refs/hidden/*",
+            "--pretty=tformat:%s%d",
+        ]),
+        "c1 (HEAD -> main, tag: v1, refs/rewritten/one, origin/main, refs/prefetch/one)"
+    );
+    assert_eq!(
+        line(&[
+            "log",
+            "--decorate=short",
+            "--decorate-refs=refs/tags/*",
+            "--clear-decorations",
+            "--pretty=tformat:%s%d",
+        ]),
+        expected_all_short
+    );
+    // Specifying `--decorate-refs-exclude` alone also disables the default
+    // namespace whitelist (matching Git's `set_default_decoration_filter`).
+    assert_eq!(
+        line(&[
+            "log",
+            "--decorate=short",
+            "--decorate-refs-exclude=refs/hidden/*",
+            "--pretty=tformat:%s%d",
+        ]),
+        "c1 (HEAD -> main, tag: v1, refs/rewritten/one, origin/main, refs/prefetch/one)"
+    );
+
+    // `log.excludeDecoration` persists under `--clear-decorations` unless
+    // overridden by a post-clear `--decorate-refs` (verified against Git 2.56.0).
+    assert_eq!(
+        line(&[
+            "-c",
+            "log.excludeDecoration=refs/tags/*",
+            "log",
+            "--decorate=short",
+            "--decorate-refs-exclude=refs/heads/*",
+            "--clear-decorations",
+            "--pretty=tformat:%s%d",
+        ]),
+        "c1 (HEAD -> main, refs/rewritten/one, origin/main, refs/prefetch/one, refs/hidden/one)"
+    );
+    assert_eq!(
+        line(&[
+            "-c",
+            "log.excludeDecoration=refs/tags/*",
+            "log",
+            "--decorate=short",
+            "--clear-decorations",
+            "--decorate-refs=refs/*",
+            "--pretty=tformat:%s%d",
+        ]),
+        "c1 (tag: v1, refs/rewritten/one, origin/main, refs/prefetch/one, refs/hidden/one, main)"
+    );
+
+    // Invalid `log.initialDecorationSet=garbage` fails closed (both `-c` and
+    // persisted repo config, AC3).
+    let bad_cli = run_libra_command(
+        &[
+            "-c",
+            "log.initialDecorationSet=garbage",
+            "log",
+            "--decorate=short",
+        ],
+        &repo,
+    );
+    assert!(
+        !bad_cli.status.success(),
+        "garbage initialDecorationSet must fail"
+    );
+    let bad_stderr = String::from_utf8_lossy(&bad_cli.stderr);
+    assert!(
+        bad_stderr.contains("invalid value for 'log.initialDecorationSet'"),
+        "expected invalid value message: {bad_stderr}"
+    );
+    assert!(
+        bad_stderr.contains("LBR-CLI-002"),
+        "expected LBR-CLI-002: {bad_stderr}"
+    );
+
+    assert_cli_success(
+        &run_libra_command(
+            &["config", "set", "log.initialDecorationSet", "garbage"],
+            &repo,
+        ),
+        "config set garbage",
+    );
+    let bad_cfg = run_libra_command(&["log", "--decorate=short"], &repo);
+    assert!(!bad_cfg.status.success(), "persisted garbage must fail");
+    assert!(
+        String::from_utf8_lossy(&bad_cfg.stderr)
+            .contains("invalid value for 'log.initialDecorationSet'"),
+        "persisted garbage stderr: {}",
+        String::from_utf8_lossy(&bad_cfg.stderr)
+    );
+}
+
+/// LSD-09 (TC-1724 / t4202#72): `--simplify-by-decoration` performs iterative
+/// parent rewriting (retaining undecorated merge commits connecting distinct
+/// decorated branches and collapsing redundant parents), runs BEFORE `-n` /
+/// `--skip`, integrates hidden ref namespaces, and shares behavior with `--json`.
+#[test]
+fn log_simplify_by_decoration_parent_rewriting_and_tc1724() {
+    use super::{assert_cli_success, run_libra_command};
+
+    let work = tempfile::tempdir().expect("work dir");
+    let repo = work.path().join("r");
+    std::fs::create_dir_all(&repo).expect("mkdir repo");
+    assert_cli_success(&run_libra_command(&["init"], &repo), "init");
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "user.name", "Test"], &repo),
+        "user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "user.email", "test@example.com"], &repo),
+        "user.email",
+    );
+
+    let commit = |msg: &str, file: &str, content: &str| {
+        std::fs::write(repo.join(file), content).expect("write");
+        assert_cli_success(&run_libra_command(&["add", file], &repo), "add");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", msg, "--no-verify"], &repo),
+            msg,
+        );
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], &repo).stdout)
+            .trim()
+            .to_string()
+    };
+
+    let root = commit("root", "a", "1\n");
+    let _m1 = commit("m1", "a", "2\n");
+    assert_cli_success(&run_libra_command(&["switch", "-c", "side"], &repo), "side");
+    let side1 = commit("side1", "s", "s1\n");
+    assert_cli_success(
+        &run_libra_command(&["tag", "side-tag", &side1], &repo),
+        "side-tag",
+    );
+    let side2 = commit("side2", "s", "s2\n");
+    assert_cli_success(&run_libra_command(&["switch", "main"], &repo), "main");
+    let m2 = commit("m2", "a", "3\n");
+    assert_cli_success(
+        &run_libra_command(&["tag", "main-tag", &m2], &repo),
+        "main-tag",
+    );
+    let _m3 = commit("m3", "a", "4\n");
+    assert_cli_success(
+        &run_libra_command(
+            &["merge", "--no-ff", "side", "-m", "merge-undecorated"],
+            &repo,
+        ),
+        "merge",
+    );
+    let merge = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], &repo).stdout)
+        .trim()
+        .to_string();
+    assert_cli_success(
+        &run_libra_command(&["branch", "-D", "side"], &repo),
+        "del side",
+    );
+    let tip1 = commit("tip1", "a", "5\n");
+    let tip2 = commit("tip2", "a", "6\n");
+
+    // Seed hidden refs on undecorated commits `tip1` and `side2`.
+    assert_cli_success(
+        &run_libra_command(&["update-ref", "refs/hidden/on-tip1", &tip1], &repo),
+        "hidden tip1",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["update-ref", "refs/prefetch/octopus-side2", &side2],
+            &repo,
+        ),
+        "prefetch side2",
+    );
+
+    let run = |args: &[&str]| {
+        let out = run_libra_command(args, &repo);
+        assert_cli_success(&out, &format!("libra {args:?}"));
+        String::from_utf8_lossy(&out.stdout).to_string()
+    };
+
+    // Undecorated merge connecting two decorated branches (`main-tag` and
+    // `side-tag`) is retained with rewritten parents, and `--parents` / `%P`
+    // show the rewritten parent OIDs.
+    let full_simplified = run(&[
+        "log",
+        "--simplify-by-decoration",
+        "--decorate=short",
+        "--pretty=tformat:%H (%P) %f%d",
+    ]);
+    let expected_lines = [
+        format!("{tip2} ({merge}) tip2 (HEAD -> main)"),
+        format!("{merge} ({m2} {side1}) merge-undecorated"),
+        format!("{side1} ({root}) side1 (tag: side-tag)"),
+        format!("{m2} ({root}) m2 (tag: main-tag)"),
+        format!("{root} () root"),
+    ];
+    let actual_lines: Vec<String> = full_simplified.lines().map(str::to_string).collect();
+    assert_eq!(
+        actual_lines.len(),
+        5,
+        "simplified lines:\n{full_simplified}"
+    );
+    assert_eq!(actual_lines[0], expected_lines[0]);
+    assert_eq!(actual_lines[1], expected_lines[1]);
+    assert_eq!(actual_lines[4], expected_lines[4]);
+    assert!(actual_lines.contains(&expected_lines[2]));
+    assert!(actual_lines.contains(&expected_lines[3]));
+
+    // `-n` and `--skip` slice AFTER simplification (not raw commits!).
+    // There are 9 raw commits, 5 simplified commits; `-n5` must return all 5!
+    let limited = run(&[
+        "log",
+        "-n5",
+        "--simplify-by-decoration",
+        "--decorate=short",
+        "--pretty=tformat:%f%d",
+    ]);
+    assert_eq!(
+        limited.lines().count(),
+        5,
+        "-n5 must return all 5 simplified commits: {limited}"
+    );
+    let skipped = run(&[
+        "log",
+        "--skip=1",
+        "-n2",
+        "--simplify-by-decoration",
+        "--pretty=tformat:%H",
+    ]);
+    let skipped_ids: Vec<&str> = skipped.lines().collect();
+    assert_eq!(skipped_ids.len(), 2);
+    assert_eq!(skipped_ids[0], merge);
+
+    // Restricting decorations to HEAD/main/main-tag leaves only one decorated
+    // branch (`main-tag`), so `merge-undecorated` collapses to `[m2]`
+    // (redundant `root` pruned) and is omitted, rewriting `tip2`'s parent
+    // directly to `m2` (verified against Git 2.56.0).
+    let one_side = run(&[
+        "log",
+        "--simplify-by-decoration",
+        "--decorate=short",
+        "--decorate-refs=HEAD",
+        "--decorate-refs=refs/heads/*",
+        "--decorate-refs=refs/tags/main-tag",
+        "--pretty=tformat:%H (%P) %f%d",
+    ]);
+    assert_eq!(
+        one_side.lines().collect::<Vec<_>>(),
+        vec![
+            format!("{tip2} ({m2}) tip2 (HEAD -> main)"),
+            format!("{m2} ({root}) m2 (tag: main-tag)"),
+            format!("{root} () root"),
+        ]
+    );
+
+    // Passing `--decorate-refs-exclude` alone disables Git's default namespace
+    // whitelist, exposing `refs/hidden/on-tip1` and `refs/prefetch/octopus-side2`
+    // while excluding `side-tag` (verified against Git 2.56.0).
+    let exclude_side_tag = run(&[
+        "log",
+        "--simplify-by-decoration",
+        "--decorate=short",
+        "--decorate-refs-exclude=refs/tags/side-tag",
+        "--pretty=tformat:%H (%P) %f%d",
+    ]);
+    let exclude_lines: Vec<&str> = exclude_side_tag.lines().collect();
+    assert_eq!(
+        exclude_lines.len(),
+        6,
+        "exclude_side_tag:\n{exclude_side_tag}"
+    );
+    assert_eq!(
+        exclude_lines[0],
+        format!("{tip2} ({tip1}) tip2 (HEAD -> main)")
+    );
+    assert_eq!(
+        exclude_lines[1],
+        format!("{tip1} ({merge}) tip1 (refs/hidden/on-tip1)")
+    );
+    assert_eq!(
+        exclude_lines[2],
+        format!("{merge} ({m2} {side2}) merge-undecorated")
+    );
+    assert_eq!(exclude_lines[5], format!("{root} () root"));
+    let middle_two: std::collections::HashSet<&str> = exclude_lines[3..5].iter().copied().collect();
+    assert!(
+        middle_two.contains(format!("{m2} ({root}) m2 (tag: main-tag)").as_str())
+            && middle_two
+                .contains(format!("{side2} ({root}) side2 (refs/prefetch/octopus-side2)").as_str()),
+        "unexpected middle commits: {middle_two:?}"
+    );
+
+    // Hidden refs participate when exposed via `--clear-decorations` while
+    // `--decorate-refs-exclude=*octopus*` excludes `refs/prefetch/octopus-side2`
+    // (TC-1724 / t4202#72 composition).
+    let with_hidden = run(&[
+        "log",
+        "-n6",
+        "--decorate=short",
+        "--pretty=tformat:%f%d",
+        "--clear-decorations",
+        "--decorate-refs-exclude=*octopus*",
+        "--simplify-by-decoration",
+    ]);
+    assert_eq!(
+        with_hidden.lines().count(),
+        6,
+        "hidden tip1 adds 6th simplified commit:\n{with_hidden}"
+    );
+    assert!(
+        with_hidden.contains("tip1 (refs/hidden/on-tip1)"),
+        "expected hidden ref on tip1: {with_hidden}"
+    );
+    assert!(
+        !with_hidden.contains("octopus-side2"),
+        "octopus ref must be excluded: {with_hidden}"
+    );
+
+    // `--json` applies the exact same simplified commits and rewritten parents.
+    let json_out = run_libra_command(
+        &[
+            "--json",
+            "log",
+            "-n5",
+            "--simplify-by-decoration",
+            "--decorate-refs=HEAD",
+            "--decorate-refs=refs/heads/*",
+            "--decorate-refs=refs/tags/main-tag",
+        ],
+        &repo,
+    );
+    assert_cli_success(&json_out, "json simplify-by-decoration");
+    let json: serde_json::Value = serde_json::from_slice(&json_out.stdout).expect("valid json");
+    let json_commits = json["data"]["commits"].as_array().expect("commits array");
+    assert_eq!(json_commits.len(), 3);
+    assert_eq!(json_commits[0]["hash"], tip2);
+    assert_eq!(json_commits[0]["parents"], serde_json::json!([m2]));
+    assert_eq!(json_commits[1]["hash"], m2);
+    assert_eq!(json_commits[1]["parents"], serde_json::json!([root]));
+    assert_eq!(json_commits[2]["hash"], root);
+    assert_eq!(json_commits[2]["parents"], serde_json::json!([]));
+}
+
+/// LSD-14 (TC-1734 / t4207#2): `color.decorate.stash`, `color.decorate.grafted`,
+/// `refs/stash` decoration + `--all` inclusion, `grafted` decoration on shallow
+/// boundary commits, and `replaced` colored with `color.decorate.grafted`.
+#[test]
+fn log_decorate_colors_stash_and_grafted_tc1734() {
+    use super::{assert_cli_success, run_libra_command};
+
+    let work = tempfile::tempdir().expect("work dir");
+    let repo = work.path().join("r");
+    std::fs::create_dir_all(&repo).expect("mkdir repo");
+    assert_cli_success(&run_libra_command(&["init"], &repo), "init");
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "user.name", "Test"], &repo),
+        "user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "user.email", "test@example.com"], &repo),
+        "user.email",
+    );
+
+    std::fs::write(repo.join("a.txt"), "1\n").expect("write 1");
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], &repo), "add 1");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c1", "--no-verify"], &repo),
+        "commit c1",
+    );
+    let c1 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], &repo).stdout)
+        .trim()
+        .to_string();
+
+    std::fs::write(repo.join("a.txt"), "2\n").expect("write 2");
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], &repo), "add 2");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c2", "--no-verify"], &repo),
+        "commit c2",
+    );
+    let c2 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], &repo).stdout)
+        .trim()
+        .to_string();
+
+    assert_cli_success(&run_libra_command(&["tag", "v1", &c2], &repo), "tag v1");
+    assert_cli_success(
+        &run_libra_command(&["update-ref", "refs/remotes/origin/main", &c2], &repo),
+        "remote ref",
+    );
+
+    // Create a stash entry (`refs/stash`) and mark `c1` as a shallow graft boundary.
+    std::fs::write(repo.join("a.txt"), "3\n").expect("modify for stash");
+    assert_cli_success(&run_libra_command(&["stash"], &repo), "stash push");
+    std::fs::write(repo.join(".libra/shallow"), format!("{c1}\n")).expect("write shallow");
+
+    // Default decoration colors: bold magenta (`1;35`) for `refs/stash`, bold
+    // blue (`1;34`) for `grafted`, and `--all` walks the stash commit.
+    let default_out = run_libra_command(
+        &[
+            "log",
+            "--first-parent",
+            "--no-abbrev",
+            "--decorate=short",
+            "--oneline",
+            "--color=always",
+            "--all",
+        ],
+        &repo,
+    );
+    assert_cli_success(&default_out, "default t4207 log");
+    let default_str = String::from_utf8_lossy(&default_out.stdout);
+    assert!(
+        default_str.contains("\x1b[1;35mrefs/stash\x1b[m"),
+        "default stash color must be 1;35: {default_str:?}"
+    );
+    assert!(
+        default_str.contains("\x1b[1;34mgrafted\x1b[m"),
+        "default grafted color must be 1;34: {default_str:?}"
+    );
+
+    // Custom `t/t4207-log-decoration-colors.sh#2` palette.
+    for (k, v) in [
+        ("diff.color.commit", "yellow"),
+        ("color.decorate.branch", "green"),
+        ("color.decorate.remoteBranch", "red"),
+        ("color.decorate.tag", "reverse bold yellow"),
+        ("color.decorate.stash", "magenta"),
+        ("color.decorate.grafted", "black"),
+        ("color.decorate.HEAD", "cyan"),
+    ] {
+        assert_cli_success(
+            &run_libra_command(&["config", "set", k, v], &repo),
+            &format!("config {k}"),
+        );
+    }
+
+    let custom_out = run_libra_command(
+        &[
+            "log",
+            "--first-parent",
+            "--no-abbrev",
+            "--decorate=short",
+            "--oneline",
+            "--color=always",
+            "--all",
+        ],
+        &repo,
+    );
+    assert_cli_success(&custom_out, "custom t4207 log");
+    let custom_str = String::from_utf8_lossy(&custom_out.stdout);
+    let expected_c2_prefix = format!(
+        "\x1b[33m{c2}\x1b[0m\x1b[33m (\x1b[m\x1b[36mHEAD\x1b[m\x1b[33m -> \x1b[m\x1b[32mmain\x1b[m\x1b[33m, \x1b[m\x1b[1;7;33mtag: \x1b[m\x1b[1;7;33mv1\x1b[m\x1b[33m, \x1b[m\x1b[31morigin/main\x1b[m\x1b[33m)\x1b[m c2"
+    );
+    assert!(
+        custom_str.lines().any(|line| line == expected_c2_prefix),
+        "c2 line mismatch:\nexpected: {expected_c2_prefix:?}\nactual:\n{custom_str:?}"
+    );
+    assert!(
+        custom_str.contains("\x1b[33m (\x1b[m\x1b[35mrefs/stash\x1b[m\x1b[33m)\x1b[m"),
+        "custom stash color must be 35: {custom_str:?}"
+    );
+    let expected_c1 =
+        format!("\x1b[33m{c1}\x1b[0m\x1b[33m (\x1b[m\x1b[30mgrafted\x1b[m\x1b[33m)\x1b[m c1");
+    assert!(
+        custom_str.lines().any(|line| line == expected_c1),
+        "c1 grafted line mismatch:\nexpected: {expected_c1:?}\nactual:\n{custom_str:?}"
+    );
+
+    // Replaced marker also uses `color.decorate.grafted` (`30` = black).
+    assert_cli_success(
+        &run_libra_command(&["replace", &c1, &c2], &repo),
+        "replace c1",
+    );
+    let replaced_out = run_libra_command(
+        &[
+            "log",
+            "--no-abbrev",
+            "--decorate=short",
+            "--oneline",
+            "--color=always",
+        ],
+        &repo,
+    );
+    assert_cli_success(&replaced_out, "replaced color log");
+    let replaced_str = String::from_utf8_lossy(&replaced_out.stdout);
+    assert!(
+        replaced_str.contains("\x1b[30mreplaced\x1b[m"),
+        "replaced must use color.decorate.grafted (30): {replaced_str:?}"
+    );
+}
+
+/// LSD-16 (TC-1737 / TC-1792 / t4211#93): `-L<start>,+<count>:<file>`,
+/// `-L<start>,-<count>:<file>`, tree-based resolution (working when file is
+/// deleted from worktree or checked against an older commit), EOF / missing
+/// path / directory cannot-be-traced / function no-match exit-128 diagnostics,
+/// per-commit range remapping, and `-L ... --full-diff` pre-path guard (even on
+/// missing files or unborn HEAD).
+#[test]
+fn log_line_range_plus_count_eof_and_full_diff_guard_tc1737_tc1792() {
+    use super::{assert_cli_success, run_libra_command};
+
+    // TC-1792 on unborn HEAD: `-L ... --full-diff` fails BEFORE HEAD/path resolution.
+    let unborn = tempfile::tempdir().expect("unborn dir");
+    assert_cli_success(&run_libra_command(&["init"], unborn.path()), "init unborn");
+    for spec in ["1,2:nonexistent", "1,+2:nonexistent", ":fn:nonexistent"] {
+        let out = run_libra_command(&["log", &format!("-L{spec}"), "--full-diff"], unborn.path());
+        assert_eq!(
+            out.status.code(),
+            Some(128),
+            "unborn -L{spec} --full-diff must exit 128: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("-L does not yet support the requested diff format"),
+            "unexpected stderr for unborn -L{spec} --full-diff: {stderr}"
+        );
+    }
+
+    let work = tempfile::tempdir().expect("work dir");
+    let repo = work.path().join("r");
+    std::fs::create_dir_all(&repo).expect("mkdir repo");
+    assert_cli_success(&run_libra_command(&["init"], &repo), "init");
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "user.name", "Test"], &repo),
+        "user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "user.email", "test@example.com"], &repo),
+        "user.email",
+    );
+
+    std::fs::create_dir_all(repo.join("sub")).expect("mkdir sub");
+    std::fs::write(repo.join("sub/keep.txt"), "k\n").expect("write keep");
+    std::fs::write(repo.join("f.txt"), "l1\nl2\nl3\nl4\nl5\n").expect("write c1");
+    assert_cli_success(
+        &run_libra_command(&["add", "f.txt", "sub/keep.txt"], &repo),
+        "add c1",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c1", "--no-verify"], &repo),
+        "commit c1",
+    );
+
+    // Edit line 2 only (`l2` -> `l2-mod`).
+    std::fs::write(repo.join("f.txt"), "l1\nl2-mod\nl3\nl4\nl5\n").expect("write c2");
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], &repo), "add c2");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c2", "--no-verify"], &repo),
+        "commit c2",
+    );
+
+    // `-L1,+3:f.txt` covers lines 1..=3 (matches c2 and c1 with exact narrowed hunks).
+    let plus = run_libra_command(&["log", "--format=%s", "-L1,+3:f.txt"], &repo);
+    assert_cli_success(&plus, "-L1,+3:f.txt");
+    let plus_str = String::from_utf8_lossy(&plus.stdout);
+    assert!(
+        plus_str.contains("@@ -1,3 +1,3 @@\n l1\n-l2\n+l2-mod\n l3\n"),
+        "plus edit hunk:\n{plus_str}"
+    );
+    assert!(
+        plus_str.contains("@@ -0,0 +1,3 @@\n+l1\n+l2\n+l3\n"),
+        "plus root hunk:\n{plus_str}"
+    );
+
+    // `-L3,-2:f.txt` covers lines 2..=3.
+    let minus = run_libra_command(&["log", "--format=%s", "-L3,-2:f.txt"], &repo);
+    assert_cli_success(&minus, "-L3,-2:f.txt");
+    let minus_str = String::from_utf8_lossy(&minus.stdout);
+    assert!(
+        minus_str.contains("@@ -2,2 +2,2 @@\n-l2\n+l2-mod\n l3\n"),
+        "minus edit hunk:\n{minus_str}"
+    );
+    assert!(
+        minus_str.contains("@@ -0,0 +2,2 @@\n+l2\n+l3\n"),
+        "minus root hunk:\n{minus_str}"
+    );
+
+    // `-L3,+1:f.txt` covers only line 3 -> c2 did NOT touch line 3, only c1 matches!
+    let single = run_libra_command(&["log", "--format=%s", "-L3,+1:f.txt"], &repo);
+    assert_cli_success(&single, "-L3,+1:f.txt");
+    let single_str = String::from_utf8_lossy(&single.stdout);
+    assert!(
+        !single_str.contains("c2"),
+        "c2 must not match line 3: {single_str}"
+    );
+    assert!(
+        single_str.contains("@@ -0,0 +3,1 @@\n+l3\n"),
+        "c1 line 3 hunk:\n{single_str}"
+    );
+
+    // EOF out-of-range fails with exit 128 (`file f.txt has only 5 lines`).
+    let eof = run_libra_command(&["log", "-L10,+1:f.txt"], &repo);
+    assert_eq!(eof.status.code(), Some(128));
+    assert!(
+        String::from_utf8_lossy(&eof.stderr).contains("file f.txt has only 5 lines"),
+        "expected EOF diagnostic: {}",
+        String::from_utf8_lossy(&eof.stderr)
+    );
+
+    // Directory cannot be traced -> exit 128 (`cannot be traced`).
+    let dir_err = run_libra_command(&["log", "-L1,1:sub"], &repo);
+    assert_eq!(dir_err.status.code(), Some(128));
+    assert!(
+        String::from_utf8_lossy(&dir_err.stderr).contains("cannot be traced"),
+        "expected cannot be traced diagnostic: {}",
+        String::from_utf8_lossy(&dir_err.stderr)
+    );
+
+    // TC-1792 on populated repo with missing file: `--full-diff` rejected BEFORE path lookup.
+    for spec in ["1,2:missing.txt", "1,+2:missing.txt", ":fn:missing.txt"] {
+        let out = run_libra_command(&["log", &format!("-L{spec}"), "--full-diff"], &repo);
+        assert_eq!(out.status.code(), Some(128));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("-L does not yet support the requested diff format"),
+            "expected -L --full-diff guard before path lookup: {stderr}"
+        );
+    }
+
+    // Tree-based resolution: removing `f.txt` from worktree (still committed in
+    // HEAD) must NOT fail `-L`!
+    std::fs::remove_file(repo.join("f.txt")).expect("remove worktree f.txt");
+    let deleted_wt = run_libra_command(&["log", "--format=%s", "-L1,+2:f.txt"], &repo);
+    assert_cli_success(&deleted_wt, "tree-based -L with deleted worktree file");
+    let deleted_wt_str = String::from_utf8_lossy(&deleted_wt.stdout);
+    assert!(deleted_wt_str.contains("c2") && deleted_wt_str.contains("c1"));
+
+    // Committing deletion of `f.txt`: HEAD lacks `f.txt` (exit 128), while
+    // `HEAD~1` still traces `f.txt` cleanly from `HEAD~1`'s tree!
+    assert_cli_success(
+        &run_libra_command(&["rm", "-f", "f.txt"], &repo),
+        "rm -f f.txt",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c3-rm", "--no-verify"], &repo),
+        "commit c3",
+    );
+    let head_missing = run_libra_command(&["log", "-L1,2:f.txt", "HEAD"], &repo);
+    assert_eq!(head_missing.status.code(), Some(128));
+    assert!(
+        String::from_utf8_lossy(&head_missing.stderr)
+            .contains("There is no path f.txt in the commit"),
+        "missing in HEAD tree: {}",
+        String::from_utf8_lossy(&head_missing.stderr)
+    );
+    let prev_ok = run_libra_command(&["log", "--format=%s", "-L1,2:f.txt", "HEAD~1"], &repo);
+    assert_cli_success(&prev_ok, "-L1,2:f.txt HEAD~1");
+    let prev_str = String::from_utf8_lossy(&prev_ok.stdout);
+    assert!(prev_str.contains("c2") && prev_str.contains("c1"));
+}
+
+/// DFP-28 (#913): `libra log -p` honors per-driver `diff.<driver>.xfuncname`
+/// and `diff.<driver>.funcname` (including `-c` overrides) while keeping the
+/// default `utils::funcname` heuristic when no custom driver matches.
+#[test]
+fn dfp28_log_patch_custom_driver_xfuncname_and_funcname() {
+    let work = tempfile::tempdir().expect("tempdir");
+    let repo = work.path();
+    assert_cli_success(&run_libra_command(&["init", "."], repo), "init");
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "user.name", "Log Func"], repo),
+        "user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "user.email", "log@example.com"], repo),
+        "user.email",
+    );
+
+    std::fs::write(repo.join(".gitattributes"), "*.custom diff=mycustom\n")
+        .expect("write .gitattributes");
+    std::fs::write(
+        repo.join("demo.custom"),
+        "top_default\n  == BLOCK One ==\nl1\nl2\nl3\nl4\nl5\n",
+    )
+    .expect("write base demo.custom");
+    std::fs::write(repo.join("plain.txt"), "Header\n 1\n 2\n 3\n 4\n 5\n")
+        .expect("write base plain.txt");
+    assert_cli_success(
+        &run_libra_command(&["add", ".gitattributes", "demo.custom", "plain.txt"], repo),
+        "add base",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "base", "--no-verify"], repo),
+        "commit base",
+    );
+
+    std::fs::write(
+        repo.join("demo.custom"),
+        "top_default\n  == BLOCK One ==\nl1\nl2\nl3\nl4\nl5_mod\n",
+    )
+    .expect("edit demo.custom");
+    std::fs::write(repo.join("plain.txt"), "Header\n 1\n 2\n 3\n 4\n 5_mod\n")
+        .expect("edit plain.txt");
+    assert_cli_success(
+        &run_libra_command(&["add", "demo.custom", "plain.txt"], repo),
+        "add edit",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "edit", "--no-verify"], repo),
+        "commit edit",
+    );
+
+    // 1. Persisted `diff.mycustom.xfuncname`.
+    assert_cli_success(
+        &run_libra_command(
+            &["config", "set", "diff.mycustom.xfuncname", "^  == .* ==$"],
+            repo,
+        ),
+        "set xfuncname",
+    );
+    let log_x = run_libra_command(&["log", "-p", "-1"], repo);
+    assert_cli_success(&log_x, "log -p -1 with xfuncname");
+    let log_x_str = String::from_utf8_lossy(&log_x.stdout);
+    assert!(
+        log_x_str.contains("@@   == BLOCK One ==\n"),
+        "log -p must emit custom xfuncname header:\n{log_x_str}"
+    );
+    assert!(
+        log_x_str.contains("@@ Header\n"),
+        "log -p must keep default funcname for plain.txt:\n{log_x_str}"
+    );
+
+    // 2. Fallback to `diff.mycustom.funcname`.
+    assert_cli_success(
+        &run_libra_command(&["config", "unset", "diff.mycustom.xfuncname"], repo),
+        "unset xfuncname",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["config", "set", "diff.mycustom.funcname", "^  == .* ==$"],
+            repo,
+        ),
+        "set funcname",
+    );
+    let log_f = run_libra_command(&["log", "-p", "-1"], repo);
+    assert_cli_success(&log_f, "log -p -1 with funcname");
+    assert!(
+        String::from_utf8_lossy(&log_f.stdout).contains("@@   == BLOCK One ==\n"),
+        "log -p must honor funcname fallback:\n{}",
+        String::from_utf8_lossy(&log_f.stdout)
+    );
+
+    // 3. `-c diff.mycustom.xfuncname=...` override.
+    assert_cli_success(
+        &run_libra_command(&["config", "unset", "diff.mycustom.funcname"], repo),
+        "unset funcname",
+    );
+    let log_cli = run_libra_command(
+        &[
+            "-c",
+            "diff.mycustom.xfuncname=^  == .* ==$",
+            "log",
+            "-p",
+            "-1",
+        ],
+        repo,
+    );
+    assert_cli_success(&log_cli, "log -p -1 with -c xfuncname");
+    assert!(
+        String::from_utf8_lossy(&log_cli.stdout).contains("@@   == BLOCK One ==\n"),
+        "log -p must honor -c xfuncname:\n{}",
+        String::from_utf8_lossy(&log_cli.stdout)
+    );
+}
+
+fn lsd_run_git_at(dir: &std::path::Path, args: &[&str], ts: i64) -> std::process::Output {
+    let date = format!("{ts} +0000");
+    std::process::Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .env("GIT_AUTHOR_NAME", "Tester")
+        .env("GIT_AUTHOR_EMAIL", "tester@example.com")
+        .env("GIT_COMMITTER_NAME", "Tester")
+        .env("GIT_COMMITTER_EMAIL", "tester@example.com")
+        .env("GIT_AUTHOR_DATE", &date)
+        .env("GIT_COMMITTER_DATE", &date)
+        .output()
+        .expect("run host git")
+}
+
+fn lsd_run_git(dir: &std::path::Path, args: &[&str]) -> std::process::Output {
+    lsd_run_git_at(dir, args, 1700000000)
+}
+
+fn lsd_init_pair() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
+    use super::{assert_cli_success, run_libra_command};
+
+    let work = tempfile::tempdir().expect("work dir");
+    let lp = work.path().join("libra");
+    let gp = work.path().join("git");
+    std::fs::create_dir_all(&lp).expect("mkdir lp");
+    std::fs::create_dir_all(&gp).expect("mkdir gp");
+
+    assert_cli_success(&run_libra_command(&["init"], &lp), "libra init");
+    run_libra_command(&["config", "set", "user.name", "Tester"], &lp);
+    run_libra_command(&["config", "set", "user.email", "tester@example.com"], &lp);
+    assert!(
+        lsd_run_git(&gp, &["init", "-q", "-b", "main"])
+            .status
+            .success()
+    );
+    (work, lp, gp)
+}
+
+#[test]
+fn log_diff_format_options_and_summary_with_line_log_tc1749_tc1794() {
+    use super::{assert_cli_success, run_libra_command};
+
+    let (_work, lp, gp) = lsd_init_pair();
+    let v1 = concat!(
+        "int func1(void) {\n",
+        "    return 1;\n",
+        "}\n",
+        "\n",
+        "int func2(void) {\n",
+        "    int a = 1;\n",
+        "    int b = 2;\n",
+        "    return a + b;\n",
+        "}\n",
+    );
+    let v2 = concat!(
+        "int func1(void) {\n",
+        "    return 1;\n",
+        "}\n",
+        "\n",
+        "int func2(void) {\n",
+        "    int a = 10;\n",
+        "    int b = 2;\n",
+        "    return a + b;\n",
+        "}\n",
+    );
+    for dir in [&lp, &gp] {
+        std::fs::write(dir.join("file.c"), v1).expect("write file.c v1");
+        std::fs::write(dir.join("other.txt"), "other1\n").expect("write other v1");
+    }
+    assert_cli_success(&run_libra_command(&["add", "."], &lp), "add v1");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "root", "--no-verify"], &lp),
+        "commit v1",
+    );
+    assert!(lsd_run_git(&gp, &["add", "."]).status.success());
+    assert!(
+        lsd_run_git(&gp, &["commit", "-q", "-m", "root"])
+            .status
+            .success()
+    );
+
+    for dir in [&lp, &gp] {
+        std::fs::write(dir.join("file.c"), v2).expect("write file.c v2");
+        std::fs::write(dir.join("other.txt"), "other2\n").expect("write other v2");
+    }
+    assert_cli_success(&run_libra_command(&["add", "."], &lp), "add v2");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "mod func2", "--no-verify"], &lp),
+        "commit v2",
+    );
+    assert!(lsd_run_git(&gp, &["add", "."]).status.success());
+    assert!(
+        lsd_run_git(&gp, &["commit", "-q", "-m", "mod func2"])
+            .status
+            .success()
+    );
+
+    // AC1 (TC-1752..TC-1755): `-L` combined with unsupported diff formats fails
+    // BEFORE path resolution with exit 128 and Git's exact diagnostic.
+    for bad_flag in [
+        "--stat",
+        "--numstat",
+        "--shortstat",
+        "--dirstat",
+        "--dirstat-by-file",
+        "--patch-with-stat",
+    ] {
+        let res = run_libra_command(&["log", "-L1,2:nonexistent.c", bad_flag], &lp);
+        assert_eq!(res.status.code(), Some(128), "{bad_flag} must exit 128");
+        let stderr = String::from_utf8_lossy(&res.stderr);
+        assert!(stderr.contains("LBR-CLI-002"), "{bad_flag}: {stderr}");
+        assert!(
+            stderr.contains("-L does not yet support the requested diff format"),
+            "{bad_flag} wording: {stderr}"
+        );
+    }
+    // `-s` clears an earlier `--stat` so `-L --stat -s` succeeds.
+    let cancelled = run_libra_command(
+        &["log", "-L:func2:file.c", "--stat", "-s", "--format=%s"],
+        &lp,
+    );
+    assert_cli_success(&cancelled, "-L --stat -s");
+    assert_eq!(
+        String::from_utf8_lossy(&cancelled.stdout),
+        "mod func2\nroot\n"
+    );
+
+    // AC2 (TC-1749..TC-1751): `-L` scopes `--raw`, `--raw --no-abbrev`,
+    // `--name-only`, `--name-status`, and `--summary` to `file.c` (including root
+    // commit, with no spurious leading blank line and no `diff --git`/`@@` lines).
+    for (label, args) in [
+        (
+            "TC-1749 -L --raw --format=",
+            vec!["log", "-L:func2:file.c", "--raw", "--format="],
+        ),
+        (
+            "TC-1749 -L --raw --no-abbrev --format=",
+            vec![
+                "log",
+                "-L:func2:file.c",
+                "--raw",
+                "--no-abbrev",
+                "--format=",
+            ],
+        ),
+        (
+            "TC-1750 -L --name-only --format=",
+            vec!["log", "-L:func2:file.c", "--name-only", "--format="],
+        ),
+        (
+            "TC-1751 -L --name-status --format=",
+            vec!["log", "-L:func2:file.c", "--name-status", "--format="],
+        ),
+        (
+            "TC-1794 -L --summary --format=",
+            vec!["log", "-L:func2:file.c", "--summary", "--format="],
+        ),
+    ] {
+        let l = run_libra_command(&args, &lp);
+        let g = lsd_run_git(&gp, &args);
+        assert_cli_success(&l, label);
+        assert!(g.status.success(), "git {label}");
+        let l_out = String::from_utf8_lossy(&l.stdout);
+        let g_out = String::from_utf8_lossy(&g.stdout);
+        assert_eq!(l_out, g_out, "{label} must match Git byte-for-byte");
+        assert!(
+            !l_out.contains("other.txt"),
+            "{label} leaked other.txt:\n{l_out}"
+        );
+        assert!(
+            !l_out.contains("diff --git"),
+            "{label} must not emit patch:\n{l_out}"
+        );
+    }
+
+    // AC3: `log -1 --summary` on modify-only commit emits no summary lines,
+    // while `log --summary --format=` emits ` create mode 100644 ...` for root.
+    let mod_sum = run_libra_command(&["log", "-1", "--summary", "--format="], &lp);
+    assert_cli_success(&mod_sum, "modify-only --summary");
+    assert!(
+        mod_sum.stdout.is_empty(),
+        "modify-only commit summary must be empty, got:\n{}",
+        String::from_utf8_lossy(&mod_sum.stdout)
+    );
+    let root_sum = run_libra_command(&["log", "--summary", "--format="], &lp);
+    assert_cli_success(&root_sum, "root --summary");
+    let g_root_sum = lsd_run_git(&gp, &["log", "--summary", "--format="]);
+    assert_eq!(
+        String::from_utf8_lossy(&root_sum.stdout),
+        String::from_utf8_lossy(&g_root_sum.stdout),
+        "log --summary must match Git byte-for-byte"
+    );
+}
+
+#[test]
+fn log_word_diff_with_line_log_no_prefix_and_root_tc1765_tc1776() {
+    use super::{assert_cli_success, run_libra_command};
+
+    let (_work, lp, gp) = lsd_init_pair();
+    let v1 = concat!(
+        "int func1(void) {\n",
+        "    return 1;\n",
+        "}\n",
+        "\n",
+        "int func2(void) {\n",
+        "    int a = 1;\n",
+        "    int b = 2;\n",
+        "    return a + b;\n",
+        "}\n",
+    );
+    let v2 = concat!(
+        "int func1(void) {\n",
+        "    return 1;\n",
+        "}\n",
+        "\n",
+        "int func2(void) {\n",
+        "    int a = 10;\n",
+        "    int b = 2;\n",
+        "    return a + b;\n",
+        "}\n",
+    );
+    for dir in [&lp, &gp] {
+        std::fs::write(dir.join("file.c"), v1).expect("write v1");
+        std::fs::write(dir.join("other.txt"), "old_word\n").expect("write other v1");
+    }
+    assert_cli_success(&run_libra_command(&["add", "."], &lp), "add v1");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "root", "--no-verify"], &lp),
+        "commit v1",
+    );
+    assert!(lsd_run_git(&gp, &["add", "."]).status.success());
+    assert!(
+        lsd_run_git(&gp, &["commit", "-q", "-m", "root"])
+            .status
+            .success()
+    );
+
+    for dir in [&lp, &gp] {
+        std::fs::write(dir.join("file.c"), v2).expect("write v2");
+        std::fs::write(dir.join("other.txt"), "new_word\n").expect("write other v2");
+    }
+    assert_cli_success(&run_libra_command(&["add", "."], &lp), "add v2");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "edit func2", "--no-verify"], &lp),
+        "commit v2",
+    );
+    assert!(lsd_run_git(&gp, &["add", "."]).status.success());
+    assert!(
+        lsd_run_git(&gp, &["commit", "-q", "-m", "edit func2"])
+            .status
+            .success()
+    );
+
+    // TC-1765 & TC-1776: `-L` composes with `--word-diff`, `--word-diff-regex`,
+    // and root commits, matching Git byte-for-byte with `{+`/`+}` markers and
+    // zero line-level `+`/`-` lines.
+    for (label, args) in [
+        (
+            "TC-1765 -L --word-diff",
+            vec!["log", "-L:func2:file.c", "--word-diff", "--format="],
+        ),
+        (
+            "TC-1776 -L --word-diff --word-diff-regex",
+            vec![
+                "log",
+                "-L:func2:file.c",
+                "--word-diff",
+                "--word-diff-regex=[a-zA-Z0-9_]+",
+                "--format=",
+            ],
+        ),
+        (
+            "-L --word-diff --no-prefix",
+            vec![
+                "log",
+                "-L:func2:file.c",
+                "--word-diff",
+                "--no-prefix",
+                "--format=",
+            ],
+        ),
+    ] {
+        let l = run_libra_command(&args, &lp);
+        let g = lsd_run_git(&gp, &args);
+        assert_cli_success(&l, label);
+        assert!(g.status.success(), "git {label}");
+        let l_out = String::from_utf8_lossy(&l.stdout);
+        let g_out = String::from_utf8_lossy(&g.stdout);
+        assert_eq!(l_out, g_out, "{label} must match Git byte-for-byte");
+        assert!(
+            l_out.contains("{+") && l_out.contains("+}"),
+            "{label} markers:\n{l_out}"
+        );
+        assert!(
+            !l_out.contains("other.txt"),
+            "{label} leaked other.txt:\n{l_out}"
+        );
+        for line in l_out.lines() {
+            if line.starts_with("+++ ") || line.starts_with("--- ") {
+                continue;
+            }
+            assert!(
+                !line.starts_with('+') && !line.starts_with('-'),
+                "{label} must not emit line-level +/- line: {line:?}\nfull:\n{l_out}"
+            );
+        }
+    }
+
+    // Root commit `--word-diff` and `--no-prefix` without `-L`.
+    let root_wd = run_libra_command(
+        &[
+            "log",
+            "-p",
+            "--word-diff",
+            "--no-prefix",
+            "--format=",
+            "HEAD~1",
+        ],
+        &lp,
+    );
+    assert_cli_success(&root_wd, "root --word-diff --no-prefix");
+    let root_wd_out = String::from_utf8_lossy(&root_wd.stdout);
+    assert!(
+        root_wd_out.contains("diff --git file.c file.c"),
+        "{root_wd_out}"
+    );
+    assert!(root_wd_out.contains("{+old_word+}"), "{root_wd_out}");
+
+    // `--color-words` with `-L` and `--color=always` emits ANSI word colors.
+    let cw = run_libra_command(
+        &[
+            "log",
+            "-L:func2:file.c",
+            "--color-words",
+            "--color=always",
+            "--format=",
+            "-1",
+        ],
+        &lp,
+    );
+    assert_cli_success(&cw, "-L --color-words");
+    let cw_out = String::from_utf8_lossy(&cw.stdout);
+    assert!(
+        cw_out.contains("\x1b[31m") && cw_out.contains("\x1b[32m"),
+        "expected ANSI word colors:\n{cw_out:?}"
+    );
+}
+
+#[test]
+fn log_diff_output_options_indicators_full_diff_and_line_log_tc1766_tc3475() {
+    use super::{assert_cli_success, run_libra_command};
+
+    let (_work, lp, gp) = lsd_init_pair();
+    let v1 = concat!(
+        "int func1(void) {\n",
+        "    return 1;\n",
+        "}\n",
+        "\n",
+        "int func2(void) {\n",
+        "    int a = 1;\n",
+        "    int b = 2;\n",
+        "    return a + b;\n",
+        "}\n",
+    );
+    let v2 = concat!(
+        "int func1(void) {\n",
+        "    return 1;\n",
+        "}\n",
+        "\n",
+        "int func2(void) {\n",
+        "    int a = 10;\n",
+        "    int b = 2;\n",
+        "    return a + b;\n",
+        "}\n",
+    );
+    let v3_ws = concat!(
+        "int func1(void) {\n",
+        "    return 1;\n",
+        "}\n",
+        "\n",
+        "int func2(void) {\n",
+        "    int   a  =  10;\n",
+        "    int b = 2;\n",
+        "    return a + b;\n",
+        "}\n",
+    );
+    for dir in [&lp, &gp] {
+        std::fs::write(dir.join("file.c"), v1).expect("write v1");
+        std::fs::write(dir.join("extra.txt"), "e1\n").expect("write extra1");
+        std::fs::write(dir.join("multi.txt"), "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n")
+            .expect("write multi1");
+    }
+    assert_cli_success(&run_libra_command(&["add", "."], &lp), "add v1");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c1", "--no-verify"], &lp),
+        "commit c1",
+    );
+    assert!(lsd_run_git(&gp, &["add", "."]).status.success());
+    assert!(
+        lsd_run_git(&gp, &["commit", "-q", "-m", "c1"])
+            .status
+            .success()
+    );
+
+    for dir in [&lp, &gp] {
+        std::fs::write(dir.join("file.c"), v2).expect("write v2");
+        std::fs::write(dir.join("extra.txt"), "e2\n").expect("write extra2");
+        std::fs::write(dir.join("multi.txt"), "1x\n2\n3\n4\n5\n6\n7\n8\n9\n10x\n")
+            .expect("write multi2");
+        std::fs::write(dir.join("bin.dat"), b"\x00\x01\x02hello\x00").expect("write bin");
+    }
+    assert_cli_success(&run_libra_command(&["add", "."], &lp), "add v2");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c2", "--no-verify"], &lp),
+        "commit c2",
+    );
+    assert!(lsd_run_git(&gp, &["add", "."]).status.success());
+    assert!(
+        lsd_run_git(&gp, &["commit", "-q", "-m", "c2"])
+            .status
+            .success()
+    );
+
+    for dir in [&lp, &gp] {
+        std::fs::write(dir.join("file.c"), v3_ws).expect("write v3_ws");
+    }
+    assert_cli_success(&run_libra_command(&["add", "file.c"], &lp), "add v3_ws");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c3-ws", "--no-verify"], &lp),
+        "commit c3",
+    );
+    assert!(lsd_run_git(&gp, &["add", "file.c"]).status.success());
+    assert!(
+        lsd_run_git(&gp, &["commit", "-q", "-m", "c3-ws"])
+            .status
+            .success()
+    );
+
+    // TC-1766 (`-L --no-prefix`), TC-1767 (`-L --full-index`), TC-1768 (`-L -w`),
+    // TC-1780 (`-L --output-indicator-*`), and `--line-prefix` all match Git.
+    for (label, args) in [
+        (
+            "TC-1766 -L --no-prefix",
+            vec!["log", "-L:func2:file.c", "--no-prefix", "--format="],
+        ),
+        (
+            "TC-1767 -L --full-index",
+            vec!["log", "-L:func2:file.c", "--full-index", "--format="],
+        ),
+        (
+            "TC-1780 -L --output-indicator-*",
+            vec![
+                "log",
+                "-L:func2:file.c",
+                "--output-indicator-new=>",
+                "--output-indicator-old=<",
+                "--output-indicator-context=.",
+                "--format=",
+            ],
+        ),
+    ] {
+        let l = run_libra_command(&args, &lp);
+        let g = lsd_run_git(&gp, &args);
+        assert_cli_success(&l, label);
+        assert!(g.status.success(), "git {label}");
+        assert_eq!(
+            String::from_utf8_lossy(&l.stdout),
+            String::from_utf8_lossy(&g.stdout),
+            "{label} must match Git byte-for-byte"
+        );
+    }
+
+    // `--line-prefix` prepends the prefix to every output line (both `-L` and `-p --oneline`).
+    let l_lp = run_libra_command(
+        &["log", "-L:func2:file.c", "--line-prefix=> ", "--format="],
+        &lp,
+    );
+    assert_cli_success(&l_lp, "-L --line-prefix");
+    let g_base = lsd_run_git(&gp, &["log", "-L:func2:file.c", "--format="]);
+    assert!(g_base.status.success());
+    let expected_lp: String = String::from_utf8_lossy(&g_base.stdout)
+        .split_inclusive('\n')
+        .map(|line| format!("> {line}"))
+        .collect();
+    assert_eq!(
+        String::from_utf8_lossy(&l_lp.stdout),
+        expected_lp,
+        "-L --line-prefix must prepend '> ' to every line of the -L patch"
+    );
+    let l_oneline_lp =
+        run_libra_command(&["log", "-1", "--oneline", "-p", "--line-prefix=> "], &lp);
+    assert_cli_success(&l_oneline_lp, "log --oneline -p --line-prefix");
+    let l_oneline_str = String::from_utf8_lossy(&l_oneline_lp.stdout);
+    assert!(
+        !l_oneline_str.is_empty() && l_oneline_str.lines().all(|line| line.starts_with("> ")),
+        "every line of log --oneline -p --line-prefix must start with '> ':\n{l_oneline_str}"
+    );
+
+    // TC-1768: `-L -w` suppresses the whitespace-only hunk from `c3-ws`.
+    let l_w = run_libra_command(&["log", "-L:func2:file.c", "-w", "--format=", "-1"], &lp);
+    assert_cli_success(&l_w, "TC-1768 -L -w");
+    assert!(
+        l_w.stdout.is_empty(),
+        "TC-1768 -w must suppress whitespace-only hunk, got:\n{}",
+        String::from_utf8_lossy(&l_w.stdout)
+    );
+
+    // `--binary` emits `GIT binary patch` for `bin.dat`.
+    let l_bin = run_libra_command(&["log", "-p", "--binary", "-1", "HEAD~1"], &lp);
+    assert_cli_success(&l_bin, "log --binary");
+    let l_bin_out = String::from_utf8_lossy(&l_bin.stdout);
+    assert!(
+        l_bin_out.contains("GIT binary patch\n"),
+        "log --binary must emit GIT binary patch:\n{l_bin_out}"
+    );
+
+    // `--inter-hunk-context=5` fuses the two hunks of `multi.txt` into one.
+    let l_ihc = run_libra_command(
+        &[
+            "log",
+            "-p",
+            "-U1",
+            "--inter-hunk-context=8",
+            "--format=",
+            "-1",
+            "HEAD~1",
+            "--",
+            "multi.txt",
+        ],
+        &lp,
+    );
+    let g_ihc = lsd_run_git(
+        &gp,
+        &[
+            "log",
+            "-p",
+            "-U1",
+            "--inter-hunk-context=8",
+            "--format=",
+            "-1",
+            "HEAD~1",
+            "--",
+            "multi.txt",
+        ],
+    );
+    assert_cli_success(&l_ihc, "log --inter-hunk-context");
+    assert!(g_ihc.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&l_ihc.stdout),
+        String::from_utf8_lossy(&g_ihc.stdout),
+        "log --inter-hunk-context must match Git byte-for-byte"
+    );
+
+    // TC-3475 (`t6012#28`): `--full-diff` selects commits touching `extra.txt`
+    // (skipping `c3-ws`) while printing the full commit diff (including `file.c`).
+    let l_fd = run_libra_command(
+        &["log", "-p", "--format=%s", "--full-diff", "--", "extra.txt"],
+        &lp,
+    );
+    assert_cli_success(&l_fd, "TC-3475 log --full-diff");
+    let l_fd_out = String::from_utf8_lossy(&l_fd.stdout);
+    assert!(
+        !l_fd_out.contains("c3-ws"),
+        "c3-ws must be excluded:\n{l_fd_out}"
+    );
+    assert!(
+        l_fd_out.contains("diff --git a/extra.txt b/extra.txt")
+            && l_fd_out.contains("diff --git a/file.c b/file.c"),
+        "--full-diff must render all files in selected commits:\n{l_fd_out}"
+    );
+
+    // TC-1792: `-L --full-diff` stays rejected pre-path with exit 128.
+    let fd_err = run_libra_command(&["log", "-L1,1:nonexistent.c", "--full-diff"], &lp);
+    assert_eq!(fd_err.status.code(), Some(128));
+    assert!(
+        String::from_utf8_lossy(&fd_err.stderr)
+            .contains("-L does not yet support the requested diff format")
+    );
+}
+
+#[test]
+fn log_find_object_abbrev_existence_type_and_line_log_tc1772() {
+    use super::{assert_cli_success, run_libra_command};
+
+    let (_work, lp, gp) = lsd_init_pair();
+    for dir in [&lp, &gp] {
+        std::fs::write(dir.join("a.txt"), "line1\nline2\n").expect("write a");
+    }
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], &lp), "add c1");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c1-add", "--no-verify"], &lp),
+        "commit c1",
+    );
+    assert!(lsd_run_git(&gp, &["add", "a.txt"]).status.success());
+    assert!(
+        lsd_run_git(&gp, &["commit", "-q", "-m", "c1-add"])
+            .status
+            .success()
+    );
+
+    let c1_commit = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], &lp).stdout)
+        .trim()
+        .to_string();
+    let blob1 =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD:a.txt"], &lp).stdout)
+            .trim()
+            .to_string();
+    let tree1 =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD^{tree}"], &lp).stdout)
+            .trim()
+            .to_string();
+    assert_cli_success(
+        &run_libra_command(&["tag", "-a", "v1", "-m", "annotated tag"], &lp),
+        "create annotated tag",
+    );
+    let tag_oid = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "v1"], &lp).stdout)
+        .trim()
+        .to_string();
+
+    // Rename a.txt -> b.txt (exact rename), then edit on side branch and merge.
+    assert_cli_success(&run_libra_command(&["mv", "a.txt", "b.txt"], &lp), "mv");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c2-rename", "--no-verify"], &lp),
+        "commit c2",
+    );
+    assert!(lsd_run_git(&gp, &["mv", "a.txt", "b.txt"]).status.success());
+    assert!(
+        lsd_run_git(&gp, &["commit", "-q", "-m", "c2-rename"])
+            .status
+            .success()
+    );
+
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "side"], &lp),
+        "switch side",
+    );
+    assert!(
+        lsd_run_git(&gp, &["checkout", "-q", "-b", "side"])
+            .status
+            .success()
+    );
+    for dir in [&lp, &gp] {
+        std::fs::write(dir.join("b.txt"), "line1-side\nline2\n").expect("write b side");
+    }
+    assert_cli_success(&run_libra_command(&["add", "b.txt"], &lp), "add b side");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c3-side", "--no-verify"], &lp),
+        "commit c3",
+    );
+    assert!(lsd_run_git(&gp, &["add", "b.txt"]).status.success());
+    assert!(
+        lsd_run_git(&gp, &["commit", "-q", "-m", "c3-side"])
+            .status
+            .success()
+    );
+
+    assert_cli_success(&run_libra_command(&["switch", "main"], &lp), "switch main");
+    assert!(
+        lsd_run_git(&gp, &["checkout", "-q", "main"])
+            .status
+            .success()
+    );
+    for dir in [&lp, &gp] {
+        std::fs::write(dir.join("other.txt"), "main-only\n").expect("write other");
+    }
+    assert_cli_success(&run_libra_command(&["add", "other.txt"], &lp), "add other");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c3-main", "--no-verify"], &lp),
+        "commit c3-main",
+    );
+    assert!(lsd_run_git(&gp, &["add", "other.txt"]).status.success());
+    assert!(
+        lsd_run_git(&gp, &["commit", "-q", "-m", "c3-main"])
+            .status
+            .success()
+    );
+
+    assert_cli_success(
+        &run_libra_command(&["merge", "side", "-m", "merge-side", "--no-verify"], &lp),
+        "merge side",
+    );
+    assert!(
+        lsd_run_git(&gp, &["merge", "-q", "--no-ff", "side", "-m", "merge-side"])
+            .status
+            .success()
+    );
+
+    // AC1: abbreviated blob OID, abbreviated tree OID, and `HEAD:b.txt` spec work.
+    let abbrev_blob = &blob1[..7];
+    let abbrev_out = run_libra_command(
+        &[
+            "log",
+            "--format=%s",
+            &format!("--find-object={abbrev_blob}"),
+        ],
+        &lp,
+    );
+    assert_cli_success(&abbrev_out, "abbreviated blob --find-object");
+    let abbrev_str = String::from_utf8_lossy(&abbrev_out.stdout);
+    assert!(
+        abbrev_str.contains("c1-add")
+            && abbrev_str.contains("c2-rename")
+            && abbrev_str.contains("c3-side"),
+        "abbreviated blob hits:\n{abbrev_str}"
+    );
+    assert!(
+        !abbrev_str.contains("merge-side"),
+        "clean merge must not match unchanged side blob:\n{abbrev_str}"
+    );
+
+    let abbrev_tree = &tree1[..7];
+    let tree_out = run_libra_command(
+        &[
+            "log",
+            "--format=%s",
+            &format!("--find-object={abbrev_tree}"),
+        ],
+        &lp,
+    );
+    assert_cli_success(&tree_out, "abbreviated tree --find-object");
+    assert!(
+        String::from_utf8_lossy(&tree_out.stdout).contains("c1-add"),
+        "tree hit: {}",
+        String::from_utf8_lossy(&tree_out.stdout)
+    );
+
+    let spec_out = run_libra_command(&["log", "--format=%s", "--find-object=HEAD:b.txt"], &lp);
+    assert_cli_success(&spec_out, "HEAD:b.txt --find-object");
+    assert_eq!(String::from_utf8_lossy(&spec_out.stdout), "c3-side\n");
+
+    // AC2: nonexistent full OID, nonexistent spec, commit OID, and tag OID all fail
+    // with exit 128, LBR-CLI-003, and `unable to resolve`.
+    let missing_oid = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
+    for bad_spec in [missing_oid, "HEAD:missing.txt", &c1_commit, &tag_oid] {
+        let res = run_libra_command(
+            &["log", "--format=%s", &format!("--find-object={bad_spec}")],
+            &lp,
+        );
+        assert_eq!(res.status.code(), Some(128), "{bad_spec} must exit 128");
+        let stderr = String::from_utf8_lossy(&res.stderr);
+        assert!(stderr.contains("LBR-CLI-003"), "{bad_spec}: {stderr}");
+        assert!(
+            stderr.contains(&format!("unable to resolve '{bad_spec}'")),
+            "{bad_spec} wording: {stderr}"
+        );
+    }
+
+    // AC3 (TC-1772 / t4211#70,#73): `-L 1,1:b.txt --find-object=<oid>` across
+    // merges and renames matches host Git byte-for-byte.
+    let g_blob1 = String::from_utf8_lossy(&lsd_run_git(&gp, &["rev-parse", "HEAD~3:a.txt"]).stdout)
+        .trim()
+        .to_string();
+    let l_line_obj = run_libra_command(
+        &[
+            "log",
+            "--format=%s",
+            "--no-patch",
+            "-L",
+            "1,1:b.txt",
+            &format!("--find-object={blob1}"),
+        ],
+        &lp,
+    );
+    let g_line_obj = lsd_run_git(
+        &gp,
+        &[
+            "log",
+            "--format=%s",
+            "--no-patch",
+            "-L",
+            "1,1:b.txt",
+            &format!("--find-object={g_blob1}"),
+        ],
+    );
+    assert_cli_success(&l_line_obj, "TC-1772 -L --find-object");
+    assert!(g_line_obj.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&l_line_obj.stdout),
+        String::from_utf8_lossy(&g_line_obj.stdout),
+        "TC-1772 -L --find-object across rename & merge must match Git"
+    );
+}
+
+#[test]
+fn log_diff_reverse_modified_add_delete_and_line_log_tc1781() {
+    use super::{assert_cli_success, run_libra_command};
+
+    let (_work, lp, gp) = lsd_init_pair();
+    let v1 = concat!(
+        "int func1(void) {\n",
+        "    return 1;\n",
+        "}\n",
+        "\n",
+        "int func2(void) {\n",
+        "    int a = 1;\n",
+        "    int b = 2;\n",
+        "    return a + b;\n",
+        "}\n",
+    );
+    let v2 = concat!(
+        "int func1(void) {\n",
+        "    return 1;\n",
+        "}\n",
+        "\n",
+        "int func2(void) {\n",
+        "    int a = 10;\n",
+        "    int b = 2;\n",
+        "    return a + b;\n",
+        "}\n",
+    );
+    for dir in [&lp, &gp] {
+        std::fs::write(dir.join("file.c"), v1).expect("write file.c v1");
+        std::fs::write(dir.join("del.txt"), "gone\n").expect("write del.txt");
+    }
+    assert_cli_success(&run_libra_command(&["add", "."], &lp), "add v1");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "root", "--no-verify"], &lp),
+        "commit root",
+    );
+    assert!(lsd_run_git(&gp, &["add", "."]).status.success());
+    assert!(
+        lsd_run_git(&gp, &["commit", "-q", "-m", "root"])
+            .status
+            .success()
+    );
+
+    for dir in [&lp, &gp] {
+        std::fs::write(dir.join("file.c"), v2).expect("write file.c v2");
+        std::fs::write(dir.join("added.txt"), "fresh\n").expect("write added.txt");
+    }
+    assert_cli_success(&run_libra_command(&["rm", "del.txt"], &lp), "rm del");
+    assert_cli_success(
+        &run_libra_command(&["add", "file.c", "added.txt"], &lp),
+        "add v2",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "mod-add-del", "--no-verify"], &lp),
+        "commit v2",
+    );
+    assert!(lsd_run_git(&gp, &["rm", "-q", "del.txt"]).status.success());
+    assert!(
+        lsd_run_git(&gp, &["add", "file.c", "added.txt"])
+            .status
+            .success()
+    );
+    assert!(
+        lsd_run_git(&gp, &["commit", "-q", "-m", "mod-add-del"])
+            .status
+            .success()
+    );
+
+    // AC1: `-R -p` swaps diff inputs so modified hunks emit `-new` BEFORE `+old`,
+    // added files become `deleted file mode` (`+++ /dev/null`), and deleted files
+    // become `new file mode` (`--- /dev/null`) — matching Git byte-for-byte.
+    let l_rev = run_libra_command(&["log", "-R", "-p", "-1", "--format="], &lp);
+    let g_rev = lsd_run_git(&gp, &["log", "-R", "-p", "-1", "--format="]);
+    assert_cli_success(&l_rev, "log -R -p -1");
+    assert!(g_rev.status.success());
+    let l_rev_out = String::from_utf8_lossy(&l_rev.stdout);
+    let g_rev_out = String::from_utf8_lossy(&g_rev.stdout);
+    assert_eq!(
+        l_rev_out, g_rev_out,
+        "log -R -p -1 must match Git byte-for-byte"
+    );
+    assert!(
+        l_rev_out.contains("-    int a = 10;\n+    int a = 1;\n"),
+        "modified hunk must emit -new before +old:\n{l_rev_out}"
+    );
+    assert!(
+        l_rev_out.contains("diff --git b/added.txt a/added.txt\ndeleted file mode 100644")
+            && l_rev_out.contains("+++ /dev/null"),
+        "added file reversed must be deleted file mode:\n{l_rev_out}"
+    );
+    assert!(
+        l_rev_out.contains("diff --git b/del.txt a/del.txt\nnew file mode 100644")
+            && l_rev_out.contains("--- /dev/null"),
+        "deleted file reversed must be new file mode:\n{l_rev_out}"
+    );
+
+    // Root commit with `-R -p` reverses additions into deletions matching Git.
+    let l_root_rev = run_libra_command(&["log", "-R", "-p", "-1", "--format=", "HEAD~1"], &lp);
+    let g_root_rev = lsd_run_git(&gp, &["log", "-R", "-p", "-1", "--format=", "HEAD~1"]);
+    assert_cli_success(&l_root_rev, "log -R -p root");
+    assert!(g_root_rev.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&l_root_rev.stdout),
+        String::from_utf8_lossy(&g_root_rev.stdout),
+        "log -R -p root must match Git byte-for-byte"
+    );
+
+    // AC2 (TC-1781 / t4211#79): `-L:func2:file.c -R --format= -1` matches Git byte-for-byte.
+    let l_lr = run_libra_command(&["log", "-L:func2:file.c", "-R", "--format=", "-1"], &lp);
+    let g_lr = lsd_run_git(&gp, &["log", "-L:func2:file.c", "-R", "--format=", "-1"]);
+    assert_cli_success(&l_lr, "TC-1781 -L -R");
+    assert!(g_lr.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&l_lr.stdout),
+        String::from_utf8_lossy(&g_lr.stdout),
+        "TC-1781 -L -R must match Git byte-for-byte"
+    );
+}
+
+#[test]
+fn log_color_moved_zebra_blocks_dimmed_and_no_ws_tc1782() {
+    use super::{assert_cli_success, run_libra_command};
+
+    let (_work, lp, gp) = lsd_init_pair();
+    let v1 = concat!(
+        "int bigfunc(void) {\n",
+        "    int alpha_moved_statement_0123456789 = 1;\n",
+        "    int alpha_moved_second_0123456789 = 2;\n",
+        "    int bravo_moved_statement_9876543210 = 3;\n",
+        "    int bravo_moved_second_9876543210 = 4;\n",
+        "    int keep_one = 10;\n",
+        "    int keep_two = 20;\n",
+        "    return keep_one + keep_two;\n",
+        "}\n",
+    );
+    // Move alpha & bravo blocks below keep lines with altered spacing.
+    let v2 = concat!(
+        "int bigfunc(void) {\n",
+        "    int keep_one = 10;\n",
+        "    int keep_two = 20;\n",
+        "        int bravo_moved_statement_9876543210 = 3;\n",
+        "        int bravo_moved_second_9876543210 = 4;\n",
+        "        int alpha_moved_statement_0123456789 = 1;\n",
+        "        int alpha_moved_second_0123456789 = 2;\n",
+        "    return keep_one + keep_two;\n",
+        "}\n",
+    );
+    for dir in [&lp, &gp] {
+        std::fs::write(dir.join("big.c"), v1).expect("write big.c v1");
+    }
+    assert_cli_success(&run_libra_command(&["add", "big.c"], &lp), "add v1");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "v1", "--no-verify"], &lp),
+        "commit v1",
+    );
+    assert!(lsd_run_git(&gp, &["add", "big.c"]).status.success());
+    assert!(
+        lsd_run_git(&gp, &["commit", "-q", "-m", "v1"])
+            .status
+            .success()
+    );
+
+    for dir in [&lp, &gp] {
+        std::fs::write(dir.join("big.c"), v2).expect("write big.c v2");
+    }
+    assert_cli_success(&run_libra_command(&["add", "big.c"], &lp), "add v2");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "v2", "--no-verify"], &lp),
+        "commit v2",
+    );
+    assert!(lsd_run_git(&gp, &["add", "big.c"]).status.success());
+    assert!(
+        lsd_run_git(&gp, &["commit", "-q", "-m", "v2"])
+            .status
+            .success()
+    );
+
+    // TC-1782 (t4211#81): `-L:bigfunc:big.c --color-moved=zebra
+    // --color-moved-ws=ignore-all-space --color=always --format= -1` emits
+    // BOLD;MAGENTA (`\x1b[1;35m`) and BOLD;CYAN (`\x1b[1;36m`) matching Git.
+    let tc1782_args = [
+        "log",
+        "-L:bigfunc:big.c",
+        "--color-moved=zebra",
+        "--color-moved-ws=ignore-all-space",
+        "--color=always",
+        "--format=",
+        "-1",
+    ];
+    let l_zebra = run_libra_command(&tc1782_args, &lp);
+    let g_zebra = lsd_run_git(&gp, &tc1782_args);
+    assert_cli_success(&l_zebra, "TC-1782 -L --color-moved=zebra");
+    assert!(g_zebra.status.success());
+    let l_zebra_out = String::from_utf8_lossy(&l_zebra.stdout);
+    let g_zebra_out = String::from_utf8_lossy(&g_zebra.stdout);
+    assert!(
+        l_zebra_out.contains("\x1b[1;35m") && l_zebra_out.contains("\x1b[1;36m"),
+        "expected BOLD;MAGENTA and BOLD;CYAN:\n{l_zebra_out:?}"
+    );
+    assert_eq!(
+        l_zebra_out, g_zebra_out,
+        "TC-1782 -L --color-moved=zebra must match Git byte-for-byte"
+    );
+
+    // `blocks` vs `dimmed-zebra` produce distinct ANSI colors matching Git.
+    for mode in ["blocks", "dimmed-zebra"] {
+        let flag = format!("--color-moved={mode}");
+        let args = [
+            "log",
+            "-L:bigfunc:big.c",
+            &flag,
+            "--color-moved-ws=ignore-all-space",
+            "--color=always",
+            "--format=",
+            "-1",
+        ];
+        let l = run_libra_command(&args, &lp);
+        let g = lsd_run_git(&gp, &args);
+        assert_cli_success(&l, &format!("-L {flag}"));
+        assert!(g.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&l.stdout),
+            String::from_utf8_lossy(&g.stdout),
+            "log -L {flag} must match Git byte-for-byte"
+        );
+    }
+
+    // `--no-color-moved-ws` cancels earlier `--color-moved-ws=ignore-all-space`,
+    // and a later `--color-moved-ws=ignore-all-space` re-enables it.
+    let no_ws = run_libra_command(
+        &[
+            "log",
+            "-L:bigfunc:big.c",
+            "--color-moved=zebra",
+            "--color-moved-ws=ignore-all-space",
+            "--no-color-moved-ws",
+            "--color=always",
+            "--format=",
+            "-1",
+        ],
+        &lp,
+    );
+    assert_cli_success(&no_ws, "log --no-color-moved-ws");
+    let no_ws_out = String::from_utf8_lossy(&no_ws.stdout);
+    assert!(
+        !no_ws_out.contains("\x1b[1;35m") && !no_ws_out.contains("\x1b[1;36m"),
+        "--no-color-moved-ws must disable ignore-all-space:\n{no_ws_out:?}"
+    );
+    let reenabled = run_libra_command(
+        &[
+            "log",
+            "-L:bigfunc:big.c",
+            "--color-moved=zebra",
+            "--no-color-moved-ws",
+            "--color-moved-ws=ignore-all-space",
+            "--color=always",
+            "--format=",
+            "-1",
+        ],
+        &lp,
+    );
+    assert_cli_success(&reenabled, "log --no-color-moved-ws then --color-moved-ws");
+    assert_eq!(
+        String::from_utf8_lossy(&reenabled.stdout),
+        l_zebra_out,
+        "later --color-moved-ws must override earlier --no-color-moved-ws"
+    );
+}
+
+#[test]
+fn log_diff_filter_per_file_line_log_and_diagnostics_tc1789_tc1790() {
+    use super::{assert_cli_success, run_libra_command};
+
+    let (_work, lp, gp) = lsd_init_pair();
+    let v1 = concat!(
+        "int func2(void) {\n",
+        "    int a = 1;\n",
+        "    return a;\n",
+        "}\n",
+    );
+    let v2 = concat!(
+        "int func2(void) {\n",
+        "    int a = 2;\n",
+        "    return a;\n",
+        "}\n",
+    );
+    for dir in [&lp, &gp] {
+        std::fs::write(dir.join("other.txt"), "o1\n").expect("write other1");
+        std::fs::write(dir.join("b.txt"), "b1\n").expect("write b1");
+    }
+    assert_cli_success(&run_libra_command(&["add", "."], &lp), "add c1");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c1-base", "--no-verify"], &lp),
+        "commit c1",
+    );
+    assert!(lsd_run_git(&gp, &["add", "."]).status.success());
+    assert!(
+        lsd_run_git(&gp, &["commit", "-q", "-m", "c1-base"])
+            .status
+            .success()
+    );
+
+    // c2 adds `file.c` AND modifies `other.txt`: `-L:func2:file.c --diff-filter=M`
+    // MUST exclude c2 because `file.c` itself was Added (`A`), NOT Modified!
+    for dir in [&lp, &gp] {
+        std::fs::write(dir.join("file.c"), v1).expect("write file.c v1");
+        std::fs::write(dir.join("other.txt"), "o2\n").expect("write other2");
+    }
+    assert_cli_success(&run_libra_command(&["add", "."], &lp), "add c2");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c2-add-filec", "--no-verify"], &lp),
+        "commit c2",
+    );
+    assert!(lsd_run_git(&gp, &["add", "."]).status.success());
+    assert!(
+        lsd_run_git(&gp, &["commit", "-q", "-m", "c2-add-filec"])
+            .status
+            .success()
+    );
+
+    // c3 modifies `file.c` AND deletes `b.txt`: per-file filtering with
+    // `--diff-filter=M` must show ONLY `file.c` and omit `b.txt` across ALL formats.
+    for dir in [&lp, &gp] {
+        std::fs::write(dir.join("file.c"), v2).expect("write file.c v2");
+    }
+    assert_cli_success(&run_libra_command(&["rm", "b.txt"], &lp), "rm b");
+    assert_cli_success(&run_libra_command(&["add", "file.c"], &lp), "add c3");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c3-mod-filec-del-b", "--no-verify"], &lp),
+        "commit c3",
+    );
+    assert!(lsd_run_git(&gp, &["rm", "-q", "b.txt"]).status.success());
+    assert!(lsd_run_git(&gp, &["add", "file.c"]).status.success());
+    assert!(
+        lsd_run_git(&gp, &["commit", "-q", "-m", "c3-mod-filec-del-b"])
+            .status
+            .success()
+    );
+
+    // AC2: per-file filtering across `--name-status`, `--name-only`, `-p`,
+    // `--stat`, `--shortstat`, `--raw`, `--numstat`, and `--summary`.
+    for flag in [
+        "--name-status",
+        "--name-only",
+        "-p",
+        "--stat",
+        "--raw",
+        "--numstat",
+    ] {
+        let out = run_libra_command(&["log", "-1", "--diff-filter=M", flag], &lp);
+        assert_cli_success(&out, &format!("log --diff-filter=M {flag}"));
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(text.contains("file.c"), "{flag} missing file.c:\n{text}");
+        assert!(
+            !text.contains("b.txt"),
+            "{flag} leaked deleted b.txt:\n{text}"
+        );
+    }
+    let ns_m = run_libra_command(
+        &["log", "-1", "--diff-filter=M", "--name-status", "--format="],
+        &lp,
+    );
+    assert_cli_success(&ns_m, "log --diff-filter=M --name-status");
+    assert_eq!(String::from_utf8_lossy(&ns_m.stdout), "M\tfile.c\n");
+
+    let sum_m = run_libra_command(
+        &["log", "-1", "--diff-filter=M", "--summary", "--format="],
+        &lp,
+    );
+    assert_cli_success(&sum_m, "log --diff-filter=M --summary");
+    assert!(
+        sum_m.stdout.is_empty(),
+        "deleted b.txt must be filtered out of --summary:\n{}",
+        String::from_utf8_lossy(&sum_m.stdout)
+    );
+
+    // AC3 (TC-1789 / TC-1790 / t4211#90,#91): `-L` + `--diff-filter=M` / `=A`
+    // filters against the `-L`-traced file (NOT the full commit diff), matching Git.
+    for filter_flag in ["--diff-filter=M", "--diff-filter=A"] {
+        let args = [
+            "log",
+            "-L:func2:file.c",
+            filter_flag,
+            "--format=%s",
+            "--no-patch",
+        ];
+        let l = run_libra_command(&args, &lp);
+        let g = lsd_run_git(&gp, &args);
+        assert_cli_success(&l, &format!("-L {filter_flag}"));
+        assert!(g.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&l.stdout),
+            String::from_utf8_lossy(&g.stdout),
+            "TC-1789/1790 -L {filter_flag} must match Git byte-for-byte"
+        );
+    }
+
+    // AC1: exact Git diagnostics for unknown change classes and hyphen values.
+    let bogus = run_libra_command(&["log", "--diff-filter=bogus"], &lp);
+    assert_eq!(bogus.status.code(), Some(129));
+    let bogus_err = String::from_utf8_lossy(&bogus.stderr);
+    assert!(bogus_err.contains("LBR-CLI-002"), "{bogus_err}");
+    assert!(
+        bogus_err.contains("unknown change class 'o' in --diff-filter=bogus"),
+        "expected Git diagnostic, got: {bogus_err}"
+    );
+
+    let hyphen = run_libra_command(&["log", "--diff-filter", "--format=%s"], &lp);
+    assert_eq!(hyphen.status.code(), Some(129));
+    let hyphen_err = String::from_utf8_lossy(&hyphen.stderr);
+    assert!(hyphen_err.contains("LBR-CLI-002"), "{hyphen_err}");
+    assert!(
+        hyphen_err.contains("unknown change class '-' in --diff-filter=--format=%s"),
+        "expected Git hyphen diagnostic, got: {hyphen_err}"
+    );
+}
+
+#[test]
+fn log_cc_patch_stat_color_moved_matches_git_tc1169() {
+    use super::{assert_cli_success, run_libra_command, run_libra_command_with_env};
+
+    let (_work, lp, gp) = lsd_init_pair();
+    let tick = std::cell::Cell::new(1700000000i64);
+    let commit_both = |msg: &str| {
+        let ts = tick.get() + 60;
+        tick.set(ts);
+        let date = format!("{ts} +0000");
+        assert_cli_success(
+            &run_libra_command_with_env(
+                &["commit", "-m", msg, "--no-verify"],
+                &lp,
+                &[
+                    ("GIT_AUTHOR_DATE", date.as_str()),
+                    ("GIT_COMMITTER_DATE", date.as_str()),
+                ],
+            ),
+            &format!("libra commit {msg}"),
+        );
+        assert!(
+            lsd_run_git_at(&gp, &["commit", "-q", "-m", msg], ts)
+                .status
+                .success(),
+            "git commit {msg}"
+        );
+    };
+
+    let base_content = concat!(
+        "alpha_moved_line_for_t4066_0123456789\n",
+        "beta_moved_line_for_t4066_0123456789\n",
+        "gamma_anchor_line_one\n",
+        "delta_anchor_line_two\n",
+        "epsilon_anchor_line_three\n",
+    );
+    for dir in [&lp, &gp] {
+        std::fs::write(dir.join("file"), base_content).expect("write base");
+    }
+    assert_cli_success(&run_libra_command(&["add", "file"], &lp), "add base");
+    assert!(lsd_run_git(&gp, &["add", "file"]).status.success());
+    commit_both("base");
+
+    // Side branch moves lines inside `file` and adds `side.txt`.
+    assert_cli_success(&run_libra_command(&["switch", "-c", "side"], &lp), "side");
+    assert!(
+        lsd_run_git(&gp, &["checkout", "-q", "-b", "side"])
+            .status
+            .success()
+    );
+    let moved_content = concat!(
+        "gamma_anchor_line_one\n",
+        "delta_anchor_line_two\n",
+        "epsilon_anchor_line_three\n",
+        "alpha_moved_line_for_t4066_0123456789\n",
+        "beta_moved_line_for_t4066_0123456789\n",
+    );
+    for dir in [&lp, &gp] {
+        std::fs::write(dir.join("file"), moved_content).expect("write moved");
+        std::fs::write(dir.join("side.txt"), "side\n").expect("write side.txt");
+    }
+    assert_cli_success(&run_libra_command(&["add", "."], &lp), "add side");
+    assert!(lsd_run_git(&gp, &["add", "."]).status.success());
+    commit_both("side-move");
+
+    // Main branch adds `main.txt` and merges `side` cleanly (no combined hunks).
+    assert_cli_success(&run_libra_command(&["switch", "main"], &lp), "main");
+    assert!(
+        lsd_run_git(&gp, &["checkout", "-q", "main"])
+            .status
+            .success()
+    );
+    for dir in [&lp, &gp] {
+        std::fs::write(dir.join("main.txt"), "main\n").expect("write main.txt");
+    }
+    assert_cli_success(&run_libra_command(&["add", "main.txt"], &lp), "add main");
+    assert!(lsd_run_git(&gp, &["add", "main.txt"]).status.success());
+    commit_both("main-add");
+
+    let clean_ts = tick.get() + 60;
+    tick.set(clean_ts);
+    let clean_merge_date = format!("{clean_ts} +0000");
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["merge", "side", "-m", "clean-merge", "--no-verify"],
+            &lp,
+            &[
+                ("GIT_AUTHOR_DATE", clean_merge_date.as_str()),
+                ("GIT_COMMITTER_DATE", clean_merge_date.as_str()),
+            ],
+        ),
+        "clean merge",
+    );
+    assert!(
+        lsd_run_git_at(
+            &gp,
+            &["merge", "-q", "--no-ff", "side", "-m", "clean-merge"],
+            clean_ts
+        )
+        .status
+        .success()
+    );
+
+    // Non-trivial conflicting merge producing a `diff --cc` hunk on `conflict.txt`.
+    for dir in [&lp, &gp] {
+        std::fs::write(dir.join("conflict.txt"), "orig\n").expect("write orig");
+    }
+    assert_cli_success(
+        &run_libra_command(&["add", "conflict.txt"], &lp),
+        "add orig",
+    );
+    assert!(lsd_run_git(&gp, &["add", "conflict.txt"]).status.success());
+    commit_both("pre-conflict");
+
+    assert_cli_success(&run_libra_command(&["switch", "-c", "side2"], &lp), "side2");
+    assert!(
+        lsd_run_git(&gp, &["checkout", "-q", "-b", "side2"])
+            .status
+            .success()
+    );
+    for dir in [&lp, &gp] {
+        std::fs::write(dir.join("conflict.txt"), "side2-val\n").expect("write side2");
+    }
+    assert_cli_success(
+        &run_libra_command(&["add", "conflict.txt"], &lp),
+        "add side2",
+    );
+    assert!(lsd_run_git(&gp, &["add", "conflict.txt"]).status.success());
+    commit_both("side2-edit");
+
+    assert_cli_success(&run_libra_command(&["switch", "main"], &lp), "main2");
+    assert!(
+        lsd_run_git(&gp, &["checkout", "-q", "main"])
+            .status
+            .success()
+    );
+    for dir in [&lp, &gp] {
+        std::fs::write(dir.join("conflict.txt"), "main2-val\n").expect("write main2");
+    }
+    assert_cli_success(
+        &run_libra_command(&["add", "conflict.txt"], &lp),
+        "add main2",
+    );
+    assert!(lsd_run_git(&gp, &["add", "conflict.txt"]).status.success());
+    commit_both("main2-edit");
+
+    let _ = run_libra_command(&["merge", "side2", "-m", "evil-merge", "--no-verify"], &lp);
+    let _ = lsd_run_git(&gp, &["merge", "-q", "--no-commit", "side2"]);
+    for dir in [&lp, &gp] {
+        std::fs::write(dir.join("conflict.txt"), "resolved-val\n").expect("write resolved");
+    }
+    assert_cli_success(
+        &run_libra_command(&["add", "conflict.txt"], &lp),
+        "add resolved",
+    );
+    assert!(lsd_run_git(&gp, &["add", "conflict.txt"]).status.success());
+    commit_both("evil-merge");
+
+    // TC-1169 (`t/t4066-diff-emit-delay.sh#2`): compare both `--color=never` and
+    // `--color=always` against host Git 2.56.0 byte-for-byte.
+    for color_arg in ["--color=never", "--color=always"] {
+        let args = [
+            "log",
+            "--format=commit %s",
+            "--cc",
+            "-p",
+            "--stat",
+            "--color-moved",
+            color_arg,
+        ];
+        let l = run_libra_command(&args, &lp);
+        let g = lsd_run_git(&gp, &args);
+        assert_cli_success(&l, &format!("TC-1169 {color_arg}"));
+        assert!(g.status.success(), "git TC-1169 {color_arg}");
+        let l_out = String::from_utf8_lossy(&l.stdout);
+        let g_out = String::from_utf8_lossy(&g.stdout);
+        assert_eq!(
+            l_out, g_out,
+            "TC-1169 log --format=\"commit %s\" --cc -p --stat --color-moved {color_arg} must match Git byte-for-byte"
+        );
+        // Clean merge must not emit a dangling blank line after its diffstat.
+        assert!(
+            !l_out.contains("1 deletion(-)\n\ncommit "),
+            "clean merge must not emit dangling blank line:\n{l_out}"
+        );
+    }
+}
+
+/// LSD-07 (`#950`, TC-1715 / `t/t4202-log.sh#62`): valueless `log.decorate`
+/// (via `-c log.decorate` and persisted SQLite/Redb config row) maps to
+/// `short` decorations while `--pretty=raw` still suppresses config decoration
+/// and explicit boolean spellings stay intact.
+#[tokio::test]
+async fn log_decorate_valueless_key_and_raw_suppression_tc1715() {
+    let dir = tempdir().expect("tempdir");
+    let p = dir.path();
+    assert_cli_success(
+        &run_libra_command(&["init", "--initial-branch", "main"], p),
+        "init",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Test"], p),
+        "user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "test@example.com"], p),
+        "user.email",
+    );
+    std::fs::write(p.join("a.txt"), "hello\n").expect("write a");
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], p), "add");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "initial", "--no-verify"], p),
+        "commit",
+    );
+    assert_cli_success(&run_libra_command(&["tag", "v1"], p), "tag v1");
+
+    // 1. `-c log.decorate log --oneline` enables short decorations.
+    let cli_deco = run_libra_command(&["-c", "log.decorate", "log", "--oneline"], p);
+    assert_cli_success(&cli_deco, "-c log.decorate log --oneline");
+    let cli_deco_out = String::from_utf8_lossy(&cli_deco.stdout);
+    assert!(
+        cli_deco_out.contains("(HEAD -> main, tag: v1) initial"),
+        "valueless `-c log.decorate` must enable short decorations: {cli_deco_out}"
+    );
+
+    // 2. `--pretty=raw` suppresses config decoration, while explicit `--decorate=short` overrides it.
+    let cli_raw = run_libra_command(&["-c", "log.decorate", "log", "--pretty=raw"], p);
+    assert_cli_success(&cli_raw, "-c log.decorate log --pretty=raw");
+    let cli_raw_out = String::from_utf8_lossy(&cli_raw.stdout);
+    assert!(
+        !cli_raw_out.contains("HEAD -> main") && !cli_raw_out.contains("tag: v1"),
+        "--pretty=raw must suppress valueless log.decorate: {cli_raw_out}"
+    );
+    let cli_raw_explicit = run_libra_command(
+        &[
+            "-c",
+            "log.decorate",
+            "log",
+            "--pretty=raw",
+            "--decorate=short",
+        ],
+        p,
+    );
+    assert_cli_success(&cli_raw_explicit, "--pretty=raw --decorate=short");
+    assert!(
+        String::from_utf8_lossy(&cli_raw_explicit.stdout).contains("(HEAD -> main, tag: v1)"),
+        "explicit --decorate=short must still decorate --pretty=raw"
+    );
+
+    // 3. Explicit boolean/named values via `-c` stay intact.
+    for truthy in ["true", "yes", "on", "1", "short"] {
+        let out = run_libra_command(
+            &["-c", &format!("log.decorate={truthy}"), "log", "--oneline"],
+            p,
+        );
+        assert_cli_success(&out, truthy);
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("(HEAD -> main, tag: v1)"),
+            "log.decorate={truthy} must enable short decorations"
+        );
+    }
+    let full = run_libra_command(&["-c", "log.decorate=full", "log", "--oneline"], p);
+    assert_cli_success(&full, "log.decorate=full");
+    assert!(
+        String::from_utf8_lossy(&full.stdout)
+            .contains("(HEAD -> refs/heads/main, tag: refs/tags/v1)"),
+        "log.decorate=full must render full ref names: {}",
+        String::from_utf8_lossy(&full.stdout)
+    );
+    for falsy in ["false", "no", "off", "0", "invalid"] {
+        let out = run_libra_command(
+            &["-c", &format!("log.decorate={falsy}"), "log", "--oneline"],
+            p,
+        );
+        assert_cli_success(&out, falsy);
+        assert!(
+            !String::from_utf8_lossy(&out.stdout).contains("HEAD ->"),
+            "log.decorate={falsy} must disable decorations: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+
+    // 4. Persisted valueless `log.decorate` row (SQLite & pure-Redb) enables short decorations.
+    let store = libra::storage::runtime::open_repo_config_store_read_write(&p.join(".libra"))
+        .await
+        .expect("open repo config store");
+    libra::internal::config::ConfigKv::set_valueless_with_store(store.as_ref(), "log.decorate")
+        .await
+        .expect("seed valueless log.decorate");
+    drop(store);
+
+    let db_deco = run_libra_command(&["log", "--oneline"], p);
+    assert_cli_success(&db_deco, "persisted valueless log.decorate");
+    let db_deco_out = String::from_utf8_lossy(&db_deco.stdout);
+    assert!(
+        db_deco_out.contains("(HEAD -> main, tag: v1) initial"),
+        "persisted valueless log.decorate must enable short decorations: {db_deco_out}"
+    );
+    let db_raw = run_libra_command(&["log", "--pretty=raw"], p);
+    assert_cli_success(&db_raw, "persisted valueless log.decorate --pretty=raw");
+    assert!(
+        !String::from_utf8_lossy(&db_raw.stdout).contains("HEAD -> main"),
+        "--pretty=raw must suppress persisted valueless log.decorate"
+    );
+}
+
+/// LSD-08 (`#951`, TC-1716 / `t/t4202-log.sh#63`): valueless
+/// `log.excludeDecoration` emits `error: missing value for 'log.excludeDecoration'`
+/// once on stderr, exits 0, and leaves decorations unchanged, while explicit
+/// empty string `log.excludeDecoration=` still excludes all non-HEAD refs.
+#[tokio::test]
+async fn log_exclude_decoration_valueless_diagnostic_tc1716() {
+    let dir = tempdir().expect("tempdir");
+    let p = dir.path();
+    assert_cli_success(
+        &run_libra_command(&["init", "--initial-branch", "main"], p),
+        "init",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Test"], p),
+        "user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "test@example.com"], p),
+        "user.email",
+    );
+    std::fs::write(p.join("a.txt"), "hello\n").expect("write a");
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], p), "add");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "initial", "--no-verify"], p),
+        "commit",
+    );
+    assert_cli_success(&run_libra_command(&["tag", "v1"], p), "tag v1");
+
+    // 1. `-c log.excludeDecoration` (any casing) emits exact Git diagnostic once, exits 0, keeps decorations.
+    for key in ["log.excludeDecoration", "log.excludedecoration"] {
+        let out = run_libra_command(&["-c", key, "log", "--decorate=short", "--oneline"], p);
+        assert_cli_success(&out, &format!("-c {key} log"));
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            stderr, "error: missing value for 'log.excludeDecoration'\n",
+            "exact Git missing-value diagnostic expected for {key}"
+        );
+        assert!(
+            stdout.contains("(HEAD -> main, tag: v1) initial"),
+            "decorations must stay unchanged for valueless {key}: {stdout}"
+        );
+    }
+
+    // 2. Explicit empty string `log.excludeDecoration=` stays distinct (no error, excludes non-HEAD refs).
+    let empty_out = run_libra_command(
+        &[
+            "-c",
+            "log.excludeDecoration=",
+            "log",
+            "--decorate=short",
+            "--oneline",
+        ],
+        p,
+    );
+    assert_cli_success(&empty_out, "-c log.excludeDecoration=");
+    assert_eq!(String::from_utf8_lossy(&empty_out.stderr), "");
+    assert!(
+        String::from_utf8_lossy(&empty_out.stdout).contains("(HEAD) initial"),
+        "empty log.excludeDecoration= must exclude non-HEAD refs: {}",
+        String::from_utf8_lossy(&empty_out.stdout)
+    );
+
+    // 3. Sibling valid glob + valueless entry: valid glob still applies, valueless emits error once.
+    let mixed = run_libra_command(
+        &[
+            "-c",
+            "log.excludeDecoration=refs/tags/*",
+            "-c",
+            "log.excludeDecoration",
+            "log",
+            "--decorate=short",
+            "--oneline",
+        ],
+        p,
+    );
+    assert_cli_success(&mixed, "mixed valid + valueless log.excludeDecoration");
+    assert_eq!(
+        String::from_utf8_lossy(&mixed.stderr),
+        "error: missing value for 'log.excludeDecoration'\n"
+    );
+    let mixed_out = String::from_utf8_lossy(&mixed.stdout);
+    assert!(
+        mixed_out.contains("(HEAD -> main) initial") && !mixed_out.contains("tag: v1"),
+        "sibling valid refs/tags/* exclusion must still apply: {mixed_out}"
+    );
+
+    // 4. `--decorate-refs` overrides `log.excludeDecoration`.
+    let override_out = run_libra_command(
+        &[
+            "-c",
+            "log.excludeDecoration=refs/tags/*",
+            "-c",
+            "log.excludeDecoration",
+            "log",
+            "--decorate=short",
+            "--decorate-refs=refs/tags/*",
+            "--oneline",
+        ],
+        p,
+    );
+    assert_cli_success(&override_out, "--decorate-refs precedence");
+    assert!(
+        String::from_utf8_lossy(&override_out.stdout).contains("tag: v1"),
+        "--decorate-refs must take precedence over log.excludeDecoration"
+    );
+
+    // 5. Persisted valueless `log.excludeDecoration` in SQLite/Redb repo store.
+    let store = libra::storage::runtime::open_repo_config_store_read_write(&p.join(".libra"))
+        .await
+        .expect("open repo config store");
+    libra::internal::config::ConfigKv::add_valueless_with_store(
+        store.as_ref(),
+        "log.excludeDecoration",
+    )
+    .await
+    .expect("seed valueless log.excludeDecoration");
+    drop(store);
+
+    let db_out = run_libra_command(&["log", "--decorate=short", "--oneline"], p);
+    assert_cli_success(&db_out, "persisted valueless log.excludeDecoration");
+    assert_eq!(
+        String::from_utf8_lossy(&db_out.stderr),
+        "error: missing value for 'log.excludeDecoration'\n"
+    );
+    assert!(
+        String::from_utf8_lossy(&db_out.stdout).contains("(HEAD -> main, tag: v1) initial"),
+        "persisted valueless entry must leave decorations unchanged"
+    );
+}
+
+/// LSD-27 (`#1040`, TC-2368, TC-2395, TC-2409): `log -g --format=%gs` matches
+/// host Git 2.56.0 across all 12 sub-tests (`--merge` & `--apply` × default &
+/// `GIT_REFLOG_ACTION=my-reflog-action` × `--continue`, `--skip`, `--abort`),
+/// plus cross-process `GIT_REFLOG_ACTION` behavior.
+#[test]
+fn log_walk_reflogs_rebase_messages_and_git_reflog_action_tc2368_tc2409() {
+    let setup_pair = || {
+        let dir = tempdir().expect("tempdir");
+        let lp = dir.path().join("libra");
+        let gp = dir.path().join("git");
+        std::fs::create_dir_all(&lp).unwrap();
+        std::fs::create_dir_all(&gp).unwrap();
+
+        assert_cli_success(
+            &run_libra_command(&["init", "--initial-branch", "main"], &lp),
+            "libra init",
+        );
+        assert_cli_success(
+            &run_libra_command(&["config", "user.name", "Test"], &lp),
+            "l name",
+        );
+        assert_cli_success(
+            &run_libra_command(&["config", "user.email", "test@example.com"], &lp),
+            "l email",
+        );
+        assert!(lsd_run_git(&gp, &["init", "-b", "main"]).status.success());
+        assert!(
+            lsd_run_git(&gp, &["config", "user.name", "Test"])
+                .status
+                .success()
+        );
+        assert!(
+            lsd_run_git(&gp, &["config", "user.email", "test@example.com"])
+                .status
+                .success()
+        );
+
+        let commit_both = |file: &str, content: &str, msg: &str| {
+            std::fs::write(lp.join(file), content).unwrap();
+            std::fs::write(gp.join(file), content).unwrap();
+            assert_cli_success(&run_libra_command(&["add", file], &lp), "l add");
+            assert_cli_success(
+                &run_libra_command(&["commit", "-m", msg, "--no-verify"], &lp),
+                "l commit",
+            );
+            assert!(lsd_run_git(&gp, &["add", file]).status.success());
+            assert!(lsd_run_git(&gp, &["commit", "-m", msg]).status.success());
+        };
+
+        commit_both("f.txt", "base\n", "base");
+        assert_cli_success(
+            &run_libra_command(&["switch", "-c", "topic"], &lp),
+            "l topic",
+        );
+        assert!(
+            lsd_run_git(&gp, &["checkout", "-b", "topic"])
+                .status
+                .success()
+        );
+        commit_both("ok1.txt", "ok1\n", "pick-one");
+        commit_both("f.txt", "topic-edit\n", "conflict-commit");
+        commit_both("ok2.txt", "ok2\n", "pick-two");
+
+        assert_cli_success(&run_libra_command(&["switch", "main"], &lp), "l main");
+        assert!(lsd_run_git(&gp, &["checkout", "main"]).status.success());
+        commit_both("f.txt", "main-edit\n", "main-change");
+
+        assert_cli_success(&run_libra_command(&["switch", "topic"], &lp), "l topic2");
+        assert!(lsd_run_git(&gp, &["checkout", "topic"]).status.success());
+        (dir, lp, gp)
+    };
+
+    for mode in ["--merge", "--apply"] {
+        for action_env in [None, Some("my-reflog-action")] {
+            let env_pairs: Vec<(&str, &str)> = action_env
+                .into_iter()
+                .map(|v| ("GIT_REFLOG_ACTION", v))
+                .collect();
+
+            for op in ["continue", "skip", "abort"] {
+                let (_dir, lp, gp) = setup_pair();
+
+                let l_start =
+                    run_libra_command_with_env(&["rebase", mode, "main"], &lp, &env_pairs);
+                assert!(
+                    !l_start.status.success(),
+                    "libra conflict expected: {mode} {op}"
+                );
+
+                let mut g_cmd = std::process::Command::new("git");
+                g_cmd
+                    .current_dir(&gp)
+                    .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                    .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                    .args(["rebase", mode, "main"]);
+                for (k, v) in &env_pairs {
+                    g_cmd.env(k, v);
+                }
+                let g_start = g_cmd.output().expect("git rebase start");
+                assert!(
+                    !g_start.status.success(),
+                    "git conflict expected: {mode} {op}"
+                );
+
+                let (l_op, g_op) = match op {
+                    "continue" => {
+                        std::fs::write(lp.join("f.txt"), "resolved\n").unwrap();
+                        std::fs::write(gp.join("f.txt"), "resolved\n").unwrap();
+                        assert_cli_success(&run_libra_command(&["add", "f.txt"], &lp), "l add res");
+                        assert!(lsd_run_git(&gp, &["add", "f.txt"]).status.success());
+                        let l =
+                            run_libra_command_with_env(&["rebase", "--continue"], &lp, &env_pairs);
+                        let mut gc = std::process::Command::new("git");
+                        gc.current_dir(&gp)
+                            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                            .env("GIT_EDITOR", "true")
+                            .args(["rebase", "--continue"]);
+                        for (k, v) in &env_pairs {
+                            gc.env(k, v);
+                        }
+                        (l, gc.output().expect("git continue"))
+                    }
+                    "skip" => {
+                        let l = run_libra_command_with_env(&["rebase", "--skip"], &lp, &env_pairs);
+                        let mut gc = std::process::Command::new("git");
+                        gc.current_dir(&gp)
+                            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                            .args(["rebase", "--skip"]);
+                        for (k, v) in &env_pairs {
+                            gc.env(k, v);
+                        }
+                        (l, gc.output().expect("git skip"))
+                    }
+                    _ => {
+                        let l = run_libra_command_with_env(&["rebase", "--abort"], &lp, &env_pairs);
+                        let mut gc = std::process::Command::new("git");
+                        gc.current_dir(&gp)
+                            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                            .args(["rebase", "--abort"]);
+                        for (k, v) in &env_pairs {
+                            gc.env(k, v);
+                        }
+                        (l, gc.output().expect("git abort"))
+                    }
+                };
+                assert_cli_success(&l_op, &format!("libra {mode} {action_env:?} {op}"));
+                assert!(g_op.status.success(), "git {mode} {action_env:?} {op}");
+
+                let head_count = match op {
+                    "continue" => "-5",
+                    "skip" => "-4",
+                    _ => "-3",
+                };
+                let l_head = run_libra_command(&["log", "-g", "--format=%gs", head_count], &lp);
+                assert_cli_success(&l_head, "libra HEAD reflog");
+                let g_head = lsd_run_git(&gp, &["log", "-g", "--format=%gs", head_count]);
+                assert!(g_head.status.success(), "git HEAD reflog");
+                assert_eq!(
+                    String::from_utf8_lossy(&l_head.stdout),
+                    String::from_utf8_lossy(&g_head.stdout),
+                    "HEAD reflog %gs mismatch for mode={mode} env={action_env:?} op={op}"
+                );
+
+                // Branch reflog: compare normalized onto-OID format on finish, unchanged on abort.
+                let l_main_oid =
+                    String::from_utf8_lossy(&run_libra_command(&["rev-parse", "main"], &lp).stdout)
+                        .trim()
+                        .to_string();
+                let g_main_oid =
+                    String::from_utf8_lossy(&lsd_run_git(&gp, &["rev-parse", "main"]).stdout)
+                        .trim()
+                        .to_string();
+                let l_br = run_libra_command(&["log", "-g", "--format=%gs", "-2", "topic"], &lp);
+                assert_cli_success(&l_br, "libra topic reflog");
+                let g_br = lsd_run_git(&gp, &["log", "-g", "--format=%gs", "-2", "topic"]);
+                assert!(g_br.status.success(), "git topic reflog");
+                let l_br_norm =
+                    String::from_utf8_lossy(&l_br.stdout).replace(&l_main_oid, "<ONTO>");
+                let g_br_norm =
+                    String::from_utf8_lossy(&g_br.stdout).replace(&g_main_oid, "<ONTO>");
+                assert_eq!(
+                    l_br_norm, g_br_norm,
+                    "topic reflog %gs mismatch for mode={mode} env={action_env:?} op={op}"
+                );
+            }
+        }
+    }
+
+    // Cross-process GIT_REFLOG_ACTION: start with `custom-action`, continue with unset env uses `rebase`.
+    let (_dir, lp, _gp) = setup_pair();
+    let start = run_libra_command_with_env(
+        &["rebase", "--merge", "main"],
+        &lp,
+        &[("GIT_REFLOG_ACTION", "custom-action")],
+    );
+    assert!(!start.status.success());
+    std::fs::write(lp.join("f.txt"), "resolved\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], &lp), "add res");
+    let cont = run_libra_command(&["rebase", "--continue"], &lp);
+    assert_cli_success(&cont, "continue without GIT_REFLOG_ACTION");
+    let head = run_libra_command(&["log", "-g", "--format=%gs", "-5"], &lp);
+    assert_cli_success(&head, "cross-process HEAD reflog");
+    let lines: Vec<String> = String::from_utf8_lossy(&head.stdout)
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(
+        lines,
+        vec![
+            "rebase (finish): returning to refs/heads/topic",
+            "rebase (pick): pick-two",
+            "rebase (continue): conflict-commit",
+            "custom-action (pick): pick-one",
+            "custom-action (start): checkout main",
+        ]
+    );
+}
+
+/// LSD-27 AC3 (`I1040-08` / TC-3456): starting on default `main`, Option B
+/// (`ADR-I1040-03`) keeps unflagged `branch -m main A` locked while
+/// `branch --git-compat -m main A` renames `main` to `A` and the full `t6016`
+/// history renders `log --graph --format=%s --all` line-for-line equal to
+/// `t6016:53-72`.
+#[test]
+fn log_issue1040_tc3456_git_compat_main_rename_and_graph_all() {
+    let repo = i1040_init_repo_with_branch("main");
+    let p = repo.path();
+    let base: u64 = 1_700_000_000;
+
+    i1040_commit_at(p, "foo.txt", "A1\n", "A1", base + 60, Some("A1"));
+    // Unflagged `branch -m main A` remains locked per ADR-I1040-03 Option B.
+    let denied = run_libra_command(&["branch", "-m", "main", "A"], p);
+    assert!(
+        !denied.status.success(),
+        "default branch -m main A stays locked"
+    );
+    // Explicit `--git-compat` renames `main` -> `A`.
+    assert_cli_success(
+        &run_libra_command(&["branch", "--git-compat", "-m", "main", "A"], p),
+        "branch --git-compat -m main A",
+    );
+
+    i1040_commit_at(p, "foo.txt", "A2\n", "A2", base + 120, Some("A2"));
+    i1040_commit_at(p, "foo.txt", "A3\n", "A3", base + 180, Some("A3"));
+
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-b", "B", "A1"], p),
+        "co B",
+    );
+    i1040_commit_at(p, "bar.txt", "B1\n", "B1", base + 240, Some("B1"));
+    i1040_commit_at(p, "bar.txt", "B2\n", "B2", base + 300, Some("B2"));
+
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-b", "C", "A2"], p),
+        "co C",
+    );
+    i1040_commit_at(p, "baz.txt", "C1\n", "C1", base + 360, Some("C1"));
+    i1040_commit_at(p, "baz.txt", "C2\n", "C2", base + 420, Some("C2"));
+
+    assert_cli_success(&run_libra_command(&["checkout", "A"], p), "co A");
+    let ts_a4 = format!("{} +0000", base + 480);
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["merge", "B", "C", "-m", "A4", "--no-verify"],
+            p,
+            &[("GIT_AUTHOR_DATE", &ts_a4), ("GIT_COMMITTER_DATE", &ts_a4)],
+        ),
+        "octopus A4",
+    );
+    assert_cli_success(&run_libra_command(&["tag", "A4"], p), "tag A4");
+    i1040_commit_at(p, "foo.txt", "A5\n", "A5", base + 540, Some("A5"));
+
+    assert_cli_success(&run_libra_command(&["checkout", "C"], p), "co C2");
+    i1040_commit_at(p, "baz.txt", "C3\n", "C3", base + 600, Some("C3"));
+    i1040_commit_at(p, "baz.txt", "C4\n", "C4", base + 660, Some("C4"));
+
+    assert_cli_success(&run_libra_command(&["checkout", "A"], p), "co A2");
+    let ts_a6 = format!("{} +0000", base + 720);
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["merge", "-s", "ours", "C", "-m", "A6", "--no-verify"],
+            p,
+            &[("GIT_AUTHOR_DATE", &ts_a6), ("GIT_COMMITTER_DATE", &ts_a6)],
+        ),
+        "merge -s ours A6",
+    );
+    assert_cli_success(&run_libra_command(&["tag", "A6"], p), "tag A6");
+    i1040_commit_at(p, "bar.txt", "A7\n", "A7", base + 780, Some("A7"));
+
+    let out = run_libra_command(&["log", "--graph", "--format=%s", "--all"], p);
+    assert_cli_success(&out, "log --graph --format=%s --all");
+    let actual: Vec<String> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(|line| line.trim_end().to_string())
+        .collect();
+    let expected: Vec<&str> = vec![
+        "* A7", "*   A6", "|\\", "| * C4", "| * C3", "* | A5", "| |", "|  \\", "*-. | A4",
+        "|\\ \\|", "| | * C2", "| | * C1", "| * | B2", "| * | B1", "* | | A3", "| |/", "|/|",
+        "* | A2", "|/", "* A1",
+    ];
+    assert_eq!(actual, expected);
+}
+
+/// RBT-01 (#533 / TC-1713): `log --decorate` displays all levels of nested
+/// annotated tags including when inner tags are deleted or kept under
+/// `--decorate=short` / `--decorate=full`.
+#[test]
+fn rbt01_decorate_nested_annotated_tags_tc1713() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+
+    assert_cli_success(
+        &run_libra_command(&["tag", "-a", "-m", "inner", "inner-tag", "HEAD"], p),
+        "create inner-tag",
+    );
+    let inner_oid = String::from_utf8_lossy(
+        &run_libra_command(&["rev-parse", "refs/tags/inner-tag"], p).stdout,
+    )
+    .trim()
+    .to_string();
+    assert_cli_success(
+        &run_libra_command(&["tag", "-a", "-m", "middle", "mid-tag", &inner_oid], p),
+        "create mid-tag -> inner-tag",
+    );
+    let mid_oid =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "refs/tags/mid-tag"], p).stdout)
+            .trim()
+            .to_string();
+    assert_cli_success(
+        &run_libra_command(&["tag", "-a", "-m", "outer", "outer-tag", &mid_oid], p),
+        "create outer-tag -> mid-tag",
+    );
+
+    // All three levels decorate the peeled commit under both short and full modes.
+    let full = run_log_with_snapshot(p, &["log", "--decorate=full", "-1"]);
+    assert_cli_success(&full, "log --decorate=full -1");
+    let full_first = String::from_utf8_lossy(&full.stdout)
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .to_string();
+    for expected in [
+        "tag: refs/tags/outer-tag",
+        "tag: refs/tags/mid-tag",
+        "tag: refs/tags/inner-tag",
+    ] {
+        assert!(
+            full_first.contains(expected),
+            "expected {expected} in full decorate line: {full_first}"
+        );
+    }
+
+    // Deleting the inner and middle refs leaves outer-tag pointing through the
+    // tag-of-tag-of-tag object chain; outer-tag must still peel & decorate HEAD.
+    assert_cli_success(
+        &run_libra_command(&["tag", "-d", "inner-tag", "mid-tag"], p),
+        "delete inner-tag and mid-tag refs",
+    );
+    let after_del = run_log_with_snapshot(p, &["log", "-1", "--format=%D"]);
+    assert_cli_success(&after_del, "log --format=%D after deleting inner refs");
+    let dec = String::from_utf8_lossy(&after_del.stdout);
+    assert!(
+        dec.contains("tag: outer-tag") && !dec.contains("mid-tag") && !dec.contains("inner-tag"),
+        "expected only outer-tag to decorate after inner refs deleted: {dec:?}"
+    );
+}
+
+/// LSD-15 (#960 / TC-1735, TC-1736): `log --decorate --color=always` uses
+/// `color.decorate.grafted` for the `replaced` marker under both default
+/// `refs/replace` and custom `GIT_REPLACE_REF_BASE`.
+#[test]
+fn lsd15_log_replace_ref_base_and_grafted_color_tc1735_tc1736() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+
+    std::fs::write(p.join("f.txt"), "v2\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], p), "add f");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "second", "--no-verify"], p),
+        "commit second",
+    );
+    let c1 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD~1"], p).stdout)
+        .trim()
+        .to_string();
+    let c2 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+
+    assert_cli_success(
+        &run_libra_command(&["config", "color.decorate.grafted", "blue"], p),
+        "set color.decorate.grafted=blue",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["replace", "--graft", &c2, &c1],
+            p,
+            &[("GIT_REPLACE_REF_BASE", "refs/replace2/")],
+        ),
+        "replace --graft under refs/replace2/",
+    );
+
+    let with_env = run_libra_command_with_env(
+        &["log", "--decorate=short", "--color=always", "-1"],
+        p,
+        &[("GIT_REPLACE_REF_BASE", "refs/replace2/")],
+    );
+    assert_cli_success(&with_env, "log --decorate --color=always under replace2");
+    let with_env_out = String::from_utf8_lossy(&with_env.stdout);
+    assert!(
+        with_env_out.contains("\x1b[34mreplaced\x1b[m"),
+        "expected blue-colored `replaced` marker under GIT_REPLACE_REF_BASE=refs/replace2/: {with_env_out:?}"
+    );
+
+    let without_env = run_libra_command(&["log", "--decorate=short", "-1"], p);
+    assert_cli_success(&without_env, "log --decorate without GIT_REPLACE_REF_BASE");
+    assert!(
+        !String::from_utf8_lossy(&without_env.stdout).contains("replaced"),
+        "default log must not show replaced for refs/replace2/ entry"
     );
 }

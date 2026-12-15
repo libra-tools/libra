@@ -1,5 +1,7 @@
 //! Implements `show-ref` to list all refs (branches, tags) with their object IDs.
 
+use std::collections::{HashMap, HashSet};
+
 use clap::Parser;
 use serde::Serialize;
 
@@ -10,13 +12,15 @@ use crate::{
     },
     internal::{
         branch::{Branch, BranchStoreError},
-        config::ConfigKv,
         head::Head,
         tag::{self, ListTagError},
+        worktree_scope::WorktreeScope,
     },
+    storage::StorageBackendKind,
     utils::{
         error::{CliError, CliResult, StableErrorCode},
         output::OutputConfig,
+        util,
     },
 };
 
@@ -217,10 +221,17 @@ fn show_ref_tag_list_error(error: ListTagError) -> CliError {
 }
 
 async fn collect_show_ref_entries(args: &ShowRefArgs) -> CliResult<Vec<ShowRefEntry>> {
+    let show_all = !args.heads && !args.tags;
     let show_heads = args.heads || !args.tags;
     let show_tags = args.tags || !args.heads;
-    let mut entries =
-        collect_raw_show_ref_entries(args.head, show_heads, show_tags, args.dereference).await?;
+    let mut entries = collect_raw_show_ref_entries_scoped(
+        args.head,
+        show_heads,
+        show_tags,
+        show_all,
+        args.dereference,
+    )
+    .await?;
     if !args.pattern.is_empty() {
         entries.retain(|entry| {
             entry.refname == "HEAD"
@@ -231,6 +242,8 @@ async fn collect_show_ref_entries(args: &ShowRefArgs) -> CliResult<Vec<ShowRefEn
         });
     }
 
+    entries.sort_by(|a, b| show_ref_sort_key(&a.refname).cmp(&show_ref_sort_key(&b.refname)));
+
     if entries.is_empty() {
         return Err(CliError::failure("no matching refs found")
             .with_stable_code(StableErrorCode::CliInvalidTarget));
@@ -239,19 +252,199 @@ async fn collect_show_ref_entries(args: &ShowRefArgs) -> CliResult<Vec<ShowRefEn
     Ok(entries)
 }
 
+fn show_ref_sort_key(refname: &str) -> (&[u8], bool) {
+    match refname.strip_suffix("^{}") {
+        Some(base) => (base.as_bytes(), true),
+        None => (refname.as_bytes(), false),
+    }
+}
+
+pub(crate) async fn list_raw_tag_refs_for_show_ref()
+-> CliResult<Vec<(String, git_internal::hash::ObjectHash)>> {
+    let backend = crate::storage::runtime::detect_current_repo_backend().map_err(|err| {
+        CliError::fatal(format!("failed to list tags: {err}"))
+            .with_stable_code(StableErrorCode::IoReadFailed)
+    })?;
+    let records = match backend {
+        StorageBackendKind::Sqlite => {
+            #[cfg(feature = "storage-sqlite")]
+            {
+                use crate::storage::GitStore;
+                let db = crate::internal::db::get_db_conn_instance().await;
+                let store = crate::storage::SqliteGitStore::from_connection(db, true);
+                store.list_refs(None).await.map_err(|err| {
+                    CliError::fatal(format!("failed to list tags: {err}"))
+                        .with_stable_code(StableErrorCode::IoReadFailed)
+                })?
+            }
+            #[cfg(not(feature = "storage-sqlite"))]
+            {
+                Vec::new()
+            }
+        }
+        StorageBackendKind::Redb => {
+            let store = crate::storage::runtime::open_current_git_store_read_only()
+                .await
+                .map_err(|err| {
+                    CliError::fatal(format!("failed to list tags: {err}"))
+                        .with_stable_code(StableErrorCode::IoReadFailed)
+                })?;
+            store.list_refs(None).await.map_err(|err| {
+                CliError::fatal(format!("failed to list tags: {err}"))
+                    .with_stable_code(StableErrorCode::IoReadFailed)
+            })?
+        }
+    };
+    let mut out = Vec::new();
+    for rec in records {
+        let crate::storage::RefKey::Tag { name } = rec.key else {
+            continue;
+        };
+        let raw_target = match rec.target {
+            crate::storage::RefTarget::Direct(s) | crate::storage::RefTarget::Symbolic(s) => s,
+        };
+        let oid = crate::internal::object_format::parse_repo_oid(&raw_target).map_err(|err| {
+            CliError::fatal(format!(
+                "failed to list tags: tag '{name}' points to invalid object id '{raw_target}': {err}"
+            ))
+            .with_stable_code(StableErrorCode::RepoCorrupt)
+        })?;
+        let short = name.strip_prefix("refs/tags/").unwrap_or(name.as_str());
+        out.push((format!("refs/tags/{short}"), oid));
+    }
+    Ok(out)
+}
+
+pub(crate) async fn list_symbolic_refs_for_show_ref() -> CliResult<Vec<(String, String)>> {
+    let scope = WorktreeScope::current();
+    let wt_id = scope.worktree_id();
+    let backend = crate::storage::runtime::detect_current_repo_backend().map_err(|err| {
+        CliError::fatal(format!("failed to detect storage backend: {err}"))
+            .with_stable_code(StableErrorCode::IoReadFailed)
+    })?;
+    match backend {
+        StorageBackendKind::Sqlite => {
+            #[cfg(feature = "storage-sqlite")]
+            {
+                use crate::storage::GitStore;
+                let db = crate::internal::db::get_db_conn_instance().await;
+                let store = crate::storage::SqliteGitStore::from_connection(db, true);
+                store.list_symbolic_refs(wt_id).await.map_err(|err| {
+                    CliError::fatal(format!("failed to list symbolic refs: {err}"))
+                        .with_stable_code(StableErrorCode::IoReadFailed)
+                })
+            }
+            #[cfg(not(feature = "storage-sqlite"))]
+            {
+                Ok(Vec::new())
+            }
+        }
+        StorageBackendKind::Redb => {
+            let store = crate::storage::runtime::open_current_git_store_read_only()
+                .await
+                .map_err(|err| {
+                    CliError::fatal(format!("failed to open redb git store: {err}"))
+                        .with_stable_code(StableErrorCode::IoReadFailed)
+                })?;
+            store.list_symbolic_refs(wt_id).await.map_err(|err| {
+                CliError::fatal(format!("failed to list symbolic refs: {err}"))
+                    .with_stable_code(StableErrorCode::IoReadFailed)
+            })
+        }
+    }
+}
+
+pub(crate) fn resolve_symref_target_hash(
+    start: &str,
+    sym_map: &HashMap<String, String>,
+    direct_map: &HashMap<String, String>,
+) -> Option<String> {
+    let mut cur = sym_map.get(start)?.as_str();
+    let mut visited = HashSet::new();
+    visited.insert(start);
+    for _ in 0..32 {
+        if !visited.insert(cur) {
+            return None;
+        }
+        if let Some(next) = sym_map.get(cur) {
+            cur = next.as_str();
+            continue;
+        }
+        return direct_map.get(cur).cloned();
+    }
+    None
+}
+
+async fn peel_symref_tag_hash(
+    mut object_hash: git_internal::hash::ObjectHash,
+    refname: &str,
+) -> CliResult<Option<String>> {
+    let mut seen = HashSet::new();
+    let mut peeled = false;
+    loop {
+        if !seen.insert(object_hash) {
+            return Err(
+                CliError::fatal(format!("detected cycle while peeling tag '{refname}'"))
+                    .with_stable_code(StableErrorCode::RepoCorrupt),
+            );
+        }
+        match tag::load_object_trait(&object_hash).await {
+            Ok(tag::TagObject::Tag(tag_obj)) => {
+                peeled = true;
+                object_hash = tag_obj.object_hash;
+            }
+            Ok(tag::TagObject::Commit(commit)) => {
+                return Ok(peeled.then(|| commit.id.to_string()));
+            }
+            Ok(tag::TagObject::Tree(tree)) => {
+                return Ok(peeled.then(|| tree.id.to_string()));
+            }
+            Ok(tag::TagObject::Blob(blob)) => {
+                return Ok(peeled.then(|| blob.id.to_string()));
+            }
+            Err(_) if !peeled => return Ok(None),
+            Err(error) => {
+                return Err(CliError::fatal(format!(
+                    "failed to peel annotated tag '{refname}': {error}"
+                ))
+                .with_stable_code(StableErrorCode::RepoCorrupt));
+            }
+        }
+    }
+}
+
 pub(crate) async fn collect_raw_show_ref_entries(
     include_head: bool,
     show_heads: bool,
     show_tags: bool,
     dereference_tags: bool,
 ) -> CliResult<Vec<ShowRefEntry>> {
+    collect_raw_show_ref_entries_scoped(
+        include_head,
+        show_heads,
+        show_tags,
+        show_heads && show_tags,
+        dereference_tags,
+    )
+    .await
+}
+
+async fn collect_raw_show_ref_entries_scoped(
+    include_head: bool,
+    show_heads: bool,
+    show_tags: bool,
+    include_other_refs: bool,
+    dereference_tags: bool,
+) -> CliResult<Vec<ShowRefEntry>> {
     let mut entries = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
 
     if include_head
         && let Some(hash) = Head::current_commit_result()
             .await
             .map_err(|error| show_ref_branch_store_error("resolve HEAD", error))?
     {
+        seen.insert("HEAD".to_string());
         entries.push(ShowRefEntry {
             hash: hash.to_string(),
             refname: String::from("HEAD"),
@@ -263,59 +456,188 @@ pub(crate) async fn collect_raw_show_ref_entries(
             .await
             .map_err(|error| show_ref_branch_store_error("list branches", error))?;
         for branch in branches {
-            entries.push(ShowRefEntry {
-                hash: branch.commit.to_string(),
-                refname: if branch.name.starts_with("refs/") {
-                    branch.name.clone()
-                } else {
-                    format!("refs/heads/{}", branch.name)
-                },
-            });
-        }
-
-        let remotes = ConfigKv::all_remote_configs().await.map_err(|error| {
-            CliError::fatal(format!("failed to list remotes: {error}"))
-                .with_stable_code(StableErrorCode::IoReadFailed)
-        })?;
-        for remote in remotes {
-            let branches = Branch::list_branches_result(Some(&remote.name))
-                .await
-                .map_err(|error| {
-                    show_ref_branch_store_error(
-                        &format!("list remote-tracking branches for '{}'", remote.name),
-                        error,
-                    )
-                })?;
-            for branch in &branches {
+            let refname = format!("refs/heads/{}", branch.name);
+            if seen.insert(refname.clone()) {
                 entries.push(ShowRefEntry {
                     hash: branch.commit.to_string(),
-                    refname: remote_refname(&remote.name, &branch.name),
+                    refname,
                 });
             }
+        }
+    }
 
-            // A cached remote HEAD is a symbolic ref stored separately from
-            // remote-tracking branches. Resolve it to the target branch so
-            // `show-ref --verify refs/remotes/<remote>/HEAD` observes the same
-            // ref that `for-each-ref` and `remote set-head` expose.
-            if let Some(Head::Branch(target)) = Head::remote_current(&remote.name).await {
-                let target_ref = remote_refname(&remote.name, &target);
-                if let Some(branch) = branches
-                    .iter()
-                    .find(|branch| remote_refname(&remote.name, &branch.name) == target_ref)
-                {
+    if include_other_refs {
+        let remote_branches = Branch::list_all_remote_branches_result()
+            .await
+            .map_err(|error| show_ref_branch_store_error("list remote-tracking branches", error))?;
+        let mut remote_branch_map: HashMap<String, String> = HashMap::new();
+        for branch in &remote_branches {
+            let Some(remote) = branch.remote.as_deref() else {
+                continue;
+            };
+            let refname = remote_refname(remote, &branch.name);
+            let hash = branch.commit.to_string();
+            remote_branch_map.insert(refname.clone(), hash.clone());
+            if seen.insert(refname.clone()) {
+                entries.push(ShowRefEntry { hash, refname });
+            }
+        }
+
+        // Resolve BOTH symbolic and direct (detached) remote HEADs across every
+        // remote present in the ref store (including unconfigured remotes).
+        let remote_heads = Head::list_all_remote_heads_result()
+            .await
+            .map_err(|error| show_ref_branch_store_error("list remote HEADs", error))?;
+        for (remote, remote_head) in remote_heads {
+            let head_refname = format!("refs/remotes/{remote}/HEAD");
+            let hash_opt = match remote_head {
+                Head::Branch(target) => {
+                    let target_ref = remote_refname(&remote, &target);
+                    remote_branch_map.get(&target_ref).cloned()
+                }
+                Head::Detached(oid) => Some(oid.to_string()),
+            };
+            if let Some(hash) = hash_opt
+                && seen.insert(head_refname.clone())
+            {
+                entries.push(ShowRefEntry {
+                    hash,
+                    refname: head_refname,
+                });
+            }
+        }
+    }
+
+    if show_tags {
+        if dereference_tags {
+            let tag_list = tag::list().await.map_err(show_ref_tag_list_error)?;
+            for t in tag_list {
+                for entry in show_ref_deref::tag_entries(t, true).await? {
+                    if seen.insert(entry.refname.clone()) {
+                        entries.push(entry);
+                    }
+                }
+            }
+        } else {
+            let raw_tags = list_raw_tag_refs_for_show_ref().await?;
+            for (refname, oid) in raw_tags {
+                if seen.insert(refname.clone()) {
                     entries.push(ShowRefEntry {
-                        hash: branch.commit.to_string(),
-                        refname: format!("refs/remotes/{}/HEAD", remote.name),
+                        hash: oid.to_string(),
+                        refname,
                     });
                 }
             }
         }
     }
 
-    if show_tags {
-        let tag_list = tag::list().await.map_err(show_ref_tag_list_error)?;
-        for t in tag_list {
-            entries.extend(show_ref_deref::tag_entries(t, dereference_tags).await?);
+    if include_other_refs {
+        let generic_refs = Branch::list_generic_refs_result()
+            .await
+            .map_err(|error| show_ref_branch_store_error("list generic refs", error))?;
+        for (refname, oid) in generic_refs {
+            if seen.insert(refname.clone()) {
+                entries.push(ShowRefEntry {
+                    hash: oid.to_string(),
+                    refname,
+                });
+            }
+        }
+
+        // Include any loose `.libra/refs/replace/*` entries not already recorded in DB.
+        if let Ok(storage_dir) = util::try_get_storage_path(None) {
+            let replace_dir = storage_dir.join("refs").join("replace");
+            if let Ok(read_dir) = std::fs::read_dir(&replace_dir) {
+                for dir_entry in read_dir.flatten() {
+                    let Ok(ft) = dir_entry.file_type() else {
+                        continue;
+                    };
+                    if !ft.is_file() {
+                        continue;
+                    }
+                    let Some(name) = dir_entry.file_name().to_str().map(str::to_string) else {
+                        continue;
+                    };
+                    let refname = format!("refs/replace/{name}");
+                    if seen.contains(&refname) {
+                        continue;
+                    }
+                    if let Ok(raw) = std::fs::read_to_string(dir_entry.path()) {
+                        let trimmed = raw.trim();
+                        if let Ok(oid) = crate::internal::object_format::parse_repo_oid(trimmed) {
+                            seen.insert(refname.clone());
+                            entries.push(ShowRefEntry {
+                                hash: oid.to_string(),
+                                refname,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Resolve `refs/*` symbolic references in the requested scope (`--heads`,
+    // `--tags`, or all refs), falling back to full cross-namespace resolution
+    // so e.g. `refs/heads/alias -> refs/remotes/origin/main` resolves cleanly
+    // under `show-ref --heads` on both SQLite and Redb.
+    if show_heads || show_tags || include_other_refs {
+        let sym_rows = list_symbolic_refs_for_show_ref().await?;
+        if !sym_rows.is_empty() {
+            let direct_map: HashMap<String, String> = entries
+                .iter()
+                .filter(|e| !e.refname.ends_with("^{}"))
+                .map(|e| (e.refname.clone(), e.hash.clone()))
+                .collect();
+            let sym_map: HashMap<String, String> = sym_rows.iter().cloned().collect();
+            for (name, _) in &sym_rows {
+                if !name.starts_with("refs/") || seen.contains(name) {
+                    continue;
+                }
+                let in_scope = if name.starts_with("refs/heads/") {
+                    show_heads
+                } else if name.starts_with("refs/tags/") {
+                    show_tags
+                } else {
+                    include_other_refs
+                };
+                if !in_scope {
+                    continue;
+                }
+                let resolved_hash = match resolve_symref_target_hash(name, &sym_map, &direct_map) {
+                    Some(hash) => Some(hash),
+                    None => Branch::resolve_full_ref_oid_result(name)
+                        .await
+                        .map_err(|error| {
+                            show_ref_branch_store_error("resolve symbolic ref", error)
+                        })?
+                        .map(|oid| oid.to_string()),
+                };
+                if let Some(hash) = resolved_hash
+                    && seen.insert(name.clone())
+                {
+                    let peeled_hash = if dereference_tags
+                        && let Ok(oid) = crate::internal::object_format::parse_repo_oid(&hash)
+                    {
+                        peel_symref_tag_hash(oid, name).await?
+                    } else {
+                        None
+                    };
+                    entries.push(ShowRefEntry {
+                        hash,
+                        refname: name.clone(),
+                    });
+                    if let Some(peeled) = peeled_hash {
+                        let peeled_name = format!("{name}^{{}}");
+                        if seen.insert(peeled_name.clone()) {
+                            entries.push(ShowRefEntry {
+                                hash: peeled,
+                                refname: peeled_name,
+                            });
+                        }
+                    }
+                }
+            }
         }
     }
 

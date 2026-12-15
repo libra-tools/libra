@@ -5,8 +5,9 @@ Combine repository objects into a single pack.
 ## Synopsis
 
 ```
-libra repack [-a|--all] [-d|--delete] [-l|--local] [-q|--quiet]
-             [--window <N>] [--depth <N>]
+libra repack [-a|--all] [-A] [-d|--delete] [-l|--local] [-q|--quiet]
+             [--window <N>] [--depth <N>] [--cruft] [--cruft-expiration <APPROXIDATE>]
+             [-b|--write-bitmap-index]
 ```
 
 ## Description
@@ -20,6 +21,7 @@ goes through one well-formed encoder — the produced pack round-trips through
 By default only the reachable objects that are currently **loose** are packed;
 objects already stored in an existing pack are left where they are. `--all`
 widens the set to every reachable object, producing a single consolidated pack.
+With -d, -A loosens unreachable objects from old packs before removing those packs. Without -d, -A selects the same objects as -a. A loose-write, durability, or borrower failure keeps the old pack and index and exits non-zero. A .keep file still retains that pack.
 
 Reachability is computed from refs, reflogs and the index — exactly like
 `libra maintenance run --task gc` — so an object referenced only by a reflog is
@@ -38,11 +40,15 @@ dependency, ER-MX-03), so any accepted depth value yields a valid pack.
 | Option | Description |
 |--------|-------------|
 | `-a`, `--all` | Pack all reachable objects, including those already stored in a pack, into a single fresh pack. |
+| `-A` | Loosen unreachable objects from old packs when combined with `-d`. |
 | `-d`, `--delete` | After packing, remove the loose objects that now live in the new pack. Only files whose object id is in the new pack are removed. Combined with `-a`, old packs whose objects are ALL covered by the new pack are deleted too — never before the new pack and its index are written and made durable, and only after a final per-pack coverage re-check (any uncovered object keeps that pack). Deletion refuses while another repository borrows this object store (`LBR-CONFLICT-002`). |
 | `-l`, `--local` | Skip objects that exist only in an alternate object store (`pack-objects --local` semantics); alternate-only objects stay where they are. |
 | `-q`, `--quiet` | Suppress the informational summary. |
 | `--window <N>` | Delta-compression window size (default: `pack.window`, then 10; `0` disables deltas). |
 | `--depth <N>` | Maximum delta-chain depth (default: `pack.depth`, then 50). |
+| `--cruft` | Pack unreachable objects into a separate cruft pack with a paired `.mtimes` v1 sidecar file instead of loosening or dropping them (`PLM-08`). |
+| `--cruft-expiration <APPROXIDATE>` | Expire unreachable objects older than `<APPROXIDATE>` when writing a cruft pack (`--cruft`; `PLM-08`). |
+| `-b`, `--write-bitmap-index` | Write a Git v1 reachability bitmap index (`.bitmap`) alongside the new pack (requires `-a`, `-A`, or `--cruft`; `PLM-08`). |
 
 With `--json` / `--machine` the command emits an envelope whose `data` object
 carries `pack` (the new pack's name), `objects_packed`, `loose_removed`,
@@ -59,8 +65,11 @@ carries `pack` (the new pack's name), `objects_packed`, `loose_removed`,
 
 This is a focused subset of Git's `git repack`. Libra writes one new pack per
 run via its shared writer, with `--window`/`--depth` delta tuning (and
-redundant-*pack* removal for `-a -d`); geometric repacking (`--geometric`),
-bitmap generation, and `.keep` handling are not implemented. See
+fully-covered old packs are removed by `-a -d`, while `-A -d` loosens
+unreachable objects before removing old packs and `.keep` packs are retained;
+`--cruft` / `--cruft-expiration` write `.mtimes` v1 cruft packs and
+`-b`/`--write-bitmap-index` writes `.bitmap` v1 indexes as of Wave AD `PLM-08`);
+geometric repacking (`--geometric`) is not implemented. See
 [`COMPATIBILITY.md`](../../COMPATIBILITY.md).
 
 ## Examples
@@ -94,3 +103,7 @@ libra --json repack -a -d
   `loose-objects` and `incremental-repack` tasks share this writer).
 - [`libra index-pack`](index-pack.md) — build the index for an existing pack.
 - [`libra verify-pack`](verify-pack.md) — validate a pack and its index.
+
+## Wave AH Notes (`GIC-02`)
+
+- **`repack.writeBitmaps` config (`#557`)**: honors cascaded `repack.writeBitmaps` (`-c` and persistent config) when generating pack bitmaps (`TC-3424`).

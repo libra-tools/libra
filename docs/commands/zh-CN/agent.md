@@ -199,12 +199,14 @@ libra agent checkpoint <subcommand>
 libra agent skill <subcommand>
 libra agent clean [--all]
 libra agent doctor [--repair]
+libra agent daemon [--poll-interval-ms <ms>] [--once]
 libra agent workspace list [--limit <n>] [--cursor <token>] [--state <state>]...
 libra agent workspace show <workspace-id>
 libra agent push [--remote <name>] [--force-rewrite]
 libra agent rpc <subcommand>
 libra agent bridge --stdio
-libra agent mcp --stdio
+libra agent mcp --stdio [--allow-write --actor <id>]
+libra agent mcp --transport http --token-out <path> [--listen <loopback:port>] [--allowed-host <host>]... [--allowed-origin <origin>]... [--allow-write --actor <id>]
 ```
 
 ## 说明
@@ -242,6 +244,17 @@ hook 在本 hook 的整个捕获预算内（最多 30 秒）一直占着队列�
 不含文件路径或信封内容。doctor 打不开 `.libra/private/capture.db` 时，报告的是捕获
 库而不是仓库库：库 schema 由更新版本写入时报 `LBR-AGENT-048`，库忙时报
 `LBR-AGENT-047`，文件损坏或不可读时报 `LBR-IO-001`，各自给出不同的处理办法。
+
+在 Redb 仓库中（官方双后端发行版新建仓库的默认后端），实时 hook 改为向 `.libra/private/capture-queue/{priority,normal}/`
+追加带 CRC32C 校验的二进制帧（`SessionEnd` 路由到 `priority/`，普通生命周期事件路由到
+`normal/`），绝不直接打开 `capture.redb`，也不写入 `capture-spool/`（该路径在经 `libra-migrate --to sqlite` 回退前保持 `0400` 墓碑保护）。手动排空执行
+`libra __capture-queue-drain`，严格先将 `priority/` 落库 `capture.redb` 再消费
+`normal/`。可选预览单写入者守护进程 `libra agent daemon` 持有
+`.libra/private/capture-queue/daemon.lock` 并持续排空双通道（`--once` 执行单次排空后退出）：
+守护活跃时实时 hook 跳过派生后台 `__capture-queue-drain` 进程；无活跃守护时仅首帧触发单次分离式
+`__capture-queue-drain`。在 Redb 仓库上，`libra agent doctor` 同时在人读 `Capture queue`
+行与 `--json` 的 `capture_queue.redb_queue` 中输出 `priority/` 与 `normal/` 各自高水位与积压字节数、
+daemon/writer 活跃状态、`quarantine/` 计数，以及存在隔离尾碎片时的诊断码 `LBR-AGENT-050`。
 
 `libra agent workspace list|show` 是 workspace 注册表（`workspace_record`）的
 只读机器接口：agent runtime 关联过的每个 linked worktree、task worktree 或
@@ -376,7 +389,8 @@ OpenCode 提取对空输入、非法 JSON 和非法 export 形状显式标记
 | `skill list` | `skill search` 的别名（同过滤项） |
 | `skill registry` | 展示各 agent 的 curated 可发现 skill 注册表（`--provider <slug>` 限定；公开 SkillDiscoverer 面） |
 | `clean` | 清理已停止会话的临时 checkpoint（prune 遇到进行中的 checkpoint 写入、traces 引用可达但无 catalog 行的提交、或仍有耐久 object-index repair 待处理时 fail-closed 拒绝；同时删除因此不可达的 `object_index` 行） |
-| `doctor` | 诊断 hook 安装和捕获状态；检测（`--repair` 时修复）checkpoint 存储不一致。对象检查刻意只读取本仓库的本地对象目录：不可用的 alternate/remote 对象会保守地报告为不可用，而不会在产生诊断时解析外部可控的 alternate 路径。只读的 `legacy_code_residue` 字段（人读为「Frozen Code residue」行）报告冷冻的 Code 时代路径 `.libra/sessions/code/`、`.libra/code/` 与 `libra/intent` ref 是否仍存在；它不会删除或改写该状态，清理另由 plan-20260920 ADR-RC-04 / DEFER-RC-02 承接 |
+| `doctor` | 诊断 hook 安装和捕获状态；检测（`--repair` 时修复）checkpoint 存储不一致。对象检查刻意只读取本仓库的本地对象目录：不可用的 alternate/remote 对象会保守地报告为不可用，而不会在产生诊断时解析外部可控的 alternate 路径。在 Redb 仓库上还会输出双通道 `priority/` 与 `normal/` 队列高水位、积压字节数、`quarantine/` 计数以及存在隔离项时的 `LBR-AGENT-050`。只读的 `legacy_code_residue` 字段（人读为「Frozen Code residue」行）报告冷冻的 Code 时代路径 `.libra/sessions/code/`、`.libra/code/` 与 `libra/intent` ref 是否仍存在；它不会删除或改写该状态，清理另由 plan-20260920 ADR-RC-04 / DEFER-RC-02 承接 |
+| `daemon` | 运行可选预览单写入者 Redb 捕获队列守护进程，持有 `.libra/private/capture-queue/daemon.lock`，使实时 hook 跳过派生后台 `__capture-queue-drain` 进程（支持 `--poll-interval-ms <5..=5000>` 与 `--once`） |
 | `push` | 将 `refs/libra/traces` 推送到远程（`clean` prune 重写后的非快进推送用 `--force-rewrite`，采用 force-with-lease 语义） |
 | `rpc list` | 列出 `PATH` 上发现的 `libra-agent-*` 二进制（含 trusted/quarantined 状态）；需先开启 external-agents 开关 |
 | `rpc trust <slug>` | 信任一个已发现的二进制——记录 path + sha256 + device/inode/mtime 来源（所在目录 world-writable、或二进制不在受信目录下时拒绝——`LBR-AGENT-005`）。provider-exporter slug `opencode` 则改为固定 provider 自身的 CLI 二进制——只从已注册受信目录解析、绝不扫描 `$PATH`——供沙箱化 export bridge 使用；该形式无需 external-agents opt-in。来源 sha256 以单次流式读取计算、不设固定大小上限，因此大型单文件 provider CLI（OpenCode Bun 构建约 171 MiB）仍可受信；计算期间读出字节超过其报告大小的文件会被拒绝（`LBR-AGENT-005`）。mise（aube）或 pnpm 的 `.bin` 启动器 shim 会被跟随到其声明的原生可执行文件，该文件本身也必须位于受信目录下（`--json` 中以 `launcher` 字段报告）；JavaScript 启动器会被拒绝（`LBR-AGENT-005`） |
@@ -384,7 +398,8 @@ OpenCode 提取对空输入、非法 JSON 和非法 export 形状显式标记
 | `rpc untrust <slug>` | 撤销 binary trust；OpenCode 同时原子吊销 native issuer，详见下方轮换与撤销章节（始终可用，不受开关限制） |
 | `rpc invoke` | 在**已信任**的 `libra-agent-*` 二进制上调用一个 JSON-RPC 方法 |
 | `bridge --stdio` | 在 stdin/stdout 上运行仓库级 DeepSeek Harness 桥接（JSON-RPC 2.0 NDJSON）。这是 Harness 的**唯一**标准入站写入传输；它不是 `libra code --control`。stdout 每条只承载一个协议帧；诊断只写 stderr。协议 v1：对端得到原来的 20 个 method；实验性 `vcs.*` 方法在安全修复前停用、256 KiB 帧上限、64 个 in-flight 请求、默认 30 秒 deadline。原有 method 全部已实现：`initialize` 握手；session/event ingress `session.open`、`event.append`（batch ack / 幂等 / digest conflict / 服务端脱敏）、`session.flush`、`session.close`、`evidence.append`、`provenance.append`；只读方法 `context.get`、`status.get`（bridge telemetry，不是工作区 status）、`history.search`、`checkpoint.list`、`checkpoint.show`、`diff.get`；实验性 `vcs.*` 方法已停用，等待安全修复；mutation `checkpoint.create`、`commit.create`、`checkpoint.restore` 与 `review.run`（均带 `operation_id` 幂等、actor binding 与 approval 门禁）；以及 workspace lease `workspace.claim` / `workspace.renew` / `workspace.release`（owner 从已认证的 bridge session 派生）。`diff.get` 只接受封闭的 `mode`（`worktree` / `staged` / `checkpoint`）加上经校验的仓库相对 `paths`——绝不接受自由形式的 revision 或 pathspec——并强制 `--no-ext-diff` / `--no-textconv`，使仓库配置无法转化为进程执行。`commit.create` 只提交当前 index（无 `-a`、无 pathspec、无 amend、无 author 覆盖），关联图写入 `agent_bridge_link` 而不是拼进 commit message。`checkpoint.restore` 必须携带显式 `expected_head` fence 且要求 index/worktree 干净，并且绝不移动 HEAD。`review.run` 启动只读 review 并返回 `run_id`；用同一个 `operation_id` 重放会返回该 run 的当前状态，而不会启动第二个 run。HEAD 漂移或 worktree 脏在任何写入之前以 `LBR-AGENT-038` 拒绝。ack 只表示脱敏 projection 已 durable，不代表 Harness 原始 transcript 已迁移到 Libra。不是 Git 命令。 |
-| `mcp --stdio` | 在 stdin/stdout 上提供仓库 MCP 服务（JSON-RPC 2.0，每行一条）。legacy 协议版本 `2025-11-25` 与 `2025-06-18` 支持 `initialize`、`notifications/initialized`、`ping`、`tools/list` 与 `tools/call`。协议失败是 JSON-RPC 错误；参数不符合工具输入 schema 时返回工具错误 `LBR-AGENT-027`（`isError: true`）。stdout 只写 JSON-RPC 消息。这不是 `libra agent bridge`，也不是已删除的 `libra code` MCP。 |
+| `mcp --stdio` | 在 stdin/stdout 上提供仓库 MCP 服务（JSON-RPC 2.0，每行一条）。同时支持 legacy 握手协议（`2025-11-25`、`2025-06-18`）与无状态 modern 协议（`2026-07-28`，含 `server/discover` 与每请求 `_meta`）。协议失败是 JSON-RPC 错误（`-32700`、`-32600`、`-32601`、`-32602`、`-32022`）；参数不符合工具输入 schema 时返回工具错误 `LBR-AGENT-027`（`isError: true`）。stdout 只写 JSON-RPC 消息。这不是 `libra agent bridge`，也不是已删除的 `libra code` MCP。 |
+| `mcp --transport http` | 仅在 Unix 上通过 loopback Streamable HTTP（`POST /mcp`）提供仓库 MCP 服务（Windows 以 `LBR-CLI-002` 拒绝）。必填 `--token-out <路径>`，可选 `--listen <loopback:port>`（缺省 `127.0.0.1:0`）、可重复的 `--allowed-host <主机>` 与 `--allowed-origin <来源>`。每次启动由 OS CSPRNG 生成 256 bit Bearer 令牌（`Authorization: Bearer <token>`，权限 `0600`，重启自动原子轮换；不支持外部令牌导入）。同时支持 legacy（`2025-11-25`、`2025-06-18`）与 modern（`2026-07-28`，要求 `MCP-Protocol-Version`、`Mcp-Method` 与 `Mcp-Name`）无状态请求。 |
 
 ## 已删除的 dry-run prompt 输出
 
@@ -392,15 +407,84 @@ OpenCode 提取对空输入、非法 JSON 和非法 export 形状显式标记
 
 ## MCP server
 
-`libra agent mcp --stdio` 是给外部客户端用的仓库 MCP 服务。客户端配置形状为 `command` = `libra`，`args` = `["agent", "mcp", "--stdio"]`，`"cwd"` 为仓库目录：
+`libra agent mcp --stdio` 是给外部客户端用的仓库 MCP 服务，默认只开放只读工具。客户端配置形状为 `command` = `libra`，`args` = `["agent", "mcp", "--stdio"]`，`"cwd"` 为仓库目录：
 
 ```json
 {"command":"libra","args":["agent","mcp","--stdio"],"cwd":"/path/to/repo"}
 ```
 
-服务端使用 legacy MCP `2025-11-25` 与 `2025-06-18`。无法识别的 `protocolVersion` 按 `2025-11-25` 应答。`capabilities` 只有 `tools`（`listChanged: false`）。JSON-RPC batch 会被拒绝。不符合工具 schema 的输入返回工具错误 `LBR-AGENT-027`。
+在 Unix 上可通过 `--allow-write --actor <id>` 启用写工具（例如 WorkBuddy 使用 `workbuddy`，Grok Bot 所连服务使用 `grok`）：
+
+```sh
+libra agent mcp --stdio --allow-write --actor workbuddy
+```
+
+`--allow-write` 要求显式提供满足 `[A-Za-z0-9._-]{1,64}` 的 `--actor`（缺失或非法以 `LBR-CLI-002` 拒绝；非 Unix 平台对 `--allow-write` 亦以 `LBR-CLI-002` 拒绝）。每个开启写入的服务进程在共享存储目录下持有跨 linked worktree 生效的私有 actor 写锁 `mcp/actors/<actor>.write.lock`（同一 actor 的第二个并发写入进程以 `LBR-CLI-002` 拒绝），每次写入执行期间获取跨 actor 的仓库写锁 `mcp/repo.write.lock`（等待上限 30 秒，超时返回 `LBR-AGENT-036`）。每个 actor 使用仓库级稳定会话 `mcp~<actor>`（`worktree_id = NULL`），实际写入作用于服务进程当前所在工作树。
+
+所有写工具都要求必填 `operation_id`（1..=128 字节，只含 `[A-Za-z0-9._:-]`，不含 `~`；非法返回 `LBR-AGENT-027`）。首次请求在 `agent_mcp_intent` 记录规范化请求（规范化 UTF-8 字节数超过 256 KiB 返回 `LBR-AGENT-034`），重放一律复用首次请求并返回原结果而不重复写入；携带未声明或冲突参数返回 `LBR-AGENT-027` 且不改动原意图。写调用串行执行，单次硬期限 120 秒（超时后进程记录日志并以非零退出码退出以释放全部锁）。下次启动时，遗留 `pending` 操作有确定性收敛器者（如 `libra_checkpoint_create`）自动收敛，其余置为 `quarantined`；对 `quarantined` 操作重放会返回工具错误 `LBR-AGENT-035`，需检查仓库状态后换用新的 `operation_id`。
+
+仓库中全部 actor 的 MCP 写入共用仓库级写记录上限：至多 `10000` 个 operation 组，记录载荷（`request_json`/`result_json`，含失败与 `quarantined` 组以及预留结果/结算额度；不含 SQLite 页、索引、WAL 与对象库）至多 `512 MiB`。超限时返回工具错误 `LBR-AGENT-035`（`structuredContent.reason = "write_quota"`）且不写任何行；对已存在操作的重放仍可返回原结果。达到上限时不做自动删除（清理见 DEFER-MC-10）。
+
+服务端同时支持无状态 modern MCP `2026-07-28` 与 legacy MCP `2025-11-25` / `2025-06-18`（`server/discover` 返回 `supportedVersions: ["2026-07-28", "2025-11-25", "2025-06-18"]`、`resultType: "complete"`、`ttlMs: 0`、`cacheScope: "private"` 以及 `capabilities: {"tools": {"listChanged": false}}`）。stdio 连接上 `server/discover` 不锁定纪元，支持双纪元客户端先探测再回退到 legacy `initialize`；未握手时发出的非 `server/discover` 请求按 modern 规则校验 `_meta["io.modelcontextprotocol/protocolVersion"]` 与 `_meta["io.modelcontextprotocol/clientCapabilities"]`（缺失返回 `-32602`，不支持版本返回 `-32022` 并带 `data.supported`/`data.requested`）。modern 结果均带 `resultType: "complete"` 与 `_meta["io.modelcontextprotocol/serverInfo"]`，`tools/list` 带 `ttlMs` 与 `cacheScope: "private"`，且 modern 不提供 `ping` 与 `initialize`（`-32601`，HTTP 返回 `404`）。legacy `initialize` 原样回显 `2025-11-25` 或 `2025-06-18`（未知值回退 `2025-11-25`），legacy 结果不含 `resultType` 与 `ttlMs`。JSON-RPC batch 一律拒绝（`-32600`）。不符合工具 schema 的输入返回工具错误 `LBR-AGENT-027`。
+
+### Streamable HTTP 传输（`--transport http`）
+
+在 Unix 上，`libra agent mcp --transport http` 仅在 loopback 上暴露单一 Streamable HTTP 端点（`POST /mcp`；`GET` 与 `DELETE` 返回 `405 Method Not Allowed`）。Windows 不支持 `--transport http`（以 `LBR-CLI-002` 拒绝；Windows 仅支持只读 `--stdio`）。
+
+```sh
+libra agent mcp --transport http --listen 127.0.0.1:8765 --token-out /run/user/1000/libra-mcp.token --allowed-host mcp.example.com --allow-write --actor grok
+```
+
+- **仅绑 loopback 与 DNS 重绑定防护：** `--listen` 缺省 `127.0.0.1:0`，仅接受字面 loopback IP 与端口（`127.0.0.0/8` 或 `[::1]`；`localhost:0`、`0.0.0.0:0` 等以 `LBR-CLI-002` 拒绝）。每个连接再次校验 loopback peer。`Host` 不在 loopback 形式与 `--allowed-host` 集合中，或携带的 `Origin` 不在 `--allowed-origin` 集合中，均返回 `403 Forbidden`。
+- **启动自动生成 256 bit 令牌与崩溃安全轮换（`--token-out`）：** 每次启动先在令牌父目录取得私有独占锁并绑定监听套接字，再用 OS CSPRNG 生成 256 bit（64 位小写十六进制字符）并以 `0600` 权限发布到 `--token-out`。不支持外部导入令牌（无 `--token-file`）；符号链接、非 `0600` 文件、组/其他用户可写的父目录、无关私有文件、`.libra-mcp-token-*` 保留文件名及仓库存储目录内的路径都会被拒绝且不改动原文件。以相同命令行重启会原子轮换令牌并使旧令牌失效（`401 Unauthorized` + `WWW-Authenticate: Bearer`；URL query 中的令牌一律忽略）。
+- **远程 HTTPS 部署与服务管理器交接：** Libra 不内置 TLS 也不监听公网接口。远程客户端（如 Grok Bot）应通过同机 HTTPS 终端（TLS 反向代理）转发到 `http://127.0.0.1:<port>/mcp`，并配置 `--allowed-host <公网主机名>`。当服务在 stderr 打印 `libra agent mcp: listening on http://<addr>/mcp` 后，由服务管理器触发 TLS 终端重载，从 `--token-out` 读取新令牌并注入上游 `Authorization: Bearer <token>`（本机客户端每次连接前重读该文件）。通用远程 MCP 客户端配置形状：
+
+```json
+{"url":"https://mcp.example.com/mcp","headers":{"Authorization":"Bearer <proxy-credential>"}}
+```
+
+- **双纪元协议路由头（legacy 与 `2026-07-28`）：** HTTP 完全无状态（不签发 `Mcp-Session-Id`）。legacy 非 `initialize` 请求要求 `MCP-Protocol-Version: 2025-11-25` 或 `2025-06-18`（通知返回 `202 Accepted` 空响应体）。modern 请求要求 `MCP-Protocol-Version: 2026-07-28`、`Mcp-Method` 与请求 `method` 一致，且 `tools/call` 要求 `Mcp-Name` 与 `params.name` 一致（支持 `=?base64?...?=` 哨兵编码）。缺失或不匹配返回 `400` + `-32020`，不支持版本返回 `400` + `-32022`，modern 下未知方法（含 `ping` 与 `initialize`）返回 `404` + `-32601`。
+- **有界准入、过载、限流与优雅停机：** 仅服务 HTTP/1.1（HTTP/2 连接前言直接拒绝并关闭）。最多 `64` 个连接同时读取头部/请求体（头部 10 秒超时；请求体自头部读完起算 10 秒绝对期限返回 `408`；请求体上限 256 KiB 返回 `413`；超出连接上限返回 `503` + `Retry-After: 1`）。收齐请求体后进入执行准入：最多 `16` 个并发读执行与 `64` 个等待队列（总计 `80`，超出立即返回 `503` + `Retry-After: 1` 且不消耗限流令牌）。写工具在进程内串行并沿用跨进程仓库写锁 `mcp/repo.write.lock`。工具调用在获得执行槽位时消耗限流令牌（10 次/秒、突发 20，超限返回 `429` + `Retry-After: 1`；`initialize`、`tools/list`、`ping`、`server/discover` 豁免）。收到 `SIGTERM` 时停止接收新连接，等待在途请求完成后以退出码 `0` 退出。
 
 工具结果在写出前会 redact：服务端对 `structuredContent` 脱敏，清洗除换行和制表符以外的控制字符，再据此重建文本副本。已知密钥模式被去掉。若 redact 后的结果无法再次解析，服务端返回工具错误 `LBR-AGENT-034`，不会回退到原始结果。完整 JSON-RPC 响应超过 256 KiB 时返回工具错误 `LBR-AGENT-028`。读工具超过 30 秒返回工具错误 `LBR-AGENT-036`，且 `retryable` 为 true。读工具最多在 4 个并发读子进程中执行，每个有 512 MiB 常驻内存预算；检测到超限时会终止子进程，并返回 `LBR-AGENT-028`，原因是 `worker_memory_limit`。在 Windows 上，由操作系统内存限制终止的子进程也可能返回 `LBR-AGENT-037`。超时后服务端先回复再强制终止该子进程，回收完成后才把名额交给下一次读取。
+
+工具调用（`tools/call`）共用传输无关的进程级令牌桶限流：每秒补充 10 次、突发容量 20；超出时不执行工具，直接返回可重试的工具错误 `LBR-AGENT-029`（`retryable: true`）。`ping`、`tools/list`、`server/discover` 与 HTTP `initialize` 不消耗速率配额。
+
+### MCP 工具
+
+| 工具 | 权限 | 说明 |
+|------|------|------|
+| `libra_status` | 只读 | 返回有界的仓库状态，与 `libra --json status` 的 `data` 同源（扫描路径预算 100 000、全部动态数组各至多 1 000 条；仅在发生省略时才出现 `omitted_count`，无省略时与 CLI `data` 形状一致，支持未出生 HEAD 的新仓库），并附带同一次读取生成的快照身份字段（`head`、`head_ref`、`index_tree`，纯内存计算不写对象库；detached HEAD 时 `head_ref` 为 `null`，未出生分支时 `head` 为 `null`）、与 `index_tree` 同源的暂存差异 `staged_changes`（`[{path, status}]`，`A`/`M`/`D`，跳过 intent-to-add 条目，仅 mode 变化记为 `M`）以及 `head_index_unchanged`（收集概要后复核 HEAD 与 `index_tree` 是否未变，仅工作树改动仍为 `true`）。审核暂存内容请以 `staged_changes` 与 `index_tree` 为准（`status` 仅为概要；若 `head_index_unchanged` 为 `false`，连概要的暂存部分也不可信）。无参数（`additionalProperties: false`）。 |
+| `libra_diff` | 只读 | 返回脱敏、有界的仓库 diff：参数 `mode`（`worktree`、`staged` 或 `checkpoint`）与可选仓库相对 `paths`（非法模式或路径逃逸返回 `LBR-AGENT-027`）。`mode = "staged"` 时仅载入一次 HEAD 与 index 并绑定 `head`、`head_ref`、`index_tree`（不写对象库），且在脱敏与截断之后计算 `review_complete`：仅当未传 `paths`、所有文件均有完整文本 patch（无 `patch_omitted`、无二进制、`files_omitted = 0`）、脱敏未做任何替换且 `truncated` 为 `false` 时才为 `true`。请把审核过的 staged diff 的 `head`、`head_ref`、`index_tree` 作为 `libra_commit` 的 `expected_head`、`expected_head_ref`、`expected_tree`；之后任何重新暂存（含同一路径换内容）都会改变 `index_tree` 并被 `LBR-AGENT-038` 拒绝。当 `review_complete` 为 `false` 时，MCP 结果不构成完整审核依据，须由人在本机运行 `libra diff --cached` 审核后再提交。`mode = "checkpoint"` 时需传 `checkpoint_id`，并校验其归属当前服务端派生的 `mcp~<actor>` 会话（缺失或跨 actor 返回 `LBR-AGENT-032`），比较该 checkpoint 固定的提交与工作树。单文件新旧字节数之和超过 1 MiB 或行数之和超过 10 000 时省略 patch（`patch_omitted: true`、`omitted_reason: "too_large"`）；MCP diff 不做 rename 检测，改名显示为一删一增。命中全局 patch/文件预算（`omitted_reason = "budget"`、`files_omitted`）或为将完整 JSON-RPC 响应控制在 ≤ 256 KiB 而截断 patch 时，`truncated` 置为 `true`。 |
+| `libra_checkpoint_list` | 只读 | 列出当前 actor 会话（`mcp~<actor>`）创建的 checkpoint，排除其他 actor 与 Harness bridge 的记录（分页上限 100）。 |
+| `libra_checkpoint_show` | 只读 | 显示当前 actor（`mcp~<actor>`）的单个 checkpoint（含 `target_oid`）；不存在或属于其他 actor 时返回 `LBR-AGENT-032`。 |
+| `libra_checkpoint_create` | 写入（`--allow-write`） | 为当前工作树 HEAD 创建幂等 checkpoint（必填 `operation_id`；unborn HEAD 返回 `LBR-AGENT-035`），checkpoint ID 为 `<actor>~ck~<operation_id>`。 |
+| `libra_commit` | 写入（`--allow-write`） | 在原子前提保护下提交当前暂存区：必填 `message`、`expected_head`（提交 OID，或 `null` 表示在未出生分支上创建首个提交）、`expected_head_ref`（分支名，或 `null` 表示 detached HEAD）、`expected_tree`（取自 `libra_status` 或 staged `libra_diff` 的 `index_tree`）、`operation_id`，以及可选 `allow_empty`。服务端自动注入运维审批（`operator:--allow-write:<actor>`）并计入 operation 摘要。同 `operation_id` 同参数重放返回原提交，参数冲突返回 `LBR-AGENT-033`，HEAD、符号引用或暂存树漂移均原子拒绝并返回 `LBR-AGENT-038`。若提交写入后、回执前崩溃，下次启动会将遗留 `pending` 操作标记为 `quarantined`，重放返回 `LBR-AGENT-035`。MCP 绝不执行仓库 hook（原因见 DEFER-MC-09）：存在任一会执行的提交 hook（`pre-commit`、`prepare-commit-msg`、`commit-msg`、`post-commit`，不含 `libra init` 内置空 `pre-commit`）时返回 `LBR-AGENT-035`（`reason = "hooks_present"`）且不执行 hook、不改 HEAD；若预检后才出现 `post-commit`，提交会生效但不会运行该 hook，并在结果中以 `post_commit_skipped = true` 报告。 |
+| `libra_workspace_list` | 只读 | 分页列出仓库的 workspace registry 记录（`state`、`limit`、`cursor`），与 `libra --json agent workspace list` 共用查询与 JSON 结构。 |
+| `libra_workspace_show` | 只读 | 按 `workspace_id` 查看单条 workspace registry 记录，与 `libra --json agent workspace show` 共用查询与稳定错误码。 |
+| `libra_workspace_claim` | 写入（`--allow-write`） | 为当前工作树（含主工作树）原子取得可重放的 linked workspace lease，owner 为 `mcp:mcp~<actor>`（必填 `operation_id`，可选 `lease_ttl_ms`，缺省 `600000` 毫秒）。 |
+| `libra_workspace_renew` | 写入（`--allow-write`） | 续期当前工作树中属于本 actor 的 lease（必填 `operation_id`、`workspace_id`、`lease_fence`，可选 `lease_ttl_ms`；续期不会缩短既有到期时间；单个 lease 至多 16 次 renew，超出返回 `LBR-AGENT-035` `renew_limit`）。 |
+| `libra_workspace_release` | 写入（`--allow-write`） | 释放当前工作树中属于本 actor 的 lease（必填 `operation_id`、`workspace_id`、`lease_fence`；重放返回首次成功结果；不受仓库写配额或 `renew_limit` 阻塞）。 |
+| `libra_trace_session_list` | 只读 | 分页列出已捕获 agent session 的元数据摘要（`agent`、`state`、`limit`、`cursor`），与 `libra --json agent session list` 同源；无表时返回空页，绝不读取 transcript blob。 |
+| `libra_trace_session_show` | 只读 | 按 `session_id` 查看单个已捕获 session 的元数据摘要，与 `libra --json agent session show` 同源，绝不读取 transcript blob。 |
+| `libra_trace_checkpoint_list` | 只读 | 分页列出已捕获 agent checkpoint 的元数据摘要（`session`、`limit`、`cursor`），与 `libra --json agent checkpoint list` 同源；无表时返回空页，绝不读取 transcript blob。 |
+| `libra_trace_checkpoint_show` | 只读 | 按 `checkpoint_id` 查看单个已捕获 checkpoint 的安全元数据摘要，绝不读取 transcript blob。 |
+
+#### `libra_workspace_claim`
+
+为服务端当前所在工作树（含主工作树，使用服务端派生的保留身份，绝不创建 TaskCopy）取得 linked workspace lease。必填 `operation_id`，可选 `lease_ttl_ms`（范围 `1000..=3600000`，缺省 `600000` 毫秒）。lease owner 由服务端派生为 `mcp:mcp~<actor>`。claim 在单个事务内同步写入 `agent_mcp_intent`、`agent_mcp_operation`、`agent_mcp_lease` 与写配额（1 组并预留 34 KiB 结算额度以覆盖 16 次 renew 与 1 次 release）。在同一工作树中以相同 `operation_id` 与参数重放返回首次结果；跨工作树重放返回 `LBR-AGENT-032`，参数不同返回 `LBR-AGENT-033`，其他持有者占有时返回 `LBR-AGENT-022`。
+
+#### `libra_workspace_renew`
+
+续期当前工作树中属于本 actor 的存活 lease。必填 `operation_id`、`workspace_id`、`lease_fence`；可选 `lease_ttl_ms`（范围 `1000..=3600000`），缺省时沿用 claim 记录的 TTL。续期不会缩短既有到期时间（取 `max(ttl, 剩余时间)`）。规范化请求大小上限为 `1 KiB`，超出在记录意图前以 `LBR-AGENT-027` 拒绝。单个 lease 至多允许 16 次成功 renew，第 17 次以 `LBR-AGENT-035`（`reason = "renew_limit"`）拒绝且不写任何行。renew 使用 claim 时预留的结算额度（不受写配额阻塞），工作树或 actor 不匹配返回 `LBR-AGENT-032`，fence 过期或已释放返回 `LBR-AGENT-023`。同工作树重放返回首次结果，跨工作树重放返回 `LBR-AGENT-032`。
+
+#### `libra_workspace_release`
+
+释放当前工作树中属于本 actor 的存活 lease。必填 `operation_id`、`workspace_id`、`lease_fence`。release 在单个事务内执行并使用 claim 预留的结算额度（不受写配额与 `renew_limit` 阻塞）。请求超过 `1 KiB` 返回 `LBR-AGENT-027`，工作树或 actor 不匹配返回 `LBR-AGENT-032`，fence 不匹配或已释放则在写入任何行之前返回 `LBR-AGENT-023`。同工作树内以相同 `operation_id` 与参数重放已成功的 release 返回首次成功结果而非 `LBR-AGENT-023`；跨工作树重放返回 `LBR-AGENT-032`。
+
+### 升级说明
+
+自 `2026120201_agent_mcp_store` 仓库 migration 起，新版 `libra` 打开仓库后会推进仓库数据库 schema 版本；旧版 `libra` 打开该仓库会被拒绝并提示 `install a newer Libra binary`。升级前请先停止正在运行的 `libra agent bridge` 进程，升级后不要回退二进制版本。
 
 ## 常用选项
 
@@ -928,8 +1012,10 @@ libra agent rpc invoke <slug> <method> --params '<json>'
 # 喂入一个 fixture，stdout 每条响应恰好一帧
 libra agent bridge --stdio < bridge-initialize.ndjson
 
-# 在 stdio 上提供 legacy MCP。stdout 只含 JSON-RPC。
+# 在 stdio 或 loopback Streamable HTTP 上提供 MCP 服务（默认只读；写入需显式开启并指定 actor）。
 libra agent mcp --stdio
+libra agent mcp --stdio --allow-write --actor workbuddy
+libra agent mcp --transport http --listen 127.0.0.1:8765 --token-out /run/user/1000/libra-mcp.token
 
 # 面向代理的结构化 JSON 信封
 libra agent --json status

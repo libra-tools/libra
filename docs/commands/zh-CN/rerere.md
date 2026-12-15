@@ -56,3 +56,7 @@ libra rerere status
 | 删除 / 重置 | `libra rerere forget <p>` / `clear` / `gc` | `git rerere forget <p>` / `clear` / `gc` |
 
 Rerere 把完整规范化 preimage 作为三方合并 base、把已记录解决作为另一侧，并与当前规范化冲突合并后才替换文件；若回放本身冲突，工作树文件保持不变。`rerere.enabled=true` 时，`merge` / `rebase` / `cherry-pick` 会自动记录 preimage、回放匹配解法并在完成时记录 postimage；默认关闭时行为不变。三个命令都支持 `--rerere-autoupdate`（暂存回放解法）与 `--no-rerere-autoupdate`（保持未暂存），last-wins；省略时继承 `rerere.autoUpdate`，显式选择跨 `--continue` 保持。
+
+## Wave AG 补充说明（`DFP-01`）
+
+- 使用 Libra 原生 `.libra/rr-cache` 目录（支持自动更新/自动清理），并与 `libra am -3` 冲突记录/回放无缝集成（`TC-0076`、`TC-0096`、`TC-0107`）。

@@ -5,8 +5,8 @@ Merge one or more targets into the current branch.
 ## Synopsis
 
 ```text
-libra merge [--ff] [--ff-only] [--no-ff] [-s <strategy>...] [-X <option>...] [--allow-unrelated-histories] [--log[=<n>] | --no-log] [--squash | --no-commit] [-m <msg> | -F <file>] [--into-name <name>] [-e | --edit | --no-edit] [--cleanup=<mode>] [--no-verify] [-v | --verbose] [--stat | -n | --no-stat] [--verify-signatures | --no-verify-signatures] [--rerere-autoupdate | --no-rerere-autoupdate] [-S | --gpg-sign | --no-gpg-sign] [--signoff] [--dry-run] [--autostash | --no-autostash] <branch>...
-libra merge --continue [-m <msg> | -F <file>] [-e | --edit | --no-edit] [--cleanup=<mode>] [--no-verify] [-S | --gpg-sign | --no-gpg-sign] [--signoff]
+libra merge [--ff] [--ff-only] [--no-ff] [-s <strategy>...] [-X <option>...] [--allow-unrelated-histories] [--log[=<n>] | --no-log] [--squash | --no-commit] [-m <msg> | -F <file>] [--into-name <name>] [-e | --edit | --no-edit] [--cleanup=<mode>] [--no-verify] [-v | --verbose] [--stat | -n | --no-stat] [--verify-signatures | --no-verify-signatures] [--rerere-autoupdate | --no-rerere-autoupdate] [-S | --gpg-sign | --no-gpg-sign] [--signoff | --no-signoff] [--dry-run] [--autostash | --no-autostash] <branch>...
+libra merge --continue [-m <msg> | -F <file>] [-e | --edit | --no-edit] [--cleanup=<mode>] [--no-verify] [-S | --gpg-sign | --no-gpg-sign] [--signoff | --no-signoff]
 libra merge --abort
 libra merge --quit
 libra merge --restart
@@ -26,7 +26,7 @@ During a non-squash merge stopped on conflicts, Libra records an `AUTO_MERGE` tr
 
 If the current branch can be fast-forwarded, Libra moves the branch pointer to the target commit and restores the index and working tree. If the branches have diverged, Libra performs a single-head three-way merge using the merge base — or, when the history leaves more than one merge base, using a recursive virtual ancestor built from all of them (see below).
 
-The default single-head strategy is `ort`. The default for two or more targets remains the automatic `octopus` path. The selected backend is named in human success output and, for JSON consumers, in the additive `selected_strategy` field; the historical `strategy` field remains an outcome category such as `three-way`, `ours`, or `octopus`.
+The default single-head strategy is `ort`. The default for two or more targets remains the automatic `octopus` path; `-s octopus` selects it explicitly, using Git's trivial-only rule for a single target. The selected backend is named in human success output and, for JSON consumers, in the additive `selected_strategy` field; the historical `strategy` field remains an outcome category such as `three-way`, `ours`, or `octopus`.
 
 ### Strategy selection
 
@@ -37,6 +37,7 @@ The default single-head strategy is `ort`. The default for two or more targets r
 | `ort` | The default single-head three-way backend: all merge bases are recursively folded when needed, and rename detection is enabled. |
 | `recursive` | A compatibility alias for `ort`; behavior is identical, while output records the requested name. |
 | `resolve` | A conservative single-head three-way backend: it takes the first object-id-ordered merge base, never builds a recursive virtual ancestor, and disables rename handling. A rename therefore degrades deterministically to delete/add (and can leave a modify/delete conflict); human output prints a notice naming the old and new paths. |
+| `octopus` | Git's octopus driver. With several targets it stages them one at a time. With one target it only accepts a fast-forward or a really trivial in-index merge; otherwise it fails with `Merge with strategy octopus failed.` and changes nothing. `--no-commit` disables the single-target trivial path. |
 | `ours` | Records `HEAD` and every surviving target as parents while retaining the complete current `HEAD` tree. This is distinct from `-X ours`. |
 
 For a single target, `-s` is repeatable. Libra probes the names in command-line order without repository writes, prints `Trying merge strategy <name>...` in human mode, and executes the first clean result. If every strategy conflicts, it replays the best result using Git's `evaluate_result` score (worktree/index differences plus unmerged index entries); the later strategy wins a tie. The selected backend is persisted in non-squash merge state, so `--continue` reports it and `--restart` reproduces it instead of silently returning to the default.
@@ -76,7 +77,7 @@ The synthetic commit's parents are **all** the real merge bases folded so far (G
 
 Histories without a common ancestor remain rejected unless `--allow-unrelated-histories` is explicit. With it, Libra uses a virtual empty merge base: disjoint root trees combine normally, overlapping additions conflict normally, and non-squash conflict state survives `--continue`, `--abort`, and `--restart` without creating a fake base object.
 
-By default, clean three-way merges create a two-parent merge commit, update HEAD, rebuild the index, restore the working tree, and write a merge reflog entry. Conflicting three-way merges write line-level conflict markers to the working tree (matching Git — only the diverging hunks are enclosed between `<<<<<<< HEAD` / `=======` / `>>>>>>> <user-spelling>`; the `>>>>>>>` label is the merge target exactly as typed — `side`, `refs/heads/side`, or a hash prefix — and `--restart` rereads that spelling from `merge-state.json`; the renderer re-diffs both postimages so common edges and sufficiently long common runs stay outside; binary or modify/delete paths fall back to whole-file markers), write unmerged index stages, save Libra merge state unless `--squash` was requested, and return `LBR-CONFLICT-002`. Non-squash conflicts provide hints for `libra merge --continue` and `libra merge --abort`; squash conflicts instead direct you to resolve and stage the paths, then run a plain `libra commit` to create a single-parent commit. A squash leaves HEAD unchanged and records no merge state, even when it conflicts, so `merge --continue`, `--abort`, and `--restart` report `no merge in progress`.
+By default, clean three-way merges create a two-parent merge commit, update HEAD, rebuild the index, restore the working tree, and write a merge reflog entry. Conflicting three-way merges write line-level conflict markers to the working tree (matching Git — only the diverging hunks are enclosed between `<<<<<<< HEAD` / `=======` / `>>>>>>> <user-spelling>`; the `>>>>>>>` label is the merge target exactly as typed — `side`, `refs/heads/side`, or a hash prefix — and `--restart` rereads that spelling from `merge-state.json`; the renderer re-diffs both postimages so common edges and sufficiently long common runs stay outside; binary paths fall back to whole-file markers; a modify/delete or rename/delete conflict leaves the surviving side’s content verbatim (Git’s “left in tree”)), write unmerged index stages, save Libra merge state unless `--squash` was requested, and return `LBR-CONFLICT-002`. Non-squash conflicts provide hints for `libra merge --continue` and `libra merge --abort`; squash conflicts instead direct you to resolve and stage the paths, then run a plain `libra commit` to create a single-parent commit. A squash leaves HEAD unchanged and records no merge state, even when it conflicts, so `merge --continue`, `--abort`, and `--restart` report `no merge in progress`.
 
 ### Conflict style (`merge.conflictStyle`)
 
@@ -93,7 +94,7 @@ libra config merge.conflictStyle diff3
 
 For a merge with **several merge bases** the value is read before the merge runs rather than only when a conflict is rendered, because the recursive virtual ancestor's own content depends on it (Git does the same at every recursion depth). An invalid value therefore stops a criss-cross merge even when that merge would have come out clean.
 
-The config is honored by `libra merge`, `libra cherry-pick`, and `libra revert` for text conflicts. NUL-containing content handled by the text fallback and modify/delete conflicts keep their two-part whole-file presentation (Git also emits no base block there); an explicitly selected binary driver instead keeps ours without markers. Marker lines use CRLF when every detected input line ending is CRLF; otherwise they use LF. Refinement changes presentation only: a genuine conflict remains a conflict, except that byte-identical postimages become a clean result. `libra rebase` currently renders whole-file markers without a base block regardless of this setting.
+The config is honored by `libra merge`, `libra cherry-pick`, and `libra revert` for text conflicts. NUL-containing content handled by the text fallback keeps its two-part whole-file presentation; modify/delete conflicts keep the surviving side verbatim without markers; an explicitly selected binary driver instead keeps ours without markers. Marker lines use CRLF when every detected input line ending is CRLF; otherwise they use LF. Refinement changes presentation only: a genuine conflict remains a conflict, except that byte-identical postimages become a clean result. `libra rebase` currently renders whole-file markers without a base block regardless of this setting.
 
 ### Per-path merge drivers (`gitattributes`)
 
@@ -278,7 +279,13 @@ The remaining shapes are Git's path-level rename conflicts:
   path is kept with the renaming side's content and the base recorded beside
   it, and the merge reports `CONFLICT (rename/delete): <old> renamed to <new>
   in HEAD, but deleted in <branch>.` This is a conflict even when the rename
-  changed nothing about the content.
+  changed nothing about the content. When a surviving directory also occupies
+  the rename destination (a D/F collision, e.g., `destdir/` in the way of
+  renamed `destdir`), the file is relocated to `<path>~HEAD` (such as
+  `destdir~HEAD`) with both stage 1 (base) and stage 2 (ours) recorded in the
+  index, and Libra suppresses any redundant `CONFLICT (modify/delete)` line for
+  that relocated path while continuing to emit `CONFLICT (modify/delete)` for
+  ordinary modify/delete conflicts.
 * **rename/add**, and a rename whose destination another rename took — the
   rename's own three-way merge runs first, and its result then collides with
   whatever the other side put at that path, so the destination is reported as
@@ -290,11 +297,12 @@ The remaining shapes are Git's path-level rename conflicts:
 Conflict markers a rename-involved merge writes are one character longer than
 an ordinary content conflict's, and each side is labelled `<branch>:<path>`
 rather than by branch alone — only the side that actually renamed carries the
-destination path, the other keeps the source. Both match Git. Under
-`merge.conflictStyle=diff3` the common-ancestor marker is qualified with the
-source path too; Libra writes it as `base:<path>`, keeping the `base` label its
-diff3 output has always used, where Git uses the abbreviated ancestor commit
-id instead (an intentional output difference).
+destination path, the other keeps the source. Under `merge.conflictStyle=diff3`
+and `zdiff3`, extended `:<path>` labels apply consistently to all three markers
+(`||||||| <ancestor>:<old>` for rename conflicts, `rename/rename(1to1)`,
+relocated D/F rename conflicts, and recorded `AUTO_MERGE` trees, while nested
+inner rename sub-merges retain `base:<old>` and same-path conflicts keep bare
+labels).
 
 Directory renames are inferred at the outer merge. When every tracked path has
 left an old directory and one destination directory has the unique highest
@@ -327,10 +335,14 @@ When the corresponding CLI flag is absent, Libra reads these Git-compatible defa
 
 - `merge.ff=true|false|only` allows fast-forwarding, forces a merge commit, or rejects a non-fast-forward merge. `--ff`, `--no-ff`, and `--ff-only` override it and are last-one-wins among themselves (the last FF flag on the command line decides). `only` (like `--ff-only`) rejects only a genuinely diverged single-head history; a non-up-to-date octopus never fast-forwards.
 - `merge.log=true|false|<n>` appends up to 20 (for `true`) or `<n>` target-side commit subjects to the generated merge message. `--log[=<n>]` and `--no-log` override config and are last-one-wins; bare `--log` means 20. An explicit `-m` suppresses config-only `merge.log`, while an explicit `--log` still appends the shortlog to the custom message. For a non-squash merge, the resolved message is recorded in merge state, so a merge finished later with `merge --continue` commits with the same message and shortlog. Squash records no merge state; its ordinary `libra commit` supplies the commit message.
-- `merge.verifySignatures=true|false` controls tip-signature verification; `--verify-signatures` and `--no-verify-signatures` override it. Verification runs on every resolved target before any mutation — including autostash creation — so a rejected merge writes nothing (no stash entry, no objects).
-  `--verify-signatures` accepts any certificate in the repository allowlist (the active key, the generated fallback, and archived `vault.gpg.history.<FPR>.pubkey` entries), so a tip signed before a key rotation stays verifiable, while a tip signed by a key this repository never imported is refused. Revocation and expiry are evaluated at the **signature's own creation time**: a tip signed while the key was still valid keeps verifying, while a signature made after the key was revoked or had expired is refused.
-- `commit.gpgSign=true|false` controls merge-commit signing. `-S`/`--gpg-sign` force vault signing, and `--no-gpg-sign` disables it. Without either flag, `commit.gpgSign` wins over the `vault.signing` fallback. The resolved choice is persisted for `--continue` and `--restart`; old merge state without it reuses the current default. A vault-signing failure leaves HEAD unmoved and writes no merge commit.
-- `--signoff` appends `Signed-off-by: <committer name> <committer email>` after the final merge message has been processed. The initial choice is persisted across a conflict or `--no-commit` `--continue`; a matching Git-qualifying trailer is not duplicated. Merge has no `-s` short form because `-s` selects a merge strategy. The flag is unavailable with `--abort`, `--restart`, `--squash`, or `--dry-run`, which cannot create a merge commit.
+- `merge.verifySignatures=true|false` controls tip-signature verification; `--verify-signatures` and `--no-verify-signatures` override it. Verification runs on every resolved target before any mutation — including autostash creation — so a rejected merge writes nothing (no stash entry, no objects). A successful verification prints `Commit <oid7> has a good GPG signature by <signer>` on stdout unless `-q`/`--json` suppresses it.
+  - **OpenPGP (vault or external `gpg.program`):** When `gpg.program` is unset, `--verify-signatures` checks against the repository vault allowlist (active key, generated fallback, and archived `vault.gpg.history.<FPR>.pubkey` entries, evaluating revocation and expiry at the signature's own creation time and verifying at `ultimate`). When `gpg.program` is configured, Libra verifies via `<prog> --keyid-format=long --status-fd=1 --verify <sigfile> -`, requires exit `0` and a single `[GNUPG:] GOODSIG` status line, and enforces Git's trust threshold: merge requires at least `marginal` by default (`TRUST_MARGINAL`/`TRUST_FULLY`/`TRUST_ULTIMATE`), rejecting `undefined`/`never`, untrusted, or tampered signatures with `LBR-REPO-003`.
+  - **SSH signatures (`-----BEGIN SSH SIGNATURE-----`):** Dispatched by signature armor regardless of `gpg.format`. Uses `gpg.ssh.program` (default `ssh-keygen`) and `gpg.ssh.allowedSignersFile`, passing `-Overify-time=%Y%m%d%H%M%S` (committer timestamp in local timezone) so `valid-before`/`valid-after` evaluate at commit time. When a key matches multiple principals (including separate allowed-signers entries with different `namespaces` constraints), Libra tries each candidate principal until one verifies under `namespaces="git"`. Verified allowed signers report `fully`; unknown signers, keys outside their commit-time validity window, or a configured but missing `gpg.ssh.allowedSignersFile` degrade to `check-novalidate` (`undefined`) and are rejected by merge (`LBR-REPO-003`); unset `gpg.ssh.allowedSignersFile` fails closed without invoking `ssh-keygen`. When `gpg.ssh.revocationFile` is configured and exists, `-r <file>` is passed to `-Y verify` so revoked keys are rejected (`LBR-REPO-003`); if configured but missing, Libra emits `warning: ssh signing revocation file configured but not found: <path>` on stderr and continues verification as if unset.
+  - **`gpg.minTrustLevel`:** Parsed case-insensitively (`undefined`, `never`, `marginal`, `fully`, `ultimate`); any other value fails with `LBR-CLI-002` (`invalid value for 'gpg.mintrustlevel'`). Applies uniformly to both OpenPGP and SSH signatures alongside merge's built-in `marginal` floor, taking the stricter of the two (`max(gpg.minTrustLevel, marginal)`): setting `undefined` or `never` never relaxes merge's `marginal` requirement, setting `fully` rejects `marginal` OpenPGP signatures while admitting `fully`/`ultimate`, and setting `ultimate` rejects SSH signatures (`fully`) while `fully` admits them.
+- `commit.gpgSign=true|false` controls merge-commit signing. `-S`/`--gpg-sign` forces signing even when signing is configured off, and `--no-gpg-sign` suppresses signing even when signing is configured on. `commit.gpgSign` takes precedence over `vault.signing` for the same invocation; `vault.signing` accepts Git bool-or-int spellings (`true`/`yes`/`on`/`1`/`1k` and their negatives `false`/`no`/`off`/`0`). When neither is set (the default on fresh `libra init`/`clone` repos), merge commits are unsigned. The resolved choice is persisted for `--continue` and `--restart`; old merge state without it reuses the current default. A configuration read failure (`LBR-IO-001`), a non-boolean value (`LBR-CLI-002`), or a missing unseal key (`LBR-AUTH-001`) fails closed with a stable error code instead of silently committing unsigned (HEAD stays unmoved and no merge commit is written).
+- `branch.<name>.mergeOptions` supplies default merge flags for the current branch below explicit CLI options (`default < merge.stat < branch.<name>.mergeOptions < explicit CLI` for `--stat`/`-n`/`--no-stat`). Values are tokenized using Git shell-style quoting (supporting quoted arguments containing spaces); unbalanced quotes, unknown options, or conflicting effective cross-source combinations (such as configured `--squash` with explicit `--no-commit` or `--commit`) fail closed with `LBR-CLI-002` naming `branch.<name>.mergeOptions` and leave `HEAD` and the index unchanged. Options configured on another branch do not apply.
+- `merge.stat=true|false` controls whether a post-merge diffstat is printed when neither `branch.<name>.mergeOptions` nor the CLI specifies `--stat`/`-n`/`--no-stat` (`CLI > branch.<name>.mergeOptions > merge.stat > default`).
+- `merge.signoff=true|false`, `--signoff`, and `--no-signoff` control appending `Signed-off-by: <committer name> <committer email>` after the final merge message has been processed (`--signoff` and `--no-signoff` are last-one-wins and override `merge.signoff`, including `--continue --no-signoff` overriding a persisted signoff choice). The initial choice is persisted across a conflict or `--no-commit` `--continue`; a matching Git-qualifying trailer is not duplicated. Merge has no `-s` short form because `-s` selects a merge strategy. The flags are unavailable with `--abort`, `--restart`, `--squash`, or `--dry-run`, which cannot create a merge commit.
 
 Invalid or unreadable local/global values fail before HEAD, index, worktree, or merge-state mutation: an unusable value is `LBR-CLI-002` for `merge.ff` and `merge.verifySignatures` and `LBR-REPO-003` for `merge.autostash`, `merge.conflictStyle`, `merge.renames`, `merge.renameLimit`, `merge.directoryRenames`, and `merge.renormalize`, while a value that cannot be read at all is `LBR-IO-001`. Encrypted local/global values are decrypted; unreadable or unsupported system scope is skipped. Exception: a global config store whose schema is newer than this Libra binary is skipped with a one-time deduplicated warning instead of failing (see `LBR-CONFIG-001`). `merge.renormalize` follows the phase-local timing described above.
 
@@ -350,48 +362,50 @@ Libra is a monorepo client and never merges submodule content. A three-way merge
 
 `libra rebase` and `libra cherry-pick` share the same guard and the same wording, with `rebase` / `cherry-pick` in place of `merge`.
 
-Libra still does not implement external merge strategies, `subtree`, explicit `-s octopus`, or strategy options outside the values listed above. Commit signing and signature verification are limited to the local vault PGP key; external GPG keyrings and SSH signing are not supported. Verification accepts any certificate in the repository allowlist (active key, generated fallback, archived `vault.gpg.history.<FPR>.pubkey` entries) and evaluates revocation and expiry at the **signature's own creation time**.
+Libra still does not implement external merge strategies, `subtree`, or strategy options outside the values listed above. Commit signing and signature verification are limited to the local vault PGP key; external GPG keyrings and SSH signing are not supported. Verification accepts any certificate in the repository allowlist (active key, generated fallback, archived `vault.gpg.history.<FPR>.pubkey` entries) and evaluates revocation and expiry at the **signature's own creation time**.
 
 Worktree materialization is mode-aware (plan issues/470 FM-02): files are created with the entry mode's permission bits (`100755` -> `0777`, `100644` -> `0666`) under the process `umask`, replaced atomically through a same-directory temp file, and the index/tree entries keep the mode (`100755`/`100644`/`120000`).
 
 ## Options
 
-When `core.sparseCheckout=true` this command fails closed with `LBR-UNSUPPORTED-001`: it would rewrite the working tree (or the index/stash) around the whole tree instead of the sparse view (sparse cone materialisation is not implemented yet).
+When `core.sparseCheckout=true`, `libra merge` honors `.libra/info/sparse-checkout` rules and supports generalized sparse partial-clone 3-way merges (including file modifications and multiple renamed directories, `t6421#2/#3`), lazily prefetching only required blobs while preserving `skip-worktree` on clean out-of-cone entries and materializing unmerged/conflicting entries into the working tree even when outside the sparse cone (Wave AH `CSR2-01` / `CFP-17`).
 
 | Option | Description |
 |--------|-------------|
 | `<branch>...` | One or more target branches, commits, or remote-tracking refs. Two or more select the atomic octopus path. |
-| `-m, --message <MSG>` | Override the merge commit message (default `Merge <branch> into <head>`). Also accepted with `--continue`, where it overrides the message recorded when the conflicted merge started — a Libra extension, since Git's `--continue` takes no arguments. |
+| `-m, --message <MSG>` | Override the merge commit message (default decorated subject: `Merge branch '<name>'`, `Merge tag '<name>'`, `Merge remote-tracking branch '<remote>/<branch>'`, or `Merge commit '<full-oid>'`, plus ` into <dest>` when merging on detached `HEAD` or with `--into-name` different from the current branch). Also accepted with `--continue`, where it overrides the message recorded when the conflicted merge started — a Libra extension, since Git's `--continue` takes no arguments. |
 | `-F, --file <FILE>` | Read the merge message from a file. It is mutually exclusive with `-m`, and may also override the saved message during `--continue`. |
-| `--into-name <NAME>` | Use `NAME` as the destination in an automatically generated message (`Merge <branch> into <NAME>`). It does not alter an explicit `-m`/`-F` message and is unavailable with `--continue`. |
+| `--into-name <NAME>` | Use `NAME` as the destination in an automatically generated message (adds ` into <NAME>` when `NAME` differs from the current branch, or suppresses it when `NAME` matches the current branch; cascaded `merge.suppressDest` patterns with `WM_PATHNAME` globbing, empty-value reset, and append-after-clear override the default rule). Invalid or empty `--into-name` values are rejected with `LBR-CLI-002` (exit 129). It does not alter an explicit `-m`/`-F` message and is unavailable with `--continue`. |
 | `-e, --edit` | Open `$GIT_EDITOR`, `core.editor`, `$VISUAL`, or `$EDITOR` on the resolved message. Libra does not edit by default; an empty edited result aborts before merge state or a commit is written. Available with `--continue`. |
 | `--cleanup=<MODE>` | Use `strip`, `whitespace`, `verbatim`, `scissors`, or `default` message cleanup. Without editing, `default` and `scissors` use the shared `whitespace` behavior; cleanup occurs before `--signoff`. |
 | `--ff` | Allow fast-forwarding when possible, overriding `merge.ff=false|only`. |
 | `--ff-only` | Refuse unless a single-head merge can fast-forward. A non-up-to-date octopus merge is never a fast-forward and is refused. |
 | `--no-ff` | Always create a merge commit even when a single-head fast-forward is possible. Octopus already always creates one. |
-| `-s <strategy>`, `--strategy=<strategy>` | Select `ort` (single-head default), its `recursive` alias, conservative `resolve`, or `ours`. Repeatable for a single target: try in order, first clean result wins, otherwise replay the lowest Git `evaluate_result` score (later tie wins). With several targets only automatic octopus (no `-s`) or one `-s ours` is supported. Cannot be combined with `-X`. |
+| `-s <strategy>`, `--strategy=<strategy>` | Select `ort` (single-head default), its `recursive` alias, conservative `resolve`, `ours`, or explicit `octopus`. Repeatable for a single target: try in order, first clean result wins, otherwise replay the lowest Git `evaluate_result` score (later tie wins). With several targets automatic octopus (no `-s`), one `-s ours`, or one `-s octopus` is supported. Cannot be combined with `-X`. |
 | `-X <option>`, `--strategy-option=<option>` | Accepts `ours`, `theirs`, `ignore-space-change`, `ignore-all-space`, `ignore-space-at-eol`, `ignore-cr-at-eol`, `renormalize`, or `no-renormalize`. Repeatable; favor and renormalize toggles are last-one-wins, while whitespace modes select the strongest requested comparison. Cannot be combined with `-s`. |
 | `--allow-unrelated-histories` | Permit histories with no common ancestor by using a virtual empty merge base. The permission is persisted for non-squash conflict `--restart`. |
-| `--log[=<N>]` | Append up to N target-side subjects to the merge message; bare `--log` uses 20. Overrides `merge.log`, and also appends to an explicit `-m` message. Last-one-wins with `--no-log`. |
+| `--log[=<N>]` | Append up to N target-side subjects to the merge message; bare `--log` uses 20. Overrides `merge.log`, and also appends to an explicit `-m` message. Last-one-wins with `--no-log`. When `--log` truncates the shortlog (more than N unique side commits), the header reports `* <upstream>: (<total> commits)` and the list ends with `  ...`; untruncated shortlogs keep `* <upstream>:` with no ellipsis. Scanning more than 100,000 unique side commits fails closed with `LBR-MERGE-001` (exit 128, hint: `reduce the merge range and retry`). |
 | `--no-log` | Disable the merge-message shortlog, overriding `merge.log` and an earlier `--log`. |
-| `--squash` | Produce the merged index/working tree but create no commit, do not move HEAD, and record no merge state, including on conflict. Resolve and stage any conflicts, then finish with a plain `libra commit` (one parent). `--continue`, `--abort`, and `--restart` report `no merge in progress`. |
+| `--squash` | Produce the merged index/working tree but create no commit, do not move HEAD, and record no merge state, including on conflict. Resolve and stage any conflicts, then finish with a plain `libra commit` (one parent). `--continue`, `--abort`, and `--restart` report `no merge in progress`. Last-one-wins with `--no-squash`. |
+| `--no-squash` | Perform a regular merge and commit the result (leaving no `SQUASH_MSG`), overriding an earlier `--squash` (last-one-wins) and `branch.<name>.mergeOptions=--squash`. Shares the same conflict guard set as `--squash` (`--continue`, `--abort`, `--quit`, `--restart`, `--dry-run`, `--no-commit`, `-S`/`--gpg-sign`, `--no-gpg-sign`, `--signoff`). |
 | `--no-commit` | Perform the merge but stop before committing. A clean octopus state retains every target for `--continue`/`--abort`; an octopus conflict is atomic and creates no state. Single-head conflicts retain their normal resolvable state. |
 | `--no-verify` | Skip all `.libra/hooks` for this merge. With `--continue`, bypass the pending commit/message/post hooks. |
 | `--no-edit` | Accept the resolved merge message without launching an editor (the default). Mutually exclusive with `--edit`. |
 | `-v`, `--verbose` | Be verbose: print the merge result's diffstat (Git passes `-v` to the strategy, which renders it). Equivalent to `--stat`; `--no-stat` still suppresses it. |
-| `--stat` | Show a diffstat of the merge result (the changes between the pre-merge HEAD and the new commit) after the merge completes. Git shows this by default; Libra defaults to no diffstat, so `--stat` opts in. Last-one-wins toggle with `--no-stat`/`-n`. Human output only. |
-| `-n`, `--no-stat` | Do not show a diffstat at the end of the merge (Libra's default). Last-one-wins toggle with `--stat`. |
+| `--stat` | Show a diffstat of the merge result (the changes between the pre-merge HEAD and the new commit) after the merge completes. Precedence follows `CLI > branch.<name>.mergeOptions > merge.stat > default` (Libra defaults to no diffstat when unconfigured). Last-one-wins toggle with `--no-stat`/`-n`. Human output only. |
+| `-n`, `--no-stat` | Do not show a diffstat at the end of the merge (overrides `branch.<name>.mergeOptions` and `merge.stat`). Last-one-wins toggle with `--stat`. |
 | `--no-progress` | Do not show a progress meter. No-op accepted for Git parity: Libra's merge never renders a progress meter. |
-| `--verify-signatures` | Verify the PGP signature on every target tip and abort before mutation if any is unsigned or bad. Overrides `merge.verifySignatures`; signatures made by any public key this repository has ever configured (active, generated, or historical) are validated. |
+| `--verify-signatures` | Verify the OpenPGP (vault or external `gpg.program`) or SSH signature on every target tip against `max(gpg.minTrustLevel, marginal)` and abort before mutation (`LBR-REPO-003`) if any is unsigned, invalid, revoked, or below the trust threshold. Overrides `merge.verifySignatures`. |
 | `--no-verify-signatures` | Do not verify the merged commit's signature, overriding `merge.verifySignatures=true`. The inverse of `--verify-signatures`; the last one wins. |
 | `--rerere-autoupdate`, `--no-rerere-autoupdate` | Override replay staging for this merge: positive stages a replayed resolution, negative leaves it unstaged; the last supplied flag wins. Omit both to inherit `rerere.autoUpdate`. Rerere identifies a conflict from its normalized hunk sides and only writes a replay after its three-way application is clean. The explicit choice is retained in merge state so a later `merge --continue` preserves it. Both are no-ops while rerere is disabled. |
-| `--signoff` | Append `Signed-off-by: <committer name> <committer email>` after the final merge message. The initial request is retained by merge state for `--continue`; a matching final trailer is not duplicated. There is no `-s` alias because `-s` selects a strategy. |
+| `--signoff` | Append `Signed-off-by: <committer name> <committer email>` after the final merge message. Last-one-wins with `--no-signoff` and overrides `merge.signoff`; the initial request is retained by merge state for `--continue`; a matching final trailer is not duplicated. There is no `-s` alias because `-s` selects a strategy. |
+| `--no-signoff` | Do not append a `Signed-off-by:` trailer; last-one-wins with `--signoff`, overrides `merge.signoff=true`, and overrides a persisted signoff choice when passed to `merge --continue`. |
 | `-S`, `--gpg-sign` | Force vault-signing of the merge commit. This applies to automatic, `-s ours`, octopus, and `--continue` commit paths. |
 | `--no-gpg-sign` | Do not vault-sign the merge commit. This overrides `commit.gpgSign` and `vault.signing`; together with `-S` it is a last-one-wins toggle. |
 | `--continue` | Finish an in-progress non-squash merge after conflicts have been resolved and staged, using the parent set recorded in merge state. A squash has no merge state to continue. |
 | `--abort` | Restore the pre-merge HEAD, index, and working tree of an in-progress non-squash merge (re-applies a held autostash). Unavailable after `--squash`. |
 | `--quit` | Forget an in-progress non-squash merge without resetting HEAD, the index, or the working tree. It removes merge state only, so conflict stages and markers remain. A held autostash is promoted to the visible stash list, not re-applied; `--quit` takes no branch or other merge option. |
-| `--autostash` / `--no-autostash` | Stash local tracked changes before the merge and restore staged index and unstaged worktree layers separately when it concludes — held (outside `stash list`) across a non-squash conflict until `--continue`/`--abort`, or promoted to the visible stash list by `--quit` or by a whole-tree `libra reset` that clears the in-progress merge. A clean squash attempts restoration when the merge command returns. A conflicted squash saves the autostash directly in `stash list` without applying it, preserving the unresolved index and working tree; resolve and commit those conflicts, then run `libra stash pop`. If saving fails, a warning is emitted and the held autostash remains referenced by its sidecar. A conflicting re-apply is saved to the stash list with a notice, never lost. Config: `merge.autostash` (boolean; invalid value = hard error). Untracked files are not stashed (Git parity). `--json` adds `autostash: applied\|stashed\|kept`. |
+| `--autostash` / `--no-autostash` | Stash local tracked changes before the merge and restore staged index and unstaged worktree layers separately when it concludes — held (outside `stash list`) across a non-squash conflict until `--continue`/`--abort`, or promoted to the visible stash list by `--quit` or by a whole-tree `libra reset` that clears the in-progress merge. A clean three-way squash holds the autostash in `merge-autostash.json` until the following `commit` applies it; a fast-forward squash applies immediately. A conflicted squash also keeps the held sidecar, preserving the unresolved index/worktree, and the commit that finishes the squash applies it. If saving fails, a warning is emitted and the held autostash remains referenced by its sidecar. A conflicting re-apply prints `Your local changes are stashed, however applying them resulted in conflicts.` and saves the autostash to the stash list, never lost. Config: `merge.autostash` (boolean; invalid value = hard error). Untracked files are not stashed (Git parity). `--json` adds `autostash: applied\|stashed\|kept`. |
 | `--dry-run` | Libra extension: preview the merge outcome writing **nothing** — reports fast-forward / already-up-to-date / clean selected strategy / would-conflict (with the paths). Exits 0 for a clean preview, 1 when the merge would conflict. Mutually exclusive with `--continue`/`--abort`/`--quit`/`--restart`/`--squash`/`--no-commit`/`--edit`. |
 | `--restart` | Libra extension (ports Lore's `branch merge restart`): abort the in-progress conflicted merge — discarding any resolution work, exactly like `--abort` — then immediately re-run the same merge against the recorded target commit and selected strategy, regenerating fresh conflict markers and state. Takes no branch and no merge options. Recovery-critical `--allow-unrelated-histories` is also replayed; presentation/policy options such as the original `-m`/`--no-ff` are not. Requires a **conflicted non-squash** merge: squash has no merge state to restart, and a staged `--no-commit` merge is refused (finish it with `--continue` or discard with `--abort`). |
 | `--json` | Emit a structured success envelope. `selected_strategy` names the concrete backend when one ran; the existing `strategy` field remains the outcome category. |
@@ -544,11 +558,11 @@ Success output keeps the historical `files_changed` numeric field and adds merge
 | Commit message | `-m <msg>`, `-F <file>`, `--into-name <name>` | Same message-source surface | N/A |
 | Edit / cleanup message | `-e`/`--edit`, `--cleanup=<mode>`; edit is opt-in | Same surface | N/A |
 | No editor | `--no-edit` (default; conflicts with `--edit`) | `--no-edit` | N/A |
-| Post-merge diffstat | `--stat` (prints it); `-n` / `--no-stat` (default: omit) | `--stat` (default) / `-n` / `--no-stat` | N/A |
+| Post-merge diffstat | `--stat` / `-n` / `--no-stat` (`CLI > branch.<name>.mergeOptions > merge.stat > default`) | `--stat` (default) / `-n` / `--no-stat` | N/A |
 | No progress meter | `--no-progress` (no-op; never renders one) | `--no-progress` | N/A |
 | Disable signature verification | `--no-verify-signatures` (default; disables `--verify-signatures`) | `--no-verify-signatures` | N/A |
 | Rerere autoupdate | `--rerere-autoupdate` / `--no-rerere-autoupdate` override replay staging (last wins); omit to inherit `rerere.autoUpdate` | Same toggle surface | Choice persists across `--continue` |
-| Signoff trailer | `--signoff` (no short form; `-s` selects a strategy) | `--signoff` (no short form; `-s` selects a strategy) | Matching final trailer is not duplicated |
+| Signoff trailer | `--signoff` / `--no-signoff` (`merge.signoff`, last-one-wins, no `-s` short form) | `--signoff` / `--no-signoff` (no `-s` short form) | Matching final trailer is not duplicated |
 | Merge commit signing | `-S` / `--gpg-sign` forces vault signing; `--no-gpg-sign` disables it | Same toggle surface | Vault-only; no external GPG/SSH signing |
 | Default / recursive strategy | `-s ort` (default), `-s recursive` alias | `-s ort` (default), `-s recursive` | N/A |
 | Resolve strategy | `-s resolve` (one base, no virtual ancestor or rename handling) | `-s resolve` | N/A |
@@ -560,7 +574,7 @@ Success output keeps the historical `files_changed` numeric field and adds merge
 | Unrelated histories | `--allow-unrelated-histories` | Supported | N/A |
 | Merge-message shortlog | `--log[=<n>]` / `--no-log` | Supported | N/A |
 | Other custom strategies/options | Not supported | Supported | N/A |
-| Verify signatures | `--verify-signatures` (repository-configured public keys) | `--verify-signatures` | N/A |
+| Verify signatures | `--verify-signatures` (vault PGP, external `gpg.program`, or SSH via `gpg.ssh.allowedSignersFile` / `gpg.ssh.revocationFile`) | `--verify-signatures` | N/A |
 | JSON output | `--json` / `--machine` | Not supported | N/A |
 
 ## Error Handling
@@ -601,3 +615,91 @@ Success output keeps the historical `files_changed` numeric field and adds merge
 > `HEAD` or ref write. Only `status`, `log`, `cat-file`, the no-argument `branch`
 > listing, `alternates list`, `clone`, `upgrade`, `ui`, `login`, `whoami`, `logout` and
 > `completions` run in that layout.
+
+initial pull into an unborn branch records initial pull.
+
+merge and pull ff-only print git's diverging advice unless `advice.diverging=false` is configured (via repo/global/system config or `-c advice.diverging=false`), which suppresses the diverging advice block while preserving `fatal: Not possible to fast-forward, aborting.` (exit 128).
+
+merge --no-commit still fast-forwards.
+
+merge combines --strategy with --strategy-option.
+
+merge rejects squash with no-ff and allows squash ff-only.
+
+merge --continue applies and clears a held MERGE_AUTOSTASH.
+
+If the editor exits non-zero or cannot be started, Libra applies the merge to the index and working tree, keeps merge state, and reports `Not committing merge; use 'libra commit' to complete the merge.`. `libra commit`, `merge --continue`, or `merge --abort` can then finish or undo it.
+
+Content-conflict progress (`Auto-merging <path>`, `CONFLICT (content): Merge conflict in <path>`, `Automatic merge failed; fix conflicts and then commit the result.`) and autostash notices (`Created autostash: <oid>`, `When finished, apply stashed changes with `libra stash pop``) go to stdout; `--json`/`-q` suppress them.
+
+Overlap-only dirty-worktree checks apply across all merge paths — normal committing and `--no-commit` three-way (`ort`/`recursive`/`resolve`), `-s ours`, octopus, fast-forward, and conflicted merges + `--abort`: unrelated unstaged modifications are preserved untouched (byte-identical and mtime-preserved on unchanged paths, and kept intact by `merge --abort`), while overlapping unstaged changes and staged index changes refuse before mutating HEAD/index/worktree with Git-exact diagnostics (`error: Your local changes to the following files would be overwritten by merge:`, `Merge with strategy <strategy> failed.`, empty stdout, and no `--continue`/`--abort` hints).
+
+`-s resolve` prints `Trying really trivial in-index merge...` followed by `Wonderful.` and completes an in-index merge as `In-index merge` when each path is changed on at most one side; otherwise it prints `Nope.` and continues with the normal three-way engine. `-q` and `--json` suppress these diagnostics.
+
+Operation snapshots treat tracked paths with a symlink leading component as absent instead of following the link; a final symlink is hashed from its target bytes.
+
+When that nested rename conflict is wrapped by an outer add/add, the outer markers stay seven characters wide; the nested rename markers remain eight, matching Git.
+
+Staged changes are still refused even with `--no-commit`, naming the affected paths, because a merge must not consume an index the user has already prepared.
+
+A binary rename/rename(1to2) whose content cannot be merged warns `Cannot merge binary files: <old> (<ours-label> vs. <theirs-label>)` and records each destination with its own side blob and worktree content.
+
+`--commit` forces the merge commit and overrides `branch.<name>.mergeOptions=--no-commit`; `--no-commit` and `--commit` are last-one-wins. `branch.<name>.mergeOptions` supplies merge flags below explicit CLI options (using Git shell-style quoting for all supported `merge` flags such as `--no-ff`, `--squash`, `--log=<n>`, `--no-commit`, `--commit`; unknown tokens, unbalanced quotes, and conflicting cross-source combinations fail closed naming `branch.<name>.mergeOptions`). `merge` also accepts `--no-squash` and resolves `--squash`/`--no-squash` by last occurrence (overriding configured `--squash`). `--squash` combined with an effective `--commit` fails with `options '--squash' and '--commit.' cannot be used together`.
+
+`--into-name <name>` replaces the destination branch in generated messages: `main` and `master` omit ` into <dest>` by default (matching Git's `merge.suppressDest`), non-suppressed branches / `--into-name <other>` append ` into <dest>`, detached HEAD appends ` into HEAD`, and cascaded `merge.suppressDest` patterns (repeatable `WM_PATHNAME` glob across `system → global → local`; an empty value resets earlier patterns and later entries append after clear) override suffix suppression; invalid `--into-name` values fail with `LBR-CLI-002` (exit 129). Explicit `-m`/`-F` are unaffected. Merge subjects are decorated by target kind: branch, tag, remote-tracking branch, or commit. Annotated, nested (up to depth 16), and signed tag targets are peeled to commits and their tag messages (with PGP/SSH signature blocks stripped) are folded into the merge message (shared with `fmt-merge-msg`); non-commit tags are rejected with `LBR-CLI-002` (exit 129). Merge `--log` section headers use the same ref-kind prefixes (`* <branch>:` for local branches, `* tag '<name>':`, `* remote-tracking branch '<remote>/<branch>':`, `* commit '<literal>':`) and keep a literal user argument for commit targets. Dir-to-symlink merges preserve nested regular files and symlinks without triggering `ELOOP`.
+
+Automatic octopus messages pluralize all-branch merges (`Merge branches 'a' and 'b'`, `Merge branches 'a', 'b' and 'c'`) and decorate mixed/tag/commit targets by kind (`Merge branch 'a', tag 't'`, `Merge branch 'a', commit '<full-oid>'`), honor `--into-name`, and apply the same destination suffix rules.
+
+`-s` names are validated against Git's `[A-Za-z0-9_.-]+` whitelist (not `.`/`..`); a missing external `git-merge-<name>` reports `Could not find merge strategy '<name>'.` (exit 1), while an executable external strategy is still refused with `LBR-UNSUPPORTED-001` in this release.
+
+A non-built-in strategy cannot be combined with any other `-s` value: after the name whitelist and PATH probe, the combination is rejected with `LBR-UNSUPPORTED-001` and `external merge strategy '<name>' cannot be combined with other strategies` before target resolution.
+
+For `rename/rename(1to2)`, the old source remains in the index at stage 1 while the two destinations carry the merged result at stages 2/3; `libra rm <old>` removes that source stage.
+
+A real merge conflict exits **1**. A fast-forward refusal caused by dirty or colliding worktree state also exits **1**; the same refusal on a three-way merge exits **2**. The stable code remains `LBR-CONFLICT-002`.
+
+When a strategy in a repeated `-s` chain cannot handle the merge because of local worktree/untracked state, Libra prints `Rewinding the tree to pristine...` before the next `Trying merge strategy ...`; if no strategy handles it, it prints `No merge strategy handled the merge.` and exits **2** without changing the repository.
+
+A content conflict created by a rename labels each side with its own path (`<<<<<<< HEAD:<ours-path>` / `>>>>>>> <target>:<theirs-path>`), and under `merge.conflictStyle=diff3`/`zdiff3` also qualifies the base marker (`||||||| <ancestor>:<old>`) consistently across rename conflicts, `rename/rename(1to1)`, relocated D/F rename conflicts, and `AUTO_MERGE` trees; same-path conflicts keep bare labels.
+
+When a rename destination is blocked by a surviving directory (`DestinationBlocked`, e.g., `sub/file` renamed to `dir` while the other side has `dir/file-in-the-way`), the merge consumes `sub/file` (leaving no spurious `sub/file` stages or worktree file), performs the three-way merge into the relocated `dir~HEAD` path (printing `Auto-merging dir~HEAD`), and `status --short` reports `D  dir`, `DU dir/file-in-the-way`, and `AU dir~HEAD` without a bogus `?? dir/` entry.
+
+Chained `DivergentRenames` destination collisions resolve in two phases across both incremental and flat tree walks so stage-2 (`ours`) lines are preserved without loss.
+
+`--squash` writes Git's `SQUASH_MSG`: `Squashed commit of the following:` followed by each target-side commit's medium `show -s` block (newest first, author identity/date); a conflicted squash appends the `# Conflicts:` section before the following plain `commit`.
+
+A single non-built-in strategy found as `git-merge-<name>` is executed directly (no shell) with Git argv `[--<xopt>...] <base>... -- HEAD <remote>...`, in the worktree root, with repository locks released for nested `libra` calls; its staged index becomes the merge tree. A non-zero strategy exit restores the pre-merge index/worktree and reports `Merge with strategy <name> failed.` (exit 1). Under `--json`/`--machine`, the external strategy’s stdout/stderr are suppressed so stdout remains a single JSON record.
+
+An external strategy exiting 1 keeps the strategy's index result and writes merge state with `external_strategy: <name>` (no new `strategy` enum value), returning exit 1; exiting 2 restores the pre-merge index/worktree, prints `Merge with strategy <name> failed.`, and returns exit 2.
+
+A rename/rename whose destinations collide with the other side’s directories is materialized as `one~HEAD` / `two~<branch>` with file/directory conflict reports; empty destination files remain at the original directories.
+
+The squash conflict comment block uses `core.commentChar` (single-character values; default `#`).
+
+
+## Repository Hooks (Wave AC `CSN-06`)
+
+- Merge commits resolve hooks via sandboxed `core.hooksPath` -> `.libra/hooks` -> `.git/hooks` precedence (empty `core.hooksPath` disables hooks without fallback), export `GIT_EDITOR`, run `prepare-commit-msg` before the merge editor on `MERGE_MSG` with atomic `$1` staging, and align `--no-verify` with Git (skipping `pre-merge-commit` and `commit-msg` while still running `prepare-commit-msg`; `LIBRA_NO_HOOKS=1` skips all hooks). See [Repository hooks](repository-hooks.md).
+
+## Wave AD Notes (`MP2-04`, `MP2-11`, `MP2-12`, `MP2-15`, `MP2-17`, `MP2-18`)
+
+- Emits Git-aligned `CONFLICT (add/add)`, `Auto-merging <path>`, and the conflicted `--squash` notice (`MP2-04`).
+- Argumentless `libra merge` defaults to the configured upstream branch on both unborn and born branches (`MP2-11`).
+- `--verify-signatures` distinguishes `UntrustedMergeSignature` from `BadMergeSignature` (`MP2-12`).
+- Handles clean and conflicted rename/directory collisions (including `newfile~HEAD`) (`MP2-15`), plus transitive and dual directory-rename `CONFLICT (file location)` with 3-way conflict preservation (`MP2-17`).
+- Multi-head merges with an explicit two-head-only strategy return exit code `2` and support multi-`-s` strategy fallback chains (`MP2-18`).
+## Wave AE Notes (`CFP-25`, `CSR2-14`, `MP2-06`, `MP2-19`, `MP2-20`)
+
+- Integrates external `git-merge-<strategy>` executables into multi-`-s` fallback chains and multi-head external strategy invocations (`MP2-20`).
+- Expands multi-entry `FETCH_HEAD` targets cleanly into octopus merges (`CFP-25`).
+- Skips rewriting unchanged working-tree files during conflicted merges (preserving file mtimes) and emits `Auto-merging <path>` on subset merges (`TC-1976`; `MP2-19`).
+- Protects untracked directories from accidental overwrite (`UntrackedDirectoryOverwrite`; `CSR2-14`).
+- Aligns `--quit` autostash preservation stderr and wraps failed multi-head merges with autostash cleanup (`TC-1824`, `TC-1825`, `TC-1991`; `MP2-06`).
+## Wave AF Notes (`CSN-13`)
+
+- **Scissors cut-line blocks & `core.commentChar` (`CSN-13` / `#982`)**: generated `MERGE_MSG` and `SQUASH_MSG` files emit Git-aligned 4-line scissors cut-line blocks and honor `core.commentChar`.
+
+## Wave AH Notes (`CSR2-01`, `CFP-17`)
+
+- **Generalized sparse partial-clone merge (`#756`)**: supports general 3-way merges with file modifications, deletions, and multiple renamed directories in sparse partial clones (`t6421#2/#3`), lazily fetching only required blobs and emitting `GIT_TRACE2_PERF` `promisor`/`fetch_count` telemetry.
+- **Conflict materialization outside sparse cone (`#551`)**: always writes unmerged/conflicting entries into the working tree even when outside the active `.libra/info/sparse-checkout` cone while preserving `skip-worktree` on clean out-of-cone entries.

@@ -10,25 +10,32 @@ Create a pack from object ids read on stdin.
 ## Synopsis
 
 ```
-libra pack-objects [--stdout] < object-ids
+libra pack-objects [--stdout] [--index-version=<version>[,<offset>]] [<base>] < object-ids
 ```
 
 ## Description
+
+pack-objects accepts --index-version and writes a pack index
 
 `pack-objects` reads object ids from standard input — one per line, and tolerant
 of the `<id> <path>` form printed by `libra rev-list --objects` (only the
 leading id is used) — and encodes those objects into a single pack through the
 shared pack writer.
 
-By default the pack is written into `.libra/objects/pack/` and the new
-`pack-<checksum>` stem is printed to stdout. With `--stdout` the raw pack bytes
-are streamed to standard output instead, for piping into `libra index-pack`.
+When `<base>` (relative or absolute prefix) is provided, the command writes
+`<base>-<checksum>.pack` and `<base>-<checksum>.idx` and prints a single line
+containing `<checksum>` to stdout. Without `<base>`, the pack is written into
+`.libra/objects/pack/` and the new `pack-<checksum>` stem is printed to stdout.
+With `--stdout`, the raw pack bytes are streamed to standard output without
+creating an `.idx` file, for piping into `libra index-pack`.
 
 ## Options
 
 | Option | Description |
 |--------|-------------|
-| `--stdout` | Write the raw pack bytes to stdout instead of into `objects/pack`. |
+| `--stdout` | Write the raw pack bytes to stdout instead of into `objects/pack` (creates no `.idx`). |
+| `--index-version=<version>[,<offset>]` | Select pack index format `1`, `2`, or `2,<offset>` (objects at pack offset `>= <offset>` are stored in the 64-bit large-offset table; v1 supports both SHA-1 and SHA-256 repositories). |
+| `<base>` | Output path prefix (`<base>-<checksum>.{pack,idx}`). |
 
 ## Exit status
 

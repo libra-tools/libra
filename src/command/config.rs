@@ -10,28 +10,22 @@ use std::{
 };
 
 use clap::{Parser, Subcommand};
-use once_cell::sync::Lazy;
-use sea_orm::{DatabaseConnection, DatabaseTransaction};
 use serde::Serialize;
-use tokio::sync::Mutex;
 
+#[cfg(all(test, feature = "storage-redb"))]
+use crate::internal::db::DatabaseRole;
 use crate::{
     internal::{
         config::{
             ConfigKv, ConfigKvEntry, PLAINTEXT_ENCRYPTED_REPLACEMENT, is_sensitive_key,
             is_vault_internal_key,
         },
-        db::{
-            DatabaseRole, begin_write_transaction, get_db_conn_instance,
-            schema::{
-                create_configuration_database, ensure_configuration_schema_is_current,
-                open_configuration_database,
-            },
-            write_configuration_barrier,
-        },
         upgrade::settings::{
-            UPGRADE_MODE_KEY, UpgradeMode, UpgradeSettingsError, read_mode as read_upgrade_mode,
-            settings_path as upgrade_settings_path, write_mode as write_upgrade_mode,
+            UPGRADE_CHANNEL_KEY, UPGRADE_MODE_KEY, UpgradeChannel, UpgradeMode,
+            UpgradeSettingsError, clear_channel as clear_upgrade_channel,
+            read_channel as read_upgrade_channel, read_mode as read_upgrade_mode,
+            read_settings as read_upgrade_settings, settings_path as upgrade_settings_path,
+            write_channel as write_upgrade_channel, write_mode as write_upgrade_mode,
         },
         vault::{
             decrypt_token, describe_public_key, discover_gpg_secret_keys, encrypt_token,
@@ -53,13 +47,8 @@ use crate::{
 mod doctor;
 mod repair;
 
-/// Cached database connection for Global scope, paired with the resolved DB path.
-static GLOBAL_CONFIG_CONN: Lazy<Mutex<Option<(PathBuf, DatabaseConnection)>>> =
-    Lazy::new(|| Mutex::new(None));
-
-/// Cached database connection for System scope, paired with the resolved DB path.
-static SYSTEM_CONFIG_CONN: Lazy<Mutex<Option<(PathBuf, DatabaseConnection)>>> =
-    Lazy::new(|| Mutex::new(None));
+pub use libra_core::internal::scoped_config::{ConfigScope, ScopedConfig};
+use libra_core::internal::scoped_config::{ScopedConfigBackend, config_kv_entry_from_storage};
 
 const EXAMPLES: &str = r#"EXAMPLES:
     libra config set user.name "John Doe"              Set local config value
@@ -81,432 +70,6 @@ const EXAMPLES: &str = r#"EXAMPLES:
     libra config list --name-only                      List all key names
     libra config doctor --global-schema                 Diagnose global schema without values or writes
     libra config path                                  Show config DB path"#;
-
-/// Configuration scope that determines where values are stored and retrieved.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ConfigScope {
-    /// Repository-specific (`.libra/libra.db`). Default for writes.
-    Local,
-    /// User-level (`<config dir>/libra/config.db`, falling back to the legacy
-    /// `~/.libra/config.db` until the migration lands).
-    Global,
-    /// System-wide (`/etc/libra/config.db`, overridable via
-    /// `LIBRA_CONFIG_SYSTEM_DB`). Lowest precedence; writing it usually needs
-    /// elevated privileges, like Git's `/etc/gitconfig`.
-    System,
-}
-
-impl ConfigScope {
-    pub fn database_role(self) -> DatabaseRole {
-        match self {
-            Self::Local => DatabaseRole::Repository,
-            Self::Global => DatabaseRole::GlobalConfig,
-            Self::System => DatabaseRole::SystemConfig,
-        }
-    }
-
-    /// Cascade order for reads (highest to lowest precedence): local overrides
-    /// global, which overrides system — matching Git.
-    pub const CASCADE_ORDER: [ConfigScope; 3] =
-        [ConfigScope::Local, ConfigScope::Global, ConfigScope::System];
-
-    /// Read/list order (lowest to highest precedence, outer scopes before inner scopes):
-    /// system -> global -> local. Matching Git's listing order.
-    pub const SYSTEM_TO_LOCAL_ORDER: [ConfigScope; 3] =
-        [ConfigScope::System, ConfigScope::Global, ConfigScope::Local];
-
-    /// Get the config database path for this scope.
-    pub fn get_config_path(&self) -> Option<PathBuf> {
-        match self {
-            ConfigScope::Local => None,
-            ConfigScope::Global => crate::internal::config::global_config_path(),
-            ConfigScope::System => {
-                if let Some(p) = std::env::var_os("LIBRA_CONFIG_SYSTEM_DB") {
-                    return Some(PathBuf::from(p));
-                }
-                Some(PathBuf::from("/etc/libra/config.db"))
-            }
-        }
-    }
-
-    pub async fn ensure_config_exists(&self) -> Result<(), String> {
-        if *self != ConfigScope::Local {
-            ScopedConfig::get_connection(*self).await?;
-        }
-        Ok(())
-    }
-}
-
-/// Scoped config access layer — resolves the correct database for each scope.
-pub struct ScopedConfig;
-
-impl ScopedConfig {
-    /// Get a database connection for the specified scope.
-    pub async fn get_connection(scope: ConfigScope) -> Result<DatabaseConnection, String> {
-        Self::get_connection_internal(scope, true).await
-    }
-
-    /// Get a database connection for read-only access (does not create the database file if missing).
-    pub async fn get_connection_for_read(scope: ConfigScope) -> Result<DatabaseConnection, String> {
-        Self::get_connection_internal(scope, false).await
-    }
-
-    async fn get_connection_internal(
-        scope: ConfigScope,
-        create_if_missing: bool,
-    ) -> Result<DatabaseConnection, String> {
-        match scope {
-            ConfigScope::Local => {
-                let storage = try_get_storage_path(None).map_err(|_| {
-                    "fatal: not a libra repository (or any of the parent directories): .libra"
-                        .to_string()
-                })?;
-                let db_path = storage.join(DATABASE);
-                if !db_path.exists() {
-                    return Err(format!(
-                        "fatal: libra database not found at '{}'",
-                        db_path.display()
-                    ));
-                }
-                Ok(get_db_conn_instance().await.clone())
-            }
-            ConfigScope::Global => {
-                Self::get_or_create_cached_connection(
-                    &GLOBAL_CONFIG_CONN,
-                    scope,
-                    "global",
-                    create_if_missing,
-                )
-                .await
-            }
-            ConfigScope::System => {
-                Self::get_or_create_cached_connection(
-                    &SYSTEM_CONFIG_CONN,
-                    scope,
-                    "system",
-                    create_if_missing,
-                )
-                .await
-            }
-        }
-    }
-
-    async fn get_or_create_cached_connection(
-        cache: &Lazy<Mutex<Option<(PathBuf, DatabaseConnection)>>>,
-        scope: ConfigScope,
-        scope_name: &str,
-        create_if_missing: bool,
-    ) -> Result<DatabaseConnection, String> {
-        // plan-20260919 GCX-02: acquiring a global connection is the trigger
-        // for the one-time legacy migration, so the path is resolved through
-        // the migrating resolver rather than the pure path query.
-        let config_path = match scope {
-            ConfigScope::Global => crate::internal::config::global_config_path_for_read().await,
-            _ => scope.get_config_path(),
-        };
-        let Some(config_path) = config_path else {
-            return Err(format!(
-                "Could not determine config path for {scope_name} scope"
-            ));
-        };
-        let mut guard = cache.lock().await;
-        let role = scope.database_role();
-        if let Some((cached_path, cached_conn)) = guard.as_ref() {
-            if cached_path == &config_path {
-                if !config_path.exists() {
-                    *guard = None;
-                } else {
-                    ensure_configuration_schema_is_current(cached_conn, role)
-                        .await
-                        .map_err(|error| {
-                            format!("Failed to validate {scope_name} config database: {error}")
-                        })?;
-                    return Ok(cached_conn.clone());
-                }
-            } else {
-                *guard = None;
-            }
-        }
-
-        let exists = match std::fs::File::open(&config_path) {
-            Ok(_) => true,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                return Err(format!(
-                    "UNREADABLE:{}:Permission denied",
-                    config_path.display()
-                ));
-            }
-            Err(e) => match config_path.try_exists() {
-                Ok(true) => {
-                    return Err(format!("UNREADABLE:{}:{e}", config_path.display()));
-                }
-                Ok(false) => false,
-                Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
-                    return Err(format!(
-                        "UNREADABLE:{}:Permission denied",
-                        config_path.display()
-                    ));
-                }
-                Err(err) => {
-                    return Err(format!("UNREADABLE:{}:{err}", config_path.display()));
-                }
-            },
-        };
-
-        if !exists && !create_if_missing {
-            return Err(format!("NOT_FOUND:{}", config_path.display()));
-        }
-
-        let conn = if exists {
-            match open_configuration_database(&config_path, role).await {
-                Ok(conn) => conn,
-                Err(error) => {
-                    if error.kind() == std::io::ErrorKind::PermissionDenied {
-                        return Err(format!(
-                            "UNREADABLE:{}:Permission denied",
-                            config_path.display()
-                        ));
-                    }
-                    return Err(format!(
-                        "Failed to connect to {scope_name} config database: {error}"
-                    ));
-                }
-            }
-        } else {
-            if let Some(parent) = config_path
-                .parent()
-                .filter(|path| !path.as_os_str().is_empty())
-            {
-                std::fs::create_dir_all(parent).map_err(|error| {
-                    format!(
-                        "Failed to create {scope_name} config directory '{}': {error}{}",
-                        parent.display(),
-                        if scope == ConfigScope::System {
-                            " (writing system config usually requires elevated privileges)"
-                        } else {
-                            ""
-                        }
-                    )
-                })?;
-            }
-            match create_configuration_database(&config_path, role).await {
-                // Another process may have created the file since the probe.
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                    open_configuration_database(&config_path, role).await
-                }
-                result => result,
-            }
-            .map_err(|error| {
-                format!("Failed to connect to {scope_name} config database: {error}")
-            })?
-        };
-        *guard = Some((config_path, conn.clone()));
-        Ok(conn)
-    }
-
-    // ── ConfigKv wrappers with scope ─────────────────────────────────
-
-    async fn begin_mutation(scope: ConfigScope) -> Result<DatabaseTransaction, String> {
-        // A write must never land while the legacy and XDG databases could
-        // both be live, so a failed migration fails the write closed
-        // (ADR-GCX-02 §6) instead of silently writing to the legacy file.
-        if scope == ConfigScope::Global {
-            crate::internal::config::global_config_path_for_write().await?;
-        }
-        let conn = Self::get_connection(scope).await?;
-        let txn = begin_write_transaction(&conn).await.map_err(|error| {
-            format!(
-                "failed to start {} config transaction: {error}",
-                scope_name(scope)
-            )
-        })?;
-        if scope != ConfigScope::Local {
-            write_configuration_barrier(&txn, scope.database_role())
-                .await
-                .map_err(|error| {
-                    format!(
-                        "failed to protect {} config before writing: {error}",
-                        scope_name(scope)
-                    )
-                })?;
-        }
-        Ok(txn)
-    }
-
-    pub async fn get(scope: ConfigScope, key: &str) -> Result<Option<ConfigKvEntry>, String> {
-        let conn = Self::get_connection_for_read(scope).await?;
-        ConfigKv::get_with_conn(&conn, key)
-            .await
-            .map_err(|e| e.to_string())
-    }
-
-    pub async fn get_all(scope: ConfigScope, key: &str) -> Result<Vec<ConfigKvEntry>, String> {
-        let conn = Self::get_connection_for_read(scope).await?;
-        ConfigKv::get_all_with_conn(&conn, key)
-            .await
-            .map_err(|e| e.to_string())
-    }
-
-    async fn get_set_replacement_entries(
-        scope: ConfigScope,
-        key: &str,
-    ) -> Result<Vec<ConfigKvEntry>, String> {
-        let conn = Self::get_connection(scope).await?;
-        ConfigKv::select_set_replacement_with_conn(&conn, key)
-            .await
-            .map(|replacement| replacement.entries())
-            .map_err(|error| error.to_string())
-    }
-
-    pub async fn set(
-        scope: ConfigScope,
-        key: &str,
-        value: &str,
-        encrypted: bool,
-    ) -> Result<(), String> {
-        if scope == ConfigScope::Local && is_core_objectformat_key(key) {
-            return Err(
-                "core.objectformat cannot be changed after init; the object format is fixed at fresh init"
-                    .to_string(),
-            );
-        }
-        let txn = Self::begin_mutation(scope).await?;
-        if let Err(error) = ConfigKv::set_prepared_with_conn(&txn, key, value, encrypted).await {
-            txn.rollback().await.map_err(|rollback| {
-                format!("failed to roll back rejected configuration update ({error}): {rollback}")
-            })?;
-            return Err(format!("failed to set config '{key}': {error}"));
-        }
-        txn.commit()
-            .await
-            .map_err(|e| format!("failed to commit config update: {e}"))
-    }
-
-    pub async fn add(
-        scope: ConfigScope,
-        key: &str,
-        value: &str,
-        encrypted: bool,
-    ) -> Result<(), String> {
-        if scope == ConfigScope::Local && is_core_objectformat_key(key) {
-            return Err(
-                "core.objectformat cannot be changed after init; the object format is fixed at fresh init"
-                    .to_string(),
-            );
-        }
-        let txn = Self::begin_mutation(scope).await?;
-        ConfigKv::add_with_conn(&txn, key, value, encrypted)
-            .await
-            .map_err(|e| format!("failed to add config '{key}': {e}"))?;
-        txn.commit()
-            .await
-            .map_err(|e| format!("failed to commit config update: {e}"))
-    }
-
-    pub async fn unset(scope: ConfigScope, key: &str) -> Result<usize, String> {
-        if scope == ConfigScope::Local && is_core_objectformat_key(key) {
-            return Err(
-                "core.objectformat cannot be changed after init; the object format is fixed at fresh init"
-                    .to_string(),
-            );
-        }
-        let txn = Self::begin_mutation(scope).await?;
-        let removed = ConfigKv::unset_with_conn(&txn, key)
-            .await
-            .map_err(|e| format!("failed to unset config '{key}': {e}"))?;
-        txn.commit()
-            .await
-            .map_err(|e| format!("failed to commit config update: {e}"))?;
-        Ok(removed)
-    }
-
-    /// Remove only the values matching `matcher` (Git `--unset <key> <pattern>`).
-    pub async fn unset_matching(
-        scope: ConfigScope,
-        key: &str,
-        matcher: impl Fn(&str) -> bool,
-    ) -> Result<usize, String> {
-        if scope == ConfigScope::Local && is_core_objectformat_key(key) {
-            return Err(
-                "core.objectformat cannot be changed after init; the object format is fixed at fresh init"
-                    .to_string(),
-            );
-        }
-        let txn = Self::begin_mutation(scope).await?;
-        let removed = ConfigKv::unset_matching_with_conn(&txn, key, matcher)
-            .await
-            .map_err(|e| format!("failed to unset config '{key}': {e}"))?;
-        txn.commit()
-            .await
-            .map_err(|e| format!("failed to commit config update: {e}"))?;
-        Ok(removed)
-    }
-
-    /// Git `--replace-all`: drop every existing value for `key`, then store one.
-    pub async fn replace_all(scope: ConfigScope, key: &str, value: &str) -> Result<(), String> {
-        if scope == ConfigScope::Local && is_core_objectformat_key(key) {
-            return Err(
-                "core.objectformat cannot be changed after init; the object format is fixed at fresh init"
-                    .to_string(),
-            );
-        }
-        let txn = Self::begin_mutation(scope).await?;
-        ConfigKv::unset_all_with_conn(&txn, key)
-            .await
-            .map_err(|e| format!("failed to replace config '{key}': {e}"))?;
-        ConfigKv::set_with_conn(&txn, key, value, false)
-            .await
-            .map_err(|e| format!("failed to replace config '{key}': {e}"))?;
-        txn.commit()
-            .await
-            .map_err(|e| format!("failed to commit config update: {e}"))
-    }
-
-    pub async fn unset_all(scope: ConfigScope, key: &str) -> Result<usize, String> {
-        if scope == ConfigScope::Local && is_core_objectformat_key(key) {
-            return Err(
-                "core.objectformat cannot be changed after init; the object format is fixed at fresh init"
-                    .to_string(),
-            );
-        }
-        let txn = Self::begin_mutation(scope).await?;
-        let removed = ConfigKv::unset_all_with_conn(&txn, key)
-            .await
-            .map_err(|e| format!("failed to unset config '{key}': {e}"))?;
-        txn.commit()
-            .await
-            .map_err(|e| format!("failed to commit config update: {e}"))?;
-        Ok(removed)
-    }
-
-    pub async fn list_all(scope: ConfigScope) -> Result<Vec<ConfigKvEntry>, String> {
-        let conn = Self::get_connection_for_read(scope).await?;
-        ConfigKv::list_all_with_conn(&conn)
-            .await
-            .map_err(|e| e.to_string())
-    }
-
-    pub async fn get_by_prefix(
-        scope: ConfigScope,
-        prefix: &str,
-    ) -> Result<Vec<ConfigKvEntry>, String> {
-        let conn = Self::get_connection_for_read(scope).await?;
-        ConfigKv::get_by_prefix_with_conn(&conn, prefix)
-            .await
-            .map_err(|e| e.to_string())
-    }
-
-    pub async fn get_regexp(
-        scope: ConfigScope,
-        pattern: &str,
-    ) -> Result<Vec<ConfigKvEntry>, String> {
-        let conn = Self::get_connection_for_read(scope).await?;
-        ConfigKv::get_regexp_with_conn(&conn, pattern)
-            .await
-            .map_err(|e| e.to_string())
-    }
-}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // CLI argument definitions
@@ -546,16 +109,22 @@ pub struct ConfigArgs {
     /// Prefix each read/list record with its scope (`git config --show-scope`)
     #[clap(long("show-scope"), hide = true)]
     pub show_scope: bool,
-    /// Read configuration from a Git-style INI file instead of the stores
-    /// (`git config --file`). Read-only.
-    #[clap(long = "file", value_name = "PATH", hide = true)]
+    /// Read or write configuration in a Git-style INI file instead of the stores
+    /// (`git config --file` / `-f`).
+    #[clap(short = 'f', long = "file", value_name = "PATH", hide = true)]
     pub file: Option<String>,
+    /// Read configuration from a blob (`<rev>:<path>`)
+    #[clap(long = "blob", value_name = "BLOB", hide = true)]
+    pub blob: Option<String>,
     /// Show only key names (`git config --name-only`)
     #[clap(long("name-only"), hide = true)]
     pub name_only: bool,
     /// Import from Git config
     #[clap(long, hide = true)]
     pub import: bool,
+    /// Open config in an editor (`git config --edit`)
+    #[clap(long, short = 'e', hide = true)]
+    pub edit: bool,
     /// Get entries matching a regex
     #[clap(long("get-regexp"), hide = true)]
     pub get_regexp: bool,
@@ -590,6 +159,11 @@ pub struct ConfigArgs {
     /// Shortcut for `--type=int`.
     #[clap(long = "int", hide = true, group = "config_type_sel")]
     pub type_int: bool,
+    /// Shortcut for `--type=bool-or-str`.
+    #[clap(long = "bool-or-str", hide = true, group = "config_type_sel")]
+    pub type_bool_or_str: bool,
+    #[clap(long = "bool-or-int", hide = true, group = "config_type_sel")]
+    pub type_bool_or_int: bool,
     /// Shortcut for `--type=path`.
     #[clap(long = "path", hide = true, group = "config_type_sel")]
     pub type_path: bool,
@@ -610,14 +184,20 @@ pub struct ConfigArgs {
     /// in this scope.
     #[clap(long, global = true, group("scope"))]
     pub system: bool,
+    /// Use this worktree's config overlay (`<local gitdir>/config-worktree`).
+    /// Highest precedence; independent for each linked worktree.
+    #[clap(long, global = true, group("scope"))]
+    pub worktree: bool,
 
     // ── Positional args (Git-compat mode) ────────────────────────────
-    /// Configuration key
-    #[clap(value_name = "key")]
-    pub key: Option<String>,
-    /// Value or value pattern
-    #[clap(value_name = "value")]
-    pub valuepattern: Option<String>,
+    /// Positional operands (`<key> [value [value-pattern]]`).
+    ///
+    /// Uses `trailing_var_arg` to reproduce Git's `PARSE_OPT_STOP_AT_NON_OPTION`
+    /// semantics: once `<key>` is parsed, every subsequent token — including
+    /// hyphen-prefixed values such as `--no-ff`, `-n`, or `--get` — is
+    /// accepted verbatim as a positional operand rather than parsed as a flag.
+    #[clap(trailing_var_arg = true, num_args = 0.., value_name = "ARG")]
+    pub operands: Vec<String>,
     /// Default value when key not found
     #[clap(long, short = 'd')]
     pub default: Option<String>,
@@ -642,6 +222,7 @@ pub enum ConfigCommand {
         /// Configuration key (dotted format, e.g. user.name)
         key: String,
         /// Value to set (interactive input for sensitive keys if omitted)
+        #[clap(allow_hyphen_values = true)]
         value: Option<String>,
         /// Add as additional value (allows duplicates)
         #[clap(long, visible_alias = "append")]
@@ -681,6 +262,9 @@ pub enum ConfigCommand {
         /// Only return values matching this pattern (`git config get --value`)
         #[clap(long = "value", value_name = "PATTERN")]
         value_pattern: Option<String>,
+        /// Canonicalize the returned value to this type (`--type=bool-or-str`)
+        #[clap(long = "type", value_name = "TYPE")]
+        value_type: Option<String>,
         /// Treat the value pattern as a literal byte string (`--fixed-value`)
         #[clap(long = "fixed-value")]
         fixed_value: bool,
@@ -699,6 +283,9 @@ pub enum ConfigCommand {
         /// Show only key names
         #[clap(long("name-only"))]
         name_only: bool,
+        /// Canonicalize each listed value to this type (`--type=color`)
+        #[clap(long = "type", value_name = "TYPE")]
+        value_type: Option<String>,
         /// Show scope origin for each entry
         #[clap(long("show-origin"))]
         show_origin: bool,
@@ -877,8 +464,18 @@ pub async fn execute_safe(args: ConfigArgs, output: &OutputConfig) -> CliResult<
 
 /// The exact diagnostic variant, including flag combinations that will be
 /// refused. Refusal must not run a migration or auto-upgrade before validation.
+///
+/// When a legacy action/type flag (e.g. `--get`, `--list`, `--bool`) precedes
+/// `doctor --global-schema`, clap's `trailing_var_arg` `operands` captures
+/// `["doctor", "--global-schema"]` instead of parsing `ConfigCommand::Doctor`.
+/// Because bare `"doctor"` is never a valid dotted config key, recognize that
+/// spelling here so `validate_schema_doctor_args` rejects it with `LBR-CLI-002`
+/// before repository discovery or global DB creation.
 pub fn is_schema_doctor_request(args: &ConfigArgs) -> bool {
     matches!(args.command, Some(ConfigCommand::Doctor { .. }))
+        || (args.command.is_none()
+            && args.operands.first().map(String::as_str) == Some("doctor")
+            && args.operands.iter().any(|op| op == "--global-schema"))
 }
 
 pub fn is_schema_repair_request(args: &ConfigArgs) -> bool {
@@ -926,8 +523,7 @@ fn validate_schema_doctor_args(args: &ConfigArgs) -> CliResult<()> {
         || args.type_int
         || args.type_path
         || args.type_expiry_date
-        || args.key.is_some()
-        || args.valuepattern.is_some()
+        || !args.operands.is_empty()
         || args.default.is_some()
     {
         return Err(CliError::command_usage(
@@ -958,10 +554,31 @@ async fn execute_inner(args: ConfigArgs, output: &OutputConfig) -> CliResult<()>
     // Resolve subcommand: either explicit or translated from Git-compat flags
     let cmd = resolve_command(&args)?;
 
+    // CO-09 / ADR-CFG-03: reject unsupported root `-c` combinations before any
+    // `--file`/`--blob` open, `upgrade.*` routing, DB read, prompt, output, or
+    // write — including when an explicit scope (`--local`/`--global`/`--system`)
+    // is requested.
+    reject_unsupported_cli_config_overrides(&args, &cmd)?;
+
     // `--file <path>` reads/writes a Git-style INI file instead of the stores
     // (Git's one-off script form). Writes never touch the SQLite store.
+    if args.file.is_some() && (args.global || args.system || args.blob.is_some()) {
+        return Err(CliError::command_usage("only one config file at a time")
+            .with_stable_code(StableErrorCode::CliInvalidArguments));
+    }
+    if let Some(blob) = args.blob.as_deref() {
+        if matches!(cmd, ResolvedCommand::Edit) {
+            return Err(CliError::command_usage("editing blobs is not supported")
+                .with_stable_code(StableErrorCode::CliInvalidArguments));
+        }
+        if config_file_write_mutation(&cmd)?.is_some() {
+            return Err(CliError::fatal("writing config blobs is not supported")
+                .with_stable_code(StableErrorCode::IoWriteFailed));
+        }
+        return serve_config_file(&format!("blob:{blob}"), &cmd, &args, output).await;
+    }
     if let Some(path) = args.file.as_deref() {
-        return serve_config_file(path, &cmd, &args, output);
+        return serve_config_file(path, &cmd, &args, output).await;
     }
 
     // Reserved `upgrade.*` namespace, step 2: route every resolved command
@@ -1012,6 +629,8 @@ async fn execute_inner(args: ConfigArgs, output: &OutputConfig) -> CliResult<()>
                 scope,
                 use_cascade,
                 explicit_set,
+                args.show_origin,
+                args.show_scope,
                 null,
                 output,
             )
@@ -1099,9 +718,7 @@ async fn execute_inner(args: ConfigArgs, output: &OutputConfig) -> CliResult<()>
         }
         ResolvedCommand::Import => handle_import(scope, output).await,
         ResolvedCommand::Path => handle_path(scope, output).await,
-        ResolvedCommand::Edit => Err(CliError::from_legacy_string(
-            "error: config edit is not supported (SQLite storage does not support text-based editing)\n\nhint: use libra config set/unset/list to manage configuration\nhint: use libra config list --name-only to see all keys",
-        )),
+        ResolvedCommand::Edit => handle_edit(scope, output).await,
         ResolvedCommand::GenerateSshKey { remote } => {
             handle_generate_ssh_key(&remote, scope, output).await
         }
@@ -1187,6 +804,58 @@ fn refuse_local_core_objectformat_key(
     Ok(())
 }
 
+fn is_extensions_two_part_key(key: &str, expected_var: &str) -> bool {
+    let key = key.trim();
+    let Some((section, variable)) = key.split_once('.') else {
+        return false;
+    };
+    if variable.contains('.') {
+        return false;
+    }
+    section.eq_ignore_ascii_case("extensions") && variable.eq_ignore_ascii_case(expected_var)
+}
+
+/// Write-time validation for `extensions.objectformat` and `extensions.refstorage`
+/// (GIC-16 / #948). Keeps `Commands::Config` exempted from whole-repo v0+v1-extension
+/// preflight so `config core.repositoryformatversion 0` still succeeds while rejecting
+/// invalid extension values fail-closed before mutating the config store.
+async fn validate_extension_write(scope: ConfigScope, key: &str, value: &str) -> CliResult<()> {
+    if is_extensions_two_part_key(key, "objectformat") {
+        let parsed = crate::internal::object_format::parse_config_value(value).map_err(|_| {
+            CliError::fatal(format!(
+                "invalid value for 'extensions.objectformat': '{value}'"
+            ))
+            .with_stable_code(StableErrorCode::RepoCorrupt)
+        })?;
+        if scope == ConfigScope::Local
+            && let Ok(Some(stored)) =
+                ScopedConfig::get(ConfigScope::Local, "core.objectformat").await
+        {
+            let expected = crate::internal::object_format::as_str(parsed);
+            if !stored.value.eq_ignore_ascii_case(expected) {
+                return Err(CliError::fatal(format!(
+                    "extensions.objectformat '{value}' does not match core.objectformat '{}'",
+                    stored.value
+                ))
+                .with_stable_code(StableErrorCode::RepoCorrupt));
+            }
+        }
+        return Ok(());
+    }
+    if is_extensions_two_part_key(key, "refstorage") {
+        match value {
+            "files" | "reftable" => return Ok(()),
+            _ => {
+                return Err(CliError::fatal(format!(
+                    "invalid value for 'extensions.refstorage': '{value}'"
+                ))
+                .with_stable_code(StableErrorCode::RepoCorrupt));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Whether `key` (a config key or a `--remove-section`/`--rename-section`
 /// section name) falls inside the reserved `upgrade.*` namespace.
 fn is_upgrade_namespace_key(key: &str) -> bool {
@@ -1206,7 +875,7 @@ fn upgrade_namespace_usage_error(operation: &str) -> CliError {
     ))
     .with_stable_code(StableErrorCode::CliInvalidArguments)
     .with_hint(
-        "supported operations: libra config set/get/unset --global upgrade.mode <auto|manual|off>",
+        "supported operations: libra config set/get/unset --global upgrade.mode <auto|manual|off> | upgrade.channel <stable|beta>",
     )
 }
 
@@ -1223,13 +892,18 @@ fn upgrade_settings_cli_error(err: UpgradeSettingsError) -> CliError {
     CliError::fatal(err.to_string()).with_stable_code(code)
 }
 
-/// Whether a `--get-regexp` pattern can reach the reserved key: the same
+/// Whether a `--get-regexp` pattern can reach `upgrade.mode`: the same
 /// `regex::Regex::is_match` semantics as [`ConfigKv::get_regexp_with_conn`].
-/// Such patterns fail closed (§A.3); non-matching patterns proceed, with any
-/// stale SQLite `upgrade.*` rows suppressed from the result as defense in
-/// depth. Invalid patterns fall through to the normal invalid-regex error.
+/// Such patterns fail closed (§A.3); patterns that match only `upgrade.channel`
+/// project the file-backed channel override while suppressing stale DB rows.
+/// Invalid patterns fall through to the normal invalid-regex error.
 fn regexp_reaches_upgrade_mode(pattern: &str) -> bool {
     regex::Regex::new(pattern).is_ok_and(|re| re.is_match(UPGRADE_MODE_KEY))
+}
+
+/// Whether a `--get-regexp` pattern matches `upgrade.channel`.
+fn regexp_reaches_upgrade_channel(pattern: &str) -> bool {
+    regex::Regex::new(pattern).is_ok_and(|re| re.is_match(UPGRADE_CHANNEL_KEY))
 }
 
 /// Raw-spelling preflight, run BEFORE `resolve_command` (which is lossy: it
@@ -1242,8 +916,216 @@ fn regexp_reaches_upgrade_mode(pattern: &str) -> bool {
 /// - value-pattern forms of key-only legacy actions
 ///   (`--unset upgrade.mode <pattern>` must not become an unconditional
 ///   reset, `--get upgrade.mode <pattern>` must not ignore the pattern).
+fn strip_first_dashdash(operands: &[String]) -> Vec<&str> {
+    let mut skipped_dashdash = false;
+    let mut out = Vec::with_capacity(operands.len());
+    for token in operands {
+        if !skipped_dashdash && token == "--" {
+            skipped_dashdash = true;
+            continue;
+        }
+        out.push(token.as_str());
+    }
+    out
+}
+
+fn parse_operands(args: &ConfigArgs) -> CliResult<(Option<&str>, Option<&str>, Option<&str>)> {
+    let normalized = strip_first_dashdash(&args.operands);
+    let max_operands = if args.replace_all { 3 } else { 2 };
+    if normalized.len() > max_operands {
+        return Err(
+            CliError::command_usage("too many arguments for `libra config`")
+                .with_stable_code(StableErrorCode::CliInvalidArguments),
+        );
+    }
+    Ok((
+        normalized.first().copied(),
+        normalized.get(1).copied(),
+        normalized.get(2).copied(),
+    ))
+}
+
+#[derive(Default)]
+struct TrailingReadModifiers<'a> {
+    name_only: bool,
+    show_origin: bool,
+    show_scope: bool,
+    fixed_value: bool,
+    null: bool,
+    default: Option<&'a str>,
+}
+
+/// For explicit read actions (`--get`, `--get-all`, `--get-regexp`), extract
+/// known read-modifier flags placed after the positional pattern (e.g.
+/// `config --get-regexp '^name\.' --name-only` or
+/// `config --get k pat --default d`) before any literal `--` separator.
+///
+/// Write modes (`config <key> <value>`, `--add`, `--replace-all`) never call
+/// this helper, so every token after `<key>` stays a verbatim value.
+fn parse_read_operands(
+    args: &ConfigArgs,
+) -> CliResult<(Option<&str>, Option<&str>, TrailingReadModifiers<'_>)> {
+    let mut mods = TrailingReadModifiers {
+        name_only: args.name_only,
+        show_origin: args.show_origin,
+        show_scope: args.show_scope,
+        fixed_value: args.fixed_value,
+        null: args.null,
+        default: args.default.as_deref(),
+    };
+    let mut positionals: Vec<&str> = Vec::with_capacity(args.operands.len());
+    let mut after_dashdash = false;
+    let mut i = 0usize;
+    while i < args.operands.len() {
+        let token = args.operands[i].as_str();
+        if !after_dashdash && token == "--" {
+            after_dashdash = true;
+            i += 1;
+            continue;
+        }
+        if !after_dashdash {
+            match token {
+                "--name-only" => {
+                    mods.name_only = true;
+                    i += 1;
+                    continue;
+                }
+                "--show-origin" => {
+                    mods.show_origin = true;
+                    i += 1;
+                    continue;
+                }
+                "--show-scope" => {
+                    mods.show_scope = true;
+                    i += 1;
+                    continue;
+                }
+                "--fixed-value" => {
+                    mods.fixed_value = true;
+                    i += 1;
+                    continue;
+                }
+                "-z" | "--null" => {
+                    mods.null = true;
+                    i += 1;
+                    continue;
+                }
+                "--default" | "-d" => {
+                    let Some(val) = args.operands.get(i + 1) else {
+                        return Err(CliError::command_usage(format!(
+                            "{token} requires a default value"
+                        ))
+                        .with_stable_code(StableErrorCode::CliInvalidArguments));
+                    };
+                    mods.default = Some(val.as_str());
+                    i += 2;
+                    continue;
+                }
+                _ if token.starts_with("--default=") => {
+                    mods.default = Some(&token["--default=".len()..]);
+                    i += 1;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        positionals.push(token);
+        i += 1;
+    }
+    if positionals.len() > 2 {
+        return Err(
+            CliError::command_usage("too many arguments for `libra config`")
+                .with_stable_code(StableErrorCode::CliInvalidArguments),
+        );
+    }
+    Ok((
+        positionals.first().copied(),
+        positionals.get(1).copied(),
+        mods,
+    ))
+}
+
+/// Pre-clap raw-argv check for the reserved `upgrade.*` namespace (ADR-CG-01).
+///
+/// Invoked from `cli::parse_async_scoped` on the un-normalized raw `&[OsString]`
+/// slice before legacy config normalization and `Cli::try_parse_from`, so
+/// conflicting action spellings or unsupported flags targeting `upgrade.*`
+/// fail closed on the caller's original spelling rather than after rewriting.
+pub(crate) fn check_upgrade_raw_argv(raw_argv: &[std::ffi::OsString]) -> CliResult<()> {
+    let Some(info) = crate::cli::inspect_legacy_config_raw_argv(raw_argv) else {
+        return Ok(());
+    };
+    let Some(first_key) = info.first_positional.as_deref() else {
+        return Ok(());
+    };
+    if !is_upgrade_namespace_key(first_key) {
+        return Ok(());
+    }
+    if info.has_file_or_blob {
+        return Err(upgrade_namespace_usage_error("--file/--blob"));
+    }
+    if info.has_default {
+        return Err(upgrade_namespace_usage_error("--default"));
+    }
+    if info.has_replace_all {
+        return Err(upgrade_namespace_usage_error("--replace-all"));
+    }
+    if info.has_list_or_import {
+        return Err(upgrade_namespace_usage_error(
+            "--list/--import with a reserved key operand",
+        ));
+    }
+    if info.has_post_key_action_flag || info.action_flag_count > 1 {
+        return Err(upgrade_namespace_usage_error(
+            "combining multiple action spellings",
+        ));
+    }
+    if info.has_second_positional && info.has_get_or_unset_before_key {
+        return Err(upgrade_namespace_usage_error(
+            "a value-pattern operand on get/unset",
+        ));
+    }
+    Ok(())
+}
+
+/// Whether `args` is a legacy ordinary bare-key read with `--default`/`-d`
+/// (no explicit subcommand, no value operand, no write/other action flags,
+/// and not targeting a sensitive or reserved `upgrade.*` key).
+pub(crate) fn is_bare_key_default_read(args: &ConfigArgs) -> bool {
+    if args.command.is_some()
+        || args.default.is_none()
+        || args.get
+        || args.get_all
+        || args.get_regexp
+        || args.list
+        || args.remove_section
+        || args.rename_section
+        || args.unset
+        || args.unset_all
+        || args.add
+        || args.replace_all
+        || args.import
+        || args.edit
+    {
+        return false;
+    }
+    let normalized = strip_first_dashdash(&args.operands);
+    if normalized.len() != 1 {
+        return false;
+    }
+    let key = normalized[0];
+    !key.is_empty()
+        && key != "edit"
+        && key != "path"
+        && !is_sensitive_key(key)
+        && !is_upgrade_namespace_key(key)
+}
+
 fn upgrade_namespace_raw_preflight(args: &ConfigArgs) -> CliResult<()> {
-    let positional_reserved = args.key.as_deref().is_some_and(is_upgrade_namespace_key);
+    let normalized_operands = strip_first_dashdash(&args.operands);
+    let raw_key = normalized_operands.first().copied();
+    let raw_valuepattern = normalized_operands.get(1).copied();
+    let positional_reserved = raw_key.is_some_and(is_upgrade_namespace_key);
     let subcommand_reserved = matches!(
         &args.command,
         Some(
@@ -1251,30 +1133,43 @@ fn upgrade_namespace_raw_preflight(args: &ConfigArgs) -> CliResult<()> {
                 | ConfigCommand::Get { key, .. }
                 | ConfigCommand::Unset { key, .. }
         ) if is_upgrade_namespace_key(key)
+    ) || matches!(
+        &args.command,
+        Some(ConfigCommand::RemoveSection { name }) if is_upgrade_namespace_key(name)
+    ) || matches!(
+        &args.command,
+        Some(ConfigCommand::RenameSection { old, new })
+            if is_upgrade_namespace_key(old) || is_upgrade_namespace_key(new)
     );
     // With `--get-regexp`, the positional operand is a PATTERN: it reaches the
-    // reserved key when it can match it, not when it spells it literally, and
-    // only when the command reaches the global scope where upgrade.mode lives.
+    // reserved namespace when it can match a reserved key, not when it spells
+    // it literally, and only when the command reaches the global scope where
+    // upgrade settings live.
     let regexp_reserved = args.get_regexp
         && (args.global || !has_explicit_scope(args))
-        && args.key.as_deref().is_some_and(regexp_reaches_upgrade_mode);
+        && raw_key.is_some_and(|pattern| {
+            regexp_reaches_upgrade_mode(pattern) || regexp_reaches_upgrade_channel(pattern)
+        });
     // `--rename-section <old> <new>` carries its operands in the two
     // positionals; the DESTINATION (valuepattern) must be checked too, or a
     // rename INTO the reserved namespace escapes the router when combined
     // with another action flag.
     let rename_reserved = args.rename_section
-        && (args.key.as_deref().is_some_and(is_upgrade_namespace_key)
-            || args
-                .valuepattern
-                .as_deref()
-                .is_some_and(is_upgrade_namespace_key));
+        && (raw_key.is_some_and(is_upgrade_namespace_key)
+            || raw_valuepattern.is_some_and(is_upgrade_namespace_key));
     if !positional_reserved && !subcommand_reserved && !regexp_reserved && !rename_reserved {
         return Ok(());
+    }
+    if args.file.is_some() || args.blob.is_some() {
+        return Err(upgrade_namespace_usage_error("--file/--blob"));
     }
     if upgrade_conflicting_action_spelling(args) {
         return Err(upgrade_namespace_usage_error(
             "combining multiple action spellings",
         ));
+    }
+    if positional_reserved && args.replace_all {
+        return Err(upgrade_namespace_usage_error("--replace-all"));
     }
     if positional_reserved && (args.list || args.import) {
         return Err(upgrade_namespace_usage_error(
@@ -1282,7 +1177,7 @@ fn upgrade_namespace_raw_preflight(args: &ConfigArgs) -> CliResult<()> {
         ));
     }
     if positional_reserved
-        && args.valuepattern.is_some()
+        && raw_valuepattern.is_some()
         && (args.get || args.get_all || args.unset || args.unset_all)
     {
         return Err(upgrade_namespace_usage_error(
@@ -1322,14 +1217,16 @@ fn upgrade_conflicting_action_spelling(args: &ConfigArgs) -> bool {
 /// `upgrade.*` namespace. Returns `None` when the command does not touch the
 /// namespace; `Some(result)` when it was fully handled (or rejected).
 ///
-/// Contract (§A.3): only single-value `set`/`get`/`unset` with an explicit
-/// `--global` scope are supported; `unset` resets `mode` to `off` and keeps
-/// the file; every other spelling (local/system scope, `--add`, `--get-all`,
-/// type conversion, encryption, sections, conflicting action-flag combos,
-/// `--get-regexp` patterns matching the reserved key) fails closed. `list`
-/// and non-matching `--get-regexp` patterns are not intercepted here — they
-/// suppress reserved keys read from SQLite and (for `list`) render the
-/// file-backed entry instead.
+/// Contract (§A.3, ADR-CH-04): only single-value `set`/`get`/`unset` with an
+/// explicit `--global` scope are supported for `upgrade.mode` and
+/// `upgrade.channel`; `unset` resets `mode` to `off` (keeping the file) or
+/// clears the explicit `channel` override while preserving `mode`; every other
+/// spelling (local/system scope, `--add`, `--get-all`, type conversion,
+/// encryption, sections, conflicting action-flag combos, `--get-regexp`
+/// patterns matching `upgrade.mode`) fails closed. `list` and `--get-regexp`
+/// patterns that do not match `upgrade.mode` are not intercepted here — they
+/// suppress reserved keys read from the config DB and project file-backed
+/// entries instead.
 async fn route_upgrade_namespace(
     args: &ConfigArgs,
     cmd: &ResolvedCommand,
@@ -1359,11 +1256,14 @@ async fn route_upgrade_namespace(
             // nor how a read would have been terminated.
             explicit_set: _,
             null: _,
-            replace_all: _,
-            value_pattern: _,
+            replace_all,
+            value_pattern,
             fixed_value: _,
         } if is_upgrade_namespace_key(key) => Some(match guard_conflicts() {
             Err(err) => Err(err),
+            Ok(()) if *replace_all || value_pattern.is_some() => {
+                Err(upgrade_namespace_usage_error("--replace-all"))
+            }
             Ok(()) => {
                 handle_upgrade_set(
                     args,
@@ -1381,12 +1281,16 @@ async fn route_upgrade_namespace(
             key,
             all,
             regexp,
+            value_pattern,
             default,
             null,
             value_type,
             ..
         } if !*regexp && is_upgrade_namespace_key(key) => Some(match guard_conflicts() {
             Err(err) => Err(err),
+            Ok(()) if value_pattern.is_some() => Err(upgrade_namespace_usage_error(
+                "a value-pattern operand on get/unset",
+            )),
             Ok(()) => {
                 handle_upgrade_get(
                     args,
@@ -1400,7 +1304,7 @@ async fn route_upgrade_namespace(
                 .await
             }
         }),
-        // A regexp that can match the reserved key is a spelling that reaches
+        // A regexp that can match `upgrade.mode` is a spelling that reaches
         // it — fail closed instead of pretending an empty result (§A.3).
         ResolvedCommand::Get { key, regexp, .. }
             if *regexp
@@ -1411,12 +1315,18 @@ async fn route_upgrade_namespace(
                 "--get-regexp with a pattern matching the reserved upgrade.mode",
             )))
         }
-        ResolvedCommand::Unset { key, all, .. } if is_upgrade_namespace_key(key) => {
-            Some(match guard_conflicts() {
-                Err(err) => Err(err),
-                Ok(()) => handle_upgrade_unset(args, key, *all, output).await,
-            })
-        }
+        ResolvedCommand::Unset {
+            key,
+            all,
+            value_pattern,
+            ..
+        } if is_upgrade_namespace_key(key) => Some(match guard_conflicts() {
+            Err(err) => Err(err),
+            Ok(()) if value_pattern.is_some() => Err(upgrade_namespace_usage_error(
+                "a value-pattern operand on get/unset",
+            )),
+            Ok(()) => handle_upgrade_unset(args, key, *all, output).await,
+        }),
         ResolvedCommand::RemoveSection { name } if is_upgrade_namespace_key(name) => {
             Some(Err(upgrade_namespace_usage_error("--remove-section")))
         }
@@ -1429,27 +1339,39 @@ async fn route_upgrade_namespace(
     }
 }
 
+/// Supported keys inside the reserved `upgrade.*` namespace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UpgradeReservedKey {
+    Mode,
+    Channel,
+}
+
 /// Reject any scope other than an explicit `--global` for reserved keys.
 fn require_upgrade_global_scope(args: &ConfigArgs, operation: &str) -> CliResult<()> {
-    if args.global {
+    if args.global && !args.local && !args.system && !args.worktree {
         return Ok(());
     }
     Err(CliError::command_usage(format!(
-        "the reserved upgrade.* namespace is per-user only; use: libra config {operation} --global upgrade.mode"
+        "the reserved upgrade.* namespace is per-user only; use: libra config {operation} --global upgrade.<mode|channel>"
     ))
     .with_stable_code(StableErrorCode::CliInvalidArguments)
     .with_hint("upgrade settings live in {LIBRA_HOME}/upgrade/settings.json, not in a repository or system config database"))
 }
 
-/// Reject reserved keys other than `upgrade.mode`. Case-insensitive but with
-/// no whitespace normalization — a padded spelling like `" upgrade.mode"` is
-/// still ROUTED here (detection trims, fail-closed) but rejected as unknown.
-fn require_upgrade_mode_key(key: &str) -> CliResult<()> {
+/// Parse a reserved `upgrade.*` key against the strict allowlist
+/// (`upgrade.mode` and `upgrade.channel`). Case-insensitive but with NO
+/// whitespace normalization — a padded spelling like `" upgrade.mode"` or
+/// `" upgrade.channel"` is still ROUTED here (detection trims, fail-closed)
+/// but rejected as unknown.
+fn parse_upgrade_reserved_key(key: &str) -> CliResult<UpgradeReservedKey> {
     if key.eq_ignore_ascii_case(UPGRADE_MODE_KEY) {
-        return Ok(());
+        return Ok(UpgradeReservedKey::Mode);
+    }
+    if key.eq_ignore_ascii_case(UPGRADE_CHANNEL_KEY) {
+        return Ok(UpgradeReservedKey::Channel);
     }
     Err(CliError::command_usage(format!(
-        "unsupported reserved key '{key}': only {UPGRADE_MODE_KEY} is available"
+        "unsupported reserved key '{key}': only {UPGRADE_MODE_KEY} and {UPGRADE_CHANNEL_KEY} are available"
     ))
     .with_stable_code(StableErrorCode::CliInvalidArguments))
 }
@@ -1477,22 +1399,53 @@ async fn handle_upgrade_set(
         return Err(upgrade_namespace_usage_error("--type conversion"));
     }
     require_upgrade_global_scope(args, "set")?;
-    require_upgrade_mode_key(key)?;
-    let Some(raw) = value else {
-        return Err(CliError::command_usage(
-            "a value is required: libra config set --global upgrade.mode <auto|manual|off>",
-        )
-        .with_stable_code(StableErrorCode::CliInvalidArguments)
-        .with_hint("to read the current mode, use: libra config get --global upgrade.mode"));
-    };
-    let Some(mode) = UpgradeMode::parse(raw) else {
-        return Err(CliError::command_usage(format!(
-            "invalid value '{raw}' for upgrade.mode (allowed: auto, manual, off)"
-        ))
-        .with_stable_code(StableErrorCode::CliInvalidArguments));
-    };
-    write_upgrade_mode(mode).map_err(upgrade_settings_cli_error)?;
-    emit_set_ack("set", ConfigScope::Global, UPGRADE_MODE_KEY, false, output)
+    let reserved_key = parse_upgrade_reserved_key(key)?;
+    match reserved_key {
+        UpgradeReservedKey::Mode => {
+            let Some(raw) = value else {
+                return Err(CliError::command_usage(
+                    "a value is required: libra config set --global upgrade.mode <auto|manual|off>",
+                )
+                .with_stable_code(StableErrorCode::CliInvalidArguments)
+                .with_hint(
+                    "to read the current mode, use: libra config get --global upgrade.mode",
+                ));
+            };
+            let Some(mode) = UpgradeMode::parse(raw) else {
+                return Err(CliError::command_usage(format!(
+                    "invalid value '{raw}' for upgrade.mode (allowed: auto, manual, off)"
+                ))
+                .with_stable_code(StableErrorCode::CliInvalidArguments));
+            };
+            write_upgrade_mode(mode).map_err(upgrade_settings_cli_error)?;
+            emit_set_ack("set", ConfigScope::Global, UPGRADE_MODE_KEY, false, output)
+        }
+        UpgradeReservedKey::Channel => {
+            let Some(raw) = value else {
+                return Err(CliError::command_usage(
+                    "a value is required: libra config set --global upgrade.channel <stable|beta>",
+                )
+                .with_stable_code(StableErrorCode::CliInvalidArguments)
+                .with_hint(
+                    "to read the current channel, use: libra config get --global upgrade.channel",
+                ));
+            };
+            let Some(channel) = UpgradeChannel::parse(raw) else {
+                return Err(CliError::command_usage(format!(
+                    "invalid value '{raw}' for upgrade.channel (allowed: stable, beta)"
+                ))
+                .with_stable_code(StableErrorCode::CliInvalidArguments));
+            };
+            write_upgrade_channel(channel).map_err(upgrade_settings_cli_error)?;
+            emit_set_ack(
+                "set",
+                ConfigScope::Global,
+                UPGRADE_CHANNEL_KEY,
+                false,
+                output,
+            )
+        }
+    }
 }
 
 async fn handle_upgrade_get(
@@ -1512,14 +1465,25 @@ async fn handle_upgrade_get(
     }
     if has_default {
         return Err(upgrade_namespace_usage_error(
-            "--default (a missing upgrade.mode always reads as 'off')",
+            "--default (missing upgrade settings always read as their defaults)",
         ));
     }
     require_upgrade_global_scope(args, "get")?;
-    require_upgrade_mode_key(key)?;
-    let mode = read_upgrade_mode()
-        .map_err(upgrade_settings_cli_error)?
-        .unwrap_or(UpgradeMode::Off);
+    let reserved_key = parse_upgrade_reserved_key(key)?;
+    let (canonical_key, value) = match reserved_key {
+        UpgradeReservedKey::Mode => {
+            let mode = read_upgrade_mode()
+                .map_err(upgrade_settings_cli_error)?
+                .unwrap_or(UpgradeMode::Off);
+            (UPGRADE_MODE_KEY, mode.as_str())
+        }
+        UpgradeReservedKey::Channel => {
+            let channel = read_upgrade_channel()
+                .map_err(upgrade_settings_cli_error)?
+                .unwrap_or(UpgradeChannel::Stable);
+            (UPGRADE_CHANNEL_KEY, channel.as_str())
+        }
+    };
     if output.is_json() {
         let origin = upgrade_settings_path()
             .map(|p| format!("file:{}", p.display()))
@@ -1528,8 +1492,8 @@ async fn handle_upgrade_get(
             "config",
             &serde_json::json!({
                 "action": "get",
-                "key": UPGRADE_MODE_KEY,
-                "value": mode.as_str(),
+                "key": canonical_key,
+                "value": value,
                 "origin": origin,
                 "default_applied": false,
             }),
@@ -1537,9 +1501,9 @@ async fn handle_upgrade_get(
         )?;
     } else if !output.quiet {
         if null {
-            print!("{mode}\0");
+            print!("{value}\0");
         } else {
-            println!("{mode}");
+            println!("{value}");
         }
     }
     Ok(())
@@ -1555,59 +1519,122 @@ async fn handle_upgrade_unset(
         return Err(upgrade_namespace_usage_error("--unset-all"));
     }
     require_upgrade_global_scope(args, "unset")?;
-    require_upgrade_mode_key(key)?;
-    // §A.3: unset writes `mode=off` and keeps the file.
-    write_upgrade_mode(UpgradeMode::Off).map_err(upgrade_settings_cli_error)?;
-    if output.is_json() {
-        emit_json_data(
-            "config",
-            &serde_json::json!({
-                "action": "unset",
-                "scope": "global",
-                "key": UPGRADE_MODE_KEY,
-                "reset_to": UpgradeMode::Off.as_str(),
-            }),
-            output,
-        )?;
-    } else if !output.quiet {
-        println!("Unset global: {UPGRADE_MODE_KEY} (mode reset to off)");
+    let reserved_key = parse_upgrade_reserved_key(key)?;
+    match reserved_key {
+        UpgradeReservedKey::Mode => {
+            // §A.3: unset writes `mode=off` and keeps the file.
+            write_upgrade_mode(UpgradeMode::Off).map_err(upgrade_settings_cli_error)?;
+            if output.is_json() {
+                emit_json_data(
+                    "config",
+                    &serde_json::json!({
+                        "action": "unset",
+                        "scope": "global",
+                        "key": UPGRADE_MODE_KEY,
+                        "reset_to": UpgradeMode::Off.as_str(),
+                    }),
+                    output,
+                )?;
+            } else if !output.quiet {
+                println!("Unset global: {UPGRADE_MODE_KEY} (mode reset to off)");
+            }
+        }
+        UpgradeReservedKey::Channel => {
+            // ADR-CH-04: unset clears the explicit `channel` override while
+            // preserving `upgrade.mode`.
+            clear_upgrade_channel().map_err(upgrade_settings_cli_error)?;
+            if output.is_json() {
+                emit_json_data(
+                    "config",
+                    &serde_json::json!({
+                        "action": "unset",
+                        "scope": "global",
+                        "key": UPGRADE_CHANNEL_KEY,
+                        "reset_to": UpgradeChannel::Stable.as_str(),
+                    }),
+                    output,
+                )?;
+            } else if !output.quiet {
+                println!("Unset global: {UPGRADE_CHANNEL_KEY} (channel reset to stable)");
+            }
+        }
     }
     Ok(())
 }
 
-/// File-backed `upgrade.mode` entry for `list` output, or `None` when the
-/// settings file does not exist. Corrupt files are a hard error, matching
-/// `get` (§A.3).
-fn upgrade_list_entry(
+/// File-backed `upgrade.*` entries for `list` output, or empty when the
+/// settings file does not exist. Always projects `upgrade.mode` when the file
+/// exists, and additionally projects `upgrade.channel` when an explicit
+/// `channel` override is stored. Corrupt files are a hard error, matching
+/// `get` (§A.3, ADR-CH-04).
+fn upgrade_list_entries(
     name_only: bool,
     with_origin: bool,
     with_scope: bool,
-) -> CliResult<Option<ConfigListEntry>> {
-    let Some(mode) = read_upgrade_mode().map_err(upgrade_settings_cli_error)? else {
-        return Ok(None);
+) -> CliResult<Vec<ConfigListEntry>> {
+    let Some(settings) = read_upgrade_settings().map_err(upgrade_settings_cli_error)? else {
+        return Ok(Vec::new());
     };
-    let origin = if with_scope {
-        Some("global".to_string())
-    } else if with_origin {
+    let origin = if with_origin {
         Some(
             upgrade_settings_path()
-                .map(|p| format!("file:{}", p.display()))
+                .map(|p| format!("file:{}", quote_origin_path(&p)))
                 .map_err(upgrade_settings_cli_error)?,
         )
     } else {
         None
     };
-    Ok(Some(ConfigListEntry {
+    let _ = with_scope;
+    let mut entries = Vec::with_capacity(if settings.channel.is_some() { 2 } else { 1 });
+    entries.push(ConfigListEntry {
         key: UPGRADE_MODE_KEY.to_string(),
         value: if name_only {
             None
         } else {
-            Some(mode.as_str().to_string())
+            Some(settings.mode.as_str().to_string())
         },
         scope: Some("global".to_string()),
-        origin,
+        origin: origin.clone(),
         encrypted: Some(false),
-    }))
+    });
+    if let Some(channel) = settings.channel {
+        entries.push(ConfigListEntry {
+            key: UPGRADE_CHANNEL_KEY.to_string(),
+            value: if name_only {
+                None
+            } else {
+                Some(channel.as_str().to_string())
+            },
+            scope: Some("global".to_string()),
+            origin,
+            encrypted: Some(false),
+        });
+    }
+    Ok(entries)
+}
+
+/// File-backed `upgrade.channel` entry for `--get-regexp` output when
+/// `settings.json` exists and stores an explicit `channel` override.
+/// Returns `Ok(None)` when the settings file is absent or has no `channel`
+/// override; corrupt files surface `LBR-UPGRADE-001`.
+fn upgrade_channel_regexp_entry() -> CliResult<Option<(ConfigKvEntry, ConfigScope, Option<PathBuf>)>>
+{
+    let Some(settings) = read_upgrade_settings().map_err(upgrade_settings_cli_error)? else {
+        return Ok(None);
+    };
+    let Some(channel) = settings.channel else {
+        return Ok(None);
+    };
+    let path = upgrade_settings_path().map_err(upgrade_settings_cli_error)?;
+    Ok(Some((
+        ConfigKvEntry {
+            key: UPGRADE_CHANNEL_KEY.to_string(),
+            value: channel.as_str().to_string(),
+            encrypted: false,
+        },
+        ConfigScope::Global,
+        Some(path),
+    )))
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1761,44 +1788,72 @@ fn resolve_command_typed(args: &ConfigArgs) -> CliResult<ResolvedCommand> {
                 encrypt,
                 plaintext,
                 stdin,
-            } => ResolvedCommand::Set {
-                key: key.clone(),
-                value: value.clone(),
-                add: *add,
-                replace_all: *all,
-                value_pattern: value_pattern.clone(),
-                fixed_value: *fixed_value,
-                encrypt: *encrypt,
-                plaintext: *plaintext,
-                stdin: *stdin,
-                value_type,
-                explicit_set: true,
-                null: args.null,
-            },
+            } => {
+                if *add && *fixed_value {
+                    return Err(CliError::command_usage(
+                        "--fixed-value cannot be combined with --add",
+                    )
+                    .with_stable_code(StableErrorCode::CliInvalidArguments));
+                }
+                if !key.contains('.') {
+                    return Err(CliError::failure(format!(
+                        "key does not contain a section: {key}"
+                    ))
+                    .with_stable_code(StableErrorCode::CliInvalidArguments)
+                    .with_exit_code(2));
+                }
+                ResolvedCommand::Set {
+                    key: key.clone(),
+                    value: value.clone(),
+                    add: *add,
+                    replace_all: *all,
+                    value_pattern: value_pattern.clone(),
+                    fixed_value: *fixed_value,
+                    encrypt: *encrypt,
+                    plaintext: *plaintext,
+                    stdin: *stdin,
+                    value_type,
+                    explicit_set: true,
+                    null: args.null,
+                }
+            }
             ConfigCommand::Get {
                 key,
                 all,
                 reveal,
                 regexp,
                 value_pattern,
+                value_type: get_type,
                 fixed_value,
                 show_origin,
                 show_scope,
                 default,
-            } => ResolvedCommand::Get {
-                key: key.clone(),
-                all: *all,
-                reveal: *reveal,
-                regexp: *regexp,
-                value_pattern: value_pattern.clone(),
-                fixed_value: *fixed_value,
-                show_origin: *show_origin,
-                show_scope: *show_scope,
-                default: default.clone(),
-                null: args.null,
-                value_type,
-                name_only: args.name_only,
-            },
+            } => {
+                if !*regexp && !key.contains('.') {
+                    return Err(CliError::failure(format!(
+                        "key does not contain a section: {key}"
+                    ))
+                    .with_stable_code(StableErrorCode::CliInvalidArguments)
+                    .with_exit_code(1));
+                }
+                ResolvedCommand::Get {
+                    key: key.clone(),
+                    all: *all,
+                    reveal: *reveal,
+                    regexp: *regexp,
+                    value_pattern: value_pattern.clone(),
+                    fixed_value: *fixed_value,
+                    show_origin: args.show_origin || *show_origin,
+                    show_scope: args.show_scope || *show_scope,
+                    default: default.clone(),
+                    null: args.null,
+                    value_type: match get_type.as_deref() {
+                        Some(name) => Some(parse_value_type_name(name)?),
+                        None => value_type,
+                    },
+                    name_only: args.name_only,
+                }
+            }
             ConfigCommand::List {
                 name_only,
                 show_origin,
@@ -1806,27 +1861,46 @@ fn resolve_command_typed(args: &ConfigArgs) -> CliResult<ResolvedCommand> {
                 vault,
                 ssh_keys,
                 gpg_keys,
+                value_type: list_type,
             } => ResolvedCommand::List {
                 name_only: *name_only,
-                show_origin: *show_origin,
-                show_scope: *show_scope,
+                show_origin: args.show_origin || *show_origin,
+                show_scope: args.show_scope || *show_scope,
                 vault: *vault,
                 ssh_keys: *ssh_keys,
                 gpg_keys: *gpg_keys,
                 null: args.null,
-                value_type,
+                value_type: match list_type.as_deref() {
+                    Some(name) => Some(parse_value_type_name(name)?),
+                    None => value_type,
+                },
             },
             ConfigCommand::Unset {
                 key,
                 all,
                 value_pattern,
                 fixed_value,
-            } => ResolvedCommand::Unset {
-                key: key.clone(),
-                all: *all,
-                value_pattern: value_pattern.clone(),
-                fixed_value: *fixed_value,
-            },
+            } => {
+                if *fixed_value && value_pattern.is_none() {
+                    return Err(CliError::command_usage(
+                        "--fixed-value requires a value pattern for unset",
+                    )
+                    .with_stable_code(StableErrorCode::CliInvalidArguments));
+                }
+                if !key.contains('.') {
+                    return Err(CliError::failure(format!(
+                        "key does not contain a section: {key}"
+                    ))
+                    .with_stable_code(StableErrorCode::CliInvalidArguments)
+                    .with_exit_code(2));
+                }
+                ResolvedCommand::Unset {
+                    key: key.clone(),
+                    all: *all,
+                    value_pattern: value_pattern.clone(),
+                    fixed_value: *fixed_value,
+                }
+            }
             ConfigCommand::RenameSection { old, new } => ResolvedCommand::RenameSection {
                 old: old.clone(),
                 new: new.clone(),
@@ -1871,6 +1945,14 @@ fn resolve_command_typed(args: &ConfigArgs) -> CliResult<ResolvedCommand> {
     }
 
     // Git-compat flag translation
+    let explicit_read_mode = args.get || args.get_all || args.get_regexp;
+    let (arg_key, arg_valuepattern, arg_value_pattern, read_mods) = if explicit_read_mode {
+        let (k, v, mods) = parse_read_operands(args)?;
+        (k, v, None, Some(mods))
+    } else {
+        let (k, v, vp) = parse_operands(args)?;
+        (k, v, vp, None)
+    };
 
     // `--default` is a read option. Git treats `config --default <v> <key>` as
     // an implicit GET and rejects it next to any other action (129). Validate
@@ -1885,8 +1967,9 @@ fn resolve_command_typed(args: &ConfigArgs) -> CliResult<ResolvedCommand> {
             || args.add
             || args.replace_all
             || args.import
-            || args.key.as_deref() == Some("edit")
-            || args.key.as_deref() == Some("path");
+            || args.edit
+            || arg_key == Some("edit")
+            || arg_key == Some("path");
         if other_action {
             return Err(CliError::failure(
                 "--default is only applicable to --get, --get-all, or --get-regexp",
@@ -1894,18 +1977,27 @@ fn resolve_command_typed(args: &ConfigArgs) -> CliResult<ResolvedCommand> {
             .with_stable_code(StableErrorCode::CliInvalidArguments));
         }
         if !explicit_get {
-            let key = args
-                .key
-                .as_deref()
-                .filter(|key| !key.is_empty())
-                .ok_or_else(|| {
-                    CliError::failure("--default requires a <key>")
-                        .with_stable_code(StableErrorCode::CliInvalidArguments)
-                })?;
-            if args.valuepattern.is_some() {
+            let key = arg_key.filter(|key| !key.is_empty()).ok_or_else(|| {
+                CliError::failure("--default requires a <key>")
+                    .with_stable_code(StableErrorCode::CliInvalidArguments)
+            })?;
+            if arg_valuepattern.is_some() {
                 return Err(CliError::failure(
                     "--default cannot be combined with a value argument",
                 )
+                .with_stable_code(StableErrorCode::CliInvalidArguments));
+            }
+            if !key.contains('.') {
+                return Err(
+                    CliError::failure(format!("key does not contain a section: {key}"))
+                        .with_stable_code(StableErrorCode::CliInvalidArguments)
+                        .with_exit_code(1),
+                );
+            }
+            if is_sensitive_key(key) {
+                return Err(CliError::command_usage(format!(
+                    "--default cannot be used with protected key '{key}'"
+                ))
                 .with_stable_code(StableErrorCode::CliInvalidArguments));
             }
             return Ok(ResolvedCommand::Get {
@@ -1938,15 +2030,11 @@ fn resolve_command_typed(args: &ConfigArgs) -> CliResult<ResolvedCommand> {
         });
     }
     if args.remove_section {
-        let name = args
-            .key
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| {
-                CliError::from_legacy_string("error: --remove-section requires a <name>")
-                    .with_exit_code(2)
-            })?;
-        if args.valuepattern.is_some() {
+        let name = arg_key.filter(|s| !s.is_empty()).ok_or_else(|| {
+            CliError::from_legacy_string("error: --remove-section requires a <name>")
+                .with_exit_code(2)
+        })?;
+        if arg_valuepattern.is_some() {
             return Err(CliError::from_legacy_string(
                 "error: --remove-section takes exactly one <name>",
             )
@@ -1958,8 +2046,8 @@ fn resolve_command_typed(args: &ConfigArgs) -> CliResult<ResolvedCommand> {
     }
     if args.rename_section {
         match (
-            args.key.as_deref().filter(|s| !s.is_empty()),
-            args.valuepattern.as_deref().filter(|s| !s.is_empty()),
+            arg_key.filter(|s| !s.is_empty()),
+            arg_valuepattern.filter(|s| !s.is_empty()),
         ) {
             (Some(old), Some(new)) => {
                 return Ok(ResolvedCommand::RenameSection {
@@ -1975,8 +2063,8 @@ fn resolve_command_typed(args: &ConfigArgs) -> CliResult<ResolvedCommand> {
             }
         }
     }
-    if args.import || args.key.as_deref() == Some("import") {
-        if args.import && args.key.is_some() {
+    if args.import || arg_key == Some("import") {
+        if args.import && arg_key.is_some() {
             return Err(CliError::from_legacy_string(
                 "error: `libra config --import` does not accept <key>",
             ));
@@ -1984,17 +2072,31 @@ fn resolve_command_typed(args: &ConfigArgs) -> CliResult<ResolvedCommand> {
         return Ok(ResolvedCommand::Import);
     }
 
-    // Check for "edit" positional
-    if args.key.as_deref() == Some("edit") {
+    // `--edit`/`-e` and the `edit` positional both open the editor.
+    if args.edit || arg_key == Some("edit") {
         return Ok(ResolvedCommand::Edit);
     }
     // Check for "path" positional
-    if args.key.as_deref() == Some("path") {
+    if arg_key == Some("path") {
         return Ok(ResolvedCommand::Path);
     }
 
+    if arg_value_pattern.is_some() && !args.replace_all {
+        return Err(
+            CliError::failure("value pattern is only accepted with --replace-all")
+                .with_stable_code(StableErrorCode::CliInvalidArguments)
+                .with_exit_code(2),
+        );
+    }
+    if args.replace_all && (arg_key.is_none() || arg_valuepattern.is_none()) {
+        return Err(
+            CliError::command_usage("wrong number of arguments for --replace-all")
+                .with_stable_code(StableErrorCode::CliInvalidArguments),
+        );
+    }
+
     // All remaining modes need a key
-    let key = args.key.as_deref().ok_or_else(|| {
+    let key = arg_key.ok_or_else(|| {
         CliError::from_legacy_string("error: missing required argument: <key>").with_exit_code(2)
     })?;
 
@@ -2009,9 +2111,10 @@ fn resolve_command_typed(args: &ConfigArgs) -> CliResult<ResolvedCommand> {
                 "\n\nhint: `{key}` is a top-level command. Try `libra {key}`."
             ));
         }
+        let exit_code = if args.get || args.get_all { 1 } else { 2 };
         return Err(CliError::failure(msg)
             .with_stable_code(StableErrorCode::CliInvalidArguments)
-            .with_exit_code(1));
+            .with_exit_code(exit_code));
     }
 
     // --default (-d) is only valid with --get, --get-all, or get-regexp
@@ -2022,59 +2125,41 @@ fn resolve_command_typed(args: &ConfigArgs) -> CliResult<ResolvedCommand> {
         .with_exit_code(2));
     }
 
-    if args.get_regexp {
-        return Ok(ResolvedCommand::Get {
-            key: key.to_string(),
-            all: false,
-            reveal: false,
-            regexp: true,
-            value_pattern: args.valuepattern.clone(),
-            fixed_value: args.fixed_value,
+    if args.get_regexp || args.get || args.get_all {
+        let mods = read_mods.unwrap_or(TrailingReadModifiers {
+            name_only: args.name_only,
             show_origin: args.show_origin,
             show_scope: args.show_scope,
-            default: args.default.clone(),
+            fixed_value: args.fixed_value,
             null: args.null,
+            default: args.default.as_deref(),
+        });
+        return Ok(ResolvedCommand::Get {
+            key: key.to_string(),
+            all: !args.get_regexp && !args.get && args.get_all,
+            reveal: false,
+            regexp: args.get_regexp,
+            value_pattern: arg_valuepattern.map(str::to_string),
+            fixed_value: mods.fixed_value,
+            show_origin: mods.show_origin,
+            show_scope: mods.show_scope,
+            default: mods.default.map(str::to_string),
+            null: mods.null,
             value_type,
-            name_only: args.name_only,
+            name_only: mods.name_only,
         });
     }
-    if args.get {
-        return Ok(ResolvedCommand::Get {
-            key: key.to_string(),
-            all: false,
-            reveal: false,
-            regexp: false,
-            value_pattern: args.valuepattern.clone(),
-            fixed_value: args.fixed_value,
-            show_origin: args.show_origin,
-            show_scope: args.show_scope,
-            default: args.default.clone(),
-            null: args.null,
-            value_type,
-            name_only: args.name_only,
-        });
-    }
-    if args.get_all {
-        return Ok(ResolvedCommand::Get {
-            key: key.to_string(),
-            all: true,
-            reveal: false,
-            regexp: false,
-            value_pattern: args.valuepattern.clone(),
-            fixed_value: args.fixed_value,
-            show_origin: args.show_origin,
-            show_scope: args.show_scope,
-            default: args.default.clone(),
-            null: args.null,
-            value_type,
-            name_only: args.name_only,
-        });
+    if (args.unset || args.unset_all) && args.fixed_value && arg_valuepattern.is_none() {
+        return Err(
+            CliError::command_usage("--fixed-value requires a value pattern for unset")
+                .with_stable_code(StableErrorCode::CliInvalidArguments),
+        );
     }
     if args.unset {
         return Ok(ResolvedCommand::Unset {
             key: key.to_string(),
             all: false,
-            value_pattern: args.valuepattern.clone(),
+            value_pattern: arg_valuepattern.map(str::to_string),
             fixed_value: args.fixed_value,
         });
     }
@@ -2082,12 +2167,18 @@ fn resolve_command_typed(args: &ConfigArgs) -> CliResult<ResolvedCommand> {
         return Ok(ResolvedCommand::Unset {
             key: key.to_string(),
             all: true,
-            value_pattern: args.valuepattern.clone(),
+            value_pattern: arg_valuepattern.map(str::to_string),
             fixed_value: args.fixed_value,
         });
     }
     if args.add {
-        let value = args.valuepattern.as_deref().ok_or_else(|| {
+        if args.fixed_value {
+            return Err(
+                CliError::command_usage("--fixed-value cannot be combined with --add")
+                    .with_stable_code(StableErrorCode::CliInvalidArguments),
+            );
+        }
+        let value = arg_valuepattern.ok_or_else(|| {
             CliError::from_legacy_string("error: missing required argument: <value>")
                 .with_exit_code(2)
         })?;
@@ -2112,10 +2203,10 @@ fn resolve_command_typed(args: &ConfigArgs) -> CliResult<ResolvedCommand> {
     // secure-assignment path for protected keys (see `handle_set`).
     Ok(ResolvedCommand::Set {
         key: key.to_string(),
-        value: args.valuepattern.clone(),
+        value: arg_valuepattern.map(str::to_string),
         add: false,
         replace_all: args.replace_all,
-        value_pattern: None,
+        value_pattern: arg_value_pattern.map(str::to_string),
         fixed_value: args.fixed_value,
         encrypt: false,
         plaintext: false,
@@ -2145,6 +2236,8 @@ async fn handle_set(
     scope: ConfigScope,
     use_cascade: bool,
     explicit_set: bool,
+    show_origin: bool,
+    show_scope: bool,
     null: bool,
     output: &OutputConfig,
 ) -> CliResult<()> {
@@ -2217,17 +2310,21 @@ async fn handle_set(
         ScopedConfig::get_all(scope, key).await
     }
     .map_err(|e| {
-        if assignment_selection && e.contains("values exist") {
+        if assignment_selection
+            && (e.contains("values exist") || e.contains("multi-valued config key"))
+        {
             // Git refuses a single-value overwrite of a multi-valued key and
             // names the escapes; the stable code stays CLI-class (the failure
             // is user-correctable), with Git's exit 5.
-            return CliError::failure(
-                "cannot overwrite multiple values with a single value".to_string(),
-            )
-            .with_stable_code(StableErrorCode::CliInvalidArguments)
-            .with_hint(format!(
-                "Use a regexp, --add or --replace-all to change {key}."
+            return CliError::failure(format!(
+                "warning: {key} has multiple values\ncannot overwrite multiple values with a single value"
             ))
+            .with_stable_code(StableErrorCode::ConflictOperationBlocked)
+            .with_hint(if explicit_set {
+                format!("Use --value=<pattern>, --append or --all to change {key}.")
+            } else {
+                format!("Use a regexp, --add or --replace-all to change {key}.")
+            })
             .with_exit_code(5);
         }
         config_read_cli_error(format!(
@@ -2334,8 +2431,8 @@ async fn handle_set(
                 false,
                 None,
                 false,
-                false,
-                false,
+                show_origin,
+                show_scope,
                 None,
                 scope,
                 use_cascade,
@@ -2357,6 +2454,10 @@ async fn handle_set(
         Some(value_type) => canonicalize_typed_value_for_store(&resolved_value, value_type)?,
         None => resolved_value,
     };
+
+    // GIC-16 (#948): reject invalid `extensions.objectformat` /
+    // `extensions.refstorage` writes fail-closed before touching the store.
+    validate_extension_write(scope, key, &resolved_value).await?;
 
     // A protected-input assignment has now resolved a value; perform the same
     // multi-value/scope checks before accessing the vault. Ordinary bare reads
@@ -2449,7 +2550,7 @@ async fn handle_set(
                 }
             })?;
         emit_set_ack("add", scope, key, should_encrypt, output)?;
-    } else if replace_all {
+    } else if replace_all && value_pattern.is_none() {
         // Git `--replace-all`: every existing value is replaced by this one.
         ScopedConfig::replace_all(scope, key, &store_value)
             .await
@@ -2465,18 +2566,21 @@ async fn handle_set(
         // Git `config <key> <value> <value-pattern>`: replace only the entries
         // whose value matches, leaving the others alone.
         let matcher = compile_value_matcher(pattern, fixed_value)?;
-        ScopedConfig::unset_matching(scope, key, |value| matcher.matches(value))
-            .await
-            .map_err(CliError::from_legacy_string)?;
-        ScopedConfig::add(scope, key, &store_value, should_encrypt)
-            .await
-            .map_err(|e| {
-                if e.contains("core.objectformat cannot be changed") {
-                    core_objectformat_mutation_error("config set")
-                } else {
-                    CliError::from_legacy_string(e)
-                }
-            })?;
+        ScopedConfig::replace_matching(
+            scope,
+            key,
+            |value| matcher.matches(value),
+            &store_value,
+            should_encrypt,
+        )
+        .await
+        .map_err(|e| {
+            if e.contains("core.objectformat cannot be changed") {
+                core_objectformat_mutation_error("config set")
+            } else {
+                CliError::from_legacy_string(e)
+            }
+        })?;
         emit_set_ack("set", scope, key, should_encrypt, output)?;
     } else {
         ScopedConfig::set(scope, key, &store_value, should_encrypt)
@@ -2489,13 +2593,17 @@ async fn handle_set(
                     return err;
                 }
                 let err = CliError::from_legacy_string(&e);
-                if e.contains("values exist") {
-                    CliError::failure("cannot overwrite multiple values with a single value")
-                        .with_stable_code(StableErrorCode::CliInvalidArguments)
-                        .with_hint(format!(
-                            "Use a regexp, --add or --replace-all to change {key}."
-                        ))
-                        .with_exit_code(5)
+                if e.contains("values exist") || e.contains("multi-valued config key") {
+                    CliError::failure(format!(
+                        "warning: {key} has multiple values\ncannot overwrite multiple values with a single value"
+                    ))
+                    .with_stable_code(StableErrorCode::ConflictOperationBlocked)
+                    .with_hint(if explicit_set {
+                        format!("Use --value=<pattern>, --append or --all to change {key}.")
+                    } else {
+                        format!("Use a regexp, --add or --replace-all to change {key}.")
+                    })
+                    .with_exit_code(5)
                 } else {
                     err
                 }
@@ -2625,6 +2733,51 @@ async fn render_get_value(
     Ok(decrypted)
 }
 
+async fn entry_matches_value_pattern_origin(
+    entry: &ConfigKvEntry,
+    origin: &ResolvedGetOrigin,
+    matcher: &ValueMatcher,
+    use_cascade: bool,
+) -> CliResult<bool> {
+    match origin {
+        ResolvedGetOrigin::Scope(scope) => {
+            entry_matches_value_pattern(entry, *scope, matcher, use_cascade).await
+        }
+        ResolvedGetOrigin::Command(_) => {
+            let value = if entry.is_valueless() {
+                ""
+            } else {
+                entry.value.as_str()
+            };
+            Ok(matcher.matches(value))
+        }
+    }
+}
+
+fn cli_include_read_error(err: anyhow::Error) -> CliError {
+    let raw = format!("{err:#}");
+    let body = raw.strip_prefix("fatal: ").unwrap_or(&raw).to_string();
+    CliError::fatal(body).with_stable_code(StableErrorCode::RepoCorrupt)
+}
+
+/// Match a value-pattern against an entry. Encrypted values match by their
+/// plaintext even though normal rendering keeps them redacted.
+async fn entry_matches_value_pattern(
+    entry: &ConfigKvEntry,
+    scope: ConfigScope,
+    matcher: &ValueMatcher,
+    use_cascade: bool,
+) -> CliResult<bool> {
+    let value = if entry.encrypted {
+        render_get_value(entry, true, scope, use_cascade).await?
+    } else if entry.is_valueless() {
+        String::new()
+    } else {
+        entry.value.clone()
+    };
+    Ok(matcher.matches(&value))
+}
+
 /// Value type for `--type`/`--bool`/`--int`/`--path` canonicalization on read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ConfigValueType {
@@ -2651,6 +2804,12 @@ fn resolve_value_type(args: &ConfigArgs) -> CliResult<Option<ConfigValueType>> {
     if args.type_int {
         return Ok(Some(ConfigValueType::Int));
     }
+    if args.type_bool_or_str {
+        return Ok(Some(ConfigValueType::BoolOrStr));
+    }
+    if args.type_bool_or_int {
+        return Ok(Some(ConfigValueType::BoolOrInt));
+    }
     if args.type_path {
         return Ok(Some(ConfigValueType::Path));
     }
@@ -2659,31 +2818,58 @@ fn resolve_value_type(args: &ConfigArgs) -> CliResult<Option<ConfigValueType>> {
     }
     match args.value_type.as_deref() {
         None => Ok(None),
-        Some("bool") => Ok(Some(ConfigValueType::Bool)),
-        Some("int") => Ok(Some(ConfigValueType::Int)),
-        Some("path") => Ok(Some(ConfigValueType::Path)),
-        Some("bool-or-str") => Ok(Some(ConfigValueType::BoolOrStr)),
-        Some("bool-or-int") => Ok(Some(ConfigValueType::BoolOrInt)),
-        Some("color") => Ok(Some(ConfigValueType::Color)),
-        Some("expiry-date") => Ok(Some(ConfigValueType::ExpiryDate)),
-        Some(other) => Err(CliError::command_usage(format!(
-            "error: unsupported --type '{other}' (expected bool, int, path, bool-or-str, bool-or-int, color, or expiry-date)"
-        ))
-        .with_stable_code(StableErrorCode::CliInvalidArguments)),
+        Some(name) => parse_value_type_name(name).map(Some),
+    }
+}
+
+fn parse_value_type_name(name: &str) -> CliResult<ConfigValueType> {
+    match name {
+        "bool" => Ok(ConfigValueType::Bool),
+        "int" => Ok(ConfigValueType::Int),
+        "path" => Ok(ConfigValueType::Path),
+        "bool-or-str" => Ok(ConfigValueType::BoolOrStr),
+        "bool-or-int" => Ok(ConfigValueType::BoolOrInt),
+        "color" => Ok(ConfigValueType::Color),
+        "expiry-date" => Ok(ConfigValueType::ExpiryDate),
+        other => Err(
+            CliError::fatal(format!("unrecognized --type argument: {other}"))
+                .with_stable_code(StableErrorCode::CliInvalidArguments)
+                .with_exit_code(128),
+        ),
     }
 }
 
 /// Canonicalize a stored value to the requested type when reading, mirroring
 /// `git config --type`. Errors on values that are not valid for the type.
 fn canonicalize_typed_value(value: &str, ty: ConfigValueType) -> CliResult<String> {
+    if crate::internal::config::is_valueless_config_raw(value) {
+        return match ty {
+            ConfigValueType::Bool | ConfigValueType::BoolOrStr | ConfigValueType::BoolOrInt => {
+                Ok("true".to_string())
+            }
+            ConfigValueType::Int => Err(CliError::command_usage(
+                "error: cannot convert missing value to int",
+            )
+            .with_stable_code(StableErrorCode::CliInvalidArguments)),
+            ConfigValueType::Path => Err(CliError::command_usage(
+                "error: missing value for path config",
+            )
+            .with_stable_code(StableErrorCode::CliInvalidArguments)),
+            ConfigValueType::Color => Err(CliError::fatal("error: missing value for color config")
+                .with_stable_code(StableErrorCode::CliInvalidArguments)),
+            ConfigValueType::ExpiryDate => Err(CliError::fatal(
+                "error: missing value for expiry-date config",
+            )
+            .with_stable_code(StableErrorCode::CliInvalidArguments)),
+        };
+    }
     match ty {
         ConfigValueType::Bool => {
             // git `git_parse_maybe_bool_text`: true/yes/on/1 → true; an explicit
             // empty value and false/no/off/0 → false (`if (!*value) return 0`).
-            // Only a *valueless* key (NULL) is true, but Libra always stores an
-            // explicit string, so empty → false. The comparison is on the raw
-            // value (no trimming), so a padded " true " is not a valid bool →
-            // error, matching Git.
+            // Valueless keys (implicit NULL) are handled above as true. The
+            // comparison is on the raw value (no trimming), so a padded " true "
+            // is not a valid bool → error, matching Git.
             match value.to_ascii_lowercase().as_str() {
                 "true" | "yes" | "on" | "1" => Ok("true".to_string()),
                 "false" | "no" | "off" | "0" | "" => Ok("false".to_string()),
@@ -2746,7 +2932,13 @@ fn canonicalize_typed_value(value: &str, ty: ConfigValueType) -> CliResult<Strin
             })
         }
         ConfigValueType::ExpiryDate => crate::utils::approxidate::parse_expiry_date(value)
-            .map(|ts| ts.to_string())
+            .map(|ts| {
+                if ts == crate::utils::approxidate::TIME_MAX {
+                    u64::MAX.to_string()
+                } else {
+                    ts.to_string()
+                }
+            })
             .map_err(|error| {
                 CliError::fatal(error.to_string())
                     .with_stable_code(StableErrorCode::CliInvalidArguments)
@@ -2782,28 +2974,133 @@ fn canonicalize_typed_value_for_store(value: &str, ty: ConfigValueType) -> CliRe
 fn apply_value_type(value: String, ty: Option<ConfigValueType>) -> CliResult<String> {
     match ty {
         Some(t) => canonicalize_typed_value(&value, t),
-        None => Ok(value),
+        None => {
+            if crate::internal::config::is_valueless_config_raw(&value) {
+                Ok(String::new())
+            } else {
+                Ok(value)
+            }
+        }
     }
 }
 
+/// Format the `--show-scope` / `--show-origin` prefix for a single record
+/// (ADR-CG-02 / ADR-CF-05).
+///
+/// - Only `--show-scope`:  `<scope>`
+/// - Only `--show-origin`: `<origin>`
+/// - Both:                 `<scope>\t<origin>` (human) or `<scope>\0<origin>` (`-z`)
+/// - Neither:              empty string
+fn format_scope_origin_prefix(
+    scope: Option<&str>,
+    origin: Option<&str>,
+    show_scope: bool,
+    show_origin: bool,
+    null: bool,
+) -> String {
+    let sep = if null { "\0" } else { "\t" };
+    match (
+        show_scope.then_some(scope).flatten(),
+        show_origin.then_some(origin).flatten(),
+    ) {
+        (Some(s), Some(o)) => format!("{s}{sep}{o}"),
+        (Some(s), None) => s.to_string(),
+        (None, Some(o)) => o.to_string(),
+        (None, None) => String::new(),
+    }
+}
+
+/// Emit a `--default` fallback value uniformly across `handle_get`,
+/// `handle_explicit_read_error`, and `serve_config_file` with `command line:` /
+/// `command` origin and scope metadata.
+#[allow(clippy::too_many_arguments)]
+fn emit_default_fallback_value(
+    action: &str,
+    key: &str,
+    default: &str,
+    value_type: Option<ConfigValueType>,
+    show_origin: bool,
+    show_scope: bool,
+    null: bool,
+    output: &OutputConfig,
+) -> CliResult<()> {
+    let display_value = apply_value_type(default.to_string(), value_type)?;
+    if output.is_json() {
+        if action == "get-all" {
+            return emit_json_data(
+                "config",
+                &serde_json::json!({
+                    "action": "get-all",
+                    "key": key,
+                    "entries": [{
+                        "value": display_value,
+                        "origin": "command line:",
+                        "scope": "command",
+                    }],
+                    "default_applied": true,
+                }),
+                output,
+            );
+        }
+        return emit_json_data(
+            "config",
+            &serde_json::json!({
+                "action": action,
+                "key": key,
+                "value": display_value,
+                "origin": "command line:",
+                "scope": "command",
+                "default_applied": true,
+            }),
+            output,
+        );
+    }
+    if !output.quiet {
+        let prefix = format_scope_origin_prefix(
+            Some("command"),
+            Some("command line:"),
+            show_scope,
+            show_origin,
+            null,
+        );
+        if null {
+            if !prefix.is_empty() {
+                print!("{prefix}\0");
+            }
+            print!("{display_value}\0");
+        } else if !prefix.is_empty() {
+            println!("{prefix}\t{display_value}");
+        } else {
+            println!("{display_value}");
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn handle_explicit_read_error(
     err: String,
+    action: &str,
+    key: &str,
     default: Option<&str>,
     value_type: Option<ConfigValueType>,
+    show_origin: bool,
+    show_scope: bool,
     null: bool,
     output: &OutputConfig,
 ) -> CliResult<()> {
     if err.starts_with("NOT_FOUND:") {
         if let Some(d) = default {
-            let d = apply_value_type(d.to_string(), value_type)?;
-            if !output.quiet {
-                if null {
-                    print!("{d}\0");
-                } else {
-                    println!("{d}");
-                }
-            }
-            return Ok(());
+            return emit_default_fallback_value(
+                action,
+                key,
+                d,
+                value_type,
+                show_origin,
+                show_scope,
+                null,
+                output,
+            );
         }
         return Err(CliError::silent_exit(1));
     }
@@ -2813,15 +3110,16 @@ fn handle_explicit_read_error(
         let reason = parts.get(2).unwrap_or(&"Permission denied");
         crate::utils::error::emit_warning(format!("unable to access '{path}': {reason}"));
         if let Some(d) = default {
-            let d = apply_value_type(d.to_string(), value_type)?;
-            if !output.quiet {
-                if null {
-                    print!("{d}\0");
-                } else {
-                    println!("{d}");
-                }
-            }
-            return Ok(());
+            return emit_default_fallback_value(
+                action,
+                key,
+                d,
+                value_type,
+                show_origin,
+                show_scope,
+                null,
+                output,
+            );
         }
         return Err(CliError::silent_exit(1));
     }
@@ -2854,79 +3152,197 @@ async fn handle_get(
         )));
     }
 
+    if !use_cascade
+        && scope != ConfigScope::Local
+        && let Some(path) = scope.get_config_path()
+        && path.exists()
+        && let Err(error) = std::fs::File::open(&path)
+    {
+        emit_warning(format!("unable to access '{}': {error}", path.display()));
+        if let Some(d) = default {
+            let action = if regexp {
+                "get-regexp"
+            } else if all {
+                "get-all"
+            } else {
+                "get"
+            };
+            return emit_default_fallback_value(
+                action,
+                key,
+                d,
+                value_type,
+                show_origin,
+                show_scope,
+                null,
+                output,
+            );
+        }
+        return Err(CliError::silent_exit(1));
+    }
     if regexp {
-        // Regex search across all keys
-        let mut entries: Vec<(ConfigKvEntry, ConfigScope)> = if use_cascade {
+        let key_regex = regex::Regex::new(key).map_err(|error| {
+            CliError::failure(format!("invalid key pattern '{key}': {error}"))
+                .with_stable_code(StableErrorCode::CliInvalidArguments)
+                .with_exit_code(6)
+        })?;
+        let matches_upgrade_channel = key_regex.is_match(UPGRADE_CHANNEL_KEY);
+        // Regex search across all keys. The third tuple element carries an
+        // optional file origin override for projected `upgrade.channel` entries
+        // backed by `{LIBRA_HOME}/upgrade/settings.json` or included config files.
+        let mut entries: Vec<(ConfigKvEntry, ResolvedGetOrigin, Option<PathBuf>)> = if use_cascade {
             let mut all_entries = Vec::new();
             for s in ConfigScope::SYSTEM_TO_LOCAL_ORDER {
-                if s != ConfigScope::Local {
-                    let Some(path) = s.get_config_path() else {
-                        continue;
+                let has_db = if s != ConfigScope::Local {
+                    s.get_config_path().is_some_and(|path| path.exists())
+                } else {
+                    crate::utils::util::try_get_storage_path(None).is_ok()
+                };
+                if has_db {
+                    let scope_entries = match ScopedConfig::get_regexp(s, key).await {
+                        Ok(entries) => entries,
+                        Err(e) if should_skip_config_scope_read_error(s, &e) => Vec::new(),
+                        Err(e) => {
+                            return Err(config_read_cli_error(format!(
+                                "failed to read {} config: {e}",
+                                scope_name(s)
+                            )));
+                        }
                     };
-                    if !path.exists() {
-                        continue;
+                    for e in scope_entries {
+                        // Reserved namespace: `upgrade.*` never legitimately lives
+                        // in the config DB, so suppress any stale DB rows (§A.3).
+                        if is_upgrade_namespace_key(&e.key) {
+                            continue;
+                        }
+                        all_entries.push((e, ResolvedGetOrigin::Scope(s), None));
                     }
                 }
-                let scope_entries = match ScopedConfig::get_regexp(s, key).await {
-                    Ok(entries) => entries,
-                    Err(e) if should_skip_config_scope_read_error(s, &e) => continue,
-                    Err(e) => {
-                        return Err(config_read_cli_error(format!(
-                            "failed to read {} config: {e}",
-                            scope_name(s)
-                        )));
-                    }
-                };
-                for e in scope_entries {
-                    all_entries.push((e, s));
+                if s == ConfigScope::Global
+                    && matches_upgrade_channel
+                    && let Some(projected) = upgrade_channel_regexp_entry()?
+                {
+                    all_entries.push((
+                        projected.0,
+                        ResolvedGetOrigin::Scope(projected.1),
+                        projected.2,
+                    ));
+                }
+            }
+            let cli_entries = crate::internal::config::current_cli_config_entries_expanded(
+                crate::internal::config::LocalIdentityTarget::CurrentRepo,
+            )
+            .await
+            .map_err(cli_include_read_error)?;
+            for cli_entry in cli_entries {
+                let canonical = cli_entry.identity.canonical_key();
+                if key_regex.is_match(&canonical) || key_regex.is_match(&cli_entry.raw_key) {
+                    let origin_file = cli_entry.origin_file.clone();
+                    all_entries.push((
+                        cli_entry.to_config_kv_entry(),
+                        ResolvedGetOrigin::Command(origin_file.clone()),
+                        origin_file,
+                    ));
                 }
             }
             all_entries
         } else {
-            match ScopedConfig::get_regexp(scope, key).await {
-                Ok(entries) => entries.into_iter().map(|e| (e, scope)).collect(),
-                Err(err) => {
-                    return handle_explicit_read_error(err, default, value_type, null, output);
+            let mut explicit_not_found: Option<String> = None;
+            let mut explicit_entries: Vec<(ConfigKvEntry, ResolvedGetOrigin, Option<PathBuf>)> =
+                match ScopedConfig::get_regexp(scope, key).await {
+                    Ok(entries) => entries
+                        .into_iter()
+                        // Reserved namespace: suppress stale DB `upgrade.*` rows.
+                        .filter(|e| !is_upgrade_namespace_key(&e.key))
+                        .map(|e| (e, ResolvedGetOrigin::Scope(scope), None))
+                        .collect(),
+                    Err(err)
+                        if scope == ConfigScope::Global
+                            && err.starts_with("NOT_FOUND:")
+                            && matches_upgrade_channel =>
+                    {
+                        explicit_not_found = Some(err);
+                        Vec::new()
+                    }
+                    Err(err) => {
+                        return handle_explicit_read_error(
+                            err,
+                            "get-regexp",
+                            key,
+                            default,
+                            value_type,
+                            show_origin,
+                            show_scope,
+                            null,
+                            output,
+                        );
+                    }
+                };
+            if scope == ConfigScope::Global && matches_upgrade_channel {
+                if let Some(projected) = upgrade_channel_regexp_entry()? {
+                    explicit_entries.push((
+                        projected.0,
+                        ResolvedGetOrigin::Scope(projected.1),
+                        projected.2,
+                    ));
+                } else if let Some(err) = explicit_not_found {
+                    return handle_explicit_read_error(
+                        err,
+                        "get-regexp",
+                        key,
+                        default,
+                        value_type,
+                        show_origin,
+                        show_scope,
+                        null,
+                        output,
+                    );
                 }
             }
+            explicit_entries
         };
-        // Reserved namespace: `upgrade.*` never legitimately lives in SQLite,
-        // so a pattern match can only hit stale legacy rows — suppress them
-        // (§A.3; exact-key reads are routed to the settings file instead).
-        entries.retain(|(e, _)| !is_upgrade_namespace_key(&e.key));
         // Git's value-pattern operand filters matches by VALUE as well.
         let value_matcher = match value_pattern {
             Some(pattern) => Some(compile_value_matcher(pattern, fixed_value)?),
             None => None,
         };
         if let Some(matcher) = &value_matcher {
-            entries.retain(|(e, _)| matcher.matches(&e.value));
+            let mut filtered = Vec::with_capacity(entries.len());
+            for (entry, origin, custom_origin) in entries {
+                if entry_matches_value_pattern_origin(&entry, &origin, matcher, use_cascade).await?
+                {
+                    filtered.push((entry, origin, custom_origin));
+                }
+            }
+            entries = filtered;
         }
 
         // Git exits 1 when a `--get-regexp` pattern matches nothing.
         if entries.is_empty() {
             if let Some(d) = default {
-                let d = apply_value_type(d.to_string(), value_type)?;
-                if !output.quiet {
-                    if null {
-                        print!("{d}\0");
-                    } else {
-                        println!("{d}");
-                    }
-                }
-                return Ok(());
+                return emit_default_fallback_value(
+                    "get-regexp",
+                    key,
+                    d,
+                    value_type,
+                    show_origin,
+                    show_scope,
+                    null,
+                    output,
+                );
             }
             return Err(CliError::silent_exit(1));
         }
 
         // Build display values with decryption support
         let mut display_entries = Vec::new();
-        for (e, s) in &entries {
-            let val = apply_value_type(
-                render_get_value(e, reveal, *s, use_cascade).await?,
-                value_type,
-            )?;
-            display_entries.push((e, s, val));
+        for (e, origin, custom_origin) in &entries {
+            let raw = match origin {
+                ResolvedGetOrigin::Command(_) => e.value.clone(),
+                ResolvedGetOrigin::Scope(s) => render_get_value(e, reveal, *s, use_cascade).await?,
+            };
+            let val = apply_value_type(raw, value_type)?;
+            display_entries.push((e, origin, custom_origin.as_deref(), val));
         }
 
         if output.is_json() {
@@ -2936,31 +3352,58 @@ async fn handle_get(
                     "action": "get-regexp",
                     "pattern": key,
                     "scope": if use_cascade { "all" } else { scope_name(scope) },
-                    "entries": display_entries.iter().map(|(e, s, val)| serde_json::json!({
-                        "key": e.key,
-                        "value": val,
-                        "scope": scope_name(**s),
-                        "origin": scope_name(**s),
-                        "encrypted": e.encrypted,
-                    })).collect::<Vec<_>>(),
+                    "entries": display_entries.iter().map(|(e, origin, custom_origin, val)| {
+                        let origin_label = match origin {
+                            ResolvedGetOrigin::Scope(s) => {
+                                let fallback_origin = if custom_origin.is_none() {
+                                    scope_origin_path(*s)
+                                } else {
+                                    None
+                                };
+                                let origin_path = (*custom_origin).or(fallback_origin.as_deref());
+                                read_record_prefix_with_path(*s, origin_path, true, false, false)
+                            }
+                            ResolvedGetOrigin::Command(_) => origin.origin_label(),
+                        };
+                        serde_json::json!({
+                            "key": e.key,
+                            "value": val,
+                            "scope": origin.scope_label(),
+                            "origin": origin_label,
+                            "encrypted": e.encrypted,
+                        })
+                    }).collect::<Vec<_>>(),
                 }),
                 output,
             )?;
         } else if !output.quiet {
-            for (e, s, val) in &display_entries {
-                let prefix = read_record_prefix(**s, show_origin, show_scope);
+            for (e, origin, custom_origin, val) in &display_entries {
+                let prefix = match origin {
+                    ResolvedGetOrigin::Scope(s) => {
+                        let fallback_origin = if custom_origin.is_none() {
+                            scope_origin_path(*s)
+                        } else {
+                            None
+                        };
+                        let origin_path = (*custom_origin).or(fallback_origin.as_deref());
+                        read_record_prefix_with_path(*s, origin_path, show_origin, show_scope, null)
+                    }
+                    ResolvedGetOrigin::Command(_) => {
+                        origin.record_prefix(show_origin, show_scope, null)
+                    }
+                };
                 if null {
-                    // `git config -z --get-regexp`: [origin\0]key\nvalue\0.
-                    // If name_only: [origin\0]key\0
+                    // `git config -z --get-regexp`: [prefix\0]key\nvalue\0.
+                    // If name_only or valueless without --type: [prefix\0]key\0
                     if !prefix.is_empty() {
                         print!("{prefix}\0");
                     }
-                    if name_only {
+                    if name_only || (e.is_valueless() && value_type.is_none()) {
                         print!("{}\0", e.key);
                     } else {
                         print!("{}\n{val}\0", e.key);
                     }
-                } else if name_only {
+                } else if name_only || (e.is_valueless() && value_type.is_none()) {
                     if !prefix.is_empty() {
                         println!("{prefix}\t{}", e.key);
                     } else {
@@ -2978,13 +3421,43 @@ async fn handle_get(
 
     if all {
         // Get all values for a specific key
-        let entries: Vec<(ConfigKvEntry, ConfigScope)> = if use_cascade {
-            get_all_cascaded(key).await.map_err(config_read_cli_error)?
+        let entries: Vec<(ConfigKvEntry, ResolvedGetOrigin)> = if use_cascade {
+            let mut cascaded: Vec<(ConfigKvEntry, ResolvedGetOrigin)> = get_all_cascaded(key)
+                .await
+                .map_err(config_read_cli_error)?
+                .into_iter()
+                .map(|(e, s)| (e, ResolvedGetOrigin::Scope(s)))
+                .collect();
+            let cli_entries = crate::internal::config::current_cli_config_entries_expanded(
+                crate::internal::config::LocalIdentityTarget::CurrentRepo,
+            )
+            .await
+            .map_err(cli_include_read_error)?;
+            for cli_entry in cli_entries {
+                if cli_entry.identity.matches_key(key) {
+                    let origin = ResolvedGetOrigin::Command(cli_entry.origin_file.clone());
+                    cascaded.push((cli_entry.to_config_kv_entry(), origin));
+                }
+            }
+            cascaded
         } else {
             match ScopedConfig::get_all(scope, key).await {
-                Ok(entries) => entries.into_iter().map(|e| (e, scope)).collect(),
+                Ok(entries) => entries
+                    .into_iter()
+                    .map(|e| (e, ResolvedGetOrigin::Scope(scope)))
+                    .collect(),
                 Err(err) => {
-                    return handle_explicit_read_error(err, default, value_type, null, output);
+                    return handle_explicit_read_error(
+                        err,
+                        "get-all",
+                        key,
+                        default,
+                        value_type,
+                        show_origin,
+                        show_scope,
+                        null,
+                        output,
+                    );
                 }
             }
         };
@@ -2993,49 +3466,50 @@ async fn handle_get(
             Some(pattern) => Some(compile_value_matcher(pattern, fixed_value)?),
             None => None,
         };
-        let entries: Vec<(ConfigKvEntry, ConfigScope)> = match &value_matcher {
-            Some(matcher) => entries
-                .into_iter()
-                .filter(|(e, _)| matcher.matches(&e.value))
-                .collect(),
-            None => entries,
+        let entries: Vec<(ConfigKvEntry, ResolvedGetOrigin)> = match &value_matcher {
+            Some(matcher) => {
+                let mut filtered = Vec::with_capacity(entries.len());
+                for (entry, origin) in entries {
+                    if entry_matches_value_pattern_origin(&entry, &origin, matcher, use_cascade)
+                        .await?
+                    {
+                        filtered.push((entry, origin));
+                    }
+                }
+                filtered
+            }
+            _ => entries,
         };
 
         if entries.is_empty() {
             if let Some(d) = default {
-                // Canonicalize the default through `--type` like a stored value.
-                let d = apply_value_type(d.to_string(), value_type)?;
-                if output.is_json() {
-                    emit_json_data(
-                        "config",
-                        &serde_json::json!({
-                            "action": "get-all",
-                            "key": key,
-                            "entries": [{"value": d, "origin": serde_json::Value::Null}],
-                            "default_applied": true,
-                        }),
-                        output,
-                    )?;
-                } else if !output.quiet {
-                    if null {
-                        print!("{d}\0");
-                    } else {
-                        println!("{d}");
-                    }
-                }
-                return Ok(());
+                return emit_default_fallback_value(
+                    "get-all",
+                    key,
+                    d,
+                    value_type,
+                    show_origin,
+                    show_scope,
+                    null,
+                    output,
+                );
             }
-            return Err(CliError::silent_exit(1));
+            return Err(
+                CliError::failure(format!("key '{key}' not found in any scope"))
+                    .with_stable_code(StableErrorCode::CliInvalidTarget)
+                    .with_exit_code(1),
+            );
         }
 
         // Build display values with decryption support
         let mut display_entries = Vec::new();
-        for (e, s) in &entries {
-            let val = apply_value_type(
-                render_get_value(e, reveal, *s, use_cascade).await?,
-                value_type,
-            )?;
-            display_entries.push((e, s, val));
+        for (e, origin) in &entries {
+            let raw = match origin {
+                ResolvedGetOrigin::Command(_) => e.value.clone(),
+                ResolvedGetOrigin::Scope(s) => render_get_value(e, reveal, *s, use_cascade).await?,
+            };
+            let val = apply_value_type(raw, value_type)?;
+            display_entries.push((e, origin, val));
         }
 
         if output.is_json() {
@@ -3044,9 +3518,10 @@ async fn handle_get(
                 &serde_json::json!({
                     "action": "get-all",
                     "key": key,
-                    "entries": display_entries.iter().map(|(e, s, val)| serde_json::json!({
+                    "entries": display_entries.iter().map(|(e, origin, val)| serde_json::json!({
                         "value": val,
-                        "origin": scope_name(**s),
+                        "origin": origin.origin_label(),
+                        "scope": origin.scope_label(),
                         "encrypted": e.encrypted,
                     })).collect::<Vec<_>>(),
                     "default_applied": false,
@@ -3054,17 +3529,16 @@ async fn handle_get(
                 output,
             )?;
         } else if !output.quiet {
-            for (e, s, val) in &display_entries {
-                let prefix = read_record_prefix(**s, show_origin, show_scope);
+            for (_e, origin, val) in &display_entries {
+                let prefix = origin.record_prefix(show_origin, show_scope, null);
                 if null {
-                    if !prefix.is_empty() && show_origin {
+                    if !prefix.is_empty() {
                         print!("{prefix}\0");
                     }
                     print!("{val}\0");
                 } else if !prefix.is_empty() {
                     println!("{prefix}\t{val}");
                 } else {
-                    let _ = e;
                     println!("{val}");
                 }
             }
@@ -3072,43 +3546,121 @@ async fn handle_get(
     } else {
         // Get single value (last-one-wins). With a value-pattern operand the
         // pattern selects among the stored values, like Git.
-        let entry: Option<(ConfigKvEntry, ConfigScope)> = if let Some(pattern) = value_pattern {
+        let entry: Option<(ConfigKvEntry, ResolvedGetOrigin)> = if let Some(pattern) = value_pattern
+        {
             let matcher = compile_value_matcher(pattern, fixed_value)?;
-            let candidates: Vec<(ConfigKvEntry, ConfigScope)> = if use_cascade {
-                get_all_cascaded(key).await.map_err(config_read_cli_error)?
+            let candidates: Vec<(ConfigKvEntry, ResolvedGetOrigin)> = if use_cascade {
+                let mut all_cands: Vec<(ConfigKvEntry, ResolvedGetOrigin)> = get_all_cascaded(key)
+                    .await
+                    .map_err(config_read_cli_error)?
+                    .into_iter()
+                    .map(|(e, s)| (e, ResolvedGetOrigin::Scope(s)))
+                    .collect();
+                let cli_entries = crate::internal::config::current_cli_config_entries_expanded(
+                    crate::internal::config::LocalIdentityTarget::CurrentRepo,
+                )
+                .await
+                .map_err(cli_include_read_error)?;
+                for cli_entry in cli_entries {
+                    if cli_entry.identity.matches_key(key) {
+                        let origin = ResolvedGetOrigin::Command(cli_entry.origin_file.clone());
+                        all_cands.push((cli_entry.to_config_kv_entry(), origin));
+                    }
+                }
+                all_cands
             } else {
                 match ScopedConfig::get_all(scope, key).await {
-                    Ok(entries) => entries.into_iter().map(|e| (e, scope)).collect(),
+                    Ok(entries) => entries
+                        .into_iter()
+                        .map(|e| (e, ResolvedGetOrigin::Scope(scope)))
+                        .collect(),
                     Err(err) => {
-                        return handle_explicit_read_error(err, default, value_type, null, output);
+                        return handle_explicit_read_error(
+                            err,
+                            "get",
+                            key,
+                            default,
+                            value_type,
+                            show_origin,
+                            show_scope,
+                            null,
+                            output,
+                        );
                     }
                 }
             };
-            candidates
-                .into_iter()
-                .rfind(|(e, _)| matcher.matches(&e.value))
+            let mut selected = None;
+            for (entry, entry_origin) in candidates.into_iter().rev() {
+                if entry_matches_value_pattern_origin(&entry, &entry_origin, &matcher, use_cascade)
+                    .await?
+                {
+                    selected = Some((entry, entry_origin));
+                    break;
+                }
+            }
+            selected
         } else if use_cascade {
-            get_cascaded(key).await.map_err(config_read_cli_error)?
+            let cli_entries = crate::internal::config::current_cli_config_entries_expanded(
+                crate::internal::config::LocalIdentityTarget::CurrentRepo,
+            )
+            .await
+            .map_err(cli_include_read_error)?;
+            if let Some(override_entry) = cli_entries
+                .into_iter()
+                .rev()
+                .find(|entry| entry.identity.matches_key(key))
+            {
+                let origin = ResolvedGetOrigin::Command(override_entry.origin_file.clone());
+                let kv_entry = override_entry.to_config_kv_entry();
+                Some((kv_entry, origin))
+            } else {
+                get_cascaded(key)
+                    .await
+                    .map_err(config_read_cli_error)?
+                    .map(|(e, s)| (e, ResolvedGetOrigin::Scope(s)))
+            }
         } else {
             match ScopedConfig::get(scope, key).await {
-                Ok(opt) => opt.map(|e| (e, scope)),
+                Ok(opt) => opt.map(|e| (e, ResolvedGetOrigin::Scope(scope))),
                 Err(err) => {
-                    return handle_explicit_read_error(err, default, value_type, null, output);
+                    return handle_explicit_read_error(
+                        err,
+                        "get",
+                        key,
+                        default,
+                        value_type,
+                        show_origin,
+                        show_scope,
+                        null,
+                        output,
+                    );
                 }
             }
         };
 
-        let (display_value, default_applied, origin_scope) = match entry {
-            Some((ref e, s)) => {
-                let val = apply_value_type(
-                    render_get_value(e, reveal, s, use_cascade).await?,
-                    value_type,
-                )?;
-                (val, false, Some(s))
+        let (display_value, origin) = match entry {
+            Some((ref e, origin)) => {
+                let raw = match &origin {
+                    ResolvedGetOrigin::Command(_) => e.value.clone(),
+                    ResolvedGetOrigin::Scope(s) => {
+                        render_get_value(e, reveal, *s, use_cascade).await?
+                    }
+                };
+                let val = apply_value_type(raw, value_type)?;
+                (val, origin)
             }
             None => {
                 if let Some(d) = default {
-                    (apply_value_type(d.to_string(), value_type)?, true, None)
+                    return emit_default_fallback_value(
+                        "get",
+                        key,
+                        d,
+                        value_type,
+                        show_origin,
+                        show_scope,
+                        null,
+                        output,
+                    );
                 } else if !use_cascade {
                     return Err(CliError::silent_exit(1));
                 } else {
@@ -3123,6 +3675,8 @@ async fn handle_get(
                                 if !path.exists() {
                                     continue;
                                 }
+                            } else if crate::utils::util::try_get_storage_path(None).is_err() {
+                                continue;
                             }
                             if let Ok(entries) = ScopedConfig::list_all(s).await {
                                 for e in entries {
@@ -3158,7 +3712,7 @@ async fn handle_get(
                     }
                     msg.push_str("\nhint: use libra config list to see all configured keys");
                     return Err(CliError::failure(msg)
-                        .with_stable_code(StableErrorCode::CliInvalidArguments)
+                        .with_stable_code(StableErrorCode::CliInvalidTarget)
                         .with_exit_code(1));
                 }
             }
@@ -3171,17 +3725,16 @@ async fn handle_get(
                     "action": "get",
                     "key": key,
                     "value": display_value,
-                    "origin": origin_scope.map(scope_name),
-                    "default_applied": default_applied,
+                    "origin": origin.origin_label(),
+                    "scope": origin.scope_label(),
+                    "default_applied": false,
                 }),
                 output,
             )?;
         } else if !output.quiet {
-            let prefix = origin_scope
-                .map(|s| read_record_prefix(s, show_origin, show_scope))
-                .unwrap_or_default();
+            let prefix = origin.record_prefix(show_origin, show_scope, null);
             if null {
-                if !prefix.is_empty() && show_origin {
+                if !prefix.is_empty() {
                     print!("{prefix}\0");
                 }
                 print!("{display_value}\0");
@@ -3195,9 +3748,6 @@ async fn handle_get(
     Ok(())
 }
 
-/// Read-only `--file <path>` support: parse a Git-style INI file and answer
-/// get/get-all/get-regexp/list from it. Writes are refused so a file target can
-/// never be silently redirected to the SQLite store.
 /// Translate a write-shaped `ResolvedCommand` into a config-file mutation.
 ///
 /// Returns `Ok(None)` for read commands. Vault/encryption options are refused
@@ -3227,10 +3777,8 @@ fn config_file_write_mutation(
                 .with_stable_code(StableErrorCode::CliInvalidArguments));
             }
             if *stdin {
-                return Err(CliError::command_usage(
-                    "writing stdin is not supported with --file (a blob has no writable backing store)",
-                )
-                .with_stable_code(StableErrorCode::CliInvalidArguments));
+                return Err(CliError::command_usage("writing to stdin is not supported")
+                    .with_stable_code(StableErrorCode::CliInvalidArguments));
             }
             let Some(value) = value else {
                 return Err(
@@ -3279,10 +3827,41 @@ fn write_config_file(
     use std::io::Write;
 
     if path == "-" {
+        return Err(CliError::command_usage("writing to stdin is not supported")
+            .with_stable_code(StableErrorCode::CliInvalidArguments));
+    }
+    if matches!(
+        _args.command,
+        Some(ConfigCommand::Set { encrypt: true, .. })
+            | Some(ConfigCommand::Set {
+                plaintext: true,
+                ..
+            })
+    ) {
         return Err(CliError::command_usage(
-            "writing stdin is not supported with --file (a blob has no writable backing store)",
+            "vault encryption options are not supported with --file",
         )
         .with_stable_code(StableErrorCode::CliInvalidArguments));
+    }
+    let vault_key = match mutation {
+        crate::internal::config_file::write::Mutation::Set { key, .. }
+        | crate::internal::config_file::write::Mutation::Unset { key, .. } => Some(key.as_str()),
+        crate::internal::config_file::write::Mutation::RemoveSection { name } => {
+            Some(name.as_str())
+        }
+        crate::internal::config_file::write::Mutation::RenameSection { old, new } => {
+            if new.starts_with("vault.") {
+                Some(new.as_str())
+            } else {
+                Some(old.as_str())
+            }
+        }
+    };
+    if vault_key.is_some_and(|key| key.starts_with("vault.")) {
+        return Err(
+            CliError::command_usage("vault entries are not supported with --file")
+                .with_stable_code(StableErrorCode::CliInvalidArguments),
+        );
     }
     let target = Path::new(path);
     let existing = match std::fs::read_to_string(target) {
@@ -3351,28 +3930,137 @@ fn write_config_file(
     Ok(())
 }
 
-fn serve_config_file(
+async fn read_config_blob(spec: &str) -> CliResult<String> {
+    use git_internal::internal::object::{
+        blob::Blob,
+        commit::Commit,
+        tree::{Tree, TreeItemMode},
+    };
+
+    let (rev, path) = spec.split_once(':').ok_or_else(|| {
+        CliError::fatal(format!(
+            "unable to resolve config blob '{spec}': expected <rev>:<path>"
+        ))
+        .with_stable_code(StableErrorCode::IoReadFailed)
+    })?;
+    let commit_id = crate::utils::util::get_commit_base_typed(rev)
+        .await
+        .map_err(|error| {
+            CliError::fatal(format!("unable to resolve config blob '{spec}': {error}"))
+                .with_stable_code(StableErrorCode::IoReadFailed)
+        })?;
+    let commit: Commit = crate::command::load_object(&commit_id).map_err(|error| {
+        CliError::fatal(format!("unable to resolve config blob '{spec}': {error}"))
+            .with_stable_code(StableErrorCode::IoReadFailed)
+    })?;
+    let mut tree: Tree = crate::command::load_object(&commit.tree_id).map_err(|error| {
+        CliError::fatal(format!("unable to resolve config blob '{spec}': {error}"))
+            .with_stable_code(StableErrorCode::IoReadFailed)
+    })?;
+    let mut components = path.split('/').filter(|part| !part.is_empty()).peekable();
+    if components.peek().is_none() {
+        return Err(CliError::fatal(format!(
+            "unable to resolve config blob '{spec}': path is empty"
+        ))
+        .with_stable_code(StableErrorCode::IoReadFailed));
+    }
+    while let Some(component) = components.next() {
+        let Some(item) = tree
+            .tree_items
+            .iter()
+            .find(|candidate| candidate.name == component)
+        else {
+            return Err(CliError::fatal(format!(
+                "unable to resolve config blob '{spec}': path not found"
+            ))
+            .with_stable_code(StableErrorCode::IoReadFailed));
+        };
+        if components.peek().is_none() {
+            if item.mode != TreeItemMode::Blob && item.mode != TreeItemMode::BlobExecutable {
+                return Err(CliError::fatal(format!(
+                    "unable to resolve config blob '{spec}': not a blob"
+                ))
+                .with_stable_code(StableErrorCode::IoReadFailed));
+            }
+            let blob: Blob = crate::command::load_object(&item.id).map_err(|error| {
+                CliError::fatal(format!("unable to resolve config blob '{spec}': {error}"))
+                    .with_stable_code(StableErrorCode::IoReadFailed)
+            })?;
+            return String::from_utf8(blob.data).map_err(|error| {
+                CliError::fatal(format!("unable to resolve config blob '{spec}': {error}"))
+                    .with_stable_code(StableErrorCode::IoReadFailed)
+            });
+        }
+        if item.mode != TreeItemMode::Tree {
+            return Err(CliError::fatal(format!(
+                "unable to resolve config blob '{spec}': path not found"
+            ))
+            .with_stable_code(StableErrorCode::IoReadFailed));
+        }
+        tree = crate::command::load_object(&item.id).map_err(|error| {
+            CliError::fatal(format!("unable to resolve config blob '{spec}': {error}"))
+                .with_stable_code(StableErrorCode::IoReadFailed)
+        })?;
+    }
+    Err(CliError::fatal(format!(
+        "unable to resolve config blob '{spec}': path not found"
+    ))
+    .with_stable_code(StableErrorCode::IoReadFailed))
+}
+
+async fn serve_config_file(
     path: &str,
     cmd: &ResolvedCommand,
     args: &ConfigArgs,
     output: &OutputConfig,
 ) -> CliResult<()> {
+    if matches!(cmd, ResolvedCommand::Edit) {
+        if path == "-" {
+            return Err(CliError::command_usage("editing stdin is not supported")
+                .with_stable_code(StableErrorCode::CliInvalidArguments));
+        }
+        let editor = std::env::var("GIT_EDITOR")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .or_else(|| std::env::var("VISUAL").ok().filter(|v| !v.is_empty()))
+            .or_else(|| std::env::var("EDITOR").ok().filter(|v| !v.is_empty()))
+            .unwrap_or_else(|| "vi".to_string());
+        let status = Command::new("sh")
+            .arg("-c")
+            .arg(format!("{} {}", editor, shell_quote(path)))
+            .status()
+            .map_err(|error| {
+                CliError::fatal(format!("failed to launch editor '{editor}': {error}"))
+                    .with_stable_code(StableErrorCode::IoWriteFailed)
+            })?;
+        if !status.success() {
+            return Err(
+                CliError::fatal(format!("editor '{editor}' exited with status {status}"))
+                    .with_stable_code(StableErrorCode::IoWriteFailed),
+            );
+        }
+        return Ok(());
+    }
     if let Some(mutation) = config_file_write_mutation(cmd)? {
+        if path == "-" {
+            return Err(CliError::fatal("writing to stdin is not supported")
+                .with_stable_code(StableErrorCode::IoWriteFailed));
+        }
         return write_config_file(path, &mutation, args, output);
     }
-    let show_origin = args.show_origin;
-    let show_scope = args.show_scope;
-    let entries = read_git_config_file(Path::new(path))?;
-    let origin = format!("file:{path}");
-    let prefix = if show_scope {
-        "command line".to_string()
-    } else if show_origin {
-        origin.clone()
-    } else {
-        String::new()
-    };
-
-    let (key, all, regexp, value_pattern, default, value_type, list, name_only, null) = match cmd {
+    let (
+        key,
+        all,
+        regexp,
+        value_pattern,
+        default,
+        value_type,
+        list,
+        name_only,
+        null,
+        cmd_show_origin,
+        cmd_show_scope,
+    ) = match cmd {
         ResolvedCommand::Get {
             key,
             all,
@@ -3382,6 +4070,8 @@ fn serve_config_file(
             value_type,
             name_only,
             null,
+            show_origin,
+            show_scope,
             ..
         } => (
             key.as_str(),
@@ -3393,10 +4083,29 @@ fn serve_config_file(
             false,
             *name_only,
             *null,
+            *show_origin,
+            *show_scope,
         ),
         ResolvedCommand::List {
-            name_only, null, ..
-        } => ("", false, false, None, None, None, true, *name_only, *null),
+            name_only,
+            null,
+            show_origin,
+            show_scope,
+            value_type,
+            ..
+        } => (
+            "",
+            false,
+            false,
+            None,
+            None,
+            *value_type,
+            true,
+            *name_only,
+            *null,
+            *show_origin,
+            *show_scope,
+        ),
         _ => {
             return Err(CliError::command_usage(
                 "--file supports read operations only (--get/--get-all/--get-regexp/--list)",
@@ -3404,6 +4113,70 @@ fn serve_config_file(
             .with_stable_code(StableErrorCode::CliInvalidArguments));
         }
     };
+    let show_origin = args.show_origin || cmd_show_origin;
+    let show_scope = args.show_scope || cmd_show_scope;
+
+    let blob_spec = path.strip_prefix("blob:");
+    if blob_spec.is_none() && path != "-" && !Path::new(path).exists() {
+        if let Some(d) = default {
+            let action = if regexp {
+                "get-regexp"
+            } else if all {
+                "get-all"
+            } else {
+                "get"
+            };
+            return emit_default_fallback_value(
+                action,
+                key,
+                d,
+                value_type,
+                show_origin,
+                show_scope,
+                null,
+                output,
+            );
+        }
+        if matches!(cmd, ResolvedCommand::List { .. }) {
+            return Err(CliError::fatal(format!(
+                "unable to read config file '{}': No such file or directory",
+                path
+            ))
+            .with_stable_code(StableErrorCode::IoReadFailed));
+        }
+        return Err(CliError::silent_exit(1));
+    }
+    let entries = if let Some(spec) = blob_spec {
+        parse_git_config_text(&read_config_blob(spec).await?)
+    } else if path == "-" {
+        let mut text = String::new();
+        use std::io::Read as _;
+        std::io::stdin()
+            .read_to_string(&mut text)
+            .map_err(|error| {
+                CliError::fatal(format!(
+                    "failed to read config from standard input: {error}"
+                ))
+                .with_stable_code(StableErrorCode::IoReadFailed)
+            })?;
+        parse_git_config_text(&text)
+    } else {
+        read_git_config_file(Path::new(path))?
+    };
+    let origin = if blob_spec.is_some() {
+        path.to_string()
+    } else if path == "-" {
+        "standard input:".to_string()
+    } else {
+        format!("file:{}", quote_origin_path(Path::new(path)))
+    };
+    let prefix = format_scope_origin_prefix(
+        Some("command"),
+        Some(origin.as_str()),
+        show_scope,
+        show_origin,
+        null,
+    );
 
     let value_re = value_pattern.map(compile_config_regexp).transpose()?;
     let mut matches: Vec<(String, String)> = if list {
@@ -3422,28 +4195,37 @@ fn serve_config_file(
             .collect()
     };
     if let Some(re) = &value_re {
-        matches.retain(|(_, v)| re.is_match(v));
+        matches.retain(|(_, v)| {
+            let effective = if crate::internal::config::is_valueless_config_raw(v) {
+                ""
+            } else {
+                v.as_str()
+            };
+            re.is_match(effective)
+        });
     }
 
     if matches.is_empty() {
         if let Some(d) = default {
-            let d = apply_value_type(d.to_string(), value_type)?;
-            if output.is_json() {
-                return emit_json_data(
-                    "config",
-                    &serde_json::json!({
-                        "action": if list { "list" } else { "get" },
-                        "key": key,
-                        "value": d,
-                        "default_applied": true,
-                    }),
-                    output,
-                );
-            }
-            if !output.quiet {
-                println!("{d}");
-            }
-            return Ok(());
+            let action = if list {
+                "list"
+            } else if regexp {
+                "get-regexp"
+            } else if all {
+                "get-all"
+            } else {
+                "get"
+            };
+            return emit_default_fallback_value(
+                action,
+                key,
+                d,
+                value_type,
+                show_origin,
+                show_scope,
+                null,
+                output,
+            );
         }
         if list {
             return Ok(());
@@ -3453,15 +4235,29 @@ fn serve_config_file(
             .with_exit_code(1));
     }
 
+    let mut typed_matches: Vec<(String, Option<String>)> = Vec::with_capacity(matches.len());
+    for (k, v) in matches {
+        if value_type.is_none() && crate::internal::config::is_valueless_config_raw(&v) {
+            typed_matches.push((k, None));
+        } else {
+            let v = apply_value_type(v, value_type)?;
+            typed_matches.push((k, Some(v)));
+        }
+    }
+    let matches = typed_matches;
+
     if output.is_json() {
         return emit_json_data(
             "config",
             &serde_json::json!({
-                "action": if list { "list" } else if regexp { "get-regexp" } else { "get" },
+                "action": if list { "list" } else if regexp { "get-regexp" } else if all { "get-all" } else { "get" },
                 "file": path,
+                "scope": "command",
+                "origin": origin,
                 "entries": matches.iter().map(|(k, v)| serde_json::json!({
                     "key": k,
                     "value": v,
+                    "scope": "command",
                     "origin": origin,
                 })).collect::<Vec<_>>(),
             }),
@@ -3474,61 +4270,88 @@ fn serve_config_file(
     if list {
         for (k, v) in &matches {
             if null {
-                if name_only {
-                    print!("{k}\0");
-                } else if prefix.is_empty() {
-                    print!("{k}\n{v}\0");
-                } else {
-                    print!("{prefix}\0{k}\n{v}\0");
+                if name_only || v.is_none() {
+                    if prefix.is_empty() {
+                        print!("{k}\0");
+                    } else {
+                        print!("{prefix}\0{k}\0");
+                    }
+                } else if let Some(val) = v {
+                    if prefix.is_empty() {
+                        print!("{k}\n{val}\0");
+                    } else {
+                        print!("{prefix}\0{k}\n{val}\0");
+                    }
                 }
-            } else if name_only {
+            } else if name_only || v.is_none() {
                 if prefix.is_empty() {
                     println!("{k}");
                 } else {
                     println!("{prefix}\t{k}");
                 }
-            } else if prefix.is_empty() {
-                println!("{k}={v}");
-            } else {
-                println!("{prefix}\t{k}={v}");
+            } else if let Some(val) = v {
+                if prefix.is_empty() {
+                    println!("{k}={val}");
+                } else {
+                    println!("{prefix}\t{k}={val}");
+                }
             }
         }
     } else if regexp {
         for (k, v) in &matches {
             if null {
-                if name_only {
-                    print!("{k}\0");
-                } else if prefix.is_empty() {
-                    print!("{k}\n{v}\0");
-                } else {
-                    print!("{prefix}\0{k}\n{v}\0");
+                if name_only || v.is_none() {
+                    if prefix.is_empty() {
+                        print!("{k}\0");
+                    } else {
+                        print!("{prefix}\0{k}\0");
+                    }
+                } else if let Some(val) = v {
+                    if prefix.is_empty() {
+                        print!("{k}\n{val}\0");
+                    } else {
+                        print!("{prefix}\0{k}\n{val}\0");
+                    }
                 }
-            } else if name_only {
+            } else if name_only || v.is_none() {
                 if prefix.is_empty() {
                     println!("{k}");
                 } else {
                     println!("{prefix}\t{k}");
                 }
-            } else if prefix.is_empty() {
-                println!("{k} {v}");
-            } else {
-                println!("{prefix}\t{k} {v}");
+            } else if let Some(val) = v {
+                if prefix.is_empty() {
+                    println!("{k} {val}");
+                } else {
+                    println!("{prefix}\t{k} {val}");
+                }
             }
         }
-    } else {
-        let value = if all {
-            matches
-                .iter()
-                .map(|(_, v)| v.clone())
-                .collect::<Vec<_>>()
-                .join("\n")
+    } else if all {
+        for (_, v) in &matches {
+            let val = v.as_deref().unwrap_or("");
+            if null {
+                if !prefix.is_empty() {
+                    print!("{prefix}\0");
+                }
+                print!("{val}\0");
+            } else if prefix.is_empty() {
+                println!("{val}");
+            } else {
+                println!("{prefix}\t{val}");
+            }
+        }
+    } else if let Some((_, value)) = matches.last() {
+        let val = value.as_deref().unwrap_or("");
+        if null {
+            if !prefix.is_empty() {
+                print!("{prefix}\0");
+            }
+            print!("{val}\0");
+        } else if prefix.is_empty() {
+            println!("{val}");
         } else {
-            matches.last().map(|(_, v)| v.clone()).unwrap_or_default()
-        };
-        if prefix.is_empty() {
-            println!("{value}");
-        } else {
-            println!("{prefix}\t{value}");
+            println!("{prefix}\t{val}");
         }
     }
     Ok(())
@@ -3544,9 +4367,31 @@ fn read_git_config_file(path: &Path) -> CliResult<Vec<(String, String)>> {
         ))
         .with_stable_code(StableErrorCode::IoReadFailed)
     })?;
+    Ok(parse_git_config_text(&text))
+}
+
+fn parse_git_config_text(text: &str) -> Vec<(String, String)> {
     let mut entries = Vec::new();
     let mut section = String::new();
+    let mut logical_lines = Vec::new();
+    let mut pending = String::new();
     for raw in text.lines() {
+        let trimmed_end = raw.trim_end();
+        if let Some(prefix) = trimmed_end.strip_suffix('\\') {
+            pending.push_str(prefix);
+            continue;
+        }
+        if pending.is_empty() {
+            logical_lines.push(raw.to_string());
+        } else {
+            pending.push_str(raw.trim_start());
+            logical_lines.push(std::mem::take(&mut pending));
+        }
+    }
+    if !pending.is_empty() {
+        logical_lines.push(pending);
+    }
+    for raw in logical_lines {
         let line = raw.trim();
         if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
             continue;
@@ -3558,18 +4403,22 @@ fn read_git_config_file(path: &Path) -> CliResult<Vec<(String, String)>> {
             section = parse_ini_section(inner);
             continue;
         }
-        let Some((name, value)) = line.split_once('=') else {
-            continue;
-        };
         if section.is_empty() {
             continue;
         }
-        entries.push((
-            format!("{}.{}", section, name.trim().to_ascii_lowercase()),
-            unquote_ini_value(value.trim()),
-        ));
+        let (name, value) = match line.split_once('=') {
+            Some((name, value)) => (name.trim(), unquote_ini_value(value)),
+            None => (
+                line,
+                crate::internal::config::VALUELESS_CONFIG_SENTINEL.to_string(),
+            ),
+        };
+        if name.is_empty() {
+            continue;
+        }
+        entries.push((format!("{}.{}", section, name.to_ascii_lowercase()), value));
     }
-    Ok(entries)
+    entries
 }
 
 fn parse_ini_section(inner: &str) -> String {
@@ -3595,7 +4444,12 @@ fn unquote_ini_value(value: &str) -> String {
         let mut escaped = false;
         for ch in stripped.chars() {
             if escaped {
-                out.push(ch);
+                out.push(match ch {
+                    'n' => '\n',
+                    't' => '\t',
+                    'b' => '\u{8}',
+                    other => other,
+                });
                 escaped = false;
             } else if ch == '\\' {
                 escaped = true;
@@ -3607,11 +4461,21 @@ fn unquote_ini_value(value: &str) -> String {
         }
         return out;
     }
-    // Strip an unquoted trailing comment (`value ; comment`).
-    match value.find(['#', ';']) {
-        Some(index) => value[..index].trim_end().to_string(),
-        None => value.to_string(),
+    let mut out = String::new();
+    let mut escaped = false;
+    for ch in value.chars() {
+        if escaped {
+            out.push(ch);
+            escaped = false;
+        } else if ch == '\\' {
+            escaped = true;
+        } else if (ch == '#' || ch == ';') && out.ends_with(' ') {
+            break;
+        } else {
+            out.push(ch);
+        }
     }
+    out.trim_end().to_string()
 }
 
 /// `git config --show-origin`/`--show-scope` record prefix.
@@ -3619,14 +4483,57 @@ fn unquote_ini_value(value: &str) -> String {
 /// `origin` renders `file:<database path>` (Libra stores config in SQLite, and
 /// the `upgrade.*` reserved entry already used this form); `scope` renders the
 /// bare scope name. Both are omitted when neither flag is set.
-fn read_record_prefix(scope: ConfigScope, show_origin: bool, show_scope: bool) -> String {
-    if show_scope {
-        return scope_name(scope).to_string();
+fn quote_origin_path(path: &Path) -> String {
+    let value = path.display().to_string();
+    if !value
+        .chars()
+        .any(|ch| matches!(ch, ' ' | '\t' | '\n' | '"' | '\\'))
+    {
+        return value;
     }
-    if show_origin && let Some(path) = scope_origin_path(scope) {
-        return format!("file:{}", path.display());
+    let mut out = String::from("\"");
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            other => out.push(other),
+        }
     }
-    String::new()
+    out.push('"');
+    out
+}
+
+fn read_record_prefix_with_path(
+    scope: ConfigScope,
+    origin_path: Option<&Path>,
+    show_origin: bool,
+    show_scope: bool,
+    null: bool,
+) -> String {
+    let origin = origin_path.map(|path| format!("file:{}", quote_origin_path(path)));
+    format_scope_origin_prefix(
+        Some(scope_name(scope)),
+        origin.as_deref(),
+        show_scope,
+        show_origin,
+        null,
+    )
+}
+
+fn read_record_prefix(
+    scope: ConfigScope,
+    show_origin: bool,
+    show_scope: bool,
+    null: bool,
+) -> String {
+    let path = if show_origin {
+        scope_origin_path(scope)
+    } else {
+        None
+    };
+    read_record_prefix_with_path(scope, path.as_deref(), show_origin, show_scope, null)
 }
 
 /// Database path backing `scope`, for `--show-origin` display only.
@@ -3638,8 +4545,32 @@ fn scope_origin_path(scope: ConfigScope) -> Option<PathBuf> {
     match scope {
         ConfigScope::Local => crate::utils::util::try_get_storage_path(None)
             .ok()
-            .map(|storage| storage.join(crate::utils::util::DATABASE)),
-        other => other.get_config_path(),
+            .map(|storage| {
+                #[cfg(feature = "storage-redb")]
+                if matches!(
+                    crate::storage::runtime::detect_repo_backend(&storage),
+                    Ok(crate::storage::StorageBackendKind::Redb)
+                ) && let Ok(path) = crate::storage::runtime::resolve_repo_git_redb_path(&storage)
+                {
+                    return path;
+                }
+                storage.join(crate::utils::util::DATABASE)
+            }),
+        other => {
+            let path = other.get_config_path()?;
+            if let Some(scope_dir) = path.parent()
+                && let Ok(crate::storage::config_store::ConfigScopeAuthority::Manifest {
+                    db_path,
+                    ..
+                }) = crate::storage::config_store::inspect_config_scope_authority(
+                    scope_dir,
+                    other.database_role(),
+                )
+            {
+                return Some(db_path);
+            }
+            Some(path)
+        }
     }
 }
 
@@ -3648,6 +4579,7 @@ fn scope_origin_path(scope: ConfigScope) -> Option<PathBuf> {
 /// A value-pattern matcher: Git's regexp form, or `--fixed-value` byte equality.
 enum ValueMatcher {
     Regex(regex::Regex),
+    Negated(regex::Regex),
     Fixed(String),
 }
 
@@ -3655,6 +4587,7 @@ impl ValueMatcher {
     fn matches(&self, value: &str) -> bool {
         match self {
             Self::Regex(re) => re.is_match(value),
+            Self::Negated(re) => !re.is_match(value),
             Self::Fixed(expected) => expected == value,
         }
     }
@@ -3663,6 +4596,8 @@ impl ValueMatcher {
 fn compile_value_matcher(pattern: &str, fixed: bool) -> CliResult<ValueMatcher> {
     if fixed {
         Ok(ValueMatcher::Fixed(pattern.to_string()))
+    } else if let Some(rest) = pattern.strip_prefix('!') {
+        Ok(ValueMatcher::Negated(compile_config_regexp(rest)?))
     } else {
         Ok(ValueMatcher::Regex(compile_config_regexp(pattern)?))
     }
@@ -3672,7 +4607,7 @@ fn compile_config_regexp(pattern: &str) -> CliResult<regex::Regex> {
     regex::Regex::new(pattern).map_err(|error| {
         CliError::failure(format!("invalid pattern '{pattern}': {error}"))
             .with_stable_code(StableErrorCode::CliInvalidArguments)
-            .with_exit_code(2)
+            .with_exit_code(6)
     })
 }
 
@@ -3690,6 +4625,19 @@ async fn handle_list(
     value_type: Option<ConfigValueType>,
     output: &OutputConfig,
 ) -> CliResult<()> {
+    if !use_cascade
+        && scope != ConfigScope::Local
+        && let Some(path) = scope.get_config_path()
+        && path.exists()
+        && let Err(error) = std::fs::File::open(&path)
+    {
+        emit_warning(format!("unable to access '{}': {error}", path.display()));
+        return Err(CliError::fatal(format!(
+            "unable to read config file '{}': {error}",
+            path.display()
+        ))
+        .with_stable_code(StableErrorCode::IoReadFailed));
+    }
     // `-z` defines NUL records for standard config key/value output only. The
     // `--ssh-keys` / `--gpg-keys` / `--vault` views are Libra-only formatted
     // summaries with no `key\nvalue\0` mapping, so reject the combination rather
@@ -3856,9 +4804,10 @@ async fn handle_list(
 
     let mut entries = Vec::new();
     for &s in scopes {
+        let mut global_not_found_path: Option<String> = None;
         let has_db = match s {
             ConfigScope::Local => !(use_cascade && try_get_storage_path(None).is_err()),
-            ConfigScope::Global | ConfigScope::System => {
+            ConfigScope::Global | ConfigScope::System | ConfigScope::Worktree => {
                 if use_cascade {
                     s.get_config_path().is_some_and(|path| path.exists())
                 } else {
@@ -3873,11 +4822,16 @@ async fn handle_list(
                 Err(e) if use_cascade && should_skip_config_scope_read_error(s, &e) => Vec::new(),
                 Err(_e) if use_cascade && s == ConfigScope::Local => Vec::new(),
                 Err(e) if !use_cascade && e.starts_with("NOT_FOUND:") => {
-                    let path = e.strip_prefix("NOT_FOUND:").unwrap_or(&e);
-                    return Err(CliError::fatal(format!(
-                        "unable to read config file '{path}': No such file or directory"
-                    ))
-                    .with_stable_code(StableErrorCode::IoReadFailed));
+                    let path = e.strip_prefix("NOT_FOUND:").unwrap_or(&e).to_string();
+                    if s == ConfigScope::Global {
+                        global_not_found_path = Some(path);
+                        Vec::new()
+                    } else {
+                        return Err(CliError::fatal(format!(
+                            "unable to read config file '{path}': No such file or directory"
+                        ))
+                        .with_stable_code(StableErrorCode::IoReadFailed));
+                    }
                 }
                 Err(e) if !use_cascade && e.starts_with("UNREADABLE:") => {
                     let parts: Vec<&str> = e.splitn(3, ':').collect();
@@ -3892,8 +4846,8 @@ async fn handle_list(
             };
             for e in scope_entries {
                 // Reserved namespace: never render `upgrade.*` rows from
-                // SQLite — the file-backed entry below is the only source
-                // of truth (§A.3 "不得再从 SQLite 输出第二份").
+                // SQLite/Redb — the file-backed entries below are the only
+                // source of truth (§A.3 "不得再从 SQLite 输出第二份").
                 if is_upgrade_namespace_key(&e.key) {
                     continue;
                 }
@@ -3917,10 +4871,8 @@ async fn handle_list(
                 } else {
                     ""
                 };
-                let origin = if show_scope {
-                    Some(scope_name(s).to_string())
-                } else if show_origin {
-                    scope_origin_path(s).map(|path| format!("file:{}", path.display()))
+                let origin = if show_origin {
+                    scope_origin_path(s).map(|path| format!("file:{}", quote_origin_path(&path)))
                 } else {
                     None
                 };
@@ -3930,6 +4882,8 @@ async fn handle_list(
                         None
                     } else if let Some(v) = typed_value {
                         Some(v)
+                    } else if e.is_valueless() {
+                        None
                     } else if e.encrypted {
                         Some("<REDACTED>".to_string())
                     } else {
@@ -3942,15 +4896,67 @@ async fn handle_list(
             }
         }
 
-        // File-backed reserved entry (origin `file:{path}`, §A.3). It belongs
-        // to the global (per-user) scope, so an explicit `--local`/`--system`
-        // list must not render it.
-        // ADR-CF-04 item 4: 保留条目：文件承载的 `upgrade.mode` 条目放在 global 作用域条目之后。
-        if s == ConfigScope::Global
-            && (use_cascade || scope == ConfigScope::Global)
-            && let Some(entry) = upgrade_list_entry(name_only, show_origin, show_scope)?
-        {
-            entries.push(entry);
+        // File-backed reserved entries (origin `file:{path}`, §A.3 / ADR-CH-04).
+        // They belong to the global (per-user) scope, so an explicit
+        // `--local`/`--system` list must not render them.
+        // ADR-CF-04 item 4: 保留条目：文件承载的 `upgrade.*` 条目放在 global 作用域条目之后。
+        if s == ConfigScope::Global && (use_cascade || scope == ConfigScope::Global) {
+            let upgrade_entries = upgrade_list_entries(name_only, show_origin, show_scope)?;
+            if upgrade_entries.is_empty()
+                && let Some(path) = global_not_found_path
+            {
+                return Err(CliError::fatal(format!(
+                    "unable to read config file '{path}': No such file or directory"
+                ))
+                .with_stable_code(StableErrorCode::IoReadFailed));
+            }
+            entries.extend(upgrade_entries);
+        }
+    }
+
+    // DEFER-CFG-02 (#557): append active root `-c` overrides (and any included
+    // entries from `-c include.path` / `-c includeIf.*.path`) when listing in
+    // cascaded mode (never when an explicit `--local`/`--global`/`--system`
+    // scope was requested, matching Git).
+    if use_cascade {
+        let cli_entries = crate::internal::config::current_cli_config_entries_expanded(
+            crate::internal::config::LocalIdentityTarget::CurrentRepo,
+        )
+        .await
+        .map_err(cli_include_read_error)?;
+        for cli_entry in cli_entries {
+            let kv = cli_entry.to_config_kv_entry();
+            let typed_value = match value_type {
+                Some(ty) => match canonicalize_typed_value(&kv.value, ty) {
+                    Ok(v) => Some(v),
+                    Err(_) => continue,
+                },
+                None => None,
+            };
+            let origin = if show_origin {
+                Some(match &cli_entry.origin_file {
+                    Some(path) => format!("file:{}", quote_origin_path(path)),
+                    None => "command line:".to_string(),
+                })
+            } else {
+                None
+            };
+            let is_valueless = kv.is_valueless();
+            entries.push(ConfigListEntry {
+                key: kv.key,
+                value: if name_only {
+                    None
+                } else if let Some(v) = typed_value {
+                    Some(v)
+                } else if is_valueless {
+                    None
+                } else {
+                    Some(kv.value)
+                },
+                scope: Some("command".to_string()),
+                origin,
+                encrypted: Some(false),
+            });
         }
     }
 
@@ -3968,10 +4974,14 @@ async fn handle_list(
         )?;
     } else if !output.quiet {
         for e in &entries {
-            let prefix = match (&e.origin, show_scope || show_origin) {
-                (Some(origin), true) => Some(origin.as_str()),
-                _ => None,
-            };
+            let prefix_buf = format_scope_origin_prefix(
+                e.scope.as_deref(),
+                e.origin.as_deref(),
+                show_scope,
+                show_origin,
+                null,
+            );
+            let prefix = (!prefix_buf.is_empty()).then_some(prefix_buf.as_str());
             match (&e.value, prefix) {
                 // `git config -z`: origin\0key\nvalue\0 (origin omitted when
                 // not requested; value omitted with --name-only).
@@ -4113,6 +5123,22 @@ async fn handle_unset(
     let count = if let Some(pattern) = value_pattern {
         // Git `--unset <key> <value-pattern>`: remove only the matching values.
         let matcher = compile_value_matcher(pattern, fixed_value)?;
+        if !all {
+            // A single unset must be unambiguous: more than one matching value
+            // is refused before any mutation (Git exits 5).
+            let existing = ScopedConfig::get_all(scope, key)
+                .await
+                .map_err(CliError::from_legacy_string)?;
+            let matches = existing
+                .iter()
+                .filter(|entry| matcher.matches(&entry.value))
+                .count();
+            if matches > 1 {
+                return Err(CliError::failure(format!("{key} has multiple values"))
+                    .with_stable_code(StableErrorCode::CliInvalidArguments)
+                    .with_exit_code(5));
+            }
+        }
         ScopedConfig::unset_matching(scope, key, |value| matcher.matches(value))
             .await
             .map_err(CliError::from_legacy_string)?
@@ -4134,14 +5160,17 @@ async fn handle_unset(
     // Git reports "no such key" (exit 5) when a value-pattern matches nothing
     // and when a plain unset finds no entry; Libra keeps its existing lenient
     // unset for the plain form but must not claim a patterned removal happened.
-    if count == 0
-        && let Some(pattern) = value_pattern
-    {
-        return Err(
-            CliError::failure(format!("no value of '{key}' matches '{pattern}'"))
-                .with_stable_code(StableErrorCode::CliInvalidArguments)
-                .with_exit_code(5),
-        );
+    if count == 0 {
+        if let Some(pattern) = value_pattern {
+            return Err(
+                CliError::failure(format!("no value of '{key}' matches '{pattern}'"))
+                    .with_stable_code(StableErrorCode::CliInvalidArguments)
+                    .with_exit_code(5),
+            );
+        }
+        return Err(CliError::failure(format!("no such key: {key}"))
+            .with_stable_code(StableErrorCode::CliInvalidTarget)
+            .with_exit_code(5));
     }
 
     if output.is_json() {
@@ -4237,28 +5266,65 @@ async fn handle_remove_section(
     if scope == ConfigScope::Local && is_exact_core_section(name) {
         return Err(core_objectformat_mutation_error("config --remove-section"));
     }
-    // Lock before reading; the compatibility marker rolls back with deletes.
-    let txn = ScopedConfig::begin_mutation(scope)
+    let removed = match ScopedConfig::resolve_write_backend(scope)
         .await
-        .map_err(|e| config_write_cli_error(format!("failed to start config transaction: {e}")))?;
+        .map_err(|e| config_write_cli_error(format!("failed to start config transaction: {e}")))?
+    {
+        ScopedConfigBackend::Redb(store) | ScopedConfigBackend::Sqlite(Some(store)) => {
+            let prefix = format!("{name}.");
+            let entries = store
+                .get_by_prefix(&prefix)
+                .await
+                .map_err(|e| config_read_cli_error(format!("failed to read config: {e}")))?;
+            let mut keys: Vec<String> = entries
+                .into_iter()
+                .filter(|e| key_in_section(&e.key, name))
+                .map(|e| e.key)
+                .collect();
+            keys.sort();
+            keys.dedup();
+            if keys.is_empty() {
+                return Err(CliError::from_legacy_string(format!(
+                    "error: No such section: {name}"
+                ))
+                .with_exit_code(128));
+            }
+            let mut removed = 0usize;
+            for key in &keys {
+                removed += store.unset_all(key).await.map_err(|e| {
+                    config_write_cli_error(format!("failed to remove '{key}': {e}"))
+                })?;
+            }
+            removed
+        }
+        ScopedConfigBackend::Sqlite(None) => {
+            // Lock before reading; the compatibility marker rolls back with deletes.
+            let txn = ScopedConfig::begin_mutation(scope).await.map_err(|e| {
+                config_write_cli_error(format!("failed to start config transaction: {e}"))
+            })?;
 
-    let keys = section_member_keys(&txn, name).await?;
-    if keys.is_empty() {
-        return Err(
-            CliError::from_legacy_string(format!("error: No such section: {name}"))
-                .with_exit_code(128),
-        );
-    }
+            let keys = section_member_keys(&txn, name).await?;
+            if keys.is_empty() {
+                return Err(CliError::from_legacy_string(format!(
+                    "error: No such section: {name}"
+                ))
+                .with_exit_code(128));
+            }
 
-    let mut removed = 0usize;
-    for key in &keys {
-        removed += ConfigKv::unset_all_with_conn(&txn, key)
-            .await
-            .map_err(|e| config_write_cli_error(format!("failed to remove '{key}': {e}")))?;
-    }
-    txn.commit()
-        .await
-        .map_err(|e| config_write_cli_error(format!("failed to commit config transaction: {e}")))?;
+            let mut removed = 0usize;
+            for key in &keys {
+                removed += ConfigKv::unset_all_with_conn(&txn, key)
+                    .await
+                    .map_err(|e| {
+                        config_write_cli_error(format!("failed to remove '{key}': {e}"))
+                    })?;
+            }
+            txn.commit().await.map_err(|e| {
+                config_write_cli_error(format!("failed to commit config transaction: {e}"))
+            })?;
+            removed
+        }
+    };
 
     if output.is_json() {
         emit_json_data(
@@ -4299,77 +5365,155 @@ async fn handle_rename_section(
         .with_exit_code(2));
     }
 
-    let txn = ScopedConfig::begin_mutation(scope)
+    let old_keys: Vec<String> = match ScopedConfig::resolve_write_backend(scope)
         .await
-        .map_err(|e| config_write_cli_error(format!("failed to start config transaction: {e}")))?;
-
-    // Read source members transactionally (exact section semantics). Use the
-    // full entries (value + encrypted) in insertion order for the re-add.
-    let old_prefix = format!("{old}.");
-    let source: Vec<ConfigKvEntry> = ConfigKv::get_by_prefix_with_conn(&txn, &old_prefix)
-        .await
-        .map_err(|e| config_read_cli_error(format!("failed to read config: {e}")))?
-        .into_iter()
-        .filter(|e| key_in_section(&e.key, old))
-        .collect();
-    if source.is_empty() {
-        return Err(
-            CliError::from_legacy_string(format!("error: No such section: {old}"))
-                .with_exit_code(128),
-        );
-    }
-
-    // Refuse to write into a destination section that already exists, so every
-    // re-added key is fresh (preserving the source's exact value + encrypted
-    // flag, and avoiding silent multi-value merges).
-    if !section_member_keys(&txn, new).await?.is_empty() {
-        return Err(CliError::from_legacy_string(format!(
-            "error: destination section already exists: {new}"
-        ))
-        .with_exit_code(128));
-    }
-
-    // System scope holds no vault: refuse a rename that would either carry an
-    // encrypted source row into it or land a key under a vault/secret namespace
-    // (which direct `set --system` also rejects).
-    if scope == ConfigScope::System {
-        for e in &source {
-            let name = e.key.strip_prefix(&old_prefix).unwrap_or(&e.key);
-            let new_key = format!("{new}.{name}");
-            if e.encrypted
-                || new_key.to_ascii_lowercase().starts_with("vault.")
-                || is_sensitive_key(&new_key)
-            {
-                return Err(CliError::command_usage(
-                    "vault-encrypted secrets are not supported in --system scope",
-                )
-                .with_hint(
-                    "rename into a vault/secret namespace is rejected in --system; use --global or --local",
-                ));
+        .map_err(|e| config_write_cli_error(format!("failed to start config transaction: {e}")))?
+    {
+        ScopedConfigBackend::Redb(store) | ScopedConfigBackend::Sqlite(Some(store)) => {
+            let old_prefix = format!("{old}.");
+            let source: Vec<ConfigKvEntry> = store
+                .get_by_prefix(&old_prefix)
+                .await
+                .map_err(|e| config_read_cli_error(format!("failed to read config: {e}")))?
+                .into_iter()
+                .map(config_kv_entry_from_storage)
+                .filter(|e| key_in_section(&e.key, old))
+                .collect();
+            if source.is_empty() {
+                return Err(
+                    CliError::from_legacy_string(format!("error: No such section: {old}"))
+                        .with_exit_code(128),
+                );
             }
+            let new_prefix = format!("{new}.");
+            let dest_exists = store
+                .get_by_prefix(&new_prefix)
+                .await
+                .map_err(|e| config_read_cli_error(format!("failed to read config: {e}")))?
+                .into_iter()
+                .any(|e| key_in_section(&e.key, new));
+            if dest_exists {
+                return Err(CliError::from_legacy_string(format!(
+                    "error: destination section already exists: {new}"
+                ))
+                .with_exit_code(128));
+            }
+            if scope == ConfigScope::System {
+                for e in &source {
+                    let name = e.key.strip_prefix(&old_prefix).unwrap_or(&e.key);
+                    let new_key = format!("{new}.{name}");
+                    if e.encrypted
+                        || new_key.to_ascii_lowercase().starts_with("vault.")
+                        || is_sensitive_key(&new_key)
+                    {
+                        return Err(CliError::command_usage(
+                            "vault-encrypted secrets are not supported in --system scope",
+                        )
+                        .with_hint(
+                            "rename into a vault/secret namespace is rejected in --system; use --global or --local",
+                        ));
+                    }
+                }
+            }
+            for e in &source {
+                let name = e.key.strip_prefix(&old_prefix).unwrap_or(&e.key);
+                let new_key = format!("{new}.{name}");
+                store
+                    .add(&new_key, &e.value, e.encrypted)
+                    .await
+                    .map_err(|err| {
+                        config_write_cli_error(format!("failed to write '{new_key}': {err}"))
+                    })?;
+            }
+            let mut old_keys: Vec<String> = source.iter().map(|e| e.key.clone()).collect();
+            old_keys.sort();
+            old_keys.dedup();
+            for key in &old_keys {
+                store.unset_all(key).await.map_err(|err| {
+                    config_write_cli_error(format!("failed to remove '{key}': {err}"))
+                })?;
+            }
+            old_keys
         }
-    }
+        ScopedConfigBackend::Sqlite(None) => {
+            let txn = ScopedConfig::begin_mutation(scope).await.map_err(|e| {
+                config_write_cli_error(format!("failed to start config transaction: {e}"))
+            })?;
 
-    for e in &source {
-        // Exact members all begin with `{old}.`; the remainder is the key name
-        // under the section (which itself may contain dots for nested names).
-        let name = e.key.strip_prefix(&old_prefix).unwrap_or(&e.key);
-        let new_key = format!("{new}.{name}");
-        ConfigKv::add_with_conn(&txn, &new_key, &e.value, e.encrypted)
-            .await
-            .map_err(|err| config_write_cli_error(format!("failed to write '{new_key}': {err}")))?;
-    }
-    let mut old_keys: Vec<String> = source.iter().map(|e| e.key.clone()).collect();
-    old_keys.sort();
-    old_keys.dedup();
-    for key in &old_keys {
-        ConfigKv::unset_all_with_conn(&txn, key)
-            .await
-            .map_err(|err| config_write_cli_error(format!("failed to remove '{key}': {err}")))?;
-    }
-    txn.commit()
-        .await
-        .map_err(|e| config_write_cli_error(format!("failed to commit config transaction: {e}")))?;
+            // Read source members transactionally (exact section semantics). Use the
+            // full entries (value + encrypted) in insertion order for the re-add.
+            let old_prefix = format!("{old}.");
+            let source: Vec<ConfigKvEntry> = ConfigKv::get_by_prefix_with_conn(&txn, &old_prefix)
+                .await
+                .map_err(|e| config_read_cli_error(format!("failed to read config: {e}")))?
+                .into_iter()
+                .filter(|e| key_in_section(&e.key, old))
+                .collect();
+            if source.is_empty() {
+                return Err(
+                    CliError::from_legacy_string(format!("error: No such section: {old}"))
+                        .with_exit_code(128),
+                );
+            }
+
+            // Refuse to write into a destination section that already exists, so every
+            // re-added key is fresh (preserving the source's exact value + encrypted
+            // flag, and avoiding silent multi-value merges).
+            if !section_member_keys(&txn, new).await?.is_empty() {
+                return Err(CliError::from_legacy_string(format!(
+                    "error: destination section already exists: {new}"
+                ))
+                .with_exit_code(128));
+            }
+
+            // System scope holds no vault: refuse a rename that would either carry an
+            // encrypted source row into it or land a key under a vault/secret namespace
+            // (which direct `set --system` also rejects).
+            if scope == ConfigScope::System {
+                for e in &source {
+                    let name = e.key.strip_prefix(&old_prefix).unwrap_or(&e.key);
+                    let new_key = format!("{new}.{name}");
+                    if e.encrypted
+                        || new_key.to_ascii_lowercase().starts_with("vault.")
+                        || is_sensitive_key(&new_key)
+                    {
+                        return Err(CliError::command_usage(
+                            "vault-encrypted secrets are not supported in --system scope",
+                        )
+                        .with_hint(
+                            "rename into a vault/secret namespace is rejected in --system; use --global or --local",
+                        ));
+                    }
+                }
+            }
+
+            for e in &source {
+                // Exact members all begin with `{old}.`; the remainder is the key name
+                // under the section (which itself may contain dots for nested names).
+                let name = e.key.strip_prefix(&old_prefix).unwrap_or(&e.key);
+                let new_key = format!("{new}.{name}");
+                ConfigKv::add_with_conn(&txn, &new_key, &e.value, e.encrypted)
+                    .await
+                    .map_err(|err| {
+                        config_write_cli_error(format!("failed to write '{new_key}': {err}"))
+                    })?;
+            }
+            let mut old_keys: Vec<String> = source.iter().map(|e| e.key.clone()).collect();
+            old_keys.sort();
+            old_keys.dedup();
+            for key in &old_keys {
+                ConfigKv::unset_all_with_conn(&txn, key)
+                    .await
+                    .map_err(|err| {
+                        config_write_cli_error(format!("failed to remove '{key}': {err}"))
+                    })?;
+            }
+            txn.commit().await.map_err(|e| {
+                config_write_cli_error(format!("failed to commit config transaction: {e}"))
+            })?;
+            old_keys
+        }
+    };
 
     if output.is_json() {
         emit_json_data(
@@ -4406,6 +5550,10 @@ async fn handle_import(scope: ConfigScope, output: &OutputConfig) -> CliResult<(
     let summary = import_git_config(scope).await.map_err(|e| {
         if e.contains("core.objectformat cannot be changed") {
             core_objectformat_mutation_error("config import")
+        } else if e.starts_with("fatal: invalid value for 'extensions.")
+            || e.starts_with("fatal: extensions.objectformat ")
+        {
+            CliError::from_legacy_string(e).with_stable_code(StableErrorCode::RepoCorrupt)
         } else if let Some(err) = map_scoped_set_guard_error(&e, scope_name(scope), None) {
             // The shared writer guard refused to replace an existing encrypted
             // ordinary value with plaintext (or could not roll that refusal
@@ -4439,6 +5587,247 @@ async fn handle_import(scope: ConfigScope, output: &OutputConfig) -> CliResult<(
     Ok(())
 }
 
+/// Render, edit, validate, and apply a scope's config through `$GIT_EDITOR`
+/// (falling back to `core.editor`, `$VISUAL`, `$EDITOR`, then `vi`).
+async fn handle_edit(scope: ConfigScope, _output: &OutputConfig) -> CliResult<()> {
+    use std::{io::Write as _, process::Command};
+
+    let entries = match ScopedConfig::list_all(scope).await {
+        Ok(entries) => entries,
+        // Git treats an absent global config file as empty for `--edit`.
+        Err(error) if error.contains("NOT_FOUND") || error.contains("No such file") => Vec::new(),
+        Err(error) => return Err(CliError::from_legacy_string(error)),
+    };
+    let entries: Vec<ConfigKvEntry> = entries
+        .into_iter()
+        .filter(|entry| !is_upgrade_namespace_key(&entry.key))
+        .collect();
+    let original_text = render_edit_text(&entries);
+
+    let mut temp = tempfile::Builder::new()
+        .prefix("libra-config-edit-")
+        .suffix(".cfg")
+        .tempfile()
+        .map_err(|error| {
+            CliError::fatal(format!("failed to create temporary config file: {error}"))
+                .with_stable_code(StableErrorCode::IoWriteFailed)
+        })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        temp.as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o600))
+            .map_err(|error| {
+                CliError::fatal(format!(
+                    "failed to set temporary config file permissions: {error}"
+                ))
+                .with_stable_code(StableErrorCode::IoWriteFailed)
+            })?;
+    }
+    temp.write_all(original_text.as_bytes()).map_err(|error| {
+        CliError::fatal(format!("failed to write temporary config file: {error}"))
+            .with_stable_code(StableErrorCode::IoWriteFailed)
+    })?;
+    temp.flush().map_err(|error| {
+        CliError::fatal(format!("failed to write temporary config file: {error}"))
+            .with_stable_code(StableErrorCode::IoWriteFailed)
+    })?;
+
+    let path = temp.path().to_path_buf();
+    let editor = ScopedConfig::get(scope, "core.editor")
+        .await
+        .ok()
+        .flatten()
+        .map(|entry| entry.value)
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| std::env::var("GIT_EDITOR").ok().filter(|v| !v.is_empty()))
+        .or_else(|| std::env::var("VISUAL").ok().filter(|v| !v.is_empty()))
+        .or_else(|| std::env::var("EDITOR").ok().filter(|v| !v.is_empty()))
+        .unwrap_or_else(|| "vi".to_string());
+    let status = Command::new("sh")
+        .arg("-c")
+        .arg(format!(
+            "{} {}",
+            editor,
+            shell_quote(&path.to_string_lossy())
+        ))
+        .status()
+        .map_err(|error| {
+            CliError::fatal(format!("failed to launch editor '{editor}': {error}"))
+                .with_stable_code(StableErrorCode::IoWriteFailed)
+        })?;
+    if !status.success() {
+        return Err(
+            CliError::fatal(format!("editor '{editor}' exited with status {status}"))
+                .with_stable_code(StableErrorCode::IoWriteFailed),
+        );
+    }
+
+    let edited = std::fs::read_to_string(&path).map_err(|error| {
+        CliError::fatal(format!("failed to read edited config: {error}"))
+            .with_stable_code(StableErrorCode::IoReadFailed)
+    })?;
+    let parsed = match parse_strict_git_config_text(&edited).and_then(|parsed| {
+        if let Some((key, _)) = parsed.iter().find(|(key, _)| is_upgrade_namespace_key(key)) {
+            return Err(format!(
+                "upgrade.* entries are reserved and cannot be edited: {key}"
+            ));
+        }
+        Ok(parsed)
+    }) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            // Keep the temp file so the user's edits are not lost.
+            let (_file, kept_path) = temp.keep().map_err(|keep_error| {
+                CliError::fatal(format!(
+                    "failed to preserve temporary config file: {}",
+                    keep_error.error
+                ))
+                .with_stable_code(StableErrorCode::IoWriteFailed)
+            })?;
+            return Err(CliError::failure(format!(
+                "failed to parse edited config: {error}; edits kept at {}",
+                kept_path.display()
+            ))
+            .with_stable_code(StableErrorCode::CliInvalidArguments)
+            .with_exit_code(1));
+        }
+    };
+
+    apply_edited_config(scope, &entries, &parsed).await?;
+    drop(temp);
+    Ok(())
+}
+
+fn render_edit_text(entries: &[ConfigKvEntry]) -> String {
+    use crate::internal::config_file::write::quote_value;
+    let mut out = String::new();
+    let mut current_section: Option<String> = None;
+    for entry in entries {
+        let (section, variable) = match entry.key.rsplit_once('.') {
+            Some((section, variable)) => (section, variable),
+            None => (entry.key.as_str(), entry.key.as_str()),
+        };
+        if current_section.as_deref() != Some(section) {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            match section.split_once('.') {
+                Some((head, sub)) => out.push_str(&format!("[{head} \"{sub}\"]\n")),
+                None => out.push_str(&format!("[{section}]\n")),
+            }
+            current_section = Some(section.to_string());
+        }
+        if entry.encrypted {
+            out.push_str(&format!("\t# {variable} = <REDACTED> (read-only)\n"));
+        } else {
+            out.push_str(&format!("\t{variable} = {}\n", quote_value(&entry.value)));
+        }
+    }
+    out
+}
+
+fn parse_strict_git_config_text(text: &str) -> Result<Vec<(String, String)>, String> {
+    let mut entries = Vec::new();
+    let mut section = String::new();
+    for (index, raw) in text.lines().enumerate() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix('[') {
+            let Some(inner) = rest.split_once(']').map(|(inner, _)| inner) else {
+                return Err(format!("line {}: unterminated section header", index + 1));
+            };
+            if inner.trim().is_empty() {
+                return Err(format!("line {}: empty section header", index + 1));
+            }
+            section = parse_ini_section(inner);
+            continue;
+        }
+        let Some((name, value)) = line.split_once('=') else {
+            return Err(format!("line {}: expected 'key = value'", index + 1));
+        };
+        if section.is_empty() {
+            return Err(format!(
+                "line {}: key outside a section: {}",
+                index + 1,
+                name.trim()
+            ));
+        }
+        if name.trim().is_empty() {
+            return Err(format!("line {}: empty key", index + 1));
+        }
+        entries.push((
+            format!("{}.{}", section, name.trim().to_ascii_lowercase()),
+            unquote_ini_value(value.trim()),
+        ));
+    }
+    Ok(entries)
+}
+
+async fn apply_edited_config(
+    scope: ConfigScope,
+    original: &[ConfigKvEntry],
+    edited: &[(String, String)],
+) -> CliResult<()> {
+    use std::collections::BTreeMap;
+
+    let mut old_values: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut old_encrypted: BTreeMap<String, bool> = BTreeMap::new();
+    for entry in original {
+        old_values
+            .entry(entry.key.clone())
+            .or_default()
+            .push(entry.value.clone());
+        old_encrypted.insert(entry.key.clone(), entry.encrypted);
+    }
+    for (key, value) in edited {
+        validate_extension_write(scope, key, value).await?;
+    }
+    let mut new_values: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (key, value) in edited {
+        new_values
+            .entry(key.clone())
+            .or_default()
+            .push(value.clone());
+    }
+    for key in old_values.keys() {
+        if old_encrypted.get(key) == Some(&true) {
+            continue;
+        }
+        if !new_values.contains_key(key) {
+            ScopedConfig::unset_all(scope, key)
+                .await
+                .map_err(CliError::from_legacy_string)?;
+        }
+    }
+    for (key, values) in new_values {
+        if old_values.get(&key) == Some(&values) {
+            continue;
+        }
+        if old_encrypted.get(&key) == Some(&true) {
+            return Err(CliError::command_usage(format!(
+                "encrypted config entry '{key}' is read-only in config edit"
+            ))
+            .with_stable_code(StableErrorCode::CliInvalidArguments));
+        }
+        ScopedConfig::unset_all(scope, &key)
+            .await
+            .map_err(CliError::from_legacy_string)?;
+        for value in values {
+            ScopedConfig::add(scope, &key, &value, false)
+                .await
+                .map_err(CliError::from_legacy_string)?;
+        }
+    }
+    Ok(())
+}
+
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
 async fn handle_path(scope: ConfigScope, output: &OutputConfig) -> CliResult<()> {
     let path = match scope {
         ConfigScope::Local => {
@@ -4447,14 +5836,42 @@ async fn handle_path(scope: ConfigScope, output: &OutputConfig) -> CliResult<()>
                     "error: not a libra repository (or any parent up to /)\n\nhint: use --global to read/write user-level config without a repository\nhint: use libra init to create a repository here",
                 )
             })?;
-            storage.join(DATABASE)
+            match crate::storage::runtime::detect_repo_backend(&storage) {
+                Ok(crate::storage::StorageBackendKind::Redb) => {
+                    #[cfg(feature = "storage-redb")]
+                    {
+                        crate::storage::runtime::resolve_repo_git_redb_path(&storage)
+                            .unwrap_or_else(|_| storage.join(DATABASE))
+                    }
+                    #[cfg(not(feature = "storage-redb"))]
+                    {
+                        storage.join(DATABASE)
+                    }
+                }
+                Ok(crate::storage::StorageBackendKind::Sqlite) | Err(_) => storage.join(DATABASE),
+            }
         }
-        ConfigScope::Global | ConfigScope::System => scope.get_config_path().ok_or_else(|| {
-            CliError::from_legacy_string(format!(
-                "error: could not determine {} config path",
-                scope_name(scope)
-            ))
-        })?,
+        ConfigScope::Global | ConfigScope::System | ConfigScope::Worktree => {
+            let configured = scope.get_config_path().ok_or_else(|| {
+                CliError::from_legacy_string(format!(
+                    "error: could not determine {} config path",
+                    scope_name(scope)
+                ))
+            })?;
+            if let Some(scope_dir) = configured.parent()
+                && let Ok(crate::storage::config_store::ConfigScopeAuthority::Manifest {
+                    db_path,
+                    ..
+                }) = crate::storage::config_store::inspect_config_scope_authority(
+                    scope_dir,
+                    scope.database_role(),
+                )
+            {
+                db_path
+            } else {
+                configured
+            }
+        }
     };
 
     let exists = path.exists();
@@ -4769,14 +6186,41 @@ fn unix_timestamp_secs() -> String {
         .unwrap_or_default()
 }
 
-async fn resolve_gpg_program(scope: ConfigScope) -> String {
-    ScopedConfig::get(scope, "gpg.program")
-        .await
-        .ok()
-        .flatten()
-        .map(|e| e.value)
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| "gpg".to_string())
+/// Resolve `gpg.program` via strict `-c` → local → global → system cascade
+/// (`CS-03f`).
+///
+/// - Returns `Ok(None)` when unset (or blank) across all scopes.
+/// - Propagates config read/decryption errors instead of silently falling back
+///   to `"gpg"`.
+/// - Expands a leading `~/` against `$HOME`; bare program names without path
+///   separators are returned verbatim so process execution searches `$PATH`.
+pub(crate) async fn resolve_gpg_program() -> anyhow::Result<Option<String>> {
+    let raw = crate::internal::config::read_cascaded_config_value_strict(
+        crate::internal::config::LocalIdentityTarget::CurrentRepo,
+        "gpg.program",
+    )
+    .await?;
+    let Some(value) = raw else {
+        return Ok(None);
+    };
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(expand_home_tilde(trimmed)))
+}
+
+/// Expand a leading `~/` against `$HOME` (if set and non-empty), leaving bare
+/// names and other paths untouched.
+pub(crate) fn expand_home_tilde(value: &str) -> String {
+    if let Some(rest) = value.strip_prefix("~/")
+        && let Ok(home) = std::env::var("HOME")
+        && !home.is_empty()
+    {
+        let home = home.trim_end_matches('/');
+        return format!("{home}/{rest}");
+    }
+    value.to_string()
 }
 
 fn resolve_gnupghome() -> CliResult<Option<std::path::PathBuf>> {
@@ -4864,7 +6308,10 @@ fn acquire_passphrase(
 
 async fn handle_import_gpg_key_list(scope: ConfigScope, output: &OutputConfig) -> CliResult<()> {
     reject_non_local_scope(scope, "import-gpg-key")?;
-    let gpg_program = resolve_gpg_program(scope).await;
+    let gpg_program = resolve_gpg_program()
+        .await
+        .map_err(|e| gpg_io_error(format!("failed to read gpg.program configuration: {e}")))?
+        .unwrap_or_else(|| "gpg".to_string());
     let gnupghome = resolve_gnupghome()?;
     let (version, candidates) = discover_gpg_secret_keys(&gpg_program, gnupghome.as_deref())
         .await
@@ -4929,7 +6376,12 @@ async fn handle_import_gpg_key(
             ))
         })?,
         None => {
-            let gpg_program = resolve_gpg_program(scope).await;
+            let gpg_program = resolve_gpg_program()
+                .await
+                .map_err(|e| {
+                    gpg_io_error(format!("failed to read gpg.program configuration: {e}"))
+                })?
+                .unwrap_or_else(|| "gpg".to_string());
             let gnupghome = resolve_gnupghome()?;
             let (version, candidates) = discover_gpg_secret_keys(&gpg_program, gnupghome.as_deref())
                 .await
@@ -5215,6 +6667,7 @@ async fn import_git_config(scope: ConfigScope) -> Result<ConfigImportSummary, St
         ConfigScope::Local => "--local",
         ConfigScope::Global => "--global",
         ConfigScope::System => "--system",
+        ConfigScope::Worktree => "--worktree",
     };
 
     let mut git_args = vec!["config", git_flag, "--list", "-z"];
@@ -5299,6 +6752,13 @@ async fn import_git_config(scope: ConfigScope) -> Result<ConfigImportSummary, St
             "core.objectformat cannot be changed after init; refuse importing a Git config that sets it"
                 .to_string(),
         );
+    }
+
+    // GIC-16 (#948): validate extension writes before mutating the store.
+    for (key, value) in &all_entries {
+        if let Err(err) = validate_extension_write(scope, key, value).await {
+            return Err(format!("fatal: {}", err.message()));
+        }
     }
 
     // Process entries
@@ -5391,7 +6851,7 @@ async fn import_git_config(scope: ConfigScope) -> Result<ConfigImportSummary, St
     }
     if ignored_reserved > 0 {
         emit_warning(format!(
-            "ignored {ignored_reserved} reserved upgrade.* entries (manage the upgrade mode with: libra config set --global upgrade.mode <auto|manual|off>)"
+            "ignored {ignored_reserved} reserved upgrade.* entries (manage upgrade settings with: libra config set --global upgrade.mode <auto|manual|off> | upgrade.channel <stable|beta>)"
         ));
     }
 
@@ -5412,7 +6872,11 @@ async fn import_git_config(scope: ConfigScope) -> Result<ConfigImportSummary, St
 
 async fn get_cascaded(key: &str) -> Result<Option<(ConfigKvEntry, ConfigScope)>, String> {
     for scope in ConfigScope::CASCADE_ORDER {
-        if scope != ConfigScope::Local {
+        if scope == ConfigScope::Local {
+            if crate::utils::util::try_get_storage_path(None).is_err() {
+                continue;
+            }
+        } else {
             let Some(path) = scope.get_config_path() else {
                 continue;
             };
@@ -5435,7 +6899,11 @@ async fn get_cascaded(key: &str) -> Result<Option<(ConfigKvEntry, ConfigScope)>,
 async fn get_all_cascaded(key: &str) -> Result<Vec<(ConfigKvEntry, ConfigScope)>, String> {
     let mut out = Vec::new();
     for scope in ConfigScope::CASCADE_ORDER {
-        if scope != ConfigScope::Local {
+        if scope == ConfigScope::Local {
+            if crate::utils::util::try_get_storage_path(None).is_err() {
+                continue;
+            }
+        } else {
             let Some(path) = scope.get_config_path() else {
                 continue;
             };
@@ -5468,6 +6936,10 @@ fn should_skip_config_scope_read_error(scope: ConfigScope, error: &str) -> bool 
                 || error.starts_with("NOT_FOUND:")
         }
         ConfigScope::System => true,
+        ConfigScope::Worktree => {
+            error.contains("is newer than this Libra binary supports")
+                || error.starts_with("NOT_FOUND:")
+        }
         ConfigScope::Local => false,
     }
 }
@@ -5476,16 +6948,98 @@ fn should_skip_config_scope_read_error(scope: ConfigScope, error: &str) -> bool 
 // Output helpers
 // ─────────────────────────────────────────────────────────────────────────────
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ResolvedGetOrigin {
+    Command(Option<PathBuf>),
+    Scope(ConfigScope),
+}
+
+impl ResolvedGetOrigin {
+    fn scope_label(&self) -> &'static str {
+        match self {
+            Self::Command(_) => "command",
+            Self::Scope(scope) => scope_name(*scope),
+        }
+    }
+
+    fn origin_label(&self) -> String {
+        match self {
+            Self::Command(Some(path)) => format!("file:{}", quote_origin_path(path)),
+            Self::Command(None) => "command line:".to_string(),
+            Self::Scope(scope) => read_record_prefix(*scope, true, false, false),
+        }
+    }
+
+    fn record_prefix(&self, show_origin: bool, show_scope: bool, null: bool) -> String {
+        match self {
+            Self::Command(origin_path) => {
+                let origin_owned = match origin_path {
+                    Some(path) => format!("file:{}", quote_origin_path(path)),
+                    None => "command line:".to_string(),
+                };
+                format_scope_origin_prefix(
+                    Some("command"),
+                    Some(origin_owned.as_str()),
+                    show_scope,
+                    show_origin,
+                    null,
+                )
+            }
+            Self::Scope(scope) => read_record_prefix(*scope, show_origin, show_scope, null),
+        }
+    }
+}
+
+fn has_active_cli_config_overrides() -> bool {
+    crate::internal::config::current_cli_config_overrides()
+        .is_some_and(|overrides| !overrides.is_empty())
+}
+
+/// Pre-preflight guard validating `config` CLI syntax before repository
+/// discovery, scope resolution, or command dispatch.
+///
+/// Historically rejected `DEFER-CFG-02` combinations (`-c` with `--file`,
+/// `--get-all`, `--get-regexp`, `value-pattern`, `--list`); those combinations
+/// are now supported directly (`GIC-02` / `#557`).
+pub fn reject_unsupported_cli_config_overrides_preflight(args: &ConfigArgs) -> CliResult<()> {
+    if is_schema_doctor_request(args) {
+        validate_schema_doctor_args(args)?;
+    }
+    upgrade_namespace_raw_preflight(args)?;
+    let cmd = resolve_command(args)?;
+    reject_unsupported_cli_config_overrides_for_cmd(args, &cmd)
+}
+
+fn reject_unsupported_cli_config_overrides(
+    args: &ConfigArgs,
+    cmd: &ResolvedCommand,
+) -> CliResult<()> {
+    if !has_active_cli_config_overrides() {
+        return Ok(());
+    }
+    reject_unsupported_cli_config_overrides_for_cmd(args, cmd)
+}
+
+fn reject_unsupported_cli_config_overrides_for_cmd(
+    _args: &ConfigArgs,
+    _cmd: &ResolvedCommand,
+) -> CliResult<()> {
+    Ok(())
+}
+
 fn scope_name(scope: ConfigScope) -> &'static str {
     match scope {
         ConfigScope::Local => "local",
         ConfigScope::Global => "global",
         ConfigScope::System => "system",
+        ConfigScope::Worktree => "worktree",
     }
 }
 
 fn get_scope(args: &ConfigArgs) -> ConfigScope {
-    if args.system {
+    if args.worktree {
+        ConfigScope::Worktree
+    } else if args.system {
         ConfigScope::System
     } else if args.global {
         ConfigScope::Global
@@ -5495,7 +7049,7 @@ fn get_scope(args: &ConfigArgs) -> ConfigScope {
 }
 
 fn has_explicit_scope(args: &ConfigArgs) -> bool {
-    args.local || args.global || args.system
+    args.local || args.global || args.system || args.worktree
 }
 
 fn emit_set_ack(
@@ -5607,6 +7161,784 @@ mod args_tests {
     fn git_compat_list_flag() {
         let args = ConfigArgs::try_parse_from(["config", "-l"]).unwrap();
         assert!(args.list);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+
+    use super::*;
+
+    async fn run_file_config(file: &Path, extra: &[&str]) -> CliResult<()> {
+        let file_str = file.to_string_lossy().into_owned();
+        let mut argv = vec!["config".to_string(), "--file".to_string(), file_str];
+        argv.extend(extra.iter().map(|s| (*s).to_string()));
+        let args =
+            ConfigArgs::try_parse_from(argv).map_err(|e| CliError::parse_usage(e.to_string()))?;
+        execute_safe(args, &OutputConfig::default()).await
+    }
+
+    fn read_file_values(file: &Path, key: &str) -> Vec<String> {
+        let text = std::fs::read_to_string(file).unwrap_or_default();
+        parse_git_config_text(&text)
+            .into_iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case(key))
+            .map(|(_, v)| v)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn set_value_accepts_triple_dash_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("config");
+        run_file_config(&cfg, &["x.y", "---weird"])
+            .await
+            .expect("triple-dash value must be accepted");
+    }
+
+    #[tokio::test]
+    async fn get_value_returns_triple_dash_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("config");
+        run_file_config(&cfg, &["x.y", "---weird"]).await.unwrap();
+        assert_eq!(read_file_values(&cfg, "x.y"), vec!["---weird"]);
+    }
+
+    #[tokio::test]
+    async fn set_value_accepts_equals_form_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("config");
+        run_file_config(&cfg, &["x.y", "--log=3"])
+            .await
+            .expect("equals-form hyphen value must be accepted");
+    }
+
+    #[tokio::test]
+    async fn get_value_returns_equals_form_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("config");
+        run_file_config(&cfg, &["x.y", "--log=3"]).await.unwrap();
+        assert_eq!(read_file_values(&cfg, "x.y"), vec!["--log=3"]);
+    }
+
+    #[tokio::test]
+    async fn set_value_accepts_short_option_like_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("config");
+        run_file_config(&cfg, &["x.y", "-x"])
+            .await
+            .expect("short-option-like hyphen value must be accepted");
+    }
+
+    #[tokio::test]
+    async fn get_value_returns_short_option_like_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("config");
+        run_file_config(&cfg, &["x.y", "-x"]).await.unwrap();
+        assert_eq!(read_file_values(&cfg, "x.y"), vec!["-x"]);
+    }
+
+    #[tokio::test]
+    async fn set_value_accepts_empty_string() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("config");
+        run_file_config(&cfg, &["x.y", ""])
+            .await
+            .expect("empty value must be accepted");
+    }
+
+    #[tokio::test]
+    async fn get_value_returns_empty_string() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("config");
+        run_file_config(&cfg, &["x.y", ""]).await.unwrap();
+        assert_eq!(read_file_values(&cfg, "x.y"), vec![""]);
+    }
+
+    #[tokio::test]
+    async fn add_value_accepts_hyphen_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("config");
+        run_file_config(&cfg, &["--add", "x.y", "first"])
+            .await
+            .unwrap();
+        run_file_config(&cfg, &["--add", "x.y", "--no-ff"])
+            .await
+            .expect("--add must accept hyphen value");
+    }
+
+    #[tokio::test]
+    async fn get_all_value_contains_added_hyphen_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("config");
+        run_file_config(&cfg, &["--add", "x.y", "first"])
+            .await
+            .unwrap();
+        run_file_config(&cfg, &["--add", "x.y", "--no-ff"])
+            .await
+            .unwrap();
+        assert_eq!(read_file_values(&cfg, "x.y"), vec!["first", "--no-ff"]);
+    }
+
+    #[tokio::test]
+    async fn replace_all_value_accepts_hyphen_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("config");
+        run_file_config(&cfg, &["--add", "x.y", "first"])
+            .await
+            .unwrap();
+        run_file_config(&cfg, &["--add", "x.y", "second"])
+            .await
+            .unwrap();
+        run_file_config(&cfg, &["--replace-all", "x.y", "--no-ff"])
+            .await
+            .expect("--replace-all must accept hyphen value");
+    }
+
+    #[tokio::test]
+    async fn get_all_value_only_has_replaced_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("config");
+        run_file_config(&cfg, &["--add", "x.y", "first"])
+            .await
+            .unwrap();
+        run_file_config(&cfg, &["--add", "x.y", "second"])
+            .await
+            .unwrap();
+        run_file_config(&cfg, &["--replace-all", "x.y", "--no-ff"])
+            .await
+            .unwrap();
+        assert_eq!(read_file_values(&cfg, "x.y"), vec!["--no-ff"]);
+    }
+
+    #[test]
+    fn unknown_flag_without_key_is_still_rejected() {
+        let err = ConfigArgs::try_parse_from(["config", "--bogus-flag"])
+            .expect_err("unknown flag before key must be rejected");
+        assert_eq!(err.kind(), clap::error::ErrorKind::UnknownArgument);
+    }
+
+    #[test]
+    fn unknown_flag_without_key_reports_cli_arguments_code() {
+        let err = ConfigArgs::try_parse_from(["config", "--bogus-flag"])
+            .expect_err("unknown flag before key must be rejected");
+        let cli_err = CliError::parse_usage(err.to_string());
+        assert_eq!(cli_err.stable_code(), StableErrorCode::CliInvalidArguments);
+        assert_eq!(cli_err.stable_code().as_str(), "LBR-CLI-002");
+    }
+
+    #[cfg(feature = "storage-redb")]
+    #[tokio::test]
+    #[serial_test::serial(cwd, env)]
+    async fn redb_repo_global_system_config_doctor_and_repair() {
+        use crate::{
+            command::init,
+            storage::{
+                StorageBackendKind,
+                config_store::{
+                    CONFIG_FORMAT_MANIFEST_FILE, CONFIG_REDB_FILE_NAME, CONFIG_SQLITE_FILE_NAME,
+                    is_config_sqlite_tombstone_sentinel, read_config_format_manifest,
+                },
+            },
+            utils::test::ChangeDirGuard,
+        };
+
+        struct EnvGuard(Vec<(&'static str, Option<std::ffi::OsString>)>);
+        impl EnvGuard {
+            fn set(pairs: &[(&'static str, Option<&Path>)]) -> Self {
+                let mut prev = Vec::new();
+                for &(k, v) in pairs {
+                    prev.push((k, std::env::var_os(k)));
+                    // SAFETY: serialized via #[serial_test::serial(cwd, env)].
+                    unsafe {
+                        match v {
+                            Some(p) => std::env::set_var(k, p),
+                            None => std::env::remove_var(k),
+                        }
+                    }
+                }
+                Self(prev)
+            }
+        }
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                for (k, v) in self.0.drain(..).rev() {
+                    // SAFETY: serialized via #[serial_test::serial(cwd, env)].
+                    unsafe {
+                        match v {
+                            Some(val) => std::env::set_var(k, val),
+                            None => std::env::remove_var(k),
+                        }
+                    }
+                }
+            }
+        }
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let output = OutputConfig {
+            pager: false,
+            quiet: true,
+            ..OutputConfig::default()
+        };
+
+        // 1. AC1: Repo config read/write/remove-section/rename-section on pure-redb repo.
+        let repo_dir = tmp.path().join("cfg-repo-redb");
+        std::fs::create_dir_all(&repo_dir).expect("mkdir repo");
+        init::execute_safe(
+            init::InitArgs::try_parse_from([
+                "init",
+                "-q",
+                "-b",
+                "main",
+                repo_dir.to_string_lossy().as_ref(),
+            ])
+            .expect("parse init"),
+            &output,
+        )
+        .await
+        .expect("init redb repo");
+
+        let global_dir = tmp.path().join("global-redb");
+        let system_dir = tmp.path().join("system-redb");
+        let global_db = global_dir.join(CONFIG_SQLITE_FILE_NAME);
+        let system_db = system_dir.join(CONFIG_SQLITE_FILE_NAME);
+        let _env = EnvGuard::set(&[
+            ("LIBRA_CONFIG_GLOBAL_DB", Some(&global_db)),
+            ("LIBRA_CONFIG_SYSTEM_DB", Some(&system_db)),
+        ]);
+        let _cwd = ChangeDirGuard::new(&repo_dir);
+
+        execute_safe(
+            ConfigArgs::try_parse_from(["config", "set", "custom.alpha", "v1"])
+                .expect("parse local set"),
+            &output,
+        )
+        .await
+        .expect("local set on redb");
+        let got_local = ScopedConfig::get(ConfigScope::Local, "custom.alpha")
+            .await
+            .expect("local get")
+            .expect("local entry");
+        assert_eq!(got_local.value, "v1");
+
+        execute_safe(
+            ConfigArgs::try_parse_from(["config", "rename-section", "custom", "renamed"])
+                .expect("parse rename-section"),
+            &output,
+        )
+        .await
+        .expect("rename-section on redb");
+        assert_eq!(
+            ScopedConfig::get(ConfigScope::Local, "renamed.alpha")
+                .await
+                .expect("get renamed")
+                .expect("renamed entry")
+                .value,
+            "v1"
+        );
+        execute_safe(
+            ConfigArgs::try_parse_from(["config", "remove-section", "renamed"])
+                .expect("parse remove-section"),
+            &output,
+        )
+        .await
+        .expect("remove-section on redb");
+        assert!(
+            ScopedConfig::get(ConfigScope::Local, "renamed.alpha")
+                .await
+                .expect("get after remove")
+                .is_none()
+        );
+        assert!(
+            !repo_dir.join(".libra/libra.db").exists(),
+            "repo config on Redb must never create .libra/libra.db"
+        );
+
+        // 2. AC2: Global config on Redb runtime (ADR-RB-02 #2 branch B) + doctor + repair refusal.
+        execute_safe(
+            ConfigArgs::try_parse_from(["config", "set", "--global", "user.name", "Redb Global"])
+                .expect("parse global set"),
+            &output,
+        )
+        .await
+        .expect("global set on redb");
+        assert!(global_dir.join(CONFIG_REDB_FILE_NAME).is_file());
+        assert!(global_dir.join(CONFIG_FORMAT_MANIFEST_FILE).is_file());
+        assert!(
+            is_config_sqlite_tombstone_sentinel(&global_db)
+                .expect("check global tombstone sentinel")
+        );
+        let g_manifest = read_config_format_manifest(&global_dir, DatabaseRole::GlobalConfig)
+            .expect("read global manifest")
+            .expect("global manifest present");
+        assert_eq!(g_manifest.backend, StorageBackendKind::Redb);
+        assert!(g_manifest.finalized);
+        assert!(g_manifest.legacy_sqlite_tombstone);
+        assert_eq!(
+            ScopedConfig::get(ConfigScope::Global, "user.name")
+                .await
+                .expect("global get")
+                .expect("global entry")
+                .value,
+            "Redb Global"
+        );
+
+        // `config doctor --global-schema` succeeds on finalized Redb global config.
+        execute_safe(
+            ConfigArgs::try_parse_from(["config", "doctor", "--global-schema"])
+                .expect("parse config doctor"),
+            &output,
+        )
+        .await
+        .expect("config doctor on redb global scope");
+
+        // `config repair --global-schema --confirm <path>` refuses Redb global scope cleanly.
+        let canonical_global = std::fs::canonicalize(&global_db).expect("canonical global");
+        let repair_err = repair::execute(&canonical_global, &output).await;
+        assert!(
+            repair_err.is_err(),
+            "SQLite schema repair must refuse finalized redb global scope"
+        );
+
+        // Unmigrated legacy SQLite global `config.db` must be rejected fail-closed on Redb runtime.
+        let legacy_global_dir = tmp.path().join("legacy-global");
+        std::fs::create_dir_all(&legacy_global_dir).expect("mkdir legacy global");
+        let legacy_global_db = legacy_global_dir.join(CONFIG_SQLITE_FILE_NAME);
+        std::fs::write(&legacy_global_db, b"SQLite format 3\0legacy-bytes")
+            .expect("write synthetic legacy sqlite");
+        {
+            let _legacy_env = EnvGuard::set(&[("LIBRA_CONFIG_GLOBAL_DB", Some(&legacy_global_db))]);
+            let set_res = execute_safe(
+                ConfigArgs::try_parse_from(["config", "set", "--global", "user.name", "Denied"])
+                    .expect("parse legacy global set"),
+                &output,
+            )
+            .await;
+            assert!(
+                set_res.is_err(),
+                "Redb runtime must refuse writing over unmigrated legacy global config.db"
+            );
+            assert!(
+                !legacy_global_dir.join(CONFIG_REDB_FILE_NAME).exists(),
+                "must never create competing config.redb alongside legacy global config.db"
+            );
+        }
+
+        // 3. AC3: System config on Redb runtime (ADR-RB-02 #2 branch B).
+        execute_safe(
+            ConfigArgs::try_parse_from(["config", "set", "--system", "core.editor", "vim"])
+                .expect("parse system set"),
+            &output,
+        )
+        .await
+        .expect("system set on redb");
+        assert!(system_dir.join(CONFIG_REDB_FILE_NAME).is_file());
+        assert!(
+            is_config_sqlite_tombstone_sentinel(&system_db)
+                .expect("check system tombstone sentinel")
+        );
+        let s_manifest = read_config_format_manifest(&system_dir, DatabaseRole::SystemConfig)
+            .expect("read system manifest")
+            .expect("system manifest present");
+        assert_eq!(s_manifest.backend, StorageBackendKind::Redb);
+        assert!(s_manifest.finalized);
+        assert!(s_manifest.legacy_sqlite_tombstone);
+        assert_eq!(
+            ScopedConfig::get(ConfigScope::System, "core.editor")
+                .await
+                .expect("system get")
+                .expect("system entry")
+                .value,
+            "vim"
+        );
+
+        let legacy_system_dir = tmp.path().join("legacy-system");
+        std::fs::create_dir_all(&legacy_system_dir).expect("mkdir legacy system");
+        let legacy_system_db = legacy_system_dir.join(CONFIG_SQLITE_FILE_NAME);
+        std::fs::write(&legacy_system_db, b"SQLite format 3\0legacy-bytes")
+            .expect("write synthetic legacy system sqlite");
+        {
+            let _legacy_env = EnvGuard::set(&[("LIBRA_CONFIG_SYSTEM_DB", Some(&legacy_system_db))]);
+            let set_res = execute_safe(
+                ConfigArgs::try_parse_from(["config", "set", "--system", "core.editor", "nano"])
+                    .expect("parse legacy system set"),
+                &output,
+            )
+            .await;
+            assert!(
+                set_res.is_err(),
+                "Redb runtime must refuse writing over unmigrated legacy system config.db"
+            );
+            assert!(
+                !legacy_system_dir.join(CONFIG_REDB_FILE_NAME).exists(),
+                "must never create competing config.redb alongside legacy system config.db"
+            );
+        }
+    }
+
+    #[cfg(all(feature = "storage-sqlite", feature = "storage-redb"))]
+    #[tokio::test]
+    #[serial_test::serial(cwd, env)]
+    async fn dual_feature_global_system_config_cli_runtime_dispatch() {
+        use crate::storage::{
+            StorageBackendKind,
+            config_store::{
+                CONFIG_FORMAT_MANIFEST_FILE, CONFIG_MIGRATION_LOCK_FILE, CONFIG_REDB_FILE_NAME,
+                CONFIG_SQLITE_FILE_NAME, read_config_format_manifest,
+            },
+            sqlite::SqliteConfigStore,
+        };
+
+        struct EnvGuard(Vec<(&'static str, Option<std::ffi::OsString>)>);
+        impl EnvGuard {
+            fn set(pairs: &[(&'static str, Option<&str>)]) -> Self {
+                let mut prev = Vec::new();
+                for &(k, v) in pairs {
+                    prev.push((k, std::env::var_os(k)));
+                    // SAFETY: serialized via #[serial_test::serial(cwd, env)].
+                    unsafe {
+                        match v {
+                            Some(val) => std::env::set_var(k, val),
+                            None => std::env::remove_var(k),
+                        }
+                    }
+                }
+                Self(prev)
+            }
+        }
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                for (k, v) in self.0.drain(..).rev() {
+                    // SAFETY: serialized via #[serial_test::serial(cwd, env)].
+                    unsafe {
+                        match v {
+                            Some(val) => std::env::set_var(k, val),
+                            None => std::env::remove_var(k),
+                        }
+                    }
+                }
+            }
+        }
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let output = OutputConfig {
+            pager: false,
+            quiet: true,
+            ..OutputConfig::default()
+        };
+
+        // Ensure Sqlite runtime is active even after RB-33 switches compiled_default().
+        let backend_override = if crate::storage::backend::REDB_RUNTIME_UNLOCKED {
+            Some("sqlite")
+        } else {
+            None
+        };
+
+        // AC1: Existing Global SQLite config.db read/write via config-migration.lock, never creates config.redb.
+        let g_existing_dir = tmp.path().join("global-existing");
+        std::fs::create_dir_all(&g_existing_dir).expect("mkdir g_existing");
+        let g_existing_db = g_existing_dir.join(CONFIG_SQLITE_FILE_NAME);
+        {
+            let store = SqliteConfigStore::create(&g_existing_db, DatabaseRole::GlobalConfig)
+                .await
+                .expect("seed existing global config.db");
+            crate::storage::ConfigStore::set(&store, "user.initial", "g0", false)
+                .await
+                .expect("seed g0");
+        }
+
+        // AC2: Existing System SQLite config.db read/write via config-migration.lock, never creates config.redb.
+        let s_existing_dir = tmp.path().join("system-existing");
+        std::fs::create_dir_all(&s_existing_dir).expect("mkdir s_existing");
+        let s_existing_db = s_existing_dir.join(CONFIG_SQLITE_FILE_NAME);
+        {
+            let store = SqliteConfigStore::create(&s_existing_db, DatabaseRole::SystemConfig)
+                .await
+                .expect("seed existing system config.db");
+            crate::storage::ConfigStore::set(&store, "core.initial", "s0", false)
+                .await
+                .expect("seed s0");
+        }
+
+        {
+            let g_str = g_existing_db.to_string_lossy().into_owned();
+            let s_str = s_existing_db.to_string_lossy().into_owned();
+            let _env = EnvGuard::set(&[
+                ("LIBRA_STORAGE_BACKEND", backend_override),
+                ("LIBRA_CONFIG_GLOBAL_DB", Some(&g_str)),
+                ("LIBRA_CONFIG_SYSTEM_DB", Some(&s_str)),
+            ]);
+
+            execute_safe(
+                ConfigArgs::try_parse_from([
+                    "config",
+                    "set",
+                    "--global",
+                    "user.name",
+                    "Sqlite Global",
+                ])
+                .expect("parse set --global"),
+                &output,
+            )
+            .await
+            .expect("AC1: set --global on existing config.db");
+            assert_eq!(
+                ScopedConfig::get(ConfigScope::Global, "user.initial")
+                    .await
+                    .expect("read g0")
+                    .expect("g0 present")
+                    .value,
+                "g0"
+            );
+            assert_eq!(
+                ScopedConfig::get(ConfigScope::Global, "user.name")
+                    .await
+                    .expect("read global user.name")
+                    .expect("user.name present")
+                    .value,
+                "Sqlite Global"
+            );
+            assert!(g_existing_dir.join(CONFIG_MIGRATION_LOCK_FILE).is_file());
+            assert!(
+                !g_existing_dir.join(CONFIG_REDB_FILE_NAME).exists(),
+                "AC1: must never create config.redb"
+            );
+
+            execute_safe(
+                ConfigArgs::try_parse_from([
+                    "config",
+                    "set",
+                    "--system",
+                    "core.editor",
+                    "sqlite-vim",
+                ])
+                .expect("parse set --system"),
+                &output,
+            )
+            .await
+            .expect("AC2: set --system on existing config.db");
+            assert_eq!(
+                ScopedConfig::get(ConfigScope::System, "core.initial")
+                    .await
+                    .expect("read s0")
+                    .expect("s0 present")
+                    .value,
+                "s0"
+            );
+            assert_eq!(
+                ScopedConfig::get(ConfigScope::System, "core.editor")
+                    .await
+                    .expect("read system core.editor")
+                    .expect("core.editor present")
+                    .value,
+                "sqlite-vim"
+            );
+            assert!(s_existing_dir.join(CONFIG_MIGRATION_LOCK_FILE).is_file());
+            assert!(
+                !s_existing_dir.join(CONFIG_REDB_FILE_NAME).exists(),
+                "AC2: must never create config.redb"
+            );
+        }
+
+        // AC3 & AC4: Empty global and system directories create config.db + config-format.json(backend="sqlite", finalized=true), never config.redb.
+        let g_empty_dir = tmp.path().join("global-empty");
+        let s_empty_dir = tmp.path().join("system-empty");
+        let g_empty_db = g_empty_dir.join(CONFIG_SQLITE_FILE_NAME);
+        let s_empty_db = s_empty_dir.join(CONFIG_SQLITE_FILE_NAME);
+        {
+            let g_str = g_empty_db.to_string_lossy().into_owned();
+            let s_str = s_empty_db.to_string_lossy().into_owned();
+            let _env = EnvGuard::set(&[
+                ("LIBRA_STORAGE_BACKEND", backend_override),
+                ("LIBRA_CONFIG_GLOBAL_DB", Some(&g_str)),
+                ("LIBRA_CONFIG_SYSTEM_DB", Some(&s_str)),
+            ]);
+
+            execute_safe(
+                ConfigArgs::try_parse_from([
+                    "config",
+                    "set",
+                    "--global",
+                    "user.email",
+                    "g@example.com",
+                ])
+                .expect("parse set --global empty"),
+                &output,
+            )
+            .await
+            .expect("AC3: set --global in empty dir");
+            assert!(g_empty_db.is_file());
+            assert!(g_empty_dir.join(CONFIG_FORMAT_MANIFEST_FILE).is_file());
+            assert!(g_empty_dir.join(CONFIG_MIGRATION_LOCK_FILE).is_file());
+            assert!(!g_empty_dir.join(CONFIG_REDB_FILE_NAME).exists());
+            let gm = read_config_format_manifest(&g_empty_dir, DatabaseRole::GlobalConfig)
+                .expect("read empty global manifest")
+                .expect("global manifest created");
+            assert_eq!(gm.backend, StorageBackendKind::Sqlite);
+            assert!(gm.finalized);
+
+            execute_safe(
+                ConfigArgs::try_parse_from(["config", "set", "--system", "core.autocrlf", "false"])
+                    .expect("parse set --system empty"),
+                &output,
+            )
+            .await
+            .expect("AC4: set --system in empty dir");
+            assert!(s_empty_db.is_file());
+            assert!(s_empty_dir.join(CONFIG_FORMAT_MANIFEST_FILE).is_file());
+            assert!(s_empty_dir.join(CONFIG_MIGRATION_LOCK_FILE).is_file());
+            assert!(!s_empty_dir.join(CONFIG_REDB_FILE_NAME).exists());
+            let sm = read_config_format_manifest(&s_empty_dir, DatabaseRole::SystemConfig)
+                .expect("read empty system manifest")
+                .expect("system manifest created");
+            assert_eq!(sm.backend, StorageBackendKind::Sqlite);
+            assert!(sm.finalized);
+        }
+    }
+
+    /// CS-03f AC1–AC7 (#783 pre-req): strict `-c`/local/global/system cascade,
+    /// `~/` expansion via `$HOME`, and fail-closed error propagation on
+    /// unreadable local or global config stores.
+    #[tokio::test]
+    #[serial_test::serial(cwd, env)]
+    async fn resolve_gpg_program_contract() {
+        use crate::{
+            internal::config::{CliConfigOverrides, with_cli_config_overrides},
+            utils::test::{ChangeDirGuard, ScopedEnvVar, setup_with_new_libra_in},
+        };
+
+        let tmp = tempfile::tempdir().expect("create tempdir");
+        let repo_dir = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+        let home_dir = tmp.path().join("home");
+        std::fs::create_dir_all(&home_dir).expect("create home dir");
+        let global_db = tmp.path().join("global").join("config.db");
+        let system_db = tmp.path().join("system").join("config.db");
+
+        let _home = ScopedEnvVar::set("HOME", &home_dir);
+        let _global = ScopedEnvVar::set("LIBRA_CONFIG_GLOBAL_DB", &global_db);
+        let _system = ScopedEnvVar::set("LIBRA_CONFIG_SYSTEM_DB", &system_db);
+
+        setup_with_new_libra_in(&repo_dir).await;
+        let _cwd = ChangeDirGuard::new(&repo_dir);
+
+        // AC1: unset across local/global/system -> Ok(None).
+        assert_eq!(
+            resolve_gpg_program()
+                .await
+                .expect("AC1 unset should succeed"),
+            None,
+            "AC1: unset gpg.program across all scopes must return Ok(None)"
+        );
+
+        // AC4: system-only -> Ok(Some("s-prog")).
+        ScopedConfig::set(ConfigScope::System, "gpg.program", "s-prog", false)
+            .await
+            .expect("set system gpg.program");
+        assert_eq!(
+            resolve_gpg_program()
+                .await
+                .expect("AC4 system should succeed"),
+            Some("s-prog".to_string()),
+            "AC4: system-only gpg.program must resolve to s-prog"
+        );
+
+        // AC3: global overrides system -> Ok(Some("g-prog")).
+        ScopedConfig::set(ConfigScope::Global, "gpg.program", "g-prog", false)
+            .await
+            .expect("set global gpg.program");
+        assert_eq!(
+            resolve_gpg_program()
+                .await
+                .expect("AC3 global should succeed"),
+            Some("g-prog".to_string()),
+            "AC3: global gpg.program must override system"
+        );
+
+        // AC2: local overrides global and system -> Ok(Some("l-prog")).
+        ScopedConfig::set(ConfigScope::Local, "gpg.program", "l-prog", false)
+            .await
+            .expect("set local gpg.program");
+        assert_eq!(
+            resolve_gpg_program()
+                .await
+                .expect("AC2 local should succeed"),
+            Some("l-prog".to_string()),
+            "AC2: local gpg.program must override global and system"
+        );
+
+        // `-c gpg.program=...` overrides local/global/system (#557 strict cascade).
+        let cli_overrides = std::sync::Arc::new(
+            CliConfigOverrides::parse_all(["gpg.program=cli-prog"]).expect("parse cli override"),
+        );
+        let cli_res = with_cli_config_overrides(cli_overrides, resolve_gpg_program())
+            .await
+            .expect("-c override should succeed");
+        assert_eq!(cli_res, Some("cli-prog".to_string()));
+
+        // AC5: leading `~/` expands via `$HOME`.
+        ScopedConfig::set(ConfigScope::Local, "gpg.program", "~/bin/fake-gpg", false)
+            .await
+            .expect("set tilde gpg.program");
+        assert_eq!(
+            resolve_gpg_program()
+                .await
+                .expect("AC5 tilde expansion should succeed"),
+            Some(format!("{}/bin/fake-gpg", home_dir.display())),
+            "AC5: ~/bin/fake-gpg must expand against HOME"
+        );
+
+        // AC7: local unset + unreadable global config store -> Err (no silent fallback to system or "gpg").
+        ScopedConfig::unset_all(ConfigScope::Local, "gpg.program")
+            .await
+            .expect("unset local gpg.program");
+        let bad_global_dir = tmp.path().join("bad-global");
+        std::fs::create_dir_all(&bad_global_dir).expect("create bad-global dir");
+        let bad_global_db = bad_global_dir.join("config.db");
+        std::fs::write(&bad_global_db, b"corrupt-not-a-valid-database")
+            .expect("write corrupt global sqlite");
+        std::fs::write(
+            bad_global_dir.join("config.redb"),
+            b"corrupt-not-a-valid-database",
+        )
+        .expect("write corrupt global redb");
+        std::fs::write(
+            bad_global_dir.join("config-format.json"),
+            b"{corrupt-manifest",
+        )
+        .expect("write corrupt global manifest");
+        {
+            let _bad_global = ScopedEnvVar::set("LIBRA_CONFIG_GLOBAL_DB", &bad_global_db);
+            let err = resolve_gpg_program().await;
+            assert!(
+                err.is_err(),
+                "AC7: unreadable global config store must fail closed (got {err:?})"
+            );
+        }
+
+        // AC6: unreadable local config store -> Err.
+        let bad_local_repo = tmp.path().join("bad-local-repo");
+        let bad_libra_dir = bad_local_repo.join(".libra");
+        std::fs::create_dir_all(&bad_libra_dir).expect("create bad-local .libra");
+        std::fs::write(
+            bad_libra_dir.join("libra.db"),
+            b"corrupt-not-a-valid-database",
+        )
+        .expect("write corrupt local sqlite");
+        std::fs::write(
+            bad_libra_dir.join("storage-format.json"),
+            b"{corrupt-manifest",
+        )
+        .expect("write corrupt local manifest");
+        {
+            let _bad_cwd = ChangeDirGuard::new(&bad_local_repo);
+            let err = resolve_gpg_program().await;
+            assert!(
+                err.is_err(),
+                "AC6: unreadable local config store must fail closed (got {err:?})"
+            );
+        }
     }
 }
 

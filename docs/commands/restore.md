@@ -20,8 +20,9 @@ libra restore --pathspec-from-file <FILE> [OPTIONS]
 For new workflows, use `libra restore` directly. `libra checkout -- <path>` and `libra checkout <tree-ish> -- <path>` are accepted only as Git-compatible aliases for this path-restore behavior.
 
 A staged restore (`--staged`) removes an intent-to-add entry (`libra add -N`)
-from the index instead of leaving the empty-blob placeholder behind; the worktree
-file becomes untracked, matching Git.
+from the index instead of leaving the empty-blob placeholder behind when the
+path is absent from the source; the worktree file becomes untracked, matching
+Git. When the path exists in HEAD, restore --staged clears the intent-to-add bit when the blob comes from HEAD (including empty blobs whose OID already matches HEAD).
 
 Index entries written by a staged-only restore record the source blob's decoded
 length as their size, including blobs stored as packed deltas (the conservative
@@ -40,7 +41,7 @@ the reported restored-file list. On non-Unix platforms, volatile stat fields
 remain zeroed because creation time cannot prove that content stayed
 unchanged; the observed worktree size is retained and status compares content.
 
-Provide one or more positional pathspecs, or use `--pathspec-from-file <FILE>`; at least one source is required. When the file option is given, its contents replace any positional pathspecs, and `-` reads from stdin. The special path `.` restores all files. Pathspecs use Libra's shared Git-style matcher: plain pathspecs match a file or directory prefix, wildcard pathspecs are supported, and the high-value magic forms `:(top)`, `:/`, `:(glob)`, `:(literal)`, `:(icase)`, `:(exclude)`, `:!`, and `:^` are honored. Exclude pathspecs subtract from the positive selection, pathspec matching follows `core.ignorecase` when enabled, and wildcard-looking pathspecs also match an exact path or directory prefix with the same literal text.
+Provide one or more positional pathspecs, or use `--pathspec-from-file <FILE>`; at least one source is required. When the file option is given, its contents replace any positional pathspecs, and `-` reads from stdin. The special path `.` restores all files. Pathspecs use Libra's shared Git-style matcher: plain pathspecs match a file or directory prefix, wildcard pathspecs are supported, and the high-value magic forms `:(top)`, `:/`, `:(glob)`, `:(literal)`, `:(icase)`, `:(exclude)`, `:!`, and `:^` are honored. When `:(icase)` is used from a subdirectory without `:(top)`, the current working directory prefix remains literal and case-folding applies only to the pathspec body. Exclude pathspecs subtract from the positive selection, pathspec matching follows `core.ignorecase` when enabled, and wildcard-looking pathspecs also match an exact path or directory prefix with the same literal text.
 
 When a source commit contains files that do not exist in the current worktree, those files are created. In the default (`--no-overlay`) mode, when the current worktree contains tracked files that do not exist in the source, those files are deleted so the target matches the source exactly; with `--overlay` those source-absent tracked paths are left in place instead. The output reports both `restored_files` and `deleted_files` separately.
 
@@ -50,6 +51,14 @@ deletion. Conflict-marker rebuilds (`--merge`/`--conflict=diff3`) follow the sam
 rule when replacing a directory with a regular marker file. A non-empty
 directory is refused before any selected path is changed, so nested repository
 or user data is never recursively deleted.
+
+restore --merge rebuilds conflict stages from the per-index resolve-undo journal when its epoch still matches
+
+restore --merge does not revive stages after a later index publication
+
+restore --merge checks every matched path before it writes the index or the worktree
+
+If a matched path is a non-empty worktree directory or its resolve-undo record contains a gitlink, `restore --merge` fails before modifying the index or any matched worktree file. Once all records in the resolve-undo journal are consumed and the updated index is published, Libra removes the empty journal file; if unlinking the journal fails, the command warns on stderr (`resolve-undo journal was not removed`) and exits 0 without rolling back the completed restore.
 
 LFS-managed files are automatically downloaded from the LFS server when restoring from a commit that references LFS pointers.
 
@@ -66,11 +75,12 @@ Restored files carry the source entry's permission bits: `100755` is created exe
 
 ## Options
 
-When `core.sparseCheckout=true` this command fails closed with `LBR-UNSUPPORTED-001`: it would materialise the whole working tree instead of the sparse view (sparse cone materialisation is not implemented yet).
+When `core.sparseCheckout=true`, `libra restore` honors `.libra/info/sparse-checkout` rules, preserving `skip-worktree` bits on out-of-cone paths and materializing only in-cone entries (Wave AH `CSR2-01` / `CFP-17`).
 
 | Option | Short | Long | Description |
 |--------|-------|------|-------------|
-| Pathspec | | positional (optional with `--pathspec-from-file`) | One or more files or directories to restore. Supports shared pathspec magic. Use `.` for all files. |
+| Pathspec | | positional (optional with `--pathspec-from-file` or `-p`/`--patch`) | One or more files or directories to restore. Supports shared pathspec magic. Use `.` for all files. |
+| Patch | `-p` | `--patch` | Interactively select hunks to discard from the worktree (prompting `Discard this hunk from worktree`, supporting `y`/`n`/`q` and hunk controls) or, with `--staged`, unstage hunks from the index. Mutually exclusive with `--pathspec-from-file` (`LBR-CLI-002`, exit 129). |
 | Source | `-s` | `--source <tree-ish>` | Restore from the specified commit or tree-ish instead of the default source. When omitted, the default source depends on the mode: index for worktree restore, HEAD for staged restore. |
 | Staged | `-S` | `--staged` | Restore the index (unstage files). Defaults the source to HEAD if `--source` is not given. |
 | Worktree | `-W` | `--worktree` | Restore the working tree. This is the default when `--staged` is not given. |
@@ -79,8 +89,8 @@ When `core.sparseCheckout=true` this command fails closed with `LBR-UNSUPPORTED-
 | Merge | | `--merge` | For an unmerged path, rewrite the working tree with the conflict markers rebuilt from the index stages (`ours` from stage 2, `theirs` from stage 3), leaving the index unmerged. Libra writes whole-file `ours`/`theirs` markers (with generic `ours`/`theirs` labels) — not Git's line-level 3-way. (Note: `libra merge`/`cherry-pick` now write line-level markers via the three-way merge engine; restore's index-stage rebuild remains whole-file.) Same exclusions as `--ours`. |
 | Conflict style | | `--conflict <style>` | Implies `--merge`. `merge` (default) writes `ours`/`theirs` blocks; `diff3` also includes the `base` block (stage 1). `zdiff3` is not supported. |
 | Ignore unmerged | | `--ignore-unmerged` | Skip unmerged paths instead of erroring; the remaining paths still restore. |
-| Pathspec from file | | `--pathspec-from-file <FILE>` | Read shared-matcher pathspecs from `<FILE>` (one per line; `-` reads stdin). When given, the file contents replace any positional pathspecs (which then need not be supplied). |
-| Pathspec file NUL | | `--pathspec-file-nul` | Pathspecs read via `--pathspec-from-file` are separated by NUL, not newlines (requires `--pathspec-from-file`). |
+| Pathspec from file | | `--pathspec-from-file <FILE>` | Read shared-matcher pathspecs from `<FILE>` (one per line; `-` reads stdin). When given, the file contents replace any positional pathspecs (which then need not be supplied). `pathspec-from-file decodes C-style quotes in newline mode` (malformed quoting fails the batch before restoring any path; empty decoded entries are dropped). Input is streamed with hard limits of 16 MiB (16,777,216 bytes) and 100,000 entries; larger inputs fail closed with `LBR-IO-001` before modifying the repository. |
+| Pathspec file NUL | | `--pathspec-file-nul` | Pathspecs read via `--pathspec-from-file` are separated by NUL, not newlines (requires `--pathspec-from-file`). NUL mode does not decode C-style quotes; entries are matched literally. |
 | No progress | | `--no-progress` | Do not show a progress meter. Accepted no-op for Git parity: Libra's restore never renders a progress meter. |
 | Overlay | | `--overlay` | Restore in overlay mode: only create/update paths present in the source; tracked paths absent from the source are left alone instead of removed. Toggle pair with `--no-overlay` (last one wins). |
 | No overlay | | `--no-overlay` | Do not restore in overlay mode (the default): paths absent from the source are removed so the target matches it exactly. Toggle pair with `--overlay` (last one wins). |
@@ -149,7 +159,22 @@ A plain `libra restore` over an unmerged path refuses to act and reports `path '
 libra restore --ignore-unmerged --source HEAD .
 ```
 
-> **Not yet supported:** Git's line-level 3-way conflict markers and the `zdiff3` style (Libra rebuilds whole-file `ours`/`theirs` markers from the index stages — unlike `libra merge`/`cherry-pick`, which now write line-level markers), and `-p` / `--patch`, are deferred. See [COMPATIBILITY.md](../../COMPATIBILITY.md).
+> **Not yet supported:** Git's line-level 3-way conflict markers and the `zdiff3` style (Libra rebuilds whole-file `ours`/`theirs` markers from the index stages — unlike `libra merge`/`cherry-pick`, which now write line-level markers) are deferred. Under `--merge` / `--conflict=merge|diff3`, conflict markers do not add a blank line when the side already ends in a newline, and empty bodies likewise do not emit an extra blank line (a missing side still renders `(deleted)` without extra blank lines). See [COMPATIBILITY.md](../../COMPATIBILITY.md).
+
+### Interactive patch mode (`restore -p` / `--patch`)
+
+Use `libra restore -p` to interactively choose hunks to discard from the working tree (or `libra restore -p --staged` to interactively unstage hunks from the index, or `libra restore -p --source <rev>` to interactively apply hunks from a commit or merge-base such as `side...`):
+
+```bash
+libra restore -p -- a.txt
+libra restore -p --staged -- a.txt
+libra restore -p --source=HEAD^ -- dir
+libra restore -p --source=side... -- c.txt
+```
+
+Supported interactive hunk controls include `y` (apply/discard hunk), `n` (skip hunk), `q` (quit), `a` (apply/discard this and all remaining hunks in the file), `d` (skip this and all remaining hunks in the file), `s` (split a splittable hunk into smaller hunks), `e` (manually edit the hunk in `$GIT_EDITOR`/`core.editor`), `j`/`J`/`k`/`K`/`g`/`/` navigation, `p`/`P` print, and `?` help. Pathspecs (including directory prefixes like `-- dir`) restrict which modified files are prompted.
+
+`-p`/`--patch` is mutually exclusive with `--pathspec-from-file` (failing with `LBR-CLI-002` / exit 129 and `options '--pathspec-from-file' and '--patch' cannot be used together`).
 
 ## Common Commands
 
@@ -263,7 +288,7 @@ Unlike `git restore` which can operate on the entire worktree with `--worktree`,
 | Overlay mode | `--overlay` / `--no-overlay` (last wins; default is no-overlay = remove absent paths) | `--overlay` / `--no-overlay` | N/A |
 | Conflict resolution | `--ours` / `-2`, `--theirs` / `-3`, `--merge`, `--conflict=merge\|diff3` (worktree-only; whole-file markers) | `--ours` / `--theirs` / `--merge` / `--conflict` | `--restore-descendants` |
 | Skip unmerged | `--ignore-unmerged` | `--ignore-unmerged` | N/A |
-| Patch mode | Not supported | `-p` / `--patch` | N/A |
+| Patch mode | `-p` / `--patch` (worktree discard & `--staged` unstage; mutually exclusive with `--pathspec-from-file`) | `-p` / `--patch` | N/A |
 | No progress meter | `--no-progress` (no-op; never renders one) | `--no-progress` | N/A |
 | Progress meter | Not supported | `--progress` | N/A |
 | Target revision | Not supported | N/A | `--to <revision>` |
@@ -272,8 +297,6 @@ Unlike `git restore` which can operate on the entire worktree with `--worktree`,
 | Quiet mode | `--quiet` | Not supported | N/A |
 
 Note: jj's `restore` operates on revisions rather than a staging area, restoring the content of one revision into another. It does not distinguish between staged and unstaged changes.
-
-Remaining unsupported interactive options fail with `LBR-UNSUPPORTED-001` (`-p`/`--patch`, D15). Use `libra restore <pathspec>` or `libra restore --staged <pathspec>`.
 
 ## Error Handling
 
@@ -300,3 +323,20 @@ remaining unsupported interactive options fail with `LBR-UNSUPPORTED-001`
 > `HEAD` or ref write. Only `status`, `log`, `cat-file`, the no-argument `branch`
 > listing, `alternates list`, `clone`, `upgrade`, `ui`, `login`, `whoami`, `logout` and
 > `completions` run in that layout.
+
+reset and restore accept the main branch.
+
+
+## `--pathspec-from-file` Error Parity (Wave AC `CSR2-15`, closing `CSR-25`)
+
+- `--pathspec-file-nul` requires `--pathspec-from-file` (rejected otherwise before any write).
+- `--pathspec-from-file` is mutually exclusive with positional pathspecs and `-p` / `--patch`.
+- Empty pathspec files/stdin and empty or NUL-only pathspec entries are rejected with Git-aligned diagnostics and zero writes.
+## Wave AF Notes (`CSR2-06`, `CSR2-07`, `CSR2-08`)
+
+- **Long-running `filter-process` (`CSR2-06` / `#705`)**: supports Git long-running `filter.<driver>.process` smudge/clean filters during working-tree restoration.
+- **Parallel checkout workers (`CSR2-07` / `CSR2-08`)**: honors `checkout.workers` / `checkout.thresholdForParallelism` and emits `GIT_TRACE2_EVENT` `["git", "checkout--worker"]` events when restoring working-tree files in parallel.
+
+## Wave AH Notes (`CSR2-01`, `CFP-17`)
+
+- **Sparse-checkout aware restoration**: lifts the legacy CLI sparse guard so `libra restore` honors `.libra/info/sparse-checkout` rules and maintains `skip-worktree` on out-of-cone paths without forcing promisor fetches.

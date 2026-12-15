@@ -32,6 +32,8 @@ larger than Git's parent-diff stream, but reconstructs the same tree. Commit
 signing headers are omitted because fast-import commit records cannot represent
 them; annotated-tag messages remain intact.
 
+A commit without parents is preceded by a reset line for its ref, as in Git.
+
 `--all` fails closed if a stored note's target cannot receive a stream mark
 (for example, it is outside the selected history). Export an appropriate ref
 set rather than accepting a stream that would silently lose the note.

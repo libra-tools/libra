@@ -1,21 +1,23 @@
 # `libra upgrade`
 
-检查 Ed25519 签名的稳定发布通道，并在确认后更新当前官方安装的 Libra binary。
+检查 Ed25519 签名的发布通道（`stable` 或 `beta`），并在确认后更新或切换当前官方安装的 Libra binary。
 它没有 Git 对应命令；与自动更新共用已验证的下载和安装流程。
 
 ## 概要
 
 ```bash
-libra upgrade [--check | -y|--yes]
+libra upgrade [--check | -y|--yes] [--channel <stable|beta>] [--allow-downgrade]
 ```
 
-命令通过固定 HTTPS origin 获取不超过1 MiB的 `stable/manifest-v1.json`，
-校验签名和 key generation/control revision/trusted time 的防回退下限，再比较版本。
-交互模式提示当前/新版本和下载大小；提示为 `[Y/n]`，在真实终端中按 Enter 表示同意。
+命令按 `--channel <stable|beta>` 解析目标通道；未传入时读取 `{LIBRA_HOME}/upgrade/settings.json` 中的 `upgrade.channel`（默认 `stable`）。
+随后通过固定 HTTPS origin 获取不超过 1 MiB 的 `<channel>/manifest-v1.json`，校验 Ed25519 签名、强绑定 `payload.channel` 与预期通道（拒绝跨通道伪造），并检查全局（key generation / trusted time）与按通道隔离的防回退下限，再比较版本。
+同通道升级要求目标版本严格高于当前版本；跨通道切换允许同版本或更高版本，若目标通道版本更低则默认 fail-closed 拒绝（`LBR-CONFLICT-002`），仅在显式同时传入跨通道 `--channel` 与 `--allow-downgrade` 时放行。
+交互模式展示当前/目标版本、通道（如 `channel: stable -> beta`）和下载大小：普通更新提示 `[Y/n]`（真实终端按 Enter 同意）；跨通道降级会醒目标注版本号下降并提示 `[y/N]`（默认拒绝，须显式输入 `y`/`yes` 或传 `-y`/`--yes`）。
+从 `beta`（Redb）切回 `stable`（SQLite）时，`--check`、交互确认与完成输出都会明确提示：已有 Redb 仓库无法被纯 SQLite `stable` 二进制直接打开，须通过 `libra-migrate --to sqlite` 迁移。
 确认后会重新获取并验证 manifest，通道暂停、撤销或目标版本变化时不继续安装。
 
-下载时校验 SHA256 和大小（最多256 MiB），在运行 executable 旁暂存并执行安装前自检，
-然后原子替换并执行安装后探测；探测失败恢复原 binary。新版本在下次命令生效。
+下载时校验 SHA256 和大小（最多 256 MiB），在运行 executable 旁暂存并执行安装前自检，
+然后原子替换并执行安装后探测；仅在原子替换和安装后探测全部成功后，才会更新 `settings.json` 中的 `upgrade.channel`（保留既有 `upgrade.mode`）并在 install marker 中记录目标通道。任何失败或回滚都会恢复原 binary 并保持原 `settings.json` 通道不变。新版本在下次命令生效。
 较早打标的 `v0.31.0` 有可下载的 Linux/macOS arm64 二进制，但未进入稳定通道，
 且缺少 v0.30.85 包含的修复。因为 0.31.0 的版本号更高，`libra upgrade` 不会将它
 替换为 v0.30.85。签名稳定通道提供 v0.30.85 或包含其修复的后续发行版后，清除 `LIBRA_VERSION` / `LIBRA_BASE_URL`
@@ -56,17 +58,20 @@ libra --version
 
 | 标志 | 说明 |
 |---|---|
-| `--check` | 只报告是否有新签名版本，绝不安装；信息状态退出码为0。与 `--yes` 互斥。 |
-| `-y`, `--yes` | 不询问，安装可用的新版本。 |
+| `--check` | 只报告是否有新签名版本或跨通道切换可用，绝不安装；信息状态退出码为 0。与 `--yes` 互斥。 |
+| `-y`, `--yes` | 不询问，安装可用的新版本或执行通道切换。 |
+| `--channel <stable\|beta>` | 指定目标发布通道（大小写不敏感的精确 `stable` 或 `beta`）；省略时读取全局配置 `upgrade.channel`（默认 `stable`）。 |
+| `--allow-downgrade` | 仅在同时通过 `--channel` 显式切换到另一通道时允许安装更低版本；未传 `--channel` 或指定与当前安装相同的通道时直接 fail-closed 报错（`LBR-CLI-002`，退出码 129），且仍受目标通道防回滚槽与全局地板约束。 |
 
 `--json` / `--machine` / `--quiet` 不会询问；没有 `--check` 或 `--yes` 的可更新场景会拒绝，
 并提示明确选择。非交互 stdin 也不能用默认 Enter 自动同意。
 标准 JSON 信封的 `data.status` 包括 `up_to_date`、`available`、`installed`、`declined`、
-`paused`、`latest_revoked`、`not_official_install`、`unsupported_platform`。
+`paused`、`latest_revoked`、`not_official_install`、`unsupported_platform`，同时包含
+`channel`、`current_channel` 与 `target_channel` 字段（`beta -> stable` 切换的 `available`/`installed` 结果还会附带 `migration_warning` 提示 `libra-migrate --to sqlite`）。
 
 已接受 manifest 的单调下限会耐久保存，即使随后拒绝安装也不会丢失；保存失败会报错。
-manifest 请求预算为30秒，binary 下载预算为300秒。并发更新锁被占用或另一进程已先更新时，
-命令报告没有应用并要求重跑；发布暂停、最新版本撤销或自检失败时保留/恢复原安装。
+manifest 请求预算为 30 秒，binary 下载预算为 300 秒。并发更新锁被占用或另一进程已先更新时，
+命令报告没有应用并要求重跑；发布暂停、最新版本撤销或自检失败时保留/恢复原安装且保持原 `settings.json` 通道。
 
 ## 示例
 
@@ -74,8 +79,12 @@ manifest 请求预算为30秒，binary 下载预算为300秒。并发更新锁�
 libra upgrade
 libra upgrade --check
 libra upgrade --yes
+libra upgrade --channel beta
+libra upgrade --channel stable
+libra upgrade --channel stable --allow-downgrade
 libra --json upgrade --check
 libra config set --global upgrade.mode manual
+libra config set --global upgrade.channel beta
 ```
 
-自动更新模式可设为 `auto`、`manual`、`off`；显式 `libra upgrade` 仍使用同一签名验证流程。
+自动更新模式可设为 `auto`、`manual`、`off`，默认通道可设为 `stable`、`beta`；显式 `libra upgrade` 仍使用同一签名验证流程。

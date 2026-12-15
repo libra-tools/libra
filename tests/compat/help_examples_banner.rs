@@ -43,7 +43,7 @@ fn run(args: &[&str]) -> std::process::Output {
 /// (`help`).
 ///
 /// Keep this in sync with `src/cli.rs::tests::HIDDEN_COMMANDS`.
-const HIDDEN_OR_HELP_ONLY: &[&str] = &["index-pack", "hooks", "help"];
+const HIDDEN_OR_HELP_ONLY: &[&str] = &["index-pack", "multi-pack-index", "hooks", "help"];
 
 /// The set of visible commands as of v0.17.840. Hard-coded so the test
 /// itself does not need to discover the clap tree at runtime — if this
@@ -64,6 +64,7 @@ const VISIBLE_COMMANDS: &[&str] = &[
     "lfs",
     "ls-files",
     "worktree",
+    "submodule",
     "am",
     "log",
     "shortlog",
@@ -74,11 +75,15 @@ const VISIBLE_COMMANDS: &[&str] = &[
     "rev-parse",
     "rev-list",
     "diff",
+    "diff-tree",
+    "diff-pairs",
+    "mktree",
     "grep",
     "blame",
     "describe",
     "cat-file",
     "hash-object",
+    "verify-commit",
     "verify-pack",
     "commit",
     "branch",
@@ -86,6 +91,7 @@ const VISIBLE_COMMANDS: &[&str] = &[
     "checkout",
     "tag",
     "merge",
+    "fmt-merge-msg",
     "mergetool",
     "rebase",
     "reset",
@@ -95,6 +101,7 @@ const VISIBLE_COMMANDS: &[&str] = &[
     "pull",
     "fsck",
     "gc",
+    "pack-refs",
     "revert",
     "reflog",
     "bisect",
@@ -118,6 +125,12 @@ const VISIBLE_COMMANDS: &[&str] = &[
     "revision",
     "auth",
     "ui",
+    "checkout-index",
+    "merge-tree",
+    "mktag",
+    "name-rev",
+    "range-diff",
+    "show-branch",
 ];
 
 #[test]

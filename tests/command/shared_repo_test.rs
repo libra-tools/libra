@@ -11,6 +11,17 @@ use tempfile::tempdir;
 #[cfg(unix)]
 use super::{assert_cli_success, run_libra_command};
 
+#[cfg(unix)]
+fn active_repo_db_path(repo: &std::path::Path) -> std::path::PathBuf {
+    let dot_libra = repo.join(".libra");
+    let redb_git = dot_libra.join("redb/git.gen-00000001.redb");
+    if dot_libra.join("storage-format.json").is_file() && redb_git.is_file() {
+        redb_git
+    } else {
+        dot_libra.join("libra.db")
+    }
+}
+
 /// IN-06 (M-SLATER L1..L7): Verify that post-init writes (loose objects, fanout dirs,
 /// database/sidecars, index, pack/idx) respect the configured repository sharing mode.
 #[cfg(unix)]
@@ -81,9 +92,23 @@ fn test_shared_repo_later_writes_matrix() {
     // ─────────────────────────────────────────────────────────────────────────
     // L3: group shared repository: database files and index are 0664
     // ─────────────────────────────────────────────────────────────────────────
-    let db_path = repo_group.join(".libra/libra.db");
+    let db_path = active_repo_db_path(&repo_group);
     let db_mode = fs::metadata(&db_path).unwrap().permissions().mode() & 0o7777;
-    assert_eq!(db_mode, 0o664, "libra.db must be 0664 in group repo");
+    // Redb repository stores start from `REPOSITORY_CONFIG_FILE_MODE` (0600), so
+    // `calc_shared_perm(0600, false, Group)` yields 0660; SQLite starts from
+    // umask 0644 and yields 0664.
+    let expected_group_db_mode = if db_path.extension().is_some_and(|ext| ext == "redb") {
+        0o660
+    } else {
+        0o664
+    };
+    assert_eq!(
+        db_mode,
+        expected_group_db_mode,
+        "repository database {} must be {:o} in group repo",
+        db_path.display(),
+        expected_group_db_mode
+    );
 
     for suffix in ["-wal", "-shm", "-journal"] {
         let sidecar = repo_group.join(format!(".libra/libra.db{suffix}"));
@@ -167,7 +192,7 @@ fn test_shared_repo_later_writes_matrix() {
         "commit 0640",
     );
 
-    let db_mode_0640 = fs::metadata(repo_0640.join(".libra/libra.db"))
+    let db_mode_0640 = fs::metadata(active_repo_db_path(&repo_0640))
         .unwrap()
         .permissions()
         .mode()
@@ -479,5 +504,201 @@ fn test_stash_numeric_shared_permissions() {
     assert_eq!(
         fs::read_to_string(repo.join("file")).unwrap(),
         "stash payload\n"
+    );
+}
+
+#[cfg(unix)]
+fn init_group_repo_with_commit(temp: &tempfile::TempDir, name: &str) -> std::path::PathBuf {
+    let repo = temp.path().join(name);
+    assert_cli_success(
+        &run_libra_command(&["init", "--vault", "false", "--shared=group"], &repo),
+        "init group repo",
+    );
+    super::configure_identity_via_cli(&repo);
+    fs::write(repo.join("base.txt"), "base\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "base.txt"], &repo), "add base");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "initial", "--no-verify"], &repo),
+        "commit base",
+    );
+    repo
+}
+
+/// IN-07 (M-SMETA X5): `COMMIT_EDITMSG` chmod failure surfaces `LBR-IO-002`.
+#[cfg(unix)]
+#[test]
+fn test_shared_meta_commit_editmsg_chmod_failure() {
+    let temp = tempdir().unwrap();
+    let repo = init_group_repo_with_commit(&temp, "meta_x5");
+
+    fs::write(repo.join("next.txt"), "next\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "next.txt"], &repo), "add next");
+
+    let out = super::run_libra_command_with_env(
+        &["commit", "-m", "second commit", "--no-verify"],
+        &repo,
+        &[("LIBRA_TEST_SHARED_PERM_FAIL", "commit-editmsg-chmod")],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(128),
+        "expected exit 128 on COMMIT_EDITMSG chmod failure, stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let (_h, report) = super::parse_cli_error_stderr(&out.stderr);
+    assert_eq!(report.error_code, "LBR-IO-002");
+    assert!(
+        report.message.contains("COMMIT_EDITMSG"),
+        "expected COMMIT_EDITMSG path context, got: {}",
+        report.message
+    );
+}
+
+/// IN-07 (M-SMETA X6): `operation-pointer.json` chmod failure propagates via `working_copy.rs:105` `?`.
+#[cfg(unix)]
+#[test]
+fn test_shared_meta_operation_pointer_chmod_failure() {
+    let temp = tempdir().unwrap();
+    let repo = init_group_repo_with_commit(&temp, "meta_x6");
+
+    fs::write(repo.join("ptr.txt"), "ptr\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "ptr.txt"], &repo), "add ptr");
+
+    let out = super::run_libra_command_with_env(
+        &["commit", "-m", "pointer fail", "--no-verify"],
+        &repo,
+        &[("LIBRA_TEST_SHARED_PERM_FAIL", "operation-pointer-chmod")],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(128),
+        "expected exit 128 on operation-pointer chmod failure, stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("operation-pointer.json"),
+        "expected operation-pointer.json path context, got: {stderr}"
+    );
+}
+
+/// IN-07 (M-SMETA X7): lease directory chmod failure surfaces `LBR-IO-002`.
+#[cfg(unix)]
+#[test]
+fn test_shared_meta_lease_chmod_failure() {
+    let temp = tempdir().unwrap();
+    let repo = init_group_repo_with_commit(&temp, "meta_x7");
+
+    fs::write(repo.join("lease.txt"), "lease\n").unwrap();
+    let out = super::run_libra_command_with_env(
+        &["add", "lease.txt"],
+        &repo,
+        &[("LIBRA_TEST_SHARED_PERM_FAIL", "lease-chmod")],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(128),
+        "expected exit 128 on lease dir chmod failure, stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let (_h, report) = super::parse_cli_error_stderr(&out.stderr);
+    assert_eq!(report.error_code, "LBR-IO-002");
+    assert!(
+        report.message.contains("lease"),
+        "expected lease path context, got: {}",
+        report.message
+    );
+}
+
+/// IN-07 (M-SMETA X8): maintenance lock chmod failure surfaces `LBR-IO-002`.
+#[cfg(unix)]
+#[test]
+fn test_shared_meta_maintenance_lock_chmod_failure() {
+    let temp = tempdir().unwrap();
+    let repo = init_group_repo_with_commit(&temp, "meta_x8");
+
+    let out = super::run_libra_command_with_env(
+        &["maintenance", "run"],
+        &repo,
+        &[("LIBRA_TEST_SHARED_PERM_FAIL", "maintenance-lock-chmod")],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(128),
+        "expected exit 128 on maintenance lock chmod failure, stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let (_h, report) = super::parse_cli_error_stderr(&out.stderr);
+    assert_eq!(report.error_code, "LBR-IO-002");
+    assert!(
+        report.message.contains("maintenance.lock"),
+        "expected maintenance.lock path context, got: {}",
+        report.message
+    );
+}
+
+/// IN-07 (M-SMETA X9): object-index repair path chmod failure surfaces `LBR-IO-002`.
+#[cfg(unix)]
+#[test]
+fn test_shared_meta_object_index_chmod_failure() {
+    let temp = tempdir().unwrap();
+    let repo = init_group_repo_with_commit(&temp, "meta_x9");
+
+    fs::write(repo.join("obj_idx.txt"), "object index repair payload\n").unwrap();
+    let out = super::run_libra_command_with_env(
+        &["add", "obj_idx.txt"],
+        &repo,
+        &[("LIBRA_TEST_SHARED_PERM_FAIL", "object-index-chmod")],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(128),
+        "expected exit 128 on object-index chmod failure, stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let (_h, report) = super::parse_cli_error_stderr(&out.stderr);
+    assert_eq!(report.error_code, "LBR-IO-002");
+    assert!(
+        report.message.contains("object-index"),
+        "expected object-index path context, got: {}",
+        report.message
+    );
+}
+
+/// IN-07 (M-SMETA X10): stash directory shared-mode read failure propagates via existing `map_err`.
+#[cfg(unix)]
+#[test]
+fn test_shared_meta_stash_config_read_failure() {
+    let temp = tempdir().unwrap();
+    let repo = init_group_repo_with_commit(&temp, "meta_x10");
+
+    // Push two stashes so `stash drop` rewrites the non-empty stack via `ensure_stash_directories`
+    // without first invoking loose-object writes.
+    fs::write(repo.join("base.txt"), "stash 1\n").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["stash", "push", "-m", "stash 1"], &repo),
+        "stash push 1",
+    );
+    fs::write(repo.join("base.txt"), "stash 2\n").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["stash", "push", "-m", "stash 2"], &repo),
+        "stash push 2",
+    );
+
+    let out = super::run_libra_command_with_env(
+        &["stash", "drop"],
+        &repo,
+        &[("LIBRA_TEST_SHARED_PERM_FAIL", "repo-config-read")],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(128),
+        "expected exit 128 on stash shared-mode read failure, stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("core.sharedRepository"),
+        "expected core.sharedRepository failure context, got: {stderr}"
     );
 }

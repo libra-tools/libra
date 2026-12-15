@@ -1,0 +1,41 @@
+{
+  "schema_version": 1,
+  "platform": "harbor",
+  "harbor_ref": "f6cf2e2e86a102a9d2980ce8888f4bda251aa998",
+  "task_alias": "tox-guided-snapshot-001",
+  "qualification_kind": "base_snapshot",
+  "guidance_mode": "guided-debugging",
+  "agent_environment": {
+    "image": "node:24-alpine",
+    "network_mode": "none",
+    "cpus": 2,
+    "memory_bytes": 4294967296,
+    "readonly_rootfs": true,
+    "cap_drop": ["ALL"],
+    "security_opt": ["no-new-privileges:true"],
+    "timeout_sec": 1800,
+    "mounts_schema": [
+      {"container_path": "/workspace", "source": "bm01_sealed_workspace", "read_only": true},
+      {"container_path": "/history.git", "source": "bm01_sealed_history_git", "read_only": true},
+      {"container_path": "/task", "source": "bm01_sealed_task_input", "read_only": true},
+      {"container_path": "/artifact", "source": "ephemeral_artifact_outbox", "read_only": false}
+    ]
+  },
+  "verifier": {
+    "mode": "separate",
+    "inherit_agent_writable_fs": false,
+    "artifact_transfer_files": ["candidate.patch"],
+    "timeout_sec": 1800,
+    "oracle_baseline": {
+      "runner_exit_code": 1,
+      "f2p_passed": 0,
+      "f2p_failed": 2,
+      "p2p_passed": 166,
+      "p2p_failed": 0,
+      "total_passed": 184,
+      "total_failed": 2,
+      "junit_parsed_count": 186,
+      "resolved": false
+    }
+  }
+}

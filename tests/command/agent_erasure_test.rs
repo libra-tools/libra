@@ -4,6 +4,8 @@
 //! `agent_session` row deletion + `object_index` cleanup — and never
 //! touches the append-only `agent_audit_log`.
 
+#![cfg(feature = "storage-sqlite")]
+
 use std::{path::Path, sync::Arc, time::Duration};
 
 use libra::{

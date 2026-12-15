@@ -1,0 +1,46 @@
+name: Cancel stale pull request runs
+
+on:
+  schedule:
+    - cron: '*/30 * * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: List stale runs without cancelling them
+        required: false
+        type: boolean
+        default: true
+
+concurrency:
+  group: cancel-stale-pr-runs
+  cancel-in-progress: true
+
+permissions:
+  actions: write
+  contents: read
+  pull-requests: read
+
+jobs:
+  cancel-stale:
+    name: cancel-stale-runs
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout the trusted default branch
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ github.event.repository.default_branch || 'main' }}
+          persist-credentials: false
+
+      - name: Validate cancellation policy
+        run: python3 -m unittest discover -s .github/scripts -p 'test_cancel_stale_pr_runs.py'
+
+      - name: Cancel stale pull request runs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LIBRA_REPO: ${{ github.repository }}
+          LIBRA_SELF_RUN_ID: ${{ github.run_id }}
+          LIBRA_DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || false }}
+          LIBRA_STALE_GRACE_SECONDS: "300"
+        run: python3 .github/scripts/cancel_stale_pr_runs.py

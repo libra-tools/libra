@@ -25,6 +25,10 @@ fn ls_remote_error_display_pins_each_owned_variant() {
         "failed to read remote configuration: db locked",
     );
     assert_eq!(
+        LsRemoteError::NoRemoteConfigured.to_string(),
+        "No remote configured to list refs from.",
+    );
+    assert_eq!(
         LsRemoteError::InvalidRemote {
             spec: "ftp://example.com/repo".to_string(),
             reason: "unsupported scheme".to_string(),
@@ -44,6 +48,46 @@ fn ls_remote_error_display_pins_each_owned_variant() {
         LsRemoteError::UnsupportedSortKey("unknown".to_string()).to_string(),
         "unsupported ls-remote sort key 'unknown'",
     );
+    assert_eq!(
+        LsRemoteError::InvalidUploadPack(
+            "--upload-pack is only supported for local repositories".to_string()
+        )
+        .to_string(),
+        "--upload-pack is only supported for local repositories",
+    );
+}
+
+#[test]
+fn resolve_local_upload_pack_target_enforces_local_url_boundary() {
+    let tmp = tempdir().unwrap();
+    let bundle = tmp.path().join("repo.bundle");
+    fs::write(&bundle, b"# v2 git bundle\n").unwrap();
+
+    let ssh_err = super::resolve_local_upload_pack_target("ssh://host/repo", "ssh://host/repo")
+        .expect_err("ssh:// URL must be rejected");
+    assert!(matches!(ssh_err, LsRemoteError::InvalidUploadPack(_)));
+
+    let scp_err = super::resolve_local_upload_pack_target("git@host:repo.git", "git@host:repo.git")
+        .expect_err("SCP-style SSH spec must be rejected");
+    assert!(matches!(scp_err, LsRemoteError::InvalidUploadPack(_)));
+
+    let https_err = super::resolve_local_upload_pack_target(
+        "https://example.invalid/repo.git",
+        "https://example.invalid/repo.git",
+    )
+    .expect_err("https:// URL must be rejected");
+    assert!(matches!(https_err, LsRemoteError::InvalidUploadPack(_)));
+
+    let bundle_s = bundle.to_string_lossy().into_owned();
+    let bundle_err = super::resolve_local_upload_pack_target(&bundle_s, &bundle_s)
+        .expect_err("regular bundle file must be rejected");
+    assert!(matches!(bundle_err, LsRemoteError::InvalidUploadPack(_)));
+
+    let canon_dir = fs::canonicalize(tmp.path()).unwrap();
+    let file_url = url::Url::from_file_path(&canon_dir).unwrap().to_string();
+    let resolved = super::resolve_local_upload_pack_target(&file_url, &file_url)
+        .expect("file:// URL to local directory must resolve");
+    assert_eq!(resolved, canon_dir);
 }
 
 fn disc_ref(refname: &str) -> DiscRef {
@@ -62,7 +106,8 @@ fn args_with_filters(heads: bool, tags: bool, refs: bool) -> LsRemoteArgs {
         exit_code: false,
         sort: None,
         symref: false,
-        repository: "origin".to_string(),
+        upload_pack: None,
+        repository: Some("origin".to_string()),
         patterns: vec![],
     }
 }
@@ -271,6 +316,7 @@ fn output_with(entries: Vec<LsRemoteEntry>, symrefs: Vec<LsRemoteSymref>) -> LsR
         patterns: vec![],
         entries,
         symrefs,
+        defaulted_repository: false,
     }
 }
 
@@ -385,4 +431,77 @@ fn ls_remote_output_json_omits_empty_symrefs_and_includes_populated() {
         value["symrefs"],
         serde_json::json!([{"name": "HEAD", "target": "refs/heads/main"}]),
     );
+}
+
+#[test]
+fn write_ref_lines_emits_multiple_symrefs_in_order() {
+    let oid = "a".repeat(40);
+    let caps = vec![
+        "symref=HEAD:refs/heads/main".to_string(),
+        "symref=refs/heads/alias:refs/heads/main".to_string(),
+    ];
+    let entries = vec![
+        entry(&oid, "HEAD"),
+        entry(&oid, "refs/heads/alias"),
+        entry(&oid, "refs/heads/main"),
+    ];
+    let discovered = vec![
+        disc_ref("HEAD"),
+        disc_ref("refs/heads/alias"),
+        disc_ref("refs/heads/main"),
+    ];
+    let symrefs = resolve_output_symrefs(&caps, &entries, &discovered, true);
+    assert_eq!(symrefs.len(), 2);
+    let data = output_with(entries, symrefs);
+    let mut buf = Vec::new();
+    write_ref_lines(&mut buf, &data).unwrap();
+    let text = String::from_utf8(buf).unwrap();
+    assert!(text.contains("ref: refs/heads/main\tHEAD\n"));
+    assert!(text.contains("ref: refs/heads/main\trefs/heads/alias\n"));
+}
+
+#[test]
+fn parse_discovered_references_accepts_empty_flush_advertisement() {
+    let parsed =
+        super::parse_discovered_references(super::Bytes::from_static(b"0000"), super::UploadPack)
+            .expect("empty 0000 advertisement should parse cleanly");
+    assert!(parsed.refs.is_empty());
+}
+
+#[test]
+fn resolve_missing_dot_git_libra_alias_respects_all_guards() {
+    let tmp = tempdir().unwrap();
+    let libra_dir = tmp.path().join(util::ROOT_DIR);
+    fs::create_dir_all(&libra_dir).unwrap();
+    fs::write(libra_dir.join(util::DATABASE), b"").unwrap();
+
+    let dot_git = tmp.path().join(".git");
+    let dot_git_s = dot_git.to_string_lossy().into_owned();
+    let parent_s = tmp.path().to_string_lossy().into_owned();
+
+    // Missing `.git` with sibling `.libra/libra.db` redirects (with or without trailing `/`).
+    assert_eq!(
+        super::resolve_missing_dot_git_libra_alias(&dot_git_s),
+        Some(parent_s.clone())
+    );
+    assert_eq!(
+        super::resolve_missing_dot_git_libra_alias(&format!("{dot_git_s}/")),
+        Some(parent_s)
+    );
+
+    // URLs and SSH specs are never redirected.
+    let file_url = url::Url::from_file_path(&dot_git).unwrap().to_string();
+    assert_eq!(super::resolve_missing_dot_git_libra_alias(&file_url), None);
+    assert_eq!(
+        super::resolve_missing_dot_git_libra_alias("git@host:repo/.git"),
+        None
+    );
+
+    // Non-`.git` leaf is never redirected.
+    let other = tmp.path().join("other").to_string_lossy().into_owned();
+    assert_eq!(super::resolve_missing_dot_git_libra_alias(&other), None);
+
+    // Real `.git` directory is never redirected.
+    fs::create_dir_all(&dot_git).unwrap();
+    assert_eq!(super::resolve_missing_dot_git_libra_alias(&dot_git_s), None);
 }

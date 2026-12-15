@@ -616,8 +616,7 @@ async fn run_push(options: StashPushOptions) -> Result<StashOutput, StashError> 
     if options.keep_index {
         restore_worktree_to_index(&index, &head_commit_hash, workdir, &git_dir)
             .map_err(StashError::ResetFailed)?;
-        index
-            .save(&index_path)
+        crate::utils::index_tx::publish(&index, &index_path)
             .map_err(|e| StashError::IndexSave(e.to_string()))?;
     }
     remove_included_untracked_paths(workdir, &included_untracked_paths)
@@ -1040,8 +1039,7 @@ fn reset_pathspec_to_head(
             }
         }
     }
-    index
-        .save(index_path)
+    crate::utils::index_tx::publish(&index, index_path)
         .map_err(|e| StashError::IndexSave(e.to_string()))?;
     Ok(())
 }
@@ -1080,62 +1078,8 @@ async fn run_pop(stash: Option<String>, restore_index: bool) -> Result<StashOutp
     })
 }
 
-/// Stash the tracked working-tree changes for `pull --autostash`. Returns
-/// the created entry's `(commit id, raw reflog line)`, or `None` when there
-/// was nothing to stash (clean tree). Untracked/ignored files are left in
-/// place, matching Git's autostash. The caller must pop via
-/// [`autostash_pop_by_entry`] with BOTH values — the raw line captured at
-/// push time names exactly this entry even if another worktree later pushes
-/// the same commit id onto the shared stack.
-pub(crate) async fn autostash_push() -> Result<Option<(String, String)>, String> {
-    let options = StashPushOptions {
-        message: Some("autostash before pull".to_string()),
-        include_untracked: false,
-        include_ignored: false,
-        keep_index: false,
-        pathspec: Vec::new(),
-    };
-    match run_push(options).await.map_err(|e| e.to_string())? {
-        StashOutput::Noop { .. } => Ok(None),
-        StashOutput::Push {
-            stash_id, raw_line, ..
-        } => Ok(Some((stash_id, raw_line))),
-        other => Err(format!(
-            "internal error: expected stash push output, got {other:?}"
-        )),
-    }
-}
-
-/// Re-apply and drop EXACTLY the autostash created by [`autostash_push`]
-/// (W2 §C.4.3): the push-time RAW REFLOG LINE names the entry (immune to a
-/// duplicate commit id pushed by another worktree), the apply is pinned BY
-/// HASH, and the delete goes through the raw-line CAS `do_drop`.
-pub(crate) async fn autostash_pop_by_entry(
-    expected_id: &str,
-    expected_line: &str,
-) -> Result<(), String> {
-    let entries = stack_entries().map_err(|e| e.to_string())?;
-    if !entries.iter().any(|entry| entry.raw_line == expected_line) {
-        return Err(format!(
-            "the autostash entry {expected_id} is no longer on the stash stack (a concurrent \
-             pop/drop consumed it) — your stashed changes may have been applied elsewhere; \
-             inspect `libra stash list`"
-        ));
-    }
-    let hash =
-        crate::internal::object_format::parse_repo_oid(expected_id).map_err(|e| e.to_string())?;
-    apply_stash_commit(&hash).await.map_err(|e| e.to_string())?;
-    match do_drop(None, Some(expected_line)) {
-        Ok(_) => Ok(()),
-        Err(StashError::StackChanged) => Err(format!(
-            "the autostash was re-applied, but the stash stack changed concurrently so entry \
-             {expected_id} was kept — `libra stash drop` it explicitly if desired"
-        )),
-        Err(other) => Err(other.to_string()),
-    }
-}
-
 /// One consistent read of the shared stack's entries (empty when absent).
+#[cfg(test)]
 fn stack_entries() -> Result<Vec<StashLogEntry>, StashError> {
     // §C.10: repair a tip left stale by a crash before reporting the stack, so
     // a reader and a later mutation cannot disagree about what the top entry
@@ -1194,8 +1138,15 @@ async fn run_show(
     name_status: bool,
     patch: bool,
 ) -> Result<StashOutput, StashError> {
-    let (index, stash_id_str, _raw_line) = resolve_stash_to_commit_hash(stash)?;
     let git_dir = util::request_storage_path();
+    let (index, stash_id_str, _raw_line) = if stash.as_deref() == Some("MERGE_AUTOSTASH") {
+        let sidecar = crate::command::merge::MergeAutostash::load_optional_sync_in_gitdir(&git_dir)
+            .map_err(StashError::ReadObject)?
+            .ok_or(StashError::NoStashFound)?;
+        (0, sidecar.stash_commit, String::new())
+    } else {
+        resolve_stash_to_commit_hash(stash)?
+    };
 
     let stash_hash = crate::internal::object_format::parse_repo_oid(&stash_id_str)
         .map_err(|e| StashError::ReadObject(e.to_string()))?;
@@ -1864,16 +1815,6 @@ async fn do_apply(stash: Option<String>, restore_index: bool) -> Result<StashOut
     })
 }
 
-/// Apply a stash COMMIT by OID — the three-way apply shared by
-/// `stash apply/pop` and the merge autostash finalizer (which holds a stash
-/// commit reachable only from its sidecar, never from refs/stash). All-or-
-/// nothing: any conflict or collision fails BEFORE files are rewritten.
-/// Default apply re-stages only paths the stash index added; `--index` and
-/// held autostash three-way-merge the stash index onto the current index.
-pub(crate) async fn apply_stash_commit(hash: &ObjectHash) -> Result<(), StashError> {
-    apply_stash_commit_inner(hash, false).await
-}
-
 /// Apply a held autostash and restore its staged index layer as well as its
 /// working-tree layer. Unlike ordinary `stash apply`, autostash temporarily
 /// resets both layers, so leaving the index untouched would lose staged-only
@@ -1994,8 +1935,7 @@ async fn apply_stash_commit_inner(
     }
 
     if let Some(restored_index) = restored_index {
-        restored_index
-            .save(&index_path)
+        crate::utils::index_tx::publish(&restored_index, &index_path)
             .map_err(|error| StashError::IndexSave(error.to_string()))?;
     } else if let Some(stash_index_tree) = stash_index_tree.as_ref() {
         // ADR-WT-09: default apply/pop keep already-tracked index entries at
@@ -2003,8 +1943,7 @@ async fn apply_stash_commit_inner(
         // relative to the base commit (Git: new staged files come back as `A `).
         let mut index = current_index;
         stage_new_index_paths(&base_tree, stash_index_tree, &mut index, &git_dir, workdir)?;
-        index
-            .save(&index_path)
+        crate::utils::index_tx::publish(&index, &index_path)
             .map_err(|error| StashError::IndexSave(error.to_string()))?;
     }
 

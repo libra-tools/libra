@@ -1305,11 +1305,11 @@ fn branch_query_output_matches_inline_expected() {
     // unsigned commit of tracked.txt only).
     const EXPECTED_OID: &str = "68dd00aaff58c2fb07743045a98a9828e6df6831";
     const EXPECTED_HUMAN_LIST: &str = "* main\n";
-    const EXPECTED_JSON_LIST: &str = "{\n  \"command\": \"branch\",\n  \"data\": {\n    \"action\": \"list\",\n    \"branches\": [\n      {\n        \"commit\": \"68dd00aaff58c2fb07743045a98a9828e6df6831\",\n        \"current\": true,\n        \"name\": \"main\"\n      }\n    ]\n  },\n  \"ok\": true\n}\n";
-    const EXPECTED_MACHINE_LIST: &str = "{\"command\":\"branch\",\"data\":{\"action\":\"list\",\"branches\":[{\"commit\":\"68dd00aaff58c2fb07743045a98a9828e6df6831\",\"current\":true,\"name\":\"main\"}]},\"ok\":true}\n";
+    const EXPECTED_JSON_LIST: &str = "{\n  \"command\": \"branch\",\n  \"data\": {\n    \"action\": \"list\",\n    \"branches\": [\n      {\n        \"commit\": \"68dd00aaff58c2fb07743045a98a9828e6df6831\",\n        \"current\": true,\n        \"name\": \"main\"\n      }\n    ]\n  },\n  \"exit_code\": 0,\n  \"ok\": true\n}\n";
+    const EXPECTED_MACHINE_LIST: &str = "{\"command\":\"branch\",\"data\":{\"action\":\"list\",\"branches\":[{\"commit\":\"68dd00aaff58c2fb07743045a98a9828e6df6831\",\"current\":true,\"name\":\"main\"}]},\"exit_code\":0,\"ok\":true}\n";
     const EXPECTED_HUMAN_SHOW: &str = "main\n";
-    const EXPECTED_JSON_SHOW: &str = "{\n  \"command\": \"branch\",\n  \"data\": {\n    \"action\": \"show-current\",\n    \"commit\": \"68dd00aaff58c2fb07743045a98a9828e6df6831\",\n    \"detached\": false,\n    \"name\": \"main\"\n  },\n  \"ok\": true\n}\n";
-    const EXPECTED_MACHINE_SHOW: &str = "{\"command\":\"branch\",\"data\":{\"action\":\"show-current\",\"commit\":\"68dd00aaff58c2fb07743045a98a9828e6df6831\",\"detached\":false,\"name\":\"main\"},\"ok\":true}\n";
+    const EXPECTED_JSON_SHOW: &str = "{\n  \"command\": \"branch\",\n  \"data\": {\n    \"action\": \"show-current\",\n    \"commit\": \"68dd00aaff58c2fb07743045a98a9828e6df6831\",\n    \"detached\": false,\n    \"name\": \"main\"\n  },\n  \"exit_code\": 0,\n  \"ok\": true\n}\n";
+    const EXPECTED_MACHINE_SHOW: &str = "{\"command\":\"branch\",\"data\":{\"action\":\"show-current\",\"commit\":\"68dd00aaff58c2fb07743045a98a9828e6df6831\",\"detached\":false,\"name\":\"main\"},\"exit_code\":0,\"ok\":true}\n";
 
     let repo = create_deterministic_branch_query_fixture();
     let head = run_libra_command(&["rev-parse", "HEAD"], repo.path());
@@ -1712,13 +1712,14 @@ fn repository_query_tag_no_column_records_no_operation() {
 
 #[test]
 fn repository_query_tag_no_column_with_pattern_records_no_operation() {
-    // An existing tag makes a mistaken create fail. Success plus the tag name
-    // in stdout is list mode (`--no-column` was missing from the old condition).
+    // Under TG-05 (Git `builtin/tag.c` parity), `--no-column` alone does not
+    // imply list mode when a positional argument is present; `-l --no-column <pattern>`
+    // is the read-only list form and must not record an operation.
     let repo = create_committed_repo_via_cli();
     assert_cli_success(&run_libra_command(&["tag", "v1"], repo.path()), "create v1");
     let before = repository_op_total(repo.path(), "tag");
-    let output = run_libra_command(&["tag", "--no-column", "v1"], repo.path());
-    assert_cli_success(&output, "tag --no-column v1");
+    let output = run_libra_command(&["tag", "-l", "--no-column", "v1"], repo.path());
+    assert_cli_success(&output, "tag -l --no-column v1");
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
         stdout
@@ -1733,7 +1734,7 @@ fn repository_query_tag_no_column_with_pattern_records_no_operation() {
     assert_eq!(
         repository_op_total(repo.path(), "tag"),
         before,
-        "tag --no-column v1 must not record an operation"
+        "tag -l --no-column v1 must not record an operation"
     );
 }
 
@@ -2220,8 +2221,8 @@ fn repository_output_tag_matches_inline_expected() {
     // identity Test User / test@example.com, unsigned commit of tracked.txt)
     // after `tag v1` (lightweight; list hash is the commit oid).
     const EXPECTED_HUMAN: &str = "v1\n";
-    const EXPECTED_JSON: &str = "{\n  \"command\": \"tag\",\n  \"data\": {\n    \"action\": \"list\",\n    \"tags\": [\n      {\n        \"hash\": \"68dd00aaff58c2fb07743045a98a9828e6df6831\",\n        \"message\": null,\n        \"name\": \"v1\",\n        \"tag_type\": \"lightweight\"\n      }\n    ]\n  },\n  \"ok\": true\n}\n";
-    const EXPECTED_MACHINE: &str = "{\"command\":\"tag\",\"data\":{\"action\":\"list\",\"tags\":[{\"hash\":\"68dd00aaff58c2fb07743045a98a9828e6df6831\",\"message\":null,\"name\":\"v1\",\"tag_type\":\"lightweight\"}]},\"ok\":true}\n";
+    const EXPECTED_JSON: &str = "{\n  \"command\": \"tag\",\n  \"data\": {\n    \"action\": \"list\",\n    \"tags\": [\n      {\n        \"hash\": \"68dd00aaff58c2fb07743045a98a9828e6df6831\",\n        \"message\": null,\n        \"name\": \"v1\",\n        \"tag_type\": \"lightweight\"\n      }\n    ]\n  },\n  \"exit_code\": 0,\n  \"ok\": true\n}\n";
+    const EXPECTED_MACHINE: &str = "{\"command\":\"tag\",\"data\":{\"action\":\"list\",\"tags\":[{\"hash\":\"68dd00aaff58c2fb07743045a98a9828e6df6831\",\"message\":null,\"name\":\"v1\",\"tag_type\":\"lightweight\"}]},\"exit_code\":0,\"ok\":true}\n";
 
     let repo = create_deterministic_branch_query_fixture();
     let head = query_stdout(repo.path(), &["rev-parse", "HEAD"]);
@@ -2261,8 +2262,8 @@ fn repository_output_remote_matches_inline_expected() {
 origin\thttps://example.com/repo.git (fetch)
 origin\thttps://example.com/repo.git (push)
 ";
-    const EXPECTED_JSON: &str = "{\n  \"command\": \"remote\",\n  \"data\": {\n    \"action\": \"list\",\n    \"remotes\": [\n      {\n        \"fetch_urls\": [\n          \"https://example.com/repo.git\"\n        ],\n        \"name\": \"origin\",\n        \"push_urls\": [\n          \"https://example.com/repo.git\"\n        ]\n      }\n    ],\n    \"verbose\": true\n  },\n  \"ok\": true\n}\n";
-    const EXPECTED_MACHINE: &str = "{\"command\":\"remote\",\"data\":{\"action\":\"list\",\"remotes\":[{\"fetch_urls\":[\"https://example.com/repo.git\"],\"name\":\"origin\",\"push_urls\":[\"https://example.com/repo.git\"]}],\"verbose\":true},\"ok\":true}\n";
+    const EXPECTED_JSON: &str = "{\n  \"command\": \"remote\",\n  \"data\": {\n    \"action\": \"list\",\n    \"remotes\": [\n      {\n        \"fetch_urls\": [\n          \"https://example.com/repo.git\"\n        ],\n        \"name\": \"origin\",\n        \"push_urls\": [\n          \"https://example.com/repo.git\"\n        ]\n      }\n    ],\n    \"verbose\": true\n  },\n  \"exit_code\": 0,\n  \"ok\": true\n}\n";
+    const EXPECTED_MACHINE: &str = "{\"command\":\"remote\",\"data\":{\"action\":\"list\",\"remotes\":[{\"fetch_urls\":[\"https://example.com/repo.git\"],\"name\":\"origin\",\"push_urls\":[\"https://example.com/repo.git\"]}],\"verbose\":true},\"exit_code\":0,\"ok\":true}\n";
     const EXPECTED_GET_URL: &str = "https://example.com/repo.git\n";
 
     let repo = create_committed_repo_via_cli();
@@ -2309,9 +2310,9 @@ origin\thttps://example.com/repo.git (push)
 fn repository_output_reflog_matches_inline_expected() {
     // Human oneline has no clock. JSON `timestamp` / `datetime` are wall-clock
     // and are normalized before the inline compare.
-    const EXPECTED_HUMAN: &str = "68dd00a HEAD@{0}: commit: base\n\n";
-    const EXPECTED_JSON: &str = "{\n  \"command\": \"reflog.show\",\n  \"data\": {\n    \"count\": 1,\n    \"entries\": [\n      {\n        \"action\": \"commit\",\n        \"commit\": {\n          \"author\": {\n            \"email\": \"test@example.com\",\n            \"name\": \"Test User\"\n          },\n          \"message\": \"base\"\n        },\n        \"committer\": {\n          \"email\": \"test@example.com\",\n          \"name\": \"Test User\"\n        },\n        \"datetime\": \"<DATETIME>\",\n        \"index\": 0,\n        \"message\": \"base\",\n        \"new_oid\": \"68dd00aaff58c2fb07743045a98a9828e6df6831\",\n        \"old_oid\": \"0000000000000000000000000000000000000000\",\n        \"patch\": null,\n        \"ref_name\": \"HEAD\",\n        \"selector\": \"HEAD@{0}\",\n        \"short_new_oid\": \"68dd00a\",\n        \"stat\": null,\n        \"summary\": \"commit: base\",\n        \"timestamp\": 0\n      }\n    ],\n    \"filters\": {\n      \"author\": null,\n      \"grep\": null,\n      \"number\": null,\n      \"patch\": false,\n      \"since\": null,\n      \"stat\": false,\n      \"until\": null\n    },\n    \"pretty\": \"oneline\",\n    \"ref_name\": \"HEAD\",\n    \"total_count\": 1\n  },\n  \"ok\": true\n}\n";
-    const EXPECTED_MACHINE: &str = "{\"command\":\"reflog.show\",\"data\":{\"count\":1,\"entries\":[{\"action\":\"commit\",\"commit\":{\"author\":{\"email\":\"test@example.com\",\"name\":\"Test User\"},\"message\":\"base\"},\"committer\":{\"email\":\"test@example.com\",\"name\":\"Test User\"},\"datetime\":\"<DATETIME>\",\"index\":0,\"message\":\"base\",\"new_oid\":\"68dd00aaff58c2fb07743045a98a9828e6df6831\",\"old_oid\":\"0000000000000000000000000000000000000000\",\"patch\":null,\"ref_name\":\"HEAD\",\"selector\":\"HEAD@{0}\",\"short_new_oid\":\"68dd00a\",\"stat\":null,\"summary\":\"commit: base\",\"timestamp\":0}],\"filters\":{\"author\":null,\"grep\":null,\"number\":null,\"patch\":false,\"since\":null,\"stat\":false,\"until\":null},\"pretty\":\"oneline\",\"ref_name\":\"HEAD\",\"total_count\":1},\"ok\":true}\n";
+    const EXPECTED_HUMAN: &str = "68dd00a HEAD@{0}: commit: base\n";
+    const EXPECTED_JSON: &str = "{\n  \"command\": \"reflog.show\",\n  \"data\": {\n    \"count\": 1,\n    \"entries\": [\n      {\n        \"action\": \"commit\",\n        \"commit\": {\n          \"author\": {\n            \"email\": \"test@example.com\",\n            \"name\": \"Test User\"\n          },\n          \"message\": \"base\"\n        },\n        \"committer\": {\n          \"email\": \"test@example.com\",\n          \"name\": \"Test User\"\n        },\n        \"datetime\": \"<DATETIME>\",\n        \"index\": 0,\n        \"message\": \"base\",\n        \"new_oid\": \"68dd00aaff58c2fb07743045a98a9828e6df6831\",\n        \"old_oid\": \"0000000000000000000000000000000000000000\",\n        \"patch\": null,\n        \"ref_name\": \"HEAD\",\n        \"selector\": \"HEAD@{0}\",\n        \"short_new_oid\": \"68dd00a\",\n        \"stat\": null,\n        \"summary\": \"commit: base\",\n        \"timestamp\": 0\n      }\n    ],\n    \"filters\": {\n      \"author\": null,\n      \"grep\": null,\n      \"number\": null,\n      \"patch\": false,\n      \"since\": null,\n      \"stat\": false,\n      \"until\": null\n    },\n    \"pretty\": \"oneline\",\n    \"ref_name\": \"HEAD\",\n    \"total_count\": 1\n  },\n  \"exit_code\": 0,\n  \"ok\": true\n}\n";
+    const EXPECTED_MACHINE: &str = "{\"command\":\"reflog.show\",\"data\":{\"count\":1,\"entries\":[{\"action\":\"commit\",\"commit\":{\"author\":{\"email\":\"test@example.com\",\"name\":\"Test User\"},\"message\":\"base\"},\"committer\":{\"email\":\"test@example.com\",\"name\":\"Test User\"},\"datetime\":\"<DATETIME>\",\"index\":0,\"message\":\"base\",\"new_oid\":\"68dd00aaff58c2fb07743045a98a9828e6df6831\",\"old_oid\":\"0000000000000000000000000000000000000000\",\"patch\":null,\"ref_name\":\"HEAD\",\"selector\":\"HEAD@{0}\",\"short_new_oid\":\"68dd00a\",\"stat\":null,\"summary\":\"commit: base\",\"timestamp\":0}],\"filters\":{\"author\":null,\"grep\":null,\"number\":null,\"patch\":false,\"since\":null,\"stat\":false,\"until\":null},\"pretty\":\"oneline\",\"ref_name\":\"HEAD\",\"total_count\":1},\"exit_code\":0,\"ok\":true}\n";
 
     let repo = create_deterministic_branch_query_fixture();
     let head = query_stdout(repo.path(), &["rev-parse", "HEAD"]);
@@ -2349,12 +2350,12 @@ fn repository_output_notes_matches_inline_expected() {
         "e5df6cee8ea5bf2847658b99ebccea657e698c61 68dd00aaff58c2fb07743045a98a9828e6df6831\n";
     const EXPECTED_SHOW_HUMAN: &str = "pinned";
     const EXPECTED_GET_REF_HUMAN: &str = "refs/notes/commits\n";
-    const EXPECTED_LIST_JSON: &str = "{\n  \"command\": \"notes\",\n  \"data\": {\n    \"action\": \"list\",\n    \"notes\": [\n      {\n        \"annotated_object\": \"68dd00aaff58c2fb07743045a98a9828e6df6831\",\n        \"note_hash\": \"e5df6cee8ea5bf2847658b99ebccea657e698c61\"\n      }\n    ],\n    \"ref\": \"refs/notes/commits\"\n  },\n  \"ok\": true\n}\n";
-    const EXPECTED_LIST_MACHINE: &str = "{\"command\":\"notes\",\"data\":{\"action\":\"list\",\"notes\":[{\"annotated_object\":\"68dd00aaff58c2fb07743045a98a9828e6df6831\",\"note_hash\":\"e5df6cee8ea5bf2847658b99ebccea657e698c61\"}],\"ref\":\"refs/notes/commits\"},\"ok\":true}\n";
-    const EXPECTED_GET_REF_JSON: &str = "{\n  \"command\": \"notes\",\n  \"data\": {\n    \"action\": \"get-ref\",\n    \"ref\": \"refs/notes/commits\"\n  },\n  \"ok\": true\n}\n";
-    const EXPECTED_GET_REF_MACHINE: &str = "{\"command\":\"notes\",\"data\":{\"action\":\"get-ref\",\"ref\":\"refs/notes/commits\"},\"ok\":true}\n";
-    const EXPECTED_SHOW_JSON: &str = "{\n  \"command\": \"notes\",\n  \"data\": {\n    \"action\": \"show\",\n    \"note_hash\": \"e5df6cee8ea5bf2847658b99ebccea657e698c61\",\n    \"object\": \"68dd00aaff58c2fb07743045a98a9828e6df6831\",\n    \"ref\": \"refs/notes/commits\",\n    \"text\": \"pinned\"\n  },\n  \"ok\": true\n}\n";
-    const EXPECTED_SHOW_MACHINE: &str = "{\"command\":\"notes\",\"data\":{\"action\":\"show\",\"note_hash\":\"e5df6cee8ea5bf2847658b99ebccea657e698c61\",\"object\":\"68dd00aaff58c2fb07743045a98a9828e6df6831\",\"ref\":\"refs/notes/commits\",\"text\":\"pinned\"},\"ok\":true}\n";
+    const EXPECTED_LIST_JSON: &str = "{\n  \"command\": \"notes\",\n  \"data\": {\n    \"action\": \"list\",\n    \"notes\": [\n      {\n        \"annotated_object\": \"68dd00aaff58c2fb07743045a98a9828e6df6831\",\n        \"note_hash\": \"e5df6cee8ea5bf2847658b99ebccea657e698c61\"\n      }\n    ],\n    \"ref\": \"refs/notes/commits\"\n  },\n  \"exit_code\": 0,\n  \"ok\": true\n}\n";
+    const EXPECTED_LIST_MACHINE: &str = "{\"command\":\"notes\",\"data\":{\"action\":\"list\",\"notes\":[{\"annotated_object\":\"68dd00aaff58c2fb07743045a98a9828e6df6831\",\"note_hash\":\"e5df6cee8ea5bf2847658b99ebccea657e698c61\"}],\"ref\":\"refs/notes/commits\"},\"exit_code\":0,\"ok\":true}\n";
+    const EXPECTED_GET_REF_JSON: &str = "{\n  \"command\": \"notes\",\n  \"data\": {\n    \"action\": \"get-ref\",\n    \"ref\": \"refs/notes/commits\"\n  },\n  \"exit_code\": 0,\n  \"ok\": true\n}\n";
+    const EXPECTED_GET_REF_MACHINE: &str = "{\"command\":\"notes\",\"data\":{\"action\":\"get-ref\",\"ref\":\"refs/notes/commits\"},\"exit_code\":0,\"ok\":true}\n";
+    const EXPECTED_SHOW_JSON: &str = "{\n  \"command\": \"notes\",\n  \"data\": {\n    \"action\": \"show\",\n    \"note_hash\": \"e5df6cee8ea5bf2847658b99ebccea657e698c61\",\n    \"object\": \"68dd00aaff58c2fb07743045a98a9828e6df6831\",\n    \"ref\": \"refs/notes/commits\",\n    \"text\": \"pinned\"\n  },\n  \"exit_code\": 0,\n  \"ok\": true\n}\n";
+    const EXPECTED_SHOW_MACHINE: &str = "{\"command\":\"notes\",\"data\":{\"action\":\"show\",\"note_hash\":\"e5df6cee8ea5bf2847658b99ebccea657e698c61\",\"object\":\"68dd00aaff58c2fb07743045a98a9828e6df6831\",\"ref\":\"refs/notes/commits\",\"text\":\"pinned\"},\"exit_code\":0,\"ok\":true}\n";
 
     let repo = create_deterministic_branch_query_fixture();
     let head = query_stdout(repo.path(), &["rev-parse", "HEAD"]);
@@ -2453,4 +2454,45 @@ fn test_worktree_mutations_still_record_operations() {
     let before_preview = op_count(p);
     assert_cli_success(&run_libra_command(&["add", "-n", "-u"], p), "add -n -u");
     assert_eq!(op_count(p), before_preview, "preview records no operation");
+}
+
+#[cfg(unix)]
+#[test]
+fn snapshot_scan_does_not_traverse_leading_symlinks() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+    for (path, content) in [("a/b/c/d", "d\n"), ("a/b-2/c/d", "d\n"), ("a/x", "x\n")] {
+        std::fs::create_dir_all(p.join(path).parent().unwrap()).unwrap();
+        std::fs::write(p.join(path), content).unwrap();
+    }
+    assert_cli_success(&run_libra_command(&["add", "."], p), "add tree");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "tree", "--no-gpg-sign"], p),
+        "commit tree",
+    );
+    std::fs::remove_dir_all(p.join("a/b")).unwrap();
+    std::os::unix::fs::symlink("b-2", p.join("a/b")).unwrap();
+    std::fs::remove_dir_all(p.join("a/b-2")).unwrap();
+    std::os::unix::fs::symlink("b", p.join("a/b-2")).unwrap();
+    assert_cli_success(&run_libra_command(&["add", "-A"], p), "add -A");
+    let staged = run_libra_command(&["ls-files", "-s", "a/b", "a/b-2"], p);
+    let lines: Vec<&str> = String::from_utf8_lossy(&staged.stdout)
+        .lines()
+        .map(str::to_string)
+        .collect::<Vec<_>>()
+        .leak()
+        .iter()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert!(lines.iter().all(|line| line.starts_with("120000 ")));
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "loop", "--no-gpg-sign"], p),
+        "commit loop",
+    );
+    assert_cli_success(&run_libra_command(&["reset", "--hard"], p), "reset hard");
+    assert_cli_success(
+        &run_libra_command(&["checkout", "main"], p),
+        "checkout main",
+    );
 }

@@ -5,7 +5,7 @@ Fetch objects from a remote and integrate the fetched branch into the current br
 ## Synopsis
 
 ```text
-libra pull [--ff-only] [--ff] [--no-ff] [--squash] [--no-commit] [--commit] [--autostash] [--no-progress] [--rebase] [--no-rebase] [--depth <n>] [<repository> [<refspec>]]
+libra pull [-v | --verbose] [-q | --quiet] [--ff-only] [--ff] [--no-ff] [--squash] [--no-commit] [--commit] [--log[=<n>] | --no-log] [--verify-signatures | --no-verify-signatures] [--autostash] [--no-progress] [-r | --rebase[=<mode>]] [--no-rebase] [--depth <n>] [<repository> [<refspec>]]
 ```
 
 ## Description
@@ -14,30 +14,39 @@ An unreadable attribute source or unsafe worktree path stops the preflight with 
 
 The merge preflight used by `pull` honors explicit `text`/`eol` clean comparison. A CRLF working file equal to its indexed LF content after conversion does not block `pull --ff-only`; real local changes still reject unsafe integration. Fetch and merge strategies are unchanged. `text=auto` uses the same comparison with binary detection and protection for historical CRLF index content. See [add](add.md) for `--renormalize`, bounded index evidence reads and remaining configuration limits.
 
-`libra pull` combines `fetch` and the same merge engine used by `libra merge`. It downloads new objects, updates remote-tracking refs, and then integrates the selected upstream into the current branch. A remote URL that points at a Git v2 bundle is re-read on every pull, so replacing the bundle file can fast-forward the current branch. The `<repository>` may be an anonymous local-path / `file://` URL spec, which is resolved as an unnamed remote and merges the brought-down ref (issues/480 HP-06).
+`libra pull` combines `fetch` and the same merge engine used by `libra merge`. It downloads new objects, updates remote-tracking refs (for configured remotes or explicit `<src>:<dst>` refspecs), and then integrates the selected upstream into the current branch. A remote URL that points at a Git v2 bundle is re-read on every pull, so replacing the bundle file can fast-forward the current branch. The `<repository>` may be an anonymous local-path / `file://` URL spec, which is resolved as an unnamed remote and merges the brought-down ref (issues/480 HP-06). **Behavior note (PL-10):** an anonymous local-path, `.`, or `file://` repository without an explicit `<src>:<dst>` refspec keeps `FETCH_HEAD`-only semantics and writes no `refs/remotes/*` tracking refs (when `<refspec>` is omitted, it pulls remote `HEAD`, including detached `HEAD`); pass an explicit branch/tag `<src>:<dst>` refspec if you also want to write `<dst>`.
 
-With `--rebase` (`-r`), the integration step instead replays local-only commits on top of the fetched upstream tip. This is equivalent to `libra fetch` followed by `libra rebase <upstream>`.
+With `-r` / `--rebase[=<mode>]`, the integration step replays local-only commits on top of the fetched upstream tip. `--rebase` accepts Git booleans (`true`/`false`/`yes`/`no`/`on`/`off`/`1`/`0`, case-insensitive; `--rebase=` means `false`), `interactive`/`i` (runs an interactive rebase using the same sequence-editor order as `libra rebase -i`, skipping the editor when fast-forwardable), and short `-r<value>` (taking the remainder of the token as the mode). `merges`/`m` is explicitly refused before fetch with `LBR-UNSUPPORTED-001` (exit 128), and invalid values (including `preserve`/`p`; unlike Git, Libra does not print an extra superseded line) are refused before fetch with `LBR-CLI-002` (exit 129). When used with an explicit `<repository> <refspec>`, `pull --rebase` rebases onto the fetched target (for an anonymous repository such as `.`, a local path, or `file://` without an explicit `:dst`, it stays `FETCH_HEAD`-only without creating `refs/remotes/*` and passes the fetched commit OID to the `pre-rebase` hook, matching Git; explicit `<src>:<dst>` writes and targets `<dst>`, while configured remotes keep `<remote>/<branch>`). If replay hits conflicts, resolve them and run `libra rebase --continue` or abort with `libra rebase --abort`.
 
-With `--ff-only`, pull fetches the upstream but refuses to create a merge commit when local and remote histories have diverged. Fast-forward and already-up-to-date pulls can succeed when the integration preflight allows them; an unresolved index still blocks the merge phase. `--ff-only` conflicts with `--rebase`, `--ff`, and `--no-ff`; like Git, it may be combined with `--squash`, `--no-commit`, or `--commit`.
+On an **unborn branch** (current branch has no commits yet), a requested rebase (`--rebase`/`-r` or `branch.<name>.rebase`/`pull.rebase`, even when `--ff-only` folds dispatch to merge) checks the index before fetch: if any entries are staged, `pull` refuses with `fatal: Updating an unborn branch with changes added to the index.` (`LBR-REPO-003`, exit 128) without fetching or modifying repository state. When the index is empty, rebase mode performs an initial pull via the fast-forward merge path (JSON output contains `merge` with `old_commit: null`, omitting `rebase`).
 
-With `--no-ff`, pull always records a real merge commit even when the upstream could be fast-forwarded, mirroring `git pull --no-ff`. `--ff` explicitly allows a fast-forward and overrides `pull.ff` for the invocation. `--ff`, `--no-ff`, and `--ff-only` are mutually exclusive and conflict with `--rebase`; each may be combined with `--commit`.
+On a **detached HEAD**, merge-mode `pull` with an explicit target (`<repository> <refspec>`, or an anonymous `<repository>` pulling remote `HEAD`, including `--ff-only --rebase`) succeeds while keeping `HEAD` detached (`branch: null` in JSON). Bare `libra pull` or `libra pull <configured-remote>` without a refspec prints Git's advisory block starting with `You are not currently on a branch.` (`LBR-REPO-003`, exit 128; Git exits 1). Rebase mode with a target on a detached HEAD is refused before fetch with `LBR-UNSUPPORTED-001` (exit 128).
 
-Merge-only flags (`--ff-only`, `--ff`, `--no-ff`, `--squash`, `--no-commit`, and `--commit`) also select the merge path when `pull.rebase` or `branch.<name>.rebase` is configured. Contradictory explicit merge flags are rejected before fetch.
+When rebase is requested (from `--rebase`/`-r` or `branch.<name>.rebase`/`pull.rebase`, even if `--ff-only` folds dispatch to merge) on a branch that already has commits and `--autostash` is not passed, tracked local changes are refused before fetch with `cannot pull with rebase: You have unstaged changes.` or `cannot pull with rebase: Your index contains uncommitted changes.` (`LBR-REPO-003`, exit 128, `Hint: Please commit or stash them.`). Untracked files do not block this preflight, and `--autostash` allows pulling on a dirty working tree. After fetch, when the effective mode is rebase and `HEAD` is an ancestor of the fetched tip (fast-forwardable or already up to date), `pull` runs the fast-forward merge path instead of invoking rebase and forwards `--squash`, `--no-commit`, `--commit`, `--log`, `--verify-signatures`, and `--autostash` to merge; diverged and local-ahead histories continue to run rebase (ignoring `--squash`/`--no-commit`/`--commit`/`--log`, and emitting `warning: ignoring --verify-signatures for rebase` when CLI `--verify-signatures` was passed).
+
+With `--ff-only`, pull fetches the upstream but refuses to create a merge commit when local and remote histories have diverged. Fast-forward and already-up-to-date pulls can succeed when the integration preflight allows them; an unresolved index still blocks the merge phase. Like Git, `--ff`, `--no-ff`, and `--ff-only` are last-one-wins on the command line (none of them conflict at parse time); `--ff-only` overrides `--rebase` in either order, while `--rebase` overrides `--ff` and `--no-ff`. `--ff-only` may also be combined with `--squash`, `--no-commit`, or `--commit`.
+
+With `--no-ff`, pull always records a real merge commit even when the upstream could be fast-forwarded, mirroring `git pull --no-ff`. `--ff` explicitly allows a fast-forward and overrides `pull.ff` for the invocation. `--ff`, `--no-ff`, and `--ff-only` resolve by last-one-wins and may be combined with `--commit` or `--rebase` (with precedence resolved per Git: `--ff-only` wins over `--rebase`, and `--rebase` wins over `--ff`/`--no-ff`).
+
+When no CLI `--rebase`/`--no-rebase` flag is passed, `branch.<name>.rebase` / `pull.rebase` decides whether rebase is requested and is not overridden by `--ff`, `--no-ff`, `--squash`, `--no-commit`, or `--commit`. A command-line `--rebase` or `--no-rebase` relaxes `pull.ff=only` to `--ff` for the invocation (whereas `pull.ff=only` with configured `pull.rebase=true` and no CLI rebase flag still enforces fast-forward-only). `--squash`, `--no-commit`, and `--commit` are accepted alongside `--rebase` (ignored when rebasing diverged history, and forwarded when fast-forwardable). Contradictory merge-commit options (`--squash` with `--no-commit`/`--commit`) are still rejected before fetch.
 
 With `--depth <n>`, the fetch phase is limited to a shallow history of `n` commits per tip before integration, mirroring `git pull --depth`. `--depth` is fetch-only and conflicts with `--rebase`. The selected upstream must support shallow-boundary negotiation; a local Libra upstream fails closed with `LBR-REPO-002` before integration.
 
 When command-line integration flags are omitted, Libra honors Git-style pull defaults
 from local, global, then system config (variable names are case-insensitive):
 `branch.<name>.rebase` overrides `pull.rebase`, and `pull.ff` accepts `true`, `false`,
-or `only`. CLI flags still take precedence. Local and global encrypted values are
-decrypted before validation. `pull.rebase=merges`/`interactive` (and `m`/`i`) are
-recognized Git modes but are explicitly unsupported by Libra pull and fail with an
-actionable `LBR-CLI-002` diagnostic. Empty or otherwise invalid local/global configured
-values fail before fetch or integration with `LBR-CLI-002`; local/global config read
-failures use `LBR-IO-001`. An unreadable or unsupported system config scope is skipped,
-so a lower-precedence default or the built-in merge behavior can still be used.
+or `only`. `merge.log` and `merge.verifySignatures` are read on merge-dispatched paths
+(including fast-forwardable rebase), validated even when overridden by `--no-log` or
+`--no-verify-signatures` (matching Git), and skipped when running a real rebase. CLI flags
+still take precedence. Local and global encrypted values are decrypted before validation.
+`pull.rebase=interactive`/`i` runs an interactive rebase, while `pull.rebase=merges`/`m`
+(case-sensitive; e.g. `Merges` is a bad boolean config value) is explicitly unsupported
+and fails with `LBR-CLI-002`. Empty or otherwise invalid local/global configured values
+fail before fetch or integration with `LBR-CLI-002`; local/global config read failures
+use `LBR-IO-001`. An unreadable or unsupported system config scope is skipped, so a
+lower-precedence default or the built-in merge behavior can still be used.
 
-When invoked with no arguments, the command reads the current branch tracking configuration (`branch.<name>.remote` and `branch.<name>.merge`). A configured local upstream (`branch.<name>.remote=.`, written by `libra branch -u <local-branch>`) is refused before any network or `FETCH_HEAD` write (`LBR-CLI-003`, exit 129); Git 2.54 `fetch`/`pull` can operate on a local upstream — that support is deferred to [issues/480 HP-16](https://github.com/libra-tools/libra/issues/480). An explicit repository argument `.` keeps the existing `remote '.' not found` path. When `<repository>` is given alone, the current branch name is used as the remote branch. When both `<repository>` and `<refspec>` are given, the specified remote branch is fetched and merged.
+When invoked with no arguments, the command reads the current branch tracking configuration (`branch.<name>.remote` and `branch.<name>.merge`). A configured local upstream (`branch.<name>.remote=.`, written by `libra branch -u <local-branch>`) is supported and integrates the local branch named by `branch.<name>.merge` directly using `FETCH_HEAD`-only semantics without creating `refs/remotes/*` tracking refs ([issues/480 HP-16](https://github.com/libra-tools/libra/issues/480)). When a configured `<repository>` is given alone, the current branch name is used as the remote branch. When an anonymous local-path, `.`, or `file://` `<repository>` is given—either alone (pulling remote `HEAD`) or with a destination-less `<refspec>`—`pull` keeps `FETCH_HEAD`-only semantics without updating `refs/remotes/*` tracking refs, while an explicit `<src>:<dst>` refspec updates `<dst>` and integrates it; if `<dst>` names the currently checked-out branch (`refs/heads/<current>`), `pull` enforces the fast-forward/`+` rule and defers updating that branch, index, and working tree to the integration phase (while still refusing destinations checked out in another linked worktree). For a configured remote, giving `<repository>` alone uses the current branch name and giving both `<repository>` and `<refspec>` fetches and integrates the specified remote ref.
 
 Before its merge phase starts, pull inherits `libra merge`'s index check. If there is no merge state but unresolved entries remain (for example after a conflicted squash), the merge phase fails with `LBR-CONFLICT-002` (exit 128, `phase: "merge"`) even when the fetched target is already up to date. That phase preserves HEAD, the index and working tree, and directs you to resolve the conflicts, stage them with `libra add`, then make a plain `libra commit`. Existing merge state retains the usual `merge --continue` / `--abort` guidance. Fetch may already have downloaded objects and updated remote-tracking refs before this merge-phase refusal.
 
@@ -62,7 +71,7 @@ objects and remote-tracking refs; fast-forward and already-up-to-date
 integration do not consume the setting. Arbitrary clean/smudge filters remain
 unsupported.
 
-With `--squash`, pull fetches and computes the merge but stages the merged tree without creating a commit or moving `HEAD`, leaving the result ready for a single-parent plain `libra commit` (mirroring `git pull --squash`). Even on conflict, no merge state is recorded and HEAD stays unchanged; resolve and stage the files before that ordinary commit. `merge --continue`, `--abort` and `--restart` report `no merge in progress`. With `--no-commit`, pull performs the merge and stages the result but stops before committing, recording merge state so the two-parent commit can be finalized with `libra merge --continue`. `--squash` and `--no-commit` conflict with each other and with `--rebase`. `--commit` requests that the merge be committed and is last-one-wins with `--no-commit` (the final flag decides); it does not itself force a merge commit or override the selected fast-forward policy, and conflicts only with `--squash` and `--rebase`.
+With `--squash`, pull fetches and computes the merge but stages the merged tree without creating a commit or moving `HEAD`, leaving the result ready for a single-parent plain `libra commit` (mirroring `git pull --squash`). Even on conflict, no merge state is recorded and HEAD stays unchanged; resolve and stage the files before that ordinary commit. `merge --continue`, `--abort` and `--restart` report `no merge in progress`. With `--no-commit`, pull performs the merge and stages the result but stops before committing, recording merge state so the two-parent commit can be finalized with `libra merge --continue`. `--squash` and `--no-commit` conflict with each other. `--commit` requests that the merge be committed and is last-one-wins with `--no-commit` (the final flag decides); it does not itself force a merge commit or override the selected fast-forward policy, and conflicts only with `--squash`. All three flags are accepted alongside `--rebase` (ignored when rebasing diverged history, and forwarded when a fast-forwardable rebase dispatches through merge).
 
 With `--autostash`, pull stashes your tracked working-tree changes before integrating (so a dirty tree does not block the merge/rebase) and re-applies them when the integration concludes. What "concludes" means depends on the path: the **rebase** path restores them even when the rebase fails; the **merge** path uses `libra merge`'s own autostash, which re-applies on a clean result or an up-front failure but **holds** the stash (JSON `autostash: "kept"`) while a conflicted non-squash merge is in progress — it is re-applied by `libra merge --continue` or `libra merge --abort`, never lost. A conflicted squash instead saves its autostash directly in `stash list` without applying it, preserving the unresolved index and working tree; resolve and commit the squash, then run `libra stash pop`. Saving failure warns and preserves the held sidecar reference. Untracked and ignored files are left in place. If re-applying the stash conflicts, the stash is promoted to the stash list and the failure is reported; recover it with `libra stash pop`.
 
@@ -96,28 +105,33 @@ these modes warn and are not authorization for remote synchronization.
 
 ## Options
 
-When `core.sparseCheckout=true` this command fails closed with `LBR-UNSUPPORTED-001`: it would rewrite the working tree (or the index/stash) around the whole tree instead of the sparse view (sparse cone materialisation is not implemented yet).
+When `core.sparseCheckout=true` this command fails closed with `LBR-UNSUPPORTED-001`: sparse-aware rewriting is not implemented for `pull` yet (use `fetch` + sparse-aware `merge` / `checkout` / `switch` / `reset` / `restore`).
 
 | Flag / Argument | Description | Example |
 |-----------------|-------------|---------|
-| `<repository>` | Remote name to pull from. When omitted, uses the current branch's configured upstream. | `libra pull origin` |
-| `<refspec>` | Branch name or explicit refspec on the remote (including `refs/tags/<tag>:<branch>` / `<tag>:<branch>`). Requires `<repository>`. When omitted, uses the current branch name. | `libra pull origin main` / `libra pull origin v1:refs/heads/from-tag` |
-| `--ff-only` | Refuse to create a merge commit; permits only fast-forward or already-up-to-date integration; unresolved index entries still refuse the merge phase. Conflicts with `--rebase`, `--ff`, and `--no-ff`. | `libra pull --ff-only` |
-| `--ff` | Explicitly allow a fast-forward merge, overriding `pull.ff=false|only`. Conflicts with `--no-ff`, `--ff-only`, and `--rebase`. | `libra pull --ff` |
-| `--no-ff` | Always create a merge commit even when a fast-forward is possible. Conflicts with `--ff`, `--ff-only`, and `--rebase`. | `libra pull --no-ff` |
-| `--squash` | Stage the merged tree without committing, moving `HEAD`, or recording merge state, including on conflict. Resolve and stage conflicts, then make a plain single-parent `libra commit`; merge control actions are unavailable. Conflicts with `--no-commit`, `--rebase`. | `libra pull --squash` |
-| `--no-commit` | Merge and stage but stop before committing, recording merge state to finalize with `libra merge --continue`. Conflicts with `--squash`, `--rebase`. | `libra pull --no-commit` |
-| `--commit` | Commit the merge result; last-one-wins with `--no-commit` and does not override fast-forward policy. Conflicts with `--squash` and `--rebase`. | `libra pull --commit` |
+| `<repository>` | Remote name or anonymous local-path / `.` / `file://` repository to pull from. When omitted, uses the current branch's configured upstream. An anonymous repository keeps `FETCH_HEAD`-only semantics without writing `refs/remotes/*` tracking refs (unless an explicit `<src>:<dst>` refspec is supplied), and omitting `<refspec>` pulls remote `HEAD` (including detached `HEAD`). | `libra pull origin` / `libra pull ../upstream` |
+| `<refspec>` | Branch name or explicit refspec on the remote (including `<src>:<dst>` branch/tag forms such as `refs/heads/main:refs/heads/topic` or `v1:refs/heads/from-tag`). Requires `<repository>`. When omitted for a configured remote, uses the current branch name; when omitted for an anonymous repository, pulls remote `HEAD`. | `libra pull origin main` / `libra pull origin v1:refs/heads/from-tag` |
+| `--ff-only` | Refuse to create a merge commit; permits only fast-forward or already-up-to-date integration; unresolved index entries still refuse the merge phase. Last-one-wins with `--ff` and `--no-ff`; overrides `--rebase` in either order. | `libra pull --ff-only` |
+| `--ff` | Explicitly allow a fast-forward merge, overriding `pull.ff=false|only`. Last-one-wins with `--no-ff` and `--ff-only`; overridden by `--rebase` and configured `pull.rebase=true`. | `libra pull --ff` |
+| `--no-ff` | Always create a merge commit even when a fast-forward is possible. Last-one-wins with `--ff` and `--ff-only`; overridden by `--rebase` and configured `pull.rebase=true`. | `libra pull --no-ff` |
+| `--squash` | Stage the merged tree without committing, moving `HEAD`, or recording merge state, including on conflict. Resolve and stage conflicts, then make a plain single-parent `libra commit`; merge control actions are unavailable. Conflicts with `--no-commit` and `--commit`; accepted with `--rebase` (ignored when rebasing diverged history, forwarded when fast-forwardable). | `libra pull --squash` |
+| `--no-commit` | Merge and stage but stop before committing, recording merge state to finalize with `libra merge --continue`. Conflicts with `--squash`; last-one-wins with `--commit`; accepted with `--rebase` (ignored when rebasing diverged history, forwarded when fast-forwardable). | `libra pull --no-commit` |
+| `--commit` | Commit the merge result; last-one-wins with `--no-commit` and does not override fast-forward policy. Conflicts with `--squash`; accepted with `--rebase` (ignored when rebasing diverged history, forwarded when fast-forwardable). | `libra pull --commit` |
+| `--log[=<n>]` | Populate the merge commit message with at most `<n>` (default 20; signed integer with optional `k`/`m`/`g` suffix; `<= 0` disables) one-line commit summaries from the merged side. Last-one-wins with `--no-log`; falls back to `merge.log`; ignored in rebase mode without warning. | `libra pull --log=5 origin main` |
+| `--no-log` | Disable shortlog descriptions in the merge commit message, overriding `--log` and `merge.log`. | `libra pull --no-log origin main` |
+| `--verify-signatures` | Verify that the tip commit being merged has a valid signature against the repository vault key (GPG trust levels are not modelled). Last-one-wins with `--no-verify-signatures`; falls back to `merge.verifySignatures`; forwarded on merge-dispatched paths including fast-forwardable rebase; emits `warning: ignoring --verify-signatures for rebase` when running a real rebase. | `libra pull --verify-signatures origin main` |
+| `--no-verify-signatures` | Skip signature verification on merged commits, overriding `--verify-signatures` and `merge.verifySignatures`. | `libra pull --no-verify-signatures origin main` |
 | `--autostash` | Stash tracked changes before integrating and re-apply them when the integration concludes (rebase: even on failure; merge: held across a non-squash conflict until `merge --continue`/`--abort`; conflicted squash: saved directly in `stash list` for `stash pop` after resolution and commit), so `pull` works on a dirty tree. Untracked/ignored files are left in place. | `libra pull --autostash` |
 | `--no-progress` | Suppress the fetch progress meter (the "Receiving objects" spinner), matching `git pull --no-progress`. | `libra pull --no-progress` |
 | `--notes` | Forward to the fetch: also import the file-dependency graph (`refs/notes/deps`, lore.md 3.2) from a **local Libra** upstream. Default OFF (Git parity); a network/plain-Git upstream warns and imports nothing (deferred, D17). See `libra fetch --notes`. | `libra pull --notes` |
 | `--depth <n>` | Limit the fetch phase to a shallow history of `n` commits per tip. Conflicts with `--rebase`. Local Libra upstreams fail closed with `LBR-REPO-002` because they cannot advertise shallow boundaries (accepted end state, decision D20). | `libra pull --depth 1` |
-| `-r`, `--rebase` | After fetching, rebase the current branch onto the upstream tip instead of merging. | `libra pull --rebase` |
+| `-r`, `--rebase[=<mode>]` | After fetching, rebase the current branch onto the upstream tip instead of merging. Accepts Git booleans (`--rebase=` means `false`), `interactive`/`i` (runs an interactive rebase using `GIT_SEQUENCE_EDITOR`/`sequence.editor`/`GIT_EDITOR`/`core.editor`/`VISUAL`/`EDITOR`, skipping the editor when fast-forwardable), and short `-r<value>`. `merges`/`m` is refused (`LBR-UNSUPPORTED-001`); invalid values (including `preserve`/`p`) are refused (`LBR-CLI-002`). | `libra pull --rebase=interactive origin main` / `libra pull -rtrue . side` |
 | `--no-rebase` | Merge instead of rebasing, countermanding an earlier `--rebase`/`-r` and overriding `pull.rebase` for this invocation. | `libra pull --no-rebase` |
 | `--allow-unrelated-histories` | Allow merging histories that have no common ancestor (Git parity), forwarded to the merge phase. Without it, pulling unrelated histories is refused with a hint pointing at this flag. | `libra pull --allow-unrelated-histories origin main` |
-| `--json` | Emit structured JSON envelope to stdout (global flag). | `libra pull --json` |
-| `--machine` | Compact single-line JSON; suppresses progress (global flag). | `libra pull --machine` |
-| `--quiet` | Suppress all progress and merge summary output. | `libra pull --quiet` |
+| `-v, --verbose` | Be more verbose; combines with `-q`/`--quiet` in command-line order like Git (including bundles like `-qv`/`-vq` and root `-q`). Verbose output currently matches default output (unlike Git, `= [up to date]` lines are not printed). | `libra pull -v origin main` |
+| `-q, --quiet` | Suppress all progress, fetch report, and merge/rebase summary output; combines with `-v`/`--verbose` in command-line order. | `libra pull --quiet` |
+| `--json` | Emit structured JSON envelope to stdout (global flag); suppresses interactive editor stdout/stderr so JSON streams remain clean. | `libra pull --json` |
+| `--machine` | Compact single-line JSON; suppresses progress and interactive editor stdio (global flag). | `libra pull --machine` |
 
 ## Repository hooks
 
@@ -143,13 +157,16 @@ libra pull --rebase origin main
 
 ## Human Output
 
-Default human mode writes fetch progress to `stderr` and the pull summary to `stdout`.
+Default human mode splits output channels like Git: fetch progress, the fetch report and the rebase completion line go to stderr, while the merge summary (and rebase already-up-to-date / fast-forward summary) goes to stdout. An initial pull into an unborn branch prints no merge summary and writes nothing to stdout.
 
 Fast-forward:
 
 ```text
+# stderr:
 From git@github.com:user/repo.git
    abc1234..def5678  origin/main
+
+# stdout:
 Updating abc1234..def5678
 Fast-forward
  3 files changed
@@ -158,8 +175,11 @@ Fast-forward
 Clean three-way merge:
 
 ```text
+# stderr:
 From git@github.com:user/repo.git
    abc1234..def5678  origin/main
+
+# stdout:
 Updating abc1234..def5678
 Merge made by the 'three-way' strategy.
  2 files changed
@@ -168,11 +188,24 @@ Merge made by the 'three-way' strategy.
 Already up to date:
 
 ```text
+# stderr:
 From git@github.com:user/repo.git
+
+# stdout:
 Already up to date.
 ```
 
-No tracking information:
+Initial pull into an unborn branch:
+
+```text
+# stderr:
+From ../parent
+
+# stdout:
+(empty — writes nothing to stdout)
+```
+
+No tracking information (stderr):
 
 ```text
 There is no tracking information for the current branch.
@@ -189,12 +222,16 @@ If you wish to set tracking information for this branch you can do so with:
 Rebase:
 
 ```text
+# stderr:
 From git@github.com:user/repo.git
    abc1234..def5678  origin/main
 Successfully rebased 2 commits onto 'origin/main' (1111111..2222222).
+
+# stdout:
+(empty)
 ```
 
-`--quiet` suppresses all progress and merge summary output.
+`--quiet` suppresses all progress, fetch report, and merge/rebase summary output (it does not silence a user-configured interactive sequence editor).
 
 ## Structured Output
 
@@ -261,10 +298,10 @@ Rebase output omits `merge` and includes `rebase`:
 
 ### Schema Notes
 
-- `branch` is the current local branch being updated.
-- `upstream` is the remote tracking branch name, such as `"origin/main"`.
+- `branch` is the current local branch being updated, or `null` when pulling on a detached `HEAD`.
+- `upstream` is the remote tracking branch name, such as `"origin/main"`, or `"<repository>/HEAD"` when pulling an anonymous repository without a refspec.
 - `fetch.refs_updated` lists remote refs that changed during fetch.
-- Exactly one of `merge` or `rebase` is present, depending on the effective integration mode selected by CLI flags and `pull.rebase`/`branch.<name>.rebase` defaults. Therefore a configured `pull.rebase=true` can produce the `rebase` object even when the command did not include `--rebase`.
+- Exactly one of `merge` or `rebase` is present, depending on the effective integration mode selected by CLI flags and `pull.rebase`/`branch.<name>.rebase` defaults. Therefore a configured `pull.rebase=true` can produce the `rebase` object even when the command did not include `--rebase`, while a fast-forwardable, already-up-to-date, or unborn-branch `--rebase` pull dispatches through fast-forward merge and emits the `merge` object (omitting `rebase`, with `old_commit: null` on an unborn branch).
 - `merge.old_commit` is the pre-merge `HEAD`; it is `null` on the first pull into an empty local branch.
 - `merge.strategy` is `"fast-forward"`, `"three-way"`, or `"already-up-to-date"`.
 - `merge.commit` is the new HEAD commit after merge; it is `null` when up to date.
@@ -283,10 +320,15 @@ Rebase output omits `merge` and includes `rebase`:
 | Fast-forward integration | Supported | Supported | N/A |
 | Fast-forward-only pull | `libra pull --ff-only` | `git pull --ff-only` | N/A |
 | Three-way integration | Supported through merge engine | Supported | N/A |
-| Rebase on pull | `libra pull --rebase` | `git pull --rebase` | N/A |
-| Rebase config defaults | `branch.<name>.rebase` overrides `pull.rebase` when no CLI rebase flag is present | Same | N/A |
+| Rebase on pull | `libra pull --rebase[=<mode>]` (`true`/`false`/Git booleans, `interactive`/`i`, short `-r<value>`; explicit `<repo> <refspec>` rebases onto the fetched ref; fast-forwardable/up-to-date/unborn dispatches to fast-forward merge; `merges`/`m` refused) | `git pull --rebase[=<mode>]` | N/A |
+| Rebase vs ff flag precedence | `--ff`/`--no-ff`/`--ff-only` last-one-wins; `--ff-only` overrides `--rebase` in either order; `--rebase` overrides `--ff`/`--no-ff` | Same | N/A |
+| Rebase config defaults | `branch.<name>.rebase` overrides `pull.rebase` when no CLI `--rebase`/`--no-rebase` flag is present (`interactive`/`i` supported, `merges`/`m` refused; case-sensitive); CLI `--rebase`/`--no-rebase` relaxes `pull.ff=only` | Same | N/A |
 | Force merge commit | `libra pull --no-ff` | `git pull --no-ff` | N/A |
 | Fast-forward config defaults | `pull.ff=true|false|only` when no CLI fast-forward flag is present | Same | N/A |
+| Merge shortlog | `libra pull --log[=<n>]` / `--no-log`, `merge.log` (ignored in rebase mode) | Same | N/A |
+| Signature verification | `libra pull --verify-signatures` / `--no-verify-signatures`, `merge.verifySignatures` (vault key only; warns on rebase) | `git pull --verify-signatures` (GPG keyring & trust levels) | N/A |
+| Verbosity | `-v`/`--verbose` and `-q`/`--quiet` combine in command-line order | Same | N/A |
+| Detached HEAD pull | Merge mode with explicit target works (HEAD stays detached, JSON `branch: null`); bare/configured-remote prints Git advisory; `--rebase` refused | Same (Git also supports `--rebase` on detached HEAD) | N/A |
 | Shallow pull | `libra pull --depth 1` | `git pull --depth 1` | N/A; requires a Git shallow-capable upstream, local Libra upstreams fail closed |
 | Squash | `libra pull --squash` | `git pull --squash` | N/A |
 | No-commit | `libra pull --no-commit` (finalize with `libra merge --continue`) | `git pull --no-commit` | N/A |
@@ -304,12 +346,18 @@ Every `PullError` variant maps to an explicit `StableErrorCode`. Fetch, merge, a
 
 | Scenario | Error Code | Exit | Hint |
 |----------|-----------|------|------|
-| HEAD is detached | `LBR-REPO-003` | 128 | "checkout a branch before pulling" |
+| Detached HEAD without explicit target (`libra pull` / `libra pull <configured-remote>`) | `LBR-REPO-003` | 128 | Unprefixed Git-style advisory block starting with `You are not currently on a branch.` (Git exits 1) |
+| Detached HEAD with `--rebase` and explicit target | `LBR-UNSUPPORTED-001` | 128 | "check out a branch first, or pull without --rebase" |
+| Unborn branch with requested rebase and staged index entries (pre-fetch) | `LBR-REPO-003` | 128 | `fatal: Updating an unborn branch with changes added to the index.` |
+| Invalid `--rebase=<value>` / `-r<value>` (including `preserve`/`p`; pre-fetch; no extra superseded line) | `LBR-CLI-002` | 129 | — |
+| Unsupported `--rebase=merges` / `--rebase=m` (pre-fetch) | `LBR-UNSUPPORTED-001` | 128 | "use --rebase for a linear replay, or --no-rebase to merge" |
+| Invalid `--log=<value>` (pre-fetch; Git rejects post-fetch) | `LBR-CLI-002` | 129 | — |
 | No tracking info for branch | `LBR-REPO-003` | 128 | Git-style advisory block with `libra pull <remote> <branch>` and `libra branch --set-upstream-to=...` |
 | Remote not found | `LBR-CLI-003` | 129 | "use 'libra remote -v' to see configured remotes" |
-| Configured local upstream (`branch.<name>.remote=.`) | `LBR-CLI-003` | 129 | "use 'libra branch --unset-upstream' to clear the local upstream"; network support is issues/480 HP-16 |
 | Invalid `pull.rebase`, `branch.<name>.rebase`, or `pull.ff` config value | `LBR-CLI-002` | 129 | "libra config <key> <value>" |
-| Unsupported `pull.rebase=merges|interactive` mode | `LBR-CLI-002` | 129 | Use boolean rebase or an explicit supported pull flag |
+| Unsupported `pull.rebase=merges\|m` mode (case-sensitive) | `LBR-CLI-002` | 129 | Use boolean rebase, `interactive`/`i`, or an explicit supported pull flag |
+| Invalid `merge.log` or `merge.verifySignatures` config value (validated pre-merge even when overridden by `--no-log`/`--no-verify-signatures`, matching Git) | `LBR-CLI-002` | 129 | — |
+| Merge: unsigned tip commit or bad signature under `--verify-signatures` / `merge.verifySignatures=true` (`phase: "merge"`; vault key only) | `LBR-REPO-003` | 128 | — |
 | Invalid `merge.renames` / `merge.renameLimit` / `merge.directoryRenames` / `merge.renormalize` (inherited from `libra merge`) | `LBR-REPO-003` | 128 | Set the named merge key to a supported value or remove it |
 | Fetch: network unreachable / timeout | `LBR-NET-001` | 128 | "check network connectivity and retry" |
 | Fetch: packet-read connection reset / non-protocol IO failure | `LBR-NET-001` | 128 | "check network connectivity and retry" |
@@ -323,6 +371,7 @@ Every `PullError` variant maps to an explicit `StableErrorCode`. Fetch, merge, a
 | Merge or rebase would have to arbitrate a `160000` gitlink (submodule) | `LBR-UNSUPPORTED-001` | 128 | Resolve the submodule pointer outside Libra, or drop the gitlink entry — refused before the autostash and before any index/worktree write (see `docs/commands/merge.md`) |
 | Merge: recursive virtual ancestor would nest deeper than 20 levels or fold more than 32 bases at one level | `LBR-UNSUPPORTED-001` | 128 | Merge the branches' common ancestors together first, or pull with `--rebase` (see `docs/commands/merge.md`) |
 | Rebase: conflict during replay | `LBR-CONFLICT-001` | 128 | "resolve conflicts, stage them, then run 'libra rebase --continue'" |
+| Rebase requested with tracked local changes (pre-fetch) | `LBR-REPO-003` | 128 | "Please commit or stash them." (Git prints this as a second `error:` line; Libra emits it as `Hint:`) |
 | Rebase: dirty worktree | `LBR-REPO-003` | 128 | "commit or stash your changes before rebasing" |
 | Merge: invalid target | `LBR-CLI-003` | 129 | "verify the upstream ref and try again" |
 | Merge: unrelated histories or invalid merge state | `LBR-REPO-003` | 128 | "inspect branch history and merge state" |
@@ -543,7 +592,7 @@ existing command hints and structured error fields retain their behavior.
 
 ## Issue #477 notes
 
-refuses a local upstream (`branch.<name>.remote=.`)
+Historical note (#477): a configured local upstream (`branch.<name>.remote=.`) was originally refused fail-closed and is now supported directly (`issues/480 HP-16`).
 
 
 > `clone --separate-git-dir` pointer layout: when `<worktree>/.libra` is a `gitdir:`
@@ -551,3 +600,25 @@ refuses a local upstream (`branch.<name>.remote=.`)
 > `HEAD` or ref write. Only `status`, `log`, `cat-file`, the no-argument `branch`
 > listing, `alternates list`, `clone`, `upgrade`, `ui`, `login`, `whoami`, `logout` and
 > `completions` run in that layout.
+
+initial pull into an unborn branch records initial pull.
+
+merge and pull ff-only print git's diverging advice unless `advice.diverging=false` is configured (via config or `-c advice.diverging=false`), which suppresses the diverging advice block while preserving `fatal: Not possible to fast-forward, aborting.` (exit 128). The merge phase also inherits overlap-only dirty-worktree checks and Git-exact staged/overlap refusal messages (`Merge with strategy <strategy> failed.`, empty stdout, no `--continue`/`--abort` hints).
+
+Integration precedence: `--ff-only` wins over `--rebase`; `--rebase` wins over `--ff`/`--no-ff`; configured `pull.ff=only` wins over configured `pull.rebase`; configured `pull.rebase=true` wins over CLI `--ff`/`--no-ff`; configured `pull.rebase=false` lets the ff flags decide.
+
+With an explicit repository and refspec, `pull --rebase . <branch>` rebases onto that local branch without requiring `branch.<name>.remote`/`merge`; `--ff`/`--no-ff` do not disable the rebase, while `--ff-only` still rejects divergent history.
+
+A pull conflict exits **1**. A fast-forward dirty/untracked refusal exits **1**; the three-way equivalent exits **2**. The stable code remains `LBR-CONFLICT-002`.
+
+## Wave AD Notes (`MP2-12`)
+
+- `libra pull --verify-signatures` distinguishes `UntrustedMergeSignature` from `BadMergeSignature` consistently with `libra merge --verify-signatures` (`MP2-12` / `#1004`).
+## Wave AE Notes (`CFP-24`, `MP2-08`)
+
+- Supports destination-less tag refspec DWIM (`libra pull origin v1.0`) and inherits `merge.ff` when `pull.ff` is unset (`DEFER-I997-01`).
+## Wave AF Notes (`MP2-01` — closes `#532` & `MP2` 21/21)
+
+- **Signature verification (`pull.verifySignatures`)**: reads `pull.verifySignatures` before falling back to `merge.verifySignatures`, with last-wins `--verify-signatures` / `--no-verify-signatures` overrides.
+- **Rebase & autostash parity (`DEFER-PL-04/05/06/12`)**: allows `--depth` with `--rebase`, supports `--rebase=merges` / `m` and `pull.rebase=merges`, supports detached-HEAD `pull --rebase` (including `--abort`), adds `--no-autostash`, and honors `pull.autostash` / `rebase.autostash` via held `rebase-aux.json` autostash.
+- **Target resolution, unborn/unmerged & reporting (`DEFER-PL-02/03/07/08/09/10`)**: `pull <configured-remote>` without a refspec honors `remote.<name>.fetch` and emits Git tracking guidance when untracked; unborn non-rebase merges preserve non-overlapping staged entries; unmerged index refuses with exit `1`; records pull reflog entries; emits `-v` `= [up to date]` lines and aligned `FETCH_HEAD` / rebase summaries; and refuses unconfigured divergent branches with exit `128` guidance.

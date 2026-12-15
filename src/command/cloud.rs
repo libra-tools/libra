@@ -48,6 +48,10 @@ use crate::{
 #[allow(clippy::items_after_test_module)]
 mod agent_capture;
 mod coverage;
+pub mod managed_delete;
+pub mod managed_restore;
+pub mod managed_snapshot;
+pub mod managed_sync;
 mod metadata;
 mod object_format;
 mod restore;
@@ -94,6 +98,17 @@ EXAMPLES:
     libra cloud restore --repo-id <uuid>          Restore by repository ID
     libra cloud restore --name my-project --metadata-only
                                                   Restore object index only (no blob payloads)
+    libra cloud snapshot --capture-mode lock --external-writes-stopped --verify-only
+                                                  Verify consistent managed snapshot export
+    libra cloud sync --managed --subject <id> --display-name my-repo --capture-mode lock --external-writes-stopped
+                                                  Upload consistent snapshot to managed storage
+    libra cloud sync --managed --abort-upload-id <upload-id>
+                                                  Abort an unfinished managed upload session
+    libra cloud restore --managed --list-subjects Discover authorized managed storage subjects
+    libra cloud restore --managed --subject <id> --repo-id <id> --incarnation 1 --target /path/to/new-dir
+                                                  Restore verified managed snapshot to a new path
+    libra cloud delete --subject <id> --list-deletable
+                                                  List deletable managed repositories (owner)
     libra cloud --json sync                       Structured JSON output for agents
     libra cloud sync --progress=json              NDJSON progress events for automation";
 
@@ -104,50 +119,118 @@ pub struct CloudArgs {
     pub command: CloudCommand,
 }
 
+impl CloudArgs {
+    /// Returns `true` when this invocation targets the managed repository storage path
+    /// rather than self-managed D1/R2 backup.
+    pub fn is_managed(&self) -> bool {
+        match &self.command {
+            CloudCommand::Snapshot(_) | CloudCommand::Delete(_) => true,
+            CloudCommand::Sync(args) => args.managed.managed,
+            CloudCommand::Restore(args) => args.managed.managed,
+            CloudCommand::Status(_) => false,
+        }
+    }
+
+    /// Returns `true` when CLI preflight should resolve a local repository before dispatch.
+    pub fn requires_repo(&self) -> bool {
+        match &self.command {
+            CloudCommand::Snapshot(args) => args.repo.is_none(),
+            CloudCommand::Delete(_) => false,
+            CloudCommand::Restore(args) => !args.managed.managed,
+            CloudCommand::Sync(args) => {
+                !(args.managed.managed
+                    && (args.managed.abort_upload_id.is_some()
+                        || args.managed.resume_upload_id.is_some()))
+            }
+            CloudCommand::Status(_) => true,
+        }
+    }
+
+    /// Returns `true` when self-managed `object_index` repair must complete before dispatch.
+    /// Managed storage commands never read or mutate self-managed `is_synced` state.
+    pub fn requires_complete_object_index(&self) -> bool {
+        !self.is_managed()
+    }
+
+    /// Returns `true` when self-managed global D1/R2 storage configuration is required.
+    pub fn requires_global_storage_config(&self) -> bool {
+        !self.is_managed()
+    }
+}
+
 #[derive(Subcommand, Debug)]
 pub enum CloudCommand {
-    /// Sync local repository to cloud (D1 + R2)
+    /// Sync local repository to cloud (D1 + R2, or managed storage with --managed)
     Sync(SyncArgs),
-    /// Restore repository from cloud
+    /// Restore repository from cloud (D1 + R2, or managed storage with --managed)
     Restore(RestoreArgs),
     /// Show cloud sync status
     Status(StatusArgs),
+    /// Export and verify a consistent local snapshot for managed repository storage
+    Snapshot(managed_snapshot::ManagedSnapshotArgs),
+    /// Explicitly delete a managed storage repository (owner role required)
+    Delete(managed_delete::ManagedDeleteArgs),
 }
+
+/// Default batch size for self-managed D1/R2 object uploads.
+pub const DEFAULT_SELF_MANAGED_BATCH_SIZE: usize = 50;
 
 #[derive(Parser, Debug)]
 pub struct SyncArgs {
-    /// Force sync all objects, not just unsynced ones
+    /// Force sync all objects, not just unsynced ones (self-managed D1/R2 only)
     #[arg(long)]
     pub force: bool,
 
-    /// Number of objects to upload per D1/R2 batch (default: 50)
-    #[arg(long, value_name = "N", default_value = "50")]
-    pub batch_size: usize,
+    /// Number of objects to upload per D1/R2 batch (default: 50, self-managed only)
+    #[arg(long, value_name = "N")]
+    pub batch_size: Option<usize>,
+
+    #[command(flatten)]
+    pub managed: managed_sync::ManagedSyncFlags,
+}
+
+impl SyncArgs {
+    /// Effective self-managed D1/R2 upload batch size (defaults to 50).
+    pub fn effective_batch_size(&self) -> usize {
+        self.batch_size.unwrap_or(DEFAULT_SELF_MANAGED_BATCH_SIZE)
+    }
 }
 
 #[derive(Parser, Debug)]
+#[command(group(
+    clap::ArgGroup::new("restore_mode")
+        .required(true)
+        .multiple(true)
+        .args([
+            "repo_id",
+            "name",
+            "managed",
+            "list_subjects",
+            "list_repos",
+            "subject",
+            "incarnation",
+            "target",
+            "expected_protocol_digest",
+            "expected_profile",
+            "activate_quarantined",
+            "confirm_activate",
+        ])
+))]
 pub struct RestoreArgs {
-    /// Repository ID (UUID) to restore from the cloud (mutually exclusive with --name)
-    #[arg(
-        long,
-        value_name = "UUID",
-        required_unless_present = "name",
-        conflicts_with = "name"
-    )]
+    /// Repository ID to restore from the cloud (UUID for self-managed, opaque ID for --managed)
+    #[arg(long, value_name = "ID", conflicts_with = "name")]
     pub repo_id: Option<String>,
 
-    /// Repository name to restore from the cloud (mutually exclusive with --repo-id)
-    #[arg(
-        long,
-        value_name = "NAME",
-        required_unless_present = "repo_id",
-        conflicts_with = "repo_id"
-    )]
+    /// Repository name to restore from self-managed D1/R2 (mutually exclusive with --repo-id)
+    #[arg(long, value_name = "NAME", conflicts_with = "repo_id")]
     pub name: Option<String>,
 
-    /// Only restore metadata (object index), not objects
+    /// Only restore metadata (object index), not objects (self-managed D1/R2 only)
     #[arg(long)]
     pub metadata_only: bool,
+
+    #[command(flatten)]
+    pub managed: managed_restore::ManagedRestoreFlags,
 }
 
 #[derive(Parser, Debug)]
@@ -710,39 +793,311 @@ struct CloudStatusObjectOutput {
     size: i64,
 }
 
-/// Execute cloud command
-pub async fn execute(args: CloudArgs) -> CliResult<()> {
-    match args.command {
-        CloudCommand::Sync(sync_args) => execute_sync(sync_args)
-            .await
-            .map_err(|e| cloud_cli_error_typed("sync", e))?,
-        CloudCommand::Restore(restore_args) => execute_restore(restore_args)
-            .await
-            .map_err(|e| cloud_cli_error_typed("restore", e))?,
-        CloudCommand::Status(status_args) => execute_status(status_args)
-            .await
-            .map_err(|e| cloud_cli_error_typed("status", e))?,
+fn validate_restore_mode_separation(args: &RestoreArgs, explicit_host: bool) -> CliResult<()> {
+    if args.managed.managed {
+        let mut self_managed_flags = Vec::new();
+        if args.name.is_some() {
+            self_managed_flags.push("--name");
+        }
+        if args.metadata_only {
+            self_managed_flags.push("--metadata-only");
+        }
+        if !self_managed_flags.is_empty() {
+            return Err(CliError::command_usage(format!(
+                "self-managed restore options ({}) apply only to self-managed D1/R2 restore, not `libra cloud restore --managed`",
+                self_managed_flags.join(", ")
+            ))
+            .with_stable_code(StableErrorCode::CliInvalidArguments));
+        }
+        return Ok(());
     }
 
+    let mut managed_flags = Vec::new();
+    if explicit_host || args.managed.host != managed_sync::DEFAULT_MANAGED_HOST {
+        managed_flags.push("--host");
+    }
+    if args.managed.list_subjects {
+        managed_flags.push("--list-subjects");
+    }
+    if args.managed.list_repos {
+        managed_flags.push("--list-repos");
+    }
+    if args.managed.subject.is_some() {
+        managed_flags.push("--subject");
+    }
+    if args.managed.incarnation.is_some() {
+        managed_flags.push("--incarnation");
+    }
+    if args.managed.target.is_some() {
+        managed_flags.push("--target");
+    }
+    if args.managed.expected_protocol_digest.is_some() {
+        managed_flags.push("--expected-protocol-digest");
+    }
+    if args.managed.expected_profile.is_some() {
+        managed_flags.push("--expected-profile");
+    }
+    if args.managed.activate_quarantined.is_some() {
+        managed_flags.push("--activate-quarantined");
+    }
+    if args.managed.confirm_activate {
+        managed_flags.push("--confirm-activate");
+    }
+    if !managed_flags.is_empty() {
+        return Err(CliError::command_usage(format!(
+            "managed restore options ({}) require `--managed`",
+            managed_flags.join(", ")
+        ))
+        .with_stable_code(StableErrorCode::CliInvalidArguments));
+    }
+
+    if args.repo_id.is_none() && args.name.is_none() {
+        return Err(CliError::command_usage(
+            "either --repo-id <ID> or --name <NAME> is required for self-managed `libra cloud restore`",
+        )
+        .with_stable_code(StableErrorCode::CliInvalidArguments));
+    }
     Ok(())
 }
 
+fn validate_sync_mode_separation(args: &SyncArgs) -> CliResult<()> {
+    if args.managed.managed {
+        let mut self_managed_flags = Vec::new();
+        if args.force {
+            self_managed_flags.push("--force");
+        }
+        if args.batch_size.is_some() {
+            self_managed_flags.push("--batch-size");
+        }
+        if args.managed.clear_self_managed_metadata_cache {
+            self_managed_flags.push("--clear-self-managed-metadata-cache");
+        }
+        if !self_managed_flags.is_empty() {
+            return Err(CliError::command_usage(format!(
+                "self-managed sync options ({}) apply only to self-managed D1/R2 sync, not `libra cloud sync --managed`",
+                self_managed_flags.join(", ")
+            ))
+            .with_stable_code(StableErrorCode::CliInvalidArguments));
+        }
+        if args.managed.abort_upload_id.is_some() {
+            managed_sync::validate_managed_abort_args(&args.managed)
+                .map_err(|e| e.into_cli_error("sync"))?;
+        }
+        return Ok(());
+    }
+
+    let managed_flags = args.managed.explicit_managed_only_flag_names();
+    if !managed_flags.is_empty() {
+        return Err(CliError::command_usage(format!(
+            "managed upload options ({}) require `--managed`",
+            managed_flags.join(", ")
+        ))
+        .with_stable_code(StableErrorCode::CliInvalidArguments));
+    }
+    if args.managed.clear_self_managed_metadata_cache && !args.force {
+        return Err(CliError::command_usage(
+            "--clear-self-managed-metadata-cache requires `--force`",
+        )
+        .with_stable_code(StableErrorCode::CliInvalidArguments));
+    }
+    Ok(())
+}
+
+/// Validate `libra cloud` CLI flag separation and mode requirements before preflight or dispatch.
+pub fn validate_cli_args(args: &CloudArgs) -> CliResult<()> {
+    validate_cli_args_with_restore_host(args, false)
+}
+
+/// Validate `libra cloud` CLI flags, additionally propagating whether `--host` was explicitly
+/// supplied on the command line for `cloud restore` (even when matching the default value).
+pub fn validate_cli_args_with_restore_host(
+    args: &CloudArgs,
+    restore_explicit_host: bool,
+) -> CliResult<()> {
+    match &args.command {
+        CloudCommand::Sync(sync_args) => validate_sync_mode_separation(sync_args),
+        CloudCommand::Restore(restore_args) => {
+            validate_restore_mode_separation(restore_args, restore_explicit_host)
+        }
+        CloudCommand::Status(_) | CloudCommand::Snapshot(_) | CloudCommand::Delete(_) => Ok(()),
+    }
+}
+
+async fn self_managed_local_capture_kinds() -> CloudResult<Vec<String>> {
+    let storage = crate::internal::worktree_scope::request_storage_dir().map_err(|error| {
+        CloudError::Generic(format!(
+            "resolve repository storage before cloud sync: {error}"
+        ))
+    })?;
+    let repo_backend = crate::storage::runtime::detect_repo_backend(&storage).map_err(|error| {
+        CloudError::Generic(format!(
+            "detect repository backend before cloud sync: {error}"
+        ))
+    })?;
+    match repo_backend {
+        crate::storage::StorageBackendKind::Redb => {
+            let store = crate::storage::runtime::open_capture_store_read_only(&storage)
+                .await
+                .map_err(|error| {
+                    CloudError::Generic(format!("open capture store before cloud sync: {error}"))
+                })?;
+            let sessions = store
+                .list_sessions_by_started_desc()
+                .await
+                .map_err(|error| {
+                    CloudError::Generic(format!("read agent_session before cloud sync: {error}"))
+                })?;
+            let kinds: std::collections::BTreeSet<String> = sessions
+                .into_iter()
+                .map(|session| session.agent_kind.as_str().to_string())
+                .collect();
+            Ok(kinds.into_iter().collect())
+        }
+        crate::storage::StorageBackendKind::Sqlite => {
+            use sea_orm::Statement;
+
+            let repository = db::get_db_conn_instance().await;
+            let db_conn = agent_capture::local_capture_catalog(&repository).await?;
+            let backend = db_conn.get_database_backend();
+            let present = db_conn
+                .query_one_raw(Statement::from_string(
+                    backend,
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'agent_session' LIMIT 1"
+                        .to_string(),
+                ))
+                .await
+                .map_err(|error| {
+                    CloudError::Generic(format!("read agent_session before cloud sync: {error}"))
+                })?;
+            if present.is_none() {
+                return Ok(Vec::new());
+            }
+            let rows = db_conn
+                .query_all_raw(Statement::from_string(
+                    backend,
+                    "SELECT DISTINCT agent_kind FROM agent_session ORDER BY agent_kind".to_string(),
+                ))
+                .await
+                .map_err(|error| {
+                    CloudError::Generic(format!(
+                        "read agent_session.agent_kind before cloud sync: {error}"
+                    ))
+                })?;
+            rows.into_iter()
+                .map(|row| {
+                    row.try_get_by::<String, _>("agent_kind").map_err(|error| {
+                        CloudError::Generic(format!(
+                            "decode agent_session.agent_kind before cloud sync: {error}"
+                        ))
+                    })
+                })
+                .collect()
+        }
+    }
+}
+
+async fn preflight_self_managed_local_sync(batch_size: usize) -> CloudResult<Vec<String>> {
+    if batch_size < 1 {
+        return Err(CloudError::Generic(
+            "Batch size must be at least 1".to_string(),
+        ));
+    }
+    let local_kinds = self_managed_local_capture_kinds().await?;
+    let rejected: Vec<String> = local_kinds
+        .iter()
+        .filter(|kind| !sync::CLOUD_CAPTURE_KIND_ALLOWLIST.contains(&kind.as_str()))
+        .cloned()
+        .collect();
+    if !rejected.is_empty() {
+        return Err(CloudError::LocalCaptureKindRefused(format!(
+            "cloud sync refused before any remote write: agent_session.agent_kind {} is outside the cloud capture allowlist and was not mirrored",
+            rejected.join(", ")
+        )));
+    }
+    Ok(local_kinds)
+}
+
+async fn preflight_self_managed_sync_before_cache_clear(batch_size: usize) -> CloudResult<()> {
+    let local_kinds = preflight_self_managed_local_sync(batch_size).await?;
+    validate_cloud_backup_env(false).await?;
+    let d1_client = D1Client::from_env()
+        .await
+        .map_err(|error| cloud_d1_failure("initialize cloud client", &error))?;
+    let local_db_path = cloud_local_db_path()?;
+    let _ = create_r2_object_store_for_db_path(&local_db_path).await?;
+    sync::refuse_kinds_rejected_by_remote_check(&d1_client, &local_kinds).await?;
+    Ok(())
+}
+
+async fn clear_self_managed_metadata_cache_after_preflight(batch_size: usize) -> CliResult<()> {
+    preflight_self_managed_sync_before_cache_clear(batch_size)
+        .await
+        .map_err(|e| cloud_cli_error_typed("sync", e))?;
+    ConfigKv::unset("cloud.metadata_hash").await.map_err(|e| {
+        CliError::fatal(format!("failed to clear cloud.metadata_hash: {e}"))
+            .with_stable_code(StableErrorCode::IoWriteFailed)
+    })?;
+    Ok(())
+}
+
+#[cfg(test)]
+async fn clear_self_managed_metadata_cache_after_preflight_with_d1(
+    batch_size: usize,
+    d1_client: &D1Client,
+) -> CliResult<()> {
+    let local_kinds = preflight_self_managed_local_sync(batch_size)
+        .await
+        .map_err(|e| cloud_cli_error_typed("sync", e))?;
+    sync::refuse_kinds_rejected_by_remote_check(d1_client, &local_kinds)
+        .await
+        .map_err(|e| cloud_cli_error_typed("sync", e))?;
+    ConfigKv::unset("cloud.metadata_hash").await.map_err(|e| {
+        CliError::fatal(format!("failed to clear cloud.metadata_hash: {e}"))
+            .with_stable_code(StableErrorCode::IoWriteFailed)
+    })?;
+    Ok(())
+}
+
+/// Execute cloud command
+pub async fn execute(args: CloudArgs) -> CliResult<()> {
+    execute_safe(args, &OutputConfig::default()).await
+}
+
 pub async fn execute_safe(args: CloudArgs, output: &OutputConfig) -> CliResult<()> {
-    util::require_repo().map_err(|_| CliError::repo_not_found())?;
+    validate_cli_args(&args)?;
+    if args.requires_repo() {
+        util::require_repo().map_err(|_| CliError::repo_not_found())?;
+    }
     match args.command {
         CloudCommand::Sync(sync_args) => {
-            let ctx = CloudSyncContext {
-                batch_size: sync_args.batch_size,
-                force: sync_args.force,
-            };
-            let progress = sync_progress_for(output);
-            let outcome = run_cloud_sync(ctx, progress).await;
-            if let Some(structured) = conclude_sync(outcome, progress, output)? {
-                emit_json_data("cloud.sync", &structured, output)?;
+            if sync_args.managed.managed {
+                managed_sync::execute_managed_sync(&sync_args.managed, output).await?;
+            } else {
+                let batch_size = sync_args.effective_batch_size();
+                if sync_args.managed.clear_self_managed_metadata_cache {
+                    clear_self_managed_metadata_cache_after_preflight(batch_size).await?;
+                }
+                let ctx = CloudSyncContext {
+                    batch_size,
+                    force: sync_args.force,
+                };
+                let progress = sync_progress_for(output);
+                let outcome = run_cloud_sync(ctx, progress).await;
+                if let Some(structured) = conclude_sync(outcome, progress, output)? {
+                    emit_json_data("cloud.sync", &structured, output)?;
+                }
             }
         }
         CloudCommand::Restore(restore_args) => {
-            if output.is_json() || output.quiet {
+            if restore_args.managed.managed {
+                let _drain_guard = managed_restore::PendingLeaseReleaseDrainGuard;
+                managed_restore::execute_managed_restore(
+                    &restore_args.managed,
+                    restore_args.repo_id.as_deref(),
+                    output,
+                )
+                .await?;
+            } else if output.is_json() || output.quiet {
                 let report = run_cloud_restore(restore_args)
                     .await
                     .map_err(|e| cloud_cli_error_typed("restore", e))?;
@@ -756,6 +1111,12 @@ pub async fn execute_safe(args: CloudArgs, output: &OutputConfig) -> CliResult<(
         CloudCommand::Status(status_args) => {
             let status = run_cloud_status(status_args).await?;
             render_cloud_status_output(&status, output)?;
+        }
+        CloudCommand::Snapshot(snapshot_args) => {
+            managed_snapshot::execute_managed_snapshot(snapshot_args, output).await?;
+        }
+        CloudCommand::Delete(delete_args) => {
+            managed_delete::execute_managed_delete(delete_args, output).await?;
         }
     }
 
@@ -810,6 +1171,9 @@ pub(crate) enum CloudError {
     /// allowlist (PI-05). Raised before credentials, D1 or R2; maps to
     /// `LBR-CONFLICT-002` with the local-only capture hints.
     LocalCaptureKindRefused(String),
+    /// Local storage I/O or cross-store generation consistency failure
+    /// (`ADR-RB-06`, maps to `LBR-IO-001` / [`StableErrorCode::IoReadFailed`]).
+    StorageIo(String),
     /// Anything else — kept as the original detail string.
     Generic(String),
 }
@@ -961,6 +1325,7 @@ impl fmt::Display for CloudError {
             | CloudError::AmbiguousObjectFormat(detail)
             | CloudError::RemoteCaptureKindRefused(detail)
             | CloudError::LocalCaptureKindRefused(detail)
+            | CloudError::StorageIo(detail)
             | CloudError::Generic(detail) => write!(f, "{detail}"),
         }
     }
@@ -1012,6 +1377,7 @@ impl CloudError {
             CloudError::LocalCaptureKindRefused(detail) => {
                 CloudError::LocalCaptureKindRefused(add(detail))
             }
+            CloudError::StorageIo(detail) => CloudError::StorageIo(add(detail)),
             CloudError::Generic(detail) => CloudError::Generic(add(detail)),
         }
     }
@@ -1034,12 +1400,12 @@ impl CloudError {
                     )
                 };
                 notes.into_iter().fold(
-                    CliError::auth(message)
-                        .with_stable_code(StableErrorCode::AuthMissingCredentials)
+                    CliError::fatal(message)
+                        .with_stable_code(StableErrorCode::CloudNotConfigured)
                         .with_detail("missing_keys", missing_keys)
                         .with_detail("raw_detail", detail)
                         .with_hint(
-                            "set the missing variables in env or vault.env.* before retrying.",
+                            "configure each key interactively with `libra config set --local vault.env.<KEY>` or via stdin with `printf '%s' \"$SECRET\" | libra config set --stdin --local vault.env.<KEY>` (cloud backup is optional; run `libra cloud status` to inspect local pending objects without credentials).",
                         ),
                     |error, note| error.with_hint(note),
                 )
@@ -1085,6 +1451,9 @@ impl CloudError {
                 .with_stable_code(StableErrorCode::ConflictOperationBlocked)
                 .with_hint(LOCAL_CAPTURE_KIND_REFUSAL_HINT)
                 .with_hint(LOCAL_CAPTURE_KIND_BACKUP_HINT),
+            CloudError::StorageIo(detail) => {
+                CliError::fatal(detail).with_stable_code(StableErrorCode::IoReadFailed)
+            }
             CloudError::Generic(detail) => CliError::fatal(format!("{operation} failed: {detail}")),
         }
     }
@@ -1230,26 +1599,6 @@ fn conclude_sync(
     let structured = finish_sync(&report, output).map_err(|e| cloud_cli_error_typed("sync", e))?;
     progress.on_sync_succeeded();
     Ok(structured)
-}
-
-/// Execute sync command - uploads objects to R2, indexes to D1, and registers project name
-async fn execute_sync(args: SyncArgs) -> CloudResult<()> {
-    let ctx = CloudSyncContext {
-        batch_size: args.batch_size,
-        force: args.force,
-    };
-    let report = run_cloud_sync(ctx, &ConsoleCloudSyncProgress).await?;
-
-    // Preserve the pre-Phase-1 exit semantics: per-object failures
-    // surface as a hard error after the human-readable summary has
-    // already been emitted by `ConsoleCloudSyncProgress`.
-    match sync_report_failure(&report) {
-        Some(error) => Err(error),
-        None => {
-            ConsoleCloudSyncProgress.on_sync_succeeded();
-            Ok(())
-        }
-    }
 }
 
 /// The error a finished sync report stands for, if any: object failures,
@@ -1451,20 +1800,187 @@ fn reject_local_prune_conflicts(
     Ok(())
 }
 
-/// Execute status command - shows sync status
-async fn execute_status(args: StatusArgs) -> CloudResult<()> {
-    let status = run_cloud_status(args)
-        .await
-        .map_err(|error| CloudError::Generic(error.to_string()))?;
-    render_cloud_status_human(&status);
-    Ok(())
+async fn run_cloud_status(args: StatusArgs) -> CliResult<CloudStatusOutput> {
+    let storage = util::try_get_storage_path(None).map_err(|e| {
+        CliError::fatal(format!("failed to resolve repository storage: {e}"))
+            .with_stable_code(StableErrorCode::RepoNotFound)
+    })?;
+    match crate::storage::runtime::detect_repo_backend(&storage).map_err(|e| e.into_cli_error())? {
+        crate::storage::StorageBackendKind::Redb => {
+            #[cfg(feature = "storage-redb")]
+            {
+                run_cloud_status_redb(&storage, args).await
+            }
+            #[cfg(not(feature = "storage-redb"))]
+            {
+                Err(
+                    CliError::fatal("this Libra binary was compiled without `storage-redb`")
+                        .with_stable_code(StableErrorCode::CliInvalidTarget),
+                )
+            }
+        }
+        crate::storage::StorageBackendKind::Sqlite => {
+            // Get database connection
+            let db_conn = db::get_db_conn_instance().await;
+
+            // Count total and synced objects
+            let repo_id = ConfigKv::get("libra.repoid")
+                .await
+                .ok()
+                .flatten()
+                .map(|e| e.value)
+                .unwrap_or_else(|| "unknown-repo".to_string());
+
+            let status_error = |e| {
+                CliError::fatal(format!("failed to read cloud status: {e}"))
+                    .with_stable_code(StableErrorCode::IoReadFailed)
+            };
+            let view = db_conn.begin().await.map_err(status_error)?;
+            let indexed = object_index::Entity::find()
+                .filter(object_index::Column::RepoId.eq(&repo_id))
+                .all(&view)
+                .await
+                .map_err(|e| {
+                    CliError::fatal(format!("failed to query cloud object index: {e}"))
+                        .with_stable_code(StableErrorCode::IoReadFailed)
+                })?;
+
+            let missing = coverage::missing_rows(&view, &repo_id)
+                .await
+                .map_err(|e| cloud_cli_error_typed("status", e))?;
+            view.commit().await.map_err(status_error)?;
+            let total_objects = indexed.len() + missing.len();
+            let mut synced_count = 0usize;
+            let mut unsynced_objects = Vec::new();
+            let mut by_type: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+            let indexed = indexed
+                .into_iter()
+                .map(|row| (row.o_id, row.o_type, row.o_size, row.is_synced == 1));
+            for (oid, object_type, size, synced) in indexed.chain(
+                missing
+                    .into_iter()
+                    .map(|(id, kind, size)| (id, kind, size, false)),
+            ) {
+                let entry = by_type.entry(object_type.clone()).or_default();
+                entry.0 += 1;
+                if synced {
+                    entry.1 += 1;
+                    synced_count += 1;
+                } else if args.verbose && unsynced_objects.len() < 20 {
+                    unsynced_objects.push(CloudStatusObjectOutput {
+                        oid,
+                        object_type,
+                        size,
+                    });
+                }
+            }
+            let by_type = by_type
+                .into_iter()
+                .map(|(object_type, (total, synced))| CloudStatusTypeOutput {
+                    object_type,
+                    total,
+                    synced,
+                    pending: total - synced,
+                })
+                .collect();
+            Ok(CloudStatusOutput {
+                repo_id,
+                total_objects,
+                synced: synced_count,
+                pending: total_objects - synced_count,
+                synced_percent: (synced_count * 100).checked_div(total_objects).unwrap_or(0),
+                by_type,
+                unsynced_objects,
+            })
+        }
+    }
 }
 
-async fn run_cloud_status(args: StatusArgs) -> CliResult<CloudStatusOutput> {
-    // Get database connection
-    let db_conn = db::get_db_conn_instance().await;
+#[cfg(feature = "storage-redb")]
+pub(crate) fn missing_object_index_rows_redb(
+    storage_dir: &std::path::Path,
+    refs: &[crate::storage::git_store::RefRecord],
+    indexed_oids: &HashSet<String>,
+) -> CloudResult<Vec<(String, String, i64)>> {
+    use git_internal::internal::object::types::ObjectType;
 
-    // Count total and synced objects
+    use crate::{
+        command::maintenance::{extend_object_references, parse_object_hash},
+        storage::git_store::RefTarget,
+        utils::client_storage::ClientStorage,
+    };
+
+    const PAGE_SIZE: usize = 256;
+
+    let object_storage =
+        ClientStorage::init_local_existing_with_alternates(storage_dir.join("objects"));
+    let mut stack = Vec::new();
+    for rec in refs {
+        if let RefTarget::Direct(tip) = &rec.target {
+            let oid = parse_object_hash(tip).ok_or_else(|| {
+                CloudError::Generic(format!("invalid cloud reference target {tip}"))
+            })?;
+            stack.push(oid);
+        }
+    }
+    let mut seen = HashSet::new();
+    let mut missing = Vec::new();
+    while !stack.is_empty() {
+        let mut page = Vec::new();
+        while page.len() < PAGE_SIZE
+            && let Some(oid) = stack.pop()
+        {
+            if seen.insert(oid) {
+                page.push(oid);
+            }
+        }
+        if page.is_empty() {
+            continue;
+        }
+        let kinds = object_storage
+            .get_object_types_bounded_many(&page)
+            .map_err(|error| {
+                CloudError::Generic(format!("inspect reachable objects for backup: {error}"))
+            })?;
+        let mut gaps = Vec::new();
+        for oid in page {
+            let kind = kinds.get(&oid).ok_or_else(|| {
+                CloudError::Generic(format!(
+                    "reachable object {oid} is missing; fetch the full history and hydrate missing objects before backing up"
+                ))
+            })?;
+            if *kind != ObjectType::Blob {
+                let data = object_storage.get(&oid).map_err(|e| {
+                    CloudError::Generic(format!("read reachable {kind} {oid}: {e}"))
+                })?;
+                extend_object_references(oid, *kind, &data, false, &mut stack).map_err(|e| {
+                    CloudError::Generic(format!("read references in {kind} {oid}: {e}"))
+                })?;
+            }
+            if !indexed_oids.contains(&oid.to_string()) {
+                gaps.push(oid);
+            }
+        }
+        let sizes = object_storage
+            .decoded_object_sizes(&gaps)
+            .map_err(|e| CloudError::Generic(format!("read reachable object sizes: {e}")))?;
+        for (oid, size) in gaps.into_iter().zip(sizes) {
+            let size = size.and_then(|s| i64::try_from(s).ok()).ok_or_else(|| {
+                CloudError::Generic(format!(
+                    "cannot determine the size of reachable object {oid}"
+                ))
+            })?;
+            missing.push((oid.to_string(), kinds[&oid].to_string(), size));
+        }
+    }
+    Ok(missing)
+}
+
+#[cfg(feature = "storage-redb")]
+async fn run_cloud_status_redb(
+    storage: &std::path::Path,
+    args: StatusArgs,
+) -> CliResult<CloudStatusOutput> {
     let repo_id = ConfigKv::get("libra.repoid")
         .await
         .ok()
@@ -1472,32 +1988,46 @@ async fn run_cloud_status(args: StatusArgs) -> CliResult<CloudStatusOutput> {
         .map(|e| e.value)
         .unwrap_or_else(|| "unknown-repo".to_string());
 
-    let status_error = |e| {
-        CliError::fatal(format!("failed to read cloud status: {e}"))
-            .with_stable_code(StableErrorCode::IoReadFailed)
-    };
-    let view = db_conn.begin().await.map_err(status_error)?;
-    let indexed = object_index::Entity::find()
-        .filter(object_index::Column::RepoId.eq(&repo_id))
-        .all(&view)
+    let git_store = crate::storage::runtime::open_git_store_read_only(storage)
+        .await
+        .map_err(|e| {
+            CliError::fatal(format!(
+                "failed to open redb git store for cloud status: {e}"
+            ))
+            .with_stable_code(e.stable_error_code())
+        })?;
+    let indexed = git_store
+        .list_object_index_by_repo(&repo_id, None)
         .await
         .map_err(|e| {
             CliError::fatal(format!("failed to query cloud object index: {e}"))
                 .with_stable_code(StableErrorCode::IoReadFailed)
         })?;
-
-    let missing = coverage::missing_rows(&view, &repo_id)
-        .await
+    let mut refs = git_store.list_refs(None).await.map_err(|e| {
+        CliError::fatal(format!("failed to read references for cloud status: {e}"))
+            .with_stable_code(StableErrorCode::IoReadFailed)
+    })?;
+    let local_heads = git_store.list_all_local_heads().await.map_err(|e| {
+        CliError::fatal(format!("failed to read local HEADs for cloud status: {e}"))
+            .with_stable_code(StableErrorCode::IoReadFailed)
+    })?;
+    for head in local_heads {
+        if !refs.iter().any(|existing| existing.key == head.key) {
+            refs.push(head);
+        }
+    }
+    let indexed_oids: HashSet<String> = indexed.iter().map(|r| r.o_id.clone()).collect();
+    let missing = missing_object_index_rows_redb(storage, &refs, &indexed_oids)
         .map_err(|e| cloud_cli_error_typed("status", e))?;
-    view.commit().await.map_err(status_error)?;
+
     let total_objects = indexed.len() + missing.len();
     let mut synced_count = 0usize;
     let mut unsynced_objects = Vec::new();
     let mut by_type: BTreeMap<String, (usize, usize)> = BTreeMap::new();
-    let indexed = indexed
+    let indexed_iter = indexed
         .into_iter()
-        .map(|row| (row.o_id, row.o_type, row.o_size, row.is_synced == 1));
-    for (oid, object_type, size, synced) in indexed.chain(
+        .map(|row| (row.o_id, row.o_type, row.o_size, row.is_synced));
+    for (oid, object_type, size, synced) in indexed_iter.chain(
         missing
             .into_iter()
             .map(|(id, kind, size)| (id, kind, size, false)),
@@ -1533,6 +2063,116 @@ async fn run_cloud_status(args: StatusArgs) -> CliResult<CloudStatusOutput> {
         by_type,
         unsynced_objects,
     })
+}
+
+#[cfg(feature = "storage-redb")]
+pub(super) async fn preflight_agent_capture_prune_fences_redb(
+    storage: &std::path::Path,
+    d1_client: &D1Client,
+    repo_id: &str,
+) -> CloudResult<()> {
+    let checkpoint_ids = agent_capture::read_redb_prune_tombstone_checkpoint_ids(
+        storage,
+        AGENT_CAPTURE_RESTORE_MAX_ROWS.saturating_add(1),
+    )
+    .await?;
+    if checkpoint_ids.len() > AGENT_CAPTURE_RESTORE_MAX_ROWS {
+        return Err(CloudError::PartialTransfer(format!(
+            "local checkpoint prune fences exceed the {}-row restore safety bound; run `libra cloud sync` before restoring",
+            AGENT_CAPTURE_RESTORE_MAX_ROWS
+        )));
+    }
+    if checkpoint_ids.is_empty() {
+        return Ok(());
+    }
+
+    let generation_table_present = d1_client
+        .agent_capture_generation_table_exists()
+        .await
+        .map_err(|error| {
+            cloud_d1_failure(
+                "probe agent-capture generation before prune preflight",
+                &error,
+            )
+        })?;
+    if !generation_table_present {
+        let has_capture_rows = d1_client
+            .agent_capture_catalog_has_rows(repo_id)
+            .await
+            .map_err(|error| {
+                cloud_d1_failure(
+                    "probe unmanifested agent capture before prune preflight",
+                    &error,
+                )
+            })?;
+        if !has_capture_rows {
+            return Ok(());
+        }
+        return Err(CloudError::PartialTransfer(
+            "cannot verify local checkpoint prune fences because the remote capture has no generation manifest; run `libra cloud sync` before restoring"
+                .to_string(),
+        ));
+    }
+
+    for _ in 0..3 {
+        let before = d1_client
+            .get_agent_capture_generation(repo_id)
+            .await
+            .map_err(|error| {
+                cloud_d1_failure(
+                    "read agent-capture generation before prune preflight",
+                    &error,
+                )
+            })?;
+        let Some(before) = before else {
+            let has_capture_rows = d1_client
+                .agent_capture_catalog_has_rows(repo_id)
+                .await
+                .map_err(|error| {
+                    cloud_d1_failure(
+                        "probe agent capture without a generation before prune preflight",
+                        &error,
+                    )
+                })?;
+            if !has_capture_rows {
+                return Ok(());
+            }
+            return Err(CloudError::PartialTransfer(
+                "cannot verify local checkpoint prune fences because the remote capture has no completed generation; run `libra cloud sync` before restoring"
+                    .to_string(),
+            ));
+        };
+        if before.state != "complete" {
+            return Err(CloudError::PartialTransfer(
+                "remote agent capture publication is incomplete; retry `libra cloud sync`, then restore"
+                    .to_string(),
+            ));
+        }
+        let conflicts = d1_client
+            .find_agent_checkpoint_ids_by_ids(repo_id, &checkpoint_ids)
+            .await
+            .map_err(|error| {
+                cloud_d1_failure("compare checkpoint prune fences with agent capture", &error)
+            })?;
+        let after = d1_client
+            .get_agent_capture_generation(repo_id)
+            .await
+            .map_err(|error| {
+                cloud_d1_failure(
+                    "recheck agent-capture generation after prune preflight",
+                    &error,
+                )
+            })?;
+        if after.as_ref() != Some(&before) {
+            continue;
+        }
+        reject_local_prune_conflicts(&checkpoint_ids, &conflicts)?;
+        return Ok(());
+    }
+    Err(CloudError::PartialTransfer(
+        "remote agent capture changed during three checkpoint-prune preflight reads; retry when cloud sync is idle"
+            .to_string(),
+    ))
 }
 
 fn render_cloud_status_output(status: &CloudStatusOutput, output: &OutputConfig) -> CliResult<()> {
@@ -1660,28 +2300,109 @@ async fn create_r2_object_store_for_db_path(
     Ok(Arc::new(s3))
 }
 
-async fn validate_cloud_backup_env(skip_r2: bool) -> CloudResult<()> {
-    let mut required = vec![
-        "LIBRA_D1_ACCOUNT_ID",
-        "LIBRA_D1_API_TOKEN",
-        "LIBRA_D1_DATABASE_ID",
-    ];
+/// Required Cloudflare D1 configuration keys for cloud backup operations.
+pub(crate) const CLOUD_D1_REQUIRED_KEYS: [&str; 3] = [
+    "LIBRA_D1_ACCOUNT_ID",
+    "LIBRA_D1_API_TOKEN",
+    "LIBRA_D1_DATABASE_ID",
+];
 
-    if !skip_r2 {
-        required.extend_from_slice(&[
-            "LIBRA_STORAGE_ENDPOINT",
-            "LIBRA_STORAGE_BUCKET",
-            "LIBRA_STORAGE_ACCESS_KEY",
-            "LIBRA_STORAGE_SECRET_KEY",
-        ]);
+/// Required Cloudflare R2 object-storage configuration keys for cloud backup operations.
+pub(crate) const CLOUD_R2_REQUIRED_KEYS: [&str; 4] = [
+    "LIBRA_STORAGE_ENDPOINT",
+    "LIBRA_STORAGE_BUCKET",
+    "LIBRA_STORAGE_ACCESS_KEY",
+    "LIBRA_STORAGE_SECRET_KEY",
+];
+
+/// Authoritative 7-key list shared by `validate_cloud_backup_env` and
+/// `cloud_backup_configuration` (3 D1 keys followed by 4 R2 keys).
+pub(crate) const CLOUD_BACKUP_REQUIRED_KEYS: [&str; 7] = [
+    CLOUD_D1_REQUIRED_KEYS[0],
+    CLOUD_D1_REQUIRED_KEYS[1],
+    CLOUD_D1_REQUIRED_KEYS[2],
+    CLOUD_R2_REQUIRED_KEYS[0],
+    CLOUD_R2_REQUIRED_KEYS[1],
+    CLOUD_R2_REQUIRED_KEYS[2],
+    CLOUD_R2_REQUIRED_KEYS[3],
+];
+
+/// Required cloud backup keys for `validate_cloud_backup_env`.
+///
+/// When `skip_r2` is `true` (e.g. `cloud restore --metadata-only`), only the
+/// leading 3 D1 keys are required.
+pub(crate) fn cloud_backup_required_keys(skip_r2: bool) -> &'static [&'static str] {
+    if skip_r2 {
+        &CLOUD_BACKUP_REQUIRED_KEYS[..CLOUD_D1_REQUIRED_KEYS.len()]
+    } else {
+        &CLOUD_BACKUP_REQUIRED_KEYS
     }
+}
+
+/// Configuration completeness of the 7 required cloud backup keys (`D1` + `R2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CloudBackupConfiguration {
+    /// All 7 required keys resolve to non-empty values.
+    Configured,
+    /// At least 1 required key resolves to a non-empty value, the remaining
+    /// keys are missing/empty, and no resolution error occurred.
+    PartiallyConfigured,
+    /// None of the 7 required keys are set (and no resolution error occurred).
+    NotConfigured,
+    /// Repository DB path resolution or any key resolution failed.
+    Unknown,
+}
+
+async fn probe_cloud_backup_configuration_with<F, Fut>(
+    local_db_path: CloudResult<PathBuf>,
+    mut resolve: F,
+) -> CloudBackupConfiguration
+where
+    F: FnMut(&'static str, PathBuf) -> Fut,
+    Fut: std::future::Future<Output = CloudResult<Option<String>>>,
+{
+    let Ok(db_path) = local_db_path else {
+        return CloudBackupConfiguration::Unknown;
+    };
+    let mut present = 0usize;
+    for key in CLOUD_BACKUP_REQUIRED_KEYS {
+        match resolve(key, db_path.clone()).await {
+            Ok(Some(value)) if !value.is_empty() => present += 1,
+            Ok(_) => {}
+            Err(_) => return CloudBackupConfiguration::Unknown,
+        }
+    }
+    if present == CLOUD_BACKUP_REQUIRED_KEYS.len() {
+        CloudBackupConfiguration::Configured
+    } else if present == 0 {
+        CloudBackupConfiguration::NotConfigured
+    } else {
+        CloudBackupConfiguration::PartiallyConfigured
+    }
+}
+
+/// Read-only probe returning the cloud backup configuration state across all 7
+/// required keys (`CLOUD_BACKUP_REQUIRED_KEYS`), resolving each key via env and
+/// `vault.env.*` (`LocalIdentityTarget::ExplicitDb`).
+///
+/// Never mutates config, never emits or returns key values, and maps any local
+/// DB path or config resolution error to [`CloudBackupConfiguration::Unknown`].
+pub(crate) async fn cloud_backup_configuration() -> CloudBackupConfiguration {
+    probe_cloud_backup_configuration_with(cloud_local_db_path(), |key, db_path| async move {
+        resolve_cloud_env(key, Some(&db_path)).await
+    })
+    .await
+}
+
+async fn validate_cloud_backup_env(skip_r2: bool) -> CloudResult<()> {
+    let required = cloud_backup_required_keys(skip_r2);
 
     let local_db_path = cloud_local_db_path()?;
     let mut missing: Vec<String> = Vec::new();
     for key in required {
         match resolve_cloud_env(key, Some(&local_db_path)).await? {
             Some(value) if !value.is_empty() => {}
-            _ => missing.push(key.to_string()),
+            _ => missing.push((*key).to_string()),
         }
     }
 
@@ -1714,12 +2435,47 @@ async fn ensure_repo_id() -> String {
     let repo_id = Uuid::new_v4().to_string();
     let _ = ConfigKv::set("libra.repoid", &repo_id, false).await;
 
-    let db_conn = db::get_db_conn_instance().await;
-    let _ = object_index::Entity::update_many()
-        .filter(object_index::Column::RepoId.eq("unknown-repo"))
-        .col_expr(object_index::Column::RepoId, Expr::value(repo_id.clone()))
-        .exec(&db_conn)
-        .await;
+    if let Ok(storage) = util::try_get_storage_path(None) {
+        match crate::storage::runtime::detect_repo_backend(&storage) {
+            Ok(crate::storage::StorageBackendKind::Redb) => {
+                #[cfg(feature = "storage-redb")]
+                if let Ok(git_store) =
+                    crate::storage::runtime::open_git_store_read_write(&storage).await
+                    && let Ok(rows) = git_store
+                        .list_object_index_by_repo("unknown-repo", None)
+                        .await
+                    && !rows.is_empty()
+                {
+                    let migrated: Vec<crate::storage::git_store::ObjectIndexRecord> = rows
+                        .iter()
+                        .map(|row| crate::storage::git_store::ObjectIndexRecord {
+                            repo_id: repo_id.clone(),
+                            o_id: row.o_id.clone(),
+                            o_type: row.o_type.clone(),
+                            o_size: row.o_size,
+                            created_at: row.created_at,
+                            is_synced: row.is_synced,
+                        })
+                        .collect();
+                    let old_oids: Vec<String> = rows.into_iter().map(|row| row.o_id).collect();
+                    if git_store.upsert_object_index_batch(&migrated).await.is_ok() {
+                        let _ = git_store
+                            .delete_object_index_rows("unknown-repo", &old_oids)
+                            .await;
+                    }
+                }
+            }
+            Ok(crate::storage::StorageBackendKind::Sqlite) => {
+                let db_conn = db::get_db_conn_instance().await;
+                let _ = object_index::Entity::update_many()
+                    .filter(object_index::Column::RepoId.eq("unknown-repo"))
+                    .col_expr(object_index::Column::RepoId, Expr::value(repo_id.clone()))
+                    .exec(&db_conn)
+                    .await;
+            }
+            Err(_) => {}
+        }
+    }
 
     repo_id
 }
@@ -2911,6 +3667,7 @@ mod tests {
     /// plan-20261116 FIX-CQ-02: restoring into a split repository writes the
     /// catalog rows into `capture.db` and the traces ref into `libra.db`;
     /// `libra.db` gains no `agent_*` table.
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial_test::serial(cwd, env)]
     async fn cloud_restore_writes_a_split_catalog_into_the_capture_database() {
@@ -3332,9 +4089,11 @@ mod tests {
     }
 
     /// Pre-GK-01 D1 `agent_kind` CHECK: the original seven kinds, no `grok`.
+    #[cfg(feature = "storage-sqlite")]
     const PRE_GROK_KINDS: &str =
         "'claude_code', 'cursor', 'codex', 'gemini', 'opencode', 'copilot', 'factory_ai'";
 
+    #[cfg(feature = "storage-sqlite")]
     async fn insert_local_capture_session(kind: &str) {
         use sea_orm::Statement;
 
@@ -3352,6 +4111,7 @@ mod tests {
         .expect("insert local capture session");
     }
 
+    #[cfg(feature = "storage-sqlite")]
     async fn remote_table_present(
         mock: &crate::utils::d1_client::test_support::MockD1,
         table: &str,
@@ -3374,11 +4134,13 @@ mod tests {
 
     /// Index one local object as not yet synced, so a sync that got past the
     /// probe would upload it to R2.
+    #[cfg(feature = "storage-sqlite")]
     async fn insert_unsynced_local_object() {
         index_local_object(b"pi-18 unsynced object\n").await;
     }
 
     /// Store `data` as a local blob and index it as not yet synced.
+    #[cfg(feature = "storage-sqlite")]
     async fn index_local_object(data: &[u8]) -> ObjectHash {
         use crate::internal::model::object_index;
 
@@ -3404,6 +4166,7 @@ mod tests {
         hash
     }
 
+    #[cfg(feature = "storage-sqlite")]
     async fn r2_object_count(store: &InMemory) -> usize {
         use futures::TryStreamExt;
         use object_store::ObjectStore;
@@ -3419,6 +4182,7 @@ mod tests {
     /// Run a sync against `mock` that must be refused by the PI-18 probe, and
     /// assert that D1 saw exactly the `sqlite_master` probes of
     /// `probed_tables`, in order, and that nothing reached R2.
+    #[cfg(feature = "storage-sqlite")]
     async fn assert_sync_refused_before_remote_write(
         mock: &crate::utils::d1_client::test_support::MockD1,
         probed_tables: &[&str],
@@ -3473,6 +4237,7 @@ mod tests {
         detail
     }
 
+    #[cfg(feature = "storage-sqlite")]
     async fn assert_pre_grok_table_refuses_local_grok(table: &str) {
         let _repo = enter_isolated_libra_repo().await;
         insert_local_capture_session("grok").await;
@@ -3497,12 +4262,14 @@ mod tests {
         assert!(detail.contains("grok"), "{detail}");
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn d1_effective_kind_check_refuses_grok_on_pre_gk01_agent_session() {
         assert_pre_grok_table_refuses_local_grok("agent_session").await;
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn d1_effective_kind_check_refuses_grok_on_pre_gk01_capture_session_v2() {
@@ -3576,6 +4343,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn d1_effective_kind_check_fails_closed_without_local_sessions() {
@@ -3599,6 +4367,7 @@ mod tests {
         assert!(detail.contains("could not be read"), "{detail}");
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn d1_effective_kind_check_fails_closed_on_failed_check_read() {
@@ -3638,6 +4407,7 @@ mod tests {
             .expect("a CHECK that already lists every local kind must not refuse");
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn d1_effective_kind_check_force_backfill_covers_local_object_index() {
@@ -3727,6 +4497,7 @@ mod tests {
         assert!(r2_object_count(&r2).await >= expected.len());
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn incomplete_cloud_index_roundtrips_both_ref_histories() {
@@ -3902,6 +4673,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn cloud_coverage_rechecks_a_ref_pruned_during_backfill() {
@@ -3960,6 +4732,7 @@ mod tests {
 
     // ---- PI-09: frozen snapshot spool --------------------------------------
 
+    #[cfg(feature = "storage-sqlite")]
     async fn insert_branch_ref(name: &str) {
         use crate::internal::model::reference::{self, ConfigKind};
 
@@ -3976,6 +4749,7 @@ mod tests {
         .expect("insert local ref");
     }
 
+    #[cfg(feature = "storage-sqlite")]
     async fn local_is_synced(hash: &ObjectHash) -> i32 {
         use crate::internal::model::object_index;
 
@@ -4027,6 +4801,7 @@ mod tests {
     }
 
     /// Hook that records the run directory and then runs `extra`.
+    #[cfg(feature = "storage-sqlite")]
     fn recording_hook(
         seen: Arc<std::sync::Mutex<Vec<PathBuf>>>,
         extra: impl Fn() -> futures::future::BoxFuture<'static, ()> + Send + Sync + 'static,
@@ -4039,6 +4814,7 @@ mod tests {
         })
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn capture_snapshot_spool_excludes_writes_after_the_freeze() {
@@ -4046,7 +4822,7 @@ mod tests {
         let repo_id = ensure_repo_id().await;
         let frozen_a = index_local_object(b"pi-09 frozen a\n").await;
         let frozen_b = index_local_object(b"pi-09 frozen b\n").await;
-        insert_branch_ref("refs/heads/frozen").await;
+        insert_branch_ref("frozen").await;
         ConfigKv::set("cloud.name", "pi09-frozen-name", false)
             .await
             .expect("set cloud.name");
@@ -4057,7 +4833,7 @@ mod tests {
             after_freeze: Some(recording_hook(seen.clone(), || {
                 Box::pin(async {
                     index_local_object(b"pi-09 late\n").await;
-                    insert_branch_ref("refs/heads/late").await;
+                    insert_branch_ref("late").await;
                     ConfigKv::set("cloud.name", "pi09-late-name", false)
                         .await
                         .expect("change cloud.name after the freeze");
@@ -4095,9 +4871,9 @@ mod tests {
         );
         let metadata = String::from_utf8(remote.get_metadata().await.expect("read metadata"))
             .expect("utf-8 metadata");
-        assert!(metadata.contains("refs/heads/frozen"), "{metadata}");
+        assert!(metadata.contains("\"frozen\""), "{metadata}");
         assert!(
-            !metadata.contains("refs/heads/late"),
+            !metadata.contains("\"late\""),
             "a ref written after the freeze must wait for the next sync: {metadata}"
         );
 
@@ -4120,6 +4896,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn capture_snapshot_spool_uses_a_unique_run_dir_under_snapshots() {
@@ -4156,6 +4933,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[cfg(unix)]
     #[tokio::test]
     #[serial(cwd, env)]
@@ -4426,6 +5204,7 @@ mod tests {
         assert_eq!(r2_object_count(&r2).await, 0);
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[cfg(unix)]
     #[tokio::test]
     #[serial(cwd, env)]
@@ -4533,6 +5312,7 @@ mod tests {
         assert_eq!(r2_object_count(&r2).await, 0);
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn capture_snapshot_spool_writes_owner_marker() {
@@ -4572,6 +5352,7 @@ mod tests {
         assert!(!marker.host.is_empty(), "{marker:?}");
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn capture_snapshot_spool_is_released_on_success_and_failure() {
@@ -4726,6 +5507,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn capture_snapshot_spool_write_failure_precedes_remote_side_effects() {
@@ -4760,6 +5542,7 @@ mod tests {
         assert!(spool_runs().is_empty(), "the failed spool is released");
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn capture_snapshot_spool_marks_only_frozen_identities() {
@@ -4815,6 +5598,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn capture_snapshot_spool_leaves_failed_identities_unsynced() {
@@ -4883,16 +5667,19 @@ mod tests {
     }
 
     /// Progress that records spool warnings instead of printing them.
+    #[cfg(feature = "storage-sqlite")]
     struct RecordingSpoolProgress {
         notes: std::sync::Mutex<Vec<String>>,
     }
 
+    #[cfg(feature = "storage-sqlite")]
     impl CloudSyncProgress for RecordingSpoolProgress {
         fn on_spool_warning(&self, note: &str) {
             self.notes.lock().unwrap().push(note.to_string());
         }
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn capture_snapshot_spool_routes_its_warning_through_progress() {
@@ -5015,6 +5802,7 @@ mod tests {
         fs::remove_dir_all(&retained[0]).unwrap();
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn capture_snapshot_spool_rejects_extra_or_unterminated_records() {
@@ -5081,6 +5869,7 @@ mod tests {
         assert!(spool_runs().is_empty());
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn capture_snapshot_spool_warning_follows_each_output_mode() {
@@ -5182,6 +5971,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn capture_snapshot_spool_cancelled_run_keeps_ndjson_clean() {
@@ -5238,6 +6028,7 @@ mod tests {
         fs::remove_dir_all(&runs[0]).unwrap();
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn capture_snapshot_spool_failures_follow_each_output_mode() {
@@ -5327,6 +6118,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn capture_snapshot_spool_freeze_does_not_block_other_writers() {
@@ -5402,6 +6194,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn capture_snapshot_spool_ref_pages_do_not_block_other_writers() {
@@ -5409,7 +6202,7 @@ mod tests {
 
         let _repo = enter_isolated_libra_repo().await;
         for n in 0..30 {
-            insert_branch_ref(&format!("refs/heads/pi-09-ref-{n:02}")).await;
+            insert_branch_ref(&format!("pi-09-ref-{n:02}")).await;
         }
         let db_path = util::storage_path().join(util::DATABASE);
         let writes = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -5433,10 +6226,7 @@ mod tests {
                     )
                     .await
                     .expect("open a second connection");
-                    let name = format!(
-                        "refs/heads/pi-09-concurrent-{}",
-                        recorded.lock().unwrap().len()
-                    );
+                    let name = format!("pi-09-concurrent-{}", recorded.lock().unwrap().len());
                     let result = reference::ActiveModel {
                         name: Set(Some(name.clone())),
                         kind: Set(ConfigKind::Branch),
@@ -5497,7 +6287,7 @@ mod tests {
             .filter_map(|row| row["name"].as_str())
             .collect();
         for n in 0..30 {
-            let name = format!("refs/heads/pi-09-ref-{n:02}");
+            let name = format!("pi-09-ref-{n:02}");
             assert!(names.contains(&name.as_str()), "{name} missing: {names:?}");
         }
         for name in writes.iter().flatten() {
@@ -5505,13 +6295,14 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn capture_snapshot_spool_ref_pages_stop_when_refs_keep_changing() {
         let _repo = enter_isolated_libra_repo().await;
         index_local_object(b"pi-09 ref churn object\n").await;
         for n in 0..3 {
-            insert_branch_ref(&format!("refs/heads/pi-09-churn-{n}")).await;
+            insert_branch_ref(&format!("pi-09-churn-{n}")).await;
         }
         let inserted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counter = inserted.clone();
@@ -5525,7 +6316,7 @@ mod tests {
                 let counter = counter.clone();
                 Box::pin(async move {
                     let n = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    insert_branch_ref(&format!("refs/heads/pi-09-churn-writer-{n}")).await;
+                    insert_branch_ref(&format!("pi-09-churn-writer-{n}")).await;
                 })
             })),
             ..Default::default()
@@ -5556,6 +6347,7 @@ mod tests {
         assert!(spool_runs().is_empty());
     }
 
+    #[cfg(feature = "storage-sqlite")]
     async fn insert_ref_row(
         name: Option<&str>,
         kind: crate::internal::model::reference::ConfigKind,
@@ -5579,6 +6371,7 @@ mod tests {
     }
 
     /// The refs projection as the pre-PI-27 whole-collection path built it.
+    #[cfg(feature = "storage-sqlite")]
     async fn whole_reference_projection() -> Vec<u8> {
         use crate::internal::model::reference;
 
@@ -5591,6 +6384,7 @@ mod tests {
             .1
     }
 
+    #[cfg(feature = "storage-sqlite")]
     async fn uploaded_metadata(r2: &Arc<InMemory>) -> Vec<u8> {
         RemoteStorage::new(r2.clone())
             .get_metadata()
@@ -5659,6 +6453,7 @@ mod tests {
             .unwrap_or_else(|| panic!("no note names {path}: {notes:#?}"))
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn capture_spool_owner_marker_is_valid_before_any_snapshot_data() {
@@ -5855,7 +6650,7 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "storage-sqlite"))]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn capture_spool_owner_reports_every_kept_run() {
@@ -6358,7 +7153,7 @@ mod tests {
         assert!(error.to_string().contains(&path), "{error}");
         // The CLI error keeps its code and shows the note.
         let cli = cloud_cli_error_typed("sync", error);
-        assert_eq!(cli.stable_code(), StableErrorCode::AuthMissingCredentials);
+        assert_eq!(cli.stable_code(), StableErrorCode::CloudNotConfigured);
         // Parsed, since the envelope escapes a Windows path's backslashes.
         let envelope: serde_json::Value =
             serde_json::from_str(&cli.render_json()).expect("error envelope");
@@ -6381,6 +7176,7 @@ mod tests {
 
     /// An in-memory R2 that rejects uploads of objects or of `metadata.json`
     /// and counts each rejection, so a test can see the fault fired (PI-28).
+    #[cfg(feature = "storage-sqlite")]
     #[derive(Debug)]
     struct FailingR2 {
         inner: Arc<InMemory>,
@@ -6389,6 +7185,7 @@ mod tests {
         rejected: Arc<std::sync::atomic::AtomicUsize>,
     }
 
+    #[cfg(feature = "storage-sqlite")]
     impl FailingR2 {
         fn rejects(&self, location: &object_store::path::Path) -> bool {
             let metadata = location.as_ref().ends_with("metadata.json");
@@ -6405,12 +7202,14 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "storage-sqlite")]
     impl std::fmt::Display for FailingR2 {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             f.write_str("FailingR2")
         }
     }
 
+    #[cfg(feature = "storage-sqlite")]
     fn injected_r2_failure() -> object_store::Error {
         object_store::Error::Generic {
             store: "failing-r2",
@@ -6418,6 +7217,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[async_trait::async_trait]
     impl object_store::ObjectStore for FailingR2 {
         async fn put_opts(
@@ -6490,12 +7290,13 @@ mod tests {
     /// The output configuration each mode resolves to from its command
     /// line, as `main` resolves it (`--json` alone also turns on NDJSON
     /// progress).
+    #[cfg(feature = "storage-sqlite")]
     fn report_modes() -> [(&'static str, OutputConfig); 4] {
         let resolve = |flags: &[&str]| {
-            let argv: Vec<String> = std::iter::once("libra")
+            let argv: Vec<std::ffi::OsString> = std::iter::once("libra")
                 .chain(flags.iter().copied())
                 .chain(["cloud", "sync"])
-                .map(str::to_string)
+                .map(std::ffi::OsString::from)
                 .collect();
             OutputConfig::resolve_from_argv(&argv)
         };
@@ -6510,6 +7311,7 @@ mod tests {
     /// Run a sync from the snapshot as `execute_safe` does in `mode`
     /// (renderer from `sync_progress_for`, decision from `conclude_sync`),
     /// capturing human and NDJSON progress.
+    #[cfg(feature = "storage-sqlite")]
     async fn drive_sync_in_mode(
         mode: &OutputConfig,
         mock: &crate::utils::d1_client::test_support::MockD1,
@@ -6547,6 +7349,7 @@ mod tests {
     /// Whether `text` announces success: a whole word "complete",
     /// "completed", "success", "succeeded" or "successful(ly)" ("incomplete"
     /// is not one).
+    #[cfg(feature = "storage-sqlite")]
     fn claims_success(text: &str) -> bool {
         text.to_lowercase()
             .split(|c: char| !c.is_ascii_alphanumeric())
@@ -6563,6 +7366,7 @@ mod tests {
             })
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn capture_snapshot_report_never_claims_success_on_failure() {
@@ -6615,7 +7419,7 @@ mod tests {
                 } else {
                     format!("{failure} (no objects)")
                 };
-                insert_branch_ref("refs/heads/pi-28").await;
+                insert_branch_ref("pi-28").await;
                 let pending = {
                     use sea_orm::PaginatorTrait;
                     object_index::Entity::find()
@@ -6719,6 +7523,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn capture_snapshot_report_announces_success_only_at_the_end() {
@@ -6771,6 +7576,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn capture_snapshot_paging_reads_objects_page_by_page() {
@@ -6833,6 +7639,7 @@ mod tests {
         assert!(spool.finish().is_none());
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn capture_snapshot_paging_syncs_far_beyond_one_page() {
@@ -6876,6 +7683,7 @@ mod tests {
         assert_eq!(rows.len(), 40);
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn capture_snapshot_paging_streams_refs_one_page_at_a_time() {
@@ -6885,7 +7693,7 @@ mod tests {
 
         let _repo = enter_isolated_libra_repo().await;
         for n in 0..25 {
-            insert_branch_ref(&format!("refs/heads/pi-27-stream-{n:02}")).await;
+            insert_branch_ref(&format!("pi-27-stream-{n:02}")).await;
         }
         let total = reference::Entity::find()
             .count(&db::get_db_conn_instance().await)
@@ -6944,6 +7752,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn capture_snapshot_paging_metadata_matches_whole_serialization() {
@@ -6954,15 +7763,10 @@ mod tests {
         // a remote/local split of one name, a tag, and two detached HEADs of
         // linked worktrees that tie on the sort key (inserted out of
         // worktree order, so only the id breaks the tie).
-        for name in [
-            "refs/heads/b",
-            "refs/heads/a",
-            "refs/heads/a/b",
-            "refs/heads/B",
-        ] {
+        for name in ["b", "a", "a/b", "B"] {
             insert_branch_ref(name).await;
         }
-        insert_branch_ref("refs/heads/\u{e9}t\u{e9}").await;
+        insert_branch_ref("\u{e9}t\u{e9}").await;
         insert_ref_row(Some("main"), ConfigKind::Branch, Some("upstream"), None).await;
         insert_ref_row(Some("main"), ConfigKind::Branch, Some("origin"), None).await;
         insert_ref_row(Some("v1.0"), ConfigKind::Tag, None, None).await;
@@ -7006,6 +7810,7 @@ mod tests {
         assert!(matches!(report.metadata, MetadataSyncOutcome::Skipped));
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn capture_snapshot_paging_rewrites_ref_pages_on_retry() {
@@ -7087,7 +7892,7 @@ mod tests {
                         .duration_since(std::time::UNIX_EPOCH)
                         .map(|elapsed| elapsed.as_nanos())
                         .unwrap_or_default();
-                    insert_branch_ref(&format!("refs/heads/pi-27-churn-{n}")).await;
+                    insert_branch_ref(&format!("pi-27-churn-{n}")).await;
                 })
             })),
             ..Default::default()
@@ -7108,6 +7913,7 @@ mod tests {
         assert!(spool_runs().is_empty());
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn capture_snapshot_paging_retries_when_the_connection_is_replaced_during_ref_setup() {
@@ -7118,7 +7924,7 @@ mod tests {
         for window in ["mark", "copy setup"] {
             let _repo = enter_isolated_libra_repo().await;
             for n in 0..4 {
-                insert_branch_ref(&format!("refs/heads/pi-27-setup-{n}")).await;
+                insert_branch_ref(&format!("pi-27-setup-{n}")).await;
             }
             let attempts = Arc::new(std::sync::Mutex::new(Vec::new()));
             let recorded = attempts.clone();
@@ -7155,6 +7961,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn capture_snapshot_paging_retries_when_the_connection_is_replaced_during_refs() {
@@ -7163,7 +7970,7 @@ mod tests {
         // the missing table, and that is retried like any other change.
         let _repo = enter_isolated_libra_repo().await;
         for n in 0..10 {
-            insert_branch_ref(&format!("refs/heads/pi-27-replaced-{n}")).await;
+            insert_branch_ref(&format!("pi-27-replaced-{n}")).await;
         }
         let attempts = Arc::new(std::sync::Mutex::new(Vec::new()));
         let recorded = attempts.clone();
@@ -7193,6 +8000,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn capture_snapshot_paging_reports_a_marker_write_failure() {
@@ -7225,6 +8033,7 @@ mod tests {
         assert!(spool_runs().is_empty());
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn capture_snapshot_paging_records_the_hash_only_after_upload() {
@@ -7233,7 +8042,7 @@ mod tests {
         // so the next sync uploads the metadata again instead of skipping on
         // a stale hash.
         let _repo = enter_isolated_libra_repo().await;
-        insert_branch_ref("refs/heads/pi-27-hash").await;
+        insert_branch_ref("pi-27-hash").await;
         ConfigKv::set("cloud.metadata_hash", "1", false)
             .await
             .expect("store an old hash");
@@ -7282,6 +8091,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn capture_snapshot_paging_rejects_a_changed_refs_spool() {
@@ -7291,7 +8101,7 @@ mod tests {
         for (case, change) in [("truncated", -1i64), ("extended", 1), ("rewritten", 0)] {
             let _repo = enter_isolated_libra_repo().await;
             for n in 0..3 {
-                insert_branch_ref(&format!("refs/heads/pi-27-length-{n}")).await;
+                insert_branch_ref(&format!("pi-27-length-{n}")).await;
             }
             let tuning = super::snapshot::SnapshotTuning {
                 after_freeze: Some(Arc::new(move |dir| {
@@ -7331,6 +8141,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn capture_snapshot_paging_refuses_refs_changed_before_upload() {
@@ -7341,7 +8152,7 @@ mod tests {
         for chunk in [None, Some(16)] {
             let _repo = enter_isolated_libra_repo().await;
             for n in 0..3 {
-                insert_branch_ref(&format!("refs/heads/pi-27-late-{n}")).await;
+                insert_branch_ref(&format!("pi-27-late-{n}")).await;
             }
             let tuning = super::snapshot::SnapshotTuning {
                 metadata_chunk_size: chunk,
@@ -7414,6 +8225,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn capture_snapshot_spool_retries_or_stops_when_rows_change() {
@@ -7515,6 +8327,7 @@ mod tests {
         assert!(spool_runs().is_empty());
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn capture_snapshot_spool_keeps_a_row_promoted_after_the_freeze_unsynced() {
@@ -7552,6 +8365,7 @@ mod tests {
         assert_eq!(local_is_synced(&kept).await, 1);
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn capture_snapshot_spool_retries_when_the_freeze_connection_is_replaced() {
@@ -7588,6 +8402,7 @@ mod tests {
         assert!(!attempts.contains(&3), "{attempts:?}");
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn capture_snapshot_spool_freezes_the_fallback_project_name() {
@@ -7631,6 +8446,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn capture_snapshot_spool_config_read_failure_precedes_remote_side_effects() {
@@ -7656,6 +8472,7 @@ mod tests {
         assert!(spool_runs().is_empty());
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn capture_snapshot_spool_reports_marker_and_read_failures() {
@@ -7738,11 +8555,14 @@ mod tests {
 
     // ---- PI-26: the agent-capture catalog in the frozen snapshot -----------
 
+    #[cfg(feature = "storage-sqlite")]
     const PI26_SESSION: &str = "pi26-session";
     /// What a note about a kept run directory says about its catalog file.
+    #[cfg(feature = "storage-sqlite")]
     const PI26_CATALOG_LISTING: &str = "catalog.json (agent-capture catalog: sessions, checkpoints, prune and import tombstones, the traces head, subagent claims, revisions and links, legacy Claude mirror rows)";
 
     /// Every loose object id under the repository's `objects` directory.
+    #[cfg(feature = "storage-sqlite")]
     fn loose_object_ids() -> std::collections::BTreeSet<String> {
         let mut ids = std::collections::BTreeSet::new();
         let objects = util::storage_path().join("objects");
@@ -7759,6 +8579,7 @@ mod tests {
     }
 
     /// Write the traces commit of checkpoint `checkpoint_id` over `tree`.
+    #[cfg(feature = "storage-sqlite")]
     fn write_traces_commit(
         tree: &str,
         parent: Option<ObjectHash>,
@@ -7789,6 +8610,7 @@ mod tests {
     }
 
     /// Index on `conn`, with `is_synced`, every loose object not in `before`.
+    #[cfg(feature = "storage-sqlite")]
     async fn index_loose_objects_since<C: sea_orm::ConnectionTrait>(
         conn: &C,
         repo_id: &str,
@@ -7829,6 +8651,7 @@ mod tests {
     /// (PI-26): its session and checkpoint rows, the traces ref at its
     /// commit, and every object it added indexed with `is_synced`. Returns
     /// the traces commit, the root tree and the indexed objects.
+    #[cfg(feature = "storage-sqlite")]
     async fn seed_agent_capture_checkpoint(is_synced: i32) -> (ObjectHash, String, Vec<String>) {
         use sea_orm::Statement;
 
@@ -7889,6 +8712,7 @@ mod tests {
         (commit, root, indexed)
     }
 
+    #[cfg(feature = "storage-sqlite")]
     async fn insert_pi26_session<C: sea_orm::ConnectionTrait>(
         conn: &C,
         session_id: &str,
@@ -7907,6 +8731,7 @@ mod tests {
     }
 
     /// Run `sql` on a second connection, as another process would.
+    #[cfg(feature = "storage-sqlite")]
     async fn run_on_other_connection(sql: &str) {
         use sea_orm::ConnectionTrait;
 
@@ -7920,6 +8745,7 @@ mod tests {
 
     /// A second connection to the repository database with a 200 ms busy
     /// timeout, as another process would open one.
+    #[cfg(feature = "storage-sqlite")]
     async fn other_connection() -> sea_orm::DatabaseConnection {
         let db_path = util::storage_path().join(util::DATABASE);
         crate::internal::db::establish_connection_with_busy_timeout(
@@ -7931,6 +8757,7 @@ mod tests {
     }
 
     /// Hook that records the `catalog.json` each successful freeze wrote.
+    #[cfg(feature = "storage-sqlite")]
     fn catalog_recorder(
         seen: Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
         extra: impl Fn() -> futures::future::BoxFuture<'static, ()> + Send + Sync + 'static,
@@ -7944,6 +8771,7 @@ mod tests {
         })
     }
 
+    #[cfg(feature = "storage-sqlite")]
     async fn remote_catalog(
         mock: &crate::utils::d1_client::test_support::MockD1,
         repo_id: &str,
@@ -7970,6 +8798,7 @@ mod tests {
 
     /// No agent-capture catalog row, and no generation, reached D1 (its
     /// tables may exist).
+    #[cfg(feature = "storage-sqlite")]
     async fn assert_no_remote_catalog(
         label: &str,
         mock: &crate::utils::d1_client::test_support::MockD1,
@@ -8001,6 +8830,7 @@ mod tests {
     }
 
     /// The live catalog as a sync would freeze it.
+    #[cfg(feature = "storage-sqlite")]
     async fn frozen_catalog(
         conn: &sea_orm::DatabaseConnection,
     ) -> Box<super::agent_capture::FrozenAgentCaptureCatalog> {
@@ -8010,6 +8840,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "storage-sqlite")]
     fn refused_with(label: &str, report: &CloudSyncReport, expected: &str) {
         match &report.agent_capture {
             AgentCaptureSyncOutcome::Failed { error } => {
@@ -8020,6 +8851,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn capture_snapshot_catalog_is_frozen_in_the_same_view() {
@@ -8155,6 +8987,7 @@ mod tests {
         assert!(spool_runs().is_empty());
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn capture_snapshot_catalog_pages_do_not_block_other_writers() {
@@ -8221,6 +9054,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn capture_snapshot_catalog_never_publishes_erased_or_changed_rows() {
@@ -8266,6 +9100,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn capture_snapshot_catalog_excludes_uncommitted_trace_intents() {
@@ -8415,6 +9250,7 @@ mod tests {
         assert_no_remote_catalog("committed after the freeze", &mock).await;
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn capture_snapshot_catalog_publishes_only_after_every_check() {
@@ -8492,6 +9328,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn capture_snapshot_catalog_kept_runs_list_their_catalog_file() {
@@ -8605,6 +9442,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn capture_snapshot_catalog_rechecks_the_generation_before_publishing() {
@@ -8650,23 +9488,27 @@ mod tests {
 
     /// R2 that runs `hook` once, at the first object read that is neither a
     /// HEAD nor the metadata JSON (PI-26).
+    #[cfg(feature = "storage-sqlite")]
     struct ObjectReadHookR2 {
         inner: Arc<InMemory>,
         hook: std::sync::Mutex<Option<futures::future::BoxFuture<'static, ()>>>,
     }
 
+    #[cfg(feature = "storage-sqlite")]
     impl std::fmt::Debug for ObjectReadHookR2 {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             f.write_str("ObjectReadHookR2")
         }
     }
 
+    #[cfg(feature = "storage-sqlite")]
     impl std::fmt::Display for ObjectReadHookR2 {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             f.write_str("ObjectReadHookR2")
         }
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[async_trait::async_trait]
     impl object_store::ObjectStore for ObjectReadHookR2 {
         async fn put_opts(
@@ -8738,6 +9580,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn capture_snapshot_catalog_pages_every_table_by_key() {
@@ -8907,6 +9750,7 @@ mod tests {
         assert!(frozen.claude_legacy_rows.is_empty());
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn capture_snapshot_catalog_recheck_reads_one_consistent_view() {
@@ -8975,6 +9819,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn capture_snapshot_catalog_spools_only_the_cloud_projection() {
@@ -9066,6 +9911,7 @@ mod tests {
         ScopedEnvVar,
         ChangeDirGuard,
     ) {
+        crate::internal::ai::history::enable_in_process_checkpoint_io_for_unit_tests();
         let repo = tempdir().unwrap();
         let home = tempdir().unwrap();
         let home_env = ScopedEnvVar::set("HOME", home.path());
@@ -9131,12 +9977,94 @@ mod tests {
     }
 
     #[test]
-    fn cloud_cli_error_maps_missing_env_to_auth_missing_credentials() {
+    fn missing_env_maps_to_cloud_not_configured() {
+        let missing_keys: Vec<String> = CLOUD_BACKUP_REQUIRED_KEYS
+            .iter()
+            .map(|k| (*k).to_string())
+            .collect();
+        let detail = format!(
+            "Cloud backup requires D1 + R2 configuration. Missing: {}",
+            missing_keys.join(", ")
+        );
+        let cli = CloudError::MissingEnv {
+            detail: detail.clone(),
+            missing_keys: missing_keys.clone(),
+            notes: vec!["kept residue note".to_string()],
+        }
+        .into_cli_error("sync");
+
+        assert_eq!(cli.stable_code(), StableErrorCode::CloudNotConfigured);
+        assert_ne!(cli.stable_code(), StableErrorCode::AuthMissingCredentials);
+        assert_eq!(cli.stable_code().as_str(), "LBR-CLOUD-001");
+        assert_eq!(
+            cli.stable_code().category(),
+            crate::utils::error::CliErrorCategory::Config
+        );
+        assert_eq!(cli.exit_code(), 128);
+        assert_eq!(
+            cli.message(),
+            format!(
+                "missing cloud configuration for sync: {}",
+                CLOUD_BACKUP_REQUIRED_KEYS.join(", ")
+            )
+        );
+        assert_eq!(
+            cli.details().get("missing_keys"),
+            Some(&serde_json::json!(missing_keys))
+        );
+        assert_eq!(
+            cli.details().get("raw_detail"),
+            Some(&serde_json::json!(detail))
+        );
+        let envelope: serde_json::Value =
+            serde_json::from_str(&cli.render_json()).expect("error envelope json");
+        assert_eq!(envelope["error_code"], "LBR-CLOUD-001");
+        assert_eq!(envelope["category"], "config");
+        assert_eq!(envelope["exit_code"], 128);
+        let hints = envelope["hints"].as_array().expect("hints array");
+        assert!(
+            hints.iter().any(|h| {
+                h.as_str().is_some_and(|s| {
+                    s.contains(
+                        "printf '%s' \"$SECRET\" | libra config set --stdin --local vault.env.<KEY>",
+                    ) && s.contains("libra config set --local vault.env.<KEY>")
+                        && s.contains("optional")
+                        && s.contains("libra cloud status")
+                })
+            }),
+            "expected actionable non-echoing config hint, got: {hints:?}"
+        );
+        assert!(
+            hints
+                .iter()
+                .any(|h| h.as_str() == Some("kept residue note")),
+            "notes must still be preserved as hints: {hints:?}"
+        );
+
+        let restore_cli = CloudError::MissingEnv {
+            detail: "Cloud backup requires D1 configuration. Missing: LIBRA_D1_API_TOKEN"
+                .to_string(),
+            missing_keys: vec!["LIBRA_D1_API_TOKEN".to_string()],
+            notes: Vec::new(),
+        }
+        .into_cli_error("restore");
+        assert_eq!(
+            restore_cli.stable_code(),
+            StableErrorCode::CloudNotConfigured
+        );
+        assert_eq!(
+            restore_cli.message(),
+            "missing cloud configuration for restore: LIBRA_D1_API_TOKEN"
+        );
+    }
+
+    #[test]
+    fn cloud_cli_error_maps_missing_env_to_cloud_not_configured() {
         let err = cloud_cli_error(
             "sync",
             "Cloud backup requires D1 + R2 configuration. Missing: LIBRA_D1_API_TOKEN, LIBRA_STORAGE_BUCKET".to_string(),
         );
-        assert_eq!(err.stable_code(), StableErrorCode::AuthMissingCredentials);
+        assert_eq!(err.stable_code(), StableErrorCode::CloudNotConfigured);
         assert_eq!(
             err.details().get("missing_keys"),
             Some(&serde_json::json!([
@@ -9215,7 +10143,7 @@ mod tests {
             }
             .into_cli_error("sync")
             .stable_code(),
-            StableErrorCode::AuthMissingCredentials
+            StableErrorCode::CloudNotConfigured
         );
         assert_eq!(
             CloudError::NameAlreadyTaken("x".to_string())
@@ -9449,10 +10377,12 @@ mod tests {
     /// `remote = NULL` does not match existing rows, so the restore must use
     /// `IS NULL` and update the existing HEAD/branch rows instead of inserting
     /// duplicates that leave HEAD pointing at the init-time repository state.
+    #[cfg(feature = "storage-sqlite")]
     #[test]
     #[serial(cwd, env)]
     fn restore_metadata_updates_existing_null_remote_references() {
         let rt = tokio::runtime::Runtime::new().unwrap();
+        crate::internal::ai::history::enable_in_process_checkpoint_io_for_unit_tests();
         let repo = tempdir().unwrap();
         let home = tempdir().unwrap();
         let _home = ScopedEnvVar::set("HOME", home.path());
@@ -9510,6 +10440,7 @@ mod tests {
         });
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[test]
     #[serial(cwd, env)]
     fn restore_metadata_never_moves_generation_fenced_traces_ref() {
@@ -9576,6 +10507,7 @@ mod tests {
         });
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[test]
     #[serial(cwd, env)]
     fn restore_metadata_reinstates_legacy_traces_ref_without_a_generation() {
@@ -9770,6 +10702,7 @@ mod tests {
     #[serial(cwd, env)]
     fn create_r2_storage_reads_values_from_local_config() {
         let rt = tokio::runtime::Runtime::new().unwrap();
+        crate::internal::ai::history::enable_in_process_checkpoint_io_for_unit_tests();
         let repo = tempdir().unwrap();
         let home = tempdir().unwrap();
         let _home = ScopedEnvVar::set("HOME", home.path());
@@ -10247,10 +11180,12 @@ mod tests {
     /// `RAISE(ABORT)` instead of quietly declining rows the user already
     /// erased. Both the session and its checkpoints must be dropped, and
     /// everything else must still restore.
+    #[cfg(feature = "storage-sqlite")]
     #[test]
     #[serial(cwd, env)]
     fn restore_skips_locally_tombstoned_sessions_and_their_checkpoints() {
         let rt = tokio::runtime::Runtime::new().unwrap();
+        crate::internal::ai::history::enable_in_process_checkpoint_io_for_unit_tests();
         let repo = tempdir().unwrap();
         let home = tempdir().unwrap();
         let _home = ScopedEnvVar::set("HOME", home.path());
@@ -10347,10 +11282,12 @@ mod tests {
     /// Codex Q5 fixture: a fresh restore inserts both sessions and
     /// checkpoints into the local catalog. Smoke-tests the happy path
     /// without spinning up a D1 client.
+    #[cfg(feature = "storage-sqlite")]
     #[test]
     #[serial(cwd, env)]
     fn restore_agent_capture_inserts_fresh_rows() {
         let rt = tokio::runtime::Runtime::new().unwrap();
+        crate::internal::ai::history::enable_in_process_checkpoint_io_for_unit_tests();
         let repo = tempdir().unwrap();
         let home = tempdir().unwrap();
         let _home = ScopedEnvVar::set("HOME", home.path());
@@ -10405,10 +11342,12 @@ mod tests {
         });
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[test]
     #[serial(cwd, env)]
     fn restore_agent_capture_rejects_locally_pruned_remote_checkpoint() {
         let rt = tokio::runtime::Runtime::new().unwrap();
+        crate::internal::ai::history::enable_in_process_checkpoint_io_for_unit_tests();
         let repo = tempdir().unwrap();
         let home = tempdir().unwrap();
         let _home = ScopedEnvVar::set("HOME", home.path());
@@ -10524,10 +11463,12 @@ mod tests {
         });
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[test]
     #[serial(cwd, env)]
     fn restore_agent_capture_round_trips_subagent_companion_relations() {
         let rt = tokio::runtime::Runtime::new().unwrap();
+        crate::internal::ai::history::enable_in_process_checkpoint_io_for_unit_tests();
         let repo = tempdir().unwrap();
         let home = tempdir().unwrap();
         let _home = ScopedEnvVar::set("HOME", home.path());
@@ -10616,10 +11557,12 @@ mod tests {
         });
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[test]
     #[serial(cwd, env)]
     fn restore_subagent_revision_conflict_rolls_back_claim_advance_atomically() {
         let rt = tokio::runtime::Runtime::new().unwrap();
+        crate::internal::ai::history::enable_in_process_checkpoint_io_for_unit_tests();
         let repo = tempdir().unwrap();
         let home = tempdir().unwrap();
         let _home = ScopedEnvVar::set("HOME", home.path());
@@ -11243,10 +12186,12 @@ mod tests {
         assert!(error.to_string().contains("aggregate"));
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[test]
     #[serial(cwd, env)]
     fn agent_capture_snapshot_never_publishes_catalog_beyond_object_generation() {
         let rt = tokio::runtime::Runtime::new().unwrap();
+        crate::internal::ai::history::enable_in_process_checkpoint_io_for_unit_tests();
         let repo = tempdir().unwrap();
         let home = tempdir().unwrap();
         let _home = ScopedEnvVar::set("HOME", home.path());
@@ -11340,10 +12285,12 @@ mod tests {
     /// with the same `(agent_kind, provider_session_id)` MUST update the
     /// existing row in place rather than inserting a duplicate or erroring
     /// on the unique index (`idx_agent_session_provider`).
+    #[cfg(feature = "storage-sqlite")]
     #[test]
     #[serial(cwd, env)]
     fn restore_agent_capture_upserts_existing_session_on_conflict() {
         let rt = tokio::runtime::Runtime::new().unwrap();
+        crate::internal::ai::history::enable_in_process_checkpoint_io_for_unit_tests();
         let repo = tempdir().unwrap();
         let home = tempdir().unwrap();
         let _home = ScopedEnvVar::set("HOME", home.path());
@@ -11407,10 +12354,12 @@ mod tests {
 
     /// Immutable checkpoint fields never change merely because a remote row
     /// carries a generation number.
+    #[cfg(feature = "storage-sqlite")]
     #[test]
     #[serial(cwd, env)]
     fn restore_agent_capture_rejects_immutable_checkpoint_conflict() {
         let rt = tokio::runtime::Runtime::new().unwrap();
+        crate::internal::ai::history::enable_in_process_checkpoint_io_for_unit_tests();
         let repo = tempdir().unwrap();
         let home = tempdir().unwrap();
         let _home = ScopedEnvVar::set("HOME", home.path());
@@ -11457,10 +12406,12 @@ mod tests {
         });
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[test]
     #[serial(cwd, env)]
     fn restore_agent_capture_applies_newer_checkpoint_prune_rewrite() {
         let rt = tokio::runtime::Runtime::new().unwrap();
+        crate::internal::ai::history::enable_in_process_checkpoint_io_for_unit_tests();
         let repo = tempdir().unwrap();
         let home = tempdir().unwrap();
         let _home = ScopedEnvVar::set("HOME", home.path());
@@ -11518,10 +12469,12 @@ mod tests {
     /// A row-level failure must roll back the entire local restore generation;
     /// otherwise claims/checkpoints from a partially applied remote snapshot
     /// can become visible together with stale local companions.
+    #[cfg(feature = "storage-sqlite")]
     #[test]
     #[serial(cwd, env)]
     fn restore_agent_capture_partial_failure_returns_err() {
         let rt = tokio::runtime::Runtime::new().unwrap();
+        crate::internal::ai::history::enable_in_process_checkpoint_io_for_unit_tests();
         let repo = tempdir().unwrap();
         let home = tempdir().unwrap();
         let _home = ScopedEnvVar::set("HOME", home.path());
@@ -11617,10 +12570,12 @@ mod tests {
     /// must take the warning-and-bail path rather than proceed to insert
     /// rows into a half-built catalogue. This test simulates that
     /// scenario by dropping the checkpoint table after init.
+    #[cfg(feature = "storage-sqlite")]
     #[test]
     #[serial(cwd, env)]
     fn restore_agent_capture_warns_when_checkpoint_table_missing() {
         let rt = tokio::runtime::Runtime::new().unwrap();
+        crate::internal::ai::history::enable_in_process_checkpoint_io_for_unit_tests();
         let repo = tempdir().unwrap();
         let home = tempdir().unwrap();
         let _home = ScopedEnvVar::set("HOME", home.path());
@@ -11705,5 +12660,545 @@ mod tests {
                 || message.contains("failed to connect to global config"),
             "unexpected error: {message}"
         );
+    }
+
+    /// CS-11 acceptance gate: switching from a managed snapshot export to a new
+    /// empty self-managed D1+R2 target when stale `cloud.metadata_hash` remains
+    /// locally. Verifies:
+    /// 1. Managed snapshot export never touches `is_synced` or `cloud.metadata_hash`.
+    /// 2. Control: with stale `cloud.metadata_hash` still present and refs unchanged,
+    ///    a self-managed sync against a new empty target skips metadata upload.
+    /// 3. Clearing `cloud.metadata_hash` on the self-managed side and running
+    ///    `run_cloud_sync_with_clients(..., force: true)` uploads and lets us
+    ///    independently read back object_index from new D1, objects from new R2,
+    ///    and refs metadata from new R2.
+    #[cfg(feature = "storage-sqlite")]
+    #[tokio::test]
+    #[serial(cwd, env)]
+    async fn managed_to_new_self_managed_target_restores_refs() {
+        let (_repo, _home, _home_env, _test_home_env, _cwd) = enter_isolated_libra_repo().await;
+        let conn = db::get_db_conn_instance().await;
+        let repo_id = ensure_repo_id().await;
+
+        let blob_hash = index_local_object(b"cs11 switch target payload\n").await;
+        reference::ActiveModel {
+            name: Set(Some("main".to_string())),
+            kind: Set(reference::ConfigKind::Branch),
+            commit: Set(Some(blob_hash.to_string())),
+            remote: Set(None),
+            worktree_id: Set(None),
+            ..Default::default()
+        }
+        .insert(&conn)
+        .await
+        .expect("insert main branch ref");
+
+        // Step 1: Initial self-managed sync against OLD D1 + R2 (sets is_synced=1 and cloud.metadata_hash).
+        let old_d1 = crate::utils::d1_client::test_support::MockD1::spawn().await;
+        let old_r2 = Arc::new(InMemory::new());
+        let first_report = super::sync::run_cloud_sync_with_clients(
+            CloudSyncContext {
+                batch_size: 50,
+                force: false,
+            },
+            &SilentCloudSyncProgress,
+            old_d1.client(),
+            Some(RemoteStorage::new(old_r2.clone())),
+        )
+        .await
+        .expect("initial sync to old self-managed target");
+        assert_eq!(first_report.synced_count, 1);
+        let first_refs = match first_report.metadata {
+            MetadataSyncOutcome::Synced { references } if references >= 1 => references,
+            other => panic!("expected synced metadata on first run, got {other:?}"),
+        };
+        let cached_hash_before = ConfigKv::get("cloud.metadata_hash")
+            .await
+            .expect("read cached hash")
+            .expect("cloud.metadata_hash must be recorded after old sync")
+            .value;
+
+        // Step 2: Run managed snapshot export — must NEVER modify is_synced or cloud.metadata_hash!
+        let staged = super::managed_snapshot::build_staged_managed_snapshot(
+            &super::managed_snapshot::ManagedSnapshotArgs {
+                output: None,
+                capture_mode: super::managed_snapshot::CaptureMode::Lock,
+                external_writes_stopped: true,
+                atomic_source: None,
+                profile: super::managed_snapshot::ManagedProfile::RepositoryV1,
+                chunk_size: 4096,
+                repo: None,
+                verify_only: true,
+                quarantine_local_controls: false,
+            },
+            false,
+        )
+        .await
+        .expect("managed snapshot export");
+        assert!(staged.report.chunk_count >= 1);
+        drop(staged);
+
+        let cached_hash_after_managed = ConfigKv::get("cloud.metadata_hash")
+            .await
+            .expect("read cached hash after managed")
+            .expect("managed export must not remove cloud.metadata_hash")
+            .value;
+        assert_eq!(cached_hash_after_managed, cached_hash_before);
+        let synced_row = object_index::Entity::find()
+            .filter(object_index::Column::OId.eq(blob_hash.to_string()))
+            .one(&conn)
+            .await
+            .expect("query object_index")
+            .expect("indexed row exists");
+        assert_eq!(
+            synced_row.is_synced, 1,
+            "managed export must not alter self-managed is_synced"
+        );
+
+        // Step 3 (Control): Point at a brand-new empty D1 + R2 with stale cloud.metadata_hash intact.
+        let control_d1 = crate::utils::d1_client::test_support::MockD1::spawn().await;
+        let control_r2 = Arc::new(InMemory::new());
+        let control_report = super::sync::run_cloud_sync_with_clients(
+            CloudSyncContext {
+                batch_size: 50,
+                force: true,
+            },
+            &SilentCloudSyncProgress,
+            control_d1.client(),
+            Some(RemoteStorage::new(control_r2.clone())),
+        )
+        .await
+        .expect("control sync with stale metadata hash");
+        assert_eq!(
+            control_report.metadata,
+            MetadataSyncOutcome::Skipped,
+            "stale cloud.metadata_hash causes metadata skip on unchanged refs"
+        );
+        let control_remote = RemoteStorage::new(control_r2.clone());
+        assert!(
+            control_remote.get_metadata().await.is_err(),
+            "new empty control R2 must still lack metadata.json when cache was not cleared"
+        );
+
+        // Step 4: Verify self-managed metadata cache clear refuses failed preflights without mutating
+        // cloud.metadata_hash, then clears cloud.metadata_hash ONLY after all preflights succeed!
+        let new_d1 = crate::utils::d1_client::test_support::MockD1::spawn().await;
+        let bad_batch_err =
+            clear_self_managed_metadata_cache_after_preflight_with_d1(0, &new_d1.client())
+                .await
+                .expect_err("batch_size=0 preflight failure must refuse before clearing cache");
+        assert!(
+            bad_batch_err
+                .to_string()
+                .contains("Batch size must be at least 1")
+        );
+        assert_eq!(
+            ConfigKv::get("cloud.metadata_hash")
+                .await
+                .expect("read cached hash")
+                .expect("hash must stay intact on failed preflight")
+                .value,
+            cached_hash_before
+        );
+
+        clear_self_managed_metadata_cache_after_preflight_with_d1(50, &new_d1.client())
+            .await
+            .expect("passing preflight clears cloud.metadata_hash");
+        assert!(
+            ConfigKv::get("cloud.metadata_hash")
+                .await
+                .expect("read cleared hash")
+                .is_none(),
+            "cloud.metadata_hash must be cleared once all preflights pass"
+        );
+        let new_r2 = Arc::new(InMemory::new());
+        let new_report = super::sync::run_cloud_sync_with_clients(
+            CloudSyncContext {
+                batch_size: 50,
+                force: true,
+            },
+            &SilentCloudSyncProgress,
+            new_d1.client(),
+            Some(RemoteStorage::new(new_r2.clone())),
+        )
+        .await
+        .expect("force sync to new self-managed target after clearing metadata cache");
+        assert_eq!(new_report.synced_count, 1);
+        assert_eq!(
+            new_report.metadata,
+            MetadataSyncOutcome::Synced {
+                references: first_refs
+            }
+        );
+
+        // Step 5: Independently read back object_index from new D1, object from new R2, and refs metadata from new R2!
+        let new_indexes = new_d1
+            .client()
+            .get_object_indexes(&repo_id)
+            .await
+            .expect("read new D1 object_index");
+        assert!(
+            new_indexes
+                .iter()
+                .any(|row| row.o_id == blob_hash.to_string()),
+            "new D1 must contain the backfilled object_index row"
+        );
+        let new_remote = RemoteStorage::new(new_r2.clone());
+        let (obj_bytes, obj_type) = new_remote
+            .get(&blob_hash)
+            .await
+            .expect("read backfilled object from new R2");
+        assert_eq!(obj_type, ObjectType::Blob);
+        assert_eq!(obj_bytes, b"cs11 switch target payload\n");
+        let metadata_bytes = new_remote
+            .get_metadata()
+            .await
+            .expect("read backfilled refs metadata from new R2");
+        let refs_json: serde_json::Value =
+            serde_json::from_slice(&metadata_bytes).expect("parse refs metadata JSON");
+        let refs_arr = refs_json.as_array().expect("refs metadata is array");
+        assert!(
+            refs_arr
+                .iter()
+                .any(|r| r["name"] == "main" && r["commit"] == blob_hash.to_string()),
+            "new R2 metadata must contain the main branch ref: {refs_json}"
+        );
+    }
+
+    #[test]
+    fn cloud_args_requires_repo_and_mode_validation_enforce_strict_separation() {
+        // `--managed --abort-upload-id` runs cleanly outside a repository!
+        let abort_args = CloudArgs::try_parse_from([
+            "cloud",
+            "sync",
+            "--managed",
+            "--abort-upload-id",
+            "upload-test-1",
+        ])
+        .expect("parse managed abort");
+        assert!(abort_args.is_managed());
+        assert!(!abort_args.requires_repo());
+        assert!(!abort_args.requires_complete_object_index());
+        assert!(!abort_args.requires_global_storage_config());
+        validate_cli_args(&abort_args).expect("valid managed abort");
+
+        // `--managed --resume-upload-id` also runs cleanly outside a repository (sealed/published/aborted/expired).
+        let resume_args = CloudArgs::try_parse_from([
+            "cloud",
+            "sync",
+            "--managed",
+            "--resume-upload-id",
+            "upload-test-1",
+        ])
+        .expect("parse managed resume");
+        assert!(resume_args.is_managed());
+        assert!(!resume_args.requires_repo());
+        assert!(!resume_args.requires_complete_object_index());
+        assert!(!resume_args.requires_global_storage_config());
+        validate_cli_args(&resume_args).expect("valid managed resume");
+
+        // Normal managed upload still requires a local repo.
+        let upload_args = CloudArgs::try_parse_from([
+            "cloud",
+            "sync",
+            "--managed",
+            "--subject",
+            "subj-1",
+            "--display-name",
+            "demo",
+        ])
+        .expect("parse managed upload");
+        assert!(upload_args.is_managed());
+        assert!(upload_args.requires_repo());
+        validate_cli_args(&upload_args).expect("valid managed upload");
+
+        // Self-managed `--clear-self-managed-metadata-cache` requires `--force`.
+        let cache_no_force =
+            CloudArgs::try_parse_from(["cloud", "sync", "--clear-self-managed-metadata-cache"])
+                .expect("parse cache clear without force");
+        let err = validate_cli_args(&cache_no_force)
+            .expect_err("--clear-self-managed-metadata-cache without --force must fail");
+        assert_eq!(err.stable_code(), StableErrorCode::CliInvalidArguments);
+        assert!(err.to_string().contains("--force"), "{err}");
+
+        // Self-managed `--force --clear-self-managed-metadata-cache` passes CLI validation.
+        let cache_with_force = CloudArgs::try_parse_from([
+            "cloud",
+            "sync",
+            "--force",
+            "--clear-self-managed-metadata-cache",
+        ])
+        .expect("parse cache clear with force");
+        validate_cli_args(&cache_with_force).expect("valid cache clear with force");
+
+        // Every managed sync flag without `--managed` must be rejected (never silently self-managed).
+        let managed_sync_cases: &[&[&str]] = &[
+            &["cloud", "sync", "--host", "https://libra.tools"],
+            &["cloud", "sync", "--subject", "subj-1"],
+            &["cloud", "sync", "--repo-id", "r-1"],
+            &["cloud", "sync", "--display-name", "demo"],
+            &["cloud", "sync", "--incarnation", "1"],
+            &["cloud", "sync", "--base-generation", "1"],
+            &["cloud", "sync", "--capture-mode", "atomic"],
+            &["cloud", "sync", "--external-writes-stopped"],
+            &["cloud", "sync", "--atomic-source", "/tmp/snap"],
+            &["cloud", "sync", "--profile", "repository-v1"],
+            &["cloud", "sync", "--protocol-digest", "deadbeef"],
+            &["cloud", "sync", "--policy-revision", "1"],
+            &["cloud", "sync", "--profile-revision", "1"],
+            &["cloud", "sync", "--chunk-size", "67108864"],
+            &["cloud", "sync", "--resume-upload-id", "u-1"],
+            &["cloud", "sync", "--abort-upload-id", "u-1"],
+            &["cloud", "sync", "--idempotency-key", "k-1"],
+        ];
+        for argv in managed_sync_cases {
+            let parsed = CloudArgs::try_parse_from(*argv).expect("parse sync argv");
+            let err =
+                validate_cli_args(&parsed).expect_err(&format!("expected refusal for {argv:?}"));
+            assert_eq!(err.stable_code(), StableErrorCode::CliInvalidArguments);
+            assert!(err.to_string().contains("--managed"), "{argv:?}: {err}");
+        }
+
+        // Self-managed sync flags with `--managed` must be rejected (including default `--batch-size 50`).
+        for argv in [
+            &["cloud", "sync", "--managed", "--force"][..],
+            &["cloud", "sync", "--managed", "--batch-size", "50"][..],
+            &[
+                "cloud",
+                "sync",
+                "--managed",
+                "--clear-self-managed-metadata-cache",
+            ][..],
+        ] {
+            let parsed = CloudArgs::try_parse_from(argv).expect("parse mixed sync argv");
+            let err =
+                validate_cli_args(&parsed).expect_err(&format!("expected refusal for {argv:?}"));
+            assert_eq!(err.stable_code(), StableErrorCode::CliInvalidArguments);
+        }
+
+        // Managed restore flags without `--managed` must be rejected (including activate/confirm/expected/host).
+        let managed_restore_cases: &[&[&str]] = &[
+            &[
+                "cloud",
+                "restore",
+                "--host",
+                "https://custom.test",
+                "--name",
+                "demo",
+            ],
+            &["cloud", "restore", "--list-subjects"],
+            &["cloud", "restore", "--list-repos"],
+            &["cloud", "restore", "--subject", "subj-1"],
+            &["cloud", "restore", "--incarnation", "1"],
+            &["cloud", "restore", "--target", "/tmp/out"],
+            &["cloud", "restore", "--expected-protocol-digest", "abc"],
+            &["cloud", "restore", "--expected-profile", "repository-v1"],
+            &["cloud", "restore", "--activate-quarantined", "/tmp/repo"],
+            &["cloud", "restore", "--confirm-activate"],
+        ];
+        for argv in managed_restore_cases {
+            let parsed = CloudArgs::try_parse_from(*argv).expect("parse restore argv");
+            assert!(!parsed.is_managed(), "{argv:?} must not imply --managed");
+            let err =
+                validate_cli_args(&parsed).expect_err(&format!("expected refusal for {argv:?}"));
+            assert_eq!(err.stable_code(), StableErrorCode::CliInvalidArguments);
+            assert!(err.to_string().contains("--managed"), "{argv:?}: {err}");
+        }
+
+        // Explicit default `--host https://libra.tools` on restore without `--managed` is caught via explicit_host.
+        let restore_default_host = CloudArgs::try_parse_from([
+            "cloud",
+            "restore",
+            "--host",
+            "https://libra.tools",
+            "--name",
+            "demo",
+        ])
+        .expect("parse restore default host");
+        let err = validate_cli_args_with_restore_host(&restore_default_host, true)
+            .expect_err("explicit --host without --managed must fail");
+        assert_eq!(err.stable_code(), StableErrorCode::CliInvalidArguments);
+        assert!(err.to_string().contains("--host"), "{err}");
+
+        // Self-managed restore flags (`--name`, `--metadata-only`) with `--managed` must be rejected.
+        for argv in [
+            &["cloud", "restore", "--managed", "--name", "demo"][..],
+            &["cloud", "restore", "--managed", "--metadata-only"][..],
+            &[
+                "cloud",
+                "restore",
+                "--managed",
+                "--list-subjects",
+                "--metadata-only",
+            ][..],
+        ] {
+            let parsed = CloudArgs::try_parse_from(argv).expect("parse mixed restore argv");
+            let err =
+                validate_cli_args(&parsed).expect_err(&format!("expected refusal for {argv:?}"));
+            assert_eq!(err.stable_code(), StableErrorCode::CliInvalidArguments);
+        }
+    }
+
+    #[tokio::test]
+    async fn execute_and_execute_safe_share_validation_and_error_propagation() {
+        let cases: &[&[&str]] = &[
+            &["cloud", "sync", "--clear-self-managed-metadata-cache"],
+            &["cloud", "sync", "--managed", "--force"],
+            &["cloud", "sync", "--abort-upload-id", "upload-1"],
+            &["cloud", "restore", "--managed", "--name", "demo"],
+            &["cloud", "restore", "--managed", "--metadata-only"],
+            &["cloud", "restore", "--activate-quarantined", "/tmp/repo"],
+        ];
+        for argv in cases {
+            let a = CloudArgs::try_parse_from(*argv).expect("parse a");
+            let b = CloudArgs::try_parse_from(*argv).expect("parse b");
+            let err_exec = execute(a)
+                .await
+                .expect_err(&format!("execute must fail for {argv:?}"));
+            let err_safe = execute_safe(b, &OutputConfig::default())
+                .await
+                .expect_err(&format!("execute_safe must fail for {argv:?}"));
+            assert_eq!(err_exec.stable_code(), StableErrorCode::CliInvalidArguments);
+            assert_eq!(err_exec.stable_code(), err_safe.stable_code());
+            assert_eq!(err_exec.to_string(), err_safe.to_string());
+        }
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // Issue #1063 (I1063-07): cloud backup configuration probe & 7-key list
+    // ─────────────────────────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn cloud_backup_configuration_configured() {
+        let state = probe_cloud_backup_configuration_with(
+            Ok(PathBuf::from("/tmp/fake/libra.db")),
+            |_key, _db| async { Ok(Some("configured-value".to_string())) },
+        )
+        .await;
+        assert_eq!(state, CloudBackupConfiguration::Configured);
+    }
+
+    #[tokio::test]
+    async fn cloud_backup_configuration_partially_configured() {
+        // Group 1: D1 keys only (no resolution error).
+        let d1_only = probe_cloud_backup_configuration_with(
+            Ok(PathBuf::from("/tmp/fake/libra.db")),
+            |key, _db| async move {
+                Ok(CLOUD_D1_REQUIRED_KEYS
+                    .contains(&key)
+                    .then(|| "present".to_string()))
+            },
+        )
+        .await;
+        assert_eq!(d1_only, CloudBackupConfiguration::PartiallyConfigured);
+
+        // Group 2: R2 keys only (no resolution error).
+        let r2_only = probe_cloud_backup_configuration_with(
+            Ok(PathBuf::from("/tmp/fake/libra.db")),
+            |key, _db| async move {
+                Ok(CLOUD_R2_REQUIRED_KEYS
+                    .contains(&key)
+                    .then(|| "present".to_string()))
+            },
+        )
+        .await;
+        assert_eq!(r2_only, CloudBackupConfiguration::PartiallyConfigured);
+
+        // Group 3: 6 of 7 keys present, 1 key missing (no resolution error).
+        let missing_one = probe_cloud_backup_configuration_with(
+            Ok(PathBuf::from("/tmp/fake/libra.db")),
+            |key, _db| async move {
+                Ok((key != CLOUD_R2_REQUIRED_KEYS[3]).then(|| "present".to_string()))
+            },
+        )
+        .await;
+        assert_eq!(missing_one, CloudBackupConfiguration::PartiallyConfigured);
+    }
+
+    #[tokio::test]
+    async fn cloud_backup_configuration_not_configured() {
+        let all_none = probe_cloud_backup_configuration_with(
+            Ok(PathBuf::from("/tmp/fake/libra.db")),
+            |_key, _db| async { Ok(None) },
+        )
+        .await;
+        assert_eq!(all_none, CloudBackupConfiguration::NotConfigured);
+
+        let all_empty = probe_cloud_backup_configuration_with(
+            Ok(PathBuf::from("/tmp/fake/libra.db")),
+            |_key, _db| async { Ok(Some(String::new())) },
+        )
+        .await;
+        assert_eq!(all_empty, CloudBackupConfiguration::NotConfigured);
+    }
+
+    #[tokio::test]
+    async fn cloud_backup_configuration_unknown_on_resolution_error() {
+        // Error on first key -> Unknown.
+        let immediate_err = probe_cloud_backup_configuration_with(
+            Ok(PathBuf::from("/tmp/fake/libra.db")),
+            |_key, _db| async { Err(CloudError::Generic("config read failed".to_string())) },
+        )
+        .await;
+        assert_eq!(immediate_err, CloudBackupConfiguration::Unknown);
+
+        // Some keys present + one key errors -> Unknown (AC-4 takes precedence over AC-2).
+        let partial_plus_err = probe_cloud_backup_configuration_with(
+            Ok(PathBuf::from("/tmp/fake/libra.db")),
+            |key, _db| async move {
+                if CLOUD_D1_REQUIRED_KEYS.contains(&key) {
+                    Ok(Some("present".to_string()))
+                } else if key == CLOUD_R2_REQUIRED_KEYS[0] {
+                    Err(CloudError::Generic("corrupt global db".to_string()))
+                } else {
+                    Ok(None)
+                }
+            },
+        )
+        .await;
+        assert_eq!(partial_plus_err, CloudBackupConfiguration::Unknown);
+    }
+
+    #[tokio::test]
+    async fn cloud_backup_configuration_unknown_without_local_db() {
+        let called = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let called_clone = Arc::clone(&called);
+        let state = probe_cloud_backup_configuration_with(
+            Err(CloudError::Generic("not inside a repository".to_string())),
+            move |_key, _db| {
+                called_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async { Ok(Some("unexpected".to_string())) }
+            },
+        )
+        .await;
+        assert_eq!(state, CloudBackupConfiguration::Unknown);
+        assert_eq!(
+            called.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "resolver must not be called when local_db_path fails"
+        );
+    }
+
+    #[test]
+    fn cloud_backup_configuration_single_key_source() {
+        let expected_all = [
+            "LIBRA_D1_ACCOUNT_ID",
+            "LIBRA_D1_API_TOKEN",
+            "LIBRA_D1_DATABASE_ID",
+            "LIBRA_STORAGE_ENDPOINT",
+            "LIBRA_STORAGE_BUCKET",
+            "LIBRA_STORAGE_ACCESS_KEY",
+            "LIBRA_STORAGE_SECRET_KEY",
+        ];
+        assert_eq!(CLOUD_BACKUP_REQUIRED_KEYS, expected_all);
+        assert_eq!(
+            cloud_backup_required_keys(false),
+            &CLOUD_BACKUP_REQUIRED_KEYS[..]
+        );
+        assert_eq!(
+            cloud_backup_required_keys(true),
+            &CLOUD_D1_REQUIRED_KEYS[..]
+        );
+        assert_eq!(cloud_backup_required_keys(true).len(), 3);
     }
 }

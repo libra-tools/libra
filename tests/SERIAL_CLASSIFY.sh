@@ -604,8 +604,8 @@ for src_root in SOURCE_ROOTS:
         if not name.endswith('.rs'):
             continue
         path = os.path.join(root, name)
-        if TREE == 'src' and path != 'src/utils/test.rs' and not path.startswith(
-                'src/utils/test' + os.sep):
+        if TREE == 'src' and path not in ('src/utils/test.rs', 'crates/libra-core/src/utils/test.rs') and not path.startswith(
+                'src/utils/test' + os.sep) and not path.startswith('crates/libra-core/src/utils/test' + os.sep):
             probe = open(path, encoding='utf-8', errors='replace').read()
             if '#[serial' not in probe and 'serial_test::serial' not in probe:
                 continue
@@ -916,7 +916,7 @@ for path, code in FILES:
 _tmark('pass1-done')
 SHARED_PREFIXES = ('tests/command/mod.rs', 'tests/harness/', 'tests/helpers/')
 if TREE == 'src':
-    SHARED_PREFIXES = SHARED_PREFIXES + ('src/utils/test.rs',)
+    SHARED_PREFIXES = SHARED_PREFIXES + ('src/utils/test.rs', 'crates/libra-core/src/utils/test.rs')
 shared_bodies = {}   # fn name -> [(body, defining path)] under the shared prefixes
 shared_macros = {}   # macro name -> [(body, defining path)] under the shared prefixes
 shared_types = {}    # type name -> defining shared path | AMBIGUOUS

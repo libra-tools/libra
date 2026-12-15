@@ -47,3 +47,4 @@
 
 - 改进本命令前先阅读 [docs/development/commands/_general.md](_general.md)。
 - 必须继续复用 `command::diff` 引擎；`--cached` 已走引擎的 index 比较，不要在本命令内另建 diff。
+- 2026-12-06（Wave AE `DFP-21` / `#855`）：新增 `--[no-]indent-heuristic`（后出现优先，覆写 `diff.indentHeuristic`；`t4061`）。

@@ -54,7 +54,7 @@ fn conflict_fixture() -> ConflictFixture {
 
 fn assert_squash_conflict(output: &Output) {
     let (_, report) = parse_cli_error_stderr(&output.stderr);
-    assert_eq!(output.status.code(), Some(128));
+    assert_eq!(output.status.code(), Some(1));
     assert_eq!(report.error_code, "LBR-CONFLICT-002");
     assert_eq!(
         report.details.get("phase"),
@@ -110,7 +110,7 @@ fn pull_squash_conflict_uses_plain_commit_without_merge_state() {
     let p = fixture.local.path();
     let head = cli_text(p, &["rev-parse", "HEAD"]);
 
-    assert_squash_conflict(&run_libra_command(&["pull", "--squash"], p));
+    assert_squash_conflict(&run_libra_command(&["pull", "--no-rebase", "--squash"], p));
 
     assert_eq!(cli_text(p, &["rev-parse", "HEAD"]), head);
     assert!(!p.join(".libra/merge-state.json").exists());
@@ -146,7 +146,7 @@ fn pull_squash_conflict_uses_plain_commit_without_merge_state() {
 fn pull_after_squash_conflict_refuses_without_changing_resolution_state() {
     let fixture = conflict_fixture();
     let p = fixture.local.path();
-    assert_squash_conflict(&run_libra_command(&["pull", "--squash"], p));
+    assert_squash_conflict(&run_libra_command(&["pull", "--no-rebase", "--squash"], p));
     assert_conflict_stages(p);
     fs::write(p.join("keep.txt"), "untracked work\n").expect("untracked work");
     let head = cli_text(p, &["rev-parse", "HEAD"]);
@@ -177,18 +177,18 @@ fn pull_squash_conflict_saves_autostash_without_applying_it() {
     let head = cli_text(p, &["rev-parse", "HEAD"]);
     fs::write(p.join("dirty.txt"), "uncommitted work\n").expect("dirty edit");
 
-    assert_squash_conflict(&run_libra_command(&["pull", "--squash", "--autostash"], p));
+    assert_squash_conflict(&run_libra_command(
+        &["pull", "--no-rebase", "--squash", "--autostash"],
+        p,
+    ));
 
     assert_eq!(cli_text(p, &["rev-parse", "HEAD"]), head);
     assert!(!p.join(".libra/merge-state.json").exists());
-    assert!(!p.join(".libra/merge-autostash.json").exists());
+    assert!(p.join(".libra/merge-autostash.json").exists());
     assert_conflict_stages(p);
     assert_eq!(
         fs::read(p.join("dirty.txt")).expect("clean file"),
         b"clean\n"
     );
-    let stashes = cli_text(p, &["stash", "list"]);
-    assert!(stashes.contains("stash@{0}"), "{stashes}");
-    let saved = cli_text(p, &["stash", "show", "-p", "stash@{0}"]);
-    assert!(saved.contains("+uncommitted work"), "{saved}");
+    assert!(cli_text(p, &["stash", "list"]).is_empty());
 }

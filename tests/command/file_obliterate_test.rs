@@ -6,12 +6,14 @@
 //!
 //! Layer: L1 (deterministic; tempdir + isolated HOME, no network).
 
+#[cfg(feature = "storage-sqlite")]
+use std::time::Duration;
 use std::{
     fs,
     path::{Path, PathBuf},
-    time::Duration,
 };
 
+#[cfg(feature = "storage-sqlite")]
 use sea_orm::{ConnectOptions, ConnectionTrait, Database, DatabaseConnection, Statement};
 
 use super::{
@@ -46,6 +48,7 @@ fn loose_path(repo: &Path, oid: &str) -> PathBuf {
     repo.join(".libra/objects").join(&oid[..2]).join(&oid[2..])
 }
 
+#[cfg(feature = "storage-sqlite")]
 async fn connect_raw_repo_db(repo: &Path) -> DatabaseConnection {
     let db_path = repo.join(".libra").join("libra.db");
     let mut opts = ConnectOptions::new(format!("sqlite://{}", db_path.display()));
@@ -56,6 +59,7 @@ async fn connect_raw_repo_db(repo: &Path) -> DatabaseConnection {
         .expect("connect raw repository database")
 }
 
+#[cfg(feature = "storage-sqlite")]
 fn mark_obliteration_as_interrupted(repo: &Path) {
     let runtime = tokio::runtime::Runtime::new().expect("create runtime for crash-recovery setup");
     runtime.block_on(async {
@@ -159,6 +163,7 @@ fn obliterate_removes_payload_writes_audit_and_fsck_distinguishes() {
     assert!(String::from_utf8_lossy(&again.stdout).contains("already obliterated"));
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[test]
 fn obliterate_recover_finishes_interrupted() {
     // Model a crash mid-obliteration: the tombstone was written
@@ -209,8 +214,10 @@ fn obliterate_recover_finishes_interrupted() {
 }
 
 /// Kills and reaps the lock holder on drop, including on an assertion unwind.
+#[cfg(feature = "storage-sqlite")]
 struct LockHolder(std::process::Child);
 
+#[cfg(feature = "storage-sqlite")]
 impl Drop for LockHolder {
     fn drop(&mut self) {
         let _ = self.0.kill();
@@ -220,6 +227,7 @@ impl Drop for LockHolder {
 
 /// Hold the repository maintenance lock EXCLUSIVELY from another process —
 /// what a `gc` deletion phase does.
+#[cfg(feature = "storage-sqlite")]
 fn hold_exclusive_maintenance_lock(repo: &Path) -> LockHolder {
     use std::io::{BufRead, BufReader};
     let lock_path = repo.join(".libra").join("maintenance.lock");
@@ -259,6 +267,7 @@ fn hold_exclusive_maintenance_lock(repo: &Path) -> LockHolder {
 /// So this drives the ordering directly: a real deletion phase holds the lock
 /// while an interrupted obliteration is pending, and the payload must still
 /// be there when the refusal comes back.
+#[cfg(feature = "storage-sqlite")]
 #[test]
 fn obliterate_takes_the_maintenance_lock_before_recovering() {
     let (repo, oid) = repo_with_secret();

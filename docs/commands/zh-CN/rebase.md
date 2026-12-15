@@ -7,7 +7,7 @@
 ## 概要
 
 ```
-libra rebase [--merge | -m] [--signoff | -s] [--autosquash | --no-autosquash] [--reapply-cherry-picks] [--autostash] [-x <cmd>] [--update-refs] [--fork-point] [--rerere-autoupdate | --no-rerere-autoupdate] [--keep-empty | --no-keep-empty] [--empty=<mode>] <upstream>
+libra rebase [-f | --force-rebase] [--merge | -m] [--signoff | -s] [--autosquash | --no-autosquash] [--reapply-cherry-picks] [--autostash] [-x <cmd>] [--update-refs] [--fork-point] [--rerere-autoupdate | --no-rerere-autoupdate] [--keep-empty | --no-keep-empty] [--empty=<mode>] <upstream>
 libra rebase --onto <newbase> <upstream> [<branch>]
 libra rebase --root [--onto <newbase>] [<branch>]
 libra rebase --continue
@@ -47,17 +47,18 @@ Rebase 状态（剩余和已完成提交列表、原始 HEAD 和目标 base）�
 
 ## 提交签名
 
-重放提交沿用 `libra commit` 的签名策略：显式 `commit.gpgSign` 优先（`true` 强制 vault OpenPGP 签名，`false` 保持不签名），未设置时按 `vault.signing=true` 签名，两者都未配置时不签名。签名失败会在写入任何对象前中止。`--signoff` 与签名相互独立。
+重放提交（涵盖 `pick`/`reword`/`edit`/`fixup`/`squash`/`amend`/`fixup -C`/`fixup -c` 全部 8 个动作，以及 `--signoff` 尾注、交互式消息编辑与 `edit` 停止后 `--continue` 吸收暂存改动等重放后改写）都会先剥离旧 `gpgsig` 并完成消息/树改写，再经单一签名出口沿用 `libra commit` 的签名策略：显式 `commit.gpgSign` 优先（`true` 强制签名，`false` 保持不签名），未设置时按 `vault.signing=true` 签名，两者都未配置时不签名。签名格式同时支持默认 vault OpenPGP（`gpg.format=openpgp`）与 SSH（`gpg.format=ssh`，配合 `user.signingkey` 及可选 `gpg.ssh.program`，默认 `ssh-keygen`）。重放步发生签名失败时，不写任何提交对象且不移动分支/标签引用：Libra 会先将该步合并树写入索引与工作区，记录 `stopped_sha` 并以 `LBR-AUTH-001`（退出码 128）按冲突同构停止；签名仍不可用时重试 `libra rebase --continue` 保持停止态不变（不消费 todo），修复或关闭签名后执行 `libra rebase --continue` 即可继续完成重放且不丢失补丁，或执行 `libra rebase --abort` 完整复原到 rebase 前状态。`--signoff` 尾注在签名前追加，因此最终签名覆盖包含 `Signed-off-by:` 的完整提交内容。
 
 ## 选项
 
-当 `core.sparseCheckout=true` 时本命令以 `LBR-UNSUPPORTED-001` fail-closed：它会围绕整棵树改写工作区（或索引/stash），而不是稀疏视图（稀疏 cone 物化尚未实现）。
+当 `core.sparseCheckout=true` 时本命令以 `LBR-UNSUPPORTED-001` fail-closed：`rebase` 的稀疏重写尚未实现（请先 `sparse-checkout disable` 或在完整检出下运行）。
 
 | 选项 | 长选项 | 说明 |
 |--------|------|-------------|
 | `<upstream>` | | 要 rebase 到的 upstream 分支或提交。除非指定 `--continue`、`--abort`、`--skip` 或 `--root`，否则必需。可以是分支名、提交哈希或任何 Git 引用。 |
 | | `--onto <newbase>` | 把 `<upstream>..HEAD` 区间重放到 `<newbase>`，而不是 `<upstream>`。与 `--root` 组合时把全部历史重放到 `<newbase>`。 |
 | | `--root` | `--root` 从根提交起重放全部提交。可选位置参数是 `<branch>`，不是 `<upstream>`。 |
+| `-f` | `--force-rebase` | 即使当前分支已是 `<upstream>` 的后代（跳过「已是最新」捷径），仍逐个重放提交，以新 committer 时间戳并按 `commit.gpgSign` / `vault.signing` 策略重签生成新提交。 |
 | | `--continue` | 在解决冲突后继续 rebase。与 `--abort`、`--skip` 和 `<upstream>` 互斥。 |
 | | `--abort` | 中止当前 rebase，并将原始分支恢复到 rebase 前状态。与 `--continue`、`--skip` 和 `<upstream>` 互斥。 |
 | | `--skip` | 跳过当前冲突提交；exec 失败时则保留已重放提交并跳过剩余命令。与 `--continue`、`--abort` 和 `<upstream>` 互斥。 |
@@ -74,6 +75,10 @@ Rebase 状态（剩余和已完成提交列表、原始 HEAD 和目标 base）�
 | | `--keep-empty` | 保留 start-empty（重放前就为空）的提交而非丢弃。为 Git 兼容性接受的 no-op：Libra 的 rebase 默认就保留空提交。与 `--no-keep-empty` 组成 toggle，last-wins。 |
 | | `--no-keep-empty` | 丢弃 start-empty 提交（其 tree 等于父 tree，未引入变更）而非重放。与 `--keep-empty` 组成 toggle。（此项控制*开始*就为空的提交；`--empty=<mode>` 控制 replay 后*变空*的提交。） |
 | | `--empty=<mode>` | 如何处理 replay 后*变空*的提交（其变更已在新 base 上）：`drop` 跳过它（HEAD 不前进，并打印 `dropping <sha> <subject> -- patch contents already upstream`），`keep` 保留这个空提交。省略时 Libra **保留**——有意与 Git 不同（Git 默认 drop）；需要 Git 行为请用 `--empty=drop`。该模式会跨冲突 round-trip 到 `--continue`/`--skip`。Git 的 `stop`/`ask`（停下交由你决定）不支持（Libra 非交互 rebase 无 halt-on-empty 续作流）；它们与任何未知值均为用法错误（`LBR-CLI-002`，退出 129）。 |
+| `-r` | `--rebase-merges[=<mode>]` | 重放期间保留合并提交拓扑（默认 `no-rebase-cousins`，可选 `rebase-cousins`），生成 `label`/`reset`/`merge` todo 指令（`SAA-08`）。 |
+| `-s` | `--strategy=<strategy>` | 选择 rebase 重放使用的合并策略（`ort` 或 `recursive`；`SAA-08`）。 |
+| `-X` | `--strategy-option=<option>` | 向合并引擎透传策略选项（`ours` 或 `theirs`；可重复，末次生效；`SAA-08`）。 |
+| | `--show-current-patch` | 显示已暂停 rebase 的当前提交/补丁（`REBASE_HEAD`；`SAA-08`）。 |
 
 ### 交互式 todo 指令
 
@@ -368,7 +373,7 @@ Rebase 状态存储在 `rebase_state` SQLite 表中，包含以下字段：
 
 `libra rebase -i` 生成 Git 形状的 `git-rebase-todo`，打开 sequence editor（`GIT_SEQUENCE_EDITOR` → `sequence.editor` → 普通编辑器链），并重放 `pick`/`reword`/`edit`/`squash`/`fixup [-C|-c]`/`exec`/`break`/`drop`。`--edit-todo` 只改写进行中交互 rebase 的剩余命令。
 
-`-i` 可与 `--autosquash`（以及 `rebase.autosquash=true`）、`--root`、`--exec`（每个生成的 pick 后插入 `exec <cmd>`）和 `--autostash` 组合。`-i --update-refs` 为用法错误（129）。`--rebase-merges` 仍拒绝（`LBR-UNSUPPORTED-001`，D16 / DEFER-02）。
+`-i` 可与 `--autosquash`（以及 `rebase.autosquash=true`）、`--root`、`--exec`（每个生成的 pick 后插入 `exec <cmd>`）、`--autostash` 与 `-r`/`--rebase-merges`（`SAA-08`，含 `label`/`reset`/`merge` todo 指令与完整 `DEFER-SA-08` 签名暂停恢复）组合。`-i --update-refs` 仍为用法错误（129，D16 / DEFER-02）。
 
 ### `--onto`
 
@@ -409,7 +414,7 @@ Libra 提供折中方案：带 conflict-stop 语义的线性 rebase（Git 用户
 | Update refs | 支持；排除已检出分支，并原子比较捕获 tip 后移动 | `--update-refs` / `--no-update-refs` | N/A |
 | Fork point | 支持 upstream reflog 选点与 merge-base 回退 | `--fork-point` / `--no-fork-point` | N/A |
 | Rerere 自动暂存 | 两个标志均覆盖回放暂存（last-wins）；省略时继承 `rerere.autoUpdate` | `--rerere-autoupdate` / `--no-rerere-autoupdate` | 选择跨 `--continue` 保持 |
-| Rebase merges | 不支持 | `--rebase-merges` | 默认行为 |
+| Rebase merges | `-r` / `--rebase-merges[=rebase-cousins\|no-rebase-cousins]`（`SAA-08`） | `--rebase-merges` | 默认行为 |
 | Keep empty | `--keep-empty`（no-op；默认已保留）/ `--no-keep-empty`（丢弃 start-empty 提交） | `--keep-empty` / `--no-keep-empty` | 默认保留空提交 |
 | Empty mode | `--empty=<drop\|keep>`（become-empty；默认 **keep**） | `--empty=<drop\|keep\|stop>`（默认 drop） | N/A |
 | Force rebase | 不支持 | `--force-rebase` | N/A |
@@ -452,3 +457,17 @@ Change ID，并记录类型化的 `rebase` predecessor 边；不会向 Git commi
 
 仍不支持的交互入口返回 `LBR-UNSUPPORTED-001`
 交互式 rebase 的 todo 指令表
+
+
+## `--onto <rev>...` 对称基点上下文（Wave AC `CSR2-10`）
+
+- `rebase [-i] --onto <rev>... [<upstream>] [<branch>]` 在指定 `<branch>` 时按 `<branch>` 上下文解析三点对称 merge base；当存在零个或多个 merge base 时 fail-closed 并报 `"need exactly one merge base"`。
+
+## Wave AG 补充说明（`GIC-07`、`LSD-27`）
+
+- 在 rebase 检出切换时执行 `post-checkout` 钩子（`TC-0421`、`TC-0422`；`GIC-07` / `#686`）。
+- SQLite 与 Redb 双后端 reflog 写入遵守 `GIT_REFLOG_ACTION`，输出与 Git 完全一致的 rebase `%gs` 消息，并支持 `--apply` 兼容模式（`LSD-27` / `#1040`）。
+
+## Wave AH 补充说明（`CSN-04`）
+
+- **非 UTF-8 `i18n.commitEncoding` / `i18n.logOutputEncoding` 保留（`#762`）**：在 `rebase`、冲突中断、`COMMIT_EDITMSG` 与 `rebase --continue` 全流程中保留 `encoding <charset>` 头及非 UTF-8 提交消息并按输出编码转码（`t3434` / `TC-2333`）。

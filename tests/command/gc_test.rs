@@ -171,9 +171,14 @@ fn test_gc_matrix_g2_packs_reachable_and_prunes_expired() {
         "reachable objects must live in the pack, not as loose copies: {:?}",
         loose_object_ids(repo.path())
     );
-    assert!(
-        !pack_files(repo.path()).is_empty(),
-        "gc must have written at least one pack"
+    assert_eq!(
+        pack_files(repo.path()).len(),
+        1,
+        "G2: gc promotes a pre-existing redundant pack into one pack"
+    );
+    assert_cli_success(
+        &run_libra_command(&["fsck"], repo.path()),
+        "G2: fsck after gc consolidation",
     );
 
     // A fresh orphan (within the default 2.weeks.ago grace) survives a plain gc.
@@ -183,6 +188,57 @@ fn test_gc_matrix_g2_packs_reachable_and_prunes_expired() {
     assert!(
         loose_object_exists(repo.path(), &fresh),
         "--no-prune must never delete unreachable loose objects"
+    );
+}
+
+/// GC-MX-03: an interruption after repack publication but before prune keeps
+/// every reachable object/pack healthy and a rerun finishes the cleanup.
+#[test]
+fn test_gc_matrix_interrupt_before_prune_keeps_reachable_and_recovers() {
+    let repo = repo_with_history();
+    assert_cli_success(
+        &run_libra_command(&["repack", "-a"], repo.path()),
+        "seed old pack",
+    );
+    fs::write(repo.path().join("later.txt"), "later\n").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["add", "later.txt"], repo.path()),
+        "add later",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "later", "--no-verify"], repo.path()),
+        "commit later",
+    );
+    let interrupted = run_libra_command_with_env(
+        &["gc", "--prune=now"],
+        repo.path(),
+        &[("LIBRA_TEST_GC_BEFORE_PRUNE", "1")],
+    );
+    assert!(!interrupted.status.success(), "GC-MX-03: injected failure");
+    assert!(
+        String::from_utf8_lossy(&interrupted.stderr).contains("test-injected gc interruption"),
+        "{}",
+        String::from_utf8_lossy(&interrupted.stderr)
+    );
+    assert_cli_success(
+        &run_libra_command(&["fsck"], repo.path()),
+        "GC-MX-03: fsck after interruption",
+    );
+    assert!(
+        !pack_files(repo.path()).is_empty(),
+        "GC-MX-03: published pack survives"
+    );
+    assert_cli_success(
+        &run_libra_command(&["show", "-s", "--format=%s", "HEAD"], repo.path()),
+        "GC-MX-03: HEAD still readable",
+    );
+    assert_cli_success(
+        &run_libra_command(&["gc", "--prune=now"], repo.path()),
+        "GC-MX-03: retry converges",
+    );
+    assert_cli_success(
+        &run_libra_command(&["fsck"], repo.path()),
+        "GC-MX-03: fsck after retry",
     );
 }
 

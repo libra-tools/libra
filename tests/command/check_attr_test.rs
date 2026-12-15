@@ -228,6 +228,18 @@ fn check_attr_cached_and_source_matrix() {
         "--all --cached must report the staged value: {}",
         String::from_utf8_lossy(&all_cached.stdout)
     );
+
+    // AT3: the two explicit sources are mutually exclusive.
+    let conflict = run_libra_command(
+        &["check-attr", "--cached", "--source=HEAD", "diff", "a.txt"],
+        root,
+    );
+    assert_eq!(conflict.status.code(), Some(129));
+    assert!(
+        String::from_utf8_lossy(&conflict.stderr).contains("cannot be used with"),
+        "{}",
+        String::from_utf8_lossy(&conflict.stderr)
+    );
 }
 
 /// PM-18: global attribute sources follow Git — XDG default, HOME fallback,
@@ -294,9 +306,12 @@ fn check_attr_global_sources_follow_git() {
         &run_libra_command(&["config", "unset", "core.attributesFile"], p),
         "AC4 unset",
     );
-    assert_cli_success(
-        &run_libra_command(&["config", "unset", "core.attributesfile"], p),
-        "AC4 unset lowercase",
+    assert_eq!(
+        run_libra_command(&["config", "unset", "core.attributesfile"], p)
+            .status
+            .code(),
+        Some(5),
+        "AC4 unset lowercase should report missing key after case-insensitive unset"
     );
 
     // AC5: a repository `.gitattributes` overrides the global file.

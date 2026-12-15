@@ -24,6 +24,7 @@ EXAMPLES:
     libra hash-object -t commit payload                 Hash file content as a commit (validated)
     libra hash-object -t tag --literally payload        Hash as a tag without content validation
     printf 'hello' | libra hash-object --stdin          Hash stdin instead of a file
+    printf 'hello' | libra hash-object --stdin README.md        Hash stdin first, then README.md
     printf 'hello' | libra hash-object --stdin --path README.md  Label stdin with a path context
     printf 'hello' | libra hash-object --stdin --json   Structured JSON output for agents";
 
@@ -35,7 +36,7 @@ pub struct HashObjectArgs {
     pub write: bool,
 
     /// Read the object contents from standard input
-    #[arg(long, conflicts_with = "paths")]
+    #[arg(long)]
     pub stdin: bool,
 
     /// Read file paths from standard input (one per line) and hash each
@@ -136,28 +137,26 @@ fn parse_git_object_type(value: &str) -> CliResult<ObjectType> {
 }
 
 fn hash_objects(args: &HashObjectArgs, object_type: ObjectType) -> CliResult<HashObjectOutput> {
-    let objects = if args.stdin {
-        vec![hash_one_source(
+    let paths = effective_paths(args)?;
+    let mut objects = Vec::with_capacity(paths.len() + usize::from(args.stdin));
+    if args.stdin {
+        objects.push(hash_one_source(
             stdin_source(args),
             read_stdin()?,
             args.write,
             object_type,
             args.literally,
-        )?]
-    } else {
-        let paths = effective_paths(args)?;
-        let mut entries = Vec::with_capacity(paths.len());
-        for path in &paths {
-            entries.push(hash_one_source(
-                path.display().to_string(),
-                read_file(path)?,
-                args.write,
-                object_type,
-                args.literally,
-            )?);
-        }
-        entries
-    };
+        )?);
+    }
+    for path in &paths {
+        objects.push(hash_one_source(
+            path.display().to_string(),
+            read_file(path)?,
+            args.write,
+            object_type,
+            args.literally,
+        )?);
+    }
 
     Ok(HashObjectOutput {
         object_type: args.object_type.clone(),
@@ -187,7 +186,6 @@ fn hash_objects_streaming(
             args.literally,
         )?;
         write_hash_line(&mut writer, &entry.oid)?;
-        return Ok(());
     }
 
     for path in &effective_paths(args)? {

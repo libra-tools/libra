@@ -75,7 +75,7 @@ libra commit --no-agent-trailer -m <MESSAGE>
 预览始终保持 live index、`HEAD` 与工作树，包括用 `-a` 预览解决结果时。
 成功且非 `--dry-run` 的提交在更新 HEAD 后，会清除已停止的单提交 cherry-pick 或 revert 状态（或停在最后一项的序列）。多提交序列会保留剩余待办，并标记停止项已在序列外结束。`--dry-run` 与 `--porcelain` 不改该状态。
 
-merge 进行中时，`commit` 会结束该 merge：新提交的父提交为 HEAD 加上 merge 状态记录的对方提交，消息默认取已保存的合并消息（编辑器模式剥离 `# Conflicts:` 注释，`--no-edit` 保留，`-m`/`-F` 覆盖），然后清除 merge 状态并应用持有的 autostash。merge 进行中拒绝 `--amend`（退出 128）。`--dry-run` 不写入、保留 merge 状态，并输出预演说明而不打印伪提交 hash。`merge --squash` 之后的 `commit` 为单父提交，预填 `SQUASH_MSG`，提交后删除该文件。部分提交（`commit <path>`、`-o`/`--only`、`--pathspec-from-file`）未实现：Libra 提交整个 index，这些写法会被识别并以 `LBR-UNSUPPORTED-001` 拒绝，提示先 `libra add <path>` 再 `libra commit`。
+merge 进行中时，`commit` 会结束该 merge：新提交的父提交为 HEAD 加上 merge 状态记录的对方提交，消息默认取已保存的合并消息（编辑器模式剥离 `# Conflicts:` 注释，`--no-edit` 保留，`-m`/`-F` 覆盖），然后清除 merge 状态并应用持有的 autostash。merge 进行中拒绝 `--amend`（退出 128）。`--dry-run` 不写入、保留 merge 状态，并输出预演说明而不打印伪提交 hash。`merge --squash` 之后的 `commit` 为单父提交，预填 `SQUASH_MSG`，提交后删除该文件。部分提交（`libra commit [OPTIONS] [-o|--only] -- <pathspec>...` 与 `libra commit [OPTIONS] -i|--include -- <pathspec>...`）会构造隔离临时索引——`<pathspec>...`/`--only` 从 `HEAD` 树初始化，`-i`/`--include` 从主索引副本初始化——并写入所选跟踪路径的工作区内容（含工作区已删除的跟踪文件）。真实提交成功后仅将所选路径同步回主索引，保留未选路径的已暂存条目与元数据；若 hook 或提交步骤失败，主索引与 `HEAD` 保持不变。部分提交预览模式（`--dry-run`/`--porcelain`/`--short`/`--long`）不向 `.libra/objects` 或 `.libra/index` 写入任何数据。未匹配或未跟踪的 pathspec 以 `LBR-CLI-003` 失败；合并进行中的部分提交以 `cannot do a partial commit during a merge.`（`LBR-REPO-003`）拒绝。无路径的裸 `--only` 报 `No paths with --include/--only does not make sense.`，除非同时给出 `--allow-empty` 或 `--amend`（且未带普通 `--fixup`）；无路径的 `-i`/`--include` 始终拒绝。`--pathspec-from-file <FILE>`（可配 `--pathspec-file-nul`）可从文件或 `-`（标准输入，上限 16 MiB）读入 pathspec 并进入相同的部分提交管线（默认按换行分隔、去 `\r\n`、忽略空行并支持 C 引号反转义；`--pathspec-file-nul` 按 NUL 原始分隔；与位置 pathspec、`-a`、`-p`/`--patch`/`--interactive` 互斥，`--pathspec-file-nul` 须与 `--pathspec-from-file` 同用，均报 `LBR-CLI-002`）。交互式暂存支持 `-p`/`--patch`（块级选择）与 `--interactive`（交互菜单：`1: status`、`2: update`、`3: revert`、`4: add untracked`、`5: patch`、`6: diff`、`7: quit`、`8: help`，支持管道 stdin 且 EOF 立即退出；`-i` 保持 `--include`），均在隔离临时索引上暂存并仅在提交成功后通过 `index_tx` 将净变更同步回主索引；与 `-a`/`-i`/`-o`/`--pathspec-from-file`/`--json`/`--machine` 及预览选项互斥（`LBR-CLI-002`），未选任何改动、EOF 或编辑器中止时主索引与 `HEAD` 保持不变。
 
 删除冲突文件后，仅当所有 tracked 变更都应进入本次提交时才用 `commit -a` 暂存。
 父目录被普通文件或符号链接替换时，其已跟踪子路径视为删除；`-a` 不会通过该
@@ -86,26 +86,31 @@ merge 进行中时，`commit` 会结束该 merge：新提交的父提交为 HEAD
 
 ## 消息与签名选项
 
-- `-F -`：从**标准输入**读取整条提交消息（Git 语义）。
-- `-S` / `--gpg-sign[=<keyid>]`：使用已配置的签名来源（仓库生成的 vault 密钥或导入密钥）强制签名，即使配置关闭签名；无法解锁该密钥时拒绝提交。可选 key id 仅为兼容 Git 而接受并忽略。与 `--no-gpg-sign` 同时使用时，最后一个标志生效。
-- `--short`：打印短状态预览（`A  path`、`M  path` 等）；与 `--porcelain` 一样隐含 `--dry-run`，不会创建提交或改变 HEAD/index。
+- `-F <file>` / `-F -`：从文件或**标准输入**读取提交消息（文件路径与标准输入均限制上限 16 MiB）；与 `-m`/`-C`/`-c` 互斥（`LBR-CLI-002`）。非法 UTF-8 字节及 Unicode non-characters（`U+xxFFFE`/`U+xxFFFF` 与 `U+FDD0..=U+FDEF`）按 Git `ensure_utf8` 逐字节从 Latin-1 映射为 UTF-8，并在 stderr 输出 `Warning: commit message did not conform to UTF-8.`（`--json` 与 `--quiet` 下同样输出）；合法 UTF-8 原样保留且无告警。
+- `-S[<keyid>]` / `--gpg-sign[=<keyid>]`：强制使用已配置的签名后端（`gpg.format=ssh` 走 `gpg.ssh.program`、配置 `gpg.program` 时走外部 OpenPGP、否则走仓库 vault PGP 密钥）签名，即使配置关闭签名；无法解锁、配置或执行时 fail-closed。支持贴合形式 `-S<keyid>` 与 `--gpg-sign=<keyid>`；裸 `-S`/`--gpg-sign` 不吞并后续分离参数（`-S <path>` 将 `<path>` 保留为位置 pathspec）。与 `--no-gpg-sign` 同用时最后一个标志生效。`gpg.format` 仅在触发签名时通过严格 `-c` → local → global → system 级联惰性读取，严格区分大小写：只接受精确小写 `openpgp`、`ssh`、`x509`（`x509` 报 `LBR-UNSUPPORTED-001`；非法大小写如 `OpEnPgP` 或未知值报 `LBR-CLI-002` 及 `invalid value for 'gpg.format': '<value>'`；`ssh` 绝不回退 vault PGP）。未触发签名时不读取 `gpg.format`。
+  - **外部 OpenPGP（`gpg.program`）：** `gpg.format` 未设置或为 `openpgp` 且配置了 `gpg.program`（严格级联、`~/` 按 `$HOME` 展开）时，以 `<prog> --status-fd=2 -bsau <key>` 签名，stdin 为去除签名的提交载荷，`<key>` 依次取 `-S<keyid>`、`user.signingkey`、提交者身份（`Name <email>`）。仅在退出码为 0、stderr 含位于行首的独立 `[GNUPG:] SIG_CREATED ` 行且 stdout 为非空有效 UTF-8 `-----BEGIN PGP SIGNATURE-----` 签名块时成功（拒绝空输出与非 PGP 输出为 Libra 相对 Git 的 fail-closed 加固），否则以 `LBR-AUTH-001` 中止并包含外部程序 stderr。验签使用 `<prog> --keyid-format=long --status-fd=1 --verify <sigfile> -`，要求退出码 0 且恰有一条 `GOODSIG` 状态行、解析 `TRUST_*`，并在成功与失败路径均清理临时签名文件。未配置 `gpg.program` 时回退仓库 vault 密钥（`<keyid>` 按完整 fingerprint 或 16 位 long key id 选钥，无匹配报 `LBR-AUTH-001`）。
+  - **SSH 签名与验签（`gpg.format=ssh`）：** 调用 `gpg.ssh.program`（默认 `ssh-keygen`，展开 `~/`）执行 `-Y sign -n git` 生成 `-----BEGIN SSH SIGNATURE-----` 写入 `gpgsig`，成功与失败路径均清理 `TMPDIR` 临时文件。支持 `-S"key::<pubkey>"` / `-S"ssh-... <pubkey>"`（经 `ssh-agent` 传 `-U`）或 `user.signingkey` 私钥文件路径（无需 agent）。既无 `-S<key>` 也无 `user.signingkey` 时报 `LBR-AUTH-001`（含 `user.signingkey`）；字面/公钥在未设 `SSH_AUTH_SOCK` 时报 `LBR-AUTH-001`（含 `ssh-agent`）；程序非零退出即使生成了 `.sig` 文件也以 `LBR-AUTH-001` 中止。验签按 `-----BEGIN SSH SIGNATURE-----` 头自动分派，结合 `gpg.ssh.allowedSignersFile`（`-Y find-principals` + `-Y verify -n git` 得 `fully`；未知签名者或已配置但路径不存在时退化为 `-Y check-novalidate` 得 `undefined`；未配置时直接报错且不调用 `ssh-keygen`），并按提交者时间以本地时区 `%Y%m%d%H%M%S` 传递 `-Overify-time`，使 `valid-before`/`valid-after` 按提交时间判定。
+- `--long`：打印长格式状态预览（与 `--dry-run` 逐字节一致），隐含 `--dry-run` 并按只读命令（`MutationClass::ReadOnly`，零 operation-log 写入）执行；与 `--short`/`--porcelain` 同用时最后一个生效。
+- `--short`：打印短状态预览（`A  path`、`M  path` 等）；与 `--porcelain`/`--long` 一样隐含 `--dry-run` 并按只读执行，不会创建提交或改变 HEAD/index；与 `--long`/`--porcelain` 同用时最后一个生效。
+- `-v, --verbose`：在编辑器模板的 `# ------------------------ >8 ------------------------` scissors 线下方附加暂存 diff（`--amend -v` 附加相对 `HEAD^` 或空树的 diff，与 `libra diff --cached HEAD^` 一致），保存后截断 scissors 线及以下内容且不引入多余尾部空行；`--cleanup=verbatim -v` 同样在 scissors 线截断并逐字节保留上方正文。
 - `-u[=<mode>]` / `--untracked-files[=<mode>]`：控制预览中的未跟踪路径：`no` 隐藏、`normal` 合并目录（默认）、`all` 列出每个文件；裸 `-u` 表示 `all`，无效模式会被拒绝。
+- `--fixup [(amend|reword):]<COMMIT>` / `--squash <COMMIT>`：`--fixup` 与 `--squash` 互斥（`LBR-CLI-002`）。普通 `--fixup <COMMIT>` 支持搭配一个或多个 `-m` 或 `-F` 追加正文；`--fixup=amend:<COMMIT>` 以 `amend! <目标主题>` 及目标正文预填（若目标主题已以 `amend! ` 开头则仅取正文避免重复）、默认打开编辑器（`--no-edit` 跳过）、隐含 `--allow-empty` 并提交已暂存更改，拒绝 `-m`/`-F`；`--fixup=reword:<COMMIT>` 额外隐含无路径 `--only`（不提交主索引中已暂存更改），并按 Git 顺序拒绝 `-m`/`-F`、合并进行中（`You are in the middle of a merge -- cannot reword.`）、位置路径（`reword option of '--fixup' and path '<path>' cannot be used together`）、`--pathspec-from-file` 及 `--patch`/`--interactive`/`--all`/`--include`/`--only`。`--squash` 支持搭配 `-m`（可重复）、`-F`、`-C`、`-c`（当 `-C`/`-c` 与 `--squash` 参数字符串完全相同时仅加 `squash! ` 前缀，否则写 `squash! <subject>\n\n`），无 `-m`/`-F`/`-C`/`--no-edit` 或带 `-c` 时打开编辑器并回写编辑结果。
+- `-i, --include <pathspec>...` / `-o, --only <pathspec>...`：`-i` 将所选跟踪路径的工作区内容加入主索引并与既有暂存内容一同提交，必须提供 pathspec 且与 `-o`/`-a` 互斥；`-o` 与位置 pathspec 基于 `HEAD` 树构造隔离索引（含工作区删除文件），支持预览模式与无路径 `--only --allow-empty`/`--amend --only`。
 
 ## 选项
 
 ### `-m, --message <MESSAGE>`
 
-使用给定消息作为提交消息。若同时提供 `-F`，以 `-m` 为准；与 `--amend --no-edit`
-同时使用时，则复用被替换提交的原消息。
+使用给定消息作为提交消息。可重复指定多个 `-m`，按空行分段拼接；可与 `--fixup` 或 `--squash` 组合提供正文段落。与 `-F`、`-C`、`-c` 互斥（`LBR-CLI-002`）。
 
 ```bash
 libra commit -m "Add new feature"
+libra commit -m "Title" -m "Body paragraph"
 ```
 
 ### `-F, --file <FILE>`
 
-从给定文件读取提交消息。若同时提供 `-m`，以 `-m` 为准；与
-`--amend --no-edit` 同时使用时，则复用被替换提交的原消息。
+从给定文件或 `-F -` 标准输入读取提交消息（文件路径与标准输入均限制上限 16 MiB）。与 `-m`、`-C`、`-c` 互斥（`LBR-CLI-002`）；可与 `--fixup`/`--squash` 组合。非法 UTF-8 及 Unicode non-characters 按 Latin-1 映射并输出 `Warning: commit message did not conform to UTF-8.` 告警。
 
 ```bash
 libra commit -F message.txt
@@ -113,11 +118,11 @@ libra commit -F message.txt
 
 ### `--allow-empty-message`
 
-允许清理后为空的提交消息，同时绕过未编辑模板中止。不隐含 `--allow-empty`。`commit-msg` hook 仍可拒绝空文件。
+允许清理后为空的提交消息，同时绕过未编辑模板中止。未给此 flag 时，仅含空行与 `Signed-off-by:` trailer 的消息视为空；`--cleanup=verbatim` 下任意非空字节序列都会保留。不隐含 `--allow-empty`。`commit-msg` hook 仍可拒绝空文件。
 
 ### `-t, --template <FILE>`
 
-以 `FILE` 内容作为初始提交消息：打开编辑器时（无其它消息源的默认情形）用作编辑器初始缓冲，`--no-edit` 时直接用作消息。`-t` 未给时回落到 `commit.template` 配置（文件路径，前导 `~/` 展开为 `$HOME`）。当提供消息源（`-m`/`-F`/`-C`/`-c`/`--fixup`/`--squash`）时模板被忽略——该源胜出，模板文件甚至不会被读取。与 Git 一致：若编辑器未改动模板，则中止提交（"you did not edit the message"）；清理后为空（`strip`/`default` 下的纯注释模板）则报 `aborting commit due to empty commit message`。`--no-edit` 不触发未编辑检查。
+以 `FILE` 内容作为初始提交消息：打开编辑器时（无其它消息源的默认情形）用作编辑器初始缓冲，`--no-edit` 时直接用作消息。`-t` 未给时回落到 `commit.template` 配置（文件路径，前导 `~/` 展开为 `$HOME`）。`-t`/`--template` 与 `commit.template` 均支持 `:(optional)<路径>` 前缀（剥离前缀后仍展开 `~/`）：文件存在时正常读取，文件不存在（`NotFound`）时静默忽略而不报错。当提供消息源（`-m`/`-F`/`-C`/`-c`/`--fixup`/`--squash`）时模板被忽略——该源胜出，模板文件甚至不会被读取。与 Git 一致：若编辑器未改动模板，则中止提交（"you did not edit the message"），但 `--cleanup=verbatim` 下非空的未改动模板会逐字节提交；清理后为空（`strip`/`default` 下的纯注释模板）则报 `aborting commit due to empty commit message`。`--no-edit` 不触发未编辑检查。
 
 ```bash
 libra commit -t .libra/commit-template.txt
@@ -126,8 +131,11 @@ libra commit -t .libra/commit-template.txt
 ### `--amend`
 
 通过创建新提交替换当前分支 tip。新提交拥有与被替换提交相同的父提交。不能 amend merge commits（有多个父提交的提交）。
+与 Git 一致，`--amend` 始终丢弃原提交的 `gpgsig` 头，仅在本次调用启用签名（`-S`、`commit.gpgSign=true` 或显式 `vault.signing=true`）时重新签名。`--amend --no-edit --date=<DATE>` 仅替换 author 时间与时区，保留原提交的 author 姓名与邮箱。
 当 index tree 与提交消息都未变化时，`--amend --no-edit` 仍会重写提交并刷新 committer metadata；
-不会打印成功但让 `HEAD` 保持不变。
+不会打印成功但让 `HEAD` 保持不变。`--amend` 完成后（含 `-a --reset-author --amend --no-edit`
+以及 `pre-commit` hook 暂存改动场景），索引与新 `HEAD` 保持一致，紧接的 `libra switch` /
+`libra checkout` 不会被残留索引状态误阻（冲突文件上的真实未暂存修改仍按既有安全检查拒绝）。
 启用 `agent.commit_trailer` 后，amend 继承被替换提交中仍授权的会话关联，
 也加入本次新符合条件的会话；`--amend --no-edit` 和 `--amend -m` 都会补入缺少的自动 trailer，旧提交
 原有的本地关联行不会删除。
@@ -157,7 +165,7 @@ libra commit -m "fix(auth): handle expired tokens" --conventional
 
 ### `-a, --all`
 
-提交前自动暂存已修改或已删除的已跟踪文件。等价于在 `libra commit` 前运行 `libra add -u`。不会添加新的未跟踪文件。文件 mode 遵循 `core.filemode`：为 `true`（Unix 默认）时，仅 mode 变化也会被提交；为 `false` 时忽略该变化（非法值会使提交 fail-closed）。与 Git 一致，`-a` 还会重新记录内容未变的已跟踪文件的索引 stat，因此仅被 touch 过的文件在提交后不会再被 `diff-files`/`diff-index` 报告。与 Git 不同：Git 在提交被拒绝时会回滚这次刷新，而 Libra 在提交执行前就写入索引（与自动暂存的内容一致），所以即使 `commit -a` 随后以 `nothing to commit` 结束，刷新后的 stat 也会保留。
+提交前自动暂存已修改或已删除的已跟踪文件。等价于在 `libra commit` 前运行 `libra add -u`。不会添加新的未跟踪文件。文件 mode 遵循 `core.filemode`：为 `true`（Unix 默认）时，仅 mode 变化也会被提交；为 `false` 时忽略该变化（非法值会使提交 fail-closed）。与 Git 一致，`-a` 还会重新记录内容未变的已跟踪文件的索引 stat，因此仅被 touch 过的文件在提交后不会再被 `diff-files`/`diff-index` 报告。与 Git 不同：Git 在提交被拒绝时会回滚这次刷新，而 Libra 在提交执行前就写入索引（与自动暂存的内容一致），所以即使 `commit -a` 随后以 `nothing to commit` 结束，刷新后的 stat 也会保留。若在 `commit -a` 刷新未变已跟踪条目时遇到非 `NotFound` 的 stat/读取 I/O 错误，`commit` 会在写入磁盘前 fail-closed 并以非零状态退出，报告出错的仓库相对路径并明确提示“索引未更新”（CLI 英文文案含 `index is not updated`），同时保持 `.libra/index` 字节不变。
 
 删除**最后一个**被跟踪文件仍是真实变更：即使索引因此变为空，`commit -a`（或 `libra add -A && libra commit`）也会记录该删除，而非报 `nothing to commit, working tree clean`（issue #497）。已暂存的删除永远不会被误判为“真正空的仓库”——后一种情形下 `commit` 仍会报 `nothing to commit (create/copy files and use 'libra add' to track)`。
 
@@ -172,7 +180,7 @@ intent-to-add 条目（`libra add -N`）只是占位，不是已暂存内容：�
 
 ### `-s, --signoff`
 
-使用 committer 身份在提交消息末尾添加 `Signed-off-by` trailer。
+使用 committer 身份在提交消息末尾添加 `Signed-off-by` trailer。若消息最后一个 trailer 行已是同一签名，则不重复追加；否则追加到现有 trailer 块末尾且不产生多余空行。
 
 ```bash
 libra commit -s -m "Add feature"
@@ -222,7 +230,10 @@ libra commit --no-agent-trailer -m "仅保留本地关联"
 以 advisory 方式运行。所有 hook 都经过强制 workspace-only、禁网 sandbox。参数、
 解析顺序、输出行为与逃逸阀见[仓库 hooks](repository-hooks.md)。
 `commit-msg` hook 看不到随后自动加入的 agent trailer；conventional 校验在注入后
-检查提交主题。
+检查提交主题。`prepare-commit-msg` 的参数遵循 Git 消息来源优先级：显式 `-m`/`-F`/
+`--fixup`/`--squash` 传 `message`（优先于 `--amend`），`-t`/`commit.template` 传
+`template`，`-C`/`-c` 传 `commit <oid>`，无显式消息/模板的 `--amend` 传 `commit HEAD`
+（第三参数为字面 `HEAD` 而非父提交 OID），合并提交传 `merge`。
 
 ### `--dry-run`
 
@@ -242,11 +253,17 @@ libra commit --author "Jane Doe <jane@example.com>" -m "Patch"
 
 ### `--date <DATE>`
 
-设置新提交的 author date。committer date 仍取当前时间，除非设置 `GIT_COMMITTER_DATE`。支持 Git raw 日期（`<unix> <+HHMM|-HHMM>`）、RFC 3339、`YYYY-MM-DD HH:MM:SS +HHMM`、`YYYY-MM-DD`、`2 days ago` 这类相对日期，以及 Unix timestamp。`--date` 优先于 `GIT_AUTHOR_DATE`。
+设置新提交的 author date。committer date 仍取当前时间，除非设置 `GIT_COMMITTER_DATE`。支持 Git raw 日期（`<unix> <+HHMM|-HHMM>`）、RFC 3339、`YYYY-MM-DD HH:MM:SS +HHMM`、无时区本地 ISO 时间 `YYYY-MM-DD HH:MM:SS` / `YYYY-MM-DDTHH:MM:SS`、`YYYY-MM-DD`、`2 days ago` 这类相对日期、Git approxidate 短语（`<noon|midnight> the <ordinal> of <month>[,] anno domini <YYYY>`），以及 Unix timestamp。对于 `--date`，无时区本地 ISO 时间与 approxidate 短语在本地 `TZ` 下按 Git `date.c` 同构规则处理夏令时（DST 跳变空洞顺延至夏令时，DST 回拨歧义取首次出现时刻）；`GIT_COMMITTER_DATE`/`GIT_AUTHOR_DATE` 保持 DST 空洞以 `LBR-CLI-002`（`local time does not exist`）fail-closed，`config --type=expiry-date` 接受集不变。`--date` 优先于 `GIT_AUTHOR_DATE`。
 
 ```bash
 libra commit --date "1700000000 +0000" -m "Backdated author timestamp"
+libra commit --date "noon the 12th of october, anno domini 1979" -m "Approxidate"
+libra commit --date "2024-05-01T12:30:00" -m "Local ISO wall time"
 ```
+
+### `GIT_TRACE2_EVENT` 环境变量
+
+设置 `GIT_TRACE2_EVENT=<绝对路径>` 时，Libra 对所有 CLI 命令统一追加输出 Git 兼容的 JSONL trace2 事件（生命周期事件 `version`、`start`、`cmd_name`、`exit`，以及受控子进程的 `child_start`/`child_exit`）。未设置、为空、为 `0` 或 `false` 时零 I/O；目标不可写时静默禁用追踪且不影响命令执行结果。
 
 ### 身份与日期环境变量
 
@@ -270,7 +287,7 @@ libra commit -c HEAD~1
 
 ### `--reset-author`
 
-amend 时把 author 重置为当前 author 身份与日期，而不是保留被 amend 提交的原 author。当前 author 身份/日期按上面的 `GIT_AUTHOR_*` 与 `--date` 规则解析。新建非 amend 提交本来就是当前 author。
+`--amend --author=<ident>` 只替换 author 的姓名/邮箱；未给 `--date` 时保留被 amend 提交的原 author 日期与时区。`--reset-author` 则把 author 重置为当前 author 身份与日期。当前 author 身份/日期按上面的 `GIT_AUTHOR_*` 与 `--date` 规则解析。`--reset-author` 仅可与 `-C`、`-c`、`--amend` 或正在收尾的 cherry-pick 联用，且不能与 `--author` 同用。cherry-pick 冲突状态下普通 `commit`（含 `--no-edit`）会预填被拣选提交的消息。
 
 ```bash
 libra commit --amend --reset-author --no-edit
@@ -293,7 +310,7 @@ libra commit --no-status       # 本次省略状态段
 
 ### `--no-gpg-sign`
 
-强制生成未签名提交：跳过本次提交的 Libra vault GPG 签名，对齐 `git commit --no-gpg-sign`。Git 兼容的 `commit.gpgSign=true|false` 默认值优先于 `vault.signing`：`true` 使用已配置的签名来源强制签名，`false` 禁用签名；未配置时继续使用 `vault.signing`。显式 CLI 签名标志优先于配置；与 `-S`/`--gpg-sign` 同时使用时，最后一个标志生效。
+强制生成未签名提交：跳过本次提交的 Libra vault GPG 签名，对齐 `git commit --no-gpg-sign`。`vault.signing` 接受 Git bool-or-int 写法（`true`/`yes`/`on`/`1`/`1k` 及其否定形式 `false`/`no`/`off`/`0`）。Git 兼容的 `commit.gpgSign=true|false` 优先于 `vault.signing`：`true` 使用已配置的签名来源强制签名，`false` 禁用签名；未配置时继承 `vault.signing`。`-S`/`--gpg-sign` 在配置关闭时仍强制签名，`--no-gpg-sign` 在配置开启时抑制签名，显式 CLI 签名标志同时出现时最后一个生效。配置读取失败（`LBR-IO-001`）、非布尔值（`LBR-CLI-002`）或缺少仓库 unseal key（`LBR-AUTH-001`）一律 fail-closed，不写 commit 对象且保持 `HEAD` 不变，绝不静默生成未签名提交。
 
 ```bash
 libra commit --no-gpg-sign -m "message"
@@ -324,6 +341,11 @@ libra commit --json -m "Add feature"
 [main abc1234] Add new feature
  2 files changed (new: 1, modified: 1, deleted: 0)
 ```
+
+当 `--author`（或复用的作者元数据）的姓名或邮箱与提交者不同，摘要会在文件统计前增加
+` Author: Name <email>`。使用 `--date`，或 `-C`/`-c`/`--amend` 复用作者且未传
+`--reset-author` 时，还会增加按作者时区偏移渲染的
+` Date: <Git 默认 author date>`。`--json` 与 `--quiet` 不输出这些行。
 
 Root commit：
 
@@ -440,7 +462,7 @@ Git 没有内置提交消息格式验证；团队依赖 commitlint、husky 或 C
 
 ### 默认 vault signing，而不是手动 GPG 设置
 
-在 Git 中，提交签名需要配置 `user.signingkey`、`gpg.program` 和 `commit.gpgSign`，这是多数开发者会跳过的多步流程。Libra 的 vault 在仓库初始化时自动生成并管理 PGP 签名密钥，因此提交默认零配置签名。用户可用 `commit.gpgSign` 设置 Git 兼容的 scope 默认；未设置时继续使用 Libra 的 `vault.signing` 默认值。
+在 Git 中，提交签名需要配置 `user.signingkey`、`gpg.program` 和 `commit.gpgSign`，这是多数开发者会跳过的多步流程。Libra 的 vault 在仓库初始化时自动生成并管理 PGP 签名密钥，但新仓库默认不开启自动签名（`vault.signing` 保持未设置，与 Git 默认不签名对齐）。用户可通过 `commit.gpgSign=true`、显式 `vault.signing=true` 或单次 `-S`/`--gpg-sign` 按需开启（优先级：最后出现的 CLI 签名标志 > `commit.gpgSign` > 显式 `vault.signing=true` > 默认不签名）。
 
 ### `--disable-pre` 标志
 
@@ -461,7 +483,7 @@ Git 没有内置提交消息格式验证；团队依赖 commitlint、husky 或 C
 | 自动暂存已跟踪 | `git commit -a` | N/A（自动跟踪） | `libra commit -a` |
 | 允许空提交 | `git commit --allow-empty` | `jj commit --allow-empty` | `libra commit --allow-empty` |
 | Signoff trailer | `git commit -s` / `--signoff` | N/A | `libra commit -s` / `--signoff` |
-| GPG 签名提交 | `git commit -S`（手动 GPG） | N/A（无签名） | 自动（vault-backed） |
+| GPG / SSH 签名提交 | `git commit -S`（`gpg.program` / `gpg.format=ssh`） | N/A（无签名） | 显式启用（`-S`、`commit.gpgSign=true` 或 `vault.signing=true`）；支持 vault PGP、外部 `gpg.program` 与 `gpg.format=ssh` |
 | 覆盖 author | `git commit --author="..."` | N/A | `libra commit --author="..."` |
 | Author date | `git commit --date=<date>` | N/A | `libra commit --date <date>` |
 | Conventional 检查 | 外部工具（commitlint） | N/A | `libra commit --conventional` |
@@ -544,9 +566,12 @@ cleanup 在该 fence 下重新核验精确候选 OID，并一直持有到 prune 
 - jj 没有带暂存的传统 `commit` 命令；`jj commit` 会完成 working copy commit
 - 支持 `--fixup` 和 `--squash`（autosquash 提交重组）
 - Vault signing 替代外部 keyring；`commit.gpgSign` 已生效，`user.signingkey` 仍由 vault 管理
-- 支持 `--cleanup=<mode>` 消息清理（`strip`/`whitespace`/`verbatim`/`scissors`/`default`），未给时回退到 `commit.cleanup` 配置；`commit.verbose` 配置可使 `-v` 成为默认
+- 支持 `--cleanup=<mode>` 消息清理（`default` / `whitespace` / `strip` / `verbatim` / `scissors`），未给时回退到 `commit.cleanup` 配置，再回退到 `default`（打开编辑器时等同 `strip`，不经编辑器时等同 `whitespace`）。`whitespace` 去除行尾空白、首尾空行并合并连续空行为一行，同时保留全部注释行；`strip` 在此基础上按 `core.commentChar`（经 local → global → system 级联读取，默认 `#`）删除注释行（`core.commentChar=auto` 尚未实现）；`scissors` 在打开编辑器时插入以 `core.commentChar` 开头的 cut-line（`<commentChar> ------------------------ >8 ------------------------`），截断 cut-line 及其以下内容并保留其上注释行，不打开编辑器时（`-F`、`--no-edit` 含 `MERGE_MSG`/`SQUASH_MSG`）退化为 `whitespace` 并保留 cut-line 及以下内容。`commit.verbose` 配置可使 `-v` 成为默认
+- `libra commit --amend` 成功后，若配置了 `notes.rewriteRef`（无默认值，支持多值与 `refs/notes/*` 等 glob 展开）且 `notes.rewrite.amend` 未设为 `false`（默认 `true`），会在第二阶段将原提交在各匹配 notes ref 上的 note 复制到新提交；目标提交已有 note 时仅支持 Git 默认 `concatenate` 合并，非默认 `notes.rewriteMode`（如 `overwrite`/`ignore`/`cat_sort_uniq`）会输出 `notes.rewriteMode '<mode>' is not supported; notes not rewritten` 警告并放弃整个复制阶段；`refs/notes/` 之外的 ref 会输出警告 `Refusing to rewrite notes in <ref> (outside of refs/notes/)` 并拒绝复制。第二阶段在 amend 的 HEAD 推进、operation-log 落盘及工作区租约释放后执行，按「repository lease 先于 worktree lease」非阻塞取锁并在持锁后重验每个匹配 `notes_ref` 的完整基线，遇锁竞争或并发改动时输出 `warning: notes rewrite skipped` 并放弃复制，不影响已推进的 `HEAD` 与 amend 的 operation-log 条目。
+- 打开外部提交编辑器时，外层 `libra commit` 会向编辑器子进程签发绑定外层 `ScopeLease` 与编辑器生命周期的受限单次重入令牌（`LIBRA_INTERNAL_COMMIT_EDITOR_REENTRY_TOKEN`），仅允许嵌套 `libra commit` 原子认领一次（重复认领报 `commit editor reentry token already claimed`，撤销后使用报 `commit editor reentry token is not active`）；编辑器内其它写命令（如 `libra branch`）与外部并发写命令继续以 `operation scope lease is already held` 拒绝。编辑器退出后，外层原子撤销未认领令牌或对已认领嵌套 `commit` 带界等待（默认 30 秒），超时按不可复用进程身份终止受控进程树并确认退出后以 `timed out waiting for nested commit` 失败；外层崩溃、PID 复用或终止失败时保持互斥且不向无关进程发信号。若编辑期间 `HEAD`/refs、索引或已跟踪工作区文件发生变更，外层在持租状态下以 `LBR-CONFLICT-002` 中止，完整保留嵌套提交与其独立 operation-log 条目，且外层 operation-log 的 before/after 不吸收嵌套 ref 变化。
 - Change identity 仅写入 sidecar 投影（`change_identity`/`change_revision`）；Libra 不向 Git commit 写入 `change-id` header。已有 header 只用于导入兼容。
-- 其余仍不支持的交互选项以 `LBR-UNSUPPORTED-001` 拒绝（`-p`/`--patch`/`--interactive`，D15）。请先 `libra add <pathspec>` 再提交。
+- 支持 `-p`/`--patch` 与 `--interactive` 隔离临时索引交互暂存（`-i` 保持 `--include`）；其余仍延后的 D15 交互入口（`add -i`、`stash -p`）继续以 `LBR-UNSUPPORTED-001` 拒绝。
+- **提交后自动维护：** 非预览 `libra commit` 成功写入提交并释放命令级共享维护锁与工作区租约后，按 Git 启用规则（`maintenance.auto` 已设置时以其布尔值为准；未设置时在 `gc.auto` 未设置或 `> 0` 时启用）派生 `libra maintenance run --auto (--quiet|--no-quiet) (--detach|--no-detach)`，并写入 `GIT_TRACE2_EVENT` 配对的 `child_start`（首项为 `"git"`）与 `child_exit`。传入 `--quiet`/`-q`（或 `--machine`）时传 `--quiet`，否则传 `--no-quiet`；`maintenance.autoDetach` 优先于 `gc.autoDetach`，前者未设置时回退到 `gc.autoDetach`，两者均未设置时默认传 `--detach`。默认分离模式下，`commit` 只等待启动器子进程返回、不等待分离出的后台维护工作进程；维护子进程返回非零退出码或无法派生（trace 中 `child_exit` 的 `code` 为 `-1`）均不影响已写入的提交与 `commit` 的退出码 0。预览模式（`--dry-run`/`--porcelain`/`--short`/`--long`）不触发自动维护；设置 `LIBRA_NO_AUTO_MAINTENANCE=1` 可显式关闭提交后自动维护，在 `cargo-nextest`（`NEXTEST_RUN_ID` 非空）下也会自动关闭。
 
 ## Issue #477 notes
 
@@ -557,3 +582,34 @@ cleanup 在该 fence 下重新核验精确候选 OID，并一直持有到 prune 
 
 
 > `clone --separate-git-dir` 指针布局：当 `<worktree>/.libra` 是 `gitdir:` 指针文件时，本命令在任何索引、`HEAD` 或 ref 写入之前以 `LBR-UNSUPPORTED-001` 拒绝。该布局下只放行 `status`、`log`、`cat-file`、无参数 `branch` 列表、`alternates list`、`clone`、`upgrade`、`ui`、`login`、`whoami`、`logout` 与 `completions`。
+
+commit rejects -m with fixup amend or reword and unknown prefixes.
+
+operation snapshot 对任一前导分量为符号链接的已跟踪路径按缺失处理，不沿链接遍历；末级符号链接按链接目标字节计算 blob。
+
+
+## 仓库 Hooks 与签名校验（Wave AC `CSN-06`、`CSN-10`）
+
+- 仓库钩子按沙箱化 `core.hooksPath` → `.libra/hooks` → `.git/hooks` 优先级解析（空 `core.hooksPath` 禁用钩子不回退），导出 `GIT_EDITOR`，原子暂存 `$1`，并将 `--no-verify` 对齐 Git（跳过 `pre-commit` 与 `commit-msg`，仍运行 `prepare-commit-msg`；跳过全部钩子请使用 `LIBRA_NO_HOOKS=1`）。详见[仓库 hooks](repository-hooks.md)。
+- 已签名提交可通过 [`libra verify-commit`](verify-commit.md) 直接验签，或通过 [`libra log --show-signature`](log.md) / [`libra show --show-signature`](show.md) 展示验签结果。
+
+## Wave AD 补充说明（`DFP-04`、`SAA-05`）
+
+- 提交后的摘要输出不再包含 `rewrite` 汇总行，对齐 Git（`t7524`；`DFP-04`）。
+- 在冲突 [`libra revert`](revert.md) 后执行 `libra commit -a`（未指定 `-m`/`-F`）时，自动使用 `MERGE_MSG` 中的默认 revert 提交消息（`SAA-05`）。
+## Wave AE 补充说明（`CSN-05`、`CSN-07`、`CSN-08`、`CSN-11`、`CSN-12`）
+
+- 将未改模板判定对齐 Git 的 `rest_is_empty` 语义，拒绝仅包含原模板与 `Signed-off-by:` 尾部的提交信息（`TC-0993`；`CSN-05`）。
+- `--date` 接受 `@<unix> <+HHMM>` 原始时间戳（`TC-2288`）及剩余 Git approxidate 格式（`CSN-07`）。
+- 支持 `--dry-run -p` 与交互预览模式（`TC-0917`；`CSN-08`）。
+- 除非显式传入 `--allow-empty-message`，否则拒绝空正文的 `amend!` fixup 提交（`TC-0966`、`TC-0967`；`CSN-11`）。
+- `-t`/`--template` 正确执行 `prepare-commit-msg` 钩子并在默认 cleanup 下保持未改编辑器检查（`TC-1001`；`CSN-12`）。
+## Wave AF 补充说明（`CSN-09`、`CSN-13`）
+
+- **`commit-msg` 钩子（`CSN-09` / `#778`）**：按 `core.hooksPath` -> `.libra/hooks` -> `.git/hooks` 执行 `commit-msg` 钩子并应用消息改写，遵循 `--no-verify`；不可读全局配置容错跳过，损坏本地配置在 SQLite 与 Redb 上 fail-closed。
+- **Scissors 清理对齐（`CSN-13` / `#982`）**：支持 0 列 scissors 标记、不带 `-e` 的显式 `-F <file> --cleanup=scissors`，以及遵循 `core.commentChar` 的 4 行 `MERGE_MSG`/`SQUASH_MSG` 截断块。
+
+## Wave AH 补充说明（`CSN-04`、`GIC-02`）
+
+- **`i18n.commitEncoding` 支持（`CSN-04` / `#762`）**：配置为非 UTF-8 编码（如 `ISO-8859-1`）时以原始字节写入提交并附带 `encoding <charset>` 头，不触发多余 UTF-8 告警；未设置或 UTF-8 时保留单次 UTF-8 告警（`TC-0757`/`0758`/`0792`）。
+- **级联 `trailer.*` 配置（`GIC-02` / `#557`）**：完整支持 `trailer.ifexists`/`where`/`ifmissing`/`separators` 及 `trailer.<token>.{key,ifexists,ifmissing,where,command}`（`-c` 与持久化配置一致生效，`TC-0971..TC-0984`）。

@@ -55,13 +55,22 @@ require independent source verification. See the [capture reference](docs/comman
 ### Install
 
 ```bash
-# macOS (Apple Silicon) / Linux (amd64, arm64) — recommended
+# macOS (Apple Silicon) / Linux (amd64, arm64) — recommended (default: stable / SQLite)
 # Intel macOS has no prebuilt binary; build from source with `cargo build --release`.
 # The installer verifies an Ed25519-signed release manifest and the binary's
 # sha256/size before installing; see docs/installation.md for the trust model.
 curl -fsSL https://download.libra.tools/install.sh | sh
 
-# Homebrew (macOS)
+# Beta channel (Redb default storage backend; strict Ed25519 verification, no unverified fallback)
+curl -fsSL https://download.libra.tools/install.sh | sh -s -- --channel beta
+# Or via environment variable: curl -fsSL https://download.libra.tools/install.sh | LIBRA_CHANNEL=beta sh
+
+# Windows (PowerShell) — stable (default) or beta
+# irm https://download.libra.tools/install.ps1 | iex
+# & ([scriptblock]::Create((irm https://download.libra.tools/install.ps1))) -Channel beta
+# Or via environment variable: $env:LIBRA_CHANNEL="beta"; irm https://download.libra.tools/install.ps1 | iex
+
+# Homebrew (macOS / Linux — tracks stable / SQLite)
 brew install libra-tools/libra/libra
 
 # From source (requires Rust)
@@ -89,7 +98,10 @@ overwritten. See [installer behavior and options](docs/installation.md).
 Official script installs can opt in to automatic upgrades:
 
 ```bash
-libra config set --global upgrade.mode auto   # auto | manual | off (default off)
+libra config set --global upgrade.mode auto        # auto | manual | off (default off)
+libra config set --global upgrade.channel beta     # stable (default, SQLite) | beta (Redb)
+libra upgrade --channel beta                       # switch channel explicitly (--allow-downgrade for older targets)
+libra upgrade --channel stable                     # switch back to SQLite (migrate Redb repos via: libra-migrate --to sqlite)
 ```
 
 When `auto` is set, Libra checks a signed release manifest at

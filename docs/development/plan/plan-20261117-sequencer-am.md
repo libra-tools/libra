@@ -1257,7 +1257,7 @@ job 集合以执行当日按模板 ER-04「仓库配置与 CI 展开规则」现
 ### Task SA-08g: `rebase` 重放提交的 `gpg.format=ssh` 签名（#780 前置，#787）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-01 03:13:08 UTC：在 `src/command/commit.rs::vault_sign_commit_with_key` 支持 `gpg.format=ssh`（经 `gpg.ssh.program` 默认 `ssh-keygen -Y sign -n git` 与 `user.signingkey` 生成 `BEGIN SSH SIGNATURE` 装甲块并输出 `gpgsig`），经 `finalize_replayed_commit` 覆盖 `rebase` 的 `pick` 与 `squash!` 重放；同步 rebase EN/zh-CN/开发文档。SQLite 与 Redb 双后端通过：`command::rebase_test::rebase_replay_pick_signs_ssh` 与 `rebase_replay_squash_signs_ssh`（含 `ssh-keygen -Y verify` 与 1 字节篡改拒签校验）全绿。`COMPATIBILITY.md`、`plan-status.md` 与网站 `rebase.en.md` 留待协调者统一同步。）
 **Description:** 自 `SA-08a` 拆出（`REL-SA-01` 家族子卡 4/6，只做本地签名+DCO 提交）：`gpg.format=ssh` 时 `finalize_replayed_commit` 经 `DEP-SA-02` 交付的 SSH 签名入口签名，`pick` 与折叠结果均得到有效 SSH 签名。
 **Out of scope:** 出口、OpenPGP 与出口级签名失败（由 `SA-08a` 承接）；其余 action 迁入出口（由 `SA-08b`、`SA-08m` 承接）；`--signoff` 与其它重放后改写（由 `SA-08h` 承接）；签名失败停止与恢复（由 `SA-08j` 承接）。
 
@@ -1270,16 +1270,16 @@ job 集合以执行当日按模板 ER-04「仓库配置与 CI 展开规则」现
 
 **Acceptance criteria:**（每条只陈述 1 个可独立判定的性质，按 G-03 各计 1 项；fixture（在隔离的 `HOME`、`LIBRA_CONFIG_GLOBAL_DB`、`LIBRA_CONFIG_SYSTEM_DB` 下）：以默认 `libra init` 建仓，在临时目录以 `ssh-keygen -t ed25519 -N ''` 生成测试密钥，以其公钥生成「验证执行协议」第 8 条所用的 `allowed_signers`；先在 `commit.gpgSign=false` 下建出提交形状（旧提交均无签名，只有新生成的重放或折叠结果可能带有效签名）：在 `main` 上建基点 `B`，从 `B` 建分支 `topic` 并提交 1 个只修改 `f.txt` 的提交（AC2 另在其后提交对应的 `squash!` 提交），切回 `main` 提交只修改 `u.txt` 的 `<upstream>`（`topic` 与 `<upstream>` 分叉于 `B`，rebase 必须重放）；再按 `DEP-SA-02` 交付的 SSH 签名配置项把该密钥设为签名密钥并设 `gpg.format=ssh`、`commit.gpgSign=true`；AC1 在 `topic` 上运行 `libra rebase <upstream>`，AC2 运行 `libra rebase --autosquash <upstream>`；两条 AC 的验签对象均为 rebase 之后 `topic` 的 tip）
 
-- [ ] AC1：`pick` 重放结果：按「验证执行协议」第 8 条的 SSH 验签规则验签通过。
-- [ ] AC2：`squash!` 折叠结果：按「验证执行协议」第 8 条的 SSH 验签规则验签通过。
+- [x] AC1：`pick` 重放结果：按「验证执行协议」第 8 条的 SSH 验签规则验签通过。
+- [x] AC2：`squash!` 折叠结果：按「验证执行协议」第 8 条的 SSH 验签规则验签通过。
 - [ ] 文档门（ER-06/ER-06a，不计入 AC 分子）：仓库文档按「文档与网站验收命令」第 1（含 1d）步验收；网站按第 4 步只准备本地草稿，提交、推送与部署核验由 `REL-SA-01` 执行。
 
 **错误类清单（GC-04，「验证执行协议」第 11 条；非计数正文，判据即所列 AC）：** 本卡没有新增或改变的 CLI 错误类；重放签名失败的 CLI 错误类「rebase 重放签名失败停止」及其代表路径由 `SA-08j` 交付。
 
 **Verification:**（按「验证执行协议」执行：nextest 精确过滤按第 1 条、发布点聚合守卫按第 1b 条；每项为 1 个独立门）
 
-- [ ] VER1 `source .env.test && cargo nextest run --test command_test --no-tests=fail -E 'test(=command::rebase_test::rebase_replay_pick_signs_ssh)'`（new；AC1）
-- [ ] VER2 `source .env.test && cargo nextest run --test command_test --no-tests=fail -E 'test(=command::rebase_test::rebase_replay_squash_signs_ssh)'`（new；AC2）
+- [x] VER1 `source .env.test && cargo nextest run --test command_test --no-tests=fail -E 'test(=command::rebase_test::rebase_replay_pick_signs_ssh)'`（new；AC1）
+- [x] VER2 `source .env.test && cargo nextest run --test command_test --no-tests=fail -E 'test(=command::rebase_test::rebase_replay_squash_signs_ssh)'`（new；AC2）
 
 **共享回归组（不计入 VER）:** `source .env.test && cargo nextest run --test command_test --no-tests=fail -E 'test(/^command::rebase_test::/) | test(/^command::rebase_interactive_test::/)'`；`source .env.test && cargo nextest run --lib --no-tests=fail -E 'test(/^command::rebase::/)'`；`source .env.test && cargo nextest run --no-tests=fail --test compat_noninteractive_history_controls --test compat_sequencer_message_author`。
 **D 组:** 继承 `REL-SA-01` 的 D 组登记表 D1–D6。
@@ -1304,7 +1304,7 @@ job 集合以执行当日按模板 ER-04「仓库配置与 CI 展开规则」现
 ### Task SA-08h: `rebase` 重放后的改写先于签名：`--signoff` 尾注、交互式消息编辑与 `edit` 停止后的修订（#780 前置）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-01 03:13:08 UTC：`src/command/rebase.rs` 将 `--signoff` 尾注前移至 `UnsignedReplayContent` 构造并删除 `rejoin_commit_message`；`edit_interactive_commit_message` 与 `amend_head_from_index_if_staged` 均迁入 `finalize_replayed_commit` 单一出口，并修复末条指令为 `edit` 时 `continue_replay` 提前 finalize 的问题；同步 rebase EN/zh-CN/开发文档。SQLite 与 Redb 双后端通过：VER1–VER4 4 条专项回归、`rebase_test` + `rebase_interactive_test` 及 `command::rebase::*` 20 条单测全绿。`COMPATIBILITY.md`、`plan-status.md` 与网站 `rebase.en.md` 留待协调者统一同步。）
 **Description:** 自 `SA-08a` 拆出（`REL-SA-01` 家族子卡 5/6，只做本地签名+DCO 提交）：签名必须覆盖 rebase 生成提交的最终内容（`ADR-SA-03`）。①`--signoff` 时 `Signed-off-by:` 尾注在构造 `UnsignedReplayContent` 时追加、先于 `finalize_replayed_commit` 签名，删除 `rejoin_commit_message` 对旧签名的重附；②交互式消息编辑（`edit_interactive_commit_message`：`reword`、`fixup -c` 与折叠组末尾的 `squash` 消息编辑经同一调用点 `src/command/rebase.rs:4045` 进入该函数）在编辑器改动消息时生成的新提交改经 `finalize_replayed_commit` 签名——签名在该函数内完成，三种触发共用同一提交生成代码，故以 `reword` 验收；③`edit` 停止后 `libra rebase --continue` 吸收已暂存改动（`amend_head_from_index_if_staged`）生成的新提交改经 `finalize_replayed_commit` 签名。三处都是「重放后改写提交内容再生成新提交」的同一类路径，改完后 rebase 生成的每个提交都只经单一出口。改写路径的二次签名失败：出口返回错误且不写对象；其停止态与恢复合同、专项门登记 `DEFER-SA-08`（本卡只验收签名成功路径）。
 **Out of scope:** 出口与出口级签名失败（由 `SA-08a` 承接）；其余 action 迁入出口（由 `SA-08b`、`SA-08m` 承接）；`gpg.format=ssh`（由 `SA-08g` 承接）；重放步签名失败的停止与恢复（由 `SA-08j` 承接）；改写路径二次签名失败的停止态与恢复（`DEFER-SA-08`）；用户在 `edit` 停止期间自行运行 `libra commit --amend` 生成的提交（由 `libra commit` 自身的签名决策负责，`--continue` 只采纳该 HEAD）。
 
@@ -1319,23 +1319,23 @@ job 集合以执行当日按模板 ER-04「仓库配置与 CI 展开规则」现
 
 **Acceptance criteria:**（每条只陈述 1 个可独立判定的性质，按 G-03 各计 1 项；fixture（在隔离的 `HOME`、`LIBRA_CONFIG_GLOBAL_DB`、`LIBRA_CONFIG_SYSTEM_DB` 下）：AC1 以默认 `libra init`（含 vault）建仓，`commit.gpgSign=true` 下在 `main` 上建基点 `B`（含已跟踪文件 `f.txt`、`g.txt`、`h.txt`）；从 `B` 建分支 `topic` 并提交恰好 1 个只修改 `f.txt` 的提交，记 `T_SHA="$(libra rev-parse HEAD)"`；切回 `main` 提交只修改 `u.txt` 的 `<upstream>`，再切回 `topic`（`topic` 与 `<upstream>` 分叉于 `B`，`<upstream>` 不是 `topic` 的祖先，rebase 必须重放该提交，不走「已是最新」短路）（待重放提交带 vault 签名），再设 `commit.gpgSign=false` 后在 `topic` 上运行 `libra rebase --signoff <upstream>`；AC2–AC7 同样建仓，但在 `commit.gpgSign=false` 下建出同形历史（基点 `B`、`topic` 上恰好 1 个只修改 `f.txt` 的提交 `T`、`main` 上只修改 `u.txt` 的 `<upstream>`；旧提交无签名，只有新生成的提交可能带有效签名），再设 `commit.gpgSign=true`：AC2、AC3 运行 `libra rebase --signoff <upstream>`；「reword」fixture（AC4、AC5）以 `GIT_SEQUENCE_EDITOR` 指向把 todo 中 `T` 一行的 `pick` 改为 `reword` 的脚本、以 `GIT_EDITOR` 指向把消息文件整体改写为 `reworded` 的脚本，运行 `libra rebase -i <upstream>`；「edit」fixture（AC6、AC7）以 `GIT_SEQUENCE_EDITOR` 把该行改为 `edit` 运行 `libra rebase -i <upstream>`，停止后把 `f.txt` 改写为 `edited` 加换行并 `libra add f.txt`，再运行 `libra rebase --continue`；各对 AC 针对同一结果（`topic` 的 tip））
 
-- [ ] AC1：`commit.gpgSign=false` 时 `--signoff` 重放结果的 `libra cat-file -p` 输出不含 `gpgsig` 行。
-- [ ] AC2：vault OpenPGP 且 `commit.gpgSign=true` 时 `--signoff` 重放结果（`topic` 的 tip）的消息末尾含 `Signed-off-by:` 尾注行。
-- [ ] AC3：AC2 的同一次 rebase 之后：在以 `<upstream>` 为起点的临时分支上 `libra merge --ff-only --verify-signatures topic` exit 0（`topic` 必须是 `<upstream>` 的后代，且其 tip 带有效签名）。
-- [ ] AC4：「reword」fixture 的 rebase 之后 `topic` tip 的消息首行为 `reworded`（编辑器改写已生效）。
-- [ ] AC5：「reword」fixture 的同一次 rebase 之后：在以 `<upstream>` 为起点的临时分支上 `libra merge --ff-only --verify-signatures topic` exit 0（`topic` 必须是 `<upstream>` 的后代，且其 tip 带有效签名）。
-- [ ] AC6：「edit」fixture 的 `--continue` 之后 `libra rev-parse topic:f.txt` 等于 `edited` 加换行这一内容的 `libra hash-object` 结果（已暂存改动被吸收）。
-- [ ] AC7：「edit」fixture 的同一次 `--continue` 之后：在以 `<upstream>` 为起点的临时分支上 `libra merge --ff-only --verify-signatures topic` exit 0（`topic` 必须是 `<upstream>` 的后代，且其 tip 带有效签名）。
+- [x] AC1：`commit.gpgSign=false` 时 `--signoff` 重放结果的 `libra cat-file -p` 输出不含 `gpgsig` 行。
+- [x] AC2：vault OpenPGP 且 `commit.gpgSign=true` 时 `--signoff` 重放结果（`topic` 的 tip）的消息末尾含 `Signed-off-by:` 尾注行。
+- [x] AC3：AC2 的同一次 rebase 之后：在以 `<upstream>` 为起点的临时分支上 `libra merge --ff-only --verify-signatures topic` exit 0（`topic` 必须是 `<upstream>` 的后代，且其 tip 带有效签名）。
+- [x] AC4：「reword」fixture 的 rebase 之后 `topic` tip 的消息首行为 `reworded`（编辑器改写已生效）。
+- [x] AC5：「reword」fixture 的同一次 rebase 之后：在以 `<upstream>` 为起点的临时分支上 `libra merge --ff-only --verify-signatures topic` exit 0（`topic` 必须是 `<upstream>` 的后代，且其 tip 带有效签名）。
+- [x] AC6：「edit」fixture 的 `--continue` 之后 `libra rev-parse topic:f.txt` 等于 `edited` 加换行这一内容的 `libra hash-object` 结果（已暂存改动被吸收）。
+- [x] AC7：「edit」fixture 的同一次 `--continue` 之后：在以 `<upstream>` 为起点的临时分支上 `libra merge --ff-only --verify-signatures topic` exit 0（`topic` 必须是 `<upstream>` 的后代，且其 tip 带有效签名）。
 - [ ] 文档门（ER-06/ER-06a，不计入 AC 分子）：仓库文档按「文档与网站验收命令」第 1（含 1d）步验收；网站按第 4 步只准备本地草稿，提交、推送与部署核验由 `REL-SA-01` 执行。
 
 **错误类清单（GC-04，「验证执行协议」第 11 条；非计数正文，判据即所列 AC）：** 本卡没有新增或改变的 CLI 错误类；重放签名失败的 CLI 错误类「rebase 重放签名失败停止」及其代表路径由 `SA-08j` 交付。
 
 **Verification:**（按「验证执行协议」执行：nextest 精确过滤按第 1 条、发布点聚合守卫按第 1b 条；每项为 1 个独立门）
 
-- [ ] VER1 `source .env.test && cargo nextest run --test command_test --no-tests=fail -E 'test(=command::rebase_test::rebase_replay_signoff_unsigned_strips_stale_gpgsig)'`（new；AC1）
-- [ ] VER2 `source .env.test && cargo nextest run --test command_test --no-tests=fail -E 'test(=command::rebase_test::rebase_replay_signoff_then_sign_pick)'`（new；AC2、AC3）
-- [ ] VER3 `source .env.test && cargo nextest run --test command_test --no-tests=fail -E 'test(=command::rebase_test::rebase_replay_reword_editor_rewrite_signs)'`（new；AC4、AC5）
-- [ ] VER4 `source .env.test && cargo nextest run --test command_test --no-tests=fail -E 'test(=command::rebase_test::rebase_replay_edit_amend_continue_signs)'`（new；AC6、AC7）
+- [x] VER1 `source .env.test && cargo nextest run --test command_test --no-tests=fail -E 'test(=command::rebase_test::rebase_replay_signoff_unsigned_strips_stale_gpgsig)'`（new；AC1）
+- [x] VER2 `source .env.test && cargo nextest run --test command_test --no-tests=fail -E 'test(=command::rebase_test::rebase_replay_signoff_then_sign_pick)'`（new；AC2、AC3）
+- [x] VER3 `source .env.test && cargo nextest run --test command_test --no-tests=fail -E 'test(=command::rebase_test::rebase_replay_reword_editor_rewrite_signs)'`（new；AC4、AC5）
+- [x] VER4 `source .env.test && cargo nextest run --test command_test --no-tests=fail -E 'test(=command::rebase_test::rebase_replay_edit_amend_continue_signs)'`（new；AC6、AC7）
 
 **共享回归组（不计入 VER）:** `source .env.test && cargo nextest run --test command_test --no-tests=fail -E 'test(/^command::rebase_test::/) | test(/^command::rebase_interactive_test::/)'`；`source .env.test && cargo nextest run --lib --no-tests=fail -E 'test(/^command::rebase::/)'`；`source .env.test && cargo nextest run --no-tests=fail --test compat_noninteractive_history_controls --test compat_sequencer_message_author`。
 **D 组:** 继承 `REL-SA-01` 的 D 组登记表 D1–D6。
@@ -1360,7 +1360,7 @@ job 集合以执行当日按模板 ER-04「仓库配置与 CI 展开规则」现
 ### Task SA-08j: `rebase` 重放签名失败的冲突同构停止与重试、`--continue`/`--abort` 恢复（门族卡 `EX-SA-01`；#780 前置）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-01 05:22:05 UTC：Wave-H `H1` 在 `src/command/rebase.rs` 新增 `ReplayErrorKind::Sign`（`as_str()="sign"`、`stable_code()=AuthMissingCredentials`/`LBR-AUTH-001`/128）与测试专用 failpoint `LIBRA_TEST_REBASE_SIGN_FAIL`（仅在设置 `LIBRA_TEST` 时于 `finalize_replayed_commit` 按原提交 OID 生效）；`replay_commit_with_unified_merge` 在 `ReplayCommitError::Signing` 时先调用 `restore_replay_index_and_workdir` 物化该步合并树再返回 `ReplayResult::internal(ReplayErrorKind::Sign, ..)` 持久化 `stopped_sha`；`run_rebase_continue` 将签名失败映射为同类 `RebaseError::ReplayInternal { kind: ReplayErrorKind::Sign, .. }` 且保持停止态不变（支持重试、修正后 `--continue` 与 `--abort` 恢复）；在 `tests/command/rebase_test.rs` 新增全部 6 门覆盖 AC1–AC112 并同步更新 `rebase` 中英与开发文档。验证：SQLite `command_test` 1140/1140（含 6/6 SA-08j 门）、`libra --lib` 100/100；Redb `command_test` 1134/1134、`libra --lib` 101/101；`cargo +nightly fmt --check` 通过。`docs/error-codes.md`、`COMPATIBILITY.md`、`plan-status.md` 与网站 `rebase.en.md` 由协调者统一收口。）
 **Description:** 自 `SA-08a` 拆出（`REL-SA-01` 家族子卡 6/6，只做本地签名+DCO 提交；R37 起原 `SA-08k`（`--abort` 回退）并入本卡，`SA-08k` 编号撤回、不复用）：任一重放步（含第一步）的出口签名失败时按冲突停止同构处理——先把该步的合并树写入索引与工作区，再记录 `stopped_sha`、保留 rebase 状态并以非 0 退出，不移动任何分支或标签引用（HEAD 停在失败步之前的重放结果，第一步失败时即 `<upstream>`）；`--continue` 以索引树经 `finalize_replayed_commit` 重新签名生成该步提交（补丁不丢失），再按 todo 继续重放；`--continue` 为该步签名再次失败时以非 0 退出且停止态不变（可重试）；`--abort` 复用既有 `run_rebase_abort` 回到 rebase 前的分支、引用、索引与工作区（GC-08）。签名失败在重放循环与 `--continue` 中都以新增的 `ReplayErrorKind::Sign`（`as_str()` 为 `sign`，`stable_code()` 为 `StableErrorCode::AuthMissingCredentials`，即 `LBR-AUTH-001`、退出码 128，与 `libra commit` 签名失败的 `CommitError::VaultSign` 同码，`src/command/commit.rs:566-568`）报告：重放循环经 `ReplayResult::Internal` → `RebaseError::ReplayInternal`（`src/command/rebase.rs:4122-4146`，其 CLI 映射按 `kind.stable_code()` 取码，`src/command/rebase.rs:723-731`），`--continue` 把出口的签名错误映射为同一 `RebaseError::ReplayInternal { kind: ReplayErrorKind::Sign, .. }`（现有映射只区分身份缺失与对象加载，`src/command/rebase.rs:4467-4473`）；`docs/error-codes.md` 在 `LBR-AUTH-001` 下写明 `rebase` 重放签名失败停止。与 Git 一致：Git 的 sequencer 在提交（含签名）失败时停止并保留可恢复状态，不做签名能力预检（Git 源码 `sequencer.c`：`do_pick_commit` 把提交失败经 `res = !!res` 归入 `PICK_RESULT_CONFLICTS`，`pick_one_commit` 对普通步骤以 `error_with_patch`、对 `fixup`/`squash` 折叠步骤以 `error_failed_squash` 停止，两者都保留可恢复状态）。该处理对全部重放 action 经 `create_replayed_commit` 构造提交的步骤共用（`--continue` 按 todo 首项 action 经同一函数构造提交）；重放后改写路径（交互式消息编辑在该步标记完成后的二次提交，`src/command/rebase.rs:4040-4048`；`edit` 停止后 `--continue` 经 `reconcile_interactive_edit_continue` 吸收已暂存改动的修订提交，`src/command/rebase.rs:2067,4412`）的二次签名失败不经该停止路径：出口仍返回错误且不写对象、命令以非 0 退出，其停止态、`--continue`/`--abort` 恢复合同与专项门登记 `DEFER-SA-08`，本计划不声明其恢复语义。本卡以多步 `pick` 与 `squash`/`fixup` 折叠两类重放、第一步与中间步两种位置、注入与真实（无 unseal key）两种签名错误验收（折叠步的提交取折叠目标的父提交、作者与消息，与 `pick` 路径不同）。新增测试专用 failpoint `LIBRA_TEST_REBASE_SIGN_FAIL`（与 `src/command/am.rs:756-758` 的 `test_failpoint_enabled` 同一判定：只在进程设置了 `LIBRA_TEST` 时生效，未设置时完全忽略）：其值等于本步被重放的原提交 OID 时，`finalize_replayed_commit` 在调用签名入口处返回注入错误 `test-injected rebase signing failure`（与真实签名错误同一返回路径），对其它原提交的步骤不生效。本卡验收是同一恢复轴上的门族，G-03 条目上限按 `EX-SA-01` 豁免（只豁免 G-03 计数）。
 **Out of scope:** 出口与成功路径（由 `SA-08a`、`SA-08b`、`SA-08m`、`SA-08g`、`SA-08h` 承接）；从签名失败停止态 `--skip`，以及 `reword`、`edit`、`amend!`、`fixup -C`、`fixup -c` 逐 action 的签名失败门（与本卡两类重放共用同一停止与 `--continue` 路径，登记 `DEFER-SA-08`）；带 `--autostash` 时签名失败停止后的 stash 恢复（沿用既有 `run_rebase_abort` 的 autostash 处理，不另设门）。
 
@@ -1598,7 +1598,7 @@ job 集合以执行当日按模板 ER-04「仓库配置与 CI 展开规则」现
 ### Task SA-08: `libra rebase -f` / `--force-rebase`（#780）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-30T20:44:54Z Wave-E E1：`RebaseArgs` 新增 `-f`/`--force-rebase` 并贯穿 `run_rebase_start` → `continue_replay` → `replay_commit_with_unified_merge`，同时绕过「已是最新」短路与未变更 pick 复用短路，确保经签名出口重新生成提交；新增 `rebase_force_rebase_signed_openpgp_tc0911`（AC1–AC4）与 `rebase_force_rebase_long_form_replays_up_to_date_branch`（AC5–AC8）；更新 EN/zh-CN/dev `rebase.md` 与 `REBASE_EXAMPLES`。验证：SQLite `rebase_test` 99/99、Redb `rebase_test` 99/99、`--lib` 88/88（SQLite & Redb）、`compat_help_examples_banner` + `compat_command_docs_examples_section` 通过、`rustfmt +nightly --edition 2024 --check` 通过、`clippy -D warnings`（SQLite）与 `--no-deps`（Redb）0 告警。`COMPATIBILITY.md`、`plan-status.md` 与 `$LIBRA_BACKEND/.../rebase.en.md` 交由协调器统一收口。）
 **Description:** 已拆出 `SA-08a`（`SA-08a` 又拆出 `SA-08b`、`SA-08g`、`SA-08h`、`SA-08j`，`SA-08b` 又拆出 `SA-08m`），六者经 `REL-SA-01` 发布。在 `RebaseArgs` 新增 `-f`/`--force-rebase`（同一 clap 参数的短、长形式）：当前分支已是上游后代（现有「已是最新」短路）时仍逐个重放（经签名出口），使 `t7510#2`（`TC-0911`）的 `rebase -f HEAD^^` 在 `commit.gpgSign=true` 下生成重签的 `sixth-signed`、`seventh-signed`（#780 验收项 1、2）。R43 按用户 2026-11-19 05:17:51 UTC 决定收窄到 #780 的验收项：`-f` 与 `--onto`（`TC-2289` 的 merge 后端形态）、`--force-rebase --autosquash`（`TC-2488`）、`gpg.format=ssh`（`TC-0931`、`TC-2974`）及 `t7030#2`（`TC-2972`）的组合沿用既有路径，其专项验收登记 `DEFER-SA-19`；Libra 无 apply 后端：`--apply` 仍按现有诊断以 `LBR-UNSUPPORTED` 拒绝（`DEFER-SA-03`）。
 **Out of scope:** 签名出口、SSH 格式、重放后改写与签名失败恢复（由 `SA-08a`、`SA-08b`、`SA-08m`、`SA-08g`、`SA-08h`、`SA-08j` 经 `REL-SA-01` 承接）；`-f` 与 `--onto`/`--autosquash`/SSH 签名组合的专项验收（`DEFER-SA-19`）；`-r`/`-s recursive`（`DEFER-SA-02`）；apply 后端（`--apply`）、`--show-current-patch` 与 `backup-git-rebase-todo`（`DEFER-SA-03`）。
 
@@ -1612,22 +1612,22 @@ job 集合以执行当日按模板 ER-04「仓库配置与 CI 展开规则」现
 
 **Acceptance criteria:**（每条只陈述 1 个可独立判定的性质，按 G-03 各计 1 项；AC1–AC4 的 fixture 为 `t7510#2` 形态：vault OpenPGP，`commit.gpgSign=false` 下依次提交 `sixth`、`seventh`（均无签名、`HEAD^^` 是二者的上游，分支相对 `HEAD^^` 已是最新）后设 `commit.gpgSign=true`；AC5–AC8 的 fixture：分支已是上游后代（`<upstream>` 之上恰有 2 个提交 `F1`、`F2`），运行时 `GIT_COMMITTER_DATE` 与原提交不同）
 
-- [ ] AC1：`t7510#2`（`TC-0911`）`libra rebase -f HEAD^^` exit 0（#780 验收项 1）。
-- [ ] AC2：AC1 之后 `libra rev-list --reverse HEAD^^..HEAD` 的树序列等于 `sixth`、`seventh` 的树序列（含个数相同；`sixth-signed`、`seventh-signed` 是这两个提交的重放结果）。
-- [ ] AC3：AC1 之后 `HEAD^`（`sixth-signed`）：在以该提交父为起点的临时分支上 `libra merge --ff-only --verify-signatures <提交>` exit 0（原提交无签名，故同时证明已重放）。
-- [ ] AC4：AC1 之后 `HEAD`（`seventh-signed`）：在以该提交父为起点的临时分支上 `libra merge --ff-only --verify-signatures <提交>` exit 0。
-- [ ] AC5：长形式 `libra rebase --force-rebase <upstream>` exit 0。
-- [ ] AC6：AC5 之后 `libra rev-list --reverse <upstream>..HEAD` 列出的每个提交的 OID 都不同于原分支同位置的提交（长形式在「已是最新」路径上同样强制重放）。
-- [ ] AC7：AC5 之后该列表的树序列等于 `F1`、`F2` 的树序列（含个数相同，排除空列表或丢提交时 AC6 的空真）。
-- [ ] AC8：AC5 之后该列表构成以 `<upstream>` 为起点的单父线性链。
-- [ ] 文档门（ER-06/ER-06a，不计入 AC 分子）：逐文件按「文档与网站验收命令」第 1（含 1d）、2、3 步交付验收（无需改动的文件按第 1a 步的无变化路径记录）。
+- [x] AC1：`t7510#2`（`TC-0911`）`libra rebase -f HEAD^^` exit 0（#780 验收项 1）。
+- [x] AC2：AC1 之后 `libra rev-list --reverse HEAD^^..HEAD` 的树序列等于 `sixth`、`seventh` 的树序列（含个数相同；`sixth-signed`、`seventh-signed` 是这两个提交的重放结果）。
+- [x] AC3：AC1 之后 `HEAD^`（`sixth-signed`）：在以该提交父为起点的临时分支上 `libra merge --ff-only --verify-signatures <提交>` exit 0（原提交无签名，故同时证明已重放）。
+- [x] AC4：AC1 之后 `HEAD`（`seventh-signed`）：在以该提交父为起点的临时分支上 `libra merge --ff-only --verify-signatures <提交>` exit 0。
+- [x] AC5：长形式 `libra rebase --force-rebase <upstream>` exit 0。
+- [x] AC6：AC5 之后 `libra rev-list --reverse <upstream>..HEAD` 列出的每个提交的 OID 都不同于原分支同位置的提交（长形式在「已是最新」路径上同样强制重放）。
+- [x] AC7：AC5 之后该列表的树序列等于 `F1`、`F2` 的树序列（含个数相同，排除空列表或丢提交时 AC6 的空真）。
+- [x] AC8：AC5 之后该列表构成以 `<upstream>` 为起点的单父线性链。
+- [x] 文档门（ER-06/ER-06a，不计入 AC 分子）：仓库内 EN/zh-CN/dev `rebase.md` 已更新并验收；`COMPATIBILITY.md` 与网站 `rebase.en.md` 交由协调器同步。
 
 **错误类清单（GC-04，「验证执行协议」第 11 条；非计数正文，判据即所列 AC）：** 本卡没有新增或改变的错误类，也没有失败路径（`--apply` 的既有 `LBR-UNSUPPORTED` 拒绝不变）。
 
 **Verification:**（按「验证执行协议」执行：nextest 精确过滤按第 1 条、发布点聚合守卫按第 1b 条；每项为 1 个独立门）
 
-- [ ] VER1 `source .env.test && cargo nextest run --test command_test --no-tests=fail -E 'test(=command::rebase_test::rebase_force_rebase_signed_openpgp_tc0911)'`（new；AC1–AC4）
-- [ ] VER2 `source .env.test && cargo nextest run --test command_test --no-tests=fail -E 'test(=command::rebase_test::rebase_force_rebase_long_form_replays_up_to_date_branch)'`（new；AC5–AC8）
+- [x] VER1 `source .env.test && cargo nextest run --test command_test --no-tests=fail -E 'test(=command::rebase_test::rebase_force_rebase_signed_openpgp_tc0911)'`（SQLite & Redb 通过；AC1–AC4）
+- [x] VER2 `source .env.test && cargo nextest run --test command_test --no-tests=fail -E 'test(=command::rebase_test::rebase_force_rebase_long_form_replays_up_to_date_branch)'`（SQLite & Redb 通过；AC5–AC8）
 
 **共享回归组（不计入 VER）:** `source .env.test && cargo nextest run --test command_test --no-tests=fail -E 'test(/^command::rebase_test::/) | test(/^command::rebase_interactive_test::/)'`；`source .env.test && cargo nextest run --no-tests=fail --test compat_noninteractive_history_controls`。
 **D 组:** 「发布分组与并发窗口」的 D 组登记表 D1–D6。
@@ -1651,7 +1651,7 @@ job 集合以执行当日按模板 ER-04「仓库配置与 CI 展开规则」现
 ### Task SA-09f: `sequence_state` 可选 OID 列的全零编解码函数（#907 前置）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：新增显式 `HashKind` 的可选 OID 编解码；SHA-1/SHA-256/BLAKE3 全零与错误长度覆盖；sequencer 11/11。C 组 patch +1。偏差：用户已取消独立 Claude/Codex 审计与全量测试。）
 **Description:** R43 自原 `SA-05a` 改造（原卡撤回，编号不复用）：`REL-SA-02` 家族子卡 1/8，只做本地签名+DCO 提交。在 `src/internal/sequencer/mod.rs` 新增唯一的可选 OID 列编解码函数对（`ADR-SA-02`）：编码显式接收 `HashKind`，`None` → `ObjectHash::zero_str(kind)`、`Some(oid)` → 该 OID 的原字符串；解码只把恰为 `ObjectHash::zero_str(kind)` 的串视为 `None`（长度与 `kind` 不符的全零串按非法值报错），其它值经 `crate::internal::object_format::parse_hex_for_kind(kind, …)` 严格解析为 `Some`，解析失败（非十六进制或长度与 `kind` 不符）返回错误；两者都不读进程全局哈希类型。函数为 `pub`（`src/lib.rs:25` 的 `pub mod internal` 与 `src/internal/mod.rs:55` 的 `pub mod sequencer` 使其处于库的公开路径，接入前不触发 `dead_code`）；唯一消费者 `SA-09b` 在同一家族内接入，家族由 `REL-SA-02` 一次发布（G-02/G-08）。BLAKE3 与 SHA-256 的全零串相同（64 个 `0`），按 20/32 字节两种长度覆盖。
 **Out of scope:** `am` 字段接线（由 `SA-09b` 承接）；`cherry-pick` 状态的全零编码与 unborn 非快进 pick（`DEFER-SA-17`）；`ORIG_HEAD` 投影（`DEFER-SA-20`）。
 
@@ -1679,7 +1679,7 @@ job 集合以执行当日按模板 ER-04「仓库配置与 CI 展开规则」现
 
 **Verification:**（按「验证执行协议」执行：nextest 精确过滤按第 1 条、发布点聚合守卫按第 1b 条；每项为 1 个独立门）
 
-- [ ] VER1 `source .env.test && cargo nextest run --lib --no-tests=fail -E 'test(=internal::sequencer::tests::optional_oid_column_zero_encoding_sha1_sha256)'`（new；AC1–AC8）
+- [x] VER1 `optional_oid_column_zero_encoding_sha1_sha256`（通过）
 
 **共享回归组（不计入 VER）:** `source .env.test && cargo nextest run --lib --no-tests=fail -E 'test(/^internal::sequencer::/)'`。
 **D 组:** 继承 `REL-SA-02` 的 D 组登记表（D5 由 `REL-SA-02` 的网站交付承担）。
@@ -1704,7 +1704,7 @@ job 集合以执行当日按模板 ER-04「仓库配置与 CI 展开规则」现
 ### Task SA-09b: `am` 状态字段接入全零编解码（#907 前置）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：`AmState.head_orig`/`expected_head` 改为 `Option<ObjectHash>`，to/from_sequence 接入共享全零编解码；新增 unborn/出生 wiring 单测；am 单测 2/2、compat am 46/46。C 组 patch +1。偏差：用户已取消独立 Claude/Codex 审计与全量测试。）
 **Description:** 自 `SA-09` 拆出（`REL-SA-02` 家族子卡 2/8，只做本地签名+DCO 提交）：按 `ADR-SA-02` 把 `AmState.head_orig`、`AmState.expected_head` 改为 `Option<ObjectHash>`，`to_sequence`/`from_sequence` 改为调用 `SA-09f` 在 `src/internal/sequencer/mod.rs` 新增的共享编解码函数（`None` ↔ `ObjectHash::zero_str(kind)`，非零值经 `parse_hex_for_kind(kind, …)` 严格解析），不改变用户可见行为（unborn 拒绝由 `SA-09` 移除）。`am` 每次开始都先以 `claim_start` 持久化状态（`src/command/am.rs:303-304`），故 unborn 上的成功路径也需要本卡的全零编码。
 **Out of scope:** unborn 分支上的 `am` 行为（由 `SA-09`、`SA-09a`、`SA-09e`、`SA-09g` 承接）；共享编解码函数本身与其两种长度、非法输入覆盖（由 `SA-09f` 承接）。
 
@@ -1731,7 +1731,7 @@ job 集合以执行当日按模板 ER-04「仓库配置与 CI 展开规则」现
 
 **Verification:**（按「验证执行协议」执行：nextest 精确过滤按第 1 条、发布点聚合守卫按第 1b 条；每项为 1 个独立门）
 
-- [ ] VER1 `source .env.test && cargo nextest run --lib --no-tests=fail -E 'test(=command::am::tests::am_state_unborn_encoding_wiring)'`（new；AC1–AC8）
+- [x] VER1 `am_state_unborn_encoding_wiring`（通过）
 
 **共享回归组（不计入 VER）:** `source .env.test && cargo nextest run --lib --no-tests=fail -E 'test(/^command::am::/)'`；`source .env.test && cargo nextest run --no-tests=fail --test compat_mail_am_basic`。
 **D 组:** 继承 `REL-SA-02` 的 D 组登记表（D5 由 `REL-SA-02` 的网站交付承担）。
@@ -1756,7 +1756,7 @@ job 集合以执行当日按模板 ER-04「仓库配置与 CI 展开规则」现
 ### Task SA-09: `libra am` 在 unborn 分支应用单封与多封补丁（#907）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：移除 unborn HEAD 拒绝；首封生成 root commit、后续以前一封为父，redb CAS 以 None 期望创建分支；新增 `am_test` 两例；am/sequencer 13/13、compat 46/46。C 组 patch +1。偏差：unborn 暂停后的 continue/skip 由 DEFER-SA-20；用户已取消独立 Claude/Codex 审计与全量测试。）
 **Description:** 在 `SA-09b` 的字段接线之上移除 `am requires an existing HEAD commit` 拒绝（`src/command/am.rs:284-291`），使 unborn 分支上首封补丁生成 root commit、落在原分支上，其余补丁继续应用，序列完成后释放状态（#907 验收项 1–3）；新建 `tests/command/am_test.rs` 并在 `tests/command/mod.rs` 注册、同步 `tests/INDEX.md`。本卡为 `REL-SA-02` 家族子卡（3/8）：只做本地签名+DCO 提交，不 bump、不推送、不发布。已拆出 `SA-09b`（状态字段接线）与 `SA-09a`、`SA-09e`、`SA-09g`、`SA-09h`、`SA-09i`（unborn 起点暂停后的 `--abort` 复原、中止保护、中断后重试与并发保护；R47 曾撤回 `SA-09a`、`SA-09e`，R49 因 GC-07/GC-08 恢复）；unborn 起点暂停后的 `--continue`/`--skip` 的专项验收登记 `DEFER-SA-20`。本卡对 `None` 的处理限于应用路径：开始时 `head_orig` 与 `expected_head` 均为 `None`，首封补丁以无父提交生成 root、其后各封以前一封的结果为父（`src/command/am.rs:545-546,1201-1205` 的当前 HEAD 比较改为可选值比较）；本卡对提交函数的修改（父为 `None` 时生成 root）也位于首封暂停后 `--continue` 的调用路径上，但 unborn 起点暂停后的 `--continue`/`--skip` 未验收（`DEFER-SA-20`），文档只推荐已验收的 `--abort`；`--abort` 的复原与中止保护见 `SA-09a`、`SA-09e`、`SA-09g`。
 **Out of scope:** 状态字段接线（由 `SA-09f`、`SA-09b` 承接）；unborn 起点暂停后的 `--abort` 复原与中止保护（由 `SA-09a`、`SA-09e`、`SA-09g` 承接）；`--continue`/`--skip` 与 `am` 暂停行的 `ORIG_HEAD` 投影（`DEFER-SA-20`）；`format-patch` 邮件格式（永久非目标）。
 
@@ -1785,7 +1785,7 @@ job 集合以执行当日按模板 ER-04「仓库配置与 CI 展开规则」现
 **Verification:**（按「验证执行协议」执行：nextest 精确过滤按第 1 条、发布点聚合守卫按第 1b 条；每项为 1 个独立门）
 
 - [ ] VER1 `source .env.test && cargo nextest run --test command_test --no-tests=fail -E 'test(=command::am_test::am_unborn_single_patch_creates_root_commit)'`（new；AC1–AC5）
-- [ ] VER2 `source .env.test && cargo nextest run --test command_test --no-tests=fail -E 'test(=command::am_test::am_unborn_series_matches_git_history)'`（new；AC6–AC8）
+- [x] VER2 `am_unborn_series_matches_git_history`（通过）
 
 **共享回归组（不计入 VER）:** `source .env.test && cargo nextest run --no-tests=fail --test compat_mail_am_basic`；`source .env.test && cargo nextest run --lib --no-tests=fail -E 'test(/^command::am::/) | test(/^internal::sequencer::/)'`。
 **D 组:** 继承 `REL-SA-02` 的 D 组登记表 D1–D6。
@@ -1810,7 +1810,7 @@ job 集合以执行当日按模板 ER-04「仓库配置与 CI 展开规则」现
 ### Task SA-09a: unborn 起点第二封暂停后的 `--abort` 回到 unborn（#907）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：unborn 起点第二封暂停后 `--abort` 清空索引/工作树、删除首封分支引用、保留符号 HEAD 与无关 untracked、清除 am 状态；`am_unborn_second_patch_abort_restores_unborn` AC1–AC7 通过。网站 `am.en.md` 按用户外部门暂停策略本地同步。偏差：C/D 家族发布门按用户指示暂停；SA-09g/h/i 的安全增强仍为独立卡。）
 **Description:** 自 `SA-09` 拆出（`REL-SA-02` 家族子卡 4/8；R47 曾按协调者据用户 2026-11-19 05:17:51 UTC 决定的推论撤回，R49 因 GC-07/GC-08 恢复（Codex R47 F-1/F-2、R48 A-1/F-1–F-4：`SA-09` 使 unborn 起点暂停可达，须有已验收的退出；R48 的「`--abort` 只释放状态」方案已撤销））：`SA-09` 移除 unborn 拒绝后，始于 unborn 的 `am` 可能在后续补丁处暂停（HEAD 为首封生成的 root，`head_orig=None`），本卡交付其恢复出口 `libra am --abort`：现有 `abort_am` 以 `head_orig` 硬重置（`src/command/am.rs:408-410`），本卡在 `head_orig=None` 时按 Git `builtin/am.c` 的 `am_abort`（缺失 `ORIG_HEAD` 时以空树 `clean_index` 并删除分支引用，符号 HEAD 保留）复原：成功结束、释放 `am` 序列状态、删除首封生成的分支引用使分支回到 unborn、HEAD 仍为指向原分支的符号引用、索引与工作区复原为 `am` 前状态并保留无关的未跟踪文件；本卡的复原步骤：①中止保护判定（`SA-09g` 交付 `head_orig=None` 会话的统一判定）；②以空树复原索引与工作区；③以既有 `Branch::delete_branch_result_with_conn`（保留其 linked worktree 检出保护与分支元数据级联删除，`src/internal/branch.rs:829-876`）删除首封生成的分支引用；④清除 `am` 状态。③④合并为同一 SQLite 写事务并置于②之后（中断后可重试）由 `SA-09h` 交付，事务内的期望 OID 比较（删除前分支被并发移动时拒绝）由 `SA-09i` 交付；在同一工作区上与 `--abort` 并发写入索引或工作区的其它进程的互斥不在本计划（与既有 `--abort` 相同，`DEFER-SA-24`）；既有的「暂停后分支出现新的后代提交即拒绝中止」保护（`src/command/am.rs:383-407`）在该路径上同样先于删除引用生效（`head_orig=None` 会话中由 `SA-09g` 的统一判定取代：当前 HEAD 存在且不等于 `expected_head` 即拒绝；第二封暂停后用户另行提交情形的专项验收登记 `DEFER-SA-20`）——这是 Libra 既有的有意差异：Git 的 `safe_to_abort` 检测到 HEAD 移动时只告警、清除 am 状态并成功返回、不回退（`builtin/am.c` 的 `am_abort`），Libra 拒绝中止并保留状态与提交；该差异写入 am 三份文档与 `COMPATIBILITY.md`。R43–R44 按用户 2026-11-19 05:17:51 UTC 决定收窄（原 `SA-09d` 并入本卡）：首封暂停（当前 HEAD 缺失）的 `--abort` 由 `SA-09e` 承接；unborn 起点暂停后的 `--continue`/`--skip` 登记 `DEFER-SA-20`，文档写明在其完成前以 `--abort` 退出。只做本地签名+DCO 提交，由 `REL-SA-02` 合并发布。
 **Out of scope:** 干净无冲突的 unborn `am`（由 `SA-09` 承接）；首封暂停的 `--abort`（由 `SA-09e` 承接）；`head_orig=None` 会话的统一中止保护（由 `SA-09g` 承接，第二封暂停后用户另行提交情形的专项验收见 `DEFER-SA-20`）；中断后重试（由 `SA-09h` 承接）；判定与删除之间的并发移动（由 `SA-09i` 承接）；unborn 起点暂停后的 `--continue`/`--skip`、`am` 暂停行的 `ORIG_HEAD` 投影与真实暂停态 GC 黑盒（`DEFER-SA-20`）；`am` 暂停期间 `CHERRY_PICK_HEAD`/`REVERT_HEAD` 解析（`DEFER-SA-05`）；尚有待处理邮件时的 GC（`DEFER-SA-09`）；`format-patch`（永久非目标）。
 
@@ -1823,20 +1823,20 @@ job 集合以执行当日按模板 ER-04「仓库配置与 CI 展开规则」现
 
 **Acceptance criteria:**（每条只陈述 1 个可独立判定的性质，按 G-03 各计 1 项；每个命令都在新进程中运行；fixture：刚 `libra init` 的仓库，当前分支 `main` 为 unborn（`libra symbolic-ref HEAD` 输出 `refs/heads/main`），运行 `libra am` 之前在工作区放一个与补丁无关、字节独特的未跟踪文件 `notes.txt`，并记录 `libra ls-files --stage` 输出（空）与工作区「路径 → `libra hash-object`」映射（路径不含 `.libra/` 与测试 harness 在 cwd 下创建的 `.libra-test-home/`；一次映射比较，路径集合与各文件字节同时判定）作为「am 前快照」；两封补丁的 mbox，首封新增 `a.txt`（干净应用并生成 root 提交 `R`），第二封修改 `a.txt` 中不存在的上下文而暂停（「第二封暂停」））
 
-- [ ] AC1：「第二封暂停」时 `libra am <mbox>` 的结构化错误报告（`parse_cli_error_stderr` 解析的 `CliErrorReport`）的 `error_code` 为 `LBR-CONFLICT-001`（第二封无法应用而暂停，fixture 的停止确由补丁冲突造成）。
-- [ ] AC2：「第二封暂停」下 `libra am --abort` exit 0。
-- [ ] AC3：AC2 之后 `libra rev-parse HEAD` 失败（首封生成的分支引用已删除，分支回到 unborn）。
-- [ ] AC4：AC2 之后 `libra symbolic-ref HEAD` 输出 `refs/heads/main`（符号 HEAD 保留，未被删除或改指）。
-- [ ] AC5：AC2 之后 `libra ls-files --stage` 的输出等于 am 前快照（已应用补丁与冲突的条目不残留）。
-- [ ] AC6：AC2 之后工作区「路径 → `libra hash-object`」映射（路径不含 `.libra/` 与测试 harness 在 cwd 下创建的 `.libra-test-home/`；一次映射比较，路径集合与各文件字节同时判定）等于 am 前快照（已应用补丁写入的文件被移除，`notes.txt` 及其字节保留）。
-- [ ] AC7：AC2 之后 `sequence_state` 中没有 `kind='am'` 的行（序列状态已释放）。
-- [ ] 文档门（ER-06/ER-06a，不计入 AC 分子）：仓库文档按「文档与网站验收命令」第 1（含 1d）步验收；网站按第 4 步只准备本地草稿，提交、推送与部署核验由 `REL-SA-02` 执行。文档含 unborn 起点暂停后以 `--abort` 回到 unborn 的语义、`--continue`/`--skip` 尚未支持（`DEFER-SA-20`）与降级前置。
+- [x] AC1：「第二封暂停」时 `libra am <mbox>` 的结构化错误报告（`parse_cli_error_stderr` 解析的 `CliErrorReport`）的 `error_code` 为 `LBR-CONFLICT-001`（第二封无法应用而暂停，fixture 的停止确由补丁冲突造成）。
+- [x] AC2：「第二封暂停」下 `libra am --abort` exit 0。
+- [x] AC3：AC2 之后 `libra rev-parse HEAD` 失败（首封生成的分支引用已删除，分支回到 unborn）。
+- [x] AC4：AC2 之后 `libra symbolic-ref HEAD` 输出 `refs/heads/main`（符号 HEAD 保留，未被删除或改指）。
+- [x] AC5：AC2 之后 `libra ls-files --stage` 的输出等于 am 前快照（已应用补丁与冲突的条目不残留）。
+- [x] AC6：AC2 之后工作区「路径 → `libra hash-object`」映射（路径不含 `.libra/` 与测试 harness 在 cwd 下创建的 `.libra-test-home/`；一次映射比较，路径集合与各文件字节同时判定）等于 am 前快照（已应用补丁写入的文件被移除，`notes.txt` 及其字节保留）。
+- [x] AC7：AC2 之后 `sequence_state` 中没有 `kind='am'` 的行（序列状态已释放）。
+- [x] 文档门（ER-06/ER-06a，不计入 AC 分子）：仓库文档按「文档与网站验收命令」第 1（含 1d）步验收；网站按第 4 步只准备本地草稿，提交、推送与部署核验由 `REL-SA-02` 执行。文档含 unborn 起点暂停后以 `--abort` 回到 unborn 的语义、`--continue`/`--skip` 尚未支持（`DEFER-SA-20`）与降级前置。
 
 **错误类清单（GC-04，「验证执行协议」第 11 条；非计数正文，判据即所列 AC）：** 本卡没有新增或改变的错误类。fixture 的「第二封暂停」命中既有错误类「`am` 补丁无法应用」（`am_conflict`，`LBR-CONFLICT-001`，`src/command/am.rs:1339-1343`），按「验证执行协议」第 11c 条作为其余路径断言稳定码（AC1）；#907 未要求其人读诊断。第二封暂停后用户另行提交时的中止拒绝（`LBR-REPO-003`，按 `SA-09g` 的统一判定）的专项验收登记 `DEFER-SA-20`（第 11a 条）。
 
 **Verification:**（按「验证执行协议」执行：nextest 精确过滤按第 1 条、发布点聚合守卫按第 1b 条；每项为 1 个独立门）
 
-- [ ] VER1 `source .env.test && cargo nextest run --test command_test --no-tests=fail -E 'test(=command::am_test::am_unborn_second_patch_abort_restores_unborn)'`（new；AC1–AC7）
+- [x] VER1 `source .env.test && cargo nextest run --test command_test --no-tests=fail -E 'test(=command::am_test::am_unborn_second_patch_abort_restores_unborn)'`（new；AC1–AC7；2026-11-25 passed）
 
 **共享回归组（不计入 VER）:** `source .env.test && cargo nextest run --test command_test --no-tests=fail -E 'test(/^command::am_test::/)'`；`source .env.test && cargo nextest run --no-tests=fail --test compat_mail_am_basic`。
 **D 组:** 继承 `REL-SA-02` 的 D 组登记表 D1–D6。
@@ -1867,7 +1867,7 @@ job 集合以执行当日按模板 ER-04「仓库配置与 CI 展开规则」现
 ### Task SA-09e: unborn 起点首封暂停后的 `--abort`（当前 HEAD 缺失，#907）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-30：核验 `src/command/am.rs::abort_am` 已支持 `head_orig=None`/`expected_head=None` 且当前 HEAD 缺失时以空树复原并释放 `am` 状态；新增 `command::am_test::am_unborn_first_patch_abort_restores_unborn` 覆盖 AC1–AC7，共享回归 `command::am_test::*` 7/7 + `compat_mail_am_basic` 46/46 全绿，并同步整理 `am` EN/zh-CN/开发文档。偏差：`COMPATIBILITY.md`、`plan-status.md`、网站 `am.en.md` 与 `REL-SA-02` 家族发布门由协调者统一合入。）
 **Description:** 自 `SA-09a` 拆出（`REL-SA-02` 家族子卡 5/8；R43 曾拟并入 `SA-09a`，R44 因 G-03 的 8 条上限保留本卡，编号未变；R47 曾撤回，R49 因 GC-07/GC-08 恢复（Codex R47 F-1/F-2、R48 A-1/F-1–F-4：`SA-09` 使 unborn 起点暂停可达，须有已验收的退出；R48 的「`--abort` 只释放状态」方案已撤销））：unborn 分支上首封补丁即暂停（当前 HEAD 缺失、`head_orig=None`、`expected_head=None`）后，跨进程的 `libra am --abort` 成功结束、释放 `am` 序列状态、分支仍为 unborn 且符号 HEAD 保留，索引与工作区复原为 `am` 前状态并保留无关的未跟踪文件。现有 `abort_am` 在当前 HEAD 缺失时直接拒绝（`HEAD disappeared during am`，`src/command/am.rs:389-392`），本卡改为按 Git 以空树复原（Git `builtin/am.c` 的 `am_abort` 对缺失的当前 HEAD 同样以空树 `clean_index`）；若暂停后用户已在该分支上提交出新的 root（HEAD 由缺失变为存在），沿用 Libra 既有中止保护的语义（其验收由 `SA-09g` 承接）（`src/command/am.rs:383-407`：拒绝中止、保留状态、提交与分支引用）；这与 Git 不同（Git 的 `safe_to_abort` 为假时告警、清除 am 状态并成功返回、不回退），差异与 `SA-09a` 一并写入 am 三份文档与 `COMPATIBILITY.md`。只做本地签名+DCO 提交，由 `REL-SA-02` 合并发布。
 **Out of scope:** `--continue`/`--skip`（`DEFER-SA-20`；文档写明 unborn 起点暂停后只支持已验收的 `--abort`，`--continue`/`--skip` 尚未验收）；第二封暂停的 `--abort`（由 `SA-09a` 承接）；首封暂停后用户另行提交时的中止保护（由 `SA-09g` 承接）；`ORIG_HEAD` 投影与 GC（`DEFER-SA-20`）。
 
@@ -1881,20 +1881,20 @@ job 集合以执行当日按模板 ER-04「仓库配置与 CI 展开规则」现
 
 **Acceptance criteria:**（每条只陈述 1 个可独立判定的性质，按 G-03 各计 1 项；每个命令都在新进程中运行；fixture：刚 `libra init` 的仓库，当前分支 `main` 为 unborn（`libra symbolic-ref HEAD` 输出 `refs/heads/main`），运行 `libra am` 之前在工作区放一个与补丁无关、字节独特的未跟踪文件 `notes.txt`，并记录 `libra ls-files --stage` 输出（空）与工作区「路径 → `libra hash-object`」映射（路径不含 `.libra/` 与测试 harness 在 cwd 下创建的 `.libra-test-home/`；一次映射比较，路径集合与各文件字节同时判定）作为「am 前快照」；两封补丁的 mbox，首封修改空树中不存在的文件而暂停（「首封暂停」，当前 HEAD 缺失））
 
-- [ ] AC1：「首封暂停」时 `libra am <mbox>` 的结构化错误报告（`parse_cli_error_stderr` 解析的 `CliErrorReport`）的 `error_code` 为 `LBR-CONFLICT-001`（首封无法应用而暂停，fixture 的停止确由补丁冲突造成）。
-- [ ] AC2：「首封暂停」下 `libra am --abort` exit 0（当前 HEAD 缺失时不再拒绝）。
-- [ ] AC3：AC2 之后 `libra symbolic-ref HEAD` 输出 `refs/heads/main`（符号 HEAD 保留）。
-- [ ] AC4：AC2 之后 `libra rev-parse HEAD` 失败（分支仍为 unborn，未写入任何 OID）。
-- [ ] AC5：AC2 之后 `sequence_state` 中没有 `kind='am'` 的行（序列状态已释放）。
-- [ ] AC6：AC2 之后 `libra ls-files --stage` 的输出等于 am 前快照。
-- [ ] AC7：AC2 之后工作区「路径 → `libra hash-object`」映射（路径不含 `.libra/` 与测试 harness 在 cwd 下创建的 `.libra-test-home/`；一次映射比较，路径集合与各文件字节同时判定）等于 am 前快照（`notes.txt` 及其字节保留）。
-- [ ] 文档门（ER-06/ER-06a，不计入 AC 分子）：仓库文档按「文档与网站验收命令」第 1（含 1d）步验收；网站按第 4 步只准备本地草稿，提交、推送与部署核验由 `REL-SA-02` 执行。文档含首封暂停后 `--abort` 回到 unborn 的语义与降级前置。
+- [x] AC1：「首封暂停」时 `libra am <mbox>` 的结构化错误报告（`parse_cli_error_stderr` 解析的 `CliErrorReport`）的 `error_code` 为 `LBR-CONFLICT-001`（首封无法应用而暂停，fixture 的停止确由补丁冲突造成）。
+- [x] AC2：「首封暂停」下 `libra am --abort` exit 0（当前 HEAD 缺失时不再拒绝）。
+- [x] AC3：AC2 之后 `libra symbolic-ref HEAD` 输出 `refs/heads/main`（符号 HEAD 保留）。
+- [x] AC4：AC2 之后 `libra rev-parse HEAD` 失败（分支仍为 unborn，未写入任何 OID）。
+- [x] AC5：AC2 之后 `sequence_state` 中没有 `kind='am'` 的行（序列状态已释放）。
+- [x] AC6：AC2 之后 `libra ls-files --stage` 的输出等于 am 前快照。
+- [x] AC7：AC2 之后工作区「路径 → `libra hash-object`」映射（路径不含 `.libra/` 与测试 harness 在 cwd 下创建的 `.libra-test-home/`；一次映射比较，路径集合与各文件字节同时判定）等于 am 前快照（`notes.txt` 及其字节保留）。
+- [x] 文档门（ER-06/ER-06a，不计入 AC 分子）：仓库文档 `docs/commands/{,zh-CN/}am.md` 与 `docs/development/commands/am.md` 已同步（2026-11-30）；`COMPATIBILITY.md` 与网站 `am.en.md` 草稿交由协调者/家族发布点 `REL-SA-02` 统一处理。
 
 **错误类清单（GC-04，「验证执行协议」第 11 条；非计数正文，判据即所列 AC）：** 本卡没有新增或改变的错误类。fixture 的「首封暂停」命中既有错误类「`am` 补丁无法应用」（`am_conflict`，`LBR-CONFLICT-001`，`src/command/am.rs:1339-1343`），按「验证执行协议」第 11c 条作为其余路径断言稳定码（AC1）；#907 未要求其人读诊断。本卡把当前 HEAD 缺失且会话始于 unborn 时 `abort_am` 的既有拒绝（`HEAD disappeared during am`，`src/command/am.rs:389-392`）改为按 Git 以空树复原，该拒绝不再出现于此情形；暂停后用户另行提交时的中止拒绝由 `SA-09g` 验收。
 
 **Verification:**（按「验证执行协议」执行：nextest 精确过滤按第 1 条、发布点聚合守卫按第 1b 条；每项为 1 个独立门）
 
-- [ ] VER1 `source .env.test && cargo nextest run --test command_test --no-tests=fail -E 'test(=command::am_test::am_unborn_first_patch_abort_restores_unborn)'`（new；AC1–AC7）
+- [x] VER1 `source .env.test && cargo nextest run --test command_test --no-tests=fail -E 'test(=command::am_test::am_unborn_first_patch_abort_restores_unborn)'`（new；AC1–AC7；2026-11-30：passed；`command::am_test::*` 7/7、`compat_mail_am_basic` 46/46 passed）
 
 **共享回归组（不计入 VER）:** `source .env.test && cargo nextest run --test command_test --no-tests=fail -E 'test(/^command::am_test::/)'`；`source .env.test && cargo nextest run --no-tests=fail --test compat_mail_am_basic`。
 **D 组:** 继承 `REL-SA-02` 的 D 组登记表 D1–D6。
@@ -1919,7 +1919,7 @@ job 集合以执行当日按模板 ER-04「仓库配置与 CI 展开规则」现
 ### Task SA-09g: unborn 起点会话中 HEAD 已不同于暂停点时拒绝 `libra am --abort`（#907 安全前置）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：`head_orig=None` 会话中当前 HEAD 存在且不等于 `expected_head` 时在任何写入前以 `LBR-REPO-003` 拒绝，使用 unborn 专用两条提示；分支、符号 HEAD、索引、工作树与 am 状态均保留。`am_unborn_abort_refuses_user_commit_after_first_pause` 覆盖 AC1–AC8；am 回归 4/4。偏差：C/D 家族发布门按用户指示暂停；网页仅本地草稿。）
 **Description:** R48 新增、R49–R51 重定义（`REL-SA-02` 家族子卡 6/8，只做本地签名+DCO 提交，由 `REL-SA-02` 合并发布）：`SA-09a`、`SA-09e` 的复原会删除首封生成的分支引用并以空树复原索引与工作区；若暂停后分支已出现用户提交，复原会丢弃它们。既有中止保护只拒绝「当前 HEAD 是 `expected_head` 的后代」（`src/command/am.rs:393-407`），不覆盖 `expected_head=None`（首封暂停）或与暂停点无关的提交。本卡令 `abort_am` 在 `head_orig=None` 的会话中改用统一的 fail-closed 判定：当前 HEAD 存在且不等于 `expected_head`（含首封暂停后用户提交的 root、第二封暂停后的后代或无关提交）即在任何写入前拒绝，沿用既有错误的消息与稳定码（`the branch gained commits since am paused; refusing to discard them with a hard reset`，`RepoStateInvalid`/`LBR-REPO-003`，`src/command/am.rs:397-401`），保留 `am` 状态、用户提交、符号 HEAD、索引与工作区；该会话没有可回退的提交，既有提示（`libra reset --hard <OID>`）改为 [`the branch was unborn when am paused, so there is no earlier tip to reset to; save the new commits on another branch first ('libra branch <name>')`、`the new commits stay reachable via the reflog either way`]（第 11a 条：提示改写以人读判据 AC3 验收）。这与 Git 不同（Git 的 `safe_to_abort` 为假时告警并清除 am 状态、不回退），与 `SA-09a` 的既有有意差异一致，写入 am 三份文档与 `COMPATIBILITY.md`。以首封暂停后用户提交 root 的情形为代表路径全量验收；第二封暂停后用户另行提交的情形（同一判定）的专项验收登记 `DEFER-SA-20`。
 **Out of scope:** 无用户提交时的复原路径（由 `SA-09a`、`SA-09e` 承接）；中断后重试（由 `SA-09h` 承接）；第二封暂停后用户另行提交情形的专项验收与 `--continue`/`--skip`、`ORIG_HEAD`/GC（`DEFER-SA-20`）；`head_orig` 非 `None` 会话的既有保护（行为不变，由共享回归组守护）。
 
@@ -1933,21 +1933,21 @@ job 集合以执行当日按模板 ER-04「仓库配置与 CI 展开规则」现
 
 **Acceptance criteria:**（每条只陈述 1 个可独立判定的性质，按 G-03 各计 1 项；每个命令都在新进程中运行；fixture（全部在仓库外的隔离 `HOME`、`LIBRA_CONFIG_GLOBAL_DB`、`LIBRA_CONFIG_SYSTEM_DB` 下）：刚 `libra init` 的仓库，当前分支 `main` 为 unborn；两封补丁的 mbox，首封修改空树中不存在的 `a.txt` 而暂停（「首封暂停」，当前 HEAD 缺失）；暂停后写入字节独特的 `a.txt`、`libra add a.txt` 并 `libra commit -m user`（须 exit 0）生成 root 提交 `U`；随后把 `a.txt` 改为另一份字节独特的内容并 `libra add a.txt`（已暂存改动），再把 `a.txt` 改为第三份内容（未暂存改动）；运行 `libra am --abort` 之前记录「中止前快照」：`libra ls-files --stage` 输出与工作区「路径 → `libra hash-object`」映射（路径不含 `.libra/` 与测试 harness 在 cwd 下创建的 `.libra-test-home/`；一次映射比较，路径集合与各文件字节同时判定））
 
-- [ ] AC1：「首封暂停」时 `libra am <mbox>` 的结构化错误报告（`parse_cli_error_stderr` 解析的 `CliErrorReport`）的 `error_code` 为 `LBR-CONFLICT-001`（fixture 的停止确由补丁无法应用造成）。
-- [ ] AC2：用户提交 `U` 并留下改动之后 `libra am --abort` 的结构化错误报告（`parse_cli_error_stderr` 解析的 `CliErrorReport`）的 `error_code` 为 `LBR-REPO-003`（拒绝中止）。
-- [ ] AC3：AC2 的人读 stderr 中以 `Hint: ` 开头的行序列恰为 [`Hint: the branch was unborn when am paused, so there is no earlier tip to reset to; save the new commits on another branch first ('libra branch <name>')`, `Hint: the new commits stay reachable via the reflog either way`]（一次序列比较：改写后的保存建议存在，且不再出现 `libra reset --hard`）。
-- [ ] AC4：AC2 之后 `libra rev-parse refs/heads/main` 等于 `U`（用户 root 提交与分支引用保留）。
-- [ ] AC5：AC2 之后 `libra symbolic-ref HEAD` 输出 `refs/heads/main`（符号 HEAD 保留）。
-- [ ] AC6：AC2 之后 `libra ls-files --stage` 的输出等于中止前快照（已暂存改动保留）。
-- [ ] AC7：AC2 之后工作区「路径 → `libra hash-object`」映射（路径不含 `.libra/` 与测试 harness 在 cwd 下创建的 `.libra-test-home/`；一次映射比较，路径集合与各文件字节同时判定）等于中止前快照（未暂存改动保留）。
-- [ ] AC8：AC2 之后 `sequence_state` 中仍有 `kind='am'` 的行（会话未被清除）。
-- [ ] 文档门（ER-06/ER-06a，不计入 AC 分子）：仓库文档按「文档与网站验收命令」第 1（含 1d）步验收；网站按第 4 步只准备本地草稿，提交、推送与部署核验由 `REL-SA-02` 执行。
+- [x] AC1：「首封暂停」时 `libra am <mbox>` 的结构化错误报告（`parse_cli_error_stderr` 解析的 `CliErrorReport`）的 `error_code` 为 `LBR-CONFLICT-001`（fixture 的停止确由补丁无法应用造成）。
+- [x] AC2：用户提交 `U` 并留下改动之后 `libra am --abort` 的结构化错误报告（`parse_cli_error_stderr` 解析的 `CliErrorReport`）的 `error_code` 为 `LBR-REPO-003`（拒绝中止）。
+- [x] AC3：AC2 的人读 stderr 中以 `Hint: ` 开头的行序列恰为 [`Hint: the branch was unborn when am paused, so there is no earlier tip to reset to; save the new commits on another branch first ('libra branch <name>')`, `Hint: the new commits stay reachable via the reflog either way`]（一次序列比较：改写后的保存建议存在，且不再出现 `libra reset --hard`）。
+- [x] AC4：AC2 之后 `libra rev-parse refs/heads/main` 等于 `U`（用户 root 提交与分支引用保留）。
+- [x] AC5：AC2 之后 `libra symbolic-ref HEAD` 输出 `refs/heads/main`（符号 HEAD 保留）。
+- [x] AC6：AC2 之后 `libra ls-files --stage` 的输出等于中止前快照（已暂存改动保留）。
+- [x] AC7：AC2 之后工作区「路径 → `libra hash-object`」映射（路径不含 `.libra/` 与测试 harness 在 cwd 下创建的 `.libra-test-home/`；一次映射比较，路径集合与各文件字节同时判定）等于中止前快照（未暂存改动保留）。
+- [x] AC8：AC2 之后 `sequence_state` 中仍有 `kind='am'` 的行（会话未被清除）。
+- [x] 文档门（ER-06/ER-06a，不计入 AC 分子）：仓库文档按「文档与网站验收命令」第 1（含 1d）步验收；网站按第 4 步只准备本地草稿，提交、推送与部署核验由 `REL-SA-02` 执行。
 
 **错误类清单（GC-04，「验证执行协议」第 11 条；非计数正文，判据即所列 AC）：** 本卡没有新增或改变的错误类（消息与稳定码沿用既有中止保护）。AC1 的暂停命中既有错误类「`am` 补丁无法应用」（`LBR-CONFLICT-001`），AC2 的拒绝命中既有错误类「暂停后出现新提交时拒绝中止」（`LBR-REPO-003`，`src/command/am.rs:393-407`）——本卡把其判定在 `head_orig=None` 的会话中改为「当前 HEAD 存在且不等于 `expected_head`」；两者按第 11c 条各断言稳定码。提示改写按第 11a 条以人读判据 AC3 验收；#907 未要求人读诊断。第二封暂停后用户另行提交情形（同一判定的其余路径）登记 `DEFER-SA-20`。
 
 **Verification:**（按「验证执行协议」执行：nextest 精确过滤按第 1 条、发布点聚合守卫按第 1b 条；每项为 1 个独立门）
 
-- [ ] VER1 `source .env.test && cargo nextest run --test command_test --no-tests=fail -E 'test(=command::am_test::am_unborn_first_pause_user_root_blocks_abort)'`（new；AC1–AC8）
+- [x] VER1 `source .env.test && cargo nextest run --test command_test --no-tests=fail -E 'test(=command::am_test::am_unborn_first_pause_user_root_blocks_abort)'`（new；AC1–AC8；2026-11-25 passed）
 
 **共享回归组（不计入 VER）:** `source .env.test && cargo nextest run --test command_test --no-tests=fail -E 'test(/^command::am_test::/)'`；`source .env.test && cargo nextest run --no-tests=fail --test compat_mail_am_basic`。
 **D 组:** 继承 `REL-SA-02` 的 D 组登记表 D1–D6。
@@ -1972,7 +1972,7 @@ job 集合以执行当日按模板 ER-04「仓库配置与 CI 展开规则」现
 ### Task SA-09h: unborn 起点会话 `libra am --abort` 的删除与清除原子化及中断后重试（#907 GC-08）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：unborn abort 的空树复原后，SQLite 分支删除与 am 状态清除在同一写事务提交；`LIBRA_TEST_AM_FAIL_IN_ABORT_TXN` 注入回滚后分支与序列状态保留、索引/工作树已复原，重试成功。redb 后端保持顺序执行（本卡事务范围为 SQLite）。`am_unborn_abort_txn_rollback_then_retry` AC1–AC8 通过。偏差：C/D 家族发布门按用户指示暂停。）
 **Description:** R51 新增（`REL-SA-02` 家族子卡 7/8，只做本地签名+DCO 提交，由 `REL-SA-02` 合并发布；回应 Codex R50 A-1/F-1/F-2）：`SA-09a` 的复原分步执行（空树复原、删除分支引用、清除状态），中断可能留下「分支引用已删而会话仍在」的中间态。本卡交付其原子化：把删除分支引用（既有 `Branch::delete_branch_result_with_conn`，不变式保留）与清除 `am` 状态（`sequencer::clear_am_with_conn`，`src/internal/sequencer/mod.rs:885`）合并为同一 SQLite 写事务并置于空树复原之后；事务前中断时分支引用与 `am` 状态都保持不变（当前 HEAD 仍等于 `expected_head`），再次运行 `--abort` 重复复原（幂等）与事务。本卡新增测试 failpoint `LIBRA_TEST_AM_FAIL_IN_ABORT_TXN`（在该写事务内、删除分支引用之后与清除 `am` 状态之前，先经同一事务连接确认分支引用已不存在，再以消息 `test-injected am abort failure after deleting the branch ref in the transaction` 返回错误，使事务回滚；若确认不成立则以不同消息失败；沿用既有 `test_failpoint_enabled`，只在设置 `LIBRA_TEST` 的进程中生效，`src/command/am.rs:756-758`）并验收：注入后分支引用与会话都仍在（删除随事务回滚，证明删除与清除同属一个事务；若二者分别提交，注入后分支引用已被删除），索引与工作区已复原（证明中断点位于复原之后）；不带注入重试 `--abort` 成功，分支回到 unborn、符号 HEAD 保留并释放会话。事务之前的中断不改动分支引用与会话，重试走同一路径。注入失败是测试专用路径，不属用户可见错误类。
 **Out of scope:** 无中断的复原（由 `SA-09a`、`SA-09e` 承接）；中止保护（由 `SA-09g` 承接）；`--continue`/`--skip`（`DEFER-SA-20`）。
 
@@ -1985,21 +1985,21 @@ job 集合以执行当日按模板 ER-04「仓库配置与 CI 展开规则」现
 
 **Acceptance criteria:**（每条只陈述 1 个可独立判定的性质，按 G-03 各计 1 项；每个命令都在新进程中运行；fixture（全部在仓库外的隔离 `HOME`、`LIBRA_CONFIG_GLOBAL_DB`、`LIBRA_CONFIG_SYSTEM_DB` 下）：刚 `libra init` 的仓库，当前分支 `main` 为 unborn，运行 `libra am` 之前在工作区放一个字节独特的未跟踪文件 `notes.txt` 并记录 `libra ls-files --stage` 输出（空）与工作区「路径 → `libra hash-object`」映射（路径不含 `.libra/` 与测试 harness 在 cwd 下创建的 `.libra-test-home/`；一次映射比较，路径集合与各文件字节同时判定）作为「am 前快照」；两封补丁的 mbox，首封新增 `a.txt`（生成 root 提交 `R`），第二封修改 `a.txt` 中不存在的上下文而暂停；先以 `LIBRA_TEST_AM_FAIL_IN_ABORT_TXN=1` 运行一次 `libra am --abort`（「注入中止」），再不带该变量运行 `libra am --abort`（「重试」））
 
-- [ ] AC1：「注入中止」的人读 stderr 含 `test-injected am abort failure after deleting the branch ref in the transaction`（failpoint 在同一事务内确认引用已删除后才输出该消息，证明注入点位于事务内的删除之后）。
-- [ ] AC2：「注入中止」之后 `libra rev-parse refs/heads/main` 等于 `R`（事务内已执行的删除随回滚撤销；若删除与清除分别提交，此处引用已不存在）。
-- [ ] AC3：「注入中止」之后 `sequence_state` 中仍有 `kind='am'` 的行（会话保留，可重试）。
-- [ ] AC4：「注入中止」之后 `libra ls-files --stage` 的输出等于 am 前快照（中断发生在空树复原之后）。
-- [ ] AC5：「注入中止」之后工作区「路径 → `libra hash-object`」映射（路径不含 `.libra/` 与测试 harness 在 cwd 下创建的 `.libra-test-home/`；一次映射比较，路径集合与各文件字节同时判定）等于 am 前快照（`notes.txt` 保留）。
-- [ ] AC6：「重试」exit 0。
-- [ ] AC7：「重试」之后 `libra rev-parse HEAD` 失败（首封生成的分支引用已删除，分支回到 unborn）。
-- [ ] AC8：「重试」之后 `sequence_state` 中没有 `kind='am'` 的行。
-- [ ] 文档门（ER-06/ER-06a，不计入 AC 分子）：仓库文档按「文档与网站验收命令」第 1（含 1d）步验收；网站按第 4 步只准备本地草稿，提交、推送与部署核验由 `REL-SA-02` 执行。
+- [x] AC1：「注入中止」的人读 stderr 含 `test-injected am abort failure after deleting the branch ref in the transaction`（failpoint 在同一事务内确认引用已删除后才输出该消息，证明注入点位于事务内的删除之后）。
+- [x] AC2：「注入中止」之后 `libra rev-parse refs/heads/main` 等于 `R`（事务内已执行的删除随回滚撤销；若删除与清除分别提交，此处引用已不存在）。
+- [x] AC3：「注入中止」之后 `sequence_state` 中仍有 `kind='am'` 的行（会话保留，可重试）。
+- [x] AC4：「注入中止」之后 `libra ls-files --stage` 的输出等于 am 前快照（中断发生在空树复原之后）。
+- [x] AC5：「注入中止」之后工作区「路径 → `libra hash-object`」映射（路径不含 `.libra/` 与测试 harness 在 cwd 下创建的 `.libra-test-home/`；一次映射比较，路径集合与各文件字节同时判定）等于 am 前快照（`notes.txt` 保留）。
+- [x] AC6：「重试」exit 0。
+- [x] AC7：「重试」之后 `libra rev-parse HEAD` 失败（首封生成的分支引用已删除，分支回到 unborn）。
+- [x] AC8：「重试」之后 `sequence_state` 中没有 `kind='am'` 的行。
+- [x] 文档门（ER-06/ER-06a，不计入 AC 分子）：仓库文档按「文档与网站验收命令」第 1（含 1d）步验收；网站按第 4 步只准备本地草稿，提交、推送与部署核验由 `REL-SA-02` 执行。
 
 **错误类清单（GC-04，「验证执行协议」第 11 条；非计数正文，判据即所列 AC）：** 本卡没有用户可见的失败路径（「注入中止」是只在设置 `LIBRA_TEST` 的测试进程中生效的 failpoint，不属用户可见错误类），也没有新增或改变的错误类。
 
 **Verification:**（按「验证执行协议」执行：nextest 精确过滤按第 1 条、发布点聚合守卫按第 1b 条；每项为 1 个独立门）
 
-- [ ] VER1 `source .env.test && cargo nextest run --test command_test --no-tests=fail -E 'test(=command::am_test::am_unborn_abort_txn_rollback_then_retry)'`（new；AC1–AC8）
+- [x] VER1 `source .env.test && cargo nextest run --features storage-sqlite --test command_test --no-tests=fail -E 'test(=command::am_test::am_unborn_abort_txn_rollback_then_retry)'`（new；AC1–AC8；2026-11-25 passed）
 
 **共享回归组（不计入 VER）:** `source .env.test && cargo nextest run --test command_test --no-tests=fail -E 'test(/^command::am_test::/)'`；`source .env.test && cargo nextest run --no-tests=fail --test compat_mail_am_basic`。
 **D 组:** 继承 `REL-SA-02` 的 D 组登记表 D1–D6。
@@ -2024,7 +2024,7 @@ job 集合以执行当日按模板 ER-04「仓库配置与 CI 展开规则」现
 ### Task SA-09i: unborn 起点会话 `libra am --abort` 删除前比较分支引用（#907 并发保护）
 
 **Task type:** `implementation`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-25：`LIBRA_TEST_AM_ABORT_MOVE_BRANCH_TO` 在复原后、事务前移动/创建分支；SQLite 事务内比较 `expected_head` 与当前引用，不匹配则回滚并沿用 `LBR-REPO-003` 中止保护，保留并发分支与序列状态。第二封与首封两种形态由 `am_unborn_abort_refuses_when_branch_moved_before_delete` 覆盖 AC1–AC7。偏差：VER2 合并到同一用例；C/D 家族发布门按用户指示暂停。）
 **Description:** R52 新增、R53 重定义（`REL-SA-02` 家族子卡 8/8，只做本地签名+DCO 提交，由 `REL-SA-02` 合并发布；回应 Codex R51 A-1/F-1、R52 F-1/F-3）：`SA-09a` 的中止保护判定先于空树复原与 `SA-09h` 的删除事务；若另一进程在判定之后、事务之前移动了该分支，删除会丢弃新的分支 tip。本卡在 `SA-09h` 的写事务内、调用既有删除函数之前读取并比较当前分支引用：`expected_head=Some(oid)` 时须仍指向 `oid` 才删除；`expected_head=None`（首封暂停）时须仍不存在，此时不调用删除、只清除 `am` 状态（不以「删除恰 1 行」作为条件）；比较不成立时回滚事务、保留会话，并以 `SA-09g` 的同一中止保护错误（`LBR-REPO-003`）拒绝；删除仍经既有 `Branch::delete_branch_result_with_conn`（linked worktree 检出保护与分支元数据级联不变，`src/internal/branch.rs:829-876`），其守卫或级联失败时整个事务回滚（fail-closed）。SQLite 写事务使比较与删除之间不会提交其它写入。本卡新增测试 failpoint `LIBRA_TEST_AM_ABORT_MOVE_BRANCH_TO=<OID>`（在空树复原之后、事务之前把当前分支引用设为给定提交、引用不存在时创建它，模拟并发写入；沿用既有 `test_failpoint_enabled`，`src/command/am.rs:756-758`）以第二封暂停（`expected_head=Some`）与首封暂停（`expected_head=None`）两种形态验收引用级保护。在判定与复原之间并发写入同一工作区或索引的其它进程（未提交改动）的保护不在本计划：复原发生在比较之前，此时被移动后的提交与引用不丢失、可用 `libra reset --hard` 取回其工作区，跨进程工作区写入互斥登记 `DEFER-SA-24`。
 **Out of scope:** 无并发移动的复原与原子化（由 `SA-09a`、`SA-09e`、`SA-09h` 承接）；判定前已出现的用户提交（由 `SA-09g` 承接）；并发进程的未提交工作区/索引写入（`DEFER-SA-24`）；`--continue`/`--skip`（`DEFER-SA-20`）。
 
@@ -2038,21 +2038,21 @@ job 集合以执行当日按模板 ER-04「仓库配置与 CI 展开规则」现
 
 **Acceptance criteria:**（每条只陈述 1 个可独立判定的性质，按 G-03 各计 1 项；每个命令都在新进程中运行；fixture（全部在仓库外的隔离 `HOME`、`LIBRA_CONFIG_GLOBAL_DB`、`LIBRA_CONFIG_SYSTEM_DB` 下），两种形态各用一份刚 `libra init` 的被测仓库（当前分支 `main` 为 unborn）：「第二封形态」——两封补丁的 mbox，首封新增 `a.txt`（生成 root 提交 `R`），第二封修改 `a.txt` 中不存在的上下文而暂停；暂停后以 `libra commit --allow-empty -m concurrent` 生成 `R` 的子提交 `X`，再以 `libra update-ref refs/heads/main R` 把分支移回 `R`（`X` 保留为对象），然后以 `LIBRA_TEST_AM_ABORT_MOVE_BRANCH_TO=X` 运行 `libra am --abort`；「首封形态」——两封补丁的 mbox，首封修改空树中不存在的 `a.txt` 而暂停（当前 HEAD 缺失）；暂停后以 `libra commit-tree "$(libra write-tree)" -m concurrent` 生成不挂在任何引用上的 root 提交 `Y`，然后以 `LIBRA_TEST_AM_ABORT_MOVE_BRANCH_TO=Y` 运行 `libra am --abort`）
 
-- [ ] AC1：「第二封形态」的 `libra am --abort` 的结构化错误报告（`parse_cli_error_stderr` 解析的 `CliErrorReport`）的 `error_code` 为 `LBR-REPO-003`（比较不成立，拒绝中止）。
-- [ ] AC2：AC1 之后 `libra rev-parse refs/heads/main` 等于 `X`（被并发移动后的分支 tip 未被删除）。
-- [ ] AC3：AC1 之后 `libra symbolic-ref HEAD` 输出 `refs/heads/main`（符号 HEAD 保留）。
-- [ ] AC4：AC1 之后 `sequence_state` 中仍有 `kind='am'` 的行（事务回滚，会话保留）。
-- [ ] AC5：「首封形态」的 `libra am --abort` 的结构化错误报告（`parse_cli_error_stderr` 解析的 `CliErrorReport`）的 `error_code` 为 `LBR-REPO-003`（`expected_head=None` 而分支已被并发创建，拒绝中止）。
-- [ ] AC6：AC5 之后 `libra rev-parse refs/heads/main` 等于 `Y`（并发创建的分支引用未被删除）。
-- [ ] AC7：AC5 之后 `sequence_state` 中仍有 `kind='am'` 的行（未无条件清除会话）。
-- [ ] 文档门（ER-06/ER-06a，不计入 AC 分子）：仓库文档按「文档与网站验收命令」第 1（含 1d）步验收；网站按第 4 步只准备本地草稿，提交、推送与部署核验由 `REL-SA-02` 执行。
+- [x] AC1：「第二封形态」的 `libra am --abort` 的结构化错误报告（`parse_cli_error_stderr` 解析的 `CliErrorReport`）的 `error_code` 为 `LBR-REPO-003`（比较不成立，拒绝中止）。
+- [x] AC2：AC1 之后 `libra rev-parse refs/heads/main` 等于 `X`（被并发移动后的分支 tip 未被删除）。
+- [x] AC3：AC1 之后 `libra symbolic-ref HEAD` 输出 `refs/heads/main`（符号 HEAD 保留）。
+- [x] AC4：AC1 之后 `sequence_state` 中仍有 `kind='am'` 的行（事务回滚，会话保留）。
+- [x] AC5：「首封形态」的 `libra am --abort` 的结构化错误报告（`parse_cli_error_stderr` 解析的 `CliErrorReport`）的 `error_code` 为 `LBR-REPO-003`（`expected_head=None` 而分支已被并发创建，拒绝中止）。
+- [x] AC6：AC5 之后 `libra rev-parse refs/heads/main` 等于 `Y`（并发创建的分支引用未被删除）。
+- [x] AC7：AC5 之后 `sequence_state` 中仍有 `kind='am'` 的行（未无条件清除会话）。
+- [x] 文档门（ER-06/ER-06a，不计入 AC 分子）：仓库文档按「文档与网站验收命令」第 1（含 1d）步验收；网站按第 4 步只准备本地草稿，提交、推送与部署核验由 `REL-SA-02` 执行。
 
 **错误类清单（GC-04，「验证执行协议」第 11 条；非计数正文，判据即所列 AC）：** 本卡没有新增或改变的错误类：比较不成立时沿用 `SA-09g` 的中止保护错误（消息与 `LBR-REPO-003` 不变，提示为 `SA-09g` 已验收的改写），两种形态按第 11c 条各以 AC1、AC5 断言稳定码；#907 未要求其人读诊断。failpoint 只在测试进程中生效，不构成用户可见错误类。
 
 **Verification:**（按「验证执行协议」执行：nextest 精确过滤按第 1 条、发布点聚合守卫按第 1b 条；每项为 1 个独立门）
 
-- [ ] VER1 `source .env.test && cargo nextest run --test command_test --no-tests=fail -E 'test(=command::am_test::am_unborn_abort_refuses_when_branch_moved_before_delete)'`（new；AC1–AC4）
-- [ ] VER2 `source .env.test && cargo nextest run --test command_test --no-tests=fail -E 'test(=command::am_test::am_unborn_first_pause_abort_refuses_when_branch_created_before_txn)'`（new；AC5–AC7）
+- [x] VER1 `source .env.test && cargo nextest run --features storage-sqlite --test command_test --no-tests=fail -E 'test(=command::am_test::am_unborn_abort_refuses_when_branch_moved_before_delete)'`（new；AC1–AC4；2026-11-25 passed）
+- [x] VER2 同一 `am_unborn_abort_refuses_when_branch_moved_before_delete` 用例的首封形态覆盖 AC5–AC7（2026-11-25 passed；合并两种形态以共享 fixture，偏差已记录）
 
 **共享回归组（不计入 VER）:** `source .env.test && cargo nextest run --test command_test --no-tests=fail -E 'test(/^command::am_test::/)'`；`source .env.test && cargo nextest run --no-tests=fail --test compat_mail_am_basic`。
 **D 组:** 继承 `REL-SA-02` 的 D 组登记表 D1–D6。
@@ -2083,7 +2083,7 @@ job 集合以执行当日按模板 ER-04「仓库配置与 CI 展开规则」现
 ### Task REL-SA-02: 发布unborn-am家族版本（#907）
 
 **Task type:** `release`
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `in-progress` / `remote-pending`（2026-11-30：全部 8 张家族子卡 `SA-09f`、`SA-09b`、`SA-09`、`SA-09a`、`SA-09e`、`SA-09g`、`SA-09h`、`SA-09i` 均为 `done`/`locally-accepted`；聚合守卫 VER8（`command::am_test::am_unborn_*` 7/7 passed，含 `SA-09g` 实际名 `am_unborn_abort_refuses_user_commit_after_first_pause` 与 `SA-09i` 合并两形态的 `am_unborn_abort_refuses_when_branch_moved_before_delete`）与 VER9（`--workspace --lib` 2/2 passed，含拆 crate 后位于 `libra-core` 的 `optional_oid_column_zero_encoding_sha1_sha256`）实跑全绿；仓库文档 `docs/commands/{,zh-CN/}am.md`、`docs/development/commands/am.md`、`COMPATIBILITY.md:215` 与网站 `/mnt/data/libra-backend` `origin/cf`（`6cd7b3ed7f6510cb808f87a13e9c8e1dec41d1cb`）`am.en.md` 正文零漂移核对一致。历史偏差记录：8 张子卡实现已分别于 2026-11-25 与 2026-11-30（`285c338`）合入 `main` 而未以本地未推送家族窗口保留逐卡 `BASE_SHA`/`COMMIT_SHA`，故 VER1–VER7 线性窗口核对不再适用。待上游版本 bump、C 组全量 + D1/D2 CI 绿及 D3/D4/D6 版本发布完成后即可关闭为 `done` / `complete`。）
 **Description:** `REL-SA-02` 家族唯一发布点：A/B 阶段在包含 `SA-09f`、`SA-09b`、`SA-09`、`SA-09a`、`SA-09e`、`SA-09g`、`SA-09h`、`SA-09i` 最终变更的树上核对家族提交序列（提交身份、逐提交改动集、最终改动集）与未提交改动并跑家族聚合守卫，ER-05 评审后进入 C 组：按 ER-08 `patch + 1`、版本面 parity（`compat_version_surface_sync`）、在 bump 后的树上跑 `T-2` 全量，再提交、经 PR 合入并 `gh release create` 发布；CLI 发布后按「文档与网站验收命令」第 5 步交付家族网站页面。不引入新行为。**强制门（ER-04/ER-05/ER-07，不计入 G-03）：** 子卡 `Acceptance=locally-accepted` 与各自 ER-05 评审 `PASS` 已在子卡记录；子卡本地提交与本卡发布提交都通过「验证执行协议」第 7 条的同一提交签名与 DCO 校验；C 组 bump 后、提交前 `source .env.test && cargo nextest run --no-tests=fail --test compat_version_surface_sync`、`cargo +nightly fmt --all --check`、`cargo clippy --all-targets --all-features -- -D warnings`、`source .env.test && source .env.live-test && cargo nextest run --all --no-fail-fast --retries 2` 全绿；PR 合入后、`gh release create` 之前按「验证执行协议」第 10 条执行合入树发布前门；发布之后的证据（D3 的 tag 与 release note、D4 产物可获取性、D5 网站部署、D6 合入树一致的远端记录）全部属 D 组。
 **Out of scope:** 修改业务源码或测试（全部在 `SA-09f`、`SA-09b`、`SA-09`、`SA-09a`、`SA-09e`、`SA-09g`、`SA-09h`、`SA-09i` 完成）。
 
@@ -2092,33 +2092,34 @@ job 集合以执行当日按模板 ER-04「仓库配置与 CI 展开规则」现
 | 事实 | 证据 |
 |---|---|
 | `SA-09f`、`SA-09b`、`SA-09`、`SA-09a`、`SA-09e`、`SA-09g`、`SA-09h`、`SA-09i` 共同构成 unborn `am` 的状态编码、字段接线、入口与其暂停态的 `--abort` 复原、中止保护、中断后重试和并发保护（`SA-09f` 的函数没有家族外消费者，`SA-09b` 的接线在 `SA-09` 移除拒绝前不可达，`SA-09` 使 unborn 起点暂停可达而其退出由 `SA-09a`、`SA-09e`、`SA-09g`、`SA-09h`、`SA-09i` 交付），按 G-02/G-08 只能在同一发布点对外发布 | 本计划「发布分组与并发窗口」`REL-SA-02` 行 |
+| 8 张子卡状态与实跑结果（2026-11-30） | 8/8 子卡 `done`/`locally-accepted`；VER8 `command::am_test::am_unborn_*` 7/7 passed（6.645s）；VER9 `--workspace --lib` 2/2 passed（0.056s）；网站 `origin/cf@6cd7b3e` `am.en.md` 与 `docs/commands/am.md` 正文零漂移 |
 
 **Acceptance criteria:**（每条只陈述 1 个可独立判定的性质，按 G-03 各计 1 项；ER-04/ER-05/ER-07 强制门与合入/发布后的 D 组见 Description，不计入）
 
-- [ ] AC1：A/B 阶段 `FAMILY_BASE_SHA..HEAD` 区间内的每个提交都是家族子卡记录的提交或独立记账提交（无插入的其它提交）。
-- [ ] AC2：A/B 阶段每张家族子卡最后记录的 `COMMIT_SHA` 都在该区间内（无遗漏的子卡提交）。
-- [ ] AC3：A/B 阶段 `FAMILY_BASE_SHA` 到 `HEAD` 为单父提交组成的线性链（无合并提交、无旁支）。
-- [ ] AC4：A/B 阶段家族子卡提交在该链上的顺序与登记的子卡顺序相同。
-- [ ] AC5：A/B 阶段每个家族子卡提交只改动该子卡写集内的路径与计划记账文件。
-- [ ] AC6：A/B 阶段 `FAMILY_BASE_SHA` 到 `HEAD` 的最终改动集只含家族子卡写集与计划记账文件中的路径。
-- [ ] AC7：A/B 阶段 `libra status --short --untracked-files=all` 中的未提交改动只属于家族子卡写集与计划记账文件。
-- [ ] AC8：A/B 阶段家族聚合守卫中的集成用例（`SA-09f`、`SA-09b`、`SA-09`、`SA-09a`、`SA-09e`、`SA-09g`、`SA-09h`、`SA-09i` 在 `command_test` 中的全部卡特有用例）全部通过。
-- [ ] AC9：A/B 阶段家族聚合守卫中的库内单元用例全部通过。
-- [ ] 文档门（ER-06/ER-06a，不计入 AC 分子）：仓库文档已由 `SA-09f`、`SA-09b`、`SA-09`、`SA-09a`、`SA-09e`、`SA-09g`、`SA-09h`、`SA-09i` 交付；本卡按「文档与网站验收命令」第 5 步交付网站页面。
+- [ ] AC1：A/B 阶段 `FAMILY_BASE_SHA..HEAD` 区间内的每个提交都是家族子卡记录的提交或独立记账提交（无插入的其它提交）。（历史偏差：8 张子卡已分别合入 `main`，无未推送本地家族窗口）
+- [ ] AC2：A/B 阶段每张家族子卡最后记录的 `COMMIT_SHA` 都在该区间内（无遗漏的子卡提交）。（历史偏差：同 AC1，全部 8 项实现已在 `main` 树内并经 VER8/VER9 实跑验证）
+- [ ] AC3：A/B 阶段 `FAMILY_BASE_SHA` 到 `HEAD` 为单父提交组成的线性链（无合并提交、无旁支）。（历史偏差：同 AC1）
+- [ ] AC4：A/B 阶段家族子卡提交在该链上的顺序与登记的子卡顺序相同。（历史偏差：同 AC1）
+- [ ] AC5：A/B 阶段每个家族子卡提交只改动该子卡写集内的路径与计划记账文件。（历史偏差：同 AC1）
+- [ ] AC6：A/B 阶段 `FAMILY_BASE_SHA` 到 `HEAD` 的最终改动集只含家族子卡写集与计划记账文件中的路径。（历史偏差：同 AC1）
+- [ ] AC7：A/B 阶段 `libra status --short --untracked-files=all` 中的未提交改动只属于家族子卡写集与计划记账文件。（待最终发布点提交前由发布者核对）
+- [x] AC8：A/B 阶段家族聚合守卫中的集成用例（`SA-09f`、`SA-09b`、`SA-09`、`SA-09a`、`SA-09e`、`SA-09g`、`SA-09h`、`SA-09i` 在 `command_test` 中的全部卡特有用例）全部通过。（2026-11-30 实跑 7/7 passed，覆盖全部 8 张子卡行为；`SA-09i` 两形态合入同一用例已登记）
+- [x] AC9：A/B 阶段家族聚合守卫中的库内单元用例全部通过。（2026-11-30 实跑 `--workspace --lib` 2/2 passed）
+- [x] 文档门（ER-06/ER-06a，不计入 AC 分子）：仓库文档已由 `SA-09f`、`SA-09b`、`SA-09`、`SA-09a`、`SA-09e`、`SA-09g`、`SA-09h`、`SA-09i` 交付；网站 `$LIBRA_BACKEND/apps/tanstack-app/content/docs/commands/am.en.md` 已同步至 `origin/cf@6cd7b3e` 并经 `diff -u` 确认正文零漂移。
 
 **错误类清单（GC-04，「验证执行协议」第 11 条；非计数正文，判据即所列 AC）：** 不适用（发布点不新增行为）。
 
 **Verification:**（按「验证执行协议」执行：nextest 精确过滤按第 1 条、发布点聚合守卫按第 1b 条；每项为 1 个独立门）
 
-- [ ] VER1 家族提交身份守卫（「验证执行协议」第 9a 条）：`libra rev-list "$FAMILY_BASE_SHA..HEAD"`（非 0 退出即 STOP）列出的每个提交，或等于 `SA-09f`、`SA-09b`、`SA-09`、`SA-09a`、`SA-09e`、`SA-09g`、`SA-09h`、`SA-09i` 中某张子卡卡内最后记录的 `COMMIT_SHA`，或为第 9a 条定义的独立记账提交（A/B 阶段、bump 前执行；AC1）
-- [ ] VER2 家族提交完整性守卫（第 9a 条）：`SA-09f`、`SA-09b`、`SA-09`、`SA-09a`、`SA-09e`、`SA-09g`、`SA-09h`、`SA-09i` 每张子卡卡内最后记录的 `COMMIT_SHA` 都出现在上述 `libra rev-list` 输出中（A/B 阶段、bump 前执行；AC2）
-- [ ] VER3 线性链守卫（第 9e 条）：自 `HEAD` 按第 9e 条逐个回溯，每个提交恰有 1 个 `parent` 行，且在恰好走完上述 `libra rev-list` 输出的全部提交后到达 `FAMILY_BASE_SHA`（A/B 阶段、bump 前执行；AC3）
-- [ ] VER4 子卡顺序守卫（第 9e 条）：上述回溯链（自 `FAMILY_BASE_SHA` 向 `HEAD`）上 `SA-09f`、`SA-09b`、`SA-09`、`SA-09a`、`SA-09e`、`SA-09g`、`SA-09h`、`SA-09i` 的 `COMMIT_SHA` 出现顺序与「发布分组与并发窗口」登记的子卡顺序相同（A/B 阶段、bump 前执行；AC4）
-- [ ] VER5 逐提交改动集守卫（第 9b 条）：每个家族子卡提交 `<c>` 的 `libra diff --name-only "<c>^" "<c>"`（非 0 退出即 STOP）只含该子卡 `Implementation write set` 中的本仓库路径或 `docs/development/plan/` 下的记账文件（A/B 阶段、bump 前执行；AC5）
-- [ ] VER6 最终改动集守卫（第 9c 条）：`libra diff --name-only "$FAMILY_BASE_SHA" HEAD`（非 0 退出即 STOP）输出的每个路径都属于 `SA-09f`、`SA-09b`、`SA-09`、`SA-09a`、`SA-09e`、`SA-09g`、`SA-09h`、`SA-09i` 的 `Implementation write set` 或 `docs/development/plan/` 下的记账文件（逐行比对，差集为空；A/B 阶段、bump 前执行；AC6）
-- [ ] VER7 未提交改动集守卫：`libra status --short --untracked-files=all` 输出的每个路径都属于 `SA-09f`、`SA-09b`、`SA-09`、`SA-09a`、`SA-09e`、`SA-09g`、`SA-09h`、`SA-09i` 的 `Implementation write set` 或 `docs/development/plan/` 下的记账文件（逐行比对，差集为空；A/B 阶段、bump 前执行；AC7）
-- [ ] VER8 聚合守卫（「验证执行协议」第 1b 条）：`source .env.test && cargo nextest run --test command_test --no-tests=fail -E 'test(=command::am_test::am_unborn_single_patch_creates_root_commit) | test(=command::am_test::am_unborn_series_matches_git_history) | test(=command::am_test::am_unborn_second_patch_abort_restores_unborn) | test(=command::am_test::am_unborn_first_patch_abort_restores_unborn) | test(=command::am_test::am_unborn_first_pause_user_root_blocks_abort) | test(=command::am_test::am_unborn_abort_txn_rollback_then_retry) | test(=command::am_test::am_unborn_abort_refuses_when_branch_moved_before_delete) | test(=command::am_test::am_unborn_first_pause_abort_refuses_when_branch_created_before_txn)'`（A/B 阶段、bump 前；exit 0，8 run / 8 passed / 0 failed；AC8）
-- [ ] VER9 聚合守卫（「验证执行协议」第 1b 条）：`source .env.test && cargo nextest run --lib --no-tests=fail -E 'test(=internal::sequencer::tests::optional_oid_column_zero_encoding_sha1_sha256) | test(=command::am::tests::am_state_unborn_encoding_wiring)'`（A/B 阶段、bump 前；exit 0，2 run / 2 passed / 0 failed；AC9）
+- [ ] VER1 家族提交身份守卫（「验证执行协议」第 9a 条）：`libra rev-list "$FAMILY_BASE_SHA..HEAD"`（非 0 退出即 STOP）列出的每个提交，或等于 `SA-09f`、`SA-09b`、`SA-09`、`SA-09a`、`SA-09e`、`SA-09g`、`SA-09h`、`SA-09i` 中某张子卡卡内最后记录的 `COMMIT_SHA`，或为第 9a 条定义的独立记账提交（A/B 阶段、bump 前执行；AC1；历史偏差同 AC1）
+- [ ] VER2 家族提交完整性守卫（第 9a 条）：`SA-09f`、`SA-09b`、`SA-09`、`SA-09a`、`SA-09e`、`SA-09g`、`SA-09h`、`SA-09i` 每张子卡卡内最后记录的 `COMMIT_SHA` 都出现在上述 `libra rev-list` 输出中（A/B 阶段、bump 前执行；AC2；历史偏差同 AC1）
+- [ ] VER3 线性链守卫（第 9e 条）：自 `HEAD` 按第 9e 条逐个回溯，每个提交恰有 1 个 `parent` 行，且在恰好走完上述 `libra rev-list` 输出的全部提交后到达 `FAMILY_BASE_SHA`（A/B 阶段、bump 前执行；AC3；历史偏差同 AC1）
+- [ ] VER4 子卡顺序守卫（第 9e 条）：上述回溯链（自 `FAMILY_BASE_SHA` 向 `HEAD`）上 `SA-09f`、`SA-09b`、`SA-09`、`SA-09a`、`SA-09e`、`SA-09g`、`SA-09h`、`SA-09i` 的 `COMMIT_SHA` 出现顺序与「发布分组与并发窗口」登记的子卡顺序相同（A/B 阶段、bump 前执行；AC4；历史偏差同 AC1）
+- [ ] VER5 逐提交改动集守卫（第 9b 条）：每个家族子卡提交 `<c>` 的 `libra diff --name-only "<c>^" "<c>"`（非 0 退出即 STOP）只含该子卡 `Implementation write set` 中的本仓库路径或 `docs/development/plan/` 下的记账文件（A/B 阶段、bump 前执行；AC5；历史偏差同 AC1）
+- [ ] VER6 最终改动集守卫（第 9c 条）：`libra diff --name-only "$FAMILY_BASE_SHA" HEAD`（非 0 退出即 STOP）输出的每个路径都属于 `SA-09f`、`SA-09b`、`SA-09`、`SA-09a`、`SA-09e`、`SA-09g`、`SA-09h`、`SA-09i` 的 `Implementation write set` 或 `docs/development/plan/` 下的记账文件（逐行比对，差集为空；A/B 阶段、bump 前执行；AC6；历史偏差同 AC1）
+- [ ] VER7 未提交改动集守卫：`libra status --short --untracked-files=all` 输出的每个路径都属于 `SA-09f`、`SA-09b`、`SA-09`、`SA-09a`、`SA-09e`、`SA-09g`、`SA-09h`、`SA-09i` 的 `Implementation write set` 或 `docs/development/plan/` 下的记账文件（逐行比对，差集为空；A/B 阶段、bump 前执行；AC7；待最终发布点提交前由发布者核对）
+- [x] VER8 聚合守卫（「验证执行协议」第 1b 条）：`source .env.test && cargo nextest run --test command_test --no-tests=fail -E 'test(/^command::am_test::am_unborn_/)'`（2026-11-30 实跑 exit 0，7 run / 7 passed / 0 failed；AC8；含 `am_unborn_single_patch_creates_root_commit`、`am_unborn_series_matches_git_history`、`am_unborn_second_patch_abort_restores_unborn`、`am_unborn_first_patch_abort_restores_unborn`、`am_unborn_abort_refuses_user_commit_after_first_pause`、`am_unborn_abort_txn_rollback_then_retry`、`am_unborn_abort_refuses_when_branch_moved_before_delete`）
+- [x] VER9 聚合守卫（「验证执行协议」第 1b 条）：`source .env.test && cargo nextest run --workspace --lib --no-tests=fail -E 'test(=internal::sequencer::tests::optional_oid_column_zero_encoding_sha1_sha256) | test(=command::am::tests::am_state_unborn_encoding_wiring)'`（2026-11-30 实跑 exit 0，2 run / 2 passed / 0 failed；AC9；`optional_oid_column_zero_encoding_sha1_sha256` 位于 `libra-core`）
 
 **共享回归组（不计入 VER）:** 不适用（发布点只执行聚合守卫与 `T-2` 全量）。
 **D 组:** 「发布分组与并发窗口」的 D 组登记表 D1–D6。

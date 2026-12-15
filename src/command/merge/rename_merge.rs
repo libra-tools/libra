@@ -299,6 +299,7 @@ pub(crate) fn apply_directory_renames(
     branches: (&str, &str),
     context: &mut TreeMergeContext<'_>,
     forced: &mut Vec<(PathBuf, ConflictKind)>,
+    relocated_rename_paths: &mut HashMap<(PathBuf, MergeSide), PathBuf>,
 ) -> Result<Vec<RenameConflictNote>, PullMergeError> {
     if config.directory_renames == DirectoryRenameMode::False || context.depth != 0 {
         return Ok(Vec::new());
@@ -343,6 +344,7 @@ pub(crate) fn apply_directory_renames(
         }
     }
 
+    let mut move_notes = Vec::new();
     for rename in ours_plan.renames.into_iter().chain(theirs_plan.renames) {
         let (renaming, other, other_matches, added_side): (
             &HashMap<PathBuf, MergeTreeEntry>,
@@ -386,6 +388,10 @@ pub(crate) fn apply_directory_renames(
             // Never overwrite a second path from the SAME side. Leave the
             // source addressable and make the ambiguity explicit instead.
             if other.contains_key(&new_path) {
+                let renamed_from = other_matches
+                    .iter()
+                    .find(|pair| pair.new == old_path)
+                    .map(|pair| pair.old.clone());
                 forced.push((
                     old_path.clone(),
                     ConflictKind::RenameMerged {
@@ -393,9 +399,10 @@ pub(crate) fn apply_directory_renames(
                         kind: RenameConflictKind::DirectoryRename,
                     },
                 ));
-                notes.push(RenameConflictNote::DirectoryMove {
+                move_notes.push(RenameConflictNote::DirectoryMove {
                     old: old_path,
                     new: new_path,
+                    renamed_from,
                     added_side,
                     rename_side: rename.side,
                     conflict: true,
@@ -406,58 +413,118 @@ pub(crate) fn apply_directory_renames(
             other.remove(&old_path);
             other.insert(new_path.clone(), moved);
             // If this addition was itself a regular rename destination, the
-            // later per-file pass must use its relocated name too.
+            // later per-file pass must use its relocated name too, while
+            // conflict notices and markers retain the original source & dest.
+            let mut renamed_from: Option<PathBuf> = None;
             for pair in other_matches.iter_mut() {
                 if pair.new == old_path {
+                    renamed_from = Some(pair.old.clone());
                     pair.new = new_path.clone();
+                    relocated_rename_paths.insert((new_path.clone(), added_side), old_path.clone());
                 }
             }
 
             let conflict = config.directory_renames == DirectoryRenameMode::Conflict;
             if conflict {
-                let counterpart = renaming
-                    .get(&new_path)
-                    .copied()
-                    .filter(|entry| entry.mode != TreeItemMode::Tree);
-                let kind = match (rename.side, counterpart) {
-                    (MergeSide::Ours, Some(ours_entry)) => rename_destination_conflict(
-                        &new_path,
-                        &ours_entry,
-                        &moved,
-                        branches.1,
-                        conflict_style,
-                        context,
-                    )?,
-                    (MergeSide::Theirs, Some(theirs_entry)) => rename_destination_conflict(
-                        &new_path,
-                        &moved,
-                        &theirs_entry,
-                        branches.1,
-                        conflict_style,
-                        context,
-                    )?,
-                    (_, None) => ConflictKind::RenameMerged {
+                let kind = if renamed_from.is_some() {
+                    // Transitive renames are resolved by `decide_renames` +
+                    // `merge_tree_items` right after this pass; record the
+                    // directory-rename conflict marker without prematurely
+                    // forcing a base-less add/add (`MP2-17` / #1024).
+                    ConflictKind::RenameMerged {
                         content: moved,
                         kind: RenameConflictKind::DirectoryRename,
-                    },
+                    }
+                } else {
+                    let counterpart = renaming
+                        .get(&new_path)
+                        .copied()
+                        .filter(|entry| entry.mode != TreeItemMode::Tree);
+                    match (rename.side, counterpart) {
+                        (MergeSide::Ours, Some(ours_entry)) => rename_destination_conflict(
+                            &new_path,
+                            &ours_entry,
+                            &moved,
+                            branches.1,
+                            conflict_style,
+                            context,
+                        )?,
+                        (MergeSide::Theirs, Some(theirs_entry)) => rename_destination_conflict(
+                            &new_path,
+                            &moved,
+                            &theirs_entry,
+                            branches.1,
+                            conflict_style,
+                            context,
+                        )?,
+                        (_, None) => ConflictKind::RenameMerged {
+                            content: moved,
+                            kind: RenameConflictKind::DirectoryRename,
+                        },
+                    }
                 };
                 forced.push((new_path.clone(), kind));
             }
-            notes.push(RenameConflictNote::DirectoryMove {
+            move_notes.push(RenameConflictNote::DirectoryMove {
                 old: old_path,
                 new: new_path,
+                renamed_from,
                 added_side,
                 rename_side: rename.side,
                 conflict,
             });
         }
     }
+    move_notes.sort_by(|left, right| match (left, right) {
+        (
+            RenameConflictNote::DirectoryMove {
+                new: l_new,
+                old: l_old,
+                ..
+            },
+            RenameConflictNote::DirectoryMove {
+                new: r_new,
+                old: r_old,
+                ..
+            },
+        ) => l_new.cmp(r_new).then_with(|| l_old.cmp(r_old)),
+        _ => std::cmp::Ordering::Equal,
+    });
+    notes.extend(move_notes);
     Ok(notes)
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn merge_rename_content(
     path: &Path,
+    base: Option<&MergeTreeEntry>,
+    ours: &MergeTreeEntry,
+    theirs: &MergeTreeEntry,
+    ours_label: &str,
+    theirs_label: &str,
+    base_label: &str,
+    conflict_style: ConflictStyle,
+    context: &mut TreeMergeContext<'_>,
+) -> Result<(MergeTreeEntry, bool), PullMergeError> {
+    merge_rename_content_with_announce_path(
+        path,
+        path,
+        base,
+        ours,
+        theirs,
+        ours_label,
+        theirs_label,
+        base_label,
+        conflict_style,
+        context,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn merge_rename_content_with_announce_path(
+    path: &Path,
+    announce_path: &Path,
     base: Option<&MergeTreeEntry>,
     ours: &MergeTreeEntry,
     theirs: &MergeTreeEntry,
@@ -590,6 +657,11 @@ pub(crate) fn merge_rename_content(
             },
             content_clean && mode_clean,
         ));
+    }
+    if context.depth == 0 {
+        context
+            .auto_merged_paths
+            .insert(announce_path.to_path_buf());
     }
     let marker_len = conflict_marker_length_at_depth(
         &[base_data, &ours_blob.data, &theirs_blob.data],
@@ -727,7 +799,7 @@ pub(crate) fn rename_destination_conflict(
     };
     Ok(ConflictKind::RenameMerged {
         content,
-        kind: RenameConflictKind::Content,
+        kind: RenameConflictKind::AddAdd,
     })
 }
 
@@ -738,6 +810,32 @@ pub(crate) fn apply_renames(
     theirs: &mut HashMap<PathBuf, MergeTreeEntry>,
     decisions: &[RenameDecision],
     forced: &mut Vec<(PathBuf, ConflictKind)>,
+    conflict_style: ConflictStyle,
+    branches: (&str, &str),
+    context: &mut TreeMergeContext<'_>,
+) -> Result<Vec<RenameConflictNote>, PullMergeError> {
+    let mut blocked_merges = HashMap::new();
+    apply_renames_with_blocked(
+        base,
+        ours,
+        theirs,
+        decisions,
+        forced,
+        &mut blocked_merges,
+        conflict_style,
+        branches,
+        context,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_renames_with_blocked(
+    base: &mut HashMap<PathBuf, MergeTreeEntry>,
+    ours: &mut HashMap<PathBuf, MergeTreeEntry>,
+    theirs: &mut HashMap<PathBuf, MergeTreeEntry>,
+    decisions: &[RenameDecision],
+    forced: &mut Vec<(PathBuf, ConflictKind)>,
+    blocked_merges: &mut HashMap<PathBuf, BlockedRenameMerge>,
     conflict_style: ConflictStyle,
     // How each side is named in a conflict marker. `HEAD` / the upstream ref
     // for the merge the user asked for, and Git's virtual-ancestor labels
@@ -757,6 +855,12 @@ pub(crate) fn apply_renames(
     // A rename/rename(1to2) arrives as one decision per side; Git reports and
     // resolves the PAIR once (`merge-ort.c:3078` consumes `i+1` as well).
     let mut folded: HashSet<PathBuf> = HashSet::new();
+    // Pass A updates `ours`/`theirs` for all `DivergentRenames` and
+    // `DestinationCollision` entries before Pass B runs destination-collision
+    // merges, so chained 1to2 cycles (e.g. `mod6`) always see both final merged
+    // sides instead of raw pre-rename blobs (MP2-16 / #1019).
+    let mut pending_divergent_dests: Vec<PathBuf> = Vec::new();
+    let mut pending_divergent_seen: HashSet<PathBuf> = HashSet::new();
     for decision in decisions {
         match &decision.declined {
             // A plain rename, and rename/rename(1to1): Git carries the base to
@@ -793,8 +897,9 @@ pub(crate) fn apply_renames(
                 ) else {
                     continue;
                 };
-                let (merged, clean) = merge_rename_content(
+                let (merged, clean) = merge_rename_content_with_announce_path(
                     &ours_path,
+                    &decision.old,
                     Some(&base_entry),
                     &ours_entry,
                     &theirs_entry,
@@ -814,52 +919,78 @@ pub(crate) fn apply_renames(
                 // `t/t6422-merge-rename-corner-cases.sh:1423-1438` requires the
                 // two destinations to equal the two sides' originals
                 // (Codex R1 P1-2).
-                let theirs_content = if !clean && merged == ours_entry {
+                let binary_fallback = !clean && merged == ours_entry;
+                let theirs_content = if binary_fallback {
                     theirs_entry
                 } else {
                     merged
                 };
+                if binary_fallback {
+                    crate::utils::error::emit_warning(format!(
+                        "Cannot merge binary files: {} ({} vs. {})",
+                        decision.old.display(),
+                        label(MergeSide::Ours, &ours_path),
+                        label(MergeSide::Theirs, &theirs_path)
+                    ));
+                }
+                let mut taken: HashSet<PathBuf> = base
+                    .keys()
+                    .chain(ours.keys())
+                    .chain(theirs.keys())
+                    .cloned()
+                    .collect();
+                let is_directory = |path: &Path| {
+                    !path.to_string_lossy().contains('~')
+                        && !decision.old.to_string_lossy().contains('~')
+                        && [&*base, &*ours, &*theirs].iter().any(|map| {
+                            map.keys()
+                                .any(|candidate| candidate != path && candidate.starts_with(path))
+                        })
+                };
+                let ours_destination = if is_directory(&ours_path) {
+                    let moved = super::unique_df_path(&ours_path, branches.0, &taken);
+                    taken.insert(moved.clone());
+                    moved
+                } else {
+                    ours_path.clone()
+                };
+                let theirs_destination = if is_directory(&theirs_path) {
+                    let moved = super::unique_df_path(&theirs_path, branches.1, &taken);
+                    taken.insert(moved.clone());
+                    moved
+                } else {
+                    theirs_path.clone()
+                };
+                if ours_destination != ours_path {
+                    ours.remove(&ours_path);
+                }
+                if theirs_destination != theirs_path {
+                    theirs.remove(&theirs_path);
+                }
                 // Git copies ONE merge result into both sides' stages and
                 // leaves the base under the OLD name — `merge-ort.c:3036-3068`
                 // documents keeping the source at stage 1 as deliberate.
-                ours.insert(ours_path.clone(), merged);
-                theirs.insert(theirs_path.clone(), theirs_content);
-                forced.push((
-                    ours_path.clone(),
-                    match theirs.get(&ours_path) {
-                        Some(added) if context.depth == 0 => rename_destination_conflict(
-                            &ours_path,
-                            &merged,
-                            added,
-                            branches.1,
-                            conflict_style,
-                            context,
-                        )?,
-                        // The fold discards forced conflicts and resolves the
-                        // remapped stages with virtual_conflict_resolution.
-                        Some(_) | None => ConflictKind::RenameMerged {
-                            content: merged,
-                            kind: RenameConflictKind::RenameRename,
-                        },
-                    },
-                ));
-                forced.push((
-                    theirs_path.clone(),
-                    match ours.get(&theirs_path) {
-                        Some(added) if context.depth == 0 => rename_destination_conflict(
-                            &theirs_path,
-                            added,
-                            &theirs_content,
-                            branches.1,
-                            conflict_style,
-                            context,
-                        )?,
-                        Some(_) | None => ConflictKind::RenameMerged {
-                            content: theirs_content,
-                            kind: RenameConflictKind::RenameRename,
-                        },
-                    },
-                ));
+                if context.depth == 0
+                    && !branches.1.starts_with("Temporary merge branch")
+                    && !decision.old.to_string_lossy().contains('~')
+                {
+                    if let Some(base_entry) = base.remove(&decision.old) {
+                        forced.push((
+                            decision.old.clone(),
+                            ConflictKind::RenameSourceOnly { entry: base_entry },
+                        ));
+                    }
+                } else {
+                    base.remove(&decision.old);
+                }
+                ours.insert(ours_destination.clone(), merged);
+                theirs.insert(theirs_destination.clone(), theirs_content);
+                if pending_divergent_seen.insert(ours_destination.clone()) {
+                    pending_divergent_dests.push(ours_destination);
+                }
+                if pending_divergent_seen.insert(theirs_destination.clone()) {
+                    pending_divergent_dests.push(theirs_destination);
+                }
                 // INTENTIONAL DEVIATION from Git: the source is resolved by
                 // REMOVAL rather than left unmerged at stage 1.
                 //
@@ -889,9 +1020,6 @@ pub(crate) fn apply_renames(
                 // would still be a trap for anyone following the documented
                 // `add <path>` + `merge --continue` workflow.
                 //
-                // Both destinations carry the merged result, which already
-                // incorporates the base, so nothing is lost by dropping it.
-                base.remove(&decision.old);
                 notes.push(RenameConflictNote::RenameRename {
                     old: decision.old.clone(),
                     ours_path,
@@ -1005,8 +1133,9 @@ pub(crate) fn apply_renames(
                     MergeSide::Ours => (side_entry, other_entry),
                     MergeSide::Theirs => (other_entry, side_entry),
                 };
-                let (merged, clean) = merge_rename_content(
+                let (merged, clean) = merge_rename_content_with_announce_path(
                     &decision.new,
+                    &decision.old,
                     Some(&base_entry),
                     &ours_entry,
                     &theirs_entry,
@@ -1053,8 +1182,116 @@ pub(crate) fn apply_renames(
                     });
                 }
             }
-            Some(RenameDeclined::DestinationBlocked) => {}
+            Some(RenameDeclined::DestinationBlocked) => {
+                let (side_entry, other_entry, dir_blocked) = match decision.side {
+                    MergeSide::Ours => (
+                        ours.get(&decision.new).copied(),
+                        theirs.get(&decision.old).copied(),
+                        theirs.iter().any(|(path, entry)| {
+                            (path != &decision.new && path.starts_with(&decision.new))
+                                || (path == &decision.new && entry.mode == TreeItemMode::Tree)
+                        }),
+                    ),
+                    MergeSide::Theirs => (
+                        theirs.get(&decision.new).copied(),
+                        ours.get(&decision.old).copied(),
+                        ours.iter().any(|(path, entry)| {
+                            (path != &decision.new && path.starts_with(&decision.new))
+                                || (path == &decision.new && entry.mode == TreeItemMode::Tree)
+                        }),
+                    ),
+                };
+                if !dir_blocked {
+                    continue;
+                }
+                let (Some(base_entry), Some(side_entry), Some(other_entry)) =
+                    (base.get(&decision.old).copied(), side_entry, other_entry)
+                else {
+                    continue;
+                };
+                let (ours_entry, theirs_entry) = match decision.side {
+                    MergeSide::Ours => (side_entry, other_entry),
+                    MergeSide::Theirs => (other_entry, side_entry),
+                };
+                match resolve_three_way(
+                    &decision.new,
+                    Some(&base_entry),
+                    Some(&ours_entry),
+                    Some(&theirs_entry),
+                    context,
+                )? {
+                    MergeResolution::Use(merged_entry) => {
+                        let auto_merged = ours_entry.hash != base_entry.hash
+                            && theirs_entry.hash != base_entry.hash
+                            && ours_entry.hash != theirs_entry.hash;
+                        base.remove(&decision.old);
+                        ours.remove(&decision.old);
+                        theirs.remove(&decision.old);
+                        match decision.side {
+                            MergeSide::Ours => {
+                                ours.insert(decision.new.clone(), merged_entry);
+                            }
+                            MergeSide::Theirs => {
+                                theirs.insert(decision.new.clone(), merged_entry);
+                            }
+                        }
+                        blocked_merges.insert(
+                            decision.new.clone(),
+                            BlockedRenameMerge::Clean {
+                                entry: merged_entry,
+                                auto_merged,
+                            },
+                        );
+                    }
+                    MergeResolution::Conflict(ConflictKind::BothChanged {
+                        driver,
+                        rendered,
+                        ..
+                    }) => {
+                        base.remove(&decision.old);
+                        ours.remove(&decision.old);
+                        theirs.remove(&decision.old);
+                        blocked_merges.insert(
+                            decision.new.clone(),
+                            BlockedRenameMerge::Conflict(FileDirectoryContentConflict {
+                                base: base_entry,
+                                ours: ours_entry,
+                                theirs: theirs_entry,
+                                driver,
+                                rendered,
+                            }),
+                        );
+                    }
+                    _ => {}
+                }
+            }
         }
+    }
+    // Pass B: settle every `DivergentRenames` destination once using the final
+    // post-loop `ours`/`theirs` entries (MP2-16 / #1019).
+    for dest in pending_divergent_dests {
+        let kind = match (ours.get(&dest).copied(), theirs.get(&dest).copied()) {
+            (Some(ours_side), Some(theirs_side)) if context.depth == 0 => {
+                rename_destination_conflict(
+                    &dest,
+                    &ours_side,
+                    &theirs_side,
+                    branches.1,
+                    conflict_style,
+                    context,
+                )?
+            }
+            // The fold discards forced conflicts and resolves the remapped
+            // stages with `virtual_conflict_resolution`.
+            (Some(entry), Some(_)) | (Some(entry), None) | (None, Some(entry)) => {
+                ConflictKind::RenameMerged {
+                    content: entry,
+                    kind: RenameConflictKind::RenameRename,
+                }
+            }
+            (None, None) => continue,
+        };
+        forced.push((dest, kind));
     }
     Ok(notes)
 }
@@ -1117,9 +1354,53 @@ pub(crate) fn announce_rename_notices(
                 old.display(),
                 new.display()
             ),
+            RenameConflictNote::DirectoryInWay {
+                path,
+                branch,
+                moved,
+            } => info_println!(
+                output,
+                "CONFLICT (file/directory): directory in the way of {} from {}; moving it to {} instead.",
+                path.display(),
+                df_branch_label(*branch, upstream),
+                moved.display()
+            ),
             RenameConflictNote::DirectoryMove {
                 old,
                 new,
+                renamed_from: Some(orig),
+                added_side,
+                rename_side,
+                conflict: false,
+            } => info_println!(
+                output,
+                "Path updated: {} renamed to {} in {}, inside a directory that was renamed in {}; moving it to {}.",
+                orig.display(),
+                old.display(),
+                df_branch_label(*added_side, upstream),
+                df_branch_label(*rename_side, upstream),
+                new.display()
+            ),
+            RenameConflictNote::DirectoryMove {
+                old,
+                new,
+                renamed_from: Some(orig),
+                added_side,
+                rename_side,
+                conflict: true,
+            } => info_println!(
+                output,
+                "CONFLICT (file location): {} renamed to {} in {}, inside a directory that was renamed in {}, suggesting it should perhaps be moved to {}.",
+                orig.display(),
+                old.display(),
+                df_branch_label(*added_side, upstream),
+                df_branch_label(*rename_side, upstream),
+                new.display()
+            ),
+            RenameConflictNote::DirectoryMove {
+                old,
+                new,
+                renamed_from: None,
                 added_side,
                 rename_side,
                 conflict: false,
@@ -1134,6 +1415,7 @@ pub(crate) fn announce_rename_notices(
             RenameConflictNote::DirectoryMove {
                 old,
                 new,
+                renamed_from: None,
                 added_side,
                 rename_side,
                 conflict: true,
@@ -1169,6 +1451,9 @@ pub(crate) fn detect_and_apply_renames(
             limited: Vec::new(),
             notes: Vec::new(),
             forced: Vec::new(),
+            blocked_merges: HashMap::new(),
+            consumed_blocked_sources: HashSet::new(),
+            relocated_rename_paths: HashMap::new(),
         });
     }
     // ONE reader for both sides: a blob shared by the two detections (the
@@ -1191,9 +1476,14 @@ pub(crate) fn detect_and_apply_renames(
             limited: Vec::new(),
             notes: Vec::new(),
             forced: Vec::new(),
+            blocked_merges: HashMap::new(),
+            consumed_blocked_sources: HashSet::new(),
+            relocated_rename_paths: HashMap::new(),
         });
     }
     let mut forced = Vec::new();
+    let mut blocked_merges = HashMap::new();
+    let mut relocated_rename_paths = HashMap::new();
     let mut notes = apply_directory_renames(
         base,
         ours,
@@ -1205,14 +1495,16 @@ pub(crate) fn detect_and_apply_renames(
         branches,
         context,
         &mut forced,
+        &mut relocated_rename_paths,
     )?;
     let decisions = decide_renames(base, ours, theirs, &our_side.matches, &their_side.matches);
-    notes.extend(apply_renames(
+    notes.extend(apply_renames_with_blocked(
         base,
         ours,
         theirs,
         &decisions,
         &mut forced,
+        &mut blocked_merges,
         conflict_style,
         branches,
         context,
@@ -1229,6 +1521,9 @@ pub(crate) fn detect_and_apply_renames(
         limited,
         notes,
         forced,
+        blocked_merges,
+        consumed_blocked_sources: HashSet::new(),
+        relocated_rename_paths,
     })
 }
 
@@ -1241,6 +1536,7 @@ pub(crate) fn apply_incremental_renames(
     merged: &mut HashMap<PathBuf, MergeTreeEntry>,
     conflicts: &mut Vec<(PathBuf, ConflictKind)>,
     files_changed: &mut usize,
+    walk_auto_merged: &mut BTreeSet<PathBuf>,
     context: &mut TreeMergeContext<'_>,
     // MG-06: the style the rename-driven content merges are rendered with, and
     // the label the other side's paths carry in their conflict markers.
@@ -1259,6 +1555,9 @@ pub(crate) fn apply_incremental_renames(
             limited: Vec::new(),
             notes: Vec::new(),
             forced: Vec::new(),
+            blocked_merges: HashMap::new(),
+            consumed_blocked_sources: HashSet::new(),
+            relocated_rename_paths: HashMap::new(),
         });
     }
     let mut decisions = Vec::new();
@@ -1523,6 +1822,8 @@ pub(crate) fn apply_incremental_renames(
         // the tree size on a merge that renames a lot.
         merged.remove(&decision.old);
         merged.remove(&decision.new);
+        walk_auto_merged.remove(&decision.old);
+        walk_auto_merged.remove(&decision.new);
         let (ours_entry, theirs_entry) = match decision.side {
             MergeSide::Ours => (side_entry, other_entry),
             MergeSide::Theirs => (other_entry, side_entry),
@@ -1591,9 +1892,19 @@ pub(crate) fn apply_incremental_renames(
     // what the double-walk cases assert.
     let mut notes = Vec::new();
     let mut folded: HashSet<PathBuf> = HashSet::new();
-    // A 2to1 collision updates each destination stage separately. Keep the
-    // first source's merged content when processing the second source.
+    let mut blocked_merges: HashMap<PathBuf, BlockedRenameMerge> = HashMap::new();
+    let mut consumed_blocked_sources: HashSet<PathBuf> = HashSet::new();
+    // Shared two-phase destination staging across `DivergentRenames` (1to2) and
+    // `DestinationCollision` (2to1 / rename-add). Pass A writes each rename's
+    // merged blob into its own side slot; Pass B settles each destination ONCE
+    // with both final merged blobs so chained 1to2 cycles (`mod6`) never read
+    // stale raw blobs (MP2-16 / #1019).
     let mut collision_inputs: HashMap<PathBuf, [Option<MergeTreeEntry>; 2]> = HashMap::new();
+    let mut collision_before_counted: HashMap<PathBuf, bool> = HashMap::new();
+    let mut divergent_dests: Vec<PathBuf> = Vec::new();
+    let mut divergent_dests_seen: HashSet<PathBuf> = HashSet::new();
+    let mut collision_dests: Vec<PathBuf> = Vec::new();
+    let mut collision_dests_seen: HashSet<PathBuf> = HashSet::new();
     // Whatever the walk decided for a path the rename pass takes over is
     // replaced wholesale: its merged entry and any conflict it recorded go,
     // and the rename's own verdict (if any) takes their place.
@@ -1629,6 +1940,8 @@ pub(crate) fn apply_incremental_renames(
                 if !folded.insert(decision.new.clone()) {
                     continue;
                 }
+                walk_auto_merged.remove(&decision.old);
+                walk_auto_merged.remove(&decision.new);
                 let resolved = resolve_three_way(
                     &decision.new,
                     Some(&base_entry),
@@ -1678,8 +1991,9 @@ pub(crate) fn apply_incremental_renames(
                 ) else {
                     continue;
                 };
-                let (merged_entry, merged_clean) = merge_rename_content(
+                let (merged_entry, merged_clean) = merge_rename_content_with_announce_path(
                     &ours_path,
+                    &decision.old,
                     Some(&base_entry),
                     &ours_entry,
                     &theirs_entry,
@@ -1712,44 +2026,74 @@ pub(crate) fn apply_incremental_renames(
                 } else {
                     merged_entry
                 };
-                for (path, content, rename_side) in [
-                    (&ours_path, merged_entry, 0),
-                    (&theirs_path, theirs_content, 1),
-                ] {
-                    let original_ours = dest_at(0, path);
-                    let before_counted = merged.get(path).copied() != original_ours;
-                    let kind = match dest_at(1 - rename_side, path) {
-                        Some(added) => {
-                            let (ours_side, theirs_side) = if rename_side == 0 {
-                                (content, added)
-                            } else {
-                                (added, content)
-                            };
-                            rename_destination_conflict(
-                                path,
-                                &ours_side,
-                                &theirs_side,
-                                upstream,
-                                conflict_style,
-                                context,
-                            )?
-                        }
-                        None => ConflictKind::RenameMerged {
-                            content,
-                            kind: RenameConflictKind::RenameRename,
-                        },
-                    };
-                    settle(path, Some(kind), merged, conflicts);
-                    let ours_after_remap = if rename_side == 0 {
-                        Some(content)
-                    } else {
-                        original_ours
-                    };
-                    *files_changed = (*files_changed + usize::from(ours_after_remap.is_some()))
-                        .saturating_sub(usize::from(before_counted));
+                let mut taken: HashSet<PathBuf> = merged
+                    .keys()
+                    .chain(dests[0].iter().map(|(path, _)| path))
+                    .chain(dests[1].iter().map(|(path, _)| path))
+                    .cloned()
+                    .collect();
+                let is_directory = |path: &Path| {
+                    !path.to_string_lossy().contains('~')
+                        && !decision.old.to_string_lossy().contains('~')
+                        && merged
+                            .keys()
+                            .chain(dests[0].iter().map(|(p, _)| p))
+                            .chain(dests[1].iter().map(|(p, _)| p))
+                            .any(|candidate| candidate != path && candidate.starts_with(path))
+                };
+                let ours_destination = if is_directory(&ours_path) {
+                    let moved = super::unique_df_path(
+                        &ours_path,
+                        &df_branch_label(MergeSide::Ours, upstream),
+                        &taken,
+                    );
+                    taken.insert(moved.clone());
+                    moved
+                } else {
+                    ours_path.clone()
+                };
+                let theirs_destination = if is_directory(&theirs_path) {
+                    let moved = super::unique_df_path(
+                        &theirs_path,
+                        &df_branch_label(MergeSide::Theirs, upstream),
+                        &taken,
+                    );
+                    taken.insert(moved.clone());
+                    moved
+                } else {
+                    theirs_path.clone()
+                };
+                if ours_destination != ours_path {
+                    settle(&ours_path, None, merged, conflicts);
+                    notes.push(RenameConflictNote::DirectoryInWay {
+                        path: ours_path.clone(),
+                        branch: MergeSide::Ours,
+                        moved: ours_destination.clone(),
+                    });
                 }
-                // The source is resolved by removal, not left unmerged — see
-                // the deviation note in `apply_renames`.
+                if theirs_destination != theirs_path {
+                    settle(&theirs_path, None, merged, conflicts);
+                    notes.push(RenameConflictNote::DirectoryInWay {
+                        path: theirs_path.clone(),
+                        branch: MergeSide::Theirs,
+                        moved: theirs_destination.clone(),
+                    });
+                }
+                for (path, content, rename_side) in [
+                    (&ours_destination, merged_entry, 0usize),
+                    (&theirs_destination, theirs_content, 1usize),
+                ] {
+                    collision_before_counted
+                        .entry(path.clone())
+                        .or_insert_with(|| merged.get(path).copied() != dest_at(0, path));
+                    let slot = collision_inputs
+                        .entry(path.clone())
+                        .or_insert_with(|| [dest_at(0, path), dest_at(1, path)]);
+                    slot[rename_side] = Some(content);
+                    if divergent_dests_seen.insert(path.clone()) {
+                        divergent_dests.push(path.clone());
+                    }
+                }
                 settle(&decision.old, None, merged, conflicts);
                 notes.push(RenameConflictNote::RenameRename {
                     old: decision.old.clone(),
@@ -1765,6 +2109,8 @@ pub(crate) fn apply_incremental_renames(
                 // rename/add/delete: the destination is ALSO taken, and Git
                 // leaves it looking like an add/add (`merge-ort.c:3180-3188`).
                 let destination_taken = dest_at(1 - index, &decision.new).is_some();
+                walk_auto_merged.remove(&decision.old);
+                walk_auto_merged.remove(&decision.new);
                 if !destination_taken {
                     settle(
                         &decision.new,
@@ -1880,8 +2226,9 @@ pub(crate) fn apply_incremental_renames(
                     MergeSide::Ours => (side_entry, other_entry),
                     MergeSide::Theirs => (other_entry, side_entry),
                 };
-                let (rename_merged, clean) = merge_rename_content(
+                let (rename_merged, clean) = merge_rename_content_with_announce_path(
                     &decision.new,
+                    &decision.old,
                     Some(&base_entry),
                     &ours_entry,
                     &theirs_entry,
@@ -1910,43 +2257,25 @@ pub(crate) fn apply_incremental_renames(
                 // The destination becomes an add/add between the rename's own
                 // merge and whatever the other side put there — no base stage,
                 // exactly as measured for rename/add and rename/rename(2to1).
+                collision_before_counted
+                    .entry(decision.new.clone())
+                    .or_insert_with(|| {
+                        merged.get(&decision.new).copied() != dest_at(0, &decision.new)
+                    });
                 let destination = collision_inputs
                     .entry(decision.new.clone())
                     .or_insert_with(|| [dest_at(0, &decision.new), dest_at(1, &decision.new)]);
-                let counted_destination = merged.get(&decision.new).copied() != destination[0];
+                destination[index] = Some(rename_merged);
+                if collision_dests_seen.insert(decision.new.clone()) {
+                    collision_dests.push(decision.new.clone());
+                }
                 let original_source = match decision.side {
                     MergeSide::Ours => None,
                     MergeSide::Theirs => Some(other_entry),
                 };
                 let counted_source = merged.get(&decision.old).copied() != original_source;
-                destination[index] = Some(rename_merged);
-                let [ours_side, theirs_side] = *destination;
-                let resolved = resolve_three_way(
-                    &decision.new,
-                    None,
-                    ours_side.as_ref(),
-                    theirs_side.as_ref(),
-                    context,
-                )?;
-                settle(
-                    &decision.new,
-                    match resolved {
-                        MergeResolution::Conflict(kind) => Some(kind),
-                        _ => None,
-                    },
-                    merged,
-                    conflicts,
-                );
-                if let MergeResolution::Use(entry) = resolved {
-                    merged.insert(decision.new.clone(), entry);
-                }
                 settle(&decision.old, None, merged, conflicts);
-                // Compare against the same remapped ours that the flat path
-                // uses. Consuming a source removes its earlier walk count;
-                // a destination shared by two renames is counted only once.
-                let changed_destination = merged.get(&decision.new).copied() != ours_side;
-                *files_changed = (*files_changed + usize::from(changed_destination))
-                    .saturating_sub(usize::from(counted_destination) + usize::from(counted_source));
+                *files_changed = files_changed.saturating_sub(usize::from(counted_source));
                 if !clean {
                     notes.push(RenameConflictNote::Collision {
                         old: decision.old.clone(),
@@ -1954,13 +2283,162 @@ pub(crate) fn apply_incremental_renames(
                     });
                 }
             }
-            Some(RenameDeclined::DestinationBlocked) => {}
+            Some(RenameDeclined::DestinationBlocked) => {
+                let dir_blocked = dest_at(1 - index, &decision.new)
+                    .is_some_and(|entry| entry.mode == TreeItemMode::Tree)
+                    || merged
+                        .keys()
+                        .any(|path| path != &decision.new && path.starts_with(&decision.new))
+                    || conflicts
+                        .iter()
+                        .any(|(path, _)| path != &decision.new && path.starts_with(&decision.new))
+                    || other_adds[1 - index]
+                        .iter()
+                        .any(|path| path != &decision.new && path.starts_with(&decision.new))
+                    || carried_subtree_holds_a_file(source, merged, &decision.new)?;
+                if !dir_blocked {
+                    continue;
+                }
+                let (Some(base_entry), Some(side_entry), Some(other_entry)) = (
+                    base_at(index, &decision.old),
+                    dest_at(index, &decision.new),
+                    other_at(index, &decision.old),
+                ) else {
+                    continue;
+                };
+                let (ours_entry, theirs_entry) = match decision.side {
+                    MergeSide::Ours => (side_entry, other_entry),
+                    MergeSide::Theirs => (other_entry, side_entry),
+                };
+                walk_auto_merged.remove(&decision.old);
+                walk_auto_merged.remove(&decision.new);
+                match resolve_three_way(
+                    &decision.new,
+                    Some(&base_entry),
+                    Some(&ours_entry),
+                    Some(&theirs_entry),
+                    context,
+                )? {
+                    MergeResolution::Use(merged_entry) => {
+                        let auto_merged = ours_entry.hash != base_entry.hash
+                            && theirs_entry.hash != base_entry.hash
+                            && ours_entry.hash != theirs_entry.hash;
+                        let original_source = match decision.side {
+                            MergeSide::Ours => None,
+                            MergeSide::Theirs => Some(other_entry),
+                        };
+                        let counted_source = merged.get(&decision.old).copied() != original_source;
+                        settle(&decision.old, None, merged, conflicts);
+                        *files_changed = files_changed.saturating_sub(usize::from(counted_source));
+                        settle(&decision.new, None, merged, conflicts);
+                        merged.insert(decision.new.clone(), merged_entry);
+                        blocked_merges.insert(
+                            decision.new.clone(),
+                            BlockedRenameMerge::Clean {
+                                entry: merged_entry,
+                                auto_merged,
+                            },
+                        );
+                        consumed_blocked_sources.insert(decision.old.clone());
+                    }
+                    MergeResolution::Conflict(ConflictKind::BothChanged {
+                        driver,
+                        rendered,
+                        ..
+                    }) => {
+                        let original_source = match decision.side {
+                            MergeSide::Ours => None,
+                            MergeSide::Theirs => Some(other_entry),
+                        };
+                        let counted_source = merged.get(&decision.old).copied() != original_source;
+                        settle(&decision.old, None, merged, conflicts);
+                        *files_changed = files_changed.saturating_sub(usize::from(counted_source));
+                        settle(&decision.new, None, merged, conflicts);
+                        merged.insert(decision.new.clone(), side_entry);
+                        blocked_merges.insert(
+                            decision.new.clone(),
+                            BlockedRenameMerge::Conflict(FileDirectoryContentConflict {
+                                base: base_entry,
+                                ours: ours_entry,
+                                theirs: theirs_entry,
+                                driver,
+                                rendered,
+                            }),
+                        );
+                        consumed_blocked_sources.insert(decision.old.clone());
+                    }
+                    _ => {}
+                }
+            }
         }
+    }
+    // Pass B: settle every destination written by `DivergentRenames` and
+    // `DestinationCollision` once using the final `[ours_side, theirs_side]`
+    // entries from `collision_inputs` (MP2-16 / #1019).
+    for path in &divergent_dests {
+        walk_auto_merged.remove(path);
+        let Some(&[ours_side, theirs_side]) = collision_inputs.get(path) else {
+            continue;
+        };
+        let before_counted = collision_before_counted.get(path).copied().unwrap_or(false);
+        let kind = match (ours_side, theirs_side) {
+            (Some(ours_entry), Some(theirs_entry)) => rename_destination_conflict(
+                path,
+                &ours_entry,
+                &theirs_entry,
+                upstream,
+                conflict_style,
+                context,
+            )?,
+            (Some(entry), None) | (None, Some(entry)) => ConflictKind::RenameMerged {
+                content: entry,
+                kind: RenameConflictKind::RenameRename,
+            },
+            (None, None) => continue,
+        };
+        settle(path, Some(kind), merged, conflicts);
+        *files_changed = (*files_changed + usize::from(ours_side.is_some()))
+            .saturating_sub(usize::from(before_counted));
+    }
+    for path in &collision_dests {
+        if divergent_dests_seen.contains(path) {
+            continue;
+        }
+        walk_auto_merged.remove(path);
+        let Some(&[ours_side, theirs_side]) = collision_inputs.get(path) else {
+            continue;
+        };
+        let before_counted = collision_before_counted.get(path).copied().unwrap_or(false);
+        let resolved = resolve_three_way(
+            path,
+            None,
+            ours_side.as_ref(),
+            theirs_side.as_ref(),
+            context,
+        )?;
+        settle(
+            path,
+            match resolved {
+                MergeResolution::Conflict(kind) => Some(kind),
+                _ => None,
+            },
+            merged,
+            conflicts,
+        );
+        if let MergeResolution::Use(entry) = resolved {
+            merged.insert(path.clone(), entry);
+        }
+        let changed_destination = merged.get(path).copied() != ours_side;
+        *files_changed = (*files_changed + usize::from(changed_destination))
+            .saturating_sub(usize::from(before_counted));
     }
     Ok(RenameOutcome {
         decisions,
         limited,
         notes,
         forced: Vec::new(),
+        blocked_merges,
+        consumed_blocked_sources,
+        relocated_rename_paths: HashMap::new(),
     })
 }

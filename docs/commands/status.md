@@ -30,7 +30,9 @@ In a shallow clone, ahead/behind treats commits listed in `.libra/shallow` as
 roots. A corrupt shallow list hides the counts and warns rather than guessing.
 Optional pathspecs limit the reported staged, unstaged, unmerged, ignored, and
 untracked paths. They use the shared pathspec engine, including `:(top)`,
-`:(exclude)`, `:(icase)`, `:(literal)`, and `:(glob)` magic.
+`:(exclude)`, `:(icase)`, `:(literal)`, and `:(glob)` magic. When `:(icase)` is
+used from a subdirectory without `:(top)`, the current working directory prefix
+remains literal and case-folding applies only to the pathspec body.
 An in-progress merge is still reported as a global repository state even when
 the selected pathspec hides every conflicted path; `--exit-code` remains dirty
 until the merge is continued or aborted.
@@ -45,7 +47,11 @@ Tracked symlinks participate in the same HEAD/index/worktree comparison as
 regular files. `status` treats the symlink itself as the worktree object,
 compares the stored link target bytes, and reports target changes as
 modifications instead of following the link or treating dangling symlinks as
-deleted.
+deleted. When a tracked directory is replaced by a regular file in the working
+tree (for example, `dir` becomes a regular file while `dir/file` is tracked),
+`libra status` exits 0 and reports the shadowed tracked entry (`dir/file`) as
+deleted (e.g., ` D dir/file` in `--porcelain`, alongside `?? dir`) instead of
+failing with `LBR-IO-001`.
 
 With `core.filemode=true` (the Unix default) a tracked regular file whose
 owner-execute bit differs from the index while its content is unchanged is a
@@ -178,7 +184,10 @@ The counts are the commits reachable from only one side — the same two numbers
 `libra rev-list --left-right --count <upstream>...HEAD` prints (behind, then ahead). They are
 computed with the painting walk shared with `merge-base`, so merges, criss-cross and date-skewed
 histories count exactly as Git counts them; in a shallow repository the boundary commits are
-treated as roots. When the counts cannot be computed (a commit in either history cannot be read),
+treated as roots. In long human output (shared with `libra checkout` branch switching), a behind
+branch prints `Your branch is behind '<upstream>' by N commit(s), and can be fast-forwarded.` and a
+diverged branch hints `use "libra pull" if you want to integrate the remote branch with yours`,
+separated from following sections by a blank line. When the counts cannot be computed (a commit in either history cannot be read),
 status still succeeds: the short format shows no bracket, porcelain v2 omits `# branch.ab`, the
 long format omits the tracking sentence, JSON reports `ahead`/`behind` as `null`, and a
 `cannot count commits ahead/behind '<upstream>'` warning is emitted (code
@@ -765,7 +774,7 @@ a branch needs to be pushed or pulled, without having to run separate `libra log
 | Column display | `git status --column` | N/A | `libra status --column` (`--no-column` countermands) |
 | Ahead/behind display | `git status -sb` (text only) | N/A | Human + structured `upstream` object in JSON |
 | Find renames | `git status -M` | Automatic | `-M[<n>]` / `--find-renames` / `--renames` |
-| Ignore submodules | `git status --ignore-submodules` | N/A | N/A (no submodules) |
+| Ignore submodules | `git status --ignore-submodules` | N/A | `--ignore-submodules[=<when>]` (`none`, `untracked`, `dirty`, `all`) |
 | Structured JSON output | N/A | N/A | `--json` / `--machine` |
 | Error hints | Minimal | Minimal | Every error type has an actionable hint |
 
@@ -828,3 +837,20 @@ object store.
 > `gitdir: <dir>` pointer file (created by `libra clone --separate-git-dir`), this
 > command resolves the real metadata directory and reads `<dir>/libra.db` and
 > `<dir>/objects` instead of `<worktree>/.libra`.
+
+Tracked paths whose leading components are symbolic links are treated as deleted in the working tree and are never traversed; nested loops or links outside the repository therefore cannot make `status` fail or be read as unchanged.
+
+`-v`/`--verbose` appends the staged (HEAD↔index) unified diff to the long status; `-vv` appends the staged diff and then the unstaged (index↔worktree) diff, using Git's `c/`, `i/`, and `w/` status prefixes.
+## Wave AE Notes (`GIC-11`)
+
+- Aligns `-v` (staged `c/`/`i/` diff) and `-vv` (staged `c/`/`i/` plus unstaged `i/`/`w/` diff) prefixes and formatting with Git, completing `GII-10` verification (`#834`).
+
+## Wave AG Notes (`GIC-04`)
+
+- **Option & parsing parity (`GIC-04` / `#638`)**: supports `-M=<score>` (including non-UTF-8 `OsStr` argv), enforces glued-only `-u[<mode>]` matching Git (`TC-3614`), and adds `--ignore-submodules[=<when>]`.
+- **Porcelain v2 headers & conflict state (`TC-2734`, `TC-2773`, `TC-2804`)**: emits `# branch.oid` first and `# branch.head` second, formats `# branch.ab +0 -0` / `+? -?` and `[different]` accurately, excludes unmerged conflict paths from `staged.deleted`, and displays `You are currently reverting commit <short-oid>.` during an active conflicted revert.
+
+## Wave AH Notes (`GIC-02`, `GIC-14`, `GIC-17`)
+
+- **`status.displayCommentPrefix` (`GIC-02` / `#557`)**: honors cascaded `status.displayCommentPrefix` (`TC-2812`/`TC-2813`).
+- **Global `--bare` & `--work-tree` / `GIT_WORK_TREE` precedence (`GIC-14`, `GIC-17`)**: refuses global `--bare` without an explicit worktree, while explicit `--work-tree` or non-empty `GIT_WORK_TREE` overrides both `core.bare=true` and global `--bare` per Git `setup.c` precedence.

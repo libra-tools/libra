@@ -1,18 +1,31 @@
 //! Implements `ls-remote` to list refs advertised by a remote repository.
 
-use std::{io::Write, path::Path};
+use std::{
+    io::{self, Write},
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
+};
 
+use bytes::Bytes;
 use clap::Parser;
 use git_internal::errors::GitError;
+use path_absolutize::Absolutize;
 use serde::Serialize;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use url::Url;
 
 use crate::{
     command::fetch::{RemoteClient, is_pkt_line_io_error, resolve_remote_default_branch},
-    git_protocol::{PKT_LINE_PROTOCOL_ERROR_PREFIX, ServiceType::UploadPack},
+    git_protocol::{
+        PKT_LINE_PROTOCOL_ERROR_PREFIX, ServiceType::UploadPack, decode_pkt_line_header,
+        pkt_frame_payload_len,
+    },
     internal::{
         config::ConfigKv,
-        protocol::{DiscRef, ssh_client::is_ssh_spec},
+        protocol::{
+            DiscRef, DiscoveryResult, parse_discovered_references, ssh_client::is_ssh_spec,
+        },
     },
     utils::{
         error::{CliError, CliResult, StableErrorCode},
@@ -20,6 +33,12 @@ use crate::{
         util,
     },
 };
+
+/// Maximum pkt-line advertisement bytes accepted from a local `--upload-pack` helper (16 MiB).
+const UPLOAD_PACK_ADVERTISEMENT_LIMIT: usize = 16 * 1024 * 1024;
+
+/// Maximum consecutive idle wait for advertisement bytes from a local `--upload-pack` helper.
+const UPLOAD_PACK_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[path = "ls_remote_filter.rs"]
 mod ls_remote_filter;
@@ -77,8 +96,14 @@ pub struct LsRemoteArgs {
     #[clap(long)]
     pub symref: bool,
 
-    /// Remote name, URL, or local repository path
-    pub repository: String,
+    /// Program path used instead of built-in upload-pack for local repositories
+    /// (executed directly as `[program, <repo_path>]`, not via a shell)
+    #[clap(long = "upload-pack", value_name = "EXEC")]
+    pub upload_pack: Option<String>,
+
+    /// Remote name, URL, or local repository path (defaults to the sole
+    /// configured remote or `origin`)
+    pub repository: Option<String>,
 
     /// Optional ref patterns. Plain names match full refs or path components.
     pub patterns: Vec<String>,
@@ -115,6 +140,10 @@ struct LsRemoteOutput {
     /// derived from advertised branch tips (notably for local Libra sources).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     symrefs: Vec<LsRemoteSymref>,
+    /// True when the repository argument was omitted and resolved via the
+    /// default remote rule (controls stderr `From <url>` emission).
+    #[serde(skip)]
+    defaulted_repository: bool,
 }
 
 /// Parse `symref=<from>:<to>` capability tokens advertised by `git-upload-pack`
@@ -183,12 +212,18 @@ fn resolve_output_symrefs(
 enum LsRemoteError {
     #[error("failed to read remote configuration: {0}")]
     ConfigRead(String),
+    #[error("{0}")]
+    SshHostKeyPolicy(#[from] crate::command::fetch::SshHostKeyPolicyError),
+    #[error("No remote configured to list refs from.")]
+    NoRemoteConfigured,
     #[error("invalid remote '{spec}': {reason}")]
     InvalidRemote { spec: String, reason: String },
     #[error("invalid ref pattern '{pattern}': {reason}")]
     InvalidPattern { pattern: String, reason: String },
     #[error("unsupported ls-remote sort key '{0}'")]
     UnsupportedSortKey(String),
+    #[error("{0}")]
+    InvalidUploadPack(String),
     #[error("failed to discover references from '{remote}': {source}")]
     Discovery { remote: String, source: GitError },
 }
@@ -199,6 +234,9 @@ impl From<LsRemoteError> for CliError {
             LsRemoteError::ConfigRead(_) => {
                 CliError::fatal(error.to_string()).with_stable_code(StableErrorCode::IoReadFailed)
             }
+            LsRemoteError::SshHostKeyPolicy(policy) => policy.to_cli_error(),
+            LsRemoteError::NoRemoteConfigured => CliError::fatal(error.to_string())
+                .with_stable_code(StableErrorCode::RepoStateInvalid),
             LsRemoteError::InvalidRemote { .. } | LsRemoteError::InvalidPattern { .. } => {
                 CliError::command_usage(error.to_string())
                     .with_stable_code(StableErrorCode::CliInvalidTarget)
@@ -207,6 +245,8 @@ impl From<LsRemoteError> for CliError {
             LsRemoteError::UnsupportedSortKey(_) => CliError::command_usage(error.to_string())
                 .with_stable_code(StableErrorCode::CliInvalidArguments)
                 .with_hint("use '--sort=refname' or '--sort=version:refname'."),
+            LsRemoteError::InvalidUploadPack(_) => CliError::command_usage(error.to_string())
+                .with_stable_code(StableErrorCode::CliInvalidArguments),
             LsRemoteError::Discovery { source, .. } => match source {
                 GitError::UnAuthorized(_) => CliError::fatal(error.to_string())
                     .with_stable_code(StableErrorCode::AuthPermissionDenied)
@@ -229,6 +269,14 @@ impl From<LsRemoteError> for CliError {
                     CliError::fatal(source.to_string())
                         .with_stable_code(StableErrorCode::AuthPermissionDenied)
                         .with_hint(crate::internal::protocol::ssh_client::SSH_PUBLIC_KEY_AUTHENTICATION_HINT)
+                }
+                GitError::IOError(source)
+                    if let Some(failure) =
+                        crate::internal::protocol::ssh_client::ssh_connection_failed(source) =>
+                {
+                    CliError::fatal(failure.to_string())
+                        .with_stable_code(StableErrorCode::NetworkUnavailable)
+                        .with_hint(failure.hint())
                 }
                 GitError::IOError(source) if is_pkt_line_io_error(source) => {
                     CliError::fatal(error.to_string())
@@ -260,7 +308,11 @@ async fn run_ls_remote(
     args: LsRemoteArgs,
     output: &OutputConfig,
 ) -> Result<LsRemoteOutput, LsRemoteError> {
-    let (remote_display, remote_url, remote_name) = resolve_remote(&args.repository).await?;
+    let defaulted_repository = args.repository.is_none();
+    let (remote_display, remote_url, remote_name) = match args.repository.as_deref() {
+        Some(repository) => resolve_remote(repository).await?,
+        None => resolve_default_remote().await?,
+    };
     let visible_remote = visible_remote_display(&remote_display, remote_name.as_deref());
     if args.get_url {
         return Ok(LsRemoteOutput {
@@ -275,38 +327,53 @@ async fn run_ls_remote(
             patterns: args.patterns,
             entries: Vec::new(),
             symrefs: Vec::new(),
+            defaulted_repository,
         });
     }
 
-    let host_key_confirmation =
-        crate::internal::protocol::ssh_client::host_key_confirmation_for_output(output);
-    let client = RemoteClient::from_spec_with_remote_and_confirmation(
-        &remote_url,
-        remote_name.as_deref(),
-        host_key_confirmation,
-    )
-    .await
-    .map_err(|reason| LsRemoteError::InvalidRemote {
-        spec: visible_remote.clone(),
-        reason: sanitize_remote_error_reason(&reason, &remote_url),
-    })?;
-    let discovery = client
-        .discovery_reference(UploadPack)
+    let discovery = if let Some(program) = args.upload_pack.as_deref() {
+        discover_via_local_upload_pack(program, &remote_url, &visible_remote).await?
+    } else {
+        let host_key_confirmation =
+            crate::internal::protocol::ssh_client::host_key_confirmation_for_output(output);
+        let aliased_spec = resolve_missing_dot_git_libra_alias(&remote_url);
+        let client_spec = aliased_spec.as_deref().unwrap_or(&remote_url);
+        let client = RemoteClient::from_spec_with_remote_and_confirmation(
+            client_spec,
+            remote_name.as_deref(),
+            host_key_confirmation,
+        )
         .await
-        .map_err(|source| {
-            let source = match &source {
-                GitError::IOError(error)
-                    if crate::internal::protocol::ssh_client::is_ssh_public_key_authentication_failed(error) =>
-                {
-                    source
+        .map_err(|err| match err {
+            crate::command::fetch::RemoteClientInitError::SshHostKeyPolicy(policy) => {
+                LsRemoteError::SshHostKeyPolicy(policy)
+            }
+            crate::command::fetch::RemoteClientInitError::InvalidSpec(reason) => {
+                LsRemoteError::InvalidRemote {
+                    spec: visible_remote.clone(),
+                    reason: sanitize_remote_error_reason(&reason, &remote_url),
                 }
-                _ => sanitize_discovery_error(source, &remote_url),
-            };
-            LsRemoteError::Discovery {
-                remote: visible_remote.clone(),
-                source,
             }
         })?;
+        client
+            .discovery_reference(UploadPack)
+            .await
+            .map_err(|source| {
+                let source = match &source {
+                    GitError::IOError(error)
+                        if crate::internal::protocol::ssh_client::is_ssh_public_key_authentication_failed(error)
+                            || crate::internal::protocol::ssh_client::is_ssh_connection_failed(error) =>
+                    {
+                        source
+                    }
+                    _ => sanitize_discovery_error(source, &remote_url),
+                };
+                LsRemoteError::Discovery {
+                    remote: visible_remote.clone(),
+                    source,
+                }
+            })?
+    };
     let patterns = compile_patterns(&args.patterns)?;
     let mut entries: Vec<LsRemoteEntry> = discovery
         .refs
@@ -338,7 +405,29 @@ async fn run_ls_remote(
         patterns: args.patterns,
         entries,
         symrefs,
+        defaulted_repository,
     })
+}
+
+async fn resolve_default_remote() -> Result<(String, String, Option<String>), LsRemoteError> {
+    if util::try_get_storage_path(None).is_err() {
+        return Err(LsRemoteError::NoRemoteConfigured);
+    }
+
+    let remotes = ConfigKv::all_remote_configs()
+        .await
+        .map_err(|error| LsRemoteError::ConfigRead(error.to_string()))?;
+    if remotes.len() == 1 {
+        let remote = remotes
+            .into_iter()
+            .next()
+            .ok_or(LsRemoteError::NoRemoteConfigured)?;
+        return Ok((remote.name.clone(), remote.url, Some(remote.name)));
+    }
+    if let Some(origin) = remotes.into_iter().find(|remote| remote.name == "origin") {
+        return Ok((origin.name.clone(), origin.url, Some(origin.name)));
+    }
+    Err(LsRemoteError::NoRemoteConfigured)
 }
 
 async fn resolve_remote(
@@ -361,7 +450,10 @@ async fn resolve_remote(
 }
 
 fn is_unambiguous_direct_remote_spec(repository: &str) -> bool {
-    if is_ssh_spec(repository) || Url::parse(repository).is_ok() {
+    if crate::internal::protocol::allow_policy::is_ext_spec(repository)
+        || is_ssh_spec(repository)
+        || Url::parse(repository).is_ok()
+    {
         return true;
     }
 
@@ -371,6 +463,269 @@ fn is_unambiguous_direct_remote_spec(repository: &str) -> bool {
         || repository.starts_with("../")
         || repository.starts_with(".\\")
         || repository.starts_with("..\\")
+}
+
+/// Resolve a remote specification to an absolute local directory path for
+/// `--upload-pack`. Network URLs (SSH, HTTP(S), Git, etc.) and bundle files are
+/// rejected with `InvalidUploadPack` (exit 129, `LBR-CLI-002`).
+fn resolve_local_upload_pack_target(
+    remote_url: &str,
+    visible_remote: &str,
+) -> Result<PathBuf, LsRemoteError> {
+    if is_ssh_spec(remote_url) {
+        return Err(LsRemoteError::InvalidUploadPack(
+            "--upload-pack is only supported for local repositories".to_string(),
+        ));
+    }
+
+    let local_path = if let Ok(url) = Url::parse(remote_url) {
+        if url.scheme() != "file" {
+            return Err(LsRemoteError::InvalidUploadPack(
+                "--upload-pack is only supported for local repositories".to_string(),
+            ));
+        }
+        url.to_file_path()
+            .map_err(|()| LsRemoteError::InvalidRemote {
+                spec: visible_remote.to_string(),
+                reason: "invalid file:// repository URL".to_string(),
+            })?
+    } else {
+        PathBuf::from(remote_url)
+    };
+
+    if local_path.is_file() {
+        return Err(LsRemoteError::InvalidUploadPack(
+            "--upload-pack is only supported for local repositories".to_string(),
+        ));
+    }
+
+    if let Ok(canon) = std::fs::canonicalize(&local_path) {
+        return Ok(canon);
+    }
+    let abs = local_path
+        .absolutize()
+        .map(|p| p.into_owned())
+        .map_err(|err| LsRemoteError::InvalidRemote {
+            spec: visible_remote.to_string(),
+            reason: format!("failed to resolve local repository path: {err}"),
+        })?;
+    Ok(abs)
+}
+
+/// Rewrite a plain local `<dir>/.git` path to `<dir>` exclusively for
+/// `ls-remote` (without `--upload-pack`) when `<dir>/.git` does not exist
+/// (`symlink_metadata` fails with `NotFound`, so existing dirs and dangling
+/// symlinks are left untouched) and `<dir>` contains a sibling Libra store
+/// (`.libra/libra.db` or redb storage markers).
+///
+/// The original URL is preserved for `From <url>`, `--get-url`, `--json`, and
+/// diagnostic messages (ADR-I1044-03).
+fn resolve_missing_dot_git_libra_alias(spec: &str) -> Option<String> {
+    if crate::internal::protocol::allow_policy::is_ext_spec(spec)
+        || is_ssh_spec(spec)
+        || Url::parse(spec).is_ok()
+    {
+        return None;
+    }
+
+    let trimmed = spec.trim_end_matches('/');
+    let path = Path::new(trimmed);
+    if path.file_name() != Some(std::ffi::OsStr::new(".git")) {
+        return None;
+    }
+
+    match std::fs::symlink_metadata(path) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        _ => return None,
+    }
+
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        Some(_) => Path::new("."),
+        None => return None,
+    };
+
+    let libra_dir = parent.join(util::ROOT_DIR);
+    let has_libra_repo = libra_dir.join(util::DATABASE).try_exists().unwrap_or(false)
+        || crate::storage::runtime::has_redb_storage_markers(&libra_dir);
+    if !has_libra_repo {
+        return None;
+    }
+
+    Some(parent.to_string_lossy().into_owned())
+}
+
+async fn reap_upload_pack_child(child: &mut tokio::process::Child) {
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+}
+
+/// Discover references by invoking a local `--upload-pack=<program>` executable
+/// directly as `[program, <absolute_repo_path>]` (no shell), writing pkt-line
+/// flush `0000` and closing stdin before reading up to
+/// [`UPLOAD_PACK_ADVERTISEMENT_LIMIT`] bytes of pkt-line advertisement, with a
+/// [`UPLOAD_PACK_IDLE_TIMEOUT`] consecutive read-idle deadline. Any limit
+/// overrun, malformed pkt-line header, I/O error, or idle timeout kills and
+/// waits the spawned helper before returning.
+async fn discover_via_local_upload_pack(
+    program: &str,
+    remote_url: &str,
+    visible_remote: &str,
+) -> Result<DiscoveryResult, LsRemoteError> {
+    if program.is_empty() || program.starts_with('-') {
+        return Err(LsRemoteError::InvalidUploadPack(
+            "--upload-pack program path must be non-empty and must not start with '-'".to_string(),
+        ));
+    }
+
+    let target_path = resolve_local_upload_pack_target(remote_url, visible_remote)?;
+
+    let mut child = tokio::process::Command::new(program)
+        .arg(&target_path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .map_err(|err| LsRemoteError::Discovery {
+            remote: visible_remote.to_string(),
+            source: GitError::IOError(err),
+        })?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        let write_res = stdin.write_all(b"0000").await;
+        if let Err(err) = write_res
+            && err.kind() != io::ErrorKind::BrokenPipe
+        {
+            reap_upload_pack_child(&mut child).await;
+            return Err(LsRemoteError::Discovery {
+                remote: visible_remote.to_string(),
+                source: GitError::IOError(err),
+            });
+        }
+        let _ = stdin.shutdown().await;
+    }
+
+    let Some(mut stdout) = child.stdout.take() else {
+        reap_upload_pack_child(&mut child).await;
+        return Err(LsRemoteError::Discovery {
+            remote: visible_remote.to_string(),
+            source: GitError::IOError(io::Error::other("upload-pack stdout pipe unavailable")),
+        });
+    };
+
+    let mut advertisement = Vec::new();
+    let mut next_frame_offset: usize = 0;
+    let mut chunk = [0u8; 8192];
+    loop {
+        let n = match tokio::time::timeout(UPLOAD_PACK_IDLE_TIMEOUT, stdout.read(&mut chunk)).await
+        {
+            Ok(Ok(n)) => n,
+            Ok(Err(err)) => {
+                drop(stdout);
+                reap_upload_pack_child(&mut child).await;
+                return Err(LsRemoteError::Discovery {
+                    remote: visible_remote.to_string(),
+                    source: GitError::IOError(err),
+                });
+            }
+            Err(_elapsed) => {
+                drop(stdout);
+                reap_upload_pack_child(&mut child).await;
+                return Err(LsRemoteError::Discovery {
+                    remote: visible_remote.to_string(),
+                    source: GitError::NetworkError(format!(
+                        "{PKT_LINE_PROTOCOL_ERROR_PREFIX}upload-pack helper timed out after {}s without sending advertisement bytes",
+                        UPLOAD_PACK_IDLE_TIMEOUT.as_secs()
+                    )),
+                });
+            }
+        };
+        if n == 0 {
+            break;
+        }
+        if advertisement.len().saturating_add(n) > UPLOAD_PACK_ADVERTISEMENT_LIMIT {
+            drop(stdout);
+            reap_upload_pack_child(&mut child).await;
+            return Err(LsRemoteError::Discovery {
+                remote: visible_remote.to_string(),
+                source: GitError::NetworkError(format!(
+                    "{PKT_LINE_PROTOCOL_ERROR_PREFIX}upload-pack advertisement exceeded {UPLOAD_PACK_ADVERTISEMENT_LIMIT} bytes"
+                )),
+            });
+        }
+        advertisement.extend_from_slice(&chunk[..n]);
+
+        while advertisement.len().saturating_sub(next_frame_offset) >= 4 {
+            let header = [
+                advertisement[next_frame_offset],
+                advertisement[next_frame_offset + 1],
+                advertisement[next_frame_offset + 2],
+                advertisement[next_frame_offset + 3],
+            ];
+            let frame_len = match decode_pkt_line_header(&header)
+                .and_then(|len| pkt_frame_payload_len(len).map(|_| len).map_err(Into::into))
+            {
+                Ok(0) => 4usize,
+                Ok(len) => len as usize,
+                Err(err) => {
+                    drop(stdout);
+                    reap_upload_pack_child(&mut child).await;
+                    return Err(LsRemoteError::Discovery {
+                        remote: visible_remote.to_string(),
+                        source: GitError::NetworkError(err.to_string()),
+                    });
+                }
+            };
+            next_frame_offset = next_frame_offset.saturating_add(frame_len);
+        }
+    }
+    drop(stdout);
+
+    let status = match tokio::time::timeout(UPLOAD_PACK_IDLE_TIMEOUT, child.wait()).await {
+        Ok(Ok(status)) => status,
+        Ok(Err(err)) => {
+            reap_upload_pack_child(&mut child).await;
+            return Err(LsRemoteError::Discovery {
+                remote: visible_remote.to_string(),
+                source: GitError::IOError(err),
+            });
+        }
+        Err(_elapsed) => {
+            reap_upload_pack_child(&mut child).await;
+            return Err(LsRemoteError::Discovery {
+                remote: visible_remote.to_string(),
+                source: GitError::NetworkError(format!(
+                    "{PKT_LINE_PROTOCOL_ERROR_PREFIX}upload-pack helper timed out after closing stdout"
+                )),
+            });
+        }
+    };
+    if !status.success() {
+        return Err(LsRemoteError::Discovery {
+            remote: visible_remote.to_string(),
+            source: GitError::IOError(io::Error::other(format!(
+                "upload-pack helper '{program}' exited with {status}"
+            ))),
+        });
+    }
+
+    parse_discovered_references(Bytes::from(advertisement), UploadPack).map_err(|err| {
+        let wrapped = match err {
+            GitError::NetworkError(detail)
+                if detail.starts_with(PKT_LINE_PROTOCOL_ERROR_PREFIX) =>
+            {
+                GitError::NetworkError(detail)
+            }
+            GitError::NetworkError(detail) => {
+                GitError::NetworkError(format!("{PKT_LINE_PROTOCOL_ERROR_PREFIX}{detail}"))
+            }
+            other => GitError::NetworkError(format!("{PKT_LINE_PROTOCOL_ERROR_PREFIX}{other}")),
+        };
+        LsRemoteError::Discovery {
+            remote: visible_remote.to_string(),
+            source: wrapped,
+        }
+    })
 }
 
 fn render_ls_remote_output(data: &LsRemoteOutput, output: &OutputConfig) -> CliResult<()> {
@@ -384,6 +739,13 @@ fn render_ls_remote_output(data: &LsRemoteOutput, output: &OutputConfig) -> CliR
         writeln!(writer, "{}", data.url)
             .map_err(|error| CliError::io(format!("failed to write ls-remote URL: {error}")))
     } else {
+        if data.defaulted_repository {
+            let stderr = std::io::stderr();
+            let mut err_writer = stderr.lock();
+            writeln!(err_writer, "From {}", data.url).map_err(|error| {
+                CliError::io(format!("failed to write ls-remote header: {error}"))
+            })?;
+        }
         let stdout = std::io::stdout();
         let mut writer = stdout.lock();
         write_ref_lines(&mut writer, data)
@@ -1084,6 +1446,12 @@ mod pkt_line_boundary_tests {
             .unwrap()
     }
 
+    /// Upper bound for local loopback pkt-line boundary tests; wide enough to
+    /// absorb heavy CI disk contention during SQLite repo initialization while
+    /// still catching genuine hangs.
+    const PKT_LINE_BOUNDARY_TEST_TIMEOUT: Duration = Duration::from_secs(300);
+    const PKT_LINE_MOCK_STOP_TIMEOUT: Duration = Duration::from_secs(30);
+
     impl TestServer {
         async fn start(mode: ResponseMode) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1119,7 +1487,7 @@ mod pkt_line_boundary_tests {
                 .expect("mock stopped once")
                 .send(())
                 .expect("mock still running");
-            tokio::time::timeout(Duration::from_secs(5), &mut self.task)
+            tokio::time::timeout(PKT_LINE_MOCK_STOP_TIMEOUT, &mut self.task)
                 .await
                 .expect("mock shutdown bounded")
                 .expect("mock shutdown succeeds");
@@ -1142,7 +1510,7 @@ mod pkt_line_boundary_tests {
         ])
         .unwrap();
         let error = tokio::time::timeout(
-            Duration::from_secs(45),
+            PKT_LINE_BOUNDARY_TEST_TIMEOUT,
             clone::execute_safe(args, &OutputConfig::default()),
         )
         .await
@@ -1193,7 +1561,7 @@ mod pkt_line_boundary_tests {
             let output = OutputConfig::default();
             let destination = repo.path().join("clone-target");
             let before = server.requests().len();
-            let error = tokio::time::timeout(Duration::from_secs(45), async {
+            let error = tokio::time::timeout(PKT_LINE_BOUNDARY_TEST_TIMEOUT, async {
                 match command {
                     "fetch" => fetch::execute_safe(
                         FetchArgs::try_parse_from(["fetch", "origin"]).unwrap(),
@@ -1287,7 +1655,7 @@ mod pkt_line_boundary_tests {
             let output = OutputConfig::default();
             let destination = repo.path().join("clone-target");
             let before = server.requests().len();
-            let error = tokio::time::timeout(Duration::from_secs(45), async {
+            let error = tokio::time::timeout(PKT_LINE_BOUNDARY_TEST_TIMEOUT, async {
                 match command {
                     "fetch" => fetch::execute_safe(
                         FetchArgs::try_parse_from(["fetch", "origin"]).unwrap(),
@@ -1373,7 +1741,7 @@ mod pkt_line_boundary_tests {
         assert!(ConfigKv::get("protocol.version").await.unwrap().is_none());
         let mut server = TestServer::start(ResponseMode::ProtocolV2Advertisement).await;
         let result = tokio::time::timeout(
-            Duration::from_secs(45),
+            PKT_LINE_BOUNDARY_TEST_TIMEOUT,
             super::run_ls_remote(
                 LsRemoteArgs::try_parse_from(["ls-remote", server.url.as_str()]).unwrap(),
                 &OutputConfig::default(),
@@ -1411,12 +1779,7 @@ mod pkt_line_boundary_tests {
     #[serial(env, cwd, hash_kind)]
     #[serial]
     async fn pkt_line_empty_discovery_http_tail_maps_net_002() {
-        use sea_orm::{EntityTrait, QueryOrder};
-
-        use crate::{
-            git_protocol::{PktFrameError, PktLineError},
-            internal::{db::get_db_conn_instance, model::reference},
-        };
+        use crate::git_protocol::{PktFrameError, PktLineError};
 
         // Tokio block_on polls this root future on its calling thread.
         tokio::task::yield_now().await;
@@ -1438,7 +1801,7 @@ mod pkt_line_boundary_tests {
                 })
                 .await;
                 let data = tokio::time::timeout(
-                    Duration::from_secs(45),
+                    PKT_LINE_BOUNDARY_TEST_TIMEOUT,
                     super::run_ls_remote(
                         LsRemoteArgs::try_parse_from(["ls-remote", server.url.as_str()]).unwrap(),
                         &OutputConfig::default(),
@@ -1450,7 +1813,7 @@ mod pkt_line_boundary_tests {
                 assert!(data.entries.is_empty());
                 assert!(!data.exit_code);
                 tokio::time::timeout(
-                    Duration::from_secs(45),
+                    PKT_LINE_BOUNDARY_TEST_TIMEOUT,
                     super::execute_safe(
                         LsRemoteArgs::try_parse_from(["ls-remote", server.url.as_str()]).unwrap(),
                         &OutputConfig::default(),
@@ -1481,10 +1844,10 @@ mod pkt_line_boundary_tests {
                             .await
                             .unwrap();
                     }
-                    let db = get_db_conn_instance().await;
-                    let refs_before = reference::Entity::find()
-                        .order_by_asc(reference::Column::Id)
-                        .all(&db)
+                    let refs_before = crate::storage::runtime::open_current_git_store_read_only()
+                        .await
+                        .unwrap()
+                        .list_refs(None)
                         .await
                         .unwrap();
                     let fetch_head = repo.path().join(".libra/FETCH_HEAD");
@@ -1494,7 +1857,7 @@ mod pkt_line_boundary_tests {
                     let output = OutputConfig::default();
                     let destination = repo.path().join("clone-target");
                     let before = server.requests().len();
-                    let error = tokio::time::timeout(Duration::from_secs(45), async {
+                    let error = tokio::time::timeout(PKT_LINE_BOUNDARY_TEST_TIMEOUT, async {
                         match command {
                             "fetch" => fetch::execute_safe(
                                 FetchArgs::try_parse_from(["fetch", "origin"]).unwrap(),
@@ -1576,9 +1939,10 @@ mod pkt_line_boundary_tests {
                         );
                     }
                     assert_eq!(
-                        reference::Entity::find()
-                            .order_by_asc(reference::Column::Id)
-                            .all(&db)
+                        crate::storage::runtime::open_current_git_store_read_only()
+                            .await
+                            .unwrap()
+                            .list_refs(None)
                             .await
                             .unwrap(),
                         refs_before
@@ -1596,5 +1960,52 @@ mod pkt_line_boundary_tests {
                 server.stop().await;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::utils::error::{CliError, StableErrorCode};
+
+    #[test]
+    fn ssh_policy_config_error_mapping_ls_remote() {
+        use crate::command::fetch::{SshHostKeyPolicyError, SshPolicyScope};
+
+        let read_err: CliError =
+            LsRemoteError::SshHostKeyPolicy(SshHostKeyPolicyError::ReadFailed {
+                scope: SshPolicyScope::Global,
+            })
+            .into();
+        assert_eq!(read_err.stable_code(), StableErrorCode::IoReadFailed);
+        assert_ne!(read_err.stable_code(), StableErrorCode::CliInvalidTarget);
+        assert!(read_err.message().contains("ssh.strictHostKeyChecking"));
+        assert!(read_err.message().contains("global config"));
+        assert!(!read_err.hints().is_empty());
+        let json_read: serde_json::Value =
+            serde_json::from_str(&read_err.render_json()).expect("valid json");
+        assert_eq!(json_read["error_code"], "LBR-IO-001");
+
+        let invalid_err: CliError =
+            LsRemoteError::SshHostKeyPolicy(SshHostKeyPolicyError::InvalidValue {
+                scope: SshPolicyScope::System,
+            })
+            .into();
+        assert_eq!(
+            invalid_err.stable_code(),
+            StableErrorCode::CliInvalidArguments
+        );
+        assert_ne!(invalid_err.stable_code(), StableErrorCode::CliInvalidTarget);
+        assert!(invalid_err.message().contains("ssh.strictHostKeyChecking"));
+        assert!(invalid_err.message().contains("system config"));
+        assert!(!invalid_err.hints().is_empty());
+
+        // Ordinary invalid remote stays CliInvalidTarget.
+        let url_err: CliError = LsRemoteError::InvalidRemote {
+            spec: "ftp://example.invalid/repo".to_string(),
+            reason: "unsupported remote scheme 'ftp'".to_string(),
+        }
+        .into();
+        assert_eq!(url_err.stable_code(), StableErrorCode::CliInvalidTarget);
     }
 }

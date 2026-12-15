@@ -7,9 +7,9 @@
 ## 对比 Git 与兼容性
 
 - 兼容级别：`partial`。
-- 已支持：`merge-base <a> <b>`（单 base）、`--all`（全部 LCA）、`--is-ancestor`（exit 0/1）、`--json`/`--machine`。
+- 已支持：`merge-base <a> <b>`（单 base）、`--all`（全部 LCA）、`--is-ancestor`（exit 0/1）、`--octopus [--all]`（多提交最佳共同祖先）、`--independent`、`--fork-point <ref> [<commit>]`、`--json`/`--machine`。
 - 退出码：0 找到/祖先成立；1 无共同祖先/祖先不成立（无输出，**对齐 Git**——计划早期写「无共同祖先 → 128」与 Git 不符，Git 此情形 exit 1、128 留给坏 rev，已据此调和）；128 坏 rev / 参数个数错误。
-- 未公开（延后）：多于两个提交、`--octopus`/`--independent`/`--fork-point`。
+- 多提交仅用于 `--octopus`/`--independent`；`--fork-point` 为 `<ref> [<commit>]`，空 reflog 输出空并 exit 1。
 
 ## 设计方案
 
@@ -41,7 +41,7 @@
 | 类别 | 未完成项 | 当前处理 |
 |---|---|---|
 | 共享收口（Phase B） | 只剩 `log A...B` 未迁移到 `internal/merge_base.rs`（`rebase`/`am` 已迁） | **有意延后**：迁移会改变 `log A..B` 输出，需 golden 回归 + `legacy-merge-base` 开关（计划要求）。 |
-| 兼容差异项 | 多提交、`--octopus`/`--independent`/`--fork-point` | 延后。 |
+| ✅ 已实现 | 多提交、`-a`/`--all`、`--is-ancestor` 元数/退出码、`--octopus`/`--independent`/单参 `--fork-point <ref>` | 已于 MX-12 与 Wave AC `CSR2-10`（2026-12-06）全部交付并闭环。 |
 | ✅ 已实现 | LCA dominated 计算的 O(common×E) 全祖先遍历 | 已由 paint-down 取代（MG-01）：极大化只作用于候选集，单候选直接返回。 |
 | 性能（延后） | commit-graph generation 的消费，以及依赖 generation 的提前退出（Git 的 side-exhaustion / single-result 早退） | **尚未排期**：本仓库只有 commit-graph writer、无 reader，早退在只有 committer date 时不成立。重启条件：reader 基础设施落地且 profiling 证明保守终止不足。 |
 

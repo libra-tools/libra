@@ -22,7 +22,7 @@ libra show --no-textconv HEAD
 
 ### `--color-moved[=<mode>]` / `--color-moved-ws=<modes>`
 
-`show` 与 `libra diff --color-moved` 一致地为移动行着色（删除侧粗体洋红、新增侧粗体青）；`--no-color-moved` 取消先前标志（后写者胜出），`--color-moved-ws` 选择匹配移动行的空白规则。着色是后处理步骤，可与 `--word-diff`/`--color-words` 组合，且 diff 段与同选项的 `libra diff` 逐字节一致。
+`show` 与 `libra diff --color-moved` 一致地为移动行着色（删除侧粗体洋红、新增侧粗体青）；`--no-color-moved` 取消先前标志（后写者胜出），`--color-moved-ws` 选择匹配移动行的空白规则。`--color-moved` 与 `--color-moved-ws` 均在渲染前前置校验，非法取值以 `LBR-CLI-002` 拒绝。当同时启用 `--word-diff`、`--color-words` 或 `--word-diff-regex` 时，`--color-moved` 在普通提交、根提交和带 pathspec 过滤的调用上均不生效（`show --color-moved --word-diff` 与 `show --word-diff` 逐字节一致，对齐 Git）。
 
 ```bash
 libra show --color=always --color-moved HEAD
@@ -31,7 +31,7 @@ libra show --color=always --color-moved --word-diff HEAD
 
 ### `--word-diff[=<mode>]` / `--word-diff-regex` / `--color-words`
 
-`show` 的补丁正文可用与 `libra log -p` 相同的词级 diff 选项：默认 `plain`，另有 `porcelain`/`color`/`none`；`--word-diff-regex=<re>` 指定分词正则，`--color-words[=<re>]` 是彩色简写（优先于 `--word-diff=plain`）。均复用共享 diff 渲染器，字节与 `libra diff` 一致；非法模式以 `LBR-CLI-002` 拒绝。
+`show` 的补丁正文可用与 `libra log -p` 相同的词级 diff 选项：默认 `plain`，另有 `porcelain`/`color`/`none`；`--word-diff-regex=<re>` 指定分词正则，`--color-words[=<re>]` 是彩色简写（优先于 `--word-diff=plain`）。均在普通提交、根提交和带 pathspec 过滤的调用上复用共享 diff 渲染器，字节与 `libra diff` 一致；非法模式以 `LBR-CLI-002` 拒绝。
 
 ```bash
 libra show --word-diff HEAD
@@ -40,11 +40,11 @@ libra show --color=always --color-words HEAD
 
 ### `--patience` / `--anchored=<text>`
 
-`--patience` 用 patience 算法渲染补丁；`--anchored=<text>` 以包含 TEXT 的行为锚点。两者转发到共享 `libra diff` 引擎，补丁主体与同一提交的 `libra diff --patience`/`--anchored=<text>` 一致。
+`--patience` 用 patience 算法渲染补丁；可重复的 `--anchored=<text>` 以包含 TEXT 的行为锚点。两者在普通提交、根提交和带 pathspec 过滤的调用（`libra show --patience --anchored=<text> <rev> -- <path>`）上统一转发到共享 `libra diff` 引擎，补丁主体与同一提交的 `libra diff --patience`/`--anchored=<text>` 一致。
 
 ```bash
 libra show --patience HEAD
-libra show --anchored=keep HEAD
+libra show --patience --anchored=keep HEAD -- src/
 ```
 
 ## 概要
@@ -57,9 +57,27 @@ libra show [OPTIONS] [OBJECT] [-- <PATHS>...]
 
 `libra show` 解析单个对象引用并渲染其内容。默认目标是 `HEAD`。它理解 commit-ish 引用（`HEAD~2`、分支名、标签名）、原始 SHA-1 哈希，以及用于从给定修订的树中提取特定 blob 的 `REV:path` 语法。
 
-对于提交，输出包含头部（作者、提交者、日期、消息），随后是 unified diff（“patch”）。`--no-patch`、`--stat` 和 `--name-only` 等标志控制显示多少 diff 上下文。对于附注标签，会先打印 tagger 元数据和消息，然后打印目标对象。树会列出其条目，blob 会打印文本内容（或二进制摘要）。
+In show, colons inside a ^{/pattern} search are not path separators, and a :/pattern search names a commit, so format.pretty applies as in Git.
+
+对于提交，输出包含头部（作者、提交者、日期、消息），随后是 unified diff（“patch”），其 hunk 头（`@@ ... @@ <func>`）使用默认函数头规则附带函数上下文（`show` 不读取按路径 diff driver 的 `diff.<driver>.xfuncname`，`DEFER-DIFF-15`）。`--no-patch`、`--stat` 和 `--name-only` 等标志控制显示多少 diff 上下文。对于附注标签，会先打印 tagger 元数据和消息，然后打印目标对象。树会列出其条目，blob 会打印文本内容（或二进制摘要）。
 
 当 stdout 被管道连接且下游命令提前退出时，`libra show` 会静默正常结束，不打印 panic/backtrace 或 `Broken pipe` 诊断。
+
+### 修订路径与索引 Blob
+
+show normalizes ./ in revision paths before the tree lookup
+
+只有以 `./` 或 `../` 开头的 `<rev>:<path>` 才会按当前工作目录解析并折叠内部 `.`/`..`；不带前缀的中间 `..` 保持字面查树。任何越出工作树的 `./` 或 `../` 路径会在解析修订与查树之前以非零退出失败（`LBR-CLI-003`）且 stdout 为空。
+
+show :path reads the index blob
+
+`:<path>`、`:0:<path>` 与 `:./<path>` 直接读取索引中的暂存 blob。路径缺失、stage 不匹配或越界路径均以 `LBR-CLI-003` 返回真实索引诊断（不再改写为 `bad revision`）；索引加载失败（包括被截断或损坏的 `.libra/index`）统一报告 `LBR-IO-001`（不宣称该路径返回 `LBR-REPO-002`）。
+
+### `--quiet` 与显式格式
+
+show --quiet with --format still prints the format and suppresses the diff
+
+在 `--quiet` 模式下，`libra show` 先完整执行校验（包括补丁/对象检查），校验失败时以非零退出且 stdout 为空；校验通过后，仅当目标为提交且命令行显式给出 `--format`、`--pretty`（含 `--pretty=medium`）或 `--oneline` 时打印格式化提交头并抑制 diff——即便同时指定 `--stat`、`--name-only`、`--name-status`、`--raw` 或 `--patch-with-stat` 也只打印提交头（与 Git 的有意差异：Git 下显式 diff 选项可重新启用 diff 或报错）。无显式格式（含仅配置 `format.pretty`）以及附注标签、树和 blob 在 `--quiet` 下 stdout 均为空。
 
 ### 默认布局
 
@@ -79,7 +97,7 @@ libra show HEAD:dir1
 libra show <tree-oid>
 ```
 
-使用 `--pretty=format:<模板>` / `--format=format:<模板>` 时，若其后没有补丁或 `--stat` 输出（`--no-patch`），模板渲染结果即全部输出，不再追加多余空行；其后有补丁或统计块时保留分隔换行。`tformat:` 与命名/隐式模板保持结尾换行。
+使用 `--pretty=format:<模板>` / `--format=format:<模板>` 时，若其后没有补丁或 `--stat` 输出（`--no-patch`），模板渲染结果即全部输出，不再追加多余终止换行（例如无正文提交上的 `libra show -s --pretty=format:%b HEAD` 恰为 0 字节，`libra show --no-patch --pretty=format:%B` 与 Git 2.56.0 逐字节一致、不附带额外尾换行）；其后有补丁或统计块时保留分隔换行。`tformat:` 与裸模板/命名预设保持结尾换行。
 
 ## 选项
 
@@ -102,7 +120,8 @@ libra show <tree-oid>
 | `--no-expand-tabs` | | 不在提交消息中展开 tab。接受式 no-op：Libra 的 show 逐字打印 tab。 |
 | `--no-notes` | | 不显示提交 notes。接受式 no-op：Libra 的 show 从不内联显示 notes。 |
 | `--no-mailmap` | | 不应用 `.mailmap`。接受式 no-op：Libra 的 show 显示记录的原始身份。 |
-| `--no-show-signature` | | 不显示已签名提交的 GPG 签名。接受式 no-op：Libra 的 show 从不内联显示提交签名。（Git 的 `--show-signature` 未实现。） |
+| `--show-signature` | | 校验并展示已签名提交的 OpenPGP 或 SSH 签名（覆盖 `--no-show-signature` 与 `log.showSignature`；`--json` 输出同步附带 `signature` 对象；`CSN-10`）。 |
+| `--no-show-signature` | | 不展示已签名提交的签名校验输出，覆盖 `--show-signature` 与 `log.showSignature`（末次生效；`CSN-10`）。 |
 | `<PATHS>...` | | 将输出限制为匹配路径（提交 diff 的 pathspec 过滤器）。经共享 pathspec 引擎匹配（普通前缀、通配符与 `:(glob)`/`:(literal)`/`:(icase)`/`:(exclude)`）；使用 `--` 且无 revision 时隐含 `HEAD`。 |
 
 ### 示例
@@ -150,7 +169,7 @@ libra --json show HEAD              # 结构化 JSON 输出
 - 附注标签：标签元数据，随后是目标对象
 - 树：树条目列表
 - Blob：文本内容或二进制摘要
-- `--quiet`：验证对象引用但抑制人类输出
+- `--quiet`：先验证目标对象；若目标为提交且显式指定 `--format`、`--pretty` 或 `--oneline`，仅打印格式化提交头并抑制 diff；其余情形 stdout 为空
 - 人类输出使用共享分页器策略；传递全局 `--no-pager` 强制直接 stdout
 
 ## 结构化输出（JSON 示例）
@@ -238,7 +257,7 @@ libra --json show HEAD              # 结构化 JSON 输出
 说明：
 
 - Commit JSON `refs` 是 best-effort 装饰元数据；无关分支/标签行不再阻塞 `show`
-- 人类 `--quiet` 仍会验证目标对象，但会抑制 stdout，并且不会初始化分页器
+- 人类 `--quiet` 会先验证目标对象；仅提交配合显式 CLI 格式（`--format`/`--pretty`/`--oneline`）输出提交头并抑制 diff，其余情形（裸 `--quiet`、仅配置 `format.pretty`、附注标签、树、blob）输出为空且不初始化分页器
 - Commit patch / stat 路径保持严格：损坏的历史 blob 会以 `LBR-REPO-002` 失败，而不是回退到工作树内容
 
 ## 设计理由
@@ -269,7 +288,7 @@ libra --json show HEAD              # 结构化 JSON 输出
 | `--patch-with-stat` | 是 | 是 | N/A |
 | `--pretty` / `--format` | 是（命名预设 + `%` 模板） | 是 | 否（使用模板） |
 | `--abbrev-commit` | 是 | 是 | N/A |
-| `--quiet` | 是（仅验证） | 否 | N/A |
+| `--quiet` | 是（先验证；提交配合显式格式仅输出提交头、抑制 diff） | 是（抑制 diff；显式 diff 选项可重新启用或报错） | N/A |
 | JSON 输出 | `--json`，带类型 schema | 无 | 无 |
 | Pathspec 过滤 | 是（尾随 `<PATHS>...`） | 是 | 否（使用 `jj diff --from/--to`） |
 | 感知标签的显示 | 自动检测附注标签 | 自动检测附注标签 | 无标签对象 |
@@ -281,3 +300,25 @@ libra --json show HEAD              # 结构化 JSON 输出
 | 仓库外部 | `LBR-REPO-001` | 128 |
 | 无效修订或缺失路径 | `LBR-CLI-003` | 129 |
 | 无法读取对象 | `LBR-REPO-002` | 128 |
+
+
+## 签名校验与分页器（Wave AC `CSN-10`、`LSD-11`）
+
+- `--show-signature` / `--no-show-signature`（末次生效）与级联配置 `log.showSignature` 校验 OpenPGP/SSH 提交签名（与 [`libra verify-commit`](verify-commit.md) 共享引擎）；开启签名展示时 `--json` 附带结构化 `signature` 对象（`CSN-10`）。
+- 交互分页遵循 Git 优先级 `GIT_PAGER` > `core.pager` > `PAGER` > 默认 `less`，未设置时注入 `LESS=FRX` 与 `LV=-c`，解析为 `""` 或 `"cat"` 时绕过分页器（`LSD-11`）。
+
+## Wave AD 补充说明（`DFP-15`、`LSD-06`）
+
+- 统一支持与 `diff`/`log` 共享的 `--color-moved`（`blocks`/`dimmed-zebra`/`zebra`/`plain`、`diff.colorMoved` 与 `MIN_ALNUM_COUNT=20` 回退语义；`DFP-15`）。
+- 支持对原始二进制 `<rev>:<path>` blob 使用 `--textconv` / `--no-textconv`（`TC-1332` / `TC-1333`；`LSD-06`）。
+## Wave AE 补充说明（`DFP-28`）
+
+- 渲染提交补丁时接入按驱动配置的 `diff.<driver>.xfuncname` 与 `diff.<driver>.funcname` 块头函数名规则。
+## Wave AF 补充说明（`LSD-22`、`LSD-25`、`LSD-26`）
+
+- 新增 `--full-diff` 与 `--no-color-moved-ws`（支持 `blocks`/`zebra`/`dimmed-zebra` 移动行着色，`DEFER-DIFF-14`）。
+- 全模式按文件应用 `--diff-filter`（覆盖根提交、含连字符过滤器值与未知类别 exit-`129` 诊断）。
+
+## Wave AH 补充说明（`CSN-04`、`GIC-02`）
+
+- **提交编码与路径引号**：经由 `RawCommit` 按 `i18n.logOutputEncoding` 转码带 `encoding <charset>` 头的提交（`CSN-04` / `#762`），并遵循级联 `core.quotePath` 配置（`GIC-02` / `#557`）。

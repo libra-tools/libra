@@ -23,18 +23,20 @@ use crate::{
 
 #[path = "worktree/doctor.rs"]
 mod doctor;
+#[path = "worktree/index_repair.rs"]
+mod index_repair;
 #[path = "worktree/lock.rs"]
 mod lock;
 #[path = "worktree/operations.rs"]
 mod operations;
-#[path = "worktree/registry.rs"]
-mod registry;
-
 pub(crate) use doctor::*;
+pub(crate) use index_repair::{render_index_path_repair, repair_index_paths};
+pub(crate) use libra_core::internal::worktree_registry as registry;
 pub(crate) use lock::acquire_registry_lock_async;
 pub(crate) use operations::*;
 #[cfg(all(unix, feature = "worktree-fuse"))]
 pub(crate) use registry::ensure_registry_v4_locked;
+#[allow(unused_imports)]
 pub(crate) use registry::{
     DETACHED_MARKER, WorktreeEntry, WorktreeEntryState, WorktreeState, local_gitdir_for_scope,
     registered_fuse_worktree_at, registered_fuse_worktree_paths, registered_worktree_locations,
@@ -77,6 +79,7 @@ pub const WORKTREE_EXAMPLES: &str = "\
                                                     symlink worktree to the isolated layout
      libra worktree repair --migrate-layout --dry-run
                                                     Report what would be migrated (read-only)
+     libra worktree repair --index-paths --dry-run  Preview legacy Windows index path repair
      libra worktree doctor                          Read-only diagnostics of per-worktree
                                                     scopes and Agent workspaces (paginated)
      libra --json worktree doctor --limit 20        One machine-readable page
@@ -104,7 +107,9 @@ pub struct WorktreeArgs {
 pub enum WorktreeSubcommand {
     /// Create a named linked worktree under the common .libra/worktree directory.
     Add {
-        /// Unique lowercase worktree name, independent of the checked-out branch.
+        /// Unique lowercase worktree name (managed under `.libra/worktree/linked/<NAME>`),
+        /// or a path-shaped destination such as `../other-wt` or `./wt` whose final
+        /// component becomes the derived worktree name.
         name: String,
         /// Exact destination path, relative to the current directory when not absolute.
         #[arg(long, value_name = "PATH")]
@@ -128,6 +133,12 @@ pub enum WorktreeSubcommand {
         /// Without it a non-empty destination is refused.
         #[arg(short = 'f', long = "force")]
         force: bool,
+        /// Treat the first positional argument as a filesystem PATH even for a
+        /// bare single-component name (`worktree add --git-compat mywt [TARGET]`
+        /// creates `./mywt`). Path-shaped arguments like `../other-wt` are also
+        /// accepted without this flag. Cannot be combined with `--path`.
+        #[arg(long = "git-compat")]
+        git_compat: bool,
     },
     /// List all known worktrees and their state.
     List {
@@ -194,10 +205,11 @@ pub enum WorktreeSubcommand {
         #[arg(long)]
         delete_dir: bool,
         /// Force the removal: delete a DIRTY worktree's directory anyway
-        /// (Git's `worktree remove -f`). Without `--delete-dir` this only
-        /// affects the dirty-state refusal.
-        #[arg(short = 'f', long = "force")]
-        force: bool,
+        /// (Git's `worktree remove -f`). Repeat `-f -f` to remove a LOCKED
+        /// worktree. Without `--delete-dir` this only affects the dirty-state
+        /// and lock refusals.
+        #[arg(short = 'f', long = "force", action = clap::ArgAction::Count)]
+        force: u8,
     },
     /// Unmount a FUSE task worktree mountpoint.
     #[cfg(unix)]
@@ -310,8 +322,13 @@ pub enum WorktreeSubcommand {
         /// path every legacy-symlink entry is migrated.
         #[arg(long)]
         migrate_layout: bool,
-        /// With --migrate-layout: report what would be migrated, write
-        /// nothing.
+        /// Rewrite legacy Windows backslash index keys to canonical slash keys.
+        /// This changes only the index representation: it never changes the
+        /// worktree, the HEAD tree, or any object.
+        #[arg(long, conflicts_with_all = ["migrate_layout", "resolve_identity"])]
+        index_paths: bool,
+        /// With --migrate-layout or --index-paths: report what would change,
+        /// write nothing.
         #[arg(long)]
         dry_run: bool,
         /// Confirm a MUTATING repair action (W0 §C.11, Codex R16/R17).
@@ -463,101 +480,7 @@ pub(crate) struct WorktreeUmountOutput {
     cleanup_root_removed: bool,
 }
 
-pub(crate) type WorktreeResult<T> = Result<T, WorktreeError>;
-
-#[derive(Debug)]
-pub(crate) enum WorktreeError {
-    InvalidTarget(String),
-    OperationBlocked(String),
-    NoSuchWorktree { path: String },
-    MainWorktree { action: &'static str, path: String },
-    LockedWorktree { action: &'static str, path: String },
-    DirtyWorktree { path: String },
-    StateRead { path: PathBuf, source: io::Error },
-    StateWrite { path: PathBuf, source: io::Error },
-    StateCorrupt { path: PathBuf, source: String },
-    StateRepair { source: io::Error },
-    IoRead(String),
-    IoWrite(String),
-}
-
-impl WorktreeError {
-    fn stable_code(&self) -> StableErrorCode {
-        match self {
-            Self::InvalidTarget(_)
-            | Self::NoSuchWorktree { .. }
-            | Self::MainWorktree { .. }
-            | Self::LockedWorktree { .. } => StableErrorCode::CliInvalidTarget,
-            Self::OperationBlocked(_) | Self::DirtyWorktree { .. } => {
-                StableErrorCode::ConflictOperationBlocked
-            }
-            Self::StateCorrupt { .. } | Self::StateRepair { .. } => StableErrorCode::RepoCorrupt,
-            Self::StateRead { .. } | Self::IoRead(_) => StableErrorCode::IoReadFailed,
-            Self::StateWrite { .. } | Self::IoWrite(_) => StableErrorCode::IoWriteFailed,
-        }
-    }
-
-    pub(crate) fn into_cli_error(self) -> CliError {
-        let code = self.stable_code();
-        let mut error = CliError::fatal(self.to_string()).with_stable_code(code);
-        if matches!(self, Self::DirtyWorktree { .. }) {
-            error = error.with_hint(
-                "commit or stash changes, or remove without --delete-dir to keep the directory",
-            );
-        }
-        error
-    }
-}
-
-impl std::fmt::Display for WorktreeError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::InvalidTarget(message)
-            | Self::OperationBlocked(message)
-            | Self::IoRead(message)
-            | Self::IoWrite(message) => f.write_str(message),
-            Self::NoSuchWorktree { path } => write!(f, "no such worktree: {path}"),
-            Self::MainWorktree { action, path } => {
-                write!(f, "cannot {action} main worktree: {path}")
-            }
-            Self::LockedWorktree { action, path } => {
-                write!(f, "cannot {action} locked worktree: {path}")
-            }
-            Self::DirtyWorktree { path } => {
-                write!(
-                    f,
-                    "cannot delete dirty worktree '{path}' (uncommitted changes)"
-                )
-            }
-            Self::StateRead { path, source } => {
-                write!(
-                    f,
-                    "failed to read worktree state '{}': {source}",
-                    path.display()
-                )
-            }
-            Self::StateWrite { path, source } => {
-                write!(
-                    f,
-                    "failed to write worktree state '{}': {source}",
-                    path.display()
-                )
-            }
-            Self::StateCorrupt { path, source } => {
-                write!(
-                    f,
-                    "worktree state '{}' is corrupt: {source}",
-                    path.display()
-                )
-            }
-            Self::StateRepair { source } => {
-                write!(f, "failed to repair worktree state invariant: {source}")
-            }
-        }
-    }
-}
-
-impl std::error::Error for WorktreeError {}
+pub(crate) use libra_core::internal::worktree_registry::{WorktreeError, WorktreeResult};
 
 /// RAII guard that temporarily changes the process current directory.
 ///
@@ -630,20 +553,44 @@ pub(crate) async fn reject_bare_repository() -> CliResult<()> {
 /// connection that does not apply pending migrations.
 pub(crate) async fn reject_bare_repository_without_migrations() -> CliResult<()> {
     let storage = util::storage_path();
-    let db_path = crate::utils::path::database();
-    let conn = crate::internal::db::open_database_without_migrations(&db_path)
-        .await
-        .map_err(|source| {
-            CliError::fatal(format!(
-                "cannot open the repository database without applying migrations to classify \
-                  this repository: {source}"
-            ))
-            .with_stable_code(StableErrorCode::IoReadFailed)
-        })?;
-    reject_bare_repository_impl(
-        &storage,
-        crate::internal::config::ConfigKv::get_with_conn(&conn, "core.bare").await,
-    )
+    let entry = match crate::storage::runtime::detect_repo_backend(&storage) {
+        Ok(crate::storage::StorageBackendKind::Redb) => {
+            let store = crate::storage::runtime::open_repo_config_store_read_only(&storage)
+                .await
+                .map_err(|source| {
+                    CliError::fatal(format!(
+                        "cannot open the repository database without applying migrations to classify \
+                          this repository: {source}"
+                    ))
+                    .with_stable_code(StableErrorCode::IoReadFailed)
+                })?;
+            store
+                .get("core.bare")
+                .await
+                .map(|opt| {
+                    opt.map(|e| crate::internal::config::ConfigKvEntry {
+                        key: e.key,
+                        value: e.value,
+                        encrypted: e.encrypted,
+                    })
+                })
+                .map_err(|e| anyhow::anyhow!("{e}"))
+        }
+        Ok(crate::storage::StorageBackendKind::Sqlite) | Err(_) => {
+            let db_path = crate::utils::path::database();
+            let conn = crate::internal::db::open_database_without_migrations(&db_path)
+                .await
+                .map_err(|source| {
+                    CliError::fatal(format!(
+                        "cannot open the repository database without applying migrations to classify \
+                          this repository: {source}"
+                    ))
+                    .with_stable_code(StableErrorCode::IoReadFailed)
+                })?;
+            crate::internal::config::ConfigKv::get_with_conn(&conn, "core.bare").await
+        }
+    };
+    reject_bare_repository_impl(&storage, entry)
 }
 
 fn reject_bare_repository_impl(
@@ -683,8 +630,127 @@ fn reject_bare_repository_impl(
     Ok(())
 }
 
+/// Normalized `worktree add` positional/path inputs produced before opening
+/// the repository database or acquiring the registry lock (ADR-I1049-01).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ResolvedAddArgs {
+    pub(crate) name: String,
+    pub(crate) path: Option<String>,
+    pub(crate) target: Option<String>,
+}
+
+/// Extract a candidate worktree name from the final normal component of `raw_path`
+/// after stripping trailing path separators.
+fn derive_name_from_path(raw_path: &str) -> Option<&str> {
+    let trimmed = raw_path.trim_end_matches(|c| c == '/' || (cfg!(windows) && c == '\\'));
+    if trimmed.is_empty() {
+        return None;
+    }
+    match Path::new(trimmed).components().next_back() {
+        Some(std::path::Component::Normal(component)) => component.to_str(),
+        _ => None,
+    }
+}
+
+/// Whether the first positional `worktree add` argument is path-shaped rather
+/// than a bare single-component Libra worktree name (GAW-15 / #1049).
+fn is_path_like_worktree_arg(raw: &str) -> bool {
+    raw == "." || raw == ".." || raw.contains('/') || (cfg!(windows) && raw.contains('\\'))
+}
+
+/// Format the replacement invocation suggested when a path-shaped positional
+/// argument's basename is not a valid portable worktree name.
+fn format_path_add_replacement(raw_name: &str, target: Option<&str>) -> String {
+    let suggested_name = derive_name_from_path(raw_name)
+        .filter(|candidate| crate::utils::worktree_layout::validate_name(candidate).is_ok())
+        .unwrap_or("<name>");
+    match target {
+        Some(target) => format!("libra worktree add {suggested_name} {target} --path {raw_name}"),
+        None => format!("libra worktree add {suggested_name} --path {raw_name}"),
+    }
+}
+
+/// Validate and normalize `worktree add` arguments before opening any
+/// repository database, running migrations, or creating `worktrees.lock`
+/// (ADR-I1049-01 / I1049-02 / GAW-15).
+pub(crate) fn resolve_add_before_open(
+    raw_name: &str,
+    path: Option<&str>,
+    target: Option<&str>,
+    git_compat: bool,
+) -> CliResult<ResolvedAddArgs> {
+    use crate::utils::worktree_layout;
+
+    if git_compat || is_path_like_worktree_arg(raw_name) {
+        if path.is_some() {
+            let message = if git_compat {
+                "`--git-compat` cannot be combined with `--path`"
+            } else {
+                "path-like worktree destination cannot be combined with `--path`"
+            };
+            return Err(CliError::command_usage(message)
+                .with_stable_code(StableErrorCode::CliInvalidArguments)
+                .with_exit_code(129));
+        }
+        let derived = derive_name_from_path(raw_name).ok_or_else(|| {
+            let context = if git_compat {
+                format!("invalid worktree path '{raw_name}' for `--git-compat`")
+            } else {
+                format!("invalid worktree path '{raw_name}'")
+            };
+            CliError::command_usage(format!(
+                "{context}: cannot derive a valid worktree name from the final path component"
+            ))
+            .with_stable_code(StableErrorCode::CliInvalidTarget)
+            .with_exit_code(129)
+        })?;
+        worktree_layout::validate_name(derived).map_err(|error| {
+            let replacement = format_path_add_replacement(raw_name, target);
+            CliError::command_usage(format!(
+                "invalid derived worktree name '{derived}' from path '{raw_name}': {error}; use `{replacement}` with a valid name to specify this destination"
+            ))
+            .with_stable_code(StableErrorCode::CliInvalidTarget)
+            .with_exit_code(129)
+        })?;
+        return Ok(ResolvedAddArgs {
+            name: derived.to_string(),
+            path: Some(raw_name.to_string()),
+            target: target.map(ToOwned::to_owned),
+        });
+    }
+
+    worktree_layout::validate_name(raw_name).map_err(|error| {
+        CliError::command_usage(format!("invalid worktree name '{raw_name}': {error}"))
+            .with_stable_code(StableErrorCode::CliInvalidTarget)
+            .with_exit_code(129)
+    })?;
+
+    Ok(ResolvedAddArgs {
+        name: raw_name.to_string(),
+        path: path.map(ToOwned::to_owned),
+        target: target.map(ToOwned::to_owned),
+    })
+}
+
+/// Pre-open validation hook called from `cli::command_preflight` and
+/// `worktree::execute_safe` before any repository database is opened.
+pub(crate) fn validate_add_before_open(command: &WorktreeSubcommand) -> CliResult<()> {
+    if let WorktreeSubcommand::Add {
+        name,
+        path,
+        target,
+        git_compat,
+        ..
+    } = command
+    {
+        resolve_add_before_open(name, path.as_deref(), target.as_deref(), *git_compat)?;
+    }
+    Ok(())
+}
+
 pub async fn execute_safe(args: WorktreeArgs, output: &OutputConfig) -> CliResult<()> {
     let command = args.command;
+    validate_add_before_open(&command)?;
     #[cfg(unix)]
     let needs_repo = !matches!(&command, WorktreeSubcommand::Umount { .. });
     #[cfg(not(unix))]
@@ -717,15 +783,30 @@ pub async fn execute_safe(args: WorktreeArgs, output: &OutputConfig) -> CliResul
         // (Migrations may already have applied at the top-level CLI
         // preflight — the contract shared by repository commands using the
         // standard schema preflight, not a worktree-family side effect.)
-        crate::internal::db::get_db_conn_instance_for_path(&crate::utils::path::database())
-            .await
-            .map_err(|source| {
-                CliError::fatal(format!(
-                    "cannot open the repository database before touching the worktree \
-                      registry: {source}"
-                ))
-                .with_stable_code(StableErrorCode::IoReadFailed)
-            })?;
+        match crate::storage::runtime::detect_current_repo_backend() {
+            Ok(crate::storage::StorageBackendKind::Redb) => {
+                crate::storage::runtime::open_current_repo_config_store_read_write()
+                    .await
+                    .map_err(|source| {
+                        CliError::fatal(format!(
+                            "cannot open the repository database before touching the worktree \
+                              registry: {source}"
+                        ))
+                        .with_stable_code(StableErrorCode::IoReadFailed)
+                    })?;
+            }
+            Ok(crate::storage::StorageBackendKind::Sqlite) | Err(_) => {
+                crate::internal::db::get_db_conn_instance_for_path(&crate::utils::path::database())
+                    .await
+                    .map_err(|source| {
+                        CliError::fatal(format!(
+                            "cannot open the repository database before touching the worktree \
+                              registry: {source}"
+                        ))
+                        .with_stable_code(StableErrorCode::IoReadFailed)
+                    })?;
+            }
+        }
         // Bare boundary: refused before ANY registry IO (the config read
         // needs the database opened just above).
         reject_bare_repository().await?;
@@ -748,13 +829,23 @@ pub async fn execute_safe(args: WorktreeArgs, output: &OutputConfig) -> CliResul
             detach,
             new_branch,
             force,
+            git_compat,
         } => {
+            let resolved =
+                resolve_add_before_open(&name, path.as_deref(), target.as_deref(), git_compat)?;
             let _registry_lock = acquire_registry_lock_async()
                 .await
                 .map_err(WorktreeError::into_cli_error)?;
-            let result = add_worktree_locked(name, path, target, detach, new_branch, force)
-                .await
-                .map_err(WorktreeError::into_cli_error)?;
+            let result = add_worktree_locked(
+                resolved.name,
+                resolved.path,
+                resolved.target,
+                detach,
+                new_branch,
+                force,
+            )
+            .await
+            .map_err(WorktreeError::into_cli_error)?;
             render_add_worktree(&result, output)
         }
         WorktreeSubcommand::List {
@@ -788,15 +879,21 @@ pub async fn execute_safe(args: WorktreeArgs, output: &OutputConfig) -> CliResul
             from_path,
             path,
         } => {
-            let _registry_lock = acquire_registry_lock_async()
+            let _ref_lease = acquire_worktree_ref_lease()
                 .await
                 .map_err(WorktreeError::into_cli_error)?;
-            let src = resolve_linked_worktree_selector(name.as_deref(), from_path.as_deref())
-                .map_err(WorktreeError::into_cli_error)?;
-            let result = move_worktree_locked(src, path)
-                .await
-                .map_err(WorktreeError::into_cli_error)?;
-            render_move_worktree(&result, output)
+            crate::internal::operation::middleware::with_repository_ref_lease(async {
+                let _registry_lock = acquire_registry_lock_async()
+                    .await
+                    .map_err(WorktreeError::into_cli_error)?;
+                let src = resolve_linked_worktree_selector(name.as_deref(), from_path.as_deref())
+                    .map_err(WorktreeError::into_cli_error)?;
+                let result = move_worktree_locked(src, path)
+                    .await
+                    .map_err(WorktreeError::into_cli_error)?;
+                render_move_worktree(&result, output)
+            })
+            .await
         }
         WorktreeSubcommand::Prune => {
             let result = prune_worktrees()
@@ -810,15 +907,21 @@ pub async fn execute_safe(args: WorktreeArgs, output: &OutputConfig) -> CliResul
             delete_dir,
             force,
         } => {
-            let _registry_lock = acquire_registry_lock_async()
+            let _ref_lease = acquire_worktree_ref_lease()
                 .await
                 .map_err(WorktreeError::into_cli_error)?;
-            let path = resolve_linked_worktree_selector(name.as_deref(), path.as_deref())
-                .map_err(WorktreeError::into_cli_error)?;
-            let result = remove_worktree_locked(path, delete_dir, force)
-                .await
-                .map_err(WorktreeError::into_cli_error)?;
-            render_remove_worktree(&result, output)
+            crate::internal::operation::middleware::with_repository_ref_lease(async {
+                let _registry_lock = acquire_registry_lock_async()
+                    .await
+                    .map_err(WorktreeError::into_cli_error)?;
+                let path = resolve_linked_worktree_selector(name.as_deref(), path.as_deref())
+                    .map_err(WorktreeError::into_cli_error)?;
+                let result = remove_worktree_locked(path, delete_dir, force)
+                    .await
+                    .map_err(WorktreeError::into_cli_error)?;
+                render_remove_worktree(&result, output)
+            })
+            .await
         }
         #[cfg(unix)]
         WorktreeSubcommand::Umount { path, cleanup } => {
@@ -903,13 +1006,22 @@ pub async fn execute_safe(args: WorktreeArgs, output: &OutputConfig) -> CliResul
             name,
             path,
             migrate_layout,
+            index_paths,
             dry_run,
             confirm,
             resolve_identity,
             yes,
         } => {
+            if index_paths
+                && (name.is_some() || path.is_some() || migrate_layout || resolve_identity)
+            {
+                return Err(CliError::command_usage(
+                    "--index-paths repairs the current worktree index and cannot be combined with a worktree selector, --migrate-layout, or --resolve-identity",
+                ));
+            }
             let selected = name.is_some() || path.is_some();
-            let readonly_preview = migrate_layout && dry_run && !resolve_identity;
+            let readonly_preview =
+                (migrate_layout && dry_run || index_paths && dry_run) && !resolve_identity;
             if selected && !readonly_preview {
                 if resolve_identity {
                     if !yes {
@@ -978,6 +1090,22 @@ pub async fn execute_safe(args: WorktreeArgs, output: &OutputConfig) -> CliResul
             // once confirmed, runs inside one operation-log audit boundary —
             // exactly one row per executed action, closed with the action's
             // outcome. `--dry-run` writes nothing and stays confirmation-free.
+            if index_paths {
+                if dry_run {
+                    let result = repair_index_paths(true)
+                        .await
+                        .map_err(WorktreeError::into_cli_error)?;
+                    return render_index_path_repair(&result, output);
+                }
+                require_repair_confirmation(confirm, "worktree repair --index-paths")?;
+                let boundary =
+                    begin_repair_operation("worktree repair --index-paths", None).await?;
+                let result = repair_index_paths(false)
+                    .await
+                    .map_err(WorktreeError::into_cli_error);
+                let result = finish_repair_operation(boundary, result).await?;
+                return render_index_path_repair(&result, output);
+            }
             if migrate_layout {
                 if dry_run {
                     let result = migrate_layout_run(path, dry_run)
@@ -1054,44 +1182,73 @@ pub async fn execute_safe(args: WorktreeArgs, output: &OutputConfig) -> CliResul
 /// no-migration open (§C.11 W0): a diagnostic must never upgrade the database
 /// it is observing, so this helper must NOT resolve `get_db_conn_instance()`
 /// (which applies pending migrations) on its own.
-async fn adopted_scope_settings_present(
-    conn: &sea_orm::DatabaseConnection,
-) -> Result<Option<String>, String> {
-    use sea_orm::{ConnectionTrait, DbBackend, Statement};
-
-    let count = async |sql: &str| -> Result<i64, String> {
-        conn.query_one_raw(Statement::from_string(DbBackend::Sqlite, sql.to_string()))
-            .await
-            .map_err(|error| format!("{error}"))?
-            .ok_or_else(|| "a COUNT query returned no row".to_string())?
-            .try_get_by_index::<i64>(0)
-            .map_err(|error| format!("{error}"))
-    };
-
+async fn adopted_scope_settings_present(db: &WorktreeDb) -> Result<Option<String>, String> {
     let mut parts = Vec::new();
-    let layers = count("SELECT COUNT(*) FROM `layer` WHERE `worktree_id` = ''").await?;
-    if layers > 0 {
-        parts.push(format!("{layers} layer registration(s)"));
-    }
-    // The ownership rows matter more than the registrations: they are what keeps
-    // a retained overlay file unstageable.
-    let owned = count("SELECT COUNT(*) FROM `layer_path` WHERE `worktree_id` = ''").await?;
-    if owned > 0 {
-        parts.push(format!("{owned} materialized overlay path(s)"));
-    }
-    let patterns = count("SELECT COUNT(*) FROM `sparse_view` WHERE `worktree_id` = ''").await?;
-    if patterns > 0 {
-        parts.push(format!("{patterns} sparse pattern(s)"));
-    }
-    // A legacy `sparse.enabled = true` with NO patterns migrates into
-    // `sparse_view_meta`, so counting patterns alone would miss it.
-    let sparse_enabled = count(
-        "SELECT COUNT(*) FROM `sparse_view_meta` \
-          WHERE `worktree_id` = '' AND `enabled` <> 0",
-    )
-    .await?;
-    if sparse_enabled > 0 {
-        parts.push("an enabled sparse view".to_string());
+    match db {
+        WorktreeDb::Redb { state, .. } => {
+            let layers = state
+                .list_layers("")
+                .await
+                .map_err(|e| format!("{e}"))?
+                .len();
+            if layers > 0 {
+                parts.push(format!("{layers} layer registration(s)"));
+            }
+            let owned = state
+                .list_layer_paths("", None)
+                .await
+                .map_err(|e| format!("{e}"))?
+                .len();
+            if owned > 0 {
+                parts.push(format!("{owned} materialized overlay path(s)"));
+            }
+            if let Some(sv) = state
+                .get_sparse_view("")
+                .await
+                .map_err(|e| format!("{e}"))?
+            {
+                if !sv.patterns.is_empty() {
+                    parts.push(format!("{} sparse pattern(s)", sv.patterns.len()));
+                }
+                if sv.enabled {
+                    parts.push("an enabled sparse view".to_string());
+                }
+            }
+        }
+        WorktreeDb::Sqlite(conn) => {
+            use sea_orm::{ConnectionTrait, DbBackend, Statement};
+
+            let count = async |sql: &str| -> Result<i64, String> {
+                conn.query_one_raw(Statement::from_string(DbBackend::Sqlite, sql.to_string()))
+                    .await
+                    .map_err(|error| format!("{error}"))?
+                    .ok_or_else(|| "a COUNT query returned no row".to_string())?
+                    .try_get_by_index::<i64>(0)
+                    .map_err(|error| format!("{error}"))
+            };
+
+            let layers = count("SELECT COUNT(*) FROM `layer` WHERE `worktree_id` = ''").await?;
+            if layers > 0 {
+                parts.push(format!("{layers} layer registration(s)"));
+            }
+            let owned = count("SELECT COUNT(*) FROM `layer_path` WHERE `worktree_id` = ''").await?;
+            if owned > 0 {
+                parts.push(format!("{owned} materialized overlay path(s)"));
+            }
+            let patterns =
+                count("SELECT COUNT(*) FROM `sparse_view` WHERE `worktree_id` = ''").await?;
+            if patterns > 0 {
+                parts.push(format!("{patterns} sparse pattern(s)"));
+            }
+            let sparse_enabled = count(
+                "SELECT COUNT(*) FROM `sparse_view_meta` \
+                  WHERE `worktree_id` = '' AND `enabled` <> 0",
+            )
+            .await?;
+            if sparse_enabled > 0 {
+                parts.push("an enabled sparse view".to_string());
+            }
+        }
     }
     if parts.is_empty() {
         return Ok(None);
@@ -1158,7 +1315,9 @@ async fn resolve_identity_collision(path: &str) -> WorktreeResult<String> {
     // registry still calls active. Reconciliation would then read the marker
     // as stale and lift it, silently undoing the repair. The intent row is
     // what makes `worktree repair` finish it instead.
-    let db = crate::internal::db::get_db_conn_instance().await;
+    let db = WorktreeDb::open_current_read_write()
+        .await
+        .map_err(WorktreeError::OperationBlocked)?;
     let payload = serde_json::json!({
         "path": target.to_string_lossy(),
         "delete_dir": false,
@@ -1268,7 +1427,7 @@ enum AddCheckout {
 /// Fence worktree lifecycle actions that publish or remove shared HEAD/branch
 /// rows. The registry lock is acquired by each lifecycle operation before this
 /// lease so concurrent adds queue on the registry before any other work starts.
-async fn acquire_worktree_ref_lease()
+pub(crate) async fn acquire_worktree_ref_lease()
 -> WorktreeResult<Option<crate::internal::operation::middleware::ScopeLease>> {
     // The v2 CLI boundary already holds the repository lease for a central
     // `worktree` mutation. Re-acquiring the same flock from this process would
@@ -1284,31 +1443,79 @@ async fn acquire_worktree_ref_lease()
                 "cannot acquire repository ref lease outside a pinned worktree".to_string(),
             )
         })?;
-    let db_path = crate::utils::path::database();
-    let db = crate::internal::db::get_db_conn_instance_for_path(&db_path)
-        .await
-        .map_err(|error| {
-            WorktreeError::OperationBlocked(format!(
-                "cannot open repository database before changing worktree refs: {error}"
-            ))
-        })?;
-    let repo_id = RepoIdentity::resolve(&db)
-        .await
-        .map_err(|error| {
-            WorktreeError::OperationBlocked(format!(
-                "cannot resolve repository identity before changing worktree refs: {error}"
-            ))
-        })?
-        .as_str()
-        .to_string();
-    let shared_repository =
-        crate::internal::config::ConfigKv::get_with_conn(&db, "core.sharedRepository")
+    let (repo_id, shared_repository) = match crate::storage::runtime::detect_repo_backend(
+        &scope.storage,
+    ) {
+        Ok(crate::storage::StorageBackendKind::Redb) => {
+            let store = crate::storage::runtime::open_repo_config_store_read_only(&scope.storage)
+                .await
+                .map_err(|error| {
+                    WorktreeError::OperationBlocked(format!(
+                        "cannot open repository database before changing worktree refs: {error}"
+                    ))
+                })?;
+            let repo_id = store
+                .get("libra.repoid")
+                .await
+                .map_err(|error| {
+                    WorktreeError::OperationBlocked(format!(
+                        "cannot resolve repository identity before changing worktree refs: {error}"
+                    ))
+                })?
+                .map(|entry| entry.value)
+                .filter(|v| !v.trim().is_empty())
+                .ok_or_else(|| {
+                    WorktreeError::OperationBlocked(
+                        "cannot resolve repository identity before changing worktree refs: libra.repoid is missing"
+                            .to_string(),
+                    )
+                })?;
+            let shared_repository = store
+                .get("core.sharedRepository")
+                .await
+                .map_err(|error| {
+                    WorktreeError::OperationBlocked(format!(
+                        "cannot read core.sharedRepository before changing worktree refs: {error}"
+                    ))
+                })?
+                .map(|e| crate::internal::config::ConfigKvEntry {
+                    key: e.key,
+                    value: e.value,
+                    encrypted: e.encrypted,
+                });
+            (repo_id, shared_repository)
+        }
+        Ok(crate::storage::StorageBackendKind::Sqlite) | Err(_) => {
+            let db_path = crate::utils::path::database();
+            let db = crate::internal::db::get_db_conn_instance_for_path(&db_path)
+                .await
+                .map_err(|error| {
+                    WorktreeError::OperationBlocked(format!(
+                        "cannot open repository database before changing worktree refs: {error}"
+                    ))
+                })?;
+            let repo_id = RepoIdentity::resolve(&db)
+                .await
+                .map_err(|error| {
+                    WorktreeError::OperationBlocked(format!(
+                        "cannot resolve repository identity before changing worktree refs: {error}"
+                    ))
+                })?
+                .as_str()
+                .to_string();
+            let shared_repository = crate::internal::config::ConfigKv::get_with_conn(
+                &db,
+                "core.sharedRepository",
+            )
             .await
             .map_err(|error| {
                 WorktreeError::OperationBlocked(format!(
                     "cannot read core.sharedRepository before changing worktree refs: {error}"
                 ))
             })?;
+            (repo_id, shared_repository)
+        }
+    };
     if shared_repository
         .as_ref()
         .is_some_and(|entry| entry.encrypted)
@@ -1878,6 +2085,229 @@ mod tests {
             "match tokio::task::spawn_blocking(move || acquire_registry_lock(common)).await {"
         );
     }
+
+    #[cfg(feature = "storage-redb")]
+    #[tokio::test]
+    #[serial_test::serial(cwd, env)]
+    async fn redb_worktree_op_memory_automation_and_hooks() {
+        use clap::Parser;
+
+        use super::{WorktreeArgs, execute_safe};
+        use crate::{
+            command::{add, automation, commit, hooks, init, memory, op},
+            internal::{config::ConfigKv, head::Head},
+            utils::{output::OutputConfig, test::ChangeDirGuard},
+        };
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let output = OutputConfig {
+            pager: false,
+            quiet: true,
+            ..OutputConfig::default()
+        };
+
+        // 1. Initialize pure-redb repo and create initial commit.
+        let repo_dir = tmp.path().join("wt-op-mem-auto-hooks");
+        std::fs::create_dir_all(&repo_dir).expect("mkdir repo");
+        init::execute_safe(
+            init::InitArgs::try_parse_from([
+                "init",
+                "-q",
+                "-b",
+                "main",
+                repo_dir.to_string_lossy().as_ref(),
+            ])
+            .expect("parse init"),
+            &output,
+        )
+        .await
+        .expect("init redb repo");
+
+        let _cwd = ChangeDirGuard::new(&repo_dir);
+        let dot_libra = repo_dir.join(".libra");
+        assert!(!dot_libra.join("libra.db").exists());
+
+        ConfigKv::set("user.name", "Worktree Tester", false)
+            .await
+            .expect("set user.name");
+        ConfigKv::set("user.email", "wt@example.com", false)
+            .await
+            .expect("set user.email");
+
+        std::fs::write(repo_dir.join("base.txt"), "base\n").expect("write base");
+        add::execute_safe(
+            add::AddArgs::try_parse_from(["add", "base.txt"]).expect("parse add"),
+            &output,
+        )
+        .await
+        .expect("add base");
+        commit::execute_safe(
+            commit::CommitArgs {
+                message: Some("base commit".to_string()),
+                ..commit::CommitArgs::default()
+            },
+            &output,
+        )
+        .await
+        .expect("commit base");
+        let base_oid = Head::current_commit().await.expect("base oid");
+
+        // 2. AC1: Linked worktree lifecycle (add, list, doctor, repair, remove --delete-dir) sharing `.libra/redb/`.
+        let wt_path = tmp.path().join("linked-wt");
+        execute_safe(
+            WorktreeArgs::try_parse_from([
+                "worktree",
+                "add",
+                "wt1",
+                "--path",
+                wt_path.to_string_lossy().as_ref(),
+                "-b",
+                "wt-branch",
+            ])
+            .expect("parse worktree add"),
+            &output,
+        )
+        .await
+        .expect("worktree add on redb");
+        assert!(wt_path.join("base.txt").is_file());
+
+        // Commit inside the linked worktree sharing `.libra/redb/`.
+        {
+            let _wt_cwd = ChangeDirGuard::new(&wt_path);
+            std::fs::write(wt_path.join("wt_only.txt"), "linked\n").expect("write wt_only");
+            add::execute_safe(
+                add::AddArgs::try_parse_from(["add", "wt_only.txt"]).expect("parse add wt"),
+                &output,
+            )
+            .await
+            .expect("add wt_only");
+            commit::execute_safe(
+                commit::CommitArgs {
+                    message: Some("linked worktree commit".to_string()),
+                    ..commit::CommitArgs::default()
+                },
+                &output,
+            )
+            .await
+            .expect("commit in linked worktree");
+            let wt_head = Head::current_commit().await.expect("linked HEAD");
+            assert_ne!(wt_head, base_oid);
+        }
+
+        // Main worktree HEAD stays untouched at base_oid; doctor & repair & remove succeed.
+        assert_eq!(Head::current_commit().await, Some(base_oid));
+        execute_safe(
+            WorktreeArgs::try_parse_from(["worktree", "list"]).expect("parse worktree list"),
+            &output,
+        )
+        .await
+        .expect("worktree list on redb");
+        execute_safe(
+            WorktreeArgs::try_parse_from(["worktree", "doctor"]).expect("parse worktree doctor"),
+            &output,
+        )
+        .await
+        .expect("worktree doctor on redb");
+        execute_safe(
+            WorktreeArgs::try_parse_from(["worktree", "repair", "--confirm"])
+                .expect("parse worktree repair"),
+            &output,
+        )
+        .await
+        .expect("worktree repair on redb");
+        execute_safe(
+            WorktreeArgs::try_parse_from([
+                "worktree",
+                "remove",
+                "--delete-dir",
+                "--path",
+                wt_path.to_string_lossy().as_ref(),
+            ])
+            .expect("parse worktree remove"),
+            &output,
+        )
+        .await
+        .expect("worktree remove --delete-dir on redb");
+        assert!(!wt_path.exists());
+
+        // 3. AC2: `op log` / `op doctor` / `op reconcile` on Redb.
+        op::execute_safe(
+            op::OpArgs::try_parse_from(["op", "log"]).expect("parse op log"),
+            &output,
+        )
+        .await
+        .expect("op log on redb");
+        op::execute_safe(
+            op::OpArgs::try_parse_from(["op", "doctor"]).expect("parse op doctor"),
+            &output,
+        )
+        .await
+        .expect("op doctor on redb");
+        op::execute_safe(
+            op::OpArgs::try_parse_from(["op", "reconcile", "--dry-run"])
+                .expect("parse op reconcile"),
+            &output,
+        )
+        .await
+        .expect("op reconcile on redb");
+
+        // 4. AC3: `memory`, `automation`, and `hooks` on Redb without opening `.libra/libra.db`.
+        memory::execute_safe(
+            memory::MemoryArgs::try_parse_from(["memory", "rebuild"])
+                .expect("parse memory rebuild"),
+            &output,
+        )
+        .await
+        .expect("memory rebuild on redb");
+        memory::execute_safe(
+            memory::MemoryArgs::try_parse_from(["memory", "status"]).expect("parse memory status"),
+            &output,
+        )
+        .await
+        .expect("memory status on redb");
+        memory::execute_safe(
+            memory::MemoryArgs::try_parse_from(["memory", "list"]).expect("parse memory list"),
+            &output,
+        )
+        .await
+        .expect("memory list on redb");
+
+        automation::execute_safe(
+            automation::AutomationArgs::try_parse_from(["automation", "list"])
+                .expect("parse automation list"),
+            &output,
+        )
+        .await
+        .expect("automation list on redb");
+        automation::execute_safe(
+            automation::AutomationArgs::try_parse_from(["automation", "run"])
+                .expect("parse automation run"),
+            &output,
+        )
+        .await
+        .expect("automation run on redb");
+        automation::execute_safe(
+            automation::AutomationArgs::try_parse_from(["automation", "history"])
+                .expect("parse automation history"),
+            &output,
+        )
+        .await
+        .expect("automation history on redb");
+
+        let gemini_err = hooks::gemini_hook_rejection("hook ingestion failed").await;
+        assert!(
+            gemini_err
+                .message()
+                .contains("gemini hook ingestion is disabled"),
+            "hooks repository probe must pass on healthy Redb repo and return uninstall hint, got: {}",
+            gemini_err.message()
+        );
+
+        assert!(
+            !dot_libra.join("libra.db").exists(),
+            "worktree/op/memory/automation/hooks on Redb must never create .libra/libra.db"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -1962,5 +2392,72 @@ mod named_cli_tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn resolve_add_accepts_unflagged_path_shaped_and_rejects_invalid() {
+        use super::{ResolvedAddArgs, resolve_add_before_open};
+        use crate::utils::error::StableErrorCode;
+
+        // Unflagged path-shaped targets derive name and set path automatically.
+        for (raw, expected_name) in [
+            ("../other-wt", "other-wt"),
+            ("../other-wt/", "other-wt"),
+            ("./wt", "wt"),
+            ("/abs/path/wt", "wt"),
+            ("sub/wt", "wt"),
+        ] {
+            let resolved = resolve_add_before_open(raw, None, Some("other"), false)
+                .expect("unflagged path-shaped worktree target must succeed");
+            assert_eq!(
+                resolved,
+                ResolvedAddArgs {
+                    name: expected_name.to_string(),
+                    path: Some(raw.to_string()),
+                    target: Some("other".to_string()),
+                }
+            );
+        }
+
+        // Bare Libra name keeps managed layout (`path: None`) unless `--path` or `--git-compat`.
+        assert_eq!(
+            resolve_add_before_open("feature-x", None, Some("main"), false).unwrap(),
+            ResolvedAddArgs {
+                name: "feature-x".to_string(),
+                path: None,
+                target: Some("main".to_string()),
+            }
+        );
+        assert_eq!(
+            resolve_add_before_open("mywt", None, Some("other"), true).unwrap(),
+            ResolvedAddArgs {
+                name: "mywt".to_string(),
+                path: Some("mywt".to_string()),
+                target: Some("other".to_string()),
+            }
+        );
+
+        // Path-shaped + `--path` conflicts with LBR-CLI-002 / exit 129.
+        let conflict = resolve_add_before_open("../other-wt", Some("../elsewhere"), None, false)
+            .expect_err("path-shaped + --path must fail");
+        assert_eq!(conflict.stable_code(), StableErrorCode::CliInvalidArguments);
+        assert_eq!(conflict.exit_code(), 129);
+        assert!(
+            conflict
+                .message()
+                .contains("path-like worktree destination cannot be combined with `--path`")
+        );
+
+        // Un-derivable paths and invalid names fail closed with LBR-CLI-003 / exit 129.
+        for bad in ["../", "..", ".", "/", "../.invalid-wt", "bad name!"] {
+            let err = resolve_add_before_open(bad, None, None, false)
+                .expect_err("invalid/un-derivable arg must fail");
+            assert_eq!(
+                err.stable_code(),
+                StableErrorCode::CliInvalidTarget,
+                "unexpected code for {bad}: {err:?}"
+            );
+            assert_eq!(err.exit_code(), 129, "unexpected exit for {bad}");
+        }
     }
 }

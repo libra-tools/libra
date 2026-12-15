@@ -58,10 +58,8 @@ libra gc --no-prune
 
 ### `--aggressive`
 
-花费更多时间优化 pack（更大的 delta 压缩窗口）。加大窗口
-（`gc.aggressiveWindow`/`gc.aggressiveDepth`，Git 默认 250/50）随
-`repack --window`/`--depth`（MX-09）落地；此前该标志被接受并在 `--json`
-envelope 中报告（`data.aggressive`），但不改变 pack 参数。
+使用 Git 的 aggressive delta 窗口（250）与深度（50）默认值优化 pack；该标志也会在
+`--json` envelope 的 `data.aggressive` 中报告。
 
 ```bash
 libra gc --aggressive

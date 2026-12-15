@@ -25,7 +25,7 @@ async fn test_clean_dry_run_keeps_files() {
 
     clean::execute(CleanArgs {
         dry_run: true,
-        force: false,
+        force: 0,
         directories: false,
         ignored: false,
         only_ignored: false,
@@ -50,7 +50,7 @@ async fn test_clean_force_removes_files() {
 
     clean::execute(CleanArgs {
         dry_run: false,
-        force: true,
+        force: 1,
         directories: false,
         ignored: false,
         only_ignored: false,
@@ -124,7 +124,7 @@ async fn test_clean_force_keeps_tracked_files() {
 
     clean::execute(CleanArgs {
         dry_run: false,
-        force: true,
+        force: 1,
         directories: false,
         ignored: false,
         only_ignored: false,
@@ -150,8 +150,8 @@ async fn test_clean_force_removes_nested_untracked() {
 
     clean::execute(CleanArgs {
         dry_run: false,
-        force: true,
-        directories: false,
+        force: 1,
+        directories: true,
         ignored: false,
         only_ignored: false,
         exclude: vec![],
@@ -160,7 +160,7 @@ async fn test_clean_force_removes_nested_untracked() {
     .await;
 
     assert!(!std::path::Path::new("dir/sub/untracked.txt").exists());
-    assert!(std::path::Path::new("dir/sub").exists());
+    assert!(!std::path::Path::new("dir/sub").exists());
 }
 
 #[tokio::test]
@@ -200,7 +200,7 @@ async fn test_clean_force_respects_ignore_rules() {
 
     clean::execute(CleanArgs {
         dry_run: false,
-        force: true,
+        force: 1,
         directories: false,
         ignored: false,
         only_ignored: false,
@@ -251,7 +251,7 @@ async fn test_clean_force_multiple_untracked_with_tracked() {
 
     clean::execute(CleanArgs {
         dry_run: false,
-        force: true,
+        force: 1,
         directories: false,
         ignored: false,
         only_ignored: false,
@@ -282,7 +282,7 @@ async fn test_clean_force_with_missing_index() {
 
     clean::execute(CleanArgs {
         dry_run: false,
-        force: true,
+        force: 1,
         directories: false,
         ignored: false,
         only_ignored: false,
@@ -311,6 +311,7 @@ async fn test_clean_force_with_corrupted_index_returns_fatal_128() {
         .current_dir(test_dir.path())
         .arg("clean")
         .arg("-f")
+        .arg("protected/untracked.txt")
         .output()
         .expect("failed to execute `libra clean`");
 
@@ -402,8 +403,8 @@ async fn test_clean_force_with_long_path() {
 
     clean::execute(CleanArgs {
         dry_run: false,
-        force: true,
-        directories: false,
+        force: 1,
+        directories: true,
         ignored: false,
         only_ignored: false,
         exclude: vec![],
@@ -431,7 +432,7 @@ async fn test_clean_force_does_not_follow_symlink_dirs() {
 
     clean::execute(CleanArgs {
         dry_run: false,
-        force: true,
+        force: 1,
         directories: false,
         ignored: false,
         only_ignored: false,
@@ -468,6 +469,7 @@ async fn test_clean_force_permission_error_returns_io_exit_code() {
         .current_dir(test_dir.path())
         .arg("clean")
         .arg("-f")
+        .arg("protected/untracked.txt")
         .output()
         .expect("failed to execute `libra clean`");
 
@@ -520,7 +522,7 @@ async fn test_clean_d_flag_removes_untracked_dirs() {
 
     clean::execute(CleanArgs {
         dry_run: false,
-        force: true,
+        force: 1,
         directories: true,
         ignored: false,
         only_ignored: false,
@@ -571,7 +573,7 @@ async fn test_clean_d_flag_keeps_dirs_with_tracked_files() {
 
     clean::execute(CleanArgs {
         dry_run: false,
-        force: true,
+        force: 1,
         directories: true,
         ignored: false,
         only_ignored: false,
@@ -625,7 +627,7 @@ async fn test_clean_x_flag_removes_ignored_files() {
 
     clean::execute(CleanArgs {
         dry_run: false,
-        force: true,
+        force: 1,
         directories: false,
         ignored: true,
         only_ignored: false,
@@ -678,7 +680,7 @@ async fn test_clean_x_flag_removes_only_ignored_files() {
 
     clean::execute(CleanArgs {
         dry_run: false,
-        force: true,
+        force: 1,
         directories: false,
         ignored: false,
         only_ignored: true,
@@ -706,7 +708,7 @@ async fn test_clean_exclude_flag_excludes_patterns() {
 
     clean::execute(CleanArgs {
         dry_run: false,
-        force: true,
+        force: 1,
         directories: false,
         ignored: false,
         only_ignored: false,
@@ -735,7 +737,7 @@ async fn test_clean_exclude_multiple_patterns() {
 
     clean::execute(CleanArgs {
         dry_run: false,
-        force: true,
+        force: 1,
         directories: false,
         ignored: false,
         only_ignored: false,
@@ -831,7 +833,7 @@ async fn test_clean_dx_removes_ignored_directories() {
 
     clean::execute(CleanArgs {
         dry_run: false,
-        force: true,
+        force: 1,
         directories: true,
         ignored: true,
         only_ignored: false,
@@ -857,7 +859,7 @@ async fn test_clean_pathspec_matches_single_file() {
 
     clean::execute(CleanArgs {
         dry_run: false,
-        force: true,
+        force: 1,
         directories: false,
         ignored: false,
         only_ignored: false,
@@ -887,7 +889,7 @@ async fn test_clean_pathspec_matches_directory_prefix() {
 
     clean::execute(CleanArgs {
         dry_run: false,
-        force: true,
+        force: 1,
         directories: false,
         ignored: false,
         only_ignored: false,
@@ -915,7 +917,7 @@ async fn test_clean_pathspec_matches_nothing_cleans_nothing() {
 
     clean::execute(CleanArgs {
         dry_run: false,
-        force: true,
+        force: 1,
         directories: false,
         ignored: false,
         only_ignored: false,
@@ -944,7 +946,7 @@ async fn test_clean_pathspec_with_d_removes_matching_dir() {
 
     clean::execute(CleanArgs {
         dry_run: false,
-        force: true,
+        force: 1,
         directories: true,
         ignored: false,
         only_ignored: false,
@@ -1295,4 +1297,1135 @@ fn clean_single_force_pathspec_keeps_nested_repos() {
             "pathspec {pathspec} must keep nested repository {dir}"
         );
     }
+}
+
+#[test]
+#[serial(cwd)]
+fn clean_relative_pathspec_prefix() {
+    use std::fs;
+
+    use tempfile::tempdir;
+
+    let repo = tempdir().unwrap();
+    let root = repo.path();
+    assert_cli_success(&run_libra_command(&["init"], root), "init");
+    fs::create_dir_all(root.join("docs")).unwrap();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("src/part3.c"), "x").unwrap();
+    fs::write(root.join("src/local.c"), "x").unwrap();
+    fs::write(root.join("docs/here.c"), "x").unwrap();
+    fs::write(root.join("src/tracked.c"), "x").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["config", "--local", "user.name", "T"], root),
+        "name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "--local", "user.email", "t@t.io"], root),
+        "email",
+    );
+    assert_cli_success(&run_libra_command(&["add", "src/tracked.c"], root), "track");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "track"], root),
+        "commit",
+    );
+
+    let preview = run_libra_command(&["clean", "-n", "../src"], &root.join("docs"));
+    assert_cli_success(&preview, "clean -n ../src");
+    let text = String::from_utf8_lossy(&preview.stdout);
+    assert!(text.contains("Would remove ../src/part3.c"), "{text}");
+    assert!(text.contains("Would remove ../src/local.c"), "{text}");
+    assert!(!text.contains("here.c"), "{text}");
+
+    let local = run_libra_command(&["clean", "-n"], &root.join("src"));
+    assert_cli_success(&local, "clean -n cwd");
+    let text = String::from_utf8_lossy(&local.stdout);
+    assert!(text.contains("Would remove part3.c"), "{text}");
+    assert!(!text.contains("src/"), "{text}");
+
+    let force = run_libra_command(&["clean", "-f", "../src/part3.c"], &root.join("docs"));
+    assert_cli_success(&force, "clean -f");
+    assert!(String::from_utf8_lossy(&force.stdout).contains("Removing ../src/part3.c"));
+    let json = run_libra_command(
+        &["--json", "clean", "-n", "../src/local.c"],
+        &root.join("docs"),
+    );
+    assert_cli_success(&json, "json clean");
+    let parsed: serde_json::Value = serde_json::from_slice(&json.stdout).expect("json");
+    assert_eq!(parsed["data"]["removed"][0], "src/local.c");
+
+    fs::remove_file(root.join("src/local.c")).unwrap();
+    fs::write(root.join("src/part3.c"), "x").unwrap();
+    let directory = run_libra_command(&["clean", "-f", "../src"], &root.join("docs"));
+    assert_cli_success(&directory, "clean -f ../src");
+    let text = String::from_utf8_lossy(&directory.stdout);
+    assert!(text.contains("Removing ../src/part3.c"), "{text}");
+    assert!(!root.join("src/part3.c").exists());
+}
+
+#[test]
+#[serial(cwd, env)]
+fn clean_respects_core_excludesfile() {
+    use std::fs;
+
+    use tempfile::tempdir;
+
+    let temp = tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    assert_cli_success(&run_libra_command(&["init"], &repo), "init");
+    let home = temp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let xdg = home.join("xdg");
+    let global_dir = temp.path().join("global-dir");
+    fs::create_dir_all(&global_dir).unwrap();
+    let global_db = global_dir.join("config.db");
+    let exclude = temp.path().join("global-ignore");
+    fs::write(&exclude, "*.tmp\n").unwrap();
+    let envs = [
+        ("HOME", home.to_str().unwrap()),
+        ("XDG_CONFIG_HOME", xdg.to_str().unwrap()),
+        ("LIBRA_CONFIG_GLOBAL_DB", global_db.to_str().unwrap()),
+    ];
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &[
+                "config",
+                "--global",
+                "core.excludesfile",
+                exclude.to_str().unwrap(),
+            ],
+            &repo,
+            &envs,
+        ),
+        "set excludesfile",
+    );
+    fs::write(repo.join("keep.c"), "x").unwrap();
+    fs::write(repo.join("skip.tmp"), "x").unwrap();
+    let out = run_libra_command_with_env(&["clean", "-n"], &repo, &envs);
+    assert_cli_success(&out, "clean");
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("keep.c"), "{text}");
+    assert!(!text.contains("skip.tmp"), "{text}");
+}
+
+#[test]
+#[serial(cwd)]
+fn clean_does_not_descend_untracked_dirs_without_d() {
+    use std::fs;
+
+    use tempfile::tempdir;
+
+    let repo = tempdir().unwrap();
+    let root = repo.path();
+    assert_cli_success(&run_libra_command(&["init"], root), "init");
+    fs::write(root.join("tracked.c"), "x").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "tracked.c"], root), "add");
+    fs::write(root.join("loose.c"), "x").unwrap();
+    fs::create_dir_all(root.join("docs")).unwrap();
+    fs::write(root.join("docs/manual.txt"), "x").unwrap();
+    let preview = run_libra_command(&["clean", "-n"], root);
+    assert_cli_success(&preview, "clean -n");
+    let text = String::from_utf8_lossy(&preview.stdout);
+    assert!(text.contains("loose.c"), "{text}");
+    assert!(!text.contains("manual.txt"), "{text}");
+
+    let force = run_libra_command(&["clean", "-f"], root);
+    assert_cli_success(&force, "clean -f");
+    assert!(!root.join("loose.c").exists());
+    assert!(
+        root.join("docs/manual.txt").exists(),
+        "untracked dir survives without -d"
+    );
+
+    let explicit = run_libra_command(&["clean", "-f", "docs/manual.txt"], root);
+    assert_cli_success(&explicit, "explicit file pathspec");
+    assert!(!root.join("docs/manual.txt").exists());
+}
+
+#[test]
+#[serial(cwd)]
+fn clean_double_force_nested_repo() {
+    use std::fs;
+
+    use tempfile::tempdir;
+
+    let repo = tempdir().unwrap();
+    let root = repo.path();
+    assert_cli_success(&run_libra_command(&["init"], root), "init");
+    for nested in ["foo", "baz/boo"] {
+        let git = root.join(nested).join(".git");
+        fs::create_dir_all(git.join("objects")).unwrap();
+        fs::create_dir_all(git.join("refs")).unwrap();
+        fs::write(git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(git.join("index"), "").unwrap();
+    }
+    fs::write(root.join("foo/hello.world"), "hello\n").unwrap();
+    fs::write(root.join("baz/boo/deeper.world"), "deeper\n").unwrap();
+    fs::create_dir_all(root.join("bar")).unwrap();
+    fs::write(root.join("bar/goodbye.people"), "").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["init", "lib"], root),
+        "nested libra init",
+    );
+    fs::write(root.join("lib/notes.txt"), "notes\n").unwrap();
+
+    let single = run_libra_command(&["clean", "-n", "-d"], root);
+    let single_text = String::from_utf8_lossy(&single.stdout);
+    assert!(!single_text.contains("foo"), "{single_text}");
+    assert!(!single_text.contains("baz"), "{single_text}");
+    assert!(!single_text.contains("lib"), "{single_text}");
+
+    let double = run_libra_command(&["clean", "-f", "-f", "-d"], root);
+    assert_cli_success(&double, "double force");
+    assert!(!String::from_utf8_lossy(&double.stderr).contains("cannot be used multiple times"));
+    for gone in ["foo", "bar", "baz", "lib"] {
+        assert!(!root.join(gone).exists(), "{gone} should be removed");
+    }
+
+    fs::create_dir_all(root.join("foo")).unwrap();
+    fs::write(root.join("foo/file.txt"), "x").unwrap();
+    let compact = run_libra_command(&["clean", "-ffd"], root);
+    assert_cli_success(&compact, "-ffd");
+    assert!(!root.join("foo").exists());
+}
+
+#[test]
+#[serial(cwd)]
+fn clean_require_force_config() {
+    use std::fs;
+
+    use tempfile::tempdir;
+
+    let repo = tempdir().unwrap();
+    let root = repo.path();
+    assert_cli_success(&run_libra_command(&["init"], root), "init");
+    assert_cli_success(
+        &run_libra_command(&["config", "--local", "clean.requireForce", "false"], root),
+        "set false",
+    );
+    fs::write(root.join("untracked.txt"), "x").unwrap();
+    let allowed = run_libra_command(&["clean"], root);
+    assert_cli_success(&allowed, "clean without force when config false");
+    assert!(!root.join("untracked.txt").exists());
+
+    assert_cli_success(
+        &run_libra_command(&["config", "--local", "clean.requireForce", "true"], root),
+        "set true",
+    );
+    fs::write(root.join("untracked.txt"), "x").unwrap();
+    let rejected = run_libra_command(&["clean"], root);
+    assert_eq!(rejected.status.code(), Some(129));
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("clean requires -f or -n"));
+
+    assert_cli_success(
+        &run_libra_command(&["config", "--local", "clean.requireForce", "maybe"], root),
+        "set invalid",
+    );
+    let invalid = run_libra_command(&["clean", "-f"], root);
+    assert_eq!(invalid.status.code(), Some(128));
+    let stderr = String::from_utf8_lossy(&invalid.stderr);
+    assert!(
+        stderr.contains("bad boolean config value 'maybe' for 'clean.requireforce'"),
+        "{stderr}"
+    );
+}
+
+#[test]
+#[serial(cwd)]
+fn clean_exclude_dir_prefix() {
+    use std::fs;
+
+    use tempfile::tempdir;
+
+    let repo = tempdir().unwrap();
+    let root = repo.path();
+    assert_cli_success(&run_libra_command(&["init"], root), "init");
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("src/part3.c"), "x").unwrap();
+    fs::write(root.join("other.c"), "x").unwrap();
+    fs::create_dir_all(root.join("logs")).unwrap();
+    fs::write(root.join("logs/a.log"), "x").unwrap();
+    let out = run_libra_command(&["clean", "-n", "-e", "src", "-e", "*.log"], root);
+    assert_cli_success(&out, "clean -e prefixes");
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("other.c"), "{text}");
+    assert!(!text.contains("src/part3.c"), "{text}");
+    assert!(!text.contains("logs/a.log"), "{text}");
+}
+
+/// GAW-07 (#736): upstream `t/t7300-clean.sh` `#17..#22` (`TC-0559`, `TC-0560`,
+/// `TC-0556`, `TC-0561`, `TC-0562`, `TC-0557`) with `clean.requireForce=no`.
+/// Under `-X`, `-e <pattern>` adds to Git's `EXC_CMDL` ignore list rather than
+/// subtracting matches, so `clean -d -X -e src` removes `src/part3.c` while
+/// keeping `src/part1.c`, `src/part2.c`, and non-ignored untracked files outside `src/`.
+#[test]
+fn clean_t7300_require_force_no_and_exclude_matrix() {
+    let build_t7300_fixture = || {
+        let repo = tempdir().expect("tempdir");
+        let root = repo.path();
+        init_repo_via_cli(root);
+        configure_identity_via_cli(root);
+        assert_cli_success(
+            &run_libra_command(&["config", "--local", "clean.requireForce", "no"], root),
+            "set clean.requireForce=no",
+        );
+
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join(".gitignore"), "build\n*.o\n").unwrap();
+        fs::write(root.join("Makefile"), "").unwrap();
+        fs::write(root.join("src/part1.c"), "").unwrap();
+        assert_cli_success(
+            &run_libra_command(&["add", ".gitignore", "Makefile", "src/part1.c"], root),
+            "add initial files",
+        );
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "initial", "--no-verify"], root),
+            "commit initial",
+        );
+
+        // Staged (not committed) files per t7300 setup.
+        fs::write(root.join("README"), "").unwrap();
+        fs::write(root.join("src/part2.c"), "").unwrap();
+        assert_cli_success(
+            &run_libra_command(&["add", "README", "src/part2.c"], root),
+            "stage README and src/part2.c",
+        );
+
+        // Untracked files per t7300 setup.
+        fs::create_dir_all(root.join("docs")).unwrap();
+        fs::create_dir_all(root.join("build")).unwrap();
+        fs::write(root.join("a.out"), "").unwrap();
+        fs::write(root.join("src/part3.c"), "").unwrap();
+        fs::write(root.join("docs/manual.txt"), "").unwrap();
+        fs::write(root.join("obj.o"), "").unwrap();
+        fs::write(root.join("build/lib.so"), "").unwrap();
+        repo
+    };
+
+    // #17 (TC-0559): clean -d (clean.requireForce=no)
+    {
+        let repo = build_t7300_fixture();
+        let root = repo.path();
+        assert_cli_success(&run_libra_command(&["clean", "-d"], root), "t7300#17");
+        for kept in [
+            "Makefile",
+            "README",
+            "src/part1.c",
+            "src/part2.c",
+            "obj.o",
+            "build/lib.so",
+        ] {
+            assert!(root.join(kept).exists(), "t7300#17 must keep {kept}");
+        }
+        for gone in ["a.out", "src/part3.c", "docs"] {
+            assert!(!root.join(gone).exists(), "t7300#17 must remove {gone}");
+        }
+    }
+
+    // #18 (TC-0560): clean -d -x (clean.requireForce=no)
+    {
+        let repo = build_t7300_fixture();
+        let root = repo.path();
+        assert_cli_success(&run_libra_command(&["clean", "-d", "-x"], root), "t7300#18");
+        for kept in ["Makefile", "README", "src/part1.c", "src/part2.c"] {
+            assert!(root.join(kept).exists(), "t7300#18 must keep {kept}");
+        }
+        for gone in ["a.out", "src/part3.c", "docs", "obj.o", "build"] {
+            assert!(!root.join(gone).exists(), "t7300#18 must remove {gone}");
+        }
+    }
+
+    // #19 (TC-0556): clean -d -x -e src (keeps src/part3.c)
+    {
+        let repo = build_t7300_fixture();
+        let root = repo.path();
+        assert_cli_success(
+            &run_libra_command(&["clean", "-d", "-x", "-e", "src"], root),
+            "t7300#19",
+        );
+        for kept in [
+            "Makefile",
+            "README",
+            "src/part1.c",
+            "src/part2.c",
+            "src/part3.c",
+        ] {
+            assert!(root.join(kept).exists(), "t7300#19 must keep {kept}");
+        }
+        for gone in ["a.out", "docs", "obj.o", "build"] {
+            assert!(!root.join(gone).exists(), "t7300#19 must remove {gone}");
+        }
+    }
+
+    // Default mode with -e src: clean -d -e src also keeps src/part3.c and ignored files
+    {
+        let repo = build_t7300_fixture();
+        let root = repo.path();
+        assert_cli_success(
+            &run_libra_command(&["clean", "-d", "-e", "src"], root),
+            "clean -d -e src",
+        );
+        for kept in [
+            "Makefile",
+            "README",
+            "src/part1.c",
+            "src/part2.c",
+            "src/part3.c",
+            "obj.o",
+            "build/lib.so",
+        ] {
+            assert!(root.join(kept).exists(), "clean -d -e src must keep {kept}");
+        }
+        for gone in ["a.out", "docs"] {
+            assert!(
+                !root.join(gone).exists(),
+                "clean -d -e src must remove {gone}"
+            );
+        }
+    }
+
+    // #20 (TC-0561): clean -X (without -d: removes obj.o, keeps build/lib.so)
+    {
+        let repo = build_t7300_fixture();
+        let root = repo.path();
+        assert_cli_success(&run_libra_command(&["clean", "-X"], root), "t7300#20");
+        for kept in [
+            "Makefile",
+            "README",
+            "src/part1.c",
+            "src/part2.c",
+            "src/part3.c",
+            "a.out",
+            "docs/manual.txt",
+            "build/lib.so",
+        ] {
+            assert!(root.join(kept).exists(), "t7300#20 must keep {kept}");
+        }
+        assert!(!root.join("obj.o").exists(), "t7300#20 must remove obj.o");
+    }
+
+    // #21 (TC-0562): clean -d -X (removes obj.o and build/, keeps src/part3.c)
+    {
+        let repo = build_t7300_fixture();
+        let root = repo.path();
+        assert_cli_success(&run_libra_command(&["clean", "-d", "-X"], root), "t7300#21");
+        for kept in [
+            "Makefile",
+            "README",
+            "src/part1.c",
+            "src/part2.c",
+            "src/part3.c",
+            "a.out",
+            "docs/manual.txt",
+        ] {
+            assert!(root.join(kept).exists(), "t7300#21 must keep {kept}");
+        }
+        for gone in ["obj.o", "build"] {
+            assert!(!root.join(gone).exists(), "t7300#21 must remove {gone}");
+        }
+    }
+
+    // #22 (TC-0557): clean -d -X -e src (removes src/part3.c, obj.o, and build/)
+    {
+        let repo = build_t7300_fixture();
+        let root = repo.path();
+        assert_cli_success(
+            &run_libra_command(&["clean", "-d", "-X", "-e", "src"], root),
+            "t7300#22",
+        );
+        for kept in [
+            "Makefile",
+            "README",
+            "src/part1.c",
+            "src/part2.c",
+            "a.out",
+            "docs/manual.txt",
+        ] {
+            assert!(root.join(kept).exists(), "t7300#22 must keep {kept}");
+        }
+        for gone in ["src/part3.c", "obj.o", "build"] {
+            assert!(!root.join(gone).exists(), "t7300#22 must remove {gone}");
+        }
+    }
+
+    // Completely untracked directory matched by -d -X -e <dir> is removed as a whole.
+    {
+        let repo = build_t7300_fixture();
+        let root = repo.path();
+        assert_cli_success(
+            &run_libra_command(&["clean", "-d", "-X", "-e", "docs"], root),
+            "clean -d -X -e docs",
+        );
+        assert!(
+            !root.join("docs").exists(),
+            "-d -X -e docs must remove untracked dir docs/"
+        );
+        assert!(root.join("src/part3.c").exists());
+        assert!(root.join("a.out").exists());
+    }
+}
+
+/// GAW-07 AC3: negated `-e` patterns and multiple `-e` flags follow Git's
+/// last-matching `EXC_CMDL` precedence across `-X`, `-x`, and default modes,
+/// and protect directories containing surviving files.
+#[test]
+fn clean_exclude_negation_and_precedence() {
+    let build_repo = || {
+        let repo = tempdir().expect("tempdir");
+        let root = repo.path();
+        init_repo_via_cli(root);
+        configure_identity_via_cli(root);
+        fs::write(root.join(".gitignore"), "*.o\n").unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/tracked.c"), "t\n").unwrap();
+        assert_cli_success(
+            &run_libra_command(&["add", ".gitignore", "src/tracked.c"], root),
+            "add tracked",
+        );
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "init", "--no-verify"], root),
+            "commit init",
+        );
+        fs::write(root.join("keep.o"), "k\n").unwrap();
+        fs::write(root.join("drop.o"), "d\n").unwrap();
+        fs::write(root.join("outside.txt"), "o\n").unwrap();
+        fs::write(root.join("other.txt"), "o2\n").unwrap();
+        fs::write(root.join("src/part3.c"), "p3\n").unwrap();
+        fs::write(root.join("file_named_src"), "f\n").unwrap();
+        fs::create_dir_all(root.join("scratch")).unwrap();
+        fs::write(root.join("scratch/keep.o"), "sk\n").unwrap();
+        fs::write(root.join("scratch/drop.txt"), "sd\n").unwrap();
+        repo
+    };
+
+    // `-X -e '!keep.o'` negates `.gitignore`'s `*.o` for `keep.o` while removing `drop.o` and `scratch/keep.o`?
+    // Wait: `!keep.o` matches any basename `keep.o` (both root `keep.o` and `scratch/keep.o`).
+    {
+        let repo = build_repo();
+        let root = repo.path();
+        assert_cli_success(
+            &run_libra_command(&["clean", "-f", "-d", "-X", "-e", "!keep.o"], root),
+            "clean -f -d -X -e !keep.o",
+        );
+        assert!(root.join("keep.o").exists(), "negated keep.o must survive");
+        assert!(
+            root.join("scratch/keep.o").exists(),
+            "negated scratch/keep.o must survive"
+        );
+        assert!(!root.join("drop.o").exists(), "drop.o must be removed");
+        assert!(root.join("outside.txt").exists());
+        assert!(root.join("scratch/drop.txt").exists());
+    }
+
+    // `-X -e '*.c' -e '!src/part3.c'` honors last-matching `-e` precedence.
+    {
+        let repo = build_repo();
+        let root = repo.path();
+        fs::write(root.join("src/drop.c"), "dc\n").unwrap();
+        assert_cli_success(
+            &run_libra_command(
+                &["clean", "-f", "-d", "-X", "-e", "*.c", "-e", "!src/part3.c"],
+                root,
+            ),
+            "clean -f -d -X -e *.c -e !src/part3.c",
+        );
+        assert!(
+            root.join("src/part3.c").exists(),
+            "later !src/part3.c must un-ignore src/part3.c"
+        );
+        assert!(
+            !root.join("src/drop.c").exists(),
+            "src/drop.c matched *.c and must be removed"
+        );
+        assert!(!root.join("drop.o").exists());
+    }
+
+    // `-x -e '*.o' -e '!keep.o'` removes `keep.o` and `scratch/drop.txt` while keeping `drop.o`.
+    {
+        let repo = build_repo();
+        let root = repo.path();
+        assert_cli_success(
+            &run_libra_command(
+                &["clean", "-f", "-d", "-x", "-e", "*.o", "-e", "!keep.o"],
+                root,
+            ),
+            "clean -f -d -x -e *.o -e !keep.o",
+        );
+        assert!(
+            !root.join("keep.o").exists(),
+            "negated !keep.o under -x must be removed"
+        );
+        assert!(
+            root.join("drop.o").exists(),
+            "drop.o excluded by -e *.o under -x must survive"
+        );
+        assert!(
+            !root.join("scratch/drop.txt").exists(),
+            "scratch/drop.txt must be removed"
+        );
+        assert!(
+            !root.join("scratch/keep.o").exists(),
+            "negated !keep.o also removes scratch/keep.o"
+        );
+    }
+
+    // `-x -e '*.o'` inside an untracked dir keeps the dir and `scratch/keep.o`, removing only `scratch/drop.txt`.
+    {
+        let repo = build_repo();
+        let root = repo.path();
+        assert_cli_success(
+            &run_libra_command(&["clean", "-f", "-d", "-x", "-e", "*.o"], root),
+            "clean -f -d -x -e *.o",
+        );
+        assert!(
+            root.join("scratch/keep.o").exists(),
+            "excluded file inside untracked dir must protect dir from whole removal"
+        );
+        assert!(
+            !root.join("scratch/drop.txt").exists(),
+            "non-excluded sibling in scratch/ must still be removed"
+        );
+    }
+
+    // Default mode: `-e '!keep.o'` overrides `.gitignore` `*.o` and removes `keep.o`, while `-e '*.txt' -e '!outside.txt'` keeps `other.txt` and removes `outside.txt`.
+    {
+        let repo = build_repo();
+        let root = repo.path();
+        assert_cli_success(
+            &run_libra_command(
+                &[
+                    "clean",
+                    "-f",
+                    "-d",
+                    "-e",
+                    "!keep.o",
+                    "-e",
+                    "*.txt",
+                    "-e",
+                    "!outside.txt",
+                ],
+                root,
+            ),
+            "clean -f -d with negated -e",
+        );
+        assert!(
+            !root.join("keep.o").exists(),
+            "default clean -e !keep.o must remove keep.o"
+        );
+        assert!(
+            root.join("drop.o").exists(),
+            "drop.o stays ignored by .gitignore"
+        );
+        assert!(
+            !root.join("outside.txt").exists(),
+            "later !outside.txt must remove outside.txt"
+        );
+        assert!(
+            root.join("other.txt").exists(),
+            "other.txt stays excluded by -e *.txt"
+        );
+    }
+
+    // Dir-only pattern `-X -e 'src/'` matches directory `src` (removing `src/part3.c`) without matching regular file `file_named_src` or `file_named_src/`.
+    {
+        let repo = build_repo();
+        let root = repo.path();
+        assert_cli_success(
+            &run_libra_command(
+                &[
+                    "clean",
+                    "-f",
+                    "-d",
+                    "-X",
+                    "-e",
+                    "src/",
+                    "-e",
+                    "file_named_src/",
+                ],
+                root,
+            ),
+            "clean -f -d -X -e src/ -e file_named_src/",
+        );
+        assert!(!root.join("src/part3.c").exists());
+        assert!(
+            root.join("file_named_src").exists(),
+            "dir-only pattern file_named_src/ must not match a regular file"
+        );
+    }
+}
+
+/// GAW-07 AC3: `libra layer` materialized overlay files remain protected under
+/// `clean -f -d -X -e <dir>` even when `-e` explicitly names their directory or file.
+#[test]
+fn clean_only_ignored_exclude_preserves_layer_overlay() {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+
+    let overlay_parent = tempdir().expect("overlay tempdir");
+    let overlay = overlay_parent.path().join("overlay");
+    fs::create_dir_all(overlay.join("ovdir")).unwrap();
+    fs::write(overlay.join("top_overlay.txt"), "top-overlay\n").unwrap();
+    fs::write(overlay.join("ovdir/keep.txt"), "nested-overlay\n").unwrap();
+
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "layer",
+                "add",
+                "scratch",
+                "--source",
+                overlay.to_str().unwrap(),
+            ],
+            root,
+        ),
+        "layer add",
+    );
+    assert_cli_success(&run_libra_command(&["layer", "apply"], root), "layer apply");
+
+    // Place a non-layer untracked sibling inside the same directory.
+    fs::write(root.join("ovdir/drop.txt"), "untracked-sibling\n").unwrap();
+
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "clean",
+                "-f",
+                "-d",
+                "-X",
+                "-e",
+                "ovdir",
+                "-e",
+                "top_overlay.txt",
+            ],
+            root,
+        ),
+        "clean -f -d -X -e ovdir -e top_overlay.txt",
+    );
+
+    assert_eq!(
+        fs::read_to_string(root.join("top_overlay.txt")).unwrap(),
+        "top-overlay\n",
+        "top-level layer overlay must survive -X -e"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("ovdir/keep.txt")).unwrap(),
+        "nested-overlay\n",
+        "nested layer overlay must survive -d -X -e ovdir"
+    );
+    assert!(
+        !root.join("ovdir/drop.txt").exists(),
+        "non-layer untracked sibling matched by -X -e ovdir must be removed"
+    );
+}
+
+/// Codex Round 5 P2: `clean -fd` must not consolidate an untracked directory
+/// before applying pathspecs — e.g. `clean -fd dir/file.txt` must remove
+/// `dir/file.txt` while keeping siblings and `dir/`, and `:(exclude)` inside an
+/// untracked directory must protect the excluded file.
+#[test]
+fn clean_fd_nested_file_pathspec_removes_only_matching_entries() {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+
+    fs::create_dir_all(root.join("dir/sub")).unwrap();
+    fs::write(root.join("dir/a.txt"), "a\n").unwrap();
+    fs::write(root.join("dir/b.md"), "b\n").unwrap();
+    fs::write(root.join("dir/c.txt"), "c\n").unwrap();
+    fs::write(root.join("dir/sub/d.txt"), "d\n").unwrap();
+    fs::write(root.join("dir/sub/e.log"), "e\n").unwrap();
+
+    // 1. Dry-run and deletion for a single nested file inside an untracked directory.
+    let dry = run_libra_command(&["--json", "clean", "-nd", "dir/a.txt"], root);
+    assert_cli_success(&dry, "clean -nd dir/a.txt");
+    let dry_json: serde_json::Value = serde_json::from_slice(&dry.stdout).expect("parse json");
+    assert_eq!(
+        dry_json["data"]["removed"],
+        serde_json::json!(["dir/a.txt"]),
+        "clean -nd dir/a.txt must report dir/a.txt: {dry_json}"
+    );
+
+    let rm_file = run_libra_command(&["clean", "-fd", "dir/a.txt"], root);
+    assert_cli_success(&rm_file, "clean -fd dir/a.txt");
+    assert!(
+        !root.join("dir/a.txt").exists(),
+        "dir/a.txt must be removed"
+    );
+    assert!(root.join("dir/b.md").exists(), "dir/b.md must survive");
+    assert!(root.join("dir/c.txt").exists(), "dir/c.txt must survive");
+    assert!(
+        root.join("dir/sub/d.txt").exists(),
+        "dir/sub/d.txt must survive"
+    );
+
+    // 2. Glob nested pathspec under an untracked directory removes only matching files.
+    let rm_glob = run_libra_command(&["clean", "-fd", "dir/*.txt"], root);
+    assert_cli_success(&rm_glob, "clean -fd dir/*.txt");
+    assert!(
+        !root.join("dir/c.txt").exists(),
+        "dir/c.txt must be removed"
+    );
+    assert!(
+        !root.join("dir/sub/d.txt").exists(),
+        "dir/sub/d.txt must be removed"
+    );
+    assert!(root.join("dir/b.md").exists(), "dir/b.md must survive glob");
+    assert!(
+        root.join("dir/sub/e.log").exists(),
+        "dir/sub/e.log must survive glob"
+    );
+
+    // 3. Subdirectory pathspec consolidates only the matched subdirectory.
+    let rm_sub = run_libra_command(&["clean", "-fd", "dir/sub"], root);
+    assert_cli_success(&rm_sub, "clean -fd dir/sub");
+    assert!(!root.join("dir/sub").exists(), "dir/sub must be removed");
+    assert!(
+        root.join("dir/b.md").exists(),
+        "dir/b.md must survive dir/sub removal"
+    );
+
+    // 4. `:(exclude)` inside an untracked directory removes non-excluded siblings
+    //    without deleting the excluded file or whole directory.
+    fs::write(root.join("dir/drop.tmp"), "tmp\n").unwrap();
+    let rm_excl = run_libra_command(&["clean", "-fd", "--", "dir", ":(exclude)dir/b.md"], root);
+    assert_cli_success(&rm_excl, "clean -fd -- dir :(exclude)dir/b.md");
+    assert!(
+        !root.join("dir/drop.tmp").exists(),
+        "dir/drop.tmp must be removed"
+    );
+    assert!(
+        root.join("dir/b.md").exists(),
+        "excluded dir/b.md must survive"
+    );
+
+    // 5. Selecting the whole untracked directory still removes it cleanly.
+    let rm_dir = run_libra_command(&["clean", "-fd", "dir"], root);
+    assert_cli_success(&rm_dir, "clean -fd dir");
+    assert!(!root.join("dir").exists(), "whole dir must be removed");
+}
+
+/// LF-02 / PLM-06 AC4: shared nested-repository boundary walker regression test
+/// in `clean` covering valid nested `.git` dir, empty nested `.git`, nested `.git`
+/// gitfile, and nested `.libra` repo.
+#[test]
+fn plm06_lf02_clean_respects_nested_repository_boundaries() {
+    let repo = tempdir().expect("tempdir");
+    let root = repo.path();
+    init_repo_via_cli(root);
+    configure_identity_via_cli(root);
+    fs::write(root.join("tracked.txt"), "base\n").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["add", "tracked.txt"], root),
+        "add tracked",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "base", "--no-verify"], root),
+        "commit base",
+    );
+
+    // 1. Valid nested `.git` directory repo.
+    fs::create_dir_all(root.join("nested_git/.git/objects")).unwrap();
+    fs::create_dir_all(root.join("nested_git/.git/refs")).unwrap();
+    fs::write(root.join("nested_git/.git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    fs::write(root.join("nested_git/inner.txt"), "nested git\n").unwrap();
+
+    // 2. Empty nested `.git` directory (minimal valid gitdir with HEAD+objects+refs).
+    fs::create_dir_all(root.join("empty_git/.git/objects")).unwrap();
+    fs::create_dir_all(root.join("empty_git/.git/refs")).unwrap();
+    fs::write(root.join("empty_git/.git/HEAD"), "ref: refs/heads/main\n").unwrap();
+
+    // 3. Nested `.git` gitfile pointing to an external gitdir.
+    let ext_gitdir = tempdir().expect("external gitdir");
+    fs::create_dir_all(ext_gitdir.path().join("objects")).unwrap();
+    fs::create_dir_all(ext_gitdir.path().join("refs")).unwrap();
+    fs::write(ext_gitdir.path().join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    fs::create_dir_all(root.join("nested_gitfile")).unwrap();
+    fs::write(
+        root.join("nested_gitfile/.git"),
+        format!("gitdir: {}\n", ext_gitdir.path().display()),
+    )
+    .unwrap();
+    fs::write(root.join("nested_gitfile/inner.txt"), "gitfile inner\n").unwrap();
+
+    // 4. Nested `.libra` repository.
+    let nested_libra = root.join("nested_libra");
+    fs::create_dir_all(&nested_libra).unwrap();
+    init_repo_via_cli(&nested_libra);
+    fs::write(nested_libra.join("inner.txt"), "libra inner\n").unwrap();
+
+    // 5. Regular untracked file & dir (must be removed by single `-fd`).
+    fs::write(root.join("loose.tmp"), "remove me\n").unwrap();
+    fs::create_dir_all(root.join("plain_dir")).unwrap();
+    fs::write(root.join("plain_dir/junk.txt"), "junk\n").unwrap();
+
+    // Single `-fd` removes plain untracked files/dirs while preserving ALL 4 nested repos!
+    let single = run_libra_command(&["clean", "-fd"], root);
+    assert_cli_success(&single, "clean -fd");
+    assert!(!root.join("loose.tmp").exists());
+    assert!(!root.join("plain_dir").exists());
+    assert!(
+        root.join("nested_git/inner.txt").is_file(),
+        "nested .git must survive single -fd"
+    );
+    assert!(
+        root.join("empty_git/.git/HEAD").is_file(),
+        "empty nested .git must survive single -fd"
+    );
+    assert!(
+        root.join("nested_gitfile/inner.txt").is_file(),
+        "nested .git gitfile must survive single -fd"
+    );
+    assert!(
+        root.join("nested_libra/inner.txt").is_file(),
+        "nested .libra must survive single -fd"
+    );
+
+    // Double `-ffd` removes the nested repositories too.
+    let double = run_libra_command(&["clean", "-ffd"], root);
+    assert_cli_success(&double, "clean -ffd");
+    assert!(!root.join("nested_git").exists());
+    assert!(!root.join("empty_git").exists());
+    assert!(!root.join("nested_gitfile").exists());
+    assert!(!root.join("nested_libra").exists());
+}
+
+/// GAW-06 (`TC-0558` / `t/t7300-clean.sh#54`): `clean -ffdxn -e untracked` must
+/// prune the excluded `untracked/` subtree BEFORE calling `read_dir` and emit
+/// `directories-visited:1` in `GIT_TRACE2_PERF`. Also verifies a control case
+/// with an un-excluded directory reports `directories-visited:2`, and verifies
+/// unreadable excluded directories are never entered.
+#[test]
+fn gaw06_tc0558_clean_prunes_excluded_dir_and_emits_trace2_perf() {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+
+    fs::create_dir_all(root.join("untracked/sub/deep")).unwrap();
+    fs::write(root.join("untracked/sub/deep/file.txt"), "excluded\n").unwrap();
+
+    let trace_dir = tempdir().expect("trace tempdir");
+    let trace_excluded = trace_dir.path().join("trace-excluded.perf");
+    // Remove `.libra-test-home` left by `create_committed_repo_via_cli` and point
+    // `HOME` outside the repo so `clean -ffdxn` sees only the test's own files.
+    let _ = fs::remove_dir_all(root.join(".libra-test-home"));
+
+    let out = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .current_dir(root)
+        .env("HOME", trace_dir.path())
+        .env("GIT_TRACE2_PERF", &trace_excluded)
+        .args(["clean", "-ffdxn", "-e", "untracked"])
+        .output()
+        .expect("run libra clean -ffdxn -e untracked");
+    assert_cli_success(&out, "clean -ffdxn -e untracked");
+    assert!(
+        String::from_utf8_lossy(&out.stdout).trim().is_empty(),
+        "excluded untracked/ must not appear in dry-run output: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+
+    let perf_content = fs::read_to_string(&trace_excluded).expect("read GIT_TRACE2_PERF output");
+    assert!(
+        perf_content.contains("| version"),
+        "perf trace missing version: {perf_content}"
+    );
+    assert!(
+        perf_content.contains("| start"),
+        "perf trace missing start: {perf_content}"
+    );
+    assert!(
+        perf_content.contains("| cmd_name"),
+        "perf trace missing cmd_name: {perf_content}"
+    );
+    assert!(
+        perf_content.contains("| exit"),
+        "perf trace missing exit: {perf_content}"
+    );
+    assert!(
+        perf_content.contains("read_directo") && perf_content.contains("directories-visited:1"),
+        "expected directories-visited:1 in GIT_TRACE2_PERF output:\n{perf_content}"
+    );
+
+    // Control case: add an un-excluded 1-level directory `visible/a.txt` and
+    // verify `untracked/` is still pruned while `visible/` is visited
+    // (`directories-visited:2`).
+    fs::create_dir_all(root.join("visible")).unwrap();
+    fs::write(root.join("visible/a.txt"), "visible\n").unwrap();
+
+    let trace_control = trace_dir.path().join("trace-control.perf");
+    let out_control = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .current_dir(root)
+        .env("HOME", trace_dir.path())
+        .env("GIT_TRACE2_PERF", &trace_control)
+        .args(["clean", "-ffdxn", "-e", "untracked"])
+        .output()
+        .expect("run libra clean control");
+    assert_cli_success(&out_control, "clean -ffdxn -e untracked (control)");
+    let stdout_control = String::from_utf8_lossy(&out_control.stdout);
+    assert!(
+        stdout_control.contains("Would remove visible"),
+        "expected visible in dry-run output: {stdout_control}"
+    );
+    assert!(
+        !stdout_control.contains("untracked"),
+        "excluded untracked must stay omitted: {stdout_control}"
+    );
+
+    let perf_control = fs::read_to_string(&trace_control).expect("read control perf trace");
+    assert!(
+        perf_control.contains("directories-visited:2"),
+        "expected directories-visited:2 in control trace:\n{perf_control}"
+    );
+}
+
+/// GAW-06 AC4 (`TC-0552` / `t7300#41`): `clean -f -f -d` removes nested repos
+/// while single `clean -f -d` preserves them.
+#[test]
+fn gaw06_tc0552_double_force_removes_nested_repos_foo_baz_bar() {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+
+    for nested in ["foo", "bar", "baz"] {
+        let nested_path = root.join(nested);
+        fs::create_dir_all(&nested_path).unwrap();
+        init_repo_via_cli(&nested_path);
+        fs::write(nested_path.join("nested.txt"), "nested\n").unwrap();
+    }
+
+    // Single `-f -d` preserves all nested repositories.
+    assert_cli_success(
+        &run_libra_command(&["clean", "-f", "-d"], root),
+        "clean -f -d",
+    );
+    for nested in ["foo", "bar", "baz"] {
+        assert!(
+            root.join(nested).join("nested.txt").is_file(),
+            "single -f -d must keep nested repo {nested}"
+        );
+    }
+
+    // Double `-f -f -d` removes all nested repositories (`foo`, `bar`, `baz`).
+    assert_cli_success(
+        &run_libra_command(&["clean", "-f", "-f", "-d"], root),
+        "clean -f -f -d",
+    );
+    for nested in ["foo", "bar", "baz"] {
+        assert!(
+            !root.join(nested).exists(),
+            "double -f -f -d must remove nested repo {nested}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn test_clean_force_removes_dangling_symlink() {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+
+    // Track a subdirectory so `sub/dangling-sub` is removed by `clean -f` without `-d`.
+    fs::create_dir_all(root.join("sub")).unwrap();
+    fs::write(root.join("sub/tracked.txt"), "tracked\n").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["add", "sub/tracked.txt"], root),
+        "add sub/tracked.txt",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "track sub"], root),
+        "commit sub",
+    );
+
+    let dangling_root = root.join("dangling-root");
+    let dangling_sub = root.join("sub/dangling-sub");
+    symlink("/nonexistent/libra-clean-dangling-root", &dangling_root).unwrap();
+    symlink("/nonexistent/libra-clean-dangling-sub", &dangling_sub).unwrap();
+    assert!(fs::symlink_metadata(&dangling_root).is_ok());
+    assert!(fs::symlink_metadata(&dangling_sub).is_ok());
+
+    let out = run_libra_command(&["clean", "-f"], root);
+    assert_cli_success(&out, "libra clean -f with dangling symlinks");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("dangling-root") && stdout.contains("dangling-sub"),
+        "expected both dangling symlinks reported in clean output, got:\n{stdout}"
+    );
+    assert!(
+        fs::symlink_metadata(&dangling_root).is_err(),
+        "root dangling symlink must be removed by clean -f"
+    );
+    assert!(
+        fs::symlink_metadata(&dangling_sub).is_err(),
+        "nested dangling symlink must be removed by clean -f"
+    );
+    assert!(
+        root.join("sub/tracked.txt").is_file(),
+        "tracked file must remain intact"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_clean_rejects_symlink_parent_and_escape_without_removing_outside_target() {
+    use std::path::Path;
+
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+    let outside = tempdir().unwrap();
+    let victim = outside.path().join("victim.txt");
+    fs::write(&victim, "precious external data\n").unwrap();
+
+    // 1. Pinned removal must reject a candidate whose parent directory is a symlink
+    // without touching the external target.
+    symlink(outside.path(), root.join("symlink-parent")).unwrap();
+    let err = libra::command::clean::remove_clean_candidate_pinned(
+        root,
+        Path::new("symlink-parent/victim.txt"),
+        false,
+    )
+    .expect_err("candidate beneath symlink parent must be rejected fail-closed");
+    assert_eq!(
+        err.stable_code(),
+        libra::utils::error::StableErrorCode::ConflictOperationBlocked
+    );
+    assert!(
+        victim.exists(),
+        "external file must not be removed through symlink parent"
+    );
+
+    // 2. Crafted `..` path escaping worktree must be rejected fail-closed.
+    let err_escape = libra::command::clean::remove_clean_candidate_pinned(
+        root,
+        Path::new("../victim.txt"),
+        false,
+    )
+    .expect_err("crafted parent-traversal candidate must fail closed");
+    assert_eq!(
+        err_escape.stable_code(),
+        libra::utils::error::StableErrorCode::ConflictOperationBlocked
+    );
+    assert!(victim.exists(), "external file must survive escape attempt");
+
+    // 3. CLI `clean -fd` on an untracked directory containing a symlink to `outside`
+    // unlinks the directory and symlink itself without touching `outside/victim.txt`.
+    let dir_with_link = root.join("untracked-dir");
+    fs::create_dir_all(&dir_with_link).unwrap();
+    symlink(outside.path(), dir_with_link.join("escape-link")).unwrap();
+    symlink(
+        "/nonexistent/dangling-inside-dir",
+        dir_with_link.join("dangling-inside"),
+    )
+    .unwrap();
+    assert_cli_success(
+        &run_libra_command(&["clean", "-f", "-d"], root),
+        "clean -fd with symlink and dangling symlink",
+    );
+    assert!(
+        fs::symlink_metadata(&dir_with_link).is_err(),
+        "untracked-dir must be removed"
+    );
+    assert!(
+        fs::symlink_metadata(root.join("symlink-parent")).is_err(),
+        "top-level symlink entry must be unlinked itself"
+    );
+    assert!(
+        victim.exists(),
+        "external target behind symlink must remain completely intact"
+    );
 }

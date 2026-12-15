@@ -32,9 +32,12 @@ libra show --no-textconv HEAD
 `show` colours moved lines like `libra diff --color-moved` (removed side bold
 magenta, added side bold cyan); `--no-color-moved` countermands an earlier flag and
 the later one wins, and `--color-moved-ws` selects the whitespace rules used while
-matching moved lines. Colouring is a post-processing step, so it composes with
-`--word-diff`/`--color-words` and the diff section stays byte-identical to
-`libra diff` with the same options.
+matching moved lines. Both `--color-moved` and `--color-moved-ws` are validated
+upfront before rendering, rejecting unknown values with `LBR-CLI-002`. When
+`--word-diff`, `--color-words`, or `--word-diff-regex` is active, `--color-moved`
+has no effect across normal commits, root commits, and pathspec-filtered calls
+(`show --color-moved --word-diff` is byte-identical to `show --word-diff`,
+matching Git).
 
 ```bash
 libra show --color=always --color-moved HEAD
@@ -46,8 +49,9 @@ libra show --color=always --color-moved --word-diff HEAD
 `show` renders its patch body as a word-level diff with the same options as
 `libra log -p`: `plain` by default, `porcelain`/`color`/`none` modes, an explicit
 `--word-diff-regex=<re>`, and the coloured `--color-words[=<re>]` shorthand (which
-wins over `--word-diff=plain`). All reuse the shared diff renderer, so the bytes
-match `libra diff`; an invalid mode is `LBR-CLI-002`.
+wins over `--word-diff=plain`). All reuse the shared diff renderer across normal,
+root, and pathspec-filtered commits, so the bytes match `libra diff`; an invalid
+mode is `LBR-CLI-002`.
 
 ```bash
 libra show --word-diff HEAD
@@ -56,14 +60,16 @@ libra show --color=always --color-words HEAD
 
 ### `--patience` / `--anchored=<text>`
 
-`--patience` renders the patch with the patience diff algorithm and
+`--patience` renders the patch with the patience diff algorithm and repeatable
 `--anchored=<text>` anchors hunks on lines containing TEXT. Both are forwarded to
-the shared `libra diff` engine, so the patch body matches
-`libra diff --patience` / `--anchored=<text>` for the same commit.
+the shared `libra diff` engine across normal commits, root commits, and
+pathspec-filtered calls (`libra show --patience --anchored=<text> <rev> -- <path>`),
+so the patch body matches `libra diff --patience` / `--anchored=<text>` for the
+same commit.
 
 ```bash
 libra show --patience HEAD
-libra show --anchored=keep HEAD
+libra show --patience --anchored=keep HEAD -- src/
 ```
 
 ## Synopsis
@@ -79,8 +85,12 @@ default target is `HEAD`. It understands commit-ish references (`HEAD~2`,
 branch names, tag names), raw SHA-1 hashes, and the `REV:path` syntax for
 extracting a specific blob from a tree at a given revision.
 
+In show, colons inside a ^{/pattern} search are not path separators, and a :/pattern search names a commit, so format.pretty applies as in Git.
+
 For commits the output includes the header (author, committer, date, message)
-followed by a unified diff (the "patch"). Flags such as `--no-patch`, `--stat`,
+followed by a unified diff (the "patch") whose hunk headers (`@@ ... @@ <func>`)
+include function context using the default function-header rule (`show` does not
+read per-driver `diff.<driver>.xfuncname`, `DEFER-DIFF-15`). Flags such as `--no-patch`, `--stat`,
 and `--name-only` control how much diff context is shown. For annotated tags the
 tagger metadata and message are printed, followed by the target object. Trees
 list their entries and blobs print their text content (or a binary summary).
@@ -88,11 +98,47 @@ list their entries and blobs print their text content (or a binary summary).
 When stdout is piped and the downstream command exits early, `libra show` exits quietly without
 printing panic/backtrace or `Broken pipe` diagnostics.
 
+### Revision Paths and Index Blobs
+
+show normalizes ./ in revision paths before the tree lookup
+
+Only paths starting with `./` or `../` are resolved relative to the current working directory
+(collapsing internal `.` / `..` segments); unprefixed paths with middle `..` stay literal.
+Any `./` or `../` path that escapes the working tree fails before revision/tree lookup with
+a non-zero exit code (`LBR-CLI-003`) and empty stdout.
+
+show :path reads the index blob
+
+Both `:<path>` / `:0:<path>` and `:./<path>` read the staged blob from the index. Missing
+paths, wrong stages, and outside-repository index paths report `LBR-CLI-003` with the index
+diagnostic (not `bad revision`). Index load failures (including truncated or corrupted
+`.libra/index` files) report `LBR-IO-001` rather than `LBR-REPO-002`.
+
+### Quiet Mode with Explicit Formats
+
+show --quiet with --format still prints the format and suppresses the diff
+
+In `--quiet` mode, `libra show` first runs full validation (including patch/object checks);
+failures exit non-zero with empty stdout. On success, commits with an explicit CLI format
+(`--format`, `--pretty`, or `--oneline`, including `--pretty=medium`) print only the formatted
+header without any diff—even when combined with diff flags such as `--stat`, `--name-only`,
+`--name-status`, `--raw`, or `--patch-with-stat` (an intentional difference from Git, where
+explicit diff flags can re-enable diff output or error with `--quiet`). Commits without an
+explicit CLI format (including when only `format.pretty` is configured) and annotated tags,
+trees, or blobs always produce empty stdout under `--quiet`.
+
 ### Default layout
 
 The default header keeps the blank line between the `Date:` line and the
 indented commit message. `--oneline`, `--pretty`, and `--format` are
 last-one-wins.
+
+With `--pretty=format:<template>` / `--format=format:<template>`, no trailing
+newline is appended when no patch or stat block follows (for example,
+`libra show -s --pretty=format:%b HEAD` produces `0` bytes on a commit without
+a body, and `libra show --no-patch --pretty=format:%B` matches Git 2.56.0
+without an extra trailing newline). `tformat:<template>` and
+bare templates append one terminating newline.
 
 ### Tree objects
 
@@ -136,7 +182,8 @@ their terminating newline.
 | `--no-notes` | | Do not show commit notes, countermanding an earlier `--notes`. |
 | `--notes[=<ref>]` | | Show commit notes as a `Notes:` block (and through `%N` in `--format`). An optional `=<ref>` selects a notes ref; default `refs/notes/commits`. |
 | `--no-mailmap` | | Do not apply a `.mailmap`. Accepted no-op: Libra's show shows the raw recorded identities. |
-| `--no-show-signature` | | Do not display the GPG signature of signed commits. Accepted no-op: Libra's show never displays commit signatures inline. (Git's `--show-signature` is not implemented.) |
+| `--show-signature` | | Verify and display the OpenPGP or SSH signature of signed commits (overrides `--no-show-signature` and `log.showSignature`; also populates the `signature` object in `--json` output; `CSN-10`). |
+| `--no-show-signature` | | Do not display the signature verification output for signed commits, countermanding `--show-signature` and `log.showSignature` (last-one-wins; `CSN-10`). |
 | `<PATHS>...` | | Limit output to matching paths (pathspec filter for commit diffs). Matches through the shared pathspec engine (plain prefixes, wildcards, and `:(glob)`/`:(literal)`/`:(icase)`/`:(exclude)`); with `--` and no revision, `HEAD` is implied. |
 
 ### Examples
@@ -188,7 +235,7 @@ Human mode preserves the existing presentation:
 - Annotated tag: tag metadata followed by the target object
 - Tree: list of tree entries
 - Blob: text content or a binary summary
-- `--quiet`: validates the object reference but suppresses human output
+- `--quiet`: validates the target object first; for commits with an explicit `--format`, `--pretty`, or `--oneline`, prints only the formatted header and suppresses the diff; otherwise suppresses stdout
 - Human output uses the shared pager policy; pass global `--no-pager` to force direct stdout
 
 ## Structured Output (JSON examples)
@@ -277,7 +324,7 @@ Human mode preserves the existing presentation:
 Notes:
 
 - Commit JSON `refs` are best-effort decoration metadata; unrelated branch/tag rows no longer block `show`
-- Human `--quiet` still validates the target object but suppresses stdout and does not initialize the pager
+- Human `--quiet` validates the target object first; commits with an explicit CLI format (`--format`/`--pretty`/`--oneline`) print only the header with diff suppressed, while bare `--quiet`, `format.pretty`-only config, tags, trees, and blobs emit empty stdout without initializing the pager
 - Commit patch / stat paths stay strict: corrupt historical blobs fail with `LBR-REPO-002` instead of falling back to working tree contents
 
 ## Design Rationale
@@ -335,7 +382,7 @@ but I expected it" bugs in agent tooling.
 | `--patch-with-stat` | Yes | Yes | N/A |
 | `--pretty` / `--format` | Yes (named presets + `%`-templates) | Yes | No (use templates) |
 | `--abbrev-commit` | Yes | Yes | N/A |
-| `--quiet` | Yes (validates only) | No | N/A |
+| `--quiet` | Yes (validates; explicit CLI format on commits prints header only without diff) | Yes (suppresses diff; explicit diff flags may re-enable or error) | N/A |
 | JSON output | `--json` with typed schema | No | No |
 | Pathspec filter | Yes (trailing `<PATHS>...`) | Yes | No (use `jj diff --from/--to`) |
 | Tag-aware display | Auto-detects annotated tags | Auto-detects annotated tags | No tag objects |
@@ -347,3 +394,25 @@ but I expected it" bugs in agent tooling.
 | Outside a repository | `LBR-REPO-001` | 128 |
 | Invalid revision or missing path | `LBR-CLI-003` | 129 |
 | Failed to read the object | `LBR-REPO-002` | 128 |
+
+
+## Signatures & Pager (Wave AC `CSN-10`, `LSD-11`)
+
+- `--show-signature` / `--no-show-signature` (last-one-wins) and cascaded `log.showSignature` verify OpenPGP/SSH commit signatures (sharing the same engine as [`libra verify-commit`](verify-commit.md)); `--json` includes a structured `signature` object when signature display is active (`CSN-10`).
+- Interactive paging follows Git precedence `GIT_PAGER` > `core.pager` > `PAGER` > default `less`, injecting `LESS=FRX` and `LV=-c` when unset and bypassing paging when the resolved pager is `""` or `"cat"` (`LSD-11`).
+
+## Wave AD Notes (`DFP-15`, `LSD-06`)
+
+- Supports unified `--color-moved` (`blocks`/`dimmed-zebra`/`zebra`/`plain`, `diff.colorMoved`, and Git's `MIN_ALNUM_COUNT=20` rewind semantics) shared with `diff` and `log` (`DFP-15`).
+- Supports `--textconv` / `--no-textconv` on raw binary `<rev>:<path>` blob inspection (`TC-1332` / `TC-1333`; `LSD-06`).
+## Wave AE Notes (`DFP-28`)
+
+- Applies per-driver `diff.<driver>.xfuncname` and `diff.<driver>.funcname` hunk-header patterns when rendering commit patches.
+## Wave AF Notes (`LSD-22`, `LSD-25`, `LSD-26`)
+
+- Adds `--full-diff` and `--no-color-moved-ws` (with `blocks`/`zebra`/`dimmed-zebra` moved-line rendering, `DEFER-DIFF-14`).
+- Applies `--diff-filter` per-file across all `show` modes (including root commits, hyphenated filter values, and exit-`129` `unknown change class` diagnostics).
+
+## Wave AH Notes (`CSN-04`, `GIC-02`)
+
+- **Commit encoding & path quoting**: decodes `encoding <charset>` commits into `i18n.logOutputEncoding` via `RawCommit` (`CSN-04` / `#762`) and honors cascaded `core.quotePath` (`GIC-02` / `#557`).

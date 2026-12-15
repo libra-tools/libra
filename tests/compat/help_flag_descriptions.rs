@@ -64,11 +64,15 @@ const COMMANDS: &[&str] = &[
     "rev-parse",
     "rev-list",
     "diff",
+    "diff-tree",
+    "diff-pairs",
+    "mktree",
     "grep",
     "blame",
     "describe",
     "cat-file",
     "hash-object",
+    "verify-commit",
     "verify-pack",
     "commit",
     "branch",
@@ -76,6 +80,7 @@ const COMMANDS: &[&str] = &[
     "checkout",
     "tag",
     "merge",
+    "fmt-merge-msg",
     "mergetool",
     "rebase",
     "reset",
@@ -84,10 +89,17 @@ const COMMANDS: &[&str] = &[
     "fetch",
     "pull",
     "fsck",
+    "pack-refs",
     "revert",
     "reflog",
     "open",
     "sandbox",
+    "checkout-index",
+    "merge-tree",
+    "mktag",
+    "name-rev",
+    "range-diff",
+    "show-branch",
 ];
 
 fn extract_section<'a>(help: &'a str, heading: &str) -> Option<&'a str> {
@@ -251,6 +263,8 @@ const SUBCOMMANDS: &[&[&str]] = &[
     &["cloud", "sync"],
     &["cloud", "restore"],
     &["cloud", "status"],
+    &["cloud", "snapshot"],
+    &["cloud", "delete"],
     // lfs
     &["lfs", "track"],
     &["lfs", "untrack"],
@@ -371,5 +385,32 @@ fn every_visible_flag_has_a_description() {
          ...` in `src/command/<cmd>.rs` describing what the flag/argument \
          does.\n\
          Found: {empty:#?}"
+    );
+}
+
+#[test]
+fn cloud_sync_help_documents_abort_upload_id_and_cache_clear_force_gate() {
+    let output = run(&["cloud", "sync", "--help"]);
+    assert!(
+        output.status.success(),
+        "`libra cloud sync --help` should succeed; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let options = extract_section(&stdout, "Options:").expect("cloud sync Options section");
+    assert!(
+        options.contains("--abort-upload-id <UPLOAD_ID>"),
+        "expected `--abort-upload-id <UPLOAD_ID>` in `libra cloud sync --help`:\n{options}"
+    );
+    assert!(
+        options.contains("--clear-self-managed-metadata-cache")
+            && options.contains("requires --force"),
+        "expected `--clear-self-managed-metadata-cache` to document `--force` requirement in `libra cloud sync --help`:\n{options}"
+    );
+    let mut empty = Vec::new();
+    scan_section("cloud sync", Some(options), is_option_line, &mut empty);
+    assert!(
+        empty.is_empty(),
+        "every flag in `libra cloud sync --help` must carry a description: {empty:#?}"
     );
 }

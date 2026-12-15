@@ -50,21 +50,39 @@ impl UnmergedEntry {
 }
 
 pub(crate) fn collect(index: &Index) -> Vec<UnmergedEntry> {
+    let mut budget = crate::command::status_untracked::ScanPathBudget::unbounded();
+    collect_bounded(index, &mut budget)
+}
+
+/// Collect unresolved stage-1..=3 index entries while enforcing `budget` during
+/// collection (`MC-33`) so large conflicted indexes never materialize unbounded
+/// maps before capping.
+pub(crate) fn collect_bounded(
+    index: &Index,
+    budget: &mut crate::command::status_untracked::ScanPathBudget,
+) -> Vec<UnmergedEntry> {
     let mut by_path: BTreeMap<String, [Option<UnmergedStage>; 3]> = BTreeMap::new();
     for stage in 1..=3 {
         for entry in index.tracked_entries(stage) {
-            by_path.entry(entry.name.clone()).or_insert([None; 3])[usize::from(stage - 1)] =
-                Some(UnmergedStage {
-                    mode: entry.mode,
-                    hash: entry.hash,
-                });
+            // A stage-0 entry marks the path as resolved: Git treats the merged
+            // entry as authoritative, so leftover higher stages must not surface
+            // as `u` conflict rows alongside the normal tracked row.
+            if index.tracked(&entry.name, 0) {
+                continue;
+            }
+            let stage_data = Some(UnmergedStage {
+                mode: entry.mode,
+                hash: entry.hash,
+            });
+            if let Some(slot) = by_path.get_mut(&entry.name) {
+                slot[usize::from(stage - 1)] = stage_data;
+            } else if budget.try_take() {
+                let mut stages = [None; 3];
+                stages[usize::from(stage - 1)] = stage_data;
+                by_path.insert(entry.name.clone(), stages);
+            }
         }
     }
-
-    // A stage-0 entry marks the path as resolved: Git treats the merged entry
-    // as authoritative, so leftover higher stages must not surface as `u`
-    // conflict rows alongside the normal tracked row.
-    by_path.retain(|path, _| !index.tracked(path, 0));
 
     by_path
         .into_iter()

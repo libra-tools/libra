@@ -26,6 +26,8 @@ The current compatibility slice supports ordinary path prefix filters,
 and navigate into a subtree, e.g. `HEAD:src`), and `--format`. Full Git
 pathspec magic is deferred.
 
+In ls-tree, colons inside a ^{/pattern} search are not path separators, and a ^{/pattern} search that matches no commit fails instead of resolving to a different commit.
+
 ## Options
 
 | Flag | Description |

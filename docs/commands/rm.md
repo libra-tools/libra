@@ -26,8 +26,11 @@ directories on disk.
 Pathspecs use Libra's shared Git-style matcher: plain pathspecs match a file or
 directory prefix, wildcard pathspecs are supported, and the high-value magic
 forms `:(top)`, `:/`, `:(glob)`, `:(literal)`, `:(icase)`,
-`:(exclude)`, `:!`, and `:^` are honored. Exclude pathspecs subtract from the
-positive selection, and pathspec matching follows `core.ignorecase` when enabled.
+`:(exclude)`, `:!`, and `:^` are honored. When `:(icase)` is used from a
+subdirectory without `:(top)`, the current working directory prefix remains
+literal and case-folding applies only to the pathspec body. Exclude pathspecs
+subtract from the positive selection, and pathspec matching follows
+`core.ignorecase` when enabled.
 Wildcard-looking pathspecs also match an exact path or directory prefix with
 the same literal text, matching Git's bracket-file and bracket-directory
 behavior.
@@ -53,7 +56,7 @@ Aliases: `remove`, `delete`. All three names invoke the same command.
 | Ignore unmatch | | `--ignore-unmatch` | Exit with zero status even if no pathspec matched any file. |
 | Pathspec from file | | `--pathspec-from-file <FILE>` | Read shared-matcher pathspecs from a file, one per line. |
 | NUL separator | | `--pathspec-file-nul` | Pathspec file entries are separated by NUL bytes instead of newlines. |
-| Sparse | | `--sparse` | Accepted for Git compatibility as a no-op. Git uses it to allow removing index entries outside the sparse-checkout cone; Libra has no sparse-checkout state, so it changes nothing. |
+| Sparse | | `--sparse` | Allow removing index/worktree entries outside the active `.libra/info/sparse-checkout` cone (`skip-worktree` entries); without `--sparse`, out-of-cone removals fail closed matching Git (`CSR2-01` / `t3602`). |
 
 ### Option Details
 
@@ -87,9 +90,7 @@ rm 'tests/old_test.rs'
 
 **`--pathspec-from-file`**
 
-Reads shared-matcher pathspecs from a file instead of command-line arguments.
-Combined with `--pathspec-file-nul`, this supports filenames containing
-newlines or other special characters:
+Reads shared-matcher pathspecs from a file (or `-` for standard input) instead of command-line arguments. Both file and standard input are bounded at 16 MiB (`16777216` bytes); inputs exceeding that limit fail closed with `LBR-IO-001` (exit `128`) before reading or mutating the index or working tree. Line-delimited records decode Git C-quoted strings (`"..."`), while `--pathspec-file-nul` reads raw NUL-delimited records for filenames containing newlines or special characters. Combining `--pathspec-from-file` with positional pathspecs exits `128` (`LBR-CLI-002`) with `'--pathspec-from-file' and pathspec arguments cannot be used together`, passing `--pathspec-file-nul` without `--pathspec-from-file` exits `128` (`LBR-CLI-002`) with `the option '--pathspec-file-nul' requires '--pathspec-from-file'`, and an empty file/stdin fails with zero index or worktree writes:
 
 ```bash
 $ libra rm --pathspec-from-file files-to-remove.txt
@@ -205,7 +206,7 @@ warnings and errors.
 | Ignore unmatch | `--ignore-unmatch` | `--ignore-unmatch` | Not available |
 | Pathspec from file | `--pathspec-from-file` | `--pathspec-from-file` | Not available |
 | NUL separator | `--pathspec-file-nul` | `--pathspec-file-nul` | Not available |
-| Sparse | `--sparse` (accepted no-op) | `--sparse` | Not available |
+| Sparse | `--sparse` (enforces sparse-checkout rules) | `--sparse` | Not available |
 | Quiet | Global `--quiet` | `-q` / `--quiet` | Not available |
 | Aliases | `rm`, `remove`, `delete` | `rm` only | `file untrack` |
 
@@ -227,3 +228,16 @@ change is deliberately deferred (DEFER-03).
 | Staged changes differ from HEAD | Error: file has staged changes, use `--cached` or `-f` | non-zero |
 | Both staged and local changes | Error: file has staged content different from both the file and HEAD, use `-f` | non-zero |
 | Not inside a repository | Error: repository not found | non-zero |
+
+rm reads pathspecs from stdin and validates source flags.
+
+rm -n uses the short flag and exits via SIGPIPE on a closed pipe.
+
+`libra rm <path>` removes every index stage for an unmerged path (including stage-1-only sources), deletes an existing worktree file even if modified, and succeeds when the file is already absent.
+## Wave AE Notes (`DFP-20`)
+
+- `libra rm -f` cleanly removes a tracked file entry from the index even when the working-tree path has been replaced by a directory (`t4013#216`).
+
+## Wave AH Notes (`CSR2-01`)
+
+- **Real sparse-checkout enforcement (`#551`)**: upgrades `--sparse` from a no-op to full Git sparse-checkout semantics—refusing removal of out-of-cone `skip-worktree` entries by default and permitting removal when `--sparse` is given (`t3602` / `TC-2671..TC-2674`).

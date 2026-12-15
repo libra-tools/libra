@@ -105,8 +105,8 @@ fn cov2_production_typed_path_uses_v2_api() {
         );
     }
     for path in [
-        "src/internal/ai/capture/live_checkpoint.rs",
-        "src/internal/ai/agent_import.rs",
+        "crates/libra-ai/src/capture/live_checkpoint.rs",
+        "crates/libra-ai/src/agent_import.rs",
     ] {
         let code = std::fs::read_to_string(path).expect("read actual production source");
         assert!(
@@ -114,8 +114,8 @@ fn cov2_production_typed_path_uses_v2_api() {
             "COV2-11 owns production activation: {path}"
         );
     }
-    let snapshot =
-        std::fs::read_to_string("src/internal/ai/capture/snapshot.rs").expect("snapshot source");
+    let snapshot = std::fs::read_to_string("crates/libra-ai/src/capture/snapshot.rs")
+        .expect("snapshot source");
     let legacy = snapshot
         .split("pub fn capture_authorized(")
         .nth(1)
@@ -129,8 +129,8 @@ fn cov2_production_typed_path_uses_v2_api() {
             && !legacy.contains("prepare_redacted_coverage_preview")
             && !legacy.contains("classify_opencode_coverage_source")
     );
-    let live =
-        std::fs::read_to_string("src/internal/ai/capture/live_checkpoint.rs").expect("live source");
+    let live = std::fs::read_to_string("crates/libra-ai/src/capture/live_checkpoint.rs")
+        .expect("live source");
     let live = live
         .split("#[cfg(test)]\npub(crate) mod tests")
         .next()
@@ -138,7 +138,8 @@ fn cov2_production_typed_path_uses_v2_api() {
     assert!(
         !live.contains("encode_coverage_turn") && !live.contains("safe_turn_projection_for_schema")
     );
-    let import = std::fs::read_to_string("src/internal/ai/agent_import.rs").expect("import source");
+    let import =
+        std::fs::read_to_string("crates/libra-ai/src/agent_import.rs").expect("import source");
     assert_eq!(import.matches("AgentKind::OpenCode => normalize_opencode_export_until(transcript.bytes(), deadline)").count(), 2,
                "the two legacy ordinary preparation projections stay frozen");
 
@@ -163,12 +164,12 @@ fn cov2_production_typed_path_uses_v2_api() {
     }
     for (path, function, required) in [
         (
-            "src/internal/ai/capture/live_checkpoint.rs",
+            "crates/libra-ai/src/capture/live_checkpoint.rs",
             "run_export_stage",
             &["prepare_export_snapshot"][..],
         ),
         (
-            "src/internal/ai/capture/live_checkpoint.rs",
+            "crates/libra-ai/src/capture/live_checkpoint.rs",
             "prepare_export_snapshot",
             &[
                 "take_coverage_runtime",
@@ -176,7 +177,7 @@ fn cov2_production_typed_path_uses_v2_api() {
             ][..],
         ),
         (
-            "src/internal/ai/agent_import.rs",
+            "crates/libra-ai/src/agent_import.rs",
             "prepare_import_projection_with_reasoning",
             &["take_coverage_runtime", "encode_redacted_import_runtime"][..],
         ),
@@ -189,12 +190,12 @@ fn cov2_production_typed_path_uses_v2_api() {
             ][..],
         ),
         (
-            "src/internal/ai/agent_import.rs",
+            "crates/libra-ai/src/agent_import.rs",
             "import_prepared_with_subagent_discovery_and_runtime",
             &["import_prepared_with_retention"][..],
         ),
         (
-            "src/internal/ai/agent_import.rs",
+            "crates/libra-ai/src/agent_import.rs",
             "import_prepared_with_retention",
             &["partition_reasoning_for_import"][..],
         ),
@@ -365,7 +366,6 @@ async fn cov2_turn_wire_and_public_envelope_are_stable() {
     use std::process::Command;
 
     use libra::internal::ai::observed_agents::coverage::NormalizedTurn;
-    use sea_orm::{ConnectionTrait, Database};
 
     let wire = r#"{"logical_turn_key":"wire-turn","ordinal":0,"completeness":"complete","started_at":null,"ended_at":null,"records":[{"kind":"user","text":"hi"}]}"#;
     let turn: NormalizedTurn = serde_json::from_str(wire).expect("legacy turn wire decodes");
@@ -416,32 +416,37 @@ async fn cov2_turn_wire_and_public_envelope_are_stable() {
         serde_json::from_slice(&list_v2.stdout).expect("explicit list v2 JSON");
     assert_eq!(list_v2["data"]["schema_version"], 2);
 
-    let database = Database::connect(format!(
-        "sqlite://{}?mode=rwc",
-        repo.join(".libra/libra.db").display()
-    ))
-    .await
-    .expect("open isolated catalog");
-    database
-        .execute_unprepared(
-            r#"INSERT INTO agent_session (
+    #[cfg(feature = "storage-sqlite")]
+    {
+        use sea_orm::{ConnectionTrait, Database};
+
+        let database = Database::connect(format!(
+            "sqlite://{}?mode=rwc",
+            repo.join(".libra/libra.db").display()
+        ))
+        .await
+        .expect("open isolated catalog");
+        database
+            .execute_unprepared(
+                r#"INSERT INTO agent_session (
                 session_id, agent_kind, provider_session_id, state, working_dir,
                 metadata_json, redaction_report, started_at, last_event_at, schema_version
             ) VALUES (
                 'codex__cov2-wire', 'codex', 'cov2-wire', 'stopped', '/synthetic',
                 '{}', '{}', 1, 1, 1
             )"#,
-        )
-        .await
-        .expect("seed synthetic catalog row");
-    let graph = run(&["--json", "agent", "graph", "codex__cov2-wire"]);
-    assert!(
-        graph.status.success(),
-        "graph failed: {}",
-        String::from_utf8_lossy(&graph.stderr)
-    );
-    let graph: serde_json::Value = serde_json::from_slice(&graph.stdout).expect("graph JSON");
-    assert_eq!(graph["data"]["schema_version"], 1);
+            )
+            .await
+            .expect("seed synthetic catalog row");
+        let graph = run(&["--json", "agent", "graph", "codex__cov2-wire"]);
+        assert!(
+            graph.status.success(),
+            "graph failed: {}",
+            String::from_utf8_lossy(&graph.stderr)
+        );
+        let graph: serde_json::Value = serde_json::from_slice(&graph.stdout).expect("graph JSON");
+        assert_eq!(graph["data"]["schema_version"], 1);
+    }
 }
 
 /// AC 5: the existing coverage canonical digest is byte-for-byte unchanged by

@@ -15,7 +15,11 @@ pub(crate) struct TrackedPaths {
 
 impl TrackedPaths {
     pub(crate) fn from_index(index: &Index, case_aliases_enabled: bool) -> Self {
-        let files = index.tracked_files();
+        let files: Vec<PathBuf> = index
+            .tracked_entries(0)
+            .into_iter()
+            .map(|entry| crate::utils::index_path::native_path(Path::new(&entry.name)))
+            .collect();
         let top_level_dirs = files
             .iter()
             .filter_map(|path| top_level_dir(path))

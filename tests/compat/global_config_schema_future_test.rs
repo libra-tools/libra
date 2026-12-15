@@ -1,3 +1,4 @@
+#![cfg(feature = "storage-sqlite")]
 //! Configuration-role compatibility policy and read-only dispatch guards.
 
 use std::{
@@ -2284,10 +2285,10 @@ fn config_callsites_do_not_use_generic_schema_wrapper() {
         );
     }
     assert_scoped(
-        include_str!("../../src/command/config.rs"),
+        include_str!("../../crates/libra-core/src/internal/scoped_config.rs"),
         &["ensure_config_exists", "get_or_create_cached_connection"],
     );
-    let readers = include_str!("../../src/internal/config.rs");
+    let readers = include_str!("../../crates/libra-core/src/internal/config.rs");
     assert_scoped(
         readers,
         &[
@@ -2299,15 +2300,16 @@ fn config_callsites_do_not_use_generic_schema_wrapper() {
         ],
     );
     assert_scoped(
-        include_str!("../../src/utils/client_storage.rs"),
+        include_str!("../../crates/libra-core/src/utils/client_storage.rs"),
         &["read_config_env_value"],
     );
     let compact = readers.split_whitespace().collect::<String>();
     assert!(
-        compact.contains("DatabaseRole::Repository=>get_db_conn_instance_for_path(db_path)"),
+        compact.contains("DatabaseRole::Repository=>{ifuse_standalone_repo_reader(){")
+            && compact.contains("}else{get_db_conn_instance_for_path(db_path)"),
         "only the explicit repository branch may use its migrating cache"
     );
-    let schema = include_str!("../../src/internal/db/schema.rs")
+    let schema = include_str!("../../crates/libra-core/src/internal/db/schema.rs")
         .split_whitespace()
         .collect::<String>();
     assert!(schema.contains(".filename(&filename).read_only(read_only).create_if_missing(false)"));
@@ -2372,6 +2374,7 @@ impl CliFixture {
             .env("LIBRA_CONFIG_GLOBAL_DB", &self.global_db)
             .env("LIBRA_CONFIG_SYSTEM_DB", &self.system_db)
             .env("LIBRA_TEST", "1")
+            .env("LIBRA_STORAGE_BACKEND", "sqlite")
             .env("LANG", "C")
             .env("LC_ALL", "C");
         if let Some(profile_file) = std::env::var_os("LLVM_PROFILE_FILE") {

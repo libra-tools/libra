@@ -2234,9 +2234,75 @@ async fn test_worktree_main_flag_remains_single_and_stable() {
 
 // ── C5 surface tests: `worktree remove --delete-dir` ──────────────────────────────────────
 
+#[cfg(windows)]
+#[test]
+fn worktree_repair_index_paths_rewrites_legacy_windows_keys() {
+    use git_internal::{hash::HashKind, internal::index::Index};
+
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+    let nested = root.join("alpha/beta");
+    fs::create_dir_all(&nested).expect("nested directories");
+    fs::write(nested.join("file.txt"), "contents").expect("nested file");
+    assert_cli_success(
+        &run_libra_command(&["add", "alpha/beta/file.txt"], root),
+        "stage nested file",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "nested", "--no-verify"], root),
+        "commit nested file",
+    );
+
+    let index_path = root.join(".libra/index");
+    let mut index = Index::load_with_hash_kind(HashKind::Sha1, &index_path).expect("load index");
+    let mut entry = index
+        .get("alpha/beta/file.txt", 0)
+        .expect("canonical entry")
+        .clone();
+    index.remove("alpha/beta/file.txt", 0);
+    entry.name = r"alpha\beta\file.txt".to_string();
+    entry.flags.name_length = entry.name.len() as u16;
+    index.add(entry);
+    index
+        .save_with_hash_kind(HashKind::Sha1, &index_path)
+        .expect("save legacy index");
+
+    let dry_run = run_libra_command(&["worktree", "repair", "--index-paths", "--dry-run"], root);
+    assert_cli_success(&dry_run, "preview index path repair");
+    assert!(
+        String::from_utf8_lossy(&dry_run.stdout).contains("Would rewrite 1"),
+        "{}",
+        String::from_utf8_lossy(&dry_run.stdout)
+    );
+    let still_legacy =
+        Index::load_with_hash_kind(HashKind::Sha1, &index_path).expect("reload legacy index");
+    assert!(still_legacy.get(r"alpha\beta\file.txt", 0).is_some());
+
+    let repaired = run_libra_command(&["worktree", "repair", "--index-paths", "--confirm"], root);
+    assert_cli_success(&repaired, "repair index paths");
+    let repaired_index =
+        Index::load_with_hash_kind(HashKind::Sha1, &index_path).expect("reload repaired index");
+    assert!(repaired_index.get("alpha/beta/file.txt", 0).is_some());
+    assert!(repaired_index.get(r"alpha\beta\file.txt", 0).is_none());
+    assert_cli_success(&run_libra_command(&["status"], root), "status after repair");
+}
+
+#[cfg(not(windows))]
+#[test]
+fn worktree_repair_index_paths_is_refused_on_unix() {
+    let repo = create_committed_repo_via_cli();
+    let output = run_libra_command(
+        &["worktree", "repair", "--index-paths", "--dry-run"],
+        repo.path(),
+    );
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("applies only on Windows"), "{stderr}");
+}
+
+/// Default `worktree remove` (no flag) preserves the directory on disk.
 #[tokio::test]
 #[serial(cwd)]
-/// Default `worktree remove` (no flag) preserves the directory on disk.
 async fn test_worktree_remove_default_keeps_disk_directory() {
     let repo_dir = tempdir().unwrap();
     test::setup_with_new_libra_in(repo_dir.path()).await;
@@ -3283,5 +3349,1702 @@ fn worktree_add_and_remove_force() {
     assert!(
         !occupied.exists(),
         "the forced removal must delete the directory"
+    );
+}
+
+#[test]
+#[serial(cwd)]
+fn worktree_remove_locked_requires_double_force() {
+    let repo = super::create_committed_repo_via_cli();
+    let root = repo.path();
+    let parent = tempfile::tempdir().expect("worktree parent");
+    let path = parent.path().join("locked");
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "worktree",
+                "add",
+                "locked",
+                "--path",
+                &path.to_string_lossy(),
+                "--detach",
+            ],
+            root,
+        ),
+        "add locked worktree",
+    );
+    assert_cli_success(
+        &run_libra_command(&["worktree", "lock", "locked", "--reason", "test"], root),
+        "lock",
+    );
+    let single = run_libra_command(
+        &["worktree", "remove", "locked", "--delete-dir", "-f"],
+        root,
+    );
+    assert!(
+        !single.status.success(),
+        "one -f must not remove a locked worktree"
+    );
+    assert!(path.exists(), "locked worktree survives a single -f");
+    let double = run_libra_command(
+        &["worktree", "remove", "locked", "--delete-dir", "-f", "-f"],
+        root,
+    );
+    assert_cli_success(&double, "remove locked worktree with -f -f");
+    assert!(!path.exists(), "double force deletes the locked directory");
+}
+
+#[test]
+#[serial(cwd)]
+fn worktree_remove_interrupt_after_dir_recovers_via_prune() {
+    let repo = super::create_committed_repo_via_cli();
+    let root = repo.path();
+    let parent = tempfile::tempdir().expect("worktree parent");
+    let path = parent.path().join("interrupt");
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "worktree",
+                "add",
+                "interrupt",
+                "--path",
+                &path.to_string_lossy(),
+                "--detach",
+            ],
+            root,
+        ),
+        "add interrupt worktree",
+    );
+    let output = run_libra_command_with_env(
+        &["worktree", "remove", "interrupt", "--delete-dir"],
+        root,
+        &[("LIBRA_TEST_WORKTREE_REMOVE_AFTER_DIR", "1")],
+    );
+    assert!(!output.status.success(), "injected removal must fail");
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("test-injected worktree removal interruption"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        !path.exists(),
+        "directory is gone at the interruption point"
+    );
+    assert_cli_success(&run_libra_command(&["status"], root), "main repo intact");
+    assert_cli_success(
+        &run_libra_command(&["worktree", "prune"], root),
+        "prune recovers the stale entry",
+    );
+    let listed = run_libra_command(&["worktree", "list", "--porcelain"], root);
+    assert_cli_success(&listed, "list after prune");
+    assert!(
+        !String::from_utf8_lossy(&listed.stdout).contains("interrupt"),
+        "prune removes the deleted worktree entry"
+    );
+}
+
+// ===========================================================================
+// WC-11b (ADR-WC-02 AC8): Incomplete reset recovery blocks writes,
+// cross-worktree remove/move, and FUSE worktree remove.
+// ===========================================================================
+
+fn run_isolated_libra(
+    home: &std::path::Path,
+    cwd: &std::path::Path,
+    args: &[&str],
+    extra_envs: &[(&str, &str)],
+) -> std::process::Output {
+    let global_db = home.join("global-config.db");
+    let system_db = home.join("system-config.db");
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_libra"));
+    cmd.current_dir(cwd)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+        .env("HOME", home)
+        .env("USERPROFILE", home)
+        .env("XDG_CONFIG_HOME", home)
+        .env("LIBRA_CONFIG_GLOBAL_DB", &global_db)
+        .env("LIBRA_CONFIG_SYSTEM_DB", &system_db)
+        .env("LANG", "C")
+        .env("LC_ALL", "C")
+        .env("LIBRA_TEST", "1")
+        .args(args);
+    for (k, v) in extra_envs {
+        cmd.env(k, v);
+    }
+    cmd.output().expect("spawn isolated libra binary")
+}
+
+#[test]
+fn incomplete_reset_recovery_blocks_writes() {
+    // Part 1: Main worktree with unfinished recovery blocks status and all representative writes.
+    let repo1 = tempdir().expect("part1 repo");
+    let home1 = tempdir().expect("part1 home");
+    let root1 = repo1.path();
+    assert_cli_success(
+        &run_isolated_libra(home1.path(), root1, &["init"], &[]),
+        "init",
+    );
+    assert_cli_success(
+        &run_isolated_libra(
+            home1.path(),
+            root1,
+            &["config", "user.name", "Test User"],
+            &[],
+        ),
+        "user.name",
+    );
+    assert_cli_success(
+        &run_isolated_libra(
+            home1.path(),
+            root1,
+            &["config", "user.email", "test@example.com"],
+            &[],
+        ),
+        "user.email",
+    );
+    std::fs::write(root1.join("a.txt"), "v1\n").expect("write a.txt");
+    assert_cli_success(
+        &run_isolated_libra(home1.path(), root1, &["add", "a.txt"], &[]),
+        "add v1",
+    );
+    assert_cli_success(
+        &run_isolated_libra(
+            home1.path(),
+            root1,
+            &["commit", "--no-verify", "-m", "c1"],
+            &[],
+        ),
+        "commit c1",
+    );
+    assert_cli_success(
+        &run_isolated_libra(home1.path(), root1, &["branch", "side"], &[]),
+        "branch side",
+    );
+    std::fs::write(root1.join("a.txt"), "v2\n").expect("write a.txt v2");
+    assert_cli_success(
+        &run_isolated_libra(home1.path(), root1, &["add", "a.txt"], &[]),
+        "add v2",
+    );
+    assert_cli_success(
+        &run_isolated_libra(
+            home1.path(),
+            root1,
+            &["commit", "--no-verify", "-m", "c2"],
+            &[],
+        ),
+        "commit c2",
+    );
+
+    let crash = run_isolated_libra(
+        home1.path(),
+        root1,
+        &["reset", "--hard", "HEAD~1"],
+        &[("LIBRA_TEST_RESET_FAILPOINT", "installed")],
+    );
+    assert_eq!(crash.status.code(), Some(137), "crash at installed");
+    let manifests = libra::internal::worktree_io::recovery::list_manifests(&root1.join(".libra"))
+        .expect("list manifests");
+    assert_eq!(manifests.len(), 1);
+    let (manifest_path, manifest) = &manifests[0];
+    let op_uuid = manifest.op_uuid.clone();
+    let manifest_str = manifest_path.display().to_string();
+
+    std::fs::write(root1.join("x"), "x\n").expect("write x");
+    let wt_guard_dir = tempdir().expect("wt-guard parent");
+    let wt_guard_path = wt_guard_dir.path().join("wt-guard");
+    let wt_guard_str = wt_guard_path.to_string_lossy().to_string();
+
+    let blocked_invocations: Vec<Vec<&str>> = vec![
+        vec!["status"],
+        vec!["add", "x"],
+        vec!["rm", "x"],
+        vec!["clean", "-f"],
+        vec!["restore", "a.txt"],
+        vec!["commit", "-m", "x"],
+        vec!["checkout", "side"],
+        vec!["reset", "--hard"],
+        vec!["read-tree", "HEAD"],
+        vec!["branch", "b2"],
+        vec!["worktree", "add", "wt-guard", "--path", &wt_guard_str],
+    ];
+    for argv in blocked_invocations {
+        let out = run_isolated_libra(home1.path(), root1, &argv, &[]);
+        assert_eq!(
+            out.status.code(),
+            Some(128),
+            "command {argv:?} must exit 128 during incomplete recovery; stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("LBR-CONFLICT-002"),
+            "{argv:?} must return LBR-CONFLICT-002: {stderr}"
+        );
+        assert!(
+            stderr.contains(&op_uuid),
+            "{argv:?} stderr must name operation UUID {op_uuid}: {stderr}"
+        );
+        assert!(
+            stderr.contains(&manifest_str),
+            "{argv:?} stderr must name manifest path {manifest_str}: {stderr}"
+        );
+    }
+
+    // Part 2: Independent clean main worktree + linked worktree `wt-linked` with incomplete recovery
+    // blocks cross-worktree `remove --delete-dir`, keep-dir `remove`, and `move`.
+    let repo2 = tempdir().expect("part2 repo");
+    let home2 = tempdir().expect("part2 home");
+    let wt_parent = tempdir().expect("part2 wt parent");
+    let root2 = repo2.path();
+    assert_cli_success(
+        &run_isolated_libra(home2.path(), root2, &["init"], &[]),
+        "init2",
+    );
+    assert_cli_success(
+        &run_isolated_libra(
+            home2.path(),
+            root2,
+            &["config", "user.name", "Test User"],
+            &[],
+        ),
+        "user.name2",
+    );
+    assert_cli_success(
+        &run_isolated_libra(
+            home2.path(),
+            root2,
+            &["config", "user.email", "test@example.com"],
+            &[],
+        ),
+        "user.email2",
+    );
+    std::fs::write(root2.join("f.txt"), "v1\n").expect("write f.txt");
+    assert_cli_success(
+        &run_isolated_libra(home2.path(), root2, &["add", "f.txt"], &[]),
+        "add f",
+    );
+    assert_cli_success(
+        &run_isolated_libra(
+            home2.path(),
+            root2,
+            &["commit", "--no-verify", "-m", "c1"],
+            &[],
+        ),
+        "commit c1",
+    );
+    std::fs::write(root2.join("f.txt"), "v2\n").expect("write f.txt v2");
+    assert_cli_success(
+        &run_isolated_libra(home2.path(), root2, &["add", "f.txt"], &[]),
+        "add f2",
+    );
+    assert_cli_success(
+        &run_isolated_libra(
+            home2.path(),
+            root2,
+            &["commit", "--no-verify", "-m", "c2"],
+            &[],
+        ),
+        "commit c2",
+    );
+
+    let wt_linked = wt_parent.path().join("wt-linked");
+    let wt_clean = wt_parent.path().join("wt-clean");
+    let wt_moved = wt_parent.path().join("wt-moved");
+    let wt_blocked_dest = wt_parent.path().join("wt-blocked-dest");
+
+    assert_cli_success(
+        &run_isolated_libra(
+            home2.path(),
+            root2,
+            &[
+                "worktree",
+                "add",
+                "wt-linked",
+                "--path",
+                &wt_linked.to_string_lossy(),
+                "--detach",
+            ],
+            &[],
+        ),
+        "add wt-linked",
+    );
+    assert_cli_success(
+        &run_isolated_libra(
+            home2.path(),
+            root2,
+            &[
+                "worktree",
+                "add",
+                "wt-clean",
+                "--path",
+                &wt_clean.to_string_lossy(),
+                "--detach",
+            ],
+            &[],
+        ),
+        "add wt-clean",
+    );
+
+    // Crash a `reset --hard HEAD~1` ONLY inside `wt-linked` (main worktree stays clean!).
+    let wt_crash = run_isolated_libra(
+        home2.path(),
+        &wt_linked,
+        &["reset", "--hard", "HEAD~1"],
+        &[("LIBRA_TEST_RESET_FAILPOINT", "installed")],
+    );
+    assert_eq!(wt_crash.status.code(), Some(137), "wt-linked crash");
+    let wt_manifests =
+        libra::internal::worktree_io::recovery::list_manifests(&wt_linked.join(".libra"))
+            .expect("list wt-linked manifests");
+    assert_eq!(wt_manifests.len(), 1);
+    let (wt_mpath, wt_manifest) = &wt_manifests[0];
+    let u_wt = wt_manifest.op_uuid.clone();
+    let wt_mpath_str = wt_mpath.display().to_string();
+
+    let wt_linked_str = wt_linked.to_string_lossy().to_string();
+    let wt_blocked_dest_str = wt_blocked_dest.to_string_lossy().to_string();
+
+    for argv in [
+        vec![
+            "worktree",
+            "remove",
+            "--delete-dir",
+            "--path",
+            &wt_linked_str,
+        ],
+        vec!["worktree", "remove", "--path", &wt_linked_str],
+        vec![
+            "worktree",
+            "move",
+            "--from-path",
+            &wt_linked_str,
+            "--path",
+            &wt_blocked_dest_str,
+        ],
+    ] {
+        let out = run_isolated_libra(home2.path(), root2, &argv, &[]);
+        assert_eq!(
+            out.status.code(),
+            Some(128),
+            "cross-worktree {argv:?} must exit 128; stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("LBR-CONFLICT-002"),
+            "cross-worktree {argv:?} must return LBR-CONFLICT-002: {stderr}"
+        );
+        assert!(
+            stderr.contains(&u_wt),
+            "cross-worktree {argv:?} must name target UUID {u_wt}: {stderr}"
+        );
+        assert!(
+            stderr.contains(&wt_mpath_str),
+            "cross-worktree {argv:?} must name target manifest {wt_mpath_str}: {stderr}"
+        );
+        assert!(wt_linked.is_dir(), "wt-linked must be preserved");
+        assert!(wt_mpath.is_file(), "wt-linked manifest must be preserved");
+    }
+
+    // Part 3: Clean `wt-clean` self-move from inside `wt-clean` and subsequent keep-dir self-remove
+    // from inside `wt-moved` must both exit 0 (identity-aware lease handoff, no self LeaseBusy).
+    let wt_clean_str = wt_clean.to_string_lossy().to_string();
+    let wt_moved_str = wt_moved.to_string_lossy().to_string();
+    let self_move = run_isolated_libra(
+        home2.path(),
+        &wt_clean,
+        &[
+            "worktree",
+            "move",
+            "--from-path",
+            &wt_clean_str,
+            "--path",
+            &wt_moved_str,
+        ],
+        &[],
+    );
+    assert_cli_success(&self_move, "self-move wt-clean -> wt-moved");
+    assert!(wt_moved.is_dir(), "wt-moved must exist");
+
+    let self_remove = run_isolated_libra(
+        home2.path(),
+        &wt_moved,
+        &["worktree", "remove", "--path", &wt_moved_str],
+        &[],
+    );
+    assert_cli_success(&self_remove, "keep-dir self-remove from inside wt-moved");
+}
+
+#[cfg(all(unix, feature = "worktree-fuse"))]
+#[test]
+fn incomplete_reset_recovery_blocks_fuse_worktree_remove() {
+    use libra::internal::worktree_io::recovery::{
+        IndexBackupRecord, ResetRecoveryManifest, ResetRecoveryPhase, write_manifest_atomic_fsync,
+    };
+
+    let repo = tempdir().expect("fuse repo");
+    let home = tempdir().expect("fuse home");
+    let root = repo.path();
+    assert_cli_success(
+        &run_isolated_libra(home.path(), root, &["init"], &[]),
+        "init",
+    );
+    assert_cli_success(
+        &run_isolated_libra(
+            home.path(),
+            root,
+            &["config", "user.name", "Test User"],
+            &[],
+        ),
+        "user.name",
+    );
+    assert_cli_success(
+        &run_isolated_libra(
+            home.path(),
+            root,
+            &["config", "user.email", "test@example.com"],
+            &[],
+        ),
+        "user.email",
+    );
+    std::fs::write(root.join("a.txt"), "base\n").expect("write a.txt");
+    assert_cli_success(
+        &run_isolated_libra(home.path(), root, &["add", "a.txt"], &[]),
+        "add",
+    );
+    assert_cli_success(
+        &run_isolated_libra(
+            home.path(),
+            root,
+            &["commit", "--no-verify", "-m", "base"],
+            &[],
+        ),
+        "commit",
+    );
+
+    let common = std::fs::canonicalize(root.join(".libra")).expect("canonical common");
+    let fuse_root = common.join("worktree/fuse/fuse-wt");
+    let workspace = fuse_root.join("workspace");
+    let upper = fuse_root.join("upper");
+    std::fs::create_dir_all(&workspace).expect("mkdir workspace");
+    std::fs::create_dir_all(&upper).expect("mkdir upper");
+    let retained = upper.join("retained.txt");
+    std::fs::write(&retained, b"precious-upper-data\n").expect("write retained");
+
+    let canon_root = std::fs::canonicalize(root).expect("canonical root");
+    let fuse_registry = common.join("worktrees-fuse.json");
+    let registry_json = serde_json::json!({
+        "schema_version": 1,
+        "entries": [{
+            "name": "fuse-wt",
+            "path": workspace.to_string_lossy(),
+            "branch": "main",
+            "upper_dir": upper.to_string_lossy(),
+            "lower_dirs": [canon_root.to_string_lossy()],
+            "locked": false,
+            "lock_reason": null,
+            "privileged": false,
+            "allow_other": false
+        }]
+    });
+    let registry_bytes =
+        serde_json::to_vec_pretty(&registry_json).expect("serialize fuse registry");
+    std::fs::write(&fuse_registry, &registry_bytes).expect("write worktrees-fuse.json");
+
+    let make_manifest = |uuid: &str| ResetRecoveryManifest {
+        version: 1,
+        op_uuid: uuid.to_string(),
+        outer_op_id: None,
+        workspace_id: "fuse-wt".to_string(),
+        phase: ResetRecoveryPhase::Installed,
+        external_ref_conflict: false,
+        ref_kind: "detached".to_string(),
+        branch_name: None,
+        old_oid: "a".repeat(40),
+        target_oid: "b".repeat(40),
+        target_ref_str: "HEAD".to_string(),
+        index_backup: IndexBackupRecord {
+            existed: false,
+            backup_rel_path: None,
+            pre_identity: None,
+            post_identity: None,
+        },
+        resources: Vec::new(),
+        removed_empty_dirs: Vec::new(),
+        created_at_ms: 0,
+        updated_at_ms: 0,
+    };
+
+    // (i) Unmounted `<upper>/.libra` unfinished recovery blocks both `remove fuse-wt` and `remove --delete-dir --path <workspace>`.
+    let u_fuse = "aaaaaaaa-1111-4111-8111-111111111111";
+    let upper_mpath = write_manifest_atomic_fsync(&upper.join(".libra"), &make_manifest(u_fuse))
+        .expect("write upper manifest");
+    let ws_str = workspace.to_string_lossy().to_string();
+    for argv in [
+        vec!["worktree", "remove", "fuse-wt"],
+        vec!["worktree", "remove", "--delete-dir", "--path", &ws_str],
+    ] {
+        let out = run_isolated_libra(home.path(), root, &argv, &[]);
+        assert_eq!(out.status.code(), Some(128));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("LBR-CONFLICT-002"), "{stderr}");
+        assert!(stderr.contains(u_fuse), "{stderr}");
+        assert!(
+            stderr.contains(&upper_mpath.display().to_string()),
+            "{stderr}"
+        );
+        assert_eq!(
+            std::fs::read(&retained).expect("retained"),
+            b"precious-upper-data\n"
+        );
+        assert_eq!(
+            std::fs::read(&fuse_registry).expect("registry"),
+            registry_bytes
+        );
+    }
+
+    // (ii) Active mountpoint `<workspace>/.libra` LeaseBusy blocks removal under LIBRA_TEST_FUSE_TREAT_MOUNT_ACTIVE=1.
+    std::fs::remove_dir_all(upper.join(".libra/info/reset-recovery"))
+        .expect("clear upper recovery");
+    let mount_info = workspace.join(".libra/info");
+    std::fs::create_dir_all(&mount_info).expect("mkdir mount info");
+    let lock_path = mount_info.join("operation-v2.lock");
+    let lock_file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .expect("open mount lock");
+    lock_file.try_lock().expect("hold mount lock");
+    let busy_out = run_isolated_libra(
+        home.path(),
+        root,
+        &["worktree", "remove", "fuse-wt"],
+        &[("LIBRA_TEST_FUSE_TREAT_MOUNT_ACTIVE", "1")],
+    );
+    assert_eq!(busy_out.status.code(), Some(128));
+    let busy_stderr = String::from_utf8_lossy(&busy_out.stderr);
+    assert!(busy_stderr.contains("LBR-CONFLICT-002"), "{busy_stderr}");
+    assert!(
+        busy_stderr.contains(&lock_path.display().to_string()),
+        "{busy_stderr}"
+    );
+    assert_eq!(
+        std::fs::read(&retained).expect("retained"),
+        b"precious-upper-data\n"
+    );
+    assert_eq!(
+        std::fs::read(&fuse_registry).expect("registry"),
+        registry_bytes
+    );
+    drop(lock_file);
+
+    // (iii) Active mountpoint `<workspace>/.libra` unfinished recovery blocks removal.
+    let u_mount = "bbbbbbbb-2222-4222-8222-222222222222";
+    let mount_mpath =
+        write_manifest_atomic_fsync(&workspace.join(".libra"), &make_manifest(u_mount))
+            .expect("write mount manifest");
+    let mount_out = run_isolated_libra(
+        home.path(),
+        root,
+        &["worktree", "remove", "fuse-wt"],
+        &[("LIBRA_TEST_FUSE_TREAT_MOUNT_ACTIVE", "1")],
+    );
+    assert_eq!(mount_out.status.code(), Some(128));
+    let mount_stderr = String::from_utf8_lossy(&mount_out.stderr);
+    assert!(mount_stderr.contains("LBR-CONFLICT-002"), "{mount_stderr}");
+    assert!(mount_stderr.contains(u_mount), "{mount_stderr}");
+    assert!(
+        mount_stderr.contains(&mount_mpath.display().to_string()),
+        "{mount_stderr}"
+    );
+    assert_eq!(
+        std::fs::read(&retained).expect("retained"),
+        b"precious-upper-data\n"
+    );
+    assert_eq!(
+        std::fs::read(&fuse_registry).expect("registry"),
+        registry_bytes
+    );
+}
+
+#[tokio::test]
+async fn tc2291_worktree_add_invalid_inputs_rejected_before_db_open() {
+    // GAW-15 AC3 & AC4: un-derivable path-shaped inputs (`../`, `..`, `.`, `/`),
+    // invalid derived/bare names (`../.invalid-wt`, `bad name!`), and path-shaped + `--path`
+    // all fail closed pre-open with exit 129 and zero DB/migration/lock/dir writes.
+    for (argv, absent, expected_code) in [
+        (
+            &["worktree", "add", "../", "other"][..],
+            &[][..],
+            "LBR-CLI-003",
+        ),
+        (
+            &["worktree", "add", "..", "other"][..],
+            &[][..],
+            "LBR-CLI-003",
+        ),
+        (
+            &["worktree", "add", ".", "other"][..],
+            &[][..],
+            "LBR-CLI-003",
+        ),
+        (
+            &["worktree", "add", "/", "other"][..],
+            &[][..],
+            "LBR-CLI-003",
+        ),
+        (
+            &["worktree", "add", "../.invalid-wt", "other"][..],
+            &[".invalid-wt"][..],
+            "LBR-CLI-003",
+        ),
+        (
+            &["worktree", "add", "bad name!", "other"][..],
+            &[][..],
+            "LBR-CLI-003",
+        ),
+        (
+            &["worktree", "add", "../other-wt", "--path", "../elsewhere"][..],
+            &["other-wt", "elsewhere"][..],
+            "LBR-CLI-002",
+        ),
+    ] {
+        let (_parent, _repo_dir, out) = assert_tc2291_rejected_before_db_open(argv, absent).await;
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(&format!("Error-Code: {expected_code}")),
+            "expected {expected_code} for {argv:?}, got stderr:\n{stderr}"
+        );
+    }
+}
+
+/// GAW-15 AC1/AC2/AC3 (#1049 / TC-2291 / t3400-rebase.sh#39):
+/// unflagged `libra worktree add ../other-wt other` succeeds by default (without
+/// `--git-compat` or `--path`), derives registered name `other-wt`, checks out
+/// branch `other`, and runs `libra rebase --onto HEAD^^ HEAD^` inside
+/// `../other-wt/random/dir`. Also covers `./wt`, `/abs/path/wt`, `sub/wt` with
+/// optional `[TARGET]`, `-b`, `--detach`, `-f`, bare-name `.libra/worktree/linked/<name>`
+/// preservation, and `--git-compat` single-component bare path (`./mywt`).
+#[test]
+fn tc2291_worktree_add_unflagged_path_first_default() {
+    let parent = tempdir().expect("parent tempdir");
+    let repo_dir = parent.path().join("repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+
+    init_repo_via_cli(&repo_dir);
+    configure_identity_via_cli(&repo_dir);
+    std::fs::create_dir_all(repo_dir.join("random/dir")).expect("create random/dir");
+    std::fs::write(repo_dir.join("random/dir/f.txt"), "c1\n").expect("write c1");
+    assert_cli_success(&run_libra_command(&["add", "."], &repo_dir), "add c1");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c1", "--no-verify"], &repo_dir),
+        "commit c1",
+    );
+
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "other"], &repo_dir),
+        "switch -c other",
+    );
+    std::fs::write(repo_dir.join("random/dir/f.txt"), "c2\n").expect("write c2");
+    assert_cli_success(&run_libra_command(&["add", "."], &repo_dir), "add c2");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c2", "--no-verify"], &repo_dir),
+        "commit c2",
+    );
+    std::fs::write(repo_dir.join("random/dir/g.txt"), "c3\n").expect("write c3");
+    assert_cli_success(&run_libra_command(&["add", "."], &repo_dir), "add c3");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c3", "--no-verify"], &repo_dir),
+        "commit c3",
+    );
+    assert_cli_success(
+        &run_libra_command(&["switch", "main"], &repo_dir),
+        "switch main",
+    );
+
+    // AC1: unflagged `libra worktree add ../other-wt other` (exact t3400#39 command).
+    let add_out = run_libra_command(&["worktree", "add", "../other-wt", "other"], &repo_dir);
+    assert_cli_success(&add_out, "unflagged worktree add ../other-wt other");
+
+    let wt_dir = parent.path().join("other-wt");
+    assert!(wt_dir.is_dir(), "linked worktree directory must exist");
+
+    let list_out = run_libra_command(&["--json", "worktree", "list"], &repo_dir);
+    assert_cli_success(&list_out, "worktree list --json");
+    let list_json = parse_json_stdout(&list_out);
+    let entries = list_json["data"]["worktrees"]
+        .as_array()
+        .expect("worktrees array");
+    let wt_entry = entries
+        .iter()
+        .find(|e| e["name"] == "other-wt")
+        .expect("worktree entry named other-wt");
+    assert_eq!(wt_entry["is_main"], false);
+
+    let head_branch = run_libra_command(&["branch", "--show-current"], &wt_dir);
+    assert_cli_success(&head_branch, "branch --show-current in other-wt");
+    assert_eq!(String::from_utf8_lossy(&head_branch.stdout).trim(), "other");
+
+    // Run `rebase --onto HEAD^^ HEAD^` from subdirectory `random/dir`.
+    let sub_dir = wt_dir.join("random/dir");
+    assert!(sub_dir.is_dir(), "random/dir must exist in other-wt");
+    let rebase_out = run_libra_command(&["rebase", "--onto", "HEAD^^", "HEAD^"], &sub_dir);
+    assert_cli_success(&rebase_out, "rebase --onto HEAD^^ HEAD^ in random/dir");
+
+    let log_out = run_libra_command(&["log", "--format=%s"], &wt_dir);
+    assert_cli_success(&log_out, "log after rebase");
+    let subjects: Vec<&str> = std::str::from_utf8(&log_out.stdout)
+        .expect("utf8")
+        .lines()
+        .collect();
+    assert_eq!(
+        subjects,
+        vec!["c3", "c1"],
+        "rebase should drop c2 and replay c3 onto c1"
+    );
+
+    // AC2: `./wt` with `-b`, `/abs/path/abs-wt` with `--detach`, `sub/sub-wt` with `-f`
+    // on non-empty dir, and bare single-component Libra name retaining managed layout.
+    let dot_wt_out = run_libra_command(
+        &["worktree", "add", "-b", "topic-dot", "./dot-wt"],
+        &repo_dir,
+    );
+    assert_cli_success(&dot_wt_out, "unflagged worktree add -b topic-dot ./dot-wt");
+    assert!(repo_dir.join("dot-wt").is_dir());
+    assert_eq!(
+        String::from_utf8_lossy(
+            &run_libra_command(&["branch", "--show-current"], &repo_dir.join("dot-wt")).stdout
+        )
+        .trim(),
+        "topic-dot"
+    );
+
+    let abs_wt = parent.path().join("abs-wt");
+    let abs_wt_out = run_libra_command(
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            abs_wt.to_str().unwrap(),
+            "main",
+        ],
+        &repo_dir,
+    );
+    assert_cli_success(&abs_wt_out, "unflagged worktree add --detach /abs/wt main");
+    assert!(abs_wt.is_dir());
+    let abs_branch = parse_json_stdout(&run_libra_command(
+        &["--json", "branch", "--show-current"],
+        &abs_wt,
+    ));
+    assert_eq!(abs_branch["data"]["detached"], true);
+
+    let sub_wt = repo_dir.join("sub/sub-wt");
+    std::fs::create_dir_all(&sub_wt).unwrap();
+    std::fs::write(sub_wt.join("preexisting.txt"), "keep\n").unwrap();
+    let force_wt_out = run_libra_command(&["worktree", "add", "-f", "sub/sub-wt"], &repo_dir);
+    assert_cli_success(&force_wt_out, "unflagged worktree add -f sub/sub-wt");
+    assert!(sub_wt.join("random/dir/f.txt").is_file());
+
+    // Bare single-component name retains `.libra/worktree/linked/<name>` layout.
+    let managed_out = run_libra_command(&["worktree", "add", "feature-x"], &repo_dir);
+    assert_cli_success(&managed_out, "bare worktree add feature-x");
+    assert!(
+        repo_dir.join(".libra/worktree/linked/feature-x").is_dir(),
+        "bare name must keep managed .libra/worktree/linked/<name> layout"
+    );
+    assert!(
+        !repo_dir.join("feature-x").exists(),
+        "bare name without --git-compat must not create ./feature-x"
+    );
+
+    // AC3: explicit `--git-compat` forces bare single-component path `./mywt`.
+    let compat_bare = run_libra_command(
+        &[
+            "worktree",
+            "add",
+            "--git-compat",
+            "mywt",
+            "--detach",
+            "main",
+        ],
+        &repo_dir,
+    );
+    assert_cli_success(&compat_bare, "worktree add --git-compat mywt --detach main");
+    assert!(
+        repo_dir.join("mywt").is_dir(),
+        "--git-compat bare name must create ./mywt"
+    );
+}
+
+#[test]
+fn tc2291_worktree_add_path_first_with_git_compat() {
+    let parent = tempdir().expect("parent tempdir");
+    let repo_dir = parent.path().join("repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+
+    init_repo_via_cli(&repo_dir);
+    configure_identity_via_cli(&repo_dir);
+    std::fs::create_dir_all(repo_dir.join("random/dir")).expect("create random/dir");
+    std::fs::write(repo_dir.join("random/dir/f.txt"), "c1\n").expect("write c1");
+    assert_cli_success(&run_libra_command(&["add", "."], &repo_dir), "add c1");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c1", "--no-verify"], &repo_dir),
+        "commit c1",
+    );
+
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "other"], &repo_dir),
+        "switch -c other",
+    );
+    std::fs::write(repo_dir.join("random/dir/f.txt"), "c2\n").expect("write c2");
+    assert_cli_success(&run_libra_command(&["add", "."], &repo_dir), "add c2");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c2", "--no-verify"], &repo_dir),
+        "commit c2",
+    );
+    std::fs::write(repo_dir.join("random/dir/g.txt"), "c3\n").expect("write c3");
+    assert_cli_success(&run_libra_command(&["add", "."], &repo_dir), "add c3");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c3", "--no-verify"], &repo_dir),
+        "commit c3",
+    );
+    assert_cli_success(
+        &run_libra_command(&["switch", "main"], &repo_dir),
+        "switch main",
+    );
+
+    let add_out = run_libra_command(
+        &["worktree", "add", "--git-compat", "../other-wt", "other"],
+        &repo_dir,
+    );
+    assert_cli_success(&add_out, "worktree add --git-compat ../other-wt other");
+
+    let wt_dir = parent.path().join("other-wt");
+    assert!(wt_dir.is_dir(), "linked worktree directory must exist");
+
+    // Verify worktree is registered with NAME `other-wt` and attached to branch `other`.
+    let list_out = run_libra_command(&["--json", "worktree", "list"], &repo_dir);
+    assert_cli_success(&list_out, "worktree list --json");
+    let list_json = parse_json_stdout(&list_out);
+    let entries = list_json["data"]["worktrees"]
+        .as_array()
+        .expect("worktrees array");
+    let wt_entry = entries
+        .iter()
+        .find(|e| e["name"] == "other-wt")
+        .expect("worktree entry named other-wt");
+    assert_eq!(wt_entry["is_main"], false);
+
+    let head_branch = run_libra_command(&["branch", "--show-current"], &wt_dir);
+    assert_cli_success(&head_branch, "branch --show-current in other-wt");
+    assert_eq!(String::from_utf8_lossy(&head_branch.stdout).trim(), "other");
+
+    // Run `rebase --onto HEAD^^ HEAD^` from subdirectory `random/dir`.
+    let sub_dir = wt_dir.join("random/dir");
+    assert!(sub_dir.is_dir(), "random/dir must exist in other-wt");
+    let rebase_out = run_libra_command(&["rebase", "--onto", "HEAD^^", "HEAD^"], &sub_dir);
+    assert_cli_success(&rebase_out, "rebase --onto HEAD^^ HEAD^ in random/dir");
+
+    let log_out = run_libra_command(&["log", "--format=%s"], &wt_dir);
+    assert_cli_success(&log_out, "log after rebase");
+    let subjects: Vec<&str> = std::str::from_utf8(&log_out.stdout)
+        .expect("utf8")
+        .lines()
+        .collect();
+    assert_eq!(
+        subjects,
+        vec!["c3", "c1"],
+        "rebase should drop c2 and replay c3 onto c1"
+    );
+}
+
+#[test]
+fn tc2291_worktree_add_git_compat_no_target() {
+    let parent = tempdir().expect("parent tempdir");
+    let repo_dir = parent.path().join("repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+
+    init_repo_via_cli(&repo_dir);
+    configure_identity_via_cli(&repo_dir);
+    std::fs::write(repo_dir.join("f.txt"), "hello\n").expect("write f.txt");
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], &repo_dir), "add");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "initial", "--no-verify"], &repo_dir),
+        "commit",
+    );
+    let source_head =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], &repo_dir).stdout)
+            .trim()
+            .to_string();
+
+    let add_out = run_libra_command(
+        &["worktree", "add", "--git-compat", "../other-wt"],
+        &repo_dir,
+    );
+    assert_cli_success(&add_out, "worktree add --git-compat ../other-wt");
+
+    let wt_dir = parent.path().join("other-wt");
+    assert!(wt_dir.is_dir(), "linked worktree directory must exist");
+
+    // Verify worktree NAME is `other-wt` and HEAD is detached at source commit.
+    let list_out = run_libra_command(&["--json", "worktree", "list"], &repo_dir);
+    assert_cli_success(&list_out, "worktree list --json");
+    let list_json = parse_json_stdout(&list_out);
+    let entries = list_json["data"]["worktrees"]
+        .as_array()
+        .expect("worktrees array");
+    let wt_entry = entries
+        .iter()
+        .find(|e| e["name"] == "other-wt")
+        .expect("worktree entry named other-wt");
+    assert_eq!(wt_entry["is_main"], false);
+
+    let wt_branch_json = run_libra_command(&["--json", "branch", "--show-current"], &wt_dir);
+    assert_cli_success(
+        &wt_branch_json,
+        "--json branch --show-current in detached wt",
+    );
+    let wt_branch_val = parse_json_stdout(&wt_branch_json);
+    assert_eq!(
+        wt_branch_val["data"]["detached"], true,
+        "detached worktree must have detached=true: {wt_branch_val}"
+    );
+    assert!(
+        wt_branch_val["data"]["name"].is_null(),
+        "detached worktree must have no branch name: {wt_branch_val}"
+    );
+    assert_eq!(
+        wt_branch_val["data"]["commit"].as_str(),
+        Some(source_head.as_str()),
+        "detached worktree HEAD must match source commit"
+    );
+
+    let wt_head =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], &wt_dir).stdout)
+            .trim()
+            .to_string();
+    assert_eq!(
+        wt_head, source_head,
+        "detached worktree HEAD must match source commit"
+    );
+}
+
+/// Shared helper for I1049-03 / I1049-04 / I1049-05 pre-open rejection gates:
+/// deletes the maximum `schema_versions` row on SQLite, records the database
+/// SHA-256 before invocation, runs `argv`, and asserts exit 129, removed
+/// version still absent, unchanged DB SHA-256, no `worktrees.lock`, and none
+/// of `absent_paths` created.
+async fn assert_tc2291_rejected_before_db_open(
+    argv: &[&str],
+    absent_parent_rel_paths: &[&str],
+) -> (tempfile::TempDir, std::path::PathBuf, std::process::Output) {
+    use sea_orm::{ConnectionTrait, Database, DbBackend, Statement};
+    use sha2::{Digest, Sha256};
+
+    let parent = tempdir().expect("parent tempdir");
+    let repo_dir = parent.path().join("repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+
+    init_repo_via_cli(&repo_dir);
+    configure_identity_via_cli(&repo_dir);
+    std::fs::write(repo_dir.join("base.txt"), "base\n").expect("write base");
+    assert_cli_success(&run_libra_command(&["add", "base.txt"], &repo_dir), "add");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "init", "--no-verify"], &repo_dir),
+        "commit",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "other"], &repo_dir),
+        "create branch other",
+    );
+
+    let sqlite_db = repo_dir.join(".libra").join("libra.db");
+    let removed_version: Option<i64> = if sqlite_db.exists() {
+        let url = format!("sqlite://{}?mode=rw", sqlite_db.display());
+        let conn = Database::connect(&url).await.expect("open sqlite directly");
+        let max_ver: i64 = conn
+            .query_one_raw(Statement::from_string(
+                DbBackend::Sqlite,
+                "SELECT MAX(version) FROM schema_versions",
+            ))
+            .await
+            .expect("query max version")
+            .expect("max version row")
+            .try_get_by_index(0)
+            .expect("max version i64");
+        conn.execute_raw(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            "DELETE FROM schema_versions WHERE version = ?",
+            [max_ver.into()],
+        ))
+        .await
+        .expect("delete max version");
+        conn.close().await.expect("close sqlite");
+        Some(max_ver)
+    } else {
+        None
+    };
+
+    let db_path = if sqlite_db.exists() {
+        sqlite_db.clone()
+    } else {
+        std::fs::read_dir(repo_dir.join(".libra").join("redb"))
+            .expect("read .libra/redb")
+            .filter_map(|entry| entry.ok().map(|e| e.path()))
+            .find(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("git.") && n.ends_with(".redb"))
+            })
+            .expect("find git.*.redb")
+    };
+    let hash_before = Sha256::digest(std::fs::read(&db_path).expect("read db before"));
+
+    let lock_path = repo_dir.join(".libra").join("worktrees.lock");
+    let worktrees_dir = repo_dir.join(".libra").join("worktrees");
+    assert!(!lock_path.exists(), "lock must not exist before command");
+    assert!(
+        !worktrees_dir.exists(),
+        ".libra/worktrees must not exist before command"
+    );
+    for rel in absent_parent_rel_paths {
+        let target = parent.path().join(rel);
+        assert!(
+            !target.exists(),
+            "target path {} must not exist before command",
+            target.display()
+        );
+    }
+
+    let out = run_libra_command(argv, &repo_dir);
+    assert_eq!(
+        out.status.code(),
+        Some(129),
+        "expected exit 129 for {argv:?}, stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    if let Some(max_ver) = removed_version {
+        let url = format!("sqlite://{}?mode=ro", sqlite_db.display());
+        let conn = Database::connect(&url)
+            .await
+            .expect("reopen sqlite read-only");
+        let count: i64 = conn
+            .query_one_raw(Statement::from_sql_and_values(
+                DbBackend::Sqlite,
+                "SELECT COUNT(*) FROM schema_versions WHERE version = ?",
+                [max_ver.into()],
+            ))
+            .await
+            .expect("re-query removed version")
+            .expect("count row")
+            .try_get_by_index(0)
+            .expect("count i64");
+        conn.close().await.expect("close sqlite");
+        assert_eq!(
+            count, 0,
+            "removed schema_versions row {max_ver} must still be absent"
+        );
+    }
+
+    let hash_after = Sha256::digest(std::fs::read(&db_path).expect("read db after"));
+    assert_eq!(
+        hash_before, hash_after,
+        "database SHA-256 must not change on rejected {argv:?}"
+    );
+    assert!(
+        !lock_path.exists(),
+        "worktrees.lock must not be created on rejected {argv:?}"
+    );
+    assert!(
+        !worktrees_dir.exists(),
+        ".libra/worktrees must not be created on rejected {argv:?}"
+    );
+    for rel in absent_parent_rel_paths {
+        let target = parent.path().join(rel);
+        assert!(
+            !target.exists(),
+            "target path {} must not exist after rejected {argv:?}",
+            target.display()
+        );
+    }
+
+    (parent, repo_dir, out)
+}
+
+#[tokio::test]
+async fn tc2291_worktree_add_git_compat_invalid_name_does_not_migrate() {
+    let (_parent, _repo_dir, _out) =
+        assert_tc2291_rejected_before_db_open(&["worktree", "add", "--git-compat", ".."], &[])
+            .await;
+    // Also verify a path whose basename is rejected by `validate_name` leaves
+    // the non-existent target path uncreated without touching the database.
+    let (_parent2, _repo_dir2, _out2) = assert_tc2291_rejected_before_db_open(
+        &["worktree", "add", "--git-compat", "../.invalid-wt"],
+        &[".invalid-wt"],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn tc2291_worktree_add_git_compat_path_conflict_does_not_migrate() {
+    let (_parent, _repo_dir, _out) = assert_tc2291_rejected_before_db_open(
+        &[
+            "worktree",
+            "add",
+            "--git-compat",
+            "../other-wt",
+            "--path",
+            "../elsewhere",
+        ],
+        &["other-wt", "elsewhere"],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn tc2291_worktree_add_git_compat_fuse_does_not_mount() {
+    let (parent, _repo_dir, _out) = assert_tc2291_rejected_before_db_open(
+        &["worktree", "add", "--git-compat", "../other-wt", "--fuse"],
+        &["other-wt"],
+    )
+    .await;
+
+    let target_dir = parent.path().join("other-wt");
+    assert!(
+        !target_dir.exists(),
+        "target path must not exist for --git-compat --fuse"
+    );
+    if let Ok(mounts) = std::fs::read_to_string("/proc/mounts") {
+        let target_str = target_dir.to_string_lossy();
+        assert!(
+            !mounts.contains(target_str.as_ref()),
+            "no FUSE mount may exist at {target_str} in /proc/mounts"
+        );
+    }
+}
+
+// ── SY-13: worktree strict GC cleans up scoped `symbolic_reference` rows ──
+
+#[cfg(feature = "storage-sqlite")]
+async fn sy13_open_sqlite(repo: &std::path::Path) -> sea_orm::DatabaseConnection {
+    use sea_orm::Database;
+    let db = repo.join(".libra").join("libra.db");
+    assert!(db.is_file(), "expected sqlite db at {}", db.display());
+    Database::connect(format!("sqlite://{}?mode=rw", db.display()))
+        .await
+        .expect("connect sqlite libra.db")
+}
+
+#[cfg(feature = "storage-sqlite")]
+async fn sy13_insert_symref(
+    conn: &sea_orm::DatabaseConnection,
+    name: &str,
+    target: &str,
+    worktree_id: Option<&str>,
+) {
+    use sea_orm::{ConnectionTrait, DbBackend, Statement};
+    conn.execute_raw(Statement::from_sql_and_values(
+        DbBackend::Sqlite,
+        "INSERT INTO symbolic_reference (name, target, worktree_id) VALUES (?, ?, ?)",
+        [
+            name.into(),
+            target.into(),
+            worktree_id.map(str::to_string).into(),
+        ],
+    ))
+    .await
+    .expect("insert symbolic_reference row");
+}
+
+#[cfg(feature = "storage-sqlite")]
+async fn sy13_list_symrefs(
+    conn: &sea_orm::DatabaseConnection,
+) -> Vec<(String, String, Option<String>)> {
+    use sea_orm::{ConnectionTrait, DbBackend, Statement};
+    let rows = conn
+        .query_all_raw(Statement::from_string(
+            DbBackend::Sqlite,
+            "SELECT name, target, worktree_id FROM symbolic_reference ORDER BY name, COALESCE(worktree_id, '')",
+        ))
+        .await
+        .expect("select symbolic_reference rows");
+    rows.into_iter()
+        .map(|row| {
+            let name: String = row.try_get_by_index(0).expect("name");
+            let target: String = row.try_get_by_index(1).expect("target");
+            let worktree_id: Option<String> = row.try_get_by_index(2).expect("worktree_id");
+            (name, target, worktree_id)
+        })
+        .collect()
+}
+
+#[cfg(feature = "storage-sqlite")]
+fn sy13_read_worktree_id(wt_dir: &std::path::Path) -> String {
+    std::fs::read_to_string(wt_dir.join(".libra").join("worktree_id"))
+        .expect("read worktree_id")
+        .trim()
+        .to_string()
+}
+
+#[cfg(feature = "storage-sqlite")]
+#[tokio::test]
+async fn sy13_worktree_remove_purges_scoped_symrefs() {
+    let repo = create_committed_repo_with_format("sha1");
+    let main = repo.path();
+    let wt1 = main.join(".libra/worktree/linked/wt1");
+    assert_cli_success(
+        &run_libra_command(&["worktree", "add", "wt1"], main),
+        "add wt1",
+    );
+    let wt1_id = sy13_read_worktree_id(&wt1);
+    let conn = sy13_open_sqlite(main).await;
+    sy13_insert_symref(&conn, "DANGLING_HEAD", "refs/heads/missing", Some(&wt1_id)).await;
+    assert_eq!(sy13_list_symrefs(&conn).await.len(), 1);
+    conn.close().await.expect("close conn");
+
+    assert_cli_success(
+        &run_libra_command(&["worktree", "remove", "wt1", "--delete-dir"], main),
+        "remove wt1 --delete-dir",
+    );
+
+    let conn = sy13_open_sqlite(main).await;
+    assert!(
+        sy13_list_symrefs(&conn).await.is_empty(),
+        "worktree remove --delete-dir must purge scoped symbolic_reference rows"
+    );
+    conn.close().await.expect("close conn");
+}
+
+#[cfg(feature = "storage-sqlite")]
+#[tokio::test]
+async fn sy13_worktree_prune_purges_scoped_symrefs() {
+    let repo = create_committed_repo_with_format("sha1");
+    let main = repo.path();
+    let wt1 = main.join(".libra/worktree/linked/wt-prune");
+    assert_cli_success(
+        &run_libra_command(&["worktree", "add", "wt-prune"], main),
+        "add wt-prune",
+    );
+    let wt1_id = sy13_read_worktree_id(&wt1);
+    let conn = sy13_open_sqlite(main).await;
+    sy13_insert_symref(&conn, "DANGLING_HEAD", "refs/heads/missing", Some(&wt1_id)).await;
+    conn.close().await.expect("close conn");
+
+    fs::remove_dir_all(&wt1).expect("delete wt-prune directory");
+    assert_cli_success(
+        &run_libra_command(&["worktree", "prune"], main),
+        "worktree prune",
+    );
+
+    let conn = sy13_open_sqlite(main).await;
+    assert!(
+        sy13_list_symrefs(&conn).await.is_empty(),
+        "worktree prune must purge scoped symbolic_reference rows"
+    );
+    conn.close().await.expect("close conn");
+
+    // Re-adding at the same path must not resurrect the pruned symref.
+    assert_cli_success(
+        &run_libra_command(&["worktree", "add", "wt-prune"], main),
+        "re-add wt-prune after prune",
+    );
+    let conn = sy13_open_sqlite(main).await;
+    assert!(
+        sy13_list_symrefs(&conn).await.is_empty(),
+        "re-adding pruned worktree at same path must not resurrect symbolic_reference"
+    );
+    conn.close().await.expect("close conn");
+}
+
+#[cfg(feature = "storage-sqlite")]
+#[tokio::test]
+async fn sy13_worktree_readd_same_path_does_not_resurrect_symref() {
+    let repo = create_committed_repo_with_format("sha1");
+    let main = repo.path();
+    let wt1 = main.join(".libra/worktree/linked/wt-readd");
+    assert_cli_success(
+        &run_libra_command(&["worktree", "add", "wt-readd"], main),
+        "initial add wt-readd",
+    );
+    let wt1_id = sy13_read_worktree_id(&wt1);
+    assert_cli_success(
+        &run_libra_command(&["worktree", "remove", "wt-readd", "--delete-dir"], main),
+        "remove wt-readd",
+    );
+
+    // Plant a residual scoped symbolic_reference row for the deterministic id.
+    let conn = sy13_open_sqlite(main).await;
+    sy13_insert_symref(&conn, "DANGLING_HEAD", "refs/heads/stale", Some(&wt1_id)).await;
+    assert_eq!(sy13_list_symrefs(&conn).await.len(), 1);
+    conn.close().await.expect("close conn");
+
+    // Re-adding at the same path runs strict GC before registration.
+    assert_cli_success(
+        &run_libra_command(&["worktree", "add", "wt-readd"], main),
+        "re-add wt-readd",
+    );
+    assert_eq!(sy13_read_worktree_id(&wt1), wt1_id);
+
+    let conn = sy13_open_sqlite(main).await;
+    assert!(
+        sy13_list_symrefs(&conn).await.is_empty(),
+        "worktree add must sweep stale symbolic_reference rows for deterministic worktree_id"
+    );
+    conn.close().await.expect("close conn");
+}
+
+#[cfg(feature = "storage-sqlite")]
+#[tokio::test]
+async fn sy13_worktree_gc_preserves_shared_and_other_worktree_symrefs() {
+    let repo = create_committed_repo_with_format("sha1");
+    let main = repo.path();
+    let wt1 = main.join(".libra/worktree/linked/wt-one");
+    let wt2 = main.join(".libra/worktree/linked/wt-two");
+    assert_cli_success(
+        &run_libra_command(&["worktree", "add", "wt-one"], main),
+        "add wt-one",
+    );
+    assert_cli_success(
+        &run_libra_command(&["worktree", "add", "wt-two"], main),
+        "add wt-two",
+    );
+    let wt1_id = sy13_read_worktree_id(&wt1);
+    let wt2_id = sy13_read_worktree_id(&wt2);
+
+    let conn = sy13_open_sqlite(main).await;
+    sy13_insert_symref(&conn, "refs/heads/shared-sym", "refs/heads/main", None).await;
+    sy13_insert_symref(&conn, "DANGLING_HEAD", "refs/heads/one", Some(&wt1_id)).await;
+    sy13_insert_symref(&conn, "DANGLING_HEAD", "refs/heads/two", Some(&wt2_id)).await;
+    conn.close().await.expect("close conn");
+
+    assert_cli_success(
+        &run_libra_command(&["worktree", "remove", "wt-one", "--delete-dir"], main),
+        "remove wt-one",
+    );
+
+    let conn = sy13_open_sqlite(main).await;
+    assert_eq!(
+        sy13_list_symrefs(&conn).await,
+        vec![
+            (
+                "DANGLING_HEAD".to_string(),
+                "refs/heads/two".to_string(),
+                Some(wt2_id.clone()),
+            ),
+            (
+                "refs/heads/shared-sym".to_string(),
+                "refs/heads/main".to_string(),
+                None,
+            ),
+        ],
+        "GC of wt-one must preserve shared (NULL worktree_id) and wt-two symrefs"
+    );
+    conn.close().await.expect("close conn");
+
+    // Simulate a legacy identity collision where another registered entry shares
+    // wt2's worktree_id: GC must refuse cleanup and leave wt2's symref intact.
+    let registry_path = main.join(".libra/worktrees.json");
+    let mut state: serde_json::Value =
+        serde_json::from_slice(&fs::read(&registry_path).expect("read worktrees.json"))
+            .expect("parse worktrees.json");
+    let entries = state["entries"].as_array_mut().expect("entries array");
+    let wt2_clone = entries
+        .iter()
+        .find(|e| e["name"] == "wt-two")
+        .expect("wt-two entry")
+        .clone();
+    let mut colliding = wt2_clone;
+    colliding["name"] = serde_json::json!("wt-two-alias");
+    colliding["path"] = serde_json::json!(main.join(".libra/worktree/linked/wt-two-alias"));
+    entries.push(colliding);
+    fs::write(
+        &registry_path,
+        serde_json::to_vec_pretty(&state).expect("serialize worktrees.json"),
+    )
+    .expect("write colliding worktrees.json");
+
+    fs::remove_dir_all(&wt2).expect("remove wt-two dir");
+    let prune = run_libra_command(&["worktree", "prune", "--json"], main);
+    assert!(
+        !prune.status.success(),
+        "prune must refuse ambiguous colliding worktree_id: stdout={} stderr={}",
+        String::from_utf8_lossy(&prune.stdout),
+        String::from_utf8_lossy(&prune.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&prune.stderr);
+    assert!(
+        stderr.contains("share the id") || stderr.contains("LBR-CONFLICT-002"),
+        "expected shared-identity refusal diagnostic, got stderr: {stderr}"
+    );
+
+    let conn = sy13_open_sqlite(main).await;
+    assert_eq!(
+        sy13_list_symrefs(&conn).await,
+        vec![
+            (
+                "DANGLING_HEAD".to_string(),
+                "refs/heads/two".to_string(),
+                Some(wt2_id),
+            ),
+            (
+                "refs/heads/shared-sym".to_string(),
+                "refs/heads/main".to_string(),
+                None,
+            ),
+        ],
+        "shared worktree_id collision must preserve symbolic_reference rows"
+    );
+    conn.close().await.expect("close conn");
+}
+
+#[cfg(feature = "storage-sqlite")]
+#[tokio::test]
+async fn sy13_worktree_gc_tolerates_pre_sy01_schema() {
+    use sea_orm::{ConnectionTrait, DbBackend, Statement};
+
+    let repo = create_committed_repo_with_format("sha1");
+    let main = repo.path();
+    assert_cli_success(
+        &run_libra_command(&["worktree", "add", "wt-legacy"], main),
+        "add wt-legacy",
+    );
+
+    // Drop `symbolic_reference` while keeping schema_versions intact to simulate
+    // a pre-SY-01 test database lacking the table during GC.
+    let conn = sy13_open_sqlite(main).await;
+    conn.execute_raw(Statement::from_string(
+        DbBackend::Sqlite,
+        "DROP TABLE symbolic_reference",
+    ))
+    .await
+    .expect("drop symbolic_reference");
+    conn.close().await.expect("close conn");
+
+    let remove = run_libra_command(&["worktree", "remove", "wt-legacy", "--delete-dir"], main);
+    assert_cli_success(&remove, "remove wt-legacy on pre-SY-01 schema");
+}
+
+#[cfg(feature = "storage-sqlite")]
+#[tokio::test]
+async fn sy13_worktree_gc_fault_fails_closed() {
+    use sea_orm::{ConnectionTrait, DbBackend, Statement};
+
+    let repo = create_committed_repo_with_format("sha1");
+    let main = repo.path();
+    let wt_remove = main.join(".libra/worktree/linked/wt-fault-rm");
+    let wt_prune = main.join(".libra/worktree/linked/wt-fault-prune");
+    let wt_add = main.join(".libra/worktree/linked/wt-fault-add");
+
+    assert_cli_success(
+        &run_libra_command(&["worktree", "add", "wt-fault-rm"], main),
+        "add wt-fault-rm",
+    );
+    assert_cli_success(
+        &run_libra_command(&["worktree", "add", "wt-fault-prune"], main),
+        "add wt-fault-prune",
+    );
+    assert_cli_success(
+        &run_libra_command(&["worktree", "add", "wt-fault-add"], main),
+        "add wt-fault-add",
+    );
+    let id_rm = sy13_read_worktree_id(&wt_remove);
+    let id_prune = sy13_read_worktree_id(&wt_prune);
+    let id_add = sy13_read_worktree_id(&wt_add);
+    assert_cli_success(
+        &run_libra_command(
+            &["worktree", "remove", "wt-fault-add", "--delete-dir"],
+            main,
+        ),
+        "cleanly remove wt-fault-add before fault injection",
+    );
+
+    let conn = sy13_open_sqlite(main).await;
+    sy13_insert_symref(&conn, "DANGLING_HEAD", "refs/heads/rm", Some(&id_rm)).await;
+    sy13_insert_symref(&conn, "DANGLING_HEAD", "refs/heads/prune", Some(&id_prune)).await;
+    sy13_insert_symref(&conn, "DANGLING_HEAD", "refs/heads/add", Some(&id_add)).await;
+    conn.execute_raw(Statement::from_string(
+        DbBackend::Sqlite,
+        "CREATE TRIGGER sy13_fail_delete BEFORE DELETE ON symbolic_reference \
+         BEGIN SELECT RAISE(ABORT, 'sy13 injected gc fault'); END;",
+    ))
+    .await
+    .expect("create fault trigger");
+    conn.close().await.expect("close conn");
+
+    // 1. `worktree remove --delete-dir` fails closed into tombstone without deleting the row.
+    let rm_out = run_libra_command(
+        &[
+            "worktree",
+            "remove",
+            "wt-fault-rm",
+            "--delete-dir",
+            "--json",
+        ],
+        main,
+    );
+    assert_cli_success(&rm_out, "remove with gc fault produces tombstone");
+    let rm_json: serde_json::Value =
+        serde_json::from_slice(&rm_out.stdout).expect("parse remove json");
+    assert_eq!(rm_json["data"]["tombstone"], true);
+    assert_eq!(rm_json["data"]["registry_removed"], false);
+
+    // 2. `worktree prune` fails closed into tombstone without pruning the entry.
+    fs::remove_dir_all(&wt_prune).expect("delete wt-fault-prune dir");
+    let prune_out = run_libra_command(&["worktree", "prune", "--json"], main);
+    assert_cli_success(&prune_out, "prune with gc fault produces tombstone");
+    let prune_json: serde_json::Value =
+        serde_json::from_slice(&prune_out.stdout).expect("parse prune json");
+    assert_eq!(prune_json["data"]["pruned_count"], 0);
+    assert_eq!(
+        prune_json["data"]["tombstoned"]
+            .as_array()
+            .expect("tombstoned")
+            .len(),
+        1
+    );
+
+    // 3. `worktree add` fails closed with non-zero exit and does not seed or register wt-fault-add.
+    let add_out = run_libra_command(&["worktree", "add", "wt-fault-add"], main);
+    assert!(
+        !add_out.status.success(),
+        "worktree add must abort fail-closed on symbolic_reference GC DB fault"
+    );
+    assert!(
+        !wt_add.join(".libra").exists(),
+        "failed worktree add must not seed target gitdir"
+    );
+    let reg_state: serde_json::Value = serde_json::from_slice(
+        &fs::read(main.join(".libra/worktrees.json")).expect("read worktrees.json"),
+    )
+    .expect("parse worktrees.json");
+    assert!(
+        reg_state["entries"]
+            .as_array()
+            .expect("entries")
+            .iter()
+            .all(|entry| entry["name"] != "wt-fault-add"),
+        "failed worktree add must not register wt-fault-add: {reg_state}"
+    );
+
+    // All three rows must still be present because the trigger aborted every delete.
+    let conn = sy13_open_sqlite(main).await;
+    assert_eq!(sy13_list_symrefs(&conn).await.len(), 3);
+    conn.close().await.expect("close conn");
+}
+
+#[cfg(feature = "storage-sqlite")]
+#[tokio::test]
+async fn sy13_dangling_head_worktree_lifecycle_fixture() {
+    let repo = create_committed_repo_with_format("sha1");
+    let main = repo.path();
+    let wt = main.join(".libra/worktree/linked/wt-life");
+
+    // Cycle 1: add -> plant DANGLING_HEAD -> remove --delete-dir -> verify purged -> re-add -> verify absent.
+    assert_cli_success(
+        &run_libra_command(&["worktree", "add", "wt-life"], main),
+        "cycle 1 add",
+    );
+    let wt_id = sy13_read_worktree_id(&wt);
+    let conn = sy13_open_sqlite(main).await;
+    sy13_insert_symref(&conn, "DANGLING_HEAD", "refs/heads/missing-1", Some(&wt_id)).await;
+    assert_eq!(sy13_list_symrefs(&conn).await.len(), 1);
+    conn.close().await.expect("close conn");
+
+    assert_cli_success(
+        &run_libra_command(&["worktree", "remove", "wt-life", "--delete-dir"], main),
+        "cycle 1 remove",
+    );
+    let conn = sy13_open_sqlite(main).await;
+    assert!(sy13_list_symrefs(&conn).await.is_empty());
+    conn.close().await.expect("close conn");
+
+    // Cycle 2: re-add same path -> verify no resurrection -> plant DANGLING_HEAD -> delete dir & prune -> re-add -> verify absent.
+    assert_cli_success(
+        &run_libra_command(&["worktree", "add", "wt-life"], main),
+        "cycle 2 re-add",
+    );
+    assert_eq!(sy13_read_worktree_id(&wt), wt_id);
+    let conn = sy13_open_sqlite(main).await;
+    assert!(sy13_list_symrefs(&conn).await.is_empty());
+    sy13_insert_symref(&conn, "DANGLING_HEAD", "refs/heads/missing-2", Some(&wt_id)).await;
+    assert_eq!(sy13_list_symrefs(&conn).await.len(), 1);
+    conn.close().await.expect("close conn");
+
+    fs::remove_dir_all(&wt).expect("remove wt-life dir");
+    assert_cli_success(
+        &run_libra_command(&["worktree", "prune"], main),
+        "cycle 2 prune",
+    );
+    assert_cli_success(
+        &run_libra_command(&["worktree", "add", "wt-life"], main),
+        "cycle 3 re-add",
+    );
+    let conn = sy13_open_sqlite(main).await;
+    assert!(
+        sy13_list_symrefs(&conn).await.is_empty(),
+        "DANGLING_HEAD must stay purged across remove, prune, and same-path re-add"
+    );
+    conn.close().await.expect("close conn");
+}
+
+/// GIC-07 (`#686`, AC2, `DEFER-BR-02` / `t/t3200-branch.sh#39`, TC-0248):
+/// `worktree add --detach` + `-C <wt> checkout --orphan` + `branch -m` on both
+/// SQLite and pure-Redb.
+#[test]
+fn worktree_t3200_defer_br02_detach_orphan_branch_rename_tc0248() {
+    let dir = tempdir().expect("tempdir");
+    let p = dir.path();
+    init_repo_via_cli(p);
+    configure_identity_via_cli(p);
+    fs::write(p.join("base.txt"), "base\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "base.txt"], p), "add base");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "base", "--no-verify"], p),
+        "commit base",
+    );
+
+    let wt = p.join("orphan-wt");
+    let wt_str = wt.to_str().expect("utf8 wt");
+    assert_cli_success(
+        &run_libra_command(&["worktree", "add", "--detach", wt_str], p),
+        "worktree add --detach orphan-wt",
+    );
+    assert_cli_success(
+        &run_libra_command(&["-C", wt_str, "checkout", "--orphan", "unborn-branch"], p),
+        "-C orphan-wt checkout --orphan unborn-branch",
+    );
+    let sym = run_libra_command(&["-C", wt_str, "symbolic-ref", "HEAD"], p);
+    assert_cli_success(&sym, "symbolic-ref HEAD in orphan wt");
+    assert_eq!(
+        String::from_utf8_lossy(&sym.stdout).trim(),
+        "refs/heads/unborn-branch"
+    );
+
+    fs::write(wt.join("orphan.txt"), "orphan\n").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["-C", wt_str, "add", "orphan.txt"], p),
+        "add orphan",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["-C", wt_str, "commit", "-m", "orphan root", "--no-verify"],
+            p,
+        ),
+        "commit orphan",
+    );
+    assert_cli_success(
+        &run_libra_command(&["-C", wt_str, "branch", "-m", "renamed-orphan"], p),
+        "-C orphan-wt branch -m renamed-orphan",
+    );
+    let cur = run_libra_command(&["-C", wt_str, "branch", "--show-current"], p);
+    assert_cli_success(&cur, "branch --show-current after rename");
+    assert_eq!(
+        String::from_utf8_lossy(&cur.stdout).trim(),
+        "renamed-orphan"
     );
 }

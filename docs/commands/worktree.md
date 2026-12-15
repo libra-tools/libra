@@ -18,6 +18,7 @@ libra worktree prune
 libra worktree remove (<NAME> | --path <PATH>) [--delete-dir] [--force]
 libra worktree umount <path> [--cleanup]
 libra worktree repair [<NAME> | --path <PATH>] --confirm
+libra worktree repair --index-paths [--dry-run] [--confirm]
 libra worktree repair [<NAME> | --path <PATH>] --migrate-layout [--dry-run] [--confirm]
 libra worktree repair (<NAME> | --path <PATH>) --resolve-identity --yes
 libra worktree doctor [<workspace-id>] [--limit <n>] [--cursor <cursor>]
@@ -49,7 +50,7 @@ Create a named linked worktree in the managed directory, or at an explicit desti
 
 | Argument / Flag | Description |
 |-----------------|-------------|
-| `<NAME>` | Stable worktree name. By default creates `.libra/worktree/linked/<NAME>` under common storage. |
+| `<NAME>` | Stable worktree name (or a path-shaped destination such as `../other-wt`, `./wt`, `sub/wt`, or `/abs/path/wt`). Bare single-component names default to `.libra/worktree/linked/<NAME>` under common storage; path-shaped arguments derive the registered name from the final path component and place the worktree at that path automatically (mutually exclusive with `--path`). |
 | `[TARGET]` | Optional branch or commit-ish. An existing branch is checked out attached, unless any worktree already has it checked out. Other commit-ish targets create a detached worktree. Unknown targets fail before creation; remote-branch guessing and `--track`/`--no-track` are not supported. |
 | `--path <PATH>` | Complete external destination, absolute or relative to the caller. It must be absent or an empty directory unless `--force` is used in a standard build; it cannot be a symlink and may enter common storage only at this name's own managed default. It is not a parent directory to which the name is appended. |
 | `-d, --detach` | Detach HEAD even when `TARGET` names a branch. |
@@ -92,6 +93,8 @@ The `repair --resolve-identity --yes` form is available only in standard builds.
 libra worktree add overlay --fuse
 libra worktree umount /repo/.libra/worktree/fuse/overlay/workspace
 ```
+
+For large Rust workloads, redirect Cargo output to a per-worktree host directory (`CARGO_BUILD_BUILD_DIR` + `CARGO_TARGET_DIR`) and optionally pair FUSE worktrees with an external compiler cache; see [Building Rust Projects in FUSE Worktrees](#building-rust-projects-in-fuse-worktrees) and [`docs/development/fuse-worktree-cache-stance.md`](../development/fuse-worktree-cache-stance.md).
 
 ### Subcommand: `list`
 
@@ -138,6 +141,8 @@ Without a name or `--path`, the confirmed action removes duplicate registry entr
 
 With `--migrate-layout`, migrates legacy shared-`.libra` symlink worktrees to the isolated layout (run from the MAIN worktree; `--dry-run` reports without writing; without a path every legacy entry is migrated). The migration installs a fresh journaled gitdir by atomic renames (the legacy link is kept as a backup until verification passes), seeds a DETACHED HEAD at the shared snapshot, and rebuilds the private index from that commit: working files are never touched (they show as dirty/untracked afterwards) and shared STAGED state is never copied — commit or stash it in the main worktree first. An unmerged shared index or an in-progress main rebase/cherry-pick/bisect refuses before any rename; an interrupted migration is recovered by the next `worktree repair --confirm`.
 
+With `--index-paths` on Windows, rewrites legacy backslash index keys to the canonical `/` representation Git uses on every platform. The command validates every target worktree path, refuses collisions and missing files, and replaces the index atomically; it never changes files, the HEAD tree, or objects. `--dry-run` prints the same validation and planned count without writing. Unix refuses this operation because a backslash can be a literal filename byte.
+
 With a name or `--path`, restores that **linked** worktree's gitdir identity from the registry (registry v2): rewrites a missing or corrupt `.libra/worktree_id` from the entry's persisted stable id and restores a missing or corrupt (empty/unreadable) `commondir` pointer to this repository's shared storage. The identity always comes from the registry — never from a guess — so the repaired worktree maps back to its own scoped state (HEAD, index, stash snapshots) instead of a fresh scope or the main worktree's. A `commondir` that validly points at a **different** storage is refused (repair never silently re-homes a worktree onto another repository), and the refusal is side-effect free — neither gitdir file is touched. Unregistered paths and the main worktree are refused, and so is a registry still in the legacy v1 format (it carries no persisted identities) — run the no-argument `libra worktree repair --confirm` once to upgrade it, then retry.
 
 ```bash
@@ -147,6 +152,8 @@ libra worktree repair experiment --confirm
 libra --json worktree repair --path ../experiment --confirm
 libra worktree repair --migrate-layout --dry-run   # preview, no --confirm needed
 libra worktree repair --migrate-layout --confirm
+libra worktree repair --index-paths --dry-run   # preview legacy Windows index keys
+libra worktree repair --index-paths --confirm
 ```
 
 ### Subcommand: `doctor`
@@ -321,14 +328,14 @@ Remove an ordinary worktree by name or `--path`. By default the directory remain
 
 Reattach a named entry with `libra worktree add <NAME>`; for an unnamed detached entry use `libra worktree add <NAME> --path <registered-path>` to assign a name and reattach it. The command verifies the directory identity and common-storage pointer; it does not check out a commit or overwrite staged and unstaged work. Do not supply `TARGET`, `-b` or `--detach`; when supplied for a named entry, `--path` must equal the stored path.
 
-Use `--delete-dir` to complete removal. It checks for uncommitted changes and verifies that the directory still belongs to the registered worktree before deletion. In standard builds, `--force` bypasses the dirty-worktree refusal; **`--delete-dir --force` deletes uncommitted changes**. A replacement directory, symlink or invalid identity is refused. Only a confirmed missing path is treated as absent; inspection errors do not authorize deletion. Scoped cleanup follows directory deletion. If cleanup fails, the `tombstone` entry and its name remain reserved for `libra worktree repair --confirm`; the name is released only when cleanup finishes. Main, locked and active-sequencer worktrees cannot be removed.
+Use `--delete-dir` to complete removal. It checks for uncommitted changes and verifies that the directory still belongs to the registered worktree before deletion. In standard builds, `--force` bypasses the dirty-worktree refusal; **`--delete-dir --force` deletes uncommitted changes**. A replacement directory, symlink or invalid identity is refused. Only a confirmed missing path is treated as absent; inspection errors do not authorize deletion. Scoped cleanup follows directory deletion. If cleanup fails, the `tombstone` entry and its name remain reserved for `libra worktree repair --confirm`; the name is released only when cleanup finishes. Main and active-sequencer worktrees cannot be removed; a locked worktree needs `-f -f` (double force).
 
 | Argument / Flag | Description |
 |-----------------|-------------|
 | `<NAME>` | Registered worktree name; mutually exclusive with `--path`. |
 | `--path <PATH>` | Select an existing worktree by its actual path. |
 | `--delete-dir` | Delete a verified directory and its scoped state, then release the registration and name. Without `--force`, the worktree must be clean. |
-| `-f, --force` | Standard builds only: bypass the uncommitted-changes check. Combined with `--delete-dir`, this deletes unsaved work. Unavailable in `worktree-fuse` builds. |
+| `-f, --force` | Standard builds only: bypass the uncommitted-changes check. Combined with `--delete-dir`, this deletes unsaved work. Repeat `-f -f` to remove a LOCKED worktree. Unavailable in `worktree-fuse` builds. |
 
 ```bash
 # Keep files, staging state and the reserved name
@@ -757,3 +764,28 @@ Note: jj uses the term "workspace" instead of "worktree". Each workspace automat
 | `LBR-WORKTREE-002` | `worktree doctor` cannot read a scope (unparseable registry, unreadable record, missing repository identity) and refuses to report a partial diagnosis |
 
 A build that supports managed worktrees records the `2026101902` worktree-layout capability marker when it first opens a repository. Libra 0.30.66 and older then refuse every command in that repository, including commands unrelated to worktrees. Published binaries first support this marker in v0.30.67 on Linux and v0.30.68 on macOS/Windows, but the marker alone does not make intermediate builds safe for named worktrees. Any registry mutation by v0.30.85 writes schema 4, even without named entries. After such a mutation, use v0.30.85 or a subsequent release containing its registry and identity-safety fixes for worktree commands; v0.31.0 predates those fixes. Existing worktree directories are not moved.
+
+## Git Path-First Compatibility (`--git-compat` and Default Path-Shaped `add`)
+
+Unflagged path-shaped `libra worktree add ../other-wt [target]` (first positional arguments containing `/` or `\`, or `.`/`..`) is accepted by default: Libra derives the registered worktree name from the final path component, places the worktree at that destination, and checks out `[target]`. Bare single-component names (`libra worktree add my-wt [target]`) remain on the managed default `.libra/worktree/linked/<NAME>`.
+
+`--git-compat` remains supported for backward compatibility (for example, routing bare single-component paths such as `libra worktree add --git-compat other-wt other` to `./other-wt`). Combining a path-shaped destination or `--git-compat` with `--path` (`LBR-CLI-002`), supplying an invalid/un-derivable path (`../`, `..`, `.`, `/`) or invalid derived name (`LBR-CLI-003`), or combining `--git-compat` with `--fuse` fails closed before opening the repository database, running schema migrations, creating `worktrees.lock`, or mounting FUSE, exiting with status `129`.
+
+## Building Rust Projects in FUSE Worktrees
+
+Following the first-party `N = 8` A/B/C benchmark and technical audit recorded in [`docs/development/fuse-worktree-cache-stance.md`](../development/fuse-worktree-cache-stance.md) (`BAT-03` / `#1069`, **`NO-GO`** verdict), Libra does **not** implement an in-tree Rust build-artifact cache layer, bind-mount shim, or default `RUSTC_WRAPPER` (and `libra cache` remains strictly an S3/R2 large-object LRU cache).
+
+When compiling Rust workspaces inside opt-in FUSE worktrees (`worktree-fuse` builds), avoid writing Cargo build artifacts into the FUSE `upper/` overlay by pointing each worktree to a private host-filesystem build and target directory (stable since Cargo `1.91`):
+
+```bash
+export CARGO_BUILD_BUILD_DIR="$HOME/.cache/cargo-worktrees/my-wt/build"
+export CARGO_TARGET_DIR="$HOME/.cache/cargo-worktrees/my-wt/target"
+cargo test
+```
+
+- **Zero FUSE `upper/target` bloat:** Redirecting `CARGO_BUILD_BUILD_DIR` and `CARGO_TARGET_DIR` onto the host filesystem eliminates 100% of Cargo build output from the FUSE `upper/` layer and avoids userspace FUSE I/O overhead (`+26.18%` cold / `+27.90%` warm p95 build-test improvement at `N = 8` live FUSE worktrees).
+- **Per-worktree isolation:** Give each concurrent worktree its own private host directory to avoid coarse target-dir lock contention on stable Cargo and ensure `cargo clean` in one worktree never disturbs another.
+- **External compiler caches:** For large multi-worktree Rust workloads, pair FUSE worktrees with an external compiler cache (`sccache`, `kache`, or equivalent) via `RUSTC_WRAPPER` of your choice; Libra leaves `RUSTC_WRAPPER` and `RUSTC_WORKSPACE_WRAPPER` untouched.
+- **Hardcoded `./target` scripts:** Shell scripts or tools that hardcode `./target/...` instead of honoring `CARGO_TARGET_DIR` bypass environment redirection and continue writing through the FUSE overlay unless updated to read `CARGO_TARGET_DIR`.
+
+For the full A/B/C measurements, Cargo/FUSE capability matrix, guardrails, and decision tree, see [`docs/development/fuse-worktree-cache-stance.md`](../development/fuse-worktree-cache-stance.md).

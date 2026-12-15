@@ -1,5 +1,7 @@
 //! CLI coverage for repository database schema upgrades.
 
+#![cfg(feature = "storage-sqlite")]
+
 use libra::internal::db::migration::builtin_runner as current_builtin_runner;
 use sea_orm::{ConnectionTrait, DatabaseConnection, Statement};
 

@@ -27,12 +27,14 @@ pub mod cli;
 pub mod command;
 pub mod common_utils;
 pub mod git_protocol;
-pub mod gui;
+#[cfg(feature = "gui")]
+pub use libra_gui as gui;
 pub mod internal;
 pub mod lfs_structs;
 pub mod storage;
 pub mod utils;
 
+pub use libra_core::{cli_error, info_println};
 pub use utils::error::{CliError, CliErrorKind, CliResult};
 
 /// Execute a Libra command synchronously.

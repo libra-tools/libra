@@ -33,10 +33,14 @@ use git_internal::{
         signature::{Signature, SignatureType},
     },
 };
-use libra::internal::{db::get_db_conn_instance, log::date_parser::parse_date, model::reference};
+use libra::internal::log::date_parser::parse_date;
+#[cfg(feature = "storage-sqlite")]
+use libra::internal::{db::get_db_conn_instance, model::reference};
+#[cfg(feature = "storage-sqlite")]
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
 use serial_test::serial;
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 #[serial(cwd)]
 async fn test_shortlog_corrupt_head_reference_returns_repo_corrupt() {
@@ -1024,7 +1028,7 @@ fn test_shortlog_merges_and_no_merges() {
     // --merges keeps only the merge commit.
     let m = body(&["shortlog", "--merges"]);
     assert!(
-        m.contains("Merge feat into main"),
+        m.contains("Merge branch 'feat'"),
         "--merges shows the merge: {m:?}"
     );
     assert!(
@@ -1035,7 +1039,7 @@ fn test_shortlog_merges_and_no_merges() {
     // --no-merges drops the merge commit.
     let nm = body(&["shortlog", "--no-merges"]);
     assert!(
-        !nm.contains("Merge feat into main"),
+        !nm.contains("Merge branch 'feat'"),
         "--no-merges drops the merge: {nm:?}"
     );
     assert!(
@@ -1297,7 +1301,7 @@ fn shortlog_output_matches_git_format() {
     assert!(out.status.success(), "AC6");
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
-        "{\n  \"command\": \"shortlog\",\n  \"data\": {\n    \"authors\": [\n      {\n        \"count\": 2,\n        \"email\": null,\n        \"name\": \"Zed\",\n        \"subjects\": []\n      }\n    ],\n    \"email\": false,\n    \"numbered\": false,\n    \"revision\": \"HEAD\",\n    \"summary\": true,\n    \"total_authors\": 1,\n    \"total_commits\": 4\n  },\n  \"ok\": true\n}\n",
+        "{\n  \"command\": \"shortlog\",\n  \"data\": {\n    \"authors\": [\n      {\n        \"count\": 2,\n        \"email\": null,\n        \"name\": \"Zed\",\n        \"subjects\": []\n      }\n    ],\n    \"email\": false,\n    \"numbered\": false,\n    \"revision\": \"HEAD\",\n    \"summary\": true,\n    \"total_authors\": 1,\n    \"total_commits\": 4\n  },\n  \"exit_code\": 0,\n  \"ok\": true\n}\n",
         "AC6"
     );
 
@@ -1917,4 +1921,46 @@ fn shortlog_format_groups_apply_mailmap() {
         "AC5"
     );
     drop(repo);
+}
+
+/// I979-01 AC21: `shortlog --format=%s` emits no extra terminator blank line.
+#[test]
+fn format_percent_s_exact_bytes() {
+    let repo = tempdir().unwrap();
+    init_repo_via_cli(repo.path());
+    configure_identity_via_cli(repo.path());
+    std::fs::write(repo.path().join("f"), "a\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "f"], repo.path()), "add f");
+    assert_cli_success(
+        &run_libra_command(
+            &["commit", "-m", "only subject", "--no-verify"],
+            repo.path(),
+        ),
+        "commit",
+    );
+
+    let out = run_libra_command(&["shortlog", "--format=%s", "HEAD"], repo.path());
+    assert_cli_success(&out, "shortlog --format=%s HEAD");
+    assert_eq!(out.stdout, b"Test User (1):\n      only subject\n\n");
+}
+
+/// I979-01 AC40: `shortlog --format=format:%s` keeps `format:` as a literal prefix.
+#[test]
+fn format_literal_prefix_exact_bytes() {
+    let repo = tempdir().unwrap();
+    init_repo_via_cli(repo.path());
+    configure_identity_via_cli(repo.path());
+    std::fs::write(repo.path().join("f"), "a\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "f"], repo.path()), "add f");
+    assert_cli_success(
+        &run_libra_command(
+            &["commit", "-m", "only subject", "--no-verify"],
+            repo.path(),
+        ),
+        "commit",
+    );
+
+    let out = run_libra_command(&["shortlog", "--format=format:%s", "HEAD"], repo.path());
+    assert_cli_success(&out, "shortlog --format=format:%s HEAD");
+    assert_eq!(out.stdout, b"Test User (1):\n      format:only subject\n\n");
 }

@@ -14,13 +14,29 @@ libra log [OPTIONS] [<revision-range>] [[--] <path>...]
 
 `libra log` 从当前 HEAD 开始显示提交历史。它支持多种输出格式，包括 oneline、自定义 pretty-print、图形可视化和结构化 JSON。提交可按作者、日期范围和文件路径过滤。Diff 输出（`--patch`、`--stat`、`--shortstat`、`--name-only`、`--name-status`）可以限制到特定路径。
 
-人类模式保留当前 `--oneline`、`--graph`、`--pretty`、`--stat`、`--patch` 和相关输出样式。`--quiet` 抑制人类输出，但仍验证请求的历史范围。
+人类模式保留当前 `--oneline`、`--graph`、`--pretty`、`--stat`、`--patch` 和相关输出样式。`-p`/`--patch` 输出的 unified diff hunk 头使用默认函数头规则附带函数上下文（`@@ ... @@ <func>`；`log -p` 不读取按路径 diff driver 的 `diff.<driver>.xfuncname`，`DEFER-DIFF-15`）。`--quiet` 抑制人类输出，但仍验证请求的历史范围。
 
 当 stdout 被管道连接且下游命令提前退出时，`libra log` 会静默正常结束，不打印 panic/backtrace 或 `Broken pipe` 诊断。
 
 浅克隆中，`.libra/shallow` 列出的提交会被当作根：`log` 不再跟随它们的父提交。损坏的 `.libra/shallow` 会 fail-closed（`LBR-REPO-002`）。若父提交从未获取却删除了该文件，同样 fail-closed，并提示运行 `libra fsck`。`%P` / `--parents` 仍打印对象里记录的父提交 ID。
 
 ## 选项
+
+### `-g, --walk-reflogs`
+
+log -g lists reflog entries newest first
+
+log -g rejects graph, reverse, and history ranges
+
+log -g rejects json and machine output
+
+`-g` / `--walk-reflogs` 不再沿提交父指针遍历，而是按从新到旧的顺序（先按 `timestamp` 降序、同秒按 `id` 降序）读取所选引用（默认 `HEAD`，裸分支名如 `B` 解析为 `refs/heads/B`）的 reflog 记录，并支持 `-n` / `-<N>` 截断。在自定义 `--format` / `--pretty` 模板中，`%gs` 展开为 `<action>: <message>`；在默认格式中，`commit <hash>` 行之后紧跟 `Reflog: <selector>@{<n>} (<committer name> <<committer email>>)` 与 `Reflog message: <action>: <message>` 两行。与 `--graph` 或 `--reverse` 同用时以退出码 128 拒绝（`options '--graph' and '--walk-reflogs' cannot be used together` / `options '--reverse' and '--walk-reflogs' cannot be used together`）；与带负端的修订范围（`A..B`、`A...B`、`^X`）同用时以退出码 128 拒绝（`cannot combine --walk-reflogs with history-limiting options`）；与 `--json`、`--machine` 或 `--oneline` 同用时以退出码 129 拒绝（`--walk-reflogs is not supported with --json` / `--machine` / `--oneline`）且 stdout 为空（同时提供 `--json` 与 `--graph` 时按 128 互斥优先）。
+
+```bash
+libra log -g -2
+libra log -g --format=%gs -2
+libra log -g --format=%gs -1 B
+```
 
 ### `-n, --number <N>`
 
@@ -92,29 +108,31 @@ libra log -R -p -1
 
 ### `--after` / `--before`
 
-`--after=<date>` 是 `--since` 的可见别名，`--before=<date>` 是 `--until` 的可见别名；两种拼写的解析与报错完全一致（无法解析的日期仍为 `LBR-CLI-002`、退出码 129）。
+`--after=<date>` 是 `--since` 的可见别名，`--before=<date>` 是 `--until` 的可见别名；两种拼写的解析与报错完全一致（无法解析的日期仍为 `LBR-CLI-002`、退出码 129）。重复给出的 `--since`/`--after` 与 `--until`/`--before` 均按后出现优先（last-one-wins）求值，并除 ISO/RFC 3339 与相对时间外还支持 RFC 2822、原始 `<ts> <tz>` 与 `@<ts>` 时间戳。
 
 ```bash
 libra log --after=2026-01-15 --oneline
 libra log --before=2026-02-15 --oneline
 ```
 
-### `--no-walk[=<mode>]`
+### `--no-walk[=<mode>]` / `--do-walk`
 
-`--no-walk` 只显示命令行给出的提交，不沿父链遍历。裸标志（等同 `--no-walk=sorted`）按提交时间从新到旧排序；`--no-walk=unsorted` 保持命令行顺序；其他取值以 `LBR-CLI-002` 拒绝。
+`--no-walk` 只显示命令行给出的提交，不沿父链遍历。裸标志（等同 `--no-walk=sorted`）按提交时间从新到旧排序；`--no-walk=unsorted` 保持命令行顺序；其他取值以 `LBR-CLI-002` 拒绝。`--do-walk` 重新启用常规祖先遍历，覆盖先前的 `--no-walk`（人类与 `--json` 输出均为 last-one-wins）。
 
 ```bash
 libra log --no-walk --format=%H <commit-a> <commit-b>
 libra log --no-walk=unsorted --oneline <commit-a> <commit-b>
+libra log --no-walk --do-walk --oneline
 ```
 
-### `--tags[=<pattern>]`
+### `--tags[=<pattern>]` / `--no-tags`
 
-`--tags` 相当于把 `refs/tags/` 下的所有引用都列在命令行：没有显式修订时它取代隐式的 `HEAD` 起点，pattern（Git wildmatch）用于筛选标签；与 `--no-walk` 组合可精确列出被标记的提交。
+`--tags` 相当于把 `refs/tags/` 下的所有引用都列在命令行：没有显式修订时它取代隐式的 `HEAD` 起点，pattern（Git wildmatch）用于筛选标签；与 `--no-walk` 组合可精确列出被标记的提交。`--no-tags` 取消先前的 `--tags`（人类与 `--json` 输出均为 last-one-wins）。
 
 ```bash
 libra log --tags --oneline
 libra log --tags='v*' --no-walk --format=%H
+libra log --tags --no-tags --oneline
 ```
 
 ### `--no-abbrev`
@@ -173,18 +191,18 @@ libra log --pretty=reference
 默认 `medium` 与 `short`/`full`/`fuller`/`raw` 预设在每个提交记录之间输出一个空行，
 最后一个记录后不输出空行。`Date:` 行使用 Git 默认形式，日期不补零
 （`Fri Jan 2 00:00:00 2026 +0000`）。`oneline`、`reference` 与自定义
-`--format`/`--pretty` 记录之间仅一个换行、不插入空行。`--oneline`、`--pretty`、
+`--format`/`--pretty` 记录之间仅一个换行、不插入空行；其中 `format:<模板>` 采用分隔符语义（不在最后一条之后追加终止换行，单条无正文 `%b` 为 0 字节，`--null` 下不额外补换行），而 `tformat:<模板>` 与裸模板采用终止符语义（每条之后都以换行结束，`%b` 有正文时与 `%B` 仍以单换行结束）。`--oneline`、`--pretty`、
 `--format` 按命令行顺序后者生效，而非互斥；`show` 保留头部与缩进消息之间的空行。
 
 ### `--date=<format>`
 
 选择人类输出中的作者/提交者日期格式。支持 `default`、`short`、
-`iso`/`iso8601`、`iso-strict`/`iso8601-strict`、`human`、`rfc`/`rfc2822`、`unix`
+`iso`/`iso8601`、`iso-strict`/`iso8601-strict`、`human`（对 `%ah`/`%ch` 与 `--date=human` 实现完整 Git human/relative 分支）、`rfc`/`rfc2822`、`unix`
 固定签名日期占位符 `%as`/`%ai`/`%ah`/`%cs`/`%ci`/`%ch` 按作者/提交者自带时区输出，且不受 `--date` 影响；`%ad`/`%cd` 继续遵循 `--date`（现已时区感知并支持 `--date=human`）。
 
 与 `raw`，以及 `format:<strftime>`（按 `strftime` 格式渲染日期）。
 `log.date` 为人类 `log`/`show` 输出提供默认值，显式 `--date`
-优先。当前 renderer 尚未实现的合法 Git 模式（`relative`、`human`、
+优先。当前 renderer 尚未实现的合法 Git 模式（`relative`、
 `local`、`auto:*`）在配置中会明确报错，而不是静默忽略。
 结构化 JSON 日期继续使用 schema 规定的 RFC3339 表示。
 
@@ -401,16 +419,17 @@ Git 无此二 flag（最近等价：过滤用脆弱的 `--grep='^Key: '`，展�
 
 ### `--since <DATE>`
 
-显示晚于指定日期的提交。
+显示晚于指定日期的提交。支持 `YYYY-MM-DD`、`YYYY-MM-DD HH:MM:SS ±HHMM`、RFC 3339、RFC 2822、ISO 8601 basic 数字偏移（`YYYY-MM-DDTHH:MM:SS±HHMM`）、原始 `<ts> <tz>`、`@<ts>`、Unix 时间戳与相对时间；重复 `--since`/`--after` 按后出现优先。
 
 ```bash
 libra log --since 2026-01-01
+libra log --since 2026-01-01T12:00:00+0530
 libra log --since "2 weeks ago"
 ```
 
 ### `--until <DATE>`
 
-显示早于指定日期的提交。
+显示早于指定日期的提交。接受与 `--since` 相同的日期格式（含 RFC 2822、原始 `<ts> <tz>`、`@<ts>` 与 `YYYY-MM-DDTHH:MM:SS±HHMM`）；重复 `--until`/`--before` 按后出现优先。
 
 ```bash
 libra log --until 2026-03-01
@@ -447,7 +466,7 @@ libra log --decorate=full
 
 `log.decorate` 既接受 Git 的装饰样式（`no`、`short`、`full`、`auto`），也接受布尔值：真值（`true`/`yes`/`on`/`1`）等同 `short`，假值（`false`/`no`/`off`/`0`）关闭装饰，无法识别的取值同样关闭装饰且不报错（Git 将样式解析为 0）。命令行 `--pretty=raw` 或 `--format=raw` 会抑制配置装饰；显式 `--decorate=<样式>` 仍然优先，而 `format.pretty=raw` 默认值不会抑制。
 
-`log.excludeDecoration`（可重复）把匹配的引用排除在装饰之外；显式 `--decorate-refs` 会替换该配置过滤。空串值即 Git 的空排除模式：隐藏全部引用但保留 `HEAD` 标记。Libra 无法表示 Git 的无值键 `[log] excludeDecoration`（配置值为 `NOT NULL`），因此 Git 的「缺值」诊断在此无对应形态。
+`log.excludeDecoration`（可重复）把匹配的引用排除在装饰之外；显式 `--decorate-refs` 会替换该配置过滤。空串值即 Git 的空排除模式：隐藏全部引用但保留 `HEAD` 标记。无值键 `log.excludeDecoration`（经 `-c log.excludeDecoration`、`--file` 或持久配置）会向 stderr 输出与 Git 完全一致的 `error: missing value for 'log.excludeDecoration'`，同时退出码为 `0` 且保留装饰（`LSD-08` / `#951`）；无值键 `log.decorate` 按 `short` 生效（`LSD-07` / `#950`）。
 
 装饰包含远程跟踪引用（`origin/main`），按 Git 顺序排在 tag 之后、本地分支之前。
 
@@ -485,9 +504,13 @@ libra log --decorate --decorate-refs-exclude='heads/*'
 
 ### `--graph`
 
+log --graph draws Git-style connector rows for merges and forks
+
+log --graph keeps topological order across interleaved dates
+
 按 Git 的列分配规则绘制基于文本的提交历史图形：分叉以 `|/` 汇合，双亲合并输出
-`|\`，octopus 合并输出 `*-.` 及其展开行。`--graph` 隐含 Git 的拓扑（图）顺序：
-提交只在其全部子提交之后输出；时间并列时按图顺序栈（最近就绪者优先）。`--date-order`
+`|\`，octopus 合并输出 `*-.` 及其展开行，多行格式（例如 `--format=%s%n%b`）的续行与正文行均补齐当前列前缀（`| `）。`--graph` 在 `--skip` 与 `-n` 截断之前先应用 Git 的拓扑（图）顺序（因此 `--skip` 与 `-n` 对拓扑序列切片而非原始提交者日期序列）：
+提交只在其全部子提交之后输出（即使父提交时间戳晚于子提交，或合并分支具有交错的提交者日期）；显式传入多个起点时按输入顺序在图栈上 LIFO 弹出。`--date-order`
 与 `--author-date-order` 可接受，但当前复用同一图顺序。
 
 `--all` 从 `refs/` 下的全部引用（本地与远程跟踪分支、tag、`refs/notes/*`）以及
@@ -577,11 +600,12 @@ libra log --no-notes
 libra log --no-mailmap
 ```
 
-### `--no-show-signature`
+### `--show-signature` / `--no-show-signature`
 
-不显示已签名提交的 GPG 签名。为对齐 Git 而接受的 no-op：Libra 的 log 从不内联显示提交签名，故已是默认行为。（Git 的反向标志 `--show-signature` 未实现。）
+校验并展示已签名提交的 OpenPGP 或 SSH 签名（末次生效，覆盖级联配置 `log.showSignature`；`CSN-10`）。在 `--json` 下启用时，每条提交记录附带结构化 `signature` 对象。另见 [`libra verify-commit`](verify-commit.md)。
 
 ```bash
+libra log --show-signature -n 5
 libra log --no-show-signature
 ```
 
@@ -589,7 +613,7 @@ libra log --no-show-signature
 
 Best-effort 跨重命名追踪单个文件历史。路径会从当前目录规范化到仓库根。
 `log.follow=true` 时，恰好一个位置路径且它指向现存文件时会自动启用同一遍历；
-单一目录仍保持普通目录过滤。`--follow <FILE>` 与 `--no-follow` 均优先于配置。
+单一目录仍保持普通目录过滤。`--follow` 与 `--no-follow` 构成后出现优先（last-one-wins，无参数冲突）并优先于配置；`--follow` 生效但路径数不为 1 时以退出码 `128` 失败（`--follow requires exactly one pathspec`）。
 该配置同时影响人类输出与 JSON 的提交选择。重命名匹配采用 exact-blob best
 effort，修改内容的重命名、复杂/非线性重命名仍不在兼容承诺内。
 
@@ -749,7 +773,7 @@ Git 接受 `git log A..B` 这种位置修订表达式（其后可跟 pathspec）
 
 ### `--follow`
 
-`--follow` 为无值布尔标志：由唯一位置 pathspec 指定被跟踪的文件，跨重命名回溯历史。无路径或多于一个路径以 `LBR-CLI-002` 拒绝，诊断与 Git 同文：`--follow requires exactly one pathspec`。旧写法 `--follow=<FILE>` 继续可用（等价于 `--follow -- <FILE>`，已在兼容表中登记为有意差异）。
+`--follow` 为无值布尔标志（与 `--no-follow` 构成 last-one-wins）：由唯一位置 pathspec 指定被跟踪的文件，跨重命名回溯历史。无路径或多于一个路径以退出码 `128`（`LBR-CLI-002`）拒绝，诊断与 Git 同文：`--follow requires exactly one pathspec`。旧写法 `--follow=<FILE>` 继续可用（等价于 `--follow -- <FILE>`，已在兼容表中登记为有意差异）。
 
 ```bash
 libra log --follow --oneline -- b.txt
@@ -774,7 +798,7 @@ Libra 将 `--graph` 实现为基于文本的 ASCII/Unicode 图渲染器，类似
 
 ### `--output=<file>`
 
-`--output=<file>` 把人类可读输出写入 `<file>`，stdout 为空。已存在的普通文件会被原地覆盖（inode 与权限不变，经已核验的描述符截断，与 Git 的 `xfopen(path, "w")` 一致）；目录目标以 `LBR-IO-002` 失败；最终目标位于仓库元数据目录 `.libra/` 内同样拒绝（含经符号链接或硬链接触及仓库文件的情形；Libra 专有防护，Git 无此限制）。配合全局 `--json` 时，JSON 信封本身写入该文件，stdout 为空。
+`--output=<file>` 把人类可读输出写入 `<file>`，stdout 为空。与 `-q`/`--quiet` 同用时（如 `libra log -p -q --output=log.txt`），`-q`/`--quiet` 抑制此前的 diff 标志、将提交头写入 `<file>` 并保持 stdout 为空。已存在的普通文件会被原地覆盖（inode 与权限不变，经已核验的描述符截断，与 Git 的 `xfopen(path, "w")` 一致）；目录目标以 `LBR-IO-002` 失败；最终目标位于仓库元数据目录 `.libra/` 内同样拒绝（含经符号链接或硬链接触及仓库文件的情形；Libra 专有防护，Git 无此限制）。配合全局 `--json` 时，JSON 信封本身写入该文件，stdout 为空。
 
 ```bash
 libra log --oneline --output=log.txt
@@ -875,3 +899,35 @@ libra log --format=format:
 
 
 > 支持 `--separate-git-dir` 指针布局：当 `<worktree>/.libra` 是指向 `<dir>` 的 `gitdir:` 指针文件（由 `libra clone --separate-git-dir` 创建）时，本命令会解析真实元数据目录并读取 `<dir>/libra.db` 与 `<dir>/objects`，而不是 `<worktree>/.libra`。
+
+
+## 分页器优先级（Wave AC `LSD-11`）
+
+- 交互分页遵循 Git 优先级 `GIT_PAGER` > `core.pager` > `PAGER` > 默认 `less`，未设置时默认注入 `LESS=FRX` 与 `LV=-c`，解析为 `""` 或 `"cat"` 时绕过分页器。
+
+## Wave AD 补充说明（`DFP-15`、`LSD-09`、`LSD-10`、`LSD-14`、`LSD-16`）
+
+- 与 `diff`/`show` 统一支持 `--color-moved`（`blocks`/`dimmed-zebra`/`zebra`/`plain`、`diff.colorMoved`、`MIN_ALNUM_COUNT=20` 回退；`DFP-15`）。
+- `--simplify-by-decoration` 改为迭代 Kahn 拓扑排序与父提交重写、先筛选后截断（pre-limit）并支持隐藏引用过滤（`LSD-09`）。
+- 装饰解析新增 `ReferenceKind::Other` 与 `Stash`，按从左到右命令行顺序处理 `--clear-decorations`（清除之前、保留之后的装饰选项），并对非法 `log.initialDecorationSet` fail-closed（`LSD-10`）。
+- 支持 `color.decorate.stash`、`color.decorate.grafted`、规范 SGR 顺序以及 `refs/stash` 与 grafted 装饰（`LSD-14`）。
+- `-L` 支持 `+count`/`-count` 行数范围、基于树的 EOF 与无法追踪校验，并新增 `--full-diff`（与 `-L` 组合时在路径解析前以退出码 128 拒绝；`LSD-16`）。
+## Wave AE 补充说明（`DFP-28`）
+
+- `libra log -p` 接入按驱动配置的 `diff.<driver>.xfuncname` 与 `diff.<driver>.funcname` 块头函数名规则。
+## Wave AF 补充说明（`CSR2-03`、`LSD-03`、`LSD-19`、`LSD-21`..`LSD-26`）
+
+- **合并差异着色与移动行（`LSD-03`、`LSD-25`）**：支持着色 `log --cc -p --stat --color-moved`（排序列对齐 `--stat` 与 `blocks`/`zebra`/`dimmed-zebra`），新增 `--no-color-moved-ws`（`DEFER-DIFF-14`）。
+- **差异格式与行前缀选项（`LSD-19`、`LSD-21`、`LSD-22`）**：新增 `--summary`、`--line-prefix`、`--binary`、`--inter-hunk-context`、`--output-indicator-{new,old,context}` 与 `--full-diff`；对齐 `--word-diff*` + `-L` / `--no-prefix` / 根提交；`-L` 前置拒绝不兼容差异格式（exit `128`）。
+- **对象过滤、反转与 `-L`（`CSR2-03`、`LSD-23`、`LSD-24`、`LSD-26`）**：`--find-object` 支持缩略 OID/spec 并对非 blob/tree 退出 `128`；`-R` 支持真实输入反转（含 `-L -R`）；`-L` 修复未出生 orphan 仓（`TC-1787`）、精确改名与清洁合并跳过；`--diff-filter` 贯通全模式与根提交并对未知类别退出 `129`。
+
+## Wave AG 补充说明（`GAW-05`、`LSD-07`、`LSD-08`、`LSD-27`）
+
+- **无值装饰配置（`LSD-07`、`LSD-08`）**：无值 `log.decorate` 解析为 `short`（`#950`）；无值 `log.excludeDecoration` 向 stderr 输出 Git 同文 `error: missing value for 'log.excludeDecoration'`，退出 `0` 且保留装饰（`#951`）。
+- **Reflog 遍历与 `GIT_REFLOG_ACTION`（`LSD-27` / `#1040`）**：SQLite 与 Redb 双后端 reflog 写入全面遵守 `GIT_REFLOG_ACTION` 并对齐 Git 的 rebase `%gs` 文本（`TC-3456` 按 Option B / `ADR-I1040-03` 验收通过）。
+- **非提交父对象诊断（`GAW-05` / `#670`）**：遇到非提交父对象时输出与 Git 对齐的 `"not a commit"` 诊断（`TC-3498` / `t6102#8`）。
+
+## Wave AH 补充说明（`LSD-15`、`CSN-04`）
+
+- **替换装饰与 `GIT_REPLACE_REF_BASE`（`LSD-15` / `#960`）**：全局遵循 `GIT_REPLACE_REF_BASE`，并使用 `color.decorate.grafted` 为 `(replaced)` 标记着色（`TC-1735`/`TC-1736`）。
+- **提交编码转码输出（`CSN-04` / `#762`）**：经由 `RawCommit` 安全解析带 `encoding <charset>` 头的提交并按 `i18n.logOutputEncoding`（默认 UTF-8）转码显示。

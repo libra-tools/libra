@@ -646,7 +646,25 @@ async fn test_for_each_ref_push_atom() {
     // With no remote config, %(push) is empty.
     assert_eq!(push_line(), "main||", "no remote config → empty push");
 
-    // With only branch.main.remote, the push ref equals the upstream ref.
+    // Configure default fetch refspecs (`+refs/heads/*:refs/remotes/<r>/*`) for
+    // each remote so `tracking_for_push_dest` can map push targets per Git
+    // `remote.c` (BR-28).
+    for remote in ["origin", "pdef", "fork", "lower", "camel2"] {
+        assert_cli_success(
+            &run_libra_command(
+                &[
+                    "config",
+                    &format!("remote.{remote}.fetch"),
+                    &format!("+refs/heads/*:refs/remotes/{remote}/*"),
+                ],
+                p,
+            ),
+            &format!("remote.{remote}.fetch"),
+        );
+    }
+
+    // With only branch.main.remote + default `simple` push mode, the push ref
+    // matches the upstream ref (`refs/remotes/origin/main`).
     assert_cli_success(
         &run_libra_command(&["config", "branch.main.remote", "origin"], p),
         "branch.main.remote",
@@ -658,11 +676,12 @@ async fn test_for_each_ref_push_atom() {
     assert_eq!(
         push_line(),
         "main|refs/remotes/origin/main|origin/main",
-        "push falls back to branch remote"
+        "push falls back to branch remote under default simple"
     );
 
-    // With BOTH remote.pushDefault and branch.main.pushRemote set, pushRemote wins
-    // (pins the full pushRemote > pushDefault > remote order).
+    // Under default `push.default=simple`, triangular pushRemote != upstream
+    // remote cannot resolve to a single destination -> empty `%(push)` (Git
+    // `ref-filter.c`).
     assert_cli_success(
         &run_libra_command(&["config", "remote.pushDefault", "pdef"], p),
         "remote.pushDefault",
@@ -670,6 +689,18 @@ async fn test_for_each_ref_push_atom() {
     assert_cli_success(
         &run_libra_command(&["config", "branch.main.pushRemote", "fork"], p),
         "branch.main.pushRemote",
+    );
+    assert_eq!(
+        push_line(),
+        "main||",
+        "triangular push under default simple renders empty %(push)"
+    );
+
+    // Switch to `push.default=current` so remote selection precedence and
+    // case-insensitive config keys produce distinct `refs/remotes/<r>/main`.
+    assert_cli_success(
+        &run_libra_command(&["config", "push.default", "current"], p),
+        "push.default=current",
     );
     assert_eq!(
         push_line(),
@@ -712,6 +743,169 @@ async fn test_for_each_ref_push_atom() {
         "main|refs/remotes/camel2/main|camel2/main",
         "most recently inserted case variant wins"
     );
+}
+
+/// BR-28 (plan-20261117-branch.md / #684 9/9): `for-each-ref --format='%(push)'`
+/// reuses `util.rs` shared push resolver: custom push refspec (AC1), simple
+/// triangular failure renders empty (AC2), and malformed `push.default`
+/// propagates a non-zero error mentioning `push.default` (AC3).
+#[test]
+fn push_atom_custom_refspec_and_errors() {
+    let build_fp = || -> (tempfile::TempDir, tempfile::TempDir, tempfile::TempDir) {
+        let origin = tempdir().expect("origin");
+        let op = origin.path();
+        init_repo_via_cli(op);
+        assert_cli_success(
+            &run_libra_command(&["config", "user.name", "T"], op),
+            "origin name",
+        );
+        assert_cli_success(
+            &run_libra_command(&["config", "user.email", "t@e"], op),
+            "origin email",
+        );
+        fs::write(op.join("a.txt"), "origin main\n").expect("write origin");
+        assert_cli_success(&run_libra_command(&["add", "a.txt"], op), "origin add");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "origin main", "--no-verify"], op),
+            "origin commit",
+        );
+        assert_cli_success(
+            &run_libra_command(&["switch", "-c", "published"], op),
+            "origin published",
+        );
+        fs::write(op.join("a.txt"), "origin published\n").expect("write published");
+        assert_cli_success(&run_libra_command(&["add", "a.txt"], op), "origin add pub");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "published", "--no-verify"], op),
+            "origin commit pub",
+        );
+        assert_cli_success(&run_libra_command(&["switch", "main"], op), "origin main");
+
+        let other = tempdir().expect("other");
+        let otp = other.path();
+        init_repo_via_cli(otp);
+        assert_cli_success(
+            &run_libra_command(&["config", "user.name", "T"], otp),
+            "other name",
+        );
+        assert_cli_success(
+            &run_libra_command(&["config", "user.email", "t@e"], otp),
+            "other email",
+        );
+        fs::write(otp.join("b.txt"), "other main\n").expect("write other");
+        assert_cli_success(&run_libra_command(&["add", "b.txt"], otp), "other add");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "other main", "--no-verify"], otp),
+            "other commit",
+        );
+
+        let local = tempdir().expect("local");
+        let lp = local.path();
+        init_repo_via_cli(lp);
+        assert_cli_success(
+            &run_libra_command(&["config", "user.name", "T"], lp),
+            "local name",
+        );
+        assert_cli_success(
+            &run_libra_command(&["config", "user.email", "t@e"], lp),
+            "local email",
+        );
+        fs::write(lp.join("l.txt"), "local\n").expect("write local");
+        assert_cli_success(&run_libra_command(&["add", "l.txt"], lp), "local add");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "local", "--no-verify"], lp),
+            "local commit",
+        );
+        assert_cli_success(
+            &run_libra_command(&["remote", "add", "origin", &op.to_string_lossy()], lp),
+            "add origin",
+        );
+        assert_cli_success(
+            &run_libra_command(&["remote", "add", "other", &otp.to_string_lossy()], lp),
+            "add other",
+        );
+        assert_cli_success(&run_libra_command(&["fetch", "origin"], lp), "fetch origin");
+        assert_cli_success(&run_libra_command(&["fetch", "other"], lp), "fetch other");
+        assert_cli_success(
+            &run_libra_command(&["config", "branch.main.remote", "origin"], lp),
+            "branch.main.remote=origin",
+        );
+        assert_cli_success(
+            &run_libra_command(&["config", "branch.main.merge", "refs/heads/main"], lp),
+            "branch.main.merge=refs/heads/main",
+        );
+        (local, origin, other)
+    };
+
+    // AC1: custom `remote.origin.push=refs/heads/main:refs/heads/published`
+    {
+        let (local, _origin, _other) = build_fp();
+        let lp = local.path();
+        assert_cli_success(
+            &run_libra_command(
+                &[
+                    "config",
+                    "remote.origin.push",
+                    "refs/heads/main:refs/heads/published",
+                ],
+                lp,
+            ),
+            "AC1 set remote.origin.push",
+        );
+        let out = run_libra_command(
+            &[
+                "for-each-ref",
+                "--format=%(refname:short) %(push)",
+                "refs/heads/main",
+            ],
+            lp,
+        );
+        assert_cli_success(&out, "AC1 for-each-ref");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "main refs/remotes/origin/published\n"
+        );
+    }
+
+    // AC2: `branch.main.pushRemote=other` with unset `push.default` (simple triangular failure) -> empty `%(push)`
+    {
+        let (local, _origin, _other) = build_fp();
+        let lp = local.path();
+        assert_cli_success(
+            &run_libra_command(&["config", "branch.main.pushRemote", "other"], lp),
+            "AC2 set branch.main.pushRemote=other",
+        );
+        let out = run_libra_command(
+            &[
+                "for-each-ref",
+                "--format=%(refname:short) %(push)",
+                "refs/heads/main",
+            ],
+            lp,
+        );
+        assert_cli_success(&out, "AC2 for-each-ref");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "main \n");
+    }
+
+    // AC3: `push.default=bogus` propagates a non-zero error mentioning `push.default`
+    {
+        let (local, _origin, _other) = build_fp();
+        let lp = local.path();
+        assert_cli_success(
+            &run_libra_command(&["config", "push.default", "bogus"], lp),
+            "AC3 set push.default=bogus",
+        );
+        let out = run_libra_command(&["for-each-ref", "--format=%(push)", "refs/heads/main"], lp);
+        assert!(
+            !out.status.success(),
+            "AC3 malformed push.default must fail"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("push.default"),
+            "AC3 stderr must mention push.default, got:\n{stderr}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -1291,9 +1485,11 @@ async fn test_for_each_ref_sort_creatordate_uses_tagger_date_for_annotated_tags(
 async fn test_for_each_ref_sort_peels_nested_annotated_tags() {
     use libra::{
         command::for_each_ref::MAX_TAG_PEEL_DEPTH,
-        internal::{db::get_db_conn_instance, model::reference},
+        storage::{
+            git_store::{RefKey, RefTarget},
+            runtime::open_git_store_read_write,
+        },
     };
-    use sea_orm::{ActiveModelTrait, Set};
 
     let temp = tempdir().unwrap();
     test::setup_with_new_libra_in(temp.path()).await;
@@ -1366,16 +1562,20 @@ async fn test_for_each_ref_sort_peels_nested_annotated_tags() {
     }
     // `target` is the outermost tag; peeling it requires MAX_TAG_PEEL_DEPTH
     // dereferences to reach c1.
-    let db = get_db_conn_instance().await;
-    reference::ActiveModel {
-        name: Set(Some("refs/tags/outer".to_string())),
-        kind: Set(reference::ConfigKind::Tag),
-        commit: Set(Some(target.to_string())),
-        ..Default::default()
-    }
-    .insert(&db)
-    .await
-    .expect("register refs/tags/outer");
+    let store = open_git_store_read_write(&p.join(".libra"))
+        .await
+        .expect("open git store");
+    store
+        .update_ref_cas(
+            &RefKey::Tag {
+                name: "refs/tags/outer".to_string(),
+            },
+            None,
+            Some(&RefTarget::Direct(target.to_string())),
+            &[],
+        )
+        .await
+        .expect("register refs/tags/outer");
 
     let order = |args: &[&str]| -> Vec<String> {
         let mut full = vec!["for-each-ref", "--format=%(refname:short)"];
@@ -1777,8 +1977,10 @@ fn test_for_each_ref_deref_objecttype_and_objectsize_atoms() {
 #[tokio::test]
 #[serial(hash_kind, cwd)]
 async fn test_for_each_ref_deref_size_errors_on_broken_tag_chain() {
-    use libra::internal::{db::get_db_conn_instance, model::reference};
-    use sea_orm::{ActiveModelTrait, Set};
+    use libra::storage::{
+        git_store::{RefKey, RefTarget},
+        runtime::open_git_store_read_write,
+    };
 
     let temp = tempdir().unwrap();
     test::setup_with_new_libra_in(temp.path()).await;
@@ -1843,16 +2045,20 @@ async fn test_for_each_ref_deref_size_errors_on_broken_tag_chain() {
     );
     save_object(&outer, &outer.id).expect("save outer tag");
 
-    let db = get_db_conn_instance().await;
-    reference::ActiveModel {
-        name: Set(Some("refs/tags/outer".to_string())),
-        kind: Set(reference::ConfigKind::Tag),
-        commit: Set(Some(outer.id.to_string())),
-        ..Default::default()
-    }
-    .insert(&db)
-    .await
-    .expect("register refs/tags/outer");
+    let store = open_git_store_read_write(&p.join(".libra"))
+        .await
+        .expect("open git store");
+    store
+        .update_ref_cas(
+            &RefKey::Tag {
+                name: "refs/tags/outer".to_string(),
+            },
+            None,
+            Some(&RefTarget::Direct(outer.id.to_string())),
+            &[],
+        )
+        .await
+        .expect("register refs/tags/outer");
 
     // Remove the intermediate tag object: outer still loads (so the ref lists as
     // a tag), but peeling it must read `inner`, which is now gone.
@@ -2922,5 +3128,1985 @@ async fn test_for_each_ref_worktreepath_across_worktrees() {
         s.lines()
             .any(|l| l == format!("refs/heads/main|{main_path}")),
         "main reports the main worktree path: {s:?}"
+    );
+}
+
+// issues/541 URM-04: a corrupt cached remote HEAD is a contextual error, not a panic.
+#[cfg(feature = "storage-sqlite")]
+#[test]
+fn urm04_corrupt_remote_head_error() {
+    use sea_orm::{ConnectionTrait, Database, Statement};
+
+    let repo = tempdir().unwrap();
+    let p = repo.path();
+    let env = [("LIBRA_STORAGE_BACKEND", "sqlite")];
+    assert_cli_success(
+        &run_libra_command_with_env(&["init", "--vault=false"], p, &env),
+        "init",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["config", "user.name", "A U Thor"], p, &env),
+        "name",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["config", "user.email", "a@b.c"], p, &env),
+        "email",
+    );
+    fs::write(p.join("a.txt"), "a\n").unwrap();
+    assert_cli_success(
+        &run_libra_command_with_env(&["add", "a.txt"], p, &env),
+        "add",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["commit", "-m", "c"], p, &env),
+        "commit",
+    );
+    let oid = String::from_utf8_lossy(
+        &run_libra_command_with_env(&["rev-parse", "HEAD"], p, &env).stdout,
+    )
+    .trim()
+    .to_string();
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["remote", "add", "origin", "https://example.com/r.git"],
+            p,
+            &env,
+        ),
+        "remote add",
+    );
+
+    let run_sql = |sql: &str| {
+        let url = format!(
+            "sqlite://{}?mode=rw",
+            p.join(".libra").join("libra.db").display()
+        );
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let mut opts = sea_orm::ConnectOptions::new(url);
+            opts.sqlx_logging(false);
+            let db = Database::connect(opts).await.expect("connect");
+            db.execute_raw(Statement::from_string(
+                sea_orm::DatabaseBackend::Sqlite,
+                sql.to_string(),
+            ))
+            .await
+            .expect("sql");
+            db.close().await.ok();
+        });
+    };
+    run_sql(&format!(
+        "INSERT INTO reference (`name`, `kind`, `commit`, `remote`) VALUES ('main', 'Branch', '{oid}', 'origin')"
+    ));
+    run_sql(
+        "INSERT INTO reference (`name`, `kind`, `commit`, `remote`) VALUES ('main', 'Head', NULL, 'origin')",
+    );
+
+    let normal = run_libra_command_with_env(&["for-each-ref", "--remotes"], p, &env);
+    assert_cli_success(&normal, "normal symbolic remote HEAD");
+    assert!(String::from_utf8_lossy(&normal.stdout).contains("refs/remotes/origin/HEAD"));
+
+    run_sql(
+        "UPDATE reference SET `name` = NULL, `commit` = 'not-an-oid' WHERE `kind` = 'Head' AND `remote` = 'origin'",
+    );
+    let corrupt = run_libra_command_with_env(&["for-each-ref", "--remotes"], p, &env);
+    assert!(!corrupt.status.success(), "corrupt remote HEAD must fail");
+    let stderr = String::from_utf8_lossy(&corrupt.stderr);
+    assert!(!stderr.contains("panicked"), "{stderr}");
+    assert!(stderr.contains("remote HEAD"), "{stderr}");
+
+    run_sql("DELETE FROM reference WHERE `kind` = 'Head' AND `remote` = 'origin'");
+    let missing = run_libra_command_with_env(&["for-each-ref", "--remotes"], p, &env);
+    assert_cli_success(&missing, "missing remote HEAD");
+    assert!(!String::from_utf8_lossy(&missing.stdout).contains("refs/remotes/origin/HEAD"));
+}
+
+// ===========================================================================
+// Issue #553 F553-05 & F553-01: `--start-after` cursor conflicts & pagination
+// ===========================================================================
+
+fn f553_setup_cursor_repo() -> tempfile::TempDir {
+    let dir = tempdir().expect("create f553 tempdir");
+    let p = dir.path();
+    init_repo_via_cli(p);
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "F553 Tester"], p),
+        "config name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "f553@example.com"], p),
+        "config email",
+    );
+    fs::write(p.join("a.txt"), "hello\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], p), "add");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "initial", "--no-verify"], p),
+        "commit",
+    );
+    for br in [
+        "alpha",
+        "beta",
+        "dir-other",
+        "dir/a",
+        "dir/b",
+        "dir2",
+        "gamma",
+    ] {
+        assert_cli_success(
+            &run_libra_command(&["branch", br], p),
+            &format!("branch {br}"),
+        );
+    }
+    assert_cli_success(&run_libra_command(&["tag", "v1"], p), "tag v1");
+    dir
+}
+
+#[test]
+fn issue_553_cursor_conflicts() {
+    let repo = f553_setup_cursor_repo();
+    let p = repo.path();
+
+    // 1. `--start-after` with positional `<pattern>` -> exit 128, Git-aligned diagnostic, empty stdout.
+    let pat = run_libra_command(
+        &[
+            "for-each-ref",
+            "--start-after=refs/heads/alpha",
+            "refs/heads/",
+        ],
+        p,
+    );
+    assert_eq!(
+        pat.status.code(),
+        Some(128),
+        "pattern conflict must exit 128"
+    );
+    assert!(
+        pat.stdout.is_empty(),
+        "pattern conflict must emit empty stdout, got: {}",
+        String::from_utf8_lossy(&pat.stdout)
+    );
+    let pat_err = String::from_utf8_lossy(&pat.stderr);
+    assert!(
+        pat_err.contains("cannot use --start-after with patterns"),
+        "expected pattern conflict diagnostic, got: {pat_err}"
+    );
+
+    // 2. `--start-after` with `--sort` (even `--sort=refname` and `--sort=-refname`) -> exit 128,
+    // Git-aligned diagnostic, empty stdout.
+    for sort_arg in ["--sort=refname", "--sort=-refname", "--sort=committerdate"] {
+        let sorted = run_libra_command(
+            &["for-each-ref", "--start-after=refs/heads/alpha", sort_arg],
+            p,
+        );
+        assert_eq!(
+            sorted.status.code(),
+            Some(128),
+            "sort conflict ({sort_arg}) must exit 128"
+        );
+        assert!(
+            sorted.stdout.is_empty(),
+            "sort conflict ({sort_arg}) must emit empty stdout, got: {}",
+            String::from_utf8_lossy(&sorted.stdout)
+        );
+        let sort_err = String::from_utf8_lossy(&sorted.stderr);
+        assert!(
+            sort_err.contains("cannot use --start-after with custom sort options"),
+            "expected sort conflict diagnostic for {sort_arg}, got: {sort_err}"
+        );
+    }
+
+    // 3. Conflicts also fail cleanly with empty stdout under `--json` / `--machine`.
+    for mode in ["--json", "--machine"] {
+        let out = run_libra_command(
+            &[
+                mode,
+                "for-each-ref",
+                "--start-after=refs/heads/alpha",
+                "refs/heads/",
+            ],
+            p,
+        );
+        assert_eq!(out.status.code(), Some(128));
+        assert!(out.stdout.is_empty());
+    }
+}
+
+#[test]
+fn issue_553_cursor_matrix() {
+    let repo = f553_setup_cursor_repo();
+    let p = repo.path();
+
+    let lines = |args: &[&str]| -> Vec<String> {
+        let out = run_libra_command(args, p);
+        assert_cli_success(&out, &format!("for-each-ref {args:?}"));
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::to_string)
+            .collect()
+    };
+
+    let all_refs = lines(&["for-each-ref", "--format=%(refname)"]);
+    let expected_all = vec![
+        "refs/heads/alpha",
+        "refs/heads/beta",
+        "refs/heads/dir-other",
+        "refs/heads/dir/a",
+        "refs/heads/dir/b",
+        "refs/heads/dir2",
+        "refs/heads/gamma",
+        "refs/heads/main",
+        "refs/tags/v1",
+    ];
+    assert_eq!(all_refs, expected_all);
+
+    // AC1: empty cursor returns full sorted refname list.
+    assert_eq!(
+        lines(&["for-each-ref", "--format=%(refname)", "--start-after="]),
+        expected_all
+    );
+
+    // AC2: existing marker skips itself and all earlier refs.
+    assert_eq!(
+        lines(&[
+            "for-each-ref",
+            "--format=%(refname)",
+            "--start-after=refs/heads/alpha"
+        ]),
+        vec![
+            "refs/heads/beta",
+            "refs/heads/dir-other",
+            "refs/heads/dir/a",
+            "refs/heads/dir/b",
+            "refs/heads/dir2",
+            "refs/heads/gamma",
+            "refs/heads/main",
+            "refs/tags/v1",
+        ]
+    );
+
+    // AC3: nonexistent partial-name marker resumes at the first ref strictly greater.
+    assert_eq!(
+        lines(&[
+            "for-each-ref",
+            "--format=%(refname)",
+            "--start-after=refs/heads/al"
+        ]),
+        expected_all
+    );
+
+    // AC4: directory-boundary markers (`refs/heads/dir` vs `refs/heads/dir/`):
+    // ASCII `'-'` (45) < `'/'` (47) < `'2'` (50).
+    assert_eq!(
+        lines(&[
+            "for-each-ref",
+            "--format=%(refname)",
+            "--start-after=refs/heads/dir"
+        ]),
+        vec![
+            "refs/heads/dir-other",
+            "refs/heads/dir/a",
+            "refs/heads/dir/b",
+            "refs/heads/dir2",
+            "refs/heads/gamma",
+            "refs/heads/main",
+            "refs/tags/v1",
+        ]
+    );
+    assert_eq!(
+        lines(&[
+            "for-each-ref",
+            "--format=%(refname)",
+            "--start-after=refs/heads/dir/"
+        ]),
+        vec![
+            "refs/heads/dir/a",
+            "refs/heads/dir/b",
+            "refs/heads/dir2",
+            "refs/heads/gamma",
+            "refs/heads/main",
+            "refs/tags/v1",
+        ]
+    );
+
+    // AC5: `--exclude` combined with `--start-after`.
+    assert_eq!(
+        lines(&[
+            "for-each-ref",
+            "--format=%(refname)",
+            "--start-after=refs/heads/alpha",
+            "--exclude=refs/heads/dir"
+        ]),
+        vec![
+            "refs/heads/beta",
+            "refs/heads/gamma",
+            "refs/heads/main",
+            "refs/tags/v1",
+        ]
+    );
+    assert_eq!(
+        lines(&[
+            "for-each-ref",
+            "--format=%(refname)",
+            "--start-after=refs/heads/alpha",
+            "--exclude=refs/heads/beta"
+        ]),
+        vec![
+            "refs/heads/dir-other",
+            "refs/heads/dir/a",
+            "refs/heads/dir/b",
+            "refs/heads/dir2",
+            "refs/heads/gamma",
+            "refs/heads/main",
+            "refs/tags/v1",
+        ]
+    );
+
+    // AC6: `--count` combined with `--start-after` (and `--exclude`).
+    assert_eq!(
+        lines(&[
+            "for-each-ref",
+            "--format=%(refname)",
+            "--start-after=refs/heads/alpha",
+            "--exclude=refs/heads/dir",
+            "--count=2"
+        ]),
+        vec!["refs/heads/beta", "refs/heads/gamma"]
+    );
+
+    // AC7: `--json` returns cursor-filtered refs.
+    let json_out = run_libra_command(
+        &["--json", "for-each-ref", "--start-after=refs/heads/gamma"],
+        p,
+    );
+    assert_cli_success(&json_out, "AC7 --json --start-after");
+    let json_val: serde_json::Value =
+        serde_json::from_slice(&json_out.stdout).expect("parse --json output");
+    let json_refs: Vec<String> = json_val["data"]
+        .as_array()
+        .expect("data array")
+        .iter()
+        .map(|item| item["refname"].as_str().expect("refname").to_string())
+        .collect();
+    assert_eq!(json_refs, vec!["refs/heads/main", "refs/tags/v1"]);
+
+    // AC8: `--machine` returns cursor-filtered refs.
+    let machine_out = run_libra_command(
+        &[
+            "--machine",
+            "for-each-ref",
+            "--start-after=refs/heads/gamma",
+        ],
+        p,
+    );
+    assert_cli_success(&machine_out, "AC8 --machine --start-after");
+    let machine_stdout = String::from_utf8_lossy(&machine_out.stdout);
+    let machine_line = machine_stdout
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .expect("non-empty machine output");
+    let machine_val: serde_json::Value =
+        serde_json::from_str(machine_line).expect("parse --machine NDJSON");
+    let machine_refs: Vec<String> = machine_val["data"]
+        .as_array()
+        .expect("machine data array")
+        .iter()
+        .map(|item| item["refname"].as_str().expect("refname").to_string())
+        .collect();
+    assert_eq!(machine_refs, vec!["refs/heads/main", "refs/tags/v1"]);
+}
+
+fn f553_setup_contents_lines_repo() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().expect("create f553 contents:lines repo");
+    let p = dir.path();
+    init_repo_via_cli(p);
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Lines Tester"], p),
+        "config user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "lines@example.com"], p),
+        "config user.email",
+    );
+
+    // Multi-line commit on `multi`
+    fs::write(p.join("a.txt"), "one\n").expect("write a.txt");
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], p), "add a.txt");
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "commit",
+                "-m",
+                "line1\nline2\n\nline4\nline5",
+                "--no-verify",
+            ],
+            p,
+        ),
+        "commit multiline",
+    );
+    assert_cli_success(&run_libra_command(&["branch", "multi"], p), "branch multi");
+
+    // Annotated tag with multi-line tag message
+    assert_cli_success(
+        &run_libra_command(&["tag", "-a", "-m", "tag1\ntag2\ntag3", "ann"], p),
+        "annotated tag ann",
+    );
+
+    // Empty-message commit on `empty-msg`
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-b", "empty-msg"], p),
+        "checkout empty-msg",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "commit",
+                "--allow-empty",
+                "--allow-empty-message",
+                "-m",
+                "",
+                "--no-verify",
+            ],
+            p,
+        ),
+        "commit empty message",
+    );
+
+    dir
+}
+
+#[test]
+fn issue_553_contents_lines_matrix() {
+    let repo = f553_setup_contents_lines_repo();
+    let p = repo.path();
+
+    let run_fmt = |fmt: &str, pattern: &str| -> String {
+        let out = run_libra_command(&["for-each-ref", &format!("--format={fmt}"), pattern], p);
+        assert_cli_success(&out, &format!("for-each-ref --format={fmt} {pattern}"));
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+
+    // AC1: N=0 emits empty string.
+    assert_eq!(run_fmt("[%(contents:lines=0)]", "refs/heads/multi"), "[]\n");
+
+    // AC2: N=1 emits first line only.
+    assert_eq!(
+        run_fmt("[%(contents:lines=1)]", "refs/heads/multi"),
+        "[line1]\n"
+    );
+
+    // AC3: N=+1 accepted (exit 0) and matches N=1.
+    assert_eq!(
+        run_fmt("[%(contents:lines=+1)]", "refs/heads/multi"),
+        "[line1]\n"
+    );
+
+    // AC4: N= 1 (leading whitespace) accepted (exit 0) and matches N=1.
+    assert_eq!(
+        run_fmt("[%(contents:lines= 1)]", "refs/heads/multi"),
+        "[line1]\n"
+    );
+
+    // AC5: N=99999 emits all lines with 4-space continuation indentation.
+    assert_eq!(
+        run_fmt("[%(contents:lines=99999)]", "refs/heads/multi"),
+        "[line1\n    line2\n    \n    line4\n    line5]\n"
+    );
+
+    // AC6: N=4294967295 (u32::MAX) accepted (exit 0) and matches Git's empty output.
+    assert_eq!(
+        run_fmt("[%(contents:lines=4294967295)]", "refs/heads/multi"),
+        "[]\n"
+    );
+
+    // AC7: Empty commit message emits empty string.
+    assert_eq!(
+        run_fmt("[%(contents:lines=1)]", "refs/heads/empty-msg"),
+        "[]\n"
+    );
+    assert_eq!(
+        run_fmt("[%(contents:lines=99999)]", "refs/heads/empty-msg"),
+        "[]\n"
+    );
+
+    // AC8: Annotated tag message matches Git for N=0, 1, 2, 99999, 4294967295.
+    assert_eq!(run_fmt("[%(contents:lines=0)]", "refs/tags/ann"), "[]\n");
+    assert_eq!(
+        run_fmt("[%(contents:lines=1)]", "refs/tags/ann"),
+        "[tag1]\n"
+    );
+    assert_eq!(
+        run_fmt("[%(contents:lines=2)]", "refs/tags/ann"),
+        "[tag1\n    tag2]\n"
+    );
+    assert_eq!(
+        run_fmt("[%(contents:lines=99999)]", "refs/tags/ann"),
+        "[tag1\n    tag2\n    tag3]\n"
+    );
+    assert_eq!(
+        run_fmt("[%(contents:lines=4294967295)]", "refs/tags/ann"),
+        "[]\n"
+    );
+}
+
+#[test]
+fn issue_553_contents_lines_invalid() {
+    let repo = f553_setup_contents_lines_repo();
+    let p = repo.path();
+
+    let invalid_cases = ["", "-1", "abc", "4294967296"];
+
+    // AC1–AC4: With matching refs, invalid N fails before output with exit 128 and Git-aligned message.
+    for raw in invalid_cases {
+        let out = run_libra_command(
+            &[
+                "for-each-ref",
+                &format!("--format=%(refname) %(contents:lines={raw})"),
+                "refs/heads/multi",
+            ],
+            p,
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(128),
+            "with refs, lines={raw:?} must exit 128, stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            out.stdout.is_empty(),
+            "with refs, lines={raw:?} must emit empty stdout, got: {:?}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(&format!("positive value expected contents:lines={raw}")),
+            "with refs, unexpected stderr for lines={raw:?}: {stderr}"
+        );
+    }
+
+    // AC5–AC8: With zero matching refs, invalid N still fails before output with exit 128.
+    for raw in invalid_cases {
+        let out = run_libra_command(
+            &[
+                "for-each-ref",
+                &format!("--format=%(contents:lines={raw})"),
+                "refs/heads/does-not-exist",
+            ],
+            p,
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(128),
+            "zero refs, lines={raw:?} must exit 128, stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            out.stdout.is_empty(),
+            "zero refs, lines={raw:?} must emit empty stdout, got: {:?}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(&format!("positive value expected contents:lines={raw}")),
+            "zero refs, unexpected stderr for lines={raw:?}: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn issue_553_contents_lines_whitespace() {
+    let repo = f553_setup_contents_lines_repo();
+    let p = repo.path();
+
+    // AC1: With matching refs, trailing whitespace `lines=1 ` is rejected before output (exit 128).
+    let out_with_refs = run_libra_command(
+        &[
+            "for-each-ref",
+            "--format=%(refname) %(contents:lines=1 )",
+            "refs/heads/multi",
+        ],
+        p,
+    );
+    let stderr_with = String::from_utf8_lossy(&out_with_refs.stderr);
+    assert_eq!(
+        out_with_refs.status.code(),
+        Some(128),
+        "with refs, trailing whitespace must exit 128, stderr={stderr_with}"
+    );
+    assert!(
+        out_with_refs.stdout.is_empty(),
+        "with refs, trailing whitespace must emit zero stdout, got: {:?}",
+        String::from_utf8_lossy(&out_with_refs.stdout)
+    );
+    assert!(
+        stderr_with.lines().next() == Some("fatal: positive value expected contents:lines=1 "),
+        "with refs, unexpected first stderr line: {stderr_with}"
+    );
+    assert!(
+        stderr_with.contains("Error-Code: LBR-CLI-002"),
+        "with refs, expected LBR-CLI-002: {stderr_with}"
+    );
+
+    // AC2: With zero matching refs, trailing whitespace `lines=1 ` is still rejected before output (exit 128).
+    let out_zero_refs = run_libra_command(
+        &[
+            "for-each-ref",
+            "--format=%(contents:lines=1 )",
+            "refs/heads/does-not-exist",
+        ],
+        p,
+    );
+    let stderr_zero = String::from_utf8_lossy(&out_zero_refs.stderr);
+    assert_eq!(
+        out_zero_refs.status.code(),
+        Some(128),
+        "zero refs, trailing whitespace must exit 128, stderr={stderr_zero}"
+    );
+    assert!(
+        out_zero_refs.stdout.is_empty(),
+        "zero refs, trailing whitespace must emit zero stdout, got: {:?}",
+        String::from_utf8_lossy(&out_zero_refs.stdout)
+    );
+    assert!(
+        stderr_zero.lines().next() == Some("fatal: positive value expected contents:lines=1 "),
+        "zero refs, unexpected first stderr line: {stderr_zero}"
+    );
+    assert!(
+        stderr_zero.contains("Error-Code: LBR-CLI-002"),
+        "zero refs, expected LBR-CLI-002: {stderr_zero}"
+    );
+}
+
+#[test]
+fn issue_553_contents_edges() {
+    let repo = f553_setup_contents_lines_repo();
+    let p = repo.path();
+
+    // Retrieve tree OID from HEAD so we can craft exact raw commit & tag objects
+    // with hash-object (bypassing commit message cleanup).
+    let tree_out = run_libra_command(&["rev-parse", "HEAD^{tree}"], p);
+    assert_cli_success(&tree_out, "rev-parse HEAD^{tree}");
+    let tree = String::from_utf8_lossy(&tree_out.stdout).trim().to_string();
+
+    let make_raw_commit = |branch: &str, msg: &str| -> String {
+        let raw = format!(
+            "tree {tree}\nauthor Test <test@example.com> 1700000000 +0000\ncommitter Test <test@example.com> 1700000000 +0000\n\n{msg}"
+        );
+        let ho = run_libra_command_with_stdin(
+            &["hash-object", "-t", "commit", "-w", "--stdin"],
+            p,
+            &raw,
+        );
+        assert_cli_success(&ho, &format!("hash-object commit for {branch}"));
+        let oid = String::from_utf8_lossy(&ho.stdout).trim().to_string();
+        assert_cli_success(
+            &run_libra_command(&["branch", branch, &oid], p),
+            &format!("create branch {branch}"),
+        );
+        oid
+    };
+
+    // 1. Message with leading, consecutive internal, and trailing blank lines.
+    make_raw_commit("blanks", "\n\nline1\n\n\nline4\n\n");
+    // 2. Message with NO trailing LF.
+    let nolf_oid = make_raw_commit("nolf", "no-lf-1\nno-lf-2");
+
+    // 3. Annotated tag containing an armored PGP signature block.
+    let raw_signed_tag = format!(
+        "object {nolf_oid}\ntype commit\ntag sigtag\ntagger Test <test@example.com> 1700000000 +0000\n\nsig-subj\n\nsig-body\n-----BEGIN PGP SIGNATURE-----\niQEzBAABCAAdFiEEtest\n-----END PGP SIGNATURE-----\n"
+    );
+    let tag_ho = run_libra_command_with_stdin(
+        &["hash-object", "-t", "tag", "-w", "--stdin"],
+        p,
+        &raw_signed_tag,
+    );
+    assert_cli_success(&tag_ho, "hash-object signed tag");
+    let sig_tag_oid = String::from_utf8_lossy(&tag_ho.stdout).trim().to_string();
+    assert_cli_success(
+        &run_libra_command(&["tag", "sigtag", &sig_tag_oid], p),
+        "create ref refs/tags/sigtag",
+    );
+
+    let run_fmt = |extra: &[&str], fmt: &str, pattern: &str| -> String {
+        let mut argv = vec!["for-each-ref"];
+        argv.extend_from_slice(extra);
+        let fmt_arg = format!("--format={fmt}");
+        argv.push(&fmt_arg);
+        argv.push(pattern);
+        let out = run_libra_command(&argv, p);
+        assert_cli_success(&out, &format!("for-each-ref {extra:?} {fmt} {pattern}"));
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+
+    // AC1: Different N values (`lines=1` and `lines=2`) in the same format each slice independently.
+    assert_eq!(
+        run_fmt(
+            &[],
+            "1:[%(contents:lines=1)]|2:[%(contents:lines=2)]",
+            "refs/heads/multi"
+        ),
+        "1:[line1]|2:[line1\n    line2]\n"
+    );
+
+    // AC2: Blank lines inside & trailing the message match Git byte-for-byte.
+    assert_eq!(
+        run_fmt(
+            &[],
+            "1:[%(contents:lines=1)]|2:[%(contents:lines=2)]|3:[%(contents:lines=3)]|6:[%(contents:lines=6)]",
+            "refs/heads/blanks"
+        ),
+        "1:[line1]|2:[line1\n    ]|3:[line1\n    \n    ]|6:[line1\n    \n    \n    line4\n    ]\n"
+    );
+
+    // AC3: Message without trailing LF matches Git byte-for-byte.
+    assert_eq!(
+        run_fmt(
+            &[],
+            "1:[%(contents:lines=1)]|2:[%(contents:lines=2)]|3:[%(contents:lines=3)]",
+            "refs/heads/nolf"
+        ),
+        "1:[no-lf-1]|2:[no-lf-1\n    no-lf-2]|3:[no-lf-1\n    no-lf-2]\n"
+    );
+
+    // AC4: Signed annotated tag strips signature block for `%(contents:lines=N)` while keeping raw `%(contents)`.
+    assert_eq!(
+        run_fmt(
+            &[],
+            "1:[%(contents:lines=1)]|2:[%(contents:lines=2)]|3:[%(contents:lines=3)]|10:[%(contents:lines=10)]",
+            "refs/tags/sigtag"
+        ),
+        "1:[sig-subj]|2:[sig-subj\n    ]|3:[sig-subj\n    \n    sig-body]|10:[sig-subj\n    \n    sig-body]\n"
+    );
+
+    // AC5: Existing quoting modes (`--shell`) quote `%(contents:lines=N)` identically to Git.
+    assert_eq!(
+        run_fmt(&["--shell"], "x=%(contents:lines=3)", "refs/heads/multi"),
+        "x='line1\n    line2\n    '\n"
+    );
+
+    // AC6: Valid nested format (`%(if)...%(then)%(align:...)%(contents:lines=N)%(end)%(end)`) matches Git.
+    assert_eq!(
+        run_fmt(
+            &[],
+            "%(if)%(contents:lines=1)%(then)%(align:10)%(contents:lines=1)%(end)%(end)",
+            "refs/heads/multi"
+        ),
+        "line1     \n"
+    );
+}
+
+#[test]
+fn f553_lstrip_rstrip_i64_min_no_panic() {
+    let repo = f553_setup_cursor_repo();
+    let p = repo.path();
+
+    let out = run_libra_command(
+        &[
+            "for-each-ref",
+            "--format=%(refname:lstrip=-9223372036854775808)|%(refname:rstrip=-9223372036854775808)|%(refname:lstrip=9223372036854775807)|%(refname:rstrip=9223372036854775807)",
+            "refs/heads/dir/a",
+        ],
+        p,
+    );
+    assert_cli_success(&out, "for-each-ref lstrip/rstrip i64 extremes");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "refs/heads/dir/a|refs/heads/dir/a||\n"
+    );
+}
+
+#[test]
+fn issue_553_if_validation_matrix() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+    assert_cli_success(&run_libra_command(&["branch", "other"], p), "branch other");
+
+    let empty_repo = tempdir().unwrap();
+    init_repo_via_cli(empty_repo.path());
+
+    let assert_dup_then_rejected = |label: &str, args: &[&str], cwd: &Path| {
+        let out = run_libra_command(args, cwd);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            out.status.code(),
+            Some(129),
+            "{label}: expected exit 129, stderr={stderr}"
+        );
+        // AC4: No partial stdout on format error.
+        assert!(
+            out.stdout.is_empty(),
+            "{label}: expected 0-byte stdout, got: {:?}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        assert!(
+            stderr.contains("format: %(then) atom used more than once"),
+            "{label}: expected duplicate %(then) diagnostic, stderr={stderr}"
+        );
+        assert!(
+            stderr.contains("Error-Code: LBR-CLI-002"),
+            "{label}: expected LBR-CLI-002, stderr={stderr}"
+        );
+    };
+
+    // AC1: Duplicate `%(then)` rejected when refs exist.
+    assert_dup_then_rejected(
+        "AC1 with refs (false cond)",
+        &["for-each-ref", "--format=%(if) %(then) %(then) %(end)"],
+        p,
+    );
+    assert_dup_then_rejected(
+        "AC1 with refs (true cond)",
+        &[
+            "for-each-ref",
+            "--format=%(refname) %(if)%(refname)%(then)a%(then)b%(end)",
+        ],
+        p,
+    );
+    assert_dup_then_rejected(
+        "AC1 with refs (then after else)",
+        &[
+            "for-each-ref",
+            "--format=%(if)%(refname)%(then)a%(else)%(then)b%(end)",
+        ],
+        p,
+    );
+
+    // AC2: Duplicate `%(then)` rejected when zero refs exist (unborn repo AND non-matching pattern).
+    assert_dup_then_rejected(
+        "AC2 zero refs (unborn)",
+        &["for-each-ref", "--format=%(if) %(then) %(then) %(end)"],
+        empty_repo.path(),
+    );
+    assert_dup_then_rejected(
+        "AC2 zero refs (non-matching pattern)",
+        &[
+            "for-each-ref",
+            "--format=%(if) %(then) %(then) %(end)",
+            "refs/heads/__no_such_ref__",
+        ],
+        p,
+    );
+
+    // AC3: Duplicate `%(then)` inside an unselected branch (both unselected else and unselected then) is rejected before any output.
+    assert_dup_then_rejected(
+        "AC3 unselected else-branch",
+        &[
+            "for-each-ref",
+            "--format=%(refname)%(if)%(refname)%(then)ok%(else)%(if) %(then) %(then) %(end)%(end)",
+        ],
+        p,
+    );
+    assert_dup_then_rejected(
+        "AC3 unselected then-branch",
+        &[
+            "for-each-ref",
+            "--format=%(refname)%(if) %(then)%(if) %(then) %(then) %(end)%(else)ok%(end)",
+        ],
+        p,
+    );
+
+    // AC5: `--json` preserves existing short-circuit contract (ignores `--format`).
+    let json_out = run_libra_command(
+        &[
+            "--json",
+            "for-each-ref",
+            "--format=%(if) %(then) %(then) %(end)",
+        ],
+        p,
+    );
+    assert_cli_success(&json_out, "AC5 --json ignores invalid conditional format");
+    let json_val: serde_json::Value =
+        serde_json::from_slice(&json_out.stdout).expect("parse --json output");
+    assert_eq!(json_val["ok"], true);
+    assert!(
+        json_val["data"].as_array().is_some_and(|a| a.len() >= 2),
+        "expected refs array in --json output: {json_val}"
+    );
+
+    // AC6: `--machine` preserves existing short-circuit contract (ignores `--format`).
+    let machine_out = run_libra_command(
+        &[
+            "--machine",
+            "for-each-ref",
+            "--format=%(if) %(then) %(then) %(end)",
+        ],
+        p,
+    );
+    assert_cli_success(
+        &machine_out,
+        "AC6 --machine ignores invalid conditional format",
+    );
+    let machine_stdout = String::from_utf8_lossy(&machine_out.stdout);
+    assert_eq!(
+        machine_stdout.lines().count(),
+        1,
+        "AC6 --machine must emit single-line JSON: {machine_stdout}"
+    );
+    let machine_val: serde_json::Value =
+        serde_json::from_str(machine_stdout.trim()).expect("parse --machine output");
+    assert_eq!(machine_val["ok"], true);
+
+    // AC7: `--quiet` preserves existing short-circuit contract (ignores `--format`).
+    let quiet_out = run_libra_command(
+        &[
+            "--quiet",
+            "for-each-ref",
+            "--format=%(if) %(then) %(then) %(end)",
+        ],
+        p,
+    );
+    assert_cli_success(&quiet_out, "AC7 --quiet ignores invalid conditional format");
+    assert!(
+        quiet_out.stdout.is_empty(),
+        "AC7 --quiet must emit empty stdout, got: {:?}",
+        String::from_utf8_lossy(&quiet_out.stdout)
+    );
+}
+
+/// BR-20 (plan-20261117-branch.md / #700 2/3): `%(ahead-behind:<committish>)`
+/// prints `<ahead> <behind>` relative to `<committish>`, and rejects missing
+/// targets (`failed to find '<rev>'`) and empty specs
+/// (`expected format: %(ahead-behind:<committish>)`).
+#[test]
+fn ahead_behind_atom() {
+    let temp = tempdir().expect("tempdir");
+    let root = temp.path();
+    assert_cli_success(&run_libra_command(&["init"], root), "init");
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Test User"], root),
+        "config user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "test@example.com"], root),
+        "config user.email",
+    );
+
+    let commit_file = |file: &str, content: &str, msg: &str| {
+        fs::write(root.join(file), content).expect("write file");
+        assert_cli_success(&run_libra_command(&["add", file], root), "add");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", msg, "--no-verify"], root),
+            msg,
+        );
+    };
+
+    // Fixture: main = c1 -> c2 -> c3; other = c1 -> o1 (main is 2 ahead, 1 behind other).
+    commit_file("c1.txt", "c1\n", "c1");
+    assert_cli_success(
+        &run_libra_command(&["branch", "other"], root),
+        "branch other",
+    );
+    commit_file("c2.txt", "c2\n", "c2");
+    commit_file("c3.txt", "c3\n", "c3");
+    assert_cli_success(
+        &run_libra_command(&["switch", "other"], root),
+        "switch other",
+    );
+    commit_file("o1.txt", "o1\n", "o1");
+    assert_cli_success(&run_libra_command(&["switch", "main"], root), "switch main");
+
+    // AC1: `libra for-each-ref --format='%(refname:short) %(ahead-behind:other)' refs/heads`
+    let ac1 = run_libra_command(
+        &[
+            "for-each-ref",
+            "--format=%(refname:short) %(ahead-behind:other)",
+            "refs/heads",
+        ],
+        root,
+    );
+    assert_cli_success(&ac1, "AC1 for-each-ref %(ahead-behind:other)");
+    assert_eq!(
+        String::from_utf8_lossy(&ac1.stdout),
+        "main 2 1\nother 0 0\n",
+        "AC1 stdout mismatch"
+    );
+
+    // AC3: missing target fails with `failed to find 'nope'`.
+    let ac3 = run_libra_command(
+        &[
+            "for-each-ref",
+            "--format=%(ahead-behind:nope)",
+            "refs/heads",
+        ],
+        root,
+    );
+    assert!(!ac3.status.success(), "AC3 expected non-zero exit");
+    let ac3_stderr = String::from_utf8_lossy(&ac3.stderr);
+    assert!(
+        ac3_stderr.contains("failed to find 'nope'"),
+        "AC3 stderr mismatch: {ac3_stderr}"
+    );
+    assert!(
+        ac3.stdout.is_empty(),
+        "AC3 must emit empty stdout on error, got: {:?}",
+        String::from_utf8_lossy(&ac3.stdout)
+    );
+
+    // AC4: empty committish fails with `expected format: %(ahead-behind:<committish>)`.
+    let ac4 = run_libra_command(
+        &["for-each-ref", "--format=%(ahead-behind:)", "refs/heads"],
+        root,
+    );
+    assert!(!ac4.status.success(), "AC4 expected non-zero exit");
+    let ac4_stderr = String::from_utf8_lossy(&ac4.stderr);
+    assert!(
+        ac4_stderr.contains("expected format: %(ahead-behind:<committish>)"),
+        "AC4 stderr mismatch: {ac4_stderr}"
+    );
+    assert!(
+        ac4.stdout.is_empty(),
+        "AC4 must emit empty stdout on error, got: {:?}",
+        String::from_utf8_lossy(&ac4.stdout)
+    );
+}
+
+// issues/541 URM-01: for-each-ref fails closed on remote HEAD SELECT error.
+#[cfg(feature = "storage-sqlite")]
+#[test]
+fn urm01_remote_head_select_failure() {
+    use sea_orm::{ConnectionTrait, Database, Statement};
+
+    let repo = tempdir().expect("tempdir");
+    let p = repo.path();
+    let env = [("LIBRA_STORAGE_BACKEND", "sqlite")];
+    assert_cli_success(
+        &run_libra_command_with_env(&["init", "--vault=false"], p, &env),
+        "init",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["config", "user.name", "A U Thor"], p, &env),
+        "name",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["config", "user.email", "a@b.c"], p, &env),
+        "email",
+    );
+    fs::write(p.join("a.txt"), "a\n").expect("write");
+    assert_cli_success(
+        &run_libra_command_with_env(&["add", "a.txt"], p, &env),
+        "add",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["commit", "-m", "c", "--no-verify"], p, &env),
+        "commit",
+    );
+    let oid = String::from_utf8_lossy(
+        &run_libra_command_with_env(&["rev-parse", "HEAD"], p, &env).stdout,
+    )
+    .trim()
+    .to_string();
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["remote", "add", "origin", "https://example.com/r.git"],
+            p,
+            &env,
+        ),
+        "remote add",
+    );
+
+    let url = format!(
+        "sqlite://{}?mode=rw",
+        p.join(".libra").join("libra.db").display()
+    );
+    let rt = tokio::runtime::Runtime::new().expect("runtime");
+    let (refs_before, reflogs_before) = rt.block_on(async {
+        let mut opts = sea_orm::ConnectOptions::new(url.clone());
+        opts.sqlx_logging(false);
+        let db = Database::connect(opts).await.expect("connect");
+        for sql in [
+            format!(
+                "INSERT INTO reference (`name`, `kind`, `commit`, `remote`) VALUES ('refs/remotes/origin/main', 'Branch', '{oid}', 'origin')"
+            ),
+            "INSERT INTO reference (`name`, `kind`, `commit`, `remote`) VALUES ('main', 'Head', NULL, 'origin')".to_string(),
+            "ALTER TABLE reference RENAME TO reference_backing".to_string(),
+            "CREATE VIEW reference AS \
+             SELECT id, \
+               CASE WHEN kind = 'Head' AND remote IS NOT NULL \
+                 THEN CAST(abs(-9223372036854775808) AS TEXT) \
+                 ELSE name END AS name, \
+               kind, \"commit\", remote, worktree_id \
+             FROM reference_backing"
+                .to_string(),
+        ] {
+            db.execute_raw(Statement::from_string(sea_orm::DatabaseBackend::Sqlite, sql))
+                .await
+                .expect("exec fault setup sql");
+        }
+        let refs: i64 = db
+            .query_one_raw(Statement::from_string(
+                sea_orm::DatabaseBackend::Sqlite,
+                "SELECT COUNT(*) FROM reference_backing".to_string(),
+            ))
+            .await
+            .expect("count refs")
+            .expect("row")
+            .try_get_by_index(0)
+            .expect("i64");
+        let logs: i64 = db
+            .query_one_raw(Statement::from_string(
+                sea_orm::DatabaseBackend::Sqlite,
+                "SELECT COUNT(*) FROM reflog".to_string(),
+            ))
+            .await
+            .expect("count reflog")
+            .expect("row")
+            .try_get_by_index(0)
+            .expect("i64");
+        db.close().await.ok();
+        (refs, logs)
+    });
+
+    let out = run_libra_command_with_env(&["for-each-ref", "--remotes"], p, &env);
+    assert!(
+        !out.status.success(),
+        "for-each-ref must fail on remote HEAD SELECT error; stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!stderr.contains("panicked"), "must not panic: {stderr}");
+    assert!(
+        stderr.contains("remote HEAD"),
+        "expected remote HEAD diagnostic: {stderr}"
+    );
+
+    let (refs_after, reflogs_after) = rt.block_on(async {
+        let mut opts = sea_orm::ConnectOptions::new(url);
+        opts.sqlx_logging(false);
+        let db = Database::connect(opts).await.expect("connect");
+        let refs: i64 = db
+            .query_one_raw(Statement::from_string(
+                sea_orm::DatabaseBackend::Sqlite,
+                "SELECT COUNT(*) FROM reference_backing".to_string(),
+            ))
+            .await
+            .expect("count refs")
+            .expect("row")
+            .try_get_by_index(0)
+            .expect("i64");
+        let logs: i64 = db
+            .query_one_raw(Statement::from_string(
+                sea_orm::DatabaseBackend::Sqlite,
+                "SELECT COUNT(*) FROM reflog".to_string(),
+            ))
+            .await
+            .expect("count reflog")
+            .expect("row")
+            .try_get_by_index(0)
+            .expect("i64");
+        db.close().await.ok();
+        (refs, logs)
+    });
+    assert_eq!(refs_after, refs_before, "refs unchanged");
+    assert_eq!(reflogs_after, reflogs_before, "reflog unchanged");
+}
+
+/// RBT-10 (#699): `%(type)` format atom and `--sort=[-]type` parity with Git
+/// `ref-filter.c` (`""` for non-tag objects, tag header target type for
+/// annotated tags, ascending refname tie-breaking even under `-type`).
+#[test]
+fn for_each_ref_type_atom_and_sort_type() {
+    let temp = tempdir().expect("tempdir");
+    let root = temp.path();
+    assert_cli_success(&run_libra_command(&["init"], root), "init");
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Test User"], root),
+        "config user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "test@example.com"], root),
+        "config user.email",
+    );
+
+    fs::write(root.join("a.txt"), "hello\n").expect("write a.txt");
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], root), "add a.txt");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "init", "--no-verify"], root),
+        "commit init",
+    );
+    assert_cli_success(&run_libra_command(&["branch", "beta"], root), "branch beta");
+    assert_cli_success(&run_libra_command(&["tag", "lw-commit"], root), "lw-commit");
+    assert_cli_success(
+        &run_libra_command(&["tag", "-a", "-m", "ann commit", "ann-commit"], root),
+        "ann-commit",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["tag", "-a", "-m", "ann tree", "ann-tree", "HEAD^{tree}"],
+            root,
+        ),
+        "ann-tree",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["tag", "-a", "-m", "ann blob", "ann-blob", "HEAD:a.txt"],
+            root,
+        ),
+        "ann-blob",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["tag", "-a", "-m", "nested tag", "ann-tag", "ann-commit"],
+            root,
+        ),
+        "ann-tag",
+    );
+
+    let fmt = run_libra_command(
+        &["for-each-ref", "--format=%(refname)|%(objecttype)|%(type)"],
+        root,
+    );
+    assert_cli_success(&fmt, "for-each-ref %(type)");
+    assert_eq!(
+        String::from_utf8_lossy(&fmt.stdout),
+        "refs/heads/beta|commit|\n\
+         refs/heads/main|commit|\n\
+         refs/tags/ann-blob|tag|blob\n\
+         refs/tags/ann-commit|tag|commit\n\
+         refs/tags/ann-tag|tag|tag\n\
+         refs/tags/ann-tree|tag|tree\n\
+         refs/tags/lw-commit|commit|\n",
+        "%(type) output mismatch"
+    );
+
+    let asc = run_libra_command(
+        &["for-each-ref", "--sort=type", "--format=%(refname)|%(type)"],
+        root,
+    );
+    assert_cli_success(&asc, "for-each-ref --sort=type");
+    assert_eq!(
+        String::from_utf8_lossy(&asc.stdout),
+        "refs/heads/beta|\n\
+         refs/heads/main|\n\
+         refs/tags/lw-commit|\n\
+         refs/tags/ann-blob|blob\n\
+         refs/tags/ann-commit|commit\n\
+         refs/tags/ann-tag|tag\n\
+         refs/tags/ann-tree|tree\n",
+        "--sort=type output mismatch"
+    );
+
+    let desc = run_libra_command(
+        &[
+            "for-each-ref",
+            "--sort=-type",
+            "--format=%(refname)|%(type)",
+        ],
+        root,
+    );
+    assert_cli_success(&desc, "for-each-ref --sort=-type");
+    assert_eq!(
+        String::from_utf8_lossy(&desc.stdout),
+        "refs/tags/ann-tree|tree\n\
+         refs/tags/ann-tag|tag\n\
+         refs/tags/ann-commit|commit\n\
+         refs/tags/ann-blob|blob\n\
+         refs/heads/beta|\n\
+         refs/heads/main|\n\
+         refs/tags/lw-commit|\n",
+        "--sort=-type output mismatch (equal keys must tie-break ascending by refname)"
+    );
+}
+
+// ===========================================================================
+// RBT-03 (#553): arbitrary refs/* namespaces (`refs/odd/*`), unconfigured
+// remotes, resolved `refs/*` symrefs, and upstream `t6302 #48..62`
+// (`TC-3326..3340`) `--start-after` cursor pagination
+// ===========================================================================
+
+#[test]
+fn rbt03_t6302_refs_odd_start_after_matrix_tc3326_to_3340() {
+    let dir = tempfile::tempdir().expect("rbt03 t6302 repo");
+    let p = dir.path();
+    init_repo_via_cli(p);
+    configure_identity_via_cli(p);
+
+    fs::write(p.join("a.txt"), "one\n").expect("write a.txt");
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], p), "add a.txt");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "one", "--no-verify"], p),
+        "commit one",
+    );
+    let head_oid = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+
+    // Seed upstream `t6302` style refs including `refs/odd/spot` via `update-ref --stdin`
+    // (`TC-3339` / `TC-3340`), plus `refs/tags/one`, `refs/tags/two`, and `refs/odd/*` fixtures.
+    let batch = format!(
+        "create refs/odd/spot {head_oid}\n\
+         create refs/tags/one {head_oid}\n\
+         create refs/tags/two {head_oid}\n"
+    );
+    let seed = run_libra_command_with_stdin(&["update-ref", "--stdin"], p, &batch);
+    assert_cli_success(&seed, "seed refs/odd/spot and tags via stdin");
+
+    let fer_lines = |args: &[&str]| -> Vec<String> {
+        let out = run_libra_command(args, p);
+        assert_cli_success(&out, &format!("for-each-ref {args:?}"));
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::to_string)
+            .collect()
+    };
+
+    let full = vec![
+        "refs/heads/main",
+        "refs/odd/spot",
+        "refs/tags/one",
+        "refs/tags/two",
+    ];
+    assert_eq!(fer_lines(&["for-each-ref", "--format=%(refname)"]), full);
+
+    // TC-3326 (#48): empty `--start-after=` returns all refs.
+    assert_eq!(
+        fer_lines(&["for-each-ref", "--format=%(refname)", "--start-after="]),
+        full
+    );
+
+    // TC-3327 (#49): exact match `refs/odd/spot` skips itself and earlier refs.
+    assert_eq!(
+        fer_lines(&[
+            "for-each-ref",
+            "--format=%(refname)",
+            "--start-after=refs/odd/spot"
+        ]),
+        vec!["refs/tags/one", "refs/tags/two"]
+    );
+
+    // TC-3328 (#50): partial prefix `refs/odd/sp` resumes at `refs/odd/spot`.
+    assert_eq!(
+        fer_lines(&[
+            "for-each-ref",
+            "--format=%(refname)",
+            "--start-after=refs/odd/sp"
+        ]),
+        vec!["refs/odd/spot", "refs/tags/one", "refs/tags/two"]
+    );
+
+    // TC-3329 (#51): lexicographical gap `refs/odd/parrot` resumes at `refs/odd/spot`.
+    assert_eq!(
+        fer_lines(&[
+            "for-each-ref",
+            "--format=%(refname)",
+            "--start-after=refs/odd/parrot"
+        ]),
+        vec!["refs/odd/spot", "refs/tags/one", "refs/tags/two"]
+    );
+
+    // TC-3330 (#52): directory prefix without slash `refs/odd`.
+    assert_eq!(
+        fer_lines(&[
+            "for-each-ref",
+            "--format=%(refname)",
+            "--start-after=refs/odd"
+        ]),
+        vec!["refs/odd/spot", "refs/tags/one", "refs/tags/two"]
+    );
+
+    // TC-3331 (#53): directory prefix with trailing slash `refs/odd/`.
+    assert_eq!(
+        fer_lines(&[
+            "for-each-ref",
+            "--format=%(refname)",
+            "--start-after=refs/odd/"
+        ]),
+        vec!["refs/odd/spot", "refs/tags/one", "refs/tags/two"]
+    );
+
+    // TC-3332 (#54): earlier namespace gap `refs/lost`.
+    assert_eq!(
+        fer_lines(&[
+            "for-each-ref",
+            "--format=%(refname)",
+            "--start-after=refs/lost"
+        ]),
+        vec!["refs/odd/spot", "refs/tags/one", "refs/tags/two"]
+    );
+
+    // TC-3333 (#55): suffix extension `refs/odd/spotnew` sorts after `refs/odd/spot`.
+    assert_eq!(
+        fer_lines(&[
+            "for-each-ref",
+            "--format=%(refname)",
+            "--start-after=refs/odd/spotnew"
+        ]),
+        vec!["refs/tags/one", "refs/tags/two"]
+    );
+
+    // TC-3334 (#56): nested child marker `refs/odd/spot/new` sorts after `refs/odd/spot`.
+    assert_eq!(
+        fer_lines(&[
+            "for-each-ref",
+            "--format=%(refname)",
+            "--start-after=refs/odd/spot/new"
+        ]),
+        vec!["refs/tags/one", "refs/tags/two"]
+    );
+
+    // TC-3335 (#57): `--start-after` combined with `--exclude=refs/odd/*` and `--count`.
+    assert_eq!(
+        fer_lines(&[
+            "for-each-ref",
+            "--format=%(refname)",
+            "--start-after=refs/heads/main",
+            "--exclude=refs/odd/*",
+        ]),
+        vec!["refs/tags/one", "refs/tags/two"]
+    );
+    assert_eq!(
+        fer_lines(&[
+            "for-each-ref",
+            "--format=%(refname)",
+            "--start-after=refs/odd/sp",
+            "--count=2",
+        ]),
+        vec!["refs/odd/spot", "refs/tags/one"]
+    );
+
+    // TC-3336 (#58): `--start-after=refs/tags/two` yields empty output (past last ref).
+    assert!(
+        fer_lines(&[
+            "for-each-ref",
+            "--format=%(refname)",
+            "--start-after=refs/tags/two"
+        ])
+        .is_empty()
+    );
+
+    // TC-3337 (#59): `--start-after` with positional `<pattern>` exits 128.
+    let pat_conflict = run_libra_command(
+        &["for-each-ref", "--start-after=refs/odd/spot", "refs/odd/"],
+        p,
+    );
+    assert_eq!(pat_conflict.status.code(), Some(128));
+    assert!(
+        String::from_utf8_lossy(&pat_conflict.stderr)
+            .contains("cannot use --start-after with patterns")
+    );
+
+    // TC-3338 (#60): `--start-after` with `--sort` exits 128.
+    let sort_conflict = run_libra_command(
+        &[
+            "for-each-ref",
+            "--start-after=refs/odd/spot",
+            "--sort=refname",
+        ],
+        p,
+    );
+    assert_eq!(sort_conflict.status.code(), Some(128));
+    assert!(
+        String::from_utf8_lossy(&sort_conflict.stderr)
+            .contains("cannot use --start-after with custom sort options")
+    );
+}
+
+#[test]
+fn rbt03_arbitrary_namespaces_unconfigured_remotes_symrefs_and_scoping() {
+    let dir = tempfile::tempdir().expect("rbt03 namespaces repo");
+    let p = dir.path();
+    init_repo_via_cli(p);
+    configure_identity_via_cli(p);
+
+    fs::write(p.join("blob.txt"), "blob-data\n").expect("write blob.txt");
+    assert_cli_success(&run_libra_command(&["add", "blob.txt"], p), "add blob.txt");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "init", "--no-verify"], p),
+        "commit init",
+    );
+    let head_oid = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+    let tree_oid =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD^{tree}"], p).stdout)
+            .trim()
+            .to_string();
+    let blob_oid =
+        String::from_utf8_lossy(&run_libra_command(&["hash-object", "-w", "blob.txt"], p).stdout)
+            .trim()
+            .to_string();
+
+    // Seed arbitrary namespaces with commit, tree, and blob objects, plus unconfigured remote refs,
+    // a direct detached remote HEAD, and a resolved `refs/*` symbolic ref.
+    assert_cli_success(
+        &run_libra_command(&["update-ref", "refs/odd/commit-ref", &head_oid], p),
+        "refs/odd/commit-ref",
+    );
+    assert_cli_success(
+        &run_libra_command(&["update-ref", "refs/odd/tree-ref", &tree_oid], p),
+        "refs/odd/tree-ref",
+    );
+    assert_cli_success(
+        &run_libra_command(&["update-ref", "refs/odd/blob-ref", &blob_oid], p),
+        "refs/odd/blob-ref",
+    );
+    assert_cli_success(
+        &run_libra_command(&["update-ref", "refs/pull/42/head", &head_oid], p),
+        "refs/pull/42/head",
+    );
+    assert_cli_success(
+        &run_libra_command(&["update-ref", "refs/remotes/unconf/main", &head_oid], p),
+        "refs/remotes/unconf/main",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "update-ref",
+                "--no-deref",
+                "refs/remotes/unconf/HEAD",
+                &head_oid,
+            ],
+            p,
+        ),
+        "detached refs/remotes/unconf/HEAD",
+    );
+    assert_cli_success(
+        &run_libra_command(&["notes", "--ref=custom", "add", "-m", "hi"], p),
+        "notes add custom",
+    );
+    assert_cli_success(
+        &run_libra_command(&["symbolic-ref", "refs/odd/sym", "refs/odd/commit-ref"], p),
+        "symbolic-ref refs/odd/sym",
+    );
+    // Dangling symref must NOT appear in for-each-ref output.
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "symbolic-ref",
+                "refs/odd/dangling",
+                "refs/heads/nonexistent",
+            ],
+            p,
+        ),
+        "symbolic-ref dangling",
+    );
+
+    let all = run_libra_command(
+        &[
+            "for-each-ref",
+            "--format=%(refname)|%(objecttype)|%(symref)",
+        ],
+        p,
+    );
+    assert_cli_success(&all, "for-each-ref all namespaces");
+    let lines: Vec<String> = String::from_utf8_lossy(&all.stdout)
+        .lines()
+        .map(str::to_string)
+        .collect();
+
+    assert!(lines.contains(&"refs/heads/main|commit|".to_string()));
+    assert!(lines.contains(&"refs/notes/custom|commit|".to_string()));
+    assert!(lines.contains(&"refs/odd/blob-ref|blob|".to_string()));
+    assert!(lines.contains(&"refs/odd/commit-ref|commit|".to_string()));
+    assert!(lines.contains(&"refs/odd/sym|commit|refs/odd/commit-ref".to_string()));
+    assert!(lines.contains(&"refs/odd/tree-ref|tree|".to_string()));
+    assert!(lines.contains(&"refs/pull/42/head|commit|".to_string()));
+    assert!(lines.contains(&"refs/remotes/unconf/HEAD|commit|".to_string()));
+    assert!(lines.contains(&"refs/remotes/unconf/main|commit|".to_string()));
+    assert!(
+        !lines.iter().any(|l| l.starts_with("refs/odd/dangling|")),
+        "dangling symref must not appear: {lines:?}"
+    );
+
+    // AC4: `--heads` / `--tags` / `--remotes` remain strictly scoped (never leak refs/odd/* or refs/notes/*).
+    let heads = run_libra_command(&["for-each-ref", "--heads", "--format=%(refname)"], p);
+    assert_cli_success(&heads, "for-each-ref --heads");
+    assert_eq!(String::from_utf8_lossy(&heads.stdout), "refs/heads/main\n");
+
+    let tags = run_libra_command(&["for-each-ref", "--tags", "--format=%(refname)"], p);
+    assert_cli_success(&tags, "for-each-ref --tags");
+    assert_eq!(String::from_utf8_lossy(&tags.stdout), "");
+
+    let remotes = run_libra_command(&["for-each-ref", "--remotes", "--format=%(refname)"], p);
+    assert_cli_success(&remotes, "for-each-ref --remotes");
+    assert_eq!(
+        String::from_utf8_lossy(&remotes.stdout),
+        "refs/remotes/unconf/HEAD\nrefs/remotes/unconf/main\n"
+    );
+}
+
+#[test]
+fn rbt04_for_each_ref_include_root_refs_tc3295_tc3297_tc3298() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+    let head_oid = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+
+    // Seed worktree pseudo-refs, valid root symrefs, dangling/cyclic root
+    // symrefs, a non-root symref, and a remote HEAD.
+    assert_cli_success(
+        &run_libra_command(&["update-ref", "ORIG_HEAD", &head_oid], p),
+        "update-ref ORIG_HEAD",
+    );
+    assert_cli_success(
+        &run_libra_command(&["update-ref", "CHERRY_PICK_HEAD", &head_oid], p),
+        "update-ref CHERRY_PICK_HEAD",
+    );
+    assert_cli_success(
+        &run_libra_command(&["update-ref", "AUTO_MERGE", &head_oid], p),
+        "update-ref AUTO_MERGE",
+    );
+    assert_cli_success(
+        &run_libra_command(&["symbolic-ref", "CUSTOM_HEAD", "refs/heads/main"], p),
+        "symbolic-ref CUSTOM_HEAD",
+    );
+    assert_cli_success(
+        &run_libra_command(&["symbolic-ref", "CHAIN_HEAD", "CUSTOM_HEAD"], p),
+        "symbolic-ref CHAIN_HEAD",
+    );
+    assert_cli_success(
+        &run_libra_command(&["symbolic-ref", "DANGLING_HEAD", "refs/heads/missing"], p),
+        "symbolic-ref DANGLING_HEAD",
+    );
+    assert_cli_success(
+        &run_libra_command(&["symbolic-ref", "CYC_A_HEAD", "CYC_B_HEAD"], p),
+        "symbolic-ref CYC_A_HEAD",
+    );
+    assert_cli_success(
+        &run_libra_command(&["symbolic-ref", "CYC_B_HEAD", "CYC_A_HEAD"], p),
+        "symbolic-ref CYC_B_HEAD",
+    );
+    assert_cli_success(
+        &run_libra_command(&["symbolic-ref", "NOT_ROOT", "refs/heads/main"], p),
+        "symbolic-ref NOT_ROOT",
+    );
+    assert_cli_success(
+        &run_libra_command(&["update-ref", "refs/remotes/origin/main", &head_oid], p),
+        "update-ref origin/main",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/main",
+            ],
+            p,
+        ),
+        "symbolic-ref origin/HEAD",
+    );
+
+    let fer_lines = |args: &[&str]| -> Vec<String> {
+        let out = run_libra_command(args, p);
+        assert_cli_success(&out, &format!("for-each-ref {args:?}"));
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::to_string)
+            .collect()
+    };
+
+    // Without --include-root-refs, root refs are omitted.
+    let without = fer_lines(&["for-each-ref", "--format=%(refname)"]);
+    assert!(
+        !without.contains(&"HEAD".to_string()) && !without.contains(&"ORIG_HEAD".to_string()),
+        "without --include-root-refs must omit root refs: {without:?}"
+    );
+
+    // TC-3298 (t6302#5): --include-root-refs enumerates resolved root refs &
+    // pseudo-refs while omitting DANGLING_HEAD, cyclic symrefs, and non-root names.
+    let with_root = fer_lines(&[
+        "for-each-ref",
+        "--include-root-refs",
+        "--format=%(refname)|%(symref)|%(refname:short)",
+    ]);
+    assert_eq!(
+        with_root,
+        vec![
+            "AUTO_MERGE||AUTO_MERGE",
+            "CHAIN_HEAD|refs/heads/main|CHAIN_HEAD",
+            "CHERRY_PICK_HEAD||CHERRY_PICK_HEAD",
+            "CUSTOM_HEAD|refs/heads/main|CUSTOM_HEAD",
+            "HEAD|refs/heads/main|HEAD",
+            "ORIG_HEAD||ORIG_HEAD",
+            "refs/heads/main||main",
+            "refs/remotes/origin/HEAD|refs/remotes/origin/main|origin",
+            "refs/remotes/origin/main||origin/main",
+        ]
+    );
+
+    // TC-3295 / TC-3297: `*HEAD` matches only root *HEAD refs (not
+    // `refs/remotes/origin/HEAD`, not `DANGLING_HEAD`).
+    let star_head = fer_lines(&[
+        "for-each-ref",
+        "--include-root-refs",
+        "--format=%(refname)",
+        "*HEAD",
+    ]);
+    assert_eq!(
+        star_head,
+        vec![
+            "CHAIN_HEAD",
+            "CHERRY_PICK_HEAD",
+            "CUSTOM_HEAD",
+            "HEAD",
+            "ORIG_HEAD",
+        ]
+    );
+
+    // Exact `HEAD` pattern matches only `HEAD` (never `ORIG_HEAD` or `refs/remotes/origin/HEAD`).
+    assert_eq!(
+        fer_lines(&[
+            "for-each-ref",
+            "--include-root-refs",
+            "--format=%(refname)",
+            "HEAD",
+        ]),
+        vec!["HEAD"]
+    );
+
+    // Detached HEAD appears with empty %(symref).
+    assert_cli_success(
+        &run_libra_command(&["checkout", "--detach", "HEAD"], p),
+        "detach HEAD",
+    );
+    let detached = fer_lines(&[
+        "for-each-ref",
+        "--include-root-refs",
+        "--format=%(refname)|%(symref)",
+        "HEAD",
+    ]);
+    assert_eq!(detached, vec!["HEAD|"]);
+
+    // Unborn HEAD is omitted from --include-root-refs.
+    assert_cli_success(
+        &run_libra_command(&["checkout", "--orphan", "unborn-root-test"], p),
+        "checkout --orphan",
+    );
+    let unborn = fer_lines(&[
+        "for-each-ref",
+        "--include-root-refs",
+        "--format=%(refname)",
+        "HEAD",
+    ]);
+    assert!(unborn.is_empty(), "unborn HEAD must be omitted: {unborn:?}");
+}
+
+/// LSD-15 (#960 / TC-1736): `for-each-ref` enumerates loose replace namespaces
+/// (`refs/replace/*`, `refs/replace2/*`, and custom `refs/replace*/*`), honors
+/// Git pathname globs (`refs/replace*/**`, `refs/replace`, `refs/replace/*`,
+/// `refs/*`), and pipes cleanly to `update-ref --stdin` for replace cleanup.
+#[test]
+fn for_each_ref_lists_replace_namespaces_and_globs() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+
+    fs::write(p.join("tracked.txt"), "second\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "tracked.txt"], p), "add second");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "second", "--no-verify"], p),
+        "commit second",
+    );
+
+    let c1 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD~1"], p).stdout)
+        .trim()
+        .to_string();
+    let c2 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+
+    // Populate default `refs/replace/`, custom `refs/replace2/`, and a loose-only
+    // `refs/replace-extra/` directory.
+    assert_cli_success(
+        &run_libra_command(&["replace", &c2, &c1], p),
+        "replace in default namespace",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["replace", &c2, &c1],
+            p,
+            &[("GIT_REPLACE_REF_BASE", "refs/replace2/")],
+        ),
+        "replace in refs/replace2/",
+    );
+    let extra_dir = p.join(".libra/refs/replace-extra");
+    fs::create_dir_all(&extra_dir).unwrap();
+    fs::write(extra_dir.join(&c1), format!("{c2}\n")).unwrap();
+
+    let fer_lines = |args: &[&str]| -> Vec<String> {
+        let out = run_libra_command(args, p);
+        assert_cli_success(&out, &format!("for-each-ref {args:?}"));
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::to_string)
+            .collect()
+    };
+
+    let all_typed = fer_lines(&["for-each-ref", "--format=%(objecttype) %(refname)"]);
+    assert!(
+        all_typed.contains(&format!("commit refs/replace/{c2}")),
+        "expected default replace ref in full listing: {all_typed:?}"
+    );
+    assert!(
+        all_typed.contains(&format!("commit refs/replace2/{c2}")),
+        "expected refs/replace2 ref in full listing: {all_typed:?}"
+    );
+    assert!(
+        all_typed.contains(&format!("commit refs/replace-extra/{c1}")),
+        "expected loose refs/replace-extra ref in full listing: {all_typed:?}"
+    );
+    assert!(
+        all_typed.contains(&"commit refs/heads/main".to_string()),
+        "expected refs/heads/main in full listing: {all_typed:?}"
+    );
+
+    // `refs/replace*/**` matches all three replace namespaces and nothing else.
+    let glob_all_replace = fer_lines(&["for-each-ref", "--format=%(refname)", "refs/replace*/**"]);
+    let mut expected_replace = vec![
+        format!("refs/replace/{c2}"),
+        format!("refs/replace-extra/{c1}"),
+        format!("refs/replace2/{c2}"),
+    ];
+    expected_replace.sort();
+    assert_eq!(glob_all_replace, expected_replace);
+
+    // Exact prefix `refs/replace` must NOT match `refs/replace2` or `refs/replace-extra`.
+    assert_eq!(
+        fer_lines(&["for-each-ref", "--format=%(refname)", "refs/replace"]),
+        vec![format!("refs/replace/{c2}")]
+    );
+    assert_eq!(
+        fer_lines(&["for-each-ref", "--format=%(refname)", "refs/replace/*"]),
+        vec![format!("refs/replace/{c2}")]
+    );
+    assert_eq!(
+        fer_lines(&["for-each-ref", "--format=%(refname)", "refs/replace2"]),
+        vec![format!("refs/replace2/{c2}")]
+    );
+
+    // Single `*` does not cross `/` (matches Git `WM_PATHNAME`).
+    assert!(
+        fer_lines(&["for-each-ref", "--format=%(refname)", "refs/*"]).is_empty(),
+        "refs/* must not match multi-level refnames"
+    );
+
+    // Upstream `remove_replace_refs` cleanup idiom:
+    // `libra for-each-ref 'refs/replace*/**' --format='delete %(refname)' | libra update-ref --stdin`
+    let delete_script = run_libra_command(
+        &[
+            "for-each-ref",
+            "refs/replace*/**",
+            "--format=delete %(refname)",
+        ],
+        p,
+    );
+    assert_cli_success(&delete_script, "generate delete script");
+    let script_body = String::from_utf8_lossy(&delete_script.stdout);
+    let update_out = run_libra_command_with_stdin(&["update-ref", "--stdin"], p, &script_body);
+    assert_cli_success(&update_out, "update-ref --stdin delete refs/replace*/**");
+
+    assert!(
+        !p.join(".libra/refs/replace").join(&c2).exists(),
+        "default loose replace ref must be removed"
+    );
+    assert!(
+        !p.join(".libra/refs/replace2").join(&c2).exists(),
+        "refs/replace2 loose replace ref must be removed"
+    );
+    assert!(
+        !p.join(".libra/refs/replace-extra").join(&c1).exists(),
+        "refs/replace-extra loose replace ref must be removed"
+    );
+    assert!(
+        fer_lines(&["for-each-ref", "--format=%(refname)", "refs/replace*/**"]).is_empty(),
+        "all replace refs must be gone after update-ref --stdin cleanup"
+    );
+}
+
+/// RBT-01 (#533): `%(tag)` and `%(trailers[:opts])` / `%(contents:trailers[:opts])`
+/// work identically on branches, lightweight tags, and annotated tags.
+#[test]
+fn rbt01_for_each_ref_tag_and_trailers_atoms() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+
+    fs::write(p.join("t.txt"), "payload\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "t.txt"], p), "add t.txt");
+    let commit_msg = "Subject line\n\nBody text.\n\nSigned-off-by: Alice <alice@example.com>\nReviewed-by: Bob\n  continued\nnot a trailer\nCo-authored-by: Carol <carol@example.com>\n";
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", commit_msg, "--no-verify"], p),
+        "commit with trailers",
+    );
+    assert_cli_success(&run_libra_command(&["tag", "lw-tag"], p), "lightweight tag");
+    let tag_msg =
+        "Release v1.0\n\nSigned-off-by: Tagger <tagger@example.com>\nAcked-by: Dave\n  folded\n";
+    assert_cli_success(
+        &run_libra_command(&["tag", "-a", "-m", tag_msg, "ann-tag"], p),
+        "annotated tag with trailers",
+    );
+
+    let fer = |args: &[&str]| -> String {
+        let out = run_libra_command(args, p);
+        assert_cli_success(&out, &format!("for-each-ref {args:?}"));
+        String::from_utf8_lossy(&out.stdout).to_string()
+    };
+
+    // %(tag) is populated only for annotated tag objects.
+    assert_eq!(
+        fer(&["for-each-ref", "--format=%(refname:short)=%(tag)"]),
+        "main=\nann-tag=ann-tag\nlw-tag=\n"
+    );
+
+    // %(trailers) on commit (default keeps non-trailer lines in block + trailing newline).
+    assert_eq!(
+        fer(&["for-each-ref", "--format=%(trailers)", "refs/heads/main"]),
+        "Signed-off-by: Alice <alice@example.com>\nReviewed-by: Bob\n  continued\nnot a trailer\nCo-authored-by: Carol <carol@example.com>\n\n"
+    );
+    // %(trailers:only,unfold) filters non-trailers and unfolds continuations.
+    assert_eq!(
+        fer(&[
+            "for-each-ref",
+            "--format=%(trailers:only,unfold)",
+            "refs/heads/main",
+        ]),
+        "Signed-off-by: Alice <alice@example.com>\nReviewed-by: Bob continued\nCo-authored-by: Carol <carol@example.com>\n\n"
+    );
+    // %(trailers:only,unfold,valueonly,separator=%x2c )
+    assert_eq!(
+        fer(&[
+            "for-each-ref",
+            "--format=%(trailers:only,unfold,valueonly,separator=%x2c )",
+            "refs/heads/main",
+        ]),
+        "Alice <alice@example.com>, Bob continued, Carol <carol@example.com>\n"
+    );
+    // %(trailers:key=Signed-off-by,keyonly) and key_value_separator
+    assert_eq!(
+        fer(&[
+            "for-each-ref",
+            "--format=%(trailers:key=Signed-off-by,keyonly,separator=;)",
+            "refs/heads/main",
+        ]),
+        "Signed-off-by\n"
+    );
+    assert_eq!(
+        fer(&[
+            "for-each-ref",
+            "--format=%(trailers:key=Signed-off-by,key_value_separator= = ,separator=;)",
+            "refs/tags/ann-tag",
+        ]),
+        "Signed-off-by = Tagger <tagger@example.com>\n"
+    );
+    // %(contents:trailers:only,unfold,valueonly) alias on annotated tag
+    assert_eq!(
+        fer(&[
+            "for-each-ref",
+            "--format=%(contents:trailers:only,unfold,valueonly,separator=|)",
+            "refs/tags/ann-tag",
+        ]),
+        "Tagger <tagger@example.com>|Dave folded\n"
+    );
+
+    // Invalid %(trailers:...) option fails with exit 128.
+    let bad = run_libra_command(
+        &[
+            "for-each-ref",
+            "--format=%(trailers:bogus)",
+            "refs/heads/main",
+        ],
+        p,
+    );
+    assert_eq!(bad.status.code(), Some(128));
+    let stderr = String::from_utf8_lossy(&bad.stderr);
+    assert!(
+        stderr.contains("unknown %(trailers) argument: bogus"),
+        "unexpected stderr: {stderr}"
     );
 }

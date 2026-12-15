@@ -193,6 +193,8 @@ marker="$WORK/home-valid/.libra/bin/.libra-official-install.json"
 [ -f "$marker" ] || fail "valid: official-install marker missing"
 grep -q '"install_source":"official_signed_manifest"' "$marker" \
     || fail "valid: marker lacks the official install_source"
+grep -q '"channel":"stable"' "$marker" \
+    || fail "valid: marker lacks channel=stable"
 grep -q '"version":"9.9.9"' "$marker" || fail "valid: marker version wrong"
 grep -q "\"sha256\":\"$(sha256sum "$FIXTURES/tree/libra/releases/v9.9.9/libra-$HOST_PLATFORM" | awk '{print $1}')\"" "$marker" \
     || fail "valid: marker sha256 does not match the artifact"
@@ -282,9 +284,119 @@ run_scenario verifier-unavailable-fallback manifest-valid.json ok yes "proceedin
     LIBRA_ALLOW_FALLBACK=1
 SMOKE_PATH=""
 
+# ── dual-channel (CH-07 / CH-07d / CH-07c) scenarios ────────────────────────
+
+# run_channel_scenario <name> <channel_dir> <manifest|-none-> <expect: ok|fail> \
+#   <expect-installed: yes|no> <needle> <env-spec> -- [cli args...]
+# Pre-create $WORK/home-<name> before calling if seeding settings.json.
+run_channel_scenario() {
+    name=$1; ch_dir=$2; manifest=$3; expect=$4; expect_installed=$5; needle=$6
+    shift 6
+
+    rm -f "$DOCROOT/libra/releases/stable/manifest-v1.json" \
+          "$DOCROOT/libra/releases/beta/manifest-v1.json"
+    if [ "$manifest" != "-none-" ]; then
+        mkdir -p "$DOCROOT/libra/releases/$ch_dir"
+        cp "$FIXTURES/$manifest" "$DOCROOT/libra/releases/$ch_dir/manifest-v1.json"
+    fi
+
+    home="$WORK/home-$name"
+    mkdir -p "$home"
+    rc=0
+    # Arguments before "--" are KEY=VAL env overrides; after "--" are CLI args.
+    env_args=""
+    while [ $# -gt 0 ]; do
+        if [ "$1" = "--" ]; then
+            shift
+            break
+        fi
+        env_args="$env_args $1"
+        shift
+    done
+    # shellcheck disable=SC2086
+    env -i PATH="${SMOKE_PATH:-$PATH}" HOME="$home" TMPDIR="$WORK" \
+        LIBRA_NO_TUI=1 NO_COLOR=1 LIBRA_HOME="$home/.libra" $env_args \
+        sh "$WORK/install-copy.sh" "$@" > "$WORK/out.log" 2>&1 < /dev/null || rc=$?
+
+    if [ "$expect" = "ok" ] && [ "$rc" -ne 0 ]; then
+        fail "$name: expected success, exited $rc"
+    fi
+    if [ "$expect" = "fail" ] && [ "$rc" -eq 0 ]; then
+        fail "$name: expected failure, exited 0"
+    fi
+    if [ "$expect_installed" = "yes" ] && [ ! -x "$home/.libra/bin/libra" ]; then
+        fail "$name: expected an installed binary at \$LIBRA_HOME/bin/libra"
+    fi
+    if [ "$expect_installed" = "no" ] && [ -e "$home/.libra/bin/libra" ]; then
+        fail "$name: a binary was installed on a fail-closed path"
+    fi
+    grep -qi "$needle" "$WORK/out.log" \
+        || fail "$name: output does not mention '$needle'"
+    SCENARIOS_RUN=$((SCENARIOS_RUN + 1))
+    echo "ok: $name"
+}
+
+# 25. Unknown --channel CLI flag → immediate non-zero exit.
+run_channel_scenario invalid-channel-arg stable -none- fail no "invalid release channel" -- --channel canary
+
+# 26. Unknown LIBRA_CHANNEL env var → immediate non-zero exit.
+run_channel_scenario invalid-channel-env stable -none- fail no "invalid release channel" LIBRA_CHANNEL=nightly --
+
+# 27. CLI --channel stable overrides LIBRA_CHANNEL=beta.
+run_channel_scenario channel-cli-overrides-env stable manifest-valid.json ok yes "stable manifest verified" LIBRA_CHANNEL=beta -- --channel stable
+cmp -s "$WORK/home-channel-cli-overrides-env/.libra/bin/libra" \
+    "$FIXTURES/tree/libra/releases/v9.9.9/libra-$HOST_PLATFORM" \
+    || fail "channel-cli-overrides-env: installed binary is not stable"
+grep -q '"channel":"stable"' "$WORK/home-channel-cli-overrides-env/.libra/bin/.libra-official-install.json" \
+    || fail "channel-cli-overrides-env: marker channel wrong"
+[ ! -e "$WORK/home-channel-cli-overrides-env/.libra/upgrade/settings.json" ] \
+    || fail "channel-cli-overrides-env: stable install should not create beta settings.json"
+
+# 28. Valid beta install via --channel beta → installs beta binary, writes marker + settings.json (mode=off, channel=beta).
+run_channel_scenario beta-valid-cli beta manifest-beta-valid.json ok yes "beta manifest verified" -- --channel beta
+cmp -s "$WORK/home-beta-valid-cli/.libra/bin/libra" \
+    "$FIXTURES/tree/libra/releases/beta/v9.9.9/libra-$HOST_PLATFORM" \
+    || fail "beta-valid-cli: installed binary differs from signed beta artifact"
+beta_marker="$WORK/home-beta-valid-cli/.libra/bin/.libra-official-install.json"
+[ -f "$beta_marker" ] || fail "beta-valid-cli: official-install marker missing"
+grep -q '"channel":"beta"' "$beta_marker" || fail "beta-valid-cli: marker lacks channel=beta"
+beta_settings="$WORK/home-beta-valid-cli/.libra/upgrade/settings.json"
+[ -f "$beta_settings" ] || fail "beta-valid-cli: settings.json missing"
+grep -q '"channel":"beta"' "$beta_settings" || fail "beta-valid-cli: settings.json lacks channel=beta"
+grep -q '"mode":"off"' "$beta_settings" || fail "beta-valid-cli: settings.json default mode should be off"
+
+# 29. Valid beta install via LIBRA_CHANNEL=beta preserves existing upgrade.mode=auto.
+mkdir -p "$WORK/home-beta-valid-env/.libra/upgrade"
+printf '{"schema_version":1,"mode":"auto"}\n' > "$WORK/home-beta-valid-env/.libra/upgrade/settings.json"
+run_channel_scenario beta-valid-env beta manifest-beta-valid.json ok yes "beta manifest verified" LIBRA_CHANNEL=beta --
+grep -q '"mode":"auto"' "$WORK/home-beta-valid-env/.libra/upgrade/settings.json" \
+    || fail "beta-valid-env: existing mode=auto was not preserved"
+grep -q '"channel":"beta"' "$WORK/home-beta-valid-env/.libra/upgrade/settings.json" \
+    || fail "beta-valid-env: channel=beta was not persisted"
+
+# 30. Cross-channel manifest (stable payload served at beta endpoint) → fail closed.
+run_channel_scenario beta-cross-channel beta manifest-valid.json fail no "does not match expected 'beta'" -- --channel beta
+
+# 31. Beta manifest with 4-segment stable URL instead of 5-segment beta URL → fail closed.
+run_channel_scenario beta-wrong-url beta manifest-beta-wrong-url.json fail no "origin/version layout" -- --channel beta
+
+# 32. Beta 404 + LIBRA_ALLOW_FALLBACK=1 → unconditional fail-closed (no fallback).
+run_channel_scenario beta-404-no-fallback beta -none- fail no "unverified fallback is disabled" LIBRA_ALLOW_FALLBACK=1 -- --channel beta
+
+# 33. Beta verifier unavailable + LIBRA_ALLOW_FALLBACK=1 → unconditional fail-closed.
+SMOKE_PATH="$WORK/no-openssl:$PATH"
+run_channel_scenario beta-verifier-unavailable-no-fallback beta manifest-beta-valid.json fail no "unverified fallback is disabled" LIBRA_ALLOW_FALLBACK=1 -- --channel beta
+SMOKE_PATH=""
+
+# 34. Beta malformed envelope + LIBRA_ALLOW_FALLBACK=1 → unconditional fail-closed.
+run_channel_scenario beta-malformed-no-fallback beta manifest-beta-malformed.json fail no "carries no signature" LIBRA_ALLOW_FALLBACK=1 -- --channel beta
+
+# 35. Beta bad Ed25519 signature + LIBRA_ALLOW_FALLBACK=1 → unconditional fail-closed.
+run_channel_scenario beta-bad-signature-no-fallback beta manifest-beta-bad-signature.json fail no "SIGNATURE VERIFICATION FAILED" LIBRA_ALLOW_FALLBACK=1 -- --channel beta
+
 # ── production file untouched ───────────────────────────────────────────────
 cmp -s "$INSTALLER" "$WORK/install.sh.orig" \
     || fail "the production install.sh was modified by the harness"
 
-[ "$SCENARIOS_RUN" -eq 24 ] || fail "expected 24 scenarios, ran $SCENARIOS_RUN"
+[ "$SCENARIOS_RUN" -eq 35 ] || fail "expected 35 scenarios, ran $SCENARIOS_RUN"
 echo "install-smoke: all $SCENARIOS_RUN scenarios passed"

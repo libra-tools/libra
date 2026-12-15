@@ -693,13 +693,15 @@ fn stage_resolution(relative: &Path, merged: &[u8], mode: u32) -> CliResult<()> 
     let mut entry = IndexEntry::new_from_blob(key.to_string(), blob.id, size);
     entry.mode = mode;
     index.update(entry);
-    index.save(path::index()).map_err(|error| {
-        CliError::fatal(format!(
-            "failed to save index after resolving '{}': {error}",
-            relative.display()
-        ))
-        .with_stable_code(StableErrorCode::IoWriteFailed)
-    })
+    crate::utils::index_tx::publish(&index, &path::index())
+        .map(|_| ())
+        .map_err(|error| {
+            CliError::fatal(format!(
+                "failed to save index after resolving '{}': {error}",
+                relative.display()
+            ))
+            .with_stable_code(StableErrorCode::IoWriteFailed)
+        })
 }
 
 #[cfg(test)]

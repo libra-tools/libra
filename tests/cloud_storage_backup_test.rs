@@ -200,7 +200,8 @@ mod local_cloud_preflight_tests {
             .set_nonblocking(true)
             .expect("nonblocking fake R2 listener");
         let endpoint = format!("http://{}", r2_listener.local_addr().expect("R2 address"));
-        let mut checked = 0;
+        let mut observed = Vec::with_capacity(names.len() * 2);
+        let mut expected = Vec::with_capacity(names.len() * 2);
         for name in names {
             for (kind, changed) in [
                 ("missing", CloudVarOverride::Missing(name)),
@@ -209,38 +210,36 @@ mod local_cloud_preflight_tests {
                 let output = preflight_child(Some(changed), &endpoint, false);
                 let text = combined_output(&output);
                 let expected_error = format!("cloud live preflight: {kind} {name}");
-                assert!(
+                let entry = (
+                    *name,
+                    kind,
                     !output.status.success(),
-                    "{group} {name} {kind} must fail: {text}"
-                );
-                assert!(
                     text.contains(&expected_error),
-                    "{group} {name} {kind} reported the wrong error: {text}"
-                );
-                assert_eq!(
                     text.matches("cloud live preflight:").count(),
-                    1,
-                    "{group} {name} {kind} must identify only the changed key: {text}"
-                );
-                assert!(
                     !text.contains("test result: ok."),
-                    "{group} {name} {kind}: {text}"
+                    !text.to_ascii_lowercase().contains("skipped ("),
                 );
-                assert!(!text.to_ascii_lowercase().contains("skipped ("));
                 println!(
-                    "{group} {name} {kind} child_exit={:?} error={expected_error}",
+                    "{group} {name} {kind} child_exit={:?} error={expected_error} entry={entry:?}",
                     output.status.code()
                 );
-                checked += 1;
+                observed.push(entry);
+                expected.push((*name, kind, true, true, 1usize, true, true));
             }
         }
         let network_calls = r2_listener
             .incoming()
             .take_while(|result| result.is_ok())
             .count();
-        assert_eq!(network_calls, 0, "{group} preflight contacted fake R2");
-        assert_eq!(checked, names.len() * 2);
-        println!("{group} checked={checked} R2_loopback_calls={network_calls}");
+        println!(
+            "{group} checked={} R2_loopback_calls={network_calls}",
+            observed.len()
+        );
+        assert_eq!(
+            (observed, network_calls),
+            (expected, 0),
+            "{group} preflight key-failure matrix mismatch"
+        );
     }
 
     #[test]
@@ -422,31 +421,37 @@ mod local_cloud_preflight_tests {
         }
     }
 
-    fn assert_preflight_source_is_local() {
+    fn check_preflight_source_is_local() -> Result<(), String> {
         let source = include_str!("cloud_storage_backup_test.rs");
-        let file = syn::parse_file(source).expect("parse current cloud test source");
+        let file = syn::parse_file(source).map_err(|err| err.to_string())?;
         let find_fn = |name: &str| {
             file.items.iter().find_map(|item| match item {
                 syn::Item::Fn(function) if function.sig.ident == name => Some(function),
                 _ => None,
             })
         };
-        let helper = find_fn("cloud_live_preflight_env").expect("preflight env helper exists");
-        let gate = find_fn("cloud_live_preflight").expect("preflight test exists");
+        let helper = find_fn("cloud_live_preflight_env")
+            .ok_or_else(|| "preflight env helper exists".to_string())?;
+        let gate =
+            find_fn("cloud_live_preflight").ok_or_else(|| "preflight test exists".to_string())?;
         audit_fn(
             helper,
             &["Err", "Ok", "std::env::var"],
             &["is_empty", "map_err", "trim"],
             &["format", "format"],
-        )
-        .expect("preflight env helper may only read environment");
-        audit_fn(gate, &["cloud_live_preflight_env"], &[], &["panic"])
-            .expect("preflight gate may only call env helper");
+        )?;
+        audit_fn(gate, &["cloud_live_preflight_env"], &[], &["panic"])?;
+        Ok(())
+    }
+
+    fn assert_preflight_source_is_local() {
+        check_preflight_source_is_local().expect("preflight gate and helper must be local-only");
     }
 
     #[test]
     fn local_cloud_preflight_has_no_remote_client_references() {
-        assert_preflight_source_is_local();
+        let clean_pass = check_preflight_source_is_local().is_ok();
+        println!("preflight clean_baseline passed={clean_pass}");
         let source = include_str!("cloud_storage_backup_test.rs");
         let file = syn::parse_file(source).expect("parse current cloud test source");
         let baseline = file
@@ -482,27 +487,26 @@ mod local_cloud_preflight_tests {
                 "send",
             ),
         ];
-        let rejected = mutants
-            .into_iter()
-            .map(|(name, added_call, expected_sink)| {
-                let mut mutant = baseline.clone();
-                let before_return = mutant.block.stmts.len() - 1;
-                mutant.block.stmts.insert(before_return, added_call);
-                let diagnostic = audit_fn(
-                    &mutant,
-                    &["Err", "Ok", "std::env::var"],
-                    &["is_empty", "map_err", "trim"],
-                    &["format", "format"],
-                )
-                .expect_err("injected network sink must change the exact call manifest");
-                let rejected = diagnostic.contains(expected_sink);
-                println!("preflight mutant {name} rejected={rejected} sink={expected_sink}");
-                (name, rejected)
-            })
-            .collect::<Vec<_>>();
+        let mut results = vec![("clean_baseline", clean_pass)];
+        for (name, added_call, expected_sink) in mutants {
+            let mut mutant = baseline.clone();
+            let before_return = mutant.block.stmts.len() - 1;
+            mutant.block.stmts.insert(before_return, added_call);
+            let rejected = audit_fn(
+                &mutant,
+                &["Err", "Ok", "std::env::var"],
+                &["is_empty", "map_err", "trim"],
+                &["format", "format"],
+            )
+            .err()
+            .is_some_and(|diagnostic| diagnostic.contains(expected_sink));
+            println!("preflight mutant {name} rejected={rejected} sink={expected_sink}");
+            results.push((name, rejected));
+        }
         assert_eq!(
-            rejected,
+            results,
             vec![
+                ("clean_baseline", true),
                 ("D1_client_constructor", true),
                 ("R2_reachable_helper", true),
                 ("direct_HTTP_send", true),
@@ -790,9 +794,24 @@ async fn seed_live_agent_checkpoint(
     .await
     .expect("retire isolated checkpoint writer");
     assert!(
-        ClientStorage::wait_for_background_tasks_until(Instant::now() + Duration::from_secs(10))
+        ClientStorage::wait_for_background_tasks_until(Instant::now() + Duration::from_secs(60))
             .await,
         "seeded checkpoint object indexing did not finish"
+    );
+    let db_path = repo.join(".libra").join(libra::utils::util::DATABASE);
+    let mut reconciled = false;
+    for _ in 0..100 {
+        let outcome = ClientStorage::repair_pending_object_index_updates(&db_path)
+            .await
+            .expect("reconcile seeded checkpoint object-index repair markers");
+        if !outcome.remaining {
+            reconciled = true;
+            break;
+        }
+    }
+    assert!(
+        reconciled,
+        "seeded checkpoint object-index repair markers did not reconcile within 100 replay pages"
     );
     let marker_dir = repo.join(".libra/object-index-repair");
     let markers = match std::fs::read_dir(&marker_dir) {
@@ -1164,7 +1183,7 @@ async fn mock_remote_search() {
 
 /// Scenario: invoke `libra cloud sync` with D1 env vars present but R2 absent and
 /// confirm the binary exits non-zero with the typed auth error contract:
-/// `LBR-AUTH-001`, operation-scoped summary (`missing cloud configuration for sync`),
+/// `LBR-CLOUD-001`, operation-scoped summary (`missing cloud configuration for sync`),
 /// and the specific missing variable `LIBRA_STORAGE_ENDPOINT`.
 #[test]
 fn cloud_sync_fails_without_r2_env() {
@@ -1180,13 +1199,13 @@ fn cloud_sync_fails_without_r2_env() {
 
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("Error-Code: LBR-AUTH-001"));
+    assert!(stderr.contains("Error-Code: LBR-CLOUD-001"));
     assert!(stderr.contains("missing cloud configuration for sync"));
     assert!(stderr.contains("LIBRA_STORAGE_ENDPOINT"));
 }
 
 /// Scenario: same as the sync variant but for `cloud restore` — when D1 is set and
-/// R2 is missing, the binary surfaces `LBR-AUTH-001`,
+/// R2 is missing, the binary surfaces `LBR-CLOUD-001`,
 /// `missing cloud configuration for restore`, and `LIBRA_STORAGE_ENDPOINT` so the
 /// user knows which variable to set.
 #[test]
@@ -1203,13 +1222,13 @@ fn cloud_restore_fails_without_r2_env() {
 
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("Error-Code: LBR-AUTH-001"));
+    assert!(stderr.contains("Error-Code: LBR-CLOUD-001"));
     assert!(stderr.contains("missing cloud configuration for restore"));
     assert!(stderr.contains("LIBRA_STORAGE_ENDPOINT"));
 }
 
 /// Scenario: invoke `libra cloud sync` with R2 env vars present but D1 absent and
-/// confirm the auth contract still reports `LBR-AUTH-001` plus
+/// confirm the cloud configuration contract reports `LBR-CLOUD-001` plus
 /// `LIBRA_D1_ACCOUNT_ID` as a missing key.
 #[test]
 fn cloud_sync_fails_without_d1_env() {
@@ -1226,7 +1245,7 @@ fn cloud_sync_fails_without_d1_env() {
 
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("Error-Code: LBR-AUTH-001"));
+    assert!(stderr.contains("Error-Code: LBR-CLOUD-001"));
     assert!(stderr.contains("missing cloud configuration for sync"));
     assert!(stderr.contains("LIBRA_D1_ACCOUNT_ID"));
 }

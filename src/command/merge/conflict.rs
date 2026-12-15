@@ -272,8 +272,18 @@ pub(crate) fn resolve_conflicted_content(
                 output.extend_from_slice(&conflicted[theirs_start..close_start]);
             }
             ConflictResolution::Union => {
-                output.extend_from_slice(&conflicted[ours_start..original_start]);
-                output.extend_from_slice(&conflicted[theirs_start..close_start]);
+                let ours_slice = &conflicted[ours_start..original_start];
+                let theirs_slice = &conflicted[theirs_start..close_start];
+                let use_crlf = output.ends_with(b"\r\n");
+                output.extend_from_slice(ours_slice);
+                if !ours_slice.is_empty() && !ours_slice.ends_with(b"\n") {
+                    if use_crlf {
+                        output.extend_from_slice(b"\r\n");
+                    } else {
+                        output.push(b'\n');
+                    }
+                }
+                output.extend_from_slice(theirs_slice);
             }
         }
         cursor = close_start + close.len();
@@ -318,12 +328,29 @@ pub(crate) fn conflict_kind_name(kind: &ConflictKind) -> &'static str {
         ConflictKind::FileDirectory { .. } => "file-directory",
         // A 1to2 destination with another add is a content collision as well
         // as a path conflict; pre-rendering must not hide that public kind.
+        ConflictKind::RenameSourceOnly { .. } => "rename-rename",
         ConflictKind::RenameMerged { kind, .. } => match kind {
             RenameConflictKind::RenameRename => "rename-rename",
-            RenameConflictKind::Content => "content",
+            RenameConflictKind::AddAdd => "content",
             RenameConflictKind::DirectoryRename => "directory-rename",
         },
         ConflictKind::DirectorySplit { .. } => "directory-rename",
+    }
+}
+
+/// Git's human `CONFLICT (<label>): Merge conflict in <path>` label for
+/// content-level conflicts, distinguishing base-less `add/add` collisions from
+/// three-way `content` conflicts while keeping the `--dry-run --json`
+/// `conflict_kinds` schema unchanged.
+pub(crate) fn human_content_conflict_label(kind: &ConflictKind) -> Option<&'static str> {
+    match kind {
+        ConflictKind::BothChanged { base: None, .. }
+        | ConflictKind::RenameMerged {
+            kind: RenameConflictKind::AddAdd,
+            ..
+        } => Some("add/add"),
+        ConflictKind::BothChanged { base: Some(_), .. } => Some("content"),
+        _ => None,
     }
 }
 
@@ -400,27 +427,67 @@ pub(crate) fn write_conflict_markers(
         }
         ConflictKind::OursModifiedTheirsDeleted { ours } => {
             let ours_blob: Blob = load_object(&ours).map_err(|error| error.to_string())?;
-            let ours = conflict_payload(&ours_blob.data);
-            render_whole_file_conflict(
-                ours.as_bytes(),
-                &[],
-                GitConflictLabels::OURS,
-                &format!("{} (deleted)", labels.theirs),
-            )
+            ours_blob.data
         }
         ConflictKind::TheirsModifiedOursDeleted { theirs } => {
             let theirs_blob: Blob = load_object(&theirs).map_err(|error| error.to_string())?;
-            let theirs = conflict_payload(&theirs_blob.data);
-            render_whole_file_conflict(
-                &[],
-                theirs.as_bytes(),
-                &format!("{} (deleted)", GitConflictLabels::OURS),
-                &labels.theirs,
-            )
+            theirs_blob.data
         }
         // The directory kept the original path; `path` here is already the
-        // file's `unique_path`, and its content is written verbatim — Git
-        // moves the file, it does not mark it up.
+        // file's `unique_path`. For a conflicting rename/directory merge
+        // (MP2-15), render the 3-way conflict markers with extended labels; for
+        // a clean or one-sided moved file, write the blob verbatim.
+        ConflictKind::FileDirectory {
+            content_conflict: Some(cc),
+            ..
+        } => {
+            let merged_mode = if cc.ours.mode == cc.theirs.mode {
+                cc.ours.mode
+            } else if cc.ours.mode == cc.base.mode {
+                cc.theirs.mode
+            } else {
+                cc.ours.mode
+            };
+            let bytes = if let Some(rendered) = cc.rendered {
+                load_object::<Blob>(&rendered.hash)
+                    .map(|blob| blob.data)
+                    .map_err(|error| error.to_string())?
+            } else {
+                let ours_blob: Blob =
+                    load_object(&cc.ours.hash).map_err(|error| error.to_string())?;
+                let theirs_blob: Blob =
+                    load_object(&cc.theirs.hash).map_err(|error| error.to_string())?;
+                match cc.driver {
+                    BuiltinMergeDriver::Binary => ours_blob.data,
+                    BuiltinMergeDriver::Union => {
+                        let base_data = load_object::<Blob>(&cc.base.hash)
+                            .map_err(|error| error.to_string())?
+                            .data;
+                        match merge_bytes_with_refined_driver_labeled(
+                            cc.driver,
+                            &base_data,
+                            &ours_blob.data,
+                            &theirs_blob.data,
+                            None,
+                            conflict_style,
+                            0,
+                            labels.as_marker_labels(),
+                        )? {
+                            BuiltinMergeOutcome::Clean(bytes)
+                            | BuiltinMergeOutcome::Conflict(bytes) => bytes,
+                        }
+                    }
+                    BuiltinMergeDriver::Text => both_changed_conflict_content(
+                        Some(cc.base.hash),
+                        &ours_blob.data,
+                        &theirs_blob.data,
+                        labels,
+                        conflict_style,
+                    )?,
+                }
+            };
+            return write_workdir_entry(workdir, path, merged_mode, &bytes);
+        }
         ConflictKind::FileDirectory { file, .. } => {
             let blob: Blob = load_object(&file.hash).map_err(|error| error.to_string())?;
             blob.data
@@ -436,6 +503,10 @@ pub(crate) fn write_conflict_markers(
         ConflictKind::DirectorySplit { content } => {
             let blob: Blob = load_object(&content.hash).map_err(|error| error.to_string())?;
             return write_workdir_entry(workdir, path, content.mode, &blob.data);
+        }
+        ConflictKind::RenameSourceOnly { entry } => {
+            let blob: Blob = load_object(&entry.hash).map_err(|error| error.to_string())?;
+            return write_workdir_entry(workdir, path, entry.mode, &blob.data);
         }
     };
     write_workdir_file_with_mode(workdir, path, &content, worktree_conflict_executable(path))
@@ -544,22 +615,52 @@ pub(crate) fn render_line_level_conflict_labeled(
 
 pub(crate) fn conflict_marker_length(sides: &[&[u8]]) -> usize {
     const DEFAULT_MARKER_LENGTH: usize = 7;
-    let mut longest = 0usize;
-    for side in sides {
-        for line in side.split(|&b| b == b'\n') {
-            let Some(&first) = line.first() else { continue };
-            if matches!(first, b'<' | b'>' | b'=' | b'|') {
-                let run = line.iter().take_while(|&&b| b == first).count();
-                if run >= DEFAULT_MARKER_LENGTH {
-                    longest = longest.max(run);
+    let mut marker_len = DEFAULT_MARKER_LENGTH;
+    loop {
+        let mut bump_to = None;
+        for side in sides {
+            for line in side.split(|&b| b == b'\n') {
+                let Some(&first) = line.first() else { continue };
+                if matches!(first, b'<' | b'>' | b'=' | b'|') {
+                    let run = line.iter().take_while(|&&b| b == first).count();
+                    if run < marker_len {
+                        continue;
+                    }
+                    let trimmed = line.strip_suffix(b"\r").unwrap_or(line);
+                    let rest = &trimmed[run..];
+                    let label = rest.strip_prefix(b" ");
+                    // Nested conflict labels (`HEAD:path`, `base:path`, …) are
+                    // content being wrapped, not a reason to widen the outer
+                    // markers. Virtual-ancestor labels stay distinguishable and
+                    // therefore still widen one level. Literal lines matching
+                    // `diffy`'s own emitted markers at the chosen width must
+                    // also bump so `refine_diffy_conflicts` /
+                    // `relabel_conflict_markers` never mistake input content
+                    // for a generated marker.
+                    let collides = match (first, rest, label) {
+                        (_, _, Some(label)) if label.starts_with(b"Temporary merge branch") => {
+                            Some(run.saturating_add(1))
+                        }
+                        (b'<', _, Some(b"ours"))
+                        | (b'|', _, Some(b"original"))
+                        | (b'>', _, Some(b"theirs"))
+                        | (b'=', b"", _)
+                            if run == marker_len =>
+                        {
+                            Some(marker_len.saturating_add(1))
+                        }
+                        _ => None,
+                    };
+                    if let Some(next) = collides {
+                        bump_to = Some(bump_to.map_or(next, |current: usize| current.max(next)));
+                    }
                 }
             }
         }
-    }
-    if longest >= DEFAULT_MARKER_LENGTH {
-        longest + 1
-    } else {
-        DEFAULT_MARKER_LENGTH
+        match bump_to {
+            Some(next) if next > marker_len => marker_len = next,
+            _ => return marker_len,
+        }
     }
 }
 

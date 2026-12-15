@@ -32,7 +32,7 @@ flowchart TD
 
 - 底层操作对象：`RemoteConfig`（remote URL、refspec 和凭据配置）；`GitClient` / protocol client（Git wire 协议协商）；SSH transport（SSH remote 连接和认证）；HTTPS transport（HTTP(S) remote 连接和认证）；pack / idx 对象（传输包、索引、delta 和完整性校验）；`Branch` / branch store（SQLite refs 上的分支读写、过滤和上游关系）；`Head`（SQLite 中的 HEAD 指向、当前分支和 detached 状态）；`ReflogContext` / `with_reflog`（SQLite reflog 写入和动作记录）；`ObjectHash`（SHA-1/SHA-256 对象 ID 和 revision 解析结果）；`Commit`（提交对象、父提交关系和提交消息载荷）；SeaORM / `.libra/libra.db`（配置、refs、reflog、AI/发布元数据等 SQLite 表）；Vault/libvault（身份、密钥或 vault-backed 签名边界）
 - 输出与错误契约：人类输出、`--json` / `--machine` 输出和 quiet/verbose 分支必须继续走现有 `OutputConfig` / `emit_json_data` / `CliError` 路径；新增失败模式要补稳定错误码、用户提示和回归测试。
-- 本地 upstream（`branch.<name>.remote=.`）：无参数 `fetch` 在 `get_current_remote` 返回 `.` 时于建立连接 / 写 `FETCH_HEAD` 前零写入拒绝，`LBR-CLI-003` / exit 129，文案指向 issues/480 HP-16（HF-30 / ADR-HF-08 第 4 条）。显式 `libra fetch .` 仍报 `remote '.' not found`。Git 2.54 的 `fetch` 可用，属有意差异（DEFER-08）。
+- 本地 upstream：显式 `libra fetch . <branch>` 读取当前仓库并写 `FETCH_HEAD`（issues/480 HP-16 D2）；无参数且配置 `branch.<name>.remote=.` 的零写入保护仍按 HF-30 处理。
 - 已确认的 `s3`/`r2` 对象存储配置若无法完成，`fetch_repository_with_result` 在非 dry-run 的引用更新和 `write_pack_and_index` 之前通过 `resolve_configured_objects_storage` 返回 `FetchError::StorageConfig`，稳定码 `LBR-IO-001`。错误只含变量名。`init` 对同样的确认失败也不构造可写本地后端。可读的未设置类型，包括全局库文件不存在，保持本地结果。仓库库打不开或解析没有返回时，`resolve_configured_storage` 返回错误，fetch、pull、clone 以 `LBR-IO-001` 失败并且不安装 pack。仓库库只是被其他写者占用（SQLite busy/locked）时，`read_config_env_value` 先在进程级约 5 秒的预算内退避重试，预算用尽后每次只尝试一次（FIX-LTR-08）。`ClientStorage::init` 对这种读取也不构造可写本地后端。全局库文件存在但打不开时，对象存储仍用历史本地后端。future global schema 仍保持本地结果。`GlobalSchemaFuture` 的本地降级只发生在读取 TYPE 时。`gcs` 与大小写不同的 `S3` 视为不支持的类型并失败。`pull`/`clone` 映射同一错误；`convert` 仍是 `RepoStateInvalid`。
 - 配置 schema 保护（MIG-04，更新 P0-12 的 CLI preflight 描述）：dispatch 前通过 `utils::client_storage::inspect_configuration_schema_issues` 只读检查 GlobalConfig 与 SystemConfig 的角色化元数据。当前 manifest 已知的 Repository-only receipt 不造成配置 future；真正配置 future 或未注册／名称不匹配的 receipt 在命令需要该作用域时以 `LBR-CONFIG-001`（category `config`，exit 128）fail-closed。完整 process/repo-local storage 配置可使 GlobalConfig 不再必需（`cloud` 还需满足 D1 配置），但不能豁免 SystemConfig 问题。`--offline` 或 `LIBRA_READ_POLICY=offline|local` 仅用于明确的本地对象访问，warning 一次，不授权远端同步。诊断保留二进制路径／版本、配置 DB 路径、当前／支持版本和升级命令，并标明 scope/ledger/reason，不输出配置值、未信任 receipt 名称或 `vault.env.*` secret。回归测试：`compat_global_config_schema_future`。完整契约见 [config 设计](config.md)、[role map](../internal/database-migration-scope.md) 与[用户 fetch 文档](../../commands/fetch.md)；旧 Global helper 仍用于既有 cascade 路径，不代表 CLI preflight 仍是 Global-only。
 - 副作用边界：凡是写入索引、对象库、refs/HEAD、reflog、SQLite/D1、工作树或远端的路径，都必须先完成参数校验和 dry-run/预检分支，再执行持久化，避免部分写入后静默成功。
@@ -50,6 +50,7 @@ flowchart TD
 - 2026-07-11（plan-20260708 P1-05c）：`fetch.prune`/`remote.<name>.prune` 配置默认接入。CLI 意图三态化（`--prune`→Some(true)、`--no-prune`→Some(false)、未给→None），`resolve_prune_mode` 在两个调用点（单远程与 `--all` 循环）于联网前解析生效值；`configured_fetch_prune` 按「远程作用域优先」顺序经 `read_cascaded_config_value_strict` 读取，无效值 `LBR-CLI-002`、读取失败 `LBR-IO-001`。`fetch_repository_with_result` 签名保持 `prune: bool`。同片订正 doc-truth：`--prune` clap help 的「Before fetching」改为「After the fetch」（实现自始为 fetch 后修剪）；用户文档 FETCH_HEAD 补 tag 行形态、JSON schema 补 `forced` 与 `pruned[]` 字段、prune 行补 `refs/mr/*`、「Git ships fetch.prune=true」误导表述改写；zh-CN fetch.md 全量重写至与 EN parity（此前声称 `--prune` 未公开且缺 9 个选项与 4 个章节）。布尔解析用共享 `internal::config::parse_git_config_bool`（`git_config_bool` 语义：true/yes/on 与任意非零整数（含 k/m/g 后缀）为真、false/no/off 与 0 为假、空值按 P1-05 族约定拒绝），并同步接入 merge/commit（`history_config`）与 pull 读取器。回归：`compat_config_defaults_semantics` 新增 7 个 fetch-prune 用例——`fetch_prune_config_removes_stale_tracking_ref_without_cli_flag`、`remote_scoped_prune_config_overrides_fetch_prune`、`remote_scoped_prune_wins_across_scopes`、`fetch_cli_prune_flags_override_configured_prune`、`fetch_prune_accepts_git_numeric_booleans`、`fetch_prune_invalid_config_fails_before_fetch`、`fetch_all_invalid_prune_config_fails_before_any_fetch`——另有 `pull_rebase_accepts_git_numeric_boolean`；`compat_config_history_defaults` 新增 `history_defaults_accept_git_numeric_booleans_and_keep_only`。
 - 2026-07-13（plan-20260708 P1-06）：新增 `FetchRefspec`/`FetchRefPlan` 解析与映射层。显式 refspec 只请求并更新指定 source，`<src>:<dst>` 精确写目标；未显式指定时大小写不敏感地读取多值 `remote.<name>.fetch`（支持每侧一个匹配 `*`），没有配置才走所有 heads/mr 的默认 tracking 映射。多目标 ref + reflog + remote HEAD 在同一事务内，非 FF 需 `+`/`--force`，任一 worktree checkout 的本地目标分支拒绝写入；prune 按映射后的 tracking destination 判断存活，完整 fetch 会删除默认 source 已不再映射的 stale remote HEAD；`FETCH_HEAD` 记录全部选中 source（含 up-to-date），普通 fetch 不碰 `ORIG_HEAD`。回归：`compat_fetch_remote_refspec`。
 - 历史结论：当前文档应以这些提交之后的代码、测试和兼容矩阵为准；更早的迁移式文档只保留为背景，不再作为事实来源。
+- 2026-12-08 Wave AH（`RBT-01`/`CFP-17`/`GIC-06`）：支持 `fetch --prune-tags` 与通配标签清理、`lazy_fetch_objects` `GIT_TRACE2_PERF` `promisor`/`fetch_count` 及 `LIBRA_TRACE` 并行追踪。
 
 ## 当前状态
 
@@ -70,7 +71,7 @@ flowchart TD
 | 类别 | 未完成项 | 当前处理 |
 |---|---|---|
 | 兼容差异项 | `--atomic` / `--prune-tags` | 原始对照：`git fetch --atomic`（`-P`）；当前说明：`--atomic` 已公开——Libra fetch 的本地多 ref 更新本就单事务，该参数为接受并断言全有或全无；`--prune-tags` 已公开——仅在 `--prune` 生效且无显式 refspec 时删除远端不再通告的本地标签（`fetch.pruneTags`/`remote.<name>.pruneTags` 配置默认参与）。 |
-| 兼容差异项 | Git shallow 扩展参数 | 原始对照：`--deepen` / `--shallow-since` / `--shallow-exclude` / `--update-shallow` / `--unshallow` 等；当前说明：不支持——依赖回退过的 `ShallowOptions` 浅边界基础设施。 后续实现时需要补对应回归测试并同步兼容矩阵。 |
+| 兼容差异项 | Git shallow 扩展参数 | 原始对照：`--deepen` / `--shallow-since` / `--shallow-exclude` / `--update-shallow` 等；当前说明：这些未公开。`--unshallow` 已公开：要求仓库确有浅边界，拉取完整历史后清除浅边界；本地 Libra 源拒绝（D20），同时给出 `--depth` 时 unshallow 优先。 |
 
 ## 维护要求
 
@@ -255,24 +256,40 @@ with fixed protocol reasons. HTTP(S) discovery/advertisement framing is unchange
 
 ## SSH authentication and captured diagnostics
 
-Libra invokes SSH with `BatchMode=yes` for non-interactive, non-TTY, JSON and
-machine callers. In a human terminal with an effective `ask` policy
-(`ssh.strictHostKeyChecking` unset or `ask`), a first connection to an unknown
-SSH host shows a Git-compatible fingerprint confirmation prompt; accepting it
-writes the host key to your OpenSSH known-hosts destination and the original
-command continues, while rejecting, EOF or a changed host key fails closed.
+Libra **always** invokes SSH transport with `BatchMode=yes`. Interactive
+host-key confirmation is a separate Libra prompt enabled **only** in human
+output mode (never `--json` or `--machine`) when `stdin`, `stdout`, and
+`stderr` are all real TTYs (no environment override), when both Libra's policy
+and OpenSSH's effective `ssh -G` policy for the same transport options resolve
+to `ask`, when `UserKnownHostsFile` is not disabled (`none` or `/dev/null`),
+and when neither `ProxyCommand` nor `ProxyJump` is active. On a first
+connection to an unknown host, Libra runs bounded (`64 KiB` per stream)
+`ssh -G` and `ssh-keyscan`, wire-validates each scanned key (`ssh-ed25519`,
+`ssh-rsa`, `ecdsa-sha2-nistp256/384/521`), and binds each displayed algorithm
+and SHA-256 fingerprint to its validated record: entering `yes` appends all
+displayed validated keys, entering a single SHA-256 fingerprint (optional
+case-insensitive `SHA256:` prefix, **case-sensitive** Base64 body, unique match
+only) appends only that matching key, existing `known_hosts` bytes are
+preserved, and rejecting, EOF, ambiguous/unmatched input, or a changed host key
+fails closed (write I/O errors warn about possible partial writes and never
+retry).
 Libra never prompts for a private-key passphrase - load or unlock an encrypted
 key in `ssh-agent` before retrying. For host trust, verify the fingerprint
-through a trusted provider console or another trusted channel before manually
-updating `~/.ssh/known_hosts`, or make a separate interactive SSH connection and
-compare the displayed fingerprint. For example, `ssh -T git@github.com` uses
-GitHub; use the actual repository SSH user, host and port. Do not accept a
-fingerprint that has not been verified.
+through a trusted provider console or another trusted channel before accepting
+or manually updating `~/.ssh/known_hosts`, or make a separate interactive SSH
+connection and compare the displayed fingerprint. For example,
+`ssh -T git@github.com` uses GitHub; use the actual repository SSH user, host
+and port. Do not accept a fingerprint that has not been verified.
 
 `ssh.strictHostKeyChecking` retains its existing `ask`, `yes`, `accept-new` and
-`no` values. `ask` leaves that SSH option to the user's SSH configuration;
-`BatchMode=yes` still prevents interactive decisions. Explicit values are
-forwarded to SSH. Choose a host-trust policy appropriate to your repository.
+`no` values. `ask` leaves that SSH option to the user's SSH configuration (OpenSSH's
+effective `ssh -G` policy still governs whether Libra's prompt is eligible);
+`BatchMode=yes` still prevents OpenSSH interactive decisions. Explicit values
+are forwarded to SSH. Unreadable or corrupt config stores and invalid
+`ssh.strictHostKeyChecking` values in any scope fail closed before spawning SSH
+or `ssh-keyscan`, preserving config-error classification (`LBR-IO-001` for read
+failures, `LBR-CLI-002` for invalid values) with the key name, scope, and
+repair hint. Choose a host-trust policy appropriate to your repository.
 
 SSH stderr is always captured, including in terminal sessions. It is drained
 from process startup, retaining at most 64 KiB while counting and hashing the
@@ -440,3 +457,49 @@ See the user-facing `fetch` page for the local-path Git `objectformat=sha256` re
 **无参 `fetch` 的默认远程（2026-11-20，FP-07）：** `ConfigKv::get_current_remote()` 之后新增 `default_fetch_remote()` 回退——唯一 remote 或 `origin`；双非 origin remote 保持 `LBR-REPO-003`。用例 `command::fetch_test::fetch_without_repository_uses_git_default_remote` 覆盖 AC1–AC8。
 
 - 2026-11-25（I997-01 / #997）：显式 tag source 支持——`refs/tags/<name>`（或短名 DWIM：同名分支优先，其次 tag，最后广告的完整 OID）可映射到 tag 目的地（写 tag object）或 branch/其它 refs 目的地（写 peeled commit，且 tag object 与目标对象一并下载）；短目的地按 tag source 补全到 `refs/tags/*`；peel 最终非 commit 的 tag 在 branch 目的地 fail-closed 且不写 ref；`pull <tag>:<branch>` 以 peeled commit 进入既有 ff/merge。回归：`fetch_test::tag_refspec_*`（5 条）与 `pull_test::tag_refspec_*`（2 条），`fetch_test`+`pull_test` 135/135。
+- 2026-12-01（#530 CLN-01，ADR-CLN-04）：`fetch` 的 `refs/tags/*` 目标 refspec（精确与通配）要求源也位于 `refs/tags/` 下（否则以 `InvalidRefspec` / `LBR-CLI-002` 报 `a refs/tags/* destination requires a refs/tags/* source`）；新建 tag 始终允许，移动已有 tag（无论是否快进）必须带 `+` 或 `--force`，否则在 SQLite 事务 / Redb Phase-1 预检内整体原子拒绝（`RefUpdateRejected` / `LBR-CONFLICT-002` / 退出 128，`would clobber existing tag '<dst>' (requires '+' in the refspec or --force)`），不改写任何其它 ref、reflog 或 `FETCH_HEAD`。回归：`command::fetch_test::cln01_*`（26 个测试门）。
+- 2026-12-02（BR-24 / #866 2/2）：新增 `configured_remote_skip_fetch_all(remote_name)`，经 `read_cascaded_config_value_strict` 与 `parse_git_config_bool` 严格读取 `remote.<name>.skipFetchAll`（非法布尔 `LBR-CLI-002`、读失败 `LBR-IO-001`，在任何网络传输前 fail-closed）；在 `run_fetch` 的 `if all` 分支（覆盖 `fetch --all` 与 `fetch.all=true`）过滤掉 `skipFetchAll = true` 的远端，而显式 `libra fetch <remote>` 与 `fetch --multiple` 仍正常拉取该远端。回归：`command::fetch_test::skip_fetch_all`。
+
+- 2026-11-25（issues/480 HP-11）：精确单分支请求遇到空 advertisement 时返回 `couldn't find remote ref <name>`；通配 refspec 保持跳过。回归 `fetch_test::test_fetch_missing_remote_ref_diagnostic` 与 `pull_test::test_pull_deleted_upstream_branch_diagnostic`。
+
+- 2026-11-25（issues/480 HP-28）：路径不是仓库时 fetch 失败且 `FETCH_HEAD` 不变；已配置远端名优先于同名目录；本地 Libra 源可作为匿名路径参数。回归 `fetch_test::test_fetch_repository_path_and_url_matrix`。
+
+- 2026-11-25（issues/480 HP-05）：`--negotiation-tip` 接受完整/缩写 OID、ref/tag 与 `refs/heads/*` 等 glob；解析到 commit 后按祖先闭包过滤 have，缺失 ref 失败。回归 `fetch_test::test_fetch_negotiation_tip_have_glob_abbrev_and_missing_ref`。
+
+- 2026-11-29（issues/480 HP-06）：匿名路径/`file://`/相对路径 fetch 的 `FETCH_HEAD`-only 行为由同一测试覆盖；匿名 `--json` 的 `remotes[].remote` 为 URL、`name` 省略。pull 的匿名 tracking-ref 谓词仍未完成。
+
+- 2026-11-30（issues/976 I976-01）：`FETCH_HEAD` 可合并候选行（ADR-I976-01/02/03）——`FetchHeadRecord` 新增 `merge_candidate: bool` 并在 `build_fetch_head_records` 依据命令行显式 refspec 赋值；`format_fetch_head` 仅按 `record.merge_candidate` 渲染（`true` 输出 `<oid>\t\t<desc>`，`false` 输出 `<oid>\tnot-for-merge\t<desc>`）。
+- 2026-12-05（Wave AA：`CFP-18` #865、`CFP-21` #878、`CFP-22` #879、`CFP-23` #976）：
+  - `CFP-18`（#865）：`run_fetch`（`--all`）与 `execute_safe` 改为在返回首个失败错误前，先为所有成功的远端执行 `write_fetch_head`、释放 pack `.keep` 锁并输出人读/porcelain 报告，补齐 FP-11 AC5–AC8 回归。
+  - `CFP-21`（#878）：在 `dry_run` 与空更新早返回路径均构造 `fetch_head_records`，重写 `render_fetch_output` 统一在 stderr 输出 `From <display-remote>` 与 ` * branch/tag <name> -> FETCH_HEAD` 计划行（`show_fetch_head = write_fetch_head || dry_run`，覆盖 `--dry-run .`、`--dry-run <remote>` 与 `--dry-run --no-write-fetch-head`；非 dry-run `--no-write-fetch-head` 省略写入与计划行），移除旧版 `Already up to date with '...'` 与 `N objects fetched`，无变更配置抓取静默。
+  - `CFP-22`（#879）：`FetchRepositoryResult` 新增结构化 `rejected: Vec<FetchRefRejection>`，SQLite/Redb 更新路径捕获非快进、检出分支与标签冲突拒绝，`format_fetch_porcelain` 在返回错误前于 stdout 输出 `! <old> <new> <local-ref>` 拒绝行。
+  - `CFP-23`（#976）：`TagFetchMode::AutoFollow` 下不再把自动跟随标签传入 `build_fetch_head_records`（仍写入 `refs/tags/*`），并在 `FetchRepositoryResult.display_remote` 保留匿名 CLI 远端拼写（`.`、`../repo2`）供 `format_fetch_head` 使用（覆盖 `TC-1865` / `TC-2025`）。
+- 2026-12-05（Wave AB：`GIC-12` #875）：超过进程重试预算的仓库数据库锁争用返回 `RepositoryBusy { pending_repair_markers }`（点名繁忙数据库与待处理对象索引修复队列，不再误报 `LIBRA_STORAGE_TYPE`）；`fetch` 远端解析直接传播 DB 错误（`LBR-IO-001`）而非吞没为 `no configured remote`；非云命令的后台对象索引修复告警降级为 `tracing::debug!`，`cloud` 命令保持 `LBR-IO-002` fail-closed；全部 5 条原跳过的 `GII-15` 回归落地并通过。
+
+## Issue #1048 `ext::` 传输拒绝合同（I1048-02）与端到端传输（I1048-04）
+
+ext:: transport follows the configured policy
+
+ext:: denial does not spawn a child
+
+ext:: transports pass GIT_NAMESPACE and the working directory to the spawned command
+
+ext:: runs the command as an argument vector and does not use a shell
+
+`RemoteClient::from_spec_with_remote_and_confirmation` 在 `is_ssh_spec` 之前拦截 `ext::` 并调用 `allow_policy::evaluate_ext_policy`；缺省拒绝返回 `transport 'ext' not allowed`，在 `fetch` 经 `FetchError::InvalidRemoteSpec` 映射为 `LBR-CLI-003` 与退出码 `129`（Git 为 `fatal` / `128`），且不创建任何子进程。策略放行时构造 `SshClient::from_ext_spec(spec)`（I1048-09）：`ext_template::parse_ext_template` 按未转义空格分词并展开 `% `、`%%`、`%s`、`%S`（不支持的 `%G`/`%V` 与非法/截断转义在启动前拒绝），`SshClient::spawn_service` 直接以参数向量直启子进程（不经过 shell，元字符如 `;` 保持字面量），继承当前工作目录与 `GIT_NAMESPACE`，并导出 `GIT_EXT_SERVICE`（`git-upload-pack`/`git-receive-pack`）与 `GIT_EXT_SERVICE_NOPREFIX`（`upload-pack`/`receive-pack`）；子进程非 0 退出映射为退出码 `128`。完整 Libra 服务端 TC-2198 仍依赖 I1048-05、I1048-06 与 I1048-08。
+
+
+## Wave AC（2026-12-06，`CFP-06` / `CFP-08` / `CFP-16`）
+
+- `CFP-06`：支持自定义命名空间 `--prune` 与 `--refmap=""` 显式 `<src>:<dst>`。
+- `CFP-08`（重开并闭环 D20/PD-06）：本地 Libra 远程支持 `--depth` 与 `--unshallow`，计算真实深度边界并维护 `.libra/shallow`。
+- `CFP-16`：空 `remote.<name>.fetch` 仅拉取 `HEAD`（不回退默认分支通配映射）。
+- 2026-12-06（Wave AE `CFP-24` / `#997`、`CFP-25` / `#1000`、`MP2-08` / `#998`）：支持无目标 tag/非分支 refspec DWIM（关闭 `DEFER-I997-01`）、多 refspec 运行时失败原子回滚与 `--dry-run` 校验。
+
+## Wave AG & `R261209-02`（2026-12-08..09，`CFP-01` / `CFP-09` / `CFP-14` / `CFP-19` / `#686`）
+
+- `CFP-01`：`fetch.bundleURI`/`fetch.bundleCreationToken`、protocol v2 `bundle-uri`、`refs/bundles/*` 持久化与 `GIT_TRACE_PACKET`/`GIT_TRACE_PACKFILE`。
+- `CFP-09`：本地与 SSH fetch 消费 `remote.<name>.uploadpack`。
+- `CFP-14`：`apply_alternates_to_negotiation` 真实 alternates 协商。
+- `CFP-19`：任意 `refs/*` 自定义命名空间（`generic_reference`）本地 fetch 广告与 `--prune` 清理（`TC-1382`、`TC-1384`）。
+- `R261209-02`（`#686`）：`lazy_fetch_objects` 按严格级联读取 `promisor.quiet=true|false` 控制懒拉取进度抑制（无效布尔/读失败报错 fail-closed）；`fetch --unshallow --filter=<spec>` 支持浅克隆转部分克隆并写入 promisor / `extensions.partialClone`；`LocalClient::fetch_objects_with_unshallow` 同步校验 `uploadpack.allowfilter` / `uploadpackfilter.*`（含 `tree.maxDepth`）。

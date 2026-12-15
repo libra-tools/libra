@@ -1,5 +1,7 @@
 //! plan-20260713 M6 / DR-07 capture-graph contract.
 
+#![cfg(feature = "storage-sqlite")]
+
 use std::{
     collections::BTreeMap,
     path::PathBuf,

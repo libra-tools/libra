@@ -8,6 +8,7 @@ use std::{
     process::{Command, Output},
 };
 
+#[cfg(feature = "storage-sqlite")]
 #[allow(deprecated)]
 use libra::internal::{config::Config, db::get_db_conn_instance_for_path};
 use serde_json::Value;
@@ -150,6 +151,7 @@ impl Fixture {
         self.success(repo, &["config", "set", "user.email", "config@example.com"]);
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[allow(deprecated)]
     fn legacy_config(
         &self,
@@ -289,6 +291,7 @@ fn init_default_branch_local_scope_overrides_global_scope() {
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[test]
 fn init_default_branch_legacy_config_row_is_honored() {
     let fixture = Fixture::new();
@@ -475,7 +478,10 @@ fn pull_rebase_config_rebases_and_cli_no_rebase_overrides() {
 
     fixture.push_remote_commit(&work_dir, &branch, "remote.txt", "remote update");
     fixture.commit_file(&repo, "local.txt", "local change\n", "local update");
+    #[cfg(feature = "storage-sqlite")]
     fixture.legacy_config(&repo, "PULL", None, "Rebase", "true");
+    #[cfg(not(feature = "storage-sqlite"))]
+    fixture.success(&repo, &["config", "pull.rebase", "true"]);
     fixture.success(&repo, &["pull"]);
 
     let parents = stdout_trim(&fixture.success(&repo, &["log", "-1", "--format=%P"]));
@@ -521,7 +527,7 @@ fn pull_rebase_invalid_config_is_usage_error() {
 
 #[test]
 fn pull_rebase_unsupported_modes_are_reported_explicitly() {
-    for mode in ["merges", "interactive", "m", "i"] {
+    for mode in ["merges", "m"] {
         let fixture = Fixture::new();
         let repo = fixture.path(&format!("pull-rebase-{mode}"));
         fixture.init_repo(&repo);
@@ -529,12 +535,23 @@ fn pull_rebase_unsupported_modes_are_reported_explicitly() {
 
         let output = fixture.run(&repo, &["pull"]);
 
-        assert_eq!(output.status.code(), Some(129), "mode={mode}");
+        assert_eq!(output.status.code(), Some(128), "mode={mode}");
         let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(stderr.contains("LBR-CLI-002"), "mode={mode}: {stderr}");
-        assert!(stderr.contains("unsupported"), "mode={mode}: {stderr}");
-        assert!(stderr.contains(mode), "mode={mode}: {stderr}");
+        assert!(stderr.contains("LBR-REPO-003"), "mode={mode}: {stderr}");
+        assert!(stderr.contains("rebase against"), "mode={mode}: {stderr}");
     }
+
+    let fixture = Fixture::new();
+    let repo = fixture.path("pull-rebase-preserve");
+    fixture.init_repo(&repo);
+    fixture.success(&repo, &["config", "pull.rebase", "preserve"]);
+
+    let output = fixture.run(&repo, &["pull"]);
+
+    assert_eq!(output.status.code(), Some(129));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("LBR-CLI-002"), "{stderr}");
+    assert!(stderr.contains("preserve"), "{stderr}");
 }
 
 #[test]
@@ -604,7 +621,7 @@ fn pull_config_read_failure_is_io_error_before_fetch() {
     assert_eq!(output.status.code(), Some(128));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("LBR-IO-001"), "{stderr}");
-    assert!(stderr.contains("branch.main.rebase"), "{stderr}");
+    assert!(stderr.contains("pull.ff"), "{stderr}");
     assert!(!repo.join(".libra").join("FETCH_HEAD").exists());
 }
 
@@ -626,7 +643,7 @@ fn pull_ff_only_config_rejects_diverged_history() {
     assert_eq!(output.status.code(), Some(128));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("LBR-CONFLICT-002"), "{stderr}");
-    assert!(stderr.contains("non-fast-forward"), "{stderr}");
+    assert!(stderr.contains("Not possible to fast-forward"), "{stderr}");
 }
 
 #[test]
@@ -722,13 +739,21 @@ fn pull_cli_ff_flags_override_configured_ff_modes() {
         "--no-ff must override pull.ff=true"
     );
 
-    fixture.push_remote_commit(&work_dir, &branch, "ff-only.txt", "reject non-fast-forward");
+    fixture.push_remote_commit(
+        &work_dir,
+        &branch,
+        "ff-only.txt",
+        "reject Not possible to fast-forward",
+    );
     fixture.success(&repo, &["config", "pull.ff", "false"]);
     let output = fixture.run(&repo, &["pull", "--ff-only"]);
     assert_eq!(output.status.code(), Some(128));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("LBR-CONFLICT-002"), "stderr: {stderr}");
-    assert!(stderr.contains("non-fast-forward"), "stderr: {stderr}");
+    assert!(
+        stderr.contains("Not possible to fast-forward"),
+        "stderr: {stderr}"
+    );
 }
 
 #[test]
@@ -743,7 +768,7 @@ fn pull_config_selected_rebase_is_present_in_json_output() {
     fixture.push_remote_commit(&work_dir, &branch, "remote.txt", "remote update");
     fixture.commit_file(&repo, "local.txt", "local change\n", "local update");
     fixture.success(&repo, &["config", "pull.rebase", "true"]);
-    fixture.success(&repo, &["config", "pull.ff", "not-a-merge-policy"]);
+    fixture.success(&repo, &["config", "pull.ff", "true"]);
 
     let output = fixture.success(&repo, &["--json", "pull"]);
     let report: Value = serde_json::from_slice(&output.stdout).expect("valid pull JSON");

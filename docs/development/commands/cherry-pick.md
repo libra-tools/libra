@@ -109,3 +109,9 @@ single conflict-label helper
 - 2026-11-23（SA-05 / #730）：`--ff` 快进条件扩展为「目标单父且父为 HEAD」或「目标无父且 HEAD unborn」；unborn 情形先按目标创建/更新当前分支引用（`Branch::create_branch_exclusive`/`update_branch`），再走既有 `reset --hard` 检出索引与工作区；未跟踪覆盖检查（`ensure_no_untracked_overwrite`）仍在任何写入之前。unborn 上的非快进 pick、冲突暂停与 `--abort` 保持现状（`DEFER-SA-17`）。回归：`cherry_pick_unborn_ff_root_commit_tc0513`（AC1–AC5）、`cherry_pick_unborn_ff_refuses_untracked_overwrite`（AC6–AC8）；`cherry_pick_test` 89/89。
 
 - 2026-11-23（SA-07c / #728）：仅当**第一个**修订位置参数恰为 `-` 时改写为上一次检出目标（复用 `switch::resolve_previous_checkout_target`，直接取其 commit），其余位置的 `-` 仍按普通修订解析；`-s -` 组合生效；导航记录错误原样透传（不可用 `LBR-CLI-003`、读取失败 `LBR-IO-001`、损坏 `LBR-REPO-002`，后两者专项验收 `DEFER-SA-23`）。回归：`cherry_pick_previous_branch_shorthand`（AC1–AC3、AC6）、`cherry_pick_t3501_12_signoff_dash_tc0484`（AC4–AC5）；`cherry_pick_test` 92/92、`compat_noninteractive_history_controls` 33/33。
+- 2026-12-01（#631 / `I631-02`）：`run_cherry_pick` 在非 `-n` 启动前通过 `resolve_cherry_pick_signing_snapshot` 按「`-S`/`--no-gpg-sign` > `commit.gpgSign` > `vault.signing`（Git bool-or-int）」解析签名决策并快照入 `CherryPickOpts.signing_policy` / `signing_resolved`（冲突后 `--continue` 沿用快照，不受中途配置更改影响，旧状态行无此字段则回退现场解析）；新增领域错误 `CherryPickError::CommitSigning`（`LBR-AUTH-001`，修复此前 `SaveFailed`→`LBR-IO-002` 误映）与 `CherryPickError::HistoryConfig`（读失败 `LBR-IO-001`、非法布尔 `LBR-CLI-002`）；签名失败在 `save_object` 之前返回，HEAD 与提交计数不变。
+
+- 2026-12-06（Wave AC `SAA-03`/`SAA-04`/`SAA-06`）：① `SAA-03` 落地 `--empty` 与 sequencer 控制选项互斥校验、显式 `--empty=stop` 与多提交空停止恢复；② `SAA-04` 接入 `rev-list --reverse` 非线性范围序与 `..B`/`A..`/`A...B`/`^A B` 语法及 Git >= 2.21 `-m`/`--mainline`；③ `SAA-06` 落地 `--[no-]rerere-autoupdate` 互斥与多冲突持久化、通用 unborn `HEAD` 支持、`ORIG_HEAD` 抑制及 `--ff` 暂存条目保护。
+
+- 2026-12-06（Wave AD `MP2-21` / `#1028`）：冲突 `cherry-pick` 与 `cherry-pick -n` 统一对齐 Git 退出码 `1`。
+- 2026-12-06（Wave AE `PLM-07` / `#543`）：对齐 `could not apply` 冲突与提示文案、未出生 HEAD `--abort` 清理、`--continue` 空补丁 `--empty` 处理及 `-x`/`-s` 页脚格式。

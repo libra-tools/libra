@@ -16,15 +16,31 @@ libra rev-parse [OPTIONS] [SPEC]...
 - a short object ID with `--short`
 - a symbolic branch name with `--abbrev-ref`
 
-It also supports `--show-toplevel` to print the absolute repository root for a working tree. When no `<SPEC>` is provided and no `--default` is given, nothing is resolved and nothing is printed, matching Git; multiple `<SPEC>` arguments are each resolved on their own line. The output-filter flags (`--flags`/`--no-flags`/`--revs-only`/`--no-revs`) instead classify each argument as a flag, revision, or path and print a filtered subset.
+It also supports `--show-toplevel` to print the absolute repository root for a working tree. Inside a repository, with no `<SPEC>` and no query mode or `--default`, the command prints nothing and exits `0`; multiple `<SPEC>` arguments are each resolved on their own line. The output-filter flags (`--flags`/`--no-flags`/`--revs-only`/`--no-revs`) instead classify each argument as a flag, revision, or path and print a filtered subset.
 
 The shared strict object-spec parser supports `@` as `HEAD`, full tag refs,
 `^N`/`~N`, `^{commit|tree|blob|tag|object}` and recursive `^{}` peeling,
 numeric reflog selectors (`main@{1}`, `HEAD@{0}`, or `@{1}` for the current
-branch), and `<tree-ish>:<path>`. It consumes the entire spec, so malformed
-suffixes cannot silently degrade to a different object. Reflog date selectors,
-`@{-N}`, `@{upstream}`/`@{push}`, and relative `./`/`../` tree paths remain
-unsupported and fail explicitly.
+branch), prior-checkout selectors (`@{-N}` for `N >= 1`, including chained
+`@{-N}@{upstream}` and `@{-N}~<k>`; `@{-0}` and out-of-range indices fail
+with exit 128), case-insensitive upstream selectors (`@{upstream}`, `@{u}`,
+`@{UPSTREAM}`, `@{U}`, and explicit `<branch>@{upstream}` / `<branch>@{u}` —
+on detached HEAD implicit `@{upstream}`/`@{u}` fail with
+`HEAD does not point to a branch` while explicit `<branch>@{upstream}` /
+`<branch>@{u}` still resolve `<branch>`'s upstream), and
+`<tree-ish>:<path>` (including leading `./` and `../` relative tree paths
+resolved relative to the current directory — paths escaping the working tree
+fail, and other commands besides `cat-file` and `rev-parse` do not enable
+relative tree paths yet). It consumes the entire spec, so malformed suffixes
+cannot silently degrade to a different object. Reflog date selectors remain unsupported and fail explicitly; case-insensitive `@{push}` / `<branch>@{push}` (e.g. `@{PUSH}`, `@{pUSh}`, `@{PuSH}`) resolves following Git's `branch_get_push_1`: on detached HEAD, implicit `@{push}` fails with `HEAD does not point to a branch` while explicit `<branch>@{push}` still resolves `<branch>`'s push destination; push remote selection follows `branch.<name>.pushRemote` → `remote.pushDefault` → `branch.<name>.remote` → unique remote → `origin`; explicit `remote.<r>.push` refspecs (supporting `+`, single-`*` wildcards, and `^` exclusions) and `remote.<r>.mirror=true` map through `remote.<r>.fetch` (`tracking_for_push_dest`); and all `push.default` modes are supported: `nothing`, `matching`, `current`, `upstream`/`tracking` (returning the configured upstream directly without requiring `pushRemote` to match the upstream remote, matching Git `remote.c:2003-2004`), and default/unset or explicit `simple` (requiring both upstream and `tracking_for_push_dest` to exist and resolve to the exact same tracking ref, failing with `no upstream configured for branch '<name>'`, `push destination '<ref>' on remote '<r>' has no local tracking branch`, or `cannot resolve 'simple' push to a single destination`). With `--verify` or `--short`, a full-length object ID is accepted without checking that the object exists (as in Git); use `<id>^{object}` to require that the object is present. The Git options `--all`, `--exclude`, and `--exclude-hidden` are not supported yet: they are rejected as unresolvable revisions (exit 129). They are tracked in #947.
+
+rev-parse git-path queries resolve objects, hooks and index paths to the files Libra actually uses.
+
+git-path queries reject absolute paths, backslashes, paths with .. components, and names other than objects, hooks and index.
+
+In a linked worktree, git-path queries print a path relative to the current directory, while Git prints an absolute path.
+
+Inside a repository, rev-parse with no arguments prints nothing and exits 0; without a revision, --verify and --short fail with exit code 128, and --abbrev-ref, --symbolic, --symbolic-full-name and --sq print nothing.
 
 Index-path specs resolve the current worktree index: `:<path>` reads the
 stage-0 entry, `:<n>:<path>` (n = 0–3) reads that merge stage (`:0:p` ≡ `:p`),
@@ -35,6 +51,8 @@ escaping the worktree all fail with `LBR-CLI-003` (exit 129).
 
 Message-search specs find a commit by its message body (everything after the
 blank line that ends the commit header): `:/<regex>` starts from HEAD plus
+
+Colons inside a ^{/pattern} search are not path separators.
 every local branch, remote-tracking branch, and tag; `<rev>^{/<regex>}` starts
 from `<rev>`. Both walk ancestors newest-first by committer timestamp and
 return the first match. A leading `!-` negates the match, `!!` keeps a literal
@@ -51,14 +69,12 @@ tree, including conflict markers. It disappears after `merge --continue`,
 six historical pseudo-refs (`ORIG_HEAD`, `MERGE_HEAD`, `CHERRY_PICK_HEAD`,
 `REVERT_HEAD`, `REBASE_HEAD`, and `FETCH_HEAD`) remain rejected as revisions.
 
-### `--show-ref-storage-format`
+### `--show-ref-storage-format` / `--show-ref-format`
 
-Print the repository's ref storage backend. Libra stores refs in SQLite, so this
-always prints `sqlite` (Git's `files`/`reftable` backends are not implemented —
-see `COMPATIBILITY.md`, intentionally-different). `--json` returns
-`{"ref_storage_format": "sqlite"}`.
+Print the repository's active ref storage backend (`sqlite` or `redb` across dual-backend repositories; Git's `--show-ref-format` spelling is accepted as an alias as of Wave AD `PLM-10`). `--json` returns `{"ref_storage_format": "<sqlite|redb>"}`.
 
 ```bash
+libra rev-parse --show-ref-format
 libra rev-parse --show-ref-storage-format
 ```
 
@@ -82,9 +98,9 @@ suffix). The `refs/`-qualified forms (`refs/tags/`, `refs/heads/`,
 
 | Flag | Description |
 |------|-------------|
-| `--verify` | Assert that `<SPEC>` resolves to exactly one object; print it, or exit 128 on failure (silent exit 1 under the global `--quiet` / `-q`). |
+| `--verify` | Assert that `<SPEC>` names exactly one object; print it, or exit 128 on failure (including when no revision is given; silent exit 1 under the global `--quiet` / `-q`). A full-length object ID is accepted without checking that the object exists (use `<id>^{object}` to require it). |
 | `--show-object-format[=<mode>]` | Print the repository's object format (`sha1`, `sha256`, or Libra's `blake3`). `storage` (the default), `input`, and `output` all report `core.objectformat`; `compat` prints an empty line because Libra has no compatibility hash. Other modes are `LBR-CLI-002`. Mutually exclusive with a SPEC. |
-| `--short[=<n>]` | Print a non-ambiguous abbreviated object ID: start at `<n>` (default 7, minimum 4) and lengthen digit by digit until no OTHER object shares the prefix. A full-length object ID of the repository's hash kind is accepted even when the object is absent (Git abbreviates it anyway); `--verify --short` keeps that behaviour, while `--verify` without `--short` still requires the object to exist. |
+| `--short[=<n>]` | Print a non-ambiguous abbreviated object ID: start at `<n>` (default 7, minimum 4) and lengthen digit by digit until no other object shares the prefix; an object that is not in the object database is abbreviated to the shortest prefix, at least the requested length, that no existing object shares. Fails with exit 128 when no revision is given. If the object database cannot be read while abbreviating, the command fails instead of printing an abbreviation. |
 | `--sq` | Shell-quote the resolved object name (single-quoted) for safe shell consumption. Only affects the resolved-revision output, not query modes like `--show-toplevel`. |
 | `--abbrev-ref` | Print the symbolic branch name instead of a commit hash. |
 | `--symbolic-full-name` | Resolve the spec to its full ref name (`refs/heads/<branch>`, `refs/tags/<tag>`, `refs/remotes/<remote>/<branch>`, or `HEAD` when detached). A valid object that is not a ref prints nothing (exit 0); an unresolvable name fails with exit 128. |
@@ -98,7 +114,8 @@ suffix). The `refs/`-qualified forms (`refs/tags/`, `refs/heads/`,
 | `--is-shallow-repository` | Print `true` when `.libra/shallow` contains at least one shallow boundary, `false` otherwise. |
 | `--git-dir` | Print the path to the `.libra` directory (Libra's `$GIT_DIR`). In Libra this is always absolute. |
 | `--absolute-git-dir` | Like `--git-dir`, but always the canonicalized absolute path. (In Libra `--git-dir` is already absolute, so the two coincide.) |
-| `<SPEC>` | Object/revision spec to resolve. Supports typed peel, numeric reflog selectors, `REV:path`, index paths (`:<path>`, `:<n>:<path>`), and commit-message search (`:/<regex>`, `<rev>^{/<regex>}`); when omitted together with `--default`, nothing is resolved and nothing is printed. |
+| `--git-path <path>` | Resolve `<path>` (`objects`, `hooks`, or `index`) to the path Libra actually uses, relative to the current directory. Rejects leading `/`, backslashes, `..`, and non-whitelisted names with `LBR-CLI-002` (exit 129). Mutually exclusive with `<SPEC>`. |
+| `<SPEC>` | Object/revision spec to resolve. Supports typed peel, numeric reflog selectors, `REV:path`, index paths (`:<path>`, `:<n>:<path>`), and commit-message search (`:/<regex>`, `<rev>^{/<regex>}`); prints nothing when omitted (with no query flag or `--default`). |
 
 ## Common Commands
 
@@ -161,9 +178,11 @@ With `--show-toplevel`:
 }
 ```
 
-`mode` is one of `resolve`, `short`, `abbrev_ref`, `symbolic_full_name`, `symbolic`, `show_toplevel`, `show_prefix`, `show_cdup`, `is_inside_work_tree`, `is_inside_git_dir`, `is_bare_repository`, `is_shallow_repository`, `git_dir`, or `absolute_git_dir`.
+`mode` is one of `resolve`, `short`, `abbrev_ref`, `symbolic_full_name`, `symbolic`, `show_toplevel`, `show_prefix`, `show_cdup`, `is_inside_work_tree`, `is_inside_git_dir`, `is_bare_repository`, `is_shallow_repository`, `git_dir`, `absolute_git_dir`, `git_path`, or `show_object_format`.
 
-With a **single** `<SPEC>`, `data` is one such object (the shape above). With **multiple** `<SPEC>` arguments, `data` is a JSON **array** of those objects, one per spec, in order. With **no** `<SPEC>` and no `--default`, `data` is an empty array. In an **output-filter** mode (`--flags`/`--no-flags`/`--revs-only`/`--no-revs`), `data` is a JSON **array of strings** — the filtered tokens (resolved object names for revisions, verbatim for kept flags/paths).
+With no arguments, data is an empty array.
+
+With a **single** `<SPEC>`, `data` is one such object (the shape above). With **multiple** `<SPEC>` arguments, `data` is a JSON **array** of those objects, one per spec, in order. In an **output-filter** mode (`--flags`/`--no-flags`/`--revs-only`/`--no-revs`), `data` is a JSON **array of strings** — the filtered tokens (resolved object names for revisions, verbatim for kept flags/paths).
 
 ## Parameter Comparison: Libra vs Git vs jj
 
@@ -182,6 +201,7 @@ With a **single** `<SPEC>`, `data` is one such object (the shape above). With **
 | Output filters | `--flags`/`--no-flags`/`--revs-only`/`--no-revs` | same | N/A |
 | Shell-quoted output | `--sq` | `--sq` | N/A |
 | Work tree root | `--show-toplevel` | `--show-toplevel` | `jj root` |
+| Path inside the git directory | `rev-parse --git-path <path>` | `git rev-parse --git-path <path>` | N/A |
 | JSON output | `--json` | No | No |
 
 A `--` separator splits revisions from paths in every mode (`rev-parse <rev> -- <path>`): arguments after `--` are paths, never revisions, and the `--` is echoed where path output applies. The single-revision modes `--verify` and `--short` print only the one resolved object (never the paths).
@@ -196,7 +216,33 @@ A short object name that matches multiple **distinct** objects fails with `error
 |----------|-----------------|------|
 | Invalid target ref | `LBR-CLI-003` | 129 |
 | Ambiguous short object name | `LBR-CLI-003` | 129 |
+| `--verify`/`--short` without a revision | `LBR-CLI-003` | 128 |
 | `--verify`/`--short` combined with an output-filter flag | `LBR-CLI-002` | 129 |
+| Invalid or unsupported `--git-path` argument | `LBR-CLI-002` | 129 |
 | Invalid work tree state | `LBR-REPO-003` | 128 |
 | Failed to read repository metadata | `LBR-IO-001` | 128 |
 | Corrupt stored refs/config | `LBR-REPO-002` | 128 |
+
+rev-parse resolves MERGE_AUTOSTASH while held.
+
+Symmetric-difference `A...B` (an omitted side resolves as `HEAD`) prints `<B_oid>`, `<A_oid>`, then `^<merge-base>` for every best common ancestor; unrelated histories print only the two commit ids.
+
+## Wave AD Notes (`PLM-10`)
+
+- `--show-ref-format` (alias of `--show-ref-storage-format`) reports the active dual-backend storage format (`sqlite` or `redb`).
+- Adds ref-selection pseudo-options `--all`, `--branches[=<pattern>]`, `--tags[=<pattern>]`, `--remotes[=<pattern>]`, `--glob=<pattern>`, `--exclude=<glob>`, `--exclude-hidden=<section>`, and `--not` (toggling `^` negation for subsequent revision outputs).
+## Wave AE Notes (`PLM-04`)
+
+- Supports repeatable `--short[=<n>]` (last-wins) honoring `core.abbrev`, raw OID handling under `--abbrev-ref`, and `--sq` shell-quoted output formatting.
+## Wave AF Notes (`CFP-13`)
+
+- **`--show-ref-storage-format` (`CFP-13` / `#750`)**: reports the repository's configured `extensions.refstorage` format (`files` / `reftable`) when set, or the active storage backend (`sqlite` / `redb`) otherwise.
+
+## Wave AG Notes (`CFP-19`)
+
+- Falls back to `generic_reference` lookup when resolving arbitrary `refs/*` custom namespaces and unconfigured `refs/remotes/*` generic references across both SQLite and Redb (`CFP-19` / `#876`).
+
+## Wave AH Notes (`GIC-02`, `GIC-14`, `GIC-17`)
+
+- **`transfer.hideRefs` (`GIC-02` / `#557`)**: honors cascaded `transfer.hideRefs` with `--exclude-hidden=<section>` (`TC-3459`).
+- **Effective bare classification (`GIC-14`, `GIC-17`)**: `--is-bare-repository` and `--is-inside-work-tree` follow Git `setup.c` precedence (`--work-tree` / non-empty `GIT_WORK_TREE` > global `--bare` > `core.bare=true`, `TC-2569`).

@@ -6,6 +6,7 @@ use std::{
     process::{Command, Output},
 };
 
+#[cfg(feature = "storage-sqlite")]
 use sea_orm::{ConnectionTrait, Database, DbBackend, Statement};
 use serde_json::Value;
 use tempfile::{TempDir, tempdir};
@@ -263,6 +264,7 @@ fn deleted_latest_previous_branch_fails_closed_without_falling_back() {
     assert_eq!(fixture.rev_parse("HEAD"), head);
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn malformed_latest_navigation_record_fails_closed() {
     let (fixture, _, topic) = repo_with_topic();

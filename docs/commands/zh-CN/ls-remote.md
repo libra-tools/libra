@@ -3,10 +3,10 @@
 列出远程仓库通告的引用，不下载对象，也不更新本地引用。
 
 ```bash
-libra ls-remote [OPTIONS] <repository> [patterns...]
+libra ls-remote [OPTIONS] [<repository> [patterns...]]
 ```
 
-在 Libra 仓库内运行时，`<repository>` 可以是已配置的远程名称，也可以是 URL，或本地 Git/Libra 仓库路径。
+在 Libra 仓库内运行时，`<repository>` 可以是已配置的远程名称，也可以是 URL，或本地 Git/Libra 仓库路径。省略仓库参数时，ls-remote without a repository uses the only remote or origin：仅在省略仓库且非 `--quiet`/`--json`/`--get-url` 时，发现引用成功后向 stderr 打印脱敏后的 `From <url>`；如果没有可用远程（无配置远程，或多个远程中不存在 `origin`），命令以退出码 `128`（`LBR-REPO-003`）失败。与 Git 的差异：Libra 的 `-q`/`--quiet` 是全局静默，会同时抑制 `From` 行与 stdout 的引用列表，而 Git 的 `-q` 只抑制 `From` 行。
 
 ## 选项
 
@@ -16,6 +16,7 @@ libra ls-remote [OPTIONS] <repository> [patterns...]
 | `-t`, `--tags` | 只显示 `refs/tags/*` 标签引用 | `libra ls-remote --tags origin` |
 | `--refs` | 省略 `HEAD` 和以 `^{}` 结尾的 peeled 标签引用 | `libra ls-remote --refs origin` |
 | `--symref` | 在对应 OID 行之前打印 symbolic-ref 目标（如 `ref: refs/heads/main\tHEAD`）。远端通告的 `symref=` capability 优先；缺失 capability 时（尤其本地 Libra 源），使用与 fetch 相同的 HEAD OID / 分支 tip 解析器合成 `HEAD`。 | `libra ls-remote --symref origin` |
+| `--upload-pack <EXEC>` | 仅对本地路径或 `file://` 仓库用给定可执行程序代替内置 upload-pack（网络 URL 以退出码 129 拒绝） | `libra ls-remote --upload-pack=./helper /path/to/repo.git` |
 | `patterns...` | 匹配完整引用名或尾部路径组件；`*` 和 `?` 遵循 Git 风格 glob 行为，并且可以匹配 `/` | `libra ls-remote origin main 'refs/heads/*'` |
 
 ## 人类可读输出
@@ -85,6 +86,8 @@ HTTP(S) 发现也可在本地 Libra 仓库外执行：没有仓库配置时使�
 | 仓库/配置读取失败 | `LBR-IO-001` | 128 | -- |
 | 找不到具名远程、URL 无效或不受支持，或 ref pattern 无效 | `LBR-CLI-003` | 129 | 使用 `libra remote -v` 检查已配置的远程 |
 | 不支持的排序键 | `LBR-CLI-002` | 129 | 使用 `--sort=refname` 或 `--sort=version:refname` |
+| 网络 URL、bundle 文件、空路径或以 `-` 开头的 `--upload-pack` 程序路径 | `LBR-CLI-002` | 129 | `--upload-pack` 仅支持本地路径或 `file://` 仓库，且启动前拒绝 `-` 开头程序路径 |
+| `--upload-pack` 程序缺失或 helper 非 0 退出 | `LBR-NET-001` | 128 | 检查可执行程序路径与退出状态 |
 | 其它远端认证或授权拒绝 | `LBR-AUTH-002` | 128 | 检查 SSH key / HTTP 凭据与仓库权限 |
 | discovery 期间 SSH 公钥拒绝 | `LBR-AUTH-002` | 128 | 检查实际选择的密钥、SSH agent 与仓库权限；参阅 [SSH 设置指南](https://libra.tools/en/docs/getting-started/ssh) |
 | 网络或传输失败 | `LBR-NET-001` | 128 | 检查远程 URL 与网络连接 |
@@ -100,6 +103,19 @@ HTTP(S) 发现也可在本地 Libra 仓库外执行：没有仓库配置时使�
 - `ls-remote` 只执行协议发现（对本地 Git 仓库等价于 `git-upload-pack --advertise-refs`）。
 - 它不会写入对象、远程跟踪引用、配置或工作树文件。
 - `--heads` 和 `--tags` 可以组合使用，以同时显示分支和标签引用，同时排除 `HEAD`。
+- `--upload-pack=<program>` 仅对本地路径或 `file://` 仓库生效（网络 URL 如 `https://`、`ssh://` 与 bundle 文件以 `LBR-CLI-002` 退出 `129`）。Libra 直接以参数向量 `[<program>, <绝对仓库路径>]` 启动程序，不经 shell（shell 元字符按字面量对待；与 Git 经 shell 执行 `<prog> '<path>'` 不同），并先向子进程 stdin 写入 `0000` flush 且关闭 stdin 再读取广告（与 Git 读完广告再写 flush 的顺序不同）；广告上限 16 MiB（`16777216` 字节），超限或坏 pkt-line 以 `LBR-NET-002` 退出 `128`，程序不存在或 helper 非 0 退出以 `LBR-NET-001` 退出 `128`，以 `-` 开头的程序路径在启动前以 `LBR-CLI-002` 退出 `129`。与 Git 的有意差异：Git 的 `connect.c` 仅拒绝 `-` 开头的仓库路径而不检查 `--upload-pack` 程序路径；当 helper 输出完整广告后非 0 退出时，Git 在 `disconnect_git` 中丢弃返回值并退出 `0`，而 Libra 退出 `128`；当广告超限、出现非十六进制坏 pkt-line 标头，或关闭 stdin 后连续 5 秒没有收到广告字节时，Libra 会先 `kill` 并 `wait` 回收 helper 子进程再以 `128`（`LBR-NET-002`）返回（Git 不设该 5 秒读空闲超时）。
+
+upload-pack is a program path plus the resolved repository, not a shell command
+
+upload-pack failures exit 128 and a program path starting with a dash is rejected
+
+upload-pack kills a helper that hangs or sends a bad advertisement
+
+- 仅对 `ls-remote` 且不带 `--upload-pack` 的普通本地路径（不含 `file://` URL 与 SSH 写法），当 `<dir>/.git` 不存在（`symlink_metadata` 返回 `NotFound`）且父目录存在同级 `.libra` 仓库时，打开 `<dir>`；真实 `.git` 目录或符号链接（含悬空符号链接）不会被替换，`From <url>`、`--get-url`、`--json` 的 `url` 与诊断仍保留原路径。`fetch`、`pull`、`clone` 与 `push` 对缺失的 `.git` 路径不改道，仍报错且不改动同级 `.libra` 仓库。
+
+a missing .git path opens the sibling Libra repository
+
+fetch and push still fail on a missing .git path
 
 ## 畸形 HTTP(S) discovery 响应
 
@@ -147,15 +163,22 @@ Clone 将主机核验指引放在结构化 hints 中；其它命令边界在 mes
 
 ## SSH 认证与捕获诊断
 
-Libra 以 `BatchMode=yes` 启动 SSH（用于非交互、非 TTY、JSON 与 machine 调用方）。
-在人类终端且有效政策为 `ask`（`ssh.strictHostKeyChecking` 未设或为 `ask`）时，
-首次连接未知 SSH 主机会显示与 Git 相容的指纹确认提示；接受后把主机密钥写入你
-OpenSSH 配置的目的 known-hosts，并继续原命令；拒绝、EOF 或主机密钥变更则失败
-关闭。Libra 不询问私钥口令——重试前请先在 `ssh-agent` 中加载或解锁加密私钥。
-主机信任应先通过可信服务商控制台或其它可信渠道核对指纹，再手动更新
-`~/.ssh/known_hosts`；也可以单独建立交互 SSH 连接，核对显示的指纹后才接受。
-`ssh -T git@github.com` 是 GitHub 示例，请使用实际仓库 SSH 用户、主机和端口，
-不要接受未经核验的指纹。
+Libra 在所有场景下**始终**以 `BatchMode=yes` 启动 SSH 传输。未知主机密钥确认是
+独立的 Libra 提示，仅在同时满足以下条件时启用：human 输出模式（排除 `--json` 与
+`--machine`）、`stdin`/`stdout`/`stderr` 全部为真实 TTY（无环境变量绕过）、Libra
+策略与同一 transport 选项下的 OpenSSH `ssh -G` 有效策略均为 `ask`、
+`UserKnownHostsFile` 未被禁用（非 `none` 或 `/dev/null`），且无有效
+`ProxyCommand`/`ProxyJump`。首次连接未知主机时，Libra 以单流 `64 KiB` 有界读取
+运行 `ssh -G` 与 `ssh-keyscan`，完整校验扫描公钥 wire 格式（仅允许 `ssh-ed25519`、
+`ssh-rsa`、`ecdsa-sha2-nistp256/384/521`）并将展示的算法与 SHA-256 指纹同源绑定：
+输入 `yes` 会追加全部已展示的有效密钥，输入单个 SHA-256 指纹（可选忽略大小写的
+`SHA256:` 前缀，Base64 主体**区分大小写**，仅唯一匹配）则只追加该对应密钥，既有
+`known_hosts` 字节保持完整；拒绝、EOF、歧义/未匹配输入或主机密钥变更均
+fail-closed（写入 I/O 失败会提示手动检查可能的部分写入且绝不重试）。Libra 不询问
+私钥口令——重试前请先在 `ssh-agent` 中加载或解锁加密私钥。主机信任应先通过可信服
+务商控制台或其它可信渠道核对指纹，再接受或手动更新 `~/.ssh/known_hosts`；也可以
+单独建立交互 SSH 连接，核对显示的指纹后才接受。`ssh -T git@github.com` 是 GitHub
+示例，请使用实际仓库 SSH 用户、主机和端口，不要接受未经核验的指纹。
 
 上述严格的 discovery 公钥拒绝使用固定 hint：检查
 `libra config list --ssh-keys`、SSH agent 与仓库权限，并链接
@@ -167,8 +190,12 @@ OpenSSH 配置的目的 known-hosts，并继续原命令；拒绝、EOF 或主�
 接受该 SSH discovery 失败的 `LBR-AUTH-002` 与旧 `LBR-NET-002`。
 
 `ssh.strictHostKeyChecking` 保留既有 `ask`、`yes`、`accept-new`、`no` 设置。
-`ask` 不向 SSH 传递该选项，由用户 SSH 配置决定；`BatchMode=yes` 仍禁止
-交互决定。显式设置会转交 SSH，请按仓库需求选择主机信任策略。
+`ask` 不向 SSH 传递该选项，由用户 SSH 配置决定（OpenSSH `ssh -G` 有效策略仍决
+定 Libra 提示是否具备资格）；`BatchMode=yes` 仍禁止 OpenSSH 交互决定。显式设置会
+转交 SSH。任意作用域（环境变量、`-c`、local、global、system）的
+`ssh.strictHostKeyChecking` 配置读取失败或非法值均会在启动 SSH / `ssh-keyscan`
+之前 fail-closed，保留配置错误分类（读取失败 `LBR-IO-001`、非法值 `LBR-CLI-002`）
+并给出键名、作用域与修复提示。请按仓库需求选择主机信任策略。
 
 SSH stderr 在终端会话中也始终捕获，从子程序启动时便持续读取，最多保留64 KiB，
 其余字节继续计数并计算摘要。用户错误只含固定文字与可用的本地退出状态，不
@@ -229,3 +256,19 @@ HTTP(S) 广告声明仓库为空后，仍会校验剩余的全部 pkt-line 帧�
 原因固定且不回显远端字节，不再误报为空仓库成功。重试前请核对远端 Git 服务或代理
 响应。合法空仓库、支持的 SHA-1/SHA-256 广告、既有命令 hint 和结构化错误字段保持
 原有行为。
+
+## `ext::` 传输策略
+
+ext:: transport follows the configured policy
+
+ext:: denial does not spawn a child
+
+ext:: transports pass GIT_NAMESPACE and the working directory to the spawned command
+
+ext:: runs the command as an argument vector and does not use a shell
+
+ls-remote lists namespace refs with their full refs/namespaces prefix
+
+ext:: with --namespace pushes and lists refs inside that namespace
+
+默认情况下，`ext::` 远程 spec 会在 SSH spec 解析之前且不启动任何子进程时被拒绝。`ls-remote` 对被拒绝的 `ext::` 远程返回 `LBR-CLI-003` 与退出码 `129`（消息含 `transport 'ext' not allowed`），这是相对 Git `fatal` 退出码 `128` 的显式兼容差异。策略允许时，Libra 按 `git-remote-ext` 规则展开命令模板（无 shell），设置 `GIT_EXT_SERVICE`/`GIT_EXT_SERVICE_NOPREFIX` 并向子进程传递 `GIT_NAMESPACE` 与当前工作目录；配合隐藏 stdio 服务端 `receive-pack`（`I1048-06`）与 `upload-pack`（`I1048-08`），`ext::` 与 `--namespace` 可在命名空间内完成端到端推送与引用列表（`I1048-07`）。对包含 Repository-only `namespace_reference` 行的本地 Libra 仓库，普通 `ls-remote` 会按完整 `refs/namespaces/<ns>/...` 前缀列出命名空间引用，默认分支与标签保持无前缀。

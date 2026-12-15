@@ -653,7 +653,7 @@ fn clean_subdir_relative_and_top_magic() {
     let preview = fixture.stdout(&subdir, &["clean", "-n", "sub.log"]);
     assert_eq!(
         clean_reported_paths(&preview),
-        vec!["src/sub.log"],
+        vec!["sub.log"],
         "bare pathspec must resolve relative to the invocation subdirectory"
     );
 
@@ -662,7 +662,7 @@ fn clean_subdir_relative_and_top_magic() {
     let top = fixture.stdout(&subdir, &["clean", "-n", ":(top)*.log"]);
     assert_eq!(
         clean_reported_paths(&top),
-        vec!["root.log", "src/sub.log"],
+        vec!["../root.log", "sub.log"],
         ":(top) must re-anchor at the repository root with Git fnmatch semantics"
     );
 }

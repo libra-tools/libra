@@ -16,7 +16,7 @@ remote-tracking refs (e.g. `refs/remotes/origin/main`). It never modifies the wo
 tree or the current branch -- use `libra pull` or `libra merge` for that.
 
 When invoked with no arguments, it fetches from the current branch's configured upstream. A configured local upstream (`branch.<name>.remote=.`) is refused before any network or `FETCH_HEAD` write (`LBR-CLI-003`, exit 129); Git 2.54 `fetch` can operate on a local upstream — that support is deferred to [issues/480 HP-16](https://github.com/libra-tools/libra/issues/480). An explicit repository argument `.` keeps the existing `remote '.' not found` path.
-When `--all` is given, every configured remote is fetched in sequence. When a specific
+When `--all` is given, every configured remote is fetched in sequence, except remotes with `remote.<name>.skipFetchAll = true` (which are skipped by `--all` / `fetch.all=true` while remaining fetchable when explicitly named via `libra fetch <remote>`). When a specific
 `<repository>` is named, only that remote is contacted. An optional `<refspec>` selects
 one source ref and may map it to an exact local destination (`<src>:<dst>`). When no
 explicit refspec is given, `remote.<name>.fetch` entries are honored; if none exist,
@@ -35,7 +35,8 @@ A bare directory name is resolved as an anonymous local repository when it is no
 configured remote and it names a Libra repository: the current directory is checked
 first, then its parent (a sibling repository). The fetch then behaves exactly like
 `libra fetch ./<dir>` — it writes only `FETCH_HEAD`, creates no remote-tracking refs
-and no `remote.<name>` configuration. A name that is neither configured nor a Libra
+and no `remote.<name>` configuration. In `--json`, an anonymous fetch reports the
+path/URL in `remotes[].remote` and omits `remotes[].name`. A name that is neither configured nor a Libra
 repository still fails with `remote '<name>' not found` (`LBR-CLI-003`).
 
 only (no tracking ref, no `remote.*` config), matching Git's unnamed-remote
@@ -93,7 +94,14 @@ on the historical local path. If the repository database cannot be read, or
 its resolver worker exits before returning the `LIBRA_STORAGE_TYPE` result,
 `fetch`, `pull`, and `clone` fail with `LBR-IO-001` before installing a pack
 and report only `LIBRA_STORAGE_TYPE`. A repository database held by another
-writer is retried for about 5 seconds in total per process. If the repository
+writer is retried for about 5 seconds in total per process; when lock contention
+exceeds that budget, Libra returns a busy-repository `LBR-IO-001` error naming
+the busy repository database and any pending object-index repair queue (never
+misreporting `LIBRA_STORAGE_TYPE`). Similarly, database errors during remote
+resolution in `fetch` propagate as `LBR-IO-001` instead of being swallowed into
+`no configured remote`. Non-cloud commands log transient object-index repair
+drain warnings at debug level, while `cloud` commands stay fail-closed
+(`LBR-IO-002`). If the repository
 has no type but the global config store is unreadable, object commands that
 initialize storage stay on the historical local path so existing objects can
 still be read.
@@ -174,6 +182,8 @@ local branch checked out by any linked worktree is rejected (bare repositories w
 remote HEAD is removed when the effective mapping no longer includes the remote's default
 source branch. An explicit `refs/tags/…:<dst>` refspec fetches the tag object (and peeled commit); global tag auto-following remains controlled by `--tags` / `--no-tags`.
 
+A `refs/tags/*` destination refspec (exact `refs/tags/<name>:refs/tags/<name>` or wildcard `refs/tags/*:refs/tags/*`) requires a `refs/tags/*` source; mapping a non-tag source such as `+refs/heads/main:refs/tags/x` is rejected with `LBR-CLI-002` (`a refs/tags/* destination requires a refs/tags/* source`). Creating a new tag is always allowed, while an existing tag is updated only by a forced refspec or with the force option (`+` or `--force`). Without `+` or `--force`, moving an existing tag is rejected atomically inside the ref transaction with `LBR-CONFLICT-002` and exit code `128` (`would clobber existing tag '<dst>' (requires '+' in the refspec or --force)`): no ref, `FETCH_HEAD`, or reflog is modified, though already-installed pack objects are retained (intentional difference from Git, which rejects per ref and exits `1`). If downgrading to a pre-CLN-01 binary on a repository whose `remote.origin.fetch` contains a `refs/tags/*` destination, clear it first with `libra config unset --all remote.origin.fetch`.
+
 ```bash
 libra config fetch.prune true           # prune on every fetch
 libra config remote.origin.prune false  # but never for origin
@@ -183,12 +193,15 @@ libra config remote.origin.prune false  # but never for origin
 
 `--no-write-fetch-head` updates objects and refs but leaves `FETCH_HEAD`
 untouched (not created, not rewritten) for every form — single remote, `--all` and
-`--multiple`. `--write-fetch-head` undoes it (the last flag wins), and `--dry-run`
-always suppresses the file even with an explicit `--write-fetch-head`.
+`--multiple` — and omits `-> FETCH_HEAD` plan lines in non-dry-run human output.
+`--write-fetch-head` undoes it (the last flag wins), and `--dry-run` always
+suppresses writing the file while still reporting planned `-> FETCH_HEAD` lines
+on stderr (even when combined with `--no-write-fetch-head`).
 
 With several remotes (`--all`, `--multiple` or `fetch.all`), one failing remote no
-longer aborts the run: the others are still fetched (their refs, objects and
-`FETCH_HEAD` records are kept) and each failure prints
+longer aborts the run: the others are still fetched (their refs, objects,
+`FETCH_HEAD` records, pack `.keep` pin release, and human/porcelain output are
+preserved) and each failure prints
 `error: could not fetch '<remote>' (exit code: <n>)`; the command then fails as a
 whole with the first failure's stable code. Configuration errors still fail closed
 before any transfer.
@@ -217,7 +230,8 @@ Several refspecs may be given in one invocation (`libra fetch origin left right`
 Every refspec is parsed before anything is fetched, each is fetched in order, and
 `FETCH_HEAD` records them in command-line order. Refs selected by a command-line
 refspec are merge candidates and carry no `not-for-merge` marker; refs brought in
-by the configured refspec or an automatic tag follow keep it. `--json` reports the
+by the configured refspec or explicit `--tags` keep `not-for-merge`, while
+auto-followed tags update `refs/tags/*` without writing `FETCH_HEAD` entries. `--json` reports the
 refspec field as the space-joined list, and `--set-upstream` with more than one
 refspec warns `multiple branches detected, incompatible with --set-upstream` and
 writes no upstream.
@@ -245,9 +259,10 @@ auto-follow never overwrites an existing local tag and never fails for it.
 |-----------------|-------------|---------|
 | `<repository>` | Remote name or URL to fetch from. When omitted, uses the current branch's upstream remote. | `libra fetch origin` |
 | `<refspec>` | Source ref or exact `<src>:<dst>` mapping. Requires `<repository>`. When omitted, `remote.<name>.fetch` mappings are used, falling back to all remote branches. | `libra fetch origin refs/heads/main:refs/remotes/origin/release` |
-| `-a`, `--all` | Fetch from every configured remote. Conflicts with `<repository>`. | `libra fetch --all` |
-| `--depth <N>` | Limit fetching to the specified number of commits from the tip of each remote branch (shallow fetch). Network Git (`git://`), HTTP(S), and SSH servers must advertise the `shallow` capability; an in-process local Git path supports `--depth` without such an advertisement. Local Libra remotes fail closed with `LBR-REPO-002` — the accepted end state (decision D20), since that transport cannot provide shallow metadata. | `libra fetch origin --depth 1` |
-| `--unshallow` | Convert a shallow repository to a complete one: fetch the full history and drop the shallow boundary records. A repository without shallow history errors, and a local Libra source is refused (D20). | `libra fetch --unshallow origin main` |
+| `-a`, `--all` | Fetch from every configured remote (skipping remotes with `remote.<name>.skipFetchAll = true`; explicit `libra fetch <remote>` still fetches them). Conflicts with `<repository>`. | `libra fetch --all` |
+| `--depth <N>` | Limit fetching to the specified number of commits from the tip of each remote branch (shallow fetch). Network Git (`git://`), HTTP(S), and SSH servers must advertise the `shallow` capability; in-process local Git paths and local Libra remotes support `--depth` directly by computing true shallow boundaries and persisting `.libra/shallow` (`CFP-08`). | `libra fetch origin --depth 1` |
+| `--unshallow` | Convert a shallow repository to a complete one: fetch the full history and drop the shallow boundary records. Supported for both Git remotes and local Libra sources (`CFP-08`), and combinable with `--filter <spec>` to convert a shallow clone into a partial clone (`R261209-02`); a repository without shallow history errors. | `libra fetch --unshallow origin main` |
+| `--filter <spec>` | Omit objects from the fetched pack according to a partial-clone filter specification (`blob:none`, `blob:limit=<n>`, `tree:<depth>`, `object:type=<type>`, `sparse:oid=<spec>`, `combine:<f1>+<f2>`); repeatable and subject to source `uploadpack.allowfilter` / `uploadpackfilter.*` policy when configured (`R261209-02`). | `libra fetch --unshallow --filter=blob:none origin` |
 | `--negotiation-tip <commit>` | Restrict the negotiation `have` set to commits reachable from the given commit or ref (repeatable). Accepted by the local transport, which computes the object difference from the narrowed set. A missing/unresolvable tip errors. | `libra fetch --negotiation-tip <oid> origin main` |
 | `--tags` | Fetch every tag from the remote into the local `refs/tags/*` (overrides the default auto-follow and `remote.<name>.tagOpt`). | `libra fetch origin --tags` |
 | `--no-tags` | Fetch no tags at all, not even tags reachable from fetched commits (overrides the default auto-follow). | `libra fetch origin --no-tags` |
@@ -265,7 +280,7 @@ auto-follow never overwrites an existing local tag and never fails for it.
 | `--update-head-ok` | Allow an explicit refspec to update the currently checked-out branch (with `+` as needed for non-fast-forward). Without it, fetching into the checked-out branch is refused. | `libra fetch --update-head-ok origin master:master` |
 | `--refmap=<spec>` | Replace the configured `remote.<name>.fetch` mapping used to derive the tracking destination for a command-line refspec. An empty value (`--refmap=`) updates no tracking ref (FETCH_HEAD only). Requires a command-line refspec. | `libra fetch --refmap= origin main` |
 | `-v`, `--verbose` | Announce the remote being contacted on stderr; the stdout result contract is unchanged. | `libra fetch origin -v` |
-| `--porcelain` | Print a machine-readable `<flag> <old-oid> <new-oid> <local-ref>` line per ref update. Mutually exclusive with `--json`. | `libra fetch origin --porcelain` |
+| `--porcelain` | Print a machine-readable `<flag> <old-oid> <new-oid> <local-ref>` line on stdout per ref update (`*`, `+`, ` `, `-`) and `! <old-oid> <new-oid> <local-ref>` per rejected ref (non-fast-forward, checked-out branch, or conflicting tag). `--no-porcelain` restores human stderr output (last flag wins). Mutually exclusive with `--json`. | `libra fetch origin --porcelain` |
 | `--json` | Emit structured JSON envelope to stdout (global flag). | `libra --json fetch origin` |
 | `--machine` | Compact single-line JSON; suppresses progress (global flag). | `libra --machine fetch origin` |
 | `--progress none` | Suppress NDJSON progress events on stderr in JSON mode. | `libra --json fetch origin --progress none` |
@@ -361,38 +376,50 @@ Smart HTTP additionally checks the advertisement again after the upload-pack
 POST; if the boundaries changed, it reports a `NetworkProtocol` error asking you
 to retry before writing the pack or refs.
 
-Local Libra repositories cannot (the accepted end state — decision D20 in the
-development compatibility register), so `libra fetch <local-libra-remote>
---depth <N>` fails before downloading objects or writing `.libra/shallow`,
-classified as `LBR-REPO-002`. This fail-closed behavior prevents a remote-tracking
-ref from pointing at a commit whose parents are missing without a shallow marker.
+Local Libra repositories also support `--depth <N>` and `--unshallow` (Wave AC
+`CFP-08`, lifting the earlier D20/PD-06 fail-closed restriction): `fetch`
+computes true shortest-distance shallow boundaries and persists `.libra/shallow`
+before updating refs, and `--unshallow` restores complete history and clears
+the shallow boundaries.
 
 ## FETCH_HEAD
 
-Every successful fetch records the fetched refs in `.libra/FETCH_HEAD`, one
-`<oid>\tnot-for-merge\tbranch '<name>' of <url>` line per branch and one
-`<oid>\tnot-for-merge\ttag '<name>' of <url>` line per fetched tag. Libra never
-designates a merge target (merge with `libra pull`), so every line is marked
-`not-for-merge`. `--append` accumulates into the file instead of overwriting it;
-`--dry-run` writes nothing. Selected refs are recorded even when their local destination
-was already up to date. Plain fetch does not create or modify `ORIG_HEAD`.
+Every successful fetch (unless `--dry-run` or `--no-write-fetch-head`) records
+the fetched refs in `.libra/FETCH_HEAD`. Refs selected by an explicit
+command-line refspec are written as merge candidates (`<oid>\t\t<desc>`), while
+`--all`, configured `remote.<name>.fetch` expansions, and explicit `--tags` are
+marked `not-for-merge` (`<oid>\tnot-for-merge\t<desc>`). Auto-followed tags
+update `refs/tags/*` without writing `FETCH_HEAD` entries. For anonymous local
+fetches (`libra fetch . left`, `libra fetch ../repo2 main`), the description
+preserves the CLI remote spelling (e.g. `branch 'left' of .` or `of ../repo2`)
+rather than expanding to the internal `.libra` directory path. `--append`
+accumulates into the file instead of overwriting it; `--dry-run` writes
+nothing. Selected refs are recorded even when their local destination was
+already up to date. Plain fetch does not create or modify `ORIG_HEAD`.
 
 ## Human Output
 
-Successful human mode prints a compact summary:
+Human fetch reports write to `stderr` (leaving `stdout` empty), matching Git's
+`From <display-remote>` header and aligned ref update / `FETCH_HEAD` plan lines:
 
 ```text
 From /path/to/remote.git
- * [new ref]         origin/main
- 32 objects fetched
+ * [new branch]      main       -> origin/main
 ```
 
-When nothing changed:
+For explicit refspecs or `--dry-run` (including `libra fetch --dry-run .` and
+`libra fetch --dry-run --no-write-fetch-head origin main`), `FETCH_HEAD` plan
+lines are also printed on `stderr` (while non-dry-run `--no-write-fetch-head`
+omits both the file write and the `-> FETCH_HEAD` plan lines):
 
 ```text
-From /path/to/remote.git
-Already up to date with 'origin'
+From .
+ * branch            HEAD       -> FETCH_HEAD
 ```
+
+When a configured fetch has no ref updates, prunes, or displayable `FETCH_HEAD`
+plan lines, `stderr` stays silent (no legacy `Already up to date` or
+`N objects fetched` lines).
 
 ## Structured Output (JSON examples)
 
@@ -520,9 +547,7 @@ for some time; C3 surfaces it on the CLI and binds the contract:
   Repeating it at the same depth against unchanged remote refs is idempotent:
   Libra persists server-advertised boundaries in `.libra/shallow` and sends
   them during later upload-pack negotiation.
-- Sparse checkout (`clone --sparse`) is **not** part of this contract — see
-  [`docs/development/commands/_compatibility.md`](../development/commands/_compatibility.md)
-  for why sparse-checkout is intentionally deferred.
+- Sparse checkout (`clone --sparse` and [`libra sparse-checkout`](sparse-checkout.md)) is managed separately from shallow `--depth` boundaries — see [`docs/development/commands/_compatibility.md`](../development/commands/_compatibility.md) entry **D10** for the sparse-checkout implementation record.
 
 Shallow fetch does introduce the usual Git "shallow boundary" caveats (blame,
 log, merge-base computation may not see commits beyond the boundary). That
@@ -573,6 +598,7 @@ by default for maximum script friendliness.
 | Configured local upstream (`branch.<name>.remote=.`) | `LBR-CLI-003` | 129 | "use 'libra branch --unset-upstream' to clear the local upstream"; network support is issues/480 HP-16 |
 | Remote branch not found | `LBR-CLI-003` | 129 | "verify the remote branch name and try again" |
 | Invalid/mismatched fetch refspec | `LBR-CLI-002` | 129 | Use a valid `<src>:<dst>` mapping with matching optional wildcards |
+| Repository DB lock contention past retry budget / DB read error during remote resolution | `LBR-IO-001` | 128 | Reports busy repository DB + pending object-index repair queue (never `LIBRA_STORAGE_TYPE`); propagates DB errors instead of `no configured remote` |
 | Configured refspec read failure | `LBR-IO-001` | 128 | Inspect `remote.<name>.fetch` configuration |
 | Checked-out destination / non-fast-forward without force | `LBR-CONFLICT-002` | 128 | Change the destination, add `+`, or use `--force` intentionally |
 | Invalid remote spec (missing repo, malformed URL, unsupported scheme) | `LBR-CLI-003` or `LBR-REPO-001` | 129 / 128 | Varies by cause |
@@ -704,19 +730,30 @@ with fixed protocol reasons. HTTP(S) discovery/advertisement framing is unchange
 
 ## SSH authentication and captured diagnostics
 
-Libra invokes SSH with `BatchMode=yes` for non-interactive, non-TTY, JSON and
-machine callers. In a human terminal with an effective `ask` policy
-(`ssh.strictHostKeyChecking` unset or `ask`), a first connection to an unknown
-SSH host shows a Git-compatible fingerprint confirmation prompt; accepting it
-writes the host key to your OpenSSH known-hosts destination and the original
-command continues, while rejecting, EOF or a changed host key fails closed.
+Libra **always** invokes SSH transport with `BatchMode=yes`. Interactive
+host-key confirmation is a separate Libra prompt enabled **only** in human
+output mode (never `--json` or `--machine`) when `stdin`, `stdout`, and
+`stderr` are all real TTYs (no environment override), when both Libra's policy
+and OpenSSH's effective `ssh -G` policy for the same transport options resolve
+to `ask`, when `UserKnownHostsFile` is not disabled (`none` or `/dev/null`),
+and when neither `ProxyCommand` nor `ProxyJump` is active. On a first
+connection to an unknown host, Libra runs bounded (`64 KiB` per stream)
+`ssh -G` and `ssh-keyscan`, wire-validates each scanned key (`ssh-ed25519`,
+`ssh-rsa`, `ecdsa-sha2-nistp256/384/521`), and binds each displayed algorithm
+and SHA-256 fingerprint to its validated record: entering `yes` appends all
+displayed validated keys, entering a single SHA-256 fingerprint (optional
+case-insensitive `SHA256:` prefix, **case-sensitive** Base64 body, unique match
+only) appends only that matching key, existing `known_hosts` bytes are
+preserved, and rejecting, EOF, ambiguous/unmatched input, or a changed host key
+fails closed (write I/O errors warn about possible partial writes and never
+retry).
 Libra never prompts for a private-key passphrase - load or unlock an encrypted
 key in `ssh-agent` before retrying. For host trust, verify the fingerprint
-through a trusted provider console or another trusted channel before manually
-updating `~/.ssh/known_hosts`, or make a separate interactive SSH connection and
-compare the displayed fingerprint. For example, `ssh -T git@github.com` uses
-GitHub; use the actual repository SSH user, host and port. Do not accept a
-fingerprint that has not been verified.
+through a trusted provider console or another trusted channel before accepting
+or manually updating `~/.ssh/known_hosts`, or make a separate interactive SSH
+connection and compare the displayed fingerprint. For example,
+`ssh -T git@github.com` uses GitHub; use the actual repository SSH user, host
+and port. Do not accept a fingerprint that has not been verified.
 
 For the strict discovery-only public-key rejection above, the fixed hint asks you
 to check `libra config list --ssh-keys`, your SSH agent and repository access, and
@@ -728,9 +765,14 @@ patch release, whichever is later, automation should accept both `LBR-AUTH-002`
 and the legacy `LBR-NET-002` for this SSH discovery failure.
 
 `ssh.strictHostKeyChecking` retains its existing `ask`, `yes`, `accept-new` and
-`no` values. `ask` leaves that SSH option to the user's SSH configuration;
-`BatchMode=yes` still prevents interactive decisions. Explicit values are
-forwarded to SSH. Choose a host-trust policy appropriate to your repository.
+`no` values. `ask` leaves that SSH option to the user's SSH configuration (OpenSSH's
+effective `ssh -G` policy still governs whether Libra's prompt is eligible);
+`BatchMode=yes` still prevents OpenSSH interactive decisions. Explicit values
+are forwarded to SSH. Unreadable or corrupt config stores and invalid
+`ssh.strictHostKeyChecking` values in any scope fail closed before spawning SSH
+or `ssh-keyscan`, preserving config-error classification (`LBR-IO-001` for read
+failures, `LBR-CLI-002` for invalid values) with the key name, scope, and
+repair hint. Choose a host-trust policy appropriate to your repository.
 
 SSH stderr is always captured, including in terminal sessions. It is drained
 from process startup, retaining at most 64 KiB while counting and hashing the
@@ -827,3 +869,49 @@ refuses a local upstream (`branch.<name>.remote=.`)
 
 
 > **Default remote (no `<repository>` argument):** a configured `branch.<name>.remote` wins; otherwise the only configured remote is used, and if several remotes exist `origin` is chosen. Two or more remotes without `origin` have no default and `fetch` fails with `LBR-REPO-003` (matching `git fetch`).
+
+## `FETCH_HEAD` merge candidates
+
+A command-line refspec becomes a mergeable FETCH_HEAD line, while --all and configured refspecs stay not-for-merge.
+
+Specifically, each ref selected by an explicit command-line refspec (`libra fetch . left`, `libra fetch origin main`) is written to `.libra/FETCH_HEAD` with an empty second tab-separated field (`<oid>\t\tbranch '<name>' of <display-remote>`, preserving anonymous CLI remote spelling such as `.` or `../repo2`), enabling `libra merge FETCH_HEAD` and `fmt-merge-msg`. Records produced by `--all`, configured `remote.<name>.fetch` expansions, or explicit `--tags` retain `not-for-merge` in the second field (`<oid>\tnot-for-merge\t<desc>`), while auto-followed tags update `refs/tags/*` without writing `FETCH_HEAD` entries. `--append` preserves prior lines and appends newly fetched records with their own candidate flag; `--dry-run` writes nothing. When no mergeable line exists in `FETCH_HEAD`, the `FETCH_HEAD` pseudo-ref falls back to the first advertised head.
+
+## `ext::` Transport Policy
+
+ext:: transport follows the configured policy
+
+ext:: denial does not spawn a child
+
+ext:: transports pass GIT_NAMESPACE and the working directory to the spawned command
+
+ext:: runs the command as an argument vector and does not use a shell
+
+By default, `ext::` remote specs are denied before SSH spec parsing and before any child process is spawned. `fetch` rejects denied `ext::` remotes with `LBR-CLI-003` and exit code `129` (message includes `transport 'ext' not allowed`), which is an intentional compatibility difference from Git's `fatal` exit code `128`. When allowed by policy (`protocol.ext.allow`, `protocol.allow`, or `GIT_ALLOW_PROTOCOL`), `ext::` runs the command as an argument vector and does not use a shell: the template splits on unescaped spaces, expands `% ` (literal space), `%%` (literal `%`), `%s` (`upload-pack`/`receive-pack`), and `%S` (`git-upload-pack`/`git-receive-pack`), rejects unsupported `%G`/`%V` and unknown/truncated escapes before spawning, sets `GIT_EXT_SERVICE` and `GIT_EXT_SERVICE_NOPREFIX`, and runs pkt-line discovery/fetch/push over stdio (non-zero child exit maps to exit code `128`). Full Libra-server TC-2198 parity also depends on I1048-05, I1048-06, and I1048-08.
+
+
+## Wave AC Notes (`CFP-06`, `CFP-08`, `CFP-16`)
+
+- **Custom-namespace `--prune` & `--refmap=""` (`CFP-06`)**: `--prune` prunes stale refs under custom mapped namespaces, and `--refmap=""` suppresses configured refmaps so explicit `<src>:<dst>` refspecs apply verbatim.
+- **Local Libra shallow & `--unshallow` (`CFP-08`)**: local Libra remotes support `--depth` and `--unshallow` with accurate `.libra/shallow` boundary tracking.
+- **Empty `remote.<name>.fetch` (`CFP-16`)**: when `remote.<name>.fetch` is explicitly configured empty, `fetch` fetches `HEAD` only (into `FETCH_HEAD`) without falling back to the default `refs/heads/*:refs/remotes/<name>/*` mapping.
+## Wave AE Notes (`CFP-24`, `CFP-25`, `MP2-08`)
+
+- Supports destination-less tag and non-branch refspec sources (for example `libra fetch origin v1.0` or `refs/tags/v1.0`) via Git DWIM resolution (`CFP-24`, `MP2-08`).
+- Makes multi-refspec `fetch` atomic on runtime failures so partial ref updates are not committed, and verifies `--dry-run` behavior without mutating refs (`CFP-25`).
+
+## Wave AG Notes (`CFP-01`, `CFP-09`, `CFP-14`, `CFP-19`)
+
+- **Bundle URI & wire tracing (`CFP-01`)**: honors `fetch.bundleURI` / `fetch.bundleCreationToken`, protocol v2 server `bundle-uri` (`transfer.bundleURI=true`), `refs/bundles/*` persistence across SQLite/Redb, and `GIT_TRACE_PACKET` / `GIT_TRACE_PACKFILE`.
+- **Custom upload-pack (`CFP-09`)**: consults `remote.<name>.uploadpack` for local and SSH transports.
+- **Alternate negotiation (`CFP-14`)**: advertises registered alternates as negotiation `have` tips via `apply_alternates_to_negotiation` so `--reference` clones avoid re-fetching shared objects.
+- **Arbitrary `refs/*` namespaces (`CFP-19`)**: advertises, fetches, and prunes custom `refs/*` namespaces (such as `refs/pull/42/head`) stored in `generic_reference` across SQLite and Redb (`TC-1382`, `TC-1384`).
+
+## Wave AH & `R261209-02` Notes (`RBT-01`, `CFP-17`, `GIC-06`, `#686`)
+
+- **`--prune-tags` & wildcard `refs/tags/*` pruning (`RBT-01` / `#533`)**: supports `fetch --prune-tags` and refspec-scoped tag pruning (`fetch --prune --tags <remote> <refspec>`, `TC-1370`/`TC-1371`).
+- **Promisor `GIT_TRACE2_PERF` counters (`CFP-17` / `#756`)**: emits `promisor`/`fetch_count` telemetry inside `lazy_fetch_objects`.
+- **`LIBRA_TRACE` / `GIT_TRACE` parallel task tracing (`GIC-06` / `#663`)**: routes fetch tracing through `LIBRA_TRACE` > `GIT_TRACE` with `LIBRA_TRACE=0` suppression.
+- **Partial-clone server policy, `promisor.quiet`, and `--unshallow --filter` (`R261209-02` / `#686`)**:
+  - `lazy_fetch_objects` reads strict cascaded `promisor.quiet=true|false` (including `-c promisor.quiet=...`), suppressing lazy-fetch `Receiving objects` progress on stderr when `true` and preserving terminal/explicit progress when `false`/unset (invalid boolean or read errors fail closed).
+  - `fetch --unshallow --filter=<spec>` safely converts a shallow repository into a partial clone by downloading filtered history, dropping client shallow boundaries (preserving any inherent shallow source boundaries), and persisting `remote.<name>.promisor=true`, `remote.<name>.partialclonefilter=<spec>`, `core.repositoryformatversion=1`, and `extensions.partialClone=<name>`.
+  - Both `upload-pack` and local `LocalClient` fetches enforce `uploadpack.allowfilter`, `uploadpackfilter.allow`, `uploadpackfilter.<type>.allow`, and `uploadpackfilter.tree.maxDepth`.

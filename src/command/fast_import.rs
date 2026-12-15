@@ -23,7 +23,7 @@
 //! `libra gc` (recover with `libra fsck` + `libra gc`).
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     fs,
     io::{BufRead, BufReader, Read},
     path::PathBuf,
@@ -80,12 +80,13 @@ pub struct FastImportArgs {
     #[clap(long, value_name = "FILE")]
     pub input: Option<PathBuf>,
 
-    /// Positional stream file (Git's `git fast-import <file>`); equivalent to
-    /// `--input`.
+    /// Positional stream file (Libra extension; Git does not accept a
+    /// positional `<file>` argument); equivalent to `--input`.
     #[clap(value_name = "FILE")]
     pub file: Option<PathBuf>,
 
-    /// Parse the stream and report what would be imported without updating refs.
+    /// Parse the stream and report what would be imported without updating refs
+    /// (Libra extension; Git has no `--dry-run`).
     #[clap(long = "dry-run")]
     pub dry_run: bool,
 
@@ -93,9 +94,33 @@ pub struct FastImportArgs {
     #[clap(long, value_name = "N")]
     pub max_count: Option<u64>,
 
-    /// Suppress the final summary.
-    #[clap(long)]
+    /// Suppress the end-of-stream statistics on stderr (last of `--quiet` /
+    /// `--stats` / `--no-stats` wins).
+    #[clap(long, overrides_with_all = ["stats", "no_stats", "quiet"])]
     pub quiet: bool,
+
+    /// Display end-of-stream statistics on stderr (default; overrides earlier
+    /// `--quiet` / `--no-stats`).
+    #[clap(long, overrides_with_all = ["quiet", "no_stats", "stats"])]
+    pub stats: bool,
+
+    /// Disable end-of-stream statistics on stderr (overrides earlier `--stats`).
+    #[clap(long = "no-stats", overrides_with_all = ["quiet", "stats", "no_stats"])]
+    pub no_stats: bool,
+
+    /// Force updating modified existing branches even when the update is not a
+    /// fast-forward.
+    #[clap(long)]
+    pub force: bool,
+
+    /// Require the input stream to end with a `done` command.
+    #[clap(long)]
+    pub done: bool,
+
+    /// Maximum blob size considered for deltification (`<n>[k|m|g]`; validated
+    /// and accepted — Libra writes loose objects without delta chains).
+    #[clap(long = "big-file-threshold", value_name = "N")]
+    pub big_file_threshold: Option<String>,
 }
 
 pub async fn execute(args: FastImportArgs) {
@@ -106,6 +131,10 @@ pub async fn execute(args: FastImportArgs) {
 }
 
 pub async fn execute_safe(args: FastImportArgs, _output: &OutputConfig) -> CliResult<()> {
+    if let Some(raw_threshold) = args.big_file_threshold.as_deref() {
+        let _ = parse_big_file_threshold(raw_threshold)?;
+    }
+
     util::require_repo().map_err(|_| CliError::repo_not_found())?;
 
     let max_input = configured_max_input().await?;
@@ -123,17 +152,72 @@ pub async fn execute_safe(args: FastImportArgs, _output: &OutputConfig) -> CliRe
 
     let mut importer = Importer::new(BufReader::new(reader), max_input, max_objects);
     importer.dry_run = args.dry_run;
+    importer.force = args.force;
+    importer.require_done = args.done;
     let stats = importer.run().await?;
 
-    if !args.quiet {
-        println!(
-            "fast-import: {} objects, {} ref(s) {}",
-            stats.objects,
-            stats.refs,
-            if args.dry_run { "planned" } else { "updated" }
-        );
+    let show_stats = !(args.quiet || args.no_stats);
+    if show_stats {
+        print_import_stats(&stats, args.dry_run);
+    }
+    if stats.had_non_ff_rejection {
+        return Err(CliError::silent_exit(1));
     }
     Ok(())
+}
+
+fn parse_big_file_threshold(raw: &str) -> CliResult<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(CliError::command_usage(
+            "--big-file-threshold: argument must be a non-negative integer",
+        )
+        .with_stable_code(StableErrorCode::CliInvalidArguments));
+    }
+    let (digits, mult): (&str, u64) = match trimmed.as_bytes().last() {
+        Some(b'k' | b'K') => (&trimmed[..trimmed.len() - 1], 1024),
+        Some(b'm' | b'M') => (&trimmed[..trimmed.len() - 1], 1024 * 1024),
+        Some(b'g' | b'G') => (&trimmed[..trimmed.len() - 1], 1024 * 1024 * 1024),
+        _ => (trimmed, 1),
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(CliError::command_usage(format!(
+            "--big-file-threshold: invalid value '{raw}' (expected <n>[k|m|g])"
+        ))
+        .with_stable_code(StableErrorCode::CliInvalidArguments));
+    }
+    let base = digits.parse::<u64>().map_err(|_| {
+        CliError::command_usage(format!("--big-file-threshold: value '{raw}' overflows u64"))
+            .with_stable_code(StableErrorCode::CliInvalidArguments)
+    })?;
+    base.checked_mul(mult).ok_or_else(|| {
+        CliError::command_usage(format!("--big-file-threshold: value '{raw}' overflows u64"))
+            .with_stable_code(StableErrorCode::CliInvalidArguments)
+    })
+}
+
+fn print_import_stats(stats: &ImportStats, dry_run: bool) {
+    let total_objects = stats
+        .blobs
+        .saturating_add(stats.trees)
+        .saturating_add(stats.commits)
+        .saturating_add(stats.tags);
+    eprintln!("fast-import statistics:");
+    eprintln!("---------------------------------------------------------------------");
+    eprintln!("Total objects:   {:12}", total_objects);
+    eprintln!("      blobs  :   {:12}", stats.blobs);
+    eprintln!("      trees  :   {:12}", stats.trees);
+    eprintln!("      commits:   {:12}", stats.commits);
+    eprintln!("      tags   :   {:12}", stats.tags);
+    eprintln!("Total branches:  {:12}", stats.branches);
+    eprintln!("      marks:     {:12}", stats.marks);
+    eprintln!(
+        "fast-import: {} objects, {} ref(s) {}",
+        stats.objects,
+        stats.refs,
+        if dry_run { "planned" } else { "updated" }
+    );
+    eprintln!("---------------------------------------------------------------------");
 }
 
 /// Read `fastimport.maxInputSize` (bytes), falling back to 1 GiB.
@@ -168,7 +252,14 @@ async fn configured_max_input() -> CliResult<u64> {
 
 struct ImportStats {
     objects: u64,
+    blobs: u64,
+    trees: u64,
+    commits: u64,
+    tags: u64,
+    branches: u64,
+    marks: u64,
     refs: u64,
+    had_non_ff_rejection: bool,
 }
 
 /// Streaming importer over a single fast-import stream.
@@ -177,10 +268,19 @@ struct Importer<R: BufRead> {
     bytes_read: u64,
     max_input: u64,
     objects: u64,
+    blobs: u64,
+    trees: u64,
+    commits: u64,
+    tags: u64,
     max_objects: u64,
     hash_hex_len: usize,
     /// `:N` mark → object id.
     marks: HashMap<u32, ObjectHash>,
+    /// Distinct non-notes refs touched during this import (for `Total branches`).
+    branches_touched: HashSet<String>,
+    /// In-stream tip per non-notes ref (ADR-I1050-02). Persists across
+    /// `checkpoint` flushes and is cleared or overwritten by `reset`.
+    branch_tips: HashMap<String, ObjectHash>,
     /// Ref updates staged since the last flush (committed at checkpoint/done/EOF).
     pending_refs: HashMap<String, Option<ObjectHash>>,
     /// (`refs/notes/*`, annotated object) → replacement blob; `None` deletes.
@@ -193,6 +293,15 @@ struct Importer<R: BufRead> {
     pending_line: Option<Vec<u8>>,
     /// `--dry-run`: parse and report without updating refs.
     dry_run: bool,
+    /// `--force` / `feature force`: allow non-fast-forward branch updates.
+    force: bool,
+    /// `--done` / `feature done`: require terminating `done` directive.
+    require_done: bool,
+    /// Whether any data-producing directive (`blob`/`commit`/`tag`/`reset`) has
+    /// been processed; `feature done`/`feature force` after this point fails.
+    seen_data_command: bool,
+    /// Whether any branch update was skipped as non-fast-forward.
+    had_non_ff_rejection: bool,
 }
 
 impl<R: BufRead> Importer<R> {
@@ -202,15 +311,25 @@ impl<R: BufRead> Importer<R> {
             bytes_read: 0,
             max_input,
             objects: 0,
+            blobs: 0,
+            trees: 0,
+            commits: 0,
+            tags: 0,
             max_objects,
             hash_hex_len: git_internal::hash::get_hash_kind().hex_len(),
             marks: HashMap::new(),
+            branches_touched: HashSet::new(),
+            branch_tips: HashMap::new(),
             pending_refs: HashMap::new(),
             pending_notes: HashMap::new(),
             pending_note_replacements: HashSet::new(),
             refs_written: 0,
             pending_line: None,
             dry_run: false,
+            force: false,
+            require_done: false,
+            seen_data_command: false,
+            had_non_ff_rejection: false,
         }
     }
 
@@ -225,32 +344,75 @@ impl<R: BufRead> Importer<R> {
                 .to_string();
             let (cmd, rest) = split_first(&text);
             match cmd {
-                "blob" => self.cmd_blob()?,
-                "commit" => self.cmd_commit(rest).await?,
-                "tag" => self.cmd_tag(rest)?,
-                "reset" => self.cmd_reset(rest)?,
+                "blob" => {
+                    self.seen_data_command = true;
+                    self.cmd_blob()?;
+                }
+                "commit" => {
+                    self.seen_data_command = true;
+                    self.cmd_commit(rest).await?;
+                }
+                "tag" => {
+                    self.seen_data_command = true;
+                    self.cmd_tag(rest).await?;
+                }
+                "reset" => {
+                    self.seen_data_command = true;
+                    self.cmd_reset(rest).await?;
+                }
                 "checkpoint" => self.flush_refs().await?,
                 "done" => {
                     self.flush_refs().await?;
                     return Ok(self.stats());
                 }
+                "feature" => self.cmd_feature(rest)?,
                 // Lenient preamble / no-ops.
-                "feature" | "option" => {}
-                "progress" => eprintln!("{text}"),
+                "option" => {}
+                "progress" => println!("{text}"),
                 other => {
                     return Err(self.fatal(&format!("unsupported fast-import command '{other}'")));
                 }
             }
+        }
+        if self.require_done {
+            return Err(self.fatal("stream ends early"));
         }
         // Clean EOF (the stream ended on a command boundary) commits the rest.
         self.flush_refs().await?;
         Ok(self.stats())
     }
 
+    fn cmd_feature(&mut self, rest: &str) -> CliResult<()> {
+        let feature = rest.trim();
+        match feature {
+            "done" => {
+                if self.seen_data_command {
+                    return Err(self.fatal("got feature command 'done' after data command"));
+                }
+                self.require_done = true;
+            }
+            "force" => {
+                if self.seen_data_command {
+                    return Err(self.fatal("got feature command 'force' after data command"));
+                }
+                self.force = true;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     fn stats(&self) -> ImportStats {
         ImportStats {
             objects: self.objects,
+            blobs: self.blobs,
+            trees: self.trees,
+            commits: self.commits,
+            tags: self.tags,
+            branches: self.branches_touched.len() as u64,
+            marks: self.marks.len() as u64,
             refs: self.refs_written,
+            had_non_ff_rejection: self.had_non_ff_rejection,
         }
     }
 
@@ -263,6 +425,7 @@ impl<R: BufRead> Importer<R> {
         let data = self.read_data_line()?;
         let blob = git_internal::internal::object::blob::Blob::from_content_bytes(data);
         self.save(&blob, blob.id)?;
+        self.blobs = self.blobs.saturating_add(1);
         if let Some(mark) = mark {
             self.set_mark(mark, blob.id)?;
         }
@@ -310,6 +473,7 @@ impl<R: BufRead> Importer<R> {
         let mut saw_tree_note_change = false;
 
         // `from` (first parent) and `merge` (extra parents).
+        let mut saw_from = false;
         while let Some(raw) = self.next_line()? {
             let line = trim_newline(&raw);
             if line.is_empty() {
@@ -321,7 +485,8 @@ impl<R: BufRead> Importer<R> {
             let (kw, rest) = split_first(&text);
             match kw {
                 "from" => {
-                    let parent = self.resolve_commitish(rest)?;
+                    saw_from = true;
+                    let parent = self.resolve_from_objectish(rest).await?;
                     self.load_tree_state(&parent, &mut state)?;
                     parents.clear();
                     parents.insert(0, parent);
@@ -340,6 +505,15 @@ impl<R: BufRead> Importer<R> {
                     break;
                 }
             }
+        }
+        // ADR-I1050-02: without an explicit `from`, a non-notes commit inherits
+        // this ref's current in-stream tip as its first parent and starting tree.
+        if !saw_from
+            && !is_notes_ref
+            && let Some(&tip) = self.branch_tips.get(&refname)
+        {
+            self.load_tree_state(&tip, &mut state)?;
+            parents.insert(0, tip);
         }
 
         // File changes.
@@ -409,6 +583,7 @@ impl<R: BufRead> Importer<R> {
                 .map(|(path, (mode, id))| (PathBuf::from(path), mode, id)),
         )
         .map_err(|error| self.fatal(&format!("failed to write tree: {error}")))?;
+        self.trees = self.trees.saturating_add(1);
 
         let message = message_string(&message).map_err(|message| self.fatal(&message))?;
         let mut commit = Commit {
@@ -424,10 +599,13 @@ impl<R: BufRead> Importer<R> {
             .map_err(|error| self.fatal(&format!("failed to serialize commit: {error}")))?;
         commit.id = ObjectHash::from_type_and_data(ObjectType::Commit, &commit_data);
         self.save(&commit, commit.id)?;
+        self.commits = self.commits.saturating_add(1);
         if let Some(mark) = mark {
             self.set_mark(mark, commit.id)?;
         }
         if !is_notes_ref {
+            self.branches_touched.insert(refname.clone());
+            self.branch_tips.insert(refname.clone(), commit.id);
             self.pending_refs.insert(refname, Some(commit.id));
         }
         Ok(())
@@ -453,6 +631,7 @@ impl<R: BufRead> Importer<R> {
             let data = self.read_data_line()?;
             let blob = git_internal::internal::object::blob::Blob::from_content_bytes(data);
             self.save(&blob, blob.id)?;
+            self.blobs = self.blobs.saturating_add(1);
             blob.id
         } else {
             self.resolve_dataref(dataref)?
@@ -549,6 +728,7 @@ impl<R: BufRead> Importer<R> {
             let data = self.read_data_line()?;
             let blob = git_internal::internal::object::blob::Blob::from_content_bytes(data);
             self.save(&blob, blob.id)?;
+            self.blobs = self.blobs.saturating_add(1);
             Some(blob.id)
         } else if is_zero_object_id(dataref, self.hash_hex_len) {
             None
@@ -622,7 +802,7 @@ impl<R: BufRead> Importer<R> {
     // annotated tag
     // ------------------------------------------------------------------
 
-    fn cmd_tag(&mut self, name: &str) -> CliResult<()> {
+    async fn cmd_tag(&mut self, name: &str) -> CliResult<()> {
         let name = name.trim();
         if name.is_empty() {
             return Err(self.fatal("tag is missing its name"));
@@ -638,7 +818,7 @@ impl<R: BufRead> Importer<R> {
         let from = self
             .read_optional_prefixed("from")?
             .ok_or_else(|| self.fatal("tag is missing `from`"))?;
-        let target = self.resolve_dataref(&from)?;
+        let target = self.resolve_from_objectish(&from).await?;
         let tagger_line = self
             .read_optional_prefixed("tagger")?
             .ok_or_else(|| self.fatal("tag is missing a tagger"))?;
@@ -675,6 +855,7 @@ impl<R: BufRead> Importer<R> {
             .map_err(|error| self.fatal(&format!("failed to serialize tag: {error}")))?;
         tag.id = ObjectHash::from_type_and_data(ObjectType::Tag, &tag_data);
         self.save(&tag, tag.id)?;
+        self.tags = self.tags.saturating_add(1);
         if let Some(mark) = mark {
             self.set_mark(mark, tag.id)?;
         }
@@ -686,7 +867,7 @@ impl<R: BufRead> Importer<R> {
     // reset
     // ------------------------------------------------------------------
 
-    fn cmd_reset(&mut self, refspec: &str) -> CliResult<()> {
+    async fn cmd_reset(&mut self, refspec: &str) -> CliResult<()> {
         let refname = self.validate_ref(refspec)?;
         // An optional `from` sets the target. Without it, reset deletes the ref.
         let mut target = None;
@@ -697,7 +878,7 @@ impl<R: BufRead> Importer<R> {
                 .to_string();
             let (kw, rest) = split_first(&text);
             if kw == "from" {
-                target = Some(self.resolve_dataref(rest)?);
+                target = Some(self.resolve_from_objectish(rest).await?);
             } else if !line.is_empty() {
                 self.pending_line = Some(raw);
             }
@@ -718,15 +899,24 @@ impl<R: BufRead> Importer<R> {
                         "branch reset target {commit_id} is not a readable commit: {error}"
                     ))
                 })?;
+                self.branch_tips.insert(refname.clone(), commit_id);
             } else if let Some(object_id) = target {
-                util::objects_storage()?
+                let object_type = util::objects_storage()?
                     .get_object_type(&object_id)
                     .map_err(|error| {
                         self.fatal(&format!(
                             "reset target {object_id} is not a readable object: {error}"
                         ))
                     })?;
+                if object_type == ObjectType::Commit {
+                    self.branch_tips.insert(refname.clone(), object_id);
+                } else {
+                    self.branch_tips.remove(&refname);
+                }
+            } else {
+                self.branch_tips.remove(&refname);
             }
+            self.branches_touched.insert(refname.clone());
             self.pending_refs.insert(refname, target);
         }
         Ok(())
@@ -743,7 +933,7 @@ impl<R: BufRead> Importer<R> {
         {
             return Ok(());
         }
-        let pending_refs = self.pending_refs.clone();
+        let mut pending_refs = self.pending_refs.clone();
         let pending_notes = self.pending_notes.clone();
         let pending_note_replacements = self.pending_note_replacements.clone();
         let storage = util::objects_storage()?;
@@ -790,6 +980,56 @@ impl<R: BufRead> Importer<R> {
                 )));
             }
         }
+        // ADR-LG-13 (`--force` / `feature force`): refuse non-fast-forward
+        // updates to existing branches unless forced, warning to stderr and
+        // skipping only the rejected branch while still applying other refs.
+        if !self.force {
+            let mut branch_names: Vec<String> = pending_refs
+                .keys()
+                .filter(|r| r.starts_with("refs/heads/"))
+                .cloned()
+                .collect();
+            branch_names.sort();
+            let mut rejected = Vec::new();
+            for refname in branch_names {
+                let Some(Some(new_oid)) = pending_refs.get(&refname).copied() else {
+                    continue;
+                };
+                let Some(branch) = refname.strip_prefix("refs/heads/") else {
+                    continue;
+                };
+                let existing = Branch::find_branch_result(branch, None)
+                    .await
+                    .map_err(|error| {
+                        self.fatal(&format!(
+                            "failed to inspect existing branch '{branch}': {error}"
+                        ))
+                    })?;
+                if let Some(existing_branch) = existing
+                    && existing_branch.commit != new_oid
+                    && !is_commit_ancestor(existing_branch.commit, new_oid)?
+                {
+                    eprintln!(
+                        "warning: not updating {refname} (new tip {new_oid} does not contain {})",
+                        existing_branch.commit
+                    );
+                    self.had_non_ff_rejection = true;
+                    rejected.push(refname);
+                }
+            }
+            for refname in rejected {
+                pending_refs.remove(&refname);
+            }
+        }
+        if pending_refs.is_empty()
+            && pending_notes.is_empty()
+            && pending_note_replacements.is_empty()
+        {
+            self.pending_refs.clear();
+            self.pending_notes.clear();
+            self.pending_note_replacements.clear();
+            return Ok(());
+        }
         if self.dry_run {
             self.refs_written += pending_refs.len() as u64 + pending_notes.len() as u64;
             self.pending_refs.clear();
@@ -797,123 +1037,232 @@ impl<R: BufRead> Importer<R> {
             self.pending_note_replacements.clear();
             return Ok(());
         }
-        let db = get_db_conn_instance().await;
-        let written = crate::internal::db::write_transaction(&db, |txn| {
-                Box::pin(async move {
-                    let mut written = 0u64;
-                    for (refname, oid) in &pending_refs {
-                        if let Some(branch) = refname.strip_prefix("refs/heads/") {
-                            match oid {
-                                Some(oid) => {
-                                    Branch::update_branch_with_conn(
-                                        txn,
-                                        branch,
-                                        &oid.to_string(),
-                                        None,
-                                    )
-                                    .await?;
-                                }
-                                None => {
-                                    match Branch::delete_branch_result_with_conn(txn, branch, None)
-                                        .await
-                                    {
-                                        Ok(()) | Err(BranchStoreError::NotFound(_)) => {}
-                                        Err(error) => return Err(DbErr::Custom(error.to_string())),
-                                    }
-                                }
-                            }
-                            written += 1;
-                            continue;
-                        }
-                        if refname.starts_with("refs/tags/") {
-                            match oid {
-                                Some(oid) => {
-                                    let existing = reference::Entity::find()
-                                        .filter(reference::Column::Name.eq(refname.clone()))
-                                        .filter(
-                                            reference::Column::Kind
-                                                .eq(reference::ConfigKind::Tag),
-                                        )
-                                        .one(txn)
-                                        .await?;
-                                    match existing {
-                                        Some(row) => {
-                                            let mut active: reference::ActiveModel = row.into();
-                                            active.commit = Set(Some(oid.to_string()));
-                                            active.update(txn).await?;
-                                        }
-                                        None => {
-                                            reference::ActiveModel {
-                                                name: Set(Some(refname.clone())),
-                                                kind: Set(reference::ConfigKind::Tag),
-                                                commit: Set(Some(oid.to_string())),
-                                                ..Default::default()
-                                            }
-                                            .insert(txn)
-                                            .await?;
-                                        }
-                                    }
-                                }
-                                None => {
-                                    reference::Entity::delete_many()
-                                        .filter(reference::Column::Name.eq(refname.clone()))
-                                        .filter(
-                                            reference::Column::Kind
-                                                .eq(reference::ConfigKind::Tag),
-                                        )
-                                        .exec(txn)
-                                        .await?;
-                                }
-                            }
-                            written += 1;
-                            continue;
-                        }
-                        return Err(DbErr::Custom(format!(
+        let written = match crate::storage::runtime::detect_current_repo_backend()
+            .map_err(|error| self.fatal(&format!("failed to detect repository backend: {error}")))?
+        {
+            crate::storage::StorageBackendKind::Redb => {
+                use crate::storage::git_store::{RefCasOutcome, RefKey, RefTarget};
+
+                for refname in pending_refs.keys() {
+                    if !refname.starts_with("refs/heads/") && !refname.starts_with("refs/tags/") {
+                        return Err(self.fatal(&format!(
                             "fast-import cannot persist ref namespace '{refname}'"
                         )));
                     }
-
-                    let mut note_refs = pending_note_replacements.clone();
-                    for notes_ref in &pending_note_replacements {
-                        txn.execute_raw(Statement::from_sql_and_values(
-                            sea_orm::DatabaseBackend::Sqlite,
-                            "DELETE FROM notes WHERE notes_ref = ?",
-                            [notes_ref.clone().into()],
+                }
+                let store = crate::storage::runtime::open_current_git_store_read_write()
+                    .await
+                    .map_err(|error| {
+                        self.fatal(&format!(
+                            "failed to open git store for fast-import: {error}"
                         ))
-                        .await?;
-                    }
-                    for ((notes_ref, object), blob) in &pending_notes {
-                        note_refs.insert(notes_ref.clone());
-                        match blob {
-                            Some(blob) => {
-                                txn.execute_raw(Statement::from_sql_and_values(
-                                    sea_orm::DatabaseBackend::Sqlite,
-                                    "INSERT INTO notes (notes_ref, object, blob) VALUES (?, ?, ?) \
-                                     ON CONFLICT(notes_ref, object) DO UPDATE SET blob = excluded.blob",
-                                    [
-                                        notes_ref.clone().into(),
-                                        object.clone().into(),
-                                        blob.to_string().into(),
-                                    ],
-                                ))
-                                .await?;
-                            }
-                            None => {
-                                txn.execute_raw(Statement::from_sql_and_values(
-                                    sea_orm::DatabaseBackend::Sqlite,
-                                    "DELETE FROM notes WHERE notes_ref = ? AND object = ?",
-                                    [notes_ref.clone().into(), object.clone().into()],
-                                ))
-                                .await?;
-                            }
+                    })?;
+                let mut written = 0u64;
+                for (refname, oid) in &pending_refs {
+                    let key = if let Some(branch) = refname.strip_prefix("refs/heads/") {
+                        RefKey::LocalBranch {
+                            name: branch.to_string(),
+                        }
+                    } else if refname.starts_with("refs/tags/") {
+                        RefKey::Tag {
+                            name: refname.clone(),
+                        }
+                    } else {
+                        return Err(self.fatal(&format!(
+                            "fast-import cannot persist ref namespace '{refname}'"
+                        )));
+                    };
+                    let existing = store.get_ref(&key).await.map_err(|error| {
+                        self.fatal(&format!("failed to inspect ref '{refname}': {error}"))
+                    })?;
+                    let new_target = oid.map(|o| RefTarget::Direct(o.to_string()));
+                    match store
+                        .update_ref_cas(&key, existing.as_ref(), new_target.as_ref(), &[])
+                        .await
+                        .map_err(|error| {
+                            self.fatal(&format!("failed to persist ref '{refname}': {error}"))
+                        })? {
+                        RefCasOutcome::Applied { .. } => {}
+                        RefCasOutcome::CasConflict { .. } => {
+                            return Err(self.fatal(&format!(
+                                "concurrent modification while updating '{refname}'"
+                            )));
                         }
                     }
-                    written += note_refs.len() as u64;
-                    Ok::<u64, DbErr>(written)
+                    written += 1;
+                }
+
+                let mut note_refs = pending_note_replacements.clone();
+                for notes_ref in &pending_note_replacements {
+                    let existing_notes = store.list_notes(notes_ref).await.map_err(|error| {
+                        self.fatal(&format!("failed to list notes '{notes_ref}': {error}"))
+                    })?;
+                    for rec in existing_notes {
+                        let _ = store
+                            .remove_note_cas(notes_ref, &rec.object, Some(&rec.blob))
+                            .await
+                            .map_err(|error| {
+                                self.fatal(&format!(
+                                    "failed to clear note '{notes_ref}' for '{}': {error}",
+                                    rec.object
+                                ))
+                            })?;
+                    }
+                }
+                for ((notes_ref, object), blob) in &pending_notes {
+                    note_refs.insert(notes_ref.clone());
+                    match blob {
+                        Some(blob) => {
+                            let _ = store
+                                .put_note(notes_ref, object, &blob.to_string(), true)
+                                .await
+                                .map_err(|error| {
+                                    self.fatal(&format!(
+                                        "failed to persist note '{notes_ref}' for '{object}': {error}"
+                                    ))
+                                })?;
+                        }
+                        None => {
+                            let _ = store
+                                .remove_note_cas(notes_ref, object, None)
+                                .await
+                                .map_err(|error| {
+                                    self.fatal(&format!(
+                                        "failed to remove note '{notes_ref}' for '{object}': {error}"
+                                    ))
+                                })?;
+                        }
+                    }
+                }
+                written += note_refs.len() as u64;
+                written
+            }
+            crate::storage::StorageBackendKind::Sqlite => {
+                let db = get_db_conn_instance().await;
+                crate::internal::db::write_transaction(&db, |txn| {
+                    Box::pin(async move {
+                        let mut written = 0u64;
+                        for (refname, oid) in &pending_refs {
+                            if let Some(branch) = refname.strip_prefix("refs/heads/") {
+                                match oid {
+                                    Some(oid) => {
+                                        Branch::update_branch_with_conn(
+                                            txn,
+                                            branch,
+                                            &oid.to_string(),
+                                            None,
+                                        )
+                                        .await?;
+                                    }
+                                    None => {
+                                        match Branch::delete_branch_result_with_conn(
+                                            txn, branch, None,
+                                        )
+                                        .await
+                                        {
+                                            Ok(()) | Err(BranchStoreError::NotFound(_)) => {}
+                                            Err(error) => {
+                                                return Err(DbErr::Custom(error.to_string()));
+                                            }
+                                        }
+                                    }
+                                }
+                                written += 1;
+                                continue;
+                            }
+                            if refname.starts_with("refs/tags/") {
+                                match oid {
+                                    Some(oid) => {
+                                        let existing = reference::Entity::find()
+                                            .filter(reference::Column::Name.eq(refname.clone()))
+                                            .filter(
+                                                reference::Column::Kind
+                                                    .eq(reference::ConfigKind::Tag),
+                                            )
+                                            .one(txn)
+                                            .await?;
+                                        match existing {
+                                            Some(row) => {
+                                                let mut active: reference::ActiveModel = row.into();
+                                                active.commit = Set(Some(oid.to_string()));
+                                                active.update(txn).await?;
+                                            }
+                                            None => {
+                                                reference::ActiveModel {
+                                                    name: Set(Some(refname.clone())),
+                                                    kind: Set(reference::ConfigKind::Tag),
+                                                    commit: Set(Some(oid.to_string())),
+                                                    ..Default::default()
+                                                }
+                                                .insert(txn)
+                                                .await?;
+                                            }
+                                        }
+                                    }
+                                    None => {
+                                        reference::Entity::delete_many()
+                                            .filter(reference::Column::Name.eq(refname.clone()))
+                                            .filter(
+                                                reference::Column::Kind
+                                                    .eq(reference::ConfigKind::Tag),
+                                            )
+                                            .exec(txn)
+                                            .await?;
+                                    }
+                                }
+                                written += 1;
+                                continue;
+                            }
+                            return Err(DbErr::Custom(format!(
+                                "fast-import cannot persist ref namespace '{refname}'"
+                            )));
+                        }
+
+                        let mut note_refs = pending_note_replacements.clone();
+                        for notes_ref in &pending_note_replacements {
+                            txn.execute_raw(Statement::from_sql_and_values(
+                                sea_orm::DatabaseBackend::Sqlite,
+                                "DELETE FROM notes WHERE notes_ref = ?",
+                                [notes_ref.clone().into()],
+                            ))
+                            .await?;
+                        }
+                        for ((notes_ref, object), blob) in &pending_notes {
+                            note_refs.insert(notes_ref.clone());
+                            match blob {
+                                Some(blob) => {
+                                    txn.execute_raw(Statement::from_sql_and_values(
+                                        sea_orm::DatabaseBackend::Sqlite,
+                                        "INSERT INTO notes (notes_ref, object, blob) VALUES (?, ?, ?) \
+                                         ON CONFLICT(notes_ref, object) DO UPDATE SET blob = excluded.blob",
+                                        [
+                                            notes_ref.clone().into(),
+                                            object.clone().into(),
+                                            blob.to_string().into(),
+                                        ],
+                                    ))
+                                    .await?;
+                                }
+                                None => {
+                                    txn.execute_raw(Statement::from_sql_and_values(
+                                        sea_orm::DatabaseBackend::Sqlite,
+                                        "DELETE FROM notes WHERE notes_ref = ? AND object = ?",
+                                        [notes_ref.clone().into(), object.clone().into()],
+                                    ))
+                                    .await?;
+                                }
+                            }
+                        }
+                        written += note_refs.len() as u64;
+                        Ok::<u64, DbErr>(written)
+                    })
                 })
-        })
-        .await
-        .map_err(|error| self.fatal(&format!("failed to publish refs atomically: {error}")))?;
+                .await
+                .map_err(|error| {
+                    self.fatal(&format!("failed to publish refs atomically: {error}"))
+                })?
+            }
+        };
         self.pending_refs.clear();
         self.pending_notes.clear();
         self.pending_note_replacements.clear();
@@ -946,6 +1295,21 @@ impl<R: BufRead> Importer<R> {
             return Err(self.fatal(&format!("duplicate mark :{mark}")));
         }
         Ok(())
+    }
+
+    /// Resolve a `from` target on `commit`, `tag`, or `reset`: accepts `:mark`,
+    /// a full literal object id, or the narrow `<commit-ish>^0` syntax where
+    /// `<commit-ish>` is a full `refs/` name or full hex object id (ADR-I1050-01).
+    async fn resolve_from_objectish(&mut self, spec: &str) -> CliResult<ObjectHash> {
+        let spec = spec.trim();
+        if narrow_from_peel(spec, self.hash_hex_len).is_some() {
+            return util::resolve_object_spec_typed(spec)
+                .await
+                .map_err(|error| {
+                    self.fatal(&format!("cannot resolve `from` target '{spec}': {error}"))
+                });
+        }
+        self.resolve_dataref(spec)
     }
 
     /// Resolve a `from`/`merge` target: a `:mark` or literal object id.
@@ -1174,6 +1538,56 @@ fn message_string(bytes: &[u8]) -> Result<String, String> {
 
 fn is_zero_object_id(spec: &str, hash_hex_len: usize) -> bool {
     spec.len() == hash_hex_len && spec.bytes().all(|byte| byte == b'0')
+}
+
+/// Return `true` if `ancestor` is reachable from `descendant` by following
+/// commit parent links (including `ancestor == descendant`).
+fn is_commit_ancestor(ancestor: ObjectHash, descendant: ObjectHash) -> CliResult<bool> {
+    if ancestor == descendant {
+        return Ok(true);
+    }
+    let mut visited = HashSet::new();
+    let mut queue = VecDeque::new();
+    visited.insert(descendant);
+    queue.push_back(descendant);
+    while let Some(current) = queue.pop_front() {
+        let commit = load_object::<Commit>(&current).map_err(|error| {
+            CliError::fatal(format!(
+                "fast-import: cannot read commit {current} while checking ancestry: {error}"
+            ))
+            .with_exit_code(128)
+            .with_stable_code(StableErrorCode::RepoCorrupt)
+        })?;
+        for parent in commit.parent_commit_ids {
+            if parent == ancestor {
+                return Ok(true);
+            }
+            if visited.insert(parent) {
+                queue.push_back(parent);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Narrow `from <commit-ish>^0` gate (ADR-I1050-01): returns `Some(prefix)`
+/// only when `spec` ends with `^0` and `prefix` is either a full repository-width
+/// hex object ID or a valid `refs/` name containing no revision operators
+/// (`^`, `~`, `:`, `@{`). Everything else returns `None` and stays on
+/// `resolve_dataref`.
+fn narrow_from_peel(spec: &str, hex_len: usize) -> Option<&str> {
+    let prefix = spec.trim().strip_suffix("^0")?;
+    if prefix.len() == hex_len && prefix.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Some(prefix);
+    }
+    if prefix.starts_with("refs/")
+        && !prefix.contains(['^', '~', ':'])
+        && !prefix.contains("@{")
+        && util::is_valid_refname(prefix)
+    {
+        return Some(prefix);
+    }
+    None
 }
 
 /// Remove a path and, when it names a directory, every descendant.
@@ -1455,5 +1869,72 @@ mod tests {
     fn non_utf8_commit_metadata_fails_instead_of_being_lossy() {
         assert!(message_string(b"valid UTF-8").is_ok());
         assert!(message_string(&[0xff, 0xfe]).is_err());
+    }
+
+    #[test]
+    fn issue1050_narrow_from_classification() {
+        assert_eq!(narrow_from_peel("refs/heads/main", 40), None);
+        assert_eq!(narrow_from_peel("HEAD^0", 40), None);
+        assert_eq!(narrow_from_peel("refs/heads/main~1^0", 40), None);
+        assert_eq!(
+            narrow_from_peel("0123456789abcdef0123456789abcdef01234567^{commit}^0", 40),
+            None
+        );
+        assert_eq!(
+            narrow_from_peel("0123456789abcdef0123456789abcdef01234567^0^0", 40),
+            None
+        );
+        assert_eq!(narrow_from_peel("0123456^0", 40), None);
+        assert_eq!(narrow_from_peel("refs/heads/main@{0}^0", 40), None);
+        assert_eq!(narrow_from_peel(":/x^0", 40), None);
+        assert_eq!(
+            narrow_from_peel("refs/heads/main^0", 40),
+            Some("refs/heads/main")
+        );
+        assert_eq!(narrow_from_peel("refs/tags/v1^0", 40), Some("refs/tags/v1"));
+        assert_eq!(
+            narrow_from_peel("0123456789abcdef0123456789abcdef01234567^0", 40),
+            Some("0123456789abcdef0123456789abcdef01234567")
+        );
+    }
+
+    #[test]
+    fn big_file_threshold_parses_suffixes_and_rejects_invalid() {
+        assert_eq!(parse_big_file_threshold("0").unwrap(), 0);
+        assert_eq!(parse_big_file_threshold("1024").unwrap(), 1024);
+        assert_eq!(parse_big_file_threshold("1k").unwrap(), 1024);
+        assert_eq!(parse_big_file_threshold("2M").unwrap(), 2 * 1024 * 1024);
+        assert_eq!(parse_big_file_threshold("1g").unwrap(), 1024 * 1024 * 1024);
+        assert!(parse_big_file_threshold("").is_err());
+        assert!(parse_big_file_threshold("abc").is_err());
+        assert!(parse_big_file_threshold("-1").is_err());
+        assert!(parse_big_file_threshold("1t").is_err());
+        assert!(parse_big_file_threshold("k").is_err());
+    }
+
+    #[test]
+    fn stats_and_quiet_flags_last_wins() {
+        let default_args = FastImportArgs::try_parse_from(["fast-import"]).unwrap();
+        assert!(!(default_args.quiet || default_args.no_stats));
+
+        let stats_then_quiet =
+            FastImportArgs::try_parse_from(["fast-import", "--stats", "--quiet"]).unwrap();
+        assert!(stats_then_quiet.quiet);
+        assert!(!stats_then_quiet.stats);
+
+        let quiet_then_stats =
+            FastImportArgs::try_parse_from(["fast-import", "--quiet", "--stats"]).unwrap();
+        assert!(!quiet_then_stats.quiet);
+        assert!(quiet_then_stats.stats);
+
+        let no_stats_then_stats =
+            FastImportArgs::try_parse_from(["fast-import", "--no-stats", "--stats"]).unwrap();
+        assert!(!no_stats_then_stats.no_stats);
+        assert!(no_stats_then_stats.stats);
+
+        let stats_then_no_stats =
+            FastImportArgs::try_parse_from(["fast-import", "--stats", "--no-stats"]).unwrap();
+        assert!(stats_then_no_stats.no_stats);
+        assert!(!stats_then_no_stats.stats);
     }
 }

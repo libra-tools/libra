@@ -78,7 +78,7 @@ non-child) becomes an ordinary pick.
 
 ## Options
 
-When `core.sparseCheckout=true` this command fails closed with `LBR-UNSUPPORTED-001`: it would rewrite the working tree (or the index/stash) around the whole tree instead of the sparse view (sparse cone materialisation is not implemented yet).
+When `core.sparseCheckout=true` this command fails closed with `LBR-UNSUPPORTED-001`: sparse-aware rewriting is not implemented for `cherry-pick` yet (use `sparse-checkout disable` first or run in a full checkout).
 
 ### `-n`, `--no-commit`
 
@@ -125,9 +125,9 @@ libra cherry-pick -m 1 <merge-commit>
 
 When the picked commit is a single-parent direct child of HEAD and no commit-rewriting modifier is set, fast-forward HEAD to that commit without replaying or rewriting it (no hash drift).
 
-### `-S`, `--gpg-sign`
+### `-S`, `--gpg-sign` / `--no-gpg-sign`
 
-GPG-sign the cherry-picked commit using the libra vault signing key. Signing happens on explicit request regardless of the `vault.signing` config default. If the vault has no signing key available the pick fails rather than producing an unsigned commit.
+GPG-sign (or explicitly suppress signing of) the cherry-picked commit using the libra vault signing key. `-S`/`--gpg-sign` forces signing even when signing is configured off, and `--no-gpg-sign` suppresses signing even when signing is configured on; when both appear, the last CLI flag wins. Without either flag, `commit.gpgSign` takes precedence over `vault.signing` for the same invocation (`vault.signing` accepts Git bool-or-int spellings `true`/`yes`/`on`/`1`/`1k` and their negatives `false`/`no`/`off`/`0`); when neither is set (the default on fresh `libra init`/`clone` repositories), commits are unsigned. The resolved signing decision is snapshotted into sequencer state when the sequence starts so `--continue` after a conflict honors the original decision even if config changes mid-conflict. A configuration read failure (`LBR-IO-001`), a non-boolean value (`LBR-CLI-002`), or a missing unseal key (`LBR-AUTH-001`) fails closed with a stable error code instead of silently committing unsigned (no commit object is written and `HEAD` stays unchanged).
 
 ### `--allow-empty`
 
@@ -355,3 +355,17 @@ new commits do not depend on or inject a `change-id` header.
 
 - `--continue` does not re-commit a stop that was concluded outside the sequence
 - conflict markers label the picked side as the abbreviated commit and its subject
+
+
+## Wave AC Notes (`SAA-03`, `SAA-04`, `SAA-06`)
+
+- `--empty=<stop|drop|keep>` rejects combinations with sequencer control flags (`--continue`/`--skip`/`--abort`/`--quit`), supports explicit `--empty=stop`, and preserves multi-commit empty-stop recovery (`SAA-03`).
+- Revision ranges follow `rev-list --reverse` non-linear order and support `..B`, `A..`, `A...B`, and `^A B`, alongside Git >= 2.21 `-m` / `--mainline` semantics (`SAA-04`).
+- `--rerere-autoupdate` / `--no-rerere-autoupdate` enforce mutual exclusion and persist across multi-conflict `--continue` cycles; general unborn `HEAD` cherry-picks are supported with `ORIG_HEAD` suppression on unborn `HEAD` and `--ff` staged-entry protection (`SAA-06`).
+
+## Wave AD Notes (`MP2-21`)
+
+- A conflicted `libra cherry-pick` or `libra cherry-pick -n` / `--no-commit` now returns Git-aligned exit code `1` (`MP2-21` / `#1028`).
+## Wave AE Notes (`PLM-07`)
+
+- Aligns conflict diagnostics (`could not apply <short>... <subject>` with Git-style resolution hints), unborn-HEAD `--abort` cleanup, `--continue` nil-patch `--empty` handling, and `-x`/`-s` commit footer formatting.

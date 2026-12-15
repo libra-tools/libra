@@ -377,7 +377,7 @@ fn test_branch_set_upstream_surfaces_config_write_failure() {
         repo.path(),
     );
     assert_cli_success(&remote_add, "remote add origin");
-    let db_path = repo.path().join(".libra").join("libra.db");
+    let db_path = repo_storage_db_path(&repo.path().join(".libra"));
     let original_mode = fs::metadata(&db_path).unwrap().permissions().mode();
 
     fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o444)).unwrap();
@@ -422,7 +422,7 @@ fn test_branch_set_upstream_idempotent_path_skips_redundant_write() {
     let first = run_libra_command(&["branch", "--set-upstream-to", "origin/main"], repo.path());
     assert_cli_success(&first, "initial set-upstream");
 
-    let db_path = repo.path().join(".libra").join("libra.db");
+    let db_path = repo_storage_db_path(&repo.path().join(".libra"));
     let original_mode = fs::metadata(&db_path).unwrap().permissions().mode();
 
     fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o444)).unwrap();
@@ -1130,7 +1130,8 @@ async fn test_rename_current_branch() {
         force_create: None,
         orphan: None,
         detach: false,
-        track: false,
+        track: None,
+        no_track: false,
         force: false,
         ignore_other_worktrees: false,
         guess: false,
@@ -1544,7 +1545,8 @@ async fn test_branch_delete_safe() {
         force_create: None,
         orphan: None,
         detach: false,
-        track: false,
+        track: None,
+        no_track: false,
         force: false,
         ignore_other_worktrees: false,
         guess: false,
@@ -1576,7 +1578,8 @@ async fn test_branch_delete_safe() {
         force_create: None,
         orphan: None,
         detach: false,
-        track: false,
+        track: None,
+        no_track: false,
         force: false,
         ignore_other_worktrees: false,
         guess: false,
@@ -1634,7 +1637,8 @@ async fn test_branch_delete_safe() {
         force_create: None,
         orphan: None,
         detach: false,
-        track: false,
+        track: None,
+        no_track: false,
         force: false,
         ignore_other_worktrees: false,
         guess: false,
@@ -1649,7 +1653,8 @@ async fn test_branch_delete_safe() {
         force_create: None,
         orphan: None,
         detach: false,
-        track: false,
+        track: None,
+        no_track: false,
         force: false,
         ignore_other_worktrees: false,
         guess: false,
@@ -1810,7 +1815,8 @@ async fn test_branch_contains_commit_filter() {
         force_create: None,
         orphan: None,
         detach: false,
-        track: false,
+        track: None,
+        no_track: false,
         force: false,
         ignore_other_worktrees: false,
         guess: false,
@@ -1832,7 +1838,8 @@ async fn test_branch_contains_commit_filter() {
         force_create: None,
         orphan: None,
         detach: false,
-        track: false,
+        track: None,
+        no_track: false,
         force: false,
         ignore_other_worktrees: false,
         guess: false,
@@ -3987,5 +3994,10497 @@ fn column_golden_16_branch_columns_81() {
         out,
         "  a/b/c   bam     foo     l     * main    n       o/p     r\n  abc     bar     j/k     m/m     mb      o/o     q       topic\n",
         "AC1 t3200#52 golden"
+    );
+}
+
+// issues/541 URM-08: branch inherit/startpoint DB errors fail closed.
+#[cfg(feature = "storage-sqlite")]
+#[test]
+fn urm08_branch_startpoint_resolution_error_is_fail_closed() {
+    use std::fs;
+
+    use sea_orm::{ConnectionTrait, Database, Statement};
+
+    let repo = tempfile::tempdir().unwrap();
+    let p = repo.path();
+    let env = [("LIBRA_STORAGE_BACKEND", "sqlite")];
+    assert_cli_success(
+        &run_libra_command_with_env(&["init", "--vault=false"], p, &env),
+        "init",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["config", "user.name", "A U Thor"], p, &env),
+        "name",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["config", "user.email", "a@b.c"], p, &env),
+        "email",
+    );
+    fs::write(p.join("a.txt"), "a\n").unwrap();
+    assert_cli_success(
+        &run_libra_command_with_env(&["add", "a.txt"], p, &env),
+        "add",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["commit", "-m", "c"], p, &env),
+        "commit",
+    );
+    let oid = String::from_utf8_lossy(
+        &run_libra_command_with_env(&["rev-parse", "HEAD"], p, &env).stdout,
+    )
+    .trim()
+    .to_string();
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["remote", "add", "origin", "https://example.com/r.git"],
+            p,
+            &env,
+        ),
+        "remote add",
+    );
+    let sql = |query: &str| {
+        let url = format!(
+            "sqlite://{}?mode=rw",
+            p.join(".libra").join("libra.db").display()
+        );
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let mut opts = sea_orm::ConnectOptions::new(url);
+            opts.sqlx_logging(false);
+            let db = Database::connect(opts).await.expect("connect");
+            db.execute_raw(Statement::from_string(
+                sea_orm::DatabaseBackend::Sqlite,
+                query.to_string(),
+            ))
+            .await
+            .expect("sql");
+            db.close().await.ok();
+        });
+    };
+    sql(
+        "INSERT INTO reference (`name`, `kind`, `commit`, `remote`) VALUES ('refs/remotes/origin/main', 'Branch', 'bad-oid', 'origin')",
+    );
+
+    let out = run_libra_command_with_env(
+        &[
+            "branch",
+            "--track=inherit",
+            "new",
+            "refs/remotes/origin/main",
+        ],
+        p,
+        &env,
+    );
+    assert!(!out.status.success(), "corrupt tracking row must fail");
+    let verify = run_libra_command_with_env(&["rev-parse", "--verify", "refs/heads/new"], p, &env);
+    assert!(!verify.status.success(), "no branch created");
+    let db = fs::read(p.join(".libra").join("libra.db")).unwrap();
+    assert!(
+        !db.windows(b"refs/heads/new".len())
+            .any(|window| window == b"refs/heads/new"),
+        "no reflog/branch residue"
+    );
+
+    // Reuse the valid oid by replacing the corrupt row.
+    sql(&format!(
+        "UPDATE reference SET `commit` = '{oid}' WHERE `name` = 'refs/remotes/origin/main' AND `kind` = 'Branch'"
+    ));
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &[
+                "branch",
+                "--track=inherit",
+                "new",
+                "refs/remotes/origin/main",
+            ],
+            p,
+            &env,
+        ),
+        "valid inherit tracking succeeds",
+    );
+    let upstream = run_libra_command_with_env(&["config", "branch.new.remote"], p, &env);
+    assert_cli_success(&upstream, "read upstream");
+    assert_eq!(String::from_utf8_lossy(&upstream.stdout).trim(), "origin");
+}
+
+#[test]
+fn list_pattern() {
+    fn parse_branch_names(stdout: &[u8]) -> HashSet<String> {
+        String::from_utf8_lossy(stdout)
+            .lines()
+            .filter(|line| !line.is_empty())
+            .map(|line| {
+                line.strip_prefix("* ")
+                    .or_else(|| line.strip_prefix("  "))
+                    .unwrap_or(line)
+                    .to_string()
+            })
+            .collect()
+    }
+
+    let repo = tempdir().expect("temp repo");
+    let p = repo.path();
+    assert_cli_success(&run_libra_command(&["init"], p), "init repo");
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Tester"], p),
+        "config user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "tester@example.com"], p),
+        "config user.email",
+    );
+
+    fs::write(p.join("f.txt"), "c1\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], p), "add c1");
+    assert_cli_success(&run_libra_command(&["commit", "-m", "c1"], p), "commit c1");
+    let c1_out = run_libra_command(&["rev-parse", "HEAD"], p);
+    assert_cli_success(&c1_out, "rev-parse c1");
+    let c1 = String::from_utf8_lossy(&c1_out.stdout).trim().to_string();
+
+    fs::write(p.join("f.txt"), "c2\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], p), "add c2");
+    assert_cli_success(&run_libra_command(&["commit", "-m", "c2"], p), "commit c2");
+
+    for name in ["feat/a", "feat/b", "fix/c"] {
+        assert_cli_success(
+            &run_libra_command(&["branch", name], p),
+            &format!("create {name}"),
+        );
+    }
+    assert_cli_success(
+        &run_libra_command(&["branch", "other", &c1], p),
+        "create other at c1",
+    );
+
+    // FR fixture: separate local remote repository fetched as origin.
+    let remote_repo = tempdir().expect("remote repo");
+    let rp = remote_repo.path();
+    assert_cli_success(&run_libra_command(&["init"], rp), "init remote");
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Tester"], rp),
+        "remote user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "tester@example.com"], rp),
+        "remote user.email",
+    );
+    fs::write(rp.join("r.txt"), "remote\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "r.txt"], rp), "remote add");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "remote commit"], rp),
+        "remote commit",
+    );
+    assert_cli_success(
+        &run_libra_command(&["remote", "add", "origin", &rp.to_string_lossy()], p),
+        "remote add origin",
+    );
+    assert_cli_success(&run_libra_command(&["fetch", "origin"], p), "fetch origin");
+    // Drop the auto-populated remote HEAD symref so `branch -r` has only `{origin/main}`
+    // matching the BR-02 FR fixture precondition.
+    assert_cli_success(
+        &run_libra_command(&["remote", "set-head", "origin", "-d"], p),
+        "remote set-head origin -d",
+    );
+    let remotes_pre = run_libra_command(&["branch", "-r"], p);
+    assert_cli_success(&remotes_pre, "precondition branch -r");
+    assert_eq!(
+        parse_branch_names(&remotes_pre.stdout),
+        HashSet::from(["origin/main".to_string()])
+    );
+
+    // AC1: single wildcard pattern with --list.
+    let ac1 = run_libra_command(&["branch", "--list", "feat/*"], p);
+    assert_cli_success(&ac1, "AC1 branch --list feat/*");
+    assert_eq!(
+        parse_branch_names(&ac1.stdout),
+        HashSet::from(["feat/a".to_string(), "feat/b".to_string()])
+    );
+
+    // AC2: multiple wildcard patterns (union).
+    let ac2 = run_libra_command(&["branch", "--list", "feat/*", "fix/*"], p);
+    assert_cli_success(&ac2, "AC2 branch --list feat/* fix/*");
+    assert_eq!(
+        parse_branch_names(&ac2.stdout),
+        HashSet::from([
+            "feat/a".to_string(),
+            "feat/b".to_string(),
+            "fix/c".to_string()
+        ])
+    );
+
+    // AC3: -l alias matches --list byte-for-byte.
+    let ac3 = run_libra_command(&["branch", "-l", "feat/*"], p);
+    assert_cli_success(&ac3, "AC3 branch -l feat/*");
+    assert_eq!(ac3.stdout, ac1.stdout);
+
+    // AC4: --list -r matches remote-tracking branches.
+    let ac4 = run_libra_command(&["branch", "--list", "-r", "origin/*"], p);
+    assert_cli_success(&ac4, "AC4 branch --list -r origin/*");
+    assert_eq!(
+        parse_branch_names(&ac4.stdout),
+        HashSet::from(["origin/main".to_string()])
+    );
+
+    // AC5: --list -a matches both local and remote-tracking branches.
+    let ac5 = run_libra_command(&["branch", "--list", "-a", "*main"], p);
+    assert_cli_success(&ac5, "AC5 branch --list -a *main");
+    assert_eq!(
+        parse_branch_names(&ac5.stdout),
+        HashSet::from(["main".to_string(), "remotes/origin/main".to_string()])
+    );
+
+    // AC6: non-matching pattern produces empty stdout and exits 0.
+    let ac6 = run_libra_command(&["branch", "--list", "nomatch*"], p);
+    assert_cli_success(&ac6, "AC6 branch --list nomatch*");
+    assert!(
+        ac6.stdout.is_empty(),
+        "expected empty stdout, got: {}",
+        String::from_utf8_lossy(&ac6.stdout)
+    );
+
+    // AC7: without --list, positional arguments still create a branch at start-point.
+    assert_cli_success(
+        &run_libra_command(&["branch", "newb", "other"], p),
+        "AC7 branch newb other",
+    );
+    let rev_newb = run_libra_command(&["rev-parse", "newb"], p);
+    assert_cli_success(&rev_newb, "rev-parse newb");
+    let rev_other = run_libra_command(&["rev-parse", "other"], p);
+    assert_cli_success(&rev_other, "rev-parse other");
+    let newb_oid = String::from_utf8_lossy(&rev_newb.stdout).trim().to_string();
+    let other_oid = String::from_utf8_lossy(&rev_other.stdout)
+        .trim()
+        .to_string();
+    assert_eq!(newb_oid.len(), 40);
+    assert!(newb_oid.chars().all(|c| c.is_ascii_hexdigit()));
+    assert_eq!(newb_oid, other_oid);
+    assert_eq!(newb_oid, c1);
+
+    // AC8: repo T (t3203 shape) with --list -v 'branch*'.
+    let repo_t = tempdir().expect("repo T");
+    let pt = repo_t.path();
+    assert_cli_success(&run_libra_command(&["init"], pt), "init repo T");
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Tester"], pt),
+        "repo T user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "tester@example.com"], pt),
+        "repo T user.email",
+    );
+    fs::write(pt.join("a.txt"), "one\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], pt), "repo T add one");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "one"], pt),
+        "repo T commit one",
+    );
+    let one_out = run_libra_command(&["rev-parse", "HEAD"], pt);
+    assert_cli_success(&one_out, "repo T rev-parse one");
+    let one_oid = String::from_utf8_lossy(&one_out.stdout).trim().to_string();
+
+    fs::write(pt.join("a.txt"), "two\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], pt), "repo T add two");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "two"], pt),
+        "repo T commit two",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "branch-one"], pt),
+        "create branch-one",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "branch-two", &one_oid], pt),
+        "create branch-two",
+    );
+
+    let ac8 = run_libra_command(&["branch", "--list", "-v", "branch*"], pt);
+    assert_cli_success(&ac8, "AC8 branch --list -v branch*");
+    let subjects: Vec<String> = String::from_utf8_lossy(&ac8.stdout)
+        .lines()
+        .filter(|line| !line.is_empty())
+        .map(|line| line.split_whitespace().last().unwrap_or("").to_string())
+        .collect();
+    assert_eq!(subjects, vec!["two".to_string(), "one".to_string()]);
+}
+
+// ===========================================================================
+// BR-03 (#680): color.branch.{current,local,remote} slot coloring
+// ===========================================================================
+
+fn setup_br03_color_fixture() -> (tempfile::TempDir, tempfile::TempDir) {
+    let repo = tempdir().expect("br03 repo");
+    let root = repo.path();
+    init_repo_via_cli(root);
+    configure_identity_via_cli(root);
+
+    fs::write(root.join("a.txt"), "one\n").expect("write a.txt");
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], root), "add a.txt");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "one", "--no-verify"], root),
+        "commit one",
+    );
+
+    let remote_parent = tempdir().expect("br03 remote parent");
+    let remote_path = remote_parent.path().join("origin");
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "clone",
+                &root.to_string_lossy(),
+                &remote_path.to_string_lossy(),
+            ],
+            remote_parent.path(),
+        ),
+        "clone origin",
+    );
+
+    assert_cli_success(&run_libra_command(&["branch", "x"], root), "branch x");
+    assert_cli_success(
+        &run_libra_command(
+            &["remote", "add", "origin", &remote_path.to_string_lossy()],
+            root,
+        ),
+        "remote add origin",
+    );
+    assert_cli_success(
+        &run_libra_command(&["fetch", "origin"], root),
+        "fetch origin",
+    );
+    assert_cli_success(
+        &run_libra_command(&["remote", "set-head", "origin", "-d"], root),
+        "remote set-head origin -d",
+    );
+
+    let remotes_pre = run_libra_command(&["branch", "-r"], root);
+    assert_cli_success(&remotes_pre, "precondition branch -r");
+    let remote_names: std::collections::HashSet<String> =
+        String::from_utf8_lossy(&remotes_pre.stdout)
+            .lines()
+            .map(|line| line.trim().to_string())
+            .filter(|line| !line.is_empty())
+            .collect();
+    assert_eq!(
+        remote_names,
+        std::collections::HashSet::from(["origin/main".to_string()])
+    );
+    let rev_remote = libra_stdout(&["rev-parse", "origin/main"], root);
+    let rev_main = libra_stdout(&["rev-parse", "main"], root);
+    assert_eq!(rev_remote.trim(), rev_main.trim());
+
+    (repo, remote_parent)
+}
+
+#[test]
+fn color_branch_default_slots_match_git() {
+    let (repo, _remote) = setup_br03_color_fixture();
+    let out = run_libra_command(&["branch", "--color=always", "-a"], repo.path());
+    assert_cli_success(&out, "branch --color=always -a");
+    assert_eq!(
+        out.stdout,
+        b"* \x1b[32mmain\x1b[m\n  x\x1b[m\n  \x1b[31mremotes/origin/main\x1b[m\n",
+        "actual stdout: {:?}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}
+
+#[test]
+fn color_branch_custom_slots() {
+    // AC2: color.branch.current=cyan
+    {
+        let (repo, _remote) = setup_br03_color_fixture();
+        let root = repo.path();
+        assert_cli_success(
+            &run_libra_command(&["config", "color.branch.current", "cyan"], root),
+            "set color.branch.current",
+        );
+        let out = run_libra_command(&["branch", "--color=always"], root);
+        assert_cli_success(&out, "branch --color=always (current=cyan)");
+        let matches = out
+            .stdout
+            .split(|b| *b == b'\n')
+            .filter(|line| *line == b"* \x1b[36mmain\x1b[m")
+            .count();
+        assert_eq!(
+            matches,
+            1,
+            "AC2 stdout: {:?}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+
+    // AC3: color.branch.local=blue
+    {
+        let (repo, _remote) = setup_br03_color_fixture();
+        let root = repo.path();
+        assert_cli_success(
+            &run_libra_command(&["config", "color.branch.local", "blue"], root),
+            "set color.branch.local",
+        );
+        let out = run_libra_command(&["branch", "--color=always"], root);
+        assert_cli_success(&out, "branch --color=always (local=blue)");
+        let matches = out
+            .stdout
+            .split(|b| *b == b'\n')
+            .filter(|line| *line == b"  \x1b[34mx\x1b[m")
+            .count();
+        assert_eq!(
+            matches,
+            1,
+            "AC3 stdout: {:?}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+
+    // AC4: color.branch.remote=yellow
+    {
+        let (repo, _remote) = setup_br03_color_fixture();
+        let root = repo.path();
+        assert_cli_success(
+            &run_libra_command(&["config", "color.branch.remote", "yellow"], root),
+            "set color.branch.remote",
+        );
+        let out = run_libra_command(&["branch", "--color=always", "-r"], root);
+        assert_cli_success(&out, "branch --color=always -r (remote=yellow)");
+        assert_eq!(
+            out.stdout,
+            b"  \x1b[33morigin/main\x1b[m\n",
+            "AC4 stdout: {:?}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+}
+
+#[test]
+fn color_branch_verbose_all_layout() {
+    let (repo, _remote) = setup_br03_color_fixture();
+    let root = repo.path();
+    assert_cli_success(
+        &run_libra_command(&["config", "color.branch.current", "cyan"], root),
+        "set color.branch.current",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "color.branch.local", "blue"], root),
+        "set color.branch.local",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "color.branch.remote", "yellow"], root),
+        "set color.branch.remote",
+    );
+
+    let short = libra_stdout(&["rev-parse", "--short", "HEAD"], root)
+        .trim()
+        .to_string();
+    let out = run_libra_command(&["branch", "--color=always", "-v", "-a"], root);
+    assert_cli_success(&out, "branch --color=always -v -a");
+    let expected = format!(
+        "* \x1b[36mmain               \x1b[m {short} one\n  \x1b[34mx                  \x1b[m {short} one\n  \x1b[33mremotes/origin/main\x1b[m {short} one\n"
+    );
+    assert_eq!(
+        out.stdout,
+        expected.as_bytes(),
+        "AC5 stdout: {:?}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}
+
+#[test]
+fn color_branch_never_and_pipe_no_ansi() {
+    let (repo, _remote) = setup_br03_color_fixture();
+    let root = repo.path();
+    assert_cli_success(
+        &run_libra_command(&["config", "color.branch.current", "cyan"], root),
+        "set color.branch.current",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "color.branch.local", "blue"], root),
+        "set color.branch.local",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "color.branch.remote", "yellow"], root),
+        "set color.branch.remote",
+    );
+
+    // AC6: --color=never produces no ANSI escapes.
+    let never = run_libra_command(&["branch", "--color=never", "-v", "-a"], root);
+    assert_cli_success(&never, "branch --color=never -v -a");
+    assert!(
+        !never.stdout.contains(&0x1b),
+        "AC6 expected NOESC, got: {:?}",
+        String::from_utf8_lossy(&never.stdout)
+    );
+
+    // AC7: piped stdout without --color produces no ANSI escapes.
+    let piped = run_libra_command(&["branch", "-v", "-a"], root);
+    assert_cli_success(&piped, "branch -v -a (piped)");
+    assert!(
+        !piped.stdout.contains(&0x1b),
+        "AC7 expected NOESC, got: {:?}",
+        String::from_utf8_lossy(&piped.stdout)
+    );
+}
+
+// ===========================================================================
+// BR-04 (#681): `--set-upstream-to=refs/heads/<branch>` & self-tracking warning
+// ===========================================================================
+
+fn br04_repo_snap(
+    repo_root: &std::path::Path,
+) -> (Vec<String>, Vec<String>, Vec<String>, Vec<String>) {
+    let storage_dir = repo_root.join(".libra");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("build runtime for br04 snap");
+    runtime.block_on(async {
+        let git_store = libra::storage::runtime::open_git_store_read_only(&storage_dir)
+            .await
+            .expect("open git store read-only");
+        let mut refs: Vec<String> = git_store
+            .list_refs(None)
+            .await
+            .expect("list refs")
+            .into_iter()
+            .map(|r| format!("{r:?}"))
+            .collect();
+        refs.sort();
+
+        let mut reflogs: Vec<String> = git_store
+            .list_all_reflogs()
+            .await
+            .expect("list reflogs")
+            .into_iter()
+            .map(|r| format!("{r:?}"))
+            .collect();
+        reflogs.sort();
+
+        let config_store = libra::storage::runtime::open_repo_config_store_read_only(&storage_dir)
+            .await
+            .expect("open config store read-only");
+        let mut configs: Vec<String> = config_store
+            .list_all()
+            .await
+            .expect("list config entries")
+            .into_iter()
+            .map(|c| format!("{c:?}"))
+            .collect();
+        configs.sort();
+
+        let meta_store = libra::storage::runtime::open_repo_metadata_store_read_only(&storage_dir)
+            .await
+            .expect("open metadata store read-only");
+        let mut metadata: Vec<String> = meta_store
+            .list_metadata_scope("branch")
+            .await
+            .expect("list branch metadata")
+            .into_iter()
+            .map(|m| format!("{m:?}"))
+            .collect();
+        metadata.sort();
+
+        (refs, reflogs, configs, metadata)
+    })
+}
+
+#[test]
+fn set_upstream_refs_heads() {
+    // AC1 & AC2: `libra branch --set-upstream-to=refs/heads/other` writes
+    // `branch.main.remote=.` and `branch.main.merge=refs/heads/other`.
+    let repo_pos = create_committed_repo_via_cli();
+    let p_pos = repo_pos.path();
+    assert_cli_success(
+        &run_libra_command(&["branch", "other"], p_pos),
+        "branch other",
+    );
+    let set_out = run_libra_command(&["branch", "--set-upstream-to=refs/heads/other"], p_pos);
+    assert_eq!(
+        set_out.status.code(),
+        Some(0),
+        "AC1/AC2 command failed: {}",
+        String::from_utf8_lossy(&set_out.stderr)
+    );
+    let remote_val = run_libra_command(&["config", "get", "branch.main.remote"], p_pos);
+    assert_cli_success(&remote_val, "config get branch.main.remote");
+    assert_eq!(
+        String::from_utf8_lossy(&remote_val.stdout).trim(),
+        ".",
+        "AC1: branch.main.remote must be '.'"
+    );
+    let merge_val = run_libra_command(&["config", "get", "branch.main.merge"], p_pos);
+    assert_cli_success(&merge_val, "config get branch.main.merge");
+    assert_eq!(
+        String::from_utf8_lossy(&merge_val.stdout).trim(),
+        "refs/heads/other",
+        "AC2: branch.main.merge must be 'refs/heads/other'"
+    );
+
+    // AC3–AC6: self-tracking via `refs/heads/main` and short `main` both emit
+    // `warning: not setting branch 'main' as its own upstream`, exit 0, and
+    // leave SNAP (including pre-configured upstream values) unchanged.
+    let repo_self = create_committed_repo_via_cli();
+    let p_self = repo_self.path();
+    assert_cli_success(
+        &run_libra_command(&["branch", "other"], p_self),
+        "branch other",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "branch.main.remote", "origin"], p_self),
+        "preset branch.main.remote",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "branch.main.merge", "refs/heads/keep"], p_self),
+        "preset branch.main.merge",
+    );
+
+    // AC3 & AC5: qualified `refs/heads/main`
+    let before_ac3 = br04_repo_snap(p_self);
+    let self_qualified =
+        run_libra_command(&["branch", "--set-upstream-to=refs/heads/main"], p_self);
+    assert_eq!(
+        self_qualified.status.code(),
+        Some(0),
+        "AC3 exit code must be 0, stderr={}",
+        String::from_utf8_lossy(&self_qualified.stderr)
+    );
+    let stderr_ac3 = String::from_utf8_lossy(&self_qualified.stderr);
+    assert!(
+        stderr_ac3.contains("warning: not setting branch 'main' as its own upstream"),
+        "AC3 expected self-tracking warning, got: {stderr_ac3}"
+    );
+    let after_ac3 = br04_repo_snap(p_self);
+    assert_eq!(before_ac3, after_ac3, "AC5: SNAP must stay unchanged");
+
+    // AC4 & AC6: short name `main`
+    let before_ac4 = br04_repo_snap(p_self);
+    let self_short = run_libra_command(&["branch", "--set-upstream-to=main"], p_self);
+    assert_eq!(
+        self_short.status.code(),
+        Some(0),
+        "AC4 exit code must be 0, stderr={}",
+        String::from_utf8_lossy(&self_short.stderr)
+    );
+    let stderr_ac4 = String::from_utf8_lossy(&self_short.stderr);
+    assert!(
+        stderr_ac4.contains("warning: not setting branch 'main' as its own upstream"),
+        "AC4 expected self-tracking warning, got: {stderr_ac4}"
+    );
+    let after_ac4 = br04_repo_snap(p_self);
+    assert_eq!(before_ac4, after_ac4, "AC6: SNAP must stay unchanged");
+}
+
+// ===========================================================================
+// BR-05 (#682): `--unset-upstream` error when branch has no upstream config
+// ===========================================================================
+
+fn br05_config_entries(repo_root: &std::path::Path) -> Vec<(String, String)> {
+    let storage_dir = repo_root.join(".libra");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("build runtime for br05 config entries");
+    runtime.block_on(async {
+        let config_store = libra::storage::runtime::open_repo_config_store_read_only(&storage_dir)
+            .await
+            .expect("open config store read-only");
+        let mut entries: Vec<(String, String)> = config_store
+            .list_all()
+            .await
+            .expect("list config entries")
+            .into_iter()
+            .map(|c| (c.key, c.value))
+            .collect();
+        entries.sort();
+        entries
+    })
+}
+
+#[test]
+fn unset_upstream_without_config() {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+    assert_cli_success(
+        &run_libra_command(&["branch", "other"], root),
+        "branch other",
+    );
+
+    // AC1, AC2, AC4: current branch `main` with no upstream config exits 128,
+    // emits `branch 'main' has no upstream information`, and leaves SNAP unchanged.
+    let before_main = br04_repo_snap(root);
+    let out_main = run_libra_command(&["branch", "--unset-upstream"], root);
+    assert_eq!(
+        out_main.status.code(),
+        Some(128),
+        "AC1: expected exit 128, stderr={}",
+        String::from_utf8_lossy(&out_main.stderr)
+    );
+    let stderr_main = String::from_utf8_lossy(&out_main.stderr);
+    assert!(
+        stderr_main.contains("branch 'main' has no upstream information"),
+        "AC2: unexpected stderr: {stderr_main}"
+    );
+    let after_main = br04_repo_snap(root);
+    assert_eq!(before_main, after_main, "AC4: SNAP must stay unchanged");
+
+    // AC3, AC5: named branch `other` with no upstream config fails with
+    // `branch 'other' has no upstream information` and leaves SNAP unchanged.
+    let before_other = br04_repo_snap(root);
+    let out_other = run_libra_command(&["branch", "--unset-upstream", "other"], root);
+    assert_eq!(
+        out_other.status.code(),
+        Some(128),
+        "AC3: expected exit 128, stderr={}",
+        String::from_utf8_lossy(&out_other.stderr)
+    );
+    let stderr_other = String::from_utf8_lossy(&out_other.stderr);
+    assert!(
+        stderr_other.contains("branch 'other' has no upstream information"),
+        "AC3: unexpected stderr: {stderr_other}"
+    );
+    let after_other = br04_repo_snap(root);
+    assert_eq!(before_other, after_other, "AC5: SNAP must stay unchanged");
+}
+
+#[test]
+fn unset_upstream_with_config_succeeds() {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+    assert_cli_success(
+        &run_libra_command(&["config", "branch.main.remote", "origin"], root),
+        "set branch.main.remote",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "branch.main.merge", "refs/heads/main"], root),
+        "set branch.main.merge",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "branch.main.description", "keep"], root),
+        "set branch.main.description",
+    );
+
+    let (before_refs, before_reflogs, _, before_meta) = br04_repo_snap(root);
+    let before_cfg = br05_config_entries(root);
+
+    let out = run_libra_command(&["branch", "--unset-upstream"], root);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "AC6: expected exit 0, stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let (after_refs, after_reflogs, _, after_meta) = br04_repo_snap(root);
+    let after_cfg = br05_config_entries(root);
+
+    // AC6: zero rows for `branch.main.remote` and `branch.main.merge`.
+    let remaining_upstream = after_cfg
+        .iter()
+        .filter(|(k, _)| k == "branch.main.remote" || k == "branch.main.merge")
+        .count();
+    assert_eq!(
+        remaining_upstream, 0,
+        "AC6: upstream keys must be removed, got: {after_cfg:?}"
+    );
+
+    // AC7: SNAP differs ONLY by those two config rows (`branch.main.description` preserved).
+    let expected_cfg: Vec<(String, String)> = before_cfg
+        .into_iter()
+        .filter(|(k, _)| k != "branch.main.remote" && k != "branch.main.merge")
+        .collect();
+    assert_eq!(
+        after_cfg, expected_cfg,
+        "AC7: only branch.main.remote and branch.main.merge should change"
+    );
+    assert!(
+        after_cfg
+            .iter()
+            .any(|(k, v)| k == "branch.main.description" && v == "keep"),
+        "AC7: branch.main.description must be preserved"
+    );
+    assert_eq!(before_refs, after_refs, "AC7: refs unchanged");
+    assert_eq!(before_reflogs, after_reflogs, "AC7: reflogs unchanged");
+    assert_eq!(before_meta, after_meta, "AC7: metadata unchanged");
+}
+
+// ---------------------------------------------------------------------------
+// BR-06 (plan-20261117-branch.md / #684): branch -f @{upstream} interpretation
+// ---------------------------------------------------------------------------
+
+#[test]
+fn branch_upstream_name_interpretation() {
+    let repo = tempdir().expect("create FU repo");
+    let root = repo.path();
+    init_repo_via_cli(root);
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Test User"], root),
+        "config user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "test@example.com"], root),
+        "config user.email",
+    );
+
+    fs::write(root.join("f.txt"), "c1\n").expect("write c1");
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], root), "add c1");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c1", "--no-verify"], root),
+        "commit c1",
+    );
+    let c1 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], root).stdout)
+        .trim()
+        .to_string();
+    assert_cli_success(&run_libra_command(&["branch", "up"], root), "create up");
+
+    fs::write(root.join("f.txt"), "c2\n").expect("write c2");
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], root), "add c2");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c2", "--no-verify"], root),
+        "commit c2",
+    );
+    let c2 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], root).stdout)
+        .trim()
+        .to_string();
+    assert_cli_success(&run_libra_command(&["branch", "two"], root), "create two");
+
+    // Local upstream: main -> up.
+    assert_cli_success(
+        &run_libra_command(&["config", "branch.main.remote", "."], root),
+        "set local remote",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "branch.main.merge", "refs/heads/up"], root),
+        "set local merge",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "up"], root).stdout).trim(),
+        c1,
+        "precondition: up starts at c1"
+    );
+
+    // AC3: `branch -f @{upstream} two` moves local upstream branch `up` to `two`.
+    let ac3 = run_libra_command(&["branch", "-f", "@{upstream}", "two"], root);
+    assert_cli_success(&ac3, "AC3 branch -f @{upstream} two");
+    let up_after = run_libra_command(&["rev-parse", "up"], root);
+    assert_cli_success(&up_after, "rev-parse up after AC3");
+    assert_eq!(String::from_utf8_lossy(&up_after.stdout).trim(), c2);
+
+    // AC4: remote-tracking upstream (`origin/x` via FR remote fetch) must fail
+    // non-zero and leave SNAP unchanged.
+    let remote_repo = tempdir().expect("create FR remote repo");
+    let rp = remote_repo.path();
+    assert_cli_success(
+        &run_libra_command(&["init", "--initial-branch", "x"], rp),
+        "init remote repo on branch x",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Test User"], rp),
+        "remote user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "test@example.com"], rp),
+        "remote user.email",
+    );
+    fs::write(rp.join("r.txt"), "remote\n").expect("write remote file");
+    assert_cli_success(&run_libra_command(&["add", "r.txt"], rp), "remote add");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "remote commit", "--no-verify"], rp),
+        "remote commit",
+    );
+    assert_cli_success(
+        &run_libra_command(&["remote", "add", "origin", &rp.to_string_lossy()], root),
+        "remote add origin",
+    );
+    assert_cli_success(
+        &run_libra_command(&["fetch", "origin"], root),
+        "fetch origin",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "branch.main.remote", "origin"], root),
+        "set remote origin",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "branch.main.merge", "refs/heads/x"], root),
+        "set remote merge x",
+    );
+    let snap_before = br04_repo_snap(root);
+    let ac4 = run_libra_command(&["branch", "-f", "@{upstream}", "two"], root);
+    assert!(
+        !ac4.status.success(),
+        "AC4: branch -f @{{upstream}} must fail when upstream is a remote-tracking branch"
+    );
+    let snap_after = br04_repo_snap(root);
+    assert_eq!(
+        snap_before, snap_after,
+        "AC4: repository snapshot must be unchanged after refusal"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// I675-01 (issues/675.md): force rename (`branch -M` and `branch -m -f`)
+// ---------------------------------------------------------------------------
+
+fn i675_committed_repo(initial_branch: &str) -> (tempfile::TempDir, String, String) {
+    let repo = tempdir().expect("create I675 repo");
+    let root = repo.path();
+    assert_cli_success(
+        &run_libra_command(&["init", "--initial-branch", initial_branch], root),
+        "init repo",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Test User"], root),
+        "config user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "test@example.com"], root),
+        "config user.email",
+    );
+    fs::write(root.join("f.txt"), "one\n").expect("write c1");
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], root), "add c1");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "initial", "--no-verify"], root),
+        "commit c1",
+    );
+    let c1 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], root).stdout)
+        .trim()
+        .to_string();
+
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "src"], root),
+        "create src",
+    );
+    fs::write(root.join("f.txt"), "two\n").expect("write c2");
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], root), "add c2");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "second", "--no-verify"], root),
+        "commit c2",
+    );
+    let c2 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], root).stdout)
+        .trim()
+        .to_string();
+
+    assert_cli_success(
+        &run_libra_command(&["branch", "dst", &c1], root),
+        "create dst",
+    );
+    (repo, c1, c2)
+}
+
+#[test]
+fn branch_uppercase_move_renames_current_675() {
+    let (repo, _, c2) = i675_committed_repo("main");
+    let root = repo.path();
+    let out = run_libra_command(&["branch", "-M", "renamed"], root);
+    assert_cli_success(&out, "branch -M renamed");
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["branch", "--show-current"], root).stdout)
+            .trim(),
+        "renamed"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "renamed"], root).stdout).trim(),
+        c2
+    );
+}
+
+#[test]
+fn branch_uppercase_move_renames_named_675() {
+    let (repo, _, c2) = i675_committed_repo("main");
+    let root = repo.path();
+    assert_cli_success(&run_libra_command(&["switch", "main"], root), "switch main");
+    let out = run_libra_command(&["branch", "-M", "src", "dst"], root);
+    assert_cli_success(&out, "branch -M src dst");
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "dst"], root).stdout).trim(),
+        c2
+    );
+}
+
+#[test]
+fn branch_move_force_renames_named_675() {
+    let (repo, _, c2) = i675_committed_repo("main");
+    let root = repo.path();
+    assert_cli_success(&run_libra_command(&["switch", "main"], root), "switch main");
+    let out = run_libra_command(&["branch", "-m", "-f", "src", "dst"], root);
+    assert_cli_success(&out, "branch -m -f src dst");
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "dst"], root).stdout).trim(),
+        c2
+    );
+}
+
+#[test]
+fn branch_force_rename_moves_source_tip_675() {
+    let (repo, c1, c2) = i675_committed_repo("main");
+    let root = repo.path();
+    assert_ne!(c1, c2);
+    assert_cli_success(&run_libra_command(&["switch", "main"], root), "switch main");
+    let out = run_libra_command(&["branch", "-M", "src", "dst"], root);
+    assert_cli_success(&out, "branch -M src dst");
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "dst"], root).stdout).trim(),
+        c2
+    );
+}
+
+#[test]
+fn branch_force_rename_removes_source_675() {
+    let (repo, _, _) = i675_committed_repo("main");
+    let root = repo.path();
+    assert_cli_success(&run_libra_command(&["switch", "main"], root), "switch main");
+    assert_cli_success(
+        &run_libra_command(&["branch", "-M", "src", "dst"], root),
+        "branch -M src dst",
+    );
+    let check = run_libra_command(&["rev-parse", "--verify", "refs/heads/src"], root);
+    assert!(!check.status.success(), "source branch must be deleted");
+}
+
+#[test]
+fn branch_force_rename_moves_current_head_675() {
+    let (repo, _, _) = i675_committed_repo("main");
+    let root = repo.path();
+    // Currently on `src`; force-renaming onto existing `dst` moves HEAD to `dst`.
+    assert_cli_success(
+        &run_libra_command(&["branch", "-M", "dst"], root),
+        "branch -M dst while on src",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["branch", "--show-current"], root).stdout)
+            .trim(),
+        "dst"
+    );
+}
+
+#[test]
+fn branch_force_rename_creates_missing_main_675() {
+    let (repo, c1, _) = i675_committed_repo("master");
+    let root = repo.path();
+    assert_cli_success(
+        &run_libra_command(&["switch", "master"], root),
+        "switch master",
+    );
+    assert!(
+        !run_libra_command(&["rev-parse", "--verify", "refs/heads/main"], root)
+            .status
+            .success(),
+        "precondition: main does not exist"
+    );
+    let out = run_libra_command(&["branch", "-M", "main"], root);
+    assert_cli_success(&out, "branch -M main from master");
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "main"], root).stdout).trim(),
+        c1
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["branch", "--show-current"], root).stdout)
+            .trim(),
+        "main"
+    );
+}
+
+#[test]
+fn branch_force_rename_refuses_existing_main_675() {
+    let (repo, c1, _) = i675_committed_repo("main");
+    let root = repo.path();
+    let out = run_libra_command(&["branch", "-M", "src", "main"], root);
+    assert!(
+        !out.status.success(),
+        "must refuse overwriting existing main"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("LBR-CONFLICT-002"), "stderr={stderr}");
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "main"], root).stdout).trim(),
+        c1
+    );
+}
+
+#[test]
+fn branch_force_rename_refuses_ai_source_675() {
+    let (repo, _, _) = i675_committed_repo("main");
+    let root = repo.path();
+    let out = run_libra_command(&["branch", "-M", "intent", "renamed"], root);
+    assert!(
+        !out.status.success(),
+        "must refuse renaming AI branch source"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("LBR-CONFLICT-002"), "stderr={stderr}");
+}
+
+#[test]
+fn branch_force_rename_refuses_ai_destination_675() {
+    let (repo, _, _) = i675_committed_repo("main");
+    let root = repo.path();
+    let out = run_libra_command(&["branch", "-M", "src", "intent"], root);
+    assert!(!out.status.success(), "must refuse AI branch destination");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("LBR-CONFLICT-002"), "stderr={stderr}");
+    assert!(
+        run_libra_command(&["rev-parse", "--verify", "refs/heads/src"], root)
+            .status
+            .success(),
+        "src must remain intact"
+    );
+}
+
+#[test]
+fn branch_force_rename_refuses_other_worktree_target_675() {
+    let (repo, _, _) = i675_committed_repo("main");
+    let root = repo.path();
+    assert_cli_success(&run_libra_command(&["switch", "main"], root), "switch main");
+    assert_cli_success(
+        &run_libra_command(&["worktree", "add", "wt-src", "src"], root),
+        "add worktree for src",
+    );
+    assert_cli_success(
+        &run_libra_command(&["worktree", "add", "wt-dst", "dst"], root),
+        "add worktree for dst",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "free-src", "HEAD"], root),
+        "create free-src",
+    );
+
+    // Refuses when source is checked out in another worktree.
+    let src_refused = run_libra_command(&["branch", "-M", "src", "unused"], root);
+    assert!(
+        !src_refused.status.success(),
+        "must refuse source in other worktree"
+    );
+    assert!(
+        String::from_utf8_lossy(&src_refused.stderr).contains("checked out at worktree"),
+        "stderr={}",
+        String::from_utf8_lossy(&src_refused.stderr)
+    );
+
+    // Refuses when overwritten destination is checked out in another worktree.
+    let dst_refused = run_libra_command(&["branch", "-M", "free-src", "dst"], root);
+    assert!(
+        !dst_refused.status.success(),
+        "must refuse destination in other worktree"
+    );
+    assert!(
+        String::from_utf8_lossy(&dst_refused.stderr).contains("checked out at worktree"),
+        "stderr={}",
+        String::from_utf8_lossy(&dst_refused.stderr)
+    );
+}
+
+#[test]
+fn branch_force_rename_worktree_refusal_is_atomic_675() {
+    let (repo, _, _) = i675_committed_repo("main");
+    let root = repo.path();
+    assert_cli_success(&run_libra_command(&["switch", "main"], root), "switch main");
+    assert_cli_success(
+        &run_libra_command(&["worktree", "add", "wt-src", "src"], root),
+        "add worktree for src",
+    );
+    assert_cli_success(
+        &run_libra_command(&["worktree", "add", "wt-dst", "dst"], root),
+        "add worktree for dst",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "free-src", "HEAD"], root),
+        "create free-src",
+    );
+
+    let before_src = br04_repo_snap(root);
+    let r1 = run_libra_command(&["branch", "-M", "src", "unused"], root);
+    assert!(!r1.status.success());
+    assert_eq!(
+        before_src,
+        br04_repo_snap(root),
+        "source refusal must be atomic"
+    );
+
+    let before_dst = br04_repo_snap(root);
+    let r2 = run_libra_command(&["branch", "-M", "free-src", "dst"], root);
+    assert!(!r2.status.success());
+    assert_eq!(
+        before_dst,
+        br04_repo_snap(root),
+        "destination refusal must be atomic"
+    );
+}
+
+#[test]
+fn branch_plain_move_still_refuses_existing_destination_675() {
+    let (repo, _, _) = i675_committed_repo("main");
+    let root = repo.path();
+    assert_cli_success(&run_libra_command(&["switch", "main"], root), "switch main");
+    let out = run_libra_command(&["branch", "-m", "src", "dst"], root);
+    assert!(
+        !out.status.success(),
+        "plain -m must still refuse existing dst"
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("LBR-CONFLICT-002"),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn branch_force_rename_json_action_675() {
+    let (repo, _, _) = i675_committed_repo("main");
+    let root = repo.path();
+    assert_cli_success(&run_libra_command(&["switch", "main"], root), "switch main");
+    let out = run_libra_command(&["--json", "branch", "-M", "src", "dst"], root);
+    assert_cli_success(&out, "--json branch -M src dst");
+    let json = parse_json_stdout(&out);
+    assert_eq!(json["data"]["action"], "rename");
+    assert_eq!(json["data"]["old_name"], "src");
+    assert_eq!(json["data"]["new_name"], "dst");
+}
+
+fn i675_t3201_setup() -> (tempfile::TempDir, String, String) {
+    let repo = tempdir().expect("create t3201 repo");
+    let root = repo.path();
+    assert_cli_success(
+        &run_libra_command(&["init", "--initial-branch", "master"], root),
+        "init master",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Test User"], root),
+        "config user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "test@example.com"], root),
+        "config user.email",
+    );
+    fs::write(root.join("a.txt"), "base\n").expect("write base");
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], root), "add base");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "base commit", "--no-verify"], root),
+        "commit base",
+    );
+    let base_oid = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], root).stdout)
+        .trim()
+        .to_string();
+
+    assert_cli_success(
+        &run_libra_command(&["branch", "-M", "main"], root),
+        "branch -M main",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "--track", "topic", "main"], root),
+        "branch --track topic main",
+    );
+    assert_cli_success(
+        &run_libra_command(&["switch", "topic"], root),
+        "switch topic",
+    );
+    fs::write(root.join("a.txt"), "topic\n").expect("write topic");
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], root), "add topic");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "topic commit", "--no-verify"], root),
+        "commit topic",
+    );
+    let topic_oid =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], root).stdout)
+            .trim()
+            .to_string();
+    (repo, base_oid, topic_oid)
+}
+
+#[test]
+fn branch_force_rename_unblocks_track_675() {
+    let (repo, _, _) = i675_t3201_setup();
+    let root = repo.path();
+    assert_eq!(
+        String::from_utf8_lossy(
+            &run_libra_command(&["config", "branch.topic.remote"], root).stdout
+        )
+        .trim(),
+        "."
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["config", "branch.topic.merge"], root).stdout)
+            .trim(),
+        "refs/heads/main"
+    );
+}
+
+#[test]
+fn branch_force_rename_unblocks_merged_listing_675() {
+    let (repo, _, _) = i675_t3201_setup();
+    let root = repo.path();
+    let out = run_libra_command(&["branch", "--merged", "topic"], root);
+    assert_cli_success(&out, "branch --merged topic");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "  main\n* topic\n");
+}
+
+#[test]
+fn branch_force_rename_verbose_has_hash_675() {
+    let (repo, base_oid, topic_oid) = i675_t3201_setup();
+    let root = repo.path();
+    let out = run_libra_command(&["branch", "-v", "--merged", "topic"], root);
+    assert_cli_success(&out, "branch -v --merged topic");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains(&base_oid[..7]),
+        "missing base hash in: {stdout}"
+    );
+    assert!(
+        stdout.contains(&topic_oid[..7]),
+        "missing topic hash in: {stdout}"
+    );
+}
+
+#[test]
+fn branch_force_rename_verbose_has_subject_675() {
+    let (repo, _, _) = i675_t3201_setup();
+    let root = repo.path();
+    let out = run_libra_command(&["branch", "-v", "--merged", "topic"], root);
+    assert_cli_success(&out, "branch -v --merged topic");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("base commit"),
+        "missing base subject in: {stdout}"
+    );
+    assert!(
+        stdout.contains("topic commit"),
+        "missing topic subject in: {stdout}"
+    );
+}
+
+#[test]
+fn branch_force_rename_verbose_has_ahead_675() {
+    let (repo, _, _) = i675_t3201_setup();
+    let root = repo.path();
+    let out = run_libra_command(&["branch", "-v", "--merged", "topic"], root);
+    assert_cli_success(&out, "branch -v --merged topic");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("[ahead 1]"),
+        "missing [ahead 1] in: {stdout}"
+    );
+}
+
+#[test]
+fn test_branch_force_rename_matrix_675() {
+    // Combined matrix verification (I675-01 V2): -M, -m -f, locks, JSON.
+    branch_uppercase_move_renames_current_675();
+    branch_uppercase_move_renames_named_675();
+    branch_move_force_renames_named_675();
+    branch_force_rename_creates_missing_main_675();
+    branch_force_rename_refuses_existing_main_675();
+    branch_force_rename_refuses_ai_source_675();
+    branch_force_rename_refuses_ai_destination_675();
+    branch_plain_move_still_refuses_existing_destination_675();
+    branch_force_rename_json_action_675();
+}
+
+#[test]
+fn test_branch_force_rename_unblocks_t3201_24_675() {
+    // Combined t3201#24 chain (I675-01 V3): -M main -> --track -> --merged -> -v.
+    branch_force_rename_unblocks_track_675();
+    branch_force_rename_unblocks_merged_listing_675();
+    branch_force_rename_verbose_has_hash_675();
+    branch_force_rename_verbose_has_subject_675();
+    branch_force_rename_verbose_has_ahead_675();
+}
+
+// ---------------------------------------------------------------------------
+// I677-01 (issues/677.md): `branch -v --list` exact selector & OID abbrev
+// ---------------------------------------------------------------------------
+
+fn i677_repo() -> (tempfile::TempDir, String) {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+    assert_cli_success(
+        &run_libra_command(&["branch", "t"], root),
+        "create branch t",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "other"], root),
+        "create branch other",
+    );
+    let full_oid =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "--verify", "t"], root).stdout)
+            .trim()
+            .to_string();
+    (repo, full_oid)
+}
+
+fn i677_extract_oid_token(output: &std::process::Output) -> String {
+    assert_cli_success(output, "branch -v --list t");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 1, "expected 1 branch line, got: {stdout:?}");
+    let tokens: Vec<&str> = lines[0].split_whitespace().collect();
+    assert!(
+        tokens.len() >= 2,
+        "expected branch name and OID token, got: {tokens:?}"
+    );
+    // Skip leading `*` if `t` were current.
+    if tokens[0] == "*" {
+        tokens[2].to_string()
+    } else {
+        tokens[1].to_string()
+    }
+}
+
+#[test]
+fn i677_ac01_list_exits_zero() {
+    let (repo, _) = i677_repo();
+    let out = run_libra_command(&["branch", "-v", "--list", "t"], repo.path());
+    assert_eq!(out.status.code(), Some(0));
+}
+
+#[test]
+fn i677_ac02_branch_set_is_exact_t() {
+    let (repo, _) = i677_repo();
+    let out = run_libra_command(&["branch", "-v", "--list", "t"], repo.path());
+    assert_cli_success(&out, "branch -v --list t");
+    let names: Vec<String> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(|line| {
+            let trimmed = line.trim_start_matches('*').trim_start();
+            trimmed.split_whitespace().next().unwrap_or("").to_string()
+        })
+        .collect();
+    assert_eq!(names, vec!["t".to_string()]);
+}
+
+#[test]
+fn i677_ac03_snapshot_digest_unchanged() {
+    let (repo, _) = i677_repo();
+    let before = br04_repo_snap(repo.path());
+    let out = run_libra_command(&["branch", "-v", "--list", "t"], repo.path());
+    assert_cli_success(&out, "branch -v --list t");
+    let after = br04_repo_snap(repo.path());
+    assert_eq!(before, after);
+}
+
+#[test]
+fn i677_ac04_bare_abbrev_matches_default() {
+    let (repo, _) = i677_repo();
+    let default_tok = i677_extract_oid_token(&run_libra_command(
+        &["branch", "-v", "--list", "t"],
+        repo.path(),
+    ));
+    let bare_tok = i677_extract_oid_token(&run_libra_command(
+        &["branch", "-v", "--list", "--abbrev", "t"],
+        repo.path(),
+    ));
+    assert_eq!(bare_tok, default_tok);
+}
+
+#[test]
+fn i677_ac05_no_abbrev_matches_full_oid() {
+    let (repo, full_oid) = i677_repo();
+    let tok = i677_extract_oid_token(&run_libra_command(
+        &["branch", "-v", "--list", "--no-abbrev", "t"],
+        repo.path(),
+    ));
+    assert_eq!(tok, full_oid);
+}
+
+#[test]
+fn i677_ac06_abbrev_zero_matches_no_abbrev() {
+    let (repo, _) = i677_repo();
+    let no_abbrev_tok = i677_extract_oid_token(&run_libra_command(
+        &["branch", "-v", "--list", "--no-abbrev", "t"],
+        repo.path(),
+    ));
+    let zero_tok = i677_extract_oid_token(&run_libra_command(
+        &["branch", "-v", "--list", "--abbrev=0", "t"],
+        repo.path(),
+    ));
+    assert_eq!(zero_tok, no_abbrev_tok);
+}
+
+#[test]
+fn i677_ac07_config_no_matches_no_abbrev() {
+    let (repo, _) = i677_repo();
+    let no_abbrev_tok = i677_extract_oid_token(&run_libra_command(
+        &["branch", "-v", "--list", "--no-abbrev", "t"],
+        repo.path(),
+    ));
+    assert_cli_success(
+        &run_libra_command(&["config", "core.abbrev", "no"], repo.path()),
+        "set core.abbrev=no",
+    );
+    let cfg_tok = i677_extract_oid_token(&run_libra_command(
+        &["branch", "-v", "--list", "t"],
+        repo.path(),
+    ));
+    assert_eq!(cfg_tok, no_abbrev_tok);
+}
+
+#[test]
+fn i677_ac08_abbrev_36_length() {
+    let (repo, _) = i677_repo();
+    let tok = i677_extract_oid_token(&run_libra_command(
+        &["branch", "-v", "--list", "--abbrev=36", "t"],
+        repo.path(),
+    ));
+    assert_eq!(tok.len(), 36);
+}
+
+#[test]
+fn i677_ac09_obj36_differs_from_default() {
+    let (repo, _) = i677_repo();
+    let objdefault = i677_extract_oid_token(&run_libra_command(
+        &["branch", "-v", "--list", "t"],
+        repo.path(),
+    ));
+    let obj36 = i677_extract_oid_token(&run_libra_command(
+        &["branch", "-v", "--list", "--abbrev=36", "t"],
+        repo.path(),
+    ));
+    assert_ne!(obj36, objdefault);
+}
+
+#[test]
+fn i677_ac10_default_is_prefix_of_obj36() {
+    let (repo, _) = i677_repo();
+    let objdefault = i677_extract_oid_token(&run_libra_command(
+        &["branch", "-v", "--list", "t"],
+        repo.path(),
+    ));
+    let obj36 = i677_extract_oid_token(&run_libra_command(
+        &["branch", "-v", "--list", "--abbrev=36", "t"],
+        repo.path(),
+    ));
+    assert!(obj36.starts_with(&objdefault));
+}
+
+#[test]
+fn i677_ac11_objfull_differs_from_obj36() {
+    let (repo, objfull) = i677_repo();
+    let obj36 = i677_extract_oid_token(&run_libra_command(
+        &["branch", "-v", "--list", "--abbrev=36", "t"],
+        repo.path(),
+    ));
+    assert_ne!(objfull, obj36);
+}
+
+#[test]
+fn i677_ac12_obj36_is_prefix_of_objfull() {
+    let (repo, objfull) = i677_repo();
+    let obj36 = i677_extract_oid_token(&run_libra_command(
+        &["branch", "-v", "--list", "--abbrev=36", "t"],
+        repo.path(),
+    ));
+    assert!(objfull.starts_with(&obj36));
+}
+
+#[test]
+fn i677_ac13_positional_without_list_creates() {
+    let repo = create_committed_repo_via_cli();
+    let out = run_libra_command(&["branch", "t"], repo.path());
+    assert_cli_success(&out, "branch t creates");
+    assert!(
+        run_libra_command(&["rev-parse", "--verify", "refs/heads/t"], repo.path())
+            .status
+            .success(),
+        "branch t without --list must create branch t"
+    );
+}
+
+#[test]
+fn i677_ac14_json_commit_is_full_oid() {
+    let (repo, full_oid) = i677_repo();
+    let out = run_libra_command(
+        &["--json", "branch", "-v", "--list", "--abbrev=12", "t"],
+        repo.path(),
+    );
+    assert_cli_success(&out, "--json branch -v --list --abbrev=12 t");
+    let json = parse_json_stdout(&out);
+    assert_eq!(json["data"]["branches"][0]["commit"], full_oid);
+}
+
+#[test]
+fn i677_ac15_machine_commit_is_full_oid() {
+    let (repo, full_oid) = i677_repo();
+    let out = run_libra_command(
+        &["--machine", "branch", "-v", "--list", "--abbrev=12", "t"],
+        repo.path(),
+    );
+    assert_cli_success(&out, "--machine branch -v --list --abbrev=12 t");
+    let line = String::from_utf8_lossy(&out.stdout);
+    let json: serde_json::Value =
+        serde_json::from_str(line.trim()).expect("parse --machine stdout");
+    assert_eq!(json["data"]["branches"][0]["commit"], full_oid);
+}
+
+#[test]
+fn i677_ac16_bad_cli_abbrev_stdout_empty() {
+    let (repo, _) = i677_repo();
+    let out = run_libra_command(&["branch", "-v", "--list", "--abbrev=zz", "t"], repo.path());
+    assert!(out.stdout.is_empty());
+}
+
+#[test]
+fn i677_ac17_bad_cli_abbrev_exits_129() {
+    let (repo, _) = i677_repo();
+    let out = run_libra_command(&["branch", "-v", "--list", "--abbrev=zz", "t"], repo.path());
+    assert_eq!(out.status.code(), Some(129));
+}
+
+#[test]
+fn i677_ac18_bad_cli_abbrev_code_lbr_cli_002() {
+    let (repo, _) = i677_repo();
+    let out = run_libra_command(&["branch", "-v", "--list", "--abbrev=zz", "t"], repo.path());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("LBR-CLI-002"), "stderr={stderr}");
+}
+
+#[test]
+fn i677_ac19_bad_config_abbrev_stdout_empty() {
+    let (repo, _) = i677_repo();
+    assert_cli_success(
+        &run_libra_command(&["config", "core.abbrev", "not-a-width"], repo.path()),
+        "set bad core.abbrev",
+    );
+    let out = run_libra_command(&["branch", "-v", "--list", "t"], repo.path());
+    assert!(out.stdout.is_empty());
+}
+
+#[test]
+fn i677_ac20_bad_config_abbrev_exits_129() {
+    let (repo, _) = i677_repo();
+    assert_cli_success(
+        &run_libra_command(&["config", "core.abbrev", "not-a-width"], repo.path()),
+        "set bad core.abbrev",
+    );
+    let out = run_libra_command(&["branch", "-v", "--list", "t"], repo.path());
+    assert_eq!(out.status.code(), Some(129));
+}
+
+#[test]
+fn i677_ac21_bad_config_abbrev_code_lbr_cli_002() {
+    let (repo, _) = i677_repo();
+    assert_cli_success(
+        &run_libra_command(&["config", "core.abbrev", "not-a-width"], repo.path()),
+        "set bad core.abbrev",
+    );
+    let out = run_libra_command(&["branch", "-v", "--list", "t"], repo.path());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("LBR-CLI-002"), "stderr={stderr}");
+}
+
+fn i677_run_with_unreadable_config_scope() -> std::process::Output {
+    let (repo, _) = i677_repo();
+    let root = repo.path();
+    // Pin branch.sort locally so the cascade failure happens directly on `core.abbrev`.
+    assert_cli_success(
+        &run_libra_command(&["config", "branch.sort", "refname"], root),
+        "pin local branch.sort",
+    );
+    let bad_global_dir = tempdir().expect("create unreadable global config dir");
+    let bad_global_path = bad_global_dir.path().to_string_lossy().to_string();
+    run_libra_command_with_env(
+        &["branch", "-v", "--list", "t"],
+        root,
+        &[("LIBRA_CONFIG_GLOBAL_DB", &bad_global_path)],
+    )
+}
+
+#[test]
+fn i677_ac22_unreadable_config_stdout_empty() {
+    let out = i677_run_with_unreadable_config_scope();
+    assert!(out.stdout.is_empty());
+}
+
+#[test]
+fn i677_ac23_unreadable_config_exits_128() {
+    let out = i677_run_with_unreadable_config_scope();
+    assert_eq!(out.status.code(), Some(128));
+}
+
+#[test]
+fn i677_ac24_unreadable_config_code_lbr_io_001() {
+    let out = i677_run_with_unreadable_config_scope();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("LBR-IO-001"), "stderr={stderr}");
+}
+
+// ---------------------------------------------------------------------------
+// BR-32 & BR-31 (plan-20261117-branch.md / #684): @{u}, @{UPSTREAM}, @{U},
+// and detached HEAD explicit <branch>@{upstream} branch-name interpretation
+// ---------------------------------------------------------------------------
+
+fn br_upstream_branch_fixture_fu() -> (tempfile::TempDir, String, String) {
+    let repo = tempdir().expect("create FU repo");
+    let root = repo.path();
+    init_repo_via_cli(root);
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Test User"], root),
+        "config user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "test@example.com"], root),
+        "config user.email",
+    );
+
+    fs::write(root.join("f.txt"), "c1\n").expect("write c1");
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], root), "add c1");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c1", "--no-verify"], root),
+        "commit c1",
+    );
+    let c1 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], root).stdout)
+        .trim()
+        .to_string();
+    assert_cli_success(&run_libra_command(&["branch", "up"], root), "create up");
+
+    fs::write(root.join("f.txt"), "c2\n").expect("write c2");
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], root), "add c2");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c2", "--no-verify"], root),
+        "commit c2",
+    );
+    let c2 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], root).stdout)
+        .trim()
+        .to_string();
+    assert_cli_success(&run_libra_command(&["branch", "two"], root), "create two");
+
+    assert_cli_success(
+        &run_libra_command(&["config", "branch.main.remote", "."], root),
+        "set branch.main.remote",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "branch.main.merge", "refs/heads/up"], root),
+        "set branch.main.merge",
+    );
+
+    (repo, c1, c2)
+}
+
+#[test]
+fn branch_upstream_short_and_case_name() {
+    let (repo, c1, c2) = br_upstream_branch_fixture_fu();
+    let root = repo.path();
+
+    // Additional setup for AC8: `side` at c1, `two` tracks `side`, `three` at c3.
+    assert_cli_success(
+        &run_libra_command(&["branch", "side", &c1], root),
+        "create side at c1",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "branch.two.remote", "."], root),
+        "set branch.two.remote",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "branch.two.merge", "refs/heads/side"], root),
+        "set branch.two.merge",
+    );
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "three"], root),
+        "create branch three",
+    );
+    fs::write(root.join("f.txt"), "c3\n").expect("write c3");
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], root), "add c3");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c3", "--no-verify"], root),
+        "commit c3",
+    );
+    let c3 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], root).stdout)
+        .trim()
+        .to_string();
+    assert_cli_success(&run_libra_command(&["switch", "main"], root), "switch main");
+
+    let reset_up = |root: &Path, c1: &str| {
+        assert_cli_success(
+            &run_libra_command(&["branch", "-f", "up", c1], root),
+            "reset up to c1",
+        );
+        let cur = run_libra_command(&["rev-parse", "up"], root);
+        assert_cli_success(&cur, "rev-parse up precondition");
+        assert_eq!(String::from_utf8_lossy(&cur.stdout).trim(), c1);
+    };
+
+    // AC5: `branch -f @{u} two` moves `up` to `c2`.
+    reset_up(root, &c1);
+    assert_cli_success(
+        &run_libra_command(&["branch", "-f", "@{u}", "two"], root),
+        "AC5 branch -f @{u} two",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "up"], root).stdout).trim(),
+        c2
+    );
+
+    // AC6: `branch -f @{UPSTREAM} two` moves `up` to `c2`.
+    reset_up(root, &c1);
+    assert_cli_success(
+        &run_libra_command(&["branch", "-f", "@{UPSTREAM}", "two"], root),
+        "AC6 branch -f @{UPSTREAM} two",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "up"], root).stdout).trim(),
+        c2
+    );
+
+    // AC7: `branch -f @{U} two` moves `up` to `c2`.
+    reset_up(root, &c1);
+    assert_cli_success(
+        &run_libra_command(&["branch", "-f", "@{U}", "two"], root),
+        "AC7 branch -f @{U} two",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "up"], root).stdout).trim(),
+        c2
+    );
+
+    // AC8: on `two` (whose upstream is `side`), `branch -f main@{u} three` moves `up` to `c3`.
+    reset_up(root, &c1);
+    assert_cli_success(&run_libra_command(&["switch", "two"], root), "switch two");
+    assert_cli_success(
+        &run_libra_command(&["branch", "-f", "main@{u}", "three"], root),
+        "AC8 branch -f main@{u} three",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "up"], root).stdout).trim(),
+        c3
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "side"], root).stdout).trim(),
+        c1
+    );
+}
+
+#[test]
+fn branch_upstream_detached_explicit() {
+    let (repo, c1, c2) = br_upstream_branch_fixture_fu();
+    let root = repo.path();
+
+    assert_cli_success(
+        &run_libra_command(&["branch", "-f", "up", &c1], root),
+        "reset up to c1",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "up"], root).stdout).trim(),
+        c1
+    );
+
+    // Enter detached HEAD and check precondition.
+    assert_cli_success(
+        &run_libra_command(&["switch", "--detach", "main"], root),
+        "detach HEAD",
+    );
+    let abbrev = run_libra_command(&["rev-parse", "--abbrev-ref", "HEAD"], root);
+    assert_cli_success(&abbrev, "rev-parse --abbrev-ref HEAD");
+    assert_eq!(String::from_utf8_lossy(&abbrev.stdout).trim(), "HEAD");
+
+    // AC5: explicit `main@{upstream}` works in detached HEAD.
+    let ac5 = run_libra_command(&["branch", "-f", "main@{upstream}", "two"], root);
+    assert_cli_success(&ac5, "AC5 branch -f main@{upstream} two");
+    let up_after = run_libra_command(&["rev-parse", "up"], root);
+    assert_cli_success(&up_after, "rev-parse up after AC5");
+    assert_eq!(String::from_utf8_lossy(&up_after.stdout).trim(), c2);
+
+    // Implicit `@{u}` on detached HEAD fails closed without mutating `up`.
+    let implicit = run_libra_command(&["branch", "-f", "@{u}", &c1], root);
+    assert!(!implicit.status.success());
+    assert!(
+        String::from_utf8_lossy(&implicit.stderr).contains("HEAD does not point to a branch"),
+        "stderr={}",
+        String::from_utf8_lossy(&implicit.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "up"], root).stdout).trim(),
+        c2
+    );
+}
+
+// ---------------------------------------------------------------------------
+// BR-07 (plan-20261117-branch.md / #685): @{-1} & @{-1}@{upstream} branch names
+// ---------------------------------------------------------------------------
+
+#[test]
+fn branch_previous_branch_upstream() {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+
+    let c1 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], root).stdout)
+        .trim()
+        .to_string();
+
+    fs::write(root.join("c2.txt"), "c2\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "c2.txt"], root), "add c2");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c2"], root),
+        "commit c2",
+    );
+
+    assert_cli_success(
+        &run_libra_command(&["branch", "base", &c1], root),
+        "branch base c1",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "--set-upstream-to", "main", "base"], root),
+        "set upstream of base to main",
+    );
+
+    // Checkout history: main -> third -> other -> main.
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "third", &c1], root),
+        "switch -c third c1",
+    );
+    fs::write(root.join("t1.txt"), "t1\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "t1.txt"], root), "add t1");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "t1"], root),
+        "commit t1",
+    );
+
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "other", &c1], root),
+        "switch -c other c1",
+    );
+    fs::write(root.join("o0.txt"), "o0\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "o0.txt"], root), "add o0");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "o0"], root),
+        "commit o0",
+    );
+    fs::write(root.join("o1.txt"), "o1\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "o1.txt"], root), "add o1");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "o1"], root),
+        "commit o1",
+    );
+
+    assert_cli_success(&run_libra_command(&["switch", "main"], root), "switch main");
+
+    // AC5: `libra branch --set-upstream-to base @{-1}` sets branch.other.merge = refs/heads/base
+    let ac5 = run_libra_command(&["branch", "--set-upstream-to", "base", "@{-1}"], root);
+    assert_cli_success(&ac5, "AC5 branch --set-upstream-to base @{-1}");
+    let merge_cfg = run_libra_command(&["config", "get", "branch.other.merge"], root);
+    assert_cli_success(&merge_cfg, "config get branch.other.merge");
+    assert_eq!(
+        String::from_utf8_lossy(&merge_cfg.stdout).trim(),
+        "refs/heads/base"
+    );
+
+    // AC6: `libra branch --unset-upstream @{-1}@{upstream}` removes branch.base.merge
+    let ac6 = run_libra_command(&["branch", "--unset-upstream", "@{-1}@{upstream}"], root);
+    assert_cli_success(&ac6, "AC6 branch --unset-upstream @{-1}@{upstream}");
+    let base_merge = run_libra_command(&["config", "get", "branch.base.merge"], root);
+    assert!(
+        !base_merge.status.success(),
+        "AC6 expected branch.base.merge to be absent, got stdout={}",
+        String::from_utf8_lossy(&base_merge.stdout)
+    );
+    let list_cfg = run_libra_command(&["config", "--list"], root);
+    assert_cli_success(&list_cfg, "config --list");
+    assert!(
+        !String::from_utf8_lossy(&list_cfg.stdout).contains("branch.base.merge="),
+        "AC6 branch.base.merge still present in config --list"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// BR-08 (plan-20261117-branch.md / #687): `branch -m` missing arg -> exit 128
+// ---------------------------------------------------------------------------
+
+#[test]
+fn rename_missing_arg_exit_128() {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "topic"], root),
+        "switch -c topic",
+    );
+
+    let out = run_libra_command(&["branch", "-m"], root);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(128), "AC1 stderr: {stderr}");
+    assert!(
+        stderr.contains("branch name required"),
+        "AC2 stderr missing 'branch name required': {stderr}"
+    );
+}
+
+#[test]
+fn rename_one_and_two_arg_behaviour() {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+
+    // Create `topic` (current) and `other` at a different commit.
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "other"], root),
+        "switch -c other",
+    );
+    fs::write(root.join("other.txt"), "other\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "other.txt"], root), "add other");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "other commit"], root),
+        "commit other",
+    );
+    let other_oid =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "other"], root).stdout)
+            .trim()
+            .to_string();
+
+    assert_cli_success(&run_libra_command(&["switch", "main"], root), "switch main");
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "topic"], root),
+        "switch -c topic",
+    );
+    fs::write(root.join("topic.txt"), "topic\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "topic.txt"], root), "add topic");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "topic commit"], root),
+        "commit topic",
+    );
+
+    // AC3 & AC4: 1-arg rename of current branch `topic` -> `renamed`.
+    let rename_one = run_libra_command(&["branch", "-m", "renamed"], root);
+    assert_cli_success(&rename_one, "AC3 branch -m renamed");
+    let show_current = run_libra_command(&["branch", "--show-current"], root);
+    assert_cli_success(&show_current, "AC3 --show-current");
+    assert_eq!(
+        String::from_utf8_lossy(&show_current.stdout).trim(),
+        "renamed",
+        "AC3 current branch should be renamed"
+    );
+    let verify_old_topic = run_libra_command(&["rev-parse", "--verify", "refs/heads/topic"], root);
+    assert!(
+        !verify_old_topic.status.success(),
+        "AC4 refs/heads/topic must no longer exist"
+    );
+
+    // AC5 & AC6: 2-arg rename `other` -> `moved`.
+    let rename_two = run_libra_command(&["branch", "-m", "other", "moved"], root);
+    assert_cli_success(&rename_two, "AC5 branch -m other moved");
+    let moved_rev = run_libra_command(&["rev-parse", "moved"], root);
+    assert_cli_success(&moved_rev, "AC5 rev-parse moved");
+    assert_eq!(
+        String::from_utf8_lossy(&moved_rev.stdout).trim(),
+        other_oid,
+        "AC5 moved must point to original other commit"
+    );
+    let verify_old_other = run_libra_command(&["rev-parse", "--verify", "refs/heads/other"], root);
+    assert!(
+        !verify_old_other.status.success(),
+        "AC6 refs/heads/other must no longer exist"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// BR-09 (plan-20261117-branch.md / #688): `branch -m` migrates reflog + config
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "storage-sqlite")]
+type Br09ReferenceRow = (Option<String>, String, Option<String>, Option<String>);
+#[cfg(feature = "storage-sqlite")]
+type Br09ReflogRow = (
+    String,
+    String,
+    String,
+    String,
+    String,
+    i64,
+    String,
+    String,
+    Option<String>,
+);
+
+#[cfg(feature = "storage-sqlite")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Br09Snap {
+    reference: Vec<Br09ReferenceRow>,
+    reflog: Vec<Br09ReflogRow>,
+    config_kv: Vec<(String, String, i64)>,
+    config: Vec<(String, Option<String>, String, String)>,
+    metadata_kv: Vec<(String, String, String, String, String)>,
+}
+
+#[cfg(feature = "storage-sqlite")]
+fn br09_read_snap(repo_root: &std::path::Path) -> Br09Snap {
+    use sea_orm::{ConnectionTrait, Database, Statement};
+
+    let url = format!(
+        "sqlite://{}?mode=ro",
+        repo_root.join(".libra").join("libra.db").display()
+    );
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let mut opts = sea_orm::ConnectOptions::new(url);
+        opts.sqlx_logging(false);
+        let db = Database::connect(opts).await.expect("connect sqlite");
+
+        let ref_rows = db
+            .query_all_raw(Statement::from_string(
+                sea_orm::DatabaseBackend::Sqlite,
+                "SELECT `name`, `kind`, `commit`, `remote` FROM `reference` ORDER BY `id` ASC"
+                    .to_string(),
+            ))
+            .await
+            .expect("query reference");
+        let reference = ref_rows
+            .into_iter()
+            .map(|r| {
+                (
+                    r.try_get::<Option<String>>("", "name").unwrap(),
+                    r.try_get::<String>("", "kind").unwrap(),
+                    r.try_get::<Option<String>>("", "commit").unwrap(),
+                    r.try_get::<Option<String>>("", "remote").unwrap(),
+                )
+            })
+            .collect();
+
+        let reflog_rows = db
+            .query_all_raw(Statement::from_string(
+                sea_orm::DatabaseBackend::Sqlite,
+                "SELECT ref_name, old_oid, new_oid, committer_name, committer_email, timestamp, action, message, worktree_id FROM reflog ORDER BY id ASC".to_string(),
+            ))
+            .await
+            .expect("query reflog");
+        let reflog = reflog_rows
+            .into_iter()
+            .map(|r| {
+                (
+                    r.try_get::<String>("", "ref_name").unwrap(),
+                    r.try_get::<String>("", "old_oid").unwrap(),
+                    r.try_get::<String>("", "new_oid").unwrap(),
+                    r.try_get::<String>("", "committer_name").unwrap(),
+                    r.try_get::<String>("", "committer_email").unwrap(),
+                    r.try_get::<i64>("", "timestamp").unwrap(),
+                    r.try_get::<String>("", "action").unwrap(),
+                    r.try_get::<String>("", "message").unwrap(),
+                    r.try_get::<Option<String>>("", "worktree_id").unwrap(),
+                )
+            })
+            .collect();
+
+        let cfg_kv_rows = db
+            .query_all_raw(Statement::from_string(
+                sea_orm::DatabaseBackend::Sqlite,
+                "SELECT key, value, encrypted FROM config_kv ORDER BY id ASC".to_string(),
+            ))
+            .await
+            .expect("query config_kv");
+        let config_kv = cfg_kv_rows
+            .into_iter()
+            .map(|r| {
+                (
+                    r.try_get::<String>("", "key").unwrap(),
+                    r.try_get::<String>("", "value").unwrap(),
+                    r.try_get::<i64>("", "encrypted").unwrap(),
+                )
+            })
+            .collect();
+
+        let cfg_rows = db
+            .query_all_raw(Statement::from_string(
+                sea_orm::DatabaseBackend::Sqlite,
+                "SELECT configuration, name, key, value FROM config ORDER BY id ASC".to_string(),
+            ))
+            .await
+            .unwrap_or_default();
+        let config = cfg_rows
+            .into_iter()
+            .map(|r| {
+                (
+                    r.try_get::<String>("", "configuration").unwrap(),
+                    r.try_get::<Option<String>>("", "name").unwrap(),
+                    r.try_get::<String>("", "key").unwrap(),
+                    r.try_get::<String>("", "value").unwrap(),
+                )
+            })
+            .collect();
+
+        let meta_rows = db
+            .query_all_raw(Statement::from_string(
+                sea_orm::DatabaseBackend::Sqlite,
+                "SELECT scope, target, key, value, value_type FROM metadata_kv ORDER BY id ASC"
+                    .to_string(),
+            ))
+            .await
+            .unwrap_or_default();
+        let metadata_kv = meta_rows
+            .into_iter()
+            .map(|r| {
+                (
+                    r.try_get::<String>("", "scope").unwrap(),
+                    r.try_get::<String>("", "target").unwrap(),
+                    r.try_get::<String>("", "key").unwrap(),
+                    r.try_get::<String>("", "value").unwrap(),
+                    r.try_get::<String>("", "value_type").unwrap(),
+                )
+            })
+            .collect();
+
+        db.close().await.ok();
+        Br09Snap {
+            reference,
+            reflog,
+            config_kv,
+            config,
+            metadata_kv,
+        }
+    })
+}
+
+fn setup_br09_fixture(env: &[(&str, &str)]) -> tempfile::TempDir {
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+
+    assert_cli_success(
+        &run_libra_command_with_env(&["init", "--vault=false"], root, env),
+        "init",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["config", "user.name", "Test User"], root, env),
+        "user.name",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["config", "user.email", "test@example.com"], root, env),
+        "user.email",
+    );
+    fs::write(root.join("base.txt"), "base\n").unwrap();
+    assert_cli_success(
+        &run_libra_command_with_env(&["add", "base.txt"], root, env),
+        "add base",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["commit", "-m", "base"], root, env),
+        "commit base",
+    );
+
+    // Create `topic` via `libra branch` (records initial branch reflog) then
+    // switch and make 2 commits on top of `main` (reflog >= 3 entries).
+    assert_cli_success(
+        &run_libra_command_with_env(&["branch", "topic"], root, env),
+        "branch topic",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["switch", "topic"], root, env),
+        "switch topic",
+    );
+    fs::write(root.join("t1.txt"), "t1\n").unwrap();
+    assert_cli_success(
+        &run_libra_command_with_env(&["add", "t1.txt"], root, env),
+        "add t1",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["commit", "-m", "topic commit 1"], root, env),
+        "commit t1",
+    );
+    fs::write(root.join("t2.txt"), "t2\n").unwrap();
+    assert_cli_success(
+        &run_libra_command_with_env(&["add", "t2.txt"], root, env),
+        "add t2",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["commit", "-m", "topic commit 2"], root, env),
+        "commit t2",
+    );
+
+    // Pre-populate branch.topic.* config (standard, custom, multi-value with duplicates) + metadata.
+    assert_cli_success(
+        &run_libra_command_with_env(&["config", "branch.topic.remote", "origin"], root, env),
+        "config remote",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["config", "branch.topic.merge", "refs/heads/topic"],
+            root,
+            env,
+        ),
+        "config merge",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["config", "branch.topic.description", "keep"], root, env),
+        "config description",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["config", "branch.topic.custom-key", "x"], root, env),
+        "config custom-key",
+    );
+    for val in ["a", "b", "a"] {
+        assert_cli_success(
+            &run_libra_command_with_env(&["config", "--add", "branch.topic.multi", val], root, env),
+            "config --add multi",
+        );
+    }
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["metadata", "set", "--branch", "topic", "owner", "alice"],
+            root,
+            env,
+        ),
+        "metadata set",
+    );
+
+    repo
+}
+
+#[test]
+fn rename_moves_reflog() {
+    let env: &[(&str, &str)] = &[];
+    let repo = setup_br09_fixture(env);
+    let root = repo.path();
+
+    #[cfg(not(feature = "storage-redb"))]
+    let snap_before = br09_read_snap(root);
+
+    let pre_reflog_json =
+        run_libra_command(&["--json", "reflog", "show", "refs/heads/topic"], root);
+    assert_cli_success(&pre_reflog_json, "pre reflog show topic");
+    let pre_json: serde_json::Value =
+        serde_json::from_slice(&pre_reflog_json.stdout).expect("parse pre reflog json");
+    let pre_entries = pre_json["data"]["entries"]
+        .as_array()
+        .expect("entries array");
+    assert!(
+        pre_entries.len() >= 3,
+        "precondition: topic reflog must have at least 3 entries, got {}",
+        pre_entries.len()
+    );
+
+    let rename_out = run_libra_command(&["branch", "-m", "topic", "renamed"], root);
+    assert_cli_success(&rename_out, "branch -m topic renamed");
+
+    // AC1: `libra reflog exists refs/heads/renamed` exits 0.
+    let exists_new = run_libra_command(&["reflog", "exists", "refs/heads/renamed"], root);
+    assert_cli_success(&exists_new, "AC1 reflog exists refs/heads/renamed");
+
+    // AC4: `libra reflog exists refs/heads/topic` exits non-zero.
+    let exists_old = run_libra_command(&["reflog", "exists", "refs/heads/topic"], root);
+    assert!(
+        !exists_old.status.success(),
+        "AC4 reflog exists refs/heads/topic must fail after rename"
+    );
+
+    // AC7: `libra branch --show-current` outputs `renamed`.
+    let current = run_libra_command(&["branch", "--show-current"], root);
+    assert_cli_success(&current, "AC7 branch --show-current");
+    assert_eq!(String::from_utf8_lossy(&current.stdout).trim(), "renamed");
+
+    // Verify migrated config & reflog via CLI (works on both SQLite and Redb).
+    let post_reflog_json =
+        run_libra_command(&["--json", "reflog", "show", "refs/heads/renamed"], root);
+    assert_cli_success(&post_reflog_json, "post reflog show renamed");
+    let post_json: serde_json::Value =
+        serde_json::from_slice(&post_reflog_json.stdout).expect("parse post reflog json");
+    let post_entries = post_json["data"]["entries"]
+        .as_array()
+        .expect("post entries array");
+    assert_eq!(post_entries.len(), pre_entries.len() + 1);
+    assert_eq!(
+        post_entries[0]["message"].as_str(),
+        Some("Branch: renamed refs/heads/topic to refs/heads/renamed"),
+        "AC3 newest reflog entry message"
+    );
+
+    let multi_new = run_libra_command(&["config", "get", "--all", "branch.renamed.multi"], root);
+    assert_cli_success(&multi_new, "config get --all branch.renamed.multi");
+    assert_eq!(
+        String::from_utf8_lossy(&multi_new.stdout),
+        "a\nb\na\n",
+        "AC5 multi-value order and duplicates preserved"
+    );
+    let custom_new = run_libra_command(&["config", "get", "branch.renamed.custom-key"], root);
+    assert_cli_success(&custom_new, "config get branch.renamed.custom-key");
+    assert_eq!(String::from_utf8_lossy(&custom_new.stdout).trim(), "x");
+    let old_cfg = run_libra_command(&["config", "get", "branch.topic.remote"], root);
+    assert!(
+        !old_cfg.status.success(),
+        "AC5 old branch.topic.remote must be removed"
+    );
+
+    // Full SQLite 5-table assertions for AC2, AC3, AC5, AC6.
+    #[cfg(not(feature = "storage-redb"))]
+    {
+        let snap_after = br09_read_snap(root);
+
+        let topic_before: Vec<_> = snap_before
+            .reflog
+            .iter()
+            .filter(|r| r.0 == "refs/heads/topic")
+            .map(|r| (&r.1, &r.2, &r.3, &r.4, r.5, &r.6, &r.7, &r.8))
+            .collect();
+        let renamed_after_all: Vec<_> = snap_after
+            .reflog
+            .iter()
+            .filter(|r| r.0 == "refs/heads/renamed")
+            .collect();
+        assert_eq!(renamed_after_all.len(), topic_before.len() + 1);
+
+        // AC2: 8-field comparison of all migrated rows excluding the appended last row.
+        let renamed_migrated: Vec<_> = renamed_after_all[..renamed_after_all.len() - 1]
+            .iter()
+            .map(|r| (&r.1, &r.2, &r.3, &r.4, r.5, &r.6, &r.7, &r.8))
+            .collect();
+        assert_eq!(
+            renamed_migrated, topic_before,
+            "AC2 migrated reflog entries must match pre-rename 8 fields"
+        );
+
+        // AC3: last reflog row message.
+        let last_row = renamed_after_all.last().expect("last reflog row");
+        assert_eq!(
+            last_row.7, "Branch: renamed refs/heads/topic to refs/heads/renamed",
+            "AC3 final reflog message"
+        );
+
+        // AC5: exact id-ordered non-encrypted config_kv sequence.
+        let expected_cfg: Vec<(String, String, i64)> = snap_before
+            .config_kv
+            .iter()
+            .filter(|(k, _, enc)| *enc == 0 && k.starts_with("branch.topic."))
+            .map(|(k, v, enc)| {
+                let suffix = k.strip_prefix("branch.topic.").unwrap();
+                (format!("branch.renamed.{suffix}"), v.clone(), *enc)
+            })
+            .collect();
+        let actual_cfg: Vec<(String, String, i64)> = snap_after
+            .config_kv
+            .iter()
+            .filter(|(k, _, enc)| {
+                *enc == 0 && (k.starts_with("branch.topic.") || k.starts_with("branch.renamed."))
+            })
+            .cloned()
+            .collect();
+        assert_eq!(
+            actual_cfg, expected_cfg,
+            "AC5 id-ordered non-encrypted branch config_kv migration"
+        );
+
+        // AC6: reference table kind='Branch' set equality.
+        let expected_refs: HashSet<_> = snap_before
+            .reference
+            .iter()
+            .filter(|(_, kind, _, _)| kind == "Branch")
+            .map(|(name, _, commit, remote)| {
+                let mapped = if name.as_deref() == Some("topic") && remote.is_none() {
+                    Some("renamed".to_string())
+                } else {
+                    name.clone()
+                };
+                (mapped, remote.clone(), commit.clone())
+            })
+            .collect();
+        let actual_refs: HashSet<_> = snap_after
+            .reference
+            .iter()
+            .filter(|(_, kind, _, _)| kind == "Branch")
+            .map(|(name, _, commit, remote)| (name.clone(), remote.clone(), commit.clone()))
+            .collect();
+        assert_eq!(
+            actual_refs, expected_refs,
+            "AC6 reference table Branch set equality"
+        );
+    }
+}
+
+#[cfg(feature = "storage-sqlite")]
+#[test]
+fn rename_partial_failure_rollback() {
+    use sea_orm::{ConnectionTrait, Database, Statement};
+
+    let env = [("LIBRA_STORAGE_BACKEND", "sqlite")];
+    let repo = setup_br09_fixture(&env);
+    let root = repo.path();
+
+    // Install SQLite trigger FI on `BEFORE INSERT ON reflog WHEN NEW.ref_name = 'refs/heads/renamed'`.
+    let url = format!(
+        "sqlite://{}?mode=rw",
+        root.join(".libra").join("libra.db").display()
+    );
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let mut opts = sea_orm::ConnectOptions::new(url);
+        opts.sqlx_logging(false);
+        let db = Database::connect(opts).await.expect("connect sqlite");
+        db.execute_raw(Statement::from_string(
+            sea_orm::DatabaseBackend::Sqlite,
+            "CREATE TRIGGER br_fi BEFORE INSERT ON reflog WHEN NEW.ref_name = 'refs/heads/renamed' BEGIN SELECT RAISE(ABORT, 'br-fi'); END;".to_string(),
+        ))
+        .await
+        .expect("install br_fi trigger");
+        db.close().await.ok();
+    });
+
+    let snap_before = br09_read_snap(root);
+    let out = run_libra_command_with_env(&["branch", "-m", "topic", "renamed"], root, &env);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success(),
+        "AC8 rename must fail when reflog insert fails"
+    );
+    assert!(
+        stderr.contains("br-fi"),
+        "AC8 stderr must contain injected failure marker 'br-fi': {stderr}"
+    );
+    let snap_after = br09_read_snap(root);
+    assert_eq!(
+        snap_after, snap_before,
+        "AC8 SNAP before and after failed rename must be identical"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// BR-10 (plan-20261117-branch.md / #689): D/F ref conflict on branch create
+// ---------------------------------------------------------------------------
+
+#[test]
+fn ref_namespace_df_conflict_create() {
+    // Repo A: branch `o/p` exists -> `libra branch o` fails with exit 128 naming `'refs/heads/o/p' exists`.
+    let repo_a = create_committed_repo_via_cli();
+    let root_a = repo_a.path();
+    assert_cli_success(
+        &run_libra_command(&["branch", "o/p"], root_a),
+        "create branch o/p",
+    );
+    let out_a = run_libra_command(&["branch", "o"], root_a);
+    let stderr_a = String::from_utf8_lossy(&out_a.stderr);
+    assert_eq!(out_a.status.code(), Some(128), "AC1 stderr: {stderr_a}");
+    assert!(
+        stderr_a.contains("'refs/heads/o/p' exists"),
+        "AC2 stderr missing conflicting ref name: {stderr_a}"
+    );
+
+    // Repo B: branch `o` exists -> `libra branch o/p` fails with exit 128 naming `'refs/heads/o' exists`.
+    let repo_b = create_committed_repo_via_cli();
+    let root_b = repo_b.path();
+    assert_cli_success(
+        &run_libra_command(&["branch", "o"], root_b),
+        "create branch o",
+    );
+    let out_b = run_libra_command(&["branch", "o/p"], root_b);
+    let stderr_b = String::from_utf8_lossy(&out_b.stderr);
+    assert_eq!(out_b.status.code(), Some(128), "AC3 stderr: {stderr_b}");
+    assert!(
+        stderr_b.contains("'refs/heads/o' exists"),
+        "AC4 stderr missing conflicting ref name: {stderr_b}"
+    );
+}
+
+#[test]
+fn rename_df_conflict_rejected_and_source_excluded() {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+    assert_cli_success(
+        &run_libra_command(&["branch", "topic"], root),
+        "create branch topic",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "other"], root),
+        "create branch other",
+    );
+
+    // Renaming `other` onto `topic/sub` must fail with D/F conflict naming `refs/heads/topic`.
+    let blocked = run_libra_command(&["branch", "-m", "other", "topic/sub"], root);
+    let stderr = String::from_utf8_lossy(&blocked.stderr);
+    assert_eq!(blocked.status.code(), Some(128), "stderr: {stderr}");
+    assert!(
+        stderr.contains("'refs/heads/topic' exists"),
+        "expected conflicting ref name in stderr: {stderr}"
+    );
+
+    // Renaming `topic` itself onto `topic/sub` excludes source `topic` and succeeds.
+    assert_cli_success(
+        &run_libra_command(&["branch", "-m", "topic", "topic/sub"], root),
+        "rename topic -> topic/sub",
+    );
+    assert!(
+        !run_libra_command(&["rev-parse", "--verify", "refs/heads/topic"], root)
+            .status
+            .success(),
+        "old branch refs/heads/topic must be removed after rename"
+    );
+    assert_cli_success(
+        &run_libra_command(&["rev-parse", "--verify", "refs/heads/topic/sub"], root),
+        "renamed branch refs/heads/topic/sub must exist",
+    );
+}
+
+// ---------------------------------------------------------------------------
+// BR-34 (plan-20261117-branch.md / #689): D/F ref conflict on branch rename
+// ---------------------------------------------------------------------------
+
+#[test]
+fn ref_namespace_df_conflict_rename() {
+    // Repo A: `o/o` and `o/p` exist -> `libra branch -m o/o o` exits 128 naming `'refs/heads/o/p' exists`.
+    let repo_a = create_committed_repo_via_cli();
+    let root_a = repo_a.path();
+    assert_cli_success(
+        &run_libra_command(&["branch", "o/o"], root_a),
+        "create branch o/o",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "o/p"], root_a),
+        "create branch o/p",
+    );
+    let out_a = run_libra_command(&["branch", "-m", "o/o", "o"], root_a);
+    let stderr_a = String::from_utf8_lossy(&out_a.stderr);
+    assert_eq!(out_a.status.code(), Some(128), "AC1 stderr: {stderr_a}");
+    assert!(
+        stderr_a.contains("'refs/heads/o/p' exists"),
+        "AC2 stderr missing conflicting ref name: {stderr_a}"
+    );
+
+    // Repo B: `o` and `x` exist -> `libra branch -m x o/p` exits 128 naming `'refs/heads/o' exists`.
+    let repo_b = create_committed_repo_via_cli();
+    let root_b = repo_b.path();
+    assert_cli_success(
+        &run_libra_command(&["branch", "o"], root_b),
+        "create branch o",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "x"], root_b),
+        "create branch x",
+    );
+    let out_b = run_libra_command(&["branch", "-m", "x", "o/p"], root_b);
+    let stderr_b = String::from_utf8_lossy(&out_b.stderr);
+    assert_eq!(out_b.status.code(), Some(128), "AC3 stderr: {stderr_b}");
+    assert!(
+        stderr_b.contains("'refs/heads/o' exists"),
+        "AC4 stderr missing conflicting ref name: {stderr_b}"
+    );
+
+    // Repo C: `m` exists -> `libra branch -m m m/m` excludes source `m`, succeeds (exit 0),
+    // moves commit ID to `m/m`, and removes `refs/heads/m`.
+    let repo_c = create_committed_repo_via_cli();
+    let root_c = repo_c.path();
+    assert_cli_success(
+        &run_libra_command(&["branch", "m"], root_c),
+        "create branch m",
+    );
+    let before_out = run_libra_command(&["rev-parse", "m"], root_c);
+    assert_cli_success(&before_out, "rev-parse m before rename");
+    let expected_oid = String::from_utf8_lossy(&before_out.stdout)
+        .trim()
+        .to_string();
+
+    let rename_out = run_libra_command(&["branch", "-m", "m", "m/m"], root_c);
+    assert_cli_success(&rename_out, "AC5 rename m -> m/m");
+    let after_out = run_libra_command(&["rev-parse", "m/m"], root_c);
+    assert_cli_success(&after_out, "rev-parse m/m after rename");
+    assert_eq!(
+        String::from_utf8_lossy(&after_out.stdout).trim(),
+        expected_oid,
+        "AC5 rev-parse m/m must equal pre-rename commit ID of m"
+    );
+
+    let old_verify = run_libra_command(&["rev-parse", "--verify", "refs/heads/m"], root_c);
+    assert!(
+        !old_verify.status.success(),
+        "AC6 rev-parse --verify refs/heads/m must exit non-zero after rename"
+    );
+}
+
+#[test]
+fn ref_namespace_df_conflict_copy() {
+    // Repo A: `src` and `o/p` exist -> both `-c src o` and `-C src o` exit 128 naming `'refs/heads/o/p' exists`.
+    let repo_a = create_committed_repo_via_cli();
+    let root_a = repo_a.path();
+    assert_cli_success(
+        &run_libra_command(&["branch", "src"], root_a),
+        "create branch src",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "o/p"], root_a),
+        "create branch o/p",
+    );
+
+    let out_a_c = run_libra_command(&["branch", "-c", "src", "o"], root_a);
+    let stderr_a_c = String::from_utf8_lossy(&out_a_c.stderr);
+    assert_eq!(out_a_c.status.code(), Some(128), "AC1 stderr: {stderr_a_c}");
+    assert!(
+        stderr_a_c.contains("'refs/heads/o/p' exists"),
+        "AC2 stderr missing conflicting ref name: {stderr_a_c}"
+    );
+
+    let out_a_cf = run_libra_command(&["branch", "-C", "src", "o"], root_a);
+    let stderr_a_cf = String::from_utf8_lossy(&out_a_cf.stderr);
+    assert_eq!(
+        out_a_cf.status.code(),
+        Some(128),
+        "AC5 stderr: {stderr_a_cf}"
+    );
+    assert!(
+        stderr_a_cf.contains("'refs/heads/o/p' exists"),
+        "AC6 stderr missing conflicting ref name: {stderr_a_cf}"
+    );
+
+    // Repo B: `src` and `o` exist -> both `-c src o/p` and `-C src o/p` exit 128 naming `'refs/heads/o' exists`.
+    let repo_b = create_committed_repo_via_cli();
+    let root_b = repo_b.path();
+    assert_cli_success(
+        &run_libra_command(&["branch", "src"], root_b),
+        "create branch src",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "o"], root_b),
+        "create branch o",
+    );
+
+    let out_b_c = run_libra_command(&["branch", "-c", "src", "o/p"], root_b);
+    let stderr_b_c = String::from_utf8_lossy(&out_b_c.stderr);
+    assert_eq!(out_b_c.status.code(), Some(128), "AC3 stderr: {stderr_b_c}");
+    assert!(
+        stderr_b_c.contains("'refs/heads/o' exists"),
+        "AC4 stderr missing conflicting ref name: {stderr_b_c}"
+    );
+
+    let out_b_cf = run_libra_command(&["branch", "-C", "src", "o/p"], root_b);
+    let stderr_b_cf = String::from_utf8_lossy(&out_b_cf.stderr);
+    assert_eq!(
+        out_b_cf.status.code(),
+        Some(128),
+        "AC7 stderr: {stderr_b_cf}"
+    );
+    assert!(
+        stderr_b_cf.contains("'refs/heads/o' exists"),
+        "AC8 stderr missing conflicting ref name: {stderr_b_cf}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// I1040-03 (issues/1040.md): `branch --git-compat -m` explicit main rename
+// ---------------------------------------------------------------------------
+
+fn setup_issue1040_main_repo() -> tempfile::TempDir {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "commit",
+                "--allow-empty",
+                "-m",
+                "second on main",
+                "--no-verify",
+            ],
+            root,
+        ),
+        "second commit on main",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["metadata", "set", "--branch", "main", "owner", "alice"],
+            root,
+        ),
+        "metadata set owner",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["metadata", "set", "--branch", "main", "tier", "core"],
+            root,
+        ),
+        "metadata set tier",
+    );
+    repo
+}
+
+fn issue1040_canonical_snapshot_sha256(root: &Path) -> String {
+    use sha2::{Digest, Sha256};
+
+    let mut payload = Vec::new();
+
+    // 1. HEAD (symbolic-ref + OID)
+    let sym = run_libra_command(&["symbolic-ref", "HEAD"], root);
+    let oid = run_libra_command(&["rev-parse", "HEAD"], root);
+    payload.extend_from_slice(b"HEAD_SYM:");
+    payload.extend_from_slice(&sym.stdout);
+    payload.extend_from_slice(b"\nHEAD_OID:");
+    payload.extend_from_slice(&oid.stdout);
+
+    // 2. for-each-ref sorted by refname
+    let refs = run_libra_command(&["for-each-ref", "--sort=refname"], root);
+    payload.extend_from_slice(b"\nREFS:\n");
+    payload.extend_from_slice(&refs.stdout);
+
+    // 3. branch metadata (sorted by key) for `main` and `A`
+    payload.extend_from_slice(b"\nMETADATA:\n");
+    for br in ["main", "A"] {
+        let out = run_libra_command(&["--json", "metadata", "list", "--branch", br], root);
+        payload.extend_from_slice(format!("branch={br} rc={:?}\n", out.status.code()).as_bytes());
+        payload.extend_from_slice(&out.stdout);
+    }
+
+    // 4. reflog for HEAD, refs/heads/main, refs/heads/A
+    payload.extend_from_slice(b"\nREFLOG:\n");
+    for rf in ["HEAD", "refs/heads/main", "refs/heads/A"] {
+        let out = run_libra_command(&["--json", "reflog", "show", rf], root);
+        payload.extend_from_slice(format!("ref={rf} rc={:?}\n", out.status.code()).as_bytes());
+        payload.extend_from_slice(&out.stdout);
+    }
+
+    let mut hasher = Sha256::new();
+    hasher.update(&payload);
+    format!("{:x}", hasher.finalize())
+}
+
+#[test]
+fn branch_issue1040_main_default_exit() {
+    let repo = setup_issue1040_main_repo();
+    let out = run_libra_command(&["branch", "-m", "main", "A"], repo.path());
+    assert!(
+        !out.status.success(),
+        "default `branch -m main A` must exit non-zero"
+    );
+}
+
+#[test]
+fn branch_issue1040_main_default_refs() {
+    let repo = setup_issue1040_main_repo();
+    let _ = run_libra_command(&["branch", "-m", "main", "A"], repo.path());
+    let cur = run_libra_command(&["branch", "--show-current"], repo.path());
+    assert_cli_success(&cur, "branch --show-current after refused rename");
+    assert_eq!(String::from_utf8_lossy(&cur.stdout), "main\n");
+}
+
+#[test]
+fn branch_issue1040_compat_oid() {
+    let repo = setup_issue1040_main_repo();
+    let root = repo.path();
+    let before = run_libra_command(&["rev-parse", "main"], root);
+    assert_cli_success(&before, "rev-parse main before rename");
+    let before_oid = String::from_utf8_lossy(&before.stdout).trim().to_string();
+
+    let out = run_libra_command(&["branch", "--git-compat", "-m", "main", "feature"], root);
+    assert_cli_success(&out, "branch --git-compat -m main feature");
+
+    let after = run_libra_command(&["rev-parse", "feature"], root);
+    assert_cli_success(&after, "rev-parse feature after rename");
+    assert_eq!(String::from_utf8_lossy(&after.stdout).trim(), before_oid);
+}
+
+#[test]
+fn branch_issue1040_compat_head() {
+    let repo = setup_issue1040_main_repo();
+    let root = repo.path();
+    let out = run_libra_command(&["branch", "--git-compat", "-m", "main", "feature"], root);
+    assert_cli_success(&out, "branch --git-compat -m main feature");
+
+    let cur = run_libra_command(&["branch", "--show-current"], root);
+    assert_cli_success(&cur, "branch --show-current after compat rename");
+    assert_eq!(String::from_utf8_lossy(&cur.stdout), "feature\n");
+}
+
+#[test]
+fn branch_issue1040_compat_metadata() {
+    let repo = setup_issue1040_main_repo();
+    let root = repo.path();
+    let out = run_libra_command(&["branch", "--git-compat", "-m", "main", "A"], root);
+    assert_cli_success(&out, "branch --git-compat -m main A");
+
+    let meta_a = run_libra_command(&["--json", "metadata", "list", "--branch", "A"], root);
+    assert_cli_success(&meta_a, "metadata list --branch A");
+    let json_a: serde_json::Value =
+        serde_json::from_slice(&meta_a.stdout).expect("parse metadata A json");
+    let entries_a = json_a["data"]["entries"]
+        .as_array()
+        .expect("entries array for A");
+    let map_a: std::collections::BTreeMap<String, String> = entries_a
+        .iter()
+        .map(|e| {
+            (
+                e["key"].as_str().unwrap_or("").to_string(),
+                e["value"].as_str().unwrap_or("").to_string(),
+            )
+        })
+        .collect();
+    assert_eq!(map_a.get("owner").map(String::as_str), Some("alice"));
+    assert_eq!(map_a.get("tier").map(String::as_str), Some("core"));
+
+    // Verify `main` no longer exists and recreating a branch named `main`
+    // observes zero leftover metadata rows on `main`.
+    let meta_missing = run_libra_command(&["--json", "metadata", "list", "--branch", "main"], root);
+    assert!(
+        !meta_missing.status.success(),
+        "branch 'main' must no longer exist after compat rename"
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "tmp-probe"], root),
+        "create tmp-probe branch",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "-M", "tmp-probe", "main"], root),
+        "recreate missing main via -M to check leftover metadata",
+    );
+    let meta_main = run_libra_command(&["--json", "metadata", "list", "--branch", "main"], root);
+    assert_cli_success(&meta_main, "metadata list --branch main");
+    let json_main: serde_json::Value =
+        serde_json::from_slice(&meta_main.stdout).expect("parse metadata main json");
+    let entries_main = json_main["data"]["entries"]
+        .as_array()
+        .expect("entries array for main");
+    assert!(
+        entries_main.is_empty(),
+        "main metadata must be empty after rename, got: {entries_main:?}"
+    );
+}
+
+#[test]
+fn branch_issue1040_compat_reflog() {
+    let repo = setup_issue1040_main_repo();
+    let root = repo.path();
+
+    let pre = run_libra_command(&["--json", "reflog", "show", "refs/heads/main"], root);
+    assert_cli_success(&pre, "pre reflog show refs/heads/main");
+    let pre_json: serde_json::Value =
+        serde_json::from_slice(&pre.stdout).expect("parse pre reflog json");
+    let pre_entries = pre_json["data"]["entries"]
+        .as_array()
+        .expect("pre entries")
+        .clone();
+    assert!(
+        !pre_entries.is_empty(),
+        "precondition: refs/heads/main must have reflog entries"
+    );
+
+    let out = run_libra_command(&["branch", "--git-compat", "-m", "main", "A"], root);
+    assert_cli_success(&out, "branch --git-compat -m main A");
+
+    let post_a = run_libra_command(&["--json", "reflog", "show", "refs/heads/A"], root);
+    assert_cli_success(&post_a, "post reflog show refs/heads/A");
+    let post_json: serde_json::Value =
+        serde_json::from_slice(&post_a.stdout).expect("parse post reflog json");
+    let post_entries = post_json["data"]["entries"]
+        .as_array()
+        .expect("post entries");
+    // Newest entry is the rename record; the remaining entries must preserve
+    // every pre-rename entry's (old_oid, new_oid, summary) from refs/heads/main.
+    let pre_tuples: Vec<(&str, &str, &str)> = pre_entries
+        .iter()
+        .map(|e| {
+            (
+                e["old_oid"].as_str().unwrap_or(""),
+                e["new_oid"].as_str().unwrap_or(""),
+                e["summary"].as_str().unwrap_or(""),
+            )
+        })
+        .collect();
+    let post_tuples: Vec<(&str, &str, &str)> = post_entries
+        .iter()
+        .map(|e| {
+            (
+                e["old_oid"].as_str().unwrap_or(""),
+                e["new_oid"].as_str().unwrap_or(""),
+                e["summary"].as_str().unwrap_or(""),
+            )
+        })
+        .collect();
+    assert!(
+        post_tuples.len() >= pre_tuples.len()
+            && post_tuples[post_tuples.len() - pre_tuples.len()..] == pre_tuples[..],
+        "refs/heads/A reflog must retain all original refs/heads/main entries; pre={pre_tuples:?}, post={post_tuples:?}"
+    );
+}
+
+#[test]
+fn branch_issue1040_compat_txn_uncommitted() {
+    let repo = setup_issue1040_main_repo();
+    let out = run_libra_command_with_env(
+        &["branch", "--git-compat", "-m", "main", "A"],
+        repo.path(),
+        &[
+            ("LIBRA_TEST", "1"),
+            ("LIBRA_TEST_BRANCH_RENAME_FAIL", "before-commit"),
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success(),
+        "injected before-commit failure must exit non-zero"
+    );
+    assert!(
+        stderr.contains("injected branch rename failure before commit"),
+        "expected injected failure message in stderr, got: {stderr}"
+    );
+}
+
+#[test]
+fn branch_issue1040_compat_txn_snapshot() {
+    let repo = setup_issue1040_main_repo();
+    let root = repo.path();
+    let before_sha = issue1040_canonical_snapshot_sha256(root);
+
+    let out = run_libra_command_with_env(
+        &["branch", "--git-compat", "-m", "main", "A"],
+        root,
+        &[
+            ("LIBRA_TEST", "1"),
+            ("LIBRA_TEST_BRANCH_RENAME_FAIL", "before-commit"),
+        ],
+    );
+    assert!(
+        !out.status.success(),
+        "injected before-commit failure must exit non-zero"
+    );
+
+    let after_sha = issue1040_canonical_snapshot_sha256(root);
+    assert_eq!(
+        before_sha, after_sha,
+        "canonical snapshot SHA-256 must match before and after aborted rename"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// I1040-09 (issues/1040.md): `branch --git-compat` rejection boundaries & race
+// ---------------------------------------------------------------------------
+
+#[test]
+fn branch_issue1040_compat_one_arg() {
+    let repo = setup_issue1040_main_repo();
+    let root = repo.path();
+    let out = run_libra_command(&["branch", "--git-compat", "-m", "A"], root);
+    assert_cli_success(&out, "branch --git-compat -m A");
+    let cur = run_libra_command(&["branch", "--show-current"], root);
+    assert_cli_success(&cur, "branch --show-current after one-arg compat rename");
+    assert_eq!(String::from_utf8_lossy(&cur.stdout), "A\n");
+}
+
+#[test]
+fn branch_issue1040_compat_dest_exists() {
+    let repo = setup_issue1040_main_repo();
+    let root = repo.path();
+    assert_cli_success(&run_libra_command(&["branch", "A"], root), "create A");
+    let out = run_libra_command(&["branch", "--git-compat", "-m", "main", "A"], root);
+    assert!(
+        !out.status.success(),
+        "branch --git-compat -m main A must fail when destination A exists"
+    );
+}
+
+#[test]
+fn branch_issue1040_compat_other_worktree() {
+    let repo = setup_issue1040_main_repo();
+    let root = repo.path();
+    assert_cli_success(
+        &run_libra_command(&["branch", "other"], root),
+        "create other",
+    );
+    assert_cli_success(
+        &run_libra_command(&["worktree", "add", "linked", "other"], root),
+        "add linked worktree",
+    );
+    let linked = root.join(".libra/worktree/linked/linked");
+    assert!(
+        linked.is_dir(),
+        "expected linked worktree directory at {}",
+        linked.display()
+    );
+
+    // Case 1: main is checked out in the main worktree while running from the linked worktree.
+    let from_linked = run_libra_command(&["branch", "--git-compat", "-m", "main", "A"], &linked);
+    assert!(
+        !from_linked.status.success(),
+        "must reject compat rename when main is checked out in another worktree, stdout={}, stderr={}",
+        String::from_utf8_lossy(&from_linked.stdout),
+        String::from_utf8_lossy(&from_linked.stderr)
+    );
+
+    // Case 2: move `main` to the linked worktree and switch the main worktree to `other`,
+    // then attempt compat rename from the main worktree (main is checked out in `linked`).
+    assert_cli_success(
+        &run_libra_command(&["switch", "--detach", "HEAD"], &linked),
+        "detach linked worktree",
+    );
+    assert_cli_success(
+        &run_libra_command(&["switch", "other"], root),
+        "switch main worktree to other",
+    );
+    assert_cli_success(
+        &run_libra_command(&["switch", "main"], &linked),
+        "switch linked worktree to main",
+    );
+    let from_main = run_libra_command(&["branch", "--git-compat", "-m", "main", "A"], root);
+    assert!(
+        !from_main.status.success(),
+        "must reject compat rename from main worktree when main is checked out in linked worktree, stdout={}, stderr={}",
+        String::from_utf8_lossy(&from_main.stdout),
+        String::from_utf8_lossy(&from_main.stderr)
+    );
+}
+
+#[test]
+fn branch_issue1040_compat_source_not_main() {
+    // Variant 1: currently on a non-main branch (`other`).
+    let repo_other = setup_issue1040_main_repo();
+    let root_other = repo_other.path();
+    assert_cli_success(
+        &run_libra_command(&["branch", "other"], root_other),
+        "create other",
+    );
+    assert_cli_success(
+        &run_libra_command(&["switch", "other"], root_other),
+        "switch other",
+    );
+    let out_other = run_libra_command(&["branch", "--git-compat", "-m", "main", "A"], root_other);
+    assert!(
+        !out_other.status.success(),
+        "must reject compat rename when current branch is not main"
+    );
+
+    // Variant 2: detached HEAD.
+    let repo_detached = setup_issue1040_main_repo();
+    let root_detached = repo_detached.path();
+    let head_oid = run_libra_command(&["rev-parse", "HEAD"], root_detached);
+    assert_cli_success(&head_oid, "rev-parse HEAD");
+    let oid = String::from_utf8_lossy(&head_oid.stdout).trim().to_string();
+    assert_cli_success(
+        &run_libra_command(&["switch", "--detach", &oid], root_detached),
+        "detach HEAD",
+    );
+    let out_detached = run_libra_command(
+        &["branch", "--git-compat", "-m", "main", "A"],
+        root_detached,
+    );
+    assert!(
+        !out_detached.status.success(),
+        "must reject compat rename when HEAD is detached"
+    );
+}
+
+#[test]
+fn branch_issue1040_compat_reserved_dest() {
+    let repo = setup_issue1040_main_repo();
+    let out = run_libra_command(
+        &["branch", "--git-compat", "-m", "main", "traces"],
+        repo.path(),
+    );
+    assert!(
+        !out.status.success(),
+        "branch --git-compat -m main traces must exit non-zero"
+    );
+}
+
+#[test]
+fn branch_issue1040_compat_rejects_force() {
+    let repo = setup_issue1040_main_repo();
+    let out = run_libra_command(&["branch", "--git-compat", "-M", "main", "A"], repo.path());
+    assert!(
+        !out.status.success(),
+        "branch --git-compat -M main A must exit non-zero"
+    );
+}
+
+#[test]
+fn branch_issue1040_compat_rejects_delete() {
+    let repo = setup_issue1040_main_repo();
+    let out = run_libra_command(&["branch", "--git-compat", "-d", "main"], repo.path());
+    assert!(
+        !out.status.success(),
+        "branch --git-compat -d main must exit non-zero"
+    );
+}
+
+#[test]
+fn branch_issue1040_compat_dest_race() {
+    let repo = setup_issue1040_main_repo();
+    let root = repo.path();
+
+    // Pick a distinct commit OID (`main~1`) for the concurrently injected target `A`.
+    let race_oid_out = run_libra_command(&["rev-parse", "main~1"], root);
+    assert_cli_success(&race_oid_out, "rev-parse main~1");
+    let race_oid = String::from_utf8_lossy(&race_oid_out.stdout)
+        .trim()
+        .to_string();
+
+    let pre_head_sym = run_libra_command(&["symbolic-ref", "HEAD"], root).stdout;
+    let pre_head_oid = run_libra_command(&["rev-parse", "HEAD"], root).stdout;
+    let pre_main_oid = run_libra_command(&["rev-parse", "refs/heads/main"], root).stdout;
+    let pre_main_meta =
+        run_libra_command(&["--json", "metadata", "list", "--branch", "main"], root).stdout;
+    let pre_main_reflog =
+        run_libra_command(&["--json", "reflog", "show", "refs/heads/main"], root).stdout;
+    let pre_head_reflog = run_libra_command(&["--json", "reflog", "show", "HEAD"], root).stdout;
+
+    let out = run_libra_command_with_env(
+        &["branch", "--git-compat", "-m", "main", "A"],
+        root,
+        &[
+            ("LIBRA_TEST", "1"),
+            ("LIBRA_TEST_BRANCH_RENAME_RACE", "create-dest-before-txn"),
+            ("LIBRA_TEST_BRANCH_RENAME_RACE_OID", race_oid.as_str()),
+        ],
+    );
+    assert!(
+        !out.status.success(),
+        "concurrent destination creation before write txn must cause rename to fail"
+    );
+
+    // Injected target `A` and its OID must remain persisted.
+    let post_a = run_libra_command(&["rev-parse", "refs/heads/A"], root);
+    assert_cli_success(&post_a, "injected destination A must still exist");
+    assert_eq!(
+        String::from_utf8_lossy(&post_a.stdout).trim(),
+        race_oid,
+        "injected destination A must preserve its injected OID"
+    );
+
+    // `refs/heads/main`, `HEAD`, `main`'s metadata, and `main`'s/HEAD's reflog must equal pre-injection state.
+    assert_eq!(
+        run_libra_command(&["symbolic-ref", "HEAD"], root).stdout,
+        pre_head_sym
+    );
+    assert_eq!(
+        run_libra_command(&["rev-parse", "HEAD"], root).stdout,
+        pre_head_oid
+    );
+    assert_eq!(
+        run_libra_command(&["rev-parse", "refs/heads/main"], root).stdout,
+        pre_main_oid
+    );
+    assert_eq!(
+        run_libra_command(&["--json", "metadata", "list", "--branch", "main"], root).stdout,
+        pre_main_meta
+    );
+    assert_eq!(
+        run_libra_command(&["--json", "reflog", "show", "refs/heads/main"], root).stdout,
+        pre_main_reflog
+    );
+    assert_eq!(
+        run_libra_command(&["--json", "reflog", "show", "HEAD"], root).stdout,
+        pre_head_reflog
+    );
+}
+
+// ---------------------------------------------------------------------------
+// F553-07 & F553-08 (issues/553.md): `branch --format %(contents:lines=N)`
+// ---------------------------------------------------------------------------
+
+#[test]
+fn issue_553_contents_lines_shared() {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "commit",
+                "--allow-empty",
+                "-m",
+                "line1\nline2\nline3",
+                "--no-verify",
+            ],
+            root,
+        ),
+        "commit multi-line message",
+    );
+
+    // AC1: N=1
+    let out_1 = run_libra_command(&["branch", "--format=[%(contents:lines=1)]"], root);
+    assert_cli_success(&out_1, "AC1 branch --format=[%(contents:lines=1)]");
+    assert_eq!(
+        String::from_utf8_lossy(&out_1.stdout),
+        "[line1]\n",
+        "AC1 N=1 output mismatch"
+    );
+
+    // AC2: N=+1
+    let out_plus1 = run_libra_command(&["branch", "--format=[%(contents:lines=+1)]"], root);
+    assert_cli_success(&out_plus1, "AC2 branch --format=[%(contents:lines=+1)]");
+    assert_eq!(
+        String::from_utf8_lossy(&out_plus1.stdout),
+        "[line1]\n",
+        "AC2 N=+1 output mismatch"
+    );
+
+    // AC3: N=4294967295 (u32::MAX; Git casts to int <= 0 and emits empty string)
+    let out_max = run_libra_command(&["branch", "--format=[%(contents:lines=4294967295)]"], root);
+    assert_cli_success(
+        &out_max,
+        "AC3 branch --format=[%(contents:lines=4294967295)]",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out_max.stdout),
+        "[]\n",
+        "AC3 N=4294967295 output mismatch"
+    );
+
+    // AC4-AC7: With branches, invalid N rejected before any stdout with exit 128 and Git-aligned message.
+    for raw in ["", "-1", "abc", "4294967296"] {
+        let fmt = format!("--format=%(refname) %(contents:lines={raw})");
+        let out = run_libra_command(&["branch", &fmt], root);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            out.status.code(),
+            Some(128),
+            "invalid N={raw:?} must exit 128, stderr: {stderr}"
+        );
+        assert!(
+            out.stdout.is_empty(),
+            "invalid N={raw:?} must emit zero stdout, got: {:?}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let expected = format!("fatal: positive value expected contents:lines={raw}");
+        assert!(
+            stderr.lines().next() == Some(expected.as_str()),
+            "invalid N={raw:?} expected first stderr line {expected:?}, got: {stderr}"
+        );
+        assert!(
+            stderr.contains("Error-Code: LBR-CLI-002"),
+            "invalid N={raw:?} expected LBR-CLI-002, got: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn issue_553_contents_lines_empty_branch_invalid() {
+    // Case A: freshly initialized repo (zero branches, unborn HEAD).
+    let empty_repo = tempfile::tempdir().unwrap();
+    assert_cli_success(
+        &run_libra_command(&["init"], empty_repo.path()),
+        "init empty repo",
+    );
+
+    // Case B: committed repo with a non-matching `--list` pattern (zero listed branches).
+    let committed_repo = create_committed_repo_via_cli();
+
+    let invalid_cases = ["", "-1", "abc", "4294967296"];
+    for raw in invalid_cases {
+        let fmt = format!("--format=%(refname) %(contents:lines={raw})");
+        let expected = format!("fatal: positive value expected contents:lines={raw}");
+
+        for (label, args, cwd) in [
+            ("unborn", vec!["branch", fmt.as_str()], empty_repo.path()),
+            (
+                "empty-pattern",
+                vec!["branch", "--list", "__no_such_branch__", fmt.as_str()],
+                committed_repo.path(),
+            ),
+        ] {
+            let out = run_libra_command(&args, cwd);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(
+                out.status.code(),
+                Some(128),
+                "{label} invalid N={raw:?} must exit 128, stderr: {stderr}"
+            );
+            assert!(
+                out.stdout.is_empty(),
+                "{label} invalid N={raw:?} must emit zero stdout, got: {:?}",
+                String::from_utf8_lossy(&out.stdout)
+            );
+            assert!(
+                stderr.lines().next() == Some(expected.as_str()),
+                "{label} invalid N={raw:?} expected first stderr line {expected:?}, got: {stderr}"
+            );
+            assert!(
+                stderr.contains("Error-Code: LBR-CLI-002"),
+                "{label} invalid N={raw:?} expected LBR-CLI-002, got: {stderr}"
+            );
+        }
+    }
+}
+
+#[test]
+fn issue_553_contents_lines_whitespace_shared() {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "commit",
+                "--allow-empty",
+                "-m",
+                "line1\nline2\nline3",
+                "--no-verify",
+            ],
+            root,
+        ),
+        "commit multi-line message",
+    );
+
+    // AC3: `branch --format` accepts leading whitespace `lines= 1` (exit 0) and matches Git.
+    let out_lead = run_libra_command(&["branch", "--format=[%(contents:lines= 1)]"], root);
+    assert_cli_success(&out_lead, "AC3 branch --format=[%(contents:lines= 1)]");
+    assert_eq!(
+        String::from_utf8_lossy(&out_lead.stdout),
+        "[line1]\n",
+        "AC3 leading whitespace output mismatch"
+    );
+
+    // AC4: With branches, trailing whitespace `lines=1 ` is rejected before output (exit 128).
+    let out_trail = run_libra_command(
+        &["branch", "--format=%(refname) %(contents:lines=1 )"],
+        root,
+    );
+    let stderr_trail = String::from_utf8_lossy(&out_trail.stderr);
+    assert_eq!(
+        out_trail.status.code(),
+        Some(128),
+        "AC4 trailing whitespace must exit 128, stderr={stderr_trail}"
+    );
+    assert!(
+        out_trail.stdout.is_empty(),
+        "AC4 trailing whitespace must emit zero stdout, got: {:?}",
+        String::from_utf8_lossy(&out_trail.stdout)
+    );
+    assert!(
+        stderr_trail.lines().next() == Some("fatal: positive value expected contents:lines=1 "),
+        "AC4 unexpected first stderr line: {stderr_trail}"
+    );
+    assert!(
+        stderr_trail.contains("Error-Code: LBR-CLI-002"),
+        "AC4 expected LBR-CLI-002: {stderr_trail}"
+    );
+
+    // AC5: With zero branches (unborn repo AND empty `--list` match), trailing whitespace `lines=1 ` is rejected before output (exit 128).
+    let empty_repo = tempfile::tempdir().unwrap();
+    assert_cli_success(
+        &run_libra_command(&["init"], empty_repo.path()),
+        "init empty repo",
+    );
+    for (label, args, cwd) in [
+        (
+            "unborn",
+            vec!["branch", "--format=%(refname) %(contents:lines=1 )"],
+            empty_repo.path(),
+        ),
+        (
+            "empty-pattern",
+            vec![
+                "branch",
+                "--list",
+                "__no_such_branch__",
+                "--format=%(refname) %(contents:lines=1 )",
+            ],
+            root,
+        ),
+    ] {
+        let out = run_libra_command(&args, cwd);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            out.status.code(),
+            Some(128),
+            "AC5 {label} trailing whitespace must exit 128, stderr={stderr}"
+        );
+        assert!(
+            out.stdout.is_empty(),
+            "AC5 {label} trailing whitespace must emit zero stdout, got: {:?}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        assert!(
+            stderr.lines().next() == Some("fatal: positive value expected contents:lines=1 "),
+            "AC5 {label} unexpected first stderr line: {stderr}"
+        );
+        assert!(
+            stderr.contains("Error-Code: LBR-CLI-002"),
+            "AC5 {label} expected LBR-CLI-002: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn issue_553_contents_edges_shared() {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+    let tree_out = run_libra_command(&["rev-parse", "HEAD^{tree}"], root);
+    assert_cli_success(&tree_out, "rev-parse HEAD^{tree}");
+    let tree = String::from_utf8_lossy(&tree_out.stdout).trim().to_string();
+
+    // Commit with blank line on `main`
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "commit",
+                "--allow-empty",
+                "-m",
+                "line1\n\nline3\n",
+                "--no-verify",
+            ],
+            root,
+        ),
+        "commit on main with blank line",
+    );
+
+    // Branch `nolf` with no trailing LF
+    let raw_nolf = format!(
+        "tree {tree}\nauthor Test <test@example.com> 1700000000 +0000\ncommitter Test <test@example.com> 1700000000 +0000\n\nno-lf-1\nno-lf-2"
+    );
+    let ho = run_libra_command_with_stdin(
+        &["hash-object", "-t", "commit", "-w", "--stdin"],
+        root,
+        &raw_nolf,
+    );
+    assert_cli_success(&ho, "hash-object nolf commit");
+    let nolf_oid = String::from_utf8_lossy(&ho.stdout).trim().to_string();
+    assert_cli_success(
+        &run_libra_command(&["branch", "nolf", &nolf_oid], root),
+        "create branch nolf",
+    );
+
+    // AC7: `branch --format` with multiple N values in the same format (and blank/no-LF edges).
+    let out = run_libra_command(
+        &[
+            "branch",
+            "--format=%(refname:short)|%(contents:lines=1)|%(contents:lines=2)|%(contents:lines=3)",
+        ],
+        root,
+    );
+    assert_cli_success(&out, "AC7 branch --format multi-N");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "main|line1|line1\n    |line1\n    \n    line3\nnolf|no-lf-1|no-lf-1\n    no-lf-2|no-lf-1\n    no-lf-2\n"
+    );
+}
+
+#[test]
+fn issue_553_if_validation_shared() {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+    assert_cli_success(
+        &run_libra_command(&["branch", "other"], root),
+        "branch other",
+    );
+
+    let empty_repo = tempfile::tempdir().unwrap();
+    assert_cli_success(
+        &run_libra_command(&["init"], empty_repo.path()),
+        "init empty repo",
+    );
+
+    let assert_dup_then_rejected = |label: &str, args: &[&str], cwd: &Path| {
+        let out = run_libra_command(args, cwd);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            out.status.code(),
+            Some(129),
+            "{label}: expected exit 129, stderr={stderr}"
+        );
+        // AC4: No partial stdout on format error.
+        assert!(
+            out.stdout.is_empty(),
+            "{label}: expected 0-byte stdout, got: {:?}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        assert!(
+            stderr.contains("format: %(then) atom used more than once"),
+            "{label}: expected duplicate %(then) diagnostic, stderr={stderr}"
+        );
+        assert!(
+            stderr.contains("Error-Code: LBR-CLI-002"),
+            "{label}: expected LBR-CLI-002, stderr={stderr}"
+        );
+    };
+
+    // AC1: With branches, `branch --format` rejects duplicate `%(then)` before any output.
+    assert_dup_then_rejected(
+        "AC1 with branches (false cond)",
+        &["branch", "--format=%(if) %(then) %(then) %(end)"],
+        root,
+    );
+    assert_dup_then_rejected(
+        "AC1 with branches (true cond)",
+        &[
+            "branch",
+            "--format=%(refname) %(if)%(refname)%(then)a%(then)b%(end)",
+        ],
+        root,
+    );
+
+    // AC2: With zero branches (unborn repo AND empty `--list` pattern), rejects duplicate `%(then)` before any output.
+    assert_dup_then_rejected(
+        "AC2 zero branches (unborn)",
+        &["branch", "--format=%(if) %(then) %(then) %(end)"],
+        empty_repo.path(),
+    );
+    assert_dup_then_rejected(
+        "AC2 zero branches (empty --list match)",
+        &[
+            "branch",
+            "--list",
+            "__no_such_branch__",
+            "--format=%(if) %(then) %(then) %(end)",
+        ],
+        root,
+    );
+
+    // AC3: Unselected branch containing duplicate `%(then)` (both unselected else and unselected then) is rejected before any output.
+    assert_dup_then_rejected(
+        "AC3 unselected else-branch",
+        &[
+            "branch",
+            "--format=%(refname)%(if)%(refname)%(then)ok%(else)%(if) %(then) %(then) %(end)%(end)",
+        ],
+        root,
+    );
+    assert_dup_then_rejected(
+        "AC3 unselected then-branch",
+        &[
+            "branch",
+            "--format=%(refname)%(if) %(then)%(if) %(then) %(then) %(end)%(else)ok%(end)",
+        ],
+        root,
+    );
+}
+
+// ---------------------------------------------------------------------------
+// BR-11 (plan-20261117-branch.md / #690): `branch --copy` copies reflog and
+// all non-encrypted `branch.*` config atomically with rollback on failure
+// ---------------------------------------------------------------------------
+
+fn setup_br11_fixture(env: &[(&str, &str)]) -> tempfile::TempDir {
+    let repo = setup_br09_fixture(env);
+    let root = repo.path();
+    assert_cli_success(
+        &run_libra_command_with_env(&["config", "branch.topic.rebase", "true"], root, env),
+        "config rebase",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["config", "branch.topic.pushRemote", "upstream"],
+            root,
+            env,
+        ),
+        "config pushRemote",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["config", "branch.topic.dummy", "Hello"], root, env),
+        "config dummy",
+    );
+    repo
+}
+
+#[test]
+fn copy_preserves_reflog_and_all_config() {
+    let env: &[(&str, &str)] = &[];
+    let repo = setup_br11_fixture(env);
+    let root = repo.path();
+
+    #[cfg(not(feature = "storage-redb"))]
+    let snap_before = br09_read_snap(root);
+
+    let pre_reflog_json =
+        run_libra_command(&["--json", "reflog", "show", "refs/heads/topic"], root);
+    assert_cli_success(&pre_reflog_json, "pre reflog show topic");
+    let pre_json: serde_json::Value =
+        serde_json::from_slice(&pre_reflog_json.stdout).expect("parse pre reflog json");
+    let pre_entries = pre_json["data"]["entries"]
+        .as_array()
+        .expect("entries array");
+    assert!(
+        pre_entries.len() >= 3,
+        "precondition: topic reflog must have at least 3 entries, got {}",
+        pre_entries.len()
+    );
+
+    let copy_out = run_libra_command(&["branch", "-c", "topic", "copy"], root);
+    assert_cli_success(&copy_out, "branch -c topic copy");
+
+    // Verify copied reflog & config via CLI (works on both SQLite and Redb).
+    let copy_reflog_json =
+        run_libra_command(&["--json", "reflog", "show", "refs/heads/copy"], root);
+    assert_cli_success(&copy_reflog_json, "post reflog show copy");
+    let copy_json: serde_json::Value =
+        serde_json::from_slice(&copy_reflog_json.stdout).expect("parse copy reflog json");
+    let copy_entries = copy_json["data"]["entries"]
+        .as_array()
+        .expect("copy entries array");
+    assert_eq!(copy_entries.len(), pre_entries.len() + 1);
+    assert_eq!(
+        copy_entries[0]["message"].as_str(),
+        Some("Branch: copied refs/heads/topic to refs/heads/copy"),
+        "AC2 newest reflog entry message"
+    );
+
+    // Source reflog remains intact.
+    let topic_reflog_after =
+        run_libra_command(&["--json", "reflog", "show", "refs/heads/topic"], root);
+    assert_cli_success(&topic_reflog_after, "post reflog show topic");
+    let topic_json_after: serde_json::Value =
+        serde_json::from_slice(&topic_reflog_after.stdout).expect("parse topic after reflog json");
+    assert_eq!(
+        topic_json_after["data"]["entries"]
+            .as_array()
+            .expect("topic entries after")
+            .len(),
+        pre_entries.len(),
+        "AC3 source topic reflog count unchanged"
+    );
+
+    // All non-encrypted branch.copy.* config keys (including dummy, custom-key, multi).
+    let multi_copy = run_libra_command(&["config", "get", "--all", "branch.copy.multi"], root);
+    assert_cli_success(&multi_copy, "config get --all branch.copy.multi");
+    assert_eq!(
+        String::from_utf8_lossy(&multi_copy.stdout),
+        "a\nb\na\n",
+        "AC4 multi-value order and duplicates preserved"
+    );
+    for (key, expected) in [
+        ("branch.copy.remote", "origin"),
+        ("branch.copy.merge", "refs/heads/topic"),
+        ("branch.copy.description", "keep"),
+        ("branch.copy.rebase", "true"),
+        ("branch.copy.pushRemote", "upstream"),
+        ("branch.copy.dummy", "Hello"),
+        ("branch.copy.custom-key", "x"),
+        ("branch.topic.dummy", "Hello"),
+        ("branch.topic.custom-key", "x"),
+    ] {
+        let out = run_libra_command(&["config", "get", key], root);
+        assert_cli_success(&out, key);
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            expected,
+            "config {key}"
+        );
+    }
+
+    // Current branch stays `topic`.
+    let current = run_libra_command(&["branch", "--show-current"], root);
+    assert_cli_success(&current, "branch --show-current");
+    assert_eq!(String::from_utf8_lossy(&current.stdout).trim(), "topic");
+
+    // Full SQLite 5-table assertions for AC1–AC6.
+    #[cfg(not(feature = "storage-redb"))]
+    {
+        let snap_after = br09_read_snap(root);
+
+        let topic_before: Vec<_> = snap_before
+            .reflog
+            .iter()
+            .filter(|r| r.0 == "refs/heads/topic")
+            .map(|r| (&r.1, &r.2, &r.3, &r.4, r.5, &r.6, &r.7, &r.8))
+            .collect();
+        let topic_after: Vec<_> = snap_after
+            .reflog
+            .iter()
+            .filter(|r| r.0 == "refs/heads/topic")
+            .map(|r| (&r.1, &r.2, &r.3, &r.4, r.5, &r.6, &r.7, &r.8))
+            .collect();
+        let copy_after_all: Vec<_> = snap_after
+            .reflog
+            .iter()
+            .filter(|r| r.0 == "refs/heads/copy")
+            .collect();
+        assert_eq!(copy_after_all.len(), topic_before.len() + 1);
+
+        // AC1: 8-field comparison of all copied rows excluding the appended last row.
+        let copy_prefix: Vec<_> = copy_after_all[..copy_after_all.len() - 1]
+            .iter()
+            .map(|r| (&r.1, &r.2, &r.3, &r.4, r.5, &r.6, &r.7, &r.8))
+            .collect();
+        assert_eq!(
+            copy_prefix, topic_before,
+            "AC1 copied reflog entries must match pre-copy 8 fields"
+        );
+
+        // AC2: last reflog row message.
+        let last_row = copy_after_all.last().expect("last reflog row");
+        assert_eq!(
+            last_row.7, "Branch: copied refs/heads/topic to refs/heads/copy",
+            "AC2 final reflog message"
+        );
+
+        // AC3: source reflog rows field-for-field unchanged.
+        assert_eq!(
+            topic_after, topic_before,
+            "AC3 source topic reflog rows must be unchanged"
+        );
+
+        // AC4: exact id-ordered non-encrypted branch.copy.* config_kv sequence.
+        let expected_copy_cfg: Vec<(String, String, i64)> = snap_before
+            .config_kv
+            .iter()
+            .filter(|(k, _, enc)| *enc == 0 && k.starts_with("branch.topic."))
+            .map(|(k, v, enc)| {
+                let suffix = k.strip_prefix("branch.topic.").unwrap();
+                (format!("branch.copy.{suffix}"), v.clone(), *enc)
+            })
+            .collect();
+        let actual_copy_cfg: Vec<(String, String, i64)> = snap_after
+            .config_kv
+            .iter()
+            .filter(|(k, _, enc)| *enc == 0 && k.starts_with("branch.copy."))
+            .cloned()
+            .collect();
+        assert_eq!(
+            actual_copy_cfg, expected_copy_cfg,
+            "AC4 id-ordered non-encrypted branch.copy.* config_kv sequence"
+        );
+
+        // AC5: branch.topic.* rows field-for-field unchanged.
+        let topic_cfg_before: Vec<_> = snap_before
+            .config_kv
+            .iter()
+            .filter(|(k, _, _)| k.starts_with("branch.topic."))
+            .cloned()
+            .collect();
+        let topic_cfg_after: Vec<_> = snap_after
+            .config_kv
+            .iter()
+            .filter(|(k, _, _)| k.starts_with("branch.topic."))
+            .cloned()
+            .collect();
+        assert_eq!(
+            topic_cfg_after, topic_cfg_before,
+            "AC5 branch.topic.* rows must be unchanged"
+        );
+
+        // AC6: reference table equality (all rows including HEAD + new `copy` branch).
+        let topic_commit = snap_before
+            .reference
+            .iter()
+            .find(|(name, kind, _, remote)| {
+                name.as_deref() == Some("topic") && kind == "Branch" && remote.is_none()
+            })
+            .expect("topic branch row")
+            .2
+            .clone();
+        let mut expected_refs: Vec<_> = snap_before.reference.clone();
+        expected_refs.push((
+            Some("copy".to_string()),
+            "Branch".to_string(),
+            topic_commit,
+            None,
+        ));
+        expected_refs.sort();
+        let mut actual_refs: Vec<_> = snap_after.reference.clone();
+        actual_refs.sort();
+        assert_eq!(
+            actual_refs, expected_refs,
+            "AC6 reference table must equal pre-copy rows plus copy branch"
+        );
+    }
+}
+
+#[cfg(feature = "storage-sqlite")]
+#[test]
+fn copy_partial_failure_rollback() {
+    use sea_orm::{ConnectionTrait, Database, Statement};
+
+    let env = [("LIBRA_STORAGE_BACKEND", "sqlite")];
+    let repo = setup_br11_fixture(&env);
+    let root = repo.path();
+
+    // Install SQLite trigger FI on `BEFORE INSERT ON reflog WHEN NEW.ref_name = 'refs/heads/copy'`.
+    let url = format!(
+        "sqlite://{}?mode=rw",
+        root.join(".libra").join("libra.db").display()
+    );
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let mut opts = sea_orm::ConnectOptions::new(url);
+        opts.sqlx_logging(false);
+        let db = Database::connect(opts).await.expect("connect sqlite");
+        db.execute_raw(Statement::from_string(
+            sea_orm::DatabaseBackend::Sqlite,
+            "CREATE TRIGGER br_fi BEFORE INSERT ON reflog WHEN NEW.ref_name = 'refs/heads/copy' BEGIN SELECT RAISE(ABORT, 'br-fi'); END;".to_string(),
+        ))
+        .await
+        .expect("install br_fi trigger");
+        db.close().await.ok();
+    });
+
+    let snap_before = br09_read_snap(root);
+    let out = run_libra_command_with_env(&["branch", "-c", "topic", "copy"], root, &env);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success(),
+        "AC7 copy must fail when reflog insert fails"
+    );
+    assert!(
+        stderr.contains("br-fi"),
+        "AC7 stderr must contain injected failure marker 'br-fi': {stderr}"
+    );
+    let snap_after = br09_read_snap(root);
+    assert_eq!(
+        snap_after, snap_before,
+        "AC7 SNAP before and after failed copy must be identical"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// BR-12 (plan-20261117-branch.md / #691): `branch -c` same-name branch copy
+// ---------------------------------------------------------------------------
+
+#[test]
+fn copy_same_name_succeeds() {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+
+    assert_cli_success(
+        &run_libra_command(&["branch", "--create-reflog", "m2"], root),
+        "branch --create-reflog m2",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "branch.m2.dummy", "Hello"], root),
+        "config branch.m2.dummy Hello",
+    );
+
+    // AC1 / AC3 / AC5: explicit `libra branch -c m2 m2` while on `main`.
+    let pre1_reflog = run_libra_command(&["--json", "reflog", "show", "refs/heads/m2"], root);
+    assert_cli_success(&pre1_reflog, "pre1 reflog show m2");
+    let pre1_json: serde_json::Value =
+        serde_json::from_slice(&pre1_reflog.stdout).expect("parse pre1 reflog json");
+    let pre1_entries = pre1_json["data"]["entries"]
+        .as_array()
+        .expect("pre1 entries")
+        .clone();
+
+    #[cfg(not(feature = "storage-redb"))]
+    let snap1_before = br09_read_snap(root);
+
+    let out1 = run_libra_command(&["branch", "-c", "m2", "m2"], root);
+    assert_eq!(
+        out1.status.code(),
+        Some(0),
+        "AC1 `branch -c m2 m2` must exit 0, stderr={}",
+        String::from_utf8_lossy(&out1.stderr)
+    );
+
+    let post1_reflog = run_libra_command(&["--json", "reflog", "show", "refs/heads/m2"], root);
+    assert_cli_success(&post1_reflog, "post1 reflog show m2");
+    let post1_json: serde_json::Value =
+        serde_json::from_slice(&post1_reflog.stdout).expect("parse post1 reflog json");
+    let post1_entries = post1_json["data"]["entries"]
+        .as_array()
+        .expect("post1 entries");
+    assert_eq!(post1_entries.len(), pre1_entries.len() + 1);
+    assert_eq!(
+        post1_entries[0]["message"].as_str(),
+        Some("Branch: copied refs/heads/m2 to refs/heads/m2"),
+        "AC5 newest entry message"
+    );
+    let dummy1 = run_libra_command(&["config", "get", "branch.m2.dummy"], root);
+    assert_cli_success(&dummy1, "config get branch.m2.dummy after AC1");
+    assert_eq!(String::from_utf8_lossy(&dummy1.stdout).trim(), "Hello");
+
+    #[cfg(not(feature = "storage-redb"))]
+    {
+        let snap1_after = br09_read_snap(root);
+        assert_eq!(
+            snap1_after.reference, snap1_before.reference,
+            "AC3 reference"
+        );
+        assert_eq!(
+            snap1_after.config_kv, snap1_before.config_kv,
+            "AC3 config_kv"
+        );
+        assert_eq!(snap1_after.config, snap1_before.config, "AC3 config");
+        assert_eq!(
+            snap1_after.metadata_kv, snap1_before.metadata_kv,
+            "AC3 metadata_kv"
+        );
+        let before_rows: Vec<_> = snap1_before
+            .reflog
+            .iter()
+            .filter(|r| r.0 == "refs/heads/m2")
+            .collect();
+        let after_rows: Vec<_> = snap1_after
+            .reflog
+            .iter()
+            .filter(|r| r.0 == "refs/heads/m2")
+            .collect();
+        assert_eq!(after_rows.len(), before_rows.len() + 1, "AC5 reflog len");
+        assert_eq!(
+            &after_rows[..before_rows.len()],
+            before_rows.as_slice(),
+            "AC5 existing reflog rows unchanged"
+        );
+        assert_eq!(
+            after_rows.last().expect("last row").7,
+            "Branch: copied refs/heads/m2 to refs/heads/m2",
+            "AC5 appended reflog message"
+        );
+    }
+
+    // AC2 / AC4 / AC6: implicit `libra branch -c m2` while on `m2`.
+    assert_cli_success(&run_libra_command(&["switch", "m2"], root), "switch m2");
+
+    let pre2_reflog = run_libra_command(&["--json", "reflog", "show", "refs/heads/m2"], root);
+    assert_cli_success(&pre2_reflog, "pre2 reflog show m2");
+    let pre2_json: serde_json::Value =
+        serde_json::from_slice(&pre2_reflog.stdout).expect("parse pre2 reflog json");
+    let pre2_entries = pre2_json["data"]["entries"]
+        .as_array()
+        .expect("pre2 entries")
+        .clone();
+
+    #[cfg(not(feature = "storage-redb"))]
+    let snap2_before = br09_read_snap(root);
+
+    let out2 = run_libra_command(&["branch", "-c", "m2"], root);
+    assert_eq!(
+        out2.status.code(),
+        Some(0),
+        "AC2 `branch -c m2` on m2 must exit 0, stderr={}",
+        String::from_utf8_lossy(&out2.stderr)
+    );
+
+    let post2_reflog = run_libra_command(&["--json", "reflog", "show", "refs/heads/m2"], root);
+    assert_cli_success(&post2_reflog, "post2 reflog show m2");
+    let post2_json: serde_json::Value =
+        serde_json::from_slice(&post2_reflog.stdout).expect("parse post2 reflog json");
+    let post2_entries = post2_json["data"]["entries"]
+        .as_array()
+        .expect("post2 entries");
+    assert_eq!(post2_entries.len(), pre2_entries.len() + 1);
+    assert_eq!(
+        post2_entries[0]["message"].as_str(),
+        Some("Branch: copied refs/heads/m2 to refs/heads/m2"),
+        "AC6 newest entry message"
+    );
+    let dummy2 = run_libra_command(&["config", "get", "branch.m2.dummy"], root);
+    assert_cli_success(&dummy2, "config get branch.m2.dummy after AC2");
+    assert_eq!(String::from_utf8_lossy(&dummy2.stdout).trim(), "Hello");
+
+    #[cfg(not(feature = "storage-redb"))]
+    {
+        let snap2_after = br09_read_snap(root);
+        assert_eq!(
+            snap2_after.reference, snap2_before.reference,
+            "AC4 reference"
+        );
+        assert_eq!(
+            snap2_after.config_kv, snap2_before.config_kv,
+            "AC4 config_kv"
+        );
+        assert_eq!(snap2_after.config, snap2_before.config, "AC4 config");
+        assert_eq!(
+            snap2_after.metadata_kv, snap2_before.metadata_kv,
+            "AC4 metadata_kv"
+        );
+        let before_rows: Vec<_> = snap2_before
+            .reflog
+            .iter()
+            .filter(|r| r.0 == "refs/heads/m2")
+            .collect();
+        let after_rows: Vec<_> = snap2_after
+            .reflog
+            .iter()
+            .filter(|r| r.0 == "refs/heads/m2")
+            .collect();
+        assert_eq!(after_rows.len(), before_rows.len() + 1, "AC6 reflog len");
+        assert_eq!(
+            &after_rows[..before_rows.len()],
+            before_rows.as_slice(),
+            "AC6 existing reflog rows unchanged"
+        );
+        assert_eq!(
+            after_rows.last().expect("last row").7,
+            "Branch: copied refs/heads/m2 to refs/heads/m2",
+            "AC6 appended reflog message"
+        );
+    }
+}
+
+#[cfg(feature = "storage-redb")]
+#[test]
+fn redb_copy_rollback_preserves_destination_reflog_config_and_metadata() {
+    let repo = tempdir().expect("create redb copy rollback repo");
+    let root = repo.path();
+    let redb_env = [("LIBRA_STORAGE_BACKEND", "redb")];
+
+    assert_cli_success(
+        &run_libra_command_with_env(&["init"], root, &redb_env),
+        "init redb repo",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["config", "user.name", "Redb Tester"], root, &redb_env),
+        "config user.name",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["config", "user.email", "redb@example.com"],
+            root,
+            &redb_env,
+        ),
+        "config user.email",
+    );
+
+    fs::write(root.join("base.txt"), "base\n").expect("write base");
+    assert_cli_success(
+        &run_libra_command_with_env(&["add", "base.txt"], root, &redb_env),
+        "add base",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["commit", "-m", "c1", "--no-verify"], root, &redb_env),
+        "commit c1",
+    );
+    let c1_out = run_libra_command_with_env(&["rev-parse", "HEAD"], root, &redb_env);
+    assert_cli_success(&c1_out, "rev-parse c1");
+    let c1 = String::from_utf8_lossy(&c1_out.stdout).trim().to_string();
+
+    // Create source branch `topic` with its own commit, reflog, config, and metadata.
+    assert_cli_success(
+        &run_libra_command_with_env(&["branch", "--create-reflog", "topic"], root, &redb_env),
+        "branch topic",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["switch", "topic"], root, &redb_env),
+        "switch topic",
+    );
+    fs::write(root.join("topic.txt"), "topic\n").expect("write topic");
+    assert_cli_success(
+        &run_libra_command_with_env(&["add", "topic.txt"], root, &redb_env),
+        "add topic",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["commit", "-m", "c2", "--no-verify"], root, &redb_env),
+        "commit c2",
+    );
+    let c2_out = run_libra_command_with_env(&["rev-parse", "HEAD"], root, &redb_env);
+    assert_cli_success(&c2_out, "rev-parse c2");
+    let c2 = String::from_utf8_lossy(&c2_out.stdout).trim().to_string();
+    assert_ne!(c1, c2);
+
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["config", "branch.topic.remote", "origin"],
+            root,
+            &redb_env,
+        ),
+        "config topic.remote",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["config", "branch.topic.custom", "src-val"],
+            root,
+            &redb_env,
+        ),
+        "config topic.custom",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["metadata", "set", "--branch", "topic", "owner", "alice"],
+            root,
+            &redb_env,
+        ),
+        "metadata topic.owner",
+    );
+
+    // Return to main and create destination branches `dst` and `dst2` at `c1`.
+    assert_cli_success(
+        &run_libra_command_with_env(&["switch", "main"], root, &redb_env),
+        "switch main",
+    );
+    for dst_name in ["dst", "dst2"] {
+        assert_cli_success(
+            &run_libra_command_with_env(&["branch", "--create-reflog", dst_name], root, &redb_env),
+            "create dst branch",
+        );
+        assert_cli_success(
+            &run_libra_command_with_env(
+                &["config", &format!("branch.{dst_name}.remote"), "upstream"],
+                root,
+                &redb_env,
+            ),
+            "config dst.remote",
+        );
+        assert_cli_success(
+            &run_libra_command_with_env(
+                &["config", &format!("branch.{dst_name}.keep"), "dst-only"],
+                root,
+                &redb_env,
+            ),
+            "config dst.keep",
+        );
+        assert_cli_success(
+            &run_libra_command_with_env(
+                &["metadata", "set", "--branch", dst_name, "owner", "bob"],
+                root,
+                &redb_env,
+            ),
+            "metadata dst.owner",
+        );
+        assert_cli_success(
+            &run_libra_command_with_env(
+                &["metadata", "set", "--branch", dst_name, "tier", "prod"],
+                root,
+                &redb_env,
+            ),
+            "metadata dst.tier",
+        );
+    }
+
+    let read_reflog = |branch: &str| -> Vec<serde_json::Value> {
+        let out = run_libra_command_with_env(
+            &["--json", "reflog", "show", &format!("refs/heads/{branch}")],
+            root,
+            &redb_env,
+        );
+        assert_cli_success(&out, &format!("reflog show {branch}"));
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&out.stdout).expect("parse reflog json");
+        parsed["data"]["entries"]
+            .as_array()
+            .expect("entries array")
+            .clone()
+    };
+
+    let read_metadata = |branch: &str| -> serde_json::Value {
+        let out = run_libra_command_with_env(
+            &["--json", "metadata", "list", "--branch", branch],
+            root,
+            &redb_env,
+        );
+        assert_cli_success(&out, &format!("metadata list {branch}"));
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&out.stdout).expect("parse metadata json");
+        parsed["data"].clone()
+    };
+
+    // Case 1: `-c` CAS conflict must roll back copied config and metadata cleanly.
+    let race_c_env = [
+        ("LIBRA_STORAGE_BACKEND", "redb"),
+        ("LIBRA_TEST", "1"),
+        ("LIBRA_TEST_BRANCH_COPY_RACE", "update-dest-before-cas"),
+        ("LIBRA_TEST_BRANCH_COPY_RACE_OID", c1.as_str()),
+    ];
+    let out_c =
+        run_libra_command_with_env(&["branch", "-c", "topic", "raced-dst"], root, &race_c_env);
+    assert!(!out_c.status.success(), "Redb -c must fail on CAS conflict");
+    assert!(
+        !run_libra_command_with_env(
+            &["config", "get", "branch.raced-dst.remote"],
+            root,
+            &redb_env
+        )
+        .status
+        .success(),
+        "Redb -c rollback must remove branch.raced-dst.remote"
+    );
+    assert!(
+        !run_libra_command_with_env(
+            &["config", "get", "branch.raced-dst.custom"],
+            root,
+            &redb_env
+        )
+        .status
+        .success(),
+        "Redb -c rollback must remove branch.raced-dst.custom"
+    );
+    assert_eq!(
+        read_metadata("raced-dst")["entries"]
+            .as_array()
+            .map(Vec::len)
+            .unwrap_or(0),
+        0,
+        "Redb -c rollback must clear copied metadata on raced-dst"
+    );
+
+    // Case 2: `-C` CAS conflict must preserve prior destination reflog, config, and metadata.
+    let dst_reflog_before = read_reflog("dst");
+    assert!(
+        !dst_reflog_before.is_empty(),
+        "dst must have pre-existing reflog entries"
+    );
+    let dst_meta_before = read_metadata("dst");
+
+    let race_force_env = [
+        ("LIBRA_STORAGE_BACKEND", "redb"),
+        ("LIBRA_TEST", "1"),
+        ("LIBRA_TEST_BRANCH_COPY_RACE", "update-dest-before-cas"),
+        ("LIBRA_TEST_BRANCH_COPY_RACE_OID", c2.as_str()),
+    ];
+    let out_cf =
+        run_libra_command_with_env(&["branch", "-C", "topic", "dst"], root, &race_force_env);
+    assert!(
+        !out_cf.status.success(),
+        "Redb -C must fail on CAS conflict"
+    );
+    assert_eq!(
+        read_reflog("dst"),
+        dst_reflog_before,
+        "Redb -C CAS conflict must preserve destination reflog history"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(
+            &run_libra_command_with_env(&["config", "get", "branch.dst.remote"], root, &redb_env)
+                .stdout
+        )
+        .trim(),
+        "upstream",
+        "Redb -C CAS conflict must restore branch.dst.remote"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(
+            &run_libra_command_with_env(&["config", "get", "branch.dst.keep"], root, &redb_env)
+                .stdout
+        )
+        .trim(),
+        "dst-only",
+        "Redb -C CAS conflict must restore branch.dst.keep"
+    );
+    assert!(
+        !run_libra_command_with_env(&["config", "get", "branch.dst.custom"], root, &redb_env)
+            .status
+            .success(),
+        "Redb -C CAS conflict must remove copied branch.dst.custom"
+    );
+    assert_eq!(
+        read_metadata("dst"),
+        dst_meta_before,
+        "Redb -C CAS conflict must restore destination metadata"
+    );
+
+    // Case 3: `-C` post-CAS stale reflog cleanup failure must roll back ref,
+    // remove newly appended reflog rows, and preserve original destination
+    // reflog, config, and metadata.
+    let dst2_reflog_before = read_reflog("dst2");
+    assert!(
+        !dst2_reflog_before.is_empty(),
+        "dst2 must have pre-existing reflog entries"
+    );
+    let dst2_meta_before = read_metadata("dst2");
+    let fail_cleanup_env = [
+        ("LIBRA_STORAGE_BACKEND", "redb"),
+        ("LIBRA_TEST", "1"),
+        ("LIBRA_TEST_BRANCH_COPY_FAIL", "stale-reflog-cleanup"),
+    ];
+    let out_cleanup_fail =
+        run_libra_command_with_env(&["branch", "-C", "topic", "dst2"], root, &fail_cleanup_env);
+    assert!(
+        !out_cleanup_fail.status.success(),
+        "Redb -C must fail when stale reflog cleanup fails"
+    );
+    let dst2_oid_after_fail = run_libra_command_with_env(&["rev-parse", "dst2"], root, &redb_env);
+    assert_cli_success(&dst2_oid_after_fail, "rev-parse dst2 after cleanup failure");
+    assert_eq!(
+        String::from_utf8_lossy(&dst2_oid_after_fail.stdout).trim(),
+        c1,
+        "Redb -C cleanup failure must revert dst2 ref to original commit"
+    );
+    assert_eq!(
+        read_reflog("dst2"),
+        dst2_reflog_before,
+        "Redb -C cleanup failure must preserve original dst2 reflog and drop appended rows"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(
+            &run_libra_command_with_env(&["config", "get", "branch.dst2.remote"], root, &redb_env)
+                .stdout
+        )
+        .trim(),
+        "upstream"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(
+            &run_libra_command_with_env(&["config", "get", "branch.dst2.keep"], root, &redb_env)
+                .stdout
+        )
+        .trim(),
+        "dst-only"
+    );
+    assert!(
+        !run_libra_command_with_env(&["config", "get", "branch.dst2.custom"], root, &redb_env)
+            .status
+            .success()
+    );
+    assert_eq!(read_metadata("dst2"), dst2_meta_before);
+
+    // Case 4: `-C` happy path on Redb replaces destination reflog/config/metadata cleanly.
+    let topic_reflog = read_reflog("topic");
+    assert_cli_success(
+        &run_libra_command_with_env(&["branch", "-C", "topic", "dst2"], root, &redb_env),
+        "Redb branch -C topic dst2 happy path",
+    );
+    let dst2_oid_after_ok = run_libra_command_with_env(&["rev-parse", "dst2"], root, &redb_env);
+    assert_cli_success(&dst2_oid_after_ok, "rev-parse dst2 after ok");
+    assert_eq!(
+        String::from_utf8_lossy(&dst2_oid_after_ok.stdout).trim(),
+        c2
+    );
+    let dst2_reflog_after_ok = read_reflog("dst2");
+    assert_eq!(
+        dst2_reflog_after_ok.len(),
+        topic_reflog.len() + 1,
+        "Redb -C happy path must prune stale dst2 reflogs and retain topic reflog + copy entry"
+    );
+    assert_eq!(
+        dst2_reflog_after_ok[0]["message"].as_str(),
+        Some("Branch: copied refs/heads/topic to refs/heads/dst2")
+    );
+    assert_eq!(
+        String::from_utf8_lossy(
+            &run_libra_command_with_env(&["config", "get", "branch.dst2.remote"], root, &redb_env)
+                .stdout
+        )
+        .trim(),
+        "origin"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(
+            &run_libra_command_with_env(&["config", "get", "branch.dst2.custom"], root, &redb_env)
+                .stdout
+        )
+        .trim(),
+        "src-val"
+    );
+    assert!(
+        !run_libra_command_with_env(&["config", "get", "branch.dst2.keep"], root, &redb_env)
+            .status
+            .success()
+    );
+}
+
+#[cfg(feature = "storage-redb")]
+#[test]
+fn redb_copy_rollback_preserves_concurrent_edits_and_reflog_history() {
+    let repo = tempdir().expect("create redb copy concurrency repo");
+    let root = repo.path();
+    let redb_env = [("LIBRA_STORAGE_BACKEND", "redb")];
+
+    assert_cli_success(
+        &run_libra_command_with_env(&["init"], root, &redb_env),
+        "init redb repo",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["config", "user.name", "Redb Tester"], root, &redb_env),
+        "config user.name",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["config", "user.email", "redb@example.com"],
+            root,
+            &redb_env,
+        ),
+        "config user.email",
+    );
+
+    fs::write(root.join("base.txt"), "base\n").expect("write base");
+    assert_cli_success(
+        &run_libra_command_with_env(&["add", "base.txt"], root, &redb_env),
+        "add base",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["commit", "-m", "c1", "--no-verify"], root, &redb_env),
+        "commit c1",
+    );
+    let c1_out = run_libra_command_with_env(&["rev-parse", "HEAD"], root, &redb_env);
+    assert_cli_success(&c1_out, "rev-parse c1");
+    let c1 = String::from_utf8_lossy(&c1_out.stdout).trim().to_string();
+
+    assert_cli_success(
+        &run_libra_command_with_env(&["branch", "--create-reflog", "topic"], root, &redb_env),
+        "branch topic",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["switch", "topic"], root, &redb_env),
+        "switch topic",
+    );
+    fs::write(root.join("topic.txt"), "topic\n").expect("write topic");
+    assert_cli_success(
+        &run_libra_command_with_env(&["add", "topic.txt"], root, &redb_env),
+        "add topic",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["commit", "-m", "c2", "--no-verify"], root, &redb_env),
+        "commit c2",
+    );
+    let c2_out = run_libra_command_with_env(&["rev-parse", "HEAD"], root, &redb_env);
+    assert_cli_success(&c2_out, "rev-parse c2");
+    let c2 = String::from_utf8_lossy(&c2_out.stdout).trim().to_string();
+
+    fs::write(root.join("extra.txt"), "extra\n").expect("write extra");
+    assert_cli_success(
+        &run_libra_command_with_env(&["add", "extra.txt"], root, &redb_env),
+        "add extra",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["commit", "-m", "c3", "--no-verify"], root, &redb_env),
+        "commit c3",
+    );
+    let c3_out = run_libra_command_with_env(&["rev-parse", "HEAD"], root, &redb_env);
+    assert_cli_success(&c3_out, "rev-parse c3");
+    let c3 = String::from_utf8_lossy(&c3_out.stdout).trim().to_string();
+
+    // Reset `topic` back to `c2` while keeping `c3` as a valid commit OID.
+    assert_cli_success(
+        &run_libra_command_with_env(&["reset", "--hard", &c2], root, &redb_env),
+        "reset topic to c2",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["switch", "main"], root, &redb_env),
+        "switch main",
+    );
+
+    let cfg_get = |key: &str| -> Option<String> {
+        let out = run_libra_command_with_env(&["config", "get", key], root, &redb_env);
+        if out.status.success() {
+            Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+        } else {
+            None
+        }
+    };
+
+    let meta_get = |branch: &str, key: &str| -> Option<String> {
+        let out = run_libra_command_with_env(
+            &["--json", "metadata", "list", "--branch", branch],
+            root,
+            &redb_env,
+        );
+        assert_cli_success(&out, &format!("metadata list {branch}"));
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&out.stdout).expect("parse metadata json");
+        parsed["data"]["entries"].as_array().and_then(|arr| {
+            arr.iter()
+                .find(|e| e["key"].as_str() == Some(key))
+                .and_then(|e| e["value"].as_str())
+                .map(str::to_string)
+        })
+    };
+
+    let read_reflog = |branch: &str| -> Vec<serde_json::Value> {
+        let out = run_libra_command_with_env(
+            &["--json", "reflog", "show", &format!("refs/heads/{branch}")],
+            root,
+            &redb_env,
+        );
+        assert_cli_success(&out, &format!("reflog show {branch}"));
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&out.stdout).expect("parse reflog json");
+        parsed["data"]["entries"]
+            .as_array()
+            .expect("entries array")
+            .clone()
+    };
+
+    // Seed source `topic` and destination branches `dst_cas`, `dst_post`, `dst_same_oid`.
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["config", "branch.topic.remote", "origin"],
+            root,
+            &redb_env,
+        ),
+        "config topic.remote",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["config", "branch.topic.custom", "src-val"],
+            root,
+            &redb_env,
+        ),
+        "config topic.custom",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["metadata", "set", "--branch", "topic", "owner", "alice"],
+            root,
+            &redb_env,
+        ),
+        "metadata topic.owner",
+    );
+    for dst_name in ["dst_cas", "dst_post", "dst_same_oid"] {
+        assert_cli_success(
+            &run_libra_command_with_env(&["branch", "--create-reflog", dst_name], root, &redb_env),
+            "create dst branch",
+        );
+        assert_cli_success(
+            &run_libra_command_with_env(
+                &["config", &format!("branch.{dst_name}.remote"), "upstream"],
+                root,
+                &redb_env,
+            ),
+            "config dst.remote",
+        );
+        assert_cli_success(
+            &run_libra_command_with_env(
+                &["config", &format!("branch.{dst_name}.keep"), "dst-only"],
+                root,
+                &redb_env,
+            ),
+            "config dst.keep",
+        );
+        assert_cli_success(
+            &run_libra_command_with_env(
+                &["metadata", "set", "--branch", dst_name, "owner", "bob"],
+                root,
+                &redb_env,
+            ),
+            "metadata dst.owner",
+        );
+        assert_cli_success(
+            &run_libra_command_with_env(
+                &["metadata", "set", "--branch", dst_name, "tier", "prod"],
+                root,
+                &redb_env,
+            ),
+            "metadata dst.tier",
+        );
+    }
+
+    // 1) Pre-CAS conflict with concurrent source + destination config & metadata edits:
+    // Ref CAS runs BEFORE config/metadata mutation, so neither source nor destination
+    // concurrent edits are ever overwritten.
+    let pre_cas_env = [
+        ("LIBRA_STORAGE_BACKEND", "redb"),
+        ("LIBRA_TEST", "1"),
+        ("LIBRA_TEST_BRANCH_COPY_RACE", "update-dest-before-cas"),
+        ("LIBRA_TEST_BRANCH_COPY_RACE_OID", c3.as_str()),
+        ("LIBRA_TEST_BRANCH_COPY_RACE_EDITS", "1"),
+    ];
+    let out_pre =
+        run_libra_command_with_env(&["branch", "-C", "topic", "dst_cas"], root, &pre_cas_env);
+    assert!(!out_pre.status.success(), "pre-CAS race must fail");
+    assert_eq!(
+        cfg_get("branch.topic.custom").as_deref(),
+        Some("src-concurrent")
+    );
+    assert_eq!(
+        cfg_get("branch.dst_cas.remote").as_deref(),
+        Some("dst-concurrent")
+    );
+    assert_eq!(
+        meta_get("topic", "owner").as_deref(),
+        Some("src-concurrent")
+    );
+    assert_eq!(
+        meta_get("dst_cas", "owner").as_deref(),
+        Some("dst-concurrent")
+    );
+
+    // Restore `topic` config/metadata for the next subcases.
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["config", "branch.topic.custom", "src-val"],
+            root,
+            &redb_env,
+        ),
+        "restore topic.custom",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["metadata", "set", "--branch", "topic", "owner", "alice"],
+            root,
+            &redb_env,
+        ),
+        "restore topic.owner",
+    );
+
+    // 2) Post-CAS stale-reflog cleanup failure with concurrent source edits,
+    // concurrent destination edits, AND a concurrent destination ref+reflog update:
+    // - Concurrent source config/metadata edits are untouched (copy rollback never touches source).
+    // - Concurrent destination config/metadata edits + newly added keys are preserved via CAS.
+    // - Unedited destination keys written by the failed copy ARE reverted.
+    // - Concurrent destination ref (`c3`) and its reflog entry are preserved (atomic ref+reflog CAS).
+    let post_cas_env = [
+        ("LIBRA_STORAGE_BACKEND", "redb"),
+        ("LIBRA_TEST", "1"),
+        ("LIBRA_TEST_BRANCH_COPY_POST_CAS_RACE", "ref-and-edits"),
+        ("LIBRA_TEST_BRANCH_COPY_POST_CAS_OID", c3.as_str()),
+        ("LIBRA_TEST_BRANCH_COPY_FAIL", "stale-reflog-cleanup"),
+    ];
+    let out_post =
+        run_libra_command_with_env(&["branch", "-C", "topic", "dst_post"], root, &post_cas_env);
+    assert!(
+        !out_post.status.success(),
+        "post-CAS cleanup failure must fail"
+    );
+
+    // Source concurrent edits preserved:
+    assert_eq!(
+        cfg_get("branch.topic.custom").as_deref(),
+        Some("src-post-cas")
+    );
+    assert_eq!(meta_get("topic", "owner").as_deref(), Some("src-post-cas"));
+
+    // Destination concurrent edits + newly added keys preserved:
+    assert_eq!(
+        cfg_get("branch.dst_post.remote").as_deref(),
+        Some("dst-post-cas")
+    );
+    assert_eq!(
+        cfg_get("branch.dst_post.extra").as_deref(),
+        Some("dst-extra-live")
+    );
+    assert_eq!(
+        meta_get("dst_post", "owner").as_deref(),
+        Some("dst-post-cas")
+    );
+    assert_eq!(
+        meta_get("dst_post", "extra").as_deref(),
+        Some("dst-extra-live")
+    );
+
+    // Unedited destination keys written/cleared by the failed copy were reverted:
+    assert_eq!(cfg_get("branch.dst_post.keep").as_deref(), Some("dst-only"));
+    assert_eq!(cfg_get("branch.dst_post.custom"), None);
+    assert_eq!(meta_get("dst_post", "tier").as_deref(), Some("prod"));
+
+    // Concurrent destination ref update and reflog row were preserved:
+    let dst_post_oid = run_libra_command_with_env(&["rev-parse", "dst_post"], root, &redb_env);
+    assert_cli_success(&dst_post_oid, "rev-parse dst_post");
+    assert_eq!(String::from_utf8_lossy(&dst_post_oid.stdout).trim(), c3);
+    let dst_post_reflog = read_reflog("dst_post");
+    assert!(
+        dst_post_reflog
+            .iter()
+            .any(|e| e["message"].as_str() == Some("concurrent post-cas branch update")),
+        "concurrent post-CAS reflog entry must never be deleted on rollback: {dst_post_reflog:?}"
+    );
+
+    // 3) Post-CAS stale-reflog cleanup failure with a concurrent SAME-OID reflog
+    // append: compensating ref CAS SUCCEEDS (reverts ref to `c1`), deletes ONLY
+    // the exact reflog IDs written by THIS copy, and preserves BOTH the original
+    // pre-copy reflog AND the concurrent same-OID reflog row!
+    let same_oid_before = read_reflog("dst_same_oid");
+    let same_oid_env = [
+        ("LIBRA_STORAGE_BACKEND", "redb"),
+        ("LIBRA_TEST", "1"),
+        ("LIBRA_TEST_BRANCH_COPY_POST_CAS_RACE", "same-oid-reflog"),
+        ("LIBRA_TEST_BRANCH_COPY_FAIL", "stale-reflog-cleanup"),
+    ];
+    let out_same_oid = run_libra_command_with_env(
+        &["branch", "-C", "topic", "dst_same_oid"],
+        root,
+        &same_oid_env,
+    );
+    assert!(
+        !out_same_oid.status.success(),
+        "same-oid cleanup failure must fail"
+    );
+    let dst_same_oid = run_libra_command_with_env(&["rev-parse", "dst_same_oid"], root, &redb_env);
+    assert_cli_success(&dst_same_oid, "rev-parse dst_same_oid");
+    assert_eq!(
+        String::from_utf8_lossy(&dst_same_oid.stdout).trim(),
+        c1,
+        "compensating ref CAS must revert dst_same_oid to original commit c1"
+    );
+    let same_oid_after = read_reflog("dst_same_oid");
+    assert_eq!(
+        same_oid_after.len(),
+        same_oid_before.len() + 1,
+        "rollback must delete ONLY exact copy reflog IDs, preserving original + concurrent rows: {same_oid_after:?}"
+    );
+    assert_eq!(
+        same_oid_after[0]["message"].as_str(),
+        Some("concurrent same-oid reflog entry"),
+        "concurrent same-oid reflog row must be preserved"
+    );
+    assert!(
+        !same_oid_after.iter().any(|e| {
+            e["message"]
+                .as_str()
+                .is_some_and(|m| m.starts_with("Branch: copied "))
+        }),
+        "failed copy's own reflog row must be removed"
+    );
+}
+
+#[cfg(feature = "storage-redb")]
+#[test]
+fn redb_copy_rollback_detects_aba_ref_update_and_preserves_reflog() {
+    let repo = tempdir().expect("create redb copy ABA repo");
+    let root = repo.path();
+    let redb_env = [("LIBRA_STORAGE_BACKEND", "redb")];
+
+    assert_cli_success(
+        &run_libra_command_with_env(&["init"], root, &redb_env),
+        "init redb repo",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["config", "user.name", "Redb Tester"], root, &redb_env),
+        "config user.name",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["config", "user.email", "redb@example.com"],
+            root,
+            &redb_env,
+        ),
+        "config user.email",
+    );
+
+    fs::write(root.join("base.txt"), "base\n").expect("write base");
+    assert_cli_success(
+        &run_libra_command_with_env(&["add", "base.txt"], root, &redb_env),
+        "add base",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["commit", "-m", "c1", "--no-verify"], root, &redb_env),
+        "commit c1",
+    );
+    let c1_out = run_libra_command_with_env(&["rev-parse", "HEAD"], root, &redb_env);
+    assert_cli_success(&c1_out, "rev-parse c1");
+    let c1 = String::from_utf8_lossy(&c1_out.stdout).trim().to_string();
+
+    assert_cli_success(
+        &run_libra_command_with_env(&["branch", "--create-reflog", "topic"], root, &redb_env),
+        "branch topic",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["switch", "topic"], root, &redb_env),
+        "switch topic",
+    );
+    fs::write(root.join("topic.txt"), "topic\n").expect("write topic");
+    assert_cli_success(
+        &run_libra_command_with_env(&["add", "topic.txt"], root, &redb_env),
+        "add topic",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["commit", "-m", "c2", "--no-verify"], root, &redb_env),
+        "commit c2",
+    );
+    let c2_out = run_libra_command_with_env(&["rev-parse", "HEAD"], root, &redb_env);
+    assert_cli_success(&c2_out, "rev-parse c2");
+    let c2 = String::from_utf8_lossy(&c2_out.stdout).trim().to_string();
+
+    fs::write(root.join("extra.txt"), "extra\n").expect("write extra");
+    assert_cli_success(
+        &run_libra_command_with_env(&["add", "extra.txt"], root, &redb_env),
+        "add extra",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["commit", "-m", "c3", "--no-verify"], root, &redb_env),
+        "commit c3",
+    );
+    let c3_out = run_libra_command_with_env(&["rev-parse", "HEAD"], root, &redb_env);
+    assert_cli_success(&c3_out, "rev-parse c3");
+    let c3 = String::from_utf8_lossy(&c3_out.stdout).trim().to_string();
+
+    assert_cli_success(
+        &run_libra_command_with_env(&["reset", "--hard", &c2], root, &redb_env),
+        "reset topic to c2",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["switch", "main"], root, &redb_env),
+        "switch main",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["branch", "--create-reflog", "dst_aba"], root, &redb_env),
+        "create dst_aba at c1",
+    );
+
+    // Concurrent ABA race: after Step 1 moves `dst_aba` from `c1` -> `c2`,
+    // a concurrent writer moves `dst_aba` `c2` -> `c3` and back `c3` -> `c2`
+    // before Step 4 fails. Compensation must detect the per-ref generation
+    // mismatch (ABA) and leave BOTH the ref (`c2`) AND its reflog rows intact.
+    let aba_env = [
+        ("LIBRA_STORAGE_BACKEND", "redb"),
+        ("LIBRA_TEST", "1"),
+        ("LIBRA_TEST_BRANCH_COPY_POST_CAS_RACE", "ref-aba"),
+        ("LIBRA_TEST_BRANCH_COPY_POST_CAS_OID", c3.as_str()),
+        ("LIBRA_TEST_BRANCH_COPY_FAIL", "stale-reflog-cleanup"),
+    ];
+    let out = run_libra_command_with_env(&["branch", "-C", "topic", "dst_aba"], root, &aba_env);
+    assert!(!out.status.success(), "post-CAS cleanup failure must fail");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("concurrent modification"),
+        "expected ABA rollback conflict to be surfaced in stderr, got: {stderr}"
+    );
+
+    let dst_oid_out = run_libra_command_with_env(&["rev-parse", "dst_aba"], root, &redb_env);
+    assert_cli_success(&dst_oid_out, "rev-parse dst_aba");
+    let dst_oid = String::from_utf8_lossy(&dst_oid_out.stdout)
+        .trim()
+        .to_string();
+    assert_ne!(
+        dst_oid, c1,
+        "ABA rollback must NOT clobber dst_aba back to c1"
+    );
+    assert_eq!(
+        dst_oid, c2,
+        "dst_aba must remain at the concurrent ABA target c2"
+    );
+
+    let reflog_out = run_libra_command_with_env(
+        &["--json", "reflog", "show", "refs/heads/dst_aba"],
+        root,
+        &redb_env,
+    );
+    assert_cli_success(&reflog_out, "reflog show dst_aba");
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&reflog_out.stdout).expect("parse reflog json");
+    let entries = parsed["data"]["entries"].as_array().expect("entries array");
+    assert!(
+        entries
+            .iter()
+            .any(|e| e["message"].as_str() == Some("concurrent aba move away")),
+        "concurrent ABA move-away reflog entry must be preserved: {entries:?}"
+    );
+    assert!(
+        entries
+            .iter()
+            .any(|e| e["message"].as_str() == Some("concurrent aba move back")),
+        "concurrent ABA move-back reflog entry must be preserved: {entries:?}"
+    );
+}
+
+#[cfg(feature = "storage-redb")]
+#[test]
+fn redb_copy_and_rollback_preserve_concurrent_type_only_metadata_edits() {
+    let repo = tempdir().expect("create redb metadata type-only concurrency repo");
+    let root = repo.path();
+    let redb_env = [("LIBRA_STORAGE_BACKEND", "redb")];
+
+    assert_cli_success(
+        &run_libra_command_with_env(&["init"], root, &redb_env),
+        "init redb repo",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["config", "user.name", "Redb Tester"], root, &redb_env),
+        "config user.name",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["config", "user.email", "redb@example.com"],
+            root,
+            &redb_env,
+        ),
+        "config user.email",
+    );
+
+    fs::write(root.join("base.txt"), "base\n").expect("write base");
+    assert_cli_success(
+        &run_libra_command_with_env(&["add", "base.txt"], root, &redb_env),
+        "add base",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["commit", "-m", "c1", "--no-verify"], root, &redb_env),
+        "commit c1",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["branch", "--create-reflog", "topic"], root, &redb_env),
+        "branch topic",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["switch", "topic"], root, &redb_env),
+        "switch topic",
+    );
+    fs::write(root.join("topic.txt"), "topic\n").expect("write topic");
+    assert_cli_success(
+        &run_libra_command_with_env(&["add", "topic.txt"], root, &redb_env),
+        "add topic",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["commit", "-m", "c2", "--no-verify"], root, &redb_env),
+        "commit c2",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["switch", "main"], root, &redb_env),
+        "switch main",
+    );
+
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["metadata", "set", "--branch", "topic", "owner", "alice"],
+            root,
+            &redb_env,
+        ),
+        "metadata topic.owner",
+    );
+
+    for dst_name in ["dst_copy_type", "dst_rb_type"] {
+        assert_cli_success(
+            &run_libra_command_with_env(&["branch", "--create-reflog", dst_name], root, &redb_env),
+            "create dst branch",
+        );
+        assert_cli_success(
+            &run_libra_command_with_env(
+                &["metadata", "set", "--branch", dst_name, "owner", "bob"],
+                root,
+                &redb_env,
+            ),
+            "metadata dst.owner",
+        );
+        assert_cli_success(
+            &run_libra_command_with_env(
+                &["metadata", "set", "--branch", dst_name, "tier", "prod"],
+                root,
+                &redb_env,
+            ),
+            "metadata dst.tier",
+        );
+    }
+
+    let meta_get_typed = |branch: &str, key: &str| -> Option<(String, String)> {
+        let out = run_libra_command_with_env(
+            &["--json", "metadata", "list", "--branch", branch],
+            root,
+            &redb_env,
+        );
+        assert_cli_success(&out, &format!("metadata list {branch}"));
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&out.stdout).expect("parse metadata json");
+        parsed["data"]["entries"].as_array().and_then(|arr| {
+            arr.iter()
+                .find(|e| e["key"].as_str() == Some(key))
+                .and_then(|e| {
+                    Some((
+                        e["value"].as_str()?.to_string(),
+                        e["value_type"].as_str()?.to_string(),
+                    ))
+                })
+        })
+    };
+
+    // 1) Concurrent type-only edits BEFORE Step 2 metadata CAS:
+    // `tier` changes ("prod", "text") -> ("prod", "json") (copy wants to delete it),
+    // `owner` changes ("bob", "text") -> ("bob", "json") (copy wants to overwrite it).
+    // Full `(value, value_type)` CAS must detect both type-only changes and leave
+    // BOTH keys untouched!
+    let pre_meta_env = [
+        ("LIBRA_STORAGE_BACKEND", "redb"),
+        ("LIBRA_TEST", "1"),
+        ("LIBRA_TEST_BRANCH_COPY_PRE_META_RACE", "type-only-edit"),
+    ];
+    let copy_out = run_libra_command_with_env(
+        &["branch", "-C", "topic", "dst_copy_type"],
+        root,
+        &pre_meta_env,
+    );
+    assert_cli_success(&copy_out, "branch -C topic dst_copy_type");
+    assert_eq!(
+        meta_get_typed("dst_copy_type", "tier"),
+        Some(("prod".to_string(), "json".to_string())),
+        "copy Step 2 deletion CAS must NOT delete a key whose value_type changed concurrently"
+    );
+    assert_eq!(
+        meta_get_typed("dst_copy_type", "owner"),
+        Some(("bob".to_string(), "json".to_string())),
+        "copy Step 2 upsert CAS must NOT overwrite a key whose value_type changed concurrently"
+    );
+
+    // 2) Concurrent type-only edit AFTER Step 2 writes `owner = ("alice", "text")`
+    // and BEFORE Step 4 fails and triggers rollback:
+    // `owner` changes ("alice", "text") -> ("alice", "json").
+    // Rollback's full `(value, value_type)` CAS must detect the conflict and
+    // preserve `("alice", "json")`, while reverting untouched `tier` back to
+    // `("prod", "text")`.
+    let post_meta_env = [
+        ("LIBRA_STORAGE_BACKEND", "redb"),
+        ("LIBRA_TEST", "1"),
+        (
+            "LIBRA_TEST_BRANCH_COPY_POST_CAS_RACE",
+            "meta-type-only-edit",
+        ),
+        ("LIBRA_TEST_BRANCH_COPY_FAIL", "stale-reflog-cleanup"),
+    ];
+    let rb_out = run_libra_command_with_env(
+        &["branch", "-C", "topic", "dst_rb_type"],
+        root,
+        &post_meta_env,
+    );
+    assert!(
+        !rb_out.status.success(),
+        "post-CAS cleanup failure must fail"
+    );
+    assert_eq!(
+        meta_get_typed("dst_rb_type", "owner"),
+        Some(("alice".to_string(), "json".to_string())),
+        "rollback CAS must NOT overwrite a key whose value_type changed concurrently"
+    );
+    assert_eq!(
+        meta_get_typed("dst_rb_type", "tier"),
+        Some(("prod".to_string(), "text".to_string())),
+        "rollback CAS must still restore untouched destination metadata keys"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// BR-13 (plan-20261117-branch.md / #692): `branch -c -f` / `--copy --force`
+// ---------------------------------------------------------------------------
+
+fn br13_copy_dir_recursive(src: &Path, dst: &Path) {
+    fs::create_dir_all(dst).expect("create target dir");
+    for entry in fs::read_dir(src).expect("read src dir") {
+        let entry = entry.expect("dir entry");
+        let ty = entry.file_type().expect("file type");
+        let dst_path = dst.join(entry.file_name());
+        if ty.is_dir() {
+            br13_copy_dir_recursive(&entry.path(), &dst_path);
+        } else {
+            fs::copy(entry.path(), dst_path).expect("copy file");
+        }
+    }
+}
+
+fn br13_setup_fixture() -> tempfile::TempDir {
+    let repo = tempdir().expect("create BR-13 fixture");
+    let root = repo.path();
+    init_repo_via_cli(root);
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Test User"], root),
+        "config user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "test@example.com"], root),
+        "config user.email",
+    );
+    fs::write(root.join("f.txt"), "c1\n").expect("write c1");
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], root), "add c1");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c1", "--no-verify"], root),
+        "commit c1",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "--create-reflog", "existing"], root),
+        "create existing at c1",
+    );
+    fs::write(root.join("f.txt"), "c2\n").expect("write c2");
+    assert_cli_success(&run_libra_command(&["add", "f.txt"], root), "add c2");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c2", "--no-verify"], root),
+        "commit c2",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "--create-reflog", "topic"], root),
+        "create topic at c2",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "branch.topic.remote", "origin"], root),
+        "set branch.topic.remote",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "branch.topic.merge", "refs/heads/topic"], root),
+        "set branch.topic.merge",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["metadata", "set", "--branch", "topic", "owner", "alice"],
+            root,
+        ),
+        "set topic metadata",
+    );
+    repo
+}
+
+#[cfg(not(feature = "storage-redb"))]
+#[allow(clippy::type_complexity)]
+fn br13_assert_sqlite_snap_equiv(lhs_root: &Path, rhs_root: &Path, label: &str) {
+    let lhs = br09_read_snap(lhs_root);
+    let rhs = br09_read_snap(rhs_root);
+    assert_eq!(lhs.reference, rhs.reference, "{label}: reference table");
+    assert_eq!(lhs.config_kv, rhs.config_kv, "{label}: config_kv table");
+    assert_eq!(lhs.config, rhs.config, "{label}: config table");
+    let strip_reflog_ts = |rows: &[(
+        String,
+        String,
+        String,
+        String,
+        String,
+        i64,
+        String,
+        String,
+        Option<String>,
+    )]| {
+        rows.iter()
+            .map(|r| {
+                (
+                    r.0.clone(),
+                    r.1.clone(),
+                    r.2.clone(),
+                    r.3.clone(),
+                    r.4.clone(),
+                    r.6.clone(),
+                    r.7.clone(),
+                    r.8.clone(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        strip_reflog_ts(&lhs.reflog),
+        strip_reflog_ts(&rhs.reflog),
+        "{label}: reflog table"
+    );
+    assert_eq!(
+        lhs.metadata_kv, rhs.metadata_kv,
+        "{label}: metadata_kv table"
+    );
+}
+
+fn br13_assert_cli_state_equiv(lhs_root: &Path, rhs_root: &Path, label: &str) {
+    let refs_l = run_libra_command(&["show-ref"], lhs_root);
+    let refs_r = run_libra_command(&["show-ref"], rhs_root);
+    assert_cli_success(&refs_l, "show-ref lhs");
+    assert_cli_success(&refs_r, "show-ref rhs");
+    assert_eq!(refs_l.stdout, refs_r.stdout, "{label}: show-ref");
+
+    let cfg_l = run_libra_command(&["config", "--list"], lhs_root);
+    let cfg_r = run_libra_command(&["config", "--list"], rhs_root);
+    assert_cli_success(&cfg_l, "config --list lhs");
+    assert_cli_success(&cfg_r, "config --list rhs");
+    assert_eq!(cfg_l.stdout, cfg_r.stdout, "{label}: config --list");
+
+    let meta_l = run_libra_command(
+        &["--json", "metadata", "list", "--branch", "existing"],
+        lhs_root,
+    );
+    let meta_r = run_libra_command(
+        &["--json", "metadata", "list", "--branch", "existing"],
+        rhs_root,
+    );
+    assert_cli_success(&meta_l, "metadata list lhs");
+    assert_cli_success(&meta_r, "metadata list rhs");
+    let ml: serde_json::Value = serde_json::from_slice(&meta_l.stdout).expect("meta lhs json");
+    let mr: serde_json::Value = serde_json::from_slice(&meta_r.stdout).expect("meta rhs json");
+    let extract_meta = |v: &serde_json::Value| -> Vec<(String, String, String)> {
+        v["data"]["entries"]
+            .as_array()
+            .expect("meta entries")
+            .iter()
+            .map(|e| {
+                (
+                    e["key"].as_str().unwrap_or("").to_string(),
+                    e["value"].as_str().unwrap_or("").to_string(),
+                    e["value_type"].as_str().unwrap_or("").to_string(),
+                )
+            })
+            .collect()
+    };
+    assert_eq!(extract_meta(&ml), extract_meta(&mr), "{label}: metadata");
+
+    let rl_l = run_libra_command(
+        &["--json", "reflog", "show", "refs/heads/existing"],
+        lhs_root,
+    );
+    let rl_r = run_libra_command(
+        &["--json", "reflog", "show", "refs/heads/existing"],
+        rhs_root,
+    );
+    assert_cli_success(&rl_l, "reflog lhs");
+    assert_cli_success(&rl_r, "reflog rhs");
+    let rjl: serde_json::Value = serde_json::from_slice(&rl_l.stdout).expect("reflog lhs json");
+    let rjr: serde_json::Value = serde_json::from_slice(&rl_r.stdout).expect("reflog rhs json");
+    let extract_rl = |v: &serde_json::Value| -> Vec<(String, String, String)> {
+        v["data"]["entries"]
+            .as_array()
+            .expect("reflog entries")
+            .iter()
+            .map(|e| {
+                (
+                    e["old_oid"].as_str().unwrap_or("").to_string(),
+                    e["new_oid"].as_str().unwrap_or("").to_string(),
+                    e["summary"].as_str().unwrap_or("").to_string(),
+                )
+            })
+            .collect()
+    };
+    assert_eq!(extract_rl(&rjl), extract_rl(&rjr), "{label}: reflog");
+}
+
+#[test]
+fn copy_with_force_flag() {
+    // AC1: `branch -c -f topic existing` == `branch -C topic existing` on byte-identical repo clone.
+    {
+        let tested = br13_setup_fixture();
+        let control = tempdir().expect("create AC1 control");
+        br13_copy_dir_recursive(tested.path(), control.path());
+
+        let out_tested =
+            run_libra_command(&["branch", "-c", "-f", "topic", "existing"], tested.path());
+        assert_cli_success(&out_tested, "AC1 branch -c -f topic existing");
+        let out_control = run_libra_command(&["branch", "-C", "topic", "existing"], control.path());
+        assert_cli_success(&out_control, "AC1 branch -C topic existing");
+
+        br13_assert_cli_state_equiv(tested.path(), control.path(), "AC1 -c -f vs -C");
+        #[cfg(not(feature = "storage-redb"))]
+        br13_assert_sqlite_snap_equiv(tested.path(), control.path(), "AC1 -c -f vs -C");
+    }
+
+    // AC2: `branch --copy --force topic existing` == `branch -C topic existing`.
+    {
+        let tested = br13_setup_fixture();
+        let control = tempdir().expect("create AC2 control");
+        br13_copy_dir_recursive(tested.path(), control.path());
+
+        let out_tested = run_libra_command(
+            &["branch", "--copy", "--force", "topic", "existing"],
+            tested.path(),
+        );
+        assert_cli_success(&out_tested, "AC2 branch --copy --force topic existing");
+        let out_control = run_libra_command(&["branch", "-C", "topic", "existing"], control.path());
+        assert_cli_success(&out_control, "AC2 branch -C topic existing");
+
+        br13_assert_cli_state_equiv(tested.path(), control.path(), "AC2 --copy --force vs -C");
+        #[cfg(not(feature = "storage-redb"))]
+        br13_assert_sqlite_snap_equiv(tested.path(), control.path(), "AC2 --copy --force vs -C");
+    }
+
+    // AC3 & AC4: `branch -f` == `branch`, and `branch --list -f` == `branch --list`.
+    {
+        let repo = br13_setup_fixture();
+        let bare = run_libra_command(&["branch"], repo.path());
+        assert_cli_success(&bare, "baseline branch");
+        let with_f = run_libra_command(&["branch", "-f"], repo.path());
+        assert_cli_success(&with_f, "AC3 branch -f");
+        assert_eq!(
+            with_f.stdout, bare.stdout,
+            "AC3 branch -f must match branch"
+        );
+
+        let list = run_libra_command(&["branch", "--list"], repo.path());
+        assert_cli_success(&list, "baseline branch --list");
+        let list_f = run_libra_command(&["branch", "--list", "-f"], repo.path());
+        assert_cli_success(&list_f, "AC4 branch --list -f");
+        assert_eq!(
+            list_f.stdout, list.stdout,
+            "AC4 branch --list -f must match branch --list"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// BR-29 (plan-20261117-branch.md / #684 5/9): `branch` `@{push}` name interpretation
+// ---------------------------------------------------------------------------
+
+fn br29_setup_push_fp() -> (tempfile::TempDir, tempfile::TempDir, tempfile::TempDir) {
+    let origin = tempdir().expect("origin");
+    let op = origin.path();
+    init_repo_via_cli(op);
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "T"], op),
+        "origin name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "t@e"], op),
+        "origin email",
+    );
+    fs::write(op.join("a.txt"), "base\n").expect("write base");
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], op), "origin add");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "origin main", "--no-verify"], op),
+        "origin main commit",
+    );
+    for (br, content) in [
+        ("topic", "origin topic\n"),
+        ("feature", "origin feature\n"),
+        ("published", "origin published\n"),
+    ] {
+        assert_cli_success(&run_libra_command(&["switch", "-c", br], op), br);
+        fs::write(op.join("a.txt"), content).expect("write branch file");
+        assert_cli_success(&run_libra_command(&["add", "a.txt"], op), "add");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", br, "--no-verify"], op),
+            br,
+        );
+        assert_cli_success(&run_libra_command(&["switch", "main"], op), "switch main");
+    }
+
+    let other = tempdir().expect("other");
+    let otp = other.path();
+    init_repo_via_cli(otp);
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "T"], otp),
+        "other name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "t@e"], otp),
+        "other email",
+    );
+    fs::write(otp.join("b.txt"), "other main\n").expect("write other");
+    assert_cli_success(&run_libra_command(&["add", "b.txt"], otp), "other add");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "other main", "--no-verify"], otp),
+        "other commit",
+    );
+
+    let local = tempdir().expect("local");
+    let lp = local.path();
+    init_repo_via_cli(lp);
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "T"], lp),
+        "local name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "t@e"], lp),
+        "local email",
+    );
+    fs::write(lp.join("l.txt"), "local c1\n").expect("write local c1");
+    assert_cli_success(&run_libra_command(&["add", "l.txt"], lp), "local add c1");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "local c1", "--no-verify"], lp),
+        "local c1",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "scratch"], lp),
+        "branch scratch",
+    );
+    assert_cli_success(&run_libra_command(&["branch", "up"], lp), "branch up");
+    assert_cli_success(&run_libra_command(&["branch", "topic"], lp), "branch topic");
+
+    fs::write(lp.join("l.txt"), "local c2\n").expect("write local c2");
+    assert_cli_success(&run_libra_command(&["add", "l.txt"], lp), "local add c2");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "local c2", "--no-verify"], lp),
+        "local c2",
+    );
+    assert_cli_success(&run_libra_command(&["branch", "two"], lp), "branch two");
+
+    assert_cli_success(
+        &run_libra_command(&["remote", "add", "origin", &op.to_string_lossy()], lp),
+        "add origin",
+    );
+    assert_cli_success(
+        &run_libra_command(&["remote", "add", "other", &otp.to_string_lossy()], lp),
+        "add other",
+    );
+    assert_cli_success(&run_libra_command(&["fetch", "origin"], lp), "fetch origin");
+    assert_cli_success(&run_libra_command(&["fetch", "other"], lp), "fetch other");
+
+    assert_cli_success(
+        &run_libra_command(&["config", "push.default", "upstream"], lp),
+        "set push.default=upstream",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "branch.main.remote", "origin"], lp),
+        "branch.main.remote=origin",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "branch.main.merge", "refs/heads/main"], lp),
+        "branch.main.merge=refs/heads/main",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "branch.topic.remote", "origin"], lp),
+        "branch.topic.remote=origin",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "branch.topic.merge", "refs/heads/topic"], lp),
+        "branch.topic.merge=refs/heads/topic",
+    );
+
+    (local, origin, other)
+}
+
+#[test]
+fn branch_push_name_interpretation() {
+    // AC5: `branch -f scratch @{push}` sets `scratch` to `refs/remotes/origin/main`.
+    {
+        let (local, _origin, _other) = br29_setup_push_fp();
+        let lp = local.path();
+        let expected = String::from_utf8_lossy(
+            &run_libra_command(&["rev-parse", "refs/remotes/origin/main"], lp).stdout,
+        )
+        .trim()
+        .to_string();
+        assert_cli_success(
+            &run_libra_command(&["branch", "-f", "scratch", "@{push}"], lp),
+            "AC5 branch -f scratch @{push}",
+        );
+        let actual =
+            String::from_utf8_lossy(&run_libra_command(&["rev-parse", "scratch"], lp).stdout)
+                .trim()
+                .to_string();
+        assert_eq!(actual, expected, "AC5 scratch must match origin/main");
+    }
+
+    // AC6: `branch --set-upstream-to=topic@{push}` sets `branch.main.merge=refs/heads/topic`.
+    {
+        let (local, _origin, _other) = br29_setup_push_fp();
+        let lp = local.path();
+        assert_cli_success(
+            &run_libra_command(&["branch", "--set-upstream-to=topic@{push}"], lp),
+            "AC6 branch --set-upstream-to=topic@{push}",
+        );
+        let merge = run_libra_command(&["config", "get", "branch.main.merge"], lp);
+        assert_cli_success(&merge, "get branch.main.merge");
+        assert_eq!(
+            String::from_utf8_lossy(&merge.stdout).trim(),
+            "refs/heads/topic",
+            "AC6 branch.main.merge must be refs/heads/topic"
+        );
+    }
+
+    // AC7: local upstream `up` (`branch.main.remote=.`, `merge=refs/heads/up`):
+    // `branch -f @{push} two` updates `up` to `two`'s commit ID.
+    {
+        let (local, _origin, _other) = br29_setup_push_fp();
+        let lp = local.path();
+        assert_cli_success(
+            &run_libra_command(&["config", "branch.main.remote", "."], lp),
+            "AC7 branch.main.remote=.",
+        );
+        assert_cli_success(
+            &run_libra_command(&["config", "branch.main.merge", "refs/heads/up"], lp),
+            "AC7 branch.main.merge=refs/heads/up",
+        );
+        let two_oid = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "two"], lp).stdout)
+            .trim()
+            .to_string();
+        assert_cli_success(
+            &run_libra_command(&["branch", "-f", "@{push}", "two"], lp),
+            "AC7 branch -f @{push} two",
+        );
+        let up_oid = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "up"], lp).stdout)
+            .trim()
+            .to_string();
+        assert_eq!(up_oid, two_oid, "AC7 up must point to two");
+    }
+
+    // AC8: remote tracking `@{push}` (`refs/remotes/origin/main`):
+    // `branch -f @{push} two` fails non-zero and leaves SNAP unchanged.
+    {
+        let (local, _origin, _other) = br29_setup_push_fp();
+        let lp = local.path();
+        let snap_before = br04_repo_snap(lp);
+        let out = run_libra_command(&["branch", "-f", "@{push}", "two"], lp);
+        assert!(
+            !out.status.success(),
+            "AC8 remote-tracking @{{push}} as local branch name must fail"
+        );
+        let snap_after = br04_repo_snap(lp);
+        assert_eq!(snap_after, snap_before, "AC8 SNAP must remain unchanged");
+    }
+}
+
+/// BR-14 (plan-20261117-branch.md / #693): `-i` short flag alias for
+/// `--ignore-case` in both `--list <pattern>` and default branch listing.
+#[test]
+fn short_ignore_case_flag() {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+
+    for name in ["a", "Alpha", "beta"] {
+        assert_cli_success(
+            &run_libra_command(&["branch", name], root),
+            &format!("create branch {name}"),
+        );
+    }
+
+    // AC1: `libra branch -i --list 'a*'` outputs `"  a\n  Alpha\n"`.
+    let filtered = run_libra_command(&["branch", "-i", "--list", "a*"], root);
+    assert_cli_success(&filtered, "AC1 branch -i --list 'a*'");
+    assert_eq!(
+        String::from_utf8_lossy(&filtered.stdout),
+        "  a\n  Alpha\n",
+        "AC1 stdout must match case-insensitive sorted listing"
+    );
+
+    // AC2: `libra branch -i` stdout is byte-identical to `libra branch --ignore-case`.
+    let short_out = run_libra_command(&["branch", "-i"], root);
+    assert_cli_success(&short_out, "AC2 branch -i");
+    let long_out = run_libra_command(&["branch", "--ignore-case"], root);
+    assert_cli_success(&long_out, "AC2 branch --ignore-case");
+    assert_eq!(
+        short_out.stdout, long_out.stdout,
+        "AC2 `branch -i` must be byte-identical to `branch --ignore-case`"
+    );
+}
+
+/// BR-15 (plan-20261117-branch.md / #694): `--show-current` stays silent
+/// (empty stdout and stderr, exit 0) on detached HEAD, while printing `<name>\n`
+/// on attached and unborn branches.
+#[test]
+fn show_current_detached_silent() {
+    // Repo A: committed repo on `main`, then detached HEAD.
+    let repo_a = create_committed_repo_via_cli();
+    let root_a = repo_a.path();
+
+    // AC3: attached branch `main` outputs `"main\n"`.
+    let attached = run_libra_command(&["branch", "--show-current"], root_a);
+    assert_cli_success(&attached, "AC3 branch --show-current on main");
+    assert_eq!(
+        String::from_utf8_lossy(&attached.stdout),
+        "main\n",
+        "AC3 attached stdout mismatch"
+    );
+
+    // Detach HEAD and verify precondition `rev-parse --abbrev-ref HEAD == HEAD`.
+    let head_oid =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], root_a).stdout)
+            .trim()
+            .to_string();
+    assert_cli_success(
+        &run_libra_command(&["switch", "--detach", &head_oid], root_a),
+        "detach HEAD",
+    );
+    let abbrev = run_libra_command(&["rev-parse", "--abbrev-ref", "HEAD"], root_a);
+    assert_cli_success(&abbrev, "precondition rev-parse --abbrev-ref HEAD");
+    assert_eq!(
+        String::from_utf8_lossy(&abbrev.stdout).trim(),
+        "HEAD",
+        "precondition: HEAD must be detached"
+    );
+
+    // AC1 & AC2: detached HEAD outputs empty stdout and empty stderr with exit 0.
+    let detached = run_libra_command(&["branch", "--show-current"], root_a);
+    assert_cli_success(&detached, "AC1/AC2 branch --show-current on detached HEAD");
+    assert!(
+        detached.stdout.is_empty(),
+        "AC1 expected empty stdout on detached HEAD, got: {:?}",
+        String::from_utf8_lossy(&detached.stdout)
+    );
+    assert!(
+        detached.stderr.is_empty(),
+        "AC2 expected empty stderr on detached HEAD, got: {:?}",
+        String::from_utf8_lossy(&detached.stderr)
+    );
+
+    // Repo B: unborn branch (`libra init` with no commits).
+    let repo_b = tempfile::tempdir().expect("tempdir for unborn repo");
+    assert_cli_success(
+        &run_libra_command(&["init"], repo_b.path()),
+        "init unborn repo",
+    );
+    // AC4: unborn `main` outputs `"main\n"`.
+    let unborn = run_libra_command(&["branch", "--show-current"], repo_b.path());
+    assert_cli_success(&unborn, "AC4 branch --show-current on unborn main");
+    assert_eq!(
+        String::from_utf8_lossy(&unborn.stdout),
+        "main\n",
+        "AC4 unborn stdout mismatch"
+    );
+}
+
+/// BR-16 (plan-20261117-branch.md / #695): repeatable `--merged` (union) and
+/// `--no-merged` (exclude reachable from any target).
+#[test]
+fn repeated_merged_filters() {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+
+    let commit_file = |file: &str, content: &str, msg: &str| {
+        std::fs::write(root.join(file), content).expect("write file");
+        assert_cli_success(&run_libra_command(&["add", file], root), "add");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", msg, "--no-verify"], root),
+            msg,
+        );
+    };
+
+    // main at root r.
+    // a1 = r -> x1, tipA = x1 -> x2.
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "a1", "main"], root),
+        "a1",
+    );
+    commit_file("a1.txt", "x1\n", "x1");
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "tipA", "a1"], root),
+        "tipA",
+    );
+    commit_file("a2.txt", "x2\n", "x2");
+
+    // b1 = r -> y1, tipB = y1 -> y2.
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "b1", "main"], root),
+        "b1",
+    );
+    commit_file("b1.txt", "y1\n", "y1");
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "tipB", "b1"], root),
+        "tipB",
+    );
+    commit_file("b2.txt", "y2\n", "y2");
+
+    // lone = r -> z1.
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "lone", "main"], root),
+        "lone",
+    );
+    commit_file("lone.txt", "z1\n", "z1");
+
+    assert_cli_success(&run_libra_command(&["switch", "main"], root), "switch main");
+
+    let parse_names = |stdout: &[u8]| -> std::collections::BTreeSet<String> {
+        String::from_utf8_lossy(stdout)
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| {
+                line.strip_prefix("* ")
+                    .or_else(|| line.strip_prefix("  "))
+                    .unwrap_or(line)
+                    .trim()
+                    .to_string()
+            })
+            .collect()
+    };
+
+    // AC1: `--merged tipA --merged tipB` yields `{main, a1, tipA, b1, tipB}`.
+    let merged = run_libra_command(&["branch", "--merged", "tipA", "--merged", "tipB"], root);
+    assert_cli_success(&merged, "AC1 branch --merged tipA --merged tipB");
+    let expected_merged: std::collections::BTreeSet<String> = ["main", "a1", "tipA", "b1", "tipB"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    assert_eq!(
+        parse_names(&merged.stdout),
+        expected_merged,
+        "AC1 repeated --merged must return union of merged branches"
+    );
+
+    // AC2: `--no-merged tipA --no-merged tipB` yields `{lone}`.
+    let no_merged = run_libra_command(
+        &["branch", "--no-merged", "tipA", "--no-merged", "tipB"],
+        root,
+    );
+    assert_cli_success(&no_merged, "AC2 branch --no-merged tipA --no-merged tipB");
+    let expected_no_merged: std::collections::BTreeSet<String> =
+        ["lone"].into_iter().map(String::from).collect();
+    assert_eq!(
+        parse_names(&no_merged.stdout),
+        expected_no_merged,
+        "AC2 repeated --no-merged must exclude branches merged into any target"
+    );
+}
+
+/// BR-17 (plan-20261117-branch.md / #696): `libra branch --forked <pattern>`
+/// (literal + wildcard, repeatable union, positional pattern narrowing,
+/// `--no-merged` + `--format`, and unknown literal branch rejection).
+#[test]
+fn forked_branch_listing() {
+    // Build remote `forked-upstream` with `main`, `one`, `two` all at `base`.
+    let upstream_remote = create_committed_repo_via_cli();
+    let up = upstream_remote.path();
+    assert_cli_success(&run_libra_command(&["branch", "one"], up), "remote one");
+    assert_cli_success(&run_libra_command(&["branch", "two"], up), "remote two");
+
+    // Build remote `forked-other` with branch `foreign`.
+    let other_remote = create_committed_repo_via_cli();
+    let op = other_remote.path();
+    std::fs::write(op.join("other.txt"), "foreign\n").expect("write other.txt");
+    assert_cli_success(&run_libra_command(&["add", "other.txt"], op), "add other");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "foreign commit", "--no-verify"], op),
+        "commit foreign",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "foreign"], op),
+        "remote foreign",
+    );
+
+    // Build local repository matching Git `t/t3200-branch.sh:1760-1791`:
+    // clone `forked-upstream` so `main` starts at `base` tracking `origin/main`,
+    // then fetch `other`.
+    let local_parent = tempfile::tempdir().expect("tempdir for local repo parent");
+    let lp = local_parent.path().join("local");
+    assert_cli_success(
+        &run_libra_command(
+            &["clone", &up.to_string_lossy(), &lp.to_string_lossy()],
+            local_parent.path(),
+        ),
+        "clone forked-upstream",
+    );
+    let lp = lp.as_path();
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Test User"], lp),
+        "config user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "test@example.com"], lp),
+        "config user.email",
+    );
+    assert_cli_success(
+        &run_libra_command(&["remote", "add", "other", &op.to_string_lossy()], lp),
+        "remote add other",
+    );
+    assert_cli_success(&run_libra_command(&["fetch", "other"], lp), "fetch other");
+
+    // Create `local-base` (untracked) and tracked branches.
+    assert_cli_success(
+        &run_libra_command(&["branch", "local-base", "main"], lp),
+        "create local-base",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "--track", "local-one", "origin/one"], lp),
+        "create local-one",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "--track", "local-two", "origin/two"], lp),
+        "create local-two",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "--track", "local-foreign", "other/foreign"], lp),
+        "create local-foreign",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "--track", "local-onbase", "local-base"], lp),
+        "create local-onbase",
+    );
+
+    // Advance `local-one` and `local-foreign` by one commit each.
+    assert_cli_success(
+        &run_libra_command(&["switch", "local-one"], lp),
+        "switch local-one",
+    );
+    std::fs::write(lp.join("one.txt"), "local one\n").expect("write one.txt");
+    assert_cli_success(&run_libra_command(&["add", "one.txt"], lp), "add one.txt");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "local one commit", "--no-verify"], lp),
+        "commit local-one",
+    );
+
+    assert_cli_success(
+        &run_libra_command(&["switch", "local-foreign"], lp),
+        "switch local-foreign",
+    );
+    std::fs::write(lp.join("foreign.txt"), "local foreign\n").expect("write foreign.txt");
+    assert_cli_success(
+        &run_libra_command(&["add", "foreign.txt"], lp),
+        "add foreign.txt",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "local foreign commit", "--no-verify"], lp),
+        "commit local-foreign",
+    );
+    assert_cli_success(&run_libra_command(&["switch", "main"], lp), "switch main");
+
+    // AC1: `libra branch --forked origin/one --format='%(refname:short)'` -> `local-one\n`.
+    let ac1 = run_libra_command(
+        &[
+            "branch",
+            "--forked",
+            "origin/one",
+            "--format=%(refname:short)",
+        ],
+        lp,
+    );
+    assert_cli_success(&ac1, "AC1 --forked origin/one");
+    assert_eq!(
+        String::from_utf8_lossy(&ac1.stdout),
+        "local-one\n",
+        "AC1 stdout mismatch"
+    );
+
+    // AC2: `--forked local-base --forked 'other/*'` -> `local-foreign\nlocal-onbase\n`.
+    let ac2 = run_libra_command(
+        &[
+            "branch",
+            "--forked",
+            "local-base",
+            "--forked",
+            "other/*",
+            "--format=%(refname:short)",
+        ],
+        lp,
+    );
+    assert_cli_success(&ac2, "AC2 repeated --forked union");
+    assert_eq!(
+        String::from_utf8_lossy(&ac2.stdout),
+        "local-foreign\nlocal-onbase\n",
+        "AC2 stdout mismatch"
+    );
+
+    // AC3: `--forked 'origin/*' --no-merged origin/one` -> `local-one\n`.
+    let ac3 = run_libra_command(
+        &[
+            "branch",
+            "--forked",
+            "origin/*",
+            "--no-merged",
+            "origin/one",
+            "--format=%(refname:short)",
+        ],
+        lp,
+    );
+    assert_cli_success(&ac3, "AC3 --forked + --no-merged + --format");
+    assert_eq!(
+        String::from_utf8_lossy(&ac3.stdout),
+        "local-one\n",
+        "AC3 stdout mismatch"
+    );
+
+    // AC4: `--forked 'origin/*' 'local-*'` -> `local-one\nlocal-two\n`.
+    let ac4 = run_libra_command(
+        &[
+            "branch",
+            "--forked",
+            "origin/*",
+            "local-*",
+            "--format=%(refname:short)",
+        ],
+        lp,
+    );
+    assert_cli_success(&ac4, "AC4 --forked with positional pattern narrowing");
+    assert_eq!(
+        String::from_utf8_lossy(&ac4.stdout),
+        "local-one\nlocal-two\n",
+        "AC4 stdout mismatch"
+    );
+
+    // AC5: `--forked nope` exits non-zero and stderr contains `not a valid branch or pattern`.
+    let ac5 = run_libra_command(&["branch", "--forked", "nope"], lp);
+    assert!(
+        !ac5.status.success(),
+        "AC5 --forked nope must fail, stdout={}",
+        String::from_utf8_lossy(&ac5.stdout)
+    );
+    let ac5_stderr = String::from_utf8_lossy(&ac5.stderr);
+    assert!(
+        ac5_stderr.contains("not a valid branch or pattern"),
+        "AC5 expected stderr to contain 'not a valid branch or pattern', got:\n{ac5_stderr}"
+    );
+}
+
+/// BR-18 (plan-20261117-branch.md / #699): `libra branch --sort=objecttype`
+/// and `--sort=-objecttype` break ties ascending by refname, and
+/// `--no-sort --sort=objecttype` clears configured `branch.sort=-refname`.
+#[test]
+fn sort_objecttype() {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+
+    for name in ["b", "a", "c"] {
+        assert_cli_success(
+            &run_libra_command(&["branch", name], root),
+            &format!("create branch {name}"),
+        );
+    }
+
+    // AC1: `--sort=objecttype --format='%(refname:short)'` -> `a\nb\nc\nmain\n`.
+    let ac1 = run_libra_command(
+        &["branch", "--sort=objecttype", "--format=%(refname:short)"],
+        root,
+    );
+    assert_cli_success(&ac1, "AC1 --sort=objecttype");
+    assert_eq!(
+        String::from_utf8_lossy(&ac1.stdout),
+        "a\nb\nc\nmain\n",
+        "AC1 stdout mismatch"
+    );
+
+    // AC2: `--sort=-objecttype --format='%(refname:short)'` -> `a\nb\nc\nmain\n`
+    // (ties still break ascending by refname even when primary is reversed).
+    let ac2 = run_libra_command(
+        &["branch", "--sort=-objecttype", "--format=%(refname:short)"],
+        root,
+    );
+    assert_cli_success(&ac2, "AC2 --sort=-objecttype");
+    assert_eq!(
+        String::from_utf8_lossy(&ac2.stdout),
+        "a\nb\nc\nmain\n",
+        "AC2 stdout mismatch"
+    );
+
+    // AC3: `branch.sort=-refname` and current branch `b`, then
+    // `--no-sort --sort=objecttype` -> `"  a\n* b\n  c\n  main\n"`.
+    assert_cli_success(
+        &run_libra_command(&["config", "branch.sort", "--", "-refname"], root),
+        "configure branch.sort=-refname",
+    );
+    assert_cli_success(&run_libra_command(&["switch", "b"], root), "switch b");
+
+    let ac3 = run_libra_command(&["branch", "--no-sort", "--sort=objecttype"], root);
+    assert_cli_success(&ac3, "AC3 --no-sort --sort=objecttype");
+    assert_eq!(
+        String::from_utf8_lossy(&ac3.stdout),
+        "  a\n* b\n  c\n  main\n",
+        "AC3 stdout mismatch"
+    );
+}
+
+/// BR-19 (plan-20261117-branch.md / #700 1/3): repeatable `--sort` multi-key
+/// priority (later key is primary, earlier key tie-breaks) and `--no-sort`
+/// clearing all prior keys.
+#[test]
+fn repeated_sort_keys() {
+    let repo = tempfile::tempdir().expect("tempdir");
+    let root = repo.path();
+    assert_cli_success(&run_libra_command(&["init"], root), "init");
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Test User"], root),
+        "config user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "test@example.com"], root),
+        "config user.email",
+    );
+
+    let commit_at = |file: &str, content: &str, msg: &str, date: &str| {
+        std::fs::write(root.join(file), content).expect("write commit file");
+        assert_cli_success(&run_libra_command(&["add", file], root), "add");
+        assert_cli_success(
+            &run_libra_command_with_env(
+                &["commit", "-m", msg, "--no-verify"],
+                root,
+                &[("GIT_COMMITTER_DATE", date), ("GIT_AUTHOR_DATE", date)],
+            ),
+            msg,
+        );
+    };
+
+    // Commit `one` at 2020-01-01 with branches `b1`, `a1`.
+    commit_at("one.txt", "one\n", "one", "2020-01-01T00:00:00Z");
+    assert_cli_success(&run_libra_command(&["branch", "b1"], root), "branch b1");
+    assert_cli_success(&run_libra_command(&["branch", "a1"], root), "branch a1");
+
+    // Commit `two` at 2021-01-01 (`main`) with branches `z2`, `y2`.
+    commit_at("two.txt", "two\n", "two", "2021-01-01T00:00:00Z");
+    assert_cli_success(&run_libra_command(&["branch", "z2"], root), "branch z2");
+    assert_cli_success(&run_libra_command(&["branch", "y2"], root), "branch y2");
+
+    // AC1: `--sort=-refname --sort=-committerdate` -> `z2\ny2\nmain\nb1\na1\n`.
+    let ac1 = run_libra_command(
+        &[
+            "branch",
+            "--sort=-refname",
+            "--sort=-committerdate",
+            "--format=%(refname:short)",
+        ],
+        root,
+    );
+    assert_cli_success(&ac1, "AC1 repeated --sort");
+    assert_eq!(
+        String::from_utf8_lossy(&ac1.stdout),
+        "z2\ny2\nmain\nb1\na1\n",
+        "AC1 stdout mismatch"
+    );
+
+    // AC2: `--sort=-refname --no-sort --sort=committerdate` matches `--sort=committerdate`.
+    let ac2 = run_libra_command(
+        &[
+            "branch",
+            "--sort=-refname",
+            "--no-sort",
+            "--sort=committerdate",
+            "--format=%(refname:short)",
+        ],
+        root,
+    );
+    assert_cli_success(&ac2, "AC2 --sort --no-sort --sort");
+    let ac2_ref = run_libra_command(
+        &[
+            "branch",
+            "--sort=committerdate",
+            "--format=%(refname:short)",
+        ],
+        root,
+    );
+    assert_cli_success(&ac2_ref, "AC2 reference --sort=committerdate");
+    assert_eq!(
+        ac2.stdout, ac2_ref.stdout,
+        "AC2 stdout must match reference"
+    );
+
+    // AC3: `--sort=-refname --no-sort` matches default refname order.
+    let ac3 = run_libra_command(
+        &[
+            "branch",
+            "--sort=-refname",
+            "--no-sort",
+            "--format=%(refname:short)",
+        ],
+        root,
+    );
+    assert_cli_success(&ac3, "AC3 --sort --no-sort");
+    let ac3_ref = run_libra_command(&["branch", "--format=%(refname:short)"], root);
+    assert_cli_success(&ac3_ref, "AC3 reference default order");
+    assert_eq!(ac3.stdout, ac3_ref.stdout, "AC3 stdout must match default");
+}
+
+/// BR-20 (plan-20261117-branch.md / #700 2/3): `libra branch --format` shares
+/// the `%(ahead-behind:<committish>)` atom engine with `for-each-ref`.
+#[test]
+fn format_ahead_behind_atom() {
+    let repo = tempfile::tempdir().expect("tempdir");
+    let root = repo.path();
+    assert_cli_success(&run_libra_command(&["init"], root), "init");
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Test User"], root),
+        "config user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "test@example.com"], root),
+        "config user.email",
+    );
+
+    let commit_file = |file: &str, content: &str, msg: &str| {
+        std::fs::write(root.join(file), content).expect("write file");
+        assert_cli_success(&run_libra_command(&["add", file], root), "add");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", msg, "--no-verify"], root),
+            msg,
+        );
+    };
+
+    // Fixture: main = c1 -> c2 -> c3; other = c1 -> o1.
+    commit_file("c1.txt", "c1\n", "c1");
+    assert_cli_success(
+        &run_libra_command(&["branch", "other"], root),
+        "branch other",
+    );
+    commit_file("c2.txt", "c2\n", "c2");
+    commit_file("c3.txt", "c3\n", "c3");
+    assert_cli_success(
+        &run_libra_command(&["switch", "other"], root),
+        "switch other",
+    );
+    commit_file("o1.txt", "o1\n", "o1");
+    assert_cli_success(&run_libra_command(&["switch", "main"], root), "switch main");
+
+    // AC2: `libra branch --format='%(refname:short) %(ahead-behind:other)'`
+    let ac2 = run_libra_command(
+        &["branch", "--format=%(refname:short) %(ahead-behind:other)"],
+        root,
+    );
+    assert_cli_success(&ac2, "AC2 branch --format ahead-behind");
+    assert_eq!(
+        String::from_utf8_lossy(&ac2.stdout),
+        "main 2 1\nother 0 0\n",
+        "AC2 stdout mismatch"
+    );
+}
+
+/// BR-21 (plan-20261117-branch.md / #701): `libra branch --format` emits the
+/// detached HEAD pseudo-entry first (`%(HEAD)`=`*`, `%(refname)` &
+/// `%(refname:short)`=`(HEAD detached at <7-hex>)` or `from` after moving),
+/// omits it when attached or with `-r`.
+#[test]
+fn format_includes_detached_head() {
+    let setup_repo = || -> (tempfile::TempDir, String) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        assert_cli_success(&run_libra_command(&["init"], root), "init");
+        assert_cli_success(
+            &run_libra_command(&["config", "user.name", "Test User"], root),
+            "config user.name",
+        );
+        assert_cli_success(
+            &run_libra_command(&["config", "user.email", "test@example.com"], root),
+            "config user.email",
+        );
+
+        std::fs::write(root.join("c1.txt"), "c1\n").expect("write c1");
+        assert_cli_success(&run_libra_command(&["add", "c1.txt"], root), "add c1");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "c1", "--no-verify"], root),
+            "commit c1",
+        );
+        let c1_out = run_libra_command(&["rev-parse", "HEAD"], root);
+        assert_cli_success(&c1_out, "rev-parse c1");
+        let c1 = String::from_utf8_lossy(&c1_out.stdout).trim().to_string();
+
+        assert_cli_success(&run_libra_command(&["branch", "side"], root), "branch side");
+
+        std::fs::write(root.join("c2.txt"), "c2\n").expect("write c2");
+        assert_cli_success(&run_libra_command(&["add", "c2.txt"], root), "add c2");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "c2", "--no-verify"], root),
+            "commit c2",
+        );
+        (dir, c1)
+    };
+
+    // Repo A: attached first (AC7), then detached at c1 (AC1–AC3, AC6, AC8).
+    let (repo_a, c1_a) = setup_repo();
+    let root_a = repo_a.path();
+    let short_a: String = c1_a.chars().take(7).collect();
+
+    // AC7: attached `main` has no pseudo-entry.
+    let attached = run_libra_command(
+        &["branch", "--format=%(HEAD)|%(refname)|%(refname:short)"],
+        root_a,
+    );
+    assert_cli_success(&attached, "AC7 attached branch --format");
+    let attached_stdout = String::from_utf8_lossy(&attached.stdout);
+    let attached_col2: Vec<&str> = attached_stdout
+        .lines()
+        .map(|l| l.split('|').nth(1).unwrap_or(""))
+        .collect();
+    assert_eq!(
+        attached_col2,
+        vec!["refs/heads/main", "refs/heads/side"],
+        "AC7 attached refname sequence mismatch"
+    );
+
+    // Detach at c1 (precondition: rev-parse --abbrev-ref HEAD == HEAD).
+    assert_cli_success(
+        &run_libra_command(&["switch", "--detach", &c1_a], root_a),
+        "switch --detach c1 (repo A)",
+    );
+    let pre_a = run_libra_command(&["rev-parse", "--abbrev-ref", "HEAD"], root_a);
+    assert_cli_success(&pre_a, "precondition rev-parse --abbrev-ref HEAD");
+    assert_eq!(
+        String::from_utf8_lossy(&pre_a.stdout).trim(),
+        "HEAD",
+        "precondition: repo A must be detached"
+    );
+
+    let out_a = run_libra_command(
+        &["branch", "--format=%(HEAD)|%(refname)|%(refname:short)"],
+        root_a,
+    );
+    assert_cli_success(&out_a, "AC1-AC3/AC6 repo A branch --format");
+    let stdout_a = String::from_utf8_lossy(&out_a.stdout);
+    let rows_a: Vec<Vec<&str>> = stdout_a
+        .lines()
+        .map(|line| line.split('|').collect())
+        .collect();
+    assert_eq!(rows_a.len(), 3, "repo A must emit 3 rows: {stdout_a}");
+    let expected_at = format!("(HEAD detached at {short_a})");
+    // AC1, AC2, AC3
+    assert_eq!(rows_a[0][0], "*", "AC1 first field must be '*'");
+    assert_eq!(rows_a[0][1], expected_at, "AC2 second field mismatch");
+    assert_eq!(rows_a[0][2], expected_at, "AC3 third field mismatch");
+    // AC6
+    let col2_a: Vec<&str> = rows_a.iter().map(|r| r[1]).collect();
+    assert_eq!(
+        col2_a,
+        vec![expected_at.as_str(), "refs/heads/main", "refs/heads/side"],
+        "AC6 refname sequence mismatch"
+    );
+
+    // AC8: `-r --format='%(refname)'` with no remote-tracking branches -> empty stdout.
+    let ac8 = run_libra_command(&["branch", "-r", "--format=%(refname)"], root_a);
+    assert_cli_success(&ac8, "AC8 branch -r --format");
+    assert!(
+        ac8.stdout.is_empty(),
+        "AC8 expected empty stdout on -r, got: {:?}",
+        String::from_utf8_lossy(&ac8.stdout)
+    );
+
+    // Repo B: detach at c1 then commit once -> `(HEAD detached from <s>)` (AC4, AC5).
+    let (repo_b, c1_b) = setup_repo();
+    let root_b = repo_b.path();
+    let short_b: String = c1_b.chars().take(7).collect();
+    assert_cli_success(
+        &run_libra_command(&["switch", "--detach", &c1_b], root_b),
+        "switch --detach c1 (repo B)",
+    );
+    std::fs::write(root_b.join("d.txt"), "detached move\n").expect("write d.txt");
+    assert_cli_success(&run_libra_command(&["add", "d.txt"], root_b), "add d.txt");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "detached commit", "--no-verify"], root_b),
+        "commit on detached HEAD",
+    );
+
+    let out_b = run_libra_command(
+        &["branch", "--format=%(HEAD)|%(refname)|%(refname:short)"],
+        root_b,
+    );
+    assert_cli_success(&out_b, "AC4-AC5 repo B branch --format");
+    let stdout_b = String::from_utf8_lossy(&out_b.stdout);
+    let first_b: Vec<&str> = stdout_b
+        .lines()
+        .next()
+        .expect("repo B first line")
+        .split('|')
+        .collect();
+    let expected_from = format!("(HEAD detached from {short_b})");
+    assert_eq!(first_b[0], "*", "repo B first field must be '*'");
+    assert_eq!(first_b[1], expected_from, "AC4 second field mismatch");
+    assert_eq!(first_b[2], expected_from, "AC5 third field mismatch");
+}
+
+/// Shared fixture for BR-22 (`branch -r -d`/`-D`): local repo + local-path
+/// remote `origin` with branches `feat` and `feat2`, fetched into `origin/*`,
+/// plus a same-named local branch `feat` carrying `branch.feat.description=keep`
+/// and a branch metadata entry.
+fn setup_br22_fixture(env: &[(&str, &str)]) -> tempfile::TempDir {
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let remote_dir = workspace.path().join("remote");
+    let local_dir = workspace.path().join("local");
+    std::fs::create_dir_all(&remote_dir).expect("mkdir remote");
+    std::fs::create_dir_all(&local_dir).expect("mkdir local");
+
+    let run_in = |dir: &std::path::Path, args: &[&str], label: &str| {
+        let out = run_libra_command_with_env(args, dir, env);
+        assert_cli_success(&out, label);
+    };
+
+    // Build remote repo with `main`, `feat`, `feat2`.
+    run_in(&remote_dir, &["init"], "init remote");
+    run_in(
+        &remote_dir,
+        &["config", "user.name", "Test User"],
+        "remote name",
+    );
+    run_in(
+        &remote_dir,
+        &["config", "user.email", "test@example.com"],
+        "remote email",
+    );
+    std::fs::write(remote_dir.join("base.txt"), "base\n").expect("write base");
+    run_in(&remote_dir, &["add", "base.txt"], "add base");
+    run_in(
+        &remote_dir,
+        &["commit", "-m", "base", "--no-verify"],
+        "commit base",
+    );
+
+    run_in(&remote_dir, &["switch", "-c", "feat"], "switch -c feat");
+    std::fs::write(remote_dir.join("feat.txt"), "feat\n").expect("write feat");
+    run_in(&remote_dir, &["add", "feat.txt"], "add feat");
+    run_in(
+        &remote_dir,
+        &["commit", "-m", "feat commit", "--no-verify"],
+        "commit feat",
+    );
+
+    run_in(&remote_dir, &["switch", "main"], "switch main");
+    run_in(&remote_dir, &["switch", "-c", "feat2"], "switch -c feat2");
+    std::fs::write(remote_dir.join("feat2.txt"), "feat2\n").expect("write feat2");
+    run_in(&remote_dir, &["add", "feat2.txt"], "add feat2");
+    run_in(
+        &remote_dir,
+        &["commit", "-m", "feat2 commit", "--no-verify"],
+        "commit feat2",
+    );
+    run_in(&remote_dir, &["switch", "main"], "switch back main");
+
+    // Build local repo, add remote `origin`, fetch, and create local `feat`
+    // with config & metadata that must stay untouched when deleting `origin/feat`.
+    run_in(&local_dir, &["init"], "init local");
+    run_in(
+        &local_dir,
+        &["config", "user.name", "Test User"],
+        "local name",
+    );
+    run_in(
+        &local_dir,
+        &["config", "user.email", "test@example.com"],
+        "local email",
+    );
+    std::fs::write(local_dir.join("local.txt"), "local\n").expect("write local");
+    run_in(&local_dir, &["add", "local.txt"], "add local");
+    run_in(
+        &local_dir,
+        &["commit", "-m", "local base", "--no-verify"],
+        "commit local",
+    );
+
+    let remote_str = remote_dir.to_str().expect("utf-8 remote path");
+    run_in(
+        &local_dir,
+        &["remote", "add", "origin", remote_str],
+        "remote add origin",
+    );
+    run_in(&local_dir, &["fetch", "origin"], "fetch origin");
+
+    run_in(&local_dir, &["branch", "feat"], "create local branch feat");
+    run_in(
+        &local_dir,
+        &["config", "branch.feat.description", "keep"],
+        "config branch.feat.description",
+    );
+    run_in(
+        &local_dir,
+        &["metadata", "set", "--branch", "feat", "owner", "keep-meta"],
+        "metadata set feat owner",
+    );
+
+    workspace
+}
+
+/// BR-22 (plan-20261117-branch.md / #866 1/2): `libra branch -r -d` / `-D`
+/// deletes `<remote>/<branch>` and its reflog without touching same-named local
+/// branch state, and rejects missing names and full `refs/remotes/...` names
+/// with zero side effects.
+#[test]
+fn delete_remote_tracking_branch() {
+    let ws = setup_br22_fixture(&[]);
+    let root = ws.path().join("local");
+
+    // Precondition: reflog row for `refs/remotes/origin/feat` exists (written by fetch).
+    let pre_reflog = run_libra_command(&["reflog", "show", "refs/remotes/origin/feat"], &root);
+    assert_cli_success(
+        &pre_reflog,
+        "precondition reflog show refs/remotes/origin/feat",
+    );
+    assert!(
+        !String::from_utf8_lossy(&pre_reflog.stdout)
+            .trim()
+            .is_empty(),
+        "precondition: refs/remotes/origin/feat reflog must be non-empty before delete"
+    );
+
+    #[cfg(not(feature = "storage-redb"))]
+    let snap_before_ac1 = {
+        let snap = br09_read_snap(&root);
+        assert!(
+            snap.reflog
+                .iter()
+                .any(|row| row.0 == "refs/remotes/origin/feat"),
+            "precondition: SNAP must contain reflog row for refs/remotes/origin/feat"
+        );
+        snap
+    };
+
+    // AC1: `libra branch -r -d origin/feat` prints `Deleted remote-tracking branch origin/feat (was <7-hex>).`
+    let ac1 = run_libra_command(&["branch", "-r", "-d", "origin/feat"], &root);
+    assert_cli_success(&ac1, "AC1 branch -r -d origin/feat");
+    let ac1_stdout = String::from_utf8_lossy(&ac1.stdout);
+    let line = ac1_stdout
+        .lines()
+        .find(|l| l.starts_with("Deleted remote-tracking branch origin/feat (was "))
+        .unwrap_or_else(|| panic!("AC1 missing expected deleted line in stdout:\n{ac1_stdout}"));
+    let prefix = "Deleted remote-tracking branch origin/feat (was ";
+    let suffix = ").";
+    let hex = line
+        .strip_prefix(prefix)
+        .and_then(|s| s.strip_suffix(suffix))
+        .unwrap_or_else(|| panic!("AC1 line format mismatch: {line}"));
+    assert_eq!(hex.len(), 7, "AC1 short oid must be 7 hex chars: {line}");
+    assert!(
+        hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+        "AC1 short oid must be lowercase hex: {line}"
+    );
+
+    // Verify via CLI on BOTH backends that remote ref & reflog are gone and local `feat` is intact.
+    assert!(
+        !run_libra_command(
+            &["rev-parse", "--verify", "refs/remotes/origin/feat"],
+            &root
+        )
+        .status
+        .success(),
+        "refs/remotes/origin/feat must be deleted"
+    );
+    let post_reflog = run_libra_command(&["reflog", "show", "refs/remotes/origin/feat"], &root);
+    assert!(
+        !post_reflog.status.success()
+            || String::from_utf8_lossy(&post_reflog.stdout)
+                .trim()
+                .is_empty(),
+        "refs/remotes/origin/feat reflog must be deleted"
+    );
+    assert_cli_success(
+        &run_libra_command(&["rev-parse", "--verify", "refs/heads/feat"], &root),
+        "local branch feat must remain intact",
+    );
+    let desc_out = run_libra_command(&["config", "--get", "branch.feat.description"], &root);
+    assert_cli_success(&desc_out, "branch.feat.description must remain intact");
+    assert_eq!(String::from_utf8_lossy(&desc_out.stdout).trim(), "keep");
+    let meta_out = run_libra_command(&["metadata", "get", "--branch", "feat", "owner"], &root);
+    assert_cli_success(&meta_out, "metadata feat owner must remain intact");
+    assert!(String::from_utf8_lossy(&meta_out.stdout).contains("keep-meta"));
+
+    // AC2: exact SQLite 5-table SNAP diff.
+    #[cfg(not(feature = "storage-redb"))]
+    {
+        let snap_after_ac1 = br09_read_snap(&root);
+        assert!(
+            !snap_after_ac1.reference.iter().any(|r| {
+                matches!(
+                    r.0.as_deref(),
+                    Some("feat") | Some("refs/remotes/origin/feat")
+                ) && r.3.as_deref() == Some("origin")
+            }),
+            "AC2 reference row for refs/remotes/origin/feat must be absent"
+        );
+        assert!(
+            !snap_after_ac1
+                .reflog
+                .iter()
+                .any(|r| r.0 == "refs/remotes/origin/feat"),
+            "AC2 reflog rows for refs/remotes/origin/feat must be absent"
+        );
+        let mut expected_before = snap_before_ac1.clone();
+        expected_before.reference.retain(|r| {
+            !(matches!(
+                r.0.as_deref(),
+                Some("feat") | Some("refs/remotes/origin/feat")
+            ) && r.3.as_deref() == Some("origin"))
+        });
+        expected_before
+            .reflog
+            .retain(|r| r.0 != "refs/remotes/origin/feat");
+        assert_eq!(
+            snap_after_ac1, expected_before,
+            "AC2 SNAP must differ ONLY by deleted reference & reflog rows"
+        );
+    }
+
+    // AC3: `libra branch -r -D origin/feat2` deletes origin/feat2.
+    let ac3 = run_libra_command(&["branch", "-r", "-D", "origin/feat2"], &root);
+    assert_cli_success(&ac3, "AC3 branch -r -D origin/feat2");
+    assert!(
+        !run_libra_command(
+            &["rev-parse", "--verify", "refs/remotes/origin/feat2"],
+            &root
+        )
+        .status
+        .success(),
+        "AC3 refs/remotes/origin/feat2 must be deleted"
+    );
+    #[cfg(not(feature = "storage-redb"))]
+    {
+        let snap_after_ac3 = br09_read_snap(&root);
+        assert!(
+            !snap_after_ac3.reference.iter().any(|r| {
+                matches!(
+                    r.0.as_deref(),
+                    Some("feat2") | Some("refs/remotes/origin/feat2")
+                ) && r.3.as_deref() == Some("origin")
+            }),
+            "AC3 reference table must not contain refs/remotes/origin/feat2"
+        );
+    }
+
+    // AC4 & AC5: missing `origin/nope` fails with exact message and unchanged SNAP.
+    #[cfg(not(feature = "storage-redb"))]
+    let snap_before_ac4 = br09_read_snap(&root);
+    let ac4 = run_libra_command(&["branch", "-r", "-d", "origin/nope"], &root);
+    assert!(!ac4.status.success(), "AC4 expected non-zero exit");
+    let ac4_stderr = String::from_utf8_lossy(&ac4.stderr);
+    assert!(
+        ac4_stderr.contains("remote-tracking branch 'origin/nope' not found"),
+        "AC4 stderr mismatch: {ac4_stderr}"
+    );
+    #[cfg(not(feature = "storage-redb"))]
+    {
+        let snap_after_ac4 = br09_read_snap(&root);
+        assert_eq!(
+            snap_after_ac4, snap_before_ac4,
+            "AC5 SNAP must be unchanged after missing remote delete"
+        );
+    }
+
+    // AC6: fresh fixture rejects full ref name `refs/remotes/origin/feat` with zero side effects.
+    let ws6 = setup_br22_fixture(&[]);
+    let root6 = ws6.path().join("local");
+    assert_cli_success(
+        &run_libra_command(
+            &["rev-parse", "--verify", "refs/remotes/origin/feat"],
+            &root6,
+        ),
+        "AC6 precondition: refs/remotes/origin/feat exists",
+    );
+    #[cfg(not(feature = "storage-redb"))]
+    let snap_before_ac6 = br09_read_snap(&root6);
+
+    let ac6 = run_libra_command(&["branch", "-r", "-d", "refs/remotes/origin/feat"], &root6);
+    assert!(!ac6.status.success(), "AC6 full ref name must be rejected");
+    let ac6_stderr = String::from_utf8_lossy(&ac6.stderr);
+    assert!(
+        ac6_stderr.contains("remote-tracking branch 'refs/remotes/origin/feat' not found"),
+        "AC6 stderr mismatch: {ac6_stderr}"
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["rev-parse", "--verify", "refs/remotes/origin/feat"],
+            &root6,
+        ),
+        "AC6 refs/remotes/origin/feat must remain intact after rejection",
+    );
+    #[cfg(not(feature = "storage-redb"))]
+    {
+        let snap_after_ac6 = br09_read_snap(&root6);
+        assert_eq!(
+            snap_after_ac6, snap_before_ac6,
+            "AC6 SNAP must be unchanged after full-name rejection"
+        );
+    }
+}
+
+/// BR-22 AC7 & AC8: fault injection on BOTH `BEFORE DELETE ON reference` and
+/// `BEFORE DELETE ON reflog` proves the remote-tracking branch and its reflog
+/// are deleted atomically inside a single transaction.
+#[cfg(feature = "storage-sqlite")]
+#[test]
+fn delete_remote_tracking_branch_rolls_back_midway_failure() {
+    use sea_orm::{ConnectionTrait, Database, Statement};
+
+    let env = [("LIBRA_STORAGE_BACKEND", "sqlite")];
+    let cases = [
+        (
+            "AC7",
+            "CREATE TRIGGER br_fi BEFORE DELETE ON reference WHEN OLD.name IN ('feat', 'refs/remotes/origin/feat') AND OLD.remote = 'origin' BEGIN SELECT RAISE(ABORT, 'br-fi'); END;",
+        ),
+        (
+            "AC8",
+            "CREATE TRIGGER br_fi BEFORE DELETE ON reflog WHEN OLD.ref_name = 'refs/remotes/origin/feat' BEGIN SELECT RAISE(ABORT, 'br-fi'); END;",
+        ),
+    ];
+
+    for (label, trigger_sql) in cases {
+        let ws = setup_br22_fixture(&env);
+        let root = ws.path().join("local");
+
+        let pre_snap = br09_read_snap(&root);
+        assert!(
+            pre_snap
+                .reflog
+                .iter()
+                .any(|row| row.0 == "refs/remotes/origin/feat"),
+            "{label} precondition: refs/remotes/origin/feat reflog row must exist"
+        );
+
+        let url = format!(
+            "sqlite://{}?mode=rw",
+            root.join(".libra").join("libra.db").display()
+        );
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let mut opts = sea_orm::ConnectOptions::new(url);
+            opts.sqlx_logging(false);
+            let db = Database::connect(opts).await.expect("connect sqlite");
+            db.execute_raw(Statement::from_string(
+                sea_orm::DatabaseBackend::Sqlite,
+                trigger_sql.to_string(),
+            ))
+            .await
+            .expect("install br_fi trigger");
+            db.close().await.ok();
+        });
+
+        let snap_before = br09_read_snap(&root);
+        let out = run_libra_command_with_env(&["branch", "-r", "-d", "origin/feat"], &root, &env);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{label} delete must fail under FI");
+        assert!(
+            stderr.contains("br-fi"),
+            "{label} stderr must contain 'br-fi': {stderr}"
+        );
+        let snap_after = br09_read_snap(&root);
+        assert_eq!(
+            snap_after, snap_before,
+            "{label} SNAP before and after failed delete must be identical"
+        );
+    }
+}
+
+/// BR-23 (plan-20261117-branch.md / #700 3/3): `--sort=[-]ahead-behind:<rev>`
+/// orders branches by `(ahead, behind)` tuple (breaking ties by earlier keys
+/// then ascending refname), keeps the detached HEAD pseudo-entry first, and
+/// rejects missing targets and empty specs with Git-matching diagnostics.
+#[test]
+fn sort_ahead_behind() {
+    let init_repo = || -> tempfile::TempDir {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        assert_cli_success(&run_libra_command(&["init"], root), "init");
+        assert_cli_success(
+            &run_libra_command(&["config", "user.name", "Test User"], root),
+            "config user.name",
+        );
+        assert_cli_success(
+            &run_libra_command(&["config", "user.email", "test@example.com"], root),
+            "config user.email",
+        );
+        dir
+    };
+    let commit_in = |root: &std::path::Path, file: &str, content: &str, msg: &str| {
+        std::fs::write(root.join(file), content).expect("write file");
+        assert_cli_success(&run_libra_command(&["add", file], root), "add");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", msg, "--no-verify"], root),
+            msg,
+        );
+    };
+
+    // Repo T (t3203#33 shape with detached HEAD at `h`).
+    let repo_t = init_repo();
+    let root_t = repo_t.path();
+    commit_in(root_t, "r.txt", "r\n", "r");
+    commit_in(root_t, "h.txt", "h\n", "h");
+    let h_out = run_libra_command(&["rev-parse", "HEAD"], root_t);
+    assert_cli_success(&h_out, "rev-parse h");
+    let h_oid = String::from_utf8_lossy(&h_out.stdout).trim().to_string();
+    let h_short: String = h_oid.chars().take(7).collect();
+
+    assert_cli_success(
+        &run_libra_command(&["branch", "ambiguous"], root_t),
+        "branch ambiguous",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "branch-two"], root_t),
+        "branch branch-two",
+    );
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "branch-one"], root_t),
+        "switch -c branch-one",
+    );
+    commit_in(root_t, "b1.txt", "b1\n", "b1");
+    assert_cli_success(
+        &run_libra_command(&["switch", "main"], root_t),
+        "switch main",
+    );
+    commit_in(root_t, "m1.txt", "m1\n", "m1");
+    assert_cli_success(
+        &run_libra_command(&["switch", "--detach", &h_oid], root_t),
+        "switch --detach h",
+    );
+    let pre_t = run_libra_command(&["rev-parse", "--abbrev-ref", "HEAD"], root_t);
+    assert_cli_success(&pre_t, "precondition repo T detached");
+    assert_eq!(String::from_utf8_lossy(&pre_t.stdout).trim(), "HEAD");
+
+    // AC1: ascending `--sort=refname --sort=ahead-behind:HEAD`.
+    let ac1 = run_libra_command(
+        &[
+            "branch",
+            "--format=%(refname) %(ahead-behind:HEAD)",
+            "--sort=refname",
+            "--sort=ahead-behind:HEAD",
+        ],
+        root_t,
+    );
+    assert_cli_success(&ac1, "AC1 repo T ascending");
+    assert_eq!(
+        String::from_utf8_lossy(&ac1.stdout),
+        format!(
+            "(HEAD detached at {h_short}) 0 0\n\
+             refs/heads/ambiguous 0 0\n\
+             refs/heads/branch-two 0 0\n\
+             refs/heads/branch-one 1 0\n\
+             refs/heads/main 1 0\n"
+        ),
+        "AC1 stdout mismatch"
+    );
+
+    // AC2: descending `--sort=refname --sort=-ahead-behind:HEAD`.
+    let ac2 = run_libra_command(
+        &[
+            "branch",
+            "--format=%(refname) %(ahead-behind:HEAD)",
+            "--sort=refname",
+            "--sort=-ahead-behind:HEAD",
+        ],
+        root_t,
+    );
+    assert_cli_success(&ac2, "AC2 repo T descending");
+    assert_eq!(
+        String::from_utf8_lossy(&ac2.stdout),
+        format!(
+            "(HEAD detached at {h_short}) 0 0\n\
+             refs/heads/branch-one 1 0\n\
+             refs/heads/main 1 0\n\
+             refs/heads/ambiguous 0 0\n\
+             refs/heads/branch-two 0 0\n"
+        ),
+        "AC2 stdout mismatch"
+    );
+
+    // Repo U: main = c1->c2->c3 (HEAD); a at c1 (0 2); b = c1->b1 (1 2); c = c3->c4 (1 0).
+    let repo_u = init_repo();
+    let root_u = repo_u.path();
+    commit_in(root_u, "c1.txt", "c1\n", "c1");
+    assert_cli_success(&run_libra_command(&["branch", "a"], root_u), "branch a");
+    assert_cli_success(&run_libra_command(&["branch", "b"], root_u), "branch b");
+    commit_in(root_u, "c2.txt", "c2\n", "c2");
+    commit_in(root_u, "c3.txt", "c3\n", "c3");
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "c"], root_u),
+        "switch -c c",
+    );
+    commit_in(root_u, "c4.txt", "c4\n", "c4");
+    assert_cli_success(&run_libra_command(&["switch", "b"], root_u), "switch b");
+    commit_in(root_u, "b1.txt", "b1\n", "b1");
+    assert_cli_success(
+        &run_libra_command(&["switch", "main"], root_u),
+        "switch main",
+    );
+
+    // AC3: ascending ahead then behind.
+    let ac3 = run_libra_command(
+        &[
+            "branch",
+            "--format=%(refname:short) %(ahead-behind:HEAD)",
+            "--sort=refname",
+            "--sort=ahead-behind:HEAD",
+        ],
+        root_u,
+    );
+    assert_cli_success(&ac3, "AC3 repo U ascending");
+    assert_eq!(
+        String::from_utf8_lossy(&ac3.stdout),
+        "main 0 0\na 0 2\nc 1 0\nb 1 2\n",
+        "AC3 stdout mismatch"
+    );
+
+    // AC4: descending ahead then behind.
+    let ac4 = run_libra_command(
+        &[
+            "branch",
+            "--format=%(refname:short) %(ahead-behind:HEAD)",
+            "--sort=refname",
+            "--sort=-ahead-behind:HEAD",
+        ],
+        root_u,
+    );
+    assert_cli_success(&ac4, "AC4 repo U descending");
+    assert_eq!(
+        String::from_utf8_lossy(&ac4.stdout),
+        "b 1 2\nc 1 0\na 0 2\nmain 0 0\n",
+        "AC4 stdout mismatch"
+    );
+
+    // AC5: missing target -> `failed to find 'nope'`.
+    let ac5 = run_libra_command(&["branch", "--sort=ahead-behind:nope"], root_u);
+    assert!(!ac5.status.success(), "AC5 expected non-zero exit");
+    let ac5_stderr = String::from_utf8_lossy(&ac5.stderr);
+    assert!(
+        ac5_stderr.contains("failed to find 'nope'"),
+        "AC5 stderr mismatch: {ac5_stderr}"
+    );
+
+    // AC6: missing committish -> `expected format: %(ahead-behind:<committish>)`.
+    let ac6 = run_libra_command(&["branch", "--sort=ahead-behind"], root_u);
+    assert!(!ac6.status.success(), "AC6 expected non-zero exit");
+    let ac6_stderr = String::from_utf8_lossy(&ac6.stderr);
+    assert!(
+        ac6_stderr.contains("expected format: %(ahead-behind:<committish>)"),
+        "AC6 stderr mismatch: {ac6_stderr}"
+    );
+}
+
+// issues/541 URM-01: branch -r fails closed on remote HEAD SELECT error with zero writes.
+#[cfg(feature = "storage-sqlite")]
+#[test]
+fn urm01_remote_head_select_failure() {
+    use std::fs;
+
+    use sea_orm::{ConnectionTrait, Database, Statement};
+
+    let repo = tempfile::tempdir().expect("tempdir");
+    let p = repo.path();
+    let env = [("LIBRA_STORAGE_BACKEND", "sqlite")];
+    assert_cli_success(
+        &run_libra_command_with_env(&["init", "--vault=false"], p, &env),
+        "init",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["config", "user.name", "A U Thor"], p, &env),
+        "name",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["config", "user.email", "a@b.c"], p, &env),
+        "email",
+    );
+    fs::write(p.join("a.txt"), "a\n").expect("write");
+    assert_cli_success(
+        &run_libra_command_with_env(&["add", "a.txt"], p, &env),
+        "add",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["commit", "-m", "c", "--no-verify"], p, &env),
+        "commit",
+    );
+    let oid = String::from_utf8_lossy(
+        &run_libra_command_with_env(&["rev-parse", "HEAD"], p, &env).stdout,
+    )
+    .trim()
+    .to_string();
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["remote", "add", "origin", "https://example.com/r.git"],
+            p,
+            &env,
+        ),
+        "remote add",
+    );
+
+    let url = format!(
+        "sqlite://{}?mode=rw",
+        p.join(".libra").join("libra.db").display()
+    );
+    let rt = tokio::runtime::Runtime::new().expect("runtime");
+    let snapshot = || {
+        let u = url.clone();
+        rt.block_on(async move {
+            let mut opts = sea_orm::ConnectOptions::new(u);
+            opts.sqlx_logging(false);
+            let db = Database::connect(opts).await.expect("connect");
+            let refs = db
+                .query_all_raw(Statement::from_string(
+                    sea_orm::DatabaseBackend::Sqlite,
+                    "SELECT id, COALESCE(name,''), kind, COALESCE(\"commit\",''), COALESCE(remote,'') \
+                     FROM reference_backing ORDER BY id"
+                        .to_string(),
+                ))
+                .await
+                .expect("query refs");
+            let logs = db
+                .query_all_raw(Statement::from_string(
+                    sea_orm::DatabaseBackend::Sqlite,
+                    "SELECT id, ref_name, old_oid, new_oid, action FROM reflog ORDER BY id"
+                        .to_string(),
+                ))
+                .await
+                .expect("query reflogs");
+            let refs_s: Vec<String> = refs
+                .into_iter()
+                .map(|r| {
+                    format!(
+                        "{}|{}|{}|{}|{}",
+                        r.try_get_by_index::<i64>(0).unwrap_or_default(),
+                        r.try_get_by_index::<String>(1).unwrap_or_default(),
+                        r.try_get_by_index::<String>(2).unwrap_or_default(),
+                        r.try_get_by_index::<String>(3).unwrap_or_default(),
+                        r.try_get_by_index::<String>(4).unwrap_or_default()
+                    )
+                })
+                .collect();
+            let logs_s: Vec<String> = logs
+                .into_iter()
+                .map(|r| {
+                    format!(
+                        "{}|{}|{}|{}|{}",
+                        r.try_get_by_index::<i64>(0).unwrap_or_default(),
+                        r.try_get_by_index::<String>(1).unwrap_or_default(),
+                        r.try_get_by_index::<String>(2).unwrap_or_default(),
+                        r.try_get_by_index::<String>(3).unwrap_or_default(),
+                        r.try_get_by_index::<String>(4).unwrap_or_default()
+                    )
+                })
+                .collect();
+            db.close().await.ok();
+            (refs_s, logs_s)
+        })
+    };
+
+    rt.block_on(async {
+        let mut opts = sea_orm::ConnectOptions::new(url.clone());
+        opts.sqlx_logging(false);
+        let db = Database::connect(opts).await.expect("connect");
+        for sql in [
+            format!(
+                "INSERT INTO reference (`name`, `kind`, `commit`, `remote`) VALUES ('refs/remotes/origin/main', 'Branch', '{oid}', 'origin')"
+            ),
+            "INSERT INTO reference (`name`, `kind`, `commit`, `remote`) VALUES ('main', 'Head', NULL, 'origin')".to_string(),
+            "ALTER TABLE reference RENAME TO reference_backing".to_string(),
+            "CREATE VIEW reference AS \
+             SELECT id, \
+               CASE WHEN kind = 'Head' AND remote IS NOT NULL \
+                 THEN CAST(abs(-9223372036854775808) AS TEXT) \
+                 ELSE name END AS name, \
+               kind, \"commit\", remote, worktree_id \
+             FROM reference_backing"
+                .to_string(),
+        ] {
+            db.execute_raw(Statement::from_string(sea_orm::DatabaseBackend::Sqlite, sql))
+                .await
+                .expect("exec fault setup sql");
+        }
+        db.close().await.ok();
+    });
+
+    let before = snapshot();
+    let list_out = run_libra_command_with_env(&["branch", "-r"], p, &env);
+    assert!(
+        !list_out.status.success(),
+        "branch -r must fail on remote HEAD SELECT error; stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&list_out.stdout),
+        String::from_utf8_lossy(&list_out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&list_out.stderr);
+    assert!(!stderr.contains("panicked"), "must not panic: {stderr}");
+    assert_eq!(
+        snapshot(),
+        before,
+        "branch -r SELECT error must write zero refs/reflogs"
+    );
+
+    let create_out = run_libra_command_with_env(
+        &["branch", "--track=direct", "new-from-origin", "origin"],
+        p,
+        &env,
+    );
+    assert!(
+        !create_out.status.success(),
+        "branch create from bare remote must fail on remote HEAD SELECT error"
+    );
+    assert!(
+        !String::from_utf8_lossy(&create_out.stderr).contains("panicked"),
+        "must not panic"
+    );
+    assert_eq!(
+        snapshot(),
+        before,
+        "branch create SELECT error must write zero refs/reflogs"
+    );
+}
+
+// =========================================================================
+// Issue #556 — SY-04: `branch -d` / `-D` deleting `refs/heads/*` symrefs
+// =========================================================================
+
+#[test]
+fn sy04_delete_dangling_symref_output() {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+
+    assert_cli_success(
+        &run_libra_command(
+            &["symbolic-ref", "refs/heads/dangling-symref", "nowhere"],
+            root,
+        ),
+        "seed dangling-symref",
+    );
+
+    let out = run_libra_command(&["branch", "-d", "dangling-symref"], root);
+    assert_cli_success(&out, "branch -d dangling-symref");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "Deleted branch dangling-symref (was nowhere).\n"
+    );
+
+    let after = run_libra_command(&["symbolic-ref", "refs/heads/dangling-symref"], root);
+    assert_eq!(after.status.code(), Some(128));
+}
+
+#[test]
+fn sy04_delete_self_symref_output() {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "symbolic-ref",
+                "refs/heads/self-reference",
+                "refs/heads/self-reference",
+            ],
+            root,
+        ),
+        "seed self-reference",
+    );
+
+    let out = run_libra_command(&["branch", "-d", "self-reference"], root);
+    assert_cli_success(&out, "branch -d self-reference");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "Deleted branch self-reference (was refs/heads/self-reference).\n"
+    );
+
+    let after = run_libra_command(
+        &["symbolic-ref", "--no-recurse", "refs/heads/self-reference"],
+        root,
+    );
+    assert_eq!(after.status.code(), Some(128));
+}
+
+#[test]
+fn sy04_delete_does_not_touch_target() {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+
+    assert_cli_success(
+        &run_libra_command(&["branch", "real-target"], root),
+        "create real-target branch",
+    );
+    let target_oid = String::from_utf8_lossy(
+        &run_libra_command(&["rev-parse", "refs/heads/real-target"], root).stdout,
+    )
+    .trim()
+    .to_string();
+
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "symbolic-ref",
+                "refs/heads/alias-branch",
+                "refs/heads/real-target",
+            ],
+            root,
+        ),
+        "seed alias-branch",
+    );
+
+    let del = run_libra_command(&["branch", "-d", "alias-branch"], root);
+    assert_cli_success(&del, "branch -d alias-branch");
+    assert_eq!(
+        String::from_utf8_lossy(&del.stdout),
+        "Deleted branch alias-branch (was refs/heads/real-target).\n"
+    );
+
+    // Target branch must remain completely intact at its original commit.
+    let target_after = run_libra_command(&["rev-parse", "refs/heads/real-target"], root);
+    assert_cli_success(&target_after, "real-target must still exist");
+    assert_eq!(
+        String::from_utf8_lossy(&target_after.stdout).trim(),
+        target_oid
+    );
+}
+
+#[test]
+fn sy04_force_delete_same_symbolic_path() {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+
+    assert_cli_success(
+        &run_libra_command(&["branch", "kept-target"], root),
+        "create kept-target",
+    );
+    let kept_oid = String::from_utf8_lossy(
+        &run_libra_command(&["rev-parse", "refs/heads/kept-target"], root).stdout,
+    )
+    .trim()
+    .to_string();
+
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "symbolic-ref",
+                "refs/heads/force-sym",
+                "refs/heads/kept-target",
+            ],
+            root,
+        ),
+        "seed force-sym",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["symbolic-ref", "refs/heads/force-dangling", "nowhere"],
+            root,
+        ),
+        "seed force-dangling",
+    );
+
+    let d1 = run_libra_command(&["branch", "-D", "force-sym"], root);
+    assert_cli_success(&d1, "branch -D force-sym");
+    assert_eq!(
+        String::from_utf8_lossy(&d1.stdout),
+        "Deleted branch force-sym (was refs/heads/kept-target).\n"
+    );
+
+    let d2 = run_libra_command(&["branch", "-D", "force-dangling"], root);
+    assert_cli_success(&d2, "branch -D force-dangling");
+    assert_eq!(
+        String::from_utf8_lossy(&d2.stdout),
+        "Deleted branch force-dangling (was nowhere).\n"
+    );
+
+    assert_eq!(
+        String::from_utf8_lossy(
+            &run_libra_command(&["rev-parse", "refs/heads/kept-target"], root).stdout
+        )
+        .trim(),
+        kept_oid
+    );
+}
+
+#[test]
+fn sy04_delete_fault_is_atomic_and_silent() {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+
+    assert_cli_success(
+        &run_libra_command(&["branch", "target-branch"], root),
+        "create target-branch",
+    );
+    let target_oid = String::from_utf8_lossy(
+        &run_libra_command(&["rev-parse", "refs/heads/target-branch"], root).stdout,
+    )
+    .trim()
+    .to_string();
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "symbolic-ref",
+                "refs/heads/fault-del",
+                "refs/heads/target-branch",
+            ],
+            root,
+        ),
+        "seed fault-del",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "branch.fault-del.dummy", "keep"], root),
+        "seed config",
+    );
+
+    let db_path = root.join(".libra").join("libra.db");
+    if db_path.exists() {
+        use sea_orm::{ConnectionTrait, Database, Statement};
+        let url = format!("sqlite://{}?mode=rw", db_path.display());
+
+        // Seed a reflog row on `refs/heads/fault-del` and inject a fault on
+        // `BEFORE DELETE ON reflog` so the outer write transaction MUST roll
+        // back the preceding `symbolic_reference` DELETE too!
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let mut opts = sea_orm::ConnectOptions::new(url.clone());
+            opts.sqlx_logging(false);
+            let db = Database::connect(opts).await.expect("connect sqlite");
+            db.execute_raw(Statement::from_string(
+                sea_orm::DatabaseBackend::Sqlite,
+                format!(
+                    "INSERT INTO reflog (ref_name, old_oid, new_oid, committer_name, committer_email, timestamp, action, message) \
+                     VALUES ('refs/heads/fault-del', '{target_oid}', '{target_oid}', 't', 't@t', 1700000000, 'branch', 'seed')"
+                ),
+            ))
+            .await
+            .expect("seed reflog row");
+            db.execute_raw(Statement::from_string(
+                sea_orm::DatabaseBackend::Sqlite,
+                "CREATE TRIGGER sy04_reflog_fault BEFORE DELETE ON reflog WHEN OLD.ref_name = 'refs/heads/fault-del' \
+                 BEGIN SELECT RAISE(ABORT, 'sy04-reflog-delete-fault'); END;"
+                    .to_string(),
+            ))
+            .await
+            .expect("install reflog delete fault trigger");
+            let _ = db.close().await;
+        });
+
+        let out = run_libra_command(&["branch", "-d", "fault-del"], root);
+        assert!(
+            !out.status.success(),
+            "branch -d must fail under reflog fault"
+        );
+        assert!(
+            !String::from_utf8_lossy(&out.stdout).contains("Deleted branch"),
+            "failed delete must not print Deleted branch, stdout={}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("sy04-reflog-delete-fault"),
+            "stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        // Drop trigger and verify ALL state rolled back atomically.
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let mut opts = sea_orm::ConnectOptions::new(url);
+            opts.sqlx_logging(false);
+            let db = Database::connect(opts).await.expect("connect sqlite");
+            db.execute_raw(Statement::from_string(
+                sea_orm::DatabaseBackend::Sqlite,
+                "DROP TRIGGER sy04_reflog_fault".to_string(),
+            ))
+            .await
+            .expect("drop fault trigger");
+            let row = db
+                .query_one_raw(Statement::from_string(
+                    sea_orm::DatabaseBackend::Sqlite,
+                    "SELECT COUNT(*) AS cnt FROM reflog WHERE ref_name = 'refs/heads/fault-del'"
+                        .to_string(),
+                ))
+                .await
+                .expect("count reflog")
+                .expect("count row");
+            let cnt: i64 = row.try_get("", "cnt").unwrap();
+            assert_eq!(cnt, 1, "reflog row must remain intact after rollback");
+            let _ = db.close().await;
+        });
+    } else {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let redb_dir = root.join(".libra").join("redb");
+            let git_redb = std::fs::read_dir(&redb_dir)
+                .expect("read redb dir")
+                .filter_map(Result::ok)
+                .map(|e| e.path())
+                .find(|p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with("git.") && n.ends_with(".redb"))
+                })
+                .expect("locate git.*.redb");
+            let orig_mode = std::fs::metadata(&git_redb).unwrap().permissions().mode();
+            std::fs::set_permissions(&git_redb, std::fs::Permissions::from_mode(0o444))
+                .expect("chmod 0444");
+            let out = run_libra_command(&["branch", "-d", "fault-del"], root);
+            std::fs::set_permissions(&git_redb, std::fs::Permissions::from_mode(orig_mode))
+                .expect("restore permissions");
+            assert!(!out.status.success());
+            assert!(!String::from_utf8_lossy(&out.stdout).contains("Deleted branch"));
+        }
+    }
+
+    // Symbolic ref, target branch, and config remain untouched.
+    assert_eq!(
+        String::from_utf8_lossy(
+            &run_libra_command(&["symbolic-ref", "refs/heads/fault-del"], root).stdout
+        ),
+        "refs/heads/target-branch\n"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(
+            &run_libra_command(&["rev-parse", "refs/heads/target-branch"], root).stdout
+        )
+        .trim(),
+        target_oid
+    );
+    assert_eq!(
+        String::from_utf8_lossy(
+            &run_libra_command(&["config", "get", "branch.fault-del.dummy"], root).stdout
+        )
+        .trim(),
+        "keep"
+    );
+}
+
+#[test]
+fn sy04_upstream_fixture_map() {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+
+    // TC-0228 chain: symbolic-ref -> branch -d -> exact output -> missing read.
+    assert_cli_success(
+        &run_libra_command(
+            &["symbolic-ref", "refs/heads/dangling-symref", "nowhere"],
+            root,
+        ),
+        "TC-0228 create",
+    );
+    let d1 = run_libra_command(&["branch", "-d", "dangling-symref"], root);
+    assert_cli_success(&d1, "TC-0228 branch -d");
+    assert_eq!(
+        String::from_utf8_lossy(&d1.stdout),
+        "Deleted branch dangling-symref (was nowhere).\n"
+    );
+    assert_eq!(
+        run_libra_command(&["symbolic-ref", "refs/heads/dangling-symref"], root)
+            .status
+            .code(),
+        Some(128)
+    );
+
+    // TC-0229 chain: self-reference -> branch -d -> exact output -> missing read.
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "symbolic-ref",
+                "refs/heads/self-reference",
+                "refs/heads/self-reference",
+            ],
+            root,
+        ),
+        "TC-0229 create",
+    );
+    let d2 = run_libra_command(&["branch", "-d", "self-reference"], root);
+    assert_cli_success(&d2, "TC-0229 branch -d");
+    assert_eq!(
+        String::from_utf8_lossy(&d2.stdout),
+        "Deleted branch self-reference (was refs/heads/self-reference).\n"
+    );
+    assert_eq!(
+        run_libra_command(
+            &["symbolic-ref", "--no-recurse", "refs/heads/self-reference"],
+            root
+        )
+        .status
+        .code(),
+        Some(128)
+    );
+}
+
+// =========================================================================
+// Issue #556 — SY-05: `branch -m` symref source rejection & destination replace
+// =========================================================================
+
+#[test]
+fn sy05_rename_source_symref_rejected() {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+
+    assert_cli_success(
+        &run_libra_command(
+            &["symbolic-ref", "refs/heads/topic", "refs/heads/main"],
+            root,
+        ),
+        "seed topic symref",
+    );
+
+    let out = run_libra_command(&["branch", "-m", "topic", "new-topic"], root);
+    assert_eq!(out.status.code(), Some(128), "must exit 128");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains(
+            "error: refname refs/heads/topic is a symbolic ref, renaming it is not supported"
+        ),
+        "unexpected stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("fatal: branch rename failed"),
+        "expected fatal: branch rename failed, stderr: {stderr}"
+    );
+}
+
+#[test]
+fn sy05_rename_source_rejection_zero_write() {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+    let main_oid =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "refs/heads/main"], root).stdout)
+            .trim()
+            .to_string();
+
+    assert_cli_success(
+        &run_libra_command(
+            &["symbolic-ref", "refs/heads/topic", "refs/heads/main"],
+            root,
+        ),
+        "seed topic symref",
+    );
+
+    let out = run_libra_command(&["branch", "-m", "topic", "new-topic"], root);
+    assert_eq!(out.status.code(), Some(128));
+
+    // Source symref unchanged, destination does not exist, main unchanged.
+    assert_eq!(
+        String::from_utf8_lossy(
+            &run_libra_command(&["symbolic-ref", "refs/heads/topic"], root).stdout
+        ),
+        "refs/heads/main\n"
+    );
+    assert!(
+        !run_libra_command(&["rev-parse", "--verify", "refs/heads/new-topic"], root)
+            .status
+            .success()
+    );
+    assert_eq!(
+        run_libra_command(&["symbolic-ref", "refs/heads/new-topic"], root)
+            .status
+            .code(),
+        Some(128)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "refs/heads/main"], root).stdout)
+            .trim(),
+        main_oid
+    );
+}
+
+#[test]
+fn sy05_rename_self_source_rejected() {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+
+    assert_cli_success(
+        &run_libra_command(
+            &["symbolic-ref", "refs/heads/self-ref", "refs/heads/self-ref"],
+            root,
+        ),
+        "seed self-ref",
+    );
+
+    let out = run_libra_command(&["branch", "-m", "self-ref", "renamed-self"], root);
+    assert_eq!(out.status.code(), Some(128));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains(
+            "error: refname refs/heads/self-ref is a symbolic ref, renaming it is not supported"
+        ),
+        "stderr={stderr}"
+    );
+    assert!(stderr.contains("fatal: branch rename failed"));
+
+    // Self-ref row still intact via `--no-recurse`.
+    assert_eq!(
+        String::from_utf8_lossy(
+            &run_libra_command(
+                &["symbolic-ref", "--no-recurse", "refs/heads/self-ref"],
+                root
+            )
+            .stdout
+        ),
+        "refs/heads/self-ref\n"
+    );
+}
+
+#[test]
+fn sy05_rename_direct_to_symref_destination() {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+
+    assert_cli_success(
+        &run_libra_command(&["branch", "--create-reflog", "m"], root),
+        "create branch m",
+    );
+    let m_oid =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "refs/heads/m"], root).stdout)
+            .trim()
+            .to_string();
+
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "symbolic-ref",
+                "refs/heads/broken_symref",
+                "refs/heads/i_am_broken",
+            ],
+            root,
+        ),
+        "seed broken_symref",
+    );
+
+    let out = run_libra_command(&["branch", "-m", "m", "broken_symref"], root);
+    assert_cli_success(&out, "branch -m m broken_symref");
+
+    // Source `m` is gone, destination `broken_symref` is a direct branch at `m`'s commit,
+    // and `refs/heads/broken_symref` is no longer a symbolic ref.
+    assert!(
+        !run_libra_command(&["rev-parse", "--verify", "refs/heads/m"], root)
+            .status
+            .success()
+    );
+    let dst_oid = run_libra_command(&["rev-parse", "refs/heads/broken_symref"], root);
+    assert_cli_success(&dst_oid, "broken_symref must now resolve as direct branch");
+    assert_eq!(String::from_utf8_lossy(&dst_oid.stdout).trim(), m_oid);
+    assert_eq!(
+        run_libra_command(&["symbolic-ref", "refs/heads/broken_symref"], root)
+            .status
+            .code(),
+        Some(128)
+    );
+}
+
+#[test]
+fn sy05_rename_moves_destination_reflog() {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+
+    assert_cli_success(
+        &run_libra_command(&["branch", "--create-reflog", "m"], root),
+        "create branch m with reflog",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "symbolic-ref",
+                "refs/heads/broken_symref",
+                "refs/heads/i_am_broken",
+            ],
+            root,
+        ),
+        "seed broken_symref",
+    );
+
+    assert_cli_success(
+        &run_libra_command(&["branch", "-m", "m", "broken_symref"], root),
+        "branch -m m broken_symref",
+    );
+
+    assert_cli_success(
+        &run_libra_command(&["reflog", "exists", "refs/heads/broken_symref"], root),
+        "reflog exists refs/heads/broken_symref",
+    );
+    let show = run_libra_command(
+        &["--json", "reflog", "show", "refs/heads/broken_symref"],
+        root,
+    );
+    assert_cli_success(&show, "reflog show broken_symref");
+    let json = parse_json_stdout(&show);
+    let entries = json["data"]["entries"].as_array().expect("entries array");
+    assert!(!entries.is_empty(), "destination reflog must have entries");
+    assert_eq!(
+        entries[0]["message"].as_str(),
+        Some("Branch: renamed refs/heads/m to refs/heads/broken_symref")
+    );
+
+    // Old source reflog no longer exists.
+    let old_exists = run_libra_command(&["reflog", "exists", "refs/heads/m"], root);
+    assert!(
+        !old_exists.status.success(),
+        "source reflog refs/heads/m must no longer exist"
+    );
+}
+
+#[test]
+fn sy05_rename_does_not_move_to_dangling_target() {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+
+    assert_cli_success(
+        &run_libra_command(&["branch", "--create-reflog", "m"], root),
+        "create branch m",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "symbolic-ref",
+                "refs/heads/broken_symref",
+                "refs/heads/i_am_broken",
+            ],
+            root,
+        ),
+        "seed broken_symref",
+    );
+
+    assert_cli_success(
+        &run_libra_command(&["branch", "-m", "m", "broken_symref"], root),
+        "branch -m m broken_symref",
+    );
+
+    assert!(
+        !run_libra_command(&["reflog", "exists", "refs/heads/i_am_broken"], root)
+            .status
+            .success(),
+        "dangling target reflog must NOT exist"
+    );
+    assert!(
+        !run_libra_command(&["rev-parse", "--verify", "refs/heads/i_am_broken"], root)
+            .status
+            .success(),
+        "dangling target branch must NOT exist"
+    );
+}
+
+#[test]
+fn sy05_rename_fault_rolls_back_all_state() {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+
+    assert_cli_success(
+        &run_libra_command(&["branch", "--create-reflog", "m"], root),
+        "create branch m",
+    );
+    let m_oid =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "refs/heads/m"], root).stdout)
+            .trim()
+            .to_string();
+    assert_cli_success(
+        &run_libra_command(&["config", "branch.m.custom", "keep-me"], root),
+        "set branch.m.custom",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["metadata", "set", "--branch", "m", "owner", "alice"],
+            root,
+        ),
+        "set branch metadata",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "symbolic-ref",
+                "refs/heads/broken_symref",
+                "refs/heads/i_am_broken",
+            ],
+            root,
+        ),
+        "seed broken_symref",
+    );
+
+    let assert_all_intact = |label: &str| {
+        assert_eq!(
+            String::from_utf8_lossy(
+                &run_libra_command(&["rev-parse", "refs/heads/m"], root).stdout
+            )
+            .trim(),
+            m_oid,
+            "{label}: source branch m must remain intact"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(
+                &run_libra_command(&["symbolic-ref", "refs/heads/broken_symref"], root).stdout
+            ),
+            "refs/heads/i_am_broken\n",
+            "{label}: destination symref must remain intact"
+        );
+        assert_cli_success(
+            &run_libra_command(&["reflog", "exists", "refs/heads/m"], root),
+            &format!("{label}: source reflog must remain"),
+        );
+        assert!(
+            !run_libra_command(&["reflog", "exists", "refs/heads/broken_symref"], root)
+                .status
+                .success(),
+            "{label}: destination reflog must not exist"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(
+                &run_libra_command(&["config", "get", "branch.m.custom"], root).stdout
+            )
+            .trim(),
+            "keep-me",
+            "{label}: source config must remain"
+        );
+        assert!(
+            !run_libra_command(&["config", "get", "branch.broken_symref.custom"], root)
+                .status
+                .success(),
+            "{label}: destination config must not exist"
+        );
+        let meta = run_libra_command(&["metadata", "get", "--branch", "m", "owner"], root);
+        assert_cli_success(&meta, &format!("{label}: source metadata must remain"));
+        assert_eq!(String::from_utf8_lossy(&meta.stdout).trim(), "alice");
+    };
+
+    // Fault point 1 (both SQLite & Redb): built-in pre-commit failpoint.
+    let fail_env = [
+        ("LIBRA_TEST", "1"),
+        ("LIBRA_TEST_BRANCH_RENAME_FAIL", "before-commit"),
+    ];
+    let pre_commit_fail =
+        run_libra_command_with_env(&["branch", "-m", "m", "broken_symref"], root, &fail_env);
+    assert!(
+        !pre_commit_fail.status.success(),
+        "before-commit failpoint must fail"
+    );
+    assert_all_intact("before-commit");
+
+    // Fault points 2–6 (SQLite triggers on symbolic_reference delete, reference
+    // insert, reference delete, reflog insert, and metadata_kv update).
+    let db_path = root.join(".libra").join("libra.db");
+    if db_path.exists() {
+        use sea_orm::{ConnectionTrait, Database, Statement};
+        let url = format!("sqlite://{}?mode=rw", db_path.display());
+        let trigger_cases = [
+            (
+                "symref-delete",
+                "CREATE TRIGGER sy05_fi BEFORE DELETE ON symbolic_reference WHEN OLD.name = 'refs/heads/broken_symref' BEGIN SELECT RAISE(ABORT, 'sy05-fi-symdel'); END;",
+            ),
+            (
+                "branch-insert",
+                "CREATE TRIGGER sy05_fi BEFORE INSERT ON reference WHEN NEW.kind = 'Branch' AND NEW.name = 'broken_symref' BEGIN SELECT RAISE(ABORT, 'sy05-fi-brins'); END;",
+            ),
+            (
+                "metadata-update",
+                "CREATE TRIGGER sy05_fi BEFORE UPDATE ON metadata_kv WHEN NEW.target_id = 'broken_symref' BEGIN SELECT RAISE(ABORT, 'sy05-fi-meta'); END;",
+            ),
+            (
+                "reflog-insert",
+                "CREATE TRIGGER sy05_fi BEFORE INSERT ON reflog WHEN NEW.ref_name = 'refs/heads/broken_symref' BEGIN SELECT RAISE(ABORT, 'sy05-fi-reflog'); END;",
+            ),
+            (
+                "branch-delete",
+                "CREATE TRIGGER sy05_fi BEFORE DELETE ON reference WHEN OLD.kind = 'Branch' AND OLD.name = 'm' BEGIN SELECT RAISE(ABORT, 'sy05-fi-brdel'); END;",
+            ),
+        ];
+
+        for (label, create_sql) in trigger_cases {
+            tokio::runtime::Runtime::new().unwrap().block_on(async {
+                let mut opts = sea_orm::ConnectOptions::new(url.clone());
+                opts.sqlx_logging(false);
+                let db = Database::connect(opts).await.expect("connect sqlite");
+                db.execute_raw(Statement::from_string(
+                    sea_orm::DatabaseBackend::Sqlite,
+                    create_sql.to_string(),
+                ))
+                .await
+                .expect("install fault trigger");
+                let _ = db.close().await;
+            });
+
+            let out = run_libra_command(&["branch", "-m", "m", "broken_symref"], root);
+            assert!(
+                !out.status.success(),
+                "{label}: rename must fail under injected trigger fault"
+            );
+
+            tokio::runtime::Runtime::new().unwrap().block_on(async {
+                let mut opts = sea_orm::ConnectOptions::new(url.clone());
+                opts.sqlx_logging(false);
+                let db = Database::connect(opts).await.expect("connect sqlite");
+                db.execute_raw(Statement::from_string(
+                    sea_orm::DatabaseBackend::Sqlite,
+                    "DROP TRIGGER IF EXISTS sy05_fi".to_string(),
+                ))
+                .await
+                .expect("drop fault trigger");
+                let _ = db.close().await;
+            });
+
+            assert_all_intact(label);
+        }
+    }
+}
+
+#[test]
+fn sy05_upstream_fixture_map() {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+
+    // TC-0251: symbolic ref source `topic -> refs/heads/main` refused.
+    assert_cli_success(
+        &run_libra_command(
+            &["symbolic-ref", "refs/heads/topic", "refs/heads/main"],
+            root,
+        ),
+        "TC-0251 seed topic",
+    );
+    let tc251 = run_libra_command(&["branch", "-m", "topic", "new-topic"], root);
+    assert_eq!(tc251.status.code(), Some(128));
+    assert_eq!(
+        String::from_utf8_lossy(
+            &run_libra_command(&["symbolic-ref", "refs/heads/topic"], root).stdout
+        ),
+        "refs/heads/main\n"
+    );
+    assert!(
+        !run_libra_command(&["rev-parse", "--verify", "refs/heads/new-topic"], root)
+            .status
+            .success()
+    );
+
+    // TC-0239: direct `m` -> dangling `broken_symref -> refs/heads/i_am_broken`,
+    // verifying both `reflog exists` assertions.
+    assert_cli_success(
+        &run_libra_command(&["branch", "--create-reflog", "m"], root),
+        "TC-0239 seed m",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "symbolic-ref",
+                "refs/heads/broken_symref",
+                "refs/heads/i_am_broken",
+            ],
+            root,
+        ),
+        "TC-0239 seed broken_symref",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "-m", "m", "broken_symref"], root),
+        "TC-0239 branch -m m broken_symref",
+    );
+    assert_cli_success(
+        &run_libra_command(&["reflog", "exists", "refs/heads/broken_symref"], root),
+        "TC-0239 destination reflog must exist",
+    );
+    assert!(
+        !run_libra_command(&["reflog", "exists", "refs/heads/i_am_broken"], root)
+            .status
+            .success(),
+        "TC-0239 dangling target reflog must NOT exist"
+    );
+}
+
+#[test]
+fn sy05_git_reference_diagnostics() {
+    use std::process::Command;
+
+    let git_check = Command::new("git").arg("--version").output();
+    let Ok(ver) = git_check else {
+        panic!("system git is required for sy05_git_reference_diagnostics");
+    };
+    assert!(ver.status.success(), "git --version must succeed");
+
+    // 1. Fresh isolated external Git repo verifying diagnostic punctuation & destination reflog.
+    let git_dir = tempdir().expect("tempdir for external git reference repo");
+    let g = |args: &[&str]| {
+        Command::new("git")
+            .args(args)
+            .current_dir(git_dir.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .expect("spawn git")
+    };
+    assert!(g(&["init", "-b", "main"]).status.success());
+    assert!(g(&["config", "user.name", "Ref Tester"]).status.success());
+    assert!(
+        g(&["config", "user.email", "ref@example.com"])
+            .status
+            .success()
+    );
+    fs::write(git_dir.path().join("f.txt"), "x\n").unwrap();
+    assert!(g(&["add", "f.txt"]).status.success());
+    assert!(g(&["commit", "-m", "c1"]).status.success());
+    assert!(
+        g(&["symbolic-ref", "refs/heads/topic", "refs/heads/main"])
+            .status
+            .success()
+    );
+
+    let git_src_err = g(&["branch", "-m", "topic", "new-topic"]);
+    assert_eq!(git_src_err.status.code(), Some(128));
+    let git_stderr = String::from_utf8_lossy(&git_src_err.stderr);
+    assert!(
+        git_stderr.contains(
+            "error: refname refs/heads/topic is a symbolic ref, renaming it is not supported"
+        ),
+        "git stderr={git_stderr}"
+    );
+    assert!(
+        git_stderr.contains("fatal: branch rename failed"),
+        "git stderr={git_stderr}"
+    );
+
+    assert!(g(&["branch", "m"]).status.success());
+    assert!(
+        g(&[
+            "symbolic-ref",
+            "refs/heads/broken_symref",
+            "refs/heads/i_am_broken",
+        ])
+        .status
+        .success()
+    );
+    assert!(g(&["branch", "-m", "m", "broken_symref"]).status.success());
+    assert!(
+        g(&["reflog", "exists", "refs/heads/broken_symref"])
+            .status
+            .success()
+    );
+    assert!(
+        !g(&["reflog", "exists", "refs/heads/i_am_broken"])
+            .status
+            .success()
+    );
+
+    // 2. Compare Libra's exact diagnostic lines & reflog behavior in its own isolated repo.
+    let libra_repo = create_committed_repo_via_cli();
+    let root = libra_repo.path();
+    assert_cli_success(
+        &run_libra_command(
+            &["symbolic-ref", "refs/heads/topic", "refs/heads/main"],
+            root,
+        ),
+        "libra seed topic",
+    );
+    let libra_src_err = run_libra_command(&["branch", "-m", "topic", "new-topic"], root);
+    assert_eq!(libra_src_err.status.code(), git_src_err.status.code());
+    let libra_stderr = String::from_utf8_lossy(&libra_src_err.stderr);
+    assert!(
+        libra_stderr.contains(
+            "error: refname refs/heads/topic is a symbolic ref, renaming it is not supported"
+        ),
+        "libra stderr={libra_stderr}"
+    );
+    assert!(
+        libra_stderr.contains("fatal: branch rename failed"),
+        "libra stderr={libra_stderr}"
+    );
+
+    assert_cli_success(
+        &run_libra_command(&["branch", "--create-reflog", "m"], root),
+        "libra seed m",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "symbolic-ref",
+                "refs/heads/broken_symref",
+                "refs/heads/i_am_broken",
+            ],
+            root,
+        ),
+        "libra seed broken_symref",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "-m", "m", "broken_symref"], root),
+        "libra branch -m m broken_symref",
+    );
+    assert_cli_success(
+        &run_libra_command(&["reflog", "exists", "refs/heads/broken_symref"], root),
+        "libra destination reflog exists",
+    );
+    assert!(
+        !run_libra_command(&["reflog", "exists", "refs/heads/i_am_broken"], root)
+            .status
+            .success()
+    );
+}
+
+// ===========================================================================
+// RBT-05 (#675): worktree '+' marker & color.branch.worktree + detached-from tag
+// ===========================================================================
+
+#[test]
+fn rbt05_worktree_marker_and_color_branch_worktree() {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+
+    assert_cli_success(&run_libra_command(&["tag", "fromtag"], root), "tag fromtag");
+    assert_cli_success(
+        &run_libra_command(&["branch", "branch-one"], root),
+        "branch branch-one",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "branch-two"], root),
+        "branch branch-two",
+    );
+
+    let wt_parent = tempdir().expect("worktree parent");
+    let wt_path = wt_parent.path().join("wt-two");
+    assert_cli_success(
+        &run_libra_command(
+            &["worktree", "add", &wt_path.to_string_lossy(), "branch-two"],
+            root,
+        ),
+        "worktree add branch-two",
+    );
+
+    // Plain listing from main worktree marks branch-two with `+ `.
+    let plain = run_libra_command(&["branch"], root);
+    assert_cli_success(&plain, "branch plain from main");
+    assert_eq!(
+        String::from_utf8_lossy(&plain.stdout),
+        "  branch-one\n+ branch-two\n* main\n",
+        "plain listing from main worktree"
+    );
+
+    // `--column=always` also preserves the `+ ` marker.
+    let col = run_libra_command(&["branch", "--column=always"], root);
+    assert_cli_success(&col, "branch --column=always from main");
+    let col_stdout = String::from_utf8_lossy(&col.stdout);
+    assert!(
+        col_stdout.contains("+ branch-two"),
+        "expected '+ branch-two' in --column output: {col_stdout:?}"
+    );
+
+    // Default `color.branch.worktree` is cyan (`\x1b[36m`).
+    let color_default = run_libra_command(&["branch", "--color=always"], root);
+    assert_cli_success(&color_default, "branch --color=always default");
+    assert_eq!(
+        color_default.stdout,
+        b"  branch-one\x1b[m\n+ \x1b[36mbranch-two\x1b[m\n* \x1b[32mmain\x1b[m\n",
+        "default worktree color stdout: {:?}",
+        String::from_utf8_lossy(&color_default.stdout)
+    );
+
+    // Custom `color.branch.worktree` overrides the default cyan slot.
+    assert_cli_success(
+        &run_libra_command(&["config", "color.branch.worktree", "yellow"], root),
+        "config color.branch.worktree yellow",
+    );
+    let color_custom = run_libra_command(&["branch", "--color=always"], root);
+    assert_cli_success(&color_custom, "branch --color=always custom");
+    assert_eq!(
+        color_custom.stdout,
+        b"  branch-one\x1b[m\n+ \x1b[33mbranch-two\x1b[m\n* \x1b[32mmain\x1b[m\n",
+        "custom worktree color stdout: {:?}",
+        String::from_utf8_lossy(&color_custom.stdout)
+    );
+
+    // From the linked worktree, `branch-two` is current (`*`) and `main` gets `+ `.
+    let wt_plain = run_libra_command(&["branch"], &wt_path);
+    assert_cli_success(&wt_plain, "branch plain from linked worktree");
+    assert_eq!(
+        String::from_utf8_lossy(&wt_plain.stdout),
+        "  branch-one\n* branch-two\n+ main\n",
+        "plain listing from linked worktree"
+    );
+    let wt_color = run_libra_command(&["branch", "--color=always"], &wt_path);
+    assert_cli_success(&wt_color, "branch --color=always from linked worktree");
+    assert_eq!(
+        wt_color.stdout,
+        b"  branch-one\x1b[m\n* \x1b[32mbranch-two\x1b[m\n+ \x1b[33mmain\x1b[m\n",
+        "color listing from linked worktree: {:?}",
+        String::from_utf8_lossy(&wt_color.stdout)
+    );
+
+    // Detached HEAD in main worktree alongside linked worktree branch-two (TC-0196).
+    assert_cli_success(
+        &run_libra_command(&["checkout", "fromtag"], root),
+        "checkout fromtag",
+    );
+    let detached_color = run_libra_command(&["branch", "--color=always"], root);
+    assert_cli_success(&detached_color, "branch --color=always detached+worktree");
+    assert_eq!(
+        detached_color.stdout,
+        b"* \x1b[32m(HEAD detached at fromtag)\x1b[m\n  branch-one\x1b[m\n+ \x1b[33mbranch-two\x1b[m\n  main\x1b[m\n",
+        "detached+worktree color stdout: {:?}",
+        String::from_utf8_lossy(&detached_color.stdout)
+    );
+}
+
+#[test]
+fn rbt05_detached_head_from_tag_and_sort_cascades() {
+    let repo = tempdir().expect("tempdir");
+    let root = repo.path();
+    assert_cli_success(&run_libra_command(&["init"], root), "init");
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Test User"], root),
+        "config user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "test@example.com"], root),
+        "config user.email",
+    );
+
+    fs::write(root.join("one.txt"), "one\n").expect("write one");
+    assert_cli_success(&run_libra_command(&["add", "one.txt"], root), "add one");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "one", "--no-verify"], root),
+        "commit one",
+    );
+    let c1_oid = libra_stdout(&["rev-parse", "HEAD"], root)
+        .trim()
+        .to_string();
+    let c1_short: String = c1_oid.chars().take(7).collect();
+    assert_cli_success(&run_libra_command(&["tag", "fromtag"], root), "tag fromtag");
+    assert_cli_success(
+        &run_libra_command(&["branch", "branch-two"], root),
+        "branch branch-two",
+    );
+
+    fs::write(root.join("two.txt"), "two\n").expect("write two");
+    assert_cli_success(&run_libra_command(&["add", "two.txt"], root), "add two");
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "commit",
+                "-m",
+                "two with a deliberately longer commit message so objectsize differs cleanly",
+                "--no-verify",
+            ],
+            root,
+        ),
+        "commit two",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "branch-temp"], root),
+        "branch branch-temp",
+    );
+    // Verify `branch -M` force rename cascade (`#675` body / TC-0153).
+    assert_cli_success(
+        &run_libra_command(&["branch", "branch-one"], root),
+        "branch branch-one",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "-M", "branch-temp", "branch-one"], root),
+        "branch -M branch-temp branch-one",
+    );
+
+    // AC2: `checkout fromtag` records `moving from main to fromtag` and renders `at fromtag`.
+    assert_cli_success(
+        &run_libra_command(&["checkout", "fromtag"], root),
+        "checkout fromtag",
+    );
+    let reflog = libra_stdout(&["reflog", "show", "-n", "1", "HEAD"], root);
+    assert!(
+        reflog.contains("moving from main to fromtag"),
+        "HEAD reflog should record target tag name, got: {reflog}"
+    );
+    assert_eq!(
+        libra_stdout(&["branch"], root),
+        "* (HEAD detached at fromtag)\n  branch-one\n  branch-two\n  main\n",
+        "branch output at fromtag"
+    );
+    assert_eq!(
+        libra_stdout(&["branch", "--format=%(refname)"], root),
+        "(HEAD detached at fromtag)\nrefs/heads/branch-one\nrefs/heads/branch-two\nrefs/heads/main\n",
+        "branch --format at fromtag"
+    );
+
+    // Advance on detached HEAD -> `(HEAD detached from fromtag)`.
+    fs::write(root.join("three.txt"), "three\n").expect("write three");
+    assert_cli_success(&run_libra_command(&["add", "three.txt"], root), "add three");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "three", "--no-verify"], root),
+        "commit three",
+    );
+    assert_eq!(
+        libra_stdout(&["branch"], root),
+        "* (HEAD detached from fromtag)\n  branch-one\n  branch-two\n  main\n",
+        "branch output after advancing from fromtag"
+    );
+
+    // TC-0298 (`t3203#24`): `--sort=[-]objectsize` with `(HEAD detached from fromtag)`.
+    assert_eq!(
+        libra_stdout(&["branch", "--sort=objectsize"], root),
+        "* (HEAD detached from fromtag)\n  branch-two\n  branch-one\n  main\n",
+        "TC-0298 --sort=objectsize"
+    );
+    assert_eq!(
+        libra_stdout(&["branch", "--sort=-objectsize"], root),
+        "* (HEAD detached from fromtag)\n  branch-one\n  main\n  branch-two\n",
+        "TC-0298 --sort=-objectsize"
+    );
+
+    // TC-0300 (`t3203#26`): `--sort=[-]version:refname` with `(HEAD detached from fromtag)`.
+    assert_eq!(
+        libra_stdout(&["branch", "--sort=version:refname"], root),
+        "* (HEAD detached from fromtag)\n  branch-one\n  branch-two\n  main\n",
+        "TC-0300 --sort=version:refname"
+    );
+    assert_eq!(
+        libra_stdout(&["branch", "--sort=-version:refname"], root),
+        "* (HEAD detached from fromtag)\n  main\n  branch-two\n  branch-one\n",
+        "TC-0300 --sort=-version:refname"
+    );
+
+    // AC2 via `switch --detach fromtag` as well, and AC3 `switch -` regression guard.
+    assert_cli_success(&run_libra_command(&["switch", "main"], root), "switch main");
+    assert_cli_success(
+        &run_libra_command(&["switch", "--detach", "fromtag"], root),
+        "switch --detach fromtag",
+    );
+    assert_eq!(
+        libra_stdout(&["branch"], root).lines().next(),
+        Some("* (HEAD detached at fromtag)")
+    );
+    assert_cli_success(
+        &run_libra_command(&["switch", "-"], root),
+        "switch - back to main",
+    );
+    assert_eq!(
+        libra_stdout(&["branch", "--show-current"], root).trim(),
+        "main",
+        "switch - must return to main"
+    );
+
+    // AC3: detaching onto a raw OID falls back to `(HEAD detached at/from <7-hex>)`.
+    assert_cli_success(
+        &run_libra_command(&["switch", "--detach", &c1_oid], root),
+        "switch --detach raw oid",
+    );
+    assert_eq!(
+        libra_stdout(&["branch"], root).lines().next(),
+        Some(format!("* (HEAD detached at {c1_short})").as_str())
+    );
+    fs::write(root.join("four.txt"), "four\n").expect("write four");
+    assert_cli_success(&run_libra_command(&["add", "four.txt"], root), "add four");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "four", "--no-verify"], root),
+        "commit four",
+    );
+    assert_eq!(
+        libra_stdout(&["branch"], root).lines().next(),
+        Some(format!("* (HEAD detached from {c1_short})").as_str())
+    );
+}
+
+// ===========================================================================
+// RBT-07 (#684): branch -d/-D and -r -d/-D shorthand (@{upstream}/@{push}/@{-N})
+// ===========================================================================
+
+#[test]
+fn rbt07_delete_shorthand_local_upstream_push_and_prior() {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+
+    // AC1: `branch -D @{upstream}` deletes local upstream (`TC-0185` / `t3204#8`).
+    assert_cli_success(
+        &run_libra_command(&["branch", "up-del"], root),
+        "create up-del",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "-u", "up-del"], root),
+        "set upstream up-del",
+    );
+    let del_u = run_libra_command(&["branch", "-D", "@{upstream}"], root);
+    assert_cli_success(&del_u, "branch -D @{upstream}");
+    assert!(
+        String::from_utf8_lossy(&del_u.stdout).contains("Deleted branch up-del (was "),
+        "stdout: {}",
+        String::from_utf8_lossy(&del_u.stdout)
+    );
+    assert!(
+        !run_libra_command(&["rev-parse", "--verify", "refs/heads/up-del"], root)
+            .status
+            .success()
+    );
+
+    // Safe `-d @{u}` refuses unmerged local upstream, succeeds when merged.
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "unmerged-up"], root),
+        "switch -c unmerged-up",
+    );
+    fs::write(root.join("u.txt"), "unmerged\n").expect("write u.txt");
+    assert_cli_success(&run_libra_command(&["add", "u.txt"], root), "add u.txt");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "unmerged", "--no-verify"], root),
+        "commit unmerged",
+    );
+    assert_cli_success(&run_libra_command(&["switch", "main"], root), "switch main");
+    assert_cli_success(
+        &run_libra_command(&["branch", "-u", "unmerged-up"], root),
+        "set upstream unmerged-up",
+    );
+    let safe_fail = run_libra_command(&["branch", "-d", "@{u}"], root);
+    assert_eq!(
+        safe_fail.status.code(),
+        Some(1),
+        "unmerged -d @{{u}} must exit 1"
+    );
+    assert!(
+        String::from_utf8_lossy(&safe_fail.stderr).contains("is not fully merged"),
+        "stderr: {}",
+        String::from_utf8_lossy(&safe_fail.stderr)
+    );
+    let force_ok = run_libra_command(&["branch", "-D", "@{u}"], root);
+    assert_cli_success(&force_ok, "branch -D @{u}");
+    assert!(String::from_utf8_lossy(&force_ok.stdout).contains("Deleted branch unmerged-up (was "));
+
+    // Safe `-d @{upstream}` on a merged local upstream succeeds.
+    assert_cli_success(
+        &run_libra_command(&["branch", "merged-up"], root),
+        "create merged-up",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "-u", "merged-up"], root),
+        "set upstream merged-up",
+    );
+    let safe_ok = run_libra_command(&["branch", "-d", "@{upstream}"], root);
+    assert_cli_success(&safe_ok, "branch -d @{upstream}");
+    assert!(String::from_utf8_lossy(&safe_ok.stdout).contains("Deleted branch merged-up (was "));
+
+    // `<branch>@{upstream}` and `@{push}` (with `push.default=upstream`) resolve local targets.
+    assert_cli_success(&run_libra_command(&["branch", "side"], root), "create side");
+    assert_cli_success(
+        &run_libra_command(&["branch", "side-up"], root),
+        "create side-up",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "-u", "side-up", "side"], root),
+        "set side upstream",
+    );
+    let del_named_up = run_libra_command(&["branch", "-D", "side@{upstream}"], root);
+    assert_cli_success(&del_named_up, "branch -D side@{upstream}");
+    assert!(String::from_utf8_lossy(&del_named_up.stdout).contains("Deleted branch side-up (was "));
+
+    assert_cli_success(
+        &run_libra_command(&["config", "push.default", "upstream"], root),
+        "config push.default upstream",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "push-target"], root),
+        "create push-target",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "-u", "push-target"], root),
+        "set upstream push-target",
+    );
+    let del_push = run_libra_command(&["branch", "-D", "@{push}"], root);
+    assert_cli_success(&del_push, "branch -D @{push}");
+    assert!(String::from_utf8_lossy(&del_push.stdout).contains("Deleted branch push-target (was "));
+
+    // `@{-1}` and `@{-1}@{upstream}` resolve prior branch & prior branch's upstream.
+    assert_cli_success(
+        &run_libra_command(&["branch", "prior-up"], root),
+        "create prior-up",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "-u", "prior-up", "side"], root),
+        "set side upstream to prior-up",
+    );
+    assert_cli_success(&run_libra_command(&["switch", "side"], root), "switch side");
+    assert_cli_success(&run_libra_command(&["switch", "main"], root), "switch main");
+    let del_prior_up = run_libra_command(&["branch", "-D", "@{-1}@{upstream}"], root);
+    assert_cli_success(&del_prior_up, "branch -D @{-1}@{upstream}");
+    assert!(
+        String::from_utf8_lossy(&del_prior_up.stdout).contains("Deleted branch prior-up (was ")
+    );
+    let del_prior = run_libra_command(&["branch", "-D", "@{-1}"], root);
+    assert_cli_success(&del_prior, "branch -D @{-1}");
+    assert!(String::from_utf8_lossy(&del_prior.stdout).contains("Deleted branch side (was "));
+}
+
+#[test]
+fn rbt07_delete_shorthand_remote_upstream_and_ambiguity_guards() {
+    let workspace = tempdir().expect("workspace");
+    let remote_dir = workspace.path().join("remote");
+    let local_dir = workspace.path().join("local");
+    fs::create_dir_all(&remote_dir).expect("mkdir remote");
+    fs::create_dir_all(&local_dir).expect("mkdir local");
+
+    // Seed local remote repo with `remote-del` and `remote-push`.
+    assert_cli_success(&run_libra_command(&["init"], &remote_dir), "init remote");
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Test User"], &remote_dir),
+        "remote user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "test@example.com"], &remote_dir),
+        "remote user.email",
+    );
+    fs::write(remote_dir.join("a.txt"), "a\n").expect("write a.txt");
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], &remote_dir), "add a");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "init", "--no-verify"], &remote_dir),
+        "commit remote",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "remote-del"], &remote_dir),
+        "remote branch remote-del",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "remote-safe"], &remote_dir),
+        "remote branch remote-safe",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "remote-push"], &remote_dir),
+        "remote branch remote-push",
+    );
+
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "clone",
+                &remote_dir.to_string_lossy(),
+                &local_dir.to_string_lossy(),
+            ],
+            workspace.path(),
+        ),
+        "clone local",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Test User"], &local_dir),
+        "local user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "test@example.com"], &local_dir),
+        "local user.email",
+    );
+
+    // AC2 (`TC-0187` / `t3204#10`): create local lookalikes matching remote upstream name.
+    assert_cli_success(
+        &run_libra_command(&["branch", "-u", "origin/remote-del"], &local_dir),
+        "set upstream origin/remote-del",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "origin/remote-del"], &local_dir),
+        "create local lookalike origin/remote-del",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "remotes/origin/remote-del"], &local_dir),
+        "create local lookalike remotes/origin/remote-del",
+    );
+
+    let local_del_remote_up = run_libra_command(&["branch", "-D", "@{upstream}"], &local_dir);
+    assert_eq!(
+        local_del_remote_up.status.code(),
+        Some(1),
+        "AC2 must fail with exit 1; stderr: {}",
+        String::from_utf8_lossy(&local_del_remote_up.stderr)
+    );
+    for must_exist in [
+        "refs/remotes/origin/remote-del",
+        "refs/heads/origin/remote-del",
+        "refs/heads/remotes/origin/remote-del",
+    ] {
+        assert_cli_success(
+            &run_libra_command(&["rev-parse", "--verify", must_exist], &local_dir),
+            &format!("AC2 ref must remain intact: {must_exist}"),
+        );
+    }
+
+    // AC3 (`TC-0186` / `t3204#9`): `-r -D @{upstream}`, `-r -d @{upstream}`, `-r -D @{push}`.
+    let r_del_up = run_libra_command(&["branch", "-r", "-D", "@{upstream}"], &local_dir);
+    assert_cli_success(&r_del_up, "branch -r -D @{upstream}");
+    assert!(
+        String::from_utf8_lossy(&r_del_up.stdout)
+            .contains("Deleted remote-tracking branch origin/remote-del (was "),
+        "stdout: {}",
+        String::from_utf8_lossy(&r_del_up.stdout)
+    );
+    assert!(
+        !run_libra_command(
+            &["rev-parse", "--verify", "refs/remotes/origin/remote-del"],
+            &local_dir
+        )
+        .status
+        .success()
+    );
+    // Lookalike local branches remain untouched.
+    assert_cli_success(
+        &run_libra_command(
+            &["rev-parse", "--verify", "refs/heads/origin/remote-del"],
+            &local_dir,
+        ),
+        "local lookalike origin/remote-del still exists",
+    );
+
+    assert_cli_success(
+        &run_libra_command(&["branch", "-u", "origin/remote-safe"], &local_dir),
+        "set upstream origin/remote-safe",
+    );
+    let r_del_safe = run_libra_command(&["branch", "-r", "-d", "@{upstream}"], &local_dir);
+    assert_cli_success(&r_del_safe, "branch -r -d @{upstream}");
+    assert!(
+        String::from_utf8_lossy(&r_del_safe.stdout)
+            .contains("Deleted remote-tracking branch origin/remote-safe (was ")
+    );
+
+    assert_cli_success(
+        &run_libra_command(&["config", "push.default", "upstream"], &local_dir),
+        "config push.default upstream",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "-u", "origin/remote-push"], &local_dir),
+        "set upstream origin/remote-push",
+    );
+    let r_del_push = run_libra_command(&["branch", "-r", "-D", "@{push}"], &local_dir);
+    assert_cli_success(&r_del_push, "branch -r -D @{push}");
+    assert!(
+        String::from_utf8_lossy(&r_del_push.stdout)
+            .contains("Deleted remote-tracking branch origin/remote-push (was ")
+    );
+
+    // AC3 (`TC-0200` / `t3204#11`): `-r -D @{-1}` and `-r -D @{upstream}` on local upstream refuse.
+    assert_cli_success(
+        &run_libra_command(&["branch", "local-up"], &local_dir),
+        "create local-up",
+    );
+    assert_cli_success(
+        &run_libra_command(&["switch", "local-up"], &local_dir),
+        "switch local-up",
+    );
+    assert_cli_success(
+        &run_libra_command(&["switch", "main"], &local_dir),
+        "switch main",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "-u", "local-up"], &local_dir),
+        "set upstream local-up",
+    );
+
+    let r_del_prior = run_libra_command(&["branch", "-r", "-D", "@{-1}"], &local_dir);
+    assert_eq!(r_del_prior.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&r_del_prior.stderr)
+            .contains("remote-tracking branch '@{-1}' not found")
+    );
+    let r_del_local_up = run_libra_command(&["branch", "-r", "-D", "@{upstream}"], &local_dir);
+    assert_eq!(r_del_local_up.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&r_del_local_up.stderr)
+            .contains("remote-tracking branch '@{upstream}' not found")
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["rev-parse", "--verify", "refs/heads/local-up"],
+            &local_dir,
+        ),
+        "local-up must remain intact",
+    );
+
+    // AC4: no upstream configured and detached HEAD fail cleanly without mutations.
+    assert_cli_success(
+        &run_libra_command(&["branch", "--unset-upstream"], &local_dir),
+        "unset upstream",
+    );
+    let no_up = run_libra_command(&["branch", "-D", "@{upstream}"], &local_dir);
+    assert_eq!(no_up.status.code(), Some(128));
+    assert!(
+        String::from_utf8_lossy(&no_up.stderr).contains("no upstream configured for branch 'main'"),
+        "stderr: {}",
+        String::from_utf8_lossy(&no_up.stderr)
+    );
+    assert_cli_success(
+        &run_libra_command(&["switch", "--detach", "HEAD"], &local_dir),
+        "detach HEAD",
+    );
+    let detached_del = run_libra_command(&["branch", "-D", "@{upstream}"], &local_dir);
+    assert_eq!(detached_del.status.code(), Some(128));
+    assert!(
+        String::from_utf8_lossy(&detached_del.stderr).contains("HEAD does not point to a branch"),
+        "stderr: {}",
+        String::from_utf8_lossy(&detached_del.stderr)
+    );
+}
+
+// ===========================================================================
+// RBT-09 (#687): 0-arg -c/--copy/-C/-M and >2-arg rename/copy exit 128
+// ===========================================================================
+
+#[test]
+fn rbt09_zero_arg_copy_rename_and_too_many_args_exit_128() {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+
+    assert_cli_success(
+        &run_libra_command(&["branch", "alpha"], root),
+        "create alpha",
+    );
+    assert_cli_success(&run_libra_command(&["branch", "beta"], root), "create beta");
+
+    // AC1: 0-arg `-m`, `-M`, `-c`, `--copy`, `-C`, `--copy-force` all exit 128 + `branch name required`.
+    for argv in [
+        &["branch", "-m"][..],
+        &["branch", "-M"][..],
+        &["branch", "-c"][..],
+        &["branch", "--copy"][..],
+        &["branch", "-C"][..],
+        &["branch", "--copy-force"][..],
+    ] {
+        let out = run_libra_command(argv, root);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            out.status.code(),
+            Some(128),
+            "0-arg {argv:?} must exit 128; stderr: {stderr}"
+        );
+        assert!(
+            stderr.contains("branch name required"),
+            "0-arg {argv:?} missing 'branch name required': {stderr}"
+        );
+    }
+
+    // JSON error envelope for 0-arg `--copy`.
+    let json_copy = run_libra_command(&["--json", "branch", "--copy"], root);
+    assert_eq!(json_copy.status.code(), Some(128));
+    let json_stderr = String::from_utf8_lossy(&json_copy.stderr);
+    assert!(
+        json_stderr.contains("branch name required"),
+        "json --copy stderr: {json_stderr}"
+    );
+
+    // AC2: >2-arg rename exits 128 with `too many arguments for a rename operation`.
+    for argv in [
+        &["branch", "-m", "alpha", "beta", "gamma"][..],
+        &["branch", "-M", "alpha", "beta", "gamma"][..],
+        &["branch", "-m", "-f", "alpha", "beta", "gamma"][..],
+    ] {
+        let out = run_libra_command(argv, root);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            out.status.code(),
+            Some(128),
+            ">2-arg {argv:?} must exit 128; stderr: {stderr}"
+        );
+        assert!(
+            stderr.contains("too many arguments for a rename operation"),
+            ">2-arg {argv:?} stderr: {stderr}"
+        );
+    }
+
+    // AC2: >2-arg copy exits 128 with `too many arguments for a copy operation`.
+    for argv in [
+        &["branch", "-c", "alpha", "beta", "gamma"][..],
+        &["branch", "--copy", "alpha", "beta", "gamma"][..],
+        &["branch", "-C", "alpha", "beta", "gamma"][..],
+        &["branch", "-c", "-f", "alpha", "beta", "gamma"][..],
+    ] {
+        let out = run_libra_command(argv, root);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            out.status.code(),
+            Some(128),
+            ">2-arg {argv:?} must exit 128; stderr: {stderr}"
+        );
+        assert!(
+            stderr.contains("too many arguments for a copy operation"),
+            ">2-arg {argv:?} stderr: {stderr}"
+        );
+    }
+
+    // Verify no branches were mutated or created.
+    assert_eq!(
+        libra_stdout(&["branch", "--format=%(refname:short)"], root),
+        "alpha\nbeta\nmain\n"
+    );
+
+    // Detached HEAD still reports `branch name required` on 0-arg `-c` / `--copy`.
+    assert_cli_success(
+        &run_libra_command(&["switch", "--detach", "HEAD"], root),
+        "detach HEAD",
+    );
+    for argv in [&["branch", "-c"][..], &["branch", "--copy"][..]] {
+        let out = run_libra_command(argv, root);
+        assert_eq!(out.status.code(), Some(128));
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("branch name required"),
+            "detached {argv:?} stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+// ===========================================================================
+// RBT-10 (#699): `--sort=[-]type` sort key and `%(type)` parity (TC-0299)
+// ===========================================================================
+
+#[test]
+fn sort_type() {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+
+    for name in ["b", "a", "c"] {
+        assert_cli_success(
+            &run_libra_command(&["branch", name], root),
+            &format!("create branch {name}"),
+        );
+    }
+
+    // AC1: `--sort=type` and `--sort=-type` both tie-break ascending by refname.
+    let asc = run_libra_command(
+        &["branch", "--sort=type", "--format=%(refname:short)"],
+        root,
+    );
+    assert_cli_success(&asc, "AC1 --sort=type");
+    assert_eq!(String::from_utf8_lossy(&asc.stdout), "a\nb\nc\nmain\n");
+
+    let desc = run_libra_command(
+        &["branch", "--sort=-type", "--format=%(refname:short)"],
+        root,
+    );
+    assert_cli_success(&desc, "AC1 --sort=-type");
+    assert_eq!(String::from_utf8_lossy(&desc.stdout), "a\nb\nc\nmain\n");
+
+    // `branch --format=%(refname:short)|%(type)` renders empty tag-header `%(type)` for commits.
+    let fmt = run_libra_command(&["branch", "--format=%(refname:short)|%(type)"], root);
+    assert_cli_success(&fmt, "branch --format %(type)");
+    assert_eq!(String::from_utf8_lossy(&fmt.stdout), "a|\nb|\nc|\nmain|\n");
+
+    // AC2: `branch.sort=type` and `branch.sort=-type` config values accepted.
+    assert_cli_success(
+        &run_libra_command(&["config", "branch.sort", "type"], root),
+        "config branch.sort=type",
+    );
+    assert_eq!(
+        libra_stdout(&["branch", "--format=%(refname:short)"], root),
+        "a\nb\nc\nmain\n"
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "branch.sort", "--", "-type"], root),
+        "config branch.sort=-type",
+    );
+    assert_eq!(
+        libra_stdout(&["branch", "--format=%(refname:short)"], root),
+        "a\nb\nc\nmain\n"
+    );
+
+    // AC2: `--no-sort --sort=type` and `--sort=-refname --no-sort --sort=type` clear prior keys.
+    assert_cli_success(
+        &run_libra_command(&["config", "branch.sort", "--", "-refname"], root),
+        "config branch.sort=-refname",
+    );
+    let reset_cfg = run_libra_command(
+        &[
+            "branch",
+            "--no-sort",
+            "--sort=type",
+            "--format=%(refname:short)",
+        ],
+        root,
+    );
+    assert_cli_success(&reset_cfg, "--no-sort --sort=type");
+    assert_eq!(
+        String::from_utf8_lossy(&reset_cfg.stdout),
+        "a\nb\nc\nmain\n"
+    );
+    let reset_cli = run_libra_command(
+        &[
+            "branch",
+            "--sort=-refname",
+            "--no-sort",
+            "--sort=type",
+            "--format=%(refname:short)",
+        ],
+        root,
+    );
+    assert_cli_success(&reset_cli, "--sort=-refname --no-sort --sort=type");
+    assert_eq!(
+        String::from_utf8_lossy(&reset_cli.stdout),
+        "a\nb\nc\nmain\n"
+    );
+
+    // AC4: invalid sort key hint includes `type`.
+    let bad = run_libra_command(&["branch", "--sort=no_such_key"], root);
+    assert!(!bad.status.success());
+    let bad_stderr = String::from_utf8_lossy(&bad.stderr);
+    assert!(
+        bad_stderr.contains("objecttype, type,"),
+        "expected 'type' in supported sort keys hint, got: {bad_stderr}"
+    );
+}
+
+// ===========================================================================
+// RBT-12 (#701): `--omit-empty` (TC-0307) & detached HEAD `--format` (TC-0304)
+// ===========================================================================
+
+#[test]
+fn rbt12_omit_empty_and_detached_format_t3203() {
+    let repo = tempdir().expect("tempdir");
+    let root = repo.path();
+    assert_cli_success(&run_libra_command(&["init"], root), "init");
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Test User"], root),
+        "config user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "test@example.com"], root),
+        "config user.email",
+    );
+
+    fs::write(root.join("one.txt"), "one\n").expect("write one");
+    assert_cli_success(&run_libra_command(&["add", "one.txt"], root), "add one");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "one", "--no-verify"], root),
+        "commit one",
+    );
+    assert_cli_success(&run_libra_command(&["tag", "fromtag"], root), "tag fromtag");
+    for name in ["ambiguous", "branch-one", "branch-two"] {
+        assert_cli_success(
+            &run_libra_command(&["branch", name], root),
+            &format!("create {name}"),
+        );
+    }
+
+    assert_cli_success(
+        &run_libra_command(&["checkout", "fromtag"], root),
+        "checkout fromtag",
+    );
+    fs::write(root.join("two.txt"), "two\n").expect("write two");
+    assert_cli_success(&run_libra_command(&["add", "two.txt"], root), "add two");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "two", "--no-verify"], root),
+        "commit two",
+    );
+
+    // AC2 (`TC-0304` / `t3203#31`): `--format="Refname is %(refname)"` starts with detached-from-tag.
+    let tc0304 = run_libra_command(&["branch", "--format=Refname is %(refname)"], root);
+    assert_cli_success(&tc0304, "TC-0304 branch --format");
+    assert_eq!(
+        String::from_utf8_lossy(&tc0304.stdout),
+        "Refname is (HEAD detached from fromtag)\n\
+         Refname is refs/heads/ambiguous\n\
+         Refname is refs/heads/branch-one\n\
+         Refname is refs/heads/branch-two\n\
+         Refname is refs/heads/main\n",
+        "TC-0304 stdout mismatch"
+    );
+
+    // AC3 (`TC-0307` / `t3203#35`): blank line preserved without `--omit-empty`, omitted with it.
+    let cond_fmt =
+        "--format=%(if:notequals=refs/heads/main)%(refname)%(then)Refname is %(refname)%(end)";
+    let with_blank = run_libra_command(&["branch", cond_fmt], root);
+    assert_cli_success(&with_blank, "TC-0307 without --omit-empty");
+    assert_eq!(
+        String::from_utf8_lossy(&with_blank.stdout),
+        "Refname is (HEAD detached from fromtag)\n\
+         Refname is refs/heads/ambiguous\n\
+         Refname is refs/heads/branch-one\n\
+         Refname is refs/heads/branch-two\n\
+         \n",
+        "without --omit-empty must preserve blank line for refs/heads/main"
+    );
+
+    let omitted = run_libra_command(&["branch", "--omit-empty", cond_fmt], root);
+    assert_cli_success(&omitted, "TC-0307 with --omit-empty");
+    assert_eq!(
+        String::from_utf8_lossy(&omitted.stdout),
+        "Refname is (HEAD detached from fromtag)\n\
+         Refname is refs/heads/ambiguous\n\
+         Refname is refs/heads/branch-one\n\
+         Refname is refs/heads/branch-two\n",
+        "with --omit-empty must drop blank line for refs/heads/main"
+    );
+
+    // AC1: `--omit-empty` conflicts with non-list actions (e.g. `-d`).
+    let conflict = run_libra_command(&["branch", "--omit-empty", "-d", "branch-one"], root);
+    assert!(
+        !conflict.status.success(),
+        "--omit-empty -d must fail; stdout: {}",
+        String::from_utf8_lossy(&conflict.stdout)
+    );
+    assert_cli_success(
+        &run_libra_command(&["rev-parse", "--verify", "refs/heads/branch-one"], root),
+        "branch-one must not be deleted",
+    );
+}
+
+/// Wave AB Codex Round 3 P2: `branch --sort=type` must propagate object read
+/// failures instead of silently collapsing unreadable refs to an empty sort key.
+#[test]
+fn branch_sort_type_propagates_missing_object_error() {
+    let repo = tempfile::tempdir().expect("tempdir");
+    let root = repo.path();
+    init_repo_via_cli(root);
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Sort Author"], root),
+        "user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "sort@example.com"], root),
+        "user.email",
+    );
+    fs::write(root.join("a.txt"), "base\n").expect("write a.txt");
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], root), "add a.txt");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "base", "--no-verify"], root),
+        "commit base",
+    );
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-b", "broken"], root),
+        "checkout -b broken",
+    );
+    fs::write(root.join("b.txt"), "broken\n").expect("write b.txt");
+    assert_cli_success(&run_libra_command(&["add", "b.txt"], root), "add b.txt");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "broken tip", "--no-verify"], root),
+        "commit broken",
+    );
+    let broken_out = run_libra_command(&["rev-parse", "HEAD"], root);
+    assert_cli_success(&broken_out, "rev-parse broken");
+    let broken_oid = String::from_utf8_lossy(&broken_out.stdout)
+        .trim()
+        .to_string();
+    assert_cli_success(
+        &run_libra_command(&["checkout", "main"], root),
+        "checkout main",
+    );
+
+    let loose_commit = root
+        .join(".libra/objects")
+        .join(&broken_oid[..2])
+        .join(&broken_oid[2..]);
+    fs::remove_file(&loose_commit).expect("remove loose commit object");
+
+    let out = run_libra_command(&["branch", "--sort=type"], root);
+    assert!(
+        !out.status.success(),
+        "branch --sort=type must fail when a ref target object is unreadable"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("failed to read object type") && stderr.contains(&broken_oid),
+        "expected contextual object read error, got:\n{stderr}"
+    );
+}
+
+// ===========================================================================
+// RBT-06 (#680) + RBT-02 DEFER-UR-06: unconfigured-remote refs & remote HEADs
+// in `branch -a/-r`, `color.branch` > `color.ui` cascade, `NO_COLOR`/`TERM=dumb`/
+// `--machine`, `color.branch.{upstream,plain}`, detached/unborn/`--column` color
+// ===========================================================================
+
+#[test]
+fn rbt06_t3205_unconfigured_remote_refs_and_heads() {
+    let repo = tempdir().expect("rbt06 t3205 repo");
+    let root = repo.path();
+    init_repo_via_cli(root);
+    configure_identity_via_cli(root);
+
+    fs::write(root.join("a.txt"), "one\n").expect("write a.txt");
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], root), "add a.txt");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "one", "--no-verify"], root),
+        "commit one",
+    );
+    assert_cli_success(&run_libra_command(&["branch", "x"], root), "branch x");
+
+    // Seed `refs/remotes/origin/main` WITHOUT configuring `remote.origin.url`
+    // (exact upstream `t3205#3` TC-0197 & `t3205#4` TC-0163 fixture).
+    assert_cli_success(
+        &run_libra_command(&["update-ref", "refs/remotes/origin/main", "HEAD"], root),
+        "update-ref refs/remotes/origin/main HEAD",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "color.branch.current", "cyan"], root),
+        "color.branch.current=cyan",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "color.branch.local", "blue"], root),
+        "color.branch.local=blue",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "color.branch.remote", "yellow"], root),
+        "color.branch.remote=yellow",
+    );
+
+    // TC-0197 (`t3205#3`): `branch --color -a` lists unconfigured remote with yellow slot.
+    let all = run_libra_command(&["branch", "--color=always", "-a"], root);
+    assert_cli_success(&all, "branch --color=always -a");
+    assert_eq!(
+        all.stdout,
+        b"* \x1b[36mmain\x1b[m\n  \x1b[34mx\x1b[m\n  \x1b[33mremotes/origin/main\x1b[m\n",
+        "TC-0197 stdout: {:?}",
+        String::from_utf8_lossy(&all.stdout)
+    );
+
+    // `branch --color -r` lists unconfigured remote without `remotes/` prefix.
+    let rem = run_libra_command(&["branch", "--color=always", "-r"], root);
+    assert_cli_success(&rem, "branch --color=always -r");
+    assert_eq!(
+        rem.stdout,
+        b"  \x1b[33morigin/main\x1b[m\n",
+        "branch -r stdout: {:?}",
+        String::from_utf8_lossy(&rem.stdout)
+    );
+
+    // TC-0163 (`t3205#4`): `branch --color -v -a` pads to longest displayed name.
+    let short = libra_stdout(&["rev-parse", "--short", "HEAD"], root)
+        .trim()
+        .to_string();
+    let verbose = run_libra_command(&["branch", "--color=always", "-v", "-a"], root);
+    assert_cli_success(&verbose, "branch --color=always -v -a");
+    let expected_v = format!(
+        "* \x1b[36mmain               \x1b[m {short} one\n  \x1b[34mx                  \x1b[m {short} one\n  \x1b[33mremotes/origin/main\x1b[m {short} one\n"
+    );
+    assert_eq!(
+        verbose.stdout,
+        expected_v.as_bytes(),
+        "TC-0163 stdout: {:?}",
+        String::from_utf8_lossy(&verbose.stdout)
+    );
+
+    // AC4: unconfigured remote symbolic HEAD (`symbolic-ref refs/remotes/origin/HEAD ...`)
+    // AND direct detached remote HEAD (`DEFER-UR-06`: `update-ref --no-deref refs/remotes/unconf/HEAD HEAD`).
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/main",
+            ],
+            root,
+        ),
+        "symbolic-ref refs/remotes/origin/HEAD",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "update-ref",
+                "--no-deref",
+                "refs/remotes/unconf/HEAD",
+                "HEAD",
+            ],
+            root,
+        ),
+        "detached refs/remotes/unconf/HEAD",
+    );
+
+    let r_plain = run_libra_command(&["branch", "-r"], root);
+    assert_cli_success(
+        &r_plain,
+        "branch -r with unconfigured symref & detached HEAD",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&r_plain.stdout),
+        "  origin/HEAD -> origin/main\n  origin/main\n  unconf/HEAD\n"
+    );
+
+    let r_color_v = run_libra_command(&["branch", "--color=always", "-r", "-v"], root);
+    assert_cli_success(&r_color_v, "branch --color=always -r -v");
+    let expected_rv = format!(
+        "  \x1b[33morigin/HEAD\x1b[m -> origin/main\n  \x1b[33morigin/main\x1b[m {short} one\n  \x1b[33munconf/HEAD\x1b[m {short} one\n"
+    );
+    assert_eq!(
+        r_color_v.stdout,
+        expected_rv.as_bytes(),
+        "branch -r -v color stdout: {:?}",
+        String::from_utf8_lossy(&r_color_v.stdout)
+    );
+}
+
+#[test]
+fn rbt06_color_cascade_env_slots_and_column_alignment() {
+    let repo = tempdir().expect("rbt06 color cascade repo");
+    let root = repo.path();
+    init_repo_via_cli(root);
+    configure_identity_via_cli(root);
+
+    // 1. Unborn HEAD respects color config & `color.branch.current` (not hardcoded `.green()`).
+    let unborn_plain = run_libra_command(&["branch"], root);
+    assert_cli_success(&unborn_plain, "unborn branch plain");
+    assert_eq!(unborn_plain.stdout, b"* main\n");
+
+    let unborn_colored = run_libra_command(
+        &[
+            "-c",
+            "color.branch=always",
+            "-c",
+            "color.branch.current=magenta",
+            "branch",
+        ],
+        root,
+    );
+    assert_cli_success(&unborn_colored, "unborn branch color.branch=always");
+    assert_eq!(unborn_colored.stdout, b"* \x1b[35mmain\x1b[m\n");
+
+    // Seed commits, a second branch, and an upstream tracking relationship.
+    fs::write(root.join("a.txt"), "one\n").expect("write a.txt");
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], root), "add a.txt");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "one", "--no-verify"], root),
+        "commit one",
+    );
+    assert_cli_success(&run_libra_command(&["branch", "feat"], root), "branch feat");
+    assert_cli_success(
+        &run_libra_command(&["update-ref", "refs/remotes/origin/main", "HEAD"], root),
+        "seed origin/main",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "branch.main.remote", "origin"], root),
+        "branch.main.remote",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "branch.main.merge", "refs/heads/main"], root),
+        "branch.main.merge",
+    );
+
+    // 2. Cascade: `color.ui=always` enables color when `color.branch` is unset.
+    let via_ui = run_libra_command(&["-c", "color.ui=always", "branch"], root);
+    assert_cli_success(&via_ui, "color.ui=always");
+    assert!(
+        via_ui.stdout.contains(&0x1b),
+        "expected ANSI under color.ui=always: {:?}",
+        String::from_utf8_lossy(&via_ui.stdout)
+    );
+
+    // `color.branch=never` overrides `color.ui=always`.
+    let branch_never = run_libra_command(
+        &[
+            "-c",
+            "color.ui=always",
+            "-c",
+            "color.branch=never",
+            "branch",
+        ],
+        root,
+    );
+    assert_cli_success(
+        &branch_never,
+        "color.branch=never overrides color.ui=always",
+    );
+    assert!(!branch_never.stdout.contains(&0x1b));
+
+    // Explicit `--color=auto` (piped) overrides `color.branch=always`.
+    let explicit_auto = run_libra_command(
+        &["-c", "color.branch=always", "branch", "--color=auto"],
+        root,
+    );
+    assert_cli_success(&explicit_auto, "--color=auto overrides color.branch=always");
+    assert!(!explicit_auto.stdout.contains(&0x1b));
+
+    // Explicit `--no-color` overrides `color.branch=always`.
+    let explicit_no_color =
+        run_libra_command(&["-c", "color.branch=always", "--no-color", "branch"], root);
+    assert_cli_success(
+        &explicit_no_color,
+        "--no-color overrides color.branch=always",
+    );
+    assert!(!explicit_no_color.stdout.contains(&0x1b));
+
+    // `NO_COLOR=1` and `TERM=dumb` suppress non-explicit `color.branch=always`,
+    // while explicit `--color=always` still wins; `--machine` never emits ANSI.
+    let no_color_env = run_libra_command_with_env(
+        &["-c", "color.branch=always", "branch"],
+        root,
+        &[("NO_COLOR", "1")],
+    );
+    assert_cli_success(&no_color_env, "NO_COLOR=1 suppresses config color");
+    assert!(!no_color_env.stdout.contains(&0x1b));
+
+    let dumb_env = run_libra_command_with_env(
+        &["-c", "color.branch=always", "branch"],
+        root,
+        &[("TERM", "dumb")],
+    );
+    assert_cli_success(&dumb_env, "TERM=dumb suppresses config color");
+    assert!(!dumb_env.stdout.contains(&0x1b));
+
+    let explicit_over_env = run_libra_command_with_env(
+        &["branch", "--color=always"],
+        root,
+        &[("NO_COLOR", "1"), ("TERM", "dumb")],
+    );
+    assert_cli_success(&explicit_over_env, "explicit --color=always wins over env");
+    assert!(explicit_over_env.stdout.contains(&0x1b));
+
+    let machine_out =
+        run_libra_command(&["--machine", "-c", "color.branch=always", "branch"], root);
+    assert_cli_success(&machine_out, "--machine suppresses ANSI");
+    assert!(!machine_out.stdout.contains(&0x1b));
+
+    // Invalid `color.branch` or `color.branch.plain` fails closed with exit 128.
+    let bad_mode = run_libra_command(&["-c", "color.branch=bogus", "branch"], root);
+    assert_eq!(bad_mode.status.code(), Some(128));
+    let bad_plain = run_libra_command(
+        &[
+            "-c",
+            "color.branch=never",
+            "-c",
+            "color.branch.plain=bogus",
+            "branch",
+        ],
+        root,
+    );
+    assert_eq!(bad_plain.status.code(), Some(128));
+
+    // 3. `color.branch.upstream` styles `[<upstream>]` in `-vv` (default blue, custom green).
+    let short = libra_stdout(&["rev-parse", "--short", "HEAD"], root)
+        .trim()
+        .to_string();
+    let vv_default = run_libra_command(&["-c", "color.branch=always", "branch", "-vv"], root);
+    assert_cli_success(&vv_default, "branch -vv default upstream color");
+    let vv_default_str = String::from_utf8_lossy(&vv_default.stdout);
+    assert!(
+        vv_default_str.contains(&format!(
+            "* \x1b[32mmain\x1b[m {short} [\x1b[34morigin/main\x1b[m] one"
+        )),
+        "expected default blue upstream color, got: {vv_default_str:?}"
+    );
+
+    let vv_custom = run_libra_command(
+        &[
+            "-c",
+            "color.branch=always",
+            "-c",
+            "color.branch.upstream=green",
+            "-c",
+            "color.branch.plain=magenta",
+            "branch",
+            "-vv",
+        ],
+        root,
+    );
+    assert_cli_success(&vv_custom, "branch -vv custom upstream color");
+    let vv_custom_str = String::from_utf8_lossy(&vv_custom.stdout);
+    assert!(
+        vv_custom_str.contains("[\x1b[32morigin/main\x1b[m]"),
+        "expected custom green upstream color, got: {vv_custom_str:?}"
+    );
+
+    // 4. `--column` renders configured colors AND aligns columns by ANSI-stripped width.
+    let col_plain = run_libra_command_with_env(
+        &["branch", "--column=always", "--color=never"],
+        root,
+        &[("COLUMNS", "80")],
+    );
+    assert_cli_success(&col_plain, "branch --column plain");
+    let col_color = run_libra_command_with_env(
+        &[
+            "-c",
+            "color.branch=always",
+            "-c",
+            "color.branch.current=yellow",
+            "-c",
+            "color.branch.local=blue",
+            "branch",
+            "--column=always",
+        ],
+        root,
+        &[("COLUMNS", "80")],
+    );
+    assert_cli_success(&col_color, "branch --column color");
+    assert_eq!(
+        col_color.stdout,
+        b"  \x1b[34mfeat\x1b[m * \x1b[33mmain\x1b[m\n",
+        "column colored output mismatch: {:?}",
+        String::from_utf8_lossy(&col_color.stdout)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&col_plain.stdout),
+        "  feat * main\n"
+    );
+
+    // 5. Detached HEAD uses `color.branch.current` (not hardcoded green).
+    assert_cli_success(
+        &run_libra_command(&["switch", "--detach", "HEAD"], root),
+        "switch --detach",
+    );
+    let det_colored = run_libra_command(
+        &[
+            "-c",
+            "color.branch=always",
+            "-c",
+            "color.branch.current=yellow",
+            "branch",
+        ],
+        root,
+    );
+    assert_cli_success(&det_colored, "detached HEAD color.branch.current=yellow");
+    let det_str = String::from_utf8_lossy(&det_colored.stdout);
+    assert!(
+        det_str.starts_with(&format!("* \x1b[33m(HEAD detached at {short})\x1b[m\n")),
+        "expected yellow detached HEAD line, got: {det_str:?}"
+    );
+}
+
+#[test]
+fn rbt08_edit_description_and_branch_ops_expand_prior_tc0284() {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+
+    // Create desc-branch and switch away to second so @{-1} == desc-branch.
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-b", "desc-branch"], root),
+        "checkout -b desc-branch",
+    );
+    std::fs::write(root.join("d.txt"), "d\n").expect("write d");
+    assert_cli_success(&run_libra_command(&["add", "d.txt"], root), "add d");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "desc commit", "--no-verify"], root),
+        "commit desc",
+    );
+    let desc_oid = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], root).stdout)
+        .trim()
+        .to_string();
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-b", "second"], root),
+        "checkout -b second",
+    );
+    std::fs::write(root.join("s.txt"), "s\n").expect("write s");
+    assert_cli_success(&run_libra_command(&["add", "s.txt"], root), "add s");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "second commit", "--no-verify"], root),
+        "commit second",
+    );
+    let second_oid =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], root).stdout)
+            .trim()
+            .to_string();
+
+    // 1. TC-0284 (t3204#15): `EDITOR=... libra branch --edit-description @{-1}`
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let editor_script = root.join("fake-editor.sh");
+        std::fs::write(
+            &editor_script,
+            "#!/bin/sh\nprintf 'prior branch description\\n' > \"$1\"\n",
+        )
+        .expect("write fake editor");
+        let mut perms = std::fs::metadata(&editor_script)
+            .expect("stat fake editor")
+            .permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&editor_script, perms).expect("chmod fake editor");
+
+        let edit = run_libra_command_with_env(
+            &["branch", "--edit-description", "@{-1}"],
+            root,
+            &[("EDITOR", editor_script.to_str().expect("editor utf8"))],
+        );
+        assert_cli_success(&edit, "branch --edit-description @{-1}");
+
+        let desc_val =
+            run_libra_command(&["config", "get", "branch.desc-branch.description"], root);
+        assert_cli_success(&desc_val, "get branch.desc-branch.description");
+        assert_eq!(
+            String::from_utf8_lossy(&desc_val.stdout).trim(),
+            "prior branch description"
+        );
+        let second_desc = run_libra_command(&["config", "get", "branch.second.description"], root);
+        assert!(
+            !second_desc.status.success(),
+            "current branch description must stay unset"
+        );
+
+        // Also verify @{-1}@{upstream} with --edit-description.
+        assert_cli_success(
+            &run_libra_command(&["branch", "upstream-branch"], root),
+            "create upstream-branch",
+        );
+        assert_cli_success(
+            &run_libra_command(
+                &["branch", "--set-upstream-to=upstream-branch", "desc-branch"],
+                root,
+            ),
+            "set upstream of desc-branch",
+        );
+        let edit_up = run_libra_command_with_env(
+            &["branch", "--edit-description", "@{-1}@{upstream}"],
+            root,
+            &[("EDITOR", editor_script.to_str().expect("editor utf8"))],
+        );
+        assert_cli_success(&edit_up, "branch --edit-description @{-1}@{upstream}");
+        let up_desc = run_libra_command(
+            &["config", "get", "branch.upstream-branch.description"],
+            root,
+        );
+        assert_cli_success(&up_desc, "get upstream-branch description");
+        assert_eq!(
+            String::from_utf8_lossy(&up_desc.stdout).trim(),
+            "prior branch description"
+        );
+    }
+
+    // 2. DEFER-BR-07: `branch -f @{-1} HEAD` moves `desc-branch` to `second_oid`.
+    assert_ne!(desc_oid, second_oid);
+    assert_cli_success(
+        &run_libra_command(&["branch", "-f", "@{-1}", "HEAD"], root),
+        "branch -f @{-1} HEAD",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "desc-branch"], root).stdout)
+            .trim(),
+        second_oid
+    );
+
+    // 3. `branch @{-1}` fails with already-exists (not invalid name).
+    let create_existing = run_libra_command(&["branch", "@{-1}"], root);
+    assert!(!create_existing.status.success());
+    let ce_stderr = String::from_utf8_lossy(&create_existing.stderr);
+    assert!(
+        ce_stderr.contains("desc-branch") && ce_stderr.contains("already exists"),
+        "expected already-exists for desc-branch, got: {ce_stderr}"
+    );
+
+    // 4. `branch -c @{-1} copied-prior` and `branch -m @{-1} renamed-prior`.
+    assert_cli_success(
+        &run_libra_command(&["branch", "-c", "@{-1}", "copied-prior"], root),
+        "branch -c @{-1} copied-prior",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "copied-prior"], root).stdout)
+            .trim(),
+        second_oid
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "-m", "@{-1}", "renamed-prior"], root),
+        "branch -m @{-1} renamed-prior",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "renamed-prior"], root).stdout)
+            .trim(),
+        second_oid
+    );
+    assert!(
+        !run_libra_command(&["rev-parse", "--verify", "refs/heads/desc-branch"], root)
+            .status
+            .success(),
+        "desc-branch must be renamed away"
+    );
+
+    // 5. Missing @{-99} fails cleanly with invalid branch name diagnostic.
+    let bad_prior = run_libra_command(&["branch", "-m", "@{-99}", "nope"], root);
+    assert!(!bad_prior.status.success());
+    let bp_stderr = String::from_utf8_lossy(&bad_prior.stderr);
+    assert!(
+        bp_stderr.contains("@{-99}"),
+        "expected diagnostic mentioning @{{-99}}, got: {bp_stderr}"
+    );
+}
+
+#[test]
+fn rbt11_branch_lists_heads_symrefs_and_t3203_ahead_behind_tc0301_tc0305() {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+
+    // Build pinned t3203 fixture:
+    // - c1 tagged `fromtag`
+    // - branch-one at c2 (1 commit ahead of fromtag)
+    // - branch-two at c1 (at fromtag)
+    // - main at c3 (2 commits ahead of fromtag)
+    // - detach HEAD at `fromtag` then advance with c_det so HEAD is
+    //   `(HEAD detached from fromtag)` and has distinct ahead-behind counts!
+    assert_cli_success(&run_libra_command(&["tag", "fromtag"], root), "tag fromtag");
+    assert_cli_success(
+        &run_libra_command(&["branch", "branch-two"], root),
+        "branch branch-two at c1",
+    );
+
+    std::fs::write(root.join("b2.txt"), "c2\n").expect("write c2");
+    assert_cli_success(&run_libra_command(&["add", "b2.txt"], root), "add c2");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c2", "--no-verify"], root),
+        "commit c2",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "branch-one"], root),
+        "branch branch-one at c2",
+    );
+    let b1_oid =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "branch-one"], root).stdout)
+            .trim()
+            .to_string();
+
+    std::fs::write(root.join("b3.txt"), "c3\n").expect("write c3");
+    assert_cli_success(&run_libra_command(&["add", "b3.txt"], root), "add c3");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c3", "--no-verify"], root),
+        "commit c3",
+    );
+
+    // Seed remote-tracking branch and refs/heads/* symbolic refs (+ dangling & cyclic).
+    assert_cli_success(
+        &run_libra_command(
+            &["update-ref", "refs/remotes/origin/branch-one", &b1_oid],
+            root,
+        ),
+        "seed origin/branch-one",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "symbolic-ref",
+                "refs/heads/ref-to-branch",
+                "refs/heads/branch-one",
+            ],
+            root,
+        ),
+        "symbolic-ref ref-to-branch",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "symbolic-ref",
+                "refs/heads/ref-to-remote",
+                "refs/remotes/origin/branch-one",
+            ],
+            root,
+        ),
+        "symbolic-ref ref-to-remote",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "symbolic-ref",
+                "refs/heads/ref-to-dangling",
+                "refs/heads/missing-target",
+            ],
+            root,
+        ),
+        "symbolic-ref ref-to-dangling",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "symbolic-ref",
+                "refs/heads/ref-to-cycle",
+                "refs/heads/ref-to-cycle",
+            ],
+            root,
+        ),
+        "symbolic-ref ref-to-cycle",
+    );
+
+    // Part A: detach HEAD AT `fromtag` (ahead-behind: branch-one/ref-to-* are `1 0`,
+    // branch-two is `0 0`, main is `2 0`).
+    assert_cli_success(
+        &run_libra_command(&["checkout", "fromtag"], root),
+        "checkout fromtag",
+    );
+
+    // 1. Default `libra branch` renders `<sym> -> <short-target>` and omits dangling/cyclic.
+    let plain = run_libra_command(&["branch"], root);
+    assert_cli_success(&plain, "branch default listing");
+    assert_eq!(
+        String::from_utf8_lossy(&plain.stdout),
+        concat!(
+            "* (HEAD detached at fromtag)\n",
+            "  branch-one\n",
+            "  branch-two\n",
+            "  main\n",
+            "  ref-to-branch -> branch-one\n",
+            "  ref-to-remote -> origin/branch-one\n",
+        )
+    );
+
+    // 2. `branch -v` renders symrefs with commit OID + subject (no `->`), matching Git.
+    let verbose = run_libra_command(&["branch", "-v"], root);
+    assert_cli_success(&verbose, "branch -v listing");
+    let v_str = String::from_utf8_lossy(&verbose.stdout);
+    let b1_short = &b1_oid[..7];
+    assert!(
+        v_str.contains("  ref-to-branch") && v_str.contains(&format!("{b1_short} c2")),
+        "branch -v should list ref-to-branch with target commit: {v_str}"
+    );
+    assert!(
+        !v_str.contains("ref-to-branch ->"),
+        "branch -v must not print '->' for local symref: {v_str}"
+    );
+
+    // 3. `%(symref)` and `%(symref:short)` reflect each symref's target.
+    let sym_fmt = run_libra_command(
+        &["branch", "--format=%(refname)|%(symref)|%(symref:short)"],
+        root,
+    );
+    assert_cli_success(&sym_fmt, "branch --format %(symref)");
+    assert_eq!(
+        String::from_utf8_lossy(&sym_fmt.stdout),
+        concat!(
+            "(HEAD detached at fromtag)||\n",
+            "refs/heads/branch-one||\n",
+            "refs/heads/branch-two||\n",
+            "refs/heads/main||\n",
+            "refs/heads/ref-to-branch|refs/heads/branch-one|branch-one\n",
+            "refs/heads/ref-to-remote|refs/remotes/origin/branch-one|origin/branch-one\n",
+        )
+    );
+
+    // 4. Filters (`--points-at`, `<pattern>`) apply to resolved `refs/heads/*` symrefs.
+    let pts = run_libra_command(&["branch", "--points-at", "branch-one"], root);
+    assert_cli_success(&pts, "branch --points-at branch-one");
+    assert_eq!(
+        String::from_utf8_lossy(&pts.stdout),
+        concat!(
+            "  branch-one\n",
+            "  ref-to-branch -> branch-one\n",
+            "  ref-to-remote -> origin/branch-one\n",
+        )
+    );
+
+    // 5. TC-0305 (t3203#32) & TC-0301 (t3203#33) with `(HEAD detached at fromtag)`:
+    //    ref-to-branch 1 0, ref-to-remote 1 0, main 2 0, branch-two 0 0.
+    let ab_default = run_libra_command(
+        &["branch", "--format=%(refname) %(ahead-behind:HEAD)"],
+        root,
+    );
+    assert_cli_success(&ab_default, "t3203#32 ahead-behind default");
+    assert_eq!(
+        String::from_utf8_lossy(&ab_default.stdout),
+        concat!(
+            "(HEAD detached at fromtag) 0 0\n",
+            "refs/heads/branch-one 1 0\n",
+            "refs/heads/branch-two 0 0\n",
+            "refs/heads/main 2 0\n",
+            "refs/heads/ref-to-branch 1 0\n",
+            "refs/heads/ref-to-remote 1 0\n",
+        )
+    );
+
+    let ab_asc = run_libra_command(
+        &[
+            "branch",
+            "--format=%(refname) %(ahead-behind:HEAD)",
+            "--sort=refname",
+            "--sort=ahead-behind:HEAD",
+        ],
+        root,
+    );
+    assert_cli_success(&ab_asc, "t3203#33 --sort=ahead-behind:HEAD");
+    assert_eq!(
+        String::from_utf8_lossy(&ab_asc.stdout),
+        concat!(
+            "(HEAD detached at fromtag) 0 0\n",
+            "refs/heads/branch-two 0 0\n",
+            "refs/heads/branch-one 1 0\n",
+            "refs/heads/ref-to-branch 1 0\n",
+            "refs/heads/ref-to-remote 1 0\n",
+            "refs/heads/main 2 0\n",
+        )
+    );
+
+    let ab_desc = run_libra_command(
+        &[
+            "branch",
+            "--format=%(refname) %(ahead-behind:HEAD)",
+            "--sort=refname",
+            "--sort=-ahead-behind:HEAD",
+        ],
+        root,
+    );
+    assert_cli_success(&ab_desc, "t3203#33 --sort=-ahead-behind:HEAD");
+    assert_eq!(
+        String::from_utf8_lossy(&ab_desc.stdout),
+        concat!(
+            "(HEAD detached at fromtag) 0 0\n",
+            "refs/heads/main 2 0\n",
+            "refs/heads/branch-one 1 0\n",
+            "refs/heads/ref-to-branch 1 0\n",
+            "refs/heads/ref-to-remote 1 0\n",
+            "refs/heads/branch-two 0 0\n",
+        )
+    );
+
+    // Part B: advance detached HEAD so label becomes `(HEAD detached from fromtag)`.
+    std::fs::write(root.join("det.txt"), "det\n").expect("write det");
+    assert_cli_success(&run_libra_command(&["add", "det.txt"], root), "add det");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "detached commit", "--no-verify"], root),
+        "commit det",
+    );
+    let from_ab = run_libra_command(
+        &[
+            "branch",
+            "--format=%(refname) %(ahead-behind:HEAD)",
+            "--sort=refname",
+            "--sort=-ahead-behind:HEAD",
+        ],
+        root,
+    );
+    assert_cli_success(&from_ab, "t3203#33 detached from fromtag");
+    assert_eq!(
+        String::from_utf8_lossy(&from_ab.stdout),
+        concat!(
+            "(HEAD detached from fromtag) 0 0\n",
+            "refs/heads/main 2 1\n",
+            "refs/heads/branch-one 1 1\n",
+            "refs/heads/ref-to-branch 1 1\n",
+            "refs/heads/ref-to-remote 1 1\n",
+            "refs/heads/branch-two 0 1\n",
+        )
+    );
+}
+
+/// CFP-03 AC5 (`TC-0180` / `t/t3200-branch.sh#188`):
+/// `libra branch --delete-merged <pattern>` with `--dry-run`, `remote.<r>.push`
+/// self-push skip, `branch.<name>.deleteMerged=false`, bare remote name via
+/// `refs/remotes/<r>/HEAD`, local upstream chain protection, branch-pattern
+/// filtering, `-i`, and `--json`.
+#[test]
+fn cfp03_branch_delete_merged_git_parity() {
+    let tmp = tempdir().expect("tempdir");
+    let origin = tmp.path().join("origin.git");
+    let custom = tmp.path().join("custom.git");
+    let work = tmp.path().join("work");
+    fs::create_dir_all(&origin).expect("mkdir origin");
+    fs::create_dir_all(&custom).expect("mkdir custom");
+    fs::create_dir_all(&work).expect("mkdir work");
+
+    assert_cli_success(
+        &run_libra_command(&["init", "--bare", origin.to_str().unwrap()], tmp.path()),
+        "init bare origin",
+    );
+    assert_cli_success(
+        &run_libra_command(&["init", "--bare", custom.to_str().unwrap()], tmp.path()),
+        "init bare custom",
+    );
+
+    init_repo_via_cli(&work);
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Delete Merged"], &work),
+        "user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "dm@example.com"], &work),
+        "user.email",
+    );
+    fs::write(work.join("base.txt"), "base\n").expect("write base");
+    assert_cli_success(&run_libra_command(&["add", "base.txt"], &work), "add base");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "base", "--no-verify"], &work),
+        "commit base",
+    );
+
+    // 1. `--dry-run` without `--delete-merged` must fail with exit 128.
+    let bad_dry = run_libra_command(&["branch", "--dry-run"], &work);
+    assert_eq!(
+        bad_dry.status.code(),
+        Some(128),
+        "expected exit 128 for --dry-run without --delete-merged, stderr={}",
+        String::from_utf8_lossy(&bad_dry.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&bad_dry.stderr).contains("--dry-run requires --delete-merged")
+    );
+
+    // 2. Push `main` to origin & custom, fetch so tracking refs exist.
+    assert_cli_success(
+        &run_libra_command(
+            &["remote", "add", "origin", origin.to_str().unwrap()],
+            &work,
+        ),
+        "remote add origin",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["remote", "add", "custom", custom.to_str().unwrap()],
+            &work,
+        ),
+        "remote add custom",
+    );
+    assert_cli_success(
+        &run_libra_command(&["push", "-u", "origin", "main"], &work),
+        "push -u origin main",
+    );
+    assert_cli_success(
+        &run_libra_command(&["push", "custom", "main"], &work),
+        "push custom main",
+    );
+    assert_cli_success(
+        &run_libra_command(&["fetch", "origin"], &work),
+        "fetch origin",
+    );
+    assert_cli_success(
+        &run_libra_command(&["fetch", "custom"], &work),
+        "fetch custom",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/main",
+            ],
+            &work,
+        ),
+        "set origin/HEAD",
+    );
+
+    // Create branches at base (merged into origin/main & custom/main):
+    // - `feat/merged`: tracks origin/main -> eligible for deletion
+    // - `feat/protected`: tracks origin/main, branch.feat/protected.deleteMerged = false -> skipped
+    // - `feat/unmerged`: tracks origin/main, has extra commit -> NOT merged
+    // - `custom-push-same`: tracks custom/main, remote.custom.push maps it to refs/heads/main -> skipped (`t3200#188`)
+    // - `chain-a` -> tracks origin/main (merged)
+    // - `chain-b` -> tracks local `chain-a` (merged)
+    // - `chain-c` -> tracks local `chain-b` (unmerged) => `chain-b` spared & upstream cleared; `chain-a` deleted!
+    // - `stay-here`: checked out so `main` is NOT current (we can verify `main` is skipped due to same-name push!)
+    assert_cli_success(
+        &run_libra_command(&["branch", "--track", "feat/merged", "origin/main"], &work),
+        "create feat/merged",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["branch", "--track", "feat/protected", "origin/main"],
+            &work,
+        ),
+        "create feat/protected",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["config", "branch.feat/protected.deleteMerged", "false"],
+            &work,
+        ),
+        "disable deleteMerged on feat/protected",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["branch", "--track", "feat/unmerged", "origin/main"],
+            &work,
+        ),
+        "create feat/unmerged",
+    );
+    assert_cli_success(
+        &run_libra_command(&["switch", "feat/unmerged"], &work),
+        "switch feat/unmerged",
+    );
+    fs::write(work.join("unmerged.txt"), "unmerged\n").expect("write unmerged");
+    assert_cli_success(
+        &run_libra_command(&["add", "unmerged.txt"], &work),
+        "add unmerged",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "unmerged", "--no-verify"], &work),
+        "commit unmerged",
+    );
+
+    // Custom push refspec redirecting `custom-push-same` to `custom`'s `main` (same as its upstream!).
+    assert_cli_success(
+        &run_libra_command(
+            &["branch", "--track", "custom-push-same", "custom/main"],
+            &work,
+        ),
+        "create custom-push-same",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "config",
+                "remote.custom.push",
+                "refs/heads/custom-push-same:refs/heads/main",
+            ],
+            &work,
+        ),
+        "set remote.custom.push",
+    );
+
+    // Local upstream chain: chain-a -> origin/main, chain-b -> chain-a, chain-c -> chain-b (unmerged)
+    assert_cli_success(
+        &run_libra_command(&["branch", "--track", "chain-a", "origin/main"], &work),
+        "create chain-a",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "--track=direct", "chain-b", "chain-a"], &work),
+        "create chain-b",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["switch", "-c", "chain-c", "--track=direct", "chain-b"],
+            &work,
+        ),
+        "create chain-c",
+    );
+    fs::write(work.join("chain.txt"), "chain-c\n").expect("write chain");
+    assert_cli_success(
+        &run_libra_command(&["add", "chain.txt"], &work),
+        "add chain",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "chain-c", "--no-verify"], &work),
+        "commit chain-c",
+    );
+
+    // Switch to an unrelated branch `stay-here` so `main` is NOT checked out.
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "stay-here", "main"], &work),
+        "switch -c stay-here",
+    );
+
+    let branch_exists = |name: &str| {
+        run_libra_command(
+            &["show-ref", "--verify", &format!("refs/heads/{name}")],
+            &work,
+        )
+        .status
+        .success()
+    };
+
+    // 3. Dry run with bare remote name `origin` (resolves via `refs/remotes/origin/HEAD` -> `origin/main`).
+    //    `chain-a` is protected here because `chain-b` (tracking `chain-a`) does not match `origin`!
+    let dry = run_libra_command(&["branch", "--dry-run", "--delete-merged", "origin"], &work);
+    assert_cli_success(&dry, "branch --dry-run --delete-merged origin");
+    let dry_out = String::from_utf8_lossy(&dry.stdout);
+    let dry_err = String::from_utf8_lossy(&dry.stderr);
+    assert!(
+        dry_out.contains("Would delete branch feat/merged"),
+        "dry-run stdout:\n{dry_out}"
+    );
+    assert!(
+        !dry_out.contains("Would delete branch chain-a"),
+        "chain-a must be protected while chain-b is not matched:\n{dry_out}"
+    );
+    assert!(
+        !dry_out.contains("Would delete branch main"),
+        "same-name main must be skipped:\n{dry_out}"
+    );
+    assert!(
+        !dry_out.contains("Would delete branch feat/unmerged"),
+        "unmerged branch must be skipped:\n{dry_out}"
+    );
+    assert!(
+        !dry_out.contains("Would delete branch chain-b"),
+        "local upstream of unmerged chain-c must be spared:\n{dry_out}"
+    );
+    assert!(
+        dry_err.contains("Skipping 'feat/protected' (branch.feat/protected.deleteMerged is false)"),
+        "expected deleteMerged=false skip notice on stderr:\n{dry_err}"
+    );
+    assert!(
+        branch_exists("feat/merged") && branch_exists("chain-a"),
+        "dry-run must not delete any branch"
+    );
+
+    // Dry run matching BOTH `origin` and `chain-a` DOES plan deleting `chain-a` while sparing `chain-b`!
+    let dry_both = run_libra_command(
+        &[
+            "branch",
+            "--dry-run",
+            "--delete-merged",
+            "origin",
+            "--delete-merged",
+            "chain-a",
+        ],
+        &work,
+    );
+    assert_cli_success(
+        &dry_both,
+        "branch --dry-run --delete-merged origin --delete-merged chain-a",
+    );
+    let dry_both_out = String::from_utf8_lossy(&dry_both.stdout);
+    assert!(
+        dry_both_out.contains("Would delete branch feat/merged")
+            && dry_both_out.contains("Would delete branch chain-a")
+            && !dry_both_out.contains("Would delete branch chain-b"),
+        "dry-run both stdout:\n{dry_both_out}"
+    );
+
+    // 4. Custom push mapping protection (`t/t3200-branch.sh#188`):
+    //    `custom-push-same` pushes to `custom/main`, so `--delete-merged custom/main` must skip it!
+    let custom_out = run_libra_command(&["branch", "--delete-merged", "custom/main"], &work);
+    assert_cli_success(&custom_out, "branch --delete-merged custom/main");
+    assert!(
+        branch_exists("custom-push-same"),
+        "branch pushing to its own upstream via remote.custom.push must not be deleted"
+    );
+
+    // Adding a negative push refspec `^refs/heads/custom-push-same` un-maps it -> now deletable!
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "config",
+                "--add",
+                "remote.custom.push",
+                "^refs/heads/custom-push-same",
+            ],
+            &work,
+        ),
+        "add negative push refspec",
+    );
+    let custom_del = run_libra_command(&["branch", "--delete-merged", "custom/main"], &work);
+    assert_cli_success(
+        &custom_del,
+        "delete custom-push-same after negative push refspec",
+    );
+    assert!(
+        !branch_exists("custom-push-same"),
+        "negative push refspec removes self-push protection, so branch must be deleted"
+    );
+
+    // 5. Real `--delete-merged origin/main` + `--delete-merged chain-a`:
+    //    deletes `feat/merged` and `chain-a`, spares `chain-b` (clearing its upstream!),
+    //    keeps `main`, `feat/protected`, `feat/unmerged`, `chain-c`, `stay-here`.
+    let real = run_libra_command(
+        &[
+            "branch",
+            "--delete-merged",
+            "origin/main",
+            "--delete-merged",
+            "chain-a",
+        ],
+        &work,
+    );
+    assert_cli_success(
+        &real,
+        "branch --delete-merged origin/main --delete-merged chain-a",
+    );
+    let real_out = String::from_utf8_lossy(&real.stdout);
+    assert!(real_out.contains("Deleted branch feat/merged"));
+    assert!(real_out.contains("Deleted branch chain-a"));
+    assert!(!branch_exists("feat/merged"));
+    assert!(!branch_exists("chain-a"));
+    assert!(branch_exists("main"), "same-name main kept");
+    assert!(branch_exists("feat/protected"), "deleteMerged=false kept");
+    assert!(branch_exists("feat/unmerged"), "unmerged kept");
+    assert!(branch_exists("chain-b"), "spared local upstream kept");
+    assert!(branch_exists("chain-c"), "unmerged child kept");
+    assert!(branch_exists("stay-here"), "current branch kept");
+
+    // `chain-b` was spared while its local upstream `chain-a` was deleted -> upstream cleared!
+    assert!(
+        !run_libra_command(&["config", "get", "branch.chain-b.remote"], &work)
+            .status
+            .success(),
+        "spared branch.chain-b.remote must be cleared when chain-a is deleted"
+    );
+    assert!(
+        !run_libra_command(&["config", "get", "branch.chain-b.merge"], &work)
+            .status
+            .success(),
+        "spared branch.chain-b.merge must be cleared when chain-a is deleted"
+    );
+
+    // 6. Redirecting `remote.origin.push` away from `refs/heads/main` allows deleting `main`!
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "config",
+                "remote.origin.push",
+                "refs/heads/*:refs/heads/published/*",
+            ],
+            &work,
+        ),
+        "redirect remote.origin.push",
+    );
+    let json_del = run_libra_command(
+        &[
+            "--json",
+            "branch",
+            "--delete-merged",
+            "origin/main",
+            "MAIN",
+            "-i",
+        ],
+        &work,
+    );
+    assert_cli_success(
+        &json_del,
+        "--json branch --delete-merged origin/main MAIN -i",
+    );
+    assert!(
+        !branch_exists("main"),
+        "main must be deleted when remote.origin.push redirects it away and -i matches MAIN"
+    );
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&json_del.stdout).expect("valid json output");
+    assert_eq!(parsed["data"]["dry_run"], false);
+    assert_eq!(parsed["data"]["deleted"][0]["name"], "main");
+}
+
+/// GIC-07 (`#686`, AC1, TC-0233 / `t/t3200-branch.sh#95`):
+/// `branch -d` and `branch -D` refuse deleting a branch held by an active
+/// `bisect` session in THIS or ANY OTHER worktree on both SQLite and pure-Redb.
+#[test]
+fn branch_delete_refuses_active_bisect_in_worktree_tc0233() {
+    let dir = tempdir().expect("tempdir");
+    let p = dir.path();
+    assert_cli_success(
+        &run_libra_command(&["init", "--initial-branch", "main"], p),
+        "init",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Test"], p),
+        "name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "test@example.com"], p),
+        "email",
+    );
+    for (idx, content) in [(1, "1\n"), (2, "2\n"), (3, "3\n")] {
+        std::fs::write(p.join("a.txt"), content).unwrap();
+        assert_cli_success(&run_libra_command(&["add", "a.txt"], p), "add");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", &format!("c{idx}"), "--no-verify"], p),
+            "commit",
+        );
+    }
+
+    // Create linked worktree `my7` at `./my7` with branch `my7` via `--git-compat -b my7`.
+    assert_cli_success(
+        &run_libra_command(&["worktree", "add", "--git-compat", "-b", "my7", "my7"], p),
+        "worktree add --git-compat -b my7 my7",
+    );
+    let wt = p.join("my7");
+    let wt_str = wt.to_str().expect("utf8 wt");
+    for (idx, content) in [(1, "w1\n"), (2, "w2\n")] {
+        std::fs::write(wt.join("w.txt"), content).unwrap();
+        assert_cli_success(
+            &run_libra_command(&["-C", wt_str, "add", "w.txt"], p),
+            "wt add",
+        );
+        assert_cli_success(
+            &run_libra_command(
+                &[
+                    "-C",
+                    wt_str,
+                    "commit",
+                    "-m",
+                    &format!("w{idx}"),
+                    "--no-verify",
+                ],
+                p,
+            ),
+            "wt commit",
+        );
+    }
+
+    // Start bisect in `my7` (detaching HEAD while recording `orig_head_name = "my7"`).
+    assert_cli_success(
+        &run_libra_command(&["-C", wt_str, "bisect", "start", "HEAD", "HEAD~2"], p),
+        "-C my7 bisect start HEAD HEAD~2",
+    );
+
+    // 1. `branch -d my7` from main worktree must fail with bisect in-use diagnostic.
+    let del_main = run_libra_command(&["branch", "-d", "my7"], p);
+    assert_eq!(del_main.status.code(), Some(1));
+    let del_main_err = String::from_utf8_lossy(&del_main.stderr);
+    assert!(
+        del_main_err.contains("cannot delete branch 'my7' used by worktree")
+            && del_main_err.contains("bisect"),
+        "expected bisect in-use error from main, got: {del_main_err}"
+    );
+
+    // 2. `branch -d my7` from inside `my7` itself must ALSO fail.
+    let del_wt = run_libra_command(&["-C", wt_str, "branch", "-d", "my7"], p);
+    assert_eq!(del_wt.status.code(), Some(1));
+    let del_wt_err = String::from_utf8_lossy(&del_wt.stderr);
+    assert!(
+        del_wt_err.contains("cannot delete branch 'my7' used by worktree")
+            && del_wt_err.contains("bisect"),
+        "expected bisect in-use error from wt, got: {del_wt_err}"
+    );
+
+    // 3. `branch -D my7` must ALSO fail while bisect holds `my7`.
+    let force_del = run_libra_command(&["branch", "-D", "my7"], p);
+    assert_eq!(force_del.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&force_del.stderr)
+            .contains("cannot delete branch 'my7' used by worktree"),
+        "branch -D must also refuse deleting bisect-held branch"
+    );
+
+    // Branch `my7` still exists.
+    assert_cli_success(
+        &run_libra_command(&["rev-parse", "--verify", "refs/heads/my7"], p),
+        "my7 still exists",
+    );
+
+    // After `bisect reset` and detaching `my7`, `branch -D my7` succeeds.
+    assert_cli_success(
+        &run_libra_command(&["-C", wt_str, "bisect", "reset"], p),
+        "-C my7 bisect reset",
+    );
+    assert_cli_success(
+        &run_libra_command(&["-C", wt_str, "switch", "--detach", "HEAD"], p),
+        "detach wt",
+    );
+    assert_cli_success(
+        &run_libra_command(&["branch", "-D", "my7"], p),
+        "branch -D my7 after bisect reset & detach",
+    );
+
+    // 4. Main-worktree bisect also guards its own `orig_head_name` branch against `branch -d`.
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "local-bisect"], p),
+        "switch local-bisect",
+    );
+    assert_cli_success(
+        &run_libra_command(&["bisect", "start", "HEAD", "HEAD~2"], p),
+        "main bisect start",
+    );
+    let del_local = run_libra_command(&["branch", "-d", "local-bisect"], p);
+    assert_eq!(del_local.status.code(), Some(1));
+    let del_local_err = String::from_utf8_lossy(&del_local.stderr);
+    assert!(
+        del_local_err.contains("cannot delete branch 'local-bisect' used by worktree")
+            && del_local_err.contains("bisect"),
+        "main bisect must guard local-bisect: {del_local_err}"
+    );
+}
+
+/// GIC-07 (`#686`, AC2, `DEFER-BR-02` / `t/t3200-branch.sh` #163, #164, #166, #167):
+/// global `-C` works with `branch.sort` validation (`TC-0236`), `--no-sort`
+/// (`TC-0295`/`TC-0297`), and explicit `--sort` override (`TC-0302`).
+#[test]
+fn branch_t3200_defer_br02_global_c_sort_controls_tc0236_tc0295_tc0302() {
+    let outer = tempdir().expect("outer tempdir");
+    let repo = outer.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let repo_str = repo.to_str().expect("utf8");
+
+    assert_cli_success(
+        &run_libra_command(
+            &["-C", repo_str, "init", "--initial-branch", "main"],
+            outer.path(),
+        ),
+        "-C init",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["-C", repo_str, "config", "user.name", "Test"],
+            outer.path(),
+        ),
+        "name",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["-C", repo_str, "config", "user.email", "test@example.com"],
+            outer.path(),
+        ),
+        "email",
+    );
+    std::fs::write(repo.join("a.txt"), "1\n").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["-C", repo_str, "add", "a.txt"], outer.path()),
+        "add",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["-C", repo_str, "commit", "-m", "c1", "--no-verify"],
+            outer.path(),
+        ),
+        "c1",
+    );
+    assert_cli_success(
+        &run_libra_command(&["-C", repo_str, "branch", "alpha"], outer.path()),
+        "branch alpha",
+    );
+    assert_cli_success(
+        &run_libra_command(&["-C", repo_str, "branch", "zeta"], outer.path()),
+        "branch zeta",
+    );
+
+    // TC-0295 / TC-0297 / TC-0302 (`t3200#163,#164,#166`): configured `branch.sort=-refname`,
+    // overridden by `--no-sort` and `--sort=refname`.
+    assert_cli_success(
+        &run_libra_command(
+            &["-C", repo_str, "config", "branch.sort", "-refname"],
+            outer.path(),
+        ),
+        "set branch.sort=-refname",
+    );
+    let desc = run_libra_command(
+        &["-C", repo_str, "branch", "--format=%(refname:short)"],
+        outer.path(),
+    );
+    assert_cli_success(&desc, "branch with configured -refname");
+    let desc_lines: Vec<&str> = std::str::from_utf8(&desc.stdout).unwrap().lines().collect();
+    assert_eq!(desc_lines, vec!["zeta", "main", "alpha"]);
+
+    let no_sort = run_libra_command(
+        &[
+            "-C",
+            repo_str,
+            "branch",
+            "--no-sort",
+            "--format=%(refname:short)",
+        ],
+        outer.path(),
+    );
+    assert_cli_success(&no_sort, "branch --no-sort");
+    let no_sort_lines: Vec<&str> = std::str::from_utf8(&no_sort.stdout)
+        .unwrap()
+        .lines()
+        .collect();
+    assert_eq!(no_sort_lines, vec!["alpha", "main", "zeta"]);
+
+    let asc = run_libra_command(
+        &[
+            "-C",
+            repo_str,
+            "branch",
+            "--sort=refname",
+            "--format=%(refname:short)",
+        ],
+        outer.path(),
+    );
+    assert_cli_success(&asc, "branch --sort=refname");
+    let asc_lines: Vec<&str> = std::str::from_utf8(&asc.stdout).unwrap().lines().collect();
+    assert_eq!(asc_lines, vec!["alpha", "main", "zeta"]);
+
+    // TC-0236 (`t3200#167`): invalid `branch.sort` fails with diagnostic (and `--no-sort` overrides it).
+    assert_cli_success(
+        &run_libra_command(
+            &["-C", repo_str, "config", "branch.sort", "invalid-sort-key"],
+            outer.path(),
+        ),
+        "set invalid branch.sort",
+    );
+    let bad = run_libra_command(&["-C", repo_str, "branch"], outer.path());
+    assert!(!bad.status.success(), "invalid branch.sort must fail");
+    let override_bad = run_libra_command(
+        &[
+            "-C",
+            repo_str,
+            "branch",
+            "--no-sort",
+            "--format=%(refname:short)",
+        ],
+        outer.path(),
+    );
+    assert_cli_success(&override_bad, "--no-sort overrides invalid branch.sort");
+}
+
+#[cfg(feature = "storage-sqlite")]
+#[tokio::test]
+async fn branch_delete_fails_closed_when_sqlite_bisect_table_missing() {
+    use sea_orm::{ConnectionTrait, Database, Statement};
+
+    let dir = tempdir().expect("tempdir");
+    let p = dir.path();
+    let env = [("LIBRA_STORAGE_BACKEND", "sqlite")];
+
+    assert_cli_success(
+        &run_libra_command_with_env(&["init", "--initial-branch", "main"], p, &env),
+        "init sqlite repo",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["config", "user.name", "Test"], p, &env),
+        "set name",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["config", "user.email", "test@example.com"], p, &env),
+        "set email",
+    );
+    fs::write(p.join("a.txt"), "hello\n").expect("write a.txt");
+    assert_cli_success(
+        &run_libra_command_with_env(&["add", "a.txt"], p, &env),
+        "add",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["commit", "-m", "initial", "--no-verify"], p, &env),
+        "commit",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["branch", "topic"], p, &env),
+        "create topic branch",
+    );
+
+    // Drop `bisect_state` after migrations have already run (simulating DB
+    // corruption or an incomplete migration) and verify both `-d` and `-D`
+    // fail closed without deleting `topic`.
+    let db_url = format!(
+        "sqlite://{}?mode=rw",
+        p.join(".libra").join("libra.db").display()
+    );
+    let mut opts = sea_orm::ConnectOptions::new(db_url);
+    opts.max_connections(1);
+    let db = Database::connect(opts).await.expect("connect sqlite");
+    db.execute_raw(Statement::from_string(
+        sea_orm::DatabaseBackend::Sqlite,
+        "DROP TABLE bisect_state".to_string(),
+    ))
+    .await
+    .expect("drop bisect_state");
+    db.close().await.expect("close sqlite");
+
+    for flag in ["-d", "-D"] {
+        let del = run_libra_command_with_env(&["branch", flag, "topic"], p, &env);
+        assert!(
+            !del.status.success(),
+            "branch {flag} must fail closed when bisect_state table is missing; stdout={:?} stderr={:?}",
+            String::from_utf8_lossy(&del.stdout),
+            String::from_utf8_lossy(&del.stderr),
+        );
+        let stderr = String::from_utf8_lossy(&del.stderr);
+        assert!(
+            stderr.contains("bisect"),
+            "expected bisect probe error in stderr for branch {flag}, got: {stderr}"
+        );
+        assert_cli_success(
+            &run_libra_command_with_env(&["rev-parse", "--verify", "refs/heads/topic"], p, &env),
+            "topic branch must remain intact after fail-closed delete",
+        );
+    }
+}
+
+/// CSR2-02 AC3 (#671): Upstream `t3200-branch.sh` #41–#43 (`TC-0220`, `TC-0221`,
+/// `TC-0222`) — deleting branches while on an unborn orphan branch:
+/// - Without upstream (unborn HEAD), `branch -d` refuses with `not fully merged`
+///   (never `fatal: cannot get HEAD commit`).
+/// - With a configured upstream that contains the branch, `branch -d` succeeds
+///   even when HEAD is unborn (matching Git `builtin/branch.c:check_branch_commit`).
+/// - With a configured upstream that does NOT contain the branch, `branch -d`
+///   refuses with `not fully merged`.
+#[test]
+fn csr2_02_t3200_orphan_branch_delete_sequences() {
+    let repo = tempdir().expect("tempdir");
+    let p = repo.path();
+    init_repo_via_cli(p);
+    configure_identity_via_cli(p);
+
+    fs::write(p.join("a.txt"), "c1\n").expect("write c1");
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], p), "add c1");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c1", "--no-verify"], p),
+        "commit c1",
+    );
+    let c1 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+
+    // Branch merged into main, with upstream tracking main.
+    assert_cli_success(
+        &run_libra_command(&["branch", "merged-with-upstream", &c1], p),
+        "create merged-with-upstream",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["branch", "--set-upstream-to=main", "merged-with-upstream"],
+            p,
+        ),
+        "set upstream for merged-with-upstream",
+    );
+
+    // Advance main so c1 is strictly behind main.
+    fs::write(p.join("a.txt"), "c2\n").expect("write c2");
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], p), "add c2");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c2", "--no-verify"], p),
+        "commit c2",
+    );
+
+    // Branch without upstream (at main).
+    assert_cli_success(
+        &run_libra_command(&["branch", "to-delete-no-upstream"], p),
+        "create to-delete-no-upstream",
+    );
+
+    // Diverged branch tracking main (NOT merged into main).
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-b", "unmerged-with-upstream", &c1], p),
+        "checkout -b unmerged-with-upstream",
+    );
+    fs::write(p.join("diverge.txt"), "diverge\n").expect("write diverge");
+    assert_cli_success(
+        &run_libra_command(&["add", "diverge.txt"], p),
+        "add diverge",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "diverge", "--no-verify"], p),
+        "commit diverge",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["branch", "--set-upstream-to=main", "unmerged-with-upstream"],
+            p,
+        ),
+        "set upstream for unmerged-with-upstream",
+    );
+
+    // Switch to an unborn orphan branch (t3200#41-#43).
+    assert_cli_success(
+        &run_libra_command(&["checkout", "main"], p),
+        "checkout main",
+    );
+    assert_cli_success(
+        &run_libra_command(&["checkout", "--orphan", "orphan"], p),
+        "checkout --orphan orphan",
+    );
+    assert!(
+        !run_libra_command(&["rev-parse", "--verify", "HEAD"], p)
+            .status
+            .success(),
+        "HEAD must be unborn on orphan branch"
+    );
+
+    // 1. Unborn HEAD + no upstream: `branch -d` must fail with `not fully merged` (not `cannot get HEAD commit`).
+    let del_no_up = run_libra_command(&["branch", "-d", "to-delete-no-upstream"], p);
+    assert_eq!(
+        del_no_up.status.code(),
+        Some(1),
+        "branch -d on unborn HEAD without upstream must exit 1; stderr={}",
+        String::from_utf8_lossy(&del_no_up.stderr)
+    );
+    let stderr_no_up = String::from_utf8_lossy(&del_no_up.stderr);
+    assert!(
+        stderr_no_up.contains("not fully merged"),
+        "expected 'not fully merged' diagnostic, got: {stderr_no_up}"
+    );
+    assert!(
+        !stderr_no_up.contains("cannot get HEAD commit"),
+        "must not emit 'cannot get HEAD commit': {stderr_no_up}"
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["rev-parse", "--verify", "refs/heads/to-delete-no-upstream"],
+            p,
+        ),
+        "to-delete-no-upstream must still exist",
+    );
+
+    // 2. Unborn HEAD + merged into configured upstream (`main`): `branch -d` must succeed.
+    let del_merged_up = run_libra_command(&["branch", "-d", "merged-with-upstream"], p);
+    assert_cli_success(
+        &del_merged_up,
+        "branch -d merged-with-upstream on unborn HEAD must succeed",
+    );
+    assert!(
+        !run_libra_command(
+            &["rev-parse", "--verify", "refs/heads/merged-with-upstream"],
+            p
+        )
+        .status
+        .success(),
+        "merged-with-upstream must be deleted"
+    );
+
+    // 3. Unborn HEAD + NOT merged into configured upstream (`main`): `branch -d` must fail with `not fully merged`.
+    let del_unmerged_up = run_libra_command(&["branch", "-d", "unmerged-with-upstream"], p);
+    assert_eq!(
+        del_unmerged_up.status.code(),
+        Some(1),
+        "branch -d unmerged-with-upstream must exit 1; stderr={}",
+        String::from_utf8_lossy(&del_unmerged_up.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&del_unmerged_up.stderr).contains("not fully merged"),
+        "expected 'not fully merged', got: {}",
+        String::from_utf8_lossy(&del_unmerged_up.stderr)
+    );
+
+    // 4. `branch -D` force-deletes cleanly on unborn HEAD, and cleanup `checkout main` works.
+    assert_cli_success(
+        &run_libra_command(&["branch", "-D", "to-delete-no-upstream"], p),
+        "branch -D on unborn HEAD",
+    );
+    assert_cli_success(
+        &run_libra_command(&["checkout", "-f", "main"], p),
+        "checkout back to main from unborn orphan",
     );
 }

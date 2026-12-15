@@ -15,9 +15,14 @@ libra push [OPTIONS] [<repository> [<refspec>...]]
 
 `libra push` transfers commits, trees, blobs, and tags from the local repository to a
 remote. When invoked without arguments it pushes the current branch to its configured
-upstream remote. A configured local upstream (`branch.<name>.remote=.`) is refused
-before any network write (`LBR-CLI-003`, exit 129; Git `push` is 128 — intentional).
-Network support for local upstreams is deferred to [issues/480 HP-16](https://github.com/libra-tools/libra/issues/480). An explicit repository argument `.` keeps the existing `remote '.' not found` path. The `repository` may be an anonymous local-path / `file://` URL spec, which is resolved as a remote and reaches the local-push target check (issues/480 HP-06). When a `repository` and one or more `refspec` values are given, all
+upstream remote, including a local upstream (`branch.<name>.remote=.`, delivered by
+[issues/480 HP-16](https://github.com/libra-tools/libra/issues/480)). The `<repository>`
+argument may be a configured remote name, a URL, a local repository path (including `.`),
+or an unconfigured bare name that exists on disk (a configured remote of the same name
+always takes precedence; if reading remote configuration fails, push fails closed with
+`LBR-REPO-002` instead of falling back to a path). An anonymous target still records
+`refs/remotes/<arg>/<branch>` tracking rows in the local database (unlike Git, which
+writes no tracking refs for anonymous remotes). When a `repository` and one or more `refspec` values are given, all
 refspecs are validated before any network write and then sent in one receive-pack
 request. `--tags` pushes all local tags, and `--mirror` mirrors local branch/tag refs
 to the remote, including deletion of remote-only refs.
@@ -88,22 +93,25 @@ matching lease allows non-fast-forward updates and deletions.
 
 `--force` and `--force-with-lease` may be combined: `--force` overrides a stale
 lease (or a non-fast-forward rejection) and performs the update, marking it as a
-forced update in the human output (`(forced update)`). Without `--force`, a lease
-mismatch still refuses the update.
+forced update in the human output (`(forced update)`) even when the underlying
+ref update is a fast-forward. Without `--force`, a lease mismatch still refuses
+the update (`LBR-CONFLICT-002` with `stale info`).
 
 Pushing into a local Libra repository that has the target branch checked out
 consults the target's `receive.denyCurrentBranch`: `warn` updates the branch and
 prints `warning: updating the current branch`, `ignore` does it silently, and any
 other value (or no value) refuses with `LBR-REPO-003`. When the update is allowed
 only the target's refs change — its working tree and index are left alone, exactly
-like Git (so the target then reports the checked-out file as modified).
+like Git (so the target then reports the checked-out file as modified). When invoked
+as a hidden stdio server with `--namespace` or `GIT_NAMESPACE`, `receive-pack` applies namespace ref updates through report-status.
 
 A repository-only push (`libra push <remote>`) uses every `remote.<name>.push`
 value, in configuration order, through the same engine as command-line refspecs
 (wildcards and negative refspecs included). An explicit command-line refspec — or
-`--tags`/`--mirror` — ignores that configuration. Without either, a repository-only
-push is refused (`repository-only push requires a refspec, --tags, or --mirror`,
-`LBR-CLI-002`; Git falls back to `push.default` instead — an intentional difference).
+`--tags`/`--mirror` — ignores that configuration. When neither explicit refspecs
+nor `remote.<name>.push` is configured, Libra falls back to `push.default`
+(`simple` by default, supporting `nothing`, `current`, `upstream`/`tracking`,
+`simple`, and `matching`) and honors `push.autoSetupRemote=true` (`CFP-03`).
 
 ### `--prune` / wildcard / negative refspecs
 
@@ -126,18 +134,20 @@ nor a Libra repository fails with `remote '<name>' not found` (`LBR-CLI-003`).
 
 | Flag / Argument | Description | Example |
 |-----------------|-------------|---------|
-| `<repository>` | Remote name (e.g. `origin`). Required when `<refspec>`, `--tags`, or `--mirror` is used. | `libra push origin main` |
+| `<repository>` | Remote name or local repository path/URL (including an unconfigured bare name that exists on disk). May be omitted with `--all`/`--branches` (falls back to `branch.<current>.remote`); omitting it with `<refspec>`, `--tags`, or `--mirror` fails with `repository is required when specifying refspecs, --tags, or --mirror` (`LBR-CLI-002`). | `libra push origin main` |
 | `<refspec>...` | Local ref, `<src>:<dst>` mapping, or `:<dst>` deletion. Multiple values are sent as one update set. | `libra push origin main feature:release` |
-| `-u`, `--set-upstream` | Set the upstream tracking branch after a successful single branch push. | `libra push -u origin feature-x` |
+| `-u`, `--set-upstream` | Set the upstream tracking branch after a successful push. When combined with `--all`/`--branches`, sets upstream for every selected branch (including already up-to-date branches) and allows omitting `<repository>` (falling back to `branch.<current>.remote`); requires a configured remote. All upstream keys are written atomically in one transaction (on failure nothing is written, unlike Git which writes per-branch and continues on failure). Human output still prints `branch '<b>' set up to track '<remote>/<rb>'` lines after `Everything up-to-date`, suppressed under `-q`. | `libra push -u --all` |
 | `-f`, `--force` | Allow non-fast-forward updates that overwrite remote history. | `libra push --force origin main` |
 | `-d`, `--delete` | Delete the named remote refs (each `<refspec>` is rewritten to a `:<ref>` deletion). Short names resolve against the refs the remote advertises — `refs/heads/<name>` first, then `refs/tags/<name>`; an ambiguous name is refused. Requires at least one ref; conflicts with `--set-upstream`/`--tags`/`--mirror`. | `libra push -d origin feature-x` |
-| `--force-with-lease[=<ref>[:<expect>]]` | Allow a non-fast-forward update only if the remote ref still matches the expected OID (the tracking-ref OID by default, or an explicit `<expect>`). Conflicts with `--force`. | `libra push --force-with-lease origin main` |
+| `--force-with-lease[=<ref>[:<expect>]]` | Allow a non-fast-forward update only if the remote ref still matches the expected OID (the tracking-ref OID by default, or an explicit `<expect>`). May be combined with `--force`, which overrides stale-lease rejections and reports `(forced update)` even on fast-forward overrides. | `libra push --force-with-lease origin main` |
 | `--force-if-includes` | With `--force-with-lease` (All/Ref forms): additionally require the remote-tracking tip to be integrated locally (reachable from the pushed branch's reflog). Silent no-op with the exact lease form or without a lease (Git parity). |
 | `--thin` | Send REF_DELTA entries against server-known bases (the advertised old tips) — smaller packs on large-blob edits; the server completes them (`index-pack --fix-thin`). Self-contained packs remain the default (unlike git). |
 | `--no-verify` | Bypass the `pre-push` hook. Accepted for compatibility; **no-op** (Libra's push runs no client-side `pre-push` hook, so there is nothing to bypass). | `libra push --no-verify origin main` |
-| `--no-progress` | Suppress the progress meter (the "Compressing objects" / "Writing objects" reporters) on stderr, matching `git push --no-progress`. | `libra push --no-progress origin main` |
+| `--progress` | Force Git-style progress reporting on stderr (`Writing objects: 100% (<n>/<n>), done.` when objects are encoded), even when stderr is not a terminal or `-q` is set. Repeatable and paired with `--no-progress` (last wins). Suppressed in `--json`/`--machine` and `--progress=json` modes. When immediately followed by a global mode word (`json`/`text`/`none`/`auto`), it keeps the global `--progress <MODE>` meaning; to force progress for a remote named one of those words, pass `libra push --progress -- text main` (`--progress=<MODE>` selects the global mode only and does not force the text progress line). | `libra push --progress origin main` |
+| `--no-progress` | Suppress the progress meter (the "Compressing objects" / "Writing objects" reporters) and forced progress line on stderr, matching `git push --no-progress`. Repeatable and paired with `--progress` (last wins). | `libra push --no-progress origin main` |
 | `--porcelain` | Machine-readable output: a `To <url>` header then `<flag>\t<from>:<to>\t<summary>` per ref. Conflicts with `--json`/`--machine`. | `libra push --porcelain origin main` |
 | `-n`, `--dry-run` | Perform negotiation and object collection but skip the actual upload. Reports what would be pushed. | `libra push --dry-run` |
+| `--all`, `--branches` | Push all local branches under `refs/heads/*` to same-named remote branches (sorted by refname, excluding tags). May omit `<repository>` to use `branch.<current>.remote`. Conflicts with `--delete`, `--tags`, `--mirror`, and explicit refspecs. Repeatable (`--all --branches` is equivalent to `--all`). | `libra push --all origin` |
 | `--tags` | Push all local `refs/tags/*` refs. Existing identical remote tags are skipped. | `libra push --tags origin` |
 | `--mirror` | Mirror local `refs/heads/*` and `refs/tags/*` to the remote, deleting remote-only branch/tag refs. Use with `--dry-run` to preview. | `libra push --mirror --dry-run origin` |
 | `--json` | Emit structured JSON envelope to stdout (global flag). | `libra push --json` |
@@ -158,6 +168,7 @@ libra push --dry-run
 libra push origin local_branch:release
 libra push origin main feature:release
 libra push origin :stale-branch
+libra push --all origin
 libra push origin refs/tags/v1.0:refs/tags/v1.0
 libra push --tags origin
 libra push --mirror --dry-run origin
@@ -392,7 +403,8 @@ Set upstream:
 - `objects_pushed` counts objects in the generated pack; it can be `0` for a new ref whose target the remote already advertised
 - `bytes_pushed` is the pack data size in bytes; it is `0` for dry-run, while a real zero-object update reports the 32-byte SHA-1 or 44-byte SHA-256 empty pack
 - `lfs_files_uploaded` counts LFS objects transferred (HTTP transport only)
-- `upstream_set` is non-null when `-u` / `--set-upstream` was used
+- `upstream_set` is non-null only when `-u` / `--set-upstream` recorded exactly one upstream (`null` when zero or multiple upstreams were set)
+- `upstreams_set` is an array of `{"branch": "<local>", "upstream": "<remote>/<remote_branch>"}` objects listing every upstream recorded by `-u` / `--set-upstream` in refname order (empty array when `-u` is not used or under `--dry-run`, and populated even when `up_to_date` is `true`)
 - `warnings` contains force push warnings or other advisory messages
 
 ## Porcelain Output
@@ -477,10 +489,21 @@ Git allows `git push origin` (push current branch to same-named remote branch) a
 `repository` and `refspec` as independent optional arguments with complex defaulting rules
 (`push.default`, `remote.pushDefault`, branch tracking config). This flexibility is a
 well-known source of accidental pushes to the wrong branch. Libra takes a deliberately
-restrictive stance: when you name a remote you must also name the ref. The bare
-`libra push` form (no arguments) uses the tracking configuration, which is unambiguous.
+restrictive stance: when you name a remote you must also name the ref — unless you explicitly
+pass a ref-set selector (`--all`/`--branches`, `--tags`, or `--mirror`) or configure
+`remote.<name>.push`. The bare `libra push` form (no arguments) and `libra push --all`
+use the tracking configuration (`branch.<current>.remote`), which is unambiguous.
 This eliminates an entire class of "I accidentally pushed to production" mistakes without
 reducing the expressiveness of the command for scripted or agent-driven workflows.
+
+Note on `--all`/`--branches` differences from Git: Libra validates all branch updates before
+sending (pre-send all-or-nothing: any non-fast-forward branch rejects the entire push with
+`LBR-CONFLICT-002` and exit 128 without writing other branches, whereas Git pushes fast-forward
+branches and exits 1). If a failure occurs *after* sending starts (for example, mid-way through
+committing refs on a local Git target), already-committed target refs are not rolled back —
+re-running `libra push --all` converges the target refs, and for a configured remote you can
+refresh local tracking refs with `libra fetch <remote> +refs/heads/<branch>:refs/remotes/<remote>/<branch>`.
+Additionally, `libra push --all` still refuses a detached `HEAD` (`LBR-REPO-003`), unlike Git.
 
 ### Pushing to a local repository
 
@@ -516,6 +539,7 @@ or configure a separate LFS tool.
 | Porcelain output | `libra push --porcelain` | `git push --porcelain` | N/A |
 | Thin pack | `libra push --thin` (REF_DELTA entries against server-known bases; the self-contained form is the default) | `git push --thin` | N/A |
 | Skip pre-push hook | Accepted, no-op | `git push --no-verify` | N/A |
+| Force progress | `libra push --progress` (prints `Writing objects: 100% (<n>/<n>), done.` on stderr; last wins with `--no-progress`) | `git push --progress` | N/A |
 | Suppress progress | `libra push --no-progress` | `git push --no-progress` | N/A |
 | Atomic / signed / push-option / follow-tags | `libra push --atomic` / `--signed` (signed push certificate built from the repository signing key: generated or imported) / `-o <opt>` / `--follow-tags` | `git push --atomic` / `--signed` / `-o` / `--follow-tags` | N/A |
 | Dry-run | `libra push --dry-run` | `git push --dry-run` | `jj git push --dry-run` |
@@ -539,14 +563,16 @@ trigger a fuzzy match suggestion via edit distance.
 |----------|-----------|------|------|
 | HEAD is detached | `LBR-REPO-003` | 128 | "checkout a branch before pushing" |
 | No remote configured | `LBR-REPO-003` | 128 | "use 'libra remote add' to configure a remote" |
-| Remote not found | `LBR-CLI-003` | 129 | "use 'libra remote -v'" + fuzzy "did you mean?" |
-| Configured local upstream (`branch.<name>.remote=.`) | `LBR-CLI-003` | 129 | "use 'libra branch --unset-upstream' to clear the local upstream"; network support is issues/480 HP-16 (Git `push` is 128 — intentional) |
+| Remote not found (including an unconfigured bare name that does not exist on disk; Git exits 128 `does not appear to be a git repository`) | `LBR-CLI-003` | 129 | "use 'libra remote -v'" + fuzzy "did you mean?" |
 | Invalid refspec | `LBR-CLI-002` | 129 | "use '\<name>' or '\<src>:\<dst>'" |
+| `--all`/`--branches` combined with `--delete`, `--tags`, `--mirror`, or refspecs (Git exits 128) | `LBR-CLI-002` | 129 | -- |
+| `--set-upstream` without `<repository>` and without `--all`/`--branches` (`--set-upstream requires a repository unless --all/--branches is given`) | `LBR-CLI-002` | 129 | -- |
+| `--set-upstream` with `--all`/`--branches` targeting an anonymous path/URL/bare-name (`--set-upstream with --all/--branches requires a configured remote`) | `LBR-CLI-002` | 129 | -- |
 | Source ref not found | `LBR-CLI-003` | 129 | "verify the local branch/ref exists" |
 | Delete target does not exist on remote | `LBR-CLI-003` | 129 | "check the remote's refs with 'libra ls-remote \<remote>'" |
 | Ambiguous delete target | `LBR-CLI-003` | 129 | "qualify the target as refs/heads/\<name> or refs/tags/\<name>" |
-| Local file remote | `LBR-CLI-003` | 129 | "push supports network remotes only" |
-| Invalid remote URL | `LBR-CLI-002` | 129 | "check the remote URL" |
+| Invalid remote URL or bare name pointing to a non-repository path | `LBR-CLI-002` | 129 | "check the remote URL with 'libra remote get-url \<name>'" |
+| Remote configuration read failure | `LBR-REPO-002` | 128 | "try 'libra status' to verify repository state" |
 | Authentication failed | `LBR-AUTH-001` | 128 | "check SSH key or HTTP credentials" |
 | SSH public-key rejection during discovery | `LBR-AUTH-002` | 128 | Check the selected key, SSH agent and repository access; see the [SSH setup guide](https://libra.tools/en/docs/getting-started/ssh) |
 | Discovery failed | `LBR-NET-001` | 128 | "check the remote URL and network connectivity" |
@@ -633,19 +659,30 @@ with fixed protocol reasons. HTTP(S) discovery/advertisement framing is unchange
 
 ## SSH authentication and captured diagnostics
 
-Libra invokes SSH with `BatchMode=yes` for non-interactive, non-TTY, JSON and
-machine callers. In a human terminal with an effective `ask` policy
-(`ssh.strictHostKeyChecking` unset or `ask`), a first connection to an unknown
-SSH host shows a Git-compatible fingerprint confirmation prompt; accepting it
-writes the host key to your OpenSSH known-hosts destination and the original
-command continues, while rejecting, EOF or a changed host key fails closed.
+Libra **always** invokes SSH transport with `BatchMode=yes`. Interactive
+host-key confirmation is a separate Libra prompt enabled **only** in human
+output mode (never `--json` or `--machine`) when `stdin`, `stdout`, and
+`stderr` are all real TTYs (no environment override), when both Libra's policy
+and OpenSSH's effective `ssh -G` policy for the same transport options resolve
+to `ask`, when `UserKnownHostsFile` is not disabled (`none` or `/dev/null`),
+and when neither `ProxyCommand` nor `ProxyJump` is active. On a first
+connection to an unknown host, Libra runs bounded (`64 KiB` per stream)
+`ssh -G` and `ssh-keyscan`, wire-validates each scanned key (`ssh-ed25519`,
+`ssh-rsa`, `ecdsa-sha2-nistp256/384/521`), and binds each displayed algorithm
+and SHA-256 fingerprint to its validated record: entering `yes` appends all
+displayed validated keys, entering a single SHA-256 fingerprint (optional
+case-insensitive `SHA256:` prefix, **case-sensitive** Base64 body, unique match
+only) appends only that matching key, existing `known_hosts` bytes are
+preserved, and rejecting, EOF, ambiguous/unmatched input, or a changed host key
+fails closed (write I/O errors warn about possible partial writes and never
+retry).
 Libra never prompts for a private-key passphrase - load or unlock an encrypted
 key in `ssh-agent` before retrying. For host trust, verify the fingerprint
-through a trusted provider console or another trusted channel before manually
-updating `~/.ssh/known_hosts`, or make a separate interactive SSH connection and
-compare the displayed fingerprint. For example, `ssh -T git@github.com` uses
-GitHub; use the actual repository SSH user, host and port. Do not accept a
-fingerprint that has not been verified.
+through a trusted provider console or another trusted channel before accepting
+or manually updating `~/.ssh/known_hosts`, or make a separate interactive SSH
+connection and compare the displayed fingerprint. For example,
+`ssh -T git@github.com` uses GitHub; use the actual repository SSH user, host
+and port. Do not accept a fingerprint that has not been verified.
 
 For the strict discovery-only public-key rejection above, the fixed hint asks you
 to check `libra config list --ssh-keys`, your SSH agent and repository access, and
@@ -657,9 +694,14 @@ patch release, whichever is later, automation should accept both `LBR-AUTH-002`
 and the legacy `LBR-NET-002` for this SSH discovery failure.
 
 `ssh.strictHostKeyChecking` retains its existing `ask`, `yes`, `accept-new` and
-`no` values. `ask` leaves that SSH option to the user's SSH configuration;
-`BatchMode=yes` still prevents interactive decisions. Explicit values are
-forwarded to SSH. Choose a host-trust policy appropriate to your repository.
+`no` values. `ask` leaves that SSH option to the user's SSH configuration (OpenSSH's
+effective `ssh -G` policy still governs whether Libra's prompt is eligible);
+`BatchMode=yes` still prevents OpenSSH interactive decisions. Explicit values
+are forwarded to SSH. Unreadable or corrupt config stores and invalid
+`ssh.strictHostKeyChecking` values in any scope fail closed before spawning SSH
+or `ssh-keyscan`, preserving config-error classification (`LBR-IO-001` for read
+failures, `LBR-CLI-002` for invalid values) with the key name, scope, and
+repair hint. Choose a host-trust policy appropriate to your repository.
 
 SSH stderr is always captured, including in terminal sessions. It is drained
 from process startup, retaining at most 64 KiB while counting and hashing the
@@ -775,4 +817,30 @@ existing command hints and structured error fields retain their behavior.
 
 ## Issue #477 notes
 
-refuses a local upstream (`branch.<name>.remote=.`)
+The earlier refusal of local upstream (`branch.<name>.remote=.`) was superseded by issues/480 HP-16; local upstreams now push directly as anonymous local targets.
+
+## `ext::` Transport Policy
+
+ext:: transport follows the configured policy
+
+ext:: denial does not spawn a child
+
+ext:: transports pass GIT_NAMESPACE and the working directory to the spawned command
+
+ext:: runs the command as an argument vector and does not use a shell
+
+ls-remote lists namespace refs with their full refs/namespaces prefix
+
+ext:: with --namespace pushes and lists refs inside that namespace
+
+By default, `ext::` remote specs are denied before SSH spec parsing and before any child process is spawned. `push` rejects denied `ext::` remotes with `LBR-CLI-002` and exit code `129` (message includes `transport 'ext' not allowed`), which is an intentional compatibility difference from Git's `fatal` exit code `128`. When allowed by policy (`protocol.ext.allow`, `protocol.allow`, or `GIT_ALLOW_PROTOCOL`), Libra expands the `ext::` command template via `git-remote-ext` rules without a shell, sets `GIT_EXT_SERVICE` and `GIT_EXT_SERVICE_NOPREFIX`, and passes `GIT_NAMESPACE` and the working directory to the spawned command. Namespaced references stored in `namespace_reference` participate in atomic single-ref CAS, GC roots, `fsck` target verification, cloud metadata backup/restore, and full `refs/namespaces/...` listing via `ls-remote`. Combined with hidden stdio servers `receive-pack` (`I1048-06`) and `upload-pack` (`I1048-08`), `ext::` with `--namespace` pushes and lists refs inside that namespace end to end (`I1048-07`).
+## Wave AE Notes (`CFP-03`, `CFP-04`, `CFP-20`)
+
+- Supports `push.default` fallback (`nothing`, `current`, `upstream`/`tracking`, `simple`, `matching`), `push.autoSetupRemote`, `HEAD` refspecs, `tag <name>` shorthand, and `-u :<branch>` deletion (`CFP-03`).
+- Supports `+` forced refspecs, `--signed[=<true|false|if-asked>]` / `--no-signed`, `--receive-pack` / `--exec` push-certificate delivery and server-side receive hooks, and aligned multi-remote DWIM track hints (`CFP-04`).
+- Expands `remotes.<group>` push groups and rejects combining `--atomic` with a remote group (`TC-2158`, `TC-2266`; `CFP-20`).
+## Wave AF Notes (`CFP-02` — closes `#531`)
+
+- **Non-atomic partial push (`DEFER-PS-03`)**: without `--atomic`, fast-forward refs update while rejected refs report `! [rejected]` and exit with status `1`.
+- **Default push remote precedence (`DEFER-PS-04/06`)**: resolves `branch.<name>.pushRemote` > `remote.pushDefault` > `branch.<name>.remote`, and aligns detached-HEAD / empty-repository `--all` / `--branches` handling.
+- **Anonymous `-u` & progress (`DEFER-PS-07/09/10`)**: bare/anonymous `-u` writes atomic config-only upstream entries without polluting `refs/remotes/*`, and TTY pushes automatically emit Git-aligned 5-line progress output.

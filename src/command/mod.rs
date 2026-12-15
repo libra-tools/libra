@@ -27,11 +27,13 @@ pub mod check_attr;
 pub mod check_ignore;
 pub mod check_mailmap;
 pub mod checkout;
+pub mod checkout_index;
 pub mod cherry_pick;
 pub mod clean;
 pub mod clone;
 pub mod cloud;
 pub mod commit;
+pub mod commit_graph;
 pub mod commit_tree;
 pub mod completions;
 pub mod config;
@@ -41,6 +43,7 @@ pub mod credential;
 pub mod deps;
 pub mod describe;
 pub mod diff;
+pub mod diff_pairs;
 pub mod diff_plumbing;
 pub mod dirty;
 pub mod editor;
@@ -48,6 +51,7 @@ pub mod fast_export;
 pub mod fast_import;
 pub mod fetch;
 pub mod file;
+pub mod fmt_merge_msg;
 pub mod for_each_ref;
 pub mod format_patch;
 pub mod fsck;
@@ -59,9 +63,10 @@ pub(crate) mod history_config;
 pub mod hooks;
 pub mod hydrate;
 pub mod index_pack;
-mod index_pack_support;
-mod index_pack_v1;
-pub mod index_pack_v2;
+pub use libra_core::internal::index_pack::v2 as index_pack_v2;
+pub(crate) use libra_core::internal::index_pack::{
+    support as index_pack_support, v1 as index_pack_v1,
+};
 pub mod init;
 pub mod init_conversion;
 pub mod layer;
@@ -84,18 +89,26 @@ pub mod merge;
 pub mod merge_base;
 pub mod merge_file;
 pub(crate) mod merge_message;
+pub mod merge_tree;
 pub mod mergetool;
 pub mod metadata;
+pub mod mktag;
+pub mod mktree;
+pub mod multi_pack_index;
 pub mod mv;
+pub mod name_rev;
 pub mod notes;
 pub mod op;
 pub mod open;
 pub mod pack_objects;
+pub mod pack_refs;
 pub mod pull;
 pub mod push;
+pub mod range_diff;
 pub mod read_tree;
 pub mod rebase;
 pub mod rebase_todo;
+pub mod receive_pack;
 pub mod reflog;
 pub mod remote;
 pub mod remove;
@@ -112,6 +125,7 @@ pub mod rerere;
 pub mod reset;
 pub mod restore;
 pub mod rev_list;
+pub(crate) mod rev_list_input;
 pub mod rev_parse;
 pub mod revert;
 pub mod revision;
@@ -119,18 +133,23 @@ pub mod sandbox;
 pub mod service;
 pub mod shortlog;
 pub mod show;
+pub mod show_branch;
 pub mod show_ref;
 mod show_ref_check;
 mod show_ref_deref;
 mod show_ref_exclude_existing;
 mod show_ref_render;
+pub mod sparse_checkout;
 pub mod sparse_view;
+pub mod submodule;
 pub mod symbolic_ref;
 pub mod tag;
 pub(crate) mod unmerged;
 pub mod update_index;
 pub mod update_ref;
+pub mod upload_pack;
 pub mod var;
+pub mod verify_commit;
 pub mod verify_pack;
 mod verify_pack_decode;
 mod verify_pack_index;
@@ -147,7 +166,7 @@ pub mod worktree;
 
 pub mod stash;
 pub mod status;
-pub mod status_io_worker;
+pub use libra_core::internal::status_io_worker;
 pub(crate) mod status_probe;
 pub(crate) mod status_untracked;
 pub(crate) mod status_untracked_paths;
@@ -174,7 +193,7 @@ use rpassword::read_password;
 use crate::{
     internal::protocol::https_client::BasicAuth,
     utils,
-    utils::{client_storage::ClientStorage, error::emit_warning, util},
+    utils::{error::emit_warning, util},
 };
 
 // impl load for all objects
@@ -247,102 +266,62 @@ pub(crate) fn require_registered_worktree_scope(
     }
 }
 
+struct RootLazyFetchPort;
+
+impl libra_core::internal::object_io::CoreLazyFetchPort for RootLazyFetchPort {
+    fn lazy_fetch_missing_object(&self, hash: &ObjectHash) -> Option<Vec<u8>> {
+        let hash = *hash;
+        let override_lease = crate::internal::config::capture_cli_config_override_lease();
+        let fetched = std::thread::scope(|scope| {
+            scope
+                .spawn(move || {
+                    let runtime = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .ok()?;
+                    runtime
+                        .block_on(crate::internal::config::with_cli_config_override_lease(
+                            override_lease,
+                            crate::command::fetch::lazy_fetch_object(&hash),
+                        ))
+                        .ok()
+                })
+                .join()
+                .ok()
+                .flatten()
+        })?;
+        if !fetched {
+            return None;
+        }
+        let storage = util::try_objects_storage().ok()?;
+        storage.get(&hash).ok()
+    }
+}
+
+static ROOT_LAZY_FETCH_PORT: RootLazyFetchPort = RootLazyFetchPort;
+
+pub(crate) fn ensure_lazy_fetch_port_registered() {
+    libra_core::internal::object_io::register_lazy_fetch_port(&ROOT_LAZY_FETCH_PORT);
+    crate::command::agent::bridge_adapter::ensure_bridge_vcs_port_registered();
+}
+
 pub fn load_object<T>(hash: &ObjectHash) -> Result<T, GitError>
 where
     T: ObjectTrait,
 {
-    // Apply any `refs/replace/<oid>` substitution before reading, so `log`,
-    // `show`, `rev-parse` peeling, etc. transparently see the replacement.
-    // Cheap no-op when no replacements exist.
-    let hash = replace::resolve(*hash);
-    let storage = util::try_objects_storage().map_err(GitError::IOError)?;
-    let data = match storage.get(&hash) {
-        Ok(data) => data,
-        Err(error) => match lazy_fetch_missing_object(&hash) {
-            Some(data) => data,
-            None => return Err(error),
-        },
-    };
-    T::from_bytes(&data.to_vec(), hash)
+    ensure_lazy_fetch_port_registered();
+    libra_core::internal::object_io::load_object(hash)
 }
 
-/// Promisor lazy fetch: when `extensions.partialClone` names a remote and the
-/// object is missing locally, fetch that single object and persist it.
-///
-/// `load_object` is synchronous, so the async fetch runs on a dedicated
-/// runtime thread. Under `LIBRA_TEST=1` the seam line
-/// `libra-test: lazy-fetch want=<n>` is written to stderr.
-/// Try the promisor lazy fetch for `hash`; returns `true` when it landed.
 pub(crate) fn try_lazy_fetch_object(hash: &ObjectHash) -> bool {
-    lazy_fetch_missing_object(hash).is_some()
+    ensure_lazy_fetch_port_registered();
+    libra_core::internal::object_io::try_lazy_fetch_object(hash)
 }
 
-fn lazy_fetch_missing_object(hash: &ObjectHash) -> Option<Vec<u8>> {
-    if matches!(
-        crate::utils::read_policy::read_policy(),
-        crate::utils::read_policy::ReadPolicy::LocalOnly
-    ) {
-        return None;
-    }
-    let hash = *hash;
-    let fetched = std::thread::scope(|scope| {
-        scope
-            .spawn(|| {
-                let runtime = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .ok()?;
-                runtime
-                    .block_on(crate::command::fetch::lazy_fetch_object(&hash))
-                    .ok()
-            })
-            .join()
-            .ok()
-            .flatten()
-    })?;
-    if !fetched {
-        return None;
-    }
-    // The batch size seam lives in `fetch::lazy_fetch_objects`.
-    let storage = util::try_objects_storage().ok()?;
-    storage.get(&hash).ok()
-}
-
-/// RAW load: NO `refs/replace` substitution (plan-20260714 §C.4.1.1 process
-/// cache rules — the GC/repack reachability walk must traverse the ORIGINAL
-/// graph byte-for-byte; resolving replacements would leave the replaced
-/// object's own tree/parents unrooted and expose a corrupt history the
-/// moment the replace ref is deleted).
-pub fn load_object_raw<T>(hash: &ObjectHash) -> Result<T, GitError>
-where
-    T: ObjectTrait,
-{
-    let storage = util::try_objects_storage().map_err(GitError::IOError)?;
-    let data = storage.get(hash)?;
-    T::from_bytes(&data.to_vec(), *hash)
-}
-
-// impl save for all objects
-pub fn save_object<T>(object: &T, obj_id: &ObjectHash) -> Result<(), GitError>
-where
-    T: ObjectTrait,
-{
-    let storage = util::objects_storage()?;
-    save_object_to_storage(&storage, object, obj_id)
-}
-
-pub fn save_object_to_storage<T>(
-    storage: &ClientStorage,
-    object: &T,
-    obj_id: &ObjectHash,
-) -> Result<(), GitError>
-where
-    T: ObjectTrait,
-{
-    let data = object.to_data()?;
-    storage.put(obj_id, &data, object.get_type())?;
-    Ok(())
-}
+pub(crate) use libra_core::internal::object_io::verified_index_entry;
+pub use libra_core::internal::object_io::{
+    get_target_commit, load_object_raw, save_object, save_object_to_storage,
+};
 
 /// Ask for username and password (CLI interaction)
 fn ask_username_password() -> (String, String) {
@@ -460,6 +439,20 @@ pub fn read_worktree_blob_bounded_handle_bytes() -> u64 {
     BOUNDED_BLOB_HANDLE_BYTES.with(Cell::get)
 }
 
+/// Default raw-byte limit when streaming an LFS-tracked file into a pointer.
+const DEFAULT_LFS_HASH_LIMIT: u64 = 64 * 1024 * 1024;
+
+fn effective_lfs_hash_limit() -> u64 {
+    #[cfg(debug_assertions)]
+    if std::env::var("LIBRA_TEST").ok().as_deref() == Some("1")
+        && let Ok(raw) = std::env::var("LIBRA_MCP_TEST_LFS_HASH_LIMIT")
+        && let Ok(parsed) = raw.parse::<u64>()
+    {
+        return parsed;
+    }
+    DEFAULT_LFS_HASH_LIMIT
+}
+
 /// Read the bytes Git would store for a worktree path, stopping at `limit`.
 ///
 /// The open does not follow a symlink. On Unix the descriptor is created with
@@ -467,8 +460,10 @@ pub fn read_worktree_blob_bounded_handle_bytes() -> u64 {
 /// Windows the open uses `FILE_FLAG_OPEN_REPARSE_POINT` and a reparse point is
 /// likewise returned as the link target. A regular file is classified with
 /// `fstat` on that same descriptor and its body is read from it, at most
-/// `limit + 1` bytes. Replacing the path after the open cannot switch the
-/// read onto another object.
+/// `limit + 1` bytes (or for LFS-tracked paths, hashed from that same
+/// descriptor up to `lfs_hash_limit + 1` raw bytes before formatting the
+/// pointer). Replacing the path after the open cannot switch the read onto
+/// another object.
 pub fn read_worktree_blob_bytes_bounded(
     path: impl AsRef<Path>,
     limit: u64,
@@ -495,9 +490,17 @@ pub fn read_worktree_blob_bytes_bounded(
     }
     maybe_bounded_read_pause();
     if utils::lfs::is_lfs_tracked(path) {
-        // Pointer text is what Git stores. MC-39 moves the hash onto this
-        // already-open handle; the limit still applies to the pointer bytes.
-        let (pointer, _) = utils::lfs::generate_pointer_file(path);
+        let lfs_hash_limit = effective_lfs_hash_limit();
+        let (pointer, _, bytes_read) =
+            match utils::lfs::generate_pointer_from_reader(file, lfs_hash_limit) {
+                Ok(result) => result,
+                Err(utils::lfs::LfsPointerReadError::TooLarge { bytes_read }) => {
+                    BOUNDED_BLOB_HANDLE_BYTES.with(|cell| cell.set(bytes_read));
+                    return Err(WorktreeBlobBoundError::TooLarge);
+                }
+                Err(utils::lfs::LfsPointerReadError::Io(err)) => return Err(err.into()),
+            };
+        BOUNDED_BLOB_HANDLE_BYTES.with(|cell| cell.set(bytes_read));
         return limited_bytes(pointer.as_bytes(), limit);
     }
     read_handle_limited(file, limit)
@@ -903,82 +906,7 @@ pub(crate) fn read_symlink_blob_bytes(path: &Path) -> io::Result<Vec<u8>> {
     Ok(symlink_target_blob_bytes(&fs::read_link(path)?))
 }
 
-/// Build an index entry whose recorded stat PROVABLY describes the hashed
-/// content. The caller stats the file BEFORE reading/hashing it; this
-/// helper re-stats after (via `new_from_file`) and, when the two disagree
-/// — the racy window where an edit landed between the content read and
-/// the stat — zeroes the volatile stat fields so every later `status`
-/// content-compares the entry instead of trusting a post-edit stat paired
-/// with a pre-edit hash. The index writers previously statted only AFTER
-/// hashing, which produced exactly that poisoned pairing (2026-08-06
-/// R0-8 review: plain status hid a concurrently-edited file, and a
-/// non-`-a` commit would have built a stale tree from it).
-pub(crate) fn verified_index_entry(
-    name: &Path,
-    hash: ObjectHash,
-    workdir: &Path,
-    pre_read: Option<&fs::Metadata>,
-) -> io::Result<git_internal::internal::index::IndexEntry> {
-    use git_internal::internal::index::Time;
-
-    let mut entry = git_internal::internal::index::IndexEntry::new_from_file(name, hash, workdir)?;
-    // No pre-read stat means no proof — smudge.
-    if !pre_read.is_some_and(|pre_read| entry_stat_matches_metadata(&entry, pre_read)) {
-        entry.ctime = Time::from_system_time(std::time::UNIX_EPOCH);
-        entry.mtime = Time::from_system_time(std::time::UNIX_EPOCH);
-        entry.dev = 0;
-        entry.ino = 0;
-        entry.uid = 0;
-        entry.gid = 0;
-    }
-    Ok(entry)
-}
-
-/// Whether an entry's volatile stat triple equals `metadata`'s. Adapts
-/// [`fs::Metadata`] into the shared [`crate::utils::stat_diff`] helper so a
-/// pairing this returns `true` for is exactly one status would trust.
-fn entry_stat_matches_metadata(
-    entry: &git_internal::internal::index::IndexEntry,
-    metadata: &fs::Metadata,
-) -> bool {
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    #[cfg(unix)]
-    fn stat_times(metadata: &fs::Metadata) -> (SystemTime, SystemTime) {
-        use std::{os::unix::fs::MetadataExt, time::Duration};
-
-        fn at(seconds: i64, nanos: i64) -> SystemTime {
-            if seconds < 0 {
-                return UNIX_EPOCH;
-            }
-            let nanos = u32::try_from(nanos)
-                .ok()
-                .filter(|nanos| *nanos < 1_000_000_000)
-                .unwrap_or(0);
-            UNIX_EPOCH + Duration::new(seconds as u64, nanos)
-        }
-        (
-            at(metadata.ctime(), metadata.ctime_nsec()),
-            at(metadata.mtime(), metadata.mtime_nsec()),
-        )
-    }
-    #[cfg(not(unix))]
-    fn stat_times(metadata: &fs::Metadata) -> (SystemTime, SystemTime) {
-        (
-            metadata
-                .created()
-                .or_else(|_| metadata.modified())
-                .unwrap_or(UNIX_EPOCH),
-            metadata
-                .modified()
-                .or_else(|_| metadata.created())
-                .unwrap_or(UNIX_EPOCH),
-        )
-    }
-
-    let (ctime, mtime) = stat_times(metadata);
-    crate::utils::stat_diff::entry_stat_matches(entry, ctime, mtime, metadata.len())
-}
+// `verified_index_entry` is re-exported from `libra_core::internal::object_io` above.
 
 #[cfg(unix)]
 pub fn symlink_target_blob_bytes(target: &Path) -> Vec<u8> {
@@ -1074,14 +1002,51 @@ fn stream_file_blob_hash(path: impl AsRef<Path>) -> io::Result<ObjectHash> {
         .map_err(io::Error::other)
 }
 
-/// Get the commit hash from branch name or commit hash, support remote branch
-pub async fn get_target_commit(
-    branch_or_commit: &str,
-) -> Result<ObjectHash, Box<dyn std::error::Error>> {
-    util::get_commit_base(branch_or_commit)
-        .await
-        .map_err(|e| e.into())
+/// Hash an already-opened regular file descriptor as a Git blob (or LFS
+/// pointer blob when `relative` is LFS-tracked beneath `root`).
+///
+/// Never reopens the file by pathname. Returns `Ok(None)` when a raw file's
+/// size changes concurrently during the read so callers never treat a partial
+/// digest as a real blob OID.
+pub(crate) fn calc_regular_file_blob_hash_from_file(
+    file: &mut File,
+    workdir: &Path,
+    root: &File,
+    relative: &Path,
+) -> io::Result<Option<ObjectHash>> {
+    if utils::lfs::is_lfs_tracked_beneath(workdir, root, relative)? {
+        let (pointer, _) = utils::lfs::generate_pointer_from_file(file)?;
+        return Ok(Some(Blob::from_content(&pointer).id));
+    }
+
+    let len = file.metadata()?.len();
+    let mut reader = io::BufReader::new(&mut *file).take(len);
+    let mut hasher = HashAlgorithm::new_for_kind(git_internal::hash::get_hash_kind());
+    hasher.update(b"blob ");
+    hasher.update(len.to_string().as_bytes());
+    hasher.update(b"\0");
+
+    let mut buffer = [0_u8; 64 * 1024];
+    let mut total: u64 = 0;
+    loop {
+        let read = reader.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        total = total.saturating_add(read as u64);
+        hasher.update(&buffer[..read]);
+    }
+    drop(reader);
+    if total != len || file.metadata()?.len() != len {
+        return Ok(None);
+    }
+
+    ObjectHash::from_bytes_for_kind(git_internal::hash::get_hash_kind(), &hasher.finalize())
+        .map(Some)
+        .map_err(io::Error::other)
 }
+
+// `get_target_commit` is re-exported from `libra_core::internal::object_io` above.
 
 #[cfg(test)]
 mod tests {
@@ -1413,6 +1378,172 @@ mod tests {
         let plain = read_worktree_blob_bytes(&link).expect("plain");
         assert_eq!(bounded, plain);
         assert_ne!(bounded, vec![0x11; 2 * 1024 * 1024]);
+    }
+
+    #[tokio::test]
+    #[serial(cwd, env)]
+    async fn bounded_read_lfs_returns_pointer() {
+        let dir = tempdir().expect("tempdir");
+        test::setup_with_new_libra_in(dir.path()).await;
+        let _guard = test::ChangeDirGuard::new(dir.path());
+        std::fs::write(dir.path().join(".gitattributes"), "*.bin filter=lfs\n")
+            .expect("write gitattributes");
+        let tracked = dir.path().join("asset.bin");
+        std::fs::write(&tracked, vec![0x5Au8; 2 * 1024 * 1024]).expect("write lfs file");
+
+        let bounded =
+            read_worktree_blob_bytes_bounded(&tracked, 1024 * 1024).expect("bounded lfs pointer");
+        let plain = read_worktree_blob_bytes(&tracked).expect("plain lfs pointer");
+        assert_eq!(bounded, plain);
+    }
+
+    #[tokio::test]
+    #[serial(cwd, env)]
+    async fn bounded_read_lfs_swap_uses_open_handle() {
+        let dir = tempdir().expect("tempdir");
+        let outside_dir = tempdir().expect("outside tempdir");
+        test::setup_with_new_libra_in(dir.path()).await;
+        let _guard = test::ChangeDirGuard::new(dir.path());
+        std::fs::write(dir.path().join(".gitattributes"), "*.bin filter=lfs\n")
+            .expect("write gitattributes");
+
+        let tracked = dir.path().join("swap.bin");
+        let original_bytes = vec![0x42u8; 64 * 1024];
+        std::fs::write(&tracked, &original_bytes).expect("write original");
+        let expected_oid = utils::lfs::calc_lfs_file_hash(&tracked).expect("hash original");
+
+        let outside = outside_dir.path().join("secret.bin");
+        std::fs::write(&outside, vec![0x99u8; 128 * 1024]).expect("write outside");
+
+        let pause = dir.path().join("pause_lfs_swap");
+        let _env = EnvGuard::set(
+            "LIBRA_MCP_TEST_BOUNDED_READ_PAUSE_FILE",
+            pause.to_string_lossy().as_ref(),
+        );
+        let _test_env = EnvGuard::set("LIBRA_TEST", "1");
+
+        let reading = tracked.clone();
+        let worker =
+            std::thread::spawn(move || read_worktree_blob_bytes_bounded(&reading, 1024 * 1024));
+        let started = std::time::Instant::now();
+        while !pause.exists() {
+            if started.elapsed() > std::time::Duration::from_secs(5) {
+                panic!("bounded read did not reach the pause");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        std::fs::remove_file(&tracked).expect("remove original");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, &tracked).expect("symlink to outside");
+        #[cfg(not(unix))]
+        std::fs::write(&tracked, vec![0x99u8; 128 * 1024]).expect("replace file");
+
+        std::fs::write(format!("{}.go", pause.display()), b"go").expect("go");
+        let pointer_bytes = worker
+            .join()
+            .expect("join")
+            .expect("pointer from open handle");
+        let (oid, size) =
+            utils::lfs::parse_pointer_data(&pointer_bytes).expect("valid lfs pointer");
+        assert_eq!(oid, expected_oid);
+        assert_eq!(size, original_bytes.len() as u64);
+    }
+
+    #[tokio::test]
+    #[serial(cwd, env)]
+    async fn bounded_read_lfs_hash_cap() {
+        let dir = tempdir().expect("tempdir");
+        test::setup_with_new_libra_in(dir.path()).await;
+        let _guard = test::ChangeDirGuard::new(dir.path());
+        std::fs::write(dir.path().join(".gitattributes"), "*.bin filter=lfs\n")
+            .expect("write gitattributes");
+
+        let tracked = dir.path().join("huge.bin");
+        let file = std::fs::File::create(&tracked).expect("create huge");
+        file.set_len(100 * 1024 * 1024).expect("set_len 100 MiB");
+        drop(file);
+
+        let _test_env = EnvGuard::set("LIBRA_TEST", "1");
+        let _cap_env = EnvGuard::set("LIBRA_MCP_TEST_LFS_HASH_LIMIT", "2097152");
+
+        let error = read_worktree_blob_bytes_bounded(&tracked, 1024 * 1024)
+            .expect_err("100 MiB lfs file should exceed 2 MiB hash cap");
+        assert!(matches!(error, WorktreeBlobBoundError::TooLarge));
+    }
+
+    #[tokio::test]
+    #[serial(cwd, env)]
+    async fn bounded_read_lfs_hash_cap_reads_at_most_limit() {
+        let dir = tempdir().expect("tempdir");
+        test::setup_with_new_libra_in(dir.path()).await;
+        let _guard = test::ChangeDirGuard::new(dir.path());
+        std::fs::write(dir.path().join(".gitattributes"), "*.bin filter=lfs\n")
+            .expect("write gitattributes");
+
+        let tracked = dir.path().join("huge.bin");
+        let file = std::fs::File::create(&tracked).expect("create huge");
+        file.set_len(100 * 1024 * 1024).expect("set_len 100 MiB");
+        drop(file);
+
+        let _test_env = EnvGuard::set("LIBRA_TEST", "1");
+        let _cap_env = EnvGuard::set("LIBRA_MCP_TEST_LFS_HASH_LIMIT", "2097152");
+
+        let _ = read_worktree_blob_bytes_bounded(&tracked, 1024 * 1024);
+        assert!(
+            read_worktree_blob_bounded_handle_bytes() <= 2_097_153,
+            "read {} bytes",
+            read_worktree_blob_bounded_handle_bytes()
+        );
+    }
+
+    #[tokio::test]
+    #[serial(cwd, env)]
+    async fn bounded_read_lfs_growth_hits_cap() {
+        let dir = tempdir().expect("tempdir");
+        test::setup_with_new_libra_in(dir.path()).await;
+        let _guard = test::ChangeDirGuard::new(dir.path());
+        std::fs::write(dir.path().join(".gitattributes"), "*.bin filter=lfs\n")
+            .expect("write gitattributes");
+
+        let tracked = dir.path().join("grow.bin");
+        std::fs::write(&tracked, vec![0x33u8; 1024 * 1024]).expect("write 1 MiB");
+
+        let pause = dir.path().join("pause_lfs_grow");
+        let _env = EnvGuard::set(
+            "LIBRA_MCP_TEST_BOUNDED_READ_PAUSE_FILE",
+            pause.to_string_lossy().as_ref(),
+        );
+        let _test_env = EnvGuard::set("LIBRA_TEST", "1");
+        let _cap_env = EnvGuard::set("LIBRA_MCP_TEST_LFS_HASH_LIMIT", "2097152");
+
+        let reading = tracked.clone();
+        let worker =
+            std::thread::spawn(move || read_worktree_blob_bytes_bounded(&reading, 1024 * 1024));
+        let started = std::time::Instant::now();
+        while !pause.exists() {
+            if started.elapsed() > std::time::Duration::from_secs(5) {
+                panic!("bounded read did not reach the pause");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        use std::io::Write as _;
+        let mut grown = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&tracked)
+            .expect("append");
+        grown
+            .write_all(&vec![0x77u8; 9 * 1024 * 1024])
+            .expect("grow to 10 MiB");
+        drop(grown);
+        std::fs::write(format!("{}.go", pause.display()), b"go").expect("go");
+
+        let error = worker
+            .join()
+            .expect("join")
+            .expect_err("grown lfs file should exceed 2 MiB hash cap");
+        assert!(matches!(error, WorktreeBlobBoundError::TooLarge));
     }
 
     struct EnvGuard {

@@ -1732,3 +1732,606 @@ fn fsck_storage_read_error_is_not_missing() {
         "a pack read failure must not be reported as missing: {stderr}"
     );
 }
+
+fn create_packed_repo_for_issue1046() -> (tempfile::TempDir, String) {
+    let repo = create_committed_repo_via_cli();
+    let repo_path = repo.path();
+    let head_out = run_libra_command(&["rev-parse", "HEAD"], repo_path);
+    assert_cli_success(&head_out, "rev-parse HEAD");
+    let head_oid = String::from_utf8_lossy(&head_out.stdout).trim().to_string();
+    let repack = run_libra_command(&["repack", "-a", "-d"], repo_path);
+    assert_cli_success(&repack, "repack -a -d");
+    (repo, head_oid)
+}
+
+#[test]
+fn fsck_issue1046_no_progress_hides_directory_line() {
+    let repo = create_committed_repo_via_cli();
+    let output = run_libra_command(&["fsck", "--no-progress"], repo.path());
+    assert_cli_success(&output, "fsck --no-progress");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        !stdout.contains("Checking object directories:"),
+        "fsck --no-progress must hide directory progress line, got: {stdout}"
+    );
+}
+
+#[test]
+fn fsck_issue1046_progress_shows_directory_line() {
+    let repo = create_committed_repo_via_cli();
+    let output = run_libra_command(&["fsck", "--progress"], repo.path());
+    assert_cli_success(&output, "fsck --progress");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("Checking object directories: 100%"),
+        "fsck --progress must show directory progress line, got: {stdout}"
+    );
+}
+
+#[test]
+fn fsck_issue1046_no_progress_hides_objects_line() {
+    let (repo, _) = create_packed_repo_for_issue1046();
+    let output = run_libra_command(&["fsck", "--no-progress"], repo.path());
+    assert_cli_success(&output, "fsck --no-progress on packed repo");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        !stdout.contains("Checking objects:"),
+        "fsck --no-progress must hide pack objects line, got: {stdout}"
+    );
+}
+
+#[test]
+fn fsck_issue1046_separated_value_rejected() {
+    let repo = create_committed_repo_via_cli();
+    let output = run_libra_command(&["fsck", "--progress=text"], repo.path());
+    assert_eq!(
+        output.status.code(),
+        Some(129),
+        "fsck --progress=text must exit 129, got status={:?} stderr={}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn fsck_issue1046_progress_then_object_id() {
+    let repo = create_committed_repo_via_cli();
+    let head_out = run_libra_command(&["rev-parse", "HEAD"], repo.path());
+    assert_cli_success(&head_out, "rev-parse HEAD");
+    let head_oid = String::from_utf8_lossy(&head_out.stdout).trim().to_string();
+    let output = run_libra_command(&["fsck", "--progress", &head_oid], repo.path());
+    assert_cli_success(&output, "fsck --progress <HEAD>");
+}
+
+#[test]
+fn index_pack_duplicate_progress_rejected() {
+    let repo = create_committed_repo_via_cli();
+    let output = run_libra_command(
+        &["index-pack", "--progress", "--no-progress", "missing.pack"],
+        repo.path(),
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(129),
+        "index-pack --progress --no-progress must exit 129, got status={:?} stderr={}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("--progress"),
+        "stderr must mention duplicate --progress: {stderr}"
+    );
+}
+
+#[test]
+fn fsck_issue1046_global_none_hides_lines() {
+    let (repo, _) = create_packed_repo_for_issue1046();
+    let output = run_libra_command(&["--progress=none", "fsck"], repo.path());
+    assert_cli_success(&output, "libra --progress=none fsck");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        !stdout.contains("Checking object directories:"),
+        "root --progress=none must hide directory line: {stdout}"
+    );
+    assert!(
+        !stdout.contains("Checking objects:"),
+        "root --progress=none must hide objects line: {stdout}"
+    );
+}
+
+#[test]
+fn fsck_issue1046_last_flag_wins() {
+    let repo = create_committed_repo_via_cli();
+    let off = run_libra_command(&["fsck", "--progress", "--no-progress"], repo.path());
+    assert_cli_success(&off, "fsck --progress --no-progress");
+    let off_stdout = String::from_utf8_lossy(&off.stdout);
+    assert!(
+        !off_stdout.contains("Checking object directories:"),
+        "last flag --no-progress must hide directory line: {off_stdout}"
+    );
+
+    let on = run_libra_command(
+        &["--progress=none", "fsck", "--no-progress", "--progress"],
+        repo.path(),
+    );
+    assert_cli_success(&on, "libra --progress=none fsck --no-progress --progress");
+    let on_stdout = String::from_utf8_lossy(&on.stdout);
+    assert!(
+        on_stdout.contains("Checking object directories: 100%"),
+        "last flag --progress must override root --progress=none: {on_stdout}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// issues/1046 I1046-06: `fsck` verifies existing multi-pack-index (MIDX)
+// ---------------------------------------------------------------------------
+
+fn setup_issue1046_midx_repo() -> (tempfile::TempDir, PathBuf) {
+    let repo = tempfile::TempDir::new().expect("tempdir");
+    assert_cli_success(
+        &run_libra_command(&["init", "--vault", "false"], repo.path()),
+        "init",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Test User"], repo.path()),
+        "user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "test@example.com"], repo.path()),
+        "user.email",
+    );
+
+    fs::write(repo.path().join("first.txt"), "alpha pack one\n").expect("write first.txt");
+    assert_cli_success(
+        &run_libra_command(&["add", "first.txt"], repo.path()),
+        "add first.txt",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "commit one", "--no-verify"], repo.path()),
+        "commit one",
+    );
+
+    let list_one = run_libra_command(&["rev-list", "--objects", "HEAD"], repo.path());
+    assert_cli_success(&list_one, "rev-list commit one");
+    let oids_one: String = String::from_utf8_lossy(&list_one.stdout)
+        .lines()
+        .filter_map(|line| line.split_whitespace().next())
+        .map(|oid| format!("{oid}\n"))
+        .collect();
+    assert!(!oids_one.is_empty(), "expected objects for pack one");
+    let pack_one = run_libra_command_with_stdin(
+        &["pack-objects", "--index-version=1"],
+        repo.path(),
+        &oids_one,
+    );
+    assert_cli_success(&pack_one, "pack-objects --index-version=1");
+
+    fs::write(repo.path().join("second.txt"), "beta pack two\n").expect("write second.txt");
+    assert_cli_success(
+        &run_libra_command(&["add", "second.txt"], repo.path()),
+        "add second.txt",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "commit two", "--no-verify"], repo.path()),
+        "commit two",
+    );
+
+    let list_two = run_libra_command(&["rev-list", "--objects", "HEAD~1..HEAD"], repo.path());
+    assert_cli_success(&list_two, "rev-list commit two");
+    let oids_two: String = String::from_utf8_lossy(&list_two.stdout)
+        .lines()
+        .filter_map(|line| line.split_whitespace().next())
+        .map(|oid| format!("{oid}\n"))
+        .collect();
+    assert!(!oids_two.is_empty(), "expected objects for pack two");
+    let pack_two = run_libra_command_with_stdin(
+        &["pack-objects", "--index-version=2"],
+        repo.path(),
+        &oids_two,
+    );
+    assert_cli_success(&pack_two, "pack-objects --index-version=2");
+
+    let midx_write = run_libra_command(&["multi-pack-index", "write"], repo.path());
+    assert_cli_success(&midx_write, "multi-pack-index write");
+
+    let midx_path = repo.path().join(".libra/objects/pack/multi-pack-index");
+    assert!(midx_path.exists(), "multi-pack-index must exist");
+
+    // Verify valid baseline before any mutation.
+    let baseline = run_libra_command(&["fsck"], repo.path());
+    assert_cli_success(&baseline, "fsck baseline with valid MIDX");
+
+    (repo, midx_path)
+}
+
+fn find_midx_chunk_bounds(bytes: &[u8], tag: &[u8; 4]) -> (usize, usize) {
+    let chunk_count = bytes[6] as usize;
+    for idx in 0..chunk_count {
+        let base = 12 + idx * 12;
+        if &bytes[base..base + 4] == tag {
+            let start =
+                u64::from_be_bytes(bytes[base + 4..base + 12].try_into().expect("start offset"))
+                    as usize;
+            let next_base = 12 + (idx + 1) * 12;
+            let end = u64::from_be_bytes(
+                bytes[next_base + 4..next_base + 12]
+                    .try_into()
+                    .expect("end offset"),
+            ) as usize;
+            return (start, end);
+        }
+    }
+    panic!("MIDX chunk {:?} not found", std::str::from_utf8(tag));
+}
+
+fn recompute_midx_sha1_trailer(bytes: &mut [u8]) {
+    use sha1::{Digest, Sha1};
+    let payload_len = bytes.len() - 20;
+    let digest: [u8; 20] = Sha1::digest(&bytes[..payload_len]).into();
+    bytes[payload_len..].copy_from_slice(&digest);
+}
+
+#[test]
+fn fsck_issue1046_midx_valid_baseline() {
+    let (repo, midx_path) = setup_issue1046_midx_repo();
+    let pack_dir = midx_path.parent().expect("pack dir");
+    let idx_files: Vec<PathBuf> = fs::read_dir(pack_dir)
+        .expect("read pack dir")
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("idx"))
+        .collect();
+    assert_eq!(idx_files.len(), 2, "expected two pack idx files (v1 + v2)");
+    let has_v1 = idx_files.iter().any(|p| {
+        !fs::read(p)
+            .expect("read idx")
+            .starts_with(&[0xff, b't', b'O', b'c'])
+    });
+    let has_v2 = idx_files.iter().any(|p| {
+        fs::read(p)
+            .expect("read idx")
+            .starts_with(&[0xff, b't', b'O', b'c'])
+    });
+    assert!(has_v1 && has_v2, "expected both v1 and v2 pack idx files");
+
+    let out = run_libra_command(&["fsck"], repo.path());
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "fsck must exit 0 on valid MIDX; stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn fsck_issue1046_midx_bad_checksum_fails() {
+    let (repo, midx_path) = setup_issue1046_midx_repo();
+    let mut bytes = fs::read(&midx_path).expect("read midx");
+    let last = bytes.len() - 1;
+    bytes[last] ^= 0xff;
+    fs::write(&midx_path, &bytes).expect("write corrupted midx");
+
+    let out = run_libra_command(&["fsck"], repo.path());
+    assert!(!out.status.success(), "fsck must fail on bad MIDX checksum");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("multi-pack-index checksum mismatch"),
+        "stderr must contain 'multi-pack-index checksum mismatch', got:\n{stderr}"
+    );
+}
+
+#[test]
+fn fsck_issue1046_midx_bad_offset_same_pack() {
+    let (repo, midx_path) = setup_issue1046_midx_repo();
+    let mut bytes = fs::read(&midx_path).expect("read midx");
+    let (ooff_start, _ooff_end) = find_midx_chunk_bounds(&bytes, b"OOFF");
+    // Corrupt entry 0's 4-byte offset to an out-of-bounds value within the same pack.
+    bytes[ooff_start + 4..ooff_start + 8].copy_from_slice(&0x7fff_fff0_u32.to_be_bytes());
+    recompute_midx_sha1_trailer(&mut bytes);
+    fs::write(&midx_path, &bytes).expect("write mutated midx");
+
+    let out = run_libra_command(&["fsck"], repo.path());
+    assert!(
+        !out.status.success(),
+        "fsck must fail on out-of-bounds MIDX offset"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("multi-pack-index offset mismatch"),
+        "stderr must contain 'multi-pack-index offset mismatch', got:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("checksum mismatch"),
+        "recomputed trailer must not fail checksum: {stderr}"
+    );
+}
+
+#[test]
+fn fsck_issue1046_midx_bad_offset_cross_pack() {
+    let (repo, midx_path) = setup_issue1046_midx_repo();
+    let mut bytes = fs::read(&midx_path).expect("read midx");
+    let (ooff_start, ooff_end) = find_midx_chunk_bounds(&bytes, b"OOFF");
+    assert!(
+        ooff_end - ooff_start >= 8,
+        "expected at least one OOFF entry"
+    );
+    // Flip entry 0's pack_id between pack 0 and pack 1 so the entry references the wrong pack.
+    let orig_pack_id = u32::from_be_bytes(
+        bytes[ooff_start..ooff_start + 4]
+            .try_into()
+            .expect("pack id"),
+    );
+    let other_pack_id = if orig_pack_id == 0 { 1u32 } else { 0u32 };
+    bytes[ooff_start..ooff_start + 4].copy_from_slice(&other_pack_id.to_be_bytes());
+    recompute_midx_sha1_trailer(&mut bytes);
+    fs::write(&midx_path, &bytes).expect("write mutated midx");
+
+    let out = run_libra_command(&["fsck"], repo.path());
+    assert!(
+        !out.status.success(),
+        "fsck must fail on cross-pack MIDX offset mismatch"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("multi-pack-index offset mismatch"),
+        "stderr must contain 'multi-pack-index offset mismatch', got:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("checksum mismatch"),
+        "recomputed trailer must not fail checksum: {stderr}"
+    );
+}
+
+#[test]
+fn fsck_issue1046_midx_bad_oid_order_fails() {
+    let (repo, midx_path) = setup_issue1046_midx_repo();
+    let mut bytes = fs::read(&midx_path).expect("read midx");
+    let (oidl_start, oidl_end) = find_midx_chunk_bounds(&bytes, b"OIDL");
+    assert!(oidl_end - oidl_start >= 40, "expected at least two OIDs");
+    // Swap OID 0 and OID 1 to break strictly ascending lexicographical order.
+    let first = bytes[oidl_start..oidl_start + 20].to_vec();
+    let second = bytes[oidl_start + 20..oidl_start + 40].to_vec();
+    bytes[oidl_start..oidl_start + 20].copy_from_slice(&second);
+    bytes[oidl_start + 20..oidl_start + 40].copy_from_slice(&first);
+    recompute_midx_sha1_trailer(&mut bytes);
+    fs::write(&midx_path, &bytes).expect("write mutated midx");
+
+    let out = run_libra_command(&["fsck"], repo.path());
+    assert!(
+        !out.status.success(),
+        "fsck must fail on out-of-order MIDX OIDs"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("multi-pack-index OID order"),
+        "stderr must contain 'multi-pack-index OID order', got:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("checksum mismatch"),
+        "recomputed trailer must not fail checksum: {stderr}"
+    );
+}
+
+#[test]
+fn fsck_issue1046_midx_truncated_fails() {
+    use sha1::{Digest, Sha1};
+
+    let (repo, midx_path) = setup_issue1046_midx_repo();
+    let bytes = fs::read(&midx_path).expect("read midx");
+    let (oidl_start, oidl_end) = find_midx_chunk_bounds(&bytes, b"OIDL");
+    assert!(oidl_end - oidl_start >= 40, "expected at least two OIDs");
+    // Truncate mid-object-table while preserving header/fanout counts and re-appending
+    // a valid SHA-1 trailer so structural truncation (not checksum) rejects it.
+    let cut = oidl_start + 30;
+    let mut truncated = bytes[..cut].to_vec();
+    let digest: [u8; 20] = Sha1::digest(&truncated).into();
+    truncated.extend_from_slice(&digest);
+    fs::write(&midx_path, &truncated).expect("write truncated midx");
+
+    let out = run_libra_command(&["fsck"], repo.path());
+    assert!(!out.status.success(), "fsck must fail on truncated MIDX");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("multi-pack-index truncated"),
+        "stderr must contain 'multi-pack-index truncated', got:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("checksum mismatch"),
+        "recomputed trailer on truncated MIDX must not fail with checksum mismatch: {stderr}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Issue #1046 I1046-05: fsck MIDX verification progress on stderr
+// ---------------------------------------------------------------------------
+
+fn setup_issue1046_corrupt_offset_midx_repo() -> tempfile::TempDir {
+    let (repo, midx_path) = setup_issue1046_midx_repo();
+    let mut bytes = fs::read(&midx_path).expect("read midx");
+    let (ooff_start, _ooff_end) = find_midx_chunk_bounds(&bytes, b"OOFF");
+    bytes[ooff_start + 4..ooff_start + 8].copy_from_slice(&0x7fff_fff0_u32.to_be_bytes());
+    recompute_midx_sha1_trailer(&mut bytes);
+    fs::write(&midx_path, &bytes).expect("write mutated midx");
+    repo
+}
+
+#[test]
+fn fsck_issue1046_midx_progress_oid_line() {
+    let (repo, _midx_path) = setup_issue1046_midx_repo();
+    let out = run_libra_command(&["fsck", "--progress"], repo.path());
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "fsck --progress must exit 0 on valid MIDX; stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("Verifying OID order in multi-pack-index"),
+        "stderr must contain 'Verifying OID order in multi-pack-index', got:\n{stderr}"
+    );
+}
+
+#[test]
+fn fsck_issue1046_midx_progress_offset_line() {
+    let (repo, _midx_path) = setup_issue1046_midx_repo();
+    let out = run_libra_command(&["fsck", "--progress"], repo.path());
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "fsck --progress must exit 0 on valid MIDX; stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("Verifying object offsets"),
+        "stderr must contain 'Verifying object offsets', got:\n{stderr}"
+    );
+}
+
+#[test]
+fn fsck_issue1046_midx_no_progress_hides_oid_line() {
+    let (repo, _midx_path) = setup_issue1046_midx_repo();
+    let out = run_libra_command(&["fsck", "--no-progress"], repo.path());
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "fsck --no-progress must exit 0 on valid MIDX; stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !stderr.contains("Verifying OID order in multi-pack-index"),
+        "stderr must NOT contain 'Verifying OID order in multi-pack-index' with --no-progress, got:\n{stderr}"
+    );
+}
+
+#[test]
+fn fsck_issue1046_midx_no_progress_hides_offset_line() {
+    let (repo, _midx_path) = setup_issue1046_midx_repo();
+    let out = run_libra_command(&["fsck", "--no-progress"], repo.path());
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "fsck --no-progress must exit 0 on valid MIDX; stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !stderr.contains("Verifying object offsets"),
+        "stderr must NOT contain 'Verifying object offsets' with --no-progress, got:\n{stderr}"
+    );
+}
+
+#[test]
+fn fsck_issue1046_no_midx_omits_oid_line() {
+    let (repo, midx_path) = setup_issue1046_midx_repo();
+    fs::remove_file(&midx_path).expect("remove midx");
+    let out = run_libra_command(&["fsck", "--progress"], repo.path());
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "fsck --progress must exit 0 without MIDX; stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !stderr.contains("Verifying OID order in multi-pack-index"),
+        "stderr must NOT contain 'Verifying OID order in multi-pack-index' when no MIDX exists, got:\n{stderr}"
+    );
+}
+
+#[test]
+fn fsck_issue1046_no_midx_omits_offset_line() {
+    let (repo, midx_path) = setup_issue1046_midx_repo();
+    fs::remove_file(&midx_path).expect("remove midx");
+    let out = run_libra_command(&["fsck", "--progress"], repo.path());
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "fsck --progress must exit 0 without MIDX; stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !stderr.contains("Verifying object offsets"),
+        "stderr must NOT contain 'Verifying object offsets' when no MIDX exists, got:\n{stderr}"
+    );
+}
+
+#[test]
+fn fsck_issue1046_corrupt_midx_omits_oid_line() {
+    let repo = setup_issue1046_corrupt_offset_midx_repo();
+    let out = run_libra_command(&["fsck", "--progress"], repo.path());
+    assert!(
+        !out.status.success(),
+        "fsck --progress must fail on offset-corrupt MIDX"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !stderr.contains("Verifying OID order in multi-pack-index"),
+        "stderr must NOT emit OID-order success line on corrupt MIDX, got:\n{stderr}"
+    );
+}
+
+#[test]
+fn fsck_issue1046_corrupt_midx_omits_offset_line() {
+    let repo = setup_issue1046_corrupt_offset_midx_repo();
+    let out = run_libra_command(&["fsck", "--progress"], repo.path());
+    assert!(
+        !out.status.success(),
+        "fsck --progress must fail on offset-corrupt MIDX"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !stderr.contains("Verifying object offsets"),
+        "stderr must NOT emit object-offsets success line on corrupt MIDX, got:\n{stderr}"
+    );
+}
+
+#[cfg(feature = "storage-sqlite")]
+#[tokio::test]
+async fn namespace_reference_missing_target() {
+    use libra::internal::protocol::namespace::{
+        NamespaceRefCasOutcome, cas_update_namespace_ref_with_conn, parse_namespace,
+    };
+    use sea_orm::Database;
+
+    let repo = create_committed_sqlite_repo_via_cli();
+    let missing_oid = "deadbeef".repeat(5);
+
+    let db_path = repo.path().join(".libra").join("libra.db");
+    let conn = Database::connect(format!("sqlite://{}?mode=rw", db_path.display()))
+        .await
+        .expect("open repo sqlite db");
+    let ns = parse_namespace("broken-ns")
+        .expect("parse broken-ns")
+        .expect("non-empty");
+    let outcome = cas_update_namespace_ref_with_conn(
+        &conn,
+        &ns,
+        "refs/heads/missing-tip",
+        None,
+        Some(&missing_oid),
+    )
+    .await
+    .expect("insert broken namespace ref");
+    assert_eq!(outcome, NamespaceRefCasOutcome::Applied);
+    conn.close().await.expect("close conn");
+
+    let out = run_libra_command(&["fsck"], repo.path());
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !out.status.success(),
+        "fsck must fail when a namespace_reference points to a missing object:\n{combined}"
+    );
+    assert!(
+        combined.contains(&missing_oid),
+        "fsck must report the missing target OID '{missing_oid}':\n{combined}"
+    );
+}

@@ -7,7 +7,7 @@ plumbing companion to [`read-tree`](read-tree.md), equivalent to
 ## Synopsis
 
 ```
-libra write-tree [--index-file <path>]
+libra write-tree [--index-file <path>] [--missing-ok] [--prefix=<prefix>]
 ```
 
 ## Description
@@ -41,18 +41,19 @@ submodule commits that may live outside this object database.
 |--------|-------------|---------|
 | `--index-file <path>` | Read a scratch index instead of `.libra/index`; a missing scratch index is treated as empty. | `libra write-tree --index-file scratch.idx` |
 | `--missing-ok` | Tolerate index entries whose blob objects are absent (Git parity): the tree is written with the recorded ids. Mistyped objects, unreadable objects, and missing subtree objects still fail closed with `LBR-REPO-002`. | `libra write-tree --missing-ok` |
+| `--prefix=<prefix>` | Write a tree object representing the subdirectory `<prefix>` (trailing `/` optional; leading `/`, `.`, and `..` components are rejected as not found). Rejects unmerged entries (stages 1–3) with `LBR-CONFLICT-001` before writing any tree; a missing prefix fails with `LBR-REPO-003`. | `libra write-tree --prefix=src/` |
 | `--json` / `--machine` | Structured output: `{ tree: "<id>" }`. | `libra --json write-tree` |
 
-Git's `--prefix=<prefix>` is not exposed (deferred). The `--missing-ok`
-escape valve exists only on this plumbing command — `commit`, `merge`, and
-`cherry-pick` always run the strict object preflight.
+With a prefix, write-tree validates the whole index and writes all of its trees, then prints the object ID of the subtree at that directory; a missing prefix fails with exit code 128.
+A missing prefix still leaves the trees written for the whole index in the object store.
+The `--missing-ok` escape valve exists only on this plumbing command — `commit`, `merge`, and `cherry-pick` always run the strict object preflight.
 
 ## Exit codes
 
 | Code | Meaning |
 |------|---------|
 | `0` | The tree was written; its id is printed. |
-| `128` | Not inside a repository, the index/tree could not be processed, or an index object is missing/wrong-type (`LBR-REPO-002`). |
+| `128` | Not inside a repository, index contains unmerged entries under `--prefix` (`LBR-CONFLICT-001`), the requested prefix was not found (`LBR-REPO-003`), the index/tree could not be processed, or an index object is missing/wrong-type (`LBR-REPO-002`). |
 
 ## Examples
 

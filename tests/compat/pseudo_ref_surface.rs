@@ -10,7 +10,7 @@ use std::process::Command;
 /// Every name the service declares, from `src/internal/pseudo_ref.rs`'s own
 /// table. Kept here as a literal on purpose: a guard that imported the list
 /// from the code under test could not notice the list changing.
-const DECLARED: [&str; 7] = [
+const DECLARED: [&str; 8] = [
     "ORIG_HEAD",
     "MERGE_HEAD",
     "CHERRY_PICK_HEAD",
@@ -18,6 +18,7 @@ const DECLARED: [&str; 7] = [
     "REBASE_HEAD",
     "FETCH_HEAD",
     "AUTO_MERGE",
+    "MERGE_AUTOSTASH",
 ];
 
 const REJECTED: [&str; 6] = [
@@ -76,7 +77,7 @@ fn the_rev_parse_row_declares_every_pseudo_ref_name() {
 /// compares it to the literal list above, and to the names the row declares.
 #[test]
 fn the_service_declares_exactly_the_same_names() {
-    let source = include_str!("../../src/internal/pseudo_ref.rs");
+    let source = include_str!("../../crates/libra-core/src/internal/pseudo_ref.rs");
     let all = source
         .split_once("pub const ALL: [PseudoRef; ")
         .expect("`PseudoRef::ALL` is the declared set")

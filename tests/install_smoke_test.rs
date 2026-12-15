@@ -119,7 +119,7 @@ fn install_sh_smoke_scenarios() {
         "install-smoke harness failed\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}"
     );
     assert!(
-        stdout.contains("all 24 scenarios passed"),
+        stdout.contains("all 35 scenarios passed"),
         "harness did not report full coverage:\n{stdout}"
     );
 }
@@ -145,5 +145,9 @@ fn install_ps1_smoke_scenarios() {
     assert!(
         output.status.success(),
         "install.ps1 smoke failed\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}"
+    );
+    assert!(
+        stdout.contains("all 33 scenarios passed"),
+        "install.ps1 harness did not report full coverage:\n{stdout}"
     );
 }

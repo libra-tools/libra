@@ -8,7 +8,7 @@
 
 - 兼容级别：`partial`。
 - 已支持：`replace [-f] <object> <replacement>`（创建，类型须一致除非 `-f`，已存在须 `-f`，禁止自替换）、`-d <object>...`（删除）、`-l [<pattern>]`（列出，默认）。peel 经 `load_object` 覆盖 log/show/rev-parse-peel。
-- **有意差异/延后**：替换存为 `.libra/refs/replace/<oid>` 松散 ref（非 SQLite reference 表），故 `show-ref`/`for-each-ref` 暂不列出；`--edit`/`--graft`/`--convert-graft-file` 未实现。
+- **有意差异/延后**：替换存为 `.libra/refs/replace/<oid>` 松散 ref（非 SQLite reference 表），故 `show-ref`/`for-each-ref` 暂不列出；`--format`、`--graft`（annotated tag 剥离到 commit）、`--edit`、`--convert-graft-file` 已实现。
 
 ## 设计方案
 
@@ -24,6 +24,7 @@
 ## 实现历史
 
 - 2026-06-30（GGT-13 / 4，`grit-gap.md` 阶段 6）：互操作池第四个命令；独立增量。
+- 2026-12-08 Wave AH（`LSD-15` / `#960`）：`GIT_REPLACE_REF_BASE` 在 `libra-core::internal::replace` 统一收口并打通 `replace`/`log`/`for-each-ref`/`update-ref` 全链路。
 
 ## 当前状态
 
@@ -36,7 +37,7 @@
 | 类别 | 未完成项 | 当前处理 |
 |---|---|---|
 | 存储 | 接入 SQLite reference 表（show-ref/for-each-ref 可见） | 延后；当前松散 ref（避免 CHECK 迁移）。 |
-| 选项 | `--edit`/`--graft`/`--convert-graft-file` | 延后。 |
+| 选项 | `--edit`/`--graft`/`--convert-graft-file` | 已实现；`--graft` 的目标与父提交会剥离 annotated tag。 |
 
 ## 维护要求
 
@@ -46,3 +47,4 @@
 - 2026-11-23（PM-04 / #758）：`-l` 的 `<pattern>` 改用 `command::log::decorate_filter::wildmatch` 整名匹配（默认 `*`），取代子串过滤；`validate_modes` 在任何读写前拒绝 Git 的全部误用——`-d`+`-l`、非列表的 `--format`、非写入的 `-f`、多个 `-l` 模式、以及创建模式位置参数≠2（移除「无参数/单参数即列表」的隐式行为）；各错误均 `LBR-CLI-002`。回归：`replace_list_uses_wildmatch`（AC1–AC2）、`replace_rejects_invalid_mode_combinations`（AC3–AC8）。
 
 - 2026-11-23（PM-26 / #758）：`replace -d` 改为逐项处理并以 `resolve_delete_oid` 做不 peel 解析（全长 40/64 hex 允许对象缺失，其余走 `util::resolve_object_spec_typed`，支持任意类型短 OID）；每项成功输出 `Deleted replace ref '<oid>'`，失败项收集后继续，最终以 `LBR-CLI-003` + 退出码 128 报告（Git 为 1，有意差异，已记入 `COMPATIBILITY.md`）。回归：`replace_delete_resolves_any_object_short_oid`（AC1/AC2/AC6）、`replace_delete_continues_and_reports_errors`（AC3–AC5/AC7）；`replace_test` 12/12。
+- 2026-12-06（Wave AE `CSN-03` / `#758`，关闭 `DEFER-PM-07`）：裸 `replace` 默认 `-l`；支持 `GIT_REPLACE_REF_BASE`、全局 `--no-replace-objects`/`GIT_NO_REPLACE_OBJECTS` 及与 `update-ref` 双向同步。

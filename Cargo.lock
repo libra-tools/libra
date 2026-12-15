@@ -1918,6 +1918,9 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "97bf4965940c2382204c0ded6dd3dd48c0c4e872f1e76fb1bf94f45991a2cb6a"
 dependencies = [
  "clap",
+ "clap_lex",
+ "is_executable",
+ "shlex",
 ]
 
 [[package]]
@@ -6017,6 +6020,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "is_executable"
+version = "1.0.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "82cb6a9f675da968c63b6208c641b9dca58fc0133ae53375736b1767b0cab8bd"
+dependencies = [
+ "windows-sys 0.59.0",
+]
+
+[[package]]
 name = "is_terminal_polyfill"
 version = "1.70.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6504,7 +6516,7 @@ checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 
 [[package]]
 name = "libra"
-version = "0.30.506"
+version = "0.30.807"
 dependencies = [
  "anyhow",
  "assert_cmd",
@@ -6525,7 +6537,7 @@ dependencies = [
  "diffs",
  "diffy",
  "dirs 6.0.0",
- "ely-gpui-component",
+ "encoding_rs",
  "errno",
  "fancy-regex 0.16.2",
  "fastcdc",
@@ -6536,8 +6548,6 @@ dependencies = [
  "futures-util",
  "gag",
  "git-internal",
- "gpui-pre",
- "gpui-pre-platform",
  "hex",
  "http",
  "ignore",
@@ -6547,6 +6557,9 @@ dependencies = [
  "lazy_static",
  "libc",
  "libfuse-fs",
+ "libra-ai",
+ "libra-core",
+ "libra-gui",
  "libra-model",
  "libvault",
  "lru-mem",
@@ -6581,6 +6594,7 @@ dependencies = [
  "sha2 0.10.9",
  "shlex",
  "similar",
+ "ssh-key",
  "syn 2.0.117",
  "syntect",
  "tar",
@@ -6609,8 +6623,166 @@ dependencies = [
 ]
 
 [[package]]
+name = "libra-ai"
+version = "0.30.807"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "base64 0.22.1",
+ "chrono",
+ "clap",
+ "dirs 6.0.0",
+ "errno",
+ "fastrand",
+ "flate2",
+ "futures",
+ "git-internal",
+ "hex",
+ "hyper",
+ "hyper-util",
+ "ignore",
+ "libc",
+ "libra-core",
+ "libra-model",
+ "once_cell",
+ "portable-pty",
+ "redb",
+ "regex",
+ "reqwest 0.13.5",
+ "ring",
+ "sea-orm",
+ "seccompiler",
+ "semver",
+ "serde",
+ "serde_json",
+ "serial_test",
+ "sha2 0.10.9",
+ "shlex",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tokio",
+ "toml 0.8.23",
+ "tracing",
+ "tracing-subscriber",
+ "tree-sitter",
+ "tree-sitter-bash",
+ "unicode-normalization",
+ "url",
+ "uuid",
+ "walkdir",
+ "windows-sys 0.61.2",
+ "zeroize",
+]
+
+[[package]]
+name = "libra-core"
+version = "0.30.807"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "base64 0.22.1",
+ "byte-unit",
+ "byteorder",
+ "bytes",
+ "chrono",
+ "clap",
+ "colored",
+ "crc32c",
+ "crc32fast",
+ "dirs 6.0.0",
+ "encoding_rs",
+ "errno",
+ "fancy-regex 0.16.2",
+ "fastcdc",
+ "fastrand",
+ "flate2",
+ "futures",
+ "futures-util",
+ "git-internal",
+ "hex",
+ "http",
+ "ignore",
+ "indicatif",
+ "keyring",
+ "lazy_static",
+ "libc",
+ "libfuse-fs",
+ "libra-model",
+ "libvault",
+ "lru-mem",
+ "object_store",
+ "once_cell",
+ "openssl",
+ "opentelemetry",
+ "opentelemetry-otlp",
+ "opentelemetry_sdk",
+ "path-absolutize 3.1.1",
+ "pathdiff",
+ "pgp 0.19.0",
+ "postcard",
+ "proc-macro2",
+ "rand 0.8.8",
+ "redb",
+ "regex",
+ "reqwest 0.13.5",
+ "rfuse3",
+ "ring",
+ "rsa 0.9.10",
+ "sea-orm",
+ "semver",
+ "serde",
+ "serde_json",
+ "serial_test",
+ "sha1 0.11.0",
+ "sha2 0.10.9",
+ "similar",
+ "syn 2.0.117",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tokio",
+ "tokio-util",
+ "toml 0.8.23",
+ "tracing",
+ "tracing-opentelemetry",
+ "tracing-subscriber",
+ "unicode-normalization",
+ "url",
+ "uuid",
+ "walkdir",
+ "wax",
+ "windows-sys 0.61.2",
+ "zeroize",
+ "zip",
+]
+
+[[package]]
+name = "libra-gui"
+version = "0.30.807"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "ely-gpui-component",
+ "git-internal",
+ "gpui-pre",
+ "gpui-pre-platform",
+ "libc",
+ "libra-ai",
+ "libra-core",
+ "libra-model",
+ "redb",
+ "sea-orm",
+ "serde",
+ "serde_json",
+ "serial_test",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "libra-model"
-version = "0.1.0"
+version = "0.30.807"
 dependencies = [
  "sea-orm",
  "serde",

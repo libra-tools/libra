@@ -55,14 +55,14 @@ const ROOT_AFTER_HELP: &str = concat!(
     "\
 Command Groups:
   Repository Setup        init, clone, config, completions
-  Working Tree            status, add, rm, mv, restore, clean, stash, dirty, layer, sparse-view, hydrate",
+  Working Tree            status, add, rm, mv, restore, clean, stash, dirty, layer, sparse-view, sparse-checkout, hydrate",
     media_group_entry!(),
-    ", lfs, ls-files, check-ignore, check-attr, check-mailmap, worktree
-  History Inspection      log, shortlog, show, show-ref, format-patch, ls-remote, ls-tree, diff, grep, blame, describe, notes, archive, revision
+    ", lfs, ls-files, check-ignore, check-attr, check-mailmap, worktree, submodule
+  History Inspection      log, shortlog, show, show-ref, show-branch, format-patch, ls-remote, ls-tree, diff, range-diff, grep, blame, describe, name-rev, notes, archive, revision
   Commit And Branching    commit, branch, switch, checkout, tag, merge, mergetool, rebase, reset, cherry-pick, revert, am, rerere, metadata
   Remote And Cloud        remote, fetch, pull, push, open, cloud, cache, credential, bundle, auth, login, logout, whoami, mega2
   AI And Automation       automation, memory, sandbox, agent, review, investigate, service
-  Maintenance And Plumbing fsck, gc, maintenance, repack, logfile, upgrade, cat-file, hash-object, write-tree, read-tree, update-index, update-ref, merge-file, merge-base, apply, mailinfo, diff-tree, diff-index, diff-files, fast-export, fast-import, replace, verify-pack, count-objects, rev-parse, rev-list, symbolic-ref, var, reflog, bisect, for-each-ref, commit-tree, file, alternates, deps
+  Maintenance And Plumbing fsck, gc, maintenance, repack, pack-refs, commit-graph, logfile, upgrade, cat-file, hash-object, write-tree, mktree, mktag, read-tree, checkout-index, update-index, update-ref, merge-tree, merge-file, merge-base, fmt-merge-msg, apply, mailinfo, diff-tree, diff-index, diff-files, diff-pairs, fast-export, fast-import, replace, verify-commit, verify-pack, count-objects, rev-parse, rev-list, symbolic-ref, var, reflog, bisect, for-each-ref, commit-tree, file, alternates, deps
   Desktop                 ui
 
 Help Topics:
@@ -74,6 +74,7 @@ Output Examples:
   libra --machine status               Compact JSON; suppresses progress/decoration
   libra --quiet --exit-code-on-warning Silent run; non-zero exit (9) if warnings occurred
   libra --color=never log              Force-disable colors (also via NO_COLOR=1)
+  libra -c <key>=<value> <cmd>         Pass a single-invocation configuration override
 
 For per-command flags, see `libra <cmd> --help`.
 "
@@ -109,60 +110,270 @@ static CLI_INVOCATION_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_n
 ///   panic.
 /// - Currently accepts only `"sha1"` and `"sha256"`; anything else is rejected with a
 ///   fatal error.
+///
+/// Route CLI backend selection and manifest/migration validation through
+/// `crate::storage::backend::StorageBackendKind::resolve` (`RB-16` AC5–AC6).
+///
+/// Before `RB-29a` unlocks `REDB_RUNTIME_UNLOCKED`, any request asking for
+/// `LIBRA_STORAGE_BACKEND=redb` (or targeting a `redb` repo through the
+/// production CLI entry) returns `LBR-CLI-003` (`CliInvalidArguments`).
+pub(crate) fn resolve_cli_storage_backend(
+    storage: Option<&Path>,
+) -> CliResult<crate::storage::StorageBackendKind> {
+    let result = match storage {
+        Some(path) => crate::storage::backend::StorageBackendKind::resolve(path),
+        None => crate::storage::backend::StorageBackendKind::resolve_without_repo(),
+    };
+    result.map_err(CliError::from)
+}
+
 async fn set_local_hash_kind_for_storage(storage: &Path) -> CliResult<()> {
-    let db_path = storage.join(utils::util::DATABASE);
-    if !db_path.exists() {
-        return Err(CliError::fatal(format!(
-            "repository database not found at '{}'",
-            db_path.display()
-        )));
-    }
+    let backend = crate::storage::runtime::detect_repo_backend(storage).map_err(CliError::from)?;
+    let object_format = match backend {
+        crate::storage::StorageBackendKind::Redb => {
+            let store = crate::storage::runtime::open_repo_config_store_read_only(storage)
+                .await
+                .map_err(CliError::from)?;
+            ConfigKv::get_with_store(&*store, "core.objectformat")
+                .await
+                .map_err(|e| {
+                    CliError::fatal(format!(
+                        "failed to read core.objectformat from repository store '{}': {}",
+                        storage.display(),
+                        e
+                    ))
+                })?
+                .map(|e| e.value)
+                .unwrap_or_else(|| "sha1".to_string())
+        }
+        crate::storage::StorageBackendKind::Sqlite => {
+            let db_path = storage.join(utils::util::DATABASE);
+            if !db_path.exists() {
+                return Err(CliError::fatal(format!(
+                    "repository database not found at '{}'",
+                    db_path.display()
+                )));
+            }
 
-    let db_conn = db::get_db_conn_instance_for_path(&db_path)
-        .await
-        .map_err(|e| {
-            CliError::fatal(format!(
-                "failed to open repository database '{}': {}",
-                db_path.display(),
-                e
-            ))
-        })?;
-    let object_format = ConfigKv::get_with_conn(&db_conn, "core.objectformat")
-        .await
-        .map_err(|e| {
-            CliError::fatal(format!(
-                "failed to read core.objectformat from repository database '{}': {}",
-                db_path.display(),
-                e
-            ))
-        })?
-        .map(|e| e.value)
-        .unwrap_or_else(|| "sha1".to_string());
+            let db_conn = db::get_db_conn_instance_for_path(&db_path)
+                .await
+                .map_err(|e| {
+                    CliError::fatal(format!(
+                        "failed to open repository database '{}': {}",
+                        db_path.display(),
+                        e
+                    ))
+                })?;
+            ConfigKv::get_with_conn(&db_conn, "core.objectformat")
+                .await
+                .map_err(|e| {
+                    CliError::fatal(format!(
+                        "failed to read core.objectformat from repository database '{}': {}",
+                        db_path.display(),
+                        e
+                    ))
+                })?
+                .map(|e| e.value)
+                .unwrap_or_else(|| "sha1".to_string())
+        }
+    };
 
+    validate_repository_format_for_storage(storage, backend, false, &object_format).await?;
     set_hash_kind_from_object_format(object_format)
 }
 
 async fn set_local_hash_kind_for_storage_without_schema_guard(storage: &Path) -> CliResult<()> {
-    let db_path = storage.join(utils::util::DATABASE);
-    if !db_path.exists() {
-        return Err(CliError::fatal(format!(
-            "repository database not found at '{}'",
-            db_path.display()
-        )));
-    }
+    let backend = crate::storage::runtime::detect_repo_backend(storage).map_err(CliError::from)?;
+    let object_format = match backend {
+        crate::storage::StorageBackendKind::Redb => {
+            let store = crate::storage::runtime::open_repo_config_store_read_only(storage)
+                .await
+                .map_err(CliError::from)?;
+            ConfigKv::get_with_store(&*store, "core.objectformat")
+                .await
+                .map_err(|e| {
+                    CliError::fatal(format!(
+                        "failed to read core.objectformat from repository store '{}': {}",
+                        storage.display(),
+                        e
+                    ))
+                })?
+                .map(|e| e.value)
+                .unwrap_or_else(|| "sha1".to_string())
+        }
+        crate::storage::StorageBackendKind::Sqlite => {
+            let db_path = storage.join(utils::util::DATABASE);
+            if !db_path.exists() {
+                return Err(CliError::fatal(format!(
+                    "repository database not found at '{}'",
+                    db_path.display()
+                )));
+            }
 
-    let db_conn = db::open_database_without_migrations(&db_path)
-        .await
-        .map_err(|e| {
-            CliError::fatal(format!(
-                "failed to open repository database '{}': {}",
-                db_path.display(),
-                e
-            ))
-        })?;
-    let object_format = read_schema_free_object_format(&db_conn, &db_path).await?;
+            let db_conn = db::open_database_without_migrations(&db_path)
+                .await
+                .map_err(|e| {
+                    CliError::fatal(format!(
+                        "failed to open repository database '{}': {}",
+                        db_path.display(),
+                        e
+                    ))
+                })?;
+            read_schema_free_object_format(&db_conn, &db_path).await?
+        }
+    };
 
+    validate_repository_format_for_storage(storage, backend, true, &object_format).await?;
     set_hash_kind_from_object_format(object_format)
+}
+
+static SKIP_REPOSITORY_FORMAT_VALIDATION: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+async fn validate_repository_format_for_storage(
+    storage: &Path,
+    backend: crate::storage::StorageBackendKind,
+    without_schema_guard: bool,
+    core_objectformat: &str,
+) -> CliResult<()> {
+    if SKIP_REPOSITORY_FORMAT_VALIDATION.load(std::sync::atomic::Ordering::Relaxed) {
+        return Ok(());
+    }
+    let (version, extensions): (Option<String>, Vec<(String, String)>) = match backend {
+        crate::storage::StorageBackendKind::Redb => {
+            let store = crate::storage::runtime::open_repo_config_store_read_only(storage)
+                .await
+                .map_err(CliError::from)?;
+            let version = ConfigKv::get_with_store(&*store, "core.repositoryformatversion")
+                .await
+                .map_err(|error| {
+                    CliError::fatal(format!("failed to read repository format: {error}"))
+                })?
+                .map(|entry| entry.value);
+            let extensions = ConfigKv::get_by_prefix_with_store(&*store, "extensions.")
+                .await
+                .map_err(|error| {
+                    CliError::fatal(format!("failed to read repository extensions: {error}"))
+                })?
+                .into_iter()
+                .map(|entry| (entry.key, entry.value))
+                .collect();
+            (version, extensions)
+        }
+        crate::storage::StorageBackendKind::Sqlite => {
+            let db_path = storage.join(utils::util::DATABASE);
+            let connection = if without_schema_guard {
+                db::open_database_without_migrations(&db_path).await
+            } else {
+                db::get_db_conn_instance_for_path(&db_path).await
+            }
+            .map_err(|error| {
+                CliError::fatal(format!("failed to open repository database: {error}"))
+            })?;
+            if without_schema_guard {
+                use sea_orm::{ConnectionTrait, Statement};
+                let has_config_kv = connection
+                    .query_one_raw(Statement::from_sql_and_values(
+                        connection.get_database_backend(),
+                        "SELECT 1 FROM sqlite_master WHERE type = ? AND name = ? LIMIT 1",
+                        ["table".into(), "config_kv".into()],
+                    ))
+                    .await
+                    .map_err(|error| {
+                        CliError::fatal(format!("failed to inspect repository database: {error}"))
+                    })?
+                    .is_some();
+                if !has_config_kv {
+                    return Ok(());
+                }
+            }
+            let version = ConfigKv::get_with_conn(&connection, "core.repositoryformatversion")
+                .await
+                .map_err(|error| {
+                    CliError::fatal(format!("failed to read repository format: {error}"))
+                })?
+                .map(|entry| entry.value);
+            let extensions = ConfigKv::get_by_prefix_with_conn(&connection, "extensions.")
+                .await
+                .map_err(|error| {
+                    CliError::fatal(format!("failed to read repository extensions: {error}"))
+                })?
+                .into_iter()
+                .map(|entry| (entry.key, entry.value))
+                .collect();
+            (version, extensions)
+        }
+    };
+    let version = version
+        .as_deref()
+        .unwrap_or("0")
+        .parse::<u32>()
+        .map_err(|_| {
+            CliError::fatal("unsupported core.repositoryformatversion".to_string())
+                .with_stable_code(crate::utils::error::StableErrorCode::RepoCorrupt)
+        })?;
+    if version > 1 {
+        return Err(
+            CliError::fatal(format!("unsupported repository format version {version}"))
+                .with_stable_code(crate::utils::error::StableErrorCode::RepoCorrupt),
+        );
+    }
+    if version == 0 {
+        if let Some((key, _)) = extensions
+            .iter()
+            .find(|(key, _)| key == "extensions.objectformat" || key == "extensions.refstorage")
+        {
+            return Err(CliError::fatal(format!(
+                "repo version is 0, but v1-only extension found: {key}"
+            ))
+            .with_stable_code(crate::utils::error::StableErrorCode::RepoCorrupt));
+        }
+        return Ok(());
+    }
+    for (key, value) in extensions {
+        match key.to_ascii_lowercase().as_str() {
+            "extensions.objectformat" => {
+                let Ok(parsed) = crate::internal::object_format::parse_config_value(&value) else {
+                    return Err(CliError::fatal(format!(
+                        "invalid value for 'extensions.objectformat': {value}"
+                    ))
+                    .with_stable_code(crate::utils::error::StableErrorCode::RepoCorrupt));
+                };
+                if crate::internal::object_format::as_str(parsed) != core_objectformat {
+                    return Err(CliError::fatal(format!(
+                        "extensions.objectformat '{value}' does not match core.objectformat '{core_objectformat}'"
+                    ))
+                    .with_stable_code(crate::utils::error::StableErrorCode::RepoCorrupt));
+                }
+            }
+            "extensions.refstorage" => match value.as_str() {
+                "files" | "reftable" => {}
+                other => {
+                    return Err(CliError::fatal(format!(
+                        "invalid value for 'extensions.refstorage': {other}"
+                    ))
+                    .with_stable_code(crate::utils::error::StableErrorCode::RepoCorrupt));
+                }
+            },
+            "extensions.partialclone" => {
+                if value.trim().is_empty() {
+                    return Err(
+                        CliError::fatal(format!("invalid value for '{key}': {value}"))
+                            .with_stable_code(crate::utils::error::StableErrorCode::RepoCorrupt),
+                    );
+                }
+            }
+            // Git's built-in test/no-op extensions (`t0410#3`): valid in v1 repos.
+            "extensions.noop" | "extensions.noop-without-value" => {}
+            _ => {
+                return Err(CliError::fatal(format!(
+                    "repo version is 1, but extension '{key}' is not supported"
+                ))
+                .with_stable_code(crate::utils::error::StableErrorCode::RepoCorrupt));
+            }
+        }
+    }
+    Ok(())
 }
 
 async fn read_schema_free_object_format(
@@ -223,15 +434,537 @@ fn set_hash_kind_from_object_format(object_format: String) -> CliResult<()> {
     Ok(())
 }
 
+/// Remove leading global `--git-dir`/`--work-tree` (equals or space form) from
+/// an argv used only for output-mode/error rendering. Only options before the
+/// subcommand are scanned, preserving exact `OsString` token positions (never
+/// dropping non-UTF-8 tokens) and respecting root `-c`/`-C`/`--max-connections`/
+/// `--namespace` operand boundaries.
+pub fn sanitize_git_dir_and_work_tree_argv(argv: &[std::ffi::OsString]) -> Vec<std::ffi::OsString> {
+    let mut out = Vec::with_capacity(argv.len());
+    let mut index = 0;
+    if let Some(first) = argv.first()
+        && first.as_encoded_bytes().first() != Some(&b'-')
+    {
+        out.push(first.clone());
+        index = 1;
+    }
+    while index < argv.len() {
+        let raw = &argv[index];
+        let Some(text) = raw.to_str() else {
+            let bytes = raw.as_encoded_bytes();
+            if bytes.starts_with(b"--git-dir=") || bytes.starts_with(b"--work-tree=") {
+                index += 1;
+                continue;
+            }
+            if bytes.first() == Some(&b'-') {
+                // Joined non-UTF-8 root option (e.g. `-c<bytes>`, `-C<bytes>`,
+                // `--opt=<bytes>`): preserve it in place and keep scanning root flags.
+                out.push(raw.clone());
+                index += 1;
+                continue;
+            }
+            out.extend_from_slice(&argv[index..]);
+            break;
+        };
+        if text == "--" || !text.starts_with('-') {
+            out.extend_from_slice(&argv[index..]);
+            break;
+        }
+        if text == "--git-dir" || text == "--work-tree" {
+            index = (index + 2).min(argv.len());
+            continue;
+        }
+        if text.starts_with("--git-dir=") || text.starts_with("--work-tree=") {
+            index += 1;
+            continue;
+        }
+        if matches!(
+            text,
+            "-c" | "-C" | "--max-connections" | "--namespace" | "--attr-source"
+        ) {
+            out.push(argv[index].clone());
+            if let Some(value) = argv.get(index + 1) {
+                out.push(value.clone());
+            }
+            index = (index + 2).min(argv.len());
+            continue;
+        }
+        if (text.starts_with("-c") || text.starts_with("-C")) && text.len() > 2 {
+            out.push(argv[index].clone());
+            index += 1;
+            continue;
+        }
+        if text.starts_with('-')
+            && !text.starts_with("--")
+            && !text.starts_with("-J=")
+            && text.len() > 2
+        {
+            let short_rest = &text[1..];
+            let mut consumes_next = false;
+            let mut valid_cluster = true;
+            for (offset, ch) in short_rest.char_indices() {
+                match ch {
+                    'q' | 'J' => {}
+                    'c' | 'C' => {
+                        consumes_next = short_rest[offset + ch.len_utf8()..].is_empty();
+                        break;
+                    }
+                    _ => {
+                        valid_cluster = false;
+                        break;
+                    }
+                }
+            }
+            if valid_cluster && consumes_next {
+                out.push(argv[index].clone());
+                if let Some(value) = argv.get(index + 1) {
+                    out.push(value.clone());
+                }
+                index = (index + 2).min(argv.len());
+                continue;
+            }
+        }
+        if text == "--progress" {
+            out.push(argv[index].clone());
+            let consumes_next = argv.get(index + 1).is_some_and(|next| match next.to_str() {
+                Some(v) => v != "clone" && !v.starts_with('-'),
+                None => next.as_encoded_bytes().first() != Some(&b'-'),
+            });
+            if consumes_next {
+                out.push(argv[index + 1].clone());
+                index = (index + 2).min(argv.len());
+            } else {
+                index += 1;
+            }
+            continue;
+        }
+        out.push(argv[index].clone());
+        index += 1;
+    }
+    out
+}
+
+static ERROR_RENDER_ARGV: std::sync::Mutex<Option<Vec<std::ffi::OsString>>> =
+    std::sync::Mutex::new(None);
+
+fn remember_error_render_argv(argv: &[std::ffi::OsString]) {
+    if let Ok(mut slot) = ERROR_RENDER_ARGV.lock() {
+        *slot = Some(argv.to_vec());
+    }
+}
+
+/// Expanded argv for error rendering after an alias was substituted.
+pub fn error_render_argv() -> Option<Vec<std::ffi::OsString>> {
+    ERROR_RENDER_ARGV.lock().ok().and_then(|slot| slot.clone())
+}
+
+enum AliasExpansionOutcome {
+    Argv(Vec<std::ffi::OsString>),
+    Shell(crate::internal::config::ShellAliasInvocation),
+}
+
+async fn expand_git_aliases(mut argv: Vec<std::ffi::OsString>) -> CliResult<AliasExpansionOutcome> {
+    use crate::internal::config::{
+        prepare_shell_alias_invocation, resolve_alias_value_with_git_fallback,
+    };
+
+    let command = <Cli as clap::CommandFactory>::command();
+    let builtins: std::collections::HashSet<String> = command
+        .get_subcommands()
+        .flat_map(|sub| {
+            std::iter::once(sub.get_name().to_string())
+                .chain(sub.get_all_aliases().map(str::to_string))
+        })
+        .collect();
+
+    // Collect any inline leading `-c <key>=<value>` specs before the subcommand so
+    // `libra -c alias.foo='!echo hi' foo` resolves before clap parses `cli_config_overrides`.
+    let inline_overrides = collect_leading_cli_config_overrides(&argv)?;
+    let resolve_alias = |name: &str| {
+        let inline = inline_overrides.clone();
+        let name_owned = name.to_string();
+        async move {
+            let fut = resolve_alias_value_with_git_fallback(&name_owned);
+            if inline.is_empty() {
+                fut.await
+            } else {
+                crate::internal::config::with_cli_config_overrides(std::sync::Arc::new(inline), fut)
+                    .await
+            }
+        }
+    };
+
+    for _ in 0..16 {
+        let Some((cmd_idx, after_sep)) = find_subcommand_index(&argv) else {
+            break;
+        };
+        if after_sep {
+            break;
+        }
+        let Some(name) = argv.get(cmd_idx).and_then(|arg| arg.to_str()) else {
+            break;
+        };
+        if name.starts_with('-')
+            || builtins.contains(name)
+            || lookup_declined_top_level_command(name).is_some()
+        {
+            break;
+        }
+        let Some(value) = resolve_alias(name).await.map_err(|error| {
+            CliError::fatal(format!("failed to read alias.{name}: {error}"))
+                .with_stable_code(crate::utils::error::StableErrorCode::IoReadFailed)
+        })?
+        else {
+            break;
+        };
+        if value.starts_with('!') {
+            let extra_args = argv[cmd_idx + 1..].to_vec();
+            return Ok(AliasExpansionOutcome::Shell(
+                prepare_shell_alias_invocation(&value, extra_args),
+            ));
+        }
+        let expanded = tokenize_alias_value(&value).map_err(|message| {
+            CliError::command_usage(format!("invalid alias '{name}': {message}"))
+                .with_stable_code(crate::utils::error::StableErrorCode::CliInvalidArguments)
+        })?;
+        argv.splice(
+            cmd_idx..=cmd_idx,
+            expanded.into_iter().map(std::ffi::OsString::from),
+        );
+    }
+
+    if let Some((cmd_idx, false)) = find_subcommand_index(&argv)
+        && let Some(name) = argv.get(cmd_idx).and_then(|arg| arg.to_str())
+        && !name.starts_with('-')
+        && !builtins.contains(name)
+        && lookup_declined_top_level_command(name).is_none()
+        && resolve_alias(name).await.ok().flatten().is_some()
+    {
+        return Err(
+            CliError::command_usage("alias expansion exceeded 16 levels".to_string())
+                .with_stable_code(crate::utils::error::StableErrorCode::CliInvalidArguments),
+        );
+    }
+    Ok(AliasExpansionOutcome::Argv(argv))
+}
+
+fn collect_leading_cli_config_overrides(
+    argv: &[std::ffi::OsString],
+) -> CliResult<crate::internal::config::CliConfigOverrides> {
+    let Some((limit, _)) = find_subcommand_index(argv) else {
+        return Ok(crate::internal::config::CliConfigOverrides::default());
+    };
+    let mut specs = Vec::new();
+    let mut i = 1usize;
+    while i < limit {
+        let Some(arg) = argv[i].to_str() else {
+            i += 1;
+            continue;
+        };
+        if arg == "-c" {
+            if let Some(val) = argv.get(i + 1).and_then(|v| v.to_str()) {
+                specs.push(val.to_string());
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(rest) = arg.strip_prefix("-c") {
+            let spec = rest.strip_prefix('=').unwrap_or(rest);
+            specs.push(spec.to_string());
+        }
+        i += 1;
+    }
+    if specs.is_empty() {
+        return Ok(crate::internal::config::CliConfigOverrides::default());
+    }
+    crate::internal::config::CliConfigOverrides::parse_all(&specs).map_err(|err| {
+        CliError::command_usage(err.to_string())
+            .with_stable_code(crate::utils::error::StableErrorCode::CliInvalidArguments)
+    })
+}
+
+fn execute_shell_alias(inv: crate::internal::config::ShellAliasInvocation) -> CliResult<()> {
+    let mut cmd = crate::internal::config::build_shell_alias_command(&inv).map_err(|err| {
+        CliError::command_usage(format!("invalid shell alias invocation: {err}"))
+            .with_stable_code(crate::utils::error::StableErrorCode::CliInvalidArguments)
+    })?;
+    crate::utils::trace::propagate_trace_env(&mut cmd);
+    crate::utils::trace::emit_shell_alias_trace(
+        cmd.get_program(),
+        &inv.shell_body,
+        &inv.extra_args,
+    );
+    let status = cmd.status().map_err(|err| {
+        CliError::fatal(format!("failed to execute shell alias: {err}"))
+            .with_stable_code(crate::utils::error::StableErrorCode::IoReadFailed)
+    })?;
+    if status.success() {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    let code = {
+        use std::os::unix::process::ExitStatusExt;
+        status
+            .code()
+            .or_else(|| status.signal().map(|sig| 128 + sig))
+            .unwrap_or(1)
+    };
+    #[cfg(not(unix))]
+    let code = status.code().unwrap_or(1);
+    Err(CliError::silent_exit(code))
+}
+
+fn tokenize_alias_value(value: &str) -> Result<Vec<String>, &'static str> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut started = false;
+    let mut chars = value.chars().peekable();
+    let mut quote: Option<char> = None;
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some('\'') => {
+                if ch == '\'' {
+                    quote = None;
+                } else {
+                    current.push(ch);
+                }
+                started = true;
+            }
+            Some('"') => match ch {
+                '"' => quote = None,
+                '\\' => {
+                    started = true;
+                    if let Some(next) = chars.next() {
+                        current.push(next);
+                    }
+                }
+                _ => current.push(ch),
+            },
+            Some(_) => unreachable!(),
+            None => match ch {
+                '\'' | '"' => {
+                    quote = Some(ch);
+                    started = true;
+                }
+                '\\' => {
+                    started = true;
+                    if let Some(next) = chars.next() {
+                        current.push(next);
+                    }
+                }
+                c if c.is_whitespace() => {
+                    if started {
+                        tokens.push(std::mem::take(&mut current));
+                        started = false;
+                    }
+                }
+                _ => {
+                    current.push(ch);
+                    started = true;
+                }
+            },
+        }
+    }
+    if quote.is_some() {
+        return Err("unclosed quote");
+    }
+    if started {
+        tokens.push(current);
+    }
+    Ok(tokens)
+}
+
+fn extract_git_dir_and_work_tree_overrides(
+    mut argv: Vec<std::ffi::OsString>,
+) -> CliResult<Vec<std::ffi::OsString>> {
+    let root_cmd = <Cli as clap::CommandFactory>::command();
+    let mut git_dir = None;
+    let mut work_tree = None;
+    let mut index = 1;
+    while index < argv.len() {
+        let text = argv[index].to_string_lossy().into_owned();
+        if text == "--" || !text.starts_with('-') {
+            break;
+        }
+        if text == "--git-dir" || text == "--work-tree" {
+            let is_git_dir = text == "--git-dir";
+            if index + 1 >= argv.len() {
+                return Err(CliError::command_usage(format!("{text} requires a path"))
+                    .with_stable_code(crate::utils::error::StableErrorCode::CliInvalidArguments));
+            }
+            let value = argv.remove(index + 1);
+            argv.remove(index);
+            if is_git_dir {
+                git_dir = Some(std::path::PathBuf::from(value));
+            } else {
+                work_tree = Some(std::path::PathBuf::from(value));
+            }
+            continue;
+        }
+        if let Some(value) = text.strip_prefix("--git-dir=") {
+            if value.is_empty() {
+                return Err(
+                    CliError::command_usage("--git-dir= requires a path".to_string())
+                        .with_stable_code(
+                            crate::utils::error::StableErrorCode::CliInvalidArguments,
+                        ),
+                );
+            }
+            git_dir = Some(std::path::PathBuf::from(value));
+            argv.remove(index);
+            continue;
+        }
+        if let Some(value) = text.strip_prefix("--work-tree=") {
+            if value.is_empty() {
+                return Err(
+                    CliError::command_usage("--work-tree= requires a path".to_string())
+                        .with_stable_code(
+                            crate::utils::error::StableErrorCode::CliInvalidArguments,
+                        ),
+                );
+            }
+            work_tree = Some(std::path::PathBuf::from(value));
+            argv.remove(index);
+            continue;
+        }
+        if text == "--progress" {
+            let consumes_next = argv
+                .get(index + 1)
+                .and_then(|next| next.to_str())
+                .is_some_and(|next| next != "clone" && !next.starts_with('-'));
+            index = if consumes_next {
+                (index + 2).min(argv.len())
+            } else {
+                index + 1
+            };
+            continue;
+        }
+        if root_option_takes_separate_value(&root_cmd, &text) {
+            index = (index + 2).min(argv.len());
+            continue;
+        }
+        index += 1;
+    }
+    if git_dir.is_none()
+        && let Some(value) = std::env::var_os("GIT_DIR")
+        && !value.is_empty()
+    {
+        git_dir = Some(std::path::PathBuf::from(value));
+    }
+    if work_tree.is_none()
+        && let Some(value) = std::env::var_os("GIT_WORK_TREE")
+        && !value.is_empty()
+    {
+        work_tree = Some(std::path::PathBuf::from(value));
+    }
+    if let Some(git_dir) = git_dir {
+        let git_dir = if git_dir.is_absolute() {
+            git_dir
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(&git_dir))
+                .unwrap_or(git_dir)
+        };
+        if !git_dir.is_dir() {
+            return Err(CliError::repo_not_found());
+        }
+        crate::utils::util::set_global_git_dir_override(git_dir);
+    }
+    if let Some(work_tree) = work_tree {
+        let work_tree = if work_tree.is_absolute() {
+            work_tree
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(&work_tree))
+                .unwrap_or(work_tree)
+        };
+        if !work_tree.is_dir() {
+            return Err(CliError::fatal(format!(
+                "cannot use '{}' as a work tree: not a directory",
+                work_tree.display()
+            ))
+            .with_stable_code(crate::utils::error::StableErrorCode::IoReadFailed));
+        }
+        crate::utils::util::set_global_work_tree_override(work_tree);
+    }
+    Ok(argv)
+}
+
+fn strip_empty_leading_dash_c(mut argv: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsString> {
+    if argv.len() >= 3
+        && argv.get(1).is_some_and(|arg| arg == "-C")
+        && argv.get(2).is_some_and(|arg| arg.is_empty())
+    {
+        argv.drain(1..=2);
+    }
+    argv
+}
+
+#[cfg(feature = "storage-redb")]
+const LONG_VERSION: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    "\nchannel: beta (default storage: redb)"
+);
+
+#[cfg(not(feature = "storage-redb"))]
+const LONG_VERSION: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    "\nchannel: stable (default storage: sqlite)"
+);
+
+/// Build the live compiled root `clap::Command` tree (read-only).
+///
+/// Used by completion metadata validation and coverage guards so every check
+/// inspects the exact compiled CLI surface without duplicating any parser.
+pub fn build_cli_command() -> clap::Command {
+    <Cli as clap::CommandFactory>::command()
+}
+
 // The Cli struct represents the root of the command line interface.
 #[derive(Parser, Debug)]
 #[command(
     about = "Libra: An AI native version control system for monorepo and trunk-based development.",
     version = env!("CARGO_PKG_VERSION"),
+    long_version = LONG_VERSION,
     after_help = ROOT_AFTER_HELP,
     arg_required_else_help = true,
 )]
 pub(crate) struct Cli {
+    /// Change to this directory before running the command (Git's leading `-C`).
+    #[arg(short = 'C', value_name = "PATH", action = clap::ArgAction::Append)]
+    current_dir: Vec<std::path::PathBuf>,
+
+    /// Pass a configuration parameter for this invocation only (repeatable,
+    /// before the subcommand). Accepts `-c <key>=<value>`, `-c<key>=<value>`,
+    /// or valueless `-c <key>`; the last occurrence for a given key wins.
+    #[arg(
+        short = 'c',
+        value_name = "key>=<value",
+        action = clap::ArgAction::Append,
+        allow_hyphen_values = true,
+    )]
+    config_overrides: Vec<String>,
+
+    /// Treat the current directory as a bare repository for this invocation
+    /// (Git's global `--bare`).
+    #[arg(long = "bare")]
+    bare: bool,
+
+    /// Read `.gitattributes` from this tree-ish instead of the working tree
+    /// (Git's global `--attr-source=<tree-ish>`, overrides `GIT_ATTR_SOURCE`).
+    #[arg(long = "attr-source", value_name = "TREE-ISH")]
+    attr_source: Option<String>,
+
+    /// Do not use replacement refs to replace repository objects
+    /// (Git's global `--no-replace-objects`).
+    #[arg(long = "no-replace-objects")]
+    no_replace_objects: bool,
+
+    /// Do not fetch missing objects from promisor remotes on demand
+    /// (Git's global `--no-lazy-fetch`).
+    #[arg(long = "no-lazy-fetch")]
+    no_lazy_fetch: bool,
+
     /// Emit machine-readable JSON to stdout.
     /// Use `--json` alone for pretty output, or `--json=compact` / `--json=ndjson`
     /// to select an alternative layout.  The `=` is required when specifying a format
@@ -258,9 +991,10 @@ pub(crate) struct Cli {
     #[arg(long, global = true)]
     no_pager: bool,
 
-    /// When to use terminal colors. `--color` without a value means `always`
-    /// (Git's `--color[=<when>]`); the `=` is required when a value is given so
-    /// `libra --color <subcommand>` never swallows the subcommand.
+    /// When to use terminal colors (default: auto). `--color` without a value
+    /// means `always` (Git's `--color[=<when>]`); the `=` is required when a
+    /// value is given so `libra --color <subcommand>` never swallows the
+    /// subcommand.
     /// Also respects the NO_COLOR environment variable (see <https://no-color.org>).
     #[arg(
         long,
@@ -269,10 +1003,9 @@ pub(crate) struct Cli {
         num_args = 0..=1,
         require_equals = true,
         default_missing_value = "always",
-        default_value = "auto",
         value_parser = ["auto", "never", "always"],
     )]
-    color: String,
+    color: Option<String>,
 
     /// Disable terminal colors.
     /// Equivalent to --color=never and takes precedence over --color.
@@ -282,7 +1015,7 @@ pub(crate) struct Cli {
     /// Suppress standard stdout output; keep warnings/errors on stderr.
     /// This includes primary command results, unlike some Git per-command
     /// `--quiet` flags that only suppress informational chatter.
-    #[arg(long, short = 'q', global = true)]
+    #[arg(long, short = 'q', global = true, overrides_with = "quiet")]
     quiet: bool,
 
     /// Return non-zero exit code (exit 9) when a warning is emitted.
@@ -338,6 +1071,12 @@ pub(crate) struct Cli {
     #[arg(long, global = true, overrides_with = "literal_pathspecs")]
     no_literal_pathspecs: bool,
 
+    /// Set the Git ref namespace for hidden server plumbing commands
+    /// (`receive-pack`, `upload-pack`). Overrides `GIT_NAMESPACE` (including
+    /// `--namespace=""` to clear an inherited environment variable).
+    #[arg(long = "namespace", global = true, hide = true, value_name = "PATH")]
+    namespace: Option<String>,
+
     #[command(subcommand)]
     command: Commands,
 }
@@ -376,7 +1115,7 @@ enum Commands {
     #[command(about = "Move or rename a file, a directory, or a symlink")]
     Mv(command::mv::MvArgs),
     #[command(about = "Restore working tree files", alias = "unstage")]
-    Restore(command::restore::RestoreArgs),
+    Restore(command::restore::RestoreCliArgs),
     #[command(about = "Remove untracked files from the working tree")]
     Clean(command::clean::CleanArgs),
     #[command(
@@ -402,6 +1141,11 @@ enum Commands {
         after_help = command::worktree::WORKTREE_EXAMPLES
     )]
     Worktree(command::worktree::WorktreeArgs),
+    #[command(
+        about = "Initialize, update or inspect submodules",
+        after_help = command::submodule::SUBMODULE_EXAMPLES
+    )]
+    Submodule(command::submodule::SubmoduleArgs),
 
     #[command(about = "Show commit logs", alias = "hist", alias = "history")]
     Log(command::log::LogArgs),
@@ -463,6 +1207,12 @@ enum Commands {
     )]
     SparseView(command::sparse_view::SparseViewArgs),
     #[command(
+        name = "sparse-checkout",
+        about = "Reduce your working tree to a subset of tracked files",
+        after_help = command::sparse_checkout::SPARSE_CHECKOUT_EXAMPLES
+    )]
+    SparseCheckout(command::sparse_checkout::SparseCheckoutArgs),
+    #[command(
         about = "Branch/repo metadata key-value store (Libra extension)",
         after_help = command::metadata::METADATA_EXAMPLES
     )]
@@ -505,6 +1255,11 @@ enum Commands {
     #[command(about = "List references in a local repository")]
     ShowRef(command::show_ref::ShowRefArgs),
     #[command(
+        about = "Show branches and their commits",
+        after_help = command::show_branch::SHOW_BRANCH_EXAMPLES
+    )]
+    ShowBranch(command::show_branch::ShowBranchArgs),
+    #[command(
         about = "Generate mbox-formatted patch files from commits",
         after_help = command::format_patch::FORMAT_PATCH_EXAMPLES
     )]
@@ -544,6 +1299,11 @@ enum Commands {
     RevList(command::rev_list::RevListArgs),
     #[command(about = "Show changes between commits, commit and working tree, etc")]
     Diff(command::diff::DiffArgs),
+    #[command(
+        about = "Compare two commit ranges (e.g., two versions of a rebase branch)",
+        after_help = command::range_diff::RANGE_DIFF_EXAMPLES
+    )]
+    RangeDiff(command::range_diff::RangeDiffArgs),
     #[command(about = "Search for patterns in tracked files")]
     Grep(command::grep::GrepArgs),
     #[command(about = "Show author and history of each line of a file")]
@@ -553,6 +1313,11 @@ enum Commands {
         alias = "desc"
     )]
     Describe(command::describe::DescribeArgs),
+    #[command(
+        about = "Find symbolic names for given revisions",
+        after_help = command::name_rev::NAME_REV_EXAMPLES
+    )]
+    NameRev(command::name_rev::NameRevArgs),
     #[command(
         about = "Add, show, list, or remove notes attached to commits",
         after_help = command::notes::NOTES_EXAMPLES
@@ -608,6 +1373,16 @@ enum Commands {
     )]
     WriteTree(command::write_tree::WriteTreeArgs),
     #[command(
+        about = "Build a tree-object from ls-tree formatted text (git mktree)",
+        after_help = command::mktree::MKTREE_EXAMPLES
+    )]
+    Mktree(command::mktree::MktreeArgs),
+    #[command(
+        about = "Create a tag object with extra validation",
+        after_help = command::mktag::MKTAG_EXAMPLES
+    )]
+    Mktag(command::mktag::MktagArgs),
+    #[command(
         about = "Create a commit object from an existing tree (plumbing; no ref updates)",
         after_help = command::commit_tree::COMMIT_TREE_EXAMPLES,
         name = "commit-tree"
@@ -619,6 +1394,11 @@ enum Commands {
     )]
     ReadTree(command::read_tree::ReadTreeArgs),
     #[command(
+        about = "Copy files from the index to the working tree (git checkout-index)",
+        after_help = command::checkout_index::CHECKOUT_INDEX_EXAMPLES
+    )]
+    CheckoutIndex(command::checkout_index::CheckoutIndexArgs),
+    #[command(
         about = "Modify the index directly (add/remove/cacheinfo)",
         after_help = command::update_index::UPDATE_INDEX_EXAMPLES
     )]
@@ -628,6 +1408,11 @@ enum Commands {
         after_help = command::update_ref::UPDATE_REF_EXAMPLES
     )]
     UpdateRef(command::update_ref::UpdateRefArgs),
+    #[command(
+        about = "Check the GPG or SSH signature of commits",
+        after_help = command::verify_commit::VERIFY_COMMIT_EXAMPLES
+    )]
+    VerifyCommit(command::verify_commit::VerifyCommitArgs),
     #[command(about = "Validate pack index files against pack archives")]
     VerifyPack(command::verify_pack::VerifyPackArgs),
     #[command(about = "Count unpacked number of objects and their disk consumption")]
@@ -658,12 +1443,22 @@ enum Commands {
     )]
     MergeFile(command::merge_file::MergeFileArgs),
     #[command(
+        about = "Perform a merge without touching the index or working tree",
+        after_help = command::merge_tree::MERGE_TREE_EXAMPLES
+    )]
+    MergeTree(command::merge_tree::MergeTreeArgs),
+    #[command(
         about = "Find the best common ancestor(s) of two commits",
         after_help = command::merge_base::MERGE_BASE_EXAMPLES
     )]
     MergeBase(command::merge_base::MergeBaseArgs),
     #[command(
-        about = "Check whether a patch applies (git apply --check)",
+        about = "Produce a merge commit message from FETCH_HEAD input",
+        after_help = command::fmt_merge_msg::FMT_MERGE_MSG_EXAMPLES
+    )]
+    FmtMergeMsg(command::fmt_merge_msg::FmtMergeMsgArgs),
+    #[command(
+        about = "Apply a patch to files and/or to the index (git apply)",
         after_help = command::apply::APPLY_EXAMPLES
     )]
     Apply(command::apply::ApplyArgs),
@@ -682,6 +1477,11 @@ enum Commands {
         after_help = command::diff_plumbing::DIFF_FILES_EXAMPLES
     )]
     DiffFiles(command::diff_plumbing::DiffFilesArgs),
+    #[command(
+        about = "Compute diff output from pre-computed raw diff pairs (git diff-pairs)",
+        after_help = command::diff_pairs::DIFF_PAIRS_EXAMPLES
+    )]
+    DiffPairs(command::diff_pairs::DiffPairsArgs),
     #[command(
         about = "Vault-backed Git credential helper (fill/store/erase)",
         after_help = command::credential::CREDENTIAL_EXAMPLES
@@ -724,6 +1524,17 @@ enum Commands {
         after_help = command::repack::REPACK_EXAMPLES
     )]
     Repack(command::repack::RepackArgs),
+    #[command(
+        about = "Pack heads and tags for efficient repository access",
+        after_help = command::pack_refs::PACK_REFS_EXAMPLES
+    )]
+    PackRefs(command::pack_refs::PackRefsArgs),
+    #[command(
+        name = "commit-graph",
+        about = "Write and verify Git commit-graph files",
+        after_help = command::commit_graph::COMMIT_GRAPH_EXAMPLES
+    )]
+    CommitGraph(command::commit_graph::CommitGraphArgs),
     #[command(about = "Revert some existing commits")]
     Revert(command::revert::RevertArgs),
     #[command(
@@ -779,6 +1590,22 @@ enum Commands {
         hide = true
     )]
     PackObjects(command::pack_objects::PackObjectsArgs),
+    #[command(
+        about = "Write and manage multi-pack index files (internal plumbing)",
+        after_help = command::multi_pack_index::MULTI_PACK_INDEX_EXAMPLES,
+        hide = true
+    )]
+    MultiPackIndex(command::multi_pack_index::MultiPackIndexArgs),
+    #[command(
+        about = "Receive what is pushed into the repository (internal plumbing)",
+        hide = true
+    )]
+    ReceivePack(command::receive_pack::ReceivePackArgs),
+    #[command(
+        about = "Send objects packed back to fetch-pack (internal plumbing)",
+        hide = true
+    )]
+    UploadPack(command::upload_pack::UploadPackArgs),
     #[command(
         about = "Compatibility entry for hook configurations installed by `libra agent enable`",
         hide = true
@@ -955,7 +1782,15 @@ pub enum Bisect {
         about = "Show the current bisect state and remaining candidates",
         visible_alias = "visualize"
     )]
-    View,
+    View {
+        #[arg(
+            trailing_var_arg = true,
+            allow_hyphen_values = true,
+            value_name = "ARG",
+            help = "Optional git-log display options and pathspecs (e.g. -p -- <path>)"
+        )]
+        args: Vec<String>,
+    },
     #[command(about = "Show the current bisect terms")]
     Terms {
         #[arg(
@@ -994,6 +1829,7 @@ pub enum Bisect {
 /// - Returns `CliError::fatal` if the runtime itself cannot be constructed (extremely
 ///   unlikely outside of OOM scenarios).
 pub fn parse(args: Option<&[&str]>) -> CliResult<()> {
+    command::ensure_lazy_fetch_port_registered();
     let argv: Vec<std::ffi::OsString> = match args {
         Some(args) => args.iter().map(std::ffi::OsString::from).collect(),
         None => env::args_os().collect(),
@@ -1025,7 +1861,13 @@ pub fn parse(args: Option<&[&str]>) -> CliResult<()> {
         otel.status_code = tracing::field::Empty,
         libra.error_code = tracing::field::Empty,
     );
-    let result = span.in_scope(|| runtime.block_on(Box::pin(parse_async(args))));
+    let result = span.in_scope(|| {
+        #[cfg(debug_assertions)]
+        if let Some(hook_result) = maybe_run_cli_override_lifecycle_hook(&runtime, args) {
+            return hook_result;
+        }
+        runtime.block_on(Box::pin(parse_async(args)))
+    });
     if let Err(error) = &result {
         // tracing-opentelemetry maps `otel.status_code` to the OTel status.
         span.record("otel.status_code", "ERROR");
@@ -1034,22 +1876,282 @@ pub fn parse(args: Option<&[&str]>) -> CliResult<()> {
     result
 }
 
+#[cfg(debug_assertions)]
+enum CliOverrideLifecycleHook {
+    PanicInScope,
+    CancelAndSubsequentRead,
+    DetachedRevoke,
+    WorkerJoin,
+    CopiedCancel,
+    CopiedNoWriteNoOutput,
+}
+
+#[cfg(debug_assertions)]
+fn active_cli_override_lifecycle_hook() -> Option<CliOverrideLifecycleHook> {
+    if std::env::var("LIBRA_TEST").ok().as_deref() != Some("1") {
+        return None;
+    }
+    match std::env::var("LIBRA_TEST_CLI_OVERRIDE_HOOK")
+        .ok()
+        .as_deref()
+    {
+        Some("panic_in_scope") => Some(CliOverrideLifecycleHook::PanicInScope),
+        Some("cancel_and_subsequent_read") => {
+            Some(CliOverrideLifecycleHook::CancelAndSubsequentRead)
+        }
+        Some("detached_revoke") => Some(CliOverrideLifecycleHook::DetachedRevoke),
+        Some("worker_join") => Some(CliOverrideLifecycleHook::WorkerJoin),
+        Some("copied_cancel") => Some(CliOverrideLifecycleHook::CopiedCancel),
+        Some("copied_no_write_no_output") => Some(CliOverrideLifecycleHook::CopiedNoWriteNoOutput),
+        _ => None,
+    }
+}
+
+#[cfg(debug_assertions)]
+struct CliOverrideHookControl {
+    ready_tx: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<String>>>,
+    worker_tx: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<HookWorkerHandle>>>,
+}
+
+#[cfg(debug_assertions)]
+struct HookWorkerOutcome {
+    observed_before: Option<String>,
+    observed_after: Option<String>,
+    post_revoke_ran: bool,
+}
+
+#[cfg(debug_assertions)]
+type HookWorkerHandle = tokio::task::JoinHandle<HookWorkerOutcome>;
+
+#[cfg(debug_assertions)]
+static CLI_OVERRIDE_HOOK_CONTROL: std::sync::Mutex<Option<std::sync::Arc<CliOverrideHookControl>>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(debug_assertions)]
+fn maybe_run_cli_override_lifecycle_hook(
+    runtime: &tokio::runtime::Runtime,
+    args: Option<&[&str]>,
+) -> Option<CliResult<()>> {
+    let hook = active_cli_override_lifecycle_hook()?;
+    if matches!(hook, CliOverrideLifecycleHook::PanicInScope) {
+        return None;
+    }
+    let owned_args: Option<Vec<String>> =
+        args.map(|slice| slice.iter().map(|s| (*s).to_string()).collect());
+    Some(runtime.block_on(async move {
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async move {
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<String>();
+        let (worker_tx, worker_rx) = tokio::sync::oneshot::channel::<HookWorkerHandle>();
+        let control = std::sync::Arc::new(CliOverrideHookControl {
+            ready_tx: std::sync::Mutex::new(Some(ready_tx)),
+            worker_tx: std::sync::Mutex::new(Some(worker_tx)),
+        });
+        if let Ok(mut slot) = CLI_OVERRIDE_HOOK_CONTROL.lock() {
+            *slot = Some(std::sync::Arc::clone(&control));
+        }
+
+        let invocation_handle = tokio::task::spawn_local(async move {
+            match owned_args {
+                Some(ref vec) => {
+                    let refs: Vec<&str> = vec.iter().map(String::as_str).collect();
+                    parse_async(Some(&refs)).await
+                }
+                None => parse_async(None).await,
+            }
+        });
+
+        let ready_value = tokio::time::timeout(std::time::Duration::from_secs(5), ready_rx)
+            .await
+            .map_err(|_| CliError::fatal("lifecycle hook timed out waiting for active scope"))?
+            .map_err(|_| CliError::fatal("lifecycle hook readiness channel dropped early"))?;
+
+        let result: CliResult<()> = match hook {
+            CliOverrideLifecycleHook::CancelAndSubsequentRead => {
+                invocation_handle.abort();
+                match invocation_handle.await {
+                    Err(join_err) if join_err.is_cancelled() => {}
+                    other => {
+                        return Err(CliError::fatal(format!(
+                            "expected cancelled invocation future, got: {other:?}"
+                        )));
+                    }
+                }
+                if crate::internal::config::current_cli_config_overrides().is_some() {
+                    return Err(CliError::fatal(
+                        "current_cli_config_overrides remained bound after cancellation",
+                    ));
+                }
+                let after_strict = crate::internal::config::read_cascaded_config_value_strict(
+                    crate::internal::config::LocalIdentityTarget::CurrentRepo,
+                    "status.branch",
+                )
+                .await
+                .map_err(|e| CliError::fatal(format!("strict read after cancel failed: {e}")))?;
+                if after_strict.is_some() {
+                    return Err(CliError::fatal(format!(
+                        "cancelled override leaked into strict read: {after_strict:?}"
+                    )));
+                }
+                // Clear hook before running the subsequent real CLI invocation in the same process.
+                if let Ok(mut slot) = CLI_OVERRIDE_HOOK_CONTROL.lock() {
+                    *slot = None;
+                }
+                // Run subsequent invocation without `-c` inside the same subprocess.
+                parse_async(Some(&["libra", "status", "--short"])).await?;
+                eprintln!(
+                    "cfg13_cancel_revoke:ok active={ready_value} cancelled=true after_strict=none"
+                );
+                Ok(())
+            }
+            CliOverrideLifecycleHook::DetachedRevoke | CliOverrideLifecycleHook::WorkerJoin => {
+                let worker_handle =
+                    tokio::time::timeout(std::time::Duration::from_secs(5), worker_rx)
+                        .await
+                        .map_err(|_| CliError::fatal("timed out waiting for worker handle"))?
+                        .map_err(|_| CliError::fatal("worker handle channel dropped"))?;
+                let inv_res =
+                    tokio::time::timeout(std::time::Duration::from_secs(5), invocation_handle)
+                        .await
+                        .map_err(|_| CliError::fatal("timed out waiting for invocation"))?
+                        .map_err(|e| CliError::fatal(format!("invocation join failed: {e}")))?;
+                inv_res?;
+                let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), worker_handle)
+                    .await
+                    .map_err(|_| CliError::fatal("timed out waiting for worker controlled exit"))?
+                    .map_err(|e| CliError::fatal(format!("worker join failed: {e}")))?;
+                if outcome.observed_before.is_none() {
+                    return Err(CliError::fatal(
+                        "worker did not observe active override before revocation",
+                    ));
+                }
+                if outcome.observed_after.is_some() {
+                    return Err(CliError::fatal(
+                        "worker still observed override after lease revocation",
+                    ));
+                }
+                if outcome.post_revoke_ran {
+                    return Err(CliError::fatal(
+                        "worker executed guarded side effect after lease revocation",
+                    ));
+                }
+                let probe_key = if matches!(hook, CliOverrideLifecycleHook::DetachedRevoke) {
+                    "custom.worker20"
+                } else {
+                    "custom.join20"
+                };
+                let subsequent = crate::internal::config::read_cascaded_config_value_strict(
+                    crate::internal::config::LocalIdentityTarget::CurrentRepo,
+                    probe_key,
+                )
+                .await
+                .map_err(|e| CliError::fatal(format!("post-join read failed: {e}")))?;
+                if subsequent.is_some() {
+                    return Err(CliError::fatal(
+                        "override persisted or leaked after worker join",
+                    ));
+                }
+                eprintln!(
+                    "cfg20_worker:ok joined=true after_revoke=none post_revoke_ran=false subsequent=none"
+                );
+                Ok(())
+            }
+            CliOverrideLifecycleHook::CopiedCancel
+            | CliOverrideLifecycleHook::CopiedNoWriteNoOutput => {
+                let worker_handle =
+                    tokio::time::timeout(std::time::Duration::from_secs(5), worker_rx)
+                        .await
+                        .map_err(|_| CliError::fatal("timed out waiting for copied worker handle"))?
+                        .map_err(|_| CliError::fatal("copied worker handle channel dropped"))?;
+                invocation_handle.abort();
+                match invocation_handle.await {
+                    Err(join_err) if join_err.is_cancelled() => {}
+                    other => {
+                        return Err(CliError::fatal(format!(
+                            "expected cancelled invocation future, got: {other:?}"
+                        )));
+                    }
+                }
+                let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), worker_handle)
+                    .await
+                    .map_err(|_| CliError::fatal("timed out waiting for copied worker exit"))?
+                    .map_err(|e| CliError::fatal(format!("copied worker join failed: {e}")))?;
+                if outcome.observed_before.is_none() {
+                    return Err(CliError::fatal(
+                        "copied worker did not materialize override before cancellation",
+                    ));
+                }
+                if outcome.observed_after.is_some() {
+                    return Err(CliError::fatal(
+                        "copied worker observed override after cancellation",
+                    ));
+                }
+                if outcome.post_revoke_ran {
+                    return Err(CliError::fatal(
+                        "copied worker executed side effect after cancellation",
+                    ));
+                }
+                let probe_key = if matches!(hook, CliOverrideLifecycleHook::CopiedCancel) {
+                    "custom.copied34"
+                } else {
+                    "custom.copied34out"
+                };
+                let subsequent = crate::internal::config::read_cascaded_config_value_strict(
+                    crate::internal::config::LocalIdentityTarget::CurrentRepo,
+                    probe_key,
+                )
+                .await
+                .map_err(|e| CliError::fatal(format!("post-cancel read failed: {e}")))?;
+                if subsequent.is_some() {
+                    return Err(CliError::fatal(
+                        "copied override leaked into subsequent strict read",
+                    ));
+                }
+                eprintln!(
+                    "cfg34_copied:ok joined=true after_revoke=none post_revoke_ran=false subsequent=none"
+                );
+                Ok(())
+            }
+            CliOverrideLifecycleHook::PanicInScope => Ok(()),
+        };
+
+        if let Ok(mut slot) = CLI_OVERRIDE_HOOK_CONTROL.lock() {
+            *slot = None;
+        }
+        result
+            })
+            .await
+    }))
+}
+
 /// The CANONICAL subcommand name for telemetry: the raw argv token resolved
 /// through clap's own metadata (aliases like `br` canonicalize to `branch`).
 /// Never derived from user argv content beyond the subcommand token itself.
+fn canonical_command_name_from_argv(
+    argv: &[std::ffi::OsString],
+    root_cmd: &clap::Command,
+) -> Option<String> {
+    let (index, after_double_dash) = find_subcommand_index(argv)?;
+    if after_double_dash {
+        return None;
+    }
+    let token = argv.get(index)?.to_str()?;
+    root_cmd
+        .get_subcommands()
+        .find(|candidate| {
+            candidate.get_name() == token || candidate.get_all_aliases().any(|alias| alias == token)
+        })
+        .map(|candidate| candidate.get_name().to_string())
+}
+
 fn canonical_command_name(args: Option<&[&str]>) -> Option<String> {
     let argv: Vec<std::ffi::OsString> = match args {
         Some(args) => args.iter().map(std::ffi::OsString::from).collect(),
         None => env::args_os().collect(),
     };
-    let (index, _) = find_subcommand_index(&argv)?;
-    let token = argv.get(index)?.to_str()?;
     let cli = <Cli as clap::CommandFactory>::command();
-    cli.get_subcommands()
-        .find(|candidate| {
-            candidate.get_name() == token || candidate.get_all_aliases().any(|alias| alias == token)
-        })
-        .map(|candidate| candidate.get_name().to_string())
+    canonical_command_name_from_argv(&argv, &cli)
 }
 
 /// Rewrite Git-style `-<n>` shortcuts into the long-form `-n <n>` flag, but only when
@@ -1170,6 +2272,75 @@ fn rewrite_short_number_args_to(
     out
 }
 
+/// Rewrite Git's `rev-list -<digit>...` count shorthand (`-1`, `-0`, `-1q`)
+/// into `--max-count=<tail>` (RL-01 / ADR-RL-03), only before `--` and never
+/// when the token is a separated option value (including short-option clusters
+/// like `-in -1` where `-n` consumes `-1`).
+fn rewrite_rev_list_count_args(
+    args: Vec<std::ffi::OsString>,
+    root_cmd: &clap::Command,
+) -> Vec<std::ffi::OsString> {
+    let subcommand = find_subcommand_index(&args);
+    let Some((rev_list_index, from_double_dash)) = subcommand else {
+        return args;
+    };
+    if !matches!(args.get(rev_list_index), Some(name) if name == "rev-list") {
+        return args;
+    }
+
+    let mut built = root_cmd.clone();
+    built.build();
+    let Some(rev_list_cmd) = built.find_subcommand("rev-list") else {
+        return args;
+    };
+
+    let mut out: Vec<std::ffi::OsString> = Vec::with_capacity(args.len());
+    if from_double_dash {
+        for (idx, arg) in args.iter().enumerate().take(rev_list_index + 1) {
+            if idx + 1 == rev_list_index && arg == "--" {
+                continue;
+            }
+            out.push(arg.clone());
+        }
+    } else {
+        out.extend(args.iter().take(rev_list_index + 1).cloned());
+    }
+
+    let mut idx = rev_list_index + 1;
+    while idx < args.len() {
+        if args[idx] == "--" || args[idx] == "--end-of-options" {
+            out.extend(args[idx..].iter().cloned());
+            break;
+        }
+        let span = command::rev_list_input::option_value_span(&args, idx, rev_list_cmd);
+        if span >= 2 {
+            out.push(args[idx].clone());
+            out.push(args[idx + 1].clone());
+            idx += 2;
+            continue;
+        }
+        if span == 1 {
+            out.push(args[idx].clone());
+            idx += 1;
+            continue;
+        }
+        if let Some(text) = args[idx].to_str()
+            && text.starts_with('-')
+            && text.as_bytes().get(1).is_some_and(u8::is_ascii_digit)
+        {
+            out.push(std::ffi::OsString::from(format!(
+                "--max-count={}",
+                &text[1..]
+            )));
+        } else {
+            out.push(args[idx].clone());
+        }
+        idx += 1;
+    }
+
+    out
+}
+
 fn rewrite_index_pack_progress_args(args: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsString> {
     let subcommand = find_subcommand_index(&args);
     let Some((index_pack_index, from_double_dash)) = subcommand else {
@@ -1212,6 +2383,143 @@ fn rewrite_index_pack_progress_args(args: Vec<std::ffi::OsString>) -> Vec<std::f
     out
 }
 
+/// Rewrite Git-style boolean `fsck --progress` / `--no-progress` flags into
+/// global `--progress=<MODE>` (ADR-I1046-01 / I1046-01).
+///
+/// Only acts when the subcommand is `fsck`. Multiple boolean flags after `fsck`
+/// (before `--`) resolve last-one-wins and override any root-level `--progress`.
+/// Separated values such as `fsck --progress=text` are rejected with exit 129
+/// (`LBR-CLI-002`). Tokens after `--` are left untouched.
+fn rewrite_fsck_progress_args(args: Vec<std::ffi::OsString>) -> CliResult<Vec<std::ffi::OsString>> {
+    let Some((fsck_index, from_double_dash)) = find_subcommand_index(&args) else {
+        return Ok(args);
+    };
+    if !matches!(args.get(fsck_index), Some(name) if name == "fsck") {
+        return Ok(args);
+    }
+
+    let mut last_bool_mode: Option<&'static str> = None;
+    let mut after_double_dash = false;
+    let mut tail: Vec<std::ffi::OsString> =
+        Vec::with_capacity(args.len().saturating_sub(fsck_index));
+    for arg in args.iter().skip(fsck_index + 1) {
+        if after_double_dash {
+            tail.push(arg.clone());
+            continue;
+        }
+        if arg == "--" {
+            after_double_dash = true;
+            tail.push(arg.clone());
+            continue;
+        }
+        match arg.to_str() {
+            Some("--progress") => {
+                last_bool_mode = Some("text");
+            }
+            Some("--no-progress") => {
+                last_bool_mode = Some("none");
+            }
+            Some(s) if s.starts_with("--progress=") || s.starts_with("--no-progress=") => {
+                return Err(CliError::command_usage(
+                    "option '--progress' for 'fsck' is a boolean flag and does not take a value; use '--progress' or '--no-progress' (or pass global '--progress=<MODE>' before 'fsck')",
+                )
+                .with_stable_code(crate::utils::error::StableErrorCode::CliInvalidArguments));
+            }
+            _ => tail.push(arg.clone()),
+        }
+    }
+
+    let root_cmd = <Cli as clap::CommandFactory>::command();
+    let mut out: Vec<std::ffi::OsString> = Vec::with_capacity(args.len() + 1);
+    let mut skip_next_root_progress_value = false;
+    let mut preserve_next_root_option_value = false;
+    for (idx, arg) in args.iter().enumerate().take(fsck_index + 1) {
+        if from_double_dash && idx + 1 == fsck_index && arg == "--" {
+            continue;
+        }
+        if idx > 0 && idx < fsck_index {
+            if preserve_next_root_option_value {
+                preserve_next_root_option_value = false;
+                out.push(arg.clone());
+                continue;
+            }
+            if last_bool_mode.is_some() {
+                if skip_next_root_progress_value {
+                    skip_next_root_progress_value = false;
+                    continue;
+                }
+                if arg == "--progress" {
+                    skip_next_root_progress_value = true;
+                    continue;
+                }
+                if arg.to_str().is_some_and(|s| s.starts_with("--progress=")) {
+                    continue;
+                }
+            }
+            if arg.to_str().is_some_and(|tok| {
+                tok != "--progress" && root_option_takes_separate_value(&root_cmd, tok)
+            }) {
+                preserve_next_root_option_value = true;
+            }
+        }
+        out.push(arg.clone());
+    }
+    if let Some(mode) = last_bool_mode {
+        out.push(std::ffi::OsString::from(format!("--progress={mode}")));
+    }
+    out.extend(tail);
+    Ok(out)
+}
+
+/// Rewrite Git-style boolean `push --progress` into the hidden local flag
+/// `--force-progress` before clap parses global `--progress <MODE>` (ADR-PS-04).
+///
+/// Only acts when the subcommand is `push`. Scans tokens after `push` and
+/// before `--`: an exact `--progress` whose following token is one of the
+/// global mode words (`json`/`text`/`none`/`auto`) is left untouched; any other
+/// bare `--progress` becomes `--force-progress`. `--progress=<MODE>` and tokens
+/// before `push` are never rewritten.
+fn rewrite_push_progress_args(args: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsString> {
+    let Some((push_index, from_double_dash)) = find_subcommand_index(&args) else {
+        return args;
+    };
+    if from_double_dash || !matches!(args.get(push_index), Some(name) if name == "push") {
+        return args;
+    }
+
+    let mut out: Vec<std::ffi::OsString> = Vec::with_capacity(args.len());
+    out.extend(args.iter().take(push_index + 1).cloned());
+
+    let mut after_double_dash = false;
+    let rest = &args[push_index + 1..];
+    for (offset, arg) in rest.iter().enumerate() {
+        if after_double_dash {
+            out.push(arg.clone());
+            continue;
+        }
+        if arg == "--" {
+            after_double_dash = true;
+            out.push(arg.clone());
+            continue;
+        }
+        if arg.to_str() == Some("--progress") {
+            let next_is_mode = rest
+                .get(offset + 1)
+                .and_then(|next| next.to_str())
+                .is_some_and(|next| matches!(next, "json" | "text" | "none" | "auto"));
+            if next_is_mode {
+                out.push(arg.clone());
+            } else {
+                out.push(std::ffi::OsString::from("--force-progress"));
+            }
+            continue;
+        }
+        out.push(arg.clone());
+    }
+
+    out
+}
+
 /// Rewrite a bare `clone --progress` into `--progress=text` before clap sees it.
 ///
 /// Git's `clone --progress` is a boolean flag, but Libra's global `--progress`
@@ -1228,21 +2536,35 @@ fn rewrite_clone_progress_args(args: Vec<std::ffi::OsString>) -> Vec<std::ffi::O
         return args;
     }
 
+    let root_cmd = <Cli as clap::CommandFactory>::command();
     let mut out: Vec<std::ffi::OsString> = args.iter().take(clone_index + 1).cloned().collect();
     // A bare global `--progress` in the prefix is boolean for clone, even when
     // another global flag sits between it and the subcommand. An explicit
-    // `--progress <mode>` prefix is left untouched.
-    for index in 1..clone_index {
-        if out[index] != "--progress" {
+    // `--progress <mode>` prefix is left untouched. Operands consumed by other
+    // separate-value root flags (such as `-c <key>=<value>`) are never rewritten.
+    let mut index = 1;
+    while index < clone_index {
+        if out[index] == "--progress" {
+            let next_is_mode = out
+                .get(index + 1)
+                .and_then(|next| next.to_str())
+                .is_some_and(|next| matches!(next, "json" | "text" | "none" | "auto"));
+            if !next_is_mode {
+                out[index] = std::ffi::OsString::from("--progress=text");
+                index += 1;
+            } else {
+                index += 2;
+            }
             continue;
         }
-        let next_is_mode = out
-            .get(index + 1)
-            .and_then(|next| next.to_str())
-            .is_some_and(|next| matches!(next, "json" | "text" | "none" | "auto"));
-        if !next_is_mode {
-            out[index] = std::ffi::OsString::from("--progress=text");
+        if out[index]
+            .to_str()
+            .is_some_and(|tok| root_option_takes_separate_value(&root_cmd, tok))
+        {
+            index = (index + 2).min(clone_index);
+            continue;
         }
+        index += 1;
     }
 
     let mut after_double_dash = false;
@@ -1276,6 +2598,235 @@ fn rewrite_clone_progress_args(args: Vec<std::ffi::OsString>) -> Vec<std::ffi::O
     out
 }
 
+/// Rewrite `libra pull` short `-r<value>` options and `-q`/`-v` verbosity order
+/// before clap parses `Cli` (issues/532 ADR-PL-03 / PL-04, ADR-PL-06 / PL-07).
+///
+/// Only acts when the resolved subcommand is `pull` (never touches other
+/// subcommands or tokens after `--`):
+/// - Short `-r` follows Git's `PARSE_OPT_OPTARG` rule: `-r` alone becomes
+///   `--rebase`, and `-r<rest>` (including `-rtrue`, `-ri`, `-rv`) becomes
+///   `--rebase=<rest>`.
+/// - Short bundles whose characters before `r` (or in full when no `r` is
+///   present) are strictly `q`/`v` (e.g. `-qv`, `-vq`, `-vv`, `-qri`) fold
+///   their `q`/`v` flags into Git's `OPT__VERBOSITY` counter in argv order and
+///   rewrite any trailing `r...` in place.
+/// - Root-level `-q`/`--quiet` before `pull` and post-`pull` `-q`/`--quiet`/
+///   `-v`/`--verbose` (before `--`) are folded using Git's rule (`-v` resets a
+///   negative verbosity to `1` else increments; `-q` resets a positive
+///   verbosity to `-1` else decrements), stripped from their original
+///   positions, and when the final verbosity is non-zero a single `--quiet` or
+///   `--verbose` is inserted immediately after `pull`.
+fn rewrite_pull_args(args: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsString> {
+    let Some((pull_index, from_double_dash)) = find_subcommand_index(&args) else {
+        return args;
+    };
+    if from_double_dash || !matches!(args.get(pull_index), Some(name) if name == "pull") {
+        return args;
+    }
+
+    let root_cmd = <Cli as clap::CommandFactory>::command();
+    let mut verbosity: i32 = 0;
+    let apply_quiet = |v: &mut i32| {
+        if *v > 0 {
+            *v = -1;
+        } else {
+            *v -= 1;
+        }
+    };
+    let apply_verbose = |v: &mut i32| {
+        if *v < 0 {
+            *v = 1;
+        } else {
+            *v += 1;
+        }
+    };
+
+    let mut prefix_out: Vec<std::ffi::OsString> = Vec::with_capacity(pull_index + 2);
+    if let Some(first) = args.first() {
+        prefix_out.push(first.clone());
+    }
+    let mut index = 1usize;
+    while index < pull_index {
+        let tok = &args[index];
+        if tok == "-q" || tok == "--quiet" {
+            apply_quiet(&mut verbosity);
+            index += 1;
+            continue;
+        }
+        prefix_out.push(tok.clone());
+        if tok
+            .to_str()
+            .is_some_and(|s| root_option_takes_separate_value(&root_cmd, s))
+            && index + 1 < pull_index
+        {
+            prefix_out.push(args[index + 1].clone());
+            index += 2;
+            continue;
+        }
+        index += 1;
+    }
+    // Keep the `pull` subcommand token itself.
+    prefix_out.push(args[pull_index].clone());
+
+    let mut post_out: Vec<std::ffi::OsString> = Vec::with_capacity(args.len() - pull_index);
+    let mut after_double_dash = false;
+    let rest = &args[pull_index + 1..];
+    let mut offset = 0usize;
+    while offset < rest.len() {
+        let arg = &rest[offset];
+        if after_double_dash {
+            post_out.push(arg.clone());
+            offset += 1;
+            continue;
+        }
+        if arg == "--" {
+            after_double_dash = true;
+            post_out.push(arg.clone());
+            offset += 1;
+            continue;
+        }
+        if matches!(arg.to_str(), Some("--depth" | "--progress")) {
+            post_out.push(arg.clone());
+            if let Some(next) = rest.get(offset + 1) {
+                post_out.push(next.clone());
+                offset += 2;
+            } else {
+                offset += 1;
+            }
+            continue;
+        }
+        if arg == "-q" || arg == "--quiet" {
+            apply_quiet(&mut verbosity);
+            offset += 1;
+            continue;
+        }
+        if arg == "-v" || arg == "--verbose" {
+            apply_verbose(&mut verbosity);
+            offset += 1;
+            continue;
+        }
+        if let Some(s) = arg.to_str()
+            && s.starts_with('-')
+            && !s.starts_with("--")
+            && s.len() > 1
+        {
+            let chars_str = &s[1..];
+            if let Some(r_pos) = chars_str.find('r') {
+                let before_r = &chars_str[..r_pos];
+                if before_r.bytes().all(|b| b == b'q' || b == b'v') {
+                    for b in before_r.bytes() {
+                        if b == b'q' {
+                            apply_quiet(&mut verbosity);
+                        } else {
+                            apply_verbose(&mut verbosity);
+                        }
+                    }
+                    let value = &chars_str[r_pos + 1..];
+                    if value.is_empty() {
+                        post_out.push(std::ffi::OsString::from("--rebase"));
+                    } else {
+                        post_out.push(std::ffi::OsString::from(format!("--rebase={value}")));
+                    }
+                    offset += 1;
+                    continue;
+                }
+            } else if chars_str.bytes().all(|b| b == b'q' || b == b'v') {
+                for b in chars_str.bytes() {
+                    if b == b'q' {
+                        apply_quiet(&mut verbosity);
+                    } else {
+                        apply_verbose(&mut verbosity);
+                    }
+                }
+                offset += 1;
+                continue;
+            }
+        }
+        post_out.push(arg.clone());
+        offset += 1;
+    }
+
+    if verbosity < 0 {
+        prefix_out.push(std::ffi::OsString::from("--quiet"));
+    } else if verbosity > 0 {
+        prefix_out.push(std::ffi::OsString::from("--verbose"));
+    }
+    prefix_out.extend(post_out);
+    prefix_out
+}
+
+/// Resolve effective `quiet` for `libra am` by comparing the last command-line
+/// position of `-q`/`--quiet` (root or subcommand) against `--no-quiet` via
+/// `clap::ArgMatches::indices_of` (issues/547 AM-08).
+///
+/// `--machine` ALWAYS forces `quiet = true` and is never overridden by
+/// `--no-quiet` (preserving the `OutputConfig::resolve` contract).
+fn resolve_am_quiet_from_argv(
+    args_quiet: bool,
+    args_machine: bool,
+    am_no_quiet: bool,
+    argv: &[std::ffi::OsString],
+) -> CliResult<bool> {
+    if args_machine {
+        return Ok(true);
+    }
+    if !am_no_quiet {
+        return Ok(args_quiet);
+    }
+    if !args_quiet {
+        return Ok(false);
+    }
+    let Some((am_index, from_double_dash)) = find_subcommand_index(argv) else {
+        return Ok(args_quiet);
+    };
+    if from_double_dash || !matches!(argv.get(am_index), Some(name) if name == "am") {
+        return Ok(args_quiet);
+    }
+    let mut root_cmd = <Cli as clap::CommandFactory>::command();
+    root_cmd.build();
+    let am_cmd = root_cmd
+        .find_subcommand("am")
+        .ok_or_else(|| {
+            CliError::fatal("failed to locate `am` command definition for quiet resolution")
+                .with_stable_code(crate::utils::error::StableErrorCode::InternalInvariant)
+        })?
+        .clone();
+    let am_matches = am_cmd
+        .try_get_matches_from(&argv[am_index..])
+        .map_err(|error| {
+            CliError::fatal(format!(
+                "failed to recover `am` quiet option order after successful CLI parsing: {error}"
+            ))
+            .with_stable_code(crate::utils::error::StableErrorCode::InternalInvariant)
+        })?;
+    let last_no_quiet = (am_matches.value_source("no_quiet")
+        == Some(clap::parser::ValueSource::CommandLine))
+    .then(|| {
+        am_matches
+            .indices_of("no_quiet")
+            .and_then(|indices| indices.max())
+    })
+    .flatten();
+    let last_sub_quiet = (am_matches.value_source("quiet")
+        == Some(clap::parser::ValueSource::CommandLine))
+    .then(|| {
+        am_matches
+            .indices_of("quiet")
+            .and_then(|indices| indices.max())
+    })
+    .flatten();
+    match (last_sub_quiet, last_no_quiet) {
+        // A `-q`/`--quiet` appeared after `am`: compare indices in the same
+        // subcommand argv slice; last one wins.
+        (Some(q_idx), Some(nq_idx)) => Ok(q_idx > nq_idx),
+        // Only root-level `-q`/`--quiet` appeared (before `am`), while
+        // `--no-quiet` appeared after `am`: `--no-quiet` wins.
+        (None, Some(_)) => Ok(false),
+        // Defensive fallback if `--no-quiet` wasn't matched.
+        (_, None) => Ok(args_quiet),
+    }
+}
+
 fn rewrite_reset_pathspec_separator_args(args: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsString> {
     let subcommand = find_subcommand_index(&args);
     let Some((reset_index, from_double_dash)) = subcommand else {
@@ -1285,21 +2836,42 @@ fn rewrite_reset_pathspec_separator_args(args: Vec<std::ffi::OsString>) -> Vec<s
         return args;
     }
 
-    let separator_index = args
-        .iter()
-        .enumerate()
-        .skip(reset_index + 1)
-        .find_map(|(index, arg)| (arg == "--").then_some(index));
-    let Some(separator_index) = separator_index else {
-        return args;
-    };
+    // Scan tokens after `reset` to locate the first `--end-of-options` (before
+    // any `--`) and the first `--` pathspec separator (skipping option values
+    // before `--end-of-options`).
+    let mut end_of_options_index: Option<usize> = None;
+    let mut separator_index: Option<usize> = None;
+    let mut idx = reset_index + 1;
+    while idx < args.len() {
+        let token = &args[idx];
+        if token == "--" {
+            separator_index = Some(idx);
+            break;
+        }
+        if end_of_options_index.is_none()
+            && let Some(text) = token.to_str()
+        {
+            if text == "--end-of-options" {
+                end_of_options_index = Some(idx);
+                idx += 1;
+                continue;
+            }
+            if reset_flag_takes_separate_value(text) {
+                idx += 2;
+                continue;
+            }
+        }
+        idx += 1;
+    }
 
-    let has_target_before_separator =
-        reset_has_positional_target_before_separator(&args, reset_index + 1, separator_index);
-    let mut out = Vec::with_capacity(args.len() + usize::from(!has_target_before_separator));
+    if end_of_options_index.is_none() && separator_index.is_none() {
+        return args;
+    }
+
+    let mut out = Vec::with_capacity(args.len() + 3);
     if from_double_dash {
-        for (idx, arg) in args.iter().enumerate().take(reset_index + 1) {
-            if idx + 1 == reset_index && arg == "--" {
+        for (i, arg) in args.iter().enumerate().take(reset_index + 1) {
+            if i + 1 == reset_index && arg == "--" {
                 continue;
             }
             out.push(arg.clone());
@@ -1308,20 +2880,59 @@ fn rewrite_reset_pathspec_separator_args(args: Vec<std::ffi::OsString>) -> Vec<s
         out.extend(args.iter().take(reset_index + 1).cloned());
     }
 
-    for arg in args.iter().take(separator_index).skip(reset_index + 1) {
-        out.push(arg.clone());
+    match (end_of_options_index, separator_index) {
+        (None, Some(sep)) => {
+            let has_target_before_separator =
+                reset_has_positional_target_before_separator(&args, reset_index + 1, sep);
+            for arg in args.iter().take(sep).skip(reset_index + 1) {
+                out.push(arg.clone());
+            }
+            out.push(std::ffi::OsString::from(format!(
+                "--{}",
+                command::reset::RESET_PATHSPEC_SEPARATOR_FLAG
+            )));
+            if !has_target_before_separator && args.get(sep + 1).is_some() {
+                out.push(std::ffi::OsString::from(
+                    command::reset::DEFAULT_RESET_TARGET,
+                ));
+            }
+            out.push(std::ffi::OsString::from("--"));
+            out.extend(args.iter().skip(sep + 1).cloned());
+        }
+        (Some(eoo), None) => {
+            for arg in args.iter().take(eoo).skip(reset_index + 1) {
+                out.push(arg.clone());
+            }
+            if eoo + 1 < args.len() {
+                out.push(std::ffi::OsString::from("--"));
+                out.extend(args.iter().skip(eoo + 1).cloned());
+            }
+        }
+        (Some(eoo), Some(sep)) => {
+            // Everything between `eoo` and `sep` is a literal operand (even if
+            // it starts with `-`), so it counts as a target before `--`.
+            let has_target_before_separator =
+                reset_has_positional_target_before_separator(&args, reset_index + 1, eoo)
+                    || (eoo + 1 < sep);
+            for arg in args.iter().take(eoo).skip(reset_index + 1) {
+                out.push(arg.clone());
+            }
+            out.push(std::ffi::OsString::from(format!(
+                "--{}",
+                command::reset::RESET_PATHSPEC_SEPARATOR_FLAG
+            )));
+            out.push(std::ffi::OsString::from("--"));
+            if !has_target_before_separator && args.get(sep + 1).is_some() {
+                out.push(std::ffi::OsString::from(
+                    command::reset::DEFAULT_RESET_TARGET,
+                ));
+            }
+            out.extend(args[eoo + 1..sep].iter().cloned());
+            out.extend(args.iter().skip(sep + 1).cloned());
+        }
+        (None, None) => return args,
     }
-    out.push(std::ffi::OsString::from(format!(
-        "--{}",
-        command::reset::RESET_PATHSPEC_SEPARATOR_FLAG
-    )));
-    if !has_target_before_separator && args.get(separator_index + 1).is_some() {
-        out.push(std::ffi::OsString::from(
-            command::reset::DEFAULT_RESET_TARGET,
-        ));
-    }
-    out.push(std::ffi::OsString::from("--"));
-    out.extend(args.iter().skip(separator_index + 1).cloned());
+
     out
 }
 
@@ -1431,26 +3042,334 @@ fn reset_has_positional_target_before_separator(
 fn reset_flag_takes_separate_value(arg: &str) -> bool {
     matches!(
         arg,
-        "--pathspec-from-file" | "--color" | "--progress" | "--max-connections"
+        "--pathspec-from-file"
+            | "--color"
+            | "--progress"
+            | "--max-connections"
+            | "-U"
+            | "--unified"
+            | "--inter-hunk-context"
     )
 }
 
 /// `libra ui` (global flags allowed before or after the subcommand).
 ///
+fn ui_config_override_error() -> CliError {
+    CliError::command_usage("root '-c' configuration overrides are not supported with 'libra ui'")
+        .with_stable_code(crate::utils::error::StableErrorCode::CliInvalidArguments)
+        .with_hint("run 'libra ui' without '-c' overrides")
+}
+
+/// If `args` targets `libra ui` together with one or more root `-c`
+/// configuration overrides, return a fixed operand-free usage refusal before
+/// the process main thread can enter the GUI launch branch (CO-31).
+pub fn ui_config_override_rejection(args: &[std::ffi::OsString]) -> Option<CliError> {
+    match Cli::try_parse_from(args.to_vec()) {
+        Ok(cli) if matches!(cli.command, Commands::Ui(_)) && !cli.config_overrides.is_empty() => {
+            Some(ui_config_override_error())
+        }
+        _ => None,
+    }
+}
+
 /// The decision is delegated to clap instead of scanning trailing tokens by
 /// hand: every `global = true` flag is accepted on either side of the
 /// subcommand, so `libra ui --no-pager` / `libra ui --json` must reach the
 /// window rather than the dispatcher (which cannot own the main thread).
-/// Help/version requests and invalid arguments stay on the clap path so they
-/// keep their usage output and exit codes.
+/// Help/version requests, root `-c` overrides (CO-31), and invalid arguments
+/// stay off the GUI launch path so they keep their usage output and exit codes.
 ///
 /// The process entry point uses this to open the window on the main thread
 /// instead of the CLI worker thread.
 pub fn ui_window_launch(args: &[std::ffi::OsString]) -> bool {
     match Cli::try_parse_from(args.to_vec()) {
-        Ok(cli) => matches!(cli.command, Commands::Ui(_)),
+        Ok(cli) => matches!(cli.command, Commands::Ui(_)) && cli.config_overrides.is_empty(),
         Err(_) => false,
     }
+}
+
+/// Derive whether a leading root option token consumes the following argv token
+/// as its value from the live compiled clap metadata (issue #552 P1-3).
+///
+/// - Required-value options (`--progress`, `--max-connections`, `-C`, `-c`,
+///   `--namespace`, plus pre-clap `--git-dir` / `--work-tree`) consume the next
+///   token when passed without `=` or an attached short-option tail.
+/// - Optional-value options with `require_equals = true` (`--color`, `--json`,
+///   `-J`) never consume the next token.
+/// - Boolean flags never consume the next token.
+fn root_option_takes_separate_value(root_cmd: &clap::Command, token: &str) -> bool {
+    if token.contains('=') {
+        return false;
+    }
+    if let Some(long_name) = token.strip_prefix("--") {
+        if matches!(long_name, "git-dir" | "work-tree") {
+            return true;
+        }
+        return root_cmd.get_arguments().any(|arg| {
+            arg.get_long() == Some(long_name)
+                && arg.get_action().takes_values()
+                && !arg.is_require_equals_set()
+                && arg
+                    .get_num_args()
+                    .is_none_or(|range| range.min_values() > 0)
+        });
+    }
+    if let Some(short_rest) = token.strip_prefix('-')
+        && !short_rest.is_empty()
+    {
+        let mut remaining = short_rest;
+        while let Some(short_ch) = remaining.chars().next() {
+            remaining = &remaining[short_ch.len_utf8()..];
+            let Some(arg) = root_cmd
+                .get_arguments()
+                .find(|arg| arg.get_short() == Some(short_ch))
+            else {
+                return false;
+            };
+            if arg.get_action().takes_values() {
+                if !remaining.is_empty() || arg.is_require_equals_set() {
+                    return false;
+                }
+                return arg
+                    .get_num_args()
+                    .is_none_or(|range| range.min_values() > 0);
+            }
+        }
+    }
+    false
+}
+
+/// Detect a non-UTF-8 root option token that carries an attached value
+/// (such as `-c<non-utf8>`, `-qc<non-utf8>`, `-C<non-utf8>`, or
+/// `--git-dir=<non-utf8>`) so `find_subcommand_index` skips it as a single
+/// root flag rather than mistaking it for the subcommand token.
+fn is_joined_non_utf8_root_option(root_cmd: &clap::Command, token: &std::ffi::OsStr) -> bool {
+    let bytes = token.as_encoded_bytes();
+    if let Some(rest) = bytes.strip_prefix(b"--") {
+        if let Some(eq_pos) = rest.iter().position(|&b| b == b'=')
+            && let Ok(name) = std::str::from_utf8(&rest[..eq_pos])
+        {
+            if matches!(name, "git-dir" | "work-tree") {
+                return true;
+            }
+            return root_cmd
+                .get_arguments()
+                .any(|arg| arg.get_long() == Some(name) && arg.get_action().takes_values());
+        }
+        return false;
+    }
+    if bytes.len() > 2 && bytes[0] == b'-' {
+        for (pos, &b) in bytes[1..].iter().enumerate() {
+            if !b.is_ascii() {
+                return false;
+            }
+            let short_ch = b as char;
+            let Some(arg) = root_cmd
+                .get_arguments()
+                .find(|arg| arg.get_short() == Some(short_ch))
+            else {
+                return false;
+            };
+            if arg.get_action().takes_values() {
+                return pos + 1 < bytes.len() - 1;
+            }
+        }
+    }
+    false
+}
+
+fn check_protected_raw_override_bytes(raw_operand: &[u8]) -> CliResult<()> {
+    let key_bytes = match raw_operand.iter().position(|&b| b == b'=') {
+        Some(eq_pos) => &raw_operand[..eq_pos],
+        None => raw_operand,
+    };
+    let Ok(raw_key) = std::str::from_utf8(key_bytes) else {
+        return Ok(());
+    };
+    if crate::internal::config::is_protected_cli_override_key(raw_key) {
+        let canonical_key = crate::internal::config::ConfigKeyIdentity::parse(raw_key)
+            .map(|id| id.canonical_key())
+            .unwrap_or_else(|_| raw_key.to_ascii_lowercase());
+        let err =
+            crate::internal::config::ConfigOverrideParseError::ProtectedKey { key: canonical_key };
+        return Err(CliError::command_usage(err.to_string())
+            .with_stable_code(crate::utils::error::StableErrorCode::CliInvalidArguments));
+    }
+    Ok(())
+}
+
+/// Check a joined `-c<rest>` operand where clap may accept `-c=<key>=<value>`
+/// as well as `-c<key>=<value>` (ADR-CFG-05, CO-15).
+fn check_protected_joined_override_bytes(raw_rest: &[u8]) -> CliResult<()> {
+    check_protected_raw_override_bytes(raw_rest)?;
+    if let Some(after_eq) = raw_rest.strip_prefix(b"=") {
+        check_protected_raw_override_bytes(after_eq)?;
+    }
+    Ok(())
+}
+
+/// Collect values belonging to protected `-c <key>=<value>` overrides from
+/// raw leading argv tokens so `classify_parse_error` can redact them as
+/// defense-in-depth without ever modifying plain non-protected diagnostics
+/// (ADR-CFG-05, CO-15).
+fn collect_protected_override_values(argv: &[std::ffi::OsString]) -> Vec<String> {
+    let mut values = Vec::new();
+    let mut record = |operand: &str| {
+        let candidate = operand.strip_prefix('=').unwrap_or(operand);
+        if let Some((raw_key, val)) = candidate.split_once('=')
+            && !val.is_empty()
+            && crate::internal::config::is_protected_cli_override_key(raw_key)
+        {
+            values.push(val.to_string());
+        }
+    };
+    let mut i = 1;
+    while i < argv.len() {
+        let Some(arg) = argv[i].to_str() else {
+            i += 1;
+            continue;
+        };
+        if arg == "--" || !arg.starts_with('-') {
+            break;
+        }
+        if arg == "-c" {
+            if let Some(next) = argv.get(i + 1).and_then(|v| v.to_str()) {
+                record(next);
+            }
+            i = (i + 2).min(argv.len());
+            continue;
+        }
+        if let Some(rest) = arg.strip_prefix("-c") {
+            record(rest);
+        } else if !arg.starts_with("--")
+            && let Some(pos) = arg[1..].find('c')
+        {
+            let rest = &arg[1 + pos + 1..];
+            if !rest.is_empty() {
+                record(rest);
+            } else if let Some(next) = argv.get(i + 1).and_then(|v| v.to_str()) {
+                record(next);
+            }
+        }
+        i += 1;
+    }
+    values
+}
+
+fn redact_protected_values(mut text: String, protected_values: &[String]) -> String {
+    for val in protected_values {
+        if !val.is_empty() && text.contains(val.as_str()) {
+            text = text.replace(val.as_str(), "<REDACTED>");
+        }
+    }
+    text
+}
+
+/// Pre-clap raw-argv scan rejecting reserved and protected `-c <key>=<value>`
+/// overrides BEFORE alias expansion, rewrites, clap parsing, repository
+/// discovery, or any persistent config/DB open (ADR-CFG-02, ADR-CFG-05,
+/// CO-14, CO-27, CO-28, CO-15).
+///
+/// Only leading root options before the subcommand or `--` are inspected;
+/// subcommand-local `-c` options are untouched, and override values are never
+/// copied into error messages.
+fn reject_protected_root_config_overrides(argv: &[std::ffi::OsString]) -> CliResult<()> {
+    let root_cmd = <Cli as clap::CommandFactory>::command();
+    let mut i = 1;
+    while i < argv.len() {
+        let raw = &argv[i];
+        let Some(arg) = raw.to_str() else {
+            let bytes = raw.as_encoded_bytes();
+            if bytes.len() > 2 && bytes[0] == b'-' && !bytes.starts_with(b"--") {
+                let mut matched_joined = false;
+                for (pos, &b) in bytes[1..].iter().enumerate() {
+                    if !b.is_ascii() {
+                        break;
+                    }
+                    let short_ch = b as char;
+                    let Some(meta) = root_cmd
+                        .get_arguments()
+                        .find(|a| a.get_short() == Some(short_ch))
+                    else {
+                        break;
+                    };
+                    if meta.get_action().takes_values() {
+                        if pos + 1 < bytes.len() - 1 {
+                            matched_joined = true;
+                            if short_ch == 'c' {
+                                check_protected_joined_override_bytes(&bytes[1 + pos + 1..])?;
+                            }
+                        }
+                        break;
+                    }
+                }
+                if matched_joined {
+                    i += 1;
+                    continue;
+                }
+            }
+            if is_joined_non_utf8_root_option(&root_cmd, raw) {
+                i += 1;
+                continue;
+            }
+            return Ok(());
+        };
+
+        if arg == "--" || !arg.starts_with('-') {
+            return Ok(());
+        }
+        if arg == "--progress" {
+            let next = argv.get(i + 1).and_then(|n| n.to_str());
+            match next {
+                Some("clone") => i += 1,
+                Some(n) if n.starts_with('-') => i += 1,
+                _ => i = (i + 2).min(argv.len()),
+            }
+            continue;
+        }
+        if arg.starts_with("--") {
+            if root_option_takes_separate_value(&root_cmd, arg) {
+                i = (i + 2).min(argv.len());
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+
+        // Short root flag or cluster (`-c <op>`, `-c<op>`, `-qc <op>`, `-qc<op>`, `-C <dir>`, ...).
+        let short_rest = &arg[1..];
+        let mut advance = 1usize;
+        let mut remaining = short_rest;
+        while let Some(short_ch) = remaining.chars().next() {
+            remaining = &remaining[short_ch.len_utf8()..];
+            let Some(meta) = root_cmd
+                .get_arguments()
+                .find(|a| a.get_short() == Some(short_ch))
+            else {
+                break;
+            };
+            if meta.get_action().takes_values() {
+                if short_ch == 'c' {
+                    if !remaining.is_empty() {
+                        check_protected_joined_override_bytes(remaining.as_bytes())?;
+                    } else if let Some(operand) = argv.get(i + 1) {
+                        check_protected_raw_override_bytes(operand.as_encoded_bytes())?;
+                        advance = 2;
+                    }
+                } else if remaining.is_empty()
+                    && !meta.is_require_equals_set()
+                    && meta
+                        .get_num_args()
+                        .is_none_or(|range| range.min_values() > 0)
+                {
+                    advance = 2;
+                }
+                break;
+            }
+        }
+        i = (i + advance).min(argv.len());
+    }
+    Ok(())
 }
 
 /// Locate the first non-flag token in `args` and return its index plus whether it was
@@ -1459,17 +3378,27 @@ pub fn ui_window_launch(args: &[std::ffi::OsString]) -> bool {
 /// Boundary conditions:
 /// - Skips over any leading flags (`-x`, `--long`) so `libra --json status` still
 ///   identifies `status` as the subcommand.
+/// - Consumes the following token for required-value root options (`-c`, `-C`,
+///   `--max-connections`, `--namespace`, `--git-dir`, `--work-tree`) even when
+///   that operand starts with `-` or is non-UTF-8, without consuming past the
+///   end of `args`.
 /// - When `--` appears, the *next* argument is treated as the subcommand and the
 ///   returned `bool` is `true` to signal the caller to drop the separator. Returns
 ///   `None` if `--` is the last token.
 /// - Returns `None` when no non-flag token exists (e.g. argv is `["libra"]` or
 ///   `["libra", "--help"]`).
 fn find_subcommand_index(args: &[std::ffi::OsString]) -> Option<(usize, bool)> {
+    let root_cmd = <Cli as clap::CommandFactory>::command();
     let mut i = 1;
     while i < args.len() {
-        // A token that is not valid UTF-8 cannot be an ASCII flag, so it is
-        // the first non-flag token — the subcommand position.
+        // A token that is not valid UTF-8 is either a joined root option
+        // carrying non-UTF-8 bytes (`-c<bytes>`, `-C<bytes>`, `--opt=<bytes>`)
+        // or the first non-flag token — the subcommand position.
         let Some(arg) = args[i].to_str() else {
+            if is_joined_non_utf8_root_option(&root_cmd, &args[i]) {
+                i += 1;
+                continue;
+            }
             return Some((i, false));
         };
         if arg == "--" {
@@ -1478,10 +3407,6 @@ fn find_subcommand_index(args: &[std::ffi::OsString]) -> Option<(usize, bool)> {
             } else {
                 None
             };
-        }
-        if arg == "--color" {
-            i += 1;
-            continue;
         }
         if arg == "--progress" {
             // A bare global `--progress` immediately before `clone` is a
@@ -1494,10 +3419,6 @@ fn find_subcommand_index(args: &[std::ffi::OsString]) -> Option<(usize, bool)> {
                     i += 1;
                     continue;
                 }
-                Some("json" | "text" | "none" | "auto") => {
-                    i = (i + 2).min(args.len());
-                    continue;
-                }
                 Some(next) if next.starts_with('-') => {
                     i += 1;
                     continue;
@@ -1508,19 +3429,12 @@ fn find_subcommand_index(args: &[std::ffi::OsString]) -> Option<(usize, bool)> {
                 }
             }
         }
-        if arg == "--max-connections" {
-            i = (i + 2).min(args.len());
-            continue;
-        }
-        if arg.starts_with("--color=")
-            || arg.starts_with("--progress=")
-            || arg.starts_with("--json=")
-        {
-            i += 1;
-            continue;
-        }
         if !arg.starts_with('-') {
             return Some((i, false));
+        }
+        if root_option_takes_separate_value(&root_cmd, arg) {
+            i = (i + 2).min(args.len());
+            continue;
         }
         i += 1;
     }
@@ -1877,6 +3791,7 @@ fn repair_invocation_refused_without_confirmation(
     use command::worktree::WorktreeSubcommand;
     let WorktreeSubcommand::Repair {
         migrate_layout,
+        index_paths,
         dry_run,
         confirm,
         ..
@@ -1894,66 +3809,7 @@ fn repair_invocation_refused_without_confirmation(
     ) {
         return !matches!(command, WorktreeSubcommand::Repair { yes: true, .. });
     }
-    !(*confirm || *migrate_layout && *dry_run)
-}
-
-/// Locate a `gitdir:` pointer layout rooted at (or above) the current
-/// directory: `libra clone --separate-git-dir` leaves `<worktree>/.libra` as a
-/// pointer file instead of a storage directory.
-fn pointer_layout_storage() -> Option<std::path::PathBuf> {
-    let mut dir = std::env::current_dir().ok()?;
-    loop {
-        if let Some(target) = crate::utils::util::resolve_dot_libra_pointer(&dir) {
-            return Some(target);
-        }
-        // A real `.libra` directory ends the climb: this is the normal layout.
-        if dir.join(crate::utils::util::ROOT_DIR).exists() {
-            return None;
-        }
-        if !dir.pop() {
-            return None;
-        }
-    }
-}
-
-/// Whether `command` may run when the repository metadata lives behind a
-/// `gitdir:` pointer file. Only commands whose storage adaptation exists
-/// today are allowed; everything else would write into the wrong directory, so
-/// it is refused until its own pointer-layout card lands.
-fn pointer_layout_permits(command: &Commands) -> bool {
-    match command {
-        Commands::Clone(_)
-        | Commands::Status(_)
-        | Commands::Log(_)
-        | Commands::CatFile(_)
-        | Commands::Upgrade(_)
-        | Commands::Ui(_)
-        | Commands::Login(_)
-        | Commands::Whoami(_)
-        | Commands::Logout(_)
-        | Commands::Completions(_) => true,
-        Commands::Alternates(args) => {
-            matches!(args.command, command::alternates::AlternatesCommand::List)
-        }
-        // Only the bare listing form; every ref-writing form is refused.
-        Commands::Branch(args) => {
-            args.subcommand.is_none()
-                && args.new_branch.is_none()
-                && args.commit_hash.is_none()
-                && !args.force
-                && !args.create_reflog
-                && args.delete.is_none()
-                && args.delete_safe.is_none()
-                && args.set_upstream_to.is_none()
-                && !args.no_track
-                && args.unset_upstream.is_none()
-                && args.edit_description.is_none()
-                && args.rename.is_empty()
-                && args.copy.is_empty()
-                && args.copy_force.is_empty()
-        }
-        _ => false,
-    }
+    !(*confirm || (*migrate_layout || *index_paths) && *dry_run)
 }
 
 /// The checkout-family commands materialise the whole tree, so a sparse
@@ -1962,17 +3818,9 @@ fn pointer_layout_permits(command: &Commands) -> bool {
 async fn enforce_sparse_checkout_guard(command: &Commands) -> CliResult<()> {
     let guarded = matches!(
         command,
-        Commands::Checkout(_)
-            | Commands::Switch(_)
-            | Commands::Reset(_)
-            | Commands::Restore(_)
-            // `merge` decides for itself: a sparse checkout still supports the
-            // directory-rename shape (CL-20), and everything else is refused
-            // before any write.
-            | Commands::Pull(_)
-            | Commands::Rebase(_)
-            | Commands::CherryPick(_)
-            | Commands::Stash(_)
+        // `checkout`, `switch`, `reset`, `restore`, and `merge` now honor
+        // active `.libra/info/sparse-checkout` rules (`CFP-17` / `CSR2-01`).
+        Commands::Pull(_) | Commands::Rebase(_) | Commands::CherryPick(_) | Commands::Stash(_)
     );
     if !guarded {
         return Ok(());
@@ -2005,19 +3853,6 @@ async fn enforce_sparse_checkout_guard(command: &Commands) -> CliResult<()> {
 }
 
 fn command_preflight(command: &Commands, structured_output: bool) -> CliResult<CommandPreflight> {
-    if pointer_layout_storage().is_some() && !pointer_layout_permits(command) {
-        return Err(CliError::command_usage(
-            "this command is not available when the repository metadata lives in a \
-             `--separate-git-dir` directory (`.libra` is a `gitdir:` pointer file)",
-        )
-        .with_stable_code(crate::utils::error::StableErrorCode::Unsupported)
-        .with_hint(
-            "only `status`, `log`, `cat-file`, the no-argument `branch` listing, `alternates list`, \
-             `clone`, `upgrade`, `ui`, `login`, `whoami`, `logout` and `completions` are available \
-             in this layout today",
-        ));
-    }
-
     match command {
         // Hook frames are untrusted input. All installed `libra hooks` and
         // legacy hidden `libra agent hooks` entries resolve storage lazily,
@@ -2037,9 +3872,8 @@ fn command_preflight(command: &Commands, structured_output: bool) -> CliResult<C
         | Commands::Clone(_)
         | Commands::Open(_)
         | Commands::LsRemote(_)
-        // `merge-file` is a standalone three-way text merge over files on disk;
-        // it touches no objects and works outside a repository, like Git.
-        | Commands::MergeFile(_)
+        | Commands::ReceivePack(_)
+        | Commands::UploadPack(_)
         // `credential` is a Git credential helper: `fill` must be a clean miss
         // (exit 0, no output) even outside a repository, so it touches no objects
         // and skips the hash-kind preflight. It resolves the repo vault lazily.
@@ -2063,6 +3897,19 @@ fn command_preflight(command: &Commands, structured_output: bool) -> CliResult<C
         // it does not inspect repository state or object storage.
         | Commands::Mailinfo(_)
         | Commands::Sandbox(_) => Ok(CommandPreflight::none()),
+        // `merge-file` in normal file mode is a standalone three-way text merge
+        // over files on disk; it touches no objects and works outside a repository.
+        Commands::MergeFile(args) if !args.object_id => Ok(CommandPreflight::none()),
+        // M554-12: `merge-file --object-id` reads from the selected repository
+        // object store and pins the repository hash kind read-only without
+        // mutating schema.
+        Commands::MergeFile(args) if args.object_id => {
+            let storage = utils::util::try_get_storage_path(None)
+                .map_err(|error| repo_resolution_error(error, None))?;
+            Ok(CommandPreflight::repo_hash_kind_without_schema_guard(
+                storage,
+            ))
+        }
         // `cache info` only inspects env/config-derived storage tunables and
         // works outside a repository; `cache evict` deletes local objects, so
         // it takes the standard repo + hash-kind preflight.
@@ -2091,9 +3938,52 @@ fn command_preflight(command: &Commands, structured_output: bool) -> CliResult<C
             )),
             Err(_) => Ok(CommandPreflight::sha1_without_repo()),
         },
+        Commands::CommitGraph(args)
+            if matches!(
+                &args.command,
+                command::commit_graph::CommitGraphSubcommand::Write(w) if w.object_dir.is_some()
+            ) || matches!(
+                &args.command,
+                command::commit_graph::CommitGraphSubcommand::Verify(v) if v.object_dir.is_some()
+            ) =>
+        {
+            match utils::util::try_get_storage_path(None) {
+                Ok(storage) => Ok(CommandPreflight::repo_hash_kind_without_schema_guard(
+                    storage,
+                )),
+                Err(_) => Ok(CommandPreflight::sha1_without_repo()),
+            }
+        }
+        // `read-tree -n` / `--dry-run` (issues/543 RT-03) validates the
+        // target tree and worktree plan without mutating the index, working
+        // tree, database schema, or durable object-index repair queue.
+        Commands::ReadTree(args) if args.dry_run => {
+            let storage = utils::util::try_get_storage_path(None)
+                .map_err(|error| repo_resolution_error(error, None))?;
+            Ok(CommandPreflight::repo_hash_kind_without_schema_guard(
+                storage,
+            ))
+        }
         // `grep --no-index` searches the filesystem directly and works outside a
         // repository, so it needs no storage/hash-kind preflight.
         Commands::Grep(args) if args.no_index => Ok(CommandPreflight::none()),
+        // `diff --no-index` (explicit or implicit two-path comparison outside any
+        // repository, DFP-18 / #849) still uses repo preflight when inside a repo
+        // (for hash kind and config), and falls back to SHA-1 without a repo when
+        // no repository is discovered.
+        Commands::Diff(args) if args.no_index => match utils::util::try_get_storage_path(None) {
+            Ok(storage) => Ok(CommandPreflight::repo(storage)),
+            Err(_) => Ok(CommandPreflight::sha1_without_repo()),
+        },
+        Commands::Diff(args) if args.is_implicit_outside_repo_no_index() => {
+            match utils::util::try_get_storage_path(None) {
+                Ok(storage) => Ok(CommandPreflight::repo(storage)),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    Ok(CommandPreflight::sha1_without_repo())
+                }
+                Err(error) => Err(repo_resolution_error(error, None)),
+            }
+        }
         Commands::Archive(args) if args.list => Ok(CommandPreflight::none()),
         #[cfg(unix)]
         Commands::Worktree(command::worktree::WorktreeArgs {
@@ -2123,11 +4013,12 @@ fn command_preflight(command: &Commands, structured_output: bool) -> CliResult<C
         Commands::Worktree(command::worktree::WorktreeArgs {
             command:
                 command::worktree::WorktreeSubcommand::Repair {
-                    migrate_layout: true,
+                    migrate_layout,
+                    index_paths,
                     dry_run: true,
                     ..
                 },
-        }) => {
+        }) if *migrate_layout || *index_paths => {
             let storage =
                 utils::util::try_get_storage_path(None).map_err(|error| repo_resolution_error(error, None))?;
             Ok(CommandPreflight::repo_hash_kind_without_schema_guard(
@@ -2150,8 +4041,31 @@ fn command_preflight(command: &Commands, structured_output: bool) -> CliResult<C
                 storage,
             ))
         }
-        // Config global/system scopes don't require a repository.
-        Commands::Config(cfg) if cfg.global || cfg.system || command::config::is_schema_doctor_request(cfg) => Ok(CommandPreflight::none()),
+        // ADR-I1049-01 / I1049-02: reject invalid worktree add arguments
+        // (including path-shaped positional names without `--git-compat`)
+        // before opening the repository database or running migrations.
+        Commands::Worktree(args)
+            if matches!(args.command, command::worktree::WorktreeSubcommand::Add { .. }) =>
+        {
+            command::worktree::validate_add_before_open(&args.command)?;
+            let storage =
+                utils::util::try_get_storage_path(None).map_err(|error| repo_resolution_error(error, None))?;
+            Ok(CommandPreflight::repo(storage))
+        }
+        // Config global/system scopes and ordinary bare-key default reads without
+        // explicit repo-scoped flags don't require a repository (ADR-CG-02).
+        Commands::Config(cfg)
+            if cfg.global
+                || cfg.system
+                || command::config::is_schema_doctor_request(cfg)
+                || (command::config::is_bare_key_default_read(cfg)
+                    && !cfg.local
+                    && !cfg.worktree
+                    && cfg.file.is_none()
+                    && cfg.blob.is_none()) =>
+        {
+            Ok(CommandPreflight::none())
+        }
         // `agent doctor` opens the repository database itself so a missing
         // or damaged database is reported without its resolved filesystem
         // path, and it pins the hash kind only after that open succeeds.
@@ -2175,6 +4089,10 @@ fn command_preflight(command: &Commands, structured_output: bool) -> CliResult<C
         Commands::Agent(command::agent::AgentArgs {
             command: command::agent::AgentSubcommand::Doctor(_),
             ..
+        })
+        | Commands::Agent(command::agent::AgentArgs {
+            command: command::agent::AgentSubcommand::Daemon(_),
+            ..
         }) => {
             utils::util::try_get_storage_path(None)
                 .map_err(|error| repo_resolution_error(error, None))?;
@@ -2193,6 +4111,20 @@ fn command_preflight(command: &Commands, structured_output: bool) -> CliResult<C
             let storage = utils::util::try_get_storage_path(graph_args.repo.clone())
                 .map_err(|error| repo_resolution_error(error, graph_args.repo.as_deref()))?;
             Ok(CommandPreflight::repo(storage))
+        }
+        // Managed cloud storage operations (`snapshot --repo`, `sync --managed --abort-upload-id`,
+        // `restore --managed`, `delete`) either run outside any existing repository or read the
+        // source repository strictly read-only without auto-migrating schema or mutating
+        // self-managed `object_index`.
+        Commands::Cloud(cloud_args) if !cloud_args.requires_repo() => Ok(CommandPreflight::none()),
+        Commands::Cloud(cloud_args) if cloud_args.is_managed() => {
+            // Managed snapshot/sync inspect `.libra/*` symlinks (including `.libra/libra.db`),
+            // backend authority, and `core.objectformat` themselves so internal symlink
+            // violations report `LBR-REPO-003` (`SOURCE_UNSUPPORTED`) consistently with
+            // `--repo <path>` rather than failing earlier in generic backend preflight.
+            utils::util::try_get_storage_path(None)
+                .map_err(|error| repo_resolution_error(error, None))?;
+            Ok(CommandPreflight::none())
         }
         _ => {
             let storage =
@@ -2251,6 +4183,7 @@ fn command_scope(command: &Commands) -> CommandScope {
     use CommandScope::{Composite, ReadOnly, Repository, Worktree};
     match command {
         Commands::Config(args) if command::config::is_schema_doctor_request(args) => ReadOnly,
+        Commands::ReadTree(args) if args.dry_run => ReadOnly,
         // ── Worktree: HEAD / index / working files of THIS worktree ───────
         Commands::Add(_)
         | Commands::Rm(_)
@@ -2264,6 +4197,7 @@ fn command_scope(command: &Commands) -> CommandScope {
         | Commands::Dirty(_)
         | Commands::Checkout(_)
         | Commands::Switch(_)
+        | Commands::CheckoutIndex(_)
         | Commands::Mergetool(_)
         | Commands::MergeFile(_)
         | Commands::Apply(_)
@@ -2303,6 +4237,27 @@ fn command_scope(command: &Commands) -> CommandScope {
                 ReadOnly
             } else {
                 Worktree
+            }
+        }
+        Commands::SparseCheckout(args) => {
+            if matches!(
+                args.command,
+                command::sparse_checkout::SparseCheckoutSubcommand::List
+                    | command::sparse_checkout::SparseCheckoutSubcommand::CheckRules(_)
+            ) {
+                ReadOnly
+            } else {
+                Worktree
+            }
+        }
+        Commands::CommitGraph(args) => {
+            if matches!(
+                args.command,
+                command::commit_graph::CommitGraphSubcommand::Verify(_)
+            ) {
+                ReadOnly
+            } else {
+                Repository
             }
         }
         Commands::Layer(args) => {
@@ -2366,10 +4321,11 @@ fn command_scope(command: &Commands) -> CommandScope {
             // the hold CREATES `.libra/maintenance.lock` when absent, which
             // is a filesystem write on the repository being previewed.
             command::worktree::WorktreeSubcommand::Repair {
-                migrate_layout: true,
+                migrate_layout,
+                index_paths,
                 dry_run: true,
                 ..
-            } => ReadOnly,
+            } if *migrate_layout || *index_paths => ReadOnly,
             // An UNCONFIRMED mutating repair is refused before any side
             // effect (Codex R21): the refusal is documented as byte-for-byte
             // side-effect free, and the lock-file creation the shared hold
@@ -2380,6 +4336,20 @@ fn command_scope(command: &Commands) -> CommandScope {
                 ReadOnly
             }
             _ => Repository,
+        },
+        Commands::Submodule(args) => match &args.command {
+            None
+            | Some(
+                command::submodule::SubmoduleSubcommand::Status(_)
+                | command::submodule::SubmoduleSubcommand::Summary(_),
+            ) => ReadOnly,
+            Some(
+                command::submodule::SubmoduleSubcommand::Init(_)
+                | command::submodule::SubmoduleSubcommand::Sync(_)
+                | command::submodule::SubmoduleSubcommand::SetUrl(_)
+                | command::submodule::SubmoduleSubcommand::SetBranch(_),
+            ) => Repository,
+            _ => Composite,
         },
 
         // ── Repository: refs, config, object store, registries ────────────
@@ -2395,6 +4365,7 @@ fn command_scope(command: &Commands) -> CommandScope {
         | Commands::Remote(_)
         | Commands::Push(_)
         | Commands::Repack(_)
+        | Commands::PackRefs(_)
         | Commands::Maintenance(_)
         | Commands::Gc(_)
         | Commands::Fsck(_)
@@ -2413,12 +4384,29 @@ fn command_scope(command: &Commands) -> CommandScope {
         | Commands::Credential(_)
         | Commands::HashObject(_)
         | Commands::WriteTree(_)
+        | Commands::Mktree(_)
+        | Commands::Mktag(_)
         | Commands::CommitTree(_)
         | Commands::FastImport(_)
         | Commands::IndexPack(_)
         | Commands::PackObjects(_)
-        | Commands::Bundle(_)
-        | Commands::Cloud(_)
+        | Commands::MultiPackIndex(_)
+        | Commands::ReceivePack(_)
+        | Commands::Bundle(_) => Repository,
+        Commands::MergeTree(args) => {
+            if args.trivial_merge {
+                ReadOnly
+            } else {
+                Repository
+            }
+        }
+        Commands::Cloud(args) => {
+            if args.is_managed() {
+                ReadOnly
+            } else {
+                Repository
+            }
+        }
         // The agent surface keeps its state in the repository database. The
         // parts that DO edit files go through `code` / task worktrees, which
         // take a workspace lease of their own; `agent`, `review` and
@@ -2438,18 +4426,24 @@ fn command_scope(command: &Commands) -> CommandScope {
         | Commands::LsFiles(_)
         | Commands::LsTree(_)
         | Commands::LsRemote(_)
+        | Commands::UploadPack(_)
         | Commands::ShowRef(_)
+        | Commands::ShowBranch(_)
         | Commands::ForEachRef(_)
         | Commands::RevParse(_)
         | Commands::RevList(_)
         | Commands::Diff(_)
+        | Commands::RangeDiff(_)
         | Commands::DiffTree(_)
         | Commands::DiffIndex(_)
         | Commands::DiffFiles(_)
+        | Commands::DiffPairs(_)
         | Commands::MergeBase(_)
+        | Commands::FmtMergeMsg(_)
         | Commands::Grep(_)
         | Commands::Blame(_)
         | Commands::Describe(_)
+        | Commands::NameRev(_)
         | Commands::Show(_)
         | Commands::Shortlog(_)
         | Commands::CatFile(_)
@@ -2460,6 +4454,7 @@ fn command_scope(command: &Commands) -> CommandScope {
         | Commands::Archive(_)
         | Commands::FormatPatch(_)
         | Commands::Mailinfo(_)
+        | Commands::VerifyCommit(_)
         | Commands::VerifyPack(_)
         | Commands::CountObjects(_)
         | Commands::Completions(_)
@@ -2500,16 +4495,25 @@ async fn operation_class_for_command(
     if matches!(command, Commands::Mega2(_)) {
         return MutationClass::ExternalOrUnknown;
     }
-    // `commit --dry-run` and `commit --porcelain` are previews: the command
-    // deliberately uses ephemeral blob/cache state and promises not to
-    // publish an operation or durable snapshot of its own.
+    // `commit --dry-run`, `--porcelain`, `--short`, and `--long` are previews:
+    // the command deliberately uses ephemeral blob/cache state and promises not
+    // to publish an operation or durable snapshot of its own.
     if matches!(
         command,
-        Commands::Commit(args) if args.dry_run || args.porcelain
+        Commands::Commit(args) if args.dry_run || args.porcelain || args.short || args.long
     ) {
         return MutationClass::ReadOnly;
     }
     if matches!(command, Commands::Merge(args) if args.dry_run) {
+        return MutationClass::ReadOnly;
+    }
+    // M554-12: `merge-file -p`/`--stdout` and read-only `--object-id` slices do
+    // not mutate the working tree or repository refs; keep them ReadOnly so the
+    // central operation boundary does not write snapshot blobs into `.libra/objects`.
+    if matches!(
+        command,
+        Commands::MergeFile(args) if args.stdout || args.object_id
+    ) {
         return MutationClass::ReadOnly;
     }
     // ADR-CO-05 (#483): preview invocations must not publish Operation Log
@@ -2521,6 +4525,7 @@ async fn operation_class_for_command(
             | Commands::Rm(command::remove::RemoveArgs { dry_run: true, .. })
             | Commands::Clean(command::clean::CleanArgs { dry_run: true, .. })
             | Commands::Mv(command::mv::MvArgs { dry_run: true, .. })
+            | Commands::ReadTree(command::read_tree::ReadTreeArgs { dry_run: true, .. })
     ) {
         return MutationClass::ReadOnly;
     }
@@ -2553,10 +4558,13 @@ async fn operation_class_for_command(
                 // Wrapping it in Operation Log v2 would write 3 fresh unsynced
                 // snapshot blobs into `object_index` on every run, breaking
                 // repeat-sync idempotency and leaking snapshot objects to R2/D1.
+                // Managed storage subcommands are likewise read-only on the source repo.
                 command: command::cloud::CloudCommand::Status(_)
-                    | command::cloud::CloudCommand::Sync(_),
+                    | command::cloud::CloudCommand::Sync(_)
+                    | command::cloud::CloudCommand::Snapshot(_),
             })
         )
+        || matches!(command, Commands::Cloud(args) if args.is_managed())
         || matches!(
             command,
             Commands::Cache(command::cache::CacheArgs {
@@ -2588,6 +4596,7 @@ async fn operation_class_for_command(
         Commands::Notes(args) if command::notes::notes_is_read_only_query(args) => {
             MutationClass::ReadOnly
         }
+        Commands::Lfs(cmd) if command::lfs::lfs_is_read_only_query(cmd) => MutationClass::ReadOnly,
         Commands::Agent(args) if agent_command_is_read_only(args) => MutationClass::ReadOnly,
         Commands::Merge(_)
         | Commands::Rebase(_)
@@ -2599,6 +4608,7 @@ async fn operation_class_for_command(
             MutationClass::LibraStateMutation
         }
         Commands::Dirty(args) if args.list => MutationClass::ReadOnly,
+        Commands::Reset(args) if args.recover && args.list => MutationClass::ReadOnly,
         Commands::Dirty(_) => MutationClass::LibraStateMutation,
         Commands::Automation(args) => match args.command {
             command::automation::AutomationSubcommand::List
@@ -2613,6 +4623,10 @@ async fn operation_class_for_command(
         Commands::Agent(_) | Commands::Review(_) | Commands::Investigate(_) => {
             MutationClass::LibraStateMutation
         }
+        Commands::Submodule(command::submodule::SubmoduleArgs {
+            command: Some(command::submodule::SubmoduleSubcommand::Foreach(_)),
+            ..
+        }) => MutationClass::ExternalOrUnknown,
         _ => match command_scope(command) {
             CommandScope::ReadOnly => MutationClass::ReadOnly,
             CommandScope::Worktree => MutationClass::WorkspaceMutation,
@@ -2630,13 +4644,18 @@ fn command_has_existing_operation_boundary(command: &Commands) -> bool {
         command,
         Commands::Op(_)
             | Commands::Config(_)
-            | Commands::ReadTree(_)
             | Commands::Repack(_)
+            | Commands::PackRefs(_)
+            | Commands::CommitGraph(_)
             | Commands::Maintenance(_)
             | Commands::Gc(_)
             | Commands::File(_)
             | Commands::HashObject(_)
             | Commands::IndexPack(_)
+            | Commands::Bundle(command::bundle::BundleArgs {
+                command: command::bundle::BundleSubcommand::Unbundle { .. },
+            })
+            | Commands::ReceivePack(_)
             | Commands::Service(_)
             | Commands::Agent(_)
             | Commands::Review(_)
@@ -2648,15 +4667,291 @@ fn command_has_existing_operation_boundary(command: &Commands) -> bool {
             | Commands::Cloud(command::cloud::CloudArgs {
                 command: command::cloud::CloudCommand::Restore(_),
             })
+            | Commands::Reset(command::reset::ResetArgs { recover: true, .. })
+            // `read-tree` acquires its own worktree `ScopeLease` in `execute_safe`
+            // without running `WorkspaceSnapshotter::capture`, which would otherwise
+            // write a tree object for the working tree before `read-tree` inspects a
+            // corrupt/missing tree-ish.
+            | Commands::ReadTree(_)
     ) || matches!(
         command,
         Commands::Worktree(command::worktree::WorktreeArgs {
             command: command::worktree::WorktreeSubcommand::Remove {
                 delete_dir: true,
                 ..
-            },
+            } | command::worktree::WorktreeSubcommand::Move { .. },
         })
     )
+}
+
+/// Exhaustive reset-recovery guard classification (ADR-WC-02 §5 / WC-11b).
+///
+/// Deliberately omits any `_ =>` catch-all on `Commands` so adding a new CLI
+/// command variant fails compilation until its guard policy is explicitly
+/// decided.
+async fn command_blocked_by_reset_recovery(command: &Commands) -> bool {
+    match command {
+        // ── Reset: normal modes blocked; `--recover` entries allowed ──────
+        Commands::Reset(args) => !args.recover,
+
+        // ── Status: always blocked while recovery is unfinished ───────────
+        Commands::Status(_) => true,
+
+        // ── Worktree mutations (dry-run previews allowed) ─────────────────
+        Commands::Add(args) => !args.dry_run,
+        Commands::Rm(args) => !args.dry_run,
+        Commands::Mv(args) => !args.dry_run,
+        Commands::Clean(args) => !args.dry_run,
+        Commands::ReadTree(args) => !args.dry_run,
+        Commands::Restore(_)
+        | Commands::Checkout(_)
+        | Commands::CheckoutIndex(_)
+        | Commands::Switch(_)
+        | Commands::Apply(_)
+        | Commands::UpdateIndex(_)
+        | Commands::Hydrate(_)
+        | Commands::Mergetool(_)
+        | Commands::Rerere(_)
+        | Commands::MergeFile(_) => true,
+
+        Commands::Dirty(args) => !args.list,
+        Commands::SparseView(args) => !matches!(
+            args.command,
+            command::sparse_view::SparseViewCommand::List
+                | command::sparse_view::SparseViewCommand::Status
+        ),
+        Commands::SparseCheckout(args) => !matches!(
+            args.command,
+            command::sparse_checkout::SparseCheckoutSubcommand::List
+                | command::sparse_checkout::SparseCheckoutSubcommand::CheckRules(_)
+        ),
+        Commands::Layer(args) => !matches!(
+            args.command,
+            command::layer::LayerCommand::List | command::layer::LayerCommand::Status
+        ),
+        Commands::SymbolicRef(args) => args.target.is_some(),
+
+        // ── Composite / sequencer / remote sync ───────────────────────────
+        Commands::Commit(args) => !(args.dry_run || args.porcelain || args.short || args.long),
+        Commands::Merge(args) => !args.dry_run,
+        Commands::Rebase(_) | Commands::CherryPick(_) | Commands::Revert(_) | Commands::Am(_) => {
+            true
+        }
+        Commands::Bisect(sub) => !matches!(
+            sub,
+            Bisect::Log | Bisect::View { .. } | Bisect::Terms { .. }
+        ),
+        Commands::Fetch(_) | Commands::Pull(_) => true,
+        Commands::Stash(sub) => !matches!(sub, Stash::List | Stash::Show { .. }),
+        Commands::Automation(args) => !matches!(
+            args.command,
+            command::automation::AutomationSubcommand::List
+                | command::automation::AutomationSubcommand::History { .. }
+        ),
+        Commands::Sandbox(_) => true,
+
+        // ── Repository refs / plumbing / storage ──────────────────────────
+        Commands::Branch(args) => !command::branch::branch_is_read_only_query(args).await,
+        Commands::Tag(args) => !command::tag::tag_is_read_only_query(args),
+        Commands::Remote(args) => !command::remote::remote_is_read_only_query(args),
+        Commands::Reflog(args) => !command::reflog::reflog_is_read_only_query(args),
+        Commands::Notes(args) => !command::notes::notes_is_read_only_query(args),
+        Commands::UpdateRef(_)
+        | Commands::Replace(_)
+        | Commands::Push(_)
+        | Commands::FastImport(_)
+        | Commands::WriteTree(_)
+        | Commands::Mktree(_)
+        | Commands::Mktag(_)
+        | Commands::CommitTree(_)
+        | Commands::PackObjects(_)
+        | Commands::MultiPackIndex(_)
+        | Commands::Bundle(_)
+        | Commands::Lfs(_)
+        | Commands::Deps(_)
+        | Commands::Metadata(_)
+        | Commands::Revision(_) => true,
+        #[cfg(feature = "fastcdc")]
+        Commands::Media(_) => true,
+        Commands::Alternates(args) => !matches!(
+            args.command,
+            command::alternates::AlternatesCommand::Prune { dry_run: true, .. }
+        ),
+        Commands::Cache(args) => !matches!(
+            args.command,
+            command::cache::CacheCommand::Info
+                | command::cache::CacheCommand::Evict { dry_run: true, .. }
+        ),
+
+        // ── Self-bounded commands (excluded from central run_with_operation) ──
+        Commands::Op(args) => !matches!(
+            &args.command,
+            command::op::OpCommand::Log { .. }
+                | command::op::OpCommand::Show { .. }
+                | command::op::OpCommand::Doctor { fix: false, .. }
+                | command::op::OpCommand::Reconcile { dry_run: true }
+                | command::op::OpCommand::Restore { dry_run: true, .. }
+                | command::op::OpCommand::Undo { dry_run: true, .. }
+                | command::op::OpCommand::Redo { dry_run: true, .. }
+                | command::op::OpCommand::Revert { dry_run: true, .. }
+        ),
+        Commands::Worktree(args) => match &args.command {
+            command::worktree::WorktreeSubcommand::List { .. } => false,
+            command::worktree::WorktreeSubcommand::Doctor {
+                adopt_capture_session: None,
+                adopt_info_to: None,
+                clear_common_info: false,
+                ..
+            } => false,
+            command::worktree::WorktreeSubcommand::Doctor { confirm: false, .. } => false,
+            command::worktree::WorktreeSubcommand::Doctor { .. } => true,
+            command::worktree::WorktreeSubcommand::Repair {
+                migrate_layout,
+                index_paths,
+                dry_run: true,
+                ..
+            } if *migrate_layout || *index_paths => false,
+            command::worktree::WorktreeSubcommand::Repair { .. }
+                if repair_invocation_refused_without_confirmation(&args.command) =>
+            {
+                false
+            }
+            command::worktree::WorktreeSubcommand::Repair { .. }
+            | command::worktree::WorktreeSubcommand::Add { .. }
+            | command::worktree::WorktreeSubcommand::Lock { .. }
+            | command::worktree::WorktreeSubcommand::Unlock { .. }
+            | command::worktree::WorktreeSubcommand::Move { .. }
+            | command::worktree::WorktreeSubcommand::Prune
+            | command::worktree::WorktreeSubcommand::Remove { .. } => true,
+            #[cfg(unix)]
+            command::worktree::WorktreeSubcommand::Umount { .. } => true,
+        },
+        Commands::Submodule(args) => !matches!(
+            &args.command,
+            None | Some(
+                command::submodule::SubmoduleSubcommand::Status(_)
+                    | command::submodule::SubmoduleSubcommand::Summary(_)
+            )
+        ),
+        Commands::Config(args) => !config_command_is_read_only(args),
+        Commands::HashObject(args) => args.write,
+        Commands::IndexPack(_)
+        | Commands::Gc(_)
+        | Commands::Repack(_)
+        | Commands::PackRefs(_)
+        | Commands::Maintenance(_)
+        | Commands::File(_) => true,
+        Commands::MergeTree(args) => !args.trivial_merge,
+        Commands::CommitGraph(args) => matches!(
+            args.command,
+            command::commit_graph::CommitGraphSubcommand::Write(_)
+        ),
+        Commands::Cloud(args) => {
+            !args.is_managed()
+                && !matches!(
+                    args.command,
+                    command::cloud::CloudCommand::Status(_)
+                        | command::cloud::CloudCommand::Sync(_)
+                        | command::cloud::CloudCommand::Snapshot(_)
+                )
+        }
+        Commands::Service(args) => !matches!(
+            args.command,
+            command::service::ServiceCommand::Status | command::service::ServiceCommand::Events
+        ),
+        Commands::Agent(args) => {
+            !agent_command_is_read_only(args)
+                && !matches!(args.command, command::agent::AgentSubcommand::Hooks(_))
+        }
+        Commands::Review(_) | Commands::Investigate(_) => true,
+
+        // ── Explicitly allowed diagnostics, hooks, global/out-of-repo & pure reads ──
+        Commands::Hooks(_)
+        | Commands::ReceivePack(_)
+        | Commands::Fsck(_)
+        | Commands::Init(_)
+        | Commands::Clone(_)
+        | Commands::Auth(_)
+        | Commands::Login(_)
+        | Commands::Logout(_)
+        | Commands::Credential(_)
+        | Commands::Log(_)
+        | Commands::Logfile(_)
+        | Commands::Ui(_)
+        | Commands::Upgrade(_)
+        | Commands::LsFiles(_)
+        | Commands::LsTree(_)
+        | Commands::LsRemote(_)
+        | Commands::UploadPack(_)
+        | Commands::ShowRef(_)
+        | Commands::ShowBranch(_)
+        | Commands::ForEachRef(_)
+        | Commands::RevParse(_)
+        | Commands::RevList(_)
+        | Commands::Diff(_)
+        | Commands::RangeDiff(_)
+        | Commands::DiffTree(_)
+        | Commands::DiffIndex(_)
+        | Commands::DiffFiles(_)
+        | Commands::DiffPairs(_)
+        | Commands::MergeBase(_)
+        | Commands::FmtMergeMsg(_)
+        | Commands::Grep(_)
+        | Commands::Blame(_)
+        | Commands::Describe(_)
+        | Commands::NameRev(_)
+        | Commands::Show(_)
+        | Commands::Shortlog(_)
+        | Commands::CatFile(_)
+        | Commands::CheckIgnore(_)
+        | Commands::CheckAttr(_)
+        | Commands::CheckMailmap(_)
+        | Commands::FastExport(_)
+        | Commands::Archive(_)
+        | Commands::FormatPatch(_)
+        | Commands::Mailinfo(_)
+        | Commands::VerifyCommit(_)
+        | Commands::VerifyPack(_)
+        | Commands::CountObjects(_)
+        | Commands::Completions(_)
+        | Commands::Open(_)
+        | Commands::Mega2(_)
+        | Commands::Whoami(_)
+        | Commands::Memory(_)
+        | Commands::Var(_) => false,
+    }
+}
+
+/// Fail-closed pre-dispatch guard for interrupted `reset --hard` recoveries
+/// (ADR-WC-02 §1 / WC-11b).
+async fn enforce_reset_recovery_guard(command: &Commands, gitdir: &Path) -> CliResult<()> {
+    use crate::internal::worktree_io::recovery::{
+        ResetRecoveryError, find_incomplete_reset_recovery, recovery_guard_bypassed_for_test,
+    };
+
+    if recovery_guard_bypassed_for_test() {
+        return Ok(());
+    }
+    if !command_blocked_by_reset_recovery(command).await {
+        return Ok(());
+    }
+    match find_incomplete_reset_recovery(gitdir) {
+        Ok(None) => Ok(()),
+        Ok(Some((op_id, manifest_path))) => Err(CliError::conflict(format!(
+            "unfinished reset --hard recovery '{op_id}' blocks this command; run `libra reset --recover {op_id}` (manifest: '{}')",
+            manifest_path.display()
+        ))
+        .with_stable_code(crate::utils::error::StableErrorCode::ConflictOperationBlocked)
+        .with_detail("operation_id", op_id)
+        .with_detail("manifest_path", manifest_path.display().to_string())),
+        Err(ResetRecoveryError::CorruptManifest { path, detail }) => Err(CliError::fatal(format!(
+            "reset recovery manifest '{}' is corrupt: {detail}",
+            path.display()
+        ))
+        .with_stable_code(crate::utils::error::StableErrorCode::RepoCorrupt)),
+        Err(err) => Err(CliError::fatal(err.to_string())
+            .with_stable_code(crate::utils::error::StableErrorCode::IoReadFailed)),
+    }
 }
 
 /// Build metadata for commands that use the central v2 operation boundary.
@@ -2691,8 +4986,32 @@ async fn operation_metadata_for_command(
                 format!("delete branch {name}")
             } else if let Some(name) = &args.delete_safe {
                 format!("delete branch {name}")
+            } else if !args.delete_merged.is_empty() {
+                format!("delete merged branches ({})", args.delete_merged.join(", "))
             } else if !args.rename.is_empty() {
-                format!("rename branch {}", args.rename.join(" -> "))
+                let parts: Vec<&str> = args
+                    .rename
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|s| *s != command::branch::RENAME_FLAG_SENTINEL)
+                    .collect();
+                if parts.is_empty() {
+                    "rename branch".to_string()
+                } else {
+                    format!("rename branch {}", parts.join(" -> "))
+                }
+            } else if !args.rename_force.is_empty() {
+                let parts: Vec<&str> = args
+                    .rename_force
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|s| *s != command::branch::RENAME_FLAG_SENTINEL)
+                    .collect();
+                if parts.is_empty() {
+                    "rename branch".to_string()
+                } else {
+                    format!("rename branch {}", parts.join(" -> "))
+                }
             } else if !args.copy.is_empty() {
                 format!("copy branch {}", args.copy.join(" -> "))
             } else if !args.copy_force.is_empty() {
@@ -2704,6 +5023,40 @@ async fn operation_metadata_for_command(
             }
         }
         Commands::Stash(Stash::Pop { .. }) => "stash pop mutation".to_string(),
+        Commands::Submodule(args) => match &args.command {
+            Some(command::submodule::SubmoduleSubcommand::Add(_)) => {
+                "submodule add mutation".to_string()
+            }
+            Some(command::submodule::SubmoduleSubcommand::Init(_)) => {
+                "submodule init mutation".to_string()
+            }
+            Some(command::submodule::SubmoduleSubcommand::Update(_)) => {
+                "submodule update mutation".to_string()
+            }
+            Some(command::submodule::SubmoduleSubcommand::Deinit(_)) => {
+                "submodule deinit mutation".to_string()
+            }
+            Some(command::submodule::SubmoduleSubcommand::Foreach(_)) => {
+                "submodule foreach".to_string()
+            }
+            Some(command::submodule::SubmoduleSubcommand::Sync(_)) => {
+                "submodule sync mutation".to_string()
+            }
+            Some(command::submodule::SubmoduleSubcommand::SetUrl(_)) => {
+                "submodule set-url mutation".to_string()
+            }
+            Some(command::submodule::SubmoduleSubcommand::SetBranch(_)) => {
+                "submodule set-branch mutation".to_string()
+            }
+            Some(command::submodule::SubmoduleSubcommand::Absorbgitdirs(_)) => {
+                "submodule absorbgitdirs mutation".to_string()
+            }
+            None
+            | Some(
+                command::submodule::SubmoduleSubcommand::Status(_)
+                | command::submodule::SubmoduleSubcommand::Summary(_),
+            ) => "submodule mutation".to_string(),
+        },
         _ => format!("{command_name} mutation"),
     };
     // A successful import must verify this exact digest again before writing.
@@ -2768,6 +5121,7 @@ fn config_command_is_read_only(args: &command::config::ConfigArgs) -> bool {
         || args.list
         || args.get_regexp
         || args.show_origin
+        || command::config::is_bare_key_default_read(args)
         || matches!(
             &args.command,
             Some(
@@ -2807,6 +5161,8 @@ fn command_holds_shared_maintenance_lock(command: &Commands) -> bool {
         command,
         Commands::Maintenance(_)
             | Commands::Repack(_)
+            | Commands::PackRefs(_)
+            | Commands::CommitGraph(_)
             | Commands::Gc(_)
             | Commands::Cache(_)
             | Commands::File(_)
@@ -2846,7 +5202,7 @@ fn command_holds_shared_maintenance_lock(command: &Commands) -> bool {
 }
 
 fn command_requires_complete_object_index(command: &Commands) -> bool {
-    matches!(command, Commands::Cloud(_))
+    matches!(command, Commands::Cloud(args) if args.requires_complete_object_index())
         || matches!(
             command,
             Commands::Agent(command::agent::AgentArgs {
@@ -2854,6 +5210,26 @@ fn command_requires_complete_object_index(command: &Commands) -> bool {
                 ..
             }) if !args.dry_run
         )
+}
+
+const OBJECT_INDEX_REPAIR_NEXT_STEP: &str = "the next repository command will retry it, and strict sync plus destructive agent cleanup stay fail-closed until repair succeeds";
+
+enum RepairPendingWarning<'a> {
+    Partial { repaired: usize },
+    Failed { error: &'a str },
+}
+
+fn format_repair_pending_warning(kind: RepairPendingWarning<'_>) -> String {
+    match kind {
+        RepairPendingWarning::Partial { repaired } => format!(
+            "replayed {repaired} durable object-index repair marker(s), but more remain; {OBJECT_INDEX_REPAIR_NEXT_STEP}"
+        ),
+        RepairPendingWarning::Failed { error } => {
+            format!(
+                "durable object-index repair is still pending: {error}; {OBJECT_INDEX_REPAIR_NEXT_STEP}"
+            )
+        }
+    }
 }
 
 async fn repair_pending_object_index_updates_before_command(
@@ -2885,14 +5261,17 @@ async fn repair_pending_object_index_updates_before_command(
         ))
         .with_stable_code(utils::error::StableErrorCode::IoWriteFailed)
         .with_hint("rerun the command until the bounded repair queue is empty; if it does not shrink, inspect the repository database and repair-marker directory.")),
-        // Only warn when this preflight made forward progress. A no-progress
-        // remaining queue is retried by the next command; warning on silent
-        // status exits (e.g. grep exit 1) would corrupt Git-compatible stderr.
+        // Non-cloud repository commands do not pollute exit-0 stderr with
+        // object-index repair drain notices; route them to debug tracing while
+        // keeping `require_complete == true` (`cloud` / `agent clean`) fail-closed.
         Ok(Some(outcome)) if outcome.remaining && outcome.repaired > 0 => {
-            utils::error::emit_warning(format!(
-                "replayed {} durable cloud object-index repair marker(s), but more remain for the next repository command; cloud operations and destructive agent cleanup stay fail-closed until the queue is empty",
-                outcome.repaired
-            ));
+            tracing::debug!(
+                repaired = outcome.repaired,
+                "{}",
+                format_repair_pending_warning(RepairPendingWarning::Partial {
+                    repaired: outcome.repaired,
+                })
+            );
             Ok(())
         }
         Ok(Some(outcome)) if outcome.remaining => {
@@ -2909,9 +5288,10 @@ async fn repair_pending_object_index_updates_before_command(
         .with_stable_code(utils::error::StableErrorCode::IoWriteFailed)
         .with_hint("resolve the repository database or repair-marker error, then rerun the command.")),
         Err(error) => {
-            utils::error::emit_warning(format!(
-                "durable cloud object-index repair is still pending: {error}; the next repository command will retry it, and cloud operations plus destructive agent cleanup will fail closed until it succeeds"
-            ));
+            tracing::debug!(
+                "{}",
+                format_repair_pending_warning(RepairPendingWarning::Failed { error: &error })
+            );
             Ok(())
         }
     }
@@ -3007,6 +5387,11 @@ fn apply_global_runtime_flags(args: &Cli) -> CliResult<()> {
 }
 
 async fn enforce_global_config_schema_policy(command: &Commands) -> CliResult<()> {
+    if matches!(command, Commands::RevList(args) if !args.exclude_hidden.is_empty())
+        || matches!(command, Commands::Archive(args) if args.list)
+    {
+        return Ok(());
+    }
     let issues = utils::client_storage::inspect_configuration_schema_issues().await;
     let Some(first_issue) = issues.first() else {
         return Ok(());
@@ -3041,7 +5426,7 @@ async fn enforce_global_config_schema_policy(command: &Commands) -> CliResult<()
 async fn command_may_read_global_config(command: &Commands) -> bool {
     let storage_may_read_global =
         utils::client_storage::storage_config_resolution_may_read_global_config().await;
-    if matches!(command, Commands::Cloud(_)) {
+    if matches!(command, Commands::Cloud(args) if args.requires_global_storage_config()) {
         storage_may_read_global
             || utils::client_storage::env_resolution_may_read_global_config(
                 CLOUD_GLOBAL_CONFIG_KEYS,
@@ -3055,12 +5440,8 @@ async fn command_may_read_global_config(command: &Commands) -> bool {
 fn command_requires_global_storage_config(command: &Commands) -> bool {
     matches!(
         command,
-        Commands::Pull(_)
-            | Commands::Push(_)
-            | Commands::Fetch(_)
-            | Commands::Clone(_)
-            | Commands::Cloud(_)
-    )
+        Commands::Pull(_) | Commands::Push(_) | Commands::Fetch(_) | Commands::Clone(_)
+    ) || matches!(command, Commands::Cloud(args) if args.requires_global_storage_config())
 }
 
 fn command_name(command: &Commands) -> &'static str {
@@ -3155,7 +5536,7 @@ async fn sequencer_control_for(
         } else {
             SequencerControl::Start(SequenceKind::Rebase)
         }),
-        Commands::Am(args) => Some(if args.continue_am {
+        Commands::Am(args) => Some(if args.continue_am || args.retry {
             SequencerControl::AmContinue
         } else if args.skip {
             SequencerControl::AmSkip
@@ -3247,26 +5628,350 @@ fn pin_invocation_scope() -> crate::internal::worktree_scope::ScopeOverrideGuard
 fn prepare_cli_invocation_state() {
     utils::output::reset_warning_tracker();
     utils::client_storage::reset_global_config_schema_future_warning_for_invocation();
+    crate::utils::attributes::set_cli_attr_source(None);
     // Pick up `LIBRA_SYNC_DATA` so atomic object writes fsync when requested
     // (lore.md §7.7; the `--sync-data` flag of §0.5 layers on top).
     utils::atomic_write::init_sync_data_from_env();
 }
 
 fn is_top_level_unknown_command(argv: &[std::ffi::OsString], err: &clap::Error) -> Option<String> {
-    let invalid = match err.get(ContextKind::InvalidSubcommand) {
-        Some(ContextValue::String(cmd)) => cmd,
-        _ => return None,
-    };
-
-    let (index, _) = find_subcommand_index(argv)?;
-    if argv
-        .get(index)
-        .is_some_and(|arg| arg.to_str() == Some(invalid.as_str()))
+    let (index, after_double_dash) = find_subcommand_index(argv)?;
+    if let Some(ContextValue::String(cmd)) = err.get(ContextKind::InvalidSubcommand)
+        && argv
+            .get(index)
+            .is_some_and(|arg| arg.to_str() == Some(cmd.as_str()))
     {
-        return Some(invalid.to_string());
+        return Some(cmd.to_string());
+    }
+
+    // `libra -- <declined-command> ...` places the token after `--` so clap
+    // reports `UnknownArgument` instead of `InvalidSubcommand`. When no
+    // earlier global flag failed value parsing, recognize intentionally
+    // declined top-level commands here too (issue #552 A18).
+    if after_double_dash
+        && matches!(
+            err.kind(),
+            ErrorKind::InvalidSubcommand | ErrorKind::UnknownArgument
+        )
+        && let Some(cmd) = argv.get(index).and_then(|arg| arg.to_str())
+        && lookup_declined_top_level_command(cmd).is_some()
+    {
+        return Some(cmd.to_string());
     }
 
     None
+}
+
+/// A top-level Git command intentionally declined outside the `Commands` enum
+/// (ADR-SC-01 / D10, ADR-SM-01 / D1). Exact top-level matches become
+/// `LBR-UNSUPPORTED-001` (default exit 128, `LIBRA_FINE_EXIT_CODES=1` exit 8)
+/// without registering a `Commands` variant or emitting misleading
+/// similar-subcommand suggestions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeclinedTopLevelCommand {
+    pub command: &'static str,
+    pub message: &'static str,
+    pub hints: &'static [&'static str],
+    pub docs_anchor: &'static str,
+}
+
+/// Centralized exact-match table for intentionally declined top-level commands
+/// (ADR-SC-01).
+pub const DECLINED_TOP_LEVEL_COMMANDS: &[DeclinedTopLevelCommand] = &[];
+
+/// GIC-14 (#944 AC3): refuse worktree-required commands when global `--bare`
+/// is active without an explicit `--work-tree` / `GIT_WORK_TREE` override,
+/// before any command mutates HEAD, index, working tree, or `core.bare`.
+fn enforce_global_bare_worktree_guard(
+    command: &Commands,
+    argv: &[std::ffi::OsString],
+    root_cmd: &clap::Command,
+    grep_resolution: &command::grep::argv::GrepArgvResolution,
+) -> CliResult<()> {
+    if !utils::util::global_bare_context_active() || utils::util::has_explicit_work_tree_override()
+    {
+        return Ok(());
+    }
+    if command_requires_work_tree(command, argv, root_cmd, grep_resolution) {
+        return Err(CliError::fatal("this operation must be run in a work tree")
+            .with_stable_code(utils::error::StableErrorCode::RepoStateInvalid));
+    }
+    Ok(())
+}
+
+/// Exhaustive Git `NEED_WORK_TREE` classification for global `--bare` preflight.
+fn command_requires_work_tree(
+    command: &Commands,
+    argv: &[std::ffi::OsString],
+    root_cmd: &clap::Command,
+    grep_resolution: &command::grep::argv::GrepArgvResolution,
+) -> bool {
+    match command {
+        Commands::Status(_)
+        | Commands::Add(_)
+        | Commands::Commit(_)
+        | Commands::Checkout(_)
+        | Commands::CheckoutIndex(_)
+        | Commands::Switch(_)
+        | Commands::Restore(_)
+        | Commands::Rm(_)
+        | Commands::Mv(_)
+        | Commands::Merge(_)
+        | Commands::Rebase(_)
+        | Commands::Stash(_)
+        | Commands::Clean(_)
+        | Commands::CherryPick(_)
+        | Commands::Revert(_)
+        | Commands::Am(_)
+        | Commands::Bisect(_)
+        | Commands::Submodule(_)
+        | Commands::Pull(_)
+        | Commands::DiffFiles(_)
+        | Commands::Mergetool(_)
+        | Commands::Rerere(_)
+        | Commands::Hydrate(_)
+        | Commands::Dirty(_)
+        | Commands::Layer(_)
+        | Commands::SparseCheckout(_) => true,
+
+        Commands::Diff(diff_args) => !diff_bypasses_work_tree(diff_args, argv, root_cmd),
+        Commands::Grep(grep_args) => !grep_bypasses_work_tree(grep_args, grep_resolution, argv),
+        Commands::Reset(reset_args) => {
+            !(reset_args.soft
+                && reset_args.pathspecs.is_empty()
+                && !reset_args.pathspec_separator
+                && reset_args.pathspec_from_file.is_none()
+                && !reset_args.patch)
+        }
+        Commands::Apply(apply_args) => {
+            !(apply_args.cached || apply_args.stat || apply_args.numstat || apply_args.summary)
+        }
+        Commands::DiffIndex(diff_index_args) => !diff_index_args.cached,
+
+        Commands::Init(_)
+        | Commands::Clone(_)
+        | Commands::Config(_)
+        | Commands::Lfs(_)
+        | Commands::LsFiles(_)
+        | Commands::Worktree(_)
+        | Commands::Log(_)
+        | Commands::Logfile(_)
+        | Commands::Upgrade(_)
+        | Commands::Ui(_)
+        | Commands::Cache(_)
+        | Commands::File(_)
+        | Commands::Alternates(_)
+        | Commands::Deps(_)
+        | Commands::SparseView(_)
+        | Commands::Metadata(_)
+        | Commands::Memory(_)
+        | Commands::Auth(_)
+        | Commands::Login(_)
+        | Commands::Whoami(_)
+        | Commands::Logout(_)
+        | Commands::Revision(_)
+        | Commands::Service(_)
+        | Commands::Shortlog(_)
+        | Commands::Show(_)
+        | Commands::ShowRef(_)
+        | Commands::ShowBranch(_)
+        | Commands::RangeDiff(_)
+        | Commands::NameRev(_)
+        | Commands::FormatPatch(_)
+        | Commands::Mailinfo(_)
+        | Commands::ForEachRef(_)
+        | Commands::LsRemote(_)
+        | Commands::LsTree(_)
+        | Commands::SymbolicRef(_)
+        | Commands::Var(_)
+        | Commands::RevParse(_)
+        | Commands::RevList(_)
+        | Commands::Blame(_)
+        | Commands::Describe(_)
+        | Commands::Notes(_)
+        | Commands::CatFile(_)
+        | Commands::CheckIgnore(_)
+        | Commands::CheckAttr(_)
+        | Commands::CheckMailmap(_)
+        | Commands::FastExport(_)
+        | Commands::Bundle(_)
+        | Commands::FastImport(_)
+        | Commands::Completions(_)
+        | Commands::Archive(_)
+        | Commands::HashObject(_)
+        | Commands::WriteTree(_)
+        | Commands::Mktree(_)
+        | Commands::Mktag(_)
+        | Commands::CommitTree(_)
+        | Commands::ReadTree(_)
+        | Commands::UpdateIndex(_)
+        | Commands::UpdateRef(_)
+        | Commands::VerifyCommit(_)
+        | Commands::VerifyPack(_)
+        | Commands::CountObjects(_)
+        | Commands::Branch(_)
+        | Commands::Tag(_)
+        | Commands::MergeFile(_)
+        | Commands::MergeTree(_)
+        | Commands::MergeBase(_)
+        | Commands::FmtMergeMsg(_)
+        | Commands::DiffTree(_)
+        | Commands::DiffPairs(_)
+        | Commands::Credential(_)
+        | Commands::Push(_)
+        | Commands::Fetch(_)
+        | Commands::Fsck(_)
+        | Commands::Gc(_)
+        | Commands::Maintenance(_)
+        | Commands::Repack(_)
+        | Commands::PackRefs(_)
+        | Commands::CommitGraph(_)
+        | Commands::Replace(_)
+        | Commands::Reflog(_)
+        | Commands::Op(_)
+        | Commands::Remote(_)
+        | Commands::Open(_)
+        | Commands::Cloud(_)
+        | Commands::Mega2(_)
+        | Commands::Automation(_)
+        | Commands::Sandbox(_)
+        | Commands::Agent(_)
+        | Commands::Review(_)
+        | Commands::Investigate(_)
+        | Commands::IndexPack(_)
+        | Commands::PackObjects(_)
+        | Commands::MultiPackIndex(_)
+        | Commands::ReceivePack(_)
+        | Commands::UploadPack(_)
+        | Commands::Hooks(_) => false,
+        #[cfg(feature = "fastcdc")]
+        Commands::Media(_) => false,
+    }
+}
+
+fn diff_bypasses_work_tree(
+    diff_args: &command::diff::DiffArgs,
+    argv: &[std::ffi::OsString],
+    root_cmd: &clap::Command,
+) -> bool {
+    if diff_args.no_index
+        || diff_args.staged
+        || (diff_args.old.is_some() && diff_args.new.is_some())
+    {
+        return true;
+    }
+    let Some((sub_idx, _)) = find_subcommand_index(argv) else {
+        return false;
+    };
+    let mut built = root_cmd.clone();
+    built.build();
+    let Some(diff_cmd) = built.find_subcommand("diff") else {
+        return false;
+    };
+    let mut positionals_before_dashdash = 0usize;
+    let mut has_dotdot_range = false;
+    let mut i = sub_idx + 1;
+    while i < argv.len() {
+        let Some(tok) = argv[i].to_str() else {
+            positionals_before_dashdash += 1;
+            i += 1;
+            continue;
+        };
+        if tok == "--" {
+            break;
+        }
+        if let Some(long_name) = tok.strip_prefix("--") {
+            if !long_name.contains('=') {
+                let takes_val = diff_cmd.get_arguments().any(|arg| {
+                    (arg.get_long() == Some(long_name)
+                        || arg
+                            .get_all_aliases()
+                            .is_some_and(|aliases| aliases.into_iter().any(|a| a == long_name)))
+                        && arg.get_num_args().is_some_and(|r| r.min_values() >= 1)
+                        && !arg.is_require_equals_set()
+                });
+                if takes_val {
+                    i = (i + 2).min(argv.len());
+                    continue;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if tok.starts_with('-') && tok.len() > 1 {
+            if tok.len() == 2 {
+                let short_ch = tok.chars().nth(1);
+                let takes_val = short_ch.is_some_and(|ch| {
+                    diff_cmd.get_arguments().any(|arg| {
+                        (arg.get_short() == Some(ch)
+                            || arg
+                                .get_all_short_aliases()
+                                .is_some_and(|aliases| aliases.into_iter().any(|a| a == ch)))
+                            && arg.get_num_args().is_some_and(|r| r.min_values() >= 1)
+                            && !arg.is_require_equals_set()
+                    })
+                });
+                if takes_val {
+                    i = (i + 2).min(argv.len());
+                    continue;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        positionals_before_dashdash += 1;
+        if tok.contains("..") {
+            has_dotdot_range = true;
+        }
+        i += 1;
+    }
+    has_dotdot_range || positionals_before_dashdash >= 2
+}
+
+fn grep_bypasses_work_tree(
+    grep_args: &command::grep::GrepArgs,
+    grep_resolution: &command::grep::argv::GrepArgvResolution,
+    argv: &[std::ffi::OsString],
+) -> bool {
+    if grep_args.no_index {
+        return true;
+    }
+    if let Some((sub_idx, _)) = find_subcommand_index(argv) {
+        for tok in &argv[sub_idx + 1..] {
+            let Some(s) = tok.to_str() else {
+                continue;
+            };
+            if s == "--" {
+                break;
+            }
+            if s == "--cached" || s == "--tree" || s.starts_with("--tree=") {
+                return true;
+            }
+        }
+    }
+    let has_explicit_pattern = grep_resolution.expr_tokens.iter().any(|tok| {
+        matches!(
+            tok.kind,
+            command::grep::argv::GrepExprTokenKind::Regexp(_)
+                | command::grep::argv::GrepExprTokenKind::PatternFile(_)
+        )
+    });
+    let before_dashdash = grep_resolution
+        .raw_positionals
+        .iter()
+        .take_while(|p| !matches!(p, command::grep::argv::GrepRawPositional::DashDash))
+        .count();
+    if has_explicit_pattern {
+        before_dashdash >= 1
+    } else {
+        before_dashdash >= 2
+    }
+}
+
+fn lookup_declined_top_level_command(name: &str) -> Option<&'static DeclinedTopLevelCommand> {
+    DECLINED_TOP_LEVEL_COMMANDS
+        .iter()
+        .find(|entry| entry.command == name)
 }
 
 /// A declined interactive flag (HF-14 / ADR-HF-14). Unknown clap arguments in
@@ -3291,61 +5996,6 @@ pub const DECLINED_INTERACTIVE_FLAGS: &[DeclinedInteractiveFlag] = &[
         hints: &[
             "see D15 in docs/development/commands/_compatibility.md",
             "use 'libra add -p' or 'libra add <pathspec>'",
-        ],
-        docs_anchor: "D15",
-    },
-    DeclinedInteractiveFlag {
-        command: "commit",
-        nested: None,
-        flags: &["-p", "--patch", "--interactive"],
-        message: "interactive commit is not supported",
-        hints: &[
-            "see D15 in docs/development/commands/_compatibility.md",
-            "stage paths with 'libra add <pathspec>' then commit",
-        ],
-        docs_anchor: "D15",
-    },
-    DeclinedInteractiveFlag {
-        command: "restore",
-        nested: None,
-        flags: &["-p", "--patch"],
-        message: "patch mode is not supported for restore",
-        hints: &[
-            "see D15 in docs/development/commands/_compatibility.md",
-            "use 'libra restore <pathspec>' or 'libra restore --staged <pathspec>'",
-        ],
-        docs_anchor: "D15",
-    },
-    DeclinedInteractiveFlag {
-        command: "checkout",
-        nested: None,
-        flags: &["-p", "--patch"],
-        message: "patch mode is not supported for checkout",
-        hints: &[
-            "see D15 in docs/development/commands/_compatibility.md",
-            "use 'libra checkout <pathspec>' or 'libra restore <pathspec>'",
-        ],
-        docs_anchor: "D15",
-    },
-    DeclinedInteractiveFlag {
-        command: "checkout",
-        nested: None,
-        flags: &["--no-auto-advance"],
-        message: "the option '--no-auto-advance' requires '--patch'",
-        hints: &[
-            "patch mode is not supported for checkout (D15)",
-            "use 'libra checkout <pathspec>' or 'libra restore <pathspec>'",
-        ],
-        docs_anchor: "D15",
-    },
-    DeclinedInteractiveFlag {
-        command: "checkout",
-        nested: None,
-        flags: &["--auto-advance"],
-        message: "the option '--auto-advance' requires '--patch'",
-        hints: &[
-            "patch mode is not supported for checkout (D15)",
-            "use 'libra checkout <pathspec>' or 'libra restore <pathspec>'",
         ],
         docs_anchor: "D15",
     },
@@ -3393,17 +6043,6 @@ pub const DECLINED_INTERACTIVE_FLAGS: &[DeclinedInteractiveFlag] = &[
         ],
         docs_anchor: "D15",
     },
-    DeclinedInteractiveFlag {
-        command: "rebase",
-        nested: None,
-        flags: &["-r", "--rebase-merges"],
-        message: "rebase --rebase-merges is not supported",
-        hints: &[
-            "see D16 in docs/development/commands/_compatibility.md",
-            "linear history can use 'libra rebase -i'",
-        ],
-        docs_anchor: "D16",
-    },
 ];
 
 fn clap_invalid_arg(err: &clap::Error) -> Option<String> {
@@ -3434,6 +6073,65 @@ fn invocation_command_chain(argv: &[std::ffi::OsString]) -> Option<(&str, Option
     Some((command, nested))
 }
 
+pub fn lookup_add_pathspec_from_file_conflict(argv: &[std::ffi::OsString]) -> Option<&'static str> {
+    let (index, _) = find_subcommand_index(argv)?;
+    if argv.get(index)?.to_str()? != "add" {
+        return None;
+    }
+    let rest = &argv[index + 1..];
+    let mut has_pathspec_from_file = false;
+    let mut has_interactive = false;
+    let mut has_edit = false;
+    let mut i = 0;
+    while i < rest.len() {
+        let Some(token) = rest[i].to_str() else {
+            i += 1;
+            continue;
+        };
+        if token == "--" {
+            break;
+        }
+        if token == "--pathspec-from-file" {
+            has_pathspec_from_file = true;
+            i += 2;
+            continue;
+        }
+        if token.starts_with("--pathspec-from-file=") {
+            has_pathspec_from_file = true;
+            i += 1;
+            continue;
+        }
+        if matches!(
+            token,
+            "--chmod" | "--color" | "--progress" | "--max-connections"
+        ) {
+            i += 2;
+            continue;
+        }
+        if token == "--interactive" || token == "-i" {
+            has_interactive = true;
+        } else if token == "--edit" || token == "-e" {
+            has_edit = true;
+        } else if token.starts_with('-') && !token.starts_with("--") && token.len() > 2 {
+            let short_cluster = &token[1..];
+            if short_cluster.contains('i') {
+                has_interactive = true;
+            }
+            if short_cluster.contains('e') {
+                has_edit = true;
+            }
+        }
+        i += 1;
+    }
+    if has_pathspec_from_file && has_interactive {
+        Some("options '--pathspec-from-file' and '--interactive/--patch' cannot be used together")
+    } else if has_pathspec_from_file && has_edit {
+        Some("options '--pathspec-from-file' and '--edit' cannot be used together")
+    } else {
+        None
+    }
+}
+
 pub fn lookup_declined_interactive(
     argv: &[std::ffi::OsString],
     err: &clap::Error,
@@ -3454,6 +6152,21 @@ pub fn lookup_declined_interactive(
 }
 
 fn classify_parse_error(argv: &[std::ffi::OsString], err: &clap::Error) -> CliError {
+    let rendered = err.to_string();
+    if let Some(index) = rendered.find("Could not find merge strategy '") {
+        let tail = &rendered[index..];
+        let message = tail
+            .split_once('\'')
+            .and_then(|(_, rest)| rest.split_once('\''))
+            .map(|(name, _)| format!("Could not find merge strategy '{name}'."))
+            .unwrap_or_else(|| "Could not find merge strategy.".to_string());
+        return CliError::command_usage(message)
+            .with_stable_code(utils::error::StableErrorCode::CliInvalidArguments)
+            .with_exit_code(1);
+    }
+    if let Some(message) = lookup_add_pathspec_from_file_conflict(argv) {
+        return CliError::command_usage(message);
+    }
     if let Some(entry) = lookup_declined_interactive(argv, err) {
         let mut cli_error = CliError::failure(entry.message)
             .with_stable_code(utils::error::StableErrorCode::Unsupported);
@@ -3463,6 +6176,14 @@ fn classify_parse_error(argv: &[std::ffi::OsString], err: &clap::Error) -> CliEr
         return cli_error;
     }
     if let Some(cmd) = is_top_level_unknown_command(argv, err) {
+        if let Some(entry) = lookup_declined_top_level_command(&cmd) {
+            let mut cli_error = CliError::failure(entry.message)
+                .with_stable_code(utils::error::StableErrorCode::Unsupported);
+            for hint in entry.hints {
+                cli_error = cli_error.with_hint(*hint);
+            }
+            return cli_error;
+        }
         let mut hints = top_level_unknown_command_hints(err);
         if cmd == "code" {
             hints.push(
@@ -3490,7 +6211,10 @@ fn classify_parse_error(argv: &[std::ffi::OsString], err: &clap::Error) -> CliEr
         return cli_error;
     }
 
+    let protected_values = collect_protected_override_values(argv);
     let (message, usage, mut hints) = parse_error_components(err);
+    let message = redact_protected_values(message, &protected_values);
+    let usage = usage.map(|u| redact_protected_values(u, &protected_values));
     hints.extend(crate::utils::error::removed_code_web_alias_hints(argv));
     let mut cli_error = if find_subcommand_index(argv).is_some() {
         match err.kind() {
@@ -3505,7 +6229,7 @@ fn classify_parse_error(argv: &[std::ffi::OsString], err: &clap::Error) -> CliEr
         cli_error = cli_error.with_usage(usage);
     }
     for hint in hints {
-        cli_error = cli_error.with_hint(hint);
+        cli_error = cli_error.with_hint(redact_protected_values(hint, &protected_values));
     }
 
     cli_error
@@ -3603,6 +6327,7 @@ fn run_auto_upgrade_check_hook() {
 ///   function returns a `CliError::failure` with stable code `WarningEmitted` even
 ///   though the underlying command succeeded.
 pub async fn parse_async(args: Option<&[&str]>) -> CliResult<()> {
+    command::ensure_lazy_fetch_port_registered();
     // `args_os`, not `args`: `env::args()` PANICS on an argument that is not
     // valid UTF-8, and a pathspec naming a file whose name is not UTF-8 is an
     // ordinary thing to type on Unix. The argv pipeline therefore carries
@@ -3621,7 +6346,9 @@ pub async fn parse_async(args: Option<&[&str]>) -> CliResult<()> {
     // The RAW argv, not a filtered view: the probe is recognised by POSITION
     // (argv[1]), and dropping a token before it would shift that position.
     if let Some(probe) = command::upgrade::parse_probe_argv(&argv) {
-        return command::upgrade::run_probe(probe);
+        return crate::internal::config::with_cli_config_override_lease_sync(None, || {
+            command::upgrade::run_probe(probe)
+        });
     }
     // Detached auto-upgrade worker (§A.8): recognized at the very front too,
     // before clap, repo preflight, schema migration, or any background task.
@@ -3630,7 +6357,11 @@ pub async fn parse_async(args: Option<&[&str]>) -> CliResult<()> {
     if argv.get(1).and_then(|arg| arg.to_str())
         == Some(crate::internal::upgrade::orchestrator::BACKGROUND_UPGRADE_TOKEN)
     {
-        return crate::internal::upgrade::orchestrator::run_background_upgrade_worker().await;
+        return crate::internal::config::with_cli_config_override_lease(
+            None,
+            crate::internal::upgrade::orchestrator::run_background_upgrade_worker(),
+        )
+        .await;
     }
     if argv.get(1).and_then(|arg| arg.to_str())
         == Some(crate::internal::ai::capture::worker::WORKER_ARG)
@@ -3640,7 +6371,11 @@ pub async fn parse_async(args: Option<&[&str]>) -> CliResult<()> {
                 "capture recovery worker does not accept arguments".to_string(),
             ));
         }
-        return command::agent::run_capture_recovery_worker().await;
+        return crate::internal::config::with_cli_config_override_lease(
+            None,
+            command::agent::run_capture_recovery_worker(),
+        )
+        .await;
     }
     if argv.get(1).and_then(|arg| arg.to_str())
         == Some(crate::internal::ai::capture::spool::DRAIN_ARG)
@@ -3650,15 +6385,71 @@ pub async fn parse_async(args: Option<&[&str]>) -> CliResult<()> {
                 "capture spool drain does not accept arguments".to_string(),
             ));
         }
-        return crate::internal::ai::capture::drain::run_from_repository(
-            crate::command::hooks::spool_replay_provider,
+        return crate::internal::config::with_cli_config_override_lease(
+            None,
+            crate::internal::ai::capture::drain::run_from_repository(
+                crate::command::hooks::spool_replay_provider,
+            ),
         )
+        .await
+        .map_err(|error| {
+            if error
+                .chain()
+                .any(|cause| cause.is::<crate::internal::ai::capture::drain::CaptureDatabaseBusy>())
+            {
+                CliError::fatal(
+                    crate::internal::ai::capture::drain::CaptureDatabaseBusy.to_string(),
+                )
+                .with_stable_code(crate::utils::error::StableErrorCode::CaptureDatabaseBusy)
+            } else if error.chain().any(|cause| {
+                cause.is::<crate::internal::ai::capture::drain::CaptureSchemaTooNew>()
+            }) {
+                CliError::fatal(
+                    crate::internal::ai::capture::drain::CaptureSchemaTooNew.to_string(),
+                )
+                .with_stable_code(crate::utils::error::StableErrorCode::CaptureSchemaTooNew)
+            } else if let Some(class) =
+                crate::internal::ai::capture::scope_binding::active_repository_failure_class(
+                    &error,
+                )
+            {
+                // The repository database is refused exactly as the hooks
+                // refused it before they queued: path-free, stable code.
+                crate::command::hooks::active_repository_failure_error(
+                    class,
+                    "capture spool drain failed",
+                )
+            } else if let Some(quarantined) = error
+                .downcast_ref::<crate::internal::ai::capture::drain::CaptureEventsQuarantined>()
+            {
+                CliError::fatal(format!("capture spool drain: {quarantined}"))
+            } else {
+                CliError::fatal(
+                    "capture spool drain could not store queued events; queued events stay in place, run `libra agent doctor`".to_string(),
+                )
+            }
+        });
+    }
+    if argv.get(1).and_then(|arg| arg.to_str())
+        == Some(crate::internal::ai::capture::spool::QUEUE_DRAIN_ARG)
+    {
+        if argv.len() != 2 {
+            return Err(CliError::fatal(
+                "capture queue drain does not accept arguments".to_string(),
+            ));
+        }
+        #[cfg(feature = "storage-redb")]
+        {
+            return crate::internal::config::with_cli_config_override_lease(
+                None,
+                crate::internal::ai::capture::drain::run_queue_from_repository(),
+            )
             .await
+            .map(|_| ())
             .map_err(|error| {
-                if error
-                    .chain()
-                    .any(|cause| cause.is::<crate::internal::ai::capture::drain::CaptureDatabaseBusy>())
-                {
+                if error.chain().any(|cause| {
+                    cause.is::<crate::internal::ai::capture::drain::CaptureDatabaseBusy>()
+                }) {
                     CliError::fatal(
                         crate::internal::ai::capture::drain::CaptureDatabaseBusy.to_string(),
                     )
@@ -3670,33 +6461,46 @@ pub async fn parse_async(args: Option<&[&str]>) -> CliResult<()> {
                         crate::internal::ai::capture::drain::CaptureSchemaTooNew.to_string(),
                     )
                     .with_stable_code(crate::utils::error::StableErrorCode::CaptureSchemaTooNew)
+                } else if let Some(storage_err) =
+                    error.downcast_ref::<crate::storage::StorageBackendError>()
+                {
+                    CliError::fatal(storage_err.to_string())
+                        .with_stable_code(storage_err.stable_error_code())
                 } else if let Some(class) =
                     crate::internal::ai::capture::scope_binding::active_repository_failure_class(
                         &error,
                     )
                 {
-                    // The repository database is refused exactly as the hooks
-                    // refused it before they queued: path-free, stable code.
                     crate::command::hooks::active_repository_failure_error(
                         class,
-                        "capture spool drain failed",
+                        "capture queue drain failed",
                     )
-                } else if let Some(quarantined) = error
-                    .downcast_ref::<crate::internal::ai::capture::drain::CaptureEventsQuarantined>()
-                {
-                    CliError::fatal(format!("capture spool drain: {quarantined}"))
                 } else {
                     CliError::fatal(
-                        "capture spool drain could not store queued events; queued events stay in place, run `libra agent doctor`".to_string(),
+                        "capture queue drain could not store queued events; queued events stay in place, run `libra agent doctor`".to_string(),
                     )
                 }
             });
+        }
+        #[cfg(not(feature = "storage-redb"))]
+        {
+            return Err(crate::storage::StorageBackendError::UnsupportedBackend {
+                requested: "redb".to_string(),
+                detail: "this Libra binary was compiled without `storage-redb`".to_string(),
+            }
+            .into_cli_error());
+        }
     }
     // MCP read worker (MC-29): before clap, schema migration, object-index
     // repair, and the auto-upgrade check. It only reads one server-built
     // request and writes one result.
     if crate::internal::ai::mcp_server::exec::is_read_worker_argv(&argv) {
-        return crate::internal::ai::mcp_server::exec::run_read_worker().await;
+        command::agent::bridge_adapter::ensure_bridge_vcs_port_registered();
+        return crate::internal::config::with_cli_config_override_lease(
+            None,
+            crate::internal::ai::mcp_server::exec::run_read_worker(),
+        )
+        .await;
     }
     let _invocation_guard = CLI_INVOCATION_LOCK.lock().await;
     // Keep the large dispatcher out of the generic task-local wrapper's state
@@ -3726,19 +6530,15 @@ fn utf8_argv_view(argv: &[std::ffi::OsString]) -> Vec<String> {
 ///
 /// Only the selected `code` subcommand is scanned, and tokens after `--` are
 /// ignored so pathspecs like `libra add code -- -control` stay valid.
-fn reject_unsupported_single_dash_control(utf8_argv: &[String]) -> CliResult<()> {
-    let os_argv: Vec<std::ffi::OsString> = utf8_argv
-        .iter()
-        .map(|s| std::ffi::OsString::from(s.as_str()))
-        .collect();
-    let Some((index, after_separator)) = find_subcommand_index(&os_argv) else {
+fn reject_unsupported_single_dash_control(argv: &[std::ffi::OsString]) -> CliResult<()> {
+    let Some((index, after_separator)) = find_subcommand_index(argv) else {
         return Ok(());
     };
     // Tokens after a top-level `--` are pathspecs, not the `code` subcommand.
     if after_separator {
         return Ok(());
     }
-    let Some(token) = utf8_argv.get(index).map(String::as_str) else {
+    let Some(token) = argv.get(index).and_then(|arg| arg.to_str()) else {
         return Ok(());
     };
     let cli = <Cli as clap::CommandFactory>::command();
@@ -3753,14 +6553,14 @@ fn reject_unsupported_single_dash_control(utf8_argv: &[String]) -> CliResult<()>
     if !is_code {
         return Ok(());
     }
-    let after_code = &utf8_argv[index + 1..];
+    let after_code = &argv[index + 1..];
     let end = after_code
         .iter()
-        .position(|arg| arg.as_str() == "--")
+        .position(|arg| arg.to_str() == Some("--"))
         .unwrap_or(after_code.len());
     if after_code[..end]
         .iter()
-        .any(|arg| arg.as_str() == "-control")
+        .any(|arg| arg.to_str() == Some("-control"))
     {
         return Err(CliError::command_usage(
             "single-dash `-control` is unsupported; use `libra code --control stdio` for the JSON-RPC automation client (or `--control observe|write` for launch modes)",
@@ -3769,7 +6569,798 @@ fn reject_unsupported_single_dash_control(utf8_argv: &[String]) -> CliResult<()>
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LegacyConfigOptionArity {
+    Zero,
+    One,
+}
+
+/// Summary of a raw (pre-normalization) legacy `config`/`cfg` invocation for
+/// `command::config::check_upgrade_raw_argv` (ADR-CG-01).
+#[derive(Debug, Default)]
+pub(crate) struct LegacyConfigRawInspection {
+    pub(crate) first_positional: Option<String>,
+    pub(crate) has_second_positional: bool,
+    pub(crate) has_file_or_blob: bool,
+    pub(crate) has_default: bool,
+    pub(crate) has_replace_all: bool,
+    pub(crate) has_list_or_import: bool,
+    pub(crate) has_get_or_unset_before_key: bool,
+    pub(crate) has_post_key_action_flag: bool,
+    pub(crate) action_flag_count: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct LegacyConfigScanState {
+    key_idx: usize,
+    has_explicit_read: bool,
+    has_unset: bool,
+    has_other_action: bool,
+    has_default_before: bool,
+}
+
+fn legacy_clap_option_arity(
+    cmd: &clap::Command,
+    root_cmd: &clap::Command,
+    token: &str,
+) -> Option<LegacyConfigOptionArity> {
+    if !token.starts_with('-') || token == "-" || token == "--" {
+        return None;
+    }
+    let find_long = |name: &str| {
+        cmd.get_arguments()
+            .chain(root_cmd.get_arguments().filter(|arg| arg.is_global_set()))
+            .find(|arg| {
+                arg.get_long() == Some(name)
+                    || arg
+                        .get_all_aliases()
+                        .is_some_and(|aliases| aliases.contains(&name))
+            })
+    };
+    let find_short = |ch: char| {
+        cmd.get_arguments()
+            .chain(root_cmd.get_arguments().filter(|arg| arg.is_global_set()))
+            .find(|arg| {
+                arg.get_short() == Some(ch)
+                    || arg
+                        .get_all_short_aliases()
+                        .is_some_and(|aliases| aliases.contains(&ch))
+            })
+    };
+
+    if let Some(long_body) = token.strip_prefix("--") {
+        let (name, has_eq) = match long_body.split_once('=') {
+            Some((n, _)) => (n, true),
+            None => (long_body, false),
+        };
+        if matches!(name, "help" | "version") {
+            return Some(LegacyConfigOptionArity::Zero);
+        }
+        let arg = find_long(name)?;
+        if !arg.get_action().takes_values() || has_eq || arg.is_require_equals_set() {
+            return Some(LegacyConfigOptionArity::Zero);
+        }
+        return Some(LegacyConfigOptionArity::One);
+    }
+
+    let short_body = &token[1..];
+    let mut chars = short_body.chars();
+    let first = chars.next()?;
+    if matches!(first, 'h' | 'V') && short_body.len() == first.len_utf8() {
+        return Some(LegacyConfigOptionArity::Zero);
+    }
+    let arg = find_short(first)?;
+    if arg.get_action().takes_values() {
+        if short_body.len() > first.len_utf8() || arg.is_require_equals_set() {
+            return Some(LegacyConfigOptionArity::Zero);
+        }
+        return Some(LegacyConfigOptionArity::One);
+    }
+    // Validate any remaining chars in a clustered short flag (e.g. `-lz`).
+    let mut remaining = &short_body[first.len_utf8()..];
+    while let Some(ch) = remaining.chars().next() {
+        let next_arg = find_short(ch)?;
+        remaining = &remaining[ch.len_utf8()..];
+        if next_arg.get_action().takes_values() {
+            if !remaining.is_empty() || next_arg.is_require_equals_set() {
+                return Some(LegacyConfigOptionArity::Zero);
+            }
+            return Some(LegacyConfigOptionArity::One);
+        }
+    }
+    Some(LegacyConfigOptionArity::Zero)
+}
+
+fn is_legacy_config_explicit_subcommand(config_cmd: &clap::Command, token: &str) -> bool {
+    if token == "help" {
+        return true;
+    }
+    config_cmd
+        .get_subcommands()
+        .any(|sub| sub.get_name() == token || sub.get_all_aliases().any(|alias| alias == token))
+}
+
+fn legacy_default_option_arity(token: &str) -> Option<LegacyConfigOptionArity> {
+    if token == "-d" || token == "--default" {
+        Some(LegacyConfigOptionArity::One)
+    } else if token.starts_with("--default=") || (token.starts_with("-d") && token.len() > 2) {
+        Some(LegacyConfigOptionArity::Zero)
+    } else {
+        None
+    }
+}
+
+fn legacy_config_action_kind(token: &str) -> Option<&'static str> {
+    match token {
+        "--get" => Some("get"),
+        "--get-all" => Some("get-all"),
+        "--get-regexp" => Some("get-regexp"),
+        "--unset" => Some("unset"),
+        "--unset-all" => Some("unset-all"),
+        "--add" => Some("add"),
+        "--replace-all" => Some("replace-all"),
+        "--list" | "-l" => Some("list"),
+        "--import" => Some("import"),
+        "--edit" | "-e" => Some("edit"),
+        "--remove-section" => Some("remove-section"),
+        "--rename-section" => Some("rename-section"),
+        _ => None,
+    }
+}
+
+/// Allowed read formatting / type / scope / global output modifiers after
+/// `<key> --default <val>` (ADR-CG-01). Action flags (`--get`, `--unset`, ...)
+/// and non-read options (`--file`, `-f`, `--blob`, ...) are intentionally
+/// excluded so they remain isolated behind `--`.
+fn post_default_read_modifier_arity(token: &str) -> Option<LegacyConfigOptionArity> {
+    match token {
+        "--show-origin" | "--show-scope" | "-z" | "--null" | "--bool" | "--int" | "--path"
+        | "--expiry-date" | "--bool-or-int" | "--bool-or-str" | "--local" | "--global"
+        | "--system" | "--json" | "-J" | "--machine" | "--no-pager" => {
+            Some(LegacyConfigOptionArity::Zero)
+        }
+        "--type" => Some(LegacyConfigOptionArity::One),
+        _ if token.starts_with("--type=") || token.starts_with("--json=") => {
+            Some(LegacyConfigOptionArity::Zero)
+        }
+        _ => None,
+    }
+}
+
+/// Allowed trailing read modifiers after `<key>` when an explicit read action
+/// (`--get`, `--get-all`, `--get-regexp`) appeared before `<key>`.
+fn post_explicit_read_modifier_arity(token: &str) -> Option<LegacyConfigOptionArity> {
+    if let Some(arity) = legacy_default_option_arity(token) {
+        return Some(arity);
+    }
+    if let Some(arity) = post_default_read_modifier_arity(token) {
+        return Some(arity);
+    }
+    match token {
+        "--name-only" | "--fixed-value" | "--worktree" => Some(LegacyConfigOptionArity::Zero),
+        _ => None,
+    }
+}
+
+fn post_unset_modifier_arity(token: &str) -> Option<LegacyConfigOptionArity> {
+    match token {
+        "--fixed-value" | "--local" | "--global" | "--system" | "--worktree" | "--json" | "-J"
+        | "--machine" | "--no-pager" => Some(LegacyConfigOptionArity::Zero),
+        _ if token.starts_with("--json=") => Some(LegacyConfigOptionArity::Zero),
+        _ => None,
+    }
+}
+
+fn find_config_subcommand_start(
+    argv: &[std::ffi::OsString],
+    root_cmd: &clap::Command,
+) -> Option<usize> {
+    let mut i = 1usize;
+    while i < argv.len() {
+        let Some(tok) = argv[i].to_str() else {
+            if is_joined_non_utf8_root_option(root_cmd, &argv[i]) {
+                i += 1;
+                continue;
+            }
+            return None;
+        };
+        if tok == "--" {
+            return None;
+        }
+        if tok.starts_with('-') && tok != "-" {
+            match legacy_clap_option_arity(root_cmd, root_cmd, tok)? {
+                LegacyConfigOptionArity::Zero => i += 1,
+                LegacyConfigOptionArity::One => i += 2,
+            }
+            continue;
+        }
+        if tok == "config" || tok == "cfg" {
+            return Some(i + 1);
+        }
+        return None;
+    }
+    None
+}
+
+fn scan_legacy_config_key(
+    argv: &[std::ffi::OsString],
+    root_cmd: &clap::Command,
+) -> Option<LegacyConfigScanState> {
+    let start = find_config_subcommand_start(argv, root_cmd)?;
+    let config_cmd = root_cmd.find_subcommand("config")?;
+
+    let mut i = start;
+    let mut has_explicit_read = false;
+    let mut has_unset = false;
+    let mut has_other_action = false;
+    let mut has_default_before = false;
+
+    while i < argv.len() {
+        let Some(tok) = argv[i].to_str() else {
+            return Some(LegacyConfigScanState {
+                key_idx: i,
+                has_explicit_read,
+                has_unset,
+                has_other_action,
+                has_default_before,
+            });
+        };
+        if tok == "--" {
+            // Caller already provided an explicit `--` delimiter before `<key>`.
+            return None;
+        }
+        if tok.starts_with('-') && tok != "-" {
+            let arity = legacy_clap_option_arity(config_cmd, root_cmd, tok)?;
+            if legacy_default_option_arity(tok).is_some() {
+                has_default_before = true;
+            }
+            match legacy_config_action_kind(tok) {
+                Some("get" | "get-all" | "get-regexp") => has_explicit_read = true,
+                Some("unset" | "unset-all") => has_unset = true,
+                Some(_) => has_other_action = true,
+                None => {}
+            }
+            i += match arity {
+                LegacyConfigOptionArity::Zero => 1,
+                LegacyConfigOptionArity::One => 2,
+            };
+            continue;
+        }
+        if !has_explicit_read
+            && !has_unset
+            && !has_other_action
+            && is_legacy_config_explicit_subcommand(config_cmd, tok)
+        {
+            return None;
+        }
+        return Some(LegacyConfigScanState {
+            key_idx: i,
+            has_explicit_read,
+            has_unset,
+            has_other_action,
+            has_default_before,
+        });
+    }
+    None
+}
+
+/// Inspect a raw pre-normalization argv slice for `command::config::check_upgrade_raw_argv`
+/// using the compiled `Cli` / `ConfigArgs` clap metadata (ADR-CG-01).
+pub(crate) fn inspect_legacy_config_raw_argv(
+    raw_argv: &[std::ffi::OsString],
+) -> Option<LegacyConfigRawInspection> {
+    let root_cmd = build_cli_command();
+    let start = find_config_subcommand_start(raw_argv, &root_cmd)?;
+    let config_cmd = root_cmd.find_subcommand("config")?;
+
+    let mut info = LegacyConfigRawInspection::default();
+    let mut i = start;
+    let mut seen_dashdash = false;
+    let mut has_any_action_before = false;
+
+    while i < raw_argv.len() {
+        let tok_opt = raw_argv[i].to_str();
+        if !seen_dashdash && tok_opt == Some("--") {
+            seen_dashdash = true;
+            i += 1;
+            continue;
+        }
+        if !seen_dashdash
+            && info.first_positional.is_none()
+            && let Some(tok) = tok_opt
+            && tok.starts_with('-')
+            && tok != "-"
+        {
+            let arity = legacy_clap_option_arity(config_cmd, &root_cmd, tok)?;
+            if tok == "--file"
+                || tok == "-f"
+                || tok.starts_with("--file=")
+                || (tok.starts_with("-f") && tok.len() > 2)
+                || tok == "--blob"
+                || tok.starts_with("--blob=")
+            {
+                info.has_file_or_blob = true;
+            }
+            if legacy_default_option_arity(tok).is_some() {
+                info.has_default = true;
+            }
+            match legacy_config_action_kind(tok) {
+                Some("get" | "get-all" | "unset" | "unset-all") => {
+                    info.action_flag_count += 1;
+                    info.has_get_or_unset_before_key = true;
+                    has_any_action_before = true;
+                }
+                Some("replace-all") => {
+                    info.has_replace_all = true;
+                    has_any_action_before = true;
+                }
+                Some("list" | "import") => {
+                    info.has_list_or_import = true;
+                    info.action_flag_count += 1;
+                    has_any_action_before = true;
+                }
+                Some(_) => {
+                    info.action_flag_count += 1;
+                    has_any_action_before = true;
+                }
+                None => {}
+            }
+            i += match arity {
+                LegacyConfigOptionArity::Zero => 1,
+                LegacyConfigOptionArity::One => 2,
+            };
+            continue;
+        }
+
+        if info.first_positional.is_none() {
+            let tok = tok_opt?;
+            if !seen_dashdash
+                && !has_any_action_before
+                && is_legacy_config_explicit_subcommand(config_cmd, tok)
+            {
+                return None;
+            }
+            info.first_positional = Some(tok.to_string());
+            i += 1;
+            continue;
+        }
+
+        // Tokens after the first positional operand (only relevant when first_positional
+        // targets `upgrade.*`).
+        if !seen_dashdash && let Some(tok) = tok_opt {
+            if legacy_default_option_arity(tok).is_some() {
+                info.has_default = true;
+                i += match legacy_default_option_arity(tok) {
+                    Some(LegacyConfigOptionArity::One) => 2,
+                    _ => 1,
+                };
+                continue;
+            }
+            if legacy_config_action_kind(tok).is_some() {
+                info.has_post_key_action_flag = true;
+                i += 1;
+                continue;
+            }
+            if tok == "--file"
+                || tok == "-f"
+                || tok.starts_with("--file=")
+                || (tok.starts_with("-f") && tok.len() > 2)
+                || tok == "--blob"
+                || tok.starts_with("--blob=")
+            {
+                info.has_file_or_blob = true;
+                i += match legacy_clap_option_arity(config_cmd, &root_cmd, tok) {
+                    Some(LegacyConfigOptionArity::One) => 2,
+                    _ => 1,
+                };
+                continue;
+            }
+        }
+        info.has_second_positional = true;
+        i += 1;
+    }
+
+    Some(info)
+}
+
+/// Conservatively normalize legacy `config`/`cfg` argv before `Cli::try_parse_from`
+/// (ADR-CG-01):
+/// - Preserves `-d`/`--default`/`--default=<v>`/`-d<v>` immediately after `<key>`
+///   (and allowed read modifiers thereafter) without inserting `--` before them.
+/// - Isolates hyphen-prefixed values / flag-like values / negative value-patterns
+///   after `<key>` behind `--` so clap treats them as positional operands.
+/// - Leaves explicit subcommands, already-delimited argv, unknown pre-key flags,
+///   and all other commands completely unchanged.
+fn normalize_legacy_config_argv(
+    argv: Vec<std::ffi::OsString>,
+    root_cmd: &clap::Command,
+) -> Vec<std::ffi::OsString> {
+    let Some(state) = scan_legacy_config_key(&argv, root_cmd) else {
+        return argv;
+    };
+    let after_key = state.key_idx + 1;
+    if after_key >= argv.len() || argv[after_key] == "--" {
+        return argv;
+    }
+
+    // Mode 1: Bare legacy (`config <key> ...` with no action flag before `<key>`).
+    if !state.has_explicit_read && !state.has_unset && !state.has_other_action {
+        if !state.has_default_before
+            && let Some(first_after) = argv[after_key].to_str()
+            && let Some(def_arity) = legacy_default_option_arity(first_after)
+        {
+            let mut out = Vec::with_capacity(argv.len() + 1);
+            out.extend_from_slice(&argv[..=state.key_idx]);
+            let mut j = after_key;
+            match def_arity {
+                LegacyConfigOptionArity::Zero => {
+                    out.push(argv[j].clone());
+                    j += 1;
+                }
+                LegacyConfigOptionArity::One => {
+                    out.push(argv[j].clone());
+                    j += 1;
+                    if j < argv.len() {
+                        out.push(argv[j].clone());
+                        j += 1;
+                    }
+                }
+            }
+            while j < argv.len() {
+                let Some(tok) = argv[j].to_str() else {
+                    out.extend_from_slice(&argv[j..]);
+                    return out;
+                };
+                if tok == "--" {
+                    out.extend_from_slice(&argv[j..]);
+                    return out;
+                }
+                if let Some(mod_arity) = post_default_read_modifier_arity(tok) {
+                    out.push(argv[j].clone());
+                    j += 1;
+                    if mod_arity == LegacyConfigOptionArity::One && j < argv.len() {
+                        out.push(argv[j].clone());
+                        j += 1;
+                    }
+                    continue;
+                }
+                // Any non-allowed flag or extra operand after `<key> --default <val>`
+                // is isolated behind `--` so action/file flags never execute as options.
+                out.push(std::ffi::OsString::from("--"));
+                out.extend_from_slice(&argv[j..]);
+                return out;
+            }
+            return out;
+        }
+
+        // First token after `<key>` is NOT a default option: isolate hyphen-prefixed
+        // values / flag-like values immediately after `<key>` behind `--`.
+        let needs_delimiter = argv[after_key..].iter().any(|arg| {
+            arg.to_str()
+                .is_some_and(|tok| tok.starts_with('-') && tok != "-" && tok != "--")
+        });
+        if needs_delimiter {
+            let mut out = Vec::with_capacity(argv.len() + 1);
+            out.extend_from_slice(&argv[..=state.key_idx]);
+            out.push(std::ffi::OsString::from("--"));
+            out.extend_from_slice(&argv[after_key..]);
+            return out;
+        }
+        return argv;
+    }
+
+    // Mode 2: Explicit read action (`--get`, `--get-all`, `--get-regexp`).
+    if state.has_explicit_read {
+        let mut out = Vec::with_capacity(argv.len() + 1);
+        out.extend_from_slice(&argv[..=state.key_idx]);
+        let mut j = after_key;
+        while j < argv.len() {
+            let Some(tok) = argv[j].to_str() else {
+                out.push(argv[j].clone());
+                j += 1;
+                continue;
+            };
+            if tok == "--" {
+                out.extend_from_slice(&argv[j..]);
+                return out;
+            }
+            if let Some(arity) = post_explicit_read_modifier_arity(tok) {
+                out.push(argv[j].clone());
+                j += 1;
+                if arity == LegacyConfigOptionArity::One && j < argv.len() {
+                    out.push(argv[j].clone());
+                    j += 1;
+                }
+                continue;
+            }
+            if tok.starts_with('-') && tok != "-" {
+                out.push(std::ffi::OsString::from("--"));
+                out.extend_from_slice(&argv[j..]);
+                return out;
+            }
+            out.push(argv[j].clone());
+            j += 1;
+        }
+        return out;
+    }
+
+    // Mode 3: Explicit unset (`--unset`, `--unset-all`).
+    if state.has_unset {
+        let mut out = Vec::with_capacity(argv.len() + 1);
+        out.extend_from_slice(&argv[..=state.key_idx]);
+        let mut j = after_key;
+        while j < argv.len() {
+            let Some(tok) = argv[j].to_str() else {
+                out.push(argv[j].clone());
+                j += 1;
+                continue;
+            };
+            if tok == "--" {
+                out.extend_from_slice(&argv[j..]);
+                return out;
+            }
+            if post_unset_modifier_arity(tok).is_some() {
+                out.push(argv[j].clone());
+                j += 1;
+                continue;
+            }
+            if tok.starts_with('-') && tok != "-" {
+                out.push(std::ffi::OsString::from("--"));
+                out.extend_from_slice(&argv[j..]);
+                return out;
+            }
+            out.push(argv[j].clone());
+            j += 1;
+        }
+        return out;
+    }
+
+    // Mode 4: Other explicit actions (`--add`, `--replace-all`, etc.).
+    let needs_delimiter = argv[after_key..].iter().any(|arg| {
+        arg.to_str()
+            .is_some_and(|tok| tok.starts_with('-') && tok != "-" && tok != "--")
+    });
+    if needs_delimiter {
+        let mut out = Vec::with_capacity(argv.len() + 1);
+        out.extend_from_slice(&argv[..=state.key_idx]);
+        out.push(std::ffi::OsString::from("--"));
+        out.extend_from_slice(&argv[after_key..]);
+        return out;
+    }
+    argv
+}
+
+/// Prepare an already-normalized legacy `config`/`cfg` argv for `Cli::try_parse_from`
+/// (which uses `trailing_var_arg = true` on `ConfigArgs::operands`):
+/// lifts un-delimited post-key options ahead of `<key>` and places `--` before
+/// the positional operands so global flags like `--json=compact`/`--machine`/
+/// `--global`/`-z` placed as literal values are never parsed as flags, while
+/// un-delimited `-d`/`--default` and allowed read modifiers ARE parsed by clap.
+fn prepare_config_argv_for_clap(
+    argv: Vec<std::ffi::OsString>,
+    root_cmd: &clap::Command,
+) -> Vec<std::ffi::OsString> {
+    let Some(state) = scan_legacy_config_key(&argv, root_cmd) else {
+        return argv;
+    };
+    let after_key = state.key_idx + 1;
+    if after_key >= argv.len() {
+        return argv;
+    }
+
+    let mut lifted_options: Vec<std::ffi::OsString> = Vec::new();
+    let mut positionals: Vec<std::ffi::OsString> = Vec::new();
+    positionals.push(argv[state.key_idx].clone());
+
+    let mut j = after_key;
+    let mut after_dashdash = false;
+    while j < argv.len() {
+        if !after_dashdash && argv[j] == "--" {
+            after_dashdash = true;
+            j += 1;
+            continue;
+        }
+        if !after_dashdash
+            && let Some(tok) = argv[j].to_str()
+            && tok.starts_with('-')
+            && tok != "-"
+        {
+            let opt_arity = if state.has_explicit_read {
+                post_explicit_read_modifier_arity(tok)
+            } else if state.has_unset {
+                post_unset_modifier_arity(tok)
+            } else if !state.has_other_action {
+                legacy_default_option_arity(tok).or_else(|| post_default_read_modifier_arity(tok))
+            } else {
+                None
+            };
+            if let Some(arity) = opt_arity {
+                lifted_options.push(argv[j].clone());
+                j += 1;
+                if arity == LegacyConfigOptionArity::One && j < argv.len() {
+                    lifted_options.push(argv[j].clone());
+                    j += 1;
+                }
+                continue;
+            }
+        }
+        positionals.push(argv[j].clone());
+        j += 1;
+    }
+
+    if lifted_options.is_empty() && !after_dashdash {
+        return argv;
+    }
+
+    let mut out = Vec::with_capacity(argv.len() + 1);
+    out.extend_from_slice(&argv[..state.key_idx]);
+    out.extend(lifted_options);
+    out.push(std::ffi::OsString::from("--"));
+    out.extend(positionals);
+    out
+}
+
+#[cfg(debug_assertions)]
+async fn maybe_execute_in_scope_cli_override_hook() -> CliResult<bool> {
+    let Some(hook) = active_cli_override_lifecycle_hook() else {
+        return Ok(false);
+    };
+    match hook {
+        CliOverrideLifecycleHook::PanicInScope => {
+            if crate::internal::config::current_cli_config_overrides().is_none() {
+                return Err(CliError::fatal(
+                    "expected active cli config override scope before test panic",
+                ));
+            }
+            panic!("CO-13 test panic inside cli config override scope");
+        }
+        CliOverrideLifecycleHook::CancelAndSubsequentRead => {
+            let control = CLI_OVERRIDE_HOOK_CONTROL
+                .lock()
+                .ok()
+                .and_then(|slot| slot.clone());
+            let Some(control) = control else {
+                return Ok(false);
+            };
+            let active = crate::internal::config::read_cascaded_config_value_strict(
+                crate::internal::config::LocalIdentityTarget::CurrentRepo,
+                "status.branch",
+            )
+            .await
+            .map_err(|e| CliError::fatal(format!("failed reading active override: {e}")))?
+            .unwrap_or_else(|| String::from("<none>"));
+            if let Ok(mut tx_slot) = control.ready_tx.lock()
+                && let Some(tx) = tx_slot.take()
+            {
+                let _ = tx.send(active);
+            }
+            std::future::pending::<()>().await;
+            Ok(true)
+        }
+        CliOverrideLifecycleHook::DetachedRevoke
+        | CliOverrideLifecycleHook::WorkerJoin
+        | CliOverrideLifecycleHook::CopiedCancel
+        | CliOverrideLifecycleHook::CopiedNoWriteNoOutput => {
+            let control = CLI_OVERRIDE_HOOK_CONTROL
+                .lock()
+                .ok()
+                .and_then(|slot| slot.clone());
+            let Some(control) = control else {
+                return Ok(false);
+            };
+            let probe_key: &'static str = match hook {
+                CliOverrideLifecycleHook::DetachedRevoke => "custom.worker20",
+                CliOverrideLifecycleHook::WorkerJoin => "custom.join20",
+                CliOverrideLifecycleHook::CopiedCancel => "custom.copied34",
+                CliOverrideLifecycleHook::CopiedNoWriteNoOutput => "custom.copied34out",
+                CliOverrideLifecycleHook::PanicInScope
+                | CliOverrideLifecycleHook::CancelAndSubsequentRead => return Ok(false),
+            };
+            let wait_for_cancel = matches!(
+                hook,
+                CliOverrideLifecycleHook::CopiedCancel
+                    | CliOverrideLifecycleHook::CopiedNoWriteNoOutput
+            );
+            let sink_path =
+                std::env::var_os("LIBRA_TEST_WORKER_SINK").map(std::path::PathBuf::from);
+            let (worker_ready_tx, worker_ready_rx) = tokio::sync::oneshot::channel::<()>();
+            let worker_handle =
+                crate::internal::config::spawn_with_cli_config_override_lease(async move {
+                    let lease = crate::internal::config::capture_cli_config_override_lease();
+                    let copied: Option<String> =
+                        crate::internal::config::current_cli_config_override_last(probe_key)
+                            .map(|entry| entry.value);
+                    let observed_before = copied
+                        .as_deref()
+                        .filter(|v| !v.is_empty())
+                        .map(|_| String::from("materialized"));
+                    let _ = worker_ready_tx.send(());
+                    if let Some(ref active_lease) = lease {
+                        active_lease.revoked().await;
+                    }
+                    let post_revoke_ran = lease
+                        .as_ref()
+                        .and_then(|active_lease| {
+                            active_lease.run_if_active(|| {
+                                if let Some(ref val) = copied {
+                                    if let Some(ref path) = sink_path {
+                                        let _ = std::fs::write(path, val);
+                                    }
+                                    println!("{val}");
+                                }
+                            })
+                        })
+                        .is_some();
+                    drop(copied);
+                    let observed_after =
+                        crate::internal::config::current_cli_config_override_last(probe_key)
+                            .map(|entry| entry.value);
+                    HookWorkerOutcome {
+                        observed_before,
+                        observed_after,
+                        post_revoke_ran,
+                    }
+                });
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), worker_ready_rx).await;
+            if let Ok(mut tx_slot) = control.worker_tx.lock()
+                && let Some(tx) = tx_slot.take()
+            {
+                let _ = tx.send(worker_handle);
+            }
+            if let Ok(mut tx_slot) = control.ready_tx.lock()
+                && let Some(tx) = tx_slot.take()
+            {
+                let _ = tx.send(String::from("worker_ready"));
+            }
+            if wait_for_cancel {
+                std::future::pending::<()>().await;
+            }
+            Ok(true)
+        }
+    }
+}
+
 async fn parse_async_scoped(argv: Vec<std::ffi::OsString>) -> CliResult<()> {
+    let trace2_session = std::sync::Arc::new(utils::trace2::Trace2Session::from_env());
+    trace2_session.emit_version();
+    trace2_session.emit_start(&argv);
+    let result = utils::trace2::with_session(
+        trace2_session.clone(),
+        Box::pin(parse_async_scoped_inner(argv, trace2_session.clone())),
+    )
+    .await;
+    let exit_code = match &result {
+        Ok(()) => 0,
+        Err(err) => err.exit_code(),
+    };
+    trace2_session.emit_exit(exit_code);
+    result
+}
+
+async fn parse_async_scoped_inner(
+    argv: Vec<std::ffi::OsString>,
+    trace2_session: std::sync::Arc<utils::trace2::Trace2Session>,
+) -> CliResult<()> {
+    // Reset per-invocation warnings before early rejection so stale warnings
+    // from prior in-process calls can never surface on protected-key errors
+    // (ADR-CFG-05, CO-15).
+    utils::output::reset_warning_tracker();
+    // Reject reserved/protected `-c <key>=<value>` overrides on the raw argv
+    // BEFORE alias expansion, rewrites, clap parsing, or any persistent config/
+    // repository file open (ADR-CFG-02, ADR-CFG-05, CO-14, CO-27, CO-28, CO-15).
+    reject_protected_root_config_overrides(&argv)?;
+    let argv_before_alias = argv.clone();
+    let argv = match expand_git_aliases(argv).await? {
+        AliasExpansionOutcome::Argv(expanded) => expanded,
+        AliasExpansionOutcome::Shell(inv) => return execute_shell_alias(inv),
+    };
+    if argv != argv_before_alias {
+        utils::trace::emit_expanded_builtin_trace(&argv);
+    } else {
+        utils::trace::emit_builtin_trace_if_not_emitted(&argv);
+    }
+    remember_error_render_argv(&argv);
+    let argv = extract_git_dir_and_work_tree_overrides(argv)?;
     let argv = rewrite_short_number_args(argv, "log");
     let argv = rewrite_short_number_args(argv, "reflog");
     // `format-patch -<n>` is Git's "last n commits" shorthand (the same numeric
@@ -3778,26 +7369,44 @@ async fn parse_async_scoped(argv: Vec<std::ffi::OsString>) -> CliResult<()> {
     // `shortlog -<n>` is Git's `--max-count=<n>` (the traversal limit).
     let argv = rewrite_short_number_args_to(argv, "shortlog", "--max-count");
     let argv = rewrite_format_patch_rename_args(argv);
+    let argv = command::commit::rewrite_commit_gpg_sign_args(argv);
+    let argv = command::tag::rewrite_tag_n_lines_args(argv);
     let argv = rewrite_index_pack_progress_args(argv);
+    let argv = rewrite_fsck_progress_args(argv)?;
+    let argv = rewrite_push_progress_args(argv);
     let argv = rewrite_clone_progress_args(argv);
+    let argv = rewrite_pull_args(argv);
     let argv = rewrite_reset_pathspec_separator_args(argv);
+    let argv = command::checkout::rewrite_checkout_pathspec_separator_args(argv);
     let argv = rewrite_show_pathspec_separator_args(argv);
     // §B.4.3 (R0-4): rewrite the status/st argument slice so Git's raw
     // `--find-renames` grammar survives clap and the three rename spellings
     // obey true last-one-wins via the occurrence list.
-    let status_resolution = command::status::normalize_status_argv(
-        argv.clone(),
-        &<Cli as clap::CommandFactory>::command(),
+    let root_cmd = <Cli as clap::CommandFactory>::command();
+    let argv = rewrite_rev_list_count_args(argv, &root_cmd);
+    let status_resolution = command::status::normalize_status_argv(argv.clone(), &root_cmd);
+    let grep_resolution =
+        command::grep::argv::normalize_grep_argv(status_resolution.argv.clone(), &root_cmd);
+    let archive_subcommand = find_subcommand_index(&grep_resolution.argv);
+    let archive_projection = command::archive::argv::project_archive_argv(
+        grep_resolution.argv.clone(),
+        archive_subcommand,
     );
-    let argv = rewrite_bare_stash_args(status_resolution.argv.clone())?;
+    let argv = rewrite_bare_stash_args(archive_projection.argv.clone())?;
     let (argv, log_identity_filters) = normalize_log_identity_patterns(argv);
     // Same reasoning as above, for the consumers below that inspect argv.
     let utf8_argv = utf8_argv_view(&argv);
-    reject_unsupported_single_dash_control(&utf8_argv)?;
+    reject_unsupported_single_dash_control(&argv)?;
     prepare_cli_invocation_state();
     if is_error_codes_help_topic(&argv) {
         return print_error_codes_help();
     }
+    let argv = strip_empty_leading_dash_c(argv);
+    let raw_before_normalize = argv.clone();
+    command::config::check_upgrade_raw_argv(&raw_before_normalize)?;
+    let argv = normalize_legacy_config_argv(argv, &root_cmd);
+    let argv = prepare_config_argv_for_clap(argv, &root_cmd);
+    remember_error_render_argv(&argv);
     let mut args = match Cli::try_parse_from(argv.clone()) {
         Ok(args) => args,
         Err(err) => match err.kind() {
@@ -3812,182 +7421,291 @@ async fn parse_async_scoped(argv: Vec<std::ffi::OsString>) -> CliResult<()> {
             _ => return Err(classify_parse_error(&argv, &err)),
         },
     };
-    let log_diff_format_positions = if matches!(&args.command, Commands::Log(_)) {
-        let parsed_matches = <Cli as clap::CommandFactory>::command()
-            .try_get_matches_from(argv.clone())
-            .map_err(|error| {
-                CliError::fatal(format!(
-                    "failed to recover log option order after successful CLI parsing: {error}"
-                ))
-                .with_stable_code(crate::utils::error::StableErrorCode::InternalInvariant)
-            })?;
-        let log_matches = parsed_matches.subcommand_matches("log").ok_or_else(|| {
-            CliError::fatal("failed to recover parsed `log` command options")
-                .with_stable_code(crate::utils::error::StableErrorCode::InternalInvariant)
-        })?;
-        Some(command::log::diff_format_positions(log_matches))
-    } else {
-        None
-    };
-    // Managed hook callbacks run beneath their provider's short timeout.
-    // Establish the dual-clock deadline immediately after argv parsing, then
-    // take the deliberately narrow dispatch below before global config,
-    // operation-log, worktree-pin, or repository preflight work can consume
-    // that host budget.
-    let is_agent_hook_entry = command_is_agent_hook_entry(&args.command);
-    let hook_deadline = if is_agent_hook_entry {
-        hook_capture_deadline_for_command(&args.command)?
-    } else {
-        None
-    };
-    // Declare structured output as soon as clap has established the global
-    // intent. `apply_global_runtime_flags` can emit validation warnings (for
-    // example for a malformed environment value), and a JSON/machine caller
-    // must never receive one of those diagnostics on stderr before the
-    // command has a chance to render its structured envelope.
-    utils::output::set_structured_output(args.json.is_some() || args.machine);
-    // ADR-IG-03 item 2: a hard-killed `init --from-git-repository` leaves a
-    // repository that cannot be opened by the operation boundary (no
-    // `libra.repoid`). Resolve the retry here, before any of that machinery,
-    // so a retry is possible at all.
-    if let Commands::Init(init_args) = &args.command
-        && let Some(aside) =
-            command::init::preflight_conversion_retry(init_args).map_err(CliError::from)?
+    if let Some(cmd_name) = canonical_command_name_from_argv(&argv, &root_cmd) {
+        trace2_session.emit_cmd_name(&cmd_name);
+    }
+    if matches!(args.command, Commands::Ui(_)) && !args.config_overrides.is_empty() {
+        return Err(ui_config_override_error());
+    }
+    let cli_config_overrides = crate::internal::config::CliConfigOverrides::parse_all(
+        &args.config_overrides,
+    )
+    .map_err(|err| {
+        CliError::command_usage(err.to_string())
+            .with_stable_code(crate::utils::error::StableErrorCode::CliInvalidArguments)
+    })?;
+    if !cli_config_overrides.is_empty()
+        && let Commands::Config(ref cfg) = args.command
     {
-        eprintln!(
-            "warning: the interrupted Git conversion was moved aside to '{}'",
-            aside.display()
-        );
+        command::config::reject_unsupported_cli_config_overrides_preflight(cfg)?;
     }
-    if is_agent_hook_entry {
-        apply_global_runtime_flags(&args)?;
-        let color = if args.no_color {
-            "never"
-        } else {
-            args.color.as_str()
-        };
-        let output = OutputConfig::resolve(
-            args.json.as_deref(),
-            args.machine,
-            args.no_pager,
-            color,
-            args.quiet,
-            args.exit_code_on_warning,
-            &args.progress,
-        );
-        output.apply_color_override();
-        utils::output::set_structured_output(output.is_json());
-        return match args.command {
-            Commands::Hooks(cmd_args) => {
-                command::hooks::execute_safe(cmd_args, &output, hook_deadline).await
-            }
-            Commands::Agent(cmd_args) => {
-                command::agent::execute_safe(cmd_args, &output, hook_deadline).await
-            }
-            _ => Err(CliError::fatal(
-                "internal error: hook dispatcher received a non-hook command",
-            )),
-        };
-    }
-    let _invocation_scope = pin_invocation_scope();
-    // OL-09 census seam: every concrete CLI command is classified before any
-    // dispatch-specific mutation code runs. The actual operation transaction
-    // is owned by the command/Agent boundary; keeping this call at the
-    // central parse seam prevents a new surface from bypassing classification.
-    let schema_doctor = matches!(&args.command, Commands::Config(cfg) if command::config::is_schema_doctor_request(cfg));
-    let operation_class = operation_class_for_command(&args.command).await;
-    // Hook callbacks never reach this point: they were dispatched above,
-    // before the central operation boundary could open the operation log.
-    let use_central_operation_boundary = !command_has_existing_operation_boundary(&args.command);
-    // Read-only commands must not charge their census diagnostic to the
-    // active logfile; `logfile info` reports rolled-file sizes exactly.
-    if !matches!(
-        operation_class,
-        crate::internal::operation::MutationClass::ReadOnly
-    ) {
-        tracing::debug!(
-            ?operation_class,
-            "classified CLI operation mutation surface"
-        );
-    }
-    if let Commands::Diff(diff_args) = &mut args.command {
-        command::diff::record_algorithm_selector_events(diff_args, &utf8_argv);
-    }
-    apply_global_runtime_flags(&args)?;
-    // The output mode was declared immediately after parsing, before global
-    // runtime validation. Keep it in place through preflight, whose warnings
-    // must likewise stay inside the structured envelope.
-    // Debug-only seam: the delivery matrix for PREFLIGHT warnings (raised
-    // before any command runs) is otherwise only reachable by corrupting a
-    // repository, so tests inject one here instead.
-    #[cfg(debug_assertions)]
-    if let Ok(message) = std::env::var("LIBRA_TEST_PREFLIGHT_WARNING")
-        && !message.is_empty()
-    {
-        utils::error::emit_warning(message);
-    }
-    // Auto-upgrade transaction recovery gate (§A.7/§A.10): a crashed install
-    // must be resolved before any repo preflight or user command runs. Inert
-    // (no I/O) until release keys are provisioned; a fatal, unrecoverable
-    // transaction exits here rather than running the user's command.
-    // Diagnosis must not mutate the installation or inspect other DB scopes,
-    // including when its own argument validation will reject the invocation.
-    // Agent hook entries never reach the gate (issue #502): they were
-    // dispatched above, because the recovery lock lives in the install
-    // directory, which may be a read-only mount in hook host sandboxes, and a
-    // callback must not pay for or warn about unrelated self-update work.
-    if !schema_doctor {
-        crate::internal::upgrade::orchestrator::startup_recovery_gate().await?;
-        enforce_global_config_schema_policy(&args.command).await?;
-    }
-    if let Commands::Tag(tag_args) = &args.command {
-        command::tag::validate_cli_args(tag_args)?;
-    }
-    if let Commands::FormatPatch(format_patch_args) = &args.command {
-        command::format_patch::validate_cli_args(format_patch_args)?;
-    }
-    let require_complete_object_index = command_requires_complete_object_index(&args.command);
-    enforce_sparse_checkout_guard(&args.command).await?;
-    let preflight = command_preflight(&args.command, args.json.is_some() || args.machine)?;
-    // ADR-IG-04 (issue #487): an interrupted Git conversion leaves a
-    // valid-looking but history-less repository. Refuse every command except
-    // `init` (which owns the retry) instead of presenting it as empty.
-    if let Some(storage) = preflight.storage.as_deref()
-        && !matches!(args.command, Commands::Init(_))
-        && let Some(refusal) = interrupted_conversion_refusal(storage)
-    {
-        return Err(refusal);
-    }
-    if preflight.storage.is_some() {
-        // Read-only commands (hash-object without --write, verify-pack) must
-        // never migrate the on-disk schema through a config/filter read.
-        crate::internal::db::set_schema_upgrade_allowed(preflight.upgrade_schema);
-    }
-    if let Some(storage) = preflight.storage.as_deref() {
-        if preflight.set_hash_kind {
-            if preflight.upgrade_schema {
-                // Opening the pooled connection here auto-applies any pending
-                // schema migrations (see `db::establish_connection`), so an
-                // older repository is brought up to date transparently.
-                set_local_hash_kind_for_storage(storage).await?;
-                repair_pending_object_index_updates_before_command(
-                    storage,
-                    require_complete_object_index,
-                )
-                .await?;
-            } else {
-                set_local_hash_kind_for_storage_without_schema_guard(storage).await?;
+    let dispatch_future = Box::pin(async move {
+        #[cfg(debug_assertions)]
+        if maybe_execute_in_scope_cli_override_hook().await? {
+            return Ok(());
+        }
+        // RL-06 / ADR-RL-06: scan the post-`rev-list` argv tokens in order so
+        // `--not`, `--all`, `--branches`, `--tags`, `--remotes`, `--glob`,
+        // `--exclude`, and RL-05 implicit-path ordering preserve exact argv order.
+        if let Commands::RevList(ref mut rev_list_args) = args.command {
+            let mut built = root_cmd.clone();
+            built.build();
+            if let Some((rev_list_idx, _)) = find_subcommand_index(&argv)
+                && let Some(rev_list_cmd) = built.find_subcommand("rev-list")
+            {
+                rev_list_args.scanned_inputs = Some(command::rev_list_input::scan_rev_list_inputs(
+                    &argv[rev_list_idx + 1..],
+                    rev_list_cmd,
+                ));
             }
         }
-    } else if preflight.set_hash_kind {
-        set_hash_kind(HashKind::Sha1);
-    }
-    // W3-s3 (§C.6.1): a legacy-symlink worktree shares main's HEAD/index —
-    // read commands keep working (no regression), but worktree-state
-    // mutations here would silently move MAIN's scope. Refuse them with the
-    // migrate hint before dispatch.
-    if command_mutates_worktree_state(&args.command) && utils::util::is_legacy_symlink_worktree() {
-        return Err(CliError::fatal(
+        crate::utils::util::set_global_bare_context(args.bare);
+        if args.bare
+            && let Commands::Init(init) = &mut args.command
+        {
+            init.bare = true;
+        }
+        if let Some(ref attr_source) = args.attr_source {
+            crate::utils::attributes::set_cli_attr_source(Some(attr_source.clone()));
+        }
+        for directory in &args.current_dir {
+            if directory.as_os_str().is_empty() {
+                continue;
+            }
+            std::env::set_current_dir(directory).map_err(|error| {
+                CliError::fatal(format!(
+                    "cannot change to '{}': {error}",
+                    directory.display()
+                ))
+                .with_stable_code(crate::utils::error::StableErrorCode::IoReadFailed)
+            })?;
+        }
+        SKIP_REPOSITORY_FORMAT_VALIDATION.store(
+            matches!(&args.command, Commands::Config(_)),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        let log_diff_format_positions = if matches!(&args.command, Commands::Log(_)) {
+            let parsed_matches = <Cli as clap::CommandFactory>::command()
+                .try_get_matches_from(argv.clone())
+                .map_err(|error| {
+                    CliError::fatal(format!(
+                        "failed to recover log option order after successful CLI parsing: {error}"
+                    ))
+                    .with_stable_code(crate::utils::error::StableErrorCode::InternalInvariant)
+                })?;
+            let log_matches = parsed_matches.subcommand_matches("log").ok_or_else(|| {
+                CliError::fatal("failed to recover parsed `log` command options")
+                    .with_stable_code(crate::utils::error::StableErrorCode::InternalInvariant)
+            })?;
+            Some(command::log::diff_format_positions(log_matches))
+        } else {
+            None
+        };
+        let cloud_restore_explicit_host = if matches!(
+            &args.command,
+            Commands::Cloud(command::cloud::CloudArgs {
+                command: command::cloud::CloudCommand::Restore(restore_args),
+            }) if !restore_args.managed.managed
+        ) {
+            let parsed_matches = <Cli as clap::CommandFactory>::command()
+                .try_get_matches_from(argv.clone())
+                .map_err(|error| {
+                    CliError::fatal(format!(
+                        "failed to inspect `cloud restore` CLI flags after parsing: {error}"
+                    ))
+                    .with_stable_code(crate::utils::error::StableErrorCode::InternalInvariant)
+                })?;
+            parsed_matches
+                .subcommand_matches("cloud")
+                .and_then(|cloud_matches| cloud_matches.subcommand_matches("restore"))
+                .is_some_and(|restore_matches| {
+                    restore_matches.value_source("host")
+                        == Some(clap::parser::ValueSource::CommandLine)
+                })
+        } else {
+            false
+        };
+        // Managed hook callbacks run beneath their provider's short timeout.
+        // Establish the dual-clock deadline immediately after argv parsing, then
+        // take the deliberately narrow dispatch below before global config,
+        // operation-log, worktree-pin, or repository preflight work can consume
+        // that host budget.
+        let is_agent_hook_entry = command_is_agent_hook_entry(&args.command);
+        let hook_deadline = if is_agent_hook_entry {
+            hook_capture_deadline_for_command(&args.command)?
+        } else {
+            None
+        };
+        // Declare structured output as soon as clap has established the global
+        // intent. `apply_global_runtime_flags` can emit validation warnings (for
+        // example for a malformed environment value), and a JSON/machine caller
+        // must never receive one of those diagnostics on stderr before the
+        // command has a chance to render its structured envelope.
+        utils::output::set_structured_output(args.json.is_some() || args.machine);
+        // ADR-IG-03 item 2: a hard-killed `init --from-git-repository` leaves a
+        // repository that cannot be opened by the operation boundary (no
+        // `libra.repoid`). Resolve the retry here, before any of that machinery,
+        // so a retry is possible at all.
+        if let Commands::Init(init_args) = &args.command
+            && let Some(aside) =
+                command::init::preflight_conversion_retry(init_args).map_err(CliError::from)?
+        {
+            eprintln!(
+                "warning: the interrupted Git conversion was moved aside to '{}'",
+                aside.display()
+            );
+        }
+        if is_agent_hook_entry {
+            apply_global_runtime_flags(&args)?;
+            let color_explicit = args.no_color || args.color.is_some();
+            let color = if args.no_color {
+                "never"
+            } else {
+                args.color.as_deref().unwrap_or("auto")
+            };
+            let output = OutputConfig::resolve(
+                args.json.as_deref(),
+                args.machine,
+                args.no_pager,
+                color,
+                args.quiet,
+                args.exit_code_on_warning,
+                &args.progress,
+            );
+            output.apply_color_override();
+            utils::output::set_explicit_color(color_explicit);
+            utils::output::set_structured_output(output.is_json());
+            return match args.command {
+                Commands::Hooks(cmd_args) => {
+                    command::hooks::execute_safe(cmd_args, &output, hook_deadline).await
+                }
+                Commands::Agent(cmd_args) => {
+                    command::agent::execute_safe(cmd_args, &output, hook_deadline).await
+                }
+                _ => Err(CliError::fatal(
+                    "internal error: hook dispatcher received a non-hook command",
+                )),
+            };
+        }
+        let _invocation_scope = pin_invocation_scope();
+        // OL-09 census seam: every concrete CLI command is classified before any
+        // dispatch-specific mutation code runs. The actual operation transaction
+        // is owned by the command/Agent boundary; keeping this call at the
+        // central parse seam prevents a new surface from bypassing classification.
+        let schema_doctor = matches!(&args.command, Commands::Config(cfg) if command::config::is_schema_doctor_request(cfg));
+        let operation_class = operation_class_for_command(&args.command).await;
+        // Hook callbacks never reach this point: they were dispatched above,
+        // before the central operation boundary could open the operation log.
+        let use_central_operation_boundary =
+            !command_has_existing_operation_boundary(&args.command);
+        // Read-only commands must not charge their census diagnostic to the
+        // active logfile; `logfile info` reports rolled-file sizes exactly.
+        if !matches!(
+            operation_class,
+            crate::internal::operation::MutationClass::ReadOnly
+        ) {
+            tracing::debug!(
+                ?operation_class,
+                "classified CLI operation mutation surface"
+            );
+        }
+        if let Commands::Diff(diff_args) = &mut args.command {
+            command::diff::record_algorithm_selector_events(diff_args, &utf8_argv);
+        }
+        apply_global_runtime_flags(&args)?;
+        // The output mode was declared immediately after parsing, before global
+        // runtime validation. Keep it in place through preflight, whose warnings
+        // must likewise stay inside the structured envelope.
+        // Debug-only seam: the delivery matrix for PREFLIGHT warnings (raised
+        // before any command runs) is otherwise only reachable by corrupting a
+        // repository, so tests inject one here instead.
+        #[cfg(debug_assertions)]
+        if let Ok(message) = std::env::var("LIBRA_TEST_PREFLIGHT_WARNING")
+            && !message.is_empty()
+        {
+            utils::error::emit_warning(message);
+        }
+        // Auto-upgrade transaction recovery gate (§A.7/§A.10): a crashed install
+        // must be resolved before any repo preflight or user command runs. Inert
+        // (no I/O) until release keys are provisioned; a fatal, unrecoverable
+        // transaction exits here rather than running the user's command.
+        // Diagnosis must not mutate the installation or inspect other DB scopes,
+        // including when its own argument validation will reject the invocation.
+        // Agent hook entries never reach the gate (issue #502): they were
+        // dispatched above, because the recovery lock lives in the install
+        // directory, which may be a read-only mount in hook host sandboxes, and a
+        // callback must not pay for or warn about unrelated self-update work.
+        if let Commands::Cloud(cloud_args) = &args.command {
+            command::cloud::validate_cli_args_with_restore_host(
+                cloud_args,
+                cloud_restore_explicit_host,
+            )?;
+        }
+        if !schema_doctor {
+            crate::internal::upgrade::orchestrator::startup_recovery_gate().await?;
+            enforce_global_config_schema_policy(&args.command).await?;
+        }
+        if let Commands::Tag(tag_args) = &args.command {
+            command::tag::validate_cli_args(tag_args)?;
+        }
+        if let Commands::FormatPatch(format_patch_args) = &args.command {
+            command::format_patch::validate_cli_args(format_patch_args)?;
+        }
+        let require_complete_object_index = command_requires_complete_object_index(&args.command);
+        enforce_sparse_checkout_guard(&args.command).await?;
+        let preflight = command_preflight(&args.command, args.json.is_some() || args.machine)?;
+        // RB-16 AC5–AC6: route backend resolution, `finalized == false` check, and
+        // pre-unlock `LBR-CLI-003` gate through `crate::storage::backend`.
+        let _active_storage_backend = resolve_cli_storage_backend(preflight.storage.as_deref())?;
+        // ADR-IG-04 (issue #487): an interrupted Git conversion leaves a
+        // valid-looking but history-less repository. Refuse every command except
+        // `init` (which owns the retry) instead of presenting it as empty.
+        if let Some(storage) = preflight.storage.as_deref()
+            && !matches!(args.command, Commands::Init(_))
+            && let Some(refusal) = interrupted_conversion_refusal(storage)
+        {
+            return Err(refusal);
+        }
+        if preflight.storage.is_some() {
+            // Read-only commands (hash-object without --write, verify-pack) must
+            // never migrate the on-disk schema through a config/filter read.
+            crate::internal::db::set_schema_upgrade_allowed(preflight.upgrade_schema);
+        }
+        if let Some(storage) = preflight.storage.as_deref() {
+            if preflight.set_hash_kind {
+                if preflight.upgrade_schema {
+                    // Opening the pooled connection here auto-applies any pending
+                    // schema migrations (see `db::establish_connection`), so an
+                    // older repository is brought up to date transparently.
+                    set_local_hash_kind_for_storage(storage).await?;
+                    repair_pending_object_index_updates_before_command(
+                        storage,
+                        require_complete_object_index,
+                    )
+                    .await?;
+                } else {
+                    set_local_hash_kind_for_storage_without_schema_guard(storage).await?;
+                }
+            }
+            if let Commands::Reset(reset_args) = &args.command {
+                command::reset::validate_core_bare_preflight(reset_args).await?;
+            }
+            enforce_global_bare_worktree_guard(&args.command, &argv, &root_cmd, &grep_resolution)?;
+            let recovery_gitdir = crate::internal::worktree_scope::WorktreeScope::request_scope()
+                .map(|scope| scope.gitdir)
+                .unwrap_or_else(|| storage.to_path_buf());
+            enforce_reset_recovery_guard(&args.command, &recovery_gitdir).await?;
+        } else if preflight.set_hash_kind {
+            set_hash_kind(HashKind::Sha1);
+        }
+        // W3-s3 (§C.6.1): a legacy-symlink worktree shares main's HEAD/index —
+        // read commands keep working (no regression), but worktree-state
+        // mutations here would silently move MAIN's scope. Refuse them with the
+        // migrate hint before dispatch.
+        if command_mutates_worktree_state(&args.command)
+            && utils::util::is_legacy_symlink_worktree()
+        {
+            return Err(CliError::fatal(
             "this worktree uses the legacy shared-`.libra` symlink layout; mutating it \
              would move the MAIN worktree's HEAD/index"
                 .to_string(),
@@ -4001,37 +7719,37 @@ async fn parse_async_scoped(argv: Vec<std::ffi::OsString>) -> CliResult<()> {
              main worktree to migrate it to the isolated layout (read-only commands still \
              work; `--dry-run` previews it without confirmation)",
         ));
-    }
-    // W0 §C.4.1: a linked worktree whose `worktree_id` is missing, empty, or
-    // unreadable gets a SYNTHESIZED id so it never aliases to main. That
-    // fallback keeps reads honest, but it is a guess — mutating under it
-    // writes HEAD/index/sequencer rows that no other process associates with
-    // this worktree, and the damage is silent. Refuse the mutation once,
-    // here, with a repair route. Reads and `worktree repair` still work.
-    if command_mutates_worktree_state(&args.command)
-        && let Some(worktree_id) = utils::util::current_worktree_id()
-    {
-        // UNKNOWN is not OK. `registry_knows_linked_worktree` returns `None`
-        // when the registry itself cannot be read, and treating that as
-        // permission to proceed is the same fail-open the rest of this card
-        // spent its time removing: with a corrupt `worktrees.json` and a
-        // missing `worktree_id`, a mutation writes a scoped HEAD row under a
-        // synthesized identity that nothing will ever look up again.
-        let detail = match command::worktree::registry_knows_linked_worktree(&worktree_id) {
-            Some(true) => None,
-            Some(false) => Some(format!(
-                "this linked worktree's identity '{worktree_id}' is not in the worktree \
+        }
+        // W0 §C.4.1: a linked worktree whose `worktree_id` is missing, empty, or
+        // unreadable gets a SYNTHESIZED id so it never aliases to main. That
+        // fallback keeps reads honest, but it is a guess — mutating under it
+        // writes HEAD/index/sequencer rows that no other process associates with
+        // this worktree, and the damage is silent. Refuse the mutation once,
+        // here, with a repair route. Reads and `worktree repair` still work.
+        if command_mutates_worktree_state(&args.command)
+            && let Some(worktree_id) = utils::util::current_worktree_id()
+        {
+            // UNKNOWN is not OK. `registry_knows_linked_worktree` returns `None`
+            // when the registry itself cannot be read, and treating that as
+            // permission to proceed is the same fail-open the rest of this card
+            // spent its time removing: with a corrupt `worktrees.json` and a
+            // missing `worktree_id`, a mutation writes a scoped HEAD row under a
+            // synthesized identity that nothing will ever look up again.
+            let detail = match command::worktree::registry_knows_linked_worktree(&worktree_id) {
+                Some(true) => None,
+                Some(false) => Some(format!(
+                    "this linked worktree's identity '{worktree_id}' is not in the worktree \
                  registry; its `worktree_id` file is missing or corrupt, so mutating state \
                  here would write rows nothing else can find"
-            )),
-            None => Some(
-                "the worktree registry cannot be read, so this worktree's identity cannot be \
+                )),
+                None => Some(
+                    "the worktree registry cannot be read, so this worktree's identity cannot be \
                  confirmed; mutating state here risks writing rows nothing else can find"
-                    .to_string(),
-            ),
-        };
-        if let Some(detail) = detail {
-            return Err(CliError::fatal(detail)
+                        .to_string(),
+                ),
+            };
+            if let Some(detail) = detail {
+                return Err(CliError::fatal(detail)
                 // §C.13: corrupt/missing linked worktree identity →
                 // LBR-REPO-002.
                 .with_stable_code(utils::error::StableErrorCode::RepoCorrupt)
@@ -4040,421 +7758,853 @@ async fn parse_async_scoped(argv: Vec<std::ffi::OsString>) -> CliResult<()> {
                      worktree to restore this worktree's identity from the registry \
                      (read-only commands still work)",
                 ));
+            }
         }
-    }
-    // §C.4.3 writer-vs-deleter: hold the repository maintenance lock SHARED
-    // for the whole command. A publisher and a deletion phase can then never
-    // overlap, so a reference can never appear for bytes a concurrent `gc`,
-    // `repack -d`, `cache evict` or `file obliterate` has already unlinked —
-    // including the publications that never touch SQLite (an index entry, a
-    // worktree sidecar, an agent-run manifest) and are therefore invisible to
-    // a database transaction. Publishers never block each other; the cost is
-    // one `flock` per command.
-    let mut maintenance_lock = match preflight.storage.as_deref() {
-        Some(storage) if command_holds_shared_maintenance_lock(&args.command) => Some(
-            crate::internal::maintenance_lock::MaintenanceLock::shared(storage)?,
-        ),
-        _ => None,
-    };
-    // Resolve global output flags into a single config before dispatching.
-    let color = if args.no_color {
-        "never"
-    } else {
-        args.color.as_str()
-    };
-    let output = OutputConfig::resolve(
-        args.json.as_deref(),
-        args.machine,
-        args.no_pager,
-        color,
-        args.quiet,
-        args.exit_code_on_warning,
-        &args.progress,
-    );
-    output.apply_color_override();
-    // Warnings raised from here on (including repository preflight, which
-    // runs before the command itself) are delivered through the structured
-    // envelope when one is being rendered, instead of onto stderr.
-    utils::output::set_structured_output(output.is_json());
+        // §C.4.3 writer-vs-deleter: hold the repository maintenance lock SHARED
+        // for the whole command. A publisher and a deletion phase can then never
+        // overlap, so a reference can never appear for bytes a concurrent `gc`,
+        // `repack -d`, `cache evict` or `file obliterate` has already unlinked —
+        // including the publications that never touch SQLite (an index entry, a
+        // worktree sidecar, an agent-run manifest) and are therefore invisible to
+        // a database transaction. Publishers never block each other; the cost is
+        // one `flock` per command.
+        let mut maintenance_lock = match preflight.storage.as_deref() {
+            Some(storage) if command_holds_shared_maintenance_lock(&args.command) => Some(
+                crate::internal::maintenance_lock::MaintenanceLock::shared(storage)?,
+            ),
+            _ => None,
+        };
+        // Resolve global output flags into a single config before dispatching.
+        let color_explicit = args.no_color || args.color.is_some();
+        let color = if args.no_color {
+            "never"
+        } else {
+            args.color.as_deref().unwrap_or("auto")
+        };
+        let effective_quiet = if let Commands::Am(ref am_args) = args.command {
+            resolve_am_quiet_from_argv(args.quiet, args.machine, am_args.no_quiet, &argv)?
+        } else {
+            args.quiet
+        };
+        let output = OutputConfig::resolve(
+            args.json.as_deref(),
+            args.machine,
+            args.no_pager,
+            color,
+            effective_quiet,
+            args.exit_code_on_warning,
+            &args.progress,
+        );
+        output.apply_color_override();
+        utils::output::set_explicit_color(color_explicit);
+        // Warnings raised from here on (including repository preflight, which
+        // runs before the command itself) are delivered through the structured
+        // envelope when one is being rendered, instead of onto stderr.
+        utils::output::set_structured_output(output.is_json());
 
-    // Most object-writing commands enqueue recoverable cloud-index work and
-    // report terminal failures as a durable-pending warning. Import has its own
-    // durable barrier and LBR-AGENT-018 partial-result contract, so it samples
-    // this same counter internally and must keep that more specific outcome.
-    let background_index_scope =
-        utils::client_storage::ClientStorage::begin_background_index_failure_scope();
-    let background_index_failures_before = background_index_scope.failure_count();
-    let command_handles_background_index_failures = matches!(
-        &args.command,
-        Commands::Agent(command::agent::AgentArgs {
-            command: command::agent::AgentSubcommand::Import(_),
-            ..
-        })
-    );
+        // Most object-writing commands enqueue recoverable cloud-index work and
+        // report terminal failures as a durable-pending warning. Import has its own
+        // durable barrier and LBR-AGENT-018 partial-result contract, so it samples
+        // this same counter internally and must keep that more specific outcome.
+        let background_index_scope =
+            utils::client_storage::ClientStorage::begin_background_index_failure_scope();
+        let background_index_failures_before = background_index_scope.failure_count();
+        let command_handles_background_index_failures = matches!(
+            &args.command,
+            Commands::Agent(command::agent::AgentArgs {
+                command: command::agent::AgentSubcommand::Import(_),
+                ..
+            })
+        );
 
-    // Auto-upgrade check (§A.8): when `upgrade.mode=auto` (and release keys
-    // exist), check for and install a newer signed release. It is fully
-    // isolated — it never returns an error and never trips
-    // `--exit-code-on-warning` — so it cannot affect the user's command; it
-    // is inert (no I/O) until keys are provisioned. The explicit `libra
-    // upgrade` command is exempt: it runs the same pipeline itself, and a
-    // background install racing the interactive one would be confusing.
-    // Agent hook entries are exempt too (issue #502) and were dispatched
-    // above: a host-invoked callback must stay within its timeout and must
-    // not touch the install directory, which may be mounted read-only.
-    if !schema_doctor && !matches!(args.command, Commands::Upgrade(_) | Commands::Ui(_)) {
-        run_auto_upgrade_check_hook();
-    }
+        // Auto-upgrade check (§A.8): when `upgrade.mode=auto` (and release keys
+        // exist), check for and install a newer signed release. It is fully
+        // isolated — it never returns an error and never trips
+        // `--exit-code-on-warning` — so it cannot affect the user's command; it
+        // is inert (no I/O) until keys are provisioned. The explicit `libra
+        // upgrade` command is exempt: it runs the same pipeline itself, and a
+        // background install racing the interactive one would be confusing.
+        // Agent hook entries are exempt too (issue #502) and were dispatched
+        // above: a host-invoked callback must stay within its timeout and must
+        // not touch the install directory, which may be mounted read-only.
+        if !schema_doctor && !matches!(args.command, Commands::Upgrade(_) | Commands::Ui(_)) {
+            run_auto_upgrade_check_hook();
+        }
 
-    // Dispatch is captured as a Result so both success and early `?` failures can
-    // await the queue without blocking the caller's Tokio executor thread.
-    let background_index_guard = BackgroundIndexDrainGuard::new(
-        background_index_failures_before,
-        command_handles_background_index_failures,
-        background_index_scope,
-    );
+        // Dispatch is captured as a Result so both success and early `?` failures can
+        // await the queue without blocking the caller's Tokio executor thread.
+        let background_index_guard = BackgroundIndexDrainGuard::new(
+            background_index_failures_before,
+            command_handles_background_index_failures,
+            background_index_scope,
+        );
 
-    if use_central_operation_boundary && let Commands::Merge(merge_args) = &args.command {
-        command::merge::preflight_before_operation_boundary(merge_args, &output).await?;
-    }
+        if use_central_operation_boundary && let Commands::Merge(merge_args) = &args.command {
+            command::merge::preflight_before_operation_boundary(merge_args, &output).await?;
+        }
+        if use_central_operation_boundary && let Commands::Push(push_args) = &args.command {
+            command::push::validate_cli_args(push_args, &output)?;
+        }
 
-    let remote_prune_name = match &args.command {
-        Commands::Remote(command::remote::RemoteCmds::Prune {
-            name,
-            dry_run: false,
-        }) => Some(name.clone()),
-        _ => None,
-    };
-    let central_operation_meta = if use_central_operation_boundary
-        && !matches!(
-            operation_class,
-            crate::internal::operation::MutationClass::ReadOnly
-                | crate::internal::operation::MutationClass::InternalWorker
-        ) {
-        Some(operation_metadata_for_command(&args.command, &utf8_argv).await)
-    } else {
-        None
-    };
-    let command_future = async {
-        match args.command {
-            Commands::Init(cmd_args) => {
-                let original_dir = utils::util::cur_dir();
-                let storage = command::init::execute_safe_with_storage(cmd_args, &output).await?;
-                set_local_hash_kind_for_storage(&storage).await?;
-                #[cfg(test)]
-                let _cwd_lock = crate::utils::test::cwd_lock_guard();
-                env::set_current_dir(&original_dir).map_err(|e| {
-                    CliError::fatal(format!(
-                        "failed to restore working directory '{}': {}",
-                        original_dir.display(),
-                        e
-                    ))
-                })?;
-            }
-            Commands::Clone(cmd_args) => command::clone::execute_safe(cmd_args, &output).await?,
-            Commands::Automation(cmd_args) => {
-                command::automation::execute_safe(cmd_args, &output).await?
-            }
-            Commands::Sandbox(cmd_args) => {
-                command::sandbox::execute_safe(cmd_args, &output).await?
-            }
-            Commands::Add(cmd_args) => command::add::execute_safe(cmd_args, &output).await?,
-            Commands::Rm(cmd_args) => command::remove::execute_safe(cmd_args, &output).await?,
-            Commands::Restore(cmd_args) => {
-                command::restore::execute_safe(cmd_args, &output).await?
-            }
-            Commands::Status(cmd_args) => {
-                command::status::execute_safe_with_resolution(
-                    cmd_args,
-                    &output,
-                    Some(&status_resolution),
-                )
-                .await?
-            }
-            Commands::Clean(cmd_args) => command::clean::execute_safe(cmd_args, &output).await?,
-            Commands::Stash(cmd) => command::stash::execute_safe(cmd, &output).await?,
-            Commands::Lfs(cmd) => command::lfs::execute_safe(cmd, &output).await?,
-            Commands::LsFiles(cmd_args) => {
-                command::ls_files::execute_safe(cmd_args, &output).await?
-            }
-            Commands::Log(cmd_args) => {
-                let positions = log_diff_format_positions.ok_or_else(|| {
-                    CliError::fatal("failed to recover parsed `log` option order")
-                        .with_stable_code(crate::utils::error::StableErrorCode::InternalInvariant)
-                })?;
-                command::log::execute_safe_with_positions_and_identity_filters(
-                    cmd_args,
-                    &output,
-                    positions,
-                    log_identity_filters,
-                )
-                .await?
-            }
-            Commands::Logfile(cmd_args) => {
-                command::logfile::execute_safe(cmd_args, &output).await?
-            }
-            Commands::Upgrade(cmd_args) => {
-                command::upgrade::execute_safe(cmd_args, &output).await?
-            }
-            Commands::Ui(cmd_args) => command::ui::execute(cmd_args)?,
-            Commands::Cache(cmd_args) => command::cache::execute_safe(cmd_args, &output).await?,
-            Commands::Layer(cmd_args) => command::layer::execute_safe(cmd_args, &output).await?,
-            Commands::File(cmd_args) => command::file::execute_safe(cmd_args, &output).await?,
-            Commands::Alternates(cmd_args) => {
-                command::alternates::execute_safe(cmd_args, &output).await?
-            }
-            Commands::Deps(cmd_args) => command::deps::execute_safe(cmd_args, &output).await?,
-            Commands::Hydrate(cmd_args) => {
-                command::hydrate::execute_safe(cmd_args, &output).await?
-            }
-            #[cfg(feature = "fastcdc")]
-            Commands::Media(cmd_args) => command::media::execute_safe(cmd_args, &output).await?,
-            Commands::SparseView(cmd_args) => {
-                command::sparse_view::execute_safe(cmd_args, &output).await?
-            }
-            Commands::Metadata(cmd_args) => {
-                command::metadata::execute_safe(cmd_args, &output).await?
-            }
-            Commands::Memory(cmd_args) => command::memory::execute_safe(cmd_args, &output).await?,
-            Commands::Dirty(cmd_args) => command::dirty::execute_safe(cmd_args, &output).await?,
-            Commands::Auth(cmd_args) => command::auth::execute_safe(cmd_args, &output).await?,
-            Commands::Login(cmd_args) => command::account::login(cmd_args, &output).await?,
-            Commands::Whoami(cmd_args) => command::account::whoami(cmd_args, &output).await?,
-            Commands::Logout(cmd_args) => command::account::logout(cmd_args, &output).await?,
-            Commands::Revision(cmd_args) => {
-                command::revision::execute_safe(cmd_args, &output).await?
-            }
-            Commands::Service(cmd_args) => {
-                command::service::execute_safe(cmd_args, &output).await?
-            }
-            Commands::Shortlog(cmd_args) => {
-                command::shortlog::execute_safe(cmd_args, &output).await?
-            }
-            Commands::Show(cmd_args) => command::show::execute_safe(cmd_args, &output).await?,
-            Commands::ShowRef(cmd_args) => {
-                command::show_ref::execute_safe(cmd_args, &output).await?
-            }
-            Commands::FormatPatch(cmd_args) => {
-                command::format_patch::execute_safe(cmd_args, &output).await?
-            }
-            Commands::Am(cmd_args) => command::am::execute_safe(cmd_args, &output).await?,
-            Commands::Mailinfo(cmd_args) => command::mailinfo::execute_safe(cmd_args, &output)?,
-            Commands::ForEachRef(cmd_args) => {
-                command::for_each_ref::execute_safe(cmd_args, &output).await?
-            }
-            Commands::LsRemote(cmd_args) => {
-                command::ls_remote::execute_safe(cmd_args, &output).await?
-            }
-            Commands::LsTree(cmd_args) => command::ls_tree::execute_safe(cmd_args, &output).await?,
-            Commands::SymbolicRef(cmd_args) => {
-                command::symbolic_ref::execute_safe(cmd_args, &output).await?
-            }
-            Commands::Var(cmd_args) => command::var::execute_safe(cmd_args, &output).await?,
-            Commands::Branch(cmd_args) => command::branch::execute_safe(cmd_args, &output).await?,
-            Commands::Tag(cmd_args) => command::tag::execute_safe(cmd_args, &output).await?,
-            Commands::Commit(cmd_args) => command::commit::execute_safe(cmd_args, &output).await?,
-            Commands::Switch(cmd_args) => command::switch::execute_safe(cmd_args, &output).await?,
-            Commands::Rebase(cmd_args) => command::rebase::execute_safe(cmd_args, &output).await?,
-            Commands::Merge(cmd_args) => command::merge::execute_safe(cmd_args, &output).await?,
-            Commands::Mergetool(cmd_args) => {
-                command::mergetool::execute_safe(cmd_args, &output).await?
-            }
-            Commands::MergeFile(cmd_args) => {
-                command::merge_file::execute_safe(cmd_args, &output).await?
-            }
-            Commands::MergeBase(cmd_args) => {
-                command::merge_base::execute_safe(cmd_args, &output).await?
-            }
-            Commands::Apply(cmd_args) => command::apply::execute_safe(cmd_args, &output).await?,
-            Commands::DiffTree(cmd_args) => {
-                command::diff_plumbing::execute_tree_safe(cmd_args, &output).await?
-            }
-            Commands::DiffIndex(cmd_args) => {
-                command::diff_plumbing::execute_index_safe(cmd_args, &output).await?
-            }
-            Commands::DiffFiles(cmd_args) => {
-                command::diff_plumbing::execute_files_safe(cmd_args, &output).await?
-            }
-            Commands::Credential(cmd_args) => {
-                command::credential::execute_safe(cmd_args, &output).await?
-            }
-            Commands::Rerere(cmd_args) => command::rerere::execute_safe(cmd_args, &output).await?,
-            Commands::Reset(cmd_args) => command::reset::execute_safe(cmd_args, &output).await?,
-            Commands::RevParse(cmd_args) => {
-                command::rev_parse::execute_safe(cmd_args, &output).await?
-            }
-            Commands::RevList(cmd_args) => {
-                command::rev_list::execute_safe(cmd_args, &output).await?
-            }
-            Commands::Mv(cmd_args) => command::mv::execute_safe(cmd_args, &output).await?,
-            Commands::Describe(cmd_args) => {
-                command::describe::execute_safe(cmd_args, &output).await?
-            }
-            Commands::Notes(cmd_args) => {
-                command::notes::execute_safe(cmd_args, &output, &utf8_argv).await?
-            }
-            Commands::CherryPick(cmd_args) => {
-                command::cherry_pick::execute_safe(cmd_args, &output).await?
-            }
-            Commands::Push(cmd_args) => command::push::execute_safe(cmd_args, &output).await?,
-            Commands::CatFile(cmd_args) => {
-                command::cat_file::execute_safe(cmd_args, &output).await?
-            }
-            Commands::CheckIgnore(cmd_args) => {
-                command::check_ignore::execute_safe(cmd_args, &output).await?
-            }
-            Commands::CheckAttr(cmd_args) => {
-                command::check_attr::execute_safe(cmd_args, &output).await?
-            }
-            Commands::CheckMailmap(cmd_args) => {
-                command::check_mailmap::execute_safe(cmd_args, &output).await?
-            }
-            Commands::FastExport(cmd_args) => {
-                command::fast_export::execute_safe(cmd_args, &output).await?
-            }
-            Commands::Bundle(cmd_args) => command::bundle::execute_safe(cmd_args, &output).await?,
-            Commands::FastImport(cmd_args) => {
-                command::fast_import::execute_safe(cmd_args, &output).await?
-            }
-            Commands::Completions(cmd_args) => {
-                command::completions::execute_safe(cmd_args, Cli::command(), &output)?
-            }
-            Commands::WriteTree(cmd_args) => {
-                command::write_tree::execute_safe(cmd_args, &output).await?
-            }
-            Commands::CommitTree(cmd_args) => {
-                command::commit_tree::execute_safe(cmd_args, &output).await?
-            }
-            Commands::ReadTree(cmd_args) => {
-                command::read_tree::execute_safe(cmd_args, &output).await?
-            }
-            Commands::UpdateIndex(cmd_args) => {
-                command::update_index::execute_safe(cmd_args, &output).await?
-            }
-            Commands::UpdateRef(cmd_args) => {
-                command::update_ref::execute_safe(cmd_args, &output).await?
-            }
-            Commands::Archive(cmd_args) => {
-                command::archive::execute_safe(cmd_args, &output).await?
-            }
-            Commands::HashObject(cmd_args) => {
-                command::hash_object::execute_safe(cmd_args, &output).await?
-            }
-            Commands::VerifyPack(cmd_args) => {
-                command::verify_pack::execute_safe(cmd_args, &output).await?
-            }
-            Commands::CountObjects(cmd_args) => {
-                command::count_objects::execute_safe(cmd_args, &output).await?
-            }
-            Commands::IndexPack(cmd_args) => command::index_pack::execute_safe(cmd_args, &output)?,
-            Commands::PackObjects(cmd_args) => {
-                command::pack_objects::execute_safe(cmd_args, &output).await?
-            }
-            Commands::Fetch(cmd_args) => {
-                // Git runs auto-maintenance after a successful fetch. The
-                // command-level shared hold is released first so `gc` can take
-                // its own maintenance lock.
-                let auto_gc = !cmd_args.dry_run && !cmd_args.no_auto_gc;
-                command::fetch::execute_safe(cmd_args, &output).await?;
-                if auto_gc {
-                    maintenance_lock.take();
-                    command::gc::run_auto_maintenance(&output).await;
+        let remote_prune_name = match &args.command {
+            Commands::Remote(command::remote::RemoteCmds::Prune {
+                name,
+                dry_run: false,
+            }) => Some(name.clone()),
+            _ => None,
+        };
+        let central_operation_meta = if use_central_operation_boundary
+            && !matches!(
+                operation_class,
+                crate::internal::operation::MutationClass::ReadOnly
+                    | crate::internal::operation::MutationClass::InternalWorker
+            ) {
+            Some(operation_metadata_for_command(&args.command, &utf8_argv).await)
+        } else {
+            None
+        };
+        let auto_maintenance_slot = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let no_replace_objects = args.no_replace_objects;
+        let no_lazy_fetch = args.no_lazy_fetch;
+        let raw_command_future = async {
+            match args.command {
+                Commands::Init(cmd_args) => {
+                    let original_dir = utils::util::cur_dir();
+                    let storage =
+                        command::init::execute_safe_with_storage(cmd_args, &output).await?;
+                    set_local_hash_kind_for_storage(&storage).await?;
+                    #[cfg(test)]
+                    let _cwd_lock = crate::utils::test::cwd_lock_guard();
+                    env::set_current_dir(&original_dir).map_err(|e| {
+                        CliError::fatal(format!(
+                            "failed to restore working directory '{}': {}",
+                            original_dir.display(),
+                            e
+                        ))
+                    })?;
+                }
+                Commands::Clone(cmd_args) => {
+                    command::clone::execute_safe(cmd_args, &output).await?
+                }
+                Commands::Automation(cmd_args) => {
+                    command::automation::execute_safe(cmd_args, &output).await?
+                }
+                Commands::Sandbox(cmd_args) => {
+                    command::sandbox::execute_safe(cmd_args, &output).await?
+                }
+                Commands::Add(cmd_args) => command::add::execute_safe(cmd_args, &output).await?,
+                Commands::Rm(cmd_args) => command::remove::execute_safe(cmd_args, &output).await?,
+                Commands::Restore(cmd_args) => {
+                    command::restore::execute_cli_safe(cmd_args, &output).await?
+                }
+                Commands::Status(cmd_args) => {
+                    command::status::execute_safe_with_resolution(
+                        cmd_args,
+                        &output,
+                        Some(&status_resolution),
+                    )
+                    .await?
+                }
+                Commands::Clean(cmd_args) => {
+                    command::clean::execute_safe(cmd_args, &output).await?
+                }
+                Commands::Stash(cmd) => command::stash::execute_safe(cmd, &output).await?,
+                Commands::Lfs(cmd) => command::lfs::execute_safe(cmd, &output).await?,
+                Commands::LsFiles(cmd_args) => {
+                    command::ls_files::execute_safe(cmd_args, &output).await?
+                }
+                Commands::Log(cmd_args) => {
+                    let positions = log_diff_format_positions.ok_or_else(|| {
+                        CliError::fatal("failed to recover parsed `log` option order")
+                            .with_stable_code(
+                                crate::utils::error::StableErrorCode::InternalInvariant,
+                            )
+                    })?;
+                    command::log::execute_safe_with_positions_and_identity_filters(
+                        cmd_args,
+                        &output,
+                        positions,
+                        log_identity_filters,
+                    )
+                    .await?
+                }
+                Commands::Logfile(cmd_args) => {
+                    command::logfile::execute_safe(cmd_args, &output).await?
+                }
+                Commands::Upgrade(cmd_args) => {
+                    command::upgrade::execute_safe(cmd_args, &output).await?
+                }
+                Commands::Ui(cmd_args) => command::ui::execute(cmd_args)?,
+                Commands::Cache(cmd_args) => {
+                    command::cache::execute_safe(cmd_args, &output).await?
+                }
+                Commands::Layer(cmd_args) => {
+                    command::layer::execute_safe(cmd_args, &output).await?
+                }
+                Commands::File(cmd_args) => command::file::execute_safe(cmd_args, &output).await?,
+                Commands::Alternates(cmd_args) => {
+                    command::alternates::execute_safe(cmd_args, &output).await?
+                }
+                Commands::Deps(cmd_args) => command::deps::execute_safe(cmd_args, &output).await?,
+                Commands::Hydrate(cmd_args) => {
+                    command::hydrate::execute_safe(cmd_args, &output).await?
+                }
+                #[cfg(feature = "fastcdc")]
+                Commands::Media(cmd_args) => {
+                    command::media::execute_safe(cmd_args, &output).await?
+                }
+                Commands::SparseView(cmd_args) => {
+                    command::sparse_view::execute_safe(cmd_args, &output).await?
+                }
+                Commands::SparseCheckout(cmd_args) => {
+                    command::sparse_checkout::execute_safe(cmd_args, &output).await?
+                }
+                Commands::Metadata(cmd_args) => {
+                    command::metadata::execute_safe(cmd_args, &output).await?
+                }
+                Commands::Memory(cmd_args) => {
+                    command::memory::execute_safe(cmd_args, &output).await?
+                }
+                Commands::Dirty(cmd_args) => {
+                    command::dirty::execute_safe(cmd_args, &output).await?
+                }
+                Commands::Auth(cmd_args) => command::auth::execute_safe(cmd_args, &output).await?,
+                Commands::Login(cmd_args) => command::account::login(cmd_args, &output).await?,
+                Commands::Whoami(cmd_args) => command::account::whoami(cmd_args, &output).await?,
+                Commands::Logout(cmd_args) => command::account::logout(cmd_args, &output).await?,
+                Commands::Revision(cmd_args) => {
+                    command::revision::execute_safe(cmd_args, &output).await?
+                }
+                Commands::Service(cmd_args) => {
+                    command::service::execute_safe(cmd_args, &output).await?
+                }
+                Commands::Shortlog(cmd_args) => {
+                    command::shortlog::execute_safe(cmd_args, &output).await?
+                }
+                Commands::Show(cmd_args) => command::show::execute_safe(cmd_args, &output).await?,
+                Commands::ShowRef(cmd_args) => {
+                    command::show_ref::execute_safe(cmd_args, &output).await?
+                }
+                Commands::ShowBranch(cmd_args) => {
+                    command::show_branch::execute_safe(cmd_args, &output).await?
+                }
+                Commands::FormatPatch(cmd_args) => {
+                    command::format_patch::execute_safe(cmd_args, &output).await?
+                }
+                Commands::Am(cmd_args) => command::am::execute_safe(cmd_args, &output).await?,
+                Commands::Mailinfo(cmd_args) => {
+                    command::mailinfo::execute_safe(cmd_args, &output).await?
+                }
+                Commands::ForEachRef(cmd_args) => {
+                    command::for_each_ref::execute_safe(cmd_args, &output).await?
+                }
+                Commands::LsRemote(cmd_args) => {
+                    command::ls_remote::execute_safe(cmd_args, &output).await?
+                }
+                Commands::LsTree(cmd_args) => {
+                    command::ls_tree::execute_safe(cmd_args, &output).await?
+                }
+                Commands::SymbolicRef(cmd_args) => {
+                    command::symbolic_ref::execute_safe(cmd_args, &output).await?
+                }
+                Commands::Var(cmd_args) => command::var::execute_safe(cmd_args, &output).await?,
+                Commands::Branch(cmd_args) => {
+                    command::branch::execute_safe(cmd_args, &output).await?
+                }
+                Commands::Tag(cmd_args) => command::tag::execute_safe(cmd_args, &output).await?,
+                Commands::Commit(cmd_args) => {
+                    command::commit::execute_safe(cmd_args, &output).await?
+                }
+                Commands::Switch(cmd_args) => {
+                    command::switch::execute_safe(cmd_args, &output).await?
+                }
+                Commands::Rebase(cmd_args) => {
+                    command::rebase::execute_safe(cmd_args, &output).await?
+                }
+                Commands::Merge(cmd_args) => {
+                    command::merge::execute_safe(cmd_args, &output).await?
+                }
+                Commands::Mergetool(cmd_args) => {
+                    command::mergetool::execute_safe(cmd_args, &output).await?
+                }
+                Commands::MergeFile(cmd_args) => {
+                    command::merge_file::execute_safe(cmd_args, &output).await?
+                }
+                Commands::MergeTree(cmd_args) => {
+                    command::merge_tree::execute_safe(cmd_args, &output).await?
+                }
+                Commands::MergeBase(cmd_args) => {
+                    command::merge_base::execute_safe(cmd_args, &output).await?
+                }
+                Commands::FmtMergeMsg(cmd_args) => {
+                    command::fmt_merge_msg::execute_safe(cmd_args, &output).await?
+                }
+                Commands::Apply(cmd_args) => {
+                    command::apply::execute_safe(cmd_args, &output).await?
+                }
+                Commands::DiffTree(cmd_args) => {
+                    command::diff_plumbing::execute_tree_safe(cmd_args, &output).await?
+                }
+                Commands::DiffIndex(cmd_args) => {
+                    command::diff_plumbing::execute_index_safe(cmd_args, &output).await?
+                }
+                Commands::DiffFiles(cmd_args) => {
+                    command::diff_plumbing::execute_files_safe(cmd_args, &output).await?
+                }
+                Commands::DiffPairs(cmd_args) => {
+                    command::diff_pairs::execute_safe(cmd_args, &output).await?
+                }
+                Commands::Credential(cmd_args) => {
+                    command::credential::execute_safe(cmd_args, &output).await?
+                }
+                Commands::Rerere(cmd_args) => {
+                    command::rerere::execute_safe(cmd_args, &output).await?
+                }
+                Commands::Reset(cmd_args) => {
+                    command::reset::execute_safe(cmd_args, &output).await?
+                }
+                Commands::RevParse(cmd_args) => {
+                    command::rev_parse::execute_safe(cmd_args, &output).await?
+                }
+                Commands::RevList(cmd_args) => {
+                    command::rev_list::execute_safe(cmd_args, &output).await?
+                }
+                Commands::Mv(cmd_args) => command::mv::execute_safe(cmd_args, &output).await?,
+                Commands::Describe(cmd_args) => {
+                    command::describe::execute_safe(cmd_args, &output).await?
+                }
+                Commands::NameRev(cmd_args) => {
+                    command::name_rev::execute_safe(cmd_args, &output).await?
+                }
+                Commands::Notes(cmd_args) => {
+                    command::notes::execute_safe(cmd_args, &output, &utf8_argv).await?
+                }
+                Commands::CherryPick(cmd_args) => {
+                    command::cherry_pick::execute_safe(cmd_args, &output).await?
+                }
+                Commands::Push(cmd_args) => command::push::execute_safe(cmd_args, &output).await?,
+                Commands::CatFile(cmd_args) => {
+                    command::cat_file::execute_safe(cmd_args, &output).await?
+                }
+                Commands::CheckIgnore(cmd_args) => {
+                    command::check_ignore::execute_safe(cmd_args, &output).await?
+                }
+                Commands::CheckAttr(cmd_args) => {
+                    command::check_attr::execute_safe(cmd_args, &output).await?
+                }
+                Commands::CheckMailmap(cmd_args) => {
+                    command::check_mailmap::execute_safe(cmd_args, &output).await?
+                }
+                Commands::FastExport(cmd_args) => {
+                    command::fast_export::execute_safe(cmd_args, &output).await?
+                }
+                Commands::Bundle(cmd_args) => {
+                    command::bundle::execute_safe(cmd_args, &output).await?
+                }
+                Commands::FastImport(cmd_args) => {
+                    command::fast_import::execute_safe(cmd_args, &output).await?
+                }
+                Commands::Completions(cmd_args) => {
+                    command::completions::execute_safe(cmd_args, Cli::command(), &output)?
+                }
+                Commands::WriteTree(cmd_args) => {
+                    command::write_tree::execute_safe(cmd_args, &output).await?
+                }
+                Commands::Mktree(cmd_args) => {
+                    command::mktree::execute_safe(cmd_args, &output).await?
+                }
+                Commands::Mktag(cmd_args) => {
+                    command::mktag::execute_safe(cmd_args, &output).await?
+                }
+                Commands::CommitTree(cmd_args) => {
+                    command::commit_tree::execute_safe(cmd_args, &output).await?
+                }
+                Commands::ReadTree(cmd_args) => {
+                    command::read_tree::execute_safe(cmd_args, &output).await?
+                }
+                Commands::CheckoutIndex(cmd_args) => {
+                    command::checkout_index::execute_safe(cmd_args, &output).await?
+                }
+                Commands::UpdateIndex(cmd_args) => {
+                    command::update_index::execute_safe(cmd_args, &output).await?
+                }
+                Commands::UpdateRef(cmd_args) => {
+                    command::update_ref::execute_safe(cmd_args, &output).await?
+                }
+                Commands::Archive(cmd_args) => {
+                    command::archive::execute_safe_with_projection(
+                        cmd_args,
+                        archive_projection.is_archive.then_some(&archive_projection),
+                        &output,
+                    )
+                    .await?
+                }
+                Commands::HashObject(cmd_args) => {
+                    command::hash_object::execute_safe(cmd_args, &output).await?
+                }
+                Commands::VerifyCommit(cmd_args) => {
+                    command::verify_commit::execute_safe(cmd_args, &output).await?
+                }
+                Commands::VerifyPack(cmd_args) => {
+                    command::verify_pack::execute_safe(cmd_args, &output).await?
+                }
+                Commands::CountObjects(cmd_args) => {
+                    command::count_objects::execute_safe(cmd_args, &output).await?
+                }
+                Commands::IndexPack(cmd_args) => {
+                    command::index_pack::execute_safe(cmd_args, &output)?
+                }
+                Commands::PackObjects(cmd_args) => {
+                    command::pack_objects::execute_safe(cmd_args, &output).await?
+                }
+                Commands::MultiPackIndex(cmd_args) => {
+                    command::multi_pack_index::execute_safe(cmd_args, &output).await?
+                }
+                Commands::ReceivePack(cmd_args) => {
+                    command::receive_pack::execute_safe(
+                        cmd_args,
+                        args.namespace.as_deref(),
+                        &output,
+                    )
+                    .await?
+                }
+                Commands::UploadPack(cmd_args) => {
+                    command::upload_pack::execute_safe(cmd_args, args.namespace.as_deref(), &output)
+                        .await?
+                }
+                Commands::Fetch(cmd_args) => {
+                    // Git runs auto-maintenance after a successful fetch. The
+                    // command-level shared hold is released first so `gc` can take
+                    // its own maintenance lock.
+                    let auto_gc = !cmd_args.dry_run && !cmd_args.no_auto_gc;
+                    command::fetch::execute_safe(cmd_args, &output).await?;
+                    if auto_gc {
+                        maintenance_lock.take();
+                        command::gc::run_auto_maintenance(&output).await;
+                    }
+                }
+                Commands::Fsck(cmd_args) => command::fsck::execute_safe(cmd_args, &output).await?,
+                Commands::Gc(cmd_args) => command::gc::execute_safe(cmd_args, &output).await?,
+                Commands::Maintenance(cmd_args) => {
+                    command::maintenance::execute_safe(cmd_args, &output).await?
+                }
+                Commands::Repack(cmd_args) => {
+                    command::repack::execute_safe(cmd_args, &output).await?
+                }
+                Commands::PackRefs(cmd_args) => {
+                    command::pack_refs::execute_safe(cmd_args, &output).await?
+                }
+                Commands::CommitGraph(cmd_args) => {
+                    command::commit_graph::execute_safe(cmd_args, &output).await?
+                }
+                Commands::Diff(cmd_args) => command::diff::execute_safe(cmd_args, &output).await?,
+                Commands::RangeDiff(cmd_args) => {
+                    command::range_diff::execute_safe(cmd_args, &output).await?
+                }
+                Commands::Grep(cmd_args) => {
+                    command::grep::execute_safe_with_resolution(
+                        cmd_args,
+                        &output,
+                        grep_resolution.is_grep.then_some(&grep_resolution),
+                        color_explicit,
+                    )
+                    .await?
+                }
+                Commands::Blame(cmd_args) => {
+                    command::blame::execute_safe(cmd_args, &output).await?
+                }
+                Commands::Revert(cmd_args) => {
+                    command::revert::execute_safe(cmd_args, &output).await?
+                }
+                Commands::Replace(cmd_args) => {
+                    command::replace::execute_safe(cmd_args, &output).await?
+                }
+                Commands::Remote(cmd) => command::remote::execute_safe(cmd, &output).await?,
+                Commands::Open(cmd_args) => command::open::execute_safe(cmd_args, &output).await?,
+                Commands::Pull(cmd_args) => command::pull::execute_safe(cmd_args, &output).await?,
+                Commands::Config(cmd_args) => {
+                    command::config::execute_safe(cmd_args, &output).await?
+                }
+                Commands::Checkout(cmd_args) => {
+                    command::checkout::execute_safe(cmd_args, &output).await?
+                }
+                Commands::Reflog(cmd_args) => {
+                    command::reflog::execute_safe(cmd_args, &output).await?
+                }
+                Commands::Op(cmd_args) => command::op::execute_safe(cmd_args, &output).await?,
+                Commands::Worktree(cmd_args) => {
+                    command::worktree::execute_safe(cmd_args, &output).await?
+                }
+                Commands::Submodule(cmd_args) => {
+                    command::submodule::execute_safe(cmd_args, &output).await?
+                }
+                Commands::Cloud(cmd_args) => {
+                    command::cloud::execute_safe(cmd_args, &output).await?
+                }
+                Commands::Mega2(cmd_args) => {
+                    command::mega2::execute_safe(cmd_args, &output).await?
+                }
+                Commands::Agent(cmd_args) => {
+                    command::agent::execute_safe(cmd_args, &output, None).await?
+                }
+                Commands::Review(cmd_args) => {
+                    command::agent::review::execute_safe(cmd_args, &output).await?
+                }
+                Commands::Investigate(cmd_args) => {
+                    command::agent::investigate::execute_safe(cmd_args, &output).await?
+                }
+                Commands::Hooks(cmd_args) => {
+                    command::hooks::execute_safe(cmd_args, &output, None).await?
+                }
+                Commands::Bisect(bisect_cmd) => {
+                    command::bisect::execute_safe(bisect_cmd, &output).await?
                 }
             }
-            Commands::Fsck(cmd_args) => command::fsck::execute_safe(cmd_args, &output).await?,
-            Commands::Gc(cmd_args) => command::gc::execute_safe(cmd_args, &output).await?,
-            Commands::Maintenance(cmd_args) => {
-                command::maintenance::execute_safe(cmd_args, &output).await?
+            Ok(())
+        };
+        let command_future = Box::pin(libra_core::utils::util::with_lazy_fetch_suppressed_if(
+            no_lazy_fetch,
+            libra_core::internal::replace::with_peel_suppressed_if(
+                no_replace_objects,
+                command::commit::with_auto_maintenance_request_slot(
+                    auto_maintenance_slot.clone(),
+                    raw_command_future,
+                ),
+            ),
+        ));
+        let command_result: CliResult<()> = if let Some(scope) =
+            crate::internal::worktree_scope::WorktreeScope::request_scope()
+            && !matches!(
+                operation_class,
+                crate::internal::operation::MutationClass::ReadOnly
+                    | crate::internal::operation::MutationClass::InternalWorker
+            )
+            && use_central_operation_boundary
+        {
+            let meta = central_operation_meta.ok_or_else(|| {
+                CliError::fatal("internal error: missing central operation metadata")
+            })?;
+            let outcome = crate::internal::operation::run_with_operation(
+                &scope,
+                meta,
+                operation_class,
+                |_txn| async move {
+                    command_future
+                        .await
+                        .map_err(crate::internal::operation::OperationError::Cli)
+                },
+            )
+            .await;
+            match outcome {
+                Ok(_) => Ok(()),
+                Err(crate::internal::operation::OperationError::Cli(error)) => Err(error),
+                Err(error) => Err(operation_error_to_cli(error, remote_prune_name.as_deref())),
             }
-            Commands::Repack(cmd_args) => command::repack::execute_safe(cmd_args, &output).await?,
-            Commands::Diff(cmd_args) => command::diff::execute_safe(cmd_args, &output).await?,
-            Commands::Grep(cmd_args) => command::grep::execute_safe(cmd_args, &output).await?,
-            Commands::Blame(cmd_args) => command::blame::execute_safe(cmd_args, &output).await?,
-            Commands::Revert(cmd_args) => command::revert::execute_safe(cmd_args, &output).await?,
-            Commands::Replace(cmd_args) => {
-                command::replace::execute_safe(cmd_args, &output).await?
-            }
-            Commands::Remote(cmd) => command::remote::execute_safe(cmd, &output).await?,
-            Commands::Open(cmd_args) => command::open::execute_safe(cmd_args, &output).await?,
-            Commands::Pull(cmd_args) => command::pull::execute_safe(cmd_args, &output).await?,
-            Commands::Config(cmd_args) => command::config::execute_safe(cmd_args, &output).await?,
-            Commands::Checkout(cmd_args) => {
-                command::checkout::execute_safe(cmd_args, &output).await?
-            }
-            Commands::Reflog(cmd_args) => command::reflog::execute_safe(cmd_args, &output).await?,
-            Commands::Op(cmd_args) => command::op::execute_safe(cmd_args, &output).await?,
-            Commands::Worktree(cmd_args) => {
-                command::worktree::execute_safe(cmd_args, &output).await?
-            }
-            Commands::Cloud(cmd_args) => command::cloud::execute_safe(cmd_args, &output).await?,
-            Commands::Mega2(cmd_args) => command::mega2::execute_safe(cmd_args, &output).await?,
-            Commands::Agent(cmd_args) => {
-                command::agent::execute_safe(cmd_args, &output, None).await?
-            }
-            Commands::Review(cmd_args) => {
-                command::agent::review::execute_safe(cmd_args, &output).await?
-            }
-            Commands::Investigate(cmd_args) => {
-                command::agent::investigate::execute_safe(cmd_args, &output).await?
-            }
-            Commands::Hooks(cmd_args) => {
-                command::hooks::execute_safe(cmd_args, &output, None).await?
-            }
-            Commands::Bisect(bisect_cmd) => {
-                command::bisect::execute_safe(bisect_cmd, &output).await?
-            }
+        } else {
+            command_future.await
+        };
+
+        background_index_guard.finish(command_result.is_err()).await;
+
+        command_result?;
+
+        // ADR-CS-03 (CS-25a / CS-25i / CS-25e / CS-25b): Release the
+        // command-level shared maintenance lock before spawning post-commit
+        // automatic maintenance so the child `maintenance run --auto` can
+        // immediately acquire `MaintenanceLock::exclusive` without deadlocking
+        // against its parent. `run_with_operation` has already finished, so
+        // `ScopeLease` is released too.
+        let pending_auto_maintenance = auto_maintenance_slot
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take());
+        if let Some(request) = pending_auto_maintenance {
+            maintenance_lock.take();
+            run_post_commit_auto_maintenance(request).await;
         }
+
+        // Check only after the queue outcome has been recorded, so
+        // --exit-code-on-warning also covers durable pending index repair.
+        if output.exit_code_on_warning && utils::output::warning_was_emitted() {
+            return Err(CliError::failure("command completed with warnings")
+                .with_stable_code(utils::error::StableErrorCode::WarningEmitted));
+        }
+
         Ok(())
-    };
-    let command_result: CliResult<()> = if let Some(scope) =
-        crate::internal::worktree_scope::WorktreeScope::request_scope()
-        && !matches!(
-            operation_class,
-            crate::internal::operation::MutationClass::ReadOnly
-                | crate::internal::operation::MutationClass::InternalWorker
-        )
-        && use_central_operation_boundary
-    {
-        let meta = central_operation_meta
-            .ok_or_else(|| CliError::fatal("internal error: missing central operation metadata"))?;
-        let outcome = crate::internal::operation::run_with_operation(
-            &scope,
-            meta,
-            operation_class,
-            |_txn| async move {
-                command_future
-                    .await
-                    .map_err(crate::internal::operation::OperationError::Cli)
-            },
-        )
-        .await;
-        match outcome {
-            Ok(_) => Ok(()),
-            Err(crate::internal::operation::OperationError::Cli(error)) => Err(error),
-            Err(error) => Err(operation_error_to_cli(error, remote_prune_name.as_deref())),
-        }
+    });
+    if cli_config_overrides.is_empty() {
+        crate::internal::config::with_cli_config_override_lease(None, dispatch_future).await
     } else {
-        command_future.await
+        crate::internal::config::with_cli_config_overrides(
+            std::sync::Arc::new(cli_config_overrides),
+            dispatch_future,
+        )
+        .await
+    }
+}
+
+const TEST_ENV_SENTINEL: &str = "LIBRA_TEST";
+const TEST_MAINTENANCE_SPAWN_PROGRAM_ENV: &str = "LIBRA_TEST_MAINTENANCE_SPAWN_PROGRAM";
+
+/// Decide whether post-commit automatic maintenance is enabled according to
+/// Git `run-command.c:1961-1966` (`ADR-CS-03` / `CS-25a`).
+///
+/// - If `maintenance.auto` is configured, its boolean value decides (ignoring
+///   `gc.auto`).
+/// - Otherwise, enabled iff `gc.auto` is unset or parses to an integer `> 0`.
+async fn is_post_commit_auto_maintenance_enabled() -> bool {
+    use crate::internal::config::{
+        LocalIdentityTarget, parse_git_config_bool, parse_git_config_int,
+        read_cascaded_config_value_strict,
     };
 
-    background_index_guard.finish().await;
-
-    command_result?;
-
-    // Check only after the queue outcome has been recorded, so
-    // --exit-code-on-warning also covers durable pending index repair.
-    if output.exit_code_on_warning && utils::output::warning_was_emitted() {
-        return Err(CliError::failure("command completed with warnings")
-            .with_stable_code(utils::error::StableErrorCode::WarningEmitted));
+    match read_cascaded_config_value_strict(LocalIdentityTarget::CurrentRepo, "maintenance.auto")
+        .await
+    {
+        Ok(Some(raw)) => match parse_git_config_bool(&raw) {
+            Some(enabled) => return enabled,
+            None => {
+                tracing::debug!(
+                    value = %raw,
+                    "ignoring invalid boolean value for maintenance.auto during post-commit auto-maintenance"
+                );
+                return false;
+            }
+        },
+        Ok(None) => {}
+        Err(err) => {
+            tracing::debug!(
+                error = %format!("{err:#}"),
+                "failed to read maintenance.auto during post-commit auto-maintenance"
+            );
+            return false;
+        }
     }
 
-    Ok(())
+    match read_cascaded_config_value_strict(LocalIdentityTarget::CurrentRepo, "gc.auto").await {
+        Ok(Some(raw)) => {
+            let normalized = raw.trim().to_ascii_lowercase();
+            match parse_git_config_int(&normalized) {
+                Some(threshold) => threshold > 0,
+                None => {
+                    tracing::debug!(
+                        value = %raw,
+                        "ignoring invalid integer value for gc.auto during post-commit auto-maintenance"
+                    );
+                    false
+                }
+            }
+        }
+        Ok(None) => true,
+        Err(err) => {
+            tracing::debug!(
+                error = %format!("{err:#}"),
+                "failed to read gc.auto during post-commit auto-maintenance"
+            );
+            false
+        }
+    }
+}
+
+/// Resolve whether post-commit automatic maintenance should pass `--detach` or
+/// `--no-detach`, following Git `run-command.c:1974-1982` (`CS-25a`, `CS-25i`,
+/// `CS-25e`):
+///
+/// 1. `maintenance.autoDetach` (wins when configured)
+/// 2. `gc.autoDetach` (fallback when `maintenance.autoDetach` is unset)
+/// 3. default `true` (`--detach`)
+async fn resolve_post_commit_auto_detach() -> bool {
+    use crate::internal::config::{
+        LocalIdentityTarget, parse_git_config_bool, read_cascaded_config_value_strict,
+    };
+
+    match read_cascaded_config_value_strict(
+        LocalIdentityTarget::CurrentRepo,
+        "maintenance.autoDetach",
+    )
+    .await
+    {
+        Ok(Some(raw)) => {
+            if let Some(detach) = parse_git_config_bool(&raw) {
+                return detach;
+            }
+            tracing::debug!(
+                value = %raw,
+                "ignoring invalid boolean value for maintenance.autoDetach during post-commit auto-maintenance"
+            );
+            return true;
+        }
+        Ok(None) => {}
+        Err(err) => {
+            tracing::debug!(
+                error = %format!("{err:#}"),
+                "failed to read maintenance.autoDetach during post-commit auto-maintenance"
+            );
+        }
+    }
+
+    match read_cascaded_config_value_strict(LocalIdentityTarget::CurrentRepo, "gc.autoDetach").await
+    {
+        Ok(Some(raw)) => {
+            if let Some(detach) = parse_git_config_bool(&raw) {
+                return detach;
+            }
+            tracing::debug!(
+                value = %raw,
+                "ignoring invalid boolean value for gc.autoDetach during post-commit auto-maintenance"
+            );
+        }
+        Ok(None) => {}
+        Err(err) => {
+            tracing::debug!(
+                error = %format!("{err:#}"),
+                "failed to read gc.autoDetach during post-commit auto-maintenance"
+            );
+        }
+    }
+
+    true
+}
+
+fn resolve_auto_maintenance_program_from(
+    test_sentinel: Option<&str>,
+    override_program: Option<&std::ffi::OsStr>,
+) -> std::io::Result<std::path::PathBuf> {
+    if test_sentinel == Some("1")
+        && let Some(program) = override_program
+        && !program.is_empty()
+    {
+        return Ok(std::path::PathBuf::from(program));
+    }
+    std::env::current_exe()
+}
+
+fn resolve_auto_maintenance_program() -> std::io::Result<std::path::PathBuf> {
+    resolve_auto_maintenance_program_from(
+        std::env::var(TEST_ENV_SENTINEL).ok().as_deref(),
+        std::env::var_os(TEST_MAINTENANCE_SPAWN_PROGRAM_ENV).as_deref(),
+    )
+}
+
+fn build_auto_maintenance_command_args(
+    git_dir: Option<&Path>,
+    work_tree: Option<&Path>,
+    bare: bool,
+    config_overrides: Option<&crate::internal::config::CliConfigOverrides>,
+    quiet: bool,
+    detach: bool,
+) -> (Vec<std::ffi::OsString>, [&'static str; 5]) {
+    let quiet_flag = if quiet { "--quiet" } else { "--no-quiet" };
+    let detach_flag = if detach { "--detach" } else { "--no-detach" };
+    let git_args = ["maintenance", "run", "--auto", quiet_flag, detach_flag];
+
+    let mut args = Vec::with_capacity(git_args.len() + 8);
+    if let Some(git_dir) = git_dir {
+        args.push(std::ffi::OsString::from("--git-dir"));
+        args.push(git_dir.as_os_str().to_os_string());
+    }
+    if let Some(work_tree) = work_tree {
+        args.push(std::ffi::OsString::from("--work-tree"));
+        args.push(work_tree.as_os_str().to_os_string());
+    }
+    if bare {
+        args.push(std::ffi::OsString::from("--bare"));
+    }
+    if let Some(overrides) = config_overrides {
+        for entry in overrides.entries() {
+            if !command::maintenance::is_safe_maintenance_forwarded_config_key(&entry.raw_key) {
+                continue;
+            }
+            args.push(std::ffi::OsString::from("-c"));
+            args.push(std::ffi::OsString::from(format!(
+                "{}={}",
+                entry.raw_key, entry.value
+            )));
+        }
+    }
+    for arg in git_args {
+        args.push(std::ffi::OsString::from(arg));
+    }
+    (args, git_args)
+}
+
+/// Spawn `libra maintenance run --auto` after a successful non-preview commit
+/// (`ADR-CS-03`, `CS-25a`, `CS-25i`, `CS-25e`).
+///
+/// Mirrors Git `builtin/commit.c:1965`: neither spawn failure nor a non-zero
+/// maintenance exit status ever propagates to `libra commit`'s exit code.
+async fn run_post_commit_auto_maintenance(request: command::commit::AutoMaintenanceRequest) {
+    if !is_post_commit_auto_maintenance_enabled().await {
+        return;
+    }
+
+    let detach = resolve_post_commit_auto_detach().await;
+    let program = match resolve_auto_maintenance_program() {
+        Ok(program) => program,
+        Err(err) => {
+            tracing::debug!(
+                error = %err,
+                "failed to resolve executable for post-commit auto-maintenance"
+            );
+            return;
+        }
+    };
+
+    let overrides = crate::internal::config::current_cli_config_overrides();
+    let (cmd_args, git_args) = build_auto_maintenance_command_args(
+        crate::utils::util::global_git_dir_override(),
+        crate::utils::util::global_work_tree_override(),
+        crate::utils::util::global_bare_context_active(),
+        overrides.as_deref(),
+        request.quiet,
+        detach,
+    );
+
+    let mut cmd = std::process::Command::new(&program);
+    if let Ok(cwd) = std::env::current_dir() {
+        cmd.current_dir(cwd);
+    }
+    cmd.args(cmd_args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+
+    if let Err(err) = utils::trace2::run_traced_git_child(&mut cmd, &git_args) {
+        tracing::debug!(
+            program = %program.display(),
+            error = %err,
+            "post-commit auto-maintenance subprocess failed to spawn"
+        );
+    }
 }
 
 fn operation_error_to_cli(
     error: crate::internal::operation::OperationError,
     remote_prune_name: Option<&str>,
 ) -> CliError {
+    match &error {
+        crate::internal::operation::OperationError::ResetRecoveryPending {
+            op_id,
+            manifest_path,
+        } => {
+            return CliError::conflict(error.to_string())
+                .with_stable_code(crate::utils::error::StableErrorCode::ConflictOperationBlocked)
+                .with_detail("operation_id", op_id.clone())
+                .with_detail("manifest_path", manifest_path.display().to_string());
+        }
+        crate::internal::operation::OperationError::LeaseBusy { scope_key, path } => {
+            return CliError::conflict(error.to_string())
+                .with_stable_code(crate::utils::error::StableErrorCode::ConflictOperationBlocked)
+                .with_detail("scope_key", scope_key.clone())
+                .with_detail("lock_path", path.clone());
+        }
+        crate::internal::operation::OperationError::WorktreeDetached { gitdir } => {
+            return CliError::conflict(error.to_string())
+                .with_stable_code(crate::utils::error::StableErrorCode::ConflictOperationBlocked)
+                .with_detail("gitdir", gitdir.display().to_string());
+        }
+        _ => {}
+    }
     let detail = error.to_string();
     let lower = detail.to_ascii_lowercase();
     // ADR-IN-02 (#473): corrupt stored repository metadata (a reference row or
@@ -4472,6 +8622,9 @@ fn operation_error_to_cli(
         || lower.contains("readonly database")
         || lower.contains("read-only database")
         || lower.contains("database is locked")
+        || lower.contains("verify redb write access before repair")
+        || (lower.contains("storage i/o failure")
+            && (lower.contains("permissiondenied") || lower.contains("permission denied")))
     {
         let message = remote_prune_name.map_or_else(
             || detail.clone(),
@@ -4481,6 +8634,123 @@ fn operation_error_to_cli(
             .with_stable_code(crate::utils::error::StableErrorCode::IoWriteFailed);
     }
     CliError::fatal(detail)
+}
+
+const BACKGROUND_INDEX_DRAIN_BUDGET_SECS: u64 = 60;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DrainWarningPlan {
+    timeout: Option<u64>,
+    failures: Option<usize>,
+}
+
+fn drain_warning_plan(
+    state: command::cloud::CloudBackupConfiguration,
+    drained: bool,
+    new_failures: usize,
+    command_handles_failures: bool,
+) -> DrainWarningPlan {
+    if command_handles_failures {
+        return DrainWarningPlan {
+            timeout: None,
+            failures: None,
+        };
+    }
+    match state {
+        command::cloud::CloudBackupConfiguration::NotConfigured => DrainWarningPlan {
+            timeout: None,
+            failures: None,
+        },
+        command::cloud::CloudBackupConfiguration::Configured
+        | command::cloud::CloudBackupConfiguration::PartiallyConfigured
+        | command::cloud::CloudBackupConfiguration::Unknown => DrainWarningPlan {
+            timeout: (!drained).then_some(BACKGROUND_INDEX_DRAIN_BUDGET_SECS),
+            failures: (new_failures > 0).then_some(new_failures),
+        },
+    }
+}
+
+fn emit_background_index_drain_diagnostics(
+    state: command::cloud::CloudBackupConfiguration,
+    drained: bool,
+    new_failures: usize,
+    command_handles_failures: bool,
+) {
+    if command_handles_failures || (drained && new_failures == 0) {
+        return;
+    }
+    let plan = drain_warning_plan(state, drained, new_failures, command_handles_failures);
+    if matches!(
+        state,
+        command::cloud::CloudBackupConfiguration::NotConfigured
+    ) {
+        let timed_out = !drained;
+        tracing::warn!(
+            target: "libra::object_index_drain",
+            failed_objects = new_failures,
+            timed_out,
+            "local object-index updates remain queued for retry (failed_objects={new_failures}, timed_out={timed_out}); cloud backup is not configured"
+        );
+        return;
+    }
+    if matches!(state, command::cloud::CloudBackupConfiguration::Unknown) {
+        tracing::warn!(
+            target: "libra::object_index_drain",
+            failed_objects = new_failures,
+            timed_out = !drained,
+            "cloud backup configuration probe returned Unknown; failing open with post-envelope warnings"
+        );
+    }
+    if let Some(budget_secs) = plan.timeout {
+        // Post-envelope: the command (and any JSON envelope) already
+        // rendered — stderr is the only channel left (§B.5).
+        utils::error::emit_post_envelope_warning(format!(
+            "cloud object-index updates did not drain within {budget_secs} seconds; their durable repair markers remain pending and the next repository command will retry them"
+        ));
+    }
+    if let Some(count) = plan.failures {
+        // Post-envelope: the command's envelope has already rendered, so this
+        // must reach stderr in every output mode or an --exit-code-on-warning
+        // exit 9 would have no visible reason (§B.5).
+        utils::error::emit_post_envelope_warning(format!(
+            "{count} cloud object-index update(s) remain in the durable repair queue; the next repository command will retry them, and `libra cloud sync` will fail closed until repair succeeds"
+        ));
+    }
+}
+
+async fn finish_background_index_drain_with_probe<F, Fut>(
+    drained: bool,
+    failures_before: usize,
+    failures_after: usize,
+    command_handles_failures: bool,
+    probe: F,
+) where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = command::cloud::CloudBackupConfiguration>,
+{
+    let new_failures = failures_after.saturating_sub(failures_before);
+    if command_handles_failures || (drained && new_failures == 0) {
+        return;
+    }
+    let state = probe().await;
+    emit_background_index_drain_diagnostics(state, drained, new_failures, command_handles_failures);
+}
+
+fn emit_failed_command_background_index_drain_diagnostics(
+    drained: bool,
+    failures_before: usize,
+    failures_after: usize,
+    command_handles_failures: bool,
+) {
+    let new_failures = failures_after.saturating_sub(failures_before);
+    if !command_handles_failures && (!drained || new_failures > 0) {
+        tracing::warn!(
+            target: "libra::object_index_drain",
+            failed_objects = new_failures,
+            timed_out = !drained,
+            "command already failed; suppressing post-envelope cloud object-index stderr warning so the CLI error envelope stays intact; durable repair markers remain pending for the next repository command"
+        );
+    }
 }
 
 struct BackgroundIndexDrainGuard {
@@ -4502,8 +8772,8 @@ impl BackgroundIndexDrainGuard {
         }
     }
 
-    async fn finish(self) {
-        const DRAIN_BUDGET: Duration = Duration::from_secs(60);
+    async fn finish(self, command_failed: bool) {
+        const DRAIN_BUDGET: Duration = Duration::from_secs(BACKGROUND_INDEX_DRAIN_BUDGET_SECS);
         #[cfg(debug_assertions)]
         if let Ok(path) = std::env::var("LIBRA_TEST_OBJECT_INDEX_GENERATION_LOCK_COUNT_PATH") {
             // Debug-build test hook for M-BATCH B1: report how many repository-wide
@@ -4515,37 +8785,35 @@ impl BackgroundIndexDrainGuard {
             Instant::now() + DRAIN_BUDGET,
         )
         .await;
-        if !drained && !self.command_handles_failures {
-            // Post-envelope: the command (and any JSON envelope) already
-            // rendered — stderr is the only channel left (§B.5).
-            utils::error::emit_post_envelope_warning(format!(
-                "cloud object-index updates did not drain within {} seconds; their durable repair markers remain pending and the next repository command will retry them",
-                DRAIN_BUDGET.as_secs()
-            ));
+        if command_failed {
+            emit_failed_command_background_index_drain_diagnostics(
+                drained,
+                self.failures_before,
+                self.failure_scope.failure_count(),
+                self.command_handles_failures,
+            );
+            return;
         }
-        report_background_index_update_outcome(
+        finish_background_index_drain_with_probe(
+            drained,
             self.failures_before,
             self.failure_scope.failure_count(),
             self.command_handles_failures,
-        );
+            command::cloud::cloud_backup_configuration,
+        )
+        .await;
     }
 }
 
+#[cfg(test)]
 fn report_background_index_update_outcome(
     failures_before: usize,
     failures_after: usize,
     command_handles_failures: bool,
+    state: command::cloud::CloudBackupConfiguration,
 ) {
     let new_failures = failures_after.saturating_sub(failures_before);
-    if new_failures == 0 || command_handles_failures {
-        return;
-    }
-    // Post-envelope: the command's envelope has already rendered, so this
-    // must reach stderr in every output mode or an --exit-code-on-warning
-    // exit 9 would have no visible reason (§B.5).
-    utils::error::emit_post_envelope_warning(format!(
-        "{new_failures} cloud object-index update(s) remain in the durable repair queue; the next repository command will retry them, and `libra cloud sync` will fail closed until repair succeeds"
-    ));
+    emit_background_index_drain_diagnostics(state, true, new_failures, command_handles_failures);
 }
 
 #[cfg(test)]
@@ -4553,6 +8821,26 @@ mod tests {
     use serial_test::serial;
 
     use super::*;
+
+    #[test]
+    fn operation_lease_busy_maps_to_retryable_conflict() {
+        let error = operation_error_to_cli(
+            crate::internal::operation::OperationError::LeaseBusy {
+                scope_key: "repo-id:".to_string(),
+                path: ".libra/info/operation-v2.lock".to_string(),
+            },
+            None,
+        );
+        assert_eq!(
+            error.stable_code(),
+            crate::utils::error::StableErrorCode::ConflictOperationBlocked
+        );
+        let rendered = error.to_string();
+        assert!(rendered.contains("already held"), "{rendered}");
+        assert!(rendered.contains("operation-v2.lock"), "{rendered}");
+        assert!(rendered.contains("wait"), "{rendered}");
+        assert!(!rendered.contains("LBR-INTERNAL-001"), "{rendered}");
+    }
 
     #[tokio::test]
     #[serial(cwd)]
@@ -4720,6 +9008,10 @@ mod tests {
             (&["libra", "clean", "-n"], CommandScope::Worktree),
             (&["libra", "mv", "-n", "f", "g"], CommandScope::Worktree),
             (
+                &["libra", "read-tree", "-n", "HEAD"],
+                CommandScope::ReadOnly,
+            ),
+            (
                 &["libra", "reflog", "expire", "--dry-run", "--all"],
                 CommandScope::Repository,
             ),
@@ -4728,7 +9020,25 @@ mod tests {
                 CommandScope::Repository,
             ),
             (
+                &["libra", "branch", "--delete-merged", "main", "--dry-run"],
+                CommandScope::Repository,
+            ),
+            (
                 &["libra", "cache", "evict", "--dry-run"],
+                CommandScope::Repository,
+            ),
+            (&["libra", "commit", "--dry-run"], CommandScope::Composite),
+            (&["libra", "commit", "--porcelain"], CommandScope::Composite),
+            (
+                &["libra", "merge", "--dry-run", "main"],
+                CommandScope::Composite,
+            ),
+            (
+                &["libra", "notes", "prune", "--dry-run"],
+                CommandScope::Repository,
+            ),
+            (
+                &["libra", "remote", "prune", "--dry-run", "origin"],
                 CommandScope::Repository,
             ),
         ];
@@ -4747,16 +9057,29 @@ mod tests {
         }
 
         // Non-preview forms stay on the mutation boundary.
-        let cli = Cli::try_parse_from(["libra", "add", "-u"]).expect("parse add -u");
-        assert_ne!(
-            operation_class_for_command(&cli.command).await,
-            MutationClass::ReadOnly
-        );
-        let cli = Cli::try_parse_from(["libra", "rm", "f"]).expect("parse rm f");
-        assert_ne!(
-            operation_class_for_command(&cli.command).await,
-            MutationClass::ReadOnly
-        );
+        let non_previews: &[&[&str]] = &[
+            &["libra", "add", "-u"],
+            &["libra", "rm", "f"],
+            &["libra", "clean", "-f"],
+            &["libra", "mv", "f", "g"],
+            &["libra", "reflog", "expire", "--all"],
+            &["libra", "alternates", "prune"],
+            &["libra", "cache", "evict"],
+            &["libra", "commit", "-m", "msg"],
+            &["libra", "merge", "main"],
+            &["libra", "notes", "prune"],
+            &["libra", "remote", "prune", "origin"],
+        ];
+        for argv in non_previews {
+            let cli = Cli::try_parse_from(*argv).unwrap_or_else(|e| {
+                panic!("parse non-preview {argv:?}: {e}");
+            });
+            assert_ne!(
+                operation_class_for_command(&cli.command).await,
+                MutationClass::ReadOnly,
+                "non-preview must stay mutating: {argv:?}"
+            );
+        }
     }
 
     /// G54: parsed tag/remote/reflog/notes forms. Read-only rows are the G1–G13,
@@ -4805,9 +9128,14 @@ mod tests {
             ),
             (&["libra", "tag", "--no-column"], MutationClass::ReadOnly),
             (
-                &["libra", "tag", "--no-column", "v1.*"],
+                &["libra", "tag", "-l", "--no-column", "v1.*"],
                 MutationClass::ReadOnly,
             ),
+            (
+                &["libra", "tag", "--no-column", "v1.0"],
+                MutationClass::RepoMutation,
+            ),
+            (&["libra", "tag", "-d"], MutationClass::ReadOnly),
             (
                 &["libra", "tag", "--verify", "v1.0"],
                 MutationClass::ReadOnly,
@@ -4949,6 +9277,116 @@ mod tests {
             command_has_existing_operation_boundary(&restore_cli.command),
             "cloud restore must bypass the central operation boundary"
         );
+    }
+
+    #[tokio::test]
+    async fn operation_boundary_for_submodule_subcommands() {
+        use crate::internal::operation::MutationClass;
+
+        let cases: &[(&[&str], MutationClass)] = &[
+            (&["libra", "submodule"], MutationClass::ReadOnly),
+            (&["libra", "submodule", "status"], MutationClass::ReadOnly),
+            (&["libra", "submodule", "summary"], MutationClass::ReadOnly),
+            (
+                &[
+                    "libra",
+                    "submodule",
+                    "add",
+                    "https://example.com/sub.git",
+                    "sub",
+                ],
+                MutationClass::RepoMutation,
+            ),
+            (&["libra", "submodule", "init"], MutationClass::RepoMutation),
+            (
+                &["libra", "submodule", "update", "--init"],
+                MutationClass::RepoMutation,
+            ),
+            (
+                &["libra", "submodule", "deinit", "sub"],
+                MutationClass::RepoMutation,
+            ),
+            (&["libra", "submodule", "sync"], MutationClass::RepoMutation),
+            (
+                &[
+                    "libra",
+                    "submodule",
+                    "set-url",
+                    "sub",
+                    "https://example.com/new.git",
+                ],
+                MutationClass::RepoMutation,
+            ),
+            (
+                &["libra", "submodule", "set-branch", "-b", "main", "sub"],
+                MutationClass::RepoMutation,
+            ),
+            (
+                &["libra", "submodule", "absorbgitdirs"],
+                MutationClass::RepoMutation,
+            ),
+            (
+                &["libra", "submodule", "foreach", "echo ok"],
+                MutationClass::ExternalOrUnknown,
+            ),
+        ];
+
+        for (argv, expected) in cases {
+            let cli = Cli::try_parse_from(*argv).unwrap_or_else(|e| {
+                panic!("parse {argv:?}: {e}");
+            });
+            assert_eq!(
+                operation_class_for_command(&cli.command).await,
+                *expected,
+                "operation class for {argv:?}"
+            );
+            assert!(
+                !command_has_existing_operation_boundary(&cli.command),
+                "{argv:?} must use the central operation boundary"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn operation_class_for_command_lfs_matrix() {
+        use crate::internal::operation::MutationClass;
+
+        let cases: &[(&[&str], MutationClass)] = &[
+            (&["libra", "lfs", "locks"], MutationClass::ReadOnly),
+            (&["libra", "lfs", "ls-files"], MutationClass::ReadOnly),
+            (&["libra", "lfs", "track"], MutationClass::ReadOnly),
+            (
+                &["libra", "lfs", "track", "*.bin"],
+                MutationClass::RepoMutation,
+            ),
+            (
+                &["libra", "lfs", "untrack", "*.bin"],
+                MutationClass::RepoMutation,
+            ),
+            (
+                &["libra", "lfs", "lock", "a.bin"],
+                MutationClass::RepoMutation,
+            ),
+            (
+                &["libra", "lfs", "unlock", "a.bin"],
+                MutationClass::RepoMutation,
+            ),
+        ];
+
+        for (argv, expected) in cases {
+            let cli = Cli::try_parse_from(*argv).unwrap_or_else(|e| {
+                panic!("parse {argv:?}: {e}");
+            });
+            assert_eq!(
+                operation_class_for_command(&cli.command).await,
+                *expected,
+                "operation class for {argv:?}"
+            );
+            assert!(
+                !command_has_existing_operation_boundary(&cli.command),
+                "{argv:?} must use the central operation boundary"
+            );
+        }
     }
 
     /// WT-08 (ADR-WT-06): an omitted `stash` subcommand is rewritten to
@@ -5106,6 +9544,10 @@ mod tests {
             ),
             (&["libra", "am", "--abort"], Some(SequencerControl::AmAbort)),
             (
+                &["libra", "am", "--retry"],
+                Some(SequencerControl::AmContinue),
+            ),
+            (
                 &["libra", "bisect", "reset"],
                 Some(SequencerControl::BisectReset),
             ),
@@ -5132,15 +9574,477 @@ mod tests {
     #[test]
     #[serial(cwd, env, warning_tracker)]
     fn background_index_failures_warn_unless_command_owns_stricter_barrier() {
-        output::reset_warning_tracker();
-        report_background_index_update_outcome(4, 6, false);
-        assert!(output::warning_was_emitted());
+        use command::cloud::CloudBackupConfiguration;
+
+        for state in [
+            CloudBackupConfiguration::Configured,
+            CloudBackupConfiguration::PartiallyConfigured,
+            CloudBackupConfiguration::Unknown,
+        ] {
+            output::reset_warning_tracker();
+            report_background_index_update_outcome(4, 6, false, state);
+            assert!(
+                output::warning_was_emitted(),
+                "{state:?} should emit post-envelope warning on new failures"
+            );
+
+            output::reset_warning_tracker();
+            report_background_index_update_outcome(4, 6, true, state);
+            assert!(!output::warning_was_emitted());
+            report_background_index_update_outcome(6, 6, false, state);
+            assert!(!output::warning_was_emitted());
+        }
 
         output::reset_warning_tracker();
-        report_background_index_update_outcome(4, 6, true);
+        report_background_index_update_outcome(
+            4,
+            6,
+            false,
+            CloudBackupConfiguration::NotConfigured,
+        );
+        assert!(
+            !output::warning_was_emitted(),
+            "NotConfigured must not emit a post-envelope warning"
+        );
+    }
+
+    #[test]
+    #[serial(cwd, env, warning_tracker)]
+    fn background_index_post_envelope_level_matrix() {
+        use command::cloud::CloudBackupConfiguration;
+
+        let cases = [
+            (CloudBackupConfiguration::NotConfigured, false),
+            (CloudBackupConfiguration::Configured, true),
+            (CloudBackupConfiguration::PartiallyConfigured, true),
+            (CloudBackupConfiguration::Unknown, true),
+        ];
+        for (state, expect_warning) in cases {
+            // Timeout only
+            output::reset_warning_tracker();
+            emit_background_index_drain_diagnostics(state, false, 0, false);
+            assert_eq!(
+                output::warning_was_emitted(),
+                expect_warning,
+                "timeout-only warning expectation failed for {state:?}"
+            );
+
+            // Failures only
+            output::reset_warning_tracker();
+            emit_background_index_drain_diagnostics(state, true, 3, false);
+            assert_eq!(
+                output::warning_was_emitted(),
+                expect_warning,
+                "failures-only warning expectation failed for {state:?}"
+            );
+
+            // Combined timeout + failures
+            output::reset_warning_tracker();
+            emit_background_index_drain_diagnostics(state, false, 2, false);
+            assert_eq!(
+                output::warning_was_emitted(),
+                expect_warning,
+                "combined warning expectation failed for {state:?}"
+            );
+        }
+    }
+
+    fn capture_object_index_drain_warn_events<F: FnOnce()>(
+        f: F,
+    ) -> Vec<(tracing::Level, Vec<(String, String)>)> {
+        use std::sync::{Arc, Mutex};
+
+        use tracing::{Event, Level, Metadata, Subscriber, field::Visit, span};
+
+        #[derive(Default)]
+        struct FieldRecorder {
+            fields: Vec<(String, String)>,
+        }
+
+        impl Visit for FieldRecorder {
+            fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+                self.fields
+                    .push((field.name().to_string(), value.to_string()));
+            }
+
+            fn record_bool(&mut self, field: &tracing::field::Field, value: bool) {
+                self.fields
+                    .push((field.name().to_string(), value.to_string()));
+            }
+
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                self.fields
+                    .push((field.name().to_string(), format!("{value:?}")));
+            }
+        }
+
+        type CapturedWarnEvent = (Level, Vec<(String, String)>);
+
+        struct WarnCapture {
+            events: Arc<Mutex<Vec<CapturedWarnEvent>>>,
+        }
+
+        impl Subscriber for WarnCapture {
+            fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+                metadata.target() == "libra::object_index_drain"
+            }
+            fn new_span(&self, _: &span::Attributes<'_>) -> span::Id {
+                span::Id::from_u64(1)
+            }
+            fn record(&self, _: &span::Id, _: &span::Record<'_>) {}
+            fn record_follows_from(&self, _: &span::Id, _: &span::Id) {}
+            fn event(&self, event: &Event<'_>) {
+                let mut recorder = FieldRecorder::default();
+                event.record(&mut recorder);
+                self.events
+                    .lock()
+                    .expect("lock warn capture")
+                    .push((*event.metadata().level(), recorder.fields));
+            }
+            fn enter(&self, _: &span::Id) {}
+            fn exit(&self, _: &span::Id) {}
+        }
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = WarnCapture {
+            events: Arc::clone(&events),
+        };
+        tracing::subscriber::with_default(subscriber, f);
+        events.lock().expect("lock captured").clone()
+    }
+
+    #[test]
+    #[serial(cwd, env, warning_tracker)]
+    fn background_index_quiet_diagnostic_names_counts() {
+        use command::cloud::CloudBackupConfiguration;
+        use tracing::Level;
+
+        output::reset_warning_tracker();
+        let captured = capture_object_index_drain_warn_events(|| {
+            emit_background_index_drain_diagnostics(
+                CloudBackupConfiguration::NotConfigured,
+                false,
+                3,
+                false,
+            );
+        });
+        assert!(
+            !output::warning_was_emitted(),
+            "NotConfigured must not trigger post-envelope warning tracker"
+        );
+        assert_eq!(
+            captured.len(),
+            1,
+            "NotConfigured must emit exactly one tracing::warn! event"
+        );
+        assert_eq!(captured[0].0, Level::WARN);
+        assert!(
+            captured[0]
+                .1
+                .iter()
+                .any(|(k, v)| k == "failed_objects" && v == "3"),
+            "warn event must record failed_objects=3: {:?}",
+            captured[0].1
+        );
+        assert!(
+            captured[0]
+                .1
+                .iter()
+                .any(|(k, v)| k == "timed_out" && v == "true"),
+            "warn event must record timed_out=true: {:?}",
+            captured[0].1
+        );
+    }
+
+    #[test]
+    #[serial(cwd, env, warning_tracker)]
+    fn failed_command_drain_suppresses_stderr_warning_and_logs_tracing() {
+        use tracing::Level;
+
+        output::reset_warning_tracker();
+        let captured = capture_object_index_drain_warn_events(|| {
+            emit_failed_command_background_index_drain_diagnostics(false, 2, 8, false);
+        });
+        assert!(
+            !output::warning_was_emitted(),
+            "failed command drain must never emit post-envelope stderr warnings"
+        );
+        assert_eq!(
+            captured.len(),
+            1,
+            "failed command drain with new failures/timeout must emit one tracing::warn! event"
+        );
+        assert_eq!(captured[0].0, Level::WARN);
+        assert!(
+            captured[0]
+                .1
+                .iter()
+                .any(|(k, v)| k == "failed_objects" && v == "6"),
+            "warn event must record failed_objects=6: {:?}",
+            captured[0].1
+        );
+        assert!(
+            captured[0]
+                .1
+                .iter()
+                .any(|(k, v)| k == "timed_out" && v == "true"),
+            "warn event must record timed_out=true: {:?}",
+            captured[0].1
+        );
+
+        output::reset_warning_tracker();
+        let clean = capture_object_index_drain_warn_events(|| {
+            emit_failed_command_background_index_drain_diagnostics(true, 4, 4, false);
+            emit_failed_command_background_index_drain_diagnostics(false, 4, 5, true);
+        });
         assert!(!output::warning_was_emitted());
-        report_background_index_update_outcome(6, 6, false);
-        assert!(!output::warning_was_emitted());
+        assert!(
+            clean.is_empty(),
+            "drained zero-failure or self-handled command must emit no warn event: {clean:?}"
+        );
+    }
+
+    #[test]
+    fn drain_warning_plan_timeout_suppressed_when_not_configured() {
+        use command::cloud::CloudBackupConfiguration;
+
+        let plan = drain_warning_plan(CloudBackupConfiguration::NotConfigured, false, 0, false);
+        assert_eq!(
+            plan,
+            DrainWarningPlan {
+                timeout: None,
+                failures: None,
+            }
+        );
+    }
+
+    #[test]
+    fn repair_pending_partial_warning_is_cloud_neutral_with_shared_next_step() {
+        let msg = format_repair_pending_warning(RepairPendingWarning::Partial { repaired: 5 });
+        assert_eq!(
+            msg,
+            format!(
+                "replayed 5 durable object-index repair marker(s), but more remain; {OBJECT_INDEX_REPAIR_NEXT_STEP}"
+            )
+        );
+        assert!(
+            !msg.to_ascii_lowercase().contains("cloud"),
+            "partial replay warning must not mention cloud: {msg}"
+        );
+        assert!(msg.contains(OBJECT_INDEX_REPAIR_NEXT_STEP));
+    }
+
+    #[test]
+    fn repair_pending_failure_warning_is_cloud_neutral_with_shared_next_step() {
+        let msg = format_repair_pending_warning(RepairPendingWarning::Failed {
+            error: "corrupt marker",
+        });
+        assert_eq!(
+            msg,
+            format!(
+                "durable object-index repair is still pending: corrupt marker; {OBJECT_INDEX_REPAIR_NEXT_STEP}"
+            )
+        );
+        assert!(
+            !msg.to_ascii_lowercase().contains("cloud"),
+            "failure replay warning must not mention cloud: {msg}"
+        );
+        assert!(msg.contains(OBJECT_INDEX_REPAIR_NEXT_STEP));
+    }
+
+    mod object_index_repair {
+        use super::*;
+
+        /// GII-15 AC4 / GIC-12 AC3: with 10 replayable markers (> page cap 3),
+        /// non-cloud preflight replays one bounded page silently (zero stderr
+        /// warnings), while `Commands::Cloud` (`require_complete == true`) still
+        /// fails closed with `LBR-IO-002`.
+        #[tokio::test]
+        async fn pending_backlog_keeps_cloud_fail_closed() {
+            let cli = Cli::try_parse_from(["libra", "cloud", "sync"]).expect("parse cloud sync");
+            assert!(
+                command_requires_complete_object_index(&cli.command),
+                "Commands::Cloud must require complete object-index repair"
+            );
+
+            let storage = tempfile::tempdir().expect("create storage dir");
+            let db_path = storage.path().join(crate::utils::util::DATABASE);
+            #[cfg(feature = "storage-sqlite")]
+            {
+                let db_conn = db::create_database(
+                    db_path
+                        .to_str()
+                        .expect("temporary database path should be UTF-8"),
+                )
+                .await
+                .expect("create sqlite database");
+                ConfigKv::set_with_conn(&db_conn, "libra.repoid", "cli-backlog-repo", false)
+                    .await
+                    .expect("set repo id");
+                ConfigKv::set_with_conn(&db_conn, "core.objectformat", "sha1", false)
+                    .await
+                    .expect("set objectformat");
+                db_conn.close().await.expect("close sqlite database");
+            }
+            #[cfg(not(feature = "storage-sqlite"))]
+            {
+                crate::storage::runtime::init_redb_repository_storage(storage.path())
+                    .await
+                    .expect("init redb repository storage");
+                let store =
+                    crate::storage::runtime::open_repo_config_store_read_write(storage.path())
+                        .await
+                        .expect("open redb repo config store");
+                ConfigKv::set_with_store(store.as_ref(), "libra.repoid", "cli-backlog-repo", false)
+                    .await
+                    .expect("set repo id");
+                ConfigKv::set_with_store(store.as_ref(), "core.objectformat", "sha1", false)
+                    .await
+                    .expect("set objectformat");
+                drop(store);
+            }
+
+            let marker_dir = storage.path().join("object-index-repair");
+            std::fs::create_dir_all(&marker_dir).expect("create marker dir");
+            for idx in 1u32..=10 {
+                let oid = format!("{idx:040x}");
+                let marker = serde_json::json!({
+                    "schema_version": 1,
+                    "o_id": oid,
+                    "o_type": "blob",
+                    "o_size": 4,
+                });
+                let path = marker_dir.join(format!("{oid}.blob.json"));
+                std::fs::write(
+                    &path,
+                    serde_json::to_vec(&marker).expect("serialize marker"),
+                )
+                .expect("write marker");
+            }
+
+            let _cap =
+                crate::utils::client_storage::install_test_object_index_page_cap(&db_path, 3);
+
+            // Non-cloud command preflight (`require_complete = false`): replays 3 markers
+            // and succeeds without recording any stderr warning.
+            let warnings_before = crate::utils::output::pending_warning_messages().len();
+            repair_pending_object_index_updates_before_command(storage.path(), false)
+                .await
+                .expect("non-cloud bounded preflight must succeed");
+            assert_eq!(
+                crate::utils::output::pending_warning_messages().len(),
+                warnings_before,
+                "non-cloud preflight partial replay must not emit warnings"
+            );
+
+            // Cloud command preflight (`require_complete = true`): 7 markers remain (> cap 3),
+            // so preflight must fail closed with LBR-IO-002.
+            let err = repair_pending_object_index_updates_before_command(storage.path(), true)
+                .await
+                .expect_err("cloud preflight must fail closed when backlog exceeds one page");
+            assert_eq!(
+                err.stable_code(),
+                crate::utils::error::StableErrorCode::IoWriteFailed,
+                "expected LBR-IO-002, got: {err}"
+            );
+            assert!(
+                err.message().contains(
+                    "cannot run this operation while durable local object-index repair is pending"
+                ),
+                "unexpected cloud preflight error message: {}",
+                err.message()
+            );
+        }
+    }
+
+    #[test]
+    fn drain_warning_plan_timeout_kept_when_cloud_configured() {
+        use command::cloud::CloudBackupConfiguration;
+
+        for state in [
+            CloudBackupConfiguration::Configured,
+            CloudBackupConfiguration::PartiallyConfigured,
+            CloudBackupConfiguration::Unknown,
+        ] {
+            let plan = drain_warning_plan(state, false, 0, false);
+            assert_eq!(
+                plan,
+                DrainWarningPlan {
+                    timeout: Some(BACKGROUND_INDEX_DRAIN_BUDGET_SECS),
+                    failures: None,
+                },
+                "timeout must be kept for {state:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn drain_warning_plan_combined_kept_when_cloud_configured() {
+        use command::cloud::CloudBackupConfiguration;
+
+        let plan = drain_warning_plan(CloudBackupConfiguration::Configured, false, 2, false);
+        assert_eq!(
+            plan,
+            DrainWarningPlan {
+                timeout: Some(BACKGROUND_INDEX_DRAIN_BUDGET_SECS),
+                failures: Some(2),
+            }
+        );
+    }
+
+    #[test]
+    fn drain_warning_plan_combined_suppressed_when_not_configured() {
+        use command::cloud::CloudBackupConfiguration;
+
+        let plan = drain_warning_plan(CloudBackupConfiguration::NotConfigured, false, 2, false);
+        assert_eq!(
+            plan,
+            DrainWarningPlan {
+                timeout: None,
+                failures: None,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn background_index_probe_skipped_when_fully_drained() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        use command::cloud::CloudBackupConfiguration;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = Arc::clone(&calls);
+        finish_background_index_drain_with_probe(true, 4, 4, false, || {
+            let calls_ref = Arc::clone(&calls_ref);
+            async move {
+                calls_ref.fetch_add(1, Ordering::SeqCst);
+                CloudBackupConfiguration::NotConfigured
+            }
+        })
+        .await;
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "fully drained with zero new failures must skip cloud config probe"
+        );
+
+        let calls_ref2 = Arc::clone(&calls);
+        finish_background_index_drain_with_probe(false, 4, 5, true, || {
+            let calls_ref2 = Arc::clone(&calls_ref2);
+            async move {
+                calls_ref2.fetch_add(1, Ordering::SeqCst);
+                CloudBackupConfiguration::NotConfigured
+            }
+        })
+        .await;
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "commands owning a stricter barrier must also skip the probe"
+        );
     }
 
     #[test]
@@ -5300,156 +10204,134 @@ mod tests {
         );
     }
 
-    /// Collect one parseable sample per top-level subcommand. Required
-    /// arguments are synthesized from clap metadata so the table keeps covering
-    /// every `Commands` variant as the CLI grows (CL-28 AC5/AC6).
-    fn pointer_layout_samples() -> Vec<(String, Vec<String>, Option<String>)> {
-        fn required_argv(cmd: &clap::Command, argv: &mut Vec<String>) {
-            for arg in cmd.get_arguments() {
-                if !arg.is_required_set() {
-                    continue;
-                }
-                if let Some(long) = arg.get_long() {
-                    argv.push(format!("--{long}"));
-                    if arg.get_action().takes_values() {
-                        argv.push("x".to_string());
-                    }
-                } else if let Some(short) = arg.get_short() {
-                    argv.push(format!("-{short}"));
-                    if arg.get_action().takes_values() {
-                        argv.push("x".to_string());
-                    }
-                } else {
-                    argv.push("x".to_string());
-                }
-            }
-        }
-
-        let root = <Cli as clap::CommandFactory>::command();
-        let mut samples = Vec::new();
-        for sub in root
-            .get_subcommands()
-            .filter(|cmd| cmd.get_name() != "help")
-        {
-            let name = sub.get_name().to_string();
-            let mut argv = vec![name.clone()];
-            // Commands with subcommands get their first verb (except `branch`,
-            // whose bare listing is the allowlisted form).
-            let mut chosen_sub = None;
-            if name != "branch"
-                && let Some(child) = sub.get_subcommands().next()
-            {
-                argv.push(child.get_name().to_string());
-                required_argv(child, &mut argv);
-                if let Some(grand) = child.get_subcommands().next() {
-                    argv.push(grand.get_name().to_string());
-                    required_argv(grand, &mut argv);
-                }
-                chosen_sub = Some(child.get_name().to_string());
-            } else {
-                required_argv(sub, &mut argv);
-            }
-            // Commands whose required shape is an argument group or a fixed
-            // value namespace rather than a plain required argument.
-            match name.as_str() {
-                "metadata" => {
-                    argv.clear();
-                    argv.extend([
-                        "metadata".to_string(),
-                        "get".to_string(),
-                        "--repo".to_string(),
-                        "x".to_string(),
-                    ]);
-                }
-                "completions" => {
-                    argv.clear();
-                    argv.extend(["completions".to_string(), "bash".to_string()]);
-                }
-                _ => {}
-            }
-            samples.push((name, argv, chosen_sub));
-        }
-        samples
+    #[test]
+    #[allow(non_snake_case)]
+    fn push_progress_rewrite__forced() {
+        let rewritten =
+            rewrite_push_progress_args(os_argv(&["libra", "push", "--progress", "origin", "main"]));
+        assert_eq!(
+            rewritten,
+            os_argv(&["libra", "push", "--force-progress", "origin", "main"])
+        );
     }
 
     #[test]
-    fn pointer_layout_allowlist_matches_commands() {
-        use std::collections::BTreeSet;
+    #[allow(non_snake_case)]
+    fn push_progress_rewrite__mode_word_kept() {
+        let input = os_argv(&["libra", "push", "--progress", "text", "origin"]);
+        assert_eq!(rewrite_push_progress_args(input.clone()), input);
+    }
 
-        let samples = pointer_layout_samples();
+    #[test]
+    #[allow(non_snake_case)]
+    fn push_progress_rewrite__after_double_dash() {
+        let input = os_argv(&["libra", "push", "--", "--progress"]);
+        assert_eq!(rewrite_push_progress_args(input.clone()), input);
+    }
 
-        // AC6: the sample table covers every top-level `Commands` variant.
-        let all: BTreeSet<String> = <Cli as clap::CommandFactory>::command()
-            .get_subcommands()
-            .filter(|cmd| cmd.get_name() != "help")
-            .map(|cmd| cmd.get_name().to_string())
-            .collect();
-        let covered: BTreeSet<String> = samples.iter().map(|(name, _, _)| name.clone()).collect();
-        assert_eq!(all, covered);
+    #[test]
+    #[allow(non_snake_case)]
+    fn push_progress_rewrite__other_subcommand() {
+        let input = os_argv(&["libra", "fetch", "--progress", "origin"]);
+        assert_eq!(rewrite_push_progress_args(input.clone()), input);
+    }
 
-        let mut unparseable: Vec<String> = Vec::new();
-        // AC5: every sample's verdict matches the allowlist. Samples whose
-        // required positionals clap does not expose through `is_required_set`
-        // get dummy positionals appended until they parse.
-        for (name, argv, chosen_sub) in &samples {
-            let mut argv = argv.clone();
-            let mut parsed = Cli::try_parse_from(
-                std::iter::once("libra").chain(argv.iter().map(String::as_str)),
-            );
-            while parsed.is_err() && argv.len() < 8 {
-                argv.push("x".to_string());
-                parsed = Cli::try_parse_from(
-                    std::iter::once("libra").chain(argv.iter().map(String::as_str)),
-                );
-            }
-            let parsed = match parsed {
-                Ok(parsed) => parsed,
-                Err(error) => {
-                    unparseable.push(format!("{name}: {error}"));
-                    continue;
-                }
-            };
-            let expected = match name.as_str() {
-                "clone" | "status" | "log" | "cat-file" | "upgrade" | "ui" | "login" | "whoami"
-                | "logout" | "completions" | "branch" => true,
-                "alternates" => chosen_sub.as_deref() == Some("list"),
-                _ => false,
-            };
-            assert_eq!(
-                pointer_layout_permits(&parsed.command),
-                expected,
-                "sample `{}` verdict",
-                argv.join(" ")
-            );
-        }
-
-        assert!(
-            unparseable.is_empty(),
-            "unparseable pointer-layout samples:\n{}",
-            unparseable.join("\n")
+    #[test]
+    #[allow(non_snake_case)]
+    fn push_progress_rewrite__after_valued_global() {
+        let rewritten = rewrite_push_progress_args(os_argv(&[
+            "libra",
+            "--max-connections",
+            "1",
+            "push",
+            "--progress",
+            "origin",
+            "main",
+        ]));
+        assert_eq!(
+            rewritten,
+            os_argv(&[
+                "libra",
+                "--max-connections",
+                "1",
+                "push",
+                "--force-progress",
+                "origin",
+                "main"
+            ])
         );
+    }
 
-        // AC5 (explicit forms): `branch` only as the bare listing, `alternates`
-        // only as `list`.
-        for (argv, expected) in [
-            (vec!["branch"], true),
-            (vec!["branch", "newbranch"], false),
-            (vec!["branch", "-D", "x"], false),
-            (vec!["branch", "-m", "a", "b"], false),
-            (vec!["alternates", "list"], true),
-            (vec!["alternates", "add", "p"], false),
-            (vec!["alternates", "remove", "p"], false),
-            (vec!["alternates", "prune"], false),
-        ] {
-            let parsed = Cli::try_parse_from(std::iter::once("libra").chain(argv.iter().copied()))
-                .unwrap_or_else(|error| panic!("`{}` must parse: {error}", argv.join(" ")));
-            assert_eq!(
-                pointer_layout_permits(&parsed.command),
-                expected,
-                "`{}` verdict",
-                argv.join(" ")
-            );
-        }
+    #[test]
+    #[allow(non_snake_case)]
+    fn push_progress_rewrite__after_equals_global() {
+        let rewritten = rewrite_push_progress_args(os_argv(&[
+            "libra",
+            "--max-connections=1",
+            "push",
+            "--progress",
+            "origin",
+            "main",
+        ]));
+        assert_eq!(
+            rewritten,
+            os_argv(&[
+                "libra",
+                "--max-connections=1",
+                "push",
+                "--force-progress",
+                "origin",
+                "main"
+            ])
+        );
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn push_progress_rewrite__after_bare_color() {
+        let rewritten = rewrite_push_progress_args(os_argv(&[
+            "libra",
+            "--color",
+            "push",
+            "--progress",
+            "origin",
+            "main",
+        ]));
+        assert_eq!(
+            rewritten,
+            os_argv(&[
+                "libra",
+                "--color",
+                "push",
+                "--force-progress",
+                "origin",
+                "main"
+            ])
+        );
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn push_progress_rewrite__after_color_equals() {
+        let rewritten = rewrite_push_progress_args(os_argv(&[
+            "libra",
+            "--color=never",
+            "push",
+            "--progress",
+            "origin",
+            "main",
+        ]));
+        assert_eq!(
+            rewritten,
+            os_argv(&[
+                "libra",
+                "--color=never",
+                "push",
+                "--force-progress",
+                "origin",
+                "main"
+            ])
+        );
     }
 
     #[test]
@@ -5680,6 +10562,34 @@ mod tests {
         assert!(preflight.set_hash_kind);
     }
 
+    #[test]
+    #[serial(cwd, hash_kind)]
+    fn read_tree_dry_run_routes_to_read_only_without_schema_upgrade() {
+        let temp = tempfile::tempdir().expect("create tempdir");
+        let storage = temp.path().join(".libra");
+        std::fs::create_dir_all(storage.join("objects")).expect("create .libra/objects");
+        std::fs::write(storage.join("libra.db"), b"").expect("create placeholder libra.db");
+        let _guard = test::ChangeDirGuard::new(temp.path());
+
+        let dry_run = Cli::try_parse_from(["libra", "read-tree", "-n", "--reset", "-u", "HEAD"])
+            .expect("parse read-tree -n");
+        assert_eq!(command_scope(&dry_run.command), CommandScope::ReadOnly);
+        let dry_preflight =
+            command_preflight(&dry_run.command, false).expect("dry-run preflight succeeds");
+        assert!(dry_preflight.storage.is_some());
+        assert!(!dry_preflight.upgrade_schema);
+        assert!(dry_preflight.set_hash_kind);
+
+        let mutating = Cli::try_parse_from(["libra", "read-tree", "--reset", "-u", "HEAD"])
+            .expect("parse read-tree --reset -u");
+        assert_eq!(command_scope(&mutating.command), CommandScope::Worktree);
+        let mut_preflight =
+            command_preflight(&mutating.command, false).expect("mutating preflight succeeds");
+        assert!(mut_preflight.storage.is_some());
+        assert!(mut_preflight.upgrade_schema);
+        assert!(mut_preflight.set_hash_kind);
+    }
+
     /// Scenario: the main-thread window launch must accept `ui` together with
     /// any global flag, on either side of the subcommand. Global flags are
     /// `global = true` in clap, so refusing `libra ui --no-pager` would send it
@@ -5727,7 +10637,14 @@ mod tests {
 
         // Curated allowlist of hidden commands (mirrors `hide = true`
         // attributes on `Commands::*` variants in this file).
-        const HIDDEN_COMMANDS: &[&str] = &["index-pack", "hooks", "pack-objects"];
+        const HIDDEN_COMMANDS: &[&str] = &[
+            "index-pack",
+            "hooks",
+            "pack-objects",
+            "multi-pack-index",
+            "receive-pack",
+            "upload-pack",
+        ];
 
         let cli = Cli::command();
         for subcommand in cli.get_subcommands() {
@@ -6046,24 +10963,2157 @@ mod tests {
     }
 
     #[test]
-    fn declined_interactive_table_maps_checkout_no_auto_advance() {
-        let argv = os_argv(&["libra", "checkout", "--no-auto-advance"]);
-        let err = parse_err(&["libra", "checkout", "--no-auto-advance"]);
-        let hit = lookup_declined_interactive(&argv, &err).expect("checkout --no-auto-advance");
-        assert!(hit.message.contains("requires '--patch'"));
+    fn declined_interactive_table_omits_checkout_auto_advance() {
+        assert!(
+            !DECLINED_INTERACTIVE_FLAGS.iter().any(|entry| {
+                entry.command == "checkout"
+                    && (entry.flags.contains(&"--auto-advance")
+                        || entry.flags.contains(&"--no-auto-advance"))
+            }),
+            "checkout --[no-]auto-advance must no longer appear in DECLINED_INTERACTIVE_FLAGS"
+        );
     }
 
     #[test]
     fn declined_interactive_table_covers_every_docs_anchor() {
+        assert!(!DECLINED_INTERACTIVE_FLAGS.is_empty());
         assert!(
             DECLINED_INTERACTIVE_FLAGS
                 .iter()
                 .all(|entry| entry.docs_anchor == "D15" || entry.docs_anchor == "D16")
         );
+        // D16 (`rebase -r`) has graduated into a real implementation; remaining
+        // entries are D15 interactive-mode refusals.
         assert!(
             DECLINED_INTERACTIVE_FLAGS
                 .iter()
-                .any(|entry| entry.docs_anchor == "D16")
+                .any(|entry| entry.docs_anchor == "D15")
+        );
+    }
+
+    #[test]
+    fn declined_interactive_table_omits_restore_patch() {
+        assert!(
+            !DECLINED_INTERACTIVE_FLAGS.iter().any(|entry| {
+                entry.command == "restore"
+                    && (entry.flags.contains(&"-p") || entry.flags.contains(&"--patch"))
+            }),
+            "restore -p/--patch must no longer appear in DECLINED_INTERACTIVE_FLAGS"
+        );
+    }
+
+    #[test]
+    fn declined_interactive_table_omits_checkout_patch() {
+        assert!(
+            !DECLINED_INTERACTIVE_FLAGS.iter().any(|entry| {
+                entry.command == "checkout"
+                    && (entry.flags.contains(&"-p") || entry.flags.contains(&"--patch"))
+            }),
+            "checkout -p/--patch must no longer appear in DECLINED_INTERACTIVE_FLAGS"
+        );
+    }
+
+    #[test]
+    fn declined_interactive_table_omits_commit_interactive_and_patch() {
+        assert!(
+            !DECLINED_INTERACTIVE_FLAGS
+                .iter()
+                .any(|entry| entry.command == "commit"),
+            "commit -p/--patch/--interactive must no longer appear in DECLINED_INTERACTIVE_FLAGS"
+        );
+    }
+
+    #[test]
+    fn add_pathspec_from_file_conflicts_precede_declined_flags() {
+        let interactive_argv =
+            os_argv(&["libra", "add", "--pathspec-from-file=list", "--interactive"]);
+        let interactive_err =
+            parse_err(&["libra", "add", "--pathspec-from-file=list", "--interactive"]);
+        let classified = classify_parse_error(&interactive_argv, &interactive_err);
+        assert_eq!(classified.exit_code(), 129);
+        assert_eq!(
+            classified.message(),
+            "options '--pathspec-from-file' and '--interactive/--patch' cannot be used together"
+        );
+
+        let short_i_argv = os_argv(&["libra", "add", "--pathspec-from-file", "list", "-i"]);
+        let short_i_err = parse_err(&["libra", "add", "--pathspec-from-file", "list", "-i"]);
+        let classified_short = classify_parse_error(&short_i_argv, &short_i_err);
+        assert_eq!(classified_short.exit_code(), 129);
+        assert_eq!(
+            classified_short.message(),
+            "options '--pathspec-from-file' and '--interactive/--patch' cannot be used together"
+        );
+
+        let edit_argv = os_argv(&["libra", "add", "--pathspec-from-file=list", "--edit"]);
+        let edit_err = parse_err(&["libra", "add", "--pathspec-from-file=list", "--edit"]);
+        let classified_edit = classify_parse_error(&edit_argv, &edit_err);
+        assert_eq!(classified_edit.exit_code(), 129);
+        assert_eq!(
+            classified_edit.message(),
+            "options '--pathspec-from-file' and '--edit' cannot be used together"
+        );
+    }
+
+    #[test]
+    fn add_pathspec_from_file_conflict_scan_stops_at_double_dash() {
+        let after_dashdash_i = os_argv(&[
+            "libra",
+            "add",
+            "--pathspec-from-file=list",
+            "--",
+            "--interactive",
+        ]);
+        assert!(lookup_add_pathspec_from_file_conflict(&after_dashdash_i).is_none());
+
+        let after_dashdash_e =
+            os_argv(&["libra", "add", "--pathspec-from-file=list", "--", "--edit"]);
+        assert!(lookup_add_pathspec_from_file_conflict(&after_dashdash_e).is_none());
+
+        let file_named_flag = os_argv(&["libra", "add", "--pathspec-from-file", "--interactive"]);
+        assert!(lookup_add_pathspec_from_file_conflict(&file_named_flag).is_none());
+    }
+
+    #[test]
+    fn sanitize_git_dir_stops_at_subcommand() {
+        let rev_parse = os_argv(&["libra", "rev-parse", "--git-dir", "--json"]);
+        assert_eq!(sanitize_git_dir_and_work_tree_argv(&rev_parse), rev_parse);
+
+        let leading = os_argv(&[
+            "libra",
+            "-C",
+            "/tmp",
+            "--git-dir",
+            "--json",
+            "rev-parse",
+            "--git-dir",
+        ]);
+        assert_eq!(
+            sanitize_git_dir_and_work_tree_argv(&leading),
+            os_argv(&["libra", "-C", "/tmp", "rev-parse", "--git-dir"])
+        );
+
+        let with_root_c = os_argv(&[
+            "libra",
+            "-c",
+            "--git-dir",
+            "--work-tree",
+            "/tmp/wt",
+            "status",
+        ]);
+        assert_eq!(
+            sanitize_git_dir_and_work_tree_argv(&with_root_c),
+            os_argv(&["libra", "-c", "--git-dir", "status"])
+        );
+    }
+
+    #[test]
+    fn extract_git_dir_leaves_subcommand_git_dir_flag_intact() {
+        let argv = os_argv(&["libra", "rev-parse", "--git-dir"]);
+        let out = extract_git_dir_and_work_tree_overrides(argv.clone()).expect("rev-parse");
+        assert_eq!(out, argv);
+    }
+
+    #[tokio::test]
+    async fn reset_recovery_guard_classifies_every_command() {
+        use std::collections::BTreeSet;
+
+        use crate::internal::worktree_io::recovery::{
+            IndexBackupRecord, ResetRecoveryManifest, ResetRecoveryPhase,
+            write_manifest_atomic_fsync,
+        };
+
+        // 1. Recursively collect every top-level command name from `Cli::command()`
+        //    so adding a new command cannot silently bypass the guard table.
+        let root_cmd = <Cli as CommandFactory>::command();
+        let mut discovered_top_level: BTreeSet<String> = BTreeSet::new();
+        let mut discovered_subcommands: BTreeSet<String> = BTreeSet::new();
+        fn walk_cmd(cmd: &clap::Command, prefix: &str, out: &mut BTreeSet<String>) {
+            let name = cmd.get_name();
+            if name == "help" {
+                return;
+            }
+            let path = if prefix.is_empty() {
+                name.to_string()
+            } else {
+                format!("{prefix} {name}")
+            };
+            out.insert(path.clone());
+            for sub in cmd.get_subcommands() {
+                walk_cmd(sub, &path, out);
+            }
+        }
+        for sub in root_cmd.get_subcommands() {
+            if sub.get_name() == "help" {
+                continue;
+            }
+            discovered_top_level.insert(sub.get_name().to_string());
+            walk_cmd(sub, "", &mut discovered_subcommands);
+        }
+
+        // Prepare a temporary gitdir with an incomplete `reset --hard` manifest.
+        let tmp = tempfile::tempdir().expect("tempdir for reset recovery guard test");
+        let gitdir = tmp.path().join(".libra");
+        let test_uuid = "11111111-2222-4333-8444-555555555555";
+        let manifest = ResetRecoveryManifest {
+            version: 1,
+            op_uuid: test_uuid.to_string(),
+            outer_op_id: None,
+            workspace_id: "main".to_string(),
+            phase: ResetRecoveryPhase::Installed,
+            external_ref_conflict: false,
+            ref_kind: "branch".to_string(),
+            branch_name: Some("main".to_string()),
+            old_oid: "a".repeat(40),
+            target_oid: "b".repeat(40),
+            target_ref_str: "HEAD".to_string(),
+            index_backup: IndexBackupRecord {
+                existed: false,
+                backup_rel_path: None,
+                pre_identity: None,
+                post_identity: None,
+            },
+            resources: Vec::new(),
+            removed_empty_dirs: Vec::new(),
+            created_at_ms: 0,
+            updated_at_ms: 0,
+        };
+        let manifest_path =
+            write_manifest_atomic_fsync(&gitdir, &manifest).expect("write incomplete manifest");
+
+        // 2. Explicit classification matrix covering EVERY top-level command
+        //    and every read/write split branch from ADR-WC-02 §5.
+        //    Tuple: (top_level_name, argv, expected_blocked)
+        let cases: Vec<(&str, Vec<&str>, bool)> = vec![
+            // Reset: normal blocked; --recover allowed
+            ("reset", vec!["libra", "reset", "--hard"], true),
+            ("reset", vec!["libra", "reset", "--mixed"], true),
+            ("reset", vec!["libra", "reset", "--soft", "HEAD"], true),
+            (
+                "reset",
+                vec!["libra", "reset", "--recover", "--list"],
+                false,
+            ),
+            (
+                "reset",
+                vec!["libra", "reset", "--recover", test_uuid],
+                false,
+            ),
+            (
+                "reset",
+                vec!["libra", "reset", "--recover", test_uuid, "--confirm", "f"],
+                false,
+            ),
+            // Status: always blocked
+            ("status", vec!["libra", "status"], true),
+            ("status", vec!["libra", "status", "--short"], true),
+            // Worktree mutations & dry-run previews
+            ("add", vec!["libra", "add", "a.txt"], true),
+            ("add", vec!["libra", "add", "--dry-run", "a.txt"], false),
+            ("rm", vec!["libra", "rm", "a.txt"], true),
+            ("rm", vec!["libra", "rm", "--dry-run", "a.txt"], false),
+            ("mv", vec!["libra", "mv", "a.txt", "b.txt"], true),
+            (
+                "mv",
+                vec!["libra", "mv", "--dry-run", "a.txt", "b.txt"],
+                false,
+            ),
+            ("clean", vec!["libra", "clean", "-f"], true),
+            ("clean", vec!["libra", "clean", "-n"], false),
+            ("restore", vec!["libra", "restore", "a.txt"], true),
+            ("checkout", vec!["libra", "checkout", "main"], true),
+            ("switch", vec!["libra", "switch", "main"], true),
+            ("apply", vec!["libra", "apply", "p.patch"], true),
+            (
+                "update-index",
+                vec!["libra", "update-index", "--refresh"],
+                true,
+            ),
+            ("hydrate", vec!["libra", "hydrate", "a.txt"], true),
+            ("mergetool", vec!["libra", "mergetool"], true),
+            ("rerere", vec!["libra", "rerere"], true),
+            ("read-tree", vec!["libra", "read-tree", "HEAD"], true),
+            (
+                "merge-file",
+                vec!["libra", "merge-file", "a", "b", "c"],
+                true,
+            ),
+            ("dirty", vec!["libra", "dirty", "--list"], false),
+            ("dirty", vec!["libra", "dirty", "a.txt"], true),
+            ("sparse-view", vec!["libra", "sparse-view", "list"], false),
+            ("sparse-view", vec!["libra", "sparse-view", "status"], false),
+            ("sparse-view", vec!["libra", "sparse-view", "disable"], true),
+            (
+                "sparse-checkout",
+                vec!["libra", "sparse-checkout", "list"],
+                false,
+            ),
+            (
+                "sparse-checkout",
+                vec!["libra", "sparse-checkout", "check-rules"],
+                false,
+            ),
+            (
+                "sparse-checkout",
+                vec!["libra", "sparse-checkout", "disable"],
+                true,
+            ),
+            ("layer", vec!["libra", "layer", "list"], false),
+            ("layer", vec!["libra", "layer", "status"], false),
+            (
+                "layer",
+                vec!["libra", "layer", "add", "--source", "s", "x"],
+                true,
+            ),
+            ("symbolic-ref", vec!["libra", "symbolic-ref", "HEAD"], false),
+            (
+                "symbolic-ref",
+                vec!["libra", "symbolic-ref", "HEAD", "refs/heads/main"],
+                true,
+            ),
+            // Composite / sequencer / remote sync
+            ("commit", vec!["libra", "commit", "-m", "msg"], true),
+            ("commit", vec!["libra", "commit", "--dry-run"], false),
+            ("commit", vec!["libra", "commit", "--porcelain"], false),
+            ("merge", vec!["libra", "merge", "side"], true),
+            ("merge", vec!["libra", "merge", "--dry-run", "side"], false),
+            ("rebase", vec!["libra", "rebase", "main"], true),
+            ("cherry-pick", vec!["libra", "cherry-pick", "HEAD"], true),
+            ("revert", vec!["libra", "revert", "HEAD"], true),
+            ("am", vec!["libra", "am", "p.patch"], true),
+            ("bisect", vec!["libra", "bisect", "log"], false),
+            ("bisect", vec!["libra", "bisect", "view"], false),
+            ("bisect", vec!["libra", "bisect", "terms"], false),
+            ("bisect", vec!["libra", "bisect", "start"], true),
+            ("fetch", vec!["libra", "fetch"], true),
+            ("pull", vec!["libra", "pull"], true),
+            ("stash", vec!["libra", "stash", "list"], false),
+            ("stash", vec!["libra", "stash", "show"], false),
+            ("stash", vec!["libra", "stash", "push"], true),
+            ("automation", vec!["libra", "automation", "list"], false),
+            ("automation", vec!["libra", "automation", "history"], false),
+            ("automation", vec!["libra", "automation", "run"], true),
+            ("sandbox", vec!["libra", "sandbox", "status"], true),
+            // Repository refs / plumbing / storage
+            ("branch", vec!["libra", "branch", "new-br"], true),
+            ("tag", vec!["libra", "tag", "--list"], false),
+            ("tag", vec!["libra", "tag", "v1"], true),
+            ("remote", vec!["libra", "remote", "-v"], false),
+            (
+                "remote",
+                vec![
+                    "libra",
+                    "remote",
+                    "add",
+                    "origin",
+                    "https://example.invalid/r.git",
+                ],
+                true,
+            ),
+            ("reflog", vec!["libra", "reflog", "show"], false),
+            ("reflog", vec!["libra", "reflog", "expire"], true),
+            ("notes", vec!["libra", "notes", "list"], false),
+            ("notes", vec!["libra", "notes", "add", "-m", "hi"], true),
+            (
+                "update-ref",
+                vec!["libra", "update-ref", "refs/heads/x", "HEAD"],
+                true,
+            ),
+            ("replace", vec!["libra", "replace", "-l"], true),
+            ("push", vec!["libra", "push"], true),
+            ("fast-import", vec!["libra", "fast-import"], true),
+            ("write-tree", vec!["libra", "write-tree"], true),
+            ("mktree", vec!["libra", "mktree"], true),
+            (
+                "commit-tree",
+                vec!["libra", "commit-tree", "deadbeef"],
+                true,
+            ),
+            (
+                "pack-objects",
+                vec!["libra", "pack-objects", "--stdout"],
+                true,
+            ),
+            (
+                "multi-pack-index",
+                vec!["libra", "multi-pack-index", "write"],
+                true,
+            ),
+            (
+                "bundle",
+                vec!["libra", "bundle", "create", "a.bundle", "HEAD"],
+                true,
+            ),
+            ("lfs", vec!["libra", "lfs", "track"], true),
+            ("deps", vec!["libra", "deps", "list"], true),
+            (
+                "metadata",
+                vec!["libra", "metadata", "get", "--repo", "k"],
+                true,
+            ),
+            (
+                "revision",
+                vec!["libra", "revision", "find", "-n", "1"],
+                true,
+            ),
+            (
+                "alternates",
+                vec!["libra", "alternates", "prune", "--dry-run"],
+                false,
+            ),
+            (
+                "alternates",
+                vec!["libra", "alternates", "add", "/tmp/x"],
+                true,
+            ),
+            ("cache", vec!["libra", "cache", "info"], false),
+            ("cache", vec!["libra", "cache", "evict", "--dry-run"], false),
+            ("cache", vec!["libra", "cache", "evict"], true),
+            // Self-bounded commands
+            ("op", vec!["libra", "op", "log"], false),
+            ("op", vec!["libra", "op", "show", "@{0}"], false),
+            ("op", vec!["libra", "op", "doctor"], false),
+            ("op", vec!["libra", "op", "doctor", "--fix"], true),
+            ("op", vec!["libra", "op", "reconcile", "--dry-run"], false),
+            ("op", vec!["libra", "op", "reconcile"], true),
+            (
+                "op",
+                vec!["libra", "op", "restore", "@{0}", "--dry-run"],
+                false,
+            ),
+            ("op", vec!["libra", "op", "restore", "@{0}"], true),
+            (
+                "op",
+                vec!["libra", "op", "undo", "@{0}", "--dry-run"],
+                false,
+            ),
+            ("op", vec!["libra", "op", "undo", "@{0}"], true),
+            (
+                "op",
+                vec!["libra", "op", "redo", "@{0}", "--dry-run"],
+                false,
+            ),
+            ("op", vec!["libra", "op", "redo", "@{0}"], true),
+            (
+                "op",
+                vec![
+                    "libra",
+                    "op",
+                    "revert",
+                    "@{0}",
+                    "--parent",
+                    "@{1}",
+                    "--dry-run",
+                ],
+                false,
+            ),
+            (
+                "op",
+                vec!["libra", "op", "revert", "@{0}", "--parent", "@{1}"],
+                true,
+            ),
+            ("worktree", vec!["libra", "worktree", "list"], false),
+            ("worktree", vec!["libra", "worktree", "doctor"], false),
+            ("worktree", vec!["libra", "worktree", "add", "wt1"], true),
+            (
+                "worktree",
+                vec![
+                    "libra",
+                    "worktree",
+                    "move",
+                    "--from-path",
+                    "/a",
+                    "--path",
+                    "/b",
+                ],
+                true,
+            ),
+            (
+                "worktree",
+                vec!["libra", "worktree", "remove", "--path", "/a"],
+                true,
+            ),
+            (
+                "worktree",
+                vec![
+                    "libra",
+                    "worktree",
+                    "remove",
+                    "--delete-dir",
+                    "--path",
+                    "/a",
+                ],
+                true,
+            ),
+            ("config", vec!["libra", "config", "--list"], false),
+            (
+                "config",
+                vec!["libra", "config", "set", "user.name", "A"],
+                true,
+            ),
+            ("hash-object", vec!["libra", "hash-object", "a.txt"], false),
+            (
+                "hash-object",
+                vec!["libra", "hash-object", "-w", "a.txt"],
+                true,
+            ),
+            ("index-pack", vec!["libra", "index-pack", "a.pack"], true),
+            ("gc", vec!["libra", "gc"], true),
+            ("repack", vec!["libra", "repack"], true),
+            ("pack-refs", vec!["libra", "pack-refs"], true),
+            (
+                "commit-graph",
+                vec!["libra", "commit-graph", "verify"],
+                false,
+            ),
+            ("commit-graph", vec!["libra", "commit-graph", "write"], true),
+            ("submodule", vec!["libra", "submodule", "status"], false),
+            ("submodule", vec!["libra", "submodule", "summary"], false),
+            (
+                "submodule",
+                vec!["libra", "submodule", "update", "--init"],
+                true,
+            ),
+            ("maintenance", vec!["libra", "maintenance", "run"], true),
+            (
+                "file",
+                vec!["libra", "file", "obliterate", "deadbeef"],
+                true,
+            ),
+            ("cloud", vec!["libra", "cloud", "status"], false),
+            ("cloud", vec!["libra", "cloud", "sync"], false),
+            (
+                "cloud",
+                vec!["libra", "cloud", "restore", "--repo-id", "r1"],
+                true,
+            ),
+            ("service", vec!["libra", "service", "status"], false),
+            ("service", vec!["libra", "service", "events"], false),
+            ("service", vec!["libra", "service", "run"], true),
+            ("agent", vec!["libra", "agent", "status"], false),
+            (
+                "agent",
+                vec!["libra", "agent", "hooks", "claude-code", "stop"],
+                false,
+            ),
+            ("agent", vec!["libra", "agent", "clean"], true),
+            ("review", vec!["libra", "review"], true),
+            ("investigate", vec!["libra", "investigate", "list"], true),
+            // Allowed diagnostics, hooks, global/out-of-repo & pure reads
+            ("hooks", vec!["libra", "hooks", "claude", "stop"], false),
+            ("receive-pack", vec!["libra", "receive-pack", "."], false),
+            ("upload-pack", vec!["libra", "upload-pack", "."], false),
+            ("fsck", vec!["libra", "fsck"], false),
+            ("receive-pack", vec!["libra", "receive-pack", "."], false),
+            ("upload-pack", vec!["libra", "upload-pack", "."], false),
+            ("init", vec!["libra", "init"], false),
+            (
+                "clone",
+                vec!["libra", "clone", "https://example.invalid/r.git"],
+                false,
+            ),
+            ("auth", vec!["libra", "auth", "status"], false),
+            ("login", vec!["libra", "login"], false),
+            ("logout", vec!["libra", "logout"], false),
+            ("credential", vec!["libra", "credential", "fill"], false),
+            ("log", vec!["libra", "log"], false),
+            ("logfile", vec!["libra", "logfile", "info"], false),
+            ("ui", vec!["libra", "ui"], false),
+            ("upgrade", vec!["libra", "upgrade"], false),
+            ("ls-files", vec!["libra", "ls-files"], false),
+            ("ls-tree", vec!["libra", "ls-tree", "HEAD"], false),
+            ("ls-remote", vec!["libra", "ls-remote", "origin"], false),
+            ("show-ref", vec!["libra", "show-ref"], false),
+            ("show-branch", vec!["libra", "show-branch"], false),
+            ("for-each-ref", vec!["libra", "for-each-ref"], false),
+            ("rev-parse", vec!["libra", "rev-parse", "HEAD"], false),
+            ("rev-list", vec!["libra", "rev-list", "HEAD"], false),
+            ("diff", vec!["libra", "diff"], false),
+            (
+                "range-diff",
+                vec!["libra", "range-diff", "HEAD~1...HEAD"],
+                false,
+            ),
+            ("diff-tree", vec!["libra", "diff-tree", "HEAD"], false),
+            ("diff-index", vec!["libra", "diff-index", "HEAD"], false),
+            ("diff-files", vec!["libra", "diff-files"], false),
+            ("diff-pairs", vec!["libra", "diff-pairs", "-z"], false),
+            (
+                "merge-base",
+                vec!["libra", "merge-base", "HEAD", "HEAD"],
+                false,
+            ),
+            (
+                "merge-tree",
+                vec!["libra", "merge-tree", "main", "topic"],
+                true,
+            ),
+            (
+                "merge-tree",
+                vec![
+                    "libra",
+                    "merge-tree",
+                    "--trivial-merge",
+                    "base",
+                    "main",
+                    "topic",
+                ],
+                false,
+            ),
+            (
+                "checkout-index",
+                vec!["libra", "checkout-index", "-a"],
+                true,
+            ),
+            ("mktag", vec!["libra", "mktag"], true),
+            ("fmt-merge-msg", vec!["libra", "fmt-merge-msg"], false),
+            ("grep", vec!["libra", "grep", "pat"], false),
+            ("blame", vec!["libra", "blame", "a.txt"], false),
+            ("describe", vec!["libra", "describe"], false),
+            ("name-rev", vec!["libra", "name-rev", "HEAD"], false),
+            ("show", vec!["libra", "show"], false),
+            ("shortlog", vec!["libra", "shortlog"], false),
+            ("cat-file", vec!["libra", "cat-file", "-t", "HEAD"], false),
+            (
+                "check-ignore",
+                vec!["libra", "check-ignore", "a.txt"],
+                false,
+            ),
+            (
+                "check-attr",
+                vec!["libra", "check-attr", "text", "a.txt"],
+                false,
+            ),
+            (
+                "check-mailmap",
+                vec!["libra", "check-mailmap", "A <a@b>"],
+                false,
+            ),
+            ("fast-export", vec!["libra", "fast-export"], false),
+            ("archive", vec!["libra", "archive", "HEAD"], false),
+            ("format-patch", vec!["libra", "format-patch", "-1"], false),
+            ("mailinfo", vec!["libra", "mailinfo", "msg", "patch"], false),
+            (
+                "verify-commit",
+                vec!["libra", "verify-commit", "HEAD"],
+                false,
+            ),
+            ("verify-pack", vec!["libra", "verify-pack", "a.idx"], false),
+            ("count-objects", vec!["libra", "count-objects"], false),
+            ("completions", vec!["libra", "completions", "bash"], false),
+            ("open", vec!["libra", "open"], false),
+            (
+                "mega2",
+                vec![
+                    "libra",
+                    "mega2",
+                    "browser",
+                    "--server",
+                    "http://127.0.0.1:8000",
+                ],
+                false,
+            ),
+            ("whoami", vec!["libra", "whoami"], false),
+            ("memory", vec!["libra", "memory", "list"], false),
+            ("var", vec!["libra", "var", "-l"], false),
+        ];
+
+        #[cfg(feature = "fastcdc")]
+        let mut cases = cases;
+        #[cfg(feature = "fastcdc")]
+        cases.push(("media", vec!["libra", "media", "inspect", "a"], true));
+
+        let covered_top_level: BTreeSet<String> = cases
+            .iter()
+            .map(|(name, _, _)| (*name).to_string())
+            .collect();
+        let missing_top_level: Vec<_> = discovered_top_level
+            .difference(&covered_top_level)
+            .cloned()
+            .collect();
+        assert!(
+            missing_top_level.is_empty(),
+            "top-level CLI commands missing from reset-recovery guard matrix: {missing_top_level:?} (discovered {} subcommand paths)",
+            discovered_subcommands.len()
+        );
+
+        let mut parse_errors = Vec::new();
+        let mut parsed_cases = Vec::new();
+        for (label, argv, expect_blocked) in cases {
+            match Cli::try_parse_from(&argv) {
+                Ok(parsed) => parsed_cases.push((label, argv, expect_blocked, parsed)),
+                Err(err) => parse_errors.push(format!("{label} ({argv:?}): {err}")),
+            }
+        }
+        assert!(
+            parse_errors.is_empty(),
+            "failed to parse guard matrix cases:\n{}",
+            parse_errors.join("\n---\n")
+        );
+
+        for (_label, argv, expect_blocked, parsed) in parsed_cases {
+            let result = enforce_reset_recovery_guard(&parsed.command, &gitdir).await;
+            if expect_blocked {
+                let err = result.expect_err(&format!(
+                    "expected {argv:?} to be blocked by incomplete reset recovery"
+                ));
+                assert_eq!(
+                    err.stable_code(),
+                    crate::utils::error::StableErrorCode::ConflictOperationBlocked,
+                    "wrong stable code for {argv:?}: {err:?}"
+                );
+                assert_eq!(err.exit_code(), 128, "wrong exit code for {argv:?}");
+                let rendered = err.to_string();
+                assert!(
+                    rendered.contains(test_uuid),
+                    "error for {argv:?} must include operation UUID: {rendered}"
+                );
+                assert!(
+                    rendered.contains(&manifest_path.display().to_string()),
+                    "error for {argv:?} must include manifest path: {rendered}"
+                );
+            } else {
+                result.unwrap_or_else(|err| {
+                    panic!("expected {argv:?} to be allowed during reset recovery, got {err:?}")
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn rl01_rewrite_dash_number() {
+        let root_cmd = <Cli as clap::CommandFactory>::command();
+        let input: Vec<std::ffi::OsString> = ["libra", "rev-list", "-1q", "HEAD"]
+            .into_iter()
+            .map(std::ffi::OsString::from)
+            .collect();
+        let expected: Vec<std::ffi::OsString> = ["libra", "rev-list", "--max-count=1q", "HEAD"]
+            .into_iter()
+            .map(std::ffi::OsString::from)
+            .collect();
+        assert_eq!(rewrite_rev_list_count_args(input, &root_cmd), expected);
+    }
+
+    #[test]
+    fn rl01_rewrite_skips_separated_value() {
+        let root_cmd = <Cli as clap::CommandFactory>::command();
+        let input: Vec<std::ffi::OsString> =
+            ["libra", "rev-list", "-n", "-1", "--skip", "-2", "HEAD"]
+                .into_iter()
+                .map(std::ffi::OsString::from)
+                .collect();
+        assert_eq!(rewrite_rev_list_count_args(input.clone(), &root_cmd), input);
+    }
+
+    #[test]
+    fn rl01_rewrite_skips_cluster_value() {
+        let root_cmd = <Cli as clap::CommandFactory>::command();
+        let input: Vec<std::ffi::OsString> = ["libra", "rev-list", "-in", "-1", "HEAD"]
+            .into_iter()
+            .map(std::ffi::OsString::from)
+            .collect();
+        assert_eq!(rewrite_rev_list_count_args(input.clone(), &root_cmd), input);
+    }
+
+    fn os_vec(args: &[&str]) -> Vec<std::ffi::OsString> {
+        args.iter().map(std::ffi::OsString::from).collect()
+    }
+
+    #[test]
+    fn cg01_bare_key_short_default_1() {
+        let root_cmd = <Cli as clap::CommandFactory>::command();
+        let out = normalize_legacy_config_argv(
+            os_vec(&["libra", "config", "user.missing", "-d", "fallback"]),
+            &root_cmd,
+        );
+        assert_eq!(out.get(3).and_then(|s| s.to_str()), Some("-d"));
+        assert!(!out.iter().any(|s| s == "--"));
+    }
+
+    #[test]
+    fn cg01_bare_key_short_default_2() {
+        let root_cmd = <Cli as clap::CommandFactory>::command();
+        let out = normalize_legacy_config_argv(
+            os_vec(&["libra", "config", "user.missing", "-d", "fallback"]),
+            &root_cmd,
+        );
+        assert_eq!(out.get(4).and_then(|s| s.to_str()), Some("fallback"));
+        assert_eq!(out.len(), 5);
+    }
+
+    #[test]
+    fn cg01_bare_key_long_default_1() {
+        let root_cmd = <Cli as clap::CommandFactory>::command();
+        let out = normalize_legacy_config_argv(
+            os_vec(&["libra", "config", "user.missing", "--default", "fallback"]),
+            &root_cmd,
+        );
+        assert_eq!(out.get(3).and_then(|s| s.to_str()), Some("--default"));
+        assert!(!out.iter().any(|s| s == "--"));
+    }
+
+    #[test]
+    fn cg01_bare_key_long_default_2() {
+        let root_cmd = <Cli as clap::CommandFactory>::command();
+        let out = normalize_legacy_config_argv(
+            os_vec(&["libra", "config", "user.missing", "--default", "fallback"]),
+            &root_cmd,
+        );
+        assert_eq!(out.get(4).and_then(|s| s.to_str()), Some("fallback"));
+        assert_eq!(out.len(), 5);
+    }
+
+    #[test]
+    fn cg01_bare_key_default_equals_1() {
+        let root_cmd = <Cli as clap::CommandFactory>::command();
+        let out = normalize_legacy_config_argv(
+            os_vec(&["libra", "config", "user.missing", "--default=fallback"]),
+            &root_cmd,
+        );
+        assert_eq!(
+            out.get(3).and_then(|s| s.to_str()),
+            Some("--default=fallback")
+        );
+        assert_eq!(out.len(), 4);
+    }
+
+    #[test]
+    fn cg01_bare_key_default_equals_2() {
+        let root_cmd = <Cli as clap::CommandFactory>::command();
+        let out = normalize_legacy_config_argv(
+            os_vec(&["libra", "config", "user.missing", "--default=fallback"]),
+            &root_cmd,
+        );
+        assert!(!out.iter().any(|s| s == "--"));
+    }
+
+    #[test]
+    fn cg01_bare_key_short_default_attached_1() {
+        let root_cmd = <Cli as clap::CommandFactory>::command();
+        let out = normalize_legacy_config_argv(
+            os_vec(&["libra", "config", "user.missing", "-dfallback"]),
+            &root_cmd,
+        );
+        assert_eq!(out.get(3).and_then(|s| s.to_str()), Some("-dfallback"));
+        assert_eq!(out.len(), 4);
+    }
+
+    #[test]
+    fn cg01_bare_key_short_default_attached_2() {
+        let root_cmd = <Cli as clap::CommandFactory>::command();
+        let out = normalize_legacy_config_argv(
+            os_vec(&["libra", "config", "user.missing", "-dfallback"]),
+            &root_cmd,
+        );
+        assert!(!out.iter().any(|s| s == "--"));
+    }
+
+    #[test]
+    fn cg02_read_only_operation_class_1() {
+        let root_cmd = <Cli as clap::CommandFactory>::command();
+        for raw in [
+            vec!["libra", "config", "--default", "fallback", "user.missing"],
+            vec!["libra", "config", "user.missing", "--default", "fallback"],
+            vec!["libra", "config", "user.missing", "-d", "fallback"],
+            vec!["libra", "config", "user.missing", "--default=fallback"],
+            vec!["libra", "config", "user.missing", "-dfallback"],
+        ] {
+            let norm = normalize_legacy_config_argv(os_vec(&raw), &root_cmd);
+            let prepared = prepare_config_argv_for_clap(norm, &root_cmd);
+            let cli = Cli::try_parse_from(prepared).expect("bare default read parses");
+            let Commands::Config(cfg) = &cli.command else {
+                panic!("expected Commands::Config");
+            };
+            assert!(
+                config_command_is_read_only(cfg),
+                "expected config_command_is_read_only=true for {raw:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn cg02_read_only_operation_class_2() {
+        let root_cmd = <Cli as clap::CommandFactory>::command();
+        for raw in [
+            vec!["libra", "config", "--default", "fallback", "user.missing"],
+            vec!["libra", "config", "user.missing", "--default", "fallback"],
+            vec!["libra", "config", "user.missing", "-d", "fallback"],
+            vec!["libra", "config", "user.missing", "--default=fallback"],
+            vec!["libra", "config", "user.missing", "-dfallback"],
+        ] {
+            let norm = normalize_legacy_config_argv(os_vec(&raw), &root_cmd);
+            let prepared = prepare_config_argv_for_clap(norm, &root_cmd);
+            let cli = Cli::try_parse_from(prepared).expect("bare default read parses");
+            assert_eq!(
+                operation_class_for_command(&cli.command).await,
+                crate::internal::operation::MutationClass::ReadOnly,
+                "expected MutationClass::ReadOnly for {raw:?}"
+            );
+        }
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // Issue #557 (CO-05 / CO-06 / CO-07): Root `-c` clap & argv rewrite tests
+    // ─────────────────────────────────────────────────────────────────────────
+
+    #[test]
+    fn cfg05_root_capture() {
+        let cli = Cli::try_parse_from(["libra", "-c", "user.name=Alice", "status"])
+            .expect("root -c before subcommand must parse");
+        assert_eq!(cli.config_overrides, vec!["user.name=Alice"]);
+        assert!(matches!(cli.command, Commands::Status(_)));
+
+        let repeated = Cli::try_parse_from(["libra", "-c", "core.a=1", "-ccore.b=2", "status"])
+            .expect("repeated root -c before subcommand must parse");
+        assert_eq!(repeated.config_overrides, vec!["core.a=1", "core.b=2"]);
+        assert!(matches!(repeated.command, Commands::Status(_)));
+    }
+
+    #[test]
+    fn cfg05_not_global() {
+        let root = build_cli_command();
+        let arg = root
+            .get_arguments()
+            .find(|arg| arg.get_short() == Some('c'))
+            .expect("root command must define short option -c");
+        assert_eq!(arg.get_id().as_str(), "config_overrides");
+        assert!(
+            !arg.is_global_set(),
+            "root -c must NOT set global = true so subcommands keep local -c"
+        );
+        assert!(
+            arg.get_long().is_none(),
+            "root -c must NOT define a long alias (--c or --config)"
+        );
+    }
+
+    #[test]
+    fn cfg05_clap_tree() {
+        let root = build_cli_command();
+        root.debug_assert();
+    }
+
+    #[test]
+    fn cfg05_root_help() {
+        let mut root = build_cli_command();
+        let short_help = root.render_help().to_string();
+        let long_help = root.render_long_help().to_string();
+        assert!(
+            short_help.contains("-c <key>=<value>"),
+            "short root help must render `-c <key>=<value>`: {short_help}"
+        );
+        assert!(
+            long_help.contains("-c <key>=<value>"),
+            "long root help must render `-c <key>=<value>`: {long_help}"
+        );
+        assert!(
+            long_help.contains("libra -c <key>=<value>"),
+            "root help examples must include `libra -c <key>=<value>`: {long_help}"
+        );
+    }
+
+    #[test]
+    fn cfg06_separate() {
+        let cli = Cli::try_parse_from(["libra", "-c", "core.sample=hello", "status"])
+            .expect("separate `-c key=value` must parse");
+        assert_eq!(cli.config_overrides, vec!["core.sample=hello"]);
+        let parsed = crate::internal::config::CliConfigOverrides::parse_all(&cli.config_overrides)
+            .expect("separate override must parse cleanly");
+        assert_eq!(
+            parsed.get_last("core.sample").map(|e| e.value.as_str()),
+            Some("hello")
+        );
+    }
+
+    #[test]
+    fn cfg06_joined() {
+        let cli = Cli::try_parse_from(["libra", "-ccore.sample=hello", "status"])
+            .expect("joined `-ckey=value` must parse");
+        assert_eq!(cli.config_overrides, vec!["core.sample=hello"]);
+        let parsed = crate::internal::config::CliConfigOverrides::parse_all(&cli.config_overrides)
+            .expect("joined override must parse cleanly");
+        assert_eq!(
+            parsed.get_last("core.sample").map(|e| e.value.as_str()),
+            Some("hello")
+        );
+    }
+
+    #[test]
+    fn cfg06_hyphen_value() {
+        let cli = Cli::try_parse_from([
+            "libra",
+            "-c",
+            "core.short=-v",
+            "-ccore.long=--no-ff",
+            "-c",
+            "core.dash=-",
+            "status",
+        ])
+        .expect("hyphen-leading values must parse as override values, not flags");
+        assert_eq!(
+            cli.config_overrides,
+            vec!["core.short=-v", "core.long=--no-ff", "core.dash=-"]
+        );
+        let parsed = crate::internal::config::CliConfigOverrides::parse_all(&cli.config_overrides)
+            .expect("hyphen values must parse cleanly");
+        assert_eq!(
+            parsed.get_last("core.short").map(|e| e.value.as_str()),
+            Some("-v")
+        );
+        assert_eq!(
+            parsed.get_last("core.long").map(|e| e.value.as_str()),
+            Some("--no-ff")
+        );
+        assert_eq!(
+            parsed.get_last("core.dash").map(|e| e.value.as_str()),
+            Some("-")
+        );
+    }
+
+    #[test]
+    fn cfg07_log_number() {
+        let baseline = rewrite_short_number_args(os_vec(&["libra", "log", "-1"]), "log");
+        assert_eq!(baseline, os_vec(&["libra", "log", "-n", "1"]));
+
+        let separate =
+            rewrite_short_number_args(os_vec(&["libra", "-c", "core.a=-1", "log", "-1"]), "log");
+        assert_eq!(
+            separate,
+            os_vec(&["libra", "-c", "core.a=-1", "log", "-n", "1"])
+        );
+        assert_eq!(&separate[3..], &baseline[1..]);
+
+        let joined =
+            rewrite_short_number_args(os_vec(&["libra", "-ccore.a=1", "log", "-1"]), "log");
+        assert_eq!(joined, os_vec(&["libra", "-ccore.a=1", "log", "-n", "1"]));
+        assert_eq!(&joined[2..], &baseline[1..]);
+    }
+
+    #[test]
+    fn cfg07_reflog_number() {
+        let baseline = rewrite_short_number_args(os_vec(&["libra", "reflog", "-1"]), "reflog");
+        assert_eq!(baseline, os_vec(&["libra", "reflog", "-n", "1"]));
+
+        let separate = rewrite_short_number_args(
+            os_vec(&["libra", "-c", "core.a=1", "reflog", "-1"]),
+            "reflog",
+        );
+        assert_eq!(
+            separate,
+            os_vec(&["libra", "-c", "core.a=1", "reflog", "-n", "1"])
+        );
+        assert_eq!(&separate[3..], &baseline[1..]);
+
+        let joined =
+            rewrite_short_number_args(os_vec(&["libra", "-ccore.a=1", "reflog", "-1"]), "reflog");
+        assert_eq!(
+            joined,
+            os_vec(&["libra", "-ccore.a=1", "reflog", "-n", "1"])
+        );
+        assert_eq!(&joined[2..], &baseline[1..]);
+    }
+
+    #[test]
+    fn cfg07_format_patch_number() {
+        let baseline = rewrite_short_number_args_to(
+            os_vec(&["libra", "format-patch", "-1"]),
+            "format-patch",
+            "--last-n",
+        );
+        assert_eq!(
+            baseline,
+            os_vec(&["libra", "format-patch", "--last-n", "1"])
+        );
+
+        let separate = rewrite_short_number_args_to(
+            os_vec(&["libra", "-c", "core.a=1", "format-patch", "-1"]),
+            "format-patch",
+            "--last-n",
+        );
+        assert_eq!(
+            separate,
+            os_vec(&["libra", "-c", "core.a=1", "format-patch", "--last-n", "1"])
+        );
+        assert_eq!(&separate[3..], &baseline[1..]);
+
+        let joined = rewrite_short_number_args_to(
+            os_vec(&["libra", "-ccore.a=1", "format-patch", "-1"]),
+            "format-patch",
+            "--last-n",
+        );
+        assert_eq!(
+            joined,
+            os_vec(&["libra", "-ccore.a=1", "format-patch", "--last-n", "1"])
+        );
+        assert_eq!(&joined[2..], &baseline[1..]);
+    }
+
+    #[test]
+    fn cfg07_index_pack() {
+        let baseline = rewrite_index_pack_progress_args(os_vec(&[
+            "libra",
+            "index-pack",
+            "--progress",
+            "pack.idx",
+        ]));
+        assert_eq!(
+            baseline,
+            os_vec(&["libra", "index-pack", "--progress=text", "pack.idx"])
+        );
+
+        let separate = rewrite_index_pack_progress_args(os_vec(&[
+            "libra",
+            "-c",
+            "core.a=1",
+            "index-pack",
+            "--progress",
+            "pack.idx",
+        ]));
+        assert_eq!(
+            separate,
+            os_vec(&[
+                "libra",
+                "-c",
+                "core.a=1",
+                "index-pack",
+                "--progress=text",
+                "pack.idx",
+            ])
+        );
+        assert_eq!(&separate[3..], &baseline[1..]);
+
+        let joined_no_progress = rewrite_index_pack_progress_args(os_vec(&[
+            "libra",
+            "-ccore.a=1",
+            "index-pack",
+            "--no-progress",
+            "pack.idx",
+        ]));
+        assert_eq!(
+            joined_no_progress,
+            os_vec(&[
+                "libra",
+                "-ccore.a=1",
+                "index-pack",
+                "--progress=none",
+                "pack.idx",
+            ])
+        );
+    }
+
+    #[test]
+    fn cfg07_reset() {
+        let baseline =
+            rewrite_reset_pathspec_separator_args(os_vec(&["libra", "reset", "--", "file.txt"]));
+        let separate = rewrite_reset_pathspec_separator_args(os_vec(&[
+            "libra", "-c", "core.a=1", "reset", "--", "file.txt",
+        ]));
+        assert_eq!(&separate[..3], &os_vec(&["libra", "-c", "core.a=1"])[..]);
+        assert_eq!(&separate[3..], &baseline[1..]);
+
+        let joined = rewrite_reset_pathspec_separator_args(os_vec(&[
+            "libra",
+            "-ccore.a=1",
+            "reset",
+            "--",
+            "file.txt",
+        ]));
+        assert_eq!(&joined[..2], &os_vec(&["libra", "-ccore.a=1"])[..]);
+        assert_eq!(&joined[2..], &baseline[1..]);
+    }
+
+    #[test]
+    fn cfg07_show() {
+        let baseline =
+            rewrite_show_pathspec_separator_args(os_vec(&["libra", "show", "--", "file.txt"]));
+        let separate = rewrite_show_pathspec_separator_args(os_vec(&[
+            "libra", "-c", "core.a=1", "show", "--", "file.txt",
+        ]));
+        assert_eq!(&separate[..3], &os_vec(&["libra", "-c", "core.a=1"])[..]);
+        assert_eq!(&separate[3..], &baseline[1..]);
+
+        let joined = rewrite_show_pathspec_separator_args(os_vec(&[
+            "libra",
+            "-ccore.a=1",
+            "show",
+            "--",
+            "file.txt",
+        ]));
+        assert_eq!(&joined[..2], &os_vec(&["libra", "-ccore.a=1"])[..]);
+        assert_eq!(&joined[2..], &baseline[1..]);
+    }
+
+    #[test]
+    fn cfg07_stash() {
+        let baseline =
+            rewrite_bare_stash_args(os_vec(&["libra", "stash"])).expect("baseline bare stash");
+        assert_eq!(baseline, os_vec(&["libra", "stash", "push"]));
+
+        let separate = rewrite_bare_stash_args(os_vec(&["libra", "-c", "core.a=1", "stash"]))
+            .expect("bare stash with separate -c");
+        assert_eq!(
+            separate,
+            os_vec(&["libra", "-c", "core.a=1", "stash", "push"])
+        );
+        assert_eq!(&separate[3..], &baseline[1..]);
+
+        let joined =
+            rewrite_bare_stash_args(os_vec(&["libra", "-ccore.a=1", "stash", "-m", "wip"]))
+                .expect("bare stash with joined -c and flag");
+        assert_eq!(
+            joined,
+            os_vec(&["libra", "-ccore.a=1", "stash", "push", "-m", "wip"])
+        );
+    }
+
+    #[test]
+    fn cfg27_protected_override_error_maps_without_value_leak() {
+        const CANARY: &str = "SECRET_CANARY_CLI_UNIT";
+        for key in [
+            "vault.env.foo",
+            "vault.roottoken_enc",
+            "vault.gpg.seckey_enc",
+            "auth.token.example",
+            "user.password",
+            "core.askpass",
+        ] {
+            let arg = format!("{key}={CANARY}");
+            let cli = Cli::try_parse_from(["libra", "-c", &arg, "status"])
+                .expect("clap captures -c operand before protected-key validation");
+            let err = crate::internal::config::CliConfigOverrides::parse_all(&cli.config_overrides)
+                .expect_err("protected key must be rejected");
+            let cli_err = CliError::command_usage(err.to_string())
+                .with_stable_code(crate::utils::error::StableErrorCode::CliInvalidArguments);
+            assert_eq!(cli_err.exit_code(), 129);
+            assert_eq!(
+                cli_err.stable_code(),
+                crate::utils::error::StableErrorCode::CliInvalidArguments
+            );
+            assert!(
+                !cli_err.message().contains(CANARY),
+                "CLI error message must not leak value for {key}: {}",
+                cli_err.message()
+            );
+        }
+
+        let allowed = Cli::try_parse_from(["libra", "-c", "user.publickey=ssh-ed25519", "status"])
+            .expect("user.publickey parses");
+        let parsed =
+            crate::internal::config::CliConfigOverrides::parse_all(&allowed.config_overrides)
+                .expect("user.publickey exemption remains allowed");
+        assert_eq!(
+            parsed.get_last("user.publickey").map(|e| e.value.as_str()),
+            Some("ssh-ed25519")
+        );
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // Issue #557 Phase 2 (CO-16 / CO-31 / CO-13 / CO-20 / CO-14):
+    // Pre-scan consumers, UI refusal, invocation scope, pre-lock workers, and
+    // zero-persistent-open reserved-key rejection
+    // ─────────────────────────────────────────────────────────────────────────
+
+    #[test]
+    fn cfg16_ui() {
+        assert!(ui_window_launch(&os_vec(&["libra", "ui"])));
+        assert!(ui_window_launch(&os_vec(&["libra", "--json", "ui"])));
+        // Operand spelling `ui` must not trigger desktop UI launch.
+        assert!(!ui_window_launch(&os_vec(&["libra", "-c", "ui", "status"])));
+        assert!(!ui_window_launch(&os_vec(&["libra", "-cui", "status"])));
+        assert!(!ui_window_launch(&os_vec(&[
+            "libra",
+            "-c",
+            "core.a=ui",
+            "status"
+        ])));
+        // Root `-c` with `ui` must never enter the GUI launch branch (CO-31).
+        assert!(!ui_window_launch(&os_vec(&[
+            "libra", "-c", "core.a=1", "ui"
+        ])));
+        assert!(!ui_window_launch(&os_vec(&["libra", "--", "ui"])));
+    }
+
+    #[test]
+    fn cfg16_telemetry() {
+        assert_eq!(
+            canonical_command_name(Some(&["libra", "-c", "status", "log"])).as_deref(),
+            Some("log")
+        );
+        assert_eq!(
+            canonical_command_name(Some(&["libra", "-c", "status"])),
+            None
+        );
+        assert_eq!(
+            canonical_command_name(Some(&["libra", "-cstatus=1", "br"])).as_deref(),
+            Some("branch")
+        );
+        assert_eq!(
+            canonical_command_name(Some(&["libra", "-c", "core.a=1", "-ccore.b=2", "st"]))
+                .as_deref(),
+            Some("status")
+        );
+        assert_eq!(
+            canonical_command_name(Some(&["libra", "-c", "core.a=1", "--", "status"])),
+            None
+        );
+    }
+
+    #[test]
+    fn cfg16_classification() {
+        // Declined interactive flag after root `-c` still resolves to real `add`.
+        let add_argv = os_vec(&["libra", "-c", "core.a=1", "add", "-i"]);
+        let add_err = Cli::try_parse_from(add_argv.clone()).expect_err("add -i rejected");
+        let add_classified = classify_parse_error(&add_argv, &add_err);
+        assert_eq!(
+            add_classified.stable_code(),
+            crate::utils::error::StableErrorCode::Unsupported
+        );
+
+        // `sparse-checkout` after root `-c` now parses as a supported top-level
+        // command (`CSR2-01`), so missing subcommand yields a usage error rather
+        // than `Unsupported`.
+        let sc_argv = os_vec(&["libra", "-c", "core.a=1", "sparse-checkout"]);
+        let sc_err = Cli::try_parse_from(sc_argv.clone()).expect_err("sparse-checkout missing sub");
+        let sc_classified = classify_parse_error(&sc_argv, &sc_err);
+        assert_eq!(
+            sc_classified.stable_code(),
+            crate::utils::error::StableErrorCode::CliInvalidArguments
+        );
+
+        // Operand spelling `sparse-checkout` must NOT confuse root `-c` parsing;
+        // the real subcommand is `status`.
+        let status_argv = os_vec(&["libra", "-c", "sparse-checkout", "status", "--bogus"]);
+        let status_err = Cli::try_parse_from(status_argv.clone()).expect_err("status --bogus");
+        let status_classified = classify_parse_error(&status_argv, &status_err);
+        assert_eq!(
+            status_classified.stable_code(),
+            crate::utils::error::StableErrorCode::CliInvalidArguments
+        );
+        assert_eq!(status_classified.exit_code(), 129);
+
+        // Unknown top-level command after root `-c` reports the real unknown command, not `-c` operand.
+        let wat_argv = os_vec(&["libra", "-c", "status", "wat"]);
+        let wat_err = Cli::try_parse_from(wat_argv.clone()).expect_err("unknown wat");
+        let wat_classified = classify_parse_error(&wat_argv, &wat_err);
+        assert_eq!(
+            wat_classified.stable_code(),
+            crate::utils::error::StableErrorCode::CliUnknownCommand
+        );
+        assert!(wat_classified.message().contains("'wat'"));
+    }
+
+    #[test]
+    fn cfg16_separate_scan() {
+        assert_eq!(
+            find_subcommand_index(&os_vec(&["libra", "-c", "core.a=1", "status"])),
+            Some((3, false))
+        );
+        assert_eq!(
+            find_subcommand_index(&os_vec(&["libra", "-c", "--json", "status"])),
+            Some((3, false))
+        );
+        assert_eq!(
+            find_subcommand_index(&os_vec(&["libra", "-c", "-c", "status"])),
+            Some((3, false))
+        );
+        assert_eq!(
+            find_subcommand_index(&os_vec(&["libra", "-c", "--", "status"])),
+            Some((3, false))
+        );
+        assert_eq!(
+            find_subcommand_index(&os_vec(&["libra", "-c", "status"])),
+            None
+        );
+        assert_eq!(find_subcommand_index(&os_vec(&["libra", "-c"])), None);
+        assert_eq!(
+            find_subcommand_index(&os_vec(&["libra", "-c", "status", "log"])),
+            Some((3, false))
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let non_utf8 = vec![
+                std::ffi::OsString::from("libra"),
+                std::ffi::OsString::from("-c"),
+                std::ffi::OsString::from_vec(b"core.k=\xff".to_vec()),
+                std::ffi::OsString::from("status"),
+            ];
+            assert_eq!(find_subcommand_index(&non_utf8), Some((3, false)));
+        }
+    }
+
+    #[test]
+    fn cfg16_joined_scan() {
+        assert_eq!(
+            find_subcommand_index(&os_vec(&["libra", "-ccore.a=1", "status"])),
+            Some((2, false))
+        );
+        assert_eq!(
+            find_subcommand_index(&os_vec(&["libra", "-c--machine", "status"])),
+            Some((2, false))
+        );
+        assert_eq!(
+            find_subcommand_index(&os_vec(&["libra", "-cstatus", "log"])),
+            Some((2, false))
+        );
+        assert_eq!(
+            find_subcommand_index(&os_vec(&["libra", "-ccore.val=c", "status"])),
+            Some((2, false))
+        );
+        assert_eq!(
+            find_subcommand_index(&os_vec(&["libra", "-ccore.a=1"])),
+            None
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let non_utf8_joined = vec![
+                std::ffi::OsString::from("libra"),
+                std::ffi::OsString::from_vec(b"-ccore.k=\xff".to_vec()),
+                std::ffi::OsString::from("status"),
+            ];
+            assert_eq!(find_subcommand_index(&non_utf8_joined), Some((2, false)));
+
+            let non_utf8_clustered = vec![
+                std::ffi::OsString::from("libra"),
+                std::ffi::OsString::from_vec(b"-qccore.k=\xff".to_vec()),
+                std::ffi::OsString::from("status"),
+            ];
+            assert_eq!(find_subcommand_index(&non_utf8_clustered), Some((2, false)));
+        }
+    }
+
+    #[test]
+    fn cfg16_repeated_scan() {
+        assert_eq!(
+            find_subcommand_index(&os_vec(&[
+                "libra",
+                "-c",
+                "core.a=1",
+                "-ccore.b=2",
+                "-c",
+                "core.c=-v",
+                "status",
+            ])),
+            Some((6, false))
+        );
+        assert_eq!(
+            find_subcommand_index(&os_vec(&[
+                "libra", "-qc", "core.a=1", "-c", "core.b=2", "log",
+            ])),
+            Some((5, false))
+        );
+    }
+
+    #[test]
+    fn cfg16_separator_scan() {
+        assert_eq!(
+            find_subcommand_index(&os_vec(&["libra", "-c", "core.a=1", "--", "status"])),
+            Some((4, true))
+        );
+        assert_eq!(
+            find_subcommand_index(&os_vec(&["libra", "-c", "core.a=1", "--"])),
+            None
+        );
+        assert_eq!(
+            find_subcommand_index(&os_vec(&["libra", "--", "-c", "core.a=1", "status"])),
+            Some((2, true))
+        );
+    }
+
+    #[tokio::test]
+    async fn cfg31_library_ui_rejected() {
+        const SENTINEL: &str = "UI_LIB_SENTINEL_31";
+        let override_arg = format!("user.name={SENTINEL}");
+        let err = parse_async(Some(&["libra", "-c", &override_arg, "ui"]))
+            .await
+            .expect_err("library dispatcher must reject `-c ... ui`");
+        assert_eq!(err.exit_code(), 129);
+        assert_eq!(
+            err.stable_code(),
+            crate::utils::error::StableErrorCode::CliInvalidArguments
+        );
+        assert!(
+            !err.message().contains(SENTINEL),
+            "UI rejection must not echo override value: {}",
+            err.message()
+        );
+
+        // Joined `-c` with `ui` is rejected identically.
+        let joined_arg = format!("-cuser.name={SENTINEL}");
+        let joined_err = parse_async(Some(&["libra", &joined_arg, "ui"]))
+            .await
+            .expect_err("library dispatcher must reject joined `-c... ui`");
+        assert_eq!(joined_err.exit_code(), 129);
+        assert_eq!(
+            joined_err.stable_code(),
+            crate::utils::error::StableErrorCode::CliInvalidArguments
+        );
+        assert!(!joined_err.message().contains(SENTINEL));
+
+        // Without `-c`, library dispatcher keeps its existing `LBR-UNSUPPORTED-001` refusal.
+        let baseline_err = parse_async(Some(&["libra", "ui"]))
+            .await
+            .expect_err("library dispatcher cannot open desktop window");
+        assert_eq!(
+            baseline_err.stable_code(),
+            crate::utils::error::StableErrorCode::Unsupported
+        );
+    }
+
+    #[tokio::test]
+    async fn cfg13_early_capture() {
+        let overrides = std::sync::Arc::new(
+            crate::internal::config::CliConfigOverrides::parse_all(["custom.capture13=leaked"])
+                .expect("parse"),
+        );
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+
+        let b_holder = std::sync::Arc::clone(&barrier);
+        let holder = tokio::spawn(crate::internal::config::with_cli_config_overrides(
+            overrides,
+            async move {
+                let _lock = CLI_INVOCATION_LOCK.lock().await;
+                assert_eq!(
+                    crate::internal::config::current_cli_config_override_last("custom.capture13")
+                        .map(|e| e.value)
+                        .as_deref(),
+                    Some("leaked")
+                );
+                // Even an explicitly shielded nested call sees None.
+                let nested_none =
+                    crate::internal::config::with_cli_config_override_lease(None, async {
+                        crate::internal::config::current_cli_config_overrides().is_none()
+                    })
+                    .await;
+                assert!(nested_none);
+                b_holder.wait().await;
+                b_holder.wait().await;
+            },
+        ));
+
+        barrier.wait().await;
+        // Pre-lock capture recovery worker must run BEFORE `CLI_INVOCATION_LOCK` and
+        // must not see the active CLI override.
+        assert!(crate::internal::config::current_cli_config_overrides().is_none());
+        let worker_err = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            parse_async(Some(&[
+                "libra",
+                crate::internal::ai::capture::worker::WORKER_ARG,
+                "unexpected-arg",
+            ])),
+        )
+        .await
+        .expect("pre-lock capture worker must not block on CLI_INVOCATION_LOCK")
+        .expect_err("capture worker rejects unexpected args");
+        assert!(
+            worker_err
+                .message()
+                .contains("capture recovery worker does not accept arguments")
+        );
+        assert!(crate::internal::config::current_cli_config_overrides().is_none());
+
+        barrier.wait().await;
+        holder.await.expect("holder join");
+    }
+
+    #[tokio::test]
+    async fn cfg13_return_cleanup() {
+        let res = parse_async(Some(&[
+            "libra",
+            "-c",
+            "custom.ret13=ephemeral",
+            "config",
+            "path",
+            "--global",
+        ]))
+        .await;
+        assert!(res.is_ok(), "normal command with -c failed: {res:?}");
+        assert!(crate::internal::config::current_cli_config_overrides().is_none());
+        assert!(
+            crate::internal::config::current_cli_config_override_last("custom.ret13").is_none()
+        );
+        let follow_up = crate::internal::config::read_cascaded_config_value_strict(
+            crate::internal::config::LocalIdentityTarget::None,
+            "custom.ret13",
+        )
+        .await
+        .expect("follow-up strict read");
+        assert_eq!(follow_up, None);
+    }
+
+    #[tokio::test]
+    async fn cfg13_error_cleanup() {
+        let err = parse_async(Some(&[
+            "libra",
+            "-c",
+            "custom.err13=ephemeral",
+            "config",
+            "get",
+            "--global",
+            "custom.definitely-missing-key-557",
+        ]))
+        .await
+        .expect_err("missing config key must fail");
+        assert_ne!(err.exit_code(), 0);
+        assert!(crate::internal::config::current_cli_config_overrides().is_none());
+        assert!(
+            crate::internal::config::current_cli_config_override_last("custom.err13").is_none()
+        );
+        let follow_up = crate::internal::config::read_cascaded_config_value_strict(
+            crate::internal::config::LocalIdentityTarget::None,
+            "custom.err13",
+        )
+        .await
+        .expect("follow-up strict read after error");
+        assert_eq!(follow_up, None);
+    }
+
+    #[tokio::test]
+    async fn cfg13_help_cleanup() {
+        for argv in [
+            &["libra", "-c", "custom.help13=ephemeral", "status", "--help"][..],
+            &["libra", "-c", "custom.help13=ephemeral", "--help"][..],
+        ] {
+            let res = parse_async(Some(argv)).await;
+            assert!(res.is_ok(), "help early return must succeed: {res:?}");
+            assert!(crate::internal::config::current_cli_config_overrides().is_none());
+            assert!(
+                crate::internal::config::current_cli_config_override_last("custom.help13")
+                    .is_none()
+            );
+        }
+        let follow_up = crate::internal::config::read_cascaded_config_value_strict(
+            crate::internal::config::LocalIdentityTarget::None,
+            "custom.help13",
+        )
+        .await
+        .expect("follow-up strict read after help");
+        assert_eq!(follow_up, None);
+    }
+
+    #[tokio::test]
+    async fn cfg20_upgrade_worker() {
+        let overrides = std::sync::Arc::new(
+            crate::internal::config::CliConfigOverrides::parse_all(["custom.upg20=leaked"])
+                .expect("parse"),
+        );
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+
+        let b_holder = std::sync::Arc::clone(&barrier);
+        let holder = tokio::spawn(crate::internal::config::with_cli_config_overrides(
+            overrides,
+            async move {
+                let _lock = CLI_INVOCATION_LOCK.lock().await;
+                assert_eq!(
+                    crate::internal::config::current_cli_config_override_last("custom.upg20")
+                        .map(|e| e.value)
+                        .as_deref(),
+                    Some("leaked")
+                );
+                let shielded =
+                    crate::internal::config::with_cli_config_override_lease_sync(None, || {
+                        crate::internal::config::current_cli_config_overrides().is_none()
+                    });
+                assert!(shielded);
+                b_holder.wait().await;
+                b_holder.wait().await;
+            },
+        ));
+
+        barrier.wait().await;
+        // Pre-lock upgrade probe runs BEFORE `CLI_INVOCATION_LOCK` and sees no overrides.
+        assert!(crate::internal::config::current_cli_config_overrides().is_none());
+        let probe_res = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            parse_async(Some(&["libra", "__upgrade-probe", "--bogus"])),
+        )
+        .await
+        .expect("pre-lock upgrade probe must not block on CLI_INVOCATION_LOCK");
+        assert!(probe_res.is_err(), "malformed probe must fail closed");
+        assert!(crate::internal::config::current_cli_config_overrides().is_none());
+
+        barrier.wait().await;
+        holder.await.expect("holder join");
+    }
+
+    #[tokio::test]
+    async fn cfg20_mcp_worker() {
+        let overrides = std::sync::Arc::new(
+            crate::internal::config::CliConfigOverrides::parse_all(["custom.mcp20=leaked"])
+                .expect("parse"),
+        );
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+
+        let b_holder = std::sync::Arc::clone(&barrier);
+        let holder = tokio::spawn(crate::internal::config::with_cli_config_overrides(
+            overrides,
+            async move {
+                let _lock = CLI_INVOCATION_LOCK.lock().await;
+                assert_eq!(
+                    crate::internal::config::current_cli_config_override_last("custom.mcp20")
+                        .map(|e| e.value)
+                        .as_deref(),
+                    Some("leaked")
+                );
+                // Even if invoked on the same task, `with_cli_config_override_lease(None, ...)`
+                // shields the pre-lock MCP read worker from outer overrides.
+                let shielded =
+                    crate::internal::config::with_cli_config_override_lease(None, async {
+                        crate::internal::config::current_cli_config_overrides().is_none()
+                    })
+                    .await;
+                assert!(shielded);
+                b_holder.wait().await;
+                b_holder.wait().await;
+            },
+        ));
+
+        barrier.wait().await;
+        let mcp_argv = os_vec(&["libra", "agent", "mcp", "--read-worker"]);
+        assert!(
+            crate::internal::ai::mcp_server::exec::is_read_worker_argv(&mcp_argv),
+            "MCP read worker argv must hit pre-lock branch"
+        );
+        assert!(crate::internal::config::current_cli_config_overrides().is_none());
+        assert!(
+            crate::internal::config::current_cli_config_override_last("custom.mcp20").is_none()
+        );
+
+        barrier.wait().await;
+        holder.await.expect("holder join");
+    }
+
+    #[tokio::test]
+    async fn cfg14_no_persistent_open() {
+        const CANARY: &str = "CANARY_NO_OPEN_14";
+
+        // 1. Task-local persistent-config-open observer proves ZERO persistent config
+        // DB opens occur across the reserved namespaces (`include.path` and
+        // `includeIf.*` are now evaluated per `GIC-02`), including an alias-like
+        // command name and a nonexistent `-C` directory.
+        for (key, extra_args) in [
+            ("core.objectformat", &["status"][..]),
+            ("upgrade.mode", &["status"][..]),
+            ("auth.token.github", &["auth", "status"][..]),
+        ] {
+            let override_arg = format!("{key}={CANARY}");
+            let mut argv_owned: Vec<String> = vec![
+                "libra".to_string(),
+                "-C".to_string(),
+                "/nonexistent/libra-557-must-not-open".to_string(),
+                "-c".to_string(),
+                override_arg,
+            ];
+            argv_owned.extend(extra_args.iter().map(|s| (*s).to_string()));
+            let argv_refs: Vec<&str> = argv_owned.iter().map(String::as_str).collect();
+
+            let (result, opens) = crate::internal::config::with_persistent_config_open_observer(
+                parse_async(Some(&argv_refs)),
+            )
+            .await;
+            let err = result.expect_err(&format!("reserved key {key} must be rejected"));
+            assert_eq!(err.exit_code(), 129, "key={key}");
+            assert_eq!(
+                err.stable_code(),
+                crate::utils::error::StableErrorCode::CliInvalidArguments,
+                "key={key}"
+            );
+            assert!(
+                !err.message().contains(CANARY),
+                "rejection must not echo value for {key}: {}",
+                err.message()
+            );
+            assert_eq!(
+                opens, 0,
+                "reserved key {key} must reject BEFORE opening any persistent config store"
+            );
+        }
+
+        // 2. Kernel-level observable file-open trap (Unix FIFO with no writer):
+        // opening the FIFO for read would block until timeout; rejection before
+        // any file open completes immediately with 0 persistent opens.
+        #[cfg(unix)]
+        {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let fifo_path = tmp.path().join("must-not-open.fifo");
+            let status = std::process::Command::new("mkfifo")
+                .arg(&fifo_path)
+                .status()
+                .expect("create fifo");
+            assert!(status.success(), "mkfifo failed");
+            let fifo_str = fifo_path.to_str().expect("utf8 fifo path");
+
+            let (result, opens) = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                crate::internal::config::with_persistent_config_open_observer(parse_async(Some(
+                    &[
+                        "libra",
+                        "-c",
+                        "core.objectformat=sha256",
+                        "config",
+                        "--file",
+                        fifo_str,
+                        "get",
+                        "core.bare",
+                    ],
+                ))),
+            )
+            .await
+            .expect("reserved key rejection must NOT open --file FIFO");
+            let err = result.expect_err("core.objectformat must fail closed");
+            assert_eq!(err.exit_code(), 129);
+            assert_eq!(
+                err.stable_code(),
+                crate::utils::error::StableErrorCode::CliInvalidArguments
+            );
+            assert_eq!(opens, 0);
+        }
+    }
+
+    fn project_archive_for_test(args: &[&str]) -> command::archive::argv::ArchiveArgvProjection {
+        let raw: Vec<std::ffi::OsString> = args.iter().map(std::ffi::OsString::from).collect();
+        let sub = find_subcommand_index(&raw);
+        command::archive::argv::project_archive_argv(raw, sub)
+    }
+
+    #[test]
+    fn ar03_argv_projection_order() {
+        use command::archive::argv::ArchiveOrderedEvent;
+        let proj = project_archive_for_test(&[
+            "libra",
+            "archive",
+            "--prefix=one/",
+            "--add-file=untracked",
+            "--prefix=two/",
+            "--add-file=dir/untracked",
+            "--prefix=",
+            "HEAD",
+        ]);
+        assert!(proj.is_archive);
+        assert_eq!(
+            proj.events,
+            vec![
+                ArchiveOrderedEvent::Prefix(std::ffi::OsString::from("one/")),
+                ArchiveOrderedEvent::AddFile {
+                    path: std::ffi::OsString::from("untracked"),
+                    prefix: Some(std::ffi::OsString::from("one/")),
+                },
+                ArchiveOrderedEvent::Prefix(std::ffi::OsString::from("two/")),
+                ArchiveOrderedEvent::AddFile {
+                    path: std::ffi::OsString::from("dir/untracked"),
+                    prefix: Some(std::ffi::OsString::from("two/")),
+                },
+                ArchiveOrderedEvent::Prefix(std::ffi::OsString::from("")),
+            ]
+        );
+        assert_eq!(proj.final_tree_prefix, None);
+    }
+
+    #[test]
+    fn ar03_argv_projection_separate_values() {
+        use command::archive::argv::ArchiveOrderedEvent;
+        let proj = project_archive_for_test(&[
+            "libra",
+            "archive",
+            "--prefix",
+            "one/",
+            "--add-file",
+            "untracked",
+            "--prefix",
+            "two/",
+            "--add-virtual-file",
+            "hello:world",
+            "--prefix",
+            "",
+            "HEAD",
+        ]);
+        assert!(proj.is_archive);
+        assert_eq!(
+            proj.events,
+            vec![
+                ArchiveOrderedEvent::Prefix(std::ffi::OsString::from("one/")),
+                ArchiveOrderedEvent::AddFile {
+                    path: std::ffi::OsString::from("untracked"),
+                    prefix: Some(std::ffi::OsString::from("one/")),
+                },
+                ArchiveOrderedEvent::Prefix(std::ffi::OsString::from("two/")),
+                ArchiveOrderedEvent::AddVirtualFile {
+                    spec: std::ffi::OsString::from("hello:world"),
+                    prefix: Some(std::ffi::OsString::from("two/")),
+                },
+                ArchiveOrderedEvent::Prefix(std::ffi::OsString::from("")),
+            ]
+        );
+        assert_eq!(proj.final_tree_prefix, None);
+        // Verify clap accepts the projected argv with separated values cleanly.
+        let parsed = Cli::try_parse_from(&proj.argv).expect("clap should accept projected argv");
+        assert!(matches!(parsed.command, Commands::Archive(_)));
+    }
+
+    #[test]
+    fn ar18_cli_end_of_options_stops_numeric_rewrite() {
+        let proj = project_archive_for_test(&[
+            "libra",
+            "archive",
+            "--format=zip",
+            "HEAD",
+            "--end-of-options",
+            "-0",
+        ]);
+        assert!(proj.is_archive);
+        assert!(proj.saw_end_of_options);
+        assert_eq!(proj.compression_level, None);
+        assert!(!proj.has_compression_level_flag);
+        assert_eq!(
+            proj.post_terminator_positionals,
+            vec![std::ffi::OsString::from("-0")]
+        );
+        let parsed = Cli::try_parse_from(&proj.argv).expect("clap should parse post-marker -0");
+        match parsed.command {
+            Commands::Archive(a) => {
+                assert_eq!(a.compression_level, None);
+                assert_eq!(a.treeish, Some(std::ffi::OsString::from("HEAD")));
+                assert_eq!(a.paths, vec![std::ffi::OsString::from("-0")]);
+            }
+            other => panic!("expected Archive, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn ar05_cli_zero_level() {
+        let proj = project_archive_for_test(&["libra", "archive", "-0", "HEAD"]);
+        assert!(proj.is_archive);
+        assert_eq!(proj.compression_level, Some(0));
+        assert!(proj.has_compression_level_flag);
+        let parsed = Cli::try_parse_from(&proj.argv).expect("clap should parse -0");
+        match parsed.command {
+            Commands::Archive(a) => assert_eq!(a.compression_level, Some(0)),
+            other => panic!("expected Archive, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn ar05_cli_nine_level() {
+        let proj = project_archive_for_test(&["libra", "archive", "-9", "HEAD"]);
+        assert!(proj.is_archive);
+        assert_eq!(proj.compression_level, Some(9));
+        let parsed = Cli::try_parse_from(&proj.argv).expect("clap should parse -9");
+        match parsed.command {
+            Commands::Archive(a) => assert_eq!(a.compression_level, Some(9)),
+            other => panic!("expected Archive, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn ar05_cli_last_numeric_wins() {
+        let proj = project_archive_for_test(&["libra", "archive", "-0", "-9", "-3", "HEAD"]);
+        assert_eq!(proj.compression_level, Some(3));
+        let parsed = Cli::try_parse_from(&proj.argv).expect("clap should parse repeated -N");
+        match parsed.command {
+            Commands::Archive(a) => assert_eq!(a.compression_level, Some(3)),
+            other => panic!("expected Archive, got {other:?}"),
+        }
+
+        let mixed =
+            project_archive_for_test(&["libra", "archive", "--compression-level=9", "-0", "HEAD"]);
+        assert_eq!(mixed.compression_level, Some(0));
+        let parsed_mixed = Cli::try_parse_from(&mixed.argv).expect("clap parses mixed levels");
+        match parsed_mixed.command {
+            Commands::Archive(a) => assert_eq!(a.compression_level, Some(0)),
+            other => panic!("expected Archive, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn ar05_cli_double_dash_stops_numeric_rewrite() {
+        let proj =
+            project_archive_for_test(&["libra", "archive", "--format=zip", "HEAD", "--", "-0"]);
+        assert!(proj.is_archive);
+        assert!(!proj.saw_end_of_options);
+        assert_eq!(proj.compression_level, None);
+        assert!(!proj.has_compression_level_flag);
+        assert_eq!(
+            proj.post_terminator_positionals,
+            vec![std::ffi::OsString::from("-0")]
+        );
+        let parsed = Cli::try_parse_from(&proj.argv).expect("clap should parse post-dash -0");
+        match parsed.command {
+            Commands::Archive(a) => {
+                assert_eq!(a.compression_level, None);
+                assert_eq!(a.treeish, Some(std::ffi::OsString::from("HEAD")));
+                assert_eq!(a.paths, vec![std::ffi::OsString::from("-0")]);
+            }
+            other => panic!("expected Archive, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn pl04_rewrite_short_r_value() {
+        assert_eq!(
+            rewrite_pull_args(os_vec(&["libra", "pull", "-ri", ".", "side"])),
+            os_vec(&["libra", "pull", "--rebase=i", ".", "side"])
+        );
+    }
+
+    #[test]
+    fn pl04_rewrite_bundle_q_then_r() {
+        assert_eq!(
+            rewrite_pull_args(os_vec(&["libra", "pull", "-qri", ".", "side"])),
+            os_vec(&["libra", "pull", "--quiet", "--rebase=i", ".", "side"])
+        );
+    }
+
+    #[test]
+    fn pl04_rewrite_stops_at_double_dash() {
+        let input = os_vec(&["libra", "pull", ".", "side", "--", "-ri"]);
+        assert_eq!(rewrite_pull_args(input.clone()), input);
+    }
+
+    #[test]
+    fn pl04_rewrite_other_commands_untouched() {
+        let input = os_vec(&["libra", "log", "-r1"]);
+        assert_eq!(rewrite_pull_args(input.clone()), input);
+    }
+
+    #[test]
+    fn pl07_rewrite_global_q_then_pull_v() {
+        assert_eq!(
+            rewrite_pull_args(os_vec(&["libra", "-q", "pull", "-v", "../parent"])),
+            os_vec(&["libra", "pull", "--verbose", "../parent"])
+        );
+    }
+
+    #[test]
+    fn pl07_rewrite_qri() {
+        assert_eq!(
+            rewrite_pull_args(os_vec(&["libra", "pull", "-qri", ".", "side"])),
+            os_vec(&["libra", "pull", "--quiet", "--rebase=i", ".", "side"])
+        );
+    }
+
+    #[test]
+    fn pl07_rewrite_after_double_dash_untouched() {
+        let input = os_vec(&["libra", "pull", ".", "side", "--", "-v"]);
+        assert_eq!(rewrite_pull_args(input.clone()), input);
+    }
+
+    #[test]
+    fn pl07_rewrite_other_commands_untouched() {
+        let input = os_vec(&["libra", "fetch", "-q", "-v", "origin"]);
+        assert_eq!(rewrite_pull_args(input.clone()), input);
+    }
+
+    #[test]
+    fn am08_resolve_quiet_cross_layer_and_machine() {
+        let check = |raw: &[&str], expected_quiet: bool| {
+            let argv = os_vec(raw);
+            let parsed = Cli::try_parse_from(argv.clone()).expect("am argv must parse");
+            let Commands::Am(ref am_args) = parsed.command else {
+                panic!("expected Commands::Am for {raw:?}");
+            };
+            let actual =
+                resolve_am_quiet_from_argv(parsed.quiet, parsed.machine, am_args.no_quiet, &argv)
+                    .expect("resolve am quiet");
+            assert_eq!(actual, expected_quiet, "argv={raw:?}");
+        };
+        check(&["libra", "-q", "am", "--no-quiet"], false);
+        check(&["libra", "-C", "/tmp", "-q", "am", "--no-quiet"], false);
+        check(&["libra", "am", "--quiet", "--no-quiet"], false);
+        check(&["libra", "am", "--no-quiet", "--quiet"], true);
+        check(&["libra", "am", "--no-quiet", "-q"], true);
+        check(&["libra", "-q", "am", "--no-quiet", "-q"], true);
+        check(
+            &["libra", "-q", "am", "--no-quiet", "--quiet", "--no-quiet"],
+            false,
+        );
+        check(&["libra", "--machine", "am", "--no-quiet"], true);
+    }
+
+    #[test]
+    fn auto_maintenance_program_override_requires_libra_test_sentinel() {
+        use std::ffi::OsStr;
+
+        let current = std::env::current_exe().expect("current_exe");
+        let custom = OsStr::new("/nonexistent/test-maintenance-program");
+
+        assert_eq!(
+            resolve_auto_maintenance_program_from(None, Some(custom)).expect("no sentinel"),
+            current
+        );
+        assert_eq!(
+            resolve_auto_maintenance_program_from(Some("0"), Some(custom)).expect("zero sentinel"),
+            current
+        );
+        assert_eq!(
+            resolve_auto_maintenance_program_from(Some("1"), Some(OsStr::new("")))
+                .expect("empty override"),
+            current
+        );
+        assert_eq!(
+            resolve_auto_maintenance_program_from(Some("1"), Some(custom))
+                .expect("active sentinel + override"),
+            std::path::PathBuf::from(custom)
+        );
+    }
+
+    #[test]
+    fn auto_maintenance_command_args_forward_repo_context_and_keep_trace_argv_git_compatible() {
+        let overrides = crate::internal::config::CliConfigOverrides::parse_all(&[
+            "gc.auto=1".to_string(),
+            "http.extraHeader=Authorization: Bearer super-secret-token".to_string(),
+            "credential.helper=store".to_string(),
+            "core.sshCommand=evil".to_string(),
+            "maintenance.autoDetach=false".to_string(),
+        ])
+        .expect("parse overrides");
+        let (args, git_args) = build_auto_maintenance_command_args(
+            Some(Path::new("/repo/.libra")),
+            Some(Path::new("/repo")),
+            true,
+            Some(&overrides),
+            false,
+            false,
+        );
+        assert!(
+            args.iter().all(|a| {
+                let s = a.to_string_lossy();
+                !s.contains("super-secret-token")
+                    && !s.contains("extraHeader")
+                    && !s.contains("credential.helper")
+                    && !s.contains("sshCommand")
+            }),
+            "auto-maintenance child argv must never expose non-allowlisted or sensitive -c values: {args:?}"
+        );
+        assert_eq!(
+            git_args,
+            ["maintenance", "run", "--auto", "--no-quiet", "--no-detach"]
+        );
+        let rendered: Vec<String> = args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            rendered,
+            vec![
+                "--git-dir",
+                "/repo/.libra",
+                "--work-tree",
+                "/repo",
+                "--bare",
+                "-c",
+                "gc.auto=1",
+                "-c",
+                "maintenance.autoDetach=false",
+                "maintenance",
+                "run",
+                "--auto",
+                "--no-quiet",
+                "--no-detach",
+            ]
         );
     }
 }

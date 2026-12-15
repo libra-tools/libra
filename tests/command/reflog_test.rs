@@ -5,7 +5,7 @@
 use clap::Parser;
 use libra::{
     command::{commit, reflog},
-    internal::{db::get_db_conn_instance, reflog::Reflog},
+    storage::runtime::open_git_store_read_only,
     utils::output::OutputConfig,
 };
 use serial_test::serial;
@@ -15,8 +15,12 @@ use super::*;
 
 /// Helper: Get the number of reflog entries for HEAD
 async fn count_reflog_entries() -> usize {
-    let db = get_db_conn_instance().await;
-    Reflog::find_all(&db, "HEAD")
+    let storage = libra::utils::util::storage_path();
+    let Ok(store) = open_git_store_read_only(&storage).await else {
+        return 0;
+    };
+    store
+        .list_reflog("HEAD", None, None)
         .await
         .map(|logs| logs.len())
         .unwrap_or(0)
@@ -704,8 +708,349 @@ fn test_reflog_expire_dry_run_writes_no_objects() {
         "commit base",
     );
 
+    let ops_before = {
+        let log_out = run_libra_command(&["--json", "op", "log"], p);
+        assert_cli_success(&log_out, "op log before reflog dry-run");
+        parse_json_stdout(&log_out)["data"]["operations"]
+            .as_array()
+            .map(|a| a.len())
+            .unwrap_or(0)
+    };
     let before = count_objects_snapshot(p);
     let out = run_libra_command(&["reflog", "expire", "--dry-run", "--all"], p);
     assert_cli_success(&out, "reflog expire --dry-run --all");
     assert_no_objects_written(p, &before, "reflog expire --dry-run");
+    let ops_after_dry = {
+        let log_out = run_libra_command(&["--json", "op", "log"], p);
+        assert_cli_success(&log_out, "op log after reflog dry-run");
+        parse_json_stdout(&log_out)["data"]["operations"]
+            .as_array()
+            .map(|a| a.len())
+            .unwrap_or(0)
+    };
+    assert_eq!(
+        ops_after_dry, ops_before,
+        "reflog expire --dry-run must not record an operation"
+    );
+
+    // Non-preview form still executes its operation boundary.
+    let real = run_libra_command(&["reflog", "expire", "--all"], p);
+    assert_cli_success(&real, "reflog expire --all");
+    let ops_after_real = {
+        let log_out = run_libra_command(&["--json", "op", "log"], p);
+        assert_cli_success(&log_out, "op log after reflog expire");
+        parse_json_stdout(&log_out)["data"]["operations"]
+            .as_array()
+            .map(|a| a.len())
+            .unwrap_or(0)
+    };
+    assert!(
+        ops_after_real > ops_after_dry,
+        "non-preview reflog expire must record an operation ({ops_after_dry} -> {ops_after_real})"
+    );
+}
+
+#[test]
+#[serial(cwd)]
+fn reflog_limit_no_trailing_blank_line() {
+    let repo = create_committed_repo_via_cli();
+    let one = run_libra_command(&["reflog", "-1"], repo.path());
+    assert_cli_success(&one, "reflog -1");
+    let text = String::from_utf8_lossy(&one.stdout);
+    assert_eq!(text.lines().count(), 1, "{text:?}");
+    assert!(!text.ends_with("\n\n"), "{text:?}");
+
+    let two = run_libra_command(&["reflog", "show", "-n", "2"], repo.path());
+    assert_cli_success(&two, "reflog show -n 2");
+    let text = String::from_utf8_lossy(&two.stdout);
+    assert!(text.lines().all(|line| !line.is_empty()), "{text:?}");
+}
+
+#[test]
+fn test_reflog_bare_log_options_matrix() {
+    let repo = tempdir().expect("tempdir for reflog bare log options");
+    let p = repo.path();
+    init_repo_via_cli(p);
+    configure_identity_via_cli(p);
+
+    for i in 1..=4 {
+        fs::write(p.join("f.txt"), format!("v{i}\n")).expect("write f.txt");
+        assert_cli_success(&run_libra_command(&["add", "f.txt"], p), "add f.txt");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", &format!("commit #{i}"), "--no-verify"], p),
+            "commit",
+        );
+    }
+
+    // M-REFLOG G1: bare `-3`, `-n 2`, `--max-count 2`
+    let bare_3 = run_libra_command(&["reflog", "-3"], p);
+    assert_cli_success(&bare_3, "reflog -3");
+    let bare_3_out = String::from_utf8_lossy(&bare_3.stdout);
+    assert_eq!(bare_3_out.lines().count(), 3, "bare -3: {bare_3_out}");
+    assert!(bare_3_out.contains("HEAD@{0}:"), "{bare_3_out}");
+    assert!(bare_3_out.contains("HEAD@{2}:"), "{bare_3_out}");
+
+    let bare_n2 = run_libra_command(&["reflog", "-n", "2"], p);
+    assert_cli_success(&bare_n2, "reflog -n 2");
+    assert_eq!(String::from_utf8_lossy(&bare_n2.stdout).lines().count(), 2);
+
+    let max_count = run_libra_command(&["reflog", "--max-count=2"], p);
+    assert_cli_success(&max_count, "reflog --max-count=2");
+    assert_eq!(
+        String::from_utf8_lossy(&max_count.stdout).lines().count(),
+        2
+    );
+
+    // M-REFLOG G2: `--date=iso` on both bare `reflog` and `reflog show`
+    let bare_date = run_libra_command(&["reflog", "--date=iso", "-n", "1"], p);
+    assert_cli_success(&bare_date, "reflog --date=iso -n 1");
+    let bare_date_out = String::from_utf8_lossy(&bare_date.stdout);
+    assert!(
+        bare_date_out.contains("HEAD@{")
+            && bare_date_out.contains(" +0000}:")
+            && !bare_date_out.contains("HEAD@{0}"),
+        "expected HEAD@{{<iso-date>}}, got: {bare_date_out}"
+    );
+
+    let show_date = run_libra_command(&["reflog", "show", "--date=iso", "-n", "1"], p);
+    assert_cli_success(&show_date, "reflog show --date=iso -n 1");
+    assert_eq!(
+        String::from_utf8_lossy(&show_date.stdout),
+        bare_date_out,
+        "bare reflog and reflog show must agree on --date=iso"
+    );
+
+    // M-REFLOG G3: `--grep-reflog` and `--format=%gd` / `--format=%gd %gs` (t1411)
+    let grep_reflog = run_libra_command(&["reflog", "--grep-reflog=commit #2", "-n", "1"], p);
+    assert_cli_success(&grep_reflog, "reflog --grep-reflog");
+    let grep_out = String::from_utf8_lossy(&grep_reflog.stdout);
+    assert_eq!(grep_out.lines().count(), 1, "{grep_out}");
+    assert!(grep_out.contains("commit #2"), "{grep_out}");
+
+    let fmt_gd = run_libra_command(&["reflog", "--format=%gd", "-n", "2"], p);
+    assert_cli_success(&fmt_gd, "reflog --format=%gd");
+    let fmt_gd_lines: Vec<&str> = std::str::from_utf8(&fmt_gd.stdout)
+        .expect("utf8")
+        .lines()
+        .collect();
+    assert_eq!(fmt_gd_lines, vec!["HEAD@{0}", "HEAD@{1}"]);
+
+    let fmt_gd_date = run_libra_command(&["reflog", "--date=short", "--format=%gd", "-n", "1"], p);
+    assert_cli_success(&fmt_gd_date, "reflog --date=short --format=%gd");
+    let fmt_gd_date_line = String::from_utf8_lossy(&fmt_gd_date.stdout);
+    assert!(
+        fmt_gd_date_line.trim().starts_with("HEAD@{20") && fmt_gd_date_line.trim().ends_with('}'),
+        "expected HEAD@{{YYYY-MM-DD}}, got: {fmt_gd_date_line:?}"
+    );
+
+    let fmt_gs = run_libra_command(&["reflog", "--format=%gd %gs", "-n", "1"], p);
+    assert_cli_success(&fmt_gs, "reflog --format=%gd %gs");
+    let fmt_gs_out = String::from_utf8_lossy(&fmt_gs.stdout);
+    assert!(
+        fmt_gs_out.trim().starts_with("HEAD@{0} commit: commit #4"),
+        "expected %gd %gs output, got: {fmt_gs_out:?}"
+    );
+
+    // M-REFLOG G5: `reflog delete HEAD@{1}` removes the entry
+    let before_del = run_libra_command(&["reflog", "--format=%gs"], p);
+    assert_cli_success(&before_del, "reflog before delete");
+    let before_count = String::from_utf8_lossy(&before_del.stdout).lines().count();
+    let del = run_libra_command(&["reflog", "delete", "HEAD@{1}"], p);
+    assert_cli_success(&del, "reflog delete HEAD@{1}");
+    let after_del = run_libra_command(&["reflog", "--format=%gs"], p);
+    assert_cli_success(&after_del, "reflog after delete");
+    let after_text = String::from_utf8_lossy(&after_del.stdout);
+    assert_eq!(after_text.lines().count(), before_count - 1);
+    assert!(
+        !after_text.contains("commit #3"),
+        "HEAD@{{1}} (commit #3) should be deleted: {after_text}"
+    );
+}
+
+#[test]
+fn test_reflog_exists_exit_status() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+
+    // M-REFLOG G4: existing ref exits 0 with empty stdout and stderr.
+    let ok = run_libra_command(&["reflog", "exists", "HEAD"], p);
+    assert_eq!(ok.status.code(), Some(0));
+    assert!(ok.stdout.is_empty(), "stdout should be empty");
+    assert!(ok.stderr.is_empty(), "stderr should be empty");
+
+    // Missing ref exits 1 silently (no stdout, no stderr).
+    let missing = run_libra_command(&["reflog", "exists", "refs/heads/nope"], p);
+    assert_eq!(
+        missing.status.code(),
+        Some(1),
+        "expected exit 1, stderr: {}",
+        String::from_utf8_lossy(&missing.stderr)
+    );
+    assert!(
+        missing.stdout.is_empty(),
+        "missing reflog exists must not write stdout"
+    );
+    assert!(
+        missing.stderr.is_empty(),
+        "missing reflog exists must be silent on stderr, got: {}",
+        String::from_utf8_lossy(&missing.stderr)
+    );
+}
+
+#[cfg(feature = "storage-redb")]
+#[test]
+fn test_gc_expires_tag_reflogs_on_redb() {
+    let repo = tempdir().expect("create redb gc reflog repo");
+    let p = repo.path();
+    let redb_env = [("LIBRA_STORAGE_BACKEND", "redb")];
+
+    assert_cli_success(
+        &run_libra_command_with_env(&["init"], p, &redb_env),
+        "init redb repo",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["config", "user.name", "Reflog Tester"], p, &redb_env),
+        "config user.name",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["config", "user.email", "reflog@example.com"],
+            p,
+            &redb_env,
+        ),
+        "config user.email",
+    );
+
+    fs::write(p.join("a.txt"), "one\n").expect("write a.txt");
+    assert_cli_success(
+        &run_libra_command_with_env(&["add", "a.txt"], p, &redb_env),
+        "add a.txt",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["commit", "-m", "c1", "--no-verify"], p, &redb_env),
+        "commit c1",
+    );
+    let c1 = String::from_utf8_lossy(
+        &run_libra_command_with_env(&["rev-parse", "HEAD"], p, &redb_env).stdout,
+    )
+    .trim()
+    .to_string();
+
+    fs::write(p.join("a.txt"), "two\n").expect("write a.txt v2");
+    assert_cli_success(
+        &run_libra_command_with_env(&["add", "a.txt"], p, &redb_env),
+        "add a.txt v2",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["commit", "-m", "c2", "--no-verify"], p, &redb_env),
+        "commit c2",
+    );
+    let c2 = String::from_utf8_lossy(
+        &run_libra_command_with_env(&["rev-parse", "HEAD"], p, &redb_env).stdout,
+    )
+    .trim()
+    .to_string();
+
+    assert_cli_success(
+        &run_libra_command_with_env(&["tag", "--create-reflog", "v1", &c1], p, &redb_env),
+        "create tag v1 with reflog",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["tag", "-f", "v1", &c2], p, &redb_env),
+        "force-update tag v1",
+    );
+
+    let before_exists =
+        run_libra_command_with_env(&["reflog", "exists", "refs/tags/v1"], p, &redb_env);
+    assert_eq!(
+        before_exists.status.code(),
+        Some(0),
+        "tag reflog must exist before gc"
+    );
+
+    // Expire all reflog entries during `libra gc`.
+    assert_cli_success(
+        &run_libra_command_with_env(&["config", "gc.reflogExpire", "all"], p, &redb_env),
+        "config gc.reflogExpire=all",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["gc"], p, &redb_env),
+        "run libra gc on redb",
+    );
+
+    let after_exists =
+        run_libra_command_with_env(&["reflog", "exists", "refs/tags/v1"], p, &redb_env);
+    assert_eq!(
+        after_exists.status.code(),
+        Some(1),
+        "gc must expire refs/tags/v1 reflog on Redb"
+    );
+
+    // The tag ref itself must remain intact pointing to c2.
+    let tag_tip = run_libra_command_with_env(&["rev-parse", "v1"], p, &redb_env);
+    assert_cli_success(&tag_tip, "rev-parse v1 after gc");
+    assert_eq!(String::from_utf8_lossy(&tag_tip.stdout).trim(), c2);
+}
+
+/// LG-25 (M-INTEROP I7 reflog): regression guard for `reflog delete HEAD@{1}`.
+#[test]
+fn test_reflog_delete_regression() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+    let c1 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+
+    std::fs::write(p.join("f2.txt"), "two\n").expect("write f2");
+    assert_cli_success(&run_libra_command(&["add", "f2.txt"], p), "add f2");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "second commit", "--no-verify"], p),
+        "commit c2",
+    );
+    let c2 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+
+    std::fs::write(p.join("f3.txt"), "three\n").expect("write f3");
+    assert_cli_success(&run_libra_command(&["add", "f3.txt"], p), "add f3");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "third commit", "--no-verify"], p),
+        "commit c3",
+    );
+    let c3 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+
+    let before = run_libra_command(&["reflog", "-n", "3"], p);
+    assert_cli_success(&before, "reflog before delete");
+    let before_text = String::from_utf8_lossy(&before.stdout);
+    assert!(
+        before_text.contains(&c2[..7]),
+        "expected c2 in reflog before delete:\n{before_text}"
+    );
+
+    let deleted = run_libra_command(&["reflog", "delete", "HEAD@{1}"], p);
+    assert_cli_success(&deleted, "reflog delete HEAD@{1}");
+
+    let after = run_libra_command(&["reflog", "-n", "2"], p);
+    assert_cli_success(&after, "reflog -n 2 after delete");
+    let after_lines: Vec<&str> = std::str::from_utf8(&after.stdout)
+        .expect("utf8")
+        .lines()
+        .collect();
+    assert_eq!(after_lines.len(), 2, "expected 2 entries: {after_lines:?}");
+    assert!(
+        after_lines[0].contains(&c3[..7]),
+        "HEAD@{{0}} must still be c3: {:?}",
+        after_lines[0]
+    );
+    assert!(
+        after_lines[1].contains(&c1[..7]),
+        "HEAD@{{1}} must now be c1 (c2 removed): {:?}",
+        after_lines[1]
+    );
+    assert!(
+        !after_lines.iter().any(|line| line.contains(&c2[..7])),
+        "deleted entry c2 must not appear: {after_lines:?}"
+    );
 }

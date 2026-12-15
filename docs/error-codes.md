@@ -63,6 +63,7 @@ Set `LIBRA_FINE_EXIT_CODES=1` to re-enable the legacy fine-grained exit codes (2
 
 - `branch -d` / `--delete` refusals (not fully merged, missing branch, currently checked-out branch) exit **1**. Codes stay `LBR-REPO-003` or `LBR-CLI-003`.
 - `branch --column` combined with `-v`/`--verbose` when column mode is actually enabled exits **128** (Git `die` parity); the stable code remains `LBR-CLI-002`. `--no-column`, `--column=never`, and non-TTY `--column=auto` do not trigger the override.
+- `grep -O` / `--open-files-in-pager` combined with `--cached`, `--tree`, or positional `<rev>` exits **128** (`--open-files-in-pager only works on the worktree`, `GR-26`); `grep --no-index` / `--untracked` with positional `<rev>` or outside-worktree usage (`GR-05`/`GR-06`) and invalid `color.grep.*` config slots (`GR-22`) also exit **128**; the stable code remains `LBR-CLI-002`.
 
 The MCP front end (`libra agent mcp`) reuses `LBR-AGENT-022..038` as tool errors (`result.isError` with `structuredContent.stable_code`). It does not allocate new stable codes. The trigger for each code under MCP is in the agent command docs.
 
@@ -96,17 +97,18 @@ structured report is always present.
 | Exit | Stable code | Category | Meaning | Typical examples |
 | --- | --- | --- | --- | --- |
 | `129` | `LBR-CLI-001` | `cli` | Unknown command | `libra wat` |
-| `129` | `LBR-CLI-002` | `cli` | Invalid or missing CLI arguments | missing required flag, conflicting flags, `init` targeting the per-user Libra home as repository storage; `update-ref` fatals exit `128` instead, and `branch --column` + `-v` exits `128` — see the notes below the table |
-| `129` | `LBR-CLI-003` | `cli` | Invalid object, revision, pathspec, or move target | bad ref, invalid pathspec, outside-repo move target, `update-ref <newvalue>` naming an unresolvable revision or an object that is not a commit ; `update-ref` fatals exit `128` instead — see the note below the table |
+| `129` | `LBR-CLI-002` | `cli` | Invalid or missing CLI arguments | missing required flag, conflicting flags, `init` targeting the per-user Libra home as repository storage; `update-ref` fatals exit `128` instead, and `branch --column` + `-v` / `branch -m` with no branch name (`fatal: branch name required`, `BR-08`) / `grep -O` with `--cached`/`--tree`/`<rev>` (`GR-26`), `grep --no-index`/`--untracked` rev or outside-tree guards (`GR-05`/`GR-06`), and invalid `color.grep.*` slots (`GR-22`) exit `128` — see the notes below the table |
+| `129` | `LBR-CLI-003` | `cli` | Invalid object, revision, pathspec, or move target | bad ref, invalid pathspec, outside-repo move target, `update-ref <newvalue>` naming an unresolvable revision, a non-commit object for `HEAD`/`refs/heads/*`/`refs/remotes/*`, or a missing/malformed/dangling tag target for `refs/tags/*` ; `update-ref` fatals exit `128` instead (except out-of-scope `--stdin` refs/`symref-*` which exit `129`), and `symbolic-ref` missing/non-symbolic reads exit `128` (`1` under `-q`/`--quiet`) — see the notes below the table |
 | `128` | `LBR-REPO-001` | `repo` | Not inside a Libra repository | running repo commands outside `.libra` |
-| `128` | `LBR-REPO-002` | `repo` | Repository metadata is corrupt or incompatible | missing DB, corrupted metadata, missing/corrupt nested HEAD tree in `status` (affected OID and `libra fsck`/object-restoration hint; no partial status) |
-| `128` | `LBR-REPO-003` | `repo` | Repository state blocks the operation | no commits yet, detached state mismatch, missing configured remote |
+| `128` | `LBR-REPO-002` | `repo` | Repository metadata is corrupt or incompatible | missing DB, corrupted metadata, missing/corrupt nested HEAD tree in `status` (affected OID and `libra fsck`/object-restoration hint; no partial status), `init` non-directory storage path collision (`.libra` for non-bare; `objects`/`info`/`hooks` for bare — bare `libra.db` is a file by design; exit 128 before reinit banner/writes, `IN-03`), `init` re-initialization on a repository with an unknown stored `core.objectformat` (read-only no-migration check before layout top-up; never falls back to `sha1`, `IN-13`) |
+| `128` | `LBR-REPO-003` | `repo` | Repository state blocks the operation | no commits yet, detached state mismatch, missing configured remote, re-initializing an existing repository with a different `--object-format` (`attempt to reinitialize repository with different hash`, `IN-02`) |
 | `128` | `LBR-WORKTREE-001` | `repo` | Pagination cursor is malformed, foreign, or expired | `libra worktree doctor --cursor <garbage>` |
 | `128` | `LBR-WORKTREE-002` | `repo` | A worktree/workspace scope is corrupt or unreadable, so the diagnosis would be incomplete | `libra worktree doctor` where a `workspace_record` row or the worktree registry cannot be read |
 | `128` | `LBR-CONFIG-001` | `config` | Required Global/System config has a future configuration schema or unsupported migration receipt | `pull`, `push`, `fetch`, `clone`, or `cloud` must not silently ignore unsupported defaults; `configuration_schema_versions` is role-scoped and known Repository receipts / valid configuration barriers are accepted |
 | `128` | `LBR-UPGRADE-001` | `config` | Reserved upgrade settings file (`{LIBRA_HOME}/upgrade/settings.json`) is unreadable or corrupt (unsupported `upgrade.*` config spellings are usage errors, `LBR-CLI-002`) | `libra config get --global upgrade.mode` on a hand-edited, non-JSON settings file |
-| `128` / `1` | `LBR-CONFLICT-001` | `conflict` | Unresolved conflict is present | merge/rebase conflict still unresolved; `revert` also uses it to refuse a staged index before writing (`your local changes would be overwritten by revert`); `cherry-pick` empty replay stop uses the command-level exit code 1 |
-| `128` | `LBR-CONFLICT-002` | `conflict` | Operation blocked to avoid overwriting state | non-fast-forward, destination exists, dirty worktree, an unsafe v2 restore target/lease/CAS state, or an ambiguous undo/redo/revert transition |
+| `128` | `LBR-CLOUD-001` | `config` | Cloud backup is not configured; required D1/R2 keys are missing from both the environment and `vault.env.*` | running `libra cloud sync` or `libra cloud restore` without configuring D1/R2 keys |
+| `128` / `1` | `LBR-CONFLICT-001` | `conflict` | Unresolved conflict is present | merge/rebase conflict still unresolved; `revert` also uses it to refuse a staged index before writing (`your local changes would be overwritten by revert`); `cherry-pick` (including `-n`) conflict and empty replay stop use Git exit code `1` |
+| `128` / `1` / `2` | `LBR-CONFLICT-002` | `conflict` | Operation blocked to avoid overwriting state | merge/pull conflict exits **1**; a fast-forward dirty/untracked refusal exits **1** and a three-way dirty/untracked refusal exits **2**; other failures such as non-fast-forward or an unsafe state remain **128** |
 | `128` | `LBR-POLICY-001` | `conflict` | Branch policy (protect/archive metadata) blocked the ref update | `branch reset`, `branch -f`, or `update-ref` on a protected or archived branch |
 | `128` | `LBR-CASE-001` | `conflict` | Paths that differ only by case collide on a case-insensitive filesystem | `add`/`checkout`/`switch`/`mv` under `core.casehandling=error` |
 | `128` | `LBR-LAYER-001` | `conflict` | A layer overlay path collided with tracked content, or a layer path was staged | `layer apply` collision / `add` of a layer overlay path (lore.md 2.4) |
@@ -115,16 +117,17 @@ structured report is always present.
 | `128` | `LBR-OBLITERATE-003` | `conflict` | Obliteration not confirmed; it is irreversible and requires --yes | `file obliterate` without `--yes` (lore.md 2.5) |
 | `128` | `LBR-NET-001` | `network` | Remote unreachable or transport unavailable | DNS, timeout, TLS, connection refused |
 | `128` | `LBR-NET-002` | `network` | Protocol, negotiation, or pack failure | detected packet-line framing / empty discovery response, sideband, unpack/ref update protocol errors, unexpected receive-pack status lines / missing status-report flush |
-| `128` | `LBR-AUTH-001` | `auth` | Missing identity, token, or credentials | missing commit identity, missing API key, missing SSH material |
+| `128` | `LBR-AUTH-001` | `auth` | Missing identity, token, or credentials | missing commit identity, missing API key, missing SSH material, `rebase` replay signing failure (`SA-08j`), external `gpg.program` signing failure (`CS-03a`/`CS-03j`), `gpg.format=ssh` missing `user.signingkey` / agent-less public key (`CS-03b`/`CS-03e`), or `merge`/`pull --verify-signatures` untrusted (`UntrustedMergeSignature`) / bad (`BadMergeSignature`) commit signature (`MP2-12`) |
 | `128` | `LBR-AUTH-002` | `auth` | Remote rejected authentication or authorization; exact cause not established | SSH public-key rejection, forbidden push, insufficient scope |
-| `128` | `LBR-IO-001` | `io` | Read/open/load failure | failed to open pack, failed to read index |
-| `128` | `LBR-IO-002` | `io` | Write/save/update/remove failure | failed to write index, failed to remove file, failed to register its cloud object-index repair marker |
+| `128` | `LBR-IO-001` | `io` | Read/open/load failure | failed to open pack, failed to read index, failed to read `core.sharedRepository` / `init.templateDir` / `init.defaultObjectFormat` (`IN-06`/`IN-07`/`IN-08`/`IN-09`), `update-index --remove --again` `stat` permission error (`UX-04`), `reset` pathspec stat/content/racy refresh I/O error (`I660-19`/`I660-22`/`I660-23`) |
+| `128` | `LBR-IO-002` | `io` | Write/save/update/remove failure | failed to write index, failed to remove file, failed to register its cloud object-index repair marker, `grep -O` pager command spawn failure (`GR-02`/`GR-26`), failed to adjust shared permissions on pack/idx, database, index, `COMMIT_EDITMSG`, `info/operation-pointer.json`, lease dirs, `maintenance.lock`, or object-index repair markers (`IN-06`/`IN-07`) |
 | `128` | `LBR-INTERNAL-001` | `internal` | Unexpected internal invariant failure | invariant break, unclassified internal failure |
 | `128` | `LBR-BISECT-001` | `repo` | `bisect view` / `bisect run` invoked outside an active bisect session | running `bisect view` before `bisect start` |
 | `128` | `LBR-BISECT-002` | `internal` | `bisect run` command exited with code ≥ 128 or was killed by a signal | run script aborted via SIGINT, exit 130 |
 | `128` | `LBR-BISECT-003` | `repo` | `bisect run` cannot advance because no candidate commits remain | bisect already converged when `run` is invoked |
 | `128` | `LBR-ADD-001` | `cli` | `libra add` invoked with no matched paths and nothing already staged | `libra add nonexistent.txt` on an empty index |
-| `128` | `LBR-UNSUPPORTED-001` | `internal` | Operation declined because the requested mode is intentionally unsupported in this batch | requesting a Git feature explicitly declined in `docs/development/commands/_compatibility.md`, such as a `merge`/`rebase`/`cherry-pick` that would have to arbitrate a `160000` gitlink (`D24`) |
+| `128` | `LBR-MERGE-001` | `cli` | Merge shortlog commit scan exceeded the 100,000-commit safety cap; reduce the merge range and retry | `libra merge --log` over a side branch exceeding 100,000 commits |
+| `128` | `LBR-UNSUPPORTED-001` | `internal` | Operation declined because the requested mode is intentionally unsupported in this batch | requesting a Git feature explicitly declined in `docs/development/commands/_compatibility.md`, such as a `merge`/`rebase`/`cherry-pick` that would have to arbitrate a `160000` gitlink (`D24`), invoking top-level `libra sparse-checkout` (`D10`, default exit `128` / fine exit `8`, `SC-01`) or `libra submodule` (`D1`, default exit `128` / fine exit `8`, `SM-01`/`SM-05`), or passing `clone --recurse-submodules`/`--recursive` (`D4`, `CLN-08`) |
 | `128` | `LBR-AGENT-001` | `internal` | AI agent run exceeded a configured budget dimension (tokens, tool calls, wall-clock, source calls, or cost) | a sub-agent ran 500 tool calls when `max_tool_calls = 200` |
 | `128` | `LBR-AGENT-002` | `internal` | External `libra-agent-*` agents are disabled (`agent.external_agents.enabled` defaults to `false`) | `libra agent rpc invoke` before opting in to external discovery |
 | `128` | `LBR-AGENT-003` | `internal` | External agent binary negotiated an incompatible protocol version | a `libra-agent-*` binary answers `info` with an unsupported `protocol_version` |
@@ -151,24 +154,27 @@ structured report is always present.
 | `frame` | `LBR-AGENT-026` | `internal` | Bridge method is not in this build's method allowlist (JSON-RPC `-32601`) | invoking `create_intent` or another low-level method over the bridge |
 | `frame` | `LBR-AGENT-027` | `internal` | Bridge method params failed schema/limit validation (JSON-RPC `-32602`) | `event.append` with a batch over 64 events or 256 KiB |
 | `frame` | `LBR-AGENT-028` | `internal` | Bridge request exceeded the v1 frame byte cap (256 KiB) and was refused; an MCP tool result over 256 KiB uses this code; an MCP read worker memory limit uses `worker_memory_limit` | a peer writes an NDJSON line larger than 256 KiB, an MCP tool result exceeds 256 KiB, or read worker memory is exhausted |
-| `frame` | `LBR-AGENT-029` | `internal` | Bridge connection already has the maximum in-flight requests (64) | a peer floods requests without waiting for responses |
+| `frame` | `LBR-AGENT-029` | `internal` | Bridge connection already has the maximum in-flight requests (64), or an MCP tool call exceeded the process rate limit (10 calls/s refill, burst 20) | a peer floods requests without waiting for responses, or MCP `tools/call` requests exceed the rate limit |
 | `frame` | `LBR-AGENT-030` | `internal` | Bridge method is allowlisted but not implemented by this build | invoking a session/workspace method before its card (LB-03..LB-06) ships |
 | `frame` | `LBR-AGENT-031` | `internal` | Bridge protocol major mismatch — the peer's declared major differs from this build's, so every request is refused | a peer speaks protocol `2.x` against this `1.x` bridge |
 | `frame` | `LBR-AGENT-032` | `internal` | Bridge scope conflict — a self-reported/stale repository, worktree, workspace or actor disagrees with the trusted handshake/context (fail-closed) | a peer self-reports a repository id that differs from the bridge's trusted repo |
 | `frame` | `LBR-AGENT-033` | `internal` | Bridge payload digest conflict — a duplicate `(session_id,event_seq)` or `operation_id` carried a different payload hash | a peer replays an event sequence with altered payload |
 | `frame` | `LBR-AGENT-034` | `internal` | Bridge redaction or payload-size validation could not be satisfied; the original payload was refused (no raw fallback) | a peer sends a payload that cannot be safely redacted |
-| `frame` | `LBR-AGENT-035` | `internal` | Bridge mutating operation denied by policy or approval | `checkpoint.restore` without the required approval |
+| `frame` | `LBR-AGENT-035` | `internal` | Bridge or MCP mutating operation denied by policy, approval, quarantine, or `write_quota` (10,000 groups, 512 MiB payload, 256 KiB result reservation) | `checkpoint.restore` without the required approval, replaying a quarantined MCP operation, or exceeding `write_quota` |
 | `frame` | `LBR-AGENT-036` | `internal` | Bridge request exceeded its deadline (default 30 s); an MCP tool result whose read exceeds 30 s uses this code | a `commit.create` that stalls past the request deadline, or an MCP read tool that exceeds 30 s |
 | `frame` | `LBR-AGENT-037` | `internal` | Bridge internal error (JSON-RPC `-32603`) — a database/VCS/generic failure that cannot be attributed to the peer; an MCP read worker stopped by the Windows OS memory limit may also use this code | the bridge's SQLite store returns a transient error during `event.append`, or a Windows MCP read worker exits at its OS memory limit before the sampler detects an overage |
 | `frame` | `LBR-AGENT-038` | `internal` | Bridge mutation fence drifted — HEAD moved, or the index/worktree is dirty where the operation requires a clean one; refused **before** any write | `commit.create` with a stale `expected_head`, or `checkpoint.restore` against a dirty working tree |
 | `128` | `LBR-AGENT-039` | `internal` | Reserved historical outcome: a removed controlled-fix path was denied at a Code-runtime tool or sandbox approval gate; no patch was applied | former `review --fix` / `investigate fix` denial |
 | `128` | `LBR-AGENT-040` | `internal` | Reserved historical outcome: a removed controlled-fix path stopped without a clean patch or deterministic repair result | former invalid terminal response, later denial after a patch, or controlled-execution timeout |
-| `128` | `LBR-AGENT-046` | `internal` | Realtime capture queue is full: `ready/` plus `quarantine/` already hold 1024 files or 256 MiB, or `tmp/` already holds 64 in-flight files. The hook wrote no `ready/` file | many parallel agent hooks while the capture consumer is stopped; retry after `libra __capture-spool-drain` stores the queue |
-| `128` | `LBR-AGENT-047` | `internal` | `.libra/private/capture.db` stayed busy past the consumer's 30-second wait. Queued events stay in `ready/` for the next consumer | `libra __capture-spool-drain` while another process holds a long capture write transaction; also `libra agent doctor` when it cannot open the busy capture database |
-| `128` | `LBR-AGENT-048` | `internal` | `.libra/private/capture.db` was written by a newer Libra. Only the capture database is refused; queued events stay in `ready/` | `libra __capture-spool-drain` run by an older binary after a newer one migrated `capture.db`; also `libra agent doctor` from such a binary (a damaged `capture.db` is `LBR-IO-001` instead) |
-| `128` | `LBR-AGENT-049` | `internal` | Another process held the realtime capture queue lock (`capture-spool/capacity.lock`) for the hook's whole wait window (its remaining capture budget, at most 30 seconds). The hook wrote no `ready/` file | many hooks publishing at once on a slow filesystem; retry the hook |
+| `128` | `LBR-AGENT-046` | `internal` | Realtime capture queue is full: on Redb (official release default), `capture-queue/{priority,normal,quarantine}` hit the 256 MiB total cap or 256-segment rotation cap; on SQLite (including repositories rolled back via `libra-migrate --to sqlite`), `ready/` plus `quarantine/` already hold 1024 files or 256 MiB, or `tmp/` already holds 64 in-flight files. The hook wrote no queued entry | many parallel agent hooks while the capture consumer is stopped; retry after `libra __capture-queue-drain` (Redb) or `libra __capture-spool-drain` (SQLite) stores the queue |
+| `128` | `LBR-AGENT-047` | `internal` | Capture database (`.libra/private/capture.db` on SQLite or `.libra/private/capture.gen-*.redb` on Redb) stayed busy past the consumer's wait window. Queued events stay durable for the next consumer | `libra __capture-spool-drain` / `libra __capture-queue-drain` while another process holds a long capture write transaction; also `libra agent doctor` when it cannot open the busy capture database |
+| `128` | `LBR-AGENT-048` | `internal` | Capture database (`.libra/private/capture.db` on SQLite or `.libra/private/capture.gen-*.redb` on Redb) was written by a newer Libra. Only the capture database is refused; queued events stay durable | `libra __capture-spool-drain` / `libra __capture-queue-drain` run by an older binary after a newer one upgraded the capture database; also `libra agent doctor` from such a binary (a damaged database is `LBR-IO-001` instead) |
+| `128` | `LBR-AGENT-049` | `internal` | Another process held the realtime capture queue lock (`capture-spool/capacity.lock` on SQLite or `capture-queue/append.lock` on Redb) for the hook's whole wait window (its remaining capture budget, at most 30 seconds). The hook wrote no queued entry | many hooks publishing at once on a slow filesystem; retry the hook |
+| `diag` | `LBR-AGENT-050` | `internal` | Redb capture queue recovery isolated damaged uncommitted tail or orphan segment bytes into `.libra/private/capture-queue/quarantine/`; committed frames and DB highwaters remain intact | reported by `libra agent doctor` (human `Capture queue` line and JSON `capture_queue.redb_queue.quarantine_diagnostic_code`) when `quarantine/` holds one or more isolated artifacts after a producer crash |
 | `128` | `LBR-MEMORY-001` | `repo` | Memory projection is stale and refuses to answer (ADR-DM-10 fail-closed) | `libra memory status`/`list`/`show` after a commit/change advanced beyond the last rebuild; pass `--allow-stale` to read anyway |
 | `128` | `LBR-MEMORY-002` | `repo` | Requested memory episode id is absent from the current window projection | `libra memory show <id>` with an unknown episode id |
+| `129` | `LBR-MEMORY-003` | `cli` | Memory search query is empty, contains NUL, or exceeds query bounds (4 KiB / 256 B per term / 32 terms) | `libra memory search ""` or an oversized query |
+| `128` | `LBR-MEMORY-004` | `repo` | SQLite FTS5 full-text search index is unavailable for this repository; other memory subcommands remain available | `libra memory search <q>` on a Redb repository or when FTS5 capability is unavailable |
 | `9` | `LBR-WARN-001` | `warning` | Command completed with warnings | `--exit-code-on-warning` |
 
 > **update-ref exit-code exception** — `src/command/update_ref.rs:107-113` stamps **every**
@@ -179,6 +185,50 @@ structured report is always present.
 > `Error-Code: LBR-CLI-002` and exits `128`; `libra update-ref refs/heads/x 1111111111111111111111111111111111111111`
 > prints `Error-Code: LBR-CLI-003` and exits `128`. Aligning the implementation with the table
 > would change an already-published exit-code contract, so the table records the exception instead.
+>
+> **reset pathspec-conflict and fatal exit-code exception** — `src/command/reset.rs` stamps the six Git
+> `die()` pathspec option-conflict diagnostics (`options '--pathspec-from-file' and '--patch'
+> cannot be used together`, `the option '--pathspec-file-nul' requires '--pathspec-from-file'`,
+> `'--pathspec-from-file' and pathspec arguments cannot be used together`, `Cannot do soft reset
+> with paths.`, `Cannot do hard reset with paths.`, `Cannot do <merge|keep> reset with paths.`),
+> alongside `--no-auto-advance`/`--auto-advance` requires `--patch`, `-N`/`--intent-to-add` with
+> non-mixed modes, invalid targets (`InvalidRevision`), empty pathspec `""` (`EmptyPathspec`),
+> invalid `core.bare` (`InvalidCoreBare`), and `--end-of-options --hard`, with
+> `LBR-CLI-002` / `LBR-CLI-003` and exit code **128** via `CliError::with_exit_code(128)` (matching Git's `fatal:`
+> convention; unmatched pathspecs exit `0` per `GAW-02`). Per the `with_exit_code` rule above, these remain **128** under
+> `LIBRA_FINE_EXIT_CODES=1` (`RS-10`, `GAW-02`).
+>
+> **cat-file D-type exit-code exception** — `cat-file` content/type errors that correspond to Git
+> `die()` (exit `128`) use `LBR-CLI-002` with exit code **128** (instead of `129` used for U-type
+> CLI usage errors). Currently covered: `invalid object type "<type>"` in `<type> <object>` mode
+> (`CF-01`), the six `--batch-command` input errors (`empty command in input`, `whitespace
+> before command: '<line>'`, `unknown command: '<line>'`, `info requires arguments` / `contents
+> requires arguments`, `flush takes no arguments`, and `flush is only for --buffer mode`, `CF-05`),
+> and invalid/unterminated batch format strings (`bad cat-file format: %(foo)` and
+> `bad cat-file format: element '(objectname' does not end in ')'`, `CF-08`).
+>
+> **update-index exit-code exception** — `update-index` fatal errors and legacy `--cacheinfo`
+> content/validation errors using `LBR-CLI-002` / `LBR-CLI-003` exit **128** (e.g.,
+> `libra update-index --cacheinfo 100644 badid a.txt` prints `fatal: git update-index: --cacheinfo
+> cannot add badid` with exit `128`), whereas CLI grammar errors (`--cacheinfo` with too few tokens,
+> `--cacheinfo=<value>`, `-`-prefixed legacy `--cacheinfo` `<object>`/`<path>` operands, and
+> `--stdin`/`--index-info` not being the last argument) exit **129** before index selection (`UX-01`).
+> Pre-save null object-id refusal across stages 0–3 also uses `LBR-CLI-003` with exit **128** (e.g.,
+> `libra update-index --cacheinfo 100644,0000000000000000000000000000000000000000,file` prints
+> `fatal: Unable to write new index file: cache entry has null sha1: file` with a
+> `--force-remove -- <path>...` recovery hint, leaving the index unchanged, `UX-02`).
+> `--again=<value>` exits **129** (`LBR-CLI-002`, ``option `again' takes no value``), whereas
+> `--again` empty pathspec (`LBR-CLI-003`), `--again` pathspec errors (`LBR-CLI-002`/`LBR-CLI-003`),
+> `--remove --again` `stat` failures (`LBR-IO-001`), and unreadable local `HEAD` commit/tree objects
+> (`LBR-REPO-002`) exit **128** with the index byte-identical (`UX-04`).
+>
+> **symbolic-ref exit-code exception** — `src/command/symbolic_ref.rs` stamps missing/non-symbolic
+> ref reads (`ref <name> is not a symbolic ref`), dangling/non-symbolic `-d` deletions
+> (`Cannot delete <name>, not a symbolic ref`, `deleting 'HEAD' is not allowed`), and
+> cyclic/depth-exceeded symbolic-ref chains with `LBR-CLI-003` and exit code **128** (matching
+> Git's `fatal:` convention); under `-q`/`--quiet`, missing/non-symbolic reads exit **1** (silent
+> in human mode; empty stdout + structured JSON error envelope on stderr under `--json -q`,
+> `SY-02`/`SY-08`).
 
 ## Stable Codes By Category
 
@@ -190,18 +240,21 @@ structured report is always present.
 | `LBR-CLI-002` | Invalid or missing CLI arguments |
 | `LBR-CLI-003` | Invalid object, revision, pathspec, or move target |
 | `LBR-ADD-001` | `libra add` matched no paths and nothing already staged |
+| `LBR-MERGE-001` | Merge shortlog commit scan exceeded the maximum scan limit (100,000 commits); reduce the merge range and retry |
+| `LBR-MEMORY-003` | The memory search query is empty, malformed, or exceeds the allowed limits (4 KiB total, 256 B per term, 32 terms max). |
 
 ### Repository
 
 | Stable code | Meaning |
 | --- | --- |
 | `LBR-REPO-001` | Not inside a Libra repository |
-| `LBR-REPO-002` | Repository metadata is corrupt or incompatible. Includes opening a repository whose `schema_versions` tip is newer than this binary (`UnsupportedFuture` — refuse before SeaORM SELECT). **Minimum client for `ai_index_task_run.base_commit_ref` (B3-16):** Libra ≥ 0.27.1. **Minimum client for cloud `object_format` metadata restore (REL-B3-02 / B3-14):** Libra ≥ 0.28.0. |
-| `LBR-REPO-003` | Repository state blocks the operation |
+| `LBR-REPO-002` | Repository metadata is corrupt or incompatible. Includes opening a repository whose `schema_versions` tip is newer than this binary (`UnsupportedFuture` — refuse before SeaORM SELECT), and managed storage snapshot/restore integrity verification failures (`INTEGRITY_MISMATCH`: tampered seal, `manifest_root`, `object_map_digest`, chunk/file/loose-object OID, SQLite integrity/FK check, symlink escape, or path collision). **Minimum client for `ai_index_task_run.base_commit_ref` (B3-16):** Libra ≥ 0.27.1. **Minimum client for cloud `object_format` metadata restore (REL-B3-02 / B3-14):** Libra ≥ 0.28.0. |
+| `LBR-REPO-003` | Repository state blocks the operation (including managed snapshot `SOURCE_UNSUPPORTED` refusals for non-empty capture spool, unresolved worktree remove intent, active merge/rebase/bisect/sequencer, external alternates, shallow boundary, special files/bits, or missing atomic snapshot boundary) |
 | `LBR-WORKTREE-001` | The pagination cursor is malformed or expired; drop it and re-read the first page |
 | `LBR-WORKTREE-002` | A worktree/workspace scope is corrupt or unreadable; repair it before trusting any diagnostic report |
 | `LBR-MEMORY-001` | The memory projection is stale and refuses to answer (ADR-DM-10); run `libra memory rebuild` or pass `--allow-stale` |
 | `LBR-MEMORY-002` | The requested memory episode id is absent from the current window projection |
+| `LBR-MEMORY-004` | The SQLite FTS5 full-text search index is unavailable for this repository; other memory subcommands remain available. |
 
 `config set --plaintext` refuses an existing encrypted value with `LBR-REPO-003`
 (exit 128), including ASCII case fallback. Clear that ordinary key with
@@ -216,6 +269,7 @@ before retrying. No configuration value is included in this error.
 | --- | --- |
 | `LBR-CONFIG-001` | Required Global/System configuration has a future schema or unsupported receipt. Upgrade Libra; never edit SQLite receipts manually. Use `--offline` / `LIBRA_READ_POLICY=offline|local` only for intentional local-only object access, not remote synchronization. Existing JSON fields remain stable; `config_scope`, `schema_ledger`, and `schema_reason` identify the issue without values or untrusted receipt names. |
 | `LBR-UPGRADE-001` | The reserved upgrade settings file (`{LIBRA_HOME}/upgrade/settings.json`) is unreadable or corrupt; rewrite it with `libra config set --global upgrade.mode <auto\|manual\|off>`. Unsupported `upgrade.*` config spellings are usage errors (`LBR-CLI-002`). |
+| `LBR-CLOUD-001` | Cloud backup is not configured because required D1/R2 keys are missing from both the environment and `vault.env.*`. Configure the missing keys before retrying cloud backup/restore, or use `libra cloud status` for local-only status. |
 
 `libra config doctor --global-schema` is a read-only diagnostic, so an
 unsupported/unreadable classification is a successful report, not
@@ -239,8 +293,8 @@ evidence on uncertainty. See [repair recovery](commands/config.md#confirmed-lega
 
 | Stable code | Meaning |
 | --- | --- |
-| `LBR-CONFLICT-001` | Unresolved conflict is present, or `revert` refused a staged index before writing (a `cherry-pick` empty replay stop exits 1) |
-| `LBR-CONFLICT-002` | Operation blocked to avoid overwriting state |
+| `LBR-CONFLICT-001` | Unresolved conflict is present, or `revert` refused a staged index before writing (a conflicted `cherry-pick` / `cherry-pick -n` or empty replay stop exits `1`) |
+| `LBR-CONFLICT-002` | Operation blocked to avoid overwriting state (including managed cloud storage server conflicts and gate/quota blocks: `SESSION_CLOSED`, `STALE_EPOCH`, `INCARNATION_CHANGED`, `BASE_CHANGED`, `RETIREMENT_PENDING`, `IDEMPOTENCY_CONFLICT`, `QUOTA_EXCEEDED`, `LIMIT_EXCEEDED`, `WRITE_CLOSED`, `DRILL_SUBJECT_DENIED`, `CAPACITY_BUSY`, `RESULT_EXPIRED`, `LEASE_EXPIRED`, `LEASE_LIMIT`, `PUT_PENDING`, `REPOSITORY_NAME_INVALID`, `REPOSITORY_NAME_TAKEN`) |
 | `LBR-POLICY-001` | Branch policy (protect/archive metadata) blocked the ref update. |
 | `LBR-CASE-001` | Paths that differ only by case collide on a case-insensitive filesystem. |
 | `LBR-LAYER-001` | A layer overlay path collided with tracked content; a layer may only add untracked paths. |
@@ -300,28 +354,29 @@ evidence on uncertainty. See [repair recovery](commands/config.md#confirmed-lega
 | `LBR-AGENT-026` | Bridge method is not in this build's method allowlist |
 | `LBR-AGENT-027` | Bridge method params failed schema/limit validation |
 | `LBR-AGENT-028` | Bridge request exceeded the v1 frame byte cap (256 KiB) and was refused; an MCP tool result over 256 KiB uses this code; an MCP read worker memory limit uses `worker_memory_limit` |
-| `LBR-AGENT-029` | Bridge connection already has the maximum in-flight requests (64) |
+| `LBR-AGENT-029` | Bridge connection already has the maximum in-flight requests (64), or an MCP tool call exceeded the process rate limit (10 calls/s refill, burst 20) |
 | `LBR-AGENT-030` | Bridge method is allowlisted but not implemented by this build |
 | `LBR-AGENT-031` | Bridge protocol major mismatch; every request is refused |
 | `LBR-AGENT-032` | Bridge scope conflict; a self-reported/stale scope disagrees with the trusted context |
 | `LBR-AGENT-033` | Bridge payload digest conflict on a duplicate `(session_id,event_seq)` or `operation_id` |
 | `LBR-AGENT-034` | Bridge redaction or payload-size validation could not be satisfied; payload refused |
-| `LBR-AGENT-035` | Bridge mutating operation denied by policy or approval |
+| `LBR-AGENT-035` | Bridge or MCP mutating operation denied by policy, approval, quarantine, or `write_quota` |
 | `LBR-AGENT-036` | Bridge request exceeded its deadline; an MCP tool result whose read exceeds 30 s uses this code |
 | `LBR-AGENT-037` | Bridge internal error (DB/VCS/generic failure); an MCP read worker stopped by the Windows OS memory limit may also use this code |
 | `LBR-AGENT-038` | Bridge mutation fence drifted (HEAD moved or the index/worktree is dirty); refused before any write |
 | `LBR-AGENT-039` | Reserved historical controlled-fix approval denial; the removed `review --fix` / `investigate fix` paths no longer emit it |
 | `LBR-AGENT-040` | Reserved historical controlled-fix failure without a clean patch or deterministic repair result; the removed paths no longer emit it |
-| `LBR-AGENT-046` | Realtime capture queue is full; the hook did not queue its event |
-| `LBR-AGENT-047` | Capture database busy; queued events stay durable and are retried |
-| `LBR-AGENT-048` | Capture database schema is newer than this binary; only `capture.db` is refused |
-| `LBR-AGENT-049` | Realtime capture queue lock stayed busy for the hook's wait window; the hook did not queue its event |
+| `LBR-AGENT-046` | Realtime capture queue is full (SQLite `capture-spool/` or Redb `capture-queue/`); the hook did not queue its event |
+| `LBR-AGENT-047` | Capture database busy (`capture.db` or `capture.gen-*.redb`); queued events stay durable and are retried |
+| `LBR-AGENT-048` | Capture database schema is newer than this binary; only `capture.db` / `capture.gen-*.redb` is refused |
+| `LBR-AGENT-049` | Realtime capture queue lock (`capacity.lock` or `append.lock`) stayed busy for the hook's wait window; the hook did not queue its event |
+| `LBR-AGENT-050` | Redb capture queue recovery isolated damaged uncommitted tail/orphan bytes in `.libra/private/capture-queue/quarantine/` (surfaced by `libra agent doctor`) |
 
 ### Unsupported
 
 | Stable code | Meaning |
 | --- | --- |
-| `LBR-UNSUPPORTED-001` | Operation declined because the requested mode is intentionally unsupported in this batch (see `docs/development/commands/_compatibility.md`). Includes the ADR-MG-01 gitlink guard: a `merge`/`rebase`/`cherry-pick` whose three-way inputs record different `160000` submodule pointers is refused before any write, naming the path (`D24`) |
+| `LBR-UNSUPPORTED-001` | Operation declined because the requested mode is intentionally unsupported in this batch (see `docs/development/commands/_compatibility.md`). Includes the ADR-MG-01 gitlink guard: a `merge`/`rebase`/`cherry-pick` whose three-way inputs record different `160000` submodule pointers is refused before any write, naming the path (`D24`). Also returned when invoking top-level `libra sparse-checkout` (refused outside the `Commands` enum under `D10` without working-tree materialization or repository writes; default exit `128` / fine exit `8`, `SC-01`) |
 
 Reportable internal failures (`CliError::internal`, explicit
 `InternalInvariant` mappings, and legacy `internal error` / `panic` /
@@ -492,6 +547,21 @@ missing or oversized wire responses, `LBR-AUTH-002` covers HTTP 401/403, and
 `LBR-UNSUPPORTED-001` covers binary content or text above the 256 KiB preview limit.
 No new non-interactive operation or JSON payload is introduced.
 
+### Managed cloud storage (`cloud sync --managed`, `cloud restore --managed`, `cloud delete`)
+
+Managed repository storage commands attach `details.component = "cloud.managed"`,
+`details.operation`, and (for server/protocol/integrity blocks) `details.managed_code`
+without allocating new `LBR-*` stable codes:
+
+| Stable code | Exit | Managed storage meaning |
+| --- | --- | --- |
+| `LBR-CONFLICT-002` | `128` | Preserves the server's exact `400`/`409`/`413`/`422`/`503` wire code in `details.managed_code` (`SESSION_CLOSED`, `STALE_EPOCH`, `INCARNATION_CHANGED`, `BASE_CHANGED`, `RETIREMENT_PENDING`, `IDEMPOTENCY_CONFLICT`, `QUOTA_EXCEEDED`, `LIMIT_EXCEEDED`, `WRITE_CLOSED`, `DRILL_SUBJECT_DENIED`, `CAPACITY_BUSY`, `RESULT_EXPIRED`, `LEASE_EXPIRED`, `LEASE_LIMIT`, `PUT_PENDING`, `REPOSITORY_NAME_INVALID`, `REPOSITORY_NAME_TAKEN`) and forwards sanitized `reason`, `scope`, and quota fields (`limit_bytes`, `used_bytes`, `reserved_bytes`) in the message. A repository name refusal (`REPOSITORY_NAME_INVALID`, `REPOSITORY_NAME_TAKEN`) also carries the `reason` of the server's answer, when it has one, in `details.reason`. |
+| `LBR-NET-002` | `128` | `PROTOCOL_UNSUPPORTED` / `DIALECT_UNSUPPORTED`, unfrozen server capability (`frozen_doc_sha256: null`) on managed write sync, refused HTTP redirects, oversized JSON/error bodies, mismatched negotiate/stage responses, or discovery pagination cursor cycles / >1,024 pages. |
+| `LBR-NET-001` | `128` | Transport, TLS, connect, or streaming idle timeout failures. When bounded retries are exhausted, diagnostics include only opaque `upload_id` and/or `idempotency_key` (never bearer tokens or local secret paths). |
+| `LBR-REPO-002` | `128` | `INTEGRITY_MISMATCH` (including `stage_digest` or `seal` `manifest_root` mismatch, object length change during streaming PUT, or restore verification failure). |
+| `LBR-AUTH-001` / `LBR-AUTH-002` | `128` | Missing, expired, or revoked website CLI login session (`LBR-AUTH-001`) versus subject role or account authorization denial (`ROLE_REQUIRED`, `FORBIDDEN`, `ACCOUNT_DISABLED`; `LBR-AUTH-002`). |
+| `LBR-CLI-002` | `129` | Invalid or missing CLI flags, or missing explicit confirmation (`EXTERNAL_WRITES_NOT_CONFIRMED`, `CONFIRM_DELETE_REQUIRED`, `CONFIRM_ACTIVATE_REQUIRED`). A `--display-name` that breaks the managed repository naming rule is refused here before any capture or request, with the broken part of the rule (`length`, `characters`, `hyphen_edge` or `reserved_prefix`) in `details.reason`. |
+
 ## Architecture
 
 The design has four layers:
@@ -608,7 +678,11 @@ while rejecting, EOF or a changed key fails closed at `LBR-NET-001`. JSON,
 machine and non-TTY callers never prompt and never invoke `ssh-keyscan`; they
 keep the existing fixed unknown-key error. Prompt bytes are built locally from
 verified host-key metadata; no raw remote stderr, banner or control sequence is
-rendered.
+rendered. Unreadable or invalid `ssh.strictHostKeyChecking` policy sources
+(env / `-c` / local / global / system) fail closed before any SSH or
+`ssh-keyscan` subprocess starts: storage read failures map to `LBR-IO-001` and
+invalid values map to `LBR-CLI-002`, omitting raw values, secrets, and private
+paths (`SHK-04`).
 
 A stderr collection timeout does not by itself discard complete protocol output
 and an observed local exit status. Non-zero exit status and primary read errors
@@ -705,3 +779,29 @@ Combined OpenCode native-origin untrust also returns `LBR-AGENT-005` (exit 128) 
 
 
 RG-03 opaque reasoning export: `LBR-AGENT-013` refuses missing/blank authorization or output, a malformed lowercase SHA-256, mixed `--raw`, or a platform without the owner-only file permission primitive. A `reasoning_artifact_export` denial audit is appended before checkpoint lookup. Audit persistence failure stops before any artifact body read or output. `LBR-AGENT-009` refuses invalid role/object identity/digest/declared byte length or the 32 MiB cap without reflecting payload. Undeclared selectors and destination/write/publication failures carry actionable errors; grants record attempts and remain after later failures. Libra preserves provider-encrypted bytes; it neither owns nor guesses decryption keys. No new stable error code; ordinary raw transcript action remains unchanged.
+
+pattern unset with no match exits 5.
+
+invalid get pattern exits 6.
+
+config file read exit-code exception.
+
+invalid unset pattern exits 6.
+
+config unrecognized type exit-code exception.
+
+get prints the last value matching the pattern.
+
+invalid key pattern exits 6.
+
+key without a section exits 1.
+
+missing key get-all exits 1.
+
+key without a section exits 1 or 2.
+
+config set exit-code exception.
+
+missing key unset exits 5.
+
+scoped regexp keeps upgrade.mode fail-closed only for global.

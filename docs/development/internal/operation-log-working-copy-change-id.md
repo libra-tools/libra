@@ -796,6 +796,8 @@ impl WorkspaceSnapshotter {
 
 **pre / post scan 的 stat 短路（ADR-BRL-04）：** Operation middleware 在写命令前后各调用一次 `WorkspaceSnapshotter::capture`。对已追踪、stat 未变、且可证明无内容转换的常规文件，扫描阶段重用 index entry oid（不提交 worker 哈希），持久化阶段跳过 `read_stable_file`／`put_blob`（blob 存在性已在扫描验证）。racy、symlink／gitlink、未追踪、autocrlf／text／eol／filter／ident／LFS、缺 blob 等一律走哈希；未短路路径保留 `oid == expected_oid` 安全网。等价承诺限定于与 status 相同的 index stat-cache 信任等级。
 
+**静态末级符号链接扫描（#550 IN-01 / ADR-IN-01）：** `hash_file` 在提交 `WorktreeIo` worker 散列前后均使用 `fs::symlink_metadata`（不跟随末级符号链接，并校验 `is_symlink`/`len`/`modified` 稳定性），worker 经 `lstat_beneath` + `read_symlink_beneath` 对链接目标文本求 blob OID，使 Unix 静态互指环、自环与悬空链接不再因跟随 stat 触发 `ELOOP`。扫描后、`persist_files` 前若链接目标变化导致 OID 失配，条目不进入持久化并标记 `Completeness::Partial`。该改动不弱化现有 `init` 布局守卫，也不承诺父目录替换或同长度 ABA 的并发竞态安全（见 DEFER-IN-01）。
+
 `WorkspaceStatePointer`（`working_copy.rs`）每次入口读取，用于 stale 检测：
 
 ```rust

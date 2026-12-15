@@ -25,7 +25,9 @@ libra switch [--guess | --no-guess] <branch>
 
 该命令支持多种模式：切换到已有本地分支（默认）、用 `-` 返回上一个 checkout 目标、用 `-c` 创建新分支、用 `-C` 强制创建或重置分支、用 `--orphan` 创建 unborn 无父提交分支、用 `-d` detach HEAD，以及用 `--track` 跟踪远程分支。当目标分支已经是当前分支时，该命令是 no-op，并完全跳过干净性检查。
 
-Libra 不管理子模块内容。如果切换到分支或 detached 目标需要移除或替换已跟踪的 gitlink（模式 `160000`），且对应目录非空，命令会在更改 HEAD、分支引用、reflog、索引或工作树前以 `LBR-CONFLICT-002` 拒绝。创建/重置分支（`-c` / `-C`）同样受此检查保护，`--force` 也不能绕过。请先将目录内的文件安全移到其他位置，再重试。Libra 创建的空目录占位符可以正常移除。这是 Libra 的保护边界；Git 的默认 checkout 则可能保留非空子模块目录。
+Libra 不管理子模块内容。如果切换到分支或 detached 目标需要移除或替换已跟踪的 gitlink（模式 `160000`），且对应目录非空，命令会在更改 HEAD、分支引用、reflog、索引或工作树前以 `LBR-CONFLICT-002` 拒绝。创建/重置分支（`-c` / `-C`）同样受此检查保护，`--force` 也不能绕过。请先将目录内的文件安全移到其他位置，再重试。Libra 创建的空目录占位符可以正常移除。这是 Libra 的保护边界；Git 的默认 checkout 则可能保留非空子模块目录。对于普通已跟踪目录（例如 `destdir/`），当目录内所有条目都将被切换移除时，普通 `switch` 允许用目标跟踪文件替换非空目录，若目录内含未跟踪文件则以 `LBR-CONFLICT-002` 拒绝并保留内容；`switch -f` / `--force` 会删除残留条目并将 `destdir/` 替换为目标文件。
+
+使用 `-f` / `--force` / `--discard-changes` 切换时，Libra 在删除或替换工作树条目之前逐组件检查符号链接：删除目标树中缺失的路径时绝不经前导符号链接删除外部内容，写入目标路径时仅 unlink 挡路普通文件或前导目录符号链接（不触碰其目标）并创建真实目录。
 
 `libra switch -` 会从当前 worktree 的 HEAD reflog 中选择最近一次 `switch` 或 `checkout` 移动的来源。若来源是本地分支，则跟随该分支当前 tip；若来源是 detached HEAD，则使用 reflog 保存的完整 object ID。每次成功移动都会写入新记录，因此重复执行 `switch -` 会在两个目标间来回切换。如果没有导航记录、记录的分支已删除，或最新记录损坏，Libra 会在修改 HEAD、索引或工作树前 fail-closed。
 
@@ -39,16 +41,18 @@ Libra 不管理子模块内容。如果切换到分支或 detached 目标需要�
 
 ## 选项
 
-当 `core.sparseCheckout=true` 时本命令以 `LBR-UNSUPPORTED-001` fail-closed：它会物化整个工作区而不是稀疏视图（稀疏 cone 物化尚未实现）。
+当 `core.sparseCheckout=true` 时，`libra switch` 遵循 `.libra/info/sparse-checkout` 规则，仅物化范围内路径并保留范围外条目的 `skip-worktree` 位（Wave AH `CSR2-01` / `CFP-17`）。
 
 | 标志 | 长选项 | 值 | 说明 |
 |------|------|-------|-------------|
 | | `<branch>` | 位置参数（可选） | 要切换到的本地分支、表示上一 checkout 目标的 `-`；与 `--detach` 搭配时也可为提交、标签或分支 |
 | `-c` | `--create` | `<name>` | 创建新分支并切换到它 |
-| `-C` | `--force-create` | `<name>` | 创建新分支或重置已有分支并切换到它 |
+| `-C` | `--force-create` | `<name>` | 创建新分支或重置已有分支并切换到它；在 unborn `HEAD` 上未给 `<start-point>` 时，将 unborn `HEAD` 改指向 `refs/heads/<name>` 并保留索引与工作树 |
+| `-f` | `--force` / `--discard-changes` | | 即使工作树或索引与 `HEAD` 不同仍强制切换，丢弃已跟踪改动、删除挡路普通文件或前导目录符号链接（不触碰符号链接目标）、替换含未跟踪文件的非空普通目录（如 `destdir/`），且删除路径时不跟随前导符号链接 |
 | | `--orphan` | `<name>` | 创建 unborn 无父提交分支并切换到它 |
 | `-d` | `--detach` | | 在给定提交、标签或分支上 detach HEAD。不给目标时在当前 HEAD 处分离（未诞生 HEAD 拒绝：`You are on a branch yet to be born`，`LBR-REPO-003`，退出码 128） |
-| | `--track` | | 创建跟踪给定远程分支的本地分支，并切换到它 |
+| | `--track[=direct\|inherit]` | | 创建本地分支时配置上游跟踪（`direct` 或 `inherit`，默认 `direct`）；遵循 `branch.autoSetupMerge=inherit` 与自定义 `remote.<name>.fetch` DWIM refspec（`CSR2-13`） |
+| | `--no-track` | | 即使从远程跟踪分支创建或配置了 `branch.autoSetupMerge` 也不设置上游跟踪（覆盖 `--track`；`CSR2-13`） |
 | | `--guess` | | 当 `<branch>` 唯一匹配某个远程跟踪分支时自动创建 tracking 分支（默认；DWIM） |
 | | `--no-guess` | | 禁用远程跟踪猜测；要求本地分支或显式 `--track` |
 | | `--ignore-other-worktrees` | | 为 CLI 兼容而接受，但**不会**绕过 Libra 的 other-worktree 安全保护（有意与 Git 不同）：Libra 绝不允许同一共享分支在两个 worktree 同时 checkout。单 worktree 仓库中为静默 no-op；存在真实冲突时 switch 仍被拒绝，且拒绝信息会指向 `libra worktree doctor` / `libra worktree repair --confirm` 以处置疑似过期的登记属主。 |
@@ -64,16 +68,19 @@ libra switch -c fix-123 abc1234        # 从特定提交创建新分支
 libra switch -c release-2.0 main       # 从另一个分支创建新分支
 ```
 
-**`-C / --force-create <name> [start-point]`**：类似 `--create`，但如果 `<name>` 已存在，会从 `<start-point>`（省略时为 HEAD）删除并重建该分支。当前分支不能被删除重建。
+**`-C / --force-create <name> [start-point]`**：类似 `--create`，但如果 `<name>` 已存在，会从 `<start-point>`（省略时为 HEAD）删除并重建该分支。当前分支不能被删除重建。在尚无提交的 unborn `HEAD` 仓库中不带 `<start-point>` 执行 `libra switch -C <name>` 时，会将 unborn `HEAD` 改指向 `refs/heads/<name>` 并保留索引与工作树，随后的首次提交落在 `<name>` 上。
 
 ```bash
-libra switch -C feature-x              # 将 feature-x 重置到 HEAD 并切换
+libra switch -C feature-x              # 将 feature-x 重置到 HEAD 并切换（或在 unborn HEAD 上切换分支名）
 libra switch -C fix-123 abc1234        # 从特定提交重置分支
 ```
 
 `-c` 或 `-C` 成功后，`HEAD` 会保持为指向创建/重置分支的 symbolic ref（`refs/heads/<name>`），即使提供了 start-point 也是如此。
 
-**`--orphan <name>`**：创建没有父提交历史的 unborn 分支，并把 `HEAD` 切到 `refs/heads/<name>`，但此时尚不创建分支 ref。索引和工作树会保留上一分支的状态，所以 orphan 分支上的首个用户提交会把保留的索引写成无 parent 的 root commit。切换前工作树必须干净；如果同名分支已存在，命令会 fail-closed 拒绝，而不是删除重建。
+**`--orphan <name>`**：创建没有父提交历史的 unborn 分支，并把 `HEAD` 切到 `refs/heads/<name>`，但此时尚不创建分支 ref。
+与 Git 一致，switch --orphan clears the index and removes tracked worktree files（而 `checkout --orphan` 仍保留索引和工作树），新分支的首个用户提交只包含新暂存的文件。
+配合 `-f` / `--discard-changes` 时，switch --discard-changes --orphan clears tracked changes and keeps untracked files（删除前先在 `.libra/switch-orphan-recovery/` 记录受控上限 512 MiB 的恢复快照，中途失败时自动恢复脏字节与原索引）。
+未带 `--discard-changes` 时切换前工作树必须干净；第一段为 `.libra` 的路径、符号链接祖先、非空 gitlink 目录与已有同名分支均会 fail-closed 拒绝。
 
 ```bash
 libra switch --orphan fresh-start      # 创建 unborn 分支；首个提交无 parent
@@ -101,11 +108,13 @@ libra switch --track origin/main       # 跟踪并切换到远程分支
 libra switch --track feature            # 假设 origin/feature
 ```
 
-**`--guess` / `--no-guess`**：当 `<branch>` 不是已有本地分支，但恰好只有一个远程有同名 tracking 分支时，`--guess`（默认）会创建同名本地分支、设置 upstream，并切换到它；这与 `--track <remote>/<branch>` 的单步行为一致。猜测默认开启，生效优先级为 `--no-guess` > `--guess` > `checkout.guess`（默认 `true`）。多个远程同名时会以歧义错误失败（退出码 128），除非 `checkout.defaultRemote` 指定一个远程。显式 `remote/branch` 形式（例如 `libra switch origin/main`）不受 guess 影响，仍会提示使用 `--track`。
+**`--guess` / `--no-guess`**：当 `<branch>` 不是已有本地分支，但恰好只有一个远程有同名 tracking 分支时，`--guess`（默认）会创建同名本地分支、设置 upstream，并切换到它；这与 `--track <remote>/<branch>` 的单步行为一致。猜测默认开启，生效优先级为 `--no-guess` > `--guess` > `-c checkout.guess=<bool>` > 持久 `checkout.guess`（默认 `true`），畸形值仍按既有错误 fail-closed。多个远程同名时会以 `LBR-CONFLICT-002`（`'<branch>' matched multiple (<N>) remote tracking branches`，退出码 128）失败，除非 `-c checkout.defaultRemote=<remote>`（同名多次覆盖最后生效；空值 `-c checkout.defaultRemote=` 会遮蔽持久远端并保持歧义退出 128，不回退且不持久化）或持久 `checkout.defaultRemote` 指定一个远程。`libra checkout <branch>` 共享相同的全远端 DWIM 匹配与多远端歧义报错。显式 `remote/branch` 形式（例如 `libra switch origin/main`）不受 guess 影响，仍会提示使用 `--track`。
 
 ```bash
-libra switch feature                   # 如果只有 origin 有 feature，则自动 tracking
-libra switch --no-guess feature        # 禁止远程分支猜测
+libra switch feature                                       # 如果只有 origin 有 feature，则自动 tracking
+libra -c checkout.defaultRemote=upstream switch feature    # 单次调用通过 -c 消歧多远端
+libra -c checkout.guess=false switch feature               # 单次调用关闭 DWIM 猜测
+libra switch --no-guess feature                            # 禁止远程分支猜测
 ```
 
 ## 常用命令
@@ -344,3 +353,21 @@ Git 的 `checkout` 被过度重载：它切换分支、恢复文件、detach HEA
 
 
 > `clone --separate-git-dir` 指针布局：当 `<worktree>/.libra` 是 `gitdir:` 指针文件时，本命令在任何索引、`HEAD` 或 ref 写入之前以 `LBR-UNSUPPORTED-001` 拒绝。该布局下只放行 `status`、`log`、`cat-file`、无参数 `branch` 列表、`alternates list`、`clone`、`upgrade`、`ui`、`login`、`whoami`、`logout` 与 `completions`。
+
+## 同名 unborn orphan 边界
+
+switch --orphan 拒绝当前已检出的 unborn 分支，返回 `LBR-CONFLICT-002`（退出码 128）且不修改 `refs/heads`。如需重建当前已检出的同名 unborn 分支，请使用 `libra checkout [--force] --orphan <same>`。
+
+
+## Wave AC 补充说明（`CFP-05`、`CSR2-11`）
+
+- 远端跟踪分支 DWIM 歧义遵循 `advice.checkoutAmbiguousRemoteBranchName`（默认输出 `hint:` 提示；`CFP-05`）。
+- 同提交 `switch`、`switch -c`/`-C` 与 `switch --detach` 保留暂存与未暂存的本地改动（`CSR2-11`）。
+## Wave AF 补充说明（`CSR2-06`、`CSR2-07`、`CSR2-08`）
+
+- **长驻 `filter-process` 协议（`CSR2-06` / `#705`）**：切换工作树时遵循 `filter.<driver>.process` 长驻 smudge/clean 过滤器。
+- **并行 checkout worker（`CSR2-07` / `CSR2-08`）**：支持并行检出 worker 并输出 `GIT_TRACE2_EVENT` `["git", "checkout--worker"]` 事件。
+
+## Wave AH 补充说明（`CSR2-01`、`CFP-17`）
+
+- **稀疏检出感知切换**：解除旧 CLI 稀疏守卫，`libra switch` 按 `.libra/info/sparse-checkout` 保留 cone 外路径的 `skip-worktree` 位并仅物化范围内条目。

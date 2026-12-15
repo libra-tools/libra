@@ -2,11 +2,11 @@
 
 ## 命令实现目标
 
-`libra push` 的目标是把本地 branch/tag 更新和相关对象发送到远端。实现需要覆盖多 refspec、delete、`--tags`、`--mirror`、dry-run、force 和本地 file remote 的有意拒绝。
+`libra push` 的目标是把本地 branch/tag 更新和相关对象发送到远端。实现需要覆盖多 refspec、delete、`--tags`、`--mirror`、dry-run、force，以及本地 Libra/Git 路径目标的对象写入、ref 更新、packed-refs 删除重写与按目标配置的 reflog。
 
 ## 对比 Git 与兼容性
 
-- 兼容级别：`partial`。branch/tag update, multi-refspec, delete (`-d`/`--delete` 或 `:<ref>` refspec), `--tags`, and `--mirror` supported; `--force-with-lease[=<ref>[:<expect>]]`（发送前校验远端仍匹配 tracking-ref/expected OID，与 `--force` 互斥）和 `--porcelain`（机器可读的每 ref 行，与 `--json`/`--machine` 互斥）supported；`--atomic` supported（经 `resolve_atomic_capability` 在远端 discovery 通告 `atomic` 时附加该 capability，使远端要么全部更新要么全部不更新；远端未通告则提前以 `PushError::AtomicUnsupported` 拒绝）；`--push-option`/`-o <opt>` supported（经 `resolve_push_options_capability` 在远端通告 `push-options` 时附加 capability + 在命令 flush 后经 `encode_push_options` 追加 push-options 段；未通告则 `PushError::PushOptionsUnsupported`）；`--follow-tags` supported（经 `collect_follow_tag_refs`：列出 annotated tag，其 target 经 `is_ancestor` 可达任一被推送 ref 的 tip 且远端缺失时，由 `follow_tag_should_push` 选中并加入推送计划）；`--signed` supported（经 `resolve_push_cert_nonce` 在远端通告 `push-cert[=<nonce>]` 时取 nonce，`build_push_certificate` 构造 `certificate version 0.1` 文本，复用 vault `pgp_sign`/`signature_to_armored` 签名，`encode_push_cert_section` 以 `push-cert\0<caps>` … `push-cert-end` 帧封装；未通告则 `PushError::PushSignUnsupported`，无签名密钥则 `PushSignNoKey`）；`--no-progress` supported（经 `progress_output_config(output, args.no_progress)` 在 `--no-progress` 时把传给 “Compressing objects”/“Writing objects” `ProgressReporter` 的 output 的 `progress` 强制为 `ProgressMode::None`，抑制进度条，对齐 `git push --no-progress`）；`--force-if-includes`、`--thin`/`--no-thin` 与 `--no-verify`（Git 兼容接受入口；Libra 的 push 不运行客户端 `pre-push` hook，且 Git hooks bridge 按 D3 拒绝，故无可绕过）作为 **no-op** 接受。本地 Libra 与本地 Git file remote push 均已支持（issues/480 HP-07/HP-08：按路径打开目标、对象先写（Git 目标打包 + idx + `<ref>.lock` 原子更新）、ref 单事务 CAS（Libra 目标）、非裸检出分支保护与非快进拒绝；Git 目标 `git fsck --full` 证据）；
+- 兼容级别：`partial`。branch/tag update, multi-refspec, delete (`-d`/`--delete` 或 `:<ref>` refspec), `--tags`, and `--mirror` supported; `--force-with-lease[=<ref>[:<expect>]]`（发送前校验远端仍匹配 tracking-ref/expected OID，与 `--force` 互斥）和 `--porcelain`（机器可读的每 ref 行，与 `--json`/`--machine` 互斥）supported；`--atomic` supported（经 `resolve_atomic_capability` 在远端 discovery 通告 `atomic` 时附加该 capability，使远端要么全部更新要么全部不更新；远端未通告则提前以 `PushError::AtomicUnsupported` 拒绝）；`--push-option`/`-o <opt>` supported（经 `resolve_push_options_capability` 在远端通告 `push-options` 时附加 capability + 在命令 flush 后经 `encode_push_options` 追加 push-options 段；未通告则 `PushError::PushOptionsUnsupported`）；`--follow-tags` supported（经 `collect_follow_tag_refs`：列出 annotated tag，其 target 经 `is_ancestor` 可达任一被推送 ref 的 tip 且远端缺失时，由 `follow_tag_should_push` 选中并加入推送计划）；`--signed` supported（经 `resolve_push_cert_nonce` 在远端通告 `push-cert[=<nonce>]` 时取 nonce，`build_push_certificate` 构造 `certificate version 0.1` 文本，复用 vault `pgp_sign`/`signature_to_armored` 签名，`encode_push_cert_section` 以 `push-cert\0<caps>` … `push-cert-end` 帧封装；未通告则 `PushError::PushSignUnsupported`，无签名密钥则 `PushSignNoKey`）；`--no-progress` supported（经 `progress_output_config(output, args.no_progress)` 在 `--no-progress` 时把传给 “Compressing objects”/“Writing objects” `ProgressReporter` 的 output 的 `progress` 强制为 `ProgressMode::None`，抑制进度条，对齐 `git push --no-progress`）；`--progress`（`PS-04` / `ADR-PS-04`：经 `src/cli.rs::rewrite_push_progress_args` 把 `push` 后、`--` 前不紧跟 `json`/`text`/`none`/`auto` 的裸 `--progress` 改写为隐藏局部旗标 `--force-progress`，与 `--no-progress` 互设 `overrides_with_all` 自覆盖最后者生效；由 `push_progress_line_enabled` 单点判定并在 `--thin` 与普通打包路径之后的公共点向 stderr 输出 `Writing objects: 100% (<n>/<n>), done.`，`-q` 不压制、`--json`/`--machine`/`--progress=json` 不输出文本行）；`--force-if-includes`、`--thin`/`--no-thin` 与 `--no-verify`（Git 兼容接受入口；Libra 的 push 不运行客户端 `pre-push` hook，且 Git hooks bridge 按 D3 拒绝，故无可绕过）作为 **no-op** 接受。本地 Libra 与本地 Git file remote push 均已支持（issues/480 HP-07/HP-08：按路径打开目标、对象先写（Git 目标打包 + idx + `<ref>.lock` 原子更新）、ref 单事务 CAS（Libra 目标）、非裸检出分支保护与非快进拒绝；Git 目标 `git fsck --full` 证据；删除 packed ref 时在 `packed-refs.lock` 下重写，`core.logAllRefUpdates` 启用时追加 `logs/refs/...`）；
 
 - 当前矩阵明确仍是部分兼容；未覆盖的 Git surface 必须显式列在“还未实现的功能”。
 
@@ -33,7 +33,7 @@ flowchart TD
 
 - 底层操作对象：SSH transport（SSH remote 连接和认证）；pack / idx 对象（传输包、索引、delta 和完整性校验）；`Branch` / branch store（SQLite refs 上的分支读写、过滤和上游关系）；`Head`（SQLite 中的 HEAD 指向、当前分支和 detached 状态）；`ReflogContext` / `Reflog::insert_single_entry`（在数据库事务内直接写入 SQLite reflog 和动作记录）；`Commit`（提交对象、父提交关系和提交消息载荷）；`Tree`（由索引或对象遍历生成的目录树对象）；`Blob`（文件内容或 LFS pointer 写入对象库后的 blob 对象）；`TreeItem` / `TreeItemMode`（tree 中的路径项和 mode）；SeaORM / `.libra/libra.db`（配置、refs、reflog、AI/发布元数据等 SQLite 表）；`ObjectHash`（SHA-1/SHA-256 对象 ID 和 revision 解析结果）；`ConfigKv`（配置键值持久化行）
 - 输出与错误契约：人类输出、`--json` / `--machine` 输出和 quiet/verbose 分支必须继续走现有 `OutputConfig` / `emit_json_data` / `CliError` 路径；新增失败模式要补稳定错误码、用户提示和回归测试。
-- 本地 upstream（`branch.<name>.remote=.`）：无参数 `push` 在 `get_remote` 返回 `.` 时于建立连接前零写入拒绝，`LBR-CLI-003` / exit 129，文案指向 issues/480 HP-16（HF-30 / ADR-HF-08 第 4 条）。显式 `libra push .` 仍报 `remote '.' not found`。Git `push` 为 128，属有意差异（DEFER-08）。
+- 本地 upstream：显式 `libra push . <src>:refs/heads/<dst>` 通过本地目标层写入非检出 ref（issues/480 HP-16 D3）；无参数且配置 `branch.<name>.remote=.` 的零写入保护仍按 HF-30 处理。
 - 配置 schema 保护（MIG-04，更新 P0-12 的 CLI preflight 描述）：dispatch 前通过 `utils::client_storage::inspect_configuration_schema_issues` 只读检查 GlobalConfig 与 SystemConfig 的角色化元数据。当前 manifest 已知的 Repository-only receipt 不造成配置 future；真正配置 future 或未注册／名称不匹配的 receipt 在命令需要该作用域时以 `LBR-CONFIG-001`（category `config`，exit 128）fail-closed。完整 process/repo-local storage 配置可使 GlobalConfig 不再必需（`cloud` 还需满足 D1 配置），但不能豁免 SystemConfig 问题。`--offline` 或 `LIBRA_READ_POLICY=offline|local` 仅用于明确的本地对象访问，warning 一次，不授权远端同步。诊断保留二进制路径／版本、配置 DB 路径、当前／支持版本和升级命令，并标明 scope/ledger/reason，不输出配置值、未信任 receipt 名称或 `vault.env.*` secret。回归测试：`compat_global_config_schema_future`。完整契约见 [config 设计](config.md)、[role map](../internal/database-migration-scope.md) 与[用户 push 文档](../../commands/push.md)；旧 Global helper 仍用于既有 cascade 路径，不代表 CLI preflight 仍是 Global-only。
 - 副作用边界：凡是写入索引、对象库、refs/HEAD、reflog、SQLite/D1、工作树或远端的路径，都必须先完成参数校验和 dry-run/预检分支，再执行持久化，避免部分写入后静默成功。
 
@@ -51,7 +51,7 @@ flowchart TD
 - 公开状态：已公开；模块状态：已导出。
 - 用户文档：`docs/commands/push.md`。
 - Synopsis：`libra push [OPTIONS] [<repository> [<refspec>...]]`。
-- 公开参数/子命令包括：`[<repository>]`、`[<REFSPEC>...]`、`-u, --set-upstream`、`-f, --force`、`-d, --delete`、`--force-with-lease[=<ref>[:<expect>]]`、`--force-if-includes`、`--thin`、`--no-thin`、`--no-verify`（Git 兼容接受入口；接受式 no-op，字段 `no_verify` 解析后不被读取，Libra 的 push 不运行客户端 `pre-push` hook，且不支持 `.git/hooks` / `core.hooksPath` bridge）、`--no-progress`（**实际生效**：经 `progress_output_config` 把进度 output 强制为 `ProgressMode::None`，抑制 “Compressing/Writing objects” 进度条）、`--porcelain`、`-n, --dry-run`、`--tags`、`--mirror`。`-d`/`--delete` 在 `execute_safe` 入口经纯函数 `apply_delete_flag` 把每个位置 REFSPEC（须为不含 `:` 的纯 ref 名）改写为 `:<ref>` 删除请求，复用既有删除路径；缺少 ref、含 `:` 的 refspec、或与 `--set-upstream`/`--tags`/`--mirror` 组合均报错。
+- 公开参数/子命令包括：`[<repository>]`、`[<REFSPEC>...]`、`-u, --set-upstream`（`PS-03` 移除 clap `requires("repository")`，允许 `-u --all`/`--branches` 省略仓库；无仓库且无 `--all` 由 `validate_push_args` 拒绝，匿名目标的 `-u --all` 在仓库解析后、发现与写入前拒绝；已配置远端时在过滤已最新计划前收集分支列表，推送成功后经 `set_upstreams_atomic` 在单事务内全有或全无写入所有分支的 `branch.<b>.remote`/`merge` 并支持仅 debug 构建的 `LIBRA_TEST_BRANCH_FAIL_UPSTREAM_WRITE` 失败注入；人读输出在 `Everything up-to-date` 之后同样逐行报告上游且受 `-q` 抑制；JSON 新增 `upstreams_set` 数组并令 `upstream_set` 仅在恰好一项时非空）、`-f, --force`、`-d, --delete`、`--all`（可见别名 `--branches`，自覆盖可重复；按 refname 顺序推送全部 `refs/heads/*` 分支，不推标签，可省略 `<repository>`；在 `execute_safe` 入口先经 `validate_ref_set_selectors` 按 Git `die_for_incompatible_opt4` 文案拒绝 `--delete`/`--tags`/`--all/--branches`/`--mirror` 组合及 `--all` + refspec，映射 `PushError::IncompatibleOptions` → `fatal`、`LBR-CLI-002`、129；同时移除 `--tags`/`--mirror` 的 clap `requires("repository")` 使无仓库互斥可达，无仓库单独调用 `--tags`/`--mirror` 由 `validate_push_args` 拒绝）、`--force-with-lease[=<ref>[:<expect>]]`、`--force-if-includes`、`--thin`、`--no-thin`、`--no-verify`（Git 兼容接受入口；接受式 no-op，字段 `no_verify` 解析后不被读取，Libra 的 push 不运行客户端 `pre-push` hook，且不支持 `.git/hooks` / `core.hooksPath` bridge）、`--no-progress`（**实际生效**：经 `progress_output_config` 把进度 output 强制为 `ProgressMode::None`，抑制 “Compressing/Writing objects” 进度条）、`--porcelain`、`-n, --dry-run`、`--tags`、`--mirror`。`-d`/`--delete` 在 `execute_safe` 入口经纯函数 `apply_delete_flag` 把每个位置 REFSPEC（须为不含 `:` 的纯 ref 名）改写为 `:<ref>` 删除请求，复用既有删除路径；缺少 ref、含 `:` 的 refspec、或与 `--set-upstream`/`--tags`/`--mirror` 组合均报错。
 
 
 ## 还未实现的功能
@@ -80,6 +80,8 @@ discovery connectivity failures and transport configuration errors retain
 `LBR-NET-001`; authentication and timeout handling retain their existing behavior.
 
 ## Receive-pack status reports
+
+When Libra acts as the hidden stdio server (`libra receive-pack` with `--namespace` / `GIT_NAMESPACE`, `I1048-06`), receive-pack applies namespace ref updates through report-status with single-ref CAS on SQLite `namespace_reference` (and default-namespace refs on SQLite/Redb) while advertising and reporting unprefixed client refnames.
 
 An unexpected receive-pack status line returns `LBR-NET-002` (exit 128), with
 `pkt-line protocol error: unexpected receive-pack status line`. The diagnostic
@@ -150,24 +152,40 @@ with fixed protocol reasons. HTTP(S) discovery/advertisement framing is unchange
 
 ## SSH authentication and captured diagnostics
 
-Libra invokes SSH with `BatchMode=yes` for non-interactive, non-TTY, JSON and
-machine callers. In a human terminal with an effective `ask` policy
-(`ssh.strictHostKeyChecking` unset or `ask`), a first connection to an unknown
-SSH host shows a Git-compatible fingerprint confirmation prompt; accepting it
-writes the host key to your OpenSSH known-hosts destination and the original
-command continues, while rejecting, EOF or a changed host key fails closed.
+Libra **always** invokes SSH transport with `BatchMode=yes`. Interactive
+host-key confirmation is a separate Libra prompt enabled **only** in human
+output mode (never `--json` or `--machine`) when `stdin`, `stdout`, and
+`stderr` are all real TTYs (no environment override), when both Libra's policy
+and OpenSSH's effective `ssh -G` policy for the same transport options resolve
+to `ask`, when `UserKnownHostsFile` is not disabled (`none` or `/dev/null`),
+and when neither `ProxyCommand` nor `ProxyJump` is active. On a first
+connection to an unknown host, Libra runs bounded (`64 KiB` per stream)
+`ssh -G` and `ssh-keyscan`, wire-validates each scanned key (`ssh-ed25519`,
+`ssh-rsa`, `ecdsa-sha2-nistp256/384/521`), and binds each displayed algorithm
+and SHA-256 fingerprint to its validated record: entering `yes` appends all
+displayed validated keys, entering a single SHA-256 fingerprint (optional
+case-insensitive `SHA256:` prefix, **case-sensitive** Base64 body, unique match
+only) appends only that matching key, existing `known_hosts` bytes are
+preserved, and rejecting, EOF, ambiguous/unmatched input, or a changed host key
+fails closed (write I/O errors warn about possible partial writes and never
+retry).
 Libra never prompts for a private-key passphrase - load or unlock an encrypted
 key in `ssh-agent` before retrying. For host trust, verify the fingerprint
-through a trusted provider console or another trusted channel before manually
-updating `~/.ssh/known_hosts`, or make a separate interactive SSH connection and
-compare the displayed fingerprint. For example, `ssh -T git@github.com` uses
-GitHub; use the actual repository SSH user, host and port. Do not accept a
-fingerprint that has not been verified.
+through a trusted provider console or another trusted channel before accepting
+or manually updating `~/.ssh/known_hosts`, or make a separate interactive SSH
+connection and compare the displayed fingerprint. For example,
+`ssh -T git@github.com` uses GitHub; use the actual repository SSH user, host
+and port. Do not accept a fingerprint that has not been verified.
 
 `ssh.strictHostKeyChecking` retains its existing `ask`, `yes`, `accept-new` and
-`no` values. `ask` leaves that SSH option to the user's SSH configuration;
-`BatchMode=yes` still prevents interactive decisions. Explicit values are
-forwarded to SSH. Choose a host-trust policy appropriate to your repository.
+`no` values. `ask` leaves that SSH option to the user's SSH configuration (OpenSSH's
+effective `ssh -G` policy still governs whether Libra's prompt is eligible);
+`BatchMode=yes` still prevents OpenSSH interactive decisions. Explicit values
+are forwarded to SSH. Unreadable or corrupt config stores and invalid
+`ssh.strictHostKeyChecking` values in any scope fail closed before spawning SSH
+or `ssh-keyscan`, preserving config-error classification (`LBR-IO-001` for read
+failures, `LBR-CLI-002` for invalid values) with the key name, scope, and
+repair hint. Choose a host-trust policy appropriate to your repository.
 
 SSH stderr is always captured, including in terminal sessions. It is drained
 from process startup, retaining at most 64 KiB while counting and hashing the
@@ -344,7 +362,7 @@ framing of the advertisement buffer before calling the shared parser.
 
 ## Issue #477 notes
 
-本地 upstream（remote=.）fail-closed
+早期关于本地 upstream（`remote=.`）的拒绝策略已由 issues/480 HP-16 取代。
 
 ## Issue #577 SSH 公钥拒绝诊断
 
@@ -360,3 +378,31 @@ host-key 优先，send-pack 第二进程和坏帧保留原语义。输出只含�
 ## B3-07 capability-first wire kind
 
 See the user-facing command page for capability-first discovery, `object-format=blake3` negotiation, and mismatch stable codes. Named tests: `parse_discovery_does_not_infer_sha256_from_64_hex`, `blake3_*_round_trip`, `protocol_object_format_mismatch_error_contract`.
+
+- 2026-11-25（issues/480 HP-28）：已配置远端名优先于同名目录；Libra/Git 本地路径目标均按既有本地 push 语义处理，缺失路径零写入。
+- 2026-11-30（issues/531 PS-01 / ADR-PS-01）：仓库参数解析改用 `ConfigKv::remote_config` 以区分「未配置（`Ok(None)`）」与「读取失败（`Err` → `PushError::RepoState` / `LBR-REPO-002`，退出 128，不做路径回退）」，并保留仅 debug 构建的 `LIBRA_TEST=1` + `LIBRA_TEST_PUSH_FAIL_REMOTE_CONFIG_READ=1` 失败注入缝；未配置时经 `repository_arg::is_anonymous_repository_spec` 与新增的 `repository_arg::is_existing_local_repository_arg`（`Path::new(spec).exists()`）把磁盘上存在的裸名原样交由本地传输打开（非仓库目录沿用 `InvalidRemoteUrl` / `LBR-CLI-002`，不存在的裸名保持 `RemoteNotFound` / `LBR-CLI-003`）；匿名目标仍沿用既有 `refs/remotes/<参数原文>/<b>` 跟踪行写入（与 Git 差异登记 DEFER-PS-10）。回归：`tests/command/push_test.rs` 的 32 个 `ps01_*` 门（含 `refusal_gates!` 宏与逻辑状态快照自证门）。
+
+- 2026-11-25（issues/480 HP-25）：本地路径目标的 `-u` 直接写 `branch.<name>.remote`（路径）与 `branch.<name>.merge`，匿名目标没有 `refs/remotes/<path>` 可供 upstream 校验；非快进默认拒绝且零写入，`--force` 前滚。回归 `push_test::test_push_local_libra_non_ff_force_upstream_and_other_branch`。
+
+- 2026-11-25（issues/480 HP-26）：本地 Git 目标拒绝更新非裸仓库当前检出分支；`<ref>.lock` 已存在时 `create_new` 失败且不写 ref；非快进默认拒绝、`--force` 前滚；推送结果可由 `ls-remote`/`fetch` 回读。回归 `push_test::test_push_local_git_reject_and_reread`。
+- 2026-12-05（CFP-26 / #1036，Wave AA）：在 `--force` 同时启用 `--force-with-lease` 时仍逐 ref 评估租约状态，对被 `--force` 覆盖的过期租约（即使本身为快进推送，匹配 `t5533#3` / `TC-2215`）置 `plan.update.forced = true` 并输出 `(forced update)`；补齐 FP-06（`TC-2215..2217`）、FP-21（`TC-2223`/`TC-2225`/删除租约）与 FP-25（`TC-2231` 空期望 `branch:`）双后端回归。
+
+## Issue #1048 `ext::` 传输拒绝合同（I1048-02 / I1048-04）
+
+ext:: transport follows the configured policy
+
+ext:: denial does not spawn a child
+
+ext:: transports pass GIT_NAMESPACE and the working directory to the spawned command
+
+ext:: runs the command as an argument vector and does not use a shell
+
+ls-remote lists namespace refs with their full refs/namespaces prefix
+
+ext:: with --namespace pushes and lists refs inside that namespace
+
+`RemoteClient::from_spec_with_remote_and_confirmation` 在 `is_ssh_spec` 之前拦截 `ext::` 并调用 `allow_policy::evaluate_ext_policy`；缺省拒绝返回 `transport 'ext' not allowed`，在 `push` 经 `PushError::InvalidRemoteUrl` 映射为 `LBR-CLI-002` 与退出码 `129`（Git 为 `fatal` / `128`），且不创建任何子进程。策略允许时，`ext::` 子进程接收 `GIT_EXT_SERVICE`、`GIT_EXT_SERVICE_NOPREFIX`、`GIT_NAMESPACE` 以及当前工作目录。`I1048-14`/`I1048-11` 通过 `src/internal/protocol/namespace.rs` 提供统一 namespace 解析与 `namespace_reference` 单引用原子 CAS、本地 `ls-remote` 完整 `refs/namespaces/...` 列举、`maintenance` GC 根、`fsck` 缺失目标报告以及 `cloud` 元数据投影/恢复；配合隐藏 stdio 服务端 `receive-pack`（`I1048-06`）与 `upload-pack`（`I1048-08`），`I1048-07` 已完成 `ext::` + `--namespace` 端到端推送/列表与 TC-2198 往返。
+- 2026-12-06（Wave AE `CFP-03`/`04`/`20`）：支持 `push.default`/`push.autoSetupRemote`/`HEAD` refspec/`tag <name>`/`-u :<branch>`、`+` 强制 refspec、`--signed[=<val>]`/`--no-signed`、`--receive-pack`/`--exec` push-cert + 服务端钩子、多远端 DWIM 跟踪提示，以及 `remotes.<group>` 展开与 `--atomic` 组拒止（`TC-2158`/`2266`）。
+## Wave AF（2026-12-07，`CFP-02` / `#531` 收口）
+
+- 关闭 `DEFER-PS-03/04/06/07/09/10` 与 `issues/531.md` `PS-05`：非 `--atomic` 部分推送（exit 1 & `! [rejected]`）、`pushRemote` > `pushDefault` > `remote` 级联、分离 HEAD/空仓 `--all`/`--branches`、匿名 `-u` config-only 原子上游及 TTY 自动 5 行进度。

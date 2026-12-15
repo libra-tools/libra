@@ -5,7 +5,7 @@
 ## 概要
 
 ```text
-libra pull [--ff-only] [--ff] [--no-ff] [--squash] [--no-commit] [--commit] [--autostash] [--no-progress] [--rebase] [--no-rebase] [--depth <n>] [<repository> [<refspec>]]
+libra pull [-v | --verbose] [-q | --quiet] [--ff-only] [--ff] [--no-ff] [--squash] [--no-commit] [--commit] [--log[=<n>] | --no-log] [--verify-signatures | --no-verify-signatures] [--autostash] [--no-progress] [-r | --rebase[=<mode>]] [--no-rebase] [--depth <n>] [<repository> [<refspec>]]
 ```
 
 ## 说明
@@ -14,19 +14,25 @@ libra pull [--ff-only] [--ff] [--no-ff] [--squash] [--no-commit] [--commit] [--a
 
 `pull` 使用的 merge 预检遵循显式 `text`/`eol` clean 比较。工作区 CRLF 转换后等于索引 LF 内容时，不会阻止 `pull --ff-only`；真实本地修改仍会拒绝不安全的整合。fetch 与 merge 策略不变。 `text=auto` 同样使用该比较链路，并保留二进制探测和历史 CRLF 索引保护；`--renormalize`、索引读取额度及剩余配置边界见 [add](add.md)。
 
-`libra pull` 组合了 `fetch` 和 `libra merge` 使用的同一合并引擎。它下载新对象，更新远程跟踪引用，然后将选中的 upstream 集成到当前分支。远程 URL 指向 Git v2 bundle 时，每次 pull 都会重新读取该文件，替换 bundle 后可以快进当前分支。
+`libra pull` 组合了 `fetch` 和 `libra merge` 使用的同一合并引擎。它下载新对象，更新远程跟踪引用（用于已配置远端或显式 `<src>:<dst>` refspec），然后将选中的 upstream 集成到当前分支。远程 URL 指向 Git v2 bundle 时，每次 pull 都会重新读取该文件，替换 bundle 后可以快进当前分支。**对外行为变更（PL-10）：** `.`、本地路径或 `file://` 匿名仓库在未给出显式 `<src>:<dst>` refspec 时统一保持 `FETCH_HEAD`-only 语义，不写任何 `refs/remotes/*` 跟踪引用（省略 `<refspec>` 时拉取远端 `HEAD`，含分离的 `HEAD`）；如需同时写入本地分支或标签请显式传入 `<src>:<dst>`。
 
-使用 `--rebase`（`-r`）时，集成步骤会改为在获取到的 upstream tip 之上重放仅本地提交。这等价于 `libra fetch` 后跟 `libra rebase <upstream>`。
+使用 `-r` / `--rebase[=<mode>]` 时，集成步骤会在获取到的 upstream tip 之上重放仅本地提交。`--rebase` 接受 Git 布尔值（`true`/`false`/`yes`/`no`/`on`/`off`/`1`/`0`，不区分大小写；`--rebase=` 等同 `false`）、`interactive`/`i`（按 `libra rebase -i` 的编辑器选择顺序运行交互式 rebase，可快进时不打开编辑器）以及短选项 `-r<值>`（取同一记号剩余部分作为模式）。`merges`/`m` 在 fetch 前以 `LBR-UNSUPPORTED-001`（退出码 128）拒绝；非法值（含 `preserve`/`p`，与 Git 不同，Libra 不额外打印已废弃说明行）在 fetch 前以 `LBR-CLI-002`（退出码 129）拒绝。与显式 `<repository> <refspec>` 一起使用时，`pull --rebase` 会 rebase 到本次取回的目标（匿名仓库如 `.`、本地路径或 `file://` 在未带 `:dst` 时保持 `FETCH_HEAD`-only、不创建 `refs/remotes/*`，并向 `pre-rebase` hook 传入本次抓回的提交 OID，对齐 Git；显式 `<src>:<dst>` 写入并基于 `<dst>` 集成，而配置远端仍保持 `<remote>/<branch>`）。重放遇到冲突时，解决后运行 `libra rebase --continue`，或运行 `libra rebase --abort` 恢复。
 
-使用 `--ff-only` 时，pull 会获取 upstream，但在本地和远程历史已经分叉时拒绝创建合并提交。快进和已经最新的 pull 在集成预检允许时仍可成功；未解决的索引仍会阻塞 merge 阶段。`--ff-only` 与 `--rebase`、`--ff` 和 `--no-ff` 冲突；与 Git 一样，它可以和 `--squash`、`--no-commit` 或 `--commit` 组合。
+在**未出生分支**（当前分支尚无提交）上请求 rebase（无论来自 `--rebase`/`-r` 或 `branch.<name>.rebase`/`pull.rebase`，即使 `--ff-only` 随后折叠分派为 merge）时，会在 fetch 前检查索引：若索引有任何暂存条目，以 `fatal: Updating an unborn branch with changes added to the index.`（`LBR-REPO-003`，退出码 128）拒绝且不执行 fetch；若索引为空，则等同首次拉取走 merge 快进路径（JSON 输出 `merge` 对象且 `old_commit` 为 `null`，不含 `rebase`）。
 
-使用 `--no-ff` 时，即使 upstream 可以快进，pull 也会记录一个真实的 merge commit，对齐 `git pull --no-ff`。`--ff` 显式允许快进，并覆盖本次调用中的 `pull.ff`。`--ff`、`--no-ff` 和 `--ff-only` 互斥且都与 `--rebase` 冲突，但都可以和 `--commit` 组合。
+在**分离 HEAD**上，merge 模式（含 `--ff-only --rebase`）带显式目标（`<repository> <refspec>` 或匿名 `<repository>` 拉取远端 `HEAD`）可正常执行，HEAD 保持分离（JSON 中 `branch` 为 `null`）；不带目标的 `libra pull` 或 `libra pull <已配置远端>` 输出以 `You are not currently on a branch.` 开头的 Git 风格无前缀提示块（`LBR-REPO-003`，退出码 128；Git 为 1）；分离 HEAD 上带目标的 `--rebase` 在 fetch 前以 `LBR-UNSUPPORTED-001`（退出码 128）拒绝。
 
-仅合并标志（`--ff-only`、`--ff`、`--no-ff`、`--squash`、`--no-commit`、`--commit`）即使配置了 `pull.rebase` 或 `branch.<name>.rebase`，也会选择 merge 路径。互相矛盾的显式合并标志会在 fetch 前被拒绝。
+当请求 rebase（来自 `--rebase`/`-r` 或 `branch.<name>.rebase`/`pull.rebase`，即使 `--ff-only` 随后把实际分派折叠为 merge）且当前分支已有提交、未传 `--autostash` 时，工作树的未暂存已跟踪改动或索引中的未提交改动会在 fetch 之前被拒绝，分别报告 `cannot pull with rebase: You have unstaged changes.` 与 `cannot pull with rebase: Your index contains uncommitted changes.`（`LBR-REPO-003`，退出码 128，`Hint: Please commit or stash them.`）；未跟踪文件不阻塞该预检，传 `--autostash` 可在脏工作树上拉取。fetch 之后，若有效模式为 rebase 且 `HEAD` 是目标提交的祖先（可快进或已最新），`pull` 会改走 merge 的仅快进路径并把 `--squash`/`--no-commit`/`--commit`/`--log`/`--verify-signatures`/`--autostash` 转发给 merge；历史分叉或本地领先时继续执行 rebase（忽略 `--squash`/`--no-commit`/`--commit`/`--log`，若命令行传了 `--verify-signatures` 则向 stderr 输出 `warning: ignoring --verify-signatures for rebase`）。
 
-未传命令行集成标志时，Libra 会按本地、全局、系统配置的顺序读取 Git 风格的 pull 默认值（变量名不区分大小写）：`branch.<name>.rebase` 覆盖 `pull.rebase`，`pull.ff` 接受 `true`、`false` 或 `only`。本地和全局的加密值会先解密再校验。Git 的 `pull.rebase=merges`/`interactive`（以及 `m`/`i`）会被识别为不支持的模式，并以可操作的 `LBR-CLI-002` 诊断拒绝。命令行标志仍优先于配置。空值或其他无效的本地/全局配置会在 fetch 或集成前以 `LBR-CLI-002` 失败；本地/全局配置读取失败以 `LBR-IO-001` 失败。不可读或不支持的 system 配置 scope 会跳过，继续尝试低优先级默认值或内置 merge 行为。
+使用 `--ff-only` 时，pull 会获取 upstream，但在本地和远程历史已经分叉时拒绝创建合并提交。快进和已经最新的 pull 在集成预检允许时仍可成功；未解决的索引仍会阻塞 merge 阶段。与 Git 一样，`--ff`、`--no-ff`、`--ff-only` 三者按命令行最后出现者生效，解析期互不冲突；`--ff-only` 不论顺序优先于 `--rebase`，而 `--rebase` 优先于 `--ff` 和 `--no-ff`；`--ff-only` 也可以和 `--squash`、`--no-commit` 或 `--commit` 组合。
 
-不带参数调用时，命令读取当前分支 tracking 配置（`branch.<name>.remote` 和 `branch.<name>.merge`）。已配置的本地 upstream（`branch.<name>.remote=.`，由 `libra branch -u <本地分支>` 写入）会在任何网络或 `FETCH_HEAD` 写入前被拒绝（`LBR-CLI-003`，退出 129）；Git 2.54 的 `fetch`/`pull` 可以对本地 upstream 操作——该支持延后到 [issues/480 HP-16](https://github.com/libra-tools/libra/issues/480)。显式仓库参数 `.` 仍走现有的 `remote '.' not found`。只给出 `<repository>` 时，当前分支名会被用作远程分支。同时给出 `<repository>` 和 `<refspec>` 时，会获取并合并指定远程分支。
+使用 `--no-ff` 时，即使 upstream 可以快进，pull 也会记录一个真实的 merge commit，对齐 `git pull --no-ff`。`--ff` 显式允许快进，并覆盖本次调用中的 `pull.ff`。`--ff`、`--no-ff` 和 `--ff-only` 按最后出现者生效，且都可以和 `--commit` 或 `--rebase` 组合（优先级按 Git 规则：`--ff-only` 压过 `--rebase`，`--rebase` 压过 `--ff`/`--no-ff`）。
+
+命令行未给 `--rebase`/`--no-rebase` 时，`branch.<name>.rebase`/`pull.rebase` 决定是否请求 rebase，不会被 `--ff`、`--no-ff`、`--squash`、`--no-commit` 或 `--commit` 推翻。命令行给出 `--rebase` 或 `--no-rebase` 时，会将 `pull.ff=only` 放宽为 `--ff`（若未给命令行 rebase 旗标且同时配置 `pull.rebase=true` 与 `pull.ff=only`，仍强制仅快进）。`--squash`、`--no-commit` 和 `--commit` 可与 `--rebase` 同用（分叉 rebase 时忽略，可快进改走 merge 时生效）。互相矛盾的提交选项（`--squash` 与 `--no-commit`/`--commit`）仍会在 fetch 前被拒绝。
+
+未传命令行集成标志时，Libra 会按本地、全局、系统配置的顺序读取 Git 风格的 pull 默认值（变量名不区分大小写）：`branch.<name>.rebase` 覆盖 `pull.rebase`，`pull.ff` 接受 `true`、`false` 或 `only`。`merge.log` 与 `merge.verifySignatures` 在所有经 merge 分派的路径（含可快进的 rebase）上读取并校验——与 Git 一致，即使命令行给了 `--no-log`/`--no-verify-signatures` 也不豁免非法配置值；真正执行 rebase 时不读取。本地和全局的加密值会先解密再校验。`pull.rebase=interactive`/`i` 执行交互式 rebase，而 `pull.rebase=merges`/`m`（区分大小写，例如 `Merges` 会被判为非法布尔值）会被识别为不支持的模式，并以 `LBR-CLI-002` 拒绝。命令行标志仍优先于配置。空值或其他无效的本地/全局配置会在 fetch 或集成前以 `LBR-CLI-002` 失败；本地/全局配置读取失败以 `LBR-IO-001` 失败。不可读或不支持的 system 配置 scope 会跳过，继续尝试低优先级默认值或内置 merge 行为。
+
+不带参数调用时，命令读取当前分支 tracking 配置（`branch.<name>.remote` 和 `branch.<name>.merge`）。已配置的本地 upstream（`branch.<name>.remote=.`，由 `libra branch -u <本地分支>` 写入）现已直接支持，以 `FETCH_HEAD`-only 语义直接整合 `branch.<name>.merge` 指向的本地分支，不创建 `refs/remotes/*` 跟踪引用（[issues/480 HP-16](https://github.com/libra-tools/libra/issues/480)）。只给出已配置的 `<repository>` 时，当前分支名会被用作远程分支；同时给出已配置远端 `<repository>` 和 `<refspec>` 时，会获取并集成指定远程引用。只给出 `.`、本地路径或 `file://` 匿名 `<repository>` 时拉取远端 `HEAD`，给出无目标 `<refspec>` 时也保持 `FETCH_HEAD`-only（不写 `refs/remotes/*`）；只有传入显式 `<src>:<dst>` refspec 时才写入并集成 `<dst>`，且若 `<dst>` 正是当前检出分支（`refs/heads/<当前分支>`），则先在 fetch 阶段强制校验快进/`+` 规则并把该分支、索引和工作树更新安全延迟到集成阶段（而其他已关联工作树检出的目标分支仍会被拒绝）。
 
 pull 的 merge 阶段开始前继承 `libra merge` 的索引检查。没有 merge 状态但索引仍有未解决条目时（例如冲突 squash 后），即使获取到的目标已最新，也会以 `LBR-CONFLICT-002` 拒绝（退出 128，`phase: "merge"`）。该阶段保持 HEAD、索引和工作树原样，提示先解决冲突、用 `libra add` 暂存，再运行普通 `libra commit`。已有 merge 状态仍使用 `merge --continue` / `--abort` 提示。拒绝发生前 fetch 可能已经下载对象并更新远程跟踪引用，因此这不是整个 pull 的零写入保证。
 
@@ -42,7 +48,7 @@ merge 路径也继承 `merge.renormalize=true|false`。启用时，共享三路�
 fast-forward 与 already-up-to-date 不读取该配置。任意 clean/smudge filter
 仍不支持。
 
-`pull` 已支持 `--ff-only`、`--ff`、`--no-ff`、`--squash`、`--no-commit`、`--commit`、`--autostash`、`--no-progress`、`--rebase`、`--no-rebase` 与 fetch `--depth`；尚不支持 octopus merge 与自定义合并策略（`--strategy`/`-X`）。`--commit` 只与 `--squash`、`--rebase` 冲突，并与 `--no-commit` 按命令行最后出现者生效；它不会自行强制 merge commit 或覆盖快进策略。`--depth` 要求 upstream 能协商 shallow boundary；本地 Libra upstream 以 `LBR-REPO-002` fail-closed（已决终态，见开发兼容登记 D20）。`--no-progress` 把进度抑制转发给 fetch，抑制其 “Receiving objects” 进度条。`--autostash` 在集成前 stash 已跟踪改动、集成结束时再应用回来，让 `pull` 能在脏工作树上运行——「结束」因路径而异：**rebase** 路径即使失败也会恢复；**merge** 路径沿用 `libra merge` 自己的 autostash，干净结果或前置失败时立即应用，非 squash 冲突合并进行中则**持有**（JSON `autostash: "kept"`），由 `libra merge --continue` / `--abort` 应用回来，绝不丢失；冲突 squash 则直接把 autostash 保存进 stash list，不执行回贴，保留未解决的索引和工作树，解决、提交后再用 `libra stash pop` 恢复；保存失败时警告并保留 held sidecar 引用。未跟踪/忽略文件保持原样，应用冲突时提升入 stash list 并报错（用 `libra stash pop` 恢复）。
+`pull` 已支持 `--ff-only`、`--ff`、`--no-ff`、`--squash`、`--no-commit`、`--commit`、`--autostash`、`--no-progress`、`--rebase`、`--no-rebase` 与 fetch `--depth`；尚不支持 octopus merge 与自定义合并策略（`--strategy`/`-X`）。`--commit` 仅与 `--squash` 冲突，并与 `--no-commit` 按命令行最后出现者生效；它不会自行强制 merge commit 或覆盖快进策略；`--squash`/`--no-commit`/`--commit` 均可与 `--rebase` 同用（分叉 rebase 时忽略，可快进改走 merge 时生效）。`--depth` 要求 upstream 能协商 shallow boundary；本地 Libra upstream 以 `LBR-REPO-002` fail-closed（已决终态，见开发兼容登记 D20）。`--no-progress` 把进度抑制转发给 fetch，抑制其 “Receiving objects” 进度条。`--autostash` 在集成前 stash 已跟踪改动、集成结束时再应用回来，让 `pull` 能在脏工作树上运行——「结束」因路径而异：**rebase** 路径即使失败也会恢复；**merge** 路径沿用 `libra merge` 自己的 autostash，干净结果或前置失败时立即应用，非 squash 冲突合并进行中则**持有**（JSON `autostash: "kept"`），由 `libra merge --continue` / `--abort` 应用回来，绝不丢失；冲突 squash 则直接把 autostash 保存进 stash list，不执行回贴，保留未解决的索引和工作树，解决、提交后再用 `libra stash pop` 恢复；保存失败时警告并保留 held sidecar 引用。未跟踪/忽略文件保持原样，应用冲突时提升入 stash list 并报错（用 `libra stash pop` 恢复）。
 
 ## 全局配置 Schema 保护
 
@@ -56,28 +62,33 @@ fast-forward 与 already-up-to-date 不读取该配置。任意 clean/smudge fil
 
 ## 选项
 
-当 `core.sparseCheckout=true` 时本命令以 `LBR-UNSUPPORTED-001` fail-closed：它会围绕整棵树改写工作区（或索引/stash），而不是稀疏视图（稀疏 cone 物化尚未实现）。
+当 `core.sparseCheckout=true` 时本命令以 `LBR-UNSUPPORTED-001` fail-closed：`pull` 的稀疏重写尚未实现（请改用 `fetch` 配合支持稀疏视图的 `merge`/`checkout`/`switch`/`reset`/`restore`）。
 
 | 标志 / 参数 | 说明 | 示例 |
 |-----------------|-------------|---------|
-| `<repository>` | 要从中 pull 的远程名称。省略时使用当前分支已配置的 upstream。 | `libra pull origin` |
-| `<refspec>` | 远程上的分支名或显式 refspec（含 `refs/tags/<tag>:<branch>` / `<tag>:<branch>`）。需要 `<repository>`。省略时使用当前分支名。 | `libra pull origin main` / `libra pull origin v1:refs/heads/from-tag` |
-| `--ff-only` | 拒绝创建合并提交；仅允许 fast-forward 或 already-up-to-date 集成；未解决的索引仍会拒绝 merge 阶段。与 `--rebase`、`--ff` 和 `--no-ff` 冲突。 | `libra pull --ff-only` |
-| `--ff` | 显式允许快进合并，覆盖 `pull.ff=false|only`。与 `--no-ff`、`--ff-only` 和 `--rebase` 冲突。 | `libra pull --ff` |
-| `--no-ff` | 即使可以快进也总是创建 merge commit。与 `--ff`、`--ff-only` 和 `--rebase` 冲突。 | `libra pull --no-ff` |
-| `--squash` | 暂存合并后的树，但不提交、不移动 `HEAD`、不记录 merge 状态，即使冲突也如此。解决并暂存冲突后用普通 `libra commit` 创建单亲提交，merge 控制动作不可用。与 `--no-commit`、`--rebase` 冲突。 | `libra pull --squash` |
-| `--no-commit` | 合并并暂存，但提交前停止，记录 merge state 以便用 `libra merge --continue` 完成。与 `--squash`、`--rebase` 冲突。 | `libra pull --no-commit` |
-| `--commit` | 提交 merge 结果；与 `--no-commit` 最后出现者生效，且不覆盖快进策略。与 `--squash`、`--rebase` 冲突。 | `libra pull --commit` |
+| `<repository>` | 要从中 pull 的远程名称或 `.` / 匿名本地路径 / `file://` 仓库。省略时使用当前分支已配置的 upstream；匿名仓库在未传显式 `<src>:<dst>` 时保持 `FETCH_HEAD`-only 且不写 `refs/remotes/*` 跟踪引用，不带 `<refspec>` 时拉取远端 `HEAD`。 | `libra pull origin` / `libra pull ../upstream` |
+| `<refspec>` | 远程上的分支名或显式 refspec（含 `refs/heads/main:refs/heads/topic`、`refs/tags/<tag>:<branch>` / `<tag>:<branch>` 等 `<src>:<dst>` 形式）。需要 `<repository>`。配置远端省略时使用当前分支名，匿名仓库省略时取远端 `HEAD`。 | `libra pull origin main` / `libra pull origin v1:refs/heads/from-tag` |
+| `--ff-only` | 拒绝创建合并提交；仅允许 fast-forward 或 already-up-to-date 集成；未解决的索引仍会拒绝 merge 阶段。与 `--ff`、`--no-ff` 最后出现者生效；不论顺序优先于 `--rebase`。 | `libra pull --ff-only` |
+| `--ff` | 显式允许快进合并，覆盖 `pull.ff=false|only`。与 `--no-ff`、`--ff-only` 最后出现者生效；被 `--rebase` 及配置的 `pull.rebase=true` 覆盖。 | `libra pull --ff` |
+| `--no-ff` | 即使可以快进也总是创建 merge commit。与 `--ff`、`--ff-only` 最后出现者生效；被 `--rebase` 及配置的 `pull.rebase=true` 覆盖。 | `libra pull --no-ff` |
+| `--squash` | 暂存合并后的树，但不提交、不移动 `HEAD`、不记录 merge 状态，即使冲突也如此。解决并暂存冲突后用普通 `libra commit` 创建单亲提交，merge 控制动作不可用。与 `--no-commit`、`--commit` 冲突；可与 `--rebase` 同用（分叉 rebase 时忽略，可快进改走 merge 时生效）。 | `libra pull --squash` |
+| `--no-commit` | 合并并暂存，但提交前停止，记录 merge state 以便用 `libra merge --continue` 完成。与 `--squash` 冲突，与 `--commit` 最后出现者生效；可与 `--rebase` 同用（分叉 rebase 时忽略，可快进改走 merge 时生效）。 | `libra pull --no-commit` |
+| `--commit` | 提交 merge 结果；与 `--no-commit` 最后出现者生效，且不覆盖快进策略。与 `--squash` 冲突；可与 `--rebase` 同用（分叉 rebase 时忽略，可快进改走 merge 时生效）。 | `libra pull --commit` |
+| `--log[=<n>]` | 在 merge 提交说明中附加最多 `<n>` 条（默认 20；支持正负号与 `k`/`m`/`g` 后缀；`<= 0` 关闭）来自被合并分支的单行摘要。与 `--no-log` 最后者生效，未给时取 `merge.log`；rebase 模式下静默忽略。 | `libra pull --log=5 origin main` |
+| `--no-log` | 关闭 merge 提交说明中的 shortlog，覆盖 `--log` 与 `merge.log`。 | `libra pull --no-log origin main` |
+| `--verify-signatures` | 校验被合并分支尖端提交的仓库 vault 签名（不支持 GPG 信任级别）。与 `--no-verify-signatures` 最后者生效，未给时取 `merge.verifySignatures`；传给所有 merge 分派路径（含可快进的 rebase）；真正 rebase 时输出 `warning: ignoring --verify-signatures for rebase`。 | `libra pull --verify-signatures origin main` |
+| `--no-verify-signatures` | 跳过签名校验，覆盖 `--verify-signatures` 与 `merge.verifySignatures`。 | `libra pull --no-verify-signatures origin main` |
 | `--autostash` | 集成前 stash 已跟踪工作树改动，集成结束时再应用回来（rebase：即使失败也恢复；merge：非 squash 冲突时持有，直到 `merge --continue`/`--abort`；冲突 squash：直接保存进 stash list，解决并提交后 `stash pop`），让脏工作树也能 pull。未跟踪/忽略文件保持原样。 | `libra pull --autostash` |
 | `--no-progress` | 抑制 fetch 进度条（“Receiving objects” spinner），对齐 `git pull --no-progress`。 | `libra pull --no-progress` |
 | `--notes` | 转发给 fetch：从本地 Libra upstream 额外导入文件依赖图（`refs/notes/deps`，lore.md 3.2）。默认关闭；网络或普通 Git upstream 会告警且不导入。见 `libra fetch --notes`。 | `libra pull --notes` |
 | `--depth <n>` | 将 fetch 阶段限制为每个 tip 的 `n` 个提交。与 `--rebase` 冲突；本地 Libra upstream 因不能声明 shallow boundary 以 `LBR-REPO-002` fail-closed（已决终态，D20）。 | `libra pull --depth 1` |
-| `-r`, `--rebase` | 获取后，将当前分支 rebase 到 upstream tip，而不是合并。 | `libra pull --rebase` |
+| `-r`, `--rebase[=<mode>]` | 获取后将当前分支 rebase 到 upstream tip。接受 Git 布尔值（`--rebase=` 为 `false`）、`interactive`/`i`（按 `rebase -i` 顺序选编辑器，可快进时不打开编辑器）与短选项 `-r<值>`。`merges`/`m` 以 `LBR-UNSUPPORTED-001` 拒绝；非法值（含 `preserve`/`p`）以 `LBR-CLI-002` 拒绝。 | `libra pull --rebase=interactive origin main` |
 | `--no-rebase` | 合并而非 rebase，撤销先前的 `--rebase`/`-r`，并覆盖本次调用中的 `pull.rebase`（最后出现者生效）。 | `libra pull --no-rebase` |
 | `--allow-unrelated-histories` | 允许合并没有共同祖先的历史（Git parity），转发给合并阶段。不带它时，拉取无关历史会被拒绝并附指向该标志的 hint。 | `libra pull --allow-unrelated-histories origin main` |
-| `--json` | 向 stdout 输出结构化 JSON 信封（全局标志）。 | `libra pull --json` |
-| `--machine` | 紧凑单行 JSON；抑制进度（全局标志）。 | `libra pull --machine` |
-| `--quiet` | 抑制所有进度和合并摘要输出。 | `libra pull --quiet` |
+| `-v`, `--verbose` | 输出更详细信息；与 `-q`/`--quiet` 按命令行出现顺序组合（对齐 Git 规则）。当前详细级别与默认输出相同（不打印 `= [up to date]` 行）。 | `libra pull -v origin main` |
+| `-q`, `--quiet` | 抑制进度、fetch 报告和合并/rebase 摘要输出；与 `-v`/`--verbose` 按出现顺序组合。 | `libra pull --quiet` |
+| `--json` | 向 stdout 输出结构化 JSON 信封（全局标志）；静默交互式编辑器 stdout/stderr。 | `libra pull --json` |
+| `--machine` | 紧凑单行 JSON；抑制进度与交互式编辑器 stdio（全局标志）。 | `libra pull --machine` |
 
 ## 仓库 hooks
 
@@ -100,13 +111,16 @@ libra pull --rebase origin main
 
 ## 人类可读输出
 
-默认人类模式将 fetch 进度写到 `stderr`，将 pull 摘要写到 `stdout`。
+默认人类模式与 Git 一致区分通道：fetch 进度、fetch 报告（`From <url>` 与引用更新行）以及 rebase 完成摘要写到 `stderr`，merge 摘要（以及 rebase 的快进/已最新摘要）写到 `stdout`。首次拉取到未出生分支时不输出 merge 摘要，stdout 为空。
 
 快进：
 
 ```text
+# stderr:
 From git@github.com:user/repo.git
    abc1234..def5678  origin/main
+
+# stdout:
 Updating abc1234..def5678
 Fast-forward
  3 files changed
@@ -115,8 +129,11 @@ Fast-forward
 干净三方合并：
 
 ```text
+# stderr:
 From git@github.com:user/repo.git
    abc1234..def5678  origin/main
+
+# stdout:
 Updating abc1234..def5678
 Merge made by the 'three-way' strategy.
  2 files changed
@@ -125,11 +142,24 @@ Merge made by the 'three-way' strategy.
 已经最新：
 
 ```text
+# stderr:
 From git@github.com:user/repo.git
+
+# stdout:
 Already up to date.
 ```
 
-没有 tracking 信息：
+首次拉取到未出生分支：
+
+```text
+# stderr:
+From ../parent
+
+# stdout:
+（空）
+```
+
+没有 tracking 信息（stderr）：
 
 ```text
 There is no tracking information for the current branch.
@@ -146,12 +176,16 @@ If you wish to set tracking information for this branch you can do so with:
 Rebase：
 
 ```text
+# stderr:
 From git@github.com:user/repo.git
    abc1234..def5678  origin/main
 Successfully rebased 2 commits onto 'origin/main' (1111111..2222222).
+
+# stdout:
+（空）
 ```
 
-`--quiet` 会抑制所有进度和合并摘要输出。
+`--quiet` 会抑制所有进度、fetch 报告与合并/rebase 摘要输出（不静默用户配置的交互式编辑器）。
 
 ## 结构化输出
 
@@ -218,10 +252,10 @@ Rebase 输出省略 `merge` 并包含 `rebase`：
 
 ### Schema 说明
 
-- `branch` 是正在更新的当前本地分支。
-- `upstream` 是远程 tracking 分支名，例如 `"origin/main"`。
+- `branch` 是正在更新的当前本地分支；在分离 `HEAD` 上拉取时为 `null`。
+- `upstream` 是远程 tracking 分支名（例如 `"origin/main"`），或匿名仓库不带 refspec 时的 `"<repository>/HEAD"`。
 - `fetch.refs_updated` 列出 fetch 期间发生变化的远程引用。
-- 根据 CLI 标志和 `pull.rebase`/`branch.<name>.rebase` 默认值合成出的有效集成模式，`merge` 或 `rebase` 中恰好出现一个。因此即使命令行没有 `--rebase`，配置 `pull.rebase=true` 也可能让 JSON 出现 `rebase` 对象。
+- 根据 CLI 标志和 `pull.rebase`/`branch.<name>.rebase` 默认值合成出的有效集成模式，`merge` 或 `rebase` 中恰好出现一个。因此即使命令行没有 `--rebase`，配置 `pull.rebase=true` 也可能让 JSON 出现 `rebase` 对象；反之，可快进、已最新或未出生分支上的 `--rebase` pull 会走 merge 快进路径并在 JSON 中输出 `merge` 对象（不含 `rebase`，未出生分支时 `old_commit` 为 `null`）。
 - `merge.old_commit` 是合并前的 `HEAD`；首次 pull 到空本地分支时为 `null`。
 - `merge.strategy` 是 `"fast-forward"`、`"three-way"` 或 `"already-up-to-date"`。
 - `merge.commit` 是合并后的新 HEAD 提交；已经最新时为 `null`。
@@ -240,10 +274,15 @@ Rebase 输出省略 `merge` 并包含 `rebase`：
 | 快进集成 | 支持 | 支持 | N/A |
 | 仅快进 pull | `libra pull --ff-only` | `git pull --ff-only` | N/A |
 | 三方集成 | 通过 merge 引擎支持 | 支持 | N/A |
-| Pull 时 rebase | `libra pull --rebase` | `git pull --rebase` | N/A |
-| Rebase 配置默认值 | 未传 CLI rebase 标志时，`branch.<name>.rebase` 覆盖 `pull.rebase` | 相同 | N/A |
+| Pull 时 rebase | `libra pull --rebase[=<mode>]`（Git 布尔、`interactive`/`i`、短选项 `-r<值>`；显式 `<repo> <refspec>` rebase 到取回引用；可快进/已最新/未出生分支改走 merge 快进；`merges`/`m` 拒绝） | `git pull --rebase[=<mode>]` | N/A |
+| Rebase 与 ff 旗标优先级 | `--ff`/`--no-ff`/`--ff-only` 最后者生效；`--ff-only` 不论顺序压过 `--rebase`；`--rebase` 压过 `--ff`/`--no-ff` | 相同 | N/A |
+| Rebase 配置默认值 | 未传 CLI `--rebase`/`--no-rebase` 时，`branch.<name>.rebase` 覆盖 `pull.rebase`（支持 `interactive`/`i`，拒绝 `merges`/`m`，区分大小写）；CLI `--rebase`/`--no-rebase` 放宽 `pull.ff=only` | 相同 | N/A |
 | 强制合并提交 | `libra pull --no-ff` | `git pull --no-ff` | N/A |
 | 快进配置默认值 | 未传 CLI 快进标志时，`pull.ff=true|false|only` 生效 | 相同 | N/A |
+| 合并 shortlog | `libra pull --log[=<n>]` / `--no-log`、`merge.log`（rebase 模式忽略） | 相同 | N/A |
+| 签名校验 | `libra pull --verify-signatures` / `--no-verify-signatures`、`merge.verifySignatures`（仅仓库 vault 密钥；rebase 警告忽略） | `git pull --verify-signatures`（GPG 钥匙链与信任级别） | N/A |
+| 详细度 | `-v`/`--verbose` 与 `-q`/`--quiet` 按出现顺序组合 | 相同 | N/A |
+| 分离 HEAD 拉取 | 带显式目标的 merge 模式正常执行（保持分离，`branch: null`）；无目标输出 Git 提示块；`--rebase` 拒绝 | 相同（Git 也支持分离 HEAD `--rebase`） | N/A |
 | Squash | `libra pull --squash` | `git pull --squash` | N/A |
 | 不提交 | `libra pull --no-commit` | `git pull --no-commit` | N/A |
 | 强制提交 | `libra pull --commit` | `git pull --commit` | N/A |
@@ -260,12 +299,18 @@ Rebase 输出省略 `merge` 并包含 `rebase`：
 
 | 场景 | 错误码 | 退出码 | 提示 |
 |----------|-----------|------|------|
-| HEAD detached | `LBR-REPO-003` | 128 | "checkout a branch before pulling" |
+| 分离 HEAD 无显式目标（`libra pull` / `libra pull <已配置远端>`） | `LBR-REPO-003` | 128 | 以 `You are not currently on a branch.` 开头的无前缀 Git 提示块（Git 退出码为 1） |
+| 分离 HEAD 带目标的 `--rebase` | `LBR-UNSUPPORTED-001` | 128 | "check out a branch first, or pull without --rebase" |
+| 未出生分支请求 rebase 且索引有暂存内容（fetch 前） | `LBR-REPO-003` | 128 | `fatal: Updating an unborn branch with changes added to the index.` |
+| 非法 `--rebase=<值>` / `-r<值>`（含 `preserve`/`p`；fetch 前；不额外打印已废弃行） | `LBR-CLI-002` | 129 | — |
+| 不支持的 `--rebase=merges` / `--rebase=m`（fetch 前） | `LBR-UNSUPPORTED-001` | 128 | "use --rebase for a linear replay, or --no-rebase to merge" |
+| 非法 `--log=<值>`（fetch 前；Git 在 fetch 后拒绝） | `LBR-CLI-002` | 129 | — |
 | 分支没有 tracking 信息 | `LBR-REPO-003` | 128 | Git 风格 advisory block，包含 `libra pull <remote> <branch>` 和 `libra branch --set-upstream-to=...` |
 | 找不到远程 | `LBR-CLI-003` | 129 | "use 'libra remote -v' to see configured remotes" |
-| 已配置本地 upstream（`branch.<name>.remote=.`） | `LBR-CLI-003` | 129 | 用 `libra branch --unset-upstream` 清除；网络支持见 issues/480 HP-16 |
 | `pull.rebase`、`branch.<name>.rebase` 或 `pull.ff` 配置值无效 | `LBR-CLI-002` | 129 | "libra config <key> <value>" |
-| 不支持的 `pull.rebase=merges|interactive` 模式 | `LBR-CLI-002` | 129 | 使用布尔 rebase 或显式的受支持 pull 标志 |
+| 不支持的 `pull.rebase=merges\|m` 模式（区分大小写） | `LBR-CLI-002` | 129 | 使用布尔 rebase、`interactive`/`i` 或显式的受支持 pull 标志 |
+| 无效的 `merge.log` 或 `merge.verifySignatures`（merge 前判定，覆盖旗标不豁免，与 Git 同） | `LBR-CLI-002` | 129 | — |
+| Merge：无签名或坏签名（`--verify-signatures` / `merge.verifySignatures=true`，`phase: "merge"`，仅仓库 vault 密钥） | `LBR-REPO-003` | 128 | — |
 | `merge.renames` / `merge.renameLimit` / `merge.directoryRenames` / `merge.renormalize` 配置值无效（继承自 `libra merge`） | `LBR-REPO-003` | 128 | 把对应 merge 配置设为支持值或删除 |
 | Fetch：网络不可达 / 超时 | `LBR-NET-001` | 128 | "check network connectivity and retry" |
 | Fetch：封包读取连接重置 / 非协议 IO 故障 | `LBR-NET-001` | 128 | "check network connectivity and retry" |
@@ -279,6 +324,7 @@ Rebase 输出省略 `merge` 并包含 `rebase`：
 | Merge 或 rebase 需要裁决 `160000` gitlink（submodule） | `LBR-UNSUPPORTED-001` | 128 | 在 Libra 之外解决 submodule 指针，或移除该 gitlink 条目——拒绝发生在 autostash 与任何索引/工作树写入之前（见 `docs/commands/zh-CN/merge.md`） |
 | Merge：递归虚拟祖先嵌套超过 20 层或同层超过 32 个 base | `LBR-UNSUPPORTED-001` | 128 | 先把两条分支的共同祖先合并到一起，或改用 `--rebase` pull（见 `docs/commands/zh-CN/merge.md`） |
 | Rebase：重放期间冲突 | `LBR-CONFLICT-001` | 128 | "resolve conflicts, stage them, then run 'libra rebase --continue'" |
+| 请求 rebase 且有已跟踪本地改动（fetch 前） | `LBR-REPO-003` | 128 | "Please commit or stash them."（Git 第二行为 `error: Please commit or stash them.`，Libra 输出为 `Hint:` 行） |
 | Rebase：脏工作树 | `LBR-REPO-003` | 128 | "commit or stash your changes before rebasing" |
 | Merge：无效目标 | `LBR-CLI-003` | 129 | "verify the upstream ref and try again" |
 | Merge：无关历史或无效 merge 状态 | `LBR-REPO-003` | 128 | "inspect branch history and merge state" |
@@ -447,7 +493,29 @@ HTTP(S) 广告声明仓库为空后，仍会校验剩余的全部 pkt-line 帧�
 
 ## Issue #477 notes
 
-拒绝对本地 upstream（`remote=.`）执行
+历史注记（#477）：本地 upstream（`branch.<name>.remote=.`）早期为 fail-closed 拒绝，现已由 issues/480 HP-16 直接支持。
 
 
 > `clone --separate-git-dir` 指针布局：当 `<worktree>/.libra` 是 `gitdir:` 指针文件时，本命令在任何索引、`HEAD` 或 ref 写入之前以 `LBR-UNSUPPORTED-001` 拒绝。该布局下只放行 `status`、`log`、`cat-file`、无参数 `branch` 列表、`alternates list`、`clone`、`upgrade`、`ui`、`login`、`whoami`、`logout` 与 `completions`。
+
+initial pull into an unborn branch records initial pull.
+
+merge and pull ff-only print git's diverging advice，配置 `advice.diverging=false`（仓库/全局/系统配置或 `-c advice.diverging=false`）时抑制分叉提示块并保留 `fatal: Not possible to fast-forward, aborting.`（退出码 128）；合并阶段同样继承仅重叠脏工作树检查与 Git 精确暂存/重叠拒绝诊断（`Merge with strategy <strategy> failed.`，stdout 为空，无 `--continue`/`--abort` 提示）。
+
+优先级：`--ff-only` 胜过 `--rebase`；`--rebase` 胜过 `--ff`/`--no-ff`；配置 `pull.ff=only` 胜过 `pull.rebase`；配置 `pull.rebase=true` 胜过命令行 `--ff`/`--no-ff`；`pull.rebase=false` 时由 ff 标志决定。
+
+显式仓库与 refspec 时，`pull --rebase . <branch>` 直接变基到该本地分支，不要求跟踪配置；`--ff`/`--no-ff` 不会关闭变基，`--ff-only` 仍拒绝分叉历史。
+
+pull 冲突退出码为 **1**；可快进脏工作区/未跟踪冲突拒绝为 **1**，三方等价场景为 **2**；稳定码仍为 `LBR-CONFLICT-002`。
+
+## Wave AD 补充说明（`MP2-12`）
+
+- `libra pull --verify-signatures` 与 `libra merge --verify-signatures` 保持一致，明确区分 `UntrustedMergeSignature` 与 `BadMergeSignature`（`MP2-12` / `#1004`）。
+## Wave AE 补充说明（`CFP-24`、`MP2-08`）
+
+- 支持无目标标签 refspec DWIM（`libra pull origin v1.0`），并在未设置 `pull.ff` 时继承 `merge.ff`（关闭 `DEFER-I997-01`）。
+## Wave AF 补充说明（`MP2-01` — 收口 `#532` 并 100% 闭环 `MP2` 21/21）
+
+- **签名校验（`pull.verifySignatures`）**：按 `pull.verifySignatures` > `merge.verifySignatures` 级联，并支持 `--verify-signatures` / `--no-verify-signatures` 末次生效覆盖。
+- **Rebase 与 Autostash 全量对齐（`DEFER-PL-04/05/06/12`）**：支持 `--depth --rebase`、`--rebase=merges`/`m` 与 `pull.rebase=merges`、分离 HEAD `pull --rebase`（含 `--abort`）、`--no-autostash` 与 `pull.autostash`/`rebase.autostash`（`rebase-aux.json` 持有 autostash）。
+- **目标解析、未出生/未合并与报告对齐（`DEFER-PL-02/03/07/08/09/10`）**：`pull <configured-remote>` 遵循 `remote.<name>.fetch` 与跟踪引导；未出生分支非 rebase 合并保留非重叠暂存条目；未合并索引退出 `1` 拒绝；记录 pull reflog；`-v` 输出 `= [up to date]` 与对齐的 `FETCH_HEAD`/rebase 摘要；未配置分叉分支退出 `128` 并给出调和引导。

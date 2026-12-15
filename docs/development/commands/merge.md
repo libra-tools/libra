@@ -4,6 +4,8 @@
 
 `libra merge` 的目标是把一个或多个提交/分支合入当前 HEAD，覆盖 fast-forward、单头 three-way、多头 octopus、`ort`/`recursive`/`resolve`/`ours` strategy、冲突侧偏好、输入归一化与无关历史合并。实现需要处理冲突生命周期、autostash、rename detection、签名/策略兼容参数和 JSON 输出；`--ff`/`--ff-only`/`--no-ff`、可重复 `-s` 策略回退、`-X ours/theirs/ignore-space-*/renormalize/no-renormalize`、`--allow-unrelated-histories`、`--log[=<n>]`、vault merge-commit signing、`--rerere-autoupdate`/`--no-rerere-autoupdate` 与 `merge.ff`/`merge.log`/`merge.verifySignatures`/`merge.renormalize` 配置默认已支持，外部/`subtree`/显式 `octopus` strategy 与其它 strategy option 仍是未完成差异。
 
+- 合并消息按目标类型装饰与 shortlog 段头（plan `issues/974.md` `I974-01` / #974，ADR-I974-01/02/03/04，`src/command/merge_message.rs`、`src/command/merge.rs`）：`MergeTargetKind { Branch, Tag, RemoteTracking { remote }, Commit }` 与 `MergeTarget` 在 `resolve_merge_target` 内按 branch-first DWIM 顺序（`refs/heads/<name>` → `refs/tags/<name>` → `refs/remotes/<name>` → full ref/OID）单点分类；标题经 `decorated_label` 渲染（`branch 'x'` / `tag 'x'` / `remote-tracking branch 'o/x'` / `commit '<full-oid>'`，无法分类 fail-closed 为 `commit '<full-oid>'`），默认目的地=当前分支省略后缀、`--into-name=<other>` 追加 ` into <other>`、detached HEAD 追加 ` into HEAD`（`--continue` 回落与 octopus 共享）；`--log` 段头经 `section_label` 渲染（branch 无前缀 `* <branch>:`、tag `* tag '<name>':`、remote-tracking `* remote-tracking branch '<o/x>':`、commit 保留字面参数 `* commit '<literal>':`）；annotated tag 通过 `load_object_raw` 额外 O(1) 读取 tag 对象并把消息折入段头之上，读取失败以 `PullMergeError::ObjectLoad`（携带 tag 名与底层原因）fail-closed 拒绝且不写提交。回归：`command::merge_message::tests::*`、`command::merge::tests::classify_*` 与 `command::merge_test::message_options::*`。
+- 合并消息 shortlog 截断形态（plan `issues/977.md` `I977-01` / #977，ADR-I977-01/02/03，`src/command/merge_message.rs`、`crates/libra-core/src/utils/error.rs`）：`unique_side_subjects` 返回 `SideSubjects { subjects, total }`，单次 BFS 收集前 `limit` 条 subject 并精确统计全部去重目标侧提交数 `total`（`MAX_SIDE_COMMITS_SCAN = 100_000` 硬上界，超限时以 `StableErrorCode::MergeShortlogScanLimitExceeded` / `LBR-MERGE-001`、category `cli`、exit 128、固定提示 `reduce the merge range and retry` fail-closed 拒绝，绝不用已扫描数冒充总数）；`render_shortlog` 据 `total > subjects.len()` 输出 `* <upstream>: (<total> commits)` 标头与末尾 `  ...` 行，未截断（`total <= limit`）保持与改动前逐字节一致。回归：`command::merge_message::tests::*`（11 例）与 `command::merge_test::message_options::*`（`merge_shortlog_scan_limit_error_is_stable`、`merge_log_three_*`、`merge_log_config_truncates_with_count`、`merge_no_log_has_no_count_or_ellipsis`）。
 - commit 结束进行中的 merge（#477 HF-27，ADR-HF-21）：`MergeState` 向 `commit` 暴露 `merge_commit_parents` / `merge_commit_message` / `conclude_merge_after_commit`；冲突消息附加 `# Conflicts:` 注释段。干净 `--squash` 写 `.libra/SQUASH_MSG`（`record_squash_message`），由随后的普通 `commit` 预填并删除。reset 提升 autostash 仍走 HF-26 的 `conclude_stopped_merge`，commit 则先清状态再 `resolve_pending_autostash_with` 应用。
 - 冲突标记标签（#477 HF-04，ADR-HF-05）：`GitConflictLabels` 是 merge / cherry-pick / revert 的单一 helper。merge 的对方标签是用户在命令行给出的目标原文（`side` / `refs/heads/side` / hash 前缀原样保留），`--restart` 从已保存的 `MergeState.target_ref` 重读；diff3 祖先为单一 merge-base 的 abbrev7（多个 merge-base 仍用 `base`）。rerere 以规范化 hunk 内容为键，不受标签影响。rename 临时名的分支标签与同一 `upstream` 同源。
 
@@ -220,6 +222,7 @@ MG-05 把「无法直接吸收的改名」一律退化成「未检测到改名�
 - 2026-06-03 `f4994c4f`（`feat: improve merge handling and embedded libra skill`）：功能演进：improve merge handling and embedded libra skill；该节点扩展了当前命令可用的参数或行为。
 - 2026-06-07 `564cff05`（`fix(merge): close compatibility plan gaps`）：实现修正：close compatibility plan gaps；该节点把边界行为、错误处理或兼容差异纳入当前实现约束。
 - 历史结论：当前文档应以这些提交之后的代码、测试和兼容矩阵为准；更早的迁移式文档只保留为背景，不再作为事实来源。
+- 2026-12-08 Wave AH（`CSR2-01`/`CFP-17`）：泛化稀疏部分克隆三路合并（`t6421#2/#3`）并支持 cone 外冲突条目物化。
 
 ## 当前状态
 
@@ -231,7 +234,7 @@ MG-05 把「无法直接吸收的改名」一律退化成「未检测到改名�
 - Synopsis：`libra merge [--ff] [--ff-only] [--no-ff] [-s <strategy>...] [-X <option>...] [--allow-unrelated-histories] [--log[=<n>] | --no-log] [--squash | --no-commit] [-m <msg>] [--no-verify] [--verify-signatures | --no-verify-signatures] [--rerere-autoupdate | --no-rerere-autoupdate] [-S | --gpg-sign | --no-gpg-sign] [--signoff] [--dry-run] <branch>...` / `libra merge --continue [-m <msg>] [--no-verify] [-S | --gpg-sign | --no-gpg-sign] [--signoff]` / `libra merge --abort` / `libra merge --quit` / `libra merge --restart`。
 - 公开参数/子命令包括：`<branch>...`（一个目标走单头，两个及以上自动走 octopus）、`--continue`、`--abort`、`--ff`、`--ff-only`、`--no-ff`、`-m, --message <MSG>`、`--squash`、`--no-commit`、`--no-edit`（接受为 no-op，Libra 从不为 merge 打开编辑器，行为等同默认；不提供 `--edit`）、`--stat`/`-n`/`--no-stat`（last-wins 切换：`--stat` 在合并完成后打印「合并前 HEAD↔新提交」的 diffstat（经 `command::diff::diff_stat_between_commits` 复用 `diff --stat` 渲染，仅人类输出，up-to-date/aborted/冲突/squash-no-commit 不打印）；`--no-stat`/`-n` 与默认不打印）、`--no-progress`（接受为 no-op：Libra 的 merge 从不渲染进度条；`no_progress` 字段解析后不被读取）、`--verify-signatures`（单头由 `run_merge_for_pull_with_options`、多头由 `run_octopus_merge` 在任何 autostash/恢复变更前验证全部目标 tip；未签名→`UnsignedMergeCommit`、校验失败→`BadMergeSignature`，在 merge-domain 写入前中止，但统一 v2 boundary 仍会保留失败 Operation 审计对象。仅能验证本仓库曾配置的公钥允许列表所签（活动/生成/历史），无外部 keyring，故他处签名/SSH 签名视为不可验证；**吊销与过期按签名自身的创建时刻判定**（与 `tag -v` 同一实现）。pull 路径恒传 `verify_signatures=false`）、`--no-verify-signatures`（默认；与 `--verify-signatures` 组成 `overrides_with` toggle，`no_verify_signatures` 字段解析后不被读取）、`--no-rerere-autoupdate`（接受为 no-op：逐次调用的覆盖未实现，`no_rerere_autoupdate` 字段解析后不被读取。rerere 已集成：`rerere.enabled` 开启时，冲突合并记录 preimage 并回放匹配的解法，`merge --continue` 记录已解决的 postimage；回放文件是否自动暂存始终跟随 `rerere.autoUpdate` 配置。Git 的反向 `--rerere-autoupdate` 未公开）、`--no-gpg-sign`（接受为 no-op：Libra 的 merge 从不签名；`no_gpg_sign` 字段解析后不被读取。Git 的 `-S`/`--gpg-sign` 未实现）、`--dry-run`（Libra 扩展：零写入预演，见「对比 Git 与兼容性」）、`--restart`（Libra 扩展：abort+确定性重跑，见同节）。
 - MG-22 勘误：上一条有关 rerere flag 的旧说明已失效。`--rerere-autoupdate` 和 `--no-rerere-autoupdate` 均公开，最后出现者胜出；未指定时继承 `rerere.autoUpdate`。显式选择持久化于 `MergeState`，故冲突后的 `--continue` 与 `--restart` 保持起始操作的选择；rerere 禁用时二者均为 no-op。回归门：`merge_rename_conflict_rerere_replays_after_abort_with_configured_staging` 与 `merge_args_parse_ff_flags`。
-- MG-15 勘误：上一条中把 `--no-gpg-sign` 描述为 no-op 的旧实现说明已失效；当前公开 `-S`/`--gpg-sign`，并以 `--no-gpg-sign` 关闭。正反 flag last-wins；缺省遵循 `commit.gpgSign` 后 `vault.signing`，且解析后的策略持久化给 `--continue`/`--restart`。
+- MG-15 勘误：上一条中把 `--no-gpg-sign` 描述为 no-op 的旧实现说明已失效；当前公开 `-S`/`--gpg-sign`，并以 `--no-gpg-sign` 关闭。正反 flag last-wins；缺省遵循 `commit.gpgSign` 后显式 `vault.signing=true`（`CS-02`/`CS-02a` 起新仓库默认不签名），且解析后的策略持久化给 `--continue`/`--restart`。
 - MG-16：`--signoff` 追加 committer 的 `Signed-off-by` trailer（merge 的 `-s` 已保留为 strategy，故无短选项），写在 message hook/清理之后并复用 `commit::append_trailers`。初始请求持久化到 `MergeState`，冲突和 `--no-commit` 的 `--continue` 都保留；同一 Git-qualifying 末尾 trailer 去重。证据：`command::merge_test::signoff::merge_signoff_*`。
 - MG-17：`--quit` 采用 Git `remove_merge_branch_state()` 的 checkout-preserving 核心语义：只 durably 删除本 worktree 的 `merge-state.json`，不触碰 HEAD、index 或工作树，所以 stage 1/2/3 和 conflict marker 都保留。若非 squash 冲突持有 autostash，则在删 state 前验证 owner/OID，再转存到可见 stash list，绝不回贴到冲突 checkout；无法安全转存时拒绝并保留 state。与 Git 的无状态静默 no-op 不同，Libra 无进行中 merge 时返回 `LBR-REPO-003` 并提示如何开始 merge。`--quit` 与分支及其它 merge flag 在 clap 层互斥。证据：`command::merge_test::quit::merge_quit_*`。
 - MG-18：消息面支持 `-F/--file <FILE>`（与 `-m` 互斥，初始 merge 与 `--continue` 都可用）、`--into-name <NAME>`（只改变自动 `Merge <target> into <NAME>` 的目的端）、`-e/--edit`（显式编辑；默认仍不启动编辑器；空结果在持久化 state/提交前拒绝）及 `--cleanup=strip|whitespace|verbatim|scissors|default`。编辑器按 `$GIT_EDITOR` → `core.editor` → `$VISUAL` → `$EDITOR` 级联；清理复用 `commit` 的共享规则并先于 `--signoff`。已解析的消息保存到 `MergeState.message`，因此冲突或 `--no-commit` 的 `--continue` 保持其结果；`--continue -F` 与 `--continue --edit` 可以显式替换它。`--no-edit` 是默认且与 `--edit` 互斥。证据：`command::merge_test::message_options::merge_message_options_*`。
@@ -287,3 +290,87 @@ single conflict-label helper
 
 
 **`clone --separate-git-dir` 指针布局（2026-11-20，CL-28）：** `.libra` 为 `gitdir:` 指针文件时，`src/cli.rs::command_preflight` 在分发前以 `LBR-UNSUPPORTED-001` 默认拒绝本命令，因此不会写错目录；放行名单与逐变体判定见 `docs/development/commands/_compatibility.md` 的「指针布局：命令放行清单」。
+
+initial pull into an unborn branch records initial pull.
+
+merge and pull ff-only print git's diverging advice.
+
+merge --no-commit still fast-forwards.
+
+merge combines --strategy with --strategy-option.
+
+merge rejects squash with no-ff and allows squash ff-only.
+
+merge --continue applies and clears a held MERGE_AUTOSTASH.
+
+Operation snapshots treat tracked paths with a symlink leading component as absent instead of following the link; a final symlink is hashed from its target bytes.
+
+嵌套 rename 冲突被外层 add/add 包裹时，外层标记保持 7、嵌套保持 8；虚拟祖先的 Temporary 标记仍按深度加宽。
+
+`--no-commit` 仍拒绝已暂存修改（列出路径）。
+
+二进制 1to2 回退：输出 `Cannot merge binary files`，两个目标记录各自一侧 blob。
+
+modify/delete / rename/delete 冲突工作树保留存活一侧内容（无冲突标记），阶段仍为 1+2/3。
+
+`--commit` 与 `branch.<name>.mergeOptions` 的 commit/no-commit/squash 已接入；squash+commit 在配置合并后按 Git 文案拒绝。
+
+`--into-name` 与 `merge.suppressDest`（多值 glob、空值清空、默认 main/master）已接入默认消息。
+
+octopus 默认消息使用 Git 列举格式，并接入 `--into-name`/`merge.suppressDest`。
+
+clean/conflict squash 保留 held autostash sidecar，由后续 commit 应用；FF squash 立即应用。
+
+外部策略名先白名单与 PATH 查找：非法名/未找到/找到但本版不支持分别诊断。
+
+多个 -s 含外部策略时在目标解析前拒绝；未找到仍先报 Could not find。
+
+1to2 源路径保留 stage 1（不再以删除代替），目标记录合并结果；dry-run 预览不新增源冲突项。
+
+多策略链在 dirty/untracked 未处理时继续下一个策略；全部未处理输出 No merge strategy handled 并退出 2。
+
+普通 rename 内容冲突按侧附加 `branch:path` 标签；同路径冲突不变。
+
+SQUASH_MSG 使用 Git medium 提交块（作者日期）与冲突注释段。
+
+单个外部策略执行契约：Git argv、worktree cwd、释放 operation lease、索引写树建双父提交；失败回滚。
+
+外部策略退出码：1 保留索引并记录 external_strategy；2 回滚并退出 2。
+
+rename/rename D/F：目标移入 unique_path，报告 file/directory，原目录空文件保留。
+
+SQUASH_MSG 冲突段使用 core.commentChar（单字符，默认 #）。
+
+- 2026-12-01（#631 / `I631-02`）：`build_merge_commit` 经 `vault_sign_commit` 与 `history_config::vault_signing_enabled` 复用显式 fail-closed 签名决策，`CommitError::HistoryConfig` 透传至 `PullMergeError::HistoryConfig`（读取失败 `LBR-IO-001`、非法布尔 `LBR-CLI-002`），缺 key 映射 `PullMergeError::CommitSigning`（`LBR-AUTH-001`），签名失败不写 commit 对象、不移动 HEAD。
+- 2026-12-01（#978 / `I978-01`，ADR-I978-01/02/03）：`history_config::branch_merge_options(branch)` 按 Git 引号规则切分并用 `MergeArgs::try_parse_from` 校验全部选项令牌（未知令牌、未闭合引号、位置参数、控制动词一律返回 `HistoryConfigError::Invalid` 并含 `branch.<name>.mergeOptions` 与 offending token）；`apply_branch_merge_options` 按「默认 < 配置 < 显式 CLI」合入后执行 `validate_effective_merge_args` 校验跨来源冲突（如配置 `--squash` + 显式 `--no-commit` fail-closed）；仅作用于当前分支，detached HEAD 与其它分支不受影响。
+- 2026-12-01（#984 / `I984-01`，ADR-I984-01/02/03）：`MergeArgs` 新增 `no_squash: bool`，与 `squash` 以 `overrides_with_all = ["squash", "no_squash"]` 互为 last-wins，并对称加入全部含 `squash` 的 `conflicts_with_all` 列表（`quit`、`dry_run`、`restart`、`no_commit`、`gpg_sign`、`no_gpg_sign`、`signoff` 及自身 `continue_merge`/`abort`）；下游仅读 `options.squash` 单一真相，显式 `--no-squash` 覆盖 `branch.<name>.mergeOptions=--squash`。
+- 2026-12-04（#1008 / `CSR-21`）：rename/delete 与 D/F 碰撞同时发生时，增量引擎在 `RenameDeclined::SourceDeleted | SourceTypeChanged` 上将源文件的 merge-base 条目回填到对应 `DfCandidate.base_file`，拍平引擎在 `rename_report.forced` 命中存活目录时把 `OursModifiedTheirsDeleted`/`TheirsModifiedOursDeleted` 转为 `ConflictKind::FileDirectory { ..., base_file, modify_delete: true }`，使移位路径（如 `destdir~HEAD`）在索引同时记录 stage 1 与 stage 2；`announce_df_conflicts` 对已由 `CONFLICT (rename/delete)` 宣告的路径不再重复打印 `CONFLICT (modify/delete): destdir~HEAD ...`，同时 `announce_content_conflicts` 为常规独立 modify/delete 输出 Git 格式 `CONFLICT (modify/delete): <path> deleted in <side> and modified in <other>.  Version <other> of <path> left in tree.`；同时暴露 `pub(crate) async fn merge_checkout_bytes` 供 `checkout -m`（`CSR-12`）复用三方合并引擎。回归：`merge_test::df_merge_records_stage_1_and_2`、`merge_test::modify_delete_conflict_still_reported`。
+- 2026-12-04（`REL-CS-07`: `CS-03d`/`CS-03g`/`CS-03l` 与 `REL-CS-01`: `CS-03c`/`CS-03h`/`CS-03i`/`CS-03k`，#783 / #787）：`verify_merge_commit_signature` 接入 `commit::verify_commit_signature_detailed` 与 `history_config::gpg_min_trust_level`，统一支持仓库 vault PGP（`Ultimate`）、外部 `gpg.program` OpenPGP（解析 `TRUST_*`）与 SSH 签名（已允许 principal `Fully`、未知/失效/缺失 allowedSignersFile `Undefined`）。`gpg.minTrustLevel` 大小写不敏感解析，非法值报 `MergeError::InvalidOptions("invalid value for 'gpg.mintrustlevel': '<val>'")`（`LBR-CLI-002`）；合并信任门取 `max(gpg.minTrustLevel, Marginal)`，不足时以 `MergeError::BadMergeSignature`（`LBR-REPO-003`）在任何仓库变更前中止。SSH 验签的非致命警告（缺失 `gpg.ssh.revocationFile`）通过 stderr 输出而不中止合并。回归：`command::merge::tests::verify_merge_signature_rejects_untrusted_gpg_program`、`merge_test::gpg_sign::{merge_verify_signatures_with_gpg_program,merge_verify_signatures_min_trust_level,merge_verify_signatures_with_ssh,merge_verify_signatures_ssh_verify_time,merge_verify_signatures_ssh_revocation,merge_verify_signatures_ssh_trust_rules}`。
+- 2026-12-05（issues/532 PL-12）：`apply_fast_forward_merge` 调用 `restore::execute_safe` 时传入 `quiet = true` 的子 `OutputConfig`，抑制快进合并与拉取向 stdout 泄露 `Updated <n> path(s) from HEAD` 行，同时保持工作树恢复与 `libra restore` 独立输出不变。回归：`command::merge_test::pl12_ff_merge_has_no_restore_report`、`command::merge_test::pl12_ff_merge_still_restores_worktree`、`command::pull_test::pl12_*`。
+- 2026-12-05（Wave AA：`MP2-07` #993、`MP2-10` #1002、`MP2-13` #1007、`MP2-14` #1011、`MP2-16` #1019）：
+  - `MP2-07`（#993）：将仅重叠脏工作树检查与前置暂存改动检查推广至全部合并路径（普通/无 `--no-commit` 三方、`ort`/`recursive`/`resolve`、`-s ours`、octopus、fast-forward 与冲突合并 + `--abort`），`PullMergeError::DirtyStaged`/`DirtyOverlap` 携带策略名输出 `Merge with strategy <strategy> failed.`（stdout 为空、无 `--continue`/`--abort` 提示），`write_conflicted_merge_state` 跳过与索引 stage 0 相同的条目以保护无关未暂存编辑并在 `--abort` 后保留（`t7611#13`、`t6424#11/#12`）。
+  - `MP2-10`（#1002）：`history_config::advice_diverging()` 读取 `advice.diverging`（支持配置与 `-c`），在 `merge --ff-only`/`merge.ff=only`/`pull --ff-only`/`pull.ff=only` 下为 `false` 时抑制分叉提示块并保留 `fatal: Not possible to fast-forward, aborting.`（exit 128）。
+  - `MP2-13`（#1007）：增量与拍平引擎实现 `RenameDeclined::DestinationBlocked` 改名/目录碰撞处理——消费 `sub/file`、对移位路径 `dir~HEAD` 执行三方合并并打印 `Auto-merging dir~HEAD`，`status --short` 消除误报 `?? dir/`（`TC-1900`）。
+  - `MP2-14`（#1011，关闭 `DEFER-MP-05`）：`rename_marker_labels` 改为返回完整 `GitConflictLabels`（含 `base: <ancestor>:<old>`）并覆盖 `rename/rename(1to1)` 与移位 D/F 冲突，同时传入 `automatic_merge_tree` 使 `AUTO_MERGE` 树携带一致的 `diff3`/`zdiff3` 扩展路径标签。
+  - `MP2-16`（#1019）：增量与拍平引擎的链式 `DivergentRenames` 碰撞改为两阶段求解（先汇总各 1to2 合并输出，再逐唯一目标结算碰撞），修复 `mod6`（`TC-1955`）丢失 ours 行并补齐 `TC-1957` 回归。
+- 2026-12-05（Wave AB：`MP2-02` #975、`MP2-03` #978、`MP2-05` #984、`MP2-09` #999、`GIC-18` #1014）：
+  - `MP2-02`（#975）：`merge` 与 `fmt-merge-msg` 共享附注/嵌套（深度 ≤ 16）/已签名 tag 递归剥皮与 tag 消息折叠（剥离 PGP/SSH 签名块；指向非提交的 tag 以 `LBR-CLI-002`/129 拒绝）。
+  - `MP2-03`（#978）：接入 `branch.<name>.mergeOptions` 中的 `--stat`/`-n` 与 `merge.stat` 配置优先级（`CLI > branch.<name>.mergeOptions > merge.stat > 默认`）。
+  - `MP2-05`（#984）：新增 `--no-signoff` 与 `merge.signoff` 配置，构成命令行 last-one-wins 优先级（含 `merge --continue --no-signoff` 覆盖持久化 signoff 选择）。
+  - `MP2-09`（#999）：`merge` 与 `fmt-merge-msg` 共享多层级联 `merge.suppressDest`（`WM_PATHNAME` glob、空值清空先前模式与清空后追加）与 `--into-name` 非法值 `LBR-CLI-002`/129 校验。
+  - `GIC-18`（#1014）：验证 `t6415#23`（`TC-1931`）目录到符号链接合并场景，保留嵌套普通文件与符号链接且不触发 `ELOOP`。
+
+- 2026-12-06（Wave AC `CSN-06`）：合并提交接入沙箱化 `core.hooksPath` → `.libra/hooks` → `.git/hooks` 优先级、`GIT_EDITOR` 透传、合并编辑器前作用于 `MERGE_MSG` 的原子 `$1` `prepare-commit-msg`，以及对齐 Git 的 `--no-verify`（仍运行 `prepare-commit-msg`）与 `LIBRA_NO_HOOKS=1` 全跳过。
+
+## Wave AD（2026-12-06，`MP2-04` / `MP2-11` / `MP2-12` / `MP2-15` / `MP2-17` / `MP2-18`）
+
+- `MP2-04`（`#981`）：`CONFLICT (add/add)`、`Auto-merging <path>` 与冲突 `--squash` 提示。
+- `MP2-11`（`#1003`）：无参 `merge` 在 unborn 与 born 分支默认上游合并。
+- `MP2-12`（`#1004`）：`--verify-signatures` 区分 `UntrustedMergeSignature` 与 `BadMergeSignature`。
+- `MP2-15`（`#1016`）：rename/directory 干净与冲突 `newfile~HEAD` 处理。
+- `MP2-17`（`#1024`）：传递性与双目录重命名 `CONFLICT (file location)` 及三路冲突保留。
+- `MP2-18`（`#1025`）：多头合并显式两头策略退出 `2` 与多 `-s` 策略回退链。
+- 2026-12-06（Wave AE `CFP-25`、`CSR2-14`、`MP2-06`/`19`/`20`）：外部策略接入多 `-s` 回退链与多头外部策略（关闭 `DEFER-MP-03`/`04`）、`FETCH_HEAD` octopus 展开、冲突合并不重写未变文件保留 mtime 与子集 `Auto-merging`（`TC-1976`）、`UntrackedDirectoryOverwrite` 保护及 `--quit`/多头失败 autostash stderr 对齐（`TC-1824`/`1825`/`1991`）。
+## Wave AF（2026-12-07，`CSN-13` / `#982`）
+
+- `MERGE_MSG`/`SQUASH_MSG` 输出 4 行 scissors 截断块并统一遵循 `core.commentChar`。

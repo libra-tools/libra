@@ -405,6 +405,56 @@ fn repack_matrix_r2_borrower_refusal_keeps_old_packs_and_loose() {
     assert_eq!(String::from_utf8_lossy(&kind.stdout).trim(), "commit");
 }
 
+/// M-REPACK R2 (deterministic interruption): after the new pack is durable but
+/// before deletion, both packs remain, `fsck` passes, and a rerun converges.
+#[test]
+fn repack_matrix_r2_interrupted_before_old_pack_delete_keeps_fsck_clean() {
+    let repo = repo_with_history();
+    assert_cli_success(
+        &run_libra_command(&["repack", "-a"], repo.path()),
+        "seed repack",
+    );
+    assert_eq!(pack_files(repo.path()).len(), 1);
+    fs::write(repo.path().join("later.txt"), "later\n").expect("write later");
+    assert_cli_success(
+        &run_libra_command(&["add", "later.txt"], repo.path()),
+        "add later",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "later", "--no-verify"], repo.path()),
+        "commit later",
+    );
+    let interrupted = run_libra_command_with_env(
+        &["repack", "-a", "-d"],
+        repo.path(),
+        &[("LIBRA_TEST_REPACK_AFTER_PUBLISH", "1")],
+    );
+    assert!(!interrupted.status.success(), "R2: injected failure");
+    assert!(
+        String::from_utf8_lossy(&interrupted.stderr).contains("test-injected repack interruption"),
+        "{}",
+        String::from_utf8_lossy(&interrupted.stderr)
+    );
+    assert_eq!(
+        pack_files(repo.path()).len(),
+        2,
+        "R2: old and new packs both survive the interruption"
+    );
+    assert_cli_success(
+        &run_libra_command(&["fsck"], repo.path()),
+        "R2: fsck after interruption",
+    );
+    assert_cli_success(
+        &run_libra_command(&["repack", "-a", "-d"], repo.path()),
+        "R2: retry converges",
+    );
+    assert_eq!(pack_files(repo.path()).len(), 1, "R2: one pack after retry");
+    assert_cli_success(
+        &run_libra_command(&["fsck"], repo.path()),
+        "R2: fsck after retry",
+    );
+}
+
 /// M-REPACK R2 (coverage side): an old pack holding an object the new pack
 /// does not contain is NEVER deleted — only fully-covered packs go, and the
 /// uncovered object stays readable.
@@ -894,5 +944,934 @@ fn gc_aggressive_forwards_enlarged_delta_window() {
         assert_cli_success(&output, "verify-pack after gc");
         let output = run_libra_command(&["log", "--oneline"], repo.path());
         assert_cli_success(&output, "log after gc");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// issues/674 I674-01: `repack -A` / `-Ad` unreachable object loosening
+// ---------------------------------------------------------------------------
+
+const I674_ORPHAN_PAYLOAD: &[u8] = b"i674 unreachable orphan payload\n";
+
+/// Build a repo with committed history plus an unreachable blob stored ONLY
+/// inside an old packfile (its loose file has been removed so `-Ad` must
+/// materialize it back to loose from the old pack).
+fn repo_with_packed_orphan_only() -> (tempfile::TempDir, String, PathBuf) {
+    let repo = repo_with_history();
+    let orphan_file = repo.path().join("orphan.txt");
+    fs::write(&orphan_file, I674_ORPHAN_PAYLOAD).expect("write orphan");
+    let hash_out = run_libra_command(&["hash-object", "-w", "orphan.txt"], repo.path());
+    assert_cli_success(&hash_out, "hash-object -w orphan.txt");
+    let orphan_oid = String::from_utf8_lossy(&hash_out.stdout).trim().to_string();
+    fs::remove_file(&orphan_file).expect("remove orphan worktree file");
+
+    let packed = run_libra_with_stdin(&["pack-objects"], repo.path(), orphan_oid.as_bytes());
+    assert!(
+        packed.status.success(),
+        "pack-objects orphan failed: {}",
+        String::from_utf8_lossy(&packed.stderr)
+    );
+    let old_pack = {
+        let packs = pack_files(repo.path());
+        assert_eq!(packs.len(), 1, "expected exactly one old orphan pack");
+        packs[0].clone()
+    };
+
+    // Remove the loose copy of the orphan so it lives ONLY inside `old_pack`.
+    let loose_orphan = repo
+        .path()
+        .join(".libra/objects")
+        .join(&orphan_oid[..2])
+        .join(&orphan_oid[2..]);
+    fs::remove_file(&loose_orphan).expect("remove loose orphan copy");
+    assert!(
+        !loose_orphan.exists(),
+        "orphan must not be loose before -Ad"
+    );
+
+    (repo, orphan_oid, old_pack)
+}
+
+fn read_loose_object(repo_path: &Path, oid: &str) -> (String, Vec<u8>) {
+    use std::io::Read as _;
+    let loose_path = repo_path
+        .join(".libra/objects")
+        .join(&oid[..2])
+        .join(&oid[2..]);
+    let compressed = fs::read(&loose_path).expect("read loose object file");
+    let mut decoder = flate2::read::ZlibDecoder::new(&compressed[..]);
+    let mut raw = Vec::new();
+    decoder.read_to_end(&mut raw).expect("inflate loose object");
+    let nul = raw
+        .iter()
+        .position(|&b| b == 0)
+        .expect("loose object header NUL");
+    let header = std::str::from_utf8(&raw[..nul]).expect("utf8 header");
+    let (obj_type, size_str) = header.split_once(' ').expect("type and size");
+    let payload = raw[nul + 1..].to_vec();
+    assert_eq!(
+        size_str.parse::<usize>().expect("size"),
+        payload.len(),
+        "loose header size matches payload length"
+    );
+    (obj_type.to_string(), payload)
+}
+
+fn scan_pack_chain_length_counts_for_oids(
+    pack_path: &Path,
+    idx_path: &Path,
+    target_oids: &std::collections::HashSet<ObjectHash>,
+) -> HashMap<usize, usize> {
+    let file = fs::File::open(pack_path).expect("open pack file");
+    let mut reader = io::BufReader::new(file);
+    let mut header = [0u8; 12];
+    reader.read_exact(&mut header).expect("read pack header");
+    assert_eq!(&header[..4], b"PACK", "pack magic");
+    let object_count = u32::from_be_bytes(header[8..12].try_into().expect("object count")) as usize;
+
+    let idx_bytes = fs::read(idx_path).expect("read pack index");
+    let idx = git_internal::internal::pack::pack_index::parse_idx_v2(&idx_bytes, HashKind::Sha1)
+        .expect("parse pack index v2");
+    let offset_by_hash: HashMap<ObjectHash, usize> = idx
+        .entries
+        .iter()
+        .map(|entry| (entry.hash, entry.offset as usize))
+        .collect();
+    let hash_by_offset: HashMap<usize, ObjectHash> = idx
+        .entries
+        .iter()
+        .map(|entry| (entry.offset as usize, entry.hash))
+        .collect();
+
+    let mut chain_by_offset: HashMap<usize, usize> = HashMap::new();
+    let mut counts: HashMap<usize, usize> = HashMap::new();
+    let mut offset = 12usize;
+    for _ in 0..object_count {
+        let entry_offset = offset;
+        let obj = Pack::decode_pack_object_with_kind(HashKind::Sha1, &mut reader, &mut offset)
+            .expect("decode pack entry")
+            .expect("object count matches entries");
+        let chain = if obj.is_delta_in_pack {
+            let base_chain = if let Some(base_offset) = obj.offset_delta() {
+                chain_by_offset.get(&base_offset).copied().unwrap_or(0)
+            } else if let Some(base_hash) = obj.hash_delta() {
+                offset_by_hash
+                    .get(&base_hash)
+                    .and_then(|base| chain_by_offset.get(base).copied())
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            base_chain + 1
+        } else {
+            0
+        };
+        chain_by_offset.insert(entry_offset, chain);
+        if chain > 0
+            && hash_by_offset
+                .get(&entry_offset)
+                .is_some_and(|h| target_oids.contains(h))
+        {
+            *counts.entry(chain).or_insert(0) += 1;
+        }
+    }
+    counts
+}
+
+fn t5003_corpus_blob_oids(repo_path: &Path) -> std::collections::HashSet<ObjectHash> {
+    ["HEAD:base", "HEAD:delta-1", "HEAD:delta-2"]
+        .iter()
+        .map(|spec| {
+            let out = run_libra_command(&["rev-parse", spec], repo_path);
+            assert_cli_success(&out, spec);
+            let hex = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            hex.parse::<ObjectHash>().expect("valid object hash")
+        })
+        .collect()
+}
+
+fn repo_with_t5003_delta_chain_corpus() -> tempfile::TempDir {
+    let repo = tempfile::TempDir::new().expect("tempdir");
+    assert_cli_success(
+        &run_libra_command(&["init", "--vault", "false"], repo.path()),
+        "init",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Test User"], repo.path()),
+        "user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "test@example.com"], repo.path()),
+        "user.email",
+    );
+
+    // Construct three large related blobs (base, delta-1, delta-2) with
+    // strictly decreasing similarity to the largest blob so PackEncoder forms
+    // a 2-step delta chain: chain length 1 = 1 object, chain length 2 = 1 object.
+    let mut base = String::new();
+    for i in 0..1024 {
+        base.push_str(&format!(
+            "base-block-{i:04}-payload-content-for-t5003-delta-chain\n"
+        ));
+    }
+    let mut delta1 = base.clone();
+    for i in 0..40 {
+        delta1.push_str(&format!(
+            "delta-one-extra-segment-{i:04}-appended-for-chain-1\n"
+        ));
+    }
+    let mut delta2 = delta1.clone();
+    for i in 0..40 {
+        delta2.push_str(&format!(
+            "delta-two-extra-segment-{i:04}-appended-for-chain-2\n"
+        ));
+    }
+
+    fs::write(repo.path().join("base"), &base).expect("write base");
+    fs::write(repo.path().join("delta-1"), &delta1).expect("write delta-1");
+    fs::write(repo.path().join("delta-2"), &delta2).expect("write delta-2");
+    assert_cli_success(
+        &run_libra_command(&["add", "base", "delta-1", "delta-2"], repo.path()),
+        "add t5003 corpus",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["commit", "-m", "t5003 delta corpus", "--no-verify"],
+            repo.path(),
+        ),
+        "commit t5003 corpus",
+    );
+    repo
+}
+
+#[test]
+fn repack_uppercase_all_selection_matches_lowercase_without_delete() {
+    let (repo_a, _, _) = repo_with_packed_orphan_only();
+    let (repo_upper, _, _) = repo_with_packed_orphan_only();
+
+    let out_a = run_libra_command(&["--json", "repack", "-a"], repo_a.path());
+    let out_upper = run_libra_command(&["--json", "repack", "-A"], repo_upper.path());
+    assert_cli_success(&out_a, "repack -a");
+    assert_cli_success(&out_upper, "repack -A");
+
+    let json_a: serde_json::Value =
+        serde_json::from_slice(&out_a.stdout).expect("parse repack -a json");
+    let json_upper: serde_json::Value =
+        serde_json::from_slice(&out_upper.stdout).expect("parse repack -A json");
+    assert_eq!(
+        json_upper["data"]["objects_packed"], json_a["data"]["objects_packed"],
+        "without -d, -A must select the same reachable object count as -a"
+    );
+    assert_eq!(
+        pack_files(repo_upper.path()).len(),
+        2,
+        "-A without -d keeps old pack"
+    );
+}
+
+#[test]
+fn repack_uppercase_all_delete_new_pack_durable_before_unlink() {
+    let (repo, _orphan_oid, old_pack) = repo_with_packed_orphan_only();
+    let interrupted = run_libra_command_with_env(
+        &["repack", "-Ad"],
+        repo.path(),
+        &[("LIBRA_TEST_REPACK_AFTER_PUBLISH", "1")],
+    );
+    assert!(
+        !interrupted.status.success(),
+        "injected after-publish interruption must fail before unlinking old pack"
+    );
+    let packs = pack_files(repo.path());
+    assert_eq!(
+        packs.len(),
+        2,
+        "new durable pack and old pack must both exist before unlink"
+    );
+    assert!(
+        old_pack.exists(),
+        "old pack must remain intact before deletion phase"
+    );
+    let new_pack = packs
+        .iter()
+        .find(|p| **p != old_pack)
+        .expect("new pack written");
+    let new_idx = new_pack.with_extension("idx");
+    assert!(
+        new_idx.exists(),
+        "new pack index must be durable before unlink"
+    );
+    let verify = run_libra_command(
+        &["verify-pack", new_idx.to_str().expect("utf8")],
+        repo.path(),
+    );
+    assert_cli_success(&verify, "new pack verifies before deletion phase");
+}
+
+#[test]
+fn repack_uppercase_all_delete_reachable_remains_readable() {
+    let (repo, _orphan_oid, _old_pack) = repo_with_packed_orphan_only();
+    let out = run_libra_command(&["repack", "-Ad"], repo.path());
+    assert_cli_success(&out, "repack -Ad");
+    let log = run_libra_command(&["log", "--oneline"], repo.path());
+    assert_cli_success(&log, "log after repack -Ad");
+    assert!(
+        !log.stdout.is_empty(),
+        "reachable commits must remain readable"
+    );
+    let fsck = run_libra_command(&["fsck"], repo.path());
+    assert_cli_success(&fsck, "fsck after repack -Ad");
+}
+
+#[test]
+fn repack_uppercase_all_delete_unreachable_loose_path_exists() {
+    let (repo, orphan_oid, _old_pack) = repo_with_packed_orphan_only();
+    let out = run_libra_command(&["repack", "-Ad"], repo.path());
+    assert_cli_success(&out, "repack -Ad");
+    assert!(
+        loose_object_exists(repo.path(), &orphan_oid),
+        "unreachable object {orphan_oid} must be materialized at its loose path"
+    );
+}
+
+#[test]
+fn repack_uppercase_all_delete_loose_oid_matches() {
+    let (repo, orphan_oid, _old_pack) = repo_with_packed_orphan_only();
+    let out = run_libra_command(&["repack", "-Ad"], repo.path());
+    assert_cli_success(&out, "repack -Ad");
+    let (obj_type, payload) = read_loose_object(repo.path(), &orphan_oid);
+    assert_eq!(obj_type, "blob");
+    let recomputed = ObjectHash::from_type_and_data_for_kind(
+        HashKind::Sha1,
+        git_internal::internal::object::types::ObjectType::Blob,
+        &payload,
+    )
+    .expect("recompute oid");
+    assert_eq!(
+        recomputed.to_string(),
+        orphan_oid,
+        "recomputed loose OID must match original"
+    );
+}
+
+#[test]
+fn repack_uppercase_all_delete_loose_type_matches() {
+    let (repo, orphan_oid, _old_pack) = repo_with_packed_orphan_only();
+    let out = run_libra_command(&["repack", "-Ad"], repo.path());
+    assert_cli_success(&out, "repack -Ad");
+    let (obj_type, _) = read_loose_object(repo.path(), &orphan_oid);
+    assert_eq!(
+        obj_type, "blob",
+        "loosened object type must match original blob type"
+    );
+}
+
+#[test]
+fn repack_uppercase_all_delete_loose_payload_matches() {
+    let (repo, orphan_oid, _old_pack) = repo_with_packed_orphan_only();
+    let out = run_libra_command(&["repack", "-Ad"], repo.path());
+    assert_cli_success(&out, "repack -Ad");
+    let (_, payload) = read_loose_object(repo.path(), &orphan_oid);
+    assert_eq!(
+        payload.as_slice(),
+        I674_ORPHAN_PAYLOAD,
+        "loosened object payload bytes must match original"
+    );
+}
+
+#[test]
+fn repack_uppercase_all_delete_removes_unkept_pack() {
+    let (repo, _orphan_oid, old_pack) = repo_with_packed_orphan_only();
+    let out = run_libra_command(&["repack", "-Ad"], repo.path());
+    assert_cli_success(&out, "repack -Ad");
+    assert!(
+        !old_pack.exists(),
+        "unkept old .pack must be removed after loosening unreachable objects"
+    );
+}
+
+#[test]
+fn repack_uppercase_all_delete_removes_unkept_idx() {
+    let (repo, _orphan_oid, old_pack) = repo_with_packed_orphan_only();
+    let old_idx = old_pack.with_extension("idx");
+    assert!(old_idx.exists(), "old .idx exists before repack -Ad");
+    let out = run_libra_command(&["repack", "-Ad"], repo.path());
+    assert_cli_success(&out, "repack -Ad");
+    assert!(
+        !old_idx.exists(),
+        "unkept old .idx must be removed after loosening unreachable objects"
+    );
+}
+
+#[test]
+fn repack_uppercase_all_delete_keep_pack_retained() {
+    let (repo, _orphan_oid, old_pack) = repo_with_packed_orphan_only();
+    let keep_file = old_pack.with_extension("keep");
+    fs::write(&keep_file, "pinned\n").expect("write .keep sentinel");
+    let out = run_libra_command(&["repack", "-Ad"], repo.path());
+    assert_cli_success(&out, "repack -Ad with .keep");
+    assert!(old_pack.exists(), ".keep pack must be retained under -Ad");
+    assert!(
+        old_pack.with_extension("idx").exists(),
+        ".keep pack index must be retained under -Ad"
+    );
+}
+
+#[test]
+fn repack_uppercase_all_delete_materialize_failure_exits_nonzero() {
+    let (repo, _orphan_oid, _old_pack) = repo_with_packed_orphan_only();
+    let out = run_libra_command_with_env(
+        &["repack", "-Ad"],
+        repo.path(),
+        &[("LIBRA_TEST_REPACK_FAIL_LOOSEN", "1")],
+    );
+    assert!(
+        !out.status.success(),
+        "loose materialization failure under -Ad must exit non-zero"
+    );
+}
+
+#[test]
+fn repack_uppercase_all_delete_materialize_failure_keeps_pack() {
+    let (repo, _orphan_oid, old_pack) = repo_with_packed_orphan_only();
+    let out = run_libra_command_with_env(
+        &["repack", "-Ad"],
+        repo.path(),
+        &[("LIBRA_TEST_REPACK_FAIL_LOOSEN", "1")],
+    );
+    assert!(!out.status.success());
+    assert!(
+        old_pack.exists(),
+        "old .pack must be preserved when loose materialization fails"
+    );
+}
+
+#[test]
+fn repack_uppercase_all_delete_materialize_failure_keeps_idx() {
+    let (repo, _orphan_oid, old_pack) = repo_with_packed_orphan_only();
+    let old_idx = old_pack.with_extension("idx");
+    let out = run_libra_command_with_env(
+        &["repack", "-Ad"],
+        repo.path(),
+        &[("LIBRA_TEST_REPACK_FAIL_LOOSEN", "1")],
+    );
+    assert!(!out.status.success());
+    assert!(
+        old_idx.exists(),
+        "old .idx must be preserved when loose materialization fails"
+    );
+}
+
+#[test]
+fn repack_uppercase_all_delete_borrower_returns_lbr_conflict_002() {
+    let (base, _orphan_oid, _old_pack) = repo_with_packed_orphan_only();
+    let dest = tempdir().expect("borrower parent");
+    let borrower_path = dest.path().join("borrower");
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "clone",
+                "--shared",
+                base.path().to_str().expect("base path"),
+                borrower_path.to_str().expect("borrower path"),
+            ],
+            dest.path(),
+        ),
+        "clone --shared",
+    );
+
+    let out = run_libra_command(&["repack", "-Ad"], base.path());
+    assert!(
+        !out.status.success(),
+        "repack -Ad must refuse with live borrower"
+    );
+    let diag = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        diag.contains("LBR-CONFLICT-002"),
+        "live borrower refusal must emit LBR-CONFLICT-002, got:\n{diag}"
+    );
+}
+
+#[test]
+fn repack_uppercase_all_delete_borrower_keeps_pack() {
+    let (base, _orphan_oid, old_pack) = repo_with_packed_orphan_only();
+    let dest = tempdir().expect("borrower parent");
+    let borrower_path = dest.path().join("borrower");
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "clone",
+                "--shared",
+                base.path().to_str().expect("base path"),
+                borrower_path.to_str().expect("borrower path"),
+            ],
+            dest.path(),
+        ),
+        "clone --shared",
+    );
+
+    let out = run_libra_command(&["repack", "-Ad"], base.path());
+    assert!(!out.status.success());
+    assert!(
+        old_pack.exists(),
+        "old .pack must remain intact after live borrower refusal"
+    );
+    assert!(
+        old_pack.with_extension("idx").exists(),
+        "old .idx must remain intact after live borrower refusal"
+    );
+}
+
+#[test]
+fn repack_t5003_chain_length_one_object() {
+    let repo = repo_with_t5003_delta_chain_corpus();
+    let corpus_oids = t5003_corpus_blob_oids(repo.path());
+    let out = run_libra_command(&["repack", "-Ad", "--window=10"], repo.path());
+    assert_cli_success(&out, "repack -Ad on t5003 corpus");
+    let packs = pack_files(repo.path());
+    assert_eq!(packs.len(), 1, "repack -Ad writes one consolidated pack");
+    let counts = scan_pack_chain_length_counts_for_oids(
+        &packs[0],
+        &packs[0].with_extension("idx"),
+        &corpus_oids,
+    );
+    assert_eq!(
+        counts.get(&1).copied().unwrap_or(0),
+        1,
+        "expected chain length = 1: 1 object, got counts: {counts:?}"
+    );
+}
+
+#[test]
+fn repack_t5003_chain_length_two_objects() {
+    let repo = repo_with_t5003_delta_chain_corpus();
+    let corpus_oids = t5003_corpus_blob_oids(repo.path());
+    let out = run_libra_command(&["repack", "-Ad", "--window=10"], repo.path());
+    assert_cli_success(&out, "repack -Ad on t5003 corpus");
+    let packs = pack_files(repo.path());
+    assert_eq!(packs.len(), 1, "repack -Ad writes one consolidated pack");
+    let counts = scan_pack_chain_length_counts_for_oids(
+        &packs[0],
+        &packs[0].with_extension("idx"),
+        &corpus_oids,
+    );
+    assert_eq!(
+        counts.get(&2).copied().unwrap_or(0),
+        1,
+        "expected chain length = 2: 1 object, got counts: {counts:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// PLM-08 (#674): `repack --cruft` (`.mtimes`), `--cruft-expiration`, and
+// `-b`/`--write-bitmap-index` (`.bitmap`) — TC-0129, TC-3010, TC-3471.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn plm08_repack_cruft_quiet_writes_valid_mtimes_and_expires_unreachable() {
+    let repo = repo_with_history();
+    let p = repo.path();
+
+    // Create an unreachable loose blob.
+    let orphan_out =
+        run_libra_with_stdin(&["hash-object", "-w", "--stdin"], p, b"cruft orphan 1\n");
+    assert_cli_success(&orphan_out, "hash-object orphan");
+    let orphan_oid = String::from_utf8_lossy(&orphan_out.stdout)
+        .trim()
+        .to_string();
+    assert!(loose_object_exists(p, &orphan_oid));
+
+    // TC-3010: `repack --cruft -d --quiet` produces zero stdout and zero stderr.
+    let repack = run_libra_command(&["repack", "--cruft", "-d", "--quiet"], p);
+    assert_cli_success(&repack, "repack --cruft -d --quiet");
+    assert!(
+        repack.stdout.is_empty(),
+        "repack --cruft --quiet must emit zero stdout, got: {}",
+        String::from_utf8_lossy(&repack.stdout)
+    );
+    assert!(
+        repack.stderr.is_empty(),
+        "repack --cruft --quiet must emit zero stderr, got: {}",
+        String::from_utf8_lossy(&repack.stderr)
+    );
+
+    // Loose objects were pruned, including the unreachable blob (now in cruft pack).
+    assert!(
+        loose_object_ids(p).is_empty(),
+        "repack --cruft -d must prune loose objects covered by reachable/cruft packs"
+    );
+
+    let packs = pack_files(p);
+    assert_eq!(
+        packs.len(),
+        2,
+        "expected 1 reachable pack + 1 cruft pack, got: {packs:?}"
+    );
+    let mtimes_files: Vec<_> = packs
+        .iter()
+        .map(|pk| pk.with_extension("mtimes"))
+        .filter(|m| m.exists())
+        .collect();
+    assert_eq!(
+        mtimes_files.len(),
+        1,
+        "exactly one cruft pack must have a .mtimes sidecar"
+    );
+
+    // Verify exact Git `.mtimes` v1 binary header, length, and checksums.
+    let mtimes_path = &mtimes_files[0];
+    let idx_path = mtimes_path.with_extension("idx");
+    let raw = fs::read(mtimes_path).expect("read .mtimes");
+    assert_eq!(&raw[0..4], b"MTME", ".mtimes magic must be MTME");
+    assert_eq!(
+        u32::from_be_bytes(raw[4..8].try_into().unwrap()),
+        1,
+        ".mtimes version must be 1"
+    );
+    assert_eq!(
+        u32::from_be_bytes(raw[8..12].try_into().unwrap()),
+        1,
+        ".mtimes hash_id must be 1 for SHA-1"
+    );
+    // 1 unreachable object => 12 header + 4 mtime + 20 pack checksum + 20 file checksum = 56 bytes.
+    assert_eq!(
+        raw.len(),
+        56,
+        "single-object SHA-1 .mtimes must be 56 bytes"
+    );
+
+    let parsed =
+        libra::internal::pack_writer::read_mtimes_file(mtimes_path, &idx_path, HashKind::Sha1)
+            .expect("read_mtimes_file must validate checksums and parse mtimes");
+    let orphan_hash: ObjectHash = orphan_oid.parse().expect("parse orphan oid");
+    assert!(
+        parsed.contains_key(&orphan_hash),
+        "cruft .mtimes must contain the unreachable orphan OID"
+    );
+
+    // Unreachable blob remains readable from the cruft pack, and fsck passes.
+    let cat = run_libra_command(&["cat-file", "-p", &orphan_oid], p);
+    assert_cli_success(&cat, "cat-file orphan from cruft pack");
+    assert_eq!(cat.stdout, b"cruft orphan 1\n");
+    assert_cli_success(&run_libra_command(&["fsck"], p), "fsck with cruft pack");
+
+    // `--cruft-expiration=now` expires the unreachable object and removes the cruft pack + `.mtimes`.
+    let expire = run_libra_command(
+        &[
+            "repack",
+            "--cruft",
+            "-d",
+            "--cruft-expiration=now",
+            "--quiet",
+        ],
+        p,
+    );
+    assert_cli_success(&expire, "repack --cruft -d --cruft-expiration=now");
+    assert_eq!(
+        pack_files(p).len(),
+        1,
+        "expired cruft pack must be deleted, leaving only the reachable pack"
+    );
+    assert!(
+        !mtimes_path.exists(),
+        "stale .mtimes sidecar must be removed when cruft pack is expired"
+    );
+    let cat_after = run_libra_command(&["cat-file", "-p", &orphan_oid], p);
+    assert!(
+        !cat_after.status.success(),
+        "expired unreachable object must no longer exist"
+    );
+
+    // `-A --cruft` is rejected with exit 128 matching Git.
+    let conflict = run_libra_command(&["repack", "-A", "--cruft"], p);
+    assert_eq!(
+        conflict.status.code(),
+        Some(128),
+        "-A --cruft must exit 128, stderr: {}",
+        String::from_utf8_lossy(&conflict.stderr)
+    );
+}
+
+#[test]
+fn plm08_repack_write_bitmap_index_verifies_with_git_test_bitmap() {
+    let repo = repo_with_history();
+    let p = repo.path();
+    assert_cli_success(
+        &run_libra_command(&["branch", "topic"], p),
+        "create branch topic",
+    );
+    assert_cli_success(
+        &run_libra_command(&["tag", "-a", "v1.0", "-m", "release v1.0"], p),
+        "create annotated tag",
+    );
+
+    // Incremental `-b` without `-a`/`-A`/`--cruft` fails with exit 128.
+    let inc = run_libra_command(&["repack", "-b"], p);
+    assert_eq!(
+        inc.status.code(),
+        Some(128),
+        "repack -b without -a/-A/--cruft must exit 128, stderr: {}",
+        String::from_utf8_lossy(&inc.stderr)
+    );
+
+    // TC-3471: `repack -adb` writes a valid `.bitmap` index.
+    let out = run_libra_command(&["repack", "-adb"], p);
+    assert_cli_success(&out, "repack -adb");
+
+    let packs = pack_files(p);
+    assert_eq!(packs.len(), 1, "repack -adb leaves one consolidated pack");
+    let pack = &packs[0];
+    let idx = pack.with_extension("idx");
+    let bitmap = pack.with_extension("bitmap");
+    assert!(idx.exists(), "repack -adb must write an .idx file");
+    assert!(bitmap.exists(), "repack -adb must write a .bitmap file");
+
+    let bm_bytes = fs::read(&bitmap).expect("read .bitmap");
+    let parsed = libra_core::internal::pack_bitmap::parse_pack_bitmap(&bm_bytes, HashKind::Sha1)
+        .expect("parse_pack_bitmap must validate header, EWAH bitmaps, and checksum");
+    assert_eq!(parsed.version, 1);
+    assert_eq!(
+        parsed.flags,
+        libra_core::internal::pack_bitmap::BITMAP_OPT_FULL_DAG
+    );
+    assert!(
+        !parsed.commit_bitmaps.is_empty(),
+        "bitmap must contain commit reachability bitmaps"
+    );
+    assert!(
+        parsed.tags_type.count_ones() >= 1,
+        "annotated tag object must appear in tags type bitmap"
+    );
+
+    // Verify with real `/usr/bin/git rev-list --use-bitmap-index --test-bitmap HEAD`
+    // in an isolated temp git repo populated with Libra's generated pack/idx/bitmap.
+    if Path::new("/usr/bin/git").exists() {
+        let head_out = run_libra_command(&["rev-parse", "HEAD"], p);
+        assert_cli_success(&head_out, "rev-parse HEAD");
+        let head_oid = String::from_utf8_lossy(&head_out.stdout).trim().to_string();
+
+        let git_dir = tempdir().expect("git verify tempdir");
+        let init = std::process::Command::new("/usr/bin/git")
+            .args(["init", "-q", "--bare"])
+            .current_dir(git_dir.path())
+            .output()
+            .expect("spawn git init");
+        assert!(init.status.success(), "git init --bare");
+
+        let git_pack_dir = git_dir.path().join("objects").join("pack");
+        for ext in ["pack", "idx", "bitmap"] {
+            let src = pack.with_extension(ext);
+            let dst = git_pack_dir.join(src.file_name().expect("file name"));
+            fs::copy(&src, &dst).expect("copy pack artifact to temp git repo");
+        }
+        fs::write(
+            git_dir.path().join("refs/heads/main"),
+            format!("{head_oid}\n"),
+        )
+        .expect("write refs/heads/main");
+        fs::write(git_dir.path().join("HEAD"), "ref: refs/heads/main\n").expect("write HEAD");
+
+        let test_bm = std::process::Command::new("/usr/bin/git")
+            .args(["rev-list", "--use-bitmap-index", "--test-bitmap", "HEAD"])
+            .current_dir(git_dir.path())
+            .output()
+            .expect("spawn git rev-list --test-bitmap");
+        assert!(
+            test_bm.status.success(),
+            "git rev-list --use-bitmap-index --test-bitmap HEAD failed!\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&test_bm.stdout),
+            String::from_utf8_lossy(&test_bm.stderr)
+        );
+    }
+}
+
+#[test]
+fn plm08_repack_cruft_and_bitmap_sha256() {
+    let repo = tempdir().expect("tempdir");
+    let p = repo.path();
+    assert_cli_success(
+        &run_libra_command(&["init", "--object-format=sha256", "--vault", "false"], p),
+        "init sha256",
+    );
+    configure_identity_via_cli(p);
+    fs::write(p.join("a.txt"), "sha256 content\n").expect("write a.txt");
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], p), "add");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "sha256 commit", "--no-verify"], p),
+        "commit",
+    );
+    let orphan = run_libra_with_stdin(&["hash-object", "-w", "--stdin"], p, b"sha256 orphan\n");
+    assert_cli_success(&orphan, "hash-object sha256 orphan");
+
+    let out = run_libra_command(&["repack", "--cruft", "-d", "-b", "--quiet"], p);
+    assert_cli_success(&out, "repack --cruft -d -b on sha256");
+    assert!(out.stdout.is_empty() && out.stderr.is_empty());
+
+    let packs = pack_files(p);
+    assert_eq!(packs.len(), 2, "expected reachable + cruft pack in sha256");
+    let mtimes: Vec<_> = packs
+        .iter()
+        .map(|pk| pk.with_extension("mtimes"))
+        .filter(|m| m.exists())
+        .collect();
+    let bitmaps: Vec<_> = packs
+        .iter()
+        .map(|pk| pk.with_extension("bitmap"))
+        .filter(|b| b.exists())
+        .collect();
+    assert_eq!(mtimes.len(), 1, "one .mtimes for cruft pack");
+    assert_eq!(bitmaps.len(), 1, "one .bitmap for reachable pack");
+
+    let mtimes_raw = fs::read(&mtimes[0]).expect("read sha256 .mtimes");
+    assert_eq!(
+        u32::from_be_bytes(mtimes_raw[8..12].try_into().unwrap()),
+        2,
+        "SHA-256 .mtimes hash_id must be 2"
+    );
+    // 12 + 4 + 32 + 32 = 80 bytes
+    assert_eq!(mtimes_raw.len(), 80);
+    libra::internal::pack_writer::read_mtimes_file(
+        &mtimes[0],
+        &mtimes[0].with_extension("idx"),
+        HashKind::Sha256,
+    )
+    .expect("sha256 .mtimes validates");
+
+    let bm_raw = fs::read(&bitmaps[0]).expect("read sha256 .bitmap");
+    let parsed_bm = libra_core::internal::pack_bitmap::parse_pack_bitmap(&bm_raw, HashKind::Sha256)
+        .expect("sha256 .bitmap validates");
+    assert!(!parsed_bm.commit_bitmaps.is_empty());
+}
+
+#[test]
+fn plm08_tc0129_repack_ad_verify_pack_and_big_file_archive_zip() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+    let big_content = "line of content for tc0129 bigFileThreshold test\n".repeat(100);
+    fs::write(p.join("big.txt"), &big_content).expect("write big.txt");
+    assert_cli_success(&run_libra_command(&["add", "big.txt"], p), "add big.txt");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "add big file", "--no-verify"], p),
+        "commit big.txt",
+    );
+
+    let repack = run_libra_command(&["repack", "-Ad"], p);
+    assert_cli_success(&repack, "repack -Ad");
+    let packs = pack_files(p);
+    assert_eq!(packs.len(), 1);
+    let idx = packs[0].with_extension("idx");
+    let verify = run_libra_command(&["verify-pack", "-v", idx.to_str().unwrap()], p);
+    assert_cli_success(&verify, "verify-pack -v");
+
+    let archive = run_libra_command(
+        &[
+            "-c",
+            "core.bigFileThreshold=1k",
+            "archive",
+            "--format=zip",
+            "HEAD",
+        ],
+        p,
+    );
+    assert_cli_success(&archive, "archive --format=zip with bigFileThreshold=1k");
+    assert!(
+        archive.stdout.starts_with(b"PK\x03\x04"),
+        "zip archive must start with PK\\x03\\x04"
+    );
+}
+
+#[test]
+fn gic02_tc3424_repack_write_bitmaps_config() {
+    let bitmap_files = |repo: &Path| -> Vec<std::path::PathBuf> {
+        let pack_dir = repo.join(".libra").join("objects").join("pack");
+        let Ok(entries) = fs::read_dir(&pack_dir) else {
+            return Vec::new();
+        };
+        entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|ext| ext == "bitmap"))
+            .collect()
+    };
+
+    // 1. `-c repack.writebitmaps=true repack -a -d` generates a `.bitmap` file.
+    {
+        let repo = repo_with_history();
+        let p = repo.path();
+        let out = run_libra_command(&["-c", "repack.writebitmaps=true", "repack", "-a", "-d"], p);
+        assert_cli_success(&out, "-c repack.writebitmaps=true repack -a -d");
+        assert_eq!(
+            bitmap_files(p).len(),
+            1,
+            "repack.writebitmaps=true with -a -d must write a .bitmap file"
+        );
+    }
+
+    // 2. `-c repack.writebitmaps=false repack -a -d` omits `.bitmap`, while `-b` overrides it.
+    {
+        let repo = repo_with_history();
+        let p = repo.path();
+        let out = run_libra_command(
+            &["-c", "repack.writebitmaps=false", "repack", "-a", "-d"],
+            p,
+        );
+        assert_cli_success(&out, "-c repack.writebitmaps=false repack -a -d");
+        assert!(
+            bitmap_files(p).is_empty(),
+            "repack.writebitmaps=false must not write a .bitmap file"
+        );
+
+        let override_out = run_libra_command(
+            &[
+                "-c",
+                "repack.writebitmaps=false",
+                "repack",
+                "-a",
+                "-d",
+                "-b",
+            ],
+            p,
+        );
+        assert_cli_success(&override_out, "-b overrides repack.writebitmaps=false");
+        assert_eq!(
+            bitmap_files(p).len(),
+            1,
+            "explicit -b must override repack.writebitmaps=false"
+        );
+    }
+
+    // 3. Incremental repack with `repack.writebitmaps=true` fails closed (exit 128), matching Git.
+    {
+        let repo = repo_with_history();
+        let p = repo.path();
+        let out = run_libra_command(&["-c", "repack.writebitmaps=true", "repack"], p);
+        assert_eq!(
+            out.status.code(),
+            Some(128),
+            "incremental repack with repack.writebitmaps=true must fail with exit 128; stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("Incremental repacks are incompatible with bitmap indexes"),
+            "unexpected stderr: {stderr}"
+        );
+    }
+
+    // 4. Malformed boolean fails closed.
+    {
+        let repo = repo_with_history();
+        let p = repo.path();
+        let out = run_libra_command(
+            &["-c", "repack.writebitmaps=maybe", "repack", "-a", "-d"],
+            p,
+        );
+        assert!(
+            !out.status.success(),
+            "malformed repack.writebitmaps must fail closed"
+        );
     }
 }

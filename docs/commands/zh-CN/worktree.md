@@ -49,7 +49,7 @@ libra worktree doctor [<workspace-id>] [--limit <n>] [--cursor <cursor>]
 
 | 参数 / 标志 | 说明 |
 |-------------|------|
-| `<NAME>` | 稳定的 worktree 名称。默认在共享存储下创建 `.libra/worktree/linked/<NAME>`。 |
+| `<NAME>` | 稳定的 worktree 名称（或路径形态的目标如 `../other-wt`、`./wt`、`sub/wt`、`/abs/path/wt`）。裸单段名称默认在共享存储下创建 `.libra/worktree/linked/<NAME>`；路径形态参数自动从末段推导注册名称并在该路径创建 worktree（不得与 `--path` 同时指定）。 |
 | `[TARGET]` | 可选 branch 或 commit-ish。已有分支附着检出；任一 worktree 已检出该分支时拒绝。其他 commit-ish 创建分离 HEAD。未知目标在创建前拒绝；不支持远程分支猜测和 `--track`/`--no-track`。 |
 | `--path <PATH>` | 完整外部目标路径，可绝对或相对调用者当前目录。标准构建中除非使用 `--force`，否则必须不存在或为空目录；不能是符号链接，共享存储内只允许该名称自身的托管默认路径。它不是需要再拼接名称的父目录。 |
 | `-d, --detach` | 即使 `TARGET` 是分支，也使用分离 HEAD。 |
@@ -92,6 +92,8 @@ FUSE 与普通 worktree 不能占用同一名称。FUSE registry 使用 `{ "sche
 libra worktree add overlay --fuse
 libra worktree umount /repo/.libra/worktree/fuse/overlay/workspace
 ```
+
+对于大型 Rust 构建负载，请将 Cargo 构建目录重定向至按工作树隔离的宿主机目录（`CARGO_BUILD_BUILD_DIR` + `CARGO_TARGET_DIR`），并按需配合外部编译器缓存使用；详见[在 FUSE 工作树中构建 Rust 项目](#在-fuse-工作树中构建-rust-项目)与 [`docs/development/fuse-worktree-cache-stance.md`](../../development/fuse-worktree-cache-stance.md)。
 
 ### 子命令：`list`
 
@@ -279,14 +281,14 @@ libra --machine worktree prune
 
 用 `libra worktree add <NAME>` 重新挂接命名条目；对已分离的无名条目，使用 `libra worktree add <NAME> --path <注册路径>` 命名并重新挂接。命令会验证目录身份和共享存储指针，不执行 checkout，也不覆盖暂存或未暂存工作。此时不能提供 `TARGET`、`-b`、`--detach`；对命名条目指定 `--path` 时，必须等于原保存路径。
 
-用 `--delete-dir` 完成删除。删除前检查未提交更改，并验证目录仍属于注册的 worktree；标准构建中的 `--force` 可绕过未提交更改检查，**`--delete-dir --force` 会删除未提交的修改**。替换目录、符号链接或无效身份均拒绝。只有确定缺失的路径才算不存在，检查错误不授权删除。删除目录后再清理 scoped 状态；清理失败会保留 `tombstone` 条目和名称，由 `libra worktree repair --confirm` 重试。仅当清理完成才释放名称。主工作树、已锁定或有进行中 sequencer 的 worktree 不能移除。
+用 `--delete-dir` 完成删除。删除前检查未提交更改，并验证目录仍属于注册的 worktree；标准构建中的 `--force` 可绕过未提交更改检查，**`--delete-dir --force` 会删除未提交的修改**。替换目录、符号链接或无效身份均拒绝。只有确定缺失的路径才算不存在，检查错误不授权删除。删除目录后再清理 scoped 状态；清理失败会保留 `tombstone` 条目和名称，由 `libra worktree repair --confirm` 重试。仅当清理完成才释放名称。主工作树与有进行中 sequencer 的 worktree 不能移除；已锁定 worktree 需要 `-f -f`（双重 force）。
 
 | 参数 / 标志 | 说明 |
 |-------------|------|
 | `<NAME>` | 注册名称；与 `--path` 互斥。 |
 | `--path <PATH>` | 按实际路径选择已有 worktree。 |
 | `--delete-dir` | 删除通过身份验证的目录和 scoped 状态，再释放注册及名称；未使用 `--force` 时 worktree 必须干净。 |
-| `-f, --force` | 仅标准构建支持：绕过未提交修改检查。与 `--delete-dir` 同用会删除未保存工作；`worktree-fuse` 构建中不提供。 |
+| `-f, --force` | 仅标准构建支持：绕过未提交修改检查；重复 `-f -f` 可移除已锁定 worktree。与 `--delete-dir` 同用会删除未保存工作；`worktree-fuse` 构建中不提供。 |
 
 ```bash
 # 保留文件、暂存状态和名称
@@ -698,3 +700,28 @@ Git 的 `git worktree lock` 也支持 `--reason`，Libra 保留了这一点。�
 | `LBR-WORKTREE-002` | `worktree doctor` 无法读取某个 scope（registry 无法解析、记录不可读、仓库身份缺失），拒绝给出残缺诊断 |
 
 支持统一 worktree 目录的版本首次打开仓库时，会写入 `2026101902` worktree 布局能力标记。此后 Libra 0.30.66 及更早版本会拒绝该仓库中的所有命令，包括与 worktree 无关的命令。已发布二进制在 Linux 上始于 v0.30.67、macOS/Windows 上始于 v0.30.68 支持此标记，但标记本身不能保证中间版本可安全管理命名 worktree。v0.30.85 对 registry 的任何写入都会使用 schema 4，即使没有命名条目。此后请使用 v0.30.85 或包含其 registry 与身份安全修复的后续发行版执行 worktree 命令；较早的 v0.31.0 不含这些修复。现有 worktree 目录不会移动。
+
+## Git 路径优先兼容（默认路径形态 `add` 与 `--git-compat`）
+
+不带 `--git-compat` 的路径形态调用 `libra worktree add ../other-wt [target]`（首位置参数含 `/` 或 `\`，或为 `.`/`..`）现已默认接受：Libra 自动从路径末段推导注册名，在该目标目录创建 linked worktree 并检出 `[target]`。裸单段名称（如 `libra worktree add my-wt [target]`）继续使用托管默认路径 `.libra/worktree/linked/<NAME>`。
+
+`--git-compat` 继续保留以向后兼容（例如将裸单段路径 `libra worktree add --git-compat other-wt other` 路由到 `./other-wt`）。路径形态参数或 `--git-compat` 与 `--path` 冲突（`LBR-CLI-002`）、不可推导或非法路径（`../`、`..`、`.`、`/`）及非法推导名（`LBR-CLI-003`）、以及 `--git-compat` 与 `--fuse` 组合，均在打开仓库数据库、应用迁移、创建 `worktrees.lock` 或挂载 FUSE 之前以退出码 `129` fail-closed 拒绝。
+
+## 在 FUSE 工作树中构建 Rust 项目
+
+依据 [`docs/development/fuse-worktree-cache-stance.md`](../../development/fuse-worktree-cache-stance.md) 记录的首方 `N = 8` A/B/C 实测与技术审计（`BAT-03` / `#1069`，最终裁定 **`NO-GO`**），Libra **不会**内建 Rust 构建产物缓存层、bind-mount 垫片或默认 `RUSTC_WRAPPER`（`libra cache` 仍严格仅负责 S3/R2 大对象 LRU 缓存）。
+
+在自编译启用 `worktree-fuse` 的 FUSE 工作树中构建 Rust 工作区时，请为每个工作树显式指定独立的宿主机 Cargo 构建与目标目录（Cargo `>= 1.91` 已稳定支持），避免将构建产物写入 FUSE `upper/` 覆盖层：
+
+```bash
+export CARGO_BUILD_BUILD_DIR="$HOME/.cache/cargo-worktrees/my-wt/build"
+export CARGO_TARGET_DIR="$HOME/.cache/cargo-worktrees/my-wt/target"
+cargo test
+```
+
+- **消除 FUSE `upper/target` 膨胀**：将 `CARGO_BUILD_BUILD_DIR` 与 `CARGO_TARGET_DIR` 指向宿主机文件系统后，FUSE `upper/target` 占用降至 `0` 字节并避开用户态 FUSE I/O 开销（在 `N = 8` 并发 FUSE 工作树下冷构建 p95 提升 `+26.18%`、热构建 p95 提升 `+27.90%`）。
+- **按工作树私有隔离**：为每个并发工作树分配独立宿主机目录，可避免稳定版 Cargo 的粗粒度 target 目录锁争用，并确保在一个工作树执行 `cargo clean` 不会影响其它工作树。
+- **配合外部编译器缓存**：大型多工作树 Rust 负载可自行通过 `RUSTC_WRAPPER` 配合 `sccache`、`kache` 等外部编译器缓存；Libra 始终不改写 `RUSTC_WRAPPER` 与 `RUSTC_WORKSPACE_WRAPPER`。
+- **硬编码 `./target` 脚本注意**：直接硬编码 `./target/...` 而不读取 `CARGO_TARGET_DIR` 的脚本会绕过环境变量重定向并继续写入 FUSE 覆盖层，建议改为读取 `CARGO_TARGET_DIR`。
+
+完整 A/B/C 测量数据、Cargo/FUSE 能力矩阵、护栏与决策树请见 [`docs/development/fuse-worktree-cache-stance.md`](../../development/fuse-worktree-cache-stance.md)。

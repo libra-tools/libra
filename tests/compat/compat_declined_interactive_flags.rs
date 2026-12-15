@@ -156,34 +156,61 @@ fn help_does_not_advertise_declined_flags() {
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
-        if command != "add" && command != "reset" {
+        if command != "add" && command != "reset" && command != "checkout" {
             assert!(
                 !text.contains("--auto-advance"),
                 "{command} --help must not advertise --auto-advance"
             );
         }
-        if command != "stash" && command != "add" && command != "reset" {
+        if command != "stash"
+            && command != "add"
+            && command != "commit"
+            && command != "reset"
+            && command != "restore"
+            && command != "checkout"
+        {
             assert!(
                 !text.contains("--patch") && !text.contains(" -p,"),
                 "{command} --help must not advertise -p/--patch: {text}"
             );
         }
         // HF-24 / ADR-HF-19 §7: rebase -i/--interactive is a public surface.
-        // add -i remains declined (D15). --rebase-merges stays declined (D16).
-        if command != "rebase" {
-            assert!(
-                !text.contains("--interactive") && !text.contains(" -i,"),
-                "{command} --help must not advertise -i/--interactive"
-            );
-        } else {
+        // SAA-08: rebase -r/--rebase-merges is now supported.
+        // CS-15a: commit -i/--include is Git's partial-commit include flag (not
+        // --interactive). add -i remains declined (D15).
+        if command == "rebase" {
             assert!(
                 text.contains("--interactive") && text.contains(" -i,"),
                 "rebase --help must advertise -i/--interactive after HF-24"
             );
+            assert!(
+                text.contains("--rebase-merges") && text.contains(" -r,"),
+                "rebase --help must advertise -r/--rebase-merges after SAA-08"
+            );
+        } else if command == "commit" {
+            assert!(
+                text.contains("--interactive") && !text.contains("-i, --interactive"),
+                "commit --help must advertise --interactive without stealing -i after CS-09"
+            );
+            assert!(
+                text.contains("-i, --include"),
+                "commit --help must advertise -i, --include after CS-15a"
+            );
+            assert!(
+                text.contains("-p, --patch"),
+                "commit --help must advertise -p, --patch after CS-15b"
+            );
+        } else {
+            assert!(
+                !text.contains("--interactive") && !text.contains(" -i,"),
+                "{command} --help must not advertise -i/--interactive"
+            );
         }
-        assert!(
-            !text.contains("--rebase-merges"),
-            "{command} --help must not advertise --rebase-merges"
-        );
+        if command != "rebase" {
+            assert!(
+                !text.contains("--rebase-merges"),
+                "{command} --help must not advertise --rebase-merges"
+            );
+        }
     }
 }

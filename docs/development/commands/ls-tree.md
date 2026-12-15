@@ -19,6 +19,8 @@ Without -r or -d, a single directory path without a trailing slash lists the dir
 
 In JSON output, a format string does not add a size field.
 
+In ls-tree, colons inside a ^{/pattern} search are not path separators, and a ^{/pattern} search that matches no commit fails instead of resolving to a different commit.
+
 普通 `%(objectsize)` 输出十进制字节数；padded 原子右对齐到至少七列，大数不截断。tree/gitlink 使用 `-`（padded 时同样补空格）。未知原子按字面保留。人类格式仅在包含这两个完整大小原子时读取 blob；缺失对象报 `LBR-IO-001`。JSON 仅在 `-l` 时读取并输出大小，格式字符串不触发读取。
 
 ## 设计方案
@@ -70,7 +72,7 @@ flowchart TD
 | 类别 | 未完成项 | 当前处理 |
 |---|---|---|
 | ✅ 已实现 | 自定义格式 `--format=<FORMAT>` | 支持 `%(objectmode)`/`%(objecttype)`/`%(objectname)`/`%(objectsize)`/`%(objectsize:padded)`/`%(path)` 原子与 `%x09`/`%x0a` 转义；未知原子按字面保留（宽松）。与 `--name-only`/`--name-status`/`--object-only`/`-l` 互斥。带单元测试。 |
-| ✅ 已实现 | REV:path syntax | `REV:path` 解析 REV 的根树后导航到 `path` 处的子树（`resolve_treeish_to_tree` 在首个 `:` 处切分，复用 `find_tree_entry` 逐组件下行；空 path（`REV:`）列出根树）。目标必须是树，blob path 报 `not a tree object`（`LBR-CLI-003`/CliInvalidTarget），缺失 path 报 path-not-found。带集成测试（`test_ls_tree_rev_path_navigates_into_subtree`、`ls_tree_rev_path_blob_target_errors_as_not_a_tree`）。 |
+| ✅ 已实现 | REV:path syntax | `REV:path` 解析 REV 的根树后导航到 `path` 处的子树（非 `:/` 输入经共享 `util::split_tree_path_spec` 按括号深度切分，避免把 `^{/pattern}` 内的冒号当成路径分隔，以 `:/` 开头保持 `split_once(':')` 基线行为；含 `^{/` 的无匹配消息搜索直接报错不再回落旧式导航；复用 `find_tree_entry` 逐组件下行；空 path（`REV:`）列出根树）。目标必须是树，blob path 报 `not a tree object`（`LBR-CLI-003`/CliInvalidTarget），缺失 path 报 path-not-found。带集成测试（`test_ls_tree_rev_path_navigates_into_subtree`、`ls_tree_rev_path_blob_target_errors_as_not_a_tree`、`ls_tree_issue1055_*`）。 |
 
 ## 维护要求
 

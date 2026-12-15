@@ -18,8 +18,9 @@ use tokio_stream::wrappers::ReceiverStream;
 use tracing::instrument::WithSubscriber;
 
 use super::{
-    DiscoveryResult, FetchStream, generate_upload_pack_content_with_capabilities,
-    is_missing_shallow_capability, is_shallow_advertisement_changed, parse_discovered_references,
+    DiscoveryResult, FetchStream, current_active_network_filter,
+    generate_upload_pack_content_with_capabilities_and_filter, is_missing_shallow_capability,
+    is_shallow_advertisement_changed, parse_discovered_references,
     verify_shallow_advertisement_unchanged,
 };
 use crate::git_protocol::{
@@ -273,6 +274,106 @@ pub(crate) fn is_ssh_public_key_authentication_failed(error: &IoError) -> bool {
         .is_some_and(|inner| inner.is::<SshPublicKeyAuthenticationFailed>())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SshConnectionFailureKind {
+    TimedOut,
+    ConnectionClosed,
+    ConnectionRefused,
+    HostResolutionFailed,
+    NetworkUnreachable,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SshConnectionFailed {
+    kind: SshConnectionFailureKind,
+}
+
+impl SshConnectionFailed {
+    #[cfg(test)]
+    pub(crate) const fn new(kind: SshConnectionFailureKind) -> Self {
+        Self { kind }
+    }
+
+    pub(crate) const fn message(self) -> &'static str {
+        match self.kind {
+            SshConnectionFailureKind::TimedOut => "SSH connection failed: connection timed out",
+            SshConnectionFailureKind::ConnectionClosed => {
+                "SSH connection failed: connection closed or reset before Git negotiation"
+            }
+            SshConnectionFailureKind::ConnectionRefused => {
+                "SSH connection failed: connection refused"
+            }
+            SshConnectionFailureKind::HostResolutionFailed => {
+                "SSH connection failed: could not resolve hostname"
+            }
+            SshConnectionFailureKind::NetworkUnreachable => {
+                "SSH connection failed: network or host unreachable"
+            }
+        }
+    }
+
+    pub(crate) const fn hint(self) -> &'static str {
+        match self.kind {
+            SshConnectionFailureKind::TimedOut => {
+                "Check network connectivity, proxy/firewall settings for SSH, and SSH ConnectTimeout, then retry"
+            }
+            SshConnectionFailureKind::ConnectionClosed => {
+                "Check network connectivity, VPN/proxy stability, and SSH port access (for GitHub, try ssh.github.com on port 443), then retry"
+            }
+            SshConnectionFailureKind::ConnectionRefused => {
+                "Verify the remote SSH host, port, and firewall/proxy settings, then retry"
+            }
+            SshConnectionFailureKind::HostResolutionFailed => {
+                "Check the remote hostname, DNS configuration, and network/VPN connectivity, then retry"
+            }
+            SshConnectionFailureKind::NetworkUnreachable => {
+                "Check network connectivity, routing, and VPN/proxy settings, then retry"
+            }
+        }
+    }
+
+    /// Whether the TCP path to the SSH port itself was cut, refused or timed
+    /// out — the failures an alternate SSH port can work around. A DNS or
+    /// routing failure would hit the alternate endpoint just the same.
+    const fn may_be_port_blocked(self) -> bool {
+        matches!(
+            self.kind,
+            SshConnectionFailureKind::ConnectionClosed
+                | SshConnectionFailureKind::TimedOut
+                | SshConnectionFailureKind::ConnectionRefused
+        )
+    }
+
+    const fn io_error_kind(self) -> ErrorKind {
+        match self.kind {
+            SshConnectionFailureKind::TimedOut => ErrorKind::TimedOut,
+            SshConnectionFailureKind::ConnectionClosed => ErrorKind::ConnectionReset,
+            SshConnectionFailureKind::ConnectionRefused => ErrorKind::ConnectionRefused,
+            SshConnectionFailureKind::HostResolutionFailed
+            | SshConnectionFailureKind::NetworkUnreachable => ErrorKind::NotConnected,
+        }
+    }
+}
+
+impl std::fmt::Display for SshConnectionFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.message())
+    }
+}
+
+impl std::error::Error for SshConnectionFailed {}
+
+pub(crate) fn ssh_connection_failed(error: &IoError) -> Option<SshConnectionFailed> {
+    error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<SshConnectionFailed>())
+        .copied()
+}
+
+pub(crate) fn is_ssh_connection_failed(error: &IoError) -> bool {
+    ssh_connection_failed(error).is_some()
+}
+
 fn ssh_host_key_unconfirmed(
     status: &std::process::ExitStatus,
     stderr: Option<&SshCapturedBytes>,
@@ -360,13 +461,115 @@ fn trim_ascii_whitespace(mut value: &[u8]) -> &[u8] {
     value
 }
 
+fn strip_prefix_ignore_ascii_case<'a>(value: &'a [u8], prefix: &[u8]) -> Option<&'a [u8]> {
+    if value.len() < prefix.len() {
+        return None;
+    }
+    let (head, tail) = value.split_at(prefix.len());
+    head.eq_ignore_ascii_case(prefix).then_some(tail)
+}
+
+fn contains_ignore_ascii_case(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty()
+        && haystack
+            .windows(needle.len())
+            .any(|part| part.eq_ignore_ascii_case(needle))
+}
+
+fn ssh_connection_failure(
+    status: &std::process::ExitStatus,
+    stderr: Option<&SshCapturedBytes>,
+) -> Option<SshConnectionFailed> {
+    if status.code() != Some(255) {
+        return None;
+    }
+    let stderr = stderr?;
+    // Prefer the last matching transport diagnostic so a dual-stack fallback
+    // (for example IPv6 unreachable followed by IPv4 timeout) reports the
+    // final failure that aborted SSH.
+    let mut matched = None;
+    for raw_line in stderr.bytes.split(|byte| matches!(*byte, b'\n' | b'\r')) {
+        let line = trim_ascii_whitespace(raw_line);
+        if let Some(kind) = ssh_connection_failure_line(line) {
+            matched = Some(SshConnectionFailed { kind });
+        }
+    }
+    matched
+}
+
+fn ssh_connection_failure_line(line: &[u8]) -> Option<SshConnectionFailureKind> {
+    if let Some(rest) = strip_prefix_ignore_ascii_case(line, b"ssh: Could not resolve hostname ") {
+        return (!trim_ascii_whitespace(rest).is_empty())
+            .then_some(SshConnectionFailureKind::HostResolutionFailed);
+    }
+    if let Some(rest) = strip_prefix_ignore_ascii_case(line, b"ssh: connect to host ") {
+        let port_sep = rest
+            .windows(b" port ".len())
+            .position(|window| window.eq_ignore_ascii_case(b" port "))?;
+        let after_port = &rest[port_sep + b" port ".len()..];
+        let colon = after_port
+            .windows(b": ".len())
+            .position(|window| window == b": ")?;
+        let reason = trim_ascii_whitespace(&after_port[colon + b": ".len()..]);
+        if contains_ignore_ascii_case(reason, b"connection timed out")
+            || contains_ignore_ascii_case(reason, b"operation timed out")
+        {
+            return Some(SshConnectionFailureKind::TimedOut);
+        }
+        if contains_ignore_ascii_case(reason, b"connection refused") {
+            return Some(SshConnectionFailureKind::ConnectionRefused);
+        }
+        if contains_ignore_ascii_case(reason, b"connection reset by peer")
+            || contains_ignore_ascii_case(reason, b"broken pipe")
+        {
+            return Some(SshConnectionFailureKind::ConnectionClosed);
+        }
+        if contains_ignore_ascii_case(reason, b"network is unreachable")
+            || contains_ignore_ascii_case(reason, b"no route to host")
+            || contains_ignore_ascii_case(reason, b"host is unreachable")
+            || contains_ignore_ascii_case(reason, b"software caused connection abort")
+        {
+            return Some(SshConnectionFailureKind::NetworkUnreachable);
+        }
+        return None;
+    }
+    if let Some(rest) = strip_prefix_ignore_ascii_case(line, b"kex_exchange_identification: ") {
+        let rest = trim_ascii_whitespace(rest);
+        if contains_ignore_ascii_case(rest, b"connection timed out")
+            || contains_ignore_ascii_case(rest, b"operation timed out")
+        {
+            return Some(SshConnectionFailureKind::TimedOut);
+        }
+        if strip_prefix_ignore_ascii_case(rest, b"Connection closed by ").is_some()
+            || contains_ignore_ascii_case(rest, b"connection reset by peer")
+        {
+            return Some(SshConnectionFailureKind::ConnectionClosed);
+        }
+        return None;
+    }
+    if strip_prefix_ignore_ascii_case(line, b"Connection timed out during banner exchange")
+        .is_some()
+    {
+        return Some(SshConnectionFailureKind::TimedOut);
+    }
+    if let Some(rest) = strip_prefix_ignore_ascii_case(line, b"Connection closed by ") {
+        return (!trim_ascii_whitespace(rest).is_empty())
+            .then_some(SshConnectionFailureKind::ConnectionClosed);
+    }
+    if let Some(rest) = strip_prefix_ignore_ascii_case(line, b"Connection reset by ") {
+        return (!trim_ascii_whitespace(rest).is_empty())
+            .then_some(SshConnectionFailureKind::ConnectionClosed);
+    }
+    None
+}
+
 fn ssh_discovery_read_error(error: IoError) -> GitError {
     if let Some(kind) = error
         .get_ref()
         .and_then(|inner| inner.downcast_ref::<SshHostKeyUnconfirmed>())
     {
         GitError::NetworkError(format!("{}{kind}", kind.signal()))
-    } else if is_ssh_public_key_authentication_failed(&error) {
+    } else if is_ssh_public_key_authentication_failed(&error) || is_ssh_connection_failed(&error) {
         GitError::IOError(error)
     } else {
         GitError::NetworkError(error.to_string())
@@ -419,6 +622,8 @@ pub(crate) enum HostKeyDecision {
 type HostKeyAnswerReader = Box<dyn Fn() -> io::Result<String> + Send + Sync>;
 /// Write one prompt line to the interactive output.
 type HostKeyPromptWriter = Box<dyn Fn(&str) -> io::Result<()> + Send + Sync>;
+/// Append accepted host-key lines to the known-hosts destination.
+type KnownHostsWriter = Box<dyn Fn(&std::path::Path, &[String]) -> io::Result<()> + Send + Sync>;
 
 pub(crate) struct HostKeyConfirmation {
     /// Destination for the accepted trust entries (resolved from the user's
@@ -431,6 +636,8 @@ pub(crate) struct HostKeyConfirmation {
     pub(crate) read_answer: HostKeyAnswerReader,
     /// Write one prompt line; default writes to stderr.
     pub(crate) write_prompt: HostKeyPromptWriter,
+    /// Persist accepted trust lines; default appends to `known_hosts_path`.
+    pub(crate) write_known_hosts: KnownHostsWriter,
 }
 
 impl HostKeyConfirmation {
@@ -442,6 +649,7 @@ impl HostKeyConfirmation {
             keyscan_command: None,
             read_answer: Box::new(default_read_answer),
             write_prompt: Box::new(default_write_prompt),
+            write_known_hosts: Box::new(append_known_hosts_entries),
         }
     }
 }
@@ -534,30 +742,39 @@ fn expand_tilde(value: &str, home: &std::path::Path) -> std::path::PathBuf {
     std::path::PathBuf::from(value)
 }
 
+/// Pure truth-table check for interactive host-key confirmation eligibility
+/// (GC-SHK-03, SHK-03).
+///
+/// Interactive host-key confirmation is eligible ONLY for human output
+/// (`!output.is_json()`, which excludes both `--json` and `--machine`) when
+/// stdin, stdout, and stderr are all attached to a terminal.
+pub(crate) fn host_key_confirmation_eligible(
+    output: &crate::utils::output::OutputConfig,
+    stdin_is_tty: bool,
+    stdout_is_tty: bool,
+    stderr_is_tty: bool,
+) -> bool {
+    !output.is_json() && stdin_is_tty && stdout_is_tty && stderr_is_tty
+}
+
 /// Resolve whether interactive host-key confirmation is eligible for a command.
 ///
-/// Returns `Some(confirmation)` only when the command is not JSON/machine
-/// output and (stdin, stdout, stderr) are all terminals. `LIBRA_SSH_HOST_KEY_CONFIRM`
-/// (any non-empty value) forces interaction for automation/test harnesses that
-/// feed the answer on stdin without being attached to a terminal. The `ask`
-/// policy requirement is enforced separately inside [`SshClient`], which also
-/// refuses to prompt for changed keys (ADR-HKT-03).
+/// Returns `Some(confirmation)` only when the command is in human output mode
+/// (not `--json` or `--machine`) and stdin, stdout, and stderr are all real
+/// terminals. No environment variable override is honored. The `ask` policy
+/// requirement and OpenSSH effective strict policy are enforced separately
+/// inside [`SshClient`], which also refuses to prompt for changed keys
+/// (ADR-HKT-03, ADR-SHK-01).
 pub(crate) fn host_key_confirmation_for_output(
     output: &crate::utils::output::OutputConfig,
 ) -> Option<HostKeyConfirmation> {
     use std::io::IsTerminal;
-    if output.is_json() {
-        return None;
-    }
-    if let Ok(raw) = std::env::var("LIBRA_SSH_HOST_KEY_CONFIRM")
-        && !raw.trim().is_empty()
-    {
-        return Some(HostKeyConfirmation::default());
-    }
-    if std::io::stdin().is_terminal()
-        && std::io::stdout().is_terminal()
-        && std::io::stderr().is_terminal()
-    {
+    if host_key_confirmation_eligible(
+        output,
+        std::io::stdin().is_terminal(),
+        std::io::stdout().is_terminal(),
+        std::io::stderr().is_terminal(),
+    ) {
         Some(HostKeyConfirmation::default())
     } else {
         None
@@ -572,7 +789,31 @@ fn ssh_keyscan_command(override_path: Option<&std::path::Path>) -> String {
     std::env::var("LIBRA_SSH_KEYSCAN_COMMAND").unwrap_or_else(|_| "ssh-keyscan".to_string())
 }
 
-/// Effective SSH connection target after `ssh_config` resolution (HKT-02).
+/// Effective OpenSSH `StrictHostKeyChecking` reported by `ssh -G` (ADR-SHK-01, SHK-02).
+///
+/// Modern OpenSSH reports `yes`/`no` config inputs as `true`/`false`; both
+/// boolean spellings and literal `yes`/`no`/`accept-new` or any unknown string
+/// are modeled as [`Self::Other`] so ONLY explicit `ask` grants Libra
+/// confirmation eligibility.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum OpenSshStrictHostKeyChecking {
+    Ask,
+    Other(String),
+}
+
+/// Destination resolved from `ssh -G`'s `userknownhostsfile` (ADR-SHK-01, SHK-02).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum KnownHostsDestination {
+    /// `userknownhostsfile` was not reported by `ssh -G`.
+    Unconfigured,
+    /// Explicit writable path selected as OpenSSH's primary user known-hosts file.
+    Path(std::path::PathBuf),
+    /// Explicitly disabled (`none` or `/dev/null`) — must fail closed and never
+    /// fall back to `confirmation.known_hosts_path`.
+    Disabled,
+}
+
+/// Effective SSH connection target after `ssh_config` resolution (HKT-02, SHK-02).
 ///
 /// OpenSSH verifies the host key against the resolved `HostName`/`Port` (for
 /// example `Host github.com` may map to `HostName ssh.github.com`,
@@ -583,7 +824,55 @@ struct ResolvedSshTarget {
     host: String,
     port: u16,
     host_key_alias: Option<String>,
-    known_hosts_path: Option<std::path::PathBuf>,
+    known_hosts: KnownHostsDestination,
+    strict_host_key_checking: Option<OpenSshStrictHostKeyChecking>,
+    proxy_active: bool,
+}
+
+/// Validate that a host token can be safely displayed in a local terminal
+/// prompt and written as a single OpenSSH `known_hosts` host field without
+/// terminal escape or host-pattern/marker injection (ADR-SHK-04, SHK-05).
+fn is_safe_known_hosts_token(token: &str) -> bool {
+    if token.is_empty() || token.starts_with('-') {
+        return false;
+    }
+    if token.chars().any(|c| {
+        !c.is_ascii()
+            || c.is_control()
+            || c.is_whitespace()
+            || matches!(
+                c,
+                '*' | '?' | ',' | '!' | '@' | '#' | '|' | '\'' | '"' | '\\'
+            )
+    }) {
+        return false;
+    }
+    if token.contains('[') || token.contains(']') {
+        let Some(rest) = token.strip_prefix('[') else {
+            return false;
+        };
+        let Some((inner, port_str)) = rest.split_once("]:") else {
+            return false;
+        };
+        if inner.is_empty() || inner.contains('[') || inner.contains(']') {
+            return false;
+        }
+        if port_str.parse::<u16>().ok().filter(|p| *p > 0).is_none() {
+            return false;
+        }
+    }
+    true
+}
+
+fn strip_matching_quotes(value: &str) -> &str {
+    if value.len() >= 2
+        && ((value.starts_with('"') && value.ends_with('"'))
+            || (value.starts_with('\'') && value.ends_with('\'')))
+    {
+        &value[1..value.len() - 1]
+    } else {
+        value
+    }
 }
 
 impl ResolvedSshTarget {
@@ -607,18 +896,46 @@ impl ResolvedSshTarget {
         }
         format!("[{}]:{}", self.host, self.port)
     }
+
+    /// Return the `known_hosts` host token only when both the resolved host
+    /// and token can be represented safely without rewriting the OpenSSH identity.
+    fn safe_known_hosts_token(&self) -> Option<String> {
+        if !is_safe_known_hosts_token(&self.host) {
+            return None;
+        }
+        let token = self.known_hosts_token();
+        is_safe_known_hosts_token(&token).then_some(token)
+    }
+
+    /// Whether OpenSSH's effective config allows Libra's own unknown-host
+    /// confirmation path (ADR-SHK-01, SHK-02):
+    /// - effective `stricthostkeychecking` must be explicitly `ask`
+    /// - `userknownhostsfile` must not be explicitly disabled (`none`/`/dev/null`)
+    /// - neither `proxycommand` nor `proxyjump` may be active (non-`none`)
+    fn allows_interactive_host_key_confirmation(&self) -> bool {
+        matches!(
+            self.strict_host_key_checking,
+            Some(OpenSshStrictHostKeyChecking::Ask)
+        ) && !matches!(self.known_hosts, KnownHostsDestination::Disabled)
+            && !self.proxy_active
+    }
 }
 
 /// Parse the subset of `ssh -G` output that determines where OpenSSH looks up
-/// and stores host keys. `ssh -G` is local-only (no network) and applies the
-/// user's `Host`/`Match`/wildcard resolution, so it is authoritative for the
-/// token OpenSSH will verify. Returns `None` when no `hostname` line is
-/// present; the caller then falls back to the URL host/port.
+/// and stores host keys and whether Libra's unknown-host confirmation may run.
+/// `ssh -G` is local-only (no network) and applies the user's `Host`/`Match`/
+/// wildcard resolution. Returns `None` when no `hostname` line is present.
 fn parse_ssh_g_output(output: &str, fallback_port: u16) -> Option<ResolvedSshTarget> {
     let mut host: Option<String> = None;
     let mut port: Option<u16> = None;
     let mut host_key_alias: Option<String> = None;
-    let mut known_hosts_path: Option<std::path::PathBuf> = None;
+    let mut known_hosts = KnownHostsDestination::Unconfigured;
+    let mut known_hosts_seen = false;
+    let mut strict_host_key_checking: Option<OpenSshStrictHostKeyChecking> = None;
+    let mut proxy_command_seen = false;
+    let mut proxy_jump_seen = false;
+    let mut proxy_active = false;
+
     for raw_line in output.lines() {
         let line = raw_line.trim();
         if line.is_empty() {
@@ -631,7 +948,7 @@ fn parse_ssh_g_output(output: &str, fallback_port: u16) -> Option<ResolvedSshTar
         if value.is_empty() {
             continue;
         }
-        match keyword {
+        match keyword.to_ascii_lowercase().as_str() {
             "hostname" if host.is_none() => host = Some(value.to_string()),
             "port" if port.is_none() => {
                 port = value.parse::<u16>().ok().filter(|port| *port > 0);
@@ -641,16 +958,39 @@ fn parse_ssh_g_output(output: &str, fallback_port: u16) -> Option<ResolvedSshTar
                     host_key_alias = Some(value.to_string());
                 }
             }
-            "userknownhostsfile" if known_hosts_path.is_none() => {
-                if let Some(first) = value
-                    .split_whitespace()
-                    .find(|entry| !entry.eq_ignore_ascii_case("none"))
-                {
-                    let home = std::env::var_os("HOME")
-                        .or_else(|| std::env::var_os("USERPROFILE"))
-                        .map(std::path::PathBuf::from)
-                        .unwrap_or_default();
-                    known_hosts_path = Some(expand_tilde(first, &home));
+            "stricthostkeychecking" if strict_host_key_checking.is_none() => {
+                if value.eq_ignore_ascii_case("ask") {
+                    strict_host_key_checking = Some(OpenSshStrictHostKeyChecking::Ask);
+                } else {
+                    strict_host_key_checking =
+                        Some(OpenSshStrictHostKeyChecking::Other(value.to_string()));
+                }
+            }
+            "userknownhostsfile" if !known_hosts_seen => {
+                known_hosts_seen = true;
+                if let Some(first_raw) = value.split_whitespace().next() {
+                    let first = strip_matching_quotes(first_raw);
+                    if first.eq_ignore_ascii_case("none") || first == "/dev/null" {
+                        known_hosts = KnownHostsDestination::Disabled;
+                    } else {
+                        let home = std::env::var_os("HOME")
+                            .or_else(|| std::env::var_os("USERPROFILE"))
+                            .map(std::path::PathBuf::from)
+                            .unwrap_or_default();
+                        known_hosts = KnownHostsDestination::Path(expand_tilde(first, &home));
+                    }
+                }
+            }
+            "proxycommand" if !proxy_command_seen => {
+                proxy_command_seen = true;
+                if !strip_matching_quotes(value).eq_ignore_ascii_case("none") {
+                    proxy_active = true;
+                }
+            }
+            "proxyjump" if !proxy_jump_seen => {
+                proxy_jump_seen = true;
+                if !strip_matching_quotes(value).eq_ignore_ascii_case("none") {
+                    proxy_active = true;
                 }
             }
             _ => {}
@@ -660,95 +1000,322 @@ fn parse_ssh_g_output(output: &str, fallback_port: u16) -> Option<ResolvedSshTar
         host: host?,
         port: port.unwrap_or(fallback_port),
         host_key_alias,
-        known_hosts_path,
+        known_hosts,
+        strict_host_key_checking,
+        proxy_active,
     })
 }
 
-/// One parsed `ssh-keyscan` line: `<hosttoken> <keytype> <base64-blob>`.
-/// The host token is intentionally discarded: trust is written under the
-/// resolved `ssh_config` identity, never under keyscan's command-line host.
-#[derive(Debug, Clone)]
-struct ParsedKeyscanHostKey {
-    key_type: String,
-    blob: String,
+/// Cryptographically wire-validated SSH host-key candidate (ADR-SHK-04, SHK-05/06).
+///
+/// The canonical algorithm, canonical base64 wire blob, and computed SHA-256
+/// fingerprint are bound together at validation time. Both the local prompt
+/// lines and any written `known_hosts` lines are generated strictly from this
+/// immutable tuple.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ValidatedHostKey {
+    algorithm: &'static str,
+    blob_b64: String,
+    fingerprint: String,
 }
 
-/// Parse a `ssh-keyscan` output line, returning the parsed entry or `None` for
-/// malformed lines (blank lines, banners, comments).
-fn parse_keyscan_line(line: &str) -> Option<ParsedKeyscanHostKey> {
-    let line = line.trim();
-    if line.is_empty() || line.starts_with('#') {
+impl ValidatedHostKey {
+    fn known_hosts_line(&self, host_label: &str) -> String {
+        format!("{host_label} {} {}", self.algorithm, self.blob_b64)
+    }
+}
+
+/// Map a parsed `ssh_key::public::KeyData` to one of the five ADR-SHK-04
+/// allowed canonical host-key algorithm identifiers, rejecting unsupported key
+/// types (DSA, FIDO/SK, certificates, opaque/unknown algorithms).
+fn allowed_host_key_algorithm(key_data: &ssh_key::public::KeyData) -> Option<&'static str> {
+    match key_data {
+        ssh_key::public::KeyData::Ed25519(_) => Some("ssh-ed25519"),
+        ssh_key::public::KeyData::Rsa(_) => Some("ssh-rsa"),
+        ssh_key::public::KeyData::Ecdsa(ssh_key::public::EcdsaPublicKey::NistP256(_)) => {
+            Some("ecdsa-sha2-nistp256")
+        }
+        ssh_key::public::KeyData::Ecdsa(ssh_key::public::EcdsaPublicKey::NistP384(_)) => {
+            Some("ecdsa-sha2-nistp384")
+        }
+        ssh_key::public::KeyData::Ecdsa(ssh_key::public::EcdsaPublicKey::NistP521(_)) => {
+            Some("ecdsa-sha2-nistp521")
+        }
+        _ => None,
+    }
+}
+
+/// Parse and strictly validate one `ssh-keyscan` output line into an immutable
+/// [`ValidatedHostKey`] record (ADR-SHK-04, SHK-05).
+///
+/// Rejects comments, blank lines, lines containing control characters,
+/// malformed/non-canonical Base64, truncated blobs, trailing extra wire bytes,
+/// unsupported algorithms, and outer/inner key-type mismatches.
+fn parse_validated_keyscan_line(line: &str) -> Option<ValidatedHostKey> {
+    use base64::{
+        Engine,
+        engine::general_purpose::{STANDARD, STANDARD_NO_PAD},
+    };
+
+    let line = line.strip_suffix('\r').unwrap_or(line);
+    if line.chars().any(|c| c.is_control() && c != '\t') {
         return None;
     }
-    let mut parts = line.split_whitespace();
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return None;
+    }
+    let mut parts = trimmed.split_whitespace();
     let _host_token = parts.next()?;
-    let key_type = parts.next()?.to_string();
-    let blob = parts.next()?.to_string();
-    if blob.is_empty() {
+    let raw_key_type = parts.next()?;
+    let raw_blob_b64 = parts.next()?;
+    if raw_blob_b64.is_empty() || parts.next().is_some() {
         return None;
     }
-    Some(ParsedKeyscanHostKey { key_type, blob })
+
+    let raw_blob = STANDARD.decode(raw_blob_b64).ok()?;
+    let public_key = ssh_key::PublicKey::from_bytes(&raw_blob).ok()?;
+    let canonical_alg = allowed_host_key_algorithm(public_key.key_data())?;
+    if raw_key_type != canonical_alg {
+        return None;
+    }
+    let roundtrip = public_key.to_bytes().ok()?;
+    if roundtrip != raw_blob {
+        return None;
+    }
+
+    let digest = sha2::Sha256::digest(&raw_blob);
+    let fingerprint = format!("SHA256:{}", STANDARD_NO_PAD.encode(digest));
+    let blob_b64 = STANDARD.encode(&raw_blob);
+    if blob_b64 != raw_blob_b64 {
+        return None;
+    }
+    Some(ValidatedHostKey {
+        algorithm: canonical_alg,
+        blob_b64,
+        fingerprint,
+    })
+}
+
+/// Parse and deduplicate validated host-key candidates from raw `ssh-keyscan`
+/// output, preserving first-seen order.
+fn parse_validated_keyscan_output(output: &str) -> Vec<ValidatedHostKey> {
+    let mut candidates: Vec<ValidatedHostKey> = Vec::new();
+    for line in output.lines() {
+        if let Some(candidate) = parse_validated_keyscan_line(line)
+            && !candidates.iter().any(|existing| {
+                existing.algorithm == candidate.algorithm && existing.blob_b64 == candidate.blob_b64
+            })
+        {
+            candidates.push(candidate);
+        }
+    }
+    candidates
 }
 
 /// Compute the OpenSSH `SHA256:<base64>` fingerprint of a base64-encoded key
 /// blob. Matches `ssh-keygen -E sha256 -lf` output.
+#[cfg(test)]
 fn ssh_fingerprint(blob_b64: &str) -> Option<String> {
-    use base64::{Engine, engine::general_purpose::STANDARD};
+    use base64::{
+        Engine,
+        engine::general_purpose::{STANDARD, STANDARD_NO_PAD},
+    };
     let blob = STANDARD.decode(blob_b64).ok()?;
     let digest = sha2::Sha256::digest(&blob);
-    use base64::engine::general_purpose::STANDARD_NO_PAD;
     Some(format!("SHA256:{}", STANDARD_NO_PAD.encode(digest)))
 }
 
-/// Resolve an answer against the displayed fingerprints.
+/// Explicit trust authorization produced by the host-key confirmation prompt
+/// (ADR-SHK-04, SHK-06).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HostKeySelection {
+    /// `yes`: authorize every displayed validated candidate key.
+    All,
+    /// Exact unique fingerprint match: authorize ONLY this single candidate.
+    Single(usize),
+    /// `no` or empty/EOF: reject without writing trust.
+    Reject,
+    /// Distinct candidates shared the same fingerprint: fail closed without selecting.
+    Ambiguous,
+    /// Unrecognized answer: re-prompt up to bounded limit.
+    Retry,
+}
+
+/// Resolve a user answer against the deduplicated validated candidates
+/// (ADR-SHK-04, SHK-06).
 ///
-/// Returns `Some(true)` for an explicit accept (`yes` or the full fingerprint),
-/// `Some(false)` for a reject (`no` or empty/EOF), and `None` for an
-/// unrecognized input that should re-prompt. Fingerprints are compared
-/// case-insensitively and with or without the `SHA256:` prefix.
-fn resolve_host_key_answer(answer: &str, fingerprints: &[String]) -> Option<bool> {
+/// - `yes` (ASCII case-insensitive) authorizes all displayed validated keys.
+/// - `no` or empty/whitespace (EOF) rejects without writing trust.
+/// - A single SHA-256 fingerprint accepts an optional ASCII case-insensitive
+///   `SHA256:` prefix while matching the Base64 body **byte-for-byte
+///   case-sensitively**, authorizing ONLY the uniquely matched candidate.
+/// - If multiple distinct candidates share the same fingerprint, returns
+///   [`HostKeySelection::Ambiguous`] (fail closed, no key selected).
+fn resolve_host_key_answer(answer: &str, candidates: &[ValidatedHostKey]) -> HostKeySelection {
     let trimmed = answer.trim();
     if trimmed.is_empty() {
-        return Some(false);
+        return HostKeySelection::Reject;
     }
-    let lower = trimmed.to_ascii_lowercase();
-    if lower == "yes" {
-        return Some(true);
+    if trimmed.eq_ignore_ascii_case("yes") {
+        return HostKeySelection::All;
     }
-    if lower == "no" {
-        return Some(false);
+    if trimmed.eq_ignore_ascii_case("no") {
+        return HostKeySelection::Reject;
     }
-    let normalized = lower.strip_prefix("sha256:").unwrap_or(lower.as_str());
-    for fingerprint in fingerprints {
-        let fp_lower = fingerprint.to_ascii_lowercase();
-        let fp_normalized = fp_lower
-            .strip_prefix("sha256:")
-            .unwrap_or(fp_lower.as_str());
-        if normalized == fp_normalized {
-            return Some(true);
+    let input_body = if trimmed
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("sha256:"))
+    {
+        trimmed.get(7..).unwrap_or("")
+    } else {
+        trimmed
+    };
+    if input_body.is_empty() {
+        return HostKeySelection::Retry;
+    }
+
+    let mut matched_idx: Option<usize> = None;
+    for (idx, candidate) in candidates.iter().enumerate() {
+        let fp_body = candidate
+            .fingerprint
+            .strip_prefix("SHA256:")
+            .unwrap_or(candidate.fingerprint.as_str());
+        if input_body == fp_body {
+            if matched_idx.is_some() {
+                return HostKeySelection::Ambiguous;
+            }
+            matched_idx = Some(idx);
         }
     }
-    None
+    match matched_idx {
+        Some(idx) => HostKeySelection::Single(idx),
+        None => HostKeySelection::Retry,
+    }
 }
 
 /// Append accepted host-key entries (in `known_hosts` line format) to the
-/// destination, creating parent directories as needed.
+/// destination, creating parent directories as needed and preserving all
+/// existing bytes intact.
 fn append_known_hosts_entries(path: &std::path::Path, entries: &[String]) -> io::Result<()> {
-    use std::io::Write;
+    use std::io::{Read, Seek, SeekFrom, Write};
     if entries.is_empty() {
         return Ok(());
     }
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
+    let needs_leading_newline = match std::fs::File::open(path) {
+        Ok(mut existing) => {
+            let len = existing.metadata()?.len();
+            if len == 0 {
+                false
+            } else {
+                existing.seek(SeekFrom::End(-1))?;
+                let mut last = [0u8; 1];
+                existing.read_exact(&mut last)?;
+                last[0] != b'\n'
+            }
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => false,
+        Err(err) => return Err(err),
+    };
     let mut file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(path)?;
+    if needs_leading_newline {
+        file.write_all(b"\n")?;
+    }
     for entry in entries {
         writeln!(file, "{entry}")?;
     }
     Ok(())
+}
+
+/// Read an async stream up to `limit` bytes, returning `Err(())` as soon as
+/// `limit + 1` bytes are observed (GC-SHK-07).
+async fn read_bounded_stream<R: AsyncRead + Unpin>(
+    mut reader: R,
+    limit: usize,
+    retain: bool,
+) -> Result<Vec<u8>, ()> {
+    let mut buf = Vec::new();
+    let mut total = 0usize;
+    let mut chunk = [0u8; 8192];
+    loop {
+        let n = reader.read(&mut chunk).await.map_err(|_| ())?;
+        if n == 0 {
+            return Ok(buf);
+        }
+        total = total.saturating_add(n);
+        if total > limit {
+            return Err(());
+        }
+        if retain {
+            buf.extend_from_slice(&chunk[..n]);
+        }
+    }
+}
+
+/// Execute a local helper command (`ssh -G` or `ssh-keyscan`) with strict
+/// per-stream byte caps (`limit` bytes for stdout and `limit` bytes for stderr)
+/// and bounded timeout; kills and explicitly reaps the child on overflow,
+/// timeout, or I/O error (GC-SHK-07).
+async fn run_bounded_command(
+    mut cmd: tokio::process::Command,
+    timeout: Duration,
+    limit: usize,
+) -> Option<Vec<u8>> {
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    let mut child = {
+        let mut attempts = 0u8;
+        loop {
+            match cmd.spawn() {
+                Ok(child) => break child,
+                Err(err) if err.kind() == ErrorKind::ExecutableFileBusy && attempts < 10 => {
+                    attempts += 1;
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(_) => return None,
+            }
+        }
+    };
+    let stdout = child.stdout.take()?;
+    let stderr = child.stderr.take()?;
+
+    let read_result = tokio::time::timeout(timeout, async move {
+        tokio::try_join!(
+            read_bounded_stream(stdout, limit, true),
+            read_bounded_stream(stderr, limit, false),
+        )
+    })
+    .await;
+
+    let (stdout_bytes, _) = match read_result {
+        Ok(Ok(pair)) => pair,
+        Ok(Err(())) | Err(_) => {
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(SSH_READ_ERROR_REAP_TIMEOUT, child.wait()).await;
+            return None;
+        }
+    };
+
+    let status = match tokio::time::timeout(timeout, child.wait()).await {
+        Ok(Ok(status)) => status,
+        Ok(Err(_)) | Err(_) => {
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(SSH_READ_ERROR_REAP_TIMEOUT, child.wait()).await;
+            return None;
+        }
+    };
+    if !status.success() {
+        return None;
+    }
+    Some(stdout_bytes)
 }
 
 pub struct SshClient {
@@ -760,7 +1327,22 @@ pub struct SshClient {
     temp_key_file: Option<NamedTempFile>,
     strict_host_key_checking: String,
     idle_timeout: Duration,
-    host_key_confirmation: Option<HostKeyConfirmation>,
+    host_key_confirmation: Option<Box<HostKeyConfirmation>>,
+    /// Optional explicit SSH binary override (used by isolated unit tests to
+    /// avoid process-global `LIBRA_SSH_COMMAND` mutation).
+    ssh_command_override: Option<std::path::PathBuf>,
+    /// Set once the SSH-over-443 repair has been offered, so one command asks
+    /// at most once whatever the answer was.
+    github_port_443_offered: std::sync::atomic::AtomicBool,
+    /// When `Some`, spawn the expanded `ext::` command vector directly instead
+    /// of invoking `ssh` (issues/1048, ADR-I1048-03).
+    ext_spec: Option<String>,
+    /// Optional custom remote receive-pack executable (`--receive-pack`/`--exec`
+    /// or `remote.<name>.receivepack`).
+    receive_pack: Option<String>,
+    /// Optional custom remote upload-pack executable (`--upload-pack`/`-u`
+    /// or `remote.<name>.uploadpack`).
+    upload_pack: Option<String>,
 }
 
 impl SshClient {
@@ -771,6 +1353,44 @@ impl SshClient {
         } else {
             Self::from_scp_style(spec)
         }
+    }
+
+    /// Construct an `ext::` transport client backed by a `git-remote-ext`
+    /// command template (ADR-I1048-03). Validates the template upfront without
+    /// spawning any child process or invoking a shell.
+    pub fn from_ext_spec(spec: &str) -> Result<Self, String> {
+        super::ext_template::parse_ext_template(spec, ServiceType::UploadPack)
+            .map_err(|err| err.to_string())?;
+        super::ext_template::parse_ext_template(spec, ServiceType::ReceivePack)
+            .map_err(|err| err.to_string())?;
+        Ok(Self {
+            user: String::new(),
+            host: String::new(),
+            port: DEFAULT_SSH_PORT,
+            repo_path: String::new(),
+            key_path: None,
+            temp_key_file: None,
+            strict_host_key_checking: "ask".to_string(),
+            idle_timeout: default_ssh_idle_timeout(),
+            host_key_confirmation: None,
+            ssh_command_override: None,
+            github_port_443_offered: std::sync::atomic::AtomicBool::new(false),
+            ext_spec: Some(spec.to_string()),
+            receive_pack: None,
+            upload_pack: None,
+        })
+    }
+
+    /// Override the remote `git-receive-pack` executable for SSH pushes.
+    pub fn with_receive_pack(mut self, receive_pack: Option<String>) -> Self {
+        self.receive_pack = receive_pack.filter(|s| !s.trim().is_empty());
+        self
+    }
+
+    /// Override the remote `git-upload-pack` executable for SSH fetches/clones.
+    pub fn with_upload_pack(mut self, upload_pack: Option<String>) -> Self {
+        self.upload_pack = upload_pack.filter(|s| !s.trim().is_empty());
+        self
     }
 
     /// Set the path to the SSH private key for authentication.
@@ -820,20 +1440,68 @@ impl SshClient {
         Ok(self)
     }
 
+    #[cfg(test)]
+    fn with_ssh_command(mut self, ssh_command: std::path::PathBuf) -> Self {
+        self.ssh_command_override = Some(ssh_command);
+        self
+    }
+
+    fn ssh_binary(&self) -> String {
+        if let Some(ref path) = self.ssh_command_override {
+            return path.to_string_lossy().to_string();
+        }
+        std::env::var("LIBRA_SSH_COMMAND").unwrap_or_else(|_| "ssh".to_string())
+    }
+
+    /// Build the SSH options shared identically by real transport invocations
+    /// and `ssh -G` config resolution (ADR-SHK-01, SHK-02).
+    fn build_transport_ssh_options(&self) -> Vec<std::ffi::OsString> {
+        let mut args: Vec<std::ffi::OsString> = vec!["-o".into(), "BatchMode=yes".into()];
+        // In `ask` mode defer only the host-key policy to ssh_config; BatchMode
+        // still disables interactive trust and passphrase prompts.
+        if self.strict_host_key_checking != "ask" {
+            args.push("-o".into());
+            args.push(format!("StrictHostKeyChecking={}", self.strict_host_key_checking).into());
+        }
+        if let Some(ref key_file) = self.temp_key_file {
+            args.push("-i".into());
+            args.push(key_file.path().as_os_str().to_os_string());
+        } else if let Some(ref key) = self.key_path {
+            args.push("-i".into());
+            args.push(key.into());
+        }
+        if self.port != DEFAULT_SSH_PORT {
+            args.push("-p".into());
+            args.push(self.port.to_string().into());
+        }
+        args
+    }
+
+    /// Build the exact argument vector passed to `ssh -G`, matching the real
+    /// transport's binary, target, port, and config-affecting options.
+    fn build_ssh_g_args(&self) -> Vec<std::ffi::OsString> {
+        let mut args: Vec<std::ffi::OsString> = vec!["-G".into()];
+        args.extend(self.build_transport_ssh_options());
+        args.push(format!("{}@{}", self.user, self.host).into());
+        args
+    }
+
     /// Enable interactive host-key confirmation (HKT-02).
     ///
     /// Only effective when the effective policy is `ask` and the transport
     /// reports a typed `Untrusted` host key. The confirmation is built locally
     /// from `ssh-keyscan` metadata and writes trust on explicit accept.
     pub(crate) fn with_host_key_confirmation(mut self, confirmation: HostKeyConfirmation) -> Self {
-        self.host_key_confirmation = Some(confirmation);
+        self.host_key_confirmation = Some(Box::new(confirmation));
         self
     }
 
     /// Whether the interactive host-key path may run. Confirmation requires an
     /// `ask` policy and an explicitly enabled confirmation.
     fn host_key_confirmation_enabled(&self) -> bool {
-        self.strict_host_key_checking == "ask" && self.host_key_confirmation.is_some()
+        self.ext_spec.is_none()
+            && self.strict_host_key_checking == "ask"
+            && self.host_key_confirmation.is_some()
     }
 
     fn from_ssh_url(spec: &str) -> Result<Self, String> {
@@ -862,6 +1530,11 @@ impl SshClient {
             strict_host_key_checking: "ask".to_string(),
             idle_timeout: default_ssh_idle_timeout(),
             host_key_confirmation: None,
+            ssh_command_override: None,
+            github_port_443_offered: std::sync::atomic::AtomicBool::new(false),
+            ext_spec: None,
+            receive_pack: None,
+            upload_pack: None,
         })
     }
 
@@ -886,6 +1559,11 @@ impl SshClient {
             strict_host_key_checking: "ask".to_string(),
             idle_timeout: default_ssh_idle_timeout(),
             host_key_confirmation: None,
+            ssh_command_override: None,
+            github_port_443_offered: std::sync::atomic::AtomicBool::new(false),
+            ext_spec: None,
+            receive_pack: None,
+            upload_pack: None,
         })
     }
 
@@ -893,35 +1571,36 @@ impl SshClient {
     /// Default host-key policy still follows ssh_config, but new trust decisions
     /// and passphrase prompts must be handled separately by the user.
     async fn spawn_service(&self, service: ServiceType) -> Result<SshProcess, IoError> {
-        let service_cmd = match service {
-            ServiceType::UploadPack => "git-upload-pack",
-            ServiceType::ReceivePack => "git-receive-pack",
+        if let Some(ref ext_spec) = self.ext_spec {
+            let parsed = super::ext_template::parse_ext_template(ext_spec, service)
+                .map_err(|err| IoError::new(ErrorKind::InvalidInput, err.to_string()))?;
+            let (short_service, full_service) = match service {
+                ServiceType::UploadPack => ("upload-pack", "git-upload-pack"),
+                ServiceType::ReceivePack => ("receive-pack", "git-receive-pack"),
+            };
+            let mut cmd = tokio::process::Command::new(&parsed.program);
+            cmd.args(&parsed.args);
+            // Inherit environment (including GIT_NAMESPACE) and working directory,
+            // and export git-remote-ext service variables (ADR-I1048-03).
+            cmd.env("GIT_EXT_SERVICE", full_service);
+            cmd.env("GIT_EXT_SERVICE_NOPREFIX", short_service);
+            cmd.stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+            return SshProcess::new(cmd.kill_on_drop(true).spawn()?);
+        }
+
+        let custom_service_cmd = match service {
+            ServiceType::UploadPack => self.upload_pack.as_deref(),
+            ServiceType::ReceivePack => self.receive_pack.as_deref(),
         };
+        let remote_command =
+            format_ssh_remote_command(service, custom_service_cmd, &self.repo_path)?;
         // Build: ssh [opts] user@host "git-upload-pack '/repo/path'"
-        let ssh_bin = std::env::var("LIBRA_SSH_COMMAND").unwrap_or_else(|_| "ssh".to_string());
-        let mut cmd = tokio::process::Command::new(ssh_bin);
-        cmd.arg("-o").arg("BatchMode=yes");
-        // In `ask` mode defer only the host-key policy to ssh_config; BatchMode
-        // still disables interactive trust and passphrase prompts.
-        if self.strict_host_key_checking != "ask" {
-            cmd.arg("-o").arg(format!(
-                "StrictHostKeyChecking={}",
-                self.strict_host_key_checking
-            ));
-        }
-        if let Some(ref key_file) = self.temp_key_file {
-            cmd.arg("-i").arg(key_file.path());
-        } else if let Some(ref key) = self.key_path {
-            cmd.arg("-i").arg(key);
-        }
-        if self.port != DEFAULT_SSH_PORT {
-            cmd.arg("-p").arg(self.port.to_string());
-        }
+        let mut cmd = tokio::process::Command::new(self.ssh_binary());
+        cmd.args(self.build_transport_ssh_options());
         cmd.arg(format!("{}@{}", self.user, self.host));
-        cmd.arg(format!(
-            "{service_cmd} {}",
-            shell_single_quote(&self.repo_path)
-        ));
+        cmd.arg(remote_command);
         cmd.stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped());
         cmd.stderr(std::process::Stdio::piped());
@@ -930,7 +1609,19 @@ impl SshClient {
         // setups can keep the client process alive even longer). Killing
         // on drop ensures `fetch_objects`'s background task cannot leave
         // an orphaned subprocess blocking shutdown.
-        SshProcess::new(cmd.kill_on_drop(true).spawn()?)
+        cmd.kill_on_drop(true);
+        let mut attempts = 0u8;
+        let child = loop {
+            match cmd.spawn() {
+                Ok(child) => break child,
+                Err(err) if err.kind() == ErrorKind::ExecutableFileBusy && attempts < 10 => {
+                    attempts += 1;
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(err) => return Err(err),
+            }
+        };
+        SshProcess::new(child)
     }
 
     /// Read pkt-line advertisement from the SSH child's stdout.
@@ -1024,7 +1715,19 @@ impl SshClient {
         &self,
         service: ServiceType,
     ) -> Result<DiscoveryResult, GitError> {
-        match self.discovery_reference_inner(service).await {
+        let mut result = self.discovery_reference_inner(service).await;
+        // Discovery is the first connection of every fetch, push and
+        // ls-remote, and nothing has been negotiated yet, so one retry over the
+        // repaired route is safe. The retry result then flows through the
+        // host-key confirmation below: the alternate endpoint is verified under
+        // its own `known_hosts` token.
+        if let Err(error) = &result
+            && let Some(failure) = git_error_ssh_connection_failed(error)
+            && self.offer_github_ssh_over_443(failure).await
+        {
+            result = self.discovery_reference_inner(service).await;
+        }
+        match result {
             Err(error)
                 if self.host_key_confirmation_enabled()
                     && git_error_is_host_key_untrusted(&error) =>
@@ -1036,6 +1739,112 @@ impl SshClient {
             }
             other => other,
         }
+    }
+
+    /// Offer to route `github.com` through `ssh.github.com:443` after the
+    /// connection failed before Git negotiation.
+    ///
+    /// Asks only when the command is interactive, the URL targets `github.com`
+    /// on the default port, and `ssh -G` shows the user has not already mapped
+    /// that host elsewhere. Returns `true` only when the user accepted, the
+    /// block was written to the user's `ssh_config` and `ssh -G` confirms the
+    /// new target; the caller may then retry once. An edit that another
+    /// `ssh_config` entry overrides is rolled back.
+    async fn offer_github_ssh_over_443(&self, failure: SshConnectionFailed) -> bool {
+        use std::sync::atomic::Ordering;
+
+        use super::ssh_github_port443 as repair;
+
+        if self.ext_spec.is_some() {
+            return false;
+        }
+
+        let Some(interaction) = &self.host_key_confirmation else {
+            return false;
+        };
+        if !failure.may_be_port_blocked()
+            || !self.host.eq_ignore_ascii_case(repair::GITHUB_SSH_HOST)
+            || self.port != DEFAULT_SSH_PORT
+        {
+            return false;
+        }
+        // Without `ssh -G` the effective target is unknown; do not guess.
+        let Some(resolved) = self.run_ssh_g().await else {
+            return false;
+        };
+        if !resolved.host.eq_ignore_ascii_case(repair::GITHUB_SSH_HOST)
+            || resolved.port != DEFAULT_SSH_PORT
+        {
+            return false;
+        }
+        let Some(config_path) = repair::user_ssh_config_path() else {
+            return false;
+        };
+        if self.github_port_443_offered.swap(true, Ordering::SeqCst) {
+            return false;
+        }
+
+        let prompt = repair::prompt(&config_path, failure.message());
+        let mut accepted = false;
+        for _ in 0..repair::MAX_PROMPT_ATTEMPTS {
+            if (interaction.write_prompt)(&prompt).is_err() {
+                return false;
+            }
+            let Ok(answer) = (interaction.read_answer)() else {
+                return false;
+            };
+            match repair::resolve_answer(&answer) {
+                Some(true) => {
+                    accepted = true;
+                    break;
+                }
+                Some(false) => return false,
+                None => {}
+            }
+        }
+        if !accepted {
+            return false;
+        }
+
+        let receipt = match repair::append_block(&config_path) {
+            Ok(receipt) => receipt,
+            Err(error) => {
+                let _ = (interaction.write_prompt)(&format!(
+                    "Could not update {}: {error}\n",
+                    config_path.display()
+                ));
+                return false;
+            }
+        };
+        let applied = self.run_ssh_g().await.is_some_and(|resolved| {
+            resolved
+                .host
+                .eq_ignore_ascii_case(repair::GITHUB_SSH_ALT_HOST)
+                && resolved.port == repair::GITHUB_SSH_ALT_PORT
+        });
+        if !applied {
+            let note = match receipt.roll_back() {
+                Ok(()) => format!(
+                    "Another ssh_config entry overrides the new block, so {} was left unchanged; set Hostname {} and Port {} for github.com manually.\n",
+                    config_path.display(),
+                    repair::GITHUB_SSH_ALT_HOST,
+                    repair::GITHUB_SSH_ALT_PORT
+                ),
+                Err(error) => format!(
+                    "Another ssh_config entry overrides the new block, and removing it from {} failed: {error}\n",
+                    config_path.display()
+                ),
+            };
+            let _ = (interaction.write_prompt)(&note);
+            return false;
+        }
+        let _ = (interaction.write_prompt)(&format!(
+            "Updated {}; retrying through {}:{} ...\n",
+            config_path.display(),
+            repair::GITHUB_SSH_ALT_HOST,
+            repair::GITHUB_SSH_ALT_PORT
+        ));
+        true
     }
 
     async fn discovery_reference_inner(
@@ -1119,6 +1928,27 @@ impl SshClient {
         depth: Option<usize>,
         expected_boundaries: Option<&[String]>,
     ) -> Result<FetchStream, IoError> {
+        let active_filter = current_active_network_filter();
+        self.fetch_objects_with_expected_shallow_boundaries_and_filter(
+            have,
+            want,
+            shallow,
+            depth,
+            expected_boundaries,
+            active_filter.as_deref(),
+        )
+        .await
+    }
+
+    pub(crate) async fn fetch_objects_with_expected_shallow_boundaries_and_filter(
+        &self,
+        have: &[String],
+        want: &[String],
+        shallow: &[String],
+        depth: Option<usize>,
+        expected_boundaries: Option<&[String]>,
+        filter: Option<&str>,
+    ) -> Result<FetchStream, IoError> {
         match self
             .fetch_objects_with_expected_shallow_boundaries_inner(
                 have,
@@ -1126,6 +1956,7 @@ impl SshClient {
                 shallow,
                 depth,
                 expected_boundaries,
+                filter,
             )
             .await
         {
@@ -1141,6 +1972,7 @@ impl SshClient {
                             shallow,
                             depth,
                             expected_boundaries,
+                            filter,
                         )
                         .await
                     }
@@ -1158,14 +1990,16 @@ impl SshClient {
         shallow: &[String],
         depth: Option<usize>,
         expected_boundaries: Option<&[String]>,
+        filter: Option<&str>,
     ) -> Result<FetchStream, IoError> {
         self.upload_pack_exchange(expected_boundaries, |discovery| {
-            generate_upload_pack_content_with_capabilities(
+            generate_upload_pack_content_with_capabilities_and_filter(
                 have,
                 want,
                 shallow,
                 depth,
                 &discovery.capabilities,
+                filter,
             )
         })
         .await
@@ -1237,6 +2071,7 @@ impl SshClient {
                 );
             }
         };
+        super::packet_trace::trace_pkt_line_bytes('>', &body);
         let mut stdin = child
             .stdin
             .take()
@@ -1465,65 +2300,27 @@ impl SshClient {
         Ok(())
     }
 
-    /// Resolve the effective SSH connection target for this destination with
-    /// `ssh -G`, so host-key trust is written under the identity OpenSSH
-    /// actually verifies. Falls back to the URL host/port and the confirmation
-    /// destination when the binary is unavailable or does not support `-G`
-    /// (for example a test double).
-    async fn resolve_host_key_target(
-        &self,
-        confirmation: &HostKeyConfirmation,
-    ) -> ResolvedSshTarget {
-        let fallback = ResolvedSshTarget {
-            host: self.host.clone(),
-            port: self.port,
-            host_key_alias: None,
-            known_hosts_path: Some(confirmation.known_hosts_path.clone()),
-        };
-        match self.run_ssh_g().await {
-            Some(mut resolved) => {
-                if resolved.known_hosts_path.is_none() {
-                    resolved.known_hosts_path = fallback.known_hosts_path;
-                }
-                resolved
-            }
-            None => fallback,
-        }
-    }
-
-    /// Run `ssh -G` for this destination and parse the effective host-key
-    /// identity. Best-effort: spawn failure, non-zero exit or unparsable output
-    /// returns `None`.
+    /// Run `ssh -G` for this destination with the exact transport options and
+    /// bounded per-stream collection (`SSH_STDERR_LIMIT` = 64 KiB). Spawn
+    /// failure, non-zero exit, timeout, stream overflow, or unparsable output
+    /// returns `None` (fail-closed, ADR-SHK-01, GC-SHK-07).
     async fn run_ssh_g(&self) -> Option<ResolvedSshTarget> {
-        let ssh_bin = std::env::var("LIBRA_SSH_COMMAND").unwrap_or_else(|_| "ssh".to_string());
-        let mut cmd = tokio::process::Command::new(ssh_bin);
-        cmd.arg("-G");
-        if self.port != DEFAULT_SSH_PORT {
-            cmd.arg("-p").arg(self.port.to_string());
-        }
-        cmd.arg(format!("{}@{}", self.user, self.host));
-        cmd.stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true);
-        let output = tokio::time::timeout(self.idle_timeout, cmd.output())
-            .await
-            .ok()?
-            .ok()?;
-        if !output.status.success() {
-            return None;
-        }
-        let text = String::from_utf8_lossy(&output.stdout);
+        let mut cmd = tokio::process::Command::new(self.ssh_binary());
+        cmd.args(self.build_ssh_g_args());
+        let stdout_bytes = run_bounded_command(cmd, self.idle_timeout, SSH_STDERR_LIMIT).await?;
+        let text = String::from_utf8_lossy(&stdout_bytes);
         parse_ssh_g_output(&text, self.port)
     }
 
-    /// Fetch the host keys via `ssh-keyscan` for the resolved target, returning
-    /// parsed entries or `None` when keyscan fails or yields nothing (fail
-    /// without writing trust).
+    /// Fetch and strictly validate host keys via bounded `ssh-keyscan`
+    /// (`SSH_STDERR_LIMIT` = 64 KiB per stream) for the resolved target.
+    /// Returns deduplicated validated candidate tuples or `None` when keyscan
+    /// fails, overflows, or yields zero valid host keys (ADR-SHK-04, SHK-05).
     async fn run_ssh_keyscan(
         &self,
         confirmation: &HostKeyConfirmation,
         target: &ResolvedSshTarget,
-    ) -> Option<Vec<ParsedKeyscanHostKey>> {
+    ) -> Option<Vec<ValidatedHostKey>> {
         let cmd_str = ssh_keyscan_command(confirmation.keyscan_command.as_deref());
         let mut cmd = tokio::process::Command::new(cmd_str);
         cmd.arg("-t").arg("ed25519,ecdsa,rsa");
@@ -1531,59 +2328,53 @@ impl SshClient {
             cmd.arg("-p").arg(target.port.to_string());
         }
         cmd.arg(&target.host);
-        cmd.stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true);
-        let output = tokio::time::timeout(self.idle_timeout, cmd.output())
-            .await
-            .ok()?
-            .ok()?;
-        if !output.status.success() {
-            return None;
-        }
-        let text = String::from_utf8_lossy(&output.stdout);
-        let entries: Vec<ParsedKeyscanHostKey> =
-            text.lines().filter_map(parse_keyscan_line).collect();
-        if entries.is_empty() {
+        let stdout_bytes = run_bounded_command(cmd, self.idle_timeout, SSH_STDERR_LIMIT).await?;
+        let text = String::from_utf8_lossy(&stdout_bytes);
+        let candidates = parse_validated_keyscan_output(&text);
+        if candidates.is_empty() {
             None
         } else {
-            Some(entries)
+            Some(candidates)
         }
     }
 
-    /// Run the interactive host-key confirmation (ADR-HKT-01). Only called
-    /// when the effective policy is `ask` and the transport reported a typed
-    /// `Untrusted` host key. Never replays remote output; every prompt byte is
-    /// built locally from verified keyscan metadata.
+    /// Run the interactive host-key confirmation (ADR-HKT-01, ADR-SHK-01,
+    /// ADR-SHK-04). Only called when Libra policy is `ask` and the transport
+    /// reported a typed `Untrusted` host key.
+    ///
+    /// Fail-closed preconditions:
+    /// - `ssh -G` must succeed and confirm OpenSSH effective `stricthostkeychecking ask`,
+    ///   non-disabled `userknownhostsfile` (neither `none` nor `/dev/null`), and no
+    ///   active `proxycommand` or `proxyjump`.
+    /// - Resolved host/alias must pass safe `known_hosts` token validation without
+    ///   silently rewriting OpenSSH's identity.
+    /// - Every candidate key is wire-validated into an immutable `(algorithm,
+    ///   blob, SHA-256 fingerprint)` record before prompting; answering `yes`
+    ///   writes all displayed validated keys, while entering a unique SHA-256
+    ///   fingerprint writes ONLY that matched key.
     async fn confirm_host_key(&self) -> HostKeyDecision {
         let confirmation = match &self.host_key_confirmation {
             Some(confirmation) => confirmation,
             None => return HostKeyDecision::Rejected,
         };
-        let target = self.resolve_host_key_target(confirmation).await;
-        let entries = match self.run_ssh_keyscan(confirmation, &target).await {
-            Some(entries) => entries,
+        let Some(target) = self.run_ssh_g().await else {
+            return HostKeyDecision::Rejected;
+        };
+        if !target.allows_interactive_host_key_confirmation() {
+            return HostKeyDecision::Rejected;
+        }
+        let Some(host_label) = target.safe_known_hosts_token() else {
+            return HostKeyDecision::Rejected;
+        };
+        let known_hosts_path = match &target.known_hosts {
+            KnownHostsDestination::Path(path) => path.clone(),
+            KnownHostsDestination::Unconfigured => confirmation.known_hosts_path.clone(),
+            KnownHostsDestination::Disabled => return HostKeyDecision::Rejected,
+        };
+        let candidates = match self.run_ssh_keyscan(confirmation, &target).await {
+            Some(candidates) => candidates,
             None => return HostKeyDecision::NoHostKeys,
         };
-        let mut fingerprints = Vec::with_capacity(entries.len());
-        for entry in &entries {
-            if let Some(fingerprint) = ssh_fingerprint(&entry.blob) {
-                fingerprints.push(fingerprint);
-            }
-        }
-        if fingerprints.is_empty() {
-            return HostKeyDecision::NoHostKeys;
-        }
-
-        let host_label = target.known_hosts_token();
-        let known_hosts_path = target
-            .known_hosts_path
-            .clone()
-            .unwrap_or_else(|| confirmation.known_hosts_path.clone());
-        let known_hosts_lines: Vec<String> = entries
-            .iter()
-            .map(|entry| format!("{host_label} {} {}", entry.key_type, entry.blob))
-            .collect();
 
         // Bounded re-prompt loop: an unrecognized answer re-prompts a small
         // number of times, then fails closed (Rejected) rather than hanging.
@@ -1591,14 +2382,17 @@ impl SshClient {
         loop {
             let mut prompt =
                 format!("The authenticity of host '{host_label}' can't be established.\n");
-            for (entry, fingerprint) in entries.iter().zip(fingerprints.iter()) {
+            for candidate in &candidates {
                 prompt.push_str(&format!(
                     "{} key fingerprint is {}.\n",
-                    entry.key_type, fingerprint
+                    candidate.algorithm, candidate.fingerprint
                 ));
             }
-            prompt
-                .push_str("Are you sure you want to continue connecting (yes/no/[fingerprint])? ");
+            prompt.push_str(
+                "Verify each fingerprint through a trusted channel before accepting.\n\
+                 Enter 'yes' to trust all displayed keys, a single SHA-256 fingerprint to trust only that matching key, or 'no' to abort.\n\
+                 Are you sure you want to continue connecting (yes/no/[fingerprint])? ",
+            );
             if (confirmation.write_prompt)(&prompt).is_err() {
                 return HostKeyDecision::Rejected;
             }
@@ -1606,17 +2400,41 @@ impl SshClient {
                 Ok(answer) => answer,
                 Err(_) => return HostKeyDecision::Rejected,
             };
-            match resolve_host_key_answer(&answer, &fingerprints) {
-                Some(true) => {
-                    if append_known_hosts_entries(&known_hosts_path, &known_hosts_lines).is_err() {
-                        // A failed trust write must not loop; let the original
-                        // error surface so the user can fix the destination.
+            match resolve_host_key_answer(&answer, &candidates) {
+                HostKeySelection::All => {
+                    let lines: Vec<String> = candidates
+                        .iter()
+                        .map(|candidate| candidate.known_hosts_line(&host_label))
+                        .collect();
+                    if let Err(error) = (confirmation.write_known_hosts)(&known_hosts_path, &lines)
+                    {
+                        let _ = (confirmation.write_prompt)(&format!(
+                            "Failed to append trusted host key(s) to {}: {error}. Inspect the file manually because a partial write may have occurred; connection will not be retried.\n",
+                            known_hosts_path.display()
+                        ));
                         return HostKeyDecision::Rejected;
                     }
                     return HostKeyDecision::Accepted;
                 }
-                Some(false) => return HostKeyDecision::Rejected,
-                None => {
+                HostKeySelection::Single(idx) => {
+                    let Some(selected) = candidates.get(idx) else {
+                        return HostKeyDecision::Rejected;
+                    };
+                    let lines = vec![selected.known_hosts_line(&host_label)];
+                    if let Err(error) = (confirmation.write_known_hosts)(&known_hosts_path, &lines)
+                    {
+                        let _ = (confirmation.write_prompt)(&format!(
+                            "Failed to append trusted host key to {}: {error}. Inspect the file manually because a partial write may have occurred; connection will not be retried.\n",
+                            known_hosts_path.display()
+                        ));
+                        return HostKeyDecision::Rejected;
+                    }
+                    return HostKeyDecision::Accepted;
+                }
+                HostKeySelection::Reject | HostKeySelection::Ambiguous => {
+                    return HostKeyDecision::Rejected;
+                }
+                HostKeySelection::Retry => {
                     attempts += 1;
                     if attempts >= 10 {
                         return HostKeyDecision::Rejected;
@@ -1624,6 +2442,13 @@ impl SshClient {
                 }
             }
         }
+    }
+}
+
+fn git_error_ssh_connection_failed(error: &GitError) -> Option<SshConnectionFailed> {
+    match error {
+        GitError::IOError(error) => ssh_connection_failed(error),
+        _ => None,
     }
 }
 
@@ -1712,6 +2537,13 @@ fn wrap_ssh_read_error_with_auth_classification(
         && ssh_public_key_authentication_rejected(&output.status, output.stderr.as_ref())
     {
         return IoError::other(SshPublicKeyAuthenticationFailed);
+    }
+    if header_eof
+        && let Some(Ok(output)) = &output
+        && !output.stdout_observed
+        && let Some(failure) = ssh_connection_failure(&output.status, output.stderr.as_ref())
+    {
+        return IoError::new(failure.io_error_kind(), failure);
     }
     if is_pkt_line_io_error(&read_error) {
         if let Some(Ok(output)) = &output
@@ -1872,6 +2704,7 @@ fn finish_ssh_read_result_with_auth_classification(
             .get_ref()
             .is_some_and(|inner| inner.is::<SshHostKeyUnconfirmed>())
         && !is_ssh_public_key_authentication_failed(&error)
+        && !is_ssh_connection_failed(&error)
     {
         // Preserve typed protocol, shallow-negotiation, and host-trust errors.
         // An ordinary failure includes collected status and the cleanup warning.
@@ -1923,6 +2756,42 @@ fn normalize_host_key_checking_mode(mode: &str) -> Option<&'static str> {
 fn shell_single_quote(value: &str) -> String {
     let escaped = value.replace('\'', "'\"'\"'");
     format!("'{escaped}'")
+}
+
+/// Format the remote command passed to `ssh` for `git-upload-pack` or
+/// `git-receive-pack`.
+///
+/// The static built-in defaults (`git-upload-pack` / `git-receive-pack`) stay
+/// unquoted for compatibility with restricted Git SSH shells (`git-shell`,
+/// GitHub, GitLab), while any custom override is strictly tokenized (rejecting
+/// shell metacharacters, command substitution, and control characters) and
+/// every token is individually single-quoted before joining.
+fn format_ssh_remote_command(
+    service: ServiceType,
+    custom_cmd: Option<&str>,
+    repo_path: &str,
+) -> Result<String, IoError> {
+    let Some(raw) = custom_cmd else {
+        let default_service = match service {
+            ServiceType::UploadPack => "git-upload-pack",
+            ServiceType::ReceivePack => "git-receive-pack",
+        };
+        return Ok(format!(
+            "{default_service} {}",
+            shell_single_quote(repo_path)
+        ));
+    };
+    let parsed = super::local_client::parse_upload_pack_command(raw)?;
+    let mut parts = Vec::with_capacity(parsed.envs.len() + parsed.args.len() + 2);
+    for (key, val) in &parsed.envs {
+        parts.push(format!("{key}={}", shell_single_quote(val)));
+    }
+    parts.push(shell_single_quote(&parsed.program));
+    for arg in &parsed.args {
+        parts.push(shell_single_quote(arg));
+    }
+    parts.push(shell_single_quote(repo_path));
+    Ok(parts.join(" "))
 }
 
 /// Ordinary SSH transports do not carry a Mega2 traces locator.
@@ -2136,7 +3005,7 @@ pub(crate) mod tests {
                 format!("exit {code}")
             };
             let text = format!(
-                "#!/bin/sh\nset -eu\nprintf '%s\\n' \"$@\" > {}\nprintf '%s\\n' \"$$\" > {}\ncat {} >&2\ncat {}\n{completion}\n",
+                "#!/bin/sh\nset -eu\nfor arg in \"$@\"; do\n  if [ \"$arg\" = \"-G\" ]; then\n    exit 255\n  fi\ndone\nprintf '%s\\n' \"$@\" > {}\nprintf '%s\\n' \"$$\" > {}\ncat {} >&2\ncat {}\n{completion}\n",
                 q(&arguments),
                 q(&pid),
                 q(&err),
@@ -2515,7 +3384,7 @@ pub(crate) mod tests {
                 .err()
                 .expect("unencrypted vault entry must be rejected");
                 assert_eq!(
-                    error,
+                    error.to_string(),
                     format!("vault SSH private key '{key}' must be encrypted")
                 );
                 ConfigKv::set("vault.unsealkey", &"11".repeat(32), false)
@@ -2530,6 +3399,7 @@ pub(crate) mod tests {
                 .await
                 .err()
                 .expect("invalid ciphertext must be rejected");
+                let error = error.to_string();
                 assert!(
                     error.starts_with(&format!("failed to decode vault SSH private key '{key}':")),
                     "{error}"
@@ -3145,6 +4015,203 @@ pub(crate) mod tests {
         assert!(error.to_string().contains("SSH exited with status 255"));
     }
 
+    #[test]
+    fn ssh_connection_failure_classification() {
+        for (stderr, expected_kind, expected_io_kind) in [
+            (
+                "ssh: connect to host github.com port 22: Connection timed out",
+                SshConnectionFailureKind::TimedOut,
+                ErrorKind::TimedOut,
+            ),
+            (
+                "ssh: connect to host github.com port 22: Operation timed out",
+                SshConnectionFailureKind::TimedOut,
+                ErrorKind::TimedOut,
+            ),
+            (
+                "kex_exchange_identification: read: Connection timed out",
+                SshConnectionFailureKind::TimedOut,
+                ErrorKind::TimedOut,
+            ),
+            (
+                "Connection timed out during banner exchange",
+                SshConnectionFailureKind::TimedOut,
+                ErrorKind::TimedOut,
+            ),
+            (
+                "kex_exchange_identification: Connection closed by remote host",
+                SshConnectionFailureKind::ConnectionClosed,
+                ErrorKind::ConnectionReset,
+            ),
+            (
+                "kex_exchange_identification: read: Connection reset by peer",
+                SshConnectionFailureKind::ConnectionClosed,
+                ErrorKind::ConnectionReset,
+            ),
+            (
+                "ssh: connect to host 198.18.0.11 port 22: Connection reset by peer",
+                SshConnectionFailureKind::ConnectionClosed,
+                ErrorKind::ConnectionReset,
+            ),
+            (
+                "Connection closed by 198.18.0.11 port 22",
+                SshConnectionFailureKind::ConnectionClosed,
+                ErrorKind::ConnectionReset,
+            ),
+            (
+                "Connection reset by 198.18.0.11 port 22",
+                SshConnectionFailureKind::ConnectionClosed,
+                ErrorKind::ConnectionReset,
+            ),
+            (
+                "ssh: connect to host github.com port 22: Connection refused",
+                SshConnectionFailureKind::ConnectionRefused,
+                ErrorKind::ConnectionRefused,
+            ),
+            (
+                "ssh: Could not resolve hostname github.com: Temporary failure in name resolution",
+                SshConnectionFailureKind::HostResolutionFailed,
+                ErrorKind::NotConnected,
+            ),
+            (
+                "ssh: connect to host 2001:db8::1 port 22: Network is unreachable",
+                SshConnectionFailureKind::NetworkUnreachable,
+                ErrorKind::NotConnected,
+            ),
+            (
+                "ssh: connect to host github.com port 22: No route to host",
+                SshConnectionFailureKind::NetworkUnreachable,
+                ErrorKind::NotConnected,
+            ),
+            (
+                "ssh: connect to host 2001:db8::1 port 22: Network is unreachable\nssh: connect to host 198.18.0.11 port 22: Connection timed out",
+                SshConnectionFailureKind::TimedOut,
+                ErrorKind::TimedOut,
+            ),
+        ] {
+            let expected = SshConnectionFailed::new(expected_kind);
+            let mut output = pkt12_output_with_code(255);
+            output.stderr = Some(SshCapturedBytes::from_fixture(
+                format!("{stderr}\n{PKT12_SENTINEL}").as_bytes(),
+                SSH_STDERR_LIMIT,
+            ));
+            let error = finish_ssh_discovery_read_result(
+                pkt12_typed_error(),
+                "SSH read failed",
+                Ok(output),
+                Some(IoError::other("fixture cleanup warning")),
+            );
+            assert_eq!(error.kind(), expected_io_kind, "{stderr}");
+            assert_eq!(ssh_connection_failed(&error), Some(expected), "{stderr}");
+            assert_eq!(error.to_string(), expected.message(), "{stderr}");
+            assert!(!is_pkt_line_io_error(&error), "{stderr}");
+            let GitError::IOError(error) = ssh_discovery_read_error(error) else {
+                panic!("SSH connection failure must retain a typed IO carrier: {stderr}")
+            };
+            assert_eq!(error.to_string(), expected.message(), "{stderr}");
+            assert!(!error.to_string().contains(PKT12_SENTINEL));
+            assert!(!error.to_string().contains("cleanup warning"));
+        }
+
+        // Upload-pack / receive-pack advertisement reads also classify SSH transport failures.
+        let mut output = pkt12_output_with_code(255);
+        output.stderr = Some(SshCapturedBytes::from_fixture(
+            b"kex_exchange_identification: Connection closed by remote host",
+            SSH_STDERR_LIMIT,
+        ));
+        let transfer_error = wrap_ssh_read_error(
+            pkt12_typed_error(),
+            "SSH advertisement read failed",
+            Some(Ok(output)),
+        );
+        assert_eq!(
+            ssh_connection_failed(&transfer_error),
+            Some(SshConnectionFailed::new(
+                SshConnectionFailureKind::ConnectionClosed
+            ))
+        );
+        assert!(!is_pkt_line_io_error(&transfer_error));
+
+        // Precedence: host-key and public-key auth rejection take priority over earlier connect warnings.
+        let mut host_key_output = pkt12_output_with_code(255);
+        host_key_output.stderr = Some(SshCapturedBytes::from_fixture(
+            b"ssh: connect to host 2001:db8::1 port 22: Network is unreachable\nHost key verification failed.",
+            SSH_STDERR_LIMIT,
+        ));
+        let error = wrap_ssh_discovery_read_error(
+            pkt12_typed_error(),
+            "SSH read failed",
+            Some(Ok(host_key_output)),
+        );
+        assert!(
+            error
+                .get_ref()
+                .is_some_and(|inner| inner.is::<SshHostKeyUnconfirmed>())
+        );
+
+        let mut auth_output = pkt12_output_with_code(255);
+        auth_output.stderr = Some(SshCapturedBytes::from_fixture(
+            b"ssh: connect to host 2001:db8::1 port 22: Network is unreachable\ngit@github.com: Permission denied (publickey).",
+            SSH_STDERR_LIMIT,
+        ));
+        let error = wrap_ssh_discovery_read_error(
+            pkt12_typed_error(),
+            "SSH read failed",
+            Some(Ok(auth_output)),
+        );
+        assert!(is_ssh_public_key_authentication_failed(&error));
+
+        // Strict negative cases: must NOT classify as SshConnectionFailed.
+        for (stderr, code, stdout_observed, header_eof) in [
+            (
+                "ssh: connect to host github.com port 22: Connection timed out",
+                23,
+                false,
+                true,
+            ),
+            (
+                "ssh: connect to host github.com port 22: Connection timed out",
+                255,
+                true,
+                true,
+            ),
+            (
+                "ssh: connect to host github.com port 22: Connection timed out",
+                255,
+                false,
+                false,
+            ),
+            (
+                "kex_exchange_identification: banner line contains invalid characters",
+                255,
+                false,
+                true,
+            ),
+            ("remote banner says Connection timed out", 255, false, true),
+            (
+                "SSH fixture failed without authentication diagnostic.",
+                255,
+                false,
+                true,
+            ),
+        ] {
+            let mut output = pkt12_output_with_code(code);
+            output.stdout_observed = stdout_observed;
+            output.stderr = Some(SshCapturedBytes::from_fixture(
+                stderr.as_bytes(),
+                SSH_STDERR_LIMIT,
+            ));
+            let read_error = if header_eof {
+                pkt12_typed_error()
+            } else {
+                IoError::new(ErrorKind::InvalidData, PktLineError::TruncatedPayload)
+            };
+            let error =
+                wrap_ssh_discovery_read_error(read_error, "SSH read failed", Some(Ok(output)));
+            assert!(!is_ssh_connection_failed(&error), "{stderr}");
+        }
+    }
+
     fn pkt12_assert_wrapper(context: &'static str) {
         for output in [
             Ok(pkt12_output_with_code(0)),
@@ -3208,7 +4275,7 @@ pub(crate) mod tests {
     #[test]
     fn missing_shallow_capability_survives_ssh_cleanup_context() {
         let missing_capability = || {
-            generate_upload_pack_content_with_capabilities(
+            super::super::generate_upload_pack_content_with_capabilities(
                 &[],
                 &["1".repeat(40)],
                 &[],
@@ -3669,11 +4736,22 @@ pub(crate) mod tests {
             (b"".as_slice(), Some("Permission denied (publickey).")),
             (
                 b"".as_slice(),
+                Some("ssh: connect to host fixture.invalid port 22: Connection timed out"),
+            ),
+            (
+                b"".as_slice(),
+                Some("kex_exchange_identification: Connection closed by remote host"),
+            ),
+            (
+                b"".as_slice(),
                 Some("SSH fixture failed without authentication diagnostic."),
             ),
         ]) {
             let public_key_rejection = native_stderr
                 .is_some_and(|message| message.contains("Permission denied (publickey)"));
+            let expected_connection_failure = native_stderr.and_then(|message| {
+                ssh_connection_failure_line(message.as_bytes()).map(SshConnectionFailed::new)
+            });
             let expected_reason = if matches!(malformed, b"0001" | b"0002" | b"0003") {
                 PktLineError::InvalidFrameLength(
                     crate::git_protocol::PktFrameError::LengthBelowHeader,
@@ -3749,6 +4827,8 @@ pub(crate) mod tests {
                 .expect("malformed SSH command must terminate");
                 let expected_code = if public_key_rejection {
                     StableErrorCode::AuthPermissionDenied
+                } else if expected_connection_failure.is_some() {
+                    StableErrorCode::NetworkUnavailable
                 } else {
                     StableErrorCode::NetworkProtocol
                 };
@@ -3757,6 +4837,13 @@ pub(crate) mod tests {
                 if public_key_rejection {
                     assert_eq!(error.stable_code().as_str(), "LBR-AUTH-002");
                     assert_eq!(error.message(), SSH_PUBLIC_KEY_AUTHENTICATION_MESSAGE);
+                } else if let Some(connection_failure) = expected_connection_failure {
+                    assert_eq!(error.stable_code().as_str(), "LBR-NET-001");
+                    assert_eq!(error.message(), connection_failure.message());
+                    assert!(
+                        !error.message().contains(PKT_LINE_PROTOCOL_ERROR_PREFIX),
+                        "{command}: {error:?}"
+                    );
                 } else {
                     assert_eq!(error.stable_code().as_str(), "LBR-NET-002");
                     assert!(
@@ -3776,6 +4863,8 @@ pub(crate) mod tests {
                 }
                 let hint = if public_key_rejection {
                     SSH_PUBLIC_KEY_AUTHENTICATION_HINT
+                } else if let Some(connection_failure) = expected_connection_failure {
+                    connection_failure.hint()
                 } else if command == "push" {
                     "check the remote Git service or proxy response and retry"
                 } else {
@@ -3807,7 +4896,7 @@ pub(crate) mod tests {
                 checked += 1;
             }
         }
-        assert_eq!(checked, 60);
+        assert_eq!(checked, 70);
     }
 
     pub(crate) async fn read_test_stream<R: AsyncRead + Unpin>(
@@ -3985,7 +5074,7 @@ pub(crate) mod tests {
         // `ssh -G` is a local config dump; answer it before the failure counter
         // so host-key resolution does not consume a transport attempt.
         let text = format!(
-            "#!/bin/sh\nset -eu\nfor arg in \"$@\"; do\n  if [ \"$arg\" = \"-G\" ]; then\n    printf 'host fakehost\\nhostname fakehost\\nport 22\\n'\n    exit 0\n  fi\ndone\ncount=0\n[ -f {c} ] && count=$(cat {c})\nif [ \"$count\" -lt 1 ]; then\n  printf '%s\\n' {stderr} >&2\n  printf '%s' \"$((count+1))\" > {c}\n  exit 255\nfi\ncat {ad}\nexit 0\n",
+            "#!/bin/sh\nset -eu\nfor arg in \"$@\"; do\n  if [ \"$arg\" = \"-G\" ]; then\n    printf 'host fakehost\\nhostname fakehost\\nport 22\\nstricthostkeychecking ask\\n'\n    exit 0\n  fi\ndone\ncount=0\n[ -f {c} ] && count=$(cat {c})\nif [ \"$count\" -lt 1 ]; then\n  printf '%s\\n' {stderr} >&2\n  printf '%s' \"$((count+1))\" > {c}\n  exit 255\nfi\ncat {ad}\nexit 0\n",
             c = shell_single_quote(counter.to_str().unwrap()),
             stderr = shell_single_quote(fail_stderr),
             ad = shell_single_quote(ad.to_str().unwrap()),
@@ -4009,7 +5098,7 @@ pub(crate) mod tests {
         use std::os::unix::fs::PermissionsExt;
         let script = root.join("resolved_target_ssh.sh");
         let text = format!(
-            "#!/bin/sh\nset -eu\nfor arg in \"$@\"; do\n  if [ \"$arg\" = \"-G\" ]; then\n    printf 'host github.com\\nhostname ssh.github.com\\nport 443\\nuserknownhostsfile %s\\n' {kh}\n    exit 0\n  fi\ndone\nif [ -f {kh} ] && grep -Fq {token} {kh}; then\n  cat {ad}\n  exit 0\nfi\nprintf '%s\\n' 'Host key verification failed.' >&2\nexit 255\n",
+            "#!/bin/sh\nset -eu\nfor arg in \"$@\"; do\n  if [ \"$arg\" = \"-G\" ]; then\n    printf 'host github.com\\nhostname ssh.github.com\\nport 443\\nstricthostkeychecking ask\\nuserknownhostsfile %s\\n' {kh}\n    exit 0\n  fi\ndone\nif [ -f {kh} ] && grep -Fq {token} {kh}; then\n  cat {ad}\n  exit 0\nfi\nprintf '%s\\n' 'Host key verification failed.' >&2\nexit 255\n",
             kh = shell_single_quote(known_hosts.to_str().unwrap()),
             token = shell_single_quote(expected_token),
             ad = shell_single_quote(ad.to_str().unwrap()),
@@ -4023,10 +5112,58 @@ pub(crate) mod tests {
     fn write_keyscan_script(root: &std::path::Path, line: &str) -> std::path::PathBuf {
         use std::os::unix::fs::PermissionsExt;
         let script = root.join("keyscan.sh");
-        let text = format!("#!/bin/sh\necho {line}\n", line = shell_single_quote(line));
+        let text = format!(
+            "#!/bin/sh\nprintf '%s\\n' {line}\n",
+            line = shell_single_quote(line)
+        );
         std::fs::write(&script, text).unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         script
+    }
+
+    /// Generate a real SSH host key via `ssh-keygen` and verify its SHA-256
+    /// fingerprint via `ssh-keygen -E sha256 -lf`.
+    #[cfg(unix)]
+    fn generate_test_ssh_key(
+        root: &std::path::Path,
+        stem: &str,
+        key_type_arg: &str,
+        bits: Option<&str>,
+    ) -> (String, String, String) {
+        let key_base = root.join(stem);
+        let pubfile = root.join(format!("{stem}.pub"));
+        let mut cmd = std::process::Command::new("ssh-keygen");
+        cmd.args([
+            "-t",
+            key_type_arg,
+            "-f",
+            key_base.to_str().unwrap(),
+            "-N",
+            "",
+        ]);
+        if let Some(bits) = bits {
+            cmd.args(["-b", bits]);
+        }
+        assert!(
+            cmd.status().unwrap().success(),
+            "ssh-keygen must generate {key_type_arg} fixture key"
+        );
+        let pubtext = std::fs::read_to_string(&pubfile).unwrap();
+        let mut parts = pubtext.split_whitespace();
+        let key_type = parts.next().unwrap().to_string();
+        let blob = parts.next().unwrap().to_string();
+        let fp_output = std::process::Command::new("ssh-keygen")
+            .args(["-E", "sha256", "-lf", pubfile.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(fp_output.status.success(), "ssh-keygen -lf must succeed");
+        let expected_fp = String::from_utf8(fp_output.stdout)
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .to_string();
+        (key_type, blob, expected_fp)
     }
 
     /// Build an `SshClient` wired to fake ssh/keyscan plus an injectable prompt
@@ -4056,6 +5193,7 @@ pub(crate) mod tests {
                 prompt_read.lock().unwrap().push(text.to_string());
                 Ok(())
             }),
+            write_known_hosts: Box::new(append_known_hosts_entries),
         };
         let client = SshClient::from_ssh_spec("git@fakehost:repo")
             .unwrap()
@@ -4076,8 +5214,6 @@ pub(crate) mod tests {
         let ad = root.path().join("ad");
         let counter = root.path().join("count");
         let known_hosts = root.path().join("known_hosts");
-        let key_base = root.path().join("id");
-        let pubfile = root.path().join("id.pub");
         let ssh_script = write_interactive_ssh_script(
             root.path(),
             &ad,
@@ -4086,28 +5222,8 @@ pub(crate) mod tests {
         );
         std::fs::write(&ad, b"0000").unwrap();
 
-        assert!(
-            std::process::Command::new("ssh-keygen")
-                .args(["-t", "ed25519", "-f", key_base.to_str().unwrap(), "-N", ""])
-                .status()
-                .unwrap()
-                .success(),
-            "ssh-keygen must generate a fixture key"
-        );
-        let pubtext = std::fs::read_to_string(&pubfile).unwrap();
-        let mut parts = pubtext.split_whitespace();
-        let key_type = parts.next().unwrap().to_string();
-        let blob = parts.next().unwrap().to_string();
-        let fp_output = std::process::Command::new("ssh-keygen")
-            .args(["-E", "sha256", "-lf", pubfile.to_str().unwrap()])
-            .output()
-            .unwrap();
-        let expected_fp = String::from_utf8(fp_output.stdout)
-            .unwrap()
-            .split_whitespace()
-            .nth(1)
-            .unwrap()
-            .to_string();
+        let (key_type, blob, expected_fp) =
+            generate_test_ssh_key(root.path(), "id_accept", "ed25519", None);
         let keyscan_line = format!("fakehost {key_type} {blob}");
         let keyscan_script = write_keyscan_script(root.path(), &keyscan_line);
 
@@ -4162,8 +5278,9 @@ pub(crate) mod tests {
             "Host key verification failed.",
         );
         std::fs::write(&ad, b"0000").unwrap();
-        let keyscan_line = "fakehost ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIG8pcsF4tFk4q1mQtC0Zz0Yv";
-        let keyscan_script = write_keyscan_script(root.path(), keyscan_line);
+        let (key_type, blob, _) = generate_test_ssh_key(root.path(), "id_reject", "ed25519", None);
+        let keyscan_line = format!("fakehost {key_type} {blob}");
+        let keyscan_script = write_keyscan_script(root.path(), &keyscan_line);
 
         let prompt = Arc::new(Mutex::new(Vec::<String>::new()));
         let (client, _ssh, _keyscan) = interactive_client(
@@ -4206,10 +5323,9 @@ pub(crate) mod tests {
             "Host key verification failed.",
         );
         std::fs::write(&ad, b"0000").unwrap();
-        let keyscan_script = write_keyscan_script(
-            root.path(),
-            "fakehost ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIG8pcsF4tFk4q1mQtC0Zz0Yv",
-        );
+        let (key_type, blob, _) = generate_test_ssh_key(root.path(), "id_eof", "ed25519", None);
+        let keyscan_line = format!("fakehost {key_type} {blob}");
+        let keyscan_script = write_keyscan_script(root.path(), &keyscan_line);
 
         let prompt = Arc::new(Mutex::new(Vec::<String>::new()));
         let (client, _ssh, _keyscan) = interactive_client(
@@ -4248,16 +5364,17 @@ pub(crate) mod tests {
             "REMOTE HOST IDENTIFICATION HAS CHANGED; Host key verification failed.",
         );
         std::fs::write(&ad, b"0000").unwrap();
-        let keyscan_script = write_keyscan_script(
-            root.path(),
-            "fakehost ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIG8pcsF4tFk4q1mQtC0Zz0Yv",
-        );
+        let (key_type, blob, _) = generate_test_ssh_key(root.path(), "id_changed", "ed25519", None);
+        let keyscan_line = format!("fakehost {key_type} {blob}");
+        let keyscan_script = write_keyscan_script(root.path(), &keyscan_line);
 
         use crate::utils::test::ScopedEnvVar;
         let _ssh = ScopedEnvVar::set("LIBRA_SSH_COMMAND", &ssh_script);
         let _keyscan = ScopedEnvVar::set("LIBRA_SSH_KEYSCAN_COMMAND", &keyscan_script);
         let answers = Arc::new(AtomicUsize::new(0));
         let answers_read = answers.clone();
+        let prompts = Arc::new(AtomicUsize::new(0));
+        let prompts_written = prompts.clone();
         let confirmation = HostKeyConfirmation {
             known_hosts_path: known_hosts.clone(),
             keyscan_command: None,
@@ -4265,7 +5382,11 @@ pub(crate) mod tests {
                 answers_read.fetch_add(1, Ordering::SeqCst);
                 Ok("yes\n".to_string())
             }),
-            write_prompt: Box::new(|_| Ok(())),
+            write_prompt: Box::new(move |_| {
+                prompts_written.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }),
+            write_known_hosts: Box::new(append_known_hosts_entries),
         };
         let client = SshClient::from_ssh_spec("git@fakehost:repo")
             .unwrap()
@@ -4283,14 +5404,85 @@ pub(crate) mod tests {
             "changed key must surface the changed error: {error:?}"
         );
         assert_eq!(
+            prompts.load(Ordering::SeqCst),
+            0,
+            "changed key must never invoke prompt writer"
+        );
+        assert_eq!(
             answers.load(Ordering::SeqCst),
             0,
-            "changed key must never prompt"
+            "changed key must never invoke answer reader"
         );
         assert!(
             !known_hosts.exists(),
             "changed key must not write known_hosts"
         );
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn ssh_host_key_tty_eligibility_matrix() {
+        use std::{collections::BTreeSet, io::IsTerminal};
+
+        use crate::utils::{output::OutputConfig, test::ScopedEnvVar};
+
+        let modes: [(&str, OutputConfig); 3] = [
+            ("human", OutputConfig::default()),
+            (
+                "json",
+                OutputConfig::resolve(Some("pretty"), false, false, "auto", false, false, "auto"),
+            ),
+            (
+                "machine",
+                OutputConfig::resolve(None, true, false, "auto", false, false, "auto"),
+            ),
+        ];
+
+        let mut executed = BTreeSet::new();
+        let mut expected = BTreeSet::new();
+        for (mode_name, output) in &modes {
+            for stdin_tty in [false, true] {
+                for stdout_tty in [false, true] {
+                    for stderr_tty in [false, true] {
+                        let case_id = format!(
+                            "{mode_name}|{}-{}-{}",
+                            u8::from(stdin_tty),
+                            u8::from(stdout_tty),
+                            u8::from(stderr_tty),
+                        );
+                        expected.insert(case_id.clone());
+                        let eligible = host_key_confirmation_eligible(
+                            output, stdin_tty, stdout_tty, stderr_tty,
+                        );
+                        let want = *mode_name == "human" && stdin_tty && stdout_tty && stderr_tty;
+                        assert_eq!(eligible, want, "unexpected eligibility for case {case_id}");
+                        executed.insert(case_id);
+                    }
+                }
+            }
+        }
+        assert_eq!(executed.len(), 24, "must execute all 24 truth-table cases");
+        assert_eq!(executed, expected);
+
+        let all_tty = std::io::stdin().is_terminal()
+            && std::io::stdout().is_terminal()
+            && std::io::stderr().is_terminal();
+
+        // Production entry must never allow LIBRA_SSH_HOST_KEY_CONFIRM to bypass TTY checks.
+        for override_val in [None, Some("1")] {
+            let _guard = match override_val {
+                Some(v) => ScopedEnvVar::set("LIBRA_SSH_HOST_KEY_CONFIRM", v),
+                None => ScopedEnvVar::unset("LIBRA_SSH_HOST_KEY_CONFIRM"),
+            };
+            for (mode_name, output) in &modes {
+                let got = host_key_confirmation_for_output(output).is_some();
+                let want = *mode_name == "human" && all_tty;
+                assert_eq!(
+                    got, want,
+                    "host_key_confirmation_for_output mismatch for mode={mode_name}, override={override_val:?}"
+                );
+            }
+        }
     }
 
     /// The trust entry must use the identity OpenSSH resolves from
@@ -4393,16 +5585,117 @@ pub(crate) mod tests {
 
     #[test]
     fn resolve_host_key_answer_matrix() {
-        let fps = vec!["SHA256:AbCdEf".to_string()];
-        assert_eq!(resolve_host_key_answer("yes\n", &fps), Some(true));
-        assert_eq!(resolve_host_key_answer("YES", &fps), Some(true));
-        assert_eq!(resolve_host_key_answer("no\n", &fps), Some(false));
-        assert_eq!(resolve_host_key_answer("", &fps), Some(false));
-        assert_eq!(resolve_host_key_answer("   \n", &fps), Some(false));
-        assert_eq!(resolve_host_key_answer("SHA256:abcdef", &fps), Some(true));
-        assert_eq!(resolve_host_key_answer("sha256:abcdef", &fps), Some(true));
-        assert_eq!(resolve_host_key_answer("abcdef", &fps), Some(true));
-        assert_eq!(resolve_host_key_answer("gibberish", &fps), None);
+        use std::collections::BTreeSet;
+
+        let candidates = vec![
+            ValidatedHostKey {
+                algorithm: "ssh-ed25519",
+                blob_b64: "AAAAC3NzaC1lZDI1NTE5AAAAIMockKeyA".to_string(),
+                fingerprint: "SHA256:AbCdEf123456".to_string(),
+            },
+            ValidatedHostKey {
+                algorithm: "ssh-rsa",
+                blob_b64: "AAAAB3NzaC1yc2EAAAAMockKeyB".to_string(),
+                fingerprint: "SHA256:ZyXwVu987654".to_string(),
+            },
+        ];
+
+        let cases: [(&str, &str, HostKeySelection); 8] = [
+            ("yes", "yes\n", HostKeySelection::All),
+            ("no", "no\n", HostKeySelection::Reject),
+            ("eof", "", HostKeySelection::Reject),
+            ("full", "SHA256:AbCdEf123456\n", HostKeySelection::Single(0)),
+            (
+                "without-prefix",
+                "ZyXwVu987654",
+                HostKeySelection::Single(1),
+            ),
+            (
+                "prefix-case",
+                "sha256:AbCdEf123456",
+                HostKeySelection::Single(0),
+            ),
+            (
+                "body-case-mismatch",
+                "SHA256:abcdef123456",
+                HostKeySelection::Retry,
+            ),
+            ("unknown", "gibberish", HostKeySelection::Retry),
+        ];
+
+        let mut executed = BTreeSet::new();
+        for (case_id, answer, expected) in cases {
+            assert_eq!(
+                resolve_host_key_answer(answer, &candidates),
+                expected,
+                "resolve_host_key_answer mismatch for case {case_id}"
+            );
+            executed.insert(case_id);
+        }
+        let expected_ids: BTreeSet<&str> = [
+            "yes",
+            "no",
+            "eof",
+            "full",
+            "without-prefix",
+            "prefix-case",
+            "body-case-mismatch",
+            "unknown",
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(executed, expected_ids);
+        assert_eq!(
+            resolve_host_key_answer("YES", &candidates),
+            HostKeySelection::All
+        );
+        assert_eq!(
+            resolve_host_key_answer("   \n", &candidates),
+            HostKeySelection::Reject
+        );
+    }
+
+    #[test]
+    fn resolve_host_key_answer_handles_multibyte_utf8_without_panicking() {
+        let candidates = vec![ValidatedHostKey {
+            algorithm: "ssh-ed25519",
+            blob_b64: "AAAAC3NzaC1lZDI1NTE5AAAAIMockKeyA".to_string(),
+            fingerprint: "SHA256:AbCdEf123456".to_string(),
+        }];
+
+        // Inputs whose byte offset 7 lands inside a multi-byte UTF-8 sequence,
+        // as well as mixed ASCII/UTF-8 and whitespace-only/rejection edge cases.
+        for answer in [
+            "éééé",
+            "  éééé\n",
+            "😀😀",
+            "😀abcdef",
+            "中文指紋測試",
+            "sha256:中文指紋",
+            "SHA256:",
+            "sha256:",
+            "aéééé",
+        ] {
+            assert_eq!(
+                resolve_host_key_answer(answer, &candidates),
+                HostKeySelection::Retry,
+                "non-ASCII answer {answer:?} must safely return Retry without panicking"
+            );
+        }
+
+        // Confirm rejection and valid matching still behave identically.
+        assert_eq!(
+            resolve_host_key_answer("no", &candidates),
+            HostKeySelection::Reject
+        );
+        assert_eq!(
+            resolve_host_key_answer("\u{3000}", &candidates),
+            HostKeySelection::Reject
+        );
+        assert_eq!(
+            resolve_host_key_answer("sha256:AbCdEf123456", &candidates),
+            HostKeySelection::Single(0)
+        );
     }
 
     #[test]
@@ -4412,6 +5705,7 @@ host github.com
 user git
 hostname ssh.github.com
 port 443
+stricthostkeychecking ask
 userknownhostsfile /tmp/libra-known-hosts /tmp/libra-known-hosts2
 identityfile ~/.ssh/id_ed25519
 ";
@@ -4420,29 +5714,45 @@ identityfile ~/.ssh/id_ed25519
         assert_eq!(target.port, 443);
         assert_eq!(target.host_key_alias, None);
         assert_eq!(
-            target.known_hosts_path.as_deref(),
-            Some(std::path::Path::new("/tmp/libra-known-hosts"))
+            target.known_hosts,
+            KnownHostsDestination::Path(std::path::PathBuf::from("/tmp/libra-known-hosts"))
         );
+        assert_eq!(
+            target.strict_host_key_checking,
+            Some(OpenSshStrictHostKeyChecking::Ask)
+        );
+        assert!(target.allows_interactive_host_key_confirmation());
         assert_eq!(target.known_hosts_token(), "[ssh.github.com]:443");
     }
 
     #[test]
     fn parse_ssh_g_output_prefers_host_key_alias_and_ignores_none() {
         let target = parse_ssh_g_output(
-            "hostname example.com\nport 2222\nhostkeyalias corp-alias\n",
+            "hostname example.com\nport 2222\nhostkeyalias corp-alias\nstricthostkeychecking ask\n",
             22,
         )
         .expect("hostname must parse");
         assert_eq!(target.known_hosts_token(), "corp-alias");
+        assert_eq!(target.known_hosts, KnownHostsDestination::Unconfigured);
+        assert!(target.allows_interactive_host_key_confirmation());
 
-        let target = parse_ssh_g_output(
-            "hostname example.com\nport 22\nhostkeyalias none\nuserknownhostsfile none\n",
+        let target_none = parse_ssh_g_output(
+            "hostname example.com\nport 22\nhostkeyalias none\nstricthostkeychecking ask\nuserknownhostsfile none\n",
             22,
         )
         .expect("hostname must parse");
-        assert_eq!(target.host_key_alias, None);
-        assert_eq!(target.known_hosts_path, None);
-        assert_eq!(target.known_hosts_token(), "example.com");
+        assert_eq!(target_none.host_key_alias, None);
+        assert_eq!(target_none.known_hosts, KnownHostsDestination::Disabled);
+        assert!(!target_none.allows_interactive_host_key_confirmation());
+        assert_eq!(target_none.known_hosts_token(), "example.com");
+
+        let target_devnull = parse_ssh_g_output(
+            "hostname example.com\nport 22\nstricthostkeychecking ask\nuserknownhostsfile /dev/null\n",
+            22,
+        )
+        .expect("hostname must parse");
+        assert_eq!(target_devnull.known_hosts, KnownHostsDestination::Disabled);
+        assert!(!target_devnull.allows_interactive_host_key_confirmation());
     }
 
     #[test]
@@ -4452,5 +5762,2212 @@ identityfile ~/.ssh/id_ed25519
             .expect("hostname must parse without an explicit port");
         assert_eq!(target.port, 2222);
         assert_eq!(target.known_hosts_token(), "[github.com]:2222");
+    }
+
+    #[test]
+    fn ssh_g_effective_policy_matrix() {
+        use std::collections::BTreeSet;
+
+        let mut executed = BTreeSet::new();
+
+        for (case_id, ssh_g_out, want_allowed) in [
+            (
+                "ask",
+                "hostname example.com\nport 22\nstricthostkeychecking ask\nproxycommand none\nproxyjump none\n",
+                true,
+            ),
+            (
+                "true",
+                "hostname example.com\nport 22\nstricthostkeychecking true\n",
+                false,
+            ),
+            (
+                "false",
+                "hostname example.com\nport 22\nstricthostkeychecking false\n",
+                false,
+            ),
+            (
+                "yes",
+                "hostname example.com\nport 22\nstricthostkeychecking yes\n",
+                false,
+            ),
+            (
+                "no",
+                "hostname example.com\nport 22\nstricthostkeychecking no\n",
+                false,
+            ),
+            (
+                "accept-new",
+                "hostname example.com\nport 22\nstricthostkeychecking accept-new\n",
+                false,
+            ),
+            ("missing", "hostname example.com\nport 22\n", false),
+            (
+                "unknown",
+                "hostname example.com\nport 22\nstricthostkeychecking maybe\n",
+                false,
+            ),
+            (
+                "known-hosts-none",
+                "hostname example.com\nport 22\nstricthostkeychecking ask\nuserknownhostsfile none\n",
+                false,
+            ),
+            (
+                "known-hosts-devnull",
+                "hostname example.com\nport 22\nstricthostkeychecking ask\nuserknownhostsfile /dev/null\n",
+                false,
+            ),
+            (
+                "proxy-command",
+                "hostname example.com\nport 22\nstricthostkeychecking ask\nproxycommand ssh -W %h:%p bastion\n",
+                false,
+            ),
+            (
+                "proxy-jump",
+                "hostname example.com\nport 22\nstricthostkeychecking ask\nproxyjump bastion.example.com\n",
+                false,
+            ),
+        ] {
+            let parsed = parse_ssh_g_output(ssh_g_out, 22).expect("valid hostname");
+            assert_eq!(
+                parsed.allows_interactive_host_key_confirmation(),
+                want_allowed,
+                "case {case_id}: unexpected confirmation eligibility"
+            );
+            if case_id == "known-hosts-none" || case_id == "known-hosts-devnull" {
+                assert_eq!(
+                    parsed.known_hosts,
+                    KnownHostsDestination::Disabled,
+                    "case {case_id}: must model explicit disable separately from Unconfigured"
+                );
+            } else {
+                assert_eq!(
+                    parsed.known_hosts,
+                    KnownHostsDestination::Unconfigured,
+                    "case {case_id}: omitted userknownhostsfile must remain Unconfigured"
+                );
+            }
+            if case_id == "proxy-command" || case_id == "proxy-jump" {
+                assert!(parsed.proxy_active, "case {case_id}: proxy must be active");
+            } else {
+                assert!(
+                    !parsed.proxy_active,
+                    "case {case_id}: proxy must be inactive"
+                );
+            }
+            executed.insert(case_id);
+        }
+
+        // transport-options: `ssh -G` must receive the exact same config-affecting
+        // options and user@host target as the real SSH transport.
+        {
+            let client = SshClient::from_ssh_spec("ssh://alice@example.com:2222/org/repo.git")
+                .unwrap()
+                .with_key_path("/tmp/test-id-key".to_string())
+                .with_strict_host_key_checking("ask".to_string())
+                .unwrap();
+            let transport_opts = client.build_transport_ssh_options();
+            let ssh_g_args = client.build_ssh_g_args();
+            let mut expected_ssh_g: Vec<std::ffi::OsString> = vec!["-G".into()];
+            expected_ssh_g.extend(transport_opts);
+            expected_ssh_g.push("alice@example.com".into());
+            assert_eq!(ssh_g_args, expected_ssh_g);
+            assert!(ssh_g_args.iter().any(|a| a == "-p"));
+            assert!(ssh_g_args.iter().any(|a| a == "2222"));
+            assert!(ssh_g_args.iter().any(|a| a == "-i"));
+            assert!(ssh_g_args.iter().any(|a| a == "/tmp/test-id-key"));
+            assert!(ssh_g_args.iter().any(|a| a == "BatchMode=yes"));
+            executed.insert("transport-options");
+        }
+
+        let expected: BTreeSet<&str> = [
+            "ask",
+            "true",
+            "false",
+            "yes",
+            "no",
+            "accept-new",
+            "missing",
+            "unknown",
+            "transport-options",
+            "known-hosts-none",
+            "known-hosts-devnull",
+            "proxy-command",
+            "proxy-jump",
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(executed, expected);
+    }
+
+    #[cfg(unix)]
+    fn write_custom_ssh_g_script(
+        root: &std::path::Path,
+        name: &str,
+        ad: &std::path::Path,
+        counter: &std::path::Path,
+        ssh_g_body: &str,
+        fail_stderr: &str,
+    ) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let script = root.join(name);
+        let text = format!(
+            "#!/bin/sh\nset -eu\nfor arg in \"$@\"; do\n  if [ \"$arg\" = \"-G\" ]; then\n    {ssh_g_body}\n  fi\ndone\ncount=0\n[ -f {c} ] && count=$(cat {c})\nprintf '%s' \"$((count+1))\" > {c}\nif [ \"$count\" -lt 1 ]; then\n  printf '%s\\n' {stderr} >&2\n  exit 255\nfi\ncat {ad}\nexit 0\n",
+            c = shell_single_quote(counter.to_str().unwrap()),
+            stderr = shell_single_quote(fail_stderr),
+            ad = shell_single_quote(ad.to_str().unwrap()),
+        );
+        std::fs::write(&script, text).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        script
+    }
+
+    #[cfg(unix)]
+    fn write_marker_keyscan_script(
+        root: &std::path::Path,
+        name: &str,
+        lines: &str,
+        marker: &std::path::Path,
+    ) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let script = root.join(name);
+        let text = format!(
+            "#!/bin/sh\nprintf 'ran\\n' > {m}\nprintf '%s\\n' {lines}\n",
+            m = shell_single_quote(marker.to_str().unwrap()),
+            lines = shell_single_quote(lines),
+        );
+        std::fs::write(&script, text).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        script
+    }
+
+    #[cfg(unix)]
+    fn is_process_alive(pid: u32) -> bool {
+        let stat_path = std::path::PathBuf::from(format!("/proc/{pid}/stat"));
+        if let Ok(stat) = std::fs::read_to_string(&stat_path) {
+            // A zombie process would still exist in /proc with state 'Z' if not reaped.
+            return !stat.is_empty();
+        }
+        false
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ssh_host_key_effective_policy_gate_matrix() {
+        use std::{
+            collections::BTreeSet,
+            sync::atomic::{AtomicUsize, Ordering},
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        let (key_type, blob, _) =
+            generate_test_ssh_key(root.path(), "gate_ed25519", "ed25519", None);
+        let keyscan_line = format!("fakehost {key_type} {blob}");
+        let sentinel = b"existing.example ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAISentinel0000000000000000000000000=\n";
+
+        let cases: [(&str, &str, String, bool); 15] = [
+            (
+                "explicit-yes",
+                "yes",
+                "printf 'hostname fakehost\\nport 22\\nstricthostkeychecking ask\\n'; exit 0".to_string(),
+                false,
+            ),
+            (
+                "unset-openssh-yes",
+                "ask",
+                "printf 'hostname fakehost\\nport 22\\nstricthostkeychecking yes\\n'; exit 0".to_string(),
+                false,
+            ),
+            (
+                "true",
+                "ask",
+                "printf 'hostname fakehost\\nport 22\\nstricthostkeychecking true\\n'; exit 0".to_string(),
+                false,
+            ),
+            (
+                "false",
+                "ask",
+                "printf 'hostname fakehost\\nport 22\\nstricthostkeychecking false\\n'; exit 0".to_string(),
+                false,
+            ),
+            (
+                "literal-no",
+                "ask",
+                "printf 'hostname fakehost\\nport 22\\nstricthostkeychecking no\\n'; exit 0".to_string(),
+                false,
+            ),
+            (
+                "accept-new",
+                "ask",
+                "printf 'hostname fakehost\\nport 22\\nstricthostkeychecking accept-new\\n'; exit 0".to_string(),
+                false,
+            ),
+            (
+                "missing",
+                "ask",
+                "printf 'hostname fakehost\\nport 22\\n'; exit 0".to_string(),
+                false,
+            ),
+            (
+                "unknown",
+                "ask",
+                "printf 'hostname fakehost\\nport 22\\nstricthostkeychecking bogus\\n'; exit 0".to_string(),
+                false,
+            ),
+            ("ssh-g-failed", "ask", "exit 255".to_string(), false),
+            (
+                "malformed",
+                "ask",
+                "printf 'garbage-without-hostname\\n'; exit 0".to_string(),
+                false,
+            ),
+            (
+                "known-hosts-none",
+                "ask",
+                "printf 'hostname fakehost\\nport 22\\nstricthostkeychecking ask\\nuserknownhostsfile none\\n'; exit 0".to_string(),
+                false,
+            ),
+            (
+                "known-hosts-devnull",
+                "ask",
+                "printf 'hostname fakehost\\nport 22\\nstricthostkeychecking ask\\nuserknownhostsfile /dev/null\\n'; exit 0".to_string(),
+                false,
+            ),
+            (
+                "proxy-command",
+                "ask",
+                "printf 'hostname fakehost\\nport 22\\nstricthostkeychecking ask\\nproxycommand ssh -W %%h:%%p jump\\n'; exit 0".to_string(),
+                false,
+            ),
+            (
+                "proxy-jump",
+                "ask",
+                "printf 'hostname fakehost\\nport 22\\nstricthostkeychecking ask\\nproxyjump jump.internal\\n'; exit 0".to_string(),
+                false,
+            ),
+            (
+                "ask-control",
+                "ask",
+                "printf 'hostname fakehost\\nport 22\\nstricthostkeychecking ask\\nproxycommand none\\nproxyjump none\\n'; exit 0".to_string(),
+                true,
+            ),
+        ];
+
+        let mut executed = BTreeSet::new();
+        for (case_id, libra_policy, ssh_g_body, expect_accept) in cases {
+            let case_dir = root.path().join(case_id);
+            std::fs::create_dir_all(&case_dir).unwrap();
+            let ad = case_dir.join("ad");
+            std::fs::write(&ad, b"0000").unwrap();
+            let counter = case_dir.join("count");
+            let fallback_kh = case_dir.join("known_hosts");
+            std::fs::write(&fallback_kh, sentinel).unwrap();
+            let keyscan_marker = case_dir.join("keyscan.marker");
+
+            let ssh_script = write_custom_ssh_g_script(
+                &case_dir,
+                "ssh.sh",
+                &ad,
+                &counter,
+                &ssh_g_body,
+                "Host key verification failed.",
+            );
+            let keyscan_script = write_marker_keyscan_script(
+                &case_dir,
+                "keyscan.sh",
+                &keyscan_line,
+                &keyscan_marker,
+            );
+
+            let prompts = Arc::new(AtomicUsize::new(0));
+            let prompts_clone = prompts.clone();
+            let confirmation = HostKeyConfirmation {
+                known_hosts_path: fallback_kh.clone(),
+                keyscan_command: Some(keyscan_script),
+                read_answer: Box::new(|| Ok("yes\n".to_string())),
+                write_prompt: Box::new(move |_| {
+                    prompts_clone.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                }),
+                write_known_hosts: Box::new(append_known_hosts_entries),
+            };
+            let client = SshClient::from_ssh_spec("git@fakehost:repo")
+                .unwrap()
+                .with_ssh_command(ssh_script)
+                .with_strict_host_key_checking(libra_policy.to_string())
+                .unwrap()
+                .with_host_key_confirmation(confirmation)
+                .with_idle_timeout(PKT11_FIXTURE_IDLE_TIMEOUT);
+
+            let result = client.discovery_reference(ServiceType::UploadPack).await;
+            let attempts: usize = std::fs::read_to_string(&counter)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+
+            if expect_accept {
+                assert!(
+                    result.is_ok(),
+                    "case {case_id}: ask-control must accept and retry, got {:?}",
+                    result.err()
+                );
+                assert_eq!(attempts, 2, "case {case_id}: must retry once after accept");
+                assert!(keyscan_marker.exists(), "case {case_id}: keyscan must run");
+                assert!(
+                    prompts.load(Ordering::SeqCst) >= 1,
+                    "case {case_id}: prompt must run"
+                );
+                let content = std::fs::read(&fallback_kh).unwrap();
+                assert!(
+                    content.starts_with(sentinel),
+                    "case {case_id}: sentinel must be preserved"
+                );
+                assert!(
+                    String::from_utf8_lossy(&content).contains(&keyscan_line),
+                    "case {case_id}: accepted key must be appended"
+                );
+            } else {
+                let err = result.expect_err(&format!("case {case_id}: must fail closed"));
+                assert!(
+                    git_error_is_host_key_untrusted(&err),
+                    "case {case_id}: must preserve original untrusted error, got {err:?}"
+                );
+                assert_eq!(attempts, 1, "case {case_id}: must not retry discovery");
+                assert!(
+                    !keyscan_marker.exists(),
+                    "case {case_id}: must not invoke keyscan"
+                );
+                assert_eq!(
+                    prompts.load(Ordering::SeqCst),
+                    0,
+                    "case {case_id}: must not invoke prompt writer"
+                );
+                assert_eq!(
+                    std::fs::read(&fallback_kh).unwrap().as_slice(),
+                    sentinel,
+                    "case {case_id}: known_hosts sentinel must be untouched"
+                );
+            }
+            executed.insert(case_id);
+        }
+
+        let expected: BTreeSet<&str> = [
+            "explicit-yes",
+            "unset-openssh-yes",
+            "true",
+            "false",
+            "literal-no",
+            "accept-new",
+            "missing",
+            "unknown",
+            "ssh-g-failed",
+            "malformed",
+            "known-hosts-none",
+            "known-hosts-devnull",
+            "proxy-command",
+            "proxy-jump",
+            "ask-control",
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(executed, expected);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ssh_g_oversized_output_fails_closed() {
+        use std::{
+            os::unix::fs::PermissionsExt,
+            sync::atomic::{AtomicUsize, Ordering},
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        let (key_type, blob, _) =
+            generate_test_ssh_key(root.path(), "sshg_cap_ed25519", "ed25519", None);
+        let keyscan_line = format!("fakehost {key_type} {blob}");
+        let sentinel = b"sentinel.example ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAISentinelCap000000000000000000000=\n";
+
+        // 1. at-limit: exact 65536 bytes on stdout and 65536 bytes on stderr must succeed.
+        {
+            let header = "hostname fakehost\nport 22\nstricthostkeychecking ask\n";
+            let pad_len = SSH_STDERR_LIMIT - header.len();
+            let mut at_limit_stdout = Vec::with_capacity(SSH_STDERR_LIMIT);
+            at_limit_stdout.extend_from_slice(header.as_bytes());
+            at_limit_stdout.resize(SSH_STDERR_LIMIT - 1, b'x');
+            at_limit_stdout.push(b'\n');
+            assert_eq!(at_limit_stdout.len(), SSH_STDERR_LIMIT);
+            let out_file = root.path().join("sshg_at_limit.out");
+            let err_file = root.path().join("sshg_at_limit.err");
+            std::fs::write(&out_file, &at_limit_stdout).unwrap();
+            std::fs::write(&err_file, vec![b'e'; SSH_STDERR_LIMIT]).unwrap();
+
+            let script = root.path().join("sshg_at_limit.sh");
+            std::fs::write(
+                &script,
+                format!(
+                    "#!/bin/sh\ncat {out}\ncat {err} >&2\nexit 0\n",
+                    out = shell_single_quote(out_file.to_str().unwrap()),
+                    err = shell_single_quote(err_file.to_str().unwrap()),
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let client = SshClient::from_ssh_spec("git@fakehost:repo")
+                .unwrap()
+                .with_ssh_command(script)
+                .with_idle_timeout(Duration::from_secs(5));
+            let parsed = client
+                .run_ssh_g()
+                .await
+                .expect("at-limit (65536 bytes) ssh -G must succeed");
+            assert_eq!(parsed.host, "fakehost");
+            assert!(parsed.allows_interactive_host_key_confirmation());
+            let _ = pad_len;
+        }
+
+        // 2. limit+1 on stdout and limit+1 on stderr must fail closed, kill & reap child,
+        // and prevent keyscan/prompt/write/retry.
+        for stream in ["stdout", "stderr"] {
+            let case_dir = root.path().join(format!("sshg_over_{stream}"));
+            std::fs::create_dir_all(&case_dir).unwrap();
+            let ad = case_dir.join("ad");
+            std::fs::write(&ad, b"0000").unwrap();
+            let counter = case_dir.join("count");
+            let pid_file = case_dir.join("child.pid");
+            let known_hosts = case_dir.join("known_hosts");
+            std::fs::write(&known_hosts, sentinel).unwrap();
+            let keyscan_marker = case_dir.join("keyscan.marker");
+            let over_file = case_dir.join("over.bin");
+            let mut over_bytes =
+                b"hostname fakehost\nport 22\nstricthostkeychecking ask\n".to_vec();
+            over_bytes.resize(SSH_STDERR_LIMIT + 1, b'A');
+            std::fs::write(&over_file, &over_bytes).unwrap();
+
+            let emit_cmd = if stream == "stdout" {
+                format!(
+                    "printf '%s' \"$$\" > {pid}; cat {over}; sleep 30; exit 0",
+                    pid = shell_single_quote(pid_file.to_str().unwrap()),
+                    over = shell_single_quote(over_file.to_str().unwrap()),
+                )
+            } else {
+                format!(
+                    "printf '%s' \"$$\" > {pid}; printf 'hostname fakehost\\nport 22\\nstricthostkeychecking ask\\n'; cat {over} >&2; sleep 30; exit 0",
+                    pid = shell_single_quote(pid_file.to_str().unwrap()),
+                    over = shell_single_quote(over_file.to_str().unwrap()),
+                )
+            };
+
+            let ssh_script = write_custom_ssh_g_script(
+                &case_dir,
+                "ssh.sh",
+                &ad,
+                &counter,
+                &emit_cmd,
+                "Host key verification failed.",
+            );
+            let keyscan_script = write_marker_keyscan_script(
+                &case_dir,
+                "keyscan.sh",
+                &keyscan_line,
+                &keyscan_marker,
+            );
+            let prompts = Arc::new(AtomicUsize::new(0));
+            let prompts_clone = prompts.clone();
+            let confirmation = HostKeyConfirmation {
+                known_hosts_path: known_hosts.clone(),
+                keyscan_command: Some(keyscan_script),
+                read_answer: Box::new(|| Ok("yes\n".to_string())),
+                write_prompt: Box::new(move |_| {
+                    prompts_clone.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                }),
+                write_known_hosts: Box::new(append_known_hosts_entries),
+            };
+            let client = SshClient::from_ssh_spec("git@fakehost:repo")
+                .unwrap()
+                .with_ssh_command(ssh_script)
+                .with_host_key_confirmation(confirmation)
+                .with_idle_timeout(Duration::from_secs(5));
+
+            let err = client
+                .discovery_reference(ServiceType::UploadPack)
+                .await
+                .expect_err("oversized ssh -G must fail closed");
+            assert!(
+                git_error_is_host_key_untrusted(&err),
+                "ssh -G {stream} limit+1 must preserve untrusted error: {err:?}"
+            );
+            assert!(!keyscan_marker.exists(), "must not run keyscan");
+            assert_eq!(prompts.load(Ordering::SeqCst), 0, "must not prompt");
+            assert_eq!(
+                std::fs::read(&known_hosts).unwrap().as_slice(),
+                sentinel,
+                "known_hosts sentinel must remain unchanged"
+            );
+            let attempts: usize = std::fs::read_to_string(&counter)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            assert_eq!(attempts, 1, "must not retry discovery");
+
+            let pid: u32 = std::fs::read_to_string(&pid_file)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            assert!(
+                !is_process_alive(pid),
+                "oversized ssh -G child (pid {pid}) must be killed and reaped"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ssh_keyscan_validated_record_matrix() {
+        use std::collections::BTreeSet;
+
+        use base64::{Engine, engine::general_purpose::STANDARD};
+
+        let root = tempfile::tempdir().unwrap();
+        let mut executed = BTreeSet::new();
+
+        // 5 valid algorithms verified against `ssh-keygen -E sha256 -lf`.
+        let (ed_type, ed_blob, ed_fp) =
+            generate_test_ssh_key(root.path(), "k_ed25519", "ed25519", None);
+        let (rsa_type, rsa_blob, rsa_fp) =
+            generate_test_ssh_key(root.path(), "k_rsa", "rsa", Some("2048"));
+        let (p256_type, p256_blob, p256_fp) =
+            generate_test_ssh_key(root.path(), "k_p256", "ecdsa", Some("256"));
+        let (p384_type, p384_blob, p384_fp) =
+            generate_test_ssh_key(root.path(), "k_p384", "ecdsa", Some("384"));
+        let (p521_type, p521_blob, p521_fp) =
+            generate_test_ssh_key(root.path(), "k_p521", "ecdsa", Some("521"));
+
+        for (case_id, expected_alg, blob, expected_fp) in [
+            (
+                "valid-ed25519",
+                ed_type.as_str(),
+                ed_blob.as_str(),
+                ed_fp.as_str(),
+            ),
+            (
+                "valid-rsa",
+                rsa_type.as_str(),
+                rsa_blob.as_str(),
+                rsa_fp.as_str(),
+            ),
+            (
+                "valid-p256",
+                p256_type.as_str(),
+                p256_blob.as_str(),
+                p256_fp.as_str(),
+            ),
+            (
+                "valid-p384",
+                p384_type.as_str(),
+                p384_blob.as_str(),
+                p384_fp.as_str(),
+            ),
+            (
+                "valid-p521",
+                p521_type.as_str(),
+                p521_blob.as_str(),
+                p521_fp.as_str(),
+            ),
+        ] {
+            let line = format!("example.com {expected_alg} {blob}");
+            let parsed = parse_validated_keyscan_line(&line)
+                .unwrap_or_else(|| panic!("case {case_id} must parse cleanly"));
+            assert_eq!(parsed.algorithm, expected_alg);
+            assert_eq!(parsed.blob_b64, blob);
+            assert_eq!(parsed.fingerprint, expected_fp);
+            executed.insert(case_id);
+        }
+
+        // invalid-base64
+        assert!(parse_validated_keyscan_line("example.com ssh-ed25519 !!!not-base64!!!").is_none());
+        executed.insert("invalid-base64");
+
+        // truncated
+        let ed_raw = STANDARD.decode(&ed_blob).unwrap();
+        let truncated_b64 = STANDARD.encode(&ed_raw[..ed_raw.len() - 4]);
+        assert!(
+            parse_validated_keyscan_line(&format!("example.com ssh-ed25519 {truncated_b64}"))
+                .is_none()
+        );
+        executed.insert("truncated");
+
+        // type-mismatch (outer algorithm disagrees with inner wire blob)
+        assert!(parse_validated_keyscan_line(&format!("example.com ssh-rsa {ed_blob}")).is_none());
+        executed.insert("type-mismatch");
+
+        // unsupported (valid wire-encoded FIDO/SK key not in the 5 allowed host-key types)
+        let sk_key = ssh_key::PublicKey::from(ssh_key::public::KeyData::SkEd25519(
+            ssh_key::public::SkEd25519::new(ssh_key::public::Ed25519PublicKey([7u8; 32]), "ssh:"),
+        ));
+        let sk_b64 = STANDARD.encode(sk_key.to_bytes().unwrap());
+        assert!(
+            parse_validated_keyscan_line(&format!(
+                "example.com sk-ssh-ed25519@openssh.com {sk_b64}"
+            ))
+            .is_none()
+        );
+        executed.insert("unsupported");
+
+        // malicious-algorithm
+        assert!(
+            parse_validated_keyscan_line(&format!("example.com ssh-ed25519\x1b[31mFAKE {ed_blob}"))
+                .is_none()
+        );
+        assert!(parse_validated_keyscan_line(&format!("example.com evil-alg {ed_blob}")).is_none());
+        executed.insert("malicious-algorithm");
+
+        // extra-data (both trailing bytes inside wire blob and trailing extra line token)
+        let mut extra_raw = ed_raw.clone();
+        extra_raw.extend_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
+        let extra_b64 = STANDARD.encode(&extra_raw);
+        assert!(
+            parse_validated_keyscan_line(&format!("example.com ssh-ed25519 {extra_b64}")).is_none()
+        );
+        assert!(
+            parse_validated_keyscan_line(&format!(
+                "example.com ssh-ed25519 {ed_blob} trailing-extra"
+            ))
+            .is_none()
+        );
+        executed.insert("extra-data");
+
+        let expected: BTreeSet<&str> = [
+            "valid-ed25519",
+            "valid-rsa",
+            "valid-p256",
+            "valid-p384",
+            "valid-p521",
+            "invalid-base64",
+            "truncated",
+            "type-mismatch",
+            "unsupported",
+            "malicious-algorithm",
+            "extra-data",
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(executed, expected);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ssh_keyscan_oversized_output_fails_closed() {
+        use std::{
+            os::unix::fs::PermissionsExt,
+            sync::atomic::{AtomicUsize, Ordering},
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        let (key_type, blob, expected_fp) =
+            generate_test_ssh_key(root.path(), "ks_cap_ed25519", "ed25519", None);
+        let keyscan_line = format!("fakehost {key_type} {blob}\n");
+        let sentinel = b"sentinel.example ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAISentinelKs0000000000000000000000=\n";
+
+        // 1. at-limit: exact 65536 bytes stdout + 65536 bytes stderr succeeds.
+        {
+            let pad_comment_len = SSH_STDERR_LIMIT - keyscan_line.len();
+            let mut at_limit_stdout = Vec::with_capacity(SSH_STDERR_LIMIT);
+            at_limit_stdout.push(b'#');
+            at_limit_stdout.resize(pad_comment_len - 1, b'c');
+            at_limit_stdout.push(b'\n');
+            at_limit_stdout.extend_from_slice(keyscan_line.as_bytes());
+            assert_eq!(at_limit_stdout.len(), SSH_STDERR_LIMIT);
+            let out_file = root.path().join("ks_at_limit.out");
+            let err_file = root.path().join("ks_at_limit.err");
+            std::fs::write(&out_file, &at_limit_stdout).unwrap();
+            std::fs::write(&err_file, vec![b'e'; SSH_STDERR_LIMIT]).unwrap();
+
+            let script = root.path().join("ks_at_limit.sh");
+            std::fs::write(
+                &script,
+                format!(
+                    "#!/bin/sh\ncat {out}\ncat {err} >&2\nexit 0\n",
+                    out = shell_single_quote(out_file.to_str().unwrap()),
+                    err = shell_single_quote(err_file.to_str().unwrap()),
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+            let confirmation = HostKeyConfirmation {
+                known_hosts_path: root.path().join("kh"),
+                keyscan_command: Some(script),
+                read_answer: Box::new(|| Ok("no\n".to_string())),
+                write_prompt: Box::new(|_| Ok(())),
+                write_known_hosts: Box::new(append_known_hosts_entries),
+            };
+            let client = SshClient::from_ssh_spec("git@fakehost:repo")
+                .unwrap()
+                .with_idle_timeout(Duration::from_secs(5));
+            let target = ResolvedSshTarget {
+                host: "fakehost".to_string(),
+                port: 22,
+                host_key_alias: None,
+                known_hosts: KnownHostsDestination::Unconfigured,
+                strict_host_key_checking: Some(OpenSshStrictHostKeyChecking::Ask),
+                proxy_active: false,
+            };
+            let parsed = client
+                .run_ssh_keyscan(&confirmation, &target)
+                .await
+                .expect("at-limit (65536 bytes) keyscan must succeed");
+            assert_eq!(parsed.len(), 1);
+            assert_eq!(parsed[0].fingerprint, expected_fp);
+        }
+
+        // 2. limit+1 stdout and limit+1 stderr fail closed, kill & reap child.
+        for stream in ["stdout", "stderr"] {
+            let case_dir = root.path().join(format!("ks_over_{stream}"));
+            std::fs::create_dir_all(&case_dir).unwrap();
+            let ad = case_dir.join("ad");
+            std::fs::write(&ad, b"0000").unwrap();
+            let counter = case_dir.join("count");
+            let pid_file = case_dir.join("ks.pid");
+            let known_hosts = case_dir.join("known_hosts");
+            std::fs::write(&known_hosts, sentinel).unwrap();
+            let over_file = case_dir.join("over.bin");
+            let mut over_bytes = keyscan_line.as_bytes().to_vec();
+            over_bytes.resize(SSH_STDERR_LIMIT + 1, b'Z');
+            std::fs::write(&over_file, &over_bytes).unwrap();
+
+            let ks_script = case_dir.join("keyscan.sh");
+            let ks_body = if stream == "stdout" {
+                format!(
+                    "#!/bin/sh\nprintf '%s' \"$$\" > {pid}\ncat {over}\nsleep 30\nexit 0\n",
+                    pid = shell_single_quote(pid_file.to_str().unwrap()),
+                    over = shell_single_quote(over_file.to_str().unwrap()),
+                )
+            } else {
+                format!(
+                    "#!/bin/sh\nprintf '%s' \"$$\" > {pid}\nprintf '%s' {valid}\ncat {over} >&2\nsleep 30\nexit 0\n",
+                    pid = shell_single_quote(pid_file.to_str().unwrap()),
+                    valid = shell_single_quote(&keyscan_line),
+                    over = shell_single_quote(over_file.to_str().unwrap()),
+                )
+            };
+            std::fs::write(&ks_script, ks_body).unwrap();
+            std::fs::set_permissions(&ks_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+            let ssh_script = write_custom_ssh_g_script(
+                &case_dir,
+                "ssh.sh",
+                &ad,
+                &counter,
+                "printf 'hostname fakehost\\nport 22\\nstricthostkeychecking ask\\n'; exit 0",
+                "Host key verification failed.",
+            );
+            let prompts = Arc::new(AtomicUsize::new(0));
+            let prompts_clone = prompts.clone();
+            let confirmation = HostKeyConfirmation {
+                known_hosts_path: known_hosts.clone(),
+                keyscan_command: Some(ks_script),
+                read_answer: Box::new(|| Ok("yes\n".to_string())),
+                write_prompt: Box::new(move |_| {
+                    prompts_clone.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                }),
+                write_known_hosts: Box::new(append_known_hosts_entries),
+            };
+            let client = SshClient::from_ssh_spec("git@fakehost:repo")
+                .unwrap()
+                .with_ssh_command(ssh_script)
+                .with_host_key_confirmation(confirmation)
+                .with_idle_timeout(Duration::from_secs(5));
+
+            let err = client
+                .discovery_reference(ServiceType::UploadPack)
+                .await
+                .expect_err("oversized keyscan must fail closed");
+            assert!(
+                git_error_is_host_key_untrusted(&err),
+                "keyscan {stream} limit+1 must preserve untrusted error: {err:?}"
+            );
+            assert_eq!(prompts.load(Ordering::SeqCst), 0, "must not prompt");
+            assert_eq!(
+                std::fs::read(&known_hosts).unwrap().as_slice(),
+                sentinel,
+                "known_hosts sentinel must be untouched"
+            );
+            let attempts: usize = std::fs::read_to_string(&counter)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            assert_eq!(attempts, 1, "must not retry discovery");
+
+            let pid: u32 = std::fs::read_to_string(&pid_file)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            assert!(
+                !is_process_alive(pid),
+                "oversized keyscan child (pid {pid}) must be killed and reaped"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn host_key_tuple_binding_interaction() {
+        let root = tempfile::tempdir().unwrap();
+        let (ed_type, ed_blob, ed_fp) =
+            generate_test_ssh_key(root.path(), "bind_ed25519", "ed25519", None);
+        let (ec_type, ec_blob, ec_fp) =
+            generate_test_ssh_key(root.path(), "bind_p256", "ecdsa", Some("256"));
+        let line_ed = format!("fakehost {ed_type} {ed_blob}");
+        let line_ec = format!("fakehost {ec_type} {ec_blob}");
+        let bad_front = "fakehost ssh-ed25519 !!!corrupt-front!!!";
+        let bad_mid = format!("fakehost ssh-rsa {ed_blob}");
+        let bad_back = "fakehost ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITruncated";
+
+        for (order_id, raw_lines, expected_order) in [
+            (
+                "ed-then-ec",
+                format!("{bad_front}\n{line_ed}\n{bad_mid}\n{line_ec}\n{bad_back}"),
+                [
+                    (ed_type.as_str(), ed_blob.as_str(), ed_fp.as_str()),
+                    (ec_type.as_str(), ec_blob.as_str(), ec_fp.as_str()),
+                ],
+            ),
+            (
+                "ec-then-ed",
+                format!("{bad_front}\n{line_ec}\n{bad_mid}\n{line_ed}\n{bad_back}"),
+                [
+                    (ec_type.as_str(), ec_blob.as_str(), ec_fp.as_str()),
+                    (ed_type.as_str(), ed_blob.as_str(), ed_fp.as_str()),
+                ],
+            ),
+        ] {
+            let case_dir = root.path().join(order_id);
+            std::fs::create_dir_all(&case_dir).unwrap();
+            let ad = case_dir.join("ad");
+            std::fs::write(&ad, b"0000").unwrap();
+            let counter = case_dir.join("count");
+            let known_hosts = case_dir.join("known_hosts");
+            let keyscan_marker = case_dir.join("ks.marker");
+
+            let ssh_script = write_custom_ssh_g_script(
+                &case_dir,
+                "ssh.sh",
+                &ad,
+                &counter,
+                "printf 'hostname fakehost\\nport 22\\nstricthostkeychecking ask\\n'; exit 0",
+                "Host key verification failed.",
+            );
+            let keyscan_script =
+                write_marker_keyscan_script(&case_dir, "keyscan.sh", &raw_lines, &keyscan_marker);
+            let prompt = Arc::new(Mutex::new(Vec::<String>::new()));
+            let prompt_clone = prompt.clone();
+            let confirmation = HostKeyConfirmation {
+                known_hosts_path: known_hosts.clone(),
+                keyscan_command: Some(keyscan_script),
+                read_answer: Box::new(|| Ok("yes\n".to_string())),
+                write_prompt: Box::new(move |text| {
+                    prompt_clone.lock().unwrap().push(text.to_string());
+                    Ok(())
+                }),
+                write_known_hosts: Box::new(append_known_hosts_entries),
+            };
+            let client = SshClient::from_ssh_spec("git@fakehost:repo")
+                .unwrap()
+                .with_ssh_command(ssh_script)
+                .with_host_key_confirmation(confirmation)
+                .with_idle_timeout(PKT11_FIXTURE_IDLE_TIMEOUT);
+            client
+                .discovery_reference(ServiceType::UploadPack)
+                .await
+                .expect("accept must succeed");
+
+            let prompt_text = prompt.lock().unwrap().join("");
+            let first_line = format!(
+                "{} key fingerprint is {}.",
+                expected_order[0].0, expected_order[0].2
+            );
+            let second_line = format!(
+                "{} key fingerprint is {}.",
+                expected_order[1].0, expected_order[1].2
+            );
+            let idx0 = prompt_text
+                .find(&first_line)
+                .unwrap_or_else(|| panic!("{order_id}: missing {first_line} in {prompt_text}"));
+            let idx1 = prompt_text
+                .find(&second_line)
+                .unwrap_or_else(|| panic!("{order_id}: missing {second_line} in {prompt_text}"));
+            assert!(
+                idx0 < idx1,
+                "{order_id}: prompt must preserve candidate order"
+            );
+            assert!(
+                !prompt_text.contains("ssh-rsa"),
+                "{order_id}: invalid mismatched ssh-rsa must never appear in prompt"
+            );
+
+            let written_lines: Vec<String> = std::fs::read_to_string(&known_hosts)
+                .unwrap()
+                .lines()
+                .map(str::to_string)
+                .collect();
+            assert_eq!(
+                written_lines,
+                vec![
+                    format!("fakehost {} {}", expected_order[0].0, expected_order[0].1),
+                    format!("fakehost {} {}", expected_order[1].0, expected_order[1].1),
+                ],
+                "{order_id}: written trust lines must match validated tuples exactly"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn host_key_scanned_metadata_safe() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let root = tempfile::tempdir().unwrap();
+        let (ed_type, ed_blob, ed_fp) =
+            generate_test_ssh_key(root.path(), "meta_ed25519", "ed25519", None);
+        let sentinel = b"existing.host ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAISentinelMeta00000000000000000000=\n";
+
+        // 1. Keyscan output containing ESC sequences, control chars, fake banners,
+        // and malicious algorithms alongside one valid key: prompt & known_hosts
+        // must only contain clean canonical output from the validated key.
+        {
+            let case_dir = root.path().join("meta_keyscan");
+            std::fs::create_dir_all(&case_dir).unwrap();
+            let ad = case_dir.join("ad");
+            std::fs::write(&ad, b"0000").unwrap();
+            let counter = case_dir.join("count");
+            let known_hosts = case_dir.join("known_hosts");
+            std::fs::write(&known_hosts, sentinel).unwrap();
+            let keyscan_marker = case_dir.join("ks.marker");
+
+            let malicious_scan = format!(
+                "# \x1b[31mFAKE BANNER\x1b[0m\n\
+                 fakehost ssh-ed25519\x1b[2J {ed_blob}\n\
+                 fakehost ssh-ed25519 {ed_blob}\x07\n\
+                 fakehost ssh-ed25519 {ed_blob} FAKE_COMMENT\n\
+                 fakehost {ed_type} {ed_blob}"
+            );
+            let ssh_script = write_custom_ssh_g_script(
+                &case_dir,
+                "ssh.sh",
+                &ad,
+                &counter,
+                "printf 'hostname fakehost\\nport 22\\nstricthostkeychecking ask\\n'; exit 0",
+                "Host key verification failed.",
+            );
+            let keyscan_script = write_marker_keyscan_script(
+                &case_dir,
+                "keyscan.sh",
+                &malicious_scan,
+                &keyscan_marker,
+            );
+            let prompt = Arc::new(Mutex::new(Vec::<String>::new()));
+            let prompt_clone = prompt.clone();
+            let confirmation = HostKeyConfirmation {
+                known_hosts_path: known_hosts.clone(),
+                keyscan_command: Some(keyscan_script),
+                read_answer: Box::new(|| Ok("yes\n".to_string())),
+                write_prompt: Box::new(move |text| {
+                    prompt_clone.lock().unwrap().push(text.to_string());
+                    Ok(())
+                }),
+                write_known_hosts: Box::new(append_known_hosts_entries),
+            };
+            let client = SshClient::from_ssh_spec("git@fakehost:repo")
+                .unwrap()
+                .with_ssh_command(ssh_script)
+                .with_host_key_confirmation(confirmation)
+                .with_idle_timeout(PKT11_FIXTURE_IDLE_TIMEOUT);
+            client
+                .discovery_reference(ServiceType::UploadPack)
+                .await
+                .expect("clean key in mixed scan must succeed");
+
+            let prompt_text = prompt.lock().unwrap().join("");
+            assert!(!prompt_text.contains('\x1b'), "prompt must contain no ESC");
+            assert!(!prompt_text.contains('\x07'), "prompt must contain no BEL");
+            assert!(
+                !prompt_text.contains("FAKE BANNER") && !prompt_text.contains("FAKE_COMMENT"),
+                "prompt must not replay untrusted banner/comments: {prompt_text}"
+            );
+            assert!(prompt_text.contains(&ed_fp));
+
+            let content = std::fs::read_to_string(&known_hosts).unwrap();
+            assert!(content.starts_with(std::str::from_utf8(sentinel).unwrap()));
+            let appended = &content[sentinel.len()..];
+            assert_eq!(appended, format!("fakehost {ed_type} {ed_blob}\n"));
+        }
+
+        // 2. Malicious resolved hostname / hostkeyalias tokens must fail closed
+        // without prompting or writing known_hosts.
+        for (idx, bad_alias) in [
+            "*.evil.example",
+            "host,other.example",
+            "@cert-authority",
+            "-oProxyCommand=id",
+            "evil\x1b[31mhost",
+            "evil host",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let case_dir = root.path().join(format!("meta_token_{idx}"));
+            std::fs::create_dir_all(&case_dir).unwrap();
+            let ad = case_dir.join("ad");
+            std::fs::write(&ad, b"0000").unwrap();
+            let counter = case_dir.join("count");
+            let known_hosts = case_dir.join("known_hosts");
+            std::fs::write(&known_hosts, sentinel).unwrap();
+            let keyscan_marker = case_dir.join("ks.marker");
+
+            let ssh_g_body = format!(
+                "printf 'hostname fakehost\\nport 22\\nstricthostkeychecking ask\\nhostkeyalias %s\\n' {}; exit 0",
+                shell_single_quote(bad_alias)
+            );
+            let ssh_script = write_custom_ssh_g_script(
+                &case_dir,
+                "ssh.sh",
+                &ad,
+                &counter,
+                &ssh_g_body,
+                "Host key verification failed.",
+            );
+            let keyscan_script = write_marker_keyscan_script(
+                &case_dir,
+                "keyscan.sh",
+                &format!("fakehost {ed_type} {ed_blob}"),
+                &keyscan_marker,
+            );
+            let prompts = Arc::new(AtomicUsize::new(0));
+            let prompts_clone = prompts.clone();
+            let confirmation = HostKeyConfirmation {
+                known_hosts_path: known_hosts.clone(),
+                keyscan_command: Some(keyscan_script),
+                read_answer: Box::new(|| Ok("yes\n".to_string())),
+                write_prompt: Box::new(move |_| {
+                    prompts_clone.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                }),
+                write_known_hosts: Box::new(append_known_hosts_entries),
+            };
+            let client = SshClient::from_ssh_spec("git@fakehost:repo")
+                .unwrap()
+                .with_ssh_command(ssh_script)
+                .with_host_key_confirmation(confirmation)
+                .with_idle_timeout(PKT11_FIXTURE_IDLE_TIMEOUT);
+            let err = client
+                .discovery_reference(ServiceType::UploadPack)
+                .await
+                .expect_err("unsafe host token must fail closed");
+            assert!(
+                git_error_is_host_key_untrusted(&err),
+                "bad alias {bad_alias:?}: expected untrusted error, got {err:?}"
+            );
+            assert_eq!(prompts.load(Ordering::SeqCst), 0);
+            assert!(!keyscan_marker.exists());
+            assert_eq!(std::fs::read(&known_hosts).unwrap().as_slice(), sentinel);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn host_key_no_valid_candidates_never_prompts_or_writes() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let root = tempfile::tempdir().unwrap();
+        let ad = root.path().join("ad");
+        std::fs::write(&ad, b"0000").unwrap();
+        let counter = root.path().join("count");
+        let known_hosts = root.path().join("known_hosts");
+        let sentinel = b"existing.host ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAISentinelNoValid00000000000000000=\n";
+        std::fs::write(&known_hosts, sentinel).unwrap();
+        let keyscan_marker = root.path().join("ks.marker");
+
+        let invalid_only =
+            "# comment only\nfakehost ssh-ed25519 !!!bad!!!\nfakehost ssh-rsa AAAATruncated\n";
+        let ssh_script = write_custom_ssh_g_script(
+            root.path(),
+            "ssh.sh",
+            &ad,
+            &counter,
+            "printf 'hostname fakehost\\nport 22\\nstricthostkeychecking ask\\n'; exit 0",
+            "Host key verification failed.",
+        );
+        let keyscan_script =
+            write_marker_keyscan_script(root.path(), "keyscan.sh", invalid_only, &keyscan_marker);
+        let prompts = Arc::new(AtomicUsize::new(0));
+        let prompts_clone = prompts.clone();
+        let writes = Arc::new(AtomicUsize::new(0));
+        let writes_clone = writes.clone();
+        let confirmation = HostKeyConfirmation {
+            known_hosts_path: known_hosts.clone(),
+            keyscan_command: Some(keyscan_script),
+            read_answer: Box::new(|| Ok("yes\n".to_string())),
+            write_prompt: Box::new(move |_| {
+                prompts_clone.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }),
+            write_known_hosts: Box::new(move |path, entries| {
+                writes_clone.fetch_add(1, Ordering::SeqCst);
+                append_known_hosts_entries(path, entries)
+            }),
+        };
+        let client = SshClient::from_ssh_spec("git@fakehost:repo")
+            .unwrap()
+            .with_ssh_command(ssh_script)
+            .with_host_key_confirmation(confirmation)
+            .with_idle_timeout(PKT11_FIXTURE_IDLE_TIMEOUT);
+        let err = client
+            .discovery_reference(ServiceType::UploadPack)
+            .await
+            .expect_err("invalid-only candidates must fail closed");
+        assert!(git_error_is_host_key_untrusted(&err));
+        assert!(keyscan_marker.exists(), "keyscan should have run");
+        assert_eq!(prompts.load(Ordering::SeqCst), 0, "must not prompt");
+        assert_eq!(writes.load(Ordering::SeqCst), 0, "must not write trust");
+        assert_eq!(
+            std::fs::read(&known_hosts).unwrap().as_slice(),
+            sentinel,
+            "known_hosts sentinel must be untouched"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn host_key_partial_write_error_never_retries() {
+        use std::io::Write;
+
+        let root = tempfile::tempdir().unwrap();
+        let ad = root.path().join("ad");
+        std::fs::write(&ad, b"0000").unwrap();
+        let counter = root.path().join("count");
+        let known_hosts = root.path().join("known_hosts");
+        let sentinel = b"existing.host ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAISentinelPartial00000000000000000=\n";
+        std::fs::write(&known_hosts, sentinel).unwrap();
+        let keyscan_marker = root.path().join("ks.marker");
+
+        let (ed_type, ed_blob, _) =
+            generate_test_ssh_key(root.path(), "partial_ed25519", "ed25519", None);
+        let ssh_script = write_custom_ssh_g_script(
+            root.path(),
+            "ssh.sh",
+            &ad,
+            &counter,
+            "printf 'hostname fakehost\\nport 22\\nstricthostkeychecking ask\\n'; exit 0",
+            "Host key verification failed.",
+        );
+        let keyscan_script = write_marker_keyscan_script(
+            root.path(),
+            "keyscan.sh",
+            &format!("fakehost {ed_type} {ed_blob}"),
+            &keyscan_marker,
+        );
+        let prompts = Arc::new(Mutex::new(Vec::<String>::new()));
+        let prompts_clone = prompts.clone();
+        let confirmation = HostKeyConfirmation {
+            known_hosts_path: known_hosts.clone(),
+            keyscan_command: Some(keyscan_script),
+            read_answer: Box::new(|| Ok("yes\n".to_string())),
+            write_prompt: Box::new(move |text| {
+                prompts_clone.lock().unwrap().push(text.to_string());
+                Ok(())
+            }),
+            write_known_hosts: Box::new(|path, entries| {
+                let mut file = std::fs::OpenOptions::new().append(true).open(path)?;
+                if let Some(first) = entries.first() {
+                    let prefix_len = first.len().min(16);
+                    file.write_all(&first.as_bytes()[..prefix_len])?;
+                }
+                Err(io::Error::other("injected mid-append write failure"))
+            }),
+        };
+        let client = SshClient::from_ssh_spec("git@fakehost:repo")
+            .unwrap()
+            .with_ssh_command(ssh_script)
+            .with_host_key_confirmation(confirmation)
+            .with_idle_timeout(PKT11_FIXTURE_IDLE_TIMEOUT);
+        let err = client
+            .discovery_reference(ServiceType::UploadPack)
+            .await
+            .expect_err("partial write I/O error must fail without claiming success");
+        assert!(
+            git_error_is_host_key_untrusted(&err),
+            "must preserve original untrusted error: {err:?}"
+        );
+        let attempts: usize = std::fs::read_to_string(&counter)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_eq!(
+            attempts, 1,
+            "partial write failure must never retry connection"
+        );
+        let joined_prompts = prompts.lock().unwrap().join("");
+        assert!(
+            joined_prompts.contains("partial write")
+                && joined_prompts.contains("Inspect the file manually")
+                && joined_prompts.contains(&known_hosts.display().to_string()),
+            "must warn user to inspect destination after write failure: {joined_prompts}"
+        );
+        let after = std::fs::read(&known_hosts).unwrap();
+        assert!(
+            after.starts_with(sentinel),
+            "pre-existing sentinel bytes must never be deleted or overwritten"
+        );
+        assert!(
+            after.len() > sentinel.len(),
+            "test fixture actually injected a partial write"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn host_key_single_fingerprint_selects_only_matching_key() {
+        let root = tempfile::tempdir().unwrap();
+        let (ed_type, ed_blob, ed_fp) =
+            generate_test_ssh_key(root.path(), "sel_ed25519", "ed25519", None);
+        let (ec_type, ec_blob, ec_fp) =
+            generate_test_ssh_key(root.path(), "sel_p256", "ecdsa", Some("256"));
+        let sentinel = b"existing.host ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAISentinelSingle000000000000000000=\n";
+        let raw_scan = format!(
+            "fakehost ssh-ed25519 !!!invalid-before!!!\n\
+             fakehost {ed_type} {ed_blob}\n\
+             fakehost {ec_type} {ec_blob}\n\
+             fakehost ssh-rsa AAAATruncatedAfter"
+        );
+
+        let expected_ed_line = format!("fakehost {ed_type} {ed_blob}\n");
+        let expected_ec_line = format!("fakehost {ec_type} {ec_blob}\n");
+
+        for (case_id, answer, expected_line, absent_blob) in [
+            (
+                "select-first",
+                format!("{ed_fp}\n"),
+                expected_ed_line.as_str(),
+                ec_blob.as_str(),
+            ),
+            (
+                "select-second-no-prefix",
+                format!("{}\n", ec_fp.strip_prefix("SHA256:").unwrap()),
+                expected_ec_line.as_str(),
+                ed_blob.as_str(),
+            ),
+        ] {
+            let case_dir = root.path().join(case_id);
+            std::fs::create_dir_all(&case_dir).unwrap();
+            let ad = case_dir.join("ad");
+            std::fs::write(&ad, b"0000").unwrap();
+            let counter = case_dir.join("count");
+            let known_hosts = case_dir.join("known_hosts");
+            std::fs::write(&known_hosts, sentinel).unwrap();
+            let keyscan_marker = case_dir.join("ks.marker");
+
+            let ssh_script = write_custom_ssh_g_script(
+                &case_dir,
+                "ssh.sh",
+                &ad,
+                &counter,
+                "printf 'hostname fakehost\\nport 22\\nstricthostkeychecking ask\\n'; exit 0",
+                "Host key verification failed.",
+            );
+            let keyscan_script =
+                write_marker_keyscan_script(&case_dir, "keyscan.sh", &raw_scan, &keyscan_marker);
+            let prompts = Arc::new(Mutex::new(Vec::<String>::new()));
+            let prompts_clone = prompts.clone();
+            let confirmation = HostKeyConfirmation {
+                known_hosts_path: known_hosts.clone(),
+                keyscan_command: Some(keyscan_script),
+                read_answer: Box::new(move || Ok(answer.clone())),
+                write_prompt: Box::new(move |text| {
+                    prompts_clone.lock().unwrap().push(text.to_string());
+                    Ok(())
+                }),
+                write_known_hosts: Box::new(append_known_hosts_entries),
+            };
+            let client = SshClient::from_ssh_spec("git@fakehost:repo")
+                .unwrap()
+                .with_ssh_command(ssh_script)
+                .with_host_key_confirmation(confirmation)
+                .with_idle_timeout(PKT11_FIXTURE_IDLE_TIMEOUT);
+            client
+                .discovery_reference(ServiceType::UploadPack)
+                .await
+                .unwrap_or_else(|e| panic!("{case_id}: single-fp accept must succeed: {e:?}"));
+
+            let prompt_text = prompts.lock().unwrap().join("");
+            assert!(prompt_text.contains(&format!("{ed_type} key fingerprint is {ed_fp}.")));
+            assert!(prompt_text.contains(&format!("{ec_type} key fingerprint is {ec_fp}.")));
+
+            let actual = std::fs::read(&known_hosts).unwrap();
+            let mut expected_bytes = sentinel.to_vec();
+            expected_bytes.extend_from_slice(expected_line.as_bytes());
+            assert_eq!(
+                actual, expected_bytes,
+                "{case_id}: known_hosts must preserve sentinel and append ONLY the selected key"
+            );
+            assert!(
+                !String::from_utf8_lossy(&actual).contains(absent_blob),
+                "{case_id}: unselected key must not be written"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn host_key_unmatched_fingerprint_does_not_write_trust() {
+        let root = tempfile::tempdir().unwrap();
+        let (ed_type, ed_blob, ed_fp) =
+            generate_test_ssh_key(root.path(), "unmatch_ed25519", "ed25519", None);
+        let sentinel = b"existing.host ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAISentinelUnmatch00000000000000000=\n";
+
+        // Flip case of the first ASCII alphabetic char in the Base64 body.
+        let fp_body = ed_fp.strip_prefix("SHA256:").unwrap();
+        let flipped_body: String = {
+            let mut flipped = false;
+            fp_body
+                .chars()
+                .map(|c| {
+                    if !flipped && c.is_ascii_alphabetic() {
+                        flipped = true;
+                        if c.is_ascii_lowercase() {
+                            c.to_ascii_uppercase()
+                        } else {
+                            c.to_ascii_lowercase()
+                        }
+                    } else {
+                        c
+                    }
+                })
+                .collect()
+        };
+        assert_ne!(flipped_body, fp_body);
+
+        for (case_id, bad_answer) in [
+            ("case-flipped-body", format!("SHA256:{flipped_body}\n")),
+            (
+                "unknown-fingerprint",
+                "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n".to_string(),
+            ),
+            ("exhausted-retries", "not-a-valid-answer\n".to_string()),
+        ] {
+            let case_dir = root.path().join(case_id);
+            std::fs::create_dir_all(&case_dir).unwrap();
+            let ad = case_dir.join("ad");
+            std::fs::write(&ad, b"0000").unwrap();
+            let counter = case_dir.join("count");
+            let known_hosts = case_dir.join("known_hosts");
+            std::fs::write(&known_hosts, sentinel).unwrap();
+            let keyscan_marker = case_dir.join("ks.marker");
+
+            let ssh_script = write_custom_ssh_g_script(
+                &case_dir,
+                "ssh.sh",
+                &ad,
+                &counter,
+                "printf 'hostname fakehost\\nport 22\\nstricthostkeychecking ask\\n'; exit 0",
+                "Host key verification failed.",
+            );
+            let keyscan_script = write_marker_keyscan_script(
+                &case_dir,
+                "keyscan.sh",
+                &format!("fakehost {ed_type} {ed_blob}"),
+                &keyscan_marker,
+            );
+            let confirmation = HostKeyConfirmation {
+                known_hosts_path: known_hosts.clone(),
+                keyscan_command: Some(keyscan_script),
+                read_answer: Box::new(move || Ok(bad_answer.clone())),
+                write_prompt: Box::new(|_| Ok(())),
+                write_known_hosts: Box::new(append_known_hosts_entries),
+            };
+            let client = SshClient::from_ssh_spec("git@fakehost:repo")
+                .unwrap()
+                .with_ssh_command(ssh_script)
+                .with_host_key_confirmation(confirmation)
+                .with_idle_timeout(PKT11_FIXTURE_IDLE_TIMEOUT);
+            let err = client
+                .discovery_reference(ServiceType::UploadPack)
+                .await
+                .expect_err(&format!("{case_id}: unmatched answer must fail closed"));
+            assert!(
+                git_error_is_host_key_untrusted(&err),
+                "{case_id}: expected untrusted error, got {err:?}"
+            );
+            assert_eq!(
+                std::fs::read(&known_hosts).unwrap().as_slice(),
+                sentinel,
+                "{case_id}: known_hosts sentinel must be unchanged"
+            );
+            let attempts: usize = std::fs::read_to_string(&counter)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            assert_eq!(attempts, 1, "{case_id}: must not retry discovery");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn host_key_yes_trusts_all_displayed_valid_keys() {
+        let root = tempfile::tempdir().unwrap();
+        let (ed_type, ed_blob, ed_fp) =
+            generate_test_ssh_key(root.path(), "all_ed25519", "ed25519", None);
+        let (rsa_type, rsa_blob, rsa_fp) =
+            generate_test_ssh_key(root.path(), "all_rsa", "rsa", Some("2048"));
+        let (ec_type, ec_blob, ec_fp) =
+            generate_test_ssh_key(root.path(), "all_p256", "ecdsa", Some("256"));
+        let sentinel = b"existing.host ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAISentinelAllKeys00000000000000000=\n";
+
+        let ad = root.path().join("ad");
+        std::fs::write(&ad, b"0000").unwrap();
+        let counter = root.path().join("count");
+        let known_hosts = root.path().join("known_hosts");
+        std::fs::write(&known_hosts, sentinel).unwrap();
+        let keyscan_marker = root.path().join("ks.marker");
+
+        // Duplicate ed25519 + invalid before/after must be deduplicated & filtered.
+        let raw_scan = format!(
+            "fakehost ssh-ed25519 !!!invalid-before!!!\n\
+             fakehost {ed_type} {ed_blob}\n\
+             fakehost {rsa_type} {rsa_blob}\n\
+             fakehost {ed_type} {ed_blob}\n\
+             fakehost {ec_type} {ec_blob}\n\
+             fakehost ssh-rsa AAAATruncated"
+        );
+        let ssh_script = write_custom_ssh_g_script(
+            root.path(),
+            "ssh.sh",
+            &ad,
+            &counter,
+            "printf 'hostname fakehost\\nport 22\\nstricthostkeychecking ask\\n'; exit 0",
+            "Host key verification failed.",
+        );
+        let keyscan_script =
+            write_marker_keyscan_script(root.path(), "keyscan.sh", &raw_scan, &keyscan_marker);
+        let prompts = Arc::new(Mutex::new(Vec::<String>::new()));
+        let prompts_clone = prompts.clone();
+        let confirmation = HostKeyConfirmation {
+            known_hosts_path: known_hosts.clone(),
+            keyscan_command: Some(keyscan_script),
+            read_answer: Box::new(|| Ok("yes\n".to_string())),
+            write_prompt: Box::new(move |text| {
+                prompts_clone.lock().unwrap().push(text.to_string());
+                Ok(())
+            }),
+            write_known_hosts: Box::new(append_known_hosts_entries),
+        };
+        let client = SshClient::from_ssh_spec("git@fakehost:repo")
+            .unwrap()
+            .with_ssh_command(ssh_script)
+            .with_host_key_confirmation(confirmation)
+            .with_idle_timeout(PKT11_FIXTURE_IDLE_TIMEOUT);
+        client
+            .discovery_reference(ServiceType::UploadPack)
+            .await
+            .expect("yes must accept all displayed valid keys and retry");
+
+        let prompt_text = prompts.lock().unwrap().join("");
+        assert!(
+            prompt_text.contains("trust all displayed keys"),
+            "prompt must explicitly state yes trusts all displayed keys: {prompt_text}"
+        );
+        assert_eq!(prompt_text.matches(&ed_fp).count(), 1);
+        assert_eq!(prompt_text.matches(&rsa_fp).count(), 1);
+        assert_eq!(prompt_text.matches(&ec_fp).count(), 1);
+
+        let actual = std::fs::read(&known_hosts).unwrap();
+        let mut expected = sentinel.to_vec();
+        expected.extend_from_slice(
+            format!(
+                "fakehost {ed_type} {ed_blob}\nfakehost {rsa_type} {rsa_blob}\nfakehost {ec_type} {ec_blob}\n"
+            )
+            .as_bytes(),
+        );
+        assert_eq!(
+            actual, expected,
+            "yes must preserve sentinel and append each displayed valid candidate exactly once"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn host_key_ambiguous_fingerprint_rejected() {
+        let root = tempfile::tempdir().unwrap();
+        let (ed_type, ed_blob, ed_fp) =
+            generate_test_ssh_key(root.path(), "ambig_ed25519", "ed25519", None);
+
+        // 1. Identical duplicate lines are deduplicated first, so unique fingerprint works.
+        let dup_output = format!("fakehost {ed_type} {ed_blob}\nfakehost {ed_type} {ed_blob}\n");
+        let deduped = parse_validated_keyscan_output(&dup_output);
+        assert_eq!(deduped.len(), 1);
+        assert_eq!(
+            resolve_host_key_answer(&ed_fp, &deduped),
+            HostKeySelection::Single(0)
+        );
+
+        // 2. Two distinct candidates injected with the same fingerprint in a pure
+        // selector fixture must reject single-fingerprint input as Ambiguous.
+        let ambiguous_candidates = vec![
+            ValidatedHostKey {
+                algorithm: "ssh-ed25519",
+                blob_b64: "AAAAC3NzaC1lZDI1NTE5AAAAICandidateOne".to_string(),
+                fingerprint: "SHA256:SharedMockDigest0123456789".to_string(),
+            },
+            ValidatedHostKey {
+                algorithm: "ssh-rsa",
+                blob_b64: "AAAAB3NzaC1yc2EAAAACandidateTwo".to_string(),
+                fingerprint: "SHA256:SharedMockDigest0123456789".to_string(),
+            },
+        ];
+        assert_eq!(
+            resolve_host_key_answer("SHA256:SharedMockDigest0123456789", &ambiguous_candidates),
+            HostKeySelection::Ambiguous
+        );
+        assert_eq!(
+            resolve_host_key_answer("SharedMockDigest0123456789", &ambiguous_candidates),
+            HostKeySelection::Ambiguous
+        );
+    }
+
+    /// How the fake `ssh` answers `ssh -G` in the SSH-over-443 repair tests.
+    #[cfg(unix)]
+    #[derive(Clone, Copy)]
+    enum FakeSshConfigResolution {
+        /// Reports `ssh.github.com:443` once the block is in the config.
+        HonorsBlock,
+        /// Always reports `github.com:22`, as if an earlier entry won.
+        IgnoresBlock,
+        /// Already reports `ssh.github.com:443` before any edit.
+        AlreadyMapped,
+    }
+
+    /// Fake `ssh` whose transport is cut before Git negotiation until the
+    /// user's config maps GitHub to `ssh.github.com`. Every transport attempt
+    /// appends one byte to `attempts`.
+    #[cfg(unix)]
+    fn write_port_443_repair_ssh_script(
+        root: &std::path::Path,
+        ad: &std::path::Path,
+        config: &std::path::Path,
+        attempts: &std::path::Path,
+        resolution: FakeSshConfigResolution,
+    ) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let script = root.join("port_443_repair_ssh.sh");
+        let resolved = match resolution {
+            FakeSshConfigResolution::HonorsBlock => {
+                "if [ \"$mapped\" = 1 ]; then printf 'hostname ssh.github.com\\nport 443\\n'; else printf 'hostname github.com\\nport 22\\n'; fi"
+            }
+            FakeSshConfigResolution::IgnoresBlock => "printf 'hostname github.com\\nport 22\\n'",
+            FakeSshConfigResolution::AlreadyMapped => {
+                "printf 'hostname ssh.github.com\\nport 443\\n'"
+            }
+        };
+        let text = format!(
+            "#!/bin/sh\nset -eu\nmapped=0\nif [ -f {cfg} ] && grep -Fq 'Hostname ssh.github.com' {cfg}; then mapped=1; fi\nfor arg in \"$@\"; do\n  if [ \"$arg\" = \"-G\" ]; then\n    {resolved}\n    exit 0\n  fi\ndone\nprintf x >> {attempts}\nif [ \"$mapped\" = 1 ]; then\n  cat {ad}\n  exit 0\nfi\nprintf '%s\\n' 'kex_exchange_identification: Connection closed by remote host' >&2\nexit 255\n",
+            cfg = shell_single_quote(config.to_str().unwrap()),
+            attempts = shell_single_quote(attempts.to_str().unwrap()),
+            ad = shell_single_quote(ad.to_str().unwrap()),
+        );
+        std::fs::write(&script, text).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        script
+    }
+
+    /// Everything one SSH-over-443 repair test needs: a private `HOME`, the
+    /// fake `ssh`, and the recorded prompt.
+    #[cfg(unix)]
+    struct Port443RepairFixture {
+        _root: tempfile::TempDir,
+        config: std::path::PathBuf,
+        attempts: std::path::PathBuf,
+        prompt: Arc<Mutex<Vec<String>>>,
+        client: SshClient,
+        _env: [crate::utils::test::ScopedEnvVar; 2],
+    }
+
+    #[cfg(unix)]
+    impl Port443RepairFixture {
+        fn new(
+            spec: &str,
+            resolution: FakeSshConfigResolution,
+            answer: Option<&'static str>,
+        ) -> Self {
+            use crate::utils::test::ScopedEnvVar;
+            let root = tempfile::tempdir().unwrap();
+            let ad = root.path().join("ad");
+            std::fs::write(&ad, b"0000").unwrap();
+            let config = root.path().join(".ssh").join("config");
+            let attempts = root.path().join("attempts");
+            let script =
+                write_port_443_repair_ssh_script(root.path(), &ad, &config, &attempts, resolution);
+            let env = [
+                ScopedEnvVar::set("LIBRA_SSH_COMMAND", &script),
+                ScopedEnvVar::set("HOME", root.path()),
+            ];
+            let prompt = Arc::new(Mutex::new(Vec::<String>::new()));
+            let mut client = SshClient::from_ssh_spec(spec)
+                .unwrap()
+                .with_idle_timeout(PKT11_FIXTURE_IDLE_TIMEOUT);
+            if let Some(answer) = answer {
+                let recorded = prompt.clone();
+                client = client.with_host_key_confirmation(HostKeyConfirmation {
+                    known_hosts_path: root.path().join("known_hosts"),
+                    keyscan_command: None,
+                    read_answer: Box::new(move || Ok(answer.to_string())),
+                    write_prompt: Box::new(move |text| {
+                        recorded.lock().unwrap().push(text.to_string());
+                        Ok(())
+                    }),
+                    write_known_hosts: Box::new(append_known_hosts_entries),
+                });
+            }
+            Self {
+                _root: root,
+                config,
+                attempts,
+                prompt,
+                client,
+                _env: env,
+            }
+        }
+
+        fn transport_attempts(&self) -> usize {
+            std::fs::read(&self.attempts).map_or(0, |bytes| bytes.len())
+        }
+
+        fn prompt_text(&self) -> String {
+            self.prompt.lock().unwrap().join("")
+        }
+    }
+
+    #[cfg(unix)]
+    fn assert_connection_closed(result: Result<DiscoveryResult, GitError>) {
+        let error = result.expect_err("the cut connection must surface");
+        let failure = git_error_ssh_connection_failed(&error)
+            .unwrap_or_else(|| panic!("expected a typed connection failure, got: {error:?}"));
+        assert_eq!(
+            failure,
+            SshConnectionFailed::new(SshConnectionFailureKind::ConnectionClosed)
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial(cwd, env)]
+    async fn github_port_443_repair_accept_writes_config_and_retries() {
+        let fixture = Port443RepairFixture::new(
+            "git@github.com:owner/repo.git",
+            FakeSshConfigResolution::HonorsBlock,
+            Some("yes\n"),
+        );
+
+        let result = fixture
+            .client
+            .discovery_reference(ServiceType::UploadPack)
+            .await;
+
+        assert!(
+            result.is_ok(),
+            "accept must retry and succeed: {:?}",
+            result.err()
+        );
+        assert_eq!(fixture.transport_attempts(), 2, "exactly one retry");
+        let config = std::fs::read_to_string(&fixture.config).expect("ssh_config written");
+        assert!(
+            config.contains("Host github.com\n    Hostname ssh.github.com\n    Port 443\n"),
+            "config must carry the GitHub block, got: {config}"
+        );
+        let prompt = fixture.prompt_text();
+        assert!(
+            prompt.contains("connection closed or reset before Git negotiation"),
+            "prompt must name the failure: {prompt}"
+        );
+        assert!(
+            prompt.contains(&fixture.config.display().to_string()),
+            "prompt must name the file it will edit: {prompt}"
+        );
+        assert!(
+            prompt.contains("retrying through ssh.github.com:443"),
+            "the applied edit must be reported: {prompt}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial(cwd, env)]
+    async fn github_port_443_repair_decline_leaves_config_untouched() {
+        let fixture = Port443RepairFixture::new(
+            "git@github.com:owner/repo.git",
+            FakeSshConfigResolution::HonorsBlock,
+            Some("no\n"),
+        );
+
+        let result = fixture
+            .client
+            .discovery_reference(ServiceType::UploadPack)
+            .await;
+
+        assert_connection_closed(result);
+        assert_eq!(fixture.transport_attempts(), 1, "a decline must not retry");
+        assert!(
+            !fixture.config.exists(),
+            "a decline must not create the config"
+        );
+        assert!(fixture.prompt_text().contains("(yes/no)? "));
+
+        // One command asks at most once, whatever the answer was.
+        let again = fixture
+            .client
+            .discovery_reference(ServiceType::UploadPack)
+            .await;
+        assert_connection_closed(again);
+        assert_eq!(
+            fixture.prompt_text().matches("(yes/no)? ").count(),
+            1,
+            "the offer must not repeat"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial(cwd, env)]
+    async fn github_port_443_repair_rolls_back_an_overridden_block() {
+        let fixture = Port443RepairFixture::new(
+            "git@github.com:owner/repo.git",
+            FakeSshConfigResolution::IgnoresBlock,
+            Some("yes\n"),
+        );
+        let original = "Host *\n    Port 22\n";
+        std::fs::create_dir_all(fixture.config.parent().unwrap()).unwrap();
+        std::fs::write(&fixture.config, original).unwrap();
+
+        let result = fixture
+            .client
+            .discovery_reference(ServiceType::UploadPack)
+            .await;
+
+        assert_connection_closed(result);
+        assert_eq!(fixture.transport_attempts(), 1, "no retry on a dead edit");
+        assert_eq!(
+            std::fs::read_to_string(&fixture.config).unwrap(),
+            original,
+            "an overridden block must be removed again"
+        );
+        assert!(
+            fixture.prompt_text().contains("was left unchanged"),
+            "the rollback must be reported: {}",
+            fixture.prompt_text()
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial(cwd, env)]
+    async fn github_port_443_repair_is_not_offered_when_it_cannot_help() {
+        // Already routed through ssh.github.com:443, a host that is not
+        // GitHub, an explicit non-default port, and a non-interactive command.
+        for (spec, resolution, answer) in [
+            (
+                "git@github.com:owner/repo.git",
+                FakeSshConfigResolution::AlreadyMapped,
+                Some("yes\n"),
+            ),
+            (
+                "git@example.com:owner/repo.git",
+                FakeSshConfigResolution::HonorsBlock,
+                Some("yes\n"),
+            ),
+            (
+                "ssh://git@github.com:2222/owner/repo.git",
+                FakeSshConfigResolution::HonorsBlock,
+                Some("yes\n"),
+            ),
+            (
+                "git@github.com:owner/repo.git",
+                FakeSshConfigResolution::HonorsBlock,
+                None,
+            ),
+        ] {
+            let fixture = Port443RepairFixture::new(spec, resolution, answer);
+
+            let result = fixture
+                .client
+                .discovery_reference(ServiceType::UploadPack)
+                .await;
+
+            assert_connection_closed(result);
+            assert_eq!(fixture.transport_attempts(), 1, "{spec}: no retry");
+            assert!(
+                !fixture.config.exists(),
+                "{spec}: config must not be written"
+            );
+            assert_eq!(fixture.prompt_text(), "", "{spec}: nothing may be asked");
+        }
+    }
+
+    #[cfg(unix)]
+    fn escape_ext_template_arg(path: &std::path::Path) -> String {
+        path.to_str()
+            .expect("utf-8 test path")
+            .replace('%', "%%")
+            .replace(' ', "% ")
+    }
+
+    #[cfg(unix)]
+    fn write_ext_test_script(dir: &std::path::Path, name: &str, body: &str) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = dir.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("write ext test script");
+        let mut perms = std::fs::metadata(&path)
+            .expect("stat ext test script")
+            .permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&path, perms).expect("chmod ext test script");
+        path
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ext_argv_keeps_semicolon_literal() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let out_file = tmp.path().join("argv.txt");
+        let script = write_ext_test_script(
+            tmp.path(),
+            "record_argv.sh",
+            &format!(
+                "for arg in \"$@\"; do printf '%s\\n' \"$arg\" >> '{}'; done",
+                out_file.display()
+            ),
+        );
+        let spec = format!("ext::{} foo;bar %s", escape_ext_template_arg(&script));
+        let client = SshClient::from_ext_spec(&spec).expect("valid ext spec");
+        let child = client
+            .spawn_service(ServiceType::UploadPack)
+            .await
+            .expect("spawn ext service");
+        let output = child
+            .child
+            .wait_with_output()
+            .await
+            .expect("wait ext child");
+        assert!(output.status.success(), "script should exit 0");
+
+        let recorded = std::fs::read_to_string(&out_file).expect("read recorded argv");
+        let lines: Vec<&str> = recorded.lines().collect();
+        assert_eq!(lines, vec!["foo;bar", "upload-pack"]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ext_no_shell_side_effect() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let pwned = tmp.path().join("pwned");
+        let script = write_ext_test_script(tmp.path(), "noop.sh", "exit 0");
+        let spec = format!(
+            "ext::{} ;touch {}",
+            escape_ext_template_arg(&script),
+            escape_ext_template_arg(&pwned)
+        );
+        let client = SshClient::from_ext_spec(&spec).expect("valid ext spec");
+        let child = client
+            .spawn_service(ServiceType::UploadPack)
+            .await
+            .expect("spawn ext service");
+        let output = child
+            .child
+            .wait_with_output()
+            .await
+            .expect("wait ext child");
+        assert!(output.status.success(), "script should exit 0");
+        assert!(
+            !pwned.exists(),
+            "shell metacharacters in ext:: template must not execute side effects"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ext_service_env_upload_pack() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let out_file = tmp.path().join("env.txt");
+        let script = write_ext_test_script(
+            tmp.path(),
+            "record_env.sh",
+            &format!(
+                "printf '%s' \"$GIT_EXT_SERVICE\" > '{}'",
+                out_file.display()
+            ),
+        );
+        let spec = format!("ext::{} %s", escape_ext_template_arg(&script));
+        let client = SshClient::from_ext_spec(&spec).expect("valid ext spec");
+        let child = client
+            .spawn_service(ServiceType::UploadPack)
+            .await
+            .expect("spawn upload-pack");
+        let output = child.child.wait_with_output().await.expect("wait child");
+        assert!(output.status.success());
+        let recorded = std::fs::read_to_string(&out_file).expect("read env file");
+        assert_eq!(recorded, "git-upload-pack");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ext_service_env_no_prefix_upload_pack() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let out_file = tmp.path().join("env.txt");
+        let script = write_ext_test_script(
+            tmp.path(),
+            "record_env.sh",
+            &format!(
+                "printf '%s' \"$GIT_EXT_SERVICE_NOPREFIX\" > '{}'",
+                out_file.display()
+            ),
+        );
+        let spec = format!("ext::{} %s", escape_ext_template_arg(&script));
+        let client = SshClient::from_ext_spec(&spec).expect("valid ext spec");
+        let child = client
+            .spawn_service(ServiceType::UploadPack)
+            .await
+            .expect("spawn upload-pack");
+        let output = child.child.wait_with_output().await.expect("wait child");
+        assert!(output.status.success());
+        let recorded = std::fs::read_to_string(&out_file).expect("read env file");
+        assert_eq!(recorded, "upload-pack");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ext_service_env_receive_pack() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let out_file = tmp.path().join("env.txt");
+        let script = write_ext_test_script(
+            tmp.path(),
+            "record_env.sh",
+            &format!(
+                "printf '%s' \"$GIT_EXT_SERVICE\" > '{}'",
+                out_file.display()
+            ),
+        );
+        let spec = format!("ext::{} %s", escape_ext_template_arg(&script));
+        let client = SshClient::from_ext_spec(&spec).expect("valid ext spec");
+        let child = client
+            .spawn_service(ServiceType::ReceivePack)
+            .await
+            .expect("spawn receive-pack");
+        let output = child.child.wait_with_output().await.expect("wait child");
+        assert!(output.status.success());
+        let recorded = std::fs::read_to_string(&out_file).expect("read env file");
+        assert_eq!(recorded, "git-receive-pack");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ext_service_env_no_prefix_receive_pack() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let out_file = tmp.path().join("env.txt");
+        let script = write_ext_test_script(
+            tmp.path(),
+            "record_env.sh",
+            &format!(
+                "printf '%s' \"$GIT_EXT_SERVICE_NOPREFIX\" > '{}'",
+                out_file.display()
+            ),
+        );
+        let spec = format!("ext::{} %s", escape_ext_template_arg(&script));
+        let client = SshClient::from_ext_spec(&spec).expect("valid ext spec");
+        let child = client
+            .spawn_service(ServiceType::ReceivePack)
+            .await
+            .expect("spawn receive-pack");
+        let output = child.child.wait_with_output().await.expect("wait child");
+        assert!(output.status.success());
+        let recorded = std::fs::read_to_string(&out_file).expect("read env file");
+        assert_eq!(recorded, "receive-pack");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ext_invalid_template_no_spawn() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let sentinel = tmp.path().join("spawned");
+        let script = write_ext_test_script(
+            tmp.path(),
+            "mark_spawned.sh",
+            &format!("touch '{}'", sentinel.display()),
+        );
+        let spec = format!("ext::{} %z", escape_ext_template_arg(&script));
+        let err = SshClient::from_ext_spec(&spec)
+            .err()
+            .expect("invalid ext:: template must fail before spawning");
+        assert!(
+            err.contains("unknown ext:: placeholder"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            !sentinel.exists(),
+            "invalid ext:: template must never spawn the child process"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ext_nonzero_child_exit_is_128() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let script = write_ext_test_script(tmp.path(), "fail_one.sh", "exit 1");
+        let spec = format!("ext::{} %s", escape_ext_template_arg(&script));
+        let client = SshClient::from_ext_spec(&spec).expect("valid ext spec");
+        let source = client
+            .discovery_reference(ServiceType::UploadPack)
+            .await
+            .expect_err("child exiting 1 must fail discovery");
+        let cli_error =
+            crate::utils::error::CliError::from(crate::command::fetch::FetchError::Discovery {
+                remote: "origin".to_string(),
+                source,
+            });
+        assert_eq!(cli_error.exit_code(), 128);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cfp09_ssh_custom_upload_pack_forwarded_and_errors_cleanly() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let args_log = tmp.path().join("ssh_args.log");
+        let fake_ssh = write_ext_test_script(
+            tmp.path(),
+            "fake_ssh.sh",
+            &format!(
+                "printf '%s\\n' \"$@\" > '{}'\nprintf '0000'\n",
+                args_log.display()
+            ),
+        );
+        let client = SshClient::from_ssh_spec("ssh://git@example.com/org/repo.git")
+            .expect("valid ssh url")
+            .with_ssh_command(fake_ssh)
+            .with_upload_pack(Some("/opt/custom/git-upload-pack".to_string()));
+        let child = client
+            .spawn_service(ServiceType::UploadPack)
+            .await
+            .expect("spawn custom upload-pack");
+        let output = child.child.wait_with_output().await.expect("wait ssh");
+        assert!(output.status.success());
+        let recorded = std::fs::read_to_string(&args_log).expect("read ssh args");
+        assert!(
+            recorded.contains("'/opt/custom/git-upload-pack' 'org/repo.git'"),
+            "expected single-quoted custom upload-pack remote command, got:\n{recorded}"
+        );
+
+        // Failing custom upload-pack over SSH surfaces a clean error.
+        let fail_ssh = write_ext_test_script(
+            tmp.path(),
+            "fail_ssh.sh",
+            "echo 'fatal: custom-upload-pack: command not found' >&2; exit 127",
+        );
+        let failing = SshClient::from_ssh_spec("ssh://git@example.com/org/repo.git")
+            .expect("valid ssh url")
+            .with_ssh_command(fail_ssh)
+            .with_upload_pack(Some("missing-upload-pack".to_string()));
+        let err = failing
+            .discovery_reference(ServiceType::UploadPack)
+            .await
+            .expect_err("failing ssh upload-pack must error");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("command not found") || msg.contains("failed") || msg.contains("127"),
+            "expected actionable error, got: {msg}"
+        );
+    }
+
+    #[test]
+    fn ssh_remote_command_quotes_custom_upload_and_receive_pack_and_rejects_injection() {
+        assert_eq!(
+            format_ssh_remote_command(ServiceType::UploadPack, None, "org/repo.git")
+                .expect("default upload-pack"),
+            "git-upload-pack 'org/repo.git'"
+        );
+        assert_eq!(
+            format_ssh_remote_command(ServiceType::ReceivePack, None, "org/repo.git")
+                .expect("default receive-pack"),
+            "git-receive-pack 'org/repo.git'"
+        );
+        assert_eq!(
+            format_ssh_remote_command(
+                ServiceType::UploadPack,
+                Some("/usr/bin/git upload-pack --strict"),
+                "org/repo.git",
+            )
+            .expect("multi-word upload-pack"),
+            "'/usr/bin/git' 'upload-pack' '--strict' 'org/repo.git'"
+        );
+        assert_eq!(
+            format_ssh_remote_command(
+                ServiceType::UploadPack,
+                Some(r#"GIT_TRACE=1 '/opt/my bin/git-upload-pack' --opt="a b""#),
+                "org/repo.git",
+            )
+            .expect("quoted env + args upload-pack"),
+            "GIT_TRACE='1' '/opt/my bin/git-upload-pack' '--opt=a b' 'org/repo.git'"
+        );
+
+        for bad in [
+            "",
+            "   ",
+            "git-upload-pack; id",
+            "git-upload-pack | cat",
+            "git-upload-pack && id",
+            "git-upload-pack $(id)",
+            "git-upload-pack `id`",
+            "git-upload-pack \"$(id)\"",
+            "git-upload-pack\nid",
+            "git-upload-pack\rid",
+            "git-upload-pack\0id",
+            "git-upload-pack 'unterminated",
+        ] {
+            for svc in [ServiceType::UploadPack, ServiceType::ReceivePack] {
+                let err = format_ssh_remote_command(svc, Some(bad), "org/repo.git")
+                    .expect_err(&format!("must reject unsafe SSH service command: {bad:?}"));
+                assert_eq!(err.kind(), ErrorKind::InvalidInput);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ssh_spawn_service_rejects_injected_upload_pack_before_spawning_ssh() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let sentinel = tmp.path().join("ssh_spawned");
+        let fake_ssh = write_ext_test_script(
+            tmp.path(),
+            "fake_ssh.sh",
+            &format!("touch '{}'\n", sentinel.display()),
+        );
+        let client = SshClient::from_ssh_spec("ssh://git@example.com/org/repo.git")
+            .expect("valid ssh url")
+            .with_ssh_command(fake_ssh)
+            .with_upload_pack(Some("git-upload-pack; id".to_string()));
+        let err = match client.spawn_service(ServiceType::UploadPack).await {
+            Ok(_) => panic!("injected SSH upload-pack must fail before spawning"),
+            Err(err) => err,
+        };
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            !sentinel.exists(),
+            "ssh binary must not be spawned when upload-pack command fails validation"
+        );
     }
 }

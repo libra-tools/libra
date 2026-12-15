@@ -18,7 +18,7 @@
 //!   the `aws-access-key-id` rule, and no column of the row (nor the raw
 //!   SQLite file) contains the token.
 
-#![cfg(unix)]
+#![cfg(all(unix, feature = "storage-sqlite"))]
 
 use std::{
     io::Write,

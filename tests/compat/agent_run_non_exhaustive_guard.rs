@@ -18,19 +18,31 @@ use std::{fs, path::PathBuf};
 /// Tuple of (relative path under repo root, public enum name) the guard
 /// inspects. Update alongside any rename of these enums.
 const TARGETS: &[(&str, &str)] = &[
-    ("src/internal/ai/agent_run/budget.rs", "BudgetDimension"),
-    ("src/internal/ai/agent_run/decision.rs", "ReviewState"),
-    ("src/internal/ai/agent_run/decision.rs", "RiskLevel"),
-    ("src/internal/ai/agent_run/evidence.rs", "AgentType"),
-    ("src/internal/ai/agent_run/mod.rs", "AnchorScope"),
-    ("src/internal/ai/agent_run/run.rs", "AgentRunStatus"),
-    ("src/internal/ai/agent_run/permission.rs", "ApprovalRouting"),
-    ("src/internal/ai/agent_run/event.rs", "HookPhase"),
-    ("src/internal/ai/agent_run/event.rs", "HookKind"),
-    ("src/internal/ai/agent_run/event.rs", "HookFailureReason"),
-    ("src/internal/ai/agent_run/event.rs", "PostToolReason"),
-    ("src/internal/ai/agent_run/event.rs", "WorkspaceStrategy"),
-    ("src/internal/ai/agent_run/event.rs", "CancellationReason"),
+    ("crates/libra-ai/src/agent_run/budget.rs", "BudgetDimension"),
+    ("crates/libra-ai/src/agent_run/decision.rs", "ReviewState"),
+    ("crates/libra-ai/src/agent_run/decision.rs", "RiskLevel"),
+    ("crates/libra-ai/src/agent_run/evidence.rs", "AgentType"),
+    ("crates/libra-ai/src/agent_run/mod.rs", "AnchorScope"),
+    ("crates/libra-ai/src/agent_run/run.rs", "AgentRunStatus"),
+    (
+        "crates/libra-ai/src/agent_run/permission.rs",
+        "ApprovalRouting",
+    ),
+    ("crates/libra-ai/src/agent_run/event.rs", "HookPhase"),
+    ("crates/libra-ai/src/agent_run/event.rs", "HookKind"),
+    (
+        "crates/libra-ai/src/agent_run/event.rs",
+        "HookFailureReason",
+    ),
+    ("crates/libra-ai/src/agent_run/event.rs", "PostToolReason"),
+    (
+        "crates/libra-ai/src/agent_run/event.rs",
+        "WorkspaceStrategy",
+    ),
+    (
+        "crates/libra-ai/src/agent_run/event.rs",
+        "CancellationReason",
+    ),
 ];
 
 #[test]

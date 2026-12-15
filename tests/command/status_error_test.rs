@@ -4,13 +4,18 @@
 
 use std::fs;
 
+#[cfg(feature = "storage-sqlite")]
 use libra::internal::{db::get_db_conn_instance, model::reference};
+#[cfg(feature = "storage-sqlite")]
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
+#[cfg(feature = "storage-sqlite")]
 use serial_test::serial;
 use tempfile::tempdir;
 
+#[cfg(feature = "storage-sqlite")]
+use super::ChangeDirGuard;
 use super::{
-    ChangeDirGuard, assert_cli_success, configure_identity_via_cli, create_committed_repo_via_cli,
+    assert_cli_success, configure_identity_via_cli, create_committed_repo_via_cli,
     init_repo_via_cli, parse_cli_error_stderr, run_libra_command,
 };
 
@@ -74,6 +79,7 @@ fn status_json_error_keeps_stdout_clean() {
     assert!(!stderr.trim().is_empty(), "stderr should have error info");
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 #[serial(cwd)]
 async fn status_corrupt_head_reference_returns_repo_corrupt() {

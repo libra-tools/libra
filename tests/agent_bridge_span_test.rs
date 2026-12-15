@@ -93,6 +93,7 @@ fn capture(input: &str, repo_id: &str) -> (String, String) {
             conn: db.clone(),
             repository_id: repo_id.to_string(),
             worktree_id: None,
+            source: libra::internal::ai::agent_bridge::ingress::BridgeSource::DeepseekHarness,
         });
         run(
             Cursor::new(input.as_bytes()),

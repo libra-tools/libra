@@ -79,17 +79,19 @@ pub(crate) fn automatic_merge_tree(
     merged_items: &HashMap<PathBuf, MergeTreeEntry>,
     placements: &[(PathBuf, ConflictKind, Option<PathBuf>)],
     labels: &GitConflictLabels,
+    rename_labels: &HashMap<PathBuf, GitConflictLabels>,
     conflict_style: ConflictStyle,
 ) -> Result<ObjectHash, PullMergeError> {
     let mut items = merged_items.clone();
     for (path, kind, original) in placements {
+        let path_labels = rename_labels.get(path).unwrap_or(labels);
         let entry = if original.is_some() {
             match moved_file_content(kind) {
                 Some(entry) => entry,
-                None => automatic_conflict_entry(kind, labels, conflict_style)?,
+                None => automatic_conflict_entry(kind, path_labels, conflict_style)?,
             }
         } else {
-            automatic_conflict_entry(kind, labels, conflict_style)?
+            automatic_conflict_entry(kind, path_labels, conflict_style)?
         };
         items.insert(path.clone(), entry);
     }
@@ -167,13 +169,8 @@ pub(crate) fn automatic_conflict_entry(
                 tree_id: ours.to_string(),
                 detail: error.to_string(),
             })?;
-            let ours = conflict_payload(&ours_blob.data);
-            render_whole_file_conflict(
-                ours.as_bytes(),
-                &[],
-                GitConflictLabels::OURS,
-                &format!("{} (deleted)", labels.theirs),
-            )
+            // Git leaves the modified side in the tree verbatim.
+            ours_blob.data
         }
         ConflictKind::TheirsModifiedOursDeleted { theirs } => {
             let theirs_blob: Blob =
@@ -181,17 +178,44 @@ pub(crate) fn automatic_conflict_entry(
                     tree_id: theirs.to_string(),
                     detail: error.to_string(),
                 })?;
-            let theirs = conflict_payload(&theirs_blob.data);
-            render_whole_file_conflict(
-                &[],
-                theirs.as_bytes(),
-                &format!("{} (deleted)", GitConflictLabels::OURS),
-                &labels.theirs,
-            )
+            theirs_blob.data
+        }
+        ConflictKind::FileDirectory {
+            content_conflict: Some(cc),
+            ..
+        } => {
+            let merged_mode = if cc.ours.mode == cc.theirs.mode {
+                cc.ours.mode
+            } else if cc.ours.mode == cc.base.mode {
+                cc.theirs.mode
+            } else {
+                cc.ours.mode
+            };
+            let mut entry = automatic_conflict_entry(
+                &ConflictKind::BothChanged {
+                    base: Some(cc.base.hash),
+                    ours: cc.ours.hash,
+                    theirs: cc.theirs.hash,
+                    driver: cc.driver,
+                    rendered: cc.rendered,
+                },
+                labels,
+                conflict_style,
+            )?;
+            entry.mode = merged_mode;
+            return Ok(entry);
         }
         ConflictKind::FileDirectory { file, .. } => return Ok(file),
         ConflictKind::RenameMerged { content, .. } | ConflictKind::DirectorySplit { content } => {
             return Ok(content);
+        }
+        ConflictKind::RenameSourceOnly { entry } => {
+            let blob: Blob =
+                load_object(&entry.hash).map_err(|error| PullMergeError::TreeLoad {
+                    tree_id: entry.hash.to_string(),
+                    detail: error.to_string(),
+                })?;
+            blob.data
         }
     };
     let blob = Blob::from_content_bytes(content);

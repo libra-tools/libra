@@ -106,21 +106,11 @@ pub async fn execute_safe(args: CredentialArgs, _output: &OutputConfig) -> CliRe
 /// indistinguishable from "no vault" or "expired" from the caller's side.
 async fn fill(attrs: &CredentialAttrs) -> CliResult<()> {
     match repo_scoped_credential(attrs).await {
-        Some(stored) => emit_fill(
-            attrs,
-            &stored.username,
-            &stored.password,
-            Some(stored.expires_at),
-        ),
+        Some(stored) => emit_fill(&stored.username, &stored.password),
         // User-level store: available outside a repository (HP-14), so the
         // helper is usable as a global `credential.helper`.
         None => match user_scoped_credential(attrs).await {
-            Some(stored) => emit_fill(
-                attrs,
-                &stored.username,
-                &stored.password,
-                Some(stored.expires_at),
-            ),
+            Some(stored) => emit_fill(&stored.username, &stored.password),
             // Global-token fallback (lore.md 1.6, gh-style): https only, silent
             // on every miss — store/erase never manage auth tokens.
             None => {
@@ -136,7 +126,7 @@ async fn fill(attrs: &CredentialAttrs) -> CliResult<()> {
                     {
                         return Ok(());
                     }
-                    return emit_fill(attrs, &username, &token, None);
+                    return emit_fill(&username, &token);
                 }
                 Ok(())
             }
@@ -173,10 +163,7 @@ async fn repo_scoped_credential(attrs: &CredentialAttrs) -> Option<StoredCredent
 /// record is vault-encrypted (global unseal key) and stored in the global
 /// config store; a miss/decrypt-failure returns `None` (not an error).
 async fn user_scoped_credential(attrs: &CredentialAttrs) -> Option<StoredCredential> {
-    let db = ScopedConfig::get_connection(ConfigScope::Global)
-        .await
-        .ok()?;
-    let entry = ConfigKv::get_with_conn(&db, &credential_key(attrs))
+    let entry = ScopedConfig::get(ConfigScope::Global, &credential_key(attrs))
         .await
         .ok()
         .flatten()?;
@@ -197,7 +184,8 @@ async fn user_scoped_credential(attrs: &CredentialAttrs) -> Option<StoredCredent
 
 /// Encrypt and persist a credential to the user-level (global) store (HP-14).
 async fn user_store_encrypted(attrs: &CredentialAttrs, plaintext: &[u8]) -> CliResult<()> {
-    let db = ScopedConfig::get_connection(ConfigScope::Global)
+    ConfigScope::Global
+        .ensure_config_exists()
         .await
         .map_err(|e| {
             CliError::fatal(format!("failed to open the global config store: {e}"))
@@ -217,24 +205,30 @@ async fn user_store_encrypted(attrs: &CredentialAttrs, plaintext: &[u8]) -> CliR
             .with_exit_code(128)
             .with_stable_code(StableErrorCode::InternalInvariant)
     })?;
-    ConfigKv::set_with_conn(&db, &credential_key(attrs), &hex::encode(encrypted), false)
-        .await
-        .map_err(|_| {
-            CliError::fatal("failed to persist the user-level credential")
-                .with_exit_code(128)
-                .with_stable_code(StableErrorCode::IoWriteFailed)
-        })?;
+    ScopedConfig::set(
+        ConfigScope::Global,
+        &credential_key(attrs),
+        &hex::encode(encrypted),
+        false,
+    )
+    .await
+    .map_err(|_| {
+        CliError::fatal("failed to persist the user-level credential")
+            .with_exit_code(128)
+            .with_stable_code(StableErrorCode::IoWriteFailed)
+    })?;
     Ok(())
 }
 
 /// Erase a credential from the user-level (global) store, idempotently (HP-14).
 async fn user_erase(attrs: &CredentialAttrs) -> CliResult<()> {
-    let db = match ScopedConfig::get_connection(ConfigScope::Global).await {
-        Ok(db) => db,
-        // No global config: nothing to erase.
-        Err(_) => return Ok(()),
-    };
-    ConfigKv::unset_with_conn(&db, &credential_key(attrs))
+    let key = credential_key(attrs);
+    match ScopedConfig::get(ConfigScope::Global, &key).await {
+        Ok(Some(_)) => {}
+        // No global config or entry absent: nothing to erase.
+        Ok(None) | Err(_) => return Ok(()),
+    }
+    ScopedConfig::unset(ConfigScope::Global, &key)
         .await
         .map_err(|_| {
             CliError::fatal("failed to erase the user-level credential")
@@ -244,28 +238,10 @@ async fn user_erase(attrs: &CredentialAttrs) -> CliResult<()> {
     Ok(())
 }
 
-fn emit_fill(
-    attrs: &CredentialAttrs,
-    username: &str,
-    password: &str,
-    expires_at: Option<u64>,
-) -> CliResult<()> {
-    let mut response = String::new();
-    if !attrs.protocol.is_empty() {
-        response.push_str(&format!("protocol={}\n", attrs.protocol));
-    }
-    if !attrs.host.is_empty() {
-        response.push_str(&format!("host={}\n", attrs.host));
-    }
-    if !attrs.path.is_empty() {
-        response.push_str(&format!("path={}\n", attrs.path));
-    }
-    response.push_str(&format!("username={username}\n"));
-    response.push_str(&format!("password={password}\n"));
-    if let Some(expires_at) = expires_at {
-        response.push_str(&format!("password_expiry_utc={expires_at}\n"));
-    }
-    print!("{response}");
+fn emit_fill(username: &str, password: &str) -> CliResult<()> {
+    // Git's credential helper protocol returns only the credentials it can
+    // supply; the request's protocol/host/path are not echoed back.
+    print!("username={username}\npassword={password}\n");
     Ok(())
 }
 

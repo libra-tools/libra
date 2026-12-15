@@ -12,23 +12,41 @@ use clap::Parser;
 use clap_complete::Shell;
 use serde::Serialize;
 
-use crate::utils::output::{OutputConfig, emit_json_data};
+use crate::{
+    internal::completion::{DEFAULT_BIN_NAME, validate_bin_name},
+    utils::output::{OutputConfig, emit_json_data},
+};
 
 pub const COMPLETIONS_EXAMPLES: &str = "\
 EXAMPLES:
-    libra completions bash > /etc/bash_completion.d/libra   Install bash completion
+    libra completions bash > /etc/bash_completion.d/libra   Install static bash completion
+    libra completions bash --bin-name lba                    Generate bash completion for `lba`
+    eval \"$(libra completions bash --dynamic)\"               Enable opt-in dynamic bash completion
     libra completions zsh > ~/.zsh/completions/_libra        Install zsh completion
     libra completions fish > ~/.config/fish/completions/libra.fish
     eval \"$(libra completions bash)\"                         Load into the current shell
     libra --json completions bash                            Structured { shell, script }";
 
-/// Generate a shell completion script for `libra`.
+/// Generate a shell completion script for `libra` (or a binary alias such as `lba`).
 #[derive(Parser, Debug)]
 #[command(after_help = COMPLETIONS_EXAMPLES)]
 pub struct CompletionsArgs {
     /// Shell to generate a completion script for.
     #[arg(value_enum, value_name = "SHELL")]
     pub shell: Shell,
+
+    /// Binary name to register in the generated completion script (e.g. `lba`).
+    #[arg(
+        long = "bin-name",
+        value_name = "NAME",
+        default_value = DEFAULT_BIN_NAME,
+        value_parser = validate_bin_name
+    )]
+    pub bin_name: String,
+
+    /// Generate an opt-in dynamic completion registration script that queries `libra` at tab-completion time.
+    #[arg(long = "dynamic")]
+    pub dynamic: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -40,23 +58,37 @@ struct CompletionsOutput {
 /// Generate the completion script for `args.shell`.
 ///
 /// # Arguments
-/// * `args` - the requested shell.
+/// * `args` - the requested shell and target binary name (defaults to `libra`).
 /// * `cmd` - the fully-built root clap command (`Cli::command()`), passed in
 ///   so this module stays decoupled from the private CLI struct.
 /// * `output` - global output config; `--json`/`--machine` wrap the script in a
 ///   `{ shell, script }` envelope, otherwise the raw script is written to stdout.
 pub fn execute_safe(
     args: CompletionsArgs,
-    mut cmd: clap::Command,
+    cmd: clap::Command,
     output: &OutputConfig,
 ) -> crate::utils::error::CliResult<()> {
-    // The tool is always invoked as `libra`, independent of the crate name.
-    const BIN_NAME: &str = "libra";
-
-    let mut buffer: Vec<u8> = Vec::new();
-    clap_complete::generate(args.shell, &mut cmd, BIN_NAME, &mut buffer);
-    // Completion scripts are valid UTF-8; lossy conversion is a safe fallback.
-    let script = String::from_utf8_lossy(&buffer).into_owned();
+    let script = if args.dynamic {
+        crate::internal::completion::generate_dynamic_registration_script_for_bin(
+            args.shell,
+            cmd,
+            &args.bin_name,
+        )
+        .map_err(|detail| {
+            crate::utils::error::CliError::fatal(format!(
+                "dynamic completion metadata validation failed: {detail}"
+            ))
+            .with_stable_code(crate::utils::error::StableErrorCode::InternalInvariant)
+        })?
+    } else {
+        crate::internal::completion::generate_static_script_for_bin(args.shell, cmd, &args.bin_name)
+            .map_err(|detail| {
+                crate::utils::error::CliError::fatal(format!(
+                    "static completion metadata validation failed: {detail}"
+                ))
+                .with_stable_code(crate::utils::error::StableErrorCode::InternalInvariant)
+            })?
+    };
 
     if output.is_json() {
         emit_json_data(

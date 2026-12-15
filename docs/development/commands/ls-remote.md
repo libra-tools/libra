@@ -48,7 +48,23 @@ flowchart TD
 
 - 公开状态：已公开；模块状态：已导出。
 - 用户文档：`docs/commands/ls-remote.md`。
-- 公开参数/子命令包括：`--heads`、`-t, --tags`、`--refs`、`--get-url`、`--exit-code`、`--sort <KEY>`、`--symref`、`<repository>`、`[patterns]...`。`--sort` 当前支持 `refname`、`-refname`、`version:refname` / `v:refname` 和对应反向形式；未知 key 返回 `LBR-CLI-002`。`--exit-code` 在 discovery 成功但没有匹配 ref 时静默返回 2。`--symref` 先解析 capability，仅对过滤后仍存在的 name 输出 `ref: <target>\t<name>`；若 capability 缺失，则从 discovery 的 HEAD / heads 解析默认分支。本地 Libra 因而也可输出 `HEAD`；无可解析符号引用时 JSON 省略 `symrefs`。
+- 公开参数/子命令包括：`--heads`、`-t, --tags`、`--refs`、`--get-url`、`--exit-code`、`--sort <KEY>`、`--symref`、`--upload-pack <EXEC>`、`[<repository>]`、`[patterns]...`。省略仓库参数时，ls-remote without a repository uses the only remote or origin（ADR-I1044-01）：仅在省略仓库且非 `--quiet`/`--json`/`--get-url` 时，在 discovery 成功后向 stderr 输出经 `visible_remote_url` 脱敏的 `From <url>`；无可用 remote 时返回 `LBR-REPO-003` 并退出 128。与 Git 的差异：Libra 的 `-q` 是全局 quiet，同时抑制 stdout 引用列表，Git 的 `-q` 仅抑制 `From` 行。`--upload-pack=<program>`（ADR-I1044-02 / I1044-02）仅对本地路径与 `file://` 仓库生效（网络 URL 以 `LBR-CLI-002` 退出 129），直接以参数向量 `[<program>, <绝对仓库路径>]` 启动且不经 shell（与 Git 经 shell 执行 `<prog> '<path>'` 不同），先写 `0000` flush 并关闭 stdin 再读取上限 `16777216` 字节的 pkt-line 广告（与 Git 读完广告再写 flush 不同），超限或坏 pkt-line 以 `LBR-NET-002` 退出 128。`--sort` 当前支持 `refname`、`-refname`、`version:refname` / `v:refname` 和对应反向形式；未知 key 返回 `LBR-CLI-002`。`--exit-code` 在 discovery 成功但没有匹配 ref 时静默返回 2。`--symref` 先解析 capability，仅对过滤后仍存在的 name 输出 `ref: <target>\t<name>`；若 capability 缺失，则从 discovery 的 HEAD / heads 解析默认分支。本地 Libra 因而也可输出 `HEAD`；无可解析符号引用时 JSON 省略 `symrefs`。
+
+upload-pack is a program path plus the resolved repository, not a shell command
+
+upload-pack failures exit 128 and a program path starting with a dash is rejected
+
+`I1044-03` 失败合同与参数卫生：程序不存在与 helper 非 0 退出映射 `LBR-NET-001`（退出 128），广告超限与坏 pkt-line 映射 `LBR-NET-002`（退出 128），`-` 开头程序路径及网络 URL（含 `ssh://`、`https://`）或 bundle 文件在启动前以 `LBR-CLI-002`（退出 129）拒绝，程序路径中的 shell 元字符按字面量传递给 `Command::new`。与 Git 的有意差异：① Git `connect.c:1484-1485` 仅拒绝 `-` 开头的仓库路径，Libra 额外在启动前拒绝 `-` 开头的 `--upload-pack` 程序路径；② helper 输出完整广告后非 0 退出时，Git `transport.c:1029` 在 `disconnect_git` 丢弃 `finish_connect` 返回值并退出 0，Libra 仍以 128 失败。
+
+`I1044-06` 子进程回收与 5 秒读空闲超时：广告超过 `16777216` 字节、增量 pkt-line 标头校验遇到非十六进制/非法长度，或关闭 stdin 后连续 5 秒没有收到广告字节时，先 `kill` 并 `wait` 回收本命令启动的 helper 再以 `LBR-NET-002`（退出 128）返回。5 秒读空闲超时是与 Git 的有意差异（Git 不设该超时）。
+
+upload-pack kills a helper that hangs or sends a bad advertisement
+
+`I1044-04` 缺失 `.git` 路径别名（ADR-I1044-03）：仅在 `ls_remote.rs` 内、不带 `--upload-pack` 且输入为普通本地路径（排除 `file://` URL 与 SSH 写法）时，若去掉末尾 `/` 后末级恰为 `.git`、`symlink_metadata` 以 `NotFound` 失败（真实 `.git` 与悬空符号链接均不替换）且父目录存在同级 `.libra` 仓库，则在构造客户端前改用父目录；`From <url>`、`--get-url`、`--json` 的 `url` 与错误信息保留原 URL。`fetch`、`pull`、`clone` 与 `push` 不改道，对缺失 `.git` 路径仍失败且不修改目标。
+
+a missing .git path opens the sibling Libra repository
+
+fetch and push still fail on a missing .git path
 
 
 ## 还未实现的功能
@@ -132,24 +148,40 @@ with fixed protocol reasons. HTTP(S) discovery/advertisement framing is unchange
 
 ## SSH authentication and captured diagnostics
 
-Libra invokes SSH with `BatchMode=yes` for non-interactive, non-TTY, JSON and
-machine callers. In a human terminal with an effective `ask` policy
-(`ssh.strictHostKeyChecking` unset or `ask`), a first connection to an unknown
-SSH host shows a Git-compatible fingerprint confirmation prompt; accepting it
-writes the host key to your OpenSSH known-hosts destination and the original
-command continues, while rejecting, EOF or a changed host key fails closed.
+Libra **always** invokes SSH transport with `BatchMode=yes`. Interactive
+host-key confirmation is a separate Libra prompt enabled **only** in human
+output mode (never `--json` or `--machine`) when `stdin`, `stdout`, and
+`stderr` are all real TTYs (no environment override), when both Libra's policy
+and OpenSSH's effective `ssh -G` policy for the same transport options resolve
+to `ask`, when `UserKnownHostsFile` is not disabled (`none` or `/dev/null`),
+and when neither `ProxyCommand` nor `ProxyJump` is active. On a first
+connection to an unknown host, Libra runs bounded (`64 KiB` per stream)
+`ssh -G` and `ssh-keyscan`, wire-validates each scanned key (`ssh-ed25519`,
+`ssh-rsa`, `ecdsa-sha2-nistp256/384/521`), and binds each displayed algorithm
+and SHA-256 fingerprint to its validated record: entering `yes` appends all
+displayed validated keys, entering a single SHA-256 fingerprint (optional
+case-insensitive `SHA256:` prefix, **case-sensitive** Base64 body, unique match
+only) appends only that matching key, existing `known_hosts` bytes are
+preserved, and rejecting, EOF, ambiguous/unmatched input, or a changed host key
+fails closed (write I/O errors warn about possible partial writes and never
+retry).
 Libra never prompts for a private-key passphrase - load or unlock an encrypted
 key in `ssh-agent` before retrying. For host trust, verify the fingerprint
-through a trusted provider console or another trusted channel before manually
-updating `~/.ssh/known_hosts`, or make a separate interactive SSH connection and
-compare the displayed fingerprint. For example, `ssh -T git@github.com` uses
-GitHub; use the actual repository SSH user, host and port. Do not accept a
-fingerprint that has not been verified.
+through a trusted provider console or another trusted channel before accepting
+or manually updating `~/.ssh/known_hosts`, or make a separate interactive SSH
+connection and compare the displayed fingerprint. For example,
+`ssh -T git@github.com` uses GitHub; use the actual repository SSH user, host
+and port. Do not accept a fingerprint that has not been verified.
 
 `ssh.strictHostKeyChecking` retains its existing `ask`, `yes`, `accept-new` and
-`no` values. `ask` leaves that SSH option to the user's SSH configuration;
-`BatchMode=yes` still prevents interactive decisions. Explicit values are
-forwarded to SSH. Choose a host-trust policy appropriate to your repository.
+`no` values. `ask` leaves that SSH option to the user's SSH configuration (OpenSSH's
+effective `ssh -G` policy still governs whether Libra's prompt is eligible);
+`BatchMode=yes` still prevents OpenSSH interactive decisions. Explicit values
+are forwarded to SSH. Unreadable or corrupt config stores and invalid
+`ssh.strictHostKeyChecking` values in any scope fail closed before spawning SSH
+or `ssh-keyscan`, preserving config-error classification (`LBR-IO-001` for read
+failures, `LBR-CLI-002` for invalid values) with the key name, scope, and
+repair hint. Choose a host-trust policy appropriate to your repository.
 
 SSH stderr is always captured, including in terminal sessions. It is drained
 from process startup, retaining at most 64 KiB while counting and hashing the
@@ -298,3 +330,19 @@ host-key 优先，坏帧保留 `LBR-NET-002`。固定 hint 指向 SSH 设置指�
 原 stderr；该可伪造启发式不证明拒绝访问的具体原因。
 迁移窗口从 v0.24.1 发布起至少30天且至少跨过下一次 patch 发布（两者取较晚）；窗口内
 自动化应同时接受该失败的 `LBR-AUTH-002` 与旧 `LBR-NET-002`。
+
+## Issue #1048 `ext::` 传输拒绝合同（I1048-02 / I1048-04）
+
+ext:: transport follows the configured policy
+
+ext:: denial does not spawn a child
+
+ext:: transports pass GIT_NAMESPACE and the working directory to the spawned command
+
+ext:: runs the command as an argument vector and does not use a shell
+
+ls-remote lists namespace refs with their full refs/namespaces prefix
+
+ext:: with --namespace pushes and lists refs inside that namespace
+
+`RemoteClient::from_spec_with_remote_and_confirmation` 在 `is_ssh_spec` 之前拦截 `ext::` 并调用 `allow_policy::evaluate_ext_policy`；缺省拒绝返回 `transport 'ext' not allowed`，在 `ls-remote` 经 `LsRemoteError::InvalidRemote` 映射为 `LBR-CLI-003` 与退出码 `129`（Git 为 `fatal` / `128`），且不创建任何子进程。策略允许时，`ext::` 子进程接收 `GIT_EXT_SERVICE`、`GIT_EXT_SERVICE_NOPREFIX`、`GIT_NAMESPACE` 以及当前工作目录。`I1048-14`/`I1048-11` 新增 `src/internal/protocol/namespace.rs` 统一实现 `--namespace` / `GIT_NAMESPACE` 规范化（`a//b` -> `a/b` -> `refs/namespaces/a/refs/namespaces/b/`，拒绝 `///`/`.`/`foo.lock`/`a/../b`）与 `namespace_reference` 枚举及单引用原子 CAS；`LocalClient::discovery_reference` 在 SQLite Libra 仓库上按完整 `refs/namespaces/...` 前缀列出命名空间引用并保持默认分支无前缀，同时纳入 `maintenance` GC 根、`fsck` 缺失目标检查与 `cloud` metadata 投影/恢复。随着 `receive-pack`（`I1048-06`）、`upload-pack`（`I1048-08`）与 `I1048-07` 端到端链路落地，`ext::` + `--namespace` 已可完成命名空间内推送、列表与 TC-2198 往返。

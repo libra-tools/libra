@@ -2,10 +2,13 @@
 //!
 //! **Layer:** L1 — deterministic, no external dependencies.
 
+#[cfg(all(feature = "storage-sqlite", not(feature = "storage-redb")))]
+use libra::internal::{db::get_db_conn_instance, model::reference};
 use libra::{
-    internal::{branch::TRACES_BRANCH, db::get_db_conn_instance, head::Head, model::reference},
+    internal::{branch::TRACES_BRANCH, head::Head},
     utils::test::ChangeDirGuard,
 };
+#[cfg(all(feature = "storage-sqlite", not(feature = "storage-redb")))]
 use sea_orm::{ActiveModelTrait, Set};
 
 use super::*;
@@ -94,6 +97,7 @@ fn test_restore_pathspec_from_file_restores_listed_paths() {
     );
 }
 
+#[cfg(all(feature = "storage-sqlite", not(feature = "storage-redb")))]
 #[tokio::test]
 #[serial(cwd)]
 async fn test_restore_source_does_not_fall_back_from_unborn_branch_to_hash_prefix() {
@@ -2196,5 +2200,2302 @@ fn restore_delta_index_size_matches_decoded_length_for_ofs_delta_pack() {
     assert_eq!(
         size, 10_400,
         "OFS_DELTA index size must be the decoded blob length, not peak_bytes"
+    );
+}
+
+#[test]
+fn restore_source_main_succeeds() {
+    let repo = create_committed_repo_via_cli();
+    std::fs::write(repo.path().join("tracked.txt"), "modified\n").unwrap();
+    let output = run_libra_command(&["restore", "--source", "main", "tracked.txt"], repo.path());
+    assert_cli_success(&output, "restore --source main");
+    assert_eq!(
+        std::fs::read_to_string(repo.path().join("tracked.txt")).unwrap(),
+        "tracked\n"
+    );
+}
+
+fn setup_restore_patch_f01() -> (tempfile::TempDir, String, String, String) {
+    let repo = tempdir().expect("tempdir");
+    init_repo_via_cli(repo.path());
+    configure_identity_via_cli(repo.path());
+
+    let base_lines: Vec<String> = (1..=20).map(|i| format!("{i}\n")).collect();
+    let base = base_lines.concat();
+    std::fs::write(repo.path().join("a.txt"), &base).expect("write base a.txt");
+    assert_cli_success(
+        &run_libra_command(&["add", "a.txt"], repo.path()),
+        "add base",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "base", "--no-verify"], repo.path()),
+        "commit base",
+    );
+
+    let mut modified_lines = base_lines.clone();
+    modified_lines[2] = "X3\n".to_string();
+    modified_lines[16] = "X17\n".to_string();
+    let modified = modified_lines.concat();
+
+    let mut partial_lines = base_lines;
+    partial_lines[16] = "X17\n".to_string();
+    let partial = partial_lines.concat();
+
+    std::fs::write(repo.path().join("a.txt"), &modified).expect("write modified a.txt");
+    (repo, base, modified, partial)
+}
+
+#[test]
+fn restore_patch_mode() {
+    // AC2, AC3, AC5: y on hunk 1, n on hunk 2 -> discards hunk 1, keeps hunk 2, prompt matches.
+    let (repo, _base, _modified, partial) = setup_restore_patch_f01();
+    let out =
+        run_libra_command_with_stdin(&["restore", "-p", "--", "a.txt"], repo.path(), "y\nn\n");
+    assert_cli_success(&out, "restore -p y/n");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let prompt_line = stdout
+        .lines()
+        .find(|line| line.contains("Discard this hunk from worktree"))
+        .unwrap_or_else(|| panic!("expected Discard prompt in stdout:\n{stdout}"));
+    assert!(
+        prompt_line.contains("(1/2) Discard this hunk from worktree ["),
+        "unexpected prompt line: {prompt_line}"
+    );
+    let after = std::fs::read_to_string(repo.path().join("a.txt")).expect("read a.txt");
+    assert_eq!(
+        after, partial,
+        "hunk 1 discarded (line 3 = 3), hunk 2 kept (line 17 = X17)"
+    );
+
+    // AC4: q on hunk 1 leaves worktree and index completely untouched.
+    let (repo_q, _base_q, modified_q, _partial_q) = setup_restore_patch_f01();
+    let index_before = std::fs::read(repo_q.path().join(".libra/index")).expect("index before");
+    let out_q =
+        run_libra_command_with_stdin(&["restore", "-p", "--", "a.txt"], repo_q.path(), "q\n");
+    assert_cli_success(&out_q, "restore -p q");
+    assert_eq!(
+        std::fs::read_to_string(repo_q.path().join("a.txt")).expect("read a.txt after q"),
+        modified_q
+    );
+    assert_eq!(
+        std::fs::read(repo_q.path().join(".libra/index")).expect("index after q"),
+        index_before
+    );
+
+    // AC6: --staged updates index per hunk decisions (y, n).
+    let (repo_s, _base_s, modified_s, partial_s) = setup_restore_patch_f01();
+    assert_cli_success(
+        &run_libra_command(&["add", "a.txt"], repo_s.path()),
+        "stage both hunks",
+    );
+    let out_s = run_libra_command_with_stdin(
+        &["restore", "-p", "--staged", "--", "a.txt"],
+        repo_s.path(),
+        "y\nn\n",
+    );
+    assert_cli_success(&out_s, "restore -p --staged y/n");
+    let expected_oid =
+        git_internal::internal::object::blob::Blob::from_content_bytes(partial_s.into_bytes())
+            .id
+            .to_string();
+    let ls = run_libra_command(&["ls-files", "--stage", "--", "a.txt"], repo_s.path());
+    assert_cli_success(&ls, "ls-files --stage");
+    let ls_out = String::from_utf8_lossy(&ls.stdout);
+    let actual_oid = ls_out
+        .split_whitespace()
+        .nth(1)
+        .unwrap_or_else(|| panic!("missing oid in ls-files output: {ls_out}"));
+    assert_eq!(
+        actual_oid, expected_oid,
+        "index blob oid must match partial unstage"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo_s.path().join("a.txt")).expect("worktree untouched"),
+        modified_s,
+        "--staged must not touch worktree"
+    );
+}
+
+#[test]
+fn restore_patch_rejects_pathspec_from_file() {
+    let (repo, _base, modified, _partial) = setup_restore_patch_f01();
+    let outside = tempdir().expect("outside tempdir");
+    let list_file = outside.path().join("paths.txt");
+    std::fs::write(&list_file, "a.txt\n").expect("write paths.txt");
+    let index_before = std::fs::read(repo.path().join(".libra/index")).expect("index before");
+
+    let flag = format!("--pathspec-from-file={}", list_file.display());
+    let out = run_libra_command(&["restore", "-p", &flag], repo.path());
+    assert_eq!(out.status.code(), Some(129));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("Error-Code: LBR-CLI-002"),
+        "expected LBR-CLI-002 in stderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("options '--pathspec-from-file' and '--patch' cannot be used together"),
+        "expected Git conflict diagnostic in stderr:\n{stderr}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo.path().join("a.txt")).expect("worktree unchanged"),
+        modified
+    );
+    assert_eq!(
+        std::fs::read(repo.path().join(".libra/index")).expect("index unchanged"),
+        index_before
+    );
+}
+
+fn run_git_command_with_stdin_and_env(
+    args: &[&str],
+    cwd: &Path,
+    stdin_data: &str,
+    extra_env: &[(&str, &str)],
+) -> std::process::Output {
+    let mut cmd = std::process::Command::new("git");
+    cmd.args(args)
+        .current_dir(cwd)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    let mut child = cmd.spawn().expect("spawn git");
+    if let Some(mut stdin) = child.stdin.take() {
+        use std::io::Write;
+        stdin
+            .write_all(stdin_data.as_bytes())
+            .expect("write git stdin");
+    }
+    child.wait_with_output().expect("wait git")
+}
+
+fn setup_restore_patch_f23_controls(use_git: bool) -> tempfile::TempDir {
+    let repo = tempdir().expect("tempdir");
+    if use_git {
+        let init =
+            run_git_command_with_stdin_and_env(&["init", "-b", "main"], repo.path(), "", &[]);
+        assert!(init.status.success(), "git init failed: {init:?}");
+        for (k, v) in [
+            ("user.name", "Test User"),
+            ("user.email", "test@example.com"),
+        ] {
+            let cfg = run_git_command_with_stdin_and_env(&["config", k, v], repo.path(), "", &[]);
+            assert!(cfg.status.success(), "git config {k} failed");
+        }
+    } else {
+        init_repo_via_cli(repo.path());
+        configure_identity_via_cli(repo.path());
+    }
+
+    let base_a: String = (1..=20).map(|i| format!("{i}\n")).collect();
+    let base_s: String = (1..=10).map(|i| format!("{i}\n")).collect();
+    std::fs::write(repo.path().join("a.txt"), &base_a).expect("write a.txt");
+    std::fs::write(repo.path().join("b.txt"), "b\n").expect("write b.txt");
+    std::fs::write(repo.path().join("s.txt"), &base_s).expect("write s.txt");
+
+    if use_git {
+        assert!(
+            run_git_command_with_stdin_and_env(
+                &["add", "a.txt", "b.txt", "s.txt"],
+                repo.path(),
+                "",
+                &[]
+            )
+            .status
+            .success()
+        );
+        assert!(
+            run_git_command_with_stdin_and_env(&["commit", "-m", "base"], repo.path(), "", &[])
+                .status
+                .success()
+        );
+    } else {
+        assert_cli_success(
+            &run_libra_command(&["add", "a.txt", "b.txt", "s.txt"], repo.path()),
+            "add f23 base",
+        );
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "base", "--no-verify"], repo.path()),
+            "commit f23 base",
+        );
+    }
+
+    let mut mod_a: Vec<String> = (1..=20).map(|i| format!("{i}\n")).collect();
+    mod_a[2] = "X3\n".to_string();
+    mod_a[16] = "X17\n".to_string();
+    std::fs::write(repo.path().join("a.txt"), mod_a.concat()).expect("modify a.txt");
+    std::fs::write(repo.path().join("b.txt"), "B\n").expect("modify b.txt");
+
+    let mut mod_s: Vec<String> = (1..=10).map(|i| format!("{i}\n")).collect();
+    mod_s[2] = "S3\n".to_string();
+    mod_s[4] = "S5\n".to_string();
+    std::fs::write(repo.path().join("s.txt"), mod_s.concat()).expect("modify s.txt");
+
+    repo
+}
+
+#[test]
+fn restore_patch_controls() {
+    // AC1: answer `a` on a.txt hunk 1, then `n` on b.txt -> discards all hunks of a.txt, keeps b.txt.
+    {
+        let libra_repo = setup_restore_patch_f23_controls(false);
+        let git_repo = setup_restore_patch_f23_controls(true);
+        let l_out = run_libra_command_with_stdin(
+            &["restore", "-p", "--", "a.txt", "b.txt"],
+            libra_repo.path(),
+            "a\nn\n",
+        );
+        let g_out = run_git_command_with_stdin_and_env(
+            &["restore", "-p", "--", "a.txt", "b.txt"],
+            git_repo.path(),
+            "a\nn\n",
+            &[],
+        );
+        assert_cli_success(&l_out, "libra restore -p a/n");
+        assert!(g_out.status.success(), "git restore -p a/n: {g_out:?}");
+        assert_eq!(
+            std::fs::read(libra_repo.path().join("a.txt")).unwrap(),
+            std::fs::read(git_repo.path().join("a.txt")).unwrap(),
+            "AC1 a.txt must match Git"
+        );
+        assert_eq!(
+            std::fs::read(libra_repo.path().join("b.txt")).unwrap(),
+            std::fs::read(git_repo.path().join("b.txt")).unwrap(),
+            "AC1 b.txt must match Git"
+        );
+        assert_eq!(
+            std::fs::read_to_string(libra_repo.path().join("b.txt")).unwrap(),
+            "B\n"
+        );
+    }
+
+    // AC2: answer `d` on a.txt hunk 1, then `y` on b.txt -> keeps all hunks of a.txt, restores b.txt.
+    {
+        let libra_repo = setup_restore_patch_f23_controls(false);
+        let git_repo = setup_restore_patch_f23_controls(true);
+        let a_before = std::fs::read(libra_repo.path().join("a.txt")).unwrap();
+        let l_out = run_libra_command_with_stdin(
+            &["restore", "-p", "--", "a.txt", "b.txt"],
+            libra_repo.path(),
+            "d\ny\n",
+        );
+        let g_out = run_git_command_with_stdin_and_env(
+            &["restore", "-p", "--", "a.txt", "b.txt"],
+            git_repo.path(),
+            "d\ny\n",
+            &[],
+        );
+        assert_cli_success(&l_out, "libra restore -p d/y");
+        assert!(g_out.status.success(), "git restore -p d/y: {g_out:?}");
+        assert_eq!(
+            std::fs::read(libra_repo.path().join("a.txt")).unwrap(),
+            a_before,
+            "AC2 a.txt must remain unchanged"
+        );
+        assert_eq!(
+            std::fs::read(libra_repo.path().join("a.txt")).unwrap(),
+            std::fs::read(git_repo.path().join("a.txt")).unwrap(),
+            "AC2 a.txt must match Git"
+        );
+        assert_eq!(
+            std::fs::read(libra_repo.path().join("b.txt")).unwrap(),
+            std::fs::read(git_repo.path().join("b.txt")).unwrap(),
+            "AC2 b.txt must match Git"
+        );
+        assert_eq!(
+            std::fs::read_to_string(libra_repo.path().join("b.txt")).unwrap(),
+            "b\n"
+        );
+    }
+
+    // AC3: `s` splits hunk on s.txt; `s\ny\nn\n` restores line 3 and keeps line 5.
+    {
+        let libra_repo = setup_restore_patch_f23_controls(false);
+        let git_repo = setup_restore_patch_f23_controls(true);
+        let git_control = setup_restore_patch_f23_controls(true);
+        let l_out = run_libra_command_with_stdin(
+            &["restore", "-p", "--", "s.txt"],
+            libra_repo.path(),
+            "s\ny\nn\n",
+        );
+        let g_out = run_git_command_with_stdin_and_env(
+            &["restore", "-p", "--", "s.txt"],
+            git_repo.path(),
+            "s\ny\nn\n",
+            &[],
+        );
+        let g_ctrl = run_git_command_with_stdin_and_env(
+            &["restore", "-p", "--", "s.txt"],
+            git_control.path(),
+            "y\n",
+            &[],
+        );
+        assert_cli_success(&l_out, "libra restore -p s/y/n");
+        assert!(g_out.status.success(), "git restore -p s/y/n: {g_out:?}");
+        assert!(g_ctrl.status.success());
+        let libra_s = std::fs::read(libra_repo.path().join("s.txt")).unwrap();
+        let git_s = std::fs::read(git_repo.path().join("s.txt")).unwrap();
+        let ctrl_s = std::fs::read(git_control.path().join("s.txt")).unwrap();
+        assert_eq!(libra_s, git_s, "AC3 split result must match Git");
+        assert_ne!(git_s, ctrl_s, "AC3 control: full y must differ from s/y/n");
+    }
+
+    // AC4: `e` opens GIT_EDITOR and applies edited hunk.
+    {
+        let ed_dir = tempdir().expect("editor tempdir");
+        let ed_script = ed_dir.path().join("ed.sh");
+        std::fs::write(
+            &ed_script,
+            "#!/bin/sh\nawk '{ if ($0==\"+X3\") print \" X3\"; else print }' \"$1\" > \"$1.t\" && mv \"$1.t\" \"$1\"\n",
+        )
+        .expect("write ed.sh");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&ed_script).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&ed_script, perms).unwrap();
+        }
+        let ed_str = ed_script.to_str().expect("utf8 ed path");
+
+        let libra_repo = setup_restore_patch_f23_controls(false);
+        let git_repo = setup_restore_patch_f23_controls(true);
+        let git_control = setup_restore_patch_f23_controls(true);
+
+        let l_out = run_libra_command_with_stdin_and_env(
+            &["restore", "-p", "--", "a.txt"],
+            libra_repo.path(),
+            "e\nn\n",
+            &[("GIT_EDITOR", ed_str)],
+        );
+        let g_out = run_git_command_with_stdin_and_env(
+            &["restore", "-p", "--", "a.txt"],
+            git_repo.path(),
+            "e\nn\n",
+            &[("GIT_EDITOR", ed_str)],
+        );
+        let g_ctrl = run_git_command_with_stdin_and_env(
+            &["restore", "-p", "--", "a.txt"],
+            git_control.path(),
+            "y\nn\n",
+            &[],
+        );
+        assert_cli_success(&l_out, "libra restore -p e/n");
+        assert!(g_out.status.success(), "git restore -p e/n: {g_out:?}");
+        assert!(g_ctrl.status.success());
+        let libra_a = std::fs::read(libra_repo.path().join("a.txt")).unwrap();
+        let git_a = std::fs::read(git_repo.path().join("a.txt")).unwrap();
+        let ctrl_a = std::fs::read(git_control.path().join("a.txt")).unwrap();
+        assert_eq!(libra_a, git_a, "AC4 edited hunk result must match Git");
+        assert_ne!(git_a, ctrl_a, "AC4 control: y/n must differ from e/n");
+    }
+}
+
+fn setup_restore_patch_f23_source(use_git: bool) -> tempfile::TempDir {
+    let repo = tempdir().expect("tempdir");
+    if use_git {
+        let init =
+            run_git_command_with_stdin_and_env(&["init", "-b", "main"], repo.path(), "", &[]);
+        assert!(init.status.success(), "git init failed: {init:?}");
+        for (k, v) in [
+            ("user.name", "Test User"),
+            ("user.email", "test@example.com"),
+        ] {
+            let cfg = run_git_command_with_stdin_and_env(&["config", k, v], repo.path(), "", &[]);
+            assert!(cfg.status.success());
+        }
+    } else {
+        init_repo_via_cli(repo.path());
+        configure_identity_via_cli(repo.path());
+    }
+
+    std::fs::create_dir_all(repo.path().join("dir")).expect("mkdir dir");
+    std::fs::write(repo.path().join("c.txt"), "v1\n").expect("c1 c.txt");
+    std::fs::write(repo.path().join("dir/x.txt"), "x1\n").expect("c1 dir/x.txt");
+    std::fs::write(repo.path().join("top.txt"), "t1\n").expect("c1 top.txt");
+    if use_git {
+        assert!(
+            run_git_command_with_stdin_and_env(&["add", "."], repo.path(), "", &[])
+                .status
+                .success()
+        );
+        assert!(
+            run_git_command_with_stdin_and_env(&["commit", "-m", "c1"], repo.path(), "", &[])
+                .status
+                .success()
+        );
+        // Branch `side` from C1 with C3 modifying c.txt to s3\n
+        assert!(
+            run_git_command_with_stdin_and_env(&["checkout", "-b", "side"], repo.path(), "", &[])
+                .status
+                .success()
+        );
+        std::fs::write(repo.path().join("c.txt"), "s3\n").expect("c3 c.txt");
+        assert!(
+            run_git_command_with_stdin_and_env(&["add", "c.txt"], repo.path(), "", &[])
+                .status
+                .success()
+        );
+        assert!(
+            run_git_command_with_stdin_and_env(&["commit", "-m", "c3"], repo.path(), "", &[])
+                .status
+                .success()
+        );
+        assert!(
+            run_git_command_with_stdin_and_env(&["checkout", "main"], repo.path(), "", &[])
+                .status
+                .success()
+        );
+        // Commit C2 on main
+        std::fs::write(repo.path().join("c.txt"), "v2\n").expect("c2 c.txt");
+        std::fs::write(repo.path().join("dir/x.txt"), "x2\n").expect("c2 dir/x.txt");
+        std::fs::write(repo.path().join("top.txt"), "t2\n").expect("c2 top.txt");
+        assert!(
+            run_git_command_with_stdin_and_env(&["add", "."], repo.path(), "", &[])
+                .status
+                .success()
+        );
+        assert!(
+            run_git_command_with_stdin_and_env(&["commit", "-m", "c2"], repo.path(), "", &[])
+                .status
+                .success()
+        );
+    } else {
+        assert_cli_success(&run_libra_command(&["add", "."], repo.path()), "add c1");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "c1", "--no-verify"], repo.path()),
+            "commit c1",
+        );
+        assert_cli_success(
+            &run_libra_command(&["switch", "-c", "side"], repo.path()),
+            "switch -c side",
+        );
+        std::fs::write(repo.path().join("c.txt"), "s3\n").expect("c3 c.txt");
+        assert_cli_success(&run_libra_command(&["add", "c.txt"], repo.path()), "add c3");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "c3", "--no-verify"], repo.path()),
+            "commit c3",
+        );
+        assert_cli_success(
+            &run_libra_command(&["switch", "main"], repo.path()),
+            "switch main",
+        );
+        std::fs::write(repo.path().join("c.txt"), "v2\n").expect("c2 c.txt");
+        std::fs::write(repo.path().join("dir/x.txt"), "x2\n").expect("c2 dir/x.txt");
+        std::fs::write(repo.path().join("top.txt"), "t2\n").expect("c2 top.txt");
+        assert_cli_success(&run_libra_command(&["add", "."], repo.path()), "add c2");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "c2", "--no-verify"], repo.path()),
+            "commit c2",
+        );
+    }
+
+    // Worktree changes
+    std::fs::write(repo.path().join("c.txt"), "v3\n").expect("wt c.txt");
+    std::fs::write(repo.path().join("dir/x.txt"), "x3\n").expect("wt dir/x.txt");
+    std::fs::write(repo.path().join("top.txt"), "t3\n").expect("wt top.txt");
+    repo
+}
+
+#[test]
+fn restore_patch_source() {
+    // AC5: --source=HEAD
+    let git_head_bytes = {
+        let libra_repo = setup_restore_patch_f23_source(false);
+        let git_repo = setup_restore_patch_f23_source(true);
+        let l_out = run_libra_command_with_stdin(
+            &["restore", "-p", "--source=HEAD", "--", "c.txt"],
+            libra_repo.path(),
+            "y\n",
+        );
+        let g_out = run_git_command_with_stdin_and_env(
+            &["restore", "-p", "--source=HEAD", "--", "c.txt"],
+            git_repo.path(),
+            "y\n",
+            &[],
+        );
+        assert_cli_success(&l_out, "libra restore -p --source=HEAD");
+        assert!(g_out.status.success(), "git restore -p --source=HEAD");
+        let l_c = std::fs::read(libra_repo.path().join("c.txt")).unwrap();
+        let g_c = std::fs::read(git_repo.path().join("c.txt")).unwrap();
+        assert_eq!(l_c, g_c, "AC5 c.txt must match Git");
+        assert_eq!(l_c, b"v2\n");
+        g_c
+    };
+
+    // AC6: --source=HEAD^
+    {
+        let libra_repo = setup_restore_patch_f23_source(false);
+        let git_repo = setup_restore_patch_f23_source(true);
+        let l_out = run_libra_command_with_stdin(
+            &["restore", "-p", "--source=HEAD^", "--", "c.txt"],
+            libra_repo.path(),
+            "y\n",
+        );
+        let g_out = run_git_command_with_stdin_and_env(
+            &["restore", "-p", "--source=HEAD^", "--", "c.txt"],
+            git_repo.path(),
+            "y\n",
+            &[],
+        );
+        assert_cli_success(&l_out, "libra restore -p --source=HEAD^");
+        assert!(g_out.status.success(), "git restore -p --source=HEAD^");
+        let l_c = std::fs::read(libra_repo.path().join("c.txt")).unwrap();
+        let g_c = std::fs::read(git_repo.path().join("c.txt")).unwrap();
+        assert_eq!(l_c, g_c, "AC6 c.txt must match Git");
+        assert_eq!(l_c, b"v1\n");
+        assert_ne!(
+            g_c, git_head_bytes,
+            "AC6 control: HEAD^ must differ from HEAD"
+        );
+    }
+
+    // AC7: --source=side... (merge-base of side and HEAD = C1 -> v1\n)
+    {
+        let libra_repo = setup_restore_patch_f23_source(false);
+        let git_repo = setup_restore_patch_f23_source(true);
+        let git_side = setup_restore_patch_f23_source(true);
+        let l_out = run_libra_command_with_stdin(
+            &["restore", "-p", "--source=side...", "--", "c.txt"],
+            libra_repo.path(),
+            "y\n",
+        );
+        let g_out = run_git_command_with_stdin_and_env(
+            &["restore", "-p", "--source=side...", "--", "c.txt"],
+            git_repo.path(),
+            "y\n",
+            &[],
+        );
+        let g_side_out = run_git_command_with_stdin_and_env(
+            &["restore", "-p", "--source=side", "--", "c.txt"],
+            git_side.path(),
+            "y\n",
+            &[],
+        );
+        assert_cli_success(&l_out, "libra restore -p --source=side...");
+        assert!(g_out.status.success(), "git restore -p --source=side...");
+        assert!(g_side_out.status.success());
+        let l_c = std::fs::read(libra_repo.path().join("c.txt")).unwrap();
+        let g_c = std::fs::read(git_repo.path().join("c.txt")).unwrap();
+        let g_side_c = std::fs::read(git_side.path().join("c.txt")).unwrap();
+        assert_eq!(l_c, g_c, "AC7 c.txt must match Git merge-base");
+        assert_eq!(l_c, b"v1\n");
+        assert_eq!(g_side_c, b"s3\n", "AC7 control: --source=side yields s3");
+    }
+
+    // AC8: --source=HEAD^ -- dir only prompts for dir/x.txt and leaves top.txt untouched.
+    {
+        let libra_repo = setup_restore_patch_f23_source(false);
+        let git_repo = setup_restore_patch_f23_source(true);
+        let l_out = run_libra_command_with_stdin(
+            &["restore", "-p", "--source=HEAD^", "--", "dir"],
+            libra_repo.path(),
+            "y\n",
+        );
+        let g_out = run_git_command_with_stdin_and_env(
+            &["restore", "-p", "--source=HEAD^", "--", "dir"],
+            git_repo.path(),
+            "y\n",
+            &[],
+        );
+        assert_cli_success(&l_out, "libra restore -p --source=HEAD^ -- dir");
+        assert!(
+            g_out.status.success(),
+            "git restore -p --source=HEAD^ -- dir"
+        );
+        let stdout = String::from_utf8_lossy(&l_out.stdout);
+        assert!(
+            stdout.contains("dir/x.txt"),
+            "AC8 stdout must mention dir/x.txt:\n{stdout}"
+        );
+        assert!(
+            !stdout.contains("top.txt"),
+            "AC8 stdout must not mention top.txt:\n{stdout}"
+        );
+        assert_eq!(
+            std::fs::read(libra_repo.path().join("dir/x.txt")).unwrap(),
+            std::fs::read(git_repo.path().join("dir/x.txt")).unwrap(),
+            "AC8 dir/x.txt must match Git"
+        );
+        assert_eq!(
+            std::fs::read(libra_repo.path().join("top.txt")).unwrap(),
+            std::fs::read(git_repo.path().join("top.txt")).unwrap(),
+            "AC8 top.txt must match Git"
+        );
+        assert_eq!(
+            std::fs::read_to_string(libra_repo.path().join("top.txt")).unwrap(),
+            "t3\n"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// I1041-01 (#1041 / TC-2621): `--pathspec-from-file` C-style quote decoding
+// ---------------------------------------------------------------------------
+
+fn setup_issue1041_restore_repo() -> tempfile::TempDir {
+    let repo = tempfile::tempdir().expect("tempdir");
+    assert_cli_success(
+        &run_libra_command(&["init", "--vault", "false"], repo.path()),
+        "libra init",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Test User"], repo.path()),
+        "config user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "test@example.com"], repo.path()),
+        "config user.email",
+    );
+    std::fs::write(repo.path().join("fileA.t"), "v1-A\n").expect("write fileA.t");
+    std::fs::write(repo.path().join("plain.t"), "v1-plain\n").expect("write plain.t");
+    assert_cli_success(
+        &run_libra_command(&["add", "fileA.t", "plain.t"], repo.path()),
+        "add v1",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "v1", "--no-verify"], repo.path()),
+        "commit v1",
+    );
+
+    std::fs::write(repo.path().join("fileA.t"), "v2-A\n").expect("write fileA.t v2");
+    std::fs::write(repo.path().join("plain.t"), "v2-plain\n").expect("write plain.t v2");
+    assert_cli_success(
+        &run_libra_command(&["add", "fileA.t", "plain.t"], repo.path()),
+        "add v2",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "v2", "--no-verify"], repo.path()),
+        "commit v2",
+    );
+    repo
+}
+
+#[test]
+fn restore_issue1041_quoted_octal() {
+    let repo = setup_issue1041_restore_repo();
+    let list_file = repo.path().join("paths.txt");
+    std::fs::write(&list_file, "\"file\\101.t\"\n").expect("write paths.txt");
+
+    let out = run_libra_command(
+        &[
+            "restore",
+            "--source=HEAD~1",
+            "--pathspec-from-file=paths.txt",
+        ],
+        repo.path(),
+    );
+    assert_cli_success(
+        &out,
+        "restore --source=HEAD~1 --pathspec-from-file=paths.txt",
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo.path().join("fileA.t")).expect("read fileA.t"),
+        "v1-A\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo.path().join("plain.t")).expect("read plain.t"),
+        "v2-plain\n"
+    );
+
+    // Also verify stdin (`-`) with CRLF line ending decodes C-style quotes.
+    std::fs::write(repo.path().join("fileA.t"), "dirty-A\n").expect("dirty fileA.t");
+    let stdin_out = run_libra_command_with_stdin(
+        &["restore", "--source=HEAD~1", "--pathspec-from-file=-"],
+        repo.path(),
+        "\"file\\101.t\"\r\n",
+    );
+    assert_cli_success(&stdin_out, "restore --source=HEAD~1 --pathspec-from-file=-");
+    assert_eq!(
+        std::fs::read_to_string(repo.path().join("fileA.t")).expect("read fileA.t after stdin"),
+        "v1-A\n"
+    );
+}
+
+#[test]
+fn restore_issue1041_unquoted_line() {
+    let repo = setup_issue1041_restore_repo();
+    let list_file = repo.path().join("paths.txt");
+    std::fs::write(&list_file, "plain.t\n").expect("write paths.txt");
+
+    let out = run_libra_command(
+        &[
+            "restore",
+            "--source=HEAD~1",
+            "--pathspec-from-file=paths.txt",
+        ],
+        repo.path(),
+    );
+    assert_cli_success(&out, "restore unquoted pathspec-from-file");
+    assert_eq!(
+        std::fs::read_to_string(repo.path().join("plain.t")).expect("read plain.t"),
+        "v1-plain\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo.path().join("fileA.t")).expect("read fileA.t"),
+        "v2-A\n"
+    );
+}
+
+#[test]
+fn restore_issue1041_nul_does_not_unquote() {
+    let repo = setup_issue1041_restore_repo();
+    let list_file = repo.path().join("paths.nul");
+    std::fs::write(&list_file, b"\"file\\101.t\"\0").expect("write paths.nul");
+
+    let out = run_libra_command(
+        &[
+            "restore",
+            "--source=HEAD~1",
+            "--pathspec-from-file=paths.nul",
+            "--pathspec-file-nul",
+        ],
+        repo.path(),
+    );
+    assert!(
+        !out.status.success(),
+        "NUL mode must treat quoted entry literally and fail to match fileA.t"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo.path().join("fileA.t")).expect("read fileA.t"),
+        "v2-A\n",
+        "fileA.t must remain untouched when NUL mode does not unquote"
+    );
+
+    // Positive NUL check: a file literally named with double quotes is matched verbatim.
+    #[cfg(unix)]
+    {
+        let literal_name = "\"lit.t\"";
+        std::fs::write(repo.path().join(literal_name), "lit-v1\n").expect("write literal file");
+        assert_cli_success(
+            &run_libra_command(&["add", literal_name], repo.path()),
+            "add literal quoted file",
+        );
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "add literal", "--no-verify"], repo.path()),
+            "commit literal quoted file",
+        );
+        std::fs::write(repo.path().join(literal_name), "lit-dirty\n").expect("modify literal file");
+        let lit_list = repo.path().join("lit.nul");
+        std::fs::write(&lit_list, format!("{literal_name}\0").as_bytes()).expect("write lit.nul");
+        let lit_out = run_libra_command(
+            &[
+                "restore",
+                "--pathspec-from-file=lit.nul",
+                "--pathspec-file-nul",
+            ],
+            repo.path(),
+        );
+        assert_cli_success(&lit_out, "restore literal quoted filename under NUL mode");
+        assert_eq!(
+            std::fs::read_to_string(repo.path().join(literal_name)).expect("read literal file"),
+            "lit-v1\n"
+        );
+    }
+}
+
+#[test]
+fn restore_issue1041_bad_quote_restores_nothing() {
+    let repo = setup_issue1041_restore_repo();
+    std::fs::write(repo.path().join("plain.t"), "dirty-plain\n").expect("dirty plain.t");
+    std::fs::write(repo.path().join("fileA.t"), "dirty-A\n").expect("dirty fileA.t");
+    let list_file = repo.path().join("bad.txt");
+    std::fs::write(&list_file, "plain.t\n\"unterminated\n").expect("write bad.txt");
+
+    let out = run_libra_command(
+        &["restore", "--source=HEAD~1", "--pathspec-from-file=bad.txt"],
+        repo.path(),
+    );
+    assert!(
+        !out.status.success(),
+        "badly quoted line in --pathspec-from-file must fail"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("badly quoted"),
+        "expected quoting diagnostic on stderr, got:\n{stderr}"
+    );
+    // Neither the valid earlier path nor any other path may be restored.
+    assert_eq!(
+        std::fs::read_to_string(repo.path().join("plain.t")).expect("read plain.t"),
+        "dirty-plain\n",
+        "valid entry before malformed quote must not be restored"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo.path().join("fileA.t")).expect("read fileA.t"),
+        "dirty-A\n"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// issues/1041 I1041-02: `restore --staged` from HEAD clears intent-to-add bit
+// ---------------------------------------------------------------------------
+
+fn setup_issue1041_ita_repo() -> tempfile::TempDir {
+    let repo = tempfile::TempDir::new().expect("create tempdir");
+    assert_cli_success(
+        &run_libra_command(&["init", "--vault", "false"], repo.path()),
+        "init",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Test User"], repo.path()),
+        "user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "test@example.com"], repo.path()),
+        "user.email",
+    );
+    std::fs::write(repo.path().join("nonempty"), "hello\n").expect("write nonempty");
+    std::fs::write(repo.path().join("empty"), "").expect("write empty");
+    assert_cli_success(
+        &run_libra_command(&["add", "nonempty", "empty"], repo.path()),
+        "add initial files",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "initial", "--no-verify"], repo.path()),
+        "commit initial",
+    );
+    assert_cli_success(
+        &run_libra_command(&["rm", "--cached", "nonempty", "empty"], repo.path()),
+        "rm --cached nonempty empty",
+    );
+    assert_cli_success(
+        &run_libra_command(&["add", "-N", "nonempty", "empty"], repo.path()),
+        "add -N nonempty empty",
+    );
+    repo
+}
+
+#[test]
+fn restore_issue1041_staged_ita_cached_diff_clean() {
+    let repo = setup_issue1041_ita_repo();
+    let restore = run_libra_command(&["restore", "--staged", "nonempty", "empty"], repo.path());
+    assert_cli_success(&restore, "restore --staged nonempty empty");
+
+    let diff = run_libra_command(&["diff", "--cached", "--exit-code"], repo.path());
+    assert_eq!(
+        diff.status.code(),
+        Some(0),
+        "diff --cached --exit-code must exit 0 after restoring intent-to-add entries from HEAD; stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&diff.stdout),
+        String::from_utf8_lossy(&diff.stderr),
+    );
+}
+
+#[test]
+fn restore_issue1041_staged_ita_empty_blob_cleared() {
+    let repo = setup_issue1041_ita_repo();
+    assert_cli_success(
+        &run_libra_command(&["restore", "--staged", "nonempty", "empty"], repo.path()),
+        "restore --staged nonempty empty",
+    );
+    let status = run_libra_command(&["status", "--porcelain"], repo.path());
+    assert_cli_success(&status, "status --porcelain");
+    let stdout = String::from_utf8_lossy(&status.stdout);
+    assert!(
+        !stdout
+            .lines()
+            .any(|line| line.ends_with(" empty") || line.contains("empty")),
+        "status --porcelain must emit no line for `empty`, got:\n{stdout}"
+    );
+}
+
+#[test]
+fn restore_issue1041_staged_ita_nonempty_cleared() {
+    let repo = setup_issue1041_ita_repo();
+    assert_cli_success(
+        &run_libra_command(&["restore", "--staged", "nonempty", "empty"], repo.path()),
+        "restore --staged nonempty empty",
+    );
+    let status = run_libra_command(&["status", "--porcelain"], repo.path());
+    assert_cli_success(&status, "status --porcelain");
+    let stdout = String::from_utf8_lossy(&status.stdout);
+    assert!(
+        !stdout.lines().any(|line| line.contains("nonempty")),
+        "status --porcelain must emit no line for `nonempty`, got:\n{stdout}"
+    );
+}
+
+#[test]
+fn restore_issue1041_staged_ita_reports_two_paths() {
+    let repo = setup_issue1041_ita_repo();
+    let restore = run_libra_command(&["restore", "--staged", "nonempty", "empty"], repo.path());
+    assert_cli_success(&restore, "restore --staged nonempty empty");
+    let stdout = String::from_utf8_lossy(&restore.stdout);
+    assert!(
+        stdout.contains("Updated 2 path(s)"),
+        "stdout must report 2 updated paths, got:\n{stdout}"
+    );
+}
+
+#[test]
+fn restore_issue1041_staged_absent_from_head() {
+    let repo = setup_issue1041_ita_repo();
+    std::fs::write(repo.path().join("only-worktree.txt"), "untracked\n").expect("write");
+
+    let out = run_libra_command(&["restore", "--staged", "only-worktree.txt"], repo.path());
+    assert!(
+        !out.status.success(),
+        "restoring a path absent from both HEAD and index must fail"
+    );
+
+    let index = git_internal::internal::index::Index::load(repo.path().join(".libra/index"))
+        .expect("load index");
+    assert!(
+        !index.tracked("only-worktree.txt", 0),
+        "path absent from HEAD must never be created in index"
+    );
+}
+
+#[test]
+fn restore_issue1041_worktree_does_not_touch_index() {
+    let repo = setup_issue1041_ita_repo();
+    // Worktree-only restore from HEAD must not clear the index intent-to-add bit.
+    std::fs::write(repo.path().join("nonempty"), "modified\n").expect("modify nonempty");
+    let out = run_libra_command(
+        &[
+            "restore",
+            "--source=HEAD",
+            "--worktree",
+            "nonempty",
+            "empty",
+        ],
+        repo.path(),
+    );
+    assert_cli_success(&out, "restore --source=HEAD --worktree");
+
+    let index = git_internal::internal::index::Index::load(repo.path().join(".libra/index"))
+        .expect("load index");
+    assert!(
+        index
+            .get("nonempty", 0)
+            .is_some_and(|entry| entry.flags.intent_to_add),
+        "worktree-only restore must preserve intent-to-add bit on nonempty"
+    );
+    assert!(
+        index
+            .get("empty", 0)
+            .is_some_and(|entry| entry.flags.intent_to_add),
+        "worktree-only restore must preserve intent-to-add bit on empty"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Issue #1041 I1041-03: conflict marker newline handling
+// ---------------------------------------------------------------------------
+
+fn setup_issue1041_marker_repo(
+    base: Option<&str>,
+    ours: Option<&str>,
+    theirs: Option<&str>,
+) -> tempfile::TempDir {
+    let repo = tempdir().expect("tempdir");
+    let p = repo.path();
+    assert_cli_success(&run_libra_command(&["init", "--vault", "false"], p), "init");
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Tester"], p),
+        "user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "tester@example.com"], p),
+        "user.email",
+    );
+
+    let hash_blob = |content: &str| -> git_internal::hash::ObjectHash {
+        let out = run_libra_command_with_stdin(&["hash-object", "-w", "--stdin"], p, content);
+        assert_cli_success(&out, "hash-object -w");
+        let hex = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        hex.parse().expect("parse blob hash")
+    };
+
+    let mut index = git_internal::internal::index::Index::new();
+    for (stage, payload) in [(1u8, base), (2u8, ours), (3u8, theirs)] {
+        if let Some(text) = payload {
+            let oid = hash_blob(text);
+            let mut entry = git_internal::internal::index::IndexEntry::new_from_blob(
+                "conflict.txt".to_string(),
+                oid,
+                u32::try_from(text.len()).expect("len fits u32"),
+            );
+            entry.flags.stage = stage;
+            index.add(entry);
+        }
+    }
+    index.save(p.join(".libra/index")).expect("save index");
+    std::fs::write(p.join("conflict.txt"), "placeholder\n").expect("write placeholder");
+    repo
+}
+
+#[test]
+fn restore_issue1041_markers_no_extra_blank() {
+    let repo = setup_issue1041_marker_repo(Some("base\n"), Some("ours\n"), Some("theirs\n"));
+    let out = run_libra_command(&["restore", "--merge", "conflict.txt"], repo.path());
+    assert_cli_success(&out, "restore --merge");
+    let content = std::fs::read_to_string(repo.path().join("conflict.txt")).expect("read file");
+    assert_eq!(
+        content, "<<<<<<< ours\nours\n=======\ntheirs\n>>>>>>> theirs\n",
+        "trailing newlines must not produce an extra blank line"
+    );
+}
+
+#[test]
+fn restore_issue1041_markers_missing_final_newline() {
+    // Non-empty bodies without trailing newline get one separator newline before markers.
+    let repo = setup_issue1041_marker_repo(None, Some("ours_no_nl"), Some("theirs_no_nl"));
+    let out = run_libra_command(&["restore", "--merge", "conflict.txt"], repo.path());
+    assert_cli_success(&out, "restore --merge without trailing newline");
+    let content = std::fs::read_to_string(repo.path().join("conflict.txt")).expect("read file");
+    assert_eq!(
+        content, "<<<<<<< ours\nours_no_nl\n=======\ntheirs_no_nl\n>>>>>>> theirs\n",
+        "non-empty body without trailing newline must still terminate before markers"
+    );
+
+    // Empty bodies must not emit an extra blank line.
+    let empty_repo = setup_issue1041_marker_repo(None, Some(""), Some(""));
+    let empty_out = run_libra_command(&["restore", "--merge", "conflict.txt"], empty_repo.path());
+    assert_cli_success(&empty_out, "restore --merge with empty bodies");
+    let empty_content =
+        std::fs::read_to_string(empty_repo.path().join("conflict.txt")).expect("read empty file");
+    assert_eq!(
+        empty_content, "<<<<<<< ours\n=======\n>>>>>>> theirs\n",
+        "empty conflict body must not emit an extra blank line"
+    );
+}
+
+#[test]
+fn restore_issue1041_markers_deleted_side() {
+    let ours_deleted = setup_issue1041_marker_repo(Some("base\n"), None, Some("theirs\n"));
+    let out = run_libra_command(&["restore", "--merge", "conflict.txt"], ours_deleted.path());
+    assert_cli_success(&out, "restore --merge ours deleted");
+    let content =
+        std::fs::read_to_string(ours_deleted.path().join("conflict.txt")).expect("read file");
+    assert_eq!(
+        content, "<<<<<<< ours (deleted)\n=======\ntheirs\n>>>>>>> theirs\n",
+        "deleted ours side must keep (deleted) without an extra blank line"
+    );
+
+    let theirs_deleted = setup_issue1041_marker_repo(Some("base\n"), Some("ours\n"), None);
+    let out2 = run_libra_command(
+        &["restore", "--merge", "conflict.txt"],
+        theirs_deleted.path(),
+    );
+    assert_cli_success(&out2, "restore --merge theirs deleted");
+    let content2 =
+        std::fs::read_to_string(theirs_deleted.path().join("conflict.txt")).expect("read file");
+    assert_eq!(
+        content2, "<<<<<<< ours\nours\n=======\n>>>>>>> theirs (deleted)\n",
+        "deleted theirs side must keep (deleted) without an extra blank line"
+    );
+}
+
+#[test]
+fn restore_issue1041_markers_diff3() {
+    let repo = setup_issue1041_marker_repo(Some("base\n"), Some("ours\n"), Some("theirs\n"));
+    let out = run_libra_command(
+        &["restore", "--conflict=diff3", "conflict.txt"],
+        repo.path(),
+    );
+    assert_cli_success(&out, "restore --conflict=diff3");
+    let content = std::fs::read_to_string(repo.path().join("conflict.txt")).expect("read file");
+    assert_eq!(
+        content, "<<<<<<< ours\nours\n||||||| base\nbase\n=======\ntheirs\n>>>>>>> theirs\n",
+        "diff3 base block must use the same trailing-newline rule without extra blank lines"
+    );
+
+    let empty_base = setup_issue1041_marker_repo(Some(""), Some("ours"), Some("theirs"));
+    let out2 = run_libra_command(
+        &["restore", "--conflict=diff3", "conflict.txt"],
+        empty_base.path(),
+    );
+    assert_cli_success(&out2, "restore --conflict=diff3 empty base");
+    let content2 =
+        std::fs::read_to_string(empty_base.path().join("conflict.txt")).expect("read file");
+    assert_eq!(
+        content2, "<<<<<<< ours\nours\n||||||| base\n=======\ntheirs\n>>>>>>> theirs\n",
+        "diff3 empty base must not emit an extra blank line"
+    );
+}
+
+/// I1041-08: `src/command/restore.rs` routes production index publishing
+/// through `index_tx::publish` (updating the per-index epoch file).
+#[test]
+fn restore_routes_index_publish() {
+    let repo = tempdir().unwrap();
+    let root = repo.path();
+    init_repo_via_cli(root);
+    configure_identity_via_cli(root);
+
+    std::fs::write(root.join("r.txt"), "v1\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "r.txt"], root), "add v1");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "initial", "--no-verify"], root),
+        "commit initial",
+    );
+
+    std::fs::write(root.join("r.txt"), "v2\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "r.txt"], root), "stage v2");
+
+    let index_path = root.join(".libra/index");
+    let epoch_file = libra::utils::index_tx::epoch_path(&index_path);
+    let read_epoch = || -> u64 {
+        std::fs::read(&epoch_file)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<libra::utils::index_tx::EpochState>(&b).ok())
+            .map_or(0, |s| s.epoch)
+    };
+
+    let before = read_epoch();
+    assert_cli_success(
+        &run_libra_command(&["restore", "--staged", "r.txt"], root),
+        "restore --staged r.txt",
+    );
+    let after = read_epoch();
+    assert!(
+        after > before,
+        "restore --staged must publish through index_tx::publish (before={before}, after={after})"
+    );
+}
+
+/// I1041-08 census guard: verifies that production code in `src/` outside
+/// `src/utils/index_tx.rs` and `#[cfg(test)]` does not directly save or delete
+/// the repository index across all I1041-04/06/07/08 routed command publishers
+/// (nor introduce any new unrouted production index writers in `src/`).
+#[test]
+fn production_index_publish_census() {
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let src_root = manifest_dir.join("src");
+
+    // Pre-existing out-of-scope files tracked for follow-up routing (outside
+    // the I1041-04/06/07/08 publisher list in docs/development/plan/issues/1041.md).
+    let tracked_followups = [
+        "src/command/checkout.rs",
+        "src/command/clone.rs",
+        "src/command/switch.rs",
+        "src/command/cloud/restore.rs",
+    ];
+
+    let mut violations = Vec::new();
+    for entry in walkdir::WalkDir::new(&src_root) {
+        let entry = entry.expect("walk src/");
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+            continue;
+        }
+        let rel = path
+            .strip_prefix(manifest_dir)
+            .expect("strip manifest_dir")
+            .to_string_lossy()
+            .replace('\\', "/");
+        if rel == "src/utils/index_tx.rs" || tracked_followups.contains(&rel.as_str()) {
+            continue;
+        }
+
+        let content = std::fs::read_to_string(path).expect("read rs file");
+        let lines: Vec<&str> = content.lines().collect();
+
+        // Find the start of a trailing `#[cfg(test)]` module so test fixtures
+        // are excluded while all production code above it is scanned.
+        let mut prod_end = lines.len();
+        for i in 0..lines.len() {
+            if lines[i].trim() == "#[cfg(test)]"
+                && let Some(next) = lines.get(i + 1)
+                && next.trim_start().starts_with("mod ")
+            {
+                prod_end = i;
+                break;
+            }
+        }
+
+        for (idx, line) in lines[..prod_end].iter().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("//") {
+                continue;
+            }
+            let ctx_start = idx.saturating_sub(2);
+            let ctx = lines[ctx_start..=idx].join(" ");
+            let ctx_lower = ctx.to_ascii_lowercase();
+
+            // 1. Direct `Index::save` calls (e.g. `index.save(&index_path)` or `empty.save(&tmp)`).
+            if trimmed.contains(".save(")
+                && !trimmed.contains(".save()")
+                && (ctx_lower.contains("index")
+                    || ctx_lower.contains("idx_file")
+                    || trimmed.contains("empty.save("))
+            {
+                violations.push(format!(
+                    "{rel}:{}: direct index .save(): {trimmed}",
+                    idx + 1
+                ));
+            }
+
+            // 2. Direct `remove_file` on the repository index (excluding preview
+            //    lock/epoch/journal cleanup and temporary bundle indexes).
+            if trimmed.contains("remove_file(")
+                && (trimmed.contains("index_path")
+                    || trimmed.contains("index_file")
+                    || trimmed.contains("idx_file")
+                    || trimmed.contains("path::index()"))
+                && !trimmed.contains("index_tx::")
+                && !trimmed.contains("temp_index")
+            {
+                violations.push(format!(
+                    "{rel}:{}: direct index remove_file(): {trimmed}",
+                    idx + 1
+                ));
+            }
+
+            // 3. Direct `write_atomic` to the repository index.
+            if trimmed.contains("write_atomic(")
+                && (trimmed.contains("index_path")
+                    || trimmed.contains("index_file")
+                    || trimmed.contains("idx_file")
+                    || trimmed.contains("path::index()"))
+            {
+                violations.push(format!(
+                    "{rel}:{}: direct index write_atomic(): {trimmed}",
+                    idx + 1
+                ));
+            }
+        }
+    }
+
+    assert!(
+        violations.is_empty(),
+        "production index publish/remove census found unrouted sites outside src/utils/index_tx.rs:\n{}",
+        violations.join("\n")
+    );
+}
+
+// ===========================================================================
+// Issue #1041 I1041-05 & I1041-10: `restore --merge` resolve-undo consumption
+// ===========================================================================
+
+/// Create a repo with an initial commit (`file` = `head_content`), replace
+/// stage 0 with three conflict stages via `update-index --index-info`, write
+/// `resolved_content` to `file`, and run `libra add file` so the per-index
+/// resolve-undo journal records the pre-resolution stages.
+fn setup_issue1041_resolved_conflict_repo(
+    head_content: &str,
+    resolved_content: &str,
+) -> tempfile::TempDir {
+    let repo = tempdir().expect("create issue1041 resolve-undo tempdir");
+    let root = repo.path();
+    init_repo_via_cli(root);
+    configure_identity_via_cli(root);
+
+    std::fs::write(root.join("file"), head_content).expect("write initial file");
+    assert_cli_success(&run_libra_command(&["add", "file"], root), "add initial");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "initial", "--no-verify"], root),
+        "commit initial",
+    );
+
+    let hash_blob = |content: &str| -> String {
+        let out = run_libra_command_with_stdin(&["hash-object", "-w", "--stdin"], root, content);
+        assert_cli_success(&out, "hash-object");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    let base_oid = hash_blob("base\n");
+    let ours_oid = hash_blob("ours\n");
+    let theirs_oid = hash_blob("theirs\n");
+    let zero_oid = "0".repeat(base_oid.len());
+
+    let index_info = format!(
+        "0 {zero_oid} 0\tfile\n\
+         100644 {base_oid} 1\tfile\n\
+         100644 {ours_oid} 2\tfile\n\
+         100644 {theirs_oid} 3\tfile\n"
+    );
+    let update = run_libra_command_with_stdin(&["update-index", "--index-info"], root, &index_info);
+    assert_cli_success(&update, "update-index --index-info 3 stages");
+
+    std::fs::write(root.join("file"), resolved_content).expect("write resolved file");
+    assert_cli_success(
+        &run_libra_command(&["add", "file"], root),
+        "add resolved file",
+    );
+    repo
+}
+
+#[test]
+fn restore_issue1041_merge_after_add_exit_0() {
+    let repo = setup_issue1041_resolved_conflict_repo("base\n", "resolved\n");
+    let out = run_libra_command(&["restore", "--worktree", "--merge", "file"], repo.path());
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "restore --worktree --merge after add must exit 0; stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn restore_issue1041_merge_removes_stage_zero() {
+    let repo = setup_issue1041_resolved_conflict_repo("base\n", "resolved\n");
+    let out = run_libra_command(&["restore", "--worktree", "--merge", "file"], repo.path());
+    assert_cli_success(&out, "restore --worktree --merge file");
+
+    let ls = run_libra_command(&["ls-files", "-s", "file"], repo.path());
+    assert_cli_success(&ls, "ls-files -s file");
+    let stdout = String::from_utf8_lossy(&ls.stdout);
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(
+        lines.len(),
+        3,
+        "expected stages 1, 2, 3 in ls-files -s, got:\n{stdout}"
+    );
+    for line in &lines {
+        let stage = line
+            .split_whitespace()
+            .nth(2)
+            .expect("ls-files -s stage column");
+        assert_ne!(
+            stage, "0",
+            "ls-files -s file must not contain a stage 0 entry:\n{stdout}"
+        );
+    }
+}
+
+#[test]
+fn restore_issue1041_merge_writes_markers() {
+    let repo = setup_issue1041_resolved_conflict_repo("base\n", "resolved\n");
+    let out = run_libra_command(&["restore", "--worktree", "--merge", "file"], repo.path());
+    assert_cli_success(&out, "restore --worktree --merge file");
+
+    let content = std::fs::read_to_string(repo.path().join("file")).expect("read worktree file");
+    assert!(
+        content.contains("<<<<<<<"),
+        "worktree file must contain conflict markers, got:\n{content}"
+    );
+    assert!(
+        content.contains("ours\n") && content.contains("theirs\n"),
+        "worktree file must contain both conflict sides, got:\n{content}"
+    );
+}
+
+#[test]
+fn restore_issue1041_merge_consumes_record() {
+    let repo = setup_issue1041_resolved_conflict_repo("base\n", "resolved\n");
+    let journal_path = libra::utils::index_tx::journal_path(&repo.path().join(".libra/index"));
+    let before = std::fs::read(&journal_path).expect("journal must exist after add");
+    let parsed_before: libra::utils::index_tx::ResolveUndoJournal =
+        serde_json::from_slice(&before).expect("parse journal before");
+    assert!(
+        parsed_before.records.contains_key("file"),
+        "journal must record 'file' before restore --merge"
+    );
+
+    let out = run_libra_command(&["restore", "--worktree", "--merge", "file"], repo.path());
+    assert_cli_success(&out, "restore --worktree --merge file");
+
+    if journal_path.exists() {
+        let after = std::fs::read(&journal_path).expect("read journal after");
+        let parsed_after: libra::utils::index_tx::ResolveUndoJournal =
+            serde_json::from_slice(&after).expect("parse journal after");
+        assert!(
+            !parsed_after.records.contains_key("file"),
+            "consumed path 'file' must be absent from .resolve-undo, got: {parsed_after:?}"
+        );
+    }
+}
+
+#[test]
+fn restore_issue1041_merge_after_commit_does_not_revive() {
+    let repo = setup_issue1041_resolved_conflict_repo("base\n", "resolved\n");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "resolved", "--no-verify"], repo.path()),
+        "commit resolved conflict",
+    );
+
+    let _ = run_libra_command(&["restore", "--worktree", "--merge", "file"], repo.path());
+    let ls_u = run_libra_command(&["ls-files", "-u", "file"], repo.path());
+    assert_cli_success(&ls_u, "ls-files -u file");
+    assert!(
+        ls_u.stdout.is_empty(),
+        "ls-files -u file must be empty after commit + restore --merge, got:\n{}",
+        String::from_utf8_lossy(&ls_u.stdout)
+    );
+}
+
+#[test]
+fn restore_issue1041_merge_second_add_does_not_revive() {
+    let repo = setup_issue1041_resolved_conflict_repo("base\n", "resolved-1\n");
+    std::fs::write(repo.path().join("file"), "resolved-2\n").expect("modify file");
+    assert_cli_success(
+        &run_libra_command(&["add", "file"], repo.path()),
+        "second add changing stage 0",
+    );
+
+    let _ = run_libra_command(&["restore", "--worktree", "--merge", "file"], repo.path());
+    let ls_u = run_libra_command(&["ls-files", "-u", "file"], repo.path());
+    assert_cli_success(&ls_u, "ls-files -u file");
+    assert!(
+        ls_u.stdout.is_empty(),
+        "ls-files -u file must be empty after second add + restore --merge, got:\n{}",
+        String::from_utf8_lossy(&ls_u.stdout)
+    );
+}
+
+#[test]
+fn restore_issue1041_merge_active_stages_keep_journal() {
+    let repo = setup_issue1041_marker_repo(Some("base\n"), Some("ours\n"), Some("theirs\n"));
+    let journal_path = libra::utils::index_tx::journal_path(&repo.path().join(".libra/index"));
+    let sentinel = br#"{"epoch":999,"records":{}}"#.to_vec();
+    std::fs::write(&journal_path, &sentinel).expect("write sentinel journal");
+
+    let out = run_libra_command(
+        &["restore", "--worktree", "--merge", "conflict.txt"],
+        repo.path(),
+    );
+    assert_cli_success(&out, "restore --worktree --merge with active stages");
+
+    let after = std::fs::read(&journal_path).expect("journal must still exist");
+    assert_eq!(
+        after, sentinel,
+        "restore --merge with active conflict stages must not alter journal bytes"
+    );
+}
+
+#[test]
+fn restore_issue1041_merge_reset_hard_does_not_revive() {
+    // Resolved content equals HEAD blob ("base\n") to prove epoch invalidation
+    // (not index byte hashing) blocks revival after `reset --hard`.
+    let repo = setup_issue1041_resolved_conflict_repo("base\n", "base\n");
+    assert_cli_success(
+        &run_libra_command(&["reset", "--hard"], repo.path()),
+        "reset --hard",
+    );
+
+    let _ = run_libra_command(&["restore", "--worktree", "--merge", "file"], repo.path());
+    let ls_u = run_libra_command(&["ls-files", "-u", "file"], repo.path());
+    assert_cli_success(&ls_u, "ls-files -u file");
+    assert!(
+        ls_u.stdout.is_empty(),
+        "ls-files -u file must be empty after reset --hard + restore --merge, got:\n{}",
+        String::from_utf8_lossy(&ls_u.stdout)
+    );
+}
+
+#[test]
+fn restore_issue1041_merge_abort_does_not_revive() {
+    let repo = tempdir().expect("create merge-abort tempdir");
+    let root = repo.path();
+    init_repo_via_cli(root);
+    configure_identity_via_cli(root);
+
+    std::fs::write(root.join("file"), "base\n").expect("write base");
+    assert_cli_success(&run_libra_command(&["add", "file"], root), "add base");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "base", "--no-verify"], root),
+        "commit base",
+    );
+
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "side"], root),
+        "switch -c side",
+    );
+    std::fs::write(root.join("file"), "theirs\n").expect("write theirs");
+    assert_cli_success(&run_libra_command(&["add", "file"], root), "add theirs");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "theirs", "--no-verify"], root),
+        "commit theirs",
+    );
+
+    assert_cli_success(&run_libra_command(&["switch", "main"], root), "switch main");
+    std::fs::write(root.join("file"), "ours\n").expect("write ours");
+    assert_cli_success(&run_libra_command(&["add", "file"], root), "add ours");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "ours", "--no-verify"], root),
+        "commit ours",
+    );
+
+    let merge_out = run_libra_command(&["merge", "side"], root);
+    assert!(!merge_out.status.success(), "merge side must conflict");
+
+    // Resolve `file` to match HEAD blob ("ours\n"), stage via `add` (recording
+    // resolve-undo), then abort the merge (`merge --abort`).
+    std::fs::write(root.join("file"), "ours\n").expect("resolve to HEAD blob");
+    assert_cli_success(&run_libra_command(&["add", "file"], root), "add resolved");
+    assert_cli_success(
+        &run_libra_command(&["merge", "--abort"], root),
+        "merge --abort",
+    );
+
+    let _ = run_libra_command(&["restore", "--worktree", "--merge", "file"], root);
+    let ls_u = run_libra_command(&["ls-files", "-u", "file"], root);
+    assert_cli_success(&ls_u, "ls-files -u file");
+    assert!(
+        ls_u.stdout.is_empty(),
+        "ls-files -u file must be empty after merge --abort + restore --merge, got:\n{}",
+        String::from_utf8_lossy(&ls_u.stdout)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn restore_issue1041_merge_and_resolve_undo_reject_symlink_parent_outside_worktree() {
+    use std::os::unix::fs::symlink;
+
+    let repo = tempdir().expect("create symlink-parent test repo");
+    let root = repo.path();
+    let outside = tempdir().expect("create outside dir");
+    let outside_target = outside.path().join("file");
+    std::fs::write(&outside_target, "outside-untouched\n").expect("write outside target");
+
+    init_repo_via_cli(root);
+    configure_identity_via_cli(root);
+
+    std::fs::create_dir_all(root.join("sub/nested")).expect("create sub/nested");
+    std::fs::write(root.join("sub/file"), "base\n").expect("write base");
+    std::fs::write(root.join("sub/nested/deep"), "deep-base\n").expect("write deep base");
+    assert_cli_success(
+        &run_libra_command(&["add", "sub/file", "sub/nested/deep"], root),
+        "add base",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "base", "--no-verify"], root),
+        "commit base",
+    );
+
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "side"], root),
+        "switch -c side",
+    );
+    std::fs::write(root.join("sub/file"), "theirs\n").expect("write theirs");
+    std::fs::write(root.join("sub/nested/deep"), "deep-theirs\n").expect("write deep theirs");
+    assert_cli_success(
+        &run_libra_command(&["add", "sub/file", "sub/nested/deep"], root),
+        "add theirs",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "theirs", "--no-verify"], root),
+        "commit theirs",
+    );
+
+    assert_cli_success(&run_libra_command(&["switch", "main"], root), "switch main");
+    std::fs::write(root.join("sub/file"), "ours\n").expect("write ours");
+    std::fs::write(root.join("sub/nested/deep"), "deep-ours\n").expect("write deep ours");
+    assert_cli_success(
+        &run_libra_command(&["add", "sub/file", "sub/nested/deep"], root),
+        "add ours",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "ours", "--no-verify"], root),
+        "commit ours",
+    );
+
+    let merge_out = run_libra_command(&["merge", "side"], root);
+    assert!(!merge_out.status.success(), "merge side must conflict");
+
+    // 1. Active conflict path: replace `sub` with a symlink pointing outside the worktree.
+    std::fs::remove_dir_all(root.join("sub")).expect("remove sub dir");
+    symlink(outside.path(), root.join("sub")).expect("symlink sub -> outside");
+
+    let active_out = run_libra_command(&["restore", "--worktree", "--merge", "sub/file"], root);
+    assert!(
+        !active_out.status.success(),
+        "restore --merge must fail closed when parent directory is a symlink outside worktree"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&outside_target).expect("read outside target"),
+        "outside-untouched\n",
+        "active-conflict restore --merge must not modify file outside worktree"
+    );
+    let active_nested = run_libra_command(
+        &["restore", "--worktree", "--merge", "sub/nested/deep"],
+        root,
+    );
+    assert!(
+        !active_nested.status.success(),
+        "nested restore --merge must fail closed through symlinked parent"
+    );
+    assert!(
+        !outside.path().join("nested").exists(),
+        "active-conflict restore --merge must not create directories outside worktree"
+    );
+
+    // 2. Resolve-undo path: restore real `sub`, resolve & stage `sub/file` and
+    //    `sub/nested/deep` so both enter the resolve-undo journal, then swap
+    //    `sub` back to a symlink pointing outside the worktree.
+    std::fs::remove_file(root.join("sub")).expect("remove symlink sub");
+    std::fs::create_dir_all(root.join("sub/nested")).expect("recreate sub/nested");
+    std::fs::write(root.join("sub/file"), "resolved\n").expect("write resolved");
+    std::fs::write(root.join("sub/nested/deep"), "deep-resolved\n").expect("write deep resolved");
+    assert_cli_success(
+        &run_libra_command(&["add", "sub/file", "sub/nested/deep"], root),
+        "add resolved conflict files",
+    );
+    let journal_path = libra::utils::index_tx::journal_path(&root.join(".libra/index"));
+    let journal_before = std::fs::read(&journal_path).expect("read resolve-undo journal");
+    let parsed_before: libra::utils::index_tx::ResolveUndoJournal =
+        serde_json::from_slice(&journal_before).expect("parse resolve-undo journal");
+    assert!(
+        parsed_before.records.contains_key("sub/file"),
+        "resolve-undo journal must record sub/file"
+    );
+
+    std::fs::remove_dir_all(root.join("sub")).expect("remove sub before resolve-undo attack");
+    symlink(outside.path(), root.join("sub")).expect("symlink sub -> outside for resolve-undo");
+
+    let undo_out = run_libra_command(&["restore", "--worktree", "--merge", "sub/file"], root);
+    assert!(
+        !undo_out.status.success(),
+        "resolve-undo restore --merge must fail closed when parent is a symlink outside worktree"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&outside_target).expect("read outside target after resolve-undo"),
+        "outside-untouched\n",
+        "resolve-undo restore --merge must not modify file outside worktree"
+    );
+
+    let undo_nested = run_libra_command(
+        &["restore", "--worktree", "--merge", "sub/nested/deep"],
+        root,
+    );
+    assert!(
+        !undo_nested.status.success(),
+        "resolve-undo nested restore --merge must fail closed through symlinked parent"
+    );
+    assert!(
+        !outside.path().join("nested").exists(),
+        "resolve-undo restore --merge must not create directories outside worktree"
+    );
+
+    // Preflight must have rejected before mutating the index or consuming the journal.
+    let ls_u = run_libra_command(&["ls-files", "-u"], root);
+    assert_cli_success(&ls_u, "ls-files -u after failed resolve-undo");
+    assert!(
+        ls_u.stdout.is_empty(),
+        "failed resolve-undo restore --merge must not revive conflict stages: {}",
+        String::from_utf8_lossy(&ls_u.stdout)
+    );
+    let journal_after = std::fs::read(&journal_path).expect("read resolve-undo journal after");
+    assert_eq!(
+        journal_after, journal_before,
+        "failed resolve-undo restore --merge must preserve resolve-undo journal"
+    );
+}
+
+// ===========================================================================
+// Issue #1041 I1041-11: `restore --merge` preflight before writes
+// ===========================================================================
+
+/// Create a repo with two resolved-conflict paths (`a.txt` and `b.txt`) in the
+/// valid per-index resolve-undo journal so a single `restore --worktree --merge`
+/// invocation matches both a recoverable path and a second path whose preflight
+/// can be failed (non-empty directory or gitlink).
+fn setup_issue1041_two_resolved_conflicts_repo() -> tempfile::TempDir {
+    let repo = tempdir().expect("create I1041-11 two-path tempdir");
+    let root = repo.path();
+    init_repo_via_cli(root);
+    configure_identity_via_cli(root);
+
+    std::fs::write(root.join("a.txt"), "base-a\n").expect("write a.txt");
+    std::fs::write(root.join("b.txt"), "base-b\n").expect("write b.txt");
+    assert_cli_success(
+        &run_libra_command(&["add", "a.txt", "b.txt"], root),
+        "add initial",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "initial", "--no-verify"], root),
+        "commit initial",
+    );
+
+    let hash_blob = |content: &str| -> String {
+        let out = run_libra_command_with_stdin(&["hash-object", "-w", "--stdin"], root, content);
+        assert_cli_success(&out, "hash-object");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    let a_base = hash_blob("base-a\n");
+    let a_ours = hash_blob("ours-a\n");
+    let a_theirs = hash_blob("theirs-a\n");
+    let b_base = hash_blob("base-b\n");
+    let b_ours = hash_blob("ours-b\n");
+    let b_theirs = hash_blob("theirs-b\n");
+    let zero_oid = "0".repeat(a_base.len());
+
+    let index_info = format!(
+        "0 {zero_oid} 0\ta.txt\n\
+         100644 {a_base} 1\ta.txt\n\
+         100644 {a_ours} 2\ta.txt\n\
+         100644 {a_theirs} 3\ta.txt\n\
+         0 {zero_oid} 0\tb.txt\n\
+         100644 {b_base} 1\tb.txt\n\
+         100644 {b_ours} 2\tb.txt\n\
+         100644 {b_theirs} 3\tb.txt\n"
+    );
+    assert_cli_success(
+        &run_libra_command_with_stdin(&["update-index", "--index-info"], root, &index_info),
+        "update-index 3 stages for a.txt and b.txt",
+    );
+
+    std::fs::write(root.join("a.txt"), "resolved-a\n").expect("write resolved a");
+    std::fs::write(root.join("b.txt"), "resolved-b\n").expect("write resolved b");
+    assert_cli_success(
+        &run_libra_command(&["add", "a.txt", "b.txt"], root),
+        "add resolved a.txt b.txt",
+    );
+    repo
+}
+
+/// Replace `b.txt` in the worktree with a non-empty directory `b.txt/nested.txt`.
+fn replace_b_with_non_empty_dir(root: &Path) {
+    std::fs::remove_file(root.join("b.txt")).expect("remove file b.txt");
+    std::fs::create_dir_all(root.join("b.txt")).expect("create dir b.txt");
+    std::fs::write(root.join("b.txt/nested.txt"), "keep\n").expect("write nested file");
+}
+
+/// Mark `b.txt`'s stage 2 in the valid resolve-undo journal as a gitlink
+/// (`0o160000`) without touching `.libra/index` so epoch and `(len, mtime)` stay valid.
+fn mark_b_resolve_undo_as_gitlink(root: &Path) {
+    let journal_path = libra::utils::index_tx::journal_path(&root.join(".libra/index"));
+    let raw = std::fs::read(&journal_path).expect("read resolve-undo journal");
+    let mut journal: libra::utils::index_tx::ResolveUndoJournal =
+        serde_json::from_slice(&raw).expect("parse resolve-undo journal");
+    let record = journal
+        .records
+        .get_mut("b.txt")
+        .expect("b.txt record in journal");
+    if let Some(stage2) = record.stage2.as_mut() {
+        stage2.mode = 0o160000;
+    }
+    let updated = serde_json::to_vec(&journal).expect("serialize journal");
+    std::fs::write(&journal_path, updated).expect("write updated journal");
+}
+
+#[test]
+fn restore_issue1041_preflight_directory_index_unchanged() {
+    let repo = setup_issue1041_two_resolved_conflicts_repo();
+    let root = repo.path();
+    replace_b_with_non_empty_dir(root);
+
+    let index_before = std::fs::read(root.join(".libra/index")).expect("read index before");
+    let out = run_libra_command(
+        &["restore", "--worktree", "--merge", "a.txt", "b.txt"],
+        root,
+    );
+    assert!(
+        !out.status.success(),
+        "preflight must fail when a matched path is a non-empty directory"
+    );
+    let index_after = std::fs::read(root.join(".libra/index")).expect("read index after");
+    assert_eq!(
+        index_after, index_before,
+        "index bytes must remain unchanged when directory preflight fails"
+    );
+}
+
+#[test]
+fn restore_issue1041_preflight_directory_worktree_unchanged() {
+    let repo = setup_issue1041_two_resolved_conflicts_repo();
+    let root = repo.path();
+    replace_b_with_non_empty_dir(root);
+
+    let a_before = std::fs::read(root.join("a.txt")).expect("read a.txt before");
+    let out = run_libra_command(
+        &["restore", "--worktree", "--merge", "a.txt", "b.txt"],
+        root,
+    );
+    assert!(
+        !out.status.success(),
+        "preflight must fail when a matched path is a non-empty directory"
+    );
+    let a_after = std::fs::read(root.join("a.txt")).expect("read a.txt after");
+    assert_eq!(
+        a_after, a_before,
+        "recoverable path a.txt worktree bytes must remain unchanged when directory preflight fails"
+    );
+}
+
+#[test]
+fn restore_issue1041_preflight_gitlink_index_unchanged() {
+    let repo = setup_issue1041_two_resolved_conflicts_repo();
+    let root = repo.path();
+    mark_b_resolve_undo_as_gitlink(root);
+
+    let index_before = std::fs::read(root.join(".libra/index")).expect("read index before");
+    let out = run_libra_command(
+        &["restore", "--worktree", "--merge", "a.txt", "b.txt"],
+        root,
+    );
+    assert!(
+        !out.status.success(),
+        "preflight must fail when a matched resolve-undo record contains a gitlink"
+    );
+    let index_after = std::fs::read(root.join(".libra/index")).expect("read index after");
+    assert_eq!(
+        index_after, index_before,
+        "index bytes must remain unchanged when gitlink preflight fails"
+    );
+}
+
+#[test]
+fn restore_issue1041_preflight_gitlink_worktree_unchanged() {
+    let repo = setup_issue1041_two_resolved_conflicts_repo();
+    let root = repo.path();
+    mark_b_resolve_undo_as_gitlink(root);
+
+    let a_before = std::fs::read(root.join("a.txt")).expect("read a.txt before");
+    let b_before = std::fs::read(root.join("b.txt")).expect("read b.txt before");
+    let out = run_libra_command(
+        &["restore", "--worktree", "--merge", "a.txt", "b.txt"],
+        root,
+    );
+    assert!(
+        !out.status.success(),
+        "preflight must fail when a matched resolve-undo record contains a gitlink"
+    );
+    assert_eq!(
+        std::fs::read(root.join("a.txt")).expect("read a.txt after"),
+        a_before,
+        "a.txt worktree bytes must remain unchanged when gitlink preflight fails"
+    );
+    assert_eq!(
+        std::fs::read(root.join("b.txt")).expect("read b.txt after"),
+        b_before,
+        "b.txt worktree bytes must remain unchanged when gitlink preflight fails"
+    );
+}
+
+#[test]
+fn restore_issue1041_journal_unlink_failure_exits_0() {
+    let repo = setup_issue1041_resolved_conflict_repo("base\n", "resolved\n");
+    let out = base_libra_command(&["restore", "--worktree", "--merge", "file"], repo.path())
+        .env(libra::utils::pager::LIBRA_TEST_ENV, "1")
+        .env("LIBRA_TEST_RESTORE_JOURNAL_UNLINK_FAIL", "1")
+        .output()
+        .expect("run restore --worktree --merge with journal unlink failpoint");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "journal unlink failure must still exit 0; stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let content = std::fs::read_to_string(repo.path().join("file")).expect("read restored file");
+    assert!(
+        content.contains("<<<<<<<"),
+        "conflict markers must still be written on journal unlink failure:\n{content}"
+    );
+}
+
+#[test]
+fn restore_issue1041_journal_unlink_failure_warns() {
+    let repo = setup_issue1041_resolved_conflict_repo("base\n", "resolved\n");
+    let out = base_libra_command(&["restore", "--worktree", "--merge", "file"], repo.path())
+        .env(libra::utils::pager::LIBRA_TEST_ENV, "1")
+        .env("LIBRA_TEST_RESTORE_JOURNAL_UNLINK_FAIL", "1")
+        .output()
+        .expect("run restore --worktree --merge with journal unlink failpoint");
+    assert_eq!(out.status.code(), Some(0));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("resolve-undo journal was not removed"),
+        "stderr must contain warning 'resolve-undo journal was not removed', got:\n{stderr}"
+    );
+}
+
+#[test]
+fn lf08_icase_restore_regression() {
+    let repo = tempdir().expect("create lf08 restore tempdir");
+    let root = repo.path();
+    init_repo_via_cli(root);
+    configure_identity_via_cli(root);
+
+    fs::create_dir_all(root.join("fOo")).expect("mkdir fOo");
+    fs::create_dir_all(root.join("foo")).expect("mkdir foo");
+    fs::write(root.join("fOo/BAR.txt"), "orig-mixed\n").expect("write fOo/BAR.txt");
+    fs::write(root.join("foo/BAR.txt"), "orig-lower\n").expect("write foo/BAR.txt");
+    assert_cli_success(&run_libra_command(&["add", "-A"], root), "add files");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "base", "--no-verify"], root),
+        "commit base",
+    );
+
+    fs::write(root.join("fOo/BAR.txt"), "dirty-mixed\n").expect("dirty fOo/BAR.txt");
+    fs::write(root.join("foo/BAR.txt"), "dirty-lower\n").expect("dirty foo/BAR.txt");
+
+    let out = run_libra_command(&["restore", ":(icase)bar.txt"], &root.join("fOo"));
+    assert_cli_success(&out, "restore :(icase)bar.txt from fOo");
+
+    assert_eq!(
+        fs::read_to_string(root.join("fOo/BAR.txt")).expect("read fOo/BAR.txt"),
+        "orig-mixed\n",
+        "fOo/BAR.txt under literal cwd must be restored"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("foo/BAR.txt")).expect("read foo/BAR.txt"),
+        "dirty-lower\n",
+        "foo/BAR.txt outside literal cwd must remain untouched"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn restore_pinned_descriptor_publication_handles_all_modes_and_refuses_symlink_ancestors() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let repo = tempdir().expect("create restore pinned tempdir");
+    let root = repo.path();
+    let outside = tempdir().expect("create outside tempdir");
+    let outside_secret = outside.path().join("plain.txt");
+    fs::write(&outside_secret, "outside-untouched\n").expect("write outside secret");
+
+    init_repo_via_cli(root);
+    configure_identity_via_cli(root);
+
+    fs::create_dir_all(root.join("sub")).expect("mkdir sub");
+    fs::write(root.join("sub/plain.txt"), "plain v1\n").expect("write plain");
+    let script = root.join("sub/run.sh");
+    fs::write(&script, "#!/bin/sh\necho ok\n").expect("write script");
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod +x");
+    symlink("plain.txt", root.join("sub/link.txt")).expect("create tracked symlink");
+    assert_cli_success(
+        &run_libra_command(
+            &["add", "sub/plain.txt", "sub/run.sh", "sub/link.txt"],
+            root,
+        ),
+        "add regular, exec, symlink",
+    );
+    let gitlink_oid = "0123456789abcdef0123456789abcdef01234567";
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "update-index",
+                "--cacheinfo",
+                &format!("160000,{gitlink_oid},sub/submod"),
+            ],
+            root,
+        ),
+        "add gitlink sub/submod",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "all modes", "--no-verify"], root),
+        "commit all modes",
+    );
+
+    // 1. Delete `sub` and restore all entry kinds (regular, executable, symlink, gitlink).
+    fs::remove_dir_all(root.join("sub")).expect("remove sub");
+    let restore_ok = run_libra_command(
+        &[
+            "restore",
+            "--worktree",
+            "--source",
+            "HEAD",
+            "sub/plain.txt",
+            "sub/run.sh",
+            "sub/link.txt",
+            "sub/submod",
+        ],
+        root,
+    );
+    assert_cli_success(&restore_ok, "restore all modes via pinned dirfd");
+    assert_eq!(
+        fs::read_to_string(root.join("sub/plain.txt")).expect("read restored plain"),
+        "plain v1\n"
+    );
+    assert_ne!(
+        fs::symlink_metadata(root.join("sub/run.sh"))
+            .expect("stat restored script")
+            .permissions()
+            .mode()
+            & 0o111,
+        0,
+        "restored script must retain executable mode"
+    );
+    assert!(
+        fs::symlink_metadata(root.join("sub/link.txt"))
+            .expect("stat restored symlink")
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(
+        fs::read_link(root.join("sub/link.txt")).expect("readlink"),
+        PathBuf::from("plain.txt")
+    );
+    let submod_meta = fs::symlink_metadata(root.join("sub/submod")).expect("stat gitlink");
+    assert!(submod_meta.is_dir() && !submod_meta.file_type().is_symlink());
+
+    // 2. Replace `sub` with a symlink pointing outside the worktree and verify
+    //    `restore` refuses without touching `outside/plain.txt`.
+    fs::remove_dir_all(root.join("sub")).expect("remove sub for symlink attack");
+    symlink(outside.path(), root.join("sub")).expect("symlink sub -> outside");
+    let restore_err = run_libra_command(
+        &["restore", "--worktree", "--source", "HEAD", "sub/plain.txt"],
+        root,
+    );
+    assert!(
+        !restore_err.status.success(),
+        "restore through symlink ancestor must fail closed"
+    );
+    assert_eq!(
+        fs::read_to_string(&outside_secret).expect("read outside secret"),
+        "outside-untouched\n",
+        "restore must never write through symlink ancestor into outside directory"
+    );
+}
+
+/// CSR2-15 (#1037 / TC-2624 / `t/t2072-restore-pathspec-file.sh#11`): verify
+/// every `--pathspec-from-file` error condition directly against Git 2.56.0:
+/// - `--pathspec-from-file=<f> <arg>` and `--pathspec-from-file=<f> -- <arg>`
+/// - `--pathspec-file-nul` alone and with positional `<arg>` (no `--pathspec-from-file`)
+/// - `--pathspec-from-file=<f> --patch`
+/// - 0-byte empty file and 0-byte stdin `-`
+/// - empty line (`\n`), empty NUL entry (`\0`), quoted empty (`""\n`),
+///   and mid-file empty newline/NUL entries
+#[test]
+fn restore_pathspec_from_file_error_conditions_tc2624() {
+    let root = tempdir().expect("csr2-15 root tempdir");
+    let lp = root.path().join("libra");
+    let gp = root.path().join("git");
+    let aux = root.path().join("aux");
+    for d in [&lp, &gp, &aux] {
+        std::fs::create_dir_all(d).expect("mkdir");
+    }
+
+    init_repo_via_cli(&lp);
+    configure_identity_via_cli(&lp);
+    std::fs::write(lp.join("fileA"), "baseA\n").expect("write l fileA");
+    std::fs::write(lp.join("fileB"), "baseB\n").expect("write l fileB");
+    assert_cli_success(&run_libra_command(&["add", "."], &lp), "l add");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "base", "--no-verify"], &lp),
+        "l commit",
+    );
+    std::fs::write(lp.join("fileA"), "dirtyA\n").expect("dirty l fileA");
+    std::fs::write(lp.join("fileB"), "dirtyB\n").expect("dirty l fileB");
+    let l_index_before = std::fs::read(lp.join(".libra/index")).expect("read l index");
+
+    let run_git = |args: &[&str], stdin: &[u8]| {
+        let mut cmd = std::process::Command::new("git");
+        cmd.args(args)
+            .current_dir(&gp)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let mut child = cmd.spawn().expect("spawn git");
+        if let Some(mut sin) = child.stdin.take() {
+            use std::io::Write;
+            sin.write_all(stdin).expect("write git stdin");
+        }
+        child.wait_with_output().expect("wait git")
+    };
+    assert!(run_git(&["init", "-b", "main"], b"").status.success());
+    assert!(run_git(&["config", "user.name", "T"], b"").status.success());
+    assert!(
+        run_git(&["config", "user.email", "t@e"], b"")
+            .status
+            .success()
+    );
+    std::fs::write(gp.join("fileA"), "baseA\n").expect("write g fileA");
+    std::fs::write(gp.join("fileB"), "baseB\n").expect("write g fileB");
+    assert!(run_git(&["add", "."], b"").status.success());
+    assert!(
+        run_git(&["commit", "-q", "-m", "base"], b"")
+            .status
+            .success()
+    );
+    std::fs::write(gp.join("fileA"), "dirtyA\n").expect("dirty g fileA");
+    std::fs::write(gp.join("fileB"), "dirtyB\n").expect("dirty g fileB");
+
+    let list_file = aux.join("list.txt");
+    let empty_file = aux.join("empty.txt");
+    let newline_file = aux.join("newline.txt");
+    let nul_file = aux.join("nul.bin");
+    let quoted_empty = aux.join("quoted_empty.txt");
+    let mid_empty = aux.join("mid_empty.txt");
+    let mid_nul = aux.join("mid_nul.bin");
+    std::fs::write(&list_file, "fileA\n").expect("write list");
+    std::fs::write(&empty_file, b"").expect("write empty");
+    std::fs::write(&newline_file, b"\n").expect("write newline");
+    std::fs::write(&nul_file, b"\0").expect("write nul");
+    std::fs::write(&quoted_empty, b"\"\"\n").expect("write quoted_empty");
+    std::fs::write(&mid_empty, b"fileA\n\nfileB\n").expect("write mid_empty");
+    std::fs::write(&mid_nul, b"fileA\0\0fileB\0").expect("write mid_nul");
+
+    let flag = |p: &std::path::Path| format!("--pathspec-from-file={}", p.display());
+    let assert_untouched = |label: &str| {
+        assert_eq!(
+            std::fs::read_to_string(lp.join("fileA")).expect("read fileA"),
+            "dirtyA\n",
+            "{label}: fileA must remain untouched"
+        );
+        assert_eq!(
+            std::fs::read_to_string(lp.join("fileB")).expect("read fileB"),
+            "dirtyB\n",
+            "{label}: fileB must remain untouched"
+        );
+        assert_eq!(
+            std::fs::read(lp.join(".libra/index")).expect("read index"),
+            l_index_before,
+            "{label}: index must remain untouched"
+        );
+    };
+
+    // AC1: `--pathspec-from-file` + positional pathspec (without and with `--`) -> exit 129.
+    let list_flag = flag(&list_file);
+    for (label, args) in [
+        (
+            "from-file + positional",
+            vec!["restore", &list_flag, "fileA"],
+        ),
+        (
+            "from-file + -- positional",
+            vec!["restore", &list_flag, "--", "fileA"],
+        ),
+    ] {
+        let g = run_git(&args, b"");
+        assert!(!g.status.success(), "git {label} must fail");
+        let l = run_libra_command(&args, &lp);
+        assert_eq!(l.status.code(), Some(129), "{label} expected exit 129");
+        let stderr = String::from_utf8_lossy(&l.stderr);
+        assert!(
+            stderr.contains("Error-Code: LBR-CLI-002"),
+            "{label}: {stderr}"
+        );
+        assert!(
+            stderr
+                .contains("'--pathspec-from-file' and pathspec arguments cannot be used together"),
+            "{label}: {stderr}"
+        );
+        assert_untouched(label);
+    }
+
+    // AC2: `--pathspec-file-nul` without `--pathspec-from-file` (alone and with pathspec) -> exit 129.
+    for (label, args) in [
+        ("file-nul alone", vec!["restore", "--pathspec-file-nul"]),
+        (
+            "file-nul + positional",
+            vec!["restore", "--pathspec-file-nul", "fileA"],
+        ),
+    ] {
+        let g = run_git(&args, b"");
+        assert!(!g.status.success(), "git {label} must fail");
+        let l = run_libra_command(&args, &lp);
+        assert_eq!(l.status.code(), Some(129), "{label} expected exit 129");
+        let stderr = String::from_utf8_lossy(&l.stderr);
+        assert!(
+            stderr.contains("Error-Code: LBR-CLI-002"),
+            "{label}: {stderr}"
+        );
+        assert!(
+            stderr.contains("the option '--pathspec-file-nul' requires '--pathspec-from-file'"),
+            "{label}: {stderr}"
+        );
+        assert_untouched(label);
+    }
+
+    // `--pathspec-from-file` + `--patch` -> exit 129.
+    {
+        let args = ["restore", &list_flag, "--patch"];
+        let g = run_git(&args, b"");
+        assert!(!g.status.success());
+        let l = run_libra_command(&args, &lp);
+        assert_eq!(l.status.code(), Some(129));
+        let stderr = String::from_utf8_lossy(&l.stderr);
+        assert!(
+            stderr.contains("options '--pathspec-from-file' and '--patch' cannot be used together")
+        );
+        assert_untouched("from-file + --patch");
+    }
+
+    // AC3a: 0-byte empty file and 0-byte stdin -> exit 128 matching Git 2.56.0.
+    let empty_flag = flag(&empty_file);
+    for (label, args) in [
+        ("empty file", vec!["restore", &empty_flag]),
+        ("empty stdin", vec!["restore", "--pathspec-from-file=-"]),
+    ] {
+        let g = run_git(&args, b"");
+        let l = run_libra_command_with_stdin(&args, &lp, "");
+        assert_eq!(
+            l.status.code(),
+            g.status.code(),
+            "{label} exit code must match Git (128)"
+        );
+        assert_eq!(l.status.code(), Some(128));
+        let stderr = String::from_utf8_lossy(&l.stderr);
+        assert!(
+            stderr.contains("you must specify path(s) to restore"),
+            "{label} missing Git diagnostic:\n{stderr}"
+        );
+        assert_untouched(label);
+    }
+
+    // AC3b: empty line, NUL-only, quoted empty, mid-file empty line/NUL -> exit 128 matching Git 2.56.0.
+    let newline_flag = flag(&newline_file);
+    let nul_flag = flag(&nul_file);
+    let quoted_flag = flag(&quoted_empty);
+    let mid_empty_flag = flag(&mid_empty);
+    let mid_nul_flag = flag(&mid_nul);
+    for (label, args) in [
+        ("newline only", vec!["restore", &newline_flag]),
+        (
+            "nul only",
+            vec!["restore", &nul_flag, "--pathspec-file-nul"],
+        ),
+        ("quoted empty", vec!["restore", &quoted_flag]),
+        ("mid empty line", vec!["restore", &mid_empty_flag]),
+        (
+            "mid empty nul",
+            vec!["restore", &mid_nul_flag, "--pathspec-file-nul"],
+        ),
+    ] {
+        let g = run_git(&args, b"");
+        let l = run_libra_command(&args, &lp);
+        assert_eq!(
+            l.status.code(),
+            g.status.code(),
+            "{label} exit code must match Git (128)"
+        );
+        assert_eq!(l.status.code(), Some(128));
+        let stderr = String::from_utf8_lossy(&l.stderr);
+        assert!(
+            stderr.contains("empty string is not a valid pathspec"),
+            "{label} missing Git empty-pathspec diagnostic:\n{stderr}"
+        );
+        assert_untouched(label);
+    }
+}
+
+/// CSR2-14 AC1 (`#1008`): `restore` refusing to replace a non-empty worktree
+/// directory emits Git's directory-overwrite diagnostic AND preserves the
+/// untracked file inside the directory with `LBR-CONFLICT-002`.
+#[test]
+fn restore_refuses_non_empty_worktree_dir_with_git_diagnostic_csr214() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+    std::fs::write(p.join("item"), "tracked file\n").expect("write item");
+    assert_cli_success(&run_libra_command(&["add", "item"], p), "add item");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "add item", "--no-verify"], p),
+        "commit item",
+    );
+
+    std::fs::remove_file(p.join("item")).expect("rm item");
+    std::fs::create_dir_all(p.join("item")).expect("mkdir item");
+    std::fs::write(p.join("item/precious.txt"), "keep\n").expect("write precious");
+
+    let out = run_libra_command(&["restore", "item"], p);
+    assert!(
+        !out.status.success(),
+        "restore over non-empty dir must fail"
+    );
+    let (stderr, report) = parse_cli_error_stderr(&out.stderr);
+    assert_eq!(report.error_code, "LBR-CONFLICT-002");
+    assert!(
+        stderr.contains("Updating the following directories would lose untracked files in them:"),
+        "missing Git directory-overwrite diagnostic:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("refusing to replace non-empty worktree directory 'item'"),
+        "missing stable worktree dir refusal text:\n{stderr}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(p.join("item/precious.txt")).expect("read precious"),
+        "keep\n"
     );
 }

@@ -11,30 +11,33 @@ fn memory_repo() -> tempfile::TempDir {
 /// row (AC memory_writes_no_operation_row).
 #[tokio::test]
 async fn memory_writes_no_operation_row() {
+    use libra::storage::runtime::{
+        open_git_state_store_read_only, open_repo_config_store_read_only,
+    };
+
     let repo = memory_repo();
     let p = repo.path();
-    let db_path = p.join(".libra/libra.db");
-    let conn = libra::internal::db::establish_connection(db_path.to_str().unwrap())
+    let storage_dir = p.join(".libra");
+    let repo_id = open_repo_config_store_read_only(&storage_dir)
         .await
-        .expect("open repo DB");
+        .expect("open repo config store")
+        .get("libra.repoid")
+        .await
+        .expect("read libra.repoid")
+        .expect("libra.repoid present")
+        .value;
 
-    async fn operation_count<C: sea_orm::ConnectionTrait>(conn: &C) -> i64 {
-        use sea_orm::Statement;
-        let row = conn
-            .query_one_raw(Statement::from_string(
-                conn.get_database_backend(),
-                "SELECT COUNT(*) AS c FROM operation",
-            ))
+    async fn operation_count(storage_dir: &std::path::Path, repo_id: &str) -> usize {
+        let store = open_git_state_store_read_only(storage_dir)
             .await
-            .unwrap()
-            .expect("count row");
-        row.try_get("", "c").expect("count value")
+            .expect("open repo git state store");
+        store.list_operations(repo_id).await.unwrap().len()
     }
 
-    let before = operation_count(&conn).await;
+    let before = operation_count(&storage_dir, &repo_id).await;
     let run = run_libra_command(&["memory", "status", "--allow-stale"], p);
     assert_cli_success(&run, "memory status");
-    let after = operation_count(&conn).await;
+    let after = operation_count(&storage_dir, &repo_id).await;
     assert_eq!(
         before, after,
         "`libra memory status` must not write an operation row"
@@ -202,6 +205,45 @@ fn list_show_rebuild_roundtrip() {
         stderr.contains("LBR-MEMORY-002"),
         "show unknown id must emit LBR-MEMORY-002, got: {stderr}"
     );
+}
+
+/// Codex R2 #2: `libra memory recall --limit` must reject `0` and any value
+/// exceeding `MAX_RECALL_LIMIT` (including huge / `usize::MAX` inputs) with
+/// `LBR-CLI-002` before opening storage or allocating.
+#[test]
+fn recall_rejects_zero_and_oversized_limit_with_lbr_cli_002() {
+    let repo = memory_repo();
+    let p = repo.path();
+    let max_plus_one = (libra::internal::ai::memory::MAX_RECALL_LIMIT + 1).to_string();
+    let usize_max = usize::MAX.to_string();
+
+    for bad_limit in [
+        "0",
+        max_plus_one.as_str(),
+        "999999999999",
+        usize_max.as_str(),
+    ] {
+        let run = run_libra_command(
+            &[
+                "memory",
+                "recall",
+                "--path",
+                "README.md",
+                "--limit",
+                bad_limit,
+            ],
+            p,
+        );
+        assert!(
+            !run.status.success(),
+            "`memory recall --limit {bad_limit}` must fail"
+        );
+        let stderr = String::from_utf8_lossy(&run.stderr);
+        assert!(
+            stderr.contains("LBR-CLI-002"),
+            "`memory recall --limit {bad_limit}` must emit LBR-CLI-002, got: {stderr}"
+        );
+    }
 }
 
 /// Parse the stdout of a `--json` command invocation into a `serde_json::Value`.

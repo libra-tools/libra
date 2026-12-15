@@ -130,9 +130,28 @@ message (editor mode strips `# Conflicts:` comments; `--no-edit` keeps them;
 applied. `--amend` during a merge is refused (exit 128). `--dry-run` writes
 nothing, keeps merge state, and prints a preview instead of a fake
 `[branch hash]` line. After `merge --squash`, the following commit is
-single-parent, prefills `SQUASH_MSG`, and deletes that file. Partial
-`commit <path>` / `commit -o <path>` is recognised but refused with
-`LBR-UNSUPPORTED-001` (exit 128); stage only the intended paths first.
+single-parent, prefills `SQUASH_MSG`, and deletes that file. Partial commits
+(`libra commit [OPTIONS] [-o|--only] -- <pathspec>...` and
+`libra commit [OPTIONS] -i|--include -- <pathspec>...`) build an isolated
+temporary index — seeded from `HEAD` for `<pathspec>...`/`--only`, or from a
+copy of the live main index for `-i`/`--include` — then apply the selected
+tracked paths from the working tree (including tracked files deleted in the
+working tree). After a real commit succeeds, only the selected paths are
+mirrored into the main index (leaving unselected staged entries and metadata
+untouched); if a hook or commit step fails, `HEAD` and the main index remain
+unchanged. Partial preview modes (`--dry-run`, `--porcelain`, `--short`,
+`--long`) write nothing to `.libra/objects` or `.libra/index`. Unmatched or
+untracked pathspecs fail with `LBR-CLI-003`; partial commits during an
+in-progress merge fail with `cannot do a partial commit during a merge.`
+(`LBR-REPO-003`). Bare `--only` without pathspecs is rejected with
+`No paths with --include/--only does not make sense.` unless `--allow-empty` or
+`--amend` (without plain `--fixup`) is given; bare `-i`/`--include` without
+pathspecs is always rejected. `--pathspec-from-file <FILE>` (with optional
+`--pathspec-file-nul`) feeds pathspecs from a file or `-` (stdin) into the same
+partial-commit pipeline. Interactive staging is supported via `-p`/`--patch`
+(hunk-level selection) and `--interactive` (full interactive menu), running on
+an isolated temporary index and publishing the staged delta into the main index
+only when the commit succeeds.
 
 For a deleted conflict, use `commit -a` only when all tracked changes belong in
 the commit. A parent replaced by a file or symlink makes its tracked children
@@ -151,11 +170,17 @@ lower-priority fallbacks for older automation.
 
 ### `-m, --message <MESSAGE>`
 
-Use the given message as the commit message. When omitted (and no `-F`/`-C`/`--no-edit`
-source is given), the editor is opened to compose the message.
+Use the given message as the commit message. May be specified multiple times:
+multiple `-m` values are concatenated as separate paragraphs separated by blank
+lines. May be combined with `--fixup <COMMIT>` or `--squash <COMMIT>` to supply
+body paragraphs after the `fixup! <subject>` / `squash! <subject>` header.
+Mutually exclusive with `-F`, `-C`, and `-c` (`LBR-CLI-002`). When omitted (and
+no `-F`/`-C`/`--no-edit` source is given), the editor is opened to compose the
+message.
 
 ```bash
 libra commit -m "Add new feature"
+libra commit -m "Title paragraph" -m "Detailed body paragraph"
 ```
 
 ### `-e, --edit`
@@ -169,7 +194,9 @@ libra commit -e -m "Draft message"
 
 ### `--allow-empty-message`
 
-Allow a commit whose message is empty after cleanup. This also bypasses the
+Allow a commit whose message is empty after cleanup. Without this flag, a message
+containing only blank lines and `Signed-off-by:` trailers is treated as empty;
+`--cleanup=verbatim` keeps any non-empty byte sequence. This also bypasses the
 unedited-template abort. It does **not** imply `--allow-empty` (an empty index
 still needs that flag). A `commit-msg` hook can still reject the empty file.
 
@@ -178,21 +205,32 @@ still needs that flag). A `commit-msg` hook can still reject the empty file.
 Use the contents of `FILE` as the initial commit message. With the editor open (the default
 when no other message source is given), `FILE` seeds the editor buffer; with `--no-edit` it is
 used directly. When the `-t` flag is unset, the `commit.template` config (a file path, with a
-leading `~/` expanded to `$HOME`) is consulted. The template is **ignored** when a message
+leading `~/` expanded to `$HOME`) is consulted. Both `-t`/`--template` and `commit.template`
+accept the `:(optional)<path>` prefix (with `~/` expansion after stripping the prefix): if the
+referenced file does not exist (`NotFound`), the missing optional template is silently ignored
+and the commit proceeds without a template; if it exists, its contents are loaded normally.
+The template is **ignored** when a message
 source (`-m`/`-F`/`-C`/`-c`/`--fixup`/`--squash`) is given — that source wins and the template
 file is not even read. As in Git, if the editor leaves the template unchanged the commit is
-aborted ("you did not edit the message"); a template that cleans to an empty message
+aborted ("you did not edit the message") — except under `--cleanup=verbatim`,
+where a non-empty unchanged template is committed byte-for-byte; a template that cleans to an empty message
 (comment-only under `strip`/`default`) reports `aborting commit due to empty commit message`
 instead. `--no-edit` bypasses the unedited-template check.
 
 ```bash
 libra commit -t .libra/commit-template.txt
+libra commit -t ":(optional)~/.gitmessage"
 ```
 
 ### `-v, --verbose`
 
-Show the staged diff in the editor template (below a scissors line, stripped on save) or, when
-no editor is opened, on stderr. The diff never enters the commit message.
+Show the staged diff in the editor template (below a `# ------------------------ >8 ------------------------`
+scissors line, truncated and stripped on save without introducing extra trailing
+blank lines) or, when no editor is opened, on stderr. For `--amend -v`, the
+appended diff compares the staged tree against `HEAD^` (or the empty tree when
+amending a root commit), matching `libra diff --cached HEAD^`. Under
+`--cleanup=verbatim -v`, Libra still truncates at the scissors line while
+preserving the exact bytes above it. The diff never enters the commit message.
 
 Setting the `commit.verbose` config to true makes `-v` the default (an explicit `-v` on the
 command line still forces it on). The value is a Git `bool-or-int`, so `commit.verbose=2` is
@@ -201,12 +239,13 @@ level (no unstaged-diff rendering) and no `--no-verbose` to force it off for a s
 
 ```bash
 libra commit -v
+libra commit --amend -v
 libra config commit.verbose true   # make -v the default
 ```
 
 ### `--no-edit`
 
-Reuse the existing message (the `--amend` parent's, or the one from `-m`/`-F`) without opening
+Reuse the existing message (the `--amend` parent's, or the one from `-m`/`-F`/`-C`) without opening
 the editor. Conflicts with `--edit`.
 
 ```bash
@@ -214,34 +253,97 @@ libra commit --amend --no-edit
 libra commit --no-edit -m "msg"
 ```
 
-### `-F, --file <FILE>`
+### `-F, --file <FILE>` / `-F -`
 
-Read the commit message from the given file. If both `-m` and `-F` are supplied,
-`-m` takes precedence. With `--amend --no-edit`, the original commit message is
-reused instead.
+Read the commit message from `<FILE>`, or from **standard input** when `<FILE>`
+is `-` (both file paths and standard input are bounded to 16 MiB). Mutually
+exclusive with `-m`, `-C`, and `-c` (`LBR-CLI-002`). May be combined with
+`--fixup <COMMIT>` or `--squash <COMMIT>`.
+Non-conforming UTF-8 bytes and Unicode non-characters (`U+xxFFFE`, `U+xxFFFF`,
+and `U+FDD0..=U+FDEF`) are mapped byte-by-byte from Latin-1 to UTF-8 (matching
+Git's `ensure_utf8`) while emitting
+`Warning: commit message did not conform to UTF-8.` on stderr (even under
+`--json` and `--quiet`). Valid UTF-8 is stored unchanged without a warning. The
+message is cleaned according to `--cleanup` and the `commit-msg` hook still runs.
 
 ```bash
 libra commit -F message.txt
+printf 'Subject\n' | libra commit -F -
 ```
 
-### `-F <file>` / `-F -`
+### `-S[<keyid>]` / `--gpg-sign[=<keyid>]`
 
-Read the commit message from `<file>`; `-F -` reads it from **standard input**
-(Git semantics: the whole stream). The message is cleaned according to
-`--cleanup` and the `commit-msg` hook still runs.
+Force signing with the configured signing backend (`gpg.format=ssh` via
+`gpg.ssh.program`, external OpenPGP via `gpg.program`, or the repository vault
+PGP key when `gpg.program` is unset), even when `commit.gpgSign=false` or
+`vault.signing=false`. Signing fails closed if that key or signing program
+cannot be unlocked, configured, or executed. Attached `-S<keyid>` and
+`--gpg-sign=<keyid>` pass `<keyid>`, while bare `-S` and `--gpg-sign` do not
+consume a following separated argument (so `-S <path>` leaves `<path>` as a
+positional pathspec). If combined with `--no-gpg-sign`, the last flag wins.
 
-### `-S` / `--gpg-sign[=<keyid>]`
+`gpg.format` (read lazily via the strict `-c` → local → global → system cascade
+only when signing is active) is **case-sensitive** (matching Git): only exact
+lowercase `openpgp`, `ssh`, and `x509` are recognized. `x509` is refused with
+`LBR-UNSUPPORTED-001`, invalid casing (such as `OpEnPgP`) or unknown values
+fail closed with `LBR-CLI-002` (`invalid value for 'gpg.format': '<value>'`),
+and `ssh` routes to SSH signing without ever falling back to vault OpenPGP.
+When signing is not active, `gpg.format` is not read.
 
-Force signing with the configured signing source (the generated repository
-vault key or an imported key), even when `commit.gpgSign=false` or
-`vault.signing=false`. Signing fails if that key cannot be unlocked. The
-optional key id is accepted for Git parity and ignored (one configured signing
-source per repository). If combined with `--no-gpg-sign`, the last flag wins.
+- **OpenPGP with `gpg.program`:** When `gpg.format` is unset or `openpgp` and
+  `gpg.program` is configured (resolved via the strict `-c` → local → global →
+  system cascade with leading `~/` expanded against `$HOME`), Libra signs by
+  invoking `<prog> --status-fd=2 -bsau <key>` with the exact unsigned commit
+  payload on stdin. `<key>` follows Git's precedence: `-S<keyid>` >
+  `user.signingkey` > committer identity (`Name <email>`). Signing succeeds
+  only when the program exits `0`, emits a standalone `[GNUPG:] SIG_CREATED `
+  status line on stderr (at line start), and writes a non-empty valid UTF-8
+  `-----BEGIN PGP SIGNATURE-----` block to stdout (rejecting empty or non-PGP
+  stdout is an intentional Libra fail-closed hardening beyond Git). Any failure
+  aborts with `LBR-AUTH-001` including the program's stderr and leaves `HEAD`,
+  index, and refs unchanged. Verification (`verify_commit_signature` and
+  `merge --verify-signatures`) invokes `<prog> --keyid-format=long --status-fd=1 --verify <sigfile> -`,
+  requires exit `0` and a single `[GNUPG:] GOODSIG` status line, extracts
+  `TRUST_*`, and removes all temporary signature files on both success and
+  failure.
+- **OpenPGP vault fallback:** When `gpg.program` is unset, Libra signs with the
+  repository's vault PGP keys (vault-generated key or ADR-VG-12 imported key).
+  When `<keyid>` is given, Libra selects among existing repository signing keys
+  by full fingerprint or 16-hex long key id (case-insensitive) and fails closed
+  with `LBR-AUTH-001` if no key matches.
+- **SSH signing (`gpg.format=ssh`):** Invokes `gpg.ssh.program` (default
+  `ssh-keygen`, `~/` expanded) with `-Y sign -n git` and writes a
+  `-----BEGIN SSH SIGNATURE-----` block into `gpgsig`, removing all private
+  staging files in `TMPDIR` on both success and failure. Signing accepts
+  `-S"key::<pubkey>"` or `-S"ssh-... <pubkey>"` (routed through `ssh-agent`
+  with `-U`) or a private key file path in `user.signingkey` (no agent
+  required). If neither `-S<key>` nor `user.signingkey` is configured, commit
+  fails closed with `LBR-AUTH-001` naming `user.signingkey`; if a literal/public
+  key is used without `SSH_AUTH_SOCK`, commit fails closed with `LBR-AUTH-001`
+  naming `ssh-agent` without falling back to vault PGP. Non-zero exit from
+  `gpg.ssh.program` fails closed with `LBR-AUTH-001` even if a `.sig` file was
+  created. SSH signature verification dispatches on `-----BEGIN SSH SIGNATURE-----`
+  headers via `gpg.ssh.allowedSignersFile` (`-Y find-principals` + `-Y verify -n git`
+  → `fully`; unknown signer or nonexistent configured allowed-signers file →
+  `-Y check-novalidate` → `undefined`; unset `gpg.ssh.allowedSignersFile` fails
+  closed without invoking `ssh-keygen`), passing `-Overify-time=%Y%m%d%H%M%S`
+  formatted from the committer timestamp in the local timezone so
+  `valid-before`/`valid-after` evaluate at commit time.
+
+### `--long`
+
+Print the long-format status preview (matching `--dry-run` output). Like
+`--dry-run`, `--short`, and `--porcelain`, `--long` implies `--dry-run`, runs
+as read-only (`MutationClass::ReadOnly`, zero operation-log writes), and does
+not create a commit or change HEAD/index. When combined with `--short` or
+`--porcelain`, the last format flag wins.
 
 ### `--short`
 
-Print the short status preview (`A  path`, `M  path`, …). Like `--porcelain`,
-`--short` implies `--dry-run`: it does not create a commit or change HEAD/index.
+Print the short status preview (`A  path`, `M  path`, …). Like `--porcelain`
+and `--long`, `--short` implies `--dry-run`, runs as read-only, and does not
+create a commit or change HEAD/index. When combined with `--long` or
+`--porcelain`, the last format flag wins.
 
 ### `-u[=<mode>]` / `--untracked-files[=<mode>]`
 
@@ -249,20 +351,75 @@ Control untracked paths in the status preview: `no` hides them, `normal`
 collapses untracked directories (the default), and `all` lists individual
 files. A bare `-u` or `--untracked-files` means `all`; invalid modes fail.
 
-### Partial commit (`-o` / `--only`, `--pathspec-from-file`, `commit <path>`)
+### Partial commit (`<pathspec>...`, `-o` / `--only`, `-i` / `--include`, `--pathspec-from-file`)
 
-**Not implemented** — Libra commits the whole index. These spellings are
-recognised and refused with `LBR-UNSUPPORTED-001`, naming the missing feature and
-suggesting `libra add <path>` followed by `libra commit`, instead of failing as
-unknown options.
+- **`<pathspec>...` / `-o`, `--only <pathspec>...`**: build an isolated index
+  from `HEAD` plus the working-tree content (or deletion) of the matched tracked
+  paths, commit that tree, and mirror only the selected paths into the main
+  index on success (unselected staged changes stay intact). Supports preview
+  flags (`--dry-run`, `--porcelain`, `--short`, `--long`) with zero object or
+  index writes. Unmatched or untracked paths fail with `LBR-CLI-003`. Bare
+  `--only` without pathspecs is rejected with
+  `No paths with --include/--only does not make sense.` unless `--allow-empty`
+  (commits `HEAD`'s tree as an empty commit without touching the main index) or
+  `--amend` without plain `--fixup` (rewrites the commit message while keeping
+  the amended tree and main index intact) is supplied.
+- **`-i`, `--include <pathspec>...`**: stage the matched tracked paths from
+  the working tree on top of the current main index and commit both together,
+  updating the main index only after hooks and commit creation succeed.
+  Requires at least one pathspec (`No paths with --include/--only does not make sense.`)
+  and conflicts with `-o`/`--only` and `-a`/`--all` (`LBR-CLI-002`).
+- **During a merge**: partial commits are refused with
+  `cannot do a partial commit during a merge.` (`LBR-REPO-003`).
+- **`--pathspec-from-file <FILE>`** and **`--pathspec-file-nul`**: read
+  pathspecs from `<FILE>` (or `-` for standard input; bounded to 16 MiB). By
+  default entries are newline-separated (stripping `\r\n`), blank lines are
+  ignored, and double-quoted entries are C-unescaped (invalid quoting fails
+  with `line is badly quoted`, `LBR-CLI-002`). With `--pathspec-file-nul`,
+  entries are NUL-separated verbatim without C-unquoting (non-UTF-8 paths fail
+  cleanly as invalid pathspecs). Parsed paths feed into the same `--only` /
+  `--include` partial-commit dispatch (an empty list leaves the main index
+  commit path active unless `--only`/`--include` requires paths). Mutually
+  exclusive with positional pathspecs (`'--pathspec-from-file' and pathspec
+  arguments cannot be used together`), `-a`/`--all`, and `-p`/`--patch`/
+  `--interactive`; `--pathspec-file-nul` requires `--pathspec-from-file`
+  (`LBR-CLI-002`).
+
+### Interactive staging (`-p` / `--patch`, `--interactive`)
+
+- **`-p`, `--patch [<pathspec>...]`**: launch interactive hunk selection
+  (reusing Libra's shared `add -p` hunk engine) against an isolated copy of the
+  index, optionally filtered by positional pathspecs. Accepted hunks are
+  committed and mirrored into the main index via `index_tx` only when the
+  commit succeeds; if no hunks are selected or the editor/hook aborts, `HEAD`
+  and the main index remain untouched.
+- **`--interactive [<pathspec>...]`**: launch the interactive staging menu
+  (`1: status`, `2: update`, `3: revert`, `4: add untracked`, `5: patch`,
+  `6: diff`, `7: quit`, `8: help`) against an isolated copy of the index
+  (supports piped stdin and exits immediately on EOF without hanging). Note
+  that `-i` remains `--include`, matching Git.
+- **Exclusivity**: both `-p`/`--patch` and `--interactive` are mutually
+  exclusive with `-a`/`--all`, `-i`/`--include`, `-o`/`--only`,
+  `--pathspec-from-file`, `--json`/`--machine`, and preview modes
+  (`--dry-run`/`--porcelain`/`--short`/`--long`), failing with `LBR-CLI-002`.
 
 ### `--amend`
 
 Replace the tip of the current branch by creating a new commit. The new commit has the same
 parent(s) as the replaced commit. Cannot amend merge commits (commits with multiple parents).
+Matching Git, `--amend` always drops the replaced commit's `gpgsig` header and
+only re-signs the replacement commit when signing is active for the current
+invocation (`-S`, `commit.gpgSign=true`, or explicit `vault.signing=true`).
+`--amend --no-edit --date=<DATE>` replaces only the author timestamp/timezone
+while preserving the replaced commit's author name and email (committer reflects
+current identity/date or `GIT_COMMITTER_*`).
 When the index tree and message are unchanged, `--amend --no-edit` still rewrites the commit
 and refreshes committer metadata; it never reports a successful amend while leaving `HEAD`
 unchanged.
+After `--amend` completes (including `-a --reset-author --amend --no-edit` and `--amend`
+with `pre-commit` staging updates), the index remains consistent with the new `HEAD`, so an
+immediate `libra switch` or `libra checkout` is not blocked by stale index state (real
+unstaged edits on conflicting paths remain rejected).
 With `agent.commit_trailer=true`, amend carries forward still-authorized
 sessions linked to the replaced commit and adds newly eligible sessions. Both
 `--amend --no-edit` and `--amend -m` get any missing automatic trailers; the
@@ -271,6 +428,7 @@ replaced commit keeps its own local link rows.
 ```bash
 libra commit --amend
 libra commit --amend -m "Updated message"
+libra commit --amend --no-edit --date="1112912653 -0700"
 ```
 
 ### `--conventional`
@@ -294,7 +452,11 @@ commit closed). Like Git, `-a` also re-records the index stat of tracked files w
 unchanged, so a file that was only touched is not reported by `diff-files`/`diff-index` after
 the commit. Unlike Git, which rolls the refresh back when the commit is refused, Libra writes
 the index before the commit runs (as it does for auto-staged content), so the refreshed stat is
-kept even when `commit -a` then stops with `nothing to commit`.
+kept even when `commit -a` then stops with `nothing to commit`. If a non-`NotFound`
+stat/read I/O error occurs while refreshing an unchanged tracked entry during `commit -a`,
+`commit` fails closed with a non-zero exit status, reports the failing repository-relative
+path and states that the `index is not updated`, and leaves the on-disk `.libra/index` bytes
+unchanged.
 
 Removing the LAST tracked file is still a real change to commit: even though the index
 becomes empty, `commit -a` (or `libra add -A && libra commit`) records the deletion rather
@@ -315,7 +477,9 @@ and commits it — matching Git's `t2203` behavior.
 ### `-s, --signoff`
 
 Add a `Signed-off-by` trailer at the end of the commit message, using the committer's
-identity.
+identity. If the message's final trailer line is already that exact signoff, nothing is
+appended; otherwise the signoff joins the existing trailer block without an extra blank
+line.
 
 ```bash
 libra commit -s -m "Add feature"
@@ -358,6 +522,11 @@ network-denied sandbox. See [Repository hooks](repository-hooks.md) for argument
 resolution, output behavior, and escape valves.
 The `commit-msg` hook does not see the automatic agent trailer; conventional
 validation checks the subject after insertion.
+`prepare-commit-msg` receives Git-aligned message-source arguments: explicit `-m`/`-F`/
+`--fixup`/`--squash` pass `message` (taking precedence over `--amend`), `-t`/`commit.template`
+passes `template`, `-C`/`-c` passes `commit <oid>`, `--amend` without an explicit message or
+template passes `commit HEAD` (literal `HEAD`, not the parent commit OID), and merge commits
+pass `merge`.
 
 ### `--author <AUTHOR>`
 
@@ -372,14 +541,24 @@ libra commit --author "Jane Doe <jane@example.com>" -m "Patch"
 Set the author date for the new commit. The committer date still uses the
 current time unless `GIT_COMMITTER_DATE` is set. Accepted formats include Git
 raw dates (`<unix> <+HHMM|-HHMM>`), RFC 3339, `YYYY-MM-DD HH:MM:SS +HHMM`,
-`YYYY-MM-DD`, relative dates such as `2 days ago`, and Unix timestamps.
-`--date` takes precedence over `GIT_AUTHOR_DATE`.
+timezone-less local ISO wall times (`YYYY-MM-DD HH:MM:SS` and
+`YYYY-MM-DDTHH:MM:SS`), `YYYY-MM-DD`, relative dates such as `2 days ago`,
+Git approxidate phrases (`<noon|midnight> the <ordinal> of <month>[,] anno
+domini <YYYY>`), and Unix timestamps. For `--date`, timezone-less ISO dates
+and approxidate phrases resolve in the local timezone (`TZ`) with Git
+`date.c`-compatible DST resolution (a spring-forward gap advances into DST
+and a fall-back fold selects the first occurrence);
+`GIT_COMMITTER_DATE`/`GIT_AUTHOR_DATE` retain fail-closed DST gap rejection
+(`LBR-CLI-002`, `local time does not exist`), and `config --type=expiry-date`
+is unchanged. `--date` takes precedence over `GIT_AUTHOR_DATE`.
 
 ```bash
 libra commit --date "1700000000 +0000" -m "Backdated author timestamp"
+libra commit --date "noon the 12th of october, anno domini 1979" -m "Approxidate"
+libra commit --date "2024-05-01T12:30:00" -m "Local ISO wall time"
 ```
 
-### Identity And Date Environment
+### Identity, Date, And Trace2 Environment
 
 `GIT_AUTHOR_NAME`, `GIT_AUTHOR_EMAIL`, and `GIT_AUTHOR_DATE` set the author
 identity/date. `GIT_COMMITTER_NAME`, `GIT_COMMITTER_EMAIL`, and
@@ -389,21 +568,88 @@ identity field is absent, Libra falls back through the matching author field,
 environment fallbacks. `user.useConfigOnly=true` disables all identity
 environment fallbacks, but explicit `--author` still applies.
 
+`GIT_TRACE2_EVENT=<absolute-path>` enables Git-compatible JSONL trace2 event
+appending across all CLI commands (`version`, `start`, `cmd_name`, `exit`, plus
+`child_start`/`child_exit` for traced subprocesses). When unset, empty, `0`, or
+`false`, zero I/O is performed; unwritable targets disable tracing silently
+without affecting the command result.
+
 ### `--cleanup <MODE>`
 
-Clean up the commit message before committing. Accepted values: `strip` (default, removes
-commentary lines and trims whitespace), `whitespace` (only trims whitespace), `verbatim` (no
-cleanup), `scissors` (whitespace cleanup plus truncation at the scissors line — the truncation
-only applies when the message is edited; on a non-editor `-m`/`-F` commit it behaves like
-`whitespace`, with no truncation), `default` (strip when the message is edited, otherwise
-whitespace).
+Clean up the commit message before committing. Accepted values: `default` (the
+built-in default: behaves like `strip` when the message is edited and like
+`whitespace` otherwise), `whitespace` (trims trailing whitespace on each line,
+removes leading/trailing blank lines, collapses consecutive empty lines into a
+single blank line, and keeps all comment lines), `strip` (same as `whitespace`,
+plus removes comment lines starting with `core.commentChar`, which defaults to
+`#`), `verbatim` (no cleanup), and `scissors` (whitespace cleanup plus
+truncation at the `<commentChar> ------------------------ >8 ------------------------`
+cut-line — when an editor opens, Libra inserts the cut-line using `core.commentChar`,
+drops the cut-line and everything below it, and keeps comment lines above it; when no
+editor opens such as `-m`, `-F`, or `--no-edit` on `MERGE_MSG`/`SQUASH_MSG`, `scissors`
+degrades to `whitespace` and preserves the cut-line and lines below it).
 
-When `--cleanup` is not given, the `commit.cleanup` config value is used as the default (config
-cascade: local repo, then global); the CLI flag always takes precedence.
+### Notes Rewrite on `--amend`
+
+After a successful `libra commit --amend`, Libra copies notes from the amended commit
+to the new commit when `notes.rewriteRef` is configured (unset by default) and
+`notes.rewrite.amend` is not `false` (defaults to `true`). `notes.rewriteRef` accepts
+multiple config values and glob patterns (such as `refs/notes/*`), expanded over the
+existing `notes_ref` namespaces in the repository's `notes` table. Only refs under
+`refs/notes/` are accepted; any value outside `refs/notes/` is refused with the warning
+`Refusing to rewrite notes in <ref> (outside of refs/notes/)`. When the new commit
+already has a note in a matched ref, the existing and copied notes are combined using
+Git's default `concatenate` mode; non-default `notes.rewriteMode` values (`overwrite`,
+`ignore`, `cat_sort_uniq`, or any other non-`concatenate` value) emit the warning
+`notes.rewriteMode '<mode>' is not supported; notes not rewritten` and skip the entire
+notes rewrite phase without modifying `notes`.
+
+Notes rewriting runs as a second phase after the amended commit and its operation-log
+entry are finalized and the phase-1 worktree lease is released: phase 1 snapshots all
+rows in every matched `notes_ref` before advancing `HEAD`, and phase 2 acquires the
+repository lease before the worktree lease (non-blocking) and re-verifies that full
+per-ref baseline under held locks before writing. On lock contention or concurrent
+notes changes in any matched `notes_ref`, Libra emits `warning: notes rewrite skipped`,
+leaves `HEAD` at the amended commit without modifying `notes`, and keeps the amend
+operation-log entry isolated from phase 2.
+
+### Nested `libra commit` Inside the Commit Editor
+
+When `libra commit` launches an external editor, it issues a restricted single-use
+reentry token (`LIBRA_INTERNAL_COMMIT_EDITOR_REENTRY_TOKEN`) bound to the outer
+`ScopeLease` and editor lifecycle so a nested `libra commit` inside the editor can run
+and record its own independent operation-log entry. Only `commit` may claim the token
+atomically once (a duplicate claim fails with `commit editor reentry token already claimed`,
+and post-revoke reuse fails with `commit editor reentry token is not active`); non-`commit`
+write commands inside the editor (such as `libra branch`) and external concurrent writers
+continue to fail with `operation scope lease is already held`.
+
+When the editor exits, the outer `commit` atomically revokes an unclaimed token or waits
+with a bounded timeout (30 seconds by default) for a claimed nested `commit` to exit while
+continuously holding `ScopeLease`. On timeout, the outer `commit` terminates the verified
+controlled process tree (checking non-reusable process identity) and waits for exit
+confirmation before failing with `timed out waiting for nested commit`. If the outer
+process crashes while a nested writer is active, or if PID reuse or termination failure
+prevents safe exit confirmation, exclusive lockout is preserved without signaling
+unrelated processes. After the editor and any nested `commit` exit, if `HEAD`/refs, the
+index, or any tracked working-tree file changed while the editor was open, the outer
+`commit` aborts with `LBR-CONFLICT-002` while preserving the nested commit, its
+independent operation-log entry, and all nested ref/index/worktree changes; the outer
+operation-log entry's before/after snapshot does not absorb nested ref changes, and
+`ScopeLease` stays held through finalization.
+
+When `--cleanup` is not given, the `commit.cleanup` config value is used as the
+default (config cascade: local repo, then global), falling back to `default`
+when unset; the CLI flag always takes precedence. `core.commentChar` (read via
+the local -> global -> system config cascade) controls which single-character
+prefix marks comment lines under `strip` and editor-mode `default` (default
+`#`; `core.commentChar=auto` is not yet implemented).
 
 ```bash
+libra commit --cleanup=whitespace -F message.txt
 libra commit --cleanup=strip -m "feat: add login"
 libra config commit.cleanup whitespace   # default cleanup when --cleanup is omitted
+libra config core.commentChar ';'        # use ';' as comment prefix for strip/editor cleanup
 ```
 
 ### `--dry-run`
@@ -533,12 +779,18 @@ libra commit --no-status       # omit status for this commit
 ### `--no-gpg-sign`
 
 Force an unsigned commit: skip Libra's vault GPG signing for this commit,
-matching `git commit --no-gpg-sign`. Vault signing runs when `vault.signing=true`
-(the `libra init` default) and a vault unseal key is available. The Git-compatible
-`commit.gpgSign=true|false` default overrides `vault.signing`: `true` force-signs
-with the configured signing source and `false` disables signing. `--no-gpg-sign` has
-precedence over configuration. When combined with `-S`/`--gpg-sign`, the last
-CLI signing flag wins.
+matching `git commit --no-gpg-sign`. Vault signing runs when `vault.signing` is
+explicitly enabled (`vault.signing` accepts Git bool-or-int spellings such as
+`true`/`yes`/`on`/`1`/`1k` and their negatives `false`/`no`/`off`/`0`) and a
+vault unseal key is available. `commit.gpgSign` takes precedence over
+`vault.signing` for the same invocation: `true` force-signs with the configured
+signing source and `false` disables signing. `-S`/`--gpg-sign` forces signing
+even when signing is configured off, and `--no-gpg-sign` suppresses signing
+even when signing is configured on; when combined, the last CLI signing flag
+wins. A `vault.signing` configuration read failure (`LBR-IO-001`), a
+non-boolean value (`LBR-CLI-002`), or a missing unseal key (`LBR-AUTH-001`)
+fails closed instead of silently committing unsigned (no commit object is
+written and `HEAD` stays unchanged).
 
 When `vault.gpg.source=imported` (set by `libra config import-gpg-key`), commit
 signing uses the imported signing key instead of the generated vault key; removal
@@ -548,20 +800,52 @@ signing uses the imported signing key instead of the generated vault key; remova
 libra commit --no-gpg-sign -m "message"
 ```
 
-### `--fixup <COMMIT>`
+### `--fixup [(amend|reword):]<COMMIT>`
 
-Create a fixup commit whose message is `fixup! <target subject>`.
+Create a fixup commit for `rebase --autosquash`:
+
+- **`--fixup=<COMMIT>`**: creates a `fixup! <target subject>` commit. May be
+  combined with one or more `-m` flags or `-F <FILE>` to append body paragraphs
+  after a blank line; does not open the editor unless `-e`/`--edit` is passed.
+- **`--fixup=amend:<COMMIT>`**: creates an `amend! <target subject>` commit
+  seeded with the target commit's message (stripping an outer `amend! ` subject
+  line so nested amends do not duplicate it), opens the editor by default
+  (unless `--no-edit` is given), allows an empty tree, and commits any staged
+  changes. Rejects `-m` and `-F` (`LBR-CLI-002`).
+- **`--fixup=reword:<COMMIT>`**: creates a message-only `amend! <target subject>`
+  commit (implies `--only` with no paths, leaving staged index changes untouched
+  and allowing an empty tree) and opens the editor by default (unless
+  `--no-edit` is given). Rejects `-m`/`-F`, positional pathspecs
+  (`reword option of '--fixup' and path '<path>' cannot be used together`),
+  `--pathspec-from-file` (`reword option of '--fixup' and '--pathspec-from-file' cannot be used together`),
+  `--patch`/`--interactive`/`--all`/`--include`/`--only`
+  (`reword option of '--fixup' and '--patch/--interactive/--all/--include/--only' cannot be used together`),
+  and in-progress merges (`You are in the middle of a merge -- cannot reword.`).
+
+Unknown `--fixup=<prefix>:<commit>` prefixes and combinations with `--squash`,
+`-C`, or `-c` fail with `LBR-CLI-002`.
 
 ```bash
 libra commit --fixup HEAD~1
+libra commit --fixup HEAD~1 -m "extra context"
+libra commit --fixup=amend:HEAD~1
+libra commit --fixup=reword:HEAD~1
 ```
 
 ### `--squash <COMMIT>`
 
-Create a squash commit whose message is `squash! <target subject>`.
+Create a squash commit whose message starts with `squash! <target subject>`.
+May be combined with `-m` (repeatable), `-F <FILE>`, `-C <COMMIT>`, or
+`-c <COMMIT>`. When `-C`/`-c` receives the exact same raw commit-spec string as
+`--squash`, only the `squash! ` prefix is prepended so the target subject is
+not duplicated (matching Git); otherwise `squash! <target subject>\n\n` is
+prepended before the body. Without `-m`/`-F`/`-C`/`--no-edit` (or whenever
+`-c` is given), the editor opens with the seeded message and writes back edited
+changes. Mutually exclusive with `--fixup` (`LBR-CLI-002`).
 
 ```bash
 libra commit --squash abc1234
+libra commit --squash abc1234 -m "why this should be squashed"
 ```
 
 ### `-C <COMMIT>`, `--reuse-message <COMMIT>`
@@ -606,10 +890,14 @@ libra commit --no-agent-trailer -m "Keep association local"
 
 ### `--reset-author`
 
-When amending, reset the author to the current author identity and date instead
-of preserving the amended commit's original author. Current author identity/date
-honors `GIT_AUTHOR_*` and `--date` as described above. For new non-amend commits
-this is already the default.
+`--amend --author=<ident>` replaces only the author name/email and preserves
+the amended commit's original author date and timezone unless `--date` is given.
+When amending, `--reset-author` instead resets the author to the current author
+identity and date. Current author identity/date
+honors `GIT_AUTHOR_*` and `--date` as described above. `--reset-author` is accepted
+only with `-C`, `-c`, or `--amend`, or while concluding a stopped cherry-pick; it
+cannot be combined with `--author`. During a stopped cherry-pick, a plain `commit`
+(including `--no-edit`) seeds the picked commit's message.
 
 ```bash
 libra commit --amend --reset-author --no-edit
@@ -645,6 +933,12 @@ Normal commit:
  2 files changed (new: 1, modified: 1, deleted: 0)
 ```
 
+When `--author` (or reused author metadata) differs from the committer identity by name or
+email, the summary adds ` Author: Name <email>` before the file statistics. When `--date`
+is used, or `-C`/`-c`/`--amend` reuses an author without `--reset-author`, it also adds
+` Date: <Git default author date>` in the author's own timezone offset. `--json` and
+`--quiet` do not emit these lines.
+
 Root commit:
 
 ```text
@@ -652,7 +946,9 @@ Root commit:
  1 file changed (new: 1, modified: 0, deleted: 0)
 ```
 
-`--quiet` suppresses all `stdout` output.
+The file counts are computed from the committed tree against its first parent
+(or an empty tree for a root commit), so they always describe the commit range
+rather than a separate status snapshot. `--quiet` suppresses all `stdout` output.
 
 ## Structured Output
 
@@ -766,15 +1062,15 @@ and (2) it enables AI agents (which generate commit messages programmatically) t
 their output without external tooling. The flag is opt-in rather than mandatory, respecting
 teams that use different commit message conventions.
 
-### Vault signing by default instead of manual GPG setup
+### Built-in vault key ready for opt-in signing
 
 In Git, commit signing requires configuring `user.signingkey`, `gpg.program`, and
 `commit.gpgSign` -- a multi-step process that most developers skip. Libra's vault
-automatically generates and manages a PGP signing key at repository initialization, so
-commits are signed by default with zero configuration. This makes signed commits the norm
-rather than the exception, improving supply-chain security for the entire ecosystem. Users
-can use `commit.gpgSign` for a Git-compatible scoped default; when it is unset,
-`vault.signing` remains the Libra default.
+automatically generates and manages a PGP signing key at repository initialization, while
+leaving commit signing disabled by default (`vault.signing` unset, matching Git's unsigned
+default). Users can opt in via `commit.gpgSign=true`, explicit `vault.signing=true`, or
+per-commit `-S`/`--gpg-sign` (precedence: last CLI signing flag > `commit.gpgSign` >
+explicit `vault.signing=true` > unsigned).
 
 ### `--disable-pre` flag
 
@@ -804,13 +1100,15 @@ documented explicitly because post hooks are otherwise advisory.
 | Auto-stage tracked | `git commit -a` | N/A (automatic tracking) | `libra commit -a` |
 | Allow empty commit | `git commit --allow-empty` | `jj commit --allow-empty` | `libra commit --allow-empty` |
 | Signoff trailer | `git commit -s` / `--signoff` | N/A | `libra commit -s` / `--signoff` |
-| GPG sign commit | `git commit -S` (manual GPG) | N/A (no signing) | Automatic with the configured source; `-S` forces signing |
+| GPG / SSH sign commit | `git commit -S` (`gpg.program` / `gpg.format=ssh`) | N/A (no signing) | Opt-in (`-S`, `commit.gpgSign=true`, or `vault.signing=true`); supports vault PGP, external `gpg.program`, and `gpg.format=ssh` |
 | Override author | `git commit --author="..."` | N/A | `libra commit --author="..."` |
 | Author date | `git commit --date=<date>` | N/A | `libra commit --date <date>` |
 | Conventional check | External tool (commitlint) | N/A | `libra commit --conventional` |
 | Skip pre-commit only | N/A | N/A | `libra commit --disable-pre` |
 | Skip all hooks | `git commit --no-verify` | N/A | `libra commit --no-verify` |
-| Fixup commit | `git commit --fixup=<commit>` | N/A | `libra commit --fixup=<commit>` |
+| Fixup commit | `git commit --fixup=[(amend\|reword):]<commit>` | N/A | `libra commit --fixup=[(amend\|reword):]<commit>` |
+| Patch / interactive staging | `git commit -p` / `--interactive` | `jj split` / `jj commit -i` | `libra commit -p` / `--interactive` |
+| Pathspecs from file | `git commit --pathspec-from-file=<file> [--pathspec-file-nul]` | N/A | `libra commit --pathspec-from-file=<file> [--pathspec-file-nul]` |
 | Squash commit | `git commit --squash=<commit>` | `jj squash` | `libra commit --squash=<commit>` |
 | Reuse message + author | `git commit -C/-c <commit>` | N/A | `libra commit -C/-c <commit>` |
 | Interactive message | `git commit` (opens editor) | `jj commit` (opens editor) | `libra commit` / `libra commit -e` (opens editor) |
@@ -896,7 +1194,8 @@ candidate OIDs while holding that fence through the prune transaction. With
 - `--fixup` and `--squash` are supported (autosquash markers); `--cleanup=<mode>` controls comment/scissors stripping
 - Vault signing replaces the external keyring; `commit.gpgSign` is honored while `user.signingkey` remains vault-managed
 - Change identity is stored in the sidecar projection (`change_identity`/`change_revision`); Libra does not write a `change-id` commit header. Existing headers are import-compatible metadata only.
-- Remaining unsupported interactive options fail with `LBR-UNSUPPORTED-001` (`-p`/`--patch`/`--interactive`, D15). Stage paths with `libra add <pathspec>` then commit.
+- `-p`/`--patch` and `--interactive` are supported on an isolated temporary index (`-i` remains `--include`, matching Git); other deferred D15 interactive commands (`add -i`, `stash -p`) still fail with `LBR-UNSUPPORTED-001`.
+- **Post-commit automatic maintenance:** After a successful non-preview commit, `libra commit` releases its command-level shared maintenance lock and workspace lease, then evaluates Git's enable rule (`maintenance.auto` boolean when set; otherwise enabled iff `gc.auto` is unset or `> 0`) and spawns `libra maintenance run --auto (--quiet|--no-quiet) (--detach|--no-detach)` traced via `GIT_TRACE2_EVENT` (`child_start` with `argv[0] == "git"` and matching `child_exit`). `--quiet` / `-q` (or `--machine`) passes `--quiet`, otherwise `--no-quiet`; `maintenance.autoDetach` takes precedence over `gc.autoDetach`, falling back to `gc.autoDetach` when unset and defaulting to `--detach` when both are unset. Under `--detach`, `commit` waits only for the launcher subprocess to return and does not wait for the detached background worker. Maintenance execution errors and subprocess spawn failures (recorded as `child_exit` with `code: -1` in `GIT_TRACE2_EVENT`) never fail or roll back an already-written commit. Preview modes (`--dry-run`, `--porcelain`, `--short`, `--long`) never trigger automatic maintenance. Set `LIBRA_NO_AUTO_MAINTENANCE=1` to disable post-commit automatic maintenance explicitly; it is also suppressed automatically when `NEXTEST_RUN_ID` is set in the environment.
 
 ## Issue #477 notes
 
@@ -911,3 +1210,34 @@ records a commit whose message is empty
 > `HEAD` or ref write. Only `status`, `log`, `cat-file`, the no-argument `branch`
 > listing, `alternates list`, `clone`, `upgrade`, `ui`, `login`, `whoami`, `logout` and
 > `completions` run in that layout.
+
+commit rejects -m with fixup amend or reword and unknown prefixes.
+
+Operation snapshots treat tracked paths with a symlink leading component as absent instead of following the link; a final symlink is hashed from its target bytes.
+
+
+## Repository Hooks & Signature Verification (Wave AC `CSN-06`, `CSN-10`)
+
+- Repository hooks resolve in sandboxed `core.hooksPath` -> `.libra/hooks` -> `.git/hooks` precedence (empty `core.hooksPath` disables hooks without fallback), export `GIT_EDITOR`, stage `$1` atomically, and align `--no-verify` with Git (skipping `pre-commit` and `commit-msg` while still running `prepare-commit-msg`; use `LIBRA_NO_HOOKS=1` to skip all hooks). See [Repository hooks](repository-hooks.md).
+- Signed commits can be verified directly with [`libra verify-commit`](verify-commit.md) or displayed with [`libra log --show-signature`](log.md) / [`libra show --show-signature`](show.md).
+
+## Wave AD Notes (`DFP-04`, `SAA-05`)
+
+- Post-commit summary output excludes rewrite summary lines, matching Git (`t7524`; `DFP-04`).
+- When concluding a conflicted [`libra revert`](revert.md) via `libra commit -a` (without `-m`/`-F`), `commit` uses the seeded `MERGE_MSG` default revert message (`SAA-05`).
+## Wave AE Notes (`CSN-05`, `CSN-07`, `CSN-08`, `CSN-11`, `CSN-12`)
+
+- Aligns untouched-template detection with Git's `rest_is_empty` semantics so a template plus only a `Signed-off-by:` trailer is rejected as an empty/untouched commit message (`TC-0993`; `CSN-05`).
+- `--date` accepts raw `@<unix> <+HHMM>` timestamps (`TC-2288`) and remaining Git approxidate forms (`CSN-07`).
+- Supports `--dry-run -p` and interactive preview modes (`TC-0917`; `CSN-08`).
+- Rejects empty-body `amend!` fixup commits unless `--allow-empty-message` is explicitly passed (`TC-0966`, `TC-0967`; `CSN-11`).
+- Runs the `prepare-commit-msg` hook properly with `-t`/`--template` and preserves unchanged-editor checks under default cleanup (`TC-1001`; `CSN-12`).
+## Wave AF Notes (`CSN-09`, `CSN-13`)
+
+- **`commit-msg` hook (`CSN-09` / `#778`)**: executes repository `commit-msg` hooks (`core.hooksPath` -> `.libra/hooks` -> `.git/hooks`), preserves message rewrites, respects `--no-verify`, gracefully skips unreadable global config, and fails closed on corrupt local config across SQLite and Redb.
+- **Scissors cleanup parity (`CSN-13` / `#982`)**: supports column-0 scissors markers, explicit `-F <file> --cleanup=scissors` without `-e`, and 4-line `MERGE_MSG` / `SQUASH_MSG` scissors cut-line blocks honoring `core.commentChar`.
+
+## Wave AH Notes (`CSN-04`, `GIC-02`)
+
+- **`i18n.commitEncoding` support (`CSN-04` / `#762`)**: when configured to a non-UTF-8 encoding (e.g. `ISO-8859-1`), stores raw encoded commit bytes with an `encoding <charset>` header without emitting a spurious UTF-8 warning; preserves the single UTF-8 warning when unset or UTF-8 (`TC-0757`/`0758`/`0792`).
+- **Cascaded `trailer.*` configuration (`GIC-02` / `#557`)**: honors `trailer.ifexists`, `trailer.where`, `trailer.ifmissing`, `trailer.separators`, and per-token `trailer.<token>.{key,ifexists,ifmissing,where,command}` across `-c` and persistent scopes (`TC-0971..TC-0984`).

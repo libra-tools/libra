@@ -308,3 +308,441 @@ fn reuse_and_reedit_message_reuse_source_author_metadata() {
         "source subject\n\nsource body"
     );
 }
+
+#[test]
+fn commit_output_author_line() {
+    let fixture = CliFixture::new();
+    fixture.init_repo();
+    fixture.success(&fixture.repo, &["config", "set", "user.name", "C O"]);
+    fixture.success(
+        &fixture.repo,
+        &["config", "set", "user.email", "co@example.com"],
+    );
+
+    fs::write(fixture.repo.join("a.txt"), "a\n").expect("write a");
+    fixture.success(&fixture.repo, &["add", "a.txt"]);
+    let authored = fixture.success_env(
+        &fixture.repo,
+        &[
+            "commit",
+            "--author=A U <a@example.com>",
+            "-m",
+            "x",
+            "--no-gpg-sign",
+            "--no-verify",
+        ],
+        &[("TZ", "UTC")],
+    );
+    let authored_stdout = String::from_utf8(authored.stdout).expect("utf8");
+    assert!(
+        authored_stdout.contains("\n Author: A U <a@example.com>\n"),
+        "missing Author line:\n{authored_stdout}"
+    );
+
+    fs::write(fixture.repo.join("b.txt"), "b\n").expect("write b");
+    fixture.success(&fixture.repo, &["add", "b.txt"]);
+    let plain = fixture.success(
+        &fixture.repo,
+        &["commit", "-m", "plain", "--no-gpg-sign", "--no-verify"],
+    );
+    assert!(
+        !String::from_utf8_lossy(&plain.stdout).contains(" Author:"),
+        "plain commit must not print Author"
+    );
+
+    fs::write(fixture.repo.join("c.txt"), "c\n").expect("write c");
+    fixture.success(&fixture.repo, &["add", "c.txt"]);
+    let json = fixture.success(
+        &fixture.repo,
+        &[
+            "commit",
+            "--json",
+            "--author=A U <a@example.com>",
+            "--date=2010-01-02 03:04:05 +0000",
+            "-m",
+            "y",
+            "--no-gpg-sign",
+            "--no-verify",
+        ],
+    );
+    let mut value: serde_json::Value = serde_json::from_slice(&json.stdout).expect("commit JSON");
+    let data = value["data"].as_object_mut().expect("data object");
+    data.remove("commit");
+    data.remove("short_id");
+    assert_eq!(
+        serde_json::Value::Object(data.clone()),
+        serde_json::json!({
+            "amend": false,
+            "branch": "main",
+            "conventional": null,
+            "files_changed": {"deleted": 0, "modified": 0, "new": 1, "total": 1},
+            "head": "main",
+            "root_commit": false,
+            "signed": false,
+            "signoff": false,
+            "subject": "y"
+        })
+    );
+
+    fs::write(fixture.repo.join("d.txt"), "d\n").expect("write d");
+    fixture.success(&fixture.repo, &["add", "d.txt"]);
+    let quiet = fixture.success(
+        &fixture.repo,
+        &[
+            "commit",
+            "--quiet",
+            "--author=A U <a@example.com>",
+            "-m",
+            "z",
+            "--no-gpg-sign",
+            "--no-verify",
+        ],
+    );
+    assert!(quiet.stdout.is_empty(), "--quiet stdout must be empty");
+}
+
+#[test]
+fn commit_output_date_line() {
+    let fixture = CliFixture::new();
+    fixture.init_repo();
+    fixture.success(&fixture.repo, &["config", "set", "user.name", "C O"]);
+    fixture.success(
+        &fixture.repo,
+        &["config", "set", "user.email", "co@example.com"],
+    );
+
+    fs::write(fixture.repo.join("p.txt"), "p\n").expect("write p");
+    fixture.success(&fixture.repo, &["add", "p.txt"]);
+    fixture.success(
+        &fixture.repo,
+        &[
+            "commit",
+            "--author=P A <pa@example.com>",
+            "--date=2010-01-02 03:04:05 +0530",
+            "-m",
+            "p",
+            "--no-gpg-sign",
+            "--no-verify",
+        ],
+    );
+
+    let reuse = fixture.success_env(
+        &fixture.repo,
+        &[
+            "commit",
+            "--allow-empty",
+            "-C",
+            "HEAD",
+            "--no-gpg-sign",
+            "--no-verify",
+        ],
+        &[("TZ", "UTC")],
+    );
+    let reuse_stdout = String::from_utf8_lossy(&reuse.stdout);
+    assert!(
+        reuse_stdout.contains("\n Date: Sat Jan 2 03:04:05 2010 +0530\n"),
+        "reused author date:\n{reuse_stdout}"
+    );
+
+    let amend = fixture.success(
+        &fixture.repo,
+        &[
+            "commit",
+            "--amend",
+            "--no-edit",
+            "--no-gpg-sign",
+            "--no-verify",
+        ],
+    );
+    assert!(
+        String::from_utf8_lossy(&amend.stdout).contains("\n Date: Sat Jan 2 03:04:05 2010 +0530\n"),
+        "amend preserves author date:\n{}",
+        String::from_utf8_lossy(&amend.stdout)
+    );
+
+    let reedit = fixture.success_env(
+        &fixture.repo,
+        &[
+            "commit",
+            "--allow-empty",
+            "-c",
+            "HEAD",
+            "--no-gpg-sign",
+            "--no-verify",
+        ],
+        &[("GIT_EDITOR", "true"), ("TZ", "UTC")],
+    );
+    assert!(
+        String::from_utf8_lossy(&reedit.stdout)
+            .contains("\n Date: Sat Jan 2 03:04:05 2010 +0530\n"),
+        "-c reused author date:\n{}",
+        String::from_utf8_lossy(&reedit.stdout)
+    );
+
+    let dated = fixture.success(
+        &fixture.repo,
+        &[
+            "commit",
+            "--amend",
+            "--no-edit",
+            "--date=2010-01-02 03:04:05 +0000",
+            "--no-gpg-sign",
+            "--no-verify",
+        ],
+    );
+    assert!(
+        String::from_utf8_lossy(&dated.stdout).contains("\n Date: Sat Jan 2 03:04:05 2010 +0000\n"),
+        "--date line:\n{}",
+        String::from_utf8_lossy(&dated.stdout)
+    );
+
+    let reset = fixture.success_env(
+        &fixture.repo,
+        &[
+            "commit",
+            "--amend",
+            "--no-edit",
+            "--reset-author",
+            "--no-gpg-sign",
+            "--no-verify",
+        ],
+        &[
+            ("GIT_AUTHOR_NAME", "Now Author"),
+            ("GIT_AUTHOR_EMAIL", "now@example.com"),
+            ("GIT_AUTHOR_DATE", "1700000000 +0200"),
+            ("TZ", "UTC"),
+        ],
+    );
+    assert!(
+        !String::from_utf8_lossy(&reset.stdout).contains(" Date:"),
+        "--reset-author must not print Date:\n{}",
+        String::from_utf8_lossy(&reset.stdout)
+    );
+
+    let plain = fixture.success(
+        &fixture.repo,
+        &[
+            "commit",
+            "--allow-empty",
+            "-m",
+            "plain",
+            "--no-gpg-sign",
+            "--no-verify",
+        ],
+    );
+    assert!(
+        !String::from_utf8_lossy(&plain.stdout).contains(" Date:"),
+        "plain commit must not print Date"
+    );
+}
+
+#[test]
+fn reset_author_requires_amend_or_reuse() {
+    let fixture = CliFixture::new();
+    fixture.init_repo();
+    fixture.success(&fixture.repo, &["config", "set", "user.name", "C O"]);
+    fixture.success(
+        &fixture.repo,
+        &["config", "set", "user.email", "co@example.com"],
+    );
+    fs::write(fixture.repo.join("a.txt"), "a\n").expect("write a");
+    fixture.success(&fixture.repo, &["add", "a.txt"]);
+    fixture.success(
+        &fixture.repo,
+        &["commit", "-m", "base", "--no-gpg-sign", "--no-verify"],
+    );
+    let source = fixture.rev_parse("HEAD");
+
+    let plain = fixture.run(
+        &fixture.repo,
+        &[
+            "commit",
+            "-a",
+            "--reset-author",
+            "-m",
+            "done",
+            "--no-gpg-sign",
+            "--no-verify",
+        ],
+    );
+    assert!(!plain.status.success());
+    assert!(
+        String::from_utf8_lossy(&plain.stderr)
+            .contains("--reset-author can be used only with -C, -c or --amend."),
+        "{}",
+        String::from_utf8_lossy(&plain.stderr)
+    );
+
+    let conflict = fixture.run(
+        &fixture.repo,
+        &[
+            "commit",
+            "--amend",
+            "--reset-author",
+            "--author=X <x@example.com>",
+            "-m",
+            "y",
+            "--no-gpg-sign",
+            "--no-verify",
+        ],
+    );
+    assert!(!conflict.status.success());
+    assert!(
+        String::from_utf8_lossy(&conflict.stderr)
+            .contains("options '--reset-author' and '--author' cannot be used together"),
+        "{}",
+        String::from_utf8_lossy(&conflict.stderr)
+    );
+
+    let expected = "author Now Author <now@example.com> 1700000000 +0200";
+    let env = [
+        ("GIT_AUTHOR_NAME", "Now Author"),
+        ("GIT_AUTHOR_EMAIL", "now@example.com"),
+        ("GIT_AUTHOR_DATE", "1700000000 +0200"),
+    ];
+    fixture.success_env(
+        &fixture.repo,
+        &[
+            "commit",
+            "--amend",
+            "--reset-author",
+            "-m",
+            "z",
+            "--no-gpg-sign",
+            "--no-verify",
+        ],
+        &env,
+    );
+    assert_eq!(
+        first_line_with(&fixture.cat_file("HEAD"), "author "),
+        expected
+    );
+
+    fixture.success_env(
+        &fixture.repo,
+        &[
+            "commit",
+            "--allow-empty",
+            "-C",
+            &source,
+            "--reset-author",
+            "--no-gpg-sign",
+            "--no-verify",
+        ],
+        &env,
+    );
+    assert_eq!(
+        first_line_with(&fixture.cat_file("HEAD"), "author "),
+        expected
+    );
+
+    fixture.success_env(
+        &fixture.repo,
+        &[
+            "commit",
+            "--allow-empty",
+            "-c",
+            &source,
+            "--reset-author",
+            "--no-gpg-sign",
+            "--no-verify",
+        ],
+        &[("GIT_EDITOR", "true"), env[0], env[1], env[2]],
+    );
+    assert_eq!(
+        first_line_with(&fixture.cat_file("HEAD"), "author "),
+        expected
+    );
+}
+
+#[test]
+fn amend_author_preserves_author_date() {
+    let fixture = CliFixture::new();
+    fixture.init_repo();
+    fixture.success(&fixture.repo, &["config", "set", "user.name", "C O"]);
+    fixture.success(
+        &fixture.repo,
+        &["config", "set", "user.email", "co@example.com"],
+    );
+    fs::write(fixture.repo.join("a.txt"), "a\n").expect("write a");
+    fixture.success(&fixture.repo, &["add", "a.txt"]);
+    fixture.success_env(
+        &fixture.repo,
+        &[
+            "commit",
+            "--author=O A <oa@example.com>",
+            "--date=2010-01-02 03:04:05 -0700",
+            "-m",
+            "original",
+            "--no-gpg-sign",
+            "--no-verify",
+        ],
+        &[("GIT_COMMITTER_DATE", "1600000000 +0200")],
+    );
+    let original = fixture.cat_file("HEAD");
+
+    fixture.success_env(
+        &fixture.repo,
+        &[
+            "commit",
+            "--amend",
+            "--no-edit",
+            "--author=New <new@example.com>",
+            "--no-gpg-sign",
+            "--no-verify",
+        ],
+        &[("GIT_COMMITTER_DATE", "1700000000 +0200")],
+    );
+    let amended = fixture.cat_file("HEAD");
+    assert_eq!(
+        first_line_with(&amended, "author "),
+        "author New <new@example.com> 1262426645 -0700"
+    );
+    assert_eq!(
+        first_line_with(&amended, "committer "),
+        "committer C O <co@example.com> 1700000000 +0200"
+    );
+    let strip_identities = |object: &str| {
+        object
+            .lines()
+            .filter(|line| !line.starts_with("author ") && !line.starts_with("committer "))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    assert_eq!(strip_identities(&original), strip_identities(&amended));
+
+    fixture.success(
+        &fixture.repo,
+        &[
+            "commit",
+            "--amend",
+            "--no-edit",
+            "--author=New <new@example.com>",
+            "--date=2005-04-07 22:13:13 +0200",
+            "--no-gpg-sign",
+            "--no-verify",
+        ],
+    );
+    assert!(first_line_with(&fixture.cat_file("HEAD"), "author ").ends_with(" 1112904793 +0200"));
+
+    fixture.success_env(
+        &fixture.repo,
+        &[
+            "commit",
+            "--amend",
+            "--no-edit",
+            "--reset-author",
+            "--no-gpg-sign",
+            "--no-verify",
+        ],
+        &[
+            ("GIT_AUTHOR_NAME", "Reset Name"),
+            ("GIT_AUTHOR_EMAIL", "reset@example.com"),
+            ("GIT_AUTHOR_DATE", "1710000000 +0300"),
+        ],
+    );
+    assert_eq!(
+        first_line_with(&fixture.cat_file("HEAD"), "author "),
+        "author Reset Name <reset@example.com> 1710000000 +0300"
+    );
+}

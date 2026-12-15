@@ -82,7 +82,9 @@ pub(crate) use output::{
 #[allow(unused_imports)]
 pub(crate) use scan::head_object_unreadable;
 use scan::*;
-pub(crate) use scan::{load_head_commit_tree, load_status_index};
+pub(crate) use scan::{
+    StatusIndexSnapshot, load_head_commit_tree, load_status_index, load_status_index_snapshot,
+};
 
 // ---------------------------------------------------------------------------
 // Shared warnings and result data
@@ -253,59 +255,7 @@ declare_status_warning_enum! {
 // Changes
 // ---------------------------------------------------------------------------
 
-/// path: to workdir
-#[derive(Debug, Default, Clone)]
-pub struct Changes {
-    pub new: Vec<PathBuf>,
-    pub modified: Vec<PathBuf>,
-    pub deleted: Vec<PathBuf>,
-    /// Detected renames: (source_path, target_path) pairs.
-    pub renamed: Vec<(PathBuf, PathBuf)>,
-}
-
-impl Changes {
-    pub fn is_empty(&self) -> bool {
-        self.new.is_empty()
-            && self.modified.is_empty()
-            && self.deleted.is_empty()
-            && self.renamed.is_empty()
-    }
-
-    /// to relative path(to cur_dir)
-    pub fn to_relative(&self) -> Changes {
-        let mut change = self.clone();
-        [&mut change.new, &mut change.modified, &mut change.deleted]
-            .into_iter()
-            .for_each(|paths| {
-                *paths = paths.iter().map(util::workdir_to_current).collect();
-            });
-        change.renamed = change
-            .renamed
-            .into_iter()
-            .map(|(old, new)| {
-                (
-                    util::workdir_to_current(&old),
-                    util::workdir_to_current(&new),
-                )
-            })
-            .collect();
-        change
-    }
-    pub fn polymerization(&self) -> Vec<PathBuf> {
-        let mut poly = self.new.clone();
-        poly.extend(self.modified.clone());
-        poly.extend(self.deleted.clone());
-        poly.extend(self.renamed.iter().map(|(_, new)| new.clone()));
-        poly
-    }
-
-    pub fn extend(&mut self, other: Changes) {
-        self.new.extend(other.new);
-        self.modified.extend(other.modified);
-        self.deleted.extend(other.deleted);
-        self.renamed.extend(other.renamed);
-    }
-}
+pub use libra_core::internal::status_types::Changes;
 
 // ---------------------------------------------------------------------------
 // StatusError + CliError mapping
@@ -473,6 +423,431 @@ pub struct StatusData {
 // Public entry points
 // ---------------------------------------------------------------------------
 
+/// Serialize concurrent API / MCP status collections against the shared
+/// repository connection.
+static API_STATUS_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Default MCP scan-path budget (`MC-33`).
+pub const MCP_STATUS_MAX_PATHS: usize = 100_000;
+
+/// Default MCP per-array output entry cap (`MC-33`).
+pub const MCP_STATUS_MAX_ENTRIES: usize = 1_000;
+
+/// Scan-time and output-time limits for [`collect_status_json_envelope_bounded`] (`MC-33`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StatusCollectionBudget {
+    /// Maximum total paths retained across worktree/index change vectors before
+    /// stopping discovery and marking `base_scan_complete = false` / `complete = false`.
+    pub max_paths: usize,
+    /// Maximum number of entries emitted per dynamic JSON array in `data`.
+    pub max_entries: usize,
+}
+
+impl Default for StatusCollectionBudget {
+    fn default() -> Self {
+        Self {
+            max_paths: MCP_STATUS_MAX_PATHS,
+            max_entries: MCP_STATUS_MAX_ENTRIES,
+        }
+    }
+}
+
+#[cfg(debug_assertions)]
+static LAST_BOUNDED_STATUS_RETAINED_PATHS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Debug-only counter recording the total retained paths observed by the most
+/// recent [`collect_status_json_envelope_bounded`] invocation (`MC-33` AC-2).
+#[cfg(debug_assertions)]
+pub fn last_bounded_status_retained_paths() -> usize {
+    LAST_BOUNDED_STATUS_RETAINED_PATHS.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+fn effective_bounded_max_paths(configured: usize) -> usize {
+    #[cfg(debug_assertions)]
+    if std::env::var(crate::utils::pager::LIBRA_TEST_ENV)
+        .ok()
+        .as_deref()
+        == Some("1")
+        && let Ok(raw) = std::env::var("LIBRA_MCP_TEST_STATUS_MAX_PATHS")
+        && let Ok(parsed) = raw.trim().parse::<usize>()
+    {
+        return parsed;
+    }
+    configured
+}
+
+fn bounded_json_path_string(path: &Path, quote_path: bool) -> String {
+    match path.to_str() {
+        Some(text) => text.to_string(),
+        None => {
+            let quoted = quote_pathname(path, quote_path);
+            quoted
+                .strip_prefix('"')
+                .and_then(|rest| rest.strip_suffix('"'))
+                .map(str::to_string)
+                .unwrap_or(quoted)
+        }
+    }
+}
+
+/// Build the `data` JSON object for `libra status --json`, capping every
+/// dynamic array (all 16 top-level and nested arrays) to at most `max_entries`
+/// elements and emitting `omitted_count: { "<array_path>": n }` only when at
+/// least one array exceeded `max_entries` (`MC-33`).
+///
+/// When no array exceeds `max_entries`, the returned value omits `omitted_count`
+/// and matches [`build_status_json`] identically.
+pub(crate) fn build_status_json_bounded(
+    data: &StatusData,
+    args: &StatusArgs,
+    max_entries: usize,
+) -> serde_json::Value {
+    let total_renames = data.staged.renamed.len() + data.unstaged.renamed.len();
+    let merge_conflicts_len = data
+        .merge_state
+        .as_ref()
+        .map_or(0, |ms| ms.conflicted_paths.len());
+
+    let any_exceeds = data.staged.new.len() > max_entries
+        || data.staged.modified.len() > max_entries
+        || data.staged.deleted.len() > max_entries
+        || data.staged.renamed.len() > max_entries
+        || data.intent_to_add.len() > max_entries
+        || data.unstaged.modified.len() > max_entries
+        || data.unstaged.deleted.len() > max_entries
+        || data.unstaged.renamed.len() > max_entries
+        || data.unmerged.len() > max_entries
+        || data.unstaged.new.len() > max_entries
+        || data.ignored_files.len() > max_entries
+        || data.warnings.len() > max_entries
+        || total_renames > max_entries
+        || data.io_blocked.len() > max_entries
+        || merge_conflicts_len > max_entries;
+
+    if !any_exceeds {
+        return build_status_json(data, args);
+    }
+
+    let needs_root_convert = !data.sort_base.as_os_str().is_empty();
+    let to_root = |path: &Path| -> PathBuf {
+        if needs_root_convert {
+            with_dir_marker(path, util::to_workdir_path(path))
+        } else {
+            path.to_path_buf()
+        }
+    };
+    let quote = data.quote_path;
+
+    let mut omitted = serde_json::Map::new();
+    let mut record_omitted = |key: &str, total: usize| {
+        if let Some(dropped) = total.checked_sub(max_entries)
+            && dropped > 0
+        {
+            omitted.insert(key.to_string(), serde_json::json!(dropped));
+        }
+    };
+
+    let cap_paths = |paths: &[PathBuf]| -> Vec<serde_json::Value> {
+        paths
+            .iter()
+            .take(max_entries)
+            .map(|p| {
+                let rooted = to_root(p);
+                serde_json::Value::String(bounded_json_path_string(&rooted, quote))
+            })
+            .collect()
+    };
+
+    let cap_renamed = |renamed: &[(PathBuf, PathBuf)]| -> Vec<serde_json::Value> {
+        renamed
+            .iter()
+            .take(max_entries)
+            .map(|(old, new)| {
+                let old_root = to_root(old);
+                let new_root = to_root(new);
+                serde_json::json!({
+                    "from": bounded_json_path_string(&old_root, quote),
+                    "to": bounded_json_path_string(&new_root, quote),
+                })
+            })
+            .collect()
+    };
+
+    record_omitted("staged.new", data.staged.new.len());
+    record_omitted("staged.modified", data.staged.modified.len());
+    record_omitted("staged.deleted", data.staged.deleted.len());
+    record_omitted("staged.renamed", data.staged.renamed.len());
+    record_omitted("unstaged.new", data.intent_to_add.len());
+    record_omitted("unstaged.intent_to_add", data.intent_to_add.len());
+    record_omitted("unstaged.modified", data.unstaged.modified.len());
+    record_omitted("unstaged.deleted", data.unstaged.deleted.len());
+    record_omitted("unstaged.renamed", data.unstaged.renamed.len());
+    record_omitted("unmerged", data.unmerged.len());
+    record_omitted("untracked", data.unstaged.new.len());
+    record_omitted("ignored", data.ignored_files.len());
+    record_omitted("warnings", data.warnings.len());
+    record_omitted("renames", total_renames);
+    record_omitted("io_blocked", data.io_blocked.len());
+    if data.merge_state.is_some() {
+        record_omitted("merge_state.conflicted_paths", merge_conflicts_len);
+    }
+
+    // Build sorted top-level `renames[]` while materializing JSON only for the
+    // retained `max_entries` elements.
+    let mut rename_keys: Vec<(String, bool, usize)> = Vec::with_capacity(total_renames);
+    for (idx, (_, new)) in data.staged.renamed.iter().enumerate() {
+        let new_root = to_root(new);
+        rename_keys.push((bounded_json_path_string(&new_root, quote), true, idx));
+    }
+    for (idx, (_, new)) in data.unstaged.renamed.iter().enumerate() {
+        let new_root = to_root(new);
+        rename_keys.push((bounded_json_path_string(&new_root, quote), false, idx));
+    }
+    rename_keys.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut renames: Vec<serde_json::Value> =
+        Vec::with_capacity(rename_keys.len().min(max_entries));
+    for (to_str, is_staged, idx) in rename_keys.into_iter().take(max_entries) {
+        let (pair, details) = if is_staged {
+            (&data.staged.renamed[idx], &data.staged_rename_details)
+        } else {
+            (&data.unstaged.renamed[idx], &data.unstaged_rename_details)
+        };
+        let (score, exact) = details.get(pair).copied().unwrap_or((100, true));
+        let from_root = to_root(&pair.0);
+        renames.push(serde_json::json!({
+            "from": bounded_json_path_string(&from_root, quote),
+            "to": to_str,
+            "score": score,
+            "exact": exact,
+            "staged": is_staged,
+            "unstaged": !is_staged,
+        }));
+    }
+
+    // O(1) lookup tables for `io_blocked[].staged` and `io_blocked[].rename`
+    // so bounded JSON serialization never degrades to O(N*M).
+    let staged_modified_set: HashSet<PathBuf> =
+        data.staged.modified.iter().map(|p| to_root(p)).collect();
+    let staged_new_set: HashSet<PathBuf> = data.staged.new.iter().map(|p| to_root(p)).collect();
+    let staged_deleted_set: HashSet<PathBuf> =
+        data.staged.deleted.iter().map(|p| to_root(p)).collect();
+    let mut staged_rename_by_dest: HashMap<PathBuf, (&PathBuf, &PathBuf, u32)> =
+        HashMap::with_capacity(data.staged.renamed.len());
+    for pair in &data.staged.renamed {
+        let dest_root = to_root(&pair.1);
+        let score = data
+            .staged_rename_details
+            .get(pair)
+            .map(|(pct, _)| *pct)
+            .unwrap_or(100);
+        staged_rename_by_dest
+            .entry(dest_root)
+            .or_insert((&pair.0, &pair.1, score));
+    }
+
+    let mut io_blocked_json: Vec<serde_json::Value> =
+        Vec::with_capacity(data.io_blocked.len().min(max_entries));
+    for event in data.io_blocked.iter().take(max_entries) {
+        let display = quote_pathname(&event.path, data.quote_path);
+        let raw_base64: serde_json::Value = match raw_path_base64(&event.path) {
+            Some(encoded) => serde_json::Value::String(encoded),
+            None => serde_json::Value::Null,
+        };
+        let staged_component = if staged_modified_set.contains(&event.path) {
+            serde_json::json!("M")
+        } else if staged_new_set.contains(&event.path) {
+            serde_json::json!("A")
+        } else if staged_deleted_set.contains(&event.path) {
+            serde_json::json!("D")
+        } else if staged_rename_by_dest.contains_key(&event.path) {
+            serde_json::json!("R")
+        } else {
+            serde_json::Value::Null
+        };
+        let rename = staged_rename_by_dest
+            .get(&event.path)
+            .map(|(from, to, score)| {
+                let from_root = to_root(from);
+                let to_root_path = to_root(to);
+                serde_json::json!({
+                    "from": bounded_json_path_string(&from_root, quote),
+                    "to": bounded_json_path_string(&to_root_path, quote),
+                    "score": score,
+                })
+            })
+            .unwrap_or(serde_json::Value::Null);
+        let (reason, _warning_code) = io_blocked_reason_and_code(event.reason);
+        io_blocked_json.push(serde_json::json!({
+            "path": { "display": display, "raw_base64": raw_base64 },
+            "staged": staged_component,
+            "reason": reason,
+            "rename": rename,
+        }));
+    }
+
+    let rename_detection_complete = !data.rename_scan_blocked
+        && !data.warnings.iter().any(|w| {
+            matches!(
+                w.code,
+                StatusWarningCode::ProbeTruncated
+                    | StatusWarningCode::RenameLimitProductSkipped
+                    | StatusWarningCode::SimilarityBudgetExceeded
+                    | StatusWarningCode::MetadataUnavailable
+                    | StatusWarningCode::MetadataBudgetExceeded
+                    | StatusWarningCode::WorktreeBudgetExceeded
+                    | StatusWarningCode::RenamePathEncodingUnsupported
+            )
+        });
+
+    let head = match &data.head {
+        Head::Branch(name) => serde_json::json!({"type": "branch", "name": name}),
+        Head::Detached(hash) => {
+            serde_json::json!({"type": "detached", "oid": hash.to_string()})
+        }
+    };
+
+    let upstream_json = match &data.upstream {
+        Some(u) => serde_json::json!({
+            "remote_ref": u.remote_ref,
+            "ahead": u.ahead,
+            "behind": u.behind,
+            "gone": u.gone,
+        }),
+        None => serde_json::Value::Null,
+    };
+
+    let unmerged_json: Vec<serde_json::Value> = data
+        .unmerged
+        .iter()
+        .take(max_entries)
+        .map(|entry| {
+            let rooted = to_root(&entry.path);
+            serde_json::Value::String(bounded_json_path_string(&rooted, quote))
+        })
+        .collect();
+    let warnings_json: Vec<StatusWarning> =
+        data.warnings.iter().take(max_entries).cloned().collect();
+
+    let mut json_data = serde_json::json!({
+        "head": head,
+        "has_commits": data.has_commits,
+        "upstream": upstream_json,
+        "staged": {
+            "new": cap_paths(&data.staged.new),
+            "modified": cap_paths(&data.staged.modified),
+            "deleted": cap_paths(&data.staged.deleted),
+            "renamed": cap_renamed(&data.staged.renamed),
+        },
+        "unstaged": {
+            "new": cap_paths(&data.intent_to_add),
+            "intent_to_add": cap_paths(&data.intent_to_add),
+            "modified": cap_paths(&data.unstaged.modified),
+            "deleted": cap_paths(&data.unstaged.deleted),
+            "renamed": cap_renamed(&data.unstaged.renamed),
+        },
+        "unmerged": unmerged_json,
+        "untracked": cap_paths(&data.unstaged.new),
+        "ignored": cap_paths(&data.ignored_files),
+        "warnings": warnings_json,
+        "renames": renames,
+        "io_blocked": io_blocked_json,
+        "base_scan_complete": !data.base_scan_blocked,
+        "rename_detection_complete": rename_detection_complete,
+        "complete": !data.base_scan_blocked && rename_detection_complete,
+        "is_clean": !data.is_dirty(),
+    });
+
+    if let Some(merge_state) = &data.merge_state
+        && let Some(map) = json_data.as_object_mut()
+    {
+        let capped_conflicts: Vec<String> = merge_state
+            .conflicted_paths
+            .iter()
+            .take(max_entries)
+            .cloned()
+            .collect();
+        map.insert(
+            "merge_state".to_string(),
+            serde_json::json!({
+                "target_ref": merge_state.target_ref,
+                "conflicted_paths": capped_conflicts,
+            }),
+        );
+    }
+
+    if let Some(stash_count) = data.stash_count
+        && let Some(map) = json_data.as_object_mut()
+    {
+        map.insert("stash_entries".to_string(), serde_json::json!(stash_count));
+    }
+
+    if !omitted.is_empty()
+        && let Some(map) = json_data.as_object_mut()
+    {
+        map.insert(
+            "omitted_count".to_string(),
+            serde_json::Value::Object(omitted),
+        );
+    }
+
+    json_data
+}
+
+/// Collect repository status under scan-path and per-array output bounds (`MC-33`).
+///
+/// Shares the same `{ok, command, data}` envelope as
+/// [`collect_status_json_envelope_for_api`]. When no array is truncated and the
+/// scan budget is not exhausted, `data` matches `libra --json status` exactly
+/// (no `omitted_count` key).
+pub async fn collect_status_json_envelope_bounded(
+    working_dir: &std::path::Path,
+    budget: StatusCollectionBudget,
+) -> CliResult<serde_json::Value> {
+    let _serialized = API_STATUS_LOCK.lock().await;
+
+    let mut args = StatusArgs::default();
+    let canon_working =
+        std::fs::canonicalize(working_dir).unwrap_or_else(|_| PathBuf::from(working_dir));
+    let canon_cwd = std::env::current_dir()
+        .ok()
+        .and_then(|cwd| std::fs::canonicalize(&cwd).ok());
+    if canon_cwd.as_deref() != Some(canon_working.as_path()) {
+        return Err(CliError::fatal(format!(
+            "bounded status collection requires the libra process to run inside its repository root. Expected '{}', found '{}'.",
+            canon_working.display(),
+            canon_cwd
+                .as_deref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "<unavailable>".to_string()),
+        )));
+    }
+
+    let extras = apply_status_config_defaults(&mut args).await?;
+    let effective_max_paths = effective_bounded_max_paths(budget.max_paths);
+    let mut scan_budget = status_untracked::ScanPathBudget::bounded(effective_max_paths);
+    let mut data = collect_status_data_with_budget(
+        &args,
+        extras,
+        &InvocationWarningCtx::empty(),
+        &mut scan_budget,
+    )
+    .await?;
+    reconcile_df_replaced_blocked_paths_with_budget(&mut data, &mut scan_budget);
+
+    #[cfg(debug_assertions)]
+    LAST_BOUNDED_STATUS_RETAINED_PATHS
+        .store(scan_budget.retained(), std::sync::atomic::Ordering::SeqCst);
+
+    let inner = build_status_json_bounded(&data, &args, budget.max_entries);
+    Ok(serde_json::json!({
+        "ok": true,
+        "command": "status",
+        "data": inner,
+    }))
+}
+
 /// Collect repository status and render it inside the same `{ok, command,
 /// data}` envelope that `libra status --json` prints, so `/api/repo/status`
 /// stays byte-compatible with the CLI output.
@@ -495,7 +870,6 @@ pub async fn collect_status_json_envelope_for_api(
     // and — worse — silently inconsistent snapshots (a staged-deletion side
     // observed empty mid-interleave). The API serves one same-cwd repository,
     // so a process-wide mutex is the correct, cheap consistency guarantee.
-    static API_STATUS_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _serialized = API_STATUS_LOCK.lock().await;
 
     let mut args = StatusArgs::default();
@@ -522,7 +896,8 @@ pub async fn collect_status_json_envelope_for_api(
     let args = args;
     // An API request inherits NOTHING from the process: a long-running
     // server's preflight buffer is not this request's warning list.
-    let data = collect_status_data(&args, extras, &InvocationWarningCtx::empty()).await?;
+    let mut data = collect_status_data(&args, extras, &InvocationWarningCtx::empty()).await?;
+    reconcile_df_replaced_blocked_paths(&mut data);
     let inner = build_status_json(&data, &args);
     Ok(serde_json::json!({
         "ok": true,
@@ -553,6 +928,11 @@ pub(crate) async fn execute_safe_with_resolution(
     resolution: Option<&StatusArgvResolution>,
 ) -> CliResult<()> {
     util::require_repo().map_err(|_| CliError::repo_not_found())?;
+    if is_bare_repository().await? {
+        return Err(CliError::fatal("this operation must be run in a work tree")
+            .with_stable_code(StableErrorCode::RepoStateInvalid)
+            .with_hint("this command requires a working tree; bare repositories do not have one"));
+    }
 
     // Fail closed on invalid `status.*` config before any mode runs or any
     // output is produced; CLI flags keep precedence inside the resolver.
@@ -603,12 +983,13 @@ pub(crate) async fn execute_safe_with_resolution(
         return run_status_cache_mode(&args, extras, output).await;
     }
 
-    let data = collect_status_data(
+    let mut data = collect_status_data(
         &args,
         extras,
         &InvocationWarningCtx::from_process_preflight(),
     )
     .await?;
+    reconcile_df_replaced_blocked_paths(&mut data);
 
     if output.is_json() {
         let json_data = build_status_json(&data, &args);
@@ -685,12 +1066,13 @@ pub(crate) async fn execute_to_resolved(
         .with_stable_code(StableErrorCode::CliInvalidArguments)
         .with_hint("run the status command itself; this entry renders a plain full status"));
     }
-    let data = collect_status_data(
+    let mut data = collect_status_data(
         &args,
         extras,
         &InvocationWarningCtx::from_process_preflight(),
     )
     .await?;
+    reconcile_df_replaced_blocked_paths(&mut data);
     deliver_warnings_stderr(&data.warnings);
     let output = OutputConfig::default();
     fail_closed_on_io_blocked(&data, &output)?;
@@ -728,6 +1110,864 @@ fn collapse_io_blocked_by_path(events: &mut Vec<crate::command::status_probe::Io
         }
     }
     *events = collapsed;
+}
+
+fn reconcile_io_blocked_event(
+    path: &Path,
+    reason: crate::command::status_probe::IoBlockedReason,
+) -> crate::command::status_probe::IoBlockedEvent {
+    crate::command::status_probe::IoBlockedEvent {
+        path: path.to_path_buf(),
+        reason,
+        // Over-reporting conservatively by keeping the `?? dir/` marker:
+        // text formats still fail closed on any `io_blocked` entry (§B.6.0.1),
+        // while JSON keeps the partial result + `io_blocked[]`.
+        absorbed: true,
+    }
+}
+
+fn reconcile_io_blocked_reason(error: &io::Error) -> crate::command::status_probe::IoBlockedReason {
+    use crate::command::status_probe::IoBlockedReason;
+    match error.kind() {
+        io::ErrorKind::PermissionDenied => IoBlockedReason::PermissionDenied,
+        io::ErrorKind::TimedOut => IoBlockedReason::IoTimeout,
+        _ => IoBlockedReason::IoError,
+    }
+}
+
+enum ReconcileDirVisibility {
+    HasVisibleFile,
+    Empty,
+    Blocked {
+        path: PathBuf,
+        reason: crate::command::status_probe::IoBlockedReason,
+    },
+    BudgetExhausted,
+}
+
+enum ReconcileDirOutcome {
+    Complete(Vec<PathBuf>),
+    RetainMarker,
+    Incomplete {
+        blocked: crate::command::status_probe::IoBlockedEvent,
+        budget_exhausted: bool,
+    },
+}
+
+fn display_dir_marker(rel: &Path) -> PathBuf {
+    let display = util::workdir_to_current(rel);
+    if display.as_os_str().as_encoded_bytes().ends_with(b"/") {
+        display
+    } else {
+        let mut marker = display.into_os_string();
+        marker.push("/");
+        PathBuf::from(marker)
+    }
+}
+
+/// Bounded visibility probe for an unindexed subdirectory discovered while
+/// expanding a collapsed unmerged-ancestor directory marker. Uses the same
+/// bounded status I/O worker (`deadline_read_dir` / `deadline_dirent_kind` /
+/// `deadline_marker_probe`), bounded ignore context, and `ScanPathBudget` as
+/// `status_untracked`.
+fn unindexed_dir_visibility_bounded(
+    workdir: &Path,
+    rel_dir: &Path,
+    index_paths: &HashSet<PathBuf>,
+    budget: &mut status_untracked::ScanPathBudget,
+) -> ReconcileDirVisibility {
+    use crate::command::status_probe::IoBlockedReason;
+
+    let mut pending = vec![rel_dir.to_path_buf()];
+    let mut hit_any_cap = false;
+
+    while let Some(current_rel) = pending.pop() {
+        let dir_limit = budget.remaining_traversal();
+        if budget.is_bounded() && dir_limit == 0 {
+            budget.mark_exhausted();
+            return ReconcileDirVisibility::BudgetExhausted;
+        }
+        let current_abs = workdir.join(&current_rel);
+        let progress = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut listing = match crate::command::status_io_worker::deadline_read_dir(
+            &current_abs,
+            dir_limit,
+            &progress,
+        ) {
+            Err(()) => {
+                return ReconcileDirVisibility::Blocked {
+                    path: current_rel,
+                    reason: IoBlockedReason::IoTimeout,
+                };
+            }
+            Ok(Err(error)) if error.kind() == io::ErrorKind::NotFound => continue,
+            Ok(Err(error)) => {
+                return ReconcileDirVisibility::Blocked {
+                    path: current_rel,
+                    reason: reconcile_io_blocked_reason(&error),
+                };
+            }
+            Ok(Ok(listing)) => listing,
+        };
+        if listing.hit_cap {
+            hit_any_cap = true;
+        }
+        if listing.timed_out {
+            return ReconcileDirVisibility::Blocked {
+                path: current_rel,
+                reason: IoBlockedReason::IoTimeout,
+            };
+        }
+        if let Some((kind, raw_os)) = listing.error_kinds.first().copied() {
+            let source = crate::command::status_io_worker::io_from_wire(kind, raw_os);
+            return ReconcileDirVisibility::Blocked {
+                path: current_rel,
+                reason: reconcile_io_blocked_reason(&source),
+            };
+        }
+        let ignore = match util::directory_ignore_context_bounded(workdir, &current_abs) {
+            Ok(context) => context,
+            Err(error) => {
+                return ReconcileDirVisibility::Blocked {
+                    path: current_rel,
+                    reason: reconcile_io_blocked_reason(&error),
+                };
+            }
+        };
+        listing.entries.sort_by(|a, b| a.name.cmp(&b.name));
+        for dirent in listing.entries {
+            let name = crate::command::status_io_worker::dirent_os(&dirent.name);
+            if name == std::ffi::OsStr::new(util::ROOT_DIR)
+                || name == std::ffi::OsStr::new(util::GIT_DIR)
+            {
+                continue;
+            }
+            if !budget.try_visit() {
+                return ReconcileDirVisibility::BudgetExhausted;
+            }
+            let entry_rel = current_rel.join(&name);
+            let entry_abs = workdir.join(&entry_rel);
+            let file_type =
+                match crate::command::status_io_worker::deadline_dirent_kind(&entry_abs, &dirent) {
+                    Err(()) => {
+                        return ReconcileDirVisibility::Blocked {
+                            path: entry_rel,
+                            reason: IoBlockedReason::IoTimeout,
+                        };
+                    }
+                    Ok(Err(error)) if error.kind() == io::ErrorKind::NotFound => continue,
+                    Ok(Err(error)) => {
+                        return ReconcileDirVisibility::Blocked {
+                            path: entry_rel,
+                            reason: reconcile_io_blocked_reason(&error),
+                        };
+                    }
+                    Ok(Ok(kind)) => kind,
+                };
+            if file_type.is_dir() && !file_type.is_symlink() {
+                if ignore.is_ignored(&entry_abs, true) {
+                    continue;
+                }
+                match crate::command::status_io_worker::deadline_marker_probe(&entry_abs) {
+                    Err(()) => {
+                        return ReconcileDirVisibility::Blocked {
+                            path: entry_rel,
+                            reason: IoBlockedReason::IoTimeout,
+                        };
+                    }
+                    Ok(Err(error)) if error.kind() == io::ErrorKind::NotFound => continue,
+                    Ok(Err(error)) => {
+                        return ReconcileDirVisibility::Blocked {
+                            path: entry_rel,
+                            reason: reconcile_io_blocked_reason(&error),
+                        };
+                    }
+                    Ok(Ok(true)) => continue,
+                    Ok(Ok(false)) => {}
+                }
+                if budget.is_bounded() && pending.len() >= budget.remaining_traversal() {
+                    budget.mark_exhausted();
+                    return ReconcileDirVisibility::BudgetExhausted;
+                }
+                pending.push(entry_rel);
+            } else if (file_type.is_file() || file_type.is_symlink())
+                && !index_paths.contains(&entry_rel)
+                && !ignore.is_ignored(&entry_abs, false)
+            {
+                return ReconcileDirVisibility::HasVisibleFile;
+            }
+        }
+    }
+
+    if hit_any_cap {
+        budget.mark_exhausted();
+        return ReconcileDirVisibility::BudgetExhausted;
+    }
+    ReconcileDirVisibility::Empty
+}
+
+/// Iteratively expand an indexed directory marker (`root_rel`) via the bounded
+/// status I/O worker and `ScanPathBudget`. Any I/O error, deadline timeout, or
+/// traversal/retention budget exhaustion stops traversal and returns
+/// [`ReconcileDirOutcome::Incomplete`] so the caller retains `?? dir/` and
+/// records `io_blocked` instead of hiding untracked content.
+fn collect_untracked_under_indexed_dir_bounded(
+    workdir: &Path,
+    root_rel: &Path,
+    index_paths: &HashSet<PathBuf>,
+    index_ancestors: &HashSet<PathBuf>,
+    budget: &mut status_untracked::ScanPathBudget,
+) -> ReconcileDirOutcome {
+    use crate::command::status_probe::IoBlockedReason;
+
+    if budget.is_exhausted() || (budget.is_bounded() && budget.remaining_traversal() == 0) {
+        budget.mark_exhausted();
+        return ReconcileDirOutcome::Incomplete {
+            blocked: reconcile_io_blocked_event(root_rel, IoBlockedReason::IoError),
+            budget_exhausted: true,
+        };
+    }
+
+    let root_abs = workdir.join(root_rel);
+    match crate::command::status_io_worker::deadline_marker_probe(&root_abs) {
+        Err(()) => {
+            return ReconcileDirOutcome::Incomplete {
+                blocked: reconcile_io_blocked_event(root_rel, IoBlockedReason::IoTimeout),
+                budget_exhausted: false,
+            };
+        }
+        Ok(Err(error)) if error.kind() == io::ErrorKind::NotFound => {
+            return ReconcileDirOutcome::Complete(Vec::new());
+        }
+        Ok(Err(error)) => {
+            return ReconcileDirOutcome::Incomplete {
+                blocked: reconcile_io_blocked_event(root_rel, reconcile_io_blocked_reason(&error)),
+                budget_exhausted: false,
+            };
+        }
+        Ok(Ok(true)) => return ReconcileDirOutcome::RetainMarker,
+        Ok(Ok(false)) => {}
+    }
+
+    let mut out = Vec::new();
+    let mut pending = vec![root_rel.to_path_buf()];
+
+    while let Some(rel_dir) = pending.pop() {
+        let dir_limit = budget.remaining_traversal();
+        if budget.is_bounded() && dir_limit == 0 {
+            budget.mark_exhausted();
+            return ReconcileDirOutcome::Incomplete {
+                blocked: reconcile_io_blocked_event(&rel_dir, IoBlockedReason::IoError),
+                budget_exhausted: true,
+            };
+        }
+        let abs_dir = workdir.join(&rel_dir);
+        let progress = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut listing = match crate::command::status_io_worker::deadline_read_dir(
+            &abs_dir, dir_limit, &progress,
+        ) {
+            Err(()) => {
+                return ReconcileDirOutcome::Incomplete {
+                    blocked: reconcile_io_blocked_event(&rel_dir, IoBlockedReason::IoTimeout),
+                    budget_exhausted: false,
+                };
+            }
+            Ok(Err(error)) if error.kind() == io::ErrorKind::NotFound => continue,
+            Ok(Err(error)) => {
+                return ReconcileDirOutcome::Incomplete {
+                    blocked: reconcile_io_blocked_event(
+                        &rel_dir,
+                        reconcile_io_blocked_reason(&error),
+                    ),
+                    budget_exhausted: false,
+                };
+            }
+            Ok(Ok(listing)) => listing,
+        };
+        if listing.timed_out {
+            return ReconcileDirOutcome::Incomplete {
+                blocked: reconcile_io_blocked_event(&rel_dir, IoBlockedReason::IoTimeout),
+                budget_exhausted: false,
+            };
+        }
+        if let Some((kind, raw_os)) = listing.error_kinds.first().copied() {
+            let source = crate::command::status_io_worker::io_from_wire(kind, raw_os);
+            return ReconcileDirOutcome::Incomplete {
+                blocked: reconcile_io_blocked_event(&rel_dir, reconcile_io_blocked_reason(&source)),
+                budget_exhausted: false,
+            };
+        }
+        if listing.hit_cap {
+            budget.mark_exhausted();
+            return ReconcileDirOutcome::Incomplete {
+                blocked: reconcile_io_blocked_event(&rel_dir, IoBlockedReason::IoError),
+                budget_exhausted: true,
+            };
+        }
+
+        let ignore = match util::directory_ignore_context_bounded(workdir, &abs_dir) {
+            Ok(context) => context,
+            Err(error) => {
+                return ReconcileDirOutcome::Incomplete {
+                    blocked: reconcile_io_blocked_event(
+                        &rel_dir,
+                        reconcile_io_blocked_reason(&error),
+                    ),
+                    budget_exhausted: false,
+                };
+            }
+        };
+
+        listing.entries.sort_by(|a, b| a.name.cmp(&b.name));
+        for dirent in listing.entries {
+            let name = crate::command::status_io_worker::dirent_os(&dirent.name);
+            if name == std::ffi::OsStr::new(util::ROOT_DIR)
+                || name == std::ffi::OsStr::new(util::GIT_DIR)
+            {
+                continue;
+            }
+            if !budget.try_visit() {
+                return ReconcileDirOutcome::Incomplete {
+                    blocked: reconcile_io_blocked_event(&rel_dir, IoBlockedReason::IoError),
+                    budget_exhausted: true,
+                };
+            }
+            let rel = rel_dir.join(&name);
+            let abs = workdir.join(&rel);
+            let file_type =
+                match crate::command::status_io_worker::deadline_dirent_kind(&abs, &dirent) {
+                    Err(()) => {
+                        return ReconcileDirOutcome::Incomplete {
+                            blocked: reconcile_io_blocked_event(&rel, IoBlockedReason::IoTimeout),
+                            budget_exhausted: false,
+                        };
+                    }
+                    Ok(Err(error)) if error.kind() == io::ErrorKind::NotFound => continue,
+                    Ok(Err(error)) => {
+                        return ReconcileDirOutcome::Incomplete {
+                            blocked: reconcile_io_blocked_event(
+                                &rel,
+                                reconcile_io_blocked_reason(&error),
+                            ),
+                            budget_exhausted: false,
+                        };
+                    }
+                    Ok(Ok(kind)) => kind,
+                };
+
+            if file_type.is_dir() && !file_type.is_symlink() {
+                if index_ancestors.contains(&rel) {
+                    match crate::command::status_io_worker::deadline_marker_probe(&abs) {
+                        Err(()) => {
+                            return ReconcileDirOutcome::Incomplete {
+                                blocked: reconcile_io_blocked_event(
+                                    &rel,
+                                    IoBlockedReason::IoTimeout,
+                                ),
+                                budget_exhausted: false,
+                            };
+                        }
+                        Ok(Err(error)) if error.kind() == io::ErrorKind::NotFound => continue,
+                        Ok(Err(error)) => {
+                            return ReconcileDirOutcome::Incomplete {
+                                blocked: reconcile_io_blocked_event(
+                                    &rel,
+                                    reconcile_io_blocked_reason(&error),
+                                ),
+                                budget_exhausted: false,
+                            };
+                        }
+                        Ok(Ok(true)) => {
+                            if !index_paths.contains(&rel) && !ignore.is_ignored(&abs, true) {
+                                if !budget.try_take() {
+                                    return ReconcileDirOutcome::Incomplete {
+                                        blocked: reconcile_io_blocked_event(
+                                            &rel,
+                                            IoBlockedReason::IoError,
+                                        ),
+                                        budget_exhausted: true,
+                                    };
+                                }
+                                out.push(display_dir_marker(&rel));
+                            }
+                            continue;
+                        }
+                        Ok(Ok(false)) => {}
+                    }
+                    if budget.is_bounded() && pending.len() >= budget.remaining_traversal() {
+                        budget.mark_exhausted();
+                        return ReconcileDirOutcome::Incomplete {
+                            blocked: reconcile_io_blocked_event(&rel, IoBlockedReason::IoError),
+                            budget_exhausted: true,
+                        };
+                    }
+                    pending.push(rel);
+                } else {
+                    if index_paths.contains(&rel) || ignore.is_ignored(&abs, true) {
+                        continue;
+                    }
+                    match crate::command::status_io_worker::deadline_marker_probe(&abs) {
+                        Err(()) => {
+                            return ReconcileDirOutcome::Incomplete {
+                                blocked: reconcile_io_blocked_event(
+                                    &rel,
+                                    IoBlockedReason::IoTimeout,
+                                ),
+                                budget_exhausted: false,
+                            };
+                        }
+                        Ok(Err(error)) if error.kind() == io::ErrorKind::NotFound => continue,
+                        Ok(Err(error)) => {
+                            return ReconcileDirOutcome::Incomplete {
+                                blocked: reconcile_io_blocked_event(
+                                    &rel,
+                                    reconcile_io_blocked_reason(&error),
+                                ),
+                                budget_exhausted: false,
+                            };
+                        }
+                        Ok(Ok(true)) => {
+                            if !budget.try_take() {
+                                return ReconcileDirOutcome::Incomplete {
+                                    blocked: reconcile_io_blocked_event(
+                                        &rel,
+                                        IoBlockedReason::IoError,
+                                    ),
+                                    budget_exhausted: true,
+                                };
+                            }
+                            out.push(display_dir_marker(&rel));
+                            continue;
+                        }
+                        Ok(Ok(false)) => {}
+                    }
+                    match unindexed_dir_visibility_bounded(workdir, &rel, index_paths, budget) {
+                        ReconcileDirVisibility::HasVisibleFile => {
+                            if !budget.try_take() {
+                                return ReconcileDirOutcome::Incomplete {
+                                    blocked: reconcile_io_blocked_event(
+                                        &rel,
+                                        IoBlockedReason::IoError,
+                                    ),
+                                    budget_exhausted: true,
+                                };
+                            }
+                            out.push(display_dir_marker(&rel));
+                        }
+                        ReconcileDirVisibility::Empty => {}
+                        ReconcileDirVisibility::Blocked { path, reason } => {
+                            return ReconcileDirOutcome::Incomplete {
+                                blocked: reconcile_io_blocked_event(&path, reason),
+                                budget_exhausted: false,
+                            };
+                        }
+                        ReconcileDirVisibility::BudgetExhausted => {
+                            return ReconcileDirOutcome::Incomplete {
+                                blocked: reconcile_io_blocked_event(&rel, IoBlockedReason::IoError),
+                                budget_exhausted: true,
+                            };
+                        }
+                    }
+                }
+            } else if (file_type.is_file() || file_type.is_symlink())
+                && !index_paths.contains(&rel)
+                && !ignore.is_ignored(&abs, false)
+            {
+                if !budget.try_take() {
+                    return ReconcileDirOutcome::Incomplete {
+                        blocked: reconcile_io_blocked_event(&rel, IoBlockedReason::IoError),
+                        budget_exhausted: true,
+                    };
+                }
+                out.push(util::workdir_to_current(&rel));
+            }
+        }
+    }
+
+    ReconcileDirOutcome::Complete(out)
+}
+
+/// Reconcile untracked directory markers (`dir/`) that contain only unmerged
+/// index entries (stages 1-3) and no genuinely untracked files (MP2-13 / #1007).
+///
+/// `TrackedPaths` builds its descendant table from stage-0 index entries only,
+/// so a directory whose sole index occupants are conflicted unmerged paths
+/// (such as `dir/file-in-the-way` during a D/F merge conflict) gets collapsed
+/// into an untracked `?? dir/` marker. Expand any such marker via the bounded
+/// status I/O worker against the full index (stages 0-3) and ignore rules so
+/// only genuinely untracked files or subdirectories inside it survive. When
+/// traversal cannot complete (I/O error, deadline timeout, or budget
+/// exhaustion), retain the original `?? dir/` marker and record `io_blocked`
+/// so untracked content is never silently hidden.
+fn reconcile_unmerged_untracked_dirs_with_budget(
+    data: &mut StatusData,
+    budget: &mut status_untracked::ScanPathBudget,
+) {
+    if data.unmerged.is_empty() || data.unstaged.new.is_empty() {
+        return;
+    }
+    let Ok(workdir) = util::try_working_dir() else {
+        return;
+    };
+    let Ok(index_path) = path::try_index() else {
+        return;
+    };
+    let Ok(index) = Index::load(&index_path) else {
+        return;
+    };
+
+    let mut unmerged_ancestors: HashSet<PathBuf> = HashSet::new();
+    for entry in &data.unmerged {
+        let workdir_entry = current_to_workdir(&entry.path);
+        let mut cursor = workdir_entry.parent();
+        while let Some(parent) = cursor {
+            if parent.as_os_str().is_empty() {
+                break;
+            }
+            if !unmerged_ancestors.insert(parent.to_path_buf()) {
+                break;
+            }
+            cursor = parent.parent();
+        }
+    }
+    if unmerged_ancestors.is_empty() {
+        return;
+    }
+
+    let strip_dir_marker = |path: &Path| -> Option<PathBuf> {
+        let raw = path.as_os_str().as_encoded_bytes();
+        let trimmed = raw.strip_suffix(b"/")?;
+        if trimmed.is_empty() {
+            return None;
+        }
+        // SAFETY: `trimmed` is a prefix of `raw` split on the ASCII byte `'/'`.
+        let os = unsafe { std::ffi::OsStr::from_encoded_bytes_unchecked(trimmed) };
+        Some(PathBuf::from(os))
+    };
+
+    let workdir_rel_from_marker = |path: &Path| -> Option<PathBuf> {
+        let dir_display = strip_dir_marker(path)?;
+        let workdir_rel = current_to_workdir(&dir_display);
+        if workdir_rel.as_os_str().is_empty()
+            || workdir_rel.is_absolute()
+            || workdir_rel
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return None;
+        }
+        Some(workdir_rel)
+    };
+
+    let needs_reconcile = data.unstaged.new.iter().any(|path| {
+        workdir_rel_from_marker(path).is_some_and(|dir| unmerged_ancestors.contains(&dir))
+    });
+    if !needs_reconcile {
+        return;
+    }
+
+    let _status_io_root = match crate::command::status_io_worker::begin_status_io_root_session() {
+        Ok(guard) => guard,
+        Err(error) => {
+            let reason = reconcile_io_blocked_reason(&error);
+            let mut new_io_blocked = Vec::new();
+            for path in &data.unstaged.new {
+                if let Some(workdir_rel) = workdir_rel_from_marker(path)
+                    && unmerged_ancestors.contains(&workdir_rel)
+                {
+                    new_io_blocked.push(reconcile_io_blocked_event(&workdir_rel, reason));
+                }
+            }
+            record_reconcile_io_blocked(data, new_io_blocked, budget);
+            return;
+        }
+    };
+    let _ignore_walk = util::begin_secure_ignore_walk();
+
+    // Build full index occupancy (stages 0-3) in workdir-relative paths.
+    let mut index_paths: HashSet<PathBuf> = HashSet::new();
+    let mut index_ancestors: HashSet<PathBuf> = HashSet::new();
+    for stage in 0..=3 {
+        for entry in index.tracked_entries(stage) {
+            let rel = crate::utils::index_path::native_path(Path::new(&entry.name));
+            let mut cursor = rel.parent();
+            while let Some(parent) = cursor {
+                if parent.as_os_str().is_empty() {
+                    break;
+                }
+                if !index_ancestors.insert(parent.to_path_buf()) {
+                    break;
+                }
+                cursor = parent.parent();
+            }
+            index_paths.insert(rel);
+        }
+    }
+
+    let mut replaced = Vec::with_capacity(data.unstaged.new.len());
+    let mut new_io_blocked: Vec<crate::command::status_probe::IoBlockedEvent> = Vec::new();
+    for path in data.unstaged.new.drain(..) {
+        if let Some(workdir_rel) = workdir_rel_from_marker(&path)
+            && unmerged_ancestors.contains(&workdir_rel)
+        {
+            // If the base scan already recorded an I/O block on this directory
+            // (or an ancestor/descendant), keep the original `?? dir/` marker
+            // without repeating a potentially slow/hanging probe.
+            let already_blocked = data.io_blocked.iter().any(|event| {
+                event.path == workdir_rel
+                    || event.path.starts_with(&workdir_rel)
+                    || workdir_rel.starts_with(&event.path)
+            });
+            if already_blocked {
+                replaced.push(path);
+                continue;
+            }
+            match collect_untracked_under_indexed_dir_bounded(
+                &workdir,
+                &workdir_rel,
+                &index_paths,
+                &index_ancestors,
+                budget,
+            ) {
+                ReconcileDirOutcome::Complete(entries) => {
+                    replaced.extend(entries);
+                }
+                ReconcileDirOutcome::RetainMarker => {
+                    replaced.push(path);
+                }
+                ReconcileDirOutcome::Incomplete {
+                    blocked,
+                    budget_exhausted,
+                } => {
+                    if budget_exhausted {
+                        budget.mark_exhausted();
+                    }
+                    replaced.push(path);
+                    new_io_blocked.push(blocked);
+                }
+            }
+            continue;
+        }
+        replaced.push(path);
+    }
+    replaced.sort_by_key(|path| raw_path_sort_key(path));
+    replaced.dedup();
+    data.unstaged.new = replaced;
+    record_reconcile_io_blocked(data, new_io_blocked, budget);
+}
+
+fn record_reconcile_io_blocked(
+    data: &mut StatusData,
+    new_io_blocked: Vec<crate::command::status_probe::IoBlockedEvent>,
+    budget: &status_untracked::ScanPathBudget,
+) {
+    if !new_io_blocked.is_empty() {
+        data.base_scan_blocked = true;
+        data.io_blocked.extend(new_io_blocked);
+        data.io_blocked
+            .sort_by_key(|event| raw_path_sort_key(&event.path));
+        collapse_io_blocked_by_path(&mut data.io_blocked);
+        for event in &data.io_blocked {
+            let (reason, code) = io_blocked_reason_and_code(event.reason);
+            data.warnings.push(StatusWarning {
+                code,
+                message: format!(
+                    "cannot inspect '{}': {reason}",
+                    quote_pathname(&event.path, data.quote_path)
+                ),
+                source: code.source(),
+            });
+        }
+        let mut seen: HashSet<(StatusWarningCode, StatusWarningSource, String)> = HashSet::new();
+        data.warnings
+            .retain(|warning| seen.insert((warning.code, warning.source, warning.message.clone())));
+    } else if budget.is_exhausted() {
+        data.base_scan_blocked = true;
+    }
+}
+
+/// Reconcile `ENOTDIR` (`NotADirectory`) `io_blocked` events caused by a
+/// tracked directory being replaced by a regular file in the working tree
+/// (`CSR-13`, #714), then reconcile collapsed unmerged directory markers.
+///
+/// When `dir/file` is tracked in the index and the user replaces directory
+/// `dir/` with a regular file `dir`, `lstat("dir/file")` fails with `ENOTDIR`.
+/// That is not an unreadable-worktree I/O error: `dir/file` is absent from the
+/// working tree (` D dir/file`) while `dir` appears as an untracked file
+/// (`?? dir`). Reconciling here keeps `status` aligned with Git without
+/// relaxing fail-closed handling for genuine permission/timeout/I/O failures.
+fn reconcile_df_replaced_blocked_paths(data: &mut StatusData) {
+    let mut budget = status_untracked::ScanPathBudget::unbounded();
+    reconcile_df_replaced_blocked_paths_with_budget(data, &mut budget);
+}
+
+fn reconcile_df_replaced_blocked_paths_with_budget(
+    data: &mut StatusData,
+    budget: &mut status_untracked::ScanPathBudget,
+) {
+    reconcile_enotdir_replaced_blocked_paths(data, budget);
+    reconcile_unmerged_untracked_dirs_with_budget(data, budget);
+    filter_assume_valid_worktree_changes(data);
+}
+
+/// Suppress unstaged worktree changes for stage-0 index entries marked
+/// assume-unchanged (`CE_VALID`), matching Git `diff-files` / `status`
+/// semantics (PLM-05 / GAW-09). Staged (`HEAD` vs index) differences remain
+/// visible.
+fn filter_assume_valid_worktree_changes(data: &mut StatusData) {
+    let Ok(index_path) = path::try_index() else {
+        return;
+    };
+    let Ok(index) = Index::load(&index_path) else {
+        return;
+    };
+    let assume_valid_workdir: HashSet<PathBuf> = index
+        .tracked_entries(0)
+        .into_iter()
+        .filter(|entry| entry.flags.assume_valid)
+        .map(|entry| crate::utils::index_path::native_path(Path::new(&entry.name)))
+        .collect();
+    if assume_valid_workdir.is_empty() {
+        return;
+    }
+    let assume_valid_display: HashSet<PathBuf> = assume_valid_workdir
+        .iter()
+        .map(util::workdir_to_current)
+        .collect();
+
+    data.unstaged
+        .modified
+        .retain(|p| !assume_valid_display.contains(p));
+    data.unstaged
+        .deleted
+        .retain(|p| !assume_valid_display.contains(p));
+    data.intent_to_add
+        .retain(|p| !assume_valid_display.contains(p));
+    data.mode_fix_candidates
+        .retain(|p| !assume_valid_workdir.contains(p));
+
+    let mut dropped_warnings: HashSet<(StatusWarningCode, String)> = HashSet::new();
+    data.io_blocked.retain(|event| {
+        if assume_valid_workdir.contains(&event.path) {
+            let (reason, code) = io_blocked_reason_and_code(event.reason);
+            dropped_warnings.insert((
+                code,
+                format!(
+                    "cannot inspect '{}': {reason}",
+                    quote_pathname(&event.path, data.quote_path),
+                ),
+            ));
+            false
+        } else {
+            true
+        }
+    });
+    if !dropped_warnings.is_empty() {
+        data.warnings
+            .retain(|warning| !dropped_warnings.contains(&(warning.code, warning.message.clone())));
+    }
+}
+
+fn reconcile_enotdir_replaced_blocked_paths(
+    data: &mut StatusData,
+    budget: &status_untracked::ScanPathBudget,
+) {
+    if data.io_blocked.is_empty() {
+        return;
+    }
+    let Ok(workdir) = util::try_working_dir() else {
+        return;
+    };
+    let Ok(index_path) = path::try_index() else {
+        return;
+    };
+    let Ok(index) = Index::load(&index_path) else {
+        return;
+    };
+
+    let mut reconciled_warnings: HashSet<String> = HashSet::new();
+    let mut reconciled_any = false;
+    let mut kept_blocked = Vec::with_capacity(data.io_blocked.len());
+    for event in data.io_blocked.drain(..) {
+        if event.reason == crate::command::status_probe::IoBlockedReason::IoError
+            && is_df_replaced_by_non_dir(&workdir, &event.path)
+        {
+            reconciled_any = true;
+            reconciled_warnings.insert(format!(
+                "cannot inspect '{}': io_error",
+                quote_pathname(&event.path, data.quote_path)
+            ));
+            let path_key = util::path_to_string(&event.path);
+            if let Some(entry) = index.get(&path_key, 0)
+                && !entry.flags.skip_worktree
+                && !entry.flags.assume_valid
+                && entry.mode & 0o170000 != 0o160000
+            {
+                let display_path = util::workdir_to_current(&event.path);
+                if !data.unstaged.deleted.contains(&display_path) {
+                    data.unstaged.deleted.push(display_path);
+                }
+            }
+        } else {
+            kept_blocked.push(event);
+        }
+    }
+    data.io_blocked = kept_blocked;
+
+    if !reconciled_any {
+        return;
+    }
+
+    data.unstaged.deleted.sort();
+    data.warnings.retain(|warning| {
+        !(warning.code == StatusWarningCode::WorktreeReadFailed
+            && reconciled_warnings.contains(&warning.message))
+    });
+
+    if data.io_blocked.is_empty() {
+        let has_budget_warning = data
+            .warnings
+            .iter()
+            .any(|warning| warning.code == StatusWarningCode::WorktreeBudgetExceeded);
+        if !has_budget_warning && !budget.is_exhausted() {
+            data.base_scan_blocked = false;
+        }
+        data.rename_scan_blocked = data.warnings.iter().any(|warning| {
+            matches!(
+                warning.source,
+                StatusWarningSource::Worktree | StatusWarningSource::Metadata
+            ) && !warning.message.starts_with("cannot inspect '")
+                && warning.code != StatusWarningCode::UpstreamCountsUnavailable
+        });
+    }
+}
+
+fn is_df_replaced_by_non_dir(workdir: &Path, rel: &Path) -> bool {
+    let abs = workdir.join(rel);
+    let is_enotdir = matches!(
+        std::fs::symlink_metadata(&abs),
+        Err(err) if err.kind() == std::io::ErrorKind::NotADirectory
+    );
+    if !is_enotdir {
+        return false;
+    }
+    let mut cursor = workdir.to_path_buf();
+    let mut components = rel.components().peekable();
+    while let Some(comp) = components.next() {
+        if components.peek().is_none() {
+            break;
+        }
+        let std::path::Component::Normal(part) = comp else {
+            return false;
+        };
+        cursor.push(part);
+        match std::fs::symlink_metadata(&cursor) {
+            Ok(meta) if !meta.is_dir() && !meta.file_type().is_symlink() => return true,
+            Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => continue,
+            _ => return false,
+        }
+    }
+    false
 }
 
 fn fail_closed_on_io_blocked(data: &StatusData, output: &OutputConfig) -> CliResult<()> {
@@ -874,6 +2114,31 @@ async fn resolve_upstream_info(
     }))
 }
 
+/// Resolve and render the human-readable upstream tracking status block
+/// (sharing the exact wording used by `libra status`) for `branch_name` at
+/// `local_commit`. Returns `None` when the branch has no upstream or when
+/// tracking metadata cannot be resolved, so callers like `checkout` degrade
+/// gracefully without aborting branch switches (CSR-08 / CSR-28).
+pub(crate) async fn format_branch_tracking_status(
+    branch_name: &str,
+    local_commit: Option<&ObjectHash>,
+) -> Option<String> {
+    let mut warnings = Vec::new();
+    let upstream = resolve_upstream_info(
+        &Head::Branch(branch_name.to_string()),
+        local_commit,
+        &mut warnings,
+    )
+    .await
+    .ok()??;
+    let mut buffer = Vec::new();
+    output::render_upstream_human(&upstream, true, &mut buffer).ok()?;
+    if buffer.is_empty() {
+        return None;
+    }
+    String::from_utf8(buffer).ok()
+}
+
 /// Count how far `local` and `upstream` have diverged for the tracking segment
 /// of `status` and `branch -vv`, as `(ahead, behind)`.
 ///
@@ -899,24 +2164,19 @@ pub(crate) fn upstream_ahead_behind(
 // Bare repository detection
 // ---------------------------------------------------------------------------
 
-/// Shared-parser `core.bare` read (all git boolean spellings). FAILS CLOSED:
-/// an unparseable value or a config read failure refuses status rather than
-/// silently proceeding into worktree-status collection on a bare repository.
+/// Shared effective bare-repository classification (`GIC-17` / `GIC-14`).
+/// FAILS CLOSED on unparseable `core.bare` or config read failure, and honors
+/// `--work-tree` / `GIT_WORK_TREE` over global `--bare` and `core.bare=true`.
 async fn is_bare_repository() -> CliResult<bool> {
-    match ConfigKv::get("core.bare").await {
-        Ok(Some(entry)) => crate::internal::config::parse_git_bool(&entry.value).ok_or_else(|| {
-            CliError::fatal(format!(
-                "invalid core.bare value '{}': expected true/false/yes/no/on/off/1/0",
-                entry.value
-            ))
-            .with_stable_code(StableErrorCode::CliInvalidArguments)
-        }),
-        Ok(None) => Ok(false),
-        Err(error) => Err(CliError::fatal(format!(
-            "cannot read core.bare to classify this repository: {error}"
-        ))
-        .with_stable_code(StableErrorCode::IoReadFailed)),
-    }
+    util::is_effective_bare_repository()
+        .await
+        .map_err(|error| match error {
+            util::BareClassificationError::InvalidCoreBare(_) => CliError::fatal(error.to_string())
+                .with_stable_code(StableErrorCode::CliInvalidArguments),
+            util::BareClassificationError::ReadFailed(_) => {
+                CliError::fatal(error.to_string()).with_stable_code(StableErrorCode::IoReadFailed)
+            }
+        })
 }
 
 // ---------------------------------------------------------------------------
@@ -999,6 +2259,32 @@ pub async fn is_clean() -> bool {
     staged.is_empty() && unstaged.is_empty()
 }
 
+/// Use the canonical status scan as the clean-worktree decision.
+///
+/// This is intentionally separate from [`is_clean`], whose legacy helpers are
+/// used by history-mutating commands. `lfs unlock` must agree with the user's
+/// `libra status` view, including stat-only changes that the canonical scan
+/// refreshes as clean.
+pub async fn is_clean_from_status_scan() -> bool {
+    let mut args = StatusArgs::default();
+    let extras = match apply_status_config_defaults(&mut args).await {
+        Ok(extras) => extras,
+        Err(err) => {
+            tracing::error!("failed to resolve status config for clean check: {err}");
+            return false;
+        }
+    };
+    let mut data = match collect_status_data(&args, extras, &InvocationWarningCtx::empty()).await {
+        Ok(data) => data,
+        Err(err) => {
+            tracing::error!("failed to collect status for clean check: {err}");
+            return false;
+        }
+    };
+    reconcile_df_replaced_blocked_paths(&mut data);
+    !data.is_dirty()
+}
+
 // ---------------------------------------------------------------------------
 // Status computation (public API preserved)
 // ---------------------------------------------------------------------------
@@ -1017,10 +2303,7 @@ pub async fn changes_to_be_committed() -> Changes {
     }
 }
 
-#[derive(Debug)]
-pub(crate) struct HeadTreeSnapshot {
-    pub(crate) items: Vec<(PathBuf, ObjectHash, TreeItemMode)>,
-}
+pub(crate) use libra_core::internal::status_types::HeadTreeSnapshot;
 
 pub(crate) fn load_head_tree_snapshot(
     head_oid: &ObjectHash,
@@ -1083,25 +2366,38 @@ pub(crate) fn changes_to_be_committed_with_head(
     index: &Index,
     head_tree: Option<&HeadTreeSnapshot>,
 ) -> Changes {
+    let mut budget = status_untracked::ScanPathBudget::unbounded();
+    changes_to_be_committed_with_head_bounded(index, head_tree, &mut budget)
+}
+
+/// Bounded variant of [`changes_to_be_committed_with_head`] (`MC-33`): charges
+/// `budget` while collecting staged additions/modifications/deletions so peak
+/// memory stays bounded by `budget` instead of materializing all staged paths
+/// before truncating.
+pub(crate) fn changes_to_be_committed_with_head_bounded(
+    index: &Index,
+    head_tree: Option<&HeadTreeSnapshot>,
+    budget: &mut status_untracked::ScanPathBudget,
+) -> Changes {
     let mut changes = Changes::default();
     // WT-06/WT-07 (ADR-WT-05): an intent-to-add entry is an empty-blob
     // PLACEHOLDER for a new file, not staged content. Git never reports it as
     // `A ` and never writes it into a tree; excluding it here is the single
     // staged-side rule every consumer (status, commit, rm) shares.
-    let intent_to_add: HashSet<PathBuf> = index
-        .tracked_entries(0)
-        .into_iter()
-        .filter(|entry| entry.flags.intent_to_add)
-        .map(|entry| PathBuf::from(&entry.name))
-        .collect();
-    let tracked_files: Vec<PathBuf> = index
-        .tracked_files()
-        .into_iter()
-        .filter(|path| !intent_to_add.contains(path))
-        .collect();
-
     let Some(head_tree) = head_tree else {
-        changes.new = tracked_files;
+        for entry in index.tracked_entries(0) {
+            if entry.flags.intent_to_add {
+                continue;
+            }
+            if !budget.try_take() {
+                break;
+            }
+            changes
+                .new
+                .push(crate::utils::index_path::native_path(Path::new(
+                    &entry.name,
+                )));
+        }
         return changes;
     };
     let tree_files = &head_tree.items;
@@ -1109,36 +2405,60 @@ pub(crate) fn changes_to_be_committed_with_head(
     for (item_path, item_hash, item_mode) in tree_files.iter() {
         // §B.6.1: a tree path that is not valid UTF-8 cannot match an index
         // key, so it is skipped rather than made fatal.
-        let Some(item_str) = item_path.to_str() else {
+        let Some(item_str) = crate::utils::index_path::key_from_path(item_path) else {
             continue;
         };
         // WT-06 (t2203:18): Git treats an intent-to-add placeholder as ABSENT
         // on the index side. If HEAD has the path, that is a staged DELETION
         // (`D` in column 1) even though stage 0 holds the empty blob; the
         // worktree side then supplies the `A` (`DA` when the file exists).
-        if intent_to_add.contains(item_path) {
-            changes.deleted.push(item_path.clone());
-        } else if index.tracked(item_str, 0) {
-            // A staged change is either a content change (blob hash differs) OR a
-            // mode change (e.g. `add --chmod=+x`): the index records 100755 while
-            // the HEAD tree still has 100644, with the same blob.
-            let content_changed = !index.verify_hash(item_str, 0, item_hash);
-            let mode_changed = index
-                .get(item_str, 0)
-                .is_some_and(|entry| index_mode_to_tree_item_mode(entry.mode) != *item_mode);
-            if content_changed || mode_changed {
-                changes.modified.push(item_path.clone());
+        match index.get(item_str.as_str(), 0) {
+            Some(entry) if entry.flags.intent_to_add => {
+                if !budget.try_take() {
+                    return changes;
+                }
+                changes.deleted.push(item_path.clone());
             }
-        } else {
-            changes.deleted.push(item_path.clone());
+            Some(entry) => {
+                // A staged change is either a content change (blob hash differs) OR a
+                // mode change (e.g. `add --chmod=+x`): the index records 100755 while
+                // the HEAD tree still has 100644, with the same blob.
+                let content_changed = &entry.hash != item_hash;
+                let mode_changed = index_mode_to_tree_item_mode(entry.mode) != *item_mode;
+                if content_changed || mode_changed {
+                    if !budget.try_take() {
+                        return changes;
+                    }
+                    changes.modified.push(item_path.clone());
+                }
+            }
+            None => {
+                if !budget.try_take() {
+                    return changes;
+                }
+                changes.deleted.push(item_path.clone());
+            }
         }
     }
-    let tree_files_set: HashSet<PathBuf> =
-        tree_files.iter().map(|(path, _, _)| path.clone()).collect();
-    changes.new = tracked_files
-        .into_iter()
-        .filter(|path| !tree_files_set.contains(path))
+    let tree_files_set: HashSet<String> = tree_files
+        .iter()
+        .filter_map(|(path, _, _)| crate::utils::index_path::key_from_path(path))
         .collect();
+    for entry in index.tracked_entries(0) {
+        if entry.flags.intent_to_add {
+            continue;
+        }
+        let path = Path::new(&entry.name);
+        let key = crate::utils::index_path::normalize(&entry.name);
+        if !tree_files_set.contains(key.as_ref()) {
+            if !budget.try_take() {
+                break;
+            }
+            changes
+                .new
+                .push(crate::utils::index_path::native_path(path));
+        }
+    }
 
     changes
 }
@@ -1161,14 +2481,11 @@ fn changes_to_be_staged_with_policy_and_ignore_case(
     ignore_case: bool,
 ) -> Result<Changes, StatusError> {
     let workdir = util::try_working_dir().map_err(|source| StatusError::Workdir { source })?;
-    let index_path = path::try_index().map_err(|source| StatusError::Workdir { source })?;
-    let index = Index::load(&index_path).map_err(|source| StatusError::IndexLoad {
-        path: index_path.clone(),
-        source,
-    })?;
-    let (mut visible, ignored) = changes_to_be_staged_split_with_index(
+    let snapshot = load_status_index_snapshot()?;
+    let (mut visible, ignored) = changes_to_be_staged_split_with_index_mtime(
         &workdir,
-        &index,
+        &snapshot.index,
+        snapshot.mtime,
         ignore_case,
         default_core_file_mode(),
     )?;
@@ -1204,25 +2521,28 @@ pub(crate) fn changes_to_be_staged_split_safe_with_ignore_case_and_file_mode(
     file_mode: bool,
 ) -> Result<(Changes, Changes), StatusError> {
     let workdir = util::try_working_dir().map_err(|source| StatusError::Workdir { source })?;
-    let index_path = path::try_index().map_err(|source| StatusError::Workdir { source })?;
-    let index = Index::load(&index_path).map_err(|source| StatusError::IndexLoad {
-        path: index_path.clone(),
-        source,
-    })?;
-    changes_to_be_staged_split_with_index(&workdir, &index, ignore_case, file_mode)
+    let snapshot = load_status_index_snapshot()?;
+    changes_to_be_staged_split_with_index_mtime(
+        &workdir,
+        &snapshot.index,
+        snapshot.mtime,
+        ignore_case,
+        file_mode,
+    )
 }
 
 /// `changes_to_be_staged` with an explicit `core.fileMode` value (FM-04).
 pub fn changes_to_be_staged_with_file_mode(file_mode: bool) -> Result<Changes, StatusError> {
     let workdir = util::try_working_dir().map_err(|source| StatusError::Workdir { source })?;
     let ignore_case = effective_ignore_case_for_workdir(&workdir)?;
-    let index_path = path::try_index().map_err(|source| StatusError::Workdir { source })?;
-    let index = Index::load(&index_path).map_err(|source| StatusError::IndexLoad {
-        path: index_path.clone(),
-        source,
-    })?;
-    let (visible, _) =
-        changes_to_be_staged_split_with_index(&workdir, &index, ignore_case, file_mode)?;
+    let snapshot = load_status_index_snapshot()?;
+    let (visible, _) = changes_to_be_staged_split_with_index_mtime(
+        &workdir,
+        &snapshot.index,
+        snapshot.mtime,
+        ignore_case,
+        file_mode,
+    )?;
     Ok(visible)
 }
 
@@ -1298,23 +2618,30 @@ pub(crate) fn changes_to_be_staged_split_force_with_ignore_case_and_file_mode(
     file_mode: bool,
 ) -> Result<(Changes, Changes), StatusError> {
     let workdir = util::try_working_dir().map_err(|source| StatusError::Workdir { source })?;
-    let index_path = path::try_index().map_err(|source| StatusError::Workdir { source })?;
-    let index = Index::load(&index_path).map_err(|source| StatusError::IndexLoad {
-        path: index_path.clone(),
-        source,
-    })?;
-    changes_to_be_staged_split_force_with_index(&workdir, &index, ignore_case, file_mode)
+    let snapshot = load_status_index_snapshot()?;
+    changes_to_be_staged_split_force_with_index(
+        &workdir,
+        &snapshot.index,
+        snapshot.mtime,
+        ignore_case,
+        file_mode,
+    )
 }
 
 fn changes_to_be_staged_split_force_with_index(
     workdir: &PathBuf,
     index: &Index,
+    index_file_mtime: Option<std::time::SystemTime>,
     ignore_case: bool,
     file_mode: bool,
 ) -> Result<(Changes, Changes), StatusError> {
     let mut visible = Changes::default();
     let mut ignored = Changes::default();
-    let tracked_files = index.tracked_files();
+    let tracked_files: Vec<PathBuf> = index
+        .tracked_files()
+        .into_iter()
+        .map(|path| crate::utils::index_path::native_path(&path))
+        .collect();
     let tracked_fold = tracked_files_by_fold(&tracked_files, ignore_case);
     let conversion = crate::command::status_io_worker::ConversionScan::new(workdir, index)
         .map_err(|source| StatusError::FileHash {
@@ -1328,19 +2655,26 @@ fn changes_to_be_staged_split_force_with_index(
                 path: workdir.clone(),
                 source,
             })?;
-    let index_file_mtime = path::try_index()
-        .ok()
-        .and_then(|path| std::fs::metadata(path).ok())
-        .and_then(|stat| stat.modified().ok());
     for file in tracked_files.iter() {
         // §B.6.1: skip the keyed comparisons for an undecodable name rather
         // than failing the whole status (see `collect_tracked_worktree_changes`).
-        let Some(file_str) = file.to_str() else {
+        let Some(file_key) = crate::utils::index_path::key_from_path(file) else {
             continue;
         };
+        let file_str = file_key.as_str();
+        let stage0_entry = index.get(file_str, 0);
+        // Git's `has_symlink_leading_path`: a tracked path (including a nested
+        // gitlink) with any symlink among its leading components is absent in
+        // the worktree and must never be traversed through the symlink.
+        if crate::command::status_untracked::tracked_path_has_symlink_leading_component(
+            workdir, file,
+        ) {
+            visible.deleted.push(file.clone());
+            continue;
+        }
         // Gitlinks have no working-tree blob to compare (see
         // `changes_to_be_staged_split_with_index`).
-        if is_gitlink_index_entry(index, file_str) {
+        if stage0_entry.is_some_and(|entry| entry.mode == 0o160000) {
             match workdir.join(file).symlink_metadata() {
                 Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
                     continue;
@@ -1373,40 +2707,43 @@ fn changes_to_be_staged_split_force_with_index(
                 let mode_only_change = file_mode
                     && metadata.is_file()
                     && !metadata.file_type().is_symlink()
-                    && index.get(file_str, 0).is_some_and(|entry| {
+                    && stage0_entry.is_some_and(|entry| {
                         entry.mode & 0o100000 == 0o100000
                             && (entry.mode & 0o111 != 0) != worktree_exec_bit(&metadata)
                     });
-                let type_change = index.get(file_str, 0).is_some_and(|entry| {
+                let type_change = stage0_entry.is_some_and(|entry| {
                     (entry.mode & 0o170000 == 0o120000) != metadata.file_type().is_symlink()
                         || metadata.is_dir()
                 });
                 if mode_only_change || type_change {
                     visible.modified.push(file.clone());
-                } else if !policy_valid
-                    || crate::command::status_untracked::index_stat_differs(
-                        index,
-                        file_str,
-                        &crate::command::status_io_worker::CapturedStat::from_raw_lstat(
-                            &crate::utils::beneath::RawLstat::from_metadata(&metadata).map_err(
-                                |source| StatusError::FileHash {
-                                    path: file_abs.clone(),
-                                    source,
-                                },
-                            )?,
-                        ),
-                        index_file_mtime,
-                    )
-                {
-                    let file_hash =
-                        conversion
-                            .hash(&file_abs)
-                            .map_err(|source| StatusError::FileHash {
+                } else {
+                    let captured = crate::command::status_io_worker::CapturedStat::from_raw_lstat(
+                        &crate::utils::beneath::RawLstat::from_metadata(&metadata).map_err(
+                            |source| StatusError::FileHash {
                                 path: file_abs.clone(),
                                 source,
-                            })?;
-                    if !index.verify_hash(file_str, 0, &file_hash) {
-                        visible.modified.push(file.clone());
+                            },
+                        )?,
+                    );
+                    let stat_differs = stage0_entry.is_none_or(|entry| {
+                        crate::command::status_untracked::entry_stat_differs(
+                            entry,
+                            &captured,
+                            index_file_mtime,
+                        )
+                    });
+                    if !policy_valid || stat_differs {
+                        let file_hash =
+                            conversion
+                                .hash(&file_abs)
+                                .map_err(|source| StatusError::FileHash {
+                                    path: file_abs.clone(),
+                                    source,
+                                })?;
+                        if stage0_entry.is_none_or(|entry| entry.hash != file_hash) {
+                            visible.modified.push(file.clone());
+                        }
                     }
                 }
             }
@@ -1460,184 +2797,16 @@ fn changes_to_be_staged_split_force_with_index(
     Ok((visible, ignored))
 }
 
-/// A worktree entry's identity, metadata and content observed during status
-/// scanning.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct WorktreeStamp {
-    pub identity: crate::utils::beneath::EntryIdentity,
-    pub stat: crate::utils::beneath::RawLstat,
-    /// The content digest in the write-fence row format, or `None` when the
-    /// path carries no content (a directory) or its content could not be read
-    /// within the fence's bounds.
-    pub digest: Option<String>,
-    /// The bytes the content digest covers, for the fence's byte budget.
-    pub bytes: u64,
-}
-
-/// What the status scan observed for one path.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ObservedPath {
-    /// The path does not exist at the scan.
-    Absent,
-    /// The path was read, with its identity, metadata and content digest.
-    Observed(WorktreeStamp),
-    /// The path changed while the scan read it, so the scan cannot describe
-    /// it. The observation is never repaired afterwards.
-    Unstable,
-}
-
-/// Per-path observation of one status scan.
-pub(crate) type WorktreeStamps = HashMap<PathBuf, ObservedPath>;
+#[cfg(test)]
+use libra_core::internal::status_types::worktree_content_digest;
+pub(crate) use libra_core::internal::status_types::{
+    ObservedPath, WorktreeStamp, WorktreeStamps, capture_worktree_entry, capture_worktree_stamp,
+};
 
 /// A fence covers at most 32 MiB of changed content. Status may capture the
 /// same path at admission, during classification, and after classification,
 /// so allow at most three times that amount of bounded capture work.
 const STATUS_CHANGED_CAPTURE_BUDGET: u64 = 96 * 1024 * 1024;
-
-/// The digest of one worktree path in the write-fence row format.
-///
-/// The bridge's write fence uses the same format, so a fence built from a
-/// status observation and a fence recomputed from the current worktree are
-/// directly comparable.
-pub(crate) fn worktree_content_digest(
-    root: &std::fs::File,
-    relative: &Path,
-    remaining: &mut u64,
-) -> io::Result<(String, u64)> {
-    use std::io::Read;
-    const MAX_BYTES: u64 = 16 * 1024 * 1024;
-    let metadata = match crate::utils::beneath::lstat_beneath(root, relative) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(("missing".into(), 0)),
-        Err(error) => return Err(error),
-    };
-    let mode = metadata.mode;
-    if metadata.is_symlink {
-        let (target, first_read) =
-            crate::utils::beneath::read_symlink_beneath_counted(root, relative);
-        // The bytes that were read are charged on every outcome, also when
-        // the read exceeded the budget: an unbounded read must not be free.
-        // The write-side recheck reads the target twice (before and after the
-        // identity checks) and charges both reads, so the status capture
-        // charges the same amount: a fence the status publishes must be
-        // consumable by the write that recomputes it.
-        // A successful read is charged twice, matching the write-side recheck
-        // that reads the link before and after its identity checks. A failed
-        // read charges only what it actually read.
-        let read = if target.is_ok() {
-            first_read.saturating_mul(2)
-        } else {
-            first_read
-        };
-        let over_budget = read > *remaining;
-        *remaining = remaining.saturating_sub(read);
-        if over_budget {
-            return Err(io::Error::other("worktree content budget exceeded"));
-        }
-        let target = target?;
-        return Ok((format!("symlink:{mode}:{}", sha256_hex(&target)), read));
-    }
-    if !metadata.is_file || metadata.len > MAX_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "unsupported or oversized worktree path",
-        ));
-    }
-    let file = crate::utils::beneath::open_file_beneath_nonblocking(root, relative)?;
-    let available = MAX_BYTES.min(*remaining);
-    let mut bytes = Vec::new();
-    let read_result = (&file).take(available + 1).read_to_end(&mut bytes);
-    // The bytes that were read are charged on every outcome, also when the
-    // read exceeded the budget or failed after a partial read.
-    *remaining = remaining.saturating_sub(bytes.len() as u64);
-    read_result.map_err(|error| io::Error::other(error.to_string()))?;
-    if bytes.len() as u64 > available {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "oversized worktree path",
-        ));
-    }
-    Ok((
-        format!("file:{mode}:{}", sha256_hex(&bytes)),
-        bytes.len() as u64,
-    ))
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    use sha2::{Digest, Sha256};
-    hex::encode(Sha256::digest(bytes))
-}
-
-/// Capture one entry without following links, and verify its identity did not
-/// change while the metadata was read.
-pub(crate) fn capture_worktree_stamp(
-    root: &std::fs::File,
-    path: &Path,
-    remaining: &mut u64,
-) -> io::Result<Option<WorktreeStamp>> {
-    #[cfg(all(feature = "test-bridge-hooks", debug_assertions))]
-    if forced_path_matches(&FORCED_CAPTURE_FAILURE, path) {
-        return Err(io::Error::other("injected capture failure"));
-    }
-    let Some((identity, stat)) = capture_worktree_entry(root, path)? else {
-        return Ok(None);
-    };
-    let mut bytes = 0u64;
-    let digest = if stat.is_dir {
-        None
-    } else {
-        match worktree_content_digest(root, path, remaining) {
-            Ok((digest, charged)) => {
-                bytes = charged;
-                Some(digest)
-            }
-            // A path whose content is outside the fence's bounds does not
-            // become a fence row; the observation is simply not fenceable.
-            Err(_) => None,
-        }
-    };
-    Ok(Some(WorktreeStamp {
-        identity,
-        stat,
-        digest,
-        bytes,
-    }))
-}
-
-/// Capture one entry's identity and metadata without reading its content.
-pub(crate) fn capture_worktree_entry(
-    root: &std::fs::File,
-    path: &Path,
-) -> io::Result<
-    Option<(
-        crate::utils::beneath::EntryIdentity,
-        crate::utils::beneath::RawLstat,
-    )>,
-> {
-    #[cfg(all(feature = "test-bridge-hooks", debug_assertions))]
-    if forced_path_matches(&FORCED_ENTRY_FAILURE, path) {
-        return Err(io::Error::other("injected metadata capture failure"));
-    }
-    // The seam makes the path vanish between the two identity reads.
-    #[cfg(all(feature = "test-bridge-hooks", debug_assertions))]
-    if forced_path_matches(&FORCED_VANISHING_PATH, path) {
-        return Ok(None);
-    }
-    let identity_before = match crate::utils::beneath::entry_identity_beneath(root, path) {
-        Ok(identity) => identity,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error),
-    };
-    let stat = crate::utils::beneath::lstat_beneath(root, path)?;
-    let identity_after = crate::utils::beneath::entry_identity_beneath(root, path)?;
-    if identity_before != identity_after {
-        return Err(io::Error::new(
-            io::ErrorKind::Interrupted,
-            "worktree entry changed while status captured its identity",
-        ));
-    }
-    Ok(Some((identity_before, stat)))
-}
 
 /// Capture the observation of one changed path: its identity, metadata and
 /// content digest, all taken while the scan classified it.
@@ -1658,7 +2827,7 @@ fn capture_changed_stamp(
     // The recapture seam fires on the tracked or untracked capture, so the
     // staged capture of the same path still succeeds.
     #[cfg(all(feature = "test-bridge-hooks", debug_assertions))]
-    if forced_path_matches(&FORCED_RECAPTURE_FAILURE, path) {
+    if libra_core::internal::bridge_test_seams::take_forced_recapture_failure(path) {
         stamps.insert(path.to_path_buf(), ObservedPath::Unstable);
         return None;
     }
@@ -1733,228 +2902,19 @@ fn verify_changed_stamp(
     }
 }
 
-/// Test seam: rewrite a path between the classification read and the
-/// verification of its observation.
-///
-/// The seam exists so a test can prove that a path which changed while the
-/// scan classified it cannot enter the fence. It is not used by the protocol.
+use libra_core::internal::bridge_test_seams::{
+    recreate_staged_absence_before_untracked_walk, remove_after_staged_capture,
+    rewrite_after_second_classification_hash, rewrite_in_classification_window,
+};
 #[cfg(all(feature = "test-bridge-hooks", debug_assertions))]
-static CLASSIFICATION_WINDOW_REWRITE: std::sync::Mutex<Option<PathBuf>> =
-    std::sync::Mutex::new(None);
-
-/// Test seam: rewrite a path between the classification read and the
-/// verification of its observation.
-#[cfg(all(feature = "test-bridge-hooks", debug_assertions))]
-pub fn set_classification_window_rewrite_for_test(path: Option<PathBuf>) {
-    *CLASSIFICATION_WINDOW_REWRITE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = path;
-}
-
-/// Test seam: replace a path with a directory between the classification read
-/// and the verification.
-#[cfg(all(feature = "test-bridge-hooks", debug_assertions))]
-static CLASSIFICATION_WINDOW_DIRECTORY: std::sync::Mutex<Option<PathBuf>> =
-    std::sync::Mutex::new(None);
-
-/// Test seam: replace a path with a directory between the classification read
-/// and the verification.
-#[cfg(all(feature = "test-bridge-hooks", debug_assertions))]
-pub fn set_classification_window_directory_for_test(path: Option<PathBuf>) {
-    *CLASSIFICATION_WINDOW_DIRECTORY
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = path;
-}
-
-/// Rewrite a path between the classification read and the verification.
-#[cfg(all(feature = "test-bridge-hooks", debug_assertions))]
-fn rewrite_in_classification_window() {
-    if let Some(path) = CLASSIFICATION_WINDOW_DIRECTORY
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .take()
-    {
-        let _ = std::fs::remove_file(&path);
-        let _ = std::fs::create_dir_all(&path);
-    }
-    let Some(path) = CLASSIFICATION_WINDOW_REWRITE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .take()
-    else {
-        return;
-    };
-    let _ = std::fs::write(path, b"changed during the status scan\n");
-}
-
-#[cfg(not(all(feature = "test-bridge-hooks", debug_assertions)))]
-fn rewrite_in_classification_window() {}
-
-/// Whether a path-specific test seam names this path; a matching seam fires
-/// once and is cleared.
-#[cfg(all(feature = "test-bridge-hooks", debug_assertions))]
-fn forced_path_matches(seam: &std::sync::Mutex<Option<PathBuf>>, path: &Path) -> bool {
-    let mut guard = seam.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    if guard.as_deref() != Some(path) {
-        return false;
-    }
-    *guard = None;
-    true
-}
-
-/// Test seam: make the content capture of a path fail.
-#[cfg(all(feature = "test-bridge-hooks", debug_assertions))]
-static FORCED_CAPTURE_FAILURE: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
-
-/// Test seam: make the content capture of a path fail.
-#[cfg(all(feature = "test-bridge-hooks", debug_assertions))]
-pub fn set_forced_capture_failure_for_test(path: Option<PathBuf>) {
-    *FORCED_CAPTURE_FAILURE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = path;
-}
-
-/// Test seam: make the capture of an already observed path fail.
-#[cfg(all(feature = "test-bridge-hooks", debug_assertions))]
-static FORCED_RECAPTURE_FAILURE: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
-
-/// Test seam: make the capture of an already observed path fail.
-#[cfg(all(feature = "test-bridge-hooks", debug_assertions))]
-pub fn set_forced_recapture_failure_for_test(path: Option<PathBuf>) {
-    *FORCED_RECAPTURE_FAILURE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = path;
-}
-
-/// Test seam: make the metadata capture of a path fail.
-#[cfg(all(feature = "test-bridge-hooks", debug_assertions))]
-static FORCED_ENTRY_FAILURE: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
-
-/// Test seam: make the metadata capture of a path fail.
-#[cfg(all(feature = "test-bridge-hooks", debug_assertions))]
-pub fn set_forced_entry_failure_for_test(path: Option<PathBuf>) {
-    *FORCED_ENTRY_FAILURE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = path;
-}
-
-/// Test seam: make the observation root unpinnable.
-#[cfg(all(feature = "test-bridge-hooks", debug_assertions))]
-static FORCE_OBSERVATION_ROOT_FAILURE: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-/// Test seam: make the observation root unpinnable.
-#[cfg(all(feature = "test-bridge-hooks", debug_assertions))]
-pub fn set_force_observation_root_failure_for_test(enabled: bool) {
-    FORCE_OBSERVATION_ROOT_FAILURE.store(enabled, std::sync::atomic::Ordering::SeqCst);
-}
-
-/// Test seam: make a path vanish while its identity is captured.
-#[cfg(all(feature = "test-bridge-hooks", debug_assertions))]
-static FORCED_VANISHING_PATH: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
-
-/// Test seam: make a path vanish while its identity is captured.
-#[cfg(all(feature = "test-bridge-hooks", debug_assertions))]
-pub fn set_forced_vanishing_path_for_test(path: Option<PathBuf>) {
-    *FORCED_VANISHING_PATH
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = path;
-}
-
-/// Test seam: make the worktree metadata read of a path fail.
-#[cfg(all(feature = "test-bridge-hooks", debug_assertions))]
-static FORCED_WORKTREE_METADATA_FAILURE: std::sync::Mutex<Option<PathBuf>> =
-    std::sync::Mutex::new(None);
-
-/// Test seam: make the worktree metadata read of a path fail.
-#[cfg(all(feature = "test-bridge-hooks", debug_assertions))]
-pub fn set_forced_worktree_metadata_failure_for_test(path: Option<PathBuf>) {
-    *FORCED_WORKTREE_METADATA_FAILURE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = path;
-}
-
-/// Test seam: remove a path after the staged capture.
-#[cfg(all(feature = "test-bridge-hooks", debug_assertions))]
-static REMOVE_AFTER_STAGED_CAPTURE: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
-
-/// Test seam: remove a path after the staged capture.
-#[cfg(all(feature = "test-bridge-hooks", debug_assertions))]
-pub fn set_remove_after_staged_capture_for_test(path: Option<PathBuf>) {
-    *REMOVE_AFTER_STAGED_CAPTURE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = path;
-}
-
-#[cfg(all(feature = "test-bridge-hooks", debug_assertions))]
-fn remove_after_staged_capture() {
-    let Some(path) = REMOVE_AFTER_STAGED_CAPTURE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .take()
-    else {
-        return;
-    };
-    let _ = std::fs::remove_file(path);
-}
-
-#[cfg(not(all(feature = "test-bridge-hooks", debug_assertions)))]
-fn remove_after_staged_capture() {}
-
-/// Test seam: rewrite a changed file after the second classification hash.
-#[cfg(all(feature = "test-bridge-hooks", debug_assertions))]
-static CLASSIFICATION_DIGEST_WINDOW_REWRITE: std::sync::Mutex<Option<PathBuf>> =
-    std::sync::Mutex::new(None);
-
-/// Test seam: rewrite a changed file after the second classification hash.
-#[cfg(all(feature = "test-bridge-hooks", debug_assertions))]
-pub fn set_classification_digest_window_rewrite_for_test(path: Option<PathBuf>) {
-    *CLASSIFICATION_DIGEST_WINDOW_REWRITE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = path;
-}
-
-#[cfg(all(feature = "test-bridge-hooks", debug_assertions))]
-fn rewrite_after_second_classification_hash() {
-    let Some(path) = CLASSIFICATION_DIGEST_WINDOW_REWRITE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .take()
-    else {
-        return;
-    };
-    let _ = std::fs::write(path, b"changed after the second classification hash\\n");
-}
-
-#[cfg(not(all(feature = "test-bridge-hooks", debug_assertions)))]
-fn rewrite_after_second_classification_hash() {}
-
-/// Test seam: recreate a staged deletion before the untracked walk observes it.
-#[cfg(all(feature = "test-bridge-hooks", debug_assertions))]
-static STAGED_ABSENCE_RECREATE: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
-
-/// Test seam: recreate a staged deletion before the untracked walk observes it.
-#[cfg(all(feature = "test-bridge-hooks", debug_assertions))]
-pub fn set_staged_absence_recreate_for_test(path: Option<PathBuf>) {
-    *STAGED_ABSENCE_RECREATE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = path;
-}
-
-#[cfg(all(feature = "test-bridge-hooks", debug_assertions))]
-fn recreate_staged_absence_before_untracked_walk() {
-    let Some(path) = STAGED_ABSENCE_RECREATE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .take()
-    else {
-        return;
-    };
-    let _ = std::fs::write(path, b"recreated during status scan\n");
-}
-
-#[cfg(not(all(feature = "test-bridge-hooks", debug_assertions)))]
-fn recreate_staged_absence_before_untracked_walk() {}
+pub use libra_core::internal::bridge_test_seams::{
+    set_classification_digest_window_rewrite_for_test,
+    set_classification_window_directory_for_test, set_classification_window_rewrite_for_test,
+    set_force_observation_root_failure_for_test, set_forced_capture_failure_for_test,
+    set_forced_entry_failure_for_test, set_forced_recapture_failure_for_test,
+    set_forced_vanishing_path_for_test, set_forced_worktree_metadata_failure_for_test,
+    set_remove_after_staged_capture_for_test, set_staged_absence_recreate_for_test,
+};
 
 /// [`changes_to_be_staged_split_with_index`] with the metadata captured during
 /// that same scan. The bridge uses these stamps to reject a fence if a path
@@ -1972,7 +2932,7 @@ pub(crate) fn changes_to_be_staged_split_with_index_observation(
     // unobserved state, even if a later reopen happens to succeed.
     #[cfg(all(feature = "test-bridge-hooks", debug_assertions))]
     let forced_root_failure =
-        FORCE_OBSERVATION_ROOT_FAILURE.swap(false, std::sync::atomic::Ordering::SeqCst);
+        libra_core::internal::bridge_test_seams::take_force_observation_root_failure();
     #[cfg(not(all(feature = "test-bridge-hooks", debug_assertions)))]
     let forced_root_failure = false;
     let opened_root = if forced_root_failure {
@@ -1987,6 +2947,7 @@ pub(crate) fn changes_to_be_staged_split_with_index_observation(
             let (visible, ignored) = changes_to_be_staged_split_with_index_inner(
                 workdir,
                 index,
+                None,
                 ignore_case,
                 file_mode,
                 None,
@@ -2030,6 +2991,7 @@ pub(crate) fn changes_to_be_staged_split_with_index_observation(
     let (visible, ignored) = changes_to_be_staged_split_with_index_inner(
         workdir,
         index,
+        None,
         ignore_case,
         file_mode,
         Some(&mut stamps),
@@ -2045,10 +3007,31 @@ pub(crate) fn changes_to_be_staged_split_with_index(
     ignore_case: bool,
     file_mode: bool,
 ) -> Result<(Changes, Changes), StatusError> {
+    let fallback_mtime = path::try_index()
+        .ok()
+        .and_then(|path| std::fs::metadata(path).ok())
+        .and_then(|stat| stat.modified().ok());
+    changes_to_be_staged_split_with_index_mtime(
+        workdir,
+        index,
+        fallback_mtime,
+        ignore_case,
+        file_mode,
+    )
+}
+
+pub(crate) fn changes_to_be_staged_split_with_index_mtime(
+    workdir: &PathBuf,
+    index: &Index,
+    index_file_mtime: Option<std::time::SystemTime>,
+    ignore_case: bool,
+    file_mode: bool,
+) -> Result<(Changes, Changes), StatusError> {
     let mut changed_budget = STATUS_CHANGED_CAPTURE_BUDGET;
     changes_to_be_staged_split_with_index_inner(
         workdir,
         index,
+        index_file_mtime,
         ignore_case,
         file_mode,
         None,
@@ -2057,9 +3040,11 @@ pub(crate) fn changes_to_be_staged_split_with_index(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn changes_to_be_staged_split_with_index_inner(
     workdir: &PathBuf,
     index: &Index,
+    index_file_mtime: Option<std::time::SystemTime>,
     ignore_case: bool,
     file_mode: bool,
     mut stamps: Option<&mut WorktreeStamps>,
@@ -2073,7 +3058,11 @@ fn changes_to_be_staged_split_with_index_inner(
     // an extra raw capture, so clean paths cannot starve changed-path capture.
     // The fence's own byte budget is enforced by the row collector over the
     // retained changed state only.
-    let tracked_files = index.tracked_files();
+    let tracked_files: Vec<PathBuf> = index
+        .tracked_files()
+        .into_iter()
+        .map(|path| crate::utils::index_path::native_path(&path))
+        .collect();
     let tracked_fold = tracked_files_by_fold(&tracked_files, ignore_case);
     let conversion = crate::command::status_io_worker::ConversionScan::new(workdir, index)
         .map_err(|source| StatusError::FileHash {
@@ -2087,23 +3076,35 @@ fn changes_to_be_staged_split_with_index_inner(
                 path: workdir.clone(),
                 source,
             })?;
-    let index_file_mtime = path::try_index()
-        .ok()
-        .and_then(|path| std::fs::metadata(path).ok())
-        .and_then(|stat| stat.modified().ok());
     for file in tracked_files.iter() {
         // §B.6.1: skip the keyed comparisons for an undecodable name rather
         // than failing the whole status (see `collect_tracked_worktree_changes`).
-        let Some(file_str) = file.to_str() else {
+        let Some(file_key) = crate::utils::index_path::key_from_path(file) else {
             continue;
         };
-        // ADR-SW-04 item 1: a skip-worktree entry is a sparse-checkout path —
-        // its worktree copy may legitimately be absent or stale, so neither
-        // shape is a change. add -u/-A and commit -a share this computation.
-        if index
-            .get(file_str, 0)
-            .is_some_and(|entry| entry.flags.skip_worktree)
-        {
+        let file_str = file_key.as_str();
+        let stage0_entry = index.get(file_str, 0);
+        // ADR-SW-04 item 1 & PLM-05/GAW-09: skip-worktree and assume-unchanged
+        // (`CE_VALID`) stage-0 entries are treated as clean against the working
+        // tree without hashing. add -u/-A and commit -a share this computation.
+        if stage0_entry.is_some_and(|entry| entry.flags.skip_worktree || entry.flags.assume_valid) {
+            continue;
+        }
+        // Git's `has_symlink_leading_path`: a tracked path (including a nested
+        // gitlink) with any symlink among its leading components is absent in
+        // the worktree and must never be traversed through the symlink.
+        if crate::command::status_untracked::tracked_path_has_symlink_leading_component(
+            workdir, file,
+        ) {
+            visible.deleted.push(file.clone());
+            if let Some(stamps) = stamps.as_deref_mut() {
+                let observed_absent = matches!(stamps.get(file), Some(ObservedPath::Absent) | None);
+                if observed_absent {
+                    stamps.insert(file.clone(), ObservedPath::Absent);
+                } else {
+                    stamps.insert(file.clone(), ObservedPath::Unstable);
+                }
+            }
             continue;
         }
         // A `160000` gitlink names a SUBMODULE commit, not a blob of this
@@ -2116,7 +3117,7 @@ fn changes_to_be_staged_split_with_index_inner(
         // (never materialized) and a directory (checked out by the user) — are
         // left alone. A plain file or symlink there is neither, and stays
         // visible as a modification rather than being silently ignored.
-        if is_gitlink_index_entry(index, file_str) {
+        if stage0_entry.is_some_and(|entry| entry.mode == 0o160000) {
             match workdir.join(file).symlink_metadata() {
                 Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
                     continue;
@@ -2144,7 +3145,7 @@ fn changes_to_be_staged_split_with_index_inner(
         // The seam makes the metadata read fail for another reason than
         // absence.
         #[cfg(all(feature = "test-bridge-hooks", debug_assertions))]
-        if forced_path_matches(&FORCED_WORKTREE_METADATA_FAILURE, file) {
+        if libra_core::internal::bridge_test_seams::take_forced_worktree_metadata_failure(file) {
             visible.deleted.push(file.clone());
             if let Some(stamps) = stamps.as_deref_mut() {
                 stamps.insert(file.clone(), ObservedPath::Unstable);
@@ -2188,11 +3189,11 @@ fn changes_to_be_staged_split_with_index_inner(
                 let mode_only_change = file_mode
                     && metadata.is_file()
                     && !metadata.file_type().is_symlink()
-                    && index.get(file_str, 0).is_some_and(|entry| {
+                    && stage0_entry.is_some_and(|entry| {
                         entry.mode & 0o100000 == 0o100000
                             && (entry.mode & 0o111 != 0) != worktree_exec_bit(&metadata)
                     });
-                let type_change = index.get(file_str, 0).is_some_and(|entry| {
+                let type_change = stage0_entry.is_some_and(|entry| {
                     (entry.mode & 0o170000 == 0o120000) != metadata.file_type().is_symlink()
                         || metadata.is_dir()
                 });
@@ -2200,19 +3201,20 @@ fn changes_to_be_staged_split_with_index_inner(
                     visible.modified.push(file.clone());
                     capture_changed_stamp(&mut stamps, stamp_root, changed_budget, file);
                 } else if !policy_valid
-                    || crate::command::status_untracked::index_stat_differs(
-                        index,
-                        file_str,
-                        &crate::command::status_io_worker::CapturedStat::from_raw_lstat(
-                            &crate::utils::beneath::RawLstat::from_metadata(&metadata).map_err(
-                                |source| StatusError::FileHash {
-                                    path: file_abs.clone(),
-                                    source,
-                                },
-                            )?,
-                        ),
-                        index_file_mtime,
-                    )
+                    || stage0_entry.is_none_or(|entry| {
+                        let Ok(raw_lstat) =
+                            crate::utils::beneath::RawLstat::from_metadata(&metadata)
+                        else {
+                            return true;
+                        };
+                        crate::command::status_untracked::entry_stat_differs(
+                            entry,
+                            &crate::command::status_io_worker::CapturedStat::from_raw_lstat(
+                                &raw_lstat,
+                            ),
+                            index_file_mtime,
+                        )
+                    })
                 {
                     // The path's identity and metadata are captured before the
                     // classification, and its content is classified and hashed
@@ -2251,7 +3253,7 @@ fn changes_to_be_staged_split_with_index_inner(
                                 source,
                             })?;
                     rewrite_in_classification_window();
-                    let modified = !index.verify_hash(file_str, 0, &file_hash);
+                    let modified = stage0_entry.is_none_or(|entry| entry.hash != file_hash);
                     // The second hash and the observation checks exist only for
                     // a caller that asked for fence observations: the ordinary
                     // status scan must not reread every modified path.
@@ -2768,11 +3770,14 @@ mod test {
             crate::utils::error::StableErrorCode::RepoCorrupt
         );
     }
+    #[cfg(feature = "storage-sqlite")]
     use sea_orm::{ConnectionTrait, Statement};
+    #[cfg(feature = "storage-sqlite")]
     use serial_test::serial;
     use tempfile::tempdir;
 
     use super::*;
+    #[cfg(feature = "storage-sqlite")]
     use crate::{
         internal::db::reset_db_conn_instance_for_path,
         utils::{
@@ -2863,6 +3868,7 @@ mod test {
         assert!(!ignored.contains(&PathBuf::from("ignored-dir/nested/file.txt")));
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn sequence_notice_surfaces_corrupt_sequence_kind() {
@@ -2895,6 +3901,7 @@ mod test {
         reset_db_conn_instance_for_path(&db_path).await;
     }
 
+    #[cfg(feature = "storage-sqlite")]
     #[tokio::test]
     #[serial(cwd, env)]
     async fn resolve_upstream_info_surfaces_branch_config_query_failures() {
@@ -3340,5 +4347,472 @@ mod seam_gate_test {
             std::env::remove_var("LIBRA_TEST_STATUS_COMPARISON_BUDGET");
             std::env::remove_var(crate::utils::pager::LIBRA_TEST_ENV);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn synthetic_status_data_with_counts(
+        per_array: usize,
+        staged_renames: usize,
+        unstaged_renames: usize,
+    ) -> StatusData {
+        let make_paths = |prefix: &str, count: usize| -> Vec<PathBuf> {
+            (0..count)
+                .map(|i| PathBuf::from(format!("{prefix}_{i:04}.txt")))
+                .collect()
+        };
+        let make_renames = |prefix: &str, count: usize| -> Vec<(PathBuf, PathBuf)> {
+            (0..count)
+                .map(|i| {
+                    (
+                        PathBuf::from(format!("{prefix}_old_{i:04}.txt")),
+                        PathBuf::from(format!("{prefix}_new_{i:04}.txt")),
+                    )
+                })
+                .collect()
+        };
+
+        let staged_renamed = make_renames("sr", staged_renames);
+        let unstaged_renamed = make_renames("ur", unstaged_renames);
+        let staged_rename_details: RenameDetails = staged_renamed
+            .iter()
+            .cloned()
+            .map(|pair| (pair, (100, true)))
+            .collect();
+        let unstaged_rename_details: RenameDetails = unstaged_renamed
+            .iter()
+            .cloned()
+            .map(|pair| (pair, (95, false)))
+            .collect();
+
+        let unmerged: Vec<unmerged::UnmergedEntry> = (0..per_array)
+            .map(|i| {
+                unmerged::UnmergedEntry::new(
+                    PathBuf::from(format!("unmerged_{i:04}.txt")),
+                    [None, None, None],
+                )
+            })
+            .collect();
+
+        let warnings: Vec<StatusWarning> = (0..per_array)
+            .map(|i| StatusWarning {
+                code: StatusWarningCode::WorktreePermissionDenied,
+                message: format!("cannot inspect 'blocked_{i:04}': permission_denied"),
+                source: StatusWarningSource::Worktree,
+            })
+            .collect();
+
+        let io_blocked: Vec<crate::command::status_probe::IoBlockedEvent> = (0..per_array)
+            .map(|i| crate::command::status_probe::IoBlockedEvent {
+                path: PathBuf::from(format!("blocked_{i:04}")),
+                reason: crate::command::status_probe::IoBlockedReason::PermissionDenied,
+                absorbed: false,
+            })
+            .collect();
+
+        let conflicted_paths: Vec<String> = (0..per_array)
+            .map(|i| format!("conflict_{i:04}.txt"))
+            .collect();
+
+        StatusData {
+            head: Head::Branch("main".to_string()),
+            head_oid: None,
+            has_commits: true,
+            staged: Changes {
+                new: make_paths("sn", per_array),
+                modified: make_paths("sm", per_array),
+                deleted: make_paths("sd", per_array),
+                renamed: staged_renamed,
+            },
+            unstaged: Changes {
+                new: make_paths("untracked", per_array),
+                modified: make_paths("um", per_array),
+                deleted: make_paths("ud", per_array),
+                renamed: unstaged_renamed,
+            },
+            intent_to_add: make_paths("ita", per_array),
+            unmerged,
+            ignored_files: make_paths("ign", per_array),
+            stash_count: None,
+            upstream: None,
+            merge_state: Some(MergeStatusInfo {
+                target_ref: "feature".to_string(),
+                conflicted_paths,
+                unresolved_count: per_array,
+            }),
+            sequence_notice: None,
+            sparse_view_active: false,
+            porcelain_v2: None,
+            staged_rename_details,
+            unstaged_rename_details,
+            warnings,
+            quote_path: true,
+            io_blocked,
+            sort_base: PathBuf::new(),
+            mode_fix_candidates: Vec::new(),
+            rename_scan_blocked: false,
+            base_scan_blocked: false,
+        }
+    }
+
+    const ALL_16_ARRAY_PATHS: [&str; 16] = [
+        "staged.new",
+        "staged.modified",
+        "staged.deleted",
+        "staged.renamed",
+        "unstaged.new",
+        "unstaged.intent_to_add",
+        "unstaged.modified",
+        "unstaged.deleted",
+        "unstaged.renamed",
+        "unmerged",
+        "untracked",
+        "ignored",
+        "warnings",
+        "renames",
+        "io_blocked",
+        "merge_state.conflicted_paths",
+    ];
+
+    fn array_len_at(value: &serde_json::Value, path: &str) -> usize {
+        let mut current = value;
+        for part in path.split('.') {
+            current = current
+                .get(part)
+                .unwrap_or_else(|| panic!("missing JSON field '{path}' (segment '{part}')"));
+        }
+        current
+            .as_array()
+            .unwrap_or_else(|| panic!("JSON field '{path}' is not an array"))
+            .len()
+    }
+
+    /// MC-33 AC-3: every one of the 16 dynamic arrays (including nested arrays)
+    /// is capped at `max_entries` (1000) when constructed with 2000 entries.
+    #[test]
+    fn bounded_caps_every_dynamic_array() {
+        let data = synthetic_status_data_with_counts(2_000, 2_000, 2_000);
+        let json = build_status_json_bounded(&data, &StatusArgs::default(), MCP_STATUS_MAX_ENTRIES);
+
+        for path in ALL_16_ARRAY_PATHS {
+            let len = array_len_at(&json, path);
+            assert!(
+                len <= MCP_STATUS_MAX_ENTRIES,
+                "array '{path}' length {len} exceeded cap {MCP_STATUS_MAX_ENTRIES}"
+            );
+            assert_eq!(
+                len, MCP_STATUS_MAX_ENTRIES,
+                "array '{path}' should retain exactly {MCP_STATUS_MAX_ENTRIES} entries"
+            );
+        }
+    }
+
+    /// MC-33 AC-4: `omitted_count` contains an entry for every one of the 16
+    /// capped arrays with the exact omitted count.
+    #[test]
+    fn bounded_reports_omitted_per_array() {
+        // Case 1: every `StatusData` array has 2000 items (so `renames`, which
+        // merges staged + unstaged renames, has 4000 items -> 3000 omitted;
+        // all other 15 arrays have 2000 -> 1000 omitted).
+        let data = synthetic_status_data_with_counts(2_000, 2_000, 2_000);
+        let json = build_status_json_bounded(&data, &StatusArgs::default(), MCP_STATUS_MAX_ENTRIES);
+        let omitted = json
+            .get("omitted_count")
+            .and_then(serde_json::Value::as_object)
+            .expect("omitted_count object must be present when arrays are capped");
+
+        assert_eq!(
+            omitted.len(),
+            ALL_16_ARRAY_PATHS.len(),
+            "omitted_count must cover all 16 dynamic arrays: {omitted:?}"
+        );
+        for path in ALL_16_ARRAY_PATHS {
+            let expected = if path == "renames" { 3_000 } else { 1_000 };
+            assert_eq!(
+                omitted.get(path).and_then(serde_json::Value::as_u64),
+                Some(expected),
+                "unexpected omitted_count for '{path}'"
+            );
+        }
+
+        // Case 2: when total combined renames == 2000 (1000 staged + 1000 unstaged),
+        // `omitted_count["renames"]` is exactly 1000.
+        let data_2000_renames = synthetic_status_data_with_counts(2_000, 1_000, 1_000);
+        let json_2000 = build_status_json_bounded(
+            &data_2000_renames,
+            &StatusArgs::default(),
+            MCP_STATUS_MAX_ENTRIES,
+        );
+        let omitted_2000 = json_2000
+            .get("omitted_count")
+            .and_then(serde_json::Value::as_object)
+            .expect("omitted_count object must be present");
+        assert_eq!(
+            omitted_2000
+                .get("renames")
+                .and_then(serde_json::Value::as_u64),
+            Some(1_000),
+            "2000 total renames capped at 1000 must report omitted_count.renames = 1000"
+        );
+    }
+}
+
+#[cfg(test)]
+mod reconcile_unmerged_untracked_dirs_test {
+    use git_internal::internal::index::IndexEntry;
+    use serial_test::serial;
+    use tempfile::tempdir;
+
+    use super::*;
+    use crate::{
+        command::{
+            status_probe::IoBlockedReason,
+            unmerged::{UnmergedEntry, UnmergedStage},
+        },
+        utils::test::ChangeDirGuard,
+    };
+
+    fn make_unmerged_dir_fixture() -> (tempfile::TempDir, StatusData) {
+        let repo = tempdir().expect("temp repo");
+        std::fs::create_dir_all(repo.path().join(".libra/objects")).expect("objects dir");
+        std::fs::write(repo.path().join(".libra/libra.db"), b"").expect("db marker");
+        std::fs::create_dir_all(repo.path().join("dir")).expect("create dir");
+        std::fs::write(repo.path().join("dir/file-in-the-way"), b"conflict\n")
+            .expect("write file-in-the-way");
+
+        let hash = crate::command::calc_file_blob_hash(repo.path().join("dir/file-in-the-way"))
+            .expect("hash file-in-the-way");
+        let mut index = Index::new();
+        for stage in [1u8, 3u8] {
+            let mut entry = IndexEntry::new_from_blob("dir/file-in-the-way".to_string(), hash, 0);
+            entry.flags.stage = stage;
+            index.add(entry);
+        }
+        index
+            .save(repo.path().join(".libra/index"))
+            .expect("save index");
+
+        let stage = UnmergedStage {
+            mode: 0o100644,
+            hash,
+        };
+        let data = StatusData {
+            head: Head::Branch("main".to_string()),
+            head_oid: None,
+            has_commits: true,
+            staged: Changes::default(),
+            unstaged: Changes {
+                new: vec![PathBuf::from("dir/")],
+                modified: Vec::new(),
+                deleted: Vec::new(),
+                renamed: Vec::new(),
+            },
+            intent_to_add: Vec::new(),
+            unmerged: vec![UnmergedEntry::new(
+                PathBuf::from("dir/file-in-the-way"),
+                [Some(stage), None, Some(stage)],
+            )],
+            ignored_files: Vec::new(),
+            stash_count: None,
+            upstream: None,
+            merge_state: None,
+            sequence_notice: None,
+            sparse_view_active: false,
+            porcelain_v2: None,
+            staged_rename_details: HashMap::new(),
+            unstaged_rename_details: HashMap::new(),
+            warnings: Vec::new(),
+            quote_path: true,
+            io_blocked: Vec::new(),
+            sort_base: PathBuf::new(),
+            mode_fix_candidates: Vec::new(),
+            rename_scan_blocked: false,
+            base_scan_blocked: false,
+        };
+        (repo, data)
+    }
+
+    #[test]
+    #[serial(cwd, env)]
+    fn clean_unmerged_only_dir_drops_marker_and_expands_real_untracked_files() {
+        let (repo, mut data) = make_unmerged_dir_fixture();
+        let _guard = ChangeDirGuard::new(repo.path());
+
+        let mut budget = status_untracked::ScanPathBudget::unbounded();
+        reconcile_unmerged_untracked_dirs_with_budget(&mut data, &mut budget);
+        assert!(
+            data.unstaged.new.is_empty(),
+            "clean unmerged-only dir/ must drop bogus marker: {:?}",
+            data.unstaged.new
+        );
+        assert!(data.io_blocked.is_empty(), "{:?}", data.io_blocked);
+        assert!(data.warnings.is_empty(), "{:?}", data.warnings);
+        assert!(!data.base_scan_blocked);
+
+        // Adding concrete untracked and ignored files replaces `dir/` with only
+        // the unignored untracked paths.
+        std::fs::write(repo.path().join(".gitignore"), "*.log\n").expect("write .gitignore");
+        std::fs::write(repo.path().join("dir/extra.txt"), b"untracked\n").expect("extra");
+        std::fs::write(repo.path().join("dir/ignored.log"), b"ignored\n").expect("ignored");
+        std::fs::create_dir_all(repo.path().join("dir/sub")).expect("mkdir sub");
+        std::fs::write(repo.path().join("dir/sub/nested.txt"), b"nested\n").expect("nested");
+
+        data.unstaged.new = vec![PathBuf::from("dir/")];
+        let mut budget = status_untracked::ScanPathBudget::unbounded();
+        reconcile_unmerged_untracked_dirs_with_budget(&mut data, &mut budget);
+        assert_eq!(
+            data.unstaged.new,
+            vec![PathBuf::from("dir/extra.txt"), PathBuf::from("dir/sub/")],
+            "reconciliation must emit concrete untracked paths without bogus dir/"
+        );
+        assert!(data.io_blocked.is_empty(), "{:?}", data.io_blocked);
+        assert!(data.warnings.is_empty(), "{:?}", data.warnings);
+        assert!(!data.base_scan_blocked);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial(cwd, env)]
+    fn unreadable_subdir_retains_marker_and_records_io_blocked() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct ChmodRestore(PathBuf);
+        impl Drop for ChmodRestore {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+
+        let (repo, mut data) = make_unmerged_dir_fixture();
+        let locked = repo.path().join("dir/locked");
+        std::fs::create_dir_all(&locked).expect("create locked subdir");
+        std::fs::write(locked.join("hidden.txt"), b"must not vanish\n").expect("write hidden");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000))
+            .expect("chmod 000");
+        let _restore = ChmodRestore(locked);
+        let _guard = ChangeDirGuard::new(repo.path());
+
+        let mut budget = status_untracked::ScanPathBudget::unbounded();
+        reconcile_unmerged_untracked_dirs_with_budget(&mut data, &mut budget);
+
+        assert_eq!(
+            data.unstaged.new,
+            vec![PathBuf::from("dir/")],
+            "incomplete reconciliation must retain original ?? dir/ marker"
+        );
+        assert!(
+            data.io_blocked.iter().any(|event| {
+                event.path == Path::new("dir/locked")
+                    && event.reason == IoBlockedReason::PermissionDenied
+            }),
+            "expected permission_denied io_blocked for dir/locked, got: {:?}",
+            data.io_blocked
+        );
+        assert!(
+            data.warnings.iter().any(|warning| {
+                warning.code == StatusWarningCode::WorktreePermissionDenied
+                    && warning.message.contains("dir/locked")
+            }),
+            "expected matching permission_denied warning, got: {:?}",
+            data.warnings
+        );
+        assert!(data.base_scan_blocked);
+    }
+
+    #[test]
+    #[serial(cwd, env)]
+    fn bounded_budget_exhaustion_retains_marker_and_records_io_blocked() {
+        let (repo, mut data) = make_unmerged_dir_fixture();
+        for i in 0..10 {
+            std::fs::write(
+                repo.path().join(format!("dir/extra_{i:02}.txt")),
+                format!("payload {i}\n"),
+            )
+            .expect("write extra");
+        }
+        let _guard = ChangeDirGuard::new(repo.path());
+
+        let mut budget = status_untracked::ScanPathBudget::bounded(3);
+        reconcile_unmerged_untracked_dirs_with_budget(&mut data, &mut budget);
+
+        assert!(budget.is_exhausted(), "budget must be marked exhausted");
+        assert_eq!(
+            data.unstaged.new,
+            vec![PathBuf::from("dir/")],
+            "budget exhaustion must retain original ?? dir/ marker"
+        );
+        assert!(
+            data.io_blocked
+                .iter()
+                .any(|event| event.path == Path::new("dir")
+                    && event.reason == IoBlockedReason::IoError),
+            "expected io_blocked for dir on budget exhaustion, got: {:?}",
+            data.io_blocked
+        );
+        assert!(
+            data.warnings.iter().any(|warning| {
+                warning.code == StatusWarningCode::WorktreeReadFailed
+                    && warning.message.contains("dir")
+            }),
+            "expected matching worktree_read_failed warning, got: {:?}",
+            data.warnings
+        );
+        assert!(data.base_scan_blocked);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[serial(cwd, env)]
+    fn worker_readdir_timeout_retains_marker_and_records_io_blocked() {
+        struct EnvGuard;
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                // SAFETY: serialized test (`#[serial(cwd, env)]`).
+                unsafe {
+                    std::env::remove_var(crate::utils::pager::LIBRA_TEST_ENV);
+                    std::env::remove_var("LIBRA_TEST_READDIR_ITER_ERROR_DIR");
+                    std::env::remove_var("LIBRA_TEST_READDIR_ITER_ERROR_KIND");
+                }
+            }
+        }
+
+        let (repo, mut data) = make_unmerged_dir_fixture();
+        std::fs::write(repo.path().join("dir/extra.txt"), b"untracked\n").expect("write extra");
+        let _guard = ChangeDirGuard::new(repo.path());
+        // SAFETY: serialized test (`#[serial(cwd, env)]`).
+        unsafe {
+            std::env::set_var(crate::utils::pager::LIBRA_TEST_ENV, "1");
+            std::env::set_var("LIBRA_TEST_READDIR_ITER_ERROR_DIR", "dir");
+            std::env::set_var("LIBRA_TEST_READDIR_ITER_ERROR_KIND", "timedout");
+        }
+        let _env = EnvGuard;
+
+        let mut budget = status_untracked::ScanPathBudget::unbounded();
+        reconcile_unmerged_untracked_dirs_with_budget(&mut data, &mut budget);
+
+        assert_eq!(
+            data.unstaged.new,
+            vec![PathBuf::from("dir/")],
+            "worker read_dir timeout must retain original ?? dir/ marker"
+        );
+        assert!(
+            data.io_blocked.iter().any(|event| {
+                event.path == Path::new("dir") && event.reason == IoBlockedReason::IoTimeout
+            }),
+            "expected io_timeout io_blocked for dir, got: {:?}",
+            data.io_blocked
+        );
+        assert!(
+            data.warnings.iter().any(|warning| {
+                warning.code == StatusWarningCode::WorktreeIoTimeout
+                    && warning.message.contains("cannot inspect 'dir': io_timeout")
+            }),
+            "expected matching io_timeout warning, got: {:?}",
+            data.warnings
+        );
+        assert!(data.base_scan_blocked);
     }
 }

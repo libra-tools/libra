@@ -24,6 +24,10 @@ libra fast-export [--all] [<rev>...]
 
 每个提交都用 `deleteall` 加完整 `M` 文件清单编码，比 Git 的父 diff 流更大，但会重建同一棵树。fast-import 的 commit 记录无法表示 commit 签名头，因此导出时会省略它；annotated tag 的消息保持不变。
 
+每个无父提交（根提交）的 `commit <ref>` 之前都会先输出一行同名的 `reset <ref>`，以防止带流内尖端语义的导入器把不相关的根提交串联到一起。
+
+A commit without parents is preceded by a reset line for its ref, as in Git.
+
 若 `--all` 中某条已存 note 的目标无法获得 stream mark（例如不在选中历史中），命令会 fail-closed；请扩大导出 ref 集，而不是生成会静默丢 note 的流。
 
 ## 选项

@@ -4,9 +4,12 @@
 
 ```bash
 libra hash-object [OPTIONS] <PATH>...
-libra hash-object --stdin [OPTIONS]
+libra hash-object --stdin [OPTIONS] [<PATH>...]
 libra hash-object --stdin-paths [OPTIONS]
 ```
+
+Standard input is hashed first when stdin and paths are combined, followed by each path in argument order.
+With --stdin and paths together, --path labels only the standard-input object, and each path keeps its own path as its source.
 
 支持 `blob`（默认）、`commit`、`tree`、`tag` 四种 Git 对象类型；对象 id 由 `<type> <size>\0<content>` 头部计算，与 `git hash-object -t <type>` 逐字节一致。默认会校验内容是否为良构对象（blob 接受任意字节），`--literally` 跳过校验。它不会应用 clean 过滤器、attributes 或 LFS 指针转换。`--path` 作为 Git 兼容路径上下文和 stdin JSON source label 接受；在实现路径过滤前，它不会改变被哈希的字节。
 
@@ -17,7 +20,7 @@ libra hash-object --stdin-paths [OPTIONS]
 | 选项 | 短选项 | 说明 |
 |--------|-------|-------------|
 | `<PATH>...` | | 要哈希的文件路径 |
-| `--stdin` | | 从标准输入读取字节，而不是读取文件路径 |
+| `--stdin` | | 从标准输入读取字节（与位置路径并用时先于所有位置路径哈希） |
 | `--stdin-paths` | | 从标准输入读取文件路径（每行一个）并逐个哈希 |
 | `--write` | `-w` | 将计算出的对象存入仓库对象数据库 |
 | `--type <TYPE>` | `-t` | 要哈希的对象类型：`blob`（默认）、`commit`、`tree`、`tag` |

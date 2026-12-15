@@ -8,14 +8,14 @@
 
 ```
 libra config <subcommand> [options]
-libra config set [--global | --system] [--add | --append] [--all] [--value <pattern>] [--fixed-value] [--encrypt] [--plaintext] [--stdin] <key> [<value>]
-libra config get [--global | --system] [--all] [--reveal] [--regexp] [--value <pattern>] [--fixed-value] [--show-origin] [--show-scope] [-d <default>] <key>
-libra config list [--global | --system] [--name-only] [--show-origin] [--show-scope] [--vault] [--ssh-keys] [--gpg-keys]
-libra config unset [--global | --system] [--all] [--value <pattern>] [--fixed-value] <key>
-libra config rename-section [--global | --system] <old> <new>
-libra config remove-section [--global | --system] <name>
+libra config set [--global | --system | --worktree] [--add | --append] [--all] [--value <pattern>] [--fixed-value] [--encrypt] [--plaintext] [--stdin] <key> [<value>]
+libra config get [--global | --system | --worktree] [--all] [--reveal] [--regexp] [--value <pattern>] [--fixed-value] [--show-origin] [--show-scope] [-d <default>] <key>
+libra config list [--global | --system | --worktree] [--name-only] [--show-origin] [--show-scope] [--vault] [--ssh-keys] [--gpg-keys]
+libra config unset [--global | --system | --worktree] [--all] [--value <pattern>] [--fixed-value] <key>
+libra config rename-section [--global | --system | --worktree] <old> <new>
+libra config remove-section [--global | --system | --worktree] <name>
 libra config import [--global]
-libra config path [--global | --system]
+libra config path [--global | --system | --worktree]
 libra config generate-ssh-key --remote <name>
 libra config generate-gpg-key [--name <name>] [--email <email>] [--usage <usage>]
 libra config import-gpg-key [--list] [--key <fpr>] [--file <path>] [--passphrase-file <path>] [--replace]
@@ -26,14 +26,14 @@ libra config remove-gpg-key [--force]
 也支持 Git 兼容的标志风格（从帮助中隐藏）：
 
 ```
-libra config [--get | --get-all | --unset | --unset-all | -l | --add | --import | --get-regexp | --show-origin] [--local | --global | --system] [-z | --null] [--type <t> | --bool | --int | --path] [key] [value] [-d <default>]
+libra config [--get | --get-all | --unset | --unset-all | -l | --add | --import | --get-regexp | --show-origin] [--local | --global | --system | --worktree] [-z | --null] [--type <t> | --bool | --int | --path] [key] [value] [-d <default>]
 libra config --remove-section <name>
 libra config --rename-section <old-name> <new-name>
 ```
 
 ## 说明
 
-`libra config` 跨三个 scope 读写配置值：**local**（仓库级，存储在 `.libra/libra.db`）、**global**（用户级，存储在 `<XDG_CONFIG_HOME 或 ~/.config>/libra/config.db`；既有的 legacy `~/.libra/config.db` 会在首次使用时自动复制过去，并原样保留为备份）和 **system**（机器级，存储在 `/etc/libra/config.db`；级联优先级最低，仅纯配置——无 vault）。各数据库都使用 SQLite 和 `config_kv` 表。
+`libra config` 跨四个 scope 读写配置值：**worktree**（仅当前工作树，存储在该工作树 gitdir 的 `config-worktree/` 下；优先级最高，且各 linked worktree 相互独立）、**local**（仓库级，存储在 `.libra/libra.db`）、**global**（用户级，存储在 `<XDG_CONFIG_HOME 或 ~/.config>/libra/config.db`；既有的 legacy `~/.libra/config.db` 会在首次使用时自动复制过去，并原样保留为备份）和 **system**（机器级，存储在 `/etc/libra/config.db`；级联优先级最低，仅纯配置——无 vault）。各数据库都使用 SQLite 和 `config_kv` 表。
 
 不同于 Git 的明文 INI 文件或 jj 的 TOML 文件，Libra 将配置存储在事务型数据库中，并集成 vault 加密。敏感值（API keys、tokens、SSH 私钥）会使用 AES-256-GCM 自动静态加密。
 
@@ -42,7 +42,7 @@ libra config --rename-section <old-name> <new-name>
 1. **子命令风格**（推荐）：`libra config set key value`、`libra config get key`
 2. **Git 兼容标志风格**（隐藏）：`libra config --get key`、`libra config key value`
 
-使用 `get` 读取值时，Libra 会按优先级 local → global → system 级联查找。第一个匹配项胜出；system 库不可读时会被跳过。
+使用 `get` 读取值时，Libra 会按优先级 worktree → local → global → system 级联查找。`list without a scope prints every scope in insertion order`：按 system → global → local → worktree 输出并保留重复 key。第一个匹配项胜出；system 库不可读时会被跳过。
 
 ### `core.objectformat` 在 init 时固定
 
@@ -58,11 +58,37 @@ libra config --rename-section <old-name> <new-name>
 `config` 命令表面。**global** 或 **system** scope 下的 `core.objectformat` 行
 不被仓库命令消费，也不受本护栏影响。
 
+### 以连字符开头的值
+
+`<key>` 之后接受以 `-` 开头的值。一旦给出 `<key>`，紧随其后的以 `-` 开头的值（例如 `-trailing-space`、`--no-ff`、`-n`、`--stat`、`-refname`、`--log=3`、`---weird` 等）会按字面值直接接受，包括与顶层选项同名的 token（如 `--get`、`--json=compact`、`--global`）；选项仅在 `<key>` 之前被识别（顶层位置参数模式与 `libra config set <key> <value>` 均适用），唯独在裸 key 之后传入 `-d` / `--default`（含 `--default=<val>` 与 `-d<val>`）时仍保留为默认值选项。传统的 `--` 分隔写法（`libra config <key> -- <value>`）继续保留兼容，但不再必需。
+
 ### 裸读 `libra config <key>`
 
-只给一个位置参数、不给值时是**读取**，与 `git config <key>` 一致：把已存储的值写 stdout 并以 0 退出；多值 key 返回**最后一个**值；级联顺序与 `get` 完全相同（local → global → system）；加密值渲染为 `<REDACTED>`（要明文用 `config get --reveal`）。key 未设置时以 **exit 1** + `LBR-CLI-002` 失败。`-z`/`--null` 与 `get` 上的行为一致：值以 NUL 而非换行结尾。
+只给一个位置参数、不给值时是**读取**，与 `git config <key>` 一致，且普通裸 key 读取支持 `--default` 默认值回退：把已存储的值写 stdout 并以 0 退出；多值 key 返回**最后一个**值；级联顺序与 `get` 完全相同（worktree → local → global → system）；加密值渲染为 `<REDACTED>`（要明文用 `config get --reveal`）。提供 `--default <val>` / `-d <val>`（放在 `<key>` 前后均可）时，缺失 key 回退到 `<val>`（包含空串 `--default ""`），遵循 `--type` / `-z` / `--json` / `--machine` / `--file`，并在回退时以 `command line:`（`--show-origin`）与 `command`（`--show-scope`）标记来源；仓库外执行裸 key 默认值读取会自动跳过 local scope、无需本地仓库，且归类为只读操作（`MutationClass::ReadOnly`）。未提供 `--default` 且 key 未设置时以 **exit 1** + `LBR-CLI-002` 失败。`-z`/`--null` 与 `get` 上的行为一致：值以 NUL 而非换行结尾。
 
-**与 Git 的有意差异**：对**受保护 key**——即 Libra 判定为机密的 key（`vault.env.*`、`auth.token.*`、`*.privkey`，或末段包含 `secret`、`token`、`password`、`credential`、`apikey`、`accesskey`、`privatekey`、`secretkey`）——裸读形式保留 Libra 的交互式安全赋值路径：它会**无回显地提示输入新值**，而不是打印已存储的值。没有终端时报 `missing value for protected key '<key>' (non-interactive environment)` 并以 2 退出。要读取受保护 key 请用 `libra config get <key>`，它返回 `<REDACTED>`。该差异已登记在 `COMPATIBILITY.md`。
+**与 Git 的有意差异**：对**受保护 key**——即 Libra 判定为机密的 key（`vault.env.*`、`auth.token.*`、`*.privkey`，或末段包含 `secret`、`token`、`password`、`credential`、`apikey`、`accesskey`、`privatekey`、`secretkey`）——裸读形式保留 Libra 的交互式安全赋值路径：它会**无回显地提示输入新值**，而不是打印已存储的值（与 `--default` 组合时同样拒绝提示或写入）。没有终端时报 `missing value for protected key '<key>' (non-interactive environment)` 并以 2 退出。要读取受保护 key 请用 `libra config get <key>`，它返回 `<REDACTED>`。该差异已登记在 `COMPATIBILITY.md`。
+
+### 单次调用 `-c <key>=<value>` 语法与位置
+
+Libra 支持 Git 风格的根选项 `-c <key>=<value>`（支持分离形式 `-c key=value` 与拼接形式 `-ckey=value`，可重复），**仅在子命令之前识别**：
+
+```bash
+libra -c <section>[.<subsection>].<variable>=<value> <command> [args...]
+```
+
+- **位置、预扫描边界与局部 `-c` 兼容**：根 `-c` 不是 `global` 选项；子命令之后的 `-c` 保持该子命令自身的局部语义（`diff-tree -c`、`grep -c`、`shortlog -c`、`ls-files -c`、`commit -c`、`branch -c`），无局部 `-c` 的子命令（如 `libra status -c ...`）以 `LBR-CLI-002`（exit 129）拒绝。前置 `-c`（分离、拼接、重复形式）与顶层 `--` 之后的预解析 argv 重写（`log -1`、`reflog -1`、`format-patch -1`、`index-pack --progress`、`reset -- <path>`、`show -- <path>`、裸 `stash`）、`status` 参数规范化、telemetry 命令名提取、错误分类、`log` 的选项顺序与冲突规则，以及 legacy `config` 的连字符开头位置值均保持准确识别。启动错误与 tracing 的输出模式扫描（`OutputConfig::resolve_from_argv`）直接在原始 `OsString` token 序列上运行，确保 `-c --machine`、`-c --json`、`-c--machine` 或非 UTF-8 操作数既不会误触发也不会吞掉外部的 `--json`/`--machine`，且子命令局部 `-c` 不会吞掉后续输出旗标。
+- **桌面 `libra ui` 前置拒绝（`CO-31`）**：桌面 `libra ui` 不支持根 `-c` 覆盖。无论通过二进制主线程入口还是库 dispatcher，带根 `-c` 的 `ui` 均在进入 GUI 启动分支前以 `LBR-CLI-002`（exit 129）和不含操作数值的固定提示拒绝；独立的 `--json` 仍控制错误输出格式。不带 `-c` 的 `libra ui` 与 `libra ui --help` 行为保持不变。
+- **token 与 value 边界（`-c <key>[=<value>]`）**：`-c <key>=<value>` 仅在**第一个 `=`** 处切分；value 可为空串（`-c key=`，在严格标量读取中按 present-empty 保留且不回退到持久作用域）、可包含后续 `=`，也可按字面以 `-` 开头（如 `-c core.flag=-v`，不会被当作选项）。自 Wave AG（`LSD-07` / `#950`）起，无值／仅键名形式 `-c <key>`（以及 `--file`、SQLite 与 Redb 存储中的无值配置键）也按 Git 语义受支持（布尔读取视作隐式 `true`，要求字符串的键如 `log.excludeDecoration` 按缺失值诊断处理）。缺少参数（`libra -c`）、非 UTF-8 参数以及未声明的长别名（`--c`、`--config`）继续通过既有 `OsString`/CLI 错误路径干净拒绝（`LBR-CLI-002`，exit 129）。
+- **key 语法与身份**：`<section>` 与 `<variable>` 必须非空，以 ASCII 字母（`A-Z`/`a-z`）开头，后续仅允许 ASCII 字母、数字或 `-`（拒绝下划线、其他标点、空白/控制字符与非 ASCII 字符），两者均按 ASCII 大小写不敏感比较。可选的 `<subsection>` 必须非空，可包含点号与非 ASCII 字符，但不得包含控制字符，按原样保留且大小写敏感。同一 key 身份重复出现时，最后一次生效。
+- **受保护／保留键与无值诊断（`CO-14`/`CO-27`/`CO-28`/`CO-15`，Wave AH `GIC-02` 更新）**：受保护与保留键——`core.objectformat`（`libra init` 时固定）、`upgrade.*`（由 `libra config --global` 与 `libra upgrade` 管理）、`auth.token.*`（由 `libra auth` 管理）、vault 类键（`vault.env.*`、`*.privkey`、`vault.unsealkey`、`vault.roottoken*`、`vault.gpg.seckey_enc`）、`core.askpass`，以及通用敏感变量名（`secret`、`token`、`password`、`credential`、`privatekey`、`accesskey`、`apikey`、`secretkey`，保留既有 `pubkey`/`publickey` 豁免）——在别名展开、clap 解析、通用 key 语法校验以及任何持久配置/仓库文件打开之前即于原始 argv 上完成分类，并以规范 key 的固定错误文案 `LBR-CLI-002`（exit 129）拒绝，在 human stderr、`--json`、`--machine`、warning 与 `LIBRA_LOG` tracing 中均绝不泄露 value。自 Wave AH（`GIC-02` / `#557`）起，有界 `-c include.path=<file>` 与 `-c includeIf.{onbranch,gitdir,gitdir/i}:<cond>.path=<file>`（最大深度 10、循环检测、1 MiB 文件上限）已在共享级联与 `init` 重新初始化路径中求值，畸形被包含配置在写入仓库前即 fail-closed。普通非保护键沿用既有诊断行为（包括 history 配置、`config --type` 与非严格读取器对非法明文值的回显）；请勿通过普通键的 `-c` 传递机密值，因为命令行参数会留在 shell 历史与进程列表中。
+- **调用级作用域、可撤销 worker 租约与共享读取器（`CO-13`/`CO-20`/`CO-34`/`CO-02`/`CO-30`/`CO-10`/`CO-32`/`CO-33`/`CO-35`/`CO-11`/`CO-03`/`CO-12`）**：解析后的覆盖快照通过严格 Tokio task-local 可撤销租约（`CliConfigOverrideLease`，无进程全局 fallback）绑定到单次 CLI 调用。未绑定的直接库读取器、锁前 capture/upgrade/MCP worker 与未显式传播的 spawned task/线程不会看到其他调用的覆盖；获准的 `tokio::spawn`、`spawn_blocking` 和 `std::thread` worker 必须显式捕获并重绑该租约。在正常返回、报错、help 早退、panic 或 future 取消时租约立即原子撤销，后续读取返回 `None`，等待中的 worker 执行受控退出，保证取消前已复制的字符串不会被输出或持久化。
+  - **严格标量级联（`CO-02`）**：`read_cascaded_config_value_strict` 遵守同名最后覆盖优先、保留 present-empty 不回退、不解密被遮蔽的持久密文、未命中逐字委托原级联——覆盖 `init.defaultBranch`（显式 `init -b` 仍优先）、`merge.log`、`status.branch`（仅 short 格式，`--porcelain` 保持既有例外）、`core.quotePath`、`pull.rebase`（`branch.<name>.rebase` 与 CLI 选项仍优先）及 `diff.srcPrefix`/`diff.dstPrefix`。
+  - **`switch` 直接读取器（`CO-30`）**：`libra -c checkout.defaultRemote=<remote> switch <branch>` 与 `libra -c checkout.guess=<bool> switch <branch>` 生效并遵守最后覆盖优先（显式 `--no-guess`/`--guess` 仍优先；present-empty `-c checkout.defaultRemote=` 遮蔽持久远端并以歧义退出 128；畸形 `checkout.guess` 保持既有非法配置错误；覆盖不持久化）。普通 `libra checkout <branch>` 未接入远端跟踪猜测，请改用 `libra switch --track <remote>/<branch>`。
+  - **非严格、`core.fileMode` 与解密标量（`CO-10`/`CO-32`/`CO-33`/`CO-35`）**：`read_cascaded_config_value`（含 `commit.verbose` 与保持 `GIT_AUTHOR_*`/`GIT_COMMITTER_*` 环境变量优先级的用户身份）与 `read_cascaded_config_value_decrypted` 裁剪空白并在空串／纯空白覆盖时回退到持久作用域；非空解密覆盖不访问 vault。`core_file_mode()` 作为单一共享 helper 覆盖 `add`、`status`（前台校验、全量扫描与 `--check-dirty` 缓存）、`diff`、`commit`（`-a` 与 pathspec）、`stash`（整树与 pathspec `push`）以及 `update-index`：`core.fileMode` 与 `core.filemode` 两种拼写等价，无覆盖时保持平台默认值（Unix `true`、其它平台 `false`），显式 `--chmod`/`--cacheinfo` 仍优先，非法布尔值 fail-closed。
+  - **fresh 读取器与路径缓存（`CO-11`）**：`read_cascaded_config_value_fresh_conn` 与 `optional_cascaded_config_path`（`core.excludesFile`）应用非空覆盖、空值回退、保持本地 `Unusable` 隔离（本地损坏时不回退 global）、在 sync worker 线程显式重绑可撤销租约，并在存在活跃覆盖时旁路 `CONFIG_PATH_CACHE` 读写，避免预热缓存遮蔽覆盖或污染后续无覆盖调用。
+  - **内部聚合读取器（`CO-03`/`CO-12`）**：`read_cascaded_config_keys_by_prefix_strict`（`mergetool.*`）保持整个 prefix 的 ASCII 大小写不敏感匹配与原始键 `BTreeSet` 去重，使 `libra mergetool` 对未知覆盖键 fail-closed 并可直接使用受支持的 `merge.tool` / `mergetool.<tool>.cmd` 覆盖且不持久化；`read_cascaded_subsection_values_strict`（`merge.<driver>.driver`）按区分大小写（含点号）的 subsection 取最后覆盖、保留 present-empty、在解密前过滤被遮蔽的持久行，并驱动 `libra merge` 自定义 merge driver。
+- **`libra config` 精确读取、`--default`、来源显示与不支持组合拒绝（`CO-01`/`CO-08`/`CO-09`）**：未指定显式作用域的精确级联读取（`config get`、隐藏 `config --get`、普通裸读 `config <key>` 及普通裸读 `config --default <val> <key>`）按 `command → worktree → local → global → system` 优先级查找（同名最后覆盖生效；present-empty `-c key=` 算命中且不触发 `--default`；`--type`/`--bool`/`--int`/`--path` 类型规范化一致生效）。显式 `--local`/`--global`/`--system`/`--worktree` 不混入 command 作用域；合法 `config set` 仅写目标持久作用域，绝不持久化 `-c` 覆盖。`--show-origin` 输出 `command line:`、`--show-scope` 输出 `command`，`--json`/`--machine` 报告 `"origin": "command line:"`、`"scope": "command"`、`"default_applied": false`。将任意根 `-c` 与 `config get --all`/`--get-all`、`--get-regexp`/`get --regexp`、`config list`/`--list`/`-l`、带 `value-pattern` 的精确 `config get` 或 `config --file` 组合时，均在访问配置库、文件、提示或写入之前以 `LBR-CLI-002`（exit 129）拒绝——即使同时指定了显式作用域也同样拒绝（请改用持久作用域或去掉 `-c`）。带普通 `-c` 时的裸受保护键加 `--default` 仍以 `LBR-CLI-002` 拒绝，不提示、不写入。
+- **Wave AH `-c` 读取器收口（`GIC-02` / `#557` 与 `CSN-04` / `#762`）**：`DEFER-CFG-02` 已闭环（`-c` 在 `config --get-all`、`--get-regexp`、`--list` 中按级联生效）；`trailer.*`、`diff.indentHeuristic`（默认 `true`）、`core.quotePath`（`diff`/`show`/`blame`）、`repack.writeBitmaps`、`status.displayCommentPrefix`、`core.logAllRefUpdates`（`branch --create-reflog`）、`advice.amWorkDir`/`advice.mergeConflict`、`transfer.hideRefs` 与 `i18n.commitEncoding`/`i18n.logOutputEncoding` 均已接入 SQLite/Redb 共享 `-c` 级联。其余窄范围键（`core.editor`、`diff.external`、普通 `checkout` 远端猜测）继续优先使用环境变量、持久配置或显式 CLI 参数。
 
 ## 配置 schema 兼容性
 
@@ -291,7 +317,7 @@ libra config set vault.env.GEMINI_API_KEY
 
 #### `get <key>`
 
-获取配置值。按 local → global → system scope 级联，返回第一个匹配项（system 库不可读时跳过）。
+获取配置值。按 worktree → local → global → system scope 级联，返回第一个匹配项（system 库不可读时跳过）。
 
 | 标志 | 说明 |
 |------|------|
@@ -397,9 +423,9 @@ libra config path --global
 # Output: /home/user/.config/libra/config.db
 ```
 
-#### `edit`
+#### `edit` / `-e` / `--edit`
 
-不支持。Libra 使用 SQLite 存储，无法安全地通过文本编辑器 round-trip。详情见[设计动机](#设计动机为何不同于-gitjj)。
+在编辑器中打开所选作用域。Libra 将作用域导出为 `0600` 的 Git 配置格式临时文件，校验编辑后的文本，并在解析成功后只写回发生变化的条目。加密条目以注释形式的只读占位符导出（`# key = <REDACTED> (read-only)`）；修改或删除占位符不会改动加密值。语法错误不会写入任何内容，并在错误信息中保留临时文件路径。
 
 #### `generate-ssh-key --remote <name>`
 
@@ -443,7 +469,18 @@ libra config get vault.gpg.pubkey
 | `--passphrase-file <path>` | 从文件读取 key 口令（非交互下受保护 key 必填） |
 | `--replace` | 替换活动 key，先将当前公钥归档到历史 |
 
-**`libra init` 已经生成并启用了一把签名 key**（`source: generated`、`vault.signing=true`），因此在默认仓库里导入自己的 key **必须带 `--replace`**；否则导入会 fail-closed 报 `LBR-CONFLICT-002`（`an active GPG key already exists; pass --replace`）。被替换的 key 的公钥会先归档，使它此前签出的签名仍可验证。
+**`libra init` 已经生成了一把活动 vault GPG 密钥**（`source: generated`，`vault.signing` 保持未设置，默认不自动签名提交），因此在默认仓库里导入自己的 key **必须带 `--replace`**；否则导入会 fail-closed 报 `LBR-CONFLICT-002`（`an active GPG key already exists; pass --replace`）。被替换的 key 的公钥会先归档，使它此前签出的签名仍可验证。
+
+GnuPG home 发现路径（`import-gpg-key --list` 与 `--key`）及提交 OpenPGP 签名/验签按严格 `-c` → local → global → system 级联读取 `gpg.program`：未配置或空值在 `import-gpg-key` 中默认使用 `"gpg"`（按 `$PATH` 查找），在提交签名/验签中回退内置 vault 密钥；前导 `~/` 按 `$HOME` 展开；local 或 global 配置库不可读时以 `LBR-IO-001` fail-closed，绝不静默回退。
+
+相关签名与验签配置键（均按严格 `-c` → local → global → system 级联读取，路径/程序值展开前导 `~/`）：
+
+- `gpg.format`：严格区分大小写，仅接受精确小写 `openpgp`（默认）、`ssh`、`x509`（`x509` 报 `LBR-UNSUPPORTED-001`，非法大小写或未知值在触发签名时以 `LBR-CLI-002` fail-closed）。
+- `user.signingkey`：省略 `-S<keyid>` 时的默认签名键——外部 `gpg.program` 下为密钥 ID/指纹；`gpg.format=ssh` 下支持字面公钥（`key::<pubkey>` / `ssh-...`，经 `ssh-agent`）、`.pub` 公钥路径（经 `ssh-agent`）或私钥文件路径（无需 agent）。
+- `gpg.ssh.program`：SSH 签名/验签外部程序（默认 `ssh-keygen`）。
+- `gpg.ssh.allowedSignersFile`：OpenSSH allowed-signers 文件，用于 `-----BEGIN SSH SIGNATURE-----` 验签（支持 `namespaces="git"`、`valid-before`/`valid-after` 与多 principal）。
+- `gpg.ssh.revocationFile`：可选 OpenSSH 吊销列表，存在时向 `ssh-keygen -Y verify` 传递 `-r <file>` 拒绝被吊销签名者；配置但文件不存在时在 stderr 输出 `warning: ssh signing revocation file configured but not found: <path>` 并按未配置继续验签。
+- `gpg.minTrustLevel`：大小写不敏感的最低信任级别（`undefined`、`never`、`marginal`、`fully`、`ultimate`），非法值报 `LBR-CLI-002`（`invalid value for 'gpg.mintrustlevel'`）；对 OpenPGP 与 SSH 签名统一生效，并与 `merge --verify-signatures` 默认的 `marginal` 门取更严者。
 
 ```bash
 libra config import-gpg-key --list
@@ -700,25 +737,29 @@ libra config get core.filemode
 自动升级配置是保留命名空间，存储在
 `{LIBRA_HOME}/upgrade/settings.json`（默认 `~/.libra/upgrade/settings.json`；
 可用 `LIBRA_HOME` 环境变量覆盖基目录；当 `LIBRA_CONFIG_GLOBAL_DB` 隔离全局
-配置数据库时，settings 也随之落到该数据库所在目录），绝不落入 SQLite 存储。
-仅支持以下单值、`--global` 操作：
+配置数据库时，settings 也随之落到该数据库所在目录），绝不落入 `config_kv` 存储。
+仅支持针对 `upgrade.mode` 与 `upgrade.channel` 的以下单值、`--global` 操作：
 
 | 操作 | 行为 |
 | --- | --- |
-| `set --global upgrade.mode <v>` | 仅接受 `auto`/`manual`/`off`（大小写不敏感）；其它值为用法错误。原子写入。 |
+| `set --global upgrade.mode <v>` | 仅接受 `auto`/`manual`/`off`（大小写不敏感）；其它值为用法错误。原子写入并保留已有的 `upgrade.channel`。 |
 | `get --global upgrade.mode` | 读取存储的模式；文件缺失读作 `off`；文件损坏为硬错误（`LBR-UPGRADE-001`）。 |
-| `unset --global upgrade.mode` | 将 `mode` 重置为 `off` 并**保留**文件。 |
-| `list --global [--show-origin]` | 渲染文件承载的条目，origin 为 `file:{path}`。 |
+| `unset --global upgrade.mode` | 将 `mode` 重置为 `off` 并**保留**文件（同时保留已有的 `upgrade.channel`）。 |
+| `set --global upgrade.channel <v>` | 仅接受 `stable`/`beta`（大小写不敏感）；其它值为用法错误。原子写入 `settings.json` 并保留既有 `upgrade.mode`（绝不写入 `config_kv`）。 |
+| `get --global upgrade.channel` | 读取存储的发布通道；文件缺失或旧版文件不含 `channel` 字段时读作 `stable`；文件损坏为硬错误（`LBR-UPGRADE-001`）。 |
+| `unset --global upgrade.channel` | 清除显式 `channel` 覆盖（生效通道回退为 `stable`）并保留既有 `upgrade.mode`。 |
+| `list --global [--show-origin]` | 渲染文件承载的 `upgrade.mode`（以及显式设置时的 `upgrade.channel`），origin 为 `file:{path}`。 |
 
 所有其它可到达该命名空间的拼写均以用法错误 fail-closed（`LBR-CLI-002`，
-exit 129）：local/system 作用域、`--add`、`--get-all`、`--unset-all`、
+exit 129）：local/system/worktree/省略作用域、`--add`、`--get-all`、`--unset-all`、
 `--type` 类型转换、`--encrypt`/`--plaintext`/`--stdin`、
 `--remove-section`/`--rename-section`、`--default`、多个 action 拼写组合、
-带空白的 key/value 拼写（不做空白归一化），以及能匹配 `upgrade.mode` 的
-`--get-regexp` 模式。`config import` 会跳过 `upgrade.*` 条目并给出警告；
-`list` 与不匹配的 `--get-regexp` 模式会抑制 SQLite 中任何陈旧的
-`upgrade.*` 行，确保 settings 文件是唯一事实来源。settings 文件损坏为
-`LBR-UPGRADE-001`。
+带空白的 key/value 拼写（不做空白归一化）、未知 `upgrade.*` 键，以及能匹配
+`upgrade.mode` 的 `--get-regexp` 模式。`config import` 会跳过 `upgrade.*`
+条目并给出警告；`list` 与不匹配 `upgrade.mode` 的 `--get-regexp` 模式会抑制
+配置数据库中任何陈旧的 `upgrade.*` 行（并在匹配 `upgrade.channel` 且存在显式覆盖时
+投影文件承载的 `upgrade.channel` 条目），确保 settings 文件是唯一事实来源。
+settings 文件损坏为 `LBR-UPGRADE-001`。
 
 运行时由配置支撑的环境变量解析顺序是：
 
@@ -749,9 +790,9 @@ Git 将配置存储在明文 INI 文件中，用来保存 API keys、access toke
 
 它有意**不**支持的是 vault：在系统作用域存储加密密钥（`vault.*` 键或 `--encrypt` 值）会以用法错误被拒绝。在多用户 OS 环境中，root 拥有的 `/etc/libra` 下的系统级 unseal key 要么对普通用户不可读（破坏解密），要么全局可读（破坏加密）。系统范围的*密钥*应在 OS/环境层处理；Libra 把 vault 限定在 `--global`（用户级）与 `--local`（仓库）作用域。
 
-### 为什么没有 `config edit`？
+### `config edit` 如何在 SQLite 上保持安全？
 
-Libra 使用 SQLite 数据库（`config_kv` 表），而不是明文文件。将数据库行导出到文本编辑器，再把 unified diff 解析回 SQL `UPDATE`/`DELETE` 语句是危险的。具体而言，对于多值 key（如 `remote.origin.fetch`），明文表示缺少行级主键。重新排序、部分修改或删除行会阻止 Libra 准确地将文本更改映射回数据库行，最终不可避免地导致数据丢失或损坏。为保证数据一致性，必须使用稳健的 `set`、`--add`、`unset` 和 `list` 命令。
+Libra 将作用域导出为私有 `0600` 的 Git 配置格式临时文件，并在触碰数据库前解析编辑后的文本。只有值列表确实变化的 key 会被重写，未变化的 key 保持不动，加密条目显示为注释形式的只读 `<REDACTED>` 占位符，删除或修改不会生效。解析失败不会写入任何内容，并报告保留的临时文件路径。脚本化修改仍应使用精确的 `set`、`--add`、`unset` 和 `list` 接口。
 
 ### 为什么内置 SSH/GPG 密钥管理？
 
@@ -773,7 +814,7 @@ Git 在 key 未找到时以代码 1 退出，这在脚本中与其他错误难�
 | 子命令风格 | 无 | 有（`set/get/list/edit/path`） | 有（`set/get/list/unset/import/path`） |
 | 获取值 | `git config key` | `jj config get key` | `libra config get key` |
 | 列表 | `git config -l` | `jj config list` | `libra config list` |
-| 在编辑器中编辑 | `git config -e` | `jj config edit` | 不支持（SQLite 存储） |
+| 在编辑器中编辑 | `git config -e` | `jj config edit` | `libra config edit` / `-e` / `--edit` |
 | 正则搜索 | `git config --get-regexp` | 无 | `libra config get --regexp` |
 | 显示来源 | `git config --show-origin` | 无 | `libra config list --show-origin` |
 | 类型转换 | `--type=bool\|int\|path` | 无（TOML 类型） | `--type=bool\|int\|path` + `--bool`/`--int`/`--path`（读取与设置时均规范化） |
@@ -790,10 +831,10 @@ Git 在 key 未找到时以代码 1 退出，这在脚本中与其他错误难�
 | Env var 解析 | 无 fallback | 无 fallback | **CLI -> env -> repo -> global** |
 | Config 文件路径 | N/A | `jj config path` | **`libra config path`** |
 | 条件配置 | `includeIf` | `[[when]]` blocks | 不支持 |
-| Worktree scope | `--worktree` | `--workspace` | 不支持 |
-| 任意文件 | `--file <path>` | 无 | 不支持 |
+| Worktree scope | `--worktree` | `--workspace` | **`--worktree`** |
+| 任意文件 | `--file <path>` | 无 | **`--file <path>` / `-f <path>`**（读写 Git 格式文件；`--file -` 读 stdin） |
 | 存储格式 | INI 文本文件 | TOML 文本文件 | **SQLite + vault** |
-| Scopes | system/global/local/worktree | user/repo/workspace | **system/global/local**（system：仅纯配置，无 vault；无 worktree 作用域） |
+| Scopes | system/global/local/worktree | user/repo/workspace | **system/global/local/worktree**（system：仅纯配置，无 vault） |
 | 只列 key 名 | `--name-only` | 无 | **`--name-only`** |
 | 多值 add | `--add` | 无 | **`set --add`** |
 | Stdin 输入 | 无 | 无 | **`set --stdin`** |
@@ -807,7 +848,6 @@ Git 在 key 未找到时以代码 1 退出，这在脚本中与其他错误难�
 | `LBR-REPO-001` | 不在 libra 仓库内（local scope） | 使用 `libra init` 初始化，或使用 `--global` |
 | `LBR-CLI-002` | 在 `--system` 作用域使用 vault 加密密钥（`vault.*`/`--encrypt`） | vault 密钥改用 `--global` 或 `--local` |
 | `LBR-CLI-003` | key 未找到且未提供 `--default` | 用 `libra config list` 检查 key 名称 |
-| `LBR-CLI-002` | 使用了 `edit` 子命令（不支持） | 使用 `set`、`get`、`unset`、`list` 子命令 |
 | `LBR-IO-001` | 读取配置数据库失败 | 检查 `.libra/libra.db` 的文件权限 |
 | `LBR-IO-001` | 显式作用域的配置存储缺失或不可读（`--system --list`、`--global --list`） | 检查配置数据库是否存在及其文件权限 |
 | `LBR-IO-002` | 写入配置数据库失败 | 检查文件权限和磁盘空间 |
@@ -815,7 +855,7 @@ Git 在 key 未找到时以代码 1 退出，这在脚本中与其他错误难�
 ## 兼容性说明
 
 - `libra vault` 已移除。请改用 `libra config generate-ssh-key`、`libra config generate-gpg-key` 和 `libra config get vault.*`。
-- 不支持 `libra config edit`（见上方设计动机）。
+- `libra config edit` / `-e` / `--edit` 将作用域导出为 Git 配置格式临时文件，校验后只写回变化条目。
 - 旧仓库可能仍包含遗留的 `vault.gpg_pubkey` 条目；新写入使用 `vault.gpg.pubkey`。
 
 ## SSH 认证与捕获诊断
@@ -873,3 +913,233 @@ HTTPS和Git传输没有这一特定上限。若服务器提供HTTPS端点，SSH�
 
 成功discovery的子程序若等待请求，通常会耗尽100 ms原生退出观察窗口，每次discovery
 分别承担该成本。这与两秒直接子程序清理预算分开，不构成性能基准或任意后代清理保证。
+
+pattern unset with no match exits 5.
+
+value pattern replaces one matching value.
+
+invalid set pattern exits 6.
+
+replace-all refuses upgrade.mode.
+
+bool-or-str shortcut matches the type value.
+
+conflicting type switches exit 129.
+
+config --file - reads stdin.
+
+section subcommands match the legacy flags.
+
+path and default stay compatible.
+
+config list matches unscoped list.
+
+config --file reads a git-style file.
+
+regexp no-match exits 1 with empty stdout.
+
+single unset of multiple matches exits 5.
+
+invalid get pattern exits 6.
+
+get value pattern miss exits 1.
+
+nul list records use key newline value nul.
+
+multiline values stay literal and secrets stay redacted.
+
+cascade get skips an unreadable system store.
+
+missing global store follows the recorded git result.
+
+corrupt config stores keep the migration classification.
+
+replace-all rewrites every matching value.
+
+color list and json emit ansi.
+
+expiry-date shortcut matches the type value.
+
+an existing config lock fails with no write.
+
+file writes reject vault options.
+
+edit temp files are mode 0600.
+
+a syntax error in an edit keeps the temp path.
+
+edit placeholders do not change encrypted entries.
+
+edit uses core.editor and fails closed without one.
+
+config unset subcommand matches legacy unset.
+
+config list subcommand matches the legacy flags.
+
+config get without a section exits 1.
+
+missing key get exits 1.
+
+fixed-value unset without a pattern exits 129.
+
+json envelope mirrors the no-section exit.
+
+name-only prints keys.
+
+fixed-value get matches the whole value.
+
+encrypted get stays redacted.
+
+explicit scope list prints one scope.
+
+missing system list exits 128.
+
+unreadable system get exits 1.
+
+fixed-value set replaces the literal value.
+
+upstream replace cases pass.
+
+upstream color get and set pass.
+
+invalid colors fail and do not store.
+
+absolute expiry dates match git timestamps.
+
+upstream expiry get and list pass.
+
+config file read exit-code exception.
+
+edit refuses stdin and blobs.
+
+edit does not export upgrade.mode.
+
+upstream file-write cases match git bytes.
+
+list json keeps order and adds scope.
+
+upstream list and regexp cases pass.
+
+invalid unset pattern exits 6.
+
+invalid key without a section writes nothing.
+
+encrypted unset matches plaintext.
+
+removed_count equals deleted values.
+
+config unrecognized type exit-code exception.
+
+bool-or-int canonicalizes ints and booleans.
+
+replace-all with the wrong arity exits 129.
+
+file reads keep file order.
+
+file and another source together exit 129.
+
+writing stdin or a blob fails.
+
+config blob read resolves a revision.
+
+file origin labels distinguish file blob and stdin.
+
+get prints the last value matching the pattern.
+
+edit imports a changed temp file in one transaction.
+
+config set subcommand matches the legacy write.
+
+fatal: unrecognized --type argument.
+
+bool-or-str and bool-or-int preserve and canonicalize.
+
+type=expiry-date prints a unix timestamp.
+
+config --file writes through a lock and rename.
+
+invalid key pattern exits 6.
+
+key without a section exits 1.
+
+missing key get-all exits 1.
+
+key without a section exits 1 or 2.
+
+regexp success lists matches.
+
+show-origin list honors the selected scope.
+
+show-origin quotes paths and marks command-line defaults.
+
+upstream show-origin cases pass.
+
+upstream show-scope cases pass.
+
+expiry special words match the recorded git result.
+
+cannot overwrite multiple values with a single value.
+
+multi-value overwrite is a conflict.
+
+extended upstream replace cases pass.
+
+get-regexp prints key space value in insertion order.
+
+validation JSON envelope keeps the overridden exit code.
+
+get --default prints the default when the pattern misses.
+
+show-origin prefixes file colon and a TAB.
+
+show-scope prints the scope name and a TAB.
+
+missing key unset exits 5.
+
+upgrade.mode origin is file colon and the settings path.
+
+config --file does not follow include or includeIf.
+
+git config syntax parses like git.
+
+file mutations match git bytes.
+
+unset-all deletes only matching values.
+
+config unset missing key exits 5.
+
+scoped regexp keeps upgrade.mode fail-closed only for global.
+
+already compatible config surface still passes.
+
+type=color prints an ANSI sequence.
+
+config get --value matches the legacy value pattern.
+
+legacy and subcommand config entries match.
+
+explicit system list on a missing store exits 128.
+
+仓库格式校验适用于打开仓库的命令，但 `config` 自身豁免，便于修复 `core.repositoryformatversion` 与 `extensions.*`。
+
+
+## Wave AC 新增配置键
+
+- `advice.checkoutAmbiguousRemoteBranchName`（`CFP-05`）：控制 `checkout`/`switch` 多远端 DWIM 歧义时的 `hint:` 建议输出。
+- `blame.showEmail`（`CSN-01`）：控制 `libra blame` 默认是否显示作者邮箱（可由 `-e`/`--show-email` 与 `--no-show-email` 覆盖）。
+- `core.hooksPath`（`CSN-06`）：沙箱化钩子目录覆写（优先级 `core.hooksPath` → `.libra/hooks` → `.git/hooks`；支持相对/绝对/`~/` 路径；空值禁用钩子且不回退）。
+- `log.showSignature`（`CSN-10`）：控制 `libra log` 与 `libra show` 默认是否输出签名校验（可由 `--show-signature`/`--no-show-signature` 覆盖）。
+- `diff.renames=copies|copy`（`DFP-09`）、`core.whitespace`（`tab-in-indent` 与 `indent-with-non-tab` 冲突退出 128，以及 `incomplete-line`/`-incomplete-line`；`DFP-14`/`16`）、`color.branch.{upstream,plain}` 与 `color.branch` > `color.ui` 级联（`RBT-06`）、`core.pager` 分页器优先级（`LSD-11`）。
+## Wave AE 补充说明（`GIC-16`）
+
+- 在写入配置时校验 `extensions.objectformat`（合法哈希格式及与 `core.objectformat` 一致性）与 `extensions.refstorage`（接受 `files`，拒绝 `reftable` 与非法值），同时保留 `config` 修复损坏仓库扩展键的能力（`TC-1706`）。
+
+## Wave AG 补充说明（`LSD-07`、`LSD-08`）
+
+- **无值配置键支持（`LSD-07` / `#950`、`LSD-08` / `#951`）**：跨根级 `-c <key>`、`--file`、SQLite 与 Redb 双后端支持无值配置键；布尔配置读取（如 `log.decorate` → `short`）按隐式 `true` 解析，要求字符串值的配置键（如 `log.excludeDecoration`）按 Git 同文 `missing value` 诊断处理。
+
+## Wave AH 补充说明（`GIC-02`、`GIC-15`）
+
+- **有界 `-c include.path` 与 `includeIf`（`GIC-02` / `#557`）**：支持 `-c include.path` 与 `includeIf.{onbranch,gitdir,gitdir/i}`（最大深度 10、防环与 1 MiB 文件上限，`TC-1703`）。
+- **`DEFER-CFG-02` 与 `-c` 读取器收口（`GIC-02` / `#557`）**：`-c` 覆盖完整贯通 `config --get-all`/`--get-regexp`/`--list`/`value-pattern`，并接入 `trailer.*`、`diff.indentHeuristic`、`core.quotePath`、`repack.writeBitmaps`、`status.displayCommentPrefix`、`core.logAllRefUpdates`、`advice.amWorkDir`/`advice.mergeConflict` 与 `transfer.hideRefs`。
+- **Shell 别名与只读 Git 布局 `[alias]` 回退（`GIC-15` / `#945`）**：支持 `!` 前缀 shell 别名（仓库根目录执行、`GIT_PREFIX`、参数透传、退出码传播与 `trace: run_command:`），并在 Libra DB 缺失别名时只读回退解析 Git 布局配置（`.git/config`、裸 `config`、`GIT_DIR/config`、`GIT_CONFIG_GLOBAL`、`~/.gitconfig`、XDG 配置）。

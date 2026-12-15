@@ -11,7 +11,7 @@ libra push [OPTIONS] [<repository> [<refspec>...]]
 
 ## 说明
 
-`libra push` 将提交、树、blob 和标签从本地仓库传输到远程。无参数调用时，它会把当前分支推送到已配置的上游远程。已配置的本地 upstream（`branch.<name>.remote=.`）会在任何网络写入前被拒绝（`LBR-CLI-003`，退出 129；Git `push` 为 128，属有意差异）。本地 upstream 上的网络操作延后到 [issues/480 HP-16](https://github.com/libra-tools/libra/issues/480)。显式仓库参数 `.` 仍走现有的 `remote '.' not found`。给出 `repository` 和一个或多个 `refspec` 值时，所有 refspec 会在任何网络写入前完成校验，然后作为一个 receive-pack 请求发送。`--tags` 推送所有本地标签，`--mirror` 将本地分支/标签 refs 镜像到远程，包括删除远程独有 refs。
+`libra push` 将提交、树、blob 和标签从本地仓库传输到远程。无参数调用时，它会把当前分支推送到已配置的上游远程，包括本地 upstream（`branch.<name>.remote=.`，由 [issues/480 HP-16](https://github.com/libra-tools/libra/issues/480) 交付）。`<repository>` 参数可以是已配置的远端名称、URL、本地仓库路径（含 `.`），或未配置为远端但在磁盘上存在的裸名（已配置的同名远端始终优先；若读取远端配置失败，命令直接以 `LBR-REPO-002` 失败，不做路径回退）。匿名目标推送后仍会在本地数据库写入 `refs/remotes/<参数原文>/<branch>` 跟踪行（与 Git 不为匿名远端写跟踪分支的行为不同）。给出 `repository` 和一个或多个 `refspec` 值时，所有 refspec 会在任何网络写入前完成校验，然后作为一个 receive-pack 请求发送。`--tags` 推送所有本地标签，`--mirror` 将本地分支/标签 refs 镜像到远程，包括删除远程独有 refs。
 
 该命令会与远程协商以确定缺失对象，把它们打包为单个 pack 文件，并随 ref-update 请求一起发送。如果远程 ref 已分叉（非快进），除非使用 `--force`，否则推送会被拒绝。
 
@@ -35,11 +35,11 @@ LFS 跟踪文件会在 HTTP 推送期间透明上传，不需要单独执行 `lf
 
 `--force-with-lease=<ref>:<expect>` 的期望值按本地修订表达式解析（因此 `main:main^` 表示「远端仍指向我 `main` 的父提交」）。租约不匹配时以 `LBR-CONFLICT-002` 拒绝，诊断含 `stale info`，远端引用不变；租约匹配时允许非快进更新与删除。
 
-`--force` 与 `--force-with-lease` 可以同时使用：`--force` 会覆盖过期的租约（或非快进拒绝）并执行更新，人读输出标记为强制更新（`(forced update)`）；未给 `--force` 时租约不匹配仍会拒绝。
+`--force` 与 `--force-with-lease` 可以同时使用：`--force` 会覆盖过期的租约（或非快进拒绝）并执行更新，即使该更新本身是快进也会在人读输出中标记为强制更新（`(forced update)`）；未给 `--force` 时租约不匹配仍以 `LBR-CONFLICT-002`（`stale info`）拒绝。
 
 向本地 Libra 仓库推送、且目标仓库已检出该分支时，会读取目标的 `receive.denyCurrentBranch`：`warn` 更新分支并输出 `warning: updating the current branch`，`ignore` 静默更新，其它取值（或未配置）以 `LBR-REPO-003` 拒绝。允许更新时只改目标引用，目标工作区与索引保持不变（与 Git 一致，因此目标随后会把该检出文件报为已修改）。
 
-只给仓库的推送（`libra push <remote>`）会按配置写入顺序使用全部 `remote.<name>.push` 值，并与命令行 refspec 走同一引擎（支持通配符与负向 refspec）。命令行给出 refspec（或 `--tags`/`--mirror`）时完全忽略该配置；两者都没有时只给仓库的推送被拒绝（`repository-only push requires a refspec, --tags, or --mirror`，`LBR-CLI-002`；Git 此时按 `push.default` 回落，属有意差异）。
+只给仓库的推送（`libra push <remote>`）会按配置写入顺序使用全部 `remote.<name>.push` 值，并与命令行 refspec 走同一引擎（支持通配符与负向 refspec）。命令行给出 refspec（或 `--tags`/`--mirror`）时完全忽略该配置；两者都没有时按 `push.default`（默认 `simple`，支持 `nothing`/`current`/`upstream`/`tracking`/`simple`/`matching`）回退，并在启用 `push.autoSetupRemote=true` 时自动建立上游跟踪（`CFP-03`）。
 
 ### `--prune` / 通配符 / 负向 refspec
 
@@ -51,20 +51,24 @@ refspec 可含单个 `*` 通配符：`refs/heads/feature/*` 把每个匹配的�
 
 | 标志 / 参数 | 说明 | 示例 |
 |-------------|------|------|
-| `<repository>` | 远程名称（例如 `origin`）。使用 `<refspec>`、`--tags` 或 `--mirror` 时必需。 | `libra push origin main` |
+| `<repository>` | 远端名或本地仓库路径/URL（含未配置但在磁盘上存在的裸名）。使用 `--all`/`--branches` 时可省略（回落到 `branch.<当前分支>.remote`）；使用 `<refspec>`、`--tags` 或 `--mirror` 时省略仓库会报 `repository is required when specifying refspecs, --tags, or --mirror`（`LBR-CLI-002`）。 | `libra push origin main` |
 | `<refspec>...` | 本地 ref、`<src>:<dst>` 映射，或 `:<dst>` 删除。多个值作为一个更新集合发送。 | `libra push origin main feature:release` |
-| `-u`, `--set-upstream` | 单分支推送成功后设置上游跟踪分支。 | `libra push -u origin feature-x` |
+| `-u`, `--set-upstream` | 推送成功后设置上游跟踪分支。与 `--all`/`--branches` 同用时为每个分支设置上游（含已最新分支）且可省略 `<repository>`；目标须为已配置远端；全部上游在一个事务内写入，失败则全部不写（Git 逐个写入、失败继续）。全部已最新时在 `Everything up-to-date` 之后仍逐行报告上游，`-q` 时不报告。 | `libra push -u --all` |
 | `-f`, `--force` | 允许覆盖远程历史的非快进更新。 | `libra push --force origin main` |
 | `-d`, `--delete` | 删除命名的远程 ref（每个 `<refspec>` 改写为 `:<ref>` 删除）。至少需要一个 ref；与 `--set-upstream`/`--tags`/`--mirror` 互斥。 | `libra push -d origin feature-x` |
 | `-n`, `--dry-run` | 执行协商和对象收集，但跳过实际上传。报告会推送什么。 | `libra push --dry-run` |
+| `--all`, `--branches` | 按 refname 顺序推送全部本地 `refs/heads/*` 分支到同名远端分支（不含标签）；可省略 `<repository>`；与 `--delete`/`--tags`/`--mirror` 及显式 refspec 互斥；支持重复与混用别名。 | `libra push --all origin` |
 | `--tags` | 推送所有本地 `refs/tags/*` refs。已存在且相同的远程标签会跳过。 | `libra push --tags origin` |
 | `--mirror` | 将本地 `refs/heads/*` 和 `refs/tags/*` 镜像到远程，删除远程独有分支/标签 refs。配合 `--dry-run` 预览。 | `libra push --mirror --dry-run origin` |
 | `--signed` | 用**仓库签名 key**（生成或导入）构造 GPG 签名的推送证书；远程未宣告 `push-cert` 能力或缺签名 key 时报错。 | `libra push --signed origin main` |
 | `--no-verify` | 绕过 `pre-push` hook。为兼容而接受的 **no-op**：Libra 的 push 不运行客户端 `pre-push` hook，故无可绕过。 | `libra push --no-verify origin main` |
-| `--no-progress` | 在 stderr 抑制进度条（“Compressing objects” / “Writing objects” reporters），对齐 `git push --no-progress`。 | `libra push --no-progress origin main` |
+| `--progress` | 在 stderr 强制输出 Git 风格进度行（编码对象非空时输出 `Writing objects: 100% (<n>/<n>), done.`），即使 stderr 非终端或给定 `-q` 亦然；可重复且与 `--no-progress` 按最后出现者生效；`--json`/`--machine` 与 `--progress=json` 下不输出文本行。若 `--progress` 后紧跟全局模式词（`json`/`text`/`none`/`auto`），仍按全局 `--progress <MODE>` 解析；要对名为这些词的远端强制进度须写 `libra push --progress -- text main`（`--progress=<MODE>` 只选全局模式，不强制进度行）。 | `libra push --progress origin main` |
+| `--no-progress` | 在 stderr 抑制进度条（“Compressing objects” / “Writing objects” reporters）及强制进度行，对齐 `git push --no-progress`；可重复且与 `--progress` 按最后出现者生效。 | `libra push --no-progress origin main` |
 | `--json` | 向 stdout 输出结构化 JSON 信封（全局标志）。 | `libra push --json` |
 | `--machine` | 紧凑单行 JSON；抑制进度（全局标志）。 | `libra push --machine` |
 | `--quiet` | 抑制 stdout 摘要；警告仍写入 stderr。 | `libra push --quiet` |
+
+作为隐藏 stdio 服务端启用 `--namespace` 或 `GIT_NAMESPACE` 时，receive-pack applies namespace ref updates through report-status（单引用 CAS 写入 SQLite `namespace_reference` 并向客户端返回无命名空间前缀的 `report-status` 帧）。
 
 ## 常用命令
 
@@ -311,7 +315,8 @@ Dry-run：
 - `objects_pushed` 是生成 pack 中的对象数；新 ref 的目标已被远端通告时可为 `0`
 - `bytes_pushed` 是 pack 数据大小（字节）；dry-run 时为 `0`，真实零对象更新则报告 SHA-1 的 32 字节或 SHA-256 的 44 字节空 pack
 - `lfs_files_uploaded` 统计已传输的 LFS 对象（仅 HTTP 传输）
-- 使用 `-u` / `--set-upstream` 时，`upstream_set` 非 null
+- 仅当 `-u` / `--set-upstream` 恰好写入一个上游时，`upstream_set` 非 null（写入零个或多个时为 `null`）
+- `upstreams_set` 为 `[{"branch": "<本地分支>", "upstream": "<远端>/<远端分支>"}]` 数组，按 refname 顺序列出本次 `-u` / `--set-upstream` 写入的全部上游（未写入或 `--dry-run` 时为空数组，全部已最新时同样列出）
 - `warnings` 包含强制推送警告或其他建议性消息
 
 ## Refspec 语义
@@ -336,11 +341,13 @@ Dry-run：
 
 ### 为什么要求显式的 repository+refspec 组合？
 
-Git 允许 `git push origin`（将当前分支推送到同名远程分支），并把 `repository` 与 `refspec` 视为相互独立的可选参数，带有复杂默认规则（`push.default`、`remote.pushDefault`、分支跟踪配置）。这种灵活性是意外推送到错误分支的知名来源。Libra 有意采取更受限的立场：命名远程时也必须命名 ref。裸 `libra push` 形式（无参数）使用跟踪配置，语义明确。这在不降低脚本化或 agent 驱动工作流表达力的前提下，消除了整类“我不小心推到了生产分支”的错误。
+Git 允许 `git push origin`（将当前分支推送到同名远程分支），并把 `repository` 与 `refspec` 视为相互独立的可选参数，带有复杂默认规则（`push.default`、`remote.pushDefault`、分支跟踪配置）。这种灵活性是意外推送到错误分支的知名来源。Libra 有意采取更受限的立场：命名远程时也必须命名 ref，除非显式给出集合选择器（`--all`/`--branches`、`--tags` 或 `--mirror`）或配置了 `remote.<name>.push`。裸 `libra push` 形式（无参数）和省略仓库的 `libra push --all` 使用当前分支的跟踪配置，语义明确。这在不降低脚本化或 agent 驱动工作流表达力的前提下，消除了整类“我不小心推到了生产分支”的错误。
+
+关于 `--all`/`--branches` 与 Git 的差异：发送前校验为全有或全无（任一分支非快进即以 `LBR-CONFLICT-002`、退出码 128 整次拒绝，不写入其它分支；Git 逐 ref 推送并退出 1）；发送后若中途失败（如本地 Git 目标逐 ref 写入中途出错），已提交的远端 ref 不会回滚，重跑 `libra push --all` 可使目标收敛，已配置远端可通过 `libra fetch <remote> +refs/heads/<branch>:refs/remotes/<remote>/<branch>` 恢复本地跟踪引用；此外分离 HEAD 下 `libra push --all` 仍报 `LBR-REPO-003`（Git 允许）。
 
 ### 为什么继续拒绝本地文件远程？
 
-Libra 仍将本地文件远程 push 视为有意不同的表面。C8 ref update 扩展适用于网络 receive-pack 传输；本地路径远程继续 fail closed，以避免未定义的并发文件系统变更语义。
+本地文件远程 push 已支持（issues/480 HP-07/HP-08）：Libra 目标在单事务内写入对象并 CAS 更新 refs，Git 目标编码 self-contained pack + idx 并通过 `<ref>.lock` 原子更新；网络 receive-pack 的 C8 ref update 扩展同样适用。
 
 ### 为什么集成 LFS push？
 
@@ -360,6 +367,8 @@ Git LFS 需要单独的二进制（`git-lfs`）和 post-push hook 来上传大�
 | 删除远程分支 | `libra push -d origin branch` 或 `libra push origin :branch` | `git push -d origin branch` / `git push origin :branch` | `jj git push --delete branch` |
 | 推送标签 | `libra push --tags origin` | `git push --tags origin` | N/A |
 | 镜像预览 | `libra push --mirror --dry-run origin` | `git push --mirror --dry-run origin` | N/A |
+| 强制进度输出 | `libra push --progress`（在 stderr 输出 `Writing objects: 100% (<n>/<n>), done.`；与 `--no-progress` 后者生效） | `git push --progress` | N/A |
+| 抑制进度输出 | `libra push --no-progress` | `git push --no-progress` | N/A |
 | 结构化输出 | `--json` / `--machine` | 无 | 无 |
 | 远程名称建议 | 模糊匹配 “did you mean?” | 无 | 无 |
 | 错误提示 | 每种错误都有可操作提示 | 最少 | 最少 |
@@ -373,12 +382,14 @@ Git LFS 需要单独的二进制（`git-lfs`）和 post-push hook 来上传大�
 |------|--------|------|------|
 | HEAD 已分离 | `LBR-REPO-003` | 128 | "checkout a branch before pushing" |
 | 未配置远程 | `LBR-REPO-003` | 128 | "use 'libra remote add' to configure a remote" |
-| 找不到远程 | `LBR-CLI-003` | 129 | "use 'libra remote -v'" + 模糊 "did you mean?" |
-| 已配置本地 upstream（`branch.<name>.remote=.`） | `LBR-CLI-003` | 129 | 用 `libra branch --unset-upstream` 清除；网络支持见 issues/480 HP-16（Git `push` 为 128，属有意差异） |
+| 找不到远程（含未配置且在磁盘上不存在的裸名；Git 退出 128 并报 `does not appear to be a git repository`） | `LBR-CLI-003` | 129 | "use 'libra remote -v'" + 模糊 "did you mean?" |
 | 无效 refspec | `LBR-CLI-002` | 129 | "use '\<name>' or '\<src>:\<dst>'" |
+| `--all`/`--branches` 与 `--delete`/`--tags`/`--mirror` 或 refspec 互斥（Git 退出 128） | `LBR-CLI-002` | 129 | -- |
+| 不带仓库且不带 `--all`/`--branches` 的 `-u`（`--set-upstream requires a repository unless --all/--branches is given`） | `LBR-CLI-002` | 129 | -- |
+| `-u --all`/`--branches` 指向匿名路径/URL/裸名（`--set-upstream with --all/--branches requires a configured remote`） | `LBR-CLI-002` | 129 | -- |
 | 找不到源 ref | `LBR-CLI-003` | 129 | "verify the local branch/ref exists" |
-| 本地文件远程 | `LBR-CLI-003` | 129 | "push supports network remotes only" |
-| 无效远程 URL | `LBR-CLI-002` | 129 | "check the remote URL" |
+| 无效远程 URL 或裸名指向非仓库路径 | `LBR-CLI-002` | 129 | "check the remote URL with 'libra remote get-url \<name>'" |
+| 读取远端配置失败 | `LBR-REPO-002` | 128 | "try 'libra status' to verify repository state" |
 | 认证失败 | `LBR-AUTH-001` | 128 | "check SSH key or HTTP credentials" |
 | discovery 期间 SSH 公钥拒绝 | `LBR-AUTH-002` | 128 | 检查实际选择的密钥、SSH agent 与仓库权限；参阅 [SSH 设置指南](https://libra.tools/en/docs/getting-started/ssh) |
 | Discovery 失败 | `LBR-NET-001` | 128 | "check the remote URL and network connectivity" |
@@ -452,15 +463,22 @@ Clone 将主机核验指引放在结构化 hints 中；其它命令边界在 mes
 
 ## SSH 认证与捕获诊断
 
-Libra 以 `BatchMode=yes` 启动 SSH（用于非交互、非 TTY、JSON 与 machine 调用方）。
-在人类终端且有效政策为 `ask`（`ssh.strictHostKeyChecking` 未设或为 `ask`）时，
-首次连接未知 SSH 主机会显示与 Git 相容的指纹确认提示；接受后把主机密钥写入你
-OpenSSH 配置的目的 known-hosts，并继续原命令；拒绝、EOF 或主机密钥变更则失败
-关闭。Libra 不询问私钥口令——重试前请先在 `ssh-agent` 中加载或解锁加密私钥。
-主机信任应先通过可信服务商控制台或其它可信渠道核对指纹，再手动更新
-`~/.ssh/known_hosts`；也可以单独建立交互 SSH 连接，核对显示的指纹后才接受。
-`ssh -T git@github.com` 是 GitHub 示例，请使用实际仓库 SSH 用户、主机和端口，
-不要接受未经核验的指纹。
+Libra 在所有场景下**始终**以 `BatchMode=yes` 启动 SSH 传输。未知主机密钥确认是
+独立的 Libra 提示，仅在同时满足以下条件时启用：human 输出模式（排除 `--json` 与
+`--machine`）、`stdin`/`stdout`/`stderr` 全部为真实 TTY（无环境变量绕过）、Libra
+策略与同一 transport 选项下的 OpenSSH `ssh -G` 有效策略均为 `ask`、
+`UserKnownHostsFile` 未被禁用（非 `none` 或 `/dev/null`），且无有效
+`ProxyCommand`/`ProxyJump`。首次连接未知主机时，Libra 以单流 `64 KiB` 有界读取
+运行 `ssh -G` 与 `ssh-keyscan`，完整校验扫描公钥 wire 格式（仅允许 `ssh-ed25519`、
+`ssh-rsa`、`ecdsa-sha2-nistp256/384/521`）并将展示的算法与 SHA-256 指纹同源绑定：
+输入 `yes` 会追加全部已展示的有效密钥，输入单个 SHA-256 指纹（可选忽略大小写的
+`SHA256:` 前缀，Base64 主体**区分大小写**，仅唯一匹配）则只追加该对应密钥，既有
+`known_hosts` 字节保持完整；拒绝、EOF、歧义/未匹配输入或主机密钥变更均
+fail-closed（写入 I/O 失败会提示手动检查可能的部分写入且绝不重试）。Libra 不询问
+私钥口令——重试前请先在 `ssh-agent` 中加载或解锁加密私钥。主机信任应先通过可信服
+务商控制台或其它可信渠道核对指纹，再接受或手动更新 `~/.ssh/known_hosts`；也可以
+单独建立交互 SSH 连接，核对显示的指纹后才接受。`ssh -T git@github.com` 是 GitHub
+示例，请使用实际仓库 SSH 用户、主机和端口，不要接受未经核验的指纹。
 
 上述严格的 discovery 公钥拒绝使用固定 hint：检查
 `libra config list --ssh-keys`、SSH agent 与仓库权限，并链接
@@ -471,8 +489,12 @@ OpenSSH 配置的目的 known-hosts，并继续原命令；拒绝、EOF 或主�
 接受该 SSH discovery 失败的 `LBR-AUTH-002` 与旧 `LBR-NET-002`。
 
 `ssh.strictHostKeyChecking` 保留既有 `ask`、`yes`、`accept-new`、`no` 设置。
-`ask` 不向 SSH 传递该选项，由用户 SSH 配置决定；`BatchMode=yes` 仍禁止
-交互决定。显式设置会转交 SSH，请按仓库需求选择主机信任策略。
+`ask` 不向 SSH 传递该选项，由用户 SSH 配置决定（OpenSSH `ssh -G` 有效策略仍决
+定 Libra 提示是否具备资格）；`BatchMode=yes` 仍禁止 OpenSSH 交互决定。显式设置会
+转交 SSH。任意作用域（环境变量、`-c`、local、global、system）的
+`ssh.strictHostKeyChecking` 配置读取失败或非法值均会在启动 SSH / `ssh-keyscan`
+之前 fail-closed，保留配置错误分类（读取失败 `LBR-IO-001`、非法值 `LBR-CLI-002`）
+并给出键名、作用域与修复提示。请按仓库需求选择主机信任策略。
 
 SSH stderr 在终端会话中也始终捕获，从子程序启动时便持续读取，最多保留64 KiB，
 其余字节继续计数并计算摘要。用户错误只含固定文字与可用的本地退出状态，不
@@ -544,4 +566,30 @@ HTTP(S) 广告声明仓库为空后，仍会校验剩余的全部 pkt-line 帧�
 
 ## Issue #477 notes
 
-拒绝对本地 upstream（`remote=.`）执行
+早期关于本地 upstream（`remote=.`）的拒绝策略已由 issues/480 HP-16 取代；本地 upstream 现已作为匿名本地目标直接推送。
+
+## `ext::` 传输策略
+
+ext:: transport follows the configured policy
+
+ext:: denial does not spawn a child
+
+ext:: transports pass GIT_NAMESPACE and the working directory to the spawned command
+
+ext:: runs the command as an argument vector and does not use a shell
+
+ls-remote lists namespace refs with their full refs/namespaces prefix
+
+ext:: with --namespace pushes and lists refs inside that namespace
+
+默认情况下，`ext::` 远程 spec 会在 SSH spec 解析之前且不启动任何子进程时被拒绝。`push` 对被拒绝的 `ext::` 远程返回 `LBR-CLI-002` 与退出码 `129`（消息含 `transport 'ext' not allowed`），这是相对 Git `fatal` 退出码 `128` 的显式兼容差异。策略允许时，Libra 按 `git-remote-ext` 规则展开命令模板（无 shell），设置 `GIT_EXT_SERVICE`/`GIT_EXT_SERVICE_NOPREFIX` 并向子进程传递 `GIT_NAMESPACE` 与当前工作目录。存于 `namespace_reference` 的命名空间引用已接入单引用原子 CAS、`maintenance` GC 根、`fsck` 缺失目标检测、cloud 元数据备份/恢复以及 `ls-remote` 的完整 `refs/namespaces/...` 列表输出；配合隐藏 stdio 服务端 `receive-pack`（`I1048-06`）与 `upload-pack`（`I1048-08`），`ext::` 与 `--namespace` 已可端到端在命名空间内完成推送与列表（`I1048-07`）。
+## Wave AE 补充说明（`CFP-03`、`CFP-04`、`CFP-20`）
+
+- 支持 `push.default` 回退（`nothing`/`current`/`upstream`/`tracking`/`simple`/`matching`）、`push.autoSetupRemote`、`HEAD` refspec、`tag <name>` 简写与 `-u :<branch>` 删除（`CFP-03`）。
+- 支持 `+` 强制 refspec、`--signed[=<true|false|if-asked>]` / `--no-signed`、`--receive-pack` / `--exec` push-cert 投递与服务端钩子，以及对齐的多远端 DWIM 跟踪提示（`CFP-04`）。
+- 支持展开 `remotes.<group>` 远端组，并在与 `--atomic` 组合时拒绝执行（`TC-2158`、`TC-2266`；`CFP-20`）。
+## Wave AF 补充说明（`CFP-02` — 收口 `#531`）
+
+- **非原子部分推送（`DEFER-PS-03`）**：未启用 `--atomic` 时快进引用正常更新，被拒引用输出 `! [rejected]` 并以退出码 `1` 结束。
+- **默认推送远端优先级（`DEFER-PS-04/06`）**：按 `branch.<name>.pushRemote` > `remote.pushDefault` > `branch.<name>.remote` 解析，并对齐分离 HEAD / 空仓库 `--all`/`--branches` 行为。
+- **匿名 `-u` 与进度输出（`DEFER-PS-07/09/10`）**：裸名/匿名目标 `-u` 仅原子写入配置上游而不污染 `refs/remotes/*`；TTY 环境下自动输出 5 行 Git 风格进度。

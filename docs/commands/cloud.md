@@ -5,9 +5,14 @@ Cloud backup and restore operations (D1/R2).
 ## Synopsis
 
 ```
-libra cloud sync [--force] [--batch-size <N>]
+libra cloud sync [--force [--clear-self-managed-metadata-cache]] [--batch-size <N>]
+libra cloud sync --managed --subject <SUBJECT_ID> (--display-name <NAME> | --repo-id <REPO_ID> --incarnation <N> [--base-generation <N>]) [--host <ORIGIN>] [--capture-mode atomic|lock] [--external-writes-stopped] [--atomic-source <DIR>] [--profile repository-v1|committed-files-v1] [--protocol-digest <SHA256>] [--policy-revision <REV>] [--profile-revision <REV>] [--chunk-size <BYTES>] [--resume-upload-id <UPLOAD_ID>] [--idempotency-key <UUID7>]
+libra cloud sync --managed --abort-upload-id <UPLOAD_ID> [--host <ORIGIN>]
 libra cloud restore [--repo-id <ID> | --name <NAME>] [--metadata-only]
+libra cloud restore --managed [--host <ORIGIN>] (--list-subjects | --list-repos --subject <SUBJECT_ID> | --subject <SUBJECT_ID> --repo-id <REPO_ID> --incarnation <N> --target <NEW_DIR> | --activate-quarantined <REPO_DIR> --confirm-activate)
 libra cloud status [--verbose]
+libra cloud snapshot [--output <DIR>] [--capture-mode atomic|lock] [--external-writes-stopped] [--atomic-source <DIR>] [--profile repository-v1|committed-files-v1] [--chunk-size <BYTES>] [--repo <DIR>] [--verify-only]
+libra cloud delete [--host <ORIGIN>] (--list-subjects | --list-deletable --subject <SUBJECT_ID> | --subject <SUBJECT_ID> --repo-id <REPO_ID> --incarnation <N> --expected-fencing-epoch <EPOCH> [--expected-generation <GEN>] --confirm-delete [--idempotency-key <KEY>])
 ```
 
 ## Description
@@ -40,6 +45,22 @@ Right after that probe, still before any remote write, `cloud sync` freezes the 
 ### Object format (B3-09 / B3-14)
 
 Backup persists the repository `core.objectformat` into D1 `repositories.object_format` (and tags `object_index` rows). Restore treats that metadata as the only authority for sha1/sha256/blake3 — it never guesses from `o_id` length. Snapshots without metadata that contain any 64-hex object id fail closed with `LBR-REPO-002` (exit 128) and a hint to re-run `libra cloud sync` on the source; all-40-hex catalogs without metadata remain sha1 for legacy compatibility. Clients older than REL-B3-02 must not restore new metadata-bearing backups.
+
+### Local object-index durability & drain diagnostics
+
+Local `object_index` bookkeeping and durable repair markers (`.libra/object-index-repair/`) are a local durability mechanism independent of whether cloud backup is configured. When a repository command's background object-index drain fails or times out:
+
+- If cloud backup is **not configured** (none of the 7 required D1/R2 keys are set), Libra keeps writing the durable repair markers locally for retry on the next command, emits a single `tracing::warn!` diagnostic (recording failed object count and timeout status), and does **not** print cloud-consequence stderr warnings or cause `--exit-code-on-warning` to exit 9.
+- If cloud backup is **configured** or **partially configured** (or the read-only probe returns `Unknown`, failing open), Libra preserves the post-envelope stderr warning(s) explaining that `libra cloud sync` will fail closed until repair succeeds, and `--exit-code-on-warning` exits 9.
+- When a subsequent repository command's **preflight marker replay** fails or makes partial progress with markers remaining, Libra always emits a cloud-neutral `object-index` durability warning (`durable object-index repair is still pending ...` / `replayed <N> durable object-index repair marker(s), but more remain ...`) stating that the next repository command will retry; because an un-replayed marker is a real local durability signal, `--exit-code-on-warning` still exits 9 regardless of cloud configuration.
+
+#### Object-index retry sleep budget (`LIBRA_OBJECT_INDEX_RETRY_BUDGET_MS`)
+
+Both single-object bookkeeping updates and batch marker replay share one per-invocation wall-clock backoff sleep budget instead of retrying a fixed 12 attempts per object:
+
+- **Environment variable:** `LIBRA_OBJECT_INDEX_RETRY_BUDGET_MS` (advanced/diagnostic knob, default `2000` ms, clamped to `0..=60000`). Setting `0` disables backoff sleep entirely; invalid/non-numeric values fall back to `2000` ms and emit a `tracing::warn!`.
+- **Shared per invocation:** every object queued or replayed within one CLI invocation shares a single deadline; backoff uses bounded exponential delay `min(50 ms * 2^(n-1), 400 ms)` plus up to 25% jitter, capped to the remaining sleep budget.
+- **No data loss on exhaustion:** once the sleep budget is exhausted, each remaining object gets one final no-sleep attempt (still bounded by the 200 ms SQLite busy timeout), emits one diagnostic `tracing::warn!` with attempts, elapsed time, budget, and failure counts, and leaves its durable repair marker on disk (`is_synced = 0`) for automatic replay by the next repository command.
 
 ## Global Config Schema Guard
 
@@ -79,6 +100,7 @@ Sync local repository to cloud. Uploads objects to R2 and indexes to D1.
 |------|-------------|
 | `--force` | Sync all indexed local objects, regardless of local/D1 sync state. Useful for deliberately re-upserting every object or recovering after R2 bucket-side data loss. |
 | `--batch-size <N>` | Number of objects to process per batch. Default: `50`. Must be at least 1. Smaller batches produce more frequent progress output; larger batches reduce overhead. |
+| `--clear-self-managed-metadata-cache` | Clear the local `cloud.metadata_hash` cache so unchanged refs are re-uploaded to a new self-managed R2 bucket. Requires `--force` (refused immediately with `LBR-CLI-002` otherwise), cannot be combined with `--managed`, and mutates local config only after all self-managed preflight checks pass. |
 
 ```bash
 # Incremental repair sync
@@ -325,8 +347,11 @@ For `cloud restore --metadata-only`, the payload keeps `metadata_only: true`
 and omits `object_restore`.
 
 `cloud sync --progress=json` emits NDJSON progress events to stderr (no legacy
-human progress text on stdout). Event names cover object, metadata, and
-agent-capture phases, for example:
+human progress text on stdout). When cloud backup configuration is missing,
+`cloud sync` fails with `LBR-CLOUD-001` before emitting `Starting cloud sync...`
+(human stdout) or `{"event":"cloud_sync.start"}` (stderr), so progress
+consumers never see a start signal on unconfigured failures. Event names cover
+object, metadata, and agent-capture phases, for example:
 
 ```json
 {"event":"cloud_sync.start"}
@@ -628,9 +653,11 @@ Note: Neither Git nor jj have a built-in cloud backup command. They rely on push
 | Code | Condition |
 |------|-----------|
 | `LBR-REPO-001` | Not a libra repository |
-| `LBR-CLI-002` | Missing required Vault/env credential keys (lists which ones) |
+| `LBR-CLOUD-001` | Cloud backup is not configured (`config` category, exit 128): required D1/R2 keys are missing in env and `vault.env.*` (`details.missing_keys` lists the missing keys in canonical order; configure interactively via `libra config set --local vault.env.<KEY>` or via stdin with `printf '%s' "$SECRET" \| libra config set --stdin --local vault.env.<KEY>`; cloud backup is optional and `libra cloud status` works without credentials) |
 | `LBR-CLI-002` | Batch size must be at least 1 |
 | `LBR-CLI-002` | Neither `--repo-id` nor `--name` provided for restore |
+| `LBR-CLI-002` | Managed-only flags passed without `--managed`, self-managed flags (`--force`, `--batch-size`, `--clear-self-managed-metadata-cache`, `--name`, `--metadata-only`) mixed with `--managed`, conflicting `--abort-upload-id` flags, or `--clear-self-managed-metadata-cache` passed without `--force` |
+| `LBR-CLI-002` | `--display-name` breaks the managed repository naming rule (an empty or blank value included); refused before any capture or request, with the broken part of the rule and a usable spelling when one can be derived from the input (otherwise the message says so and gives an example) |
 | `LBR-CLI-003` | Repository with given name not found in D1 |
 | `LBR-CONFLICT-002` | Project name already taken by another repository |
 | `LBR-CONFLICT-002` | Agent-capture mirror failed during sync (`agent capture mirror failed: <reason>`) |
@@ -646,3 +673,101 @@ Note: Neither Git nor jj have a built-in cloud backup command. They rely on push
 | `LBR-IO-002` | Failed to save restored object to local storage |
 | `LBR-IO-002` | Metadata sync/restore failure |
 | `LBR-IO-002` | Durable local object-index repair marker could not be replayed before a cloud operation; when the cause is a lock timeout, the message names the lock holder (pid and purpose) or says the holder could not be determined — wait for that process and retry (lock waits use a Git-style quadratic backoff and give up after 10 seconds), and never delete lock files under `.libra/object-index-repair-locks`. Read-only commands skip the replay silently while the lock is busy and retry on the next command; `cloud sync` keeps the blocking wait and fails closed |
+| `LBR-REPO-003` | Managed snapshot refused an unsupported repository state (`SOURCE_UNSUPPORTED`: non-empty `.libra/private/capture-spool/ready` or legacy capture spool, unresolved `worktree_intent_journal` / `worktree_lifecycle` / remove intent, active `sequence_state` / `rebase_state` / `bisect_state` or merge/rebase/bisect marker, external alternates, shallow boundary, internal `.libra/*` symlink, absolute/escaping worktree symlink, unborn `HEAD` or unsafe tree entry / root `catalog.v1` conflict under `committed-files-v1`, special files/bits, missing or live-repo atomic snapshot boundary, or concurrent modification during lock-mode capture) |
+| `LBR-REPO-002` | Managed snapshot or restore integrity verification failed (`INTEGRITY_MISMATCH`: tampered seal/manifest root/object map digest/chunk/file/loose-object OID, SQLite integrity/FK failure, symlink escape, or target-FS path collision); zero partial target is delivered |
+| `LBR-CLI-003` | Managed snapshot `--output` or managed restore `--target` already exists (even an empty directory is refused) |
+| `LBR-AUTH-001` | Managed storage command has no active website CLI login session (`libra login --host <origin>`) or the session expired/was revoked |
+| `LBR-AUTH-002` | Managed storage server rejected subject access or required role (`ROLE_REQUIRED`, e.g., non-owner attempting `cloud delete`) |
+| `LBR-NET-001` | Managed storage TLS verification failed or remote origin is unreachable |
+| `LBR-NET-002` | Managed storage protocol/capability/dialect mismatch (`PROTOCOL_UNSUPPORTED`, `DIALECT_UNSUPPORTED`, or candidate/prototype capability advertised) |
+| `LBR-CONFLICT-002` | Managed storage operation blocked by server gate/quota/fencing/idempotency/session state (`WRITE_CLOSED`, `DRILL_SUBJECT_DENIED`, `QUOTA_EXCEEDED`, `BASE_CHANGED`, `STALE_EPOCH`, `INCARNATION_CHANGED`, `IDEMPOTENCY_CONFLICT`, `RETIREMENT_PENDING`, `SESSION_CLOSED`, `LEASE_EXPIRED`, `REPOSITORY_NAME_INVALID`, `REPOSITORY_NAME_TAKEN`) |
+
+## Managed Repository Storage
+
+In addition to self-managed Cloudflare D1/R2 backup, `libra cloud` supports Libra's managed repository storage service using your website CLI login session (`libra login --host <origin>`). Managed storage never reads or mutates self-managed `object_index.is_synced` or `cloud.metadata_hash`, and never touches self-managed D1/R2 credentials.
+
+### Subcommand: `snapshot`
+
+Export a consistent, verifiable local snapshot into packed content chunks (64 MiB default, up to 96 MiB) and canonical ASCII JSON manifest pages (`["p1", page_no, rows]`), with streaming `manifest_root`, `stage_digest`, and CS-00 four-category inventory reporting.
+
+- `--capture-mode atomic` (default, fail-closed): requires a verified, isolated atomic filesystem snapshot boundary containing a bounded `.libra-atomic-snapshot.json` marker via `--atomic-source <DIR>` or `LIBRA_MANAGED_ATOMIC_SNAPSHOT_DIR` (pointing `--atomic-source` at the live repository itself is refused).
+- `--capture-mode lock --external-writes-stopped`: acquires `.libra/managed-snapshot.lock` and a shared maintenance lock, reads `libra.db` and `.libra/private/capture.db` inside single-connection read-only `BEGIN DEFERRED` transactions with pre/post `PRAGMA data_version` verification and keyset-paginated streaming logical export (never copying raw SQLite/WAL/freelist bytes), opens regular files with `O_NOFOLLOW` and `dev`/`ino` checks, and performs a full post-capture re-enumeration of the working tree, internal objects, empty directories, and symlinks before releasing locks. Lock mode requires all external writers to be stopped; an A→B→A rewrite returning the exact same bytes, inode, and timestamp cannot be distinguished without an atomic filesystem snapshot.
+- Output delivery: `--output <DIR>` (including single-segment relative paths) stages into a private randomized sibling directory and delivers via kernel-atomic non-overwriting rename (`RENAME_EXCL` / `RENAME_NOREPLACE`), refusing both empty and non-empty existing targets with `LBR-CLI-003`.
+- Exclusions & execution-surface quarantine:
+  - Excluded at **every directory depth** (shared Unicode case-folding, HFS+ ignorable stripping, and exact NTFS 8.3 alias matching): `.env`, `.env.*`, `.envrc`, nested `.git`/`.libra`, `.gitmodules` (excluded on export in both `repository-v1` and `committed-files-v1`, never written to restored worktrees or quarantine activation; non-regular/symlink `.gitmodules` and symlinks targeting `.gitmodules` fail closed with `SOURCE_UNSUPPORTED`), and external agent config directories (`.claude`, `.codex`, `.opencode`, `.cursor`, `.pi`, `.gemini`, `.windsurf`).
+  - Excluded config & internal state: `.libra/vault*`, `.libra/hooks`, encrypted config entries, sensitive config keys (unified with Libra's sensitive-key rules plus `http.*.extraheader`, embedded URL userinfo credentials, and URL credential query parameters such as `token`, `access_token`, `api_key`, `signature`, `x-amz-signature`, etc.), and runtime locks/spools are never exported off-machine.
+  - Quarantined (never shipped active, capped at 4 MiB serialized manifest): execution-bearing `.gitattributes` and `.libra_attributes` (full-depth, fail-closed on read errors; non-canonical Unicode/NTFS/HFS aliases are excluded) and execution-surface config keys (`core.hooksPath`, `core.fsmonitor`, `core.pager`, `core.editor`, `core.gitproxy`, `sequence.editor`, `filter.*`, `alias.*`, `hooks.*`, `include.*`, `includeif.*`, `gpg.*.program`, `credential.*`, `pager.*`, `url.*.insteadof`, `protocol.*.allow`, `remote.*.{uploadpack,receivepack}`, `submodule.*.update`, `{diff,merge}tool.*.{cmd,path}`, etc.).
+- `--profile committed-files-v1`: exports regular committed blobs strictly from the `HEAD` commit tree object (ignoring uncommitted working-tree modifications and untracked files, while still applying full-depth secret/agent/VCS/attributes/`.gitmodules` filtering). An unborn or empty repository with no `HEAD` commit, an unsafe (`..`/absolute/`:`) tree entry, or a root-level `catalog.v1` collision fails closed with `SOURCE_UNSUPPORTED` (`LBR-REPO-003`).
+- Refused states (`SOURCE_UNSUPPORTED` / `LBR-REPO-003`): non-empty `.libra/private/capture-spool/ready` (or legacy spool paths), unresolved `worktree_intent_journal` / `worktree_lifecycle` rows or worktree remove intents, active `sequence_state` / `rebase_state` / `bisect_state` rows or merge/rebase/bisect file markers, external alternates (`alternates` / `http-alternates`), shallow boundaries, symlinks at internal `.libra/{index,objects,lfs,lfs/objects,hooks,libra.db,private,private/capture.db}` paths, absolute or escaping/cyclic worktree symlinks, or special files/permission bits.
+
+```bash
+# Export a verified local snapshot in lock mode
+libra cloud snapshot --capture-mode lock --external-writes-stopped --output /tmp/private-dir/repo-snap
+
+# Export using a verified atomic filesystem snapshot boundary
+libra cloud snapshot --capture-mode atomic --atomic-source /snapshots/repo-boundary --output /tmp/private-dir/repo-snap
+
+# Export committed files only
+libra cloud snapshot --capture-mode lock --external-writes-stopped --profile committed-files-v1 --verify-only --json
+```
+
+### Managed Upload: `sync --managed`
+
+Uploads a consistent managed snapshot to `/api/repository-storage/{sessions,chunks,commit}` using strict TLS verification (optional `LIBRA_MANAGED_CA_CERT` adds a test CA without disabling certificate or hostname checks). Chunks already stored in the subject are pinned and reused without re-uploading; lost publish responses recover safely via `op: "result"` / identical idempotency key.
+
+- Strict flag separation (`LBR-CLI-002`):
+  - Self-managed flags (`--force`, `--batch-size`, `--clear-self-managed-metadata-cache`) cannot be combined with `--managed` (including an explicit `--batch-size 50`).
+  - Omitting `--managed` while passing any managed-only sync flag (`--host`, `--subject`, `--repo-id`, `--display-name`, `--incarnation`, `--base-generation`, `--capture-mode`, `--external-writes-stopped`, `--atomic-source`, `--profile`, `--protocol-digest`, `--policy-revision`, `--profile-revision`, `--chunk-size`, `--resume-upload-id`, `--abort-upload-id`, `--idempotency-key`) fails closed with `LBR-CLI-002` and never falls back to self-managed D1/R2 backup.
+- Repository names (`--display-name <NAME>`, only when creating a repository): the service accepts lower-case letters `a-z`, digits `0-9` and hyphens `-`, 1 to 63 characters, not beginning or ending with a hyphen and not beginning with `xn--`. Upper-case letters are folded to lower case before the name is checked and stored. A name that breaks the rule is refused with HTTP 400 `REPOSITORY_NAME_INVALID` (the answer carries a `reason`: `length`, `characters`, `hyphen_edge` or `reserved_prefix`) before anything is created. Within one subject a name is unique among repositories that are not released, compared after lower-casing; a name that is taken is refused with HTTP 409 `REPOSITORY_NAME_TAKEN`. A name cannot be changed after creation. Rebuilding a released repository (`--repo-id` with `--incarnation`) keeps its stored name and is refused with `REPOSITORY_NAME_TAKEN` while another repository of the subject holds that name: wait until that repository is deleted and released, then retry.
+- Local name check and refusal messages: before capturing anything or sending any request, `libra cloud sync --managed` checks `--display-name` against the same rule. Every value that is passed is checked, an empty or blank one included; only leaving the flag out is reported as a missing flag. A name that breaks the rule is refused with `LBR-CLI-002`, like any other flag error; the message names the broken part of the rule (`length`, `characters`, `hyphen_edge` or `reserved_prefix`), quotes the rule, and proposes a usable spelling when one can be derived from the input (lower-cased, every other character replaced by `-`, hyphen runs collapsed, edge hyphens dropped, cut to 63 characters), for example `Try --display-name my-repo` for `My_Repo!`; otherwise it says so and gives an example. The JSON error report carries the broken part of the rule in `details.reason`. The name is not trimmed. A name that only differs by upper-case letters is folded and the run continues: the folded name is the one sent, and the result reports it as a `Name:` line in the human-readable output and as a `display_name` field under `--json` (present only when the run creates a repository). If the service still answers `REPOSITORY_NAME_INVALID`, the message carries the `reason` of the answer and the rule, or says that the service gave no reason. For `REPOSITORY_NAME_TAKEN` it says that another repository of the subject that is not released already uses the name, and that the options are a different `--display-name`, or deleting that repository and retrying after its release has completed. When a rebuild (`--repo-id`) is refused with `REPOSITORY_NAME_TAKEN`, the message says that the repository's stored name is now used by another repository of the subject, that a rebuild keeps the stored name and cannot change it, and that the way out is to retry after that other repository has been deleted and released, or to keep using that other repository. Both service refusals exit with `LBR-CONFLICT-002`, are not retried, and keep the service code in `details.managed_code` of the JSON error report; when the answer has a `reason`, the report carries it in `details.reason`.
+- Aborting an unfinished upload session (`--abort-upload-id <UPLOAD_ID>`): calls `POST /api/repository-storage/sessions { "op": "abort", "upload_id": "<UPLOAD_ID>" }` to close the unfinished upload session and mark background cleanup as pending (`cleanup: "pending"`) so staged objects and reserved quota are reclaimed asynchronously. Runs cleanly outside any `.libra` repository, accepts only `--managed` and `--host`, is idempotent for already-aborted/expired sessions, and emits `cloud.sync.managed.abort` under `--json`.
+- Switching from managed storage to a brand-new empty self-managed D1/R2 destination: clear the local metadata cache explicitly with `libra cloud sync --force --clear-self-managed-metadata-cache` so unchanged refs are uploaded to the new R2 bucket. `--clear-self-managed-metadata-cache` requires `--force` (refused immediately with `LBR-CLI-002` otherwise) and unsets `cloud.metadata_hash` only after all self-managed preflight checks pass (batch size, local capture kind allowlist, D1/R2 credentials and client initialization, remote D1 `agent_kind` CHECK probe, and pending local `object_index` repair markers).
+
+```bash
+# Create a new managed repository backup
+libra cloud sync --managed --subject subj-alpha --display-name my-repo --capture-mode lock --external-writes-stopped
+
+# Publish a new generation on an existing managed repository
+libra cloud sync --managed --subject subj-alpha --repo-id r1-myrepo --incarnation 1 --base-generation 1 --capture-mode lock --external-writes-stopped
+
+# Abort an unfinished managed upload session (can run outside any repository)
+libra cloud sync --managed --abort-upload-id upload-0195a...
+```
+
+### Managed Restore: `restore --managed`
+
+Runs completely outside any `.libra` repository (no `libra init`, no local repository config required).
+
+- Strict flag separation (`LBR-CLI-002`): all managed restore options (`--host`, `--list-subjects`, `--list-repos`, `--subject`, `--incarnation`, `--target`, `--expected-protocol-digest`, `--expected-profile`, `--activate-quarantined`, `--confirm-activate`) require `--managed`, and self-managed flags (`--name`, `--metadata-only`) are refused when `--managed` is set.
+
+- Discovery: `--list-subjects` paginates all authorized subjects and roles; `--list-repos --subject <SUBJECT_ID>` paginates restorable published repositories.
+- Target safety: `--target <NEW_DIR>` must name a new non-existent path inside an existing private parent directory (owned by the current user, not group/world writable). Even an existing empty directory is refused with `LBR-CLI-003`. Delivery uses a sibling private staging directory and kernel-atomic non-overwriting rename (`RENAME_EXCL` / `RENAME_NOREPLACE`), leaving zero partial output on any integrity failure.
+- Verification: checks all 16 `seal` fields, `manifest_root`, `object_map_digest` (bound to `Libra-Object-Version`), every chunk and file SHA-256 (with HTTP `Range` resume and `LEASE_EXPIRED` safe re-acquire), loose Git object OIDs under the declared `object_format`, symlink containment, target filesystem collisions, and SQLite `PRAGMA integrity_check` / `foreign_key_check`.
+- Execution-surface isolation: restored repositories never activate hooks, filter/diff/merge attributes, `.gitmodules`, or execution config keys (`core.pager`, `core.editor`, `core.hooksPath`, `filter.*`, etc.) during restore or normal use. `.gitmodules` is excluded on export (never written to restored worktrees or quarantine activation), and any raw `.gitmodules` entry or symlink target resolving to `.gitmodules` (including Unicode case-folded, exact NTFS 8.3/ADS, and HFS+ ignorable-codepoint aliases) present in an archive is rejected unconditionally with `INTEGRITY_MISMATCH`. Quarantined controls live inertly in `.libra/managed-quarantine/entries.v1.json`; explicit activation via `libra cloud restore --managed --activate-quarantined <REPO_DIR> --confirm-activate` in a trusted environment pre-validates all target paths and atomically activates only allowlisted kinds (`config`, `hook`, `attributes`) with rollback on failure, never activating `.gitmodules` into the live worktree.
+
+```bash
+# Discover authorized subjects and restorable repositories on a fresh machine
+libra cloud restore --managed --list-subjects
+libra cloud restore --managed --list-repos --subject subj-alpha
+
+# Restore to a new target path
+libra cloud restore --managed --subject subj-alpha --repo-id r1-myrepo --incarnation 1 --target /path/to/new-repo
+
+# Explicitly activate quarantined execution controls in a trusted restored repository
+libra cloud restore --managed --activate-quarantined /path/to/new-repo --confirm-activate
+```
+
+### Subcommand: `delete`
+
+Owner-only explicit deletion of a managed repository. Runs completely outside any `.libra` repository and never touches self-managed D1/R2 destinations.
+
+- `--list-subjects` shows authorized subjects and roles; `--list-deletable --subject <SUBJECT_ID>` lists all active repositories (including unpublished ones with `current_generation: null`) together with their `incarnation` and `fencing_epoch`.
+- Requires `--confirm-delete` (refuses with `CONFIRM_DELETE_REQUIRED` / `LBR-CLI-002` before any network request). Sends a conditional fenced `POST /api/repository-storage/delete` returning `202 Accepted` (with automatic same-key retry if the 202 response is lost in transit). Works even when subject quota is exhausted; active restore reads still drain before background reclamation frees objects and releases the repository place.
+
+```bash
+# Inspect owner-deletable active repositories (including unpublished ones)
+libra cloud delete --list-deletable --subject subj-alpha
+
+# Explicitly delete a managed repository
+libra cloud delete --subject subj-alpha --repo-id r1-myrepo --incarnation 1 --expected-fencing-epoch 1 --expected-generation 1 --confirm-delete
+```

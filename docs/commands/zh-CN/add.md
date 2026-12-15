@@ -21,6 +21,8 @@ libra add -N [PATHSPEC...]
 
 该命令相对于当前工作目录解析 pathspec，验证它们位于仓库根内，并遵守 Git/Libra ignore 来源。由 LFS 跟踪的文件会自动作为指针文件暂存。`-A` 标志会暂存整个工作树中的所有更改（新增、修改、删除），而 `-u` 只更新已跟踪文件，不添加新文件。
 
+空仓库（无 `HEAD` 提交且索引为空）中，解析后指向仓库根的普通正向 pathspec（如 `libra add -A .`、`libra add -A -- .`、`libra add --all .`、`libra add .`、`libra add :/` 以及直接子目录下的 `libra add ..`）作为成功的无操作静默退出 `0`，且不创建或改写 `.libra/index`。非根或混合未匹配 pathspec（如 `libra add nonexistent`、`libra add . nonexistent` 或子目录下的 `libra add .`）、长 magic 写法（`:(top).`、`:(literal).`、`:(glob).`、`:(icase).`）、裸 `:` 以及非普通模式（`-N`、`-u`、`--refresh`、`--renormalize`、`--sparse`、`--ignore-missing`）保持既有失败或诊断语义。
+
 符号链接会按 Git 兼容的 symlink blob 暂存：索引 mode 为 `120000`，blob 内容为链接目标字节。暂存时不会跟随链接，因此指向工作树外部的 symlink 也只会被记录为链接本身，而不会读取目标文件内容。
 
 ### 行尾转换
@@ -79,7 +81,7 @@ libra add -u src/
 libra add --refresh
 ```
 
-与 Git 一致，`--refresh` 成功时若 stdout 被重定向或接入管道则不输出任何内容；`refreshed N file(s)` 摘要只在终端或加 `-v` 时显示。普通暂存同样会重新记录 stat：`add <pathspec>`、`add -u`、`add -A` 与 `commit -a` 会刷新每个命中的、内容未变的已跟踪文件的 stat，因此仅时间戳变化的文件在暂存后不会再被 `diff-files`/`diff-index` 报告为已修改。
+与 Git 一致，`add --refresh` 在管道与终端下（包括 `--dry-run` 与无变化的 no-op）均保持静默，除非显式指定 `--verbose`（`-v`），且成功时 stderr 为空；普通（非 `--refresh`）`add` 仍保留终端与 `--dry-run` 摘要。普通暂存同样会重新记录 stat：`add <pathspec>`、`add -u`、`add -A` 与 `commit -a` 会刷新每个命中的、内容未变的已跟踪文件的 stat，因此仅时间戳变化的文件在暂存后不会再被 `diff-files`/`diff-index` 报告为已修改。对符号链接条目，`add -u` 与 `add --refresh` 按索引模式以无跟随句柄遍历：未变符号链接会刷新 stat；真实目标或类型变更仍会报告（且绝不跟随祖先符号链接越出工作树）；非 Unix 上，路径中的符号链接分量返回错误并且不跟随。若刷新已跟踪条目时发生非 `NotFound` 的 stat/读取 I/O 错误，`add` 会在写入磁盘前 fail-closed 并以非零状态退出，报告出错的仓库相对路径并明确提示“索引未更新”（CLI 英文文案含 `index is not updated`），同时保持 `.libra/index` 字节不变。
 
 ### `-N, --intent-to-add`
 
@@ -134,17 +136,13 @@ libra add --ignore-errors src/
 
 从 `<file>` 读取 pathspec（每行一个）；命令行不得同时给出 pathspec。文件中的条目使用与位置 pathspec 相同的共享匹配器和 magic 形式。值为 `-` 时从 stdin 读取（绝不打开工作树里字面名为 `-` 的文件）。换行模式按 `\n` 分割并去掉每行末尾的一个 `\r`，因此 CRLF 列表可用；空行会被忽略。列表为 NUL 分隔（例如其它工具的 `-z` 输出）时配合 `--pathspec-file-nul`——NUL 模式保留每个字节（含 CR）。
 
-内容非 UTF-8 或文件无法读取时为致命 `LBR-IO-001`（exit 128），零写入。空列表按用法错误处理
-（`nothing specified, nothing added`，exit 129）——Git 把空列表视为零操作，属有意差异。
+内容非 UTF-8 或文件无法读取时为致命 `LBR-IO-001`（exit 128），零写入。空列表（且未带 `-A`/`-u` 等整树模式时）是带诊断的成功 no-op（exit 0、stdout 为空、stderr 输出 `Nothing specified, nothing added.`），与 Git 对齐。
 
 换行模式下，以 `"` 开头的行按 Git C-style 引号字符串解码（`\n`、`\t`、`\"`、`\\`、八进制转义等），
 因此含空格或引号的路径可正确传入；未加引号的行按字面使用。引号格式错误（未闭合、闭合引号后有多余
 字节、未知转义）为致命 `LBR-IO-001`（exit 128），零写入。NUL 模式不解码。
 
-`--pathspec-from-file` 不能与 `-p`/`--patch`、`--edit`、`--interactive` 或命令行 pathspec 参数共用
-（Git 的 `cannot be used together` 契约）：每种组合都是用法错误（`LBR-CLI-002`，exit 129）、零写入。
-（Git 对同样组合以 exit 128 拒绝；Libra 的 129 是其用法错误码——属有意差异。
-`--interactive` 保留其自身的 declined-flag 拒绝：exit 128 + `LBR-UNSUPPORTED-001`。）
+`--pathspec-from-file` 不能与 `-p`/`--patch`、`-i`/`--interactive`、`--edit` 或命令行 pathspec 参数共用：每种组合都是用法错误（`LBR-CLI-002`，exit 129）、零写入，并输出 Git 冲突诊断（`options '--pathspec-from-file' and '--interactive/--patch' cannot be used together`、`options '--pathspec-from-file' and '--edit' cannot be used together` 或 `'--pathspec-from-file' and pathspec arguments cannot be used together`）。单独 `-i`/`--interactive` 仍在解析阶段以 `LBR-UNSUPPORTED-001`（exit 128）拒绝，单独 `--edit` 仍是未知选项用法错误（`LBR-CLI-002`，exit 129），均在访问索引前 fail-closed。
 
 ```bash
 libra add --pathspec-from-file paths.txt
@@ -154,7 +152,7 @@ libra add --pathspec-from-file paths.bin --pathspec-file-nul
 
 ### `--pathspec-file-nul`
 
-将 `--pathspec-from-file` 输入视为 NUL 分隔，而不是换行分隔。必须与 `--pathspec-from-file` 一起使用；单独使用是用法错误。
+将 `--pathspec-from-file` 输入视为 NUL 分隔，而不是换行分隔。必须与 `--pathspec-from-file` 一起使用；单独使用报 `LBR-CLI-002`（exit 129）及 `the option '--pathspec-file-nul' requires '--pathspec-from-file'.`。
 
 ### `--chmod=(+|-)x`
 
@@ -263,7 +261,7 @@ libra add -p
 
 ## 人类可读输出
 
-stdout 是终端时，默认人类模式才写暂存摘要。stdout 被重定向或接到管道时默认静默（与 Git 一致）。`-v` 与 `--dry-run` 总会打印。`--quiet` 仍然抑制 stdout。stderr 警告不受终端判定影响。
+stdout 是终端时，普通（非 `--refresh`）`add` 的默认人类模式写暂存摘要；stdout 被重定向或接到管道时默认静默（与 Git 一致）。`add --refresh` 在管道和终端下（含 `--dry-run`）均静默，仅显式指定 `-v`/`--verbose` 时输出汇总；普通 `add` 仍保留终端与 `--dry-run` 摘要。`--quiet` 仍然抑制 stdout；成功路径 stderr 为空，警告输出不受终端判定影响。
 
 单个文件：
 
@@ -421,7 +419,7 @@ Git 或双布局树还包括 `.git/info/exclude`——和 `core.excludesFile`）
 | 交互式选择 | `git add -i` / `--interactive` | N/A | N/A（未实现） |
 | 暂存前编辑 diff | `git add -e` / `--edit` | N/A | N/A |
 | 仅 chmod | `git add --chmod=+x` | `libra add --chmod=+x`（非普通索引条目会被拒绝并以 exit 1 结束） | N/A |
-| Sparse checkout 路径 | `git add --sparse` | N/A | N/A |
+| Sparse checkout 路径 | `git add --sparse` | N/A | `libra add --sparse` |
 | Ignore 文件 | `.gitignore` | N/A（jj 使用 `.gitignore`） | `.gitignore` + `.libraignore` |
 | 结构化 JSON 输出 | N/A | N/A | `--json` / `--machine` |
 | 错误提示 | 最少 | N/A | 每种错误类型都有可操作提示 |
@@ -444,7 +442,7 @@ Git 或双布局树还包括 `.git/info/exclude`——和 `core.excludesFile`）
 | 无效路径编码 | `LBR-CLI-003` | 129 | "path contains invalid UTF-8 characters" |
 | 索引文件损坏 | `LBR-REPO-002` | 128 | "the index file may be corrupted; try 'libra status' to verify" |
 | 无法保存索引 | `LBR-IO-002` | 128 | "check disk space and file permissions" |
-| Refresh 失败 | `LBR-IO-001` | 128 | -- |
+| Refresh 失败（stat/读取 I/O 错误） | `LBR-IO-001` | 128 | 报告出错的相对路径并提示“索引未更新”（`index is not updated`），保持 `.libra/index` 字节不变 |
 | 条目创建失败 | `LBR-IO-002` | 128 | -- |
 | 对象或持久索引 marker 写入失败 | `LBR-IO-002` | 128 | 检查存储权限后重试；错误会正常返回、不会 panic，且暂存区保持不变：错误信息说明对象负载已安全写入、未暂存任何路径，直接重试会复用已存储的负载、无需任何锁文件清理。若失败形态为锁超时，错误信息会指出持有者（其 pid 与用途，如 `marker_publication`、`queued_update`、`replay`、`deletion_fence`）或说明无法判定持有者；等待该进程结束后重试即可。锁等待采用 Git 式二次退避，最长等待 10 秒。不要删除 `.libra/object-index-repair-locks` 下的锁文件：它们只用于仲裁并发写入，本身不会阻塞任何操作，且会在持有进程退出时自动释放。只读命令在锁忙时会静默跳过待回放的云索引 repair marker（无告警），由下一条命令重试 |
 | 路径已暂存但云索引修复仍待处理，且使用 `--exit-code-on-warning` | `LBR-WARN-001` | 9 | 修复警告中的数据库/marker 问题；下一条仓库命令会自动重试 |
@@ -473,3 +471,13 @@ Git 或双布局树还包括 `.git/info/exclude`——和 `core.excludesFile`）
 
 
 > `clone --separate-git-dir` 指针布局：当 `<worktree>/.libra` 是 `gitdir:` 指针文件时，本命令在任何索引、`HEAD` 或 ref 写入之前以 `LBR-UNSUPPORTED-001` 拒绝。该布局下只放行 `status`、`log`、`cat-file`、无参数 `branch` 列表、`alternates list`、`clone`、`upgrade`、`ui`、`login`、`whoami`、`logout` 与 `completions`。
+
+operation snapshot 对任一前导分量为符号链接的已跟踪路径按缺失处理，不沿链接遍历；末级符号链接按链接目标字节计算 blob。
+## Wave AF 补充说明（`GIC-03`）
+
+- **就地哈希与并行批处理（`GIC-03` / `#611`）**：引入 `tiered.rs` / `object.rs` 就地对象哈希、规则提升与并行批写优化大规模 `add` 吞吐。
+- **批量回放统计钩子（`GII-16` AC3）**：debug 构建支持 `LIBRA_TEST_OBJECT_INDEX_REPLAY_STATS_PATH` 验证逐对象入队为 0 与批量回放事务计数。
+
+## Wave AH 补充说明（`CSR2-01`）
+
+- **稀疏检出边界强制校验（`#551`）**：`add`、`add --chmod=+x` 与 `add --renormalize` 在未传 `--sparse` 时拒绝暂存位于 `.libra/info/sparse-checkout` 定义之外的路径并保持索引不变（`t3705#16` / `TC-0034`）。

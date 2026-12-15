@@ -19,6 +19,7 @@
 //! - a missing/broken claim gate fails the write CLOSED — no ungated append
 //!   (`coverage_gate_db_error_does_not_append`).
 
+#[cfg(feature = "storage-sqlite")]
 use std::{
     path::PathBuf,
     process::{Command, Output, Stdio},
@@ -26,31 +27,37 @@ use std::{
     time::{Duration, UNIX_EPOCH},
 };
 
+use libra::internal::ai::{
+    coverage_gate::{
+        LiveClaimCommitPlan, ReservedTurnClaim, VersionedLiveClaimCommitPlan,
+        VersionedReservedTurnClaim,
+    },
+    observed_agents::Completeness,
+};
+#[cfg(feature = "storage-sqlite")]
 use libra::{
     internal::{
-        ai::{
-            coverage_gate::{
-                LiveClaimCommitPlan, ReservedTurnClaim, VersionedLiveClaimCommitPlan,
-                VersionedReservedTurnClaim,
-            },
-            history::HistoryManager,
-            observed_agents::{Completeness, claude_project_slug},
-        },
+        ai::{history::HistoryManager, observed_agents::claude_project_slug},
         branch::TRACES_BRANCH,
         metadata::{MetadataKv, MetadataScope, MetadataValueType},
     },
     utils::{client_storage::ClientStorage, object::write_git_object},
 };
+#[cfg(feature = "storage-sqlite")]
 use sea_orm::{ConnectionTrait, Database, DatabaseConnection, Statement, Value as SqlValue};
+#[cfg(feature = "storage-sqlite")]
 use serde_json::{Value, json};
+#[cfg(feature = "storage-sqlite")]
 use tempfile::TempDir;
 
+#[cfg(feature = "storage-sqlite")]
 struct HookRepo {
     _tmp: TempDir,
     repo: PathBuf,
     home: PathBuf,
 }
 
+#[cfg(feature = "storage-sqlite")]
 impl HookRepo {
     fn init() -> Self {
         let tmp = TempDir::new().expect("tempdir");
@@ -256,6 +263,7 @@ impl HookRepo {
     }
 }
 
+#[cfg(feature = "storage-sqlite")]
 fn describe(out: &Output) -> String {
     format!(
         "status: {:?}\n--- stdout ---\n{}\n--- stderr ---\n{}",
@@ -265,6 +273,7 @@ fn describe(out: &Output) -> String {
     )
 }
 
+#[cfg(feature = "storage-sqlite")]
 const TURN_COMPLETE: &str = concat!(
     r#"{"type":"user","uuid":"u1","message":{"role":"user","content":"run it"}}"#,
     "\n",
@@ -274,6 +283,7 @@ const TURN_COMPLETE: &str = concat!(
 
 /// Same logical turn (`u1`) but with a truncated assistant line — parses as
 /// `incomplete` with a different digest.
+#[cfg(feature = "storage-sqlite")]
 const TURN_TRUNCATED: &str = concat!(
     r#"{"type":"user","uuid":"u1","message":{"role":"user","content":"run it"}}"#,
     "\n",
@@ -330,6 +340,7 @@ fn cov2_v1_claim_and_legacy_literals_stay_valid() {
 /// codec or model Session. Clean, GC, and erasure must act on the private
 /// scope without decoding either map or treating its OID-looking contents as
 /// object roots. A real cloud snapshot is a separate endpoint-dependent gate.
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn cov2_identity_v2_lifecycle_erasure_and_gc_exclusion() {
     let repo = HookRepo::init();
@@ -511,6 +522,7 @@ async fn cov2_identity_v2_lifecycle_erasure_and_gc_exclusion() {
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn live_repeat_turn_noops_via_coverage_gate() {
     let repo = HookRepo::init();
@@ -552,6 +564,7 @@ async fn live_repeat_turn_noops_via_coverage_gate() {
     assert_eq!(revisions.len(), 1);
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn coverage_same_turn_truncated_then_complete_single_current_revision() {
     let repo = HookRepo::init();
@@ -610,6 +623,7 @@ async fn coverage_same_turn_truncated_then_complete_single_current_revision() {
     assert_eq!(repo.checkpoints().len(), 2);
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn coverage_gate_concurrent_writers_single_append() {
     let repo = HookRepo::init();
@@ -680,6 +694,7 @@ async fn coverage_gate_concurrent_writers_single_append() {
     assert_eq!(state, "catalog_committed");
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn coverage_gate_inflight_only_fails_visibly() {
     let repo = HookRepo::init();
@@ -743,6 +758,7 @@ async fn coverage_gate_inflight_only_fails_visibly() {
 /// ADR-DR-09: a live/export writer may preempt an import reservation even
 /// while its lease is nominally live. The fence increments, so the stale
 /// importer cannot later publish its already-constructed ref/catalog plan.
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn live_writer_preempts_reserved_import_and_fences_stale_owner() {
     let repo = HookRepo::init();
@@ -802,6 +818,7 @@ async fn live_writer_preempts_reserved_import_and_fences_stale_owner() {
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn coverage_gate_db_error_does_not_append() {
     let repo = HookRepo::init();
@@ -842,6 +859,7 @@ async fn coverage_gate_db_error_does_not_append() {
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn live_object_store_failure_after_marker_registration_releases_claim_and_marker() {
     let repo = HookRepo::init();

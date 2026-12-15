@@ -28,6 +28,16 @@ automatically staged as pointer files. The `-A` flag stages all changes (adds, m
 removes) across the entire working tree, while `-u` updates only tracked files without
 adding new ones.
 
+Empty repositories accept root pathspecs as successful no-op additions. When a repository has
+no `HEAD` commit (unborn) and an empty index, plain repository-root positive pathspecs such as
+`libra add -A .`, `libra add -A -- .`, `libra add --all .`, `libra add .`, `libra add :/`, and
+`libra add ..` from a direct subdirectory exit `0` silently without creating or modifying
+`.libra/index`. Non-root or mixed unmatched pathspecs (such as `libra add nonexistent`,
+`libra add . nonexistent`, or `libra add .` inside a subdirectory), long-form magic specs
+(`:(top).`, `:(literal).`, `:(glob).`, `:(icase).`), bare `:`, and non-ordinary modes
+(`-N`, `-u`, `--refresh`, `--renormalize`, `--sparse`, `--ignore-missing`) keep their existing
+error or diagnostic semantics.
+
 Symbolic links are staged as Git-compatible symlink blobs: the index mode is
 `120000` and the blob content is the link target bytes. The link is never
 followed while staging, so a symlink pointing outside the worktree is recorded
@@ -124,12 +134,19 @@ adding new files or removing entries. Mutually exclusive with `-A` and `-u`.
 libra add --refresh
 ```
 
-Like Git, a successful `--refresh` prints nothing when stdout is redirected or
-piped; the `refreshed N file(s)` summary appears only on a terminal or with `-v`.
+Like Git, `add --refresh` stays silent for both pipes and terminals (including
+`--dry-run` and no-op refreshes) unless `--verbose` (`-v`) is explicitly given;
+stderr also stays empty on clean success. Plain (non-refresh) `add` keeps its
+terminal and `--dry-run` summaries.
 Ordinary staging also re-records stat data: `add <pathspec>`, `add -u`, `add -A`
 and `commit -a` refresh the stat of every matched tracked file whose content is
 unchanged, so a timestamp-only change no longer leaves `diff-files`/`diff-index`
-reporting the file as modified after staging.
+reporting the file as modified after staging. If an unexpected stat/read I/O
+error occurs while refreshing a tracked path, `add` fails closed with a non-zero
+exit status, reports the failing repository-relative path and states that the
+`index is not updated`, and leaves the on-disk `.libra/index` bytes unchanged.
+On Unix, `add -u` and `add --refresh` handle paths via index-mode no-follow
+descriptor traversal: `add` refreshes stat for an unchanged symlink; a real target or type change is still reported (and ancestor symlinks are never followed outside the worktree); on non-Unix, a symlink path component returns an error and is not followed.
 
 ### `-N, --intent-to-add`
 
@@ -198,9 +215,9 @@ Pair with `--pathspec-file-nul` when the list is NUL-separated (e.g. produced by
 another tool's `-z` output) — NUL mode keeps every byte, including a CR.
 
 A payload that is not valid UTF-8, or a file that cannot be read, is a fatal
-`LBR-IO-001` error (exit 128) with zero writes. An empty list is a usage error
-(`nothing specified, nothing added`, exit 129); Git accepts an empty list as a
-no-op, an intentional difference.
+`LBR-IO-001` error (exit 128) with zero writes. An empty list (without whole-tree
+flags such as `-A`/`-u`) is a successful no-op (exit 0, empty stdout, and
+`Nothing specified, nothing added.` on stderr), matching Git.
 
 In newline mode a line that starts with `"` is decoded as one Git C-style quoted
 string (`\n`, `\t`, `\"`, `\\`, octal escapes, …), so paths containing spaces
@@ -208,13 +225,9 @@ or quotes survive; an unquoted line is used verbatim. Malformed quoting
 (unterminated, trailing bytes after the closing quote, or an unknown escape) is a
 fatal `LBR-IO-001` error (exit 128) with zero writes. NUL mode never decodes.
 
-`--pathspec-from-file` cannot be combined with `-p`/`--patch`, `--edit`,
-`--interactive`, or command-line pathspec arguments (Git's
-`cannot be used together` contract): each combination is a usage error
-(`LBR-CLI-002`, exit 129) that writes nothing. (Git refuses the same combinations
-with exit 128; Libra's 129 is its usage-error code — an intentional difference.
-`--interactive` keeps its own declined-flag refusal, exit 128 +
-`LBR-UNSUPPORTED-001`.)
+`--pathspec-from-file` cannot be combined with `-p`/`--patch`, `-i`/`--interactive`,
+`--edit`, or command-line pathspec arguments: each combination is a usage error
+(`LBR-CLI-002`, exit 129) with Git's conflict diagnostics (`options '--pathspec-from-file' and '--interactive/--patch' cannot be used together`, `options '--pathspec-from-file' and '--edit' cannot be used together`, or `'--pathspec-from-file' and pathspec arguments cannot be used together`) and zero writes. Standalone `-i`/`--interactive` remains declined at parse time (`LBR-UNSUPPORTED-001`, exit 128) and standalone `--edit` remains an unknown option usage error (`LBR-CLI-002`, exit 129), both failing closed before index access.
 
 ```bash
 libra add --pathspec-from-file paths.txt
@@ -225,7 +238,8 @@ libra add --pathspec-from-file paths.bin --pathspec-file-nul
 ### `--pathspec-file-nul`
 
 Treat the `--pathspec-from-file` input as NUL-separated rather than newline-separated.
-Requires `--pathspec-from-file`; using it alone is a usage error.
+Requires `--pathspec-from-file`; using it alone fails with `LBR-CLI-002` (exit 129)
+and `the option '--pathspec-file-nul' requires '--pathspec-from-file'.`.
 
 ### `--chmod=(+|-)x`
 
@@ -376,10 +390,10 @@ modified, not as new files.
 
 ## Human Output
 
-When stdout is a terminal, default human mode writes the staging summary.
+When stdout is a terminal, default human mode for a plain `add` writes the staging summary.
 When stdout is redirected or piped, default mode is silent (matching Git).
-`-v` and `--dry-run` always print. `--quiet` still suppresses stdout.
-Stderr warnings are unchanged.
+`add --refresh` stays silent for both pipes and terminals (including `--dry-run`) unless `--verbose` is given; a plain `add` keeps its terminal and `--dry-run` summaries.
+`--quiet` still suppresses stdout. Stderr warnings are unchanged (and clean success leaves stderr empty).
 
 Single file:
 
@@ -554,7 +568,7 @@ overrides.
 | Interactive select | `git add -i` / `--interactive` | N/A | N/A |
 | Edit diff before staging | `git add -e` / `--edit` | N/A | N/A |
 | Chmod only | `git add --chmod=+x` | `libra add --chmod=+x` (non-regular index entries are refused with exit 1) | N/A |
-| Sparse checkout paths | `git add --sparse` | N/A | N/A |
+| Sparse checkout paths | `git add --sparse` | N/A | `libra add --sparse` |
 | Ignore file | `.gitignore` | N/A (jj uses `.gitignore`) | `.gitignore` + `.libraignore` |
 | Structured JSON output | N/A | N/A | `--json` / `--machine` |
 | Error hints | Minimal | N/A | Every error type has an actionable hint |
@@ -579,7 +593,7 @@ staging operation returns exit 9 / `LBR-WARN-001`; retrying `add` is unnecessary
 | Invalid path encoding | `LBR-CLI-003` | 129 | "path contains invalid UTF-8 characters" |
 | Index file corrupted | `LBR-REPO-002` | 128 | "the index file may be corrupted; try 'libra status' to verify" |
 | Failed to save index | `LBR-IO-002` | 128 | "check disk space and file permissions" |
-| Refresh failed | `LBR-IO-001` | 128 | -- |
+| Refresh failed (stat/read I/O error) | `LBR-IO-001` | 128 | Reports the failing repo-relative path and `index is not updated`; leaves `.libra/index` unchanged |
 | Entry creation failed | `LBR-IO-002` | 128 | -- |
 | Object or durable index-marker write failed | `LBR-IO-002` | 128 | Check storage permissions and retry; the error is returned without a panic and the staging area is unchanged: the message says the object payloads were stored safely, no paths were staged, and a direct retry reuses the already-stored payloads without any lock-file cleanup. When the failure is a lock timeout, the message names the holder (its pid and purpose, e.g. `marker_publication`, `queued_update`, `replay`, `deletion_fence`) or says the holder could not be determined; wait for that process to finish and retry. Waiting uses a Git-style quadratic backoff and gives up after 10 seconds. Never delete the lock files under `.libra/object-index-repair-locks`: they exist only to arbitrate concurrent writers, do not block anything by themselves, and are released automatically when their owner exits. Read-only commands that replay pending cloud-index repair markers skip the replay (silently, without a warning) when the lock is busy and retry on the next command |
 | Paths staged but cloud index repair remains pending, with `--exit-code-on-warning` | `LBR-WARN-001` | 9 | Fix the reported database/marker error; the next repository command retries automatically |
@@ -617,3 +631,13 @@ remaining unsupported interactive options fail with `LBR-UNSUPPORTED-001`
 > `HEAD` or ref write. Only `status`, `log`, `cat-file`, the no-argument `branch`
 > listing, `alternates list`, `clone`, `upgrade`, `ui`, `login`, `whoami`, `logout` and
 > `completions` run in that layout.
+
+Operation snapshots treat tracked paths with a symlink leading component as absent instead of following the link; a final symlink is hashed from its target bytes.
+## Wave AF Notes (`GIC-03`)
+
+- **In-place hashing & parallel batching (`GIC-03` / `#611`)**: uses in-place object hashing (`tiered.rs` / `object.rs`) and hoisted ignore/pathspec evaluation with parallel staging batches for large `add` workloads.
+- **Object-index batch replay hook (`GII-16` AC3)**: debug builds support `LIBRA_TEST_OBJECT_INDEX_REPLAY_STATS_PATH` to verify zero per-object enqueues and batched replay transactions.
+
+## Wave AH Notes (`CSR2-01`)
+
+- **Sparse-checkout boundary enforcement (`#551`)**: `add`, `add --chmod=+x`, and `add --renormalize` refuse paths outside the active `.libra/info/sparse-checkout` definition with no staged change unless `--sparse` is explicitly passed (`t3705#16` / `TC-0034`).

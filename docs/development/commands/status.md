@@ -8,7 +8,7 @@
 
 - 兼容级别：`supported`。
 
-- 当前矩阵承诺常用 Git 行为已支持；`-z`、`--find-renames`、`--renames`/`--no-renames`、`--column`/`--no-column`、`--ahead-behind`/`--no-ahead-behind` 已补齐。新增语义必须同步矩阵、用户文档和测试。
+- 当前矩阵承诺常用 Git 行为已支持；`-z`、`--find-renames`、`--renames`/`--no-renames`、`--column`/`--no-column`、`--ahead-behind`/`--no-ahead-behind` 已补齐，长格式上游跟踪文案已与 Git 对齐（落后文案含 `, and can be fast-forwarded.`、分叉提示含 `if you want to integrate the remote branch with yours`，并经 `format_branch_tracking_status` / `render_upstream_human` 与 `checkout` 共用，`CSR-08`）。新增语义必须同步矩阵、用户文档和测试。
 
 
 ## 设计方案
@@ -51,9 +51,11 @@ flowchart TD
 - 2026-05-17 `f5351224`（`docs(status): correct porcelain-v2 rationale + document stash_entries opt-in`）：文档与兼容口径：correct porcelain-v2 rationale + document stash_entries opt-in；当前文档按该节点之后的实现状态校准。
 - 2026-07-09（plan-20260708 P0-11）：源码核对确认多处工作树扫描使用 `exists()`/`is_file()`，会忽略 dangling symlink 或把 symlink 目标状态当作路径状态。当前 main scanner、split scanner 与 untracked walker 改用 `symlink_metadata` / `file_type.is_symlink()`，tracked symlink target change 会作为修改报告。回归守卫：`compat_symlink_basic`。
 - 2026-07-09（plan-20260708 P1-01）：新增位置 `<pathspec>...` 并接入共享 `src/utils/pathspec/`；status 的 staged/unstaged/unmerged/ignored/untracked 集合和 merge conflict path 列表会按同一 matcher 限定。全局 merge-in-progress 状态不被 pathspec 清除，因此即使冲突路径被过滤隐藏，`--exit-code` 仍会把仓库视为 dirty，并且人类提示会说明冲突位于所选 pathspec 之外。回归覆盖：`compat_pathspec_magic` 与 `compat_conflict_status_diff`。
+- 2026-12-02（issues/542 LF-08B）：`src/command/status_probe.rs::pathspec_probe_roots` 迁移到共享 pathspec 引擎的 `positive_prefix_roots()` / `safe_case_sensitive_root()`（且 `collapse_untracked_markers` 正确覆盖 cwd 相对根 `.`），使子目录 `:(icase)` 的 rename-probe 候选收集保持 cwd 字面前缀并保守覆盖全部匹配路径，最终输出仍由完整 pathspec 过滤。回归覆盖：`status_test::lf08b_icase_rename_probe`。
 - 2026-07-09（plan-20260708 P1-03）：核对 `status --porcelain=v1/v2 -z` 的机器输出：记录以 NUL 终止且无尾随换行，rename-capable porcelain 在 `-z` 下不使用人读 `old -> new` 箭头。回归覆盖：`compat_machine_porcelain_contract`。
 - 2026-07-11（plan-20260708 P1-05d，status 片）：`status.*` 展示默认接入严格 local→global→system 级联（`apply_status_config_defaults`，在 `execute_safe`/`execute_to` 两个入口、任何模式与输出之前统一校验五键——`status.showUntrackedFiles=no|normal|all`、`status.short`、`status.branch`、`status.showStash`、`status.relativePaths`——无效值 `LBR-CLI-002`、local/global 读取失败 `LBR-IO-001`；布尔经共享 `parse_git_config_bool`）。应用规则与 Git 对齐：CLI 恒胜；`status.short` 让位于显式 `--long`/`--porcelain`；`status.branch` 仅作用于 short 格式（porcelain 头仍需显式 `-b`，porcelain 对格式类 config 免疫）；`status.relativePaths=false` 在**渲染期**转换：采集管线保持 cwd 相对（pathspec 过滤与 porcelain-v2 元数据查找依赖它），`render_status_to_writer` 在人类 short/long 分支前经 `data_with_repo_root_paths`（`util::to_workdir_path`）克隆转换展示路径（`StatusData` 为此派生 Clone，porcelain-v2 元数据 Arc 包裹）；porcelain/JSON 路径形态不变；转换保留折叠目录的尾部 `/` 标记（R2 修正）。`/api/repo/status`（`collect_status_json_envelope_for_api`）同样先过解析器，与 `status --json` 字节等价并共享 fail-closed 校验（R2 修正，回归 `api_status_envelope_honors_status_config_defaults`）。`-u` 字段改为 `Option<UntrackedFiles>`（去掉 `default_value`，保留 `default_missing_value=all`），缺省经 config 回退 `normal`，恢复 CLI-对-config 优先级可判定。新增 `--no-branch`、`--no-show-stash`（`overrides_with` 负向对）。dirty-cache 扩展路径（`--scan`/`--cached`/`--check-dirty`）的 fresh 视图同样应用已解析默认：`showUntrackedFiles=no` 清空 untracked、`showStash` 填充 stash 计数、`relativePaths` 走共享渲染转换（cache 存显式路径，`normal`/`all` 在此模式渲染相同）。`commit --status` 模板经 `long_format: true` 固定长格式（Git 行为，不受 `status.short=true` 影响，回归 `commit_template_status_section_stays_long_with_status_short_config`）。回归：`compat_config_defaults_semantics` 新增 6 个 status 用例（untracked 三态全格式生效+CLI 覆盖、short/branch 仅塑形人类 short 且 porcelain 免疫、showStash 提示+负向覆盖、relativePaths=false 子目录仓库根路径+pathspec/:(top)/porcelain-v2 元数据/--exit-code 存活、fresh dirty-cache 应用三项默认、五键无效值 129 且无输出）+ `command_test` 的 commit 模板回归。
 - 历史结论：当前文档应以这些提交之后的代码、测试和兼容矩阵为准；更早的迁移式文档只保留为背景，不再作为事实来源。
+- 2026-12-08 Wave AH（`GIC-02`/`GIC-14`/`GIC-17`）：接入 `status.displayCommentPrefix` 及 `--work-tree`/`GIT_WORK_TREE` > `--bare` > `core.bare` 优先级。
 
 ## 当前状态
 
@@ -98,3 +100,13 @@ flowchart TD
 
 
 **`--separate-git-dir` 指针布局（2026-11-20，CL-23）：** `<worktree>/.libra` 为 `gitdir: <dir>` 指针文件时，`util::resolve_dot_libra_pointer` 解析真实元数据目录，仓库发现（`try_get_paths_full_with_storage_lookup`）、`info/*` 候选与 `alternates` 的 objects 解析都改读 `<dir>`。会写 ref 的子命令仍由 `CL-28` 默认拒绝。
+
+`status` 对已跟踪路径执行 `has_symlink_leading_path` 语义：前导分量为符号链接即视为工作区删除，不遍历链接。
+
+`-v`/`-vv` 追加 staged / staged+unstaged diff（`c/`、`i/`、`w/` 前缀），只读。
+
+## 跟踪目录被普通文件替换时的宽容处理（CSR-13 / #714）
+
+`reconcile_df_replaced_blocked_paths` 在全部 4 个 `status` 采集入口对 `io_blocked` 进行后处理：当 `IoBlockedReason::IoError` 路径满足 `fs::symlink_metadata` 返回 `ErrorKind::NotADirectory` 且存在为普通文件的前导组件（例如已跟踪 `dir/file` 的父目录 `dir` 被普通文件替换）时，将该事件及其对应 `WorktreeReadFailed` 警告移除、将路径归入 `unstaged.deleted`（`--porcelain` 输出 ` D dir/file`），并在 `io_blocked` 清空后复位 `base_scan_blocked` / 刷新 `rename_scan_blocked`，避免误报 `LBR-IO-001`。回归：`checkout_test::tracked_dir_replaced_by_file_status_and_noop`。
+- 2026-12-06（Wave AE `GIC-11` / `#834`）：对齐 `status -v`（`c/`/`i/`）与 `-vv`（`i/`/`w/`）差异前缀，完成 `GII-10` 闭环。
+- 2026-12-08（Wave AG `GIC-04` / `#638`）：支持 `-M=<score>`（含非 UTF-8 `OsStr`）、仅紧贴 `-u[<mode>]`（`TC-3614`）、`--ignore-submodules[=<when>]`、porcelain v2 `# branch.oid` 先于 `# branch.head` 与 `# branch.ab +0 -0`/`+? -?`/`[different]`（`TC-2734`）、未合并路径排除出 `staged.deleted`（`TC-2773`）以及 `You are currently reverting commit <short-oid>.` 状态提示（`TC-2804`）。

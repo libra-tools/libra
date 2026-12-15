@@ -215,13 +215,18 @@ pub fn sole_writer() {
             .iter()
             .any(|entry| entry.migration.version == manifest.configuration_barrier.version)
     );
-    let source = include_str!("../../src/command/config.rs");
+    let source = concat!(
+        include_str!("../../crates/libra-core/src/internal/scoped_config.rs"),
+        "\n",
+        include_str!("../../src/command/config.rs"),
+    );
     for name in [
         "set",
         "add",
         "unset",
         "unset_matching",
         "replace_all",
+        "replace_matching",
         "unset_all",
         "handle_remove_section",
         "handle_rename_section",
@@ -233,8 +238,8 @@ pub fn sole_writer() {
             "missing mutation {name}"
         );
     }
-    // `set`, `add`, `unset`, `unset_matching`, `replace_all`, `unset_all`.
-    assert_eq!(source.matches("Self::begin_mutation(scope)").count(), 6);
+    // `set`, `add`, `unset`, `unset_matching`, `replace_all`, `replace_matching`, `unset_all`.
+    assert_eq!(source.matches("Self::begin_mutation(scope)").count(), 7);
     assert_eq!(
         source
             .matches("ScopedConfig::begin_mutation(scope)")

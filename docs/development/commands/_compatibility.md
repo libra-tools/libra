@@ -92,15 +92,15 @@ unsupported 子面。
 
 | 范围 | 全局未实现项 | 代码核对 | 最后确认/处理 |
 |---|---|---|---|
-| 命令接入治理 | `package`、`prune`、`stats` 的开发文档或源码文件存在，但用户可见 CLI 与 `COMPATIBILITY.md` 未公开。 | `for-each-ref`、`ls-files`、`ls-tree`、`archive` 和 `notes` 已在 `src/cli.rs::Commands`、`COMPATIBILITY.md` 和命令开发文档中公开，`gc` 已随 MX-07（#481）接入公开 CLI 并同步 `COMPATIBILITY.md`、命令文档与集成场景，不能再列为未公开命令。其余命令仍需按当前 CLI surface 核对是否返回 `LBR-CLI-001` 或应降级为内部资料。 | 作为全局未收口项保留；后续必须二选一：接入 CLI 并同步 `COMPATIBILITY.md`、命令文档和集成场景，或把对应命令文档降级为内部/历史资料。 |
+| 命令接入治理 | `package`、`stats` 保留为内部未公开资料；`fetch-pack` 与顶层 `prune` 已于 2026-12-09 明确确认为不支持。 | `for-each-ref`、`ls-files`、`ls-tree`、`archive`、`notes`、`gc`（MX-07/#481）、`checkout-index`、`merge-tree`、`mktag`、`name-rev`、`range-diff`、`show-branch`（`R261209-03..05`）均已在 `src/cli.rs::Commands`、`COMPATIBILITY.md` 与命令开发文档中公开；`fetch-pack` 与顶层 `prune`（维护 `grit-gap.md`、`issues/481.md` `DEFER-04` 与 `issues/1052.md` 决策）已在 `COMPATIBILITY.md`、`docs/commands/prune.md`、`docs/development/commands/README.md` 明确登记为 intentionally unsupported（不可达对象清理由 `gc`/`repack`/`maintenance run --task gc` 承担，抓取由 `fetch`/`clone` 承担，专项修剪由 `remote/worktree/notes prune` 承担）。 | `fetch-pack` 与顶层 `prune` 维持明确不支持；仅 `package`/`stats` 仍为内部历史资料（`LBR-CLI-001`）。 |
 | 兼容证据治理 | 参数级缺口不能只停留在文字说明；需要在命令开发文档、用户文档和 compat/integration 测试之间闭环。 | 删除独立参数 YAML 后，不再存在 `test_evidence`/`last_verified` 字段；证据必须落到具体测试、脚本或 D 编号说明中。 | 不允许把未验证参数当作完成承诺；新增兼容项时补测试证据，或把状态改为拒绝、延后、有意差异并给出 D 编号。 |
-| 拒绝/延后决策 | submodule family（含三路合并中的 gitlink 内容合并，D24）、Git hooks bridge、clone recurse-submodules、Git LFS filter/hooks bridge、bisect replay/terms、stash create/store、sparse checkout、patch mode、interactive rebase/todo、empty commit message、跨网/foreign-Git/push 侧 notes travel、依赖过滤克隆的工作树磁盘收窄（本地路径 push 已实现，仅目标侧 `updateInstead`/hook 延后，见 D2）。（clean pathspec 的共享 magic 已随 PD-07 落地，D-clean-pathspec 于 2026-08-08 收口，不再是活跃延后项。） | 对应 D1-D10、D15、D16、D17、D18、D24、D-empty-message；源码/CLI 未暴露或显式拒绝这些 surface。 | 维持 D 编号；只有出现明确需求、设计和测试方案时再重启。 |
-| staging/worktree Git surface | `add --intent-to-add`、`clean -i`、`checkout -p` 以及跨命令 patch mode。（`clean <pathspec>` 已随 PD-07 经共享 `PathspecSet` 落地；`reset --merge/--keep` 与 `restore --overlay`/`--ours`/`--theirs`/`--merge`/`--conflict` 已实现；`restore --progress` 是全局 `--progress` 冲突，DEAD。） | `mv -k` / `--skip-errors` 已实现，`mv --sparse` 与 `rm --sparse` 均已作为 no-op 暴露；`add`、`clean` 的参数结构仍未暴露这些剩余 flag；patch mode 由 D15 拒绝；`switch --detach` 已实现，不能再把 detached HEAD 作为全局缺口。 | 作为命令级 Git 兼容缺口保留；实现时同步命令文档、`COMPATIBILITY.md` 和 integration scenarios。 |
+| 拒绝/延后决策 | 三路合并中的 gitlink 内容合并（D24；顶层 `submodule`、`clone --recurse-submodules` 与 `grep --recurse-submodules` 已于 Wave AF `GAW-04` / Wave AG `GAW-01` 重开并交付，见 D1/D4；`checkout --recurse-submodules` 已于 Wave AH `CSR2-09` 交付；顶层 `sparse-checkout` 与 `clone --sparse`/`mv --sparse`/`rm --sparse` 已于 Wave AH `CSR2-01`/`CFP-17` 重开并交付，见 D10）、Git hooks bridge（已修订为有界沙箱级联并导出 `GIT_DIR`/`GIT_WORK_TREE`，见 D3）、Git LFS filter/hooks bridge、bisect replay、stash create/store、剩余未开放 patch mode、empty commit message、跨网/foreign-Git/push 侧 notes travel、依赖过滤克隆的工作树磁盘收窄（本地路径 push 已实现，仅目标侧 `updateInstead`/hook 延后，见 D2）。（clean pathspec 的共享 magic 已随 PD-07 落地，D-clean-pathspec 于 2026-08-08 收口，不再是活跃延后项。） | 对应 D1-D10、D15、D16、D17、D18、D24、D-empty-message；保留项在源码/CLI 未暴露或显式拒绝，已重开项（D1/D3/D4/D7/D10）见对应条目更新。 | 维持 D 编号；只有出现明确需求、设计和测试方案时再重启。 |
+| staging/worktree Git surface | `add --intent-to-add`、`clean -i` 以及其余跨命令 patch mode（`checkout -p` 已随 CSR-02 落地；`clean <pathspec>` 已随 PD-07 经共享 `PathspecSet` 落地；`reset --merge/--keep` 与 `restore --overlay`/`--ours`/`--theirs`/`--merge`/`--conflict` 已实现；`restore --progress` 是全局 `--progress` 冲突，DEAD。） | `mv -k` / `--skip-errors` 已实现，`mv --sparse` / `rm --sparse` / `add --sparse` 均已接入真实 `.libra/info/sparse-checkout` 规则校验与放行（Wave AH `CSR2-01`）；`add`、`clean` 的参数结构仍未暴露剩余 flag；其余 patch mode 由 D15 拒绝；`switch --detach` 已实现，不能再把 detached HEAD 作为全局缺口。 | 作为命令级 Git 兼容缺口保留；实现时同步命令文档、`COMPATIBILITY.md` 和 integration scenarios。 |
 | commit/rewrite/sequencer | `commit --allow-empty-message`、`rebase -i/--edit-todo/--rebase-merges/--empty=stop|ask`、sequencer strategy 扩展。 | `CommitArgs` 已公开并实现 identity/date/message-source、fixup/squash/cleanup/editor/verbose/porcelain/status/template/trailer 等常用面；`--allow-empty-message` 仍由 D-empty-message 拒绝。`RebaseArgs` 已支持 `--onto`、autosquash、reapply-cherry-picks、empty controls，以及 P1-07a 的 `--autostash`、可重复且 required-sandbox 的 `--exec`、captured-tip/checked-out-safe 的 `--update-refs`、reflog `--fork-point`（均含负向 toggle）；这些不能再列为缺口。`cherry-pick` / `revert` 已有完整非交互 sequencer 基础。注意 `pull --rebase` 已实现。 | 仅保留 interactive/todo/rebase-merges/halt-on-empty 与其余 sequencer strategy 缺口；不能把已实现的 rebase non-interactive controls 或 commit 常用面当作缺失。 |
 | merge/pull strategy surface | octopus merge、`ours` 以外 strategy、`ours/theirs` 以外 strategy option。 | `MergeArgs` 已实现 P1-07b 的 `-s ours`、重复 last-wins `-X ours/theirs`、`--allow-unrelated-histories`、`--log[=<n>]`/`--no-log`，以及既有 merge flags；`PullArgs` 不暴露这些 merge-only controls。 | 仅 octopus 和其它 strategy/option 仍为缺口；不能再把已实现的 P1-07b controls 或既有 merge/pull flags 当作缺失。 |
-| object/plumbing surface | `cat-file --follow-symlinks` 等（`index-pack --fix-thin` 已作为接受式 no-op 实现——libra 要求自包含 pack、无外部 delta-base 解析器、从不产出 thin pack，故对其能建索引的 pack 无需补全；真正的 thin-pack 补全不支持，不再列为开放缺口）。 | `cat-file` 暴露 `-t/-s/-p/-e`，并共用支持 `@`、数字 reflog、typed/recursive peel、完整 tag ref 与 `REV:path` 的严格 resolver；batch 对 ref/对象库损坏 fail closed；AI modes、`--batch-check`/`--batch`/`--batch-command`（info/contents，带可选 `=<format>`）、`--batch-all-objects`（loose+packed，按 id 排序）；`verify-pack` 接受一个或多个 idx file、`--pack`（仅单 idx）、`-v` 和 `-s/--stat-only`；`index-pack` 是隐藏 plumbing，接受 pack file、`--stdin`、`-o`、`--keep[=<MSG>]`、Git-style `--progress` / `--no-progress`、`--fix-thin`（接受式 no-op）兼容入口和 test-only index version；`ls-tree` 已公开基础 tree inspection surface、子目录路径语义、`--full-name`、`--full-tree`、部分 `--format` atom 和 `REV:path` 子树导航，仅缺少完整 Git pathspec magic。 | 保留为 plumbing 兼容缺口；扩展参数时同步用户文档、命令文档、兼容矩阵和测试证据。 |
+| object/plumbing surface | `cat-file --follow-symlinks` 等（`index-pack --stdin --fix-thin` 已于 Wave AE `PLM-01` 实现真实外部 `REF_DELTA` 基对象递归补全并重算 pack 头/校验和，不再是 no-op 或未实现项；`read-tree --empty` 与 2-way/3-way `-m [-u]` 多树合并已于 `PLM-07` 落地，`cat-file`/`replace`/`update-ref` 已于 `CSN-03` 贯通 `refs/replace/*`、`GIT_REPLACE_REF_BASE` 与全局 `--no-replace-objects`/`GIT_NO_REPLACE_OBJECTS`）。 | `cat-file` 暴露 `-t/-s/-p/-e`，并共用支持 `@`、数字 reflog、typed/recursive peel、完整 tag ref、`REV:path` 与 `refs/replace/*` 替换解析的严格 resolver；batch 对 ref/对象库损坏 fail closed；AI modes、`--batch-check`/`--batch`/`--batch-command`（info/contents，带可选 `=<format>`）、`--batch-all-objects`（loose+packed，按 id 排序）；`verify-pack` 接受一个或多个 idx file、`--pack`（仅单 idx）、`-v` 和 `-s/--stat-only`；`index-pack` 是隐藏 plumbing，接受 pack file、`--stdin`、`-o`、`--keep[=<MSG>]`、Git-style `--progress` / `--no-progress`、`--stdin --fix-thin` 真实外部 delta 补全和 test-only index version；`ls-tree` 已公开基础 tree inspection surface、子目录路径语义、`--full-name`、`--full-tree`、部分 `--format` atom 和 `REV:path` 子树导航，仅缺少完整 Git pathspec magic。 | 保留为 plumbing 兼容缺口；扩展参数时同步用户文档、命令文档、兼容矩阵和测试证据。 |
 | inspection/reporting surface | `blame` reverse、`describe --contains`，以及 `shortlog` stdin。 | P1-08a 已实现 `diff --raw`/`--compact-summary`/`--diff-filter`/`--full-index`/`--src-prefix`/`--dst-prefix`；P1-08b 已实现 `-S`/`-G` pickaxe；P1-08c 已实现 bare/regex-valued `--color-words`、`--word-diff-regex`、Myers/MyersMinimal/Patience/Histogram 的 `--algorithm` 值和 `--minimal`/`--patience`/`--histogram` 简写，以及两侧唯一+prefix 匹配的可重复 `--anchored=<text>`（含 Git selector retention/clear 语义），修复 plain mode 在 tty/forced color 下误丢括号，并保持 `run_libra_vcs` GC-03 审批边界，故这些不得再列为缺口。`--binary`/`--ext-diff` 与 `--shortstat`/`--exit-code`/`-s` 也已实现。`grep --untracked`/`--no-index`、`shortlog --format`/`--author`/`--group`/`-w`、`describe --long`/`--dirty`/`--first-parent`/`--match`/`--exclude`/`--candidates`/`--all`、常用 grep context/regex/output flags、`for-each-ref --merged`/`--exclude`、blame 常用显示/空白 flags、`rev-parse --is-inside-git-dir` 与 `archive -v` 均已有实现与证据。 | 保留为低风险兼容增强池；新增时必须补命令级回归和测试证据。 |
-| refs/worktree/tag surface | `worktree add <path> <branch>`、`worktree --detach`、per-worktree branch isolation、branch custom-format/其余 sort key（如 authordate/object-size）、tag Git-GPG 互通。 | `switch -C/--orphan`、`branch -m`、`branch -c`/`-C`/`--copy`（复制分支及上游配置）、`branch --unset-upstream`、`branch --points-at`、`branch --merged`/`--no-merged`、`branch --sort`（refname/version:refname/committerdate/creatordate）、`branch --ignore-case`、`branch --edit-description`、`tag -m`、`tag -F`、`tag -e`/`--edit`（编辑器撰写/编辑附注消息）、`tag --contains/--no-contains`、`tag --merged/--no-merged`、`tag --sort`、`tag --column`（always/auto/never）与 vault-PGP `tag -s/-v` 已实现，不再列为缺口；`worktree` 注册物理工作树，新布局下每个 linked worktree 拥有隔离的 HEAD/index/HEAD-reflog（真实本地 `.libra` gitdir + `commondir` + `worktree_id`），共享 db/objects/refs/config；sequencer/merge/rebase 等 mutable 状态对 linked worktree 仍 REFUSED（W1/W2 前）。 | 保留剩余 Git surface 缺口；文档中已实现的旧缺口后续要在对应命令文档里清掉。 |
+| refs/worktree/tag surface | `worktree add <path> <branch>`、`worktree --detach`、per-worktree branch isolation、其余 sort key（如 authordate/object-size）、tag Git-GPG 互通。 | `switch -C/--orphan`、`branch -m`、`branch -c`/`-C`/`--copy`（复制分支及上游配置）、`branch --unset-upstream`、`branch --points-at`、`branch --merged`/`--no-merged`、`branch --format`（含共享 `%(contents:lines=N)` 正例及有分支/零分支非法 `lines=N` 预检，`F553-07`/`F553-08`，以及共享条件块重复 `%(then)`/`%(else)` 输出前预检，`F553-09`）、`branch --sort`（refname/version:refname/committerdate/creatordate）、`branch --ignore-case`、`branch --edit-description`、`tag -m`、`tag -F`、`tag -e`/`--edit`（编辑器撰写/编辑附注消息）、`tag --contains/--no-contains`、`tag --merged/--no-merged`、`tag --sort`、`tag --column`（always/auto/never）与 vault-PGP `tag -s/-v` 已实现，不再列为缺口；`worktree` 注册物理工作树，新布局下每个 linked worktree 拥有隔离的 HEAD/index/HEAD-reflog（真实本地 `.libra` gitdir + `commondir` + `worktree_id`），共享 db/objects/refs/config；sequencer/merge/rebase 等 mutable 状态对 linked worktree 仍 REFUSED（W1/W2 前）。 | 保留剩余 Git surface 缺口；文档中已实现的旧缺口后续要在对应命令文档里清掉。 |
 | LFS/account auth | `vault.account.*`、account Bearer credential provider、`libra lfs quota`、uploads 和 account Bearer 接入未落地。（`libra login/logout/whoami` 已落地，不再列入缺口。） | `src/cli.rs` 已公开并 dispatch `Login`/`Logout`/`Whoami`（host-scoped session token，经 `/api/cli/login`+`/api/cli/exchange`/`/api/cli/whoami`/`/api/cli/logout`，`internal::account`，独立于 `cloud`/`publish` 的 D1/R2/Cloudflare 凭据）；`LfsCmds` 只有 track/untrack/locks/lock/unlock/ls-files；`LFSClient` 仍从 remote URL 派生 LFS endpoint；`is_vault_internal_key()` 未纳入 `vault.account.*`（account Bearer credential provider 仍缺）。 | `login/logout/whoami` 已实现，其兼容矩阵登记由 A9 closeout 完成；`vault.account.*` / Bearer provider / `lfs quota` 按 `docs/development/account.md` Track A-E 和 `lfs-quota-service-design.md` 继续推进；Track A website 安全前置未完成前不得宣称生产可用。 |
 | Code Web-only / Agent runtime | W4 bake window closed: default Web Code UI is live (W4-01); thread/version graph is in Web Code UI (W4-04); W5-07 removed the deprecated `--web`/`--web-only` aliases and the hidden `LIBRA_CODE_LEGACY_TUI=1` rollback env (old flags now fail with a usage error plus migration hint). W5-06 removed the Code TUI startup path and the bare `--provider codex --resume` legacy TUI resume driver (now a usage error plus migration hint; every `libra code` launch apart from MCP `--stdio` and the `--control stdio` client shim launches the Web Code UI). W5-08 removed the interactive graph TUI entry. **W5-09 shipped the whole W5-01 family as the single breaking release v0.20.0** (last supporting release: v0.19.158); W5-03 retired the `src/internal/tui` module and W5-10 removed the unused ratatui/crossterm dependency graph. W2-03 IntentSpec revision uses Prepared/Active/Claiming/Consuming authority: exact raw `/intent cancel` commits its fixed no-provider effect, while Modify commits only after exactly one successful draft submission and a durable replacement-review marker; malformed order and zero/multiple submissions fail closed without consuming the revision. Fresh explicit-direct input (including padded cancel) is `SESSION_BUSY` while revision authority is active, except exact terminal or matching live `commandId` retries; the 16 KiB Modify limit is checked before Claiming. One linear `ValidatedIntentRevisionReceiptIndex` supplies source/receipt/consumer/marker/status authority for the whole replay; its 5,000-event/700-receipt regression caps relationship visits at four per event. A committed receipt permanently closes exact retry lineage, while restart heals stale cancel/replacement projection without rerunning the provider. W2-03 review contexts keep an exact Execute content fingerprint plus an additive `metadata-v1` resume/pre-write signal token; new bindings use a metadata-before/exact-before/exact-after/metadata-after stable interval, while contexts without that token remain readable and fall back to exact content comparison. Every scan uses 30-second / 1,000,000-traversed-entry / 128-MiB-encoded-path-name cooperative work budgets; directory entries are capped before deterministic sorting, and blocking filesystem calls plus final EOF fail closed after control returns. Path enumeration remains ignore-aware and path-based but is not read authority. Unix authoritative reads use pinned root/parent fds with `openat`/`fstatat`/`readlinkat`, nofollow/nonblock, and identity/reopen checks; Windows uses pinned handles, `FILE_FLAG_OPEN_REPARSE_POINT`, final path/file identity, and `FSCTL_GET_REPARSE_POINT`; unsupported platforms fail closed. Startup rejects sequence gaps/window cuts before gate authority or context GC; the persistent OS append lock is never age-reclaimed/unlinked and refuses symlink or special entries. A distinct process-lifetime Phase 1 writer lease is acquired before reload/fold, binds the exact store/session and permits one persistence claim; it is separate from append/controller locks, with Unix nofollow/nonblock + dev/inode and Windows reparse + volume/file-identity checks. Checkout/workspace signals are recoverable gate state; metadata-only warnings may pass Execute's exact recheck. W2-04 confirmed-plan execution in the default Web runtime is wired through `submit_confirmed_plan_execution`; `WorkflowPattern` and per-workflow budget remain open. | `CodeArgs` no longer exposes `--web/--web-only` (W5-07); default `execute()` is Web-only (`code_uses_web_launch = !stdio`), and bare `--provider codex --resume` is rejected by `validate_mode_args` (W5-06). `validated_intent_revision_consumption_receipts` returns the shared `ValidatedIntentRevisionReceiptIndex`; `source_terminals`/`exact_source_terminal`, `receipts`/`exact_receipt_for_source`, and `committed_consumer_status` consume it. `Phase1CheckoutBinding::{capture,workspace_matches,workspace_change_matches}` separates content authority from the resume/pre-write signal token; stable capture refuses mixed exact/metadata baselines; `prepare_phase1_recovery_authority` consumes one complete committed replay before authority validation and GC; `HeadlessSessionPersistence::acquire_session_lease` precedes resume load/fold; `phase1_workspace_warning`, `PHASE1_WORKSPACE_CHANGED`, `SESSION_BUSY`, `INVALID_QUERY_PARAM`, and `PLAN_REVISION_NOTE_REQUIRED` pin recoverable drift and unconsumed revision behavior. Network Allow currently returns `PLAN_EXECUTION_NOT_AVAILABLE` without starting mutation because the W2-04 confirmed-plan execution handoff is not implemented. `BudgetScope` is still Session/Agent/Goal; no `WorkflowPattern` layer. | W5-01 family deleted the deprecated public surfaces after the 3-patch bake (W5-01 code-control shim, W5-07 web aliases/rollback env, W5-06 TUI startup path, W5-08 graph entry) and shipped them as v0.20.0 (W5-09). W5-03 retired the TUI module; W5-10 removed its unused rendering dependencies without changing public surface. Keep the legacy Phase 1 content-only reader and do not treat a `PHASE1_WORKSPACE_CHANGED` drift 409 as execution parity. W2-04 confirmed-plan execution is implemented and tested; Network Allow admits the serialized runtime queue instead of returning `PLAN_EXECUTION_NOT_AVAILABLE`; remaining AG work is in `docs/development/internal/code-agent-runtime.md`. |
 | 集成测试治理 | `BASELINE_GAP-INTEG-001..007` 仍未全部收口：多机调度器、YAML/DSL 驱动、FA-* ID、四节点预算、live test fail-fast、pick-waves、tests/INDEX TODO。 | 辅助脚本目录已移除；Rust integration runner 已有 scenarios，因此缺口是 YAML/DSL 与调度/预算治理，不是“没有 runner”；`tests/INDEX.md` 仍有 TODO section。 | 保留为全局测试治理缺口；修改 Git 兼容命令时仍必须同步 integration scenarios 与集成测试计划。 |
@@ -109,8 +109,8 @@ unsupported 子面。
 
 ### D1：`submodule` 子命令族
 
-- 状态：拒绝。Libra 产品边界是单仓库/trunk-based，不维护 submodule 子命令族。
-- 重启条件：出现无法用 monorepo 或对象存储解决的多仓库依赖场景，并有明确 RFC。
+- 状态：**已于 2026-12-07（Wave AF `GAW-04` / `#552`）及 2026-12-08（Wave AG `GAW-01` / `#535`）全量重开并交付**。顶层 `libra submodule` 现已纳入 `Commands` 枚举，支持 `status`/`add`/`init`/`update`/`deinit`/`foreach`/`sync`/`set-url`/`set-branch`/`summary`/`absorbgitdirs` 11 个子命令、`.gitmodules`、`0o160000` gitlink 与浅子模块推荐（`TC-0660`），同时支持 `clone --recurse-submodules`（见 D4）及递归 `grep --recurse-submodules` 贯穿工作树、`--cached`、`<rev>` 与 `--tree <rev>`（支持 `.libra` SQLite/Redb 与 `.git` 子模块、`TC-1640` 模式透传及 `TC-1589` `SKIP_WORKTREE` 索引回退，`DEFER-SM-03`/`DEFER-GP-04` 已关闭）。
+- 历史记录：2026-11 曾以 D1 拒绝顶层 `submodule`（`issues/552.md` `SM-01`/`SM-05`）；Wave AF `GAW-04` 与 Wave AG `GAW-01` 已以真实实现替代，见 `docs/commands/submodule.md` 与 `docs/commands/grep.md`。
 
 ### D2：本地 Git 目标 push 的 `updateInstead` 与目标侧 hook
 
@@ -119,34 +119,15 @@ unsupported 子面。
 
 ### D3：Git hooks bridge 作为核心特性
 
-- 状态：stock Git bridge 延后/拒绝作为核心默认能力。Libra 不读取 `.git/hooks`
-  或 `core.hooksPath`；P1-10 选择 Option A，在 `.libra/hooks` 支持
-  `pre-commit`、`prepare-commit-msg`、`commit-msg`、`post-commit`、
-  `post-checkout`、`pre-rebase`、`pre-merge-commit`、`post-merge` 和
-  `post-rewrite`。无扩展名 canonical 文件优先于 Unix `.sh` / Windows `.ps1`；
-  symlink、非普通文件和 Unix 非可执行文件均 fail-closed，不会回落低优先级候选。
-  hook 从私有副本经强制 workspace-only、禁网 sandbox 运行；`.git`、`.libra`、
-  `.codex`、`.agents` 受保护，仅消息 hook 可写 `.libra/COMMIT_EDITMSG`；调用方
-  环境先清空，只透传显式 process/locale allowlist 与 Libra hook/temp 变量。
-  自动 merge commit 运行 message/post-commit hooks，pull 复用所选 merge/rebase
-  lifecycle。blocking hook 在历史变更前中止，post hook 为 advisory；人类模式
-  重放输出，quiet/JSON/machine 保持静默。逃逸阀为 `commit --no-verify`、
-  `merge --no-verify` 与 `LIBRA_NO_HOOKS=1`。Windows 自定义 hook 在 restricted-token
-  backend 落地前 fail-closed，内置原样空操作模板会跳过。用户契约见
-  [`repository-hooks.md`](../../commands/repository-hooks.md)。
-- 重启条件：出现必须与 stock Git 在同一工作树共享 hook policy 的生产场景，
-  且完成 opt-in `hooks.gitCompatibility=true` 的信任边界、路径竞态与 sandbox RFC。
-- 2026-07-22 决策（plan-20260714 Part D **PD-08** 决策门）：评估后**维持不桥接**——
-  无生产场景要求与 stock Git 共享 hook policy；`hooks.gitCompatibility` 保持未实现，
-  设置后为惰性普通 config 键。守卫
-  `compat_libra_hooks_lifecycle::git_hooks_bridge_stays_inert_with_gitcompatibility_config`
-  钉住 `.git/hooks`、`core.hooksPath` 与该键均不触发执行且 `.libra/hooks` 机制不受影响。
-  重启条件保持上一条不变。
+- 状态：**已于 2026-12-06（Wave AC `CSN-06`）修订为有界沙箱级联**。仓库钩子按 `core.hooksPath` → `.libra/hooks` → `.git/hooks` 优先级解析（`core.hooksPath` 支持相对路径、绝对路径与 `~/` 展开，空值 `core.hooksPath=""` 显式禁用钩子且不回退；所有目录均受限于 workspace-only、禁网沙箱）。支持 `pre-commit`、`prepare-commit-msg`、`commit-msg`、`post-commit`、`post-checkout`、`pre-rebase`、`pre-merge-commit`、`post-merge` 和 `post-rewrite`；无扩展名 canonical 文件优先于 Unix `.sh` / Windows `.ps1`，symlink、非普通文件和 Unix 非可执行文件均 fail-closed，不会回落低优先级候选。
+- 沙箱与消息边界：hook 从私有副本在强制 workspace-only、禁网 sandbox 中运行；`.git`、`.libra`、`.codex`、`.agents` 受保护，消息钩子通过原子 `$1` 暂存读写提交/合并消息（合并场景下 `prepare-commit-msg` 先于编辑器作用于 `MERGE_MSG`）；透传 `GIT_EDITOR` 及显式 allowlist 变量与 Libra hook/temp 变量，剥离调用方敏感环境。blocking hook 在历史变更前中止，post hook 为 advisory；人类模式重放输出，quiet/JSON/machine 保持静默。`commit --no-verify` 与 `merge --no-verify` 对齐 Git 仅跳过验证类钩子（仍运行 `prepare-commit-msg`），而 `LIBRA_NO_HOOKS=1` 跳过全部钩子。Windows 自定义 hook 在 restricted-token backend 落地前 fail-closed，内置原样空操作模板会跳过。用户契约见 [`repository-hooks.md`](../../commands/repository-hooks.md)。
+- 历史记录：2026-07-22（PD-08）曾暂缓 `.git/hooks` / `core.hooksPath` 桥接；`CSN-06` 在维持同一强沙箱与私有副本执行边界的前提下开放 `core.hooksPath` → `.libra/hooks` → `.git/hooks` 级联，`hooks.gitCompatibility` 保持惰性普通配置键。
+- 证据：`compat_libra_hooks_lifecycle` 与 `command_test::commit_test` hooks 矩阵覆盖级联优先级、空 `core.hooksPath`、`GIT_EDITOR`、原子 `$1`、`MERGE_MSG` 与 `--no-verify` / `LIBRA_NO_HOOKS=1`。
 
 ### D4：`clone --recurse-submodules`
 
-- 状态：拒绝。该 flag 依赖 D1 submodule 能力。
-- 重启条件：D1 重启时同步重启。
+- 状态：**已于 2026-12-07（Wave AF `GAW-04` / `#552`）及 2026-12-08（Wave AG `CFP-01` / `#530`）随 D1 同步重开并交付**。`clone` 现已支持 `--recurse-submodules[=<pathspec>]` / `--recursive`、`--no-recurse-submodules` / `--no-recursive`（末次生效）、`--shallow-submodules`/`--no-shallow-submodules`、`--remote-submodules`、`--also-filter-submodules`/`--no-also-filter-submodules`（含 `clone.filterSubmodules` 与 `--reference-if-able` 子模块借用查找）与 `-j`/`--jobs`。
+- 历史记录：此前 `CLN-08` 曾在 D1 拒绝期间以 `LBR-UNSUPPORTED-001`（退出 128）拒绝。
 
 ### D5：Git LFS `.gitattributes` filter / hooks bridge
 
@@ -174,27 +155,23 @@ unsupported 子面。
 
 ### D10：`clone --sparse` 与顶层 `sparse-checkout` 命令
 
-- 状态：部分重开（2026-11-21）：`clone --sparse` 的 cone 物化已交付，其余入口见下方进展。
-- 重启条件：出现大型 monorepo 子树检出需求，并完成对象存储 + 部分检出的工程 RFC。
-
-- 进展（2026-09-20，issues/490 SW-01）：`git-internal` 已升级到 `=0.10.0`，索引 **v3 扩展标志字**（`CE_SKIP_WORKTREE` / `CE_INTENT_TO_ADD`）的读取、写入（按需输出 v3，否则保持 v2 字节不变）与未知扩展位 fail-closed 已落地；Libra 的 AI history 清理解析器接受 v3 并复用依赖的扩展位解码。设置/观察入口（`update-index --skip-worktree`、`ls-files` 的 `S` 标记）与 `status`/`add` 的尊重语义仍待 490 SW-03..SW-07，`clone --sparse` / 顶层 `sparse-checkout` 保持延后。
-
-- 进展（2026-09-20，issues/490 SW-07，部分重开完成）：索引位与尊重/保留语义**已交付**：`update-index --skip-worktree`/`--no-skip-worktree`（mark 优先于 `--force-remove`；未跟踪路径 `Unable to mark file` 128；skip-worktree 条目短路 add/remove——显式 `--remove` 删除条目、其余 no-op）、`ls-files -t`/`-v` 的 `S` 标记与 `-d`/`-m` 排除、`status`/`diff`/`add -u/-A`/`commit -a` 对该位的尊重（SW-05）、暂存/历史改写命令的位保留（SW-03/04）、`add` 稀疏诊断与 `--sparse`（plan-20260918 SW-06）。**命令与物化仍延后**：`sparse-checkout` 命令、`info/sparse-checkout` 模式、cone 模式、工作树物化、`clone --sparse` 不在本进度内。设置位后索引为 v3，旧版 Libra（≤ 0.23.x 索引读取器）无法读取；降级补偿步骤见 `docs/commands/update-index.md`。
-
-- lore.md 2.2 landed the NON-declined complement: `libra sparse-view`, a strictly READ-ONLY view filter over `ls-files`/`diff` (working-tree) output that NEVER materializes or prunes the working tree, never writes skip-worktree bits, and never filters the to-be-committed set (status stays honest).
-- 进展（2026-11-21，plan-20261117-clone CL-16，D10 局部修订）：`libra clone --sparse` **已交付 cone 模式物化**——克隆后只物化顶层文件，更深的条目留在索引中并置 skip-worktree 位，写入 `core.sparseCheckout=true` 与 `core.sparseCheckoutCone=true`，`status` 不再提示 sparse 不受支持。仍未交付：`info/sparse-checkout` 式 cone 规则持久化与规则管理（DEFER-CL-04）、顶层 `sparse-checkout` 命令，以及在稀疏仓库中运行检出/历史写入类命令（`checkout`/`switch`/`reset`/`restore`/`merge`/`pull`/`rebase`/`cherry-pick`/`stash` 继续以 `LBR-UNSUPPORTED-001` fail-closed，`CL-26`/`CL-27`）。
+- 状态：已重开并交付（2026-12-08 Wave AH `CSR2-01` / `#551` & `CFP-17` / `#756`）：顶层 `libra sparse-checkout` 命令、cone/non-cone `.libra/info/sparse-checkout` 规则引擎、`mv --sparse`/`rm --sparse`/`add --sparse` 越界强制执行，以及 `checkout`/`switch`/`reset`/`restore`/`merge` 稀疏工作树与部分克隆合并物化均已实现并取代历史拒绝策略。
+- 进展（2026-09-20，issues/490 SW-01..SW-07）：落地索引 v3 扩展标志字（`CE_SKIP_WORKTREE` / `CE_INTENT_TO_ADD`）、`update-index --skip-worktree`/`--no-skip-worktree`、`ls-files -t`/`-v` `S` 标记、`status`/`diff`/`add --sparse` 尊重语义。
+- 补充表面：lore.md 2.2 落地只读显示视图 `libra sparse-view`（不修改磁盘或 `skip-worktree` 位）。
+- 进展（2026-11-21，CL-16 / 2026-12-01，SC-01）：曾先交付 `clone --sparse` 初始 cone 物化并临时在 `DECLINED_TOP_LEVEL_COMMANDS` 拒绝顶层 `sparse-checkout`。
+- 收口（2026-12-08 Wave AH `CSR2-01` / `#551` + `CFP-17` / `#756`）：移除 `DECLINED_TOP_LEVEL_COMMANDS` 拒绝项，公开 `Commands::SparseCheckout`（`init`/`set`/`add`/`list`/`reapply`/`disable`/`check-rules`），交付共享规则引擎 `crates/libra-core/src/internal/sparse_checkout.rs`（SQLite + pure-Redb），解除 `checkout`/`switch`/`reset`/`restore`/`merge` 稀疏守卫并支持冲突条目在 cone 外物化、广义部分克隆目录重命名合并（`t6421#2/#3`）及 `GIT_TRACE2_PERF` `promisor`/`fetch_count`，升级 `mv --sparse` / `rm --sparse` / `add --sparse` 为真实规则边界保护（`t3705#16`、`t7002`、`t3602`）。仅索引 v4 sparse-directory 折叠条目压缩与 D18 `--deps-of` 磁盘收窄仍保留为后续增强项。
 
 ### D15：跨命令 patch mode
 
-- 状态：部分重开。`add -p`/`reset -p` 已实现（`reset -p` 已实现（HF-20））；其余入口（`add -i`、`commit -p/--interactive`、`restore`/`checkout`/`stash -p`、`checkout`/`stash push --[no-]auto-advance`）仍延后，解析失败时映射为 `LBR-UNSUPPORTED-001`（128），并给出非交互替代写法；表外未知参数仍为 `LBR-CLI-002`。`add -p` 与 `--json`/`--machine`/`--dry-run` 组合为用法错误（129，`LBR-CLI-002`）。`reset -p` 与 `--json` 或 `--soft/--mixed/--hard/--merge/--keep` 组合同样为用法错误（129）。
-- 原因：#477 交付可测试的 hunk 编辑模型、JSON/机器输出边界和端到端回归；其余 patch 入口仍缺会话编排。
-- 重启条件：`restore`/`checkout`/`stash -p` 与 `add -i` 另立计划后再开放。
+- 状态：部分重开。`add -p`/`reset -p`/`restore -p`/`checkout -p`/`commit -p`/`commit --interactive` 已实现（`reset -p` 见 HF-20；`restore -p/--patch` 见 CSR-01；`checkout -p/--patch` 见 CSR-02，复用同一 hunk 交互引擎并支持 `[<tree-ish>] [-- <pathspec>...]`，与分支/创建/orphan 选项及 `--json`/`--machine` 互斥；`checkout --[no-]auto-advance` 见 CSR-27，配合 `-p`/`--patch` 覆盖 `interactive.singleKey` 等自动推进；`commit -p/--patch` 见 CS-15b、`commit --interactive` 见 CS-09/CS-09a/CS-09b/CS-09c，在隔离临时索引上暂存并仅在提交成功前通过 `index_tx` 同步净变更，`-i` 保持 `--include`，与 `-a`/`-i`/`-o`/`--pathspec-from-file`/`--json`/`--machine`/预览模式互斥报 `LBR-CLI-002`）；其余入口（`add -i`、`stash -p`、`stash push --[no-]auto-advance`）仍延后，解析失败时映射为 `LBR-UNSUPPORTED-001`（128），并给出非交互替代写法；表外未知参数仍为 `LBR-CLI-002`。`add --pathspec-from-file` 与 `-i`/`--interactive` 或 `-e`/`--edit` 组合时先返回 Git 选项互斥诊断（`LBR-CLI-002`/129），而独立 `add -i`/`--interactive` 保持 D15 拒绝（`I669-01`）。`add -p` 与 `--json`/`--machine`/`--dry-run` 组合为用法错误（129，`LBR-CLI-002`）。`reset -p` 与 `--json` 或 `--soft/--mixed/--hard/--merge/--keep` 组合同样为用法错误（129）。
+- 原因：#477、CSR-01 与 CS-15b/CS-09 交付可测试的 hunk 编辑与交互暂存会话模型、JSON/机器输出边界和端到端回归；其余 patch 入口仍缺会话编排。
+- 重启条件：`stash -p` 与 `add -i` 另立计划后再开放。
 
 ### D16：交互式 rebase 和 todo 编辑
 
-- 状态：`rebase -i`/`--edit-todo` 已实现；DEFER-02 项延后。`pick`/`reword`/`edit`/`squash`/`fixup [-C|-c]`/`exec`/`break`/`drop` 与 `--autosquash`（含 `rebase.autosquash`）、`--root`、`--exec`、`--autostash` 组合可用。`-i --update-refs` 为用法错误（129）。`rebase -r`/`--rebase-merges`、`label`/`reset`/`merge`/`update-ref` todo 行仍延后；解析失败时映射为 `LBR-UNSUPPORTED-001`（128，D16）。
-- 原因：#477 交付线性交互式 rebase；merge 拓扑与 `update-ref` 指令仍缺 sequencer 扩展。
-- 重启条件：`--rebase-merges` 与 `update-ref` todo 行另立计划后再开放。
+- 状态：`rebase -i`/`--edit-todo` 及 Wave AD `SAA-08` 的 `rebase -r`/`--rebase-merges[=rebase-cousins|no-rebase-cousins]`（含 `label`/`reset`/`merge` todo 指令、`-s`/`--strategy`、`-X`/`--strategy-option`、`--show-current-patch` 与 `DEFER-SA-08` 签名暂停恢复）已实现；仅余 `-i --update-refs` 与 `update-ref` todo 行（`DEFER-02`）继续延后，`-i --update-refs` 返回用法错误（129）。
+- 原因：`#477` 交付线性交互式 rebase，`SAA-08`（`#780`）补齐 merge 拓扑重放与策略参数；`update-ref` todo 行仍待后续 sequencer 扩展。
+- 重启条件：`update-ref` todo 行另立计划后再开放。
 
 ### D-clean-pathspec：`clean <pathspec>`
 
@@ -229,10 +206,10 @@ unsupported 子面。
 
 ### D20：本地 Libra remote 的 shallow 协商
 
-- 状态：2026-07-23 决策（plan-20260714 Part D **PD-06** 决策门）——**维持 fail-closed，不实现**。本地 Libra 源的 `fetch --depth` 无法像 Git upload-pack 一样应答 `shallow <oid>` 边界，历史实现会截断 commit walk 产出缺父提交且无 `.libra/shallow` 的 broken 仓库；P0-03（plan-20260708，v0.18.37）起在对象传输前拒绝（`FetchError::UnsupportedShallowLocalLibra` → `LBR-REPO-002`），`clone`/`pull` 继承且失败清理不留 initialized target。本地 Git / 网络 Git 的 shallow 协商路径不受影响；`rev-parse --is-shallow-repository` 可查询边界。`fetch --unshallow`（issues/480 HP-05）对本地 Libra 源同样 fail-closed（同一 `UnsupportedShallowLocalLibra`），对本地 Git 源则补全完整历史并清除 `.libra/shallow` 边界记录。
-- 原因：需求面小（本地 Libra 源通常整仓可直读，浅化收益趋近于零），而实现完整协商需要 shallow 边界生成、`.libra/shallow` 写入、deepen/unshallow 往返与 GC 边界（`shallow_repo_gc_stops_at_boundary`）联动，成本远超收益；fail-closed 已消除数据损坏风险。
-- 测试证据：`compat_clone_shallow_integrity` 钉死本地 Libra `--depth` 的 clone/fetch fail-closed 与 shallow 布尔查询。
-- 重启条件：出现真实的本地 Libra 浅克隆需求（如超大仓库 CI 本地缓存源），并完成 shallow 边界协议、deepen/unshallow 语义与 GC/fsck 联动设计后重启。
+- 状态：**已于 2026-12-06（Wave AC `CFP-08`）重开并交付**（解除 2026-07-23 `PD-06` 本地 Libra 源 fail-closed 限制，同时关闭 `DEFER-CL-06`）。本地 Libra 源现已支持 `clone --depth`、`fetch --depth`、`pull --depth`、`fetch --unshallow` 以及 `clone --revision <rev>`（含完整 OID `--revision` 与 Git 精确的 `fatal: remote revision '<rev>' not found` 诊断）：在发布 ref 前计算真实深度截断边界并持久化 `.libra/shallow`，`fetch --unshallow` 补齐完整历史并清理 `.libra/shallow`，`rev-parse --is-shallow-repository` 准确反映边界状态。
+- 历史原因：P0-03（v0.18.37）与 PD-06（2026-07-23）曾因旧本地传输会产出缺父提交且无 `.libra/shallow` 的损坏仓库而采用 `UnsupportedShallowLocalLibra` fail-closed；`CFP-08` 落地真实边界计算与 `.libra/shallow` 同步后，数据损坏风险已根除。
+- 测试证据：`compat_clone_shallow_integrity` 与 `command_test::clone_test` / `fetch_test` 覆盖本地 Libra `--depth`/`--unshallow`/`--revision` 边界与 `rev-parse --is-shallow-repository`。
+- 后续状态：本决策已闭环；保留 `### D20` 标题供历史账本与引文解析。
 
 ### D21：上游测试语料中的外部 VCS / 服务桥接族
 
@@ -284,23 +261,25 @@ D-empty-message 已由 HF-06 实现
 
 以下四项来自 [`docs/development/plan/issues/479.md`](../plan/issues/479.md) 的「非目标与延后项」表，逐项与 [`update-index`](update-index.md)、[`update-ref`](update-ref.md)、[`symbolic-ref`](symbolic-ref.md)、[`diff-files`](diff-files.md) 的未实现表一致；本节的 `DEFER-*` 编号是 #479 计划内的编号，不与 D 系列共用序列。
 
-- **DEFER-01** `update-index --unresolve` / `--again`：解析层不公开这两个 flag（`LBR-CLI-002`，129，零写入）。原因：需要 merge 源树与 `HEAD` 差异的额外状态读取，使用频率低。重启条件：外部用例移植需要时另立 issue，并按 `_general.md` 同步 `COMPATIBILITY.md`、`update-index` 开发文档与测试证据。
-- **DEFER-02** `update-index --assume-unchanged` / `--no-assume-unchanged` 及其在 `status` / `diff` / `add` / `refresh` 中的生效面：index v2 已有 `assume_valid` 位，但生效面横跨多个命令，属独立行为轴。重启条件：用户需求或用例移植，另立计划后再开放。
+- **DEFER-01**（已于 2026-12-06 Wave AD `PLM-05` 收口）`update-index --again` 已由 [`issues/540.md`](../plan/issues/540.md) UX-04 交付，`update-index --unresolve`（含从 resolve-undo 日志或活动合并/sequencer 状态恢复 stage 1/2/3）已由 Wave AD `PLM-05`（`#540`，关闭 `DEFER-UX-03..09`）交付；仅 `--again` 短名 `-g` 保持延后。
+- **DEFER-02**（已于 2026-12-06 Wave AD `PLM-05` 交付）`update-index --assume-unchanged` / `--no-assume-unchanged`（`CE_VALID` 位）及 `--really-refresh` 现已端到端贯通 `update-index`、`refresh`、`ls-files`、`grep`（含 `GAW-09` `grep -L` 排除 `intent-to-add` 与 `assume-unchanged`）、`status` 与 `diff`。保留本条作为历史闭环记录。
 - **DEFER-03**（已撤销，2026-11-01 起生效）`update-index --skip-worktree` / `--no-skip-worktree`：原判断为需要 index v3 扩展标志位，实测已生效——`ls-files -v` 输出 `S`、`status --porcelain` 与 `diff-files` 忽略该路径、`--no-skip-worktree` 可清除。保留本条只作历史判断更正，不再是延后项。
-- **DEFER-04** `update-ref` 的 `HEAD` / 非 `refs/heads/*` 命名空间与 `symref-*`，以及 `symbolic-ref` 对非 `HEAD` 符号引用的支持：refs 存于 SQLite，当前范围限定为既有设计（`symbolic-ref -d HEAD` 与删除非符号 ref 均按 Git 文案 fail-closed）。重启条件：ref 存储支持通用符号引用时另立 ADR 并同步两个命令的开发文档与测试。
+- **DEFER-04**（已于 2026-12-06 Wave AC `RBT-02` 全量闭环，[`issues/541.md`](../plan/issues/541.md) & [`issues/556.md`](../plan/issues/556.md)）#479 `DEFER-04` 与 `DEFER-UR-01..07` 全部交付：`update-ref` 完整支持 `HEAD`（含 `--no-deref HEAD`、`-d HEAD` 与 unborn `HEAD`）、`refs/heads/*`、`refs/tags/*`（含悬空/畸形但对象存在的 tag ref）、`refs/remotes/<r>/*`、symbolic 与 direct detached `refs/remotes/<r>/HEAD`（含解引用与 `--no-deref` 以及在 `branch`/`show-ref`/`for-each-ref` 中可见）、任意 `refs/*` 命名空间（含 `refs/notes/*` 同步）、worktree 作用域可写伪引用（`ORIG_HEAD`/`CHERRY_PICK_HEAD` 等）以及 `--stdin [-z]` `symref-update`/`symref-create`/`symref-delete`/`symref-verify` 与 C 风格引号解码；`symbolic-ref` 与 `branch` 已完整交付 [`issues/556.md`](../plan/issues/556.md)（`SY-01..SY-14`）。`symbolic-ref` 侧仅余 `DEFER-SY-01..02`（`HEAD` 嵌套符号引用链附着、跨远端/任意目标 `refs/remotes/<r>/HEAD` 写入）。
 
-### D25: `init` 的 Git 布局与引用存储选项（issue #473）
+### D25: `init` 的 Git 布局与引用存储选项（issue #473 / #550）
 
-- 拒绝项（仅 `init`）：`--separate-git-dir`、Libra 旧版 `--separate-libra-dir`、`--ref-format=files|reftable`、`--recurse-submodules`。`clone --separate-git-dir <DIR>` 不受 D25 限制（ADR-CL-05）：克隆完成后把 `.libra` 元数据迁移到 `<DIR>` 并在工作区写 `gitdir:` 指针文件；与 `--bare`/`--mirror` 互斥（`options '--bare' and '--separate-git-dir' cannot be used together`，`LBR-CLI-002`）。指针布局下的发现已由 `CL-23` 落地（`util::resolve_dot_libra_pointer`：仓库发现、`info/*` 候选与 `alternates` 的 objects 解析都跟随 `.libra` 的 `gitdir:` 指针，`status`/`log`/`cat-file`/无参 `branch` 可用）；写命令护栏由 `CL-28` 承接。
-- 行为：解析层返回 `LBR-CLI-002`（129）并给出可执行的迁移或替代 hint，零写入。
-- 原因：Libra 的仓库元数据在目标目录自身的 `.libra/libra.db`（SQLite），引用也存于 SQLite；`gitdir:` 指针布局需要仓库发现、worktree 共享与元数据分离的整体改造，`reftable` 则是另一种引用后端。`--ref-format` 在 Libra 只选择分支名校验规则（`strict`/`filesystem`）。
+- 状态：**已于 2026-12-07（Wave AF `GIC-01`/`CFP-07`/`CFP-13`）与 2026-12-09（`R261209-01` / `#550`）重开并交付**：
+  - `init --separate-git-dir <PATH>` 已交付（`CFP-07` / `#740`）：支持非裸仓库初始化 `gitdir:` 指针布局并持久化 `core.worktree`（`--bare --separate-git-dir` 仍拒绝）；`clone --separate-git-dir <DIR>` 同样支持，且 `pointer_layout_permits` 已移除，全部读写命令均可在指针布局下运行。
+  - `init` `--ref-format=files|reftable` 与 `GIT_DEFAULT_REF_FORMAT=files|reftable`（含空值 `--ref-format=` 重置）已于 `R261209-01`（`#550`）直接映射并交付对应的 `RefStorageFormat`（持久化 `extensions.refstorage` 与 `core.repositoryformatversion=1`，重初始化不匹配时 fail-closed，与 `--ref-storage-format` 冲突返回 `LBR-CLI-002`），同时保留 `--ref-format=strict|filesystem` 分支名校验向后兼容（`TC-1708` / `TC-1709`）；`snapshot.rs` 同步关闭 `DEFER-IN-03` Windows 重解析点防跟随加固。
+  - `init` / `clone` `--ref-storage-format=files|reftable|sqlite|redb` 已交付（`CFP-13` / `#750`）：持久化 `extensions.refstorage` 与 `core.repositoryformatversion=1` 并由 `rev-parse --show-ref-storage-format` 回报，重初始化不匹配时 fail-closed。
+  - 仍保留拒绝项（仅 `init`）：Libra 旧版 `--separate-libra-dir` 与 `init --recurse-submodules` 继续在解析层返回 `LBR-CLI-002`（129）并给出可执行的迁移或替代 hint（零写入）。
+- 原因：`--separate-git-dir` 与 `--ref-format=files|reftable` / `--ref-storage-format` 均已纳入 Git 兼容表面；仅旧版 `--separate-libra-dir`（已被 `--separate-git-dir` 取代）与 `--recurse-submodules` 保留明确拒绝与迁移提示。
 - 迁移：使用 Git `--separate-git-dir` 的仓库可直接转换——`libra init --from-git-repository <worktree>`（或 `<worktree>/.git` 指针文件路径）已支持 `gitdir:` 指针解析。
-- 测试证据：`cargo test --test command_test init_separate_libra_dir_test`、`cargo test --test command_test init_from_git_test::test_init_from_git_gitdir_file_matrix`。
-- 重启条件：产品决定支持分离布局或另一种引用后端时一并重启。
+- 测试证据：`cargo test --test command_test init_separate_libra_dir_test`、`cargo test --test command_test init_from_git_test::test_init_from_git_gitdir_file_matrix`、`cargo test --test command_test init_test::r261209_01_init_ref_format_files_reftable_precedence_conflicts_and_reinit`。
 
-### `clone --separate-git-dir` 指针布局：命令放行清单（CL-28，2026-11-20）
+### `clone --separate-git-dir` 指针布局：命令放行清单（CL-28 历史记录；Wave AF `CFP-07` 已全面解除写限制）
 
-当 `<worktree>/.libra` 是指向 `<G>` 的 `gitdir:` 指针文件时，`src/cli.rs::command_preflight` 在分发前拒绝未适配的命令（`LBR-UNSUPPORTED-001`，且不改索引、`HEAD` 或 ref）。放行名单与逐变体判定如下（与 `tests` 的 `cli::tests::pointer_layout_allowlist_matches_commands` 一一对应；新增变体而未进本表时该单元测试失败）：
+> **Wave AF `CFP-07`（2026-12-07）更新**：`src/cli.rs` 中的 `pointer_layout_permits` 护栏已整体移除。现支持 `init --separate-git-dir`、`clone --separate-git-dir`、`clone --reference` gitfile 解析、`core.worktree` 持久化与 `LocalClient::from_path` gitdir 指针解析，**全部公开读写命令均在 `gitdir:` 指针布局下放行**（下表仅保留为 2026-11-20 `CL-28` 历史快照）。
 
 | 子命令 | 指针布局下的判定 |
 |---|---|
@@ -366,10 +345,12 @@ D-empty-message 已由 HF-06 实现
 | `archive` | 拒绝（`LBR-UNSUPPORTED-001`） |
 | `hash-object` | 拒绝（`LBR-UNSUPPORTED-001`） |
 | `write-tree` | 拒绝（`LBR-UNSUPPORTED-001`） |
+| `mktree` | 拒绝（`LBR-UNSUPPORTED-001`） |
 | `commit-tree` | 拒绝（`LBR-UNSUPPORTED-001`） |
 | `read-tree` | 拒绝（`LBR-UNSUPPORTED-001`） |
 | `update-index` | 拒绝（`LBR-UNSUPPORTED-001`） |
 | `update-ref` | 拒绝（`LBR-UNSUPPORTED-001`） |
+| `verify-commit` | 拒绝（`LBR-UNSUPPORTED-001`） |
 | `verify-pack` | 拒绝（`LBR-UNSUPPORTED-001`） |
 | `count-objects` | 拒绝（`LBR-UNSUPPORTED-001`） |
 | `commit` | 拒绝（`LBR-UNSUPPORTED-001`） |
@@ -385,6 +366,7 @@ D-empty-message 已由 HF-06 实现
 | `diff-tree` | 拒绝（`LBR-UNSUPPORTED-001`） |
 | `diff-index` | 拒绝（`LBR-UNSUPPORTED-001`） |
 | `diff-files` | 拒绝（`LBR-UNSUPPORTED-001`） |
+| `diff-pairs` | 拒绝（`LBR-UNSUPPORTED-001`） |
 | `credential` | 拒绝（`LBR-UNSUPPORTED-001`） |
 | `rerere` | 拒绝（`LBR-UNSUPPORTED-001`） |
 | `rebase` | 拒绝（`LBR-UNSUPPORTED-001`） |
@@ -418,3 +400,5 @@ D-empty-message 已由 HF-06 实现
 放行的只读命令允许 JSON/机器输出；`branch` 仅无参数列表、`alternates` 仅 `list` 放行。被拒绝命令的写入能力等待 `DEFER-CL-02` 的真实指针布局适配，不做静默降级。
 
 - **PM-01 / GC-13 `symbolic_ref`**: migration `2026111702_symbolic_ref.sql` adds the Repository-only `symbolic_ref` table and four exclusivity triggers (`symbolic_ref_entity_{insert,update}_guard`, `reference_symbolic_{insert,update}_guard`). `reference` keeps `HEAD`/`refs/remotes/<remote>/HEAD` as `Head` rows; the `reference` UPDATE trigger is declared without an `OF` column list so any-column updates are judged on the updated row. Regression: `db_migration_test::symbolic_ref_migration_upgrade_contract` (AC1, AC7, AC8) and `db_migration_test::symbolic_ref_triggers_enforce_exclusivity` (AC2–AC6).
+
+#475 CF-07 explicit system list on a missing store exits 128.

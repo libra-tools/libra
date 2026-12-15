@@ -7,13 +7,13 @@ use std::{
 use git_internal::internal::index::Index;
 
 use super::{
-    status::{Changes, StatusError, UntrackedFiles},
+    status::{Changes, StatusError, StatusIndexSnapshot, UntrackedFiles},
     status_untracked_paths::{
         TrackedPaths, collapse_untracked_directories, directory_marker, is_top_level_path,
         sort_paths,
     },
 };
-use crate::utils::{path, util};
+use crate::utils::util;
 
 pub(crate) struct StatusWorktreeChanges {
     pub(crate) unstaged: Changes,
@@ -24,7 +24,6 @@ pub(crate) struct StatusWorktreeChanges {
     /// is gone stays in `unstaged.deleted`, matching Git's ` D` row.
     pub(crate) intent_to_add: Vec<PathBuf>,
     pub(crate) ignored_files: Vec<PathBuf>,
-    pub(crate) index: Index,
     /// ADR-FM-06 (#470 FM-05): tracked regular files whose index mode is
     /// executable (100755), whose working-tree owner execute bit is missing,
     /// and whose content matches the index — the legacy-materialization shape
@@ -79,39 +78,171 @@ fn io_blocked_event(
     }
 }
 
+#[cfg(test)]
 pub(crate) fn collect_status_worktree_changes(
     untracked_mode: UntrackedFiles,
     include_ignored: bool,
     ignore_case: bool,
     file_mode: bool,
 ) -> Result<StatusWorktreeChanges, StatusError> {
+    let snapshot = super::status::load_status_index_snapshot()?;
+    collect_status_worktree_changes_with_snapshot(
+        &snapshot,
+        untracked_mode,
+        include_ignored,
+        ignore_case,
+        file_mode,
+    )
+}
+
+/// Shared path-retention budget for bounded status collection (`MC-33`).
+///
+/// Shared path-retention and directory-traversal budget for bounded status
+/// collection (`MC-33`).
+///
+/// Unbounded mode (`max_paths = None`) preserves exact CLI behavior and passes
+/// `usize::MAX` to directory reads. Bounded mode stops discovering new paths
+/// once either `retained` or `visited` reaches `max_paths` and records
+/// `exhausted = true` so the caller marks `base_scan_complete = false`,
+/// `complete = false`, and `is_clean = false`.
+#[derive(Debug, Clone)]
+pub(crate) struct ScanPathBudget {
+    max_paths: Option<usize>,
+    retained: usize,
+    visited: usize,
+    exhausted: bool,
+}
+
+impl ScanPathBudget {
+    pub(crate) fn unbounded() -> Self {
+        Self {
+            max_paths: None,
+            retained: 0,
+            visited: 0,
+            exhausted: false,
+        }
+    }
+
+    pub(crate) fn bounded(max_paths: usize) -> Self {
+        Self {
+            max_paths: Some(max_paths),
+            retained: 0,
+            visited: 0,
+            exhausted: false,
+        }
+    }
+
+    pub(crate) fn is_bounded(&self) -> bool {
+        self.max_paths.is_some()
+    }
+
+    /// Remaining traversal/queue capacity (bounded by the stricter of `visited`
+    /// and `retained` so clean/ignored/empty trees cannot bypass `max_paths`).
+    pub(crate) fn remaining_traversal(&self) -> usize {
+        self.max_paths.map_or(usize::MAX, |max| {
+            max.saturating_sub(self.visited.max(self.retained))
+        })
+    }
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn retained(&self) -> usize {
+        self.retained
+    }
+
+    pub(crate) fn is_exhausted(&self) -> bool {
+        self.exhausted
+    }
+
+    pub(crate) fn mark_exhausted(&mut self) {
+        if self.max_paths.is_some() {
+            self.exhausted = true;
+        }
+    }
+
+    pub(crate) fn try_take(&mut self) -> bool {
+        match self.max_paths {
+            Some(max) if self.retained >= max => {
+                self.exhausted = true;
+                false
+            }
+            _ => {
+                self.retained += 1;
+                true
+            }
+        }
+    }
+
+    /// Charge one discovered filesystem entry against the traversal budget.
+    pub(crate) fn try_visit(&mut self) -> bool {
+        match self.max_paths {
+            Some(max) if self.visited >= max => {
+                self.exhausted = true;
+                false
+            }
+            _ => {
+                self.visited += 1;
+                true
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn collect_status_worktree_changes_with_snapshot(
+    snapshot: &StatusIndexSnapshot,
+    untracked_mode: UntrackedFiles,
+    include_ignored: bool,
+    ignore_case: bool,
+    file_mode: bool,
+) -> Result<StatusWorktreeChanges, StatusError> {
+    let mut budget = ScanPathBudget::unbounded();
+    collect_status_worktree_changes_with_snapshot_bounded(
+        snapshot,
+        untracked_mode,
+        include_ignored,
+        ignore_case,
+        file_mode,
+        &mut budget,
+    )
+}
+
+pub(crate) fn collect_status_worktree_changes_with_snapshot_bounded(
+    snapshot: &StatusIndexSnapshot,
+    untracked_mode: UntrackedFiles,
+    include_ignored: bool,
+    ignore_case: bool,
+    file_mode: bool,
+    budget: &mut ScanPathBudget,
+) -> Result<StatusWorktreeChanges, StatusError> {
     let workdir = util::try_working_dir().map_err(|source| StatusError::Workdir { source })?;
-    let index_path = path::try_index().map_err(|source| StatusError::Workdir { source })?;
-    let index = Index::load(&index_path).map_err(|source| StatusError::IndexLoad {
-        path: index_path.clone(),
-        source,
-    })?;
-    let tracked = TrackedPaths::from_index(&index, ignore_case);
+    let index = &snapshot.index;
+    let tracked = TrackedPaths::from_index(index, ignore_case);
     let mut io_blocked: Vec<crate::command::status_probe::IoBlockedEvent> = Vec::new();
     let mut mode_fix_candidates: Vec<PathBuf> = Vec::new();
-    // The index file's own mtime anchors the racily-clean guard: a stat
-    // triple is only trusted for files strictly older than this snapshot.
-    let index_file_mtime = std::fs::metadata(&index_path)
-        .ok()
-        .and_then(|meta| meta.modified().ok());
+    // SP-04: use the mtime captured from the exact open file handle of this
+    // index snapshot rather than re-statting the index path after load.
+    let index_file_mtime = snapshot.mtime;
     let (mut unstaged, intent_to_add) = collect_tracked_worktree_changes(
         &workdir,
-        &index,
+        index,
         tracked.files(),
         &mut io_blocked,
         index_file_mtime,
         file_mode,
         &mut mode_fix_candidates,
+        budget,
     )?;
     let mut ignored_files = Vec::new();
 
-    if !matches!(untracked_mode, UntrackedFiles::No) {
-        let mut scan = scan_workdir(&workdir, &index, &tracked, untracked_mode, include_ignored)?;
+    if !matches!(untracked_mode, UntrackedFiles::No) && !budget.is_exhausted() {
+        let mut scan = scan_workdir(
+            &workdir,
+            index,
+            &tracked,
+            untracked_mode,
+            include_ignored,
+            budget,
+        )?;
         io_blocked.append(&mut scan.io_blocked);
         unstaged.new = if matches!(untracked_mode, UntrackedFiles::Normal) {
             collapse_untracked_directories(scan.untracked, &tracked)
@@ -123,6 +254,8 @@ pub(crate) fn collect_status_worktree_changes(
         } else {
             sort_paths(scan.ignored)
         };
+    } else if !matches!(untracked_mode, UntrackedFiles::No) && budget.is_exhausted() {
+        budget.mark_exhausted();
     }
 
     io_blocked.sort_by_key(|event| crate::command::status::raw_path_sort_key(&event.path));
@@ -131,7 +264,6 @@ pub(crate) fn collect_status_worktree_changes(
         unstaged,
         intent_to_add,
         ignored_files,
-        index,
         mode_fix_candidates,
         io_blocked,
     })
@@ -193,19 +325,28 @@ fn captured_stat_times(
     )
 }
 
+/// Whether any parent component of a tracked relative path is a symlink.
+pub(crate) fn tracked_path_has_symlink_leading_component(workdir: &Path, file: &Path) -> bool {
+    let Some(parent) = file.parent() else {
+        return false;
+    };
+    let mut current = workdir.to_path_buf();
+    for component in parent.components() {
+        current.push(component);
+        if std::fs::symlink_metadata(&current).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Whether the index entry's cached stat data disagrees with `metadata`
-/// (the `ctime`/`mtime`/`size` triple `Index::is_modified` compares). A path
-/// missing from the index counts as differing so the caller falls through to
-/// the content hash rather than assuming "clean".
-pub(crate) fn index_stat_differs(
-    index: &Index,
-    file: &str,
+/// (the `ctime`/`mtime`/`size` triple `Index::is_modified` compares).
+pub(crate) fn entry_stat_differs(
+    entry: &git_internal::internal::index::IndexEntry,
     metadata: &crate::command::status_io_worker::CapturedStat,
     index_file_mtime: Option<std::time::SystemTime>,
 ) -> bool {
-    let Some(entry) = index.get(file, 0) else {
-        return true;
-    };
     let (ctime, mtime) = captured_stat_times(metadata);
     crate::utils::stat_diff::index_entry_stat_differs(
         entry,
@@ -216,6 +357,7 @@ pub(crate) fn index_stat_differs(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_tracked_worktree_changes(
     workdir: &Path,
     index: &Index,
@@ -224,6 +366,7 @@ fn collect_tracked_worktree_changes(
     index_file_mtime: Option<std::time::SystemTime>,
     file_mode: bool,
     mode_fix_candidates: &mut Vec<PathBuf>,
+    budget: &mut ScanPathBudget,
 ) -> Result<(Changes, Vec<PathBuf>), StatusError> {
     let mut changes = Changes::default();
     let mut intent_to_add: Vec<PathBuf> = Vec::new();
@@ -240,30 +383,44 @@ fn collect_tracked_worktree_changes(
     };
     let blocked_before = io_blocked.len();
     for file in tracked_files {
+        if budget.is_bounded() && (budget.remaining_traversal() == 0 || !budget.try_visit()) {
+            budget.mark_exhausted();
+            break;
+        }
         // §B.6.1: an index key is a UTF-8 string by construction, so this
         // only fires if a path arrives from somewhere else. Skip the KEYED
         // comparisons rather than failing the whole status — the contract is
         // that a non-UTF-8 name costs rename candidacy, never the command.
-        let Some(file_str) = file.to_str() else {
+        let Some(file_key) = crate::utils::index_path::key_from_path(file) else {
             continue;
         };
+        // SP-04: look up the stage-0 index entry once and reuse the reference
+        // across all checks in this iteration instead of repeating BTreeMap
+        // lookups for flags, mode, stat comparison, and hash verification.
+        let file_str = file_key.as_str();
+        let stage0_entry = index.get(file_str, 0);
         // ADR-SW-04 item 1: a skip-worktree entry is a sparse-checkout path
         // whose worktree copy may legitimately be absent or stale; it is
         // never a status change.
-        if index
-            .get(file_str, 0)
-            .is_some_and(|entry| entry.flags.skip_worktree)
-        {
+        if stage0_entry.is_some_and(|entry| entry.flags.skip_worktree || entry.flags.assume_valid) {
+            continue;
+        }
+        // Git's `has_symlink_leading_path`: a tracked path (including a nested
+        // gitlink) with any symlink among its leading components is treated as
+        // deleted in the worktree, never traversed (which could loop or leave
+        // the repository).
+        if tracked_path_has_symlink_leading_component(workdir, file) {
+            if !budget.try_take() {
+                break;
+            }
+            changes.deleted.push(file.clone());
             continue;
         }
         // A gitlink (mode 0o160000) records a submodule COMMIT, not a blob:
         // hashing the directory as file content would fail and be reported
         // as an unreadable path. Submodule status is out of R0 scope, so the
         // entry is skipped rather than mis-reported.
-        if index
-            .get(file_str, 0)
-            .is_some_and(|entry| entry.mode == 0o160000)
-        {
+        if stage0_entry.is_some_and(|entry| entry.mode == 0o160000) {
             continue;
         }
         let file_abs = workdir.join(file);
@@ -281,16 +438,25 @@ fn collect_tracked_worktree_changes(
         let stat = match crate::command::status_io_worker::deadline_stat(&file_abs) {
             Ok(result) => result,
             Err(()) => {
+                if !budget.try_take() {
+                    break;
+                }
                 io_blocked.push(io_timeout_event(file));
                 continue;
             }
         };
         let metadata = match stat {
             Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
+                if !budget.try_take() {
+                    break;
+                }
                 changes.deleted.push(file.clone());
                 continue;
             }
             Err(source) => {
+                if !budget.try_take() {
+                    break;
+                }
                 io_blocked.push(io_blocked_event(file, &source));
                 continue;
             }
@@ -301,16 +467,19 @@ fn collect_tracked_worktree_changes(
         // untouched", so it must not be compared against the empty blob as a
         // modification. A missing worktree file was already classified as a
         // deletion above (Git's `.D`).
-        if index
-            .get(file_str, 0)
-            .is_some_and(|entry| entry.flags.intent_to_add)
-        {
+        if stage0_entry.is_some_and(|entry| entry.flags.intent_to_add) {
+            if !budget.try_take() {
+                break;
+            }
             intent_to_add.push(file.clone());
             continue;
         }
-        if index.get(file_str, 0).is_some_and(|entry| {
+        if stage0_entry.is_some_and(|entry| {
             (entry.mode & 0o170000 == 0o120000) != metadata.is_symlink || metadata.is_dir
         }) {
+            if !budget.try_take() {
+                break;
+            }
             changes.modified.push(file.clone());
             continue;
         }
@@ -319,19 +488,20 @@ fn collect_tracked_worktree_changes(
         if file_mode
             && metadata.is_file
             && !metadata.is_symlink
-            && index.get(file_str, 0).is_some_and(|entry| {
-                entry.mode & 0o100000 == 0o100000
-                    && (entry.mode & 0o111 != 0) != (metadata.mode & 0o111 != 0)
-            })
+            && let Some(entry) = stage0_entry
+            && entry.mode & 0o100000 == 0o100000
+            && (entry.mode & 0o111 != 0) != (metadata.mode & 0o111 != 0)
         {
+            if !budget.try_take() {
+                break;
+            }
             changes.modified.push(file.clone());
             // ADR-FM-06: the executable-bit-lost direction with identical
             // content is the legacy-materialization repair candidate.
-            if let Some(entry) = index.get(file_str, 0)
-                && entry.mode & 0o111 != 0
+            if entry.mode & 0o111 != 0
                 && metadata.mode & 0o111 == 0
                 && let Ok(hash) = conversion.hash(&file_abs)
-                && index.verify_hash(file_str, 0, &hash)
+                && entry.hash == hash
             {
                 mode_fix_candidates.push(file.clone());
             }
@@ -342,15 +512,23 @@ fn collect_tracked_worktree_changes(
         // result: a path deleted or made unreadable between the two stats
         // would panic the whole command instead of degrading to an
         // `io_blocked[]` partial. Same fields, one stat, no panic.
-        if !policy_valid || index_stat_differs(index, file_str, &metadata, index_file_mtime) {
+        let stat_differs =
+            stage0_entry.is_none_or(|entry| entry_stat_differs(entry, &metadata, index_file_mtime));
+        if !policy_valid || stat_differs {
             let hashed = conversion.hash(&file_abs);
             match hashed {
                 Ok(file_hash) => {
-                    if !index.verify_hash(file_str, 0, &file_hash) {
+                    if stage0_entry.is_none_or(|entry| entry.hash != file_hash) {
+                        if !budget.try_take() {
+                            break;
+                        }
                         changes.modified.push(file.clone());
                     }
                 }
                 Err(source) => {
+                    if !budget.try_take() {
+                        break;
+                    }
                     io_blocked.push(io_blocked_event(file, &source));
                     continue;
                 }
@@ -359,7 +537,8 @@ fn collect_tracked_worktree_changes(
     }
     // A source edit/removal during the scan must not mint a certificate or
     // return a clean result assembled under two different conversion rules.
-    let may_record = sources_before.is_some()
+    let may_record = !budget.is_exhausted()
+        && sources_before.is_some()
         && changes.modified.is_empty()
         && changes.deleted.is_empty()
         && intent_to_add.is_empty()
@@ -370,14 +549,22 @@ fn collect_tracked_worktree_changes(
         // a certificate. Do not replace those paths with a root-level error.
         Err(_) if io_blocked.len() > blocked_before => {}
         Ok(_) if sources_before.is_none() && io_blocked.len() > blocked_before => {}
-        Ok(_) => io_blocked.push(io_blocked_event(
-            Path::new("."),
-            &io::Error::new(
-                io::ErrorKind::Interrupted,
-                "attributes changed during status; retry the command",
-            ),
-        )),
-        Err(error) => io_blocked.push(io_blocked_event(Path::new("."), &error)),
+        Ok(_) => {
+            if budget.try_take() {
+                io_blocked.push(io_blocked_event(
+                    Path::new("."),
+                    &io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "attributes changed during status; retry the command",
+                    ),
+                ));
+            }
+        }
+        Err(error) => {
+            if budget.try_take() {
+                io_blocked.push(io_blocked_event(Path::new("."), &error));
+            }
+        }
     }
     intent_to_add.sort();
     intent_to_add.dedup();
@@ -390,6 +577,7 @@ fn scan_workdir(
     tracked: &TrackedPaths,
     untracked_mode: UntrackedFiles,
     include_ignored: bool,
+    budget: &mut ScanPathBudget,
 ) -> Result<WorkdirScan, StatusError> {
     let _ignore_walk = util::begin_secure_ignore_walk();
     let mut scan = WorkdirScan {
@@ -400,6 +588,10 @@ fn scan_workdir(
     let mut pending_dirs = vec![workdir.to_path_buf()];
 
     while let Some(dir) = pending_dirs.pop() {
+        if budget.is_bounded() && budget.remaining_traversal() == 0 {
+            budget.mark_exhausted();
+            break;
+        }
         let dir_rel = dir.strip_prefix(workdir).unwrap_or(&dir).to_path_buf();
         // Revalidate the directory we are about to classify children of.
         // Ignore sources for those children include `dir/.gitignore` via
@@ -411,17 +603,27 @@ fn scan_workdir(
                     // marker and record the block (same contract as
                     // DirVisibility::Blocked). Dropping the marker made
                     // status look like the directory was absent.
+                    if !budget.try_take() {
+                        break;
+                    }
                     scan.untracked.push(directory_marker(&dir_rel));
                     let mut event = io_timeout_event(&dir_rel);
                     event.absorbed = true;
-                    scan.io_blocked.push(event);
+                    if budget.try_take() {
+                        scan.io_blocked.push(event);
+                    }
                     continue;
                 }
                 Ok(Err(source)) => {
+                    if !budget.try_take() {
+                        break;
+                    }
                     scan.untracked.push(directory_marker(&dir_rel));
                     let mut event = io_blocked_event(&dir_rel, &source);
                     event.absorbed = true;
-                    scan.io_blocked.push(event);
+                    if budget.try_take() {
+                        scan.io_blocked.push(event);
+                    }
                     continue;
                 }
                 Ok(Ok(true)) => {
@@ -434,43 +636,67 @@ fn scan_workdir(
         // §B.3.3 / WIO-01: listing runs in the out-of-process worker. A
         // no-progress timeout keeps checkpointed entries and marks the
         // directory `IoBlocked` instead of hanging or discarding partial.
+        // MC-33: bounded mode passes the remaining traversal budget instead of
+        // `usize::MAX` so directory enumeration itself stays bounded even across
+        // clean, ignored, or empty directory trees.
+        let dir_limit = budget.remaining_traversal();
+        if budget.is_bounded() && dir_limit == 0 {
+            budget.mark_exhausted();
+            break;
+        }
         let progress = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let listing = match crate::command::status_io_worker::deadline_read_dir(
-            &dir,
-            usize::MAX,
-            &progress,
-        ) {
-            Err(()) => {
-                if dir != workdir {
-                    scan.untracked.push(directory_marker(&dir_rel));
-                    let mut event = io_timeout_event(&dir_rel);
-                    event.absorbed = true;
-                    scan.io_blocked.push(event);
-                } else {
-                    scan.io_blocked.push(io_timeout_event(&dir_rel));
+        let listing =
+            match crate::command::status_io_worker::deadline_read_dir(&dir, dir_limit, &progress) {
+                Err(()) => {
+                    if dir != workdir {
+                        if !budget.try_take() {
+                            break;
+                        }
+                        scan.untracked.push(directory_marker(&dir_rel));
+                        let mut event = io_timeout_event(&dir_rel);
+                        event.absorbed = true;
+                        if budget.try_take() {
+                            scan.io_blocked.push(event);
+                        }
+                    } else if budget.try_take() {
+                        scan.io_blocked.push(io_timeout_event(&dir_rel));
+                    }
+                    continue;
                 }
-                continue;
-            }
-            Ok(Err(source)) if source.kind() == io::ErrorKind::NotFound => continue,
-            Ok(Err(source)) => {
-                // Worktree root: never emit `/` as an untracked marker — same
-                // contract as the timeout branch above.
-                if dir != workdir {
-                    scan.untracked.push(directory_marker(&dir_rel));
-                    let mut event = io_blocked_event(&dir_rel, &source);
-                    event.absorbed = true;
-                    scan.io_blocked.push(event);
-                } else {
-                    scan.io_blocked.push(io_blocked_event(&dir_rel, &source));
+                Ok(Err(source)) if source.kind() == io::ErrorKind::NotFound => continue,
+                Ok(Err(source)) => {
+                    // Worktree root: never emit `/` as an untracked marker — same
+                    // contract as the timeout branch above.
+                    if dir != workdir {
+                        if !budget.try_take() {
+                            break;
+                        }
+                        scan.untracked.push(directory_marker(&dir_rel));
+                        let mut event = io_blocked_event(&dir_rel, &source);
+                        event.absorbed = true;
+                        if budget.try_take() {
+                            scan.io_blocked.push(event);
+                        }
+                    } else if budget.try_take() {
+                        scan.io_blocked.push(io_blocked_event(&dir_rel, &source));
+                    }
+                    continue;
                 }
-                continue;
-            }
-            Ok(Ok(listing)) => listing,
-        };
+                Ok(Ok(listing)) => listing,
+            };
+        if listing.hit_cap {
+            budget.mark_exhausted();
+        }
         if listing.timed_out {
+            if !budget.try_take() {
+                break;
+            }
             scan.io_blocked.push(io_timeout_event(&dir_rel));
         } else if let Some((kind, raw_os)) = listing.error_kinds.first().copied() {
             let source = crate::command::status_io_worker::io_from_wire(kind, raw_os);
+            if !budget.try_take() {
+                break;
+            }
             scan.io_blocked.push(io_blocked_event(&dir_rel, &source));
         }
         // Validate the directory's own rules before tracked files can bypass
@@ -479,13 +705,21 @@ fn scan_workdir(
         let ignore = util::directory_ignore_context_bounded(workdir, &dir);
         if listing.entries.is_empty()
             && let Err(source) = &ignore
+            && budget.try_take()
         {
             scan.io_blocked.push(io_blocked_event(&dir_rel, source));
         }
         for dirent in listing.entries {
+            if budget.is_bounded() && budget.remaining_traversal() == 0 {
+                budget.mark_exhausted();
+                break;
+            }
             let name = crate::command::status_io_worker::dirent_os(&dirent.name);
             if name == OsStr::new(util::ROOT_DIR) || name == OsStr::new(util::GIT_DIR) {
                 continue;
+            }
+            if !budget.try_visit() {
+                break;
             }
 
             let path = dir.join(&name);
@@ -493,11 +727,17 @@ fn scan_workdir(
             let file_type =
                 match crate::command::status_io_worker::deadline_dirent_kind(&path, &dirent) {
                     Err(()) => {
+                        if !budget.try_take() {
+                            break;
+                        }
                         scan.io_blocked.push(io_timeout_event(&entry_rel));
                         continue;
                     }
                     Ok(Err(source)) if source.kind() == io::ErrorKind::NotFound => continue,
                     Ok(Err(source)) => {
+                        if !budget.try_take() {
+                            break;
+                        }
                         scan.io_blocked.push(io_blocked_event(&entry_rel, &source));
                         continue;
                     }
@@ -516,29 +756,45 @@ fn scan_workdir(
                 let ignored = match &ignore {
                     Ok(context) => context.is_ignored(&path, true),
                     Err(source) => {
+                        if !budget.try_take() {
+                            break;
+                        }
                         scan.io_blocked.push(io_blocked_event(&entry_rel, source));
                         true
                     }
                 };
                 if ignored {
                     if include_ignored {
+                        if !budget.try_take() {
+                            break;
+                        }
                         scan.ignored.push(directory_marker(&relative));
                     }
                     continue;
                 }
                 match crate::command::status_io_worker::deadline_marker_probe(&path) {
                     Err(()) => {
+                        if !budget.try_take() {
+                            break;
+                        }
                         scan.untracked.push(directory_marker(&relative));
                         let mut event = io_timeout_event(&relative);
                         event.absorbed = true;
-                        scan.io_blocked.push(event);
+                        if budget.try_take() {
+                            scan.io_blocked.push(event);
+                        }
                         continue;
                     }
                     Ok(Err(source)) => {
+                        if !budget.try_take() {
+                            break;
+                        }
                         scan.untracked.push(directory_marker(&relative));
                         let mut event = io_blocked_event(&relative, &source);
                         event.absorbed = true;
-                        scan.io_blocked.push(event);
+                        if budget.try_take() {
+                            scan.io_blocked.push(event);
+                        }
                         continue;
                     }
                     Ok(Ok(true)) => {
@@ -550,19 +806,34 @@ fn scan_workdir(
                             && is_top_level_path(&relative)
                             && !tracked.has_descendant(&relative)
                         {
-                            match untracked_dir_visibility(workdir, &path) {
+                            match untracked_dir_visibility(workdir, &path, budget) {
                                 DirVisibility::HasVisibleFile => {
+                                    if !budget.try_take() {
+                                        break;
+                                    }
                                     scan.untracked.push(directory_marker(&relative));
                                 }
                                 DirVisibility::Empty => {}
+                                DirVisibility::BudgetExhausted => {
+                                    budget.mark_exhausted();
+                                    break;
+                                }
                                 DirVisibility::Blocked(error) => {
+                                    if !budget.try_take() {
+                                        break;
+                                    }
                                     scan.untracked.push(directory_marker(&relative));
                                     let mut event = io_blocked_event(&relative, &error);
                                     event.absorbed = true;
-                                    scan.io_blocked.push(event);
+                                    if budget.try_take() {
+                                        scan.io_blocked.push(event);
+                                    }
                                 }
                             }
                         } else {
+                            if !budget.try_take() {
+                                break;
+                            }
                             scan.untracked.push(directory_marker(&relative));
                         }
                         continue;
@@ -574,19 +845,35 @@ fn scan_workdir(
                     && is_top_level_path(&relative)
                     && !tracked.has_descendant(&relative)
                 {
-                    match untracked_dir_visibility(workdir, &path) {
+                    match untracked_dir_visibility(workdir, &path, budget) {
                         DirVisibility::HasVisibleFile => {
+                            if !budget.try_take() {
+                                break;
+                            }
                             scan.untracked.push(directory_marker(&relative));
                         }
                         DirVisibility::Empty => {}
+                        DirVisibility::BudgetExhausted => {
+                            budget.mark_exhausted();
+                            break;
+                        }
                         DirVisibility::Blocked(error) => {
+                            if !budget.try_take() {
+                                break;
+                            }
                             scan.untracked.push(directory_marker(&relative));
                             let mut event = io_blocked_event(&relative, &error);
                             event.absorbed = true;
-                            scan.io_blocked.push(event);
+                            if budget.try_take() {
+                                scan.io_blocked.push(event);
+                            }
                         }
                     }
                     continue;
+                }
+                if budget.is_bounded() && pending_dirs.len() >= budget.remaining_traversal() {
+                    budget.mark_exhausted();
+                    break;
                 }
                 pending_dirs.push(path);
             } else if file_type.is_file() || file_type.is_symlink() {
@@ -601,14 +888,22 @@ fn scan_workdir(
                     },
                     include_ignored,
                     ignore.as_ref().ok(),
+                    budget,
                 )?;
+                if budget.is_exhausted() {
+                    break;
+                }
             }
+        }
+        if budget.is_exhausted() {
+            break;
         }
     }
 
     Ok(scan)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn scan_file(
     scan: &mut WorkdirScan,
     workdir: &Path,
@@ -617,15 +912,16 @@ fn scan_file(
     entry: ScanEntry<'_>,
     include_ignored: bool,
     ignore: Option<&util::DirectoryIgnoreContext>,
+    budget: &mut ScanPathBudget,
 ) -> Result<(), StatusError> {
     // §B.6.1: a non-UTF-8 name can never be an index entry (index paths are
     // UTF-8 strings), so it is untracked by construction — base `??`/ignored
     // classification proceeds on the raw path and the whole status must NOT
     // fail (rename candidacy is skipped separately with a warning).
     let relative = entry.relative;
-    let tracked = match relative.to_str() {
+    let tracked = match crate::utils::index_path::key_from_path(relative) {
         Some(file_str) => {
-            index.tracked(file_str, 0) || tracked_paths.same_file_case_alias(workdir, relative)
+            index.tracked(&file_str, 0) || tracked_paths.same_file_case_alias(workdir, relative)
         }
         None => false,
     };
@@ -635,15 +931,17 @@ fn scan_file(
         None => {
             // Preserve partial results and the existing per-file timeout
             // taxonomy when a directory's ignore state is undecidable.
-            scan.io_blocked.push(io_timeout_event(relative));
+            if budget.try_take() {
+                scan.io_blocked.push(io_timeout_event(relative));
+            }
             false
         }
     };
     if ignored {
-        if include_ignored && !tracked {
+        if include_ignored && !tracked && budget.try_take() {
             scan.ignored.push(relative.to_path_buf());
         }
-    } else if !tracked {
+    } else if !tracked && budget.try_take() {
         scan.untracked.push(relative.to_path_buf());
     }
     Ok(())
@@ -659,20 +957,30 @@ enum DirVisibility {
     /// marker conservatively AND records an `io_blocked` event so the
     /// scan is never claimed complete.
     Blocked(io::Error),
+    /// Bounded scan budget was exhausted before visibility could be proved.
+    BudgetExhausted,
 }
 
-fn untracked_dir_visibility(workdir: &Path, dir: &Path) -> DirVisibility {
+fn untracked_dir_visibility(
+    workdir: &Path,
+    dir: &Path,
+    budget: &mut ScanPathBudget,
+) -> DirVisibility {
     // WIO-01: listing runs in the killable worker and already carries
     // `file_type()`; ignore lookups stay in-process. A wide tree that
     // keeps yielding entries is not a hang — `read_dir` uses a
     // no-progress timeout inside the worker pool.
     let mut pending = vec![dir.to_path_buf()];
+    let mut hit_any_cap = false;
     while let Some(current) = pending.pop() {
+        let dir_limit = budget.remaining_traversal();
+        if budget.is_bounded() && dir_limit == 0 {
+            budget.mark_exhausted();
+            return DirVisibility::BudgetExhausted;
+        }
         let progress = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let listing = match crate::command::status_io_worker::deadline_read_dir(
-            &current,
-            usize::MAX,
-            &progress,
+            &current, dir_limit, &progress,
         ) {
             Err(()) => {
                 return DirVisibility::Blocked(io::Error::new(
@@ -683,6 +991,9 @@ fn untracked_dir_visibility(workdir: &Path, dir: &Path) -> DirVisibility {
             Ok(Err(error)) => return DirVisibility::Blocked(error),
             Ok(Ok(listing)) => listing,
         };
+        if listing.hit_cap {
+            hit_any_cap = true;
+        }
         if listing.timed_out {
             return DirVisibility::Blocked(io::Error::new(
                 io::ErrorKind::TimedOut,
@@ -709,6 +1020,9 @@ fn untracked_dir_visibility(workdir: &Path, dir: &Path) -> DirVisibility {
             let name = crate::command::status_io_worker::dirent_os(&dirent.name);
             if name == OsStr::new(util::ROOT_DIR) || name == OsStr::new(util::GIT_DIR) {
                 continue;
+            }
+            if !budget.try_visit() {
+                return DirVisibility::BudgetExhausted;
             }
             let path = current.join(&name);
             let file_type =
@@ -739,6 +1053,10 @@ fn untracked_dir_visibility(workdir: &Path, dir: &Path) -> DirVisibility {
                     Ok(Ok(true)) => continue, // nested metadata root — not visible content
                     Ok(Ok(false)) => {}
                 }
+                if budget.is_bounded() && pending.len() >= budget.remaining_traversal() {
+                    budget.mark_exhausted();
+                    return DirVisibility::BudgetExhausted;
+                }
                 pending.push(path);
                 continue;
             }
@@ -749,6 +1067,10 @@ fn untracked_dir_visibility(workdir: &Path, dir: &Path) -> DirVisibility {
                 return DirVisibility::HasVisibleFile;
             }
         }
+    }
+    if hit_any_cap {
+        budget.mark_exhausted();
+        return DirVisibility::BudgetExhausted;
     }
     DirVisibility::Empty
 }

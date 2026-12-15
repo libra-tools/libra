@@ -16,7 +16,7 @@ libra fetch [OPTIONS] [<repository> [<refspec>]]
 
 `libra fetch` 联系远程仓库，协商本地存储缺少哪些对象，将它们作为 pack 文件下载，索引该 pack，并更新对应的远程跟踪引用（例如 `refs/remotes/origin/main`）。它永远不会修改工作树或当前分支；要进行这些操作，请使用 `libra pull` 或 `libra merge`。
 
-不带参数调用时，它从当前分支配置的 upstream 获取。已配置的本地 upstream（`branch.<name>.remote=.`）会在任何网络或 `FETCH_HEAD` 写入前被拒绝（`LBR-CLI-003`，退出 129）；Git 2.54 的 `fetch` 可以对本地 upstream 操作——该支持延后到 [issues/480 HP-16](https://github.com/libra-tools/libra/issues/480)。显式仓库参数 `.` 仍走现有的 `remote '.' not found`。给出 `--all` 时，会依次获取每个已配置远程。指定某个 `<repository>` 时，只联系该远程。可选 `<refspec>` 选择一个源引用，并可用 `<src>:<dst>` 精确映射到本地目标。未显式给出 refspec 时会遵守 `remote.<name>.fetch`；该配置不存在时才回退为把所有远程分支映射到 `refs/remotes/<name>/*`。
+不带参数调用时，它从当前分支配置的 upstream 获取。已配置的本地 upstream（`branch.<name>.remote=.`）会在任何网络或 `FETCH_HEAD` 写入前被拒绝（`LBR-CLI-003`，退出 129）；Git 2.54 的 `fetch` 可以对本地 upstream 操作——该支持延后到 [issues/480 HP-16](https://github.com/libra-tools/libra/issues/480)。显式仓库参数 `.` 仍走现有的 `remote '.' not found`。给出 `--all` 时，会依次获取每个已配置远程（配置了 `remote.<name>.skipFetchAll = true` 的远程会被 `--all` / `fetch.all=true` 跳过，但显式执行 `libra fetch <remote>` 仍正常获取）。指定某个 `<repository>` 时，只联系该远程。可选 `<refspec>` 选择一个源引用，并可用 `<src>:<dst>` 精确映射到本地目标。未显式给出 refspec 时会遵守 `remote.<name>.fetch`；该配置不存在时才回退为把所有远程分支映射到 `refs/remotes/<name>/*`。
 
 Fetch 支持 SSH、HTTPS、本地文件、Git v2 bundle 文件和 `git://` 传输。远程 URL 指向 bundle 时，每次 fetch（含 `--prune` 与 `--dry-run`）都会重新读取该文件。当 `remote.<name>.fetch` 为 `+refs/*:refs/*`（`--mirror` 克隆）时，fetch 会原样更新这些 ref，`--prune` 会删除源上已不存在的镜像 ref。配置了 `vault.ssh.<remote>.privkey` 时，会自动加载 vault-backed SSH 密钥。
 
@@ -30,7 +30,7 @@ Fetch 支持 SSH、HTTPS、本地文件、Git v2 bundle 文件和 `git://` 传�
 `curl --proto '=https' --tlsv1.2 -sSf https://download.libra.tools/install.sh | sh`。
 禁止手工删除或修改 SQLite receipt。仅在明确需要本地对象访问时使用 `--offline` 或 `LIBRA_READ_POLICY=offline|local`；这些模式会告警，并不授权远端同步。
 
-`LIBRA_STORAGE_TYPE` 为 `s3` 或 `r2` 时，`fetch` 会在更新引用或安装 pack 之前检查其余对象存储设置。读不到设置、bucket、access key 或 secret 为空，或 endpoint 不是 URL 时，以 `LBR-IO-001` 失败，并且只报告变量名。未设置的 bucket、endpoint、region、key、secret、allow-http、threshold 或 cache size 仍用原来的默认值。`pull` 和 `clone` 走同一检查。可读的未设置类型，包括全局库文件不存在，fetch 仍走原来的本地路径。仓库库打不开，或解析没有返回时，`fetch`、`pull` 和 `clone` 以 `LBR-IO-001` 失败，只报告 `LIBRA_STORAGE_TYPE`，并且不安装 pack。仓库库只是被其他写者占用时，先重试，同一进程内合计约 5 秒。全局库文件存在但打不开时，对象存储仍走原来的本地路径，已有对象仍可读取。读取类型时遇到 future global schema 仍走原来的本地路径。`gcs` 这类不受支持的类型同样以 `LBR-IO-001` 失败。`ClientStorage::init` 对这种未决读取也不构造可写的本地后端。`LIBRA_STORAGE_TYPE=local` 对 `ClientStorage::init` 仍打印原来的警告并保持本地。`fetch`、`pull` 和 `clone` 对这个精确值已经失败。文本输出时，全局库不可读的降级、`LIBRA_STORAGE_TYPE=local` 的警告及其空 bucket 警告向 stderr 打印 `Warning:` 行，不触发 `--exit-code-on-warning`；在 `--json`/`--machine` 下它们不写入 stderr，消息进入本次调用的警告缓冲，`--exit-code-on-warning` 时退出 9（`LBR-WARN-001`）；`status` 把 `local` 与空 bucket 警告列为 `repository_preflight` 条目。
+`LIBRA_STORAGE_TYPE` 为 `s3` 或 `r2` 时，`fetch` 会在更新引用或安装 pack 之前检查其余对象存储设置。读不到设置、bucket、access key 或 secret 为空，或 endpoint 不是 URL 时，以 `LBR-IO-001` 失败，并且只报告变量名。未设置的 bucket、endpoint、region、key、secret、allow-http、threshold 或 cache size 仍用原来的默认值。`pull` 和 `clone` 走同一检查。可读的未设置类型，包括全局库文件不存在，fetch 仍走原来的本地路径。仓库库打不开，或解析没有返回时，`fetch`、`pull` 和 `clone` 以 `LBR-IO-001` 失败，只报告 `LIBRA_STORAGE_TYPE`，并且不安装 pack。仓库库只是被其他写者占用时，先重试，同一进程内合计约 5 秒；超过预算仍被锁定时，返回 `LBR-IO-001` 明确指出仓库数据库正忙及待处理的对象索引修复队列（绝不误报 `LIBRA_STORAGE_TYPE`）。同样，`fetch` 解析远端时的数据库/配置读取错误会直接以 `LBR-IO-001` 传播，不再被吞没为 `no configured remote`。非云命令的后台对象索引修复告警降级为 debug 日志，而 `cloud` 命令仍保持 `LBR-IO-002` fail-closed。全局库文件存在但打不开时，对象存储仍走原来的本地路径，已有对象仍可读取。读取类型时遇到 future global schema 仍走原来的本地路径。`gcs` 这类不受支持的类型同样以 `LBR-IO-001` 失败。`ClientStorage::init` 对这种未决读取也不构造可写的本地后端。`LIBRA_STORAGE_TYPE=local` 对 `ClientStorage::init` 仍打印原来的警告并保持本地。`fetch`、`pull` 和 `clone` 对这个精确值已经失败。文本输出时，全局库不可读的降级、`LIBRA_STORAGE_TYPE=local` 的警告及其空 bucket 警告向 stderr 打印 `Warning:` 行，不触发 `--exit-code-on-warning`；在 `--json`/`--machine` 下它们不写入 stderr，消息进入本次调用的警告缓冲，`--exit-code-on-warning` 时退出 9（`LBR-WARN-001`）；`status` 把 `local` 与空 bucket 警告列为 `repository_preflight` 条目。
 
 ### 抓取相关的 config 默认值（`fetch.prune`、`remote.<name>.prune`）
 
@@ -48,11 +48,13 @@ libra config set --add remote.origin.fetch \
 
 显式 refspec 覆盖配置映射。形如 `fetch origin dev` 的裸源仍会下载该引用并写入 `FETCH_HEAD`；若已配置的 `remote.<name>.fetch` 并不映射 `dev`，则不会新建远程跟踪分支（对齐单分支克隆；issues/474 CL-05）。`remote add -t` 与 `remote set-branches` 写入的具体 `remote.<name>.fetch` 会被后续 fetch 严格执行；配置变量名大小写不敏感，因此 `remote.origin.Fetch` 之类的拼写也会生效。目标可为 `refs/heads/*`、`refs/remotes/<remote>/*` 或其它合法 `refs/*`（如 `refs/tags/*`；保留 `HEAD` 目标会被拒绝）；`+refs/*:refs/*` 的 mirror refspec 还会映射其它合法的 `refs/*` 名称。多个目标引用、对应 reflog 与 `refs/remotes/<name>/HEAD` 在同一个 SQLite 事务中提交；任何目标被拒绝都会回滚整批引用更新。非快进需要映射前导 `+` 或 `--force`；写入任一 linked worktree 正在 checkout 的本地分支会被拒绝（`core.bare=true` 的裸仓库跳过该检查）。完整 fetch 的有效映射不再包含远端默认 source 分支时，会删除失效的缓存 remote HEAD。显式 `refs/tags/…:<dst>` refspec 会抓取 tag object（及 peeled commit）；全局标签自动跟随仍由 `--tags` / `--no-tags` 控制。
 
+`refs/tags/*` 目标 refspec（精确形式 `refs/tags/<name>:refs/tags/<name>` 或单通配 `refs/tags/*:refs/tags/*`）要求源也位于 `refs/tags/*` 下；把非 tag 源映射到 `refs/tags/*`（如 `+refs/heads/main:refs/tags/x`）会以 `LBR-CLI-002` 拒绝（`a refs/tags/* destination requires a refs/tags/* source`）。新建 tag 始终允许，而更新已有 tag 必须带 `+` 或 `--force`；否则在引用事务内原子拒绝（`LBR-CONFLICT-002`，退出码 `128`，消息 `would clobber existing tag '<dst>' (requires '+' in the refspec or --force)`）：同批所有其它分支/tag、reflog 与 `FETCH_HEAD` 均不写入，仅保留事务前已安装的 pack 对象（与 Git 逐 ref 拒绝并退出 `1` 属有意差异）。若需在配置了 `refs/tags/*` 目标的仓库上降级回旧版本二进制，请先执行 `libra config unset --all remote.origin.fetch`。
+
 ## 选项
 
-`--no-write-fetch-head` 完成对象与引用更新但不创建、不改写 `FETCH_HEAD`（单 remote、`--all`、`--multiple` 一致）；`--write-fetch-head` 可撤销它（最后出现的标志生效），且 `--dry-run` 始终不写该文件（即使显式给出 `--write-fetch-head`）。
+`--no-write-fetch-head` 完成对象与引用更新但不创建、不改写 `FETCH_HEAD`（单 remote、`--all`、`--multiple` 一致），并在非 dry-run 人读输出中省略 `-> FETCH_HEAD` 计划行；`--write-fetch-head` 可撤销它（最后出现的标志生效），且 `--dry-run` 始终不写该文件但仍在 stderr 打印计划中的 `-> FETCH_HEAD` 行（即使与 `--no-write-fetch-head` 组合亦然）。
 
-多远程 fetch（`--all`、`--multiple`、`fetch.all`）中单个 remote 失败不再中止：其余 remote 照常抓取（已成功者的引用、对象与 `FETCH_HEAD` 记录保留），每个失败 remote 输出 `error: could not fetch '<remote>' (exit code: <n>)`，全部尝试后以第一个失败 remote 的稳定码整体失败。配置错误仍在任何传输前 fail-closed。
+多远程 fetch（`--all`、`--multiple`、`fetch.all`）中单个 remote 失败不再中止：其余 remote 照常抓取（已成功者的引用、对象、`FETCH_HEAD` 记录、pack `.keep` 锁清理以及人读/porcelain 输出均保留），每个失败 remote 输出 `error: could not fetch '<remote>' (exit code: <n>)`，全部尝试后以第一个失败 remote 的稳定码整体失败。配置错误仍在任何传输前 fail-closed。
 
 `fetch.all=true` 时无参 `libra fetch` 等同 `--all`；显式 `<repository>` 始终覆盖该配置。`--no-all` 撤销 `--all`（最后出现的标志生效），回到当前分支的默认 remote。
 
@@ -60,7 +62,7 @@ libra config set --add remote.origin.fetch \
 
 refspec 目标可位于任意 `refs/<命名空间>/...`（例如 `+refs/heads/*:refs/rd/*`），不再限于 `refs/heads/` 与 `refs/remotes/<remote>/`；这类引用可被 `show-ref` 列出、也可用 `rev-parse` 解析。若 `refs/remotes/<name>/...` 的 `<name>` 不是已配置 remote，则按全名存储（保持可见），不再挂到未配置的 remote 名下。`refs/tags/*` 目标现已支持（tag source 写 tag object，branch 目标写 peeled commit），保留名 `refs/heads/HEAD` / `refs/remotes/<remote>/HEAD` 仍拒绝。
 
-一次可给多个 refspec（`libra fetch origin left right`）：全部 refspec 在抓取前先解析，随后按命令行顺序逐个抓取，`FETCH_HEAD` 也按该顺序记录。命令行 refspec 选中的引用是可合并条目（不带 `not-for-merge`），由配置 refspec 或自动跟随带回的引用仍带该标记。`--json` 的 `refspec` 字段为空格连接的全部 refspec；`--set-upstream` 与多于一个 refspec 同用时输出 `multiple branches detected, incompatible with --set-upstream` 且不写 upstream。
+一次可给多个 refspec（`libra fetch origin left right`）：全部 refspec 在抓取前先解析，随后按命令行顺序逐个抓取，`FETCH_HEAD` 也按该顺序记录。命令行 refspec 选中的引用是可合并条目（不带 `not-for-merge`），由配置 refspec 或显式 `--tags` 带回的引用仍带该标记，而自动跟随的标签仅更新 `refs/tags/*`、不写入 `FETCH_HEAD`。`--json` 的 `refspec` 字段为空格连接的全部 refspec；`--set-upstream` 与多于一个 refspec 同用时输出 `multiple branches detected, incompatible with --set-upstream` 且不写 upstream。
 
 非 `--dry-run` 的成功 fetch 会在命令级维护锁释放后运行与 `libra gc --auto` 相同的判定：触发时（stderr 输出 `Auto packing the repository for optimum performance.`）重整本次取回的 pack，不触发时不输出任何额外内容。`--no-auto-gc` 关闭该步骤；`--dry-run` 不触发。`pull`/`clone` 不触发自动维护（有意差异）。
 
@@ -72,9 +74,10 @@ refspec 目标可位于任意 `refs/<命名空间>/...`（例如 `+refs/heads/*:
 |-----------------|-------------|---------|
 | `<repository>` | 要从中 fetch 的远程名称或 URL。省略时使用当前分支的 upstream 远程。 | `libra fetch origin` |
 | `<refspec>` | 源引用或精确 `<src>:<dst>` 映射。需要 `<repository>`。省略时使用 `remote.<name>.fetch`，再回退为所有远程分支。 | `libra fetch origin refs/heads/main:refs/remotes/origin/release` |
-| `-a`, `--all` | 从每个已配置远程获取。与 `<repository>` 冲突。 | `libra fetch --all` |
-| `--depth <N>` | 将获取限制为每个远程分支 tip 起的指定提交数量（shallow fetch）。网络 Git（`git://`）、HTTP(S) 和 SSH 服务端须通告 `shallow` 能力；进程内本地 Git 路径无需能力通告也支持 `--depth`。本地 Libra 远程以 `LBR-REPO-002` fail-closed（已决终态，D20）。 | `libra fetch origin --depth 1` |
-| `--unshallow` | 将浅仓库转换为完整仓库：抓取完整历史并删除浅边界记录。没有浅历史的仓库会报错，本地 Libra 源被拒绝（D20）。 | `libra fetch --unshallow origin main` |
+| `-a`, `--all` | 从每个已配置远程获取（跳过配置了 `remote.<name>.skipFetchAll = true` 的远程；显式 `libra fetch <remote>` 仍正常获取）。与 `<repository>` 冲突。 | `libra fetch --all` |
+| `--depth <N>` | 将获取限制为每个远程分支 tip 起的指定提交数量（shallow fetch）。网络 Git（`git://`）、HTTP(S) 和 SSH 服务端须通告 `shallow` 能力；进程内本地 Git 路径与本地 Libra 远程均直接支持 `--depth` 并持久化 `.libra/shallow` 边界（`CFP-08`）。 | `libra fetch origin --depth 1` |
+| `--unshallow` | 将浅仓库转换为完整仓库：抓取完整历史并删除浅边界记录。同时支持 Git 源与本地 Libra 源（`CFP-08`），并可与 `--filter <spec>` 组合将浅克隆安全转换为部分克隆（`R261209-02`）；非浅仓库会报错。 | `libra fetch --unshallow origin main` |
+| `--filter <spec>` | 按部分克隆过滤规格（`blob:none`、`blob:limit=<n>`、`tree:<depth>`、`object:type=<type>`、`sparse:oid=<spec>`、`combine:<f1>+<f2>`）从抓取 pack 中裁剪对象；可重复传入，并在服务端或本地策略已配置时遵循 `uploadpack.allowfilter` / `uploadpackfilter.*`（`R261209-02`）。 | `libra fetch --unshallow --filter=blob:none origin` |
 | `--negotiation-tip <commit>` | 把协商 `have` 集限制为从给定提交或 ref 可达的提交（可重复）。本地传输同样生效（以限定集计算可达对象差集）。缺失/无法解析的 tip 会报错。 | `libra fetch --negotiation-tip <oid> origin main` |
 | `--tags` | 从远程获取每个标签到本地 `refs/tags/*`（覆盖默认的 auto-follow 和 `remote.<name>.tagOpt`）。 | `libra fetch origin --tags` |
 | `--no-tags` | 完全不获取标签，连从已获取提交可达的标签也不获取（覆盖默认的 auto-follow）。 | `libra fetch origin --no-tags` |
@@ -92,7 +95,7 @@ refspec 目标可位于任意 `refs/<命名空间>/...`（例如 `+refs/heads/*:
 | `--update-head-ok` | 允许显式 refspec 更新当前检出的分支（非快进时需 `+`）。不带它时，fetch 到检出分支会被拒绝。 | `libra fetch --update-head-ok origin master:master` |
 | `--refmap=<spec>` | 用给定映射替换用于推导命令行 refspec 跟踪目标的 `remote.<name>.fetch`。空值（`--refmap=`）不更新任何跟踪 ref（只写 FETCH_HEAD）。要求有命令行 refspec。 | `libra fetch --refmap= origin main` |
 | `-v`, `--verbose` | 在 stderr 上宣告正在联系的远程；stdout 的结果契约不变。 | `libra fetch origin -v` |
-| `--porcelain` | 对每个引用更新打印一行机器可读的 `<flag> <old-oid> <new-oid> <local-ref>`。与 `--json` 互斥。 | `libra fetch origin --porcelain` |
+| `--porcelain` | 在 stdout 为每个引用更新打印一行机器可读的 `<flag> <old-oid> <new-oid> <local-ref>`（`*`、`+`、` `、`-`），并为每个被拒绝的引用（非快进、当前检出分支或冲突标签）打印 `! <old-oid> <new-oid> <local-ref>`。`--no-porcelain` 恢复人类 stderr 输出（后写者胜出）。与 `--json` 互斥。 | `libra fetch origin --porcelain` |
 | `--json` | 向 stdout 输出结构化 JSON 信封（全局标志）。 | `libra --json fetch origin` |
 | `--machine` | 紧凑单行 JSON；抑制进度（全局标志）。 | `libra --machine fetch origin` |
 | `--progress none` | 在 JSON 模式下抑制 stderr 上的 NDJSON 进度事件。 | `libra --json fetch origin --progress none` |
@@ -156,28 +159,22 @@ LIBRA_FETCH_IDLE_TIMEOUT_MS=120000 libra fetch origin
 
 智能 HTTP 还会在 upload-pack POST 后重新获取通告；若边界已变化，则在写入 pack 或引用之前报告 `NetworkProtocol` 错误并提示重试。
 
-本地 Libra 仓库不能（维持 fail-closed 为已决终态，D20），因此 `libra fetch <本地 Libra 远程> --depth <N>` 会在下载对象或写入 `.libra/shallow` 之前失败，归类为 `LBR-REPO-002`。该 fail-closed 行为避免 remote-tracking ref 指向一个父提交缺失且没有 shallow 标记的提交。
+本地 Libra 仓库现亦支持 `--depth <N>` 与 `--unshallow`（Wave AC `CFP-08`，解除早先 D20/PD-06 fail-closed 限制）：`fetch` 在更新引用前计算真实深度边界并写入 `.libra/shallow`，`--unshallow` 则补齐完整历史并清除浅边界记录。
 
 ## FETCH_HEAD
 
-每次成功的 fetch 都会把获取到的引用记录在 `.libra/FETCH_HEAD` 中，每个分支一行 `<oid>\tnot-for-merge\tbranch '<name>' of <url>`，每个获取到的标签一行 `<oid>\tnot-for-merge\ttag '<name>' of <url>`。Libra 从不指定合并目标（要合并请使用 `libra pull`），因此每一行都标记为 `not-for-merge`。`--append` 向该文件累积而不是覆盖它；`--dry-run` 不写任何内容。即使本地目标已经最新，所选源引用仍会记录；普通 fetch 不创建或修改 `ORIG_HEAD`。
+每次成功的 fetch（未传 `--dry-run` 或 `--no-write-fetch-head`）都会把获取到的引用记录在 `.libra/FETCH_HEAD` 中：命令行显式 refspec 写为可合并行（`<oid>\t\t<desc>`），而 `--all`、配置 refspec 展开与显式 `--tags` 标记为 `not-for-merge`（`<oid>\tnot-for-merge\t<desc>`）；自动跟随的标签仅更新 `refs/tags/*` 而不写入 `FETCH_HEAD`。匿名本地抓取（如 `libra fetch . left`、`libra fetch ../repo2 main`）在描述中保留命令行远端拼写（如 `branch 'left' of .` 或 `of ../repo2`），而不展开为内部 `.libra` 路径。`--append` 向该文件累积而不是覆盖它；`--dry-run` 不写任何内容。即使本地目标已经最新，所选源引用仍会记录；普通 fetch 不创建或修改 `ORIG_HEAD`。
 
 ## 人类可读输出
 
-成功的人类模式打印紧凑摘要：
+人类可读 fetch 报告统一写入 `stderr`（`stdout` 保持为空），按 Git 格式输出 `From <display-remote>` 头及对齐的引用更新 / `FETCH_HEAD` 计划行：
 
 ```text
 From /path/to/remote.git
- * [new ref]         origin/main
- 32 objects fetched
+ * [new branch]      main       -> origin/main
 ```
 
-没有变化时：
-
-```text
-From /path/to/remote.git
-Already up to date with 'origin'
-```
+显式 refspec 或 `--dry-run`（含 `libra fetch --dry-run .` 与 `libra fetch --dry-run --no-write-fetch-head origin main`）在 `stderr` 打印 ` * branch/tag <name> -> FETCH_HEAD` 计划行；非 dry-run 的 `--no-write-fetch-head` 同时省略 `FETCH_HEAD` 写入与计划行。当已配置抓取无任何引用更新、修剪或可显示的 `FETCH_HEAD` 计划行时，`stderr` 保持静默（不再输出旧版 `Already up to date` 或 `N objects fetched`）。
 
 ## 结构化输出（JSON 示例）
 
@@ -284,7 +281,7 @@ Git 的出厂默认同样是 `fetch.prune = false`，只是开启它是一个常
 - `--depth N` 将获取限制为每个远程分支的最新 `N` 个提交。
 - 它可与 `--all` 组合：跨所有已配置远程的 shallow fetch 是 `libra fetch --all --depth N`。
 - `fetch --depth N` 可以给原本完整的仓库增加浅边界。远端引用不变时，以相同深度重复 fetch 是幂等的：Libra 将服务器通告的浅边界持久化在 `.libra/shallow` 中，并在后续 upload-pack 协商期间发送它们。
-- Sparse checkout（`clone --sparse`）**不**属于此契约；见 [`docs/development/commands/_compatibility.md`](../../development/commands/_compatibility.md)，了解为什么有意延后 sparse-checkout。
+- Sparse checkout（`clone --sparse` 与 [`libra sparse-checkout`](sparse-checkout.md)）独立于浅克隆 `--depth` 契约管理；详见 [`docs/development/commands/_compatibility.md`](../../development/commands/_compatibility.md) 条目 **D10** 的稀疏检出交付记录。
 
 Shallow fetch 会引入通常的 Git “shallow boundary” 注意事项（blame、log、merge-base 计算可能看不到边界之外的提交）。用户可用 `--depth` 请求额外的深度限制；不带此选项时，fetch 会请求源中可用的全部历史，但源本身可能已浅。完整历史仍是 monorepo 和 AI 代理工作流的推荐姿态。对于确实需要完整历史的场景，分层云存储（S3/R2 + LRU caching）仍是带宽解决方案。
 
@@ -324,6 +321,7 @@ Shallow fetch 会引入通常的 Git “shallow boundary” 注意事项（blame
 | 已配置本地 upstream（`branch.<name>.remote=.`） | `LBR-CLI-003` | 129 | 用 `libra branch --unset-upstream` 清除；网络支持见 issues/480 HP-16 |
 | 找不到远程分支 | `LBR-CLI-003` | 129 | "verify the remote branch name and try again" |
 | 无效或通配不匹配的 fetch refspec | `LBR-CLI-002` | 129 | 使用有效的 `<src>:<dst>` 与成对可选通配符 |
+| 仓库数据库锁争用超过重试预算 / 远端解析时数据库读取失败 | `LBR-IO-001` | 128 | 报告仓库数据库忙及待处理对象索引修复队列（不误报 `LIBRA_STORAGE_TYPE`）；直接传播 DB 错误而不吞没为 `no configured remote` |
 | 读取配置 refspec 失败 | `LBR-IO-001` | 128 | 检查 `remote.<name>.fetch` 配置 |
 | 当前 checkout 目标 / 未放行的非快进 | `LBR-CONFLICT-002` | 128 | 修改目标，或有意添加 `+` / `--force` |
 | 无效远程 spec（缺少 repo、URL 格式错误、不支持的 scheme） | `LBR-CLI-003` 或 `LBR-REPO-001` | 129 / 128 | 因原因而异 |
@@ -434,15 +432,22 @@ Clone 将主机核验指引放在结构化 hints 中；其它命令边界在 mes
 
 ## SSH 认证与捕获诊断
 
-Libra 以 `BatchMode=yes` 启动 SSH（用于非交互、非 TTY、JSON 与 machine 调用方）。
-在人类终端且有效政策为 `ask`（`ssh.strictHostKeyChecking` 未设或为 `ask`）时，
-首次连接未知 SSH 主机会显示与 Git 相容的指纹确认提示；接受后把主机密钥写入你
-OpenSSH 配置的目的 known-hosts，并继续原命令；拒绝、EOF 或主机密钥变更则失败
-关闭。Libra 不询问私钥口令——重试前请先在 `ssh-agent` 中加载或解锁加密私钥。
-主机信任应先通过可信服务商控制台或其它可信渠道核对指纹，再手动更新
-`~/.ssh/known_hosts`；也可以单独建立交互 SSH 连接，核对显示的指纹后才接受。
-`ssh -T git@github.com` 是 GitHub 示例，请使用实际仓库 SSH 用户、主机和端口，
-不要接受未经核验的指纹。
+Libra 在所有场景下**始终**以 `BatchMode=yes` 启动 SSH 传输。未知主机密钥确认是
+独立的 Libra 提示，仅在同时满足以下条件时启用：human 输出模式（排除 `--json` 与
+`--machine`）、`stdin`/`stdout`/`stderr` 全部为真实 TTY（无环境变量绕过）、Libra
+策略与同一 transport 选项下的 OpenSSH `ssh -G` 有效策略均为 `ask`、
+`UserKnownHostsFile` 未被禁用（非 `none` 或 `/dev/null`），且无有效
+`ProxyCommand`/`ProxyJump`。首次连接未知主机时，Libra 以单流 `64 KiB` 有界读取
+运行 `ssh -G` 与 `ssh-keyscan`，完整校验扫描公钥 wire 格式（仅允许 `ssh-ed25519`、
+`ssh-rsa`、`ecdsa-sha2-nistp256/384/521`）并将展示的算法与 SHA-256 指纹同源绑定：
+输入 `yes` 会追加全部已展示的有效密钥，输入单个 SHA-256 指纹（可选忽略大小写的
+`SHA256:` 前缀，Base64 主体**区分大小写**，仅唯一匹配）则只追加该对应密钥，既有
+`known_hosts` 字节保持完整；拒绝、EOF、歧义/未匹配输入或主机密钥变更均
+fail-closed（写入 I/O 失败会提示手动检查可能的部分写入且绝不重试）。Libra 不询问
+私钥口令——重试前请先在 `ssh-agent` 中加载或解锁加密私钥。主机信任应先通过可信服
+务商控制台或其它可信渠道核对指纹，再接受或手动更新 `~/.ssh/known_hosts`；也可以
+单独建立交互 SSH 连接，核对显示的指纹后才接受。`ssh -T git@github.com` 是 GitHub
+示例，请使用实际仓库 SSH 用户、主机和端口，不要接受未经核验的指纹。
 
 上述严格的 discovery 公钥拒绝使用固定 hint：检查
 `libra config list --ssh-keys`、SSH agent 与仓库权限，并链接
@@ -453,8 +458,12 @@ OpenSSH 配置的目的 known-hosts，并继续原命令；拒绝、EOF 或主�
 接受该 SSH discovery 失败的 `LBR-AUTH-002` 与旧 `LBR-NET-002`。
 
 `ssh.strictHostKeyChecking` 保留既有 `ask`、`yes`、`accept-new`、`no` 设置。
-`ask` 不向 SSH 传递该选项，由用户 SSH 配置决定；`BatchMode=yes` 仍禁止
-交互决定。显式设置会转交 SSH，请按仓库需求选择主机信任策略。
+`ask` 不向 SSH 传递该选项，由用户 SSH 配置决定（OpenSSH `ssh -G` 有效策略仍决
+定 Libra 提示是否具备资格）；`BatchMode=yes` 仍禁止 OpenSSH 交互决定。显式设置会
+转交 SSH。任意作用域（环境变量、`-c`、local、global、system）的
+`ssh.strictHostKeyChecking` 配置读取失败或非法值均会在启动 SSH / `ssh-keyscan`
+之前 fail-closed，保留配置错误分类（读取失败 `LBR-IO-001`、非法值 `LBR-CLI-002`）
+并给出键名、作用域与修复提示。请按仓库需求选择主机信任策略。
 
 SSH stderr 在终端会话中也始终捕获，从子程序启动时便持续读取，最多保留64 KiB，
 其余字节继续计数并计算摘要。用户错误只含固定文字与可用的本地退出状态，不
@@ -522,3 +531,47 @@ HTTP(S) 广告声明仓库为空后，仍会校验剩余的全部 pkt-line 帧�
 
 
 > **默认远程（未给 `<repository>` 参数）：** 优先使用当前分支配置的 `branch.<name>.remote`；否则在只有一个 remote 时使用它，存在多个时使用 `origin`。两个及以上 remote 且没有 `origin` 时没有默认值，`fetch` 以 `LBR-REPO-003` 失败（对齐 `git fetch`）。
+
+## `FETCH_HEAD` 可合并候选行
+
+命令行显式给出的 refspec（如 `libra fetch . left`、`libra fetch origin main`）在 `.libra/FETCH_HEAD` 中写为可合并候选行（第二列为空：`<oid>\t\tbranch '<name>' of <display-remote>`，保留 `.`、`../repo2` 等匿名命令行拼写），以便 `libra merge FETCH_HEAD` 与 `fmt-merge-msg` 使用；`--all`、配置的 `remote.<name>.fetch` 展开以及显式 `--tags` 继续保持 `not-for-merge`（`<oid>\tnot-for-merge\t<desc>`），而自动跟随的标签仅更新 `refs/tags/*` 不写入 `FETCH_HEAD`。`--append` 保留既有行并按各自来源追加候选标记；`--dry-run` 不写 `FETCH_HEAD`。当文件不含可合并行时，`FETCH_HEAD` 伪引用保持回退到首个通告 head 的既有语义。
+
+## `ext::` 传输策略
+
+ext:: transport follows the configured policy
+
+ext:: denial does not spawn a child
+
+ext:: transports pass GIT_NAMESPACE and the working directory to the spawned command
+
+ext:: runs the command as an argument vector and does not use a shell
+
+默认情况下，`ext::` 远程 spec 会在 SSH spec 解析之前且不启动任何子进程时被拒绝。`fetch` 对被拒绝的 `ext::` 远程返回 `LBR-CLI-003` 与退出码 `129`（消息含 `transport 'ext' not allowed`），这是相对 Git `fatal` 退出码 `128` 的显式兼容差异。策略允许时（`protocol.ext.allow`、`protocol.allow` 或 `GIT_ALLOW_PROTOCOL`），`ext::` 按参数向量直接启动命令而不经过 shell：按未转义空格分词，展开 `% `（字面空格）、`%%`（字面 `%`）、`%s`（`upload-pack`/`receive-pack`）与 `%S`（`git-upload-pack`/`git-receive-pack`），在启动前拒绝不支持的 `%G`/`%V` 及未知或截断转义，设置 `GIT_EXT_SERVICE` 与 `GIT_EXT_SERVICE_NOPREFIX`，并经 stdio 完成 pkt-line 发现、fetch 与 push（子进程非 0 退出映射为退出码 `128`）。完整 Libra 服务端 TC-2198 验收仍依赖 I1048-05、I1048-06 与 I1048-08。
+
+
+## Wave AC 补充说明（`CFP-06`、`CFP-08`、`CFP-16`）
+
+- **自定义命名空间 `--prune` 与 `--refmap=""`（`CFP-06`）**：`--prune` 清理自定义映射命名空间下的陈旧引用，`--refmap=""` 抑制默认/配置 refmap 使显式 `<src>:<dst>` 按字面生效。
+- **本地 Libra 浅拉取与 `--unshallow`（`CFP-08`）**：本地 Libra 源支持 `--depth` 与 `--unshallow` 并维护准确 `.libra/shallow` 边界。
+- **空 `remote.<name>.fetch`（`CFP-16`）**：当 `remote.<name>.fetch` 显式为空时仅拉取 `HEAD`（写入 `FETCH_HEAD`），不回退至默认 `refs/heads/*:refs/remotes/<name>/*` 映射。
+## Wave AE 补充说明（`CFP-24`、`CFP-25`、`MP2-08`）
+
+- 支持无显式目标的标签与非分支 refspec 源（如 `libra fetch origin v1.0`、`refs/tags/v1.0`）DWIM 解析（`CFP-24`、`MP2-08`）。
+- 多 refspec `fetch` 在运行时失败时保持原子性不提交部分引用更新，并完整校验 `--dry-run` 零写入语义（`CFP-25`）。
+
+## Wave AG 补充说明（`CFP-01`、`CFP-09`、`CFP-14`、`CFP-19`）
+
+- **Bundle URI 与线协议追踪（`CFP-01`）**：支持 `fetch.bundleURI`/`fetch.bundleCreationToken`、protocol v2 服务端 `bundle-uri`（`transfer.bundleURI=true`）、SQLite/Redb `refs/bundles/*` 持久化及 `GIT_TRACE_PACKET`/`GIT_TRACE_PACKFILE`。
+- **自定义 upload-pack（`CFP-09`）**：本地与 SSH 传输消费 `remote.<name>.uploadpack`。
+- **Alternates 协商（`CFP-14`）**：通过 `apply_alternates_to_negotiation` 将已登记 alternates 纳入协商 `have`，避免 `--reference` 克隆重复传输共享对象。
+- **任意 `refs/*` 命名空间（`CFP-19`）**：支持 SQLite/Redb `generic_reference` 任意 `refs/*` 自定义命名空间（如 `refs/pull/42/head`）的本地广告、拉取与 `--prune` 清理（`TC-1382`、`TC-1384`）。
+
+## Wave AH 与 `R261209-02` 补充说明（`RBT-01`、`CFP-17`、`GIC-06`、`#686`）
+
+- **`--prune-tags` 与通配 `refs/tags/*` 清理（`RBT-01` / `#533`）**：支持 `fetch --prune-tags` 与按 refspec 作用域清理标签（`fetch --prune --tags <remote> <refspec>`，`TC-1370`/`TC-1371`）。
+- **Promisor `GIT_TRACE2_PERF` 计数（`CFP-17` / `#756`）**：在 `lazy_fetch_objects` 中输出 `promisor`/`fetch_count` 性能事件。
+- **`LIBRA_TRACE` / `GIT_TRACE` 并行抓取追踪（`GIC-06` / `#663`）**：抓取追踪统一走 `LIBRA_TRACE` > `GIT_TRACE` 优先级并支持 `LIBRA_TRACE=0` 关闭。
+- **部分克隆策略、`promisor.quiet` 与 `--unshallow --filter`（`R261209-02` / `#686`）**：
+  - `lazy_fetch_objects` 通过严格级联配置读取 `promisor.quiet=true|false`（兼容 `-c promisor.quiet=...`），为 `true` 时抑制懒拉取 stderr 上的 `Receiving objects` 进度，为 `false` 或未配置时按终端/显式进度正常输出，非法布尔值或读配置失败 fail-closed。
+  - `fetch --unshallow --filter=<spec>` 支持将浅克隆安全转换为部分克隆：按过滤器下载完整提交历史并移除本地浅边界记录，同时持久化 `remote.<name>.promisor=true`、`remote.<name>.partialclonefilter=<spec>`、`core.repositoryformatversion=1` 与 `extensions.partialClone=<name>`。
+  - `upload-pack` 服务端与 `LocalClient` 本地抓取同步强制执行 `uploadpack.allowfilter`、`uploadpackfilter.allow`、`uploadpackfilter.<type>.allow` 与 `uploadpackfilter.tree.maxDepth`。

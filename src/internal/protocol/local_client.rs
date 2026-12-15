@@ -4,12 +4,12 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     env, fs,
     future::Future,
-    io::Error as IoError,
+    io::{BufReader, BufWriter, Error as IoError, Read, Write},
     path::{Path, PathBuf},
     sync::OnceLock,
 };
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use futures_util::stream;
 use git_internal::{
     errors::GitError,
@@ -17,7 +17,6 @@ use git_internal::{
     internal::{
         object::{
             ObjectTrait,
-            blob::Blob,
             commit::Commit,
             tag::Tag,
             tree::{Tree, TreeItemMode},
@@ -31,7 +30,6 @@ use url::Url;
 
 use super::{DiscoveryResult, FetchStream, ObjectFilter, ProtocolClient};
 use crate::{
-    command::{load_object, log::get_reachable_commits},
     git_protocol::ServiceType,
     internal::{
         branch::Branch, config::ConfigKv, db::get_db_conn_instance_for_path, head::Head,
@@ -39,7 +37,6 @@ use crate::{
     },
     utils::{
         client_storage::ClientStorage,
-        object_ext::TreeExt,
         util::{DATABASE, cur_dir},
     },
 };
@@ -50,10 +47,23 @@ enum RepoType {
     LibraRepo,
 }
 
+const GIT_INFINITE_DEPTH: usize = 0x7fff_ffff;
+const MAX_GIT_CONFIG_POLICY_BYTES: u64 = 1024 * 1024;
+
+struct CustomUploadPackFetchParams<'a> {
+    have: &'a [String],
+    want: &'a [String],
+    shallow: &'a [String],
+    depth: Option<usize>,
+    unshallow: bool,
+    filter: Option<&'a ObjectFilter>,
+}
+
 #[derive(Debug, Clone)]
 pub struct LocalClient {
     repo_path: PathBuf,
     source_type: RepoType,
+    upload_pack: Option<String>,
 }
 
 static LOCAL_PROTOCOL_CWD_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -149,6 +159,132 @@ mod test_support {
             }
         });
     }
+
+    pub(super) struct ResidencyProbe {
+        current_resident: std::sync::atomic::AtomicUsize,
+        peak_resident: std::sync::atomic::AtomicUsize,
+        total_decoded: std::sync::atomic::AtomicUsize,
+        spool_paths: Mutex<Vec<PathBuf>>,
+    }
+
+    impl ResidencyProbe {
+        fn new() -> Self {
+            Self {
+                current_resident: std::sync::atomic::AtomicUsize::new(0),
+                peak_resident: std::sync::atomic::AtomicUsize::new(0),
+                total_decoded: std::sync::atomic::AtomicUsize::new(0),
+                spool_paths: Mutex::new(Vec::new()),
+            }
+        }
+
+        pub(super) fn on_entry_decoded(&self) {
+            self.total_decoded.fetch_add(1, Ordering::Relaxed);
+            let now = self.current_resident.fetch_add(1, Ordering::AcqRel) + 1;
+            let mut peak = self.peak_resident.load(Ordering::Acquire);
+            while now > peak {
+                match self.peak_resident.compare_exchange_weak(
+                    peak,
+                    now,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => break,
+                    Err(observed) => peak = observed,
+                }
+            }
+        }
+
+        pub(super) fn on_entry_consumed(&self) {
+            let mut cur = self.current_resident.load(Ordering::Acquire);
+            while cur > 0 {
+                match self.current_resident.compare_exchange_weak(
+                    cur,
+                    cur - 1,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => break,
+                    Err(observed) => cur = observed,
+                }
+            }
+        }
+
+        pub(super) fn record_spool_path(&self, path: PathBuf) {
+            let mut paths = self
+                .spool_paths
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            paths.push(path);
+        }
+
+        pub(super) fn peak_resident(&self) -> usize {
+            self.peak_resident.load(Ordering::Acquire)
+        }
+
+        pub(super) fn total_decoded(&self) -> usize {
+            self.total_decoded.load(Ordering::Acquire)
+        }
+
+        pub(super) fn spool_paths(&self) -> Vec<PathBuf> {
+            self.spool_paths
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .clone()
+        }
+    }
+
+    struct ArmedResidencyProbe {
+        repo_path: PathBuf,
+        probe: std::sync::Arc<ResidencyProbe>,
+    }
+
+    static ACTIVE_RESIDENCY_PROBE: OnceLock<Mutex<Option<ArmedResidencyProbe>>> = OnceLock::new();
+
+    fn residency_slot() -> &'static Mutex<Option<ArmedResidencyProbe>> {
+        ACTIVE_RESIDENCY_PROBE.get_or_init(|| Mutex::new(None))
+    }
+
+    pub(super) struct ResidencyProbeGuard {
+        probe: std::sync::Arc<ResidencyProbe>,
+    }
+
+    impl ResidencyProbeGuard {
+        pub(super) fn probe(&self) -> &std::sync::Arc<ResidencyProbe> {
+            &self.probe
+        }
+    }
+
+    impl Drop for ResidencyProbeGuard {
+        fn drop(&mut self) {
+            let mut slot = residency_slot()
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            *slot = None;
+        }
+    }
+
+    pub(super) fn arm_residency_probe(repo_path: &Path) -> ResidencyProbeGuard {
+        let probe = std::sync::Arc::new(ResidencyProbe::new());
+        let mut slot = residency_slot()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        *slot = Some(ArmedResidencyProbe {
+            repo_path: repo_path.to_path_buf(),
+            probe: std::sync::Arc::clone(&probe),
+        });
+        ResidencyProbeGuard { probe }
+    }
+
+    pub(super) fn active_residency_probe(
+        repo_path: &Path,
+    ) -> Option<std::sync::Arc<ResidencyProbe>> {
+        residency_slot()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_ref()
+            .filter(|armed| armed.repo_path == repo_path)
+            .map(|armed| std::sync::Arc::clone(&armed.probe))
+    }
 }
 
 /// RAII guard for temporarily switching the process current directory.
@@ -230,6 +366,11 @@ impl Drop for HashKindRestoreGuard {
     }
 }
 
+fn is_libra_storage_dir(dir: &Path) -> bool {
+    dir.join("libra.db").try_exists().unwrap_or(false)
+        || crate::storage::runtime::has_redb_storage_markers(dir)
+}
+
 impl ProtocolClient for LocalClient {
     fn from_url(url: &Url) -> Self {
         let path = url
@@ -238,14 +379,13 @@ impl ProtocolClient for LocalClient {
         Self {
             repo_path: path.clone(),
             source_type: {
-                if path.join("libra.db").try_exists().unwrap_or(false)
-                    || path.join(".libra/libra.db").try_exists().unwrap_or(false)
-                {
+                if is_libra_storage_dir(&path) || is_libra_storage_dir(&path.join(".libra")) {
                     RepoType::LibraRepo
                 } else {
                     RepoType::GitRepo
                 }
             },
+            upload_pack: None,
         }
     }
 }
@@ -256,6 +396,19 @@ impl LocalClient {
     /// source's `git gc` does not consult Libra's borrowers file.
     pub fn is_libra_source(&self) -> bool {
         matches!(self.source_type, RepoType::LibraRepo)
+    }
+
+    /// Configure a custom upload-pack command (`--upload-pack`/`-u` or
+    /// `remote.<name>.uploadpack`, `CFP-09`).
+    pub fn with_upload_pack(mut self, upload_pack: Option<String>) -> Self {
+        self.upload_pack = upload_pack.filter(|s| !s.trim().is_empty());
+        self
+    }
+
+    /// Whether this client executes a custom upload-pack subprocess rather
+    /// than reading objects and refs in-process.
+    pub fn uses_custom_upload_pack(&self) -> bool {
+        self.upload_pack.is_some()
     }
 
     async fn with_repo_current_dir<T, E, F, Fut>(&self, operation: F) -> Result<T, E>
@@ -319,16 +472,18 @@ impl LocalClient {
             )));
         }
         if absolute.join("objects").try_exists().unwrap_or(false) {
-            let is_libra_repo = absolute.join("libra.db").try_exists().unwrap_or(false);
+            let is_libra_repo = is_libra_storage_dir(&absolute);
             let is_git_repo = absolute.join("HEAD").try_exists().unwrap_or(false);
             match (is_libra_repo, is_git_repo) {
                 (true, false) => Ok(Self {
                     repo_path: absolute,
                     source_type: RepoType::LibraRepo,
+                    upload_pack: None,
                 }),
                 (false, true) => Ok(Self {
                     repo_path: absolute,
                     source_type: RepoType::GitRepo,
+                    upload_pack: None,
                 }),
                 _ => Err(IoError::other(format!(
                     "No valid Git directory structure found at: {}",
@@ -339,16 +494,33 @@ impl LocalClient {
             Ok(Self {
                 repo_path: absolute.join(".git"),
                 source_type: RepoType::GitRepo,
+                upload_pack: None,
             })
-        } else if absolute
-            .join(".libra/libra.db")
-            .try_exists()
-            .unwrap_or(false)
-        {
+        } else if is_libra_storage_dir(&absolute.join(".libra")) {
             Ok(Self {
                 repo_path: absolute.join(".libra"),
                 source_type: RepoType::LibraRepo,
+                upload_pack: None,
             })
+        } else if let Some(resolved_gitdir) = crate::utils::util::resolve_repo_gitdir(&absolute) {
+            if is_libra_storage_dir(&resolved_gitdir) {
+                Ok(Self {
+                    repo_path: resolved_gitdir,
+                    source_type: RepoType::LibraRepo,
+                    upload_pack: None,
+                })
+            } else if resolved_gitdir.join("HEAD").try_exists().unwrap_or(false) {
+                Ok(Self {
+                    repo_path: resolved_gitdir,
+                    source_type: RepoType::GitRepo,
+                    upload_pack: None,
+                })
+            } else {
+                Err(IoError::other(format!(
+                    "No valid Git directory structure found at: {}",
+                    absolute.display()
+                )))
+            }
         } else {
             Err(IoError::other(format!(
                 "No valid Git directory structure found at: {}",
@@ -454,31 +626,110 @@ impl LocalClient {
         }
     }
 
+    fn libra_storage_dir(&self) -> PathBuf {
+        if is_libra_storage_dir(&self.repo_path) {
+            self.repo_path.clone()
+        } else {
+            self.repo_path.join(".libra")
+        }
+    }
+
+    pub(crate) fn object_storage_dir(&self) -> PathBuf {
+        match self.source_type {
+            RepoType::GitRepo => self.repo_path.join("objects"),
+            RepoType::LibraRepo => self.libra_storage_dir().join("objects"),
+        }
+    }
+
+    pub(crate) fn shallow_file_path(&self) -> PathBuf {
+        match self.source_type {
+            RepoType::GitRepo => self.repo_path.join("shallow"),
+            RepoType::LibraRepo => self.libra_storage_dir().join("shallow"),
+        }
+    }
+
+    /// Resolve a full object ID directly against this local repository's object
+    /// store, returning the target commit OID if `oid` is a commit or a tag
+    /// chain peeling to a commit.
+    pub(crate) fn resolve_commit_oid(
+        &self,
+        oid: &ObjectHash,
+        hash_kind: HashKind,
+    ) -> Option<ObjectHash> {
+        let storage = ClientStorage::init_local_existing_with_alternates(self.object_storage_dir());
+        let _hash_guard = HashKindRestoreGuard::switch_to(hash_kind);
+        let mut current = *oid;
+        for _ in 0..32 {
+            match storage.get_object_type(&current) {
+                Ok(ObjectType::Commit) => return Some(current),
+                Ok(ObjectType::Tag) => {
+                    let data = storage.get(&current).ok()?;
+                    let tag_obj = Tag::from_bytes(&data, current).ok()?;
+                    current = tag_obj.object_hash;
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
     async fn repo_hash_kind(&self) -> Result<HashKind, String> {
-        let db_path = self.repo_path.join(DATABASE);
-        let db_conn = get_db_conn_instance_for_path(&db_path)
-            .await
-            .map_err(|error| {
+        let storage_dir = self.libra_storage_dir();
+        let backend =
+            crate::storage::runtime::detect_repo_backend(&storage_dir).map_err(|err| {
                 format!(
-                    "failed to open local repository database '{}': {error}",
-                    db_path.display()
+                    "failed to detect backend for local repository '{}': {err}",
+                    storage_dir.display()
                 )
             })?;
-        let object_format = ConfigKv::get_with_conn(&db_conn, "core.objectformat")
-            .await
-            .map_err(|error| {
-                format!(
-                    "failed to read core.objectformat from local repository '{}': {error}",
-                    db_path.display()
-                )
-            })?
-            .map(|entry| entry.value)
-            .unwrap_or_else(|| "sha1".to_string());
+        let object_format = match backend {
+            crate::storage::StorageBackendKind::Redb => {
+                let store = crate::storage::runtime::open_repo_config_store_read_only(&storage_dir)
+                    .await
+                    .map_err(|error| {
+                        format!(
+                            "failed to open local repository config store '{}': {error}",
+                            storage_dir.display()
+                        )
+                    })?;
+                ConfigKv::get_with_store(&*store, "core.objectformat")
+                    .await
+                    .map_err(|error| {
+                        format!(
+                            "failed to read core.objectformat from local repository '{}': {error}",
+                            storage_dir.display()
+                        )
+                    })?
+                    .map(|entry| entry.value)
+                    .unwrap_or_else(|| "sha1".to_string())
+            }
+            crate::storage::StorageBackendKind::Sqlite => {
+                let db_path = storage_dir.join(DATABASE);
+                let db_conn = get_db_conn_instance_for_path(&db_path)
+                    .await
+                    .map_err(|error| {
+                        format!(
+                            "failed to open local repository database '{}': {error}",
+                            db_path.display()
+                        )
+                    })?;
+                ConfigKv::get_with_conn(&db_conn, "core.objectformat")
+                    .await
+                    .map_err(|error| {
+                        format!(
+                            "failed to read core.objectformat from local repository '{}': {error}",
+                            db_path.display()
+                        )
+                    })?
+                    .map(|entry| entry.value)
+                    .unwrap_or_else(|| "sha1".to_string())
+            }
+        };
 
         crate::internal::object_format::parse_config_value(&object_format).map_err(|_| {
             format!(
                 "unsupported object format '{object_format}' in local repository '{}'",
-                db_path.display()
+                storage_dir.display()
             )
         })
     }
@@ -491,6 +742,11 @@ impl LocalClient {
             return Err(GitError::NetworkError(
                 "Unsupported service type for local protocol".to_string(),
             ));
+        }
+        if matches!(service, ServiceType::UploadPack)
+            && let Some(upload_pack) = self.upload_pack.as_deref()
+        {
+            return self.discover_via_custom_upload_pack(upload_pack).await;
         }
         match self.source_type {
             RepoType::GitRepo => {
@@ -510,9 +766,20 @@ impl LocalClient {
                 })?;
                 // Advertise `symref=HEAD:<target>` like `git-upload-pack` so
                 // `ls-remote --symref` still prints HEAD's target for Git repos.
-                let capabilities = git_repo_head_symref(&self.repo_path)
+                let mut capabilities = git_repo_head_symref(&self.repo_path)
                     .into_iter()
                     .collect::<Vec<_>>();
+                if matches!(service, ServiceType::ReceivePack)
+                    && let Some(seed) = read_git_repo_receive_cert_nonce_seed(&self.repo_path)
+                {
+                    let now_secs = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    let nonce =
+                        super::local_push::generate_cert_nonce(&seed, &self.repo_path, now_secs);
+                    capabilities.push(format!("push-cert={nonce}"));
+                }
                 Ok(DiscoveryResult {
                     refs,
                     capabilities,
@@ -530,6 +797,9 @@ impl LocalClient {
                     let local_branches = Branch::list_branches_result(None)
                         .await
                         .map_err(|error| GitError::CustomError(error.to_string()))?;
+                    let generic_refs = Branch::list_generic_refs_result()
+                        .await
+                        .map_err(|error| GitError::CustomError(error.to_string()))?;
 
                     let remote_configs = ConfigKv::all_remote_configs()
                         .await
@@ -542,6 +812,9 @@ impl LocalClient {
                                 .map_err(|error| GitError::CustomError(error.to_string()))?,
                         );
                     }
+                    let current_head = Head::current_result()
+                        .await
+                        .map_err(|error| GitError::CustomError(error.to_string()))?;
                     let head_commit = Head::current_commit_result()
                         .await
                         .map_err(|error| GitError::CustomError(error.to_string()))?;
@@ -552,28 +825,122 @@ impl LocalClient {
                     for tag in tags {
                         tag_references.extend(tag_refs(tag).await?);
                     }
-                    // Advertise object-format for non-SHA-1 repos only (sha1
-                    // remains the protocol default and stays unadvertised).
+                    // I1048-11: include Repository-only `namespace_reference` rows
+                    // using their full `refs/namespaces/<ns>/...` names while
+                    // keeping default branches/tags/HEAD untouched without a
+                    // namespace prefix.
+                    let mut namespace_references = Vec::new();
+                    let storage_dir = if is_libra_storage_dir(&self.repo_path) {
+                        self.repo_path.clone()
+                    } else {
+                        self.repo_path.join(".libra")
+                    };
+                    match crate::storage::runtime::detect_repo_backend(&storage_dir)
+                        .map_err(|error| GitError::CustomError(error.to_string()))?
+                    {
+                        crate::storage::StorageBackendKind::Redb => {
+                            // `namespace_reference` is SQLite-only (I1048-05/I1048-11);
+                            // Redb repositories do not support `namespace_reference`
+                            // storage or discovery, and `cloud restore` fails closed
+                            // when attempting to restore namespaced refs into a Redb
+                            // repository (`src/command/cloud/restore.rs`).
+                        }
+                        crate::storage::StorageBackendKind::Sqlite => {
+                            let db_path = storage_dir.join(DATABASE);
+                            let db_conn = get_db_conn_instance_for_path(&db_path)
+                                .await
+                                .map_err(|error| GitError::CustomError(error.to_string()))?;
+                            let ns_rows =
+                                super::namespace::list_all_namespace_refs_with_conn(&db_conn)
+                                    .await
+                                    .map_err(|error| GitError::CustomError(error.to_string()))?;
+                            for entry in ns_rows {
+                                let full_ref = entry.full_refname();
+                                namespace_references.push(DiscRef {
+                                    _hash: entry.target_oid.clone(),
+                                    _ref: full_ref.clone(),
+                                });
+                                if entry.refname.starts_with("refs/tags/")
+                                    && let Ok(oid) = crate::internal::object_format::parse_repo_oid(
+                                        &entry.target_oid,
+                                    )
+                                    && let Ok(tag::TagObject::Tag(tag_object)) =
+                                        tag::load_object_trait(&oid).await
+                                {
+                                    namespace_references.push(DiscRef {
+                                        _hash: peel_tag_object_hash(
+                                            tag_object.object_hash,
+                                            &full_ref,
+                                        )
+                                        .await?,
+                                        _ref: format!("{full_ref}^{{}}"),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    // Advertise `symref=HEAD:<target>` and object-format for
+                    // non-SHA-1 repos only (sha1 remains the protocol default
+                    // and stays unadvertised).
                     let mut capabilities = Vec::new();
+                    if let Head::Branch(branch) = current_head {
+                        capabilities.push(format!("symref=HEAD:refs/heads/{branch}"));
+                    }
                     if !matches!(repo_hash_kind, HashKind::Sha1) {
                         capabilities.push(format!(
                             "object-format={}",
                             crate::internal::object_format::as_str(repo_hash_kind)
                         ));
                     }
+                    if matches!(service, ServiceType::ReceivePack)
+                        && let Some(seed) = ConfigKv::get("receive.certNonceSeed")
+                            .await
+                            .ok()
+                            .flatten()
+                            .map(|e| e.value)
+                            .filter(|s| !s.is_empty())
+                    {
+                        let now_secs = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs())
+                            .unwrap_or(0);
+                        let nonce = super::local_push::generate_cert_nonce(
+                            &seed,
+                            &self.repo_path,
+                            now_secs,
+                        );
+                        capabilities.push(format!("push-cert={nonce}"));
+                    }
+                    let source_shallow =
+                        ShallowSet::load_at_for_kind(&self.shallow_file_path(), repo_hash_kind)
+                            .map_err(|error| {
+                                GitError::CustomError(format!(
+                                    "source shallow metadata is corrupt: {error}"
+                                ))
+                            })?;
+                    let shallow_boundaries = source_shallow
+                        .oids()
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>();
                     Ok(DiscoveryResult {
                         refs: local_branches
                             .into_iter()
                             .chain(remote_branches)
                             .map(Into::into)
+                            .chain(generic_refs.into_iter().map(|(name, commit)| DiscRef {
+                                _hash: commit.to_string(),
+                                _ref: name,
+                            }))
                             .chain(tag_references)
+                            .chain(namespace_references)
                             .chain(head_commit.map(|x| x.to_string()).map(|hash| DiscRef {
                                 _hash: hash,
                                 _ref: reflog::HEAD.to_string(),
                             }))
                             .collect::<Vec<_>>(),
                         capabilities,
-                        shallow_boundaries: Vec::new(),
+                        shallow_boundaries,
                         hash_kind: repo_hash_kind,
                         version: super::ProtocolVersion::V0,
                     })
@@ -591,47 +958,133 @@ impl LocalClient {
         depth: Option<usize>,
         filter: Option<ObjectFilter>,
     ) -> Result<FetchStream, IoError> {
+        self.fetch_objects_with_unshallow(have, want, shallow, depth, false, filter)
+            .await
+    }
+
+    async fn validate_local_upload_pack_filter(
+        &self,
+        active_filter: &ObjectFilter,
+    ) -> Result<(), IoError> {
+        let policy = match self.source_type {
+            RepoType::GitRepo => {
+                load_git_upload_pack_filter_policy(&self.repo_path).map_err(IoError::other)?
+            }
+            RepoType::LibraRepo => {
+                let storage_dir = self.libra_storage_dir();
+                let backend =
+                    crate::storage::runtime::detect_repo_backend(&storage_dir).map_err(|err| {
+                        IoError::other(format!(
+                            "failed to detect backend for local repository '{}': {err}",
+                            storage_dir.display()
+                        ))
+                    })?;
+                load_libra_upload_pack_filter_policy(&storage_dir, backend, false)
+                    .await
+                    .map_err(IoError::other)?
+            }
+        };
+        policy
+            .validate_local_filter(active_filter, None)
+            .map_err(IoError::other)
+    }
+
+    pub async fn fetch_objects_with_unshallow(
+        &self,
+        have: &[String],
+        want: &[String],
+        shallow: &[String],
+        depth: Option<usize>,
+        unshallow: bool,
+        filter: Option<ObjectFilter>,
+    ) -> Result<FetchStream, IoError> {
+        if let Some(active_filter) = filter.as_ref() {
+            crate::utils::trace::emit_pack_objects_filter_trace(&active_filter.config_value());
+            self.validate_local_upload_pack_filter(active_filter)
+                .await?;
+        }
+        if let Some(upload_pack) = self.upload_pack.as_deref() {
+            return self
+                .fetch_via_custom_upload_pack(
+                    upload_pack,
+                    CustomUploadPackFetchParams {
+                        have,
+                        want,
+                        shallow,
+                        depth,
+                        unshallow,
+                        filter: filter.as_ref(),
+                    },
+                )
+                .await;
+        }
         match self.source_type {
             RepoType::GitRepo => {
-                // In-process fetch: assemble the pack from the foreign Git
-                // repository's own object store instead of spawning
-                // `git-upload-pack --stateless-rpc`.
-                let _ = shallow; // requested-shallow negotiation is not honoured (matches LibraRepo)
+                // In-process fetch: walk reachable OIDs into a temporary spool
+                // file (O(1) entry residency), then decode in bounded batches
+                // into the streaming pack encoder and frame directly into
+                // sideband chunks on `FetchStream` (IG-05).
                 let hash_kind = git_repo_hash_kind(&self.repo_path).map_err(IoError::other)?;
                 // A strictly local store — never route a foreign repo's reads
-                // through cloud storage or write objects back into it.
-                let storage = ClientStorage::try_init_local(self.repo_path.join("objects"))?;
-                // Collect synchronously with the foreign hash kind active, then
-                // drop the (thread-local) guard before the async encode so it is
-                // never held across an `.await`.
+                // through cloud storage or write objects back into it, while
+                // still resolving any `objects/info/alternates` entries.
+                let storage = ClientStorage::init_local_existing_with_alternates(
+                    self.repo_path.join("objects"),
+                );
+                // Collect reachable OIDs synchronously with the foreign hash
+                // kind active, then drop the (thread-local) guard before
+                // spawning the async streaming pipeline so it is never held
+                // across an `.await`.
                 // `want` is already scoped by fetch's single-branch / refspec
                 // plan (CL-05); this walk only truncates those tips by `--depth`.
-                let (entries, shallow) = {
+                let (spool, new_shallow, unshallow_out) = {
                     let _hash_guard = HashKindRestoreGuard::switch_to(hash_kind);
-                    collect_git_repo_entries(&storage, &self.repo_path, want, have, depth).map_err(
-                        |error| {
-                            IoError::other(format!(
-                                "failed to assemble pack for '{}': {error}",
-                                self.repo_path.display()
-                            ))
-                        },
-                    )?
+                    collect_git_repo_object_spool(
+                        &storage,
+                        &self.repo_path,
+                        want,
+                        have,
+                        shallow,
+                        depth,
+                        unshallow,
+                        filter.as_ref(),
+                        hash_kind,
+                    )
+                    .map_err(|error| {
+                        IoError::other(format!(
+                            "failed to assemble pack for '{}': {error}",
+                            self.repo_path.display()
+                        ))
+                    })?
                 };
-                let entries = match filter {
-                    Some(filter) => apply_object_filter(entries, filter),
-                    None => entries,
-                };
-                encode_entries_to_fetch_response(entries, shallow, hash_kind).await
+                Ok(stream_git_repo_spool_to_fetch_response(
+                    storage,
+                    spool,
+                    new_shallow,
+                    unshallow_out,
+                    hash_kind,
+                    #[cfg(test)]
+                    &self.repo_path,
+                )?)
             }
             RepoType::LibraRepo => {
                 self.with_repo_current_dir(|| async {
                     let repo_hash_kind = self.repo_hash_kind().await.map_err(IoError::other)?;
                     let _hash_guard = HashKindRestoreGuard::switch_to(repo_hash_kind);
 
-                    let mut seen = HashSet::new();
-                    have.iter().for_each(|hash| {
-                        seen.insert(hash.clone());
-                    });
+                    let storage = ClientStorage::init_local_existing_with_alternates(
+                        self.object_storage_dir(),
+                    );
+                    let source_shallow =
+                        ShallowSet::load_at_for_kind(&self.shallow_file_path(), repo_hash_kind)
+                            .map_err(|error| {
+                                IoError::other(format!(
+                                    "source shallow metadata is corrupt: {error}"
+                                ))
+                            })?;
+
+                    let have_set: HashSet<String> = have.iter().cloned().collect();
+                    let mut seen = have_set.clone();
 
                     // Classify each want. An annotated-tag object contributes the
                     // tag object(s) to the pack and resolves to a target commit;
@@ -681,71 +1134,144 @@ impl LocalClient {
                         }
                     }
 
-                    let mut reachable_commits = Vec::new();
+                    let mut commit_seeds = Vec::with_capacity(commit_targets.len());
                     for branch_hash in &commit_targets {
-                        let commits = get_reachable_commits(branch_hash.to_string(), depth)
-                            .await
-                            .map_err(|error| {
-                                IoError::other(format!(
-                                    "failed to walk reachable commits for '{branch_hash}': \
-                                         {error}"
-                                ))
-                            })?;
-                        reachable_commits.extend(commits);
+                        let oid = crate::internal::object_format::parse_hex_for_kind(
+                            repo_hash_kind,
+                            branch_hash,
+                        )
+                        .map_err(|error| {
+                            IoError::other(format!(
+                                "failed to walk reachable commits for '{branch_hash}': {error}"
+                            ))
+                        })?;
+                        commit_seeds.push(oid);
                     }
 
-                    let commits = reachable_commits
-                        .into_iter()
-                        .filter(|c| seen.insert(c.id.to_string()))
-                        .collect::<Vec<_>>();
+                    let bypass_have_for_shallow =
+                        unshallow || (depth.is_some() && !shallow.is_empty());
+                    let walk_have_set = if bypass_have_for_shallow {
+                        HashSet::new()
+                    } else {
+                        have_set
+                    };
 
-                    let (tree_hash, blob_hash): (Vec<_>, Vec<_>) = commits
-                        .iter()
-                        .map(|commit| &commit.tree_id)
-                        .map(load_object::<Tree>)
-                        .collect::<Result<Vec<_>, _>>()
-                        .map_err(|giterror| match giterror {
-                            GitError::IOError(io_error) => io_error,
-                            _ => IoError::other(format!("{}", giterror)),
-                        })?
-                        .into_iter()
-                        .map(|t| {
-                            t.get_items_with_mode().map(|items| {
-                                items
-                                    .into_iter()
-                                    .map(|(_, hash, mode)| (hash, mode))
-                                    .collect::<Vec<_>>()
-                            })
-                        })
-                        .collect::<Result<Vec<_>, IoError>>()?
-                        .into_iter()
-                        .flatten()
-                        .filter(|(hash, _)| seen.insert(hash.to_string()))
-                        .partition(|(_, mode)| *mode == TreeItemMode::Tree);
+                    let (included, distances, graphs) = walk_git_commits_for_depth(
+                        &storage,
+                        &commit_seeds,
+                        &walk_have_set,
+                        depth,
+                        &source_shallow,
+                    )
+                    .map_err(|error| {
+                        if let [single] = commit_targets.as_slice() {
+                            IoError::other(format!(
+                                "failed to walk reachable commits for '{single}': {error}"
+                            ))
+                        } else {
+                            IoError::other(format!("failed to walk reachable commits: {error}"))
+                        }
+                    })?;
 
-                    let trees = tree_hash
-                        .into_iter()
-                        .map(|(hash, _)| load_object::<Tree>(&hash))
-                        .collect::<Result<Vec<_>, _>>()
-                        .map_err(|giterror| match giterror {
+                    let new_shallow = shallow_boundaries_for_depth(
+                        &included,
+                        &distances,
+                        &graphs,
+                        &walk_have_set,
+                        depth,
+                        &source_shallow,
+                    );
+                    let unshallow_out = compute_unshallow_boundaries(
+                        shallow,
+                        &new_shallow,
+                        &included,
+                        depth,
+                        unshallow,
+                        repo_hash_kind,
+                    );
+
+                    let mut included_oids: Vec<ObjectHash> = included.iter().copied().collect();
+                    included_oids.sort_by_key(ToString::to_string);
+
+                    let mut commit_entries: Vec<Entry> = Vec::new();
+                    let mut tree_queue: VecDeque<ObjectHash> = VecDeque::new();
+                    for oid in included_oids {
+                        if !seen.insert(oid.to_string()) {
+                            continue;
+                        }
+                        let data = storage.get(&oid).map_err(|giterror| match giterror {
                             GitError::IOError(io_error) => io_error,
-                            _ => IoError::other(format!("{}", giterror)),
+                            _ => IoError::other(format!("{giterror}")),
                         })?;
+                        if let Some(graph) = graphs.get(&oid) {
+                            tree_queue.push_back(graph.tree_id);
+                        }
+                        commit_entries.push(Entry {
+                            obj_type: ObjectType::Commit,
+                            data,
+                            hash: oid,
+                            chain_len: 0,
+                        });
+                    }
 
-                    let blobs = blob_hash
-                        .into_iter()
-                        .map(|(hash, _)| load_object::<Blob>(&hash))
-                        .collect::<Result<Vec<_>, _>>()
-                        .map_err(|giterror| match giterror {
+                    let mut tree_entries: Vec<Entry> = Vec::new();
+                    let mut blob_entries: Vec<Entry> = Vec::new();
+                    while let Some(tree_oid) = tree_queue.pop_front() {
+                        if !seen.insert(tree_oid.to_string()) {
+                            continue;
+                        }
+                        let data = storage.get(&tree_oid).map_err(|giterror| match giterror {
                             GitError::IOError(io_error) => io_error,
-                            _ => IoError::other(format!("{}", giterror)),
+                            _ => IoError::other(format!("{giterror}")),
                         })?;
+                        let tree =
+                            Tree::from_bytes(&data, tree_oid).map_err(
+                                |giterror| match giterror {
+                                    GitError::IOError(io_error) => io_error,
+                                    _ => IoError::other(format!("{giterror}")),
+                                },
+                            )?;
+                        for item in &tree.tree_items {
+                            match item.mode {
+                                TreeItemMode::Tree => tree_queue.push_back(item.id),
+                                // Gitlinks point at submodule commits in another repository.
+                                TreeItemMode::Commit => {}
+                                _ => {
+                                    if seen.insert(item.id.to_string()) {
+                                        let blob_data = storage.get(&item.id).map_err(
+                                            |giterror| match giterror {
+                                                GitError::IOError(io_error) => io_error,
+                                                _ => IoError::other(format!("{giterror}")),
+                                            },
+                                        )?;
+                                        blob_entries.push(Entry {
+                                            obj_type: ObjectType::Blob,
+                                            data: blob_data,
+                                            hash: item.id,
+                                            chain_len: 0,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                        tree_entries.push(Entry {
+                            obj_type: ObjectType::Tree,
+                            data,
+                            hash: tree_oid,
+                            chain_len: 0,
+                        });
+                    }
 
-                    let commit_entries: Vec<Entry> = commits.into_iter().map(Entry::from).collect();
-
-                    let tree_entries: Vec<Entry> = trees.into_iter().map(Entry::from).collect();
-
-                    let blob_entries: Vec<Entry> = blobs.into_iter().map(Entry::from).collect();
+                    let mut exempt_oids: HashSet<ObjectHash> = HashSet::new();
+                    for entry in &direct_entries {
+                        exempt_oids.insert(entry.hash);
+                    }
+                    for entry in &tag_entries {
+                        exempt_oids.insert(entry.hash);
+                    }
+                    for oid in &commit_seeds {
+                        exempt_oids.insert(*oid);
+                    }
 
                     let mut all_entries = Vec::new();
                     all_entries.extend(commit_entries);
@@ -754,17 +1280,596 @@ impl LocalClient {
                     all_entries.extend(tag_entries);
                     all_entries.extend(direct_entries);
 
-                    // The Libra-native fetch path does not negotiate shallow
-                    // boundaries, so no `shallow` lines are emitted.
                     let all_entries = match filter {
-                        Some(filter) => apply_object_filter(all_entries, filter),
+                        Some(filter) => apply_object_filter(all_entries, filter, &exempt_oids),
                         None => all_entries,
                     };
-                    encode_entries_to_fetch_response(all_entries, Vec::new(), repo_hash_kind).await
+                    encode_entries_to_fetch_response(
+                        all_entries,
+                        new_shallow,
+                        unshallow_out,
+                        repo_hash_kind,
+                    )
+                    .await
                 })
                 .await
             }
         }
+    }
+
+    async fn discover_via_custom_upload_pack(
+        &self,
+        upload_pack: &str,
+    ) -> Result<DiscoveryResult, GitError> {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let mut child = spawn_custom_upload_pack(upload_pack, &self.repo_path)
+            .await
+            .map_err(|err| {
+                GitError::NetworkError(format!(
+                    "failed to spawn upload-pack '{upload_pack}': {err}"
+                ))
+            })?;
+        let mut stdin = child.stdin.take().ok_or_else(|| {
+            GitError::NetworkError("failed to capture upload-pack stdin".to_string())
+        })?;
+        let mut stdout = child.stdout.take().ok_or_else(|| {
+            GitError::NetworkError("failed to capture upload-pack stdout".to_string())
+        })?;
+        let stderr_handle = child.stderr.take().map(|stderr| {
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut limited = stderr.take(MAX_LOCAL_UPLOAD_PACK_STDERR_BYTES as u64);
+                let _ = limited.read_to_end(&mut buf).await;
+                String::from_utf8_lossy(&buf).trim().to_string()
+            })
+        });
+
+        let adv_result = read_local_upload_pack_advertisement(&mut stdout).await;
+        // Signal immediate end of negotiation so git-upload-pack exits cleanly.
+        let _ = stdin.write_all(b"0000").await;
+        let _ = stdin.shutdown().await;
+        drop(stdin);
+        drop(stdout);
+
+        let status = tokio::time::timeout(LOCAL_UPLOAD_PACK_TIMEOUT, child.wait())
+            .await
+            .ok()
+            .and_then(|res| res.ok());
+        let stderr_text = match stderr_handle {
+            Some(handle) => handle.await.unwrap_or_default(),
+            None => String::new(),
+        };
+
+        let advertisement = match adv_result {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                let detail = format_upload_pack_failure(upload_pack, status, &stderr_text, &err);
+                return Err(GitError::NetworkError(detail));
+            }
+        };
+
+        if let Some(exit) = status
+            && !exit.success()
+            && advertisement.is_empty()
+        {
+            let detail = format_upload_pack_failure(
+                upload_pack,
+                Some(exit),
+                &stderr_text,
+                &IoError::other("upload-pack exited without sending references"),
+            );
+            return Err(GitError::NetworkError(detail));
+        }
+
+        super::parse_discovered_references(advertisement, ServiceType::UploadPack).map_err(|err| {
+            if !stderr_text.is_empty() {
+                GitError::NetworkError(format!(
+                    "upload-pack '{upload_pack}' protocol error ({err}): {stderr_text}"
+                ))
+            } else {
+                err
+            }
+        })
+    }
+
+    async fn fetch_via_custom_upload_pack(
+        &self,
+        upload_pack: &str,
+        params: CustomUploadPackFetchParams<'_>,
+    ) -> Result<FetchStream, IoError> {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let CustomUploadPackFetchParams {
+            have,
+            want,
+            shallow,
+            depth,
+            unshallow,
+            filter,
+        } = params;
+
+        let mut child = spawn_custom_upload_pack(upload_pack, &self.repo_path)
+            .await
+            .map_err(|err| {
+                IoError::other(format!(
+                    "failed to spawn upload-pack '{upload_pack}': {err}"
+                ))
+            })?;
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| IoError::other("failed to capture upload-pack stdin"))?;
+        let mut stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| IoError::other("failed to capture upload-pack stdout"))?;
+        let stderr_handle = child.stderr.take().map(|stderr| {
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut limited = stderr.take(MAX_LOCAL_UPLOAD_PACK_STDERR_BYTES as u64);
+                let _ = limited.read_to_end(&mut buf).await;
+                String::from_utf8_lossy(&buf).trim().to_string()
+            })
+        });
+
+        let advertisement = match read_local_upload_pack_advertisement(&mut stdout).await {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                let _ = child.kill().await;
+                let status = child.wait().await.ok();
+                let stderr_text = match stderr_handle {
+                    Some(handle) => handle.await.unwrap_or_default(),
+                    None => String::new(),
+                };
+                return Err(IoError::other(format_upload_pack_failure(
+                    upload_pack,
+                    status,
+                    &stderr_text,
+                    &err,
+                )));
+            }
+        };
+
+        let discovery = super::parse_discovered_references(advertisement, ServiceType::UploadPack)
+            .map_err(|err| {
+                IoError::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("invalid upload-pack advertisement from '{upload_pack}': {err}"),
+                )
+            })?;
+        let wire_depth = if unshallow {
+            Some(GIT_INFINITE_DEPTH)
+        } else {
+            depth
+        };
+        let filter_spec = filter.map(ObjectFilter::config_value);
+        let request = super::generate_upload_pack_content_with_capabilities_and_filter(
+            have,
+            want,
+            shallow,
+            wire_depth,
+            &discovery.capabilities,
+            filter_spec.as_deref(),
+        )?;
+        super::packet_trace::trace_pkt_line_bytes('>', &request);
+
+        tokio::time::timeout(LOCAL_UPLOAD_PACK_TIMEOUT, stdin.write_all(&request))
+            .await
+            .map_err(|_| {
+                IoError::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!("upload-pack '{upload_pack}' stdin write timed out"),
+                )
+            })??;
+        let _ = stdin.shutdown().await;
+        drop(stdin);
+
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, IoError>>(32);
+        let upload_pack_owned = upload_pack.to_string();
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 64 * 1024];
+            loop {
+                match tokio::time::timeout(LOCAL_UPLOAD_PACK_TIMEOUT, stdout.read(&mut buf)).await {
+                    Ok(Ok(0)) => break,
+                    Ok(Ok(n)) => {
+                        if tx
+                            .send(Ok(Bytes::copy_from_slice(&buf[..n])))
+                            .await
+                            .is_err()
+                        {
+                            let _ = child.kill().await;
+                            let _ = child.wait().await;
+                            return;
+                        }
+                    }
+                    Ok(Err(err)) => {
+                        let _ = tx
+                            .send(Err(IoError::other(format!(
+                                "failed to read upload-pack '{upload_pack_owned}' stdout: {err}"
+                            ))))
+                            .await;
+                        let _ = child.kill().await;
+                        let _ = child.wait().await;
+                        return;
+                    }
+                    Err(_) => {
+                        let _ = tx
+                            .send(Err(IoError::new(
+                                std::io::ErrorKind::TimedOut,
+                                format!("upload-pack '{upload_pack_owned}' stdout timed out"),
+                            )))
+                            .await;
+                        let _ = child.kill().await;
+                        let _ = child.wait().await;
+                        return;
+                    }
+                }
+            }
+            drop(stdout);
+            let status = tokio::time::timeout(LOCAL_UPLOAD_PACK_TIMEOUT, child.wait())
+                .await
+                .ok()
+                .and_then(|res| res.ok());
+            let stderr_text = match stderr_handle {
+                Some(handle) => handle.await.unwrap_or_default(),
+                None => String::new(),
+            };
+            if let Some(exit) = status
+                && !exit.success()
+            {
+                let detail = format_upload_pack_failure(
+                    &upload_pack_owned,
+                    Some(exit),
+                    &stderr_text,
+                    &IoError::other("upload-pack exited with error"),
+                );
+                let _ = tx.send(Err(IoError::other(detail))).await;
+            }
+        });
+
+        Ok(Box::pin(tokio_stream::wrappers::ReceiverStream::new(rx)))
+    }
+}
+
+const MAX_LOCAL_UPLOAD_PACK_ADVERTISEMENT_BYTES: usize = 16 * 1024 * 1024;
+const MAX_LOCAL_UPLOAD_PACK_STDERR_BYTES: usize = 64 * 1024;
+const LOCAL_UPLOAD_PACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+fn is_valid_posix_env_name(key: &str) -> bool {
+    let mut bytes = key.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ParsedUploadPackCommand {
+    pub(crate) envs: Vec<(String, String)>,
+    pub(crate) program: String,
+    pub(crate) args: Vec<String>,
+}
+
+/// Strictly tokenize a custom `upload-pack` / `receive-pack` command
+/// specification into optional leading `KEY=VAL` environment assignments, an
+/// executable program, and literal arguments without ever invoking a shell.
+///
+/// Supports POSIX single quotes (`'...'`), double quotes (`"..."`, strictly
+/// literal except `\"` and `\\`, rejecting unescaped `$` and `` ` ``), and
+/// backslash-escaped characters outside quotes (e.g. `\ ` in paths).
+/// Rejects NUL/newline/carriage-return bytes, unquoted shell control
+/// metacharacters (`;`, `|`, `&`, `$`, `` ` ``, `(`, `)`, `<`, `>`),
+/// unterminated quotes/escapes, and missing/empty executables.
+pub(crate) fn parse_upload_pack_command(spec: &str) -> Result<ParsedUploadPackCommand, IoError> {
+    if spec.contains('\0') || spec.contains('\n') || spec.contains('\r') {
+        return Err(IoError::new(
+            std::io::ErrorKind::InvalidInput,
+            "upload-pack command contains disallowed control character",
+        ));
+    }
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return Err(IoError::new(
+            std::io::ErrorKind::InvalidInput,
+            "upload-pack command cannot be empty",
+        ));
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum QuoteState {
+        Unquoted,
+        Single,
+        Double,
+    }
+
+    struct RawToken {
+        value: String,
+        unquoted_eq: Option<usize>,
+    }
+
+    let mut tokens: Vec<RawToken> = Vec::new();
+    let mut state = QuoteState::Unquoted;
+    let mut current = String::new();
+    let mut in_token = false;
+    let mut saw_quote_or_escape = false;
+    let mut unquoted_eq: Option<usize> = None;
+
+    let mut chars = trimmed.chars();
+    while let Some(ch) = chars.next() {
+        match state {
+            QuoteState::Unquoted => match ch {
+                ' ' | '\t' => {
+                    if in_token {
+                        tokens.push(RawToken {
+                            value: std::mem::take(&mut current),
+                            unquoted_eq,
+                        });
+                        in_token = false;
+                        saw_quote_or_escape = false;
+                        unquoted_eq = None;
+                    }
+                }
+                '\'' => {
+                    in_token = true;
+                    saw_quote_or_escape = true;
+                    state = QuoteState::Single;
+                }
+                '"' => {
+                    in_token = true;
+                    saw_quote_or_escape = true;
+                    state = QuoteState::Double;
+                }
+                '\\' => {
+                    let Some(escaped) = chars.next() else {
+                        return Err(IoError::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "upload-pack command has an unterminated escape sequence",
+                        ));
+                    };
+                    in_token = true;
+                    saw_quote_or_escape = true;
+                    current.push(escaped);
+                }
+                ';' | '|' | '&' | '$' | '`' | '(' | ')' | '<' | '>' => {
+                    return Err(IoError::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!(
+                            "upload-pack command contains disallowed shell metacharacter '{ch}'"
+                        ),
+                    ));
+                }
+                other => {
+                    if other == '=' && !saw_quote_or_escape && unquoted_eq.is_none() {
+                        unquoted_eq = Some(current.len());
+                    }
+                    in_token = true;
+                    current.push(other);
+                }
+            },
+            QuoteState::Single => {
+                if ch == '\'' {
+                    state = QuoteState::Unquoted;
+                } else {
+                    current.push(ch);
+                }
+            }
+            QuoteState::Double => match ch {
+                '"' => {
+                    state = QuoteState::Unquoted;
+                }
+                '$' | '`' => {
+                    return Err(IoError::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!(
+                            "upload-pack command contains disallowed shell expansion character '{ch}' inside double quotes"
+                        ),
+                    ));
+                }
+                '\\' => {
+                    let Some(next) = chars.next() else {
+                        return Err(IoError::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "upload-pack command has an unterminated escape sequence inside double quotes",
+                        ));
+                    };
+                    match next {
+                        '"' | '\\' => current.push(next),
+                        other => {
+                            current.push('\\');
+                            current.push(other);
+                        }
+                    }
+                }
+                other => current.push(other),
+            },
+        }
+    }
+
+    if state != QuoteState::Unquoted {
+        return Err(IoError::new(
+            std::io::ErrorKind::InvalidInput,
+            "upload-pack command has an unterminated quote",
+        ));
+    }
+    if in_token {
+        tokens.push(RawToken {
+            value: current,
+            unquoted_eq,
+        });
+    }
+
+    let mut iter = tokens.into_iter().peekable();
+    let mut envs = Vec::new();
+    while let Some(tok) = iter.peek() {
+        if let Some(eq_idx) = tok.unquoted_eq
+            && is_valid_posix_env_name(&tok.value[..eq_idx])
+        {
+            let tok = iter.next().ok_or_else(|| {
+                IoError::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "upload-pack command is missing an executable",
+                )
+            })?;
+            let key = tok.value[..eq_idx].to_string();
+            let val = tok.value[eq_idx + 1..].to_string();
+            envs.push((key, val));
+        } else {
+            break;
+        }
+    }
+
+    let Some(program_tok) = iter.next() else {
+        return Err(IoError::new(
+            std::io::ErrorKind::InvalidInput,
+            "upload-pack command is missing an executable",
+        ));
+    };
+    if program_tok.value.is_empty() {
+        return Err(IoError::new(
+            std::io::ErrorKind::InvalidInput,
+            "upload-pack command executable cannot be empty",
+        ));
+    }
+    let args = iter.map(|t| t.value).collect();
+    Ok(ParsedUploadPackCommand {
+        envs,
+        program: program_tok.value,
+        args,
+    })
+}
+
+async fn spawn_custom_upload_pack(
+    upload_pack: &str,
+    repo_path: &Path,
+) -> Result<tokio::process::Child, IoError> {
+    let parsed = parse_upload_pack_command(upload_pack)?;
+    let mut cmd = tokio::process::Command::new(parsed.program);
+    cmd.envs(parsed.envs).args(parsed.args).arg(repo_path);
+
+    // Force v0 negotiation so custom upload-pack executables match `parse_discovered_references`.
+    cmd.env_remove("GIT_PROTOCOL");
+    cmd.stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+
+    let mut attempts = 0u8;
+    loop {
+        match cmd.spawn() {
+            Ok(child) => return Ok(child),
+            Err(err) if err.kind() == std::io::ErrorKind::ExecutableFileBusy && attempts < 10 => {
+                attempts += 1;
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+async fn read_local_upload_pack_advertisement<R: tokio::io::AsyncRead + Unpin>(
+    stdout: &mut R,
+) -> Result<Bytes, IoError> {
+    use tokio::io::AsyncReadExt as _;
+
+    let mut buf = BytesMut::new();
+    loop {
+        let mut len_buf = [0u8; 4];
+        let header_res = tokio::time::timeout(LOCAL_UPLOAD_PACK_TIMEOUT, async {
+            let mut received = 0usize;
+            while received < 4 {
+                let n = stdout.read(&mut len_buf[received..]).await?;
+                if n == 0 {
+                    return if received == 0 && buf.is_empty() {
+                        Err(IoError::new(
+                            std::io::ErrorKind::UnexpectedEof,
+                            "upload-pack closed stdout before sending advertisement",
+                        ))
+                    } else if received == 0 {
+                        Ok(false)
+                    } else {
+                        Err(IoError::new(
+                            std::io::ErrorKind::UnexpectedEof,
+                            "truncated pkt-line header from upload-pack",
+                        ))
+                    };
+                }
+                received += n;
+            }
+            Ok(true)
+        })
+        .await
+        .map_err(|_| {
+            IoError::new(
+                std::io::ErrorKind::TimedOut,
+                "timed out waiting for upload-pack advertisement",
+            )
+        })??;
+
+        if !header_res {
+            break;
+        }
+        let len_str = std::str::from_utf8(&len_buf).map_err(|_| {
+            IoError::new(
+                std::io::ErrorKind::InvalidData,
+                "invalid non-UTF-8 pkt-line length from upload-pack",
+            )
+        })?;
+        let pkt_len = usize::from_str_radix(len_str, 16).map_err(|_| {
+            IoError::new(
+                std::io::ErrorKind::InvalidData,
+                format!("invalid pkt-line length '{len_str}' from upload-pack"),
+            )
+        })?;
+        if pkt_len == 0 {
+            buf.extend_from_slice(&len_buf);
+            break;
+        }
+        if !(4..=65520).contains(&pkt_len) {
+            return Err(IoError::new(
+                std::io::ErrorKind::InvalidData,
+                format!("pkt-line length {pkt_len} out of protocol bounds"),
+            ));
+        }
+        if buf.len().saturating_add(pkt_len) > MAX_LOCAL_UPLOAD_PACK_ADVERTISEMENT_BYTES {
+            return Err(IoError::new(
+                std::io::ErrorKind::InvalidData,
+                "upload-pack advertisement exceeds 16 MiB safety limit",
+            ));
+        }
+        buf.extend_from_slice(&len_buf);
+        let payload_len = pkt_len - 4;
+        if payload_len > 0 {
+            let mut payload = vec![0u8; payload_len];
+            tokio::time::timeout(LOCAL_UPLOAD_PACK_TIMEOUT, stdout.read_exact(&mut payload))
+                .await
+                .map_err(|_| {
+                    IoError::new(
+                        std::io::ErrorKind::TimedOut,
+                        "timed out reading upload-pack advertisement payload",
+                    )
+                })??;
+            buf.extend_from_slice(&payload);
+        }
+    }
+    Ok(buf.freeze())
+}
+
+fn format_upload_pack_failure(
+    upload_pack: &str,
+    status: Option<std::process::ExitStatus>,
+    stderr_text: &str,
+    err: &IoError,
+) -> String {
+    let status_part = match status {
+        Some(exit) => format!(" ({exit})"),
+        None => String::new(),
+    };
+    if stderr_text.is_empty() {
+        format!("custom upload-pack '{upload_pack}' failed{status_part}: {err}")
+    } else {
+        format!("custom upload-pack '{upload_pack}' failed{status_part}: {stderr_text}")
     }
 }
 
@@ -940,7 +2045,7 @@ fn read_git_repo_refs(repo_path: &Path) -> std::io::Result<Vec<DiscRef>> {
     // Advertise the peeled commit of every annotated tag as `<ref>^{}`, like
     // `git-upload-pack`. Always dereference the *advertised* tag object through
     // the (strictly local) object store, so loose/packed shadowing is correct.
-    let storage = ClientStorage::try_init_local(repo_path.join("objects"))?;
+    let storage = ClientStorage::init_local_existing_with_alternates(repo_path.join("objects"));
     let tag_refs: Vec<(String, String)> = out
         .iter()
         .filter(|r| r._ref.starts_with("refs/tags/"))
@@ -1010,6 +2115,39 @@ fn git_repo_head_symref(repo_path: &Path) -> Option<String> {
     Some(format!("symref=HEAD:{target}"))
 }
 
+/// Read `receive.certNonceSeed` from a foreign Git repository's `config` file.
+pub(crate) fn read_git_repo_receive_cert_nonce_seed(repo_path: &Path) -> Option<String> {
+    let config_path = if repo_path.join("config").is_file() {
+        repo_path.join("config")
+    } else {
+        repo_path.join(".git").join("config")
+    };
+    let contents = fs::read_to_string(config_path).ok()?;
+    let mut in_receive = false;
+    let mut result = None;
+    for raw_line in contents.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            let section = line[1..line.len() - 1].trim();
+            in_receive = section.eq_ignore_ascii_case("receive");
+            continue;
+        }
+        if in_receive
+            && let Some((k, v)) = line.split_once('=')
+            && k.trim().eq_ignore_ascii_case("certnonceseed")
+        {
+            let val = v.trim().trim_matches('"').to_string();
+            if !val.is_empty() {
+                result = Some(val);
+            }
+        }
+    }
+    result
+}
+
 /// Recursively collect loose refs under `dir` into `out`, keyed by their full
 /// `refs/…` name.
 fn collect_loose_refs(
@@ -1038,113 +2176,521 @@ fn collect_loose_refs(
     Ok(())
 }
 
-/// Walk a foreign Git repository's object store and collect every object the
-/// client needs: the wanted commits and their ancestors (minus `have`, bounded
-/// by `depth`), every tree and blob they reference, and any annotated tag
-/// objects (peeled to their target commit). Reads exclusively from `storage`
-/// (the foreign `.git/objects`), never the current Libra repository.
+/// Bounded channel capacity between the OID spool decoder and `PackEncoder`
+/// (≤ 1 000 per IG-05 / M-MEM R2).
+const GIT_REPO_STREAM_CHANNEL_CAPACITY: usize =
+    crate::internal::pack_writer::STREAM_CHANNEL_CAPACITY;
+
+/// Number of `(ObjectHash, ObjectType)` records read from the OID spool per
+/// batch before decoding and feeding into the bounded channel.
+const GIT_REPO_DECODE_BATCH_SIZE: usize = 64;
+
+/// Maximum sideband channel-1 payload size per pkt-line frame (≤ 65 500 B).
+const SIDEBAND_CHUNK_SIZE: usize = 65_500;
+
+fn encode_object_type_tag(obj_type: ObjectType) -> Result<u8, IoError> {
+    match obj_type {
+        ObjectType::Commit => Ok(1),
+        ObjectType::Tree => Ok(2),
+        ObjectType::Blob => Ok(3),
+        ObjectType::Tag => Ok(4),
+        other => Err(IoError::other(format!(
+            "cannot spool object of unsupported type {other:?}"
+        ))),
+    }
+}
+
+fn decode_object_type_tag(tag: u8) -> Result<ObjectType, IoError> {
+    match tag {
+        1 => Ok(ObjectType::Commit),
+        2 => Ok(ObjectType::Tree),
+        3 => Ok(ObjectType::Blob),
+        4 => Ok(ObjectType::Tag),
+        other => Err(IoError::other(format!(
+            "corrupt OID spool record type tag {other}"
+        ))),
+    }
+}
+
+/// Temporary on-disk spool of `(ObjectHash, ObjectType)` records written during
+/// GitRepo object discovery so we count `total_objects` in O(1) memory without
+/// holding full `Vec<(ObjectHash, ObjectType)>` or `Vec<Entry>`.
+///
+/// Field ordering guarantees `writer` closes before `temp_path` unlinks on drop.
+struct OidSpoolWriter {
+    writer: BufWriter<fs::File>,
+    temp_path: tempfile::TempPath,
+    hash_kind: HashKind,
+    total_objects: usize,
+}
+
+impl OidSpoolWriter {
+    fn new(hash_kind: HashKind, #[cfg(test)] repo_path: &Path) -> Result<Self, IoError> {
+        let tmp = tempfile::Builder::new()
+            .prefix("libra-git-oids-")
+            .tempfile()?;
+        let (file, temp_path) = tmp.into_parts();
+        #[cfg(test)]
+        if let Some(probe) = test_support::active_residency_probe(repo_path) {
+            probe.record_spool_path(temp_path.to_path_buf());
+        }
+        Ok(Self {
+            writer: BufWriter::with_capacity(64 * 1024, file),
+            temp_path,
+            hash_kind,
+            total_objects: 0,
+        })
+    }
+
+    fn push(&mut self, oid: ObjectHash, obj_type: ObjectType) -> Result<(), IoError> {
+        let tag = encode_object_type_tag(obj_type)?;
+        let raw = oid.as_ref();
+        if raw.len() != self.hash_kind.size() {
+            return Err(IoError::other(format!(
+                "object id {oid} length {} does not match expected hash length {}",
+                raw.len(),
+                self.hash_kind.size()
+            )));
+        }
+        self.writer.write_all(&[tag])?;
+        self.writer.write_all(raw)?;
+        self.total_objects += 1;
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<OidSpool, IoError> {
+        self.writer.flush()?;
+        drop(self.writer);
+        Ok(OidSpool {
+            temp_path: self.temp_path,
+            hash_kind: self.hash_kind,
+            total_objects: self.total_objects,
+        })
+    }
+}
+
+/// Finalized temporary OID spool file; automatically unlinked on drop.
+struct OidSpool {
+    temp_path: tempfile::TempPath,
+    hash_kind: HashKind,
+    total_objects: usize,
+}
+
+impl OidSpool {
+    fn total_objects(&self) -> usize {
+        self.total_objects
+    }
+
+    fn open_reader(self) -> Result<OidSpoolReader, IoError> {
+        let file = fs::File::open(&self.temp_path)?;
+        Ok(OidSpoolReader {
+            reader: BufReader::with_capacity(64 * 1024, file),
+            _temp_path: self.temp_path,
+            hash_kind: self.hash_kind,
+            remaining: self.total_objects,
+        })
+    }
+}
+
+/// Streaming sequential reader over [`OidSpool`].
+///
+/// Field ordering ensures `reader` closes before `_temp_path` unlinks on drop.
+struct OidSpoolReader {
+    reader: BufReader<fs::File>,
+    _temp_path: tempfile::TempPath,
+    hash_kind: HashKind,
+    remaining: usize,
+}
+
+impl OidSpoolReader {
+    fn read_batch(
+        &mut self,
+        max_batch: usize,
+        out: &mut Vec<(ObjectHash, ObjectType)>,
+    ) -> Result<usize, IoError> {
+        out.clear();
+        let count = self.remaining.min(max_batch);
+        let hash_len = self.hash_kind.size();
+        let mut record = [0_u8; 33]; // 1-byte type tag + up to 32-byte hash
+        let record_slice = &mut record[..1 + hash_len];
+        for _ in 0..count {
+            self.reader.read_exact(record_slice)?;
+            let obj_type = decode_object_type_tag(record_slice[0])?;
+            let oid = ObjectHash::from_bytes_for_kind(self.hash_kind, &record_slice[1..])
+                .map_err(|error| IoError::other(format!("corrupt OID spool hash: {error}")))?;
+            out.push((oid, obj_type));
+            self.remaining -= 1;
+        }
+        Ok(count)
+    }
+}
+
+/// Walk a foreign Git repository's object store and spool every reachable
+/// `(ObjectHash, ObjectType)` the client needs into a temporary file: the
+/// wanted commits and their ancestors (minus `have`, bounded by `depth`),
+/// every tree and blob they reference (respecting `filter`), and any annotated
+/// tag objects (peeled to their target commit). Reads exclusively from
+/// `storage` (the foreign `.git/objects`), never the current Libra repository.
 ///
 /// Depth uses ADR-CL-02: shortest distance from any want, then one boundary
 /// pass after the union. A commit is a shallow boundary when at least one
 /// parent was not sent, or when a root sits exactly on the depth cutoff.
-fn collect_git_repo_entries(
+#[allow(clippy::too_many_arguments)]
+fn collect_git_repo_object_spool(
     storage: &ClientStorage,
     repo_path: &Path,
     want: &[String],
     have: &[String],
+    client_shallow: &[String],
     depth: Option<usize>,
-) -> Result<(Vec<Entry>, Vec<String>), GitError> {
+    unshallow: bool,
+    filter: Option<&ObjectFilter>,
+    hash_kind: HashKind,
+) -> Result<(OidSpool, Vec<String>, Vec<String>), GitError> {
     let have_set: HashSet<String> = have.iter().cloned().collect();
-    let mut seen: HashSet<String> = have_set.clone();
-    let mut entries: Vec<Entry> = Vec::new();
+    let mut seen: HashSet<ObjectHash> = have
+        .iter()
+        .filter_map(|hex| crate::internal::object_format::parse_hex_for_kind(hash_kind, hex).ok())
+        .collect();
+    let mut spool = OidSpoolWriter::new(
+        hash_kind,
+        #[cfg(test)]
+        repo_path,
+    )?;
     let mut commit_seeds: Vec<ObjectHash> = Vec::new();
 
-    // Resolve each want; peel annotated tags (emitting each tag object) down to
-    // the commit they target.
+    // Resolve each want:
+    // - Blob and tree wants (e.g. promisor lazy fetches) are spooled verbatim
+    //   instead of being walked as commits, mirroring `RepoType::LibraRepo`.
+    // - Annotated tags are peeled down to the commit they target (spooling each
+    //   tag object along the way).
+    // - Commits (and other wants) seed the commit graph walk.
     for spec in want {
-        let Ok(oid) = crate::internal::object_format::parse_repo_oid(spec) else {
+        let Ok(oid) = crate::internal::object_format::parse_hex_for_kind(hash_kind, spec) else {
             continue;
         };
-        if matches!(storage.get_object_type(&oid), Ok(ObjectType::Tag)) {
-            let mut current = oid;
-            for _ in 0..32 {
-                if !seen.insert(current.to_string()) {
-                    break;
-                }
-                let tag = Tag::from_bytes(&storage.get(&current)?, current)?;
-                let target = tag.object_hash;
-                entries.push(Entry::from(tag));
-                match storage.get_object_type(&target) {
-                    Ok(ObjectType::Tag) => current = target,
-                    Ok(ObjectType::Commit) => {
-                        commit_seeds.push(target);
-                        break;
-                    }
-                    _ => break,
+        match storage.get_object_type(&oid) {
+            Ok(obj_type @ (ObjectType::Blob | ObjectType::Tree)) => {
+                if seen.insert(oid) {
+                    spool.push(oid, obj_type)?;
                 }
             }
-        } else {
-            commit_seeds.push(oid);
+            Ok(ObjectType::Tag) => {
+                let mut current = oid;
+                for _ in 0..32 {
+                    if !seen.insert(current) {
+                        break;
+                    }
+                    let tag = Tag::from_bytes(&storage.get(&current)?, current)?;
+                    let target = tag.object_hash;
+                    spool.push(current, ObjectType::Tag)?;
+                    match storage.get_object_type(&target) {
+                        Ok(ObjectType::Tag) => current = target,
+                        Ok(ObjectType::Commit) => {
+                            commit_seeds.push(target);
+                            break;
+                        }
+                        _ => break,
+                    }
+                }
+            }
+            _ => {
+                commit_seeds.push(oid);
+            }
         }
     }
 
     let source_shallow = load_git_repo_shallow(repo_path)?;
-    let (included, distances, graphs) =
-        walk_git_commits_for_depth(storage, &commit_seeds, &have_set, depth, &source_shallow)?;
+    let bypass_have_for_shallow = unshallow || (depth.is_some() && !client_shallow.is_empty());
+    let walk_have_set = if bypass_have_for_shallow {
+        HashSet::new()
+    } else {
+        have_set.clone()
+    };
+    let (included, distances, graphs) = walk_git_commits_for_depth(
+        storage,
+        &commit_seeds,
+        &walk_have_set,
+        depth,
+        &source_shallow,
+    )?;
 
+    let exempt_commits: HashSet<ObjectHash> = commit_seeds.iter().copied().collect();
     let mut tree_roots: Vec<ObjectHash> = Vec::new();
     let mut included_oids: Vec<ObjectHash> = included.iter().copied().collect();
     included_oids.sort_by_key(ToString::to_string);
     for oid in &included_oids {
-        seen.insert(oid.to_string());
-    }
-    for oid in &included_oids {
+        if !seen.insert(*oid) {
+            continue;
+        }
         let graph = graphs.get(oid).ok_or_else(|| {
             GitError::CustomError(format!("internal walk missed included commit {oid}"))
         })?;
         tree_roots.push(graph.tree_id);
-        let commit = Commit::from_bytes(&storage.get(oid)?, *oid)?;
-        entries.push(Entry::from(commit));
+        if exempt_commits.contains(oid) || filter.is_none_or(|f| f.allows_commit()) {
+            spool.push(*oid, ObjectType::Commit)?;
+        }
     }
 
     let shallow = shallow_boundaries_for_depth(
         &included,
         &distances,
         &graphs,
-        &have_set,
+        &walk_have_set,
         depth,
         &source_shallow,
     );
+    let unshallow_out = compute_unshallow_boundaries(
+        client_shallow,
+        &shallow,
+        &included,
+        depth,
+        unshallow,
+        hash_kind,
+    );
+    drop(included_oids);
+    drop(included);
+    drop(distances);
+    drop(graphs);
 
-    // Every tree and blob reachable from the collected commits.
-    let mut tree_queue: VecDeque<ObjectHash> = tree_roots.into_iter().collect();
-    while let Some(tree_oid) = tree_queue.pop_front() {
-        if !seen.insert(tree_oid.to_string()) {
-            continue;
+    // Every tree and blob reachable from the collected commits (filtered during
+    // traversal so dropped objects are neither spooled nor decoded).
+    match filter {
+        None => {
+            let mut tree_queue: VecDeque<ObjectHash> = tree_roots.into_iter().collect();
+            while let Some(tree_oid) = tree_queue.pop_front() {
+                if !seen.insert(tree_oid) {
+                    continue;
+                }
+                let tree = Tree::from_bytes(&storage.get(&tree_oid)?, tree_oid)?;
+                for item in &tree.tree_items {
+                    match item.mode {
+                        TreeItemMode::Tree => tree_queue.push_back(item.id),
+                        // A gitlink points at a commit in another repository.
+                        TreeItemMode::Commit => {}
+                        _ => {
+                            if seen.insert(item.id) {
+                                spool.push(item.id, ObjectType::Blob)?;
+                            }
+                        }
+                    }
+                }
+                spool.push(tree_oid, ObjectType::Tree)?;
+            }
         }
-        let tree = Tree::from_bytes(&storage.get(&tree_oid)?, tree_oid)?;
-        for item in &tree.tree_items {
-            match item.mode {
-                TreeItemMode::Tree => tree_queue.push_back(item.id),
-                // A gitlink points at a commit in another repository.
-                TreeItemMode::Commit => {}
-                _ => {
-                    if seen.insert(item.id.to_string()) {
-                        let blob = Blob::from_bytes(&storage.get(&item.id)?, item.id)?;
-                        entries.push(Entry::from(blob));
+        Some(active_filter) => {
+            let walk_needed = active_filter.min_tree_depth_limit() != Some(0)
+                && (active_filter.may_keep_tree_at_or_below(0)
+                    || active_filter.may_keep_blob_at_or_below(1));
+            if walk_needed {
+                let track_paths = active_filter.has_sparse_oid();
+                let needs_size = active_filter.needs_blob_size();
+                let mut tree_queue: VecDeque<(ObjectHash, u32, String)> = tree_roots
+                    .into_iter()
+                    .map(|root| (root, 0, String::new()))
+                    .collect();
+                let mut best_depth: HashMap<(ObjectHash, String), u32> = HashMap::new();
+                while let Some((tree_oid, depth, prefix)) = tree_queue.pop_front() {
+                    let key_prefix = if track_paths {
+                        prefix.clone()
+                    } else {
+                        String::new()
+                    };
+                    if best_depth
+                        .get(&(tree_oid, key_prefix.clone()))
+                        .is_some_and(|&prev| prev <= depth)
+                    {
+                        continue;
+                    }
+                    best_depth.insert((tree_oid, key_prefix), depth);
+
+                    if active_filter.allows_tree_at_depth(depth) && seen.insert(tree_oid) {
+                        spool.push(tree_oid, ObjectType::Tree)?;
+                    }
+
+                    let child_depth = depth.saturating_add(1);
+                    if !active_filter.should_descend_to_depth(child_depth) {
+                        continue;
+                    }
+
+                    let tree = Tree::from_bytes(&storage.get(&tree_oid)?, tree_oid)?;
+                    for item in &tree.tree_items {
+                        match item.mode {
+                            TreeItemMode::Tree => {
+                                let child_prefix = if track_paths {
+                                    if prefix.is_empty() {
+                                        item.name.clone()
+                                    } else {
+                                        format!("{prefix}/{}", item.name)
+                                    }
+                                } else {
+                                    String::new()
+                                };
+                                tree_queue.push_back((item.id, child_depth, child_prefix));
+                            }
+                            // A gitlink points at a commit in another repository.
+                            TreeItemMode::Commit => {}
+                            _ => {
+                                if seen.contains(&item.id) {
+                                    continue;
+                                }
+                                let child_path = if track_paths {
+                                    if prefix.is_empty() {
+                                        item.name.clone()
+                                    } else {
+                                        format!("{prefix}/{}", item.name)
+                                    }
+                                } else {
+                                    String::new()
+                                };
+                                if !active_filter.may_allow_blob_at(child_depth, &child_path) {
+                                    continue;
+                                }
+                                let allowed = if needs_size {
+                                    let blob_size = storage.get(&item.id)?.len() as u64;
+                                    active_filter.allows_blob(child_depth, blob_size, &child_path)
+                                } else {
+                                    true
+                                };
+                                if allowed && seen.insert(item.id) {
+                                    spool.push(item.id, ObjectType::Blob)?;
+                                }
+                            }
+                        }
                     }
                 }
             }
         }
-        entries.push(Entry::from(tree));
     }
 
     // include-tag: like `git-upload-pack`, also send an annotated tag object
     // whose target commit is being sent, so the receiver can create
     // `refs/tags/<name>` for tags it auto-follows.
-    include_reachable_tags(storage, repo_path, &have_set, &mut seen, &mut entries)?;
+    if filter.is_none_or(|f| f.allows_tag()) {
+        include_reachable_tags_to_spool(
+            storage, repo_path, &have_set, &mut seen, &mut spool, hash_kind,
+        )?;
+    }
 
-    Ok((entries, shallow))
+    let spool = spool.finish()?;
+    Ok((spool, shallow, unshallow_out))
+}
+
+/// Decode one spooled object from `storage` into a pack [`Entry`].
+fn decode_spooled_object(
+    storage: &ClientStorage,
+    oid: ObjectHash,
+    obj_type: ObjectType,
+) -> Result<Entry, IoError> {
+    let data = storage
+        .get(&oid)
+        .map_err(|error| IoError::other(format!("failed to read object {oid}: {error}")))?;
+    Ok(Entry {
+        obj_type,
+        data,
+        hash: oid,
+        chain_len: 0,
+    })
+}
+
+/// Stream decoded entries from `spool` through a bounded channel into
+/// `pack_writer::encode_pack_stream`, and frame the encoded chunks directly
+/// onto a `FetchStream`.
+fn stream_git_repo_spool_to_fetch_response(
+    storage: ClientStorage,
+    spool: OidSpool,
+    shallow: Vec<String>,
+    unshallow: Vec<String>,
+    hash_kind: HashKind,
+    #[cfg(test)] repo_path: &Path,
+) -> Result<FetchStream, IoError> {
+    let total_objects = spool.total_objects();
+    let (entry_tx, entry_rx) =
+        tokio::sync::mpsc::channel::<Result<Entry, IoError>>(GIT_REPO_STREAM_CHANNEL_CAPACITY);
+
+    #[cfg(test)]
+    let probe = test_support::active_residency_probe(repo_path);
+
+    #[cfg(test)]
+    let encoder_entry_rx = if let Some(probe) = probe.clone() {
+        let (tap_tx, tap_rx) = tokio::sync::mpsc::channel::<Result<Entry, IoError>>(1);
+        let mut upstream = entry_rx;
+        tokio::spawn(async move {
+            while let Some(item) = upstream.recv().await {
+                let is_ok = item.is_ok();
+                if tap_tx.send(item).await.is_err() {
+                    if is_ok {
+                        probe.on_entry_consumed();
+                    }
+                    break;
+                }
+                if is_ok {
+                    probe.on_entry_consumed();
+                }
+            }
+        });
+        tap_rx
+    } else {
+        entry_rx
+    };
+    #[cfg(not(test))]
+    let encoder_entry_rx = entry_rx;
+
+    let pack_rx = crate::internal::pack_writer::encode_pack_stream(
+        encoder_entry_rx,
+        total_objects,
+        hash_kind,
+        0,
+    );
+
+    if total_objects == 0 {
+        drop(spool);
+        drop(entry_tx);
+    } else {
+        let mut reader = spool.open_reader()?;
+        tokio::task::spawn_blocking(move || {
+            let mut batch: Vec<(ObjectHash, ObjectType)> =
+                Vec::with_capacity(GIT_REPO_DECODE_BATCH_SIZE);
+            loop {
+                let read = match reader.read_batch(GIT_REPO_DECODE_BATCH_SIZE, &mut batch) {
+                    Ok(count) => count,
+                    Err(error) => {
+                        let _ = entry_tx.blocking_send(Err(error));
+                        break;
+                    }
+                };
+                if read == 0 {
+                    break;
+                }
+                for (oid, obj_type) in batch.drain(..) {
+                    match decode_spooled_object(&storage, oid, obj_type) {
+                        Ok(entry) => {
+                            #[cfg(test)]
+                            if let Some(probe) = &probe {
+                                probe.on_entry_decoded();
+                            }
+                            if entry_tx.blocking_send(Ok(entry)).is_err() {
+                                #[cfg(test)]
+                                if let Some(probe) = &probe {
+                                    probe.on_entry_consumed();
+                                }
+                                return;
+                            }
+                        }
+                        Err(error) => {
+                            let _ = entry_tx.blocking_send(Err(error));
+                            return;
+                        }
+                    }
+                }
+            }
+            // `reader` drops here, closing and deleting the temporary OID spool file.
+        });
+    }
+
+    Ok(frame_pack_stream_to_fetch_response(
+        pack_rx, shallow, unshallow,
+    ))
 }
 
 /// Graph facts needed after the shortest-distance walk.
@@ -1261,13 +2807,43 @@ fn shallow_boundaries_for_depth(
     shallow
 }
 
+/// Compute `unshallow <oid>` updates for client shallow boundaries that are no
+/// longer shallow after a deepen (`--depth`) or `--unshallow` walk.
+fn compute_unshallow_boundaries(
+    client_shallow: &[String],
+    new_shallow: &[String],
+    included: &HashSet<ObjectHash>,
+    depth: Option<usize>,
+    unshallow: bool,
+    hash_kind: HashKind,
+) -> Vec<String> {
+    if client_shallow.is_empty() || (!unshallow && depth.is_none()) {
+        return Vec::new();
+    }
+    let new_shallow_set: HashSet<&str> = new_shallow.iter().map(String::as_str).collect();
+    let mut out: Vec<String> = client_shallow
+        .iter()
+        .filter(|old| {
+            !new_shallow_set.contains(old.as_str())
+                && (unshallow
+                    || crate::internal::object_format::parse_hex_for_kind(hash_kind, old)
+                        .is_ok_and(|oid| included.contains(&oid)))
+        })
+        .cloned()
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
 /// Add annotated tag objects whose peeled target is in the just-sent set.
-fn include_reachable_tags(
+fn include_reachable_tags_to_spool(
     storage: &ClientStorage,
     repo_path: &Path,
     have_set: &HashSet<String>,
-    seen: &mut HashSet<String>,
-    entries: &mut Vec<Entry>,
+    seen: &mut HashSet<ObjectHash>,
+    spool: &mut OidSpoolWriter,
+    hash_kind: HashKind,
 ) -> Result<(), GitError> {
     let Ok(refs) = read_git_repo_refs(repo_path) else {
         return Ok(());
@@ -1289,52 +2865,27 @@ fn include_reachable_tags(
         let Some(target) = peeled.get(&r._ref) else {
             continue; // lightweight tag: no tag object to send
         };
+        let Ok(target_oid) = crate::internal::object_format::parse_hex_for_kind(hash_kind, target)
+        else {
+            continue;
+        };
+        let Ok(tag_oid) = crate::internal::object_format::parse_hex_for_kind(hash_kind, &r._hash)
+        else {
+            continue;
+        };
         // Send only when the target was just packed (not merely already had) and
         // the tag object itself has not been sent yet.
-        if !seen.contains(target) || have_set.contains(target) || seen.contains(&r._hash) {
+        if !seen.contains(&target_oid) || have_set.contains(target) || seen.contains(&tag_oid) {
             continue;
         }
-        if let Ok(oid) = crate::internal::object_format::parse_repo_oid(&r._hash)
-            && matches!(storage.get_object_type(&oid), Ok(ObjectType::Tag))
-        {
-            let tag = Tag::from_bytes(&storage.get(&oid)?, oid)?;
-            seen.insert(r._hash.clone());
-            entries.push(Entry::from(tag));
+        if matches!(storage.get_object_type(&tag_oid), Ok(ObjectType::Tag)) {
+            // Validate tag object parses cleanly before spooling.
+            let _ = Tag::from_bytes(&storage.get(&tag_oid)?, tag_oid)?;
+            seen.insert(tag_oid);
+            spool.push(tag_oid, ObjectType::Tag)?;
         }
     }
     Ok(())
-}
-
-/// Encode `entries` into a v2 pack and wrap it in the upload-pack wire response
-/// (`NAK`, then the pack over sideband-64k channel 1 with channel-2 progress,
-/// then a flush). Shared by the Libra-native and foreign-Git fetch paths.
-/// A valid empty v2 pack: the 12-byte header followed by its trailer hashed in
-/// the repository's hash kind. Sent when an up-to-date fetch has nothing to give.
-fn empty_pack_bytes(hash_kind: HashKind) -> Vec<u8> {
-    let mut pack = Vec::with_capacity(32);
-    pack.extend_from_slice(b"PACK");
-    pack.extend_from_slice(&2u32.to_be_bytes());
-    pack.extend_from_slice(&0u32.to_be_bytes());
-    match hash_kind {
-        HashKind::Sha1 => {
-            use sha1::Digest;
-            let mut hasher = sha1::Sha1::new();
-            hasher.update(&pack);
-            pack.extend_from_slice(&hasher.finalize());
-        }
-        HashKind::Sha256 => {
-            use sha2::Digest;
-            let mut hasher = sha2::Sha256::new();
-            hasher.update(&pack);
-            pack.extend_from_slice(&hasher.finalize());
-        }
-        HashKind::Blake3 => {
-            let mut hasher = git_internal::utils::HashAlgorithm::new_for_kind(HashKind::Blake3);
-            hasher.update(&pack);
-            pack.extend_from_slice(hasher.finalize_object_hash().as_ref());
-        }
-    }
-    pack
 }
 
 /// Build the pack entry for a blob or tree want, if `oid` is one.
@@ -1358,172 +2909,292 @@ fn direct_object_entry(oid: &ObjectHash) -> Option<Entry> {
     }
 }
 
-/// Match one sparse-rule line against a repository path.
-///
-/// `/x` is anchored at the root (the file itself or everything under `x/`);
-/// an unanchored rule matches any path whose trailing components match.
-fn sparse_rule_matches(rule: &str, path: &str) -> bool {
-    let rule = rule.trim();
-    if rule.is_empty() || rule.starts_with('#') || rule.starts_with('!') {
-        return false;
-    }
-    if let Some(anchored) = rule.strip_prefix('/') {
-        let anchored = anchored.trim_end_matches('/');
-        return path == anchored || path.starts_with(&format!("{anchored}/"));
-    }
-    let rule = rule.trim_end_matches('/');
-    path == rule
-        || path.ends_with(&format!("/{rule}"))
-        || path.split('/').any(|component| component == rule)
-}
-
 /// Apply `filter` to a pack's object list.
 ///
-/// Tree-depth filtering depends on the commit set, so the surviving root trees
-/// are computed from the commit entries carried by the same pack.
-fn apply_object_filter(entries: Vec<Entry>, filter: ObjectFilter) -> Vec<Entry> {
-    match filter {
-        ObjectFilter::BlobNone => entries
-            .into_iter()
-            .filter(|entry| filter.keeps(entry.obj_type))
-            .collect(),
-        ObjectFilter::SparseOid { rules, .. } => {
-            let mut roots = std::collections::HashSet::new();
-            let mut trees = std::collections::HashMap::new();
-            for entry in &entries {
-                match entry.obj_type {
-                    ObjectType::Commit => {
-                        if let Ok(commit) = Commit::from_bytes(&entry.data, entry.hash) {
-                            roots.insert(commit.tree_id);
-                        }
-                    }
-                    ObjectType::Tree => {
-                        if let Ok(tree) = Tree::from_bytes(&entry.data, entry.hash) {
-                            trees.insert(entry.hash, tree);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            let mut keep = std::collections::HashSet::new();
-            let mut pending: Vec<(ObjectHash, String)> = roots
-                .into_iter()
-                .map(|root| (root, String::new()))
-                .collect();
-            while let Some((tree_id, prefix)) = pending.pop() {
-                let Some(tree) = trees.get(&tree_id) else {
-                    continue;
-                };
-                for item in &tree.tree_items {
-                    let path = if prefix.is_empty() {
-                        item.name.clone()
-                    } else {
-                        format!("{prefix}/{}", item.name)
-                    };
-                    if matches!(item.mode, TreeItemMode::Tree) {
-                        pending.push((item.id, path));
-                    } else if matches!(item.mode, TreeItemMode::Blob)
-                        && rules.iter().any(|rule| sparse_rule_matches(rule, &path))
-                    {
-                        keep.insert(item.id);
+/// Explicitly wanted tip objects (`exempt_oids`: direct wants, wanted tags, and
+/// wanted commit tips) remain exempt from filtering so refs stay valid, while
+/// all reachable trees, blobs, and ancestor objects are evaluated against all
+/// constituent filters (depth, size, object type, sparse rules, and `combine:`).
+fn apply_object_filter(
+    entries: Vec<Entry>,
+    filter: ObjectFilter,
+    exempt_oids: &HashSet<ObjectHash>,
+) -> Vec<Entry> {
+    let walk_needed = filter.min_tree_depth_limit() != Some(0)
+        && (filter.may_keep_tree_at_or_below(0) || filter.may_keep_blob_at_or_below(1));
+
+    let mut kept_trees: HashSet<ObjectHash> = HashSet::new();
+    let mut kept_blobs: HashSet<ObjectHash> = HashSet::new();
+
+    if walk_needed {
+        let mut roots: Vec<ObjectHash> = Vec::new();
+        let mut trees: HashMap<ObjectHash, Tree> = HashMap::new();
+        let mut blob_sizes: HashMap<ObjectHash, u64> = HashMap::new();
+        for entry in &entries {
+            match entry.obj_type {
+                ObjectType::Commit => {
+                    if let Ok(commit) = Commit::from_bytes(&entry.data, entry.hash) {
+                        roots.push(commit.tree_id);
                     }
                 }
+                ObjectType::Tree => {
+                    if let Ok(tree) = Tree::from_bytes(&entry.data, entry.hash) {
+                        trees.insert(entry.hash, tree);
+                    }
+                }
+                ObjectType::Blob => {
+                    blob_sizes.insert(entry.hash, entry.data.len() as u64);
+                }
+                _ => {}
             }
-            entries
-                .into_iter()
-                .filter(|entry| match entry.obj_type {
-                    ObjectType::Blob => keep.contains(&entry.hash),
-                    _ => true,
-                })
-                .collect()
         }
-        ObjectFilter::BlobNoneTreeDepth1 => {
-            let mut roots = std::collections::HashSet::new();
-            for entry in &entries {
-                if entry.obj_type == ObjectType::Commit
-                    && let Ok(commit) = Commit::from_bytes(&entry.data, entry.hash)
-                {
-                    roots.insert(commit.tree_id);
+
+        let track_paths = filter.has_sparse_oid();
+        let mut queue: VecDeque<(ObjectHash, u32, String)> = roots
+            .into_iter()
+            .map(|root| (root, 0, String::new()))
+            .collect();
+        let mut best_depth: HashMap<(ObjectHash, String), u32> = HashMap::new();
+
+        while let Some((tree_oid, depth, prefix)) = queue.pop_front() {
+            let key_prefix = if track_paths {
+                prefix.clone()
+            } else {
+                String::new()
+            };
+            if best_depth
+                .get(&(tree_oid, key_prefix.clone()))
+                .is_some_and(|&prev| prev <= depth)
+            {
+                continue;
+            }
+            best_depth.insert((tree_oid, key_prefix), depth);
+
+            if filter.allows_tree_at_depth(depth) {
+                kept_trees.insert(tree_oid);
+            }
+
+            let child_depth = depth.saturating_add(1);
+            if !filter.should_descend_to_depth(child_depth) {
+                continue;
+            }
+
+            let Some(tree) = trees.get(&tree_oid) else {
+                continue;
+            };
+            for item in &tree.tree_items {
+                match item.mode {
+                    TreeItemMode::Tree => {
+                        let child_prefix = if track_paths {
+                            if prefix.is_empty() {
+                                item.name.clone()
+                            } else {
+                                format!("{prefix}/{}", item.name)
+                            }
+                        } else {
+                            String::new()
+                        };
+                        queue.push_back((item.id, child_depth, child_prefix));
+                    }
+                    TreeItemMode::Commit => {}
+                    _ => {
+                        let child_path = if track_paths {
+                            if prefix.is_empty() {
+                                item.name.clone()
+                            } else {
+                                format!("{prefix}/{}", item.name)
+                            }
+                        } else {
+                            String::new()
+                        };
+                        if let Some(&size) = blob_sizes.get(&item.id)
+                            && filter.allows_blob(child_depth, size, &child_path)
+                        {
+                            kept_blobs.insert(item.id);
+                        }
+                    }
                 }
             }
-            entries
-                .into_iter()
-                .filter(|entry| match entry.obj_type {
-                    ObjectType::Blob => false,
-                    ObjectType::Tree => roots.contains(&entry.hash),
-                    _ => true,
-                })
-                .collect()
         }
     }
+
+    entries
+        .into_iter()
+        .filter(|entry| {
+            if exempt_oids.contains(&entry.hash) {
+                return true;
+            }
+            match entry.obj_type {
+                ObjectType::Commit => filter.allows_commit(),
+                ObjectType::Tag => filter.allows_tag(),
+                ObjectType::Tree => kept_trees.contains(&entry.hash),
+                ObjectType::Blob => kept_blobs.contains(&entry.hash),
+                _ => true,
+            }
+        })
+        .collect()
+}
+
+fn append_sideband_frame(out: &mut BytesMut, channel: u8, payload: &[u8]) {
+    let pkt_len = payload.len() + 5; // 4-byte hex length + 1-byte sideband channel + payload
+    let len_hex = format!("{pkt_len:04x}");
+    out.extend_from_slice(len_hex.as_bytes());
+    out.extend_from_slice(&[channel]);
+    out.extend_from_slice(payload);
+}
+
+fn build_response_preamble(shallow: &[String], unshallow: &[String]) -> Bytes {
+    let mut preamble = BytesMut::new();
+    // Shallow boundary section: `shallow <oid>` / `unshallow <oid>` pkt-lines,
+    // then a flush, before the NAK — so the receiver can persist the shallow metadata.
+    if !shallow.is_empty() || !unshallow.is_empty() {
+        for oid in shallow {
+            let line = format!("shallow {oid}\n");
+            let len_hex = format!("{:04x}", line.len() + 4);
+            preamble.extend_from_slice(len_hex.as_bytes());
+            preamble.extend_from_slice(line.as_bytes());
+        }
+        for oid in unshallow {
+            let line = format!("unshallow {oid}\n");
+            let len_hex = format!("{:04x}", line.len() + 4);
+            preamble.extend_from_slice(len_hex.as_bytes());
+            preamble.extend_from_slice(line.as_bytes());
+        }
+        preamble.extend_from_slice(b"0000");
+    }
+    let nak_line = "NAK\n";
+    let nak_len_hex = format!("{:04x}", nak_line.len() + 4);
+    preamble.extend_from_slice(nak_len_hex.as_bytes());
+    preamble.extend_from_slice(nak_line.as_bytes());
+    preamble.freeze()
+}
+
+struct PackResponseStreamState {
+    preamble: Option<Bytes>,
+    pack_rx: tokio::sync::mpsc::Receiver<Result<Bytes, IoError>>,
+    current_chunk: Bytes,
+    current_offset: usize,
+    pending: Vec<u8>,
+    header_magic: [u8; 4],
+    total_pack_bytes: u64,
+    finished: bool,
+}
+
+/// Frame a streaming pack byte channel into upload-pack pkt-line / sideband-1
+/// chunks (≤ 65 500 B each) yielded directly onto `FetchStream` without
+/// materializing full `pack_data` or `response_data` buffers.
+fn frame_pack_stream_to_fetch_response(
+    pack_rx: tokio::sync::mpsc::Receiver<Result<Bytes, IoError>>,
+    shallow: Vec<String>,
+    unshallow: Vec<String>,
+) -> FetchStream {
+    let state = PackResponseStreamState {
+        preamble: Some(build_response_preamble(&shallow, &unshallow)),
+        pack_rx,
+        current_chunk: Bytes::new(),
+        current_offset: 0,
+        pending: Vec::with_capacity(SIDEBAND_CHUNK_SIZE),
+        header_magic: [0_u8; 4],
+        total_pack_bytes: 0,
+        finished: false,
+    };
+
+    let response_stream = stream::unfold(state, |mut state| async move {
+        if let Some(preamble) = state.preamble.take() {
+            return Some((Ok(preamble), state));
+        }
+        if state.finished {
+            return None;
+        }
+
+        loop {
+            if state.current_offset < state.current_chunk.len() {
+                let remaining = &state.current_chunk[state.current_offset..];
+                let space = SIDEBAND_CHUNK_SIZE - state.pending.len();
+                let take = remaining.len().min(space);
+                let slice = &remaining[..take];
+
+                if state.total_pack_bytes < 4 {
+                    let already = state.total_pack_bytes as usize;
+                    let copy_len = (4 - already).min(slice.len());
+                    state.header_magic[already..already + copy_len]
+                        .copy_from_slice(&slice[..copy_len]);
+                }
+                state.total_pack_bytes += slice.len() as u64;
+                state.pending.extend_from_slice(slice);
+                state.current_offset += take;
+
+                if state.total_pack_bytes >= 4 && &state.header_magic != b"PACK" {
+                    state.finished = true;
+                    return Some((Err(IoError::other("Invalid pack signature")), state));
+                }
+
+                if state.pending.len() == SIDEBAND_CHUNK_SIZE {
+                    let mut frame = BytesMut::with_capacity(SIDEBAND_CHUNK_SIZE + 5);
+                    append_sideband_frame(&mut frame, 1, &state.pending);
+                    state.pending.clear();
+                    return Some((Ok(frame.freeze()), state));
+                }
+                continue;
+            }
+
+            match state.pack_rx.recv().await {
+                Some(Ok(bytes)) => {
+                    if !bytes.is_empty() {
+                        state.current_chunk = bytes;
+                        state.current_offset = 0;
+                    }
+                }
+                Some(Err(error)) => {
+                    state.finished = true;
+                    return Some((Err(error), state));
+                }
+                None => {
+                    state.finished = true;
+                    if state.total_pack_bytes < 12 || &state.header_magic != b"PACK" {
+                        return Some((Err(IoError::other("Invalid pack signature")), state));
+                    }
+                    let mut final_frame = BytesMut::with_capacity(state.pending.len() + 9);
+                    if !state.pending.is_empty() {
+                        append_sideband_frame(&mut final_frame, 1, &state.pending);
+                        state.pending.clear();
+                    }
+                    final_frame.extend_from_slice(b"0000");
+                    return Some((Ok(final_frame.freeze()), state));
+                }
+            }
+        }
+    });
+
+    Box::pin(response_stream) as FetchStream
 }
 
 async fn encode_entries_to_fetch_response(
     entries: Vec<Entry>,
     shallow: Vec<String>,
+    unshallow: Vec<String>,
     hash_kind: HashKind,
 ) -> Result<FetchStream, IoError> {
-    // An up-to-date fetch produces no objects; `PackEncoder` panics on a
-    // zero-object pack, so emit a valid empty pack (header + trailer) instead.
-    // The hash kind is passed explicitly so we never depend on a thread-local
-    // held across this `.await` (Tokio may resume on another worker thread).
-    let pack_data = if entries.is_empty() {
-        empty_pack_bytes(hash_kind)
-    } else {
-        // ADR-CLH-01 / ADR-IG-01: reuse the single fixed pack encoder. The
-        // pre-fix in-house copy fed every entry into a bounded channel before
-        // draining the output, deadlocking the fetch on > ~2 000 objects
-        // (symptom: local-path clone stuck at "Fetching objects", 0% CPU).
-        crate::internal::pack_writer::encode_pack_bytes(entries, hash_kind).await?
-    };
+    // ADR-CLH-01 / ADR-IG-01 / IG-05: reuse the single streaming pack encoder
+    // and frame chunks directly into `FetchStream` without materializing whole
+    // `pack_data` or `response_data` vectors.
+    let total_objects = entries.len();
+    let (entry_tx, entry_rx) =
+        tokio::sync::mpsc::channel::<Result<Entry, IoError>>(GIT_REPO_STREAM_CHANNEL_CAPACITY);
+    let pack_rx =
+        crate::internal::pack_writer::encode_pack_stream(entry_rx, total_objects, hash_kind, 0);
 
-    if pack_data.len() < 12 || &pack_data[0..4] != b"PACK" {
-        return Err(IoError::other("Invalid pack signature"));
-    }
-
-    let mut response_data = Vec::new();
-
-    // Shallow boundary section: `shallow <oid>` pkt-lines, then a flush, before
-    // the NAK — so the receiver can persist the shallow metadata.
-    if !shallow.is_empty() {
-        for oid in &shallow {
-            let line = format!("shallow {oid}\n");
-            let len_hex = format!("{:04x}", line.len() + 4);
-            response_data.extend_from_slice(len_hex.as_bytes());
-            response_data.extend_from_slice(line.as_bytes());
+    tokio::spawn(async move {
+        for entry in entries {
+            if entry_tx.send(Ok(entry)).await.is_err() {
+                break;
+            }
         }
-        response_data.extend_from_slice(b"0000");
-    }
+    });
 
-    let nak_line = "NAK\n";
-    let nak_len_hex = format!("{:04x}", nak_line.len() + 4);
-    response_data.extend_from_slice(nak_len_hex.as_bytes());
-    response_data.extend_from_slice(nak_line.as_bytes());
-
-    let chunk_size = 65500;
-    for chunk in pack_data.chunks(chunk_size) {
-        let mut sideband_data = Vec::with_capacity(1 + chunk.len());
-        sideband_data.push(1);
-        sideband_data.extend_from_slice(chunk);
-        let len_hex = format!("{:04x}", sideband_data.len() + 4);
-        response_data.extend_from_slice(len_hex.as_bytes());
-        response_data.extend_from_slice(&sideband_data);
-
-        const PROGRESS_CHUNK_INTERVAL: usize = 10;
-        if response_data.len() % (chunk_size * PROGRESS_CHUNK_INTERVAL) == 0 {
-            let progress_msg = format!("Pack {}/{}...\n", response_data.len(), pack_data.len());
-            let mut progress_data = Vec::with_capacity(1 + progress_msg.len());
-            progress_data.push(2);
-            progress_data.extend_from_slice(progress_msg.as_bytes());
-            let progress_len_hex = format!("{:04x}", progress_data.len() + 4);
-            response_data.extend_from_slice(progress_len_hex.as_bytes());
-            response_data.extend_from_slice(&progress_data);
-        }
-    }
-    response_data.extend_from_slice(b"0000");
-
-    let response_stream = stream::iter(vec![Ok(Bytes::from(response_data))]);
-    Ok(Box::pin(response_stream) as FetchStream)
+    Ok(frame_pack_stream_to_fetch_response(
+        pack_rx, shallow, unshallow,
+    ))
 }
 
 fn tag_object_hash(object: &tag::TagObject) -> String {
@@ -1570,6 +3241,754 @@ async fn peel_tag_object_hash(
             tag::TagObject::Blob(blob) => return Ok(blob.id.to_string()),
             tag::TagObject::Tag(tag) => object_hash = tag.object_hash,
         }
+    }
+}
+
+/// Server/local partial-clone filter policy loaded from `uploadpack.allowfilter`
+/// and `uploadpackfilter.*` configuration keys.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct UploadPackFilterPolicy {
+    pub(crate) allow_filter: Option<bool>,
+    pub(crate) default_allow: Option<bool>,
+    pub(crate) allow_blob_none: Option<bool>,
+    pub(crate) allow_blob_limit: Option<bool>,
+    pub(crate) allow_tree: Option<bool>,
+    pub(crate) allow_object_type: Option<bool>,
+    pub(crate) allow_sparse_oid: Option<bool>,
+    pub(crate) allow_combine: Option<bool>,
+    pub(crate) tree_max_depth: Option<u64>,
+    pub(crate) has_any_policy_key: bool,
+}
+
+impl UploadPackFilterPolicy {
+    /// Parse policy entries in precedence order (later entries override earlier
+    /// ones; section, canonical subsection names, and variable names are matched
+    /// case-insensitively).
+    pub(crate) fn from_entries<'a>(
+        entries: impl IntoIterator<Item = (&'a str, &'a str)>,
+    ) -> Result<Self, String> {
+        let mut policy = Self::default();
+        for (key, value) in entries {
+            let normalized_key = key.trim().to_ascii_lowercase();
+            match normalized_key.as_str() {
+                "uploadpack.allowfilter" => {
+                    let parsed = crate::internal::config::parse_git_config_bool(value)
+                        .ok_or_else(|| format!("bad boolean config value '{value}' for '{key}'"))?;
+                    policy.allow_filter = Some(parsed);
+                }
+                "uploadpackfilter.allow" => {
+                    policy.has_any_policy_key = true;
+                    policy.default_allow = Some(
+                        crate::internal::config::parse_git_config_bool(value).ok_or_else(|| {
+                            format!("bad boolean config value '{value}' for '{key}'")
+                        })?,
+                    );
+                }
+                "uploadpackfilter.blob:none.allow" => {
+                    policy.has_any_policy_key = true;
+                    policy.allow_blob_none = Some(parse_policy_bool(key, value)?);
+                }
+                "uploadpackfilter.blob:limit.allow" => {
+                    policy.has_any_policy_key = true;
+                    policy.allow_blob_limit = Some(parse_policy_bool(key, value)?);
+                }
+                "uploadpackfilter.tree.allow" => {
+                    policy.has_any_policy_key = true;
+                    policy.allow_tree = Some(parse_policy_bool(key, value)?);
+                }
+                "uploadpackfilter.object:type.allow" => {
+                    policy.has_any_policy_key = true;
+                    policy.allow_object_type = Some(parse_policy_bool(key, value)?);
+                }
+                "uploadpackfilter.sparse:oid.allow" => {
+                    policy.has_any_policy_key = true;
+                    policy.allow_sparse_oid = Some(parse_policy_bool(key, value)?);
+                }
+                "uploadpackfilter.combine.allow" => {
+                    policy.has_any_policy_key = true;
+                    policy.allow_combine = Some(parse_policy_bool(key, value)?);
+                }
+                "uploadpackfilter.tree.maxdepth" => {
+                    policy.has_any_policy_key = true;
+                    if crate::internal::config::is_valueless_config_raw(value) {
+                        return Err(format!("missing numeric value for '{key}'"));
+                    }
+                    let normalized = value.trim().to_ascii_lowercase();
+                    let parsed = crate::internal::config::parse_git_config_int(&normalized)
+                        .ok_or_else(|| format!("bad numeric config value '{value}' for '{key}'"))?;
+                    let depth = u64::try_from(parsed)
+                        .map_err(|_| format!("invalid negative value '{value}' for '{key}'"))?;
+                    policy.tree_max_depth = Some(depth);
+                }
+                _ => {}
+            }
+        }
+        Ok(policy)
+    }
+
+    pub(crate) fn is_server_filtering_enabled(&self) -> bool {
+        self.allow_filter == Some(true)
+    }
+
+    pub(crate) fn should_enforce_local_filter(&self) -> bool {
+        self.allow_filter.is_some() || self.has_any_policy_key
+    }
+
+    fn is_type_allowed(&self, per_type: Option<bool>) -> bool {
+        per_type.or(self.default_allow).unwrap_or(true)
+    }
+
+    /// Validate a filter request against `upload-pack` protocol policy (`uploadpack.allowfilter`
+    /// must be `true`, and `uploadpackfilter.*` rules are enforced).
+    pub(crate) fn validate_server_filter(
+        &self,
+        filter: &ObjectFilter,
+        raw_spec: Option<&str>,
+    ) -> Result<(), String> {
+        if !self.is_server_filtering_enabled() {
+            let spec = raw_spec
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| filter.config_value());
+            return Err(format!(
+                "filtering capability not negotiated: filter '{spec}' not allowed"
+            ));
+        }
+        self.validate_policy_rules(filter, raw_spec)
+    }
+
+    /// Validate a filter request for direct `LocalClient` filesystem transfers.
+    /// When neither `uploadpack.allowfilter` nor any `uploadpackfilter.*` key is configured,
+    /// direct local `--filter` remains permissive for partial-clone compatibility.
+    pub(crate) fn validate_local_filter(
+        &self,
+        filter: &ObjectFilter,
+        raw_spec: Option<&str>,
+    ) -> Result<(), String> {
+        if !self.should_enforce_local_filter() {
+            return Ok(());
+        }
+        if self.allow_filter == Some(false) {
+            let spec = raw_spec
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| filter.config_value());
+            return Err(format!(
+                "filter '{spec}' not allowed: uploadpack.allowfilter is false"
+            ));
+        }
+        self.validate_policy_rules(filter, raw_spec)
+    }
+
+    fn validate_policy_rules(
+        &self,
+        filter: &ObjectFilter,
+        raw_spec: Option<&str>,
+    ) -> Result<(), String> {
+        if let Some(raw) = raw_spec.map(str::trim)
+            && raw.starts_with("combine:")
+            && !matches!(filter, ObjectFilter::Combine(_))
+            && !self.is_type_allowed(self.allow_combine)
+        {
+            return Err(format!("filter '{raw}' not allowed"));
+        }
+        self.validate_filter_node(filter)
+    }
+
+    fn validate_filter_node(&self, filter: &ObjectFilter) -> Result<(), String> {
+        let allowed = match filter {
+            ObjectFilter::BlobNone => self.is_type_allowed(self.allow_blob_none),
+            ObjectFilter::BlobLimit(_) => self.is_type_allowed(self.allow_blob_limit),
+            ObjectFilter::TreeDepth(depth) => {
+                if !self.is_type_allowed(self.allow_tree) {
+                    return Err(format!("filter '{}' not allowed", filter.config_value()));
+                }
+                if let Some(max_depth) = self.tree_max_depth
+                    && u64::from(*depth) > max_depth
+                {
+                    return Err(format!(
+                        "filter '{}' not allowed: tree depth {} exceeds maxDepth {}",
+                        filter.config_value(),
+                        depth,
+                        max_depth
+                    ));
+                }
+                return Ok(());
+            }
+            ObjectFilter::ObjectType(_) => self.is_type_allowed(self.allow_object_type),
+            ObjectFilter::SparseOid { .. } => self.is_type_allowed(self.allow_sparse_oid),
+            ObjectFilter::Combine(parts) => {
+                if !self.is_type_allowed(self.allow_combine) {
+                    return Err(format!("filter '{}' not allowed", filter.config_value()));
+                }
+                for part in parts {
+                    self.validate_filter_node(part)?;
+                }
+                return Ok(());
+            }
+        };
+        if !allowed {
+            return Err(format!("filter '{}' not allowed", filter.config_value()));
+        }
+        Ok(())
+    }
+}
+
+fn parse_policy_bool(key: &str, value: &str) -> Result<bool, String> {
+    crate::internal::config::parse_git_config_bool(value)
+        .ok_or_else(|| format!("bad boolean config value '{value}' for '{key}'"))
+}
+
+#[cfg(test)]
+fn parse_git_ini_section(inner: &str) -> String {
+    let inner = inner.trim();
+    let mut quote = false;
+    let mut escaped = false;
+    let mut split_at = None;
+    for (idx, ch) in inner.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if quote {
+            match ch {
+                '\\' => escaped = true,
+                '"' => quote = false,
+                _ => {}
+            }
+            continue;
+        }
+        if ch == '"' {
+            quote = true;
+        } else if ch.is_ascii_whitespace() {
+            split_at = Some(idx);
+            break;
+        }
+    }
+    if let Some(idx) = split_at {
+        let head = inner[..idx].trim().to_ascii_lowercase();
+        let rest = inner[idx..].trim();
+        let sub = if let Some(stripped) = rest.strip_prefix('"') {
+            parse_git_ini_quoted(stripped)
+        } else {
+            rest.to_string()
+        };
+        if sub.is_empty() {
+            head
+        } else {
+            format!("{head}.{sub}")
+        }
+    } else if let Some((head, tail)) = inner.split_once('.') {
+        format!("{}.{}", head.to_ascii_lowercase(), tail)
+    } else {
+        inner.to_ascii_lowercase()
+    }
+}
+
+#[cfg(test)]
+fn parse_git_ini_quoted(after_open_quote: &str) -> String {
+    let mut out = String::new();
+    let mut escaped = false;
+    for ch in after_open_quote.chars() {
+        if escaped {
+            out.push(ch);
+            escaped = false;
+        } else if ch == '\\' {
+            escaped = true;
+        } else if ch == '"' {
+            break;
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+fn strip_git_ini_comment_and_parse_value(raw: &str) -> String {
+    let mut out = String::new();
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for ch in raw.trim().chars() {
+        if escaped {
+            let resolved = match ch {
+                'n' => '\n',
+                't' => '\t',
+                'b' => '\u{8}',
+                other => other,
+            };
+            out.push(resolved);
+            escaped = false;
+            continue;
+        }
+        if in_quotes {
+            match ch {
+                '\\' => escaped = true,
+                '"' => in_quotes = false,
+                other => out.push(other),
+            }
+            continue;
+        }
+        match ch {
+            '\\' => escaped = true,
+            '"' => in_quotes = true,
+            '#' | ';' => break,
+            other => out.push(other),
+        }
+    }
+    out.trim().to_string()
+}
+
+#[cfg(test)]
+fn split_git_ini_section_end(trimmed: &str) -> Option<(&str, &str)> {
+    let rest = trimmed.strip_prefix('[')?;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (idx, ch) in rest.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_quotes {
+            match ch {
+                '\\' => escaped = true,
+                '"' => in_quotes = false,
+                _ => {}
+            }
+            continue;
+        }
+        if ch == '"' {
+            in_quotes = true;
+        } else if ch == ']' {
+            return Some((&rest[..idx], rest[idx + 1..].trim()));
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+fn strip_git_ini_comment_outside_quotes(line: &str) -> &str {
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (idx, ch) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if ch == '"' {
+            in_quotes = !in_quotes;
+        } else if !in_quotes && (ch == '#' || ch == ';') {
+            return &line[..idx];
+        }
+    }
+    line
+}
+
+#[cfg(test)]
+pub(crate) fn parse_git_config_entries_for_policy(text: &str) -> Vec<(String, String)> {
+    let mut entries = Vec::new();
+    let mut logical_lines = Vec::new();
+    let mut pending = String::new();
+    for raw in text.lines() {
+        let no_cr = raw.trim_end_matches('\r');
+        let trailing_bs = no_cr.chars().rev().take_while(|&c| c == '\\').count();
+        if trailing_bs % 2 == 1 {
+            pending.push_str(&no_cr[..no_cr.len() - 1]);
+            continue;
+        }
+        if pending.is_empty() {
+            logical_lines.push(no_cr.to_string());
+        } else {
+            pending.push_str(no_cr.trim_start());
+            logical_lines.push(std::mem::take(&mut pending));
+        }
+    }
+    if !pending.is_empty() {
+        logical_lines.push(pending);
+    }
+
+    let mut section = String::new();
+    for raw in logical_lines {
+        let mut remainder = raw.trim();
+        if remainder.is_empty() || remainder.starts_with('#') || remainder.starts_with(';') {
+            continue;
+        }
+        if remainder.starts_with('[') {
+            let Some((inner, after_bracket)) = split_git_ini_section_end(remainder) else {
+                continue;
+            };
+            section = parse_git_ini_section(inner);
+            remainder = after_bracket;
+            if remainder.is_empty() || remainder.starts_with('#') || remainder.starts_with(';') {
+                continue;
+            }
+        }
+        if section.is_empty() {
+            continue;
+        }
+        let clean = strip_git_ini_comment_outside_quotes(remainder).trim();
+        if clean.is_empty() {
+            continue;
+        }
+        let (name, value) = match clean.split_once('=') {
+            Some((name, value)) => (name.trim(), strip_git_ini_comment_and_parse_value(value)),
+            None => (
+                clean,
+                crate::internal::config::VALUELESS_CONFIG_SENTINEL.to_string(),
+            ),
+        };
+        if name.is_empty() {
+            continue;
+        }
+        entries.push((format!("{}.{}", section, name.to_ascii_lowercase()), value));
+    }
+    entries
+}
+
+fn read_git_head_branch_for_include(repo_path: &Path) -> (Option<String>, Option<String>) {
+    let head_path = repo_path.join("HEAD");
+    let file = match fs::File::open(&head_path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return (None, None),
+        Err(err) => {
+            return (
+                None,
+                Some(format!(
+                    "cannot open git HEAD '{}': {err}",
+                    head_path.display()
+                )),
+            );
+        }
+    };
+    let mut raw = Vec::new();
+    if let Err(err) = file.take(4096).read_to_end(&mut raw) {
+        return (
+            None,
+            Some(format!(
+                "cannot read git HEAD '{}': {err}",
+                head_path.display()
+            )),
+        );
+    }
+    let Ok(text) = std::str::from_utf8(&raw) else {
+        return (
+            None,
+            Some(format!(
+                "git HEAD '{}' is not valid UTF-8",
+                head_path.display()
+            )),
+        );
+    };
+    let trimmed = text.trim_start_matches('\u{feff}').trim();
+    if let Some(target) = trimmed.strip_prefix("ref:") {
+        let target = target.trim();
+        if let Some(branch) = target.strip_prefix("refs/heads/") {
+            return (Some(branch.to_string()), None);
+        }
+    }
+    (None, None)
+}
+
+pub(crate) fn load_git_upload_pack_filter_policy(
+    repo_path: &Path,
+) -> Result<UploadPackFilterPolicy, String> {
+    let config_path = repo_path.join("config");
+    let (branch, branch_error) = read_git_head_branch_for_include(repo_path);
+    let ctx = crate::internal::config::ConfigIncludeContext {
+        branch,
+        branch_error,
+        git_dir: Some(repo_path.to_path_buf()),
+    };
+    let entries = crate::internal::config::load_git_config_file_with_includes_bounded(
+        &config_path,
+        &ctx,
+        MAX_GIT_CONFIG_POLICY_BYTES,
+        true,
+    )
+    .map_err(|err| format!("{err:#}"))?;
+    let pairs: Vec<(String, String)> = entries
+        .into_iter()
+        .map(|entry| {
+            let kv = entry.to_config_kv_entry();
+            (kv.key, kv.value)
+        })
+        .collect();
+    UploadPackFilterPolicy::from_entries(pairs.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+}
+
+pub(crate) async fn load_libra_upload_pack_filter_policy(
+    storage_dir: &Path,
+    backend: crate::storage::StorageBackendKind,
+    include_cli_overrides: bool,
+) -> Result<UploadPackFilterPolicy, String> {
+    let db_entries = match backend {
+        crate::storage::StorageBackendKind::Redb => {
+            let store = crate::storage::runtime::open_repo_config_store_read_only(storage_dir)
+                .await
+                .map_err(|err| {
+                    format!(
+                        "failed to open target config store '{}': {err}",
+                        storage_dir.display()
+                    )
+                })?;
+            ConfigKv::list_all_with_store(&*store)
+                .await
+                .map_err(|err| format!("failed to read target config entries: {err}"))?
+        }
+        crate::storage::StorageBackendKind::Sqlite => {
+            let db_path = storage_dir.join(DATABASE);
+            let conn = get_db_conn_instance_for_path(&db_path)
+                .await
+                .map_err(|err| {
+                    format!(
+                        "failed to open target database '{}': {err}",
+                        db_path.display()
+                    )
+                })?;
+            ConfigKv::list_all_with_conn(&conn)
+                .await
+                .map_err(|err| format!("failed to read target config entries: {err}"))?
+        }
+    };
+
+    let mut pairs: Vec<(String, String)> = db_entries
+        .into_iter()
+        .map(|entry| (entry.key, entry.value))
+        .collect();
+    if include_cli_overrides
+        && let Some(overrides) = crate::internal::config::current_cli_config_overrides()
+    {
+        for entry in overrides.entries() {
+            pairs.push((entry.raw_key.clone(), entry.value.clone()));
+        }
+    }
+    UploadPackFilterPolicy::from_entries(pairs.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SparseFilterResolveError {
+    MissingOrUnreadable { filter: String },
+    Invalid { filter: String },
+}
+
+enum SparsePathLookupError {
+    Missing,
+    NotABlob,
+}
+
+fn find_blob_in_commit(
+    storage: &ClientStorage,
+    commit_oid: &ObjectHash,
+    path: &str,
+) -> Result<ObjectHash, SparsePathLookupError> {
+    let commit_bytes = storage
+        .get(commit_oid)
+        .map_err(|_| SparsePathLookupError::Missing)?;
+    let commit = Commit::from_bytes(&commit_bytes, *commit_oid)
+        .map_err(|_| SparsePathLookupError::NotABlob)?;
+    let mut current = commit.tree_id;
+    let components: Vec<&str> = path
+        .trim_matches('/')
+        .split('/')
+        .filter(|component| !component.is_empty())
+        .collect();
+    if components.is_empty() {
+        return Err(SparsePathLookupError::NotABlob);
+    }
+    for (idx, component) in components.iter().enumerate() {
+        let tree_bytes = storage
+            .get(&current)
+            .map_err(|_| SparsePathLookupError::Missing)?;
+        let tree =
+            Tree::from_bytes(&tree_bytes, current).map_err(|_| SparsePathLookupError::Missing)?;
+        let entry = tree
+            .tree_items
+            .iter()
+            .find(|item| item.name == *component)
+            .ok_or(SparsePathLookupError::Missing)?;
+        let is_last = idx + 1 == components.len();
+        if is_last {
+            if matches!(entry.mode, TreeItemMode::Tree | TreeItemMode::Commit) {
+                return Err(SparsePathLookupError::NotABlob);
+            }
+            return Ok(entry.id);
+        }
+        if !matches!(entry.mode, TreeItemMode::Tree) {
+            return Err(SparsePathLookupError::Missing);
+        }
+        current = entry.id;
+    }
+    Err(SparsePathLookupError::Missing)
+}
+
+fn peel_storage_object_to_commit(
+    storage: &ClientStorage,
+    mut oid: ObjectHash,
+) -> Option<ObjectHash> {
+    for _ in 0..32 {
+        match storage.get_object_type(&oid).ok()? {
+            ObjectType::Commit => return Some(oid),
+            ObjectType::Tag => {
+                let bytes = storage.get(&oid).ok()?;
+                let tag = Tag::from_bytes(&bytes, oid).ok()?;
+                oid = tag.object_hash;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn resolve_sparse_rev_oid(
+    refs: &[(String, String)],
+    hash_kind: HashKind,
+    rev: &str,
+) -> Option<ObjectHash> {
+    if let Some(oid) = refs
+        .iter()
+        .find(|(_, refname)| {
+            refname == rev
+                || refname == &format!("refs/heads/{rev}")
+                || refname == &format!("refs/tags/{rev}")
+        })
+        .and_then(|(hash, _)| {
+            crate::internal::object_format::parse_hex_for_kind(hash_kind, hash).ok()
+        })
+    {
+        return Some(oid);
+    }
+    crate::internal::object_format::parse_hex_for_kind(hash_kind, rev).ok()
+}
+
+pub(crate) fn resolve_sparse_filter_rules(
+    storage: &ClientStorage,
+    hash_kind: HashKind,
+    refs: &[(String, String)],
+    spec: &str,
+    allowed_oids: Option<&HashSet<ObjectHash>>,
+) -> Result<Vec<String>, SparseFilterResolveError> {
+    let blob_oid = if let Some((rev, path)) = spec.split_once(':') {
+        if path.is_empty() {
+            return Err(SparseFilterResolveError::Invalid {
+                filter: spec.to_string(),
+            });
+        }
+        let rev_oid = resolve_sparse_rev_oid(refs, hash_kind, rev).ok_or_else(|| {
+            SparseFilterResolveError::MissingOrUnreadable {
+                filter: spec.to_string(),
+            }
+        })?;
+        if let Some(allowed) = allowed_oids
+            && !allowed.contains(&rev_oid)
+        {
+            return Err(SparseFilterResolveError::MissingOrUnreadable {
+                filter: spec.to_string(),
+            });
+        }
+        let commit_oid = peel_storage_object_to_commit(storage, rev_oid).ok_or_else(|| {
+            SparseFilterResolveError::Invalid {
+                filter: spec.to_string(),
+            }
+        })?;
+        match find_blob_in_commit(storage, &commit_oid, path) {
+            Ok(oid) => oid,
+            Err(SparsePathLookupError::Missing) => {
+                return Err(SparseFilterResolveError::MissingOrUnreadable {
+                    filter: spec.to_string(),
+                });
+            }
+            Err(SparsePathLookupError::NotABlob) => {
+                return Err(SparseFilterResolveError::Invalid {
+                    filter: spec.to_string(),
+                });
+            }
+        }
+    } else {
+        let oid = resolve_sparse_rev_oid(refs, hash_kind, spec).ok_or_else(|| {
+            SparseFilterResolveError::MissingOrUnreadable {
+                filter: spec.to_string(),
+            }
+        })?;
+        if let Some(allowed) = allowed_oids
+            && !allowed.contains(&oid)
+        {
+            return Err(SparseFilterResolveError::MissingOrUnreadable {
+                filter: spec.to_string(),
+            });
+        }
+        let obj_type = storage.get_object_type(&oid).map_err(|_| {
+            SparseFilterResolveError::MissingOrUnreadable {
+                filter: spec.to_string(),
+            }
+        })?;
+        if obj_type != ObjectType::Blob {
+            return Err(SparseFilterResolveError::Invalid {
+                filter: spec.to_string(),
+            });
+        }
+        oid
+    };
+
+    let bytes =
+        storage
+            .get(&blob_oid)
+            .map_err(|_| SparseFilterResolveError::MissingOrUnreadable {
+                filter: spec.to_string(),
+            })?;
+    let text = String::from_utf8_lossy(&bytes);
+    if text.contains('\0') {
+        return Err(SparseFilterResolveError::Invalid {
+            filter: spec.to_string(),
+        });
+    }
+    let rules = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+    if rules.is_empty() {
+        return Err(SparseFilterResolveError::Invalid {
+            filter: spec.to_string(),
+        });
+    }
+    Ok(rules)
+}
+
+pub(crate) fn populate_sparse_filter_rules_with_storage(
+    filter: &mut ObjectFilter,
+    storage: &ClientStorage,
+    hash_kind: HashKind,
+    refs: &[(String, String)],
+    allowed_oids: Option<&HashSet<ObjectHash>>,
+) -> Result<(), SparseFilterResolveError> {
+    match filter {
+        ObjectFilter::SparseOid { spec, rules } => {
+            *rules = resolve_sparse_filter_rules(storage, hash_kind, refs, spec, allowed_oids)?;
+            Ok(())
+        }
+        ObjectFilter::Combine(parts) => {
+            for part in parts {
+                populate_sparse_filter_rules_with_storage(
+                    part,
+                    storage,
+                    hash_kind,
+                    refs,
+                    allowed_oids,
+                )?;
+            }
+            Ok(())
+        }
+        ObjectFilter::BlobNone
+        | ObjectFilter::BlobLimit(_)
+        | ObjectFilter::TreeDepth(_)
+        | ObjectFilter::ObjectType(_) => Ok(()),
     }
 }
 
@@ -2221,13 +4640,28 @@ mod tests {
         let storage =
             ClientStorage::try_init_local(gdeep.git_dir.join("objects")).expect("storage");
         let wants: Vec<String> = want.iter().map(|oid| (*oid).to_string()).collect();
-        let (entries, shallow) =
-            collect_git_repo_entries(&storage, &gdeep.git_dir, &wants, &[], depth).unwrap();
-        let mut commits: Vec<String> = entries
-            .iter()
-            .filter(|entry| entry.obj_type == ObjectType::Commit)
-            .map(|entry| entry.hash.to_string())
-            .collect();
+        let (spool, shallow, _unshallow) = collect_git_repo_object_spool(
+            &storage,
+            &gdeep.git_dir,
+            &wants,
+            &[],
+            &[],
+            depth,
+            false,
+            None,
+            hash_kind,
+        )
+        .unwrap();
+        let mut reader = spool.open_reader().unwrap();
+        let mut batch = Vec::new();
+        let mut commits: Vec<String> = Vec::new();
+        while reader.read_batch(64, &mut batch).unwrap() > 0 {
+            for (oid, obj_type) in batch.drain(..) {
+                if obj_type == ObjectType::Commit {
+                    commits.push(oid.to_string());
+                }
+            }
+        }
         commits.sort();
         (commits, shallow)
     }
@@ -2345,6 +4779,547 @@ mod tests {
             shallow,
             vec![gdeep.c2.clone()],
             "source shallow merges into the result"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial(residency)]
+    async fn git_repo_fetch_streams_entries_with_bounded_residency() {
+        use std::{io::Write as _, process::Stdio};
+
+        use futures_util::StreamExt;
+
+        let dir = tempdir().unwrap();
+        let repo = dir.path().join("large-git-src.git");
+        assert!(
+            run_git(None, ["init", "--bare", repo.to_str().unwrap()])
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        // Build a 2 500-blob commit via `git fast-import` so the fixture
+        // exceeds the bounded channel capacity (256) and 1 000-entry R2 bound
+        // in milliseconds.
+        let blob_count = 2_500_usize;
+        let mut import = run_git(Some(&repo), ["fast-import", "--quiet"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn git fast-import");
+        {
+            let stdin = import.stdin.as_mut().expect("fast-import stdin");
+            writeln!(stdin, "commit refs/heads/main").unwrap();
+            writeln!(
+                stdin,
+                "committer Tester <tester@example.com> 1700000000 +0000"
+            )
+            .unwrap();
+            writeln!(stdin, "data 12").unwrap();
+            writeln!(stdin, "bulk import\n").unwrap();
+            for i in 0..blob_count {
+                let body = format!("file-{i:05}-{}", "a".repeat(256));
+                writeln!(stdin, "M 100644 inline f{i:05}.txt").unwrap();
+                writeln!(stdin, "data {}", body.len()).unwrap();
+                stdin.write_all(body.as_bytes()).unwrap();
+                writeln!(stdin).unwrap();
+            }
+            writeln!(stdin, "done").unwrap();
+        }
+        let import_out = import.wait_with_output().unwrap();
+        assert!(
+            import_out.status.success(),
+            "git fast-import failed: {}",
+            String::from_utf8_lossy(&import_out.stderr)
+        );
+        let head = git_rev_parse(&repo, "refs/heads/main");
+
+        let client = LocalClient::from_path(&repo).unwrap();
+        let probe_guard = test_support::arm_residency_probe(client.repo_path());
+
+        let mut stream = client
+            .fetch_objects(&[], std::slice::from_ref(&head), &[], None, None)
+            .await
+            .expect("fetch_objects should start streaming");
+
+        // Read the first yielded chunk (`NAK\n`), then pause briefly so the
+        // background decoder & encoder hit bounded-channel backpressure.
+        let first = timeout(Duration::from_secs(10), stream.next())
+            .await
+            .expect("first frame in budget")
+            .expect("stream non-empty")
+            .expect("first frame ok");
+        assert_eq!(first.as_ref(), b"0008NAK\n");
+        tokio::time::sleep(Duration::from_millis(120)).await;
+
+        let mut wire_chunks = vec![first];
+        let mut max_frame_len = 0_usize;
+        while let Some(chunk) = timeout(Duration::from_secs(30), stream.next())
+            .await
+            .expect("stream chunk in budget")
+        {
+            let bytes = chunk.expect("stream chunk ok");
+            max_frame_len = max_frame_len.max(bytes.len());
+            wire_chunks.push(bytes);
+        }
+
+        let probe = probe_guard.probe();
+        let total_decoded = probe.total_decoded();
+        let peak_resident = probe.peak_resident();
+        assert!(
+            total_decoded >= blob_count + 2,
+            "expected at least {} decoded entries (blobs + tree + commit), got {total_decoded}",
+            blob_count + 2
+        );
+        assert!(
+            peak_resident <= GIT_REPO_STREAM_CHANNEL_CAPACITY + GIT_REPO_DECODE_BATCH_SIZE,
+            "peak resident decoded entries ({peak_resident}) exceeded bounded ceiling ({})",
+            GIT_REPO_STREAM_CHANNEL_CAPACITY + GIT_REPO_DECODE_BATCH_SIZE
+        );
+        assert!(
+            peak_resident <= 1_000 + GIT_REPO_DECODE_BATCH_SIZE,
+            "peak resident entries ({peak_resident}) must satisfy M-MEM R2 (<= 1000 + batch)"
+        );
+        assert!(
+            max_frame_len <= SIDEBAND_CHUNK_SIZE + 9,
+            "streamed sideband frame ({max_frame_len} B) must stay bounded to one chunk"
+        );
+
+        // Verify OID spool temp file was deleted after completion.
+        let first_spools = probe.spool_paths();
+        assert_eq!(first_spools.len(), 1, "expected one OID spool file");
+        for spool_path in &first_spools {
+            assert!(
+                !spool_path.exists(),
+                "OID spool file '{}' must be cleaned up after completion",
+                spool_path.display()
+            );
+        }
+
+        // Verify the streamed wire response decodes to a valid pack with all objects.
+        let mut wire = Vec::new();
+        for chunk in wire_chunks {
+            wire.extend_from_slice(&chunk);
+        }
+        let mut cursor = wire.as_slice();
+        let mut pack = Vec::new();
+        let mut saw_flush = false;
+        while cursor.len() >= 4 {
+            let len_str = std::str::from_utf8(&cursor[..4]).unwrap();
+            let pkt_len = usize::from_str_radix(len_str, 16).unwrap();
+            if pkt_len == 0 {
+                saw_flush = true;
+                break;
+            }
+            let payload = &cursor[4..pkt_len];
+            cursor = &cursor[pkt_len..];
+            if payload == b"NAK\n" {
+                continue;
+            }
+            assert_eq!(payload[0], 1, "expected sideband channel 1");
+            assert!(
+                payload.len() - 1 <= SIDEBAND_CHUNK_SIZE,
+                "sideband payload {} exceeds {SIDEBAND_CHUNK_SIZE}",
+                payload.len() - 1
+            );
+            pack.extend_from_slice(&payload[1..]);
+        }
+        assert!(saw_flush, "expected trailing flush packet");
+        assert_eq!(&pack[..4], b"PACK");
+        let pack_obj_count = u32::from_be_bytes(pack[8..12].try_into().unwrap()) as usize;
+        assert_eq!(pack_obj_count, total_decoded);
+        let payload_len = pack.len() - HashKind::Sha1.size();
+        let expected_checksum = ObjectHash::new_for_kind(HashKind::Sha1, &pack[..payload_len]);
+        assert_eq!(&pack[payload_len..], expected_checksum.as_ref());
+
+        // Early stream drop must abort the decoder and clean up its OID spool file.
+        let mut dropped_stream = client
+            .fetch_objects(&[], std::slice::from_ref(&head), &[], None, None)
+            .await
+            .expect("second fetch_objects");
+        let _ = dropped_stream.next().await;
+        drop(dropped_stream);
+
+        let all_spools = probe.spool_paths();
+        assert_eq!(all_spools.len(), 2, "expected second OID spool file");
+        let dropped_spool = &all_spools[1];
+        let mut cleaned = false;
+        for _ in 0..50 {
+            if !dropped_spool.exists() {
+                cleaned = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            cleaned,
+            "OID spool file '{}' must be cleaned up when FetchStream is dropped early",
+            dropped_spool.display()
+        );
+    }
+
+    #[test]
+    fn parse_upload_pack_command_accepts_env_quotes_and_escaped_spaces() {
+        let env_cmd =
+            parse_upload_pack_command("GIT_TEST_ASSUME_DIFFERENT_OWNER=true git-upload-pack")
+                .expect("env prefix + program");
+        assert_eq!(
+            env_cmd.envs,
+            vec![(
+                "GIT_TEST_ASSUME_DIFFERENT_OWNER".to_string(),
+                "true".to_string()
+            )]
+        );
+        assert_eq!(env_cmd.program, "git-upload-pack");
+        assert!(env_cmd.args.is_empty());
+
+        let quoted = parse_upload_pack_command(
+            r#"FOO="bar baz" '/opt/my bin/git' upload-pack --strict --opt='x y'"#,
+        )
+        .expect("quoted env, program, and args");
+        assert_eq!(
+            quoted.envs,
+            vec![("FOO".to_string(), "bar baz".to_string())]
+        );
+        assert_eq!(quoted.program, "/opt/my bin/git");
+        assert_eq!(quoted.args, vec!["upload-pack", "--strict", "--opt=x y"]);
+
+        let escaped = parse_upload_pack_command(r#"/opt/my\ bin/git-upload-pack --flag"#)
+            .expect("backslash-escaped space");
+        assert!(escaped.envs.is_empty());
+        assert_eq!(escaped.program, "/opt/my bin/git-upload-pack");
+        assert_eq!(escaped.args, vec!["--flag"]);
+    }
+
+    #[test]
+    fn parse_upload_pack_command_rejects_shell_metacharacters_and_malformed_input() {
+        for bad in [
+            "",
+            "   ",
+            "''",
+            "FOO=bar",
+            "git-upload-pack; touch /tmp/pwned",
+            "git-upload-pack | cat",
+            "git-upload-pack && id",
+            "git-upload-pack &",
+            "git-upload-pack $(id)",
+            "git-upload-pack `id`",
+            "git-upload-pack \"$(id)\"",
+            "git-upload-pack \"`id`\"",
+            "git-upload-pack > /tmp/out",
+            "git-upload-pack < /etc/passwd",
+            "git-upload-pack\nid",
+            "git-upload-pack\rid",
+            "git-upload-pack\0id",
+            "git-upload-pack 'unterminated",
+            "git-upload-pack \"unterminated",
+            "git-upload-pack \\",
+        ] {
+            let err = parse_upload_pack_command(bad)
+                .expect_err(&format!("must reject unsafe upload-pack spec: {bad:?}"));
+            assert_eq!(
+                err.kind(),
+                std::io::ErrorKind::InvalidInput,
+                "expected InvalidInput for {bad:?}, got {err}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn spawn_custom_upload_pack_rejects_injection_without_executing_shell() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().expect("tempdir");
+        let sentinel = dir.path().join("pwned");
+        let malicious = format!("git-upload-pack; touch {}", sentinel.display());
+        let err = spawn_custom_upload_pack(&malicious, dir.path())
+            .await
+            .expect_err("shell injection in upload-pack must be rejected");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(
+            !sentinel.exists(),
+            "shell injection must never execute side effects"
+        );
+
+        // Quoted executable path with spaces works directly without invoking `sh -c`.
+        let spaced_dir = dir.path().join("dir with spaces");
+        fs::create_dir_all(&spaced_dir).expect("create spaced dir");
+        let log_file = dir.path().join("ran.log");
+        let wrapper = spaced_dir.join("up.sh");
+        fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/sh\nprintf '%s|%s' \"$CUSTOM_FLAG\" \"$1\" > '{}'\n",
+                log_file.display()
+            ),
+        )
+        .expect("write wrapper");
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).expect("chmod wrapper");
+
+        let spec = format!("CUSTOM_FLAG='ok val' '{}'", wrapper.display());
+        let mut child = spawn_custom_upload_pack(&spec, dir.path())
+            .await
+            .expect("spawn quoted wrapper");
+        let status = child.wait().await.expect("wait wrapper");
+        assert!(status.success());
+        assert_eq!(
+            fs::read_to_string(&log_file).expect("read log"),
+            format!("ok val|{}", dir.path().display())
+        );
+    }
+
+    #[test]
+    fn upload_pack_filter_policy_evaluates_git_and_libra_rules() {
+        // Empty policy keeps direct local permissive, while server mode stays disabled.
+        let empty = UploadPackFilterPolicy::default();
+        assert!(!empty.is_server_filtering_enabled());
+        assert!(!empty.should_enforce_local_filter());
+        assert!(
+            empty
+                .validate_local_filter(&ObjectFilter::BlobNone, None)
+                .is_ok()
+        );
+        assert!(
+            empty
+                .validate_server_filter(&ObjectFilter::BlobNone, None)
+                .is_err()
+        );
+
+        // Git INI parsing with subsection, comments, mixed case, maxDepth, and combine fallback.
+        let git_cfg = r#"
+[uploadpack]
+    allowFilter = true
+[uploadpackfilter]
+    allow = false # fallback denies unlisted filters
+[uploadpackfilter "blob:none"]
+    Allow = true
+[uploadpackfilter "tree"]
+    allow = true
+    maxDepth = 1
+[uploadpackfilter "combine"]
+    allow = true
+"#;
+        let entries = parse_git_config_entries_for_policy(git_cfg);
+        let policy = UploadPackFilterPolicy::from_entries(
+            entries.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+        )
+        .expect("parse git config policy");
+        assert!(policy.is_server_filtering_enabled());
+        assert!(
+            policy
+                .validate_server_filter(&ObjectFilter::BlobNone, None)
+                .is_ok()
+        );
+        assert!(
+            policy
+                .validate_server_filter(&ObjectFilter::TreeDepth(1), None)
+                .is_ok()
+        );
+        let depth_err = policy
+            .validate_server_filter(&ObjectFilter::TreeDepth(2), None)
+            .expect_err("tree:2 must exceed maxDepth 1");
+        assert!(depth_err.contains("exceeds maxDepth 1"));
+        assert!(
+            policy
+                .validate_server_filter(&ObjectFilter::BlobLimit(64), None)
+                .is_err(),
+            "blob:limit falls back to uploadpackfilter.allow=false"
+        );
+        let combined_ok = ObjectFilter::parse_spec("combine:blob:none+tree:1").expect("parse");
+        assert!(policy.validate_server_filter(&combined_ok, None).is_ok());
+        let combined_bad = ObjectFilter::parse_spec("combine:blob:none+tree:2").expect("parse");
+        let combined_err = policy
+            .validate_server_filter(&combined_bad, None)
+            .expect_err("combine must enforce sub-filter maxDepth");
+        assert!(combined_err.contains("exceeds maxDepth 1"));
+
+        // Invalid boolean / negative maxDepth fail closed.
+        assert!(
+            UploadPackFilterPolicy::from_entries([("uploadpack.allowfilter", "notabool")]).is_err()
+        );
+        assert!(
+            UploadPackFilterPolicy::from_entries([("uploadpackfilter.tree.maxDepth", "-1")])
+                .is_err()
+        );
+
+        // `tree.allow` unset falls back to `uploadpackfilter.allow` while still checking `maxDepth`.
+        let fallback_policy = UploadPackFilterPolicy::from_entries([
+            ("uploadpackfilter.allow", "true"),
+            ("uploadpackfilter.tree.maxDepth", "0"),
+        ])
+        .expect("parse fallback maxDepth");
+        assert!(
+            fallback_policy
+                .validate_local_filter(&ObjectFilter::TreeDepth(0), None)
+                .is_ok()
+        );
+        assert!(
+            fallback_policy
+                .validate_local_filter(&ObjectFilter::TreeDepth(1), None)
+                .is_err()
+        );
+
+        // Single-element raw `combine:blob:none` honors `uploadpackfilter.combine.allow=false`.
+        let no_combine = UploadPackFilterPolicy::from_entries([
+            ("uploadpack.allowfilter", "true"),
+            ("uploadpackfilter.combine.allow", "false"),
+        ])
+        .expect("parse no-combine");
+        let single_combine = ObjectFilter::parse_spec("combine:blob:none").expect("parse");
+        assert!(
+            no_combine
+                .validate_server_filter(&single_combine, Some("combine:blob:none"))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn load_git_upload_pack_filter_policy_fails_closed_on_error_and_oversize() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // Missing config defaults permissively.
+        assert_eq!(
+            load_git_upload_pack_filter_policy(dir.path()).expect("missing config allowed"),
+            UploadPackFilterPolicy::default()
+        );
+
+        // Unreadable / non-regular config (e.g. a directory named `config`) must fail closed.
+        let cfg_dir = tempfile::tempdir().expect("tempdir dir-config");
+        fs::create_dir(cfg_dir.path().join("config")).expect("create dir named config");
+        assert!(
+            load_git_upload_pack_filter_policy(cfg_dir.path()).is_err(),
+            "directory at git config path must fail closed"
+        );
+
+        // Oversized config (> 1 MiB) must fail closed without reading unboundedly.
+        let big_dir = tempfile::tempdir().expect("tempdir big-config");
+        let big_payload = format!(
+            "[core]\n\tbare = true\n# {}\n",
+            "x".repeat((MAX_GIT_CONFIG_POLICY_BYTES as usize) + 16)
+        );
+        fs::write(big_dir.path().join("config"), big_payload).expect("write oversized config");
+        let oversize_err = load_git_upload_pack_filter_policy(big_dir.path())
+            .expect_err("oversized config must fail closed");
+        assert!(oversize_err.contains("exceeds"), "err={oversize_err}");
+
+        // Included config `[include] path = ...` must be enforced.
+        let inc_dir = tempfile::tempdir().expect("tempdir include");
+        fs::write(
+            inc_dir.path().join("deny.inc"),
+            "[uploadpack]\n\tallowfilter = false\n",
+        )
+        .unwrap();
+        fs::write(
+            inc_dir.path().join("config"),
+            "[include]\n\tpath = deny.inc\n",
+        )
+        .unwrap();
+        let inc_policy =
+            load_git_upload_pack_filter_policy(inc_dir.path()).expect("include policy loads");
+        assert!(
+            inc_policy
+                .validate_local_filter(&ObjectFilter::BlobNone, None)
+                .is_err()
+        );
+
+        // Conditional `[includeIf "gitdir:..."]` and `[includeIf "onbranch:..."]` must apply.
+        let cond_dir = tempfile::tempdir().expect("tempdir includeIf");
+        fs::write(cond_dir.path().join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(
+            cond_dir.path().join("cond.inc"),
+            "[uploadpackfilter]\n\tallow = false\n",
+        )
+        .unwrap();
+        fs::write(
+            cond_dir.path().join("config"),
+            "[includeIf \"onbranch:main\"]\n\tpath = cond.inc\n",
+        )
+        .unwrap();
+        let cond_policy =
+            load_git_upload_pack_filter_policy(cond_dir.path()).expect("onbranch policy loads");
+        assert!(
+            cond_policy
+                .validate_local_filter(&ObjectFilter::BlobNone, None)
+                .is_err()
+        );
+
+        // Unknown `[includeIf "..."]` must fail closed.
+        let unk_dir = tempfile::tempdir().expect("tempdir unknown includeIf");
+        fs::write(
+            unk_dir.path().join("config"),
+            "[includeIf \"hasconfig:remote.*.url:https://example.com\"]\n\tpath = extra.inc\n",
+        )
+        .unwrap();
+        assert!(
+            load_git_upload_pack_filter_policy(unk_dir.path()).is_err(),
+            "unknown includeIf condition must fail closed"
+        );
+
+        // Circular include must fail closed.
+        let cyc_dir = tempfile::tempdir().expect("tempdir cycle");
+        fs::write(
+            cyc_dir.path().join("config"),
+            "[include]\n\tpath = config\n",
+        )
+        .unwrap();
+        assert!(
+            load_git_upload_pack_filter_policy(cyc_dir.path()).is_err(),
+            "cyclic include must fail closed"
+        );
+
+        // Aggregate bytes across included files > 1 MiB must fail closed.
+        let agg_dir = tempfile::tempdir().expect("tempdir aggregate size");
+        let half = format!("[core]\n# {}\n", "y".repeat(600 * 1024));
+        fs::write(agg_dir.path().join("a.inc"), &half).unwrap();
+        fs::write(agg_dir.path().join("b.inc"), &half).unwrap();
+        fs::write(
+            agg_dir.path().join("config"),
+            "[include]\n\tpath = a.inc\n[include]\n\tpath = b.inc\n",
+        )
+        .unwrap();
+        let agg_err = load_git_upload_pack_filter_policy(agg_dir.path())
+            .expect_err("aggregate include > 1 MiB must fail closed");
+        assert!(
+            agg_err.contains("exceeds") || agg_err.contains("budget"),
+            "err={agg_err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn custom_upload_pack_enforces_local_filter_policy_before_spawning() {
+        let repo = tempfile::tempdir().expect("tempdir");
+        fs::write(
+            repo.path().join("config"),
+            "[uploadpack]\n\tallowfilter = false\n",
+        )
+        .expect("write git config");
+
+        let sentinel = repo.path().join("spawned.txt");
+        let client = LocalClient {
+            repo_path: repo.path().to_path_buf(),
+            source_type: RepoType::GitRepo,
+            upload_pack: Some(format!("sh -c 'touch {}'", sentinel.display())),
+        };
+        let err = client
+            .fetch_objects_with_unshallow(
+                &[],
+                &["0123456789abcdef0123456789abcdef01234567".to_string()],
+                &[],
+                None,
+                false,
+                Some(ObjectFilter::BlobNone),
+            )
+            .await
+            .err()
+            .expect("custom upload-pack must be blocked when allowfilter = false");
+        assert!(
+            err.to_string().contains("uploadpack.allowfilter is false"),
+            "err={err}"
+        );
+        assert!(
+            !sentinel.exists(),
+            "custom upload-pack must not be spawned if filter policy rejects the request"
         );
     }
 }

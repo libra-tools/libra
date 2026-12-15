@@ -614,23 +614,20 @@ fn alternates_rejects_cross_kind_blake3() {
 
 #[test]
 fn alternates_rejects_unknown_base_format() {
-    use sea_orm::{ConnectionTrait, Database};
-
     let (base, _oid) = committed_repo("poison-base");
-    let db_path = base.path().join(".libra/libra.db");
-    let url = format!("sqlite:{}?mode=rwc", db_path.to_string_lossy());
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
     rt.block_on(async {
-        let db = Database::connect(&url).await.expect("connect");
-        db.execute_unprepared(
-            "UPDATE config_kv SET value='not-a-real-format' WHERE key='core.objectformat'",
-        )
-        .await
-        .expect("poison");
-        db.close().await.ok();
+        let store =
+            libra::storage::runtime::open_repo_config_store_read_write(&base.path().join(".libra"))
+                .await
+                .expect("open repo config store");
+        store
+            .set("core.objectformat", "not-a-real-format", false)
+            .await
+            .expect("poison");
     });
 
     let borrower = tempfile::tempdir().expect("borrower");
@@ -673,8 +670,44 @@ fn test_alternates_prune_dry_run_writes_no_objects() {
         "alternates add",
     );
 
+    let ops_before = {
+        let log_out = run_libra_command(&["--json", "op", "log"], p);
+        assert_cli_success(&log_out, "op log before alternates dry-run");
+        super::parse_json_stdout(&log_out)["data"]["operations"]
+            .as_array()
+            .map(|a| a.len())
+            .unwrap_or(0)
+    };
     let before = super::count_objects_snapshot(p);
     let out = run_libra_command(&["alternates", "prune", "--dry-run"], p);
     assert_cli_success(&out, "alternates prune --dry-run");
     super::assert_no_objects_written(p, &before, "alternates prune --dry-run");
+    let ops_after_dry = {
+        let log_out = run_libra_command(&["--json", "op", "log"], p);
+        assert_cli_success(&log_out, "op log after alternates dry-run");
+        super::parse_json_stdout(&log_out)["data"]["operations"]
+            .as_array()
+            .map(|a| a.len())
+            .unwrap_or(0)
+    };
+    assert_eq!(
+        ops_after_dry, ops_before,
+        "alternates prune --dry-run must not record an operation"
+    );
+
+    // Non-preview form still executes its operation boundary.
+    let real = run_libra_command(&["alternates", "prune"], p);
+    assert_cli_success(&real, "alternates prune");
+    let ops_after_real = {
+        let log_out = run_libra_command(&["--json", "op", "log"], p);
+        assert_cli_success(&log_out, "op log after alternates prune");
+        super::parse_json_stdout(&log_out)["data"]["operations"]
+            .as_array()
+            .map(|a| a.len())
+            .unwrap_or(0)
+    };
+    assert!(
+        ops_after_real > ops_after_dry,
+        "non-preview alternates prune must record an operation ({ops_after_dry} -> {ops_after_real})"
+    );
 }

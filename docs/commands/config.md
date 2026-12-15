@@ -9,14 +9,14 @@
 
 ```
 libra config <subcommand> [options]
-libra config set [--global | --system] [--add | --append] [--all] [--value <pattern>] [--fixed-value] [--encrypt] [--plaintext] [--stdin] <key> [<value>]
-libra config get [--global | --system] [--all] [--reveal] [--regexp] [--value <pattern>] [--fixed-value] [--show-origin] [--show-scope] [-d <default>] <key>
-libra config list [--global | --system] [--name-only] [--show-origin] [--show-scope] [--vault] [--ssh-keys] [--gpg-keys]
-libra config unset [--global | --system] [--all] [--value <pattern>] [--fixed-value] <key>
-libra config rename-section [--global | --system] <old> <new>
-libra config remove-section [--global | --system] <name>
+libra config set [--global | --system | --worktree] [--add | --append] [--all] [--value <pattern>] [--fixed-value] [--encrypt] [--plaintext] [--stdin] <key> [<value>]
+libra config get [--global | --system | --worktree] [--all] [--reveal] [--regexp] [--value <pattern>] [--fixed-value] [--show-origin] [--show-scope] [-d <default>] <key>
+libra config list [--global | --system | --worktree] [--name-only] [--show-origin] [--show-scope] [--vault] [--ssh-keys] [--gpg-keys]
+libra config unset [--global | --system | --worktree] [--all] [--value <pattern>] [--fixed-value] <key>
+libra config rename-section [--global | --system | --worktree] <old> <new>
+libra config remove-section [--global | --system | --worktree] <name>
 libra config import [--global]
-libra config path [--global | --system]
+libra config path [--global | --system | --worktree]
 libra config doctor --global-schema
 libra config generate-ssh-key --remote <name>
 libra config generate-gpg-key [--name <name>] [--email <email>] [--usage <usage>]
@@ -28,14 +28,14 @@ libra config remove-gpg-key [--force]
 Git-compatible flag style is also supported (hidden from help):
 
 ```
-libra config [--get | --get-all | --unset | --unset-all | -l | --add | --import | --get-regexp | --show-origin] [--local | --global | --system] [-z | --null] [--type <t> | --bool | --int | --path] [key] [value] [-d <default>]
+libra config [--get | --get-all | --unset | --unset-all | -l | --add | --import | --get-regexp | --show-origin] [--local | --global | --system | --worktree] [-z | --null] [--type <t> | --bool | --int | --path] [key] [value] [-d <default>]
 libra config --remove-section <name>
 libra config --rename-section <old-name> <new-name>
 ```
 
 ## Description
 
-`libra config` reads and writes configuration values across three scopes: **local** (repository-level, stored in `.libra/libra.db`), **global** (user-level, stored in `<XDG_CONFIG_HOME or ~/.config>/libra/config.db`; an existing legacy `~/.libra/config.db` is copied there automatically on first use and kept as a backup), and **system** (machine-wide, stored in `/etc/libra/config.db`; lowest cascade precedence, plain config only — no vault). Each database uses SQLite with a `config_kv` table.
+`libra config` reads and writes configuration values across four scopes: **worktree** (this worktree only, stored under the worktree gitdir in `config-worktree/`; highest precedence and independent per linked worktree), **local** (repository-level, stored in `.libra/libra.db`), **global** (user-level, stored in `<XDG_CONFIG_HOME or ~/.config>/libra/config.db`; an existing legacy `~/.libra/config.db` is copied there automatically on first use and kept as a backup), and **system** (machine-wide, stored in `/etc/libra/config.db`; lowest cascade precedence, plain config only — no vault). Each database uses SQLite with a `config_kv` table.
 
 Unlike Git's plaintext INI files or jj's TOML files, Libra stores configuration in a transactional database with integrated vault encryption. Sensitive values (API keys, tokens, SSH private keys) are automatically encrypted at rest using AES-256-GCM.
 
@@ -44,7 +44,7 @@ The command supports two invocation styles:
 1. **Subcommand style** (preferred): `libra config set key value`, `libra config get key`
 2. **Git-compatible flag style** (hidden): `libra config --get key`, `libra config key value`
 
-When reading a value with `get`, Libra cascades through scopes in precedence order: local, then global, then system. The first match wins; an unreadable system database is skipped.
+When reading a value with `get`, Libra cascades through scopes in precedence order: worktree, then local, then global, then system. The first match wins; an unreadable system database is skipped. `list without a scope prints every scope in insertion order`: system → global → local → worktree, preserving duplicate keys as separate rows.
 
 ### `core.objectformat` is fixed at init
 
@@ -62,11 +62,37 @@ the key through the database layer; only the `config` command surface is
 gated. A `core.objectformat` row under **global** or **system** scope is not
 consumed by repository commands and is unchanged by this guard.
 
+### Hyphen-prefixed values
+
+Values beginning with '-' are accepted after the key. A value that starts with a dash (for example `-trailing-space`, `--no-ff`, `-n`, `--stat`, `-refname`, `--log=3`, or `---weird`) is accepted verbatim once the key has been given, including tokens that spell a top-level option name such as `--get`, `--json=compact`, or `--global`; options are recognised only before the key (`libra config <options> <key> <value>` and `libra config set <key> <value>`), except that `-d` / `--default` (including `--default=<val>` and `-d<val>`) remains parsed as the default-value option when passed after a bare key. Legacy `--` separation (`libra config <key> -- <value>`) remains supported but is no longer required.
+
 ### Bare `libra config <key>`
 
-A single positional argument with no value is a **read**, matching `git config <key>`. It prints the stored value and exits 0, returns the **last** value of a multi-valued key, cascades local → global → system exactly as `get` does, and renders an encrypted value as `<REDACTED>` (use `config get --reveal` for the plaintext). A key that is not set exits **1** with `LBR-CLI-002`. `-z`/`--null` applies here exactly as it does to `get`, terminating the value with NUL instead of a newline.
+A single positional argument with no value is a **read**, matching `git config <key>`. A default is supported for an ordinary bare-key read. It prints the stored value and exits 0, returns the **last** value of a multi-valued key, cascades worktree → local → global → system exactly as `get` does, and renders an encrypted value as `<REDACTED>` (use `config get --reveal` for the plaintext). When `--default <val>` / `-d <val>` is supplied (before or after `<key>`), a missing key falls back to `<val>` (including empty `--default ""`), respects `--type` / `-z` / `--json` / `--machine` / `--file`, and emits `command line:` for `--show-origin` and `command` for `--show-scope`; outside a repository, bare-key default reads cascade across global/system scopes without requiring a local repository and are classified as read-only (`MutationClass::ReadOnly`). A key that is not set without `--default` exits **1** with `LBR-CLI-002`. `-z`/`--null` applies here exactly as it does to `get`, terminating the value with NUL instead of a newline.
 
-**Intentional difference from Git:** for a *protected* key — one Libra classifies as a secret (`vault.env.*`, `auth.token.*`, `*.privkey`, or a last segment containing `secret`, `token`, `password`, `credential`, `apikey`, `accesskey`, `privatekey` or `secretkey`) — the bare form keeps Libra's interactive secure-assignment path: it prompts for a **new** value with echo off instead of printing the stored one. With no terminal available it reports `missing value for protected key '<key>' (non-interactive environment)` and exits 2. Read a protected key with `libra config get <key>`, which returns `<REDACTED>`. This divergence is registered in `COMPATIBILITY.md`.
+**Intentional difference from Git:** for a *protected* key — one Libra classifies as a secret (`vault.env.*`, `auth.token.*`, `*.privkey`, or a last segment containing `secret`, `token`, `password`, `credential`, `apikey`, `accesskey`, `privatekey` or `secretkey`) — the bare form keeps Libra's interactive secure-assignment path: it prompts for a **new** value with echo off instead of printing the stored one (and refuses bare protected keys combined with `--default` without prompting or writing). With no terminal available it reports `missing value for protected key '<key>' (non-interactive environment)` and exits 2. Read a protected key with `libra config get <key>`, which returns `<REDACTED>`. This divergence is registered in `COMPATIBILITY.md`.
+
+### Single-invocation `-c <key>=<value>` syntax and positioning
+
+Libra accepts Git's root `-c <key>=<value>` option (both separated `-c key=value` and joined `-ckey=value`, repeatable) **only before the subcommand**:
+
+```bash
+libra -c <section>[.<subsection>].<variable>=<value> <command> [args...]
+```
+
+- **Position, pre-scan boundaries, and local `-c` compatibility:** root `-c` is not a global flag; passing `-c` after a subcommand delegates to that subcommand's own `-c` option (`diff-tree -c`, `grep -c`, `shortlog -c`, `ls-files -c`, `commit -c`, `branch -c`) or fails with `LBR-CLI-002` (exit 129) if the subcommand defines no `-c` (for example `libra status -c ...`). Pre-clap argv rewrites (`log -1`, `reflog -1`, `format-patch -1`, `index-pack --progress`, `reset -- <path>`, `show -- <path>`, bare `stash`), `status` argv normalization, telemetry command-name resolution, error classification, `log` option ordering/conflict checks, and legacy `config` hyphen-leading positional values skip leading `-c` operands (separated, joined, repeated) and stop at top-level `--`. Startup error/tracing output-flag scanning (`OutputConfig::resolve_from_argv`) operates directly on raw `OsString` tokens so invalid `-c` operands like `-c --machine`, `-c --json`, `-c--machine`, or non-UTF-8 operands never trigger or swallow external `--json`/`--machine` flags, and subcommand-local `-c` never swallows following output flags.
+- **Desktop `libra ui` refusal (`CO-31`):** root `-c` is not supported with `libra ui`. Any `-c ... ui` combination (including the library dispatcher) fails before entering the GUI launch branch with `LBR-CLI-002` (exit 129) and a fixed diagnostic that never echoes operands; standalone `--json` still formats the refusal. Run `libra ui` without `-c` to open the desktop window.
+- **Value and token boundaries (`-c <key>[=<value>]`):** `-c <key>=<value>` splits on the **first `=` only**; values may be empty (`-c key=`, preserved as present-empty in strict scalar reads without falling back to persistent scopes), contain additional `=` characters, or start with `-` (`-c core.flag=-v`, not treated as an option). Since Wave AG (`LSD-07` / `#950`), valueless / key-only `-c <key>` (and valueless keys in `--file`, SQLite, and Redb stores) is also supported as a Git-compatible valueless config entry (implicit boolean `true` for boolean readers, and surfaced as missing-value where a string is required, such as `log.excludeDecoration`). Missing operand (`libra -c`), non-UTF-8 operands, and undeclared long aliases (`--c`, `--config`) still fail cleanly with `LBR-CLI-002` (exit 129).
+- **Key syntax and identity:** `<section>` and `<variable>` must be non-empty, start with an ASCII letter (`A-Z`/`a-z`), and continue only with ASCII letters, digits, or `-` (underscores, other punctuation, whitespace/control characters, and non-ASCII characters are rejected); both are compared ASCII case-insensitively. An optional `<subsection>` must be non-empty, may contain dots and non-ASCII characters, must not contain control characters, and is preserved verbatim and compared case-sensitively. When the same key identity is given multiple times, the last occurrence wins.
+- **Protected/reserved keys and value-free diagnostics (`CO-14`/`CO-27`/`CO-28`/`CO-15`, updated Wave AH `GIC-02`):** protected and reserved keys — `core.objectformat` (fixed at `libra init`), `upgrade.*` (managed via `libra config --global` / `libra upgrade`), `auth.token.*` (owned by `libra auth`), vault keys (`vault.env.*`, `*.privkey`, `vault.unsealkey`, `vault.roottoken*`, `vault.gpg.seckey_enc`), `core.askpass`, and sensitive variable names (`secret`, `token`, `password`, `credential`, `privatekey`, `accesskey`, `apikey`, `secretkey`, keeping the existing `pubkey`/`publickey` exemption) — are classified on the raw argv before alias expansion, clap parsing, general key syntax validation, or any persistent config/repository file open, and rejected with `LBR-CLI-002` (exit 129) using a fixed canonical-key diagnostic that never leaks the value across human stderr, `--json`, `--machine`, warnings, or `LIBRA_LOG` tracing. Since Wave AH (`GIC-02` / `#557`), bounded `-c include.path=<file>` and `-c includeIf.{onbranch,gitdir,gitdir/i}:<cond>.path=<file>` (max include depth 10, cycle guard, 1 MiB file cap) are evaluated in the shared cascade and on `init` re-initialization, failing closed on malformed included config before any repository write. Ordinary non-protected keys follow existing diagnostics (including echoing invalid plain values in history config, `config --type`, and non-strict readers); do not pass secrets via `-c` on ordinary keys because argv entries are visible in shell history and process listings.
+- **Invocation scope, revocable worker leases, and shared readers (`CO-13`/`CO-20`/`CO-34`/`CO-02`/`CO-30`/`CO-10`/`CO-32`/`CO-33`/`CO-35`/`CO-11`/`CO-03`/`CO-12`):** parsed overrides are bound to a strictly task-local revocable lease (`CliConfigOverrideLease`, no process-global fallback). Unbound direct library readers, pre-lock capture/upgrade/MCP workers, and unpropagated spawned tasks/threads never observe another invocation's overrides. Authorized `tokio::spawn`, `spawn_blocking`, and `std::thread` workers must explicitly capture and rebind the lease; on normal return, error, help early exit, panic, or future cancellation, the lease is atomically revoked so subsequent reads return `None` and waiting workers perform controlled shutdown without emitting output or persisting state for strings copied before revocation.
+  - **Strict scalar cascade (`CO-02`):** `read_cascaded_config_value_strict` honors last-wins precedence, preserves present-empty values without fallback, skips decrypting shadowed persistent ciphertext, and delegates misses verbatim — covering `init.defaultBranch` (explicit `init -b` wins), `merge.log`, `status.branch` (short format only; `--porcelain` keeps its exception), `core.quotePath`, `pull.rebase` (`branch.<name>.rebase` and CLI flags still take precedence), and `diff.srcPrefix`/`diff.dstPrefix` (explicit prefix flags still win).
+  - **`switch` direct reader (`CO-30`):** `libra -c checkout.defaultRemote=<remote> switch <branch>` and `libra -c checkout.guess=<bool> switch <branch>` honor last-wins invocation overrides (`--no-guess`/`--guess` still win; present-empty `-c checkout.defaultRemote=` shadows persistent remotes and exits 128 as ambiguous; malformed `checkout.guess` keeps its existing invalid-config error; overrides are never persisted). Plain `libra checkout <branch>` does not implement remote-tracking guessing; use `libra switch --track <remote>/<branch>` instead.
+  - **Non-strict, `core.fileMode`, and decrypted scalars (`CO-10`/`CO-32`/`CO-33`/`CO-35`):** `read_cascaded_config_value` (`commit.verbose`, `user.name`/`user.email` with `GIT_AUTHOR_*`/`GIT_COMMITTER_*` env precedence intact) and `read_cascaded_config_value_decrypted` trim whitespace and fall back to persistent scopes on empty/whitespace-only overrides; non-empty decrypted overrides skip vault decryption. `core_file_mode()` serves as the single helper for `add`, `status` (foreground validation, full scan, and `--check-dirty` cache), `diff`, `commit` (`-a` and pathspec), `stash` (whole-tree and pathspec `push`), and `update-index`: both `core.fileMode` and `core.filemode` spellings behave equivalently, absent overrides retain the platform default (`true` on Unix, `false` elsewhere), explicit `--chmod`/`--cacheinfo` keep precedence, and invalid booleans fail closed.
+  - **Fresh reader and path cache (`CO-11`):** `read_cascaded_config_value_fresh_conn` and `optional_cascaded_config_path` (`core.excludesFile`) apply non-empty overrides, fall back on empty/whitespace overrides, preserve local-`Unusable` isolation (never falling back to global on a damaged local store), explicitly rebind the revocable lease on sync worker threads, and bypass `CONFIG_PATH_CACHE` reads and writes whenever overrides are active so warmed caches are bypassed and subsequent non-override calls are never polluted.
+  - **Internal aggregates (`CO-03`/`CO-12`):** `read_cascaded_config_keys_by_prefix_strict` (`mergetool.*`) keeps ASCII case-insensitive prefix matching and raw-string `BTreeSet` deduplication so `libra mergetool` fails closed on unknown overridden `mergetool.*` keys and runs supported `merge.tool` / `mergetool.<tool>.cmd` overrides without persisting them. `read_cascaded_subsection_values_strict` (`merge.<driver>.driver`) applies last-wins per case-sensitive (and dotted) subsection, preserves present-empty values, filters shadowed persistent rows before vault decryption, and powers `libra merge` custom merge drivers.
+- **`libra config` exact reads, multi-value reads, `--default`, and origin/scope (`CO-01`/`CO-08`/`CO-09`, Wave AH `GIC-02` closing `DEFER-CFG-02`):** unscoped cascade exact reads (`config get`, hidden `config --get`, ordinary bare `config <key>`, and ordinary bare `config --default <val> <key>`) as well as multi-value/list queries (`config --get-all`, `--get-regexp`, `--list`/`-l`, and `value-pattern` matching) resolve in order `command → worktree → local → global → system` (last override wins; present-empty `-c key=` counts as present and suppresses `--default`; `--type`/`--bool`/`--int`/`--path` canonicalization applies identically). Explicit scopes (`--local`, `--global`, `--system`, `--worktree`, and `--file`) isolate to their explicit target scope; legal `config set` writes only its explicit target scope and never persists `-c` overrides. `--show-origin` displays `command line:`, `--show-scope` displays `command`, and `--json`/`--machine` report `"origin": "command line:"`, `"scope": "command"`, `"default_applied": false`. Bare protected keys combined with `--default` and an ordinary `-c` continue to fail with `LBR-CLI-002` without prompting or writing.
+- **Wave AH `-c` reader closeout (`GIC-02` / `#557` & `CSN-04` / `#762`):** `trailer.*` (`ifexists`/`where`/`ifmissing`/`separators`/`trailer.<token>.{key,ifexists,ifmissing,where,command}`), `diff.indentHeuristic` (default `true`), `core.quotePath` (`diff`/`show`/`blame`), `repack.writeBitmaps`, `status.displayCommentPrefix`, `core.logAllRefUpdates` (`branch --create-reflog`), `advice.amWorkDir`/`advice.mergeConflict`, `transfer.hideRefs`, and `i18n.commitEncoding`/`i18n.logOutputEncoding` are all wired into the shared `-c` cascade across SQLite and Redb. Remaining narrow keys (`core.editor`, `diff.external`, plain `checkout` remote guessing) continue to prefer env/persistent config or explicit CLI flags.
 
 ## Configuration schema compatibility
 
@@ -380,7 +406,7 @@ libra config set vault.env.GEMINI_API_KEY
 
 #### `get <key>`
 
-Retrieve a configuration value. Cascades local → global → system scope, returning the first match (an unreadable system database is skipped).
+Retrieve a configuration value. Cascades worktree → local → global → system scope, returning the first match (an unreadable system database is skipped).
 
 | Flag | Description |
 |------|-------------|
@@ -391,7 +417,7 @@ Retrieve a configuration value. Cascades local → global → system scope, retu
 | `--value <pattern>` | Only return values matching this pattern (regexp unless `--fixed-value`) |
 | `--fixed-value` | Treat the value pattern as a literal byte string instead of a regexp |
 | `--show-origin` | Prefix each record with its origin (`file:<database path>`) |
-| `--show-scope` | Prefix each record with its scope (`local`, `global`, or `system`) |
+| `--show-scope` | Prefix each record with its scope (`worktree`, `local`, `global`, or `system`) |
 
 ```bash
 # Simple get
@@ -486,9 +512,9 @@ libra config path --global
 # Output: /home/user/.config/libra/config.db
 ```
 
-#### `edit`
+#### `edit` / `-e` / `--edit`
 
-Not supported. Libra uses SQLite storage, which cannot be safely round-tripped through a text editor. See [Design Rationale](#design-rationale-why-different-from-gitjj) for details.
+Open the selected scope in your editor. Libra exports the scope to a `0600` temporary file in Git config format, validates the edited text, and writes back only changed entries after a successful parse. Encrypted entries are exported as commented read-only placeholders (`# key = <REDACTED> (read-only)`); editing or deleting the placeholder does not change the encrypted value. A syntax error writes nothing and keeps the temporary file path in the error message.
 
 #### `generate-ssh-key --remote <name>`
 
@@ -532,7 +558,18 @@ Import an existing OpenPGP signing key from the local GnuPG home or an armored f
 | `--passphrase-file <path>` | Read the key passphrase from a file (required for protected keys in non-interactive use) |
 | `--replace` | Replace the active key, archiving the current public key into history first |
 
-**`libra init` already mints an active signing key** (`source: generated`, `vault.signing=true`), so adopting your own key on a default repository requires `--replace`; without it the import fails closed with `LBR-CONFLICT-002` ("an active GPG key already exists; pass `--replace`"). The replaced key's public half is archived, so signatures it already made keep verifying.
+**`libra init` already mints an active vault GPG key** (`source: generated`, with `vault.signing` left unset so commits are unsigned until opted in), so adopting your own key on a default repository requires `--replace`; without it the import fails closed with `LBR-CONFLICT-002` ("an active GPG key already exists; pass `--replace`"). The replaced key's public half is archived, so signatures it already made keep verifying.
+
+GnuPG home discovery (`import-gpg-key --list` and `--key`) and commit OpenPGP signing/verification resolve `gpg.program` via the strict `-c` → local → global → system cascade: an unset or blank value defaults to `"gpg"` for `import-gpg-key` and to the built-in vault key for commit signing/verification, a leading `~/` is expanded against `$HOME`, and an unreadable local or global config store fails closed with `LBR-IO-001` instead of silently falling back.
+
+Related signing and verification keys (all read via the strict `-c` → local → global → system cascade with leading `~/` expanded for file/program paths):
+
+- `gpg.format`: strict case-sensitive lowercase `openpgp` (default), `ssh`, or `x509` (`x509` returns `LBR-UNSUPPORTED-001`; invalid casing or unknown values fail closed with `LBR-CLI-002` when signing is active).
+- `user.signingkey`: default signing key when `-S<keyid>` is omitted — key id/fingerprint for `gpg.program`, or a literal public key (`key::<pubkey>` / `ssh-...`, routed through `ssh-agent`), `.pub` path (routed through `ssh-agent`), or private key file path (no agent required) for `gpg.format=ssh`.
+- `gpg.ssh.program`: external SSH signing/verification executable (defaults to `ssh-keygen`).
+- `gpg.ssh.allowedSignersFile`: OpenSSH allowed-signers file used when verifying `-----BEGIN SSH SIGNATURE-----` commits (supports `namespaces="git"`, `valid-before`, `valid-after`, and multiple principals).
+- `gpg.ssh.revocationFile`: optional OpenSSH key revocation list passed via `-r <file>` to `ssh-keygen -Y verify`; revoked keys fail verification, while a configured path that does not exist emits `warning: ssh signing revocation file configured but not found: <path>` on stderr and continues verification as if unset.
+- `gpg.minTrustLevel`: case-insensitive minimum signature trust level (`undefined`, `never`, `marginal`, `fully`, `ultimate`); invalid values fail with `LBR-CLI-002` (`invalid value for 'gpg.mintrustlevel'`). Applies to both OpenPGP and SSH signatures and combines with `merge --verify-signatures`'s built-in `marginal` floor by taking the stricter of the two.
 
 ```bash
 libra config import-gpg-key --list                                   # discover candidates (no writes)
@@ -578,6 +615,7 @@ These flags are global (apply to any subcommand):
 | `--local` | Use repository config (`.libra/libra.db`). This is the default for writes. |
 | `--global` | Use global user config (`<XDG_CONFIG_HOME or ~/.config>/libra/config.db`; a legacy `~/.libra/config.db` is the active fallback until the first access migrates it). |
 | `--system` | Use system-wide config (`/etc/libra/config.db`, overridable via `LIBRA_CONFIG_SYSTEM_DB`). Lowest cascade precedence; writing it usually requires elevated privileges. Vault-encrypted secrets are **not** supported in this scope (see Design Rationale). |
+| `--worktree` | Use this worktree's independent overlay (`<local gitdir>/config-worktree/`). Highest cascade precedence; values are independent for each linked worktree and use the repository vault for encryption/redaction. |
 
 ### Hidden Git-Compatible Flags
 
@@ -829,25 +867,31 @@ The auto-upgrade configuration is a reserved namespace stored in
 `{LIBRA_HOME}/upgrade/settings.json` (default `~/.libra/upgrade/settings.json`;
 override the base directory with the `LIBRA_HOME` environment variable — and
 when `LIBRA_CONFIG_GLOBAL_DB` isolates the global config database, the
-settings follow it to that database's directory), never in the SQLite stores.
-Only these single-value, `--global` operations are supported:
+settings follow it to that database's directory), never in `config_kv`.
+Only these single-value, `--global` operations are supported for
+`upgrade.mode` and `upgrade.channel`:
 
 | Operation | Behavior |
 | --- | --- |
-| `set --global upgrade.mode <v>` | Accepts `auto`/`manual`/`off` (case-insensitive); anything else is a usage error. Written atomically. |
+| `set --global upgrade.mode <v>` | Accepts `auto`/`manual`/`off` (case-insensitive); anything else is a usage error. Written atomically while preserving any stored `upgrade.channel`. |
 | `get --global upgrade.mode` | Reads the stored mode; a missing file reads as `off`; a corrupt file is a hard error (`LBR-UPGRADE-001`). |
-| `unset --global upgrade.mode` | Resets `mode` to `off` and **keeps** the file. |
-| `list --global [--show-origin]` | Renders the file-backed entry with origin `file:{path}`. |
+| `unset --global upgrade.mode` | Resets `mode` to `off` and **keeps** the file (preserving any stored `upgrade.channel`). |
+| `set --global upgrade.channel <v>` | Accepts `stable`/`beta` (case-insensitive); anything else is a usage error. Written atomically to `settings.json` while preserving `upgrade.mode` (never written to `config_kv`). |
+| `get --global upgrade.channel` | Reads the stored release channel; a missing or legacy file without `channel` reads as `stable`; a corrupt file is a hard error (`LBR-UPGRADE-001`). |
+| `unset --global upgrade.channel` | Clears the explicit `channel` override (effective channel falls back to `stable`) while preserving `upgrade.mode`. |
+| `list --global [--show-origin]` | Renders file-backed `upgrade.mode` (and `upgrade.channel` when explicitly set) with origin `file:{path}`. |
 
 Every other spelling that could reach the namespace fails closed as a usage
-error (`LBR-CLI-002`, exit 129): local/system scopes, `--add`, `--get-all`,
-`--unset-all`, `--type` conversion, `--encrypt`/`--plaintext`/`--stdin`,
+error (`LBR-CLI-002`, exit 129): local/system/worktree/omitted scopes, `--add`,
+`--get-all`, `--unset-all`, `--type` conversion, `--encrypt`/`--plaintext`/`--stdin`,
 `--remove-section`/`--rename-section`, `--default`, combinations of multiple
 action spellings, padded key/value spellings (no whitespace normalization),
-and `--get-regexp` patterns that can match `upgrade.mode`. `config import`
-skips `upgrade.*` entries with a warning, and `list` plus non-matching
-`--get-regexp` patterns suppress any stale `upgrade.*` rows found in SQLite so
-the settings file stays the single source of truth. A damaged settings file is
+unknown `upgrade.*` keys, and `--get-regexp` patterns that can match
+`upgrade.mode`. `config import` skips `upgrade.*` entries with a warning;
+`list` and `--get-regexp` patterns that do not match `upgrade.mode` suppress
+any stale `upgrade.*` rows found in the config database (projecting the
+file-backed `upgrade.channel` entry when matching and explicitly set) so the
+settings file stays the single source of truth. A damaged settings file is
 `LBR-UPGRADE-001`.
 
 Resolution order for runtime config-backed environment variables is:
@@ -881,9 +925,9 @@ Git stores configurations in plaintext INI files, which is inherently insecure f
 
 What it deliberately does **not** support is the vault: storing encrypted secrets (`vault.*` keys or `--encrypt` values) in the system scope is rejected with a usage error. In a multi-user OS environment, a system-level unseal key under root-owned `/etc/libra` would either be unreadable to regular users (breaking decryption) or world-readable (defeating the encryption). System-wide *secrets* should be handled at the OS/environment level; Libra keeps the vault to `--global` (user-level) and `--local` (repository) scopes.
 
-### Why no `config edit`?
+### How does `config edit` stay safe on SQLite?
 
-Libra uses a SQLite database (`config_kv` table) instead of plaintext files. Exporting database rows to a text editor and parsing the unified diff back into SQL `UPDATE`/`DELETE` statements is dangerous. Specifically, for multi-value keys (e.g., `remote.origin.fetch`), the plaintext representation lacks row-level primary keys. Reordered, partially modified, or deleted lines would prevent Libra from accurately mapping text changes to database rows, inevitably leading to data loss or corruption. To guarantee data consistency, you must use the robust `set`, `--add`, `unset`, and `list` commands.
+Libra exports the scope to a private `0600` Git-format temporary file and parses the edited text before touching the database. Only keys whose value list actually changed are rewritten; unchanged keys are left alone, and encrypted entries are shown as commented read-only `<REDACTED>` placeholders whose removal or edit is ignored. A parse failure writes nothing and reports the kept temporary path. For scripted changes, `set`, `--add`, `unset`, and `list` remain the precise interface.
 
 ### Why built-in SSH/GPG key management?
 
@@ -905,7 +949,7 @@ Git exits with code 1 when a key is not found, which is indistinguishable from o
 | Subcommand style | No | Yes (`set/get/list/edit/path`) | Yes (`set/get/list/unset/import/path`) |
 | Get value | `git config key` | `jj config get key` | `libra config get key` |
 | List | `git config -l` | `jj config list` | `libra config list` |
-| Edit in editor | `git config -e` | `jj config edit` | Not supported (SQLite storage) |
+| Edit in editor | `git config -e` | `jj config edit` | `libra config edit` / `-e` / `--edit` |
 | Regex search | `git config --get-regexp` | No | `libra config get --regexp` |
 | Show origin | `git config --show-origin` | No | `libra config list --show-origin` |
 | Type coercion | `--type=bool\|int\|path` | No (TOML types) | `--type=bool\|int\|path` + `--bool`/`--int`/`--path` (canonicalize on both read and set) |
@@ -922,10 +966,10 @@ Git exits with code 1 when a key is not found, which is indistinguishable from o
 | Env var resolution | No fallback | No fallback | **CLI -> env -> repo -> global** |
 | Config file path | N/A | `jj config path` | **`libra config path`** |
 | Conditional config | `includeIf` | `[[when]]` blocks | Not supported |
-| Worktree scope | `--worktree` | `--workspace` | Not supported |
-| Arbitrary file | `--file <path>` | No | Not supported |
+| Worktree scope | `--worktree` | `--workspace` | **`--worktree`** |
+| Arbitrary file | `--file <path>` | No | **`--file <path>` / `-f <path>`** (read/write Git-format files; `--file -` reads stdin) |
 | Storage format | INI text files | TOML text files | **SQLite + vault** |
-| Scopes | system/global/local/worktree | user/repo/workspace | **system/global/local** (system: plain config only, no vault; no worktree scope) |
+| Scopes | system/global/local/worktree | user/repo/workspace | **system/global/local/worktree** (system: plain config only, no vault) |
 | Name-only listing | `--name-only` | No | **`--name-only`** |
 | Multi-value add | `--add` | No | **`set --add`** |
 | Stdin input | No | No | **`set --stdin`** |
@@ -939,7 +983,6 @@ Git exits with code 1 when a key is not found, which is indistinguishable from o
 | `LBR-REPO-001` | Not inside a libra repository (for local scope) | Initialize with `libra init` or use `--global` |
 | `LBR-CLI-002` | Vault-encrypted secret (`vault.*`/`--encrypt`) in `--system` scope | Use `--global` or `--local` for vault secrets |
 | `LBR-CLI-003` | Key not found and no `--default` provided | Check key name with `libra config list` |
-| `LBR-CLI-002` | `edit` subcommand used (not supported) | Use `set`, `get`, `unset`, `list` subcommands |
 | `LBR-IO-001` | Failed to read config database | Check file permissions on `.libra/libra.db` |
 | `LBR-IO-001` | Explicit scope config store missing or unreadable (`--system --list`, `--global --list`) | Check file existence and permissions on configuration database |
 | `LBR-IO-002` | Failed to write config database | Check file permissions and disk space |
@@ -948,7 +991,7 @@ Git exits with code 1 when a key is not found, which is indistinguishable from o
 
 - `libra vault` has been removed. Use `libra config generate-ssh-key`,
   `libra config generate-gpg-key`, and `libra config get vault.*` instead.
-- `libra config edit` is not supported (see Design Rationale above).
+- `libra config edit` / `-e` / `--edit` exports the scope to a Git-format temporary file, validates it, and writes back changed entries only.
 - Old repositories may still contain legacy `vault.gpg_pubkey` entries; new writes use
   `vault.gpg.pubkey`.
 
@@ -1001,6 +1044,43 @@ for SSH to exit before requesting termination, within a two-second total
 cleanup deadline. Captured-output tasks are cancelled when their owner exits or
 their deadline expires, including when a descendant keeps a pipe open.
 
+### GitHub SSH over port 443
+
+Some networks block, reset or throttle SSH on port 22. GitHub serves the same
+SSH endpoint on `ssh.github.com` port 443, and OpenSSH can route `github.com`
+there through `~/.ssh/config`.
+
+When a `github.com` SSH connection is closed, refused or times out before Git
+negotiation, Libra offers to set that up for you. It shows the exact block and
+the file it will edit, and waits for `yes` or `no`:
+
+```text
+Host github.com
+    Hostname ssh.github.com
+    Port 443
+    User git
+```
+
+On `yes`, Libra appends the block to `~/.ssh/config` (creating the file with
+mode `0600` when it is missing), confirms with `ssh -G` that the new route is in
+effect, and retries the connection once. If an earlier entry in your SSH
+configuration overrides the block, Libra removes it again and leaves the file
+as it was. Because OpenSSH verifies the new endpoint under its own known-hosts
+entry (`[ssh.github.com]:443`), the first connection may then show the host-key
+confirmation described above.
+
+The offer is made only when all of the following hold:
+
+- the command runs in a human terminal (never for `--json`, `--machine`,
+  non-TTY or piped invocations);
+- the remote URL targets `github.com` on the default SSH port;
+- `ssh -G` reports that `github.com` still resolves to `github.com` port 22,
+  so an existing `Hostname`, `Port` or host alias of yours is never touched.
+
+It is asked at most once per command. Answering `no`, or pressing Enter,
+changes nothing and the original error is reported. To undo the change later,
+delete the block from `~/.ssh/config`.
+
 ### SSH host identity and diagnostic collection
 
 SSH host identity changes retain a distinct fixed warning: the change may
@@ -1035,3 +1115,233 @@ A successful discovery whose child waits for a request normally incurs the full
 100 ms native-exit observation window, once per discovery operation. This is
 separate from the two-second direct-child cleanup budget; no benchmark or
 arbitrary-descendant cleanup guarantee is implied.
+
+pattern unset with no match exits 5.
+
+value pattern replaces one matching value.
+
+invalid set pattern exits 6.
+
+replace-all refuses upgrade.mode.
+
+bool-or-str shortcut matches the type value.
+
+conflicting type switches exit 129.
+
+config --file - reads stdin.
+
+section subcommands match the legacy flags.
+
+path and default stay compatible.
+
+config list matches unscoped list.
+
+config --file reads a git-style file.
+
+regexp no-match exits 1 with empty stdout.
+
+single unset of multiple matches exits 5.
+
+invalid get pattern exits 6.
+
+get value pattern miss exits 1.
+
+nul list records use key newline value nul.
+
+multiline values stay literal and secrets stay redacted.
+
+cascade get skips an unreadable system store.
+
+missing global store follows the recorded git result.
+
+corrupt config stores keep the migration classification.
+
+replace-all rewrites every matching value.
+
+color list and json emit ansi.
+
+expiry-date shortcut matches the type value.
+
+an existing config lock fails with no write.
+
+file writes reject vault options.
+
+edit temp files are mode 0600.
+
+a syntax error in an edit keeps the temp path.
+
+edit placeholders do not change encrypted entries.
+
+edit uses core.editor and fails closed without one.
+
+config unset subcommand matches legacy unset.
+
+config list subcommand matches the legacy flags.
+
+config get without a section exits 1.
+
+missing key get exits 1.
+
+fixed-value unset without a pattern exits 129.
+
+json envelope mirrors the no-section exit.
+
+name-only prints keys.
+
+fixed-value get matches the whole value.
+
+encrypted get stays redacted.
+
+explicit scope list prints one scope.
+
+missing system list exits 128.
+
+unreadable system get exits 1.
+
+fixed-value set replaces the literal value.
+
+upstream replace cases pass.
+
+upstream color get and set pass.
+
+invalid colors fail and do not store.
+
+absolute expiry dates match git timestamps.
+
+upstream expiry get and list pass.
+
+config file read exit-code exception.
+
+edit refuses stdin and blobs.
+
+edit does not export upgrade.mode.
+
+upstream file-write cases match git bytes.
+
+list json keeps order and adds scope.
+
+upstream list and regexp cases pass.
+
+invalid unset pattern exits 6.
+
+invalid key without a section writes nothing.
+
+encrypted unset matches plaintext.
+
+removed_count equals deleted values.
+
+config unrecognized type exit-code exception.
+
+bool-or-int canonicalizes ints and booleans.
+
+replace-all with the wrong arity exits 129.
+
+file reads keep file order.
+
+file and another source together exit 129.
+
+writing stdin or a blob fails.
+
+config blob read resolves a revision.
+
+file origin labels distinguish file blob and stdin.
+
+get prints the last value matching the pattern.
+
+edit imports a changed temp file in one transaction.
+
+config set subcommand matches the legacy write.
+
+fatal: unrecognized --type argument.
+
+bool-or-str and bool-or-int preserve and canonicalize.
+
+type=expiry-date prints a unix timestamp.
+
+config --file writes through a lock and rename.
+
+invalid key pattern exits 6.
+
+key without a section exits 1.
+
+missing key get-all exits 1.
+
+key without a section exits 1 or 2.
+
+regexp success lists matches.
+
+show-origin list honors the selected scope.
+
+show-origin quotes paths and marks command-line defaults.
+
+upstream show-origin cases pass.
+
+upstream show-scope cases pass.
+
+expiry special words match the recorded git result.
+
+cannot overwrite multiple values with a single value.
+
+multi-value overwrite is a conflict.
+
+extended upstream replace cases pass.
+
+get-regexp prints key space value in insertion order.
+
+validation JSON envelope keeps the overridden exit code.
+
+get --default prints the default when the pattern misses.
+
+show-origin prefixes file colon and a TAB.
+
+show-scope prints the scope name and a TAB.
+
+missing key unset exits 5.
+
+upgrade.mode origin is file colon and the settings path.
+
+config --file does not follow include or includeIf.
+
+git config syntax parses like git.
+
+file mutations match git bytes.
+
+unset-all deletes only matching values.
+
+config unset missing key exits 5.
+
+scoped regexp keeps upgrade.mode fail-closed only for global.
+
+already compatible config surface still passes.
+
+type=color prints an ANSI sequence.
+
+config get --value matches the legacy value pattern.
+
+legacy and subcommand config entries match.
+
+explicit system list on a missing store exits 128.
+
+Repository format validation applies to commands that open the repository, but `config` itself is exempt so `core.repositoryformatversion` and `extensions.*` can be repaired.
+
+
+## Wave AC Configuration Keys
+
+- `advice.checkoutAmbiguousRemoteBranchName` (`CFP-05`): controls `hint:` advice when `checkout`/`switch` remote-tracking DWIM matches multiple remotes.
+- `blame.showEmail` (`CSN-01`): default for showing author email in `libra blame` (overridden by `-e`/`--show-email` and `--no-show-email`).
+- `core.hooksPath` (`CSN-06`): sandboxed hook directory override (`core.hooksPath` -> `.libra/hooks` -> `.git/hooks`; supports relative, absolute, and `~/` paths; empty value disables hooks without fallback).
+- `log.showSignature` (`CSN-10`): default signature verification display for `libra log` and `libra show` (overridden by `--show-signature`/`--no-show-signature`).
+- `diff.renames=copies|copy` (`DFP-09`), `core.whitespace` (`tab-in-indent` + `indent-with-non-tab` conflict exit 128; `incomplete-line`/`-incomplete-line`; `DFP-14`/`16`), `color.branch.{upstream,plain}` + `color.branch` > `color.ui` (`RBT-06`), and `core.pager` precedence (`LSD-11`).
+## Wave AE Notes (`GIC-16`)
+
+- Validates `extensions.objectformat` (matching `core.objectformat` and known hash formats) and `extensions.refstorage` (`files` accepted; `reftable` and unknown values rejected) at write time while keeping `config` able to repair invalid repository extension keys (`TC-1706`).
+
+## Wave AG Notes (`LSD-07`, `LSD-08`)
+
+- **Valueless config keys (`LSD-07` / `#950`, `LSD-08` / `#951`)**: supports valueless config entries across root `-c <key>`, `--file`, SQLite, and Redb storage backends; boolean readers treat valueless keys as implicit `true` (including `log.decorate` -> `short`), while string-requiring keys like `log.excludeDecoration` surface Git's exact `missing value` diagnostic.
+
+## Wave AH Notes (`GIC-02`, `GIC-15`)
+
+- **Bounded `-c include.path` & `includeIf` (`GIC-02` / `#557`)**: evaluates `-c include.path` and `includeIf.{onbranch,gitdir,gitdir/i}` with depth cap 10, cycle guard, and 1 MiB file cap (`TC-1703`).
+- **`DEFER-CFG-02` & `-c` reader closeout (`GIC-02` / `#557`)**: `-c` overrides compose across `config --get-all`, `--get-regexp`, `--list`, and `value-pattern` queries; wires `trailer.*`, `diff.indentHeuristic`, `core.quotePath`, `repack.writeBitmaps`, `status.displayCommentPrefix`, `core.logAllRefUpdates`, `advice.amWorkDir`/`advice.mergeConflict`, and `transfer.hideRefs`.
+- **Shell aliases & Git-layout `[alias]` fallback (`GIC-15` / `#945`)**: executes `!`-prefixed `alias.<name>` commands at repo toplevel with `GIT_PREFIX`, argument forwarding, exit-code propagation, and `trace: run_command:` tracing, and reads Git-layout `[alias]` sections read-only (`.git/config`, bare `config`, `GIT_DIR/config`, `GIT_CONFIG_GLOBAL`, `~/.gitconfig`, XDG git config) when absent from Libra DB config.

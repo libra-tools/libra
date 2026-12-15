@@ -231,12 +231,14 @@ libra agent checkpoint <subcommand>
 libra agent skill <subcommand>
 libra agent clean [--all]
 libra agent doctor [--repair]
+libra agent daemon [--poll-interval-ms <ms>] [--once]
 libra agent workspace list [--limit <n>] [--cursor <token>] [--state <state>]...
 libra agent workspace show <workspace-id>
 libra agent push [--remote <name>] [--force-rewrite]
 libra agent rpc <subcommand>
 libra agent bridge --stdio
-libra agent mcp --stdio
+libra agent mcp --stdio [--allow-write --actor <id>]
+libra agent mcp --transport http --token-out <path> [--listen <loopback:port>] [--allowed-host <host>]... [--allowed-origin <origin>]... [--allow-write --actor <id>]
 ```
 
 ## Description
@@ -291,6 +293,25 @@ file path or envelope content. When doctor cannot open
 database: a schema written by a newer Libra fails with `LBR-AGENT-048`, a busy
 database with `LBR-AGENT-047`, and a damaged or unreadable file with
 `LBR-IO-001`, each with its own remedy.
+
+On Redb repositories (the default for new repositories created by official dual-backend releases),
+realtime hooks instead append CRC32C-authenticated binary
+frames to `.libra/private/capture-queue/{priority,normal}/` (`SessionEnd` routes
+to `priority/`; normal lifecycle events route to `normal/`) without opening
+`capture.redb` directly, and never write to `capture-spool/` (which carries `0400`
+tombstones until a repository is migrated back via `libra-migrate --to sqlite`). Manual draining
+runs `libra __capture-queue-drain`, which strictly drains `priority/` into
+`capture.redb` before consuming `normal/`. The optional preview single-writer
+daemon `libra agent daemon` holds `.libra/private/capture-queue/daemon.lock` and
+drains both lanes continuously (`--once` drains one pass and exits); while it is
+active, realtime hooks skip spawning detached `__capture-queue-drain` processes,
+and when no daemon is active only the first enqueued frame spawns a single
+detached `__capture-queue-drain` consumer. On Redb repositories,
+`libra agent doctor` additionally reports `capture_queue.redb_queue` telemetry
+(and its human `Capture queue` line) with per-lane `priority/` and `normal/`
+highwaters and pending bytes, daemon/writer liveness, `quarantine/` artifact
+count, and diagnostic code `LBR-AGENT-050` whenever quarantined tail fragments
+exist.
 
 `libra agent workspace list|show` is the read-only machine interface over
 the workspace registry (`workspace_record`): every linked worktree, task
@@ -486,7 +507,8 @@ native-origin gates remain required.
 | `skill list` | Alias of `skill search` (same filters) |
 | `skill registry` | Show the curated per-agent discoverable-skill registry (`--provider <slug>` to scope; the public SkillDiscoverer surface) |
 | `clean` | Clean up temporary checkpoints from stopped sessions (prune fails closed while a checkpoint write is in flight, the traces ref reaches uncataloged commits, or durable object-index repair remains pending; also drops `object_index` rows made unreachable) |
-| `doctor` | Diagnose hook installation and capture state; detect (and with `--repair` fix) checkpoint-store inconsistencies. Its object checks deliberately inspect only this repository's local object directory: unavailable alternate/remote objects are reported conservatively rather than resolving an externally controlled alternate path while producing diagnostics. The read-only `legacy_code_residue` field (human: a "Frozen Code residue" line) reports whether the frozen Code-era paths `.libra/sessions/code/` and `.libra/code/` and the `libra/intent` ref still exist; it never deletes or rewrites that state — cleanup is tracked separately (plan-20260920 ADR-RC-04 / DEFER-RC-02) |
+| `doctor` | Diagnose hook installation and capture state; detect (and with `--repair` fix) checkpoint-store inconsistencies. Its object checks deliberately inspect only this repository's local object directory: unavailable alternate/remote objects are reported conservatively rather than resolving an externally controlled alternate path while producing diagnostics. On Redb repositories, also reports dual-lane `priority/` and `normal/` capture-queue highwaters, pending bytes, `quarantine/` count, and `LBR-AGENT-050` when quarantined items exist. The read-only `legacy_code_residue` field (human: a "Frozen Code residue" line) reports whether the frozen Code-era paths `.libra/sessions/code/` and `.libra/code/` and the `libra/intent` ref still exist; it never deletes or rewrites that state — cleanup is tracked separately (plan-20260920 ADR-RC-04 / DEFER-RC-02) |
+| `daemon` | Run the optional preview single-writer Redb capture queue daemon holding `.libra/private/capture-queue/daemon.lock` so realtime hooks skip spawning background `__capture-queue-drain` processes (supports `--poll-interval-ms <5..=5000>` and `--once`) |
 | `push` | Push `refs/libra/traces` to a remote (`--force-rewrite` for the non-fast-forward push after a `clean` prune, using force-with-lease) |
 | `rpc list` | List discovered `libra-agent-*` binaries on `PATH` (with trusted/quarantined state); requires the external-agents opt-in |
 | `rpc trust <slug>` | Trust a discovered binary — records path + sha256 + device/inode/mtime provenance (refused when its directory is world-writable, or when the binary is not under a trusted directory — `LBR-AGENT-005`). The provider-exporter slug `opencode` instead pins the provider's own CLI binary — resolved only from registered trusted directories, never `$PATH` — for the sandboxed export bridge; this form needs no external-agents opt-in. A mise (aube) or pnpm `.bin` launcher shim is followed to the native executable it declares, which must itself be under a trusted directory (reported as `launcher` in `--json`); a JavaScript launcher is refused (`LBR-AGENT-005`). Provenance is hashed in one streaming pass with no fixed size cap, so large single-file provider CLIs (the OpenCode Bun build is ~171 MiB) stay trustable; a file that yields more bytes than its reported size while being hashed is refused (`LBR-AGENT-005`) |
@@ -494,7 +516,8 @@ native-origin gates remain required.
 | `rpc untrust <slug>` | Revoke binary trust; OpenCode also revokes native issuers atomically (see native-origin rotation and revocation below). Always available, even while external agents are disabled |
 | `rpc invoke` | Invoke one JSON-RPC method on a trusted `libra-agent-*` binary |
 | `bridge --stdio` | Run the repository-scoped DeepSeek Harness bridge over stdin/stdout (JSON-RPC 2.0 NDJSON). The **only** standard inbound write transport for Harness; it is not `libra code --control`. stdout carries exactly one protocol frame per response; diagnostics go to stderr. Protocol v1: peers receive the original 20 methods plus the five negotiated typed repository reads (`vcs.identity`, `vcs.status`, `vcs.diff`, `vcs.log`, `vcs.show`), which are advertised only to a peer that negotiated protocol minor 1 or higher and are refused before dispatch for an older peer; the typed writes (`vcs.stage`, `vcs.unstage`, `vcs.commit`) are advertised to a peer that negotiated protocol minor 2 or higher, 256 KiB frame cap, 64 in-flight requests, 30 s default deadline. The original methods are implemented: the `initialize` handshake; session/event ingress `session.open`, `event.append` (batch ack / idempotent / digest-conflict / server-side redaction), `session.flush`, `session.close`, `evidence.append`, `provenance.append`; the read methods `context.get`, `status.get` (bridge telemetry, not worktree status), `history.search`, `checkpoint.list`, `checkpoint.show`, `diff.get`; the typed `vcs.*` writes are advertised to a peer that negotiated protocol minor 2 or higher; each names literal repository-relative paths, an `operation_id` and the HEAD/index/worktree fence, which `vcs.status` returns as `data.writeFence` together with the repository state; the mutations `checkpoint.create`, `commit.create`, `checkpoint.restore` and `review.run` (each with `operation_id` idempotency, actor binding and approval gating); and workspace lease `workspace.claim` / `workspace.renew` / `workspace.release` (owner derived from the authenticated bridge session). `diff.get` takes a closed `mode` (`worktree` / `staged` / `checkpoint`) plus validated repository-relative `paths` — never a free-form revision or pathspec — and forces `--no-ext-diff` / `--no-textconv` so repository config cannot become process execution. `commit.create` commits the current index only (no `-a`, no pathspec, no amend, no author override) and records its association graph in `agent_bridge_link` rather than in the commit message. `checkpoint.restore` requires an explicit `expected_head` fence plus a clean index/worktree and never moves HEAD. `review.run` starts a read-only review and returns its `run_id`; replaying the same `operation_id` reports that run's state instead of starting a second one. A stale HEAD or dirty worktree is refused with `LBR-AGENT-038` before any write. An ack only means the redacted projection is durable, never that the Harness raw transcript has been migrated. Not a Git command. |
-| `mcp --stdio` | Serve the repository Model Context Protocol endpoint on stdin/stdout (JSON-RPC 2.0, one message per line). Legacy protocol versions `2025-11-25` and `2025-06-18` answer `initialize`, `notifications/initialized`, `ping`, `tools/list`, and `tools/call`. Protocol failures are JSON-RPC errors (`-32700` parse, `-32600` invalid request or batch, `-32601` unknown method, `-32602` invalid params or unknown tool). A tool argument that fails the tool's input schema is a tool error `LBR-AGENT-027` (`isError: true`), not a protocol error. stdout carries only JSON-RPC messages. This is not `libra agent bridge` and not the removed `libra code` MCP. |
+| `mcp --stdio` | Serve the repository Model Context Protocol endpoint on stdin/stdout (JSON-RPC 2.0, one message per line). Supports both legacy handshake versions (`2025-11-25`, `2025-06-18`) and the stateless modern era (`2026-07-28`, including `server/discover` and per-request `_meta`). Protocol failures are JSON-RPC errors (`-32700` parse, `-32600` invalid request or batch, `-32601` unknown method, `-32602` invalid params or unknown tool, `-32022` unsupported protocol version). A tool argument that fails the tool's input schema is a tool error `LBR-AGENT-027` (`isError: true`), not a protocol error. stdout carries only JSON-RPC messages. This is not `libra agent bridge` and not the removed `libra code` MCP. |
+| `mcp --transport http` | Serve the repository MCP endpoint over loopback-only Streamable HTTP (`POST /mcp`, Unix only; Windows rejects `--transport http` with `LBR-CLI-002`). Requires `--token-out <path>` and accepts `--listen <loopback:port>` (default `127.0.0.1:0`), repeatable `--allowed-host <host>`, and repeatable `--allowed-origin <origin>`. Mints a fresh 256-bit OS CSPRNG bearer token on every start (`Authorization: Bearer <token>`, mode `0600`, atomic rotation on restart; external token import is not supported). Supports both legacy (`2025-11-25`, `2025-06-18`) and modern (`2026-07-28`, with `MCP-Protocol-Version`, `Mcp-Method`, and `Mcp-Name`) stateless requests. |
 
 ## Removed dry-run prompt output
 
@@ -502,15 +525,84 @@ native-origin gates remain required.
 
 ## MCP server
 
-`libra agent mcp --stdio` is the repository MCP server for external clients. The client configuration shape is `command` = `libra`, `args` = `["agent", "mcp", "--stdio"]`, and `"cwd"` set to the repository directory:
+`libra agent mcp --stdio` is the repository MCP server for external clients. By default it serves read-only tools only. The client configuration shape is `command` = `libra`, `args` = `["agent", "mcp", "--stdio"]`, and `"cwd"` set to the repository directory:
 
 ```json
 {"command":"libra","args":["agent","mcp","--stdio"],"cwd":"/path/to/repo"}
 ```
 
-The server speaks legacy MCP `2025-11-25` and `2025-06-18`. An unrecognized `protocolVersion` is answered as `2025-11-25`. `capabilities` is only `tools` with `listChanged: false`. JSON-RPC batches are rejected. Input that does not match a tool's schema returns tool error `LBR-AGENT-027`.
+To enable write tools on Unix, start the server with `--allow-write --actor <id>` (for example `workbuddy` for WorkBuddy or `grok` for a Grok Bot server):
+
+```sh
+libra agent mcp --stdio --allow-write --actor workbuddy
+```
+
+`--allow-write` requires an explicit `--actor` matching `[A-Za-z0-9._-]{1,64}` (invalid values or omitting `--actor` fail with `LBR-CLI-002`; non-Unix platforms reject `--allow-write` with `LBR-CLI-002`). Each write-enabled server holds a private actor write lock under `<shared_storage>/mcp/actors/<actor>.write.lock` across linked worktrees (a second concurrent writer for the same actor fails with `LBR-CLI-002`) and acquires the repository-wide write lock `<shared_storage>/mcp/repo.write.lock` around each write (waiting up to 30 s before returning `LBR-AGENT-036`). Every actor operates inside a stable repository-scoped session `mcp~<actor>` (`worktree_id = NULL`), while each write applies to the worktree where the server runs.
+
+Every write tool requires a client `operation_id` (`1..=128` bytes, `[A-Za-z0-9._:-]`, no `~`; invalid values return `LBR-AGENT-027`). The first request records its normalized intent in `agent_mcp_intent` (normalized UTF-8 byte length > 256 KiB returns `LBR-AGENT-034`), and replays reuse that original request to return the original result without creating duplicate state; sending undeclared or mismatched arguments fails with `LBR-AGENT-027` without modifying the recorded intent. Write calls execute serially with a 120 s hard deadline (exceeding it terminates the server with a non-zero exit code to release all locks). On startup, leftover `pending` operations are reconciled when a deterministic reconciler exists (such as `libra_checkpoint_create`) and otherwise marked `quarantined`; replaying a `quarantined` operation returns tool error `LBR-AGENT-035` — inspect repository state and retry with a fresh `operation_id`.
+
+MCP writes share a repository-wide write quota across all actors: at most `10000` operation groups and `512 MiB` of recorded `request_json`/`result_json` payload bytes (including failed and `quarantined` groups, plus reserved result/settlement headroom; SQLite pages, indexes, WAL, and the object store are not counted). Exceeding the quota fails with tool error `LBR-AGENT-035` (`structuredContent.reason = "write_quota"`) without writing any rows, while replays of existing operations still succeed. Libra does not auto-delete MCP records when the quota is reached (cleanup is deferred to DEFER-MC-10).
+
+The server speaks both the stateless modern MCP revision `2026-07-28` and legacy MCP `2025-11-25` / `2025-06-18` (`server/discover` advertises `["2026-07-28", "2025-11-25", "2025-06-18"]` with `resultType: "complete"`, `ttlMs: 0`, `cacheScope: "private"`, and `capabilities: {"tools": {"listChanged": false}}`). On stdio, `server/discover` does not commit the connection era, so dual-era clients can probe with `server/discover` and fall back to legacy `initialize`; any non-`server/discover` request before `initialize` is routed as modern and requires `_meta["io.modelcontextprotocol/protocolVersion"]` and `_meta["io.modelcontextprotocol/clientCapabilities"]` (`-32602` when missing, `-32022` with `data.supported`/`data.requested` when unsupported). Modern responses attach `resultType: "complete"` and `_meta["io.modelcontextprotocol/serverInfo"]`, modern `tools/list` includes `ttlMs` and `cacheScope: "private"`, and modern mode does not expose `ping` or `initialize` (`-32601`, HTTP `404`). Legacy `initialize` echoes `2025-11-25` or `2025-06-18` and falls back to `2025-11-25` for unrecognized values; legacy results omit `resultType` and `ttlMs`. JSON-RPC batches are rejected (`-32600`). Input that does not match a tool's schema returns tool error `LBR-AGENT-027`.
+
+### Streamable HTTP transport (`--transport http`)
+
+On Unix, `libra agent mcp --transport http` exposes a single loopback-only Streamable HTTP endpoint (`POST /mcp`; `GET` and `DELETE` return `405 Method Not Allowed`). `--transport http` is not supported on Windows (`LBR-CLI-002`; Windows supports read-only `--stdio` only).
+
+```sh
+libra agent mcp --transport http --listen 127.0.0.1:8765 --token-out /run/user/1000/libra-mcp.token --allowed-host mcp.example.com --allow-write --actor grok
+```
+
+- **Loopback-only binding & DNS-rebinding defenses:** `--listen` defaults to `127.0.0.1:0` and accepts only a literal loopback IP and port (`127.0.0.0/8` or `[::1]`; hostnames such as `localhost:0` and wildcards such as `0.0.0.0:0` fail with `LBR-CLI-002`). Every connection verifies a loopback peer address. Requests with a `Host` header outside loopback forms and `--allowed-host`, or an `Origin` header not listed in `--allowed-origin`, are rejected with `403 Forbidden`.
+- **Fresh CSPRNG bearer token & crash-safe rotation (`--token-out`):** On every startup, after acquiring an exclusive private lock in the token's canonical parent directory and binding the listener socket, the server generates 256 bits from the OS CSPRNG and publishes 64 lowercase hex characters with mode `0600` to `--token-out`. External token import (`--token-file`) is not supported; existing unrelated files, symlinks, non-`0600` files, group/world-writable parent directories, reserved `.libra-mcp-token-*` filenames, and paths inside repository storage are refused without modifying the target file. Restarting with the exact same command rotates the token atomically and invalidates the previous token (`401 Unauthorized` + `WWW-Authenticate: Bearer`; query parameters such as `/mcp?token=...` are ignored).
+- **Remote HTTPS deployment & service-manager handoff:** Libra never terminates TLS or listens on non-loopback interfaces. For remote clients (such as Grok Bot), run a same-host HTTPS reverse proxy/TLS terminator that holds the remote client credentials, forwards to `http://127.0.0.1:<port>/mcp`, and passes `--allowed-host <public-hostname>`. When the server prints `libra agent mcp: listening on http://<addr>/mcp` to stderr, have the service manager reload the TLS terminator so it reads the rotated token from `--token-out` and injects upstream `Authorization: Bearer <token>` (local clients re-read `--token-out` before each connection). Generic remote MCP client configuration shape:
+
+```json
+{"url":"https://mcp.example.com/mcp","headers":{"Authorization":"Bearer <proxy-credential>"}}
+```
+
+- **Protocol routing headers (legacy & `2026-07-28`):** HTTP requests are completely stateless (no `Mcp-Session-Id`). Legacy non-`initialize` requests require `MCP-Protocol-Version: 2025-11-25` or `2025-06-18` (notifications return `202 Accepted` with an empty body). Modern requests require `MCP-Protocol-Version: 2026-07-28`, `Mcp-Method` matching `method`, and (for `tools/call`) `Mcp-Name` matching `params.name` (supporting the `=?base64?...?=` sentinel encoding). Missing or mismatched modern headers return `400 Bad Request` with JSON-RPC `-32020`; unsupported protocol versions return `400 Bad Request` with `-32022`; unknown modern methods (including `ping` and `initialize`) return `404 Not Found` with `-32601`.
+- **Bounded admission, overload, rate limits & shutdown:** HTTP/1.1 only (HTTP/2 prefaces are rejected and closed). At most `64` connections may concurrently read headers/bodies (10 s header timeout; 10 s absolute body deadline -> `408`; 256 KiB body cap -> `413`; overflow connections receive `503` + `Retry-After: 1`). Complete requests enter bounded execution admission: up to `16` concurrent read executions plus a `64`-request wait queue (`80` total; excess requests immediately return `503` + `Retry-After: 1` without consuming rate-limit tokens). Write tools serialize in-process and across MCP processes via `mcp/repo.write.lock`. Rate-limit tokens (10/s, burst 20) are acquired upon entering an execution slot (`429` + `Retry-After: 1` when exhausted; `initialize`, `tools/list`, `ping`, and `server/discover` are exempt). `SIGTERM` stops accepting new connections, drains in-flight requests, and exits `0`.
 
 Tool results are redacted before they are written. The server redacts `structuredContent`, scrubs control characters other than newline and tab, and rebuilds the text copy from that scrubbed value. Known secret patterns are removed. If that redaction cannot be parsed again, the server returns tool error `LBR-AGENT-034` and does not fall back to the original result. A full JSON-RPC response larger than 256 KiB returns tool error `LBR-AGENT-028`. A read tool that runs longer than 30 s returns tool error `LBR-AGENT-036` with `retryable` set to true. Read tools run in at most 4 concurrent worker processes, each with a 512 MiB resident-memory budget. A detected budget violation ends the worker and returns `LBR-AGENT-028` with reason `worker_memory_limit`; a worker stopped by the Windows OS memory limit may instead return `LBR-AGENT-037`. On a deadline the server replies and kills the worker before another read can take its slot.
+
+Tool calls (`tools/call`) share a transport-agnostic process-level token bucket refilling at 10 calls/s with a burst capacity of 20. Calls beyond the bucket do not execute the tool and return retryable tool error `LBR-AGENT-029` (`retryable: true`). `ping`, `tools/list`, `server/discover`, and stateless HTTP `initialize` do not consume rate-limit tokens.
+
+### MCP tools
+
+| Tool | Access | Description |
+|------|--------|-------------|
+| `libra_status` | Read-only | Return bounded repository status matching `libra --json status` `data` (scan budget 100 000 paths, up to 1 000 entries per dynamic array; `omitted_count` appears only when entries are omitted, so unabridged output has the exact CLI `data` shape, including on an unborn HEAD), plus consistent single-read snapshot identity fields (`head`, `head_ref`, `index_tree`, computed purely in memory without writing objects; `head_ref` is `null` on detached HEAD and `head` is `null` on an unborn branch), `staged_changes` (`[{path, status}]` with `A`/`M`/`D` from the same HEAD + index snapshot, skipping intent-to-add entries and recording mode-only changes as `M`), and `head_index_unchanged` (re-checks HEAD and `index_tree` after summary collection; worktree-only changes still report `true`). Use `staged_changes` and `index_tree` as the authoritative staged snapshot (`status` is a summary; if `head_index_unchanged` is `false`, even the summary's staged section is stale). Takes no parameters (`additionalProperties: false`). |
+| `libra_diff` | Read-only | Return a bounded, redacted diff for `mode` (`worktree`, `staged`, or `checkpoint`) with optional repository-relative `paths` (invalid mode or escaping path returns `LBR-AGENT-027`). When `mode = "staged"`, the diff binds `head`, `head_ref`, and `index_tree` from a single HEAD + index load without writing objects, and sets `review_complete` after redaction and truncation: `review_complete` is `true` only when no `paths` filter was passed, every file has a complete text patch (no `patch_omitted`, no binary files, `files_omitted = 0`), redaction made zero replacements, and `truncated` is `false`. Pass the reviewed staged diff's `head`, `head_ref`, and `index_tree` to `libra_commit` as `expected_head`, `expected_head_ref`, and `expected_tree`; any later restaging (including changing content at the same path) changes `index_tree` and is rejected with `LBR-AGENT-038`. When `review_complete` is `false`, the MCP diff is not a complete review basis — review locally with `libra diff --cached` before committing. When `mode = "checkpoint"`, `checkpoint_id` must name a checkpoint owned by the server's `mcp~<actor>` session (foreign or missing checkpoints return `LBR-AGENT-032`) and compares that checkpoint's target commit against the working tree. Per-file patches are omitted (`patch_omitted: true`, `omitted_reason: "too_large"`) when old+new bytes exceed 1 MiB or old+new lines exceed 10 000; MCP diff disables rename detection (renames appear as a delete and an add). Under global patch/file budgets (`omitted_reason: "budget"`, `files_omitted`) or when patches are trimmed to keep the full JSON-RPC response ≤ 256 KiB, `truncated` is set to `true`. |
+| `libra_checkpoint_list` | Read-only | List checkpoints created by the server's actor session (`mcp~<actor>`), excluding checkpoints from other actors and Harness bridge sessions (keyset pagination capped at 100 per page). |
+| `libra_checkpoint_show` | Read-only | Show one checkpoint owned by `mcp~<actor>`, returning its `target_oid` and metadata; unknown or foreign-actor checkpoint IDs return `LBR-AGENT-032`. |
+| `libra_checkpoint_create` | Write (`--allow-write`) | Create an idempotent checkpoint pinning the current worktree HEAD for `mcp~<actor>` (required `operation_id`; unborn HEAD returns `LBR-AGENT-035`). Checkpoint ID is `<actor>~ck~<operation_id>`. |
+| `libra_commit` | Write (`--allow-write`) | Commit the current staged index fenced atomically by required `message`, `expected_head` (commit OID, or `null` to create the root commit on an unborn branch), `expected_head_ref` (branch name, or `null` for detached HEAD), `expected_tree` (from `libra_status` or staged `libra_diff` `index_tree`), `operation_id`, and optional `allow_empty`. Server-injected operator approval (`operator:--allow-write:<actor>`) is recorded in the operation digest. Replaying the same `operation_id` with identical arguments returns the original commit; mismatched arguments fail with `LBR-AGENT-033`; any drift in HEAD, branch, or staged tree fails atomically with `LBR-AGENT-038`. If the server crashes after writing the commit and before recording the reply, startup marks the pending operation `quarantined` and replays fail with `LBR-AGENT-035`. MCP never runs repository hooks (see DEFER-MC-09): if any runnable commit hook (`pre-commit`, `prepare-commit-msg`, `commit-msg`, `post-commit`, excluding the shipped no-op `pre-commit`) is present, `libra_commit` fails with `LBR-AGENT-035` (`reason = "hooks_present"`) without executing hooks or changing HEAD; if a `post-commit` hook appears after pre-check, the commit still takes effect without running the hook and returns `post_commit_skipped = true`. |
+| `libra_workspace_list` | Read-only | List workspace registry records with keyset pagination (`state`, `limit`, `cursor`), sharing the query and JSON shape of `libra --json agent workspace list`. |
+| `libra_workspace_show` | Read-only | Show one workspace registry record by `workspace_id`, sharing the query and error codes of `libra --json agent workspace show`. |
+| `libra_workspace_claim` | Write (`--allow-write`) | Acquire a transactional, replayable linked workspace lease for the current worktree (including the main worktree) owned by `mcp:mcp~<actor>` (required `operation_id`, optional `lease_ttl_ms`, default `600000` ms). |
+| `libra_workspace_renew` | Write (`--allow-write`) | Extend a current-worktree workspace lease owned by this actor (required `operation_id`, `workspace_id`, `lease_fence`; optional `lease_ttl_ms`; never shortens expiry; max 16 renews per lease before `LBR-AGENT-035` `renew_limit`). |
+| `libra_workspace_release` | Write (`--allow-write`) | Release a current-worktree workspace lease owned by this actor (required `operation_id`, `workspace_id`, `lease_fence`; replay returns the original success result; never blocked by write quota or `renew_limit`). |
+| `libra_trace_session_list` | Read-only | List captured agent session metadata summaries (`agent`, `state`, `limit`, `cursor`) matching `libra --json agent session list`; returns an empty page when the capture catalog has no session table and never reads transcript blobs. |
+| `libra_trace_session_show` | Read-only | Show metadata summary for one captured agent session by `session_id` matching `libra --json agent session show` without reading transcript blobs. |
+| `libra_trace_checkpoint_list` | Read-only | List captured agent checkpoint metadata summaries (`session`, `limit`, `cursor`) matching `libra --json agent checkpoint list`; returns an empty page when the capture catalog has no checkpoint table and never reads transcript blobs. |
+| `libra_trace_checkpoint_show` | Read-only | Show the safe catalog summary for one captured agent checkpoint by `checkpoint_id` without reading transcript blobs. |
+
+#### `libra_workspace_claim`
+
+Acquire a linked workspace lease for the server's current worktree (including the main worktree, using a server-derived reserved identity; TaskCopy workspaces are never created). Requires `operation_id` and accepts optional `lease_ttl_ms` (`1000..=3600000`, default `600000` ms). The lease owner is derived by the server as `mcp:mcp~<actor>`. Claim executes in one atomic transaction together with `agent_mcp_intent`, `agent_mcp_operation`, `agent_mcp_lease`, and the write quota reservation (1 group plus 34 KiB settlement headroom for up to 16 renews and 1 release). Replaying the same `operation_id` with identical parameters in the same worktree returns the original claim result; replaying in another worktree fails with `LBR-AGENT-032`, mismatched arguments fail with `LBR-AGENT-033`, and another live holder fails with `LBR-AGENT-022`.
+
+#### `libra_workspace_renew`
+
+Extend an active lease held by this actor in the current worktree. Requires `operation_id`, `workspace_id`, and `lease_fence`; optional `lease_ttl_ms` (`1000..=3600000`) defaults to the TTL recorded when the lease was claimed. Renewal never shortens an existing lease expiry (`max(ttl, remaining)`). Canonical request payloads are capped at `1 KiB` and oversized requests are rejected with `LBR-AGENT-027` before recording any intent. Each lease allows at most 16 successful renews; the 17th fails with `LBR-AGENT-035` (`reason = "renew_limit"`) without writing any rows. Renew uses the settlement budget reserved at claim time (never blocked by repository write quota), rejects wrong worktree or actor ownership with `LBR-AGENT-032`, and rejects stale fences or released leases with `LBR-AGENT-023`. Replaying the same `operation_id` in the same worktree returns the original renew result; cross-worktree replay returns `LBR-AGENT-032`.
+
+#### `libra_workspace_release`
+
+Release an active lease held by this actor in the current worktree. Requires `operation_id`, `workspace_id`, and `lease_fence`. Release executes atomically in one transaction using the settlement budget reserved at claim time (never blocked by repository write quota or `renew_limit`). Canonical request payloads exceeding `1 KiB` fail with `LBR-AGENT-027`, wrong worktree or actor ownership fails with `LBR-AGENT-032`, and stale fences or already-released leases fail with `LBR-AGENT-023` before writing any rows. Replaying a previously applied release with the same `operation_id` and parameters in the same worktree returns the original success result rather than `LBR-AGENT-023`; cross-worktree replay returns `LBR-AGENT-032`.
+
+### Upgrade notes
+
+Starting with the `2026120201_agent_mcp_store` repository migration, opening a repository advances its SQLite schema version. Older `libra` binaries will refuse to open the upgraded repository with an `UnsupportedFuture` error (`install a newer Libra binary`). Stop any running `libra agent bridge` processes before upgrading, and do not downgrade the `libra` binary after upgrading a repository.
 
 ## Common Options
 
@@ -1312,8 +1404,10 @@ libra agent rpc invoke <slug> <method> --params '<json>'
 # feed it a fixture and read one frame per response on stdout
 libra agent bridge --stdio < bridge-initialize.ndjson
 
-# Serve legacy MCP on stdio. stdout carries only JSON-RPC.
+# Serve MCP on stdio or loopback Streamable HTTP (read-only by default, or write-enabled with explicit actor).
 libra agent mcp --stdio
+libra agent mcp --stdio --allow-write --actor workbuddy
+libra agent mcp --transport http --listen 127.0.0.1:8765 --token-out /run/user/1000/libra-mcp.token
 
 # Structured JSON envelope for agents
 libra agent --json status

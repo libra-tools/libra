@@ -6,6 +6,8 @@
 //! (`extraction.skill_events`) plus their `agent_checkpoint` rows and exercise
 //! the read/search command surface end to end through the binary.
 
+#![cfg(feature = "storage-sqlite")]
+
 use std::{path::Path, time::Duration};
 
 use sea_orm::{ConnectOptions, ConnectionTrait, Database, DatabaseConnection, Statement, Value};

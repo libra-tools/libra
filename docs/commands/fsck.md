@@ -26,6 +26,7 @@ The command performs the following checks:
 - **Index integrity**: Validates index file structure and cross-references entries with object storage
 - **Reachability analysis**: Detects dangling and unreachable objects via BFS from refs, reflogs, and index
 - **Broken-link connectivity**: Confirms that each commit's tree and parents, and each tree entry, exist. Missing targets print Git-style `broken link from <type> <oid>` / `to <type> <oid>` plus `missing <type> <oid>` and fail the run. Commits listed in `.libra/shallow` are treated as roots: their parents are not demanded. A corrupt `.libra/shallow` file fails closed (`LBR-REPO-002`). Objects marked intentionally absent (obliteration tombstones) are reported as `intentionally absent` and do not fail the run or appear in `broken_links`. `--heal` runs before this walk. `--json` adds `broken_links` and `missing_objects` arrays.
+- **Multi-pack-index integrity**: Under `--full` (the default), fsck verifies an existing multi-pack-index (`objects/pack/multi-pack-index`), checking structural length/truncation, trailing checksum, strictly ascending OID order and fanout alignment, and every object's pack reference and offset against the paired pack `.idx` and `.pack` files.
 
 ## Options
 
@@ -43,6 +44,17 @@ Print detailed progress information during verification.
 
 ```bash
 libra fsck --verbose
+```
+
+### `--progress` / `--no-progress`
+
+fsck --progress and --no-progress are booleans. Passing multiple boolean flags resolves last-one-wins, and any subcommand-level boolean overrides a root-level `--progress=<MODE>` flag (while root-level `libra --progress=none fsck` suppresses progress when no subcommand boolean is given). Separated values such as `libra fsck --progress=text` exit 129 (`LBR-CLI-002`), and `libra fsck --progress <object-id>` preserves `<object-id>` as a positional argument. Object directory and pack progress lines stay on stdout in Libra (Git writes progress to stderr). When a valid `objects/pack/multi-pack-index` is present, fsck --progress prints MIDX verification progress on stderr (`Verifying OID order in multi-pack-index` and `Verifying object offsets`), while `--no-progress` suppresses both lines and missing or corrupt MIDX files omit them.
+
+```bash
+libra fsck --progress                # Show object directory / pack progress lines
+libra fsck --no-progress             # Suppress progress lines
+libra fsck --progress <object-id>    # Verify a single object without consuming its OID as a mode
+libra --progress=none fsck           # Suppress progress via root-level global mode
 ```
 
 ### `--no-reflogs`

@@ -13,10 +13,9 @@
 use std::{fs, io::Write};
 
 use libra::{
-    internal::{ai::automation::AutomationHistory, db::get_db_conn_instance},
+    internal::ai::automation::AutomationHistory,
     utils::{error::StableErrorCode, output::OutputConfig},
 };
-use sea_orm::{ConnectionTrait, Statement};
 
 use super::*;
 
@@ -54,6 +53,15 @@ pub(super) fn i1062_index_oid(repo: &std::path::Path, path: &str) -> String {
         .nth(1)
         .unwrap()
         .to_owned()
+}
+
+fn lfs_object_path_for(repo: &std::path::Path, oid: &str) -> std::path::PathBuf {
+    repo.join(".libra")
+        .join("lfs")
+        .join("objects")
+        .join(&oid[..2])
+        .join(&oid[2..4])
+        .join(oid)
 }
 
 #[test]
@@ -133,6 +141,73 @@ fn i1062_explicit_rules_preserve_unset_lfs_and_symlinks() {
         i1062_ok(&repo, &["add", "link.ps1"]);
         let oid = i1062_index_oid(&repo, "link.ps1");
         assert_eq!(i1062_ok(&repo, &["cat-file", "-p", &oid]), b"target\r\n");
+    }
+}
+
+#[test]
+fn add_persists_lfs_payload_for_single_file() {
+    let temp = tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    fs::create_dir(&repo).unwrap();
+    i1062_ok(&repo, &["init"]);
+    fs::write(
+        repo.join(".gitattributes"),
+        "*.prt filter=lfs diff=lfs merge=lfs -text\n",
+    )
+    .unwrap();
+
+    let payload = b"single LFS payload\n".to_vec();
+    let source = repo.join("asset.prt");
+    fs::write(&source, &payload).unwrap();
+    let oid = libra::utils::lfs::calc_lfs_file_hash(&source).expect("hash LFS payload");
+    let object_path = lfs_object_path_for(&repo, &oid);
+
+    i1062_ok(&repo, &["add", "--dry-run", "asset.prt"]);
+    assert!(
+        !object_path.exists(),
+        "dry-run must not persist an LFS object"
+    );
+
+    i1062_ok(&repo, &["add", "asset.prt"]);
+    assert_eq!(
+        fs::read(&object_path).expect("read persisted LFS object"),
+        payload,
+        "add must persist the original LFS payload",
+    );
+    assert_eq!(fs::read(&source).unwrap(), payload);
+}
+
+#[test]
+fn add_batch_persists_all_lfs_payloads_through_staging_fanout() {
+    let temp = tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    fs::create_dir(&repo).unwrap();
+    i1062_ok(&repo, &["init"]);
+    fs::write(
+        repo.join(".libra_attributes"),
+        "*.prt filter=lfs diff=lfs merge=lfs -text\n",
+    )
+    .unwrap();
+
+    let mut expected = Vec::new();
+    // 17 total paths exceed the add batch threshold and exercise the fanout path.
+    for index in 0..16 {
+        let name = format!("part-{index:02}.prt");
+        let payload = format!("batch LFS payload {index}\n").into_bytes();
+        let source = repo.join(&name);
+        fs::write(&source, &payload).unwrap();
+        let oid = libra::utils::lfs::calc_lfs_file_hash(&source).expect("hash LFS payload");
+        expected.push((payload, lfs_object_path_for(&repo, &oid)));
+    }
+
+    i1062_ok(&repo, &["add", "."]);
+
+    for (payload, object_path) in expected {
+        assert_eq!(
+            fs::read(&object_path).expect("read persisted batch LFS object"),
+            payload,
+            "batch add must persist every LFS payload",
+        );
     }
 }
 
@@ -420,20 +495,24 @@ async fn test_add_reports_marker_registration_failure_without_panicking() {
     .await
     .expect("a normal retry should stage and re-register the existing blob");
     libra::utils::client_storage::ClientStorage::wait_for_background_tasks();
-    let conn = get_db_conn_instance().await;
-    let row = conn
-        .query_one_raw(Statement::from_string(
-            conn.get_database_backend(),
-            "SELECT COUNT(*) AS n FROM object_index WHERE o_type = 'blob' AND o_size = 7"
-                .to_string(),
-        ))
+    let repo_id = libra::internal::config::ConfigKv::get("libra.repoid")
         .await
-        .expect("query retried blob index row")
-        .expect("count query should return one row");
+        .ok()
+        .flatten()
+        .map(|entry| entry.value)
+        .unwrap_or_else(|| "unknown-repo".to_string());
+    let store = libra::storage::runtime::open_git_store_read_only(&test_dir.path().join(".libra"))
+        .await
+        .expect("open git store for retried blob index row");
+    let matching_count = store
+        .list_object_index_by_repo(&repo_id, None)
+        .await
+        .expect("query retried blob index rows")
+        .into_iter()
+        .filter(|record| record.o_type == "blob" && record.o_size == 7)
+        .count();
     assert_eq!(
-        row.try_get_by::<i64, _>("n")
-            .expect("decode retried blob count"),
-        1,
+        matching_count, 1,
         "retry staged the existing blob without restoring its cloud index row"
     );
 }
@@ -483,8 +562,13 @@ async fn test_add_dispatches_vcs_automation_history() {
     .await
     .unwrap();
 
-    let db = get_db_conn_instance().await;
-    let rows = AutomationHistory::list_recent(&db, 10).await.unwrap();
+    let store =
+        libra::storage::runtime::open_git_state_store_read_only(&test_dir.path().join(".libra"))
+            .await
+            .unwrap();
+    let rows = AutomationHistory::list_recent_with_store(store.as_ref(), 10)
+        .await
+        .unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].rule_id, "index_summary");
     assert_eq!(rows[0].trigger_kind, "vcs");
@@ -536,8 +620,13 @@ async fn test_add_dry_run_does_not_dispatch_vcs_automation_history() {
     .await
     .unwrap();
 
-    let db = get_db_conn_instance().await;
-    let rows = AutomationHistory::list_recent(&db, 10).await.unwrap();
+    let store =
+        libra::storage::runtime::open_git_state_store_read_only(&test_dir.path().join(".libra"))
+            .await
+            .unwrap();
+    let rows = AutomationHistory::list_recent_with_store(store.as_ref(), 10)
+        .await
+        .unwrap();
     assert!(rows.is_empty());
 }
 
@@ -2648,6 +2737,73 @@ fn test_add_batch_with_stale_lock_files() {
     );
 }
 
+/// Concurrent index writers are mutually exclusive and the loser reports a
+/// retryable conflict instead of the generic internal-invariant code.
+#[test]
+fn concurrent_add_reports_retryable_scope_lease_conflict() {
+    let repo = tempdir().unwrap();
+    let p = repo.path();
+    init_repo_via_cli(p);
+    configure_identity_via_cli(p);
+    fs::write(
+        p.join("concurrent-a.txt"),
+        "a
+",
+    )
+    .unwrap();
+    fs::write(
+        p.join("concurrent-b.txt"),
+        "b
+",
+    )
+    .unwrap();
+
+    let ready = p.join("operation-lease-ready");
+    let ready_text = ready.to_string_lossy().into_owned();
+    let holder = spawn_libra_command_with_env(
+        &["add", "concurrent-a.txt"],
+        p,
+        &[
+            ("LIBRA_TEST_HOLD_CLAIM_MS", "3000"),
+            ("LIBRA_TEST_HOLD_CLAIM_READY_PATH", &ready_text),
+        ],
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while !ready.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "first writer never acquired the operation lease"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    let contender = run_libra_command(&["add", "concurrent-b.txt"], p);
+    let holder = holder
+        .wait_with_output()
+        .expect("wait for the first index writer");
+
+    assert_cli_success(&holder, "first concurrent add");
+    assert!(
+        !contender.status.success(),
+        "the second concurrent add must be rejected"
+    );
+    let stderr = String::from_utf8_lossy(&contender.stderr);
+    assert!(stderr.contains("Error-Code: LBR-CONFLICT-002"), "{stderr}");
+    assert!(stderr.contains("operation-v2.lock"), "{stderr}");
+    assert!(stderr.contains("wait for the other operation"), "{stderr}");
+    assert!(!stderr.contains("LBR-INTERNAL-001"), "{stderr}");
+
+    let staged = run_libra_command(&["diff", "--cached", "--name-only"], p);
+    assert_cli_success(&staged, "read the final staged snapshot");
+    assert_eq!(
+        String::from_utf8_lossy(&staged.stdout).trim(),
+        "concurrent-a.txt"
+    );
+    let status = run_libra_command(&["status", "--short"], p);
+    assert_cli_success(&status, "read the final worktree status");
+    let status = String::from_utf8_lossy(&status.stdout);
+    assert!(status.contains("?? concurrent-b.txt"), "{status}");
+}
+
 /// M-DIAG D1 (R2' shape): when another live process holds the generation
 /// lock, `add` times out with a diagnostic that names the holder (pid and
 /// purpose) and explains that lock files must not be deleted.
@@ -3224,8 +3380,13 @@ async fn test_add_ignored_dispatch_before_exit_one() {
     .expect_err("mixed ignored add must return the silent exit-1 error");
     assert_eq!(error.exit_code(), 1, "{error}");
 
-    let db = get_db_conn_instance().await;
-    let rows = AutomationHistory::list_recent(&db, 10).await.unwrap();
+    let store =
+        libra::storage::runtime::open_git_state_store_read_only(&test_dir.path().join(".libra"))
+            .await
+            .unwrap();
+    let rows = AutomationHistory::list_recent_with_store(store.as_ref(), 10)
+        .await
+        .unwrap();
     assert!(
         rows.iter().any(|row| row.rule_id == "index_summary"),
         "POST_ADD must be dispatched before the non-zero return: {rows:?}"
@@ -4021,13 +4182,18 @@ fn test_add_pathspec_from_file_stdin_and_delimiters() {
     );
     assert_ne!(p5.status.code(), Some(0), "an unmatched CR path must fail");
 
-    // P10: an empty list falls through to the empty-pathspec usage error.
+    // P10 (issues/669 ADR-PSF-02): an empty list is a successful diagnosed no-op.
     let p10 = run_libra_command_with_stdin(&["add", "--pathspec-from-file=-"], p, "");
     assert_eq!(
         p10.status.code(),
-        Some(129),
+        Some(0),
         "{}",
         String::from_utf8_lossy(&p10.stderr)
+    );
+    assert!(p10.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8_lossy(&p10.stderr).trim_end_matches(['\r', '\n']),
+        "Nothing specified, nothing added."
     );
 
     // P11: a missing file keeps its 128 + LBR-IO-001 contract.
@@ -4168,19 +4334,21 @@ fn test_add_pathspec_from_file_rejects_interactive() {
         String::from_utf8_lossy(&edit.stderr)
     );
 
-    // `--interactive` keeps its own declined-flag refusal (ADR-PSF-03 item 3).
+    // `--interactive` combined with `--pathspec-from-file` reports the Git conflict (issues/669).
     let interactive = run_libra_command(
         &["add", "--pathspec-from-file=list.txt", "--interactive"],
         p,
     );
     assert_eq!(
         interactive.status.code(),
-        Some(128),
-        "the declined-interactive refusal fires first: {}",
+        Some(129),
+        "from-file conflict precedes declined-interactive: {}",
         String::from_utf8_lossy(&interactive.stderr)
     );
     assert!(
-        String::from_utf8_lossy(&interactive.stderr).contains("not supported"),
+        String::from_utf8_lossy(&interactive.stderr).contains(
+            "options '--pathspec-from-file' and '--interactive/--patch' cannot be used together"
+        ),
         "{}",
         String::from_utf8_lossy(&interactive.stderr)
     );
@@ -5597,4 +5765,1576 @@ fn test_add_sparse_chmod_opt_out_tc0052() {
         String::from_utf8_lossy(&run_libra_command(&["ls-files", "-s", "dense_entry"], p).stdout)
             .to_string();
     assert!(dense_stage.starts_with("100755 "), "AC10 dense mode");
+}
+
+#[test]
+fn add_replays_object_index_markers_in_batches() {
+    let repo = tempfile::tempdir().unwrap();
+    let p = repo.path();
+    assert_cli_success(&run_libra_command(&["init"], p), "init repo");
+    configure_identity_via_cli(p);
+    for index in 0..200 {
+        std::fs::write(p.join(format!("f{index}.txt")), format!("{index}\n")).unwrap();
+    }
+    let stats_dir = tempfile::tempdir().unwrap();
+    let stats_path = stats_dir.path().join("stats");
+    let out = run_libra_command_with_env(
+        &["add", "."],
+        p,
+        &[(
+            "LIBRA_TEST_OBJECT_INDEX_REPLAY_STATS_PATH",
+            stats_path.to_str().unwrap(),
+        )],
+    );
+    assert_cli_success(&out, "add 200 files");
+    let markers = p.join(".libra/object-index-repair");
+    let remaining = std::fs::read_dir(&markers)
+        .map(|entries| entries.count())
+        .unwrap_or(0);
+    assert_eq!(remaining, 0, "batch markers must be replayed");
+    let stats = std::fs::read_to_string(&stats_path)
+        .expect("debug binary should emit object-index replay stats");
+    assert_eq!(
+        stats, "enqueued=0 replay_tx=2",
+        "200 distinct blobs must replay in 2 batches with zero per-object enqueues"
+    );
+}
+
+fn setup_psf_error_repo() -> tempfile::TempDir {
+    let repo = tempfile::tempdir().unwrap();
+    let p = repo.path();
+    init_repo_via_cli(p);
+    configure_identity_via_cli(p);
+    fs::write(p.join("a.txt"), "initial\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], p), "stage base");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "base", "--no-verify"], p),
+        "commit base",
+    );
+    fs::write(p.join("unstaged.txt"), "pending\n").unwrap();
+    fs::write(p.join("list.txt"), "unstaged.txt\n").unwrap();
+    fs::write(p.join("empty.txt"), "").unwrap();
+    repo
+}
+
+#[test]
+fn pathspec_from_file_interactive_conflict_precedes_declined() {
+    let repo = setup_psf_error_repo();
+    let out = run_libra_command(
+        &["add", "--pathspec-from-file=list.txt", "--interactive"],
+        repo.path(),
+    );
+    assert_eq!(out.status.code(), Some(129));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains(
+            "options '--pathspec-from-file' and '--interactive/--patch' cannot be used together"
+        ),
+        "expected Git conflict diagnostic, got: {stderr}"
+    );
+}
+
+#[test]
+fn pathspec_from_file_patch_uses_git_conflict_name() {
+    let repo = setup_psf_error_repo();
+    let out = run_libra_command(
+        &["add", "--pathspec-from-file=list.txt", "--patch"],
+        repo.path(),
+    );
+    assert_eq!(out.status.code(), Some(129));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains(
+            "options '--pathspec-from-file' and '--interactive/--patch' cannot be used together"
+        ),
+        "expected Git conflict diagnostic, got: {stderr}"
+    );
+}
+
+#[test]
+fn pathspec_from_file_edit_conflict_precedes_unknown() {
+    let repo = setup_psf_error_repo();
+    let out = run_libra_command(
+        &["add", "--pathspec-from-file=list.txt", "--edit"],
+        repo.path(),
+    );
+    assert_eq!(out.status.code(), Some(129));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("options '--pathspec-from-file' and '--edit' cannot be used together"),
+        "expected Git --edit conflict diagnostic, got: {stderr}"
+    );
+}
+
+#[test]
+fn pathspec_file_nul_requires_from_file_git_diagnostic() {
+    let repo = setup_psf_error_repo();
+    let out = run_libra_command(&["add", "--pathspec-file-nul"], repo.path());
+    assert_eq!(out.status.code(), Some(129));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("the option '--pathspec-file-nul' requires '--pathspec-from-file'."),
+        "expected Git requires diagnostic, got: {stderr}"
+    );
+}
+
+#[test]
+fn empty_pathspec_file_is_successful_diagnosed_noop() {
+    let repo = setup_psf_error_repo();
+    let out = run_libra_command(&["add", "--pathspec-from-file=empty.txt"], repo.path());
+    assert_eq!(out.status.code(), Some(0));
+    assert!(
+        out.stdout.is_empty(),
+        "stdout must be empty, got: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let normalized = stderr.replace("\r\n", "\n");
+    assert_eq!(normalized, "Nothing specified, nothing added.\n");
+}
+
+#[test]
+fn pathspec_from_file_positional_conflict_stays_stable() {
+    let repo = setup_psf_error_repo();
+    let out = run_libra_command(
+        &["add", "--pathspec-from-file=list.txt", "unstaged.txt"],
+        repo.path(),
+    );
+    assert_eq!(out.status.code(), Some(129));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("'--pathspec-from-file' and pathspec arguments cannot be used together"),
+        "expected positional conflict diagnostic, got: {stderr}"
+    );
+}
+
+#[test]
+fn standalone_interactive_fails_closed_before_execute() {
+    let repo = setup_psf_error_repo();
+    let out = run_libra_command(&["add", "--interactive"], repo.path());
+    assert_eq!(out.status.code(), Some(128));
+    let (_human, report) = parse_cli_error_stderr(&out.stderr);
+    assert_eq!(report.error_code, "LBR-UNSUPPORTED-001");
+}
+
+#[test]
+fn standalone_edit_fails_closed_before_execute() {
+    let repo = setup_psf_error_repo();
+    let out = run_libra_command(&["add", "--edit"], repo.path());
+    assert_eq!(out.status.code(), Some(129));
+    let (_human, report) = parse_cli_error_stderr(&out.stderr);
+    assert_eq!(report.error_code, "LBR-CLI-002");
+}
+
+#[test]
+fn standalone_interactive_keeps_index_bytes_unchanged() {
+    use sha2::{Digest, Sha256};
+
+    let repo = setup_psf_error_repo();
+    let index_path = repo.path().join(".libra/index");
+    let before = fs::read(&index_path).expect("read index before");
+    let before_sha = Sha256::digest(&before);
+
+    let out = run_libra_command(&["add", "--interactive"], repo.path());
+    assert!(!out.status.success());
+
+    let after = fs::read(&index_path).expect("read index after");
+    assert_eq!(before, after, "index bytes must not change");
+    assert_eq!(before_sha, Sha256::digest(&after));
+}
+
+#[test]
+fn standalone_edit_keeps_index_bytes_unchanged() {
+    use sha2::{Digest, Sha256};
+
+    let repo = setup_psf_error_repo();
+    let index_path = repo.path().join(".libra/index");
+    let before = fs::read(&index_path).expect("read index before");
+    let before_sha = Sha256::digest(&before);
+
+    let out = run_libra_command(&["add", "--edit"], repo.path());
+    assert!(!out.status.success());
+
+    let after = fs::read(&index_path).expect("read index after");
+    assert_eq!(before, after, "index bytes must not change");
+    assert_eq!(before_sha, Sha256::digest(&after));
+}
+
+#[test]
+fn i662_empty_repo_root_pathspecs_succeed_silently_without_writing_index() {
+    // AC1–AC30: 6 empty-repo root / whole-tree invocations at repo root.
+    let cases: &[&[&str]] = &[
+        &["add", "-A", "."],
+        &["add", "-A", "--", "."],
+        &["add", "--all", "."],
+        &["add", "."],
+        &["add", ":/"],
+        &["add", "-A"],
+    ];
+    for argv in cases {
+        let repo = tempdir().expect("tempdir");
+        init_repo_via_cli(repo.path());
+        let index_path = repo.path().join(".libra/index");
+        let before = fs::read(&index_path).ok();
+
+        let out = run_libra_command(argv, repo.path());
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{argv:?} must exit 0, stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            out.stdout.is_empty(),
+            "{argv:?} stdout must be 0 bytes, got {:?}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        assert!(
+            out.stderr.is_empty(),
+            "{argv:?} stderr must be 0 bytes, got {:?}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            fs::read(&index_path).ok(),
+            before,
+            "{argv:?} must not create or modify .libra/index"
+        );
+        let ls = run_libra_command(&["ls-files"], repo.path());
+        assert_cli_success(&ls, "ls-files");
+        assert!(
+            ls.stdout.is_empty(),
+            "{argv:?} must leave ls-files empty, got {:?}",
+            String::from_utf8_lossy(&ls.stdout)
+        );
+    }
+
+    // AC31–AC35: `add ..` from a direct subdirectory resolves to the repo root.
+    {
+        let repo = tempdir().expect("tempdir");
+        init_repo_via_cli(repo.path());
+        let sub = repo.path().join("sub");
+        fs::create_dir_all(&sub).expect("mkdir sub");
+        let index_path = repo.path().join(".libra/index");
+        let before = fs::read(&index_path).ok();
+
+        let out = run_libra_command(&["add", ".."], &sub);
+        assert_eq!(out.status.code(), Some(0));
+        assert!(out.stdout.is_empty());
+        assert!(out.stderr.is_empty());
+        assert_eq!(fs::read(&index_path).ok(), before);
+        let ls = run_libra_command(&["ls-files"], &sub);
+        assert_cli_success(&ls, "ls-files in sub");
+        assert!(ls.stdout.is_empty());
+    }
+}
+
+#[test]
+fn i662_empty_repo_nonroot_and_mixed_pathspecs_fail_with_literal() {
+    // AC36–AC44: non-root and mixed inputs report LBR-CLI-003 and the unmatched literal.
+    for argv in [
+        &["add", "nonexistent"][..],
+        &["add", ".", "nonexistent"][..],
+        &["add", ":/", "nonexistent"][..],
+    ] {
+        let repo = tempdir().expect("tempdir");
+        init_repo_via_cli(repo.path());
+        let out = run_libra_command(argv, repo.path());
+        assert!(!out.status.success(), "{argv:?} must fail");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("LBR-CLI-003"),
+            "{argv:?} must report LBR-CLI-003, stderr:\n{stderr}"
+        );
+        assert!(
+            stderr.contains("nonexistent"),
+            "{argv:?} must name 'nonexistent', stderr:\n{stderr}"
+        );
+    }
+
+    // AC45–AC46: `add .` from a subdirectory resolves to `sub`, not repo root.
+    {
+        let repo = tempdir().expect("tempdir");
+        init_repo_via_cli(repo.path());
+        let sub = repo.path().join("sub");
+        fs::create_dir_all(&sub).expect("mkdir sub");
+        let out = run_libra_command(&["add", "."], &sub);
+        assert!(!out.status.success(), "subdir `add .` must fail");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("LBR-CLI-003"),
+            "subdir `add .` must report LBR-CLI-003, stderr:\n{stderr}"
+        );
+    }
+}
+
+#[test]
+fn i662_nonempty_and_committed_empty_index_repos_preserve_semantics() {
+    // AC47–AC50: committed repo still rejects nonexistent and stages new worktree files.
+    {
+        let repo = tempdir().expect("tempdir");
+        init_repo_via_cli(repo.path());
+        configure_identity_via_cli(repo.path());
+        fs::write(repo.path().join("init.txt"), "init\n").unwrap();
+        assert_cli_success(
+            &run_libra_command(&["add", "init.txt"], repo.path()),
+            "add init.txt",
+        );
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "init", "--no-verify"], repo.path()),
+            "commit init",
+        );
+
+        let err = run_libra_command(&["add", "nonexistent"], repo.path());
+        assert!(!err.status.success());
+        assert!(String::from_utf8_lossy(&err.stderr).contains("LBR-CLI-003"));
+
+        fs::write(repo.path().join("f"), "x\n").unwrap();
+        let ok = run_libra_command(&["add", "-A", "."], repo.path());
+        assert_cli_success(&ok, "nonempty add -A .");
+        let ls = run_libra_command(&["ls-files"], repo.path());
+        assert_cli_success(&ls, "ls-files");
+        let listed = String::from_utf8_lossy(&ls.stdout);
+        assert!(
+            listed.lines().any(|line| line == "f"),
+            "ls-files:\n{listed}"
+        );
+    }
+
+    // AC55–AC56: committed HEAD with an empty index must NOT take the empty-repo shortcut.
+    {
+        let repo = tempdir().expect("tempdir");
+        init_repo_via_cli(repo.path());
+        configure_identity_via_cli(repo.path());
+        fs::write(repo.path().join("init.txt"), "init\n").unwrap();
+        assert_cli_success(
+            &run_libra_command(&["add", "init.txt"], repo.path()),
+            "add init.txt",
+        );
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "init", "--no-verify"], repo.path()),
+            "commit init",
+        );
+        assert_cli_success(
+            &run_libra_command(&["rm", "init.txt"], repo.path()),
+            "rm init.txt",
+        );
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "empty", "--no-verify"], repo.path()),
+            "commit empty",
+        );
+        let ls = run_libra_command(&["ls-files"], repo.path());
+        assert_cli_success(&ls, "ls-files empty");
+        assert!(ls.stdout.is_empty());
+
+        let err = run_libra_command(&["add", "."], repo.path());
+        assert!(!err.status.success(), "HEAD+empty index `add .` must fail");
+        assert!(
+            String::from_utf8_lossy(&err.stderr).contains("LBR-CLI-003"),
+            "stderr:\n{}",
+            String::from_utf8_lossy(&err.stderr)
+        );
+    }
+}
+
+#[test]
+fn i662_special_modes_and_long_magic_boundaries() {
+    // Modes that must NOT allow the empty-repo root shortcut:
+    // AC53–AC54 (-N), AC59–AC60 (--refresh), AC64–AC65 (--renormalize),
+    // AC67–AC68 (--sparse), AC69 (--update).
+    for (argv, expect_lbr_cli_003) in [
+        (&["add", "-N", "."][..], true),
+        (&["add", "--refresh", "."][..], true),
+        (&["add", "--renormalize", "."][..], true),
+        (&["add", "--sparse", "."][..], true),
+        (&["add", "--update", "."][..], true),
+    ] {
+        let repo = tempdir().expect("tempdir");
+        init_repo_via_cli(repo.path());
+        let out = run_libra_command(argv, repo.path());
+        assert!(!out.status.success(), "{argv:?} must fail in empty repo");
+        if expect_lbr_cli_003 {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                stderr.contains("LBR-CLI-003"),
+                "{argv:?} must report LBR-CLI-003, stderr:\n{stderr}"
+            );
+        }
+    }
+
+    // AC70: `--dry-run --ignore-missing .` keeps the existing ignore-missing
+    // warning path rather than being silently swallowed by the empty-repo shortcut.
+    {
+        let repo = tempdir().expect("tempdir");
+        init_repo_via_cli(repo.path());
+        let out = run_libra_command(&["add", "--dry-run", "--ignore-missing", "."], repo.path());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("--ignore-missing"),
+            "expected --ignore-missing warning to be preserved, rc={:?}, stderr:\n{stderr}",
+            out.status.code()
+        );
+    }
+
+    // AC76–AC79: long-form positive magic specs are rejected in empty repos.
+    for spec in [":(top).", ":(literal).", ":(glob).", ":(icase)."] {
+        let repo = tempdir().expect("tempdir");
+        init_repo_via_cli(repo.path());
+        let out = run_libra_command(&["add", spec], repo.path());
+        assert!(
+            !out.status.success(),
+            "long magic {spec:?} must fail in empty repo"
+        );
+    }
+
+    // AC80–AC81: exclude-only `:(exclude).` keeps exit 0 AND still runs `save_index`.
+    {
+        let repo = tempdir().expect("tempdir");
+        init_repo_via_cli(repo.path());
+        let index_path = repo.path().join(".libra/index");
+        assert!(
+            !index_path.exists(),
+            "freshly initialized repo must not have .libra/index yet"
+        );
+        let out = run_libra_command(&["add", ":(exclude)."], repo.path());
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "AC80: `add :(exclude).` must keep exit 0, stderr:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            index_path.exists(),
+            "AC81: `add :(exclude).` must still execute save_index"
+        );
+    }
+}
+
+// ============================================================================
+// I659-02 (issues/659.md): `add --refresh` TTY/pipe silence & stderr contract
+// ============================================================================
+
+fn i659_add_committed_repo(stat_dirty: bool) -> tempfile::TempDir {
+    let repo = tempdir().expect("tempdir");
+    let root = repo.path();
+    init_repo_via_cli(root);
+    super::configure_identity_via_cli(root);
+    fs::write(root.join("f"), "a\n").expect("write f");
+    assert_cli_success(&run_libra_command(&["add", "f"], root), "add f");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "one", "--no-verify"], root),
+        "commit one",
+    );
+    if stat_dirty {
+        let file = fs::File::options()
+            .write(true)
+            .open(root.join("f"))
+            .expect("open f");
+        file.set_times(fs::FileTimes::new().set_modified(std::time::SystemTime::UNIX_EPOCH))
+            .expect("backdate f");
+    }
+    repo
+}
+
+#[test]
+fn refresh_success_stderr_empty() {
+    let repo = i659_add_committed_repo(true);
+    let out = run_libra_command(&["add", "--refresh", "f"], repo.path());
+    assert_cli_success(&out, "add --refresh f");
+    assert!(
+        out.stdout.is_empty(),
+        "stdout={:?}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert!(
+        out.stderr.is_empty(),
+        "stderr={:?}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn refresh_tty_without_verbose_is_silent() {
+    let repo = i659_add_committed_repo(true);
+    let out = run_libra_command_with_env(
+        &["add", "--refresh", "f"],
+        repo.path(),
+        &[("LIBRA_ADD_TTY", "1")],
+    );
+    assert_cli_success(&out, "add --refresh f (TTY)");
+    assert!(
+        out.stdout.is_empty(),
+        "pure refresh on TTY must stay silent, got: {:?}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert!(
+        out.stderr.is_empty(),
+        "stderr={:?}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn refresh_verbose_prints_summary() {
+    let repo = i659_add_committed_repo(true);
+    let out = run_libra_command(&["add", "--refresh", "--verbose", "f"], repo.path());
+    assert_cli_success(&out, "add --refresh --verbose f");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "refreshed: f\nrefreshed 1 file\n"
+    );
+    assert!(
+        out.stderr.is_empty(),
+        "stderr={:?}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn refresh_noop_tty_is_silent() {
+    let repo = i659_add_committed_repo(false);
+    let out = run_libra_command_with_env(
+        &["add", "--refresh", "f"],
+        repo.path(),
+        &[("LIBRA_ADD_TTY", "1")],
+    );
+    assert_cli_success(&out, "add --refresh f no-op (TTY)");
+    assert!(
+        out.stdout.is_empty(),
+        "no-op refresh on TTY must stay silent, got: {:?}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert!(
+        out.stderr.is_empty(),
+        "stderr={:?}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn refresh_dry_run_suppressed() {
+    let repo = i659_add_committed_repo(true);
+    let out = run_libra_command_with_env(
+        &["add", "--refresh", "--dry-run", "f"],
+        repo.path(),
+        &[("LIBRA_ADD_TTY", "1")],
+    );
+    assert_cli_success(&out, "add --refresh --dry-run f (TTY)");
+    assert!(
+        out.stdout.is_empty(),
+        "pure refresh --dry-run on TTY must stay silent, got: {:?}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert!(
+        out.stderr.is_empty(),
+        "stderr={:?}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn plain_dry_run_still_reports() {
+    let repo = i659_add_committed_repo(false);
+    fs::write(repo.path().join("g"), "b\n").expect("write g");
+    let out = run_libra_command_with_env(
+        &["add", "--dry-run", "g"],
+        repo.path(),
+        &[("LIBRA_ADD_TTY", "1")],
+    );
+    assert_cli_success(&out, "add --dry-run g (TTY)");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("add: g") && stdout.contains("(dry run, no files were staged)"),
+        "plain add --dry-run must still report preview, got: {stdout:?}"
+    );
+    assert!(
+        out.stderr.is_empty(),
+        "stderr={:?}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn plain_add_tty_summary_unchanged() {
+    let repo = i659_add_committed_repo(false);
+    fs::write(repo.path().join("g"), "b\n").expect("write g");
+    let out = run_libra_command_with_env(&["add", "g"], repo.path(), &[("LIBRA_ADD_TTY", "1")]);
+    assert_cli_success(&out, "add g (TTY)");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        !stdout.trim().is_empty(),
+        "plain add on TTY must keep its summary, got empty stdout"
+    );
+    assert!(
+        out.stderr.is_empty(),
+        "stderr={:?}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Issue #1041 I1041-04: index epoch publisher & add resolve-undo journal
+// ---------------------------------------------------------------------------
+
+fn setup_issue1041_conflict_repo(with_initial_commit: bool) -> tempfile::TempDir {
+    let repo = tempdir().expect("tempdir");
+    let p = repo.path();
+    assert_cli_success(&run_libra_command(&["init", "--vault", "false"], p), "init");
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Tester"], p),
+        "user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "tester@example.com"], p),
+        "user.email",
+    );
+
+    if with_initial_commit {
+        fs::write(p.join("keep.txt"), "keep\n").expect("write keep.txt");
+        assert_cli_success(&run_libra_command(&["add", "keep.txt"], p), "add keep.txt");
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "initial", "--no-verify"], p),
+            "commit initial",
+        );
+    }
+
+    let hash_blob = |content: &str| -> git_internal::hash::ObjectHash {
+        let out = run_libra_command_with_stdin(&["hash-object", "-w", "--stdin"], p, content);
+        assert_cli_success(&out, "hash-object -w");
+        String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .parse()
+            .expect("parse blob hash")
+    };
+
+    let index_path = p.join(".libra/index");
+    let mut index = if index_path.exists() {
+        git_internal::internal::index::Index::load(&index_path).expect("load index")
+    } else {
+        git_internal::internal::index::Index::new()
+    };
+
+    for (stage, payload) in [(1u8, "base\n"), (2u8, "ours\n"), (3u8, "theirs\n")] {
+        let oid = hash_blob(payload);
+        let mut entry = git_internal::internal::index::IndexEntry::new_from_blob(
+            "conflict.txt".to_string(),
+            oid,
+            u32::try_from(payload.len()).expect("len fits u32"),
+        );
+        entry.flags.stage = stage;
+        index.add(entry);
+    }
+    index.save(&index_path).expect("save conflicted index");
+    fs::write(p.join("conflict.txt"), "resolved\n").expect("write resolved worktree file");
+    repo
+}
+
+#[test]
+fn add_issue1041_same_bytes_bump_epoch() {
+    let repo = setup_issue1041_conflict_repo(true);
+    let index_path = repo.path().join(".libra/index");
+
+    let index = git_internal::internal::index::Index::load(&index_path).expect("load index");
+    let state1 = libra::utils::index_tx::publish(&index, &index_path).expect("first publish");
+    let bytes1 = fs::read(&index_path).expect("read index bytes after first publish");
+
+    let state2 = libra::utils::index_tx::publish(&index, &index_path).expect("second publish");
+    let bytes2 = fs::read(&index_path).expect("read index bytes after second publish");
+
+    assert_eq!(
+        bytes1, bytes2,
+        "two publishes must write identical index bytes"
+    );
+    assert_eq!(
+        state2.epoch,
+        state1.epoch + 1,
+        "publishing identical index bytes must still bump epoch"
+    );
+
+    let epoch_file = libra::utils::index_tx::epoch_path(&index_path);
+    let persisted: libra::utils::index_tx::EpochState =
+        serde_json::from_slice(&fs::read(&epoch_file).expect("read epoch file"))
+            .expect("parse epoch file");
+    assert_eq!(persisted.epoch, state2.epoch);
+}
+
+#[test]
+fn add_issue1041_preview_leaves_real_journal() {
+    let repo = setup_issue1041_conflict_repo(true);
+    let p = repo.path();
+    assert_cli_success(
+        &run_libra_command(&["add", "conflict.txt"], p),
+        "add conflict.txt",
+    );
+
+    let index_path = p.join(".libra/index");
+    let journal_file = libra::utils::index_tx::journal_path(&index_path);
+    let before = fs::read(&journal_file).expect("real resolve-undo journal must exist");
+
+    // Modify another tracked file and run `commit --dry-run -a`, which writes a
+    // preview index in `.libra/`.
+    fs::write(p.join("keep.txt"), "modified keep\n").expect("modify keep.txt");
+    let dry_run = run_libra_command(&["commit", "--dry-run", "-a", "-m", "preview"], p);
+    assert_cli_success(&dry_run, "commit --dry-run -a");
+
+    let after = fs::read(&journal_file).expect("real resolve-undo journal still exists");
+    assert_eq!(
+        before, after,
+        "preview index from `commit --dry-run -a` must not alter real `.resolve-undo` bytes"
+    );
+}
+
+#[test]
+fn add_issue1041_publish_failure_keeps_journal() {
+    let repo = setup_issue1041_conflict_repo(true);
+    let p = repo.path();
+    assert_cli_success(
+        &run_libra_command(&["add", "conflict.txt"], p),
+        "initial add conflict.txt",
+    );
+
+    let index_path = p.join(".libra/index");
+    let journal_file = libra::utils::index_tx::journal_path(&index_path);
+    let before_journal = fs::read(&journal_file).expect("read journal before failure");
+
+    fs::write(p.join("extra.txt"), "extra\n").expect("write extra.txt");
+    let failed = run_libra_command_with_env(
+        &["add", "extra.txt"],
+        p,
+        &[
+            ("LIBRA_TEST", "1"),
+            ("LIBRA_TEST_INDEX_TX_FAIL", "before-replace"),
+        ],
+    );
+    assert!(
+        !failed.status.success(),
+        "add with before-replace failpoint must fail"
+    );
+
+    let after_journal = fs::read(&journal_file).expect("read journal after failure");
+    assert_eq!(
+        before_journal, after_journal,
+        "publish failure before replacing final index must leave old journal bytes unchanged"
+    );
+}
+
+#[test]
+fn add_issue1041_epoch_file_failure_is_not_valid() {
+    let repo = setup_issue1041_conflict_repo(true);
+    let p = repo.path();
+    assert_cli_success(
+        &run_libra_command(&["add", "conflict.txt"], p),
+        "initial add conflict.txt",
+    );
+
+    let index_path = p.join(".libra/index");
+    let epoch_file = libra::utils::index_tx::epoch_path(&index_path);
+    let epoch_before = fs::read(&epoch_file).expect("read epoch file before failure");
+
+    fs::write(p.join("newfile.txt"), "brand new\n").expect("write newfile.txt");
+    let failed = run_libra_command_with_env(
+        &["add", "newfile.txt"],
+        p,
+        &[
+            ("LIBRA_TEST", "1"),
+            ("LIBRA_TEST_INDEX_TX_FAIL", "epoch-file"),
+        ],
+    );
+    assert!(
+        !failed.status.success(),
+        "add with LIBRA_TEST_INDEX_TX_FAIL=epoch-file must fail"
+    );
+
+    // AC4: final index was already replaced and contains newfile.txt.
+    let updated_index =
+        git_internal::internal::index::Index::load(&index_path).expect("load replaced index");
+    assert!(
+        updated_index.tracked("newfile.txt", 0),
+        "final index must already be replaced when epoch-file write fails"
+    );
+
+    // AC5: epoch file retains pre-failure bytes.
+    let epoch_after = fs::read(&epoch_file).expect("read epoch file after failure");
+    assert_eq!(
+        epoch_before, epoch_after,
+        "epoch file must retain pre-failure bytes after epoch-file failure"
+    );
+
+    // AC6: index_tx validity check reports invalid.
+    assert!(
+        !libra::utils::index_tx::is_valid(&index_path).expect("is_valid lock"),
+        "index_tx validity must report false when epoch file was not updated"
+    );
+}
+
+#[test]
+fn add_issue1041_oversize_journal_ignored() {
+    let repo = setup_issue1041_conflict_repo(true);
+    let p = repo.path();
+    assert_cli_success(
+        &run_libra_command(&["add", "conflict.txt"], p),
+        "initial add conflict.txt",
+    );
+
+    let index_path = p.join(".libra/index");
+    let journal_file = libra::utils::index_tx::journal_path(&index_path);
+
+    // Write > 16 MiB (16_777_216 + 1 bytes) to `.resolve-undo`.
+    let oversized = vec![b' '; (libra::utils::index_tx::MAX_JOURNAL_BYTES as usize) + 1];
+    fs::write(&journal_file, &oversized).expect("write oversized journal");
+
+    let loaded = libra::utils::index_tx::load_valid_journal(&index_path)
+        .expect("load_valid_journal succeeds");
+    assert!(
+        loaded.is_none(),
+        "journal exceeding 16777216 bytes must be treated as no records"
+    );
+
+    // Subsequent `add` still succeeds cleanly and replaces the oversized journal.
+    fs::write(p.join("ok.txt"), "ok\n").expect("write ok.txt");
+    assert_cli_success(&run_libra_command(&["add", "ok.txt"], p), "add ok.txt");
+    assert!(
+        fs::metadata(&journal_file).expect("journal metadata").len()
+            <= libra::utils::index_tx::MAX_JOURNAL_BYTES
+    );
+}
+
+#[test]
+fn add_issue1041_unborn_head_zero_oid() {
+    let repo = setup_issue1041_conflict_repo(false);
+    let p = repo.path();
+    assert_cli_success(
+        &run_libra_command(&["add", "conflict.txt"], p),
+        "add conflict.txt on unborn HEAD",
+    );
+
+    let index_path = p.join(".libra/index");
+    let journal = libra::utils::index_tx::load_valid_journal(&index_path)
+        .expect("load_valid_journal")
+        .expect("journal must be valid after add");
+    let record = journal
+        .records
+        .get("conflict.txt")
+        .expect("resolve-undo record for conflict.txt must exist");
+    assert_eq!(
+        record.head,
+        "0".repeat(40),
+        "unborn HEAD must record all-zero OID matching repo hash width"
+    );
+    assert!(record.stage1.is_some());
+    assert!(record.stage2.is_some());
+    assert!(record.stage3.is_some());
+}
+
+/// IN-06 (M-SLATER L11): index chmod failure in a shared repository surfaces `LBR-IO-002` from `libra add`
+/// without publishing or mutating the live `.libra/index`.
+#[cfg(unix)]
+#[test]
+fn test_shared_repo_index_chmod_failure_is_io_error() {
+    let temp = tempdir().unwrap();
+    let repo = temp.path().join("repo_l11");
+    assert_cli_success(
+        &run_libra_command(&["init", "--vault", "false", "--shared=group"], &repo),
+        "init group repo",
+    );
+    fs::write(repo.join("a.txt"), "hello\n").unwrap();
+
+    // 1. Fresh repo with no live index yet: chmod failure must not publish `.libra/index`.
+    let out = super::run_libra_command_with_env(
+        &["add", "a.txt"],
+        &repo,
+        &[("LIBRA_TEST_SHARED_PERM_FAIL", "index-chmod")],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(128),
+        "expected exit 128 on index chmod failure, stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let (_h, report) = super::parse_cli_error_stderr(&out.stderr);
+    assert_eq!(report.error_code, "LBR-IO-002");
+    assert!(
+        report.message.contains("shared permissions"),
+        "expected index chmod path context, got: {}",
+        report.message
+    );
+    assert!(
+        !repo.join(".libra/index").exists(),
+        "live .libra/index must not be published when index chmod fails"
+    );
+
+    // 2. Existing live index: chmod failure on a subsequent `add` must leave the live index intact.
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], &repo), "add a.txt");
+    let index_before = fs::read(repo.join(".libra/index")).unwrap();
+    fs::write(repo.join("b.txt"), "second\n").unwrap();
+    let out2 = super::run_libra_command_with_env(
+        &["add", "b.txt"],
+        &repo,
+        &[("LIBRA_TEST_SHARED_PERM_FAIL", "index-chmod")],
+    );
+    assert_eq!(
+        out2.status.code(),
+        Some(128),
+        "expected exit 128 on second index chmod failure, stderr={}",
+        String::from_utf8_lossy(&out2.stderr)
+    );
+    assert_eq!(
+        fs::read(repo.join(".libra/index")).unwrap(),
+        index_before,
+        "existing .libra/index must remain unchanged when index chmod fails"
+    );
+}
+
+// ============================================================================
+// I660-26 (issues/660.md): `add` refresh I/O failure reports path, says
+// "index is not updated", exits non-zero, and preserves on-disk index bytes.
+// ============================================================================
+
+fn setup_i660_26_refresh_io_repo() -> tempfile::TempDir {
+    let repo = tempdir().expect("create tempdir");
+    let root = repo.path();
+    init_repo_via_cli(root);
+    configure_identity_via_cli(root);
+    fs::create_dir_all(root.join("sub")).expect("mkdir sub");
+    fs::write(root.join("sub/tracked.txt"), "unchanged-body\n").expect("write tracked file");
+    assert_cli_success(
+        &run_libra_command(&["add", "sub/tracked.txt"], root),
+        "stage tracked file",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "initial", "--no-verify"], root),
+        "commit tracked file",
+    );
+    // Stage-candidate companion file so `add .` enters the normal staging + refresh path
+    // and would otherwise rewrite `.libra/index` unless refresh fails closed before save.
+    fs::write(root.join("new.txt"), "pending-content\n").expect("write pending file");
+    repo
+}
+
+#[test]
+fn add_refresh_io_error_reports_path() {
+    let repo = setup_i660_26_refresh_io_repo();
+    let root = repo.path();
+    let out = super::run_libra_command_with_env(
+        &["add", "."],
+        root,
+        &[
+            ("LIBRA_TEST", "1"),
+            ("LIBRA_TEST_RESET_FAIL_STAT_REFRESH", "stat"),
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("sub/tracked.txt"),
+        "AC1: expected failing repo-relative path 'sub/tracked.txt' in stderr, got:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains(&root.display().to_string()),
+        "security: error message must not leak absolute repo path '{}', got:\n{stderr}",
+        root.display()
+    );
+}
+
+#[test]
+fn add_refresh_io_error_says_index_not_updated() {
+    let repo = setup_i660_26_refresh_io_repo();
+    let out = super::run_libra_command_with_env(
+        &["add", "."],
+        repo.path(),
+        &[
+            ("LIBRA_TEST", "1"),
+            ("LIBRA_TEST_RESET_FAIL_STAT_REFRESH", "stat"),
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("index is not updated"),
+        "AC2: expected 'index is not updated' in stderr, got:\n{stderr}"
+    );
+}
+
+#[test]
+fn add_refresh_io_error_nonzero_exit() {
+    let repo = setup_i660_26_refresh_io_repo();
+    let out = super::run_libra_command_with_env(
+        &["add", "."],
+        repo.path(),
+        &[
+            ("LIBRA_TEST", "1"),
+            ("LIBRA_TEST_RESET_FAIL_STAT_REFRESH", "stat"),
+        ],
+    );
+    assert!(
+        !out.status.success(),
+        "AC3: expected non-zero exit status, got {:?}, stderr:\n{}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn add_refresh_io_error_preserves_index() {
+    let repo = setup_i660_26_refresh_io_repo();
+    let root = repo.path();
+    let index_path = root.join(".libra/index");
+    let before = fs::read(&index_path).expect("read .libra/index before add");
+
+    let out = super::run_libra_command_with_env(
+        &["add", "."],
+        root,
+        &[
+            ("LIBRA_TEST", "1"),
+            ("LIBRA_TEST_RESET_FAIL_STAT_REFRESH", "stat"),
+        ],
+    );
+    assert!(
+        !out.status.success(),
+        "precondition: add must fail on refresh I/O error"
+    );
+
+    let after = fs::read(&index_path).expect("read .libra/index after add");
+    assert_eq!(
+        before, after,
+        "AC4: .libra/index bytes must remain unchanged when refresh fails with an I/O error"
+    );
+}
+
+// ============================================================================
+// I660-11: `add -u` / `add --refresh` symlink stat refresh regression
+// ============================================================================
+
+#[cfg(unix)]
+fn backdate_symlink_nofollow(path: &Path) {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+
+    let c_path = CString::new(path.as_os_str().as_bytes()).expect("valid C path");
+    let ts = libc::timespec {
+        tv_sec: 1_600_000_000,
+        tv_nsec: 0,
+    };
+    let times = [ts, ts];
+    // SAFETY: `c_path` is NUL-terminated and `times` holds two valid `timespec` structs.
+    let rc = unsafe {
+        libc::utimensat(
+            libc::AT_FDCWD,
+            c_path.as_ptr(),
+            times.as_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    assert_eq!(
+        rc,
+        0,
+        "utimensat(AT_SYMLINK_NOFOLLOW) failed on {}: {}",
+        path.display(),
+        std::io::Error::last_os_error()
+    );
+}
+
+#[cfg(unix)]
+fn setup_i660_11_symlink_repo() -> tempfile::TempDir {
+    let repo = tempdir().expect("create tempdir");
+    let root = repo.path();
+    super::init_repo_via_cli(root);
+    super::configure_identity_via_cli(root);
+    fs::write(root.join("target.txt"), "target content\n").expect("write target");
+    std::os::unix::fs::symlink("target.txt", root.join("link")).expect("create symlink");
+    super::assert_cli_success(
+        &run_libra_command(&["add", "target.txt", "link"], root),
+        "stage target and link",
+    );
+    super::assert_cli_success(
+        &run_libra_command(&["commit", "-m", "initial", "--no-verify"], root),
+        "commit initial",
+    );
+
+    // Backdate both `target.txt` and `link` to a past timestamp so `link` is
+    // stat-dirty relative to the index while its target bytes are unchanged,
+    // and strictly older than `.libra/index` once refreshed.
+    backdate_symlink_nofollow(&root.join("target.txt"));
+    backdate_symlink_nofollow(&root.join("link"));
+
+    let pre = run_libra_command(&["diff-files", "--name-only"], root);
+    super::assert_cli_success(&pre, "pre diff-files");
+    assert!(
+        String::from_utf8_lossy(&pre.stdout)
+            .lines()
+            .any(|line| line == "link"),
+        "precondition: stat-dirty symlink 'link' must appear in diff-files before refresh, got:\n{}",
+        String::from_utf8_lossy(&pre.stdout)
+    );
+    repo
+}
+
+#[cfg(unix)]
+#[test]
+fn add_update_symlink_clears_diff_files() {
+    let repo = setup_i660_11_symlink_repo();
+    let root = repo.path();
+
+    let out = run_libra_command(&["add", "-u"], root);
+    super::assert_cli_success(&out, "add -u");
+
+    let diff = run_libra_command(&["diff-files", "--name-only"], root);
+    super::assert_cli_success(&diff, "diff-files --name-only after add -u");
+    assert!(
+        String::from_utf8_lossy(&diff.stdout).trim().is_empty(),
+        "AC4: diff-files --name-only must be empty after `add -u` refreshes unchanged symlink, got:\n{}",
+        String::from_utf8_lossy(&diff.stdout)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn add_refresh_symlink_clears_diff_files() {
+    let repo = setup_i660_11_symlink_repo();
+    let root = repo.path();
+
+    let out = run_libra_command(&["add", "--refresh", "."], root);
+    super::assert_cli_success(&out, "add --refresh .");
+
+    let diff = run_libra_command(&["diff-files", "--name-only"], root);
+    super::assert_cli_success(&diff, "diff-files --name-only after add --refresh");
+    assert!(
+        String::from_utf8_lossy(&diff.stdout).trim().is_empty(),
+        "AC5: diff-files --name-only must be empty after `add --refresh` refreshes unchanged symlink, got:\n{}",
+        String::from_utf8_lossy(&diff.stdout)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn add_refresh_symlink_reports_real_change() {
+    let repo = setup_i660_11_symlink_repo();
+    let root = repo.path();
+
+    // Replace symlink with a different target so the real change must remain reported.
+    fs::remove_file(root.join("link")).expect("remove original symlink");
+    std::os::unix::fs::symlink("other-target.txt", root.join("link"))
+        .expect("recreate symlink with new target");
+    backdate_symlink_nofollow(&root.join("link"));
+
+    let out = run_libra_command(&["add", "--refresh", "."], root);
+    super::assert_cli_success(&out, "add --refresh . with changed symlink target");
+
+    let diff = run_libra_command(&["diff-files", "--name-only"], root);
+    super::assert_cli_success(&diff, "diff-files --name-only");
+    let lines: Vec<&str> = std::str::from_utf8(&diff.stdout)
+        .expect("utf8 diff-files")
+        .lines()
+        .collect();
+    assert!(
+        lines.contains(&"link"),
+        "AC6: real symlink target change must still be reported by diff-files --name-only, got: {lines:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn add_refresh_symlink_reports_type_change() {
+    let repo = setup_i660_11_symlink_repo();
+    let root = repo.path();
+
+    // Replace symlink `link` with a regular file holding the same bytes as the
+    // original symlink target, and replace regular file `target.txt` with a symlink.
+    fs::remove_file(root.join("link")).expect("remove symlink");
+    fs::write(root.join("link"), "target.txt").expect("write regular file at symlink path");
+    backdate_symlink_nofollow(&root.join("link"));
+
+    fs::remove_file(root.join("target.txt")).expect("remove regular file");
+    std::os::unix::fs::symlink("link", root.join("target.txt"))
+        .expect("replace regular file with symlink");
+    backdate_symlink_nofollow(&root.join("target.txt"));
+
+    let out = run_libra_command(&["add", "--refresh", "."], root);
+    super::assert_cli_success(&out, "add --refresh . with type changes");
+
+    let diff = run_libra_command(&["diff-files", "--name-only"], root);
+    super::assert_cli_success(&diff, "diff-files --name-only");
+    let lines: Vec<&str> = std::str::from_utf8(&diff.stdout)
+        .expect("utf8 diff-files")
+        .lines()
+        .collect();
+    assert!(
+        lines.contains(&"link"),
+        "AC7: symlink replaced by regular file must be reported by diff-files --name-only, got: {lines:?}"
+    );
+    assert!(
+        lines.contains(&"target.txt"),
+        "AC7: regular file replaced by symlink must be reported by diff-files --name-only, got: {lines:?}"
+    );
+}
+
+#[cfg(unix)]
+fn in01_setup_loop_repo() -> tempfile::TempDir {
+    use std::os::unix::fs::symlink;
+
+    let repo = tempdir().expect("create IN-01 add tempdir");
+    let root = repo.path();
+    init_repo_via_cli(root);
+    symlink("loop2", root.join("loop1")).expect("create loop1 -> loop2");
+    symlink("loop1", root.join("loop2")).expect("create loop2 -> loop1");
+    repo
+}
+
+#[cfg(unix)]
+fn in01_ls_files_stage0(root: &Path, path: &str) -> (String, String) {
+    let out = run_libra_command(&["ls-files", "-s", "--", path], root);
+    super::assert_cli_success(&out, &format!("ls-files -s -- {path}"));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let line = stdout
+        .lines()
+        .next()
+        .unwrap_or_else(|| panic!("expected stage-0 entry for {path}, got empty output"));
+    let parts: Vec<&str> = line.split_whitespace().collect();
+    assert!(
+        parts.len() >= 4,
+        "unexpected ls-files -s line for {path}: {line}"
+    );
+    (parts[0].to_string(), parts[1].to_string())
+}
+
+#[cfg(unix)]
+#[test]
+fn in01_add_loop() {
+    let repo = in01_setup_loop_repo();
+    let out = run_libra_command(&["add", "loop1", "loop2"], repo.path());
+    super::assert_cli_success(&out, "add loop1 loop2 with mutual symlink cycle");
+    println!("IN01_BODY_REACHED=command::add_test::in01_add_loop");
+}
+
+#[cfg(unix)]
+#[test]
+fn in01_index_mode() {
+    let repo = in01_setup_loop_repo();
+    super::assert_cli_success(
+        &run_libra_command(&["add", "loop1", "loop2"], repo.path()),
+        "add loop1 loop2",
+    );
+    let (mode, _oid) = in01_ls_files_stage0(repo.path(), "loop1");
+    assert_eq!(mode, "120000", "loop1 index mode must be 120000");
+    println!("IN01_BODY_REACHED=command::add_test::in01_index_mode");
+}
+
+#[cfg(unix)]
+#[test]
+fn in01_index_blob() {
+    let repo = in01_setup_loop_repo();
+    super::assert_cli_success(
+        &run_libra_command(&["add", "loop1", "loop2"], repo.path()),
+        "add loop1 loop2",
+    );
+    let (_mode, oid) = in01_ls_files_stage0(repo.path(), "loop1");
+    let cat = run_libra_command(&["cat-file", "-p", &oid], repo.path());
+    super::assert_cli_success(&cat, "cat-file -p loop1 blob");
+    assert_eq!(cat.stdout, b"loop2", "loop1 blob content must be 'loop2'");
+    println!("IN01_BODY_REACHED=command::add_test::in01_index_blob");
+}
+
+#[cfg(unix)]
+#[test]
+fn in01_add_plain_with_loop() {
+    let repo = in01_setup_loop_repo();
+    fs::write(repo.path().join("plain"), b"plain").expect("write plain file");
+    super::assert_cli_success(
+        &run_libra_command(&["add", "plain"], repo.path()),
+        "add plain alongside symlink loop",
+    );
+    let (mode, oid) = in01_ls_files_stage0(repo.path(), "plain");
+    assert_eq!(mode, "100644", "plain index mode must be 100644");
+    let cat = run_libra_command(&["cat-file", "-p", &oid], repo.path());
+    super::assert_cli_success(&cat, "cat-file -p plain blob");
+    assert_eq!(
+        cat.stdout, b"plain",
+        "plain blob content must match 'plain'"
+    );
+    println!("IN01_BODY_REACHED=command::add_test::in01_add_plain_with_loop");
+}
+
+#[cfg(unix)]
+#[test]
+fn in01_add_dangle_with_loop() {
+    use std::os::unix::fs::symlink;
+
+    let repo = in01_setup_loop_repo();
+    symlink("missing", repo.path().join("dangle")).expect("create dangle -> missing");
+    super::assert_cli_success(
+        &run_libra_command(&["add", "dangle"], repo.path()),
+        "add dangle alongside symlink loop",
+    );
+    let (mode, oid) = in01_ls_files_stage0(repo.path(), "dangle");
+    assert_eq!(mode, "120000", "dangle index mode must be 120000");
+    let cat = run_libra_command(&["cat-file", "-p", &oid], repo.path());
+    super::assert_cli_success(&cat, "cat-file -p dangle blob");
+    assert_eq!(
+        cat.stdout, b"missing",
+        "dangle blob content must be 'missing'"
+    );
+    println!("IN01_BODY_REACHED=command::add_test::in01_add_dangle_with_loop");
+}
+
+#[cfg(unix)]
+#[test]
+fn in01_loop2_index_mode() {
+    let repo = in01_setup_loop_repo();
+    super::assert_cli_success(
+        &run_libra_command(&["add", "loop1", "loop2"], repo.path()),
+        "add loop1 loop2",
+    );
+    let (mode, _oid) = in01_ls_files_stage0(repo.path(), "loop2");
+    assert_eq!(mode, "120000", "loop2 index mode must be 120000");
+    println!("IN01_BODY_REACHED=command::add_test::in01_loop2_index_mode");
+}
+
+#[cfg(unix)]
+#[test]
+fn in01_loop2_index_blob() {
+    let repo = in01_setup_loop_repo();
+    super::assert_cli_success(
+        &run_libra_command(&["add", "loop1", "loop2"], repo.path()),
+        "add loop1 loop2",
+    );
+    let (_mode, oid) = in01_ls_files_stage0(repo.path(), "loop2");
+    let cat = run_libra_command(&["cat-file", "-p", &oid], repo.path());
+    super::assert_cli_success(&cat, "cat-file -p loop2 blob");
+    assert_eq!(cat.stdout, b"loop1", "loop2 blob content must be 'loop1'");
+    println!("IN01_BODY_REACHED=command::add_test::in01_loop2_index_blob");
+}
+
+#[test]
+fn lf08a_icase_conservative_regression() {
+    let repo = tempdir().expect("create lf08a add tempdir");
+    let root = repo.path();
+    init_repo_via_cli(root);
+    configure_identity_via_cli(root);
+
+    fs::create_dir_all(root.join("fOo")).expect("mkdir fOo");
+    fs::create_dir_all(root.join("foo")).expect("mkdir foo");
+    fs::write(root.join(".libraignore"), "fOo/*.ign\n").expect("write .libraignore");
+    fs::write(root.join("fOo/BAR.txt"), "mixed\n").expect("write fOo/BAR.txt");
+    fs::write(root.join("foo/BAR.txt"), "lower\n").expect("write foo/BAR.txt");
+
+    let sub = root.join("fOo");
+    // Adding :(icase)bar.txt from fOo stages fOo/BAR.txt and does not stage foo/BAR.txt.
+    let add_out = run_libra_command(&["add", ":(icase)bar.txt"], &sub);
+    super::assert_cli_success(&add_out, "add :(icase)bar.txt from fOo");
+
+    let tracked = run_libra_command(&["ls-files"], root);
+    super::assert_cli_success(&tracked, "ls-files after add");
+    let lines: Vec<&str> = std::str::from_utf8(&tracked.stdout)
+        .expect("utf8 ls-files")
+        .lines()
+        .collect();
+    assert_eq!(
+        lines,
+        vec!["fOo/BAR.txt"],
+        "add :(icase)bar.txt from fOo must stage only fOo/BAR.txt"
+    );
+
+    // Conservative ignore classification via positive_spec_match_path under literal cwd:
+    // fOo/missing.ign is ignored by fOo/*.ign and must be reported as ignored rather than missing.
+    let ignore_missing = run_libra_command(
+        &[
+            "add",
+            "--dry-run",
+            "--ignore-missing",
+            ":(icase)missing.ign",
+        ],
+        &sub,
+    );
+    assert!(
+        !ignore_missing.status.success(),
+        "ignored missing :(icase) spec under literal cwd must fail with ignored-path diagnostic"
+    );
+    let stderr = String::from_utf8_lossy(&ignore_missing.stderr);
+    assert!(
+        stderr.contains("ignored") && stderr.contains("missing.ign"),
+        "expected ignored diagnostic for :(icase)missing.ign, got:\n{stderr}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Issue #557 (CO-32): `add` core.fileMode `-c` override acceptance
+// ---------------------------------------------------------------------------
+
+#[test]
+fn cfg32_add_mode() {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+
+    // Invalid core.fileMode override fails closed before staging.
+    std::fs::write(root.join("bad.txt"), "bad\n").expect("write bad.txt");
+    let invalid = run_libra_command(&["-c", "core.fileMode=notabool", "add", "bad.txt"], root);
+    assert_eq!(
+        invalid.status.code(),
+        Some(129),
+        "invalid core.fileMode must fail closed; stderr={}",
+        String::from_utf8_lossy(&invalid.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&invalid.stderr)
+            .contains("bad boolean config value 'notabool' for 'core.filemode'"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&invalid.stderr)
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        // 1. New executable file staged under `-c core.fileMode=false` becomes 100644.
+        let exec_new = root.join("exec_new.sh");
+        std::fs::write(&exec_new, "#!/bin/sh\necho hi\n").expect("write exec_new.sh");
+        std::fs::set_permissions(&exec_new, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod 755");
+        assert_cli_success(
+            &run_libra_command(&["-c", "core.fileMode=false", "add", "exec_new.sh"], root),
+            "-c core.fileMode=false add exec_new.sh",
+        );
+        let stage_false = run_libra_command(&["ls-files", "--stage", "exec_new.sh"], root);
+        assert_cli_success(&stage_false, "ls-files --stage exec_new.sh");
+        assert!(
+            String::from_utf8_lossy(&stage_false.stdout).starts_with("100644 "),
+            "expected 100644 with -c core.fileMode=false, got: {}",
+            String::from_utf8_lossy(&stage_false.stdout)
+        );
+
+        // 2. Explicit `--chmod=+x` takes precedence over `-c core.fileMode=false`.
+        assert_cli_success(
+            &run_libra_command(
+                &[
+                    "-c",
+                    "core.fileMode=false",
+                    "add",
+                    "--chmod=+x",
+                    "exec_new.sh",
+                ],
+                root,
+            ),
+            "-c core.fileMode=false add --chmod=+x",
+        );
+        let stage_chmod = run_libra_command(&["ls-files", "--stage", "exec_new.sh"], root);
+        assert_cli_success(&stage_chmod, "ls-files --stage after --chmod=+x");
+        assert!(
+            String::from_utf8_lossy(&stage_chmod.stdout).starts_with("100755 "),
+            "explicit --chmod=+x must override -c core.fileMode=false, got: {}",
+            String::from_utf8_lossy(&stage_chmod.stdout)
+        );
+
+        // 3. Persisted core.fileMode=false is overridden by `-c core.filemode=true`.
+        assert_cli_success(
+            &run_libra_command(&["config", "set", "core.fileMode", "false"], root),
+            "persist core.fileMode=false",
+        );
+        let exec_true = root.join("exec_true.sh");
+        std::fs::write(&exec_true, "#!/bin/sh\necho two\n").expect("write exec_true.sh");
+        std::fs::set_permissions(&exec_true, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod 755");
+        assert_cli_success(
+            &run_libra_command(&["-c", "core.filemode=true", "add", "exec_true.sh"], root),
+            "-c core.filemode=true add exec_true.sh",
+        );
+        let stage_true = run_libra_command(&["ls-files", "--stage", "exec_true.sh"], root);
+        assert_cli_success(&stage_true, "ls-files --stage exec_true.sh");
+        assert!(
+            String::from_utf8_lossy(&stage_true.stdout).starts_with("100755 "),
+            "expected 100755 with -c core.filemode=true, got: {}",
+            String::from_utf8_lossy(&stage_true.stdout)
+        );
+        // Persisted setting stays `false`.
+        let persisted = run_libra_command(&["config", "--local", "get", "core.fileMode"], root);
+        assert_cli_success(&persisted, "check persisted core.fileMode");
+        assert_eq!(String::from_utf8_lossy(&persisted.stdout).trim(), "false");
+    }
+}
+
+/// CSR2-01 AC4 (#551 / `t3705#16` TC-0034): `libra add`, `add --chmod=+x`, and
+/// `add --renormalize` enforce active `.libra/info/sparse-checkout` rules for
+/// untracked paths outside the sparse definition unless `--sparse` is passed,
+/// and `add --sparse --renormalize` preserves absent `skip-worktree` entries.
+#[test]
+fn csr2_01_t3705_add_sparse_rules_enforcement() {
+    let repo = tempdir().expect("tempdir");
+    let p = repo.path();
+    init_repo_via_cli(p);
+    configure_identity_via_cli(p);
+
+    fs::write(p.join("a"), "in-sparse\n").expect("write a");
+    fs::write(p.join("c"), "tracked-sparse\n").expect("write c");
+    assert_cli_success(&run_libra_command(&["add", "a", "c"], p), "add a c");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "base", "--no-verify"], p),
+        "commit base",
+    );
+
+    // Non-cone sparse checkout including only `a`.
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "core.sparseCheckout", "true"], p),
+        "core.sparseCheckout=true",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "core.sparseCheckoutCone", "false"], p),
+        "core.sparseCheckoutCone=false",
+    );
+    fs::create_dir_all(p.join(".libra/info")).expect("mkdir .libra/info");
+    fs::write(p.join(".libra/info/sparse-checkout"), "a\n").expect("write sparse-checkout");
+    assert_cli_success(
+        &run_libra_command(&["update-index", "--skip-worktree", "c"], p),
+        "mark c skip-worktree",
+    );
+    fs::remove_file(p.join("c")).expect("prune c");
+
+    // Create untracked file `b` outside the sparse definition.
+    fs::write(p.join("b"), "outside\n").expect("write b");
+
+    for argv in [
+        &["add", "b"][..],
+        &["add", "--chmod=+x", "b"][..],
+        &["add", "--renormalize", "c"][..],
+    ] {
+        let out = run_libra_command(argv, p);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "{argv:?} outside sparse definition must exit 1; stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("outside of your sparse-checkout definition")
+                && stderr.contains("--sparse"),
+            "{argv:?} expected sparse diagnostic: {stderr}"
+        );
+        let staged = run_libra_command(&["ls-files", "b"], p);
+        assert!(
+            String::from_utf8_lossy(&staged.stdout).trim().is_empty(),
+            "{argv:?} must not stage b"
+        );
+    }
+
+    // With `--sparse`, staging and `--chmod=+x` both succeed.
+    assert_cli_success(
+        &run_libra_command(&["add", "--sparse", "b"], p),
+        "add --sparse b",
+    );
+    assert_cli_success(
+        &run_libra_command(&["add", "--sparse", "--chmod=+x", "b"], p),
+        "add --sparse --chmod=+x b",
+    );
+    let stage_b = run_libra_command(&["ls-files", "--stage", "b"], p);
+    assert_cli_success(&stage_b, "ls-files --stage b");
+    assert!(
+        String::from_utf8_lossy(&stage_b.stdout).starts_with("100755 "),
+        "expected executable mode for b: {}",
+        String::from_utf8_lossy(&stage_b.stdout)
+    );
+
+    // `add --sparse --renormalize .` must NOT remove absent skip-worktree entry `c`.
+    assert_cli_success(
+        &run_libra_command(&["add", "--sparse", "--renormalize", "."], p),
+        "add --sparse --renormalize .",
+    );
+    assert!(
+        super::skip_worktree_set(p, "c"),
+        "skip-worktree entry c must survive add --sparse --renormalize"
+    );
 }

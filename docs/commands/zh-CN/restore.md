@@ -18,8 +18,8 @@ libra restore --ignore-unmerged [--source <tree-ish>] <pathspec>...
 
 对于新工作流，请直接使用 `libra restore`。`libra checkout -- <path>` 和 `libra checkout <tree-ish> -- <path>` 仅作为此路径恢复行为的 Git 兼容别名被接受。
 
-`--staged` 恢复会移除 intent-to-add 条目（`libra add -N`），而不是保留空 blob
-占位；工作树文件回到未跟踪状态，与 Git 一致。
+`--staged` 恢复在来源中缺失该路径时会移除 intent-to-add 条目（`libra add -N`），而不是保留空 blob
+占位，工作树文件回到未跟踪状态，与 Git 一致；若路径存在于 HEAD 中，则 restore --staged clears the intent-to-add bit when the blob comes from HEAD（包括与 HEAD 共享同一个空 blob 的空文件）。
 
 仅使用 `--staged` 时，写入的 index 条目以源 blob 解码后的长度作为 size，包括以 pack
 delta 形式存储的 blob（重建 delta 链所需的保守内存开销不会写入 index）。其 stat 字段
@@ -28,11 +28,19 @@ delta 形式存储的 blob（重建 delta 链所需的保守内存开销不会�
 才会记录工作树 stat。LFS smudge 文件在内容验证通过后保留实际文件长度，即使时间戳需要清零；路径已变化或存在竞态时保留零
 stat，避免 status 信任不匹配的快照。符号链接元数据按 no-follow 方式读取。普通文件在原子发布后重新计算 hash；仅刷新 stat 不会将路径加入已恢复文件列表。非 Unix 平台的创建时间无法证明内容未被修改，因此保留实际工作树 size，但将可变 stat 字段清零，由 status 校验内容。
 
-`<pathspec>` 参数是必需的，并接受一个或多个文件路径或目录路径。特殊路径 `.` 会恢复所有文件。Pathspec 使用 Libra 共享的 Git 风格匹配器：普通 pathspec 匹配文件或目录前缀，支持通配符，并支持高价值 magic 形式 `:(top)`、`:/`、`:(glob)`、`:(literal)`、`:(icase)`、`:(exclude)`、`:!`、`:^`。排除 pathspec 会从正向选择中扣除；启用 `core.ignorecase` 时，匹配会按忽略大小写处理；看起来像通配符的 pathspec 也会匹配同名的字面路径或目录前缀。
+`<pathspec>` 参数是必需的，并接受一个或多个文件路径或目录路径。特殊路径 `.` 会恢复所有文件。Pathspec 使用 Libra 共享的 Git 风格匹配器：普通 pathspec 匹配文件或目录前缀，支持通配符，并支持高价值 magic 形式 `:(top)`、`:/`、`:(glob)`、`:(literal)`、`:(icase)`、`:(exclude)`、`:!`、`:^`。子目录中使用 `:(icase)` 时保持当前目录（cwd）字面前缀，仅对 pathspec 本体折叠大小写。排除 pathspec 会从正向选择中扣除；启用 `core.ignorecase` 时，匹配会按忽略大小写处理；看起来像通配符的 pathspec 也会匹配同名的字面路径或目录前缀。
 
 当来源提交包含当前工作树中不存在的文件时，这些文件会被创建。在默认（`--no-overlay`）模式下，当当前工作树包含来源中不存在的已跟踪文件时，这些文件会被删除以使目标与来源完全一致；使用 `--overlay` 时则保留这些来源中缺失的已跟踪路径。输出会分别报告 `restored_files` 和 `deleted_files`。
 
 已物化的 gitlink 在工作树中表现为目录。restore 可以删除空的 gitlink 目录，或把它替换为普通文件、符号链接或删除结果；`--merge` / `--conflict=diff3` 把目录替换为普通冲突标记文件时也遵循同一规则。若目录非空，则会在修改任何已选路径前拒绝操作，绝不递归删除嵌套仓库或用户数据。
+
+restore --merge rebuilds conflict stages from the per-index resolve-undo journal when its epoch still matches
+
+restore --merge does not revive stages after a later index publication
+
+restore --merge checks every matched path before it writes the index or the worktree
+
+若匹配路径在工作树中是非空目录，或有效 resolve-undo 记录包含 gitlink，`restore --merge` 会在写入索引或任何工作树文件前预检失败并保持原字节不变。所有 resolve-undo 记录消费并发布新索引后会删除空 journal 文件；若删除 journal 失败，命令在 stderr 输出含 `resolve-undo journal was not removed` 的警告并以 0 退出，不回滚已完成的恢复。
 
 从引用 LFS 指针的提交恢复时，LFS 管理的文件会自动从 LFS 服务器下载。
 
@@ -42,7 +50,7 @@ stat，避免 status 信任不匹配的快照。符号链接元数据按 no-foll
 
 ## 选项
 
-当 `core.sparseCheckout=true` 时本命令以 `LBR-UNSUPPORTED-001` fail-closed：它会物化整个工作区而不是稀疏视图（稀疏 cone 物化尚未实现）。
+当 `core.sparseCheckout=true` 时，`libra restore` 遵循 `.libra/info/sparse-checkout` 规则，仅物化范围内路径并保留范围外条目的 `skip-worktree` 位（Wave AH `CSR2-01` / `CFP-17`）。
 
 | 选项 | 短选项 | 长选项 | 说明 |
 |--------|-------|------|-------------|
@@ -55,8 +63,8 @@ stat，避免 status 信任不匹配的快照。符号链接元数据按 no-foll
 | Merge | | `--merge` | 对未合并路径，从索引 stage 重建冲突标记写回工作树（ours=stage 2、theirs=stage 3），索引保持未合并。Libra 写整文件 `ours`/`theirs` 标记（标签为通用 `ours`/`theirs`），非 Git 行级 3-way。（注：`libra merge`/`cherry-pick` 现经三方合并引擎写行级标记；restore 的索引-stage 重建仍为整文件。）互斥关系同 `--ours`。 |
 | 冲突风格 | | `--conflict <style>` | 隐含 `--merge`。`merge`（默认）写 `ours`/`theirs` 块；`diff3` 额外含 base 块（stage 1）。`zdiff3` 不支持。 |
 | 忽略未合并 | | `--ignore-unmerged` | 跳过未合并路径而非报错；其余路径仍正常恢复。 |
-| 从文件读取 pathspec | | `--pathspec-from-file <FILE>` | 从 `<FILE>` 读取共享匹配器 pathspec（每行一个，`-` 读 stdin）。给出此选项时，文件内容会替换位置 pathspec（此时无需再提供位置参数）。 |
-| pathspec 文件 NUL 分隔 | | `--pathspec-file-nul` | 经 `--pathspec-from-file` 读取的 pathspec 以 NUL 而非换行分隔（要求同时给出 `--pathspec-from-file`）。 |
+| 从文件读取 pathspec | | `--pathspec-from-file <FILE>` | 从 `<FILE>` 读取共享匹配器 pathspec（每行一个，`-` 读 stdin）。给出此选项时，文件内容会替换位置 pathspec（此时无需再提供位置参数）。`pathspec-from-file decodes C-style quotes in newline mode`（换行模式下解码 C 风格引号；坏引号在恢复任何路径前整批失败，解码为空的条目被丢弃）。流式读取受 16 MiB（16,777,216 字节）与 100,000 条目硬上限约束，超限在修改仓库前以 `LBR-IO-001` fail-closed。 |
+| pathspec 文件 NUL 分隔 | | `--pathspec-file-nul` | 经 `--pathspec-from-file` 读取的 pathspec 以 NUL 而非换行分隔（要求同时给出 `--pathspec-from-file`）。NUL 模式不解码引号，条目按字面路径匹配。 |
 | 不显示进度条 | | `--no-progress` | 不显示进度条。为对齐 Git 而接受的 no-op：Libra 的 restore 从不渲染进度条。 |
 | Overlay | | `--overlay` | 以 overlay 模式恢复：仅创建/更新 source 中存在的路径；source 中缺失的已跟踪路径保持不动而非被移除。与 `--no-overlay` 构成切换对（后者优先=最后给出的生效）。 |
 | 不用 overlay | | `--no-overlay` | 不以 overlay 模式恢复（默认）：source 中缺失的路径会从目标移除，使目标与 source 完全一致。与 `--overlay` 构成切换对（最后给出的生效）。 |
@@ -119,7 +127,22 @@ libra restore --theirs file.txt
 libra restore --ignore-unmerged --source HEAD .
 ```
 
-> **尚未支持：** Git 的行级 3-way 冲突标记与 `zdiff3` 风格（Libra 从索引 stage 重建整文件 `ours`/`theirs` 标记——不同于现已行级的 `libra merge`/`cherry-pick`），以及 `-p` / `--patch` 仍被推迟。参见 [COMPATIBILITY.md](../../../COMPATIBILITY.md)。
+> **尚未支持：** Git 的行级 3-way 冲突标记与 `zdiff3` 风格（Libra 从索引 stage 重建整文件 `ours`/`theirs` 标记——不同于现已行级的 `libra merge`/`cherry-pick`）仍被推迟。在 `--merge` / `--conflict=merge|diff3` 下，conflict markers do not add a blank line when the side already ends in a newline，空正文同样不额外输出空行（缺失一侧仍显示 `(deleted)` 且不加空行）。参见 [COMPATIBILITY.md](../../../COMPATIBILITY.md)。
+
+### 交互式 patch 模式（`restore -p` / `--patch`）
+
+使用 `libra restore -p` 可按 hunk 交互式丢弃工作树更改（提示 `Discard this hunk from worktree`），使用 `libra restore -p --staged` 可按 hunk 交互式取消暂存索引中的更改，使用 `libra restore -p --source <rev>` 可按指定提交或 merge-base（如 `side...`）交互恢复工作树并支持目录 pathspec 限定：
+
+```bash
+libra restore -p -- a.txt
+libra restore -p --staged -- a.txt
+libra restore -p --source=HEAD^ -- dir
+libra restore -p --source=side... -- c.txt
+```
+
+交互式控制键支持 `y`（应用/丢弃当前 hunk）、`n`（跳过）、`q`（退出）、`a`（应用/丢弃当前文件剩余全部 hunk）、`d`（跳过当前文件剩余全部 hunk）、`s`（将可拆 hunk 拆分为更小的 hunk 逐一确认）、`e`（调用 `$GIT_EDITOR`/`core.editor` 手工编辑当前 hunk），以及 `j`/`J`/`k`/`K`/`g`/`/` 导航、`p`/`P` 打印与 `?` 帮助。
+
+`-p`/`--patch` 与 `--pathspec-from-file` 互斥（以 `LBR-CLI-002`、退出码 129 拒绝，并输出 `options '--pathspec-from-file' and '--patch' cannot be used together`）。
 
 ## 常用命令
 
@@ -227,7 +250,7 @@ Git 的 `restore` 默认为仅恢复工作树，并要求 `--staged` 才能以�
 | Overlay 模式 | `--overlay` / `--no-overlay`（最后给出的生效；默认 no-overlay=移除缺失路径） | `--overlay` / `--no-overlay` | N/A |
 | 冲突解决 | `--ours` / `-2`、`--theirs` / `-3`、`--merge`、`--conflict=merge\|diff3`（仅工作树；整文件标记） | `--ours` / `--theirs` / `--merge` / `--conflict` | `--restore-descendants` |
 | 跳过未合并 | `--ignore-unmerged` | `--ignore-unmerged` | N/A |
-| Patch 模式 | 不支持 | `-p` / `--patch` | N/A |
+| Patch 模式 | `-p` / `--patch`（工作区丢弃与 `--staged` 取消暂存；与 `--pathspec-from-file` 互斥） | `-p` / `--patch` | N/A |
 | 不显示进度条 | `--no-progress`（no-op；从不渲染） | `--no-progress` | N/A |
 | 进度条 | 不支持 | `--progress` | N/A |
 | 目标修订 | 不支持 | N/A | `--to <revision>` |
@@ -236,8 +259,6 @@ Git 的 `restore` 默认为仅恢复工作树，并要求 `--staged` 才能以�
 | Quiet 模式 | `--quiet` | 不支持 | N/A |
 
 注意：jj 的 `restore` 作用于修订，而不是暂存区，将一个修订的内容恢复到另一个修订中。它不区分已暂存和未暂存更改。
-
-其余仍不支持的交互选项以 `LBR-UNSUPPORTED-001` 拒绝（`-p`/`--patch`，D15）。请用 `libra restore <pathspec>` 或 `libra restore --staged <pathspec>`。
 
 ## 错误处理
 
@@ -260,3 +281,20 @@ Git 的 `restore` 默认为仅恢复工作树，并要求 `--staged` 才能以�
 
 
 > `clone --separate-git-dir` 指针布局：当 `<worktree>/.libra` 是 `gitdir:` 指针文件时，本命令在任何索引、`HEAD` 或 ref 写入之前以 `LBR-UNSUPPORTED-001` 拒绝。该布局下只放行 `status`、`log`、`cat-file`、无参数 `branch` 列表、`alternates list`、`clone`、`upgrade`、`ui`、`login`、`whoami`、`logout` 与 `completions`。
+
+reset and restore accept the main branch.
+
+
+## `--pathspec-from-file` 错误对齐（Wave AC `CSR2-15`，关闭 `CSR-25`）
+
+- `--pathspec-file-nul` 必须配合 `--pathspec-from-file` 使用，单独给出时零写入拒绝。
+- `--pathspec-from-file` 与位置 pathspec 及 `-p` / `--patch` 互斥。
+- 空文件/空 stdin 以及空条目/纯 NUL 条目均按 Git 语义零写入拒绝。
+## Wave AF 补充说明（`CSR2-06`、`CSR2-07`、`CSR2-08`）
+
+- **长驻 `filter-process` 协议（`CSR2-06` / `#705`）**：恢复工作区文件时遵循 `filter.<driver>.process` 长驻 smudge/clean 过滤器。
+- **并行 checkout worker（`CSR2-07` / `CSR2-08`）**：并行恢复工作区文件时支持 `checkout.workers` 并输出 `GIT_TRACE2_EVENT` `["git", "checkout--worker"]` 事件。
+
+## Wave AH 补充说明（`CSR2-01`、`CFP-17`）
+
+- **稀疏检出感知恢复**：解除旧 CLI 稀疏守卫，`libra restore` 遵循 `.libra/info/sparse-checkout` 规则并在不触发多余 promisor 拉取的前提下保留 cone 外 `skip-worktree` 位。

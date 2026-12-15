@@ -111,6 +111,16 @@ pub(crate) async fn resolve_sequence_editor() -> Option<String> {
     )
 }
 
+/// Optional launch controls for [`edit_message_with_options`].
+#[derive(Debug, Default, Clone)]
+pub(crate) struct EditorLaunchOptions {
+    /// Redirect child stdout and stderr to null so noisy editors cannot corrupt
+    /// `--json` / `--machine` structured envelopes.
+    pub suppress_output: bool,
+    /// Environment variables injected only into the spawned editor subprocess.
+    pub extra_env: Vec<(String, String)>,
+}
+
 /// Write `initial` to `path`, open `editor` on it, and return the edited
 /// contents.
 ///
@@ -123,17 +133,41 @@ pub(crate) async fn edit_message(
     editor: &str,
     abort_on_failure: bool,
 ) -> Result<String, EditorError> {
+    edit_message_with_options(
+        path,
+        initial,
+        editor,
+        abort_on_failure,
+        &EditorLaunchOptions::default(),
+    )
+    .await
+}
+
+/// Variant of [`edit_message`] accepting [`EditorLaunchOptions`].
+pub(crate) async fn edit_message_with_options(
+    path: &Path,
+    initial: &str,
+    editor: &str,
+    abort_on_failure: bool,
+    options: &EditorLaunchOptions,
+) -> Result<String, EditorError> {
     std::fs::write(path, initial).map_err(|error| EditorError::WriteBuffer {
         path: path.display().to_string(),
         detail: error.to_string(),
     })?;
-    let status = std::process::Command::new("sh")
-        .arg("-c")
-        .arg(format!(
-            "{editor} {}",
-            shell_single_quote(&path.display().to_string())
-        ))
-        .status();
+    let mut cmd = std::process::Command::new("sh");
+    cmd.arg("-c").arg(format!(
+        "{editor} {}",
+        shell_single_quote(&path.display().to_string())
+    ));
+    if options.suppress_output {
+        cmd.stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+    }
+    for (key, value) in &options.extra_env {
+        cmd.env(key, value);
+    }
+    let status = cmd.status();
     match status {
         Ok(code) if code.success() => {
             std::fs::read_to_string(path).map_err(|error| EditorError::ReadBuffer {

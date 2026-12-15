@@ -96,6 +96,9 @@ pub enum InitError {
     #[error("failed to read config '{key}': {detail}")]
     ConfigRead { key: String, detail: String },
 
+    #[error("{message}")]
+    ConfigInclude { message: String },
+
     #[error("source git repository '{path}' does not exist")]
     SourcePathNotFound { path: PathBuf },
 
@@ -126,6 +129,14 @@ pub enum InitError {
     #[error("attempt to reinitialize repository with different hash")]
     ReinitObjectFormatMismatch { stored: String, requested: String },
 
+    /// Reinit with a different ref storage format (`CFP-13` / #750 / TC-3612).
+    #[error("attempt to reinitialize repository with different reference storage format")]
+    ReinitRefStorageFormatMismatch { stored: String, requested: String },
+
+    /// Unknown `--ref-storage-format` or `GIT_DEFAULT_REF_STORAGE_FORMAT` / `GIT_REF_STORAGE_FORMAT`.
+    #[error("{message}")]
+    UnknownRefStorageFormat { message: String },
+
     /// A storage path exists but is not a directory (#473 IN-03).
     #[error("'{}' exists but is not a directory", path.display())]
     StoragePathNotDirectory { path: PathBuf },
@@ -145,6 +156,49 @@ pub enum InitError {
 
     #[error("initialization failed due to a storage error: {0}")]
     Database(#[from] DbErr),
+}
+
+impl InitError {
+    fn stable_code(&self) -> StableErrorCode {
+        match self {
+            Self::ConversionRetryRefused { code, .. } => *code,
+            Self::InvalidArgument { .. }
+            | Self::ConvertObjectFormatForbidden { .. }
+            | Self::UnknownRefStorageFormat { .. } => StableErrorCode::CliInvalidArguments,
+            Self::ConfigRead { .. }
+            | Self::SourcePathNotFound { .. }
+            | Self::TemplateNotFound { .. }
+            | Self::InvalidUtf8Path { .. } => StableErrorCode::IoReadFailed,
+            Self::InvalidGitRepository { .. } => StableErrorCode::CliInvalidTarget,
+            Self::ConversionFailed { .. }
+            | Self::ReinitObjectFormatMismatch { .. }
+            | Self::ReinitRefStorageFormatMismatch { .. } => StableErrorCode::RepoStateInvalid,
+            Self::StoragePathNotDirectory { .. }
+            | Self::UnknownObjectFormat { .. }
+            | Self::ConfigInclude { .. } => StableErrorCode::RepoCorrupt,
+            Self::VaultInitializationFailed { .. } | Self::Database(_) => {
+                StableErrorCode::InternalInvariant
+            }
+            Self::IgnoreFile(error) => {
+                if error.is_write() {
+                    StableErrorCode::IoWriteFailed
+                } else {
+                    StableErrorCode::IoReadFailed
+                }
+            }
+            Self::Io(error) => match error.kind() {
+                io::ErrorKind::InvalidInput => StableErrorCode::CliInvalidArguments,
+                io::ErrorKind::NotADirectory => StableErrorCode::RepoCorrupt,
+                _ if error
+                    .to_string()
+                    .contains("failed to adjust shared permissions") =>
+                {
+                    StableErrorCode::IoWriteFailed
+                }
+                _ => StableErrorCode::IoReadFailed,
+            },
+        }
+    }
 }
 
 impl From<InitError> for CliError {
@@ -178,6 +232,13 @@ impl From<InitError> for CliError {
                  repair a repository's local database"
                     .to_string(),
             ),
+            InitError::ConfigInclude { message } => {
+                let body = message
+                    .strip_prefix("fatal: ")
+                    .unwrap_or(&message)
+                    .to_string();
+                CliError::fatal(body).with_stable_code(StableErrorCode::RepoCorrupt)
+            }
             InitError::SourcePathNotFound { path } => {
                 // Intent: conversion cannot read the requested source path; the
                 // repository state is unchanged, so classify as a read failure.
@@ -241,6 +302,19 @@ impl From<InitError> for CliError {
                         .to_string(),
                 )
             }
+            InitError::ReinitRefStorageFormatMismatch { stored, requested } => CliError::fatal(
+                format!(
+                    "attempt to reinitialize repository with different reference storage format: stored '{stored}', requested '{requested}'"
+                ),
+            )
+            .with_stable_code(StableErrorCode::RepoStateInvalid)
+            .with_hint(
+                "create a new repository with `libra init --ref-storage-format <format>` instead"
+                    .to_string(),
+            ),
+            InitError::UnknownRefStorageFormat { message } => CliError::fatal(message)
+                .with_stable_code(StableErrorCode::CliInvalidArguments)
+                .with_hint("supported values: files, reftable, sqlite, redb".to_string()),
             InitError::StoragePathNotDirectory { path } => {
                 // Intent: the target is a pre-existing file where a directory
                 // is required; fail before any layout or database write.
@@ -283,6 +357,13 @@ impl From<InitError> for CliError {
                         "choose a target path whose existing components are directories"
                             .to_string(),
                     ),
+                _ if error
+                    .to_string()
+                    .contains("failed to adjust shared permissions") =>
+                {
+                    CliError::fatal(error.to_string())
+                        .with_stable_code(StableErrorCode::IoWriteFailed)
+                }
                 _ => CliError::fatal(error.to_string())
                     .with_stable_code(StableErrorCode::IoReadFailed),
             },
@@ -332,28 +413,60 @@ pub struct InitOutput {
     pub reinitialized: bool,
 }
 
+const REF_STORAGE_NONE_SENTINEL: &str = "\0none\0rsf=";
+const REF_STORAGE_SOME_PREFIX: &str = "\0some=";
+const REF_STORAGE_SEP: &str = "\0rsf=";
+
+fn pack_ref_format_fields(
+    ref_format: Option<String>,
+    ref_storage_format: Option<String>,
+) -> Option<String> {
+    match (ref_format, ref_storage_format) {
+        (rf, None) => rf,
+        (None, Some(rsf)) => Some(format!("{REF_STORAGE_NONE_SENTINEL}{rsf}")),
+        (Some(rf), Some(rsf)) => Some(format!(
+            "{REF_STORAGE_SOME_PREFIX}{rf}{REF_STORAGE_SEP}{rsf}"
+        )),
+    }
+}
+
+fn unpack_ref_format_fields(raw: Option<&str>) -> (Option<&str>, Option<&str>) {
+    let Some(value) = raw else {
+        return (None, None);
+    };
+    if let Some(rsf) = value.strip_prefix(REF_STORAGE_NONE_SENTINEL) {
+        return (None, Some(rsf));
+    }
+    if let Some(rest) = value.strip_prefix(REF_STORAGE_SOME_PREFIX)
+        && let Some((rf, rsf)) = rest.split_once(REF_STORAGE_SEP)
+    {
+        return (Some(rf), Some(rsf));
+    }
+    (Some(value), None)
+}
+
 #[derive(Parser, Debug, Clone)]
 #[command(after_help = EXAMPLES)]
-pub struct InitArgs {
+struct InitArgsParsed {
     /// Create a bare repository (no working tree; metadata at the target directory itself)
     #[clap(long, required = false)]
-    pub bare: bool,
+    bare: bool,
 
     /// Copy hook and exclude templates from `template-directory` instead of using the built-in defaults
     #[clap(long = "template", name = "template-directory", required = false)]
-    pub template: Option<String>,
+    template: Option<String>,
 
     /// Override the initial branch name (default: `init.defaultBranch`, then `main`)
     #[clap(short = 'b', long, required = false)]
-    pub initial_branch: Option<String>,
+    initial_branch: Option<String>,
 
     /// Directory in which to create the new `.libra` repository (default: current directory)
     #[clap(value_name = "DIRECTORY", default_value = ".")]
-    pub repo_directory: String,
+    repo_directory: String,
 
     /// Suppress the "Initialized empty Libra repository" banner (errors still print)
     #[clap(long, short = 'q', required = false)]
-    pub quiet: bool,
+    quiet: bool,
 
     /// Filesystem sharing mode: false, umask, group/true, all/world/everybody, or octal like 0660
     #[clap(
@@ -363,37 +476,129 @@ pub struct InitArgs {
         require_equals = true,
         value_name = "MODE"
     )]
-    pub shared: Option<String>,
+    shared: Option<String>,
 
     /// Object hash algorithm: `sha1` (default), `sha256`, or `blake3`
     #[clap(long = "object-format", name = "format", required = false)]
-    pub object_format: Option<String>,
+    object_format: Option<String>,
 
-    /// Ref name validation strategy: `strict` (default) or `filesystem`. Git's
-    /// `files`/`reftable` backends are not implemented and are refused with a hint
+    /// Reference format: `files`, `reftable`, `strict` (default), or `filesystem` (empty resets `GIT_DEFAULT_REF_FORMAT`)
     #[clap(long = "ref-format", value_name = "FORMAT", required = false)]
-    pub ref_format: Option<String>,
+    ref_format: Option<String>,
 
-    /// Git `--separate-git-dir` layout (not implemented; refused with a migration hint)
+    /// Ref storage format metadata: `files`, `reftable`, `sqlite`, or `redb`
+    #[clap(long = "ref-storage-format", value_name = "format", required = false)]
+    ref_storage_format: Option<String>,
+
+    /// Place repository metadata in `PATH` and link the worktree via a `gitdir:` pointer file
     #[clap(long = "separate-git-dir", value_name = "PATH", required = false)]
-    pub separate_git_dir: Option<String>,
+    separate_git_dir: Option<String>,
 
-    /// Libra's legacy `--separate-libra-dir` layout (not implemented; refused)
+    /// Legacy `--separate-libra-dir` layout (refused with a migration hint)
     #[clap(long = "separate-libra-dir", value_name = "PATH", required = false)]
-    pub separate_libra_dir: Option<String>,
+    separate_libra_dir: Option<String>,
 
-    /// Git `--recurse-submodules` init (not implemented; refused with a hint)
+    /// Git `--recurse-submodules` init (refused with a hint)
     #[clap(long = "recurse-submodules", required = false)]
-    pub recurse_submodules: bool,
+    recurse_submodules: bool,
 
     /// Convert an existing Git repository at `path` into a Libra repository (copies objects, refs, config)
     #[clap(long = "from-git-repository", value_name = "path", required = false)]
-    pub from_git_repository: Option<String>,
+    from_git_repository: Option<String>,
 
     /// Initialize the embedded libvault and a PGP signing key (default: true). Pass `--vault false` to skip
     #[clap(long, default_value_t = true, action = clap::ArgAction::Set)]
+    vault: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct InitArgs {
+    pub bare: bool,
+    pub template: Option<String>,
+    pub initial_branch: Option<String>,
+    pub repo_directory: String,
+    pub quiet: bool,
+    pub shared: Option<String>,
+    pub object_format: Option<String>,
+    pub ref_format: Option<String>,
+    pub separate_git_dir: Option<String>,
+    pub separate_libra_dir: Option<String>,
+    pub recurse_submodules: bool,
+    pub from_git_repository: Option<String>,
     pub vault: bool,
 }
+
+impl InitArgs {
+    /// Attach a `--ref-storage-format` value while keeping `InitArgs`'s public
+    /// struct literal layout stable for existing library callers.
+    pub fn with_ref_storage_format(mut self, format: Option<String>) -> Self {
+        let (rf, _) = unpack_ref_format_fields(self.ref_format.as_deref());
+        let rf_owned = rf.map(str::to_string);
+        self.ref_format = pack_ref_format_fields(rf_owned, format);
+        self
+    }
+
+    pub fn ref_format_value(&self) -> Option<&str> {
+        unpack_ref_format_fields(self.ref_format.as_deref()).0
+    }
+
+    pub fn ref_storage_format_value(&self) -> Option<&str> {
+        unpack_ref_format_fields(self.ref_format.as_deref()).1
+    }
+}
+
+impl From<InitArgsParsed> for InitArgs {
+    fn from(parsed: InitArgsParsed) -> Self {
+        Self {
+            bare: parsed.bare,
+            template: parsed.template,
+            initial_branch: parsed.initial_branch,
+            repo_directory: parsed.repo_directory,
+            quiet: parsed.quiet,
+            shared: parsed.shared,
+            object_format: parsed.object_format,
+            ref_format: pack_ref_format_fields(parsed.ref_format, parsed.ref_storage_format),
+            separate_git_dir: parsed.separate_git_dir,
+            separate_libra_dir: parsed.separate_libra_dir,
+            recurse_submodules: parsed.recurse_submodules,
+            from_git_repository: parsed.from_git_repository,
+            vault: parsed.vault,
+        }
+    }
+}
+
+impl clap::CommandFactory for InitArgs {
+    fn command() -> clap::Command {
+        InitArgsParsed::command()
+    }
+
+    fn command_for_update() -> clap::Command {
+        InitArgsParsed::command_for_update()
+    }
+}
+
+impl clap::Args for InitArgs {
+    fn augment_args(cmd: clap::Command) -> clap::Command {
+        InitArgsParsed::augment_args(cmd)
+    }
+
+    fn augment_args_for_update(cmd: clap::Command) -> clap::Command {
+        InitArgsParsed::augment_args_for_update(cmd)
+    }
+}
+
+impl clap::FromArgMatches for InitArgs {
+    fn from_arg_matches(matches: &clap::ArgMatches) -> Result<Self, clap::Error> {
+        InitArgsParsed::from_arg_matches(matches).map(Self::from)
+    }
+
+    fn update_from_arg_matches(&mut self, matches: &clap::ArgMatches) -> Result<(), clap::Error> {
+        *self = Self::from_arg_matches(matches)?;
+        Ok(())
+    }
+}
+
+impl clap::Parser for InitArgs {}
 
 struct InitProgress {
     enabled: bool,
@@ -465,7 +670,8 @@ pub async fn execute(args: InitArgs) {
 ///   reference rows.
 /// - Installs default hook and exclude templates unless `--template` supplies
 ///   replacements.
-/// - Creates or updates the root `.libraignore` for non-bare repositories.
+/// - Preserves an existing root `.libraignore`; WT-03/ADR-WT-04 removed the
+///   generated comment-only default, so init no longer creates one.
 /// - Optionally converts objects/refs from an existing Git repository.
 /// - Initializes vault credentials and a PGP signing key unless `--vault false`.
 /// - Emits human or JSON output according to [`OutputConfig`].
@@ -637,6 +843,43 @@ async fn resolve_initial_branch_name(
     }
 }
 
+static PREFLIGHT_MOVED_ASIDE: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<PathBuf, PathBuf>>,
+> = std::sync::OnceLock::new();
+
+fn record_preflight_aside(root_dir: &Path, aside: PathBuf) {
+    let map = PREFLIGHT_MOVED_ASIDE.get_or_init(|| std::sync::Mutex::new(Default::default()));
+    if let Ok(mut guard) = map.lock() {
+        guard.insert(root_dir.to_path_buf(), aside);
+    }
+}
+
+fn take_preflight_aside(root_dir: &Path) -> Option<PathBuf> {
+    let map = PREFLIGHT_MOVED_ASIDE.get()?;
+    map.lock().ok().and_then(|mut guard| guard.remove(root_dir))
+}
+
+fn refuse_bare_symlink_conversion_marker(
+    current_dir: &Path,
+    repo_directory: &str,
+    bare: bool,
+) -> Result<(), InitError> {
+    if !bare {
+        return Ok(());
+    }
+    let raw_target = resolve_cli_path(current_dir, repo_directory);
+    if fs::symlink_metadata(&raw_target).is_ok_and(|meta| meta.file_type().is_symlink())
+        && init_conversion::read_marker(&raw_target).is_some()
+    {
+        return Err(InitError::ConversionRetryRefused {
+            code: StableErrorCode::RepoStateInvalid,
+            message: init_conversion::MarkerError::Symlink.message(&raw_target),
+            hint: init_conversion::manual_recovery_hint(&raw_target),
+        });
+    }
+    Ok(())
+}
+
 /// Resolve the conversion retry BEFORE the central operation boundary runs.
 ///
 /// A half-converted repository has no `libra.repoid`, so the operation-log
@@ -649,6 +892,7 @@ pub fn preflight_conversion_retry(args: &InitArgs) -> Result<Option<PathBuf>, In
         return Ok(None);
     };
     let current_dir = cur_dir();
+    refuse_bare_symlink_conversion_marker(&current_dir, &args.repo_directory, args.bare)?;
     let target_dir = resolve_init_target(&current_dir, &args.repo_directory)?;
     let root_dir = storage_root(&target_dir, args.bare);
     if init_conversion::read_marker(&root_dir).is_none() {
@@ -660,14 +904,16 @@ pub fn preflight_conversion_retry(args: &InitArgs) -> Result<Option<PathBuf>, In
     let canonical_source = convert::resolve_git_source_dir(&source)?;
     match init_conversion::decide_retry(&root_dir, &canonical_source) {
         init_conversion::RetryDecision::Proceed => Ok(None),
-        init_conversion::RetryDecision::MoveAside(aside) => init_conversion::move_aside(&root_dir)
-            .map_err(|error| {
+        init_conversion::RetryDecision::MoveAside(aside) => {
+            let moved = init_conversion::move_aside(&root_dir).map_err(|error| {
                 InitError::Io(std::io::Error::other(format!(
                     "cannot move the interrupted conversion aside to '{}': {error}",
                     aside.display()
                 )))
-            })
-            .map(Some),
+            })?;
+            record_preflight_aside(&root_dir, moved.clone());
+            Ok(Some(moved))
+        }
         init_conversion::RetryDecision::Refuse {
             code,
             message,
@@ -691,15 +937,12 @@ async fn run_init_internal(
     let _scope = crate::internal::worktree_scope::WorktreeScope::unpinned();
     let current_dir = cur_dir();
     let target_dir = resolve_init_target(&current_dir, &args.repo_directory)?;
-    let root_dir = storage_root(&target_dir, args.bare);
 
-    // Git layout/storage options that are documented intentional differences
-    // (ADR-IN-07/ADR-IN-08, D25): refuse at the parse boundary with a migration
-    // hint instead of the generic clap "unexpected argument" message.
-    if args.separate_git_dir.is_some() || args.separate_libra_dir.is_some() {
+    // Legacy Libra `--separate-libra-dir` remains refused with a migration hint.
+    if args.separate_libra_dir.is_some() {
         return Err(invalid_argument(
-            "--separate-git-dir/--separate-libra-dir is not implemented; Libra stores the \
-             repository database inside the target's own '.libra/'"
+            "--separate-libra-dir is not implemented; use '--separate-git-dir <path>' or \
+             store repository metadata inside the target's own '.libra/'"
                 .to_string(),
             Some(
                 "migrate a Git repository that uses a gitdir pointer with \
@@ -708,6 +951,58 @@ async fn run_init_internal(
             ),
         ));
     }
+
+    // CFP-07 (#740 / TC-1701): check explicit `--bare` and implicit bare
+    // (`--bare` global context, `GIT_DIR`, existing bare target) BEFORE any
+    // filesystem writes when `--separate-git-dir` is requested.
+    let separate_git_dir_path = if let Some(raw_sep) = args.separate_git_dir.as_deref() {
+        if args.bare {
+            return Err(invalid_argument(
+                "options '--separate-git-dir' and '--bare' cannot be used together".to_string(),
+                None,
+            ));
+        }
+        let implicit_bare = crate::utils::util::global_bare_context_active()
+            || crate::utils::util::global_git_dir_override().is_some()
+            || std::env::var_os("GIT_DIR").is_some_and(|v| !v.is_empty())
+            || is_existing_bare_repo(&target_dir);
+        if implicit_bare {
+            return Err(invalid_argument(
+                "--separate-git-dir incompatible with bare repository".to_string(),
+                None,
+            ));
+        }
+        let resolved_sep = resolve_init_target(&current_dir, raw_sep)?;
+        if resolved_sep == target_dir {
+            return Err(invalid_argument(
+                format!(
+                    "--separate-git-dir '{}' cannot be the same as the working tree '{}'",
+                    resolved_sep.display(),
+                    target_dir.display()
+                ),
+                None,
+            ));
+        }
+        let target_dot_libra = target_dir.join(ROOT_DIR);
+        if let Err(error) = ensure_disjoint_relocation_paths(&target_dot_libra, &resolved_sep) {
+            return Err(invalid_argument(error.to_string(), None));
+        }
+        Some(resolved_sep)
+    } else {
+        None
+    };
+
+    let existing_pointer = (!args.bare)
+        .then(|| crate::utils::util::resolve_dot_libra_pointer(&target_dir))
+        .flatten();
+    let root_dir = if let Some(sep) = separate_git_dir_path.as_ref() {
+        sep.clone()
+    } else if let Some(ptr) = existing_pointer.as_ref() {
+        ptr.clone()
+    } else {
+        storage_root(&target_dir, args.bare)
+    };
+
     if args.recurse_submodules {
         return Err(invalid_argument(
             "--recurse-submodules is not implemented; submodule init is a separate step"
@@ -715,13 +1010,25 @@ async fn run_init_internal(
             Some("run 'libra submodule init' after creating the repository".to_string()),
         ));
     }
-    let ref_format = resolve_ref_format(args.ref_format.as_deref())?;
+    let (cli_ref_format, cli_ref_storage_format) =
+        unpack_ref_format_fields(args.ref_format.as_deref());
+    let ref_formats = resolve_ref_formats(cli_ref_format, cli_ref_storage_format)?;
 
     // Empty `--template=` means "no template": only the repository-required
     // structure is created, and the built-in hooks/exclude defaults are skipped.
     let template_dir = match args.template.as_deref() {
         Some("") => None,
-        Some(path) => Some(resolve_template_path(&current_dir, path)?),
+        Some(path) => match resolve_template_path(&current_dir, path) {
+            Ok(path) => Some(path),
+            Err(InitError::TemplateNotFound { path }) => {
+                // Git treats a missing template as a warning and initializes
+                // with no template; `ENAMETOOLONG` lands here too because the
+                // path cannot be `stat`ed.
+                eprintln!("warning: templates not found in {}", path.display());
+                None
+            }
+            Err(error) => return Err(error),
+        },
         // Boxed: keeps the init future's layout depth bounded for callers.
         None => Box::pin(resolve_template_from_sources()).await?,
     };
@@ -793,12 +1100,85 @@ async fn run_init_internal(
         ));
     }
 
+    if args.from_git_repository.is_some() {
+        refuse_bare_symlink_conversion_marker(&current_dir, &args.repo_directory, args.bare)?;
+    }
+
     // Storage path type preflight (ADR-IN-02 IN-03): a pre-existing FILE where
     // a storage directory is required must fail before the reinit check and any
     // write, with LBR-REPO-002/128 rather than a misleading "Reinitializing".
-    ensure_storage_paths_are_directories(&target_dir, args.bare)?;
+    ensure_storage_paths_are_directories_for_init(
+        &target_dir,
+        &root_dir,
+        args.bare,
+        separate_git_dir_path.is_some(),
+        existing_pointer.is_some(),
+    )?;
 
-    if is_reinit(&target_dir, args.bare) {
+    let is_existing_repo = if separate_git_dir_path.is_some() {
+        is_initialized_storage_dir(&root_dir)
+            || existing_pointer
+                .as_ref()
+                .is_some_and(|p| is_initialized_storage_dir(p))
+            || target_dir.join(ROOT_DIR).is_dir()
+    } else if existing_pointer.is_some() {
+        true
+    } else {
+        is_reinit(&target_dir, args.bare)
+    };
+
+    // GIC-02 / TC-1703 (`t/t0001-init.sh#101,#102`): evaluate `-c include.path`
+    // and `-c includeIf.onbranch:<pat>.path` against the target repository's
+    // branch BEFORE any filesystem or DB mutation.
+    let include_check_root = if is_existing_repo {
+        if is_initialized_storage_dir(&root_dir) {
+            root_dir.clone()
+        } else if let Some(ptr) = existing_pointer.as_ref() {
+            ptr.clone()
+        } else {
+            let standard = target_dir.join(ROOT_DIR);
+            if standard.is_dir() {
+                standard
+            } else {
+                root_dir.clone()
+            }
+        }
+    } else {
+        root_dir.clone()
+    };
+    crate::internal::config::validate_cli_config_includes_for_storage(
+        &include_check_root,
+        is_existing_repo,
+    )
+    .await
+    .map_err(|err| InitError::ConfigInclude {
+        message: format!("{err:#}"),
+    })?;
+
+    if is_existing_repo {
+        // Relocate an existing `.libra` directory or pointer when reinitializing
+        // with a new `--separate-git-dir`.
+        if let Some(new_sep) = separate_git_dir_path.as_ref() {
+            let previous_storage = existing_pointer.clone().or_else(|| {
+                let standard = target_dir.join(ROOT_DIR);
+                standard.is_dir().then_some(standard)
+            });
+            if let Some(prev) = previous_storage {
+                let same_storage = resolve_template_target_path(&prev)
+                    .ok()
+                    .is_some_and(|canon_prev| canon_prev == *new_sep);
+                if !same_storage {
+                    relocate_existing_storage_for_init(&target_dir, &prev, new_sep)?;
+                }
+            } else if !target_dir.join(ROOT_DIR).exists() {
+                fs::create_dir_all(&target_dir)?;
+                let canonical_sep = new_sep.canonicalize().unwrap_or_else(|_| new_sep.clone());
+                fs::write(
+                    target_dir.join(ROOT_DIR),
+                    format!("gitdir: {}\n", canonical_sep.display()),
+                )?;
+            }
+        }
         // Git-style safe re-initialization: top-up the standard layout and re-apply
         // `--shared`, but PRESERVE the existing database (config, HEAD, refs, objects,
         // vault, repo id). Never recreate config/refs here. Reached BEFORE resolving
@@ -806,16 +1186,33 @@ async fn run_init_internal(
         // than failing first on a missing source path.
         let shared_mode =
             resolve_shared_mode(args.shared.as_deref(), &target_dir, args.bare).await?;
+        let reinit_worktree = separate_git_dir_path.as_ref().map(|_| {
+            target_dir
+                .canonicalize()
+                .unwrap_or_else(|_| target_dir.clone())
+                .to_string_lossy()
+                .into_owned()
+        });
         return reinitialize_existing(
             &args,
+            &ref_formats,
             &root_dir,
             template_dir.as_deref(),
             &target_dir,
+            reinit_worktree.as_deref(),
             shared_mode.as_ref(),
             progress,
         )
         .await;
     }
+
+    // CFP-13 (#750) / #550: resolve `--ref-format=files|reftable` / `GIT_DEFAULT_REF_FORMAT`
+    // and `--ref-storage-format` / `GIT_DEFAULT_REF_STORAGE_FORMAT` before creating any
+    // target or storage directories so invalid values fail cleanly.
+    let env_default_ref_storage =
+        std::env::var(crate::internal::ref_storage_format::ENV_DEFAULT_REF_STORAGE_FORMAT).ok();
+    let (ref_format, ref_storage_format) =
+        ref_formats.resolve_for_fresh_init(env_default_ref_storage.as_deref())?;
 
     let from_git = args
         .from_git_repository
@@ -824,21 +1221,21 @@ async fn run_init_internal(
         .transpose()?;
     // ADR-IG-03 item 2: a previous conversion that was hard-killed leaves a
     // marker. Decide BEFORE any write whether this run may adopt that target.
-    let mut conversion_residue: Option<PathBuf> = None;
-    if let Some(source) = from_git.as_deref() {
-        let canonical_source = convert::resolve_git_source_dir(source)?;
-        match init_conversion::decide_retry(&root_dir, &canonical_source) {
+    let mut conversion_residue: Option<PathBuf> = take_preflight_aside(&root_dir);
+    let canonical_source = if let Some(source) = from_git.as_deref() {
+        let canonical = convert::resolve_git_source_dir(source)?;
+        match init_conversion::decide_retry(&root_dir, &canonical) {
             init_conversion::RetryDecision::Proceed => {}
             init_conversion::RetryDecision::MoveAside(aside) => {
                 // Never delete the residue: it may hold user-owned data. Moving
                 // it aside makes the target retryable and reports where it went.
-                init_conversion::move_aside(&root_dir).map_err(|error| {
+                let moved = init_conversion::move_aside(&root_dir).map_err(|error| {
                     InitError::Io(std::io::Error::other(format!(
                         "cannot move the interrupted conversion aside to '{}': {error}",
                         aside.display()
                     )))
                 })?;
-                conversion_residue = Some(aside);
+                conversion_residue = Some(moved);
             }
             init_conversion::RetryDecision::Refuse {
                 code,
@@ -852,18 +1249,28 @@ async fn run_init_internal(
                 });
             }
         }
-    }
+        Some(canonical)
+    } else {
+        None
+    };
     if let Some(source) = from_git.as_deref() {
         // Conversion validation must precede every target write. Keep the same
         // validation inside the converter as defense in depth for direct callers.
         convert::validate_source_head(source)?;
     }
     let is_git_conversion = from_git.is_some();
-    // Boxed: keeps the init future's layout depth bounded for callers.
-    let object_format = Box::pin(resolve_object_format_from_sources(
-        args.object_format.as_deref(),
-    ))
-    .await?;
+    let object_format = if is_git_conversion {
+        // ADR-IN-06 item 4 (IN-18): `--from-git-repository` does not consult
+        // `GIT_DEFAULT_HASH` or `init.defaultObjectFormat`; only an explicit
+        // CLI `--object-format` is validated (and non-sha1 rejected below).
+        resolve_object_format(args.object_format.as_deref())?
+    } else {
+        // Boxed: keeps the init future's layout depth bounded for callers.
+        Box::pin(resolve_object_format_from_sources(
+            args.object_format.as_deref(),
+        ))
+        .await?
+    };
     // ADR-B3-01: Convert is SHA-1→SHA-1 only. Refuse sha256/blake3 targets (and
     // sha256 Git sources) before create_dir_all / layout / DB.
     if let Some(source) = from_git.as_deref() {
@@ -892,13 +1299,22 @@ async fn run_init_internal(
     // A bare repository uses the target itself as storage. If the target
     // already exists, rollback must retain its user-owned entries and remove
     // only repository entries created by this conversion.
+    let is_redb_init = matches!(
+        crate::storage::runtime::select_init_backend(&root_dir),
+        Ok(crate::storage::StorageBackendKind::Redb)
+    );
     let bare_snapshot = if is_git_conversion && args.bare && target_dir_existed {
         let mut reserved = vec![
             DATABASE.to_string(),
             format!("{DATABASE}-wal"),
             format!("{DATABASE}-shm"),
             format!("{DATABASE}-journal"),
+            crate::storage::STORAGE_FORMAT_MANIFEST_FILE.to_string(),
+            crate::storage::REDB_SUBDIR.to_string(),
         ];
+        if is_redb_init {
+            reserved.push(crate::storage::PRIVATE_SUBDIR.to_string());
+        }
         if args.vault {
             reserved.extend(
                 [
@@ -982,15 +1398,48 @@ async fn run_init_internal(
             ),
         )));
     }
+    // ADR-IG-02 item 1: install `CONVERSION_IN_PROGRESS` right after the minimal
+    // `root_dir` exists and BEFORE `prepare_repository_layout` writes any file or
+    // subdirectory. If `begin` or initial recording fails, immediately clean up
+    // the newly created `root_dir` / `target_dir` so no unmarked residue remains.
+    let mut conversion_guard = match canonical_source.as_deref() {
+        Some(source_dir) => {
+            let guard = begin_conversion_guard_with_cleanup(
+                &root_dir,
+                &target_guard_path,
+                target_dir_existed,
+                root_created,
+                source_dir,
+                bare_snapshot.is_some(),
+            )?;
+            init_conversion::install_signal_rollback(root_dir.clone());
+            Some(guard)
+        }
+        None => None,
+    };
+
     if let Err(error) = prepare_repository_layout(
         &root_dir,
         &target_dir,
         template_dir.as_deref(),
-        args.template.as_deref() != Some(""),
+        builtin_template_defaults(args.template.as_deref(), template_dir.as_deref()),
     ) {
-        // ADR-IN-03 item 6: a fresh-repo template/layout failure rolls back the
-        // storage directory this run created, restoring the pre-run snapshot.
-        if root_created {
+        // ADR-IN-03 item 6 / ADR-IG-02: a fresh-repo template/layout failure
+        // rolls back the storage directory or bare layout entries this run
+        // created, and clears any conversion marker we wrote before layout.
+        if let Some(mut guard) = conversion_guard.take() {
+            if let Some(snapshot) = bare_snapshot.as_ref() {
+                if let Err(cleanup) = rollback_bare_layout(&root_dir, snapshot) {
+                    return Err(InitError::Io(io::Error::other(format!(
+                        "failed to initialize bare repository '{}': {error}; could not clean up this run's layout: {cleanup}",
+                        root_dir.display()
+                    ))));
+                }
+                let _ = guard.finish();
+            } else {
+                let _ = guard.rollback();
+            }
+        } else if root_created {
             let _ = fs::remove_dir_all(&root_dir);
         } else if let Some(snapshot) = bare_snapshot.as_ref()
             && let Err(cleanup) = rollback_bare_layout(&root_dir, snapshot)
@@ -1003,60 +1452,52 @@ async fn run_init_internal(
         return Err(InitError::Io(error));
     }
 
-    // ADR-IG-02: the marker lands before any further target write and is
-    // removed as the final write of a successful conversion. Everything from
-    // here to the end of this function is rollback-protected: an ordinary
-    // error, and (via the listener below) SIGINT/SIGTERM, undo exactly what
-    // this run created.
-    let mut conversion_guard = match from_git.as_deref() {
-        Some(source) => {
-            let canonical_source = convert::resolve_git_source_dir(source)?;
-            let mut guard = init_conversion::ConversionGuard::begin(&root_dir, &canonical_source)
-                .map_err(|error| {
-                InitError::Io(std::io::Error::other(format!(
-                    "cannot record the Git conversion marker in '{}': {error}",
-                    root_dir.display()
-                )))
-            })?;
-            if let Some(snapshot) = bare_snapshot.as_ref() {
-                // Layout ran before the marker was installed. Record every
-                // new top-level entry and the database files that later stages
-                // may create; never record the pre-existing directory itself.
-                for (path, directory) in new_bare_layout_entries(&root_dir, snapshot)? {
-                    guard.record_created(&path, directory)?;
-                }
+    if let Some(guard) = conversion_guard.as_mut()
+        && let Some(snapshot) = bare_snapshot.as_ref()
+    {
+        // Bare conversion into a pre-existing directory: record every new
+        // top-level layout entry and the database/metadata files later stages
+        // create, without ever recording the pre-existing directory itself.
+        let record_result = (|| -> Result<(), InitError> {
+            for (path, directory) in new_bare_layout_entries(&root_dir, snapshot)? {
+                guard.record_created(&path, directory)?;
+            }
+            for name in [
+                DATABASE.to_string(),
+                format!("{DATABASE}-wal"),
+                format!("{DATABASE}-shm"),
+                format!("{DATABASE}-journal"),
+            ] {
+                guard.record_created(&root_dir.join(name), false)?;
+            }
+            guard.record_created(
+                &root_dir.join(crate::storage::STORAGE_FORMAT_MANIFEST_FILE),
+                false,
+            )?;
+            guard.record_created(&root_dir.join(crate::storage::REDB_SUBDIR), true)?;
+            if is_redb_init {
+                guard.record_created(&root_dir.join(crate::storage::PRIVATE_SUBDIR), true)?;
+            }
+            if args.vault {
                 for name in [
-                    DATABASE.to_string(),
-                    format!("{DATABASE}-wal"),
-                    format!("{DATABASE}-shm"),
-                    format!("{DATABASE}-journal"),
+                    "vault.db",
+                    "vault.db-wal",
+                    "vault.db-shm",
+                    "vault.db-journal",
                 ] {
                     guard.record_created(&root_dir.join(name), false)?;
                 }
-                if args.vault {
-                    for name in [
-                        "vault.db",
-                        "vault.db-wal",
-                        "vault.db-shm",
-                        "vault.db-journal",
-                    ] {
-                        guard.record_created(&root_dir.join(name), false)?;
-                    }
-                }
-            } else if target_dir_existed && root_created {
-                guard.record_created(&root_dir, true)?;
-                let root_ignore = target_guard_path.join(".libraignore");
-                if !root_ignore.exists() {
-                    guard.record_created(&root_ignore, false)?;
-                }
-            } else if !target_dir_existed && root_created {
-                guard.record_created(&target_guard_path, true)?;
             }
-            init_conversion::install_signal_rollback(root_dir.clone());
-            Some(guard)
+            Ok(())
+        })();
+        if let Err(error) = record_result {
+            if let Some(guard) = conversion_guard.take() {
+                let _ = rollback_bare_layout(&root_dir, snapshot);
+                let _ = guard.finish();
+            }
+            return Err(error);
         }
-        None => None,
-    };
+    }
 
     // Everything below runs under the conversion guard: an ordinary error (or a
     // signal, via `install_signal_rollback`) rolls this run's target state back
@@ -1065,44 +1506,146 @@ async fn run_init_internal(
     // the connection alone can leave SQLite files open during Windows rollback.
     #[cfg(windows)]
     let mut conversion_db_for_rollback: Option<DbConn> = None;
+    let mut vault_initialized = false;
     let init_result: Result<InitOutput, InitError> = async {
+        if let Some(source_dir) = canonical_source.as_deref() {
+            run_conversion_gate(init_conversion::ConversionStage::AfterLayout, source_dir)?;
+        }
         progress.emit("Initializing database ...");
         let database_path = root_dir.join(DATABASE);
-        // INVARIANT: the database must exist before refs, config, conversion, or
-        // vault setup run; those later stages persist their durable state through
-        // this connection/path and assume schema bootstrap has completed.
-        let conn = create_database_connection(&database_path).await?;
-        #[cfg(windows)]
-        if is_git_conversion {
-            conversion_db_for_rollback = Some(conn.clone());
-        }
-        conversion_gate(init_conversion::ConversionStage::AfterDatabase)?;
+        let target_backend = crate::storage::runtime::select_init_backend(&root_dir)
+            .map_err(|error| InitError::Io(io::Error::other(error.to_string())))?;
         // Probe the actual filesystem (root_dir already exists at this point):
-        // non-bare repos probe the parent of `.libra`; bare repos have no
+        // non-bare repos probe the working tree directory; bare repos have no
         // worktree, so case handling is moot — record false.
+        if separate_git_dir_path.is_some() {
+            fs::create_dir_all(&target_dir)?;
+        }
+        let core_worktree = separate_git_dir_path.as_ref().map(|_| {
+            target_dir
+                .canonicalize()
+                .unwrap_or_else(|_| target_dir.clone())
+                .to_string_lossy()
+                .into_owned()
+        });
         let ignore_case = if args.bare {
             false
+        } else if separate_git_dir_path.is_some() {
+            crate::utils::path_case::probe_dir_ignore_case(&target_dir)
         } else {
             root_dir
                 .parent()
                 .map(crate::utils::path_case::probe_dir_ignore_case)
                 .unwrap_or(false)
         };
-        let repo_id = init_config(
-            &conn,
-            args.bare,
-            &object_format,
-            &ref_format,
-            ignore_case,
-            shared_mode.as_ref(),
-        )
-        .await?;
+        if let Some(mode) = shared_mode.as_ref() {
+            crate::utils::shared_perm::set_cached_repo_shared_mode(
+                root_dir.clone(),
+                Some(mode.clone()),
+            );
+        }
+        let repo_id = match target_backend {
+            crate::storage::StorageBackendKind::Redb => {
+                #[cfg(feature = "storage-redb")]
+                {
+                    let paths = crate::storage::runtime::init_redb_repository_storage(&root_dir)
+                        .await
+                        .map_err(|error| InitError::Io(io::Error::other(error.to_string())))?;
+                    if let Some(mode) =
+                        crate::utils::shared_perm::get_shared_mode_for_path(&root_dir)
+                            .map_err(InitError::Io)?
+                    {
+                        crate::utils::shared_perm::adjust_shared_perm_for_db(
+                            &paths.git_db_path,
+                            &mode,
+                        )
+                        .map_err(InitError::Io)?;
+                    }
+                    if let Some(source_dir) = canonical_source.as_deref() {
+                        run_conversion_gate(
+                            init_conversion::ConversionStage::AfterDatabase,
+                            source_dir,
+                        )?;
+                    }
+                    let config_store =
+                        crate::storage::runtime::open_repo_config_store_read_write(&root_dir)
+                            .await
+                            .map_err(|error| InitError::Io(io::Error::other(error.to_string())))?;
+                    let repo_id = init_config_with_store(
+                        &*config_store,
+                        args.bare,
+                        &object_format,
+                        &ref_format,
+                        ref_storage_format,
+                        core_worktree.as_deref(),
+                        ignore_case,
+                        shared_mode.as_ref(),
+                    )
+                    .await?;
+                    drop(config_store);
 
-        progress.emit("Setting up refs ...");
-        // INVARIANT: refs are initialized after core config so HEAD/branch rows are
-        // tied to the repository identity and hash/ref-format choices already stored
-        // in config.
-        initialize_refs(&conn, &initial_branch_name).await?;
+                    progress.emit("Setting up refs ...");
+                    let git_store = crate::storage::runtime::open_git_store_read_write(&root_dir)
+                        .await
+                        .map_err(|error| InitError::Io(io::Error::other(error.to_string())))?;
+                    initialize_refs_with_store(&*git_store, &initial_branch_name).await?;
+                    drop(git_store);
+                    repo_id
+                }
+                #[cfg(not(feature = "storage-redb"))]
+                {
+                    return Err(InitError::Io(io::Error::other(
+                        "this Libra binary was compiled without `storage-redb`",
+                    )));
+                }
+            }
+            crate::storage::StorageBackendKind::Sqlite => {
+                // INVARIANT: the database must exist before refs, config, conversion, or
+                // vault setup run; those later stages persist their durable state through
+                // this connection/path and assume schema bootstrap has completed.
+                let conn = create_database_connection(
+                    &database_path,
+                    crate::storage::StorageBackendKind::Sqlite,
+                )
+                .await?;
+                #[cfg(windows)]
+                if is_git_conversion {
+                    conversion_db_for_rollback = Some(conn.clone());
+                }
+                if let Some(source_dir) = canonical_source.as_deref() {
+                    run_conversion_gate(
+                        init_conversion::ConversionStage::AfterDatabase,
+                        source_dir,
+                    )?;
+                }
+                let repo_id = init_config(
+                    &conn,
+                    args.bare,
+                    &object_format,
+                    &ref_format,
+                    ref_storage_format,
+                    core_worktree.as_deref(),
+                    ignore_case,
+                    shared_mode.as_ref(),
+                )
+                .await?;
+
+                progress.emit("Setting up refs ...");
+                // INVARIANT: refs are initialized after core config so HEAD/branch rows are
+                // tied to the repository identity and hash/ref-format choices already stored
+                // in config.
+                initialize_refs(&conn, &initial_branch_name).await?;
+                repo_id
+            }
+        };
+
+        if separate_git_dir_path.is_some() {
+            let canonical_root = root_dir.canonicalize().unwrap_or_else(|_| root_dir.clone());
+            fs::write(
+                target_dir.join(ROOT_DIR),
+                format!("gitdir: {}\n", canonical_root.display()),
+            )?;
+        }
 
         set_dir_hidden(&root_dir)?;
         if let Some(shared_mode) = shared_mode.as_ref() {
@@ -1121,7 +1664,12 @@ async fn run_init_internal(
         // call is intentionally gone so `libra init` matches Git's post-init UX.
 
         let converted_from = if let Some(source) = from_git {
-            let source_git_dir = convert::resolve_git_source_dir(&source)?;
+            let source_git_dir =
+                canonical_source
+                    .clone()
+                    .ok_or_else(|| InitError::InvalidGitRepository {
+                        path: source.clone(),
+                    })?;
             progress.emit(format!(
                 "Converting from Git repository at {} ...",
                 source_git_dir.display()
@@ -1130,8 +1678,13 @@ async fn run_init_internal(
             // worktree, so the temporary cwd switch must be active for the full
             // conversion call and must be dropped before later stages continue.
             let _guard = CurrentDirGuard::change_to(&target_guard_path)?;
-            let report = convert::convert_from_git_repository(&source, args.bare).await?;
-            conversion_gate(init_conversion::ConversionStage::AfterSetup)?;
+            let report =
+                convert::convert_from_git_repository(&source, args.bare, conversion_guard.as_mut())
+                    .await?;
+            run_conversion_gate(
+                init_conversion::ConversionStage::AfterSetup,
+                &source_git_dir,
+            )?;
             warnings.extend(report.warnings);
             Some(report.source_git_dir)
         } else {
@@ -1159,8 +1712,12 @@ async fn run_init_internal(
             // own vault files if credential or key generation fails.
             let _guard = CurrentDirGuard::change_to(&target_guard_path)?;
             init_vault_for_repo(&root_dir, &database_path).await?;
+            vault_initialized = true;
         } else {
-            set_vault_signing_value(&database_path, false).await?;
+            set_vault_signing_value(&root_dir, &database_path, false).await?;
+        }
+        if let Some(source_dir) = canonical_source.as_deref() {
+            run_conversion_gate(init_conversion::ConversionStage::AfterVault, source_dir)?;
         }
 
         set_hash_kind(
@@ -1184,7 +1741,7 @@ async fn run_init_internal(
             ref_format: ref_format.as_str().to_string(),
             object_format,
             repo_id,
-            vault_signing: args.vault,
+            vault_signing: false,
             converted_from,
             ssh_key_detected: detect_system_ssh_key(),
             warnings,
@@ -1212,6 +1769,10 @@ async fn run_init_internal(
             Ok(output)
         }
         Err(error) => {
+            if vault_initialized {
+                let _cwd = CurrentDirGuard::change_to(&target_guard_path).ok();
+                rollback_failed_vault_init(&root_dir).await;
+            }
             #[cfg(windows)]
             if let Some(conn) = conversion_db_for_rollback.take() {
                 let database_path = root_dir.join(DATABASE);
@@ -1238,7 +1799,7 @@ async fn run_init_internal(
                 };
                 if let Some(detail) = close_error {
                     return Err(InitError::ConversionRetryRefused {
-                        code: StableErrorCode::RepoStateInvalid,
+                        code: error.stable_code(),
                         message: format!(
                             "{error}; cannot close repository database '{}' before conversion rollback: {detail}",
                             database_path.display()
@@ -1256,9 +1817,9 @@ async fn run_init_internal(
                         .collect::<Vec<_>>()
                         .join("; ");
                     return Err(InitError::ConversionRetryRefused {
-                        code: StableErrorCode::RepoStateInvalid,
+                        code: error.stable_code(),
                         message: format!(
-                            "{error}; rolling back the partially converted repository failed ({detail})"
+                            "{error}; warning: rolling back the partially converted repository failed ({detail})"
                         ),
                         hint: init_conversion::manual_recovery_hint(&root_dir),
                     });
@@ -1269,13 +1830,76 @@ async fn run_init_internal(
     }
 }
 
+fn cleanup_failed_conversion_begin(
+    root_dir: &Path,
+    target_guard_path: &Path,
+    target_dir_existed: bool,
+    root_created: bool,
+) {
+    if !target_dir_existed && root_created {
+        let _ = fs::remove_dir_all(target_guard_path);
+    } else if root_created {
+        let _ = fs::remove_dir_all(root_dir);
+    }
+}
+
+fn begin_conversion_guard_with_cleanup(
+    root_dir: &Path,
+    target_guard_path: &Path,
+    target_dir_existed: bool,
+    root_created: bool,
+    canonical_source: &Path,
+    has_bare_snapshot: bool,
+) -> Result<init_conversion::ConversionGuard, InitError> {
+    let mut guard = match init_conversion::ConversionGuard::begin(root_dir, canonical_source) {
+        Ok(guard) => guard,
+        Err(error) => {
+            cleanup_failed_conversion_begin(
+                root_dir,
+                target_guard_path,
+                target_dir_existed,
+                root_created,
+            );
+            return Err(InitError::Io(std::io::Error::other(format!(
+                "cannot record the Git conversion marker in '{}': {error}",
+                root_dir.display()
+            ))));
+        }
+    };
+    if !has_bare_snapshot && root_created {
+        let recorded = if target_dir_existed {
+            guard.record_created(root_dir, true)
+        } else {
+            guard.record_created(target_guard_path, true)
+        };
+        if let Err(error) = recorded {
+            cleanup_failed_conversion_begin(
+                root_dir,
+                target_guard_path,
+                target_dir_existed,
+                root_created,
+            );
+            return Err(InitError::Io(std::io::Error::other(format!(
+                "cannot record the Git conversion marker in '{}': {error}",
+                root_dir.display()
+            ))));
+        }
+    }
+    Ok(guard)
+}
+
 /// Test-only conversion gate (ADR-IG-05). Inert unless `LIBRA_TEST=1`.
-fn conversion_gate(stage: init_conversion::ConversionStage) -> Result<(), InitError> {
+pub(crate) fn run_conversion_gate(
+    stage: init_conversion::ConversionStage,
+    source_repo: &Path,
+) -> Result<(), InitError> {
     match init_conversion::conversion_failpoint(stage) {
         init_conversion::ConversionFailpoint::Proceed => Ok(()),
-        init_conversion::ConversionFailpoint::Fail => Err(InitError::Io(std::io::Error::other(
-            format!("injected Git conversion failure at '{}'", stage.key()),
-        ))),
+        init_conversion::ConversionFailpoint::Fail => Err(InitError::ConversionFailed {
+            repo: source_repo.to_path_buf(),
+            stage: stage.key(),
+            message: format!("injected Git conversion failure at '{}'", stage.key()),
+        }),
         // Simulates a hard kill: the marker must let the next run recover.
         init_conversion::ConversionFailpoint::Abort => std::process::abort(),
         init_conversion::ConversionFailpoint::Pause => {
@@ -1290,11 +1914,14 @@ fn conversion_gate(stage: init_conversion::ConversionStage) -> Result<(), InitEr
 /// the EXISTING identity/format read from the preserved database. The database
 /// (config, HEAD, refs, objects, vault, repo id) is never recreated, matching
 /// `git init`'s "Reinitialized existing repository" behavior.
+#[allow(clippy::too_many_arguments)]
 async fn reinitialize_existing(
     args: &InitArgs,
+    ref_formats: &RefFormatResolution,
     root_dir: &Path,
     template_dir: Option<&Path>,
     target_dir: &Path,
+    core_worktree: Option<&str>,
     shared_mode: Option<&SharedMode>,
     progress: &InitProgress,
 ) -> Result<InitOutput, InitError> {
@@ -1315,26 +1942,60 @@ async fn reinitialize_existing(
         });
     }
     if let Some(requested) = args.initial_branch.as_deref() {
-        let requested_ref_format = resolve_ref_format(args.ref_format.as_deref())?;
-        validate_branch_name(requested, &requested_ref_format)?;
+        validate_branch_name(requested, &ref_formats.branch_format)?;
     }
     let requested_object_format = args
         .object_format
         .as_deref()
         .map(|format| resolve_object_format(Some(format)))
         .transpose()?;
+    let env_reinit_ref_storage =
+        std::env::var(crate::internal::ref_storage_format::ENV_REF_STORAGE_FORMAT).ok();
+    let requested_ref_storage =
+        ref_formats.storage_for_reinit(env_reinit_ref_storage.as_deref())?;
 
-    // ADR-B3-01: compare stored objectformat via a read-only, no-migration
-    // connection BEFORE layout/DB upgrade side effects.
+    // ADR-B3-01 / CFP-13: compare stored objectformat & extensions.refstorage
+    // via a read-only, no-migration connection BEFORE layout/DB upgrade side effects.
+    let backend = crate::storage::runtime::detect_repo_backend(root_dir)
+        .map_err(|error| InitError::Io(io::Error::other(error.to_string())))?;
     let database_path = root_dir.join(DATABASE);
-    let inspect_conn = crate::internal::db::open_database_without_migrations(&database_path)
-        .await
-        .map_err(InitError::Io)?;
-    let stored_object_format = read_config_string(&inspect_conn, "core.objectformat")
-        .await?
-        .unwrap_or_else(|| "sha1".to_string());
-    // Drop the inspect connection before opening the migrating one.
-    let _ = inspect_conn.close().await;
+    let (stored_object_format, stored_ref_storage_raw) = match backend {
+        crate::storage::StorageBackendKind::Redb => {
+            let store = crate::storage::runtime::open_repo_config_store_read_only(root_dir)
+                .await
+                .map_err(|error| InitError::Io(io::Error::other(error.to_string())))?;
+            let obj_fmt = ConfigKv::get_with_store(&*store, "core.objectformat")
+                .await
+                .map_err(|error| InitError::Database(DbErr::Custom(error.to_string())))?
+                .map(|entry| entry.value)
+                .unwrap_or_else(|| "sha1".to_string());
+            let ref_storage = ConfigKv::get_with_store(
+                &*store,
+                crate::internal::ref_storage_format::CONFIG_KEY_REF_STORAGE,
+            )
+            .await
+            .map_err(|error| InitError::Database(DbErr::Custom(error.to_string())))?
+            .map(|entry| entry.value);
+            (obj_fmt, ref_storage)
+        }
+        crate::storage::StorageBackendKind::Sqlite => {
+            let inspect_conn =
+                crate::internal::db::open_database_readonly_without_migrations(&database_path)
+                    .await
+                    .map_err(InitError::Io)?;
+            let obj_fmt = read_config_string(&inspect_conn, "core.objectformat")
+                .await?
+                .unwrap_or_else(|| "sha1".to_string());
+            let ref_storage = read_config_string(
+                &inspect_conn,
+                crate::internal::ref_storage_format::CONFIG_KEY_REF_STORAGE,
+            )
+            .await?;
+            // Drop the inspect connection before opening the migrating one.
+            let _ = inspect_conn.close().await;
+            (obj_fmt, ref_storage)
+        }
+    };
 
     if crate::internal::object_format::parse_config_value(&stored_object_format).is_err() {
         return Err(InitError::UnknownObjectFormat {
@@ -1349,6 +2010,20 @@ async fn reinitialize_existing(
             requested: requested.clone(),
         });
     }
+    let stored_ref_storage = stored_ref_storage_raw
+        .as_deref()
+        .and_then(crate::internal::ref_storage_format::RefStorageFormat::parse_config_value)
+        .unwrap_or_else(|| {
+            crate::internal::ref_storage_format::RefStorageFormat::from_backend(backend)
+        });
+    if let Some(requested) = requested_ref_storage
+        && requested != stored_ref_storage
+    {
+        return Err(InitError::ReinitRefStorageFormatMismatch {
+            stored: stored_ref_storage.as_str().to_string(),
+            requested: requested.as_str().to_string(),
+        });
+    }
 
     progress.emit("Reinitializing existing repository ...");
     fs::create_dir_all(root_dir)?;
@@ -1356,7 +2031,7 @@ async fn reinitialize_existing(
         root_dir,
         target_dir,
         template_dir,
-        args.template.as_deref() != Some(""),
+        builtin_template_defaults(args.template.as_deref(), template_dir),
     )?;
     set_dir_hidden(root_dir)?;
     if let Some(shared_mode) = shared_mode {
@@ -1365,46 +2040,129 @@ async fn reinitialize_existing(
         apply_shared(root_dir, shared_mode)?;
     }
 
-    // Connect to the EXISTING database (schema auto-upgrades on open); never recreate
-    // it — `create_database_connection` would reject an existing file.
-    let conn = get_db_conn_instance_for_path(&database_path)
-        .await
-        .map_err(InitError::Io)?;
-    if let Some(shared_mode) = shared_mode {
-        persist_shared_repository(&conn, shared_mode).await?;
-        // Persisting the new value may touch the storage directory; re-apply
-        // so switching modes (e.g. all -> numeric) leaves the final modes.
-        // Drop the cached pre-reinit value before the final sweep.
-        crate::utils::shared_perm::clear_cached_repo_shared_mode(Some(root_dir));
-        apply_shared(root_dir, shared_mode)?;
-    }
-
     let object_format = stored_object_format;
-    let ref_format = read_config_string(&conn, "core.initrefformat")
-        .await?
-        .unwrap_or_else(|| RefFormat::Strict.as_str().to_string());
-    let repo_id = read_config_string(&conn, "libra.repoid")
-        .await?
-        .unwrap_or_default();
-    let bare = read_config_string(&conn, "core.bare")
-        .await?
-        .and_then(|value| crate::internal::config::parse_git_bool(&value))
-        .unwrap_or(args.bare);
-    let vault_signing = read_config_string(&conn, "vault.signing")
-        .await?
-        .map(|value| value == "true")
-        .unwrap_or(false);
-    // Use the fallible HEAD reader so a missing/corrupt HEAD surfaces a structured
-    // error rather than panicking.
-    let initial_branch = match Head::current_result_with_conn(&conn)
-        .await
-        .map_err(|error| {
-            InitError::Database(DbErr::Custom(format!(
-                "failed to read HEAD during re-initialization: {error}"
-            )))
-        })? {
-        Head::Branch(name) => name,
-        Head::Detached(_) => "HEAD".to_string(),
+    let (ref_format, repo_id, bare, vault_signing, initial_branch) = match backend {
+        crate::storage::StorageBackendKind::Redb => {
+            if let Some(shared_mode) = shared_mode {
+                let store = crate::storage::runtime::open_repo_config_store_read_write(root_dir)
+                    .await
+                    .map_err(|error| InitError::Io(io::Error::other(error.to_string())))?;
+                if shared_mode.should_persist() {
+                    ConfigKv::set_with_store(
+                        &*store,
+                        "core.sharedRepository",
+                        shared_mode.config_value(),
+                        false,
+                    )
+                    .await
+                    .map_err(|error| InitError::Database(DbErr::Custom(error.to_string())))?;
+                } else {
+                    ConfigKv::unset_with_store(&*store, "core.sharedRepository")
+                        .await
+                        .map_err(|error| InitError::Database(DbErr::Custom(error.to_string())))?;
+                }
+                drop(store);
+                crate::utils::shared_perm::clear_cached_repo_shared_mode(Some(root_dir));
+                apply_shared(root_dir, shared_mode)?;
+            }
+            if let Some(worktree) = core_worktree {
+                let store = crate::storage::runtime::open_repo_config_store_read_write(root_dir)
+                    .await
+                    .map_err(|error| InitError::Io(io::Error::other(error.to_string())))?;
+                ConfigKv::set_with_store(&*store, "core.worktree", worktree, false)
+                    .await
+                    .map_err(|error| InitError::Database(DbErr::Custom(error.to_string())))?;
+            }
+            let store = crate::storage::runtime::open_repo_config_store_read_only(root_dir)
+                .await
+                .map_err(|error| InitError::Io(io::Error::other(error.to_string())))?;
+            let ref_format = ConfigKv::get_with_store(&*store, "core.initrefformat")
+                .await
+                .map_err(|error| InitError::Database(DbErr::Custom(error.to_string())))?
+                .map(|entry| entry.value)
+                .unwrap_or_else(|| RefFormat::Strict.as_str().to_string());
+            let repo_id = ConfigKv::get_with_store(&*store, "libra.repoid")
+                .await
+                .map_err(|error| InitError::Database(DbErr::Custom(error.to_string())))?
+                .map(|entry| entry.value)
+                .unwrap_or_default();
+            let bare = ConfigKv::get_with_store(&*store, "core.bare")
+                .await
+                .map_err(|error| InitError::Database(DbErr::Custom(error.to_string())))?
+                .and_then(|entry| crate::internal::config::parse_git_bool(&entry.value))
+                .unwrap_or(args.bare);
+            let vault_signing = ConfigKv::get_with_store(&*store, "vault.signing")
+                .await
+                .map_err(|error| InitError::Database(DbErr::Custom(error.to_string())))?
+                .map(|entry| entry.value == "true")
+                .unwrap_or(false);
+            let git_store = crate::storage::runtime::open_git_store_read_only(root_dir)
+                .await
+                .map_err(|error| InitError::Io(io::Error::other(error.to_string())))?;
+            let initial_branch = match Head::current_for_scope_result_with_store(
+                &*git_store,
+                &crate::internal::worktree_scope::WorktreeScope::Main,
+            )
+            .await
+            .map_err(|error| {
+                InitError::Database(DbErr::Custom(format!(
+                    "failed to read HEAD during re-initialization: {error}"
+                )))
+            })? {
+                Head::Branch(name) => name,
+                Head::Detached(_) => "HEAD".to_string(),
+            };
+            (ref_format, repo_id, bare, vault_signing, initial_branch)
+        }
+        crate::storage::StorageBackendKind::Sqlite => {
+            // Connect to the EXISTING database (schema auto-upgrades on open); never recreate
+            // it — `create_database_connection` would reject an existing file.
+            let conn = get_db_conn_instance_for_path(&database_path)
+                .await
+                .map_err(InitError::Io)?;
+            if let Some(shared_mode) = shared_mode {
+                persist_shared_repository(&conn, shared_mode).await?;
+                // Persisting the new value may touch the storage directory; re-apply
+                // so switching modes (e.g. all -> numeric) leaves the final modes.
+                // Drop the cached pre-reinit value before the final sweep.
+                crate::utils::shared_perm::clear_cached_repo_shared_mode(Some(root_dir));
+                apply_shared(root_dir, shared_mode)?;
+            }
+            if let Some(worktree) = core_worktree {
+                ConfigKv::set_with_conn(&conn, "core.worktree", worktree, false)
+                    .await
+                    .map_err(|error| InitError::Database(DbErr::Custom(error.to_string())))?;
+            }
+
+            let ref_format = read_config_string(&conn, "core.initrefformat")
+                .await?
+                .unwrap_or_else(|| RefFormat::Strict.as_str().to_string());
+            let repo_id = read_config_string(&conn, "libra.repoid")
+                .await?
+                .unwrap_or_default();
+            let bare = read_config_string(&conn, "core.bare")
+                .await?
+                .and_then(|value| crate::internal::config::parse_git_bool(&value))
+                .unwrap_or(args.bare);
+            let vault_signing = read_config_string(&conn, "vault.signing")
+                .await?
+                .map(|value| value == "true")
+                .unwrap_or(false);
+            // Use the fallible HEAD reader so a missing/corrupt HEAD surfaces a structured
+            // error rather than panicking.
+            let initial_branch =
+                match Head::current_result_with_conn(&conn)
+                    .await
+                    .map_err(|error| {
+                        InitError::Database(DbErr::Custom(format!(
+                            "failed to read HEAD during re-initialization: {error}"
+                        )))
+                    })? {
+                    Head::Branch(name) => name,
+                    Head::Detached(_) => "HEAD".to_string(),
+                };
+            (ref_format, repo_id, bare, vault_signing, initial_branch)
+        }
     };
 
     set_hash_kind(
@@ -1422,9 +2180,7 @@ async fn reinitialize_existing(
     if let Some(requested) = args.initial_branch.as_deref()
         && requested != initial_branch
     {
-        warnings.push(format!(
-            "ignoring --initial-branch '{requested}' on re-initialization; keeping '{initial_branch}'"
-        ));
+        warnings.push(format!("re-init: ignored --initial-branch={requested}"));
     }
 
     let path = root_dir
@@ -1671,37 +2427,368 @@ fn expand_home(raw: &str) -> String {
     raw.to_string()
 }
 
-/// ADR-IN-02 item 1: ref-format values are a CLI usage choice; Git's storage
-/// backends `files`/`reftable` are documented intentional differences (D25).
-fn resolve_ref_format(raw: Option<&str>) -> Result<RefFormat, InitError> {
+#[derive(Debug, Clone, PartialEq)]
+struct RefFormatResolution {
+    branch_format: RefFormat,
+    /// Storage format explicitly requested via CLI `--ref-format=files|reftable`.
+    cli_storage_from_ref_format: Option<crate::internal::ref_storage_format::RefStorageFormat>,
+    /// Raw non-empty `GIT_DEFAULT_REF_FORMAT` captured when `--ref-format` was absent,
+    /// deferred until fresh init actually needs the fallback so overrides/reinit ignore invalid values.
+    env_default_ref_format_raw: Option<String>,
+    /// Storage format explicitly requested via CLI `--ref-storage-format=<format>`.
+    cli_storage_from_flag: Option<crate::internal::ref_storage_format::RefStorageFormat>,
+    /// True when `--ref-storage-format=` (empty value) was passed on the CLI.
+    cli_ref_storage_reset: bool,
+}
+
+impl RefFormatResolution {
+    /// Resolve the effective branch validation format and ref storage format for
+    /// fresh repository initialization.
+    ///
+    /// Precedence:
+    /// 1. Explicit CLI `--ref-storage-format=<format>` or `--ref-format=files|reftable`
+    ///    (conflicting non-empty values on both CLI flags are rejected in [`resolve_ref_formats`]).
+    /// 2. Explicit CLI `--ref-storage-format=` resets to backend default (`None`).
+    /// 3. `GIT_DEFAULT_REF_STORAGE_FORMAT` environment variable (when non-empty).
+    /// 4. `GIT_DEFAULT_REF_FORMAT` (parsed lazily only when reached, so higher-precedence
+    ///    overrides and repository re-initialization do not fail on invalid env values).
+    fn resolve_for_fresh_init(
+        &self,
+        env_default_ref_storage: Option<&str>,
+    ) -> Result<
+        (
+            RefFormat,
+            Option<crate::internal::ref_storage_format::RefStorageFormat>,
+        ),
+        InitError,
+    > {
+        if let Some(rsf) = self.cli_storage_from_flag {
+            return Ok((self.branch_format.clone(), Some(rsf)));
+        }
+        if let Some(rsf) = self.cli_storage_from_ref_format {
+            return Ok((self.branch_format.clone(), Some(rsf)));
+        }
+        if self.cli_ref_storage_reset {
+            return Ok((self.branch_format.clone(), None));
+        }
+        if let Some(env_rsf) =
+            crate::internal::ref_storage_format::resolve_for_init(None, env_default_ref_storage)
+                .map_err(|error| InitError::UnknownRefStorageFormat {
+                    message: error.to_string(),
+                })?
+        {
+            return Ok((self.branch_format.clone(), Some(env_rsf)));
+        }
+        if let Some(raw) = self.env_default_ref_format_raw.as_deref() {
+            return parse_ref_format_token(raw);
+        }
+        Ok((self.branch_format.clone(), None))
+    }
+
+    /// Resolve the requested ref storage format during repository re-initialization.
+    ///
+    /// Only explicit CLI flags (`--ref-storage-format` / `--ref-format=files|reftable`)
+    /// and `GIT_REF_STORAGE_FORMAT` act as re-init compatibility assertions;
+    /// `GIT_DEFAULT_REF_FORMAT` does not fail or alter an existing repository.
+    fn storage_for_reinit(
+        &self,
+        env_reinit_ref_storage: Option<&str>,
+    ) -> Result<Option<crate::internal::ref_storage_format::RefStorageFormat>, InitError> {
+        if let Some(rsf) = self.cli_storage_from_flag {
+            return Ok(Some(rsf));
+        }
+        if let Some(rsf) = self.cli_storage_from_ref_format {
+            return Ok(Some(rsf));
+        }
+        if self.cli_ref_storage_reset {
+            return Ok(None);
+        }
+        crate::internal::ref_storage_format::resolve_for_reinit(None, env_reinit_ref_storage)
+            .map_err(|error| InitError::UnknownRefStorageFormat {
+                message: error.to_string(),
+            })
+    }
+}
+
+fn parse_ref_format_token(
+    raw: &str,
+) -> Result<
+    (
+        RefFormat,
+        Option<crate::internal::ref_storage_format::RefStorageFormat>,
+    ),
+    InitError,
+> {
+    use crate::internal::ref_storage_format::RefStorageFormat;
     match raw {
-        None | Some("strict") => Ok(RefFormat::Strict),
-        Some("filesystem") => Ok(RefFormat::Filesystem),
-        Some("files") | Some("reftable") => Err(invalid_argument(
-            format!(
-                "--ref-format={} is not implemented; Libra refs live in SQLite and \
-                 --ref-format only selects branch-name validation",
-                raw.unwrap_or_default()
-            ),
-            Some("use --ref-format=strict (default) or --ref-format=filesystem".to_string()),
-        )),
-        Some(other) => Err(invalid_argument(
+        "strict" => Ok((RefFormat::Strict, None)),
+        "filesystem" => Ok((RefFormat::Filesystem, None)),
+        "files" => Ok((RefFormat::Strict, Some(RefStorageFormat::Files))),
+        "reftable" => Ok((RefFormat::Strict, Some(RefStorageFormat::Reftable))),
+        other => Err(invalid_argument(
             format!("unknown ref format '{other}'"),
-            Some("supported values: strict, filesystem".to_string()),
+            Some("supported values: files, reftable, strict, filesystem".to_string()),
         )),
     }
 }
 
+/// Issue #550 / ADR-IN-02 / GIC-01: resolve explicit CLI `--ref-format` and
+/// `--ref-storage-format`, and capture `GIT_DEFAULT_REF_FORMAT` for lazy
+/// fallback evaluation on fresh init.
+///
+/// Maps `--ref-format=files|reftable` (and `GIT_DEFAULT_REF_FORMAT=files|reftable`)
+/// to the corresponding [`RefStorageFormat`] using `RefFormat::Strict` branch-name
+/// validation, treats empty `--ref-format=` as resetting to Libra's defaults
+/// (`RefFormat::Strict` + backend default ref storage format), preserves `strict` /
+/// `filesystem`, and fails closed with exit 129 (`LBR-CLI-002`) on conflicting
+/// explicit CLI `--ref-format` and `--ref-storage-format` values or unknown formats.
+fn resolve_ref_formats(
+    cli_ref_format: Option<&str>,
+    cli_ref_storage_format: Option<&str>,
+) -> Result<RefFormatResolution, InitError> {
+    use crate::internal::ref_storage_format::{RefStorageFormat, RefStorageFormatSource};
+
+    let (branch_format, cli_storage_from_ref_format, env_default_ref_format_raw) =
+        match cli_ref_format {
+            Some("") => (RefFormat::Strict, None, None),
+            Some(value) => {
+                let (rf, rsf) = parse_ref_format_token(value)?;
+                (rf, rsf, None)
+            }
+            None => (
+                RefFormat::Strict,
+                None,
+                std::env::var("GIT_DEFAULT_REF_FORMAT")
+                    .ok()
+                    .filter(|v| !v.is_empty()),
+            ),
+        };
+
+    let (cli_storage_from_flag, cli_ref_storage_reset) =
+        match cli_ref_storage_format {
+            Some("") => (None, true),
+            Some(raw) => {
+                let parsed = RefStorageFormat::parse(raw, RefStorageFormatSource::InitCli)
+                    .map_err(|error| InitError::UnknownRefStorageFormat {
+                        message: error.to_string(),
+                    })?;
+                (Some(parsed), false)
+            }
+            None => (None, false),
+        };
+
+    if let (Some(from_rf), Some(from_rsf)) = (cli_storage_from_ref_format, cli_storage_from_flag)
+        && from_rf != from_rsf
+    {
+        return Err(invalid_argument(
+            format!(
+                "--ref-format={} conflicts with --ref-storage-format={}",
+                from_rf.as_str(),
+                from_rsf.as_str()
+            ),
+            Some(
+                "pass matching values or specify only one of '--ref-format' or '--ref-storage-format'"
+                    .to_string(),
+            ),
+        ));
+    }
+
+    Ok(RefFormatResolution {
+        branch_format,
+        cli_storage_from_ref_format,
+        env_default_ref_format_raw,
+        cli_storage_from_flag,
+        cli_ref_storage_reset,
+    })
+}
+
+fn is_initialized_storage_dir(storage_dir: &Path) -> bool {
+    storage_dir.join(DATABASE).exists()
+        || crate::storage::runtime::has_redb_storage_markers(storage_dir)
+}
+
+fn is_existing_bare_repo(target_dir: &Path) -> bool {
+    // Existing Libra bare storage rooted at `target_dir` (not a `.libra` subdir).
+    if target_dir.file_name().is_none_or(|n| n != ROOT_DIR)
+        && is_initialized_storage_dir(target_dir)
+        && target_dir.join("objects").is_dir()
+    {
+        return true;
+    }
+    // Existing Git bare repository rooted at `target_dir`.
+    if target_dir.join("HEAD").is_file()
+        && target_dir.join("objects").is_dir()
+        && fs::read_to_string(target_dir.join("config")).is_ok_and(|cfg| {
+            cfg.lines().any(|line| {
+                line.trim().split_once('=').is_some_and(|(k, v)| {
+                    k.trim().eq_ignore_ascii_case("bare") && v.trim().eq_ignore_ascii_case("true")
+                })
+            })
+        })
+    {
+        return true;
+    }
+    // Bare-inside-worktree (`target_dir` itself is a `.libra` or `.git` metadata dir).
+    if target_dir
+        .file_name()
+        .is_some_and(|n| n == ROOT_DIR || n == ".git")
+        && (is_initialized_storage_dir(target_dir) || target_dir.join("HEAD").is_file())
+    {
+        return true;
+    }
+    false
+}
+
+fn ensure_disjoint_relocation_paths(src: &Path, dst: &Path) -> io::Result<()> {
+    let canon_src = if src.exists() {
+        fs::canonicalize(src)?
+    } else {
+        resolve_template_target_path(src)?
+    };
+    let canon_dst = resolve_template_target_path(dst)?;
+    if canon_dst == canon_src {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "--separate-git-dir '{}' cannot be the same as source metadata directory '{}'",
+                canon_dst.display(),
+                canon_src.display()
+            ),
+        ));
+    }
+    if canon_dst.starts_with(&canon_src) {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "--separate-git-dir '{}' cannot be nested inside source metadata directory '{}'",
+                canon_dst.display(),
+                canon_src.display()
+            ),
+        ));
+    }
+    if canon_src.starts_with(&canon_dst) {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            format!(
+                "--separate-git-dir '{}' cannot contain source metadata directory '{}'",
+                canon_dst.display(),
+                canon_src.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn copy_dir_recursive_for_init(src: &Path, dst: &Path) -> io::Result<()> {
+    ensure_disjoint_relocation_paths(src, dst)?;
+    copy_dir_recursive_for_init_inner(src, dst)
+}
+
+fn copy_dir_recursive_for_init_inner(src: &Path, dst: &Path) -> io::Result<()> {
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let src_path = entry.path();
+        let dst_path = dst.join(entry.file_name());
+        let file_type = entry.file_type()?;
+        if file_type.is_symlink() {
+            #[cfg(unix)]
+            {
+                let link_target = fs::read_link(&src_path)?;
+                std::os::unix::fs::symlink(&link_target, &dst_path)?;
+            }
+            #[cfg(not(unix))]
+            {
+                return Err(io::Error::new(
+                    ErrorKind::Unsupported,
+                    format!(
+                        "refusing to follow symlink '{}' during metadata relocation on this platform",
+                        src_path.display()
+                    ),
+                ));
+            }
+        } else if file_type.is_dir() {
+            copy_dir_recursive_for_init_inner(&src_path, &dst_path)?;
+        } else if file_type.is_file() {
+            fs::copy(&src_path, &dst_path)?;
+        } else {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "refusing to copy special file '{}' during metadata relocation",
+                    src_path.display()
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn relocate_existing_storage_for_init(
+    worktree: &Path,
+    old_storage: &Path,
+    new_storage: &Path,
+) -> Result<(), InitError> {
+    ensure_disjoint_relocation_paths(old_storage, new_storage)
+        .map_err(|error| invalid_argument(error.to_string(), None))?;
+    if new_storage.exists() {
+        if !new_storage.is_dir() || !crate::utils::util::is_empty_dir(new_storage) {
+            return Err(InitError::Io(io::Error::new(
+                ErrorKind::AlreadyExists,
+                format!(
+                    "separate git dir '{}' already exists and is not an empty directory",
+                    new_storage.display()
+                ),
+            )));
+        }
+        fs::remove_dir(new_storage)?;
+    }
+    if let Some(parent) = new_storage.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    if fs::rename(old_storage, new_storage).is_err() {
+        copy_dir_recursive_for_init(old_storage, new_storage)?;
+        fs::remove_dir_all(old_storage)?;
+    }
+    let canonical_new = new_storage
+        .canonicalize()
+        .unwrap_or_else(|_| new_storage.to_path_buf());
+    fs::write(
+        worktree.join(ROOT_DIR),
+        format!("gitdir: {}\n", canonical_new.display()),
+    )?;
+    Ok(())
+}
+
 /// ADR-IN-02 item 2: a storage path that exists but is not a directory is a
 /// repository-state conflict (LBR-REPO-002/128), detected before any write.
+#[cfg(test)]
 fn ensure_storage_paths_are_directories(target_dir: &Path, bare: bool) -> Result<(), InitError> {
-    // The bare database file is a FILE by design, so only the directory-like
-    // layout paths are type-checked.
+    let root_dir = storage_root(target_dir, bare);
+    ensure_storage_paths_are_directories_for_init(target_dir, &root_dir, bare, false, false)
+}
+
+fn ensure_storage_paths_are_directories_for_init(
+    target_dir: &Path,
+    root_dir: &Path,
+    bare: bool,
+    separate_git_dir: bool,
+    existing_pointer: bool,
+) -> Result<(), InitError> {
     let paths = if bare {
         vec![
             target_dir.join("objects"),
             target_dir.join("info"),
             target_dir.join("hooks"),
+        ]
+    } else if separate_git_dir || existing_pointer {
+        vec![
+            root_dir.to_path_buf(),
+            root_dir.join("objects"),
+            root_dir.join("info"),
+            root_dir.join("hooks"),
         ]
     } else {
         vec![target_dir.join(ROOT_DIR)]
@@ -1851,6 +2938,7 @@ fn refuse_convert_object_format_combination(
 fn is_reinit(target_dir: &Path, bare: bool) -> bool {
     if bare {
         return target_dir.join(DATABASE).exists()
+            || crate::storage::runtime::has_redb_storage_markers(target_dir)
             || target_dir.join("objects").exists()
             || target_dir.join("info").exists()
             || target_dir.join("hooks").exists();
@@ -1878,6 +2966,13 @@ fn is_writable(path: &Path) -> io::Result<()> {
         Err(_) => {}
     }
     Ok(())
+}
+
+/// Missing explicit templates behave like `--template=`: no built-in hooks or
+/// exclude file are installed. `None` with no explicit flag still gets defaults.
+fn builtin_template_defaults(template_arg: Option<&str>, resolved: Option<&Path>) -> bool {
+    template_arg != Some("")
+        && !(resolved.is_none() && matches!(template_arg, Some(path) if !path.is_empty()))
 }
 
 fn prepare_repository_layout(
@@ -2060,7 +3155,9 @@ async fn resolve_shared_mode(
 
     let root_dir = storage_root(target_dir, bare);
     let db_path = root_dir.join(DATABASE);
-    let local_target = if is_reinit(target_dir, bare) && db_path.is_file() {
+    let local_target = if is_reinit(target_dir, bare)
+        && (db_path.is_file() || crate::storage::runtime::has_redb_storage_markers(&root_dir))
+    {
         LocalIdentityTarget::ExplicitDb(&db_path)
     } else {
         LocalIdentityTarget::None
@@ -2159,6 +3256,7 @@ fn apply_shared_bare_created(
         format!("{DATABASE}-wal"),
         format!("{DATABASE}-shm"),
         format!("{DATABASE}-journal"),
+        crate::storage::STORAGE_FORMAT_MANIFEST_FILE.to_string(),
     ] {
         let p = root_dir.join(name);
         match adjust_shared_perm(&p, shared_mode) {
@@ -2166,6 +3264,10 @@ fn apply_shared_bare_created(
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
             Err(err) => return Err(err),
         }
+    }
+    let redb_dir = root_dir.join(crate::storage::REDB_SUBDIR);
+    if redb_dir.is_dir() {
+        apply_shared(&redb_dir, shared_mode)?;
     }
     Ok(())
 }
@@ -2297,26 +3399,36 @@ fn validate_filesystem_branch_name(branch_name: &str) -> Result<(), InitError> {
     Ok(())
 }
 
-async fn create_database_connection(database: &Path) -> Result<DbConn, InitError> {
-    #[cfg(target_os = "windows")]
-    {
-        let database = database
-            .to_str()
-            .ok_or_else(|| InitError::InvalidUtf8Path {
-                path: database.to_path_buf(),
-            })?
-            .replace('\\', "/");
-        db::create_database(&database).await.map_err(InitError::Io)
-    }
+async fn create_database_connection(
+    database: &Path,
+    backend: crate::storage::StorageBackendKind,
+) -> Result<DbConn, InitError> {
+    match backend {
+        crate::storage::StorageBackendKind::Redb => Err(InitError::Io(io::Error::other(
+            "SQLite database creation is not valid for a redb repository",
+        ))),
+        crate::storage::StorageBackendKind::Sqlite => {
+            #[cfg(target_os = "windows")]
+            {
+                let database = database
+                    .to_str()
+                    .ok_or_else(|| InitError::InvalidUtf8Path {
+                        path: database.to_path_buf(),
+                    })?
+                    .replace('\\', "/");
+                db::create_database(&database).await.map_err(InitError::Io)
+            }
 
-    #[cfg(not(target_os = "windows"))]
-    {
-        let database = database
-            .to_str()
-            .ok_or_else(|| InitError::InvalidUtf8Path {
-                path: database.to_path_buf(),
-            })?;
-        db::create_database(database).await.map_err(InitError::Io)
+            #[cfg(not(target_os = "windows"))]
+            {
+                let database = database
+                    .to_str()
+                    .ok_or_else(|| InitError::InvalidUtf8Path {
+                        path: database.to_path_buf(),
+                    })?;
+                db::create_database(database).await.map_err(InitError::Io)
+            }
+        }
     }
 }
 
@@ -2356,11 +3468,116 @@ async fn initialize_refs(conn: &DbConn, initial_branch_name: &str) -> Result<(),
     Ok(())
 }
 
+#[cfg(feature = "storage-redb")]
+async fn initialize_refs_with_store(
+    store: &dyn crate::storage::git_store::GitStore,
+    initial_branch_name: &str,
+) -> Result<(), InitError> {
+    Head::update_for_scope_result_with_store(
+        store,
+        Head::Branch(initial_branch_name.to_string()),
+        None,
+        &crate::internal::worktree_scope::WorktreeScope::Main,
+    )
+    .await
+    .map_err(|error| InitError::Database(DbErr::Custom(error.to_string())))
+}
+
+#[cfg(feature = "storage-redb")]
+#[allow(clippy::too_many_arguments)]
+async fn init_config_with_store(
+    store: &dyn crate::storage::config_store::ConfigStore,
+    is_bare: bool,
+    object_format: &str,
+    ref_format: &RefFormat,
+    ref_storage_format: Option<crate::internal::ref_storage_format::RefStorageFormat>,
+    core_worktree: Option<&str>,
+    ignore_case: bool,
+    shared_mode: Option<&SharedMode>,
+) -> Result<String, DbErr> {
+    let ignorecase_text = if ignore_case { "true" } else { "false" };
+    let needs_v1 = object_format != "sha1"
+        || ref_storage_format.is_some_and(|fmt| fmt.is_git_compat_extension());
+    let repo_format_version = if needs_v1 { "1" } else { "0" };
+    #[cfg(not(target_os = "windows"))]
+    let entries = [
+        ("repositoryformatversion", repo_format_version),
+        ("filemode", "true"),
+        ("bare", if is_bare { "true" } else { "false" }),
+        ("logallrefupdates", "true"),
+        ("ignorecase", ignorecase_text),
+    ];
+
+    #[cfg(target_os = "windows")]
+    let entries = [
+        ("repositoryformatversion", repo_format_version),
+        ("filemode", "false"),
+        ("bare", if is_bare { "true" } else { "false" }),
+        ("logallrefupdates", "true"),
+        ("symlinks", "false"),
+        ("ignorecase", ignorecase_text),
+    ];
+
+    let repo_id = uuid::Uuid::new_v4().to_string();
+    for (key, value) in &entries {
+        ConfigKv::set_with_store(store, &format!("core.{key}"), value, false)
+            .await
+            .map_err(|error| DbErr::Custom(error.to_string()))?;
+    }
+    if let Some(worktree) = core_worktree {
+        ConfigKv::set_with_store(store, "core.worktree", worktree, false)
+            .await
+            .map_err(|error| DbErr::Custom(error.to_string()))?;
+    }
+    ConfigKv::set_with_store(store, "core.objectformat", object_format, false)
+        .await
+        .map_err(|error| DbErr::Custom(error.to_string()))?;
+    if object_format != "sha1" {
+        ConfigKv::set_with_store(store, "extensions.objectformat", object_format, false)
+            .await
+            .map_err(|error| DbErr::Custom(error.to_string()))?;
+    }
+    if let Some(rsf) = ref_storage_format
+        && rsf.is_git_compat_extension()
+    {
+        ConfigKv::set_with_store(
+            store,
+            crate::internal::ref_storage_format::CONFIG_KEY_REF_STORAGE,
+            rsf.as_str(),
+            false,
+        )
+        .await
+        .map_err(|error| DbErr::Custom(error.to_string()))?;
+    }
+    ConfigKv::set_with_store(store, "core.initrefformat", ref_format.as_str(), false)
+        .await
+        .map_err(|error| DbErr::Custom(error.to_string()))?;
+    ConfigKv::set_with_store(store, "libra.repoid", &repo_id, false)
+        .await
+        .map_err(|error| DbErr::Custom(error.to_string()))?;
+    if let Some(shared_mode) = shared_mode
+        && shared_mode.should_persist()
+    {
+        ConfigKv::set_with_store(
+            store,
+            "core.sharedRepository",
+            shared_mode.config_value(),
+            false,
+        )
+        .await
+        .map_err(|error| DbErr::Custom(error.to_string()))?;
+    }
+    Ok(repo_id)
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn init_config(
     conn: &DbConn,
     is_bare: bool,
     object_format: &str,
     ref_format: &RefFormat,
+    ref_storage_format: Option<crate::internal::ref_storage_format::RefStorageFormat>,
+    core_worktree: Option<&str>,
     ignore_case: bool,
     shared_mode: Option<&SharedMode>,
 ) -> Result<String, DbErr> {
@@ -2370,9 +3587,12 @@ async fn init_config(
     // Linux records false, macOS records what the volume actually is, and a
     // case-sensitive NTFS volume on Windows records false too.
     let ignorecase_text = if ignore_case { "true" } else { "false" };
+    let needs_v1 = object_format != "sha1"
+        || ref_storage_format.is_some_and(|fmt| fmt.is_git_compat_extension());
+    let repo_format_version = if needs_v1 { "1" } else { "0" };
     #[cfg(not(target_os = "windows"))]
     let entries = [
-        ("repositoryformatversion", "0"),
+        ("repositoryformatversion", repo_format_version),
         ("filemode", "true"),
         ("bare", if is_bare { "true" } else { "false" }),
         ("logallrefupdates", "true"),
@@ -2381,7 +3601,7 @@ async fn init_config(
 
     #[cfg(target_os = "windows")]
     let entries = [
-        ("repositoryformatversion", "0"),
+        ("repositoryformatversion", repo_format_version),
         ("filemode", "false"),
         ("bare", if is_bare { "true" } else { "false" }),
         ("logallrefupdates", "true"),
@@ -2396,9 +3616,31 @@ async fn init_config(
             .await
             .map_err(|error| DbErr::Custom(error.to_string()))?;
     }
+    if let Some(worktree) = core_worktree {
+        ConfigKv::set_with_conn(&txn, "core.worktree", worktree, false)
+            .await
+            .map_err(|error| DbErr::Custom(error.to_string()))?;
+    }
     ConfigKv::set_with_conn(&txn, "core.objectformat", object_format, false)
         .await
         .map_err(|error| DbErr::Custom(error.to_string()))?;
+    if object_format != "sha1" {
+        ConfigKv::set_with_conn(&txn, "extensions.objectformat", object_format, false)
+            .await
+            .map_err(|error| DbErr::Custom(error.to_string()))?;
+    }
+    if let Some(rsf) = ref_storage_format
+        && rsf.is_git_compat_extension()
+    {
+        ConfigKv::set_with_conn(
+            &txn,
+            crate::internal::ref_storage_format::CONFIG_KEY_REF_STORAGE,
+            rsf.as_str(),
+            false,
+        )
+        .await
+        .map_err(|error| DbErr::Custom(error.to_string()))?;
+    }
     ConfigKv::set_with_conn(&txn, "core.initrefformat", ref_format.as_str(), false)
         .await
         .map_err(|error| DbErr::Custom(error.to_string()))?;
@@ -2444,12 +3686,22 @@ fn set_dir_hidden(_dir: &Path) -> io::Result<()> {
 async fn init_vault_for_repo(root_dir: &Path, database_path: &Path) -> Result<(), InitError> {
     use crate::internal::vault;
 
-    let identity_sources =
-        resolve_user_identity_sources(LocalIdentityTarget::ExplicitDb(database_path))
-            .await
-            .map_err(|error| InitError::VaultInitializationFailed {
-                message: format!("{error:#}"),
-            })?;
+    let backend = crate::storage::runtime::detect_repo_backend(root_dir).map_err(|error| {
+        InitError::VaultInitializationFailed {
+            message: error.to_string(),
+        }
+    })?;
+    let identity_target = match backend {
+        crate::storage::StorageBackendKind::Redb => LocalIdentityTarget::CurrentRepo,
+        crate::storage::StorageBackendKind::Sqlite => {
+            LocalIdentityTarget::ExplicitDb(database_path)
+        }
+    };
+    let identity_sources = resolve_user_identity_sources(identity_target)
+        .await
+        .map_err(|error| InitError::VaultInitializationFailed {
+            message: format!("{error:#}"),
+        })?;
     let user_name = identity_sources
         .config_name
         .or(identity_sources.env_name)
@@ -2492,23 +3744,52 @@ async fn init_vault_for_repo(root_dir: &Path, database_path: &Path) -> Result<()
         });
     }
 
-    set_vault_signing_value(database_path, true).await
+    // ADR-CS-01 / CS-02: leave `vault.signing` unset on fresh `libra init` so
+    // new repositories default to unsigned commits unless explicitly enabled via
+    // `-S`/`--gpg-sign`, `commit.gpgSign=true`, or `vault.signing=true`.
+    let _ = database_path;
+    Ok(())
 }
 
-async fn set_vault_signing_value(database_path: &Path, enabled: bool) -> Result<(), InitError> {
-    let conn = get_db_conn_instance_for_path(database_path)
-        .await
-        .map_err(InitError::Io)?;
-    ConfigKv::set_with_conn(
-        &conn,
-        "vault.signing",
-        if enabled { "true" } else { "false" },
-        false,
-    )
-    .await
-    .map_err(|error| InitError::VaultInitializationFailed {
-        message: format!("{error:#}"),
-    })
+async fn set_vault_signing_value(
+    root_dir: &Path,
+    database_path: &Path,
+    enabled: bool,
+) -> Result<(), InitError> {
+    let backend = crate::storage::runtime::detect_repo_backend(root_dir)
+        .map_err(|error| InitError::Io(io::Error::other(error.to_string())))?;
+    match backend {
+        crate::storage::StorageBackendKind::Redb => {
+            let store = crate::storage::runtime::open_repo_config_store_read_write(root_dir)
+                .await
+                .map_err(|error| InitError::Io(io::Error::other(error.to_string())))?;
+            ConfigKv::set_with_store(
+                &*store,
+                "vault.signing",
+                if enabled { "true" } else { "false" },
+                false,
+            )
+            .await
+            .map_err(|error| InitError::VaultInitializationFailed {
+                message: format!("{error:#}"),
+            })
+        }
+        crate::storage::StorageBackendKind::Sqlite => {
+            let conn = get_db_conn_instance_for_path(database_path)
+                .await
+                .map_err(InitError::Io)?;
+            ConfigKv::set_with_conn(
+                &conn,
+                "vault.signing",
+                if enabled { "true" } else { "false" },
+                false,
+            )
+            .await
+            .map_err(|error| InitError::VaultInitializationFailed {
+                message: format!("{error:#}"),
+            })
+        }
+    }
 }
 
 async fn rollback_failed_vault_init(root_dir: &Path) {
@@ -2870,5 +4151,332 @@ mod tests {
         // Bogus string
         let err = SharedMode::parse("bogus").expect_err("bogus must fail");
         assert!(err.to_string().contains("invalid shared mode 'bogus'"));
+    }
+
+    #[cfg(all(feature = "storage-redb", not(feature = "storage-sqlite")))]
+    #[tokio::test]
+    #[serial_test::serial(cwd, env)]
+    async fn redb_init_and_clone_with_spool_tombstones_and_repo_markers() {
+        use clap::Parser;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let repo_dir = tmp.path().join("fresh-redb");
+        std::fs::create_dir_all(&repo_dir).expect("mkdir repo");
+
+        // AC1 + AC2: `init` under Redb initializes git.gen-00000001.redb,
+        // capture.gen-00000001.redb, storage-format.json, and 0400 capture-spool
+        // tombstones (never creates libra.db).
+        let args = InitArgs::try_parse_from([
+            "init",
+            "-q",
+            "-b",
+            "main",
+            repo_dir.to_string_lossy().as_ref(),
+        ])
+        .expect("parse InitArgs");
+        let out = run_init(args).await.expect("redb init");
+        assert!(!out.reinitialized);
+        assert_eq!(out.initial_branch, "main");
+        let dot_libra = repo_dir.join(".libra");
+        assert!(!dot_libra.join("libra.db").exists());
+        assert!(dot_libra.join("redb/git.gen-00000001.redb").is_file());
+        assert!(
+            dot_libra
+                .join("private/capture.gen-00000001.redb")
+                .is_file()
+        );
+        assert!(dot_libra.join("storage-format.json").is_file());
+        for lane in ["tmp", "ready", "quarantine"] {
+            let tomb = dot_libra.join("private/capture-spool").join(lane);
+            assert!(
+                tomb.is_file(),
+                "expected 0400 file tombstone at {}",
+                tomb.display()
+            );
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(&tomb)
+                    .expect("stat tombstone")
+                    .permissions()
+                    .mode()
+                    & 0o777;
+                assert_eq!(
+                    mode,
+                    0o400,
+                    "tombstone {} must be mode 0400",
+                    tomb.display()
+                );
+            }
+        }
+        // Re-initializing the redb repo preserves identity without creating libra.db.
+        let reinit_args =
+            InitArgs::try_parse_from(["init", "-q", repo_dir.to_string_lossy().as_ref()])
+                .expect("parse reinit InitArgs");
+        let reinit_out = run_init(reinit_args).await.expect("redb reinit");
+        assert!(reinit_out.reinitialized);
+        assert_eq!(reinit_out.repo_id, out.repo_id);
+        assert!(!dot_libra.join("libra.db").exists());
+
+        // AC4: clone::REPO_MARKERS recognizes redb storage markers.
+        assert!(crate::command::clone::has_repo_markers(&dot_libra));
+        let marker_only = tmp.path().join("marker-only");
+        std::fs::create_dir_all(&marker_only).expect("mkdir marker_only");
+        std::fs::write(marker_only.join("storage-format.json"), b"{}").expect("write marker");
+        assert!(crate::command::clone::has_repo_markers(&marker_only));
+
+        // AC3: `clone` under Redb creates redb storage + 0400 capture-spool tombstones without libra.db.
+        let clone_dest = tmp.path().join("cloned-redb");
+        let clone_args = crate::command::clone::CloneArgs::try_parse_from([
+            "clone",
+            "--no-checkout",
+            "--no-progress",
+            repo_dir.to_string_lossy().as_ref(),
+            clone_dest.to_string_lossy().as_ref(),
+        ])
+        .expect("parse CloneArgs");
+        let clone_res = crate::command::clone::execute_safe(
+            clone_args,
+            &crate::utils::output::OutputConfig::default(),
+        )
+        .await;
+        assert!(clone_res.is_ok(), "redb clone failed: {clone_res:?}");
+        let clone_libra = clone_dest.join(".libra");
+        assert!(!clone_libra.join("libra.db").exists());
+        assert!(clone_libra.join("redb/git.gen-00000001.redb").is_file());
+        assert!(
+            clone_libra
+                .join("private/capture.gen-00000001.redb")
+                .is_file()
+        );
+        assert!(clone_libra.join("storage-format.json").is_file());
+        for lane in ["tmp", "ready", "quarantine"] {
+            assert!(
+                clone_libra
+                    .join("private/capture-spool")
+                    .join(lane)
+                    .is_file(),
+                "clone must create 0400 capture-spool/{lane} tombstone"
+            );
+        }
+    }
+
+    #[test]
+    fn begin_conversion_guard_failure_cleans_up_new_root_and_preserves_existing_target() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let target = tmp.path().join("existing");
+        std::fs::create_dir_all(&target).expect("mkdir target");
+        let keep = target.join("keep.txt");
+        std::fs::write(&keep, "keep\n").expect("write keep");
+        let root_dir = target.join(".libra");
+        std::fs::create_dir_all(&root_dir).expect("mkdir .libra");
+        let marker_collision = root_dir.join(super::init_conversion::CONVERSION_MARKER);
+        std::fs::create_dir_all(&marker_collision).expect("create colliding dir for marker");
+
+        let err = super::begin_conversion_guard_with_cleanup(
+            &root_dir,
+            &target,
+            true,
+            true,
+            std::path::Path::new("/src/.git"),
+            false,
+        );
+        assert!(err.is_err(), "begin must fail when marker path is a dir");
+        assert!(
+            !root_dir.exists(),
+            "failed begin must remove newly created .libra"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&keep).expect("keep intact"),
+            "keep\n",
+            "existing target contents must remain untouched"
+        );
+    }
+
+    #[test]
+    fn begin_conversion_guard_failure_cleans_up_new_target_dir() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let target = tmp.path().join("brand-new-target");
+        let root_dir = target.join(".libra");
+        std::fs::create_dir_all(&root_dir).expect("mkdir target/.libra");
+        let marker_collision = root_dir.join(super::init_conversion::CONVERSION_MARKER);
+        std::fs::create_dir_all(&marker_collision).expect("create colliding dir for marker");
+
+        let err = super::begin_conversion_guard_with_cleanup(
+            &root_dir,
+            &target,
+            false,
+            true,
+            std::path::Path::new("/src/.git"),
+            false,
+        );
+        assert!(err.is_err(), "begin must fail when marker path is a dir");
+        assert!(
+            !target.exists(),
+            "failed begin must remove newly created target directory"
+        );
+    }
+
+    #[test]
+    fn begin_conversion_guard_failure_preserves_existing_bare_dir() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let bare = tmp.path().join("existing-bare");
+        std::fs::create_dir_all(&bare).expect("mkdir bare");
+        let keep = bare.join("keep.txt");
+        std::fs::write(&keep, "keep\n").expect("write keep");
+        let marker_collision = bare.join(super::init_conversion::CONVERSION_MARKER);
+        std::fs::create_dir_all(&marker_collision).expect("create colliding dir for marker");
+
+        let err = super::begin_conversion_guard_with_cleanup(
+            &bare,
+            &bare,
+            true,
+            false,
+            std::path::Path::new("/src/.git"),
+            true,
+        );
+        assert!(err.is_err(), "begin must fail when marker path is a dir");
+        assert!(bare.exists(), "existing bare target must not be removed");
+        assert_eq!(std::fs::read_to_string(&keep).expect("read keep"), "keep\n");
+    }
+
+    #[test]
+    fn ensure_storage_paths_allows_bare_libra_db_and_rejects_dir_collisions() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+
+        // Bare repository with regular file `libra.db` must NOT return StoragePathNotDirectory.
+        let bare_ok = tmp.path().join("bare-ok");
+        std::fs::create_dir_all(&bare_ok).expect("mkdir bare-ok");
+        std::fs::write(bare_ok.join(super::DATABASE), b"sqlite-placeholder")
+            .expect("write libra.db");
+        assert!(
+            super::ensure_storage_paths_are_directories(&bare_ok, true).is_ok(),
+            "bare libra.db is a file by design and must not fail StoragePathNotDirectory"
+        );
+
+        // Bare repository with regular file at objects/info/hooks must fail with StoragePathNotDirectory.
+        for dir_name in ["objects", "info", "hooks"] {
+            let bare_bad = tmp.path().join(format!("bare-bad-{dir_name}"));
+            std::fs::create_dir_all(&bare_bad).expect("mkdir bare-bad");
+            std::fs::write(bare_bad.join(dir_name), b"x").expect("write colliding file");
+            let err = super::ensure_storage_paths_are_directories(&bare_bad, true)
+                .expect_err("colliding bare storage file must fail");
+            assert!(
+                matches!(err, super::InitError::StoragePathNotDirectory { .. }),
+                "expected StoragePathNotDirectory for bare {dir_name}, got {err:?}"
+            );
+            assert_eq!(
+                err.stable_code(),
+                crate::utils::error::StableErrorCode::RepoCorrupt
+            );
+        }
+
+        // Non-bare repository with regular file `.libra` must fail with StoragePathNotDirectory.
+        let non_bare_bad = tmp.path().join("non-bare-bad");
+        std::fs::create_dir_all(&non_bare_bad).expect("mkdir non-bare-bad");
+        std::fs::write(non_bare_bad.join(super::ROOT_DIR), b"x").expect("write .libra file");
+        let err = super::ensure_storage_paths_are_directories(&non_bare_bad, false)
+            .expect_err("colliding .libra file must fail");
+        assert!(
+            matches!(err, super::InitError::StoragePathNotDirectory { .. }),
+            "expected StoragePathNotDirectory for .libra file, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn copy_dir_recursive_for_init_rejects_nested_and_overlapping_destinations() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let src = tmp.path().join("work/.libra");
+        std::fs::create_dir_all(&src).expect("create src");
+        std::fs::write(src.join("HEAD"), "ref: refs/heads/main\n").expect("write HEAD");
+
+        // Destination inside source must fail closed before creating `nested`.
+        let nested = src.join("nested");
+        let err = super::copy_dir_recursive_for_init(&src, &nested)
+            .expect_err("nested destination must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(
+            !nested.exists(),
+            "nested destination must not be created on rejection"
+        );
+
+        // Destination equal to source must fail closed.
+        let err_same =
+            super::copy_dir_recursive_for_init(&src, &src).expect_err("same destination must fail");
+        assert_eq!(err_same.kind(), std::io::ErrorKind::InvalidInput);
+
+        // Destination containing source must fail closed.
+        let parent = tmp.path().join("work");
+        let err_parent = super::copy_dir_recursive_for_init(&src, &parent)
+            .expect_err("ancestor destination must fail");
+        assert_eq!(err_parent.kind(), std::io::ErrorKind::InvalidInput);
+
+        // Symlinked alias into source must also be rejected via canonical resolution.
+        #[cfg(unix)]
+        {
+            let alias = tmp.path().join("alias-to-libra");
+            std::os::unix::fs::symlink(&src, &alias).expect("create symlink alias");
+            let err_alias = super::copy_dir_recursive_for_init(&src, &alias.join("nested"))
+                .expect_err("symlink-nested destination must fail");
+            assert_eq!(err_alias.kind(), std::io::ErrorKind::InvalidInput);
+            assert!(!src.join("nested").exists());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_dir_recursive_for_init_preserves_symlinks_and_rejects_special_files() {
+        use std::{ffi::CString, os::unix::ffi::OsStrExt};
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let outside = tmp.path().join("outside-secret.txt");
+        std::fs::write(&outside, "secret-payload\n").expect("write outside secret");
+
+        let src = tmp.path().join("src-meta");
+        let dst = tmp.path().join("dst-meta");
+        std::fs::create_dir_all(src.join("sub")).expect("create src/sub");
+        std::fs::write(src.join("regular.txt"), "hello\n").expect("write regular file");
+        std::os::unix::fs::symlink(&outside, src.join("sub/ext-link")).expect("create ext symlink");
+        std::os::unix::fs::symlink("/nonexistent/dangling-target", src.join("dangling-link"))
+            .expect("create dangling symlink");
+
+        super::copy_dir_recursive_for_init(&src, &dst).expect("copy with symlinks must succeed");
+
+        assert_eq!(
+            std::fs::read_to_string(dst.join("regular.txt")).expect("read regular copy"),
+            "hello\n"
+        );
+        let copied_ext_meta =
+            std::fs::symlink_metadata(dst.join("sub/ext-link")).expect("ext-link metadata");
+        assert!(
+            copied_ext_meta.file_type().is_symlink(),
+            "symlink inside metadata dir must be recreated as symlink, not dereferenced"
+        );
+        assert_eq!(
+            std::fs::read_link(dst.join("sub/ext-link")).expect("read_link ext-link"),
+            outside
+        );
+        let copied_dangling_meta =
+            std::fs::symlink_metadata(dst.join("dangling-link")).expect("dangling-link metadata");
+        assert!(
+            copied_dangling_meta.file_type().is_symlink(),
+            "dangling symlink inside metadata dir must be preserved as symlink"
+        );
+        assert_eq!(
+            std::fs::read_link(dst.join("dangling-link")).expect("read_link dangling-link"),
+            std::path::PathBuf::from("/nonexistent/dangling-target")
+        );
+
+        // Special files (FIFOs) must fail closed instead of blocking or copying.
+        let fifo_src = tmp.path().join("fifo-src");
+        let fifo_dst = tmp.path().join("fifo-dst");
+        std::fs::create_dir_all(&fifo_src).expect("create fifo_src");
+        let fifo_path = fifo_src.join("pipe");
+        let fifo_c = CString::new(fifo_path.as_os_str().as_bytes()).expect("fifo cstring");
+        // SAFETY: `fifo_c` is a valid NUL-terminated path string.
+        assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
+        let err = super::copy_dir_recursive_for_init(&fifo_src, &fifo_dst)
+            .expect_err("FIFO special file must be rejected fail-closed");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
     }
 }

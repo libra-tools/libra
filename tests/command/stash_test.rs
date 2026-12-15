@@ -2423,7 +2423,7 @@ fn test_stash_message_format_matrix() {
         "S6 dirty add",
     );
     let merge = run_libra_command(&["merge", "feature", "--autostash"], root);
-    assert_eq!(merge.status.code(), Some(128), "S6 conflict");
+    assert_eq!(merge.status.code(), Some(1), "S6 conflict");
     let sidecar: serde_json::Value = serde_json::from_str(
         &fs::read_to_string(root.join(".libra/merge-autostash.json")).expect("sidecar"),
     )
@@ -2461,6 +2461,27 @@ fn test_stash_index_restoration_matrix() {
         assert_cli_success(&run_libra_command(&["add", "s.txt"], &root), "stage s.txt");
         assert_cli_success(&run_libra_command(&["stash", "push"], &root), "stash");
         (repo, root)
+    }
+
+    fn worktree_snapshot(root: &Path) -> Vec<(String, Vec<u8>)> {
+        let mut entries = fs::read_dir(root)
+            .expect("read worktree")
+            .map(|entry| entry.expect("entry"))
+            .filter_map(|entry| {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name == ".libra" || name == ".libra-test-home" {
+                    return None;
+                }
+                let path = entry.path();
+                if path.is_file() {
+                    Some((name, fs::read(path).expect("read worktree file")))
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>();
+        entries.sort();
+        entries
     }
 
     fn assert_status_contains(root: &Path, expected: &[&str], label: &str) {
@@ -2507,6 +2528,9 @@ fn test_stash_index_restoration_matrix() {
     assert_cli_success(&run_libra_command(&["add", "a.txt"], &root), "X3 stage");
     let before_a = fs::read_to_string(root.join("a.txt")).expect("a");
     let before_index = fs::read(root.join(".libra/index")).expect("index");
+    let before_head = run_libra_command(&["rev-parse", "HEAD"], &root);
+    let before_stash_reflog = run_libra_command(&["reflog", "show", "refs/stash"], &root);
+    let before_worktree = worktree_snapshot(&root);
     let failed = run_libra_command(&["stash", "pop", "--index"], &root);
     assert_eq!(failed.status.code(), Some(128), "X3 exit");
     let stderr = String::from_utf8_lossy(&failed.stderr);
@@ -2529,6 +2553,18 @@ fn test_stash_index_restoration_matrix() {
         String::from_utf8_lossy(&listed.stdout).contains("stash@{0}"),
         "X3 stash kept: {}",
         String::from_utf8_lossy(&listed.stdout)
+    );
+    let after_head = run_libra_command(&["rev-parse", "HEAD"], &root);
+    assert_eq!(after_head.stdout, before_head.stdout, "X3 HEAD unchanged");
+    let after_stash_reflog = run_libra_command(&["reflog", "show", "refs/stash"], &root);
+    assert_eq!(
+        after_stash_reflog.stdout, before_stash_reflog.stdout,
+        "X3 refs/stash reflog unchanged"
+    );
+    assert_eq!(
+        worktree_snapshot(&root),
+        before_worktree,
+        "X3 full worktree unchanged"
     );
 
     // X4: stash branch uses --index semantics (t3903:284).
@@ -2805,4 +2841,178 @@ fn eol_consumer_stash_does_not_save_representation_only_changes(auto: bool) {
     std::fs::write(repo.join("probe.ps1"), b"real change\r\n").unwrap();
     i1062_ok(&repo, &["stash", "push"]);
     assert!(!i1062_ok(&repo, &["stash", "list"]).is_empty());
+}
+
+#[test]
+#[serial(cwd)]
+fn stash_show_merge_autostash() {
+    use std::fs;
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+    fs::write(root.join("tracked.txt"), "stashed\n").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["stash", "push", "-m", "held"], root),
+        "stash push",
+    );
+    let stash_log = fs::read_to_string(root.join(".libra/logs/refs/stash")).unwrap();
+    let oid = stash_log.split_whitespace().nth(1).unwrap().to_string();
+    let sidecar = root.join(".libra/merge-autostash.json");
+    fs::write(&sidecar, format!("{{\"stash_commit\":\"{oid}\"}}")).unwrap();
+    let shown = run_libra_command(&["stash", "show", "-p", "MERGE_AUTOSTASH"], root);
+    assert_cli_success(&shown, "stash show MERGE_AUTOSTASH");
+    assert!(String::from_utf8_lossy(&shown.stdout).contains("stashed"));
+    fs::remove_file(&sidecar).unwrap();
+    let missing = run_libra_command(&["stash", "show", "MERGE_AUTOSTASH"], root);
+    assert_eq!(missing.status.code(), Some(129));
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("LBR-CLI-003"));
+}
+
+// ---------------------------------------------------------------------------
+// Issue #557 (CO-32): `stash` 2 core.fileMode sites (whole-tree & pathspec)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn cfg32_stash_mode() {
+    let repo = create_committed_repo_via_cli();
+    let root = repo.path();
+
+    // Invalid core.fileMode fails stash push closed.
+    let invalid = run_libra_command(&["-c", "core.fileMode=notabool", "stash", "push"], root);
+    assert!(
+        !invalid.status.success(),
+        "invalid core.fileMode must fail stash push closed"
+    );
+    assert!(
+        String::from_utf8_lossy(&invalid.stderr)
+            .contains("bad boolean config value 'notabool' for 'core.filemode'"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&invalid.stderr)
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let script = root.join("stash_mode.sh");
+        std::fs::write(&script, "#!/bin/sh\necho stash\n").expect("write stash_mode.sh");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o644))
+            .expect("chmod 644");
+        assert_cli_success(
+            &run_libra_command(&["add", "stash_mode.sh"], root),
+            "add stash_mode.sh",
+        );
+        assert_cli_success(
+            &run_libra_command(&["commit", "-m", "track stash_mode", "--no-verify"], root),
+            "commit stash_mode.sh",
+        );
+
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod 755");
+
+        // Site 1 (`stash.rs` `has_changes`, whole-tree `stash push`):
+        // `-c core.fileMode=false` treats mode-only change as clean (nothing stashed).
+        let whole_false = run_libra_command(
+            &[
+                "-c",
+                "core.fileMode=false",
+                "stash",
+                "push",
+                "-m",
+                "whole-false",
+            ],
+            root,
+        );
+        assert_cli_success(&whole_false, "-c core.fileMode=false stash push");
+        let list_after_whole_false = run_libra_command(&["stash", "list"], root);
+        assert_cli_success(&list_after_whole_false, "stash list after whole-false");
+        assert!(
+            String::from_utf8_lossy(&list_after_whole_false.stdout)
+                .trim()
+                .is_empty(),
+            "whole-tree stash push under -c core.fileMode=false must not create a stash; got: {}",
+            String::from_utf8_lossy(&list_after_whole_false.stdout)
+        );
+
+        // Site 2 (`stash.rs` `run_push_pathspec`, `stash push -- <path>`):
+        // `-c core.fileMode=false` treats mode-only change on selected path as clean.
+        let path_false = run_libra_command(
+            &[
+                "-c",
+                "core.fileMode=false",
+                "stash",
+                "push",
+                "-m",
+                "path-false",
+                "--",
+                "stash_mode.sh",
+            ],
+            root,
+        );
+        assert_cli_success(&path_false, "-c core.fileMode=false stash push -- path");
+        let list_after_path_false = run_libra_command(&["stash", "list"], root);
+        assert_cli_success(&list_after_path_false, "stash list after path-false");
+        assert!(
+            String::from_utf8_lossy(&list_after_path_false.stdout)
+                .trim()
+                .is_empty(),
+            "pathspec stash push under -c core.fileMode=false must not create a stash; got: {}",
+            String::from_utf8_lossy(&list_after_path_false.stdout)
+        );
+
+        // Now persist `core.fileMode=false` and verify `-c core.filemode=true` activates BOTH sites.
+        assert_cli_success(
+            &run_libra_command(&["config", "set", "core.fileMode", "false"], root),
+            "persist core.fileMode=false",
+        );
+
+        // Site 1 with override `true`:
+        let whole_true = run_libra_command(
+            &[
+                "-c",
+                "core.filemode=true",
+                "stash",
+                "push",
+                "-m",
+                "whole-true",
+            ],
+            root,
+        );
+        assert_cli_success(&whole_true, "-c core.filemode=true stash push");
+        let list_whole_true = run_libra_command(&["stash", "list"], root);
+        assert_cli_success(&list_whole_true, "stash list after whole-true");
+        assert!(
+            String::from_utf8_lossy(&list_whole_true.stdout).contains("whole-true"),
+            "whole-tree stash push under -c core.filemode=true must stash mode-only change; got: {}",
+            String::from_utf8_lossy(&list_whole_true.stdout)
+        );
+        assert_cli_success(
+            &run_libra_command(&["stash", "drop"], root),
+            "drop whole-true stash",
+        );
+
+        // Site 2 with override `true`:
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .expect("re-chmod 755");
+        let path_true = run_libra_command(
+            &[
+                "-c",
+                "core.filemode=true",
+                "stash",
+                "push",
+                "-m",
+                "path-true",
+                "--",
+                "stash_mode.sh",
+            ],
+            root,
+        );
+        assert_cli_success(&path_true, "-c core.filemode=true stash push -- path");
+        let list_path_true = run_libra_command(&["stash", "list"], root);
+        assert_cli_success(&list_path_true, "stash list after path-true");
+        assert!(
+            String::from_utf8_lossy(&list_path_true.stdout).contains("path-true"),
+            "pathspec stash push under -c core.filemode=true must stash mode-only change; got: {}",
+            String::from_utf8_lossy(&list_path_true.stdout)
+        );
+    }
 }

@@ -7,7 +7,8 @@ use std::process::Output;
 use tempfile::{TempDir, tempdir};
 
 use super::{
-    run_libra_command, run_libra_command_with_stdin, run_libra_command_with_stdin_and_env,
+    run_libra_command, run_libra_command_with_env, run_libra_command_with_stdin,
+    run_libra_command_with_stdin_and_env,
 };
 
 fn init_repo() -> TempDir {
@@ -290,4 +291,254 @@ fn credential_outside_repository_roundtrip() {
         !stdout(&get2).contains("username=alice"),
         "erased credential should no longer fill"
     );
+}
+
+#[test]
+fn credential_helper_frame_matches_git_helper_test() {
+    let repo = init_repo();
+    let store = run_libra_command_with_stdin(&["credential", "store"], repo.path(), STORE_INPUT);
+    assert!(store.status.success(), "store: {}", stderr(&store));
+    let get = run_libra_command_with_stdin(&["credential", "get"], repo.path(), FILL_INPUT);
+    assert!(get.status.success(), "get: {}", stderr(&get));
+    assert_eq!(
+        stdout(&get),
+        "username=alice\npassword=s3cr3t-token\n",
+        "helper frame must match Git's credential helper_test"
+    );
+}
+
+#[test]
+fn credential_repo_then_user_store_priority() {
+    let repo = tempdir().unwrap();
+    let outside = tempdir().unwrap();
+    let shared_home = tempdir().unwrap();
+    let home = shared_home.path().join("home");
+    let xdg = shared_home.path().join("xdg");
+    let global_db = shared_home.path().join("global.db");
+    let system_db = shared_home.path().join("system.db");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&xdg).unwrap();
+    let env = [
+        ("HOME", home.to_str().unwrap()),
+        ("USERPROFILE", home.to_str().unwrap()),
+        ("XDG_CONFIG_HOME", xdg.to_str().unwrap()),
+        ("LIBRA_CONFIG_GLOBAL_DB", global_db.to_str().unwrap()),
+        ("LIBRA_CONFIG_SYSTEM_DB", system_db.to_str().unwrap()),
+    ];
+    let init = run_libra_command_with_stdin_and_env(&["init"], repo.path(), "", &env);
+    assert!(init.status.success(), "init: {}", stderr(&init));
+
+    let store_user = run_libra_command_with_stdin_and_env(
+        &["credential", "store"],
+        outside.path(),
+        "protocol=https\nhost=example.com\nusername=user-level\npassword=user-pass\n\n",
+        &env,
+    );
+    assert!(
+        store_user.status.success(),
+        "user store: {}",
+        stderr(&store_user)
+    );
+    // A repository miss falls back to the user-level store before the
+    // repository store is populated.
+    let before =
+        run_libra_command_with_stdin_and_env(&["credential", "get"], repo.path(), FILL_INPUT, &env);
+    assert!(
+        before.status.success(),
+        "pre-store fill: {}",
+        stderr(&before)
+    );
+    assert_eq!(
+        stdout(&before),
+        "username=user-level\npassword=user-pass\n",
+        "repository miss falls back to the user-level store"
+    );
+
+    let store_repo = run_libra_command_with_stdin_and_env(
+        &["credential", "store"],
+        repo.path(),
+        "protocol=https\nhost=example.com\nusername=repo-level\npassword=repo-pass\n\n",
+        &env,
+    );
+    assert!(
+        store_repo.status.success(),
+        "repo store: {}",
+        stderr(&store_repo)
+    );
+
+    let fill =
+        run_libra_command_with_stdin_and_env(&["credential", "get"], repo.path(), FILL_INPUT, &env);
+    assert!(fill.status.success(), "repo fill: {}", stderr(&fill));
+    assert_eq!(
+        stdout(&fill),
+        "username=repo-level\npassword=repo-pass\n",
+        "repository store wins"
+    );
+}
+
+#[test]
+fn credential_user_store_ciphertext_mode_expiry_and_isolation() {
+    let outside = tempdir().unwrap();
+    let home_root = tempdir().unwrap();
+    let home = home_root.path().join("home");
+    let xdg = home_root.path().join("xdg");
+    let global_db = home_root.path().join("global.db");
+    let system_db = home_root.path().join("system.db");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&xdg).unwrap();
+    let env = [
+        ("HOME", home.to_str().unwrap()),
+        ("USERPROFILE", home.to_str().unwrap()),
+        ("XDG_CONFIG_HOME", xdg.to_str().unwrap()),
+        ("LIBRA_CONFIG_GLOBAL_DB", global_db.to_str().unwrap()),
+        ("LIBRA_CONFIG_SYSTEM_DB", system_db.to_str().unwrap()),
+    ];
+
+    let store = run_libra_command_with_stdin_and_env(
+        &["credential", "store"],
+        outside.path(),
+        STORE_INPUT,
+        &env,
+    );
+    assert!(store.status.success(), "store: {}", stderr(&store));
+    let path = run_libra_command_with_env(&["config", "path", "--global"], outside.path(), &env);
+    assert!(path.status.success(), "config path: {}", stderr(&path));
+    let global_path = std::path::PathBuf::from(stdout(&path).trim());
+    let bytes = std::fs::read(&global_path).expect("global credential store");
+    for plaintext in [
+        b"example.com".as_slice(),
+        b"alice".as_slice(),
+        b"s3cr3t-token".as_slice(),
+    ] {
+        assert!(
+            !bytes
+                .windows(plaintext.len())
+                .any(|window| window == plaintext),
+            "C3: user credential store must not contain plaintext {:?}",
+            String::from_utf8_lossy(plaintext)
+        );
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&global_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "C3: global credential store must be 0600");
+    }
+
+    let expired = "protocol=https\nhost=example.com\nusername=alice\npassword=s3cr3t-token\npassword_expiry_utc=100\n\n";
+    let expired_store = run_libra_command_with_stdin_and_env(
+        &["credential", "store"],
+        outside.path(),
+        expired,
+        &env,
+    );
+    assert_eq!(
+        expired_store.status.code(),
+        Some(128),
+        "C4: user-level expired store must fail: {}",
+        stderr(&expired_store)
+    );
+
+    let other_root = tempdir().unwrap();
+    let other_home = other_root.path().join("home");
+    let other_xdg = other_root.path().join("xdg");
+    let other_global = other_root.path().join("global.db");
+    let other_system = other_root.path().join("system.db");
+    std::fs::create_dir_all(&other_home).unwrap();
+    std::fs::create_dir_all(&other_xdg).unwrap();
+    let other_env = [
+        ("HOME", other_home.to_str().unwrap()),
+        ("USERPROFILE", other_home.to_str().unwrap()),
+        ("XDG_CONFIG_HOME", other_xdg.to_str().unwrap()),
+        ("LIBRA_CONFIG_GLOBAL_DB", other_global.to_str().unwrap()),
+        ("LIBRA_CONFIG_SYSTEM_DB", other_system.to_str().unwrap()),
+    ];
+    let isolated = run_libra_command_with_stdin_and_env(
+        &["credential", "fill"],
+        outside.path(),
+        FILL_INPUT,
+        &other_env,
+    );
+    assert!(isolated.status.success(), "fill: {}", stderr(&isolated));
+    assert!(
+        stdout(&isolated).trim().is_empty(),
+        "C5: a different global store must miss: {:?}",
+        stdout(&isolated)
+    );
+}
+
+#[test]
+fn credential_git_helper_fill_approve_reject() {
+    use std::{
+        io::Write,
+        process::{Command, Stdio},
+    };
+
+    let home = tempdir().unwrap();
+    let outside = tempdir().unwrap();
+    let xdg = home.path().join("xdg");
+    let global_db = home.path().join("global.db");
+    let system_db = home.path().join("system.db");
+    let envs = [
+        ("HOME", home.path().to_str().unwrap()),
+        ("USERPROFILE", home.path().to_str().unwrap()),
+        ("XDG_CONFIG_HOME", xdg.to_str().unwrap()),
+        ("LIBRA_CONFIG_GLOBAL_DB", global_db.to_str().unwrap()),
+        ("LIBRA_CONFIG_SYSTEM_DB", system_db.to_str().unwrap()),
+    ];
+    let stored = run_libra_command_with_stdin_and_env(
+        &["credential", "store"],
+        outside.path(),
+        STORE_INPUT,
+        &envs,
+    );
+    assert!(
+        stored.status.success(),
+        "seed helper store: {}",
+        stderr(&stored)
+    );
+    let libra = env!("CARGO_BIN_EXE_libra");
+    let helper = format!("!{libra} credential");
+    let run = |action: &str, input: &str| {
+        let mut child = Command::new("git")
+            .args([
+                "-c",
+                &format!("credential.helper={helper}"),
+                "credential",
+                action,
+            ])
+            .envs(envs)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn git credential");
+        child
+            .stdin
+            .as_mut()
+            .expect("stdin")
+            .write_all(input.as_bytes())
+            .expect("write credential input");
+        child.wait_with_output().expect("git credential")
+    };
+
+    let fill = run(
+        "fill",
+        "protocol=https\nhost=example.com\nusername=alice\n\n",
+    );
+    assert_eq!(fill.status.code(), Some(0), "H4 fill: {:?}", fill);
+    let approve = run(
+        "approve",
+        "protocol=https\nhost=example.com\nusername=alice\npassword=secret\n\n",
+    );
+    assert_eq!(approve.status.code(), Some(0), "H4 approve: {:?}", approve);
+    let reject = run(
+        "reject",
+        "protocol=https\nhost=example.com\nusername=alice\npassword=secret\n\n",
+    );
+    assert_eq!(reject.status.code(), Some(0), "H4 reject: {:?}", reject);
 }

@@ -135,3 +135,36 @@ fn init_json_blake3_object_format() {
     assert_eq!(parsed["ok"], true);
     assert_eq!(parsed["data"]["object_format"].as_str(), Some("blake3"));
 }
+
+#[test]
+fn init_json_reinit_object_format_mismatch_returns_lbr_repo_003() {
+    let temp = tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+
+    let init_out = run_libra_command(&["--json", "init", "--vault", "false"], &repo);
+    assert_cli_success(&init_out, "initial json init");
+
+    let mismatch_out = run_libra_command(
+        &[
+            "--json",
+            "init",
+            "--vault",
+            "false",
+            "--object-format",
+            "sha256",
+        ],
+        &repo,
+    );
+    assert_eq!(mismatch_out.status.code(), Some(128));
+    assert!(
+        mismatch_out.stdout.is_empty(),
+        "failed --json init must not emit stdout"
+    );
+    let stderr = String::from_utf8_lossy(&mismatch_out.stderr);
+    let parsed: serde_json::Value = serde_json::from_str(stderr.trim())
+        .unwrap_or_else(|e| panic!("expected JSON error on stderr, got: {stderr}\nerr: {e}"));
+    assert_eq!(parsed["ok"], false);
+    assert_eq!(parsed["error_code"], "LBR-REPO-003");
+    assert_eq!(parsed["exit_code"], 128);
+}

@@ -33,6 +33,20 @@ libra logfile info
 | `LIBRA_LOG_ROTATION` | `never`（默认）、`minutely`、`hourly` 或 `daily`。rolling 时，每个活动文件写作 `<file>.<date-suffix>`，避免单个文件无限增长。Rotation 只按时间 *拆分* 日志 — 它 **不会** 删除旧文件，因此总磁盘占用仍需外部保留策略（例如 `logrotate`，或把 `LIBRA_LOG_FILE` 指向专用目录）。 |
 | `LIBRA_LOG` / `RUST_LOG` | `tracing-subscriber` env filter。仅设置 `LIBRA_LOG_FILE` 时回退为 `libra=debug`。 |
 
+### 命令追踪环境变量（`LIBRA_TRACE` / `GIT_TRACE`）
+
+Libra 同时提供轻量级的进程级命令追踪设施，由 `LIBRA_TRACE` 与 Git 兼容回退变量 `GIT_TRACE` 控制。两者均未设置时不进行内存分配与 I/O。追踪行只输出静态命令/子命令名（`trace: built-in: ...`），绝不输出任意参数值，也绝不写入 `--json` stdout。
+
+| 取值 | 行为 | 标记 |
+|------|------|------|
+| `1`、`true` | 向 stderr 输出一条内建追踪行（`trace: built-in: <command>[ <sub>] invoke`）。裸 `libra --version` 记为 `version`。 | `TRACE-MARK-STDERR` |
+| `2` | 向 stderr 输出带 UTC ISO-8601 时间戳的追踪行（`trace: built-in: <ISO8601> <command>[ <sub>] invoke`）。 | `TRACE-MARK-STDERR` |
+| `0`、`false` | 静默关闭追踪：不输出 `trace:` 行，不输出 `warning: LIBRA_TRACE`，也不创建追踪文件。 | `TRACE-MARK-OFF` |
+| 绝对路径（例如 `/tmp/trace.out`） | 创建或以追加模式写入目标文件（权限遵循 umask）。无法打开目标（例如目录）时向 stderr 打印一次 `warning: LIBRA_TRACE disabled: cannot open trace target` 并禁用追踪，退出码不变。 | `TRACE-MARK-FILE` |
+| 整数 fd `0..=1023`（仅 Unix） | 在 Unix 上直接写入继承的文件描述符，不关闭也不复制调用方句柄。超出 `1023` 时警告 `warning: LIBRA_TRACE disabled: fd out of range`；非 Unix 平台警告 `warning: LIBRA_TRACE disabled: fd unsupported on this platform`。 | `TRACE-MARK-FD` |
+| `GIT_TRACE`（`LIBRA_TRACE` 未设置时） | 兼容回退别名，使用与 `LIBRA_TRACE` 相同的 sink 解析规则（stderr 级别、`0`/`false`、绝对路径追加、Unix fd）。 | `TRACE-MARK-GIT` |
+| 同时设置 `LIBRA_TRACE` 与 `GIT_TRACE` | `LIBRA_TRACE` 无条件优先。启用时向 `LIBRA_TRACE` 目标额外输出一行 `trace: built-in: precedence: LIBRA_TRACE overrides GIT_TRACE` 并忽略 `GIT_TRACE`；`LIBRA_TRACE` 为 `0`/`false` 时保持关闭且不创建 `GIT_TRACE` 指向的文件。 | `TRACE-MARK-PRECEDENCE` |
+
 ## 选项
 
 | 选项 | 说明 | 示例 |
@@ -62,3 +76,7 @@ libra --json logfile info
 ## 与 Git 对比
 
 Git 没有等价命令；这是 Libra 的诊断扩展（类似 Lore 的 `logfile`），在 [`COMPATIBILITY.md`](../../../COMPATIBILITY.md) 中分类为 `intentionally-different`。
+
+## Wave AH 补充说明（`GIC-06`）
+
+- **完整 `LIBRA_TRACE` / `GIT_TRACE` 兼容（`#663`）**：`LIBRA_TRACE`（优先于 `GIT_TRACE`）支持 Git shell 引号 `trace: built-in:` 参数输出（含密钥/URL/查询参数脱敏）、`trace: run_command:`/`trace: exec:` 子进程追踪、跨进程环境继承、`O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC` `0o600` 文件落盘及并行 `fetch` 任务追踪（`t3701#73`、`TC-0038..TC-0042`）。

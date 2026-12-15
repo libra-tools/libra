@@ -37,7 +37,7 @@ fn merge_auto_merge_ref_is_a_conflict_lifetime_tree_and_not_a_global_resolver_al
     let repo = conflicted_merge_repo();
     let path = repo.path();
     let merge = run_libra_command(&["merge", "feature"], path);
-    assert_eq!(merge.status.code(), Some(128), "merge must conflict");
+    assert_eq!(merge.status.code(), Some(1), "merge must conflict");
 
     let state: serde_json::Value = serde_json::from_slice(
         &fs::read(path.join(".libra/merge-state.json")).expect("read merge state"),
@@ -110,7 +110,7 @@ fn merge_auto_merge_ref_is_removed_by_continue_quit_and_squash_conflicts() {
         run_libra_command(&["merge", "feature"], continued_path)
             .status
             .code(),
-        Some(128),
+        Some(1),
         "merge must conflict before continue"
     );
     fs::write(continued_path.join("shared.txt"), "resolved\n").expect("write resolution");
@@ -135,7 +135,7 @@ fn merge_auto_merge_ref_is_removed_by_continue_quit_and_squash_conflicts() {
         run_libra_command(&["merge", "feature"], quit_path)
             .status
             .code(),
-        Some(128),
+        Some(1),
         "merge must conflict before quit"
     );
     assert_cli_success(
@@ -155,7 +155,7 @@ fn merge_auto_merge_ref_is_removed_by_continue_quit_and_squash_conflicts() {
         run_libra_command(&["merge", "--squash", "feature"], squash_path)
             .status
             .code(),
-        Some(128),
+        Some(1),
         "squash merge must conflict"
     );
     assert!(

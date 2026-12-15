@@ -196,6 +196,47 @@ pub(super) async fn render_status_to_writer(
 
     // Standard human format
     render_human_status(data, args, &mut buffer)?;
+    if args.verbose > 0 {
+        let staged = crate::command::diff::status_staged_diff_text(args.verbose >= 2)
+            .await
+            .map_err(|error| CliError::failure(error.to_string()))?;
+        if args.verbose == 1 {
+            if !staged.is_empty() {
+                if !buffer.ends_with(b"\n\n") {
+                    buffer.push(b'\n');
+                }
+                buffer.extend_from_slice(staged.as_bytes());
+                if !staged.ends_with('\n') {
+                    buffer.push(b'\n');
+                }
+            }
+        } else {
+            let unstaged = crate::command::diff::status_worktree_diff_text()
+                .await
+                .map_err(|error| CliError::failure(error.to_string()))?;
+            if !staged.is_empty() || !unstaged.is_empty() {
+                if !buffer.ends_with(b"\n\n") {
+                    buffer.push(b'\n');
+                }
+                if !staged.is_empty() {
+                    buffer.extend_from_slice(b"Changes to be committed:\n");
+                    buffer.extend_from_slice(staged.as_bytes());
+                    if !staged.ends_with('\n') {
+                        buffer.push(b'\n');
+                    }
+                }
+                if !unstaged.is_empty() {
+                    buffer.extend_from_slice(
+                        b"--------------------------------------------------\nChanges not staged for commit:\n",
+                    );
+                    buffer.extend_from_slice(unstaged.as_bytes());
+                    if !unstaged.ends_with('\n') {
+                        buffer.push(b'\n');
+                    }
+                }
+            }
+        }
+    }
     writer.write_all(&buffer).map_err(write_error)?;
     Ok(())
 }
@@ -255,6 +296,30 @@ fn render_human_status(
     args: &StatusArgs,
     buffer: &mut Vec<u8>,
 ) -> CliResult<()> {
+    if args.display_comment_prefix {
+        let mut raw = Vec::new();
+        render_human_status_inner(data, args, &mut raw)?;
+        for line in raw.split_inclusive(|&b| b == b'\n') {
+            if line == b"\n" {
+                buffer.extend_from_slice(b"#\n");
+            } else if line.starts_with(b"\t") {
+                buffer.push(b'#');
+                buffer.extend_from_slice(line);
+            } else {
+                buffer.extend_from_slice(b"# ");
+                buffer.extend_from_slice(line);
+            }
+        }
+        return Ok(());
+    }
+    render_human_status_inner(data, args, buffer)
+}
+
+fn render_human_status_inner(
+    data: &StatusData,
+    args: &StatusArgs,
+    buffer: &mut Vec<u8>,
+) -> CliResult<()> {
     let write_error =
         |err: io::Error| crate::utils::output::stdout_write_error("write status output", err);
 
@@ -271,7 +336,11 @@ fn render_human_status(
 
     // Upstream tracking info
     if let Some(upstream) = &data.upstream {
+        let before_len = buffer.len();
         render_upstream_human(upstream, args.show_ahead_behind(), buffer)?;
+        if buffer.len() > before_len && data.has_commits {
+            writeln!(buffer).map_err(write_error)?;
+        }
     }
 
     if let Some(notice) = &data.sequence_notice {
@@ -422,11 +491,13 @@ fn render_human_status(
         writeln!(buffer, "Unmerged paths:").map_err(write_error)?;
         writeln!(buffer, "  use \"libra add <file>...\" to mark resolution")
             .map_err(write_error)?;
-        writeln!(
-            buffer,
-            "  use \"libra merge --abort\" or the active sequencer abort command to abort"
-        )
-        .map_err(write_error)?;
+        if data.merge_state.is_some() || data.sequence_notice.is_none() {
+            writeln!(
+                buffer,
+                "  use \"libra merge --abort\" or the active sequencer abort command to abort"
+            )
+            .map_err(write_error)?;
+        }
         let entries = data
             .unmerged
             .iter()
@@ -664,7 +735,7 @@ fn render_merge_state_human(merge_state: &MergeStatusInfo, buffer: &mut Vec<u8>)
     Ok(())
 }
 
-fn render_upstream_human(
+pub(crate) fn render_upstream_human(
     upstream: &UpstreamInfo,
     show_counts: bool,
     buffer: &mut Vec<u8>,
@@ -722,7 +793,7 @@ fn render_upstream_human(
         if show_counts {
             writeln!(
                 buffer,
-                "Your branch is behind '{}' by {} commit{}.",
+                "Your branch is behind '{}' by {} commit{}, and can be fast-forwarded.",
                 upstream.remote_ref,
                 behind,
                 if behind == 1 { "" } else { "s" }
@@ -748,7 +819,7 @@ fn render_upstream_human(
         .map_err(write_error)?;
         writeln!(
             buffer,
-            "  (use \"libra pull\" to merge the remote branch into yours)"
+            "  (use \"libra pull\" if you want to integrate the remote branch with yours)"
         )
         .map_err(write_error)?;
     } else {
@@ -760,7 +831,7 @@ fn render_upstream_human(
         .map_err(write_error)?;
         writeln!(
             buffer,
-            "  (use \"libra pull\" to merge the remote branch into yours)"
+            "  (use \"libra pull\" if you want to integrate the remote branch with yours)"
         )
         .map_err(write_error)?;
     }
@@ -1339,11 +1410,7 @@ fn get_worktree_mode(workdir_path: &std::path::Path) -> u32 {
 }
 
 /// Whether `path` is recorded at stage 0 of `index` as a `160000` gitlink.
-pub fn is_gitlink_index_entry(index: &Index, path: &str) -> bool {
-    index
-        .get(path, 0)
-        .is_some_and(|entry| is_submodule_mode(entry.mode))
-}
+pub use libra_core::internal::status_types::is_gitlink_index_entry;
 
 fn is_submodule_mode(mode: u32) -> bool {
     mode == 0o160000
@@ -2226,68 +2293,7 @@ fn write_raw_path(writer: &mut impl Write, path: &Path) -> io::Result<()> {
     }
 }
 
-/// Public so the wave-0 suite can pin the §B.6.6 escape matrix on paths
-/// (LF/CR) that cannot be created as files on every filesystem.
-pub fn quote_pathname(path: &Path, quote_path: bool) -> String {
-    let bytes = quote_pathname_bytes(path, quote_path);
-    match String::from_utf8(bytes) {
-        Ok(text) => text,
-        // String-typed callers can never hold raw non-UTF-8 bytes, so they
-        // keep the lossless octal-escaped form (every byte maps 1:1).
-        // Byte-oriented writers call `quote_pathname_bytes` and stay raw
-        // when `core.quotePath` is off (Git parity).
-        Err(_) => {
-            String::from_utf8(quote_pathname_bytes(path, true)).unwrap_or_else(|error| {
-                // INVARIANT: the quote_path=true form octal-escapes every
-                // byte >= 0x80, so it is pure ASCII and always valid UTF-8.
-                String::from_utf8_lossy(error.as_bytes()).into_owned()
-            })
-        }
-    }
-}
-
-/// Byte-faithful variant of [`quote_pathname`] for byte-oriented writers
-/// (§B.6.6): TAB/LF/CR/`"`/`\` are always escaped; bytes >= 0x80 are
-/// octal-escaped only while `quote_path` holds — with `core.quotePath=false`
-/// they are written RAW, including when the path is not valid UTF-8 (Git
-/// parity). `-z` surfaces never call this: they are raw end to end.
-pub fn quote_pathname_bytes(path: &Path, quote_path: bool) -> Vec<u8> {
-    // Escape the RAW OS path bytes (Unix), not a lossy `display()` copy, so
-    // a non-UTF-8 name renders its true bytes (`\377`) instead of U+FFFD
-    // replacement bytes. On non-Unix `display()` is the platform's stable
-    // encoding.
-    #[cfg(unix)]
-    let bytes: &[u8] = {
-        use std::os::unix::ffi::OsStrExt;
-        path.as_os_str().as_bytes()
-    };
-    #[cfg(not(unix))]
-    let display = path.display().to_string();
-    #[cfg(not(unix))]
-    let bytes: &[u8] = display.as_bytes();
-    let needs_escape =
-        |b: u8| b < 0x20 || b == 0x7f || b == b'"' || b == b'\\' || (quote_path && b >= 0x80);
-    if !bytes.iter().copied().any(needs_escape) {
-        return bytes.to_vec();
-    }
-    let mut out: Vec<u8> = Vec::with_capacity(bytes.len() + 8);
-    out.push(b'"');
-    for &b in bytes {
-        match b {
-            b'\t' => out.extend_from_slice(b"\\t"),
-            b'\n' => out.extend_from_slice(b"\\n"),
-            b'\r' => out.extend_from_slice(b"\\r"),
-            b'"' => out.extend_from_slice(b"\\\""),
-            b'\\' => out.extend_from_slice(b"\\\\"),
-            _ if b < 0x20 || b == 0x7f || (quote_path && b >= 0x80) => {
-                out.extend_from_slice(format!("\\{b:03o}").as_bytes());
-            }
-            _ => out.push(b),
-        }
-    }
-    out.push(b'"');
-    out
-}
+pub use libra_core::internal::status_types::{quote_pathname, quote_pathname_bytes};
 
 /// Short format output with color controlled by OutputConfig.
 ///
@@ -2509,7 +2515,12 @@ fn print_branch_info(
                         _ => format!("## {tracking}"),
                     }
                 } else {
-                    format!("## {tracking}")
+                    match (u.ahead, u.behind) {
+                        (Some(ahead), Some(behind)) if ahead > 0 || behind > 0 => {
+                            format!("## {tracking} [different]")
+                        }
+                        _ => format!("## {tracking}"),
+                    }
                 }
             } else {
                 format!("## {branch}")
@@ -2525,7 +2536,8 @@ fn print_branch_info(
     Ok(())
 }
 
-/// Write branch information in porcelain v2 style.
+/// Write branch information in porcelain v2 style (`git-status(1)` order:
+/// `# branch.oid` first, `# branch.head` second, then optional upstream/ab).
 fn write_branch_info_v2(
     head: &Head,
     head_oid: Option<&ObjectHash>,
@@ -2538,6 +2550,13 @@ fn write_branch_info_v2(
         |e: io::Error| crate::utils::output::stdout_write_error("write status output", e);
     let term = if null_terminated { b"\0" } else { b"\n" };
 
+    if let Some(oid) = head_oid {
+        write!(writer, "# branch.oid {oid}").map_err(write_err)?;
+    } else {
+        write!(writer, "# branch.oid (initial)").map_err(write_err)?;
+    }
+    writer.write_all(term).map_err(write_err)?;
+
     match head {
         Head::Detached(_) => {
             write!(writer, "# branch.head (detached)").map_err(write_err)?;
@@ -2549,24 +2568,21 @@ fn write_branch_info_v2(
         }
     }
 
-    if let Some(oid) = head_oid {
-        write!(writer, "# branch.oid {oid}").map_err(write_err)?;
-    } else {
-        write!(writer, "# branch.oid (initial)").map_err(write_err)?;
-    }
-    writer.write_all(term).map_err(write_err)?;
-
     if let Some(u) = upstream {
         write!(writer, "# branch.upstream {}", u.remote_ref).map_err(write_err)?;
         writer.write_all(term).map_err(write_err)?;
-        // Like Git, `# branch.ab` is only written when the counts exist: an
-        // unborn branch or uncountable history omits the line rather than
-        // claiming `+0 -0`.
+        // Like Git (`wt-status.c:wt_porcelain_v2_print_tracking`), `# branch.ab`
+        // is only written when the counts exist (omitted for gone/unborn/uncountable).
+        // Under `--no-ahead-behind`, equal tips still report `+0 -0` while
+        // differing tips report `+? -?`.
         if !u.gone
-            && show_ahead_behind
             && let (Some(ahead), Some(behind)) = (u.ahead, u.behind)
         {
-            write!(writer, "# branch.ab +{ahead} -{behind}").map_err(write_err)?;
+            if show_ahead_behind || (ahead == 0 && behind == 0) {
+                write!(writer, "# branch.ab +{ahead} -{behind}").map_err(write_err)?;
+            } else {
+                write!(writer, "# branch.ab +? -?").map_err(write_err)?;
+            }
             writer.write_all(term).map_err(write_err)?;
         }
     }

@@ -48,7 +48,7 @@ fn conflicted_repo_at(file: &str) -> tempfile::TempDir {
     let merge = run_libra_command(&["merge", "feature", "--no-verify"], root);
     assert_eq!(
         merge.status.code(),
-        Some(128),
+        Some(1),
         "fixture merge must conflict: {}",
         String::from_utf8_lossy(&merge.stderr)
     );
@@ -392,7 +392,7 @@ fn mergetool_reports_modify_delete_conflicts_instead_of_skipping_them() {
     );
     commit_file(root, "modify-delete.txt", "ours changed\n", "modify file");
     let merge = run_libra_command(&["merge", "delete-side", "--no-verify"], root);
-    assert_eq!(merge.status.code(), Some(128), "fixture merge conflicts");
+    assert_eq!(merge.status.code(), Some(1), "fixture merge conflicts");
     configure_cmd(root, "manual", "printf ignored > \"$MERGED\"");
 
     let output = run_libra_command(&["mergetool"], root);
@@ -448,7 +448,7 @@ fn mergetool_reports_symlink_or_mode_conflicts_instead_of_skipping_them() {
         "modify regular file",
     );
     let merge = run_libra_command(&["merge", "link-side", "--no-verify"], root);
-    assert_eq!(merge.status.code(), Some(128), "fixture merge conflicts");
+    assert_eq!(merge.status.code(), Some(1), "fixture merge conflicts");
     configure_cmd(root, "manual-link", "printf ignored > \"$MERGED\"");
 
     let output = run_libra_command(&["mergetool"], root);
@@ -578,4 +578,159 @@ fn mergetool_refuses_a_parent_swapped_to_a_symlink_while_the_tool_runs() {
             .any(|line| line.contains(" 2\t")),
         "a refused write-back leaves the conflict stages untouched"
     );
+}
+
+/// I1041-07: `src/command/mergetool.rs` routes production index publishing through `index_tx::publish`.
+#[test]
+fn mergetool_routes_index_publish() {
+    let repo = tempfile::tempdir().expect("tempdir");
+    let p = repo.path();
+    assert_cli_success(&run_libra_command(&["init", "."], p), "init");
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "user.name", "T"], p),
+        "name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "user.email", "t@t"], p),
+        "email",
+    );
+
+    std::fs::write(p.join("conflict.txt"), "base\n").expect("write base");
+    assert_cli_success(&run_libra_command(&["add", "conflict.txt"], p), "add");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "base", "--no-verify"], p),
+        "commit base",
+    );
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "side"], p),
+        "switch side",
+    );
+    std::fs::write(p.join("conflict.txt"), "theirs\n").expect("write theirs");
+    assert_cli_success(&run_libra_command(&["add", "conflict.txt"], p), "add side");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "side", "--no-verify"], p),
+        "commit side",
+    );
+    assert_cli_success(&run_libra_command(&["switch", "main"], p), "switch main");
+    std::fs::write(p.join("conflict.txt"), "ours\n").expect("write ours");
+    assert_cli_success(&run_libra_command(&["add", "conflict.txt"], p), "add main");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "main", "--no-verify"], p),
+        "commit main",
+    );
+
+    let merge_out = run_libra_command(&["merge", "side"], p);
+    assert!(!merge_out.status.success(), "expected merge conflict");
+
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "config",
+                "set",
+                "mergetool.custom.cmd",
+                "cp \"$LOCAL\" \"$MERGED\"",
+            ],
+            p,
+        ),
+        "set mergetool.custom.cmd",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["config", "set", "mergetool.custom.trustExitCode", "true"],
+            p,
+        ),
+        "set trustExitCode",
+    );
+
+    let index_path = p.join(".libra/index");
+    let epoch_file = libra::utils::index_tx::epoch_path(&index_path);
+    let read_epoch = || -> u64 {
+        std::fs::read(&epoch_file)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<libra::utils::index_tx::EpochState>(&b).ok())
+            .map_or(0, |s| s.epoch)
+    };
+    let before = read_epoch();
+
+    assert_cli_success(
+        &run_libra_command(&["mergetool", "--tool", "custom"], p),
+        "mergetool resolve",
+    );
+    let after = read_epoch();
+    assert!(
+        after > before,
+        "mergetool must bump index-tx epoch (before={before}, after={after})"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Issue #557 (CO-03): `mergetool` prefix aggregate `-c` override gates
+// ---------------------------------------------------------------------------
+
+#[test]
+fn cfg03_reject_unknown_override() {
+    let repo = conflicted_repo();
+    let root = repo.path();
+    configure_cmd(root, "deferred", "printf 'must not run\\n' > \"$MERGED\"");
+
+    let output = run_libra_command(
+        &["-c", "mergetool.futureToolPreference=true", "mergetool"],
+        root,
+    );
+    assert!(
+        !output.status.success(),
+        "unknown mergetool.* -c override must fail closed"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("mergetool.futureToolPreference' is not supported"),
+        "expected deferred mergetool config rejection, got:\n{stderr}"
+    );
+    assert!(
+        std::fs::read_to_string(root.join("conflict.txt"))
+            .expect("working tree")
+            .contains("<<<<<<<"),
+        "mergetool must not invoke configured tool when unknown override is rejected"
+    );
+}
+
+#[test]
+fn cfg03_supported_override() {
+    let repo = conflicted_repo();
+    let root = repo.path();
+
+    let output = run_libra_command(
+        &[
+            "-c",
+            "merge.tool=cli-tool",
+            "-c",
+            "mergetool.cli-tool.cmd=printf 'resolved by cli override\\n' > \"$MERGED\"",
+            "-c",
+            "mergetool.cli-tool.trustExitCode=true",
+            "-c",
+            "mergetool.keepBackup=false",
+            "mergetool",
+        ],
+        root,
+    );
+    assert_cli_success(&output, "mergetool with supported -c overrides");
+    assert_eq!(
+        std::fs::read_to_string(root.join("conflict.txt")).expect("resolved file"),
+        "resolved by cli override\n"
+    );
+
+    // None of the transient overrides may persist into local config.
+    for key in [
+        "merge.tool",
+        "mergetool.cli-tool.cmd",
+        "mergetool.cli-tool.trustExitCode",
+        "mergetool.keepBackup",
+    ] {
+        assert!(
+            !run_libra_command(&["config", "--local", "get", key], root)
+                .status
+                .success(),
+            "override {key} must not persist"
+        );
+    }
 }

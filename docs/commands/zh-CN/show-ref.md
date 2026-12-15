@@ -14,11 +14,11 @@ libra show-ref [OPTIONS] [PATTERN]...
 
 位置 `<PATTERN>` 参数按 Git 的 `show-ref` 行为，从全限定引用名末尾匹配完整路径段。例如 `main` 会匹配 `refs/heads/main` 和 `refs/remotes/origin/main`，但不会匹配 `refs/heads/main-2`。当指定 `--head` 时，`HEAD` 永远不会被模式过滤掉。
 
-使用 `-d` / `--dereference` 可展开 annotated tag。Annotated tag 会输出两行：一行是 tag object 本身，另一行是 `refs/tags/<name>^{}`，指向 peeled target。Lightweight tag 仍只输出一行。
+使用 `-d` / `--dereference` 可展开 annotated tag。Annotated tag 会输出两行：一行是 tag object 本身，另一行是 `refs/tags/<name>^{}`，指向 peeled target。Lightweight tag 仍只输出一行。在非 `--verify` 列表模式下，show-ref sorts base refnames and keeps peeled rows adjacent（按基础引用名字节序排序，并使 peeled 行紧跟原 tag，`HEAD` 位于所有 `refs/` 之前）。
 
 使用 `--abbrev[=<n>]` 可缩短显示的对象 ID；省略数值时默认 7 位十六进制，`--abbrev=0` 保留完整哈希。`--hash=<n>` 将 hash-only 输出与同一宽度控制组合；`--hash` 不带值时保留完整哈希，除非同时传入 `--abbrev`。
 
-当脚本需要精确引用名时，使用 `--verify <ref>`，例如 `HEAD` 或 `refs/heads/main`；`main` 这类短名称会被拒绝。使用 `--exists <ref>` 可检查单个引用是否存在，成功时不输出人类可读文本。
+当脚本需要精确引用名时，使用 `--verify <ref>`，例如 `HEAD` 或 `refs/heads/main`；`main` 这类短名称会被拒绝，且结果保持命令行参数顺序。与 `-d` 同用时，show-ref --verify -d prints the peeled row after an annotated tag。使用 `--exists <ref>` 可检查单个引用是否存在，成功时不输出人类可读文本。
 
 使用 `--exclude-existing[=<pattern>]` 可获得 Git 兼容的 stdin filter。每行输入会取最后一个以空白分隔的字段作为 refname，存在性检查前会忽略末尾的 `^{}` peel 后缀；本地已存在的 ref 会被丢弃，缺失 ref 会按 stdin 原始行输出。提供 `<pattern>` 时，只处理带有该前缀的 refname。
 
@@ -28,7 +28,7 @@ Libra 将引用存储在 SQLite 中，而不是 loose 文件或 packed-refs 中�
 
 | 标志 | 短选项 | 说明 |
 |------|-------|-------------|
-| `--heads` | | 只显示分支（`refs/heads/`）。 |
+| `--heads` | | 严格只显示 `refs/heads/*` 下的本地分支，对齐 Git（`refs/remotes/*` 远端跟踪引用在未过滤的 `show-ref` 中列出）。 |
 | `--branches` | | Git 兼容的 `--heads` alias。 |
 | `--tags` | | 只显示标签（`refs/tags/`）。 |
 | `--head` | | 在输出中包含 `HEAD`。 |
@@ -239,4 +239,4 @@ Git 将引用存储为单独文件（`refs/heads/main`），并最终将它们�
 | `--exists` 目标不存在 | `LBR-CLI-003` | 2 |
 | `--exclude-existing` 与 `--verify` / `--exists` 组合 | `LBR-CLI-002` | 129 |
 | 无法读取引用 | `LBR-IO-001` | 128 |
-| 存储的分支/标签数据损坏 | `LBR-REPO-002` | 128 |
+| 存储的分支/标签数据损坏（含缓存的 remote HEAD） | `LBR-REPO-002` | 128 |

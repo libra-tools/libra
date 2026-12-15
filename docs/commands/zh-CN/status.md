@@ -18,11 +18,11 @@ libra status [OPTIONS] [pathspec]...
 
 `libra status` 显示工作树和暂存区状态：哪些文件已暂存到下一次提交，哪些有尚未暂存的修改，哪些未跟踪。它还报告当前分支、detached HEAD 状态和 upstream tracking 信息。
 
-该命令计算 HEAD、索引和工作树之间的 diff，将文件分类到 staged、unstaged 和 untracked 类别。它支持多种输出格式：人类可读长格式（默认，也可用 `--long` 显式选择）、短格式（`--short`）、机器可读 porcelain 格式、供代理消费的结构化 JSON，以及 `-z` NUL 终止的机器输出。它还能检测 renames（`--find-renames`）、将输出按列对齐（`--column`），并控制是否显示 upstream ahead/behind 计数（`--ahead-behind` / `--no-ahead-behind`）。浅克隆中 ahead/behind 将 `.libra/shallow` 中的提交视为根；损坏的 shallow 列表会隐藏计数并告警，而不是猜测。可选 pathspec 会限制报告的 staged、unstaged、unmerged、ignored 和 untracked 路径；它们使用共享 pathspec 引擎，支持 `:(top)`、`:(exclude)`、`:(icase)`、`:(literal)`、`:(glob)` magic。进行中的 merge 仍作为全局仓库状态报告，即使所选 pathspec 隐藏了所有冲突路径，`--exit-code` 也会保持 dirty，直到继续或中止该 merge。
+该命令计算 HEAD、索引和工作树之间的 diff，将文件分类到 staged、unstaged 和 untracked 类别。它支持多种输出格式：人类可读长格式（默认，也可用 `--long` 显式选择）、短格式（`--short`）、机器可读 porcelain 格式、供代理消费的结构化 JSON，以及 `-z` NUL 终止的机器输出。它还能检测 renames（`--find-renames`）、将输出按列对齐（`--column`），并控制是否显示 upstream ahead/behind 计数（`--ahead-behind` / `--no-ahead-behind`）。浅克隆中 ahead/behind 将 `.libra/shallow` 中的提交视为根；损坏的 shallow 列表会隐藏计数并告警，而不是猜测。可选 pathspec 会限制报告的 staged、unstaged、unmerged、ignored 和 untracked 路径；它们使用共享 pathspec 引擎，支持 `:(top)`、`:(exclude)`、`:(icase)`、`:(literal)`、`:(glob)` magic；子目录中使用 `:(icase)` 时保持当前目录（cwd）字面前缀，仅对 pathspec 本体折叠大小写。进行中的 merge 仍作为全局仓库状态报告，即使所选 pathspec 隐藏了所有冲突路径，`--exit-code` 也会保持 dirty，直到继续或中止该 merge。
 
 在 merge、rebase、cherry-pick 冲突期间，未合并的 index stage 条目会按冲突输出，而不会被误报为未跟踪文件。porcelain v1/短格式使用 Git 风格 XY 码（例如 `UU conflict.txt`）；porcelain v2 输出带 stage mode 与 object id 的 `u <XY> ...` 记录。默认长格式在 `Unmerged paths:` 标题下列出冲突路径，并带人类可读标签（`both modified:`、`deleted by them:`、`both added:` 等）与继续/中止提示。
 
-已跟踪符号链接与普通文件参与相同的 HEAD/索引/工作树比较。`status` 将符号链接本身视为工作树对象，比较存储的链接目标字节，并将目标变化报告为修改，而不是跟随链接或将 dangling symlink 视为已删除。
+已跟踪符号链接与普通文件参与相同的 HEAD/索引/工作树比较。`status` 将符号链接本身视为工作树对象，比较存储的链接目标字节，并将目标变化报告为修改，而不是跟随链接或将 dangling symlink 视为已删除。当已跟踪目录在工作树中被普通文件替换时（例如 `dir` 变成普通文件而 `dir/file` 仍被跟踪），`libra status` 正常退出 0 并将被遮蔽的已跟踪路径（如 `dir/file`）报告为已删除（`--porcelain` 输出 ` D dir/file` 与 `?? dir`），不再以 `LBR-IO-001` 失败。
 
 当 `core.filemode=true`（Unix 默认）时，已跟踪普通文件的 owner-execute 位与索引不同而内容未变，属于仅 mode 变化，会在所有输出格式（short、long、porcelain v2、JSON）中被报告为修改；当 `core.filemode=false` 时忽略仅 mode 的差异，但条目类型变化（如普通文件被替换为符号链接）始终会被报告。非法的 `core.filemode` 值会在任何输出前使 `status` fail-closed。
 
@@ -93,7 +93,7 @@ libra status --no-branch          # 抑制配置的 status.branch=true
 
 控制分支 tracking 行中是否显示 ahead/behind 计数。`--no-ahead-behind` 抑制计数，但仍显示 upstream 分支名。默认是在配置了 upstream 时显示计数。
 
-计数是只能从一侧到达的提交数，与 `libra rev-list --left-right --count <upstream>...HEAD` 输出的两个数字相同（先 behind 后 ahead）。计数由与 `merge-base` 共用的标记遍历算出，因此 merge、criss-cross 与日期偏斜的历史都与 Git 的计数一致；shallow 仓库中的边界提交视为根。计数无法计算时（任一侧历史中有提交读不到），status 仍然成功：短格式不带括号，porcelain v2 省略 `# branch.ab`，长格式不输出 tracking 句子，JSON 的 `ahead`/`behind` 为 `null`，并发出 `cannot count commits ahead/behind '<upstream>'` warning（code `upstream_counts_unavailable`，source `metadata`；shallow 边界列表格式错误或读不到时同样如此，而 Git 会直接退出）。unborn 分支同样省略计数，但不发 warning。
+计数是只能从一侧到达的提交数，与 `libra rev-list --left-right --count <upstream>...HEAD` 输出的两个数字相同（先 behind 后 ahead）。计数由与 `merge-base` 共用的标记遍历算出，因此 merge、criss-cross 与日期偏斜的历史都与 Git 的计数一致；shallow 仓库中的边界提交视为根。在人类可读长格式（与 `libra checkout` 切分支共用）中，落后于上游时输出 `Your branch is behind '<upstream>' by N commit(s), and can be fast-forwarded.`，分叉时提示 `use "libra pull" if you want to integrate the remote branch with yours`，并与后续区块以空行分隔。计数无法计算时（任一侧历史中有提交读不到），status 仍然成功：短格式不带括号，porcelain v2 省略 `# branch.ab`，长格式不输出 tracking 句子，JSON 的 `ahead`/`behind` 为 `null`，并发出 `cannot count commits ahead/behind '<upstream>'` warning（code `upstream_counts_unavailable`，source `metadata`；shallow 边界列表格式错误或读不到时同样如此，而 Git 会直接退出）。unborn 分支同样省略计数，但不发 warning。
 
 ```bash
 libra status --short --branch --no-ahead-behind
@@ -477,7 +477,7 @@ Git 的 porcelain v1 不包含 upstream tracking 信息；porcelain v2 会添加
 | 列显示 | `git status --column` | N/A | `libra status --column`（`--no-column` 撤销） |
 | Ahead/behind 显示 | `git status -sb`（仅文本） | N/A | 人类 + JSON 中结构化 `upstream` 对象 |
 | 查找 renames | `git status -M` | 自动 | `-M[<n>]` / `--find-renames` / `--renames` |
-| 忽略 submodules | `git status --ignore-submodules` | N/A | N/A（无 submodules） |
+| 忽略 submodules | `git status --ignore-submodules` | N/A | `--ignore-submodules[=<when>]`（`none`、`untracked`、`dirty`、`all`） |
 | 结构化 JSON 输出 | N/A | N/A | `--json` / `--machine` |
 | 错误提示 | 最少 | 最少 | 每种错误类型都有可操作提示 |
 
@@ -520,3 +520,20 @@ Git 的 porcelain v1 不包含 upstream tracking 信息；porcelain v2 会添加
 
 
 > 支持 `--separate-git-dir` 指针布局：当 `<worktree>/.libra` 是指向 `<dir>` 的 `gitdir:` 指针文件（由 `libra clone --separate-git-dir` 创建）时，本命令会解析真实元数据目录并读取 `<dir>/libra.db` 与 `<dir>/objects`，而不是 `<worktree>/.libra`。
+
+已跟踪路径的任一前导分量为符号链接时，该路径按工作区已删除处理，绝不沿链接遍历；因此循环链接或指向仓库外的链接不会令 `status` 失败或被误判为未变更。
+
+`-v`/`--verbose` 在长格式后追加已暂存（HEAD↔index）unified diff；`-vv` 再追加未暂存（index↔worktree）diff，使用 Git 的 `c/`、`i/`、`w/` 前缀。
+## Wave AE 补充说明（`GIC-11`）
+
+- 对齐 `-v`（已暂存 `c/`/`i/` 差异）与 `-vv`（已暂存 `c/`/`i/` + 未暂存 `i/`/`w/` 差异）前缀与格式，完成 `GII-10` 验收闭环（`#834`）。
+
+## Wave AG 补充说明（`GIC-04`）
+
+- **参数与解析对齐（`GIC-04` / `#638`）**：支持 `-M=<score>`（含非 UTF-8 `OsStr` argv）、对齐 Git 的仅紧贴 `-u[<mode>]` 语义（`TC-3614`），并新增 `--ignore-submodules[=<when>]`。
+- **Porcelain v2 头部与冲突状态（`TC-2734`、`TC-2773`、`TC-2804`）**：按 `# branch.oid` 在前、`# branch.head` 在后的顺序输出，准确格式化 `# branch.ab +0 -0` / `+? -?` 与 `[different]`，将未合并冲突路径排除出 `staged.deleted`，并在 revert 冲突期间输出 `You are currently reverting commit <short-oid>.` 提示。
+
+## Wave AH 补充说明（`GIC-02`、`GIC-14`、`GIC-17`）
+
+- **`status.displayCommentPrefix`（`GIC-02` / `#557`）**：支持级联 `status.displayCommentPrefix`（`TC-2812`/`TC-2813`）。
+- **全局 `--bare` 与 `--work-tree`/`GIT_WORK_TREE` 优先级（`GIC-14`、`GIC-17`）**：无显式工作树时拒绝全局 `--bare`，显式 `--work-tree` 或非空 `GIT_WORK_TREE` 按 Git `setup.c` 优先级覆盖 `core.bare=true` 与全局 `--bare`。

@@ -37,8 +37,11 @@ fn otlp_feature_stays_out_of_default() {
 
 #[test]
 fn otlp_use_sites_stay_cfg_gated() {
-    let utils_mod = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/utils/mod.rs"))
-        .expect("read utils/mod.rs");
+    let utils_mod = fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/crates/libra-core/src/utils/mod.rs"
+    ))
+    .expect("read utils/mod.rs");
     assert!(
         utils_mod.contains("#[cfg(feature = \"otlp\")]\npub mod telemetry;"),
         "the telemetry module must stay feature-gated"

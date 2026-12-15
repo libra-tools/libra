@@ -7,7 +7,7 @@ mod shallow_response_validation;
 use std::{
     collections::{BTreeSet, HashSet},
     fs,
-    io::{self, Error as IoError, Read, Seek, SeekFrom, Write},
+    io::{self, BufReader, BufWriter, Error as IoError, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime},
@@ -19,6 +19,7 @@ use git_internal::{
     errors::GitError,
     hash::{HashKind, ObjectHash, set_hash_kind},
     internal::object::commit::Commit,
+    utils::HashAlgorithm,
 };
 use indicatif::ProgressBar;
 use sea_orm::{
@@ -30,13 +31,7 @@ use tokio_util::io::StreamReader;
 use url::Url;
 
 use crate::{
-    command::{
-        index_pack_support::ReceivedObjects,
-        index_pack_v1, index_pack_v2, load_object,
-        remote::{
-            RemotePruneEntry, classify_stale_tracking_branches, remote_advertised_branch_names,
-        },
-    },
+    command::{index_pack_support::ReceivedObjects, index_pack_v1, index_pack_v2, load_object},
     git_protocol::{
         PKT_LINE_PROTOCOL_ERROR_PREFIX, PktLineError,
         ServiceType::{self, UploadPack},
@@ -86,6 +81,147 @@ EXAMPLES:
     libra fetch origin --notes             Also fetch the file-dependency graph (local Libra source)
     libra --json fetch origin              Structured JSON output for agents";
 
+/// Config key controlling OpenSSH `StrictHostKeyChecking` policy (ADR-SHK-02).
+pub(crate) const SSH_STRICT_HOST_KEY_CHECKING_KEY: &str = "ssh.strictHostKeyChecking";
+
+/// Scope/source where `ssh.strictHostKeyChecking` was resolved or failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SshPolicyScope {
+    Env,
+    CliOverride,
+    Local,
+    Global,
+    System,
+}
+
+impl SshPolicyScope {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Env => "environment variable LIBRA_SSH_STRICT_HOST_KEY_CHECKING",
+            Self::CliOverride => "command-line (-c) config override",
+            Self::Local => "local repository config",
+            Self::Global => "global config",
+            Self::System => "system config",
+        }
+    }
+
+    pub(crate) fn repair_hint(self, is_read_error: bool) -> &'static str {
+        match (self, is_read_error) {
+            (Self::Env, _) => {
+                "unset LIBRA_SSH_STRICT_HOST_KEY_CHECKING or set it to 'ask', 'yes', 'accept-new', or 'no'"
+            }
+            (Self::CliOverride, _) => {
+                "pass '-c ssh.strictHostKeyChecking=<ask|yes|accept-new|no>' with a valid policy value"
+            }
+            (Self::Local, true) => {
+                "inspect permissions and integrity of the local repository config store for ssh.strictHostKeyChecking"
+            }
+            (Self::Local, false) => {
+                "run 'libra config set --local ssh.strictHostKeyChecking <ask|yes|accept-new|no>' or unset it"
+            }
+            (Self::Global, true) => {
+                "inspect permissions and integrity of the global config store (or LIBRA_CONFIG_GLOBAL_DB) for ssh.strictHostKeyChecking"
+            }
+            (Self::Global, false) => {
+                "run 'libra config set --global ssh.strictHostKeyChecking <ask|yes|accept-new|no>' or unset it"
+            }
+            (Self::System, true) => {
+                "inspect permissions and integrity of the system config store (or LIBRA_CONFIG_SYSTEM_DB) for ssh.strictHostKeyChecking"
+            }
+            (Self::System, false) => {
+                "fix or unset ssh.strictHostKeyChecking in system config ('libra config set --system ssh.strictHostKeyChecking <ask|yes|accept-new|no>')"
+            }
+        }
+    }
+}
+
+/// Typed fail-closed error for `ssh.strictHostKeyChecking` resolution (ADR-SHK-02, SHK-04).
+///
+/// Deliberately omits raw config values, secrets, and raw private filesystem
+/// paths while preserving the config key, identifiable scope/source, and an
+/// actionable check/repair hint.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SshHostKeyPolicyError {
+    #[error(
+        "failed to read 'ssh.strictHostKeyChecking' from {scope}; {hint}",
+        scope = .scope.label(),
+        hint = .scope.repair_hint(true)
+    )]
+    ReadFailed { scope: SshPolicyScope },
+    #[error(
+        "invalid value for 'ssh.strictHostKeyChecking' in {scope} (expected 'ask', 'yes', 'accept-new', or 'no'); {hint}",
+        scope = .scope.label(),
+        hint = .scope.repair_hint(false)
+    )]
+    InvalidValue { scope: SshPolicyScope },
+}
+
+impl SshHostKeyPolicyError {
+    pub(crate) fn key(&self) -> &'static str {
+        SSH_STRICT_HOST_KEY_CHECKING_KEY
+    }
+
+    pub(crate) fn hint(&self) -> &'static str {
+        match self {
+            Self::ReadFailed { scope } => scope.repair_hint(true),
+            Self::InvalidValue { scope } => scope.repair_hint(false),
+        }
+    }
+
+    pub(crate) fn to_cli_error(&self) -> CliError {
+        match self {
+            Self::ReadFailed { .. } => CliError::fatal(self.to_string())
+                .with_stable_code(StableErrorCode::IoReadFailed)
+                .with_hint(self.hint()),
+            Self::InvalidValue { .. } => CliError::fatal(self.to_string())
+                .with_stable_code(StableErrorCode::CliInvalidArguments)
+                .with_hint(self.hint()),
+        }
+    }
+}
+
+/// Typed error returned when initializing a [`RemoteClient`] from a remote spec
+/// so callers preserve SSH host-key policy configuration errors instead of
+/// misclassifying them as malformed remote URLs (ADR-SHK-02, SHK-04).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub(crate) enum RemoteClientInitError {
+    #[error("{0}")]
+    SshHostKeyPolicy(#[from] SshHostKeyPolicyError),
+    #[error("{0}")]
+    InvalidSpec(String),
+}
+
+/// Shared mapping from `FetchError::ConfigRead` to `CliError`, preserving
+/// typed `ssh.strictHostKeyChecking` read/invalid-value classification and hint
+/// across `fetch` and `clone`.
+pub(crate) fn map_fetch_config_read_error(key: &str, message: &str, rendered: String) -> CliError {
+    if key == SSH_STRICT_HOST_KEY_CHECKING_KEY {
+        let is_invalid = message.starts_with("invalid value for 'ssh.strictHostKeyChecking'");
+        let code = if is_invalid {
+            StableErrorCode::CliInvalidArguments
+        } else {
+            StableErrorCode::IoReadFailed
+        };
+        let hint = if message.contains("LIBRA_SSH_STRICT_HOST_KEY_CHECKING") {
+            SshPolicyScope::Env.repair_hint(!is_invalid)
+        } else if message.contains("command-line (-c)") {
+            SshPolicyScope::CliOverride.repair_hint(!is_invalid)
+        } else if message.contains("local repository config") {
+            SshPolicyScope::Local.repair_hint(!is_invalid)
+        } else if message.contains("global config") {
+            SshPolicyScope::Global.repair_hint(!is_invalid)
+        } else if message.contains("system config") {
+            SshPolicyScope::System.repair_hint(!is_invalid)
+        } else {
+            "inspect or fix ssh.strictHostKeyChecking in your Libra configuration"
+        };
+        return CliError::fatal(message.to_string())
+            .with_stable_code(code)
+            .with_hint(hint);
+    }
+    CliError::fatal(rendered).with_stable_code(StableErrorCode::IoReadFailed)
+}
+
 pub(crate) enum RemoteClient {
     Http(HttpsClient),
     Local(LocalClient),
@@ -107,11 +243,34 @@ impl RemoteClient {
         spec: &str,
         remote: Option<&str>,
         host_key_confirmation: Option<HostKeyConfirmation>,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, RemoteClientInitError> {
+        // ADR-I1048-01: intercept `ext::` before `is_ssh_spec` so denied or
+        // external specs never fall through to SCP-style SSH (`host=ext`).
+        if crate::internal::protocol::allow_policy::is_ext_spec(spec) {
+            let local_target = if util::try_get_storage_path(None).is_ok() {
+                crate::internal::config::LocalIdentityTarget::CurrentRepo
+            } else {
+                crate::internal::config::LocalIdentityTarget::None
+            };
+            match crate::internal::protocol::allow_policy::evaluate_ext_policy(local_target).await {
+                Ok(crate::internal::protocol::allow_policy::ProtocolPolicyDecision::Deny) => {
+                    return Err(RemoteClientInitError::InvalidSpec(
+                        "transport 'ext' not allowed".to_string(),
+                    ));
+                }
+                Ok(crate::internal::protocol::allow_policy::ProtocolPolicyDecision::Allow) => {
+                    let client = SshClient::from_ext_spec(spec)
+                        .map_err(RemoteClientInitError::InvalidSpec)?;
+                    return Ok(Self::Ssh(client));
+                }
+                Err(err) => return Err(RemoteClientInitError::InvalidSpec(err.to_string())),
+            }
+        }
+
         // Check for SSH-style URLs first (before Url::parse which doesn't handle SCP-style)
         if is_ssh_spec(spec) {
             let client = configure_ssh_client(
-                SshClient::from_ssh_spec(spec)?,
+                SshClient::from_ssh_spec(spec).map_err(RemoteClientInitError::InvalidSpec)?,
                 remote,
                 host_key_confirmation,
             )
@@ -122,33 +281,43 @@ impl RemoteClient {
         if let Ok(mut url) = Url::parse(spec) {
             // Convert Windows path like "D:\test\1" to "file:///d:/test/1"
             if url.scheme().len() == 1 {
-                url = Url::parse(&format!("file:///{}:{}", url.scheme(), url.path()))
-                    .map_err(|_| format!("invalid Windows file url: {spec}"))?;
+                url = Url::parse(&format!("file:///{}:{}", url.scheme(), url.path())).map_err(
+                    |_| {
+                        RemoteClientInitError::InvalidSpec(format!(
+                            "invalid Windows file url: {spec}"
+                        ))
+                    },
+                )?;
             }
             match url.scheme() {
                 "http" | "https" => Ok(Self::Http(HttpsClient::from_url(&url))),
                 "file" => {
-                    let path = url
-                        .to_file_path()
-                        .map_err(|_| format!("invalid file url: {spec}"))?;
-                    local_or_bundle_client(path, spec)
+                    let path = url.to_file_path().map_err(|_| {
+                        RemoteClientInitError::InvalidSpec(format!("invalid file url: {spec}"))
+                    })?;
+                    local_or_bundle_client(path, spec).map_err(RemoteClientInitError::InvalidSpec)
                 }
                 "git" => {
                     if url.host_str().is_none() {
-                        return Err(format!("invalid git url '{spec}': missing host"));
+                        return Err(RemoteClientInitError::InvalidSpec(format!(
+                            "invalid git url '{spec}': missing host"
+                        )));
                     }
                     Ok(Self::Git(GitClient::from_url(&url)))
                 }
                 "ssh" => {
                     let client = configure_ssh_client(
-                        SshClient::from_ssh_spec(spec)?,
+                        SshClient::from_ssh_spec(spec)
+                            .map_err(RemoteClientInitError::InvalidSpec)?,
                         remote,
                         host_key_confirmation,
                     )
                     .await?;
                     Ok(Self::Ssh(client))
                 }
-                other => Err(format!("unsupported remote scheme '{other}'")),
+                other => Err(RemoteClientInitError::InvalidSpec(format!(
+                    "unsupported remote scheme '{other}'"
+                ))),
             }
         } else {
             let normalized = spec.trim_end_matches('/');
@@ -158,6 +327,7 @@ impl RemoteClient {
                 normalized
             };
             local_or_bundle_client(PathBuf::from(normalized), spec)
+                .map_err(RemoteClientInitError::InvalidSpec)
         }
     }
 }
@@ -199,6 +369,14 @@ fn local_or_bundle_client(path: PathBuf, spec: &str) -> Result<RemoteClient, Str
 }
 
 impl RemoteClient {
+    pub(crate) fn with_upload_pack(self, upload_pack: Option<String>) -> Self {
+        match self {
+            Self::Local(client) => Self::Local(client.with_upload_pack(upload_pack)),
+            Self::Ssh(client) => Self::Ssh(client.with_upload_pack(upload_pack)),
+            other => other,
+        }
+    }
+
     pub(crate) fn with_network_timeouts(
         self,
         connect_timeout: Duration,
@@ -270,6 +448,17 @@ impl RemoteClient {
         }
     }
 
+    /// Negotiate the protocol v2 `bundle-uri` command on remotes that support it
+    /// (`CFP-01` / `DEFER-CLN-06`).
+    pub(crate) async fn fetch_bundle_uri_list(&self) -> Result<Vec<(String, String)>, GitError> {
+        match self {
+            RemoteClient::Http(client) => client.fetch_bundle_uri_list().await,
+            _ => Err(GitError::NetworkError(
+                "protocol v2 bundle-uri command requires an HTTP(S) remote".to_string(),
+            )),
+        }
+    }
+
     /// Send a caller-built upload-pack request (HTTP or SSH only).
     pub(crate) async fn upload_pack_raw(&self, body: bytes::Bytes) -> Result<FetchStream, IoError> {
         match self {
@@ -288,16 +477,18 @@ impl RemoteClient {
         want: &[String],
         shallow: &[String],
         depth: Option<usize>,
+        unshallow: bool,
         advertised_capabilities: &[String],
         expected_shallow_boundaries: &[String],
         version: ProtocolVersion,
         hash_kind: HashKind,
         filter: Option<ObjectFilter>,
     ) -> Result<FetchStream, IoError> {
+        let filter_spec = filter.as_ref().map(ObjectFilter::config_value);
         match self {
             RemoteClient::Http(client) => {
                 client
-                    .fetch_objects_with_capabilities(
+                    .fetch_objects_with_capabilities_and_filter(
                         have,
                         want,
                         shallow,
@@ -305,33 +496,36 @@ impl RemoteClient {
                         advertised_capabilities,
                         version,
                         hash_kind,
+                        filter_spec.as_deref(),
                     )
                     .await
             }
             RemoteClient::Local(client) => {
                 client
-                    .fetch_objects(have, want, shallow, depth, filter)
+                    .fetch_objects_with_unshallow(have, want, shallow, depth, unshallow, filter)
                     .await
             }
             RemoteClient::Git(client) => {
                 client
-                    .fetch_objects_with_expected_shallow_boundaries(
+                    .fetch_objects_with_expected_shallow_boundaries_and_filter(
                         have,
                         want,
                         shallow,
                         depth,
                         Some(expected_shallow_boundaries),
+                        filter_spec.as_deref(),
                     )
                     .await
             }
             RemoteClient::Ssh(client) => {
                 client
-                    .fetch_objects_with_expected_shallow_boundaries(
+                    .fetch_objects_with_expected_shallow_boundaries_and_filter(
                         have,
                         want,
                         shallow,
                         depth,
                         Some(expected_shallow_boundaries),
+                        filter_spec.as_deref(),
                     )
                     .await
             }
@@ -346,12 +540,14 @@ async fn configure_ssh_client(
     mut client: SshClient,
     remote: Option<&str>,
     host_key_confirmation: Option<HostKeyConfirmation>,
-) -> Result<SshClient, String> {
+) -> Result<SshClient, RemoteClientInitError> {
     if let Err(error) = cleanup_expired_vault_ssh_temp_files() {
         tracing::warn!("failed to clean up expired SSH key temp files: {error}");
     }
-    if let Some(mode) = load_ssh_host_key_checking_mode().await {
-        client = client.with_strict_host_key_checking(mode)?;
+    if let Some(mode) = load_ssh_host_key_checking_mode().await? {
+        client = client
+            .with_strict_host_key_checking(mode)
+            .map_err(RemoteClientInitError::InvalidSpec)?;
     }
     if let Some(confirmation) = host_key_confirmation {
         client = client.with_host_key_confirmation(confirmation);
@@ -361,7 +557,10 @@ async fn configure_ssh_client(
     // 1. vault.ssh.<remote>.privkey (vault-encrypted, decrypted to temp file)
     // 2. Legacy filesystem path ~/.libra/ssh-keys/<repo-id>/id_ed25519
     // 3. No explicit key (fall back to system default SSH agent/keys)
-    if let Some(key_file) = try_load_vault_ssh_key_for_remote(remote).await? {
+    if let Some(key_file) = try_load_vault_ssh_key_for_remote(remote)
+        .await
+        .map_err(RemoteClientInitError::InvalidSpec)?
+    {
         client = client.with_temp_key_file(key_file);
     } else if let Some(key_path) = try_load_legacy_ssh_key_path().await {
         client = client.with_key_path(key_path);
@@ -586,45 +785,239 @@ async fn try_load_legacy_ssh_key_path() -> Option<String> {
     }
 }
 
-/// Load host key checking mode from env/config for SSH transport.
+fn normalize_ssh_policy_mode(mode: &str) -> Option<&'static str> {
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "ask" => Some("ask"),
+        "yes" => Some("yes"),
+        "accept-new" => Some("accept-new"),
+        "no" => Some("no"),
+        _ => None,
+    }
+}
+
+fn resolve_global_config_path_strict() -> Result<Option<PathBuf>, SshHostKeyPolicyError> {
+    if let Some(raw) = std::env::var_os("LIBRA_CONFIG_GLOBAL_DB")
+        && !raw.is_empty()
+    {
+        return Ok(Some(PathBuf::from(raw)));
+    }
+    let Some(dir) = crate::internal::config::global_config_dir() else {
+        return Ok(None);
+    };
+    let new_path = dir.join("config.db");
+    match new_path.try_exists() {
+        Ok(true) => Ok(Some(new_path)),
+        Ok(false) => {
+            let Some(legacy_path) = crate::internal::config::legacy_global_config_path() else {
+                return Ok(Some(new_path));
+            };
+            match legacy_path.try_exists() {
+                Ok(true) => Ok(Some(legacy_path)),
+                Ok(false) => Ok(Some(new_path)),
+                Err(_) => Err(SshHostKeyPolicyError::ReadFailed {
+                    scope: SshPolicyScope::Global,
+                }),
+            }
+        }
+        Err(_) => Err(SshHostKeyPolicyError::ReadFailed {
+            scope: SshPolicyScope::Global,
+        }),
+    }
+}
+
+fn resolve_system_config_path_strict() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("LIBRA_CONFIG_SYSTEM_DB") {
+        return Some(PathBuf::from(path));
+    }
+    Some(PathBuf::from("/etc/libra/config.db"))
+}
+
+/// Fail-closed cascade resolver for `ssh.strictHostKeyChecking` taking explicit
+/// environment input and database sources (ADR-SHK-02, SHK-04).
 ///
-/// Precedence (ADR-HKT-02), highest first:
-///
+/// Precedence (highest first):
 /// 1. non-empty `LIBRA_SSH_STRICT_HOST_KEY_CHECKING`
-/// 2. local (if a current repository exists) `ssh.strictHostKeyChecking`
-/// 3. global
-/// 4. system
+/// 2. `-c` command-line override
+/// 3. local repository config (if in a repository)
+/// 4. global config
+/// 5. system config
+/// 6. unset -> `Ok(None)` (`SshClient` default `ask`)
 ///
-/// Unset -> `SshClient` default (`ask`).
-///
-/// The strict local -> global -> system cascade lets a first `clone` outside
-/// any repository read an explicit global/system policy (HKT-01). When unset
-/// or empty, the `SshClient` default (`ask`) applies: no `StrictHostKeyChecking`
-/// option is passed to `ssh`, so the user's `~/.ssh/config` governs the policy.
-/// BatchMode is always enabled, so interactive trust and passphrase prompts run
-/// separately. Supported values: `ask`, `yes`, `accept-new`, `no`.
-async fn load_ssh_host_key_checking_mode() -> Option<String> {
-    if let Ok(raw) = std::env::var("LIBRA_SSH_STRICT_HOST_KEY_CHECKING") {
+/// Both config read failures and invalid policy values fail closed with a typed
+/// [`SshHostKeyPolicyError`] naming `ssh.strictHostKeyChecking`, the failing
+/// scope/source, and an actionable hint; neither falls back to `ask`.
+async fn load_ssh_host_key_checking_mode_from_sources(
+    env_value: Option<&str>,
+    sources: crate::internal::config::ProtocolPolicyConfigSources<'_>,
+) -> Result<Option<String>, SshHostKeyPolicyError> {
+    use crate::internal::config::{
+        LocalIdentityTarget, ProtocolPolicyConfigSources, current_cli_config_override_last,
+        read_protocol_policy_config_value_strict_from_sources,
+    };
+
+    if let Some(raw) = env_value {
         let mode = raw.trim();
         if !mode.is_empty() {
-            return Some(mode.to_string());
+            let normalized =
+                normalize_ssh_policy_mode(mode).ok_or(SshHostKeyPolicyError::InvalidValue {
+                    scope: SshPolicyScope::Env,
+                })?;
+            return Ok(Some(normalized.to_string()));
         }
     }
 
-    use crate::internal::config::{LocalIdentityTarget, read_cascaded_config_value_strict};
-    match read_cascaded_config_value_strict(
-        LocalIdentityTarget::CurrentRepo,
-        "ssh.strictHostKeyChecking",
-    )
-    .await
-    {
-        Ok(Some(value)) if !value.trim().is_empty() => Some(value),
-        Ok(_) => None,
-        Err(error) => {
-            tracing::debug!("skipping ssh.strictHostKeyChecking resolution: {error}");
-            None
+    if let Some(entry) = current_cli_config_override_last(SSH_STRICT_HOST_KEY_CHECKING_KEY) {
+        let normalized =
+            normalize_ssh_policy_mode(&entry.value).ok_or(SshHostKeyPolicyError::InvalidValue {
+                scope: SshPolicyScope::CliOverride,
+            })?;
+        return Ok(Some(normalized.to_string()));
+    }
+
+    if !matches!(sources.local, LocalIdentityTarget::None) {
+        let local_sources = ProtocolPolicyConfigSources {
+            local: sources.local,
+            global: None,
+            system: None,
+        };
+        match read_protocol_policy_config_value_strict_from_sources(
+            local_sources,
+            SSH_STRICT_HOST_KEY_CHECKING_KEY,
+        )
+        .await
+        {
+            Ok(Some(raw)) => {
+                let normalized =
+                    normalize_ssh_policy_mode(&raw).ok_or(SshHostKeyPolicyError::InvalidValue {
+                        scope: SshPolicyScope::Local,
+                    })?;
+                return Ok(Some(normalized.to_string()));
+            }
+            Ok(None) => {}
+            Err(error) => {
+                tracing::debug!(
+                    "fail-closed ssh.strictHostKeyChecking read error in local scope: {error:#}"
+                );
+                return Err(SshHostKeyPolicyError::ReadFailed {
+                    scope: SshPolicyScope::Local,
+                });
+            }
         }
     }
+
+    if let Some(global) = sources.global {
+        let global_sources = ProtocolPolicyConfigSources {
+            local: LocalIdentityTarget::None,
+            global: Some(global),
+            system: None,
+        };
+        match read_protocol_policy_config_value_strict_from_sources(
+            global_sources,
+            SSH_STRICT_HOST_KEY_CHECKING_KEY,
+        )
+        .await
+        {
+            Ok(Some(raw)) => {
+                let normalized =
+                    normalize_ssh_policy_mode(&raw).ok_or(SshHostKeyPolicyError::InvalidValue {
+                        scope: SshPolicyScope::Global,
+                    })?;
+                return Ok(Some(normalized.to_string()));
+            }
+            Ok(None) => {}
+            Err(error) => {
+                tracing::debug!(
+                    "fail-closed ssh.strictHostKeyChecking read error in global scope: {error:#}"
+                );
+                return Err(SshHostKeyPolicyError::ReadFailed {
+                    scope: SshPolicyScope::Global,
+                });
+            }
+        }
+    }
+
+    if let Some(system) = sources.system {
+        let system_sources = ProtocolPolicyConfigSources {
+            local: LocalIdentityTarget::None,
+            global: None,
+            system: Some(system),
+        };
+        match read_protocol_policy_config_value_strict_from_sources(
+            system_sources,
+            SSH_STRICT_HOST_KEY_CHECKING_KEY,
+        )
+        .await
+        {
+            Ok(Some(raw)) => {
+                let normalized =
+                    normalize_ssh_policy_mode(&raw).ok_or(SshHostKeyPolicyError::InvalidValue {
+                        scope: SshPolicyScope::System,
+                    })?;
+                return Ok(Some(normalized.to_string()));
+            }
+            Ok(None) => {}
+            Err(error) => {
+                tracing::debug!(
+                    "fail-closed ssh.strictHostKeyChecking read error in system scope: {error:#}"
+                );
+                return Err(SshHostKeyPolicyError::ReadFailed {
+                    scope: SshPolicyScope::System,
+                });
+            }
+        }
+    }
+
+    Ok(None)
+}
+
+/// Load host key checking mode from env/config for SSH transport (ADR-HKT-02, ADR-SHK-02).
+async fn load_ssh_host_key_checking_mode() -> Result<Option<String>, SshHostKeyPolicyError> {
+    let env_raw = std::env::var("LIBRA_SSH_STRICT_HOST_KEY_CHECKING").ok();
+    // Short-circuit on non-empty env var before touching global/system paths.
+    if let Some(raw) = env_raw.as_deref()
+        && !raw.trim().is_empty()
+    {
+        let normalized =
+            normalize_ssh_policy_mode(raw).ok_or(SshHostKeyPolicyError::InvalidValue {
+                scope: SshPolicyScope::Env,
+            })?;
+        return Ok(Some(normalized.to_string()));
+    }
+
+    // Check CLI override and local repository scope before inspecting global/system paths,
+    // so a valid higher-precedence value shadows an unreadable lower scope.
+    use crate::internal::config::{
+        LocalIdentityTarget, ProtocolPolicyConfigSources, current_cli_config_override_last,
+    };
+    if let Some(entry) = current_cli_config_override_last(SSH_STRICT_HOST_KEY_CHECKING_KEY) {
+        let normalized =
+            normalize_ssh_policy_mode(&entry.value).ok_or(SshHostKeyPolicyError::InvalidValue {
+                scope: SshPolicyScope::CliOverride,
+            })?;
+        return Ok(Some(normalized.to_string()));
+    }
+
+    let local_only = ProtocolPolicyConfigSources {
+        local: LocalIdentityTarget::CurrentRepo,
+        global: None,
+        system: None,
+    };
+    if let Some(local_mode) = load_ssh_host_key_checking_mode_from_sources(None, local_only).await?
+    {
+        return Ok(Some(local_mode));
+    }
+
+    let global_path = resolve_global_config_path_strict()?;
+    let system_path = resolve_system_config_path_strict();
+    load_ssh_host_key_checking_mode_from_sources(
+        None,
+        ProtocolPolicyConfigSources {
+            local: LocalIdentityTarget::None,
+            global: global_path.as_deref(),
+            system: system_path.as_deref(),
+        },
+    )
+    .await
 }
 
 /// Default connect timeout for a network fetch (seconds).
@@ -864,6 +1257,13 @@ pub struct FetchArgs {
     /// `remote.<name>.fetchNotesDeps=true`.
     #[clap(long = "notes")]
     pub notes: bool,
+
+    /// Omit objects from the fetched pack according to a partial-clone filter
+    /// specification (for example `blob:none`, `blob:limit=<n>`, `tree:<depth>`,
+    /// `object:type=<type>`, `sparse:oid=<spec>`, or `combine:<f1>+<f2>`).
+    /// Can be repeated; repeated `--filter` flags combine cleanly.
+    #[clap(long = "filter", value_name = "spec", action = clap::ArgAction::Append)]
+    pub filter: Vec<String>,
 }
 
 /// How tags are handled for a fetch, resolved per-remote from CLI flags then
@@ -890,10 +1290,26 @@ pub struct FetchRefUpdate {
     pub forced: bool,
 }
 
+/// A ref update rejected during fetch (non-fast-forward update, checked-out
+/// branch destination without `--update-head-ok`, or conflicting tag without
+/// `--force`), retained so `--porcelain` emits `! <old> <new> <ref>` lines.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FetchRefRejection {
+    pub remote_ref: String,
+    pub old_oid: Option<String>,
+    pub new_oid: String,
+    pub reason: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct FetchRepositoryResult {
     pub remote: String,
     pub url: String,
+    /// Human-readable remote spelling for `From <remote>` and `FETCH_HEAD`
+    /// descriptions: preserves CLI spelling (e.g. `.` or `../repo2`) for
+    /// anonymous fetches and the redacted configured URL without `/.libra`.
+    #[serde(skip)]
+    display_remote: Option<String>,
     /// `.keep` sentinel pinning this fetch's pack until the caller records
     /// FETCH_HEAD (internal plumbing, never serialized). Release via
     /// [`FetchRepositoryResult::release_pack_pin`] AFTER the last root
@@ -906,6 +1322,10 @@ pub struct FetchRepositoryResult {
     #[serde(skip)]
     pack_keep_lock: Option<Arc<Mutex<Option<PackKeepLease>>>>,
     pub refs_updated: Vec<FetchRefUpdate>,
+    /// Ref updates refused during this fetch, surfaced by `--porcelain` as
+    /// `! <old-oid> <new-oid> <local-ref>` before returning the error.
+    #[serde(skip)]
+    pub rejected: Vec<FetchRefRejection>,
     pub objects_fetched: usize,
     /// Bytes received in the fetch pack stream (the `.pack` payload size). Zero
     /// when nothing was transferred (already up to date / nothing to fetch).
@@ -920,23 +1340,86 @@ pub struct FetchRepositoryResult {
     /// Git records these in FETCH_HEAD even when no local destination moved.
     #[serde(skip)]
     fetch_head_records: Vec<FetchHeadRecord>,
+    /// `(source_ref, destination_ref)` pairs for planned tracking updates
+    /// (`plan.update_tracking == true`), used by `pull -v` (`= [up to date]`)
+    /// and configured-remote branch resolution (`DEFER-PL-07`/`DEFER-PL-10`).
+    #[serde(skip)]
+    tracked_ref_mappings: Vec<(String, String)>,
 }
 
 impl FetchRepositoryResult {
     /// A result for a clone that borrowed every object from a `--reference`
     /// store instead of transferring anything.
     pub fn borrowed(remote: String, url: String) -> Self {
+        let display_remote = Some(format_display_remote(&url));
         Self {
             remote,
             url,
+            display_remote,
             pack_keep_sentinel: None,
             pack_keep_lock: None,
             refs_updated: Vec::new(),
+            rejected: Vec::new(),
             objects_fetched: 0,
             bytes_received: 0,
             pruned: Vec::new(),
             fetch_head_records: Vec::new(),
+            tracked_ref_mappings: Vec::new(),
         }
+    }
+
+    fn display_remote(&self) -> &str {
+        self.display_remote.as_deref().unwrap_or(&self.url)
+    }
+
+    pub(crate) fn display_remote_name(&self) -> &str {
+        self.display_remote()
+    }
+
+    pub(crate) fn direct_fetch_head_lines(&self) -> Vec<String> {
+        self.fetch_head_records
+            .iter()
+            .filter(|record| !record.wrote_local_ref)
+            .map(format_fetch_head_plan_line)
+            .collect()
+    }
+
+    pub(crate) fn ref_update_lines(&self) -> Vec<String> {
+        self.refs_updated
+            .iter()
+            .map(format_fetch_ref_update_line)
+            .collect()
+    }
+
+    pub(crate) fn verbose_up_to_date_lines(&self) -> Vec<String> {
+        self.tracked_ref_mappings
+            .iter()
+            .filter(|(_, dst)| !self.refs_updated.iter().any(|u| u.remote_ref == *dst))
+            .map(|(src_ref, dst_ref)| {
+                let src = src_ref
+                    .strip_prefix("refs/heads/")
+                    .or_else(|| src_ref.strip_prefix("refs/tags/"))
+                    .unwrap_or(src_ref);
+                let dst = dst_ref
+                    .strip_prefix("refs/remotes/")
+                    .or_else(|| dst_ref.strip_prefix("refs/tags/"))
+                    .unwrap_or(dst_ref);
+                format!(" = {:<17} {:<10} -> {dst}", "[up to date]", src)
+            })
+            .collect()
+    }
+
+    pub(crate) fn resolved_tracking_target(&self, source_ref: &str) -> Option<String> {
+        self.tracked_ref_mappings
+            .iter()
+            .find(|(src, _)| src == source_ref)
+            .map(|(_, dst)| dst.clone())
+    }
+
+    pub(crate) fn first_tracked_destination(&self) -> Option<&str> {
+        self.tracked_ref_mappings
+            .first()
+            .map(|(_, dst)| dst.as_str())
     }
 
     /// Release the fetch pack's `.keep` pin — call ONLY after the caller has
@@ -965,6 +1448,18 @@ impl FetchRepositoryResult {
 struct FetchHeadRecord {
     oid: String,
     source_ref: String,
+    merge_candidate: bool,
+    /// True when this record updates a local ref destination (configured
+    /// tracking ref or explicit `<src>:<dst>` refspec); false when its primary
+    /// target is `FETCH_HEAD` (anonymous fetch, `--refmap=`, unmapped refspec,
+    /// or CLI refspec without an explicit `:dst`).
+    wrote_local_ref: bool,
+}
+
+struct FetchRunOutcome {
+    output: FetchOutput,
+    has_succeeded_remote: bool,
+    first_failure: Option<CliError>,
 }
 
 /// A remote-tracking ref removed (or, in `--dry-run`, slated for removal) by
@@ -991,10 +1486,14 @@ pub struct FetchOutput {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct FetchRefspec {
     source: String,
-    destination: String,
+    /// Explicit destination ref (`Some(...)` when `<src>:<dst>` was supplied),
+    /// or `None` when the refspec omitted `:dst` so the destination is derived
+    /// after source resolution (configured refmap / default tracking ref /
+    /// `FETCH_HEAD`-only for tags and non-branch refs).
+    destination: Option<String>,
     force: bool,
     /// The user wrote a short source name (no `refs/` prefix); resolve it as
-    /// branch, then tag, then advertised full OID (ADR-I997-01).
+    /// branch, then tag, then `refs/<name>`, then advertised full OID (ADR-I997-01).
     source_was_short: bool,
     /// The user wrote a short destination (`heads/`, `tags/`, `remotes/`, or a
     /// bare name); a tag source maps a bare destination into `refs/tags/`.
@@ -1007,12 +1506,17 @@ struct FetchRefPlan {
     destination: String,
     force: bool,
     /// Extra objects to want alongside `reference` (e.g. the annotated tag
-    /// object when a tag source targets a branch destination).
+    /// object when a tag source targets a branch destination or `FETCH_HEAD`).
     extra_wants: Vec<String>,
     /// When false, objects and FETCH_HEAD still update, but no tracking ref is
     /// written. `git fetch <remote> <ref>` does this when the remote's
-    /// configured refspec does not map the requested ref (single-branch clone).
+    /// configured refspec does not map the requested ref (single-branch clone,
+    /// anonymous repo, or destination-less tag/non-branch refspec).
     update_tracking: bool,
+    /// True when this plan came from an explicit CLI `<src>:<dst>` refspec
+    /// (suppresses the redundant `-> FETCH_HEAD` stderr line while still
+    /// writing the mergeable `FETCH_HEAD` entry).
+    explicit_destination: bool,
 }
 
 /// Typed classification for [`FetchError::InvalidRemoteSpec`] so that callers
@@ -1101,11 +1605,42 @@ pub enum FetchError {
     /// AutoFollow could not tell whether a tag object is present.
     #[error("failed to read object storage while checking fetched tags: {message}")]
     TagObjectProbe { message: String },
-    /// Confirmed object-storage settings could not be completed.
-    ///
-    /// `variable` is the setting name. It is never a configured value.
-    #[error("failed to read object storage configuration for {variable}")]
-    StorageConfig { variable: &'static str },
+    /// Lazy promisor fetch could not verify whether a fetched object is present locally.
+    #[error("failed to verify lazy-fetched object '{oid}' from remote '{remote}': {source}")]
+    LazyObjectProbe {
+        remote: String,
+        oid: String,
+        source: GitError,
+    },
+    /// Confirmed object-storage settings could not be completed, or the
+    /// repository database remained busy past the storage wait budget.
+    #[error("{}", format_fetch_storage_error(failure))]
+    StorageConfig {
+        failure: crate::utils::client_storage::StorageConfigFailure,
+    },
+    /// Restoring prior local configuration after a failed partial-clone fetch failed.
+    #[error(
+        "{original}; additionally failed to roll back partial-clone configuration for remote '{remote}': {rollback_error}"
+    )]
+    PartialCloneRollbackFailed {
+        remote: String,
+        original: Box<FetchError>,
+        rollback_error: String,
+        written_keys: Vec<String>,
+    },
+}
+
+fn format_fetch_storage_error(
+    failure: &crate::utils::client_storage::StorageConfigFailure,
+) -> String {
+    if failure.is_repository_busy() {
+        failure.to_string()
+    } else {
+        format!(
+            "failed to read object storage configuration for {}",
+            failure.variable()
+        )
+    }
 }
 
 impl From<FetchError> for CliError {
@@ -1146,6 +1681,14 @@ impl From<FetchError> for CliError {
                     .with_stable_code(StableErrorCode::NetworkProtocol)
                     .with_hint("retry after the remote repository stops changing")
             }
+            FetchError::FetchObjects { source, .. }
+                if let Some(failure) =
+                    crate::internal::protocol::ssh_client::ssh_connection_failed(source) =>
+            {
+                CliError::fatal(failure.to_string())
+                    .with_stable_code(StableErrorCode::NetworkUnavailable)
+                    .with_hint(failure.hint())
+            }
             FetchError::FetchObjects { source, .. } if is_pkt_line_io_error(source) => {
                 CliError::fatal(error.to_string())
                     .with_stable_code(StableErrorCode::NetworkProtocol)
@@ -1179,7 +1722,10 @@ impl From<FetchError> for CliError {
                     "use '<src>:<dst>' with full refs, for example \
                      'refs/heads/main:refs/remotes/origin/main'",
                 ),
-            FetchError::ConfigRead { .. } | FetchError::StorageConfig { .. } => {
+            FetchError::ConfigRead { key, message } => {
+                map_fetch_config_read_error(key, message, error.to_string())
+            }
+            FetchError::StorageConfig { .. } => {
                 CliError::fatal(error.to_string()).with_stable_code(StableErrorCode::IoReadFailed)
             }
             FetchError::ObjectFormatMismatch { remote, local } => {
@@ -1227,8 +1773,43 @@ impl From<FetchError> for CliError {
             FetchError::TagObjectProbe { .. } => {
                 CliError::fatal(error.to_string()).with_stable_code(StableErrorCode::IoReadFailed)
             }
+            FetchError::LazyObjectProbe { source, .. } => {
+                map_lazy_object_probe_error(&error, source)
+            }
+            FetchError::PartialCloneRollbackFailed {
+                remote,
+                written_keys,
+                ..
+            } => map_partial_clone_rollback_error(&error, remote, written_keys),
         }
     }
+}
+
+pub(crate) fn map_lazy_object_probe_error(error: &FetchError, source: &GitError) -> CliError {
+    let code = match crate::utils::client_storage::ClientStorage::classify_read_failure(source) {
+        crate::utils::client_storage::ObjectReadFailure::Corrupt => StableErrorCode::RepoCorrupt,
+        _ => StableErrorCode::IoReadFailed,
+    };
+    CliError::fatal(error.to_string()).with_stable_code(code)
+}
+
+pub(crate) fn map_partial_clone_rollback_error(
+    error: &FetchError,
+    remote: &str,
+    written_keys: &[String],
+) -> CliError {
+    let keys_hint = if written_keys.is_empty() {
+        format!(
+            "core.repositoryformatversion, extensions.partialClone, remote.{remote}.promisor, remote.{remote}.partialclonefilter"
+        )
+    } else {
+        written_keys.join(", ")
+    };
+    CliError::fatal(error.to_string())
+        .with_stable_code(StableErrorCode::IoWriteFailed)
+        .with_hint(format!(
+            "inspect local config with 'libra config --list --local' and revert/unset [{keys_hint}] via 'libra config unset --local <key>', or retry 'libra fetch --filter=... {remote}' once storage is writable"
+        ))
 }
 
 /// Shared hint for ADR-B3-01 local Git sha256 reject (clone/fetch/pull).
@@ -1279,6 +1860,14 @@ fn map_fetch_discovery_error(message: String, source: &GitError) -> CliError {
             CliError::fatal(error.to_string())
                 .with_stable_code(StableErrorCode::AuthPermissionDenied)
                 .with_hint(crate::internal::protocol::ssh_client::SSH_PUBLIC_KEY_AUTHENTICATION_HINT)
+        }
+        GitError::IOError(error)
+            if let Some(failure) =
+                crate::internal::protocol::ssh_client::ssh_connection_failed(error) =>
+        {
+            CliError::fatal(failure.to_string())
+                .with_stable_code(StableErrorCode::NetworkUnavailable)
+                .with_hint(failure.hint())
         }
         GitError::IOError(error)
             if let Some(config_error) = error.get_ref().and_then(|inner| {
@@ -1345,69 +1934,87 @@ pub async fn execute(args: FetchArgs) {
 /// authentication/network/pack negotiation fails, object writes fail, or
 /// remote-tracking refs cannot be updated.
 pub async fn execute_safe(mut args: FetchArgs, output: &OutputConfig) -> CliResult<()> {
-    // `--porcelain` and `--json` are both machine formats; `--json` is a global
-    // flag so this exclusion is enforced here (usage error 129), not by clap.
-    if args.porcelain && output.is_json() {
-        return Err(
-            CliError::command_usage("--porcelain and --json are mutually exclusive")
-                .with_stable_code(StableErrorCode::CliInvalidArguments),
-        );
-    }
-    // `--refmap` overrides the mapping for a command-line refspec; without one
-    // it is meaningless (Git errors).
-    if args.refmap.is_some() && args.refspecs.is_empty() {
-        return Err(
-            CliError::command_usage("--refmap requires a command-line refspec")
-                .with_stable_code(StableErrorCode::CliInvalidArguments),
-        );
-    }
-    // Git's `all < 0` fallback: without `--all`/`--no-all` and without a
-    // repository argument, `fetch.all=true` behaves like `--all`; an explicit
-    // repository always overrides the configuration.
-    if !args.all && !args.no_all && args.repository.is_none() && configured_fetch_all().await? {
-        args.all = true;
-    }
-    args.no_all = false;
+    Box::pin(async move {
+        // `--porcelain` and `--json` are both machine formats; `--json` is a global
+        // flag so this exclusion is enforced here (usage error 129), not by clap.
+        if args.porcelain && output.is_json() {
+            return Err(
+                CliError::command_usage("--porcelain and --json are mutually exclusive")
+                    .with_stable_code(StableErrorCode::CliInvalidArguments),
+            );
+        }
+        // `--refmap` overrides the mapping for a command-line refspec; without one
+        // it is meaningless (Git errors).
+        if args.refmap.is_some() && args.refspecs.is_empty() {
+            return Err(
+                CliError::command_usage("--refmap requires a command-line refspec")
+                    .with_stable_code(StableErrorCode::CliInvalidArguments),
+            );
+        }
+        // Git's `all < 0` fallback: without `--all`/`--no-all` and without a
+        // repository argument, `fetch.all=true` behaves like `--all`; an explicit
+        // repository always overrides the configuration.
+        if !args.all && !args.no_all && args.repository.is_none() && configured_fetch_all().await? {
+            args.all = true;
+        }
+        args.no_all = false;
 
-    // Part C W1 (§C.4.2): `FETCH_HEAD` is now worktree-local (see
-    // `fetch_head_path`), and fetch's other writes — the shared object store and
-    // `refs/remotes/*` — are repository-scoped by design, so a standalone fetch
-    // no longer touches another worktree's state. The W0 linked-worktree guard
-    // is therefore lifted here. (Fetching INTO a local branch checked out in
-    // another worktree is still refused by `reject_checked_out_destination`, and
-    // `pull` remains guarded because its merge/rebase state is still shared.)
-    let porcelain = args.porcelain;
-    let dry_run = args.dry_run;
-    let append = args.append;
-    let no_write_fetch_head = args.no_write_fetch_head;
-    let cli_refspec_present = !args.refspecs.is_empty();
-    if args.multiple {
-        return run_multiple_remote_fetch(args, output).await;
-    }
-    if args.refspecs.len() > 1 {
-        return run_multi_refspec_fetch(args, output).await;
-    }
-    let result = run_fetch(args, output).await?;
-    // FETCH_HEAD records the fetched refs; `--dry-run` writes nothing.
-    if !dry_run && !no_write_fetch_head {
-        write_fetch_head(&result, append).map_err(CliError::from)?;
-    }
-    // FETCH_HEAD (the fetch's last root record) has landed — release each
-    // pack's `.keep` pin so a later repack may consolidate it.
-    for remote in &result.remotes {
-        remote.release_pack_pin();
-    }
-    if porcelain {
-        render_fetch_porcelain(&result, output)
-    } else {
-        render_fetch_output(
-            &result,
-            output,
-            dry_run,
-            !no_write_fetch_head,
-            cli_refspec_present,
-        )
-    }
+        let parsed_filter = ObjectFilter::parse_many(&args.filter).map_err(|err| {
+            CliError::command_usage(format!(
+                "invalid filter-spec '{}': {}",
+                err.filter, err.kind
+            ))
+            .with_stable_code(StableErrorCode::CliInvalidArguments)
+        })?;
+        if (args.all || args.multiple) && parsed_filter.is_some() {
+            return Err(CliError::fatal(if args.all {
+                "--filter cannot be combined with --all"
+            } else {
+                "--filter cannot be combined with --multiple"
+            })
+            .with_stable_code(StableErrorCode::CliInvalidArguments)
+            .with_exit_code(128));
+        }
+
+        // Part C W1 (§C.4.2): `FETCH_HEAD` is now worktree-local (see
+        // `fetch_head_path`), and fetch's other writes — the shared object store and
+        // `refs/remotes/*` — are repository-scoped by design, so a standalone fetch
+        // no longer touches another worktree's state. The W0 linked-worktree guard
+        // is therefore lifted here. (Fetching INTO a local branch checked out in
+        // another worktree is still refused by `reject_checked_out_destination`, and
+        // `pull` remains guarded because its merge/rebase state is still shared.)
+        let porcelain = args.porcelain;
+        let dry_run = args.dry_run;
+        let append = args.append;
+        let no_write_fetch_head = args.no_write_fetch_head;
+        if args.multiple {
+            return run_multiple_remote_fetch(args, output).await;
+        }
+        let outcome = run_fetch(args, output).await?;
+        let result = outcome.output;
+        // FETCH_HEAD records fetched refs for succeeding remotes; `--dry-run`,
+        // `--no-write-fetch-head`, and total failure leave `FETCH_HEAD` untouched.
+        if !dry_run && !no_write_fetch_head && outcome.has_succeeded_remote {
+            write_fetch_head(&result, append).map_err(CliError::from)?;
+        }
+        // Release each pack's `.keep` pin once roots have landed (or on failure) so
+        // a later repack can consolidate the pack.
+        for remote in &result.remotes {
+            remote.release_pack_pin();
+        }
+        if porcelain {
+            render_fetch_porcelain(&result, output)?;
+        } else if outcome.first_failure.is_none()
+            || (!output.is_json() && outcome.has_succeeded_remote)
+        {
+            render_fetch_output(&result, output, dry_run, !no_write_fetch_head)?;
+        }
+        if let Some(error) = outcome.first_failure {
+            return Err(error);
+        }
+        Ok(())
+    })
+    .await
 }
 
 /// Effective concurrency for `--jobs` (Libra runs the fetches serially, so this
@@ -1431,23 +2038,13 @@ fn effective_job_count(jobs: Option<&str>) -> CliResult<usize> {
     Ok(parsed as usize)
 }
 
-/// Append Git's `preparing to run up to <n> tasks` line when `GIT_TRACE` names
-/// an absolute file path and more than one remote is fetched.
+/// Emit Git's `preparing to run up to <n> tasks` trace line through the shared
+/// `LIBRA_TRACE`/`GIT_TRACE` sink when more than one remote is fetched.
 fn trace_parallel_fetch(tasks: usize) {
-    let Some(path) = std::env::var_os("GIT_TRACE").map(std::path::PathBuf::from) else {
-        return;
-    };
-    if !path.is_absolute() || tasks <= 1 {
+    if tasks <= 1 {
         return;
     }
-    if let Ok(mut file) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-    {
-        use std::io::Write as _;
-        let _ = writeln!(file, "preparing to run up to {tasks} tasks");
-    }
+    crate::utils::trace::emit_trace_message(&format!("preparing to run up to {tasks} tasks"));
 }
 
 /// `fetch --multiple one two`: every positional argument is a remote name.
@@ -1487,6 +2084,7 @@ async fn run_multiple_remote_fetch(args: FetchArgs, output: &OutputConfig) -> Cl
     let no_write_fetch_head = args.no_write_fetch_head;
     let porcelain = args.porcelain;
     let mut combined: Option<FetchOutput> = None;
+    let mut has_succeeded_remote = false;
     let mut first_failure: Option<CliError> = None;
     for remote in &remotes {
         let mut single = args.clone();
@@ -1495,13 +2093,39 @@ async fn run_multiple_remote_fetch(args: FetchArgs, output: &OutputConfig) -> Cl
         single.multiple = false;
         match run_fetch(single, output).await {
             Ok(partial) => {
-                combined = Some(match combined {
-                    None => partial,
-                    Some(mut accumulated) => {
-                        accumulated.remotes.extend(partial.remotes);
-                        accumulated
+                if partial.has_succeeded_remote {
+                    has_succeeded_remote = true;
+                }
+                if let Some(error) = partial.first_failure {
+                    eprintln!(
+                        "error: could not fetch '{remote}' (exit code: {})",
+                        error.exit_code()
+                    );
+                    if first_failure.is_none() {
+                        first_failure = Some(error);
                     }
-                });
+                    if porcelain {
+                        combined = Some(match combined {
+                            None => partial.output,
+                            Some(mut accumulated) => {
+                                accumulated.remotes.extend(partial.output.remotes);
+                                accumulated
+                            }
+                        });
+                    } else {
+                        for item in &partial.output.remotes {
+                            item.release_pack_pin();
+                        }
+                    }
+                } else {
+                    combined = Some(match combined {
+                        None => partial.output,
+                        Some(mut accumulated) => {
+                            accumulated.remotes.extend(partial.output.remotes);
+                            accumulated
+                        }
+                    });
+                }
             }
             Err(error) => {
                 // One failing remote must not abort the others (Git parity).
@@ -1525,7 +2149,7 @@ async fn run_multiple_remote_fetch(args: FetchArgs, output: &OutputConfig) -> Cl
     };
     result.refspec = None;
 
-    if !dry_run && !no_write_fetch_head {
+    if !dry_run && !no_write_fetch_head && has_succeeded_remote {
         write_fetch_head(&result, append).map_err(CliError::from)?;
     }
     for remote in &result.remotes {
@@ -1533,67 +2157,13 @@ async fn run_multiple_remote_fetch(args: FetchArgs, output: &OutputConfig) -> Cl
     }
     if porcelain {
         render_fetch_porcelain(&result, output)?;
-    } else {
-        render_fetch_output(&result, output, dry_run, !no_write_fetch_head, false)?;
+    } else if first_failure.is_none() || (!output.is_json() && has_succeeded_remote) {
+        render_fetch_output(&result, output, dry_run, !no_write_fetch_head)?;
     }
     if let Some(error) = first_failure {
         return Err(error);
     }
     Ok(())
-}
-
-/// Fetch several command-line refspecs in one invocation.
-///
-/// Every refspec is parsed before anything is fetched (an invalid one refuses
-/// the whole command with no write), each is then fetched through the ordinary
-/// single-refspec path, and `FETCH_HEAD` is recorded once in command-line order.
-async fn run_multi_refspec_fetch(args: FetchArgs, output: &OutputConfig) -> CliResult<()> {
-    let dry_run = args.dry_run;
-    let append = args.append;
-    let no_write_fetch_head = args.no_write_fetch_head;
-    let porcelain = args.porcelain;
-    let set_upstream = args.set_upstream;
-    let refspecs = args.refspecs.clone();
-
-    // Parse everything up front so a bad refspec cannot leave a partial fetch.
-    for spec in &refspecs {
-        parse_fetch_refspec(spec, "origin").map_err(CliError::from)?;
-    }
-    if set_upstream {
-        emit_warning("multiple branches detected, incompatible with --set-upstream");
-    }
-
-    let all_refspecs = refspecs.clone();
-    let mut combined: Option<FetchOutput> = None;
-    for spec in refspecs {
-        let mut single = args.clone();
-        single.refspecs = vec![spec];
-        // `--set-upstream` is handled above for the multi-refspec form.
-        single.set_upstream = false;
-        let partial = run_fetch(single, output).await?;
-        combined = Some(match combined {
-            None => partial,
-            Some(mut accumulated) => {
-                accumulated.remotes.extend(partial.remotes);
-                accumulated
-            }
-        });
-    }
-    let mut result = combined.ok_or_else(|| CliError::command_usage("no refspec to fetch"))?;
-    // The JSON `refspec` field carries every command-line refspec, in order.
-    result.refspec = Some(all_refspecs.join(" "));
-
-    if !dry_run && !no_write_fetch_head {
-        write_fetch_head(&result, append).map_err(CliError::from)?;
-    }
-    for remote in &result.remotes {
-        remote.release_pack_pin();
-    }
-    if porcelain {
-        render_fetch_porcelain(&result, output)
-    } else {
-        render_fetch_output(&result, output, dry_run, !no_write_fetch_head, true)
-    }
 }
 
 /// Render Git's `--porcelain` format: one `<flag> <old-oid> <new-oid>
@@ -1641,6 +2211,21 @@ fn format_fetch_porcelain(result: &FetchOutput) -> String {
             });
             let zero = "0".repeat(old_oid.len());
             lines.push(format!("- {old_oid} {zero} {}", entry.remote_ref));
+        }
+        // Rejected ref updates (non-fast-forward, checked-out local branch, or
+        // conflicting tag) use the `!` flag with `<old-oid> <new-oid> <ref>`.
+        for rejection in &remote.rejected {
+            let old_oid = rejection.old_oid.clone().unwrap_or_else(|| {
+                if !rejection.new_oid.is_empty() {
+                    "0".repeat(rejection.new_oid.len())
+                } else {
+                    ObjectHash::zero_str(git_internal::hash::get_hash_kind()).to_string()
+                }
+            });
+            lines.push(format!(
+                "! {old_oid} {} {}",
+                rejection.new_oid, rejection.remote_ref
+            ));
         }
     }
     lines.join("\n")
@@ -1718,7 +2303,7 @@ pub(crate) fn apply_no_progress(output: &OutputConfig, no_progress: bool) -> Opt
     }
 }
 
-async fn run_fetch(args: FetchArgs, output: &OutputConfig) -> CliResult<FetchOutput> {
+async fn run_fetch(args: FetchArgs, output: &OutputConfig) -> CliResult<FetchRunOutcome> {
     tracing::debug!("`fetch` args: {:?}", args);
 
     let FetchArgs {
@@ -1730,7 +2315,7 @@ async fn run_fetch(args: FetchArgs, output: &OutputConfig) -> CliResult<FetchOut
         no_write_fetch_head: _,
         append: _,
         verbose,
-        porcelain: _,
+        porcelain,
         no_porcelain: _,
         force,
         tags,
@@ -1738,7 +2323,7 @@ async fn run_fetch(args: FetchArgs, output: &OutputConfig) -> CliResult<FetchOut
         set_upstream,
         update_head_ok,
         refmap,
-        atomic: _,
+        atomic,
         prune_tags,
         negotiation_tip,
         unshallow,
@@ -1747,13 +2332,32 @@ async fn run_fetch(args: FetchArgs, output: &OutputConfig) -> CliResult<FetchOut
         prune,
         no_prune,
         notes,
-        multiple: _,
+        filter,
+        multiple,
         jobs: _,
         no_all: _,
         write_fetch_head: _,
     } = args;
-    // The multi-refspec caller runs this once per refspec.
-    let refspec = refspecs.first().cloned();
+    let object_filter = ObjectFilter::parse_many(&filter).map_err(|err| {
+        CliError::command_usage(format!(
+            "invalid filter-spec '{}': {}",
+            err.filter, err.kind
+        ))
+        .with_stable_code(StableErrorCode::CliInvalidArguments)
+    })?;
+    if (all || multiple) && object_filter.is_some() {
+        return Err(CliError::fatal(if all {
+            "--filter cannot be combined with --all"
+        } else {
+            "--filter cannot be combined with --multiple"
+        })
+        .with_stable_code(StableErrorCode::CliInvalidArguments)
+        .with_exit_code(128));
+    }
+    let is_multi_refspec = refspecs.len() > 1;
+    let refspec = (!is_multi_refspec)
+        .then(|| refspecs.first().cloned())
+        .flatten();
 
     // `--no-progress` forces progress reporting off (the "Receiving objects"
     // spinner and any NDJSON progress events), mirroring `git fetch
@@ -1787,10 +2391,20 @@ async fn run_fetch(args: FetchArgs, output: &OutputConfig) -> CliResult<FetchOut
     };
 
     if all {
-        let remotes = ConfigKv::all_remote_configs().await.map_err(|error| {
-            CliError::fatal(format!("failed to read remote configuration: {error}"))
-                .with_stable_code(StableErrorCode::IoReadFailed)
-        })?;
+        let all_remotes = retry_transient_busy_config_read("remote configuration", || {
+            ConfigKv::all_remote_configs()
+        })
+        .await?;
+
+        // Respect `remote.<name>.skipFetchAll` (BR-24 / #866): fail closed on
+        // invalid booleans/read errors before any network transfer, and skip
+        // remotes with `skipFetchAll = true`.
+        let mut remotes = Vec::with_capacity(all_remotes.len());
+        for remote in all_remotes {
+            if !configured_remote_skip_fetch_all(&remote.name).await? {
+                remotes.push(remote);
+            }
+        }
 
         // Fail closed BEFORE the first network fetch: resolve every remote's
         // effective prune mode up front so an invalid `fetch.prune` /
@@ -1804,6 +2418,7 @@ async fn run_fetch(args: FetchArgs, output: &OutputConfig) -> CliResult<FetchOut
         }
 
         let mut results = Vec::with_capacity(remotes.len());
+        let mut has_succeeded_remote = false;
         let mut first_failure: Option<CliError> = None;
         for (remote, prune) in remotes.into_iter().zip(prune_modes) {
             if verbose {
@@ -1814,10 +2429,11 @@ async fn run_fetch(args: FetchArgs, output: &OutputConfig) -> CliResult<FetchOut
                 );
             }
             let remote_name = remote.name.clone();
-            let fetched = fetch_repository_with_result_reusing(
+            let fetched = fetch_repository_with_result_reusing_with_rejections(
                 remote,
                 None,
                 false,
+                true,
                 depth,
                 dry_run,
                 tag_cli,
@@ -1831,12 +2447,35 @@ async fn run_fetch(args: FetchArgs, output: &OutputConfig) -> CliResult<FetchOut
                 &negotiation_tip,
                 unshallow,
                 &results,
+                object_filter.clone(),
                 None,
+                atomic,
+                porcelain,
+                !dry_run,
             )
             .await
             .map_err(CliError::from);
             match fetched {
-                Ok(fetched) => results.push(fetched),
+                Ok((fetched, None)) => {
+                    results.push(fetched);
+                    has_succeeded_remote = true;
+                }
+                Ok((mut rejected_partial, Some(rejection_err))) => {
+                    rejected_partial.fetch_head_records.clear();
+                    let error = CliError::from(rejection_err);
+                    eprintln!(
+                        "error: could not fetch '{remote_name}' (exit code: {})",
+                        error.exit_code()
+                    );
+                    if first_failure.is_none() {
+                        first_failure = Some(error);
+                    }
+                    if porcelain {
+                        results.push(rejected_partial);
+                    } else {
+                        rejected_partial.release_pack_pin();
+                    }
+                }
                 Err(error) => {
                     // Keep going: one unreachable remote must not hide the rest.
                     eprintln!(
@@ -1849,15 +2488,16 @@ async fn run_fetch(args: FetchArgs, output: &OutputConfig) -> CliResult<FetchOut
                 }
             }
         }
-        if let Some(error) = first_failure {
-            return Err(error);
-        }
 
-        return Ok(FetchOutput {
-            all: true,
-            requested_remote: None,
-            refspec: None,
-            remotes: results,
+        return Ok(FetchRunOutcome {
+            output: FetchOutput {
+                all: true,
+                requested_remote: None,
+                refspec: None,
+                remotes: results,
+            },
+            has_succeeded_remote,
+            first_failure,
         });
     }
 
@@ -1866,12 +2506,12 @@ async fn run_fetch(args: FetchArgs, output: &OutputConfig) -> CliResult<FetchOut
         // Git's `remotes_remote_for_branch`: a configured upstream wins; a
         // branch without one (or a detached HEAD, or a bare/mirror HEAD with no
         // upstream) falls back to the only configured remote, then `origin`.
-        None => match ConfigKv::get_current_remote().await {
+        None => match resolve_current_branch_remote().await? {
             // A local upstream (`branch.<b>.remote=.`) is treated as the
             // current repository as an anonymous fetch source (issues/480
             // HP-16), replacing the earlier fail-closed refusal.
-            Ok(Some(remote)) => remote,
-            Ok(None) | Err(_) => match default_fetch_remote().await {
+            Some(remote) => remote,
+            None => match default_fetch_remote().await? {
                 Some(remote) => remote,
                 None => {
                     return Err(
@@ -1884,10 +2524,10 @@ async fn run_fetch(args: FetchArgs, output: &OutputConfig) -> CliResult<FetchOut
         },
     };
 
-    let configured_remote = ConfigKv::remote_config(&remote).await.map_err(|error| {
-        CliError::fatal(format!("failed to read remote configuration: {error}"))
-            .with_stable_code(StableErrorCode::IoReadFailed)
-    })?;
+    let configured_remote = retry_transient_busy_config_read("remote configuration", || {
+        ConfigKv::remote_config(&remote)
+    })
+    .await?;
     // `fetch <path|file://url> <branch>` (or a local upstream `.`): an anonymous
     // local-repo spec that is not a configured remote. It negotiates directly
     // against the target, writes only `FETCH_HEAD` (no tracking ref), and
@@ -1906,24 +2546,36 @@ async fn run_fetch(args: FetchArgs, output: &OutputConfig) -> CliResult<FetchOut
             url: repository_arg::resolve_anonymous_local_spec(&remote),
         }
     } else {
-        return Err(CliError::fatal(format!("remote '{remote}' not found"))
-            .with_stable_code(StableErrorCode::CliInvalidTarget)
-            .with_hint("use 'libra remote -v' to inspect configured remotes"));
+        return Err(CliError::fatal(format!(
+            "remote '{}' not found",
+            redact_url_credentials(&remote)
+        ))
+        .with_stable_code(StableErrorCode::CliInvalidTarget)
+        .with_hint("use 'libra remote -v' to inspect configured remotes"));
     };
     // For an anonymous spec we suppress tracking-ref updates (matching
-    // `--refmap=`), so only `FETCH_HEAD` is written — unless the command-line
-    // refspec names an explicit destination, which is written as asked.
-    let cli_has_explicit_destination = refspec.as_deref().is_some_and(|spec| {
-        let body = spec.strip_prefix('+').unwrap_or(spec);
-        body.split_once(':').is_some()
-    });
+    // `--refmap=`), so only `FETCH_HEAD` is written — unless a command-line
+    // refspec names an explicit destination, which `single_branch_fetch_plans`
+    // always writes as asked.
+    let cli_has_explicit_destination = !is_multi_refspec
+        && refspec.as_deref().is_some_and(|spec| {
+            let body = spec.strip_prefix('+').unwrap_or(spec);
+            body.split_once(':').is_some()
+        });
     let effective_refmap = if anonymous && refmap.is_none() && !cli_has_explicit_destination {
         Some(String::new())
     } else {
         refmap
     };
 
-    if let Some(requested) = refspec.as_deref() {
+    if is_multi_refspec {
+        for requested in &refspecs {
+            parse_fetch_refspec(requested, &remote_config.name).map_err(CliError::from)?;
+        }
+        if set_upstream {
+            emit_warning("multiple branches detected, incompatible with --set-upstream");
+        }
+    } else if let Some(requested) = refspec.as_deref() {
         parse_fetch_refspec(requested, &remote_config.name).map_err(CliError::from)?;
     } else if !effective_refmap.as_ref().is_some_and(|m| m.is_empty()) {
         // For anonymous no-refspec fetches we do not validate a configured
@@ -1942,11 +2594,22 @@ async fn run_fetch(args: FetchArgs, output: &OutputConfig) -> CliResult<FetchOut
     }
 
     let prune = resolve_prune_mode(&remote_config.name, prune_cli).await?;
-    let remote_name_for_set_upstream = remote_config.name.clone();
-    let result = fetch_repository_with_result(
+    let remote_name_for_set_upstream = remote.clone();
+    let (mut result, _, rejection_err) = fetch_repository_with_result_internal(
         remote_config,
-        refspec.clone(),
-        refspec.is_some(),
+        if is_multi_refspec {
+            FetchPlanMode::MultiRefspec {
+                refspecs: refspecs.clone(),
+                refmap: effective_refmap.as_deref(),
+            }
+        } else {
+            FetchPlanMode::Standard {
+                branch: refspec.clone(),
+                single_branch: refspec.is_some(),
+                refmap: effective_refmap.as_deref(),
+                empty_config_fetches_head_only: true,
+            }
+        },
         depth,
         dry_run,
         tag_cli,
@@ -1956,28 +2619,93 @@ async fn run_fetch(args: FetchArgs, output: &OutputConfig) -> CliResult<FetchOut
         notes,
         output,
         update_head_ok,
-        effective_refmap.as_deref(),
         &negotiation_tip,
         unshallow,
+        &[],
+        object_filter,
+        None,
+        atomic,
+        porcelain,
+        !anonymous && !dry_run,
         None,
     )
     .await
     .map_err(CliError::from)?;
+    if anonymous {
+        result.display_remote = Some(format_display_remote(&remote));
+    }
+
+    if let Some(err) = rejection_err {
+        result.fetch_head_records.clear();
+        return Ok(FetchRunOutcome {
+            output: FetchOutput {
+                all: false,
+                requested_remote: Some(redact_url_credentials(&remote)),
+                refspec: (!refspecs.is_empty()).then(|| refspecs.join(" ")),
+                remotes: vec![result],
+            },
+            has_succeeded_remote: false,
+            first_failure: Some(CliError::from(err)),
+        });
+    }
 
     // `--set-upstream`: after a successful single-branch fetch from a named
     // remote, record the current branch's upstream, matching Git's
-    // `fetch --set-upstream`. Writes are suppressed under `--dry-run`.
-    if set_upstream && !dry_run {
+    // `fetch --set-upstream`. Writes are suppressed under `--dry-run` and
+    // multi-refspec fetches (warned above).
+    if set_upstream && !is_multi_refspec && !dry_run {
         apply_fetch_set_upstream(&remote_name_for_set_upstream, refspec.as_deref(), output).await?;
     }
 
-    Ok(FetchOutput {
-        all: false,
-        requested_remote: Some(remote),
-        // Every command-line refspec, in order, as one space-joined value.
-        refspec: (!refspecs.is_empty()).then(|| refspecs.join(" ")),
-        remotes: vec![result],
+    Ok(FetchRunOutcome {
+        output: FetchOutput {
+            all: false,
+            requested_remote: Some(redact_url_credentials(&remote)),
+            // Every command-line refspec, in order, as one space-joined value.
+            refspec: (!refspecs.is_empty()).then(|| refspecs.join(" ")),
+            remotes: vec![result],
+        },
+        has_succeeded_remote: true,
+        first_failure: None,
     })
+}
+
+/// Format a `FETCH_HEAD` plan line aligned with Git's `display_ref_update`
+/// layout (` <flag> <summary:<17> <src:<10> -> FETCH_HEAD`).
+fn format_fetch_head_plan_line(record: &FetchHeadRecord) -> String {
+    if let Some(tag_name) = record.source_ref.strip_prefix("refs/tags/") {
+        format!(" * {:<17} {:<10} -> FETCH_HEAD", "tag", tag_name)
+    } else {
+        let short_src = record
+            .source_ref
+            .strip_prefix("refs/heads/")
+            .or_else(|| record.source_ref.strip_prefix("refs/mr/"))
+            .unwrap_or(&record.source_ref);
+        format!(" * {:<17} {:<10} -> FETCH_HEAD", "branch", short_src)
+    }
+}
+
+/// Format a human-facing remote spelling for `From <remote>` and `FETCH_HEAD`
+/// descriptions: redacts credentials, preserves `.`/`..` verbatim, trims
+/// trailing slashes, and strips any trailing `/.libra` metadata directory.
+fn format_display_remote(raw: &str) -> String {
+    let redacted = redact_url_credentials(raw);
+    if matches!(redacted.as_str(), "." | ".." | "/") {
+        return redacted;
+    }
+    let trimmed = redacted.trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() && redacted.starts_with('/') {
+        return "/".to_string();
+    }
+    let without_libra = trimmed
+        .strip_suffix("/.libra")
+        .or_else(|| trimmed.strip_suffix("\\.libra"))
+        .unwrap_or(trimmed);
+    if without_libra.is_empty() {
+        ".".to_string()
+    } else {
+        without_libra.to_string()
+    }
 }
 
 /// Short source name shown in the fetch report (`main`, `t1`, …).
@@ -2014,14 +2742,64 @@ fn fetch_display_dst(update: &FetchRefUpdate, is_tag: bool) -> String {
         .to_string()
 }
 
+/// Format a single ref-update line in Git's `display_ref_update` layout
+/// (` <flag> <summary:<17> <src:<10> -> <dst>`).
+fn format_fetch_ref_update_line(update: &FetchRefUpdate) -> String {
+    let is_tag = update.remote_ref.starts_with("refs/tags/");
+    let src = fetch_display_src(update);
+    let dst = fetch_display_dst(update, is_tag);
+    let (flag, summary) = match &update.old_oid {
+        None if is_tag => ('*', "[new tag]".to_string()),
+        None if update.remote_ref.starts_with("refs/remotes/") => ('*', "[new branch]".to_string()),
+        None => ('*', "[new ref]".to_string()),
+        Some(old_oid) => {
+            let old_short = &old_oid[..7.min(old_oid.len())];
+            let new_short = &update.new_oid[..7.min(update.new_oid.len())];
+            if update.forced && is_tag {
+                // Git renders a forced tag move as ` t [tag update]`.
+                ('t', "[tag update]".to_string())
+            } else if update.forced {
+                ('+', format!("{old_short}...{new_short}"))
+            } else {
+                (' ', format!("{old_short}..{new_short}"))
+            }
+        }
+    };
+    format!(" {flag} {summary:<17} {src:<10} -> {dst}")
+}
+
 fn render_fetch_output(
     result: &FetchOutput,
     output: &OutputConfig,
     dry_run: bool,
     write_fetch_head: bool,
-    cli_refspec_present: bool,
 ) -> CliResult<()> {
     if output.is_json() {
+        // An anonymous local path/URL has no configured remote name: its
+        // `remote` field is the URL and `name` is omitted, matching the
+        // repository-argument contract (issues/480 HP-06 V6).
+        if result
+            .requested_remote
+            .as_deref()
+            .is_some_and(crate::internal::protocol::repository_arg::is_anonymous_repository_spec)
+        {
+            let mut value = serde_json::to_value(result).map_err(|error| {
+                CliError::failure(format!("failed to serialize fetch output: {error}"))
+            })?;
+            if let Some(remotes) = value
+                .get_mut("remotes")
+                .and_then(|value| value.as_array_mut())
+            {
+                for remote in remotes {
+                    if let Some(object) = remote.as_object_mut() {
+                        let url = object.get("url").cloned().unwrap_or_default();
+                        object.insert("remote".to_string(), url);
+                        object.remove("name");
+                    }
+                }
+            }
+            return emit_json_data("fetch", &value, output);
+        }
         return emit_json_data("fetch", result, output);
     }
 
@@ -2031,81 +2809,63 @@ fn render_fetch_output(
 
     // FP-13: the human-readable fetch report goes to stderr; stdout stays empty
     // for `--porcelain`/`--json`/`--machine` only (ADR-FP-05).
+    // Git shows `-> FETCH_HEAD` lines whenever `write_fetch_head || dry_run`.
+    let show_fetch_head = write_fetch_head || dry_run;
+    fn displayable_fetch_head(
+        remote: &FetchRepositoryResult,
+        show_fetch_head: bool,
+        dry_run: bool,
+    ) -> Vec<&FetchHeadRecord> {
+        if !show_fetch_head {
+            return Vec::new();
+        }
+        let direct: Vec<&FetchHeadRecord> = remote
+            .fetch_head_records
+            .iter()
+            .filter(|record| !record.wrote_local_ref)
+            .collect();
+        if !direct.is_empty() {
+            direct
+        } else if dry_run {
+            remote.fetch_head_records.iter().collect()
+        } else {
+            Vec::new()
+        }
+    }
+
     let stderr = io::stderr();
     let mut writer = stderr.lock();
+    let mut emitted_any = false;
 
-    // AC3: without `--verbose`, a fetch that changed nothing prints nothing.
-    let nothing_to_report = result
-        .remotes
-        .iter()
-        .all(|remote| remote.refs_updated.is_empty() && remote.pruned.is_empty());
-    if nothing_to_report && !dry_run {
-        return Ok(());
-    }
-
-    if result.remotes.is_empty() {
-        writeln!(writer, "No remotes configured")
-            .map_err(|error| CliError::io(format!("failed to write fetch output: {error}")))?;
-        return Ok(());
-    }
-
-    for (index, remote) in result.remotes.iter().enumerate() {
-        if index > 0 {
+    for remote in &result.remotes {
+        let fh_lines = displayable_fetch_head(remote, show_fetch_head, dry_run);
+        // Without `--verbose`, a remote with nothing to report stays silent.
+        if remote.refs_updated.is_empty() && remote.pruned.is_empty() && fh_lines.is_empty() {
+            continue;
+        }
+        if emitted_any {
             writeln!(writer)
                 .map_err(|error| CliError::io(format!("failed to write fetch output: {error}")))?;
         }
+        emitted_any = true;
 
-        // `remote.url` is already credential-redacted at construction time in
-        // `fetch_repository_with_result`, so no additional redaction needed here.
-        writeln!(writer, "From {}", remote.url)
+        // `display_remote()` is already credential-redacted and preserves CLI
+        // spelling (`.` / `../repo2` / redacted remote URL without `/.libra`).
+        writeln!(writer, "From {}", remote.display_remote())
             .map_err(|error| CliError::io(format!("failed to write fetch output: {error}")))?;
 
-        if remote.refs_updated.is_empty() && remote.pruned.is_empty() {
-            writeln!(writer, "Already up to date with '{}'", remote.remote)
-                .map_err(|error| CliError::io(format!("failed to write fetch output: {error}")))?;
-            continue;
-        }
-
-        // Refs written only to `FETCH_HEAD` (no local destination) are reported
-        // as ` * branch <src> -> FETCH_HEAD` (ADR-FP-05).
-        for record in &remote.fetch_head_records {
-            if !write_fetch_head || !cli_refspec_present {
-                continue;
-            }
-            let short_src = record
-                .source_ref
-                .strip_prefix("refs/heads/")
-                .unwrap_or(&record.source_ref);
-            writeln!(writer, " * branch            {short_src} -> FETCH_HEAD")
+        // Refs whose primary destination is `FETCH_HEAD` (or planned
+        // `FETCH_HEAD` entries under `--dry-run`) print aligned
+        // ` * branch/tag <src:<10> -> FETCH_HEAD` lines.
+        for record in fh_lines {
+            writeln!(writer, "{}", format_fetch_head_plan_line(record))
                 .map_err(|error| CliError::io(format!("failed to write fetch output: {error}")))?;
         }
 
         // Git's `display_ref_update` layout (ADR-FP-05):
-        // ` <flag> <summary:<17> <src:<11> -> <dst>`.
+        // ` <flag> <summary:<17> <src:<10> -> <dst>`.
         for update in &remote.refs_updated {
-            let is_tag = update.remote_ref.starts_with("refs/tags/");
-            let src = fetch_display_src(update);
-            let dst = fetch_display_dst(update, is_tag);
-            let (flag, summary) = match &update.old_oid {
-                None if is_tag => ('*', "[new tag]".to_string()),
-                None if update.remote_ref.starts_with("refs/remotes/") => {
-                    ('*', "[new branch]".to_string())
-                }
-                None => ('*', "[new ref]".to_string()),
-                Some(old_oid) => {
-                    let old_short = &old_oid[..7.min(old_oid.len())];
-                    let new_short = &update.new_oid[..7.min(update.new_oid.len())];
-                    if update.forced && is_tag {
-                        // Git renders a forced tag move as ` t [tag update]`.
-                        ('t', "[tag update]".to_string())
-                    } else if update.forced {
-                        ('+', format!("{old_short}...{new_short}"))
-                    } else {
-                        (' ', format!("{old_short}..{new_short}"))
-                    }
-                }
-            };
-            writeln!(writer, " {flag} {summary:<17} {src:<10} -> {dst}")
+            writeln!(writer, "{}", format_fetch_ref_update_line(update))
                 .map_err(|error| CliError::io(format!("failed to write fetch output: {error}")))?;
         }
 
@@ -2119,9 +2879,6 @@ fn render_fetch_output(
             )
             .map_err(|error| CliError::io(format!("failed to write fetch output: {error}")))?;
         }
-
-        writeln!(writer, " {} objects fetched", remote.objects_fetched)
-            .map_err(|error| CliError::io(format!("failed to write fetch output: {error}")))?;
     }
 
     Ok(())
@@ -2143,29 +2900,110 @@ pub(crate) async fn discover_remote_with_name_and_confirmation(
     remote_name: Option<&str>,
     host_key_confirmation: Option<HostKeyConfirmation>,
 ) -> Result<(RemoteClient, DiscoveryResult), FetchError> {
-    let remote_client = async {
-        RemoteClient::from_spec_with_remote_and_confirmation(
-            remote_spec,
-            remote_name,
-            host_key_confirmation,
-        )
-        .await?
-        .with_resolved_fetch_timeouts(remote_name)
-        .await
-    }
+    discover_remote_with_name_and_confirmation_and_upload_pack(
+        remote_spec,
+        remote_name,
+        host_key_confirmation,
+        None,
+    )
     .await
-    .map_err(|message| {
-        let (kind, reason) = classify_remote_spec_error(remote_spec, &message);
-        FetchError::InvalidRemoteSpec {
-            spec: remote_spec.to_string(),
-            kind,
-            reason,
+}
+
+async fn resolve_configured_upload_pack<F, Fut>(
+    remote_name: Option<&str>,
+    upload_pack_override: Option<&str>,
+    has_repo_storage: bool,
+    read_config: F,
+) -> Result<Option<String>, FetchError>
+where
+    F: FnOnce(String) -> Fut,
+    Fut: std::future::Future<Output = Result<Option<String>, String>>,
+{
+    if let Some(cmd) = upload_pack_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Ok(Some(cmd.to_string()));
+    }
+    let Some(name) = remote_name else {
+        return Ok(None);
+    };
+    if !has_repo_storage {
+        return Ok(None);
+    }
+    let key = format!("remote.{name}.uploadpack");
+    let raw = read_config(key.clone())
+        .await
+        .map_err(|message| FetchError::ConfigRead { key, message })?;
+    Ok(raw
+        .map(|value| value.trim().to_string())
+        .filter(|s| !s.is_empty()))
+}
+
+/// Like [`discover_remote_with_name_and_confirmation`] but also accepts an
+/// explicit `--upload-pack` override (`CFP-09`); falls back to
+/// `remote.<name>.uploadpack` when configured in the current repository.
+pub(crate) async fn discover_remote_with_name_and_confirmation_and_upload_pack(
+    remote_spec: &str,
+    remote_name: Option<&str>,
+    host_key_confirmation: Option<HostKeyConfirmation>,
+    upload_pack_override: Option<&str>,
+) -> Result<(RemoteClient, DiscoveryResult), FetchError> {
+    let effective_upload_pack = resolve_configured_upload_pack(
+        remote_name,
+        upload_pack_override,
+        util::try_get_storage_path(None).is_ok(),
+        |key| async move {
+            ConfigKv::get(&key)
+                .await
+                .map(|entry| entry.map(|e| e.value))
+                .map_err(|error| error.to_string())
+        },
+    )
+    .await?;
+    let remote_client = match RemoteClient::from_spec_with_remote_and_confirmation(
+        remote_spec,
+        remote_name,
+        host_key_confirmation,
+    )
+    .await
+    {
+        Ok(client) => client
+            .with_upload_pack(effective_upload_pack)
+            .with_resolved_fetch_timeouts(remote_name)
+            .await
+            .map_err(|message| {
+                let redacted_spec = redact_url_credentials(remote_spec);
+                let redacted_message = redact_url_credentials(&message);
+                let (kind, reason) = classify_remote_spec_error(&redacted_spec, &redacted_message);
+                FetchError::InvalidRemoteSpec {
+                    spec: redacted_spec,
+                    kind,
+                    reason,
+                }
+            })?,
+        Err(RemoteClientInitError::SshHostKeyPolicy(policy)) => {
+            return Err(FetchError::ConfigRead {
+                key: policy.key().to_string(),
+                message: policy.to_string(),
+            });
         }
-    })?;
+        Err(RemoteClientInitError::InvalidSpec(message)) => {
+            let redacted_spec = redact_url_credentials(remote_spec);
+            let redacted_message = redact_url_credentials(&message);
+            let (kind, reason) = classify_remote_spec_error(&redacted_spec, &redacted_message);
+            return Err(FetchError::InvalidRemoteSpec {
+                spec: redacted_spec,
+                kind,
+                reason,
+            });
+        }
+    };
     // B3-12: reject local-path Git sha256 / unknown / unreadable config before
     // discovery mutates anything. Network Git sha256 remains DEFER-B3-10.
     if let RemoteClient::Local(client) = &remote_client
         && !client.is_libra_source()
+        && !client.uses_custom_upload_pack()
     {
         match git_repo_hash_kind(client.repo_path()) {
             Ok(HashKind::Sha256) => return Err(FetchError::UnsupportedLocalGitSha256),
@@ -2177,9 +3015,10 @@ pub(crate) async fn discover_remote_with_name_and_confirmation(
         .discovery_reference(UploadPack)
         .await
         .map_err(|source| FetchError::Discovery {
-            remote: remote_spec.to_string(),
+            remote: redact_url_credentials(remote_spec),
             source,
         })?;
+    crate::internal::protocol::packet_trace::trace_discovery_refs(&discovery.refs);
     Ok((remote_client, discovery))
 }
 
@@ -2344,7 +3183,7 @@ fn complete_refspec_destination(destination: &str) -> String {
     format!("refs/heads/{destination}")
 }
 
-fn parse_fetch_refspec(raw: &str, remote: &str) -> Result<FetchRefspec, FetchError> {
+fn parse_fetch_refspec(raw: &str, _remote: &str) -> Result<FetchRefspec, FetchError> {
     if raw.is_empty() || raw.matches(':').count() > 1 {
         return Err(FetchError::InvalidRefspec {
             refspec: raw.to_string(),
@@ -2375,36 +3214,48 @@ fn parse_fetch_refspec(raw: &str, remote: &str) -> Result<FetchRefspec, FetchErr
         }
         None => (body, None),
     };
-    // Keep a short source verbatim: `resolve_refspec_source` tries branch, then
-    // tag, then the advertised full OID (ADR-I997-01).
-    let source = if source_raw.starts_with("refs/")
-        || source_raw == "HEAD"
-        || (destination_raw.is_none() && !source_raw.contains('*'))
-    {
-        // A branch-only source keeps its historical `refs/heads/` completion;
-        // tag DWIM is only needed with an explicit destination (I997-01).
-        normalize_branch_ref(source_raw)
-    } else {
-        source_raw.to_string()
+    // Keep short source names verbatim regardless of whether a destination was
+    // supplied (CFP-24 / MP2-08 / DEFER-I997-01): `resolve_refspec_source`
+    // always runs Git's DWIM order: `refs/heads/<name>` -> `refs/tags/<name>`
+    // -> `refs/<name>` -> advertised full OID.
+    let source_was_short = !source_raw.starts_with("refs/") && source_raw != "HEAD";
+    let source = source_raw.to_string();
+    let short_source_ok = source_was_short
+        && !source_raw.contains('*')
+        && refspec_ref_is_valid(&format!("refs/heads/{source_raw}"));
+    if !(refspec_ref_is_valid(&source) || short_source_ok) {
+        return Err(FetchError::InvalidRefspec {
+            refspec: raw.to_string(),
+            reason:
+                "source/destination must be valid full refs with matching optional '*' wildcards"
+                    .to_string(),
+        });
+    }
+
+    let Some(destination_raw) = destination_raw else {
+        return Ok(FetchRefspec {
+            source,
+            destination: None,
+            force,
+            source_was_short,
+            destination_was_short: false,
+        });
     };
-    let destination = match destination_raw {
-        // Git's `get_local_ref` completes a short destination: `heads/`,
-        // `tags/` and `remotes/` gain a `refs/` prefix, anything else becomes a
-        // local branch (`remote.c:2118-2132`).
-        Some(destination) => complete_refspec_destination(destination),
-        None => default_fetch_destination(remote, &source)?,
-    };
+
+    // Git's `get_local_ref` completes a short destination: `heads/`, `tags/` and
+    // `remotes/` gain a `refs/` prefix, anything else becomes a local branch
+    // (`remote.c:2118-2132`).
+    let destination = complete_refspec_destination(destination_raw);
+    let destination_was_short = !destination_raw.starts_with("refs/")
+        && destination_raw != "HEAD"
+        && !destination_raw.contains('*')
+        && !["heads/", "tags/", "remotes/"]
+            .iter()
+            .any(|prefix| destination_raw.starts_with(prefix));
 
     let source_wildcards = source.matches('*').count();
     let destination_wildcards = destination.matches('*').count();
-    let short_source_ok = !source_raw.starts_with("refs/")
-        && source_raw != "HEAD"
-        && !source_raw.contains('*')
-        && refspec_ref_is_valid(&format!("refs/heads/{source_raw}"));
-    if !(refspec_ref_is_valid(&source) || short_source_ok)
-        || !refspec_ref_is_valid(&destination)
-        || source_wildcards != destination_wildcards
-    {
+    if !refspec_ref_is_valid(&destination) || source_wildcards != destination_wildcards {
         return Err(FetchError::InvalidRefspec {
             refspec: raw.to_string(),
             reason:
@@ -2415,34 +3266,29 @@ fn parse_fetch_refspec(raw: &str, remote: &str) -> Result<FetchRefspec, FetchErr
     if is_mirror_wildcard_refspec(&source, &destination) {
         return Ok(FetchRefspec {
             source,
-            destination,
+            destination: Some(destination),
             force,
-            source_was_short: !source_raw.starts_with("refs/") && source_raw != "HEAD",
-            destination_was_short: destination_raw.is_none_or(|value| {
-                !value.starts_with("refs/")
-                    && value != "HEAD"
-                    && !value.contains('*')
-                    && !["heads/", "tags/", "remotes/"]
-                        .iter()
-                        .any(|prefix| value.starts_with(prefix))
-            }),
+            source_was_short,
+            destination_was_short,
+        });
+    }
+    if destination.starts_with("refs/tags/")
+        && !source_was_short
+        && !source.starts_with("refs/tags/")
+    {
+        return Err(FetchError::InvalidRefspec {
+            refspec: raw.to_string(),
+            reason: "a refs/tags/* destination requires a refs/tags/* source".to_string(),
         });
     }
     validate_fetch_destination(&destination, raw)?;
 
     Ok(FetchRefspec {
         source,
-        destination,
+        destination: Some(destination),
         force,
-        source_was_short: !source_raw.starts_with("refs/") && source_raw != "HEAD",
-        destination_was_short: destination_raw.is_none_or(|value| {
-            !value.starts_with("refs/")
-                && value != "HEAD"
-                && !value.contains('*')
-                && !["heads/", "tags/", "remotes/"]
-                    .iter()
-                    .any(|prefix| value.starts_with(prefix))
-        }),
+        source_was_short,
+        destination_was_short,
     })
 }
 
@@ -2465,9 +3311,10 @@ pub(crate) async fn validate_configured_fetch_refspecs(remote: &str) -> Result<(
     configured_fetch_refspecs(remote).await.map(|_| ())
 }
 
-/// Resolve a non-wildcard refspec source (ADR-I997-01): explicit `refs/*`,
-/// short name (branch then tag then advertised full OID), returning the base
-/// ref and its peeled commit (annotated tags only).
+/// Resolve a non-wildcard refspec source (ADR-I997-01 / CFP-24):
+/// explicit `refs/*` / `HEAD`, or short name in Git's DWIM order
+/// (`refs/heads/<name>` -> `refs/tags/<name>` -> `refs/<name>` -> advertised
+/// full OID), returning the base ref and its peeled commit (annotated tags).
 fn resolve_refspec_source<'a>(
     spec: &FetchRefspec,
     refs: &'a [DiscRef],
@@ -2475,14 +3322,17 @@ fn resolve_refspec_source<'a>(
     let base = if spec.source_was_short && !spec.source.starts_with("refs/") {
         let branch = format!("refs/heads/{}", spec.source);
         let tag = format!("refs/tags/{}", spec.source);
+        let generic = format!("refs/{}", spec.source);
         refs.iter()
             .find(|reference| reference._ref == branch)
             .or_else(|| refs.iter().find(|reference| reference._ref == tag))
+            .or_else(|| refs.iter().find(|reference| reference._ref == generic))
             .or_else(|| {
                 refs.iter().find(|reference| {
                     !reference._ref.ends_with("^{}") && reference._hash == spec.source
                 })
             })
+            .or_else(|| refs.iter().find(|reference| reference._hash == spec.source))
     } else {
         refs.iter().find(|reference| reference._ref == spec.source)
     }
@@ -2497,66 +3347,14 @@ fn resolve_refspec_source<'a>(
     Ok((base, peeled))
 }
 
-fn expand_refspec(
+fn build_single_fetch_ref_plan(
     spec: &FetchRefspec,
-    refs: &[DiscRef],
+    base: &DiscRef,
+    peeled: Option<String>,
     remote: &str,
-) -> Result<Vec<FetchRefPlan>, FetchError> {
-    let mut plans = Vec::new();
-    if let Some((source_prefix, source_suffix)) = spec.source.split_once('*') {
-        let (destination_prefix, destination_suffix) = spec
-            .destination
-            .split_once('*')
-            .ok_or_else(|| FetchError::InvalidRefspec {
-                refspec: format!("{}:{}", spec.source, spec.destination),
-                reason: "destination wildcard is missing".to_string(),
-            })?;
-        for reference in refs {
-            if reference._ref.ends_with("^{}") || reference._ref == "HEAD" {
-                continue;
-            }
-            if is_mirror_wildcard_refspec(&spec.source, &spec.destination)
-                && reference._ref.starts_with("refs/tags/")
-            {
-                continue;
-            }
-            if let Some(middle) = reference
-                ._ref
-                .strip_prefix(source_prefix)
-                .and_then(|value| value.strip_suffix(source_suffix))
-            {
-                let destination = format!("{destination_prefix}{middle}{destination_suffix}");
-                if !refspec_ref_is_valid(&destination) {
-                    return Err(FetchError::InvalidRefspec {
-                        refspec: format!("{}:{}", spec.source, spec.destination),
-                        reason: format!(
-                            "wildcard expansion produced invalid destination '{destination}'"
-                        ),
-                    });
-                }
-                validate_fetch_destination(
-                    &destination,
-                    &format!("{}:{}", spec.source, spec.destination),
-                )?;
-                plans.push(FetchRefPlan {
-                    reference: reference.clone(),
-                    destination,
-                    force: spec.force,
-                    extra_wants: Vec::new(),
-                    update_tracking: true,
-                });
-            }
-        }
-    } else {
-        let (base, peeled) = resolve_refspec_source(spec, refs).map_err(|err| match err {
-            FetchError::RemoteBranchNotFound { branch, .. } => FetchError::RemoteBranchNotFound {
-                branch,
-                remote: remote.to_string(),
-            },
-            other => other,
-        })?;
-        let is_tag = base._ref.starts_with("refs/tags/");
-        let mut destination = spec.destination.clone();
+) -> Result<FetchRefPlan, FetchError> {
+    let is_tag = base._ref.starts_with("refs/tags/");
+    if let Some(mut destination) = spec.destination.clone() {
         if is_tag && spec.destination_was_short {
             let short = destination
                 .strip_prefix("refs/heads/")
@@ -2565,6 +3363,12 @@ fn expand_refspec(
             destination = format!("refs/tags/{short}");
         }
         let tag_destination = destination.starts_with("refs/tags/");
+        if tag_destination && !is_tag {
+            return Err(FetchError::InvalidRefspec {
+                refspec: format!("{}:{}", spec.source, destination),
+                reason: "a refs/tags/* destination requires a refs/tags/* source".to_string(),
+            });
+        }
         let effective_hash = if is_tag && !tag_destination {
             peeled.clone().unwrap_or_else(|| base._hash.clone())
         } else {
@@ -2580,7 +3384,7 @@ fn expand_refspec(
                 extra_wants.push(base._hash.clone());
             }
         }
-        plans.push(FetchRefPlan {
+        return Ok(FetchRefPlan {
             reference: DiscRef {
                 _ref: base._ref.clone(),
                 _hash: effective_hash,
@@ -2589,9 +3393,155 @@ fn expand_refspec(
             force: spec.force,
             extra_wants,
             update_tracking: true,
+            explicit_destination: true,
         });
     }
+
+    // No explicit `:dest`: branches/MRs derive their default tracking ref
+    // (which callers may suppress via `--refmap=` or anonymous fetch), while
+    // tags and other refs fetch into `FETCH_HEAD` only (`update_tracking = false`),
+    // peeling annotated tags to their commit OID for `FETCH_HEAD` while wanting
+    // both the tag object and peeled commit.
+    if is_tag {
+        let effective_hash = peeled.clone().unwrap_or_else(|| base._hash.clone());
+        let mut extra_wants = Vec::new();
+        if peeled.is_some() {
+            extra_wants.push(base._hash.clone());
+        }
+        return Ok(FetchRefPlan {
+            reference: DiscRef {
+                _ref: base._ref.clone(),
+                _hash: effective_hash,
+            },
+            destination: base._ref.clone(),
+            force: spec.force,
+            extra_wants,
+            update_tracking: false,
+            explicit_destination: false,
+        });
+    }
+
+    if let Ok(destination) = default_fetch_destination(remote, &base._ref) {
+        return Ok(FetchRefPlan {
+            reference: base.clone(),
+            destination,
+            force: spec.force,
+            extra_wants: Vec::new(),
+            update_tracking: true,
+            explicit_destination: false,
+        });
+    }
+
+    Ok(FetchRefPlan {
+        reference: base.clone(),
+        destination: base._ref.clone(),
+        force: spec.force,
+        extra_wants: Vec::new(),
+        update_tracking: false,
+        explicit_destination: false,
+    })
+}
+
+fn expand_refspec(
+    spec: &FetchRefspec,
+    refs: &[DiscRef],
+    remote: &str,
+) -> Result<Vec<FetchRefPlan>, FetchError> {
+    let mut plans = Vec::new();
+    if let Some((source_prefix, source_suffix)) = spec.source.split_once('*') {
+        if let Some(spec_destination) = spec.destination.as_deref() {
+            let (destination_prefix, destination_suffix) = spec_destination
+                .split_once('*')
+                .ok_or_else(|| FetchError::InvalidRefspec {
+                    refspec: format!("{}:{spec_destination}", spec.source),
+                    reason: "destination wildcard is missing".to_string(),
+                })?;
+            for reference in refs {
+                if reference._ref.ends_with("^{}") || reference._ref == "HEAD" {
+                    continue;
+                }
+                if is_mirror_wildcard_refspec(&spec.source, spec_destination)
+                    && reference._ref.starts_with("refs/tags/")
+                {
+                    continue;
+                }
+                if let Some(middle) = reference
+                    ._ref
+                    .strip_prefix(source_prefix)
+                    .and_then(|value| value.strip_suffix(source_suffix))
+                {
+                    let destination = format!("{destination_prefix}{middle}{destination_suffix}");
+                    if !refspec_ref_is_valid(&destination) {
+                        return Err(FetchError::InvalidRefspec {
+                            refspec: format!("{}:{spec_destination}", spec.source),
+                            reason: format!(
+                                "wildcard expansion produced invalid destination '{destination}'"
+                            ),
+                        });
+                    }
+                    validate_fetch_destination(
+                        &destination,
+                        &format!("{}:{spec_destination}", spec.source),
+                    )?;
+                    plans.push(FetchRefPlan {
+                        reference: reference.clone(),
+                        destination,
+                        force: spec.force,
+                        extra_wants: Vec::new(),
+                        update_tracking: true,
+                        explicit_destination: true,
+                    });
+                }
+            }
+        } else {
+            for reference in refs {
+                if reference._ref.ends_with("^{}") || reference._ref == "HEAD" {
+                    continue;
+                }
+                if reference
+                    ._ref
+                    .strip_prefix(source_prefix)
+                    .and_then(|value| value.strip_suffix(source_suffix))
+                    .is_some()
+                {
+                    let peeled = refs
+                        .iter()
+                        .find(|entry| entry._ref == format!("{}^{{}}", reference._ref))
+                        .map(|entry| entry._hash.clone());
+                    plans.push(build_single_fetch_ref_plan(
+                        spec, reference, peeled, remote,
+                    )?);
+                }
+            }
+        }
+    } else {
+        let (base, peeled) = resolve_refspec_source(spec, refs).map_err(|err| match err {
+            FetchError::RemoteBranchNotFound { branch, .. } => FetchError::RemoteBranchNotFound {
+                branch,
+                remote: remote.to_string(),
+            },
+            other => other,
+        })?;
+        plans.push(build_single_fetch_ref_plan(spec, base, peeled, remote)?);
+    }
     Ok(plans)
+}
+
+fn remote_head_only_fetch_plans(remote: &str, refs: &[DiscRef]) -> Vec<FetchRefPlan> {
+    refs.iter()
+        .find(|reference| reference._ref == HEAD)
+        .cloned()
+        .map(|head_ref| {
+            vec![FetchRefPlan {
+                reference: head_ref,
+                destination: format!("refs/remotes/{remote}/HEAD"),
+                force: true,
+                extra_wants: Vec::new(),
+                update_tracking: false,
+                explicit_destination: false,
+            }]
+        })
+        .unwrap_or_default()
 }
 
 async fn build_fetch_ref_plans(
@@ -2600,9 +3550,16 @@ async fn build_fetch_ref_plans(
     branch: Option<&str>,
     single_branch: bool,
     refmap: Option<&str>,
+    empty_config_fetches_head_only: bool,
 ) -> Result<Vec<FetchRefPlan>, FetchError> {
     if single_branch {
         return single_branch_fetch_plans(remote, refs, branch, refmap).await;
+    }
+    if branch.is_none() && refmap == Some("") {
+        // Anonymous repository fetch with no explicit refspec (e.g.
+        // `libra fetch .` or `libra fetch --dry-run .`): fetch only remote
+        // HEAD into FETCH_HEAD without creating any remote-tracking refs.
+        return Ok(remote_head_only_fetch_plans(remote, refs));
     }
     let specs = if branch.is_some() {
         Vec::new()
@@ -2611,6 +3568,13 @@ async fn build_fetch_ref_plans(
     };
 
     let plans = if specs.is_empty() {
+        if branch.is_none() && empty_config_fetches_head_only {
+            // CFP-16 / Git semantics: when a configured remote has no
+            // `remote.<name>.fetch` refspecs (for example after `clone
+            // --single-branch` from a detached HEAD), fetch remote `HEAD` into
+            // `FETCH_HEAD` only without inventing `refs/remotes/<remote>/*`.
+            return Ok(remote_head_only_fetch_plans(remote, refs));
+        }
         refs.iter()
             .filter_map(|reference| {
                 default_fetch_destination(remote, &reference._ref)
@@ -2621,6 +3585,7 @@ async fn build_fetch_ref_plans(
                         force: true,
                         extra_wants: Vec::new(),
                         update_tracking: true,
+                        explicit_destination: false,
                     })
             })
             .collect::<Vec<_>>()
@@ -2635,10 +3600,11 @@ async fn build_fetch_ref_plans(
     deduplicate_fetch_ref_plans(plans)
 }
 
-/// `git fetch <remote> <ref>` on a single-branch clone: when the configured
-/// refspec maps the requested ref, update that tracking ref. When it does not,
-/// still fetch the objects and record FETCH_HEAD, but do not create a new
-/// remote-tracking branch.
+/// `git fetch <remote> <ref>` on a single-branch clone or CLI refspec: when the
+/// configured refspec / `--refmap` maps the resolved ref, update that tracking
+/// ref. When it does not (e.g. `refs/tags/c1`, anonymous `.`, or `--refmap=""`),
+/// still fetch the objects and record `FETCH_HEAD`, without creating an
+/// unwanted tracking ref.
 async fn single_branch_fetch_plans(
     remote: &str,
     refs: &[DiscRef],
@@ -2649,17 +3615,12 @@ async fn single_branch_fetch_plans(
         return Ok(Vec::new());
     };
     let parsed = parse_fetch_refspec(raw, remote)?;
-    // `--refmap=` (empty) explicitly suppresses any tracking-ref update
-    // (FETCH_HEAD only), overriding the configured mapping.
+    // `--refmap=` (empty) clears the implicit refmap for destination-less CLI
+    // refspecs (FETCH_HEAD only), but NEVER suppresses an explicit `src:dst`
+    // destination supplied on the command line (Git parity, CFP-06).
     let suppress_tracking = refmap == Some("");
-    if raw.contains(':') {
-        let mut plans = expand_refspec(&parsed, refs, remote)?;
-        if suppress_tracking {
-            for plan in &mut plans {
-                plan.update_tracking = false;
-            }
-        }
-        return Ok(plans);
+    if parsed.destination.is_some() {
+        return expand_refspec(&parsed, refs, remote);
     }
     // `--refmap=<spec>` replaces the configured mapping used to derive the
     // tracking destination for a command-line refspec. An empty value means no
@@ -2679,47 +3640,96 @@ async fn single_branch_fetch_plans(
         }
         return Ok(plans);
     }
-    let Some(reference) = refs
-        .iter()
-        .find(|reference| reference._ref == parsed.source)
-        .cloned()
-    else {
-        return Err(FetchError::RemoteBranchNotFound {
-            branch: short_remote_ref(&parsed.source).to_string(),
+    if parsed.source.contains('*') {
+        let expanded_sources = expand_refspec(&parsed, refs, remote)?;
+        let mut plans = Vec::new();
+        for mut source_plan in expanded_sources {
+            let mut single_refs = vec![source_plan.reference.clone()];
+            if let Some(peeled) = refs
+                .iter()
+                .find(|entry| entry._ref == format!("{}^{{}}", source_plan.reference._ref))
+            {
+                single_refs.push(peeled.clone());
+            }
+            let mut mapped = Vec::new();
+            for spec in &configured {
+                match expand_refspec(spec, &single_refs, remote) {
+                    Ok(mut found) => {
+                        for item in &mut found {
+                            item.explicit_destination = false;
+                        }
+                        mapped.extend(found);
+                    }
+                    Err(FetchError::RemoteBranchNotFound { .. }) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            if mapped.is_empty() {
+                source_plan.update_tracking = false;
+                source_plan.explicit_destination = false;
+                plans.push(source_plan);
+            } else {
+                plans.extend(mapped);
+            }
+        }
+        return Ok(plans);
+    }
+    let (base, peeled) = resolve_refspec_source(&parsed, refs).map_err(|err| match err {
+        FetchError::RemoteBranchNotFound { branch, .. } => FetchError::RemoteBranchNotFound {
+            branch,
             remote: remote.to_string(),
+        },
+        other => other,
+    })?;
+    let mut requested = vec![base.clone()];
+    if let Some(peeled_hash) = &peeled {
+        requested.push(DiscRef {
+            _ref: format!("{}^{{}}", base._ref),
+            _hash: peeled_hash.clone(),
         });
-    };
-    let requested = [reference.clone()];
+    }
     let mut plans = Vec::new();
     for spec in &configured {
         match expand_refspec(spec, &requested, remote) {
-            Ok(expanded) => plans.extend(expanded),
+            Ok(mut expanded) => {
+                for plan in &mut expanded {
+                    plan.explicit_destination = false;
+                }
+                plans.extend(expanded);
+            }
             Err(FetchError::RemoteBranchNotFound { .. }) => {}
             Err(error) => return Err(error),
         }
     }
     if plans.is_empty() {
-        plans.push(FetchRefPlan {
-            reference,
-            destination: parsed.destination,
-            force: false,
-            extra_wants: Vec::new(),
-            update_tracking: false,
-        });
+        let mut fallback = build_single_fetch_ref_plan(&parsed, base, peeled, remote)?;
+        fallback.update_tracking = false;
+        fallback.explicit_destination = false;
+        plans.push(fallback);
     }
     Ok(plans)
 }
 
 fn deduplicate_fetch_ref_plans(plans: Vec<FetchRefPlan>) -> Result<Vec<FetchRefPlan>, FetchError> {
     let mut deduplicated = Vec::<FetchRefPlan>::new();
-    for plan in plans {
-        if let Some(index) = deduplicated
-            .iter()
-            .position(|existing| existing.destination == plan.destination)
+    for mut plan in plans {
+        if plan.update_tracking
+            && let Some(index) = deduplicated.iter().position(|existing| {
+                existing.update_tracking && existing.destination == plan.destination
+            })
         {
             let existing = &mut deduplicated[index];
             if existing.reference._ref == plan.reference._ref {
                 existing.force |= plan.force;
+                if plan.explicit_destination {
+                    // Explicit duplicate `left:b1 left:b1` collapses to one
+                    // ref update and one FETCH_HEAD entry (matching Git).
+                    continue;
+                }
+                // Destination-less duplicate `left left` updates the tracking
+                // ref once while preserving both CLI FETCH_HEAD lines in order.
+                plan.update_tracking = false;
+                deduplicated.push(plan);
                 continue;
             }
             return Err(FetchError::InvalidRefspec {
@@ -2757,6 +3767,7 @@ pub(crate) async fn configured_remote_tracking_branch_names(
                         force: true,
                         extra_wants: Vec::new(),
                         update_tracking: true,
+                        explicit_destination: false,
                     })
             })
             .collect()
@@ -2838,6 +3849,7 @@ pub async fn fetch_repository_safe(
         &[],
         false,
         None,
+        None,
     )
     .await
     .map(|result| {
@@ -2859,83 +3871,287 @@ pub(crate) async fn lazy_fetch_object(oid: &ObjectHash) -> Result<bool, FetchErr
     Ok(lazy_fetch_objects(&[*oid]).await? > 0)
 }
 
-/// Fetch several missing promisor objects in ONE transfer.
+async fn lazy_fetch_from_remote(
+    remote: &RemoteConfig,
+    oids: &[ObjectHash],
+    promisor_quiet: bool,
+) -> Result<usize, FetchError> {
+    let hash_kind = git_internal::hash::get_hash_kind();
+    let want = oids.iter().map(|oid| oid.to_string()).collect::<Vec<_>>();
+    let trace_guard = crate::utils::trace2::start_promisor_fetch(&remote.name, oids.len() as u64);
+    let result: Result<usize, FetchError> = async {
+        let client = RemoteClient::from_spec_with_remote_and_confirmation(
+            &remote.url,
+            Some(&remote.name),
+            None,
+        )
+        .await
+        .map_err(|err| match err {
+            RemoteClientInitError::SshHostKeyPolicy(policy) => FetchError::ConfigRead {
+                key: policy.key().to_string(),
+                message: policy.to_string(),
+            },
+            RemoteClientInitError::InvalidSpec(message) => FetchError::LocalState { message },
+        })?;
+        // Lazy promisor fetches must NEVER inherit `current_active_network_filter()`;
+        // every transport branch explicitly passes `filter = None`.
+        let mut stream = match &client {
+            RemoteClient::Local(inner) => inner.fetch_objects(&[], &want, &[], None, None).await,
+            RemoteClient::Git(inner) => {
+                inner
+                    .fetch_objects_with_expected_shallow_boundaries_and_filter(
+                        &[],
+                        &want,
+                        &[],
+                        None,
+                        None,
+                        None,
+                    )
+                    .await
+            }
+            RemoteClient::Bundle(inner) => inner.fetch_objects(&[], &want, &[], None).await,
+            RemoteClient::Http(inner) => match inner.discovery_reference(UploadPack).await {
+                Ok(discovery) => {
+                    inner
+                        .fetch_objects_with_capabilities_and_filter(
+                            &[],
+                            &want,
+                            &[],
+                            None,
+                            &discovery.capabilities,
+                            discovery.version,
+                            discovery.hash_kind,
+                            None,
+                        )
+                        .await
+                }
+                Err(error) => Err(IoError::other(format!(
+                    "failed to discover HTTPS upload-pack capabilities: {error}"
+                ))),
+            },
+            RemoteClient::Ssh(inner) => {
+                inner
+                    .fetch_objects_with_expected_shallow_boundaries_and_filter(
+                        &[],
+                        &want,
+                        &[],
+                        None,
+                        None,
+                        None,
+                    )
+                    .await
+            }
+        }
+        .map_err(|error| FetchError::LocalState {
+            message: format!("lazy fetch of {} object(s) failed: {error}", oids.len()),
+        })?;
+        // The progress meter follows `promisor.quiet` (suppressing lazy promisor
+        // transfer output when true) and otherwise falls back to global `--progress`.
+        let lazy_progress = if promisor_quiet {
+            ProgressMode::None
+        } else {
+            crate::utils::output::global_progress()
+        };
+        let lazy_output = OutputConfig {
+            progress: lazy_progress,
+            ..Default::default()
+        };
+        let mut data =
+            read_fetch_stream_for_kind(&mut stream, &lazy_output, "lazy-fetch", hash_kind).await?;
+        let Some(spool_path) = data.take_pack_spool_path() else {
+            return Ok(0);
+        };
+        let (_keep, lock, pack_file, _pin) =
+            write_pack_and_index_from_file(&spool_path, data.pack_len, hash_kind, &[]).await?;
+        if let Some(path) = pack_file {
+            set_hash_kind(hash_kind);
+            let received = Arc::new(ReceivedObjects::default());
+            build_received_index(&path, hash_kind, false, Some(received.clone()))?;
+            drop(lock);
+            record_received_objects(&received).await?;
+        }
+        if matches!(lazy_progress, ProgressMode::Text) {
+            eprintln!("Receiving objects: 100%");
+        }
+        if std::env::var_os("LIBRA_TEST").is_some() {
+            eprintln!("libra-test: lazy-fetch want={}", oids.len());
+        }
+        Ok(oids.len())
+    }
+    .await;
+    trace_guard.finish(if result.is_ok() { 0 } else { 1 });
+    result
+}
+
+fn check_lazy_fetched_object_present(
+    remote_name: &str,
+    oid: &ObjectHash,
+    check_result: Result<bool, GitError>,
+) -> Result<bool, FetchError> {
+    check_result.map_err(|source| FetchError::LazyObjectProbe {
+        remote: remote_name.to_string(),
+        oid: oid.to_string(),
+        source,
+    })
+}
+
+/// Fetch several missing promisor objects in ONE transfer (falling back across
+/// additional configured promisor remotes when multiple promisor remotes exist).
 ///
-/// Returns how many objects were requested (0 when this repository is not a
-/// promisor clone or the remote produced nothing). Under `LIBRA_TEST=1` the
+/// Returns how many objects were installed locally (0 when this repository is not
+/// a promisor clone or the remote produced nothing). Under `LIBRA_TEST=1` the
 /// seam line `libra-test: lazy-fetch want=<n>` reports the batch size, which is
 /// how the sparse/partial merge contract ("one fetch, six objects") is observed.
-pub(crate) async fn lazy_fetch_objects(oids: &[ObjectHash]) -> Result<usize, FetchError> {
-    if oids.is_empty() {
+#[doc(hidden)]
+pub async fn lazy_fetch_objects(oids: &[ObjectHash]) -> Result<usize, FetchError> {
+    if oids.is_empty() || crate::utils::util::is_lazy_fetch_suppressed() {
         return Ok(0);
     }
-    let Some(remote_name) = ConfigKv::get("extensions.partialClone")
+    let primary_remote_name = ConfigKv::get_var_case_insensitive("extensions.", "partialclone")
         .await
         .map_err(|error| FetchError::LocalState {
             message: format!("failed to read extensions.partialClone: {error}"),
         })?
-        .map(|entry| entry.value)
-    else {
-        return Ok(0);
-    };
-    let Some(remote) = ConfigKv::remote_config(&remote_name)
-        .await
-        .map_err(|error| FetchError::LocalState {
-            message: format!("failed to read remote.{remote_name}: {error}"),
-        })?
-    else {
-        return Ok(0);
-    };
-    let client =
-        RemoteClient::from_spec_with_remote_and_confirmation(&remote.url, Some(&remote_name), None)
+        .map(|entry| entry.value);
+    let mut candidate_remotes = Vec::new();
+    let mut seen_remotes = HashSet::new();
+    if let Some(ref primary_name) = primary_remote_name
+        && let Some(remote) = ConfigKv::remote_config(primary_name)
             .await
-            .map_err(|message| FetchError::LocalState { message })?;
-    let hash_kind = git_internal::hash::get_hash_kind();
-    let want = oids.iter().map(|oid| oid.to_string()).collect::<Vec<_>>();
-    // Local-style transports take the object ids directly; HTTP/SSH would need
-    // a full capability negotiation and are not covered by the lazy path yet.
-    let mut stream = match &client {
-        RemoteClient::Local(inner) => inner.fetch_objects(&[], &want, &[], None, None).await,
-        RemoteClient::Git(inner) => inner.fetch_objects(&[], &want, &[], None).await,
-        RemoteClient::Bundle(inner) => inner.fetch_objects(&[], &want, &[], None).await,
-        RemoteClient::Http(_) | RemoteClient::Ssh(_) => return Ok(0),
+            .map_err(|error| FetchError::LocalState {
+                message: format!("failed to read remote.{primary_name}: {error}"),
+            })?
+    {
+        seen_remotes.insert(remote.name.clone());
+        candidate_remotes.push(remote);
     }
-    .map_err(|error| FetchError::LocalState {
-        message: format!("lazy fetch of {} object(s) failed: {error}", oids.len()),
-    })?;
-    // The progress meter follows the invocation's global `--progress` setting:
-    // `auto` already resolved to `none` off a terminal, and `none` stays silent.
-    let lazy_output = OutputConfig {
-        progress: crate::utils::output::global_progress(),
-        ..Default::default()
-    };
-    let data =
-        read_fetch_stream_for_kind(&mut stream, &lazy_output, "lazy-fetch", hash_kind).await?;
-    if data.pack_data.is_empty() {
+    let mut all_remotes =
+        ConfigKv::all_remote_configs()
+            .await
+            .map_err(|error| FetchError::LocalState {
+                message: format!("failed to list remote configurations: {error}"),
+            })?;
+    all_remotes.sort_by(|a, b| a.name.cmp(&b.name));
+    for remote in all_remotes {
+        if seen_remotes.contains(&remote.name) {
+            continue;
+        }
+        let promisor_entry =
+            ConfigKv::get_var_case_insensitive(&format!("remote.{}.", remote.name), "promisor")
+                .await
+                .map_err(|error| FetchError::LocalState {
+                    message: format!("failed to read remote.{}.promisor: {error}", remote.name),
+                })?;
+        let is_promisor = match promisor_entry {
+            Some(entry) => {
+                crate::internal::config::parse_git_config_bool(&entry.value).unwrap_or(false)
+            }
+            None => false,
+        };
+        if is_promisor {
+            seen_remotes.insert(remote.name.clone());
+            candidate_remotes.push(remote);
+        }
+    }
+    if candidate_remotes.is_empty() {
         return Ok(0);
     }
-    let (_keep, lock, pack_file, _pin) =
-        write_pack_and_index(&data.pack_data, hash_kind, &[]).await?;
-    if let Some(path) = pack_file {
-        set_hash_kind(hash_kind);
-        let received = Arc::new(ReceivedObjects::default());
-        build_received_index(&path, hash_kind, false, Some(received.clone()))?;
-        drop(lock);
-        record_received_objects(&received).await?;
+    let promisor_quiet =
+        match crate::internal::config::read_cascaded_config_value_strict_standalone(
+            crate::internal::config::LocalIdentityTarget::CurrentRepo,
+            "promisor.quiet",
+        )
+        .await
+        {
+            Ok(Some(raw)) => {
+                crate::internal::config::parse_git_config_bool(&raw).ok_or_else(|| {
+                    FetchError::ConfigRead {
+                        key: "promisor.quiet".to_string(),
+                        message: format!("invalid boolean config value '{raw}'"),
+                    }
+                })?
+            }
+            Ok(None) => false,
+            Err(error) => {
+                return Err(FetchError::ConfigRead {
+                    key: "promisor.quiet".to_string(),
+                    message: error.to_string(),
+                });
+            }
+        };
+    let storage = util::resolve_configured_objects_storage()
+        .map_err(|failure| FetchError::StorageConfig { failure })?;
+    let mut remaining: Vec<ObjectHash> = oids.to_vec();
+    let mut total_fetched = 0usize;
+    let mut last_err: Option<FetchError> = None;
+
+    for remote in &candidate_remotes {
+        match lazy_fetch_from_remote(remote, &remaining, promisor_quiet).await {
+            Ok(0) => {}
+            Ok(_) => {
+                let mut next_remaining = Vec::new();
+                for oid in remaining {
+                    if check_lazy_fetched_object_present(
+                        &remote.name,
+                        &oid,
+                        storage.exist_checked(&oid),
+                    )? {
+                        total_fetched += 1;
+                    } else {
+                        next_remaining.push(oid);
+                    }
+                }
+                remaining = next_remaining;
+                if remaining.is_empty() {
+                    return Ok(total_fetched);
+                }
+            }
+            Err(err) => {
+                last_err = Some(err);
+            }
+        }
     }
-    // A promisor lazy fetch reports like any other transfer. The global
-    // `--progress` setting decides: `text` always draws it, `auto` resolved to
-    // `none` when stderr is not a terminal, and `none` stays byte-clean.
-    if matches!(
-        crate::utils::output::global_progress(),
-        crate::utils::output::ProgressMode::Text
-    ) {
-        eprintln!("Receiving objects: 100%");
+
+    if !remaining.is_empty() && candidate_remotes.len() > 1 && remaining.len() > 1 {
+        let mut still_missing = Vec::new();
+        for oid in remaining {
+            let mut resolved = false;
+            let mut per_oid_err: Option<FetchError> = None;
+            for remote in &candidate_remotes {
+                match lazy_fetch_from_remote(remote, &[oid], promisor_quiet).await {
+                    Ok(_) => {
+                        if check_lazy_fetched_object_present(
+                            &remote.name,
+                            &oid,
+                            storage.exist_checked(&oid),
+                        )? {
+                            total_fetched += 1;
+                            resolved = true;
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        per_oid_err = Some(err);
+                    }
+                }
+            }
+            if !resolved {
+                still_missing.push(oid);
+                if let Some(err) = per_oid_err {
+                    last_err = Some(err);
+                }
+            }
+        }
+        remaining = still_missing;
     }
-    if std::env::var_os("LIBRA_TEST").is_some() {
-        eprintln!("libra-test: lazy-fetch want={}", oids.len());
+
+    if remaining.is_empty() {
+        return Ok(total_fetched);
     }
-    Ok(oids.len())
+    match last_err {
+        Some(err) => Err(err),
+        None => Ok(total_fetched),
+    }
 }
 
 // The fetch pipeline mirrors Git's option surface; the arguments are already
@@ -2958,6 +4174,7 @@ pub(crate) async fn fetch_repository_with_result(
     negotiation_tip: &[String],
     unshallow: bool,
     filter: Option<ObjectFilter>,
+    bundle_verification: Option<&crate::command::bundle::bundle_uri::BundleVerification>,
 ) -> Result<FetchRepositoryResult, FetchError> {
     fetch_repository_with_result_reusing(
         remote_config,
@@ -2977,8 +4194,652 @@ pub(crate) async fn fetch_repository_with_result(
         unshallow,
         &[],
         filter,
+        bundle_verification,
     )
     .await
+}
+
+/// Apply verified bundle heads and retained pack objects from CLN-05/06 to fetch
+/// negotiation (CLN-07 / ADR-CLN-07):
+/// - Append each verified bundle head OID to `have` (deduplicated).
+/// - Remove from `want` any OID already present in `bundle_verification.objects`
+///   via O(1) set lookup (never re-walking the object store).
+fn apply_bundle_verification_to_negotiation(
+    want: &mut Vec<String>,
+    have: &mut Vec<String>,
+    bundle_verification: &crate::command::bundle::bundle_uri::BundleVerification,
+    hash_kind: HashKind,
+) {
+    let mut have_seen: HashSet<String> = have.iter().cloned().collect();
+    for (_, head_oid) in &bundle_verification.heads {
+        if have_seen.insert(head_oid.clone()) {
+            have.push(head_oid.clone());
+        }
+    }
+    want.retain(|oid_hex| {
+        let Ok(oid) = crate::internal::object_format::parse_hex_for_kind(hash_kind, oid_hex) else {
+            return true;
+        };
+        !bundle_verification.objects.contains(&oid)
+    });
+}
+
+/// Under `TagFetchMode::AutoFollow`, keep annotated tag objects in `want` when
+/// their peeled target is already satisfied by a verified bundle (so the remote
+/// will not send the tag via `include-tag`), unless the tag object itself is
+/// already in the verified bundle's retained object set.
+fn append_bundle_autofollow_tag_wants(
+    want: &mut Vec<String>,
+    discovery_refs: &[DiscRef],
+    bundle_verification: &crate::command::bundle::bundle_uri::BundleVerification,
+    hash_kind: HashKind,
+) {
+    let peeled_targets: std::collections::HashMap<&str, &str> = discovery_refs
+        .iter()
+        .filter_map(|r| {
+            r._ref
+                .strip_suffix("^{}")
+                .filter(|base| base.starts_with("refs/tags/"))
+                .map(|base| (base, r._hash.as_str()))
+        })
+        .collect();
+
+    for r in discovery_refs {
+        if !r._ref.starts_with("refs/tags/") || r._ref.ends_with("^{}") {
+            continue;
+        }
+        let Some(peeled_hex) = peeled_targets.get(r._ref.as_str()) else {
+            continue;
+        };
+        let Ok(peeled_oid) =
+            crate::internal::object_format::parse_hex_for_kind(hash_kind, peeled_hex)
+        else {
+            continue;
+        };
+        let Ok(tag_oid) = crate::internal::object_format::parse_hex_for_kind(hash_kind, &r._hash)
+        else {
+            continue;
+        };
+        if bundle_verification.objects.contains(&peeled_oid)
+            && !bundle_verification.objects.contains(&tag_oid)
+        {
+            want.push(r._hash.clone());
+        }
+    }
+    want.sort();
+    want.dedup();
+}
+
+const MAX_ALTERNATE_CLOSURE_PROBES: usize = 100_000;
+
+/// Check iteratively whether `root` and every object reachable from it (commits,
+/// parents, trees, blobs, tags; excluding submodule gitlinks) is already present
+/// in `storage` (which includes any registered `objects/info/alternates`).
+/// Fails closed (`false`) on missing/corrupt objects or if `budget` is exceeded.
+fn is_object_closure_present_in_storage(
+    storage: &crate::utils::client_storage::ClientStorage,
+    root: ObjectHash,
+    known_complete: &mut HashSet<ObjectHash>,
+    budget: &mut usize,
+) -> bool {
+    use git_internal::internal::object::{
+        ObjectTrait as _,
+        tag::Tag,
+        tree::{Tree, TreeItemMode},
+        types::ObjectType,
+    };
+
+    if known_complete.contains(&root) {
+        return true;
+    }
+    let mut stack = vec![root];
+    let mut visiting: HashSet<ObjectHash> = HashSet::new();
+    while let Some(oid) = stack.pop() {
+        if known_complete.contains(&oid) || !visiting.insert(oid) {
+            continue;
+        }
+        if *budget == 0 {
+            return false;
+        }
+        *budget -= 1;
+
+        let Ok(obj_type) = storage.get_object_type(&oid) else {
+            return false;
+        };
+        match obj_type {
+            ObjectType::Blob => {}
+            ObjectType::Commit => {
+                let Ok((raw, ObjectType::Commit)) = storage.get_typed(&oid) else {
+                    return false;
+                };
+                let Ok(commit) = Commit::from_bytes(&raw, oid) else {
+                    return false;
+                };
+                stack.push(commit.tree_id);
+                for parent in commit.parent_commit_ids {
+                    stack.push(parent);
+                }
+            }
+            ObjectType::Tree => {
+                let Ok((raw, ObjectType::Tree)) = storage.get_typed(&oid) else {
+                    return false;
+                };
+                let Ok(tree) = Tree::from_bytes(&raw, oid) else {
+                    return false;
+                };
+                for item in tree.tree_items {
+                    if item.mode != TreeItemMode::Commit {
+                        stack.push(item.id);
+                    }
+                }
+            }
+            ObjectType::Tag => {
+                let Ok((raw, ObjectType::Tag)) = storage.get_typed(&oid) else {
+                    return false;
+                };
+                let Ok(tag) = Tag::from_bytes(&raw, oid) else {
+                    return false;
+                };
+                stack.push(tag.object_hash);
+            }
+            _ => return false,
+        }
+    }
+    known_complete.extend(visiting);
+    true
+}
+
+/// Apply registered `objects/info/alternates` repositories (e.g. from
+/// `clone --reference` / `--reference-if-able`) to fetch negotiation (`CFP-14`):
+/// - Advertise ref tips present in each alternate repository as `have` OIDs so
+///   the remote only transfers objects absent from the alternates.
+/// - Drop from `want` any OID whose full reachable object closure is already
+///   available in `storage` (so a full-overlap reference borrows with zero
+///   transferred objects while a partial-overlap reference fetches only the
+///   missing delta commits).
+async fn apply_alternates_to_negotiation(
+    want: &mut Vec<String>,
+    have: &mut Vec<String>,
+    storage: &crate::utils::client_storage::ClientStorage,
+    discovery_refs: &[DiscRef],
+    tag_mode: TagFetchMode,
+    hash_kind: HashKind,
+) {
+    let Ok(objects_dir) = path::try_objects() else {
+        return;
+    };
+    let alternates = crate::internal::alternates::resolve_chain(&objects_dir);
+    if alternates.is_empty() {
+        return;
+    }
+
+    const MAX_ALTERNATE_HAVE_COMMITS: usize = 1024;
+    let mut have_seen: HashSet<String> = have.iter().cloned().collect();
+    let mut alt_commit_queue: std::collections::VecDeque<ObjectHash> =
+        std::collections::VecDeque::new();
+    let mut alt_commit_visited: HashSet<ObjectHash> = HashSet::new();
+    for alt_objects in &alternates {
+        let Some(alt_gitdir) = alt_objects.parent() else {
+            continue;
+        };
+        let Ok(client) = LocalClient::from_path(alt_gitdir) else {
+            continue;
+        };
+        let Ok(alt_discovery) = client.discovery_reference(UploadPack).await else {
+            continue;
+        };
+        if alt_discovery.hash_kind != hash_kind {
+            continue;
+        }
+        for r in alt_discovery.refs {
+            if r._ref.ends_with("^{}") {
+                continue;
+            }
+            let Ok(oid) = crate::internal::object_format::parse_hex_for_kind(hash_kind, &r._hash)
+            else {
+                continue;
+            };
+            if let Ok(obj_type) = storage.get_object_type(&oid) {
+                let hex = oid.to_string();
+                if have_seen.insert(hex.clone()) {
+                    have.push(hex);
+                }
+                if obj_type == git_internal::internal::object::types::ObjectType::Commit
+                    && alt_commit_visited.insert(oid)
+                {
+                    alt_commit_queue.push_back(oid);
+                }
+            }
+        }
+    }
+    // Walk ancestors of alternate ref tips (bounded) so even when the
+    // alternate repo has diverged ahead of the source repo, shared base
+    // commits are still advertised as `have` and borrowed rather than re-sent.
+    let mut walked_commits = 0usize;
+    while let Some(commit_oid) = alt_commit_queue.pop_front() {
+        if walked_commits >= MAX_ALTERNATE_HAVE_COMMITS {
+            break;
+        }
+        walked_commits += 1;
+        let Ok(raw) = storage.get(&commit_oid) else {
+            continue;
+        };
+        let Ok(commit) =
+            <Commit as git_internal::internal::object::ObjectTrait>::from_bytes(&raw, commit_oid)
+        else {
+            continue;
+        };
+        for parent in commit.parent_commit_ids {
+            if alt_commit_visited.insert(parent) && storage.get_object_type(&parent).is_ok() {
+                let hex = parent.to_string();
+                if have_seen.insert(hex.clone()) {
+                    have.push(hex);
+                }
+                alt_commit_queue.push_back(parent);
+            }
+        }
+    }
+
+    let mut known_complete: HashSet<ObjectHash> = HashSet::new();
+    let mut budget = MAX_ALTERNATE_CLOSURE_PROBES;
+    want.retain(|oid_hex| {
+        let Ok(oid) = crate::internal::object_format::parse_hex_for_kind(hash_kind, oid_hex) else {
+            return true;
+        };
+        if is_object_closure_present_in_storage(storage, oid, &mut known_complete, &mut budget) {
+            let hex = oid.to_string();
+            if have_seen.insert(hex.clone()) {
+                have.push(hex);
+            }
+            false
+        } else {
+            true
+        }
+    });
+
+    if tag_mode == TagFetchMode::AutoFollow {
+        let peeled_targets: std::collections::HashMap<&str, &str> = discovery_refs
+            .iter()
+            .filter_map(|r| {
+                r._ref
+                    .strip_suffix("^{}")
+                    .filter(|base| base.starts_with("refs/tags/"))
+                    .map(|base| (base, r._hash.as_str()))
+            })
+            .collect();
+        for r in discovery_refs {
+            if !r._ref.starts_with("refs/tags/") || r._ref.ends_with("^{}") {
+                continue;
+            }
+            let Some(peeled_hex) = peeled_targets.get(r._ref.as_str()) else {
+                continue;
+            };
+            let Ok(peeled_oid) =
+                crate::internal::object_format::parse_hex_for_kind(hash_kind, peeled_hex)
+            else {
+                continue;
+            };
+            let Ok(tag_oid) =
+                crate::internal::object_format::parse_hex_for_kind(hash_kind, &r._hash)
+            else {
+                continue;
+            };
+            if known_complete.contains(&peeled_oid) && storage.get_object_type(&tag_oid).is_err() {
+                want.push(r._hash.clone());
+            }
+        }
+        want.sort();
+        want.dedup();
+    }
+}
+
+#[cfg(debug_assertions)]
+fn record_fetch_negotiation_log(have: &[String], want: &[String]) {
+    if std::env::var_os("LIBRA_TEST").as_deref() != Some(std::ffi::OsStr::new("1")) {
+        return;
+    }
+    let Some(path) = std::env::var_os("LIBRA_TEST_FETCH_NEGOTIATION_LOG") else {
+        return;
+    };
+    if path.is_empty() {
+        return;
+    }
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        use std::io::Write as _;
+        for oid in have {
+            let _ = writeln!(file, "have {oid}");
+        }
+        for oid in want {
+            let _ = writeln!(file, "want {oid}");
+        }
+    }
+}
+
+#[cfg(not(debug_assertions))]
+fn record_fetch_negotiation_log(_have: &[String], _want: &[String]) {}
+
+#[cfg(debug_assertions)]
+fn record_fetch_negotiation_transport_call() {
+    if std::env::var_os("LIBRA_TEST").as_deref() != Some(std::ffi::OsStr::new("1")) {
+        return;
+    }
+    let Some(path) = std::env::var_os("LIBRA_TEST_FETCH_NEGOTIATION_LOG") else {
+        return;
+    };
+    if path.is_empty() {
+        return;
+    }
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        use std::io::Write as _;
+        let _ = writeln!(file, "fetch_objects");
+    }
+}
+
+#[cfg(not(debug_assertions))]
+fn record_fetch_negotiation_transport_call() {}
+
+/// Invoke the object transport only when `want` is non-empty, logging the final
+/// negotiation vectors in debug test builds (ADR-CLN-07).
+async fn run_negotiated_transport<T, F, Fut>(
+    have: &[String],
+    want: &[String],
+    empty_value: T,
+    transport: F,
+) -> Result<T, FetchError>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<T, FetchError>>,
+{
+    record_fetch_negotiation_log(have, want);
+    if want.is_empty() {
+        return Ok(empty_value);
+    }
+    record_fetch_negotiation_transport_call();
+    transport().await
+}
+
+#[derive(Debug, Clone)]
+enum FetchPlanMode<'a> {
+    Standard {
+        branch: Option<String>,
+        single_branch: bool,
+        refmap: Option<&'a str>,
+        empty_config_fetches_head_only: bool,
+    },
+    /// Multiple explicit CLI refspecs in one atomic fetch (CFP-25 / `#1000`):
+    /// one remote discovery, full up-front validation & expansion, one pack
+    /// transfer, one atomic ref transaction, and one ordered `FETCH_HEAD`.
+    MultiRefspec {
+        refspecs: Vec<String>,
+        refmap: Option<&'a str>,
+    },
+    /// Pull from an anonymous repository without a refspec (ADR-PL-07 / PL-10):
+    /// reuse a single discovery to fetch the remote's advertised `HEAD`
+    /// (symbolic or detached) without writing any remote-tracking ref.
+    RemoteHeadOnly,
+    /// Clone `--revision=<ref-or-oid>` (CFP-08): fetch a single resolved
+    /// commit OID (with optional `--depth`) without creating any local or
+    /// remote-tracking refs.
+    DirectOid { oid: String },
+}
+
+/// Fetch a single resolved revision commit OID for `libra clone --revision`.
+///
+/// Reuses the standard fetch transport (including `--depth`, object filters,
+/// and `--bundle-uri`), writes no local or remote-tracking refs, and returns
+/// the fetch summary so `clone` can check out the commit as a detached HEAD.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn fetch_revision_oid_for_clone(
+    remote_config: RemoteConfig,
+    oid: String,
+    depth: Option<usize>,
+    notes: bool,
+    output: &OutputConfig,
+    filter: Option<ObjectFilter>,
+    bundle_verification: Option<&crate::command::bundle::bundle_uri::BundleVerification>,
+) -> Result<FetchRepositoryResult, FetchError> {
+    let (result, _, rejection_error) = fetch_repository_with_result_internal(
+        remote_config,
+        FetchPlanMode::DirectOid { oid },
+        depth,
+        false,
+        Some(TagFetchMode::NoTags),
+        false,
+        false,
+        false,
+        notes,
+        output,
+        false,
+        &[],
+        false,
+        &[],
+        filter,
+        bundle_verification,
+        false,
+        false,
+        false,
+        None,
+    )
+    .await?;
+    if let Some(error) = rejection_error {
+        result.release_pack_pin();
+        return Err(error);
+    }
+    Ok(result)
+}
+
+/// Fetch one or more explicit refspecs in a single transfer for `libra clone --bare`
+/// (`DEFER-CLN-08`: maps remote `refs/heads/*` directly into local `refs/heads/*`
+/// without persisting `remote.<name>.fetch` or `refs/remotes/<name>/*`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn fetch_refspecs_for_clone(
+    remote_config: RemoteConfig,
+    refspecs: Vec<String>,
+    depth: Option<usize>,
+    tag_mode: TagFetchMode,
+    notes: bool,
+    output: &OutputConfig,
+    filter: Option<ObjectFilter>,
+    bundle_verification: Option<&crate::command::bundle::bundle_uri::BundleVerification>,
+) -> Result<FetchRepositoryResult, FetchError> {
+    let (result, _, rejection_error) = fetch_repository_with_result_internal(
+        remote_config,
+        FetchPlanMode::MultiRefspec {
+            refspecs,
+            refmap: None,
+        },
+        depth,
+        false,
+        Some(tag_mode),
+        false,
+        false,
+        false,
+        notes,
+        output,
+        true,
+        &[],
+        false,
+        &[],
+        filter,
+        bundle_verification,
+        false,
+        false,
+        false,
+        None,
+    )
+    .await?;
+    if let Some(error) = rejection_error {
+        result.release_pack_pin();
+        return Err(error);
+    }
+    Ok(result)
+}
+
+/// Fetch the remote's advertised `HEAD` (symbolic or detached) for `libra pull`
+/// against an anonymous repository with no refspec (ADR-PL-07 / PL-10).
+///
+/// Reuses one discovery, updates no remote-tracking references, and returns the
+/// fetch summary together with the fetched `HEAD` commit OID. Returns
+/// [`FetchError::RemoteBranchNotFound`] (`couldn't find remote ref HEAD`) when
+/// the remote advertises no `HEAD`.
+pub(crate) async fn fetch_remote_head_for_pull(
+    remote_config: RemoteConfig,
+    depth: Option<usize>,
+    notes: bool,
+    output: &OutputConfig,
+) -> Result<(FetchRepositoryResult, String), FetchError> {
+    let remote_name = remote_config.name.clone();
+    let (result, head_oid, rejection_error) = fetch_repository_with_result_internal(
+        remote_config,
+        FetchPlanMode::RemoteHeadOnly,
+        depth,
+        false,
+        None,
+        false,
+        false,
+        false,
+        notes,
+        output,
+        false,
+        &[],
+        false,
+        &[],
+        None,
+        None,
+        false,
+        false,
+        false,
+        None,
+    )
+    .await?;
+    if let Some(error) = rejection_error {
+        result.release_pack_pin();
+        return Err(error);
+    }
+    let head_oid = head_oid.ok_or(FetchError::RemoteBranchNotFound {
+        branch: HEAD.to_string(),
+        remote: remote_name,
+    })?;
+    Ok((result, head_oid))
+}
+
+/// Fetch a single explicit refspec for `libra pull` (CFP-24 / MP2-08 /
+/// `DEFER-I997-01`).
+///
+/// When `suppress_tracking` is true (anonymous repository pulls),
+/// destination-less refspecs fetch into `FETCH_HEAD` only (`refmap: Some("")`)
+/// without creating or advancing `refs/remotes/*` tracking branches; explicit
+/// `src:dst` refspecs continue to write their requested destination.
+///
+/// Returns `(result, untracked_oid)`: when the refspec resolved to a tag,
+/// arbitrary `refs/<other>`, OID, or unmapped ref fetched into `FETCH_HEAD`
+/// only (`update_tracking == false`), `untracked_oid` carries its resolved
+/// (and for annotated tags, peeled) commit OID so `pull` can integrate it
+/// directly without expecting a `refs/remotes/<remote>/<ref>` branch ref.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn fetch_refspec_for_pull(
+    remote_config: RemoteConfig,
+    refspec: String,
+    suppress_tracking: bool,
+    defer_checked_out_branch: Option<&str>,
+    depth: Option<usize>,
+    notes: bool,
+    output: &OutputConfig,
+) -> Result<(FetchRepositoryResult, Option<String>), FetchError> {
+    let (result, untracked_oid, rejection_error) = fetch_repository_with_result_internal(
+        remote_config,
+        FetchPlanMode::Standard {
+            branch: Some(refspec),
+            single_branch: true,
+            refmap: suppress_tracking.then_some(""),
+            empty_config_fetches_head_only: false,
+        },
+        depth,
+        false,
+        None,
+        false,
+        false,
+        false,
+        notes,
+        output,
+        false,
+        &[],
+        false,
+        &[],
+        None,
+        None,
+        false,
+        false,
+        false,
+        defer_checked_out_branch,
+    )
+    .await?;
+    if let Some(error) = rejection_error {
+        result.release_pack_pin();
+        return Err(error);
+    }
+    Ok((result, untracked_oid))
+}
+
+/// Fetch a configured remote using its configured `remote.<name>.fetch`
+/// refspecs for `libra pull <remote>` without an explicit refspec
+/// (`DEFER-PL-07`).
+pub(crate) async fn fetch_remote_default_for_pull(
+    remote_config: RemoteConfig,
+    depth: Option<usize>,
+    notes: bool,
+    output: &OutputConfig,
+) -> Result<FetchRepositoryResult, FetchError> {
+    let (result, _untracked_oid, rejection_error) = fetch_repository_with_result_internal(
+        remote_config,
+        FetchPlanMode::Standard {
+            branch: None,
+            single_branch: false,
+            refmap: None,
+            empty_config_fetches_head_only: false,
+        },
+        depth,
+        false,
+        None,
+        false,
+        false,
+        false,
+        notes,
+        output,
+        false,
+        &[],
+        false,
+        &[],
+        None,
+        None,
+        false,
+        false,
+        false,
+        None,
+    )
+    .await?;
+    if let Some(error) = rejection_error {
+        result.release_pack_pin();
+        return Err(error);
+    }
+    Ok(result)
+}
+
+/// Write `.libra/FETCH_HEAD` for a single fetched remote result (used by
+/// `libra pull` so `FETCH_HEAD` stays synchronized with the fetched ref).
+pub(crate) fn write_fetch_head_for_single_remote(
+    remote: &FetchRepositoryResult,
+) -> Result<(), FetchError> {
+    let body = format_fetch_head_for_remotes(std::slice::from_ref(remote));
+    write_fetch_head_body(&body, false)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3000,15 +4861,303 @@ async fn fetch_repository_with_result_reusing(
     unshallow: bool,
     prior_results: &[FetchRepositoryResult],
     filter: Option<ObjectFilter>,
+    bundle_verification: Option<&crate::command::bundle::bundle_uri::BundleVerification>,
 ) -> Result<FetchRepositoryResult, FetchError> {
-    let cli_prune_refspec = branch.clone();
+    let (result, rejection_error) = fetch_repository_with_result_reusing_with_rejections(
+        remote_config,
+        branch,
+        single_branch,
+        false,
+        depth,
+        dry_run,
+        tag_cli,
+        force,
+        prune,
+        prune_tags,
+        notes,
+        output,
+        update_head_ok,
+        refmap,
+        negotiation_tip,
+        unshallow,
+        prior_results,
+        filter,
+        bundle_verification,
+        false,
+        false,
+        false,
+    )
+    .await?;
+    if let Some(error) = rejection_error {
+        result.release_pack_pin();
+        return Err(error);
+    }
+    Ok(result)
+}
 
-    if single_branch {
-        if let Some(requested) = branch.as_deref() {
-            parse_fetch_refspec(requested, &remote_config.name)?;
+#[allow(clippy::too_many_arguments)]
+async fn fetch_repository_with_result_reusing_with_rejections(
+    remote_config: RemoteConfig,
+    branch: Option<String>,
+    single_branch: bool,
+    empty_config_fetches_head_only: bool,
+    depth: Option<usize>,
+    dry_run: bool,
+    tag_cli: Option<TagFetchMode>,
+    force: bool,
+    prune: bool,
+    prune_tags: bool,
+    notes: bool,
+    output: &OutputConfig,
+    update_head_ok: bool,
+    refmap: Option<&str>,
+    negotiation_tip: &[String],
+    unshallow: bool,
+    prior_results: &[FetchRepositoryResult],
+    filter: Option<ObjectFilter>,
+    bundle_verification: Option<&crate::command::bundle::bundle_uri::BundleVerification>,
+    atomic: bool,
+    porcelain: bool,
+    persist_partial_clone: bool,
+) -> Result<(FetchRepositoryResult, Option<FetchError>), FetchError> {
+    let (result, _, rejection_error) = fetch_repository_with_result_internal(
+        remote_config,
+        FetchPlanMode::Standard {
+            branch,
+            single_branch,
+            refmap,
+            empty_config_fetches_head_only,
+        },
+        depth,
+        dry_run,
+        tag_cli,
+        force,
+        prune,
+        prune_tags,
+        notes,
+        output,
+        update_head_ok,
+        negotiation_tip,
+        unshallow,
+        prior_results,
+        filter,
+        bundle_verification,
+        atomic,
+        porcelain,
+        persist_partial_clone,
+        None,
+    )
+    .await?;
+    Ok((result, rejection_error))
+}
+
+struct PartialCloneConfigRollback {
+    remote_name: String,
+    written_keys: Vec<String>,
+    ops: Vec<crate::storage::ConfigBatchOp>,
+}
+
+fn build_partial_clone_rollback_guard(
+    remote_name: &str,
+    write_ops: &[crate::storage::ConfigBatchOp],
+    applied: Vec<crate::storage::ConfigBatchAppliedOp>,
+) -> Result<PartialCloneConfigRollback, FetchError> {
+    if applied.len() != write_ops.len() {
+        return Err(FetchError::LocalState {
+            message: format!(
+                "partial-clone configuration batch returned {} outcomes for {} operations",
+                applied.len(),
+                write_ops.len()
+            ),
+        });
+    }
+    let mut rollback_ops = Vec::new();
+    let mut written_keys = Vec::new();
+    for (op, outcome) in write_ops.iter().zip(applied) {
+        if !outcome.applied {
+            continue;
         }
-    } else if branch.is_none() {
-        validate_configured_fetch_refspecs(&remote_config.name).await?;
+        let (key, value, encrypted) = match op {
+            crate::storage::ConfigBatchOp::Set {
+                key,
+                value,
+                encrypted,
+            }
+            | crate::storage::ConfigBatchOp::SetIfAbsent {
+                key,
+                value,
+                encrypted,
+            } => (key, value, *encrypted),
+            _ => continue,
+        };
+        let unchanged = outcome.previous.len() == 1
+            && outcome.previous[0].key == *key
+            && outcome.previous[0].value == *value
+            && outcome.previous[0].encrypted == encrypted;
+        if unchanged {
+            continue;
+        }
+        written_keys.push(key.clone());
+        rollback_ops.push(crate::storage::ConfigBatchOp::RestoreIfEq {
+            expected_key: key.clone(),
+            expected_value: value.clone(),
+            expected_encrypted: encrypted,
+            restore_entries: outcome.previous,
+        });
+    }
+    Ok(PartialCloneConfigRollback {
+        remote_name: remote_name.to_string(),
+        written_keys,
+        ops: rollback_ops,
+    })
+}
+
+async fn persist_partial_clone_config_atomic(
+    remote_name: &str,
+    filter_spec: &str,
+) -> Result<PartialCloneConfigRollback, FetchError> {
+    let write_ops = vec![
+        crate::storage::ConfigBatchOp::Set {
+            key: "core.repositoryformatversion".to_string(),
+            value: "1".to_string(),
+            encrypted: false,
+        },
+        crate::storage::ConfigBatchOp::SetIfAbsent {
+            key: "extensions.partialClone".to_string(),
+            value: remote_name.to_string(),
+            encrypted: false,
+        },
+        crate::storage::ConfigBatchOp::Set {
+            key: format!("remote.{remote_name}.promisor"),
+            value: "true".to_string(),
+            encrypted: false,
+        },
+        crate::storage::ConfigBatchOp::Set {
+            key: format!("remote.{remote_name}.partialclonefilter"),
+            value: filter_spec.to_string(),
+            encrypted: false,
+        },
+    ];
+
+    let applied =
+        ConfigKv::apply_batch(&write_ops)
+            .await
+            .map_err(|error| FetchError::LocalState {
+                message: format!(
+                    "failed to persist partial-clone configuration atomically: {error}"
+                ),
+            })?;
+    build_partial_clone_rollback_guard(remote_name, &write_ops, applied)
+}
+
+fn combine_partial_clone_rollback_result(
+    guard: &PartialCloneConfigRollback,
+    original: FetchError,
+    rollback_result: Result<(), String>,
+) -> FetchError {
+    match rollback_result {
+        Ok(()) => original,
+        Err(rollback_error) => FetchError::PartialCloneRollbackFailed {
+            remote: guard.remote_name.clone(),
+            original: Box::new(original),
+            rollback_error,
+            written_keys: guard.written_keys.clone(),
+        },
+    }
+}
+
+async fn rollback_or_combine_error(
+    guard: Option<&PartialCloneConfigRollback>,
+    original: FetchError,
+) -> FetchError {
+    let Some(guard) = guard else {
+        return original;
+    };
+    if guard.ops.is_empty() {
+        return original;
+    }
+    let rollback_result = ConfigKv::apply_batch(&guard.ops)
+        .await
+        .map(|_| ())
+        .map_err(|err| err.to_string());
+    combine_partial_clone_rollback_result(guard, original, rollback_result)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fetch_repository_with_result_internal(
+    remote_config: RemoteConfig,
+    plan_mode: FetchPlanMode<'_>,
+    depth: Option<usize>,
+    dry_run: bool,
+    tag_cli: Option<TagFetchMode>,
+    force: bool,
+    prune: bool,
+    prune_tags: bool,
+    notes: bool,
+    output: &OutputConfig,
+    update_head_ok: bool,
+    negotiation_tip: &[String],
+    unshallow: bool,
+    prior_results: &[FetchRepositoryResult],
+    filter: Option<ObjectFilter>,
+    bundle_verification: Option<&crate::command::bundle::bundle_uri::BundleVerification>,
+    atomic: bool,
+    porcelain: bool,
+    persist_partial_clone: bool,
+    defer_checked_out_branch: Option<&str>,
+) -> Result<(FetchRepositoryResult, Option<String>, Option<FetchError>), FetchError> {
+    Box::pin(async move {
+    let remote_head_only = matches!(plan_mode, FetchPlanMode::RemoteHeadOnly);
+    let direct_oid = match &plan_mode {
+        FetchPlanMode::DirectOid { oid } => Some(oid.clone()),
+        _ => None,
+    };
+    let skip_ref_updates = remote_head_only || direct_oid.is_some();
+    let (branch, multi_refspecs, single_branch, refmap, empty_config_fetches_head_only) =
+        match plan_mode {
+            FetchPlanMode::Standard {
+                branch,
+                single_branch,
+                refmap,
+                empty_config_fetches_head_only,
+            } => (
+                branch,
+                Vec::new(),
+                single_branch,
+                refmap,
+                empty_config_fetches_head_only,
+            ),
+            FetchPlanMode::MultiRefspec { refspecs, refmap } => {
+                (None, refspecs, true, refmap, false)
+            }
+            FetchPlanMode::RemoteHeadOnly | FetchPlanMode::DirectOid { .. } => {
+                (None, Vec::new(), true, None, false)
+            }
+        };
+    let is_multi_refspec = !multi_refspecs.is_empty();
+    let cli_prune_refspecs: Vec<String> = if is_multi_refspec {
+        multi_refspecs.clone()
+    } else {
+        branch.iter().cloned().collect()
+    };
+    let explicit_refspec = is_multi_refspec || (single_branch && branch.is_some());
+    let explicit_destination = branch.as_deref().is_some_and(|spec| {
+        let body = spec.strip_prefix('+').unwrap_or(spec);
+        body.contains(':')
+    });
+
+    if !skip_ref_updates {
+        if is_multi_refspec {
+            for requested in &multi_refspecs {
+                parse_fetch_refspec(requested, &remote_config.name)?;
+            }
+        } else if single_branch {
+            if let Some(requested) = branch.as_deref() {
+                parse_fetch_refspec(requested, &remote_config.name)?;
+            }
+        } else if branch.is_none() {
+            validate_configured_fetch_refspecs(&remote_config.name).await?;
+        }
     }
     let host_key_confirmation =
         crate::internal::protocol::ssh_client::host_key_confirmation_for_output(output);
@@ -3022,11 +5171,7 @@ async fn fetch_repository_with_result_reusing(
     // prevent secret leakage in both human and JSON output.
     let normalized_url =
         redact_url_credentials(&normalize_remote_url(&remote_config.url, &remote_client));
-    if (depth.is_some() || unshallow)
-        && matches!(&remote_client, RemoteClient::Local(client) if client.is_libra_source())
-    {
-        return Err(FetchError::UnsupportedShallowLocalLibra);
-    }
+    let display_remote = Some(format_display_remote(&remote_config.url));
     let local_kind = git_internal::hash::get_hash_kind();
     if discovery.hash_kind != local_kind {
         return Err(FetchError::ObjectFormatMismatch {
@@ -3036,22 +5181,62 @@ async fn fetch_repository_with_result_reusing(
     }
     set_wire_hash_kind(discovery.hash_kind);
 
-    if discovery.refs.is_empty() {
+    if discovery.refs.is_empty() && direct_oid.is_none() {
+        if remote_head_only {
+            return Err(FetchError::RemoteBranchNotFound {
+                branch: HEAD.to_string(),
+                remote: remote_config.name.clone(),
+            });
+        }
+        if is_multi_refspec {
+            for requested in &multi_refspecs {
+                let body = requested.strip_prefix('+').unwrap_or(requested);
+                let source = body.split_once(':').map(|(src, _)| src).unwrap_or(body);
+                if !source.contains('*') {
+                    return Err(FetchError::RemoteBranchNotFound {
+                        branch: short_remote_ref(source).to_string(),
+                        remote: remote_config.name.clone(),
+                    });
+                }
+            }
+        }
+        // A single-branch request names one exact ref; an empty advertisement
+        // means that ref is absent, so `pull`/`fetch` must report Git's
+        // `couldn't find remote ref` instead of silently succeeding. Wildcard
+        // refspecs keep the historical "nothing to do" behavior.
+        if single_branch
+            && let Some(requested) = branch.as_deref()
+            && !requested.contains('*')
+        {
+            let body = requested.strip_prefix('+').unwrap_or(requested);
+            let source = body.split_once(':').map(|(src, _)| src).unwrap_or(body);
+            return Err(FetchError::RemoteBranchNotFound {
+                branch: short_remote_ref(source).to_string(),
+                remote: remote_config.name.clone(),
+            });
+        }
         tracing::debug!("fetch skipped because remote has no refs");
         // Conservatively skip pruning when the remote advertises no refs at all
         // (a transient/broken advertisement) so a single empty response cannot
         // wipe every remote-tracking ref.
-        return Ok(FetchRepositoryResult {
-            pack_keep_sentinel: None,
-            pack_keep_lock: None,
-            remote: remote_config.name,
-            url: normalized_url,
-            refs_updated: Vec::new(),
-            objects_fetched: 0,
-            bytes_received: 0,
-            pruned: Vec::new(),
-            fetch_head_records: Vec::new(),
-        });
+        return Ok((
+            FetchRepositoryResult {
+                pack_keep_sentinel: None,
+                pack_keep_lock: None,
+                remote: remote_config.name,
+                url: normalized_url,
+                display_remote,
+                refs_updated: Vec::new(),
+                rejected: Vec::new(),
+                objects_fetched: 0,
+                bytes_received: 0,
+                pruned: Vec::new(),
+                fetch_head_records: Vec::new(),
+                tracked_ref_mappings: Vec::new(),
+            },
+            None,
+            None,
+        ));
     }
 
     let remote_head = discovery
@@ -3059,31 +5244,71 @@ async fn fetch_repository_with_result_reusing(
         .iter()
         .find(|reference| reference._ref == HEAD)
         .cloned();
+    let remote_head_oid = remote_head
+        .as_ref()
+        .map(|reference| reference._hash.clone());
     let ref_heads = discovery
         .refs
         .iter()
         .filter(|reference| reference._ref.starts_with("refs/heads/"))
         .cloned()
         .collect::<Vec<_>>();
-    let ref_plans = build_fetch_ref_plans(
-        &remote_config.name,
-        &discovery.refs,
-        branch.as_deref(),
-        single_branch,
-        refmap,
-    )
-    .await?;
-    let mut prune_branch_names =
-        mapped_remote_tracking_branch_names(&remote_config.name, &ref_plans);
-    if single_branch {
-        // An explicit refspec narrows this fetch, not the remote's prune
-        // scope. Preserve ordinary and configured tracking destinations while
-        // also retaining any custom destination updated by this fetch.
-        prune_branch_names.extend(remote_advertised_branch_names(&discovery.refs));
-        prune_branch_names.extend(
-            configured_remote_tracking_branch_names(&remote_config.name, &discovery.refs).await?,
-        );
-    }
+    let mut ref_plans = if let Some(oid) = direct_oid.clone() {
+        vec![FetchRefPlan {
+            reference: DiscRef {
+                _ref: oid.clone(),
+                _hash: oid,
+            },
+            destination: format!("refs/remotes/{}/_revision", remote_config.name),
+            force: true,
+            extra_wants: Vec::new(),
+            update_tracking: false,
+            explicit_destination: false,
+        }]
+    } else if remote_head_only {
+        let Some(head_ref) = remote_head.clone() else {
+            return Err(FetchError::RemoteBranchNotFound {
+                branch: HEAD.to_string(),
+                remote: remote_config.name.clone(),
+            });
+        };
+        vec![FetchRefPlan {
+            reference: head_ref,
+            destination: format!("refs/remotes/{}/HEAD", remote_config.name),
+            force: true,
+            extra_wants: Vec::new(),
+            update_tracking: false,
+            explicit_destination: false,
+        }]
+    } else if is_multi_refspec {
+        let mut combined_plans = Vec::new();
+        for spec_raw in &multi_refspecs {
+            let mut spec_plans = single_branch_fetch_plans(
+                &remote_config.name,
+                &discovery.refs,
+                Some(spec_raw),
+                refmap,
+            )
+            .await?;
+            let spec_has_explicit_dest =
+                spec_raw.strip_prefix('+').unwrap_or(spec_raw).contains(':');
+            for plan in &mut spec_plans {
+                plan.explicit_destination = spec_has_explicit_dest;
+            }
+            combined_plans.extend(spec_plans);
+        }
+        deduplicate_fetch_ref_plans(combined_plans)?
+    } else {
+        build_fetch_ref_plans(
+            &remote_config.name,
+            &discovery.refs,
+            branch.as_deref(),
+            single_branch,
+            refmap,
+            empty_config_fetches_head_only,
+        )
+        .await?
+    };
 
     // Resolve tag handling for this remote (CLI > `remote.<name>.tagOpt` > auto).
     let tag_mode = resolve_tag_mode(&remote_config.name, tag_cli).await;
@@ -3125,8 +5350,30 @@ async fn fetch_repository_with_result_reusing(
     // anything (no `.pack`/`.idx`, no shallow update, no ref/reflog writes, no
     // FETCH_HEAD).
     if dry_run {
-        let mut refs_updated =
+        let (mut refs_updated, preview_rejected) =
             compute_fetch_ref_preview(&remote_config, &ref_plans, force, update_head_ok).await?;
+        if !preview_rejected.is_empty() {
+            let message = preview_rejected[0].reason.clone();
+            return Ok((
+                FetchRepositoryResult {
+                    pack_keep_sentinel: None,
+                    pack_keep_lock: None,
+                    remote: remote_config.name,
+                    url: normalized_url,
+                    display_remote,
+                    refs_updated: Vec::new(),
+                    rejected: preview_rejected,
+                    objects_fetched: 0,
+                    bytes_received: 0,
+                    pruned: Vec::new(),
+                    fetch_head_records: Vec::new(),
+                    tracked_ref_mappings: Vec::new(),
+                },
+                remote_head_oid,
+                Some(FetchError::RefUpdateRejected { message }),
+            ));
+        }
+        let mut tag_rejections = Vec::new();
         if tag_mode == TagFetchMode::All {
             for reference in &discovered_tags {
                 let Some(tag_name) = reference._ref.strip_prefix("refs/tags/") else {
@@ -3141,93 +5388,119 @@ async fn fetch_repository_with_result_reusing(
                                 reference._ref
                             ),
                         })?;
-                if existing.is_none() {
-                    refs_updated.push(FetchRefUpdate {
-                        remote_ref: reference._ref.clone(),
-                        old_oid: None,
-                        new_oid: reference._hash.clone(),
-                        forced: false,
-                    });
+                match existing.and_then(|tag_ref| tag_ref.target) {
+                    None => {
+                        refs_updated.push(FetchRefUpdate {
+                            remote_ref: reference._ref.clone(),
+                            old_oid: None,
+                            new_oid: reference._hash.clone(),
+                            forced: false,
+                        });
+                    }
+                    Some(ref old) if old == &reference._hash => {}
+                    Some(old) if force => {
+                        refs_updated.push(FetchRefUpdate {
+                            remote_ref: reference._ref.clone(),
+                            old_oid: Some(old),
+                            new_oid: reference._hash.clone(),
+                            forced: true,
+                        });
+                    }
+                    Some(old) => {
+                        tag_rejections.push(FetchRefRejection {
+                            remote_ref: reference._ref.clone(),
+                            old_oid: Some(old),
+                            new_oid: reference._hash.clone(),
+                            reason: format!("would clobber existing tag '{}'", reference._ref),
+                        });
+                    }
                 }
             }
+        }
+        if !tag_rejections.is_empty() {
+            let tags = tag_rejections
+                .iter()
+                .map(|r| r.remote_ref.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            if !porcelain && !output.is_json() {
+                for rej in &tag_rejections {
+                    let short = rej
+                        .remote_ref
+                        .strip_prefix("refs/tags/")
+                        .unwrap_or(&rej.remote_ref);
+                    eprintln!(
+                        " ! [rejected]        {short} -> {short}  (would clobber existing tag)"
+                    );
+                }
+            }
+            return Ok((
+                FetchRepositoryResult {
+                    pack_keep_sentinel: None,
+                    pack_keep_lock: None,
+                    remote: remote_config.name,
+                    url: normalized_url,
+                    display_remote,
+                    refs_updated: if atomic { Vec::new() } else { refs_updated },
+                    rejected: tag_rejections,
+                    objects_fetched: 0,
+                    bytes_received: 0,
+                    pruned: Vec::new(),
+                    fetch_head_records: Vec::new(),
+                    tracked_ref_mappings: Vec::new(),
+                },
+                remote_head_oid,
+                Some(FetchError::TagConflict { tags }),
+            ));
         }
         // `--dry-run --prune`: report the stale refs that would be removed, but
         // write nothing.
         let pruned = if prune {
             prune_after_fetch(
                 &remote_config.name,
-                &prune_branch_names,
                 &discovery.refs,
                 true,
-                cli_prune_refspec.as_deref(),
+                &cli_prune_refspecs,
             )
             .await?
         } else {
             Vec::new()
         };
-        return Ok(FetchRepositoryResult {
-            pack_keep_sentinel: None,
-            pack_keep_lock: None,
-            remote: remote_config.name,
-            url: normalized_url,
-            refs_updated,
-            objects_fetched: 0,
-            bytes_received: 0,
-            pruned,
-            fetch_head_records: Vec::new(),
-        });
-    }
-
-    let configured_storage =
-        util::resolve_configured_objects_storage().map_err(|error| FetchError::StorageConfig {
-            variable: error.variable(),
-        })?;
-
-    if refs.is_empty() {
-        let refs_updated = update_references(
-            &remote_config,
+        let fetch_head_records = build_fetch_head_records(
             &ref_plans,
-            &ref_heads,
-            remote_head,
-            branch,
-            discovery.capabilities.clone(),
-            force,
-            update_head_ok,
-        )
-        .await?;
-        let pruned = if prune {
-            prune_after_fetch(
-                &remote_config.name,
-                &prune_branch_names,
-                &discovery.refs,
-                false,
-                cli_prune_refspec.as_deref(),
-            )
-            .await?
-        } else {
-            Vec::new()
-        };
-        return Ok(FetchRepositoryResult {
-            pack_keep_sentinel: None,
-            pack_keep_lock: None,
-            remote: remote_config.name,
-            url: normalized_url,
-            refs_updated,
-            objects_fetched: 0,
-            bytes_received: 0,
-            pruned,
-            fetch_head_records: Vec::new(),
-        });
+            &discovered_tags,
+            tag_mode,
+            explicit_refspec,
+            explicit_destination,
+        );
+        let tracked_ref_mappings = ref_plans
+            .iter()
+            .filter(|plan| plan.update_tracking)
+            .map(|plan| (plan.reference._ref.clone(), plan.destination.clone()))
+            .collect();
+        return Ok((
+            FetchRepositoryResult {
+                pack_keep_sentinel: None,
+                pack_keep_lock: None,
+                remote: remote_config.name,
+                url: normalized_url,
+                display_remote,
+                refs_updated,
+                rejected: Vec::new(),
+                objects_fetched: 0,
+                bytes_received: 0,
+                pruned,
+                fetch_head_records,
+                tracked_ref_mappings,
+            },
+            remote_head_oid,
+            None,
+        ));
     }
 
-    let mut want = refs
-        .iter()
-        .map(|reference| reference._hash.clone())
-        .collect::<Vec<_>>();
-    want.sort();
-    want.dedup();
-    let have = current_have_safe(discovery.hash_kind).await?;
-    let have = narrow_have_by_negotiation_tips(have, negotiation_tip, discovery.hash_kind).await?;
+    let configured_storage = util::resolve_configured_objects_storage()
+        .map_err(|failure| FetchError::StorageConfig { failure })?;
+
     let shallow_boundaries = read_shallow_boundaries_for_kind(discovery.hash_kind)?;
     // `--unshallow` requests the complete history: force a full (unlimited)
     // depth, and refuse when the repository is not actually shallow.
@@ -3237,207 +5510,446 @@ async fn fetch_repository_with_result_reusing(
                 .to_string(),
         });
     }
+
+    let filter = match filter {
+        Some(mut parsed_filter) => {
+            let server_supports_filter = match &remote_client {
+                RemoteClient::Local(client) if !client.uses_custom_upload_pack() => true,
+                RemoteClient::Local(_)
+                | RemoteClient::Http(_)
+                | RemoteClient::Ssh(_)
+                | RemoteClient::Git(_) => crate::internal::protocol::server_advertises_filter(
+                    &discovery.capabilities,
+                    discovery.version,
+                ),
+                RemoteClient::Bundle(_) => false,
+            };
+            if server_supports_filter {
+                if parsed_filter.has_sparse_oid()
+                    && let RemoteClient::Local(client) = &remote_client
+                    && !client.uses_custom_upload_pack()
+                {
+                    let objects_dir = client.object_storage_dir();
+                    if !objects_dir.is_dir() {
+                        return Err(FetchError::LocalState {
+                            message: format!(
+                                "unable to access sparse blob in '{}'",
+                                parsed_filter.config_value()
+                            ),
+                        });
+                    }
+                    let source_storage =
+                        crate::utils::client_storage::ClientStorage::init_local_existing_with_alternates(
+                            objects_dir,
+                        );
+                    let source_refs: Vec<(String, String)> = discovery
+                        .refs
+                        .iter()
+                        .map(|r| (r._hash.clone(), r._ref.clone()))
+                        .collect();
+                    crate::internal::protocol::local_client::populate_sparse_filter_rules_with_storage(
+                        &mut parsed_filter,
+                        &source_storage,
+                        discovery.hash_kind,
+                        &source_refs,
+                        None,
+                    )
+                    .map_err(|err| match err {
+                        crate::internal::protocol::local_client::SparseFilterResolveError::MissingOrUnreadable { filter } => {
+                            FetchError::LocalState {
+                                message: format!("unable to access sparse blob in '{filter}'"),
+                            }
+                        }
+                        crate::internal::protocol::local_client::SparseFilterResolveError::Invalid { filter } => {
+                            FetchError::LocalState {
+                                message: format!("unable to parse sparse filter data in '{filter}'"),
+                            }
+                        }
+                    })?;
+                }
+                Some(parsed_filter)
+            } else {
+                emit_warning(crate::internal::protocol::FILTER_NOT_RECOGNIZED_WARNING);
+                None
+            }
+        }
+        None => None,
+    };
+    let active_filter_spec = filter.as_ref().map(ObjectFilter::config_value);
+
+    if refs.is_empty() {
+        let (refs_updated, rejected) = if skip_ref_updates {
+            (Vec::new(), Vec::new())
+        } else {
+            let outcome = update_references(
+                &remote_config,
+                &ref_plans,
+                &ref_heads,
+                remote_head,
+                branch,
+                discovery.capabilities.clone(),
+                force,
+                update_head_ok,
+                None,
+            )
+            .await?;
+            (outcome.refs_updated, outcome.ref_rejections)
+        };
+        if !rejected.is_empty() {
+            let message = rejected[0].reason.clone();
+            return Ok((
+                FetchRepositoryResult {
+                    pack_keep_sentinel: None,
+                    pack_keep_lock: None,
+                    remote: remote_config.name,
+                    url: normalized_url,
+                    display_remote,
+                    refs_updated: Vec::new(),
+                    rejected,
+                    objects_fetched: 0,
+                    bytes_received: 0,
+                    pruned: Vec::new(),
+                    fetch_head_records: Vec::new(),
+                    tracked_ref_mappings: Vec::new(),
+                },
+                remote_head_oid,
+                Some(FetchError::RefUpdateRejected { message }),
+            ));
+        }
+        let pruned = if prune {
+            prune_after_fetch(
+                &remote_config.name,
+                &discovery.refs,
+                false,
+                &cli_prune_refspecs,
+            )
+            .await?
+        } else {
+            Vec::new()
+        };
+        let fetch_head_records = build_fetch_head_records(
+            &ref_plans,
+            &[],
+            tag_mode,
+            explicit_refspec,
+            explicit_destination,
+        );
+        let tracked_ref_mappings = ref_plans
+            .iter()
+            .filter(|plan| plan.update_tracking)
+            .map(|plan| (plan.reference._ref.clone(), plan.destination.clone()))
+            .collect();
+        return Ok((
+            FetchRepositoryResult {
+                pack_keep_sentinel: None,
+                pack_keep_lock: None,
+                remote: remote_config.name,
+                url: normalized_url,
+                display_remote,
+                refs_updated,
+                rejected: Vec::new(),
+                objects_fetched: 0,
+                bytes_received: 0,
+                pruned,
+                fetch_head_records,
+                tracked_ref_mappings,
+            },
+            remote_head_oid,
+            None,
+        ));
+    }
+
+    let mut want = refs
+        .iter()
+        .map(|reference| reference._hash.clone())
+        .collect::<Vec<_>>();
+    want.sort();
+    want.dedup();
+    let have = current_have_safe(discovery.hash_kind).await?;
+    let mut have =
+        narrow_have_by_negotiation_tips(have, negotiation_tip, discovery.hash_kind).await?;
+    if !unshallow && depth.is_none() {
+        apply_alternates_to_negotiation(
+            &mut want,
+            &mut have,
+            &configured_storage,
+            &discovery.refs,
+            tag_mode,
+            discovery.hash_kind,
+        )
+        .await;
+    }
+    if let Some(bv) = bundle_verification {
+        apply_bundle_verification_to_negotiation(&mut want, &mut have, bv, discovery.hash_kind);
+        if tag_mode == TagFetchMode::AutoFollow {
+            append_bundle_autofollow_tag_wants(&mut want, &discovery.refs, bv, discovery.hash_kind);
+        }
+    }
     let effective_depth = if unshallow { None } else { depth };
     let shallow = shallow_boundaries.iter().cloned().collect::<Vec<_>>();
-    let mut result_stream = remote_client
-        .fetch_objects(
+    let trace_in_process_negotiation = want.is_empty()
+        || matches!(
+            &remote_client,
+            RemoteClient::Local(client) if !client.uses_custom_upload_pack()
+        )
+        || matches!(&remote_client, RemoteClient::Bundle(_));
+    if trace_in_process_negotiation {
+        crate::internal::protocol::packet_trace::trace_negotiation(
             &have,
             &want,
             &shallow,
             effective_depth,
-            &discovery.capabilities,
-            &discovery.shallow_boundaries,
-            discovery.version,
-            discovery.hash_kind,
-            filter,
-        )
-        .await
-        .map_err(|source| FetchError::FetchObjects {
-            remote: remote_config.url.clone(),
-            source,
-        })?;
+            active_filter_spec.as_deref(),
+        );
+    }
+    let (objects_fetched, bytes_received, keep_lock, pack_pin, pending_shallow_write) =
+        crate::internal::protocol::with_active_network_filter(
+            active_filter_spec.clone(),
+            run_negotiated_transport(
+                &have,
+                &want,
+                (0usize, 0usize, None, PackPinGuard(None), None),
+                || async {
+            let mut result_stream = remote_client
+                .fetch_objects(
+                    &have,
+                    &want,
+                    &shallow,
+                    effective_depth,
+                    unshallow,
+                    &discovery.capabilities,
+                    &discovery.shallow_boundaries,
+                    discovery.version,
+                    discovery.hash_kind,
+                    filter,
+                )
+                .await
+                .map_err(|source| FetchError::FetchObjects {
+                    remote: normalized_url.clone(),
+                    source,
+                })?;
 
-    let task = format!("fetch {}", remote_config.name);
-    let fetch_data =
-        read_fetch_stream_for_kind(&mut result_stream, output, &task, discovery.hash_kind).await?;
-    if matches!(&remote_client, RemoteClient::Http(_)) {
-        // Smart HTTP separates discovery (GET) and upload-pack (POST). A source
-        // can become shallower between them, and without `deepen` the POST need
-        // not repeat its new boundary. Recheck before persisting the pack or
-        // any refs, so the initial advertisement cannot hide a missing parent.
-        let latest = remote_client
-            .discovery_reference(UploadPack)
-            .await
-            .map_err(|source| FetchError::Discovery {
-                remote: normalized_url.clone(),
-                source,
-            })?;
-        if latest.shallow_boundaries != discovery.shallow_boundaries {
-            return Err(FetchError::ShallowAdvertisementChanged {
-                remote: normalized_url,
-            });
-        }
-    }
-    let objects_fetched = pack_object_count(&fetch_data.pack_data);
-    let bytes_received = fetch_data.pack_data.len();
-    let (keep_lock, install_lock, pack_file, pack_pin) =
-        write_pack_and_index(&fetch_data.pack_data, discovery.hash_kind, prior_results).await?;
-    // Pack::decode still consults git-internal's thread-local hash kind.
-    set_hash_kind(discovery.hash_kind);
-    // W2 §C.4.3: the `.keep` sentinel was created INSIDE
-    // `write_pack_and_index`, before the pack's final name became visible.
-    // The guard removes only a sentinel this fetch created on any error;
-    // success transfers it to the result until FETCH_HEAD is recorded.
-    let validate_network_history = matches!(
-        &remote_client,
-        RemoteClient::Http(_) | RemoteClient::Git(_) | RemoteClient::Ssh(_)
-    );
-    let received = Arc::new(ReceivedObjects::default());
-    let mut commit_edges = pack_file
-        .as_deref()
-        .map(|path| {
-            build_received_index(
-                path,
+            let task = format!("fetch {}", remote_config.name);
+            let mut fetch_data = read_fetch_stream_for_kind(
+                &mut result_stream,
+                output,
+                &task,
                 discovery.hash_kind,
-                validate_network_history,
-                Some(received.clone()),
             )
-        })
-        .transpose()?
-        .flatten();
-    // The pack and index are complete, so local readers can use them after the
-    // install lock is released. Keep the separate pin lease through the
-    // caller's FETCH_HEAD record, preventing same-pack fetches from sharing a
-    // `.keep` sentinel while either caller still needs it.
-    drop(install_lock);
-    // A shallow source advertises its boundaries during discovery. Without a
-    // deepen request Git does not repeat them in the pack response. Only record
-    // boundaries whose commits are present after indexing the fetched pack.
-    let mut shallow_updates = fetch_data.shallow;
-    let storage = &configured_storage;
-    if validate_network_history {
-        shallow_response_validation::validate_response_shallow_updates(
-            storage,
-            &want,
-            depth,
-            &shallow_boundaries,
-            &shallow_updates,
-            &fetch_data.unshallow,
-            discovery.hash_kind,
-        )?;
-    }
-    let advertised_boundaries = discovery
-        .shallow_boundaries
-        .iter()
-        .map(|boundary| {
-            ObjectHash::from_hex_for_kind(discovery.hash_kind, boundary)
-                .map(|oid| (boundary, oid))
-                .map_err(|source| FetchError::InvalidAdvertisedShallowBoundary {
-                    reason: format!("invalid object ID '{boundary}': {source}"),
+            .await?;
+            if matches!(&remote_client, RemoteClient::Http(_)) {
+                // Smart HTTP separates discovery (GET) and upload-pack (POST). A source
+                // can become shallower between them, and without `deepen` the POST need
+                // not repeat its new boundary. Recheck before persisting the pack or
+                // any refs, so the initial advertisement cannot hide a missing parent.
+                let latest = remote_client
+                    .discovery_reference(UploadPack)
+                    .await
+                    .map_err(|source| FetchError::Discovery {
+                        remote: normalized_url.clone(),
+                        source,
+                    })?;
+                if latest.shallow_boundaries != discovery.shallow_boundaries {
+                    return Err(FetchError::ShallowAdvertisementChanged {
+                        remote: normalized_url.clone(),
+                    });
+                }
+            }
+            let objects_fetched = fetch_data.object_count;
+            let bytes_received = fetch_data.pack_len;
+            let (keep_lock, install_lock, pack_file, pack_pin) =
+                if let Some(spool_path) = fetch_data.take_pack_spool_path() {
+                    crate::internal::protocol::packet_trace::write_packfile_trace_from_spool(
+                        &spool_path,
+                    );
+                    write_pack_and_index_from_file(
+                        &spool_path,
+                        fetch_data.pack_len,
+                        discovery.hash_kind,
+                        prior_results,
+                    )
+                    .await?
+                } else {
+                    (None, None, None, PackPinGuard(None))
+                };
+            // Pack::decode still consults git-internal's thread-local hash kind.
+            set_hash_kind(discovery.hash_kind);
+            // W2 §C.4.3: the `.keep` sentinel was created INSIDE
+            // `write_pack_and_index`, before the pack's final name became visible.
+            // The guard removes only a sentinel this fetch created on any error;
+            // success transfers it to the result until FETCH_HEAD is recorded.
+            let validate_network_history = matches!(
+                &remote_client,
+                RemoteClient::Http(_) | RemoteClient::Git(_) | RemoteClient::Ssh(_)
+            );
+            let received = Arc::new(ReceivedObjects::default());
+            let mut commit_edges = pack_file
+                .as_deref()
+                .map(|path| {
+                    build_received_index(
+                        path,
+                        discovery.hash_kind,
+                        validate_network_history,
+                        Some(received.clone()),
+                    )
                 })
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let boundary_ids = advertised_boundaries
-        .iter()
-        .map(|(_, oid)| *oid)
-        .collect::<Vec<_>>();
-    let boundary_presence = storage
-        .exist_checked_many(&boundary_ids)
-        .map_err(|source| FetchError::LocalState {
-            message: format!("failed to probe advertised shallow commits: {source}"),
-        })?;
-    let mut present_boundaries = Vec::new();
-    for (boundary, oid) in advertised_boundaries {
-        let present =
-            boundary_presence
-                .get(&oid)
-                .copied()
-                .ok_or_else(|| FetchError::LocalState {
-                    message: format!(
-                        "missing presence result for advertised shallow commit '{boundary}'"
-                    ),
+                .transpose()?
+                .flatten();
+            // The pack and index are complete, so local readers can use them after the
+            // install lock is released. Keep the separate pin lease through the
+            // caller's FETCH_HEAD record, preventing same-pack fetches from sharing a
+            // `.keep` sentinel while either caller still needs it.
+            drop(install_lock);
+            // A shallow source advertises its boundaries during discovery. Without a
+            // deepen request Git does not repeat them in the pack response. Only record
+            // boundaries whose commits are present after indexing the fetched pack.
+            let mut shallow_updates = fetch_data.shallow;
+            let storage = &configured_storage;
+            if validate_network_history {
+                shallow_response_validation::validate_response_shallow_updates(
+                    storage,
+                    &want,
+                    depth,
+                    &shallow_boundaries,
+                    &shallow_updates,
+                    &fetch_data.unshallow,
+                    discovery.hash_kind,
+                )?;
+            }
+            let advertised_boundaries = discovery
+                .shallow_boundaries
+                .iter()
+                .map(|boundary| {
+                    ObjectHash::from_hex_for_kind(discovery.hash_kind, boundary)
+                        .map(|oid| (boundary, oid))
+                        .map_err(|source| FetchError::InvalidAdvertisedShallowBoundary {
+                            reason: format!("invalid object ID '{boundary}': {source}"),
+                        })
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let boundary_ids = advertised_boundaries
+                .iter()
+                .map(|(_, oid)| *oid)
+                .collect::<Vec<_>>();
+            let boundary_presence =
+                storage
+                    .exist_checked_many(&boundary_ids)
+                    .map_err(|source| FetchError::LocalState {
+                        message: format!("failed to probe advertised shallow commits: {source}"),
+                    })?;
+            let mut present_boundaries = Vec::new();
+            for (boundary, oid) in advertised_boundaries {
+                let present = boundary_presence.get(&oid).copied().ok_or_else(|| {
+                    FetchError::LocalState {
+                        message: format!(
+                            "missing presence result for advertised shallow commit '{boundary}'"
+                        ),
+                    }
                 })?;
-        if !present {
-            continue;
-        }
-        present_boundaries.push((boundary, oid));
-    }
-    let present_ids = present_boundaries
-        .iter()
-        .map(|(_, oid)| *oid)
-        .collect::<Vec<_>>();
-    let mut loaded_parents = storage
-        .commit_parents_many(&present_ids)
-        .map_err(map_advertised_shallow_inspection_error)?;
-    let commit_parents = present_boundaries
-        .into_iter()
-        .map(|(boundary, oid)| {
-            let parents = loaded_parents
-                .remove(&oid)
-                .ok_or_else(|| FetchError::LocalState {
-                    message: format!(
-                        "missing parent result for advertised shallow commit '{boundary}'"
-                    ),
-                })?;
-            Ok((boundary, parents))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let parent_ids = commit_parents
-        .iter()
-        .flat_map(|(_, parents)| parents.iter().copied())
-        .collect::<Vec<_>>();
-    let parent_presence =
-        storage
-            .exist_checked_many(&parent_ids)
-            .map_err(|source| FetchError::LocalState {
-                message: format!("failed to probe parents of advertised shallow commits: {source}"),
-            })?;
-    for (boundary, parents) in commit_parents {
-        let mut missing_parent = false;
-        for parent in &parents {
-            let present = parent_presence
-                .get(parent)
-                .copied()
-                .ok_or_else(|| FetchError::LocalState {
-                    message: format!(
-                        "missing presence result for parent '{parent}' of advertised shallow commit '{boundary}'"
-                    )})?;
-            missing_parent |= !present;
-        }
-        if missing_parent {
-            shallow_updates.push(boundary.to_owned());
-        }
-    }
-    let final_boundaries = merged_shallow_boundaries(
-        shallow_boundaries,
-        &shallow_updates,
-        &fetch_data.unshallow,
-        discovery.hash_kind,
-    )?;
-    if validate_network_history {
-        validate_fetched_history(
-            storage,
-            &want,
-            commit_edges.as_mut(),
-            &fetch_data.unshallow,
-            &final_boundaries,
-            discovery.hash_kind,
-        )?;
-    }
-    record_received_objects(&received).await?;
-    if unshallow {
-        // `--unshallow` drops the shallow boundary records entirely.
-        write_shallow_boundaries(&BTreeSet::new())?;
-    } else if !shallow_updates.is_empty() || !fetch_data.unshallow.is_empty() {
-        write_shallow_boundaries(&final_boundaries)?;
-    }
+                if !present {
+                    continue;
+                }
+                present_boundaries.push((boundary, oid));
+            }
+            let present_ids = present_boundaries
+                .iter()
+                .map(|(_, oid)| *oid)
+                .collect::<Vec<_>>();
+            let mut loaded_parents = storage
+                .commit_parents_many(&present_ids)
+                .map_err(map_advertised_shallow_inspection_error)?;
+            let commit_parents = present_boundaries
+                .into_iter()
+                .map(|(boundary, oid)| {
+                    let parents =
+                        loaded_parents
+                            .remove(&oid)
+                            .ok_or_else(|| FetchError::LocalState {
+                                message: format!(
+                                    "missing parent result for advertised shallow commit '{boundary}'"
+                                ),
+                            })?;
+                    Ok((boundary, parents))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let parent_ids = commit_parents
+                .iter()
+                .flat_map(|(_, parents)| parents.iter().copied())
+                .collect::<Vec<_>>();
+            let parent_presence =
+                storage
+                    .exist_checked_many(&parent_ids)
+                    .map_err(|source| FetchError::LocalState {
+                        message: format!(
+                            "failed to probe parents of advertised shallow commits: {source}"
+                        ),
+                    })?;
+            for (boundary, parents) in commit_parents {
+                let mut missing_parent = false;
+                for parent in &parents {
+                    let present = parent_presence.get(parent).copied().ok_or_else(|| {
+                        FetchError::LocalState {
+                            message: format!(
+                                "missing presence result for parent '{parent}' of advertised shallow commit '{boundary}'"
+                            ),
+                        }
+                    })?;
+                    missing_parent |= !present;
+                }
+                if missing_parent {
+                    shallow_updates.push(boundary.to_owned());
+                }
+            }
+            let final_boundaries = merged_shallow_boundaries(
+                shallow_boundaries,
+                &shallow_updates,
+                &fetch_data.unshallow,
+                discovery.hash_kind,
+            )?;
+            if validate_network_history {
+                validate_fetched_history(
+                    storage,
+                    &want,
+                    commit_edges.as_mut(),
+                    &fetch_data.unshallow,
+                    &final_boundaries,
+                    discovery.hash_kind,
+                )?;
+            }
+            record_received_objects(&received).await?;
+            let pending_shallow_write = if unshallow {
+                // `--unshallow` drops the client's shallow boundaries while
+                // keeping any boundary inherent to a shallow local source.
+                if matches!(&remote_client, RemoteClient::Local(_)) {
+                    Some(final_boundaries)
+                } else {
+                    Some(BTreeSet::new())
+                }
+            } else if !shallow_updates.is_empty() || !fetch_data.unshallow.is_empty() {
+                Some(final_boundaries)
+            } else {
+                None
+            };
+            Ok((
+                objects_fetched,
+                bytes_received,
+                keep_lock,
+                pack_pin,
+                pending_shallow_write,
+            ))
+        },
+        ),
+    )
+    .await?;
 
     /// Reject a tag source whose peeled chain ends at a non-commit when the
     /// destination is branch-like (`RB/I997-01` AC5): a tag may name a tree/blob,
-    /// but a branch ref may not point at one.
-    async fn ensure_tag_plan_targets_commit(plan: &FetchRefPlan) -> Result<(), FetchError> {
-        if plan.destination.starts_with("refs/tags/") {
-            return Ok(());
+    /// but a branch ref may not point at one. Returns `Some(peeled_commit_oid)`
+    /// for non-tag destinations so branch updates (and deferred checked-out pull
+    /// integration) always carry the peeled commit OID.
+    async fn ensure_tag_plan_targets_commit(plan: &FetchRefPlan) -> Result<Option<String>, FetchError> {
+        if !plan.update_tracking || plan.destination.starts_with("refs/tags/") {
+            return Ok(None);
         }
         let Some(mut oid) =
             crate::internal::object_format::parse_repo_oid(&plan.reference._hash).ok()
@@ -3449,7 +5961,7 @@ async fn fetch_repository_with_result_reusing(
         };
         for _ in 0..32 {
             match tag::load_object_trait(&oid).await {
-                Ok(TagObject::Commit(_)) => return Ok(()),
+                Ok(TagObject::Commit(_)) => return Ok(Some(oid.to_string())),
                 Ok(TagObject::Tag(tag_object)) => oid = tag_object.object_hash,
                 Ok(TagObject::Tree(_) | TagObject::Blob(_)) => {
                     return Err(FetchError::InvalidRefspec {
@@ -3473,50 +5985,226 @@ async fn fetch_repository_with_result_reusing(
         })
     }
 
-    for plan in &ref_plans {
-        ensure_tag_plan_targets_commit(plan).await?;
+    for plan in &mut ref_plans {
+        if let Some(peeled_commit) = ensure_tag_plan_targets_commit(plan).await? {
+            plan.reference._hash = peeled_commit;
+        }
     }
 
-    let mut refs_updated = update_references(
-        &remote_config,
-        &ref_plans,
-        &ref_heads,
-        remote_head,
-        branch.clone(),
-        discovery.capabilities.clone(),
-        force,
-        update_head_ok,
-    )
-    .await?;
+    let mut deferred_checked_out_rejections: Vec<FetchRefRejection> = Vec::new();
+    if !skip_ref_updates
+        && !dry_run
+        && !update_head_ok
+        && let Some(checked_out_branch) = defer_checked_out_branch
+        && !repository_is_bare().await
+    {
+        let checked_out_ref = format!("refs/heads/{checked_out_branch}");
+        let current_head_oid = Head::current_commit().await.map(|oid| oid.to_string());
+        for plan in &mut ref_plans {
+            if !plan.update_tracking
+                || !plan.explicit_destination
+                || plan.destination != checked_out_ref
+            {
+                continue;
+            }
+            if current_head_oid.as_deref() != Some(plan.reference._hash.as_str()) {
+                let forced =
+                    fetch_update_is_forced(current_head_oid.as_deref(), &plan.reference._hash);
+                if forced && !force && !plan.force {
+                    deferred_checked_out_rejections.push(FetchRefRejection {
+                        remote_ref: plan.destination.clone(),
+                        old_oid: current_head_oid.clone(),
+                        new_oid: plan.reference._hash.clone(),
+                        reason: format!(
+                            "non-fast-forward update to '{}' requires '+' in the refspec",
+                            plan.destination
+                        ),
+                    });
+                    continue;
+                }
+            }
+            plan.update_tracking = false;
+        }
+    }
 
-    // Persist tags per the resolved mode. `All`: every advertised tag (already
-    // in `want`). `AutoFollow`: tags whose object/target is now present locally
-    // — annotated tag objects arrive via the `include-tag` capability when their
-    // target was fetched; lightweight tags need only their commit. `NoTags`: none.
+    // Determine tags to persist per the resolved mode BEFORE committing any
+    // references so `--atomic` can validate and commit tracking refs, fetched
+    // tags, reflogs, and remote HEAD together in ONE backend transaction.
+    // `All`: every advertised tag (already in `want`). `AutoFollow`: tags whose
+    // object/target is now present locally — annotated tag objects arrive via
+    // the `include-tag` capability when their target was fetched; lightweight
+    // tags need only their commit. `NoTags`: none.
     let tags_to_persist: Vec<DiscRef> = match tag_mode {
         TagFetchMode::NoTags => Vec::new(),
         TagFetchMode::All => discovered_tags,
         TagFetchMode::AutoFollow => select_autofollow_tags(&configured_storage, discovered_tags)?,
     };
-    let mut fetch_head_records = ref_plans
-        .iter()
-        .map(|plan| FetchHeadRecord {
-            oid: plan.reference._hash.clone(),
-            source_ref: plan.reference._ref.clone(),
-        })
-        .collect::<Vec<_>>();
-    fetch_head_records.extend(tags_to_persist.iter().map(|tag| FetchHeadRecord {
-        oid: tag._hash.clone(),
-        source_ref: tag._ref.clone(),
-    }));
-    refs_updated.extend(
-        persist_fetched_tags(
-            &tags_to_persist,
-            force,
-            matches!(tag_mode, TagFetchMode::All),
-        )
-        .await?,
+    let fetch_head_records = build_fetch_head_records(
+        &ref_plans,
+        &tags_to_persist,
+        tag_mode,
+        explicit_refspec,
+        explicit_destination,
     );
+    let fail_on_tag_conflict = matches!(tag_mode, TagFetchMode::All);
+
+    let partial_clone_guard = if persist_partial_clone
+        && !dry_run
+        && let Some(spec) = active_filter_spec.as_deref()
+    {
+        Some(persist_partial_clone_config_atomic(&remote_config.name, spec).await?)
+    } else {
+        None
+    };
+
+    let mut shallow_mutated = false;
+    if let Some(boundaries) = pending_shallow_write.as_ref() {
+        if let Err(err) = write_shallow_boundaries(boundaries) {
+            return Err(rollback_or_combine_error(partial_clone_guard.as_ref(), err).await);
+        }
+        shallow_mutated = true;
+    }
+
+    let (mut refs_updated, rejected, mut tag_rejections) = if skip_ref_updates {
+        // ADR-PL-07 / PL-10 / CFP-08: anonymous remote HEAD fetch and
+        // `clone --revision` direct-OID fetch write no tracking refs and must
+        // not mutate or remove any existing `refs/remotes/*`.
+        (Vec::new(), Vec::new(), Vec::new())
+    } else if !deferred_checked_out_rejections.is_empty() {
+        (Vec::new(), deferred_checked_out_rejections, Vec::new())
+    } else {
+        let outcome = match update_references(
+            &remote_config,
+            &ref_plans,
+            &ref_heads,
+            remote_head,
+            branch.clone().or_else(|| multi_refspecs.first().cloned()),
+            discovery.capabilities.clone(),
+            force,
+            update_head_ok,
+            atomic.then_some(FetchTagPersistence {
+                tags: &tags_to_persist,
+                force,
+                fail_on_conflict: fail_on_tag_conflict,
+            }),
+        )
+        .await
+        {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                let guard = (!shallow_mutated)
+                    .then_some(partial_clone_guard.as_ref())
+                    .flatten();
+                return Err(rollback_or_combine_error(guard, err).await);
+            }
+        };
+        (
+            outcome.refs_updated,
+            outcome.ref_rejections,
+            outcome.tag_rejections,
+        )
+    };
+
+    let build_keep_handles = |pack_pin: PackPinGuard, keep_lock: Option<PackKeepHold>| {
+        let new_sentinel = pack_pin.into_path();
+        match keep_lock {
+            Some(PackKeepHold::Fresh { lock, keep_path }) => (
+                Some(Arc::new(Mutex::new(Some(PackKeepLease {
+                    _lock: lock,
+                    keep_path,
+                    owned_sentinel: new_sentinel.clone(),
+                })))),
+                new_sentinel,
+            ),
+            Some(PackKeepHold::Shared { lease, sentinel }) => (Some(lease), sentinel),
+            None => (None, None),
+        }
+    };
+
+    if !rejected.is_empty() {
+        let message = rejected[0].reason.clone();
+        let guard = (!shallow_mutated)
+            .then_some(partial_clone_guard.as_ref())
+            .flatten();
+        let combined_error =
+            rollback_or_combine_error(guard, FetchError::RefUpdateRejected { message }).await;
+        let (pack_keep_lock, keep_sentinel) = build_keep_handles(pack_pin, keep_lock);
+        return Ok((
+            FetchRepositoryResult {
+                pack_keep_sentinel: keep_sentinel,
+                pack_keep_lock,
+                remote: remote_config.name,
+                url: normalized_url,
+                display_remote,
+                refs_updated: Vec::new(),
+                rejected,
+                objects_fetched,
+                bytes_received,
+                pruned: Vec::new(),
+                fetch_head_records: Vec::new(),
+                tracked_ref_mappings: Vec::new(),
+            },
+            remote_head_oid,
+            Some(combined_error),
+        ));
+    }
+
+    if skip_ref_updates || !atomic {
+        let (tag_updates, separate_tag_rejections) =
+            match persist_fetched_tags(&tags_to_persist, force, fail_on_tag_conflict, atomic).await
+            {
+                Ok(result) => result,
+                Err(err) => {
+                    let guard = (!shallow_mutated && refs_updated.is_empty())
+                        .then_some(partial_clone_guard.as_ref())
+                        .flatten();
+                    return Err(rollback_or_combine_error(guard, err).await);
+                }
+            };
+        refs_updated.extend(tag_updates);
+        tag_rejections = separate_tag_rejections;
+    }
+
+    if !tag_rejections.is_empty() {
+        let guard = (!shallow_mutated && (atomic || refs_updated.is_empty()))
+            .then_some(partial_clone_guard.as_ref())
+            .flatten();
+        let tags = tag_rejections
+            .iter()
+            .map(|r| r.remote_ref.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let combined_error =
+            rollback_or_combine_error(guard, FetchError::TagConflict { tags }).await;
+        if !porcelain && !output.is_json() {
+            for rej in &tag_rejections {
+                let short = rej
+                    .remote_ref
+                    .strip_prefix("refs/tags/")
+                    .unwrap_or(&rej.remote_ref);
+                eprintln!(" ! [rejected]        {short} -> {short}  (would clobber existing tag)");
+            }
+        }
+        let (pack_keep_lock, keep_sentinel) = build_keep_handles(pack_pin, keep_lock);
+        return Ok((
+            FetchRepositoryResult {
+                pack_keep_sentinel: keep_sentinel,
+                pack_keep_lock,
+                remote: remote_config.name,
+                url: normalized_url,
+                display_remote,
+                refs_updated: if atomic { Vec::new() } else { refs_updated },
+                rejected: tag_rejections,
+                objects_fetched,
+                bytes_received,
+                pruned: Vec::new(),
+                fetch_head_records: Vec::new(),
+                tracked_ref_mappings: Vec::new(),
+            },
+            remote_head_oid,
+            Some(combined_error),
+        ));
+    }
 
     // Dependency-graph notes (`refs/notes/deps`, lore.md 3.2). When `--notes` (or
     // the persisted `remote.<name>.fetchNotesDeps` opt-in) is set, pull the
@@ -3541,10 +6229,9 @@ async fn fetch_repository_with_result_reusing(
     let pruned = if prune {
         prune_after_fetch(
             &remote_config.name,
-            &prune_branch_names,
             &discovery.refs,
             false,
-            cli_prune_refspec.as_deref(),
+            &cli_prune_refspecs,
         )
         .await?
     } else {
@@ -3556,7 +6243,8 @@ async fn fetch_repository_with_result_reusing(
     // `fetch.pruneTags` / `remote.<name>.pruneTags`) and no explicit refspec is
     // given (Git parity).
     let config_prune_tags = fetch_prune_tags_configured(&remote_config.name).await?;
-    let effective_prune_tags = (prune_tags || config_prune_tags) && prune && branch.is_none();
+    let effective_prune_tags =
+        (prune_tags || config_prune_tags) && prune && branch.is_none() && !is_multi_refspec;
     if effective_prune_tags {
         let pruned_tags = prune_stale_tags(&remote_config.name, &discovery.refs, dry_run).await?;
         if !pruned_tags.is_empty() && !crate::utils::output::structured_output_active() {
@@ -3566,30 +6254,40 @@ async fn fetch_repository_with_result_reusing(
         }
     }
 
-    let new_sentinel = pack_pin.into_path();
-    let (pack_keep_lock, keep_sentinel) = match keep_lock {
-        Some(PackKeepHold::Fresh { lock, keep_path }) => (
-            Some(Arc::new(Mutex::new(Some(PackKeepLease {
-                _lock: lock,
-                keep_path,
-                owned_sentinel: new_sentinel.clone(),
-            })))),
-            new_sentinel,
-        ),
-        Some(PackKeepHold::Shared { lease, sentinel }) => (Some(lease), sentinel),
-        None => (None, None),
+    let resolved_direct_oid = if remote_head_only {
+        remote_head_oid
+    } else {
+        ref_plans
+            .iter()
+            .find(|plan| !plan.update_tracking)
+            .map(|plan| plan.reference._hash.clone())
     };
-    Ok(FetchRepositoryResult {
-        pack_keep_sentinel: keep_sentinel,
-        pack_keep_lock,
-        remote: remote_config.name,
-        url: normalized_url,
-        refs_updated,
-        objects_fetched,
-        bytes_received,
-        pruned,
-        fetch_head_records,
+    let tracked_ref_mappings = ref_plans
+        .iter()
+        .filter(|plan| plan.update_tracking)
+        .map(|plan| (plan.reference._ref.clone(), plan.destination.clone()))
+        .collect();
+    let (pack_keep_lock, keep_sentinel) = build_keep_handles(pack_pin, keep_lock);
+    Ok((
+        FetchRepositoryResult {
+            pack_keep_sentinel: keep_sentinel,
+            pack_keep_lock,
+            remote: remote_config.name,
+            url: normalized_url,
+            display_remote,
+            refs_updated,
+            rejected: Vec::new(),
+            objects_fetched,
+            bytes_received,
+            pruned,
+            fetch_head_records,
+            tracked_ref_mappings,
+        },
+        resolved_direct_oid,
+        None,
+    ))
     })
+    .await
 }
 
 /// Effective `--notes` opt-in for a remote: the CLI flag OR the persisted
@@ -3638,61 +6336,337 @@ async fn fetch_deps_notes(remote_client: &RemoteClient) -> Vec<String> {
     }
 }
 
+/// Owns a spooled pack temporary file (`tmp_pack_*`) and removes it on drop
+/// unless explicitly disarmed after atomic promotion to its final pack path.
+#[derive(Debug)]
+struct PackSpoolGuard {
+    path: Option<PathBuf>,
+}
+
+impl PackSpoolGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn take_path(&mut self) -> Option<PathBuf> {
+        self.path.take()
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+
+    #[cfg(test)]
+    fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+}
+
+impl Drop for PackSpoolGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+/// Lazily created buffered writer for streaming incoming pack bytes to
+/// `.libra/objects/pack/tmp_pack_*` (with `Drop` cleanup on error/cancel).
+///
+/// Field ordering guarantees `writer` closes before `guard` unlinks on drop.
+struct PackSpoolWriter {
+    writer: Option<BufWriter<fs::File>>,
+    guard: Option<PackSpoolGuard>,
+}
+
+impl PackSpoolWriter {
+    fn new() -> Self {
+        Self {
+            writer: None,
+            guard: None,
+        }
+    }
+
+    fn ensure_open(&mut self) -> Result<&mut BufWriter<fs::File>, FetchError> {
+        if self.writer.is_none() {
+            let spool_dir = match path::try_objects() {
+                Ok(objects_dir) => {
+                    let pack_dir = objects_dir.join("pack");
+                    fs::create_dir_all(&pack_dir).map_err(|source| FetchError::PackDirCreate {
+                        path: pack_dir.clone(),
+                        source,
+                    })?;
+                    pack_dir
+                }
+                Err(_) => std::env::temp_dir(),
+            };
+            let temp = tempfile::Builder::new()
+                .prefix("tmp_pack_")
+                .tempfile_in(&spool_dir)
+                .map_err(|source| FetchError::PackWrite {
+                    path: spool_dir.clone(),
+                    source,
+                })?;
+            let (file, path) = temp.keep().map_err(|error| FetchError::PackWrite {
+                path: error.file.path().to_path_buf(),
+                source: error.error,
+            })?;
+            self.guard = Some(PackSpoolGuard::new(path));
+            self.writer = Some(BufWriter::with_capacity(64 * 1024, file));
+        }
+        Ok(self.writer.as_mut().expect("spool writer initialized"))
+    }
+
+    fn write_chunk(&mut self, chunk: &[u8]) -> Result<(), FetchError> {
+        if chunk.is_empty() {
+            return Ok(());
+        }
+        let writer = self.ensure_open()?;
+        writer.write_all(chunk).map_err(|source| {
+            let path = self
+                .guard
+                .as_ref()
+                .and_then(|g| g.path.clone())
+                .unwrap_or_default();
+            FetchError::PackWrite { path, source }
+        })
+    }
+
+    fn finish(mut self) -> Result<Option<PackSpoolGuard>, FetchError> {
+        if let Some(mut writer) = self.writer.take() {
+            writer.flush().map_err(|source| {
+                let path = self
+                    .guard
+                    .as_ref()
+                    .and_then(|g| g.path.clone())
+                    .unwrap_or_default();
+                FetchError::PackWrite { path, source }
+            })?;
+        }
+        Ok(self.guard.take())
+    }
+}
+
 #[derive(Debug, Default)]
 struct FetchStreamData {
-    pack_data: Vec<u8>,
+    pack_spool: Option<PackSpoolGuard>,
+    pack_len: usize,
+    object_count: usize,
+    #[cfg_attr(not(test), allow(dead_code))]
+    max_chunk_buffer_bytes: usize,
     shallow: Vec<String>,
     unshallow: Vec<String>,
+}
+
+impl FetchStreamData {
+    fn take_pack_spool_path(&mut self) -> Option<PathBuf> {
+        self.pack_spool
+            .take()
+            .and_then(|mut guard| guard.take_path())
+    }
+
+    #[cfg(test)]
+    fn read_spooled_pack_bytes(&self) -> Vec<u8> {
+        match self.pack_spool.as_ref().and_then(PackSpoolGuard::path) {
+            Some(path) => fs::read(path).expect("read spooled pack bytes"),
+            None => Vec::new(),
+        }
+    }
 }
 
 const MAX_RESPONSE_SHALLOW_BOUNDARIES: usize = 4096;
 const MAX_RESPONSE_SHALLOW_PACKETS: usize = 8192;
 
-/// Tracks packfile boundaries so fetch can finish once the pack checksum is
-/// present, even if the SSH transport stays open after `git-upload-pack` is done.
-#[derive(Default)]
+/// Tracks packfile boundaries in O(1) memory so fetch can finish once the pack
+/// checksum is present, even if the SSH transport stays open after
+/// `git-upload-pack` is done, without retaining the pack bytes in RAM.
 struct PackCompletionTracker {
     hash_kind: HashKind,
     object_count: Option<usize>,
     objects_seen: usize,
     offset: usize,
-    current_object: Option<PackObjectInflate>,
+    header_buf: [u8; 12],
+    header_len: usize,
+    entry_header_buf: Vec<u8>,
+    current_inflater: Option<flate2::Decompress>,
+    hasher: Option<HashAlgorithm>,
+    trailer_buf: [u8; 32],
+    trailer_len: usize,
+    failed: bool,
     complete: bool,
 }
 
-struct PackObjectInflate {
-    start: usize,
-    inflater: flate2::Decompress,
+impl Default for PackCompletionTracker {
+    fn default() -> Self {
+        Self::new(HashKind::default())
+    }
 }
 
 impl PackCompletionTracker {
     fn new(hash_kind: HashKind) -> Self {
         Self {
             hash_kind,
-            ..Self::default()
+            object_count: None,
+            objects_seen: 0,
+            offset: 0,
+            header_buf: [0_u8; 12],
+            header_len: 0,
+            entry_header_buf: Vec::new(),
+            current_inflater: None,
+            hasher: Some(HashAlgorithm::new_for_kind(hash_kind)),
+            trailer_buf: [0_u8; 32],
+            trailer_len: 0,
+            failed: false,
+            complete: false,
         }
     }
 
-    fn observe(&mut self, pack_data: &[u8]) -> bool {
+    fn observe_chunk(&mut self, mut chunk: &[u8]) -> bool {
         if self.complete {
             return true;
         }
-
-        if self.object_count.is_none() && !self.read_header(pack_data) {
+        if self.failed || chunk.is_empty() {
             return false;
+        }
+
+        // 1. Parse the 12-byte PACK header incrementally.
+        if self.object_count.is_none() {
+            let need = 12 - self.header_len;
+            let take = chunk.len().min(need);
+            self.header_buf[self.header_len..self.header_len + take]
+                .copy_from_slice(&chunk[..take]);
+            self.header_len += take;
+            chunk = &chunk[take..];
+            if self.header_len < 12 {
+                return false;
+            }
+            let header = self.header_buf;
+            if !self.read_header(&header) {
+                self.failed = true;
+                return false;
+            }
+            if let Some(hasher) = self.hasher.as_mut() {
+                hasher.update(&header);
+            }
         }
 
         let Some(object_count) = self.object_count else {
             return false;
         };
 
+        // 2. Advance through all `object_count` objects in streaming fashion.
+        let mut scratch_out = [0_u8; 8192];
         while self.objects_seen < object_count {
-            if !self.advance_object(pack_data) {
+            if self.current_inflater.is_none() {
+                if chunk.is_empty() {
+                    return false;
+                }
+                let mut parsed = false;
+                while !chunk.is_empty() {
+                    let byte = chunk[0];
+                    chunk = &chunk[1..];
+                    self.entry_header_buf.push(byte);
+                    if self.entry_header_buf.len() > 64 {
+                        self.failed = true;
+                        return false;
+                    }
+                    if self.entry_header_buf.len() == 1 {
+                        let object_type = (byte >> 4) & 0b111;
+                        if !matches!(object_type, 1..=4 | 6 | 7) {
+                            self.failed = true;
+                            return false;
+                        }
+                    }
+                    if let Some(hdr_len) = parse_pack_entry_data_offset(
+                        &self.entry_header_buf,
+                        0,
+                        self.hash_kind.size(),
+                    ) {
+                        debug_assert_eq!(hdr_len, self.entry_header_buf.len());
+                        if let Some(hasher) = self.hasher.as_mut() {
+                            hasher.update(&self.entry_header_buf);
+                        }
+                        self.offset = self.offset.saturating_add(hdr_len);
+                        self.entry_header_buf.clear();
+                        self.current_inflater = Some(flate2::Decompress::new(true));
+                        parsed = true;
+                        break;
+                    }
+                }
+                if !parsed {
+                    return false;
+                }
+            }
+
+            let inflater = self
+                .current_inflater
+                .as_mut()
+                .expect("inflater initialized");
+            loop {
+                let before_in = inflater.total_in();
+                let before_out = inflater.total_out();
+                let status = match inflater.decompress(
+                    chunk,
+                    &mut scratch_out,
+                    flate2::FlushDecompress::None,
+                ) {
+                    Ok(status) => status,
+                    Err(_) => {
+                        self.failed = true;
+                        return false;
+                    }
+                };
+                let consumed = (inflater.total_in() - before_in) as usize;
+                if consumed > 0 {
+                    if let Some(hasher) = self.hasher.as_mut() {
+                        hasher.update(&chunk[..consumed]);
+                    }
+                    self.offset = self.offset.saturating_add(consumed);
+                    chunk = &chunk[consumed..];
+                }
+                if matches!(status, flate2::Status::StreamEnd) {
+                    break;
+                }
+                if consumed == 0 && before_out == inflater.total_out() {
+                    return false;
+                }
+            }
+
+            self.current_inflater = None;
+            self.objects_seen += 1;
+        }
+
+        // 3. Accumulate trailing checksum bytes and validate exact pack end.
+        let hash_len = self.hash_kind.size();
+        if !chunk.is_empty() {
+            let need = hash_len - self.trailer_len;
+            let take = chunk.len().min(need);
+            self.trailer_buf[self.trailer_len..self.trailer_len + take]
+                .copy_from_slice(&chunk[..take]);
+            self.trailer_len += take;
+            chunk = &chunk[take..];
+            if !chunk.is_empty() {
+                self.failed = true;
                 return false;
             }
         }
 
-        self.complete = self.has_valid_trailing_checksum(pack_data);
+        if self.trailer_len == hash_len {
+            let Some(hasher) = self.hasher.take() else {
+                self.failed = true;
+                return false;
+            };
+            let expected = hasher.finalize_object_hash();
+            let valid =
+                ObjectHash::from_bytes_for_kind(self.hash_kind, &self.trailer_buf[..hash_len])
+                    .is_ok_and(|actual| actual == expected);
+            if valid {
+                self.complete = true;
+            } else {
+                self.failed = true;
+            }
+        }
+
         self.complete
     }
 
@@ -3712,81 +6686,6 @@ impl PackCompletionTracker {
         self.object_count = Some(object_count as usize);
         self.offset = 12;
         true
-    }
-
-    fn advance_object(&mut self, pack_data: &[u8]) -> bool {
-        if self.current_object.is_none() {
-            let Some(data_offset) =
-                parse_pack_entry_data_offset(pack_data, self.offset, self.hash_kind.size())
-            else {
-                return false;
-            };
-            self.current_object = Some(PackObjectInflate {
-                start: data_offset,
-                inflater: flate2::Decompress::new(true),
-            });
-        }
-
-        let complete_offset = {
-            let Some(current) = self.current_object.as_mut() else {
-                return false;
-            };
-            let mut output = [0_u8; 8192];
-            loop {
-                let consumed = current.inflater.total_in() as usize;
-                let Some(input_offset) = current.start.checked_add(consumed) else {
-                    return false;
-                };
-                let Some(input) = pack_data.get(input_offset..) else {
-                    return false;
-                };
-                if input.is_empty() {
-                    return false;
-                }
-
-                let before_in = current.inflater.total_in();
-                let before_out = current.inflater.total_out();
-                let status = match current.inflater.decompress(
-                    input,
-                    &mut output,
-                    flate2::FlushDecompress::None,
-                ) {
-                    Ok(status) => status,
-                    Err(_) => return false,
-                };
-                if matches!(status, flate2::Status::StreamEnd) {
-                    break current
-                        .start
-                        .checked_add(current.inflater.total_in() as usize);
-                }
-                if before_in == current.inflater.total_in()
-                    && before_out == current.inflater.total_out()
-                {
-                    return false;
-                }
-            }
-        };
-
-        let Some(complete_offset) = complete_offset else {
-            return false;
-        };
-        self.offset = complete_offset;
-        self.current_object = None;
-        self.objects_seen += 1;
-        true
-    }
-
-    fn has_valid_trailing_checksum(&self, pack_data: &[u8]) -> bool {
-        let hash_len = self.hash_kind.size();
-        let Some(end) = self.offset.checked_add(hash_len) else {
-            return false;
-        };
-        if pack_data.len() != end {
-            return false;
-        }
-        let expected = ObjectHash::new_for_kind(self.hash_kind, &pack_data[..self.offset]);
-        ObjectHash::from_bytes_for_kind(self.hash_kind, &pack_data[self.offset..end])
-            .is_ok_and(|actual| actual == expected)
     }
 }
 
@@ -3835,6 +6734,7 @@ async fn read_fetch_stream_for_kind(
 ) -> Result<FetchStreamData, FetchError> {
     let mut reader = StreamReader::new(result_stream);
     let mut data_out = FetchStreamData::default();
+    let mut spool_writer = PackSpoolWriter::new();
     let mut pack_completion = PackCompletionTracker::new(hash_kind);
     let mut ready_tail_bytes = None;
     let mut reach_pack = false;
@@ -3939,11 +6839,13 @@ async fn read_fetch_stream_for_kind(
             }
             if data.starts_with(b"PACK") {
                 reach_pack = true;
-                data_out.pack_data.extend(&data);
+                data_out.max_chunk_buffer_bytes = data_out.max_chunk_buffer_bytes.max(data.len());
+                spool_writer.write_chunk(&data)?;
+                data_out.pack_len += data.len();
                 if let Some(progress) = &progress {
-                    progress.tick(data_out.pack_data.len() as u64);
+                    progress.tick(data_out.pack_len as u64);
                 }
-                let _ = pack_completion.observe(&data_out.pack_data);
+                let _ = pack_completion.observe_chunk(&data);
                 continue;
             }
         }
@@ -3955,19 +6857,21 @@ async fn read_fetch_stream_for_kind(
             if let Some((&code, payload)) = data.split_first() {
                 match code {
                     1 => {
-                        let bytes_per_sec =
-                            data_out.pack_data.len() as f64 / time.elapsed().as_secs_f64();
-                        let total = util::auto_unit_bytes(data_out.pack_data.len() as u64);
+                        let bytes_per_sec = data_out.pack_len as f64 / time.elapsed().as_secs_f64();
+                        let total = util::auto_unit_bytes(data_out.pack_len as u64);
                         let bps = util::auto_unit_bytes(bytes_per_sec as u64);
                         if let Some(bar) = &bar {
                             bar.set_message(format!("Receiving objects: {total:.2} | {bps:.2}/s"));
                             bar.tick();
                         }
-                        data_out.pack_data.extend(payload);
+                        data_out.max_chunk_buffer_bytes =
+                            data_out.max_chunk_buffer_bytes.max(payload.len());
+                        spool_writer.write_chunk(payload)?;
+                        data_out.pack_len += payload.len();
                         if let Some(progress) = &progress {
-                            progress.tick(data_out.pack_data.len() as u64);
+                            progress.tick(data_out.pack_len as u64);
                         }
-                        let _ = pack_completion.observe(&data_out.pack_data);
+                        let _ = pack_completion.observe_chunk(payload);
                     }
                     2 => handle_remote_progress(
                         payload,
@@ -4031,18 +6935,20 @@ async fn read_fetch_stream_for_kind(
     // The pack started but the stream ended before it was complete (a truncated
     // or half-delivered pack). Fail loudly with a clear protocol error rather
     // than handing a partial pack downstream — references are never updated on
-    // this path, so the already-received objects are simply left for `gc`.
+    // this path, and `spool_writer`'s drop guard removes the partial temp file.
     if reach_pack && !pack_completion.complete {
         tracing::warn!(
             "incomplete pack received: {} bytes before the stream ended; \
              discarding — references were not updated",
-            data_out.pack_data.len()
+            data_out.pack_len
         );
         return Err(FetchError::IncompletePack {
-            received: data_out.pack_data.len(),
+            received: data_out.pack_len,
         });
     }
 
+    data_out.pack_spool = spool_writer.finish()?;
+    data_out.object_count = pack_completion.object_count.unwrap_or(0);
     Ok(data_out)
 }
 
@@ -4241,13 +7147,6 @@ impl Drop for PackPinGuard {
     }
 }
 
-/// Serialize installers of the same content-addressed pack across processes.
-/// The lock file is persistent, but the OS lock is released on process death.
-#[derive(Debug)]
-struct PackInstallLock {
-    _file: fs::File,
-}
-
 /// An early caller error may discard the result before FETCH_HEAD is written.
 /// In that case the pin remains as a safe recovery marker; only explicit
 /// `release_pack_pin` removes a sentinel after the roots are durable.
@@ -4269,93 +7168,33 @@ enum PackKeepHold {
     },
 }
 
-impl PackInstallLock {
-    async fn acquire(path: &Path, timeout: Duration) -> Result<Self, FetchError> {
-        let deadline = Instant::now() + timeout;
-        loop {
-            match try_lock_pack_install(path) {
-                Ok(Some(file)) => return Ok(Self { _file: file }),
-                Ok(None) if Instant::now() < deadline => {
-                    tokio::time::sleep(Duration::from_millis(20)).await;
+use crate::utils::pack_install_lock::PackInstallLock;
+#[cfg(all(test, unix))]
+use crate::utils::pack_install_lock::try_lock_pack_install;
+
+async fn acquire_fetch_pack_install_lock(
+    path: &Path,
+    timeout: Duration,
+) -> Result<PackInstallLock, FetchError> {
+    PackInstallLock::acquire(path, timeout)
+        .await
+        .map_err(|source| {
+            if source.kind() == io::ErrorKind::TimedOut {
+                FetchError::LocalState {
+                    message: format!(
+                        "timed out waiting for another fetch to install pack '{}'; retry after it finishes",
+                        path.display()
+                    ),
                 }
-                Ok(None) => {
-                    return Err(FetchError::LocalState {
-                        message: format!(
-                            "timed out waiting for another fetch to install pack '{}'; retry after it finishes",
-                            path.display()
-                        ),
-                    });
-                }
-                Err(source) => {
-                    return Err(FetchError::LocalState {
-                        message: format!(
-                            "failed to lock pack installation '{}': {source}",
-                            path.display()
-                        ),
-                    });
+            } else {
+                FetchError::LocalState {
+                    message: format!(
+                        "failed to lock pack installation '{}': {source}",
+                        path.display()
+                    ),
                 }
             }
-        }
-    }
-}
-
-#[cfg(unix)]
-fn try_lock_pack_install(path: &Path) -> io::Result<Option<fs::File>> {
-    use std::os::fd::AsRawFd;
-
-    // Rust requires write access when creating a file. A later user in a
-    // shared repository may only have read access to the persistent lock file,
-    // which is sufficient for flock, so open existing files read-only.
-    let file = match fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-    {
-        Ok(file) => file,
-        Err(source) if source.kind() == io::ErrorKind::AlreadyExists => fs::File::open(path)?,
-        Err(source) => return Err(source),
-    };
-    // SAFETY: flock operates on the owned descriptor, which outlives the lock.
-    let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-    if result == 0 {
-        return Ok(Some(file));
-    }
-    let source = io::Error::last_os_error();
-    match source.raw_os_error() {
-        Some(code) if code == libc::EWOULDBLOCK || code == libc::EAGAIN => Ok(None),
-        _ => Err(source),
-    }
-}
-
-#[cfg(windows)]
-fn try_lock_pack_install(path: &Path) -> io::Result<Option<fs::File>> {
-    use std::os::windows::fs::OpenOptionsExt;
-
-    let open = match fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .share_mode(0)
-        .open(path)
-    {
-        Ok(file) => Ok(file),
-        Err(source) if source.kind() == io::ErrorKind::AlreadyExists => {
-            fs::OpenOptions::new().read(true).share_mode(0).open(path)
-        }
-        Err(source) => Err(source),
-    };
-    match open {
-        Ok(file) => Ok(Some(file)),
-        Err(source) if matches!(source.raw_os_error(), Some(32 | 33)) => Ok(None),
-        Err(source) => Err(source),
-    }
-}
-
-#[cfg(all(not(unix), not(windows)))]
-fn try_lock_pack_install(_path: &Path) -> io::Result<Option<fs::File>> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "cross-process pack installation locking is unsupported on this platform",
-    ))
+        })
 }
 
 fn files_are_identical(left: &Path, right: &Path) -> io::Result<bool> {
@@ -4485,8 +7324,175 @@ pub(crate) async fn install_fetched_pack(
     })
 }
 
-async fn write_pack_and_index(
-    pack_data: &[u8],
+/// Best-effort directory `fsync` so newly published pack/index directory
+/// entries survive a crash, propagating real I/O errors while ignoring
+/// platforms/filesystems that reject directory syncing.
+fn fsync_dir(dir: &Path) -> io::Result<()> {
+    match fs::File::open(dir) {
+        Ok(handle) => match handle.sync_all() {
+            Ok(()) => Ok(()),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::InvalidInput
+                        | io::ErrorKind::Unsupported
+                        | io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                Ok(())
+            }
+            Err(error) => Err(error),
+        },
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::PermissionDenied
+                    | io::ErrorKind::Unsupported
+                    | io::ErrorKind::InvalidInput
+            ) =>
+        {
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Stream-hash `spool_path` in 64 KiB chunks and verify its trailing `hash_len`
+/// checksum without loading the entire pack into memory.
+fn verify_spooled_pack_checksum(
+    spool_path: &Path,
+    pack_len: usize,
+    hash_kind: HashKind,
+) -> Result<ObjectHash, FetchError> {
+    let hash_len = hash_kind.size();
+    let payload_len = pack_len
+        .checked_sub(hash_len)
+        .ok_or(FetchError::ChecksumMismatch)?;
+
+    let file = fs::File::open(spool_path).map_err(|source| FetchError::PackWrite {
+        path: spool_path.to_path_buf(),
+        source,
+    })?;
+    let actual_len = file
+        .metadata()
+        .map_err(|source| FetchError::PackWrite {
+            path: spool_path.to_path_buf(),
+            source,
+        })?
+        .len();
+    if actual_len != pack_len as u64 {
+        return Err(FetchError::ChecksumMismatch);
+    }
+
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut hasher = HashAlgorithm::new_for_kind(hash_kind);
+    let mut buf = [0_u8; 64 * 1024];
+    let mut remaining = payload_len;
+    while remaining > 0 {
+        let to_read = remaining.min(buf.len());
+        reader
+            .read_exact(&mut buf[..to_read])
+            .map_err(|source| FetchError::PackWrite {
+                path: spool_path.to_path_buf(),
+                source,
+            })?;
+        hasher.update(&buf[..to_read]);
+        remaining -= to_read;
+    }
+
+    let mut trailer = [0_u8; 32];
+    reader
+        .read_exact(&mut trailer[..hash_len])
+        .map_err(|source| FetchError::PackWrite {
+            path: spool_path.to_path_buf(),
+            source,
+        })?;
+    let computed = hasher.finalize_object_hash();
+    let checksum = ObjectHash::from_bytes_for_kind(hash_kind, &trailer[..hash_len])
+        .map_err(|_| FetchError::ChecksumMismatch)?;
+    if computed != checksum {
+        return Err(FetchError::ChecksumMismatch);
+    }
+    Ok(checksum)
+}
+
+/// Stream-copy `src` into a new temp file in `pack_dir`, apply permissions,
+/// `fsync`, and atomically publish at `dst` (fallback when `rename` hits
+/// `EXDEV` across filesystems).
+fn promote_pack_across_devices(
+    src: &Path,
+    dst: &Path,
+    pack_dir: &Path,
+    #[cfg_attr(not(unix), allow(unused_variables))] install_lock_path: &Path,
+) -> Result<(), FetchError> {
+    let mut reader = BufReader::with_capacity(
+        64 * 1024,
+        fs::File::open(src).map_err(|source| FetchError::PackWrite {
+            path: src.to_path_buf(),
+            source,
+        })?,
+    );
+    let mut temporary_pack =
+        tempfile::NamedTempFile::new_in(pack_dir).map_err(|source| FetchError::PackWrite {
+            path: dst.to_path_buf(),
+            source,
+        })?;
+    io::copy(&mut reader, &mut temporary_pack).map_err(|source| FetchError::PackWrite {
+        path: dst.to_path_buf(),
+        source,
+    })?;
+    temporary_pack
+        .flush()
+        .map_err(|source| FetchError::PackWrite {
+            path: dst.to_path_buf(),
+            source,
+        })?;
+    #[cfg(unix)]
+    {
+        let permissions = fs::metadata(install_lock_path)
+            .map_err(|source| FetchError::PackWrite {
+                path: dst.to_path_buf(),
+                source,
+            })?
+            .permissions();
+        fs::set_permissions(temporary_pack.path(), permissions).map_err(|source| {
+            FetchError::PackWrite {
+                path: dst.to_path_buf(),
+                source,
+            }
+        })?;
+    }
+    temporary_pack
+        .as_file_mut()
+        .sync_all()
+        .map_err(|source| FetchError::PackWrite {
+            path: dst.to_path_buf(),
+            source,
+        })?;
+    match temporary_pack.persist_noclobber(dst) {
+        Ok(_) => Ok(()),
+        Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        Err(error) => Err(FetchError::PackWrite {
+            path: dst.to_path_buf(),
+            source: error.error,
+        }),
+    }
+}
+
+fn sync_spooled_pack(path: &Path) -> io::Result<()> {
+    fs::OpenOptions::new().write(true).open(path)?.sync_all()
+}
+
+/// Verify a spooled temporary pack file in streaming fashion, acquire the pack
+/// locks in order (`PackKeepHold` → `PackInstallLock` → `PackPinGuard`), handle
+/// existing `pack-{checksum}.pack` collisions (idempotent reuse or fail-closed
+/// on corruption), and atomically promote `spool_path` to `pack-{checksum}.pack`.
+///
+/// Always cleans up `spool_path` via a `Drop` guard on empty packs, errors,
+/// cancellation, or idempotent reuse of an existing identical pack.
+async fn write_pack_and_index_from_file(
+    spool_path: &Path,
+    pack_len: usize,
     hash_kind: HashKind,
     prior_results: &[FetchRepositoryResult],
 ) -> Result<
@@ -4498,21 +7504,16 @@ async fn write_pack_and_index(
     ),
     FetchError,
 > {
+    let mut spool_guard = PackSpoolGuard::new(spool_path.to_path_buf());
     let hash_len = hash_kind.size();
-    if pack_data.len() < hash_len {
+    if pack_len < hash_len {
         tracing::debug!("No pack data returned from remote");
         return Ok((None, None, None, PackPinGuard(None)));
     }
 
-    let payload_len = pack_data.len() - hash_len;
-    let hash = ObjectHash::new_for_kind(hash_kind, &pack_data[..payload_len]);
-    let checksum = ObjectHash::from_bytes_for_kind(hash_kind, &pack_data[payload_len..])
-        .map_err(|_| FetchError::ChecksumMismatch)?;
-    if hash != checksum {
-        return Err(FetchError::ChecksumMismatch);
-    }
+    let checksum = verify_spooled_pack_checksum(spool_path, pack_len, hash_kind)?;
 
-    if pack_data.len() <= 12 + hash_len {
+    if pack_len <= 12 + hash_len {
         tracing::debug!("Empty pack file");
         return Ok((None, None, None, PackPinGuard(None)));
     }
@@ -4547,13 +7548,14 @@ async fn write_pack_and_index(
         PackKeepHold::Shared { lease, sentinel }
     } else {
         PackKeepHold::Fresh {
-            lock: PackInstallLock::acquire(&keep_lock_path, Duration::from_secs(300)).await?,
+            lock: acquire_fetch_pack_install_lock(&keep_lock_path, Duration::from_secs(300))
+                .await?,
             keep_path: keep_file.clone(),
         }
     };
     let install_lock_path = pack_dir.join(format!("pack-{checksum}.install.lock"));
     let install_lock =
-        PackInstallLock::acquire(&install_lock_path, Duration::from_secs(30)).await?;
+        acquire_fetch_pack_install_lock(&install_lock_path, Duration::from_secs(30)).await?;
     let index_file = pack_file.with_extension("idx");
     if index_file.exists() && !pack_file.exists() {
         return Err(FetchError::LocalState {
@@ -4619,20 +7621,28 @@ async fn write_pack_and_index(
             });
         }
     };
-    if !pack_exists {
-        // Publish only a complete, synced pack. A failed write leaves its
-        // private temporary file to RAII cleanup, never a partial final pack.
-        let mut temporary_pack =
-            tempfile::NamedTempFile::new_in(&pack_dir).map_err(|source| FetchError::PackWrite {
-                path: pack_file.clone(),
-                source,
-            })?;
-        temporary_pack
-            .write_all(pack_data)
-            .map_err(|source| FetchError::PackWrite {
-                path: pack_file.clone(),
-                source,
-            })?;
+    if pack_exists {
+        let identical = files_are_identical(spool_path, &pack_file).map_err(|source| {
+            FetchError::LocalState {
+                message: format!(
+                    "failed to compare existing pack '{}': {source}",
+                    pack_file.display()
+                ),
+            }
+        })?;
+        if !identical {
+            return Err(FetchError::LocalState {
+                message: format!(
+                    "existing pack '{}' differs from the received pack; repair the object store before retrying",
+                    pack_file.display()
+                ),
+            });
+        }
+        // Idempotent reuse: drop `spool_guard` to remove the redundant temp file.
+    } else {
+        // Publish only a complete, synced pack with the repository's umask/shared
+        // permissions. A failed promotion leaves `spool_guard` to unlink the
+        // private temporary file, never exposing a partial final pack.
         #[cfg(unix)]
         {
             // tempfile defaults to 0600. The lock was created with the same
@@ -4643,7 +7653,7 @@ async fn write_pack_and_index(
                     source,
                 })?
                 .permissions();
-            fs::set_permissions(temporary_pack.path(), permissions).map_err(|source| {
+            fs::set_permissions(spool_path, permissions).map_err(|source| {
                 FetchError::PackWrite {
                     path: pack_file.clone(),
                     source,
@@ -4651,24 +7661,32 @@ async fn write_pack_and_index(
             })?;
         }
         // Sync after the permission change so a crash cannot publish a pack
-        // whose durable mode is still tempfile's private 0600.
-        temporary_pack
-            .as_file_mut()
-            .sync_all()
-            .map_err(|source| FetchError::PackWrite {
-                path: pack_file.clone(),
-                source,
-            })?;
-        match temporary_pack.persist_noclobber(&pack_file) {
-            Ok(_) => {}
-            Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(error) => {
+        // whose durable mode is still tempfile's private 0600. Windows rejects
+        // FlushFileBuffers on a read-only handle with ACCESS_DENIED, so open
+        // the spool with write access before syncing.
+        sync_spooled_pack(spool_path).map_err(|source| FetchError::PackWrite {
+            path: pack_file.clone(),
+            source,
+        })?;
+        match fs::rename(spool_path, &pack_file) {
+            Ok(()) => {
+                spool_guard.disarm();
+            }
+            Err(error) if error.kind() == io::ErrorKind::CrossesDevices => {
+                promote_pack_across_devices(spool_path, &pack_file, &pack_dir, &install_lock_path)?;
+                // `spool_guard` drops and deletes the cross-device source spool file.
+            }
+            Err(source) => {
                 return Err(FetchError::PackWrite {
                     path: pack_file,
-                    source: error.error,
+                    source,
                 });
             }
         }
+        fsync_dir(&pack_dir).map_err(|source| FetchError::PackWrite {
+            path: pack_dir.clone(),
+            source,
+        })?;
     }
     Ok((
         Some(keep_lock),
@@ -4676,6 +7694,54 @@ async fn write_pack_and_index(
         Some(pack_file.to_string_lossy().into_owned()),
         pin,
     ))
+}
+
+async fn write_pack_and_index(
+    pack_data: &[u8],
+    hash_kind: HashKind,
+    prior_results: &[FetchRepositoryResult],
+) -> Result<
+    (
+        Option<PackKeepHold>,
+        Option<PackInstallLock>,
+        Option<String>,
+        PackPinGuard,
+    ),
+    FetchError,
+> {
+    let hash_len = hash_kind.size();
+    if pack_data.len() < hash_len {
+        tracing::debug!("No pack data returned from remote");
+        return Ok((None, None, None, PackPinGuard(None)));
+    }
+    let pack_dir = path::try_objects()
+        .map_err(|source| FetchError::ObjectsDirNotFound { source })?
+        .join("pack");
+    fs::create_dir_all(&pack_dir).map_err(|source| FetchError::PackDirCreate {
+        path: pack_dir.clone(),
+        source,
+    })?;
+    let mut temp = tempfile::Builder::new()
+        .prefix("tmp_pack_")
+        .tempfile_in(&pack_dir)
+        .map_err(|source| FetchError::PackWrite {
+            path: pack_dir.clone(),
+            source,
+        })?;
+    temp.write_all(pack_data)
+        .map_err(|source| FetchError::PackWrite {
+            path: temp.path().to_path_buf(),
+            source,
+        })?;
+    temp.flush().map_err(|source| FetchError::PackWrite {
+        path: temp.path().to_path_buf(),
+        source,
+    })?;
+    let (_, spool_path) = temp.keep().map_err(|error| FetchError::PackWrite {
+        path: error.file.path().to_path_buf(),
+        source: error.error,
+    })?;
+    write_pack_and_index_from_file(&spool_path, pack_data.len(), hash_kind, prior_results).await
 }
 
 async fn record_received_objects(received: &ReceivedObjects) -> Result<(), FetchError> {
@@ -4687,17 +7753,56 @@ async fn record_received_objects(received: &ReceivedObjects) -> Result<(), Fetch
     if rows.is_empty() {
         return Ok(());
     }
-    let index_error = |error| FetchError::LocalState {
-        message: format!("index received objects for cloud backup: {error}"),
-    };
-    let db = crate::internal::db::get_db_conn_instance().await;
-    let txn = crate::internal::db::begin_write_transaction(&db)
-        .await
-        .map_err(index_error)?;
-    crate::utils::client_storage::upsert_agent_object_index_rows_with_conn(&txn, &rows)
-        .await
-        .map_err(index_error)?;
-    txn.commit().await.map_err(index_error)
+    fn index_error(error: impl std::fmt::Display) -> FetchError {
+        FetchError::LocalState {
+            message: format!("index received objects for cloud backup: {error}"),
+        }
+    }
+    match crate::storage::runtime::detect_current_repo_backend().map_err(index_error)? {
+        crate::storage::StorageBackendKind::Redb => {
+            let git_store = crate::storage::runtime::open_current_git_store_read_write()
+                .await
+                .map_err(index_error)?;
+            let cfg_store = crate::storage::runtime::open_current_repo_config_store_read_only()
+                .await
+                .map_err(index_error)?;
+            let Some(repo_id_entry) =
+                crate::internal::config::ConfigKv::get_with_store(&*cfg_store, "libra.repoid")
+                    .await
+                    .map_err(index_error)?
+            else {
+                return Ok(());
+            };
+            let now = chrono::Utc::now().timestamp();
+            let records: Vec<crate::storage::git_store::ObjectIndexRecord> = rows
+                .iter()
+                .map(
+                    |(o_id, o_type, o_size)| crate::storage::git_store::ObjectIndexRecord {
+                        repo_id: repo_id_entry.value.clone(),
+                        o_id: o_id.clone(),
+                        o_type: o_type.clone(),
+                        o_size: *o_size,
+                        created_at: now,
+                        is_synced: false,
+                    },
+                )
+                .collect();
+            git_store
+                .upsert_object_index_batch(&records)
+                .await
+                .map_err(index_error)
+        }
+        crate::storage::StorageBackendKind::Sqlite => {
+            let db = crate::internal::db::get_db_conn_instance().await;
+            let txn = crate::internal::db::begin_write_transaction(&db)
+                .await
+                .map_err(index_error)?;
+            crate::utils::client_storage::upsert_agent_object_index_rows_with_conn(&txn, &rows)
+                .await
+                .map_err(index_error)?;
+            txn.commit().await.map_err(index_error)
+        }
+    }
 }
 
 fn index_received_pack(
@@ -4780,7 +7885,12 @@ fn build_received_index(
             source,
         })?;
     match temporary_index.persist_noclobber(&index_file) {
-        Ok(_) => {}
+        Ok(_) => {
+            fsync_dir(index_dir).map_err(|source| FetchError::PackWrite {
+                path: index_dir.to_path_buf(),
+                source,
+            })?;
+        }
         Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {
             let identical =
                 files_are_identical(error.file.path(), &index_file).map_err(|source| {
@@ -5045,57 +8155,151 @@ fn validate_commit_parent_edges(
 }
 
 /// Read-only counterpart of [`update_references`] for `--dry-run`: report the
-/// remote-tracking ref updates the discovered refs would produce, without any
-/// database writes.
+/// remote-tracking ref updates (and any rejections) the discovered refs would
+/// produce, without any database writes.
 async fn compute_fetch_ref_preview(
     remote_config: &RemoteConfig,
     plans: &[FetchRefPlan],
     force_override: bool,
     update_head_ok: bool,
-) -> Result<Vec<FetchRefUpdate>, FetchError> {
+) -> Result<(Vec<FetchRefUpdate>, Vec<FetchRefRejection>), FetchError> {
     let mut updates = Vec::new();
-    let db = crate::internal::sequencer::request_db_checked()
-        .await
-        .map_err(|message| FetchError::LocalState { message })?;
+    let mut rejected = Vec::new();
     let checked_out_branches = if repository_is_bare().await {
         HashSet::new()
     } else {
-        checked_out_local_branches_with_conn(&db).await?
+        match crate::storage::runtime::detect_current_repo_backend() {
+            Ok(crate::storage::StorageBackendKind::Redb) => {
+                let store = crate::storage::runtime::open_current_git_store_read_only()
+                    .await
+                    .map_err(|source| FetchError::LocalState {
+                        message: format!(
+                            "failed to open redb git store for checked-out branches: {source}"
+                        ),
+                    })?;
+                let heads = store.list_all_local_heads().await.map_err(|source| {
+                    FetchError::LocalState {
+                        message: format!("failed to list HEADs for fetch preview: {source}"),
+                    }
+                })?;
+                heads
+                    .into_iter()
+                    .filter_map(|record| match record.target {
+                        crate::storage::git_store::RefTarget::Symbolic(name)
+                            if !name.is_empty() =>
+                        {
+                            Some(name)
+                        }
+                        _ => None,
+                    })
+                    .collect()
+            }
+            Ok(crate::storage::StorageBackendKind::Sqlite) | Err(_) => {
+                let db = crate::internal::sequencer::request_db_checked()
+                    .await
+                    .map_err(|message| FetchError::LocalState { message })?;
+                checked_out_local_branches_with_conn(&db).await?
+            }
+        }
     };
+    let configured_remotes: HashSet<String> = ConfigKv::all_remote_configs()
+        .await
+        .map(|remotes| remotes.into_iter().map(|remote| remote.name).collect())
+        .unwrap_or_default();
     for plan in plans {
         if !plan.update_tracking {
             continue;
         }
         let (storage_name, remote_scope) =
-            fetch_destination_storage(&plan.destination, &remote_config.name).await?;
-        let old_oid = Branch::find_branch_result(&storage_name, remote_scope.as_deref())
-            .await
-            .map_err(|error| FetchError::UpdateRefs {
-                message: format!(
-                    "failed to inspect fetch destination '{}': {error}",
-                    plan.destination
-                ),
-            })?
-            .map(|branch| branch.commit.to_string());
+            fetch_destination_storage(&plan.destination, &remote_config.name, &configured_remotes)?;
+        let tag_destination = plan.destination.starts_with("refs/tags/");
+        let generic_destination =
+            is_generic_fetch_destination(&storage_name, remote_scope.as_deref(), &plan.destination);
+        let old_oid = if let Some(tag_name) = plan.destination.strip_prefix("refs/tags/") {
+            tag::find_tag_ref(tag_name)
+                .await
+                .map_err(|error| FetchError::UpdateRefs {
+                    message: format!(
+                        "failed to inspect fetch destination '{}': {error}",
+                        plan.destination
+                    ),
+                })?
+                .and_then(|tag_ref| tag_ref.target)
+        } else if generic_destination {
+            match Branch::find_generic_ref_result(&storage_name)
+                .await
+                .map_err(|error| FetchError::UpdateRefs {
+                    message: format!(
+                        "failed to inspect fetch destination '{}': {error}",
+                        plan.destination
+                    ),
+                })? {
+                Some(oid) => Some(oid.to_string()),
+                None => Branch::find_branch_result(&storage_name, None)
+                    .await
+                    .map_err(|error| FetchError::UpdateRefs {
+                        message: format!(
+                            "failed to inspect fetch destination '{}': {error}",
+                            plan.destination
+                        ),
+                    })?
+                    .map(|branch| branch.commit.to_string()),
+            }
+        } else {
+            Branch::find_branch_result(&storage_name, remote_scope.as_deref())
+                .await
+                .map_err(|error| FetchError::UpdateRefs {
+                    message: format!(
+                        "failed to inspect fetch destination '{}': {error}",
+                        plan.destination
+                    ),
+                })?
+                .map(|branch| branch.commit.to_string())
+        };
 
-        reject_checked_out_destination(
-            plan,
-            remote_scope.as_deref(),
-            &checked_out_branches,
-            update_head_ok,
-        )?;
+        if !tag_destination
+            && let Err(FetchError::RefUpdateRejected { message }) = reject_checked_out_destination(
+                plan,
+                remote_scope.as_deref(),
+                &checked_out_branches,
+                update_head_ok,
+            )
+        {
+            rejected.push(FetchRefRejection {
+                remote_ref: plan.destination.clone(),
+                old_oid,
+                new_oid: plan.reference._hash.clone(),
+                reason: message,
+            });
+            continue;
+        }
         if old_oid.as_deref() == Some(plan.reference._hash.as_str()) {
             continue;
         }
-        let forced =
-            fetch_update_force_status(old_oid.as_deref(), &plan.reference._hash).unwrap_or(false);
+        let forced = if tag_destination {
+            old_oid.is_some()
+        } else {
+            fetch_update_force_status(old_oid.as_deref(), &plan.reference._hash).unwrap_or(false)
+        };
         if forced && !force_override && !plan.force {
-            return Err(FetchError::RefUpdateRejected {
-                message: format!(
+            let message = if tag_destination {
+                format!(
+                    "would clobber existing tag '{}' (requires '+' in the refspec or --force)",
+                    plan.destination
+                )
+            } else {
+                format!(
                     "non-fast-forward update to '{}' requires '+' in the refspec or --force",
                     plan.destination
-                ),
+                )
+            };
+            rejected.push(FetchRefRejection {
+                remote_ref: plan.destination.clone(),
+                old_oid,
+                new_oid: plan.reference._hash.clone(),
+                reason: message,
             });
+            continue;
         }
         updates.push(FetchRefUpdate {
             remote_ref: plan.destination.clone(),
@@ -5104,7 +8308,7 @@ async fn compute_fetch_ref_preview(
             forced,
         });
     }
-    Ok(updates)
+    Ok((updates, rejected))
 }
 
 async fn checked_out_local_branches_with_conn<C: ConnectionTrait>(
@@ -5160,9 +8364,21 @@ fn reject_checked_out_destination(
     Ok(())
 }
 
-async fn fetch_destination_storage(
+fn is_generic_fetch_destination(
+    storage_name: &str,
+    remote_scope: Option<&str>,
+    destination: &str,
+) -> bool {
+    remote_scope.is_none()
+        && !destination.starts_with("refs/heads/")
+        && !destination.starts_with("refs/tags/")
+        && storage_name.starts_with("refs/")
+}
+
+fn fetch_destination_storage(
     destination: &str,
     fetched_remote: &str,
+    configured_remotes: &HashSet<String>,
 ) -> Result<(String, Option<String>), FetchError> {
     if let Some(branch) = destination.strip_prefix("refs/heads/") {
         return Ok((branch.to_string(), None));
@@ -5177,11 +8393,7 @@ async fn fetch_destination_storage(
             .map(|_| fetched_remote.to_string())
             .or_else(|| rest.split_once('/').map(|(remote, _)| remote.to_string()));
         if let Some(remote) = candidate
-            && (remote == fetched_remote
-                || crate::internal::config::ConfigKv::all_remote_configs()
-                    .await
-                    .map(|remotes| remotes.iter().any(|config| config.name == remote))
-                    .unwrap_or(false))
+            && (remote == fetched_remote || configured_remotes.contains(&remote))
         {
             return Ok((destination.to_string(), Some(remote)));
         }
@@ -5212,51 +8424,97 @@ fn fetch_head_path() -> Result<PathBuf, FetchError> {
         })
 }
 
-/// Render the `FETCH_HEAD` body: one `<oid>\t[<not-for-merge>\t]<desc>` line per
-/// fetched ref.
+/// Build `FETCH_HEAD` records from the resolved ref plans and persisted tags.
 ///
-/// Refs selected by a command-line refspec are merge candidates, so they are
-/// recorded without the `not-for-merge` marker (Git's `FETCH_HEAD_MERGE`);
-/// everything a configured refspec or an automatic follow brought in stays
-/// `not-for-merge`.
-fn format_fetch_head(result: &FetchOutput) -> String {
-    let mergeable_sources: std::collections::HashSet<String> = result
-        .refspec
-        .as_deref()
-        .map(|specs| {
-            specs
-                .split(' ')
-                .map(|spec| {
-                    let body = spec.strip_prefix('+').unwrap_or(spec);
-                    let source = match body.split_once(':') {
-                        Some((source, _)) => source,
-                        None => body,
-                    };
-                    normalize_branch_ref(source)
-                })
-                .collect::<std::collections::HashSet<_>>()
+/// Only refs selected by an explicit command-line refspec (or an anonymous
+/// no-refspec `HEAD` fetch) are marked `merge_candidate = true` (ADR-I976-01);
+/// configured refspecs, `--all` expansions, and explicit `--tags` stay
+/// `merge_candidate = false`. Auto-followed tags (`TagFetchMode::AutoFollow`)
+/// update `refs/tags/*` without being appended to `FETCH_HEAD` (matching Git).
+fn build_fetch_head_records(
+    ref_plans: &[FetchRefPlan],
+    tags_to_persist: &[DiscRef],
+    tag_mode: TagFetchMode,
+    explicit_refspec: bool,
+    explicit_destination: bool,
+) -> Vec<FetchHeadRecord> {
+    let mut records = ref_plans
+        .iter()
+        .map(|plan| FetchHeadRecord {
+            oid: plan.reference._hash.clone(),
+            source_ref: plan.reference._ref.clone(),
+            merge_candidate: explicit_refspec
+                || (plan.reference._ref == HEAD && !plan.update_tracking),
+            wrote_local_ref: plan.update_tracking
+                && (!explicit_refspec || explicit_destination || plan.explicit_destination),
         })
-        .unwrap_or_default();
+        .collect::<Vec<_>>();
+    if tag_mode == TagFetchMode::All {
+        let existing_sources: HashSet<String> = records
+            .iter()
+            .map(|record| record.source_ref.clone())
+            .collect();
+        records.extend(
+            tags_to_persist
+                .iter()
+                .filter(|tag| !existing_sources.contains(&tag._ref))
+                .map(|tag| FetchHeadRecord {
+                    oid: tag._hash.clone(),
+                    source_ref: tag._ref.clone(),
+                    merge_candidate: false,
+                    wrote_local_ref: true,
+                }),
+        );
+    }
+    records
+}
+
+/// Render the `FETCH_HEAD` body: one `<oid>\t<marker>\t<desc>` line per
+/// fetched ref (ADR-I976-01, ADR-I976-02).
+///
+/// Records with `merge_candidate == true` (command-line refspecs) render an
+/// empty second field (`<oid>\t\t<desc>`, Git's `FETCH_HEAD_MERGE`); records
+/// with `merge_candidate == false` (configured refspecs, `--all`, and `--tags`)
+/// render `not-for-merge` in the second field.
+fn format_fetch_head(result: &FetchOutput) -> String {
+    format_fetch_head_for_remotes(&result.remotes)
+}
+
+fn format_fetch_head_for_remotes(remotes: &[FetchRepositoryResult]) -> String {
     let mut lines = Vec::new();
-    for remote in &result.remotes {
+    for remote in remotes {
+        let display_remote = remote.display_remote();
         for record in &remote.fetch_head_records {
-            let mergeable = mergeable_sources.contains(&record.source_ref);
-            let marker = if mergeable { "" } else { "not-for-merge\t" };
+            let marker = if record.merge_candidate {
+                ""
+            } else {
+                "not-for-merge"
+            };
             if let Some(tag_name) = record.source_ref.strip_prefix("refs/tags/") {
                 lines.push(format!(
-                    "{}\t{marker}tag '{}' of {}",
-                    record.oid, tag_name, remote.url
+                    "{}\t{marker}\ttag '{}' of {display_remote}",
+                    record.oid, tag_name
                 ));
                 continue;
             }
-            let branch = record
+            if record.source_ref == HEAD {
+                lines.push(format!("{}\t{marker}\t{display_remote}", record.oid));
+                continue;
+            }
+            if let Some(branch) = record
                 .source_ref
                 .strip_prefix("refs/heads/")
                 .or_else(|| record.source_ref.strip_prefix("refs/mr/"))
-                .unwrap_or(&record.source_ref);
+            {
+                lines.push(format!(
+                    "{}\t{marker}\tbranch '{}' of {display_remote}",
+                    record.oid, branch
+                ));
+                continue;
+            }
             lines.push(format!(
-                "{}\t{marker}branch '{}' of {}",
-                record.oid, branch, remote.url
+                "{}\t{marker}\t'{}' of {display_remote}",
+                record.oid, record.source_ref
             ));
         }
     }
@@ -5266,8 +8524,12 @@ fn format_fetch_head(result: &FetchOutput) -> String {
 /// Write (or, with `append`, accumulate into) `.libra/FETCH_HEAD` via an atomic
 /// temp-file + rename, owner-only on Unix.
 fn write_fetch_head(result: &FetchOutput, append: bool) -> Result<(), FetchError> {
-    let path = fetch_head_path()?;
     let body = format_fetch_head(result);
+    write_fetch_head_body(&body, append)
+}
+
+fn write_fetch_head_body(body: &str, append: bool) -> Result<(), FetchError> {
+    let path = fetch_head_path()?;
 
     let mut content = String::new();
     if append && let Ok(existing) = fs::read_to_string(&path) {
@@ -5277,7 +8539,7 @@ fn write_fetch_head(result: &FetchOutput, append: bool) -> Result<(), FetchError
         }
     }
     if !body.is_empty() {
-        content.push_str(&body);
+        content.push_str(body);
         content.push('\n');
     }
 
@@ -5311,19 +8573,75 @@ fn write_fetch_head(result: &FetchOutput, append: bool) -> Result<(), FetchError
 /// tip; otherwise falls back to `main`, then `master`, then the first branch.
 /// Shared by `fetch` (to cache the remote HEAD) and `remote show` /
 /// `remote set-head --auto`.
+fn is_transient_busy_storage_message(message: &str) -> bool {
+    message.contains("database is locked")
+        || message.contains("database schema is locked")
+        || message.contains("database table is locked")
+        || message.contains("write lock remained busy")
+}
+
+async fn retry_transient_busy_config_read<T, E, F, Fut>(label: &str, mut op: F) -> CliResult<T>
+where
+    E: std::fmt::Display,
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, E>>,
+{
+    const BUSY_BUDGET: Duration = Duration::from_secs(5);
+    const BACKOFF_STEP: Duration = Duration::from_millis(50);
+    const BACKOFF_CAP: Duration = Duration::from_millis(500);
+
+    let deadline = Instant::now() + BUSY_BUDGET;
+    let mut attempt: u32 = 0;
+    loop {
+        match op().await {
+            Ok(value) => return Ok(value),
+            Err(error) => {
+                let message = error.to_string();
+                let now = Instant::now();
+                if !is_transient_busy_storage_message(&message) || now >= deadline {
+                    return Err(
+                        CliError::fatal(format!("failed to read {label}: {message}"))
+                            .with_stable_code(StableErrorCode::IoReadFailed),
+                    );
+                }
+                attempt = attempt.saturating_add(1);
+                let pause = BACKOFF_STEP
+                    .saturating_mul(attempt)
+                    .min(BACKOFF_CAP)
+                    .min(deadline.saturating_duration_since(now));
+                tokio::time::sleep(pause).await;
+            }
+        }
+    }
+}
+
+async fn resolve_current_branch_remote() -> CliResult<Option<String>> {
+    match retry_transient_busy_config_read("HEAD state", Head::current_result).await? {
+        Head::Branch(name) => {
+            retry_transient_busy_config_read("branch remote configuration", || {
+                ConfigKv::get_remote(&name)
+            })
+            .await
+        }
+        Head::Detached(_) => Ok(None),
+    }
+}
+
 /// The remote a branch without an upstream falls back to (Git's
 /// `remotes_remote_for_branch`): the only configured remote, or `origin` when
 /// several remotes exist. Two or more remotes without `origin` have no default.
-async fn default_fetch_remote() -> Option<String> {
-    let remotes = ConfigKv::all_remote_configs().await.ok()?;
-    match remotes.as_slice() {
+async fn default_fetch_remote() -> CliResult<Option<String>> {
+    let remotes =
+        retry_transient_busy_config_read("remote configuration", ConfigKv::all_remote_configs)
+            .await?;
+    Ok(match remotes.as_slice() {
         [] => None,
         [only] => Some(only.name.clone()),
         many => many
             .iter()
             .find(|remote| remote.name == "origin")
             .map(|remote| remote.name.clone()),
-    }
+    })
 }
 
 pub(crate) fn resolve_remote_default_branch(
@@ -5362,19 +8680,8 @@ pub(crate) fn resolve_remote_default_branch(
         .map(str::to_owned)
 }
 
-/// Prune stale `refs/remotes/<name>/*` tracking refs after a fetch (`--prune`/`-p`).
-///
-/// Staleness is classified by [`classify_stale_tracking_branches`] — the same
-/// rule `remote prune` uses: a local tracking ref is stale when the remote no
-/// longer advertises a matching `refs/heads/*` / `refs/mr/*` ref.
-/// `refs/remotes/<name>/HEAD`, local branches, tags, and every other remote are
-/// never considered.
-///
-/// With `dry_run`, the stale refs are classified and returned but nothing is
-/// written. Otherwise each stale ref is removed and a non-lossy audit reflog
-/// entry (`<old> -> 0…0`) recorded **inside a single transaction**: a failure
-/// part-way through rolls back every deletion, so the repository never ends up
-/// in a partially-pruned state.
+/// Match a refspec destination pattern (containing at most one `*`) against a
+/// fully-qualified local reference name.
 fn refspec_pattern_matches(pattern: &str, reference_name: &str) -> bool {
     match pattern.split_once('*') {
         Some((prefix, suffix)) => {
@@ -5386,117 +8693,651 @@ fn refspec_pattern_matches(pattern: &str, reference_name: &str) -> bool {
     }
 }
 
-async fn prune_stale_remote_refs(
+#[derive(Debug, Clone)]
+enum PruneTargetStorage {
+    RemoteBranch { remote: String },
+    LocalCustom { stored_name: String },
+    GenericRef { full_ref: String },
+    Tag { full_ref: String },
+}
+
+#[derive(Debug, Clone)]
+struct StalePruneCandidate {
+    entry: FetchPruneEntry,
+    storage: PruneTargetStorage,
+}
+
+fn format_pruned_branch_display(full_ref: &str) -> String {
+    full_ref
+        .strip_prefix("refs/remotes/")
+        .or_else(|| full_ref.strip_prefix("refs/heads/"))
+        .or_else(|| full_ref.strip_prefix("refs/tags/"))
+        .unwrap_or(full_ref)
+        .to_string()
+}
+
+fn is_exclusively_configured_remote_pattern(
+    pattern: &str,
+    configured_remotes: &HashSet<String>,
+) -> bool {
+    let Some(rest) = pattern.strip_prefix("refs/remotes/") else {
+        return false;
+    };
+    configured_remotes.iter().any(|remote| {
+        rest.strip_prefix(remote.as_str())
+            .is_some_and(|tail| tail.starts_with('/'))
+    })
+}
+
+fn collect_live_prune_destinations(
+    active_specs: &[FetchRefspec],
+    advertised: &[DiscRef],
+) -> HashSet<String> {
+    let mut live = HashSet::new();
+    for spec in active_specs {
+        let Some(spec_destination) = spec.destination.as_deref() else {
+            continue;
+        };
+        if let Some((source_prefix, source_suffix)) = spec.source.split_once('*') {
+            let Some((dst_prefix, dst_suffix)) = spec_destination.split_once('*') else {
+                continue;
+            };
+            for reference in advertised {
+                if reference._ref.ends_with("^{}") || reference._ref == HEAD {
+                    continue;
+                }
+                if let Some(middle) = reference
+                    ._ref
+                    .strip_prefix(source_prefix)
+                    .and_then(|value| value.strip_suffix(source_suffix))
+                {
+                    let destination = format!("{dst_prefix}{middle}{dst_suffix}");
+                    if refspec_ref_is_valid(&destination) {
+                        live.insert(destination);
+                    }
+                }
+            }
+        } else if resolve_refspec_source(spec, advertised).is_ok() {
+            live.insert(spec_destination.to_string());
+        }
+    }
+    live
+}
+
+async fn prune_stale_refs_for_specs(
     remote_name: &str,
-    remote_branch_names: &HashSet<String>,
+    active_specs: &[FetchRefspec],
+    advertised: &[DiscRef],
     dry_run: bool,
-    cli_refspec: Option<&str>,
 ) -> Result<Vec<FetchPruneEntry>, FetchError> {
-    let local = Branch::list_branches_result(Some(remote_name))
+    let wildcard_dests: Vec<&str> = active_specs
+        .iter()
+        .filter_map(|spec| {
+            let dest = spec.destination.as_deref()?;
+            (spec.source.contains('*') && dest.contains('*')).then_some(dest)
+        })
+        .collect();
+    if wildcard_dests.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let live_destinations = collect_live_prune_destinations(active_specs, advertised);
+
+    let mut configured_remotes: HashSet<String> = ConfigKv::all_remote_configs()
         .await
         .map_err(|error| FetchError::UpdateRefs {
-            message: format!(
-                "failed to list remote-tracking refs for prune of '{remote_name}': {error}"
-            ),
-        })?;
+            message: format!("failed to read remote configuration for prune: {error}"),
+        })?
+        .into_iter()
+        .map(|remote| remote.name)
+        .collect();
+    configured_remotes.insert(remote_name.to_string());
 
-    // A command-line refspec restricts which local refs may be pruned: only the
-    // ones its destination pattern covers. A refspec without a destination (a
-    // bare branch name) prunes nothing (Git semantics).
-    let destination = cli_refspec.map(|spec| {
-        spec.strip_prefix('+')
-            .unwrap_or(spec)
-            .split_once(':')
-            .map(|(_, destination)| destination.to_string())
+    let mut remote_scopes: Vec<String> = configured_remotes
+        .iter()
+        .filter(|remote| {
+            let prefix = format!("refs/remotes/{remote}/");
+            wildcard_dests
+                .iter()
+                .any(|dest| dest.starts_with(&prefix) || dest.starts_with("refs/remotes/*"))
+        })
+        .cloned()
+        .collect();
+    remote_scopes.sort();
+
+    let prunes_tags = wildcard_dests
+        .iter()
+        .any(|dest| dest.starts_with("refs/tags/"));
+    let needs_custom_scope = wildcard_dests.iter().any(|dest| {
+        !is_exclusively_configured_remote_pattern(dest, &configured_remotes)
+            && !dest.starts_with("refs/tags/")
     });
-    let pruned: Vec<FetchPruneEntry> =
-        classify_stale_tracking_branches(remote_name, remote_branch_names, &local)
-            .into_iter()
-            .map(|entry: RemotePruneEntry| {
-                let old_oid = local
-                    .iter()
-                    .find(|b| b.name == entry.remote_ref)
-                    .map(|b| b.commit.to_string());
-                FetchPruneEntry {
-                    remote_ref: entry.remote_ref,
-                    branch: entry.branch,
-                    old_oid,
-                }
-            })
-            .filter(|entry: &FetchPruneEntry| match &destination {
-                Some(Some(pattern)) => refspec_pattern_matches(pattern, &entry.remote_ref),
-                Some(None) => false,
-                None => true,
-            })
-            .collect();
+    let prunes_local_heads = wildcard_dests
+        .iter()
+        .any(|dest| dest.starts_with("refs/heads/"));
 
-    if dry_run || pruned.is_empty() {
+    let mut candidates: Vec<StalePruneCandidate> = Vec::new();
+    let mut seen_refs: HashSet<String> = HashSet::new();
+
+    for remote in remote_scopes {
+        let local = Branch::list_branches_result(Some(&remote))
+            .await
+            .map_err(|error| FetchError::UpdateRefs {
+                message: format!(
+                    "failed to list remote-tracking refs for prune of '{remote}': {error}"
+                ),
+            })?;
+        for branch in local {
+            let full_ref = if branch.name.starts_with("refs/") {
+                branch.name.clone()
+            } else {
+                format!("refs/remotes/{remote}/{}", branch.name)
+            };
+            if full_ref == HEAD || full_ref.ends_with("/HEAD") {
+                continue;
+            }
+            if wildcard_dests
+                .iter()
+                .any(|dest| refspec_pattern_matches(dest, &full_ref))
+                && !live_destinations.contains(&full_ref)
+                && seen_refs.insert(full_ref.clone())
+            {
+                let display = format_pruned_branch_display(&full_ref);
+                candidates.push(StalePruneCandidate {
+                    entry: FetchPruneEntry {
+                        remote_ref: full_ref,
+                        branch: display,
+                        old_oid: Some(branch.commit.to_string()),
+                    },
+                    storage: PruneTargetStorage::RemoteBranch {
+                        remote: remote.clone(),
+                    },
+                });
+            }
+        }
+    }
+
+    if needs_custom_scope {
+        let generic_refs =
+            Branch::list_generic_refs_result()
+                .await
+                .map_err(|error| FetchError::UpdateRefs {
+                    message: format!("failed to list custom-namespace refs for prune: {error}"),
+                })?;
+        for (full_ref, commit) in generic_refs {
+            if full_ref == HEAD || full_ref.ends_with("/HEAD") {
+                continue;
+            }
+            if wildcard_dests
+                .iter()
+                .any(|dest| refspec_pattern_matches(dest, &full_ref))
+                && !live_destinations.contains(&full_ref)
+                && seen_refs.insert(full_ref.clone())
+            {
+                let display = format_pruned_branch_display(&full_ref);
+                candidates.push(StalePruneCandidate {
+                    entry: FetchPruneEntry {
+                        remote_ref: full_ref.clone(),
+                        branch: display,
+                        old_oid: Some(commit.to_string()),
+                    },
+                    storage: PruneTargetStorage::GenericRef { full_ref },
+                });
+            }
+        }
+        let checked_out_branch = if prunes_local_heads && !repository_is_bare().await {
+            match Head::current_result().await {
+                Ok(Head::Branch(name)) => Some(name),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let local =
+            Branch::list_branches_result(None)
+                .await
+                .map_err(|error| FetchError::UpdateRefs {
+                    message: format!("failed to list local branches for prune: {error}"),
+                })?;
+        for branch in local {
+            if branch.name.starts_with("refs/") {
+                let full_ref = branch.name.clone();
+                if full_ref == HEAD || full_ref.ends_with("/HEAD") {
+                    continue;
+                }
+                if wildcard_dests
+                    .iter()
+                    .any(|dest| refspec_pattern_matches(dest, &full_ref))
+                    && !live_destinations.contains(&full_ref)
+                    && seen_refs.insert(full_ref.clone())
+                {
+                    let display = format_pruned_branch_display(&full_ref);
+                    candidates.push(StalePruneCandidate {
+                        entry: FetchPruneEntry {
+                            remote_ref: full_ref,
+                            branch: display,
+                            old_oid: Some(branch.commit.to_string()),
+                        },
+                        storage: PruneTargetStorage::LocalCustom {
+                            stored_name: branch.name,
+                        },
+                    });
+                }
+                continue;
+            }
+            if !prunes_local_heads {
+                continue;
+            }
+            if crate::internal::branch::is_locked_branch(&branch.name)
+                || checked_out_branch.as_deref() == Some(branch.name.as_str())
+            {
+                continue;
+            }
+            let full_ref = format!("refs/heads/{}", branch.name);
+            if wildcard_dests
+                .iter()
+                .any(|dest| refspec_pattern_matches(dest, &full_ref))
+                && !live_destinations.contains(&full_ref)
+                && seen_refs.insert(full_ref.clone())
+            {
+                let display = format_pruned_branch_display(&full_ref);
+                candidates.push(StalePruneCandidate {
+                    entry: FetchPruneEntry {
+                        remote_ref: full_ref,
+                        branch: display,
+                        old_oid: Some(branch.commit.to_string()),
+                    },
+                    storage: PruneTargetStorage::LocalCustom {
+                        stored_name: branch.name,
+                    },
+                });
+            }
+        }
+    }
+
+    if prunes_tags {
+        let raw_tags = crate::command::show_ref::list_raw_tag_refs_for_show_ref()
+            .await
+            .map_err(|error| FetchError::UpdateRefs {
+                message: format!("failed to list tags for prune: {error}"),
+            })?;
+        for (full_ref, oid) in raw_tags {
+            if wildcard_dests
+                .iter()
+                .any(|dest| refspec_pattern_matches(dest, &full_ref))
+                && !live_destinations.contains(&full_ref)
+                && seen_refs.insert(full_ref.clone())
+            {
+                let display = format_pruned_branch_display(&full_ref);
+                candidates.push(StalePruneCandidate {
+                    entry: FetchPruneEntry {
+                        remote_ref: full_ref.clone(),
+                        branch: display,
+                        old_oid: Some(oid.to_string()),
+                    },
+                    storage: PruneTargetStorage::Tag { full_ref },
+                });
+            }
+        }
+    }
+
+    candidates.sort_by(|a, b| a.entry.remote_ref.cmp(&b.entry.remote_ref));
+    let pruned: Vec<FetchPruneEntry> = candidates
+        .iter()
+        .map(|candidate| candidate.entry.clone())
+        .collect();
+
+    if dry_run || candidates.is_empty() {
         return Ok(pruned);
     }
 
-    let db = crate::internal::sequencer::request_db_checked()
-        .await
-        .map_err(|message| FetchError::LocalState { message })?;
-    let remote_owned = remote_name.to_string();
-    let to_delete = pruned.clone();
     let zero = ObjectHash::zero_str(git_internal::hash::get_hash_kind()).to_string();
-    // Reads the refs it is about to move/delete before writing them, so the
-    // write lock is taken up front (`db::begin_write_transaction`).
-    crate::internal::db::write_transaction(&db, |txn| {
-        Box::pin(async move {
-            for entry in &to_delete {
-                // Record a non-lossy audit entry before deleting the ref. The
-                // reflog table is keyed by ref name (no FK to the reference
-                // row), so the entry survives the ref's deletion and the prune
-                // audit chain is not lost.
+    match crate::storage::runtime::detect_current_repo_backend().map_err(|error| {
+        FetchError::LocalState {
+            message: format!("failed to detect repository backend: {error}"),
+        }
+    })? {
+        crate::storage::StorageBackendKind::Redb => {
+            use crate::storage::git_store::{RefBatchCasOutcome, RefCasBatchOp, RefKey};
+
+            let git_store = crate::storage::runtime::open_current_git_store_read_write()
+                .await
+                .map_err(|error| FetchError::LocalState {
+                    message: error.to_string(),
+                })?;
+            let cfg_store = crate::storage::runtime::open_current_repo_config_store_read_write()
+                .await
+                .map_err(|error| FetchError::LocalState {
+                    message: error.to_string(),
+                })?;
+            let mut batch_ops = Vec::with_capacity(candidates.len());
+            let mut op_refs = Vec::with_capacity(candidates.len());
+            let mut generic_delete_commands = Vec::new();
+            for candidate in &candidates {
+                let entry = &candidate.entry;
+                let (key, existing) = match &candidate.storage {
+                    PruneTargetStorage::GenericRef { full_ref } => {
+                        generic_delete_commands.push(
+                            crate::storage::git_store::UpdateRefBatchCommand {
+                                target: crate::storage::git_store::UpdateRefBatchTarget::Generic {
+                                    name: full_ref.clone(),
+                                },
+                                op: crate::storage::git_store::UpdateRefBatchOp::Delete {
+                                    expected: None,
+                                },
+                                no_deref: true,
+                            },
+                        );
+                        continue;
+                    }
+                    PruneTargetStorage::RemoteBranch { remote } => {
+                        let (short, full) = crate::internal::branch::remote_branch_name_variants(
+                            &entry.remote_ref,
+                            remote,
+                        )
+                        .map_err(|source| FetchError::UpdateRefs {
+                            message: format!(
+                                "failed to inspect stale remote-tracking ref '{}': {source}",
+                                entry.remote_ref
+                            ),
+                        })?;
+                        let short_key = RefKey::RemoteBranch {
+                            remote: remote.clone(),
+                            name: short,
+                        };
+                        let full_key = RefKey::RemoteBranch {
+                            remote: remote.clone(),
+                            name: full.clone(),
+                        };
+                        let short_existing = git_store.get_ref(&short_key).await.map_err(
+                            |source| FetchError::UpdateRefs {
+                                message: format!(
+                                    "failed to inspect stale remote-tracking ref '{}': {source}",
+                                    entry.remote_ref
+                                ),
+                            },
+                        )?;
+                        let full_existing = git_store.get_ref(&full_key).await.map_err(
+                            |source| FetchError::UpdateRefs {
+                                message: format!(
+                                    "failed to inspect stale remote-tracking ref '{}': {source}",
+                                    entry.remote_ref
+                                ),
+                            },
+                        )?;
+                        match (short_existing, full_existing) {
+                            (Some(_), Some(_)) => {
+                                return Err(FetchError::UpdateRefs {
+                                    message: format!(
+                                        "corrupt reference store: duplicate short and full remote branch entries for '{full}'"
+                                    ),
+                                });
+                            }
+                            (Some(val), None) => (short_key, Some(val)),
+                            (None, Some(val)) => (full_key, Some(val)),
+                            (None, None) => continue,
+                        }
+                    }
+                    PruneTargetStorage::LocalCustom { stored_name } => {
+                        let key = RefKey::LocalBranch {
+                            name: stored_name.clone(),
+                        };
+                        let existing = git_store.get_ref(&key).await.map_err(|source| {
+                            FetchError::UpdateRefs {
+                                message: format!(
+                                    "failed to inspect stale ref '{}': {source}",
+                                    entry.remote_ref
+                                ),
+                            }
+                        })?;
+                        if existing.is_none() {
+                            continue;
+                        }
+                        (key, existing)
+                    }
+                    PruneTargetStorage::Tag { full_ref } => {
+                        let key = RefKey::Tag {
+                            name: full_ref.clone(),
+                        };
+                        let existing = git_store.get_ref(&key).await.map_err(|source| {
+                            FetchError::UpdateRefs {
+                                message: format!(
+                                    "failed to inspect stale tag '{}': {source}",
+                                    entry.remote_ref
+                                ),
+                            }
+                        })?;
+                        if existing.is_none() {
+                            continue;
+                        }
+                        (key, existing)
+                    }
+                };
                 let context = ReflogContext {
                     old_oid: entry.old_oid.clone().unwrap_or_else(|| zero.clone()),
                     new_oid: zero.clone(),
                     action: ReflogAction::Fetch,
                 };
-                Reflog::insert_single_entry(txn, &context, &entry.remote_ref)
-                    .await
-                    .map_err(|source| FetchError::UpdateRefs {
-                        message: format!(
-                            "failed to record prune reflog for '{}': {source}",
-                            entry.remote_ref
-                        ),
-                    })?;
-                Branch::delete_branch_result_with_conn(txn, &entry.remote_ref, Some(&remote_owned))
-                    .await
-                    .map_err(|source| FetchError::UpdateRefs {
-                        message: format!(
-                            "failed to prune stale remote-tracking ref '{}': {source}",
-                            entry.remote_ref
-                        ),
-                    })?;
+                let reflog_write =
+                    Reflog::build_reflog_write_with_store(&*cfg_store, &context, &entry.remote_ref)
+                        .await
+                        .map_err(|source| FetchError::UpdateRefs {
+                            message: format!(
+                                "failed to build prune reflog for '{}': {source}",
+                                entry.remote_ref
+                            ),
+                        })?;
+                batch_ops.push(RefCasBatchOp {
+                    key,
+                    expected: existing,
+                    new_target: None,
+                    reflogs: vec![reflog_write],
+                });
+                op_refs.push(entry.remote_ref.clone());
             }
-            Ok::<_, FetchError>(())
-        })
-    })
-    .await
-    .map_err(|source| FetchError::UpdateRefs {
-        message: match source {
-            TransactionError::Connection(error) => error.to_string(),
-            TransactionError::Transaction(error) => error.to_string(),
-        },
-    })?;
+            if !batch_ops.is_empty() {
+                match git_store
+                    .update_refs_cas_batch_atomic(&batch_ops)
+                    .await
+                    .map_err(|source| FetchError::UpdateRefs {
+                        message: format!("failed to prune stale refs atomically: {source}"),
+                    })? {
+                    RefBatchCasOutcome::Applied => {}
+                    RefBatchCasOutcome::CasConflict { index, .. } => {
+                        let ref_name = op_refs
+                            .get(index)
+                            .map(String::as_str)
+                            .unwrap_or("stale ref");
+                        return Err(FetchError::UpdateRefs {
+                            message: format!("concurrent modification while pruning '{ref_name}'"),
+                        });
+                    }
+                }
+            }
+            if !generic_delete_commands.is_empty() {
+                let now_ts = chrono::Utc::now().timestamp();
+                let batch_req = crate::storage::git_store::UpdateRefBatchRequest {
+                    worktree_id: crate::utils::util::current_worktree_id(),
+                    hash_kind: git_internal::hash::get_hash_kind(),
+                    reflog_meta: crate::storage::git_store::UpdateRefLogMeta {
+                        committer_name: None,
+                        committer_email: None,
+                        timestamp: now_ts,
+                        action: "fetch".to_string(),
+                        message: "fetch: prune".to_string(),
+                    },
+                    commands: generic_delete_commands,
+                    notes_sync: Vec::new(),
+                };
+                match git_store
+                    .apply_update_ref_batch_atomic(&batch_req)
+                    .await
+                    .map_err(|source| FetchError::UpdateRefs {
+                        message: format!("failed to prune stale generic refs atomically: {source}"),
+                    })? {
+                    crate::storage::git_store::UpdateRefBatchOutcome::Applied(_) => {}
+                    crate::storage::git_store::UpdateRefBatchOutcome::Rejected {
+                        rejection,
+                        ..
+                    } => {
+                        return Err(FetchError::UpdateRefs {
+                            message: format!("failed to prune stale generic refs: {rejection:?}"),
+                        });
+                    }
+                }
+            }
+        }
+        crate::storage::StorageBackendKind::Sqlite => {
+            let db = crate::internal::sequencer::request_db_checked()
+                .await
+                .map_err(|message| FetchError::LocalState { message })?;
+            let to_delete = candidates;
+            // Reads the refs it is about to move/delete before writing them, so the
+            // write lock is taken up front (`db::begin_write_transaction`).
+            crate::internal::db::write_transaction(&db, |txn| {
+                Box::pin(async move {
+                    for candidate in &to_delete {
+                        let entry = &candidate.entry;
+                        // Record a non-lossy audit entry before deleting the ref. The
+                        // reflog table is keyed by ref name (no FK to the reference
+                        // row), so the entry survives the ref's deletion and the prune
+                        // audit chain is not lost.
+                        let context = ReflogContext {
+                            old_oid: entry.old_oid.clone().unwrap_or_else(|| zero.clone()),
+                            new_oid: zero.clone(),
+                            action: ReflogAction::Fetch,
+                        };
+                        Reflog::insert_single_entry(txn, &context, &entry.remote_ref)
+                            .await
+                            .map_err(|source| FetchError::UpdateRefs {
+                                message: format!(
+                                    "failed to record prune reflog for '{}': {source}",
+                                    entry.remote_ref
+                                ),
+                            })?;
+                        match &candidate.storage {
+                            PruneTargetStorage::RemoteBranch { remote } => {
+                                Branch::delete_branch_result_with_conn(
+                                    txn,
+                                    &entry.remote_ref,
+                                    Some(remote),
+                                )
+                                .await
+                                .map_err(|source| FetchError::UpdateRefs {
+                                    message: format!(
+                                        "failed to prune stale remote-tracking ref '{}': {source}",
+                                        entry.remote_ref
+                                    ),
+                                })?;
+                            }
+                            PruneTargetStorage::LocalCustom { stored_name } => {
+                                Branch::delete_branch_result_with_conn(txn, stored_name, None)
+                                    .await
+                                    .map_err(|source| FetchError::UpdateRefs {
+                                        message: format!(
+                                            "failed to prune stale ref '{}': {source}",
+                                            entry.remote_ref
+                                        ),
+                                    })?;
+                            }
+                            PruneTargetStorage::GenericRef { full_ref } => {
+                                use sea_orm::{ConnectionTrait as _, Statement};
+                                let stmt = Statement::from_sql_and_values(
+                                    txn.get_database_backend(),
+                                    "DELETE FROM generic_reference WHERE name = ?",
+                                    [full_ref.clone().into()],
+                                );
+                                match txn.execute_raw(stmt).await {
+                                    Ok(_) => {}
+                                    Err(err)
+                                        if err
+                                            .to_string()
+                                            .contains("no such table: generic_reference") => {}
+                                    Err(source) => {
+                                        return Err(FetchError::UpdateRefs {
+                                            message: format!(
+                                                "failed to prune stale generic ref '{}': {source}",
+                                                entry.remote_ref
+                                            ),
+                                        });
+                                    }
+                                }
+                            }
+                            PruneTargetStorage::Tag { full_ref } => {
+                                let short = full_ref.strip_prefix("refs/tags/").unwrap_or(full_ref);
+                                tag::delete_tag_ref_with_conn(txn, short).await.map_err(
+                                    |source| FetchError::UpdateRefs {
+                                        message: format!(
+                                            "failed to prune stale tag '{}': {source}",
+                                            entry.remote_ref
+                                        ),
+                                    },
+                                )?;
+                            }
+                        }
+                    }
+                    Ok::<_, FetchError>(())
+                })
+            })
+            .await
+            .map_err(|source| FetchError::UpdateRefs {
+                message: match source {
+                    TransactionError::Connection(error) => error.to_string(),
+                    TransactionError::Transaction(error) => error.to_string(),
+                },
+            })?;
+        }
+    }
 
     Ok(pruned)
 }
 
 async fn prune_after_fetch(
     remote_name: &str,
-    remote_branch_names: &HashSet<String>,
     advertised: &[DiscRef],
     dry_run: bool,
-    cli_refspec: Option<&str>,
+    cli_refspecs: &[String],
 ) -> Result<Vec<FetchPruneEntry>, FetchError> {
+    if !cli_refspecs.is_empty() {
+        let mut specs = Vec::new();
+        for raw in cli_refspecs {
+            let body = raw.strip_prefix('+').unwrap_or(raw);
+            if !body.contains(':') {
+                // A destination-less CLI refspec (e.g. `fetch --prune origin main`)
+                // never prunes any local refs (Git parity).
+                continue;
+            }
+            specs.push(parse_fetch_refspec(raw, remote_name)?);
+        }
+        if specs.is_empty() {
+            return Ok(Vec::new());
+        }
+        if specs.iter().any(|spec| {
+            spec.destination
+                .as_deref()
+                .is_some_and(|dest| is_mirror_wildcard_refspec(&spec.source, dest))
+        }) {
+            let live = advertised
+                .iter()
+                .filter(|reference| {
+                    reference._ref.starts_with("refs/") && !reference._ref.ends_with("^{}")
+                })
+                .map(|reference| reference._ref.clone())
+                .collect::<HashSet<_>>();
+            return prune_stale_mirror_refs(&live, dry_run).await;
+        }
+        return prune_stale_refs_for_specs(remote_name, &specs, advertised, dry_run).await;
+    }
+
     let specs = configured_fetch_refspecs(remote_name).await?;
-    if specs
-        .iter()
-        .any(|spec| is_mirror_wildcard_refspec(&spec.source, &spec.destination))
-    {
+    if specs.is_empty() {
+        return Ok(Vec::new());
+    }
+    if specs.iter().any(|spec| {
+        spec.destination
+            .as_deref()
+            .is_some_and(|dest| is_mirror_wildcard_refspec(&spec.source, dest))
+    }) {
         let live = advertised
             .iter()
             .filter(|reference| {
@@ -5506,7 +9347,7 @@ async fn prune_after_fetch(
             .collect::<HashSet<_>>();
         prune_stale_mirror_refs(&live, dry_run).await
     } else {
-        prune_stale_remote_refs(remote_name, remote_branch_names, dry_run, cli_refspec).await
+        prune_stale_refs_for_specs(remote_name, &specs, advertised, dry_run).await
     }
 }
 
@@ -5520,72 +9361,357 @@ async fn prune_stale_mirror_refs(
             .map_err(|error| FetchError::UpdateRefs {
                 message: format!("failed to list mirrored refs for prune: {error}"),
             })?;
-    let pruned: Vec<FetchPruneEntry> = local
-        .into_iter()
-        .filter(|branch| {
-            // Skip locked short names (`main`, AI capture refs). Fully-qualified
-            // `refs/...` names are still eligible so a mirror can drop extras.
-            !crate::internal::branch::is_locked_branch(&branch.name)
-                || branch.name.starts_with("refs/")
-        })
-        .filter_map(|branch| {
-            let dest = if branch.name.starts_with("refs/") {
-                branch.name.clone()
-            } else {
-                format!("refs/heads/{}", branch.name)
-            };
-            (!live.contains(&dest)).then(|| FetchPruneEntry {
-                remote_ref: dest,
-                branch: branch.name.clone(),
-                old_oid: Some(branch.commit.to_string()),
-            })
-        })
-        .collect();
+    let generic_refs =
+        Branch::list_generic_refs_result()
+            .await
+            .map_err(|error| FetchError::UpdateRefs {
+                message: format!("failed to list mirrored generic refs for prune: {error}"),
+            })?;
+    let mut seen_refs = HashSet::new();
+    let mut to_delete: Vec<(FetchPruneEntry, bool)> = Vec::new();
+    for branch in local {
+        // Skip locked short names (`main`, AI capture refs). Fully-qualified
+        // `refs/...` names are still eligible so a mirror can drop extras.
+        if crate::internal::branch::is_locked_branch(&branch.name)
+            && !branch.name.starts_with("refs/")
+        {
+            continue;
+        }
+        let dest = if branch.name.starts_with("refs/") {
+            branch.name.clone()
+        } else {
+            format!("refs/heads/{}", branch.name)
+        };
+        if !live.contains(&dest) && seen_refs.insert(dest.clone()) {
+            to_delete.push((
+                FetchPruneEntry {
+                    remote_ref: dest,
+                    branch: branch.name,
+                    old_oid: Some(branch.commit.to_string()),
+                },
+                false,
+            ));
+        }
+    }
+    for (full_ref, commit) in generic_refs {
+        if !live.contains(&full_ref) && seen_refs.insert(full_ref.clone()) {
+            to_delete.push((
+                FetchPruneEntry {
+                    remote_ref: full_ref.clone(),
+                    branch: full_ref,
+                    old_oid: Some(commit.to_string()),
+                },
+                true,
+            ));
+        }
+    }
+    let pruned: Vec<FetchPruneEntry> = to_delete.iter().map(|(e, _)| e.clone()).collect();
     if dry_run {
         return Ok(pruned);
     }
 
-    let db = crate::internal::sequencer::request_db_checked()
-        .await
-        .map_err(|message| FetchError::LocalState { message })?;
-    let to_delete = pruned.clone();
     let zero = ObjectHash::zero_str(git_internal::hash::get_hash_kind()).to_string();
-    crate::internal::db::write_transaction(&db, |txn| {
-        Box::pin(async move {
-            for entry in &to_delete {
+    match crate::storage::runtime::detect_current_repo_backend().map_err(|error| {
+        FetchError::LocalState {
+            message: format!("failed to detect repository backend: {error}"),
+        }
+    })? {
+        crate::storage::StorageBackendKind::Redb => {
+            use crate::storage::git_store::{RefCasOutcome, RefKey};
+
+            let git_store = crate::storage::runtime::open_current_git_store_read_write()
+                .await
+                .map_err(|error| FetchError::LocalState {
+                    message: error.to_string(),
+                })?;
+            let cfg_store = crate::storage::runtime::open_current_repo_config_store_read_write()
+                .await
+                .map_err(|error| FetchError::LocalState {
+                    message: error.to_string(),
+                })?;
+            let mut generic_delete_commands = Vec::new();
+            for (entry, is_generic) in &to_delete {
+                if *is_generic {
+                    generic_delete_commands.push(
+                        crate::storage::git_store::UpdateRefBatchCommand {
+                            target: crate::storage::git_store::UpdateRefBatchTarget::Generic {
+                                name: entry.remote_ref.clone(),
+                            },
+                            op: crate::storage::git_store::UpdateRefBatchOp::Delete {
+                                expected: None,
+                            },
+                            no_deref: true,
+                        },
+                    );
+                    continue;
+                }
+                let key = RefKey::LocalBranch {
+                    name: entry.branch.clone(),
+                };
+                let existing =
+                    git_store
+                        .get_ref(&key)
+                        .await
+                        .map_err(|source| FetchError::UpdateRefs {
+                            message: format!(
+                                "failed to inspect mirrored ref '{}': {source}",
+                                entry.remote_ref
+                            ),
+                        })?;
+                if existing.is_none() {
+                    continue;
+                }
                 let context = ReflogContext {
                     old_oid: entry.old_oid.clone().unwrap_or_else(|| zero.clone()),
                     new_oid: zero.clone(),
                     action: ReflogAction::Fetch,
                 };
-                Reflog::insert_single_entry(txn, &context, &entry.remote_ref)
-                    .await
-                    .map_err(|source| FetchError::UpdateRefs {
-                        message: format!(
-                            "failed to record prune reflog for '{}': {source}",
-                            entry.remote_ref
-                        ),
-                    })?;
-                Branch::delete_branch_result_with_conn(txn, &entry.branch, None)
+                let reflog_write =
+                    Reflog::build_reflog_write_with_store(&*cfg_store, &context, &entry.remote_ref)
+                        .await
+                        .map_err(|source| FetchError::UpdateRefs {
+                            message: format!(
+                                "failed to build prune reflog for '{}': {source}",
+                                entry.remote_ref
+                            ),
+                        })?;
+                match git_store
+                    .update_ref_cas(&key, existing.as_ref(), None, &[reflog_write])
                     .await
                     .map_err(|source| FetchError::UpdateRefs {
                         message: format!(
                             "failed to prune mirrored ref '{}': {source}",
                             entry.remote_ref
                         ),
-                    })?;
+                    })? {
+                    RefCasOutcome::Applied { .. } => {}
+                    RefCasOutcome::CasConflict { .. } => {
+                        return Err(FetchError::UpdateRefs {
+                            message: format!(
+                                "concurrent modification while pruning mirrored ref '{}'",
+                                entry.remote_ref
+                            ),
+                        });
+                    }
+                }
             }
-            Ok::<_, FetchError>(())
-        })
-    })
-    .await
-    .map_err(|source| FetchError::UpdateRefs {
-        message: match source {
-            TransactionError::Connection(error) => error.to_string(),
-            TransactionError::Transaction(error) => error.to_string(),
-        },
-    })?;
+            if !generic_delete_commands.is_empty() {
+                let now_ts = chrono::Utc::now().timestamp();
+                let batch_req = crate::storage::git_store::UpdateRefBatchRequest {
+                    worktree_id: crate::utils::util::current_worktree_id(),
+                    hash_kind: git_internal::hash::get_hash_kind(),
+                    reflog_meta: crate::storage::git_store::UpdateRefLogMeta {
+                        committer_name: None,
+                        committer_email: None,
+                        timestamp: now_ts,
+                        action: "fetch".to_string(),
+                        message: "fetch: prune".to_string(),
+                    },
+                    commands: generic_delete_commands,
+                    notes_sync: Vec::new(),
+                };
+                match git_store
+                    .apply_update_ref_batch_atomic(&batch_req)
+                    .await
+                    .map_err(|source| FetchError::UpdateRefs {
+                        message: format!(
+                            "failed to prune mirrored generic refs atomically: {source}"
+                        ),
+                    })? {
+                    crate::storage::git_store::UpdateRefBatchOutcome::Applied(_) => {}
+                    crate::storage::git_store::UpdateRefBatchOutcome::Rejected {
+                        rejection,
+                        ..
+                    } => {
+                        return Err(FetchError::UpdateRefs {
+                            message: format!(
+                                "failed to prune mirrored generic refs: {rejection:?}"
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+        crate::storage::StorageBackendKind::Sqlite => {
+            let db = crate::internal::sequencer::request_db_checked()
+                .await
+                .map_err(|message| FetchError::LocalState { message })?;
+            crate::internal::db::write_transaction(&db, |txn| {
+                Box::pin(async move {
+                    for (entry, is_generic) in &to_delete {
+                        let context = ReflogContext {
+                            old_oid: entry.old_oid.clone().unwrap_or_else(|| zero.clone()),
+                            new_oid: zero.clone(),
+                            action: ReflogAction::Fetch,
+                        };
+                        Reflog::insert_single_entry(txn, &context, &entry.remote_ref)
+                            .await
+                            .map_err(|source| FetchError::UpdateRefs {
+                                message: format!(
+                                    "failed to record prune reflog for '{}': {source}",
+                                    entry.remote_ref
+                                ),
+                            })?;
+                        if *is_generic {
+                            use sea_orm::{ConnectionTrait as _, Statement};
+                            let stmt = Statement::from_sql_and_values(
+                                txn.get_database_backend(),
+                                "DELETE FROM generic_reference WHERE name = ?",
+                                [entry.remote_ref.clone().into()],
+                            );
+                            match txn.execute_raw(stmt).await {
+                                Ok(_) => {}
+                                Err(err)
+                                    if err
+                                        .to_string()
+                                        .contains("no such table: generic_reference") => {}
+                                Err(source) => {
+                                    return Err(FetchError::UpdateRefs {
+                                        message: format!(
+                                            "failed to prune mirrored generic ref '{}': {source}",
+                                            entry.remote_ref
+                                        ),
+                                    });
+                                }
+                            }
+                        } else {
+                            Branch::delete_branch_result_with_conn(txn, &entry.branch, None)
+                                .await
+                                .map_err(|source| FetchError::UpdateRefs {
+                                    message: format!(
+                                        "failed to prune mirrored ref '{}': {source}",
+                                        entry.remote_ref
+                                    ),
+                                })?;
+                        }
+                    }
+                    Ok::<_, FetchError>(())
+                })
+            })
+            .await
+            .map_err(|source| FetchError::UpdateRefs {
+                message: match source {
+                    TransactionError::Connection(error) => error.to_string(),
+                    TransactionError::Transaction(error) => error.to_string(),
+                },
+            })?;
+        }
+    }
     Ok(pruned)
+}
+
+struct FetchTagPersistence<'a> {
+    tags: &'a [DiscRef],
+    force: bool,
+    fail_on_conflict: bool,
+}
+
+struct OwnedFetchTagPersistence {
+    tags: Vec<DiscRef>,
+    force: bool,
+    fail_on_conflict: bool,
+}
+
+struct FetchRefCommitOutcome {
+    refs_updated: Vec<FetchRefUpdate>,
+    ref_rejections: Vec<FetchRefRejection>,
+    tag_rejections: Vec<FetchRefRejection>,
+}
+
+async fn upsert_sqlite_tag_row(
+    txn: &sea_orm::DatabaseTransaction,
+    tag_name: &str,
+    new_oid: &str,
+    err_context: &str,
+) -> Result<(), FetchError> {
+    let existing = ref_model::Entity::find()
+        .filter(ref_model::Column::Name.eq(Some(tag_name.to_string())))
+        .filter(ref_model::Column::Kind.eq(ref_model::ConfigKind::Tag))
+        .one(txn)
+        .await
+        .map_err(|source| FetchError::UpdateRefs {
+            message: format!("{err_context}: {source}"),
+        })?;
+    match existing {
+        Some(row) => {
+            let mut active: ref_model::ActiveModel = row.into();
+            active.commit = Set(Some(new_oid.to_string()));
+            active
+                .update(txn)
+                .await
+                .map_err(|source| FetchError::UpdateRefs {
+                    message: format!("{err_context}: {source}"),
+                })?;
+        }
+        None => {
+            let new_row = ref_model::ActiveModel {
+                name: Set(Some(tag_name.to_string())),
+                kind: Set(ref_model::ConfigKind::Tag),
+                commit: Set(Some(new_oid.to_string())),
+                ..Default::default()
+            };
+            new_row
+                .insert(txn)
+                .await
+                .map_err(|source| FetchError::UpdateRefs {
+                    message: format!("{err_context}: {source}"),
+                })?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(debug_assertions)]
+async fn maybe_inject_redb_fetch_cas_race(
+    git_store: &dyn crate::storage::GitStore,
+    batch_ops: &[crate::storage::git_store::RefCasBatchOp],
+    op_destinations: &[String],
+) -> Result<(), FetchError> {
+    use crate::storage::git_store::{RefKey, RefTarget};
+
+    if std::env::var_os("LIBRA_TEST").as_deref() != Some(std::ffi::OsStr::new("1")) {
+        return Ok(());
+    }
+    let Some(target_ref) = std::env::var("LIBRA_TEST_FETCH_CAS_CONFLICT_REF")
+        .ok()
+        .filter(|value| !value.is_empty())
+    else {
+        return Ok(());
+    };
+    let Some(race_value) = std::env::var("LIBRA_TEST_FETCH_CAS_CONFLICT_OID")
+        .ok()
+        .filter(|value| !value.is_empty())
+    else {
+        return Ok(());
+    };
+    if let Some(op) = batch_ops
+        .iter()
+        .zip(op_destinations.iter())
+        .find_map(|(op, dest)| (dest == &target_ref).then_some(op))
+    {
+        let race_target = match op.key {
+            RefKey::RemoteHead { .. } | RefKey::LocalHead { .. } => RefTarget::Symbolic(race_value),
+            _ => RefTarget::Direct(race_value),
+        };
+        git_store
+            .update_ref_cas(&op.key, op.expected.as_ref(), Some(&race_target), &[])
+            .await
+            .map_err(|source| FetchError::UpdateRefs {
+                message: format!(
+                    "failed to inject redb fetch CAS race for '{target_ref}': {source}"
+                ),
+            })?;
+    }
+    Ok(())
+}
+
+#[cfg(not(debug_assertions))]
+async fn maybe_inject_redb_fetch_cas_race(
+    _git_store: &dyn crate::storage::GitStore,
+    _batch_ops: &[crate::storage::git_store::RefCasBatchOp],
+    _op_destinations: &[String],
+) -> Result<(), FetchError> {
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5598,179 +9724,392 @@ async fn update_references(
     capabilities: Vec<String>,
     force_override: bool,
     update_head_ok: bool,
-) -> Result<Vec<FetchRefUpdate>, FetchError> {
-    let db = crate::internal::sequencer::request_db_checked()
-        .await
-        .map_err(|message| FetchError::LocalState { message })?;
-    let remote_config = remote_config.clone();
-    let plans = plans.to_vec();
-    let ref_heads = ref_heads.to_vec();
+    atomic_tags: Option<FetchTagPersistence<'_>>,
+) -> Result<FetchRefCommitOutcome, FetchError> {
     let bare_repo = repository_is_bare().await;
-    crate::internal::db::write_transaction(&db, |txn| {
-        Box::pin(async move {
+    let configured_remotes: HashSet<String> = ConfigKv::all_remote_configs()
+        .await
+        .map(|remotes| remotes.into_iter().map(|remote| remote.name).collect())
+        .unwrap_or_default();
+    match crate::storage::runtime::detect_current_repo_backend().map_err(|error| {
+        FetchError::LocalState {
+            message: format!("failed to detect repository backend: {error}"),
+        }
+    })? {
+        crate::storage::StorageBackendKind::Redb => {
+            use crate::storage::git_store::{RefBatchCasOutcome, RefCasBatchOp, RefKey, RefTarget};
+
+            let git_store = crate::storage::runtime::open_current_git_store_read_write()
+                .await
+                .map_err(|error| FetchError::LocalState {
+                    message: error.to_string(),
+                })?;
+            let cfg_store = crate::storage::runtime::open_current_repo_config_store_read_write()
+                .await
+                .map_err(|error| FetchError::LocalState {
+                    message: error.to_string(),
+                })?;
             let mut updates = Vec::new();
-            let checked_out_branches = if bare_repo {
-                HashSet::new()
-            } else {
-                checked_out_local_branches_with_conn(txn).await?
-            };
-            for plan in &plans {
+            let mut ref_rejections = Vec::new();
+            let mut tag_rejections = Vec::new();
+            let mut deferred_tag_warnings: Vec<String> = Vec::new();
+            let mut checked_out_branches = HashSet::new();
+            if !bare_repo {
+                for rec in git_store.list_all_local_heads().await.map_err(|error| {
+                    FetchError::UpdateRefs {
+                        message: format!("failed to list checked-out heads: {error}"),
+                    }
+                })? {
+                    if let RefTarget::Symbolic(branch_name) = rec.target {
+                        checked_out_branches.insert(branch_name);
+                    }
+                }
+            }
+
+            struct PreparedRedbRefUpdate {
+                key: RefKey,
+                destination: String,
+                existing: Option<RefTarget>,
+                new_target: RefTarget,
+                reflog_write: crate::storage::ReflogWrite,
+                forced: bool,
+                old_oid: Option<String>,
+                new_oid: String,
+            }
+
+            struct PreparedRedbTagWrite {
+                key: RefKey,
+                remote_ref: String,
+                existing: Option<RefTarget>,
+                old_oid: Option<String>,
+                new_oid: String,
+                forced: bool,
+            }
+
+            // Phase 1A: Validate every planned ref update before mutating any ref
+            // so a rejected destination (e.g., checked-out branch or non-FF) leaves
+            // every other ref untouched, matching the SQLite transaction contract.
+            struct PreparedRedbGenericUpdate {
+                full_ref: String,
+                old_oid: Option<String>,
+                new_oid: String,
+                forced: bool,
+            }
+            let zero = ObjectHash::zero_str(git_internal::hash::get_hash_kind()).to_string();
+            let mut prepared = Vec::new();
+            let mut prepared_generic: Vec<PreparedRedbGenericUpdate> = Vec::new();
+            let mut staged_targets: std::collections::HashMap<RefKey, Option<RefTarget>> =
+                std::collections::HashMap::new();
+            let mut staged_generic_oids: std::collections::HashMap<String, String> =
+                std::collections::HashMap::new();
+            for plan in plans {
                 if !plan.update_tracking {
                     continue;
                 }
-                let (storage_name, remote_scope) =
-                    fetch_destination_storage(&plan.destination, &remote_config.name).await?;
+                let (storage_name, remote_scope) = fetch_destination_storage(
+                    &plan.destination,
+                    &remote_config.name,
+                    &configured_remotes,
+                )?;
                 let tag_destination = plan.destination.starts_with("refs/tags/");
-                if tag_destination {
-                    use sea_orm::{ColumnTrait as _, EntityTrait as _, QueryFilter as _};
-                    let existing = ref_model::Entity::find()
-                        .filter(ref_model::Column::Name.eq(Some(storage_name.clone())))
-                        .filter(ref_model::Column::Kind.eq(ref_model::ConfigKind::Tag))
-                        .one(txn)
-                        .await
-                        .map_err(|error| FetchError::UpdateRefs {
-                            message: format!(
-                                "failed to inspect fetch destination '{}': {error}",
-                                plan.destination
-                            ),
-                        })?;
-                    let old_oid = existing.as_ref().and_then(|row| row.commit.clone());
+                if is_generic_fetch_destination(
+                    &storage_name,
+                    remote_scope.as_deref(),
+                    &plan.destination,
+                ) {
+                    let old_oid = if let Some(staged) = staged_generic_oids.get(&storage_name) {
+                        Some(staged.clone())
+                    } else {
+                        git_store
+                            .get_generic_ref(&storage_name)
+                            .await
+                            .map_err(|error| FetchError::UpdateRefs {
+                                message: format!(
+                                    "failed to inspect fetch destination '{}': {error}",
+                                    plan.destination
+                                ),
+                            })?
+                    };
                     if old_oid.as_deref() == Some(plan.reference._hash.as_str()) {
                         continue;
                     }
-                    let forced =
-                        fetch_update_is_forced(old_oid.as_deref(), &plan.reference._hash);
+                    let forced = fetch_update_is_forced(old_oid.as_deref(), &plan.reference._hash);
                     if forced && !force_override && !plan.force {
-                        return Err(FetchError::RefUpdateRejected {
-                            message: format!(
+                        ref_rejections.push(FetchRefRejection {
+                            remote_ref: plan.destination.clone(),
+                            old_oid,
+                            new_oid: plan.reference._hash.clone(),
+                            reason: format!(
                                 "non-fast-forward update to '{}' requires '+' in the refspec or --force",
                                 plan.destination
                             ),
                         });
+                        continue;
                     }
-                    match existing {
-                        Some(row) => {
-                            let mut active: ref_model::ActiveModel = row.into();
-                            active.commit = Set(Some(plan.reference._hash.clone()));
-                            active.update(txn).await.map_err(|source| FetchError::UpdateRefs {
-                                message: format!(
-                                    "failed to persist fetch destination '{}': {source}",
-                                    plan.destination
-                                ),
-                            })?;
-                        }
-                        None => {
-                            let new_row = ref_model::ActiveModel {
-                                name: Set(Some(storage_name.clone())),
-                                kind: Set(ref_model::ConfigKind::Tag),
-                                commit: Set(Some(plan.reference._hash.clone())),
-                                ..Default::default()
-                            };
-                            new_row.insert(txn).await.map_err(|source| FetchError::UpdateRefs {
-                                message: format!(
-                                    "failed to persist fetch destination '{}': {source}",
-                                    plan.destination
-                                ),
-                            })?;
-                        }
-                    }
-                    let context = ReflogContext {
-                        old_oid: old_oid.clone().unwrap_or_else(|| {
-                            ObjectHash::zero_str(git_internal::hash::get_hash_kind()).to_string()
-                        }),
-                        new_oid: plan.reference._hash.clone(),
-                        action: ReflogAction::Fetch,
-                    };
-                    Reflog::insert_single_entry(txn, &context, &plan.destination)
-                        .await
-                        .map_err(|source| FetchError::UpdateRefs {
-                            message: format!(
-                                "failed to record reflog for fetch destination '{}': {source}",
-                                plan.destination
-                            ),
-                        })?;
-                    updates.push(FetchRefUpdate {
-                        remote_ref: plan.destination.clone(),
-                        forced,
+                    staged_generic_oids.insert(storage_name.clone(), plan.reference._hash.clone());
+                    prepared_generic.push(PreparedRedbGenericUpdate {
+                        full_ref: storage_name,
                         old_oid,
                         new_oid: plan.reference._hash.clone(),
+                        forced,
                     });
                     continue;
                 }
-
-                let old_oid = Branch::find_branch_result_with_conn(
-                    txn,
-                    &storage_name,
-                    remote_scope.as_deref(),
-                )
-                .await
-                .map_err(|error| FetchError::UpdateRefs {
-                    message: format!(
-                        "failed to inspect fetch destination '{}': {error}",
-                        plan.destination
-                    )})?
-                .map(|branch| branch.commit.to_string());
-
-                reject_checked_out_destination(
-                    plan,
-                    remote_scope.as_deref(),
-                    &checked_out_branches,
-                    update_head_ok,
-                )?;
+                let (key, existing) = if tag_destination {
+                    let key = RefKey::Tag {
+                        name: storage_name.clone(),
+                    };
+                    let existing = if let Some(staged) = staged_targets.get(&key) {
+                        staged.clone()
+                    } else {
+                        git_store
+                            .get_ref(&key)
+                            .await
+                            .map_err(|error| FetchError::UpdateRefs {
+                                message: format!(
+                                    "failed to inspect fetch destination '{}': {error}",
+                                    plan.destination
+                                ),
+                            })?
+                    };
+                    (key, existing)
+                } else if let Some(remote) = remote_scope.as_deref() {
+                    let (short, full) =
+                        crate::internal::branch::remote_branch_name_variants(&storage_name, remote)
+                            .map_err(|error| FetchError::UpdateRefs {
+                                message: format!(
+                                    "failed to inspect fetch destination '{}': {error}",
+                                    plan.destination
+                                ),
+                            })?;
+                    let short_key = RefKey::RemoteBranch {
+                        remote: remote.to_string(),
+                        name: short,
+                    };
+                    let short_val = if let Some(staged) = staged_targets.get(&short_key) {
+                        staged.clone()
+                    } else {
+                        git_store.get_ref(&short_key).await.map_err(|error| {
+                            FetchError::UpdateRefs {
+                                message: format!(
+                                    "failed to inspect fetch destination '{}': {error}",
+                                    plan.destination
+                                ),
+                            }
+                        })?
+                    };
+                    let full_key = RefKey::RemoteBranch {
+                        remote: remote.to_string(),
+                        name: full,
+                    };
+                    let full_val = if let Some(staged) = staged_targets.get(&full_key) {
+                        staged.clone()
+                    } else {
+                        git_store.get_ref(&full_key).await.map_err(|error| {
+                            FetchError::UpdateRefs {
+                                message: format!(
+                                    "failed to inspect fetch destination '{}': {error}",
+                                    plan.destination
+                                ),
+                            }
+                        })?
+                    };
+                    match (short_val, full_val) {
+                        (Some(_), Some(_)) => {
+                            return Err(FetchError::UpdateRefs {
+                                message: format!(
+                                    "corrupt reference store: duplicate short and full remote branch rows for '{}'",
+                                    plan.destination
+                                ),
+                            });
+                        }
+                        (Some(val), None) => (short_key, Some(val)),
+                        (None, Some(val)) => (full_key, Some(val)),
+                        (None, None) => (short_key, None),
+                    }
+                } else {
+                    let key = RefKey::LocalBranch {
+                        name: storage_name.clone(),
+                    };
+                    let existing = if let Some(staged) = staged_targets.get(&key) {
+                        staged.clone()
+                    } else {
+                        git_store
+                            .get_ref(&key)
+                            .await
+                            .map_err(|error| FetchError::UpdateRefs {
+                                message: format!(
+                                    "failed to inspect fetch destination '{}': {error}",
+                                    plan.destination
+                                ),
+                            })?
+                    };
+                    (key, existing)
+                };
+                let old_oid = existing.as_ref().map(|t| match t {
+                    RefTarget::Direct(o) | RefTarget::Symbolic(o) => o.clone(),
+                });
+                if !tag_destination
+                    && let Err(FetchError::RefUpdateRejected { message }) =
+                        reject_checked_out_destination(
+                            plan,
+                            remote_scope.as_deref(),
+                            &checked_out_branches,
+                            update_head_ok,
+                        )
+                {
+                    ref_rejections.push(FetchRefRejection {
+                        remote_ref: plan.destination.clone(),
+                        old_oid,
+                        new_oid: plan.reference._hash.clone(),
+                        reason: message,
+                    });
+                    continue;
+                }
                 if old_oid.as_deref() == Some(plan.reference._hash.as_str()) {
                     continue;
                 }
-
-                let forced =
-                    fetch_update_is_forced(old_oid.as_deref(), &plan.reference._hash);
+                let forced = if tag_destination {
+                    old_oid.is_some()
+                } else {
+                    fetch_update_is_forced(old_oid.as_deref(), &plan.reference._hash)
+                };
                 if forced && !force_override && !plan.force {
-                    return Err(FetchError::RefUpdateRejected {
-                        message: format!(
+                    let message = if tag_destination {
+                        format!(
+                            "would clobber existing tag '{}' (requires '+' in the refspec or --force)",
+                            plan.destination
+                        )
+                    } else {
+                        format!(
                             "non-fast-forward update to '{}' requires '+' in the refspec or --force",
                             plan.destination
-                        )});
+                        )
+                    };
+                    ref_rejections.push(FetchRefRejection {
+                        remote_ref: plan.destination.clone(),
+                        old_oid,
+                        new_oid: plan.reference._hash.clone(),
+                        reason: message,
+                    });
+                    continue;
                 }
-
-                Branch::update_branch_with_conn(
-                    txn,
-                    &storage_name,
-                    &plan.reference._hash,
-                    remote_scope.as_deref(),
-                )
-                .await
-                .map_err(|source| FetchError::UpdateRefs {
-                    message: format!(
-                        "failed to persist fetch destination '{}': {source}",
-                        plan.destination
-                    )})?;
-
                 let context = ReflogContext {
-                    old_oid: old_oid
-                        .clone()
-                        .unwrap_or_else(|| ObjectHash::zero_str(git_internal::hash::get_hash_kind()).to_string()),
+                    old_oid: old_oid.clone().unwrap_or_else(|| zero.clone()),
                     new_oid: plan.reference._hash.clone(),
-                    action: ReflogAction::Fetch};
-                Reflog::insert_single_entry(txn, &context, &plan.destination)
-                    .await
-                    .map_err(|source| FetchError::UpdateRefs {
-                        message: format!(
-                            "failed to record reflog for fetch destination '{}': {source}",
-                            plan.destination
-                        )})?;
-                updates.push(FetchRefUpdate {
-                    remote_ref: plan.destination.clone(),
+                    action: ReflogAction::Fetch,
+                };
+                let reflog_write =
+                    Reflog::build_reflog_write_with_store(&*cfg_store, &context, &plan.destination)
+                        .await
+                        .map_err(|source| FetchError::UpdateRefs {
+                            message: format!(
+                                "failed to build fetch reflog for '{}': {source}",
+                                plan.destination
+                            ),
+                        })?;
+                let new_target = RefTarget::Direct(plan.reference._hash.clone());
+                staged_targets.insert(key.clone(), Some(new_target.clone()));
+                prepared.push(PreparedRedbRefUpdate {
+                    key,
+                    destination: plan.destination.clone(),
+                    existing,
+                    new_target,
+                    reflog_write,
                     forced,
                     old_oid,
-                    new_oid: plan.reference._hash.clone()});
+                    new_oid: plan.reference._hash.clone(),
+                });
             }
 
-            // Update the cached remote HEAD to the branch it points at, resolved
-            // via the shared helper (symref capability, else OID match, else
-            // main/master/first). The symbolic target must be the mapped local
-            // tracking destination, not blindly the remote source branch: an
-            // explicit/configured refspec may rename it or omit it entirely.
+            if !ref_rejections.is_empty() {
+                return Ok(FetchRefCommitOutcome {
+                    refs_updated: Vec::new(),
+                    ref_rejections,
+                    tag_rejections: Vec::new(),
+                });
+            }
+
+            // Phase 1B: Under `--atomic`, validate every fetched tag BEFORE
+            // writing any tracking ref, tag, reflog, or remote HEAD.
+            let mut prepared_tags = Vec::new();
+            if let Some(tag_req) = atomic_tags {
+                for tag in tag_req.tags {
+                    if tag._ref.ends_with("^{}") || !tag._ref.starts_with("refs/tags/") {
+                        continue;
+                    }
+                    let key = RefKey::Tag {
+                        name: tag._ref.clone(),
+                    };
+                    let existing = if let Some(staged) = staged_targets.get(&key) {
+                        staged.clone()
+                    } else {
+                        git_store
+                            .get_ref(&key)
+                            .await
+                            .map_err(|error| FetchError::UpdateRefs {
+                                message: format!(
+                                    "failed to inspect existing tag '{}': {error}",
+                                    tag._ref
+                                ),
+                            })?
+                    };
+                    let existing_oid = existing.as_ref().map(|t| match t {
+                        RefTarget::Direct(o) | RefTarget::Symbolic(o) => o.clone(),
+                    });
+                    match existing_oid {
+                        Some(ref oid) if oid == &tag._hash => {}
+                        Some(old) if tag_req.force => {
+                            let new_target = RefTarget::Direct(tag._hash.clone());
+                            staged_targets.insert(key.clone(), Some(new_target));
+                            prepared_tags.push(PreparedRedbTagWrite {
+                                key,
+                                remote_ref: tag._ref.clone(),
+                                existing,
+                                old_oid: Some(old),
+                                new_oid: tag._hash.clone(),
+                                forced: true,
+                            });
+                        }
+                        Some(old) if tag_req.fail_on_conflict => {
+                            tag_rejections.push(FetchRefRejection {
+                                remote_ref: tag._ref.clone(),
+                                old_oid: Some(old),
+                                new_oid: tag._hash.clone(),
+                                reason: format!("would clobber existing tag '{}'", tag._ref),
+                            });
+                        }
+                        Some(_) => {
+                            deferred_tag_warnings.push(tag._ref.clone());
+                        }
+                        None => {
+                            let new_target = RefTarget::Direct(tag._hash.clone());
+                            staged_targets.insert(key.clone(), Some(new_target));
+                            prepared_tags.push(PreparedRedbTagWrite {
+                                key,
+                                remote_ref: tag._ref.clone(),
+                                existing: None,
+                                old_oid: None,
+                                new_oid: tag._hash.clone(),
+                                forced: false,
+                            });
+                        }
+                    }
+                }
+            }
+
+            if !tag_rejections.is_empty() {
+                return Ok(FetchRefCommitOutcome {
+                    refs_updated: Vec::new(),
+                    ref_rejections: Vec::new(),
+                    tag_rejections,
+                });
+            }
+
+            // Phase 1C: Resolve remote HEAD update/delete so it commits in the
+            // exact same Redb write transaction as tracking refs, reflogs, and tags.
             let remote_default_branch =
-                resolve_remote_default_branch(&capabilities, &ref_heads, remote_head.as_ref());
+                resolve_remote_default_branch(&capabilities, ref_heads, remote_head.as_ref());
             let tracking_prefix = format!("refs/remotes/{}/", remote_config.name);
             let mapped_branch = remote_default_branch.as_ref().and_then(|branch_name| {
                 let source_ref = format!("refs/heads/{branch_name}");
@@ -5780,42 +10119,777 @@ async fn update_references(
                         .flatten()
                 })
             });
-            if let Some(mapped_branch) = mapped_branch {
-                Head::update_result_with_conn(
-                    txn,
-                    Head::Branch(mapped_branch.to_string()),
-                    Some(&remote_config.name),
-                )
-                .await
-                .map_err(|error| FetchError::UpdateRefs {
-                    message: format!(
-                        "failed to update refs/remotes/{}/HEAD: {error}",
-                        remote_config.name
-                    )})?;
-            } else if branch.is_none() {
-                ref_model::Entity::delete_many()
-                    .filter(ref_model::Column::Kind.eq(ref_model::ConfigKind::Head))
-                    .filter(ref_model::Column::Remote.eq(&remote_config.name))
-                    .exec(txn)
+            let remote_head_ref_name = format!("refs/remotes/{}/HEAD", remote_config.name);
+            let remote_head_op = if let Some(mapped_branch) = mapped_branch {
+                let key = RefKey::RemoteHead {
+                    remote: remote_config.name.clone(),
+                };
+                let existing =
+                    git_store
+                        .get_ref(&key)
+                        .await
+                        .map_err(|error| FetchError::UpdateRefs {
+                            message: format!("failed to inspect {remote_head_ref_name}: {error}"),
+                        })?;
+                let desired = RefTarget::Symbolic(mapped_branch.to_string());
+                if existing.as_ref() != Some(&desired) {
+                    Some((
+                        RefCasBatchOp {
+                            key,
+                            expected: existing,
+                            new_target: Some(desired),
+                            reflogs: Vec::new(),
+                        },
+                        remote_head_ref_name.clone(),
+                        format!("updating {remote_head_ref_name}"),
+                    ))
+                } else {
+                    None
+                }
+            } else if branch.is_none() && plans.iter().any(|plan| plan.update_tracking) {
+                let key = RefKey::RemoteHead {
+                    remote: remote_config.name.clone(),
+                };
+                let existing =
+                    git_store
+                        .get_ref(&key)
+                        .await
+                        .map_err(|error| FetchError::UpdateRefs {
+                            message: format!("failed to inspect {remote_head_ref_name}: {error}"),
+                        })?;
+                existing.map(|cur| {
+                    (
+                        RefCasBatchOp {
+                            key,
+                            expected: Some(cur),
+                            new_target: None,
+                            reflogs: Vec::new(),
+                        },
+                        remote_head_ref_name.clone(),
+                        format!("removing stale {remote_head_ref_name}"),
+                    )
+                })
+            } else {
+                None
+            };
+
+            // Phase 2: Commit ALL validated ref updates, reflogs, fetched tags,
+            // and remote HEAD in ONE atomic Redb write transaction so any CAS
+            // conflict or write failure leaves zero refs, tags, reflogs, or
+            // remote HEAD changes persisted.
+            let total_ops =
+                prepared.len() + prepared_tags.len() + usize::from(remote_head_op.is_some());
+            let mut batch_ops = Vec::with_capacity(total_ops);
+            let mut op_destinations = Vec::with_capacity(total_ops);
+            let mut conflict_descriptions = Vec::with_capacity(total_ops);
+            for item in &prepared {
+                batch_ops.push(RefCasBatchOp {
+                    key: item.key.clone(),
+                    expected: item.existing.clone(),
+                    new_target: Some(item.new_target.clone()),
+                    reflogs: vec![item.reflog_write.clone()],
+                });
+                op_destinations.push(item.destination.clone());
+                conflict_descriptions.push(format!(
+                    "persisting fetch destination '{}'",
+                    item.destination
+                ));
+            }
+            for item in &prepared_tags {
+                batch_ops.push(RefCasBatchOp {
+                    key: item.key.clone(),
+                    expected: item.existing.clone(),
+                    new_target: Some(RefTarget::Direct(item.new_oid.clone())),
+                    reflogs: Vec::new(),
+                });
+                op_destinations.push(item.remote_ref.clone());
+                conflict_descriptions.push(if item.forced {
+                    format!("force-updating tag '{}'", item.remote_ref)
+                } else {
+                    format!("persisting tag '{}'", item.remote_ref)
+                });
+            }
+            if let Some((op, dest, desc)) = remote_head_op {
+                batch_ops.push(op);
+                op_destinations.push(dest);
+                conflict_descriptions.push(desc);
+            }
+
+            maybe_inject_redb_fetch_cas_race(&*git_store, &batch_ops, &op_destinations).await?;
+
+            if !batch_ops.is_empty() {
+                match git_store
+                    .update_refs_cas_batch_atomic(&batch_ops)
                     .await
-                    .map_err(|error| FetchError::UpdateRefs {
+                    .map_err(|source| FetchError::UpdateRefs {
+                        message: format!("failed to persist fetch references atomically: {source}"),
+                    })? {
+                    RefBatchCasOutcome::Applied => {}
+                    RefBatchCasOutcome::CasConflict { index, .. } => {
+                        let action = conflict_descriptions
+                            .get(index)
+                            .map(String::as_str)
+                            .unwrap_or("persisting fetch references");
+                        return Err(FetchError::UpdateRefs {
+                            message: format!("concurrent modification while {action}"),
+                        });
+                    }
+                }
+            }
+
+            if !prepared_generic.is_empty() {
+                let mut generic_cmds = Vec::with_capacity(prepared_generic.len());
+                let mut initial_expected: std::collections::HashMap<&str, Option<&str>> =
+                    std::collections::HashMap::new();
+                for item in &prepared_generic {
+                    initial_expected
+                        .entry(item.full_ref.as_str())
+                        .or_insert(item.old_oid.as_deref());
+                }
+                let mut final_generic: Vec<&PreparedRedbGenericUpdate> = Vec::new();
+                let mut seen_generic: std::collections::HashSet<&str> =
+                    std::collections::HashSet::new();
+                for item in prepared_generic.iter().rev() {
+                    if seen_generic.insert(item.full_ref.as_str()) {
+                        final_generic.push(item);
+                    }
+                }
+                final_generic.reverse();
+                for item in final_generic {
+                    let expected = match initial_expected
+                        .get(item.full_ref.as_str())
+                        .copied()
+                        .flatten()
+                    {
+                        Some(old) => {
+                            crate::storage::git_store::UpdateRefExpected::Exact(old.to_string())
+                        }
+                        None => crate::storage::git_store::UpdateRefExpected::MustNotExist,
+                    };
+                    generic_cmds.push(crate::storage::git_store::UpdateRefBatchCommand {
+                        target: crate::storage::git_store::UpdateRefBatchTarget::Generic {
+                            name: item.full_ref.clone(),
+                        },
+                        op: crate::storage::git_store::UpdateRefBatchOp::Update {
+                            new_oid: item.new_oid.clone(),
+                            expected: Some(expected),
+                        },
+                        no_deref: true,
+                    });
+                }
+                let now_ts = chrono::Utc::now().timestamp();
+                let batch_req = crate::storage::git_store::UpdateRefBatchRequest {
+                    worktree_id: crate::utils::util::current_worktree_id(),
+                    hash_kind: git_internal::hash::get_hash_kind(),
+                    reflog_meta: crate::storage::git_store::UpdateRefLogMeta {
+                        committer_name: None,
+                        committer_email: None,
+                        timestamp: now_ts,
+                        action: "fetch".to_string(),
+                        message: "fetch".to_string(),
+                    },
+                    commands: generic_cmds,
+                    notes_sync: Vec::new(),
+                };
+                match git_store
+                    .apply_update_ref_batch_atomic(&batch_req)
+                    .await
+                    .map_err(|source| FetchError::UpdateRefs {
                         message: format!(
-                            "failed to remove stale refs/remotes/{}/HEAD: {error}",
-                            remote_config.name
-                        )})?;
+                            "failed to persist generic fetch references atomically: {source}"
+                        ),
+                    })? {
+                    crate::storage::git_store::UpdateRefBatchOutcome::Applied(_) => {}
+                    crate::storage::git_store::UpdateRefBatchOutcome::Rejected {
+                        rejection,
+                        ..
+                    } => {
+                        return Err(FetchError::UpdateRefs {
+                            message: format!(
+                                "concurrent modification while persisting generic fetch references: {rejection:?}"
+                            ),
+                        });
+                    }
+                }
+            }
+
+            for tag_ref in deferred_tag_warnings {
+                tracing::warn!(
+                    "tag '{}' already exists with a different target; keeping the local tag (use --force to overwrite)",
+                    tag_ref
+                );
+            }
+            for item in prepared {
+                updates.push(FetchRefUpdate {
+                    remote_ref: item.destination,
+                    forced: item.forced,
+                    old_oid: item.old_oid,
+                    new_oid: item.new_oid,
+                });
+            }
+            for item in prepared_generic {
+                updates.push(FetchRefUpdate {
+                    remote_ref: item.full_ref,
+                    forced: item.forced,
+                    old_oid: item.old_oid,
+                    new_oid: item.new_oid,
+                });
+            }
+            for item in prepared_tags {
+                updates.push(FetchRefUpdate {
+                    remote_ref: item.remote_ref,
+                    forced: item.forced,
+                    old_oid: item.old_oid,
+                    new_oid: item.new_oid,
+                });
             }
             if remote_default_branch.is_none() && branch.is_none() && remote_head.is_some() {
                 tracing::debug!("remote HEAD does not point to a branch ref");
             }
+            Ok(FetchRefCommitOutcome {
+                refs_updated: updates,
+                ref_rejections: Vec::new(),
+                tag_rejections: Vec::new(),
+            })
+        }
+        crate::storage::StorageBackendKind::Sqlite => {
+            let db = crate::internal::sequencer::request_db_checked()
+                .await
+                .map_err(|message| FetchError::LocalState { message })?;
+            let remote_config = remote_config.clone();
+            let plans = plans.to_vec();
+            let ref_heads = ref_heads.to_vec();
+            let atomic_tags_owned = atomic_tags.map(|req| OwnedFetchTagPersistence {
+                tags: req.tags.to_vec(),
+                force: req.force,
+                fail_on_conflict: req.fail_on_conflict,
+            });
+            crate::internal::db::write_transaction(&db, |txn| {
+                Box::pin(async move {
+                    enum PreparedSqliteRefUpdate {
+                        Tag {
+                            storage_name: String,
+                            destination: String,
+                            old_oid: Option<String>,
+                            new_oid: String,
+                            forced: bool,
+                        },
+                        Branch {
+                            storage_name: String,
+                            remote_scope: Option<String>,
+                            destination: String,
+                            old_oid: Option<String>,
+                            new_oid: String,
+                            forced: bool,
+                        },
+                        Generic {
+                            full_ref: String,
+                            old_oid: Option<String>,
+                            new_oid: String,
+                            forced: bool,
+                        },
+                    }
 
-            Ok::<_, FetchError>(updates)
-        })
-    })
-    .await
-    .map_err(|source| match source {
-        TransactionError::Connection(error) => FetchError::UpdateRefs {
-            message: error.to_string()},
-        TransactionError::Transaction(error) => error})
+                    struct PreparedSqliteTagWrite {
+                        remote_ref: String,
+                        old_oid: Option<String>,
+                        new_oid: String,
+                        forced: bool,
+                    }
+
+                    let mut updates = Vec::new();
+                    let mut ref_rejections = Vec::new();
+                    let mut tag_rejections = Vec::new();
+                    let mut deferred_tag_warnings: Vec<String> = Vec::new();
+                    let mut prepared = Vec::new();
+                    let mut prepared_tags = Vec::new();
+                    let mut staged_tag_oids: std::collections::HashMap<String, String> =
+                        std::collections::HashMap::new();
+                    let mut staged_generic_oids: std::collections::HashMap<String, String> =
+                        std::collections::HashMap::new();
+                    let mut staged_branch_oids: std::collections::HashMap<
+                        (String, Option<String>),
+                        String,
+                    > = std::collections::HashMap::new();
+                    let checked_out_branches = if bare_repo {
+                        HashSet::new()
+                    } else {
+                        checked_out_local_branches_with_conn(txn).await?
+                    };
+
+                    // Phase 1A: Validate every planned ref update before mutating
+                    // any row so all rejections are collected and no partial
+                    // updates leak when any ref is rejected.
+                    for plan in &plans {
+                        if !plan.update_tracking {
+                            continue;
+                        }
+                        let (storage_name, remote_scope) = fetch_destination_storage(
+                            &plan.destination,
+                            &remote_config.name,
+                            &configured_remotes,
+                        )?;
+                        let tag_destination = plan.destination.starts_with("refs/tags/");
+                        if tag_destination {
+                            use sea_orm::{ColumnTrait as _, EntityTrait as _, QueryFilter as _};
+                            let old_oid = if let Some(staged) = staged_tag_oids.get(&storage_name) {
+                                Some(staged.clone())
+                            } else {
+                                ref_model::Entity::find()
+                                    .filter(ref_model::Column::Name.eq(Some(storage_name.clone())))
+                                    .filter(ref_model::Column::Kind.eq(ref_model::ConfigKind::Tag))
+                                    .one(txn)
+                                    .await
+                                    .map_err(|error| FetchError::UpdateRefs {
+                                        message: format!(
+                                            "failed to inspect fetch destination '{}': {error}",
+                                            plan.destination
+                                        ),
+                                    })?
+                                    .and_then(|row| row.commit)
+                            };
+                            if old_oid.as_deref() == Some(plan.reference._hash.as_str()) {
+                                continue;
+                            }
+                            let forced = old_oid.is_some();
+                            if forced && !force_override && !plan.force {
+                                ref_rejections.push(FetchRefRejection {
+                                    remote_ref: plan.destination.clone(),
+                                    old_oid,
+                                    new_oid: plan.reference._hash.clone(),
+                                    reason: format!(
+                                        "would clobber existing tag '{}' (requires '+' in the refspec or --force)",
+                                        plan.destination
+                                    ),
+                                });
+                                continue;
+                            }
+                            staged_tag_oids
+                                .insert(storage_name.clone(), plan.reference._hash.clone());
+                            prepared.push(PreparedSqliteRefUpdate::Tag {
+                                storage_name,
+                                destination: plan.destination.clone(),
+                                old_oid,
+                                new_oid: plan.reference._hash.clone(),
+                                forced,
+                            });
+                            continue;
+                        }
+
+                        if is_generic_fetch_destination(
+                            &storage_name,
+                            remote_scope.as_deref(),
+                            &plan.destination,
+                        ) {
+                            let old_oid =
+                                if let Some(staged) = staged_generic_oids.get(&storage_name) {
+                                    Some(staged.clone())
+                                } else {
+                                    Branch::find_generic_ref_result_with_conn(txn, &storage_name)
+                                        .await
+                                        .map_err(|error| FetchError::UpdateRefs {
+                                            message: format!(
+                                                "failed to inspect fetch destination '{}': {error}",
+                                                plan.destination
+                                            ),
+                                        })?
+                                        .map(|oid| oid.to_string())
+                                };
+                            if old_oid.as_deref() == Some(plan.reference._hash.as_str()) {
+                                continue;
+                            }
+                            let forced =
+                                fetch_update_is_forced(old_oid.as_deref(), &plan.reference._hash);
+                            if forced && !force_override && !plan.force {
+                                ref_rejections.push(FetchRefRejection {
+                                    remote_ref: plan.destination.clone(),
+                                    old_oid,
+                                    new_oid: plan.reference._hash.clone(),
+                                    reason: format!(
+                                        "non-fast-forward update to '{}' requires '+' in the refspec or --force",
+                                        plan.destination
+                                    ),
+                                });
+                                continue;
+                            }
+                            staged_generic_oids
+                                .insert(storage_name.clone(), plan.reference._hash.clone());
+                            prepared.push(PreparedSqliteRefUpdate::Generic {
+                                full_ref: storage_name,
+                                old_oid,
+                                new_oid: plan.reference._hash.clone(),
+                                forced,
+                            });
+                            continue;
+                        }
+
+                        let branch_stage_key = (storage_name.clone(), remote_scope.clone());
+                        let old_oid = if let Some(staged) = staged_branch_oids.get(&branch_stage_key)
+                        {
+                            Some(staged.clone())
+                        } else {
+                            Branch::find_branch_result_with_conn(
+                                txn,
+                                &storage_name,
+                                remote_scope.as_deref(),
+                            )
+                            .await
+                            .map_err(|error| FetchError::UpdateRefs {
+                                message: format!(
+                                    "failed to inspect fetch destination '{}': {error}",
+                                    plan.destination
+                                ),
+                            })?
+                            .map(|branch| branch.commit.to_string())
+                        };
+
+                        if let Err(FetchError::RefUpdateRejected { message }) =
+                            reject_checked_out_destination(
+                                plan,
+                                remote_scope.as_deref(),
+                                &checked_out_branches,
+                                update_head_ok,
+                            )
+                        {
+                            ref_rejections.push(FetchRefRejection {
+                                remote_ref: plan.destination.clone(),
+                                old_oid,
+                                new_oid: plan.reference._hash.clone(),
+                                reason: message,
+                            });
+                            continue;
+                        }
+                        if old_oid.as_deref() == Some(plan.reference._hash.as_str()) {
+                            continue;
+                        }
+
+                        let forced =
+                            fetch_update_is_forced(old_oid.as_deref(), &plan.reference._hash);
+                        if forced && !force_override && !plan.force {
+                            ref_rejections.push(FetchRefRejection {
+                                remote_ref: plan.destination.clone(),
+                                old_oid,
+                                new_oid: plan.reference._hash.clone(),
+                                reason: format!(
+                                    "non-fast-forward update to '{}' requires '+' in the refspec or --force",
+                                    plan.destination
+                                ),
+                            });
+                            continue;
+                        }
+
+                        staged_branch_oids
+                            .insert(branch_stage_key, plan.reference._hash.clone());
+                        prepared.push(PreparedSqliteRefUpdate::Branch {
+                            storage_name,
+                            remote_scope,
+                            destination: plan.destination.clone(),
+                            old_oid,
+                            new_oid: plan.reference._hash.clone(),
+                            forced,
+                        });
+                    }
+
+                    if !ref_rejections.is_empty() {
+                        return Ok::<_, FetchError>(FetchRefCommitOutcome {
+                            refs_updated: Vec::new(),
+                            ref_rejections,
+                            tag_rejections: Vec::new(),
+                        });
+                    }
+
+                    // Phase 1B: Under `--atomic`, validate every fetched tag BEFORE
+                    // mutating any tracking ref, reflog, tag, or remote HEAD row.
+                    if let Some(tag_req) = atomic_tags_owned {
+                        for tag in &tag_req.tags {
+                            if tag._ref.ends_with("^{}") || !tag._ref.starts_with("refs/tags/") {
+                                continue;
+                            }
+                            let existing_tag = if let Some(staged) = staged_tag_oids.get(&tag._ref)
+                            {
+                                Some(Some(staged.clone()))
+                            } else {
+                                ref_model::Entity::find()
+                                    .filter(ref_model::Column::Name.eq(tag._ref.clone()))
+                                    .filter(ref_model::Column::Kind.eq(ref_model::ConfigKind::Tag))
+                                    .one(txn)
+                                    .await
+                                    .map_err(|error| FetchError::UpdateRefs {
+                                        message: format!(
+                                            "failed to inspect existing tag '{}': {error}",
+                                            tag._ref
+                                        ),
+                                    })?
+                                    .map(|row| row.commit)
+                            };
+                            match existing_tag {
+                                Some(Some(ref oid)) if oid == &tag._hash => {}
+                                Some(old_oid) if tag_req.force => {
+                                    staged_tag_oids.insert(tag._ref.clone(), tag._hash.clone());
+                                    prepared_tags.push(PreparedSqliteTagWrite {
+                                        remote_ref: tag._ref.clone(),
+                                        old_oid,
+                                        new_oid: tag._hash.clone(),
+                                        forced: true,
+                                    });
+                                }
+                                Some(old_oid) if tag_req.fail_on_conflict => {
+                                    tag_rejections.push(FetchRefRejection {
+                                        remote_ref: tag._ref.clone(),
+                                        old_oid,
+                                        new_oid: tag._hash.clone(),
+                                        reason: format!("would clobber existing tag '{}'", tag._ref),
+                                    });
+                                }
+                                Some(_) => {
+                                    deferred_tag_warnings.push(tag._ref.clone());
+                                }
+                                None => {
+                                    staged_tag_oids.insert(tag._ref.clone(), tag._hash.clone());
+                                    prepared_tags.push(PreparedSqliteTagWrite {
+                                        remote_ref: tag._ref.clone(),
+                                        old_oid: None,
+                                        new_oid: tag._hash.clone(),
+                                        forced: false,
+                                    });
+                                }
+                            }
+                        }
+                    }
+
+                    if !tag_rejections.is_empty() {
+                        return Ok::<_, FetchError>(FetchRefCommitOutcome {
+                            refs_updated: Vec::new(),
+                            ref_rejections: Vec::new(),
+                            tag_rejections,
+                        });
+                    }
+
+                    // Phase 2A: Persist every validated ref update + reflog inside `txn`.
+                    let zero =
+                        ObjectHash::zero_str(git_internal::hash::get_hash_kind()).to_string();
+                    for item in prepared {
+                        match item {
+                            PreparedSqliteRefUpdate::Tag {
+                                storage_name,
+                                destination,
+                                old_oid,
+                                new_oid,
+                                forced,
+                            } => {
+                                let err_context =
+                                    format!("failed to persist fetch destination '{destination}'");
+                                upsert_sqlite_tag_row(txn, &storage_name, &new_oid, &err_context)
+                                    .await?;
+                                let context = ReflogContext {
+                                    old_oid: old_oid.clone().unwrap_or_else(|| zero.clone()),
+                                    new_oid: new_oid.clone(),
+                                    action: ReflogAction::Fetch,
+                                };
+                                Reflog::insert_single_entry(txn, &context, &destination)
+                                    .await
+                                    .map_err(|source| FetchError::UpdateRefs {
+                                        message: format!(
+                                            "failed to record reflog for fetch destination '{}': {source}",
+                                            destination
+                                        ),
+                                    })?;
+                                updates.push(FetchRefUpdate {
+                                    remote_ref: destination,
+                                    forced,
+                                    old_oid,
+                                    new_oid,
+                                });
+                            }
+                            PreparedSqliteRefUpdate::Branch {
+                                storage_name,
+                                remote_scope,
+                                destination,
+                                old_oid,
+                                new_oid,
+                                forced,
+                            } => {
+                                Branch::update_branch_with_conn(
+                                    txn,
+                                    &storage_name,
+                                    &new_oid,
+                                    remote_scope.as_deref(),
+                                )
+                                .await
+                                .map_err(|source| FetchError::UpdateRefs {
+                                    message: format!(
+                                        "failed to persist fetch destination '{}': {source}",
+                                        destination
+                                    ),
+                                })?;
+                                let context = ReflogContext {
+                                    old_oid: old_oid.clone().unwrap_or_else(|| zero.clone()),
+                                    new_oid: new_oid.clone(),
+                                    action: ReflogAction::Fetch,
+                                };
+                                Reflog::insert_single_entry(txn, &context, &destination)
+                                    .await
+                                    .map_err(|source| FetchError::UpdateRefs {
+                                        message: format!(
+                                            "failed to record reflog for fetch destination '{}': {source}",
+                                            destination
+                                        ),
+                                    })?;
+                                updates.push(FetchRefUpdate {
+                                    remote_ref: destination,
+                                    forced,
+                                    old_oid,
+                                    new_oid,
+                                });
+                            }
+                            PreparedSqliteRefUpdate::Generic {
+                                full_ref,
+                                old_oid,
+                                new_oid,
+                                forced,
+                            } => {
+                                use sea_orm::{ConnectionTrait as _, Statement};
+                                let backend = txn.get_database_backend();
+                                txn.execute_raw(Statement::from_string(
+                                    backend,
+                                    "CREATE TABLE IF NOT EXISTS generic_reference \
+                                     (name TEXT PRIMARY KEY, target_oid TEXT NOT NULL)",
+                                ))
+                                .await
+                                .map_err(|source| FetchError::UpdateRefs {
+                                    message: format!(
+                                        "failed to ensure generic_reference table for '{}': {source}",
+                                        full_ref
+                                    ),
+                                })?;
+                                txn.execute_raw(Statement::from_sql_and_values(
+                                    backend,
+                                    "INSERT INTO generic_reference (name, target_oid) VALUES (?, ?) \
+                                     ON CONFLICT(name) DO UPDATE SET target_oid = excluded.target_oid",
+                                    [full_ref.clone().into(), new_oid.clone().into()],
+                                ))
+                                .await
+                                .map_err(|source| FetchError::UpdateRefs {
+                                    message: format!(
+                                        "failed to persist generic fetch destination '{}': {source}",
+                                        full_ref
+                                    ),
+                                })?;
+                                let context = ReflogContext {
+                                    old_oid: old_oid.clone().unwrap_or_else(|| zero.clone()),
+                                    new_oid: new_oid.clone(),
+                                    action: ReflogAction::Fetch,
+                                };
+                                Reflog::insert_single_entry(txn, &context, &full_ref)
+                                    .await
+                                    .map_err(|source| FetchError::UpdateRefs {
+                                        message: format!(
+                                            "failed to record reflog for fetch destination '{}': {source}",
+                                            full_ref
+                                        ),
+                                    })?;
+                                updates.push(FetchRefUpdate {
+                                    remote_ref: full_ref,
+                                    forced,
+                                    old_oid,
+                                    new_oid,
+                                });
+                            }
+                        }
+                    }
+
+                    // Phase 2B: Under `--atomic`, persist every validated fetched tag
+                    // inside the exact same SQLite write transaction (no tag reflog).
+                    for item in prepared_tags {
+                        let err_context = if item.forced {
+                            format!("failed to force-update tag '{}'", item.remote_ref)
+                        } else {
+                            format!("failed to persist tag '{}'", item.remote_ref)
+                        };
+                        upsert_sqlite_tag_row(txn, &item.remote_ref, &item.new_oid, &err_context)
+                            .await?;
+                        updates.push(FetchRefUpdate {
+                            remote_ref: item.remote_ref,
+                            old_oid: item.old_oid,
+                            new_oid: item.new_oid,
+                            forced: item.forced,
+                        });
+                    }
+
+                    // Phase 2C: Update the cached remote HEAD to the branch it points at,
+                    // resolved via the shared helper (symref capability, else OID match,
+                    // else main/master/first), inside the same transaction. The symbolic
+                    // target must be the mapped local tracking destination, not blindly
+                    // the remote source branch: an explicit/configured refspec may rename
+                    // it or omit it entirely.
+                    let remote_default_branch = resolve_remote_default_branch(
+                        &capabilities,
+                        &ref_heads,
+                        remote_head.as_ref(),
+                    );
+                    let tracking_prefix = format!("refs/remotes/{}/", remote_config.name);
+                    let mapped_branch = remote_default_branch.as_ref().and_then(|branch_name| {
+                        let source_ref = format!("refs/heads/{branch_name}");
+                        plans.iter().find_map(|plan| {
+                            (plan.update_tracking && plan.reference._ref == source_ref)
+                                .then(|| plan.destination.strip_prefix(&tracking_prefix))
+                                .flatten()
+                        })
+                    });
+                    if let Some(mapped_branch) = mapped_branch {
+                        Head::update_result_with_conn(
+                            txn,
+                            Head::Branch(mapped_branch.to_string()),
+                            Some(&remote_config.name),
+                        )
+                        .await
+                        .map_err(|error| FetchError::UpdateRefs {
+                            message: format!(
+                                "failed to update refs/remotes/{}/HEAD: {error}",
+                                remote_config.name
+                            ),
+                        })?;
+                    } else if branch.is_none() && plans.iter().any(|plan| plan.update_tracking) {
+                        ref_model::Entity::delete_many()
+                            .filter(ref_model::Column::Kind.eq(ref_model::ConfigKind::Head))
+                            .filter(ref_model::Column::Remote.eq(&remote_config.name))
+                            .exec(txn)
+                            .await
+                            .map_err(|error| FetchError::UpdateRefs {
+                                message: format!(
+                                    "failed to remove stale refs/remotes/{}/HEAD: {error}",
+                                    remote_config.name
+                                ),
+                            })?;
+                    }
+                    if remote_default_branch.is_none() && branch.is_none() && remote_head.is_some()
+                    {
+                        tracing::debug!("remote HEAD does not point to a branch ref");
+                    }
+
+                    for tag_ref in deferred_tag_warnings {
+                        tracing::warn!(
+                            "tag '{}' already exists with a different target; keeping the local tag (use --force to overwrite)",
+                            tag_ref
+                        );
+                    }
+
+                    Ok::<_, FetchError>(FetchRefCommitOutcome {
+                        refs_updated: updates,
+                        ref_rejections: Vec::new(),
+                        tag_rejections: Vec::new(),
+                    })
+                })
+            })
+            .await
+            .map_err(|source| match source {
+                TransactionError::Connection(error) => FetchError::UpdateRefs {
+                    message: error.to_string(),
+                },
+                TransactionError::Transaction(error) => error,
+            })
+        }
+    }
 }
 
 /// Whether `new_oid` updating `old_oid` is a forced (non-fast-forward) change.
@@ -6015,6 +11089,35 @@ async fn configured_fetch_all() -> CliResult<bool> {
     })
 }
 
+/// `remote.<name>.skipFetchAll`: strict Git boolean controlling whether
+/// `libra fetch --all` (and `fetch.all=true`) skips `remote_name` (BR-24 / #866).
+/// Explicit `libra fetch <remote>` still fetches the remote.
+async fn configured_remote_skip_fetch_all(remote_name: &str) -> CliResult<bool> {
+    use crate::internal::config::{
+        LocalIdentityTarget, parse_git_config_bool, read_cascaded_config_value_strict,
+    };
+
+    let key = format!("remote.{remote_name}.skipFetchAll");
+    let value = read_cascaded_config_value_strict(LocalIdentityTarget::CurrentRepo, &key)
+        .await
+        .map_err(|error| {
+            CliError::fatal(format!("failed to read config '{key}': {error:#}"))
+                .with_stable_code(StableErrorCode::IoReadFailed)
+        })?;
+    let Some(value) = value else {
+        return Ok(false);
+    };
+    parse_git_config_bool(&value).ok_or_else(|| {
+        CliError::command_usage(format!(
+            "bad config value '{value}' for '{key}' (expected a Git boolean)"
+        ))
+        .with_stable_code(StableErrorCode::CliInvalidArguments)
+        .with_hint(format!(
+            "fix the offending value with 'libra config {key} <true|false>'"
+        ))
+    })
+}
+
 /// Resolve the effective [`TagFetchMode`] for `remote_name`: an explicit CLI
 /// choice (`tag_cli`) wins; otherwise `remote.<name>.tagOpt` (`--tags` /
 /// `--no-tags`); otherwise Git's default auto-follow.
@@ -6081,88 +11184,102 @@ fn select_autofollow_tags(
 /// Persist fetched tags into the shared `refs/tags/*` namespace (kind=Tag,
 /// remote=None), matching Git. Policy: create when absent; skip when already at
 /// the same target; on a conflicting local tag, clobber when `force`, else keep
-/// the local tag with a warning. Tags carry no reflog. Returns one
-/// [`FetchRefUpdate`] per created/clobbered tag.
+/// the local tag with a warning (or record a [`FetchRefRejection`] when
+/// `fail_on_conflict`). Under `atomic`, any conflict skips all tag writes.
+/// Tags carry no reflog. Returns `(updates, rejected)`.
 async fn persist_fetched_tags(
     tags: &[DiscRef],
     force: bool,
     fail_on_conflict: bool,
-) -> Result<Vec<FetchRefUpdate>, FetchError> {
+    atomic: bool,
+) -> Result<(Vec<FetchRefUpdate>, Vec<FetchRefRejection>), FetchError> {
     if tags.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     }
-    let db = crate::internal::sequencer::request_db_checked()
-        .await
-        .map_err(|message| FetchError::LocalState { message })?;
     let tags = tags.to_vec();
-    crate::internal::db::write_transaction(&db, |txn| {
-        Box::pin(async move {
-            let mut updates = Vec::new();
-            let mut rejected: Vec<String> = Vec::new();
+    match crate::storage::runtime::detect_current_repo_backend().map_err(|error| {
+        FetchError::LocalState {
+            message: format!("failed to detect repository backend: {error}"),
+        }
+    })? {
+        crate::storage::StorageBackendKind::Redb => {
+            use crate::storage::git_store::{RefBatchCasOutcome, RefCasBatchOp, RefKey, RefTarget};
+
+            let git_store = crate::storage::runtime::open_current_git_store_read_write()
+                .await
+                .map_err(|error| FetchError::LocalState {
+                    message: error.to_string(),
+                })?;
+
+            struct PreparedRedbTagWrite {
+                key: RefKey,
+                remote_ref: String,
+                existing: Option<RefTarget>,
+                old_oid: Option<String>,
+                new_oid: String,
+                forced: bool,
+            }
+
+            let mut prepared = Vec::new();
+            let mut rejected: Vec<FetchRefRejection> = Vec::new();
+            let mut deferred_warnings: Vec<String> = Vec::new();
+            let mut staged_targets: std::collections::HashMap<RefKey, Option<RefTarget>> =
+                std::collections::HashMap::new();
             for tag in &tags {
                 if tag._ref.ends_with("^{}") || !tag._ref.starts_with("refs/tags/") {
                     continue;
                 }
-                let existing = ref_model::Entity::find()
-                    .filter(ref_model::Column::Name.eq(tag._ref.clone()))
-                    .filter(ref_model::Column::Kind.eq(ref_model::ConfigKind::Tag))
-                    .one(txn)
-                    .await
-                    .map_err(|error| FetchError::UpdateRefs {
-                        message: format!("failed to inspect existing tag '{}': {error}", tag._ref),
-                    })?;
-                match existing {
-                    Some(row) if row.commit.as_deref() == Some(tag._hash.as_str()) => {
-                        // Already up to date — nothing to report.
-                    }
-                    Some(row) if force => {
-                        let old = row.commit.clone();
-                        let mut active: ref_model::ActiveModel = row.into();
-                        active.commit = Set(Some(tag._hash.clone()));
-                        active
-                            .update(txn)
-                            .await
-                            .map_err(|source| FetchError::UpdateRefs {
-                                message: format!(
-                                    "failed to force-update tag '{}': {source}",
-                                    tag._ref
-                                ),
-                            })?;
-                        updates.push(FetchRefUpdate {
+                let key = RefKey::Tag {
+                    name: tag._ref.clone(),
+                };
+                let existing = if let Some(staged) = staged_targets.get(&key) {
+                    staged.clone()
+                } else {
+                    git_store
+                        .get_ref(&key)
+                        .await
+                        .map_err(|error| FetchError::UpdateRefs {
+                            message: format!(
+                                "failed to inspect existing tag '{}': {error}",
+                                tag._ref
+                            ),
+                        })?
+                };
+                let existing_oid = existing.as_ref().map(|t| match t {
+                    RefTarget::Direct(o) | RefTarget::Symbolic(o) => o.clone(),
+                });
+                match existing_oid {
+                    Some(ref oid) if oid == &tag._hash => {}
+                    Some(old) if force => {
+                        let new_target = RefTarget::Direct(tag._hash.clone());
+                        staged_targets.insert(key.clone(), Some(new_target));
+                        prepared.push(PreparedRedbTagWrite {
+                            key,
                             remote_ref: tag._ref.clone(),
-                            old_oid: old,
+                            existing,
+                            old_oid: Some(old),
                             new_oid: tag._hash.clone(),
                             forced: true,
                         });
                     }
-                    Some(_) if fail_on_conflict => {
-                        // Keep the local tag but remember the rejection: the
-                        // fetch reports it and fails as a whole once the other
-                        // tags of this batch have landed (Git parity). An
-                        // auto-follow fetch (no `--tags`) never fails here.
-                        rejected.push(tag._ref.clone());
+                    Some(old) if fail_on_conflict => {
+                        rejected.push(FetchRefRejection {
+                            remote_ref: tag._ref.clone(),
+                            old_oid: Some(old),
+                            new_oid: tag._hash.clone(),
+                            reason: format!("would clobber existing tag '{}'", tag._ref),
+                        });
                     }
                     Some(_) => {
-                        tracing::warn!(
-                            "tag '{}' already exists with a different target; keeping the local tag (use --force to overwrite)",
-                            tag._ref
-                        );
+                        deferred_warnings.push(tag._ref.clone());
                     }
                     None => {
-                        let new_ref = ref_model::ActiveModel {
-                            name: Set(Some(tag._ref.clone())),
-                            kind: Set(ref_model::ConfigKind::Tag),
-                            commit: Set(Some(tag._hash.clone())),
-                            ..Default::default()
-                        };
-                        new_ref
-                            .insert(txn)
-                            .await
-                            .map_err(|source| FetchError::UpdateRefs {
-                                message: format!("failed to persist tag '{}': {source}", tag._ref),
-                            })?;
-                        updates.push(FetchRefUpdate {
+                        let new_target = RefTarget::Direct(tag._hash.clone());
+                        staged_targets.insert(key.clone(), Some(new_target));
+                        prepared.push(PreparedRedbTagWrite {
+                            key,
                             remote_ref: tag._ref.clone(),
+                            existing: None,
                             old_oid: None,
                             new_oid: tag._hash.clone(),
                             forced: false,
@@ -6170,28 +11287,180 @@ async fn persist_fetched_tags(
                     }
                 }
             }
-            Ok::<_, FetchError>((updates, rejected))
-        })
-    })
-    .await
-    .map_err(|source| FetchError::UpdateRefs {
-        message: match source {
-            TransactionError::Connection(error) => error.to_string(),
-            TransactionError::Transaction(error) => error.to_string(),
-        },
-    })
-    .and_then(|(updates, rejected)| {
-        if rejected.is_empty() {
-            return Ok(updates);
+            if atomic && !rejected.is_empty() {
+                return Ok((Vec::new(), rejected));
+            }
+            if !prepared.is_empty() {
+                let batch_ops: Vec<RefCasBatchOp> = prepared
+                    .iter()
+                    .map(|item| RefCasBatchOp {
+                        key: item.key.clone(),
+                        expected: item.existing.clone(),
+                        new_target: Some(RefTarget::Direct(item.new_oid.clone())),
+                        reflogs: Vec::new(),
+                    })
+                    .collect();
+                match git_store
+                    .update_refs_cas_batch_atomic(&batch_ops)
+                    .await
+                    .map_err(|source| FetchError::UpdateRefs {
+                        message: format!("failed to persist tags atomically: {source}"),
+                    })? {
+                    RefBatchCasOutcome::Applied => {}
+                    RefBatchCasOutcome::CasConflict { index, .. } => {
+                        let message = prepared
+                            .get(index)
+                            .map(|item| {
+                                if item.forced {
+                                    format!(
+                                        "concurrent modification while force-updating tag '{}'",
+                                        item.remote_ref
+                                    )
+                                } else {
+                                    format!(
+                                        "concurrent modification while persisting tag '{}'",
+                                        item.remote_ref
+                                    )
+                                }
+                            })
+                            .unwrap_or_else(|| {
+                                "concurrent modification while persisting tags".to_string()
+                            });
+                        return Err(FetchError::UpdateRefs { message });
+                    }
+                }
+            }
+            for tag_ref in deferred_warnings {
+                tracing::warn!(
+                    "tag '{}' already exists with a different target; keeping the local tag (use --force to overwrite)",
+                    tag_ref
+                );
+            }
+            let updates = prepared
+                .into_iter()
+                .map(|item| FetchRefUpdate {
+                    remote_ref: item.remote_ref,
+                    old_oid: item.old_oid,
+                    new_oid: item.new_oid,
+                    forced: item.forced,
+                })
+                .collect();
+            Ok((updates, rejected))
         }
-        for name in &rejected {
-            let short = name.strip_prefix("refs/tags/").unwrap_or(name);
-            eprintln!(" ! [rejected]        {short} -> {short}  (would clobber existing tag)");
+        crate::storage::StorageBackendKind::Sqlite => {
+            let db = crate::internal::sequencer::request_db_checked()
+                .await
+                .map_err(|message| FetchError::LocalState { message })?;
+            crate::internal::db::write_transaction(&db, |txn| {
+                Box::pin(async move {
+                    struct PreparedSqliteTagWrite {
+                        remote_ref: String,
+                        old_oid: Option<String>,
+                        new_oid: String,
+                        forced: bool,
+                    }
+
+                    let mut prepared = Vec::new();
+                    let mut rejected: Vec<FetchRefRejection> = Vec::new();
+                    let mut deferred_warnings: Vec<String> = Vec::new();
+                    let mut staged_tag_oids: std::collections::HashMap<String, String> =
+                        std::collections::HashMap::new();
+                    for tag in &tags {
+                        if tag._ref.ends_with("^{}") || !tag._ref.starts_with("refs/tags/") {
+                            continue;
+                        }
+                        let existing = if let Some(staged) = staged_tag_oids.get(&tag._ref) {
+                            Some(Some(staged.clone()))
+                        } else {
+                            ref_model::Entity::find()
+                                .filter(ref_model::Column::Name.eq(tag._ref.clone()))
+                                .filter(ref_model::Column::Kind.eq(ref_model::ConfigKind::Tag))
+                                .one(txn)
+                                .await
+                                .map_err(|error| FetchError::UpdateRefs {
+                                    message: format!(
+                                        "failed to inspect existing tag '{}': {error}",
+                                        tag._ref
+                                    ),
+                                })?
+                                .map(|row| row.commit)
+                        };
+                        match existing {
+                            Some(Some(ref oid)) if oid == &tag._hash => {
+                                // Already up to date — nothing to report.
+                            }
+                            Some(old) if force => {
+                                staged_tag_oids.insert(tag._ref.clone(), tag._hash.clone());
+                                prepared.push(PreparedSqliteTagWrite {
+                                    remote_ref: tag._ref.clone(),
+                                    old_oid: old,
+                                    new_oid: tag._hash.clone(),
+                                    forced: true,
+                                });
+                            }
+                            Some(old) if fail_on_conflict => {
+                                // Keep the local tag but remember the rejection: the
+                                // fetch reports it and fails as a whole once the other
+                                // tags of this batch have landed (Git parity). An
+                                // auto-follow fetch (no `--tags`) never fails here.
+                                rejected.push(FetchRefRejection {
+                                    remote_ref: tag._ref.clone(),
+                                    old_oid: old,
+                                    new_oid: tag._hash.clone(),
+                                    reason: format!("would clobber existing tag '{}'", tag._ref),
+                                });
+                            }
+                            Some(_) => {
+                                deferred_warnings.push(tag._ref.clone());
+                            }
+                            None => {
+                                staged_tag_oids.insert(tag._ref.clone(), tag._hash.clone());
+                                prepared.push(PreparedSqliteTagWrite {
+                                    remote_ref: tag._ref.clone(),
+                                    old_oid: None,
+                                    new_oid: tag._hash.clone(),
+                                    forced: false,
+                                });
+                            }
+                        }
+                    }
+                    if atomic && !rejected.is_empty() {
+                        return Ok::<_, FetchError>((Vec::new(), rejected));
+                    }
+                    let mut updates = Vec::new();
+                    for item in prepared {
+                        let err_context = if item.forced {
+                            format!("failed to force-update tag '{}'", item.remote_ref)
+                        } else {
+                            format!("failed to persist tag '{}'", item.remote_ref)
+                        };
+                        upsert_sqlite_tag_row(txn, &item.remote_ref, &item.new_oid, &err_context)
+                            .await?;
+                        updates.push(FetchRefUpdate {
+                            remote_ref: item.remote_ref,
+                            old_oid: item.old_oid,
+                            new_oid: item.new_oid,
+                            forced: item.forced,
+                        });
+                    }
+                    for tag_ref in deferred_warnings {
+                        tracing::warn!(
+                            "tag '{}' already exists with a different target; keeping the local tag (use --force to overwrite)",
+                            tag_ref
+                        );
+                    }
+                    Ok::<_, FetchError>((updates, rejected))
+                })
+            })
+            .await
+            .map_err(|source| FetchError::UpdateRefs {
+                message: match source {
+                    TransactionError::Connection(error) => error.to_string(),
+                    TransactionError::Transaction(error) => error.to_string(),
+                },
+            })
         }
-        Err(FetchError::TagConflict {
-            tags: rejected.join(", "),
-        })
-    })
+    }
 }
 
 /// Soft cap on the number of commits we walk back from each branch tip when
@@ -6221,9 +11490,10 @@ async fn narrow_have_by_negotiation_tips(
     let mut reachable: HashSet<String> = HashSet::new();
     let mut queue = std::collections::VecDeque::new();
     for tip in tips {
-        let oid = resolve_negotiation_tip(tip, hash_kind).await?;
-        if reachable.insert(oid.to_string()) {
-            queue.push_back(oid);
+        for oid in resolve_negotiation_tip(tip, hash_kind).await? {
+            if reachable.insert(oid.to_string()) {
+                queue.push_back(oid);
+            }
         }
     }
     while let Some(oid) = queue.pop_front() {
@@ -6250,25 +11520,54 @@ async fn narrow_have_by_negotiation_tips(
 async fn resolve_negotiation_tip(
     tip: &str,
     _hash_kind: HashKind,
-) -> Result<ObjectHash, FetchError> {
-    // Try as a full object id first.
-    if let Ok(oid) = crate::internal::object_format::parse_repo_oid(tip) {
-        return Ok(oid);
-    }
-    // Try as a ref (full or branch short name).
-    let ref_candidates = [
-        tip.to_string(),
-        format!("refs/heads/{tip}"),
-        format!("refs/tags/{tip}"),
-    ];
-    for candidate in ref_candidates {
-        if let Ok(Some(branch)) = Branch::find_branch_result(&candidate, None).await {
-            return Ok(branch.commit);
+) -> Result<Vec<ObjectHash>, FetchError> {
+    // A glob matches local branch names (short or `refs/heads/` form), like
+    // Git's `ref_rev_parse_rules` wildcard expansion.
+    if tip.contains('*') {
+        let branches =
+            Branch::list_branches_result(None)
+                .await
+                .map_err(|error| FetchError::LocalState {
+                    message: format!(
+                        "failed to list local branches for --negotiation-tip: {error}"
+                    ),
+                })?;
+        let matches: Vec<ObjectHash> = branches
+            .into_iter()
+            .filter(|branch| {
+                refspec_pattern_matches(tip, &branch.name)
+                    || refspec_pattern_matches(tip, &format!("refs/heads/{}", branch.name))
+            })
+            .map(|branch| branch.commit)
+            .collect();
+        if matches.is_empty() {
+            return Err(FetchError::LocalState {
+                message: format!("--negotiation-tip '{tip}' does not resolve to a local commit"),
+            });
         }
+        return Ok(matches);
     }
-    Err(FetchError::LocalState {
-        message: format!("--negotiation-tip '{tip}' does not resolve to a local commit"),
-    })
+    // Full or abbreviated OID, ref, or branch/tag short name.
+    let oid = crate::utils::util::resolve_object_spec_typed(tip)
+        .await
+        .map_err(|error| FetchError::LocalState {
+            message: format!(
+                "--negotiation-tip '{tip}' does not resolve to a local commit: {error}"
+            ),
+        })?;
+    let (peeled, kind) = crate::utils::util::peel_to_non_tag_typed(oid, tip).map_err(|error| {
+        FetchError::LocalState {
+            message: format!(
+                "--negotiation-tip '{tip}' does not resolve to a local commit: {error}"
+            ),
+        }
+    })?;
+    if kind != git_internal::internal::object::types::ObjectType::Commit {
+        return Err(FetchError::LocalState {
+            message: format!("--negotiation-tip '{tip}' does not resolve to a local commit"),
+        });
+    }
+    Ok(vec![peeled])
 }
 
 async fn current_have_safe(hash_kind: HashKind) -> Result<Vec<String>, FetchError> {
@@ -6343,20 +11642,46 @@ async fn current_have_safe(hash_kind: HashKind) -> Result<Vec<String>, FetchErro
     // the tag objects and their history on every run (the bug that previously
     // forced tag fetching to be backed out). This is unconditional: the client
     // genuinely has these objects, so advertising them is always correct.
-    let db = crate::internal::sequencer::request_db_checked()
-        .await
-        .map_err(|message| FetchError::LocalState { message })?;
-    let tag_rows = ref_model::Entity::find()
-        .filter(ref_model::Column::Kind.eq(ref_model::ConfigKind::Tag))
-        .all(&db)
-        .await
-        .map_err(|source| FetchError::LocalState {
-            message: format!("failed to list local tags for have-set: {source}"),
-        })?;
-    for row in tag_rows {
-        let Some(ref_oid) = row.commit else {
-            continue;
-        };
+    let tag_commits: Vec<String> = match crate::storage::runtime::detect_current_repo_backend() {
+        Ok(crate::storage::StorageBackendKind::Redb) => {
+            let store = crate::storage::runtime::open_current_git_store_read_only()
+                .await
+                .map_err(|source| FetchError::LocalState {
+                    message: format!("failed to open redb git store for have-set tags: {source}"),
+                })?;
+            store
+                .list_refs(None)
+                .await
+                .map_err(|source| FetchError::LocalState {
+                    message: format!("failed to list local tags for have-set: {source}"),
+                })?
+                .into_iter()
+                .filter_map(|record| match (record.key, record.target) {
+                    (
+                        crate::storage::git_store::RefKey::Tag { .. },
+                        crate::storage::git_store::RefTarget::Direct(oid),
+                    ) => Some(oid),
+                    _ => None,
+                })
+                .collect()
+        }
+        Ok(crate::storage::StorageBackendKind::Sqlite) | Err(_) => {
+            let db = crate::internal::sequencer::request_db_checked()
+                .await
+                .map_err(|message| FetchError::LocalState { message })?;
+            ref_model::Entity::find()
+                .filter(ref_model::Column::Kind.eq(ref_model::ConfigKind::Tag))
+                .all(&db)
+                .await
+                .map_err(|source| FetchError::LocalState {
+                    message: format!("failed to list local tags for have-set: {source}"),
+                })?
+                .into_iter()
+                .filter_map(|row| row.commit)
+                .collect()
+        }
+    };
+    for ref_oid in tag_commits {
         if have_set.insert(ref_oid.clone()) {
             have.push(ref_oid.clone());
         }
@@ -6709,7 +12034,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(result.pack_data, pack);
+        assert_eq!(result.read_spooled_pack_bytes(), pack);
     }
 
     #[test]
@@ -7187,7 +12512,7 @@ mod tests {
             super::parse_fetch_refspec("+refs/*:refs/*", "origin").expect("mirror refspec parses");
         assert!(super::is_mirror_wildcard_refspec(
             &spec.source,
-            &spec.destination
+            spec.destination.as_deref().unwrap_or("")
         ));
         let advertised = vec![
             dr("aaa", "refs/heads/main"),
@@ -7221,6 +12546,7 @@ mod tests {
                 pack_keep_lock: None,
                 remote: "origin".to_string(),
                 url: "https://example.com/x.git".to_string(),
+                display_remote: None,
                 objects_fetched: 2,
                 bytes_received: 64,
                 refs_updated: vec![
@@ -7237,8 +12563,10 @@ mod tests {
                         forced: false,
                     },
                 ],
+                rejected: Vec::new(),
                 pruned: Vec::new(),
                 fetch_head_records: Vec::new(),
+                tracked_ref_mappings: Vec::new(),
             }],
         };
 
@@ -7261,7 +12589,210 @@ mod tests {
     }
 
     #[test]
-    fn format_fetch_head_marks_every_ref_not_for_merge() {
+    fn format_fetch_porcelain_emits_rejection_lines() {
+        use super::{
+            FetchOutput, FetchRefRejection, FetchRefUpdate, FetchRepositoryResult,
+            format_fetch_porcelain,
+        };
+
+        // SHA-1 updates + rejections (with explicit old_oid and absent old_oid).
+        let output = FetchOutput {
+            all: false,
+            requested_remote: Some("origin".to_string()),
+            refspec: None,
+            remotes: vec![FetchRepositoryResult {
+                pack_keep_sentinel: None,
+                pack_keep_lock: None,
+                remote: "origin".to_string(),
+                url: "https://example.com/x.git".to_string(),
+                display_remote: None,
+                objects_fetched: 1,
+                bytes_received: 32,
+                refs_updated: vec![FetchRefUpdate {
+                    remote_ref: "refs/remotes/origin/good".to_string(),
+                    old_oid: Some("1".repeat(40)),
+                    new_oid: "2".repeat(40),
+                    forced: false,
+                }],
+                rejected: vec![
+                    FetchRefRejection {
+                        remote_ref: "refs/remotes/origin/bad".to_string(),
+                        old_oid: Some("a".repeat(40)),
+                        new_oid: "b".repeat(40),
+                        reason: "non-fast-forward".to_string(),
+                    },
+                    FetchRefRejection {
+                        remote_ref: "refs/heads/unborn".to_string(),
+                        old_oid: None,
+                        new_oid: "c".repeat(64),
+                        reason: "checked-out branch".to_string(),
+                    },
+                ],
+                pruned: Vec::new(),
+                fetch_head_records: Vec::new(),
+                tracked_ref_mappings: Vec::new(),
+            }],
+        };
+
+        let rendered = format_fetch_porcelain(&output);
+        let lines: Vec<&str> = rendered.lines().collect();
+        assert_eq!(lines.len(), 3, "rendered={rendered:?}");
+        assert_eq!(
+            lines[0],
+            format!(
+                "  {} {} refs/remotes/origin/good",
+                "1".repeat(40),
+                "2".repeat(40)
+            )
+        );
+        assert_eq!(
+            lines[1],
+            format!(
+                "! {} {} refs/remotes/origin/bad",
+                "a".repeat(40),
+                "b".repeat(40)
+            )
+        );
+        // SHA-256 absent old_oid uses 64 zeros matching new_oid length.
+        assert_eq!(
+            lines[2],
+            format!("! {} {} refs/heads/unborn", "0".repeat(64), "c".repeat(64))
+        );
+    }
+
+    #[test]
+    fn format_display_remote_and_fetch_head_plan_lines() {
+        use super::{FetchHeadRecord, format_display_remote, format_fetch_head_plan_line};
+
+        assert_eq!(format_display_remote("."), ".");
+        assert_eq!(format_display_remote("./.libra"), ".");
+        assert_eq!(format_display_remote("../repo2"), "../repo2");
+        assert_eq!(format_display_remote("../repo2/.libra"), "../repo2");
+        assert_eq!(format_display_remote("/tmp/s/.libra/"), "/tmp/s");
+        assert_eq!(
+            format_display_remote("https://user:secret@example.com/x.git"),
+            "https://example.com/x.git"
+        );
+
+        let head_rec = FetchHeadRecord {
+            oid: "a".repeat(40),
+            source_ref: "HEAD".to_string(),
+            merge_candidate: true,
+            wrote_local_ref: false,
+        };
+        assert_eq!(
+            format_fetch_head_plan_line(&head_rec),
+            " * branch            HEAD       -> FETCH_HEAD"
+        );
+        let branch_rec = FetchHeadRecord {
+            oid: "b".repeat(40),
+            source_ref: "refs/heads/main".to_string(),
+            merge_candidate: true,
+            wrote_local_ref: false,
+        };
+        assert_eq!(
+            format_fetch_head_plan_line(&branch_rec),
+            " * branch            main       -> FETCH_HEAD"
+        );
+        let tag_rec = FetchHeadRecord {
+            oid: "c".repeat(40),
+            source_ref: "refs/tags/v1.0".to_string(),
+            merge_candidate: true,
+            wrote_local_ref: false,
+        };
+        assert_eq!(
+            format_fetch_head_plan_line(&tag_rec),
+            " * tag               v1.0       -> FETCH_HEAD"
+        );
+    }
+
+    fn sample_fetch_output_for_head(
+        url: &str,
+        records: Vec<super::FetchHeadRecord>,
+    ) -> super::FetchOutput {
+        super::FetchOutput {
+            all: false,
+            requested_remote: Some("origin".to_string()),
+            refspec: None,
+            remotes: vec![super::FetchRepositoryResult {
+                pack_keep_sentinel: None,
+                pack_keep_lock: None,
+                remote: "origin".to_string(),
+                url: url.to_string(),
+                display_remote: None,
+                objects_fetched: 1,
+                bytes_received: 32,
+                refs_updated: Vec::new(),
+                rejected: Vec::new(),
+                pruned: Vec::new(),
+                fetch_head_records: records,
+                tracked_ref_mappings: Vec::new(),
+            }],
+        }
+    }
+
+    #[test]
+    fn fetch_head_record_carries_merge_candidate() {
+        use super::FetchHeadRecord;
+
+        let candidate = FetchHeadRecord {
+            oid: "a".repeat(40),
+            source_ref: "refs/heads/left".to_string(),
+            merge_candidate: true,
+            wrote_local_ref: false,
+        };
+        let non_candidate = FetchHeadRecord {
+            oid: "b".repeat(40),
+            source_ref: "refs/heads/main".to_string(),
+            merge_candidate: false,
+            wrote_local_ref: true,
+        };
+        assert!(candidate.merge_candidate);
+        assert!(!non_candidate.merge_candidate);
+    }
+
+    #[test]
+    fn format_fetch_head_writes_mergeable_line_for_explicit_refspec() {
+        use super::{FetchHeadRecord, format_fetch_head};
+
+        let oid = "a".repeat(40);
+        let output = sample_fetch_output_for_head(
+            ".",
+            vec![FetchHeadRecord {
+                oid: oid.clone(),
+                source_ref: "refs/heads/left".to_string(),
+                merge_candidate: true,
+                wrote_local_ref: false,
+            }],
+        );
+        let body = format_fetch_head(&output);
+        assert_eq!(body, format!("{oid}\t\tbranch 'left' of ."));
+        assert!(!body.contains("not-for-merge"));
+    }
+
+    #[test]
+    fn mergeable_line_has_empty_second_field() {
+        use super::{FetchHeadRecord, format_fetch_head};
+
+        let oid = "b".repeat(40);
+        let output = sample_fetch_output_for_head(
+            "https://example.com/x.git",
+            vec![FetchHeadRecord {
+                oid: oid.clone(),
+                source_ref: "refs/heads/feature".to_string(),
+                merge_candidate: true,
+                wrote_local_ref: false,
+            }],
+        );
+        let body = format_fetch_head(&output);
+        assert_eq!(
+            body,
+            format!("{oid}\t\tbranch 'feature' of https://example.com/x.git")
+        );
+    }
+
+    #[test]
+    fn format_fetch_head_marks_config_refs_not_for_merge() {
         use super::{
             FetchHeadRecord, FetchOutput, FetchRefUpdate, FetchRepositoryResult, format_fetch_head,
         };
@@ -7275,6 +12806,7 @@ mod tests {
                 pack_keep_lock: None,
                 remote: "origin".to_string(),
                 url: "https://example.com/x.git".to_string(),
+                display_remote: None,
                 objects_fetched: 1,
                 bytes_received: 32,
                 refs_updated: vec![FetchRefUpdate {
@@ -7283,19 +12815,229 @@ mod tests {
                     new_oid: "d".repeat(40),
                     forced: false,
                 }],
+                rejected: Vec::new(),
                 pruned: Vec::new(),
                 fetch_head_records: vec![FetchHeadRecord {
                     oid: "d".repeat(40),
                     source_ref: "refs/heads/main".to_string(),
+                    merge_candidate: false,
+                    wrote_local_ref: true,
                 }],
+                tracked_ref_mappings: Vec::new(),
             }],
         };
 
         let body = format_fetch_head(&output);
-        assert!(body.contains(&"d".repeat(40)));
-        assert!(body.contains("\tnot-for-merge\t"));
-        // The tracking prefix is stripped to the bare branch name in the desc.
-        assert!(body.contains("branch 'main' of https://example.com/x.git"));
+        assert_eq!(
+            body,
+            format!(
+                "{}\tnot-for-merge\tbranch 'main' of https://example.com/x.git",
+                "d".repeat(40)
+            )
+        );
+    }
+
+    #[test]
+    fn all_refspecs_are_not_merge_candidates() {
+        use super::{
+            DiscRef, FetchRefPlan, TagFetchMode, build_fetch_head_records, format_fetch_head,
+        };
+
+        let plans = vec![
+            FetchRefPlan {
+                reference: DiscRef {
+                    _hash: "1".repeat(40),
+                    _ref: "refs/heads/main".to_string(),
+                },
+                destination: "refs/remotes/origin/main".to_string(),
+                force: true,
+                extra_wants: Vec::new(),
+                update_tracking: true,
+                explicit_destination: false,
+            },
+            FetchRefPlan {
+                reference: DiscRef {
+                    _hash: "2".repeat(40),
+                    _ref: "refs/heads/dev".to_string(),
+                },
+                destination: "refs/remotes/origin/dev".to_string(),
+                force: true,
+                extra_wants: Vec::new(),
+                update_tracking: true,
+                explicit_destination: false,
+            },
+        ];
+        let records = build_fetch_head_records(&plans, &[], TagFetchMode::AutoFollow, false, false);
+        assert!(records.iter().all(|record| !record.merge_candidate));
+        let body = format_fetch_head(&sample_fetch_output_for_head(".", records));
+        assert_eq!(body.lines().count(), 2);
+        for line in body.lines() {
+            let fields: Vec<&str> = line.split('\t').collect();
+            assert_eq!(fields.len(), 3);
+            assert_eq!(fields[1], "not-for-merge");
+        }
+    }
+
+    #[test]
+    fn followed_tags_are_excluded_and_explicit_tags_are_not_merge_candidates() {
+        use super::{
+            DiscRef, FetchRefPlan, TagFetchMode, build_fetch_head_records, format_fetch_head,
+        };
+
+        let plans = vec![FetchRefPlan {
+            reference: DiscRef {
+                _hash: "1".repeat(40),
+                _ref: "refs/heads/left".to_string(),
+            },
+            destination: "refs/remotes/origin/left".to_string(),
+            force: true,
+            extra_wants: Vec::new(),
+            update_tracking: false,
+            explicit_destination: false,
+        }];
+        let tags = vec![DiscRef {
+            _hash: "3".repeat(40),
+            _ref: "refs/tags/v1.0".to_string(),
+        }];
+
+        // AutoFollow excludes tags from FETCH_HEAD (matching Git / #976).
+        let autofollow =
+            build_fetch_head_records(&plans, &tags, TagFetchMode::AutoFollow, true, false);
+        assert_eq!(autofollow.len(), 1);
+        assert!(autofollow[0].merge_candidate);
+        let body = format_fetch_head(&sample_fetch_output_for_head(".", autofollow));
+        assert_eq!(body, format!("{}\t\tbranch 'left' of .", "1".repeat(40)));
+
+        // Explicit `--tags` (`TagFetchMode::All`) records tags as not-for-merge.
+        let explicit_tags = build_fetch_head_records(&plans, &tags, TagFetchMode::All, true, false);
+        assert_eq!(explicit_tags.len(), 2);
+        assert!(explicit_tags[0].merge_candidate);
+        assert!(!explicit_tags[1].merge_candidate);
+        let body = format_fetch_head(&sample_fetch_output_for_head(".", explicit_tags));
+        let lines: Vec<&str> = body.lines().collect();
+        assert_eq!(
+            lines[1],
+            format!("{}\tnot-for-merge\ttag 'v1.0' of .", "3".repeat(40))
+        );
+    }
+
+    #[test]
+    fn mixed_input_has_exactly_one_mergeable_line() {
+        use super::{FetchHeadRecord, format_fetch_head};
+
+        let output = sample_fetch_output_for_head(
+            ".",
+            vec![
+                FetchHeadRecord {
+                    oid: "1".repeat(40),
+                    source_ref: "refs/heads/main".to_string(),
+                    merge_candidate: false,
+                    wrote_local_ref: true,
+                },
+                FetchHeadRecord {
+                    oid: "2".repeat(40),
+                    source_ref: "refs/heads/left".to_string(),
+                    merge_candidate: true,
+                    wrote_local_ref: false,
+                },
+                FetchHeadRecord {
+                    oid: "3".repeat(40),
+                    source_ref: "refs/tags/v1.0".to_string(),
+                    merge_candidate: false,
+                    wrote_local_ref: true,
+                },
+            ],
+        );
+        let body = format_fetch_head(&output);
+        let mergeable_count = body
+            .lines()
+            .filter(|line| {
+                let fields: Vec<&str> = line.split('\t').collect();
+                fields.len() == 3 && fields[1].is_empty()
+            })
+            .count();
+        assert_eq!(
+            mergeable_count, 1,
+            "expected exactly 1 mergeable line: {body}"
+        );
+    }
+
+    #[test]
+    fn format_fetch_head_preserves_record_order() {
+        use super::{FetchHeadRecord, format_fetch_head};
+
+        let output = sample_fetch_output_for_head(
+            ".",
+            vec![
+                FetchHeadRecord {
+                    oid: "1".repeat(40),
+                    source_ref: "refs/heads/first".to_string(),
+                    merge_candidate: false,
+                    wrote_local_ref: true,
+                },
+                FetchHeadRecord {
+                    oid: "2".repeat(40),
+                    source_ref: "refs/heads/second".to_string(),
+                    merge_candidate: true,
+                    wrote_local_ref: false,
+                },
+                FetchHeadRecord {
+                    oid: "3".repeat(40),
+                    source_ref: "refs/tags/third".to_string(),
+                    merge_candidate: false,
+                    wrote_local_ref: true,
+                },
+            ],
+        );
+        let body = format_fetch_head(&output);
+        let oids: Vec<&str> = body
+            .lines()
+            .map(|line| line.split('\t').next().unwrap_or_default())
+            .collect();
+        assert_eq!(oids, vec!["1".repeat(40), "2".repeat(40), "3".repeat(40)]);
+    }
+
+    #[test]
+    fn not_for_merge_line_has_two_tabs() {
+        use super::{FetchHeadRecord, format_fetch_head};
+
+        let output = sample_fetch_output_for_head(
+            ".",
+            vec![FetchHeadRecord {
+                oid: "c".repeat(40),
+                source_ref: "refs/heads/main".to_string(),
+                merge_candidate: false,
+                wrote_local_ref: true,
+            }],
+        );
+        let body = format_fetch_head(&output);
+        assert_eq!(body.matches('\t').count(), 2, "body={body:?}");
+        let fields: Vec<&str> = body.split('\t').collect();
+        assert_eq!(fields.len(), 3);
+        assert_eq!(fields[1], "not-for-merge");
+    }
+
+    #[test]
+    fn mergeable_line_second_field_empty() {
+        use super::{FetchHeadRecord, format_fetch_head};
+
+        let output = sample_fetch_output_for_head(
+            ".",
+            vec![FetchHeadRecord {
+                oid: "e".repeat(40),
+                source_ref: "refs/heads/left".to_string(),
+                merge_candidate: true,
+                wrote_local_ref: false,
+            }],
+        );
+        let body = format_fetch_head(&output);
+        assert_eq!(body.matches('\t').count(), 2, "body={body:?}");
+        let fields: Vec<&str> = body.split('\t').collect();
+        assert_eq!(fields.len(), 3);
+        assert!(
+            fields[1].is_empty(),
+            "second field must be empty: {fields:?}"
+        );
     }
 
     /// `--prune` renders a `- <old> <zero> <ref>` porcelain line, structurally
@@ -7317,15 +13059,18 @@ mod tests {
                 pack_keep_lock: None,
                 remote: "origin".to_string(),
                 url: "https://example.com/x.git".to_string(),
+                display_remote: None,
                 objects_fetched: 0,
                 bytes_received: 0,
                 refs_updated: Vec::new(),
+                rejected: Vec::new(),
                 pruned: vec![FetchPruneEntry {
                     remote_ref: "refs/remotes/origin/gone".to_string(),
                     branch: "origin/gone".to_string(),
                     old_oid: Some("e".repeat(40)),
                 }],
                 fetch_head_records: Vec::new(),
+                tracked_ref_mappings: Vec::new(),
             }],
         };
 
@@ -7371,15 +13116,18 @@ mod tests {
                 pack_keep_lock: None,
                 remote: "origin".to_string(),
                 url: "https://example.com/x.git".to_string(),
+                display_remote: None,
                 objects_fetched: 0,
                 bytes_received: 0,
                 refs_updated: Vec::new(),
+                rejected: Vec::new(),
                 pruned: vec![FetchPruneEntry {
                     remote_ref: "refs/remotes/origin/gone".to_string(),
                     branch: "origin/gone".to_string(),
                     old_oid: None,
                 }],
                 fetch_head_records: Vec::new(),
+                tracked_ref_mappings: Vec::new(),
             }],
         };
         let porcelain = format_fetch_porcelain(&output);
@@ -7645,6 +13393,7 @@ mod tests {
         let result = super::FetchRepositoryResult {
             remote: "origin".to_string(),
             url: "test://origin".to_string(),
+            display_remote: None,
             pack_keep_sentinel: Some(keep_path.clone()),
             pack_keep_lock: Some(Arc::new(Mutex::new(Some(super::PackKeepLease {
                 _lock: lock,
@@ -7652,10 +13401,12 @@ mod tests {
                 owned_sentinel: Some(keep_path.clone()),
             })))),
             refs_updated: Vec::new(),
+            rejected: Vec::new(),
             objects_fetched: 1,
             bytes_received: 1,
             pruned: Vec::new(),
             fetch_head_records: Vec::new(),
+            tracked_ref_mappings: Vec::new(),
         };
         let cloned = result.clone();
         assert!(
@@ -7832,7 +13583,7 @@ mod tests {
         pack.extend_from_slice(&1_u32.to_be_bytes());
         pack.push(0x33); // blob, three bytes
         pack.extend_from_slice(&compressed);
-        let checksum = ObjectHash::new_for_kind(HashKind::Sha1, &pack);
+        let checksum = ObjectHash::new_for_kind(git_internal::hash::HashKind::Sha1, &pack);
         pack.extend_from_slice(checksum.as_ref());
 
         let (first_keep_lock, first_install_lock, pack_file, first_pin) =
@@ -7899,13 +13650,16 @@ mod tests {
         let prior = super::FetchRepositoryResult {
             remote: "first".to_string(),
             url: "test://first".to_string(),
+            display_remote: None,
             pack_keep_sentinel: Some(keep_path.clone()),
             pack_keep_lock: Some(scoped_lease.clone()),
             refs_updated: Vec::new(),
+            rejected: Vec::new(),
             objects_fetched: 1,
             bytes_received: pack.len(),
             pruned: Vec::new(),
             fetch_head_records: Vec::new(),
+            tracked_ref_mappings: Vec::new(),
         };
         let (shared_hold, shared_install_lock, _, shared_pin) =
             super::write_pack_and_index(&pack, HashKind::Sha1, std::slice::from_ref(&prior))
@@ -8373,7 +14127,7 @@ mod tests {
                 .await
                 .expect("finish a fragmented valid trailer without waiting for EOF")
                 .unwrap();
-                assert_eq!(data.pack_data, pack);
+                assert_eq!(data.read_spooled_pack_bytes(), pack);
             }
 
             let mut valid_tail = BytesMut::new();
@@ -8392,7 +14146,8 @@ mod tests {
             .expect("valid ready trailers must not wait for EOF")
             .unwrap();
             assert_eq!(
-                data.pack_data, pack,
+                data.read_spooled_pack_bytes(),
+                pack,
                 "trailers must not corrupt the completed pack"
             );
 
@@ -8408,7 +14163,7 @@ mod tests {
             .await
             .expect("flush must finish without reading subsequent bytes")
             .unwrap();
-            assert_eq!(data.pack_data, pack);
+            assert_eq!(data.read_spooled_pack_bytes(), pack);
 
             // A peer can keep producing ready valid packets forever. Validate the
             // observed chunk only, rather than delaying completion indefinitely.
@@ -8428,7 +14183,7 @@ mod tests {
             let data = read_fetch_stream(&mut stream, &output, "fetch origin")
                 .await
                 .unwrap();
-            assert_eq!(data.pack_data, pack);
+            assert_eq!(data.read_spooled_pack_bytes(), pack);
             assert_eq!(polls.load(Ordering::Relaxed), 1);
 
             let mut stream: FetchStream = stream::iter([
@@ -8443,7 +14198,8 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(
-                data.pack_data, pack,
+                data.read_spooled_pack_bytes(),
+                pack,
                 "preserve a reset after a complete pack at a frame boundary"
             );
 
@@ -8526,7 +14282,7 @@ mod tests {
             .await
             .expect("EOF after a complete pack should finish the fetch stream");
 
-        assert_eq!(data.pack_data, pack);
+        assert_eq!(data.read_spooled_pack_bytes(), pack);
     }
 
     #[tokio::test]
@@ -8610,7 +14366,7 @@ mod tests {
         .expect("complete pack should not wait for transport EOF or flush")
         .expect("complete pack should finish the fetch stream");
 
-        assert_eq!(data.pack_data, pack);
+        assert_eq!(data.read_spooled_pack_bytes(), pack);
     }
 
     #[tokio::test]
@@ -8639,7 +14395,7 @@ mod tests {
         .expect("complete non-empty pack should not wait for transport EOF or flush")
         .expect("complete non-empty pack should finish the fetch stream");
 
-        assert_eq!(data.pack_data, pack);
+        assert_eq!(data.read_spooled_pack_bytes(), pack);
     }
 
     /// Drive `RemoteProgressBuffer` with `payload` and return
@@ -8938,6 +14694,1131 @@ mod tests {
         assert!(
             reason.contains("does not exist"),
             "U2 must report repository does not exist: {reason}"
+        );
+    }
+
+    fn build_valid_sha1_pack(blob_payload: &[u8]) -> (Vec<u8>, ObjectHash) {
+        use std::io::Write as _;
+
+        use flate2::{Compression, write::ZlibEncoder};
+
+        let mut compressed = ZlibEncoder::new(Vec::new(), Compression::default());
+        compressed.write_all(blob_payload).expect("compress blob");
+        let compressed = compressed.finish().expect("finish zlib");
+
+        let mut pack = b"PACK".to_vec();
+        pack.extend_from_slice(&2_u32.to_be_bytes());
+        pack.extend_from_slice(&1_u32.to_be_bytes());
+
+        // Encode blob header (type 3 = 0b011) + variable-length size.
+        let mut size = blob_payload.len();
+        let mut first = (3_u8 << 4) | ((size & 0x0f) as u8);
+        size >>= 4;
+        if size > 0 {
+            first |= 0x80;
+        }
+        pack.push(first);
+        while size > 0 {
+            let mut next = (size & 0x7f) as u8;
+            size >>= 7;
+            if size > 0 {
+                next |= 0x80;
+            }
+            pack.push(next);
+        }
+        pack.extend_from_slice(&compressed);
+        let checksum = ObjectHash::new_for_kind(git_internal::hash::HashKind::Sha1, &pack);
+        pack.extend_from_slice(checksum.as_ref());
+        (pack, checksum)
+    }
+
+    fn list_tmp_pack_files(pack_dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+        std::fs::read_dir(pack_dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("tmp_pack_"))
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(cwd, env, hash_kind)]
+    async fn read_fetch_stream_spools_to_pack_dir_with_bounded_buffer_and_cleans_up() {
+        use git_internal::hash::{HashKind, set_hash_kind};
+
+        use crate::utils::test::{ChangeDirGuard, setup_with_new_libra_in};
+
+        let repo = tempdir().expect("temporary Libra repository");
+        setup_with_new_libra_in(repo.path()).await;
+        let _cwd = ChangeDirGuard::new(repo.path());
+        set_hash_kind(HashKind::Sha1);
+
+        // Build an incompressible-ish ~140 KiB blob so the resulting pack spans
+        // multiple sideband chunks (> 64 KiB total).
+        let mut payload = Vec::with_capacity(140 * 1024);
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        for _ in 0..(140 * 1024 / 8) {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            payload.extend_from_slice(&state.to_le_bytes());
+        }
+        let (pack, _) = build_valid_sha1_pack(&payload);
+        assert!(
+            pack.len() > 100 * 1024,
+            "test pack should span multiple 32 KiB sideband chunks (got {} B)",
+            pack.len()
+        );
+
+        let chunk_size = 32 * 1024;
+        let mut response = BytesMut::new();
+        append_pkt_line(&mut response, b"NAK\n");
+        for chunk in pack.chunks(chunk_size) {
+            let mut frame = Vec::with_capacity(1 + chunk.len());
+            frame.push(1);
+            frame.extend_from_slice(chunk);
+            append_pkt_line(&mut response, &frame);
+        }
+        response.extend_from_slice(b"0000");
+
+        let mut stream: FetchStream = stream::iter([Ok(response.freeze())]).boxed();
+        let data = super::read_fetch_stream_for_kind(
+            &mut stream,
+            &OutputConfig::default(),
+            "fetch origin",
+            HashKind::Sha1,
+        )
+        .await
+        .expect("multi-chunk pack stream should succeed");
+
+        let pack_dir = repo.path().join(".libra").join("objects").join("pack");
+        assert_eq!(data.pack_len, pack.len());
+        assert_eq!(data.object_count, 1);
+        assert!(
+            data.max_chunk_buffer_bytes <= 65_536,
+            "receiver chunk buffer ({}) must stay within 64 KiB sideband ceiling (M-MEM R2)",
+            data.max_chunk_buffer_bytes
+        );
+        let spool_path = data
+            .pack_spool
+            .as_ref()
+            .and_then(super::PackSpoolGuard::path)
+            .expect("spool file path")
+            .to_path_buf();
+        assert!(
+            spool_path.starts_with(&pack_dir),
+            "spool file '{}' must live inside objects/pack",
+            spool_path.display()
+        );
+        assert!(spool_path.exists());
+        assert_eq!(data.read_spooled_pack_bytes(), pack);
+
+        // Dropping FetchStreamData deletes the unpromoted spool file.
+        drop(data);
+        assert!(
+            !spool_path.exists(),
+            "dropping FetchStreamData must clean up tmp_pack_*"
+        );
+        assert!(list_tmp_pack_files(&pack_dir).is_empty());
+
+        // Truncated pack must fail with IncompletePack and leave no tmp_pack_* behind.
+        let mut truncated = BytesMut::new();
+        append_pkt_line(&mut truncated, b"NAK\n");
+        for chunk in pack[..pack.len() - 10].chunks(chunk_size) {
+            let mut partial = Vec::with_capacity(1 + chunk.len());
+            partial.push(1);
+            partial.extend_from_slice(chunk);
+            append_pkt_line(&mut truncated, &partial);
+        }
+        let mut stream: FetchStream = stream::iter([Ok(truncated.freeze())]).boxed();
+        let err = super::read_fetch_stream_for_kind(
+            &mut stream,
+            &OutputConfig::default(),
+            "fetch origin",
+            HashKind::Sha1,
+        )
+        .await
+        .expect_err("truncated pack must fail");
+        assert!(matches!(err, FetchError::IncompletePack { .. }));
+        assert!(
+            list_tmp_pack_files(&pack_dir).is_empty(),
+            "incomplete pack error must not leak tmp_pack_* files"
+        );
+
+        // Sideband channel-3 remote error mid-pack must also clean up tmp_pack_*.
+        let mut remote_err = BytesMut::new();
+        append_pkt_line(&mut remote_err, b"NAK\n");
+        let mut first_half = vec![1_u8];
+        first_half.extend_from_slice(&pack[..32]);
+        append_pkt_line(&mut remote_err, &first_half);
+        append_pkt_line(&mut remote_err, b"\x03ERR upload-pack aborted\n");
+        let mut stream: FetchStream = stream::iter([Ok(remote_err.freeze())]).boxed();
+        let err = super::read_fetch_stream_for_kind(
+            &mut stream,
+            &OutputConfig::default(),
+            "fetch origin",
+            HashKind::Sha1,
+        )
+        .await
+        .expect_err("sideband-3 error must fail");
+        assert!(matches!(err, FetchError::RemoteSideband { .. }));
+        assert!(
+            list_tmp_pack_files(&pack_dir).is_empty(),
+            "sideband-3 error must not leak tmp_pack_* files"
+        );
+    }
+
+    #[test]
+    fn sync_spooled_pack_opens_with_write_access() {
+        let temp = tempdir().expect("temporary directory");
+        let spool = temp.path().join("tmp_pack_sync");
+        std::fs::write(&spool, b"pack").expect("write spool");
+        super::sync_spooled_pack(&spool).expect("sync spooled pack");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(cwd, env, hash_kind)]
+    async fn write_pack_and_index_from_file_verifies_checksum_empty_pack_and_cleans_up() {
+        use git_internal::hash::{HashKind, set_hash_kind};
+
+        use crate::utils::test::{ChangeDirGuard, setup_with_new_libra_in};
+
+        let repo = tempdir().expect("temporary Libra repository");
+        setup_with_new_libra_in(repo.path()).await;
+        let _cwd = ChangeDirGuard::new(repo.path());
+        set_hash_kind(HashKind::Sha1);
+
+        let pack_dir = repo.path().join(".libra").join("objects").join("pack");
+        std::fs::create_dir_all(&pack_dir).expect("create pack dir");
+
+        // 1. Corrupt checksum -> ChecksumMismatch and spool file deleted.
+        let (mut bad_pack, _) = build_valid_sha1_pack(b"checksum-check");
+        *bad_pack.last_mut().unwrap() ^= 0xff;
+        let bad_spool = pack_dir.join("tmp_pack_bad_checksum");
+        std::fs::write(&bad_spool, &bad_pack).expect("write bad spool");
+        let err =
+            super::write_pack_and_index_from_file(&bad_spool, bad_pack.len(), HashKind::Sha1, &[])
+                .await
+                .err()
+                .expect("corrupt trailing checksum must be rejected");
+        assert!(matches!(err, FetchError::ChecksumMismatch));
+        assert!(
+            !bad_spool.exists(),
+            "spool file must be removed after ChecksumMismatch"
+        );
+
+        // 2. Declared pack_len mismatch -> ChecksumMismatch and spool file deleted.
+        let (valid_pack, _) = build_valid_sha1_pack(b"len-mismatch");
+        let len_spool = pack_dir.join("tmp_pack_len_mismatch");
+        std::fs::write(&len_spool, &valid_pack).expect("write len mismatch spool");
+        let err = super::write_pack_and_index_from_file(
+            &len_spool,
+            valid_pack.len() + 1,
+            HashKind::Sha1,
+            &[],
+        )
+        .await
+        .err()
+        .expect("mismatched pack_len must fail");
+        assert!(matches!(err, FetchError::ChecksumMismatch));
+        assert!(
+            !len_spool.exists(),
+            "spool file must be removed after length mismatch"
+        );
+
+        // 3. Empty pack (pack_len == 12 + hash_len) -> Ok(None) and spool file deleted.
+        let empty_pack = empty_pack_bytes();
+        assert_eq!(empty_pack.len(), 12 + HashKind::Sha1.size());
+        let empty_spool = pack_dir.join("tmp_pack_empty");
+        std::fs::write(&empty_spool, &empty_pack).expect("write empty pack spool");
+        let (keep, lock, pack_file, pin) = super::write_pack_and_index_from_file(
+            &empty_spool,
+            empty_pack.len(),
+            HashKind::Sha1,
+            &[],
+        )
+        .await
+        .expect("empty pack should succeed as no-op");
+        assert!(keep.is_none());
+        assert!(lock.is_none());
+        assert!(pack_file.is_none());
+        assert!(pin.0.is_none());
+        assert!(
+            !empty_spool.exists(),
+            "empty pack spool file must be cleaned up"
+        );
+
+        // 4. Too-short pack (< hash_len) -> Ok(None) and spool file deleted.
+        let short_spool = pack_dir.join("tmp_pack_short");
+        std::fs::write(&short_spool, b"short").expect("write short spool");
+        let (keep, lock, pack_file, pin) =
+            super::write_pack_and_index_from_file(&short_spool, 5, HashKind::Sha1, &[])
+                .await
+                .expect("short pack returns None");
+        assert!(keep.is_none() && lock.is_none() && pack_file.is_none() && pin.0.is_none());
+        assert!(
+            !short_spool.exists(),
+            "short pack spool file must be cleaned up"
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(cwd, env, hash_kind)]
+    async fn write_pack_and_index_from_file_atomic_promotion_lock_order_and_collisions() {
+        use std::path::PathBuf;
+
+        use git_internal::hash::{HashKind, set_hash_kind};
+
+        use crate::utils::test::{ChangeDirGuard, setup_with_new_libra_in};
+
+        let repo = tempdir().expect("temporary Libra repository");
+        setup_with_new_libra_in(repo.path()).await;
+        let _cwd = ChangeDirGuard::new(repo.path());
+        set_hash_kind(HashKind::Sha1);
+
+        let pack_dir = repo.path().join(".libra").join("objects").join("pack");
+        std::fs::create_dir_all(&pack_dir).expect("create pack dir");
+
+        let (pack, checksum) = build_valid_sha1_pack(b"atomic-promotion-and-collision");
+        let expected_pack_path = pack_dir.join(format!("pack-{checksum}.pack"));
+
+        // 1. Atomic promotion from tmp_pack_* -> pack-{checksum}.pack + index build.
+        let spool1 = pack_dir.join("tmp_pack_first");
+        std::fs::write(&spool1, &pack).expect("write first spool");
+        let (keep1, install1, pack_file1, pin1) =
+            super::write_pack_and_index_from_file(&spool1, pack.len(), HashKind::Sha1, &[])
+                .await
+                .expect("atomic promotion should succeed");
+        let pack_file1 = pack_file1.expect("promoted pack path");
+        assert_eq!(PathBuf::from(&pack_file1), expected_pack_path);
+        assert!(
+            !spool1.exists(),
+            "promoted spool path must no longer exist at tmp_pack_*"
+        );
+        assert!(expected_pack_path.is_file());
+        assert_eq!(std::fs::read(&expected_pack_path).unwrap(), pack);
+        assert!(
+            expected_pack_path.with_extension("keep").is_file(),
+            "PackPinGuard must create .keep sentinel"
+        );
+        super::index_received_pack(&pack_file1, HashKind::Sha1, false)
+            .expect("stream-scan index build must succeed");
+        assert!(expected_pack_path.with_extension("idx").is_file());
+
+        // 2. Lock ordering: releasing install_lock while holding keep_lock must
+        // still serialize a competing writer on PackKeepHold first.
+        drop(install1);
+        let spool2 = pack_dir.join("tmp_pack_competing");
+        std::fs::write(&spool2, &pack).expect("write competing spool");
+        let spool2_clone = spool2.clone();
+        let pack_len = pack.len();
+        let competing = tokio::spawn(async move {
+            super::write_pack_and_index_from_file(&spool2_clone, pack_len, HashKind::Sha1, &[])
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(
+            !competing.is_finished(),
+            "second installer must wait on PackKeepHold before PackInstallLock"
+        );
+        drop(pin1);
+        drop(keep1);
+
+        // 3. Idempotent collision: competing writer finishes, reuses existing
+        // identical pack, and cleans up its redundant tmp_pack_* spool file.
+        let (keep2, install2, pack_file2, pin2) =
+            tokio::time::timeout(Duration::from_secs(5), competing)
+                .await
+                .expect("competing writer wakes once PackKeepHold drops")
+                .expect("competing join")
+                .expect("idempotent collision succeeds");
+        assert_eq!(pack_file2.as_deref(), Some(pack_file1.as_str()));
+        assert!(
+            !spool2.exists(),
+            "idempotent reuse must clean up redundant tmp_pack_* spool file"
+        );
+        drop(pin2);
+        drop(install2);
+        drop(keep2);
+
+        // 4. Corrupt existing pack collision: reject without overwriting and clean up spool.
+        let corrupt_bytes = b"corrupt-existing-pack-bytes";
+        std::fs::write(&expected_pack_path, corrupt_bytes).expect("corrupt existing pack");
+        let spool3 = pack_dir.join("tmp_pack_corrupt_collision");
+        std::fs::write(&spool3, &pack).expect("write third spool");
+        let err = super::write_pack_and_index_from_file(&spool3, pack.len(), HashKind::Sha1, &[])
+            .await
+            .err()
+            .expect("corrupt existing pack collision must fail closed");
+        assert!(
+            matches!(&err, FetchError::LocalState { message } if message.contains("differs")),
+            "expected LocalState collision error, got: {err:?}"
+        );
+        assert_eq!(
+            std::fs::read(&expected_pack_path).unwrap(),
+            corrupt_bytes,
+            "corrupt existing pack must not be overwritten"
+        );
+        assert!(
+            !spool3.exists(),
+            "failed collision must still clean up tmp_pack_* spool file"
+        );
+    }
+
+    #[test]
+    fn cln07_bundle_tips_prune_wants() {
+        use git_internal::hash::HashKind;
+
+        use crate::command::bundle::bundle_uri::BundleVerification;
+
+        let x_hex = "1111111111111111111111111111111111111111";
+        let y_hex = "2222222222222222222222222222222222222222";
+        let x_oid = ObjectHash::from_hex_for_kind(HashKind::Sha1, x_hex).unwrap();
+        let bv = BundleVerification {
+            heads: vec![("refs/heads/topic".to_string(), x_hex.to_string())],
+            objects: std::collections::HashSet::from([x_oid]),
+        };
+
+        let mut want = vec![x_hex.to_string(), y_hex.to_string()];
+        let mut have = Vec::new();
+        super::apply_bundle_verification_to_negotiation(&mut want, &mut have, &bv, HashKind::Sha1);
+        assert_eq!(want, vec![y_hex.to_string()]);
+    }
+
+    #[test]
+    fn cln07_bundle_tips_extend_haves() {
+        use git_internal::hash::HashKind;
+
+        use crate::command::bundle::bundle_uri::BundleVerification;
+
+        let x_hex = "1111111111111111111111111111111111111111";
+        let y_hex = "2222222222222222222222222222222222222222";
+        let x_oid = ObjectHash::from_hex_for_kind(HashKind::Sha1, x_hex).unwrap();
+        let bv = BundleVerification {
+            heads: vec![("refs/heads/topic".to_string(), x_hex.to_string())],
+            objects: std::collections::HashSet::from([x_oid]),
+        };
+
+        let mut want = vec![x_hex.to_string(), y_hex.to_string()];
+        let mut have = Vec::new();
+        super::apply_bundle_verification_to_negotiation(&mut want, &mut have, &bv, HashKind::Sha1);
+        assert!(
+            have.contains(&x_hex.to_string()),
+            "verified bundle head must be appended to have: {have:?}"
+        );
+    }
+
+    #[test]
+    fn cln07_pruning_does_not_rewalk() {
+        use std::{
+            cell::Cell,
+            collections::{HashMap, HashSet},
+        };
+
+        use git_internal::{
+            hash::HashKind,
+            internal::object::{
+                ObjectTrait, blob::Blob, commit::Commit, signature::Signature, tree::Tree,
+                types::ObjectType,
+            },
+        };
+
+        use crate::command::bundle::bundle_uri::{
+            BundleObjectLookup, BundleVerification, verify_pack_objects_complete,
+        };
+
+        struct CountingStore {
+            objects: HashMap<ObjectHash, (ObjectType, Vec<u8>)>,
+            reads: Cell<usize>,
+        }
+        impl BundleObjectLookup for CountingStore {
+            fn get_typed(&self, oid: &ObjectHash) -> Option<(ObjectType, Vec<u8>)> {
+                self.reads.set(self.reads.get() + 1);
+                self.objects.get(oid).cloned()
+            }
+            fn get_type(&self, oid: &ObjectHash) -> Option<ObjectType> {
+                self.reads.set(self.reads.get() + 1);
+                self.objects.get(oid).map(|(ty, _)| *ty)
+            }
+        }
+
+        let blob = Blob::from_content_bytes(b"hello\n".to_vec());
+        let tree =
+            Tree::from_tree_items(vec![git_internal::internal::object::tree::TreeItem::new(
+                git_internal::internal::object::tree::TreeItemMode::Blob,
+                blob.id,
+                "a.txt".to_string(),
+            )])
+            .unwrap();
+        let author = Signature::new(
+            git_internal::internal::object::signature::SignatureType::Author,
+            "T".to_string(),
+            "t@e".to_string(),
+        );
+        let committer = Signature::new(
+            git_internal::internal::object::signature::SignatureType::Committer,
+            "T".to_string(),
+            "t@e".to_string(),
+        );
+        let commit = Commit::new(author, committer, tree.id, vec![], "msg");
+        let commit_oid = commit.id;
+        let other_hex = "3333333333333333333333333333333333333333";
+
+        let mut map = HashMap::new();
+        map.insert(blob.id, (ObjectType::Blob, blob.to_data().unwrap()));
+        map.insert(tree.id, (ObjectType::Tree, tree.to_data().unwrap()));
+        map.insert(commit.id, (ObjectType::Commit, commit.to_data().unwrap()));
+
+        let store = CountingStore {
+            objects: map,
+            reads: Cell::new(0),
+        };
+        let pack_oid_slice = [blob.id, tree.id, commit_oid];
+        assert!(verify_pack_objects_complete(
+            &pack_oid_slice,
+            &store,
+            pack_oid_slice.len()
+        ));
+        let pack_oids = HashSet::from(pack_oid_slice);
+        assert!(
+            store.reads.get() > 0,
+            "verification phase must read the counting store"
+        );
+
+        let bv = BundleVerification {
+            heads: vec![("refs/heads/main".to_string(), commit_oid.to_string())],
+            objects: pack_oids,
+        };
+        let reads_before_prune = store.reads.get();
+        let mut want = vec![commit_oid.to_string(), other_hex.to_string()];
+        let mut have = Vec::new();
+        super::apply_bundle_verification_to_negotiation(&mut want, &mut have, &bv, HashKind::Sha1);
+        let reads_during_prune = store.reads.get() - reads_before_prune;
+        assert_eq!(
+            reads_during_prune, 0,
+            "want pruning must use BundleVerification set lookup without re-walking object storage"
+        );
+        assert_eq!(want, vec![other_hex.to_string()]);
+    }
+
+    #[tokio::test]
+    async fn cln07_empty_want_returns_fetch_head_records() {
+        use std::{
+            collections::HashSet,
+            sync::{
+                Arc,
+                atomic::{AtomicBool, Ordering},
+            },
+        };
+
+        use git_internal::hash::HashKind;
+
+        use crate::{command::bundle::bundle_uri::BundleVerification, internal::protocol::DiscRef};
+
+        let commit_hex = "4444444444444444444444444444444444444444";
+        let commit_oid = ObjectHash::from_hex_for_kind(HashKind::Sha1, commit_hex).unwrap();
+        let ref_plans = vec![super::FetchRefPlan {
+            reference: DiscRef {
+                _ref: "refs/heads/topic".to_string(),
+                _hash: commit_hex.to_string(),
+            },
+            destination: "refs/remotes/origin/topic".to_string(),
+            force: true,
+            extra_wants: Vec::new(),
+            update_tracking: true,
+            explicit_destination: false,
+        }];
+        let tags_to_persist = vec![DiscRef {
+            _ref: "refs/tags/B".to_string(),
+            _hash: commit_hex.to_string(),
+        }];
+
+        // Case 1: without bundle verification, transport runs and tail builds FETCH_HEAD records.
+        let mut want_with_transport = vec![commit_hex.to_string()];
+        let have_with_transport = Vec::new();
+        let transport_called_1 = Arc::new(AtomicBool::new(false));
+        let flag1 = Arc::clone(&transport_called_1);
+        super::run_negotiated_transport(
+            &have_with_transport,
+            &want_with_transport,
+            (),
+            || async move {
+                flag1.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+        )
+        .await
+        .expect("transport path succeeds");
+        assert!(transport_called_1.load(Ordering::SeqCst));
+        let records_with_transport = super::build_fetch_head_records(
+            &ref_plans,
+            &tags_to_persist,
+            super::TagFetchMode::AutoFollow,
+            true,
+            false,
+        );
+
+        // Case 2: with complete BundleVerification, want becomes empty, transport is skipped,
+        // and the shared post-fetch tail produces the exact same non-empty FETCH_HEAD records.
+        let bv = BundleVerification {
+            heads: vec![("refs/heads/topic".to_string(), commit_hex.to_string())],
+            objects: HashSet::from([commit_oid]),
+        };
+        let mut have_empty_want = Vec::new();
+        super::apply_bundle_verification_to_negotiation(
+            &mut want_with_transport,
+            &mut have_empty_want,
+            &bv,
+            HashKind::Sha1,
+        );
+        assert!(want_with_transport.is_empty());
+
+        let transport_called_2 = Arc::new(AtomicBool::new(false));
+        let flag2 = Arc::clone(&transport_called_2);
+        super::run_negotiated_transport(
+            &have_empty_want,
+            &want_with_transport,
+            (),
+            || async move {
+                flag2.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+        )
+        .await
+        .expect("empty-want path succeeds");
+        assert!(
+            !transport_called_2.load(Ordering::SeqCst),
+            "empty want must skip transport invocation"
+        );
+        let records_empty_want = super::build_fetch_head_records(
+            &ref_plans,
+            &tags_to_persist,
+            super::TagFetchMode::AutoFollow,
+            true,
+            false,
+        );
+
+        assert!(!records_empty_want.is_empty());
+        assert_eq!(records_empty_want, records_with_transport);
+    }
+
+    #[tokio::test]
+    async fn ssh_host_key_policy_read_error_returns_error() {
+        use crate::internal::config::{LocalIdentityTarget, ProtocolPolicyConfigSources};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing_global = dir.path().join("missing-global.db");
+        let missing_system = dir.path().join("missing-system.db");
+
+        // 1. Missing config files across all scopes return Ok(None), NOT an error.
+        let unset = super::load_ssh_host_key_checking_mode_from_sources(
+            None,
+            ProtocolPolicyConfigSources {
+                local: LocalIdentityTarget::None,
+                global: Some(&missing_global),
+                system: Some(&missing_system),
+            },
+        )
+        .await
+        .expect("missing config files must resolve to None");
+        assert_eq!(unset, None);
+
+        // 2. Corrupt/unreadable local, global, and system DBs each return a typed ReadFailed error
+        //    naming ssh.strictHostKeyChecking, the failing scope, and an actionable hint, without
+        //    leaking the raw private path.
+        let corrupt_local = dir.path().join("secret-local-dir/local.db");
+        std::fs::create_dir_all(corrupt_local.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&corrupt_local, b"not-a-sqlite-or-redb-database").expect("corrupt local");
+        let err = super::load_ssh_host_key_checking_mode_from_sources(
+            None,
+            ProtocolPolicyConfigSources {
+                local: LocalIdentityTarget::ExplicitDb(&corrupt_local),
+                global: Some(&missing_global),
+                system: Some(&missing_system),
+            },
+        )
+        .await
+        .expect_err("corrupt local DB must fail closed");
+        assert_eq!(
+            err,
+            super::SshHostKeyPolicyError::ReadFailed {
+                scope: super::SshPolicyScope::Local
+            }
+        );
+        let msg = err.to_string();
+        assert!(msg.contains("ssh.strictHostKeyChecking"), "{msg}");
+        assert!(msg.contains("local repository config"), "{msg}");
+        assert!(!err.hint().is_empty(), "{msg}");
+        assert!(
+            !msg.contains("secret-local-dir"),
+            "must not leak raw private filesystem path: {msg}"
+        );
+
+        let corrupt_global = dir.path().join("secret-global-dir/global.db");
+        std::fs::create_dir_all(corrupt_global.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&corrupt_global, b"not-a-sqlite-or-redb-database").expect("corrupt global");
+        let err = super::load_ssh_host_key_checking_mode_from_sources(
+            None,
+            ProtocolPolicyConfigSources {
+                local: LocalIdentityTarget::None,
+                global: Some(&corrupt_global),
+                system: Some(&missing_system),
+            },
+        )
+        .await
+        .expect_err("corrupt global DB must fail closed");
+        assert_eq!(
+            err,
+            super::SshHostKeyPolicyError::ReadFailed {
+                scope: super::SshPolicyScope::Global
+            }
+        );
+        assert!(err.to_string().contains("global config"));
+        assert!(!err.to_string().contains("secret-global-dir"));
+
+        let corrupt_system = dir.path().join("secret-system-dir/system.db");
+        std::fs::create_dir_all(corrupt_system.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&corrupt_system, b"not-a-sqlite-or-redb-database").expect("corrupt system");
+        let err = super::load_ssh_host_key_checking_mode_from_sources(
+            None,
+            ProtocolPolicyConfigSources {
+                local: LocalIdentityTarget::None,
+                global: Some(&missing_global),
+                system: Some(&corrupt_system),
+            },
+        )
+        .await
+        .expect_err("corrupt system DB must fail closed");
+        assert_eq!(
+            err,
+            super::SshHostKeyPolicyError::ReadFailed {
+                scope: super::SshPolicyScope::System
+            }
+        );
+        assert!(err.to_string().contains("system config"));
+        assert!(!err.to_string().contains("secret-system-dir"));
+
+        // 3. Explicit non-empty env var takes precedence over broken lower scopes, and invalid env
+        //    value returns InvalidValue without echoing the raw value.
+        let ok_env = super::load_ssh_host_key_checking_mode_from_sources(
+            Some("YES"),
+            ProtocolPolicyConfigSources {
+                local: LocalIdentityTarget::ExplicitDb(&corrupt_local),
+                global: Some(&corrupt_global),
+                system: Some(&corrupt_system),
+            },
+        )
+        .await
+        .expect("explicit valid env must shadow broken lower scopes");
+        assert_eq!(ok_env.as_deref(), Some("yes"));
+
+        let bad_env = super::load_ssh_host_key_checking_mode_from_sources(
+            Some("secret-invalid-token"),
+            ProtocolPolicyConfigSources {
+                local: LocalIdentityTarget::None,
+                global: Some(&missing_global),
+                system: Some(&missing_system),
+            },
+        )
+        .await
+        .expect_err("invalid env value must fail closed");
+        assert_eq!(
+            bad_env,
+            super::SshHostKeyPolicyError::InvalidValue {
+                scope: super::SshPolicyScope::Env
+            }
+        );
+        let bad_msg = bad_env.to_string();
+        assert!(bad_msg.contains("ssh.strictHostKeyChecking"), "{bad_msg}");
+        assert!(
+            bad_msg.contains("LIBRA_SSH_STRICT_HOST_KEY_CHECKING"),
+            "{bad_msg}"
+        );
+        assert!(
+            !bad_msg.contains("secret-invalid-token"),
+            "must not echo raw config value: {bad_msg}"
+        );
+
+        // 4. Invalid values stored in local, global, and system DBs each fail closed with their
+        //    exact scope.
+        #[cfg(feature = "storage-sqlite")]
+        {
+            use crate::internal::{config::ConfigKv, db};
+
+            for (scope, filename) in [
+                (super::SshPolicyScope::Local, "invalid-local.db"),
+                (super::SshPolicyScope::Global, "invalid-global.db"),
+                (super::SshPolicyScope::System, "invalid-system.db"),
+            ] {
+                let db_path = dir.path().join(filename);
+                let conn = db::create_database(db_path.to_str().expect("utf8 db path"))
+                    .await
+                    .expect("create sqlite db");
+                ConfigKv::set_with_conn(
+                    &conn,
+                    super::SSH_STRICT_HOST_KEY_CHECKING_KEY,
+                    "bogus-secret-val",
+                    false,
+                )
+                .await
+                .expect("seed invalid policy");
+                drop(conn);
+
+                let sources = match scope {
+                    super::SshPolicyScope::Local => ProtocolPolicyConfigSources {
+                        local: LocalIdentityTarget::ExplicitDb(&db_path),
+                        global: Some(&missing_global),
+                        system: Some(&missing_system),
+                    },
+                    super::SshPolicyScope::Global => ProtocolPolicyConfigSources {
+                        local: LocalIdentityTarget::None,
+                        global: Some(&db_path),
+                        system: Some(&missing_system),
+                    },
+                    super::SshPolicyScope::System => ProtocolPolicyConfigSources {
+                        local: LocalIdentityTarget::None,
+                        global: Some(&missing_global),
+                        system: Some(&db_path),
+                    },
+                    _ => unreachable!(),
+                };
+                let err = super::load_ssh_host_key_checking_mode_from_sources(None, sources)
+                    .await
+                    .expect_err("invalid policy value must fail closed");
+                assert_eq!(err, super::SshHostKeyPolicyError::InvalidValue { scope });
+                let rendered = err.to_string();
+                assert!(rendered.contains("ssh.strictHostKeyChecking"), "{rendered}");
+                assert!(rendered.contains(scope.label()), "{rendered}");
+                assert!(!rendered.contains("bogus-secret-val"), "{rendered}");
+            }
+        }
+    }
+
+    #[test]
+    fn ssh_policy_config_error_mapping_fetch() {
+        use crate::utils::error::{CliError, StableErrorCode};
+
+        let read_policy = super::SshHostKeyPolicyError::ReadFailed {
+            scope: super::SshPolicyScope::Global,
+        };
+        let cli_read: CliError = FetchError::ConfigRead {
+            key: read_policy.key().to_string(),
+            message: read_policy.to_string(),
+        }
+        .into();
+        assert_eq!(cli_read.stable_code(), StableErrorCode::IoReadFailed);
+        assert_ne!(cli_read.stable_code(), StableErrorCode::CliInvalidTarget);
+        assert!(cli_read.message().contains("ssh.strictHostKeyChecking"));
+        assert!(cli_read.message().contains("global config"));
+        assert!(!cli_read.hints().is_empty());
+        let json_read: serde_json::Value =
+            serde_json::from_str(&cli_read.render_json()).expect("valid json");
+        assert_eq!(json_read["error_code"], "LBR-IO-001");
+
+        let invalid_policy = super::SshHostKeyPolicyError::InvalidValue {
+            scope: super::SshPolicyScope::Local,
+        };
+        let cli_invalid: CliError = FetchError::ConfigRead {
+            key: invalid_policy.key().to_string(),
+            message: invalid_policy.to_string(),
+        }
+        .into();
+        assert_eq!(
+            cli_invalid.stable_code(),
+            StableErrorCode::CliInvalidArguments
+        );
+        assert_ne!(cli_invalid.stable_code(), StableErrorCode::CliInvalidTarget);
+        assert!(cli_invalid.message().contains("ssh.strictHostKeyChecking"));
+        assert!(cli_invalid.message().contains("local repository config"));
+        assert!(!cli_invalid.hints().is_empty());
+        let json_invalid: serde_json::Value =
+            serde_json::from_str(&cli_invalid.render_json()).expect("valid json");
+        assert_eq!(json_invalid["error_code"], "LBR-CLI-002");
+
+        // Ordinary URL error classification must remain unchanged.
+        let url_err: CliError = FetchError::InvalidRemoteSpec {
+            spec: "ftp://example.invalid/repo".to_string(),
+            kind: RemoteSpecErrorKind::UnsupportedScheme,
+            reason: "unsupported remote scheme 'ftp'".to_string(),
+        }
+        .into();
+        assert_eq!(url_err.stable_code(), StableErrorCode::CliInvalidTarget);
+    }
+
+    #[test]
+    fn fetch_display_remote_and_json_url_redact_query_and_fragment_credentials() {
+        let raw_url = "https://alice:pw-secret@example.com/org/repo.git?access_token=q-tok-123&ref=main#refresh_token=f-tok-456&state=ok";
+        let expected = "https://example.com/org/repo.git?access_token=<REDACTED>&ref=main#refresh_token=<REDACTED>&state=ok";
+
+        let display = super::format_display_remote(raw_url);
+        assert_eq!(display, expected);
+
+        let normalized = super::redact_url_credentials(raw_url);
+        assert_eq!(normalized, expected);
+
+        let result = super::FetchRepositoryResult {
+            remote: "origin".to_string(),
+            url: normalized,
+            display_remote: Some(display),
+            pack_keep_sentinel: None,
+            pack_keep_lock: None,
+            refs_updated: Vec::new(),
+            rejected: Vec::new(),
+            objects_fetched: 0,
+            bytes_received: 0,
+            pruned: Vec::new(),
+            fetch_head_records: vec![super::FetchHeadRecord {
+                oid: "1".repeat(40),
+                source_ref: "refs/heads/main".to_string(),
+                merge_candidate: true,
+                wrote_local_ref: false,
+            }],
+            tracked_ref_mappings: Vec::new(),
+        };
+        let json = serde_json::to_string(&result).expect("serialize FetchRepositoryResult");
+        for secret in ["pw-secret", "q-tok-123", "f-tok-456"] {
+            assert!(!json.contains(secret), "JSON leaked {secret}: {json}");
+        }
+        assert!(
+            json.contains(expected),
+            "expected redacted URL in JSON: {json}"
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_configured_upload_pack_propagates_config_errors_and_handles_defaults() {
+        // Explicit CLI override wins without consulting config.
+        let cli = super::resolve_configured_upload_pack(
+            Some("origin"),
+            Some(" /opt/cli-upload-pack "),
+            true,
+            |_key| async { Err("must not be called".to_string()) },
+        )
+        .await
+        .expect("CLI override must succeed");
+        assert_eq!(cli.as_deref(), Some("/opt/cli-upload-pack"));
+
+        // Missing config key falls back cleanly to default (`None`).
+        let absent =
+            super::resolve_configured_upload_pack(Some("origin"), None, true, |key| async move {
+                assert_eq!(key, "remote.origin.uploadpack");
+                Ok(None)
+            })
+            .await
+            .expect("absent config must succeed");
+        assert_eq!(absent, None);
+
+        // Blank/whitespace config value falls back cleanly to default (`None`).
+        let blank =
+            super::resolve_configured_upload_pack(Some("origin"), None, true, |_key| async {
+                Ok(Some("   \t  ".to_string()))
+            })
+            .await
+            .expect("blank config must succeed");
+        assert_eq!(blank, None);
+
+        // Non-empty configured value is returned.
+        let configured =
+            super::resolve_configured_upload_pack(Some("upstream"), None, true, |key| async move {
+                assert_eq!(key, "remote.upstream.uploadpack");
+                Ok(Some(" /usr/local/bin/git-upload-pack ".to_string()))
+            })
+            .await
+            .expect("configured uploadpack must succeed");
+        assert_eq!(
+            configured.as_deref(),
+            Some("/usr/local/bin/git-upload-pack")
+        );
+
+        // Storage/config read error MUST propagate as `FetchError::ConfigRead` instead of being swallowed.
+        let err = super::resolve_configured_upload_pack(Some("origin"), None, true, |_key| async {
+            Err("database is corrupt".to_string())
+        })
+        .await
+        .expect_err("config read error must propagate");
+        match err {
+            FetchError::ConfigRead { key, message } => {
+                assert_eq!(key, "remote.origin.uploadpack");
+                assert!(
+                    message.contains("database is corrupt"),
+                    "unexpected error message: {message}"
+                );
+            }
+            other => panic!("expected FetchError::ConfigRead, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn partial_clone_rollback_guard_and_failure_surfacing() {
+        use crate::storage::{ConfigBatchAppliedOp, ConfigBatchOp, ConfigEntry};
+
+        let write_ops = vec![
+            ConfigBatchOp::Set {
+                key: "core.repositoryformatversion".to_string(),
+                value: "1".to_string(),
+                encrypted: false,
+            },
+            ConfigBatchOp::SetIfAbsent {
+                key: "extensions.partialClone".to_string(),
+                value: "origin".to_string(),
+                encrypted: false,
+            },
+            ConfigBatchOp::Set {
+                key: "remote.origin.promisor".to_string(),
+                value: "true".to_string(),
+                encrypted: false,
+            },
+            ConfigBatchOp::Set {
+                key: "remote.origin.partialclonefilter".to_string(),
+                value: "blob:none".to_string(),
+                encrypted: false,
+            },
+        ];
+        let applied = vec![
+            ConfigBatchAppliedOp {
+                applied: true,
+                previous: vec![ConfigEntry {
+                    key: "core.repositoryformatversion".to_string(),
+                    value: "0".to_string(),
+                    encrypted: false,
+                }],
+            },
+            ConfigBatchAppliedOp {
+                applied: false,
+                previous: vec![ConfigEntry {
+                    key: "extensions.partialClone".to_string(),
+                    value: "upstream".to_string(),
+                    encrypted: false,
+                }],
+            },
+            ConfigBatchAppliedOp {
+                applied: true,
+                previous: Vec::new(),
+            },
+            ConfigBatchAppliedOp {
+                applied: true,
+                previous: Vec::new(),
+            },
+        ];
+
+        let guard = super::build_partial_clone_rollback_guard("origin", &write_ops, applied)
+            .expect("build rollback guard");
+        assert_eq!(
+            guard.written_keys,
+            vec![
+                "core.repositoryformatversion".to_string(),
+                "remote.origin.promisor".to_string(),
+                "remote.origin.partialclonefilter".to_string(),
+            ],
+            "SetIfAbsent no-op must be omitted from rollback written_keys"
+        );
+        assert!(matches!(
+            guard.ops.as_slice(),
+            [
+                ConfigBatchOp::RestoreIfEq {
+                    expected_key: k0,
+                    expected_value: v0,
+                    expected_encrypted: false,
+                    restore_entries: r0,
+                },
+                ConfigBatchOp::RestoreIfEq {
+                    expected_key: k1,
+                    expected_value: v1,
+                    expected_encrypted: false,
+                    restore_entries: r1,
+                },
+                ConfigBatchOp::RestoreIfEq {
+                    expected_key: k2,
+                    expected_value: v2,
+                    expected_encrypted: false,
+                    restore_entries: r2,
+                },
+            ] if k0 == "core.repositoryformatversion"
+                && v0 == "1"
+                && r0.len() == 1
+                && r0[0].value == "0"
+                && k1 == "remote.origin.promisor"
+                && v1 == "true"
+                && r1.is_empty()
+                && k2 == "remote.origin.partialclonefilter"
+                && v2 == "blob:none"
+                && r2.is_empty()
+        ));
+
+        let combined = super::combine_partial_clone_rollback_result(
+            &guard,
+            FetchError::RefUpdateRejected {
+                message: "non-fast-forward".to_string(),
+            },
+            Err("disk read-only".to_string()),
+        );
+        let display = combined.to_string();
+        assert!(
+            display.contains("non-fast-forward")
+                && display.contains("roll back")
+                && display.contains("disk read-only"),
+            "combined rollback failure must retain both causes: {display}"
+        );
+
+        let cli = crate::utils::error::CliError::from(combined);
+        assert_eq!(
+            cli.stable_code(),
+            crate::utils::error::StableErrorCode::IoWriteFailed
+        );
+        assert_eq!(cli.stable_code().as_str(), "LBR-IO-002");
+        let hint = cli.hints()[0].as_str();
+        assert!(
+            hint.contains("remote.origin.promisor")
+                && hint.contains("remote.origin.partialclonefilter")
+                && hint.contains("libra config --list --local"),
+            "repair hint must name written keys and repair command: {hint}"
+        );
+    }
+
+    #[test]
+    fn lazy_object_probe_propagates_storage_errors_with_context() {
+        let oid = ObjectHash::from_bytes(&[0x42; 20]).unwrap();
+        assert!(
+            super::check_lazy_fetched_object_present("origin", &oid, Ok(true))
+                .expect("present object should return true")
+        );
+        assert!(
+            !super::check_lazy_fetched_object_present("origin", &oid, Ok(false))
+                .expect("missing object should return false")
+        );
+
+        let io_err = super::check_lazy_fetched_object_present(
+            "origin",
+            &oid,
+            Err(git_internal::errors::GitError::IOError(
+                std::io::Error::new(std::io::ErrorKind::PermissionDenied, "permission denied"),
+            )),
+        )
+        .expect_err("I/O error must propagate as LazyObjectProbe");
+        let io_msg = io_err.to_string();
+        assert!(
+            io_msg.contains("origin") && io_msg.contains(&oid.to_string()),
+            "error must retain remote and oid context: {io_msg}"
+        );
+        assert_eq!(
+            crate::utils::error::CliError::from(io_err).stable_code(),
+            crate::utils::error::StableErrorCode::IoReadFailed
+        );
+
+        let corrupt_err = super::check_lazy_fetched_object_present(
+            "upstream",
+            &oid,
+            Err(git_internal::errors::GitError::InvalidObjectInfo(
+                "corrupt loose header".to_string(),
+            )),
+        )
+        .expect_err("corrupt object probe error must propagate as LazyObjectProbe");
+        assert_eq!(
+            crate::utils::error::CliError::from(corrupt_err).stable_code(),
+            crate::utils::error::StableErrorCode::RepoCorrupt
         );
     }
 }

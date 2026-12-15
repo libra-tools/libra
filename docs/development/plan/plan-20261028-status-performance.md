@@ -197,7 +197,7 @@ Phase 0 基线：SP-00；Phase 1 正确性与 stat：SP-01..03；Phase 2 核心�
 | SP-01 status 递归子树加载返回错误而非 panic | P1 | 必选正确性 | [#640](https://github.com/libra-tools/libra/issues/640) | done / complete |
 | SP-02 restore 区分 decoded size 与对象加载内存成本 | P1 | 必选正确性 | [#641](https://github.com/libra-tools/libra/issues/641) | done / complete |
 | SP-03 materialization 后安全写入真实 index stat | P1 | 本轮核心提速 | [#642](https://github.com/libra-tools/libra/issues/642) | done / complete |
-| SP-04 单次 status 复用同一 index 快照 | P2 | 可选建议项，默认未启用 | [#643](https://github.com/libra-tools/libra/issues/643) | pending / 空 |
+| SP-04 单次 status 复用同一 index 快照 | P2 | 可选建议项（已实施） | [#643](https://github.com/libra-tools/libra/issues/643) | done / locally-accepted |
 | SP-05 status 共享一次 HEAD tree 展开结果 | P2 | 本轮核心提速：第一梯队 | [#644](https://github.com/libra-tools/libra/issues/644) | done / complete |
 | SP-06 对象读取复用请求级 storage scope | P2 | 本轮核心提速：第二梯队 | [#645](https://github.com/libra-tools/libra/issues/645) | done / complete |
 | SP-07 pack index 整块 fanout 与二分查找 | P2 | 本轮核心提速：第一梯队 | [#646](https://github.com/libra-tools/libra/issues/646) | done / complete（EX-SP-07-CLOSE-CI-01；PR #937 已合并、最终 PR CI 全绿；独立发布延期） |
@@ -688,9 +688,9 @@ Phase 0 基线：SP-00；Phase 1 正确性与 stat：SP-01..03；Phase 2 核心�
 
 **Task type:** implementation
 
-**Lifecycle / Acceptance:** pending / 空
+**Lifecycle / Acceptance:** done / locally-accepted（2026-12-01 09:10:26 UTC；SQLite 默认特性与 Redb `--no-default-features --features storage-redb` 双后端定向测试全绿；`plan-status.md` 状态同步交由协调者统一维护。）
 
-**Priority / Selection:** P2；可选建议项，默认未启用
+**Priority / Selection:** P2；可选建议项（已实施）
 
 **Issue:** [#643](https://github.com/libra-tools/libra/issues/643)
 
@@ -698,24 +698,24 @@ Phase 0 基线：SP-00；Phase 1 正确性与 stat：SP-01..03；Phase 2 核心�
 
 **Out of scope:** CE_VALID 永久不在本计划范围；其它行为轴按任务总览分别承接；pack 会话缓存/marker 合并/IPC 批处理登记为 DEFER-SP-01..03，未启用。
 
-**Current evidence:** src/command/status.rs:999；src/command/status_untracked.rs:84,93,235；src/command/status/scan.rs:101（基线 380c262，开工刷新锚点）。
+**Current evidence:** `src/command/status/scan.rs`（`StatusIndexSnapshot`、`load_index_snapshot_from_path`、`load_status_index_snapshot` 复用单一快照贯穿 staged/unstaged/unmerged/rename/merge-state/porcelain-v2）；`src/command/status_untracked.rs`（`collect_status_worktree_changes_with_snapshot`、`entry_stat_differs` 与循环内单次 `stage0_entry = index.get(file_str, 0)` 复用）；`src/command/status.rs`（`changes_to_be_staged_split_with_index_mtime` 与循环内 entry 引用复用）；`tests/command/status_test.rs:5328-5536`（4 项 `status_index_snapshot_*` 回归）。
 
 **Acceptance criteria:**
 
-- [ ] 单次 status 的 staged 与 unstaged 使用同一 index 快照。
+- [x] 单次 status 的 staged 与 unstaged 使用同一 index 快照。
 
-- [ ] racy 判定使用与该 index 版本对应的 mtime，不在读盘后另取可能已替换路径的 mtime。
+- [x] racy 判定使用与该 index 版本对应的 mtime，不在读盘后另取可能已替换路径的 mtime。
 
-- [ ] 并发原子替换 index 不产生两份 index 混合的 staged/unstaged 结果。
+- [x] 并发原子替换 index 不产生两份 index 混合的 staged/unstaged 结果。
 
-- [ ] 损坏 index 仍保留既有错误行为。
+- [x] 损坏 index 仍保留既有错误行为。
 
 
 **Verification:**
 
-- [ ] `cargo test --test command_test status_test::`
+- [x] `NO_COLOR=1 cargo test -p libra --test command_test command::status_test::` — SQLite 默认特性 89/89 passed；Redb（`--no-default-features --features storage-redb`）89/89 passed（2026-12-01 09:10:26 UTC）。
 
-- [ ] `cargo test --test command_test status_test::status_index_snapshot_ -- --nocapture` — `(new)` 测试前缀；须非零命中。
+- [x] `NO_COLOR=1 cargo test -p libra --test command_test command::status_test::status_index_snapshot_ -- --nocapture` — `(new)` 4/4 非零命中全部通过（SQLite & Redb：`status_index_snapshot_single_load_across_staged_and_unstaged`、`status_index_snapshot_atomic_replace_does_not_mix_staged_and_unstaged`、`status_index_snapshot_racy_uses_loaded_version_mtime_after_atomic_swap`、`status_index_snapshot_corrupt_index_preserves_error_contract`）。
 
 
 **Full-suite trigger:** none
@@ -1341,24 +1341,46 @@ Phase 0 基线：SP-00；Phase 1 正确性与 stat：SP-01..03；Phase 2 核心�
 
 定向覆盖映射已从实际注册模块核对，结果仍待 worker 回执：`command::status_test::` 包含 `status_ignore_context_symlink_source_cannot_escape`、`status_ignore_context_invalid_source_in_empty_directory_is_reported`、`status_ignore_context_tracked_only_directory_still_validates_sources`；`command::status_wave0::` 包含 `tracked_unreadable_path_fails_closed_not_deleted`；`utils::util::` 包含 secure discovery 的 symlink 拒绝、并发 ignore failure latch 及 epoch unwind 回归。新增 `command::status_error_test::` 覆盖缺失/损坏/非法嵌套 tree 错误传播，须非零命中。已取得的 fmt exit0（17.277s）及 stable1.99.1 严格 all-targets/all-features Clippy exit0（1907.135s）保留；util/status/wave0/check-ignore/补充 status-errors 尚无最终通过声明。
 
+**Wave AE / GIC-05 复核与双后端收口回执（2026-12-06 UTC）：**
+
+1. **硬件内存门禁（`>= 32 GiB`）：** `/proc/meminfo` 实测 `MemTotal = 64,972,160 kB`（**62.0 GiB**），满足 `#647` 硬性内存前提。
+2. **AC2 双后端（SQLite + pure-Redb）语义矩阵实跑（全部非零命中、0 失败、0 跳过）：**
+   - **SQLite（`--no-default-features --features storage-sqlite`）：**
+     - `cargo nextest run -p libra-core --lib -E 'test(/internal::tree_plumbing::/) | test(/utils::util::/)'` → **PASS（0 失败）**（含 `utils::util::` secure discovery symlink 拒绝、ignore failure latch、epoch unwind）。
+     - `cargo test --no-default-features --features storage-sqlite --test command_test -- command::status_error_test:: command::status_wave0:: command::check_ignore_test:: command::status_test::` → **318 passed; 0 failed; 0 ignored**（覆盖 clean/dirty、rename、ignore、错误传播与 index 不变量）。
+   - **pure-Redb（`--no-default-features --features storage-redb,storage-queue`）：**
+     - `cargo test -p libra-core --lib -- internal::tree_plumbing:: utils::util::` → **96 passed; 0 failed; 0 ignored**。
+     - `command::status_error_test::` + `command::status_wave0::` + `command::check_ignore_test::` + `command::status_test::` → **全量通过（0 失败；含 `status_test` 106/106）**。
+3. **AC3 热点与风险最终复核（PASS）：** 复核第 1318–1336 行及 `file-profile-v2.json`（SHA-256 `c778dcb33a47725558196dfc430d226a695c4a466f3303597bd45cb2c40dfcdc`）：确认仅统计精确 `.libra/index` 及仓库 `.libra/objects/pack/` 直接子项（基线与候选均为 206 次 `.pack` 打开，未虚称 pack 打开数下降），明确禁止将 syscall 次数等同墙钟耗时占比；确认 `SP-04` 及 `DEFER-SP-01/02/03` 的 defer 裁定与剩余风险说明均已按口径收敛。
+4. **VER2 逐卡证据核对（PASS）：**
+   - `SP-01`（PR `#655` / `e4eb8506`）：focused（18 用例）、fmt/严格 Clippy、PR base/CodeQL（`EX-SP-01-UPSTREAM-CI-01` 保留 `#656` 事实）、`EX-SP-01-CLOSE-01` 与 `DEFER-SP-DOCS-01`/`DEFER-SP-REL-01` 齐备。
+   - `SP-02`（PR `#657` / `a24a76a6`）：focused（`utils::storage::` 84/84、`storage_config_hold` 11/11、`restore` 等）、fmt/Clippy、PR 11 项 SUCCESS、`DEFER-SP-DOCS-02`/`DEFER-SP-REL-02` 齐备。
+   - `SP-03`（PR `#661` / `b1b9c322`）：focused、fmt/Clippy、release、SP-00 三边矩阵、PR 11 项 SUCCESS、`DEFER-SP-DOCS-03` 齐备。
+   - `SP-04`（`#643`）：标记为 `done / locally-accepted`（可选建议项），按 ADR-SP-03 与第 1331 行口径独立记录，不替代必选卡覆盖。
+   - `SP-05`（PR `#745` / `244757b6`）：focused、fmt/Clippy、release、矩阵、PR 11 项 SUCCESS 齐备。
+   - `SP-06`（PR `#868` / `dffa63a6`）：focused、fmt/Clippy、release + fetch 场景、PR 11 项 SUCCESS、`DEFER-SP-REL-06` 齐备。
+   - `SP-07`（PR `#937` / `3f78dada`）：focused、fmt/Clippy、PR `base.yml 41473911251` + CodeQL `41473911247` 11 项 SUCCESS 齐备。
+   - `SP-08`（PR `#1023` / `a305075b`）：focused、fmt/Clippy、release、完整矩阵、Codex ER-05 PASS、PR 11 项 SUCCESS、`DEFER-SP-REL-08` 齐备。
+5. **AC5 最终全量门状态：** 本切片（Wave AE Slice AE-6）已全部通过 `SP-09` 双后端定向语义/单元门；仓库级双后端全量 `nextest`、`cargo clippy --all-targets --all-features -- -D warnings` 及最终 PR CI 留待 Wave AE 汇总阶段（合入并行切片后）统一执行并勾选 AC5，绝不提前宣称全量通过。
+
 **Acceptance criteria:**
 
 - [x] 已冻结矩阵逐格有前后可比无插桩计时，缺失数据不包装成收益。
 
-- [ ] 语义验证覆盖 clean/dirty、rename、ignore、错误与 index 不变量。
+- [x] 语义验证覆盖 clean/dirty、rename、ignore、错误与 index 不变量。（2026-12-06 SQLite + pure-Redb 双后端实跑全绿，非零命中、0 失败）
 
-- [ ] 报告新增风险和残余热点，不将 syscall 占比等同墙钟占比。（Review 后已修计数，待最终复核）
+- [x] 报告新增风险和残余热点，不将 syscall 占比等同墙钟占比。（2026-12-06 已完成 `file-profile-v2.json` 口径与 `DEFER-SP-01..03` 最终复核）
 
 - [x] SP-04 与三个 DEFER 项分别记录 adopt/defer 决策及依据。
 
-- [ ] 最终全量门失败全部处置并重跑，未通过时不宣称本轮完成。
+- [ ] 最终全量门失败全部处置并重跑，未通过时不宣称本轮完成。（待 Wave AE 汇总阶段执行双后端全量 nextest + all-features Clippy + PR CI 后勾选）
 
 
 **Verification:**
 
 - [x] 人工核对：基线矩阵每个性能结论能追溯到相同环境/fixture/选项的前后计时与样本数。
 
-- [ ] 人工核对：SP-01/02/03/05/06/07/08 的 focused、fmt/clippy、适用全量和 C/D 证据逐项存在。
+- [x] 人工核对：SP-01/02/03/05/06/07/08 的 focused、fmt/clippy、适用全量和 C/D 证据逐项存在。（2026-12-06 逐卡复核完成）
 
 
 **Full-suite trigger:** T-2：核心轮次聚合与最终全量门

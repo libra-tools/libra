@@ -415,3 +415,12 @@ profile，而不是假设 Harness 已经内置 Libra 专用 profile。
 - 将完整 transcript 或 reasoning 永久注入每轮上下文。
 
 这条边界能保持两个项目各自的优势：Harness 保持插件化 Agent runtime，Libra 专注于 AI 原生版本控制、工程证据和可恢复的协作历史。
+
+## 12. MCP 专用表集与升级边界（plan-20261019 MC-03）
+
+`libra agent mcp` 与 DeepSeek Harness `libra agent bridge --stdio` 共用底层仓库操作管线，但持久化数据完全分表存储（Repository 角色 migration `2026120201_agent_mcp_store`）：
+
+- MCP 专用七张表：`agent_mcp_session`（`source CHECK = 'mcp'`）、`agent_mcp_operation`、`agent_mcp_checkpoint`、`agent_mcp_link`、`agent_mcp_intent`、`agent_mcp_lease`、`agent_mcp_usage`（无 event 表，MCP 不暴露 ingress）。
+- DeepSeek Harness 既有五张表 `agent_bridge_*` 的结构、索引、SQL 文本与行数据完全不变。
+- **`BridgeSource` 分表路由（plan-20261019 MC-04）：** `BridgeContext` 携带可信来源 `source: BridgeSource`（`DeepseekHarness` / `Mcp`），由 `BridgeSource::tables()` 单点返回固定表名集合；`libra agent bridge --stdio` 固定 `BridgeSource::DeepseekHarness`。MCP 上下文无 event 表（`status.get` 的 `bridge_events` 恒为 0，`event.append` 等 ingress 方法以 `LBR-AGENT-032` 拒绝），actor 绑定、provenance 与 workspace lease owner（`mcp:<bridge_session_id>`）均按上下文 `source` 派生，两个来源的主键空间与读面完全隔离、互不可见。
+- **降级屏障与升级要求：** 新版 `libra` 打开仓库后，仓库数据库 `schema_versions` 推进至 `2026120201`，旧版二进制打开该仓库会以 `UnsupportedFuture` 拒绝（报错含 `install a newer Libra binary`）。升级前请先停止正在运行的 `libra agent bridge` 进程；升级后不要回退二进制版本。

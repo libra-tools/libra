@@ -115,11 +115,18 @@ hand-edited files alone."
 
 **`-e` / `--exclude <pattern>`**
 
-Add an additional exclusion pattern (in Git ignore syntax) for this
-invocation only. Can be passed multiple times to layer patterns:
+Add an additional ignore rule (Git `EXC_CMDL` semantics, in Git ignore syntax)
+for this invocation only. Can be passed multiple times to layer rules, with
+later `!` negation patterns following Git's last-matching precedence:
+
+- Under default mode or `-x`, paths matching `-e` are excluded from removal.
+- Under `-X` (remove only ignored files), `-e` *adds* matching untracked files
+  and directories to the ignored removal set (while still preserving tracked
+  files, nested repositories under a single `-f`, and `libra layer` overlays).
 
 ```bash
 libra clean -f --exclude '*.log' --exclude 'tmp/**'
+libra clean -f -d -X -e src
 ```
 
 **Combining `-n` and `-f`**: When both flags are passed, the dry-run
@@ -241,3 +248,19 @@ the jj data model.
 | Corrupted index or untracked scan failure | `LBR-IO-001` | 128 |
 | Path resolves outside the worktree | `LBR-CONFLICT-002` | 128 |
 | File deletion failed | `LBR-IO-002` | 128 |
+
+clean prints cwd-relative paths while JSON stays repo-root-relative.
+
+clean honors core.excludesfile case-insensitively.
+
+clean skips untracked directories without -d.
+
+clean -ff removes nested repositories with -d.
+
+clean honors clean.requireForce.
+
+clean -e matches directory and basename prefixes.
+## Wave AF Notes (`GAW-06`)
+
+- **Pre-`read_dir` excluded directory pruning (`GAW-06` / `#735`)**: `clean -ffdxn -e <dir>` prunes excluded directories before invoking `read_dir` and records `directories-visited` telemetry under `GIT_TRACE2_PERF` (`TC-0558`).
+- **Nested repository removal (`TC-0552`)**: `clean -f -f -d` removes untracked nested repositories consistently on both SQLite and Redb backends.

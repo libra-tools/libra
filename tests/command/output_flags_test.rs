@@ -778,9 +778,20 @@ fn machine_switch_dirty_repo_returns_only_json_error() {
     let repo = temp.path().join("repo");
     init_repo_with_commit_via_cli(&repo);
 
+    // Create a second branch that modifies `f.txt` so switching to it with a
+    // dirty `f.txt` is genuinely refused (matching Git's two-tree carry-over).
+    assert_cli_success(&run(&["switch", "-c", "other"], &repo), "switch -c other");
+    fs::write(repo.join("f.txt"), "other-content").unwrap();
+    assert_cli_success(&run(&["add", "f.txt"], &repo), "add other");
+    assert_cli_success(
+        &run(&["commit", "-m", "other", "--no-verify"], &repo),
+        "commit other",
+    );
+    assert_cli_success(&run(&["switch", "main"], &repo), "switch main");
+
     fs::write(repo.join("f.txt"), "dirty").unwrap();
 
-    let output = run(&["--machine", "switch", "--detach", "main"], &repo);
+    let output = run(&["--machine", "switch", "--detach", "other"], &repo);
     assert_ne!(output.status.code(), Some(0));
     assert!(
         output.stdout.is_empty(),
@@ -804,9 +815,18 @@ fn quiet_switch_dirty_repo_suppresses_status_summary() {
     let repo = temp.path().join("repo");
     init_repo_with_commit_via_cli(&repo);
 
+    assert_cli_success(&run(&["switch", "-c", "other"], &repo), "switch -c other");
+    fs::write(repo.join("f.txt"), "other-content").unwrap();
+    assert_cli_success(&run(&["add", "f.txt"], &repo), "add other");
+    assert_cli_success(
+        &run(&["commit", "-m", "other", "--no-verify"], &repo),
+        "commit other",
+    );
+    assert_cli_success(&run(&["switch", "main"], &repo), "switch main");
+
     fs::write(repo.join("f.txt"), "dirty").unwrap();
 
-    let output = run(&["--quiet", "switch", "--detach", "main"], &repo);
+    let output = run(&["--quiet", "switch", "--detach", "other"], &repo);
     assert_ne!(output.status.code(), Some(0));
 
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -866,12 +886,14 @@ fn quiet_checkout_dirty_repo_suppresses_status_summary() {
     let repo = temp.path().join("repo");
     init_repo_with_commit_via_cli(&repo);
 
-    let branch = run(&["branch", "foo"], &repo);
-    assert!(
-        branch.status.success(),
-        "branch foo: {}",
-        String::from_utf8_lossy(&branch.stderr)
+    assert_cli_success(&run(&["checkout", "-b", "foo"], &repo), "checkout -b foo");
+    fs::write(repo.join("f.txt"), "foo branch").unwrap();
+    assert_cli_success(&run(&["add", "f.txt"], &repo), "add f.txt on foo");
+    assert_cli_success(
+        &run(&["commit", "-m", "foo change", "--no-verify"], &repo),
+        "commit on foo",
     );
+    assert_cli_success(&run(&["checkout", "main"], &repo), "checkout main");
 
     fs::write(repo.join("f.txt"), "dirty").unwrap();
 
@@ -886,7 +908,7 @@ fn quiet_checkout_dirty_repo_suppresses_status_summary() {
 
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("local changes would be overwritten by checkout"),
+        stderr.contains("would be overwritten by checkout"),
         "quiet checkout should preserve checkout error wording, got: {stderr}"
     );
     assert!(
@@ -901,12 +923,14 @@ fn machine_checkout_dirty_repo_returns_only_json_error() {
     let repo = temp.path().join("repo");
     init_repo_with_commit_via_cli(&repo);
 
-    let branch = run(&["branch", "foo"], &repo);
-    assert!(
-        branch.status.success(),
-        "branch foo: {}",
-        String::from_utf8_lossy(&branch.stderr)
+    assert_cli_success(&run(&["checkout", "-b", "foo"], &repo), "checkout -b foo");
+    fs::write(repo.join("f.txt"), "foo branch").unwrap();
+    assert_cli_success(&run(&["add", "f.txt"], &repo), "add f.txt on foo");
+    assert_cli_success(
+        &run(&["commit", "-m", "foo change", "--no-verify"], &repo),
+        "commit on foo",
     );
+    assert_cli_success(&run(&["checkout", "main"], &repo), "checkout main");
 
     fs::write(repo.join("f.txt"), "dirty").unwrap();
 
@@ -926,7 +950,7 @@ fn machine_checkout_dirty_repo_returns_only_json_error() {
         parsed["message"]
             .as_str()
             .unwrap_or_default()
-            .contains("local changes would be overwritten by checkout"),
+            .contains("would be overwritten by checkout"),
         "machine checkout should preserve checkout error wording, got: {parsed}"
     );
     assert!(
@@ -1621,6 +1645,765 @@ fn text_status_unborn_stderr_unchanged() {
             out.stderr.is_empty(),
             "{fragment}: {}",
             String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Issue #557 (CO-29 / CO-31): Output flag resolution boundaries around `-c`
+// ─────────────────────────────────────────────────────────────────────────────
+
+fn run_os_args(args: &[std::ffi::OsString], cwd: &Path) -> Output {
+    let home = cwd.join(".libra-test-home");
+    let config_home = home.join(".config");
+    fs::create_dir_all(&config_home).expect("create test home");
+
+    Command::new(env!("CARGO_BIN_EXE_libra"))
+        .args(args)
+        .current_dir(cwd)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("XDG_CONFIG_HOME", &config_home)
+        .env("LANG", "C")
+        .env("LC_ALL", "C")
+        .env("LIBRA_TEST", "1")
+        .output()
+        .expect("failed to execute libra binary")
+}
+
+#[test]
+fn cfg29_separate_machine_operand() {
+    let temp = tempdir().expect("tempdir");
+    init_repo_via_cli(temp.path());
+
+    let out = run(&["-c", "--machine", "status"], temp.path());
+    assert_eq!(out.status.code(), Some(129));
+    assert!(out.stdout.is_empty(), "expected empty stdout");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        serde_json::from_str::<serde_json::Value>(stderr.trim()).is_err(),
+        "`-c --machine` operand must NOT enable machine/JSON mode; stderr={stderr}"
+    );
+    assert!(
+        stderr.contains("Error-Code: LBR-CLI-002"),
+        "expected human LBR-CLI-002 error; stderr={stderr}"
+    );
+}
+
+#[test]
+fn cfg29_separate_json_operand() {
+    let temp = tempdir().expect("tempdir");
+    init_repo_via_cli(temp.path());
+
+    let out = run(&["-c", "--json", "status"], temp.path());
+    assert_eq!(out.status.code(), Some(129));
+    assert!(out.stdout.is_empty(), "expected empty stdout");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        serde_json::from_str::<serde_json::Value>(stderr.trim()).is_err(),
+        "`-c --json` operand must NOT enable JSON mode; stderr={stderr}"
+    );
+    assert!(
+        stderr.contains("Error-Code: LBR-CLI-002"),
+        "expected human LBR-CLI-002 error; stderr={stderr}"
+    );
+}
+
+#[test]
+fn cfg29_joined_operand() {
+    let temp = tempdir().expect("tempdir");
+    init_repo_via_cli(temp.path());
+
+    for args in [&["-c--machine", "status"][..], &["-c--json", "status"][..]] {
+        let out = run(args, temp.path());
+        assert_eq!(out.status.code(), Some(129), "args={args:?}");
+        assert!(out.stdout.is_empty(), "args={args:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            serde_json::from_str::<serde_json::Value>(stderr.trim()).is_err(),
+            "joined operand {args:?} must NOT enable structured mode; stderr={stderr}"
+        );
+        assert!(
+            stderr.contains("Error-Code: LBR-CLI-002"),
+            "expected human LBR-CLI-002 for {args:?}; stderr={stderr}"
+        );
+    }
+}
+
+#[test]
+fn cfg29_external_json() {
+    let temp = tempdir().expect("tempdir");
+    init_repo_via_cli(temp.path());
+
+    for args in [
+        &["-c", "--machine", "--json", "status"][..],
+        &["--json", "-c", "--machine", "status"][..],
+    ] {
+        let out = run(args, temp.path());
+        assert_eq!(out.status.code(), Some(129), "args={args:?}");
+        assert!(out.stdout.is_empty(), "args={args:?}");
+        let parsed = stderr_single_json(&out);
+        assert_eq!(parsed["ok"], false, "args={args:?}");
+        assert_eq!(parsed["error_code"], "LBR-CLI-002", "args={args:?}");
+        assert_eq!(parsed["exit_code"], 129, "args={args:?}");
+    }
+}
+
+#[test]
+fn cfg29_external_machine() {
+    let temp = tempdir().expect("tempdir");
+    init_repo_via_cli(temp.path());
+
+    for args in [
+        &["-c--json", "--machine", "status"][..],
+        &["--machine", "-c--json", "status"][..],
+    ] {
+        let out = run(args, temp.path());
+        assert_eq!(out.status.code(), Some(129), "args={args:?}");
+        assert!(out.stdout.is_empty(), "args={args:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            stderr.trim().lines().count(),
+            1,
+            "machine mode must emit single-line NDJSON for {args:?}; stderr={stderr}"
+        );
+        let parsed: serde_json::Value = serde_json::from_str(stderr.trim())
+            .unwrap_or_else(|e| panic!("expected NDJSON for {args:?}: {e}; stderr={stderr}"));
+        assert_eq!(parsed["ok"], false);
+        assert_eq!(parsed["error_code"], "LBR-CLI-002");
+        assert_eq!(parsed["exit_code"], 129);
+    }
+}
+
+#[test]
+fn cfg29_non_utf8_position() {
+    let temp = tempdir().expect("tempdir");
+    init_repo_via_cli(temp.path());
+
+    #[cfg(unix)]
+    let (sep_operand, joined_operand) = {
+        use std::os::unix::ffi::OsStringExt;
+        (
+            std::ffi::OsString::from_vec(b"core.sample=\xff".to_vec()),
+            std::ffi::OsString::from_vec(b"-ccore.sample=\xff".to_vec()),
+        )
+    };
+    #[cfg(windows)]
+    let (sep_operand, joined_operand) = {
+        use std::os::windows::ffi::OsStringExt;
+        let sep: Vec<u16> = "core.sample=".encode_utf16().chain([0xD800]).collect();
+        let joined: Vec<u16> = "-ccore.sample=".encode_utf16().chain([0xD800]).collect();
+        (
+            std::ffi::OsString::from_wide(&sep),
+            std::ffi::OsString::from_wide(&joined),
+        )
+    };
+
+    for args in [
+        vec![
+            std::ffi::OsString::from("-c"),
+            sep_operand,
+            std::ffi::OsString::from("--machine"),
+            std::ffi::OsString::from("status"),
+        ],
+        vec![
+            joined_operand,
+            std::ffi::OsString::from("--machine"),
+            std::ffi::OsString::from("status"),
+        ],
+    ] {
+        let out = run_os_args(&args, temp.path());
+        assert_eq!(
+            out.status.code(),
+            Some(129),
+            "non-UTF-8 -c + --machine must exit 129; stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.stdout.is_empty());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !stderr.contains("panicked"),
+            "must not panic on non-UTF-8 argv: {stderr}"
+        );
+        assert_eq!(
+            stderr.trim().lines().count(),
+            1,
+            "trailing --machine after non-UTF-8 operand must select NDJSON; stderr={stderr}"
+        );
+        let parsed: serde_json::Value = serde_json::from_str(stderr.trim()).unwrap_or_else(|e| {
+            panic!("non-UTF-8 operand must not swallow trailing --machine: {e}; stderr={stderr}")
+        });
+        assert_eq!(parsed["ok"], false);
+        assert_eq!(parsed["error_code"], "LBR-CLI-002");
+        assert_eq!(parsed["exit_code"], 129);
+    }
+}
+
+#[test]
+fn cfg29_local_c() {
+    let temp = tempdir().expect("tempdir");
+    init_repo_with_commit_via_cli(temp.path());
+
+    // Subcommand local `-c` (e.g. `grep -c`) must NOT swallow a following `--json` / `--machine`.
+    let json_out = run(&["grep", "-c", "--json", "--bogus-flag-557"], temp.path());
+    assert_eq!(json_out.status.code(), Some(129));
+    assert!(json_out.stdout.is_empty());
+    let parsed_json = stderr_single_json(&json_out);
+    assert_eq!(parsed_json["ok"], false);
+    assert_eq!(parsed_json["error_code"], "LBR-CLI-002");
+
+    let machine_out = run(
+        &[
+            "-c",
+            "core.sample=1",
+            "grep",
+            "-c",
+            "--machine",
+            "--bogus-flag-557",
+        ],
+        temp.path(),
+    );
+    assert_eq!(machine_out.status.code(), Some(129));
+    assert!(machine_out.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&machine_out.stderr);
+    assert_eq!(
+        stderr.trim().lines().count(),
+        1,
+        "local grep -c must not swallow --machine; stderr={stderr}"
+    );
+    let parsed_machine: serde_json::Value = serde_json::from_str(stderr.trim())
+        .unwrap_or_else(|e| panic!("expected NDJSON error: {e}; stderr={stderr}"));
+    assert_eq!(parsed_machine["ok"], false);
+    assert_eq!(parsed_machine["error_code"], "LBR-CLI-002");
+}
+
+#[test]
+fn cfg31_ui_bad_operand() {
+    let temp = tempdir().expect("tempdir");
+    // `run` uses `env_clear()`, so DISPLAY and WAYLAND_DISPLAY are absent.
+    let out = run(&["-c", "--machine", "ui"], temp.path());
+    assert_eq!(out.status.code(), Some(129));
+    assert!(out.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        serde_json::from_str::<serde_json::Value>(stderr.trim()).is_err(),
+        "`-c --machine ui` must NOT select machine mode; stderr={stderr}"
+    );
+    assert!(
+        stderr.contains("Error-Code: LBR-CLI-002"),
+        "expected human LBR-CLI-002 rejection; stderr={stderr}"
+    );
+    assert!(
+        !stderr.contains("LBR-UNSUPPORTED-001"),
+        "must reject before GUI launch branch; stderr={stderr}"
+    );
+}
+
+#[test]
+fn cfg31_ui_json() {
+    let temp = tempdir().expect("tempdir");
+    const SENTINEL: &str = "UI_JSON_SENTINEL_31";
+    let override_arg = format!("user.name={SENTINEL}");
+
+    for args in [
+        &["--json", "-c", override_arg.as_str(), "ui"][..],
+        &["-c", override_arg.as_str(), "--json", "ui"][..],
+        &["-c", override_arg.as_str(), "ui", "--json"][..],
+    ] {
+        let out = run(args, temp.path());
+        assert_eq!(out.status.code(), Some(129), "args={args:?}");
+        assert!(out.stdout.is_empty(), "args={args:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !stderr.contains(SENTINEL),
+            "JSON UI rejection must not echo value for {args:?}: {stderr}"
+        );
+        let parsed = stderr_single_json(&out);
+        assert_eq!(parsed["ok"], false, "args={args:?}");
+        assert_eq!(parsed["error_code"], "LBR-CLI-002", "args={args:?}");
+        assert_eq!(parsed["exit_code"], 129, "args={args:?}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Issue #557 Phase 2/Final (CO-15): JSON, machine, warning, tracing redaction
+// ---------------------------------------------------------------------------
+
+#[test]
+fn cfg15_json_protected() {
+    const SENTINEL: &str = "CFG15_JSON_SECRET_4b8e2c";
+    let temp = tempdir().expect("tempdir");
+    init_repo_with_commit_via_cli(temp.path());
+
+    for key in ["auth.token.github", "user.password", "vault.roottoken_enc"] {
+        let ov = format!("{key}={SENTINEL}");
+        for args in [
+            vec!["--json", "-c", ov.as_str(), "status"],
+            vec!["-c", ov.as_str(), "--json", "status"],
+        ] {
+            let out = run(&args, temp.path());
+            assert_eq!(out.status.code(), Some(129), "args={args:?}");
+            assert!(out.stdout.is_empty(), "JSON error must not write stdout");
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                !stderr.contains(SENTINEL),
+                "JSON error must never contain protected value; stderr={stderr}"
+            );
+            let parsed = stderr_single_json(&out);
+            assert_eq!(parsed["ok"], false, "args={args:?}");
+            assert_eq!(parsed["error_code"], "LBR-CLI-002", "args={args:?}");
+            assert_eq!(parsed["exit_code"], 129, "args={args:?}");
+        }
+    }
+}
+
+#[test]
+fn cfg15_machine_protected() {
+    const SENTINEL: &str = "CFG15_MACHINE_SECRET_6a1f9e";
+    let temp = tempdir().expect("tempdir");
+    init_repo_with_commit_via_cli(temp.path());
+
+    for key in ["auth.token.github", "user.password", "vault.gpg.seckey_enc"] {
+        let ov = format!("{key}={SENTINEL}");
+        for args in [
+            vec!["--machine", "-c", ov.as_str(), "status"],
+            vec!["-c", ov.as_str(), "--machine", "status"],
+        ] {
+            let out = run(&args, temp.path());
+            assert_eq!(out.status.code(), Some(129), "args={args:?}");
+            assert!(out.stdout.is_empty(), "machine error must not write stdout");
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                !stderr.contains(SENTINEL),
+                "machine error must never contain protected value; stderr={stderr}"
+            );
+            assert_eq!(
+                stderr.trim().lines().count(),
+                1,
+                "machine mode must emit single-line NDJSON; stderr={stderr}"
+            );
+            let parsed: serde_json::Value = serde_json::from_str(stderr.trim())
+                .unwrap_or_else(|e| panic!("invalid NDJSON: {e}; stderr={stderr}"));
+            assert_eq!(parsed["ok"], false, "args={args:?}");
+            assert_eq!(parsed["error_code"], "LBR-CLI-002", "args={args:?}");
+            assert_eq!(parsed["exit_code"], 129, "args={args:?}");
+        }
+    }
+}
+
+#[test]
+fn cfg15_warning_protected() {
+    const SENTINEL: &str = "CFG15_WARNING_SECRET_7e3c5a";
+    let temp = tempdir().expect("tempdir");
+    init_repo_with_commit_via_cli(temp.path());
+
+    let home = temp.path().join(".libra-test-home");
+    let config_home = home.join(".config");
+    std::fs::create_dir_all(&config_home).expect("mkdir config");
+
+    let ov = format!("auth.token.github={SENTINEL}");
+    for extra_flags in [
+        vec!["--exit-code-on-warning", "-c", ov.as_str(), "status"],
+        vec![
+            "--json",
+            "--exit-code-on-warning",
+            "-c",
+            ov.as_str(),
+            "status",
+        ],
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_libra"))
+            .args(&extra_flags)
+            .current_dir(temp.path())
+            .env_clear()
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env("XDG_CONFIG_HOME", &config_home)
+            .env("LIBRA_CONFIG_GLOBAL_DB", home.join(".libra/config.db"))
+            .env(
+                "LIBRA_CONFIG_SYSTEM_DB",
+                home.join(".libra/system-config.db"),
+            )
+            .env("LIBRA_TEST", "1")
+            // Trigger warning-producing env vars to verify early protected rejection
+            // happens before warnings and never leaks the protected value into warnings.
+            .env("GIT_LITERAL_PATHSPECS", "bogus-warning-trigger")
+            .env("LIBRA_TEST_PREFLIGHT_WARNING", "preflight-warning-probe")
+            .output()
+            .expect("spawn libra");
+        assert_eq!(out.status.code(), Some(129), "args={extra_flags:?}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !stdout.contains(SENTINEL) && !stderr.contains(SENTINEL),
+            "warnings/output must never contain protected value; stdout={stdout}, stderr={stderr}"
+        );
+        assert!(
+            !stderr.contains("preflight-warning-probe")
+                && !stderr.contains("GIT_LITERAL_PATHSPECS"),
+            "protected rejection must exit before runtime/preflight warnings run; stderr={stderr}"
+        );
+    }
+}
+
+#[test]
+fn cfg15_tracing_protected() {
+    const SENTINEL: &str = "CFG15_TRACING_SECRET_8d2b4f";
+    let temp = tempdir().expect("tempdir");
+    init_repo_with_commit_via_cli(temp.path());
+
+    let home = temp.path().join(".libra-test-home");
+    let config_home = home.join(".config");
+    std::fs::create_dir_all(&config_home).expect("mkdir config");
+    let log_file = temp.path().join("cfg15-trace.log");
+
+    let ov = format!("user.password={SENTINEL}");
+    // 1. Human mode with LIBRA_LOG=trace writing to both stderr and file sink.
+    let out_file = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .args(["-c", ov.as_str(), "status"])
+        .current_dir(temp.path())
+        .env_clear()
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("XDG_CONFIG_HOME", &config_home)
+        .env("LIBRA_CONFIG_GLOBAL_DB", home.join(".libra/config.db"))
+        .env(
+            "LIBRA_CONFIG_SYSTEM_DB",
+            home.join(".libra/system-config.db"),
+        )
+        .env("LIBRA_TEST", "1")
+        .env("LIBRA_LOG", "trace")
+        .env("LIBRA_LOG_FILE", &log_file)
+        .output()
+        .expect("spawn libra with trace log file");
+    assert_eq!(out_file.status.code(), Some(129));
+    let stdout1 = String::from_utf8_lossy(&out_file.stdout);
+    let stderr1 = String::from_utf8_lossy(&out_file.stderr);
+    let file_log = std::fs::read_to_string(&log_file).unwrap_or_default();
+    assert!(
+        !stdout1.contains(SENTINEL) && !stderr1.contains(SENTINEL) && !file_log.contains(SENTINEL),
+        "tracing log file and stdio must never contain protected value; stderr={stderr1}; log={file_log}"
+    );
+
+    // 2. Human mode with LIBRA_LOG=trace directly on stderr (no file sink).
+    let out_stderr = Command::new(env!("CARGO_BIN_EXE_libra"))
+        .args(["-c", &format!("auth.token.gh={SENTINEL}"), "status"])
+        .current_dir(temp.path())
+        .env_clear()
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("XDG_CONFIG_HOME", &config_home)
+        .env("LIBRA_CONFIG_GLOBAL_DB", home.join(".libra/config.db"))
+        .env(
+            "LIBRA_CONFIG_SYSTEM_DB",
+            home.join(".libra/system-config.db"),
+        )
+        .env("LIBRA_TEST", "1")
+        .env("LIBRA_LOG", "trace")
+        .output()
+        .expect("spawn libra with stderr trace");
+    assert_eq!(out_stderr.status.code(), Some(129));
+    let stdout2 = String::from_utf8_lossy(&out_stderr.stdout);
+    let stderr2 = String::from_utf8_lossy(&out_stderr.stderr);
+    assert!(
+        !stdout2.contains(SENTINEL) && !stderr2.contains(SENTINEL),
+        "stderr tracing must never contain protected value; stderr={stderr2}"
+    );
+}
+
+/// GIC-06 (#663 AC1 & AC2): `LIBRA_TRACE` / `GIT_TRACE` emit shell-quoted
+/// built-in command arguments, redact sensitive tokens/credentials/vault keys,
+/// refuse symlink trace targets safely, emit `trace: run_command:` on child
+/// process launches, and inherit cleanly into spawned Libra subprocesses.
+#[test]
+fn gic06_trace_builtin_args_redaction_safe_sink_and_child_inheritance() {
+    let root = tempdir().expect("tempdir");
+    let repo = root.path().join("repo");
+    init_repo_with_commit_via_cli(&repo);
+
+    // 1. Built-in command args + Git-compatible shell quoting (spaces & single quotes).
+    let spaced_file = "a b.txt";
+    fs::write(repo.join(spaced_file), "spaced\n").expect("write spaced file");
+    let l1 = run_with_env(
+        &["status", "--short", "--", spaced_file],
+        &repo,
+        "LIBRA_TRACE",
+        "1",
+    );
+    assert_cli_success(&l1, "LIBRA_TRACE=1 status with spaced arg");
+    let l1_stderr = String::from_utf8_lossy(&l1.stderr);
+    assert!(
+        l1_stderr.contains("trace: built-in: libra status --short -- 'a b.txt'"),
+        "expected shell-quoted built-in args, got:\n{l1_stderr}"
+    );
+
+    let l2 = run_with_env(&["status", "--short"], &repo, "LIBRA_TRACE", "2");
+    assert_cli_success(&l2, "LIBRA_TRACE=2 status");
+    let l2_stderr = String::from_utf8_lossy(&l2.stderr);
+    let ts_re = regex::Regex::new(
+        r"(?m)^trace: built-in: [0-9]{4}-[0-9]{2}-[0-9]{2}T\S+ libra status --short$",
+    )
+    .expect("valid regex");
+    assert!(
+        ts_re.is_match(&l2_stderr),
+        "expected timestamped built-in args, got:\n{l2_stderr}"
+    );
+
+    // 2. Credential / token / vault secret redaction across CLI invocations.
+    let trace_dir = tempdir().expect("trace dir");
+    let redact_file = trace_dir.path().join("redact.trace");
+    let redact_str = redact_file.to_str().expect("utf-8 redact path");
+
+    let cfg_vault = run_with_env(
+        &["config", "vault.token", "SUPERSECRET_VAULT_99"],
+        &repo,
+        "LIBRA_TRACE",
+        redact_str,
+    );
+    assert_cli_success(&cfg_vault, "config vault.token");
+
+    let cfg_header = run_with_env(
+        &[
+            "config",
+            "http.extraHeader",
+            "Authorization: Bearer SUPERSECRET_BEARER_88",
+        ],
+        &repo,
+        "LIBRA_TRACE",
+        redact_str,
+    );
+    assert_cli_success(&cfg_header, "config http.extraHeader");
+
+    let remote_add = run_with_env(
+        &[
+            "remote",
+            "add",
+            "sec",
+            "https://alice:SUPERSECRET_URL_77@example.com/org/repo.git",
+        ],
+        &repo,
+        "LIBRA_TRACE",
+        redact_str,
+    );
+    assert_cli_success(&remote_add, "remote add with credentialed url");
+
+    let redact_body = fs::read_to_string(&redact_file).expect("read redact trace");
+    assert!(
+        redact_body.contains("trace: built-in: libra config vault.token"),
+        "missing config vault.token trace:\n{redact_body}"
+    );
+    assert!(
+        redact_body
+            .contains("trace: built-in: libra remote add sec https://example.com/org/repo.git"),
+        "missing redacted remote url trace:\n{redact_body}"
+    );
+    for secret in [
+        "SUPERSECRET_VAULT_99",
+        "SUPERSECRET_BEARER_88",
+        "SUPERSECRET_URL_77",
+    ] {
+        assert!(
+            !redact_body.contains(secret),
+            "trace log leaked secret {secret}:\n{redact_body}"
+        );
+    }
+
+    // 3. Safe sink path handling: symlink target must be refused without clobbering.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let victim = trace_dir.path().join("victim.txt");
+        fs::write(&victim, "keep-intact\n").expect("write victim");
+        let symlink_sink = trace_dir.path().join("evil-trace.out");
+        symlink(&victim, &symlink_sink).expect("create symlink");
+        let sym_out = run_with_env(
+            &["status", "--short"],
+            &repo,
+            "LIBRA_TRACE",
+            symlink_sink.to_str().expect("utf-8 symlink"),
+        );
+        assert_cli_success(
+            &sym_out,
+            "status with symlink trace target must still exit 0",
+        );
+        let sym_stderr = String::from_utf8_lossy(&sym_out.stderr);
+        assert!(
+            sym_stderr.contains("warning: LIBRA_TRACE disabled: cannot open trace target"),
+            "expected warning on symlink trace target, got:\n{sym_stderr}"
+        );
+        assert_eq!(
+            fs::read_to_string(&victim).expect("read victim"),
+            "keep-intact\n",
+            "symlink trace sink must never modify target file"
+        );
+    }
+
+    // 4. `trace: run_command:` + child process inheritance (`DEFER-I663-02` / `DEFER-I663-05`):
+    // Post-commit auto-maintenance spawns `libra maintenance run --auto --no-detach`
+    // through `trace2::run_traced_git_child`.
+    for (env_var, file_name) in [
+        ("LIBRA_TRACE", "child-libra.trace"),
+        ("GIT_TRACE", "child-git.trace"),
+    ] {
+        let child_trace = trace_dir.path().join(file_name);
+        let child_trace_str = child_trace.to_str().expect("utf-8 child trace");
+        let commit_out = run_with_env(
+            &[
+                "-c",
+                "maintenance.auto=true",
+                "-c",
+                "gc.auto=1",
+                "-c",
+                "maintenance.autoDetach=false",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "trigger auto maintenance",
+                "--no-verify",
+            ],
+            &repo,
+            env_var,
+            child_trace_str,
+        );
+        assert_cli_success(&commit_out, &format!("commit with {env_var} child trace"));
+        let content = fs::read_to_string(&child_trace).expect("read child trace");
+        assert!(
+            content
+                .lines()
+                .any(|l| l.starts_with("trace: built-in: libra commit ")),
+            "expected parent built-in commit trace under {env_var}, got:\n{content}"
+        );
+        assert!(
+            content
+                .lines()
+                .any(|l| l.starts_with("trace: run_command: git maintenance run --auto")),
+            "expected run_command trace for child maintenance spawn under {env_var}, got:\n{content}"
+        );
+        assert!(
+            content
+                .lines()
+                .any(|l| l.starts_with("trace: built-in: libra maintenance run --auto")),
+            "expected child libra process to inherit {env_var} and emit built-in trace, got:\n{content}"
+        );
+    }
+}
+
+/// Wave AH R1 regression: `!<shell>` alias tracing must redact secrets embedded
+/// inside the alias body (headers, flags, env assignments, URL credentials &
+/// query tokens) and forwarded extra args across both `LIBRA_TRACE` and
+/// `GIT_TRACE`, while tightening any pre-existing permissive trace sink file
+/// to mode `0o600`.
+#[test]
+fn gic06_shell_alias_trace_redacts_body_secrets_and_enforces_0600_on_existing_sink() {
+    let root = tempdir().expect("tempdir");
+    let repo = root.path().join("repo");
+    init_repo_with_commit_via_cli(&repo);
+
+    let alias_body = "!true -H 'Authorization: Bearer SECRET_BEARER' --token SECRET_TOK \
+         API_KEY=SECRET_ENV https://u:URL_PASS@example.com/r.git?token=Q_TOK";
+    let seed = run(
+        &["config", "--local", "alias.secretprobe", alias_body],
+        &repo,
+    );
+    assert_cli_success(&seed, "configure shell alias with embedded secrets");
+
+    let trace_dir = tempdir().expect("trace dir");
+    for (env_var, file_name) in [
+        ("LIBRA_TRACE", "shell-alias-libra.trace"),
+        ("GIT_TRACE", "shell-alias-git.trace"),
+    ] {
+        let trace_file = trace_dir.path().join(file_name);
+        // Pre-create with permissive 0o644 permissions to verify fchmod hardening.
+        fs::write(&trace_file, "").expect("pre-create trace file");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&trace_file, fs::Permissions::from_mode(0o644))
+                .expect("set initial 0o644 mode");
+        }
+
+        let trace_str = trace_file.to_str().expect("utf-8 trace path");
+        let out = run_with_env(
+            &["secretprobe", "--password", "EXTRA_PASS_42", "ok-arg"],
+            &repo,
+            env_var,
+            trace_str,
+        );
+        assert_cli_success(&out, &format!("run shell alias under {env_var}"));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&trace_file)
+                .expect("stat trace file")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(
+                mode, 0o600,
+                "{env_var} must tighten pre-existing 0o644 trace file to 0o600, got {mode:o}"
+            );
+        }
+
+        let trace_content = fs::read_to_string(&trace_file).expect("read shell alias trace");
+        let stderr_text = String::from_utf8_lossy(&out.stderr);
+        let stdout_text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            trace_content
+                .lines()
+                .any(|line| line.starts_with("trace: run_command:")),
+            "expected run_command trace line under {env_var}, got:\n{trace_content}"
+        );
+        assert!(
+            trace_content.contains("ok-arg"),
+            "expected benign forwarded arg in trace under {env_var}, got:\n{trace_content}"
+        );
+        for secret in [
+            "SECRET_BEARER",
+            "SECRET_TOK",
+            "SECRET_ENV",
+            "URL_PASS",
+            "Q_TOK",
+            "EXTRA_PASS_42",
+        ] {
+            assert!(
+                !trace_content.contains(secret)
+                    && !stderr_text.contains(secret)
+                    && !stdout_text.contains(secret),
+                "{env_var} leaked secret {secret:?}:\ntrace={trace_content}\nstderr={stderr_text}"
+            );
+        }
+    }
+
+    // Also verify inline `-c alias.inlineprobe=!...` never leaks secrets to LIBRA_TRACE=1 stderr.
+    let inline_spec = format!("alias.inlineprobe={alias_body}");
+    let inline_out = run_with_env(
+        &["-c", &inline_spec, "inlineprobe", "--token", "INLINE_EXTRA"],
+        &repo,
+        "LIBRA_TRACE",
+        "1",
+    );
+    assert_cli_success(&inline_out, "run inline -c shell alias under LIBRA_TRACE=1");
+    let inline_stderr = String::from_utf8_lossy(&inline_out.stderr);
+    assert!(
+        inline_stderr
+            .lines()
+            .any(|line| line.starts_with("trace: run_command:")),
+        "expected run_command trace on stderr, got:\n{inline_stderr}"
+    );
+    for secret in [
+        "SECRET_BEARER",
+        "SECRET_TOK",
+        "SECRET_ENV",
+        "URL_PASS",
+        "Q_TOK",
+        "INLINE_EXTRA",
+    ] {
+        assert!(
+            !inline_stderr.contains(secret),
+            "LIBRA_TRACE=1 leaked inline shell alias secret {secret:?}:\n{inline_stderr}"
         );
     }
 }

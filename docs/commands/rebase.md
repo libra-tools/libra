@@ -8,7 +8,7 @@ Reapply commits on top of another base tip.
 
 ```
 libra rebase <upstream>
-libra rebase [--merge | -m] [--signoff | -s] [--autosquash | --no-autosquash] [--reapply-cherry-picks] [--autostash] [-x <cmd>] [--update-refs] [--fork-point] [--rerere-autoupdate | --no-rerere-autoupdate] [--keep-empty | --no-keep-empty] [--empty=<mode>] <upstream>
+libra rebase [-f | --force-rebase] [--merge | -m] [--signoff | -s] [--autosquash | --no-autosquash] [--reapply-cherry-picks] [--autostash] [-x <cmd>] [--update-refs] [--fork-point] [--rerere-autoupdate | --no-rerere-autoupdate] [--keep-empty | --no-keep-empty] [--empty=<mode>] <upstream>
 libra rebase --onto <newbase> <upstream> [<branch>]
 libra rebase --root [--onto <newbase>] [<branch>]
 libra rebase --continue
@@ -34,7 +34,9 @@ With `--autosquash`, commits whose subject starts with `fixup!`, `squash!`, or `
 
 `libra rebase -i` generates a Git-shaped todo, runs the sequence editor, and replays the resulting commands. `--edit-todo` rewrites remaining commands of an in-progress interactive rebase. `-i` also honors `rebase.autosquash` unless `--no-autosquash` wins. `-i --update-refs` is a usage error.
 
-`--merge` / `-m` select the merge backend. Libra's rebase *always* replays with the merge backend, so both spellings are accepted no-ops. `--apply` (Git's apply backend) is recognised but refused with `LBR-UNSUPPORTED-001`, naming the missing backend instead of reporting an unknown option. `-x` is the short spelling of `--exec`. `--signoff` / `-s` appends one `Signed-off-by:` trailer (from `user.name` / `user.email`) to every replayed commit; it is idempotent and is persisted in the rebase state so `--continue` keeps signing the remaining commits.
+`--merge` / `-m` select the merge backend. Libra's rebase *always* replays with the merge backend, so both spellings are accepted no-ops. `--apply` (Git's apply backend) is recognised but refused with `LBR-UNSUPPORTED-001`, naming the missing backend instead of reporting an unknown option. `-x` is the short spelling of `--exec`. `--signoff` / `-s` appends one `Signed-off-by:` trailer (from `user.name` / `user.email`) to every replayed commit before signing; it is idempotent and is persisted in the rebase state so `--continue` keeps adding signoffs to the remaining commits.
+
+Replayed commits — across all 8 replay actions (`pick`, `reword`, `edit`, `fixup`, `squash`, `amend`, `fixup -C`, `fixup -c`) as well as post-replay rewrites (`--signoff`, interactive message editing in `reword`/`fixup -c`/`squash`, and `edit` `--continue` staged amendments) — strip any stale `gpgsig` header, apply message/tree rewrites first, and then sign through a single signing exit following `libra commit` precedence (`commit.gpgSign` > explicit `vault.signing=true` > unsigned). Both OpenPGP vault signing (`gpg.format=openpgp`, default) and SSH signing (`gpg.format=ssh` with `user.signingkey` and optional `gpg.ssh.program`, defaulting to `ssh-keygen`) are supported. If signing fails during a replay step, no commit object is written and no branch/tag refs move: Libra materializes that step's merged tree into the index and working tree, saves `stopped_sha`, and stops with `LBR-AUTH-001` (exit 128) — identical to a conflict stop. Re-running `libra rebase --continue` while signing still fails preserves the stop state without consuming the todo; once signing is fixed or disabled, `libra rebase --continue` signs and commits the staged patch without losing changes, or `libra rebase --abort` cleanly restores the pre-rebase branch, index, and working tree.
 
 `--autostash` preserves tracked index and worktree changes in a held stash object before replay and restores the staged index and unstaged worktree layers separately after success or abort. `--exec <cmd>` runs each repeatable command after every replayed commit through Libra's required workspace-write, network-denied sandbox; a failure stops the sequence and `--continue` retries the failed command. `--skip` after an exec failure keeps the already replayed commit and skips the remaining commands for that commit. `--update-refs` atomically retargets other local branches in the rewritten range, except branches checked out in any worktree. `--fork-point` uses the upstream reflog to recover the most specific old upstream tip that remains an ancestor of `HEAD`, then falls back to the ordinary merge base.
 
@@ -48,13 +50,14 @@ Worktree materialization is mode-aware (plan issues/470 FM-02): files are create
 
 ## Options
 
-When `core.sparseCheckout=true` this command fails closed with `LBR-UNSUPPORTED-001`: it would rewrite the working tree (or the index/stash) around the whole tree instead of the sparse view (sparse cone materialisation is not implemented yet).
+When `core.sparseCheckout=true` this command fails closed with `LBR-UNSUPPORTED-001`: sparse-aware rewriting is not implemented for `rebase` yet (use `sparse-checkout disable` first or run in a full checkout).
 
 | Option | Long | Description |
 |--------|------|-------------|
 | `<upstream>` | | The upstream branch or commit to rebase onto. Required unless `--continue`, `--abort`, `--skip`, or `--root` is specified. Can be a branch name, commit hash, or any Git reference. |
 | | `--onto <newbase>` | Replay the `<upstream>..HEAD` range onto `<newbase>` instead of onto `<upstream>`. With `--root`, replay the full history onto `<newbase>`. |
 | | `--root` | Replay every commit from the root commit. The optional positional is `<branch>`, not `<upstream>`. |
+| `-f` | `--force-rebase` | Individually replay all commits even if the current branch is already a descendant of `<upstream>` (bypasses the already-up-to-date shortcut, so commits are rewritten with a fresh committer timestamp and re-signed according to `commit.gpgSign` / `vault.signing`). |
 | | `--continue` | Continue the rebase after resolving conflicts. Mutually exclusive with `--abort`, `--skip`, and `<upstream>`. |
 | | `--abort` | Abort the current rebase and restore the original branch to its pre-rebase state. Mutually exclusive with `--continue`, `--skip`, and `<upstream>`. |
 | | `--skip` | Skip the current conflicting commit, or skip the remaining commands after an exec failure while keeping the replayed commit. Mutually exclusive with `--continue`, `--abort`, and `<upstream>`. |
@@ -71,6 +74,10 @@ When `core.sparseCheckout=true` this command fails closed with `LBR-UNSUPPORTED-
 | | `--keep-empty` | Keep commits that begin empty (already empty before replay) rather than dropping them. Accepted no-op for Git parity: Libra's rebase already keeps empty commits by default. Toggle pair with `--no-keep-empty`; the last one wins. |
 | | `--no-keep-empty` | Drop commits that begin empty (their tree equals their parent's — they introduce no change) instead of replaying them. Toggle pair with `--keep-empty`. (This controls commits that *begin* empty; `--empty=<mode>` controls commits that *become* empty after replay.) |
 | | `--empty=<mode>` | How to handle a commit that *becomes* empty after replay (its change is already on the new base): `drop` skips it (HEAD does not advance; a `dropping <sha> <subject> -- patch contents already upstream` notice is printed), `keep` records the empty commit. Omitted, Libra **keeps** it — an intentional divergence from Git, which drops by default; pass `--empty=drop` for Git's behavior. The mode survives a conflict into `--continue`/`--skip`. Git's `stop`/`ask` (halt for you to decide) are not supported (Libra's non-interactive rebase has no halt-on-empty resume flow); they and any unknown value are usage errors (`LBR-CLI-002`, exit 129). |
+| `-r` | `--rebase-merges[=<mode>]` | Preserve merge commit topology during replay (`no-rebase-cousins` by default, or `rebase-cousins`), generating `label`/`reset`/`merge` todo instructions (`SAA-08`). |
+| `-s` | `--strategy=<strategy>` | Select the merge strategy (`ort` or `recursive`) used during rebase replay (`SAA-08`). |
+| `-X` | `--strategy-option=<option>` | Pass a strategy-specific option (`ours` or `theirs`) through to the merge engine; repeatable, last wins (`SAA-08`). |
+| | `--show-current-patch` | Display the current commit/patch (`REBASE_HEAD`) of a paused rebase (`SAA-08`). |
 
 ### Interactive todo commands
 
@@ -398,7 +405,7 @@ object is written. `--signoff` is independent of signing.
 
 `libra rebase -i` generates a Git-shaped `git-rebase-todo`, opens the sequence editor (`GIT_SEQUENCE_EDITOR` → `sequence.editor` → the ordinary editor chain), and replays `pick`/`reword`/`edit`/`squash`/`fixup [-C|-c]`/`exec`/`break`/`drop`. `--edit-todo` rewrites only the remaining commands of an in-progress interactive rebase.
 
-`-i` combines with `--autosquash` (and `rebase.autosquash=true`), `--root`, `--exec` (each generated pick is followed by `exec <cmd>`), and `--autostash`. `-i --update-refs` is a usage error (129). `--rebase-merges` remains declined (`LBR-UNSUPPORTED-001`, D16 / DEFER-02).
+`-i` combines with `--autosquash` (and `rebase.autosquash=true`), `--root`, `--exec` (each generated pick is followed by `exec <cmd>`), `--autostash`, and `-r`/`--rebase-merges` (`SAA-08`, including `label`/`reset`/`merge` todo commands and full `DEFER-SA-08` signing-stop recovery). `-i --update-refs` remains a usage error (129, D16 / DEFER-02).
 
 ### Using `--onto`
 
@@ -466,7 +473,7 @@ Libra provides a middle ground: a linear rebase with conflict-stop semantics (fa
 | Fork point | Supported with upstream-reflog selection and merge-base fallback | `--fork-point` / `--no-fork-point` | N/A |
 | Rerere autoupdate | Both flags override replay staging (last wins); omit to inherit `rerere.autoUpdate` | `--rerere-autoupdate` / `--no-rerere-autoupdate` | Choice persists across `--continue` |
 | Reapply cherry-picks | Supported; Libra replays by default | `--reapply-cherry-picks` | N/A |
-| Rebase merges | Not supported | `--rebase-merges` | Default behavior |
+| Rebase merges | `-r` / `--rebase-merges[=rebase-cousins\|no-rebase-cousins]` (`SAA-08`) | `--rebase-merges` | Default behavior |
 | Keep empty | `--keep-empty` (no-op; already keeps empty) / `--no-keep-empty` (drop start-empty commits) | `--keep-empty` / `--no-keep-empty` | Default keeps empty |
 | Empty mode | `--empty=<drop\|keep>` (become-empty; default **keep**) | `--empty=<drop\|keep\|stop>` (default drop) | N/A |
 | Force rebase | Not supported | `--force-rebase` | N/A |
@@ -507,3 +514,17 @@ predecessor edge; no Change ID header is injected into the Git commit.
 ## Issue #477 notes
 
 remaining unsupported interactive options fail with `LBR-UNSUPPORTED-001`
+
+
+## Symmetric `--onto <rev>...` Context (Wave AC `CSR2-10`)
+
+- `rebase [-i] --onto <rev>... [<upstream>] [<branch>]` resolves the symmetric three-dot merge base in `<branch>` context (when `<branch>` is provided) and fails closed with `"need exactly one merge base"` when zero or multiple merge bases exist.
+
+## Wave AG Notes (`GIC-07`, `LSD-27`)
+
+- Executes the `post-checkout` hook on rebase checkout transitions (`TC-0421`, `TC-0422`; `GIC-07` / `#686`).
+- Honors `GIT_REFLOG_ACTION` across SQLite and Redb reflog writers, emits Git-exact rebase `%gs` reflog messages, and supports `--apply` compatibility mode (`LSD-27` / `#1040`).
+
+## Wave AH Notes (`CSN-04`)
+
+- **Non-UTF-8 `i18n.commitEncoding` / `i18n.logOutputEncoding` preservation (`#762`)**: preserves commit `encoding <charset>` headers and raw non-UTF-8 messages across `rebase`, conflict stops, `COMMIT_EDITMSG`, and `rebase --continue` (`t3434` / `TC-2333`).

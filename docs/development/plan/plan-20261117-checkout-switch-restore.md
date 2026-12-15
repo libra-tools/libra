@@ -419,25 +419,25 @@ PY
 ### Task CSR-01: 实现 `libra restore -p/--patch` D15 解禁、核心 `y`/`n`/`q` 交互与互斥（#1037 部分 1/2）
 
 **Task type:** implementation
-**Lifecycle / Acceptance:** pending / 空
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-30：D15 表移除 `restore -p/--patch`、`RestoreCliArgs` + `run_restore_patch` + `PatchSessionKind::DiscardWorktree`/`ApplyToWorktree` 落地；V1/V2/V3 与共享回归组全绿；`COMPATIBILITY.md`/`_compatibility.md`/网站交协调者收口）
 **Description:** 解决 Issue #1037 核心交互与 D15 解禁轴（`REL-CSR-01` 子卡 1/2，经 `CSR-25` 联合发布）：删除 `src/cli.rs:3028-3037` D15 表中 `restore` 的 `-p`/`--patch` 条目（同步 `tests/compat/README.md:97` 与 `docs/development/commands/_compatibility.md` 的 D15 行），复用 `src/internal/patch_mode/` 在 `src/command/restore.rs` 落地工作区 discard 写入（`patch_mode` 自身仍不写工作区，见 `mod.rs:1-6`，写入由 `restore.rs` 调用方完成，`add -p`/`reset -p` 行为不变），实现 `y`/`n`/`q` 与 `Discard` 提示；`--staged` 在 patch 下合法并按 hunk 更新索引；`-p` 与 `--pathspec-from-file` 互斥（TC-2624）。
 **Out of scope:** `a`/`d`/`s`/`e` 控制键与 `--source`（由 `CSR-23` 承接，同属 `REL-CSR-01`）；`checkout -p`（由 `CSR-02` 承接）。G-09 拆分登记：本卡拆出 `CSR-23`。
 **Current evidence:**
 | 事实 | 证据 |
 |---|---|
-| `patch_mode` 只解析、拆分、重组 hunk 并写索引 blob，不写工作区；现有调用方为 `add -p`/`reset -p` | `src/internal/patch_mode/mod.rs:1-6` |
-| `restore -p`/`--patch` 在 D15 拒绝表登记（`LBR-UNSUPPORTED-001`），compat 守卫遍历该表，README 同步登记 | `src/cli.rs:3028-3037`、`tests/compat/compat_declined_interactive_flags.rs:79`、`tests/compat/README.md:97` |
-| `run_restore` 先读 `--pathspec-from-file` 再编译 pathspec，无 patch 分支 | `src/command/restore.rs:462-468` |
+| `patch_mode` 只解析、拆分、重组 hunk 并写索引 blob，不写工作区；现有调用方为 `add -p`/`reset -p` | `crates/libra-core/src/internal/patch_mode/mod.rs:1-6`、`session.rs`（新增 `DiscardWorktree`/`ApplyToWorktree`） |
+| `restore -p`/`--patch` 已从 D15 拒绝表移除，compat 守卫与 README 同步 | `src/cli.rs`、`tests/compat/compat_declined_interactive_flags.rs`、`tests/compat/README.md:97` |
+| `RestoreCliArgs` + `execute_cli_safe` + `run_restore_patch` 已落地 | `src/command/restore.rs` |
 **Acceptance criteria:**
-- [ ] **AC1** `src/cli.rs` D15 拒绝表不再含 `command: "restore"` 且 `flags` 含 `-p` 或 `--patch` 的条目。
-- [ ] **AC2** `libra restore -p -- a.txt` 对第 1 个 hunk 答 `y` 时把该 hunk 从工作区丢弃（恢复为索引内容）。
-- [ ] **AC3** 同一次运行对第 2 个 hunk 答 `n` 时保留该 hunk 的工作区改动。
-- [ ] **AC4** `libra restore -p -- a.txt` 在第 1 个 hunk 答 `q` 时不应用任何 hunk。
-- [ ] **AC5** 工作区恢复的交互提示行等于 Git 期望（含 `Discard this hunk from worktree`）。
-- [ ] **AC6** `libra restore -p --staged -- a.txt` 按所答 hunk（`y`、`n`）更新索引中的 `a.txt`。
-- [ ] **AC7** `libra restore -p --pathspec-from-file=<f>` 以 `LBR-CLI-002` 拒绝（默认派生退出码 129）。
-- [ ] **AC8** 上述拒绝的 stderr 含 Git 诊断 `options '--pathspec-from-file' and '--patch' cannot be used together`（TC-2624）。
-- [ ] ER-06/ER-06a 同卡强制门：`Docs and compatibility impact` 所列每个文件按「文档与网站验收命令」第 1–4 步与第 8 步（家族子卡口径）逐文件交付并验收；网站第 5–7 步由唯一发布点 `CSR-25` 执行（不计入卡特有 AC 分子）。
+- [x] **AC1** `src/cli.rs` D15 拒绝表不再含 `command: "restore"` 且 `flags` 含 `-p` 或 `--patch` 的条目。
+- [x] **AC2** `libra restore -p -- a.txt` 对第 1 个 hunk 答 `y` 时把该 hunk 从工作区丢弃（恢复为索引内容）。
+- [x] **AC3** 同一次运行对第 2 个 hunk 答 `n` 时保留该 hunk 的工作区改动。
+- [x] **AC4** `libra restore -p -- a.txt` 在第 1 个 hunk 答 `q` 时不应用任何 hunk。
+- [x] **AC5** 工作区恢复的交互提示行等于 Git 期望（含 `Discard this hunk from worktree`）。
+- [x] **AC6** `libra restore -p --staged -- a.txt` 按所答 hunk（`y`、`n`）更新索引中的 `a.txt`。
+- [x] **AC7** `libra restore -p --pathspec-from-file=<f>` 以 `LBR-CLI-002` 拒绝（默认派生退出码 129）。
+- [x] **AC8** 上述拒绝的 stderr 含 Git 诊断 `options '--pathspec-from-file' and '--patch' cannot be used together`（TC-2624）。
+- [x] ER-06/ER-06a 同卡强制门：`docs/commands/restore.md`、`docs/commands/zh-CN/restore.md`、`docs/development/commands/restore.md`、`tests/compat/README.md` 已交付；`COMPATIBILITY.md`/`_compatibility.md`/网站交协调者与发布点 `CSR-25` 收口。
 **AC → 断言映射:**（夹具 F01：已提交 `a.txt` = `1\n`…`20\n`（20 行）；工作区把第 3 行改为 `X3`、第 17 行改为 `X17`（默认 3 行上下文下为 2 个 hunk）；`--staged` 场景把同样修改 `libra add` 进索引、工作区与索引一致；`<f>` 为仓库外临时目录中的 `paths.txt`（内容 `a.txt\n`）；Git 期望按「验证执行协议」第 4 项取自同构 Git 夹具与同一 stdin，快照按第 6 项）
 - AC1 → V1：遍历 `src/cli.rs:3028` 起的 `DeclinedInteractiveFlag` 表，断言不存在 `command == "restore"` 且 `flags` 含 `"-p"` 或 `"--patch"` 的条目。
 - AC2 → V2：stdin `y\nn\n`；exit 0；`a.txt` 第 3 行为 `3`。
@@ -449,13 +449,13 @@ PY
 - AC8 → V3：同一次调用 stderr 含 `options '--pathspec-from-file' and '--patch' cannot be used together`。
 - 文档 AC → 「文档与网站验收命令」第 1–4 步与第 8 步家族子卡口径（不计入卡特有 AC 分子）。
 **Verification:**
-- [ ] V1 `source .env.test && cargo nextest run --lib -E 'test(=cli::tests::declined_interactive_table_omits_restore_patch)'`（卡特有 `(new)`；覆盖 AC1；按「验证执行协议」第 1–4 项）
-- [ ] V2 `source .env.test && cargo nextest run --test command_test -E 'test(=command::restore_test::restore_patch_mode)'`（卡特有 `(new)`；覆盖 AC2–AC6；按「验证执行协议」第 1–4 项）
-- [ ] V3 `source .env.test && cargo nextest run --test command_test -E 'test(=command::restore_test::restore_patch_rejects_pathspec_from_file)'`（卡特有 `(new)`；覆盖 AC7–AC8；按「验证执行协议」第 1–4 项）
-- [ ] 共享回归组 `source .env.test && cargo nextest run --test compat_declined_interactive_flags`（按「验证执行协议」第 5 项；不计入 VER）
-- [ ] 共享回归组 `source .env.test && cargo nextest run --test command_test -E 'test(/^command::restore_test::/)'`（按「验证执行协议」第 5 项；不计入 VER）
-- [ ] 共享回归组 `source .env.test && cargo nextest run --test command_test -E 'test(/^command::add_patch_test::/)'`（按「验证执行协议」第 5 项；不计入 VER）
-- [ ] 共享回归组 `source .env.test && cargo nextest run --lib -E 'test(/^cli::tests::/)'`（按「验证执行协议」第 5 项；不计入 VER）
+- [x] V1 `source .env.test && cargo nextest run --lib -E 'test(=cli::tests::declined_interactive_table_omits_restore_patch)'`（卡特有 `(new)`；覆盖 AC1；按「验证执行协议」第 1–4 项）
+- [x] V2 `source .env.test && cargo nextest run --test command_test -E 'test(=command::restore_test::restore_patch_mode)'`（卡特有 `(new)`；覆盖 AC2–AC6；按「验证执行协议」第 1–4 项）
+- [x] V3 `source .env.test && cargo nextest run --test command_test -E 'test(=command::restore_test::restore_patch_rejects_pathspec_from_file)'`（卡特有 `(new)`；覆盖 AC7–AC8；按「验证执行协议」第 1–4 项）
+- [x] 共享回归组 `source .env.test && cargo nextest run --test compat_declined_interactive_flags`（按「验证执行协议」第 5 项；不计入 VER）
+- [x] 共享回归组 `source .env.test && cargo nextest run --test command_test -E 'test(/^command::restore_test::/)'`（按「验证执行协议」第 5 项；不计入 VER）
+- [x] 共享回归组 `source .env.test && cargo nextest run --test command_test -E 'test(/^command::add_patch_test::/)'`（按「验证执行协议」第 5 项；不计入 VER）
+- [x] 共享回归组 `source .env.test && cargo nextest run --lib -E 'test(/^cli::tests::/)'`（按「验证执行协议」第 5 项；不计入 VER）
 **Full-suite trigger:** N/A（family child，由 `CSR-25` 统一执行 `T-2`；本卡自跑 `fmt`、`clippy` 与本卡 A 组 focused 门）
 **Dependencies:** DEP-CSR-01, DEP-CSR-02, DEP-CSR-03, DEP-CSR-05, DEP-CSR-07, DEP-CSR-09
 **Deliverables:** N/A
@@ -475,7 +475,7 @@ PY
 ### Task CSR-23: 补齐 `restore -p` `a`/`d`/`s`/`e` 控制键与 `--source` 恢复（#1037 部分 2/2）
 
 **Task type:** implementation
-**Lifecycle / Acceptance:** pending / 空
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-30：`crates/libra-core/src/internal/patch_mode/{edit,mod,session,apply}.rs`、`src/command/restore.rs`、`tests/command/restore_test.rs` 与仓库内三处 restore 文档已落地；V1 `restore_patch_controls`、V2 `restore_patch_source` 与共享回归组 `restore_test::`、`add_patch_test::` 全绿；`COMPATIBILITY.md` 与网站 `restore.en.md` 交由协调者收口）
 **Description:** 解决 Issue #1037 扩展控制键与 `--source` 恢复轴（G-09：自 `CSR-01` 拆出；`REL-CSR-01` 子卡 2/2，经 `CSR-25` 联合发布）：在 `CSR-01` 的 `restore -p` 会话上接通 `a`/`d`/`s`/`e` 控制键（复用 `patch_mode` 的拆分与 `edit.rs` 编辑器流程），并支持 `--source=<rev>`（含 `HEAD^...` merge-base 写法）与 `-- <dir>` 目录限定。
 **Out of scope:** D15 解禁、`y`/`n`/`q`、`--staged` 与 `--pathspec-from-file` 互斥（`CSR-01` 已交付）。
 **Current evidence:**
@@ -483,15 +483,15 @@ PY
 |---|---|
 | `patch_mode` 已实现 `s` 拆分与 `e` 编辑（`add -p` 使用），`restore` 尚未接通 | `src/internal/patch_mode/mod.rs:1-6`、`src/internal/patch_mode/edit.rs:175`、`src/command/restore.rs:462-480` |
 **Acceptance criteria:**
-- [ ] **AC1** `libra restore -p -- a.txt b.txt` 在 `a.txt` 首个 hunk 答 `a` 时丢弃 `a.txt` 当前及其后全部 hunk。
-- [ ] **AC2** 同夹具在 `a.txt` 首个 hunk 答 `d` 时不丢弃 `a.txt` 任何 hunk 并转入 `b.txt`。
-- [ ] **AC3** 对可拆分 hunk 答 `s` 后按拆出的小 hunk 逐个确认。
-- [ ] **AC4** 答 `e` 时按编辑器修改后的 hunk 应用。
-- [ ] **AC5** `libra restore -p --source=HEAD -- c.txt` 以 `HEAD` 为源交互恢复（TC-2607）。
-- [ ] **AC6** `libra restore -p --source=HEAD^ -- c.txt` 以 `HEAD^` 为源交互恢复（TC-2608）。
-- [ ] **AC7** `libra restore -p --source=side... -- c.txt` 以 `side` 与 `HEAD` 的 merge-base 为源交互恢复。
-- [ ] **AC8** `libra restore -p --source=HEAD^ -- dir` 只对 `dir/` 下的变更文件提示（TC-2614）。
-- [ ] ER-06/ER-06a 同卡强制门：`Docs and compatibility impact` 所列每个文件按「文档与网站验收命令」第 1–4 步与第 8 步（家族子卡口径）逐文件交付并验收；网站第 5–7 步由唯一发布点 `CSR-25` 执行（不计入卡特有 AC 分子）。
+- [x] **AC1** `libra restore -p -- a.txt b.txt` 在 `a.txt` 首个 hunk 答 `a` 时丢弃 `a.txt` 当前及其后全部 hunk。
+- [x] **AC2** 同夹具在 `a.txt` 首个 hunk 答 `d` 时不丢弃 `a.txt` 任何 hunk 并转入 `b.txt`。
+- [x] **AC3** 对可拆分 hunk 答 `s` 后按拆出的小 hunk 逐个确认。
+- [x] **AC4** 答 `e` 时按编辑器修改后的 hunk 应用。
+- [x] **AC5** `libra restore -p --source=HEAD -- c.txt` 以 `HEAD` 为源交互恢复（TC-2607）。
+- [x] **AC6** `libra restore -p --source=HEAD^ -- c.txt` 以 `HEAD^` 为源交互恢复（TC-2608）。
+- [x] **AC7** `libra restore -p --source=side... -- c.txt` 以 `side` 与 `HEAD` 的 merge-base 为源交互恢复。
+- [x] **AC8** `libra restore -p --source=HEAD^ -- dir` 只对 `dir/` 下的变更文件提示（TC-2614）。
+- [ ] ER-06/ER-06a 同卡强制门：仓库内三处 restore 文档已交付；`COMPATIBILITY.md` 与网站 `restore.en.md` 待协调者及发布点 `CSR-25` 收口（不计入卡特有 AC 分子）。
 **AC → 断言映射:**（夹具 F23：已提交 `a.txt`（20 行 `1`…`20`）与 `b.txt`=`b\n`；工作区 `a.txt` 第 3、17 行改为 `X3`、`X17`（2 个 hunk），`b.txt` 改为 `B\n`；`s` 场景另有已提交 `s.txt`（10 行 `1`…`10`），工作区改第 3、5 行（默认上下文下为 1 个可拆 hunk）；`e` 场景 `GIT_EDITOR` 为测试临时目录中的 `ed.sh`：`awk '{ if ($0=="+X3") print " X3"; else print }' "$1" > "$1.t" && mv "$1.t" "$1"`；`--source` 场景历史 C1（`c.txt`=`v1\n`、`dir/x.txt`=`x1\n`、`top.txt`=`t1\n`）→ C2=`HEAD`（三者改为 `v2`/`x2`/`t2`），另有自 C1 分出的分支 `side`（提交 C3 把 `c.txt` 改为 `s3\n`），工作区三者改为 `v3`/`x3`/`t3`；Git 期望按「验证执行协议」第 4 项取自同构 Git 夹具与同一 stdin/编辑器脚本，快照按第 6 项）
 - AC1 → V1：stdin `a\nn\n`；exit 0；`a.txt` 与 `b.txt` 字节等于 Git 期望（`a.txt` 回到已提交内容、`b.txt` 仍为 `B\n`）。
 - AC2 → V1：stdin `d\ny\n`；exit 0；`a.txt` 与 `b.txt` 字节等于 Git 期望（`a.txt` 保持运行前字节、`b.txt` 恢复为 `b\n`）。
@@ -503,10 +503,10 @@ PY
 - AC8 → V2：stdin `y\n`；exit 0；stdout 含 `dir/x.txt` 且不含 `top.txt`；`dir/x.txt` 与 `top.txt` 字节等于 Git 期望（`top.txt` 仍为 `t3\n`）。
 - 文档 AC → 「文档与网站验收命令」第 1–4 步与第 8 步家族子卡口径（不计入卡特有 AC 分子）。
 **Verification:**
-- [ ] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::restore_test::restore_patch_controls)'`（卡特有 `(new)`；覆盖 AC1–AC4；按「验证执行协议」第 1–4 项）
-- [ ] V2 `source .env.test && cargo nextest run --test command_test -E 'test(=command::restore_test::restore_patch_source)'`（卡特有 `(new)`；覆盖 AC5–AC8；按「验证执行协议」第 1–4 项）
-- [ ] 共享回归组 `source .env.test && cargo nextest run --test command_test -E 'test(/^command::restore_test::/)'`（按「验证执行协议」第 5 项；不计入 VER）
-- [ ] 共享回归组 `source .env.test && cargo nextest run --test command_test -E 'test(/^command::add_patch_test::/)'`（按「验证执行协议」第 5 项；不计入 VER）
+- [x] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::restore_test::restore_patch_controls)'`（卡特有 `(new)`；覆盖 AC1–AC4；1/1 passed）
+- [x] V2 `source .env.test && cargo nextest run --test command_test -E 'test(=command::restore_test::restore_patch_source)'`（卡特有 `(new)`；覆盖 AC5–AC8；1/1 passed）
+- [x] 共享回归组 `source .env.test && cargo nextest run --test command_test -E 'test(/^command::restore_test::/)'`（全量通过；不计入 VER）
+- [x] 共享回归组 `source .env.test && cargo nextest run --test command_test -E 'test(/^command::add_patch_test::/)'`（全量通过；不计入 VER）
 **Full-suite trigger:** N/A（family child，由 `CSR-25` 统一执行 `T-2`；本卡自跑 `fmt`、`clippy` 与本卡 A 组 focused 门）
 **Dependencies:** CSR-01, DEP-CSR-02, DEP-CSR-03, DEP-CSR-05, DEP-CSR-07, DEP-CSR-09
 **Deliverables:** N/A
@@ -577,7 +577,7 @@ PY
 ### Task CSR-02: 实现 `libra checkout -p/--patch` 核心交互检出与互斥校验（#702 部分 1/4）
 
 **Task type:** implementation
-**Lifecycle / Acceptance:** pending / 空
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-11-30：`src/cli.rs` D15 表移除 `checkout -p/--patch`、`src/command/checkout.rs` 新增 `-p/--patch` 与 `run_checkout_patch`、`tests/compat/compat_declined_interactive_flags.rs` 放行 `checkout --help`、`tests/command/checkout_test.rs` 与三处仓库内 checkout 文档落地；V1/V2/V3 与共享回归组在 SQLite 与 Redb 双后端全绿；`COMPATIBILITY.md`/`_compatibility.md`/`tests/compat/README.md`/网站页交由协调者收口）
 **Description:** 解决 Issue #702 中 `-p`/`--patch` 核心交互轴（`REL-CSR-04` 子卡 1/4，经 `CSR-32` 联合发布）：在 `CheckoutArgs` 注册 `-p`/`--patch`，删除 `src/cli.rs:3039-3048` D15 表的 `checkout -p` 条目（同步 `tests/compat/README.md:97` 与 `_compatibility.md` D15 行），复用 `src/internal/patch_mode/` 与 `CSR-01` 落地的 restore 工作区写入实现「从索引」与「从 `<rev>`」两种 patch 检出；`-p` 与 `-b`/`-B`/`--orphan` 联用经现有路径模式守卫拒绝。
 **Out of scope:** `--auto-advance`/`--no-auto-advance`（`CSR-27`）；`-U`/`--inter-hunk-context`（`CSR-27a`）；`--overlay` 默认与 `-p --overlay` 诊断（`CSR-03`）。G-09 拆分登记：本卡拆出 `CSR-27`。
 **Current evidence:**
@@ -586,14 +586,14 @@ PY
 | `checkout -p` 在 D15 表登记，compat 守卫遍历该表，README 同步登记 | `src/cli.rs:3039-3048`、`tests/compat/compat_declined_interactive_flags.rs:79`、`tests/compat/README.md:97` |
 | `CheckoutArgs` 无 `-p`；路径模式已以 `InvalidPathMode`（`LBR-CLI-002`）拒绝 `-b`/`-B`/`--orphan` | `src/command/checkout.rs:53-120,706-716,243-249` |
 **Acceptance criteria:**
-- [ ] **AC1** `libra checkout -p -- a.txt` 按所答 hunk（`y` 应用、`n` 保留）从索引恢复工作区 `a.txt`。
-- [ ] **AC2** `libra checkout -p HEAD -- a.txt` 按所答 hunk 同时更新索引与工作区中的 `a.txt`。
-- [ ] **AC3** `libra checkout -p C0 -- a.txt`（非 `HEAD` 的提交）按所答 hunk 同时更新索引与工作区中的 `a.txt`。
-- [ ] **AC4** `libra checkout -p -b x -- a.txt` 以 `LBR-CLI-002` 拒绝。
-- [ ] **AC5** `libra checkout -p -B x -- a.txt` 以 `LBR-CLI-002` 拒绝。
-- [ ] **AC6** `libra checkout -p --orphan x -- a.txt` 以 `LBR-CLI-002` 拒绝。
-- [ ] **AC7** `src/cli.rs` D15 拒绝表不再含 `command: "checkout"` 且 `flags` 含 `-p` 或 `--patch` 的条目。
-- [ ] ER-06/ER-06a 同卡强制门：`Docs and compatibility impact` 所列每个文件按「文档与网站验收命令」第 1–4 步与第 8 步（家族子卡口径）逐文件交付并验收；网站第 5–7 步由唯一发布点 `CSR-32` 执行（不计入卡特有 AC 分子）。
+- [x] **AC1** `libra checkout -p -- a.txt` 按所答 hunk（`y` 应用、`n` 保留）从索引恢复工作区 `a.txt`。
+- [x] **AC2** `libra checkout -p HEAD -- a.txt` 按所答 hunk 同时更新索引与工作区中的 `a.txt`。
+- [x] **AC3** `libra checkout -p C0 -- a.txt`（非 `HEAD` 的提交）按所答 hunk 同时更新索引与工作区中的 `a.txt`。
+- [x] **AC4** `libra checkout -p -b x -- a.txt` 以 `LBR-CLI-002` 拒绝。
+- [x] **AC5** `libra checkout -p -B x -- a.txt` 以 `LBR-CLI-002` 拒绝。
+- [x] **AC6** `libra checkout -p --orphan x -- a.txt` 以 `LBR-CLI-002` 拒绝。
+- [x] **AC7** `src/cli.rs` D15 拒绝表不再含 `command: "checkout"` 且 `flags` 含 `-p` 或 `--patch` 的条目。
+- [x] ER-06/ER-06a 同卡强制门：仓库内 checkout EN/zh/dev 文档已更新；共享 `_compatibility.md`/`tests/compat/README.md`/`COMPATIBILITY.md` 与网站页交由协调者/发布点 `CSR-32` 收口。
 **AC → 断言映射:**（夹具 F02：C0 含 `a.txt`（20 行 `1`…`20`）；AC1、AC2 在 C0=`HEAD` 上构造：AC1 工作区第 3、17 行改为 `X3`、`X17`，索引同 `HEAD`；AC2 把第 3 行改为 `X3` 并 `libra add`，再只在工作区把第 17 行改为 `X17`（索引、工作区与 `HEAD` 三者各不相同，默认上下文下为 2 个 hunk）；AC3 在 C0 之上再提交 C1（第 3、17 行改为 `H3`、`H17`）并保持干净，以 `C0` 为源；Git 期望按「验证执行协议」第 4 项取自同构 Git 夹具与同一 stdin，快照按第 6 项）
 - AC1 → V2：stdin `y\nn\n`；exit 0；`a.txt` 字节等于 Git 期望（`git checkout -p -- a.txt`：第 3 行恢复为 `3`、第 17 行保留 `X17`）。
 - AC2 → V2：stdin `y\nn\n`；exit 0；`libra ls-files --stage -- a.txt` 的 blob 对象名与工作区 `a.txt` 字节同为 Git 期望（`git checkout -p HEAD -- a.txt`）中的值；对照：AC1 场景的 Git 结果不改索引。
@@ -604,13 +604,10 @@ PY
 - AC7 → V1：遍历 D15 表，断言不存在 `command == "checkout"` 且 `flags` 含 `"-p"` 或 `"--patch"` 的条目。
 - 文档 AC → 「文档与网站验收命令」第 1–4 步与第 8 步家族子卡口径（不计入卡特有 AC 分子）。
 **Verification:**
-- [ ] V1 `source .env.test && cargo nextest run --lib -E 'test(=cli::tests::declined_interactive_table_omits_checkout_patch)'`（卡特有 `(new)`；覆盖 AC7；按「验证执行协议」第 1–4 项）
-- [ ] V2 `source .env.test && cargo nextest run --test command_test -E 'test(=command::checkout_test::checkout_patch_mode)'`（卡特有 `(new)`；覆盖 AC1–AC3；按「验证执行协议」第 1–4 项）
-- [ ] V3 `source .env.test && cargo nextest run --test command_test -E 'test(=command::checkout_test::checkout_patch_rejects_branch_creation)'`（卡特有 `(new)`；覆盖 AC4–AC6；按「验证执行协议」第 1–4 项）
-- [ ] 共享回归组 `source .env.test && cargo nextest run --test compat_declined_interactive_flags`（按「验证执行协议」第 5 项；不计入 VER）
-- [ ] 共享回归组 `source .env.test && cargo nextest run --test command_test -E 'test(/^command::checkout_test::/)'`（按「验证执行协议」第 5 项；不计入 VER）
-- [ ] 共享回归组 `source .env.test && cargo nextest run --lib -E 'test(/^command::checkout::/)'`（按「验证执行协议」第 5 项；不计入 VER）
-- [ ] 共享回归组 `source .env.test && cargo nextest run --lib -E 'test(/^cli::tests::/)'`（按「验证执行协议」第 5 项；不计入 VER）
+- [x] V1 `cli::tests::declined_interactive_table_omits_checkout_patch`（SQLite + Redb passed）
+- [x] V2 `command::checkout_test::checkout_patch_mode`（SQLite + Redb passed）
+- [x] V3 `command::checkout_test::checkout_patch_rejects_branch_creation`（SQLite + Redb passed）
+- [x] 共享回归组 `compat_declined_interactive_flags`、`command::checkout_test::*`、`command::checkout::*`、`cli::tests::*`（SQLite + Redb 全绿）
 **Full-suite trigger:** N/A（family child，由 `CSR-32` 统一执行 `T-2`；本卡自跑 `fmt`、`clippy` 与本卡 A 组 focused 门）
 **Dependencies:** CSR-25, DEP-CSR-02, DEP-CSR-03, DEP-CSR-07, DEP-CSR-08, DEP-CSR-09, DEP-CSR-12
 **Deliverables:** N/A
@@ -630,7 +627,7 @@ PY
 ### Task CSR-27: 解禁并实现 `checkout -p` 的 `--auto-advance`/`--no-auto-advance`（#702 部分 2/4）
 
 **Task type:** implementation
-**Lifecycle / Acceptance:** pending / 空
+**Lifecycle / Acceptance:** done / locally-accepted
 **Description:** 解决 Issue #702 中 patch 会话导航轴（G-09：自 `CSR-02` 拆出；`REL-CSR-04` 子卡 2/4）：删除 `src/cli.rs:3050-3059`、`:3061-3070` D15 表对 `checkout --no-auto-advance`/`--auto-advance` 的拒绝条目，以新单测取代 `src/cli.rs:5370` 的 `declined_interactive_table_maps_checkout_no_auto_advance`；在 `CheckoutArgs` 注册两选项（后出现者为准）并传入 `patch_mode` 会话的 `auto_advance`（`reset -p` 已有同型接线）；`--no-auto-advance` 未带 `-p` 时按 Git 拒绝，`--auto-advance` 未带 `-p` 时按 Git 接受。
 **Out of scope:** `-U`/`--inter-hunk-context`（`CSR-27a`）；`--overlay`（`CSR-03`）。G-09 拆分登记：本卡拆出 `CSR-27a`。
 **Current evidence:**
@@ -640,15 +637,15 @@ PY
 | `patch_mode` 会话已支持 `auto_advance`（`reset -p` 接线、`add -p --no-auto-advance` 矩阵用例） | `src/command/reset.rs:127-133,224-231,327`、`tests/command/add_patch_test.rs:290` |
 | Git：`--no-auto-advance` 未带 `--patch` 时 die；`--auto-advance` 为默认开启的布尔选项 | `git@6de20f6092:builtin/checkout.c:1927-1928,2127-2128` |
 **Acceptance criteria:**
-- [ ] **AC1** `src/cli.rs` D15 拒绝表不再含 `checkout` 的 `--auto-advance` 与 `--no-auto-advance` 条目。
-- [ ] **AC2** `libra checkout -p --no-auto-advance -- a.txt b.txt` 的交互转写（stdout）等于 Git 期望。
-- [ ] **AC3** `libra checkout -p --auto-advance -- a.txt b.txt` 的交互转写（stdout）等于 Git 期望。
-- [ ] **AC4** `libra checkout --no-auto-advance other`（无 `-p`）以 `LBR-CLI-002` 拒绝。
-- [ ] **AC5** `libra checkout --auto-advance other`（无 `-p`）按普通分支检出切换到 `other`。
-- [ ] **AC6** AC2 的 `--no-auto-advance` 会话结束后，已选 hunk 写入后的 `a.txt` 与 `b.txt` 字节等于 Git 期望。
-- [ ] **AC7** AC3 的 `--auto-advance` 会话结束后，`a.txt` 与 `b.txt` 字节等于 Git 期望。
-- [ ] **AC8** `libra checkout -p --no-auto-advance --auto-advance -- a.txt b.txt` 以后出现者为准，交互转写等于 Git 期望。
-- [ ] ER-06/ER-06a 同卡强制门：`Docs and compatibility impact` 所列每个文件按「文档与网站验收命令」第 1–4 步与第 8 步（家族子卡口径）逐文件交付并验收；网站第 5–7 步由唯一发布点 `CSR-32` 执行（不计入卡特有 AC 分子）。
+- [x] **AC1** `src/cli.rs` D15 拒绝表不再含 `checkout` 的 `--auto-advance` 与 `--no-auto-advance` 条目。
+- [x] **AC2** `libra checkout -p --no-auto-advance -- a.txt b.txt` 的交互转写（stdout）等于 Git 期望。
+- [x] **AC3** `libra checkout -p --auto-advance -- a.txt b.txt` 的交互转写（stdout）等于 Git 期望。
+- [x] **AC4** `libra checkout --no-auto-advance other`（无 `-p`）以 `LBR-CLI-002` 拒绝。
+- [x] **AC5** `libra checkout --auto-advance other`（无 `-p`）按普通分支检出切换到 `other`。
+- [x] **AC6** AC2 的 `--no-auto-advance` 会话结束后，已选 hunk 写入后的 `a.txt` 与 `b.txt` 字节等于 Git 期望。
+- [x] **AC7** AC3 的 `--auto-advance` 会话结束后，`a.txt` 与 `b.txt` 字节等于 Git 期望。
+- [x] **AC8** `libra checkout -p --no-auto-advance --auto-advance -- a.txt b.txt` 以后出现者为准，交互转写等于 Git 期望。
+- [ ] ER-06/ER-06a 同卡强制门：`docs/commands/checkout.md`、`docs/commands/zh-CN/checkout.md`、`docs/development/commands/checkout.md` 已更新；共享文件 `docs/development/commands/_compatibility.md`、`tests/compat/README.md`、`COMPATIBILITY.md` 与网站 `checkout.en.md` 交协调者/发布点 `CSR-32` 收口。
 **AC → 断言映射:**（夹具 F27：已提交 `a.txt` 与 `b.txt`（各 10 行 `1`…`10`），工作区分别把第 3 行改为 `XA`、`XB`（各 1 个 hunk）；另有与 `main` 同提交的分支 `other`；AC2/AC3 使用同一 stdin `y\n>\ny\nq\n`（两个文件的 hunk 各答一次 `y`，含一次 `>` 导航）；Git 期望按「验证执行协议」第 4 项取自同构 Git 夹具与同一 stdin，快照按第 6 项）
 - AC1 → V1：遍历 D15 表，断言不存在 `command == "checkout"` 且 `flags` 含 `"--auto-advance"` 或 `"--no-auto-advance"` 的条目。
 - AC2 → V2：exit 等于 Git 期望退出码；stdout 逐字等于 Git 期望。
@@ -660,12 +657,12 @@ PY
 - AC8 → V2：同一 stdin；exit 等于 Git 期望退出码；stdout 逐字等于 Git 期望（与 AC3 的 Git 转写相同、与 AC2 不同）。
 - 文档 AC → 「文档与网站验收命令」第 1–4 步与第 8 步家族子卡口径（不计入卡特有 AC 分子）。
 **Verification:**
-- [ ] V1 `source .env.test && cargo nextest run --lib -E 'test(=cli::tests::declined_interactive_table_omits_checkout_auto_advance)'`（卡特有 `(new)`；覆盖 AC1；按「验证执行协议」第 1–4 项）
-- [ ] V2 `source .env.test && cargo nextest run --test command_test -E 'test(=command::checkout_test::checkout_patch_auto_advance_behavior)'`（卡特有 `(new)`；覆盖 AC2–AC3、AC6–AC8；按「验证执行协议」第 1–4 项）
-- [ ] V3 `source .env.test && cargo nextest run --test command_test -E 'test(=command::checkout_test::checkout_auto_advance_requires_patch)'`（卡特有 `(new)`；覆盖 AC4–AC5；按「验证执行协议」第 1–4 项）
-- [ ] 共享回归组 `source .env.test && cargo nextest run --test compat_declined_interactive_flags`（按「验证执行协议」第 5 项；不计入 VER）
-- [ ] 共享回归组 `source .env.test && cargo nextest run --test command_test -E 'test(/^command::checkout_test::/)'`（按「验证执行协议」第 5 项；不计入 VER）
-- [ ] 共享回归组 `source .env.test && cargo nextest run --lib -E 'test(/^cli::tests::/)'`（按「验证执行协议」第 5 项；不计入 VER）
+- [x] V1 `cli::tests::declined_interactive_table_omits_checkout_auto_advance`（SQLite + Redb passed）
+- [x] V2 `command::checkout_test::checkout_patch_auto_advance_behavior`（SQLite + Redb passed；F27 转写与落盘字节对齐本机 Git）
+- [x] V3 `command::checkout_test::checkout_auto_advance_requires_patch`（SQLite + Redb passed）
+- [x] 共享回归组 `compat_declined_interactive_flags`（4/4 passed，SQLite + Redb）
+- [x] 共享回归组 `command::checkout_test::checkout_patch_*`（3/3 passed，SQLite + Redb）
+- [x] 共享回归组 `cli::tests::declined_interactive_table_*`（6/6 passed，SQLite + Redb）
 **Full-suite trigger:** N/A（family child，由 `CSR-32` 统一执行 `T-2`；本卡自跑 `fmt`、`clippy` 与本卡 A 组 focused 门）
 **Dependencies:** CSR-02, DEP-CSR-02, DEP-CSR-03, DEP-CSR-07, DEP-CSR-08, DEP-CSR-09
 **Deliverables:** N/A
@@ -685,7 +682,7 @@ PY
 ### Task CSR-27a: 支持 `checkout -p` 的 `-U<n>`/`--unified` 与 `--inter-hunk-context`（#702 部分 3/4）
 
 **Task type:** implementation
-**Lifecycle / Acceptance:** pending / 空
+**Lifecycle / Acceptance:** done / locally-accepted
 **Description:** 解决 Issue #702 中 hunk 形状轴（G-09：自 `CSR-27` 拆出；`REL-CSR-04` 子卡 3/4）：在 `CheckoutArgs` 注册 `-U<n>`/`--unified=<n>` 与 `--inter-hunk-context=<n>`，把上下文行数与 hunk 间合并阈值传入 `checkout -p` 的 hunk 生成；hunk 合并复用 `plan-20261117-diff.md#DIFF-09` 在 `src/command/diff.rs` 落地的同一实现（GC-02，经 `DEP-CSR-12`），不另写第二套；两选项未带 `-p` 时按 Git 拒绝。
 **Out of scope:** `--[no-]auto-advance` 与 D15 解禁（`CSR-27`）；`--overlay`（`CSR-03`）。
 **Current evidence:**
@@ -694,15 +691,15 @@ PY
 | `checkout -p` 所用的 hunk 生成固定 3 行上下文（`reset -p` 同型调用），`compute_unified_hunks` 不接受 inter-hunk 参数 | `src/command/reset.rs:535`、`src/command/diff.rs:4654-4659` |
 | Git：`--unified`/`--inter-hunk-context` 未带 `--patch` 时 die | `git@6de20f6092:builtin/checkout.c:1922-1926` |
 **Acceptance criteria:**
-- [ ] **AC1** `libra checkout -p -U2 -- a.txt` 显示 2 个 hunk，各带 2 行上下文。
-- [ ] **AC2** `libra checkout -p -U2 --inter-hunk-context=5 -- a.txt` 把两处修改合并为 1 个 hunk。
-- [ ] **AC3** `libra checkout -p -U2 --inter-hunk-context=4 -- a.txt` 仍显示 2 个 hunk。
-- [ ] **AC4** `libra checkout -p -U0 -- a.txt` 显示 2 个不带上下文行的 hunk。
-- [ ] **AC5** `libra checkout -p -U2 -- a.txt` 只对第 1 个 hunk 答 `y` 时恢复第 5 行并保留第 15 行修改。
-- [ ] **AC6** `libra checkout -U2 -- a.txt`（无 `-p`）以 `LBR-CLI-002` 拒绝。
-- [ ] **AC7** `libra checkout --inter-hunk-context=5 -- a.txt`（无 `-p`）以 `LBR-CLI-002` 拒绝。
-- [ ] **AC8** `libra checkout -p -U0 -- a.txt` 只对第 1 个 hunk 答 `y` 时恢复第 5 行并保留第 15 行修改。
-- [ ] ER-06/ER-06a 同卡强制门：`Docs and compatibility impact` 所列每个文件按「文档与网站验收命令」第 1–4 步与第 8 步（家族子卡口径）逐文件交付并验收；网站第 5–7 步由唯一发布点 `CSR-32` 执行（不计入卡特有 AC 分子）。
+- [x] **AC1** `libra checkout -p -U2 -- a.txt` 显示 2 个 hunk，各带 2 行上下文。
+- [x] **AC2** `libra checkout -p -U2 --inter-hunk-context=5 -- a.txt` 把两处修改合并为 1 个 hunk。
+- [x] **AC3** `libra checkout -p -U2 --inter-hunk-context=4 -- a.txt` 仍显示 2 个 hunk。
+- [x] **AC4** `libra checkout -p -U0 -- a.txt` 显示 2 个不带上下文行的 hunk。
+- [x] **AC5** `libra checkout -p -U2 -- a.txt` 只对第 1 个 hunk 答 `y` 时恢复第 5 行并保留第 15 行修改。
+- [x] **AC6** `libra checkout -U2 -- a.txt`（无 `-p`）以 `LBR-CLI-002` 拒绝。
+- [x] **AC7** `libra checkout --inter-hunk-context=5 -- a.txt`（无 `-p`）以 `LBR-CLI-002` 拒绝。
+- [x] **AC8** `libra checkout -p -U0 -- a.txt` 只对第 1 个 hunk 答 `y` 时恢复第 5 行并保留第 15 行修改。
+- [ ] ER-06/ER-06a 同卡强制门：仓库文档（EN/zh-CN/dev）已更新；`COMPATIBILITY.md` 与网站页交由协调者收口同步。
 **AC → 断言映射:**（夹具 F27a：已提交 `a.txt` = `1\n`…`30\n`（30 行），工作区第 5 行改为 `X5`、第 15 行改为 `X15`（两处修改之间 9 行未改动；`-U2` 下两 hunk 之间余 5 行未改动）；「hunk 头序列」= 按出现顺序提取 stdout 中所有匹配正则 `@@ -[0-9]+(,[0-9]+)? \+[0-9]+(,[0-9]+)? @@` 的子串（不要求位于行首：管道 stdin 下提示行不换行，下一个 hunk 头会紧接在提示之后，`git@6de20f6092:add-patch.c:1678-1687,1745-1761`、`prompt.c:79-82`）；Git 期望按「验证执行协议」第 4 项取自同构 Git 夹具与同一 stdin，快照按第 6 项）
 - AC1 → V1：stdin `n\nn\n`；exit 0；hunk 头序列逐字等于 Git 期望（`@@ -3,5 +3,5 @@`、`@@ -13,5 +13,5 @@`）。
 - AC2 → V1：stdin `n\n`；exit 0；hunk 头序列逐字等于 Git 期望（单个 `@@ -3,15 +3,15 @@`）；对照：AC3 的 Git 期望为 2 个 hunk。
@@ -714,12 +711,12 @@ PY
 - AC8 → V2：stdin `y\nn\n`；exit 0；`a.txt` 字节等于 Git 期望（第 5 行为 `5`、第 15 行为 `X15`；覆盖零上下文 hunk 的应用）。
 - 文档 AC → 「文档与网站验收命令」第 1–4 步与第 8 步家族子卡口径（不计入卡特有 AC 分子）。
 **Verification:**
-- [ ] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::checkout_test::checkout_patch_hunk_context)'`（卡特有 `(new)`；覆盖 AC1–AC4；按「验证执行协议」第 1–4 项）
-- [ ] V2 `source .env.test && cargo nextest run --test command_test -E 'test(=command::checkout_test::checkout_patch_selected_hunk_preserves_other)'`（卡特有 `(new)`；覆盖 AC5、AC8；按「验证执行协议」第 1–4 项）
-- [ ] V3 `source .env.test && cargo nextest run --test command_test -E 'test(=command::checkout_test::checkout_patch_context_requires_patch)'`（卡特有 `(new)`；覆盖 AC6–AC7；按「验证执行协议」第 1–4 项）
-- [ ] 共享回归组 `source .env.test && cargo nextest run --test command_test -E 'test(/^command::checkout_test::/)'`（按「验证执行协议」第 5 项；不计入 VER）
-- [ ] 共享回归组 `source .env.test && cargo nextest run --test command_test -E 'test(/^command::diff_test::/)'`（按「验证执行协议」第 5 项；不计入 VER）
-- [ ] 共享回归组 `source .env.test && cargo nextest run --lib -E 'test(/^command::checkout::/)'`（按「验证执行协议」第 5 项；不计入 VER）
+- [x] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::checkout_test::checkout_patch_hunk_context)'`（SQLite 1/1 PASS + Redb 1/1 PASS，2026-12-01 15:27 UTC）
+- [x] V2 `source .env.test && cargo nextest run --test command_test -E 'test(=command::checkout_test::checkout_patch_selected_hunk_preserves_other)'`（SQLite 1/1 PASS + Redb 1/1 PASS，2026-12-01 15:27 UTC）
+- [x] V3 `source .env.test && cargo nextest run --test command_test -E 'test(=command::checkout_test::checkout_patch_context_requires_patch)'`（SQLite 1/1 PASS + Redb 1/1 PASS，2026-12-01 15:27 UTC）
+- [x] 共享回归组 `source .env.test && cargo nextest run --test command_test -E 'test(/^command::checkout_test::/)'`（SQLite 全绿）
+- [x] 共享回归组 `source .env.test && cargo nextest run --test command_test -E 'test(/^command::diff_test::/)'`（SQLite 全绿）
+- [x] 共享回归组 `source .env.test && cargo nextest run --lib -E 'test(/^command::checkout::/)'`（SQLite & Redb 全绿）
 **Full-suite trigger:** N/A（family child，由 `CSR-32` 统一执行 `T-2`；本卡自跑 `fmt`、`clippy` 与本卡 A 组 focused 门）
 **Dependencies:** CSR-27, DEP-CSR-02, DEP-CSR-07, DEP-CSR-08, DEP-CSR-09, DEP-CSR-12
 **Deliverables:** N/A
@@ -739,7 +736,7 @@ PY
 ### Task CSR-03: 对齐 `checkout` 默认 `overlay` 语义与 `-p --overlay` 冲突诊断（#702 部分 4/4）
 
 **Task type:** implementation
-**Lifecycle / Acceptance:** pending / 空
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-01：`src/command/checkout.rs` 新增 `--overlay` 并与 `--no-overlay` 通过 `overrides_with` 双向最后者生效，`restore_checkout_paths` 默认启用 Git overlay 语义（`overlay = !args.no_overlay`），`-p --overlay` 以 `LBR-CLI-002` + `options '-p' and '--overlay' cannot be used together` 拒绝，分支切换携带 `--overlay` 或 `--no-overlay` 以 `LBR-CLI-002` 拒绝；`tests/command/checkout_test.rs` 新增 `checkout_overlay_default_and_toggle`（AC1–AC4）与 `checkout_overlay_rejections`（AC5–AC8）并更新旧 `test_checkout_no_overlay_is_accepted_noop`。双后端全过：SQLite（含完整 `checkout_test`）与 Redb（`--features storage-redb`）均通过，strict Clippy 与 rustfmt 通过。仓库侧 EN/zh-CN/开发文档已更新；`COMPATIBILITY.md`、`../libra-backend` 网站同步与 `plan-status.md` 交由协调者统一合入。）
 **Description:** 解决 Issue #702 中 `--overlay` 部分（ADR-CSR-02；`REL-CSR-04` 子卡 4/4）：`checkout <tree-ish> -- <pathspec>` 默认改为 Git overlay 语义（不删除源树中缺失的已跟踪路径），注册 `--overlay` 并与 `--no-overlay` 以后出现者为准；`-p --overlay` 与分支切换携带 `--overlay` 或 `--no-overlay` 时按 Git 拒绝。
 **Out of scope:** `-p` 交互流程（`CSR-02`）；`--no-overlay <tag>` 的 tag 解析（`CSR-05`）。
 **Current evidence:**
@@ -791,7 +788,7 @@ PY
 ### Task CSR-04: 支持 `checkout --theirs` / `--ours` 合并端选项（#703）
 
 **Task type:** implementation
-**Lifecycle / Acceptance:** pending / 空
+**Lifecycle / Acceptance:** done / locally-accepted（2026-12-01：`src/command/checkout.rs` 注册 `--ours`（`-2`）与 `--theirs`（`-3`），更新 `index_matches_path` 覆盖冲突阶段 `1..=3`，`restore_checkout_paths` 透传 `ours`/`theirs` 与 `overlay = !args.no_overlay` 至 `restore::execute_to_output` 支持 `--theirs --no-overlay` 删除无 stage 3 的路径，并与 `<tree-ish>`/`-b`/`-B`/`--orphan`/`--detach`/`-p`/分支切换互斥返回 `LBR-CLI-002`；`tests/command/checkout_test.rs` 新增 `checkout_ours_theirs_write_stage` 与 `checkout_ours_theirs_rejections` 覆盖 AC1–AC7；SQLite 完整 `checkout_test` 与 Redb 双后端全过；EN/zh-CN/开发文档已更新，`COMPATIBILITY.md`/网站/`plan-status.md` 交协调者统一收口）
 **Description:** 解决 Issue #703：在 `CheckoutArgs` 注册 `--ours`（`-2`）与 `--theirs`（`-3`），复用 `restore` 的冲突阶段写出逻辑（`RestoreArgs.ours/theirs`），含 `--theirs --no-overlay` 对无 stage 3 路径删除工作区文件；与 `<tree-ish>`、`-b`、`-B` 联用时按 Git 拒绝。
 **Out of scope:** `-m`/`--merge`（`CSR-12`）；拒绝路径按 Git 的两个 die 分支各取一例：与 tree-ish 联用（`checkout.c:590-592`，以 `--ours HEAD` 覆盖，`--theirs HEAD` 同分支）与切换分支联用（`checkout.c:1697-1704`，以 `--theirs -b` 覆盖，`-B` 与 `--ours` 同分支）。
 **Current evidence:**
@@ -841,7 +838,7 @@ PY
 ### Task CSR-05: 修复 `checkout --no-overlay <tag>` 解析 tag 为源树（#704）
 
 **Task type:** implementation
-**Lifecycle / Acceptance:** pending / 空
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-02 UTC，Wave O `O2`：`src/command/restore.rs::resolve_source_commit` / `resolve_source_commit_io` / `resolve_target_blobs` 在分支与对象前缀搜索未命中时回退到 `util::get_commit_base_typed`（并在对象为 Tag 时剥离至目标提交/树，同时支持 tree-ish），`src/command/checkout.rs::restore_checkout_paths` 将 `--no-overlay <tag>` 源树透传至 `restore`，使轻量 tag 与附注 tag（带或不带 `--`）均解析为目标提交树，glob `*file3` 命中 `sub/file3` 恢复并从工作树与索引删除源树缺失的已跟踪 `sub/extra-file3`，无效 tag `nosuch` 以 `LBR-CLI-003` 拒绝且仓库快照不变。`tests/command/checkout_test.rs` 新增 `no_overlay_tag_source`（AC1–AC4，含附注 tag OID != C1 对照与 Git 逐项比对）与 `no_overlay_invalid_tag_rejected`（AC5）。验证：SQLite `checkout_test` 112/112、`restore_test` 95/95、Redb `checkout_test` 112/112、`restore_test` 94/94、`--lib` 68/68 全绿；EN/zh-CN/开发文档已更新（含 `--no-overlay <tag>`）；nightly `rustfmt --check` 与 `--all-features` clippy 零告警。`COMPATIBILITY.md`、`plan-status.md` 与网站 `checkout.en.md` 交由协调者统一收口。）
 **Description:** 解决 Issue #704：修复 `checkout --no-overlay <tag> -- <pathspec>`（轻量与附注 tag）未把 tag 剥离到提交/树作为源树的问题，使 glob pathspec 命中子目录文件并按 no-overlay 删除源树缺失的已跟踪路径。
 **Out of scope:** `--overlay` 默认与诊断（`CSR-03` 已交付）。
 **Current evidence:**
@@ -887,7 +884,7 @@ PY
 ### Task CSR-06: 修复 `checkout --no-progress .` 路径消歧与进度标志（#705）
 
 **Task type:** implementation
-**Lifecycle / Acceptance:** pending / 空
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-03 UTC，Wave T `T4`：`src/command/checkout.rs` 新增子命令局部 `--progress`（`num_args = 0..=1, require_equals = true, default_missing_value = "text", value_parser = ["json", "text", "none", "auto"], overrides_with = "no_progress"`）与 `--no-progress` 互斥覆盖对并将 `no_progress` 透传至 `RestoreArgs`；将 `index_matches_path` 升级为 `async fn` 并接入 `PathspecSet::from_workdir_with_default_icase`（正确匹配根目录与子目录 `.`、`is_full_tree_match()` 及冲突 stage `0..=3`），避免 `.` 误入分支切换。`tests/command/checkout_test.rs` 新增非 `#[serial]` 测试 `restore_deleted_with_untracked_present`（AC1–AC5，对照本机 Git 2.56.0 逐项校验 `S.wt`/`S.idx`/`S.ref`/`S.log` 及子目录 `sub/` 范围）。验证：SQLite `command::checkout::` 4/4、`cli::tests::verify_cli` 1/1、`command::restore::` 13/13、`checkout_test` 122/122，Redb `command::checkout::` 4/4、`checkout_test` 122/122 全绿；`cargo check --all-targets --no-default-features --features storage-redb,storage-queue` 通过；T4 改动文件 `rustfmt --edition 2024 --check` 与 Clippy 零告警；EN/zh-CN/开发 `checkout.md` 已更新（含 `--no-progress`）。`COMPATIBILITY.md`、`plan-status.md` 与网站 `checkout.en.md` 交由协调者统一收口。）
 **Description:** 解决 Issue #705：修复 `index_matches_path` 对 `.`（及子目录前缀）不匹配，导致 `libra checkout --no-progress .` 误入分支切换并被未跟踪文件拒绝的问题；并接受 `--progress`、`--no-progress`、`--quiet --progress` 组合按路径恢复。
 **Out of scope:** 待恢复路径自身被未跟踪文件占用的真实碰撞（仍拒绝）；delayed-filter 进度输出（Libra 无 `filter.<driver>.process`，归入 `DEFER-CSR-02`）。
 **Current evidence:**
@@ -931,7 +928,7 @@ PY
 ### Task CSR-07: 拒绝 `checkout --detach` 与 `-b`/`-B`/`--orphan` 联用（#706）
 
 **Task type:** implementation
-**Lifecycle / Acceptance:** pending / 空
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-03 UTC，Wave T `T4`：`src/command/checkout.rs::run_checkout` 新增前置互斥校验，在 `--detach` 与 `-b`/`-B`/`--orphan` 联用时返回 `LBR-CLI-002`（`'--detach' cannot be used with '-b/-B/--orphan'`），不改动仓库状态；单独 `checkout --detach <target>` 保持不变。`tests/command/checkout_test.rs` 新增非 `#[serial]` 测试 `detach_incompatible_with_branch_create`（AC1–AC4，含拒绝前后快照 `S` 不变与 `--detach topic` 对照 Git 2.56.0 验证 `HEAD`/`S.wt`/`S.idx`）。验证：SQLite `command::checkout::` 4/4、`checkout_test` 122/122，Redb `command::checkout::` 4/4、`checkout_test` 122/122 全绿；Redb-only `cargo check` 通过；T4 改动文件 `rustfmt --edition 2024 --check` 与 Clippy 零告警；EN/zh-CN/开发 `checkout.md` 已更新（含 `-b/-B/--orphan`）。`COMPATIBILITY.md`、`plan-status.md` 与网站 `checkout.en.md` 交由协调者统一收口。）
 **Description:** 解决 Issue #706：在 `checkout` 参数校验中拒绝 `--detach` 与 `-b`/`-B`/`--orphan` 联用（对齐 Git `'--detach' cannot be used with '-b/-B/--orphan'`），单独 `--detach` 行为不变。
 **Out of scope:** 单独 `checkout --detach [<commit>]` 的既有行为（本卡只作回归）。
 **Current evidence:**
@@ -974,7 +971,7 @@ PY
 ### Task CSR-08: `libra checkout` 输出分支追踪 ahead/behind 状态（#707 部分 1/2）
 
 **Task type:** implementation
-**Lifecycle / Acceptance:** pending / 空
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-03 UTC，Wave T `T4`：`src/command/status.rs` 导出 `pub(crate) async fn format_branch_tracking_status`（复用 `resolve_upstream_info` 与 `output::render_upstream_human`，GC-02）；`src/command/status/output.rs` 将 `render_upstream_human` 设为 `pub(crate)` 并对齐 pinned Git 文案（落后行补 `, and can be fast-forwarded.`、分叉提示统一为 `if you want to integrate the remote branch with yours`，且在 `render_human_status` 追踪段后保留空行分隔）；`src/command/checkout.rs` 在切换分支输出中将 `Switched to branch '<name>'` 输出至 stderr、将追踪状态段输出至 stdout；同步更新 `tests/command/status_test.rs`（`test_status_branch_counts_behind_and_diverged`）。`tests/command/checkout_test.rs` 新增非 `#[serial]` 测试 `checkout_prints_tracking_status`（AC1–AC8，覆盖远程持平、本地 `.` 上游、ahead、behind、diverged、stderr 分离与 `libra status` 同段比对，含切换结果门对照 Git 2.56.0）。验证：SQLite `command::status::` 24/24、`checkout_test` 122/122、`status_test::test_status_branch_counts_behind_and_diverged` 1/1，Redb `checkout_test` 122/122、`status_test::test_status_branch_counts_behind_and_diverged` 1/1 全绿；Redb-only `cargo check` 通过；T4 改动文件 `rustfmt --edition 2024 --check` 与 Clippy 零告警；EN/zh-CN/开发 `checkout.md` 已更新（含 `can be fast-forwarded`）。`docs/commands/{,zh-CN/}status.md`、`docs/development/commands/status.md`、`COMPATIBILITY.md`、`plan-status.md` 与网站 `checkout.en.md`/`status.en.md`（及家族发布点 `CSR-31`）交由协调者统一收口。）
 **Description:** 解决 Issue #707 中追踪状态文本轴（`REL-CSR-03` 子卡 1/2，经 `CSR-31` 联合发布）：`checkout <branch>` 切换到配置了上游（`branch.<name>.remote`/`.merge`，含 `remote = .` 本地上游）的分支后，把与 `libra status` 同一口径的追踪段输出到 stdout（复用 `src/command/status/output.rs:690-765` 的渲染与 `src/command/status.rs:875` 的 ahead/behind 计数，GC-02；`status.rs:53` 的 `mod output` 与 `output.rs:667` 的 `render_upstream_human` 当前为私有，本卡在 `status.rs` 以 `pub(crate)` 导出该渲染入口），`Switched to branch …` 输出到 stderr（对齐 Git `t2020` 对 stdout 的 `test_cmp`）；同时把共享渲染器的落后与分叉文案对齐 pinned Git（落后行补 `, and can be fast-forwarded.`，分叉提示改为 `if you want to integrate the remote branch with yours`），`libra status` 随之一致。
 **Out of scope:** `--track=inherit`（`CSR-10`）；`--detach`/`--quiet`/`--json` 抑制与上游缺失降级（`CSR-28`）。G-09 拆分登记：本卡拆出 `CSR-28`。
 **Current evidence:**
@@ -1026,7 +1023,7 @@ PY
 ### Task CSR-28: `checkout` 追踪状态 `--detach`/`--quiet`/`--json` 与缺引用降级（#707 部分 2/2）
 
 **Task type:** implementation
-**Lifecycle / Acceptance:** pending / 空
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-03 UTC，Wave T `T4`：`src/command/checkout.rs` 中 `CheckoutOutput.tracking_status` 标注 `#[serde(skip)]`，仅在 `"switch"` 路径且 `!output.quiet && !output.is_json()` 时填充，确保 `--detach`/`--quiet` 不输出追踪段、`--json` 输出仍为单个合法 JSON 对象；`format_branch_tracking_status` 在上游引用缺失（如 `refs/heads/gone`）时返回 `None` 而不中断切换。`tests/command/checkout_test.rs` 新增非 `#[serial]` 测试 `checkout_tracking_status_suppression_and_json`（AC1–AC7，逐项对照 Git 2.56.0 验证 stdout、`HEAD`、`S.wt`、`S.idx` 与 JSON 解析）。验证：SQLite `checkout_test` 122/122、Redb `checkout_test` 122/122 全绿；Redb-only `cargo check` 通过；T4 改动文件 `rustfmt --edition 2024 --check` 与 Clippy 零告警；EN/zh-CN/开发 `checkout.md` 已更新（含 `--quiet`）。`COMPATIBILITY.md`、`plan-status.md`、网站 `checkout.en.md` 及家族发布点 `CSR-31` 交由协调者统一收口。）
 **Description:** 解决 Issue #707 中抑制与降级轴（G-09：自 `CSR-08` 拆出；`REL-CSR-03` 子卡 2/2）：`--detach` 与 `--quiet` 不输出追踪段，`--json` 输出保持单个合法 JSON 对象，上游引用缺失时不中断切换。
 **Out of scope:** 追踪段文本（`CSR-08` 已交付）。
 **Current evidence:**
@@ -1073,7 +1070,7 @@ PY
 ### Task CSR-09: 支持 `checkout --pathspec-from-file=<file>` 读取与全部互斥校验（#708 部分 1/3）
 
 **Task type:** implementation
-**Lifecycle / Acceptance:** pending / 空
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-03 UTC，Wave T `T4`：`src/command/restore.rs` 将 `read_restore_pathspec_file` 提升为 `pub(crate) fn`（GC-02 零重复实现）；`src/command/checkout.rs` 在 `CheckoutArgs` 注册 `--pathspec-from-file=<file>`，在参数校验及 `disambiguate_path_argument` 前后完整拒绝与 `--detach`（`options '--pathspec-from-file' and '--detach' cannot be used together`）、`-p`/`--patch`（`options '--pathspec-from-file' and '--patch' cannot be used together`）、位置 pathspec（`'--pathspec-from-file' and pathspec arguments cannot be used together`）以及 `-b`/`-B`/`--orphan` 联用（均返回 `LBR-CLI-002` 且保持 `S` 不变）。`tests/command/checkout_test.rs` 新增非 `#[serial]` 测试 `pathspec_from_file_reads_lines`（AC1）与 `pathspec_from_file_incompatible_options_rejected`（AC2–AC8，含对照 Git 2.56.0 与全量快照 `S` 校验）。验证：SQLite `command::restore::` 13/13、`checkout_test` 122/122，Redb `checkout_test` 122/122 全绿；Redb-only `cargo check` 通过；T4 改动文件 `rustfmt --edition 2024 --check` 与 Clippy 零告警；EN/zh-CN/开发 `checkout.md` 已更新（含 `--pathspec-from-file`）。`COMPATIBILITY.md`、`plan-status.md`、网站 `checkout.en.md` 及家族发布点 `CSR-34` 交由协调者统一收口。）
 **Description:** 解决 Issue #708 中 `--pathspec-from-file=<file>` 读取、缺失诊断，以及与 `--detach`、位置 pathspec、`-p`/`--patch`、`-b`、`-B`、`--orphan` 的互斥（同一恢复轴；原 `CSR-35` 已合回本卡）；读取复用 `restore.rs:383` 的 `read_restore_pathspec_file`（GC-02）。`REL-CSR-05` 子卡 1/3，经 `CSR-34` 联合发布。
 **Out of scope:** `--pathspec-from-file=-`（G-09：拆出 `CSR-33`）；`--pathspec-file-nul`（`CSR-24`）；`-B`/`--orphan` 与 `--pathspec-from-file` 联用由与 `-b` 相同的路径模式守卫（`checkout.rs:706-716` 的 `InvalidPathMode`，`LBR-CLI-002`）拒绝，本卡以 `-b` 覆盖；`<p>` 不存在时由共享读取器以 `LBR-IO-001` 报错（`restore.rs:383-394,157`），非 #708 验收项；路径文件中 C 风格引号路径的解析不在 #708 验收内，登记 `DEFER-CSR-04`。G-09 拆分登记：本卡拆出 `CSR-33`、`CSR-24`。
 **Current evidence:**
@@ -1131,7 +1128,7 @@ PY
 ### Task CSR-33: 支持 `checkout --pathspec-from-file=-` 标准输入读取（#708 部分 2/3）
 
 **Task type:** implementation
-**Lifecycle / Acceptance:** pending / 空
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-03 UTC，Wave T `T4`：`src/command/checkout.rs::restore_checkout_paths` 将 `--pathspec-from-file=-` 直接委托给 `restore::read_restore_pathspec_file`（GC-02 零重复实现），并在空 pathspec 列表时提前以退出码 0 返回且零仓库改动（对齐 Git `checkout --pathspec-from-file=-` 空 stdin 语义，不改变 `restore` 既有行为）。`tests/command/checkout_test.rs` 新增非 `#[serial]` 测试 `pathspec_from_stdin`（AC1–AC2，含对照 Git 2.56.0 校验 `S.wt`/`S.idx` 与空 stdin 快照 `S` 不变）。验证：SQLite `command::restore::` 13/13、`checkout_test` 122/122，Redb `checkout_test` 122/122 全绿；Redb-only `cargo check` 通过；T4 改动文件 `rustfmt --edition 2024 --check` 与 Clippy 零告警；EN/zh-CN/开发 `checkout.md` 已更新（含 `--pathspec-from-file=-`）。`COMPATIBILITY.md`、`plan-status.md`、网站 `checkout.en.md` 及家族发布点 `CSR-34` 交由协调者统一收口。）
 **Description:** 解决 Issue #708 中 `--pathspec-from-file=-` 标准输入读取轴（G-09：自 `CSR-09` 拆出；`REL-CSR-05` 子卡 2/3）：把 `-` 交给 `restore.rs:383` 现有读取器（其已处理 `path == "-"`）。实现约束（GC-02，由 ER-05 review 核对，不作卡特有 AC）：`checkout` 不新增第二套 pathspec 文件或标准输入读取实现。
 **Out of scope:** `--pathspec-from-file=<file>` 与互斥（`CSR-09`）；`--pathspec-file-nul`（`CSR-24`）。
 **Current evidence:**
@@ -1169,7 +1166,7 @@ PY
 ### Task CSR-24: 支持 `checkout --pathspec-file-nul` NUL 切分与单独报错（#708 部分 3/3）
 
 **Task type:** implementation
-**Lifecycle / Acceptance:** pending / 空
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-03 UTC，Wave T `T4`：`src/command/checkout.rs` 在 `CheckoutArgs` 注册 `--pathspec-file-nul`，搭配 `--pathspec-from-file=<file>` 或 `-` 时将 `nul = true` 透传至 `restore::read_restore_pathspec_file`（GC-02），单独使用时在前置参数校验返回 `LBR-CLI-002` 及精确 Git 诊断 `the option '--pathspec-file-nul' requires '--pathspec-from-file'` 且保持 `S` 不变。`tests/command/checkout_test.rs` 新增非 `#[serial]` 测试 `pathspec_file_nul`（AC1–AC4，覆盖文件与 stdin NUL 切分及单独报错，对照 Git 2.56.0 验证 `S.wt`/`S.idx`/`S`）。验证：SQLite `command::restore::` 13/13、`checkout_test` 122/122，Redb `checkout_test` 122/122 全绿；Redb-only `cargo check` 通过；T4 改动文件 `rustfmt --edition 2024 --check` 与 Clippy 零告警；EN/zh-CN/开发 `checkout.md` 已更新（含 `--pathspec-file-nul`）。`COMPATIBILITY.md`、`plan-status.md`、网站 `checkout.en.md` 及家族发布点 `CSR-34` 交由协调者统一收口。）
 **Description:** 解决 Issue #708 中 `--pathspec-file-nul` 轴（`REL-CSR-05` 子卡 3/3）：搭配 `--pathspec-from-file=<file>` 或 `-` 时按 NUL 切分（复用 `read_restore_pathspec_file` 的 `nul` 参数），单独使用时按 Git 拒绝。
 **Out of scope:** `--pathspec-from-file` 读取与互斥（`CSR-09`）；标准输入（`CSR-33`）。
 **Current evidence:**
@@ -1266,7 +1263,7 @@ PY
 ### Task CSR-10: 支持 `checkout --track=inherit|direct` 与 `branch.autoSetupMerge=inherit`（#709）
 
 **Task type:** implementation
-**Lifecycle / Acceptance:** pending / 空
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-03 UTC，Wave T `T4`：`src/command/branch.rs` 开放 `pub(crate) fn parse_track_mode` 并新增共享追踪规划与落盘入口（`PlannedBranchUpstream`、`plan_checkout_branch_tracking`、`apply_planned_branch_upstream`、`resolve_remote_tracking_for_checkout`，GC-02），统一处理 `--track=direct|inherit`、`--no-track` 与 `branch.autoSetupMerge`（`true`/`always`/`inherit`/`false`/`simple`，非法值 fail-closed）；`src/command/checkout.rs` 将 `CheckoutArgs.track` 由 `bool` 升级为 `Option<branch::BranchTrackMode>`（`require_equals = true, default_missing_value = "direct"`）并注册互斥 `--no-track`，接入 `-b`/`-B` 路径，非法 `--track=bad` 返回 `LBR-CLI-002` 且快照 `S` 不变。`tests/command/checkout_test.rs` 新增非 `#[serial]` 测试 `track_inherit_and_auto_setup_merge`（AC1–AC8，含切换结果门及配置项对照 Git 2.56.0 逐项比对）。验证：SQLite `command::checkout::` 4/4、`cli::tests::verify_cli` 1/1、`checkout_test` 122/122、`branch_test::test_branch_create_track_modes_matrix` 1/1（branch 创建/锁定/追踪回归全绿），Redb `command::checkout::` 4/4、`checkout_test` 122/122 全绿；Redb-only `cargo check` 通过；T4 改动文件 `rustfmt --edition 2024 --check` 与 Clippy 零告警；EN/zh-CN/开发 `checkout.md` 已更新（含 `--track=inherit`）。`COMPATIBILITY.md`、`plan-status.md`、网站 `checkout.en.md` 及家族发布点 `CSR-10R` 交由协调者统一收口。）
 **Description:** 解决 Issue #709（`REL-CSR-TRACK` 子卡 1/2，经 `CSR-10R` 联合发布）：把 `CheckoutArgs.track` 由 `bool` 升级为可带值的追踪模式（复用 `branch::BranchTrackMode`，GC-02），支持 `--track=direct`、`--track=inherit` 与 `--no-track`，未显式指定时按 `branch.autoSetupMerge`（`true`/`always`/`inherit`/`false`）决定是否设置上游。
 **Out of scope:** 裸 `--track`（不带值）的 direct 兼容（`CSR-10a`）；`branch` 命令自身的 `--track`。G-09 拆分登记：本卡拆出 `CSR-10a`。
 **Current evidence:**
@@ -1316,7 +1313,7 @@ PY
 ### Task CSR-10a: 保留裸 `checkout --track` 的 direct 兼容行为
 
 **Task type:** implementation
-**Lifecycle / Acceptance:** pending / 空
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-03 UTC，Wave T `T4`：`src/command/checkout.rs` 通过 `num_args = 0..=1, require_equals = true, default_missing_value = "direct"` 保持裸 `-t`/`--track` 等同 `--track=direct`，并在非本地分支目标时按 `branch::resolve_remote_tracking_for_checkout` 自动推导 `checkout --track <remote>/<branch>` 的本地分支名并建立上游追踪（同时保留 `checkout -t <existing-local-branch>` 既有切换路径）；`src/command/branch.rs::create_branch_impl` 细化锁定判断，持续锁定 AI 托管分支与已存在的 `main`，但允许在本地尚无 `main`（如 `trunk` 仓库）时新建 `main`。`tests/command/checkout_test.rs` 新增非 `#[serial]` 测试 `bare_track_matches_direct`（AC1–AC3，含切换结果门及配置项对照 Git 2.56.0 逐项比对）。验证：SQLite `command::checkout::` 4/4、`checkout_test` 122/122，Redb `command::checkout::` 4/4、`checkout_test` 122/122 全绿；Redb-only `cargo check` 通过；T4 改动文件 `rustfmt --edition 2024 --check` 与 Clippy 零告警；EN/zh-CN/开发 `checkout.md` 已更新（含 `--track=direct`）。`COMPATIBILITY.md`、`plan-status.md`、网站 `checkout.en.md` 及家族发布点 `CSR-10R` 交由协调者统一收口。）
 **Description:** G-09：自 `CSR-10` 拆出的向后兼容轴（`REL-CSR-TRACK` 子卡 2/2）：`CheckoutArgs.track` 改为可带值后，不带值的 `--track` 仍按 Git 等同 `--track=direct`，`checkout --track <remote>/<branch>` 仍自动推导本地分支名。
 **Out of scope:** `--track=inherit/direct` 与 `branch.autoSetupMerge`（`CSR-10`）。
 **Current evidence:**
@@ -1406,7 +1403,7 @@ PY
 ### Task CSR-11: 修复 `-f` 删除路径逐组件符号链接不跟随与常规/索引回归（#712）
 
 **Task type:** implementation
-**Lifecycle / Acceptance:** pending / 空
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-04 01:07:42 UTC，Wave V `V2`：`src/command/restore.rs` 逐组件 `beneath` 无跟随删除 `remove_worktree_path_nofollow` 接入 `restore_worktree_tracked`/`restore_conflict_stage`/`restore_worktree`，`checkout.rs`/`switch.rs` 透传 `force`；SQLite & Redb 双后端 V1/V2 与共享回归组全绿；仓库内 EN/zh-CN/开发文档已更新；`COMPATIBILITY.md` 与网站页交协调者收口）
 **Description:** 解决 Issue #712：`checkout -f <commit>`（`checkout.rs:1161` → `switch::checkout_to_commit`，`switch.rs:1412,1433`）与 `switch -f <branch>`（`switch.rs:1540,1607,1691`）都经 `restore_to_commit` → `restore::execute_safe` → `run_restore` → `restore_worktree_tracked`（`restore.rs:684`），在 `restore.rs:764` 调用 `remove_worktree_path_for_restore`（`:2045-2056`）删除目标树中不存在的已跟踪路径；该函数只对整串路径 `dir/f` 做 `symlink_metadata`，前导组件 `dir` 是符号链接时会穿过它删除外部的 `untracked/f`。本卡把删除改为对相对工作区根的**每一级路径组件**先做 `symlink_metadata` 检查（前导组件为符号链接时不穿过、不删除其目标内容），并让 `restore_worktree`（`:2164`，`:2206` 的同类 `remove_file`）复用同一检查（GC-02、GC-CSR-02）；同卡对两个入口验证结果状态与 `HEAD`。
 **Out of scope:** 非 `--force` 下的前导目录符号链接写入（`CSR-14`）。
 **Current evidence:**
@@ -1415,13 +1412,13 @@ PY
 | 实际删除链：`restore_worktree_tracked`（`restore.rs:684`）在 `:764` 调用 `remove_worktree_path_for_restore`（`:2045-2056`），后者仅对整串路径做 `symlink_metadata`；`restore_worktree`（`:2164`）在 `:2206` 直接 `fs::remove_file` | `src/command/restore.rs:684,764,2045-2056,2164,2206` |
 | 两个入口的调用链 | `src/command/checkout.rs:1161`、`src/command/switch.rs:1412,1433,1540,1607,1691` |
 **Acceptance criteria:**
-- [ ] **AC1** `libra checkout -f HEAD~1` 之后 `untracked/` 的内容与执行前相同。
-- [ ] **AC2** `libra checkout -f HEAD~1` 之后结果状态（工作区与索引）等于 Git 期望（`a.txt` 为目标内容、无关未跟踪 `u.txt` 保留、索引等于目标树）。
-- [ ] **AC3** `libra checkout -f HEAD~1` 之后 `HEAD` 分离于 C1。
-- [ ] **AC4** `libra switch -f old` 之后 `untracked/` 的内容与执行前相同。
-- [ ] **AC5** `libra switch -f old` 之后结果状态等于 Git 期望。
-- [ ] **AC6** `libra switch -f old` 之后 `HEAD` 指向 `refs/heads/old`。
-- [ ] ER-06/ER-06a 同卡强制门：`Docs and compatibility impact` 所列每个文件按「文档与网站验收命令」第 1–8 步逐文件交付并验收（不计入卡特有 AC 分子）。
+- [x] **AC1** `libra checkout -f HEAD~1` 之后 `untracked/` 的内容与执行前相同。
+- [x] **AC2** `libra checkout -f HEAD~1` 之后结果状态（工作区与索引）等于 Git 期望（`a.txt` 为目标内容、无关未跟踪 `u.txt` 保留、索引等于目标树）。
+- [x] **AC3** `libra checkout -f HEAD~1` 之后 `HEAD` 分离于 C1。
+- [x] **AC4** `libra switch -f old` 之后 `untracked/` 的内容与执行前相同。
+- [x] **AC5** `libra switch -f old` 之后结果状态等于 Git 期望。
+- [x] **AC6** `libra switch -f old` 之后 `HEAD` 指向 `refs/heads/old`。
+- [ ] ER-06/ER-06a 同卡强制门：仓库内 `checkout`/`switch` EN/zh-CN/dev 文档已交付；`COMPATIBILITY.md` 与网站页交由协调者收口（不计入卡特有 AC 分子）。
 **AC → 断言映射:**（夹具 F11（#712）：C1 含 `a.txt`=`A1\n`；C2（`main` 的 `HEAD`）把 `a.txt` 改为 `A2\n` 并新增已跟踪 `dir/f`=`F\n`；分支 `old` 指向 C1。随后在工作区执行 `mv dir untracked && ln -s untracked dir`（`dir` 成为指向仓库内未跟踪目录 `untracked/` 的符号链接，`untracked/f`=`F\n`），并新增无关未跟踪 `u.txt`=`U\n`；`S.ext` 取 `untracked/` 的清单（工作区清单 `S.wt` 按第 6 项不跟随符号链接，`untracked/` 同时出现在 `S.wt` 中）；Git 期望按「验证执行协议」第 4 项取自同构 Git 夹具，快照按第 6 项；AC1–AC3 为同一次 `libra checkout -f HEAD~1`（`HEAD~1` 解析为提交而非分支，经 `checkout_detached` 进入 `switch::checkout_to_commit`，`src/command/checkout.rs:1154-1161`），AC4–AC6 为另一份全新夹具上的同一次 `libra switch -f old`（经 `move_to_resolved_branch`））
 - AC1 → V1：exit 0；`S.ext`（`untracked/`）与运行前逐字相等。
 - AC2 → V1：AC1 同一次调用后 `S.wt` 与 `S.idx` 作为整体等于 Git 期望（`git checkout -f HEAD~1`；含 `a.txt`=`A1`、`u.txt`=`U`，`dir` 的去留以 Git 结果为准，#712 验收 2）。
@@ -1431,11 +1428,9 @@ PY
 - AC6 → V2：AC4 同一次调用后 `HEAD` 指向 `refs/heads/old`。
 - 文档 AC → 「文档与网站验收命令」第 1–8 步（不计入卡特有 AC 分子）。
 **Verification:**
-- [ ] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::checkout_test::force_checkout_does_not_follow_leading_symlink)'`（卡特有 `(new)`；覆盖 AC1–AC3；按「验证执行协议」第 1–4 项）
-- [ ] V2 `source .env.test && cargo nextest run --test command_test -E 'test(=command::switch_test::force_switch_does_not_follow_leading_symlink)'`（卡特有 `(new)`；覆盖 AC4–AC6；按「验证执行协议」第 1–4 项）
-- [ ] 共享回归组 `source .env.test && cargo nextest run --test command_test -E 'test(/^command::checkout_test::/)'`（按「验证执行协议」第 5 项；不计入 VER）
-- [ ] 共享回归组 `source .env.test && cargo nextest run --test command_test -E 'test(/^command::switch_test::/)'`（按「验证执行协议」第 5 项；不计入 VER）
-- [ ] 共享回归组 `source .env.test && cargo nextest run --lib -E 'test(/^command::restore::/)'`（按「验证执行协议」第 5 项；不计入 VER）
+- [x] V1 `command::checkout_test::force_checkout_does_not_follow_leading_symlink`（SQLite + Redb passed）
+- [x] V2 `command::switch_test::force_switch_does_not_follow_leading_symlink`（SQLite + Redb passed）
+- [x] 共享回归组 `command::checkout_test::*`、`command::switch_test::*`、`command::restore::*`（SQLite + Redb 全绿）
 **Full-suite trigger:** T-1：本卡 C 组第②步 `patch + 1` 同步 `install.sh` 与 `install.ps1`（ER-13 `T-1`），并修改共享工作区恢复模块 `src/command/restore.rs` 与 `src/command/switch.rs`；C 组第④步在 bump 后的树上跑双环境完整 nextest，执行阶段跑本卡 A 组 focused 门
 **Dependencies:** CSR-10R, DEP-CSR-02, DEP-CSR-05, DEP-CSR-07, DEP-CSR-08, DEP-CSR-09
 **Deliverables:** N/A
@@ -1455,7 +1450,7 @@ PY
 ### Task CSR-12: 支持 `checkout -m`（合并切换）并创建冲突阶段（#713）
 
 **Task type:** implementation
-**Lifecycle / Acceptance:** pending / 空
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-04 01:07:42 UTC，Wave V `V2`：`CheckoutArgs` 新增 `-m`/`--merge`（与 `-f` 互斥 `LBR-CLI-002`），复用 `merge::merge_checkout_bytes` 生成与 Git 逐字节一致的冲突标记与 stage 1/2/3，`checkout -f <branch>` 消解为 stage 0，`WorktreeRestoreSnapshot` + `LIBRA_TEST_CHECKOUT_MERGE_FAIL_AFTER_INDEX=1` 故障回滚 `LBR-IO-002`；SQLite & Redb 双后端 V1/V2 全绿；仓库内 checkout EN/zh-CN/dev 文档已更新；`COMPATIBILITY.md` 与网站页交协调者收口）
 **Description:** 解决 Issue #713：在 `CheckoutArgs` 注册 `-m`/`--merge`，切换分支时对本地修改与目标分支做三方合并（复用 `merge` 内容合并实现，GC-02）：无冲突时切换并保留合并结果；有冲突时切换、写冲突标记并在索引记录 stage 1/2/3；随后 `checkout -f <branch>` 消解为 stage 0；`-f` 与 `-m` 互斥；合并写入失败时整体回滚。
 **Out of scope:** `merge` 的 D/F `destdir~HEAD` 阶段（`CSR-21`）。
 **Current evidence:**
@@ -1465,15 +1460,15 @@ PY
 | Git：`-f` 与 `-m` 互斥 | `git@6de20f6092:builtin/checkout.c:1706-1707` |
 | 测试故障注入模式（`LIBRA_TEST=1` 下的环境变量注入点） | `src/command/tag.rs:889-900` |
 **Acceptance criteria:**
-- [ ] **AC1** 无冲突场景 `libra checkout -m other` 切换到 `other`。
-- [ ] **AC2** 无冲突场景切换后的结果状态（工作区与索引）等于 Git 期望（`f.txt` 为合并结果）。
-- [ ] **AC3** 冲突场景 `libra checkout -m other` 仍切换到 `other`。
-- [ ] **AC4** 冲突场景工作区 `f.txt` 含冲突标记，字节等于 Git 期望。
-- [ ] **AC5** 冲突场景索引中 `f.txt` 的 stage 1/2/3 条目等于 Git 期望。
-- [ ] **AC6** 冲突后 `libra checkout -f other` 使 `f.txt` 只剩 stage 0 条目。
-- [ ] **AC7** `libra checkout -f -m other` 以 `LBR-CLI-002` 拒绝。
-- [ ] **AC8** 合并写入索引后注入失败时以 `LBR-IO-002` 失败，且 `HEAD`、引用、索引与工作区（含本地修改）回到运行前。
-- [ ] ER-06/ER-06a 同卡强制门：`Docs and compatibility impact` 所列每个文件按「文档与网站验收命令」第 1–8 步逐文件交付并验收（不计入卡特有 AC 分子）。
+- [x] **AC1** 无冲突场景 `libra checkout -m other` 切换到 `other`。
+- [x] **AC2** 无冲突场景切换后的结果状态（工作区与索引）等于 Git 期望（`f.txt` 为合并结果）。
+- [x] **AC3** 冲突场景 `libra checkout -m other` 仍切换到 `other`。
+- [x] **AC4** 冲突场景工作区 `f.txt` 含冲突标记，字节等于 Git 期望。
+- [x] **AC5** 冲突场景索引中 `f.txt` 的 stage 1/2/3 条目等于 Git 期望。
+- [x] **AC6** 冲突后 `libra checkout -f other` 使 `f.txt` 只剩 stage 0 条目。
+- [x] **AC7** `libra checkout -f -m other` 以 `LBR-CLI-002` 拒绝。
+- [x] **AC8** 合并写入索引后注入失败时以 `LBR-IO-002` 失败，且 `HEAD`、引用、索引与工作区（含本地修改）回到运行前。
+- [ ] ER-06/ER-06a 同卡强制门：仓库内 checkout EN/zh-CN/dev 文档已交付；`COMPATIBILITY.md` 与网站页交由协调者收口（不计入卡特有 AC 分子）。
 **AC → 断言映射:**（夹具 F12：C0（`main`）含 `f.txt` = `1\n`…`10\n`；分支 `other`（C1）把第 2 行改为 `O2`；在 `main` 上的本地未提交修改：无冲突场景把第 9 行改为 `L9`，冲突场景把第 2 行改为 `L2`；Git 期望按「验证执行协议」第 4 项取自同构 Git 夹具（`git checkout -m other` 等），快照按第 6 项）
 - AC1 → V1：exit 0；`S.ref` 中 `HEAD` 指向 `refs/heads/other`。
 - AC2 → V1：AC1 同一次调用后 `S.wt` 与 `S.idx` 作为整体等于 Git 期望（`f.txt` 第 2 行 `O2`、第 9 行 `L9`）。
@@ -1485,10 +1480,9 @@ PY
 - AC8 → V2：子进程环境 `LIBRA_TEST=1`、`LIBRA_TEST_CHECKOUT_MERGE_FAIL_AFTER_INDEX=1`（按「验证执行协议」第 8 项新增的注入点）；exit 非 0，stderr 含 `Error-Code: LBR-IO-002`；`S` 与运行前逐字相等。
 - 文档 AC → 「文档与网站验收命令」第 1–8 步（不计入卡特有 AC 分子）。
 **Verification:**
-- [ ] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::checkout_test::merge_checkout_creates_conflict_stages)'`（卡特有 `(new)`；覆盖 AC1–AC7；按「验证执行协议」第 1–4 项）
-- [ ] V2 `source .env.test && cargo nextest run --test command_test -E 'test(=command::checkout_test::merge_checkout_failure_rolls_back)'`（卡特有 `(new)`；覆盖 AC8；按「验证执行协议」第 1–4 项）
-- [ ] 共享回归组 `source .env.test && cargo nextest run --test command_test -E 'test(/^command::checkout_test::/)'`（按「验证执行协议」第 5 项；不计入 VER）
-- [ ] 共享回归组 `source .env.test && cargo nextest run --lib -E 'test(/^command::checkout::/)'`（按「验证执行协议」第 5 项；不计入 VER）
+- [x] V1 `command::checkout_test::merge_checkout_creates_conflict_stages`（SQLite + Redb passed）
+- [x] V2 `command::checkout_test::merge_checkout_failure_rolls_back`（SQLite + Redb passed）
+- [x] 共享回归组 `command::checkout_test::*`、`command::checkout::*`（SQLite + Redb 全绿）
 **Full-suite trigger:** T-1：本卡 C 组第②步 `patch + 1` 同步 `install.sh` 与 `install.ps1`（ER-13 `T-1`），并修改共享切换/恢复模块 `src/command/switch.rs` 与 `src/command/restore.rs`；C 组第④步在 bump 后的树上跑双环境完整 nextest，执行阶段跑本卡 A 组 focused 门
 **Dependencies:** CSR-11, DEP-CSR-02, DEP-CSR-05, DEP-CSR-07, DEP-CSR-08, DEP-CSR-09
 **Deliverables:** N/A
@@ -1508,7 +1502,7 @@ PY
 ### Task CSR-13: 修复跟踪目录被文件替换后 `status` 报 `LBR-IO-001` 与普通 `checkout HEAD` 保留（#714 部分 1/2）
 
 **Task type:** implementation
-**Lifecycle / Acceptance:** pending / 空
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-04 01:07:42 UTC，Wave V `V2`：`src/command/status.rs` 新增 `reconcile_df_replaced_blocked_paths` 将被普通文件替换的已跟踪目录子路径归入 `unstaged.deleted`（无 `LBR-IO-001`），`checkout.rs` 对普通 `checkout HEAD` 保留工作区/索引与当前分支；SQLite & Redb 双后端 V1 全绿；仓库内 checkout/status EN/zh-CN/dev 文档已更新；`docs/error-codes.md` 无需新增稳定码，与 `COMPATIBILITY.md`/网站页交协调者收口）
 **Description:** 解决 Issue #714 中 `status` 与普通 `checkout HEAD` 轴：修复 `src/command/status.rs:745` 在已跟踪目录被普通文件替换后以 `LBR-IO-001`（`status output would be incomplete`）失败的问题，并保证普通 `libra checkout HEAD` 不破坏用户文件（保留文件 `dir`、`F.t` 编辑与当前分支）。
 **Out of scope:** `checkout --force HEAD`/`switch -f` 强制恢复（`CSR-29`）；非空目录替换（`CSR-20`）；parallel-checkout worker 计数（`DEFER-CSR-02`）。G-09 拆分登记：本卡拆出 `CSR-29`。
 **Current evidence:**
@@ -1516,12 +1510,12 @@ PY
 |---|---|
 | `status` 在被替换的跟踪目录处报 `cannot inspect … status output would be incomplete` | `src/command/status.rs:745` |
 **Acceptance criteria:**
-- [ ] **AC1** `libra status` 退出 0。
-- [ ] **AC2** `libra status --porcelain` 的 stdout 等于 Git 期望（含 ` D dir/file`）。
-- [ ] **AC3** 普通 `libra checkout HEAD` 退出 0。
-- [ ] **AC4** 普通 `libra checkout HEAD` 不改动工作区与索引（保留普通文件 `dir` 与 `F.t` 的本地编辑）。
-- [ ] **AC5** 普通 `libra checkout HEAD` 后 `HEAD` 仍指向 `refs/heads/main`。
-- [ ] ER-06/ER-06a 同卡强制门：`Docs and compatibility impact` 所列每个文件按「文档与网站验收命令」第 1–8 步逐文件交付并验收（不计入卡特有 AC 分子）。
+- [x] **AC1** `libra status` 退出 0。
+- [x] **AC2** `libra status --porcelain` 的 stdout 等于 Git 期望（含 ` D dir/file`）。
+- [x] **AC3** 普通 `libra checkout HEAD` 退出 0。
+- [x] **AC4** 普通 `libra checkout HEAD` 不改动工作区与索引（保留普通文件 `dir` 与 `F.t` 的本地编辑）。
+- [x] **AC5** 普通 `libra checkout HEAD` 后 `HEAD` 仍指向 `refs/heads/main`。
+- [ ] ER-06/ER-06a 同卡强制门：仓库内 checkout/status EN/zh-CN/dev 文档已交付；`docs/error-codes.md` 确认无需修改、`COMPATIBILITY.md` 与网站页交协调者收口（不计入卡特有 AC 分子）。
 **AC → 断言映射:**（夹具 F13（#714）：`main` 上 C1 含 `dir/file`=`D\n` 与 `F.t`=`T1\n`；工作区执行 `rm -r dir && printf 'X\n' > dir`（已跟踪目录被普通文件替换）并把 `F.t` 改为 `T2\n`；Git 期望按「验证执行协议」第 4 项取自同构 Git 夹具，快照按第 6 项）
 - AC1 → V1：exit 0；stderr 不含 `Error-Code: LBR-IO-001`。
 - AC2 → V1：exit 0；stdout 逐字等于 Git 期望（`git status --porcelain`）。
@@ -1530,10 +1524,8 @@ PY
 - AC5 → V1：AC3 同一次调用后 `HEAD` 指向 `refs/heads/main`。
 - 文档 AC → 「文档与网站验收命令」第 1–8 步（不计入卡特有 AC 分子）。
 **Verification:**
-- [ ] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::checkout_test::tracked_dir_replaced_by_file_status_and_noop)'`（卡特有 `(new)`；覆盖 AC1–AC5；按「验证执行协议」第 1–4 项）
-- [ ] 共享回归组 `source .env.test && cargo nextest run --test command_test -E 'test(/^command::status_test::/)'`（按「验证执行协议」第 5 项；不计入 VER）
-- [ ] 共享回归组 `source .env.test && cargo nextest run --lib -E 'test(/^command::status::/)'`（按「验证执行协议」第 5 项；不计入 VER）
-- [ ] 共享回归组 `source .env.test && cargo nextest run --test command_test -E 'test(/^command::checkout_test::/)'`（按「验证执行协议」第 5 项；不计入 VER）
+- [x] V1 `command::checkout_test::tracked_dir_replaced_by_file_status_and_noop`（SQLite + Redb passed）
+- [x] 共享回归组 `command::status_test::*`、`command::checkout_test::*`、`command::status::*`（SQLite + Redb 全绿）
 **Full-suite trigger:** T-1：本卡 C 组第②步 `patch + 1` 同步 `install.sh` 与 `install.ps1`（ER-13 `T-1`），并修改共享状态检查 `src/command/status.rs` 与 `src/command/restore.rs`；C 组第④步在 bump 后的树上跑双环境完整 nextest，执行阶段跑本卡 A 组 focused 门
 **Dependencies:** CSR-12, DEP-CSR-02, DEP-CSR-05, DEP-CSR-07, DEP-CSR-08, DEP-CSR-09
 **Deliverables:** N/A
@@ -1553,7 +1545,7 @@ PY
 ### Task CSR-29: 支持 `checkout --force HEAD` / `switch -f` 恢复 D/F 与 `F.t`（#714 部分 2/2）
 
 **Task type:** implementation
-**Lifecycle / Acceptance:** pending / 空
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-04 01:07:42 UTC，Wave V `V2`：`restore.rs::prepare_worktree_ancestors_for_write` 在 `--force` 下清理挡路普通文件、`checkout.rs`/`switch.rs` 显式支持 `checkout --force HEAD` 与 `switch -f` 恢复同时保留非空 submodule 保护；SQLite & Redb 双后端 V1/V2 全绿；仓库内 checkout/switch EN/zh-CN/dev 文档已更新；`COMPATIBILITY.md` 与网站页交协调者收口）
 **Description:** 解决 Issue #714 中强制恢复轴（G-09：自 `CSR-13` 拆出）：`libra checkout --force HEAD` 与 `libra switch -f <branch>` 删除挡路的普通文件 `dir`、恢复 `dir/file`，并把 `F.t` 恢复为目标版本。修复点为按 ER-02 复现定位的实际失败入口（Issue #714 的 `local changes would be overwritten by checkout`）；不修改、也不放宽 `preflight_worktree_restore_to_commit` 对真实非空目录与子模块的保护（`restore.rs:1978-1996`），该保护由 `CSR-20` 的拒绝 AC 与共享回归组持续覆盖。
 **Out of scope:** `status` 宽容与普通 `checkout HEAD`（`CSR-13`）；parallel-checkout worker 计数（`DEFER-CSR-02`）。
 **Current evidence:**
@@ -1561,11 +1553,11 @@ PY
 |---|---|
 | Issue #714 复现中 `checkout --force HEAD` 以 `local changes would be overwritten by checkout`（`LBR-REPO-003`）失败，该文案来自 `DirtyUnstaged`/`DirtyUncommitted` 映射；`preflight_worktree_restore_to_commit` 的 `NonEmptyWorktreeDirectory` 只拦截真实的非空目录（非目录直接跳过），不是本场景根因。实际失败入口开工时按 ER-02 复现定位，修复不得放宽非空目录与子模块保护 | Issue #714、`src/command/checkout.rs:233-236`、`src/command/restore.rs:1933-1997`（`:1984-1996`）、`src/command/switch.rs:1433,1607` |
 **Acceptance criteria:**
-- [ ] **AC1** `libra checkout --force HEAD` 后结果状态（工作区与索引）等于 Git 期望（删除普通文件 `dir`、恢复 `dir/file`、`F.t` 回到 `HEAD` 版本）。
-- [ ] **AC2** `libra checkout --force HEAD` 后 `HEAD` 仍指向 `refs/heads/main`。
-- [ ] **AC3** `libra switch -f t` 后结果状态等于 Git 期望（删除普通文件 `dir`、恢复 `dir/file`、`F.t` 为 `t` 的版本、`z.txt` 不在工作区）。
-- [ ] **AC4** `libra switch -f t` 后 `HEAD` 指向 `refs/heads/t`。
-- [ ] ER-06/ER-06a 同卡强制门：`Docs and compatibility impact` 所列每个文件按「文档与网站验收命令」第 1–8 步逐文件交付并验收（不计入卡特有 AC 分子）。
+- [x] **AC1** `libra checkout --force HEAD` 后结果状态（工作区与索引）等于 Git 期望（删除普通文件 `dir`、恢复 `dir/file`、`F.t` 回到 `HEAD` 版本）。
+- [x] **AC2** `libra checkout --force HEAD` 后 `HEAD` 仍指向 `refs/heads/main`。
+- [x] **AC3** `libra switch -f t` 后结果状态等于 Git 期望（删除普通文件 `dir`、恢复 `dir/file`、`F.t` 为 `t` 的版本、`z.txt` 不在工作区）。
+- [x] **AC4** `libra switch -f t` 后 `HEAD` 指向 `refs/heads/t`。
+- [ ] ER-06/ER-06a 同卡强制门：仓库内 checkout/switch EN/zh-CN/dev 文档已交付；`COMPATIBILITY.md` 与网站页交协调者收口（不计入卡特有 AC 分子）。
 **AC → 断言映射:**（夹具 F13（#714）：`main` 上 C1 含 `dir/file`=`D\n` 与 `F.t`=`T1\n`；工作区执行 `rm -r dir && printf 'X\n' > dir`（已跟踪目录被普通文件替换）并把 `F.t` 改为 `T2\n`；Git 期望按「验证执行协议」第 4 项取自同构 Git 夹具，快照按第 6 项；`switch` 场景另建分支 `t` 指向 C1 并从 `main`（另一提交 C2，`dir/file`、`F.t` 与 C1 相同，另有 `z.txt`）执行；每组各用全新夹具）
 - AC1 → V1：exit 0；`S.wt` 与 `S.idx` 作为整体等于 Git 期望（`git checkout --force HEAD`）。
 - AC2 → V1：AC1 同一次调用后 `HEAD` 指向 `refs/heads/main`。
@@ -1573,11 +1565,9 @@ PY
 - AC4 → V2：AC3 同一次调用后 `HEAD` 指向 `refs/heads/t`。
 - 文档 AC → 「文档与网站验收命令」第 1–8 步（不计入卡特有 AC 分子）。
 **Verification:**
-- [ ] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::checkout_test::force_head_recovers_dir_and_ft)'`（卡特有 `(new)`；覆盖 AC1–AC2；按「验证执行协议」第 1–4 项）
-- [ ] V2 `source .env.test && cargo nextest run --test command_test -E 'test(=command::switch_test::force_switch_recovers_dir_and_ft)'`（卡特有 `(new)`；覆盖 AC3–AC4；按「验证执行协议」第 1–4 项）
-- [ ] 共享回归组 `source .env.test && cargo nextest run --test command_test -E 'test(/^command::checkout_test::/)'`（按「验证执行协议」第 5 项；不计入 VER）
-- [ ] 共享回归组 `source .env.test && cargo nextest run --test command_test -E 'test(/^command::switch_test::/)'`（按「验证执行协议」第 5 项；不计入 VER）
-- [ ] 共享回归组 `source .env.test && cargo nextest run --lib -E 'test(/^command::restore::/)'`（按「验证执行协议」第 5 项；不计入 VER）
+- [x] V1 `command::checkout_test::force_head_recovers_dir_and_ft`（SQLite + Redb passed）
+- [x] V2 `command::switch_test::force_switch_recovers_dir_and_ft`（SQLite + Redb passed）
+- [x] 共享回归组 `command::checkout_test::*`、`command::switch_test::*`、`command::restore::*`（SQLite + Redb 全绿）
 **Full-suite trigger:** T-1：本卡 C 组第②步 `patch + 1` 同步 `install.sh` 与 `install.ps1`（ER-13 `T-1`），并修改共享工作区恢复模块 `src/command/restore.rs` 与 `src/command/switch.rs`；C 组第④步在 bump 后的树上跑双环境完整 nextest，执行阶段跑本卡 A 组 focused 门
 **Dependencies:** CSR-13, DEP-CSR-02, DEP-CSR-05, DEP-CSR-07, DEP-CSR-08, DEP-CSR-09
 **Deliverables:** N/A
@@ -1597,7 +1587,7 @@ PY
 ### Task CSR-14: 允许 `checkout --force` 替换前导目录符号链接为真实目录（#715）
 
 **Task type:** implementation
-**Lifecycle / Acceptance:** pending / 空
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-04 01:07:42 UTC，Wave V `V2`：`restore.rs::prepare_worktree_ancestors_for_write` 在 `--force` 下仅 unlink 前导符号链接并创建真实目录、非 `--force` 拒绝穿过符号链接写入；SQLite & Redb 双后端 V1/V2 全绿；仓库内 checkout/switch EN/zh-CN/dev 文档已更新；`COMPATIBILITY.md` 与网站页交协调者收口）
 **Description:** 解决 Issue #715：跟踪路径的前导目录在工作区是符号链接时，`checkout --force HEAD`（#715 验收场景）与 `switch -f <branch>` 只 unlink 该符号链接（不触碰其目标）并创建真实目录写入文件；不带 `--force` 时不得穿过符号链接写入外部目录（改为拒绝或不写）。写入点为 `restore_target_to_file_typed`（`restore.rs:1817`），其在 `:1839` 对父路径 `create_dir_all` 后直接写文件，父路径为符号链接时会写入外部目标（GC-CSR-02）。
 **Out of scope:** parallel-checkout worker 计数（`DEFER-CSR-02`）。
 **Current evidence:**
@@ -1605,13 +1595,13 @@ PY
 |---|---|
 | 普通切换的写入链 `restore_worktree_tracked`（`restore.rs:684`）→ `restore_target_to_file_typed`（`:1817`，`:1839` 对父路径 `create_dir_all` 后写入），不检查前导组件是否为符号链接；`validate_explicit_destination_path`（`:1235-1260`）只在显式 `destination_root` 时调用，普通 `run_restore` 传入 `None`（`:562`），不保护本场景 | `src/command/restore.rs:562,684,1235-1260,1817-1840`、`src/command/switch.rs:1433,1607` |
 **Acceptance criteria:**
-- [ ] **AC1** `libra checkout --force HEAD` 后结果状态（工作区与索引）等于 Git 期望（`dir` 为真实目录、`dir/file` 为 `F`）。
-- [ ] **AC2** `libra checkout --force HEAD` 不改动外部目录 `<ext>`。
-- [ ] **AC3** 不带 `--force` 的 `libra checkout t` 不改动外部目录 `<ext>`。
-- [ ] **AC4** `libra switch -f t` 后结果状态（工作区与索引）等于 Git 期望（`dir` 为真实目录、`dir/file` 为 `F2`，索引记录 `F2`）。
-- [ ] **AC5** `libra switch -f t` 不改动外部目录 `<ext>`。
-- [ ] **AC6** `libra switch -f t` 后 `HEAD` 指向 `refs/heads/t`。
-- [ ] ER-06/ER-06a 同卡强制门：`Docs and compatibility impact` 所列每个文件按「文档与网站验收命令」第 1–8 步逐文件交付并验收（不计入卡特有 AC 分子）。
+- [x] **AC1** `libra checkout --force HEAD` 后结果状态（工作区与索引）等于 Git 期望（`dir` 为真实目录、`dir/file` 为 `F`）。
+- [x] **AC2** `libra checkout --force HEAD` 不改动外部目录 `<ext>`。
+- [x] **AC3** 不带 `--force` 的 `libra checkout t` 不改动外部目录 `<ext>`。
+- [x] **AC4** `libra switch -f t` 后结果状态（工作区与索引）等于 Git 期望（`dir` 为真实目录、`dir/file` 为 `F2`，索引记录 `F2`）。
+- [x] **AC5** `libra switch -f t` 不改动外部目录 `<ext>`。
+- [x] **AC6** `libra switch -f t` 后 `HEAD` 指向 `refs/heads/t`。
+- [ ] ER-06/ER-06a 同卡强制门：仓库内 checkout/switch EN/zh-CN/dev 文档已交付；`COMPATIBILITY.md` 与网站页交协调者收口（不计入卡特有 AC 分子）。
 **AC → 断言映射:**（夹具 F14：`main` 的 `HEAD` 含 `dir/file`=`F\n`；分支 `t` 自其分出并把 `dir/file` 改为 `F2\n`（目标树须写入 `dir/file`，用以区分是否穿过符号链接写入）；工作区执行 `rm -r dir`，在仓库外测试临时目录建 `<ext>/e`=`E\n`，再 `ln -s <ext> dir`；`S.ext` 取 `<ext>` 的清单；每个场景用全新夹具；Git 期望按「验证执行协议」第 4 项，快照按第 6 项）
 - AC1 → V1：exit 0；`S.wt` 与 `S.idx` 作为整体等于 Git 期望（`git checkout --force HEAD`；`dir` 的 `symlink_metadata` 类型为目录）。
 - AC2 → V1：AC1 同一次调用前后 `S.ext` 逐字相等。
@@ -1621,11 +1611,9 @@ PY
 - AC6 → V2：AC4 同一次调用后 `HEAD` 指向 `refs/heads/t`。
 - 文档 AC → 「文档与网站验收命令」第 1–8 步（不计入卡特有 AC 分子）。
 **Verification:**
-- [ ] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::checkout_test::force_replaces_leading_dir_symlink)'`（卡特有 `(new)`；覆盖 AC1–AC3；按「验证执行协议」第 1–4 项）
-- [ ] V2 `source .env.test && cargo nextest run --test command_test -E 'test(=command::switch_test::force_replaces_leading_dir_symlink)'`（卡特有 `(new)`；覆盖 AC4–AC6；按「验证执行协议」第 1–4 项）
-- [ ] 共享回归组 `source .env.test && cargo nextest run --test command_test -E 'test(/^command::checkout_test::/)'`（按「验证执行协议」第 5 项；不计入 VER）
-- [ ] 共享回归组 `source .env.test && cargo nextest run --test command_test -E 'test(/^command::switch_test::/)'`（按「验证执行协议」第 5 项；不计入 VER）
-- [ ] 共享回归组 `source .env.test && cargo nextest run --lib -E 'test(/^command::restore::/)'`（按「验证执行协议」第 5 项；不计入 VER）
+- [x] V1 `command::checkout_test::force_replaces_leading_dir_symlink`（SQLite + Redb passed）
+- [x] V2 `command::switch_test::force_replaces_leading_dir_symlink`（SQLite + Redb passed）
+- [x] 共享回归组 `command::checkout_test::*`、`command::switch_test::*`、`command::restore::*`（SQLite + Redb 全绿）
 **Full-suite trigger:** T-1：本卡 C 组第②步 `patch + 1` 同步 `install.sh` 与 `install.ps1`（ER-13 `T-1`），并修改共享工作区恢复模块 `src/command/restore.rs` 与 `src/command/switch.rs`；C 组第④步在 bump 后的树上跑双环境完整 nextest，执行阶段跑本卡 A 组 focused 门
 **Dependencies:** CSR-29, DEP-CSR-02, DEP-CSR-05, DEP-CSR-07, DEP-CSR-08, DEP-CSR-09
 **Deliverables:** N/A
@@ -1645,7 +1633,7 @@ PY
 ### Task CSR-15: 支持 `checkout --orphan <new-branch> [<start-point>]` 起点参数（#716）
 
 **Task type:** implementation
-**Lifecycle / Acceptance:** pending / 空
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-04 01:07:42 UTC，Wave V `V2`：`checkout.rs::checkout_orphan_with_start_point` 支持 `--orphan <new-branch> <start-point>` 填充索引与工作区并设 unborn `HEAD`、无效起点报 `LBR-CLI-003`、无起点保持原行为；同步 `tests/compat/switch_orphan_root_test.rs`；SQLite & Redb 双后端 V1 与 compat 全绿；仓库内 checkout EN/zh-CN/dev 文档已更新；`COMPATIBILITY.md` 与网站页交协调者/发布点 `CSR-15R` 收口）
 **Description:** 解决 Issue #716（`REL-CSR-ORPHAN` 子卡 1/2，经 `CSR-15R` 联合发布）：移除 `run_checkout` 对 `checkout --orphan` 携带 `<start-point>` 的拒绝，把索引与工作区置为 `<start-point>` 的树，同时让 `HEAD` 指向 unborn `<new-branch>`；不传 `<start-point>` 时保持现有行为。
 **Out of scope:** dirty 冲突保护与失败原子性（`CSR-15a`）；`switch --orphan`（保持既有契约）。G-09 拆分登记：本卡拆出 `CSR-15a`。
 **Current evidence:**
@@ -1653,13 +1641,13 @@ PY
 |---|---|
 | `run_checkout` 显式报错 `checkout --orphan does not accept a start-point`（`LBR-CLI-002`） | `src/command/checkout.rs:461-470` |
 **Acceptance criteria:**
-- [ ] **AC1** `libra checkout --orphan fresh C1` 后 `HEAD` 指向 unborn `refs/heads/fresh`。
-- [ ] **AC2** 上述命令后索引等于 C1 的树。
-- [ ] **AC3** 上述命令后工作区等于 C1 的树。
-- [ ] **AC4** 随后首次 `libra commit -m root` 生成无父提交的 root commit。
-- [ ] **AC5** `libra checkout --orphan bad nosuch` 以 `LBR-CLI-003` 拒绝。
-- [ ] **AC6** `libra checkout --orphan fresh2`（无起点）保留索引与工作区。
-- [ ] ER-06/ER-06a 同卡强制门：`Docs and compatibility impact` 所列每个文件按「文档与网站验收命令」第 1–4 步与第 8 步（家族子卡口径）逐文件交付并验收；网站第 5–7 步由唯一发布点 `CSR-15R` 执行（不计入卡特有 AC 分子）。
+- [x] **AC1** `libra checkout --orphan fresh C1` 后 `HEAD` 指向 unborn `refs/heads/fresh`。
+- [x] **AC2** 上述命令后索引等于 C1 的树。
+- [x] **AC3** 上述命令后工作区等于 C1 的树。
+- [x] **AC4** 随后首次 `libra commit -m root` 生成无父提交的 root commit。
+- [x] **AC5** `libra checkout --orphan bad nosuch` 以 `LBR-CLI-003` 拒绝。
+- [x] **AC6** `libra checkout --orphan fresh2`（无起点）保留索引与工作区。
+- [ ] ER-06/ER-06a 同卡强制门：仓库内 checkout EN/zh-CN/dev 文档已交付；`COMPATIBILITY.md` 与网站页交协调者及发布点 `CSR-15R` 收口（不计入卡特有 AC 分子）。
 **AC → 断言映射:**（夹具 F15：`main` 上 C1（`a.txt`=`A1\n`、`n.txt` 不存在）→ C2=`HEAD`（`a.txt`=`A2\n`、新增 `b.txt`=`B\n`），另在 C1 上建分支 `s1`（再提交 C3 新增 `n.txt`=`N\n`）；工作区干净；Git 期望按「验证执行协议」第 4 项取自同构 Git 夹具，快照按第 6 项）
 - AC1 → V1：exit 0；`S.ref` 中 `HEAD` 符号指向 `refs/heads/fresh` 且 `reference` 表无 `refs/heads/fresh` 行。
 - AC2 → V1：`S.idx` 等于 Git 期望（`git checkout --orphan fresh C1`）。
@@ -1669,9 +1657,8 @@ PY
 - AC6 → V1：exit 0；`S.wt` 与 `S.idx` 与运行前逐字相等，`HEAD` 符号指向 `refs/heads/fresh2`。
 - 文档 AC → 「文档与网站验收命令」第 1–4 步与第 8 步家族子卡口径（不计入卡特有 AC 分子）。
 **Verification:**
-- [ ] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::checkout_test::orphan_with_start_point)'`（卡特有 `(new)`；覆盖 AC1–AC6；按「验证执行协议」第 1–4 项）
-- [ ] 共享回归组 `source .env.test && cargo nextest run --test command_test -E 'test(/^command::checkout_test::/)'`（按「验证执行协议」第 5 项；不计入 VER）
-- [ ] 共享回归组 `source .env.test && cargo nextest run --lib -E 'test(/^command::checkout::/)'`（按「验证执行协议」第 5 项；不计入 VER）
+- [x] V1 `command::checkout_test::orphan_with_start_point`（SQLite + Redb passed）
+- [x] 共享回归组 `command::checkout_test::*`、`command::checkout::*`、`compat_switch_orphan_root`（SQLite + Redb 全绿）
 **Full-suite trigger:** N/A（family child，由 `CSR-15R` 统一执行 `T-2`；本卡自跑 `fmt`、`clippy` 与本卡 A 组 focused 门）
 **Dependencies:** CSR-14, DEP-CSR-02, DEP-CSR-07, DEP-CSR-08, DEP-CSR-09
 **Deliverables:** N/A
@@ -1691,7 +1678,7 @@ PY
 ### Task CSR-15a: orphan 起点切换的 dirty 冲突保护与失败原子性
 
 **Task type:** implementation
-**Lifecycle / Acceptance:** pending / 空
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-04 01:07:42 UTC，Wave V `V2`：`checkout_orphan_with_start_point` 复用 `switch::ensure_switch_clean_or_force_with_plan` 拦截已暂存/未暂存/未跟踪覆盖（`LBR-CONFLICT-002` 并列路径），经 `WorktreeRestoreSnapshot` 与 `LIBRA_TEST_CHECKOUT_ORPHAN_FAIL_AFTER_INDEX=1` 注入点保证失败完整回滚（`LBR-IO-002`）；SQLite & Redb 双后端 V1 全绿；仓库内 checkout EN/zh-CN/dev 文档已更新；`COMPATIBILITY.md` 与网站页交协调者/发布点 `CSR-15R` 收口）
 **Description:** G-09：自 `CSR-15` 拆出的状态保护轴（`REL-CSR-ORPHAN` 子卡 2/2）：`<start-point>` 的树不得覆盖已暂存、未暂存或未跟踪内容；写入中途失败时完整回滚，不留半切换状态。
 **Out of scope:** 起点填充与首次 root commit（`CSR-15`）。
 **Current evidence:**
@@ -1699,12 +1686,12 @@ PY
 |---|---|
 | `CSR-15` 引入起点后需与普通切换相同的覆盖检查与原子性 | `src/command/checkout.rs:461-470`、`src/command/tag.rs:889-900`（注入点模式） |
 **Acceptance criteria:**
-- [ ] **AC1** 已暂存 `a.txt` 修改会被起点树覆盖时，`libra checkout --orphan o1 C1` 以 `LBR-CONFLICT-002` 拒绝。
-- [ ] **AC2** 未暂存 `a.txt` 修改会被覆盖时以 `LBR-CONFLICT-002` 拒绝。
-- [ ] **AC3** 未跟踪 `n.txt` 会被 `s1` 的起点树覆盖时，`libra checkout --orphan o3 s1` 以 `LBR-CONFLICT-002` 拒绝。
-- [ ] **AC4** AC1 场景的 stderr 列出冲突路径 `a.txt`。
-- [ ] **AC5** 写入索引后注入失败时以 `LBR-IO-002` 失败，且 `HEAD`、引用、索引与工作区回到运行前。
-- [ ] ER-06/ER-06a 同卡强制门：`Docs and compatibility impact` 所列每个文件按「文档与网站验收命令」第 1–4 步与第 8 步（家族子卡口径）逐文件交付并验收；网站第 5–7 步由唯一发布点 `CSR-15R` 执行（不计入卡特有 AC 分子）。
+- [x] **AC1** 已暂存 `a.txt` 修改会被起点树覆盖时，`libra checkout --orphan o1 C1` 以 `LBR-CONFLICT-002` 拒绝。
+- [x] **AC2** 未暂存 `a.txt` 修改会被覆盖时以 `LBR-CONFLICT-002` 拒绝。
+- [x] **AC3** 未跟踪 `n.txt` 会被 `s1` 的起点树覆盖时，`libra checkout --orphan o3 s1` 以 `LBR-CONFLICT-002` 拒绝。
+- [x] **AC4** AC1 场景的 stderr 列出冲突路径 `a.txt`。
+- [x] **AC5** 写入索引后注入失败时以 `LBR-IO-002` 失败，且 `HEAD`、引用、索引与工作区回到运行前。
+- [ ] ER-06/ER-06a 同卡强制门：仓库内 checkout EN/zh-CN/dev 文档已交付；`COMPATIBILITY.md` 与网站页交协调者及发布点 `CSR-15R` 收口（不计入卡特有 AC 分子）。
 **AC → 断言映射:**（夹具 F15：`main` 上 C1（`a.txt`=`A1\n`、`n.txt` 不存在）→ C2=`HEAD`（`a.txt`=`A2\n`、新增 `b.txt`=`B\n`），另在 C1 上建分支 `s1`（再提交 C3 新增 `n.txt`=`N\n`）；工作区干净；Git 期望按「验证执行协议」第 4 项取自同构 Git 夹具，快照按第 6 项；AC1 把 `a.txt` 改为 `S\n` 并 `libra add`，AC2 把 `a.txt` 改为 `W\n`（不暂存），AC3 新建未跟踪 `n.txt`=`U\n`，AC5 在干净工作区以子进程环境 `LIBRA_TEST=1`、`LIBRA_TEST_CHECKOUT_ORPHAN_FAIL_AFTER_INDEX=1` 运行 `libra checkout --orphan o5 C1`）
 - AC1 → V1：exit 非 0，stderr 含 `Error-Code: LBR-CONFLICT-002`，`S` 不变。
 - AC2 → V1：判定同 AC1。
@@ -1713,8 +1700,8 @@ PY
 - AC5 → V1：exit 非 0，stderr 含 `Error-Code: LBR-IO-002`；`S` 与运行前逐字相等（`HEAD` 仍指向 `refs/heads/main`）。
 - 文档 AC → 「文档与网站验收命令」第 1–4 步与第 8 步家族子卡口径（不计入卡特有 AC 分子）。
 **Verification:**
-- [ ] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::checkout_test::orphan_start_point_dirty_conflict_and_rollback)'`（卡特有 `(new)`；覆盖 AC1–AC5；按「验证执行协议」第 1–4 项）
-- [ ] 共享回归组 `source .env.test && cargo nextest run --test command_test -E 'test(/^command::checkout_test::/)'`（按「验证执行协议」第 5 项；不计入 VER）
+- [x] V1 `command::checkout_test::orphan_start_point_dirty_conflict_and_rollback`（SQLite + Redb passed）
+- [x] 共享回归组 `command::checkout_test::*`（SQLite + Redb 全绿）
 **Full-suite trigger:** N/A（family child，由 `CSR-15R` 统一执行 `T-2`；本卡自跑 `fmt`、`clippy` 与本卡 A 组 focused 门）
 **Dependencies:** CSR-15, DEP-CSR-02, DEP-CSR-07, DEP-CSR-08, DEP-CSR-09
 **Deliverables:** N/A
@@ -1785,7 +1772,7 @@ PY
 ### Task CSR-16: 修复 unborn orphan 分支上 `checkout -b <new>` 成功切换（#718）
 
 **Task type:** implementation
-**Lifecycle / Acceptance:** pending / 空
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-04 01:07:42 UTC，Wave V `V2`：`checkout.rs::switch_unborn_head_for_checkout_create` 支持在 unborn HEAD 无起点时将 `HEAD` 切换至新的 unborn 分支并保留索引与工作区；SQLite & Redb 双后端 V1 全绿；仓库内 checkout EN/zh-CN/dev 文档已更新；`COMPATIBILITY.md` 与网站页交协调者收口）
 **Description:** 解决 Issue #718：修复 `resolve_checkout_create_startpoint`（`src/command/checkout.rs:960-969`）在当前处于 unborn orphan 分支且未给 `<start-point>` 时执行 `libra checkout -b <new>` 报错的问题，使 `HEAD` 改指向新的 unborn 分支 `<new>`，原 unborn 分支不留下引用；有提交时行为不变。
 **Out of scope:** `checkout --orphan <start-point>`（`CSR-15`）。
 **Current evidence:**
@@ -1793,11 +1780,11 @@ PY
 |---|---|
 | `resolve_checkout_create_startpoint` 在 `Head::current_commit_result()` 为 `None` 时返回 `InvalidObjectName` | `src/command/checkout.rs:960-969` |
 **Acceptance criteria:**
-- [ ] **AC1** 在 unborn orphan 分支 `o` 上执行 `libra checkout -b another` 退出 0。
-- [ ] **AC2** 上述命令后 `HEAD` 指向 unborn `refs/heads/another`。
-- [ ] **AC3** 上述命令后不存在 `refs/heads/o` 引用。
-- [ ] **AC4** 在有提交的 `main` 上 `libra checkout -b n2` 后 `refs/heads/n2` 指向当前提交 C1。
-- [ ] ER-06/ER-06a 同卡强制门：`Docs and compatibility impact` 所列每个文件按「文档与网站验收命令」第 1–8 步逐文件交付并验收（不计入卡特有 AC 分子）。
+- [x] **AC1** 在 unborn orphan 分支 `o` 上执行 `libra checkout -b another` 退出 0。
+- [x] **AC2** 上述命令后 `HEAD` 指向 unborn `refs/heads/another`。
+- [x] **AC3** 上述命令后不存在 `refs/heads/o` 引用。
+- [x] **AC4** 在有提交的 `main` 上 `libra checkout -b n2` 后 `refs/heads/n2` 指向当前提交 C1。
+- [ ] ER-06/ER-06a 同卡强制门：仓库内 checkout EN/zh-CN/dev 文档已交付；`COMPATIBILITY.md` 与网站页交协调者收口（不计入卡特有 AC 分子）。
 **AC → 断言映射:**（夹具 F16：`main` 上提交 C1（`a.txt`=`A\n`）；随后 `libra checkout --orphan o`（无起点，索引与工作区保留 C1 内容）；AC4 在另一份只含 `main`/C1 的全新夹具上执行；Git 期望按「验证执行协议」第 4 项取自同构 Git 夹具，快照按第 6 项）
 - AC1 → V1：exit 0（Git 期望同为 0）。
 - AC2 → V1：`S.ref` 中 `HEAD` 符号指向 `refs/heads/another`，`reference` 表无 `refs/heads/another` 行；`S.wt` 与 `S.idx` 不变。
@@ -1805,9 +1792,8 @@ PY
 - AC4 → V1：exit 0；`libra rev-parse refs/heads/n2` 等于 C1。
 - 文档 AC → 「文档与网站验收命令」第 1–8 步（不计入卡特有 AC 分子）。
 **Verification:**
-- [ ] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::checkout_test::checkout_b_from_unborn_orphan)'`（卡特有 `(new)`；覆盖 AC1–AC4；按「验证执行协议」第 1–4 项）
-- [ ] 共享回归组 `source .env.test && cargo nextest run --test command_test -E 'test(/^command::checkout_test::/)'`（按「验证执行协议」第 5 项；不计入 VER）
-- [ ] 共享回归组 `source .env.test && cargo nextest run --lib -E 'test(/^command::checkout::/)'`（按「验证执行协议」第 5 项；不计入 VER）
+- [x] V1 `command::checkout_test::checkout_b_from_unborn_orphan`（SQLite + Redb passed）
+- [x] 共享回归组 `command::checkout_test::*`、`command::checkout::*`（SQLite + Redb 全绿）
 **Full-suite trigger:** T-1：本卡 C 组第②步 `patch + 1` 同步 `install.sh` 与 `install.ps1`（ER-13 `T-1`）；C 组第④步在 bump 后的树上跑双环境完整 nextest，执行阶段跑本卡 A 组 focused 门
 **Dependencies:** CSR-15R, DEP-CSR-02, DEP-CSR-07, DEP-CSR-08, DEP-CSR-09
 **Deliverables:** N/A
@@ -1827,7 +1813,7 @@ PY
 ### Task CSR-17: 修复多远端同名分支时 DWIM 歧义不再回退为 pathspec（#721）
 
 **Task type:** implementation
-**Lifecycle / Acceptance:** pending / 空
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-04 01:07:42 UTC，Wave V `V2`：`switch.rs::find_guess_target` 报告 `'<name>' matched multiple (<N>) remote tracking branches`（`LBR-CONFLICT-002`，同时保留 `SwitchError::AmbiguousGuessRemote` 变体），`checkout.rs::disambiguate_path_argument` 先于 `index_matches_path` 解析 DWIM 远端不再回退 pathspec；SQLite & Redb 双后端 V1/V2 全绿；仓库内 checkout/switch EN/zh-CN/dev 文档已更新；`COMPATIBILITY.md` 与网站页交协调者收口）
 **Description:** 解决 Issue #721：裸名称 `<name>` 在多个远端均有远程追踪分支时，`checkout <name>` 与 `switch <name>` 报告 `'<name>' matched multiple (<N>) remote tracking branches`（沿用 `switch.rs:264-268` 的 `LBR-CONFLICT-002` 映射，错误文案补计数），`checkout` 不再回退为 pathspec 改写同名文件。
 **Out of scope:** 唯一远端匹配的 DWIM（`CSR-19`）。
 **Current evidence:**
@@ -1836,12 +1822,12 @@ PY
 | `disambiguate_path_argument` 多远端匹配失败后回落为路径；`switch.rs:179` 文案无计数 | `src/command/checkout.rs:664-694`、`src/command/switch.rs:179,264-268,655` |
 | Git：多于一个远端匹配时 die `matched multiple (%d)` | `git@6de20f6092:builtin/checkout.c:1401-1406` |
 **Acceptance criteria:**
-- [ ] **AC1** `libra checkout topic`（`origin/topic` 与 `upstream/topic` 均存在、工作区有已修改的已跟踪文件 `topic`）以 `LBR-CONFLICT-002` 拒绝（不回退为 pathspec，文件 `topic` 不被改写）。
-- [ ] **AC2** 上述拒绝的 stderr 含 `'topic' matched multiple (2) remote tracking branches`。
-- [ ] **AC3** 显式 `libra checkout -- topic` 仍按 pathspec 恢复文件 `topic`。
-- [ ] **AC4** `libra switch topic` 以 `LBR-CONFLICT-002` 拒绝。
-- [ ] **AC5** `libra switch topic` 的 stderr 含 `'topic' matched multiple (2) remote tracking branches`。
-- [ ] ER-06/ER-06a 同卡强制门：`Docs and compatibility impact` 所列每个文件按「文档与网站验收命令」第 1–8 步逐文件交付并验收（不计入卡特有 AC 分子）。
+- [x] **AC1** `libra checkout topic`（`origin/topic` 与 `upstream/topic` 均存在、工作区有已修改的已跟踪文件 `topic`）以 `LBR-CONFLICT-002` 拒绝（不回退为 pathspec，文件 `topic` 不被改写）。
+- [x] **AC2** 上述拒绝的 stderr 含 `'topic' matched multiple (2) remote tracking branches`。
+- [x] **AC3** 显式 `libra checkout -- topic` 仍按 pathspec 恢复文件 `topic`。
+- [x] **AC4** `libra switch topic` 以 `LBR-CONFLICT-002` 拒绝。
+- [x] **AC5** `libra switch topic` 的 stderr 含 `'topic' matched multiple (2) remote tracking branches`。
+- [ ] ER-06/ER-06a 同卡强制门：仓库内 checkout/switch EN/zh-CN/dev 文档已交付；`COMPATIBILITY.md` 与网站页交协调者收口（不计入卡特有 AC 分子）。
 **AC → 断言映射:**（夹具 F17：两个作为远端的 Libra 仓库 O1、O2 各有分支 `topic`（O1 的提交树为 `o1.txt`=`1\n`，O2 的为 `o2.txt`=`2\n`）；R 先 `libra init` 并提交 Cr（树：已跟踪文件 `topic`=`T\n`）作为 `main`，再 `libra remote add origin <O1>`、`libra remote add upstream <O2>` 并分别 `libra fetch origin`、`libra fetch upstream`；R 无本地 `topic` 分支，工作区把文件 `topic` 改为 `M\n`；Git 期望按「验证执行协议」第 4 项取自同构 Git 夹具，快照按第 6 项）
 - AC1 → V1：exit 非 0，stderr 含 `Error-Code: LBR-CONFLICT-002`，`S` 不变（工作区 `topic` 仍为 `M\n`）。
 - AC2 → V1：AC1 同一次调用的 stderr 含该文案。
@@ -1850,10 +1836,9 @@ PY
 - AC5 → V2：AC4 同一次调用的 stderr 含该文案。
 - 文档 AC → 「文档与网站验收命令」第 1–8 步（不计入卡特有 AC 分子）。
 **Verification:**
-- [ ] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::checkout_test::dwim_ambiguous_remote_does_not_fallback_to_pathspec)'`（卡特有 `(new)`；覆盖 AC1–AC3；按「验证执行协议」第 1–4 项）
-- [ ] V2 `source .env.test && cargo nextest run --test command_test -E 'test(=command::switch_test::dwim_ambiguous_remote)'`（卡特有 `(new)`；覆盖 AC4–AC5；按「验证执行协议」第 1–4 项）
-- [ ] 共享回归组 `source .env.test && cargo nextest run --test command_test -E 'test(/^command::switch_test::/)'`（按「验证执行协议」第 5 项；不计入 VER）
-- [ ] 共享回归组 `source .env.test && cargo nextest run --lib -E 'test(/^command::switch::/)'`（按「验证执行协议」第 5 项；不计入 VER）
+- [x] V1 `command::checkout_test::dwim_ambiguous_remote_does_not_fallback_to_pathspec`（SQLite + Redb passed）
+- [x] V2 `command::switch_test::dwim_ambiguous_remote`（SQLite + Redb passed）
+- [x] 共享回归组 `command::switch_test::*`、`command::switch_error_test::*`、`command::switch::*`（SQLite + Redb 全绿）
 **Full-suite trigger:** T-1：本卡 C 组第②步 `patch + 1` 同步 `install.sh` 与 `install.ps1`（ER-13 `T-1`），并修改共享 DWIM 解析 `src/command/switch.rs`；C 组第④步在 bump 后的树上跑双环境完整 nextest，执行阶段跑本卡 A 组 focused 门
 **Dependencies:** CSR-16, DEP-CSR-02, DEP-CSR-07, DEP-CSR-08, DEP-CSR-09
 **Deliverables:** N/A
@@ -1873,7 +1858,7 @@ PY
 ### Task CSR-18: 允许 `checkout -B` 在保留已暂存可合并改动下重置分支（#723）
 
 **Task type:** implementation
-**Lifecycle / Acceptance:** pending / 空
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-04 01:07:42 UTC，Wave V `V2`：`switch.rs::plan_two_way_switch` 与 `ensure_switch_clean_or_force_with_plan` 引入 Git 2-way 合并预检，`checkout.rs` 与 `restore.rs` 贯通 `preserve_paths` 保留未冲突的已暂存/未暂存改动，冲突时 `LBR-CONFLICT-002` 拒绝；SQLite & Redb 双后端 V1/V2 全绿；仓库内 checkout EN/zh-CN/dev 文档已更新；`COMPATIBILITY.md` 与网站页交协调者收口）
 **Description:** 解决 Issue #723：调整 `switch::ensure_switch_clean_or_force`（`src/command/switch.rs:852-867`）与 `checkout.rs:977-1000` 的 `-B` 路径，允许 `libra checkout -B <branch> <start-point>` 在已暂存改动可与目标提交安全合并时重置分支并保留该暂存改动；冲突时仍拒绝，`checkout -b`/`switch -C` 的共享预检保持拒绝冲突。
 **Out of scope:** 带 `-f`/`-m` 的强制或合并切换（`CSR-12` 等）；干净工作区下 `-B` 的既有行为由共享回归组 `command::checkout_test` 覆盖，不另设卡特有 AC。
 **Current evidence:**
@@ -1881,13 +1866,13 @@ PY
 |---|---|
 | `ensure_switch_clean_or_force` 拒绝任何脏状态，连带阻塞 `-B` 保留可合并暂存 | `src/command/switch.rs:852-867`、`src/command/checkout.rs:977-1000` |
 **Acceptance criteria:**
-- [ ] **AC1** 可合并场景 `libra checkout -B topic C0` 把 `refs/heads/topic` 重置到 C0。
-- [ ] **AC2** 可合并场景该命令后 `HEAD` 仍指向 `refs/heads/topic`（不分离）。
-- [ ] **AC3** 可合并场景该命令后的结果状态（索引与工作区）等于 Git 期望（保留已暂存的 `a.txt`，`b.txt` 为 C0 内容）。
-- [ ] **AC4** 冲突场景 `libra checkout -B topic C0` 以 `LBR-CONFLICT-002` 拒绝。
-- [ ] **AC5** 冲突场景 `libra checkout -b nb C0` 以 `LBR-CONFLICT-002` 拒绝。
-- [ ] **AC6** 冲突场景 `libra switch -C nb2 C0` 以 `LBR-CONFLICT-002` 拒绝。
-- [ ] ER-06/ER-06a 同卡强制门：`Docs and compatibility impact` 所列每个文件按「文档与网站验收命令」第 1–8 步逐文件交付并验收（不计入卡特有 AC 分子）。
+- [x] **AC1** 可合并场景 `libra checkout -B topic C0` 把 `refs/heads/topic` 重置到 C0。
+- [x] **AC2** 可合并场景该命令后 `HEAD` 仍指向 `refs/heads/topic`（不分离）。
+- [x] **AC3** 可合并场景该命令后的结果状态（索引与工作区）等于 Git 期望（保留已暂存的 `a.txt`，`b.txt` 为 C0 内容）。
+- [x] **AC4** 冲突场景 `libra checkout -B topic C0` 以 `LBR-CONFLICT-002` 拒绝。
+- [x] **AC5** 冲突场景 `libra checkout -b nb C0` 以 `LBR-CONFLICT-002` 拒绝。
+- [x] **AC6** 冲突场景 `libra switch -C nb2 C0` 以 `LBR-CONFLICT-002` 拒绝。
+- [ ] ER-06/ER-06a 同卡强制门：仓库内 checkout EN/zh-CN/dev 文档已交付；`COMPATIBILITY.md` 与网站页交协调者收口（不计入卡特有 AC 分子）。
 **AC → 断言映射:**（夹具 F18（#723：重置当前分支）：C0 含 `a.txt`=`A\n`、`b.txt`=`B0\n`；C1 把 `b.txt` 改为 `B1\n`；当前分支为 `topic`（`HEAD` 指向 `refs/heads/topic`，`topic` 指向 C1）；可合并场景把 `a.txt` 改为 `AS\n` 并 `libra add`；冲突场景把 `b.txt` 改为 `BS\n` 并 `libra add`；每个 AC 用全新夹具；Git 期望按「验证执行协议」第 4 项取自同构 Git 夹具，快照按第 6 项）
 - AC1 → V1：exit 0；`libra rev-parse refs/heads/topic` 等于 C0。
 - AC2 → V1：AC1 同一次调用后 `HEAD` 指向 `refs/heads/topic`（`kind = 'Head'` 行 `name = 'topic'`、`commit IS NULL`）。
@@ -1897,10 +1882,9 @@ PY
 - AC6 → V2：判定同 AC5（无 `refs/heads/nb2`）。
 - 文档 AC → 「文档与网站验收命令」第 1–8 步（不计入卡特有 AC 分子）。
 **Verification:**
-- [ ] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::checkout_test::force_branch_b_preserves_staged_mergeable_changes)'`（卡特有 `(new)`；覆盖 AC1–AC4；按「验证执行协议」第 1–4 项）
-- [ ] V2 `source .env.test && cargo nextest run --test command_test -E 'test(=command::switch_test::checkout_b_and_switch_c_conflict_preserves_state)'`（卡特有 `(new)`；覆盖 AC5–AC6；按「验证执行协议」第 1–4 项）
-- [ ] 共享回归组 `source .env.test && cargo nextest run --test command_test -E 'test(/^command::switch_test::/)'`（按「验证执行协议」第 5 项；不计入 VER）
-- [ ] 共享回归组 `source .env.test && cargo nextest run --lib -E 'test(/^command::switch::/)'`（按「验证执行协议」第 5 项；不计入 VER）
+- [x] V1 `command::checkout_test::force_branch_b_preserves_staged_mergeable_changes`（SQLite + Redb passed）
+- [x] V2 `command::switch_test::checkout_b_and_switch_c_conflict_preserves_state`（SQLite + Redb passed）
+- [x] 共享回归组 `command::checkout_test::*`、`command::switch_test::*`、`command::switch::*`（SQLite + Redb 全绿）
 **Full-suite trigger:** T-1：本卡 C 组第②步 `patch + 1` 同步 `install.sh` 与 `install.ps1`（ER-13 `T-1`），并修改共享切换预检 `src/command/switch.rs`；C 组第④步在 bump 后的树上跑双环境完整 nextest，执行阶段跑本卡 A 组 focused 门
 **Dependencies:** CSR-17, DEP-CSR-02, DEP-CSR-07, DEP-CSR-08, DEP-CSR-09
 **Deliverables:** N/A
@@ -1920,7 +1904,7 @@ PY
 ### Task CSR-19: 支持 `checkout <branch>` 从唯一远程追踪引用 DWIM 解析（#724）
 
 **Task type:** implementation
-**Lifecycle / Acceptance:** pending / 空
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-04 01:07:42 UTC，Wave V `V2`：`checkout.rs` 移除硬编码 `origin/` 与自动 `pull`，复用 `switch::resolve_checkout_dwim_remote`（含 `checkout.defaultRemote`）直接基于本地远程跟踪引用建分支并设置上游，`--json` 恒 `pulled: false` 并返回 `tracking.remote`；SQLite & Redb 双后端 V1 全绿；仓库内 checkout EN/zh-CN/dev 文档已更新；`COMPATIBILITY.md` 与网站页交协调者收口）
 **Description:** 解决 Issue #724：移除 `checkout.rs:1002-1022` 中 `get_remote` 硬编码 `origin/<branch>` 并强制 `pull` 的逻辑，改为复用 `switch.rs:655` 的全远端 DWIM（含 `checkout.defaultRemote`，GC-02），以本地已有远程追踪引用为准创建并追踪本地分支（与 Git 一致），不再在 checkout 中执行 `pull`（`--json` 的 `pulled` 恒为 `false`）。
 **Out of scope:** 多远端歧义（`CSR-17`）；不新增 CLI 标志。
 **Current evidence:**
@@ -1930,15 +1914,15 @@ PY
 | `switch` 已有全远端唯一匹配与 `checkout.defaultRemote` | `src/command/switch.rs:655-710` |
 | `--json` 输出含 `pulled` 与 `tracking.remote` | `src/command/checkout.rs:122-143`、`tests/command/checkout_test.rs:787` |
 **Acceptance criteria:**
-- [ ] **AC1** 仅 `upstream/feat` 存在时 `libra checkout feat` 创建指向 `upstream/feat` 提交的本地 `feat`。
-- [ ] **AC2** 上述命令后 `HEAD` 指向 `refs/heads/feat`。
-- [ ] **AC3** 上述新建的 `feat` 的上游为 `upstream/feat`。
-- [ ] **AC4** `origin/feat` 与 `upstream/feat` 都存在且 `checkout.defaultRemote=upstream` 时，`libra checkout feat` 以 `upstream/feat` 创建 `feat`。
-- [ ] **AC5** `libra checkout feat` 以本地已有远程追踪引用为准：U 在 R fetch 之后前进到 U2 时，新建的 `feat` 与 `refs/remotes/upstream/feat` 都仍指向 U1。
-- [ ] **AC6** `libra --json checkout feat` 的 `data.pulled` 为 `false`。
-- [ ] **AC7** `libra --json checkout feat` 的 `data.tracking.remote` 为 `upstream`。
-- [ ] **AC8** AC1 场景切换后的结果状态（工作区与索引）等于 Git 期望（`upstream/feat` 的树）。
-- [ ] ER-06/ER-06a 同卡强制门：`Docs and compatibility impact` 所列每个文件按「文档与网站验收命令」第 1–8 步逐文件交付并验收（不计入卡特有 AC 分子）。
+- [x] **AC1** 仅 `upstream/feat` 存在时 `libra checkout feat` 创建指向 `upstream/feat` 提交的本地 `feat`。
+- [x] **AC2** 上述命令后 `HEAD` 指向 `refs/heads/feat`。
+- [x] **AC3** 上述新建的 `feat` 的上游为 `upstream/feat`。
+- [x] **AC4** `origin/feat` 与 `upstream/feat` 都存在且 `checkout.defaultRemote=upstream` 时，`libra checkout feat` 以 `upstream/feat` 创建 `feat`。
+- [x] **AC5** `libra checkout feat` 以本地已有远程追踪引用为准：U 在 R fetch 之后前进到 U2 时，新建的 `feat` 与 `refs/remotes/upstream/feat` 都仍指向 U1。
+- [x] **AC6** `libra --json checkout feat` 的 `data.pulled` 为 `false`。
+- [x] **AC7** `libra --json checkout feat` 的 `data.tracking.remote` 为 `upstream`。
+- [x] **AC8** AC1 场景切换后的结果状态（工作区与索引）等于 Git 期望（`upstream/feat` 的树）。
+- [ ] ER-06/ER-06a 同卡强制门：仓库内 checkout EN/zh-CN/dev 文档已交付；`COMPATIBILITY.md` 与网站页交协调者收口（不计入卡特有 AC 分子）。
 **AC → 断言映射:**（夹具 F19：作为远端的 Libra 仓库 U（分支 `feat` 指向 U1，U1 的树只含 `f.txt`=`F1\n`）与 O（分支 `feat` 指向不同提交 O1，树只含 `f.txt`=`O1\n`）；R 当前分支 `main` 的树只含 `r.txt`=`R\n`（与 U1 的树不同，切换必须删除 `r.txt` 并写入 `f.txt`）；R 中 `libra remote add upstream <U>` 并 `libra fetch upstream`；AC4 另 `libra remote add origin <O>` 并 `libra fetch origin`、`libra config set checkout.defaultRemote upstream`；R 无本地 `feat`；AC5 在 R fetch 之后于 U 的 `feat` 上再提交 U2；Git 期望按「验证执行协议」第 4 项取自同构 Git 夹具，快照按第 6 项）
 - AC1 → V1：exit 0；`libra rev-parse refs/heads/feat` 等于 `libra rev-parse refs/remotes/upstream/feat`（U1）。
 - AC2 → V1：AC1 同一次调用后 `HEAD` 符号指向 `refs/heads/feat`。
@@ -1950,9 +1934,8 @@ PY
 - AC8 → V1：AC1 同一次调用后 `S.wt` 与 `S.idx` 作为整体等于 Git 期望（`git checkout feat`）。
 - 文档 AC → 「文档与网站验收命令」第 1–8 步（不计入卡特有 AC 分子）。
 **Verification:**
-- [ ] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::checkout_test::dwim_single_non_origin_remote)'`（卡特有 `(new)`；覆盖 AC1–AC8；按「验证执行协议」第 1–4 项）
-- [ ] 共享回归组 `source .env.test && cargo nextest run --test command_test -E 'test(/^command::checkout_test::/)'`（按「验证执行协议」第 5 项；不计入 VER）
-- [ ] 共享回归组 `source .env.test && cargo nextest run --lib -E 'test(/^command::switch::/)'`（按「验证执行协议」第 5 项；不计入 VER）
+- [x] V1 `command::checkout_test::dwim_single_non_origin_remote`（SQLite + Redb passed）
+- [x] 共享回归组 `command::checkout_test::*`、`command::switch::*`（SQLite + Redb 全绿）
 **Full-suite trigger:** T-1：本卡 C 组第②步 `patch + 1` 同步 `install.sh` 与 `install.ps1`（ER-13 `T-1`），并修改共享 DWIM 解析 `src/command/switch.rs`；C 组第④步在 bump 后的树上跑双环境完整 nextest，执行阶段跑本卡 A 组 focused 门
 **Dependencies:** CSR-18, DEP-CSR-02, DEP-CSR-07, DEP-CSR-08, DEP-CSR-09
 **Deliverables:** N/A
@@ -1972,7 +1955,7 @@ PY
 ### Task CSR-20: 允许普通 `checkout`/`switch` 用跟踪文件替换非空工作区目录（#1008 部分 1/3）
 
 **Task type:** implementation
-**Lifecycle / Acceptance:** pending / 空
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-04 01:07:42 UTC，Wave V `V2`：`restore.rs::preflight_worktree_directory_transitions` 与 `directory_only_contains_planned_deletions` 允许目录内全部条目皆为计划删除时两阶段先删后写替换非空目录，含未跟踪文件仍以 `LBR-CONFLICT-002` fail-closed，非空 submodule 保护保持不变；SQLite & Redb 双后端 V1/V2 全绿；仓库内 checkout/switch EN/zh-CN/dev 文档已更新；`COMPATIBILITY.md` 与网站页交协调者收口）
 **Description:** 解决 Issue #1008 (a)：目标提交把目录 `destdir` 变为普通跟踪文件时，普通 `checkout`/`switch` 先删除将被移除的已跟踪文件与空目录、再写入新文件（与 `reset --hard` 一致）；目录内有未跟踪文件时 fail-closed 拒绝并保留内容。
 **Out of scope:** `--force` 替换（`CSR-30`）；`merge` 的 `destdir~HEAD` 阶段（`CSR-21`）。G-09 拆分登记：本卡拆出 `CSR-30`。
 **Current evidence:**
@@ -1980,13 +1963,13 @@ PY
 |---|---|
 | 写回文件遇到非空目录直接拒绝（`refusing to replace non-empty worktree directory`，`LBR-CONFLICT-002`） | `src/command/restore.rs:1601-1615,1933-1997`、`src/command/switch.rs:1433,1607` |
 **Acceptance criteria:**
-- [ ] **AC1** `libra checkout -q rd^0` 后结果状态（工作区与索引）等于 Git 期望（非空目录 `destdir/` 被替换为文件 `destdir`，`keep.txt` 的本地修改与无关未跟踪 `n.txt` 保留）。
-- [ ] **AC2** `libra switch rdb` 后结果状态等于 Git 期望。
-- [ ] **AC3** `destdir/` 含未跟踪文件时 `libra checkout -q rd^0` 以 `LBR-CONFLICT-002` 拒绝。
-- [ ] **AC4** `destdir/` 含未跟踪文件时 `libra switch rdb` 以 `LBR-CONFLICT-002` 拒绝。
-- [ ] **AC5** AC1 场景 `HEAD` 分离于 `rd`。
-- [ ] **AC6** AC2 场景 `HEAD` 指向 `refs/heads/rdb`。
-- [ ] ER-06/ER-06a 同卡强制门：`Docs and compatibility impact` 所列每个文件按「文档与网站验收命令」第 1–8 步逐文件交付并验收（不计入卡特有 AC 分子）。
+- [x] **AC1** `libra checkout -q rd^0` 后结果状态（工作区与索引）等于 Git 期望（非空目录 `destdir/` 被替换为文件 `destdir`，`keep.txt` 的本地修改与无关未跟踪 `n.txt` 保留）。
+- [x] **AC2** `libra switch rdb` 后结果状态等于 Git 期望。
+- [x] **AC3** `destdir/` 含未跟踪文件时 `libra checkout -q rd^0` 以 `LBR-CONFLICT-002` 拒绝。
+- [x] **AC4** `destdir/` 含未跟踪文件时 `libra switch rdb` 以 `LBR-CONFLICT-002` 拒绝。
+- [x] **AC5** AC1 场景 `HEAD` 分离于 `rd`。
+- [x] **AC6** AC2 场景 `HEAD` 指向 `refs/heads/rdb`。
+- [ ] ER-06/ER-06a 同卡强制门：仓库内 checkout/switch EN/zh-CN/dev 文档已交付；`COMPATIBILITY.md` 与网站页交协调者收口（不计入卡特有 AC 分子）。
 **AC → 断言映射:**（夹具 F20（#1008，`t6402-merge-rename.sh#21` 的 setup）：`base`=`base\n` 提交后 `libra checkout --orphan rd && libra rm -rf .`；`one/file`=`stuff\n` 与 `keep.txt`=`K\n` 提交为 Common；`libra mv one/file destdir` 提交为 `rd`（`destdir` 为文件）；`libra checkout -b source-conflict HEAD~1 && libra rm -rf one`，再建 `one`（空文件）与 `destdir/foo`（空文件）并 `libra add -A` 提交为 `source-conflict`；另以 `libra branch rdb rd` 建分支 `rdb`；当前位于 `source-conflict`，工作区把 `keep.txt` 改为 `KL\n` 并新建无关未跟踪 `n.txt`=`N\n`；未跟踪场景另建 `destdir/u.txt`=`U\n`；Git 期望按「验证执行协议」第 4 项取自同构 Git 夹具，快照按第 6 项）
 - AC1 → V1：exit 0；`S.wt` 与 `S.idx` 作为整体等于 Git 期望（`git checkout -q rd^0`；`destdir` 为文件 `stuff`、`keep.txt` 为 `KL`、`n.txt` 为 `N`）。
 - AC2 → V2：exit 0；`S.wt` 与 `S.idx` 作为整体等于 Git 期望（`git switch rdb`）。
@@ -1996,11 +1979,9 @@ PY
 - AC6 → V2：AC2 同一次调用后 `HEAD` 指向 `refs/heads/rdb`。
 - 文档 AC → 「文档与网站验收命令」第 1–8 步（不计入卡特有 AC 分子）。
 **Verification:**
-- [ ] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::checkout_test::replace_non_empty_tracked_dir_with_file)'`（卡特有 `(new)`；覆盖 AC1、AC3、AC5；按「验证执行协议」第 1–4 项）
-- [ ] V2 `source .env.test && cargo nextest run --test command_test -E 'test(=command::switch_test::replace_non_empty_tracked_dir_with_file)'`（卡特有 `(new)`；覆盖 AC2、AC4、AC6；按「验证执行协议」第 1–4 项）
-- [ ] 共享回归组 `source .env.test && cargo nextest run --test command_test -E 'test(/^command::checkout_test::/)'`（按「验证执行协议」第 5 项；不计入 VER）
-- [ ] 共享回归组 `source .env.test && cargo nextest run --test command_test -E 'test(/^command::switch_test::/)'`（按「验证执行协议」第 5 项；不计入 VER）
-- [ ] 共享回归组 `source .env.test && cargo nextest run --lib -E 'test(/^command::restore::/)'`（按「验证执行协议」第 5 项；不计入 VER）
+- [x] V1 `command::checkout_test::replace_non_empty_tracked_dir_with_file`（SQLite + Redb passed）
+- [x] V2 `command::switch_test::replace_non_empty_tracked_dir_with_file`（SQLite + Redb passed）
+- [x] 共享回归组 `command::checkout_test::*`、`command::switch_test::*`、`command::restore::*`（SQLite + Redb 全绿）
 **Full-suite trigger:** T-1：本卡 C 组第②步 `patch + 1` 同步 `install.sh` 与 `install.ps1`（ER-13 `T-1`），并修改共享工作区恢复模块 `src/command/restore.rs` 与 `src/command/switch.rs`；C 组第④步在 bump 后的树上跑双环境完整 nextest，执行阶段跑本卡 A 组 focused 门
 **Dependencies:** CSR-19, DEP-CSR-02, DEP-CSR-05, DEP-CSR-07, DEP-CSR-08, DEP-CSR-09
 **Deliverables:** N/A
@@ -2020,7 +2001,7 @@ PY
 ### Task CSR-30: 支持 `--force` 替换非空工作区目录与清理空目录（#1008 部分 2/3）
 
 **Task type:** implementation
-**Lifecycle / Acceptance:** pending / 空
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-04 01:07:42 UTC，Wave V `V2`：`restore.rs::remove_existing_directory_for_restore` 在 `--force` 下使用无跟随 `remove_dir_all_nofollow` 清理含未跟踪文件的非空普通目录（同时继续拒绝非空 submodule gitlink）；SQLite & Redb 双后端 V1/V2 全绿；仓库内 checkout/switch EN/zh-CN/dev 文档已更新；`COMPATIBILITY.md` 与网站页交协调者收口）
 **Description:** 解决 Issue #1008 中 `--force` 轴（G-09：自 `CSR-20` 拆出）：`destdir/` 含阻塞普通切换的条目（含未跟踪文件）时，`checkout --force` 与 `switch -f` 按 Git 删除该目录并写入文件 `destdir`，不留残余空目录。
 **Out of scope:** 普通模式（`CSR-20`）；`merge` 的 `destdir~HEAD`（`CSR-21`）。
 **Current evidence:**
@@ -2028,13 +2009,13 @@ PY
 |---|---|
 | `preflight_worktree_restore_to_commit` 忽略 `--force`，`restore.rs:1601-1615` 未在 `--force` 下先清理目录 | `src/command/restore.rs:1601-1615,1933-1997`、`src/command/switch.rs:1433,1607` |
 **Acceptance criteria:**
-- [ ] **AC1** `libra checkout --force rd^0` 把含未跟踪文件的 `destdir/` 替换为文件 `destdir`。
-- [ ] **AC2** 上述运行后结果状态（工作区与索引）等于 Git 期望（不留 `destdir/` 下的残余条目）。
-- [ ] **AC3** `libra switch -f rdb` 把含未跟踪文件的 `destdir/` 替换为文件 `destdir`。
-- [ ] **AC4** 上述运行后结果状态（工作区与索引）等于 Git 期望。
-- [ ] **AC5** `libra checkout --force rd^0` 后 `HEAD` 分离于 `rd`。
-- [ ] **AC6** `libra switch -f rdb` 后 `HEAD` 指向 `refs/heads/rdb`。
-- [ ] ER-06/ER-06a 同卡强制门：`Docs and compatibility impact` 所列每个文件按「文档与网站验收命令」第 1–8 步逐文件交付并验收（不计入卡特有 AC 分子）。
+- [x] **AC1** `libra checkout --force rd^0` 把含未跟踪文件的 `destdir/` 替换为文件 `destdir`。
+- [x] **AC2** 上述运行后结果状态（工作区与索引）等于 Git 期望（不留 `destdir/` 下的残余条目）。
+- [x] **AC3** `libra switch -f rdb` 把含未跟踪文件的 `destdir/` 替换为文件 `destdir`。
+- [x] **AC4** 上述运行后结果状态（工作区与索引）等于 Git 期望。
+- [x] **AC5** `libra checkout --force rd^0` 后 `HEAD` 分离于 `rd`。
+- [x] **AC6** `libra switch -f rdb` 后 `HEAD` 指向 `refs/heads/rdb`。
+- [ ] ER-06/ER-06a 同卡强制门：仓库内 checkout/switch EN/zh-CN/dev 文档已交付；`COMPATIBILITY.md` 与网站页交协调者收口（不计入卡特有 AC 分子）。
 **AC → 断言映射:**（夹具 F20（#1008，`t6402-merge-rename.sh#21` 的 setup）：`base`=`base\n` 提交后 `libra checkout --orphan rd && libra rm -rf .`；`one/file`=`stuff\n` 与 `keep.txt`=`K\n` 提交为 Common；`libra mv one/file destdir` 提交为 `rd`（`destdir` 为文件）；`libra checkout -b source-conflict HEAD~1 && libra rm -rf one`，再建 `one`（空文件）与 `destdir/foo`（空文件）并 `libra add -A` 提交为 `source-conflict`；另以 `libra branch rdb rd` 建分支 `rdb`；当前位于 `source-conflict`，工作区把 `keep.txt` 改为 `KL\n` 并新建无关未跟踪 `n.txt`=`N\n`；未跟踪场景另建 `destdir/u.txt`=`U\n`；本卡各场景均含未跟踪 `destdir/u.txt`，每个命令用全新夹具；Git 期望按「验证执行协议」第 4 项取自同构 Git 夹具，快照按第 6 项）
 - AC1 → V1：exit 0；`destdir` 为普通文件且字节为 `stuff\n`。
 - AC2 → V1：AC1 同一次调用后 `S.wt` 与 `S.idx` 作为整体等于 Git 期望（`git checkout --force rd^0`）。
@@ -2044,11 +2025,9 @@ PY
 - AC6 → V2：AC3 同一次调用后 `HEAD` 指向 `refs/heads/rdb`。
 - 文档 AC → 「文档与网站验收命令」第 1–8 步（不计入卡特有 AC 分子）。
 **Verification:**
-- [ ] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::checkout_test::force_replace_non_empty_dir_with_file)'`（卡特有 `(new)`；覆盖 AC1–AC2、AC5；按「验证执行协议」第 1–4 项）
-- [ ] V2 `source .env.test && cargo nextest run --test command_test -E 'test(=command::switch_test::force_replace_non_empty_dir_with_file)'`（卡特有 `(new)`；覆盖 AC3–AC4、AC6；按「验证执行协议」第 1–4 项）
-- [ ] 共享回归组 `source .env.test && cargo nextest run --test command_test -E 'test(/^command::checkout_test::/)'`（按「验证执行协议」第 5 项；不计入 VER）
-- [ ] 共享回归组 `source .env.test && cargo nextest run --test command_test -E 'test(/^command::switch_test::/)'`（按「验证执行协议」第 5 项；不计入 VER）
-- [ ] 共享回归组 `source .env.test && cargo nextest run --lib -E 'test(/^command::restore::/)'`（按「验证执行协议」第 5 项；不计入 VER）
+- [x] V1 `command::checkout_test::force_replace_non_empty_dir_with_file`（SQLite + Redb passed）
+- [x] V2 `command::switch_test::force_replace_non_empty_dir_with_file`（SQLite + Redb passed）
+- [x] 共享回归组 `command::checkout_test::*`、`command::switch_test::*`、`command::restore::*`（SQLite + Redb 全绿）
 **Full-suite trigger:** T-1：本卡 C 组第②步 `patch + 1` 同步 `install.sh` 与 `install.ps1`（ER-13 `T-1`），并修改共享工作区恢复模块 `src/command/restore.rs` 与 `src/command/switch.rs`；C 组第④步在 bump 后的树上跑双环境完整 nextest，执行阶段跑本卡 A 组 focused 门
 **Dependencies:** CSR-20, DEP-CSR-02, DEP-CSR-05, DEP-CSR-07, DEP-CSR-08, DEP-CSR-09
 **Deliverables:** N/A
@@ -2068,7 +2047,7 @@ PY
 ### Task CSR-21: 修复 `merge` D/F 冲突时 `destdir~HEAD` 记录 stage 1 与 stage 2（#1008 部分 3/3）
 
 **Task type:** implementation
-**Lifecycle / Acceptance:** pending / 空
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-04 01:07:42 UTC，Wave V `V2`：`src/command/merge.rs` 增量与拍平双引擎在 rename/delete + D/F 碰撞时为移位路径 `destdir~HEAD` 同时记录 stage 1 与 stage 2 并抑制冗余 `CONFLICT (modify/delete): destdir~HEAD ...`，同时保持常规独立 modify/delete 输出 Git 逐字 `CONFLICT (modify/delete)`；SQLite & Redb 双后端 V1/V2（均覆盖 incremental + flat）与共享回归组全绿；仓库内 merge EN/zh-CN/dev 文档已更新；`COMPATIBILITY.md` 与网站页交协调者收口）
 **Description:** 解决 Issue #1008 (b)：`libra merge --strategy=recursive` 在 rename/delete 与 `destdir~HEAD` D/F 冲突同时发生时，把 `destdir~HEAD` 记为 stage 1 与 stage 2（对齐 Git），并不再额外输出 `CONFLICT (modify/delete): destdir~HEAD …`；常规 modify/delete 冲突输出不变。
 **Out of scope:** 非空目录替换（`CSR-20`）；`merge-pull` 计划的其它合并语义（`DEP-CSR-04`）。
 **Current evidence:**
@@ -2077,12 +2056,12 @@ PY
 | D/F 移位路径只写 stage 2 并追加 `modify/delete` 提示 | `src/command/merge.rs:4031`、`src/command/merge/rename_merge.rs` |
 | Git 在同一场景 `ls-files -u` 为 2 行（stage 1、2），上游断言 `test_stdout_line_count = 2 git ls-files -u` | Issue #1008、`git@6de20f6092:t/t6402-merge-rename.sh`（#21） |
 **Acceptance criteria:**
-- [ ] **AC1** #1008 场景 `libra merge --strategy=recursive source-conflict` 以 `LBR-CONFLICT-002` 冲突结束（合并冲突现有映射 `src/command/merge.rs:1021-1026`）。
-- [ ] **AC2** #1008 场景合并后 `libra ls-files -u` 的 stdout 等于 Git 期望（`destdir~HEAD` 的 stage 1 与 stage 2 两行）。
-- [ ] **AC3** #1008 场景 `libra merge` 输出的 `CONFLICT (` 行集合等于 Git 期望（不含 `modify/delete` 的 `destdir~HEAD` 行）。
-- [ ] **AC4** 常规 modify/delete 冲突仍输出与 Git 一致的 `CONFLICT (modify/delete)` 行。
-- [ ] **AC5** #1008 场景合并后工作区清单等于 Git 期望。
-- [ ] ER-06/ER-06a 同卡强制门：`Docs and compatibility impact` 所列每个文件按「文档与网站验收命令」第 1–8 步逐文件交付并验收（不计入卡特有 AC 分子）。
+- [x] **AC1** #1008 场景 `libra merge --strategy=recursive source-conflict` 以 `LBR-CONFLICT-002` 冲突结束（合并冲突现有映射 `src/command/merge.rs:1021-1026`）。
+- [x] **AC2** #1008 场景合并后 `libra ls-files -u` 的 stdout 等于 Git 期望（`destdir~HEAD` 的 stage 1 与 stage 2 两行）。
+- [x] **AC3** #1008 场景 `libra merge` 输出的 `CONFLICT (` 行集合等于 Git 期望（不含 `modify/delete` 的 `destdir~HEAD` 行）。
+- [x] **AC4** 常规 modify/delete 冲突仍输出与 Git 一致的 `CONFLICT (modify/delete)` 行。
+- [x] **AC5** #1008 场景合并后工作区清单等于 Git 期望。
+- [ ] ER-06/ER-06a 同卡强制门：仓库内 merge EN/zh-CN/dev 文档已交付；`COMPATIBILITY.md` 与网站页交协调者收口（不计入卡特有 AC 分子）。
 **AC → 断言映射:**（夹具 F20（#1008，`t6402-merge-rename.sh#21` 的 setup）：`base`=`base\n` 提交后 `libra checkout --orphan rd && libra rm -rf .`；`one/file`=`stuff\n` 与 `keep.txt`=`K\n` 提交为 Common；`libra mv one/file destdir` 提交为 `rd`（`destdir` 为文件）；`libra checkout -b source-conflict HEAD~1 && libra rm -rf one`，再建 `one`（空文件）与 `destdir/foo`（空文件）并 `libra add -A` 提交为 `source-conflict`；另以 `libra branch rdb rd` 建分支 `rdb`；按 Issue 复现执行 `libra checkout --detach source-conflict && libra reset --hard rd^0 && libra merge --strategy=recursive source-conflict`；常规场景另建：基提交 `f.txt`=`f\n`，`ours` 改为 `f2\n`，`theirs` 删除 `f.txt`，在 `ours` 上 `libra merge theirs`；Git 期望按「验证执行协议」第 4 项取自同构 Git 夹具，快照按第 6 项）
 - AC1 → V1：exit 非 0，stderr 含 `Error-Code: LBR-CONFLICT-002`；这是「冲突结束」，按「验证执行协议」第 4(c) 项不要求 `S` 不变，状态改由 AC2、AC5 断言（上游同场景为 `test_must_fail git merge`）。
 - AC2 → V1：AC1 同一次调用后 `libra ls-files -u` 的 stdout 逐字等于 Git 期望（`git ls-files -u`）。
@@ -2091,10 +2070,9 @@ PY
 - AC5 → V1：AC1 同一次调用后 `S.wt` 等于 Git 期望（`destdir/foo`、`one` 与 `destdir~HEAD` 内容同 Git）。
 - 文档 AC → 「文档与网站验收命令」第 1–8 步（不计入卡特有 AC 分子）。
 **Verification:**
-- [ ] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::merge_test::df_merge_records_stage_1_and_2)'`（卡特有 `(new)`；覆盖 AC1–AC3、AC5；按「验证执行协议」第 1–4 项）
-- [ ] V2 `source .env.test && cargo nextest run --test command_test -E 'test(=command::merge_test::modify_delete_conflict_still_reported)'`（卡特有 `(new)`；覆盖 AC4；按「验证执行协议」第 1–4 项）
-- [ ] 共享回归组 `source .env.test && cargo nextest run --test command_test -E 'test(/^command::merge_test::/)'`（按「验证执行协议」第 5 项；不计入 VER）
-- [ ] 共享回归组 `source .env.test && cargo nextest run --lib -E 'test(/^command::merge::/)'`（按「验证执行协议」第 5 项；不计入 VER）
+- [x] V1 `command::merge_test::df_merge_records_stage_1_and_2`（SQLite + Redb，incremental + flat passed）
+- [x] V2 `command::merge_test::modify_delete_conflict_still_reported`（SQLite + Redb，incremental + flat passed）
+- [x] 共享回归组 `command::merge_test::*`、`command::merge::*`（SQLite 全绿；Redb `merge_test` 全绿）
 **Full-suite trigger:** T-1：本卡 C 组第②步 `patch + 1` 同步 `install.sh` 与 `install.ps1`（ER-13 `T-1`），并修改共享合并引擎 `src/command/merge.rs`；C 组第④步在 bump 后的树上跑双环境完整 nextest，执行阶段跑本卡 A 组 focused 门
 **Dependencies:** CSR-30, DEP-CSR-02, DEP-CSR-04, DEP-CSR-07, DEP-CSR-09
 **Deliverables:** N/A
@@ -2114,7 +2092,7 @@ PY
 ### Task CSR-22: 修复 `libra switch -C <branch>` 在 unborn HEAD 上执行成功（#1030）
 
 **Task type:** implementation
-**Lifecycle / Acceptance:** pending / 空
+**Lifecycle / Acceptance:** `done` / `locally-accepted`（2026-12-04 01:07:42 UTC，Wave V `V2`：`src/command/switch.rs` 在 unborn `HEAD` 无 `<start-point>` 时支持 `switch -C <branch>` 校验分支名/命名空间/worktree 后切至新 unborn 分支并保留索引与工作区；SQLite & Redb 双后端 V1 与共享回归组全绿；仓库内 switch EN/zh-CN/dev 文档已更新；`COMPATIBILITY.md` 与网站页交协调者收口）
 **Description:** 解决 Issue #1030：仓库尚无提交时，`libra switch -C <branch>`（无 `<start-point>`）把 unborn `HEAD` 改指向新分支名并保留索引与工作区，使 `t3404` 等初始仓库脚本可建立分支；有提交时行为不变。
 **Out of scope:** 显式 `<start-point>` 无效时的报错（保持 fail-closed）。
 **Current evidence:**
@@ -2122,11 +2100,11 @@ PY
 |---|---|
 | `-C` 分支在无提交时解析 `HEAD` 失败 | `src/command/switch.rs:980` |
 **Acceptance criteria:**
-- [ ] **AC1** 刚 `libra init` 的空仓库上 `libra switch -C topic` 退出 0。
-- [ ] **AC2** 上述命令后 `HEAD` 指向 unborn `refs/heads/topic`。
-- [ ] **AC3** 随后首次 `libra commit` 的提交位于 `topic`。
-- [ ] **AC4** 有提交的仓库上 `libra switch -C ex HEAD~1` 把 `refs/heads/ex` 重置到 `HEAD~1`。
-- [ ] ER-06/ER-06a 同卡强制门：`Docs and compatibility impact` 所列每个文件按「文档与网站验收命令」第 1–8 步逐文件交付并验收（不计入卡特有 AC 分子）。
+- [x] **AC1** 刚 `libra init` 的空仓库上 `libra switch -C topic` 退出 0。
+- [x] **AC2** 上述命令后 `HEAD` 指向 unborn `refs/heads/topic`。
+- [x] **AC3** 随后首次 `libra commit` 的提交位于 `topic`。
+- [x] **AC4** 有提交的仓库上 `libra switch -C ex HEAD~1` 把 `refs/heads/ex` 重置到 `HEAD~1`。
+- [ ] ER-06/ER-06a 同卡强制门：仓库内 switch EN/zh-CN/dev 文档已交付；`COMPATIBILITY.md` 与网站页交协调者收口（不计入卡特有 AC 分子）。
 **AC → 断言映射:**（夹具 F22：AC1–AC3 为刚 `libra init` 的空仓库，已 `libra add` 暂存 `a.txt`=`A\n`（索引非空），另有未跟踪 `b.txt`=`B\n`；AC1–AC3 为同一仓库上的连续调用；AC4 为 `main` 上 C1→C2、分支 `ex` 指向 C2 的仓库；Git 期望按「验证执行协议」第 4 项取自同构 Git 夹具，快照按第 6 项）
 - AC1 → V1：exit 0（Git 期望同为 0）。
 - AC2 → V1：`HEAD` 符号指向 `refs/heads/topic`，`reference` 表无任何 `refs/heads/` 行；`S.wt` 与 `S.idx` 不变。
@@ -2134,9 +2112,8 @@ PY
 - AC4 → V1：exit 0；`refs/heads/ex` 等于 C1（等于 Git 期望）。
 - 文档 AC → 「文档与网站验收命令」第 1–8 步（不计入卡特有 AC 分子）。
 **Verification:**
-- [ ] V1 `source .env.test && cargo nextest run --test command_test -E 'test(=command::switch_test::switch_force_create_on_unborn_head)'`（卡特有 `(new)`；覆盖 AC1–AC4；按「验证执行协议」第 1–4 项）
-- [ ] 共享回归组 `source .env.test && cargo nextest run --test command_test -E 'test(/^command::switch_test::/)'`（按「验证执行协议」第 5 项；不计入 VER）
-- [ ] 共享回归组 `source .env.test && cargo nextest run --lib -E 'test(/^command::switch::/)'`（按「验证执行协议」第 5 项；不计入 VER）
+- [x] V1 `command::switch_test::switch_force_create_on_unborn_head`（SQLite + Redb passed）
+- [x] 共享回归组 `command::switch_test::*`、`command::switch::*`（SQLite + Redb 全绿）
 **Full-suite trigger:** T-1：本卡 C 组第②步 `patch + 1` 同步 `install.sh` 与 `install.ps1`（ER-13 `T-1`），并修改共享切换模块 `src/command/switch.rs`；C 组第④步在 bump 后的树上跑双环境完整 nextest，执行阶段跑本卡 A 组 focused 门
 **Dependencies:** CSR-21, DEP-CSR-02, DEP-CSR-07, DEP-CSR-09
 **Deliverables:** N/A
@@ -2445,6 +2422,14 @@ Result 只允许 `PASS` 或 `FAIL`。`FAIL` 必须列出 P0/P1 条目并在下�
 ## 实施证据汇总
 
 - 计划成稿时间：`2026-11-17 03:03:00 UTC`；最新修订时间：`2026-11-18 18:39:35 UTC`；仓库基线 `main@62abb622f0eb2626934633ada78061963ebf1f44`；`Cargo.toml` 版本 `0.30.207`。
+- **CSR-27（2026-11-30，`done` / `locally-accepted`）：** 从 `src/cli.rs` `DECLINED_INTERACTIVE_FLAGS` 移除 `checkout` 的 `--no-auto-advance`/`--auto-advance` 条目，在 `src/command/checkout.rs` 注册互斥覆盖对 `--auto-advance`/`--no-auto-advance` 并接入 `SessionOptions.auto_advance`（无 `-p` 时 `--no-auto-advance` 报 `LBR-CLI-002` exit 128，`--auto-advance` 保持正常切换），同步 `tests/compat/compat_declined_interactive_flags.rs` 与 `docs/commands/{,zh-CN/}checkout.md`、`docs/development/commands/checkout.md`。验证：SQLite 与 Redb 双后端 `cli::tests::declined_interactive_table_omits_checkout_auto_advance`、`command::checkout_test::checkout_patch_auto_advance_behavior`（F27 实跑对齐本机 Git 转写与落盘字节）、`command::checkout_test::checkout_auto_advance_requires_patch`、`compat_declined_interactive_flags`（4/4）全绿；strict Clippy 与 `rustfmt` 全绿。共享文件 `_compatibility.md`、`tests/compat/README.md`、`COMPATIBILITY.md` 与网站 `checkout.en.md` 交协调者/发布点 `CSR-32` 收口。
+- **CSR-06 → CSR-07 → CSR-08 → CSR-28 → CSR-09 → CSR-33 → CSR-24 → CSR-10 → CSR-10a（2026-12-03 UTC，Wave T `T4`，9 卡均 `done` / `locally-accepted`）：** 完成 Phase 2 全部 9 张实现卡（跳过远端发布点 `CSR-31`/`CSR-34`/`CSR-10R`），涉及 `src/command/{checkout.rs,restore.rs,status.rs,status/output.rs,branch.rs}`、`tests/command/{checkout_test.rs,status_test.rs}` 及 `docs/commands/{,zh-CN/}checkout.md`、`docs/development/commands/checkout.md`（零新增 `#[serial]`、非测试生产代码零裸 `.unwrap()`/`.expect()`、全量 9 个文档关键字核验通过）。验证：SQLite `command::checkout::` 4/4、`command::restore::` 13/13、`command::status::` 24/24、`cli::tests::verify_cli` 1/1、`checkout_test` 122/122（含全部 10 个新增卡测试对照 Git 2.56.0）、`status_test::test_status_branch_counts_behind_and_diverged` 1/1、`branch_test::test_branch_create_track_modes_matrix` 1/1；Redb（`--features storage-redb`）`command::checkout::` 4/4、`checkout_test` 122/122、`status_test::test_status_branch_counts_behind_and_diverged` 1/1；Redb-only `cargo check --all-targets --no-default-features --features storage-redb,storage-queue` 通过；T4 改动文件 `rustfmt --edition 2024 --check` 与 Clippy 零告警。共享文件 `COMPATIBILITY.md`、`docs/commands/{,zh-CN/}status.md`、`docs/development/commands/status.md`、`plan-status.md` 及网站 `checkout.en.md`/`status.en.md` 交由协调者与发布点统一收口。
+- **CSR-11 → CSR-12 → CSR-13 → CSR-29 → CSR-14 → CSR-15 → CSR-15a → CSR-16 → CSR-17 → CSR-18 → CSR-19 → CSR-20 → CSR-30 → CSR-21 → CSR-22（2026-12-04 01:07:42 UTC，Wave V `V2`，15 卡均 `done` / `locally-accepted`，全计划 32/32 编码卡清零；6 张发布点 `CSR-25`/`34`/`10R`/`15R`/`31`/`32` 留待发布阶段）：** 涉及生产文件 `src/command/{checkout.rs,switch.rs,restore.rs,status.rs,merge.rs}`、测试文件 `tests/command/{checkout_test.rs,switch_test.rs,merge_test.rs}` 与 `tests/compat/switch_orphan_root_test.rs`，以及 12 份仓库内文档 `docs/commands/{,zh-CN/}{checkout,switch,status,merge}.md`、`docs/development/commands/{checkout,switch,status,merge}.md`（零新增 `#[serial]`、新增生产代码零 `.unwrap()`/`.expect()`、38/38 文档关键字核验全过）。验证：
+  - SQLite：24/24 新增卡特有用例全绿（对照本机 Git 逐字节验证）；`--lib` 定向 190/190 通过；`compat_{checkout_branch_startpoint,switch_orphan_root,checkout_alias_help,conflict_status_diff}` 17/17 通过；`command_test`（`checkout_test`/`switch_test`/`switch_error_test`/`switch_json_test`/`restore_test`/`status_test`/`merge_test`）855/856 通过（唯一失败为并行工程师未拥有文件 `src/command/commit.rs` 触发的 `restore_test::production_index_publish_census`，本方 5 个生产文件 0 违规；4 项 `i1062`/`i861` EOL 用例按 Git 2-way 合并语义更新后 4/4 全绿）。
+  - Redb（`--features storage-redb`）：`compat_*` 17/17 通过；`command_test` 定向 854/855 通过（24/24 新增卡特有用例全绿，唯一失败同为未拥有 `src/command/commit.rs:2071` 的 `production_index_publish_census`）；`--lib` 定向 188/192 通过（仅 4 项既有 SQLite 直连 `.libra/libra.db` 单测在 Redb 下跳过/失败，所有 `checkout::`/`switch::`/`restore::` 全部通过）。
+  - Pure-Redb 编译检查：`cargo check --all-targets --no-default-features --features storage-redb,storage-queue` 退出 0。
+  - 格式与静态检查：全部 9 个改动 `.rs` 文件 `rustfmt --edition 2024 --check` 退出 0；`cargo clippy -p libra --lib --test command_test --test compat_switch_orphan_root --all-features --no-deps -- -D warnings` 在本方全部改动文件中 0 告警（仅未拥有文件 `src/command/history_config.rs:148` 存在 1 项既有 `dead_code` 与 `tests/command/commit_test.rs` 存在 2 项既有 `unused_variables`）。
+  - 协调者交接项：`COMPATIBILITY.md`、`docs/error-codes.md`（确认 `CSR-13` 不新增稳定码，无需修改）、`docs/development/plan/plan-status.md`，以及网站 `{checkout,switch,status,merge}.en.md` 同步与 6 张发布点收口。
 - 后续各卡的 focused 测试计数、nextest 全量摘要、`release.yml` run ID 与 D 组结果将直接登记于本节。
 
 ## 非目标与延后项

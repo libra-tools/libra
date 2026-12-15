@@ -27,6 +27,8 @@ use crate::{
 
 /// Server `fetch` capability feature required by `deepen` / `shallow` arguments.
 const SHALLOW_FEATURE: &str = "shallow";
+/// Server `fetch` capability feature required by `filter <spec>` arguments.
+const FILTER_FEATURE: &str = "filter";
 
 /// Arguments for one v2 `fetch` request.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -39,6 +41,8 @@ pub struct FetchRequest {
     pub shallow: Vec<String>,
     /// Requested history depth (`deepen <n>`).
     pub depth: Option<usize>,
+    /// Optional partial-clone object filter (`filter <spec>`).
+    pub filter: Option<String>,
 }
 
 /// One parsed `wanted-refs` entry.
@@ -99,6 +103,21 @@ pub fn build_request(
     // outside the pack.
     add_pkt_line_string(&mut body, "ofs-delta\n".to_string());
     add_pkt_line_string(&mut body, "include-tag\n".to_string());
+    if let Some(spec) = request
+        .filter
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if advertisement.features("fetch").contains(&FILTER_FEATURE) {
+            add_pkt_line_string(&mut body, format!("filter {spec}\n"));
+        } else {
+            eprintln!(
+                "warning: {}",
+                crate::internal::protocol::FILTER_NOT_RECOGNIZED_WARNING
+            );
+        }
+    }
     for want in &request.wants {
         add_pkt_line_string(&mut body, format!("want {want}\n"));
     }
@@ -370,6 +389,7 @@ mod tests {
             haves: vec!["b".repeat(40)],
             shallow: vec![],
             depth: None,
+            filter: None,
         };
         let body = build_request(&advertisement, &request).expect("valid request");
         let text = String::from_utf8_lossy(&body).to_string();
@@ -404,6 +424,7 @@ mod tests {
             haves: vec![],
             shallow: vec!["c".repeat(40)],
             depth: Some(3),
+            filter: None,
         };
         let text =
             String::from_utf8_lossy(&build_request(&advertisement, &request).unwrap()).to_string();
@@ -422,6 +443,7 @@ mod tests {
             haves: vec![],
             shallow: vec![],
             depth: Some(1),
+            filter: None,
         };
         let error = build_request(&advertisement, &request).expect_err("depth needs shallow");
         assert!(crate::internal::protocol::is_missing_shallow_capability(
@@ -435,6 +457,39 @@ mod tests {
             ..FetchRequest::default()
         };
         build_request(&advertisement, &request).expect("plain fetch needs no shallow support");
+    }
+
+    #[test]
+    fn request_negotiates_filter_only_when_advertised() {
+        let with_filter = advertisement(
+            &["fetch=shallow filter wait-for-done", "object-format=sha1"],
+            HashKind::Sha1,
+        );
+        let request = FetchRequest {
+            wants: vec!["a".repeat(40)],
+            filter: Some("combine:blob:none+tree:1".to_string()),
+            ..FetchRequest::default()
+        };
+        let body = build_request(&with_filter, &request).expect("filtered v2 request");
+        let text = String::from_utf8_lossy(&body).to_string();
+        assert!(
+            text.contains("filter combine:blob:none+tree:1\n"),
+            "v2 fetch request must transmit filter line when advertised: {text:?}"
+        );
+        let delimiter = text.find("0001").expect("delim-pkt");
+        let filter_pos = text.find("filter combine:blob:none+tree:1\n").unwrap();
+        let done_pos = text.find("done\n").unwrap();
+        assert!(delimiter < filter_pos && filter_pos < done_pos);
+
+        // When the server does not advertise `filter` under `fetch=`, omit the
+        // filter line so the fetch degrades to a full pack.
+        let without_filter = fetch_sha1();
+        let fallback = build_request(&without_filter, &request).expect("fallback v2 request");
+        let fallback_text = String::from_utf8_lossy(&fallback).to_string();
+        assert!(
+            !fallback_text.contains("filter "),
+            "must omit filter line when server does not advertise fetch=filter: {fallback_text:?}"
+        );
     }
 
     #[test]

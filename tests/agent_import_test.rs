@@ -10,25 +10,27 @@ use std::{
     io::{Read, Write},
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
-    str::FromStr,
-    sync::Arc,
     time::{Duration, Instant},
 };
+#[cfg(feature = "storage-sqlite")]
+use std::{str::FromStr, sync::Arc};
 
+#[cfg(feature = "storage-sqlite")]
 use git_internal::hash::ObjectHash;
+use libra::internal::ai::observed_agents::AgentKind;
+#[cfg(feature = "storage-sqlite")]
 use libra::{
     internal::{
         ai::{
             agent_import::restore_tombstone,
             history::{HistoryManager, TracesInflightMarker, write_traces_inflight_marker},
-            observed_agents::{
-                AgentKind, normalize_claude_transcript, redact_turns, safe_turn_projection,
-            },
+            observed_agents::{normalize_claude_transcript, redact_turns, safe_turn_projection},
         },
         branch::TRACES_BRANCH,
     },
     utils::{client_storage::ClientStorage, object::read_git_object},
 };
+#[cfg(feature = "storage-sqlite")]
 use sea_orm::{ConnectionTrait, Database, Statement};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -83,6 +85,7 @@ impl ImportRepo {
     /// the hook's failure or else the consumer's status with both outputs;
     /// a delivery the consumer could not store is dropped, as a failed hook
     /// delivery was before the queue.
+    #[cfg(feature = "storage-sqlite")]
     fn finish_hook(&self, queued: Output) -> Output {
         if !queued.status.success() {
             return queued;
@@ -112,6 +115,7 @@ impl ImportRepo {
     /// are in `capture.db` once the capture store opens, the rest in
     /// `libra.db`.
     /// Catalog tables live in `capture.db` once the capture store opens.
+    #[cfg(feature = "storage-sqlite")]
     fn catalog_path(&self) -> std::path::PathBuf {
         let capture = self.repo.join(".libra/private/capture.db");
         if capture.is_file() {
@@ -121,6 +125,7 @@ impl ImportRepo {
         }
     }
 
+    #[cfg(feature = "storage-sqlite")]
     fn path_for_sql(&self, sql: &str) -> std::path::PathBuf {
         let capture = self.repo.join(".libra/private/capture.db");
         if sql.contains("agent_") && !sql.contains("metadata_kv") && capture.is_file() {
@@ -134,10 +139,12 @@ impl ImportRepo {
         self.command().args(args).output().expect("run libra")
     }
 
+    #[cfg(feature = "storage-sqlite")]
     fn session_end_hook(&self, session_id: &str, transcript_path: &Path) -> Output {
         self.session_end_hook_from_cwd(&self.repo, session_id, transcript_path)
     }
 
+    #[cfg(feature = "storage-sqlite")]
     fn session_end_hook_from_cwd(
         &self,
         cwd: &Path,
@@ -250,6 +257,7 @@ impl ImportRepo {
         destination
     }
 
+    #[cfg(feature = "storage-sqlite")]
     async fn scalar(&self, sql: &str) -> i64 {
         let url = format!("sqlite://{}?mode=ro", self.path_for_sql(sql).display());
         let conn = Database::connect(url).await.expect("open repo db");
@@ -264,6 +272,7 @@ impl ImportRepo {
         .expect("integer result")
     }
 
+    #[cfg(feature = "storage-sqlite")]
     async fn text_rows(&self, sql: &str, column: &str) -> Vec<String> {
         let url = format!("sqlite://{}?mode=ro", self.path_for_sql(sql).display());
         let conn = Database::connect(url).await.expect("open repo db");
@@ -278,6 +287,7 @@ impl ImportRepo {
         .collect()
     }
 
+    #[cfg(feature = "storage-sqlite")]
     async fn repo_id(&self) -> String {
         self.text_rows(
             "SELECT value FROM config_kv WHERE key = 'libra.repoid' ORDER BY id DESC LIMIT 1",
@@ -507,6 +517,7 @@ fn reasoning_private_helper_control_frame_is_bounded() {
 /// A nonempty authenticated DTO cannot be injected into the production
 /// parent while no provider native issuer is registered, so this is not the
 /// full OG-20 VER18 candidate/transport acceptance gate.
+#[cfg(feature = "storage-sqlite")]
 #[cfg(unix)]
 #[tokio::test]
 async fn reasoning_private_helper_old_control_preserves_pending_artifact_evidence() {
@@ -684,6 +695,7 @@ async fn reasoning_private_helper_old_control_preserves_pending_artifact_evidenc
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 fn loose_object_file_count(root: &Path) -> usize {
     if !root.exists() {
         return 0;
@@ -707,6 +719,7 @@ fn path_arg(path: &Path) -> String {
 /// exist there at all. Callers skip in that case rather than fail — the
 /// behaviour under test is the binary's handling of such a path, not the
 /// platform's willingness to create one.
+#[cfg(feature = "storage-sqlite")]
 #[cfg(unix)]
 fn create_non_utf8_dir(path: &std::path::Path) -> Option<()> {
     match std::fs::create_dir_all(path) {
@@ -716,6 +729,7 @@ fn create_non_utf8_dir(path: &std::path::Path) -> Option<()> {
     }
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[cfg(unix)]
 #[test]
 fn non_utf8_repository_is_rejected_with_stable_io_code_before_import() {
@@ -743,6 +757,7 @@ fn non_utf8_repository_is_rejected_with_stable_io_code_before_import() {
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[cfg(unix)]
 #[test]
 fn agent_import_accepts_non_utf8_provider_root_via_lossless_helper_wire() {
@@ -815,6 +830,7 @@ fn agent_import_accepts_non_utf8_provider_root_via_lossless_helper_wire() {
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[test]
 fn agent_import_explicit_session_accepts_safe_legacy_claude_identifier() {
     let fixture = ImportRepo::init();
@@ -854,6 +870,7 @@ fn agent_import_explicit_session_accepts_safe_legacy_claude_identifier() {
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[test]
 fn agent_import_deduplicates_equivalent_transcript_working_directories() {
     let fixture = ImportRepo::init();
@@ -897,6 +914,7 @@ fn agent_import_deduplicates_equivalent_transcript_working_directories() {
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 fn tree_entry_oid(tree: &[u8], wanted: &str) -> String {
     let mut cursor = 0usize;
     while cursor < tree.len() {
@@ -922,11 +940,13 @@ fn tree_entry_oid(tree: &[u8], wanted: &str) -> String {
     panic!("tree entry '{wanted}' not found");
 }
 
+#[cfg(feature = "storage-sqlite")]
 fn read_object_payload(storage_root: &Path, oid: &str) -> Vec<u8> {
     let oid = ObjectHash::from_str(oid).expect("valid test object id");
     read_git_object(storage_root, &oid).expect("read test object")
 }
 
+#[cfg(feature = "storage-sqlite")]
 fn read_checkpoint_blob(
     storage_root: &Path,
     root_tree_oid: &str,
@@ -944,6 +964,7 @@ fn read_checkpoint_blob(
     read_object_payload(storage_root, &oid)
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn agent_import_derives_working_dir_and_is_idempotent() {
     let fixture = ImportRepo::init();
@@ -1031,6 +1052,7 @@ async fn agent_import_derives_working_dir_and_is_idempotent() {
 /// boundary as live capture before it normalizes or persists any source
 /// evidence. The durable checkpoint carries only the safe projection, not a
 /// path or raw transcript.
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn import_uses_capture_foundation_services() {
     let fixture = ImportRepo::init();
@@ -1104,6 +1126,7 @@ async fn import_uses_capture_foundation_services() {
 }
 
 /// Load the single checkpoint row a parity phase expects for `session_id`.
+#[cfg(feature = "storage-sqlite")]
 async fn sole_checkpoint(fixture: &ImportRepo, session_id: &str) -> (String, String) {
     let rows = fixture
         .text_rows(
@@ -1120,12 +1143,14 @@ async fn sole_checkpoint(fixture: &ImportRepo, session_id: &str) -> (String, Str
 }
 
 /// The content-bearing roles of one checkpoint tree.
+#[cfg(feature = "storage-sqlite")]
 struct CheckpointContent {
     metadata: Value,
     transcript: Vec<u8>,
     redaction_report: Value,
 }
 
+#[cfg(feature = "storage-sqlite")]
 fn checkpoint_content(
     fixture: &ImportRepo,
     (checkpoint_id, tree_oid): &(String, String),
@@ -1159,6 +1184,7 @@ fn checkpoint_content(
 /// (`CheckpointRedactedPayload::from_derived_turn_projection`). The import
 /// blob must therefore be byte-for-byte the projection of the live blob, and
 /// both entries must commit the same coverage-v1 content digest.
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn live_and_import_snapshot_hashes_match() {
     const SESSION: &str = "claude__capture-foundation-parity";
@@ -1386,6 +1412,7 @@ async fn live_and_import_snapshot_hashes_match() {
     }
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn agent_import_skips_live_covered_turn_and_merges_terminal_lifecycle() {
     let fixture = ImportRepo::init();
@@ -1465,6 +1492,7 @@ async fn agent_import_skips_live_covered_turn_and_merges_terminal_lifecycle() {
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn agent_import_commit_before_live_hook_has_one_defined_revision() {
     let fixture = ImportRepo::init();
@@ -1571,6 +1599,7 @@ async fn agent_import_commit_before_live_hook_has_one_defined_revision() {
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn agent_import_same_digest_terminal_upgrade_writes_complete_schema_valid_revision() {
     let fixture = ImportRepo::init();
@@ -1811,6 +1840,7 @@ async fn agent_import_same_digest_terminal_upgrade_writes_complete_schema_valid_
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn agent_import_preserves_three_turn_checkpoint_and_lifecycle_chronology() {
     let fixture = ImportRepo::init();
@@ -1941,6 +1971,7 @@ async fn agent_import_preserves_three_turn_checkpoint_and_lifecycle_chronology()
     assert_eq!(listed_ids, ascending_ids);
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn agent_import_normalizes_same_second_turns_in_public_checkpoint_order() {
     let fixture = ImportRepo::init();
@@ -2056,6 +2087,7 @@ async fn agent_import_normalizes_same_second_turns_in_public_checkpoint_order() 
     assert_eq!(listed_ids, expected_public_ids);
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn agent_import_duplicate_provider_turn_ids_do_not_silently_drop_turns() {
     let fixture = ImportRepo::init();
@@ -2124,6 +2156,7 @@ async fn agent_import_duplicate_provider_turn_ids_do_not_silently_drop_turns() {
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn import_reactivation_consumer_contract_v1() {
     let fixture = ImportRepo::init();
@@ -2238,6 +2271,7 @@ async fn import_reactivation_consumer_contract_v1() {
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn agent_import_enforces_configured_transcript_read_cap() {
     let fixture = ImportRepo::init();
@@ -2269,6 +2303,7 @@ async fn agent_import_enforces_configured_transcript_read_cap() {
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn agent_import_diagnoses_config_above_adapter_hard_cap() {
     let fixture = ImportRepo::init();
@@ -2299,6 +2334,7 @@ async fn agent_import_diagnoses_config_above_adapter_hard_cap() {
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn agent_import_codex_rollout_e2e() {
     let fixture = ImportRepo::init();
@@ -2377,6 +2413,7 @@ async fn agent_import_codex_rollout_e2e() {
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn agent_import_codex_malformed_arguments_upgrade_without_conflict() {
     let fixture = ImportRepo::init();
@@ -2485,6 +2522,7 @@ async fn agent_import_codex_malformed_arguments_upgrade_without_conflict() {
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn agent_import_reuses_same_repository_live_session_from_subdirectory() {
     let fixture = ImportRepo::init();
@@ -2559,6 +2597,7 @@ async fn agent_import_reuses_same_repository_live_session_from_subdirectory() {
 /// subdirectory, but no import may adopt the same provider id from a different
 /// durable capture scope.  This protects the catalog transaction-bound import
 /// prepare seam from becoming a weaker replacement for `CaptureScope`.
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn agent_import_refuses_mismatched_catalog_scope_and_fence() {
     let provider_session_id = "foreign-scope-import";
@@ -2686,6 +2725,7 @@ async fn agent_import_refuses_mismatched_catalog_scope_and_fence() {
     }
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn agent_import_preserves_newer_stopped_live_session_lifecycle() {
     let fixture = ImportRepo::init();
@@ -2799,6 +2839,7 @@ async fn agent_import_preserves_newer_stopped_live_session_lifecycle() {
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn agent_import_updates_digest_without_changing_structural_parent() {
     let fixture = ImportRepo::init();
@@ -2849,6 +2890,7 @@ async fn agent_import_updates_digest_without_changing_structural_parent() {
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn agent_import_tombstone_blocks_resurrection_until_audited_restore() {
     let fixture = ImportRepo::init();
@@ -3013,6 +3055,7 @@ async fn agent_import_tombstone_blocks_resurrection_until_audited_restore() {
     assert_eq!(incarnation[0].len(), 32);
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn agent_import_tombstone_update_clears_legacy_source_fingerprint() {
     let fixture = ImportRepo::init();
@@ -3090,6 +3133,7 @@ async fn agent_import_tombstone_update_clears_legacy_source_fingerprint() {
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn agent_import_restore_refuses_while_erasure_is_unfinished() {
     let fixture = ImportRepo::init();
@@ -3131,6 +3175,7 @@ async fn agent_import_restore_refuses_while_erasure_is_unfinished() {
     assert_eq!(row.try_get_by::<i64, _>("n").unwrap(), 1);
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn import_of_a_shortened_source_releases_all_claim_leases() {
     let fixture = ImportRepo::init();
@@ -3180,6 +3225,7 @@ async fn import_of_a_shortened_source_releases_all_claim_leases() {
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn doctor_retires_a_seeded_expired_object_writer_marker_without_deleting_objects() {
     let fixture = ImportRepo::init();
@@ -3215,6 +3261,7 @@ async fn doctor_retires_a_seeded_expired_object_writer_marker_without_deleting_o
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[cfg(unix)]
 #[tokio::test]
 async fn agent_doctor_retires_marker_without_reading_fifo_cleanup_root() {
@@ -3364,6 +3411,7 @@ fn agent_import_confirmation_precedes_opencode_export() {
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[test]
 fn agent_import_rejects_cross_repo_and_ambiguous_working_dir() {
     let fixture = ImportRepo::init();
@@ -3435,6 +3483,7 @@ fn agent_import_rejects_cross_repo_and_ambiguous_working_dir() {
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn agent_import_accepts_sibling_linked_worktree_of_same_repository() {
     let fixture = ImportRepo::init();
@@ -3476,6 +3525,7 @@ async fn agent_import_accepts_sibling_linked_worktree_of_same_repository() {
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[test]
 fn agent_import_rejects_missing_working_dir_and_root_escape() {
     let fixture = ImportRepo::init();
@@ -3530,6 +3580,7 @@ fn agent_import_rejects_missing_working_dir_and_root_escape() {
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[test]
 fn agent_import_rejects_filename_only_provider_identity() {
     let fixture = ImportRepo::init();
@@ -3702,6 +3753,7 @@ fn agent_import_claude_discovery_rejects_symlinked_source_pre_consent() {
     assert_eq!(std::fs::read(&victim).unwrap(), b"outside");
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn agent_import_batch_limit_cursor_filter_and_partial_contract() {
     let fixture = ImportRepo::init();
@@ -3815,6 +3867,7 @@ async fn agent_import_batch_limit_cursor_filter_and_partial_contract() {
     assert!(!stderr.contains("\"session_id\": \"partial\""));
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn agent_import_codex_batch_reports_cross_repository_candidates_as_skipped() {
     let fixture = ImportRepo::init();
@@ -4037,6 +4090,7 @@ fn agent_import_discovery_errors_keep_actionable_messages() {
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn agent_import_all_records_each_completed_candidate() {
     let fixture = ImportRepo::init();
@@ -4101,6 +4155,7 @@ async fn agent_import_all_records_each_completed_candidate() {
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn agent_import_completed_index_write_needs_no_repair_barrier() {
     let fixture = ImportRepo::init();
@@ -4158,6 +4213,7 @@ async fn agent_import_completed_index_write_needs_no_repair_barrier() {
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn agent_import_reports_child_only_replay_as_imported() {
     let fixture = ImportRepo::init();
@@ -4211,6 +4267,7 @@ async fn agent_import_reports_child_only_replay_as_imported() {
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn agent_import_marks_malformed_subagent_content_partial() {
     let fixture = ImportRepo::init();
@@ -4292,6 +4349,7 @@ async fn agent_import_marks_malformed_subagent_content_partial() {
     }
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn agent_import_marks_empty_subagent_content_partial() {
     let fixture = ImportRepo::init();
@@ -4333,6 +4391,7 @@ async fn agent_import_marks_empty_subagent_content_partial() {
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn agent_import_marker_failure_is_fail_closed_and_preserves_existing_session() {
     let fixture = ImportRepo::init();
@@ -4444,6 +4503,7 @@ async fn agent_import_marker_failure_is_fail_closed_and_preserves_existing_sessi
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[cfg(unix)]
 #[test]
 fn agent_import_rejects_symlinked_source_fail_closed() {
@@ -4549,6 +4609,7 @@ fn agent_list_schema_v1_stays_frozen_and_v2_is_explicit() {
 
 /// Explicit direct prepared turns exercise the actual local DB writer, with no
 /// provider process, exported Session, credentials or model response.
+#[cfg(feature = "storage-sqlite")]
 #[cfg(unix)]
 #[tokio::test]
 async fn cov2_mixed_v1_v2_direct_import_idempotent() {
@@ -5352,6 +5413,7 @@ fn hermes_normalize_sorts_by_id_keeps_thinking_and_ignores_mirrored_usage() {
     assert!(normalized.usage.is_none());
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[test]
 fn hermes_normalize_import_replays_one_checkpoint_without_enabling_hermes() {
     use libra::internal::ai::observed_agents::registration_for;
@@ -5448,14 +5510,17 @@ fn hermes_normalize_import_replays_one_checkpoint_without_enabling_hermes() {
     assert_eq!(checkpoint_count(&fixture), 1);
 }
 
+#[cfg(feature = "storage-sqlite")]
 fn checkpoint_count(fixture: &ImportRepo) -> i64 {
     scalar(fixture, "SELECT COUNT(*) FROM agent_checkpoint")
 }
 
+#[cfg(feature = "storage-sqlite")]
 fn identity_state(fixture: &ImportRepo) -> String {
     scalar_text(fixture, "SELECT state FROM agent_import_identity")
 }
 
+#[cfg(feature = "storage-sqlite")]
 fn scalar(fixture: &ImportRepo, sql: &str) -> i64 {
     let text = scalar_text(fixture, sql);
     text.trim()
@@ -5463,6 +5528,7 @@ fn scalar(fixture: &ImportRepo, sql: &str) -> i64 {
         .unwrap_or_else(|_| panic!("scalar {sql}: {text}"))
 }
 
+#[cfg(feature = "storage-sqlite")]
 fn scalar_text(fixture: &ImportRepo, sql: &str) -> String {
     let db = fixture.path_for_sql(sql);
     let mut command = std::process::Command::new("python3");
@@ -8275,10 +8341,12 @@ fn pi_session_metadata_falls_back_to_the_message_model() {
 
 // ---- PI-10: explicit Pi import ----
 
+#[cfg(feature = "storage-sqlite")]
 const PI10_SESSION_ID: &str = "019a3c2e-7b10-7000-8000-0000000000b1";
 
 /// A Pi v3 session whose header places it in `cwd`: one prompt, and an
 /// answer with thinking and its signature.
+#[cfg(feature = "storage-sqlite")]
 fn pi10_session(id: &str, cwd: &Path) -> Vec<u8> {
     PiV3File::with_header(json!({
         "type": "session",
@@ -8307,6 +8375,7 @@ fn pi10_session(id: &str, cwd: &Path) -> Vec<u8> {
 
 /// Write `bytes` the way Pi names a session file, `<timestamp>_<id>.jsonl`,
 /// under the fixture's own home (never the real `~/.pi`).
+#[cfg(feature = "storage-sqlite")]
 fn pi10_write(fixture: &ImportRepo, id: &str, bytes: &[u8]) -> PathBuf {
     let dir = fixture.home.join(".pi/agent/sessions/pi10");
     std::fs::create_dir_all(&dir).expect("pi session dir");
@@ -8315,6 +8384,7 @@ fn pi10_write(fixture: &ImportRepo, id: &str, bytes: &[u8]) -> PathBuf {
     path
 }
 
+#[cfg(feature = "storage-sqlite")]
 fn pi10_import(fixture: &ImportRepo, path: &Path, extra: &[&str]) -> Output {
     let path = path_arg(path);
     let mut args = vec!["agent", "import", "--agent", "pi", "--path", path.as_str()];
@@ -8323,6 +8393,7 @@ fn pi10_import(fixture: &ImportRepo, path: &Path, extra: &[&str]) -> Output {
 }
 
 /// Every blob under the checkpoint's directory in the traces tree, by path.
+#[cfg(feature = "storage-sqlite")]
 fn pi10_checkpoint_blobs(
     storage_root: &Path,
     root_tree_oid: &str,
@@ -8366,6 +8437,7 @@ fn pi10_checkpoint_blobs(
     blobs
 }
 
+#[cfg(feature = "storage-sqlite")]
 fn pi10_session_rows(fixture: &ImportRepo) -> i64 {
     scalar(
         fixture,
@@ -8373,6 +8445,7 @@ fn pi10_session_rows(fixture: &ImportRepo) -> i64 {
     )
 }
 
+#[cfg(feature = "storage-sqlite")]
 fn pi10_shown(output: &Output) -> String {
     format!(
         "{}{}",
@@ -8384,6 +8457,7 @@ fn pi10_shown(output: &Output) -> String {
 /// PI-10 AC1: without consent the import stops before it reads the source.
 /// Neither a missing file nor one it may not read surfaces a source error;
 /// the refusal is the consent requirement, and nothing is written.
+#[cfg(feature = "storage-sqlite")]
 #[test]
 fn pi_explicit_import_refused_consent_reads_no_source() {
     let fixture = ImportRepo::init();
@@ -8423,6 +8497,7 @@ fn pi_explicit_import_refused_consent_reads_no_source() {
 /// unproven partial one. A second import of the same logical turn writes
 /// nothing. Output never echoes session content. Pi is supported for local
 /// capture; this test covers the explicit import path.
+#[cfg(feature = "storage-sqlite")]
 #[test]
 fn pi_explicit_import_stores_one_partial_checkpoint_and_replays_as_noop() {
     use libra::internal::ai::observed_agents::registration_for;
@@ -8548,6 +8623,7 @@ fn pi_explicit_import_stores_one_partial_checkpoint_and_replays_as_noop() {
 /// PI-10 AC2: an import uses only the PI-33 snapshot. When its frame refuses
 /// the session (here a parent cycle, a bad frame), the snapshot keeps no
 /// transcript and the import stores nothing; no other path reads the file.
+#[cfg(feature = "storage-sqlite")]
 #[test]
 fn pi_explicit_import_refused_frame_stores_nothing() {
     let fixture = ImportRepo::init();
@@ -8595,6 +8671,7 @@ fn pi_explicit_import_refused_frame_stores_nothing() {
 /// exactly one checkpoint; a replay adds none. (The in-process crash after a
 /// durable turn is `pi_explicit_import_resumes_after_an_interrupted_attempt`
 /// in `agent_import.rs`.)
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn pi_explicit_import_commits_the_session_first_and_retries_once() {
     let fixture = ImportRepo::init();
@@ -8670,6 +8747,7 @@ async fn pi_explicit_import_commits_the_session_first_and_retries_once() {
 /// session. A header whose `cwd` is outside the repository, or whose `id` is
 /// not the file's, is refused without a write; two sessions stay two
 /// sessions with their own identities.
+#[cfg(feature = "storage-sqlite")]
 #[test]
 fn pi_explicit_import_keeps_repositories_and_sessions_apart() {
     let fixture = ImportRepo::init();
@@ -8755,6 +8833,7 @@ fn pi_explicit_import_keeps_repositories_and_sessions_apart() {
 
 /// PI-10 AC8: `agent import` accepts `--agent pi` only with `--path`, its
 /// help names Pi, and the refusals for a scan or a session id say why.
+#[cfg(feature = "storage-sqlite")]
 #[test]
 fn pi_explicit_import_requires_one_path_and_is_named_in_help() {
     let fixture = ImportRepo::init();
@@ -8823,6 +8902,7 @@ fn pi_explicit_import_requires_one_path_and_is_named_in_help() {
 /// PI-10 AC2 (stored content): each turn's checkpoint keeps only its own
 /// thinking blocks, and metadata keeps only their count, so a large valid
 /// thinking block stays with its turn and every checkpoint stays readable.
+#[cfg(feature = "storage-sqlite")]
 #[test]
 fn pi_explicit_import_keeps_each_turns_thinking_with_its_checkpoint() {
     let fixture = ImportRepo::init();
@@ -8923,6 +9003,7 @@ fn pi_explicit_import_keeps_each_turns_thinking_with_its_checkpoint() {
 /// leaves the recovery state the shared coordinator owns. Once the dead
 /// owner's leases have lapsed, the retry commits every turn exactly once
 /// and leaves no in-flight marker; a replay commits nothing.
+#[cfg(feature = "storage-sqlite")]
 #[cfg(unix)]
 #[tokio::test]
 async fn pi_explicit_import_recovers_after_the_process_is_killed() {

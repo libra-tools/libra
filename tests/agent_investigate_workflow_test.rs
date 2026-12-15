@@ -265,6 +265,7 @@ fn workspace_descriptor(
 
 /// Exact checkpoint byte checks run while the scoped input still exists.
 /// A silent successful probe pauses; a concluding probe persists its inventory.
+#[cfg(feature = "storage-sqlite")]
 fn checkpoint_probe(conclude: bool) -> String {
     let proof = r#"printf '%s' '{"schema_version":1,"agent_kind":"claude_code"}' | cmp - metadata.json && printf '%s\n' '{"role":"user","text":"captured turn"}' | cmp - transcript/claude_code && test ! -e tracked.txt && test ! -e reasoning && test "$(ls -ld . | cut -c1-10)" = dr-xr-xr-x"#;
     if conclude {
@@ -277,6 +278,7 @@ fn checkpoint_probe(conclude: bool) -> String {
 }
 
 /// Legacy readonly input remains a cleanable fixture, never a new creation path.
+#[cfg(feature = "storage-sqlite")]
 fn seed_legacy_checkpoint_input(run_dir: &Path, metadata: &[u8], transcript: &[u8]) -> PathBuf {
     let input = run_dir.join("checkpoint-input");
     std::fs::create_dir_all(input.join("transcript")).unwrap();
@@ -1865,9 +1867,38 @@ fn findings_retention_manifest() {
         )
         .expect("finalize objectizes findings");
     // This test writes through the in-process store and then starts a separate
-    // destructive-clean process. Drain the producer's object-index queue so
-    // the child does not correctly fail closed on a marker still owned here.
-    libra::utils::client_storage::ClientStorage::wait_for_background_tasks();
+    // destructive-clean process. Drain the producer's object-index queue and
+    // reconcile any budget-exhausted repair markers so the child sees a clean
+    // catalog state without hitting transient SQLite contention leftovers.
+    let db_path = repo.join(".libra").join(libra::utils::util::DATABASE);
+    tokio::runtime::Runtime::new()
+        .expect("create reconcile runtime")
+        .block_on(async {
+            assert!(
+                libra::utils::client_storage::ClientStorage::wait_for_background_tasks_until(
+                    Instant::now() + Duration::from_secs(60),
+                )
+                .await,
+                "timed out waiting for findings retention object-index updates"
+            );
+            let mut reconciled = false;
+            for _ in 0..100 {
+                let outcome =
+                    libra::utils::client_storage::ClientStorage::repair_pending_object_index_updates(
+                        &db_path,
+                    )
+                    .await
+                    .expect("reconcile findings retention object-index repair markers");
+                if !outcome.remaining {
+                    reconciled = true;
+                    break;
+                }
+            }
+            assert!(
+                reconciled,
+                "findings retention object-index repair markers did not reconcile within 100 replay pages"
+            );
+        });
 
     let run_dir = repo.join(".libra/sessions/agent-runs/gc-run");
     let manifest: serde_json::Value =
@@ -1913,6 +1944,7 @@ fn findings_retention_manifest() {
 // ---------------------------------------------------------------------------
 
 /// Write one raw git tree object; entries are `(mode, name, oid)`.
+#[cfg(feature = "storage-sqlite")]
 fn write_tree_object(libra_dir: &Path, entries: &[(&str, &str, &str)]) -> String {
     let mut body = Vec::new();
     for (mode, name, oid) in entries {
@@ -1929,6 +1961,7 @@ fn write_tree_object(libra_dir: &Path, entries: &[(&str, &str, &str)]) -> String
 
 /// Fabricate a real legacy-v1 checkpoint (blobs + v1 tree chain + catalog
 /// rows). Returns `(metadata_oid, transcript_oid)`.
+#[cfg(feature = "storage-sqlite")]
 async fn seed_v1_checkpoint(
     repo: &Path,
     checkpoint_id: &str,
@@ -1992,6 +2025,7 @@ async fn seed_v1_checkpoint(
 
 /// Same v1 catalog as [`seed_v1_checkpoint`], plus one closed reasoning leaf.
 /// Returns `(metadata_oid, transcript_oid, artifact_oid)`.
+#[cfg(feature = "storage-sqlite")]
 async fn seed_v1_checkpoint_with_closed_artifact(
     repo: &Path,
     checkpoint_id: &str,
@@ -2083,6 +2117,7 @@ async fn seed_v1_checkpoint_with_closed_artifact(
 /// materialized checkpoint content, the scope is persisted in the run
 /// state (so a resume can never fall back to the worktree), and a
 /// missing checkpoint fails closed with no run residue.
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn investigate_checkpoint_scoped() {
     use libra::internal::ai::checkpoint_input::{CheckpointInputFile, CheckpointInputSpec};
@@ -2223,6 +2258,7 @@ async fn investigate_checkpoint_scoped() {
 
 /// A paused scoped run keeps its spec. Continue re-materializes through the
 /// validating wrapper without chmod, and the ordinary bytes stay put.
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fix_rg_scoped_02_persisted_spec_resume() {
     use libra::internal::ai::checkpoint_input::{CheckpointInputFile, CheckpointInputSpec};
@@ -2374,6 +2410,7 @@ async fn fix_rg_scoped_02_persisted_spec_resume() {
 /// full-list saved spec excludes only its exact proved artifact tuple. The
 /// named codex executable is an isolated synthetic shell fixture, never an
 /// installed agent or a model. The 0555 input is not manually chmodded.
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fix_rg_scoped_02_binary_legacy_full_list_resume() {
     use sha2::{Digest, Sha256};
@@ -2507,6 +2544,7 @@ async fn fix_rg_scoped_02_binary_legacy_full_list_resume() {
 
 /// A paused continue whose catalog cannot be opened returns the store error
 /// before any state or input mutation and does not launch an investigator.
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fix_rg_scoped_02_persisted_spec_resume_catalog_unavailable() {
     use libra::internal::ai::checkpoint_input::{CheckpointInputFile, CheckpointInputSpec};
@@ -2602,6 +2640,7 @@ async fn fix_rg_scoped_02_persisted_spec_resume_catalog_unavailable() {
 
 /// A real synthetic run proves managed input consumption and cleanup, then an
 /// explicit schema-1 readonly fixture exercises legacy run-directory cleanup.
+#[cfg(feature = "storage-sqlite")]
 async fn scoped03_completed_fixture(root: &Path) -> (PathBuf, String, PathBuf) {
     let repo = init_committed_repo(root);
     let id = "cafe75d2-4c53-465a-b890-a9f861a50cc7";
@@ -2671,6 +2710,7 @@ async fn scoped03_completed_fixture(root: &Path) -> (PathBuf, String, PathBuf) {
     (repo, id, run_root)
 }
 
+#[cfg(feature = "storage-sqlite")]
 fn scoped03_object_snapshot(repo: &Path) -> Vec<(PathBuf, Vec<u8>)> {
     fn collect(path: &Path, base: &Path, files: &mut Vec<(PathBuf, Vec<u8>)>) {
         for entry in std::fs::read_dir(path).unwrap() {
@@ -2692,6 +2732,7 @@ fn scoped03_object_snapshot(repo: &Path) -> Vec<(PathBuf, Vec<u8>)> {
     files
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fix_rg_scoped_03_completed_investigate_clean() {
     let temp = tempfile::tempdir().unwrap();
@@ -2726,6 +2767,7 @@ async fn fix_rg_scoped_03_completed_investigate_clean() {
     assert_eq!(std::fs::read(repo.join("tracked.txt")).unwrap(), tracked);
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fix_rg_scoped_03_clean_all() {
     let temp = tempfile::tempdir().unwrap();
@@ -2833,6 +2875,7 @@ async fn fix_rg_scoped_03_clean_all() {
 
 /// Ordered finalization can leave state terminal while the matching manifest
 /// still has no terminal marker. Exercise both actual --all caller branches.
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fix_rg_scoped_03_interrupted_finalize_clean_all() {
     let temp = tempfile::tempdir().unwrap();
