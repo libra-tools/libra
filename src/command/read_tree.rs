@@ -56,7 +56,9 @@ use crate::{
         config::ConfigKv,
         db::{DatabaseRole, schema},
         operation::{OperationError, PinnedRequestScope, ScopeLease},
-        tree_plumbing::{self, ReadTreePrefixError, TreeObjectReader, TreePlumbingError},
+        tree_plumbing::{
+            self, ReadTreeMergeError, ReadTreePrefixError, TreeObjectReader, TreePlumbingError,
+        },
         worktree_io::recovery,
     },
     storage::{
@@ -140,10 +142,15 @@ pub struct ReadTreeArgs {
     #[clap(long = "prefix", value_name = "PREFIX")]
     pub prefix: Option<String>,
 
-    /// The tree-ish to read: a tree object id, a commit id/ref/tag (peeled to
-    /// its tree), or a branch name / `HEAD`.
+    /// Empty the index without reading any tree.
+    #[clap(long = "empty")]
+    pub empty: bool,
+
+    /// One to three tree-ishes to read: a tree object id, a commit id/ref/tag
+    /// (peeled to its tree), or a branch name / `HEAD`. Two or three trees
+    /// require `-m`/`--merge` (performing a 2-way fast-forward or 3-way merge).
     #[clap(value_name = "TREE-ISH")]
-    pub tree_ish: String,
+    pub tree_ish: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -390,6 +397,41 @@ pub async fn execute_safe(args: ReadTreeArgs, output: &OutputConfig) -> CliResul
                 .with_exit_code(128),
         );
     }
+    if args.empty {
+        if !args.tree_ish.is_empty() || mode_count > 0 || args.update {
+            return Err(CliError::fatal(
+                "--empty cannot be combined with <TREE-ISH> or -m/--reset/--prefix/-u",
+            )
+            .with_stable_code(StableErrorCode::CliInvalidArguments)
+            .with_exit_code(128));
+        }
+    } else {
+        if args.tree_ish.is_empty() {
+            return Err(CliError::command_usage(
+                "read-tree requires at least one <TREE-ISH> argument (or --empty)",
+            ));
+        }
+        if args.tree_ish.len() > 3 {
+            return Err(CliError::fatal("read-tree accepts at most 3 trees")
+                .with_stable_code(StableErrorCode::CliInvalidArguments)
+                .with_exit_code(128));
+        }
+        if args.prefix.is_some() && args.tree_ish.len() != 1 {
+            return Err(CliError::fatal("--prefix requires a single tree")
+                .with_stable_code(StableErrorCode::CliInvalidArguments)
+                .with_exit_code(128));
+        }
+        if args.reset && args.tree_ish.len() != 1 {
+            return Err(CliError::fatal("--reset requires a single tree")
+                .with_stable_code(StableErrorCode::CliInvalidArguments)
+                .with_exit_code(128));
+        }
+        if args.tree_ish.len() > 1 && !args.merge {
+            return Err(CliError::fatal("multi-tree read-tree requires -m/--merge")
+                .with_stable_code(StableErrorCode::CliInvalidArguments)
+                .with_exit_code(128));
+        }
+    }
 
     let cwd = std::env::current_dir().map_err(|e| {
         CliError::fatal(format!("failed to determine current directory: {e}"))
@@ -453,11 +495,20 @@ pub async fn execute_safe(args: ReadTreeArgs, output: &OutputConfig) -> CliResul
         ReadTreeObjectStore::Client(storage)
     };
 
-    let tree_id = if args.dry_run {
-        resolve_tree_ish_readonly(&scope, &args.tree_ish, &storage).await?
-    } else {
-        resolve_tree_ish(&args.tree_ish).await?
-    };
+    let mut tree_ids = Vec::with_capacity(args.tree_ish.len());
+    for spec in &args.tree_ish {
+        let resolved = if args.dry_run {
+            resolve_tree_ish_readonly(&scope, spec, &storage).await?
+        } else {
+            resolve_tree_ish(spec).await?
+        };
+        tree_ids.push(resolved);
+    }
+    let tree_id = tree_ids
+        .last()
+        .copied()
+        .unwrap_or_else(|| ObjectHash::from_type_and_data(ObjectType::Tree, &[]));
+    let tree_label = args.tree_ish.join(" ");
 
     let old_index_mtime = fs::metadata(&index_path)
         .ok()
@@ -471,30 +522,63 @@ pub async fn execute_safe(args: ReadTreeArgs, output: &OutputConfig) -> CliResul
         Index::new()
     };
 
-    let (mut target_index, prefix_added_paths) = if let Some(prefix) = args.prefix.as_deref() {
+    let (mut target_index, prefix_added_paths) = if args.empty {
+        (Index::new(), None)
+    } else if let Some(prefix) = args.prefix.as_deref() {
         let (next, added) = tree_plumbing::read_tree_into_index_with_prefix_and_reader(
             &tree_id, prefix, &old_index, &storage,
         )
-        .map_err(|error| map_read_tree_prefix_error(&args.tree_ish, error))?;
+        .map_err(|error| map_read_tree_prefix_error(&tree_label, error))?;
         (next, Some(added))
     } else if args.merge {
-        if args.update {
-            if has_unmerged_stages(&old_index) {
-                return Err(
-                    CliError::fatal("You need to resolve your current index first")
+        match tree_ids.as_slice() {
+            [single] => {
+                if args.update {
+                    if has_unmerged_stages(&old_index) {
+                        return Err(CliError::fatal(
+                            "You need to resolve your current index first",
+                        )
                         .with_stable_code(StableErrorCode::ConflictOperationBlocked)
-                        .with_exit_code(128),
-                );
+                        .with_exit_code(128));
+                    }
+                    let next =
+                        build_single_tree_merge_index(single, &old_index, &tree_label, &storage)?;
+                    (next, None)
+                } else {
+                    // GC-RT-04: preserve existing SW-04 `-m` index-only semantics.
+                    let mut current = Index::load(&index_path).unwrap_or_else(|_| Index::new());
+                    tree_plumbing::merge_tree_into_index_with_reader(
+                        single,
+                        &mut current,
+                        &storage,
+                    )
+                    .map_err(|error| map_tree_plumbing_error(&tree_label, error))?;
+                    (current, None)
+                }
             }
-            let next =
-                build_single_tree_merge_index(&tree_id, &old_index, &args.tree_ish, &storage)?;
-            (next, None)
-        } else {
-            // GC-RT-04: preserve existing SW-04 `-m` index-only semantics.
-            let mut current = Index::load(&index_path).unwrap_or_else(|_| Index::new());
-            tree_plumbing::merge_tree_into_index_with_reader(&tree_id, &mut current, &storage)
-                .map_err(|error| map_tree_plumbing_error(&args.tree_ish, error))?;
-            (current, None)
+            [old_tree, new_tree] => {
+                let next = tree_plumbing::twoway_merge_trees_into_index_with_reader(
+                    old_tree, new_tree, &old_index, &storage,
+                )
+                .map_err(|error| map_read_tree_merge_error(&tree_label, error))?;
+                (next, None)
+            }
+            [base_tree, ours_tree, theirs_tree] => {
+                let next = tree_plumbing::threeway_merge_trees_into_index_with_reader(
+                    base_tree,
+                    ours_tree,
+                    theirs_tree,
+                    &old_index,
+                    &storage,
+                )
+                .map_err(|error| map_read_tree_merge_error(&tree_label, error))?;
+                (next, None)
+            }
+            _ => {
+                return Err(CliError::fatal("read-tree accepts at most 3 trees")
+                    .with_stable_code(StableErrorCode::CliInvalidArguments)
+                    .with_exit_code(128));
+            }
         }
     } else if args.reset {
         let skip_worktree_paths: HashSet<String> = old_index
@@ -504,14 +588,14 @@ pub async fn execute_safe(args: ReadTreeArgs, output: &OutputConfig) -> CliResul
             .map(|entry| entry.name.clone())
             .collect();
         let mut next = tree_plumbing::read_tree_into_index_with_reader(&tree_id, &storage)
-            .map_err(|error| map_tree_plumbing_error(&args.tree_ish, error))?;
+            .map_err(|error| map_tree_plumbing_error(&tree_label, error))?;
         for path in &skip_worktree_paths {
             let _ = crate::utils::index_ext::set_skip_worktree(&mut next, path, true);
         }
         (next, None)
     } else {
         let next = tree_plumbing::read_tree_into_index_with_reader(&tree_id, &storage)
-            .map_err(|error| map_tree_plumbing_error(&args.tree_ish, error))?;
+            .map_err(|error| map_tree_plumbing_error(&tree_label, error))?;
         (next, None)
     };
 
@@ -559,7 +643,9 @@ pub async fn execute_safe(args: ReadTreeArgs, output: &OutputConfig) -> CliResul
         None
     };
 
-    let entries = target_index.tracked_entries(0).len();
+    let entries: usize = (0u8..=3)
+        .map(|stage| target_index.tracked_entries(stage).len())
+        .sum();
 
     if args.dry_run {
         if let Some(plan) = &worktree_plan {
@@ -659,6 +745,17 @@ fn map_read_tree_prefix_error(tree_ish: &str, error: ReadTreePrefixError) -> Cli
             .with_stable_code(StableErrorCode::ConflictOperationBlocked)
             .with_exit_code(128),
         ReadTreePrefixError::Plumbing(inner) => map_tree_plumbing_error(tree_ish, inner),
+    }
+}
+
+fn map_read_tree_merge_error(tree_label: &str, error: ReadTreeMergeError) -> CliError {
+    match error {
+        ReadTreeMergeError::UnmergedIndex
+        | ReadTreeMergeError::EntryNotUpToDate { .. }
+        | ReadTreeMergeError::EntryWouldBeOverwritten { .. } => CliError::fatal(error.to_string())
+            .with_stable_code(StableErrorCode::ConflictOperationBlocked)
+            .with_exit_code(128),
+        ReadTreeMergeError::Plumbing(inner) => map_tree_plumbing_error(tree_label, inner),
     }
 }
 
@@ -1056,6 +1153,17 @@ fn build_worktree_update_plan_with_non_loose_limit(
             unmerged_set.insert(entry.name.clone());
         }
     }
+    let mut target_unmerged_set = BTreeSet::new();
+    let mut target_unmerged_gitlinks = BTreeSet::new();
+    for stage in 1..=3 {
+        for entry in target_index.tracked_entries(stage) {
+            validate_relative_worktree_path(&entry.name)?;
+            target_unmerged_set.insert(entry.name.clone());
+            if is_gitlink_mode(entry.mode) {
+                target_unmerged_gitlinks.insert(entry.name.clone());
+            }
+        }
+    }
 
     // Enforce pre-first-write `160000` gitlink policy (ADR-RT-02):
     // unchanged 160000 is a worktree no-op; any add, remove, or replace fails
@@ -1070,14 +1178,19 @@ fn build_worktree_update_plan_with_non_loose_limit(
     for path in &unmerged_set {
         all_paths.insert(path.as_str());
     }
+    for path in &target_unmerged_set {
+        all_paths.insert(path.as_str());
+    }
     for path in &all_paths {
         let old_spec = old_map.get(*path).copied();
         let target_spec = target_map.get(*path).copied();
         let old_gitlink = old_spec.is_some_and(|s| is_gitlink_mode(s.mode));
-        let new_gitlink = target_spec.is_some_and(|s| is_gitlink_mode(s.mode));
+        let new_gitlink = target_spec.is_some_and(|s| is_gitlink_mode(s.mode))
+            || target_unmerged_gitlinks.contains(*path);
         if old_gitlink || new_gitlink {
             let unchanged_gitlink = old_gitlink
                 && new_gitlink
+                && !target_unmerged_gitlinks.contains(*path)
                 && old_spec.map(|s| s.hash) == target_spec.map(|s| s.hash);
             if !unchanged_gitlink {
                 return Err(CliError::fatal(format!(
@@ -1120,13 +1233,33 @@ fn build_worktree_update_plan_with_non_loose_limit(
             // blocking entry is itself a tracked entry being removed are allowed.
             let removed_set: BTreeSet<PathBuf> = old_map
                 .keys()
-                .filter(|path| !target_map.contains_key(*path))
+                .filter(|path| {
+                    !target_map.contains_key(*path) && !target_unmerged_set.contains(*path)
+                })
                 .map(PathBuf::from)
                 .collect();
 
             for path in &all_paths {
                 let old_spec = old_map.get(*path).copied();
                 let target_spec = target_map.get(*path).copied();
+                if target_unmerged_set.contains(*path) {
+                    // 3-way merge conflict (stages 1..=3): verify the working tree
+                    // matches the pre-merge index entry so local edits are not lost,
+                    // and leave the working-tree file untouched (matching Git).
+                    if let Some(old) = old_spec
+                        && !old.skip_worktree
+                    {
+                        stats.record_stat(path);
+                        if !worktree_matches_entry(root_fd, Path::new(path), &old)? {
+                            return Err(CliError::fatal(format!(
+                                "Entry '{path}' not uptodate. Cannot merge."
+                            ))
+                            .with_stable_code(StableErrorCode::ConflictOperationBlocked)
+                            .with_exit_code(128));
+                        }
+                    }
+                    continue;
+                }
                 if target_spec.is_some_and(|s| is_gitlink_mode(s.mode)) {
                     continue;
                 }

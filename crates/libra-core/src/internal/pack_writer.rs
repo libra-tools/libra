@@ -887,6 +887,326 @@ fn fsync_dir(dir: &std::path::Path) -> io::Result<bool> {
     }
 }
 
+/// Git cruft pack `.mtimes` v1 magic bytes (`"MTME"`).
+pub const MTIMES_MAGIC: [u8; 4] = *b"MTME";
+/// Git cruft pack `.mtimes` format version 1.
+pub const MTIMES_VERSION: u32 = 1;
+
+/// Metadata returned after publishing a cruft `.mtimes` sidecar file.
+#[derive(Debug, Clone)]
+pub struct MtimesPublication {
+    pub path: PathBuf,
+    pub object_count: usize,
+    pub durable: bool,
+}
+
+fn mtimes_hash_id(hash_kind: HashKind) -> io::Result<u32> {
+    match hash_kind {
+        HashKind::Sha1 => Ok(1),
+        HashKind::Sha256 => Ok(2),
+        other => Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!(".mtimes does not support hash algorithm {other:?}"),
+        )),
+    }
+}
+
+/// Maximum object count accepted when reading/writing cruft `.mtimes` sidecars.
+const MAX_MTIMES_OBJECTS: usize = 4_000_000;
+
+fn validate_mtimes_object_count(count: usize) -> io::Result<()> {
+    if count > MAX_MTIMES_OBJECTS {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("mtimes object count {count} exceeds maximum limit ({MAX_MTIMES_OBJECTS})"),
+        ));
+    }
+    Ok(())
+}
+
+fn allocate_mtimes_map(count: usize) -> io::Result<std::collections::HashMap<ObjectHash, u32>> {
+    validate_mtimes_object_count(count)?;
+    let mut map = std::collections::HashMap::new();
+    map.try_reserve(count).map_err(|err| {
+        io::Error::new(
+            io::ErrorKind::OutOfMemory,
+            format!("cannot reserve mtimes map for {count} objects: {err}"),
+        )
+    })?;
+    Ok(map)
+}
+
+fn parse_idx_hashes_and_pack_checksum(
+    idx_bytes: &[u8],
+    hash_kind: HashKind,
+) -> io::Result<(Vec<ObjectHash>, Vec<u8>)> {
+    let hash_len = hash_kind.size();
+    if idx_bytes.len() < hash_len * 2 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "pack index shorter than trailer",
+        ));
+    }
+    let pack_checksum =
+        idx_bytes[idx_bytes.len() - hash_len * 2..idx_bytes.len() - hash_len].to_vec();
+    let entries = if idx_bytes.starts_with(&[0xff, b't', b'O', b'c']) {
+        if idx_bytes.len() >= 1032 {
+            let declared = u32::from_be_bytes([
+                idx_bytes[1028],
+                idx_bytes[1029],
+                idx_bytes[1030],
+                idx_bytes[1031],
+            ]) as usize;
+            validate_mtimes_object_count(declared)?;
+        }
+        git_internal::internal::pack::pack_index::parse_idx_v2(idx_bytes, hash_kind)
+            .map_err(|err| {
+                io::Error::new(io::ErrorKind::InvalidData, format!("parse idx v2: {err}"))
+            })?
+            .entries
+    } else if hash_kind == HashKind::Sha1 {
+        if idx_bytes.len() >= 1024 {
+            let declared = u32::from_be_bytes([
+                idx_bytes[1020],
+                idx_bytes[1021],
+                idx_bytes[1022],
+                idx_bytes[1023],
+            ]) as usize;
+            validate_mtimes_object_count(declared)?;
+        }
+        git_internal::internal::pack::pack_index::parse_idx_v1(idx_bytes)
+            .map_err(|err| {
+                io::Error::new(io::ErrorKind::InvalidData, format!("parse idx v1: {err}"))
+            })?
+            .entries
+    } else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "pack index v1 is unsupported for SHA-256 repositories",
+        ));
+    };
+    validate_mtimes_object_count(entries.len())?;
+    let mut hashes = Vec::new();
+    hashes.try_reserve_exact(entries.len()).map_err(|err| {
+        io::Error::new(
+            io::ErrorKind::OutOfMemory,
+            format!(
+                "cannot reserve hash list for {} objects: {err}",
+                entries.len()
+            ),
+        )
+    })?;
+    for entry in entries {
+        hashes.push(entry.hash);
+    }
+    Ok((hashes, pack_checksum))
+}
+
+/// Maximum `.idx` file size accepted when reading/writing cruft `.mtimes` sidecars (512 MiB).
+const MAX_IDX_FILE_BYTES: u64 = 512 * 1024 * 1024;
+
+fn read_idx_file_bounded(idx_path: &Path) -> io::Result<Vec<u8>> {
+    let file = fs::File::open(idx_path)?;
+    let file_len = file.metadata()?.len();
+    if file_len > MAX_IDX_FILE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "pack index '{}' length {file_len} exceeds maximum limit ({MAX_IDX_FILE_BYTES} bytes)",
+                idx_path.display()
+            ),
+        ));
+    }
+    let reserve_len = usize::try_from(file_len).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "pack index '{}' length {file_len} exceeds platform address space",
+                idx_path.display()
+            ),
+        )
+    })?;
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(reserve_len).map_err(|err| {
+        io::Error::new(
+            io::ErrorKind::OutOfMemory,
+            format!(
+                "cannot allocate {reserve_len} bytes for pack index '{}': {err}",
+                idx_path.display()
+            ),
+        )
+    })?;
+    file.take(MAX_IDX_FILE_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_IDX_FILE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "pack index '{}' exceeds maximum limit ({MAX_IDX_FILE_BYTES} bytes)",
+                idx_path.display()
+            ),
+        ));
+    }
+    Ok(bytes)
+}
+
+/// Write a Git-format cruft pack `.mtimes` v1 file paired with `pack_path` and
+/// `idx_path`, recording each object's 32-bit Unix mtime in `.idx` sorted OID
+/// order (`PLM-08` / `#674`).
+pub fn write_mtimes_file(
+    pack_path: &Path,
+    idx_path: &Path,
+    mtimes: &std::collections::HashMap<ObjectHash, u32>,
+    default_mtime: u32,
+    hash_kind: HashKind,
+) -> io::Result<MtimesPublication> {
+    let idx_bytes = read_idx_file_bounded(idx_path)?;
+    let (hashes, pack_checksum) = parse_idx_hashes_and_pack_checksum(&idx_bytes, hash_kind)?;
+    validate_mtimes_object_count(hashes.len())?;
+    let hash_len = hash_kind.size();
+    let out_len = 12usize
+        .checked_add(hashes.len().checked_mul(4).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "mtimes entry count overflow")
+        })?)
+        .and_then(|v| v.checked_add(hash_len * 2))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "mtimes length overflow"))?;
+
+    let hash_id = mtimes_hash_id(hash_kind)?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(out_len).map_err(|err| {
+        io::Error::new(
+            io::ErrorKind::OutOfMemory,
+            format!("cannot allocate {out_len} bytes for mtimes output: {err}"),
+        )
+    })?;
+    out.extend_from_slice(&MTIMES_MAGIC);
+    out.extend_from_slice(&MTIMES_VERSION.to_be_bytes());
+    out.extend_from_slice(&hash_id.to_be_bytes());
+    for hash in &hashes {
+        let ts = mtimes.get(hash).copied().unwrap_or(default_mtime);
+        out.extend_from_slice(&ts.to_be_bytes());
+    }
+    out.extend_from_slice(&pack_checksum);
+
+    let mut hasher = HashAlgorithm::new_for_kind(hash_kind);
+    hasher.update(&out);
+    let file_checksum = hasher.finalize_object_hash();
+    out.extend_from_slice(file_checksum.as_ref());
+
+    let mtimes_path = pack_path.with_extension("mtimes");
+    let durable = crate::internal::pack_bitmap::write_sidecar_atomic(&mtimes_path, &out)?;
+
+    Ok(MtimesPublication {
+        path: mtimes_path,
+        object_count: hashes.len(),
+        durable,
+    })
+}
+
+/// Read and validate a Git-format `.mtimes` v1 file paired with `idx_path`,
+/// returning a map from object OID to its recorded 32-bit Unix mtime.
+pub fn read_mtimes_file(
+    mtimes_path: &Path,
+    idx_path: &Path,
+    hash_kind: HashKind,
+) -> io::Result<std::collections::HashMap<ObjectHash, u32>> {
+    let idx_bytes = read_idx_file_bounded(idx_path)?;
+    let (hashes, expected_pack_checksum) =
+        parse_idx_hashes_and_pack_checksum(&idx_bytes, hash_kind)?;
+    validate_mtimes_object_count(hashes.len())?;
+    let hash_len = hash_kind.size();
+    let expected_len = 12usize
+        .checked_add(hashes.len().checked_mul(4).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "mtimes entry count overflow")
+        })?)
+        .and_then(|v| v.checked_add(hash_len * 2))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "mtimes length overflow"))?;
+    let expected_len_u64 = expected_len as u64;
+
+    let file = fs::File::open(mtimes_path)?;
+    let actual_len = file.metadata()?.len();
+    if actual_len != expected_len_u64 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "mtimes file '{}' length {actual_len} does not match expected {expected_len}",
+                mtimes_path.display()
+            ),
+        ));
+    }
+
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(expected_len).map_err(|err| {
+        io::Error::new(
+            io::ErrorKind::OutOfMemory,
+            format!(
+                "cannot allocate {expected_len} bytes for mtimes file '{}': {err}",
+                mtimes_path.display()
+            ),
+        )
+    })?;
+    file.take(expected_len_u64.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() != expected_len {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "mtimes file '{}' length {} does not match expected {expected_len}",
+                mtimes_path.display(),
+                bytes.len()
+            ),
+        ));
+    }
+    if &bytes[0..4] != MTIMES_MAGIC.as_slice() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid .mtimes magic (expected MTME)",
+        ));
+    }
+    let version = u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+    if version != MTIMES_VERSION {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unsupported .mtimes version {version}"),
+        ));
+    }
+    let hash_id = u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+    if hash_id != mtimes_hash_id(hash_kind)? {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unexpected .mtimes hash id {hash_id}"),
+        ));
+    }
+
+    let trailer_start = 12 + hashes.len() * 4;
+    let pack_checksum_slice = &bytes[trailer_start..trailer_start + hash_len];
+    if pack_checksum_slice != expected_pack_checksum.as_slice() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            ".mtimes pack checksum does not match paired .idx",
+        ));
+    }
+
+    let file_checksum_start = trailer_start + hash_len;
+    let mut hasher = HashAlgorithm::new_for_kind(hash_kind);
+    hasher.update(&bytes[..file_checksum_start]);
+    let computed = hasher.finalize_object_hash();
+    if computed.as_ref() != &bytes[file_checksum_start..] {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            ".mtimes trailing file checksum mismatch",
+        ));
+    }
+
+    let mut map = allocate_mtimes_map(hashes.len())?;
+    for (idx, hash) in hashes.into_iter().enumerate() {
+        let off = 12 + idx * 4;
+        let ts = u32::from_be_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]);
+        map.insert(hash, ts);
+    }
+    Ok(map)
+}
+
 #[cfg(test)]
 mod tests {
     use git_internal::{
@@ -1408,5 +1728,148 @@ mod tests {
         );
 
         crate::utils::shared_perm::clear_cached_repo_shared_mode(Some(&dot_libra));
+    }
+
+    #[test]
+    fn mtimes_v1_write_and_read_roundtrip_and_rejects_corruption() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pack_bytes = valid_pack_bytes();
+        let pub_pack =
+            publish_pack_bytes(&pack_bytes, dir.path(), HashKind::Sha1).expect("publish test pack");
+        let idx_path = pub_pack.path.with_extension("idx");
+        let idx_bytes = std::fs::read(&idx_path).expect("read idx");
+        let (hashes, _) = super::parse_idx_hashes_and_pack_checksum(&idx_bytes, HashKind::Sha1)
+            .expect("parse idx");
+        assert_eq!(hashes.len(), 1);
+
+        let mut mtimes = std::collections::HashMap::new();
+        mtimes.insert(hashes[0], 1_700_000_123_u32);
+        let written = super::write_mtimes_file(
+            &pub_pack.path,
+            &idx_path,
+            &mtimes,
+            1_700_000_000_u32,
+            HashKind::Sha1,
+        )
+        .expect("write .mtimes");
+        assert_eq!(written.object_count, 1);
+        let raw = std::fs::read(&written.path).expect("read .mtimes");
+        // 12-byte header + 1*4-byte mtime + 20-byte pack checksum + 20-byte file checksum = 56
+        assert_eq!(raw.len(), 56);
+        assert_eq!(&raw[0..4], b"MTME");
+        assert_eq!(u32::from_be_bytes(raw[4..8].try_into().unwrap()), 1);
+        assert_eq!(u32::from_be_bytes(raw[8..12].try_into().unwrap()), 1);
+
+        let parsed = super::read_mtimes_file(&written.path, &idx_path, HashKind::Sha1)
+            .expect("read back .mtimes");
+        assert_eq!(parsed.get(&hashes[0]).copied(), Some(1_700_000_123_u32));
+
+        // Corrupt trailing checksum -> rejected.
+        let mut corrupted = raw;
+        let last = corrupted.len() - 1;
+        corrupted[last] ^= 0xff;
+        std::fs::write(&written.path, &corrupted).expect("corrupt .mtimes");
+        assert!(super::read_mtimes_file(&written.path, &idx_path, HashKind::Sha1).is_err());
+    }
+
+    #[test]
+    fn read_mtimes_file_rejects_oversized_mtimes_and_idx_before_reading() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pack_bytes = valid_pack_bytes();
+        let pub_pack =
+            publish_pack_bytes(&pack_bytes, dir.path(), HashKind::Sha1).expect("publish test pack");
+        let idx_path = pub_pack.path.with_extension("idx");
+        let mtimes_path = pub_pack.path.with_extension("mtimes");
+
+        // Create a sparse 2 GiB `.mtimes` sidecar (zero disk blocks allocated) and verify
+        // `read_mtimes_file` rejects it immediately from metadata length without reading/OOM.
+        let oversized_len = 2 * 1024 * 1024 * 1024_u64;
+        let sparse_mtimes = std::fs::File::create(&mtimes_path).expect("create sparse .mtimes");
+        sparse_mtimes
+            .set_len(oversized_len)
+            .expect("set sparse .mtimes length");
+        drop(sparse_mtimes);
+
+        let err = super::read_mtimes_file(&mtimes_path, &idx_path, HashKind::Sha1)
+            .expect_err("oversized .mtimes must fail closed before reading");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(
+            err.to_string().contains("does not match expected 56"),
+            "unexpected error: {err}"
+        );
+
+        // Also verify an oversized `.idx` exceeding `MAX_IDX_FILE_BYTES` fails closed before reading.
+        let oversized_idx_path = dir.path().join("oversized.idx");
+        let sparse_idx = std::fs::File::create(&oversized_idx_path).expect("create sparse .idx");
+        sparse_idx
+            .set_len(super::MAX_IDX_FILE_BYTES + 1)
+            .expect("set sparse .idx length");
+        drop(sparse_idx);
+
+        let err = super::read_mtimes_file(&mtimes_path, &oversized_idx_path, HashKind::Sha1)
+            .expect_err("oversized .idx must fail closed before reading");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(
+            err.to_string().contains("exceeds maximum limit"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn mtimes_object_count_limit_and_fallible_map_allocation_fail_closed() {
+        // 1. Exact cap is accepted; cap + 1 fails closed with InvalidData.
+        super::validate_mtimes_object_count(super::MAX_MTIMES_OBJECTS)
+            .expect("exact MAX_MTIMES_OBJECTS must be accepted");
+        let over_count = super::MAX_MTIMES_OBJECTS + 1;
+        let err = super::validate_mtimes_object_count(over_count)
+            .expect_err("object count above MAX_MTIMES_OBJECTS must fail closed");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(
+            err.to_string().contains("exceeds maximum limit"),
+            "unexpected error: {err}"
+        );
+
+        // 2. `allocate_mtimes_map` rejects object counts above `MAX_MTIMES_OBJECTS`
+        //    cleanly without panicking/aborting, and succeeds for small counts.
+        let alloc_err = super::allocate_mtimes_map(over_count)
+            .expect_err("allocate_mtimes_map above cap must fail closed");
+        assert_eq!(alloc_err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(
+            alloc_err.to_string().contains("exceeds maximum limit"),
+            "unexpected error: {alloc_err}"
+        );
+        let small_map = super::allocate_mtimes_map(16).expect("small mtimes map allocates");
+        assert!(small_map.capacity() >= 16);
+
+        // 3. A v2 `.idx` declaring more than `MAX_MTIMES_OBJECTS` objects in its
+        //    fanout table fails closed cleanly before allocating entries or reading `.mtimes`.
+        let mut fake_v2_idx = Vec::with_capacity(8 + 256 * 4 + 40);
+        fake_v2_idx.extend_from_slice(&[0xff, b't', b'O', b'c']);
+        fake_v2_idx.extend_from_slice(&2u32.to_be_bytes());
+        for i in 0..255u32 {
+            fake_v2_idx.extend_from_slice(&i.to_be_bytes());
+        }
+        fake_v2_idx.extend_from_slice(&(over_count as u32).to_be_bytes());
+        fake_v2_idx.extend_from_slice(&[0u8; 40]);
+
+        let parse_err = super::parse_idx_hashes_and_pack_checksum(&fake_v2_idx, HashKind::Sha1)
+            .expect_err("v2 idx exceeding MAX_MTIMES_OBJECTS must fail closed");
+        assert_eq!(parse_err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(
+            parse_err.to_string().contains("exceeds maximum limit"),
+            "unexpected error: {parse_err}"
+        );
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let idx_path = dir.path().join("huge-fanout.idx");
+        let mtimes_path = dir.path().join("missing.mtimes");
+        std::fs::write(&idx_path, &fake_v2_idx).expect("write fake v2 idx");
+        let read_err = super::read_mtimes_file(&mtimes_path, &idx_path, HashKind::Sha1)
+            .expect_err("read_mtimes_file must fail closed before opening .mtimes");
+        assert_eq!(read_err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(
+            read_err.to_string().contains("exceeds maximum limit"),
+            "unexpected error: {read_err}"
+        );
     }
 }

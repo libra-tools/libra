@@ -10,9 +10,7 @@ use libra::{
 use serial_test::serial;
 use tempfile::tempdir;
 
-#[cfg(unix)]
-use super::run_libra_command_with_env;
-use super::{init_repo_via_cli, run_libra_command};
+use super::{init_repo_via_cli, run_libra_command, run_libra_command_with_env};
 
 /// `list` parses and succeeds; `add`/`remove` are strict aliases of
 /// `enable --agent` / `disable --agent`: same exit code and same
@@ -266,7 +264,13 @@ fn pi_supported_enable_disable_and_bare_skip() {
     let repo = temp.path().join("repo");
     init_repo_via_cli(&repo);
 
-    let bare = run_libra_command(&["agent", "enable"], &repo);
+    // Isolate from any host-installed `pi` (or `hermes`) on `/usr/bin` et al.
+    // while verifying bare-skip and explicit refusal when `pi` is absent.
+    let empty_bin = temp.path().join("empty-bin");
+    std::fs::create_dir_all(&empty_bin).expect("empty bin");
+    let empty_path = empty_bin.to_str().expect("utf-8 empty bin");
+
+    let bare = run_libra_command_with_env(&["agent", "enable"], &repo, &[("PATH", empty_path)]);
     assert!(
         bare.status.success(),
         "{}",
@@ -282,7 +286,11 @@ fn pi_supported_enable_disable_and_bare_skip() {
         "bare enable must not install a Pi asset without a binary"
     );
 
-    let explicit = run_libra_command(&["agent", "enable", "--agent", "pi"], &repo);
+    let explicit = run_libra_command_with_env(
+        &["agent", "enable", "--agent", "pi"],
+        &repo,
+        &[("PATH", empty_path)],
+    );
     assert!(!explicit.status.success());
     assert!(
         String::from_utf8_lossy(&explicit.stderr).contains("needs a `pi` executable on PATH"),
@@ -320,7 +328,11 @@ fn pi_supported_enable_disable_and_bare_skip() {
         );
         assert!(pi_asset_path(&repo).ends_with(PI_ASSET_FILE));
 
-        let doctor = run_libra_command(&["agent", "doctor", "--json"], &repo);
+        let doctor = run_libra_command_with_env(
+            &["agent", "doctor", "--json"],
+            &repo,
+            &[("PATH", path.as_str())],
+        );
         assert!(
             doctor.status.success(),
             "{}",

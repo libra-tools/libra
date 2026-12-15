@@ -46,3 +46,7 @@
 ## 维护要求
 
 pack writer/indexer必须保持 hash-kind 中立；安装顺序必须让 pack 在 index 之前可见，失败不得留下可被 reader 误认为完整的 pair。
+
+## Wave AG（2026-12-08，`CFP-01` / `#530`）
+
+- 已交付增量 `bundle create A..B`/`^A B`、thin bundle 补全、`refs/bundles/*` SQLite/Redb 持久化、`fetch.bundleURI`/`fetch.bundleCreationToken`、有界流式 HTTP/HTTPS bundle URI + 嵌套列表 + SSRF 防护及协议 v2 服务端 `bundle-uri`（`transfer.bundleURI=true`）。

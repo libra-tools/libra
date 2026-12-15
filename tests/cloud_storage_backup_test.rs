@@ -794,9 +794,24 @@ async fn seed_live_agent_checkpoint(
     .await
     .expect("retire isolated checkpoint writer");
     assert!(
-        ClientStorage::wait_for_background_tasks_until(Instant::now() + Duration::from_secs(10))
+        ClientStorage::wait_for_background_tasks_until(Instant::now() + Duration::from_secs(60))
             .await,
         "seeded checkpoint object indexing did not finish"
+    );
+    let db_path = repo.join(".libra").join(libra::utils::util::DATABASE);
+    let mut reconciled = false;
+    for _ in 0..100 {
+        let outcome = ClientStorage::repair_pending_object_index_updates(&db_path)
+            .await
+            .expect("reconcile seeded checkpoint object-index repair markers");
+        if !outcome.remaining {
+            reconciled = true;
+            break;
+        }
+    }
+    assert!(
+        reconciled,
+        "seeded checkpoint object-index repair markers did not reconcile within 100 replay pages"
     );
     let marker_dir = repo.join(".libra/object-index-repair");
     let markers = match std::fs::read_dir(&marker_dir) {

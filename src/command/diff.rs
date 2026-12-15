@@ -10,7 +10,7 @@ use std::os::unix::fs::MetadataExt;
 use std::sync::Arc;
 use std::{
     cell::RefCell,
-    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     fmt::Write as _,
     io::{self, IsTerminal},
     ops::Range,
@@ -193,11 +193,11 @@ pub struct DiffArgs {
     pub word_diff_regex: Option<String>,
 
     /// Show insertion/deletion counts in a machine-friendly format
-    #[clap(long)]
+    #[clap(long, overrides_with_all = ["numstat", "no_patch"])]
     pub numstat: bool,
 
     /// Show diff statistics
-    #[clap(long)]
+    #[clap(long, overrides_with_all = ["stat", "no_patch"])]
     pub stat: bool,
 
     /// Generate the patch with `<n>` lines of context (default 3). Changes only
@@ -254,13 +254,19 @@ pub struct DiffArgs {
 
     /// Show a condensed summary of created/deleted files, detected renames, and
     /// mode changes. Plain content-only edits produce no line.
-    #[clap(long)]
+    #[clap(long, overrides_with_all = ["summary", "no_patch"])]
     pub summary: bool,
 
     /// Show raw object/mode/status records for scripts. Use `-z` for arbitrary
     /// path names and unambiguous rename fields.
-    #[clap(long)]
+    #[clap(long, overrides_with_all = ["raw", "no_patch"])]
     pub raw: bool,
+
+    /// Generate unified patch output (`-p`, `--patch`). Overrides an earlier
+    /// `-s`/`--no-patch` and combines with `--stat` or `--raw` to emit both
+    /// summary and patch.
+    #[clap(short = 'p', long = "patch", overrides_with_all = ["patch", "no_patch"])]
+    pub patch: bool,
 
     /// Synonym for `-p --raw`: emit raw records, a blank line, and the unified patch.
     #[clap(
@@ -278,13 +284,20 @@ pub struct DiffArgs {
 
     /// Add creation, deletion, symlink, and executable-mode metadata to the
     /// diffstat. Implies `--stat`.
-    #[clap(long = "compact-summary")]
+    #[clap(
+        long = "compact-summary",
+        overrides_with_all = ["compact_summary", "no_patch"]
+    )]
     pub compact_summary: bool,
 
     /// Select change kinds by Git status letters. Uppercase letters include;
     /// lowercase letters exclude. Supported letters are A,C,D,M,R,T,U,X,B; `*`
     /// retains the whole set when any record matches the other criteria.
-    #[clap(long = "diff-filter", value_name = "FILTER")]
+    #[clap(
+        long = "diff-filter",
+        value_name = "FILTER",
+        allow_hyphen_values = true
+    )]
     pub diff_filter: Option<String>,
 
     /// Show only file pairs where the number of non-overlapping occurrences of
@@ -312,7 +325,14 @@ pub struct DiffArgs {
     /// Show a per-directory change distribution counted by FILE rather than by
     /// changed line (`git diff --dirstat-by-file[=<pct>][,cumulative]`). The
     /// optional value is the same parameter list `--dirstat` accepts.
-    #[clap(long = "dirstat-by-file", value_name = "PARAM", num_args = 0..=1, require_equals = true, default_missing_value = "", conflicts_with = "stat")]
+    #[clap(
+        long = "dirstat-by-file",
+        value_name = "PARAM",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "",
+        overrides_with_all = ["dirstat_by_file", "no_patch"]
+    )]
     pub dirstat_by_file: Option<String>,
 
     /// Limit `--stat` output to at most `<N>` files, printing a ` ...` line when
@@ -342,10 +362,9 @@ pub struct DiffArgs {
     )]
     pub ignore_matching_lines: Vec<String>,
 
-    /// Break complete rewrite changes into pairs of delete and create (`-B`,
-    /// `--break-rewrites`), using Git's default thresholds (50% break, 60% merge,
-    /// 400-byte minimum). Explicit thresholds (`-B<n>[/<m>]`,
-    /// `--break-rewrites=<n>[/<m>]`) remain unsupported (`LBR-UNSUPPORTED-001`).
+    /// Break complete rewrite changes into pairs of delete and create (`-B[<n>][/<m>]`,
+    /// `--break-rewrites[=<n>[/<m>]]`), defaulting to Git's 50% break / 60% merge
+    /// thresholds and 400-byte minimum file size.
     #[clap(short = 'B', long = "break-rewrites", value_name = "N[/M]", num_args = 0..=1, default_missing_value = "")]
     pub break_rewrites: Option<String>,
 
@@ -354,6 +373,11 @@ pub struct DiffArgs {
     /// unsupported (`LBR-UNSUPPORTED-001`).
     #[clap(long = "cc")]
     pub combined_diff: bool,
+
+    /// Show per-parent original path names in combined raw diff output
+    /// (`--combined-all-paths`, used with `--cc` / `-c`).
+    #[clap(long = "combined-all-paths")]
+    pub combined_all_paths: bool,
 
     /// Show whole function as context lines for changes (`-W`, `--function-context`).
     #[clap(short = 'W', long = "function-context")]
@@ -368,7 +392,7 @@ pub struct DiffArgs {
         value_name = "PARAM",
         num_args = 0..=1,
         default_missing_value = "",
-        overrides_with = "dirstat"
+        overrides_with_all = ["dirstat", "no_patch"]
     )]
     pub dirstat: Option<String>,
 
@@ -391,7 +415,7 @@ pub struct DiffArgs {
 
     /// Output only the last line of `--stat`: the files-changed / insertions /
     /// deletions summary.
-    #[clap(long)]
+    #[clap(long, overrides_with_all = ["shortstat", "no_patch"])]
     pub shortstat: bool,
 
     /// Exit with code 1 when there are differences, 0 when there are none
@@ -429,7 +453,21 @@ pub struct DiffArgs {
     #[clap(
         short = 's',
         long = "no-patch",
-        overrides_with_all = ["patch_with_raw", "patch_with_stat", "cumulative", "no_patch"]
+        overrides_with_all = [
+            "patch",
+            "patch_with_raw",
+            "patch_with_stat",
+            "raw",
+            "stat",
+            "numstat",
+            "shortstat",
+            "summary",
+            "compact_summary",
+            "dirstat",
+            "cumulative",
+            "dirstat_by_file",
+            "no_patch",
+        ]
     )]
     pub no_patch: bool,
 
@@ -478,6 +516,21 @@ pub struct DiffArgs {
     #[clap(long = "dst-prefix", value_name = "PREFIX")]
     pub dst_prefix: Option<String>,
 
+    /// Do not show any source or destination prefix (`--no-prefix`).
+    #[clap(long = "no-prefix")]
+    pub no_prefix: bool,
+
+    /// Highlight whitespace errors in `context`, `old`, or `new` lines of the
+    /// diff (`--ws-error-highlight=<kind>`, comma-separated; accepts `new`,
+    /// `old`, `context`, `default`, `all`, `none`).
+    #[clap(
+        long = "ws-error-highlight",
+        value_name = "KIND",
+        value_delimiter = ',',
+        action = clap::ArgAction::Append
+    )]
+    pub ws_error_highlight: Vec<String>,
+
     /// Disable the external diff driver (`diff.external`) for this run, forcing
     /// the built-in diff engine even when one is configured.
     #[clap(long = "no-ext-diff")]
@@ -490,23 +543,21 @@ pub struct DiffArgs {
     #[clap(long = "plumbing-stat-only", hide = true)]
     pub plumbing_stat_only: bool,
 
-    /// Color moved lines (lines deleted in one place and added in another) with a
-    /// distinct color in terminal output. Bare `--color-moved` and the
-    /// block-significance modes (`default`/`zebra`/`blocks`/`dimmed-zebra`) are
-    /// accepted but approximated by `plain` — Libra colors EVERY moved line
-    /// (removed → bold magenta, added → bold cyan); it does not implement Git's
-    /// conservative moved-block significance/zebra striping. `--color-moved=no`
-    /// or `--no-color-moved` turns it off (the default). Only affects colored
-    /// output (a terminal or `--color=always`).
+    /// Color moved lines (lines deleted in one place and added in another) with
+    /// distinct moved-line colors in terminal output (`no`, `default`, `plain`,
+    /// `blocks`, `zebra`, or `dimmed-zebra`). Bare `--color-moved` uses
+    /// `diff.colorMoved` from config (or `zebra` when unset). `--color-moved=no`
+    /// or `--no-color-moved` disables it. Only affects colored output.
     // `require_equals` is safe here (unlike `-M`, this is long-only with no glued
-    // short form): bare `--color-moved` uses the default mode, `--color-moved=<m>`
-    // sets it, and `--color-moved <pathspec>` is NOT swallowed as the mode.
+    // short form): bare `--color-moved` passes `""` (honoring `diff.colorMoved`),
+    // `--color-moved=<m>` sets it explicitly, and `--color-moved <pathspec>` is
+    // NOT swallowed as the mode.
     #[clap(
         long = "color-moved",
         value_name = "mode",
         num_args = 0..=1,
         require_equals = true,
-        default_missing_value = "default",
+        default_missing_value = "",
         overrides_with = "no_color_moved"
     )]
     pub color_moved: Option<String>,
@@ -514,8 +565,21 @@ pub struct DiffArgs {
     /// Whitespace rules for moved-line detection (`--color-moved-ws=<modes>`):
     /// `no`, `ignore-space-at-eol`, `ignore-space-change`, `ignore-all-space`,
     /// comma-separated; `no` clears every earlier mode.
-    #[clap(long = "color-moved-ws", value_name = "modes", value_delimiter = ',')]
+    #[clap(
+        long = "color-moved-ws",
+        value_name = "modes",
+        value_delimiter = ',',
+        overrides_with = "no_color_moved_ws"
+    )]
     pub color_moved_ws: Vec<String>,
+
+    /// Do not ignore whitespace when performing move detection (last of
+    /// `--color-moved-ws`/`--no-color-moved-ws` wins).
+    #[clap(
+        long = "no-color-moved-ws",
+        overrides_with_all = ["color_moved_ws", "no_color_moved_ws"]
+    )]
+    pub no_color_moved_ws: bool,
 
     /// Do not color moved lines differently from added/removed lines (the default;
     /// countermands an earlier `--color-moved`).
@@ -547,6 +611,25 @@ pub struct DiffArgs {
     /// an earlier `-M`/`--find-renames`.
     #[clap(long = "no-renames", overrides_with = "find_renames")]
     pub no_renames: bool,
+
+    /// Detect copies as well as renames (`-C[<n>]`, `--find-copies[=<n>]`).
+    /// Passing `-C` once inspects modified files as copy sources; passing `-C`
+    /// twice (`-C -C`) or `--find-copies-harder` inspects all unmodified files
+    /// as copy sources too.
+    #[clap(
+        short = 'C',
+        long = "find-copies",
+        value_name = "n",
+        num_args = 0..=1,
+        default_missing_value = "50",
+        action = clap::ArgAction::Append,
+    )]
+    pub find_copies: Vec<String>,
+
+    /// Inspect unmodified files as candidates for the source of copy
+    /// (equivalent to passing `-C` twice).
+    #[clap(long = "find-copies-harder")]
+    pub find_copies_harder: bool,
 
     /// Limit the number of rename candidates considered during exhaustive
     /// inexact rename detection, overriding `diff.renameLimit`. `0` and
@@ -635,6 +718,38 @@ pub struct DiffArgs {
     #[clap(long = "ext-diff", overrides_with = "no_ext_diff")]
     pub ext_diff: bool,
 
+    /// Prepend an additional prefix to every line of output (`--line-prefix=<PREFIX>`).
+    #[clap(
+        long = "line-prefix",
+        value_name = "PREFIX",
+        allow_hyphen_values = true
+    )]
+    pub line_prefix: Option<String>,
+
+    /// Specify the character used to indicate new lines in generated patches.
+    #[clap(
+        long = "output-indicator-new",
+        value_name = "CHAR",
+        allow_hyphen_values = true
+    )]
+    pub output_indicator_new: Option<String>,
+
+    /// Specify the character used to indicate old lines in generated patches.
+    #[clap(
+        long = "output-indicator-old",
+        value_name = "CHAR",
+        allow_hyphen_values = true
+    )]
+    pub output_indicator_old: Option<String>,
+
+    /// Specify the character used to indicate context lines in generated patches.
+    #[clap(
+        long = "output-indicator-context",
+        value_name = "CHAR",
+        allow_hyphen_values = true
+    )]
+    pub output_indicator_context: Option<String>,
+
     /// Populated by `resolve_positional_revisions` when 3+ positional revisions
     /// are given (`<result> <parent1> <parent2>...`).
     #[clap(skip)]
@@ -650,11 +765,14 @@ pub struct DiffHunk {
     pub lines: Vec<String>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) struct CombinedParentMeta {
     pub(crate) mode: Option<u32>,
     pub(crate) id: Option<ObjectHash>,
     pub(crate) status: char,
+    /// Original path in this parent when rename/copy detection matched a
+    /// different path (`--combined-all-paths`). `None` means the merged path.
+    pub(crate) old_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -665,7 +783,7 @@ pub struct DiffFileStat {
     pub deletions: usize,
     pub hunks: Vec<DiffHunk>,
     #[serde(skip_serializing)]
-    raw_diff: String,
+    pub(crate) raw_diff: String,
     /// For a detected rename (`-M`), the original path; `path` holds the new
     /// name. `None` for non-rename entries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -673,24 +791,37 @@ pub struct DiffFileStat {
     /// For a detected rename, the similarity index as a whole percent (0-100).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub similarity: Option<u32>,
+    /// For a complete rewrite (`-B` / `--break-rewrites`), the dissimilarity
+    /// index as a whole percent (0-100). `None` for non-rewrite entries.
+    #[serde(skip)]
+    pub(crate) rewrite_dissimilarity: Option<u32>,
     /// For a binary file, the `(old_size, new_size)` byte counts (used by
     /// `--stat`'s `Bin <old> -> <new> bytes` and to mark `--numstat` with `-`).
     /// `None` for text files.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub binary: Option<(u64, u64)>,
-    /// First new-side line in a trailing blank run, used only by `diff --check`.
+    /// First new-side line in a trailing blank run, used by `diff --check` and
+    /// colored `blank-at-eof` whitespace highlighting.
     #[serde(skip)]
     check_trailing_blank_start: Option<usize>,
+    /// First old-side line in a trailing blank run, used when
+    /// `--ws-error-highlight` includes `old`.
+    #[serde(skip)]
+    check_old_trailing_blank_start: Option<usize>,
+    /// Distinct source path for `--no-index` file pairs (so `--stat` renders
+    /// `old => new` matching Git without polluting JSON fields).
+    #[serde(skip)]
+    no_index_old_path: Option<String>,
     /// Directional object/mode metadata used by `--raw`, compact summaries, and
     /// `--diff-filter`. Worktree object ids remain `None`, matching Git raw output.
     #[serde(skip)]
-    old_id: Option<ObjectHash>,
+    pub(crate) old_id: Option<ObjectHash>,
     #[serde(skip)]
-    new_id: Option<ObjectHash>,
+    pub(crate) new_id: Option<ObjectHash>,
     #[serde(skip)]
-    old_mode: Option<u32>,
+    pub(crate) old_mode: Option<u32>,
     #[serde(skip)]
-    new_mode: Option<u32>,
+    pub(crate) new_mode: Option<u32>,
     /// Set by bounded MCP diff (`run_diff_for_service_bounded`) when a file's
     /// patch body is omitted due to per-file byte or line limits.
     #[serde(skip)]
@@ -736,6 +867,19 @@ impl DiffArgs {
             ..Self::default()
         }
     }
+
+    /// Whether an outside-repo `libra diff` invocation qualifies for Git's
+    /// implicit `--no-index` routing (DFP-18 / #849): no repository-scoped
+    /// selectors (`--old`, `--new`, `--staged`, combined revisions) and exactly
+    /// two positional filesystem paths.
+    pub(crate) fn is_implicit_outside_repo_no_index(&self) -> bool {
+        !self.no_index
+            && self.old.is_none()
+            && self.new.is_none()
+            && !self.staged
+            && self.combined_revisions.is_empty()
+            && self.pathspec.len() + self.after_dashdash.len() == 2
+    }
 }
 
 impl DiffFileStat {
@@ -749,6 +893,55 @@ impl DiffFileStat {
 
     pub(crate) fn is_unmerged(&self) -> bool {
         self.unmerged || self.raw_diff.starts_with("diff --cc ")
+    }
+
+    /// Construct a `DiffFileStat` from parsed plumbing pair metadata (used by
+    /// `libra diff-pairs`, `DFP-08`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_plumbing_pair(
+        path: String,
+        status: String,
+        insertions: usize,
+        deletions: usize,
+        raw_diff: String,
+        rename_from: Option<String>,
+        similarity: Option<u32>,
+        rewrite_dissimilarity: Option<u32>,
+        binary: Option<(u64, u64)>,
+        old_id: Option<ObjectHash>,
+        new_id: Option<ObjectHash>,
+        old_mode: Option<u32>,
+        new_mode: Option<u32>,
+        unmerged: bool,
+    ) -> Self {
+        let hunks = if raw_diff.is_empty() {
+            Vec::new()
+        } else {
+            parse_diff_hunks(&raw_diff)
+        };
+        Self {
+            path,
+            status,
+            insertions,
+            deletions,
+            hunks,
+            raw_diff,
+            rename_from,
+            similarity,
+            rewrite_dissimilarity,
+            binary,
+            check_trailing_blank_start: None,
+            check_old_trailing_blank_start: None,
+            no_index_old_path: None,
+            old_id,
+            new_id,
+            old_mode,
+            new_mode,
+            patch_omitted: false,
+            omitted_reason: None,
+            combined_parents: None,
+            unmerged,
+        }
     }
 }
 
@@ -811,6 +1004,12 @@ pub enum DiffError {
     #[error("invalid argument to find-renames: '{0}'")]
     InvalidRenameScore(String),
 
+    #[error("invalid argument to find-copies: '{0}'")]
+    InvalidCopyScore(String),
+
+    #[error("break-rewrites expects <n>/<m> form: '{0}'")]
+    InvalidBreakRewrites(String),
+
     #[error("invalid argument to -l: '{0}'")]
     InvalidRenameLimit(String),
 
@@ -831,6 +1030,11 @@ pub enum DiffError {
     #[error("{0}")]
     InvalidConfig(String),
 
+    /// Contradictory whitespace rule combination (e.g. `tab-in-indent` +
+    /// `indent-with-non-tab`), matching Git's fatal exit 128 (`DFP-10` / `#818`).
+    #[error("{0}")]
+    InvalidWhitespaceRule(&'static str),
+
     #[error("failed to read config '{key}': {detail}")]
     DiffConfigRead { key: &'static str, detail: String },
 
@@ -840,8 +1044,15 @@ pub enum DiffError {
     #[error("invalid argument to diff-filter: '{0}'")]
     InvalidDiffFilter(String),
 
-    #[error("invalid pickaxe regex '{pattern}': {detail}")]
-    InvalidPickaxeRegex { pattern: String, detail: String },
+    #[error("unknown change class '{ch}' in --diff-filter={raw}")]
+    UnknownDiffFilterClass { ch: char, raw: String },
+
+    #[error("invalid {flag} regex '{pattern}': {detail}")]
+    InvalidPickaxeRegex {
+        flag: &'static str,
+        pattern: String,
+        detail: String,
+    },
 
     #[error("invalid -I/--ignore-matching-lines regex '{pattern}': {detail}")]
     InvalidIgnoreMatchingLinesRegex { pattern: String, detail: String },
@@ -916,6 +1127,14 @@ impl From<DiffError> for CliError {
                 .with_hint(
                     "use -M, -M<n> (e.g. -M90%), or --find-renames=<n>; a pathspec after a bare -M must follow '--'",
                 ),
+            DiffError::InvalidCopyScore(_) => CliError::command_usage(message)
+                .with_stable_code(StableErrorCode::CliInvalidArguments)
+                .with_hint(
+                    "use -C, -C<n> (e.g. -C90%), -C -C, or --find-copies=<n>",
+                ),
+            DiffError::InvalidBreakRewrites(_) => CliError::command_usage(message)
+                .with_stable_code(StableErrorCode::CliInvalidArguments)
+                .with_hint("use -B, -B<n>[/<m>], or --break-rewrites=<n>[/<m>] (e.g. -B50%/60%)"),
             DiffError::InvalidRenameLimit(_) => CliError::command_usage(message)
                 .with_stable_code(StableErrorCode::CliInvalidArguments)
                 .with_hint("pass an integer limit to -l (e.g. -l 100, or -l 0 for unlimited)"),
@@ -935,14 +1154,19 @@ impl From<DiffError> for CliError {
                 .with_hint(format!("fix the offending value with 'libra config {key} <value>'")),
             DiffError::InvalidConfig(_) => CliError::command_usage(message)
                 .with_stable_code(StableErrorCode::CliInvalidArguments),
+            DiffError::InvalidWhitespaceRule(_) => CliError::fatal(message)
+                .with_stable_code(StableErrorCode::CliInvalidArguments)
+                .with_exit_code(128),
             DiffError::DiffConfigRead { .. } => CliError::fatal(message)
                 .with_stable_code(StableErrorCode::IoReadFailed),
             DiffError::InvalidColorMoved(_) => CliError::fatal(message)
                 .with_stable_code(StableErrorCode::CliInvalidArguments)
                 .with_hint("expected no, default, plain, blocks, zebra, or dimmed-zebra"),
-            DiffError::InvalidDiffFilter(_) => CliError::command_usage(message)
-                .with_stable_code(StableErrorCode::CliInvalidArguments)
-                .with_hint("use status letters A,C,D,M,R,T,U,X,B; lowercase excludes, and '*' selects all when any requested kind matches"),
+            DiffError::InvalidDiffFilter(_) | DiffError::UnknownDiffFilterClass { .. } => {
+                CliError::command_usage(message)
+                    .with_stable_code(StableErrorCode::CliInvalidArguments)
+                    .with_hint("use status letters A,C,D,M,R,T,U,X,B; lowercase excludes, and '*' selects all when any requested kind matches")
+            }
             DiffError::InvalidPickaxeRegex { .. } => CliError::command_usage(message)
                 .with_stable_code(StableErrorCode::CliInvalidArguments)
                 .with_hint("use a valid regular expression with -G or -S --pickaxe-regex, for example: libra diff -G'handler_[0-9]+'"),
@@ -986,43 +1210,86 @@ pub async fn execute(args: DiffArgs) {
     }
 }
 
+/// Resolved `--output-indicator-{new,old,context}` characters (Git `diff.c`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct OutputIndicators {
+    pub(crate) new: char,
+    pub(crate) old: char,
+    pub(crate) context: char,
+}
+
+impl Default for OutputIndicators {
+    fn default() -> Self {
+        Self {
+            new: '+',
+            old: '-',
+            context: ' ',
+        }
+    }
+}
+
+impl OutputIndicators {
+    pub(crate) fn is_default(self) -> bool {
+        self.new == '+' && self.old == '-' && self.context == ' '
+    }
+}
+
+fn parse_single_indicator(flag_name: &str, raw: Option<&str>, default: char) -> CliResult<char> {
+    let Some(value) = raw else {
+        return Ok(default);
+    };
+    let mut chars = value.chars();
+    match (chars.next(), chars.next()) {
+        (Some(ch), None) => Ok(ch),
+        _ => Err(CliError::command_usage(format!(
+            "{flag_name} expects a character, got '{value}'"
+        ))
+        .with_stable_code(StableErrorCode::CliInvalidArguments)),
+    }
+}
+
+pub(crate) fn parse_output_indicators(
+    new: Option<&str>,
+    old: Option<&str>,
+    context: Option<&str>,
+) -> CliResult<OutputIndicators> {
+    Ok(OutputIndicators {
+        new: parse_single_indicator("output-indicator-new", new, '+')?,
+        old: parse_single_indicator("output-indicator-old", old, '-')?,
+        context: parse_single_indicator("output-indicator-context", context, ' ')?,
+    })
+}
+
 pub async fn execute_safe(args: DiffArgs, output: &OutputConfig) -> CliResult<()> {
-    // Recognised-but-unimplemented Git options: classify them explicitly
-    // (`LBR-UNSUPPORTED-001`) instead of letting clap report an unknown option
-    // (issues/524).
-    if args
-        .break_rewrites
-        .as_deref()
-        .is_some_and(|val| !val.is_empty())
-    {
-        return Err(CliError::fatal(
-            "diff --break-rewrites/-B is not implemented: explicit rewrite thresholds (-B<n>[/<m>], --break-rewrites=<n>[/<m>]) are not implemented; pass bare -B or --break-rewrites for Git default thresholds",
-        )
-        .with_stable_code(StableErrorCode::Unsupported)
-        .with_hint("drop the option, or run 'git diff' for this comparison"));
+    // Validate `-B[<n>][/<m>]` and `--output-indicator-*` syntax up front so
+    // invalid arguments fail with usage error 129 even before repo/no-index branching.
+    if let Some(raw) = args.break_rewrites.as_deref() {
+        options::parse_break_rewrites_option(raw).map_err(CliError::from)?;
+    }
+    let _ = parse_output_indicators(
+        args.output_indicator_new.as_deref(),
+        args.output_indicator_old.as_deref(),
+        args.output_indicator_context.as_deref(),
+    )?;
+    if args.combined_all_paths && !args.combined_diff {
+        return Err(
+            CliError::fatal("--combined-all-paths makes no sense without -c or --cc")
+                .with_stable_code(StableErrorCode::CliInvalidArguments)
+                .with_exit_code(128),
+        );
     }
 
-    if args.no_index {
-        if args.combined_diff {
-            return Err(CliError::fatal(
-                "diff --cc is not implemented: combined (merge) diff output is only supported for 3+ revisions with '--raw'",
-            )
-            .with_stable_code(StableErrorCode::Unsupported)
-            .with_hint("drop the option, or run 'git diff' for this comparison"));
-        }
-        return execute_no_index_safe(&args, output).await;
-    }
-    if util::require_repo().is_err() {
-        return Err(CliError::from(DiffError::NotInRepo));
-    }
-    crate::command::status::warn_sparse_checkout_unsupported_once().await;
     let mut args = args;
     // `--dirstat-by-file[=<param>]` is `--dirstat=files[,<param>]`.
     if let Some(param) = args.dirstat_by_file.clone() {
-        let merged = if param.is_empty() {
+        let by_file = if param.is_empty() {
             "files".to_string()
         } else {
             format!("files,{param}")
+        };
+        let merged = match args.dirstat.take() {
+            Some(existing) if !existing.is_empty() => format!("{existing},{by_file}"),
+            _ => by_file,
         };
         args.dirstat = Some(merged);
     }
@@ -1034,17 +1301,63 @@ pub async fn execute_safe(args: DiffArgs, output: &OutputConfig) -> CliResult<()
         };
         args.dirstat = Some(merged);
     }
+
+    let outside_repo = !args.no_index && util::require_repo().is_err();
+    if args.no_index || (outside_repo && args.is_implicit_outside_repo_no_index()) {
+        if args.combined_diff {
+            return Err(CliError::fatal(
+                "diff --cc is not implemented: combined (merge) diff output is only supported for 3+ revisions with '--raw'",
+            )
+            .with_stable_code(StableErrorCode::Unsupported)
+            .with_hint("drop the option, or run 'git diff' for this comparison"));
+        }
+        return execute_no_index_safe(&args, output).await;
+    }
+    if outside_repo {
+        return Err(CliError::from(DiffError::NotInRepo));
+    }
+    crate::command::status::warn_sparse_checkout_unsupported_once().await;
     resolve_positional_revisions(&mut args)
         .await
         .map_err(CliError::from)?;
+    // DIFF-45 / DIFF-46: implicit outside-repo comparison when two positional
+    // paths are given and at least one lies outside the working tree. A single
+    // outside path intentionally falls through to `PathspecSet::from_workdir`
+    // and fails with `LBR-CLI-002`.
+    if args.old.is_none()
+        && args.new.is_none()
+        && !args.staged
+        && args.combined_revisions.is_empty()
+        && args.pathspec.len() == 2
+    {
+        let cur_dir = util::cur_dir();
+        let workdir = util::working_dir();
+        let outside_0 =
+            crate::utils::pathspec::is_path_outside_workdir(&args.pathspec[0], &cur_dir, &workdir);
+        let outside_1 =
+            crate::utils::pathspec::is_path_outside_workdir(&args.pathspec[1], &cur_dir, &workdir);
+        if outside_0 || outside_1 {
+            validate_combined_diff_args(&args)?;
+            return execute_no_index_safe(&args, output).await;
+        }
+    }
     validate_combined_diff_args(&args)?;
-    let diff_algorithm = resolve_diff_algorithm(&args).map_err(CliError::from)?;
+    crate::utils::attributes::resolve_and_cache_effective_attr_source()
+        .await
+        .map_err(|msg| {
+            CliError::fatal(msg)
+                .with_stable_code(StableErrorCode::CliInvalidTarget)
+                .with_exit_code(128)
+        })?;
     parse_diff_filter(args.diff_filter.as_deref()).map_err(CliError::from)?;
     let pickaxe = parse_diff_pickaxe(&args).map_err(CliError::from)?;
     let ignore_regexes =
         parse_ignore_matching_lines(&args.ignore_matching_lines).map_err(CliError::from)?;
     let word_diff = resolve_word_diff_options(&args)?;
     let config = resolve_diff_config(&args).await.map_err(CliError::from)?;
+    let diff_algorithm = resolve_diff_algorithm_with_config(&args, true)
+        .await
+        .map_err(CliError::from)?;
     let orderfile_patterns = args
         .orderfile
         .as_deref()
@@ -1087,40 +1400,1401 @@ pub async fn execute_safe(args: DiffArgs, output: &OutputConfig) -> CliResult<()
         apply_orderfile(&mut result, patterns).map_err(CliError::from)?;
     }
     apply_rotate_or_skip(&args, &mut result).map_err(CliError::from)?;
+    let stdout_is_terminal = io::stdout().is_terminal();
+    let word_diff_color_enabled = word_diff_should_colorize(&word_diff, output, stdout_is_terminal);
+    let palette = if !result.external_diff_applied
+        && !output.is_json()
+        && !output.quiet
+        && patch_body_is_shown(&args)
+        && (should_colorize_output(output) || word_diff_color_enabled)
+    {
+        options::load_diff_color_palette().await
+    } else {
+        options::DiffColorPalette::default()
+    };
     // External-driver output is verbatim: skip the internal relative-path rewrite
     // and word-diff transforms (they would mangle the driver's own format).
     if !result.external_diff_applied {
+        let rel_prefix = relative_prefix(&args);
         apply_relative_filter(&args, &mut result);
+        apply_diff_prefixes_with_quote(&mut result, &config.prefixes, config.quote_path);
+        let per_file_word_regexes = if should_run_word_diff(&args, &word_diff, output) {
+            resolve_word_diff_regexes_for_files(
+                &result.files,
+                rel_prefix.as_deref(),
+                &word_diff,
+                true,
+            )
+            .await?
+        } else {
+            Vec::new()
+        };
         apply_word_diff(
             &args,
             &word_diff,
             &mut result,
             output,
-            io::stdout().is_terminal(),
+            stdout_is_terminal,
+            &palette,
+            &per_file_word_regexes,
         )?;
-        apply_diff_prefixes(&mut result, &config.prefixes);
     }
-    render_diff_output(&args, &result, output)
+    render_diff_output(
+        &args,
+        &result,
+        output,
+        config.color_moved,
+        config.core_whitespace,
+        config.ws_error_highlight,
+        config.quote_path,
+        &palette,
+    )
+}
+
+const MAX_NO_INDEX_FILE_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_NO_INDEX_DIR_DEPTH: usize = 128;
+const MAX_NO_INDEX_DIR_ENTRIES: usize = 50_000;
+const MAX_NO_INDEX_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_NO_INDEX_DIFF_BYTES: u64 = 256 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug)]
+struct NoIndexBudget {
+    max_file_bytes: u64,
+    max_dir_depth: usize,
+    max_dir_entries: usize,
+    max_total_read_bytes: u64,
+    max_diff_bytes: u64,
+}
+
+impl Default for NoIndexBudget {
+    fn default() -> Self {
+        Self {
+            max_file_bytes: MAX_NO_INDEX_FILE_BYTES,
+            max_dir_depth: MAX_NO_INDEX_DIR_DEPTH,
+            max_dir_entries: MAX_NO_INDEX_DIR_ENTRIES,
+            max_total_read_bytes: MAX_NO_INDEX_TOTAL_BYTES,
+            max_diff_bytes: MAX_NO_INDEX_DIFF_BYTES,
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct NoIndexUsage {
+    entries_visited: usize,
+    total_read_bytes: u64,
+    total_diff_bytes: u64,
+}
+
+impl NoIndexUsage {
+    fn check_recursion_depth(depth: usize, budget: &NoIndexBudget) -> CliResult<()> {
+        if depth >= budget.max_dir_depth {
+            return Err(CliError::fatal(format!(
+                "--no-index directory comparison exceeds maximum recursion depth ({})",
+                budget.max_dir_depth
+            ))
+            .with_stable_code(StableErrorCode::IoReadFailed));
+        }
+        Ok(())
+    }
+
+    fn charge_entry(&mut self, budget: &NoIndexBudget) -> CliResult<()> {
+        if self.entries_visited >= budget.max_dir_entries {
+            return Err(CliError::fatal(format!(
+                "--no-index directory comparison exceeds maximum entry limit ({})",
+                budget.max_dir_entries
+            ))
+            .with_stable_code(StableErrorCode::IoReadFailed));
+        }
+        self.entries_visited += 1;
+        Ok(())
+    }
+
+    fn remaining_diff_bytes(&self, budget: &NoIndexBudget) -> u64 {
+        budget.max_diff_bytes.saturating_sub(self.total_diff_bytes)
+    }
+
+    fn diff_budget_exceeded_error(budget: &NoIndexBudget) -> CliError {
+        CliError::fatal(format!(
+            "--no-index comparison exceeds aggregate diff output limit ({} bytes)",
+            budget.max_diff_bytes
+        ))
+        .with_stable_code(StableErrorCode::IoReadFailed)
+    }
+
+    fn charge_diff_bytes(&mut self, bytes: u64, budget: &NoIndexBudget) -> CliResult<()> {
+        let next = self.total_diff_bytes.saturating_add(bytes);
+        if next > budget.max_diff_bytes {
+            return Err(Self::diff_budget_exceeded_error(budget));
+        }
+        self.total_diff_bytes = next;
+        Ok(())
+    }
+}
+
+const NO_NEWLINE_MARKER: &str = "\\ No newline at end of file\n";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DiffBudgetExceeded;
+
+/// Output buffer that enforces an upper byte cap incrementally as diff headers
+/// and hunk lines are formatted, returning `Err(DiffBudgetExceeded)` on the
+/// first write that would cross `max_bytes`.
+///
+/// When `deferred_header` and `deferred_preamble` are provided, they are held
+/// off until the first hunk byte is emitted so modified pairs whose diff
+/// collapses to zero hunks (e.g. under `-w`, `-B`, or `-I`) incur no output
+/// charge, while mode-only or empty-file pairs can recover `deferred_header`
+/// without materializing `---`/`+++` lines.
+struct BoundedDiffWriter {
+    buf: String,
+    max_bytes: u64,
+    deferred_header: Option<String>,
+    deferred_preamble: Option<String>,
+    hunk_written: bool,
+    insertions: usize,
+    deletions: usize,
+}
+
+impl BoundedDiffWriter {
+    fn unbounded(capacity_hint: usize) -> Self {
+        Self {
+            buf: String::with_capacity(capacity_hint),
+            max_bytes: u64::MAX,
+            deferred_header: None,
+            deferred_preamble: None,
+            hunk_written: false,
+            insertions: 0,
+            deletions: 0,
+        }
+    }
+
+    fn bounded(max_bytes: u64) -> Self {
+        Self {
+            buf: String::new(),
+            max_bytes,
+            deferred_header: None,
+            deferred_preamble: None,
+            hunk_written: false,
+            insertions: 0,
+            deletions: 0,
+        }
+    }
+
+    fn bounded_with_deferred_hunk_prefix(max_bytes: u64, header: String, preamble: String) -> Self {
+        Self {
+            buf: String::new(),
+            max_bytes,
+            deferred_header: Some(header),
+            deferred_preamble: Some(preamble),
+            hunk_written: false,
+            insertions: 0,
+            deletions: 0,
+        }
+    }
+
+    fn pending_prefix_len(&self) -> u64 {
+        self.deferred_header
+            .as_ref()
+            .map_or(0, |s| s.len() as u64)
+            .saturating_add(
+                self.deferred_preamble
+                    .as_ref()
+                    .map_or(0, |s| s.len() as u64),
+            )
+    }
+
+    fn total_len(&self) -> u64 {
+        (self.buf.len() as u64).saturating_add(self.pending_prefix_len())
+    }
+
+    fn remaining_bytes(&self) -> u64 {
+        self.max_bytes.saturating_sub(self.total_len())
+    }
+
+    fn check_additional(&self, additional: u64) -> Result<(), DiffBudgetExceeded> {
+        if self.max_bytes == u64::MAX {
+            return Ok(());
+        }
+        if self.total_len().saturating_add(additional) > self.max_bytes {
+            return Err(DiffBudgetExceeded);
+        }
+        Ok(())
+    }
+
+    fn reserve_bounded(&mut self, additional: usize) {
+        let needed = self.buf.len().saturating_add(additional);
+        if self.buf.capacity() >= needed {
+            return;
+        }
+        if self.max_bytes == u64::MAX {
+            self.buf.reserve(additional);
+            return;
+        }
+        let cap_limit = usize::try_from(self.max_bytes).unwrap_or(usize::MAX);
+        let doubled = self.buf.capacity().saturating_mul(2).max(256);
+        let target = doubled.max(needed).min(cap_limit);
+        self.buf
+            .reserve_exact(target.saturating_sub(self.buf.len()));
+    }
+
+    fn materialize_deferred(&mut self) -> Result<(), DiffBudgetExceeded> {
+        if self.deferred_header.is_some() || self.deferred_preamble.is_some() {
+            let pending = self.pending_prefix_len();
+            if self.max_bytes != u64::MAX
+                && (self.buf.len() as u64).saturating_add(pending) > self.max_bytes
+            {
+                return Err(DiffBudgetExceeded);
+            }
+            if let Some(header) = self.deferred_header.take() {
+                if self.buf.is_empty() {
+                    self.buf = header;
+                } else {
+                    self.reserve_bounded(header.len());
+                    self.buf.push_str(&header);
+                }
+            }
+            if let Some(preamble) = self.deferred_preamble.take() {
+                self.reserve_bounded(preamble.len());
+                self.buf.push_str(&preamble);
+            }
+        }
+        Ok(())
+    }
+
+    fn write_str(&mut self, s: &str) -> Result<(), DiffBudgetExceeded> {
+        if s.is_empty() {
+            return Ok(());
+        }
+        self.check_additional(s.len() as u64)?;
+        self.materialize_deferred()?;
+        self.reserve_bounded(s.len());
+        self.buf.push_str(s);
+        Ok(())
+    }
+
+    fn write_hunk_header(&mut self, header: &str) -> Result<(), DiffBudgetExceeded> {
+        let add = header.len().saturating_add(1);
+        self.check_additional(add as u64)?;
+        self.materialize_deferred()?;
+        self.reserve_bounded(add);
+        self.buf.push_str(header);
+        self.buf.push('\n');
+        self.hunk_written = true;
+        Ok(())
+    }
+
+    fn write_prefixed_line(&mut self, prefix: char, line: &str) -> Result<(), DiffBudgetExceeded> {
+        let add = prefix
+            .len_utf8()
+            .saturating_add(line.len())
+            .saturating_add(1);
+        self.check_additional(add as u64)?;
+        self.materialize_deferred()?;
+        self.reserve_bounded(add);
+        self.buf.push(prefix);
+        self.buf.push_str(line);
+        self.buf.push('\n');
+        self.hunk_written = true;
+        match prefix {
+            '+' => self.insertions += 1,
+            '-' => self.deletions += 1,
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn write_no_newline_marker(&mut self) -> Result<(), DiffBudgetExceeded> {
+        self.write_str(NO_NEWLINE_MARKER)
+    }
+
+    fn has_hunks(&self) -> bool {
+        self.hunk_written
+    }
+
+    fn into_string(self) -> String {
+        self.buf
+    }
+
+    fn into_header_only(self) -> String {
+        self.deferred_header.unwrap_or(self.buf)
+    }
+}
+
+/// Classify a per-entry metadata lookup during `--no-index` directory walks.
+///
+/// Only `io::ErrorKind::NotFound` represents an absent entry on one side of a
+/// directory comparison; permission, I/O, and other OS errors fail closed
+/// instead of being silently collapsed into fabricated additions or deletions.
+fn classify_no_index_optional_stat<T>(
+    result: io::Result<T>,
+    display_path: &Path,
+) -> CliResult<Option<T>> {
+    match result {
+        Ok(meta) => Ok(Some(meta)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(CliError::fatal(format!(
+            "cannot access '{}': {error}",
+            display_path.display()
+        ))
+        .with_stable_code(StableErrorCode::IoReadFailed)),
+    }
+}
+
+fn is_dev_null_path(raw: &str) -> bool {
+    raw == "/dev/null"
+        || (cfg!(windows)
+            && (raw.eq_ignore_ascii_case("nul") || raw.eq_ignore_ascii_case("\\\\.\\nul")))
+}
+
+fn normalize_no_index_display_root(raw: &str) -> String {
+    let normalized = raw.replace('\\', "/");
+    if normalized == "/" {
+        return normalized;
+    }
+    let trimmed = normalized.trim_end_matches('/');
+    if trimmed.is_empty() {
+        "/".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn join_no_index_display(root: &str, rel: &str) -> String {
+    if rel.is_empty() {
+        root.to_string()
+    } else if root == "/" {
+        format!("/{rel}")
+    } else if root.is_empty() {
+        rel.to_string()
+    } else {
+        format!("{root}/{rel}")
+    }
+}
+
+#[cfg(unix)]
+fn no_index_os_str_to_cstring(s: &std::ffi::OsStr) -> io::Result<std::ffi::CString> {
+    use std::os::unix::ffi::OsStrExt;
+    std::ffi::CString::new(s.as_bytes()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path component contains interior NUL byte",
+        )
+    })
+}
+
+#[cfg(unix)]
+fn is_stat_dir(st: &libc::stat) -> bool {
+    st.st_mode & libc::S_IFMT == libc::S_IFDIR
+}
+
+#[cfg(unix)]
+fn is_stat_symlink(st: &libc::stat) -> bool {
+    st.st_mode & libc::S_IFMT == libc::S_IFLNK
+}
+
+#[cfg(unix)]
+fn is_stat_regular(st: &libc::stat) -> bool {
+    st.st_mode & libc::S_IFMT == libc::S_IFREG
+}
+
+#[cfg(unix)]
+#[allow(clippy::unnecessary_cast)]
+fn stat_dev_ino(st: &libc::stat) -> (u64, u64) {
+    (st.st_dev as u64, st.st_ino as u64)
+}
+
+#[cfg(unix)]
+struct NoIndexDirFd {
+    fd: std::os::fd::OwnedFd,
+}
+
+#[cfg(unix)]
+impl NoIndexDirFd {
+    /// Open a parent directory for relative `fstatat`/`openat`/`readlinkat`
+    /// lookups on a user-supplied CLI path. Follows symlinks along the explicit
+    /// parent prefix (e.g. `/tmp -> /private/tmp`) while pinning the parent
+    /// inode so leaf operations cannot be redirected by TOCTOU swaps.
+    fn open_parent(path: &Path) -> io::Result<Self> {
+        use std::os::fd::FromRawFd;
+
+        let c_path = no_index_os_str_to_cstring(path.as_os_str())?;
+        #[cfg(target_os = "linux")]
+        let flags = libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC;
+        #[cfg(not(target_os = "linux"))]
+        let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC;
+        // SAFETY: `c_path` is a valid NUL-terminated path string.
+        let fd = unsafe { libc::open(c_path.as_ptr(), flags) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `fd` is freshly opened and owned exclusively by `OwnedFd`.
+        Ok(Self {
+            fd: unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) },
+        })
+    }
+
+    /// Open a top-level directory root for listing (`O_RDONLY | O_DIRECTORY`).
+    fn open_root_dir(path: &Path) -> io::Result<Self> {
+        use std::os::fd::FromRawFd;
+
+        let c_path = no_index_os_str_to_cstring(path.as_os_str())?;
+        let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC;
+        // SAFETY: `c_path` is a valid NUL-terminated path string.
+        let fd = unsafe { libc::open(c_path.as_ptr(), flags) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `fd` is freshly opened and owned exclusively by `OwnedFd`.
+        Ok(Self {
+            fd: unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) },
+        })
+    }
+
+    fn fstat(&self) -> io::Result<libc::stat> {
+        use std::os::fd::AsRawFd;
+
+        let mut st = std::mem::MaybeUninit::<libc::stat>::zeroed();
+        // SAFETY: `self.fd` is a valid open descriptor and `st` is writable.
+        let rc = unsafe { libc::fstat(self.fd.as_raw_fd(), st.as_mut_ptr()) };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `fstat` succeeded and initialized `st`.
+        Ok(unsafe { st.assume_init() })
+    }
+
+    fn fstatat_nofollow(&self, leaf: &std::ffi::CStr) -> io::Result<libc::stat> {
+        use std::os::fd::AsRawFd;
+
+        let mut st = std::mem::MaybeUninit::<libc::stat>::zeroed();
+        // SAFETY: `self.fd` is a valid directory fd, `leaf` is NUL-terminated,
+        // and `st` points to writable `libc::stat` storage.
+        let rc = unsafe {
+            libc::fstatat(
+                self.fd.as_raw_fd(),
+                leaf.as_ptr(),
+                st.as_mut_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `fstatat` succeeded and initialized `st`.
+        Ok(unsafe { st.assume_init() })
+    }
+
+    fn open_subdir_nofollow(
+        &self,
+        comp: &std::ffi::CStr,
+        expected_dev_ino: Option<(u64, u64)>,
+    ) -> io::Result<Self> {
+        use std::os::fd::{AsRawFd, FromRawFd};
+
+        let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        // SAFETY: `self.fd` is a valid directory fd and `comp` is NUL-terminated.
+        let child_fd = unsafe { libc::openat(self.fd.as_raw_fd(), comp.as_ptr(), flags) };
+        if child_fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `child_fd` is freshly opened and owned exclusively by `OwnedFd`.
+        let child = Self {
+            fd: unsafe { std::os::fd::OwnedFd::from_raw_fd(child_fd) },
+        };
+        if let Some((exp_dev, exp_ino)) = expected_dev_ino {
+            let st = child.fstat()?;
+            if !is_stat_dir(&st) || stat_dev_ino(&st) != (exp_dev, exp_ino) {
+                return Err(io::Error::other("directory changed during traversal"));
+            }
+        }
+        Ok(child)
+    }
+
+    fn open_regular_nofollow(
+        &self,
+        leaf: &std::ffi::CStr,
+        expected_dev_ino: Option<(u64, u64)>,
+    ) -> io::Result<(std::fs::File, std::fs::Metadata)> {
+        use std::os::fd::{AsRawFd, FromRawFd};
+
+        let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+        // SAFETY: `self.fd` is a valid directory fd and `leaf` is NUL-terminated.
+        let fd = unsafe { libc::openat(self.fd.as_raw_fd(), leaf.as_ptr(), flags) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `fd` is freshly opened and owned exclusively by `File`.
+        let file = unsafe { std::fs::File::from_raw_fd(fd) };
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "not a regular file",
+            ));
+        }
+        if let Some((exp_dev, exp_ino)) = expected_dev_ino
+            && (meta.dev(), meta.ino()) != (exp_dev, exp_ino)
+        {
+            return Err(io::Error::other("file changed during read"));
+        }
+        Ok((file, meta))
+    }
+
+    fn readlinkat(&self, leaf: &std::ffi::CStr, max_bytes: u64) -> io::Result<Vec<u8>> {
+        use std::os::fd::AsRawFd;
+
+        const MAX_SYMLINK_CAP: usize = 16 * 1024 * 1024;
+        let max_probe = (max_bytes.min(MAX_SYMLINK_CAP as u64) as usize).saturating_add(1);
+        let mut cap = 256usize.min(max_probe).max(1);
+        loop {
+            let mut buf = vec![0u8; cap];
+            // SAFETY: `self.fd` is a valid directory fd, `leaf` is NUL-terminated,
+            // and `buf` has `cap` writable bytes.
+            let n = unsafe {
+                libc::readlinkat(
+                    self.fd.as_raw_fd(),
+                    leaf.as_ptr(),
+                    buf.as_mut_ptr().cast::<libc::c_char>(),
+                    buf.len(),
+                )
+            };
+            if n < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let n = n as usize;
+            if n < cap {
+                buf.truncate(n);
+                return Ok(buf);
+            }
+            if cap >= max_probe {
+                // Target is at least `max_bytes + 1` bytes; return `buf` so the
+                // caller emits the uniform byte-limit diagnostic.
+                return Ok(buf);
+            }
+            cap = cap.saturating_mul(2).min(max_probe);
+        }
+    }
+
+    fn collect_entry_names(
+        &self,
+        names: &mut std::collections::BTreeSet<std::ffi::OsString>,
+        usage: &mut NoIndexUsage,
+        budget: &NoIndexBudget,
+        dir_display: &Path,
+    ) -> CliResult<()> {
+        use std::os::{fd::AsRawFd, unix::ffi::OsStringExt};
+
+        struct DirStreamGuard(*mut libc::DIR);
+        impl Drop for DirStreamGuard {
+            fn drop(&mut self) {
+                // SAFETY: `self.0` was returned by `fdopendir` and is closed once.
+                unsafe {
+                    libc::closedir(self.0);
+                }
+            }
+        }
+
+        // Duplicate `self.fd` so `closedir` does not close our pinned dirfd.
+        // SAFETY: `self.fd` is a valid open directory fd.
+        let dup_fd = unsafe { libc::fcntl(self.fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+        if dup_fd < 0 {
+            let error = io::Error::last_os_error();
+            return Err(CliError::fatal(format!(
+                "cannot list '{}': {error}",
+                dir_display.display()
+            ))
+            .with_stable_code(StableErrorCode::IoReadFailed));
+        }
+        // SAFETY: `dup_fd` is owned here; `fdopendir` takes ownership on success.
+        let dirp = unsafe { libc::fdopendir(dup_fd) };
+        if dirp.is_null() {
+            let error = io::Error::last_os_error();
+            // SAFETY: `fdopendir` failed so we still own `dup_fd`.
+            unsafe {
+                libc::close(dup_fd);
+            }
+            return Err(CliError::fatal(format!(
+                "cannot list '{}': {error}",
+                dir_display.display()
+            ))
+            .with_stable_code(StableErrorCode::IoReadFailed));
+        }
+        let guard = DirStreamGuard(dirp);
+        // SAFETY: `guard.0` is a valid open `DIR*`.
+        unsafe {
+            libc::rewinddir(guard.0);
+        }
+
+        loop {
+            errno::set_errno(errno::Errno(0));
+            // SAFETY: `guard.0` is a valid open `DIR*`.
+            let entry = unsafe { libc::readdir(guard.0) };
+            if entry.is_null() {
+                let code = errno::errno().0;
+                if code != 0 {
+                    let error = io::Error::from_raw_os_error(code);
+                    return Err(CliError::fatal(format!(
+                        "cannot list '{}': {error}",
+                        dir_display.display()
+                    ))
+                    .with_stable_code(StableErrorCode::IoReadFailed));
+                }
+                break;
+            }
+            // SAFETY: `entry` is non-null and `d_name` is NUL-terminated.
+            let bytes = unsafe { std::ffi::CStr::from_ptr((*entry).d_name.as_ptr()) }.to_bytes();
+            if bytes == b"." || bytes == b".." {
+                continue;
+            }
+            let os_name = std::ffi::OsString::from_vec(bytes.to_vec());
+            if !names.contains(&os_name) {
+                usage.charge_entry(budget)?;
+                names.insert(os_name);
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+struct NoIndexPinnedLeaf<'a> {
+    parent_fd: &'a NoIndexDirFd,
+    leaf_name: &'a std::ffi::CStr,
+    expected_stat: &'a libc::stat,
+    fs_path: &'a Path,
+}
+
+#[cfg(unix)]
+enum TopLevelNoIndexTarget {
+    Dir {
+        dir_fd: NoIndexDirFd,
+        fs_path: PathBuf,
+    },
+    Leaf {
+        parent_fd: NoIndexDirFd,
+        leaf_name: std::ffi::CString,
+        stat: libc::stat,
+        fs_path: PathBuf,
+    },
+}
+
+#[cfg(unix)]
+impl TopLevelNoIndexTarget {
+    fn is_dir(&self) -> bool {
+        matches!(self, Self::Dir { .. })
+    }
+}
+
+#[cfg(unix)]
+fn inspect_top_level_no_index_path(raw: &str, path: &Path) -> CliResult<TopLevelNoIndexTarget> {
+    use std::path::Component;
+
+    let access_err = |error: io::Error| {
+        CliError::fatal(format!("cannot access '{raw}': {error}"))
+            .with_stable_code(StableErrorCode::IoReadFailed)
+    };
+    if raw.is_empty() {
+        return Err(access_err(io::Error::from_raw_os_error(libc::ENOENT)));
+    }
+    let has_trailing_slash = raw.ends_with('/');
+    let last_normal = if has_trailing_slash {
+        None
+    } else {
+        match path.components().next_back() {
+            Some(Component::Normal(leaf)) => Some(leaf),
+            _ => None,
+        }
+    };
+
+    if let Some(leaf_os) = last_normal {
+        let parent = match path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent,
+            _ => Path::new("."),
+        };
+        let parent_fd = NoIndexDirFd::open_parent(parent).map_err(access_err)?;
+        let leaf_name = no_index_os_str_to_cstring(leaf_os).map_err(access_err)?;
+        let st = parent_fd.fstatat_nofollow(&leaf_name).map_err(access_err)?;
+        if is_stat_dir(&st) {
+            let dir_fd = parent_fd
+                .open_subdir_nofollow(&leaf_name, Some(stat_dev_ino(&st)))
+                .map_err(access_err)?;
+            Ok(TopLevelNoIndexTarget::Dir {
+                dir_fd,
+                fs_path: path.to_path_buf(),
+            })
+        } else {
+            Ok(TopLevelNoIndexTarget::Leaf {
+                parent_fd,
+                leaf_name,
+                stat: st,
+                fs_path: path.to_path_buf(),
+            })
+        }
+    } else {
+        let dir_fd = NoIndexDirFd::open_root_dir(path).map_err(access_err)?;
+        Ok(TopLevelNoIndexTarget::Dir {
+            dir_fd,
+            fs_path: path.to_path_buf(),
+        })
+    }
+}
+
+#[cfg(unix)]
+fn read_pinned_no_index_entry(
+    leaf: &NoIndexPinnedLeaf<'_>,
+    usage: &mut NoIndexUsage,
+    budget: &NoIndexBudget,
+) -> CliResult<(Vec<u8>, u32)> {
+    use std::io::Read as _;
+
+    let remaining_total = budget
+        .max_total_read_bytes
+        .saturating_sub(usage.total_read_bytes);
+    let max_allowed = budget.max_file_bytes.min(remaining_total);
+
+    if is_stat_symlink(leaf.expected_stat) {
+        let bytes = leaf
+            .parent_fd
+            .readlinkat(leaf.leaf_name, max_allowed)
+            .map_err(|error| {
+                CliError::fatal(format!(
+                    "cannot read symlink '{}': {error}",
+                    leaf.fs_path.display()
+                ))
+                .with_stable_code(StableErrorCode::IoReadFailed)
+            })?;
+        let read_len = bytes.len() as u64;
+        if read_len > budget.max_file_bytes {
+            return Err(CliError::fatal(format!(
+                "cannot read '{}': file exceeds {} byte limit",
+                leaf.fs_path.display(),
+                budget.max_file_bytes
+            ))
+            .with_stable_code(StableErrorCode::IoReadFailed));
+        }
+        if read_len > remaining_total {
+            return Err(CliError::fatal(format!(
+                "--no-index comparison exceeds aggregate read limit ({} bytes)",
+                budget.max_total_read_bytes
+            ))
+            .with_stable_code(StableErrorCode::IoReadFailed));
+        }
+        usage.total_read_bytes = usage.total_read_bytes.saturating_add(read_len);
+        return Ok((bytes, 0o120000));
+    }
+
+    if !is_stat_regular(leaf.expected_stat) {
+        return Err(CliError::fatal(format!(
+            "cannot read '{}': not a regular file",
+            leaf.fs_path.display()
+        ))
+        .with_stable_code(StableErrorCode::IoReadFailed));
+    }
+
+    let expected_dev_ino = stat_dev_ino(leaf.expected_stat);
+    let (file, file_meta) = leaf
+        .parent_fd
+        .open_regular_nofollow(leaf.leaf_name, Some(expected_dev_ino))
+        .map_err(|error| {
+            CliError::fatal(format!("cannot read '{}': {error}", leaf.fs_path.display()))
+                .with_stable_code(StableErrorCode::IoReadFailed)
+        })?;
+    if file_meta.len() > budget.max_file_bytes {
+        return Err(CliError::fatal(format!(
+            "cannot read '{}': file exceeds {} byte limit",
+            leaf.fs_path.display(),
+            budget.max_file_bytes
+        ))
+        .with_stable_code(StableErrorCode::IoReadFailed));
+    }
+    if file_meta.len() > remaining_total {
+        return Err(CliError::fatal(format!(
+            "--no-index comparison exceeds aggregate read limit ({} bytes)",
+            budget.max_total_read_bytes
+        ))
+        .with_stable_code(StableErrorCode::IoReadFailed));
+    }
+
+    let mut bytes = Vec::new();
+    let limit = max_allowed.saturating_add(1);
+    file.take(limit).read_to_end(&mut bytes).map_err(|error| {
+        CliError::fatal(format!("cannot read '{}': {error}", leaf.fs_path.display()))
+            .with_stable_code(StableErrorCode::IoReadFailed)
+    })?;
+    let read_len = bytes.len() as u64;
+    if read_len > budget.max_file_bytes {
+        return Err(CliError::fatal(format!(
+            "cannot read '{}': file exceeds {} byte limit",
+            leaf.fs_path.display(),
+            budget.max_file_bytes
+        ))
+        .with_stable_code(StableErrorCode::IoReadFailed));
+    }
+    if read_len > remaining_total {
+        return Err(CliError::fatal(format!(
+            "--no-index comparison exceeds aggregate read limit ({} bytes)",
+            budget.max_total_read_bytes
+        ))
+        .with_stable_code(StableErrorCode::IoReadFailed));
+    }
+    usage.total_read_bytes = usage.total_read_bytes.saturating_add(read_len);
+    Ok((bytes, index_mode_from_metadata(&file_meta)))
+}
+
+#[cfg(not(unix))]
+fn read_no_index_entry_path(
+    path: &Path,
+    usage: &mut NoIndexUsage,
+    budget: &NoIndexBudget,
+) -> CliResult<(Vec<u8>, u32)> {
+    use std::io::Read as _;
+
+    let remaining_total = budget
+        .max_total_read_bytes
+        .saturating_sub(usage.total_read_bytes);
+    let max_allowed = budget.max_file_bytes.min(remaining_total);
+
+    let meta = std::fs::symlink_metadata(path).map_err(|error| {
+        CliError::fatal(format!("cannot read '{}': {error}", path.display()))
+            .with_stable_code(StableErrorCode::IoReadFailed)
+    })?;
+    if meta.file_type().is_symlink() {
+        let target = std::fs::read_link(path).map_err(|error| {
+            CliError::fatal(format!("cannot read symlink '{}': {error}", path.display()))
+                .with_stable_code(StableErrorCode::IoReadFailed)
+        })?;
+        let bytes = target.to_string_lossy().into_owned().into_bytes();
+        let read_len = bytes.len() as u64;
+        if read_len > budget.max_file_bytes {
+            return Err(CliError::fatal(format!(
+                "cannot read '{}': file exceeds {} byte limit",
+                path.display(),
+                budget.max_file_bytes
+            ))
+            .with_stable_code(StableErrorCode::IoReadFailed));
+        }
+        if read_len > remaining_total {
+            return Err(CliError::fatal(format!(
+                "--no-index comparison exceeds aggregate read limit ({} bytes)",
+                budget.max_total_read_bytes
+            ))
+            .with_stable_code(StableErrorCode::IoReadFailed));
+        }
+        usage.total_read_bytes = usage.total_read_bytes.saturating_add(read_len);
+        return Ok((bytes, 0o120000));
+    }
+
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .open(path)
+        .map_err(|error| {
+            CliError::fatal(format!("cannot read '{}': {error}", path.display()))
+                .with_stable_code(StableErrorCode::IoReadFailed)
+        })?;
+    let file_meta = file.metadata().map_err(|error| {
+        CliError::fatal(format!("cannot read '{}': {error}", path.display()))
+            .with_stable_code(StableErrorCode::IoReadFailed)
+    })?;
+    if !file_meta.is_file() {
+        return Err(CliError::fatal(format!(
+            "cannot read '{}': not a regular file",
+            path.display()
+        ))
+        .with_stable_code(StableErrorCode::IoReadFailed));
+    }
+    if file_meta.len() > budget.max_file_bytes {
+        return Err(CliError::fatal(format!(
+            "cannot read '{}': file exceeds {} byte limit",
+            path.display(),
+            budget.max_file_bytes
+        ))
+        .with_stable_code(StableErrorCode::IoReadFailed));
+    }
+    if file_meta.len() > remaining_total {
+        return Err(CliError::fatal(format!(
+            "--no-index comparison exceeds aggregate read limit ({} bytes)",
+            budget.max_total_read_bytes
+        ))
+        .with_stable_code(StableErrorCode::IoReadFailed));
+    }
+    let mut bytes = Vec::new();
+    let limit = max_allowed.saturating_add(1);
+    file.take(limit).read_to_end(&mut bytes).map_err(|error| {
+        CliError::fatal(format!("cannot read '{}': {error}", path.display()))
+            .with_stable_code(StableErrorCode::IoReadFailed)
+    })?;
+    let read_len = bytes.len() as u64;
+    if read_len > budget.max_file_bytes {
+        return Err(CliError::fatal(format!(
+            "cannot read '{}': file exceeds {} byte limit",
+            path.display(),
+            budget.max_file_bytes
+        ))
+        .with_stable_code(StableErrorCode::IoReadFailed));
+    }
+    if read_len > remaining_total {
+        return Err(CliError::fatal(format!(
+            "--no-index comparison exceeds aggregate read limit ({} bytes)",
+            budget.max_total_read_bytes
+        ))
+        .with_stable_code(StableErrorCode::IoReadFailed));
+    }
+    usage.total_read_bytes = usage.total_read_bytes.saturating_add(read_len);
+    Ok((bytes, index_mode_from_metadata(&file_meta)))
+}
+
+#[cfg(unix)]
+type NoIndexReadSide<'a> = NoIndexPinnedLeaf<'a>;
+#[cfg(not(unix))]
+type NoIndexReadSide<'a> = &'a Path;
+
+fn read_no_index_side(
+    side: NoIndexReadSide<'_>,
+    usage: &mut NoIndexUsage,
+    budget: &NoIndexBudget,
+) -> CliResult<(Vec<u8>, u32)> {
+    #[cfg(unix)]
+    {
+        read_pinned_no_index_entry(&side, usage, budget)
+    }
+    #[cfg(not(unix))]
+    {
+        read_no_index_entry_path(side, usage, budget)
+    }
+}
+
+struct NoIndexDiffProcessor<'a> {
+    args: &'a DiffArgs,
+    diff_algorithm: DiffAlgorithm,
+    ignore_regexes: Vec<regex::Regex>,
+    prefixes: DiffPrefixes,
+    ws_error_highlight: options::WsErrorHighlight,
+    context: usize,
+    ws_normalize: Option<fn(&str) -> String>,
+    ignore_blank: bool,
+    function_context: bool,
+    inter_hunk_context: usize,
+    want_trailing_blanks: bool,
+    zero_full: String,
+    zero_abbrev: &'static str,
+    trailing_filter: Option<crate::utils::pathspec::PathspecSet>,
+    budget: NoIndexBudget,
+    usage: NoIndexUsage,
+    result: DiffOutput,
+}
+
+impl NoIndexDiffProcessor<'_> {
+    fn process_pair(
+        &mut self,
+        rel: &str,
+        left_display: String,
+        right_display: String,
+        left_side: Option<NoIndexReadSide<'_>>,
+        right_side: Option<NoIndexReadSide<'_>>,
+    ) -> CliResult<()> {
+        if let Some(ref filter) = self.trailing_filter
+            && !filter.matches_path(Path::new(rel))
+        {
+            return Ok(());
+        }
+        let (a_side, b_side, src_display, dst_display) = if self.args.reverse {
+            (right_side, left_side, right_display, left_display)
+        } else {
+            (left_side, right_side, left_display, right_display)
+        };
+        let a_entry = a_side
+            .map(|side| read_no_index_side(side, &mut self.usage, &self.budget))
+            .transpose()?;
+        let b_entry = b_side
+            .map(|side| read_no_index_side(side, &mut self.usage, &self.budget))
+            .transpose()?;
+        let (a_bytes, a_mode) = match a_entry {
+            Some((bytes, mode)) => (Some(bytes), Some(mode)),
+            None => (None, None),
+        };
+        let (b_bytes, b_mode) = match b_entry {
+            Some((bytes, mode)) => (Some(bytes), Some(mode)),
+            None => (None, None),
+        };
+        // Equal existing files (same bytes and same mode) produce no diff and
+        // exit 0 (DIFF-44 AC1/AC2).
+        if let (Some(a), Some(b)) = (a_bytes.as_deref(), b_bytes.as_deref())
+            && a == b
+            && a_mode == b_mode
+        {
+            return Ok(());
+        }
+        let status = match (&a_bytes, &b_bytes) {
+            (Some(_), None) => "deleted",
+            (None, Some(_)) => "added",
+            _ => "modified",
+        };
+        let a_slice = a_bytes.as_deref().unwrap_or(&[]);
+        let b_slice = b_bytes.as_deref().unwrap_or(&[]);
+        let a_oid = a_bytes
+            .as_deref()
+            .map(|bytes| calculate_object_hash(ObjectType::Blob, bytes));
+        let b_oid = b_bytes
+            .as_deref()
+            .map(|bytes| calculate_object_hash(ObjectType::Blob, bytes));
+        let old_full = a_oid
+            .as_ref()
+            .map(ToString::to_string)
+            .unwrap_or_else(|| self.zero_full.clone());
+        let new_full = b_oid
+            .as_ref()
+            .map(ToString::to_string)
+            .unwrap_or_else(|| self.zero_full.clone());
+        let old_abbrev = a_oid
+            .as_ref()
+            .map(|id| {
+                let s = id.to_string();
+                s.get(..7).unwrap_or(&s).to_string()
+            })
+            .unwrap_or_else(|| self.zero_abbrev.to_string());
+        let new_abbrev = b_oid
+            .as_ref()
+            .map(|id| {
+                let s = id.to_string();
+                s.get(..7).unwrap_or(&s).to_string()
+            })
+            .unwrap_or_else(|| self.zero_abbrev.to_string());
+
+        let git_src = format!("{}{src_display}", self.prefixes.source);
+        let git_dst = format!("{}{dst_display}", self.prefixes.destination);
+        let old_hdr = if a_bytes.is_some() {
+            git_src.clone()
+        } else {
+            "/dev/null".to_string()
+        };
+        let new_hdr = if b_bytes.is_some() {
+            git_dst.clone()
+        } else {
+            "/dev/null".to_string()
+        };
+
+        let binary = !self.args.text && (a_slice.contains(&0) || b_slice.contains(&0));
+        let index_line = |full: bool| -> String {
+            let (oid_l, oid_r) = if full {
+                (old_full.as_str(), new_full.as_str())
+            } else {
+                (old_abbrev.as_str(), new_abbrev.as_str())
+            };
+            match (a_mode, b_mode) {
+                (Some(m1), Some(m2)) if m1 == m2 => format!("index {oid_l}..{oid_r} {m1:06o}\n"),
+                _ => format!("index {oid_l}..{oid_r}\n"),
+            }
+        };
+
+        let mut header = format!("diff --git {git_src} {git_dst}\n");
+        match (a_mode, b_mode) {
+            (None, Some(mode)) => header.push_str(&format!("new file mode {mode:06o}\n")),
+            (Some(mode), None) => header.push_str(&format!("deleted file mode {mode:06o}\n")),
+            (Some(old_m), Some(new_m)) if old_m != new_m => {
+                header.push_str(&format!("old mode {old_m:06o}\nnew mode {new_m:06o}\n"));
+            }
+            _ => {}
+        }
+
+        let remaining_diff_bytes = self.usage.remaining_diff_bytes(&self.budget);
+        let (raw, insertions, deletions, new_trailing_blank, old_trailing_blank) = if binary {
+            if self.args.binary {
+                header.push_str(&index_line(true));
+                let mut writer = BoundedDiffWriter::bounded(remaining_diff_bytes);
+                let write_res = (|| -> Result<(), DiffBudgetExceeded> {
+                    writer.write_str(&header)?;
+                    writer.write_str("GIT binary patch\n")?;
+                    writer.write_str(&format!("literal {}\n", b_slice.len()))?;
+                    let b_deflated = zlib_deflate_bounded(b_slice, writer.remaining_bytes())?;
+                    write_git_base85_bounded(&mut writer, &b_deflated)?;
+                    writer.write_str(&format!("\nliteral {}\n", a_slice.len()))?;
+                    let a_deflated = zlib_deflate_bounded(a_slice, writer.remaining_bytes())?;
+                    write_git_base85_bounded(&mut writer, &a_deflated)?;
+                    writer.write_str("\n")
+                })();
+                write_res.map_err(|DiffBudgetExceeded| {
+                    NoIndexUsage::diff_budget_exceeded_error(&self.budget)
+                })?;
+                self.result.binary_patch = true;
+                (writer.into_string(), 0, 0, None, None)
+            } else {
+                header.push_str(&index_line(self.args.full_index));
+                let mut writer = BoundedDiffWriter::bounded(remaining_diff_bytes);
+                let write_res = (|| -> Result<(), DiffBudgetExceeded> {
+                    writer.write_str(&header)?;
+                    writer.write_str("Binary files ")?;
+                    writer.write_str(&old_hdr)?;
+                    writer.write_str(" and ")?;
+                    writer.write_str(&new_hdr)?;
+                    writer.write_str(" differ\n")
+                })();
+                write_res.map_err(|DiffBudgetExceeded| {
+                    NoIndexUsage::diff_budget_exceeded_error(&self.budget)
+                })?;
+                (writer.into_string(), 0, 0, None, None)
+            }
+        } else {
+            header.push_str(&index_line(self.args.binary || self.args.full_index));
+            let file_hdrs = format!("--- {old_hdr}\n+++ {new_hdr}\n");
+            let effective_ignore_regexes = if self.args.check {
+                &[][..]
+            } else {
+                &self.ignore_regexes[..]
+            };
+
+            // Enforce cheap lower bounds BEFORE materializing lossy UTF-8 text
+            // or building diff data structures:
+            // 1. Non-modified or mode-changing pairs always emit `header`.
+            if (status != "modified" || a_mode != b_mode)
+                && (header.len() as u64) > remaining_diff_bytes
+            {
+                return Err(NoIndexUsage::diff_budget_exceeded_error(&self.budget));
+            }
+            // 2. When exactly one side is empty and no line-ignore filter can
+            //    suppress lines, every line of the non-empty side is emitted
+            //    and `from_utf8_lossy(bytes).len() >= bytes.len()` always, so
+            //    total output is at least `header + file_hdrs + non_empty.len()`.
+            if (a_slice.is_empty() ^ b_slice.is_empty())
+                && !self.ignore_blank
+                && effective_ignore_regexes.is_empty()
+            {
+                let non_empty_len = a_slice.len().max(b_slice.len()) as u64;
+                let min_bytes = (header.len() as u64)
+                    .saturating_add(file_hdrs.len() as u64)
+                    .saturating_add(non_empty_len);
+                if min_bytes > remaining_diff_bytes {
+                    return Err(NoIndexUsage::diff_budget_exceeded_error(&self.budget));
+                }
+            }
+
+            let a_text = String::from_utf8_lossy(a_slice);
+            let b_text = String::from_utf8_lossy(b_slice);
+
+            // Post-lossy lower bound BEFORE splitting lines or running `TextDiff`:
+            // without ignore filters or `-W` (which ignores trailing-newline-only
+            // differences), distinct texts emit at least
+            // `|a_text.len() - b_text.len()|` bytes of changed lines plus headers.
+            if a_text.as_ref() != b_text.as_ref()
+                && !self.function_context
+                && self.ws_normalize.is_none()
+                && !self.ignore_blank
+                && effective_ignore_regexes.is_empty()
+            {
+                let min_bytes = (header.len() as u64)
+                    .saturating_add(file_hdrs.len() as u64)
+                    .saturating_add(a_text.len().abs_diff(b_text.len()) as u64);
+                if min_bytes > remaining_diff_bytes {
+                    return Err(NoIndexUsage::diff_budget_exceeded_error(&self.budget));
+                }
+            }
+
+            let mut writer = BoundedDiffWriter::bounded_with_deferred_hunk_prefix(
+                remaining_diff_bytes,
+                header,
+                file_hdrs,
+            );
+            compute_unified_hunks_with_options_into(
+                &a_text,
+                &b_text,
+                self.context,
+                &self.diff_algorithm,
+                self.ws_normalize,
+                self.ignore_blank,
+                effective_ignore_regexes,
+                self.function_context,
+                self.inter_hunk_context,
+                &mut writer,
+            )
+            .map_err(|DiffBudgetExceeded| NoIndexUsage::diff_budget_exceeded_error(&self.budget))?;
+
+            if !writer.has_hunks() && status == "modified" && a_mode == b_mode {
+                return Ok(());
+            }
+            let insertions = writer.insertions;
+            let deletions = writer.deletions;
+            let raw = if writer.has_hunks() {
+                writer.into_string()
+            } else {
+                writer.into_header_only()
+            };
+            let new_trailing_blank = if self.want_trailing_blanks && b_bytes.is_some() {
+                first_trailing_blank_line(&b_text)
+            } else {
+                None
+            };
+            let old_trailing_blank =
+                if self.want_trailing_blanks && self.ws_error_highlight.old && a_bytes.is_some() {
+                    first_trailing_blank_line(&a_text)
+                } else {
+                    None
+                };
+            (
+                raw,
+                insertions,
+                deletions,
+                new_trailing_blank,
+                old_trailing_blank,
+            )
+        };
+
+        self.usage
+            .charge_diff_bytes(raw.len() as u64, &self.budget)?;
+
+        let stat_path = if status == "deleted" {
+            src_display.clone()
+        } else {
+            dst_display.clone()
+        };
+        let no_index_old_path = match status {
+            "added" => Some("/dev/null".to_string()),
+            "deleted" => Some(src_display.clone()),
+            _ => (src_display != dst_display).then_some(src_display),
+        };
+        self.result.total_insertions += insertions;
+        self.result.total_deletions += deletions;
+        self.result.files_changed += 1;
+        self.result.files.push(DiffFileStat {
+            path: stat_path,
+            status: status.to_string(),
+            insertions,
+            deletions,
+            hunks: parse_diff_hunks(&raw),
+            raw_diff: raw,
+            rename_from: None,
+            similarity: None,
+            rewrite_dissimilarity: None,
+            binary: binary.then_some((a_slice.len() as u64, b_slice.len() as u64)),
+            check_trailing_blank_start: new_trailing_blank,
+            check_old_trailing_blank_start: old_trailing_blank,
+            no_index_old_path,
+            old_id: a_oid,
+            new_id: b_oid,
+            old_mode: a_mode,
+            new_mode: b_mode,
+            patch_omitted: false,
+            omitted_reason: None,
+            combined_parents: None,
+            unmerged: false,
+        });
+        Ok(())
+    }
 }
 
 /// `--no-index`: diff two filesystem paths directly, outside any repository.
 ///
-/// Recurses directories, pairs same-named entries, and exits 1 when anything
-/// differs (Git's `--no-index` implies `--exit-code`).
+/// Recurses directories, pairs same-named entries, supports `/dev/null`
+/// creation/deletion, trailing directory pathspecs, `--binary`, custom
+/// prefixes, and exits 1 when anything differs (Git's `--no-index` implies
+/// `--exit-code`).
 async fn execute_no_index_safe(args: &DiffArgs, output: &OutputConfig) -> CliResult<()> {
+    let (result, color_moved, core_whitespace, ws_error_highlight, quote_path, palette) =
+        compute_no_index_diff_with_budget(args, output, NoIndexBudget::default()).await?;
+    let mut local_args = args.clone();
+    local_args.exit_code = true;
+    render_diff_output(
+        &local_args,
+        &result,
+        output,
+        color_moved,
+        core_whitespace,
+        ws_error_highlight,
+        quote_path,
+        &palette,
+    )
+}
+
+async fn compute_no_index_diff_with_budget(
+    args: &DiffArgs,
+    output: &OutputConfig,
+    budget: NoIndexBudget,
+) -> CliResult<(
+    DiffOutput,
+    ColorMovedMode,
+    options::WhitespaceRule,
+    options::WsErrorHighlight,
+    bool,
+    options::DiffColorPalette,
+)> {
     let mut paths = args.pathspec.clone();
     paths.extend(args.after_dashdash.iter().cloned());
-    if paths.len() != 2 {
+    if paths.len() < 2 {
         return Err(CliError::command_usage(format!(
-            "--no-index requires exactly two paths (got {})",
+            "--no-index requires at least two paths (got {})",
             paths.len()
         ))
         .with_stable_code(StableErrorCode::CliInvalidArguments));
     }
-    let diff_algorithm = resolve_diff_algorithm(args).map_err(CliError::from)?;
+    let in_repo = util::require_repo().is_ok();
+    let diff_algorithm = resolve_diff_algorithm_with_config(args, in_repo)
+        .await
+        .map_err(CliError::from)?;
     let ignore_regexes =
         parse_ignore_matching_lines(&args.ignore_matching_lines).map_err(CliError::from)?;
+    let word_diff = resolve_word_diff_options(args)?;
     options::resolve_cli_rename_limit(args).map_err(CliError::from)?;
+    options::parse_color_moved_ws(&args.color_moved_ws).map_err(CliError::from)?;
+    let ws_error_highlight =
+        options::parse_ws_error_highlight(&args.ws_error_highlight).map_err(CliError::from)?;
+    let prefixes = options::resolve_no_index_prefixes(args)
+        .await
+        .map_err(CliError::from)?;
+    if in_repo {
+        crate::utils::attributes::resolve_and_cache_effective_attr_source()
+            .await
+            .map_err(|msg| {
+                CliError::fatal(msg)
+                    .with_stable_code(StableErrorCode::CliInvalidTarget)
+                    .with_exit_code(128)
+            })?;
+    }
+    let color_moved = options::resolve_effective_color_moved(args, in_repo)
+        .await
+        .map_err(CliError::from)?;
+    let core_whitespace = if in_repo {
+        options::configured_core_whitespace()
+            .await
+            .map_err(CliError::from)?
+    } else {
+        options::WhitespaceRule::default()
+    };
+    let quote_path = if in_repo {
+        options::configured_core_quote_path()
+            .await
+            .map_err(CliError::from)?
+    } else {
+        match crate::internal::config::read_cascaded_config_value_strict(
+            crate::internal::config::LocalIdentityTarget::None,
+            "core.quotePath",
+        )
+        .await
+        .map_err(|err| {
+            CliError::from(DiffError::DiffConfigRead {
+                key: "core.quotePath",
+                detail: format!("{err:#}"),
+            })
+        })? {
+            Some(value) => {
+                crate::internal::config::parse_git_config_bool(&value).ok_or_else(|| {
+                    CliError::from(DiffError::InvalidDiffConfig {
+                        key: "core.quotePath",
+                        value,
+                    })
+                })?
+            }
+            None => true,
+        }
+    };
+    let stdout_is_terminal = io::stdout().is_terminal();
+    let word_diff_color_enabled = word_diff_should_colorize(&word_diff, output, stdout_is_terminal);
+    let palette = if !output.is_json()
+        && !output.quiet
+        && patch_body_is_shown(args)
+        && (should_colorize_output(output) || word_diff_color_enabled)
+    {
+        options::load_diff_color_palette().await
+    } else {
+        options::DiffColorPalette::default()
+    };
     let orderfile_patterns = args
         .orderfile
         .as_deref()
@@ -1148,212 +2822,1062 @@ async fn execute_no_index_safe(args: &DiffArgs, output: &OutputConfig) -> CliRes
     } else {
         args.inter_hunk_context.unwrap_or(0)
     };
-    let left = PathBuf::from(&paths[0]);
-    let right = PathBuf::from(&paths[1]);
 
-    let mut pairs: BTreeMap<String, (Option<PathBuf>, Option<PathBuf>)> = BTreeMap::new();
-    collect_no_index_pairs(Some(&left), Some(&right), Path::new(""), &mut pairs)?;
+    let left_raw = &paths[0];
+    let right_raw = &paths[1];
+    let trailing_pathspecs = &paths[2..];
 
-    let mut result = DiffOutput {
-        old_ref: paths[0].clone(),
-        new_ref: paths[1].clone(),
-        files: Vec::new(),
-        total_insertions: 0,
-        total_deletions: 0,
-        files_changed: 0,
-        files_omitted: 0,
-        external_diff_applied: false,
-        binary_patch: false,
+    let left_is_null = is_dev_null_path(left_raw);
+    let right_is_null = is_dev_null_path(right_raw);
+    let left_path = PathBuf::from(left_raw);
+    let right_path = PathBuf::from(right_raw);
+
+    #[cfg(unix)]
+    let left_target = if left_is_null {
+        None
+    } else {
+        Some(inspect_top_level_no_index_path(left_raw, &left_path)?)
     };
-    for (label, (a, b)) in pairs {
-        let a_bytes = a
-            .as_deref()
-            .map(std::fs::read)
-            .transpose()
-            .map_err(|error| {
-                CliError::fatal(format!(
-                    "cannot read '{}': {error}",
-                    a.as_deref().unwrap_or(Path::new("")).display()
-                ))
-            })?;
-        let b_bytes = b
-            .as_deref()
-            .map(std::fs::read)
-            .transpose()
-            .map_err(|error| {
-                CliError::fatal(format!(
-                    "cannot read '{}': {error}",
-                    b.as_deref().unwrap_or(Path::new("")).display()
-                ))
-            })?;
-        let a_bytes = a_bytes.unwrap_or_default();
-        let b_bytes = b_bytes.unwrap_or_default();
-        let status = match (&a, &b) {
-            (Some(_), None) => "deleted",
-            (None, Some(_)) => "added",
-            _ => "modified",
-        };
-        let binary = a_bytes.contains(&0) || b_bytes.contains(&0);
-        let (raw, insertions, deletions) = if binary {
-            (
-                format!(
-                    "diff --git a/{label} b/{label}\nBinary files a/{label} and b/{label} differ\n"
-                ),
-                0,
-                0,
+    #[cfg(unix)]
+    let right_target = if right_is_null {
+        None
+    } else {
+        Some(inspect_top_level_no_index_path(right_raw, &right_path)?)
+    };
+    #[cfg(unix)]
+    let left_is_dir = left_target
+        .as_ref()
+        .is_some_and(TopLevelNoIndexTarget::is_dir);
+    #[cfg(unix)]
+    let right_is_dir = right_target
+        .as_ref()
+        .is_some_and(TopLevelNoIndexTarget::is_dir);
+
+    #[cfg(not(unix))]
+    let left_meta = if left_is_null {
+        None
+    } else {
+        Some(std::fs::symlink_metadata(&left_path).map_err(|error| {
+            CliError::fatal(format!("cannot access '{left_raw}': {error}"))
+                .with_stable_code(StableErrorCode::IoReadFailed)
+        })?)
+    };
+    #[cfg(not(unix))]
+    let right_meta = if right_is_null {
+        None
+    } else {
+        Some(std::fs::symlink_metadata(&right_path).map_err(|error| {
+            CliError::fatal(format!("cannot access '{right_raw}': {error}"))
+                .with_stable_code(StableErrorCode::IoReadFailed)
+        })?)
+    };
+    #[cfg(not(unix))]
+    let left_is_dir = left_meta.as_ref().is_some_and(|meta| meta.is_dir());
+    #[cfg(not(unix))]
+    let right_is_dir = right_meta.as_ref().is_some_and(|meta| meta.is_dir());
+
+    let trailing_filter = if !trailing_pathspecs.is_empty() {
+        if !(left_is_dir && right_is_dir) {
+            return Err(CliError::command_usage(
+                "--no-index pathspec arguments are only supported when comparing two directories",
             )
-        } else {
-            let a_text = String::from_utf8_lossy(&a_bytes);
-            let b_text = String::from_utf8_lossy(&b_bytes);
-            let hunks = compute_unified_hunks_with_options(
-                &a_text,
-                &b_text,
-                context,
-                &diff_algorithm,
-                ws_normalize,
-                ignore_blank,
-                if args.check { &[] } else { &ignore_regexes },
-                function_context,
-                inter_hunk_context,
-            );
-            if hunks.trim().is_empty() && status == "modified" {
-                continue;
+            .with_stable_code(StableErrorCode::CliInvalidArguments));
+        }
+        #[cfg(unix)]
+        let virtual_root = Path::new("/libra-no-index-root");
+        #[cfg(windows)]
+        let virtual_root = Path::new(r"C:\libra-no-index-root");
+        Some(
+            crate::utils::pathspec::PathspecSet::from_workdir(
+                trailing_pathspecs,
+                virtual_root,
+                virtual_root,
+            )
+            .map_err(|error| CliError::from(pathspec_error_to_diff(error)))?,
+        )
+    } else {
+        None
+    };
+
+    let want_trailing_blanks = args.check
+        || (!output.is_json()
+            && !output.quiet
+            && patch_body_is_shown(args)
+            && should_colorize_output(output));
+    let hash_hex_width = ObjectHash::zero_for_kind(git_internal::hash::get_hash_kind())
+        .to_string()
+        .len();
+
+    let mut processor = NoIndexDiffProcessor {
+        args,
+        diff_algorithm,
+        ignore_regexes,
+        prefixes,
+        ws_error_highlight,
+        context,
+        ws_normalize,
+        ignore_blank,
+        function_context,
+        inter_hunk_context,
+        want_trailing_blanks,
+        zero_full: "0".repeat(hash_hex_width),
+        zero_abbrev: "0000000",
+        trailing_filter,
+        budget,
+        usage: NoIndexUsage::default(),
+        result: DiffOutput {
+            old_ref: if args.reverse {
+                right_raw.clone()
+            } else {
+                left_raw.clone()
+            },
+            new_ref: if args.reverse {
+                left_raw.clone()
+            } else {
+                right_raw.clone()
+            },
+            files: Vec::new(),
+            total_insertions: 0,
+            total_deletions: 0,
+            files_changed: 0,
+            files_omitted: 0,
+            external_diff_applied: false,
+            binary_patch: false,
+        },
+    };
+
+    let left_disp_root = normalize_no_index_display_root(left_raw);
+    let right_disp_root = normalize_no_index_display_root(right_raw);
+
+    #[cfg(unix)]
+    match (left_target, right_target) {
+        (None, None) => {}
+        (
+            None,
+            Some(TopLevelNoIndexTarget::Dir {
+                dir_fd: right_dir,
+                fs_path: right_fs,
+            }),
+        ) => {
+            walk_no_index_dirs_unix(
+                None,
+                Some((&right_dir, &right_fs)),
+                &left_disp_root,
+                &right_disp_root,
+                "",
+                0,
+                &mut processor,
+            )?;
+        }
+        (
+            None,
+            Some(TopLevelNoIndexTarget::Leaf {
+                parent_fd,
+                leaf_name,
+                stat,
+                fs_path,
+            }),
+        ) => {
+            processor.process_pair(
+                &right_disp_root,
+                right_disp_root.clone(),
+                right_disp_root.clone(),
+                None,
+                Some(NoIndexPinnedLeaf {
+                    parent_fd: &parent_fd,
+                    leaf_name: &leaf_name,
+                    expected_stat: &stat,
+                    fs_path: &fs_path,
+                }),
+            )?;
+        }
+        (
+            Some(TopLevelNoIndexTarget::Dir {
+                dir_fd: left_dir,
+                fs_path: left_fs,
+            }),
+            None,
+        ) => {
+            walk_no_index_dirs_unix(
+                Some((&left_dir, &left_fs)),
+                None,
+                &left_disp_root,
+                &right_disp_root,
+                "",
+                0,
+                &mut processor,
+            )?;
+        }
+        (
+            Some(TopLevelNoIndexTarget::Leaf {
+                parent_fd,
+                leaf_name,
+                stat,
+                fs_path,
+            }),
+            None,
+        ) => {
+            processor.process_pair(
+                &left_disp_root,
+                left_disp_root.clone(),
+                left_disp_root.clone(),
+                Some(NoIndexPinnedLeaf {
+                    parent_fd: &parent_fd,
+                    leaf_name: &leaf_name,
+                    expected_stat: &stat,
+                    fs_path: &fs_path,
+                }),
+                None,
+            )?;
+        }
+        (
+            Some(TopLevelNoIndexTarget::Dir {
+                dir_fd: left_dir,
+                fs_path: left_fs,
+            }),
+            Some(TopLevelNoIndexTarget::Dir {
+                dir_fd: right_dir,
+                fs_path: right_fs,
+            }),
+        ) => {
+            walk_no_index_dirs_unix(
+                Some((&left_dir, &left_fs)),
+                Some((&right_dir, &right_fs)),
+                &left_disp_root,
+                &right_disp_root,
+                "",
+                0,
+                &mut processor,
+            )?;
+        }
+        (
+            Some(TopLevelNoIndexTarget::Leaf {
+                parent_fd: left_parent,
+                leaf_name: left_leaf,
+                stat: left_stat,
+                fs_path: left_fs,
+            }),
+            Some(TopLevelNoIndexTarget::Dir {
+                dir_fd: right_dir,
+                fs_path: right_fs,
+            }),
+        ) => {
+            let file_name = left_fs.file_name().ok_or_else(|| {
+                CliError::command_usage(format!(
+                    "cannot pair '{left_raw}' with directory '{right_raw}'"
+                ))
+                .with_stable_code(StableErrorCode::CliInvalidArguments)
+            })?;
+            let name_str = file_name.to_string_lossy();
+            let right_child_path = right_fs.join(file_name);
+            let right_child_disp = join_no_index_display(&right_disp_root, &name_str);
+            let right_stat = right_dir.fstatat_nofollow(&left_leaf).map_err(|error| {
+                CliError::fatal(format!(
+                    "cannot access '{}': {error}",
+                    right_child_path.display()
+                ))
+                .with_stable_code(StableErrorCode::IoReadFailed)
+            })?;
+            if is_stat_dir(&right_stat) {
+                processor.process_pair(
+                    &name_str,
+                    left_disp_root.clone(),
+                    left_disp_root.clone(),
+                    Some(NoIndexPinnedLeaf {
+                        parent_fd: &left_parent,
+                        leaf_name: &left_leaf,
+                        expected_stat: &left_stat,
+                        fs_path: &left_fs,
+                    }),
+                    None,
+                )?;
+                NoIndexUsage::check_recursion_depth(0, &processor.budget)?;
+                let right_child_dir = right_dir
+                    .open_subdir_nofollow(&left_leaf, Some(stat_dev_ino(&right_stat)))
+                    .map_err(|error| {
+                        CliError::fatal(format!(
+                            "cannot list '{}': {error}",
+                            right_child_path.display()
+                        ))
+                        .with_stable_code(StableErrorCode::IoReadFailed)
+                    })?;
+                walk_no_index_dirs_unix(
+                    None,
+                    Some((&right_child_dir, &right_child_path)),
+                    &left_disp_root,
+                    &right_child_disp,
+                    "",
+                    1,
+                    &mut processor,
+                )?;
+            } else {
+                processor.process_pair(
+                    &name_str,
+                    left_disp_root.clone(),
+                    right_child_disp,
+                    Some(NoIndexPinnedLeaf {
+                        parent_fd: &left_parent,
+                        leaf_name: &left_leaf,
+                        expected_stat: &left_stat,
+                        fs_path: &left_fs,
+                    }),
+                    Some(NoIndexPinnedLeaf {
+                        parent_fd: &right_dir,
+                        leaf_name: &left_leaf,
+                        expected_stat: &right_stat,
+                        fs_path: &right_child_path,
+                    }),
+                )?;
             }
-            let mut raw = format!("diff --git a/{label} b/{label}\n");
-            if a.is_none() {
-                raw.push_str("new file mode 100644\n");
+        }
+        (
+            Some(TopLevelNoIndexTarget::Dir {
+                dir_fd: left_dir,
+                fs_path: left_fs,
+            }),
+            Some(TopLevelNoIndexTarget::Leaf {
+                parent_fd: right_parent,
+                leaf_name: right_leaf,
+                stat: right_stat,
+                fs_path: right_fs,
+            }),
+        ) => {
+            let file_name = right_fs.file_name().ok_or_else(|| {
+                CliError::command_usage(format!(
+                    "cannot pair directory '{left_raw}' with '{right_raw}'"
+                ))
+                .with_stable_code(StableErrorCode::CliInvalidArguments)
+            })?;
+            let name_str = file_name.to_string_lossy();
+            let left_child_path = left_fs.join(file_name);
+            let left_child_disp = join_no_index_display(&left_disp_root, &name_str);
+            let left_stat = left_dir.fstatat_nofollow(&right_leaf).map_err(|error| {
+                CliError::fatal(format!(
+                    "cannot access '{}': {error}",
+                    left_child_path.display()
+                ))
+                .with_stable_code(StableErrorCode::IoReadFailed)
+            })?;
+            if is_stat_dir(&left_stat) {
+                NoIndexUsage::check_recursion_depth(0, &processor.budget)?;
+                let left_child_dir = left_dir
+                    .open_subdir_nofollow(&right_leaf, Some(stat_dev_ino(&left_stat)))
+                    .map_err(|error| {
+                        CliError::fatal(format!(
+                            "cannot list '{}': {error}",
+                            left_child_path.display()
+                        ))
+                        .with_stable_code(StableErrorCode::IoReadFailed)
+                    })?;
+                walk_no_index_dirs_unix(
+                    Some((&left_child_dir, &left_child_path)),
+                    None,
+                    &left_child_disp,
+                    &right_disp_root,
+                    "",
+                    1,
+                    &mut processor,
+                )?;
+                processor.process_pair(
+                    &name_str,
+                    right_disp_root.clone(),
+                    right_disp_root.clone(),
+                    None,
+                    Some(NoIndexPinnedLeaf {
+                        parent_fd: &right_parent,
+                        leaf_name: &right_leaf,
+                        expected_stat: &right_stat,
+                        fs_path: &right_fs,
+                    }),
+                )?;
+            } else {
+                processor.process_pair(
+                    &name_str,
+                    left_child_disp,
+                    right_disp_root.clone(),
+                    Some(NoIndexPinnedLeaf {
+                        parent_fd: &left_dir,
+                        leaf_name: &right_leaf,
+                        expected_stat: &left_stat,
+                        fs_path: &left_child_path,
+                    }),
+                    Some(NoIndexPinnedLeaf {
+                        parent_fd: &right_parent,
+                        leaf_name: &right_leaf,
+                        expected_stat: &right_stat,
+                        fs_path: &right_fs,
+                    }),
+                )?;
             }
-            if b.is_none() {
-                raw.push_str("deleted file mode 100644\n");
-            }
-            raw.push_str(&format!(
-                "--- {}\n+++ {}\n",
-                if a.is_some() {
-                    format!("a/{label}")
-                } else {
-                    "/dev/null".to_string()
-                },
-                if b.is_some() {
-                    format!("b/{label}")
-                } else {
-                    "/dev/null".to_string()
-                }
-            ));
-            raw.push_str(&hunks);
-            let (insertions, deletions) = count_body_changes(&hunks);
-            (raw, insertions, deletions)
-        };
-        result.total_insertions += insertions;
-        result.total_deletions += deletions;
-        result.files_changed += 1;
-        result.files.push(DiffFileStat {
-            path: label,
-            status: status.to_string(),
-            insertions,
-            deletions,
-            hunks: parse_diff_hunks(&raw),
-            raw_diff: raw,
-            rename_from: None,
-            similarity: None,
-            binary: binary.then_some((a_bytes.len() as u64, b_bytes.len() as u64)),
-            check_trailing_blank_start: None,
-            old_id: None,
-            new_id: None,
-            old_mode: None,
-            new_mode: None,
-            patch_omitted: false,
-            omitted_reason: None,
-            combined_parents: None,
-            unmerged: false,
-        });
+        }
+        (
+            Some(TopLevelNoIndexTarget::Leaf {
+                parent_fd: left_parent,
+                leaf_name: left_leaf,
+                stat: left_stat,
+                fs_path: left_fs,
+            }),
+            Some(TopLevelNoIndexTarget::Leaf {
+                parent_fd: right_parent,
+                leaf_name: right_leaf,
+                stat: right_stat,
+                fs_path: right_fs,
+            }),
+        ) => {
+            processor.process_pair(
+                &right_disp_root,
+                left_disp_root.clone(),
+                right_disp_root.clone(),
+                Some(NoIndexPinnedLeaf {
+                    parent_fd: &left_parent,
+                    leaf_name: &left_leaf,
+                    expected_stat: &left_stat,
+                    fs_path: &left_fs,
+                }),
+                Some(NoIndexPinnedLeaf {
+                    parent_fd: &right_parent,
+                    leaf_name: &right_leaf,
+                    expected_stat: &right_stat,
+                    fs_path: &right_fs,
+                }),
+            )?;
+        }
     }
 
+    #[cfg(not(unix))]
+    match (left_is_null, right_is_null, left_is_dir, right_is_dir) {
+        (true, true, _, _) => {}
+        (true, false, _, true) => {
+            walk_no_index_dirs_fallback(
+                None,
+                Some(&right_path),
+                &left_disp_root,
+                &right_disp_root,
+                "",
+                0,
+                &mut processor,
+            )?;
+        }
+        (true, false, _, false) => {
+            processor.process_pair(
+                &right_disp_root,
+                right_disp_root.clone(),
+                right_disp_root.clone(),
+                None,
+                Some(&right_path),
+            )?;
+        }
+        (false, true, true, _) => {
+            walk_no_index_dirs_fallback(
+                Some(&left_path),
+                None,
+                &left_disp_root,
+                &right_disp_root,
+                "",
+                0,
+                &mut processor,
+            )?;
+        }
+        (false, true, false, _) => {
+            processor.process_pair(
+                &left_disp_root,
+                left_disp_root.clone(),
+                left_disp_root.clone(),
+                Some(&left_path),
+                None,
+            )?;
+        }
+        (false, false, true, true) => {
+            walk_no_index_dirs_fallback(
+                Some(&left_path),
+                Some(&right_path),
+                &left_disp_root,
+                &right_disp_root,
+                "",
+                0,
+                &mut processor,
+            )?;
+        }
+        (false, false, false, true) => {
+            let file_name = left_path.file_name().ok_or_else(|| {
+                CliError::command_usage(format!(
+                    "cannot pair '{left_raw}' with directory '{right_raw}'"
+                ))
+                .with_stable_code(StableErrorCode::CliInvalidArguments)
+            })?;
+            let name_str = file_name.to_string_lossy();
+            let right_child = right_path.join(file_name);
+            let right_child_disp = join_no_index_display(&right_disp_root, &name_str);
+            match std::fs::symlink_metadata(&right_child) {
+                Ok(meta) if meta.is_dir() => {
+                    processor.process_pair(
+                        &name_str,
+                        left_disp_root.clone(),
+                        left_disp_root.clone(),
+                        Some(&left_path),
+                        None,
+                    )?;
+                    NoIndexUsage::check_recursion_depth(0, &processor.budget)?;
+                    walk_no_index_dirs_fallback(
+                        None,
+                        Some(&right_child),
+                        &left_disp_root,
+                        &right_child_disp,
+                        "",
+                        1,
+                        &mut processor,
+                    )?;
+                }
+                Ok(_) => {
+                    processor.process_pair(
+                        &name_str,
+                        left_disp_root.clone(),
+                        right_child_disp,
+                        Some(&left_path),
+                        Some(&right_child),
+                    )?;
+                }
+                Err(error) => {
+                    return Err(CliError::fatal(format!(
+                        "cannot access '{}': {error}",
+                        right_child.display()
+                    ))
+                    .with_stable_code(StableErrorCode::IoReadFailed));
+                }
+            }
+        }
+        (false, false, true, false) => {
+            let file_name = right_path.file_name().ok_or_else(|| {
+                CliError::command_usage(format!(
+                    "cannot pair directory '{left_raw}' with '{right_raw}'"
+                ))
+                .with_stable_code(StableErrorCode::CliInvalidArguments)
+            })?;
+            let name_str = file_name.to_string_lossy();
+            let left_child = left_path.join(file_name);
+            let left_child_disp = join_no_index_display(&left_disp_root, &name_str);
+            match std::fs::symlink_metadata(&left_child) {
+                Ok(meta) if meta.is_dir() => {
+                    NoIndexUsage::check_recursion_depth(0, &processor.budget)?;
+                    walk_no_index_dirs_fallback(
+                        Some(&left_child),
+                        None,
+                        &left_child_disp,
+                        &right_disp_root,
+                        "",
+                        1,
+                        &mut processor,
+                    )?;
+                    processor.process_pair(
+                        &name_str,
+                        right_disp_root.clone(),
+                        right_disp_root.clone(),
+                        None,
+                        Some(&right_path),
+                    )?;
+                }
+                Ok(_) => {
+                    processor.process_pair(
+                        &name_str,
+                        left_child_disp,
+                        right_disp_root.clone(),
+                        Some(&left_child),
+                        Some(&right_path),
+                    )?;
+                }
+                Err(error) => {
+                    return Err(CliError::fatal(format!(
+                        "cannot access '{}': {error}",
+                        left_child.display()
+                    ))
+                    .with_stable_code(StableErrorCode::IoReadFailed));
+                }
+            }
+        }
+        (false, false, false, false) => {
+            processor.process_pair(
+                &right_disp_root,
+                left_disp_root.clone(),
+                right_disp_root.clone(),
+                Some(&left_path),
+                Some(&right_path),
+            )?;
+        }
+    }
+
+    let mut result = processor.result;
     if let Some(patterns) = orderfile_patterns.as_deref() {
         apply_orderfile(&mut result, patterns).map_err(CliError::from)?;
     }
     apply_rotate_or_skip(args, &mut result).map_err(CliError::from)?;
-    let mut local_args = args.clone();
-    local_args.exit_code = true;
-    render_diff_output(&local_args, &result, output)
+    if should_run_word_diff(args, &word_diff, output) {
+        let per_file_word_regexes =
+            resolve_word_diff_regexes_for_files(&result.files, None, &word_diff, in_repo).await?;
+        apply_word_diff(
+            args,
+            &word_diff,
+            &mut result,
+            output,
+            stdout_is_terminal,
+            &palette,
+            &per_file_word_regexes,
+        )?;
+    }
+    Ok((
+        result,
+        color_moved,
+        core_whitespace,
+        ws_error_highlight,
+        quote_path,
+        palette,
+    ))
 }
 
-/// Recursively pair entries of two `--no-index` roots. A file paired with a
-/// directory maps onto the directory's same-named child; a missing side yields
-/// an add/delete pair.
-fn collect_no_index_pairs(
-    left: Option<&Path>,
-    right: Option<&Path>,
-    rel: &Path,
-    pairs: &mut BTreeMap<String, (Option<PathBuf>, Option<PathBuf>)>,
-) -> CliResult<()> {
-    let left_meta = left.and_then(|path| std::fs::symlink_metadata(path).ok());
-    let right_meta = right.and_then(|path| std::fs::symlink_metadata(path).ok());
-    let left_dir = left_meta.as_ref().is_some_and(|meta| meta.is_dir());
-    let right_dir = right_meta.as_ref().is_some_and(|meta| meta.is_dir());
+#[cfg(unix)]
+enum NoIndexDirEntry<'a> {
+    Dir {
+        parent_fd: &'a NoIndexDirFd,
+        stat: libc::stat,
+        fs_path: PathBuf,
+    },
+    Leaf {
+        parent_fd: &'a NoIndexDirFd,
+        stat: libc::stat,
+        fs_path: PathBuf,
+    },
+}
 
-    if left_dir || right_dir {
-        // A plain file against a directory pairs with the directory child.
-        if !left_dir && left_meta.is_some() {
-            let name = left.and_then(Path::file_name).unwrap_or_default();
-            let label = no_index_label(rel, name);
-            let right_child = right.map(|path| path.join(name));
-            pairs.insert(label, (left.map(Path::to_path_buf), right_child));
-            return Ok(());
+#[cfg(unix)]
+fn classify_no_index_dir_entry<'a>(
+    dir: Option<(&'a NoIndexDirFd, &Path)>,
+    name: &std::ffi::OsStr,
+    c_name: &std::ffi::CStr,
+) -> CliResult<Option<NoIndexDirEntry<'a>>> {
+    let Some((dir_fd, dir_path)) = dir else {
+        return Ok(None);
+    };
+    let child_path = dir_path.join(name);
+    let Some(stat) = classify_no_index_optional_stat(dir_fd.fstatat_nofollow(c_name), &child_path)?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(if is_stat_dir(&stat) {
+        NoIndexDirEntry::Dir {
+            parent_fd: dir_fd,
+            stat,
+            fs_path: child_path,
         }
-        if !right_dir && right_meta.is_some() {
-            let name = right.and_then(Path::file_name).unwrap_or_default();
-            let label = no_index_label(rel, name);
-            let left_child = left.map(|path| path.join(name));
-            pairs.insert(label, (left_child, right.map(Path::to_path_buf)));
-            return Ok(());
+    } else {
+        NoIndexDirEntry::Leaf {
+            parent_fd: dir_fd,
+            stat,
+            fs_path: child_path,
         }
-        let mut names: std::collections::BTreeSet<std::ffi::OsString> =
-            std::collections::BTreeSet::new();
-        for side in [left_dir.then_some(left), right_dir.then_some(right)]
-            .into_iter()
-            .flatten()
-            .flatten()
-        {
-            let entries = std::fs::read_dir(side).map_err(|error| {
-                CliError::fatal(format!("cannot list '{}': {error}", side.display()))
-            })?;
-            for entry in entries {
-                let entry = entry.map_err(|error| {
-                    CliError::fatal(format!("cannot list '{}': {error}", side.display()))
-                })?;
-                names.insert(entry.file_name());
-            }
-        }
-        for name in names {
-            let child_rel = rel.join(&name);
-            let left_child = left.map(|path| path.join(&name));
-            let right_child = right.map(|path| path.join(&name));
-            collect_no_index_pairs(
-                left_child.as_deref(),
-                right_child.as_deref(),
-                &child_rel,
-                pairs,
-            )?;
-        }
-        return Ok(());
+    }))
+}
+
+#[cfg(unix)]
+fn open_no_index_subdir(
+    parent_fd: &NoIndexDirFd,
+    c_name: &std::ffi::CStr,
+    stat: &libc::stat,
+    fs_path: &Path,
+) -> CliResult<NoIndexDirFd> {
+    parent_fd
+        .open_subdir_nofollow(c_name, Some(stat_dev_ino(stat)))
+        .map_err(|error| {
+            CliError::fatal(format!("cannot list '{}': {error}", fs_path.display()))
+                .with_stable_code(StableErrorCode::IoReadFailed)
+        })
+}
+
+/// Recursively walk two pinned `--no-index` directories on Unix (`DIFF-41`,
+/// `DIFF-42`, `DIFF-43`, `DIFF-44`).
+///
+/// Every metadata lookup uses `fstatat(..., AT_SYMLINK_NOFOLLOW)` relative to
+/// the pinned parent directory descriptor, every subdirectory descent uses
+/// `openat(..., O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)` with `(st_dev, st_ino)`
+/// verification, non-`NotFound` metadata errors fail closed, and recursion
+/// depth / entry count / aggregate byte budgets are enforced before work.
+#[cfg(unix)]
+fn walk_no_index_dirs_unix(
+    left_dir: Option<(&NoIndexDirFd, &Path)>,
+    right_dir: Option<(&NoIndexDirFd, &Path)>,
+    left_disp_root: &str,
+    right_disp_root: &str,
+    rel: &str,
+    depth: usize,
+    processor: &mut NoIndexDiffProcessor<'_>,
+) -> CliResult<()> {
+    let mut names: std::collections::BTreeSet<std::ffi::OsString> =
+        std::collections::BTreeSet::new();
+    for (dir_fd, dir_path) in [left_dir, right_dir].into_iter().flatten() {
+        dir_fd.collect_entry_names(
+            &mut names,
+            &mut processor.usage,
+            &processor.budget,
+            dir_path,
+        )?;
     }
 
-    let name = right.or(left).and_then(Path::file_name);
-    let label = no_index_label(rel, name.unwrap_or_default());
-    pairs.insert(
-        label,
-        (left.map(Path::to_path_buf), right.map(Path::to_path_buf)),
-    );
+    for name in names {
+        let name_str = name.to_string_lossy();
+        let child_rel = if rel.is_empty() {
+            name_str.into_owned()
+        } else {
+            format!("{rel}/{name_str}")
+        };
+        let c_name = no_index_os_str_to_cstring(&name).map_err(|error| {
+            CliError::fatal(format!("cannot access '{child_rel}': {error}"))
+                .with_stable_code(StableErrorCode::IoReadFailed)
+        })?;
+        let left_entry = classify_no_index_dir_entry(left_dir, &name, &c_name)?;
+        let right_entry = classify_no_index_dir_entry(right_dir, &name, &c_name)?;
+
+        match (left_entry, right_entry) {
+            (
+                Some(NoIndexDirEntry::Leaf {
+                    parent_fd: left_fd,
+                    stat: l_stat,
+                    fs_path: l_path,
+                }),
+                Some(NoIndexDirEntry::Dir {
+                    parent_fd: right_fd,
+                    stat: r_stat,
+                    fs_path: r_path,
+                }),
+            ) => {
+                // File turned into a directory: emit the deleted file first, then
+                // recurse into the new directory (matches Git t4053:111).
+                let l_disp = join_no_index_display(left_disp_root, &child_rel);
+                processor.process_pair(
+                    &child_rel,
+                    l_disp.clone(),
+                    l_disp,
+                    Some(NoIndexPinnedLeaf {
+                        parent_fd: left_fd,
+                        leaf_name: &c_name,
+                        expected_stat: &l_stat,
+                        fs_path: &l_path,
+                    }),
+                    None,
+                )?;
+
+                NoIndexUsage::check_recursion_depth(depth, &processor.budget)?;
+                let right_sub = open_no_index_subdir(right_fd, &c_name, &r_stat, &r_path)?;
+                walk_no_index_dirs_unix(
+                    None,
+                    Some((&right_sub, &r_path)),
+                    left_disp_root,
+                    right_disp_root,
+                    &child_rel,
+                    depth + 1,
+                    processor,
+                )?;
+            }
+            (
+                Some(NoIndexDirEntry::Dir {
+                    parent_fd: left_fd,
+                    stat: l_stat,
+                    fs_path: l_path,
+                }),
+                Some(NoIndexDirEntry::Leaf {
+                    parent_fd: right_fd,
+                    stat: r_stat,
+                    fs_path: r_path,
+                }),
+            ) => {
+                // Directory turned into a file: recurse to delete old entries, then
+                // emit the added file.
+                NoIndexUsage::check_recursion_depth(depth, &processor.budget)?;
+                let left_sub = open_no_index_subdir(left_fd, &c_name, &l_stat, &l_path)?;
+                walk_no_index_dirs_unix(
+                    Some((&left_sub, &l_path)),
+                    None,
+                    left_disp_root,
+                    right_disp_root,
+                    &child_rel,
+                    depth + 1,
+                    processor,
+                )?;
+
+                let r_disp = join_no_index_display(right_disp_root, &child_rel);
+                processor.process_pair(
+                    &child_rel,
+                    r_disp.clone(),
+                    r_disp,
+                    None,
+                    Some(NoIndexPinnedLeaf {
+                        parent_fd: right_fd,
+                        leaf_name: &c_name,
+                        expected_stat: &r_stat,
+                        fs_path: &r_path,
+                    }),
+                )?;
+            }
+            (
+                Some(NoIndexDirEntry::Dir {
+                    parent_fd: left_fd,
+                    stat: l_stat,
+                    fs_path: l_path,
+                }),
+                Some(NoIndexDirEntry::Dir {
+                    parent_fd: right_fd,
+                    stat: r_stat,
+                    fs_path: r_path,
+                }),
+            ) => {
+                NoIndexUsage::check_recursion_depth(depth, &processor.budget)?;
+                let left_sub = open_no_index_subdir(left_fd, &c_name, &l_stat, &l_path)?;
+                let right_sub = open_no_index_subdir(right_fd, &c_name, &r_stat, &r_path)?;
+                walk_no_index_dirs_unix(
+                    Some((&left_sub, &l_path)),
+                    Some((&right_sub, &r_path)),
+                    left_disp_root,
+                    right_disp_root,
+                    &child_rel,
+                    depth + 1,
+                    processor,
+                )?;
+            }
+            (
+                Some(NoIndexDirEntry::Dir {
+                    parent_fd: left_fd,
+                    stat: l_stat,
+                    fs_path: l_path,
+                }),
+                None,
+            ) => {
+                NoIndexUsage::check_recursion_depth(depth, &processor.budget)?;
+                let left_sub = open_no_index_subdir(left_fd, &c_name, &l_stat, &l_path)?;
+                walk_no_index_dirs_unix(
+                    Some((&left_sub, &l_path)),
+                    None,
+                    left_disp_root,
+                    right_disp_root,
+                    &child_rel,
+                    depth + 1,
+                    processor,
+                )?;
+            }
+            (
+                None,
+                Some(NoIndexDirEntry::Dir {
+                    parent_fd: right_fd,
+                    stat: r_stat,
+                    fs_path: r_path,
+                }),
+            ) => {
+                NoIndexUsage::check_recursion_depth(depth, &processor.budget)?;
+                let right_sub = open_no_index_subdir(right_fd, &c_name, &r_stat, &r_path)?;
+                walk_no_index_dirs_unix(
+                    None,
+                    Some((&right_sub, &r_path)),
+                    left_disp_root,
+                    right_disp_root,
+                    &child_rel,
+                    depth + 1,
+                    processor,
+                )?;
+            }
+            (
+                Some(NoIndexDirEntry::Leaf {
+                    parent_fd: left_fd,
+                    stat: l_stat,
+                    fs_path: l_path,
+                }),
+                Some(NoIndexDirEntry::Leaf {
+                    parent_fd: right_fd,
+                    stat: r_stat,
+                    fs_path: r_path,
+                }),
+            ) => {
+                let l_disp = join_no_index_display(left_disp_root, &child_rel);
+                let r_disp = join_no_index_display(right_disp_root, &child_rel);
+                processor.process_pair(
+                    &child_rel,
+                    l_disp,
+                    r_disp,
+                    Some(NoIndexPinnedLeaf {
+                        parent_fd: left_fd,
+                        leaf_name: &c_name,
+                        expected_stat: &l_stat,
+                        fs_path: &l_path,
+                    }),
+                    Some(NoIndexPinnedLeaf {
+                        parent_fd: right_fd,
+                        leaf_name: &c_name,
+                        expected_stat: &r_stat,
+                        fs_path: &r_path,
+                    }),
+                )?;
+            }
+            (
+                Some(NoIndexDirEntry::Leaf {
+                    parent_fd: left_fd,
+                    stat: l_stat,
+                    fs_path: l_path,
+                }),
+                None,
+            ) => {
+                let l_disp = join_no_index_display(left_disp_root, &child_rel);
+                processor.process_pair(
+                    &child_rel,
+                    l_disp.clone(),
+                    l_disp,
+                    Some(NoIndexPinnedLeaf {
+                        parent_fd: left_fd,
+                        leaf_name: &c_name,
+                        expected_stat: &l_stat,
+                        fs_path: &l_path,
+                    }),
+                    None,
+                )?;
+            }
+            (
+                None,
+                Some(NoIndexDirEntry::Leaf {
+                    parent_fd: right_fd,
+                    stat: r_stat,
+                    fs_path: r_path,
+                }),
+            ) => {
+                let r_disp = join_no_index_display(right_disp_root, &child_rel);
+                processor.process_pair(
+                    &child_rel,
+                    r_disp.clone(),
+                    r_disp,
+                    None,
+                    Some(NoIndexPinnedLeaf {
+                        parent_fd: right_fd,
+                        leaf_name: &c_name,
+                        expected_stat: &r_stat,
+                        fs_path: &r_path,
+                    }),
+                )?;
+            }
+            (None, None) => {}
+        }
+    }
     Ok(())
 }
 
-fn no_index_label(rel: &Path, name: &std::ffi::OsStr) -> String {
-    let joined = if rel.as_os_str().is_empty() {
-        PathBuf::from(name)
-    } else {
-        rel.join(name)
-    };
-    joined.to_string_lossy().replace('\\', "/")
+/// Non-Unix fallback recursive directory walker for `--no-index` comparisons.
+#[cfg(not(unix))]
+fn walk_no_index_dirs_fallback(
+    left_dir: Option<&Path>,
+    right_dir: Option<&Path>,
+    left_disp_root: &str,
+    right_disp_root: &str,
+    rel: &str,
+    depth: usize,
+    processor: &mut NoIndexDiffProcessor<'_>,
+) -> CliResult<()> {
+    let mut names: std::collections::BTreeSet<std::ffi::OsString> =
+        std::collections::BTreeSet::new();
+    for dir in [left_dir, right_dir].into_iter().flatten() {
+        let entries = std::fs::read_dir(dir).map_err(|error| {
+            CliError::fatal(format!("cannot list '{}': {error}", dir.display()))
+                .with_stable_code(StableErrorCode::IoReadFailed)
+        })?;
+        for entry in entries {
+            let entry = entry.map_err(|error| {
+                CliError::fatal(format!("cannot list '{}': {error}", dir.display()))
+                    .with_stable_code(StableErrorCode::IoReadFailed)
+            })?;
+            let os_name = entry.file_name();
+            if !names.contains(&os_name) {
+                processor.usage.charge_entry(&processor.budget)?;
+                names.insert(os_name);
+            }
+        }
+    }
+
+    for name in names {
+        let name_str = name.to_string_lossy();
+        let child_rel = if rel.is_empty() {
+            name_str.into_owned()
+        } else {
+            format!("{rel}/{name_str}")
+        };
+        let left_child = left_dir.map(|dir| dir.join(&name));
+        let right_child = right_dir.map(|dir| dir.join(&name));
+        let left_meta = match left_child.as_deref() {
+            Some(path) => classify_no_index_optional_stat(std::fs::symlink_metadata(path), path)?,
+            None => None,
+        };
+        let right_meta = match right_child.as_deref() {
+            Some(path) => classify_no_index_optional_stat(std::fs::symlink_metadata(path), path)?,
+            None => None,
+        };
+        let l_exists = left_meta.is_some();
+        let r_exists = right_meta.is_some();
+        let l_is_dir = left_meta.as_ref().is_some_and(|meta| meta.is_dir());
+        let r_is_dir = right_meta.as_ref().is_some_and(|meta| meta.is_dir());
+
+        if l_exists && !l_is_dir && r_is_dir {
+            let l_disp = join_no_index_display(left_disp_root, &child_rel);
+            processor.process_pair(
+                &child_rel,
+                l_disp.clone(),
+                l_disp,
+                left_child.as_deref(),
+                None,
+            )?;
+            NoIndexUsage::check_recursion_depth(depth, &processor.budget)?;
+            walk_no_index_dirs_fallback(
+                None,
+                right_child.as_deref(),
+                left_disp_root,
+                right_disp_root,
+                &child_rel,
+                depth + 1,
+                processor,
+            )?;
+        } else if l_is_dir && r_exists && !r_is_dir {
+            NoIndexUsage::check_recursion_depth(depth, &processor.budget)?;
+            walk_no_index_dirs_fallback(
+                left_child.as_deref(),
+                None,
+                left_disp_root,
+                right_disp_root,
+                &child_rel,
+                depth + 1,
+                processor,
+            )?;
+            let r_disp = join_no_index_display(right_disp_root, &child_rel);
+            processor.process_pair(
+                &child_rel,
+                r_disp.clone(),
+                r_disp,
+                None,
+                right_child.as_deref(),
+            )?;
+        } else if l_is_dir || r_is_dir {
+            NoIndexUsage::check_recursion_depth(depth, &processor.budget)?;
+            walk_no_index_dirs_fallback(
+                l_is_dir.then_some(left_child.as_deref()).flatten(),
+                r_is_dir.then_some(right_child.as_deref()).flatten(),
+                left_disp_root,
+                right_disp_root,
+                &child_rel,
+                depth + 1,
+                processor,
+            )?;
+        } else if l_exists || r_exists {
+            let l_fs = l_exists.then_some(left_child.as_deref()).flatten();
+            let r_fs = r_exists.then_some(right_child.as_deref()).flatten();
+            let l_disp = join_no_index_display(left_disp_root, &child_rel);
+            let r_disp = join_no_index_display(right_disp_root, &child_rel);
+            let (left_display, right_display) = match (l_exists, r_exists) {
+                (true, false) => (l_disp.clone(), l_disp),
+                (false, true) => (r_disp.clone(), r_disp),
+                _ => (l_disp, r_disp),
+            };
+            processor.process_pair(&child_rel, left_display, right_display, l_fs, r_fs)?;
+        }
+    }
+    Ok(())
 }
 
 /// Run the diff pipeline for an in-process service caller and return the
@@ -1386,10 +3910,10 @@ pub(crate) async fn run_diff_for_service(mut args: DiffArgs) -> Result<DiffOutpu
         return Err(DiffError::NotInRepo);
     }
     resolve_positional_revisions(&mut args).await?;
-    let diff_algorithm = resolve_diff_algorithm(&args)?;
     let pickaxe = parse_diff_pickaxe(&args)?;
     let ignore_regexes = parse_ignore_matching_lines(&args.ignore_matching_lines)?;
     let config = resolve_diff_config(&args).await?;
+    let diff_algorithm = resolve_diff_algorithm_with_config(&args, true).await?;
     // A quiet, non-paged, machine-mode config: `run_diff` uses it only for
     // progress/hook I/O decisions, and every one of those must stay silent for
     // a service caller.
@@ -1417,7 +3941,7 @@ pub(crate) async fn run_diff_for_service(mut args: DiffArgs) -> Result<DiffOutpu
         // Service callers (format-patch) need the same `--relative` strip as
         // the CLI before prefix rendering.
         apply_relative_filter(&args, &mut result);
-        apply_diff_prefixes(&mut result, &config.prefixes);
+        apply_diff_prefixes_with_quote(&mut result, &config.prefixes, config.quote_path);
     }
     // Same read-only sparse-view scoping as the CLI: only the pure-browsing
     // working-tree diff is filtered, never `--staged` or rev-vs-rev.
@@ -1475,11 +3999,12 @@ async fn run_diff_for_service_bounded_inner(
     if snapshot.is_none() && index_snapshot.is_none() {
         resolve_positional_revisions(&mut args).await?;
     }
-    let diff_algorithm = resolve_diff_algorithm(&args)?;
     let mut config = resolve_diff_config(&args).await?;
+    let diff_algorithm = resolve_diff_algorithm_with_config(&args, true).await?;
     // MC-31: bounded MCP diff always disables rename detection regardless of
     // `diff.renames` so there is no unbounded rename post-pass.
     config.rename_threshold = None;
+    config.copy_mode = options::CopyDetectMode::None;
     let bounded = compare::BoundedDiffOptions {
         max_file_bytes: compare::MCP_DIFF_MAX_FILE_BYTES,
         max_file_lines: compare::MCP_DIFF_MAX_FILE_LINES,
@@ -1491,7 +4016,7 @@ async fn run_diff_for_service_bounded_inner(
     };
     let mut result = compare::run_diff_bounded(&args, &config, &diff_algorithm, bounded).await?;
     apply_relative_filter(&args, &mut result);
-    apply_diff_prefixes(&mut result, &config.prefixes);
+    apply_diff_prefixes_with_quote(&mut result, &config.prefixes, config.quote_path);
     if !args.staged && args.new.is_none() && args.combined_revisions.is_empty() {
         apply_sparse_view_filter(&mut result).await;
     }
@@ -1508,14 +4033,23 @@ pub(crate) async fn run_diff_for_service_word_diff(
     if util::require_repo().is_err() {
         return Err(DiffError::NotInRepo.into());
     }
+    crate::utils::attributes::resolve_and_cache_effective_attr_source()
+        .await
+        .map_err(|msg| {
+            CliError::fatal(msg)
+                .with_stable_code(StableErrorCode::CliInvalidTarget)
+                .with_exit_code(128)
+        })?;
     resolve_positional_revisions(&mut args)
         .await
         .map_err(CliError::from)?;
-    let diff_algorithm = resolve_diff_algorithm(&args)?;
     let pickaxe = parse_diff_pickaxe(&args)?;
     let ignore_regexes = parse_ignore_matching_lines(&args.ignore_matching_lines)?;
     let word_diff = resolve_word_diff_options(&args)?;
     let config = resolve_diff_config(&args).await.map_err(CliError::from)?;
+    let diff_algorithm = resolve_diff_algorithm_with_config(&args, true)
+        .await
+        .map_err(CliError::from)?;
     // `quiet` stays false: `apply_word_diff` skips the rewrite for a quiet
     // service caller, which would silently drop `--word-diff` from the patch.
     let output = OutputConfig {
@@ -1544,10 +4078,25 @@ pub(crate) async fn run_diff_for_service_word_diff(
     .await
     .map_err(CliError::from)?;
     if !result.external_diff_applied {
-        if word_diff.mode.is_some() {
-            apply_word_diff(&args, &word_diff, &mut result, &output, false)?;
+        apply_diff_prefixes_with_quote(&mut result, &config.prefixes, config.quote_path);
+        if should_run_word_diff(&args, &word_diff, &output) {
+            let palette = if color_enabled {
+                options::load_diff_color_palette().await
+            } else {
+                options::DiffColorPalette::default()
+            };
+            let per_file_word_regexes =
+                resolve_word_diff_regexes_for_files(&result.files, None, &word_diff, true).await?;
+            apply_word_diff(
+                &args,
+                &word_diff,
+                &mut result,
+                &output,
+                false,
+                &palette,
+                &per_file_word_regexes,
+            )?;
         }
-        apply_diff_prefixes(&mut result, &config.prefixes);
     }
     Ok(result)
 }
@@ -1644,105 +4193,124 @@ fn refresh_diff_totals(result: &mut DiffOutput) {
     result.total_deletions = result.files.iter().map(|file| file.deletions).sum();
 }
 
+#[cfg(test)]
 fn apply_diff_prefixes(result: &mut DiffOutput, prefixes: &DiffPrefixes) {
-    if prefixes.source == "a/" && prefixes.destination == "b/" {
+    apply_diff_prefixes_with_quote(result, prefixes, true);
+}
+
+fn replace_header_record(header: &mut String, from: &str, to: &str) {
+    if from == to || from.is_empty() {
         return;
     }
+    let mut search_start = 0usize;
+    while let Some(rel) = header[search_start..].find(from) {
+        let start = search_start + rel;
+        let end = start + from.len();
+        let before_ok = start == 0 || header.as_bytes()[start - 1] == b'\n';
+        let after_ok = end == header.len() || matches!(header.as_bytes()[end], b'\n' | b'\r');
+        if before_ok && after_ok {
+            header.replace_range(start..end, to);
+            search_start = start + to.len();
+        } else {
+            search_start = start + 1;
+            while search_start < header.len() && !header.is_char_boundary(search_start) {
+                search_start += 1;
+            }
+        }
+    }
+}
+
+fn apply_diff_prefixes_with_quote(
+    result: &mut DiffOutput,
+    prefixes: &DiffPrefixes,
+    quote_path: bool,
+) {
+    let default_prefixes = prefixes.source == "a/" && prefixes.destination == "b/";
     for file in &mut result.files {
         let old_path = file.rename_from.as_deref().unwrap_or(&file.path);
+        let q_old = quote_c_style_path(old_path, quote_path);
+        let q_new = quote_c_style_path(&file.path, quote_path);
+        let q_old_prefixed = quote_c_style_prefixed_path(&prefixes.source, old_path, quote_path);
+        let q_new_prefixed =
+            quote_c_style_prefixed_path(&prefixes.destination, &file.path, quote_path);
+        if default_prefixes && q_old == old_path && q_new == file.path {
+            continue;
+        }
         let mut replacements = vec![
             (
                 format!("diff --git a/{old_path} b/{}", file.path),
-                format!(
-                    "diff --git {}{old_path} {}{}",
-                    prefixes.source, prefixes.destination, file.path
-                ),
+                format!("diff --git {q_old_prefixed} {q_new_prefixed}"),
             ),
             (
-                format!("--- a/{old_path}"),
-                format!("--- {}{old_path}", prefixes.source),
+                format!("rename from {old_path}"),
+                format!("rename from {q_old}"),
             ),
+            (
+                format!("rename to {}", file.path),
+                format!("rename to {q_new}"),
+            ),
+            (
+                format!("copy from {old_path}"),
+                format!("copy from {q_old}"),
+            ),
+            (format!("copy to {}", file.path), format!("copy to {q_new}")),
+            (format!("--- a/{old_path}"), format!("--- {q_old_prefixed}")),
             (
                 format!("+++ b/{}", file.path),
-                format!("+++ {}{}", prefixes.destination, file.path),
+                format!("+++ {q_new_prefixed}"),
             ),
             (
                 format!("Binary files a/{old_path} and b/{} differ", file.path),
-                format!(
-                    "Binary files {}{old_path} and {}{} differ",
-                    prefixes.source, prefixes.destination, file.path
-                ),
+                format!("Binary files {q_old_prefixed} and {q_new_prefixed} differ"),
             ),
             (
                 format!("Binary files /dev/null and b/{} differ", file.path),
-                format!(
-                    "Binary files /dev/null and {}{} differ",
-                    prefixes.destination, file.path
-                ),
+                format!("Binary files /dev/null and {q_new_prefixed} differ"),
             ),
             (
                 format!("Binary files a/{old_path} and /dev/null differ"),
-                format!(
-                    "Binary files {}{old_path} and /dev/null differ",
-                    prefixes.source
-                ),
+                format!("Binary files {q_old_prefixed} and /dev/null differ"),
             ),
         ];
         if file.is_unmerged() {
             replacements.push((
                 format!(
                     "--- {}",
-                    quote_unmerged_prefixed_path("a/", Path::new(old_path))
+                    quote_unmerged_prefixed_path("a/", Path::new(old_path), quote_path)
                 ),
                 format!(
                     "--- {}",
-                    quote_unmerged_prefixed_path(&prefixes.source, Path::new(old_path))
+                    quote_c_style_prefixed_path(&prefixes.source, old_path, quote_path)
                 ),
             ));
             replacements.push((
                 format!(
                     "+++ {}",
-                    quote_unmerged_prefixed_path("b/", Path::new(&file.path))
+                    quote_unmerged_prefixed_path("b/", Path::new(&file.path), quote_path)
                 ),
                 format!(
                     "+++ {}",
-                    quote_unmerged_prefixed_path(&prefixes.destination, Path::new(&file.path))
+                    quote_c_style_prefixed_path(&prefixes.destination, &file.path, quote_path)
                 ),
             ));
         }
-        let mut before_hunk = true;
-        let mut rewritten = String::with_capacity(file.raw_diff.len());
-        for segment in file.raw_diff.split_inclusive('\n') {
-            let (line, ending) = split_diff_line_ending(segment);
-            if line.starts_with("@@") {
-                before_hunk = false;
-            }
-            if before_hunk {
-                rewritten.push_str(&apply_diff_prefixes_to_line(line, &replacements));
-                rewritten.push_str(ending);
-            } else {
-                rewritten.push_str(segment);
-            }
+        // Separate the header section from hunk bodies. Using `replace_header_record`
+        // handles paths with embedded `\n` cleanly (a line-by-line split would tear
+        // `diff --git a/foo\nbar b/foo\nbar` across two lines).
+        let (header_end, body) = if file.raw_diff.starts_with("@@") {
+            (0, file.raw_diff.as_str())
+        } else if let Some(pos) = file.raw_diff.find("\n@@") {
+            (pos + 1, &file.raw_diff[pos + 1..])
+        } else {
+            (file.raw_diff.len(), "")
+        };
+        let mut header = file.raw_diff[..header_end].to_string();
+        for (from, to) in &replacements {
+            replace_header_record(&mut header, from, to);
         }
-        file.raw_diff = rewritten;
+        header.push_str(body);
+        file.raw_diff = header;
     }
-}
-
-fn split_diff_line_ending(segment: &str) -> (&str, &str) {
-    let Some(without_lf) = segment.strip_suffix('\n') else {
-        return (segment, "");
-    };
-    match without_lf.strip_suffix('\r') {
-        Some(line) => (line, "\r\n"),
-        None => (without_lf, "\n"),
-    }
-}
-
-fn apply_diff_prefixes_to_line(line: &str, replacements: &[(String, String)]) -> String {
-    replacements
-        .iter()
-        .find_map(|(from, to)| (line == from).then(|| to.clone()))
-        .unwrap_or_else(|| line.to_string())
 }
 
 /// Word-diff rendering mode (`--word-diff=<MODE>`), excluding `none` (which
@@ -1775,6 +4343,76 @@ fn resolve_word_diff_mode(value: &str) -> CliResult<Option<WordDiffMode>> {
         ))
         .with_stable_code(StableErrorCode::CliInvalidArguments)),
     }
+}
+
+/// Validate `--word-diff` / `--word-diff-regex` / `--color-words` arguments
+/// without requiring a full `DiffArgs` struct (shared by `log`).
+pub(crate) fn validate_word_diff_args(
+    word_diff: Option<&str>,
+    word_diff_regex: Option<&str>,
+    color_words: Option<&str>,
+) -> CliResult<()> {
+    let _ = resolve_word_diff_parts(word_diff, word_diff_regex, color_words)?;
+    Ok(())
+}
+
+/// Transform a unified patch string (such as a `-L`-sliced patch in `log`)
+/// using the shared `--word-diff` / `--word-diff-regex` / `--color-words`
+/// pipeline.
+pub(crate) fn word_diff_transform_patch(
+    patch: &str,
+    word_diff: Option<&str>,
+    word_diff_regex: Option<&str>,
+    color_words: Option<&str>,
+    color_enabled: bool,
+) -> CliResult<String> {
+    let resolved = resolve_word_diff_parts(word_diff, word_diff_regex, color_words)?;
+    let Some(mode) = resolved.mode else {
+        return Ok(patch.to_string());
+    };
+    let palette = options::DiffColorPalette::default();
+    Ok(word_diff_transform_with_palette(
+        patch,
+        mode,
+        color_enabled,
+        &palette,
+        resolved.regex.as_ref(),
+    ))
+}
+
+fn resolve_word_diff_parts(
+    word_diff: Option<&str>,
+    word_diff_regex: Option<&str>,
+    color_words: Option<&str>,
+) -> CliResult<ResolvedWordDiff> {
+    let explicit_mode = match word_diff {
+        Some(value) => Some(resolve_word_diff_mode(value)?),
+        None => None,
+    };
+    let mode = if color_words.is_some() {
+        Some(WordDiffMode::Color)
+    } else {
+        match explicit_mode {
+            Some(mode) => mode,
+            None if word_diff_regex.is_some() => Some(WordDiffMode::Plain),
+            None => None,
+        }
+    };
+    let regex_source = word_diff_regex.or_else(|| color_words.filter(|s| !s.is_empty()));
+    let regex = regex_source
+        .map(|pattern| {
+            regex::Regex::new(pattern).map_err(|error| {
+                CliError::command_usage(format!("invalid --word-diff-regex '{pattern}': {error}"))
+                    .with_stable_code(StableErrorCode::CliInvalidArguments)
+                    .with_hint("use a valid Rust regular expression for word matching")
+            })
+        })
+        .transpose()?;
+    Ok(ResolvedWordDiff {
+        mode,
+        regex,
+        force_auto_color: mode == Some(WordDiffMode::Color),
+    })
 }
 
 fn resolve_word_diff_options(args: &DiffArgs) -> CliResult<ResolvedWordDiff> {
@@ -1812,8 +4450,134 @@ fn resolve_word_diff_options(args: &DiffArgs) -> CliResult<ResolvedWordDiff> {
     Ok(ResolvedWordDiff {
         mode,
         regex,
-        force_auto_color: args.color_words.is_some(),
+        force_auto_color: mode == Some(WordDiffMode::Color),
     })
+}
+
+fn should_run_word_diff(
+    args: &DiffArgs,
+    resolved: &ResolvedWordDiff,
+    output: &OutputConfig,
+) -> bool {
+    resolved.mode.is_some()
+        && !(args.check
+            || args.name_only
+            || args.name_status
+            || args.numstat
+            || stat_output_requested(args)
+            || args.shortstat
+            || args.summary
+            || args.dirstat.is_some()
+            || args.raw
+            || args.no_patch
+            || output.is_json()
+            || (output.quiet && args.output.is_none()))
+}
+
+fn word_diff_should_colorize(
+    resolved: &ResolvedWordDiff,
+    output: &OutputConfig,
+    stdout_is_terminal: bool,
+) -> bool {
+    resolved.mode.is_some()
+        && match output.color {
+            ColorChoice::Always => true,
+            ColorChoice::Never => false,
+            ColorChoice::Auto => resolved.force_auto_color || stdout_is_terminal,
+        }
+}
+
+/// Resolve per-file `wordRegex` patterns for `files` following Git's exact
+/// precedence: CLI `--word-diff-regex` / `--color-words=<pat>` > `.gitattributes`
+/// `diff.<driver>.wordRegex` > `diff.wordRegex` config > default whitespace.
+/// Scoped per file so one file's driver regex never leaks to subsequent files.
+async fn resolve_word_diff_regexes_for_files(
+    files: &[DiffFileStat],
+    relative_strip: Option<&str>,
+    resolved: &ResolvedWordDiff,
+    in_repo: bool,
+) -> CliResult<Vec<Option<regex::Regex>>> {
+    if resolved.regex.is_some() || files.is_empty() {
+        return Ok(vec![None; files.len()]);
+    }
+    let config_target = if in_repo {
+        crate::internal::config::LocalIdentityTarget::CurrentRepo
+    } else {
+        crate::internal::config::LocalIdentityTarget::None
+    };
+    let read_config_pattern = |key: String| async move {
+        match crate::internal::config::read_cascaded_config_value_strict(config_target, &key).await
+        {
+            Ok(Some(value)) if !value.is_empty() => Ok(Some(value)),
+            Ok(_) => Ok(None),
+            Err(error) => Err(
+                CliError::fatal(format!("failed to read config '{key}': {error}"))
+                    .with_stable_code(StableErrorCode::IoReadFailed),
+            ),
+        }
+    };
+    let compile_config_regex = |source_key: &str, pattern: &str| -> CliResult<regex::Regex> {
+        regex::Regex::new(pattern).map_err(|error| {
+            CliError::fatal(format!("invalid {source_key} '{pattern}': {error}"))
+                .with_stable_code(StableErrorCode::CliInvalidArguments)
+                .with_exit_code(128)
+        })
+    };
+
+    let global_word_pattern = read_config_pattern("diff.wordRegex".to_string()).await?;
+    let mut compiled_global: Option<regex::Regex> = None;
+    let mut driver_patterns: HashMap<String, Option<regex::Regex>> = HashMap::new();
+    let mut per_file = Vec::with_capacity(files.len());
+
+    for file in files {
+        let mut selected: Option<regex::Regex> = None;
+        if in_repo {
+            let mut candidates: Vec<PathBuf> = Vec::new();
+            if let Some(old_no_index) = file.no_index_old_path.as_deref() {
+                candidates.push(PathBuf::from(old_no_index));
+            }
+            if let Some(from) = file.rename_from.as_deref() {
+                let full_from = match relative_strip {
+                    Some(strip) => format!("{strip}{from}"),
+                    None => from.to_string(),
+                };
+                candidates.push(PathBuf::from(full_from));
+            }
+            let full_new = match relative_strip {
+                Some(strip) => format!("{strip}{}", file.path),
+                None => file.path.clone(),
+            };
+            candidates.push(PathBuf::from(full_new));
+
+            let driver = candidates
+                .iter()
+                .find_map(|candidate| crate::utils::attributes::diff_driver_for_path(candidate));
+            if let Some(driver) = driver {
+                if !driver_patterns.contains_key(&driver) {
+                    let key = format!("diff.{driver}.wordRegex");
+                    let compiled = match read_config_pattern(key.clone()).await? {
+                        Some(pattern) => Some(compile_config_regex(&key, &pattern)?),
+                        None => None,
+                    };
+                    driver_patterns.insert(driver.clone(), compiled);
+                }
+                if let Some(Some(regex)) = driver_patterns.get(&driver) {
+                    selected = Some(regex.clone());
+                }
+            }
+        }
+        if selected.is_none()
+            && let Some(pattern) = global_word_pattern.as_deref()
+        {
+            if compiled_global.is_none() {
+                compiled_global = Some(compile_config_regex("diff.wordRegex", pattern)?);
+            }
+            selected = compiled_global.clone();
+        }
+        per_file.push(selected);
+    }
+
+    Ok(per_file)
 }
 
 /// Apply `--word-diff`: rewrite each file's unified diff body into word-diff
@@ -1825,82 +4589,98 @@ fn apply_word_diff(
     result: &mut DiffOutput,
     output: &OutputConfig,
     stdout_is_terminal: bool,
+    palette: &options::DiffColorPalette,
+    per_file_regexes: &[Option<regex::Regex>],
 ) -> CliResult<()> {
     let Some(mode) = resolved.mode else {
         return Ok(());
     };
-    // Word-diff only rewrites the textual patch body. Summary/check/JSON paths
-    // read `raw_diff` (or the per-file stats) differently — e.g. `--check`
-    // scans `raw_diff` for added-line whitespace errors — so leave it untouched
-    // for them (matching Git, where those modes ignore `--word-diff`). A
-    // status-only `--quiet` with no `--output` emits no patch, so skip the
-    // (potentially large) transform; `--quiet --output <file>` still writes the
-    // file and so must run it.
-    if args.check
-        || args.name_only
-        || args.name_status
-        || args.numstat
-        || stat_output_requested(args)
-        || args.shortstat
-        || args.summary
-        || args.dirstat.is_some()
-        || args.raw
-        || args.no_patch
-        || output.is_json()
-        || (output.quiet && args.output.is_none())
-    {
+    if !should_run_word_diff(args, resolved, output) {
         return Ok(());
     }
-    // `plain` must stay bracketed even on a terminal or under `--color=always`.
-    // `--word-diff=color` follows the global color policy, while the dedicated
-    // `--color-words` shorthand enables color under `auto` even when redirected
-    // (matching Git's shorthand); an explicit global `--color=never` still wins.
-    let color = mode == WordDiffMode::Color
-        && match output.color {
-            ColorChoice::Always => true,
-            ColorChoice::Never => false,
-            ColorChoice::Auto => resolved.force_auto_color || stdout_is_terminal,
-        };
-    for file in &mut result.files {
-        file.raw_diff = word_diff_transform(&file.raw_diff, mode, color, resolved.regex.as_ref());
+    let color = word_diff_should_colorize(resolved, output, stdout_is_terminal);
+    for (idx, file) in result.files.iter_mut().enumerate() {
+        let effective_regex = resolved
+            .regex
+            .as_ref()
+            .or_else(|| per_file_regexes.get(idx).and_then(Option::as_ref));
+        file.raw_diff =
+            word_diff_transform_with_palette(&file.raw_diff, mode, color, palette, effective_regex);
     }
     Ok(())
 }
 
 /// Rewrite one file's unified diff text into the chosen word-diff mode. Header
-/// lines (`diff --git`, `index`, `---`, `+++`, `@@`) are preserved; each hunk's
-/// body is reconstructed into its old side (context + removed lines) and new
-/// side (context + added lines), word-diffed, and re-rendered.
-fn word_diff_transform(
+/// lines (`diff --git`, `index`, `---`, `+++`, `@@`) are preserved (and colored
+/// when `color` is enabled); each contiguous `-`/`+` run within a hunk is
+/// word-diffed while unchanged context lines flush through verbatim.
+fn word_diff_transform_with_palette(
     raw_diff: &str,
     mode: WordDiffMode,
     color: bool,
+    palette: &options::DiffColorPalette,
     regex: Option<&regex::Regex>,
 ) -> String {
     let lines: Vec<&str> = raw_diff.lines().collect();
     let mut out = String::new();
     let mut i = 0;
+    let flush_change_run =
+        |out: &mut String, old_lines: &mut Vec<&str>, new_lines: &mut Vec<&str>| {
+            if old_lines.is_empty() && new_lines.is_empty() {
+                return;
+            }
+            let with_trailing = |lines: &[&str]| -> String {
+                if lines.is_empty() {
+                    String::new()
+                } else {
+                    format!("{}\n", lines.join("\n"))
+                }
+            };
+            let old_side = with_trailing(old_lines);
+            let new_side = with_trailing(new_lines);
+            out.push_str(&render_word_diff_with_palette(
+                &old_side, &new_side, mode, color, palette, regex,
+            ));
+            old_lines.clear();
+            new_lines.clear();
+        };
     while i < lines.len() {
         let line = lines[i];
         if !line.starts_with("@@") {
-            out.push_str(line);
+            if color {
+                out.push_str(&format_word_diff_meta_line(line, palette));
+            } else {
+                out.push_str(line);
+            }
             out.push('\n');
             i += 1;
             continue;
         }
-        // Hunk header: keep it, then collect the body up to the next hunk/EOF.
-        out.push_str(line);
+        // Hunk header: keep it (coloring frag + optional funcname when `color`).
+        if color {
+            out.push_str(&format_word_diff_frag_line(line, palette));
+        } else {
+            out.push_str(line);
+        }
         out.push('\n');
         i += 1;
         let mut old_lines: Vec<&str> = Vec::new();
         let mut new_lines: Vec<&str> = Vec::new();
-        while i < lines.len() && !lines[i].starts_with("@@") {
+        while i < lines.len()
+            && !lines[i].starts_with("@@")
+            && !lines[i].starts_with("diff --git")
+            && !lines[i].starts_with("diff --cc")
+        {
             let body = lines[i];
             match body.as_bytes().first() {
                 Some(b' ') => {
-                    let content = &body[1..];
-                    old_lines.push(content);
-                    new_lines.push(content);
+                    flush_change_run(&mut out, &mut old_lines, &mut new_lines);
+                    out.push_str(&format_word_diff_context_line(
+                        &body[1..],
+                        mode,
+                        color,
+                        palette,
+                    ));
                 }
                 Some(b'-') => old_lines.push(&body[1..]),
                 Some(b'+') => new_lines.push(&body[1..]),
@@ -1910,19 +4690,7 @@ fn word_diff_transform(
             }
             i += 1;
         }
-        // Append the trailing newline that each hunk line carried in the source
-        // (the common case — files ending in a newline), so the final line break
-        // is word-diffed too (e.g. porcelain's closing `~`).
-        let with_trailing = |lines: &[&str]| -> String {
-            if lines.is_empty() {
-                String::new()
-            } else {
-                format!("{}\n", lines.join("\n"))
-            }
-        };
-        let old_side = with_trailing(&old_lines);
-        let new_side = with_trailing(&new_lines);
-        out.push_str(&render_word_diff(&old_side, &new_side, mode, color, regex));
+        flush_change_run(&mut out, &mut old_lines, &mut new_lines);
     }
     out
 }
@@ -1993,6 +4761,7 @@ fn normalize_word_changes(changes: Vec<(ChangeTag, &str)>) -> Vec<(ChangeTag, &s
             i += 1;
         }
         let run = &changes[start..i];
+        let continued_from_newline = start > 0 && changes[start - 1] == (run_tag, "\n");
         let first_word = run.iter().position(|(_, t)| !is_delimiter_whitespace(t));
         let keep_boundary = run_tag == ChangeTag::Insert;
         match first_word {
@@ -2012,10 +4781,19 @@ fn normalize_word_changes(changes: Vec<(ChangeTag, &str)>) -> Vec<(ChangeTag, &s
                     .iter()
                     .rposition(|(_, t)| !is_delimiter_whitespace(t))
                     .expect("INVARIANT: run contains a non-whitespace token (first_word matched)");
+                let effective_first = if keep_boundary && continued_from_newline {
+                    0
+                } else {
+                    first
+                };
                 if keep_boundary {
-                    out.extend(run[..first].iter().map(|&(_, t)| (ChangeTag::Equal, t)));
+                    out.extend(
+                        run[..effective_first]
+                            .iter()
+                            .map(|&(_, t)| (ChangeTag::Equal, t)),
+                    );
                 }
-                out.extend_from_slice(&run[first..=last]);
+                out.extend_from_slice(&run[effective_first..=last]);
                 if keep_boundary {
                     out.extend(run[last + 1..].iter().map(|&(_, t)| (ChangeTag::Equal, t)));
                 }
@@ -2165,9 +4943,18 @@ fn regex_word_changes(old: &str, new: &str, regex: &regex::Regex) -> Vec<(Change
     // an all-delete input would otherwise turn delimiter placement into O(n²).
     let mut next_new_indices = vec![None; indexed.len()];
     let mut next_new_index = None;
+    // Also track whether any non-newline inserted word follows each position:
+    // trailing non-word punctuation/lines after the final inserted word stay
+    // `Equal` (matching Git's `diff_words_flush`, e.g. `{+return a + b+};\n}\n`).
+    let mut has_later_inserted_word = vec![false; indexed.len()];
+    let mut seen_inserted_word = false;
     for position in (0..indexed.len()).rev() {
-        if indexed[position].new_index.is_some() {
-            next_new_index = indexed[position].new_index;
+        has_later_inserted_word[position] = seen_inserted_word;
+        if let Some(new_idx) = indexed[position].new_index {
+            next_new_index = Some(new_idx);
+            if indexed[position].tag == ChangeTag::Insert && !new_tokens[new_idx].newline {
+                seen_inserted_word = true;
+            }
         }
         next_new_indices[position] = next_new_index;
     }
@@ -2226,7 +5013,9 @@ fn regex_word_changes(old: &str, new: &str, regex: &regex::Regex) -> Vec<(Change
                 let new_token = new_tokens[change
                     .new_index
                     .expect("INVARIANT: insert word change has a new index")];
-                let gap_tag = if new_full_change[new_token.line] {
+                let gap_tag = if new_full_change[new_token.line]
+                    && (!new_token.newline || has_later_inserted_word[position])
+                {
                     ChangeTag::Insert
                 } else {
                     ChangeTag::Equal
@@ -2365,6 +5154,7 @@ fn has_pathspec_syntax(tok: &str) -> bool {
 fn validate_combined_diff_args(args: &DiffArgs) -> CliResult<()> {
     let has_multi_revs = args.combined_revisions.len() >= 3;
     let raw_only = args.raw
+        && !args.patch
         && !args.patch_with_raw
         && !args.plumbing_raw_with_patch
         && !stat_output_requested(args)
@@ -2378,6 +5168,7 @@ fn validate_combined_diff_args(args: &DiffArgs) -> CliResult<()> {
         && args.dirstat.is_none()
         && !args.check;
     let name_only = args.name_only
+        && !args.patch
         && !args.raw
         && !args.patch_with_raw
         && !args.plumbing_raw_with_patch
@@ -2565,9 +5356,46 @@ enum DiffAlgorithmEvent {
 /// Git retains anchors across named/Myers/Histogram selectors, clears them only
 /// for the `--patience` shorthand, and reactivates the retained set if a later
 /// `--anchored` selects patience again.
+fn find_diff_subcommand_index(argv: &[String]) -> Option<usize> {
+    let mut idx = 1usize;
+    while idx < argv.len() {
+        let arg = argv[idx].as_str();
+        if arg == "diff" {
+            return Some(idx);
+        }
+        if arg == "--" {
+            return argv
+                .get(idx + 1)
+                .filter(|next| next.as_str() == "diff")
+                .map(|_| idx + 1);
+        }
+        if matches!(
+            arg,
+            "-C" | "-c"
+                | "--git-dir"
+                | "--work-tree"
+                | "--namespace"
+                | "--max-connections"
+                | "--color"
+                | "--progress"
+                | "--json"
+        ) {
+            idx += 2;
+            continue;
+        }
+        if arg.starts_with('-') {
+            idx += 1;
+            continue;
+        }
+        // First non-option token is another subcommand, not `diff`.
+        return None;
+    }
+    None
+}
+
 pub(crate) fn record_algorithm_selector_events(args: &mut DiffArgs, argv: &[String]) {
     args.algorithm_events.clear();
-    let Some(diff_idx) = argv.iter().position(|arg| arg == "diff") else {
+    let Some(diff_idx) = find_diff_subcommand_index(argv) else {
         return;
     };
     let mut idx = diff_idx + 1;
@@ -2656,9 +5484,18 @@ fn restore_optional_value_flags(args: &mut DiffArgs, diff_argv: &[String]) {
         false
     };
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum CliRenameCopyMode {
+        None,
+        Rename,
+        Copy,
+    }
+
     let mut pos_cursor: usize = 0;
-    let mut saw_rename_flag = false;
-    let mut last_rename_value: Option<String> = None;
+    let mut saw_rename_copy_flag = false;
+    let mut rename_copy_mode = CliRenameCopyMode::None;
+    let mut last_rename_copy_score: Option<String> = None;
+    let mut saw_copies_harder = false;
     let mut saw_break_flag = false;
     let mut last_break_value: Option<String> = None;
     let mut saw_dirstat_flag = false;
@@ -2671,8 +5508,9 @@ fn restore_optional_value_flags(args: &mut DiffArgs, diff_argv: &[String]) {
             break;
         }
         if arg == "-M" || arg == "--find-renames" {
-            saw_rename_flag = true;
-            last_rename_value = Some("50".to_string());
+            saw_rename_copy_flag = true;
+            rename_copy_mode = CliRenameCopyMode::Rename;
+            last_rename_copy_score = Some("50".to_string());
             if let Some(next) = diff_argv.get(idx + 1)
                 && next != "--"
                 && !next.starts_with('-')
@@ -2687,22 +5525,77 @@ fn restore_optional_value_flags(args: &mut DiffArgs, diff_argv: &[String]) {
             continue;
         }
         if arg == "--no-renames" {
-            saw_rename_flag = true;
-            last_rename_value = None;
+            saw_rename_copy_flag = true;
+            rename_copy_mode = CliRenameCopyMode::None;
+            last_rename_copy_score = None;
             idx += 1;
             continue;
         }
         if let Some(val) = arg.strip_prefix("--find-renames=") {
-            saw_rename_flag = true;
-            last_rename_value = Some(val.to_string());
+            saw_rename_copy_flag = true;
+            rename_copy_mode = CliRenameCopyMode::Rename;
+            last_rename_copy_score = Some(val.to_string());
             idx += 1;
             continue;
         }
         if let Some(val) = arg.strip_prefix("-M")
             && !val.is_empty()
         {
-            saw_rename_flag = true;
-            last_rename_value = Some(val.strip_prefix('=').unwrap_or(val).to_string());
+            saw_rename_copy_flag = true;
+            rename_copy_mode = CliRenameCopyMode::Rename;
+            last_rename_copy_score = Some(val.strip_prefix('=').unwrap_or(val).to_string());
+            idx += 1;
+            continue;
+        }
+        if arg == "-C" || arg == "--find-copies" {
+            saw_rename_copy_flag = true;
+            if rename_copy_mode == CliRenameCopyMode::Copy {
+                saw_copies_harder = true;
+            }
+            rename_copy_mode = CliRenameCopyMode::Copy;
+            last_rename_copy_score = Some("50".to_string());
+            if let Some(next) = diff_argv.get(idx + 1)
+                && next != "--"
+                && !next.starts_with('-')
+            {
+                let insert_at = pos_cursor.min(args.pathspec.len());
+                args.pathspec.insert(insert_at, next.clone());
+                pos_cursor += 1;
+                idx += 2;
+                continue;
+            }
+            idx += 1;
+            continue;
+        }
+        if arg == "--find-copies-harder" {
+            saw_rename_copy_flag = true;
+            saw_copies_harder = true;
+            rename_copy_mode = CliRenameCopyMode::Copy;
+            if last_rename_copy_score.is_none() {
+                last_rename_copy_score = Some("50".to_string());
+            }
+            idx += 1;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--find-copies=") {
+            saw_rename_copy_flag = true;
+            if rename_copy_mode == CliRenameCopyMode::Copy {
+                saw_copies_harder = true;
+            }
+            rename_copy_mode = CliRenameCopyMode::Copy;
+            last_rename_copy_score = Some(val.to_string());
+            idx += 1;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("-C")
+            && !val.is_empty()
+        {
+            saw_rename_copy_flag = true;
+            if rename_copy_mode == CliRenameCopyMode::Copy {
+                saw_copies_harder = true;
+            }
+            rename_copy_mode = CliRenameCopyMode::Copy;
+            last_rename_copy_score = Some(val.strip_prefix('=').unwrap_or(val).to_string());
             idx += 1;
             continue;
         }
@@ -2733,6 +5626,33 @@ fn restore_optional_value_flags(args: &mut DiffArgs, diff_argv: &[String]) {
         {
             saw_break_flag = true;
             last_break_value = Some(val.strip_prefix('=').unwrap_or(val).to_string());
+            idx += 1;
+            continue;
+        }
+        if arg == "-s" || arg == "--no-patch" {
+            saw_dirstat_flag = false;
+            dirstat_parts.clear();
+            idx += 1;
+            continue;
+        }
+        if arg == "--cumulative" {
+            saw_dirstat_flag = true;
+            dirstat_parts.push("cumulative".to_string());
+            idx += 1;
+            continue;
+        }
+        if arg == "--dirstat-by-file" {
+            saw_dirstat_flag = true;
+            dirstat_parts.push("files".to_string());
+            idx += 1;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--dirstat-by-file=") {
+            saw_dirstat_flag = true;
+            dirstat_parts.push("files".to_string());
+            if !val.is_empty() {
+                dirstat_parts.push(val.to_string());
+            }
             idx += 1;
             continue;
         }
@@ -2781,15 +5701,43 @@ fn restore_optional_value_flags(args: &mut DiffArgs, diff_argv: &[String]) {
         idx += 1;
     }
 
-    if saw_rename_flag {
-        args.no_renames = last_rename_value.is_none();
-        args.find_renames = last_rename_value;
+    if saw_rename_copy_flag {
+        if saw_copies_harder {
+            args.no_renames = false;
+            args.find_renames = None;
+            args.find_copies = vec![last_rename_copy_score.unwrap_or_else(|| "50".to_string())];
+            args.find_copies_harder = true;
+        } else {
+            match rename_copy_mode {
+                CliRenameCopyMode::None => {
+                    args.no_renames = true;
+                    args.find_renames = None;
+                    args.find_copies.clear();
+                    args.find_copies_harder = false;
+                }
+                CliRenameCopyMode::Rename => {
+                    args.no_renames = false;
+                    args.find_renames = last_rename_copy_score;
+                    args.find_copies.clear();
+                    args.find_copies_harder = false;
+                }
+                CliRenameCopyMode::Copy => {
+                    args.no_renames = false;
+                    args.find_renames = None;
+                    args.find_copies =
+                        vec![last_rename_copy_score.unwrap_or_else(|| "50".to_string())];
+                    args.find_copies_harder = false;
+                }
+            }
+        }
     }
     if saw_break_flag {
         args.break_rewrites = last_break_value;
     }
     if saw_dirstat_flag {
         args.dirstat = Some(dirstat_parts.join(","));
+        args.dirstat_by_file = None;
+        args.cumulative = false;
     }
 }
 
@@ -2847,7 +5795,7 @@ fn named_diff_algorithm(value: &str) -> Result<DiffAlgorithm, DiffError> {
     }
 }
 
-fn resolve_diff_algorithm(args: &DiffArgs) -> Result<DiffAlgorithm, DiffError> {
+fn resolve_diff_algorithm_base(args: &DiffArgs) -> Result<DiffAlgorithm, DiffError> {
     let selected = if args.algorithm_events.is_empty() {
         if !args.anchored.is_empty() {
             DiffAlgorithm::Anchored(args.anchored.clone())
@@ -2884,12 +5832,62 @@ fn resolve_diff_algorithm(args: &DiffArgs) -> Result<DiffAlgorithm, DiffError> {
             selected
         }
     };
-    let selected = if args.minimal && selected == DiffAlgorithm::Myers {
+    Ok(if args.minimal && selected == DiffAlgorithm::Myers {
         DiffAlgorithm::MyersMinimal
     } else {
         selected
-    };
+    })
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn resolve_diff_algorithm(args: &DiffArgs) -> Result<DiffAlgorithm, DiffError> {
+    let selected = resolve_diff_algorithm_base(args)?;
     Ok(if args.indent_heuristic {
+        DiffAlgorithm::WithIndentHeuristic(Box::new(selected))
+    } else {
+        selected
+    })
+}
+
+/// Resolve the effective diff algorithm plus Git's `diff.indentHeuristic`
+/// setting (default `true`, overridden by `--indent-heuristic` /
+/// `--no-indent-heuristic`, reading cascaded `-c` → local → global → system
+/// config and failing closed on invalid boolean values).
+async fn resolve_diff_algorithm_with_config(
+    args: &DiffArgs,
+    read_repo_config: bool,
+) -> Result<DiffAlgorithm, DiffError> {
+    let selected = resolve_diff_algorithm_base(args)?;
+    let indent_heuristic = if args.indent_heuristic {
+        true
+    } else if args.no_indent_heuristic {
+        false
+    } else {
+        let target = if read_repo_config {
+            crate::internal::config::LocalIdentityTarget::CurrentRepo
+        } else {
+            crate::internal::config::LocalIdentityTarget::None
+        };
+        let raw = crate::internal::config::read_cascaded_config_value_strict(
+            target,
+            "diff.indentHeuristic",
+        )
+        .await
+        .map_err(|err| DiffError::DiffConfigRead {
+            key: "diff.indentHeuristic",
+            detail: format!("{err:#}"),
+        })?;
+        match raw {
+            Some(value) => crate::internal::config::parse_git_config_bool(&value).ok_or(
+                DiffError::InvalidDiffConfig {
+                    key: "diff.indentHeuristic",
+                    value,
+                },
+            )?,
+            None => true,
+        }
+    };
+    Ok(if indent_heuristic {
         DiffAlgorithm::WithIndentHeuristic(Box::new(selected))
     } else {
         selected
@@ -2923,14 +5921,20 @@ pub(crate) fn parse_diff_filter(raw: Option<&str>) -> Result<Option<DiffFilter>,
             normalized,
             'A' | 'C' | 'D' | 'M' | 'R' | 'T' | 'U' | 'X' | 'B'
         ) {
-            return Err(DiffError::InvalidDiffFilter(raw.to_string()));
+            return Err(DiffError::UnknownDiffFilterClass {
+                ch: value,
+                raw: raw.to_string(),
+            });
         }
         if value.is_ascii_lowercase() {
             exclude.insert(normalized);
         } else if value.is_ascii_uppercase() {
             include.insert(normalized);
         } else {
-            return Err(DiffError::InvalidDiffFilter(raw.to_string()));
+            return Err(DiffError::UnknownDiffFilterClass {
+                ch: value,
+                raw: raw.to_string(),
+            });
         }
     }
     Ok(Some(DiffFilter {
@@ -2946,6 +5950,11 @@ impl DiffFilter {
     pub(crate) fn allows(&self, status: char) -> bool {
         !self.exclude.contains(&status)
             && (self.include.is_empty() || self.include.contains(&status))
+    }
+
+    /// Whether `*` all-or-none selection is enabled on this filter.
+    pub(crate) fn is_all_or_none(&self) -> bool {
+        self.all_or_none
     }
 }
 
@@ -3018,6 +6027,7 @@ fn parse_diff_pickaxe(args: &DiffArgs) -> Result<Option<DiffPickaxe>, DiffError>
                 .map(DiffPickaxe::RegexCount)
                 .map(Some)
                 .map_err(|error| DiffError::InvalidPickaxeRegex {
+                    flag: "pickaxe",
                     pattern: string.clone(),
                     detail: error.to_string(),
                 });
@@ -3031,6 +6041,7 @@ fn parse_diff_pickaxe(args: &DiffArgs) -> Result<Option<DiffPickaxe>, DiffError>
         .map(DiffPickaxe::DiffRegex)
         .map(Some)
         .map_err(|error| DiffError::InvalidPickaxeRegex {
+            flag: "-G",
             pattern: pattern.clone(),
             detail: error.to_string(),
         })
@@ -3399,8 +6410,11 @@ fn append_mode_only_changes(
             ),
             rename_from: None,
             similarity: None,
+            rewrite_dissimilarity: None,
             binary: None,
             check_trailing_blank_start: None,
+            check_old_trailing_blank_start: None,
+            no_index_old_path: None,
             old_id: Some(*old_hash),
             new_id: Some(*new_hash),
             old_mode: Some(*old_mode),
@@ -3427,6 +6441,101 @@ pub(crate) struct WorktreeContents {
 impl WorktreeContents {
     fn get(&self, path: &Path) -> Option<&ObjectHash> {
         self.entries.get(path)
+    }
+
+    /// Bounded worktree read for copy-detection scoring: enforces `max_bytes`
+    /// while reading from the opened file descriptor and returns
+    /// [`crate::utils::worktree_conversion::BoundedCleanBlobRead`] so even
+    /// skipped reads report any raw bytes streamed from disk.
+    fn read_bounded(
+        &self,
+        path: &Path,
+        expected: &ObjectHash,
+        max_bytes: u64,
+    ) -> Result<crate::utils::worktree_conversion::BoundedCleanBlobRead, DiffError> {
+        use crate::utils::worktree_conversion::BoundedCleanBlobRead;
+
+        let absolute = util::workdir_to_absolute(path);
+        if !self.clean {
+            let meta =
+                std::fs::symlink_metadata(&absolute).map_err(|error| DiffError::FileRead {
+                    path: absolute.display().to_string(),
+                    detail: error.to_string(),
+                })?;
+            if meta.file_type().is_symlink() {
+                let target =
+                    std::fs::read_link(&absolute).map_err(|error| DiffError::FileRead {
+                        path: absolute.display().to_string(),
+                        detail: error.to_string(),
+                    })?;
+                let bytes = target.as_os_str().as_encoded_bytes().to_vec();
+                let len = bytes.len() as u64;
+                return Ok(if len <= max_bytes {
+                    BoundedCleanBlobRead::Content {
+                        bytes,
+                        consumed: len,
+                    }
+                } else {
+                    BoundedCleanBlobRead::ExceededBudget { consumed: len }
+                });
+            }
+            if meta.len() > max_bytes {
+                return Ok(BoundedCleanBlobRead::ExceededBudget { consumed: 0 });
+            }
+            let file = std::fs::File::open(&absolute).map_err(|error| DiffError::FileRead {
+                path: absolute.display().to_string(),
+                detail: error.to_string(),
+            })?;
+            let mut limited = std::io::Read::take(file, max_bytes.saturating_add(1));
+            let mut bytes = Vec::new();
+            std::io::Read::read_to_end(&mut limited, &mut bytes).map_err(|error| {
+                DiffError::FileRead {
+                    path: absolute.display().to_string(),
+                    detail: error.to_string(),
+                }
+            })?;
+            let len = bytes.len() as u64;
+            if len > max_bytes {
+                return Ok(BoundedCleanBlobRead::ExceededBudget { consumed: len });
+            }
+            return Ok(BoundedCleanBlobRead::Content {
+                bytes,
+                consumed: len,
+            });
+        }
+
+        let outcome = crate::utils::worktree_conversion::read_clean_blob_bytes_bounded(
+            &absolute,
+            crate::utils::worktree_conversion::CleanMode::Normal,
+            max_bytes,
+            || {
+                crate::command::status_io_worker::index_has_text_crlf(
+                    self.selected_index.get(path).copied(),
+                )
+            },
+        )
+        .map_err(|error| DiffError::FileRead {
+            path: absolute.display().to_string(),
+            detail: error.to_string(),
+        })?;
+        match outcome {
+            BoundedCleanBlobRead::ExceededBudget { consumed } => {
+                Ok(BoundedCleanBlobRead::ExceededBudget { consumed })
+            }
+            BoundedCleanBlobRead::Content { bytes, consumed } => {
+                if *expected != ObjectHash::zero_for_kind(git_internal::hash::get_hash_kind())
+                    && calculate_object_hash(ObjectType::Blob, &bytes) != *expected
+                {
+                    return Err(DiffError::FileRead {
+                        path: absolute.display().to_string(),
+                        detail:
+                            "worktree content or attributes changed during diff; retry the command"
+                                .to_string(),
+                    });
+                }
+                Ok(BoundedCleanBlobRead::Content { bytes, consumed })
+            }
+        }
     }
 
     fn read(&self, path: &Path, expected: &ObjectHash) -> Result<Vec<u8>, DiffError> {
@@ -3761,7 +6870,7 @@ fn tree_mode_to_index_mode(mode: TreeItemMode) -> u32 {
 /// trees, reusing the same diff engine and `--stat` formatter as `libra diff
 /// --stat`. Used by `libra merge --stat` to show what a merge changed. Returns
 /// an empty string when the two trees are identical.
-fn load_repo_blob_content(hash: &ObjectHash) -> Result<Vec<u8>, DiffError> {
+pub(crate) fn load_repo_blob_content(hash: &ObjectHash) -> Result<Vec<u8>, DiffError> {
     if let Some(content) = preview_object::read(hash).map_err(|error| DiffError::FileRead {
         path: format!("temporary preview object {hash}"),
         detail: error.to_string(),
@@ -3807,6 +6916,7 @@ fn apply_unmerged_index_entries(
     pathspecs: &[PathBuf],
     staged: bool,
     need_combined_patch: bool,
+    quote_path: bool,
 ) -> Result<(), DiffError> {
     let entries = unmerged::collect(index)
         .into_iter()
@@ -3826,6 +6936,7 @@ fn apply_unmerged_index_entries(
             &entry,
             staged,
             need_combined_patch,
+            quote_path,
         )?);
     }
     files.sort_by(|left, right| left.path.cmp(&right.path));
@@ -3834,33 +6945,37 @@ fn apply_unmerged_index_entries(
 
 const COMBINED_DIFF_CONTEXT: usize = 3;
 
-fn quote_unmerged_path(path: &Path) -> String {
-    libra_core::internal::status_types::quote_pathname(path, true)
+fn quote_unmerged_path(path: &Path, quote_path: bool) -> String {
+    libra_core::internal::status_types::quote_pathname(path, quote_path)
 }
 
-fn quote_unmerged_prefixed_path(prefix: &str, path: &Path) -> String {
+fn quote_unmerged_prefixed_path(prefix: &str, path: &Path, quote_path: bool) -> String {
     if prefix.is_empty() {
-        return quote_unmerged_path(path);
+        return quote_unmerged_path(path, quote_path);
     }
     let mut prefixed = std::ffi::OsString::from(prefix);
     prefixed.push(path.as_os_str());
-    libra_core::internal::status_types::quote_pathname(Path::new(&prefixed), true)
+    libra_core::internal::status_types::quote_pathname(Path::new(&prefixed), quote_path)
 }
 
-fn format_unmerged_path_notice(path: &Path) -> String {
-    format!("* Unmerged path {}\n", quote_unmerged_path(path))
+fn format_unmerged_path_notice(path: &Path, quote_path: bool) -> String {
+    format!(
+        "* Unmerged path {}\n",
+        quote_unmerged_path(path, quote_path)
+    )
 }
 
 fn build_unmerged_diff_file(
     entry: &UnmergedEntry,
     staged: bool,
     need_combined_patch: bool,
+    quote_path: bool,
 ) -> Result<DiffFileStat, DiffError> {
     let path = entry.path.to_string_lossy().into_owned();
     let raw_diff = if need_combined_patch {
-        render_unmerged_combined_diff(entry)?
+        render_unmerged_combined_diff(entry, quote_path)?
     } else {
-        format_unmerged_path_notice(&entry.path)
+        format_unmerged_path_notice(&entry.path, quote_path)
     };
     let worktree_mode = if staged {
         None
@@ -3879,8 +6994,11 @@ fn build_unmerged_diff_file(
         raw_diff,
         rename_from: None,
         similarity: None,
+        rewrite_dissimilarity: None,
         binary: None,
         check_trailing_blank_start: None,
+        check_old_trailing_blank_start: None,
+        no_index_old_path: None,
         old_id: None,
         new_id: None,
         old_mode: None,
@@ -3891,16 +7009,20 @@ fn build_unmerged_diff_file(
             mode: None,
             id: None,
             status: 'U',
+            old_path: None,
         }]),
         unmerged: true,
     })
 }
 
-fn render_unmerged_combined_diff(entry: &UnmergedEntry) -> Result<String, DiffError> {
+fn render_unmerged_combined_diff(
+    entry: &UnmergedEntry,
+    quote_path: bool,
+) -> Result<String, DiffError> {
     let ours = entry.stage(2);
     let theirs = entry.stage(3);
     if ours.is_none() || theirs.is_none() {
-        return Ok(format_unmerged_path_notice(&entry.path));
+        return Ok(format_unmerged_path_notice(&entry.path, quote_path));
     }
     let ours_text = stage_text(ours.as_ref())?;
     let theirs_text = stage_text(theirs.as_ref())?;
@@ -3908,7 +7030,7 @@ fn render_unmerged_combined_diff(entry: &UnmergedEntry) -> Result<String, DiffEr
     let ours_hash = abbreviated_stage_hash(ours.as_ref());
     let theirs_hash = abbreviated_stage_hash(theirs.as_ref());
 
-    Ok(render_combined_unmerged_patch(
+    Ok(render_combined_unmerged_patch_with_quote(
         &entry.path,
         &ours_hash,
         &theirs_hash,
@@ -3916,9 +7038,11 @@ fn render_unmerged_combined_diff(entry: &UnmergedEntry) -> Result<String, DiffEr
         &theirs_text,
         &worktree_text,
         COMBINED_DIFF_CONTEXT,
+        quote_path,
     ))
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn render_combined_unmerged_patch(
     path: &Path,
     ours_hash: &str,
@@ -3928,9 +7052,32 @@ fn render_combined_unmerged_patch(
     worktree_text: &str,
     context: usize,
 ) -> String {
-    let quoted_path = quote_unmerged_path(path);
-    let quoted_a_path = quote_unmerged_prefixed_path("a/", path);
-    let quoted_b_path = quote_unmerged_prefixed_path("b/", path);
+    render_combined_unmerged_patch_with_quote(
+        path,
+        ours_hash,
+        theirs_hash,
+        ours_text,
+        theirs_text,
+        worktree_text,
+        context,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_combined_unmerged_patch_with_quote(
+    path: &Path,
+    ours_hash: &str,
+    theirs_hash: &str,
+    ours_text: &str,
+    theirs_text: &str,
+    worktree_text: &str,
+    context: usize,
+    quote_path: bool,
+) -> String {
+    let quoted_path = quote_unmerged_path(path, quote_path);
+    let quoted_a_path = quote_unmerged_prefixed_path("a/", path, quote_path);
+    let quoted_b_path = quote_unmerged_prefixed_path("b/", path, quote_path);
 
     let mut rendered = format!(
         "diff --cc {quoted_path}\nindex {ours_hash},{theirs_hash}..0000000\n--- {quoted_a_path}\n+++ {quoted_b_path}\n"
@@ -4344,7 +7491,8 @@ pub(crate) fn stat_output_requested(args: &DiffArgs) -> bool {
 /// `-s`/`--check` modes render from the internal diff and bypass external
 /// drivers (matching Git, which never runs `diff.external` for those modes).
 fn patch_body_is_shown(args: &DiffArgs) -> bool {
-    if (args.plumbing_stat_with_patch
+    if (args.patch
+        || args.plumbing_stat_with_patch
         || args.plumbing_raw_with_patch
         || args.patch_with_raw
         || args.patch_with_stat)
@@ -4416,20 +7564,25 @@ fn worktree_file_mode(path: &Path) -> String {
     }
 }
 
-/// Resolve `--color-moved[=<mode>]`: whether moved lines should be colored.
-/// `no`/`--no-color-moved`/unset → off. Every other (valid) mode → on; Libra
-/// approximates Git's block-significance modes with `plain` coloring. An
-/// unrecognized mode is a usage error.
-fn color_moved_active(args: &DiffArgs) -> Result<bool, DiffError> {
-    if args.no_color_moved {
-        return Ok(false);
-    }
-    let Some(mode) = args.color_moved.as_deref() else {
-        return Ok(false);
-    };
+/// Resolved `--color-moved[=<mode>]` / `diff.colorMoved` mode (`DIFF-39`,
+/// `DIFF-40`, `DFP-15`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ColorMovedMode {
+    No,
+    Plain,
+    Blocks,
+    Zebra,
+    DimmedZebra,
+}
+
+/// Parse an explicit CLI `--color-moved=<mode>` value.
+pub(super) fn parse_cli_color_moved_mode(mode: &str) -> Result<ColorMovedMode, DiffError> {
     match mode {
-        "no" => Ok(false),
-        "default" | "plain" | "blocks" | "zebra" | "dimmed-zebra" | "dimmed_zebra" => Ok(true),
+        "no" => Ok(ColorMovedMode::No),
+        "plain" => Ok(ColorMovedMode::Plain),
+        "blocks" => Ok(ColorMovedMode::Blocks),
+        "default" | "zebra" => Ok(ColorMovedMode::Zebra),
+        "dimmed-zebra" | "dimmed_zebra" => Ok(ColorMovedMode::DimmedZebra),
         other => Err(DiffError::InvalidColorMoved(other.to_string())),
     }
 }
@@ -4454,6 +7607,12 @@ pub(crate) struct RenameDetectionSkips {
     /// `diff.renameComparisonBudget` was exhausted; every scored inexact
     /// edge was discarded (§B.4.2.5 触顶规则).
     inexact_discarded_by_budget: bool,
+    /// `-C -C` / `--find-copies-harder` degraded to modified sources only due to
+    /// `diff.renameLimit`; carries the minimum recommended `diff.renameLimit`.
+    copy_degraded_to_modified: Option<usize>,
+    /// Inexact copy detection was skipped completely due to `diff.renameLimit`;
+    /// carries the minimum recommended `diff.renameLimit`.
+    copy_skipped_by_limit: Option<usize>,
 }
 
 pub(super) const DEFAULT_RENAME_LIMIT: usize = 1000;
@@ -4536,8 +7695,11 @@ fn build_rename_or_copy_entry(
         raw_diff: raw,
         rename_from: Some(old_path.to_string()),
         similarity: Some(percent),
+        rewrite_dissimilarity: None,
         binary: None,
         check_trailing_blank_start: None,
+        check_old_trailing_blank_start: None,
+        no_index_old_path: None,
         old_id: None,
         new_id: None,
         old_mode: None,
@@ -4589,13 +7751,17 @@ fn build_rewrite_entry(
     let new_abbrev = new_hash
         .map(|h| h.to_string()[..7].to_string())
         .unwrap_or_else(|| "0000000".to_string());
+    let mode_change_lines = match (old_mode, new_mode) {
+        (Some(o), Some(n)) if o != n => format!("old mode {o:06o}\nnew mode {n:06o}\n"),
+        _ => String::new(),
+    };
     let mode_suffix = match (old_mode, new_mode) {
         (Some(o), Some(n)) if o == n => format!(" {n:06o}"),
         _ => String::new(),
     };
 
     let mut raw = format!(
-        "diff --git a/{path} b/{path}\ndissimilarity index {dissimilarity_percent}%\nindex {old_abbrev}..{new_abbrev}{mode_suffix}\n--- a/{path}\n+++ b/{path}\n"
+        "diff --git a/{path} b/{path}\ndissimilarity index {dissimilarity_percent}%\n{mode_change_lines}index {old_abbrev}..{new_abbrev}{mode_suffix}\n--- a/{path}\n+++ b/{path}\n"
     );
     raw.push_str(&format!(
         "@@ -{} +{} @@\n",
@@ -4628,8 +7794,11 @@ fn build_rewrite_entry(
         raw_diff: raw,
         rename_from: None,
         similarity: None,
+        rewrite_dissimilarity: Some(dissimilarity_percent),
         binary: None,
         check_trailing_blank_start: None,
+        check_old_trailing_blank_start: None,
+        no_index_old_path: None,
         old_id: old_hash.copied(),
         new_id: new_hash.copied(),
         old_mode,
@@ -4918,21 +8087,82 @@ pub(crate) fn zlib_deflate(data: &[u8]) -> Vec<u8> {
     encoder.finish().unwrap_or_default()
 }
 
-/// Encode `data` with Git's base85 (the `binary-patch` line format): each line
-/// carries up to 52 bytes, prefixed by a length char (`A`-`Z` for 1-26 bytes,
-/// `a`-`z` for 27-52), then 5 base85 digits per 4 bytes (zero-padded), big-endian.
-pub(crate) fn git_base85(data: &[u8]) -> String {
+/// zlib-deflate `data` while aborting immediately if the compressed stream
+/// exceeds `max_out_bytes`.
+fn zlib_deflate_bounded(data: &[u8], max_out_bytes: u64) -> Result<Vec<u8>, DiffBudgetExceeded> {
+    use std::io::Write as _;
+
+    struct BoundedVecWriter {
+        buf: Vec<u8>,
+        max_bytes: u64,
+        exceeded: bool,
+    }
+
+    impl io::Write for BoundedVecWriter {
+        fn write(&mut self, chunk: &[u8]) -> io::Result<usize> {
+            let needed = (self.buf.len() as u64).saturating_add(chunk.len() as u64);
+            if needed > self.max_bytes {
+                self.exceeded = true;
+                return Err(io::Error::other("diff output budget exceeded"));
+            }
+            if self.buf.capacity() < needed as usize {
+                let cap_limit = usize::try_from(self.max_bytes).unwrap_or(usize::MAX);
+                let doubled = self.buf.capacity().saturating_mul(2).max(256);
+                let target = doubled.max(needed as usize).min(cap_limit);
+                self.buf
+                    .reserve_exact(target.saturating_sub(self.buf.len()));
+            }
+            self.buf.extend_from_slice(chunk);
+            Ok(chunk.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut sink = BoundedVecWriter {
+        buf: Vec::new(),
+        max_bytes: max_out_bytes,
+        exceeded: false,
+    };
+    {
+        let mut encoder =
+            flate2::write::ZlibEncoder::new(&mut sink, flate2::Compression::default());
+        for chunk in data.chunks(16 * 1024) {
+            if encoder.write_all(chunk).is_err() {
+                break;
+            }
+        }
+        if !encoder.get_ref().exceeded {
+            let _ = encoder.finish();
+        }
+    }
+    if sink.exceeded {
+        return Err(DiffBudgetExceeded);
+    }
+    Ok(sink.buf)
+}
+
+/// Stream Git's base85 encoding of `data` line-by-line into `writer`, aborting
+/// immediately on the first line that exceeds the remaining output budget.
+fn write_git_base85_bounded(
+    writer: &mut BoundedDiffWriter,
+    data: &[u8],
+) -> Result<(), DiffBudgetExceeded> {
     const ALPHABET: &[u8] =
         b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz!#$%&()*+-;<=>?@^_`{|}~";
-    let mut out = String::new();
+    let mut line_buf = [0u8; 67];
     let mut i = 0;
     while i < data.len() {
         let n = (data.len() - i).min(52);
-        out.push(if n <= 26 {
-            (b'A' + n as u8 - 1) as char
+        let mut pos = 0;
+        line_buf[pos] = if n <= 26 {
+            b'A' + n as u8 - 1
         } else {
-            (b'a' + n as u8 - 27) as char
-        });
+            b'a' + n as u8 - 27
+        };
+        pos += 1;
         let mut j = 0;
         while j < n {
             let mut acc: u32 = 0;
@@ -4944,43 +8174,54 @@ pub(crate) fn git_base85(data: &[u8]) -> String {
                 digits[d] = ALPHABET[(acc % 85) as usize];
                 acc /= 85;
             }
-            for &d in &digits {
-                out.push(d as char);
-            }
+            line_buf[pos..pos + 5].copy_from_slice(&digits);
+            pos += 5;
             j += 4;
         }
-        out.push('\n');
+        line_buf[pos] = b'\n';
+        pos += 1;
+        let line_str = std::str::from_utf8(&line_buf[..pos]).unwrap_or("");
+        writer.write_str(line_str)?;
         i += 52;
     }
-    out
+    Ok(())
+}
+
+/// Encode `data` with Git's base85 (the `binary-patch` line format): each line
+/// carries up to 52 bytes, prefixed by a length char (`A`-`Z` for 1-26 bytes,
+/// `a`-`z` for 27-52), then 5 base85 digits per 4 bytes (zero-padded), big-endian.
+pub(crate) fn git_base85(data: &[u8]) -> String {
+    let estimated = (data.len() / 52 + 1) * 67;
+    let mut writer = BoundedDiffWriter::unbounded(estimated);
+    let _ = write_git_base85_bounded(&mut writer, data);
+    writer.into_string()
 }
 
 /// Rewrite the `index <old>..<new>[ <mode>]` line in a diff header to use FULL
 /// object ids (Git's `--binary` implies `--full-index`), preserving the optional
 /// trailing mode.
 fn binary_index_full(header: &str, old_full: &str, new_full: &str) -> String {
-    let had_trailing_newline = header.ends_with('\n');
-    let mut result = header
-        .lines()
-        .map(|line| match line.strip_prefix("index ") {
-            Some(rest) => {
-                let suffix = rest
-                    .split_once(' ')
-                    .map(|(_, mode)| format!(" {mode}"))
-                    .unwrap_or_default();
-                format!("index {old_full}..{new_full}{suffix}")
-            }
-            None => line.to_string(),
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    // `.lines()` drops the trailing terminator; restore it so a verbatim-rendered
-    // patch keeps its structure (a text file's final newline; binary files are
-    // already full-indexed and are not re-processed here).
-    if had_trailing_newline {
-        result.push('\n');
+    let mut out = String::with_capacity(header.len() + 80);
+    let mut in_hunk = false;
+    for segment in header.split_inclusive('\n') {
+        let (line, nl) = match segment.strip_suffix('\n') {
+            Some(l) => (l, "\n"),
+            None => (segment, ""),
+        };
+        if !in_hunk && line.starts_with("@@ ") {
+            in_hunk = true;
+        }
+        if !in_hunk && let Some(rest) = line.strip_prefix("index ") {
+            let suffix = rest
+                .split_once(' ')
+                .map(|(_, mode)| format!(" {mode}"))
+                .unwrap_or_default();
+            out.push_str(&format!("index {old_full}..{new_full}{suffix}{nl}"));
+        } else {
+            out.push_str(segment);
+        }
     }
-    result
+    out
 }
 
 /// `--text`/`-a`: git_internal collapses a non-UTF-8 file to a bare
@@ -5101,7 +8342,11 @@ fn apply_binary_detection(
                 load(&file.path, second_map)?,
                 true,
             )
-        } else if file.status == "renamed" || file.status == "copied" || is_mode_only {
+        } else if file.status == "renamed"
+            || file.status == "copied"
+            || file.rewrite_dissimilarity.is_some()
+            || is_mode_only
+        {
             let is_binary_bytes = |b: &[u8]| b.contains(&0) || std::str::from_utf8(b).is_err();
             let old = load(old_path, first_map)?;
             let new = load(&file.path, second_map)?;
@@ -5188,14 +8433,40 @@ fn apply_binary_detection(
     Ok(emitted_patch)
 }
 
+/// Resolve the external diff driver command for this run (`DIFF-48`, `#859`):
+/// `GIT_EXTERNAL_DIFF` takes precedence over `diff.external`, while
+/// `--no-ext-diff` (forced by `DiffArgs::for_service`), `--json`, `--quiet`,
+/// and non-patch modes always disable external drivers.
+pub(super) fn resolve_external_diff_command_with_env<F>(
+    args: &DiffArgs,
+    output: &OutputConfig,
+    configured_external: Option<&str>,
+    env_lookup: F,
+) -> Option<String>
+where
+    F: FnOnce(&str) -> Option<String>,
+{
+    if args.no_ext_diff || output.is_json() || output.quiet || !patch_body_is_shown(args) {
+        return None;
+    }
+    if let Some(env_cmd) = env_lookup("GIT_EXTERNAL_DIFF").filter(|value| !value.is_empty()) {
+        return Some(env_cmd);
+    }
+    configured_external
+        .filter(|value| !value.is_empty())
+        .map(ToOwned::to_owned)
+}
+
 /// Replace each file's patch body with the output of the configured external
-/// diff driver (`diff.external`), following Git's `GIT_EXTERNAL_DIFF` protocol:
-/// the command is invoked as `cmd path old-file old-hex old-mode new-file
-/// new-hex new-mode` and its stdout becomes that file's diff. A missing side
-/// uses `/dev/null` with `.` for its hex and mode; whichever directional side is
-/// the live working tree reports an all-zero hash (including under `-R`), matching Git. The
-/// command is run through the shell so a `diff.external` value carrying its own
-/// arguments works.
+/// diff driver (`GIT_EXTERNAL_DIFF` or `diff.external`), following Git's
+/// `GIT_EXTERNAL_DIFF` protocol: the command is invoked as `cmd path old-file
+/// old-hex old-mode new-file new-hex new-mode` and its stdout becomes that
+/// file's diff. A missing side uses `/dev/null` with `.` for its hex and mode;
+/// whichever directional side is the live working tree reports an all-zero hash
+/// (including under `-R`), matching Git. The command is run through the shell
+/// so a value carrying its own arguments works. When `relative_strip` is set
+/// (`--relative=<dir>`), argument `$1` receives the prefix-stripped path while
+/// blob and worktree reads continue to use the full repo-relative path.
 fn apply_external_diff(
     files: &mut [DiffFileStat],
     command: &str,
@@ -5203,12 +8474,19 @@ fn apply_external_diff(
     second_map: &HashMap<PathBuf, ObjectHash>,
     first_is_worktree: bool,
     second_is_worktree: bool,
+    relative_strip: Option<&str>,
 ) -> Result<(), DiffError> {
     use std::io::Write as _;
 
-    // Materialize one side to a temp file (or `/dev/null` when absent), returning
-    // (file-arg, hex-arg, mode-arg, keep-alive temp). The temp must outlive the
-    // command run, so the caller holds the returned handle.
+    // Materialize one side for `GIT_EXTERNAL_DIFF` (matching Git's
+    // `diff.c:prepare_temp_file`):
+    // - Missing side -> `/dev/null`, `.`, `.`
+    // - Live working-tree regular file (NOT a symlink) -> pass the live
+    //   repo-relative worktree path directly (`$5`, or `$2` under `-R`) with
+    //   all-zero hex and on-disk mode, avoiding an unnecessary temp file copy.
+    // - Working-tree symlinks (`120000`) and repository/index blobs -> write
+    //   the content (symlink target text or blob bytes) to a `NamedTempFile`
+    //   whose handle is kept alive for the child invocation.
     let materialize = |hash: Option<&ObjectHash>,
                        is_worktree: bool,
                        wt_path: &Path,
@@ -5222,6 +8500,27 @@ fn apply_external_diff(
                 None,
             ));
         };
+        let mode = if is_worktree {
+            worktree_file_mode(wt_path)
+        } else {
+            mode.to_string()
+        };
+        // An uncommitted working-tree side has no object id yet: Git reports an
+        // all-zero hash (of the active hash kind's hex width).
+        let hex = if is_worktree {
+            "0".repeat(hash.to_string().len())
+        } else {
+            hash.to_string()
+        };
+        if is_worktree {
+            let absolute = util::workdir_to_absolute(wt_path);
+            if let Ok(meta) = std::fs::symlink_metadata(&absolute)
+                && meta.file_type().is_file()
+            {
+                let arg = wt_path.to_string_lossy().replace('\\', "/");
+                return Ok((arg, hex, mode, None));
+            }
+        }
         let content = if is_worktree {
             read_worktree_blob_content(&wt_path.to_path_buf())?
         } else {
@@ -5236,27 +8535,10 @@ fn apply_external_diff(
             detail: format!("failed to write external-diff temp file: {e}"),
         })?;
         let arg = tmp.path().to_string_lossy().into_owned();
-        // For a live working-tree side, read the real mode from disk (accurate for
-        // executables/symlinks). For a tree/index side, use the mode carried in
-        // the internal patch headers. (Libra's internal diff currently renders a
-        // regular-file mode of 100644 even for an executable tree entry, so a
-        // tree-side mode can under-report the executable bit — a pre-existing diff
-        // limitation, not specific to the external driver.)
-        let mode = if is_worktree {
-            worktree_file_mode(wt_path)
-        } else {
-            mode.to_string()
-        };
-        // An uncommitted working-tree side has no object id yet: Git reports an
-        // all-zero hash (of the active hash kind's hex width).
-        let hex = if is_worktree {
-            "0".repeat(hash.to_string().len())
-        } else {
-            hash.to_string()
-        };
         Ok((arg, hex, mode, Some(tmp)))
     };
 
+    let workdir = util::working_dir();
     let total = files.len();
     for (index, file) in files.iter_mut().enumerate() {
         let path = PathBuf::from(&file.path);
@@ -5286,11 +8568,16 @@ fn apply_external_diff(
         let (new_file, new_hex, new_mode_arg, _new_tmp) =
             materialize(second_map.get(&path), second_is_worktree, &path, &new_mode)?;
 
+        let arg_path = relative_strip
+            .and_then(|strip| file.path.strip_prefix(strip))
+            .unwrap_or(&file.path);
+
         let result = std::process::Command::new("sh")
+            .current_dir(&workdir)
             .arg("-c")
             .arg(format!("{command} \"$@\""))
             .arg(command)
-            .arg(&file.path)
+            .arg(arg_path)
             .arg(&old_file)
             .arg(&old_hex)
             .arg(&old_mode_arg)
@@ -5336,35 +8623,102 @@ fn record_diff_content_error(slot: &Rc<RefCell<Option<DiffError>>>, error: DiffE
     }
 }
 
-/// Identify all default whitespace problems on an added line's content (the
-/// text after the leading `+`): `blank-at-eol` (`trailing whitespace`) and
-/// `space-before-tab` (`space before tab in indent`), in Git's order.
-fn whitespace_problems(content: &str) -> Vec<&'static str> {
+/// Identify whitespace problems on an added line's content (the text after `+`)
+/// under `rule` (`core.whitespace` / `.gitattributes` `whitespace`), in Git's
+/// `ws.c:ws_check_emit_1` order (`DIFF-33`, `DIFF-35`, `DIFF-37`).
+pub(crate) fn whitespace_problems(
+    content: &str,
+    rule: options::WhitespaceRule,
+) -> Vec<&'static str> {
+    if rule.disabled {
+        return Vec::new();
+    }
+    let check_slice = if rule.cr_at_eol {
+        content.strip_suffix('\r').unwrap_or(content)
+    } else {
+        content
+    };
+    let bytes = check_slice.as_bytes();
+    let mut trailing_ws_start = bytes.len();
+    while trailing_ws_start > 0 {
+        let b = bytes[trailing_ws_start - 1];
+        if b == b' ' || b == b'\t' || (!rule.cr_at_eol && b == b'\r') {
+            trailing_ws_start -= 1;
+        } else {
+            break;
+        }
+    }
+
     let mut errors = Vec::new();
-    if content.ends_with(' ') || content.ends_with('\t') {
+    if rule.blank_at_eol && trailing_ws_start < bytes.len() {
         errors.push("trailing whitespace");
     }
-    let indent: String = content
-        .chars()
-        .take_while(|c| *c == ' ' || *c == '\t')
-        .collect();
-    if indent.contains(" \t") {
+
+    let mut written = 0usize;
+    let mut has_space_before_tab = false;
+    let mut has_tab_in_indent = false;
+    let mut i = 0usize;
+    while i < trailing_ws_start {
+        if bytes[i] == b' ' {
+            i += 1;
+            continue;
+        }
+        if bytes[i] != b'\t' {
+            break;
+        }
+        if rule.space_before_tab && written < i {
+            has_space_before_tab = true;
+        }
+        if rule.tab_in_indent {
+            has_tab_in_indent = true;
+        }
+        written = i + 1;
+        i += 1;
+    }
+    let has_indent_with_non_tab =
+        rule.indent_with_non_tab && i.saturating_sub(written) >= rule.tabwidth;
+
+    if has_space_before_tab {
         errors.push("space before tab in indent");
+    }
+    if has_indent_with_non_tab {
+        errors.push("indent with spaces");
+    }
+    if has_tab_in_indent {
+        errors.push("tab in indent");
     }
     errors
 }
 
-fn is_leftover_conflict_marker(content: &str) -> bool {
-    content.starts_with("<<<<<<<")
-        || content.starts_with("|||||||")
-        || content.starts_with("=======")
-        || content.starts_with(">>>>>>>")
+/// Match Git's `diff.c:is_conflict_marker`: exactly `marker_size` copies of
+/// `<`, `=`, `>`, or `|` followed by end-of-line or ASCII whitespace (`DIFF-34`).
+fn is_leftover_conflict_marker(content: &str, marker_size: usize) -> bool {
+    if marker_size == 0 {
+        return false;
+    }
+    let bytes = content.as_bytes();
+    if bytes.len() < marker_size {
+        return false;
+    }
+    let first = bytes[0];
+    if !matches!(first, b'<' | b'=' | b'>' | b'|') {
+        return false;
+    }
+    if !bytes[..marker_size].iter().all(|&b| b == first) {
+        return false;
+    }
+    let rest = &bytes[marker_size..];
+    rest.is_empty() || rest[0].is_ascii_whitespace()
 }
 
 fn first_trailing_blank_line(text: &str) -> Option<usize> {
+    if text.is_empty() {
+        return None;
+    }
+    let trimmed = text.strip_suffix('\n').unwrap_or(text);
     let mut first_blank = None;
-    for (index, line) in text.lines().enumerate() {
-        if line.trim().is_empty() {
+    for (index, line) in trimmed.split('\n').enumerate() {
+        if line.bytes().all(|b| matches!(b, b' ' | b'\t' | b'\r')) {
             if first_blank.is_none() {
                 first_blank = Some(index + 1);
             }
@@ -5377,47 +8731,69 @@ fn first_trailing_blank_line(text: &str) -> Option<usize> {
 
 fn annotate_diff_check_trailing_blanks(
     files: &mut [DiffFileStat],
+    first_map: &HashMap<PathBuf, ObjectHash>,
     second_map: &HashMap<PathBuf, ObjectHash>,
     worktree_entries: &WorktreeContents,
     worktree_cache: &WorktreeContentCache,
     repo_cache: &Rc<RefCell<HashMap<ObjectHash, Vec<u8>>>>,
+    annotate_old: bool,
 ) -> Result<(), DiffError> {
-    for file in files {
-        let path = PathBuf::from(&file.path);
-        let Some(hash) = second_map.get(&path) else {
-            file.check_trailing_blank_start = None;
-            continue;
-        };
-        let bytes = worktree_cache
+    let load_side = |path: &PathBuf, hash: &ObjectHash| -> Result<Vec<u8>, DiffError> {
+        worktree_cache
             .borrow()
             .get(&(path.clone(), *hash))
             .cloned()
             .or_else(|| repo_cache.borrow().get(hash).cloned())
             .map(Ok)
             .unwrap_or_else(|| {
-                if worktree_entries.get(&path) == Some(hash) {
-                    worktree_entries.read(&path, hash)
+                if worktree_entries.get(path) == Some(hash) {
+                    worktree_entries.read(path, hash)
                 } else {
                     load_repo_blob_content(hash)
                 }
-            })?;
-        file.check_trailing_blank_start =
-            first_trailing_blank_line(&String::from_utf8_lossy(&bytes));
+            })
+    };
+    for file in files {
+        let new_path = PathBuf::from(&file.path);
+        file.check_trailing_blank_start = match second_map.get(&new_path) {
+            Some(hash) => {
+                let bytes = load_side(&new_path, hash)?;
+                first_trailing_blank_line(&String::from_utf8_lossy(&bytes))
+            }
+            None => None,
+        };
+        file.check_old_trailing_blank_start = if annotate_old {
+            let old_path = PathBuf::from(file.rename_from.as_deref().unwrap_or(&file.path));
+            match first_map.get(&old_path) {
+                Some(hash) => {
+                    let bytes = load_side(&old_path, hash)?;
+                    first_trailing_blank_line(&String::from_utf8_lossy(&bytes))
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
     }
     Ok(())
 }
 
 /// Scan one file's unified diff for `--check` problems on added (`+`) lines,
 /// tracking new-file line numbers from each hunk header. Returns one
-/// `path:line: message` string per problem.
+/// `path:line: message` string per problem (preserving `\r` on hunk lines).
 fn check_whitespace_in_file(
     path: &str,
     raw_diff: &str,
     trailing_blank_start: Option<usize>,
+    rule: options::WhitespaceRule,
+    marker_size: usize,
 ) -> Vec<String> {
     let mut problems = Vec::new();
     let mut new_lineno = 0usize;
-    for line in raw_diff.lines() {
+    let mut reported_blank_at_eof = false;
+    let mut segments = raw_diff.split_inclusive('\n').peekable();
+    while let Some(segment) = segments.next() {
+        let line = segment.strip_suffix('\n').unwrap_or(segment);
         if line.starts_with("@@") {
             // `@@ -a,b +c,d @@`: the next added/context line is new-file line c.
             if let Some(after_plus) = line.split('+').nth(1)
@@ -5431,22 +8807,37 @@ fn check_whitespace_in_file(
         } else if line.starts_with("+++") || line.starts_with("---") {
             // File headers — not content; do not advance.
         } else if let Some(content) = line.strip_prefix('+') {
-            // Added line: check conflict markers and whitespace (matching Git's
-            // `checkdiff_consume`: conflict marker line first, then whitespace
-            // warning terminated with `.` followed by the offending `+` line),
-            // then advance the new-file counter.
-            if is_leftover_conflict_marker(content) {
+            // Added line: check conflict markers unconditionally (even under
+            // `-whitespace`), then whitespace warnings terminated with `.`
+            // followed by the offending `+` line (matching Git's
+            // `checkdiff_consume`), then `incomplete-line` when followed by
+            // `\ No newline at end of file`, then `blank-at-eof`, then advance
+            // the new-file counter.
+            if is_leftover_conflict_marker(content, marker_size) {
                 problems.push(format!("{path}:{new_lineno}: leftover conflict marker"));
             }
-            let ws_errors = whitespace_problems(content);
+            let ws_errors = whitespace_problems(content, rule);
             if !ws_errors.is_empty() {
                 problems.push(format!("{path}:{new_lineno}: {}.", ws_errors.join(", ")));
                 problems.push(format!("+{content}"));
             }
-            if trailing_blank_start.is_some_and(|start| new_lineno >= start)
-                && content.trim().is_empty()
+            let next_is_no_newline = segments
+                .peek()
+                .map(|next| next.strip_suffix('\n').unwrap_or(next))
+                .is_some_and(|next| next.starts_with("\\ No newline"));
+            if !rule.disabled && rule.incomplete_line && next_is_no_newline {
+                problems.push(format!(
+                    "{path}:{new_lineno}: no newline at the end of file."
+                ));
+            }
+            if !rule.disabled
+                && rule.blank_at_eof
+                && !reported_blank_at_eof
+                && trailing_blank_start.is_some_and(|start| new_lineno >= start)
+                && content.bytes().all(|b| matches!(b, b' ' | b'\t' | b'\r'))
             {
                 problems.push(format!("{path}:{new_lineno}: new blank line at EOF."));
+                reported_blank_at_eof = true;
             }
             new_lineno += 1;
         } else if line.starts_with(' ') {
@@ -5467,7 +8858,7 @@ fn check_whitespace_in_file(
 /// whitespace damage is `1 + 2 = 3`, not `2`.
 /// Join name/numstat records: NUL-terminate each record under `-z`, otherwise
 /// newline-separate them (the trailing newline is added by the caller).
-fn join_diff_records(records: impl Iterator<Item = String>, null: bool) -> String {
+pub(crate) fn join_diff_records(records: impl Iterator<Item = String>, null: bool) -> String {
     if null {
         records.map(|r| format!("{r}\0")).collect()
     } else {
@@ -5917,7 +9308,7 @@ fn materialize_indexed_changes_with_eol<'a>(
             };
             (
                 change.tag(),
-                raw.trim_end_matches(['\r', '\n']),
+                raw.strip_suffix('\n').unwrap_or(raw),
                 raw.ends_with('\n'),
             )
         })
@@ -5949,21 +9340,44 @@ pub(crate) fn compute_unified_hunks_with_inter_hunk_context(
     inter_hunk_context: usize,
     diff_algorithm: &DiffAlgorithm,
 ) -> String {
+    let mut writer =
+        BoundedDiffWriter::unbounded(((old_text.len() + new_text.len()) / 16).max(256));
+    let _ = compute_unified_hunks_with_inter_hunk_context_into(
+        old_text,
+        new_text,
+        context,
+        inter_hunk_context,
+        diff_algorithm,
+        &mut writer,
+    );
+    writer.into_string()
+}
+
+fn compute_unified_hunks_with_inter_hunk_context_into(
+    old_text: &str,
+    new_text: &str,
+    context: usize,
+    inter_hunk_context: usize,
+    diff_algorithm: &DiffAlgorithm,
+    writer: &mut BoundedDiffWriter,
+) -> Result<(), DiffBudgetExceeded> {
     let indent_heuristic = diff_algorithm.indent_heuristic();
-    let finalize = |mut changes: Vec<(ChangeTag, &str, bool)>| -> String {
-        if indent_heuristic {
-            changes = apply_indent_heuristic_changes(changes);
-        }
-        append_function_context(
-            assemble_unified_hunks(
+    let run_compact_rediff =
+        indent_heuristic || matches!(diff_algorithm.inner(), DiffAlgorithm::Histogram);
+    let backend = diff_algorithm.backend();
+    let mut finalize =
+        |mut changes: Vec<(ChangeTag, &str, bool)>| -> Result<(), DiffBudgetExceeded> {
+            if run_compact_rediff {
+                changes = apply_compact_and_rediff_changes(changes, indent_heuristic, backend);
+            }
+            assemble_unified_hunks_into(
                 &changes,
                 context,
                 inter_hunk_context,
-                old_text.len() + new_text.len(),
-            ),
-            old_text,
-        )
-    };
+                Some(old_text),
+                writer,
+            )
+        };
     match diff_algorithm.inner() {
         DiffAlgorithm::Anchored(anchors) => {
             let old_records = raw_anchor_records(old_text);
@@ -5975,20 +9389,87 @@ pub(crate) fn compute_unified_hunks_with_inter_hunk_context(
             finalize(changes)
         }
         _ => {
-            let diff = TextDiff::configure()
-                .algorithm(diff_algorithm.backend())
-                .diff_lines(old_text, new_text);
-            let changes: Vec<(ChangeTag, &str, bool)> = diff
-                .iter_all_changes()
-                .map(|c| {
-                    let raw = c.value();
+            let old_records: Vec<&str> = if old_text.is_empty() {
+                Vec::new()
+            } else {
+                old_text.split_inclusive('\n').collect()
+            };
+            let new_records: Vec<&str> = if new_text.is_empty() {
+                Vec::new()
+            } else {
+                new_text.split_inclusive('\n').collect()
+            };
+            // For Myers only, trim common leading and trailing records before
+            // running the backend (matching Git's `xdiff/xprepare.c`), which
+            // aligns common trailing blank runs with Git (`t4019:288`).
+            // Patience and Histogram must see the full record slices so line
+            // frequency / uniqueness counts are not altered by suffix trimming.
+            let (prefix_len, old_mid_end, new_mid_end) =
+                if matches!(diff_algorithm.inner(), DiffAlgorithm::Myers) {
+                    let min_len = old_records.len().min(new_records.len());
+                    let mut prefix_len = 0usize;
+                    while prefix_len < min_len && old_records[prefix_len] == new_records[prefix_len]
+                    {
+                        prefix_len += 1;
+                    }
+                    let max_suffix = min_len - prefix_len;
+                    let mut suffix_len = 0usize;
+                    while suffix_len < max_suffix
+                        && old_records[old_records.len() - 1 - suffix_len]
+                            == new_records[new_records.len() - 1 - suffix_len]
+                    {
+                        suffix_len += 1;
+                    }
                     (
-                        c.tag(),
-                        raw.trim_end_matches(['\r', '\n']),
-                        raw.ends_with('\n'),
+                        prefix_len,
+                        old_records.len() - suffix_len,
+                        new_records.len() - suffix_len,
                     )
-                })
-                .collect();
+                } else {
+                    (0, old_records.len(), new_records.len())
+                };
+            let mut changes: Vec<(ChangeTag, &str, bool)> =
+                Vec::with_capacity(old_records.len() + new_records.len());
+            for &raw in &old_records[..prefix_len] {
+                changes.push((
+                    ChangeTag::Equal,
+                    raw.strip_suffix('\n').unwrap_or(raw),
+                    raw.ends_with('\n'),
+                ));
+            }
+            if prefix_len < old_mid_end || prefix_len < new_mid_end {
+                let diff = TextDiff::configure()
+                    .algorithm(diff_algorithm.backend())
+                    .diff_slices(
+                        &old_records[prefix_len..old_mid_end],
+                        &new_records[prefix_len..new_mid_end],
+                    );
+                for c in diff.iter_all_changes() {
+                    let raw = match c.tag() {
+                        ChangeTag::Delete => c
+                            .old_index()
+                            .map(|idx| old_records[prefix_len + idx])
+                            .unwrap_or(""),
+                        ChangeTag::Insert | ChangeTag::Equal => c
+                            .new_index()
+                            .map(|idx| new_records[prefix_len + idx])
+                            .or_else(|| c.old_index().map(|idx| old_records[prefix_len + idx]))
+                            .unwrap_or(""),
+                    };
+                    changes.push((
+                        c.tag(),
+                        raw.strip_suffix('\n').unwrap_or(raw),
+                        raw.ends_with('\n'),
+                    ));
+                }
+            }
+            for &raw in &old_records[old_mid_end..] {
+                changes.push((
+                    ChangeTag::Equal,
+                    raw.strip_suffix('\n').unwrap_or(raw),
+                    raw.ends_with('\n'),
+                ));
+            }
             finalize(changes)
         }
     }
@@ -6226,11 +9707,12 @@ fn compact_group_slide_up<T: PartialEq>(
     }
 }
 
-fn compact_change_groups<T: PartialEq>(
+fn compact_change_groups_with_heuristic<T: PartialEq>(
     keys: &[T],
     score_lines: &[&str],
     rchg: &mut [bool],
     rchg_other: &[bool],
+    use_indent_heuristic: bool,
 ) {
     let mut g = compact_group_init(rchg);
     let mut go = compact_group_init(rchg_other);
@@ -6270,7 +9752,7 @@ fn compact_change_groups<T: PartialEq>(
                 while go.end == go.start && compact_group_slide_up(keys, rchg, &mut g) {
                     compact_group_previous(rchg_other, &mut go);
                 }
-            } else {
+            } else if use_indent_heuristic {
                 let mut best_shift = None;
                 let mut best_score = SplitScore {
                     effective_indent: 0,
@@ -6307,8 +9789,160 @@ fn compact_change_groups<T: PartialEq>(
     }
 }
 
-fn apply_indent_heuristic_changes<'a>(
+/// Apply Git's `xdiff/xdiffi.c:xdl_change_compact` hunk compaction (with
+/// optional indentation-based boundary scoring) to a set of 1-based
+/// `(old_line, new_line)` equal pairs (`DFP-21` / `#855`).
+pub(crate) fn compact_equal_pairs(
+    old_keys: &[String],
+    old_score_lines: &[String],
+    new_keys: &[String],
+    new_score_lines: &[String],
+    equal_pairs: &[(usize, usize)],
+    use_indent_heuristic: bool,
+) -> Vec<(usize, usize)> {
+    let mut rchg1 = vec![true; old_keys.len()];
+    let mut rchg2 = vec![true; new_keys.len()];
+    for &(old_line, new_line) in equal_pairs {
+        if let Some(slot) = old_line.checked_sub(1).and_then(|i| rchg1.get_mut(i)) {
+            *slot = false;
+        }
+        if let Some(slot) = new_line.checked_sub(1).and_then(|i| rchg2.get_mut(i)) {
+            *slot = false;
+        }
+    }
+    let old_strs: Vec<&str> = old_score_lines.iter().map(String::as_str).collect();
+    let new_strs: Vec<&str> = new_score_lines.iter().map(String::as_str).collect();
+    compact_change_groups_with_heuristic(
+        old_keys,
+        &old_strs,
+        &mut rchg1,
+        &rchg2,
+        use_indent_heuristic,
+    );
+    compact_change_groups_with_heuristic(
+        new_keys,
+        &new_strs,
+        &mut rchg2,
+        &rchg1,
+        use_indent_heuristic,
+    );
+
+    let mut pairs = Vec::with_capacity(equal_pairs.len());
+    let (mut i1, mut i2) = (0usize, 0usize);
+    while i1 < old_keys.len() || i2 < new_keys.len() {
+        while i1 < old_keys.len() && rchg1[i1] {
+            i1 += 1;
+        }
+        while i2 < new_keys.len() && rchg2[i2] {
+            i2 += 1;
+        }
+        if i1 < old_keys.len() && i2 < new_keys.len() {
+            pairs.push((i1 + 1, i2 + 1));
+            i1 += 1;
+            i2 += 1;
+        }
+    }
+    pairs
+}
+
+/// Upper bound on compaction + shifted/merged group re-diff passes so a
+/// pathological input can never loop unboundedly.
+/// Run Git's `xdiff/xdiffi.c:xdl_change_compact` hunk compaction together with
+/// Git's shifted/merged diff group re-diff pass (`t4074`): after compacting
+/// both sides once, scan every paired non-empty change block
+/// `(old_keys[s1..e1], new_keys[s2..e2])` that shares at least one equal
+/// comparison key (e.g. exposed by shifting/merging a `--histogram` group) and
+/// re-diff that bounded span using `rediff_backend` (preserving active
+/// normalized comparison keys such as `-w`/`--ignore-all-space`).
+#[allow(clippy::too_many_arguments)]
+fn compact_and_rediff_change_groups<T: PartialEq + Eq + Ord + std::hash::Hash>(
+    old_keys: &[T],
+    old_score_lines: &[&str],
+    new_keys: &[T],
+    new_score_lines: &[&str],
+    rchg1: &mut [bool],
+    rchg2: &mut [bool],
+    use_indent_heuristic: bool,
+    rediff_backend: Algorithm,
+) {
+    compact_change_groups_with_heuristic(
+        old_keys,
+        old_score_lines,
+        rchg1,
+        rchg2,
+        use_indent_heuristic,
+    );
+    compact_change_groups_with_heuristic(
+        new_keys,
+        new_score_lines,
+        rchg2,
+        rchg1,
+        use_indent_heuristic,
+    );
+
+    let (mut i1, mut i2) = (0usize, 0usize);
+    while i1 < rchg1.len() || i2 < rchg2.len() {
+        let s1 = i1;
+        while i1 < rchg1.len() && rchg1[i1] {
+            i1 += 1;
+        }
+        let e1 = i1;
+        let s2 = i2;
+        while i2 < rchg2.len() && rchg2[i2] {
+            i2 += 1;
+        }
+        let e2 = i2;
+
+        if e1 > s1 && e2 > s2 {
+            let old_slice = &old_keys[s1..e1];
+            let new_slice = &new_keys[s2..e2];
+            let has_shared_key = if old_slice.len() <= new_slice.len() {
+                let set: HashSet<&T> = old_slice.iter().collect();
+                new_slice.iter().any(|key| set.contains(key))
+            } else {
+                let set: HashSet<&T> = new_slice.iter().collect();
+                old_slice.iter().any(|key| set.contains(key))
+            };
+            if has_shared_key {
+                let mut ops = similar::capture_diff_slices(rediff_backend, old_slice, new_slice);
+                let mut matched_any = ops
+                    .iter()
+                    .any(|op| matches!(op, similar::DiffOp::Equal { len, .. } if *len > 0));
+                if !matched_any && rediff_backend != Algorithm::Myers {
+                    ops = similar::capture_diff_slices(Algorithm::Myers, old_slice, new_slice);
+                    matched_any = ops
+                        .iter()
+                        .any(|op| matches!(op, similar::DiffOp::Equal { len, .. } if *len > 0));
+                }
+                if matched_any {
+                    for op in &ops {
+                        if let similar::DiffOp::Equal {
+                            old_index,
+                            new_index,
+                            len,
+                        } = *op
+                        {
+                            for offset in 0..len {
+                                rchg1[s1 + old_index + offset] = false;
+                                rchg2[s2 + new_index + offset] = false;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if i1 < rchg1.len() && i2 < rchg2.len() {
+            i1 += 1;
+            i2 += 1;
+        }
+    }
+}
+
+fn apply_compact_and_rediff_changes<'a>(
     changes: Vec<(ChangeTag, &'a str, bool)>,
+    use_indent_heuristic: bool,
+    rediff_backend: Algorithm,
 ) -> Vec<(ChangeTag, &'a str, bool)> {
     let mut old_lines: Vec<(&'a str, bool)> = Vec::new();
     let mut new_lines: Vec<(&'a str, bool)> = Vec::new();
@@ -6336,8 +9970,16 @@ fn apply_indent_heuristic_changes<'a>(
 
     let old_strs: Vec<&str> = old_lines.iter().map(|(s, _)| *s).collect();
     let new_strs: Vec<&str> = new_lines.iter().map(|(s, _)| *s).collect();
-    compact_change_groups(&old_lines, &old_strs, &mut rchg1, &rchg2);
-    compact_change_groups(&new_lines, &new_strs, &mut rchg2, &rchg1);
+    compact_and_rediff_change_groups(
+        &old_lines,
+        &old_strs,
+        &new_lines,
+        &new_strs,
+        &mut rchg1,
+        &mut rchg2,
+        use_indent_heuristic,
+        rediff_backend,
+    );
 
     let mut out = Vec::with_capacity(old_lines.len() + new_lines.len());
     let (mut i1, mut i2) = (0usize, 0usize);
@@ -6370,10 +10012,71 @@ fn truncate_funcname_like_git(line: &str) -> &str {
     line[..end].trim_end()
 }
 
-/// Append Git's function-context suffix to each hunk header using the shared
-/// `utils::funcname` rule (ADR-LG-08 item 2 / M-GCTX X5).
-fn append_function_context(hunks: String, old_text: &str) -> String {
-    append_function_context_with_regex(hunks, old_text, None, false)
+/// Format a unified diff hunk header (`@@ -old +new @@`) with an optional
+/// Git-compatible function-context suffix computed directly from `old_lines`,
+/// avoiding a second full-patch rewrite pass.
+fn format_hunk_header_with_funcname(
+    old_start: usize,
+    old_count: usize,
+    new_start: usize,
+    new_count: usize,
+    old_lines: Option<&[&str]>,
+) -> String {
+    let base =
+        crate::utils::diff_format::format_hunk_header(old_start, old_count, new_start, new_count);
+    if let Some(lines) = old_lines {
+        let candidate_idx = if old_count == 0 {
+            old_start.checked_sub(1)
+        } else {
+            old_start.checked_sub(2)
+        };
+        if let Some(raw_name) = candidate_idx
+            .and_then(|index| crate::utils::funcname::function_name_with(None, lines, index))
+        {
+            let name = truncate_funcname_like_git(&raw_name);
+            if !name.is_empty() {
+                return format!("{base} {name}");
+            }
+        }
+    }
+    base
+}
+
+/// Resolve the configured `diff.<driver>.xfuncname` (preferred) or
+/// `diff.<driver>.funcname` regex for `path`, caching compiled regexes by
+/// driver name across a diff/log batch (`DFP-28` / `#913`).
+///
+/// Uses the storage-agnostic cascaded config reader (`-c` > local > global >
+/// system) so SQLite and pure-Redb behave identically.
+pub(crate) async fn resolve_funcname_regex_for_path<'a>(
+    path: &Path,
+    driver_cache: &'a mut HashMap<String, Option<regex::Regex>>,
+) -> Option<&'a regex::Regex> {
+    let driver = crate::utils::attributes::diff_driver_for_path(path)?;
+    if !driver_cache.contains_key(&driver) {
+        let xkey = format!("diff.{driver}.xfuncname");
+        let fkey = format!("diff.{driver}.funcname");
+        let pattern = match crate::internal::config::read_cascaded_config_value_strict(
+            crate::internal::config::LocalIdentityTarget::CurrentRepo,
+            &xkey,
+        )
+        .await
+        {
+            Ok(Some(value)) => Some(value),
+            _ => match crate::internal::config::read_cascaded_config_value_strict(
+                crate::internal::config::LocalIdentityTarget::CurrentRepo,
+                &fkey,
+            )
+            .await
+            {
+                Ok(Some(value)) => Some(value),
+                _ => None,
+            },
+        };
+        let compiled = pattern.and_then(|pat| regex::Regex::new(&pat).ok());
+        driver_cache.insert(driver.clone(), compiled);
+    }
+    driver_cache.get(&driver).and_then(Option::as_ref)
 }
 
 /// Append (or replace when `replace_existing` is true) Git's function-context
@@ -6480,18 +10183,19 @@ pub(crate) fn normalize_ignore_cr_at_eol(line: &str) -> String {
 
 /// Compute the unified-diff hunk body for `old_text` vs `new_text` at `context`
 /// lines, comparing lines through `normalize` (e.g. whitespace-insensitive for
-/// `-w`) while EMITTING the original line text. Returns an empty string when the
-/// two sides are equal under `normalize` (so the caller drops the file, matching
+/// `-w`) while EMITTING the original line text. Writes nothing when the two
+/// sides are equal under `normalize` (so the caller drops the file, matching
 /// `git diff -w`). Context lines are emitted from the new (post-image) side, as
 /// Git does; deletes from the old side, inserts from the new side.
-fn compute_unified_hunks_normalized(
+fn compute_unified_hunks_normalized_into(
     old_text: &str,
     new_text: &str,
     context: usize,
     inter_hunk_context: usize,
     diff_algorithm: &DiffAlgorithm,
     normalize: fn(&str) -> String,
-) -> String {
+    writer: &mut BoundedDiffWriter,
+) -> Result<(), DiffBudgetExceeded> {
     let old_lines: Vec<&str> = old_text.lines().collect();
     let new_lines: Vec<&str> = new_text.lines().collect();
     let old_norm: Vec<String> = old_lines.iter().map(|l| normalize(l)).collect();
@@ -6507,24 +10211,54 @@ fn compute_unified_hunks_normalized(
             materialize_indexed_changes(&indexed, &old_lines, &new_lines)
         }
         _ => {
+            let backend = diff_algorithm.backend();
             let diff = TextDiff::configure()
-                .algorithm(diff_algorithm.backend())
+                .algorithm(backend)
                 .diff_slices(&old_norm_ref, &new_norm_ref);
-            let mut changes = Vec::with_capacity(old_lines.len() + new_lines.len());
+            let mut rchg1 = vec![true; old_lines.len()];
+            let mut rchg2 = vec![true; new_lines.len()];
             for change in diff.iter_all_changes() {
-                let tag = change.tag();
-                let text = match tag {
-                    ChangeTag::Delete => change.old_index().map(|i| old_lines[i]).unwrap_or(""),
-                    ChangeTag::Insert => change.new_index().map(|i| new_lines[i]).unwrap_or(""),
+                if change.tag() == ChangeTag::Equal {
+                    if let Some(oi) = change.old_index() {
+                        rchg1[oi] = false;
+                    }
+                    if let Some(ni) = change.new_index() {
+                        rchg2[ni] = false;
+                    }
+                }
+            }
+            if diff_algorithm.indent_heuristic()
+                || matches!(diff_algorithm.inner(), DiffAlgorithm::Histogram)
+            {
+                compact_and_rediff_change_groups(
+                    &old_norm_ref,
+                    &old_lines,
+                    &new_norm_ref,
+                    &new_lines,
+                    &mut rchg1,
+                    &mut rchg2,
+                    diff_algorithm.indent_heuristic(),
+                    backend,
+                );
+            }
+            let mut changes = Vec::with_capacity(old_lines.len() + new_lines.len());
+            let (mut i1, mut i2) = (0usize, 0usize);
+            while i1 < old_lines.len() || i2 < new_lines.len() {
+                while i1 < old_lines.len() && rchg1[i1] {
+                    changes.push((ChangeTag::Delete, old_lines[i1]));
+                    i1 += 1;
+                }
+                while i2 < new_lines.len() && rchg2[i2] {
+                    changes.push((ChangeTag::Insert, new_lines[i2]));
+                    i2 += 1;
+                }
+                if i1 < old_lines.len() && i2 < new_lines.len() {
                     // Context: both sides are equal under `normalize`; Git emits
-                    // the post-image (new) line, falling back to the old side.
-                    ChangeTag::Equal => change
-                        .new_index()
-                        .map(|i| new_lines[i])
-                        .or_else(|| change.old_index().map(|i| old_lines[i]))
-                        .unwrap_or(""),
-                };
-                changes.push((tag, text));
+                    // the post-image (new) line.
+                    changes.push((ChangeTag::Equal, new_lines[i2]));
+                    i1 += 1;
+                    i2 += 1;
+                }
             }
             changes
         }
@@ -6533,12 +10267,7 @@ fn compute_unified_hunks_normalized(
         .into_iter()
         .map(|(tag, text)| (tag, text, true))
         .collect();
-    assemble_unified_hunks(
-        &changes_with_eol,
-        context,
-        inter_hunk_context,
-        old_text.len() + new_text.len(),
-    )
+    assemble_unified_hunks_into(&changes_with_eol, context, inter_hunk_context, None, writer)
 }
 
 /// A contiguous change group of a diff: `chg1` old lines starting at 0-based old
@@ -6558,8 +10287,8 @@ fn mark_ignored_change_groups(
     groups: &mut [DiffChangeGroup],
     old_recs: &[&str],
     new_recs: &[&str],
-    cmp_old: &[String],
-    cmp_new: &[String],
+    cmp_old: &[&str],
+    cmp_new: &[&str],
     has_normalize: bool,
     ignore_blank: bool,
     ignore_regexes: &[regex::Regex],
@@ -6609,8 +10338,38 @@ pub(crate) fn compute_unified_hunks_with_options(
     function_context: bool,
     inter_hunk_context: usize,
 ) -> String {
+    let mut writer =
+        BoundedDiffWriter::unbounded(((old_text.len() + new_text.len()) / 16).max(256));
+    let _ = compute_unified_hunks_with_options_into(
+        old_text,
+        new_text,
+        context,
+        diff_algorithm,
+        ws_normalize,
+        ignore_blank,
+        ignore_regexes,
+        function_context,
+        inter_hunk_context,
+        &mut writer,
+    );
+    writer.into_string()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_unified_hunks_with_options_into(
+    old_text: &str,
+    new_text: &str,
+    context: usize,
+    diff_algorithm: &DiffAlgorithm,
+    ws_normalize: Option<fn(&str) -> String>,
+    ignore_blank: bool,
+    ignore_regexes: &[regex::Regex],
+    function_context: bool,
+    inter_hunk_context: usize,
+    writer: &mut BoundedDiffWriter,
+) -> Result<(), DiffBudgetExceeded> {
     if function_context {
-        compute_unified_hunks_function_context_inner(
+        compute_unified_hunks_function_context_inner_into(
             old_text,
             new_text,
             context,
@@ -6619,9 +10378,10 @@ pub(crate) fn compute_unified_hunks_with_options(
             ws_normalize,
             ignore_blank,
             ignore_regexes,
+            writer,
         )
     } else if ignore_blank || !ignore_regexes.is_empty() {
-        compute_unified_hunks_ignore_blank_inner(
+        compute_unified_hunks_ignore_blank_inner_into(
             old_text,
             new_text,
             context,
@@ -6630,23 +10390,26 @@ pub(crate) fn compute_unified_hunks_with_options(
             ws_normalize,
             ignore_blank,
             ignore_regexes,
+            writer,
         )
     } else if let Some(normalize) = ws_normalize {
-        compute_unified_hunks_normalized(
+        compute_unified_hunks_normalized_into(
             old_text,
             new_text,
             context,
             inter_hunk_context,
             diff_algorithm,
             normalize,
+            writer,
         )
     } else {
-        compute_unified_hunks_with_inter_hunk_context(
+        compute_unified_hunks_with_inter_hunk_context_into(
             old_text,
             new_text,
             context,
             inter_hunk_context,
             diff_algorithm,
+            writer,
         )
     }
 }
@@ -6696,7 +10459,7 @@ fn extend_hunk_group(
 /// `XDL_EMIT_FUNCCONTEXT` expansion using `utils::funcname`'s default header
 /// rule and composing with `--ignore-blank-lines` and whitespace normalizers.
 #[allow(clippy::too_many_arguments)]
-fn compute_unified_hunks_function_context_inner(
+fn compute_unified_hunks_function_context_inner_into(
     old_text: &str,
     new_text: &str,
     context: usize,
@@ -6705,7 +10468,8 @@ fn compute_unified_hunks_function_context_inner(
     normalize: Option<fn(&str) -> String>,
     ignore_blank: bool,
     ignore_regexes: &[regex::Regex],
-) -> String {
+    writer: &mut BoundedDiffWriter,
+) -> Result<(), DiffBudgetExceeded> {
     let old_lines: Vec<&str> = if old_text.is_empty() {
         Vec::new()
     } else {
@@ -6727,27 +10491,27 @@ fn compute_unified_hunks_function_context_inner(
     let old_recs = &old_lines[..nrec1];
     let new_recs = &new_lines[..nrec2];
 
-    let to_cmp = |recs: &[&str]| -> Vec<String> {
-        match normalize {
-            Some(normalize) => recs.iter().map(|l| normalize(l)).collect(),
-            None => recs.iter().map(|l| l.to_string()).collect(),
-        }
-    };
-    let cmp_old = to_cmp(old_recs);
-    let cmp_new = to_cmp(new_recs);
-    let old_ref: Vec<&str> = cmp_old.iter().map(String::as_str).collect();
-    let new_ref: Vec<&str> = cmp_new.iter().map(String::as_str).collect();
+    let norm_old: Option<Vec<String>> = normalize.map(|f| old_recs.iter().map(|l| f(l)).collect());
+    let norm_new: Option<Vec<String>> = normalize.map(|f| new_recs.iter().map(|l| f(l)).collect());
+    let norm_old_ref: Option<Vec<&str>> = norm_old
+        .as_ref()
+        .map(|v| v.iter().map(String::as_str).collect());
+    let norm_new_ref: Option<Vec<&str>> = norm_new
+        .as_ref()
+        .map(|v| v.iter().map(String::as_str).collect());
+    let old_ref: &[&str] = norm_old_ref.as_deref().unwrap_or(old_recs);
+    let new_ref: &[&str] = norm_new_ref.as_deref().unwrap_or(new_recs);
     let indexed_changes = match diff_algorithm.inner() {
         DiffAlgorithm::Anchored(anchors) => {
             let anchor_lines = raw_anchor_records(new_text);
-            anchored_indexed_changes(&old_ref, &new_ref, &anchor_lines, anchors)
+            anchored_indexed_changes(old_ref, new_ref, &anchor_lines, anchors)
         }
         _ => {
             let mut changes = Vec::with_capacity(old_ref.len() + new_ref.len());
             append_similar_range(
-                &old_ref,
+                old_ref,
                 0..old_ref.len(),
-                &new_ref,
+                new_ref,
                 0..new_ref.len(),
                 diff_algorithm.backend(),
                 &mut changes,
@@ -6803,8 +10567,8 @@ fn compute_unified_hunks_function_context_inner(
             &mut groups,
             old_recs,
             new_recs,
-            &cmp_old,
-            &cmp_new,
+            old_ref,
+            new_ref,
             normalize.is_some(),
             ignore_blank,
             ignore_regexes,
@@ -6823,7 +10587,7 @@ fn compute_unified_hunks_function_context_inner(
     };
 
     let max_ignorable = context;
-    let mut out = String::with_capacity(((old_text.len() + new_text.len()) / 16).max(256));
+    let mut funcname_lines: Option<Vec<&str>> = None;
     let mut prev_e1 = 0usize;
     let mut prev_end_group = 0usize;
     let mut start = 0usize;
@@ -6945,44 +10709,46 @@ fn compute_unified_hunks_function_context_inner(
         let new_count = e2 - s2;
         let old_start = if old_count == 0 { s1 } else { s1 + 1 };
         let new_start = if new_count == 0 { s2 } else { s2 + 1 };
-        let _ = writeln!(
-            out,
-            "{}",
-            crate::utils::diff_format::format_hunk_header(
-                old_start, old_count, new_start, new_count,
-            )
+        let fn_lines = funcname_lines.get_or_insert_with(|| old_text.lines().collect());
+        let hunk_header = format_hunk_header_with_funcname(
+            old_start,
+            old_count,
+            new_start,
+            new_count,
+            Some(fn_lines.as_slice()),
         );
+        writer.write_hunk_header(&hunk_header)?;
 
         let mut pos2 = s2;
         for g in &groups[start..=lxch] {
             for (offset, line) in new_recs[pos2..g.i2].iter().enumerate() {
-                let _ = writeln!(out, " {line}");
+                writer.write_prefixed_line(' ', line)?;
                 let new_idx = pos2 + offset;
                 if new_idx + 1 == nrec2 && !new_has_trailing_nl {
-                    let _ = writeln!(out, "\\ No newline at end of file");
+                    writer.write_no_newline_marker()?;
                 }
             }
             for (offset, line) in old_recs[g.i1..g.i1 + g.chg1].iter().enumerate() {
-                let _ = writeln!(out, "-{line}");
+                writer.write_prefixed_line('-', line)?;
                 let old_idx = g.i1 + offset;
                 if old_idx + 1 == nrec1 && !old_has_trailing_nl {
-                    let _ = writeln!(out, "\\ No newline at end of file");
+                    writer.write_no_newline_marker()?;
                 }
             }
             for (offset, line) in new_recs[g.i2..g.i2 + g.chg2].iter().enumerate() {
-                let _ = writeln!(out, "+{line}");
+                writer.write_prefixed_line('+', line)?;
                 let new_idx = g.i2 + offset;
                 if new_idx + 1 == nrec2 && !new_has_trailing_nl {
-                    let _ = writeln!(out, "\\ No newline at end of file");
+                    writer.write_no_newline_marker()?;
                 }
             }
             pos2 = g.i2 + g.chg2;
         }
         for (offset, line) in new_recs[pos2..e2].iter().enumerate() {
-            let _ = writeln!(out, " {line}");
+            writer.write_prefixed_line(' ', line)?;
             let new_idx = pos2 + offset;
             if new_idx + 1 == nrec2 && !new_has_trailing_nl {
-                let _ = writeln!(out, "\\ No newline at end of file");
+                writer.write_no_newline_marker()?;
             }
         }
 
@@ -6991,7 +10757,7 @@ fn compute_unified_hunks_function_context_inner(
         start = lxch + 1;
     }
 
-    append_function_context(out, old_text)
+    Ok(())
 }
 
 /// Compute the unified-diff hunk body for `--ignore-blank-lines`, faithfully
@@ -7033,7 +10799,9 @@ fn compute_unified_hunks_ignore_blank(
     context: usize,
     diff_algorithm: &DiffAlgorithm,
 ) -> String {
-    compute_unified_hunks_ignore_blank_inner(
+    let mut writer =
+        BoundedDiffWriter::unbounded(((old_text.len() + new_text.len()) / 16).max(256));
+    let _ = compute_unified_hunks_ignore_blank_inner_into(
         old_text,
         new_text,
         context,
@@ -7042,7 +10810,9 @@ fn compute_unified_hunks_ignore_blank(
         None,
         true,
         &[],
-    )
+        &mut writer,
+    );
+    writer.into_string()
 }
 
 /// `--ignore-blank-lines` composed with a whitespace normalizer (see
@@ -7055,7 +10825,9 @@ fn compute_unified_hunks_ignore_blank_normalized(
     diff_algorithm: &DiffAlgorithm,
     normalize: fn(&str) -> String,
 ) -> String {
-    compute_unified_hunks_ignore_blank_inner(
+    let mut writer =
+        BoundedDiffWriter::unbounded(((old_text.len() + new_text.len()) / 16).max(256));
+    let _ = compute_unified_hunks_ignore_blank_inner_into(
         old_text,
         new_text,
         context,
@@ -7064,11 +10836,13 @@ fn compute_unified_hunks_ignore_blank_normalized(
         Some(normalize),
         true,
         &[],
-    )
+        &mut writer,
+    );
+    writer.into_string()
 }
 
 #[allow(clippy::too_many_arguments)]
-fn compute_unified_hunks_ignore_blank_inner(
+fn compute_unified_hunks_ignore_blank_inner_into(
     old_text: &str,
     new_text: &str,
     context: usize,
@@ -7077,7 +10851,8 @@ fn compute_unified_hunks_ignore_blank_inner(
     normalize: Option<fn(&str) -> String>,
     ignore_blank: bool,
     ignore_regexes: &[regex::Regex],
-) -> String {
+    writer: &mut BoundedDiffWriter,
+) -> Result<(), DiffBudgetExceeded> {
     // Raw records: split on '\n' WITHOUT trimming '\r', so a `\r`-only CRLF blank
     // line is non-empty (Git does not treat it as blank without a whitespace flag),
     // and so emitted lines keep their original bytes.
@@ -7102,31 +10877,29 @@ fn compute_unified_hunks_ignore_blank_inner(
     let old_recs = &old_lines[..nrec1];
     let new_recs = &new_lines[..nrec2];
 
-    // Comparison lines: normalized when composing a whitespace flag, else a copy of
-    // the raw records. The diff and blank classification run on these; emission uses
-    // the original `old_recs`/`new_recs`. `cmp_*`/`*_ref` live to function scope so
-    // the borrowed `diff` outlives them.
-    let to_cmp = |recs: &[&str]| -> Vec<String> {
-        match normalize {
-            Some(normalize) => recs.iter().map(|l| normalize(l)).collect(),
-            None => recs.iter().map(|l| l.to_string()).collect(),
-        }
-    };
-    let cmp_old = to_cmp(old_recs);
-    let cmp_new = to_cmp(new_recs);
-    let old_ref: Vec<&str> = cmp_old.iter().map(String::as_str).collect();
-    let new_ref: Vec<&str> = cmp_new.iter().map(String::as_str).collect();
+    // Comparison lines: normalized when composing a whitespace flag, else borrow
+    // the raw record slices directly without per-line `String` cloning.
+    let norm_old: Option<Vec<String>> = normalize.map(|f| old_recs.iter().map(|l| f(l)).collect());
+    let norm_new: Option<Vec<String>> = normalize.map(|f| new_recs.iter().map(|l| f(l)).collect());
+    let norm_old_ref: Option<Vec<&str>> = norm_old
+        .as_ref()
+        .map(|v| v.iter().map(String::as_str).collect());
+    let norm_new_ref: Option<Vec<&str>> = norm_new
+        .as_ref()
+        .map(|v| v.iter().map(String::as_str).collect());
+    let old_ref: &[&str] = norm_old_ref.as_deref().unwrap_or(old_recs);
+    let new_ref: &[&str] = norm_new_ref.as_deref().unwrap_or(new_recs);
     let indexed_changes = match diff_algorithm.inner() {
         DiffAlgorithm::Anchored(anchors) => {
             let anchor_lines = raw_anchor_records(new_text);
-            anchored_indexed_changes(&old_ref, &new_ref, &anchor_lines, anchors)
+            anchored_indexed_changes(old_ref, new_ref, &anchor_lines, anchors)
         }
         _ => {
             let mut changes = Vec::with_capacity(old_ref.len() + new_ref.len());
             append_similar_range(
-                &old_ref,
+                old_ref,
                 0..old_ref.len(),
-                &new_ref,
+                new_ref,
                 0..new_ref.len(),
                 diff_algorithm.backend(),
                 &mut changes,
@@ -7191,15 +10964,15 @@ fn compute_unified_hunks_ignore_blank_inner(
         &mut groups,
         old_recs,
         new_recs,
-        &cmp_old,
-        &cmp_new,
+        old_ref,
+        new_ref,
         normalize.is_some(),
         ignore_blank,
         ignore_regexes,
     );
 
     let max_ignorable = context;
-    let mut out = String::with_capacity(((old_text.len() + new_text.len()) / 16).max(256));
+    let mut funcname_lines: Option<Vec<&str>> = None;
 
     // Emit loop: mirrors `xdl_emit_diff`'s hunk iteration over `xdl_get_hunk`.
     let mut start = 0usize;
@@ -7240,19 +11013,21 @@ fn compute_unified_hunks_ignore_blank_inner(
         let e1 = last.i1 + last.chg1 + lctx;
         let e2 = last.i2 + last.chg2 + lctx;
 
-        // Header (Libra format: always `-s,c +s,c`, no section heading). A
-        // zero-count side anchors at its position rather than position+1.
+        // Header (Libra format: always `-s,c +s,c`, with optional funcname suffix).
+        // A zero-count side anchors at its position rather than position+1.
         let old_count = e1 - s1;
         let new_count = e2 - s2;
         let old_start = if old_count == 0 { s1 } else { s1 + 1 };
         let new_start = if new_count == 0 { s2 } else { s2 + 1 };
-        let _ = writeln!(
-            out,
-            "{}",
-            crate::utils::diff_format::format_hunk_header(
-                old_start, old_count, new_start, new_count,
-            )
+        let fn_lines = funcname_lines.get_or_insert_with(|| old_text.lines().collect());
+        let hunk_header = format_hunk_header_with_funcname(
+            old_start,
+            old_count,
+            new_start,
+            new_count,
+            Some(fn_lines.as_slice()),
         );
+        writer.write_hunk_header(&hunk_header)?;
 
         // Emit body: context, then each group's deletions and insertions in order.
         // Context lines come from the NEW (post-image) side — identical to the old
@@ -7261,31 +11036,31 @@ fn compute_unified_hunks_ignore_blank_inner(
         let mut pos2 = s2;
         for g in &groups[start..=lxch] {
             for line in &new_recs[pos2..g.i2] {
-                let _ = writeln!(out, " {line}");
+                writer.write_prefixed_line(' ', line)?;
             }
             for line in &old_recs[g.i1..g.i1 + g.chg1] {
-                let _ = writeln!(out, "-{line}");
+                writer.write_prefixed_line('-', line)?;
             }
             for line in &new_recs[g.i2..g.i2 + g.chg2] {
-                let _ = writeln!(out, "+{line}");
+                writer.write_prefixed_line('+', line)?;
             }
             pos2 = g.i2 + g.chg2;
         }
         for line in &new_recs[pos2..e2] {
-            let _ = writeln!(out, " {line}");
+            writer.write_prefixed_line(' ', line)?;
         }
 
         start = lxch + 1;
     }
 
-    append_function_context(out, old_text)
+    Ok(())
 }
 
 /// Count added (`+`) and removed (`-`) lines in a unified-diff hunk BODY (no file
 /// header). Used to recompute per-file insertion/deletion counts after a `-w`
 /// re-diff drops whitespace-only changes. Hunk headers (`@@`) and context lines
 /// (leading space) are ignored.
-fn count_body_changes(body: &str) -> (usize, usize) {
+pub(crate) fn count_body_changes(body: &str) -> (usize, usize) {
     let mut insertions = 0;
     let mut deletions = 0;
     for line in body.lines() {
@@ -7298,25 +11073,46 @@ fn count_body_changes(body: &str) -> (usize, usize) {
     (insertions, deletions)
 }
 
+fn unified_edit_line_min_bytes(line: UnifiedEditLine<'_>) -> u64 {
+    let (txt, has_newline) = match line {
+        UnifiedEditLine::Context(_, _, txt, has_newline)
+        | UnifiedEditLine::Delete(_, txt, has_newline)
+        | UnifiedEditLine::Insert(_, txt, has_newline) => (txt, has_newline),
+    };
+    (txt.len() as u64)
+        .saturating_add(2)
+        .saturating_add(if has_newline {
+            0
+        } else {
+            NO_NEWLINE_MARKER.len() as u64
+        })
+}
+
 /// Assemble a unified-diff hunk body (the `@@ … @@` blocks, no file header) from
-/// an ordered edit list of `(tag, line)` pairs at `context` lines of surrounding
-/// context — a context-parameterized port of git_internal's private
-/// `compute_unified_diff` rolling-context assembler. Shared by the plain `-U<n>`
-/// path (lines from a normal line diff) and the whitespace-ignoring `-w` path
-/// (the diff is computed on a normalized view but the ORIGINAL line text is
-/// emitted). `size_hint` is the combined input length for output preallocation.
-fn assemble_unified_hunks(
+/// an ordered edit list of `(tag, line, has_newline)` triples at `context` lines
+/// of surrounding context — a context-parameterized port of git_internal's
+/// private `compute_unified_diff` rolling-context assembler. Shared by the plain
+/// `-U<n>` path (lines from a normal line diff) and the whitespace-ignoring `-w`
+/// path (the diff is computed on a normalized view but the ORIGINAL line text is
+/// emitted). Enforces `writer`'s byte budget incrementally both before buffering
+/// guaranteed hunk lines and on every emitted line.
+fn assemble_unified_hunks_into(
     changes: &[(ChangeTag, &str, bool)],
     context: usize,
     inter_hunk_context: usize,
-    size_hint: usize,
-) -> String {
-    let mut out = String::with_capacity((size_hint / 16).max(256));
+    funcname_old_text: Option<&str>,
+    writer: &mut BoundedDiffWriter,
+) -> Result<(), DiffBudgetExceeded> {
     // Not `with_capacity(context)`: `context` is caller-supplied (`-U<n>`) and may
     // be arbitrarily large; preallocating it would let `-U99999999999` OOM/panic.
     let mut prefix_ctx: VecDeque<UnifiedEditLine> = VecDeque::new();
+    let mut prefix_ctx_min_bytes = 0u64;
     let mut cur_hunk: Vec<UnifiedEditLine> = Vec::new();
+    let mut cur_hunk_min_bytes = 0u64;
     let mut eq_run: Vec<UnifiedEditLine> = Vec::new();
+    let mut eq_run_total_bytes = 0u64;
+    let mut eq_run_guaranteed_bytes = 0u64;
+    let mut funcname_lines: Option<Vec<&str>> = None;
     let mut in_hunk = false;
     let mut last_old_seen = 0usize;
     let mut last_new_seen = 0usize;
@@ -7338,20 +11134,38 @@ fn assemble_unified_hunks(
                     line,
                     has_newline,
                 );
+                let entry_bytes = unified_edit_line_min_bytes(entry);
                 if in_hunk {
                     eq_run.push(entry);
+                    eq_run_total_bytes = eq_run_total_bytes.saturating_add(entry_bytes);
+                    // The first `context` equal lines after a change are always
+                    // emitted (either as trailing context on flush or as bridging
+                    // lines if another change arrives), so enforce budget early.
+                    if eq_run.len() <= context {
+                        eq_run_guaranteed_bytes =
+                            eq_run_guaranteed_bytes.saturating_add(entry_bytes);
+                        writer.check_additional(
+                            cur_hunk_min_bytes.saturating_add(eq_run_guaranteed_bytes),
+                        )?;
+                    }
                     if eq_run.len() > max_common {
-                        flush_unified_hunk(
-                            &mut out,
+                        flush_unified_hunk_into(
+                            writer,
                             &mut cur_hunk,
                             &mut eq_run,
                             &mut prefix_ctx,
+                            &mut prefix_ctx_min_bytes,
                             context,
                             hunk_anchor_old,
                             hunk_anchor_new,
                             &mut last_old_seen,
                             &mut last_new_seen,
-                        );
+                            funcname_old_text,
+                            &mut funcname_lines,
+                        )?;
+                        cur_hunk_min_bytes = 0;
+                        eq_run_total_bytes = 0;
+                        eq_run_guaranteed_bytes = 0;
                         in_hunk = false;
                     }
                 } else {
@@ -7360,8 +11174,12 @@ fn assemble_unified_hunks(
                     // including 0 (git_internal's original `len == context` check
                     // only worked for its hard-coded 3 — at 0 it never trimmed).
                     prefix_ctx.push_back(entry);
+                    prefix_ctx_min_bytes = prefix_ctx_min_bytes.saturating_add(entry_bytes);
                     while prefix_ctx.len() > context {
-                        prefix_ctx.pop_front();
+                        if let Some(dropped) = prefix_ctx.pop_front() {
+                            prefix_ctx_min_bytes = prefix_ctx_min_bytes
+                                .saturating_sub(unified_edit_line_min_bytes(dropped));
+                        }
                     }
                 }
                 // Record this equal line as the last consumed position on both
@@ -7376,68 +11194,96 @@ fn assemble_unified_hunks(
             }
             ChangeTag::Delete => {
                 let entry = UnifiedEditLine::Delete(old_line_no, line, has_newline);
+                let entry_bytes = unified_edit_line_min_bytes(entry);
                 old_line_no += 1;
                 if !in_hunk {
+                    let needed = prefix_ctx_min_bytes.saturating_add(entry_bytes);
+                    writer.check_additional(needed)?;
                     hunk_anchor_old = last_old_seen;
                     hunk_anchor_new = last_new_seen;
-                    cur_hunk.extend(prefix_ctx.iter().copied());
-                    prefix_ctx.clear();
+                    cur_hunk.extend(prefix_ctx.drain(..));
+                    cur_hunk_min_bytes = prefix_ctx_min_bytes;
+                    prefix_ctx_min_bytes = 0;
                     in_hunk = true;
                 }
+                let next_cur_bytes = cur_hunk_min_bytes
+                    .saturating_add(eq_run_total_bytes)
+                    .saturating_add(entry_bytes);
+                writer.check_additional(next_cur_bytes)?;
                 if !eq_run.is_empty() {
                     cur_hunk.append(&mut eq_run);
+                    eq_run_total_bytes = 0;
+                    eq_run_guaranteed_bytes = 0;
                 }
+                cur_hunk_min_bytes = next_cur_bytes;
                 cur_hunk.push(entry);
             }
             ChangeTag::Insert => {
                 let entry = UnifiedEditLine::Insert(new_line_no, line, has_newline);
+                let entry_bytes = unified_edit_line_min_bytes(entry);
                 new_line_no += 1;
                 if !in_hunk {
+                    let needed = prefix_ctx_min_bytes.saturating_add(entry_bytes);
+                    writer.check_additional(needed)?;
                     hunk_anchor_old = last_old_seen;
                     hunk_anchor_new = last_new_seen;
-                    cur_hunk.extend(prefix_ctx.iter().copied());
-                    prefix_ctx.clear();
+                    cur_hunk.extend(prefix_ctx.drain(..));
+                    cur_hunk_min_bytes = prefix_ctx_min_bytes;
+                    prefix_ctx_min_bytes = 0;
                     in_hunk = true;
                 }
+                let next_cur_bytes = cur_hunk_min_bytes
+                    .saturating_add(eq_run_total_bytes)
+                    .saturating_add(entry_bytes);
+                writer.check_additional(next_cur_bytes)?;
                 if !eq_run.is_empty() {
                     cur_hunk.append(&mut eq_run);
+                    eq_run_total_bytes = 0;
+                    eq_run_guaranteed_bytes = 0;
                 }
+                cur_hunk_min_bytes = next_cur_bytes;
                 cur_hunk.push(entry);
             }
         }
     }
 
     if in_hunk {
-        flush_unified_hunk(
-            &mut out,
+        flush_unified_hunk_into(
+            writer,
             &mut cur_hunk,
             &mut eq_run,
             &mut prefix_ctx,
+            &mut prefix_ctx_min_bytes,
             context,
             hunk_anchor_old,
             hunk_anchor_new,
             &mut last_old_seen,
             &mut last_new_seen,
-        );
+            funcname_old_text,
+            &mut funcname_lines,
+        )?;
     }
 
-    out
+    Ok(())
 }
 
-/// Flush the current hunk to `out`, taking up to `context` trailing equal lines
-/// and preserving up to `context` of them as the prefix of the next hunk.
+/// Flush the current hunk to `writer`, taking up to `context` trailing equal
+/// lines and preserving up to `context` of them as the prefix of the next hunk.
 #[allow(clippy::too_many_arguments)]
-fn flush_unified_hunk<'a>(
-    out: &mut String,
+fn flush_unified_hunk_into<'a>(
+    writer: &mut BoundedDiffWriter,
     cur_hunk: &mut Vec<UnifiedEditLine<'a>>,
     eq_run: &mut Vec<UnifiedEditLine<'a>>,
     prefix_ctx: &mut VecDeque<UnifiedEditLine<'a>>,
+    prefix_ctx_min_bytes: &mut u64,
     context: usize,
     hunk_anchor_old: usize,
     hunk_anchor_new: usize,
     last_old_seen: &mut usize,
     last_new_seen: &mut usize,
-) {
+    funcname_old_text: Option<&'a str>,
+    funcname_lines: &mut Option<Vec<&'a str>>,
+) -> Result<(), DiffBudgetExceeded> {
     let trail_to_take = eq_run.len().min(context);
     for entry in eq_run.iter().take(trail_to_take) {
         cur_hunk.push(*entry);
@@ -7473,7 +11319,7 @@ fn flush_unified_hunk<'a>(
     if old_count == 0 && new_count == 0 {
         cur_hunk.clear();
         eq_run.clear();
-        return;
+        return Ok(());
     }
 
     // For a zero-count side (pure insert → no old lines, pure delete → no new
@@ -7482,18 +11328,26 @@ fn flush_unified_hunk<'a>(
     // line k, `… +k,0 @@` after new line k, and `-0,0` / `+0,0` at start of file.
     let old_start = old_first.unwrap_or(hunk_anchor_old);
     let new_start = new_first.unwrap_or(hunk_anchor_new);
-    let _ = writeln!(
-        out,
-        "{}",
-        crate::utils::diff_format::format_hunk_header(old_start, old_count, new_start, new_count)
+    let old_lines_slice = funcname_old_text.map(|old_text| {
+        funcname_lines
+            .get_or_insert_with(|| old_text.lines().collect())
+            .as_slice()
+    });
+    let hunk_header = format_hunk_header_with_funcname(
+        old_start,
+        old_count,
+        new_start,
+        new_count,
+        old_lines_slice,
     );
+    writer.write_hunk_header(&hunk_header)?;
 
     for &e in cur_hunk.iter() {
         match e {
             UnifiedEditLine::Context(o, n, txt, has_newline) => {
-                let _ = writeln!(out, " {txt}");
+                writer.write_prefixed_line(' ', txt)?;
                 if !has_newline {
-                    let _ = writeln!(out, "\\ No newline at end of file");
+                    writer.write_no_newline_marker()?;
                 }
                 if let Some(o) = o {
                     *last_old_seen = (*last_old_seen).max(o);
@@ -7503,16 +11357,16 @@ fn flush_unified_hunk<'a>(
                 }
             }
             UnifiedEditLine::Delete(o, txt, has_newline) => {
-                let _ = writeln!(out, "-{txt}");
+                writer.write_prefixed_line('-', txt)?;
                 if !has_newline {
-                    let _ = writeln!(out, "\\ No newline at end of file");
+                    writer.write_no_newline_marker()?;
                 }
                 *last_old_seen = (*last_old_seen).max(o);
             }
             UnifiedEditLine::Insert(n, txt, has_newline) => {
-                let _ = writeln!(out, "+{txt}");
+                writer.write_prefixed_line('+', txt)?;
                 if !has_newline {
-                    let _ = writeln!(out, "\\ No newline at end of file");
+                    writer.write_no_newline_marker()?;
                 }
                 *last_new_seen = (*last_new_seen).max(n);
             }
@@ -7520,15 +11374,19 @@ fn flush_unified_hunk<'a>(
     }
 
     prefix_ctx.clear();
+    *prefix_ctx_min_bytes = 0;
     if context > 0 {
         let keep_start = eq_run.len().saturating_sub(context);
-        for entry in eq_run.iter().skip(keep_start) {
-            prefix_ctx.push_back(*entry);
+        for &entry in eq_run.iter().skip(keep_start) {
+            *prefix_ctx_min_bytes =
+                prefix_ctx_min_bytes.saturating_add(unified_edit_line_min_bytes(entry));
+            prefix_ctx.push_back(entry);
         }
     }
 
     cur_hunk.clear();
     eq_run.clear();
+    Ok(())
 }
 
 /// Render the staged (index-vs-HEAD) changes as an uncolorized unified diff.
@@ -7537,8 +11395,12 @@ pub(crate) async fn staged_diff_text() -> Result<String, DiffError> {
     diff_text(true, None, None).await
 }
 
-pub(crate) async fn status_staged_diff_text() -> Result<String, DiffError> {
-    diff_text(true, Some("c/"), Some("i/")).await
+pub(crate) async fn status_staged_diff_text(mnemonic_prefixes: bool) -> Result<String, DiffError> {
+    if mnemonic_prefixes {
+        diff_text(true, Some("c/"), Some("i/")).await
+    } else {
+        diff_text(true, None, None).await
+    }
 }
 
 pub(crate) async fn status_worktree_diff_text() -> Result<String, DiffError> {
@@ -7584,6 +11446,7 @@ async fn diff_text(
         plumbing_raw: false,
         plumbing_raw_with_patch: false,
         plumbing_stat_with_patch: false,
+        patch: false,
         patch_with_raw: false,
         patch_with_stat: false,
         stat_count: None,
@@ -7592,6 +11455,7 @@ async fn diff_text(
         ignore_matching_lines: Vec::new(),
         break_rewrites: None,
         combined_diff: false,
+        combined_all_paths: false,
         function_context: false,
         raw: false,
         compact_summary: false,
@@ -7615,6 +11479,8 @@ async fn diff_text(
         full_index: false,
         src_prefix: src_prefix.map(str::to_string),
         dst_prefix: dst_prefix.map(str::to_string),
+        no_prefix: false,
+        ws_error_highlight: Vec::new(),
         // Git's commit-verbose helper always renders the built-in staged diff;
         // `diff.external` must not replace the editor template or stderr patch.
         no_ext_diff: true,
@@ -7622,11 +11488,14 @@ async fn diff_text(
         no_color_moved: false,
         find_renames: None,
         no_renames: false,
+        find_copies: Vec::new(),
+        find_copies_harder: false,
         rename_limit: None,
         orderfile: None,
         rotate_to: None,
         skip_to: None,
         color_moved_ws: Vec::new(),
+        no_color_moved_ws: false,
         no_relative: false,
         relative: None,
         indent_heuristic: false,
@@ -7634,6 +11503,10 @@ async fn diff_text(
         textconv: false,
         no_textconv: false,
         ext_diff: false,
+        line_prefix: None,
+        output_indicator_new: None,
+        output_indicator_old: None,
+        output_indicator_context: None,
         plumbing_stat_only: false,
         combined_revisions: Vec::new(),
     };
@@ -7647,7 +11520,7 @@ async fn diff_text(
         &DiffAlgorithm::Myers,
     )
     .await?;
-    apply_diff_prefixes(&mut result, &config.prefixes);
+    apply_diff_prefixes_with_quote(&mut result, &config.prefixes, config.quote_path);
     Ok(format_unified_diff(&result))
 }
 
@@ -7655,6 +11528,7 @@ async fn diff_text(
 /// as BOTH a removed (`-`) and an added (`+`) line somewhere in the patch is
 /// "moved". (Git's `plain` semantics — Libra approximates the block modes with
 /// this.) File-header lines (`---`/`+++`) are excluded.
+#[cfg(test)]
 fn moved_line_bodies(
     diff_text: &str,
     ws: options::ColorMovedWs,
@@ -7770,8 +11644,11 @@ fn parse_diff_item(item: &git_internal::diff::DiffItem) -> DiffFileStat {
         raw_diff: data,
         rename_from: None,
         similarity: None,
+        rewrite_dissimilarity: None,
         binary: None,
         check_trailing_blank_start: None,
+        check_old_trailing_blank_start: None,
+        no_index_old_path: None,
         old_id: None,
         new_id: None,
         old_mode: None,
@@ -8215,8 +12092,11 @@ mod test {
             raw_diff: String::new(),
             rename_from: None,
             similarity: None,
+            rewrite_dissimilarity: None,
             binary: None,
             check_trailing_blank_start: None,
+            check_old_trailing_blank_start: None,
+            no_index_old_path: None,
             old_id: None,
             new_id: None,
             old_mode: None,
@@ -8252,8 +12132,18 @@ mod test {
         assert!(files.is_empty(), "no T means the all-or-none set is empty");
         assert!(matches!(
             parse_diff_filter(Some("Q")),
-            Err(DiffError::InvalidDiffFilter(value)) if value == "Q"
+            Err(DiffError::UnknownDiffFilterClass { ch: 'Q', ref raw }) if raw == "Q"
         ));
+        let bogus_err = parse_diff_filter(Some("bogus")).expect_err("bogus must fail");
+        assert_eq!(
+            bogus_err.to_string(),
+            "unknown change class 'o' in --diff-filter=bogus"
+        );
+        let hyphen_err = parse_diff_filter(Some("--format=%s")).expect_err("hyphen must fail");
+        assert_eq!(
+            hyphen_err.to_string(),
+            "unknown change class '-' in --diff-filter=--format=%s"
+        );
         assert!(matches!(
             parse_diff_filter(Some("")),
             Err(DiffError::InvalidDiffFilter(value)) if value.is_empty()
@@ -8519,8 +12409,11 @@ mod test {
                 raw_diff: raw_diff.to_string(),
                 rename_from: None,
                 similarity: None,
+                rewrite_dissimilarity: None,
                 binary: None,
                 check_trailing_blank_start: None,
+                check_old_trailing_blank_start: None,
+                no_index_old_path: None,
                 old_id: None,
                 new_id: None,
                 old_mode: None,
@@ -8566,8 +12459,11 @@ mod test {
     #[test]
     #[serial_test::serial(hash_kind)]
     fn test_diff_algorithms_use_selected_line_anchors() {
-        let old = "void alpha() {\n    one();\n}\n\nvoid beta() {\n    two();\n}\n";
-        let new = "void beta() {\n    two();\n}\n\nvoid alpha() {\n    one();\n}\n";
+        // Myers matches the longer repeated `COMMON` run (LCS=2), whereas
+        // Patience and Histogram anchor on the unique `UNIQUE` line even after
+        // Git's unconditional xdiff change-group compaction.
+        let old = "COMMON\nCOMMON\nUNIQUE\n";
+        let new = "UNIQUE\nCOMMON\nCOMMON\n";
         let myers = compute_unified_hunks(old, new, 3, &DiffAlgorithm::Myers);
         let minimal = compute_unified_hunks(old, new, 3, &DiffAlgorithm::MyersMinimal);
         let patience = compute_unified_hunks(old, new, 3, &DiffAlgorithm::Patience);
@@ -8579,6 +12475,54 @@ mod test {
             !histogram.is_empty() && DiffAlgorithm::Histogram.backend() == Algorithm::Histogram,
             "histogram must select the histogram backend"
         );
+    }
+
+    #[test]
+    fn compact_and_rediff_change_groups_minimizes_shifted_merged_groups() {
+        // t4074#1: pre-compaction histogram matched `b, a` at old[1..3] == new[2..4],
+        // leaving `X` unmatched across a split group. Shifting old[3..8] up merges
+        // with old[0..1], exposing `X` for re-diffing to match Git 2.56 (`t4074#1`).
+        let old = ["Y", "b", "a", "X", "X", "X", "b", "a"];
+        let new = ["X", "Z", "b", "a"];
+        let mut rchg1 = vec![true, false, false, true, true, true, true, true];
+        let mut rchg2 = vec![true, true, false, false];
+        compact_and_rediff_change_groups(
+            &old,
+            &old,
+            &new,
+            &new,
+            &mut rchg1,
+            &mut rchg2,
+            true,
+            Algorithm::Histogram,
+        );
+        assert_eq!(
+            rchg1,
+            vec![true, true, true, true, true, false, false, false]
+        );
+        assert_eq!(rchg2, vec![false, true, false, false]);
+
+        // t4074#4: shifted-group re-diff preserves `-w` normalized comparison keys.
+        let new_raw = ["  X", "Z", "b", "a"];
+        let old_norm: Vec<String> = old.iter().map(|s| s.trim().to_string()).collect();
+        let new_norm: Vec<String> = new_raw.iter().map(|s| s.trim().to_string()).collect();
+        let mut rchg1_ws = vec![true, false, false, true, true, true, true, true];
+        let mut rchg2_ws = vec![true, true, false, false];
+        compact_and_rediff_change_groups(
+            &old_norm,
+            &old,
+            &new_norm,
+            &new_raw,
+            &mut rchg1_ws,
+            &mut rchg2_ws,
+            true,
+            Algorithm::Histogram,
+        );
+        assert_eq!(
+            rchg1_ws,
+            vec![true, true, true, true, true, false, false, false]
+        );
+        assert_eq!(rchg2_ws, vec![false, true, false, false]);
     }
 
     #[test]
@@ -9203,6 +13147,91 @@ mod test {
             vec![(PathBuf::from("tracked.txt"), worktree_hash)]
         );
     }
+
+    #[tokio::test]
+    #[serial(cwd, hash_kind)]
+    async fn for_service_ignores_external_diff() {
+        let _kind = git_internal::hash::set_hash_kind_for_test(git_internal::hash::HashKind::Sha1);
+        let temp_repo = tempdir().unwrap();
+        let marker_dir = tempdir().unwrap();
+        let marker = marker_dir.path().join("ext_called.marker");
+        let driver = marker_dir.path().join("record_ext.sh");
+        fs::write(
+            &driver,
+            format!("#!/bin/sh\necho called > \"{}\"\n", marker.display()),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&driver, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let driver_str = driver.to_string_lossy().into_owned();
+
+        // Pure resolver check with injected env lookup (no process env mutation).
+        let service_args = DiffArgs::for_service(false, None, Vec::new());
+        let human_output = OutputConfig::default();
+        assert_eq!(
+            resolve_external_diff_command_with_env(
+                &service_args,
+                &human_output,
+                Some(&driver_str),
+                |key| (key == "GIT_EXTERNAL_DIFF").then(|| driver_str.clone()),
+            ),
+            None,
+            "DiffArgs::for_service must force no_ext_diff and ignore GIT_EXTERNAL_DIFF"
+        );
+        // Sanity control: regular DiffArgs honors GIT_EXTERNAL_DIFF over diff.external.
+        let regular_args = DiffArgs::default();
+        assert_eq!(
+            resolve_external_diff_command_with_env(
+                &regular_args,
+                &human_output,
+                Some("configured-other"),
+                |key| (key == "GIT_EXTERNAL_DIFF").then(|| driver_str.clone()),
+            ),
+            Some(driver_str.clone()),
+            "regular DiffArgs must prefer GIT_EXTERNAL_DIFF over diff.external"
+        );
+
+        // Full run_diff_with_snapshot_and_env check with injected env lookup.
+        test::setup_with_new_libra_in(temp_repo.path()).await;
+        let _guard = test::ChangeDirGuard::new(temp_repo.path());
+        fs::write("f.txt", "before\n").unwrap();
+        let blob = Blob::from_content("before\n");
+        let storage = ClientStorage::try_init(path::objects()).unwrap();
+        storage.put(&blob.id, &blob.data, blob.get_type()).unwrap();
+        let mut index = Index::new();
+        index
+            .add(IndexEntry::new_from_file(Path::new("f.txt"), blob.id, temp_repo.path()).unwrap());
+        index.save(path::index()).unwrap();
+        fs::write("f.txt", "after\n").unwrap();
+
+        let config = resolve_diff_config(&service_args).await.unwrap();
+        let result = run_diff_with_snapshot_and_env(
+            &service_args,
+            &human_output,
+            &config,
+            None,
+            &[],
+            &DiffAlgorithm::Myers,
+            None,
+            |key| (key == "GIT_EXTERNAL_DIFF").then(|| driver_str.clone()),
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            !result.external_diff_applied,
+            "DiffArgs::for_service must never apply an external diff driver"
+        );
+        assert!(
+            !marker.exists(),
+            "external diff driver script must not be invoked under DiffArgs::for_service"
+        );
+        assert_eq!(result.files_changed, 1);
+        assert!(result.files[0].raw_patch().contains("+after"));
+    }
 }
 
 #[cfg(test)]
@@ -9808,7 +13837,7 @@ mod tests {
             "rendered combined patch must never contain raw CR in headers: {patch:?}"
         );
 
-        let notice = format_unmerged_path_notice(dangerous);
+        let notice = format_unmerged_path_notice(dangerous, true);
         assert_eq!(notice, format!("* Unmerged path {expected_quoted}\n"));
         assert!(!notice.as_bytes().contains(&0x1b));
         assert_eq!(notice.matches('\n').count(), 1);
@@ -9827,7 +13856,7 @@ mod tests {
             "diff --cc conflict.txt\nindex 1111111,2222222..0000000\n--- a/conflict.txt\n+++ b/conflict.txt\n"
         ));
         assert_eq!(
-            format_unmerged_path_notice(Path::new("conflict.txt")),
+            format_unmerged_path_notice(Path::new("conflict.txt"), true),
             "* Unmerged path conflict.txt\n"
         );
 
@@ -9844,8 +13873,11 @@ mod tests {
                 raw_diff: patch,
                 rename_from: None,
                 similarity: None,
+                rewrite_dissimilarity: None,
                 binary: None,
                 check_trailing_blank_start: None,
+                check_old_trailing_blank_start: None,
+                no_index_old_path: None,
                 old_id: None,
                 new_id: None,
                 old_mode: None,
@@ -9856,6 +13888,7 @@ mod tests {
                     mode: None,
                     id: None,
                     status: 'U',
+                    old_path: None,
                 }]),
                 unmerged: true,
             }],
@@ -9883,5 +13916,644 @@ mod tests {
             "custom destination prefix must preserve quoting: {rewritten:?}"
         );
         assert!(!rewritten.as_bytes().contains(&0x1b));
+    }
+
+    #[test]
+    fn no_index_optional_stat_propagates_non_not_found_errors() {
+        let path = Path::new("dir/entry.txt");
+        let present =
+            classify_no_index_optional_stat(Ok(42usize), path).expect("Ok metadata must succeed");
+        assert_eq!(present, Some(42usize));
+
+        let missing = classify_no_index_optional_stat::<usize>(
+            Err(io::Error::from(io::ErrorKind::NotFound)),
+            path,
+        )
+        .expect("NotFound must map to None");
+        assert_eq!(missing, None);
+
+        let perm_err = classify_no_index_optional_stat::<usize>(
+            Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+            path,
+        )
+        .expect_err("PermissionDenied must fail closed");
+        assert_eq!(perm_err.stable_code(), StableErrorCode::IoReadFailed);
+        assert!(
+            perm_err.to_string().contains("dir/entry.txt"),
+            "error should include failing path: {perm_err}"
+        );
+
+        let io_err =
+            classify_no_index_optional_stat::<usize>(Err(io::Error::other("simulated EIO")), path)
+                .expect_err("I/O errors must fail closed");
+        assert_eq!(io_err.stable_code(), StableErrorCode::IoReadFailed);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn no_index_unsearchable_directory_fails_closed_instead_of_fabricating_diff() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Root bypasses POSIX DAC permission checks.
+        // SAFETY: `geteuid` has no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let left = dir.path().join("left");
+        let right = dir.path().join("right");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(&right).unwrap();
+        std::fs::write(left.join("same.txt"), "same content\n").unwrap();
+        std::fs::write(right.join("same.txt"), "same content\n").unwrap();
+
+        struct RestorePerm(PathBuf);
+        impl Drop for RestorePerm {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+
+        // Mode 0444 lets `readdir` list entries while causing `fstatat` on every
+        // entry inside `right` to return EACCES.
+        std::fs::set_permissions(&right, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let _restore = RestorePerm(right.clone());
+
+        let args = DiffArgs {
+            no_index: true,
+            no_prefix: true,
+            pathspec: vec![
+                left.to_string_lossy().into_owned(),
+                right.to_string_lossy().into_owned(),
+            ],
+            ..DiffArgs::default()
+        };
+        let err = compute_no_index_diff_with_budget(
+            &args,
+            &OutputConfig::default(),
+            NoIndexBudget::default(),
+        )
+        .await
+        .expect_err("EACCES during fstatat must fail closed instead of fabricating deletion");
+        assert_eq!(err.stable_code(), StableErrorCode::IoReadFailed);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn no_index_pinned_dirfd_rejects_symlink_fifo_and_identity_swap() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let secret = root.join("secret.txt");
+        let victim = root.join("victim.txt");
+        let other = root.join("other.txt");
+        let link_file = root.join("link_file");
+        let sub_target = root.join("sub_target");
+        let link_dir = root.join("link_dir");
+        let fifo = root.join("pipe.fifo");
+
+        std::fs::write(&secret, "TOP SECRET\n").unwrap();
+        std::fs::write(&victim, "original\n").unwrap();
+        std::fs::write(&other, "replacement\n").unwrap();
+        std::fs::create_dir(&sub_target).unwrap();
+        std::os::unix::fs::symlink(&secret, &link_file).unwrap();
+        std::os::unix::fs::symlink(&sub_target, &link_dir).unwrap();
+        let c_fifo = no_index_os_str_to_cstring(fifo.as_os_str()).unwrap();
+        // SAFETY: valid NUL-terminated path with mode 0600.
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+
+        let dir_fd = NoIndexDirFd::open_root_dir(root).unwrap();
+
+        // 1. Direct O_NOFOLLOW open rejects symlink leaf.
+        let c_link_file = std::ffi::CString::new("link_file").unwrap();
+        assert!(
+            dir_fd.open_regular_nofollow(&c_link_file, None).is_err(),
+            "open_regular_nofollow must reject symlink leaf"
+        );
+
+        // 2. Direct O_NOFOLLOW open rejects FIFO without blocking.
+        let c_fifo_name = std::ffi::CString::new("pipe.fifo").unwrap();
+        assert!(
+            dir_fd.open_regular_nofollow(&c_fifo_name, None).is_err(),
+            "open_regular_nofollow must reject FIFO"
+        );
+
+        // 3. Direct O_NOFOLLOW subdir open rejects symlinked directory.
+        let c_link_dir = std::ffi::CString::new("link_dir").unwrap();
+        assert!(
+            dir_fd.open_subdir_nofollow(&c_link_dir, None).is_err(),
+            "open_subdir_nofollow must reject symlinked directory"
+        );
+
+        // 4. Identity mismatch rejects swapped regular file.
+        let c_victim = std::ffi::CString::new("victim.txt").unwrap();
+        let victim_stat = dir_fd.fstatat_nofollow(&c_victim).unwrap();
+        let c_other = std::ffi::CString::new("other.txt").unwrap();
+        let other_stat = dir_fd.fstatat_nofollow(&c_other).unwrap();
+        assert!(
+            dir_fd
+                .open_regular_nofollow(&c_other, Some(stat_dev_ino(&victim_stat)))
+                .is_err(),
+            "open_regular_nofollow must reject mismatched (st_dev, st_ino)"
+        );
+
+        // 5. End-to-end TOCTOU defense: inspect regular `victim.txt`, then swap
+        //    it for a symlink to `secret.txt` before reading.
+        std::fs::remove_file(&victim).unwrap();
+        std::os::unix::fs::symlink(&secret, &victim).unwrap();
+        let mut usage = NoIndexUsage::default();
+        let budget = NoIndexBudget::default();
+        let leaf = NoIndexPinnedLeaf {
+            parent_fd: &dir_fd,
+            leaf_name: &c_victim,
+            expected_stat: &victim_stat,
+            fs_path: &victim,
+        };
+        let err = read_pinned_no_index_entry(&leaf, &mut usage, &budget)
+            .expect_err("TOCTOU symlink swap after inspection must fail closed");
+        assert_eq!(err.stable_code(), StableErrorCode::IoReadFailed);
+
+        // 6. Legitimate regular file read with matching stat succeeds.
+        let ok_leaf = NoIndexPinnedLeaf {
+            parent_fd: &dir_fd,
+            leaf_name: &c_other,
+            expected_stat: &other_stat,
+            fs_path: &other,
+        };
+        let (bytes, mode) = read_pinned_no_index_entry(&ok_leaf, &mut usage, &budget).unwrap();
+        assert_eq!(bytes, b"replacement\n");
+        assert_eq!(mode, 0o100644);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(cwd, env)]
+    async fn no_index_directory_enforces_depth_entry_read_and_diff_budgets() {
+        // 1. Recursion depth budget.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let left = dir.path().join("left");
+            let right = dir.path().join("right");
+            std::fs::create_dir_all(left.join("d1/d2/d3")).unwrap();
+            std::fs::create_dir_all(right.join("d1/d2/d3")).unwrap();
+            std::fs::write(left.join("d1/d2/d3/f.txt"), "a\n").unwrap();
+            std::fs::write(right.join("d1/d2/d3/f.txt"), "b\n").unwrap();
+
+            let args = DiffArgs {
+                no_index: true,
+                no_prefix: true,
+                pathspec: vec![
+                    left.to_string_lossy().into_owned(),
+                    right.to_string_lossy().into_owned(),
+                ],
+                ..DiffArgs::default()
+            };
+            let tight_depth = NoIndexBudget {
+                max_dir_depth: 2,
+                ..NoIndexBudget::default()
+            };
+            let err =
+                compute_no_index_diff_with_budget(&args, &OutputConfig::default(), tight_depth)
+                    .await
+                    .expect_err("depth > max_dir_depth must fail closed");
+            assert_eq!(err.stable_code(), StableErrorCode::IoReadFailed);
+            assert!(
+                err.to_string().contains("recursion depth"),
+                "unexpected depth error: {err}"
+            );
+
+            let exact_depth = NoIndexBudget {
+                max_dir_depth: 3,
+                ..NoIndexBudget::default()
+            };
+            let (out, ..) =
+                compute_no_index_diff_with_budget(&args, &OutputConfig::default(), exact_depth)
+                    .await
+                    .expect("depth == max_dir_depth should succeed");
+            assert_eq!(out.files_changed, 1);
+        }
+
+        // 2. Entry count budget.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let left = dir.path().join("left");
+            let right = dir.path().join("right");
+            std::fs::create_dir_all(&left).unwrap();
+            std::fs::create_dir_all(&right).unwrap();
+            for idx in 0..5 {
+                std::fs::write(left.join(format!("f{idx}.txt")), "old\n").unwrap();
+                std::fs::write(right.join(format!("f{idx}.txt")), "new\n").unwrap();
+            }
+
+            let args = DiffArgs {
+                no_index: true,
+                no_prefix: true,
+                pathspec: vec![
+                    left.to_string_lossy().into_owned(),
+                    right.to_string_lossy().into_owned(),
+                ],
+                ..DiffArgs::default()
+            };
+            let tight_entries = NoIndexBudget {
+                max_dir_entries: 4,
+                ..NoIndexBudget::default()
+            };
+            let err =
+                compute_no_index_diff_with_budget(&args, &OutputConfig::default(), tight_entries)
+                    .await
+                    .expect_err("entries > max_dir_entries must fail closed");
+            assert_eq!(err.stable_code(), StableErrorCode::IoReadFailed);
+            assert!(
+                err.to_string().contains("entry limit"),
+                "unexpected entry error: {err}"
+            );
+
+            let exact_entries = NoIndexBudget {
+                max_dir_entries: 5,
+                ..NoIndexBudget::default()
+            };
+            let (out, ..) =
+                compute_no_index_diff_with_budget(&args, &OutputConfig::default(), exact_entries)
+                    .await
+                    .expect("entries == max_dir_entries should succeed");
+            assert_eq!(out.files_changed, 5);
+        }
+
+        // 3. Aggregate read-bytes budget and aggregate diff-output budget.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let left = dir.path().join("left");
+            let right = dir.path().join("right");
+            std::fs::create_dir_all(&left).unwrap();
+            std::fs::create_dir_all(&right).unwrap();
+            let payload_old = "a".repeat(40);
+            let payload_new = "b".repeat(40);
+            for idx in 0..2 {
+                std::fs::write(left.join(format!("p{idx}.txt")), &payload_old).unwrap();
+                std::fs::write(right.join(format!("p{idx}.txt")), &payload_new).unwrap();
+            }
+
+            let args = DiffArgs {
+                no_index: true,
+                no_prefix: true,
+                pathspec: vec![
+                    left.to_string_lossy().into_owned(),
+                    right.to_string_lossy().into_owned(),
+                ],
+                ..DiffArgs::default()
+            };
+            let tight_read = NoIndexBudget {
+                max_file_bytes: 100,
+                max_total_read_bytes: 120,
+                ..NoIndexBudget::default()
+            };
+            let read_err =
+                compute_no_index_diff_with_budget(&args, &OutputConfig::default(), tight_read)
+                    .await
+                    .expect_err("cumulative file reads > max_total_read_bytes must fail closed");
+            assert_eq!(read_err.stable_code(), StableErrorCode::IoReadFailed);
+            assert!(
+                read_err.to_string().contains("aggregate read limit"),
+                "unexpected aggregate read error: {read_err}"
+            );
+
+            let tight_diff = NoIndexBudget {
+                max_diff_bytes: 100,
+                ..NoIndexBudget::default()
+            };
+            let diff_err =
+                compute_no_index_diff_with_budget(&args, &OutputConfig::default(), tight_diff)
+                    .await
+                    .expect_err("buffered diff bytes > max_diff_bytes must fail closed");
+            assert_eq!(diff_err.stable_code(), StableErrorCode::IoReadFailed);
+            assert!(
+                diff_err.to_string().contains("aggregate diff output limit"),
+                "unexpected aggregate diff error: {diff_err}"
+            );
+
+            let exact_read = NoIndexBudget {
+                max_file_bytes: 100,
+                max_total_read_bytes: 160,
+                ..NoIndexBudget::default()
+            };
+            let (out, ..) =
+                compute_no_index_diff_with_budget(&args, &OutputConfig::default(), exact_read)
+                    .await
+                    .expect("cumulative read == max_total_read_bytes should succeed");
+            assert_eq!(out.files_changed, 2);
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(cwd, env)]
+    async fn no_index_diff_budget_aborts_before_and_during_hunk_generation() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Pure-add (valid UTF-8 and invalid UTF-8 under --text) and pure-delete
+        //    fail immediately via pre-materialization lower bounds.
+        {
+            let added_utf8 = dir.path().join("added_utf8.txt");
+            let added_invalid = dir.path().join("added_invalid.bin");
+            let mut large_text = String::with_capacity(64 * 1024);
+            for i in 0..1024 {
+                let _ = writeln!(
+                    large_text,
+                    "line {i:04}: payload payload payload payload payload payload"
+                );
+            }
+            std::fs::write(&added_utf8, &large_text).unwrap();
+            std::fs::write(&added_invalid, vec![0xFFu8; 64 * 1024]).unwrap();
+
+            let tight = NoIndexBudget {
+                max_diff_bytes: 512,
+                ..NoIndexBudget::default()
+            };
+
+            for (paths, text_flag, label) in [
+                (
+                    vec![
+                        "/dev/null".to_string(),
+                        added_utf8.to_string_lossy().into_owned(),
+                    ],
+                    false,
+                    "pure-add valid UTF-8",
+                ),
+                (
+                    vec![
+                        "/dev/null".to_string(),
+                        added_invalid.to_string_lossy().into_owned(),
+                    ],
+                    true,
+                    "pure-add invalid UTF-8 with --text",
+                ),
+                (
+                    vec![
+                        added_utf8.to_string_lossy().into_owned(),
+                        "/dev/null".to_string(),
+                    ],
+                    false,
+                    "pure-delete valid UTF-8",
+                ),
+            ] {
+                let args = DiffArgs {
+                    no_index: true,
+                    no_prefix: true,
+                    text: text_flag,
+                    pathspec: paths,
+                    ..DiffArgs::default()
+                };
+                let err = compute_no_index_diff_with_budget(&args, &OutputConfig::default(), tight)
+                    .await
+                    .expect_err(&format!("{label} must fail closed under tight diff budget"));
+                assert_eq!(err.stable_code(), StableErrorCode::IoReadFailed);
+                assert!(
+                    err.to_string().contains("aggregate diff output limit"),
+                    "{label}: unexpected error: {err}"
+                );
+            }
+        }
+
+        // 2. Modified file with equal sizes (|A - B| == 0) and `-U` context expansion:
+        //    fits under `-U 0`, aborts mid-generation under `-U 400`.
+        {
+            let left = dir.path().join("ctx_left.rs");
+            let right = dir.path().join("ctx_right.rs");
+            let mut old_text = String::from("fn sample_function() {\n");
+            let mut new_text = String::from("fn sample_function() {\n");
+            for i in 0..500 {
+                let line = format!("    let var_{i:03} = \"context payload line {i:03}\";\n");
+                if i == 10 {
+                    old_text.push_str("    let changed = \"old_value_same_len\";\n");
+                    new_text.push_str("    let changed = \"new_value_same_len\";\n");
+                } else {
+                    old_text.push_str(&line);
+                    new_text.push_str(&line);
+                }
+            }
+            old_text.push_str("}\n");
+            new_text.push_str("}\n");
+            assert_eq!(old_text.len(), new_text.len());
+            std::fs::write(&left, &old_text).unwrap();
+            std::fs::write(&right, &new_text).unwrap();
+
+            let base_args = DiffArgs {
+                no_index: true,
+                no_prefix: true,
+                unified: Some(0),
+                pathspec: vec![
+                    left.to_string_lossy().into_owned(),
+                    right.to_string_lossy().into_owned(),
+                ],
+                ..DiffArgs::default()
+            };
+            let (exact_out, ..) = compute_no_index_diff_with_budget(
+                &base_args,
+                &OutputConfig::default(),
+                NoIndexBudget::default(),
+            )
+            .await
+            .expect("-U 0 should succeed under default budget");
+            let exact_len = exact_out.files[0].raw_diff.len() as u64;
+            assert!(
+                exact_len < 512,
+                "expected compact -U 0 diff, got {exact_len}"
+            );
+
+            // Exact boundary succeeds; exact_len - 1 fails closed.
+            let (boundary_out, ..) = compute_no_index_diff_with_budget(
+                &base_args,
+                &OutputConfig::default(),
+                NoIndexBudget {
+                    max_diff_bytes: exact_len,
+                    ..NoIndexBudget::default()
+                },
+            )
+            .await
+            .expect("max_diff_bytes == exact_len should succeed");
+            assert_eq!(boundary_out.files[0].raw_diff, exact_out.files[0].raw_diff);
+
+            let under_by_one = compute_no_index_diff_with_budget(
+                &base_args,
+                &OutputConfig::default(),
+                NoIndexBudget {
+                    max_diff_bytes: exact_len - 1,
+                    ..NoIndexBudget::default()
+                },
+            )
+            .await
+            .expect_err("max_diff_bytes == exact_len - 1 must fail closed");
+            assert_eq!(under_by_one.stable_code(), StableErrorCode::IoReadFailed);
+
+            // Expanding context with `-U 400` trips the 512-byte budget.
+            let expanded_args = DiffArgs {
+                unified: Some(400),
+                ..base_args.clone()
+            };
+            let expanded_err = compute_no_index_diff_with_budget(
+                &expanded_args,
+                &OutputConfig::default(),
+                NoIndexBudget {
+                    max_diff_bytes: 512,
+                    ..NoIndexBudget::default()
+                },
+            )
+            .await
+            .expect_err("-U 400 expansion must abort under 512-byte budget");
+            assert_eq!(expanded_err.stable_code(), StableErrorCode::IoReadFailed);
+            assert!(
+                expanded_err
+                    .to_string()
+                    .contains("aggregate diff output limit"),
+                "unexpected -U 400 error: {expanded_err}"
+            );
+
+            // Directly verify BoundedDiffWriter aborts mid-generation without
+            // materializing an oversized buffer across all 4 hunk-generation paths.
+            let cap = 512u64;
+            for (label, context, ws_norm, ignore_blank, func_ctx) in [
+                (
+                    "default -U 400",
+                    400usize,
+                    None::<fn(&str) -> String>,
+                    false,
+                    false,
+                ),
+                (
+                    "whitespace-normalized -U 400",
+                    400usize,
+                    Some(normalize_ignore_all_space as fn(&str) -> String),
+                    false,
+                    false,
+                ),
+                ("ignore-blank -U 400", 400usize, None, true, false),
+                ("function-context -W", 3usize, None, false, true),
+            ] {
+                let mut writer = BoundedDiffWriter::bounded(cap);
+                let res = compute_unified_hunks_with_options_into(
+                    &old_text,
+                    &new_text,
+                    context,
+                    &DiffAlgorithm::Myers,
+                    ws_norm,
+                    ignore_blank,
+                    &[],
+                    func_ctx,
+                    0,
+                    &mut writer,
+                );
+                assert_eq!(
+                    res,
+                    Err(DiffBudgetExceeded),
+                    "{label}: expected immediate DiffBudgetExceeded"
+                );
+                assert!(
+                    writer.buf.len() as u64 <= cap,
+                    "{label}: writer len {} exceeded cap {cap}",
+                    writer.buf.len()
+                );
+                assert!(
+                    writer.buf.capacity() as u64 <= cap,
+                    "{label}: writer capacity {} exceeded cap {cap}",
+                    writer.buf.capacity()
+                );
+            }
+        }
+
+        // 3. Deferred header/preamble: a 0-hunk whitespace-only pair under `-w`
+        //    must not trip the budget even when remaining diff bytes are 0.
+        {
+            let ws_left = dir.path().join("ws_left");
+            let ws_right = dir.path().join("ws_right");
+            std::fs::create_dir_all(&ws_left).unwrap();
+            std::fs::create_dir_all(&ws_right).unwrap();
+            std::fs::write(ws_left.join("a_real.txt"), "old\n").unwrap();
+            std::fs::write(ws_right.join("a_real.txt"), "new\n").unwrap();
+            std::fs::write(ws_left.join("b_ws_only.txt"), "same  line\n").unwrap();
+            std::fs::write(ws_right.join("b_ws_only.txt"), "same line\n").unwrap();
+
+            let args = DiffArgs {
+                no_index: true,
+                no_prefix: true,
+                ignore_all_space: true,
+                pathspec: vec![
+                    ws_left.to_string_lossy().into_owned(),
+                    ws_right.to_string_lossy().into_owned(),
+                ],
+                ..DiffArgs::default()
+            };
+            let (full_out, ..) = compute_no_index_diff_with_budget(
+                &args,
+                &OutputConfig::default(),
+                NoIndexBudget::default(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(full_out.files_changed, 1);
+            let exact_first = full_out.files[0].raw_diff.len() as u64;
+
+            let (tight_out, ..) = compute_no_index_diff_with_budget(
+                &args,
+                &OutputConfig::default(),
+                NoIndexBudget {
+                    max_diff_bytes: exact_first,
+                    ..NoIndexBudget::default()
+                },
+            )
+            .await
+            .expect("0-hunk whitespace-only pair should not consume remaining budget");
+            assert_eq!(tight_out.files_changed, 1);
+        }
+
+        // 4. `--binary` mode enforces budget incrementally during deflate/base85.
+        {
+            let bin_left = dir.path().join("bin_left.dat");
+            let bin_right = dir.path().join("bin_right.dat");
+            // Pseudo-random incompressible bytes containing NUL so binary mode triggers.
+            let mut state = 0x1234_5678_9abc_def0u64;
+            let mut next_bytes = |len: usize| -> Vec<u8> {
+                let mut v = Vec::with_capacity(len);
+                v.push(0u8);
+                for _ in 1..len {
+                    state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    v.push((state >> 56) as u8);
+                }
+                v
+            };
+            let b_old = next_bytes(32 * 1024);
+            let b_new = next_bytes(32 * 1024);
+            std::fs::write(&bin_left, &b_old).unwrap();
+            std::fs::write(&bin_right, &b_new).unwrap();
+
+            assert_eq!(
+                zlib_deflate_bounded(&b_new, 256),
+                Err(DiffBudgetExceeded),
+                "incompressible payload must abort during bounded deflate"
+            );
+
+            let args = DiffArgs {
+                no_index: true,
+                no_prefix: true,
+                binary: true,
+                pathspec: vec![
+                    bin_left.to_string_lossy().into_owned(),
+                    bin_right.to_string_lossy().into_owned(),
+                ],
+                ..DiffArgs::default()
+            };
+            let bin_err = compute_no_index_diff_with_budget(
+                &args,
+                &OutputConfig::default(),
+                NoIndexBudget {
+                    max_diff_bytes: 512,
+                    ..NoIndexBudget::default()
+                },
+            )
+            .await
+            .expect_err("--binary diff exceeding max_diff_bytes must fail closed");
+            assert_eq!(bin_err.stable_code(), StableErrorCode::IoReadFailed);
+            assert!(
+                bin_err.to_string().contains("aggregate diff output limit"),
+                "unexpected --binary budget error: {bin_err}"
+            );
+        }
     }
 }

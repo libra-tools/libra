@@ -50,7 +50,7 @@ restore --merge checks every matched path before it writes the index or the work
 
 ## 选项
 
-当 `core.sparseCheckout=true` 时本命令以 `LBR-UNSUPPORTED-001` fail-closed：它会物化整个工作区而不是稀疏视图（稀疏 cone 物化尚未实现）。
+当 `core.sparseCheckout=true` 时，`libra restore` 遵循 `.libra/info/sparse-checkout` 规则，仅物化范围内路径并保留范围外条目的 `skip-worktree` 位（Wave AH `CSR2-01` / `CFP-17`）。
 
 | 选项 | 短选项 | 长选项 | 说明 |
 |--------|-------|------|-------------|
@@ -283,3 +283,18 @@ Git 的 `restore` 默认为仅恢复工作树，并要求 `--staged` 才能以�
 > `clone --separate-git-dir` 指针布局：当 `<worktree>/.libra` 是 `gitdir:` 指针文件时，本命令在任何索引、`HEAD` 或 ref 写入之前以 `LBR-UNSUPPORTED-001` 拒绝。该布局下只放行 `status`、`log`、`cat-file`、无参数 `branch` 列表、`alternates list`、`clone`、`upgrade`、`ui`、`login`、`whoami`、`logout` 与 `completions`。
 
 reset and restore accept the main branch.
+
+
+## `--pathspec-from-file` 错误对齐（Wave AC `CSR2-15`，关闭 `CSR-25`）
+
+- `--pathspec-file-nul` 必须配合 `--pathspec-from-file` 使用，单独给出时零写入拒绝。
+- `--pathspec-from-file` 与位置 pathspec 及 `-p` / `--patch` 互斥。
+- 空文件/空 stdin 以及空条目/纯 NUL 条目均按 Git 语义零写入拒绝。
+## Wave AF 补充说明（`CSR2-06`、`CSR2-07`、`CSR2-08`）
+
+- **长驻 `filter-process` 协议（`CSR2-06` / `#705`）**：恢复工作区文件时遵循 `filter.<driver>.process` 长驻 smudge/clean 过滤器。
+- **并行 checkout worker（`CSR2-07` / `CSR2-08`）**：并行恢复工作区文件时支持 `checkout.workers` 并输出 `GIT_TRACE2_EVENT` `["git", "checkout--worker"]` 事件。
+
+## Wave AH 补充说明（`CSR2-01`、`CFP-17`）
+
+- **稀疏检出感知恢复**：解除旧 CLI 稀疏守卫，`libra restore` 遵循 `.libra/info/sparse-checkout` 规则并在不触发多余 promisor 拉取的前提下保留 cone 外 `skip-worktree` 位。

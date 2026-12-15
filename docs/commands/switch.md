@@ -25,7 +25,9 @@ The clean-worktree preflight uses explicit `text`/`eol` clean comparison. Equiva
 
 The command supports multiple modes: switching to an existing local branch (default), returning to the previous checkout target with `-`, creating a new branch with `-c`, force-creating or resetting a branch with `-C`, creating an unborn orphan branch with `--orphan`, detaching HEAD with `-d`, and tracking a remote branch with `--track`. When the target branch is already the current branch, the command is a no-op and skips the cleanliness check entirely.
 
-Libra does not manage submodule contents. If switching to a branch or detached target would remove or replace a tracked gitlink (mode `160000`) whose directory is nonempty, it refuses with `LBR-CONFLICT-002` before changing HEAD, branch refs, reflogs, the index, or the working tree. This check also applies to branch creation/reset (`-c` / `-C`) and cannot be bypassed with `--force`. Move the nested files safely aside before retrying. An empty Libra-owned directory placeholder can be removed successfully. This is Libra's protection boundary; Git's default checkout can instead leave a nonempty submodule directory in place.
+Libra does not manage submodule contents. If switching to a branch or detached target would remove or replace a tracked gitlink (mode `160000`) whose directory is nonempty, it refuses with `LBR-CONFLICT-002` before changing HEAD, branch refs, reflogs, the index, or the working tree. This check also applies to branch creation/reset (`-c` / `-C`) and cannot be bypassed with `--force`. Move the nested files safely aside before retrying. An empty Libra-owned directory placeholder can be removed successfully. This is Libra's protection boundary; Git's default checkout can instead leave a nonempty submodule directory in place. For regular tracked directories (for example `destdir/`), ordinary `switch` replaces a non-empty tracked directory with a tracked file when every entry inside it is removed by the switch, while refusing with `LBR-CONFLICT-002` if untracked files remain inside `destdir/`; `switch -f` / `--force` removes leftover entries inside `destdir/` and replaces it with the target file.
+
+When switching with `-f` / `--force` / `--discard-changes`, Libra checks every path component before deleting or replacing worktree entries: it never follows a leading symbolic link when removing paths absent from the target tree, and it unlinks a blocking regular file or leading directory symbolic link (without modifying the symbolic link target) before creating real directories and writing target files.
 
 `libra switch -` selects the source of the most recent `switch` or `checkout` movement in this worktree's HEAD reflog. A branch source follows that local branch's current tip; a detached source uses the full stored object ID. Every successful movement is recorded, so repeating `switch -` toggles between the two targets. If there is no navigation record, the recorded branch was deleted, or the newest record is malformed, Libra fails before changing HEAD, the index, or the working tree.
 
@@ -40,16 +42,18 @@ Switching materializes the target entry's permission bits under the process `uma
 
 ## Options
 
-When `core.sparseCheckout=true` this command fails closed with `LBR-UNSUPPORTED-001`: it would materialise the whole working tree instead of the sparse view (sparse cone materialisation is not implemented yet).
+When `core.sparseCheckout=true`, `libra switch` honors `.libra/info/sparse-checkout` rules, preserving `skip-worktree` bits on out-of-cone paths and materializing only in-cone entries (Wave AH `CSR2-01` / `CFP-17`).
 
 | Flag | Long | Value | Description |
 |------|------|-------|-------------|
 | | `<branch>` | positional (optional) | Target local branch, `-` for the previous checkout target, or a commit/tag/branch with `--detach` |
 | `-c` | `--create` | `<name>` | Create a new branch and switch to it |
-| `-C` | `--force-create` | `<name>` | Create a new branch or reset an existing one and switch to it |
+| `-C` | `--force-create` | `<name>` | Create a new branch or reset an existing one and switch to it; on an unborn `HEAD` with no `<start-point>`, re-points unborn `HEAD` to `refs/heads/<name>` while preserving index and worktree |
+| `-f` | `--force` / `--discard-changes` | | Proceed even if the index or worktree differs from `HEAD`, discarding local tracked changes, unlinking blocking regular files or leading directory symbolic links (without modifying symlink targets), and replacing non-empty non-submodule directories (such as `destdir/`). Never follows a leading symbolic link when removing paths. |
 | | `--orphan` | `<name>` | Create a new unborn orphan branch with no parents and switch to it |
 | `-d` | `--detach` | | Detach HEAD at the given commit, tag, or branch. With no target, detach at the current HEAD (unborn HEAD is refused: `You are on a branch yet to be born`, `LBR-REPO-003`, exit 128) |
-| | `--track` | | Create a local branch tracking the given remote branch and switch to it |
+| | `--track[=direct\|inherit]` | | Set up upstream tracking configuration (`direct` or `inherit`, default `direct`) when creating a local branch; honors `branch.autoSetupMerge=inherit` and custom `remote.<name>.fetch` DWIM refspecs (`CSR2-13`) |
+| | `--no-track` | | Do not set up upstream tracking configuration even when creating from a remote-tracking branch or with `branch.autoSetupMerge` configured (overrides `--track`; `CSR2-13`) |
 | | `--guess` | | Auto-create a tracking branch when `<branch>` uniquely matches one remote (default; DWIM) |
 | | `--no-guess` | | Disable the remote-tracking guess; require a local branch or explicit `--track` |
 | | `--ignore-other-worktrees` | | Accepted for CLI compatibility, but **does NOT** bypass Libra's other-worktree safety guard (intentionally-different from Git): Libra never allows the same shared branch checked out in two worktrees. It is a silent no-op in a single-worktree repo; against a real collision the switch is still refused, and the refusal points at `libra worktree doctor` / `libra worktree repair --confirm` for settling a stale recorded owner. |
@@ -65,10 +69,10 @@ libra switch -c fix-123 abc1234        # New branch from specific commit
 libra switch -c release-2.0 main       # New branch from another branch
 ```
 
-**`-C / --force-create <name> [start-point]`**: Like `--create`, but if a branch named `<name>` already exists it is deleted and recreated from `<start-point>` (or HEAD). Refuses to delete the currently checked-out branch.
+**`-C / --force-create <name> [start-point]`**: Like `--create`, but if a branch named `<name>` already exists it is deleted and recreated from `<start-point>` (or HEAD). Refuses to delete the currently checked-out branch. On an unborn `HEAD` (a freshly initialized repository with no commits yet) without `<start-point>`, `libra switch -C <name>` re-points unborn `HEAD` to `refs/heads/<name>` while preserving the current index and worktree so the first commit lands on `<name>`.
 
 ```bash
-libra switch -C feature-x              # Reset feature-x to HEAD and switch
+libra switch -C feature-x              # Reset feature-x to HEAD and switch (or rename unborn HEAD)
 libra switch -C fix-123 abc1234        # Reset fix-123 to specific commit
 ```
 
@@ -105,7 +109,7 @@ libra switch --track origin/main       # Track and switch to remote branch
 libra switch --track feature            # Assumes origin/feature
 ```
 
-**`--guess` / `--no-guess`**: When `<branch>` is not an existing local branch but exactly one remote has a tracking branch of that name, `--guess` (the default) creates a local branch of the same name, sets it to track that remote branch, and switches to it -- the same single-step behavior as `--track <remote>/<branch>`. Guessing is on by default; the effective setting follows `--no-guess` > `--guess` > `-c checkout.guess=<bool>` > persistent `checkout.guess` (default `true`), so an explicit flag always overrides config and malformed values fail closed. When several remotes carry the name, the switch fails with an ambiguity error (exit 128) unless `-c checkout.defaultRemote=<remote>` (last wins; a present-empty `-c checkout.defaultRemote=` shadows any persistent default and stays ambiguous without falling back; overrides are never persisted) or persistent `checkout.defaultRemote` selects one. Plain `libra checkout <branch>` does not perform remote-tracking guessing; use `libra switch --track <remote>/<branch>` or `libra -c checkout.defaultRemote=<remote> switch <branch>` instead. The explicit `remote/branch` form (e.g. `libra switch origin/main`) is unaffected and still errors with a hint to use `--track`.
+**`--guess` / `--no-guess`**: When `<branch>` is not an existing local branch but exactly one remote has a tracking branch of that name, `--guess` (the default) creates a local branch of the same name, sets it to track that remote branch, and switches to it -- the same single-step behavior as `--track <remote>/<branch>`. Guessing is on by default; the effective setting follows `--no-guess` > `--guess` > `-c checkout.guess=<bool>` > persistent `checkout.guess` (default `true`), so an explicit flag always overrides config and malformed values fail closed. When several remotes carry the name, the switch fails with `LBR-CONFLICT-002` (`'<branch>' matched multiple (<N>) remote tracking branches`, exit 128) unless `-c checkout.defaultRemote=<remote>` (last wins; a present-empty `-c checkout.defaultRemote=` shadows any persistent default and stays ambiguous without falling back; overrides are never persisted) or persistent `checkout.defaultRemote` selects one. `libra checkout <branch>` shares the same full-remote DWIM matching and ambiguity reporting. The explicit `remote/branch` form (e.g. `libra switch origin/main`) is unaffected and still errors with a hint to use `--track`.
 
 ```bash
 libra switch feature                                       # Auto-track origin/feature if only origin has it
@@ -362,3 +366,17 @@ hint.
 ## Same-Name Unborn Orphan Boundary
 
 switch --orphan refuses the currently checked-out unborn branch with `LBR-CONFLICT-002` (exit 128) and leaves `refs/heads` unchanged. Use `libra checkout [--force] --orphan <same>` to rebuild the currently checked-out unborn branch.
+
+
+## Wave AC Notes (`CFP-05`, `CSR2-11`)
+
+- Ambiguous remote-tracking branch DWIM honors `advice.checkoutAmbiguousRemoteBranchName` (emitting `hint:` guidance unless set to `false`; `CFP-05`).
+- Same-commit `switch`, `switch -c`/`-C`, and `switch --detach` preserve staged and unstaged local changes (`CSR2-11`).
+## Wave AF Notes (`CSR2-06`, `CSR2-07`, `CSR2-08`)
+
+- **Long-running `filter-process` (`CSR2-06` / `#705`)**: honors `filter.<driver>.process` long-running smudge/clean filters when materializing target worktree files.
+- **Parallel checkout workers (`CSR2-07` / `CSR2-08`)**: uses parallel checkout workers (`checkout.workers` / `checkout.thresholdForParallelism`) and emits `GIT_TRACE2_EVENT` `["git", "checkout--worker"]` trace events.
+
+## Wave AH Notes (`CSR2-01`, `CFP-17`)
+
+- **Sparse-checkout aware switching**: lifts the legacy CLI sparse guard so `libra switch` evaluates `.libra/info/sparse-checkout`, preserves `skip-worktree` bits on out-of-cone paths, and materializes only in-cone entries.

@@ -24,13 +24,20 @@ Every Libra command accepts the following global flags:
 | `--json` | `-J` | Output as JSON (formats: `pretty`, `compact`, `ndjson`) |
 | `--machine` | | Strict machine mode (implies `--json=ndjson --no-pager --color=never --quiet`) |
 | `-C <path>` | | Change to `<path>` before running the command; repeatable in order and usable after other global flags. Empty path is a no-op. |
-| `-c <key>=<value>` | | Override a configuration key for this invocation only (pre-subcommand root flag only — distinct from local `-c` on `diff`/`grep`/`shortlog`/`ls-files`/`commit`/`branch`; repeatable, last wins; valueless `-c <key>` and protected keys fail closed with `LBR-CLI-002` and value-free diagnostics; `issues/557` 32/32 coding complete, release tracked under `REL-CFG-01`). |
-| `--bare` | | Treat the current directory as a bare repository for this invocation (does not write `core.bare`); with `init`, same as `init --bare`. |
+| `-c <key>[=<value>]` | | Override a configuration key for this invocation only (pre-subcommand root flag only — distinct from local `-c` on `diff`/`grep`/`shortlog`/`ls-files`/`commit`/`branch`; repeatable, last wins; valueless `-c <key>` creates an implicit-null entry like Git; protected keys fail closed with `LBR-CLI-002` and value-free diagnostics). |
+| `--bare` | | Treat the current directory as a bare repository for this invocation without persisting `core.bare`; with `init`, same as `init --bare`; refuses worktree-requiring commands pre-mutation unless overridden by `--work-tree`/`GIT_WORK_TREE` (bare-capable exceptions: rev-vs-rev `diff`, rev `grep`, `reset --soft`, `apply`, `diff-index`). |
 | `--git-dir=<path>` / `--git-dir <path>` | | Use `<path>` as the repository storage directory. |
-| `--work-tree=<path>` / `--work-tree <path>` | | Use `<path>` as the work tree. |
+| `--work-tree=<path>` / `--work-tree <path>` | | Use `<path>` as the work tree (overrides both `core.bare=true` and global `--bare` per Git `setup.c` precedence). |
+| `--attr-source=<tree-ish>` | | Read `.gitattributes` / `.libra_attributes` from `<tree-ish>` (with bounded tag peeling) instead of the working tree; overrides `GIT_ATTR_SOURCE`. |
+| `--no-lazy-fetch` | | Disable on-demand promisor lazy fetching of missing objects for this invocation; paired with `GIT_NO_LAZY_FETCH`. |
+| `--no-replace-objects` | | Bypass `refs/replace/*` object substitution for this invocation; paired with `GIT_NO_REPLACE_OBJECTS` and `GIT_REPLACE_REF_BASE`. |
 | `GIT_DIR` | env | Repository storage directory; overridden by `--git-dir`. |
-| `GIT_WORK_TREE` | env | Work tree root; overridden by `--work-tree`. |
-| `alias.<name>` | config | Expand an unknown subcommand from local/global config using POSIX-style quoting; `!` shell aliases are rejected. |
+| `GIT_WORK_TREE` | env | Non-empty work tree root; overridden by `--work-tree`, and overrides both `core.bare=true` and global `--bare`. |
+| `GIT_ATTR_SOURCE` | env | Default tree-ish attribute source; overridden by `--attr-source`. |
+| `GIT_NO_LAZY_FETCH` | env | Disable promisor lazy fetching when set to a truthy value (`1`/`true`/`yes`/`on`). |
+| `GIT_REFLOG_ACTION` | env | Override the reflog action prefix recorded by reflog-writing commands (e.g. `rebase`). |
+| `LIBRA_TRACE` / `GIT_TRACE` | env | Enable Git-compatible `trace: built-in:` (with shell-quoted args & secret/URL redaction), `trace: run_command:`/`trace: exec:`, child env inheritance, and `0o600` `O_NOFOLLOW` file sinks (`LIBRA_TRACE` takes precedence over `GIT_TRACE`). |
+| `alias.<name>` | config | Expand an unknown subcommand from `-c`/local/global/system config (with read-only Git-layout `[alias]` fallback) using POSIX-style quoting; `!`-prefixed shell aliases execute via the platform shell at repo toplevel with `GIT_PREFIX` and exit-code propagation. |
 | `--no-pager` | | Disable pager (`less`) |
 | `--color` | | When to use colors (`auto`, `never`, `always`) |
 | `--no-color` | | Disable colors; equivalent to `--color=never` |
@@ -59,6 +66,7 @@ Every Libra command accepts the following global flags:
 | Command | Alias | Description | Doc |
 |---------|-------|-------------|-----|
 | `libra add` | | Stage file changes from the working tree into the index | [add.md](add.md) |
+| `libra checkout-index` | | Copy files from the index to the working tree (`git checkout-index`) | [checkout-index.md](checkout-index.md) |
 | `libra rm` | `remove`, `delete` | Remove files from the working tree and/or the index | [rm.md](rm.md) |
 | `libra mv` | | Move or rename files, directories, or symlinks | [mv.md](mv.md) |
 | `libra restore` | `unstage` | Restore working tree files or unstage changes from the index | [restore.md](restore.md) |
@@ -83,13 +91,16 @@ Every Libra command accepts the following global flags:
 | `libra shortlog` | `slog` | Summarize reachable commits grouped by author | [shortlog.md](shortlog.md) |
 | `libra show` | | Display a commit, tag, tree, blob, or `REV:path` content | [show.md](show.md) |
 | `libra diff` | | Compare differences between HEAD, index, working tree, or two revisions | [diff.md](diff.md) |
-| `libra diff-tree` | | Diff between two trees (git diff-tree) | [diff-tree.md](diff-tree.md) |
+| `libra diff-tree` | | Diff between two trees or merge commits (`-c`/`--cc`, `--combined-all-paths`, `-z`, `-C`) | [diff-tree.md](diff-tree.md) |
 | `libra diff-index` | | Diff a tree against the working tree (git diff-index) | [diff-index.md](diff-index.md) |
 | `libra diff-files` | | Diff the index against the working tree (git diff-files) | [diff-files.md](diff-files.md) |
+| `libra diff-pairs` | | Compute diff output from NUL-terminated raw diff file pairs on stdin (git diff-pairs) | [diff-pairs.md](diff-pairs.md) |
 | `libra fast-export` | | Emit multi-ref/range history, tags, and notes as a Git fast-import stream | [fast-export.md](fast-export.md) |
 | `libra fast-import` | | Import quoted/inline/tag/notes fast-import streams with atomic ref publication | [fast-import.md](fast-import.md) |
 | `libra blame` | | Trace each line of a file to its introducing commit | [blame.md](blame.md) |
 | `libra describe` | `desc` | Find the nearest reachable tag and format as `tag-N-g<abbrev>` | [describe.md](describe.md) |
+| `libra name-rev` | | Find symbolic names for given revisions (`git name-rev`) | [name-rev.md](name-rev.md) |
+| `libra range-diff` | | Compare two commit ranges (`git range-diff`) | [range-diff.md](range-diff.md) |
 | `libra grep` | | Search for patterns in tracked files with regex, revision, and index support | [grep.md](grep.md) |
 | `libra reflog` | | View, delete, or check existence of reference change logs | [reflog.md](reflog.md) |
 | `libra rev-list` | | List commit objects reachable from a revision | [rev-list.md](rev-list.md) |
@@ -104,6 +115,7 @@ Every Libra command accepts the following global flags:
 | `libra tag` | | Create, list, or delete lightweight and annotated tags | [tag.md](tag.md) |
 | `libra switch` | `sw` | Switch branches, create new branches, or detach HEAD with fuzzy suggestions | [switch.md](switch.md) |
 | `libra checkout` | | Branch compatibility surface and explicit `--` path-restore alias; prefer `switch` / `restore` | [checkout.md](checkout.md) |
+| `libra show-branch` | | Show branches and their commits (`git show-branch`) | [show-branch.md](show-branch.md) |
 
 ### History Manipulation
 
@@ -115,6 +127,7 @@ Every Libra command accepts the following global flags:
 | `libra mergetool` | | Resolve ordinary content conflicts using a configured external tool | [mergetool.md](mergetool.md) |
 | `libra merge-file` | | Three-way merge of three files (git merge-file) | [merge-file.md](merge-file.md) |
 | `libra merge-base` | | Find the best common ancestor(s) of two commits | [merge-base.md](merge-base.md) |
+| `libra merge-tree` | | Perform a merge without touching the index or working tree (`git merge-tree`) | [merge-tree.md](merge-tree.md) |
 | `libra rebase` | `rb` | Reapply commits on top of another base tip with conflict resolution | [rebase.md](rebase.md) |
 | `libra cherry-pick` | `cp` | Apply changes from existing commits onto the current branch | [cherry-pick.md](cherry-pick.md) |
 | `libra revert` | | Create a new commit that undoes changes from a specified commit | [revert.md](revert.md) |
@@ -174,10 +187,13 @@ Every Libra command accepts the following global flags:
 | `libra fsck` | | Verify the integrity of objects, refs, and index in a Libra repository | [fsck.md](fsck.md) |
 | `libra hash-object` | | Compute Git-compatible blob object IDs from files or standard input | [hash-object.md](hash-object.md) |
 | `libra write-tree` | | Write the current index out as a tree object | [write-tree.md](write-tree.md) |
+| `libra mktree` | | Build one or more tree objects from `ls-tree`-formatted entries on stdin (`-z`, `--missing`, `--batch`) | [mktree.md](mktree.md) |
+| `libra mktag` | | Create a tag object with extra validation (`git mktag`) | [mktag.md](mktag.md) |
 | `libra read-tree` | | Read a tree object into the index (index-only) | [read-tree.md](read-tree.md) |
 | `libra update-index` | | Modify the index directly (add/remove/cacheinfo) | [update-index.md](update-index.md) |
 | `libra var` | | Print `GIT_AUTHOR_IDENT` / `GIT_COMMITTER_IDENT` | [var.md](var.md) |
-| `libra update-ref` | | Safely update, create, or delete a `refs/heads/<branch>` ref | [update-ref.md](update-ref.md) |
+| `libra update-ref` | | Safely update, create, or delete refs, worktree-scoped pseudo-refs, and symbolic refs (`--stdin` supported) | [update-ref.md](update-ref.md) |
+| `libra verify-commit` | | Check the OpenPGP (GPG / repository vault) or SSH signature of commits | [verify-commit.md](verify-commit.md) |
 | `libra verify-pack` | | Validate pack index files against their pack archives | [verify-pack.md](verify-pack.md) |
 | `libra count-objects` | | Count unpacked objects and their disk consumption (`-v`, `-H`) | [count-objects.md](count-objects.md) |
 | `libra show-ref` | | List local refs (branches, tags, HEAD) and their object IDs | [show-ref.md](show-ref.md) |
@@ -190,8 +206,8 @@ Every Libra command accepts the following global flags:
 | Git command | Libra status | Safe workflow | Doc |
 |-------------|--------------|---------------|-----|
 | `git send-email` | No `libra send-email`; Libra performs no SMTP delivery | Generate with `libra format-patch`, then validate/send with stock Git or another mailer | [send-email.md](send-email.md) |
-| `git sparse-checkout` | Refused outside `Commands` under D10 (`LBR-UNSUPPORTED-001`, exit 128 / fine 8, zero writes) | See D10 policy guide (`sparse-view` read-only filter / `update-index --skip-worktree`) | [sparse-checkout.md](sparse-checkout.md) |
-| `git submodule` | Refused outside `Commands` under D1 (`LBR-UNSUPPORTED-001`, exit 128 / fine 8, zero writes) | See D1 policy guide (standalone `libra clone` into a new directory / package manager or vendoring; `160000` gitlinks preserved) | [submodule.md](submodule.md) |
+| `git fetch-pack` | Confirmed intentionally unsupported (`LBR-CLI-001`, exit 129); wire negotiation is embedded | Use [`libra fetch`](fetch.md) or [`libra clone`](clone.md) directly | [fetch.md](fetch.md) |
+| `git prune` | Confirmed intentionally unsupported top-level command (`LBR-CLI-001`, exit 129) | Use [`libra gc`](gc.md) / [`libra repack`](repack.md) / [`libra maintenance`](maintenance.md) (`run --task gc`), or `libra remote prune` / `worktree prune` / `notes prune` | [prune.md](prune.md) |
 
 ### Additional registered commands
 
@@ -201,6 +217,7 @@ These entries complete the current CLI index. `media` requires a build with the 
 |---|---|---|---|
 | `libra alternates` | public | Manage alternate object stores | [alternates.md](alternates.md) |
 | `libra archive` | public | Create an archive from a tree | [archive.md](archive.md) |
+| `libra commit-graph` | public | Write and verify Git `CGPH` v1 commit-graph files and split chains | [commit-graph.md](commit-graph.md) |
 | `libra deps` | public | Manage the file dependency graph | [deps.md](deps.md) |
 | `libra file` | public | Inspect object-level operations and payload erasure | [file.md](file.md) |
 | `libra for-each-ref` | public | Format and filter references | [for-each-ref.md](for-each-ref.md) |
@@ -216,10 +233,13 @@ These entries complete the current CLI index. `media` requires a build with the 
 | `libra notes` | public | Manage commit notes | [notes.md](notes.md) |
 | `libra op` | public | Inspect and restore command-level operation history | [op.md](op.md) |
 | `libra pack-objects` | hidden plumbing | Create a pack from object IDs on stdin | [pack-objects.md](pack-objects.md) |
+| `libra pack-refs` | public | Pack loose references atomically into `.libra/packed-refs` | [pack-refs.md](pack-refs.md) |
 | `libra multi-pack-index` | hidden plumbing | Write a multi-pack index (`objects/pack/multi-pack-index`) | [multi-pack-index.md](multi-pack-index.md) |
 | `libra repack` | public | Combine repository objects into a pack | [repack.md](repack.md) |
 | `libra review` | public | Run read-only external-agent code reviews | [review.md](review.md) |
+| `libra sparse-checkout` | public | Reduce the working tree to a subset of tracked files (cone/non-cone) | [sparse-checkout.md](sparse-checkout.md) |
 | `libra sparse-view` | public | Manage read-only sparse view filters | [sparse-view.md](sparse-view.md) |
+| `libra submodule` | public | Initialize, update, and inspect nested submodule repositories | [submodule.md](submodule.md) |
 | `libra ui` | public command; the desktop window is always built | Open the desktop window | [ui.md](ui.md) |
 | `libra upgrade` | public | Check the signed stable channel and upgrade the installation | [upgrade.md](upgrade.md) |
 

@@ -11,6 +11,8 @@ use serde_json::Value;
 mod checkpoint;
 mod commit;
 mod repo;
+mod trace;
+pub mod workspace;
 
 use super::{
     output::EnvelopeOutcome,
@@ -171,10 +173,19 @@ pub fn registered_tools_for_mode(allow_write: bool) -> Vec<Tool> {
         checkpoint::checkpoint_show_tool(),
         repo::diff_tool(),
         repo::status_tool(),
+        trace::trace_checkpoint_list_tool(),
+        trace::trace_checkpoint_show_tool(),
+        trace::trace_session_list_tool(),
+        trace::trace_session_show_tool(),
+        workspace::workspace_list_tool(),
+        workspace::workspace_show_tool(),
     ];
     if allow_write {
         tools.push(checkpoint::checkpoint_create_tool());
         tools.push(commit::commit_tool());
+        tools.push(workspace::workspace_claim_tool());
+        tools.push(workspace::workspace_release_tool());
+        tools.push(workspace::workspace_renew_tool());
     }
     #[cfg(debug_assertions)]
     if std::env::var("LIBRA_TEST").ok().as_deref() == Some("1") {

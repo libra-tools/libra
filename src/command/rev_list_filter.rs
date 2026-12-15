@@ -250,7 +250,7 @@ pub(super) fn filter_commits_by_pathspecs<S: ObjectWalkSource>(
     source: &S,
     budget: &mut ObjectWalkBudget,
 ) -> CliResult<Vec<Commit>> {
-    if pathspecs.is_empty() {
+    if pathspecs.is_empty() || commits.is_empty() {
         return Ok(commits);
     }
 
@@ -264,17 +264,165 @@ pub(super) fn filter_commits_by_pathspecs<S: ObjectWalkSource>(
         .iter()
         .map(util::to_workdir_path)
         .collect::<Vec<_>>();
-    let mut filtered = Vec::new();
 
-    for commit in commits {
-        if commit_changes_matching_pathspecs(source, &commit, &filters, &shallow, budget)? {
-            filtered.push(commit);
+    // Default Git history simplification (without `--full-history`):
+    // walk commits in topological children-before-parents order from the
+    // tips; at any merge commit that is TREESAME (under `filters`) to at
+    // least one walked parent, drop the merge and follow ONLY the first
+    // TREESAME parent (pruning side branches that did not affect the final
+    // tree state).
+    let topo = sort_rev_list_commits_topo(commits.clone(), &shallow);
+    let mut transient_frame_bytes = 0usize;
+    let mut commit_by_id: HashMap<ObjectHash, usize> = HashMap::with_capacity(topo.len());
+    let mut tree_cache: HashMap<ObjectHash, FilteredTreeMap> = HashMap::new();
+    let mut external_tree_ids: HashMap<ObjectHash, ObjectHash> = HashMap::new();
+
+    let mut has_child: HashSet<ObjectHash> = HashSet::new();
+    for commit in &topo {
+        for &parent in shallow.parents_for_walk(&commit.id, &commit.parent_commit_ids) {
+            has_child.insert(parent);
         }
     }
 
-    Ok(filtered)
+    let mut active: HashSet<ObjectHash> = topo
+        .iter()
+        .filter(|c| !has_child.contains(&c.id))
+        .map(|c| c.id)
+        .collect();
+    if active.is_empty() {
+        // Fallback if a corrupt cycle left no zero-indegree tips.
+        active.extend(topo.iter().map(|c| c.id));
+    }
+
+    let kept_result: CliResult<HashSet<ObjectHash>> = (|| {
+        let index_entry_bytes = HASH_SET_ENTRY_BYTES.saturating_add(std::mem::size_of::<usize>());
+        for (idx, commit) in topo.iter().enumerate() {
+            budget.charge_frame(index_entry_bytes, PATHSPEC_FILTER_CONTEXT)?;
+            transient_frame_bytes = transient_frame_bytes.saturating_add(index_entry_bytes);
+            commit_by_id.insert(commit.id, idx);
+        }
+
+        let mut kept: HashSet<ObjectHash> = HashSet::new();
+        for commit in &topo {
+            if !active.contains(&commit.id) {
+                continue;
+            }
+            let walk_parents = shallow.parents_for_walk(&commit.id, &commit.parent_commit_ids);
+            if walk_parents.is_empty() {
+                let map = load_filtered_tree_map(
+                    source,
+                    commit.tree_id,
+                    &filters,
+                    &mut tree_cache,
+                    &mut transient_frame_bytes,
+                    budget,
+                )?;
+                if !map.is_empty() {
+                    kept.insert(commit.id);
+                }
+            } else if walk_parents.len() == 1 {
+                let parent_id = walk_parents[0];
+                active.insert(parent_id);
+                let parent_tree_id = resolve_parent_tree_id(
+                    source,
+                    parent_id,
+                    &topo,
+                    &commit_by_id,
+                    &mut external_tree_ids,
+                    &mut transient_frame_bytes,
+                    budget,
+                )?;
+                let same = if commit.tree_id == parent_tree_id {
+                    true
+                } else {
+                    let _ = load_filtered_tree_map(
+                        source,
+                        commit.tree_id,
+                        &filters,
+                        &mut tree_cache,
+                        &mut transient_frame_bytes,
+                        budget,
+                    )?;
+                    let _ = load_filtered_tree_map(
+                        source,
+                        parent_tree_id,
+                        &filters,
+                        &mut tree_cache,
+                        &mut transient_frame_bytes,
+                        budget,
+                    )?;
+                    tree_cache.get(&commit.tree_id) == tree_cache.get(&parent_tree_id)
+                };
+                if !same {
+                    kept.insert(commit.id);
+                }
+            } else {
+                // Merge commit: find the first TREESAME parent if any.
+                let mut first_treesame_parent: Option<ObjectHash> = None;
+                for &parent_id in walk_parents {
+                    let parent_tree_id = resolve_parent_tree_id(
+                        source,
+                        parent_id,
+                        &topo,
+                        &commit_by_id,
+                        &mut external_tree_ids,
+                        &mut transient_frame_bytes,
+                        budget,
+                    )?;
+                    let same = if commit.tree_id == parent_tree_id {
+                        true
+                    } else {
+                        let _ = load_filtered_tree_map(
+                            source,
+                            commit.tree_id,
+                            &filters,
+                            &mut tree_cache,
+                            &mut transient_frame_bytes,
+                            budget,
+                        )?;
+                        let _ = load_filtered_tree_map(
+                            source,
+                            parent_tree_id,
+                            &filters,
+                            &mut tree_cache,
+                            &mut transient_frame_bytes,
+                            budget,
+                        )?;
+                        tree_cache.get(&commit.tree_id) == tree_cache.get(&parent_tree_id)
+                    };
+                    if same {
+                        first_treesame_parent = Some(parent_id);
+                        break;
+                    }
+                }
+                if let Some(same_parent) = first_treesame_parent {
+                    // Prune all other side-branch parents; drop this TREESAME merge.
+                    active.insert(same_parent);
+                } else {
+                    // Commit differs from every parent: keep merge and walk all parents.
+                    kept.insert(commit.id);
+                    for &parent_id in walk_parents {
+                        active.insert(parent_id);
+                    }
+                }
+            }
+        }
+        Ok(kept)
+    })();
+
+    drop(external_tree_ids);
+    drop(tree_cache);
+    drop(commit_by_id);
+    budget.release_frame(transient_frame_bytes);
+
+    let kept = kept_result?;
+    Ok(commits
+        .into_iter()
+        .filter(|commit| kept.contains(&commit.id))
+        .collect())
 }
 
+#[cfg(test)]
 pub(super) fn commit_changes_matching_pathspecs<S: ObjectWalkSource>(
     source: &S,
     commit: &Commit,
@@ -751,6 +899,54 @@ pub(super) fn commit_matches_time_window(commit: &Commit, window: RevListTimeWin
 
 pub(super) fn sort_rev_list_commits(commits: &mut [Commit]) {
     commits.sort_by_key(|commit| std::cmp::Reverse(commit.committer.timestamp));
+}
+
+/// Sort commits in Git's `--topo-order` (children before parents, draining
+/// parallel branches cleanly via a LIFO stack without interleaving).
+pub(super) fn sort_rev_list_commits_topo(
+    commits: Vec<Commit>,
+    shallow: &ShallowSet,
+) -> Vec<Commit> {
+    if commits.len() <= 1 {
+        return commits;
+    }
+    let ids: HashSet<ObjectHash> = commits.iter().map(|c| c.id).collect();
+    let mut indegree: HashMap<ObjectHash, usize> = commits.iter().map(|c| (c.id, 1)).collect();
+    for commit in &commits {
+        for &parent in shallow.parents_for_walk(&commit.id, &commit.parent_commit_ids) {
+            if let Some(count) = indegree.get_mut(&parent) {
+                *count += 1;
+            }
+        }
+    }
+    let ordered_ids: Vec<ObjectHash> = commits.iter().map(|c| c.id).collect();
+    let mut by_id: HashMap<ObjectHash, Commit> = commits.into_iter().map(|c| (c.id, c)).collect();
+    let mut stack: Vec<ObjectHash> = ordered_ids
+        .into_iter()
+        .filter(|id| ids.contains(id) && indegree.get(id).copied() == Some(1))
+        .collect();
+    stack.reverse();
+
+    let mut ordered = Vec::with_capacity(by_id.len());
+    while let Some(id) = stack.pop() {
+        let Some(commit) = by_id.remove(&id) else {
+            continue;
+        };
+        for &parent in shallow.parents_for_walk(&commit.id, &commit.parent_commit_ids) {
+            if let Some(count) = indegree.get_mut(&parent) {
+                *count -= 1;
+                if *count == 1 {
+                    stack.push(parent);
+                }
+            }
+        }
+        ordered.push(commit);
+    }
+    // Preserve any leftover commits in case of a corrupt commit cycle.
+    let mut leftovers: Vec<Commit> = by_id.into_values().collect();
+    sort_rev_list_commits(&mut leftovers);
+    ordered.extend(leftovers);
+    ordered
 }
 
 fn parse_rev_list_date_arg(value: Option<&str>, flag: &str) -> CliResult<Option<i64>> {

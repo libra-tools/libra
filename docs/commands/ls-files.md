@@ -36,8 +36,10 @@ supported, and the shared pathspec engine also accepts `:(top)`, `:(exclude)`,
 `:(icase)`, `:(literal)`, and `:(glob)` magic. When `:(icase)` is used from a
 subdirectory without `:(top)`, the current working directory prefix remains
 literal and case-folding applies only to the pathspec body. Pathspecs that
-resolve outside the repository are rejected. The resolve-undo and
-sparse-checkout integration remain deferred.
+resolve outside the repository are rejected. Index v4 sparse-directory entry
+collapsing (`--sparse`) and resolve-undo remain deferred; `skip-worktree`
+entries created by [`libra sparse-checkout`](sparse-checkout.md) or
+`update-index --skip-worktree` are handled as described below.
 
 Skip-worktree entries (see [`update-index`](update-index.md)) are visible in
 plain, `-t`, and `-v` listings — tagged `S` — but are excluded from `-d` and
@@ -206,3 +208,11 @@ entries use `null` for fields that do not apply:
 | Status tags | `-t` / `-v` (H/R/C/?/M/S) | `-t` / `-v` (H/S/M/R/C/K/?) | Different model (`-v` lowercase assume-unchanged unsupported; `K`/`U` unsupported) |
 | Unmerged entries | `-u` / `--unmerged` | `-u` / `--unmerged` | Different model |
 | Path basis | `--full-name` (opt-in; cwd-relative by default) | `--full-name` | Same |
+
+## Wave AD Notes (`PLM-05`)
+
+- Index entries marked assume-unchanged (`CE_VALID` via [`libra update-index --assume-unchanged`](update-index.md)) are honored end-to-end and displayed with lowercase status tags under `-v` (`h`, etc.) matching Git (`PLM-05` / `#540`).
+## Wave AE Notes (`PLM-06`)
+
+- Adds `--recurse-submodules` with Git-aligned incompatibility diagnostics (for example against `--others`, `--ignored`, or `--unmerged`).
+- Supports `%(objecttype)`, `%(objectsize)`, and `%(objectsize:padded)` format atoms (`TC-3345`, `TC-3405`).

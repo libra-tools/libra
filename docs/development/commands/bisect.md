@@ -67,3 +67,4 @@ flowchart TD
 - 改进本命令前，必须先阅读并遵循 [docs/development/commands/_general.md](_general.md)；这是命令设计、实现、测试和文档同步的强制要求。
 - 任何行为变更都要先核对实现源码，再同步 `COMPATIBILITY.md`、`docs/commands/<cmd>.md` 和相关测试。
 - 新增 Git 兼容参数时必须明确 tier、错误码、JSON/机器输出契约和回归测试。
+- 2026-12-06（Wave AE `CSN-02` / `#757`，关闭 `DEFER-CS-02`）：`bisect visualize`/`view` 透传附加参数（如 `-p -- <path>`，含破折号/空格路径）至底层日志渲染路径。

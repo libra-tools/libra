@@ -1855,6 +1855,27 @@ fn classifier_ignores_string_literals_and_reads_same_line_attributes() {
     );
 }
 
+fn nextest_default_test_threads(config: &str) -> Result<i64, String> {
+    let parsed: toml::Value = toml::from_str(config).map_err(|error| error.to_string())?;
+    parsed
+        .get("profile")
+        .and_then(|profile| profile.get("default"))
+        .and_then(|default| default.get("test-threads"))
+        .and_then(toml::Value::as_integer)
+        .ok_or_else(|| "profile.default.test-threads must be an integer".to_owned())
+}
+
+#[test]
+fn nextest_default_test_threads_parser_rejects_missing_or_non_integer() {
+    assert_eq!(
+        nextest_default_test_threads("[profile.default]\ntest-threads = 4\n")
+            .expect("valid integer test-threads"),
+        4
+    );
+    assert!(nextest_default_test_threads("[profile.default]\n").is_err());
+    assert!(nextest_default_test_threads("[profile.default]\ntest-threads = \"4\"\n").is_err());
+}
+
 fn nextest_external_members(config: &str) -> Result<(Vec<String>, Vec<String>), String> {
     let parsed: toml::Value = toml::from_str(config).map_err(|error| error.to_string())?;
     let overrides = parsed
@@ -2043,6 +2064,13 @@ fn nextest_groups_toml_matches_generator_and_registry() {
     }
     expected_fns.sort();
     expected_bins.sort();
+
+    let default_threads = nextest_default_test_threads(&committed)
+        .expect("valid profile.default.test-threads in .config/nextest.toml");
+    assert_eq!(
+        default_threads, 4,
+        "plan-20261204 MEM16-01: .config/nextest.toml must cap [profile.default] test-threads at 4"
+    );
 
     let (toml_fns, toml_bins) = nextest_external_members(&committed)
         .expect("valid structural external-group membership in .config/nextest.toml");

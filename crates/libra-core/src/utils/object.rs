@@ -606,9 +606,9 @@ pub(crate) fn read_git_object_with_type(
 
 fn decode_and_validate_object_buffer(
     expected_hash: &ObjectHash,
-    buffer: Vec<u8>,
+    mut buffer: Vec<u8>,
 ) -> Result<(String, Vec<u8>), GitError> {
-    let actual_hash = ObjectHash::new_for_kind(git_internal::hash::get_hash_kind(), &buffer);
+    let actual_hash = ObjectHash::new_for_kind(expected_hash.kind(), &buffer);
     if &actual_hash != expected_hash {
         return Err(GitError::InvalidObjectInfo(format!(
             "loose object content hashes to {actual_hash}, expected {expected_hash}"
@@ -616,25 +616,28 @@ fn decode_and_validate_object_buffer(
     }
 
     // The buffer now contains "<type> <size>\0<content>", where <type> is the git object type (e.g., commit, tree, blob, tag)
-    // Strip the header (which contains the object type and size) to obtain only the object content.
+    // Strip the header in place (avoiding a full payload allocation/copy).
     if let Some(header_end) = buffer.iter().position(|&b| b == 0) {
-        let header = std::str::from_utf8(&buffer[..header_end]).map_err(|error| {
-            GitError::InvalidObjectInfo(format!("object header is not UTF-8: {error}"))
-        })?;
-        let (object_type, declared_size) = header.split_once(' ').ok_or_else(|| {
-            GitError::InvalidObjectInfo("object header is missing type/size".to_string())
-        })?;
-        let declared_size = declared_size.parse::<usize>().map_err(|error| {
-            GitError::InvalidObjectInfo(format!("object header has invalid size: {error}"))
-        })?;
-        let payload = buffer[header_end + 1..].to_vec();
-        if payload.len() != declared_size {
-            return Err(GitError::InvalidObjectInfo(format!(
-                "object payload length {} does not match declared size {declared_size}",
-                payload.len()
-            )));
-        }
-        Ok((object_type.to_string(), payload))
+        let object_type = {
+            let header = std::str::from_utf8(&buffer[..header_end]).map_err(|error| {
+                GitError::InvalidObjectInfo(format!("object header is not UTF-8: {error}"))
+            })?;
+            let (object_type, declared_size) = header.split_once(' ').ok_or_else(|| {
+                GitError::InvalidObjectInfo("object header is missing type/size".to_string())
+            })?;
+            let declared_size = declared_size.parse::<usize>().map_err(|error| {
+                GitError::InvalidObjectInfo(format!("object header has invalid size: {error}"))
+            })?;
+            let payload_len = buffer.len() - (header_end + 1);
+            if payload_len != declared_size {
+                return Err(GitError::InvalidObjectInfo(format!(
+                    "object payload length {payload_len} does not match declared size {declared_size}"
+                )));
+            }
+            object_type.to_string()
+        };
+        buffer.drain(..=header_end);
+        Ok((object_type, buffer))
     } else {
         Err(GitError::InvalidObjectInfo(
             "Could not find object header terminator".to_string(),
@@ -1063,7 +1066,7 @@ pub fn git_object_hash(object_type: &str, data: &[u8]) -> ObjectHash {
     git_object_hash_for_kind(object_type, data, git_internal::hash::get_hash_kind())
 }
 
-fn git_object_hash_for_kind(object_type: &str, data: &[u8], kind: HashKind) -> ObjectHash {
+pub fn git_object_hash_for_kind(object_type: &str, data: &[u8], kind: HashKind) -> ObjectHash {
     let header = format!("{} {}\0", object_type, data.len());
     let mut hasher = HashAlgorithm::new_for_kind(kind);
     hasher.update(header.as_bytes());
@@ -1247,6 +1250,27 @@ fn write_git_object_with_status_compressed(
     sync_loose_object_file(&directories.shard, sync_data)?;
 
     Ok((hash, created))
+}
+
+/// Persist `blob` into an already-resolved [`crate::utils::client_storage::ClientStorage`],
+/// preserving retry-safe `object_index` registration when the payload already exists (`GIC-03`).
+pub fn save_blob_to_storage(
+    storage: &crate::utils::client_storage::ClientStorage,
+    blob: &git_internal::internal::object::blob::Blob,
+) -> std::io::Result<ObjectHash> {
+    use git_internal::internal::object::ObjectTrait;
+
+    let id = blob.id;
+    match storage.exist_checked(&id) {
+        Ok(false) => {
+            storage.put(&id, &blob.data, blob.get_type())?;
+        }
+        Ok(true) => {
+            storage.ensure_existing_object_index(&id, blob.data.len(), blob.get_type())?;
+        }
+        Err(error) => return Err(std::io::Error::other(error.to_string())),
+    }
+    Ok(id)
 }
 
 /// Inspect at most a fixed number of entries in Libra's private loose-object
@@ -2073,5 +2097,39 @@ mod bounded_read_tests {
             test_loose_object_sync_calls() >= 1,
             "--sync-data mode must flush the completed loose object"
         );
+    }
+
+    #[test]
+    fn decode_and_streaming_validate_in_place_across_all_hash_kinds() {
+        use flate2::{Compression, write::ZlibEncoder};
+        use git_internal::hash::{HashKind, set_hash_kind_for_test};
+
+        for kind in [HashKind::Sha1, HashKind::Sha256, HashKind::Blake3] {
+            let _guard = set_hash_kind_for_test(kind);
+            let payload = b"in-place object decode payload\n".repeat(128);
+            let expected = super::git_object_hash_for_kind("blob", &payload, kind);
+            let mut framed = format!("blob {}\0", payload.len()).into_bytes();
+            framed.extend_from_slice(&payload);
+
+            let (obj_type, decoded) =
+                super::decode_and_validate_object_buffer(&expected, framed.clone()).unwrap();
+            assert_eq!(obj_type, "blob");
+            assert_eq!(decoded, payload);
+
+            // Verify streaming validation matches the same OID without full payload framing.
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("loose.obj");
+            {
+                let file = std::fs::File::create(&path).unwrap();
+                let mut encoder = ZlibEncoder::new(file, Compression::default());
+                encoder.write_all(&framed).unwrap();
+                encoder.finish().unwrap();
+            }
+            let file = std::fs::File::open(&path).unwrap();
+            let (stream_type, stream_len) =
+                validate_git_object_streaming_file(file, &expected, payload.len() as u64).unwrap();
+            assert_eq!(stream_type, "blob");
+            assert_eq!(stream_len, payload.len() as u64);
+        }
     }
 }

@@ -365,6 +365,7 @@ async fn seed_mcp_row(db: &sea_orm::DatabaseConnection) {
     .expect("seed mcp session");
 }
 
+#[cfg(feature = "storage-sqlite")]
 async fn config_db_snapshot(
     path: &std::path::Path,
     role: libra::internal::db::schema::DatabaseRole,
@@ -407,6 +408,7 @@ async fn config_db_snapshot(
     (receipt, tables, hex::encode(hasher.finalize()))
 }
 
+#[cfg(feature = "storage-sqlite")]
 fn isolated_libra_cmd(
     cwd: &std::path::Path,
     home: &std::path::Path,
@@ -540,6 +542,7 @@ async fn mcp_tables_fresh_matches_upgrade() {
     assert_eq!(fresh_sql.len(), MCP_TABLES.len());
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn mcp_migration_interrupted_rolls_back() {
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -690,6 +693,7 @@ async fn mcp_down_drops_empty_tables() {
     assert_eq!(sqlite_master_snapshot(&db).await, before_master);
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn mcp_migration_leaves_global_config() {
     use libra::internal::db::{create_database_for_role, schema::DatabaseRole};
@@ -726,6 +730,7 @@ async fn mcp_migration_leaves_global_config() {
     );
 }
 
+#[cfg(feature = "storage-sqlite")]
 #[tokio::test]
 async fn mcp_migration_leaves_system_config() {
     use libra::internal::db::{create_database_for_role, schema::DatabaseRole};

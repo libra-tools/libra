@@ -250,11 +250,7 @@ fn test_type_expiry_date_matrix() {
         "init",
     );
 
-    // E1: relative forms produce a timestamp within 2s of Git's `now - delta`.
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs() as i64;
+    // E1: relative forms produce a timestamp within [before - delta - 2, after - delta + 2].
     for (value, delta) in [
         ("2.weeks.ago", 14 * 24 * 60 * 60),
         ("3.days.ago", 3 * 24 * 60 * 60),
@@ -264,19 +260,28 @@ fn test_type_expiry_date_matrix() {
             &run_libra_command(&["config", "--local", "d.v", value], &repo),
             "set expiry",
         );
+        let before = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
         let out = run_libra_command(
             &["config", "--local", "--type=expiry-date", "--get", "d.v"],
             &repo,
         );
+        let after = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
         assert_cli_success(&out, "get expiry");
         let ts: i64 = String::from_utf8_lossy(&out.stdout)
             .trim()
             .parse()
             .expect("ts");
         assert!(
-            ((now - delta) - ts).abs() <= 2,
-            "{value}: expected ~{}, got {ts}",
-            now - delta
+            ts >= before - delta - 2 && ts <= after - delta + 2,
+            "{value}: expected within [{}..={}], got {ts}",
+            before - delta - 2,
+            after - delta + 2
         );
     }
 

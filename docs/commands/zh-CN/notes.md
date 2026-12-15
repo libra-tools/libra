@@ -25,7 +25,7 @@ libra notes get-ref
 
 `libra notes` 管理附着到 commit 对象的 annotations。与 commit message 不同，notes 可在 commit 创建后添加或移除 — 原始 commit hash 保持不变。这使它们适合存储事后 metadata，例如 code-review 结果、CI 状态或部署跟踪。
 
-Notes 作为 blob objects 存储在 notes ref 下（默认 `refs/notes/commits`，配置了 `core.notesRef` 时以其为准）。使用 `--ref <ref>` 可操作不同 namespace（例如 `refs/notes/review`）。
+Notes 作为 blob objects 存储在 notes ref 下（默认 `refs/notes/commits`，配置了 `core.notesRef` / `GIT_NOTES_REF` 时以其为准）。使用 `--ref <ref>` 可操作不同 namespace（短名通过 `expand_notes_ref` 展开，如 `--ref review` -> `refs/notes/review`）。`refs/notes/*` 在 `for-each-ref` 中可见并与 `update-ref refs/notes/*` 保持同步；只读 `show`/`list` 支持 tree-ish 与 reflog 规格，`-C`/`-F`/`copy`/`show` 全程二进制安全无 UTF-8 损耗（`CSN-14`）。
 
 省略子命令时默认是 `list`。
 

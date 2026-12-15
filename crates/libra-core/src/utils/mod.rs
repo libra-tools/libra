@@ -22,6 +22,7 @@ pub mod diff_format;
 pub mod grep_pattern;
 #[doc(hidden)]
 pub mod http_policy;
+pub mod i18n;
 pub mod ignore;
 pub mod index_ext;
 pub mod index_path;

@@ -1214,9 +1214,38 @@ fn findings_retention_manifest() {
         )
         .expect("finalize objectizes findings");
     // This test writes through the in-process store and then starts a separate
-    // destructive-clean process. Drain the producer's object-index queue so
-    // the child does not correctly fail closed on a marker still owned here.
-    libra::utils::client_storage::ClientStorage::wait_for_background_tasks();
+    // destructive-clean process. Drain the producer's object-index queue and
+    // reconcile any budget-exhausted repair markers so the child sees a clean
+    // catalog state without hitting transient SQLite contention leftovers.
+    let db_path = repo.join(".libra").join(libra::utils::util::DATABASE);
+    tokio::runtime::Runtime::new()
+        .expect("create reconcile runtime")
+        .block_on(async {
+            assert!(
+                libra::utils::client_storage::ClientStorage::wait_for_background_tasks_until(
+                    Instant::now() + Duration::from_secs(60),
+                )
+                .await,
+                "timed out waiting for findings retention object-index updates"
+            );
+            let mut reconciled = false;
+            for _ in 0..100 {
+                let outcome =
+                    libra::utils::client_storage::ClientStorage::repair_pending_object_index_updates(
+                        &db_path,
+                    )
+                    .await
+                    .expect("reconcile findings retention object-index repair markers");
+                if !outcome.remaining {
+                    reconciled = true;
+                    break;
+                }
+            }
+            assert!(
+                reconciled,
+                "findings retention object-index repair markers did not reconcile within 100 replay pages"
+            );
+        });
 
     let run_dir = repo.join(".libra/sessions/agent-runs/gc-run");
     let manifest: serde_json::Value =
@@ -2139,6 +2168,24 @@ async fn fix_rg_scoped_03_infrastructure_error_clean() {
         let outcome = run_bounded(&store, request, ReviewCancelHandle::new(), 60).await;
         assert_eq!(outcome.terminal_state, ReviewTerminalState::Error);
         drain_review_object_index_updates("the catalog snapshot and review clean process").await;
+        let db_path = repo.join(".libra").join(libra::utils::util::DATABASE);
+        let mut reconciled = false;
+        for _ in 0..100 {
+            let outcome =
+                libra::utils::client_storage::ClientStorage::repair_pending_object_index_updates(
+                    &db_path,
+                )
+                .await
+                .expect("reconcile scoped review clean object-index repair markers");
+            if !outcome.remaining {
+                reconciled = true;
+                break;
+            }
+        }
+        assert!(
+            reconciled,
+            "scoped review clean object-index repair markers did not reconcile within 100 replay pages"
+        );
         assert!(outcome.infra_error.as_deref().unwrap().contains("deadline"));
         assert!(!outcome.run_dir.join("checkpoint-input").exists());
         assert!(

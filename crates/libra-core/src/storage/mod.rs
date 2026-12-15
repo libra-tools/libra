@@ -75,21 +75,22 @@ pub use capture_store::{
 pub use capture_store::{CAPTURE_DB_FILE_MODE, CAPTURE_PRIVATE_DIR_MODE};
 pub use config_store::{
     CONFIG_FORMAT_MANIFEST_FILE, CONFIG_FORMAT_MANIFEST_VERSION, CONFIG_MIGRATION_LOCK_FILE,
-    CONFIG_REDB_FILE_NAME, CONFIG_SQLITE_FILE_NAME, CONFIG_SQLITE_TOMBSTONE_SENTINEL, ConfigEntry,
-    ConfigFormatManifest, ConfigInitPhase, ConfigScopeAuthority, ConfigScopeLock, ConfigStore,
-    DEFAULT_CONFIG_SCOPE_LOCK_TIMEOUT, LIBRA_CONFIG_GLOBAL_DB_ENV, LIBRA_CONFIG_SYSTEM_DB_ENV,
-    LegacyConfigEntry, LockedConfigScope, MetadataCasOutcome, MetadataEntryRecord, MetadataStore,
-    SQLITE_MIGRATED_FENCE_SQL, SQLITE_MIGRATED_FENCE_TABLE, SchemaVersionReceipt,
-    TombstoneReserveOutcome, config_format_manifest_path, config_migration_lock_path,
-    config_redb_path_in_scope_dir, config_scope_dir_from_db_path, config_sqlite_path_in_scope_dir,
-    inspect_config_scope_authority, is_config_sqlite_fenced_tombstone,
-    is_config_sqlite_tombstone_sentinel, key_in_section, open_config_scope_for_read,
-    open_config_scope_for_read_with_deadline, open_config_scope_read_only,
-    open_config_scope_read_only_with_deadline, open_config_scope_read_write,
-    open_config_scope_read_write_with_deadline, open_locked_config_scope_for_read,
-    open_locked_config_scope_read_only, open_locked_config_scope_read_write,
-    open_or_create_locked_config_scope_for_write, publish_config_format_manifest,
-    read_config_format_manifest, reserve_config_sqlite_tombstone_hard_link,
+    CONFIG_REDB_FILE_NAME, CONFIG_SQLITE_FILE_NAME, CONFIG_SQLITE_TOMBSTONE_SENTINEL,
+    ConfigBatchAppliedOp, ConfigBatchOp, ConfigEntry, ConfigFormatManifest, ConfigInitPhase,
+    ConfigScopeAuthority, ConfigScopeLock, ConfigStore, DEFAULT_CONFIG_SCOPE_LOCK_TIMEOUT,
+    LIBRA_CONFIG_GLOBAL_DB_ENV, LIBRA_CONFIG_SYSTEM_DB_ENV, LegacyConfigEntry, LockedConfigScope,
+    MetadataCasOutcome, MetadataEntryRecord, MetadataStore, SQLITE_MIGRATED_FENCE_SQL,
+    SQLITE_MIGRATED_FENCE_TABLE, SchemaVersionReceipt, TombstoneReserveOutcome,
+    config_format_manifest_path, config_migration_lock_path, config_redb_path_in_scope_dir,
+    config_scope_dir_from_db_path, config_sqlite_path_in_scope_dir, inspect_config_scope_authority,
+    is_config_sqlite_fenced_tombstone, is_config_sqlite_tombstone_sentinel, key_in_section,
+    open_config_scope_for_read, open_config_scope_for_read_with_deadline,
+    open_config_scope_read_only, open_config_scope_read_only_with_deadline,
+    open_config_scope_read_write, open_config_scope_read_write_with_deadline,
+    open_locked_config_scope_for_read, open_locked_config_scope_read_only,
+    open_locked_config_scope_read_write, open_or_create_locked_config_scope_for_write,
+    publish_config_format_manifest, read_config_format_manifest,
+    reserve_config_sqlite_tombstone_hard_link,
 };
 #[cfg(unix)]
 pub use config_store::{
@@ -107,8 +108,6 @@ pub use cross_store::{
     reconcile_pending_intents, snapshot_consistent_read_only_blocking,
 };
 pub use error::{StorageBackendError, StorageResult};
-#[cfg(feature = "storage-redb")]
-pub use git_state_store::RedbGitStateStore;
 #[cfg(feature = "storage-sqlite")]
 pub use git_state_store::SqliteGitStateStore;
 pub use git_state_store::{
@@ -140,7 +139,9 @@ pub use git_state_store::{
     repository_active_source_tables,
 };
 #[cfg(feature = "storage-redb")]
-pub use git_store::RedbGitStore;
+pub use git_state_store::{
+    RedbCompletionLayerRow, RedbCompletionOpFilter, RedbCompletionOpHistory, RedbGitStateStore,
+};
 #[cfg(feature = "storage-sqlite")]
 pub use git_store::SqliteGitStore;
 pub use git_store::{
@@ -152,8 +153,11 @@ pub use git_store::{
     RenameBranchOutcome, RenameBranchRequest, RevisionOrdinalAppendOutcome, RevisionOrdinalMeta,
     UpdateRefBatchCommand, UpdateRefBatchOp, UpdateRefBatchOutcome, UpdateRefBatchRejection,
     UpdateRefBatchRequest, UpdateRefBatchTarget, UpdateRefCommandOutcome, UpdateRefExpected,
-    UpdateRefLogMeta, is_obliteration_fenced_error, is_valid_bridge_operation_id,
+    UpdateRefLogMeta, UpdateRefNoteOp, UpdateRefNotesSync, UpdateRefSymrefExpected,
+    is_obliteration_fenced_error, is_valid_bridge_operation_id,
 };
+#[cfg(feature = "storage-redb")]
+pub use git_store::{RedbCompletionRefsQuery, RedbCompletionRefsSnapshot, RedbGitStore};
 pub use manifest::{
     INITIAL_STORAGE_GENERATION, LEGACY_SQLITE_DB_FILE, ManifestOrigin, PRIVATE_SUBDIR,
     Phase2DbState, Phase2Progress, REDB_SUBDIR, RedbGenerationPaths, ResolvedStorageLayout,

@@ -1759,3 +1759,1684 @@ async fn namespace_reference_is_gc_root() {
     let check_ns = run_libra_command(&["cat-file", "-e", &ns_oid], repo.path());
     assert_cli_success(&check_ns, "namespace_reference target must survive gc");
 }
+
+// ---------------------------------------------------------------------------
+// CS-25 / CS-25g / CS-25d / CS-25c / CS-25h / CS-25f:
+// `maintenance run --auto`, `--[no-]quiet`, `--[no-]detach`,
+// loose-objects / incremental-repack / gc auto conditions, and bounded lock wait
+// ---------------------------------------------------------------------------
+
+mod auto_maint_helpers {
+    #[cfg(not(feature = "storage-sqlite"))]
+    use std::collections::BTreeSet;
+    use std::{
+        collections::BTreeMap,
+        fs,
+        path::{Path, PathBuf},
+        process::{Child, Command, Output, Stdio},
+        time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    };
+
+    use git_internal::{
+        hash::{HashKind, ObjectHash},
+        internal::object::types::ObjectType,
+    };
+    use libra::utils::{
+        pager::LIBRA_TEST_ENV,
+        storage::{Storage, local::LocalStorage},
+    };
+    use tempfile::TempDir;
+
+    pub const TWO_WEEKS_PLUS_SECS: u64 = 15 * 24 * 60 * 60;
+    pub const TWO_HOURS_SECS: u64 = 2 * 60 * 60;
+
+    pub struct IsolatedEnv {
+        pub _dir: TempDir,
+        pub root: PathBuf,
+    }
+
+    impl IsolatedEnv {
+        pub fn new() -> Self {
+            let dir = TempDir::new().expect("create isolated env tempdir");
+            let root = dir.path().to_path_buf();
+            fs::create_dir_all(root.join("home/.config")).expect("create isolated home");
+            Self { _dir: dir, root }
+        }
+    }
+
+    pub fn build_isolated_command(
+        args: &[&str],
+        cwd: &Path,
+        env_root: &Path,
+        extra_env: &[(&str, &str)],
+        set_libra_test: bool,
+    ) -> Command {
+        let home = env_root.join("home");
+        let config_home = home.join(".config");
+        let global_db = env_root.join("global.db");
+        let system_db = env_root.join("system.db");
+        let _ = fs::create_dir_all(&config_home);
+
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_libra"));
+        cmd.args(args)
+            .current_dir(cwd)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env("XDG_CONFIG_HOME", &config_home)
+            .env("LIBRA_CONFIG_GLOBAL_DB", &global_db)
+            .env("LIBRA_CONFIG_SYSTEM_DB", &system_db)
+            .env("LANG", "C")
+            .env("LC_ALL", "C")
+            .env("LIBRA_COMMITTER_NAME", "Maintenance Tester")
+            .env("LIBRA_COMMITTER_EMAIL", "maint@example.com")
+            .env("GIT_AUTHOR_DATE", "1700000000 +0000")
+            .env("GIT_COMMITTER_DATE", "1700000000 +0000");
+        if set_libra_test {
+            cmd.env(LIBRA_TEST_ENV, "1");
+        }
+        if let Some(llvm_profile) = std::env::var_os("LLVM_PROFILE_FILE") {
+            cmd.env("LLVM_PROFILE_FILE", llvm_profile);
+        }
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        cmd
+    }
+
+    pub fn run_isolated(
+        args: &[&str],
+        cwd: &Path,
+        env_root: &Path,
+        extra_env: &[(&str, &str)],
+    ) -> Output {
+        build_isolated_command(args, cwd, env_root, extra_env, true)
+            .output()
+            .expect("run isolated libra command")
+    }
+
+    pub fn spawn_isolated(
+        args: &[&str],
+        cwd: &Path,
+        env_root: &Path,
+        extra_env: &[(&str, &str)],
+    ) -> Child {
+        build_isolated_command(args, cwd, env_root, extra_env, true)
+            .spawn()
+            .expect("spawn isolated libra command")
+    }
+
+    pub fn init_isolated_repo(env_root: &Path) -> TempDir {
+        let repo = TempDir::new().expect("create repo tempdir");
+        let out = run_isolated(&["init"], repo.path(), env_root, &[]);
+        assert!(
+            out.status.success(),
+            "init failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let out = run_isolated(
+            &["config", "user.name", "Maintenance Tester"],
+            repo.path(),
+            env_root,
+            &[],
+        );
+        assert!(out.status.success());
+        let out = run_isolated(
+            &["config", "user.email", "maint@example.com"],
+            repo.path(),
+            env_root,
+            &[],
+        );
+        assert!(out.status.success());
+        repo
+    }
+
+    pub fn set_file_mtime(path: &Path, mtime: SystemTime) {
+        #[cfg(unix)]
+        let orig_mode = {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(path)
+                .expect("stat file for mtime")
+                .permissions()
+                .mode();
+            if mode & 0o200 == 0 {
+                fs::set_permissions(path, fs::Permissions::from_mode(mode | 0o200))
+                    .expect("make file temporarily writable for mtime");
+            }
+            mode
+        };
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .expect("open file for set_modified");
+        file.set_modified(mtime).expect("set file mtime");
+        drop(file);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if orig_mode & 0o200 == 0 {
+                fs::set_permissions(path, fs::Permissions::from_mode(orig_mode))
+                    .expect("restore original file mode");
+            }
+        }
+    }
+
+    pub fn list_loose_object_map(repo_root: &Path) -> BTreeMap<String, PathBuf> {
+        let objects_dir = repo_root.join(".libra").join("objects");
+        let mut out = BTreeMap::new();
+        let Ok(entries) = fs::read_dir(&objects_dir) else {
+            return out;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let Some(dir_name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if dir_name.len() != 2 || dir_name == "pack" || dir_name == "info" {
+                continue;
+            }
+            if let Ok(subs) = fs::read_dir(&path) {
+                for sub in subs.flatten() {
+                    let sub_path = sub.path();
+                    if sub_path.is_file()
+                        && let Some(file_name) = sub_path.file_name().and_then(|n| n.to_str())
+                    {
+                        out.insert(format!("{dir_name}{file_name}"), sub_path);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    pub fn count_pack_files(repo_root: &Path) -> usize {
+        let pack_dir = repo_root.join(".libra").join("objects").join("pack");
+        let Ok(entries) = fs::read_dir(&pack_dir) else {
+            return 0;
+        };
+        entries
+            .flatten()
+            .filter(|e| e.path().extension().is_some_and(|ext| ext == "pack"))
+            .count()
+    }
+
+    pub fn loose_object_path(repo_root: &Path, oid: &str) -> PathBuf {
+        repo_root
+            .join(".libra")
+            .join("objects")
+            .join(&oid[..2])
+            .join(&oid[2..])
+    }
+
+    pub struct LooseFixture {
+        pub repo: TempDir,
+        pub aged: Vec<(String, Vec<u8>)>,
+        pub fresh: Vec<(String, Vec<u8>)>,
+    }
+
+    /// Construct a fresh repo whose total loose object count (by `list_loose_objects`)
+    /// equals `total_loose`, with `aged_count` objects backdated beyond two weeks
+    /// (`LOOSE_OBJECT_AGE_SECONDS`) and `total_loose - aged_count` fresh objects.
+    pub async fn build_loose_fixture(
+        env_root: &Path,
+        total_loose: usize,
+        aged_count: usize,
+        seed: &str,
+    ) -> LooseFixture {
+        let repo = init_isolated_repo(env_root);
+        let existing = list_loose_object_map(repo.path()).len();
+        assert!(
+            total_loose >= existing + aged_count,
+            "total_loose={total_loose} must accommodate existing={existing} + aged={aged_count}"
+        );
+        let to_create = total_loose - existing;
+        let storage =
+            LocalStorage::try_new(repo.path().join(".libra/objects")).expect("open LocalStorage");
+        let aged_mtime = SystemTime::now() - Duration::from_secs(TWO_WEEKS_PLUS_SECS);
+
+        let mut aged = Vec::with_capacity(aged_count);
+        let mut fresh = Vec::with_capacity(to_create - aged_count);
+        for idx in 0..to_create {
+            let payload = format!("maintenance-auto-fixture-{seed}-object-{idx:04}\n").into_bytes();
+            let oid =
+                ObjectHash::from_type_and_data_for_kind(HashKind::Sha1, ObjectType::Blob, &payload)
+                    .expect("hash fixture blob");
+            let oid_hex = oid.to_string();
+            storage
+                .put(&oid, &payload, ObjectType::Blob)
+                .await
+                .expect("write loose object via LocalStorage");
+            let obj_path = loose_object_path(repo.path(), &oid_hex);
+            assert!(obj_path.exists(), "written loose object must exist on disk");
+            if idx < aged_count {
+                set_file_mtime(&obj_path, aged_mtime);
+                aged.push((oid_hex, payload));
+            } else {
+                fresh.push((oid_hex, payload));
+            }
+        }
+
+        assert_eq!(
+            list_loose_object_map(repo.path()).len(),
+            total_loose,
+            "loose object count must match fixture target"
+        );
+        assert_eq!(count_pack_files(repo.path()), 0);
+        LooseFixture { repo, aged, fresh }
+    }
+
+    pub async fn read_object_bytes(repo_root: &Path, oid_hex: &str) -> Vec<u8> {
+        let storage = LocalStorage::open_no_create(repo_root.join(".libra/objects"));
+        let oid = ObjectHash::from_bytes(&hex::decode(oid_hex).expect("valid hex oid"))
+            .expect("valid ObjectHash");
+        let (bytes, obj_type) = storage
+            .get(&oid)
+            .await
+            .unwrap_or_else(|e| panic!("failed to read object {oid_hex}: {e}"));
+        assert_eq!(obj_type, ObjectType::Blob);
+        bytes
+    }
+
+    pub fn json_task_names(output: &Output) -> Vec<String> {
+        let val: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|e| {
+            panic!(
+                "invalid json stdout ({e}): stdout={:?}, stderr={:?}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            )
+        });
+        val["data"]["tasks"]
+            .as_array()
+            .expect("data.tasks array")
+            .iter()
+            .map(|t| t["task"].as_str().expect("task string field").to_string())
+            .collect()
+    }
+
+    pub fn is_pid_alive(pid: u32) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            let stat_path = format!("/proc/{pid}/stat");
+            let Ok(stat) = fs::read_to_string(&stat_path) else {
+                return false;
+            };
+            // Process state is the char immediately after the last ') '.
+            if let Some((_, rest)) = stat.rsplit_once(") ")
+                && rest.starts_with('Z')
+            {
+                return false;
+            }
+            true
+        }
+        #[cfg(all(unix, not(target_os = "linux")))]
+        {
+            let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+            if rc == 0 {
+                return true;
+            }
+            std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = pid;
+            false
+        }
+    }
+
+    pub fn wait_for_file(path: &Path, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        while !path.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for file '{}' to appear",
+                path.display()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    pub fn wait_for_pid_file(pid_path: &Path, timeout: Duration) -> u32 {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Ok(text) = fs::read_to_string(pid_path)
+                && let Ok(pid) = text.trim().parse::<u32>()
+            {
+                return pid;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for pid file '{}'",
+                pid_path.display()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    pub fn wait_for_pid_exit(pid: u32, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        while is_pid_alive(pid) {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for detached process {pid} to exit"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    /// RAII cleanup guard for detached maintenance pause-file tests: always
+    /// unblocks `<p>` and waits for (or terminates) the detached worker before
+    /// the repository tempdir is dropped.
+    pub struct PauseGuard {
+        pub pause_path: PathBuf,
+        pub pid_path: PathBuf,
+    }
+
+    impl PauseGuard {
+        pub fn new(dir: &Path, name: &str) -> Self {
+            let pause_path = dir.join(name);
+            let mut pid_os = pause_path.as_os_str().to_os_string();
+            pid_os.push(".pid");
+            let pid_path = PathBuf::from(pid_os);
+            fs::write(&pause_path, b"paused\n").expect("create pause file");
+            Self {
+                pause_path,
+                pid_path,
+            }
+        }
+
+        pub fn release(&self) {
+            let _ = fs::remove_file(&self.pause_path);
+        }
+    }
+
+    impl Drop for PauseGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.pause_path);
+            if let Ok(text) = fs::read_to_string(&self.pid_path)
+                && let Ok(pid) = text.trim().parse::<u32>()
+            {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while is_pid_alive(pid) && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                #[cfg(unix)]
+                if is_pid_alive(pid) {
+                    unsafe {
+                        libc::kill(pid as libc::pid_t, libc::SIGKILL);
+                    }
+                }
+            }
+        }
+    }
+
+    // Backend-aware full SNAP adapter:
+    // - Under `storage-sqlite`, delegates directly to the full SNAP ①–⑨ helper (`tests/helpers/snapshot.rs`).
+    // - Under pure `storage-redb` (`not(feature = "storage-sqlite")`), captures worktree, loose files,
+    //   pack/idx files, and logical object inventory so every test also executes and asserts under Redb.
+
+    #[cfg(feature = "storage-sqlite")]
+    pub type TestSnap = super::super::snapshot::RepoSnapshot;
+
+    #[cfg(feature = "storage-sqlite")]
+    pub async fn capture_snap(repo_root: &Path) -> TestSnap {
+        super::super::snapshot::capture_snapshot(repo_root)
+            .await
+            .expect("capture SNAP ①–⑨")
+    }
+
+    #[cfg(feature = "storage-sqlite")]
+    pub fn assert_maint_snap_eq(before: &TestSnap, after: &TestSnap) {
+        let opts = super::super::snapshot::SnapCompareOptions::succeeded_command("maintenance");
+        super::super::snapshot::assert_snap_eq(before, after, &opts);
+    }
+
+    #[cfg(feature = "storage-sqlite")]
+    pub fn assert_strict_snap_eq(before: &TestSnap, after: &TestSnap) {
+        let opts = super::super::snapshot::SnapCompareOptions::strict();
+        super::super::snapshot::assert_snap_eq(before, after, &opts);
+    }
+
+    #[cfg(feature = "storage-sqlite")]
+    pub fn assert_snap_objects_eq(before: &TestSnap, after: &TestSnap) {
+        assert_eq!(
+            before.objects, after.objects,
+            "SNAP component ⑤ (logical objects) must be identical"
+        );
+    }
+
+    #[cfg(feature = "storage-sqlite")]
+    pub fn assert_snap_delta_only_removed_loose(
+        before: &TestSnap,
+        after: &TestSnap,
+        removed_oids: &[String],
+    ) {
+        let mut expected = before.clone();
+        for oid in removed_oids {
+            assert!(
+                expected.objects.remove(oid).is_some(),
+                "expected removed OID {oid} to exist in pre-run SNAP ⑤"
+            );
+            let rel = format!("{}/{}", &oid[..2], &oid[2..]);
+            assert!(
+                expected.loose_files.remove(&rel).is_some(),
+                "expected removed loose file {rel} to exist in pre-run SNAP ⑧"
+            );
+        }
+        assert_maint_snap_eq(&expected, after);
+    }
+
+    #[cfg(not(feature = "storage-sqlite"))]
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct TestSnap {
+        pub objects: BTreeSet<String>,
+        pub loose_files: BTreeMap<String, Vec<u8>>,
+        pub pack_files: BTreeMap<String, Vec<u8>>,
+    }
+
+    #[cfg(not(feature = "storage-sqlite"))]
+    pub async fn capture_snap(repo_root: &Path) -> TestSnap {
+        let env = IsolatedEnv::new();
+        let loose_map = list_loose_object_map(repo_root);
+        let mut loose_files = BTreeMap::new();
+        for (oid, path) in &loose_map {
+            let rel = format!("{}/{}", &oid[..2], &oid[2..]);
+            loose_files.insert(rel, fs::read(path).expect("read loose file"));
+        }
+        let mut pack_files = BTreeMap::new();
+        let pack_dir = repo_root.join(".libra/objects/pack");
+        if pack_dir.exists() {
+            for entry in fs::read_dir(&pack_dir).expect("read pack dir").flatten() {
+                let path = entry.path();
+                if path.is_file() {
+                    let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                    pack_files.insert(name, fs::read(&path).expect("read pack file"));
+                }
+            }
+        }
+        let out = run_isolated(
+            &["cat-file", "--batch-check", "--batch-all-objects"],
+            repo_root,
+            &env.root,
+            &[],
+        );
+        assert!(
+            out.status.success(),
+            "cat-file --batch-all-objects failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let objects: BTreeSet<String> = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| l.trim().to_string())
+            .collect();
+        TestSnap {
+            objects,
+            loose_files,
+            pack_files,
+        }
+    }
+
+    #[cfg(not(feature = "storage-sqlite"))]
+    pub fn assert_maint_snap_eq(before: &TestSnap, after: &TestSnap) {
+        assert_eq!(before, after, "Redb snapshot must remain equal");
+    }
+
+    #[cfg(not(feature = "storage-sqlite"))]
+    pub fn assert_strict_snap_eq(before: &TestSnap, after: &TestSnap) {
+        assert_eq!(before, after, "Redb strict snapshot must remain equal");
+    }
+
+    #[cfg(not(feature = "storage-sqlite"))]
+    pub fn assert_snap_objects_eq(before: &TestSnap, after: &TestSnap) {
+        assert_eq!(
+            before.objects, after.objects,
+            "logical object set must be identical"
+        );
+    }
+
+    #[cfg(not(feature = "storage-sqlite"))]
+    pub fn assert_snap_delta_only_removed_loose(
+        before: &TestSnap,
+        after: &TestSnap,
+        removed_oids: &[String],
+    ) {
+        let mut expected = before.clone();
+        for oid in removed_oids {
+            expected.objects.retain(|line| !line.starts_with(oid));
+            let rel = format!("{}/{}", &oid[..2], &oid[2..]);
+            assert!(
+                expected.loose_files.remove(&rel).is_some(),
+                "expected removed loose file {rel}"
+            );
+        }
+        assert_eq!(&expected, after);
+    }
+
+    pub fn build_pack_fixture(env_root: &Path, num_packs: usize) -> TempDir {
+        let repo = init_isolated_repo(env_root);
+        for i in 0..num_packs {
+            let file_name = format!("pack-file-{i}.txt");
+            fs::write(
+                repo.path().join(&file_name),
+                format!("pack fixture content #{i}\n"),
+            )
+            .expect("write pack fixture file");
+            let add_out = run_isolated(&["add", &file_name], repo.path(), env_root, &[]);
+            assert!(
+                add_out.status.success(),
+                "add failed: {}",
+                String::from_utf8_lossy(&add_out.stderr)
+            );
+            let commit_out = run_isolated(
+                &["commit", "-m", &format!("pack commit {i}"), "--no-verify"],
+                repo.path(),
+                env_root,
+                &[],
+            );
+            assert!(
+                commit_out.status.success(),
+                "commit failed: {}",
+                String::from_utf8_lossy(&commit_out.stderr)
+            );
+            let repack_out = run_isolated(&["repack", "-d"], repo.path(), env_root, &[]);
+            assert!(
+                repack_out.status.success(),
+                "repack -d failed: {}",
+                String::from_utf8_lossy(&repack_out.stderr)
+            );
+        }
+        // Backdate every `.pack` file past REPACK_GRACE_SECS (1 hour) so
+        // `incremental-repack` actually removes consolidated old packs.
+        let pack_dir = repo.path().join(".libra/objects/pack");
+        let old_mtime = SystemTime::now() - Duration::from_secs(TWO_HOURS_SECS);
+        for entry in fs::read_dir(&pack_dir).expect("read pack dir").flatten() {
+            let path = entry.path();
+            if path.extension().is_some_and(|ext| ext == "pack") {
+                set_file_mtime(&path, old_mtime);
+            }
+        }
+        assert_eq!(count_pack_files(repo.path()), num_packs);
+        assert!(list_loose_object_map(repo.path()).len() < 100);
+        repo
+    }
+
+    pub async fn build_gc_auto_fixture(env_root: &Path, gc_auto: &str) -> (TempDir, Vec<String>) {
+        let repo = init_isolated_repo(env_root);
+
+        let storage =
+            LocalStorage::try_new(repo.path().join(".libra/objects")).expect("open LocalStorage");
+        let aged_mtime = SystemTime::now() - Duration::from_secs(TWO_WEEKS_PLUS_SECS);
+        let mut unreachable_oids = Vec::new();
+        for idx in 0..2 {
+            let payload = format!("gc-auto-unreachable-orphan-{gc_auto}-{idx}\n").into_bytes();
+            let oid =
+                ObjectHash::from_type_and_data_for_kind(HashKind::Sha1, ObjectType::Blob, &payload)
+                    .expect("hash fixture blob");
+            let oid_hex = oid.to_string();
+            storage
+                .put(&oid, &payload, ObjectType::Blob)
+                .await
+                .expect("write unreachable loose blob");
+            let obj_path = loose_object_path(repo.path(), &oid_hex);
+            set_file_mtime(&obj_path, aged_mtime);
+            unreachable_oids.push(oid_hex);
+        }
+
+        let total_loose = list_loose_object_map(repo.path()).len();
+        assert!(
+            total_loose < 10,
+            "gc auto fixture expects < 10 total loose objects, got {total_loose}"
+        );
+        assert_eq!(count_pack_files(repo.path()), 0);
+
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock")
+            .as_secs();
+        let first_seen = now_secs.saturating_sub(TWO_HOURS_SECS);
+        let ledger: serde_json::Map<String, serde_json::Value> = unreachable_oids
+            .iter()
+            .map(|oid| (oid.clone(), serde_json::json!(first_seen)))
+            .collect();
+        fs::write(
+            repo.path().join(".libra/gc-prune-candidates.json"),
+            serde_json::to_vec(&ledger).expect("serialize quarantine ledger"),
+        )
+        .expect("write quarantine ledger");
+
+        let cfg = run_isolated(&["config", "gc.auto", gc_auto], repo.path(), env_root, &[]);
+        assert!(
+            cfg.status.success(),
+            "set gc.auto={gc_auto} failed: {}",
+            String::from_utf8_lossy(&cfg.stderr)
+        );
+        (repo, unreachable_oids)
+    }
+}
+
+/// CS-25: `libra maintenance run --auto` and `--no-quiet`, loose-objects auto condition.
+#[tokio::test]
+async fn maintenance_run_auto_loose_objects_condition() {
+    use auto_maint_helpers::*;
+
+    let env = IsolatedEnv::new();
+
+    // AC1: Below threshold (99 loose objects, 49 aged) -> SNAP-EQ (including component ⑧).
+    let below = build_loose_fixture(&env.root, 99, 49, "below-99").await;
+    let snap_before_99 = capture_snap(below.repo.path()).await;
+    let out_99 = run_isolated(
+        &["maintenance", "run", "--auto", "--quiet"],
+        below.repo.path(),
+        &env.root,
+        &[],
+    );
+    assert!(
+        out_99.status.success(),
+        "AC1 below-threshold --auto failed: {}",
+        String::from_utf8_lossy(&out_99.stderr)
+    );
+    let snap_after_99 = capture_snap(below.repo.path()).await;
+    assert_maint_snap_eq(&snap_before_99, &snap_after_99);
+
+    // AC2: Exact threshold boundary (100 loose objects, 50 aged) -> all 50 aged packed & unlinked.
+    let boundary = build_loose_fixture(&env.root, 100, 50, "boundary-100").await;
+    let out_100 = run_isolated(
+        &["maintenance", "run", "--auto"],
+        boundary.repo.path(),
+        &env.root,
+        &[],
+    );
+    assert!(
+        out_100.status.success(),
+        "AC2 boundary --auto failed: {}",
+        String::from_utf8_lossy(&out_100.stderr)
+    );
+    for (oid, _) in &boundary.aged {
+        assert!(
+            !loose_object_path(boundary.repo.path(), oid).exists(),
+            "AC2: aged object {oid} should no longer exist as loose"
+        );
+    }
+
+    // AC3–AC6: Above threshold (120 loose objects, 60 aged, 60 fresh).
+    let above = build_loose_fixture(&env.root, 120, 60, "above-120").await;
+    let snap_before_120 = capture_snap(above.repo.path()).await;
+    let out_120 = run_isolated(
+        &["maintenance", "run", "--auto", "--no-quiet"],
+        above.repo.path(),
+        &env.root,
+        &[],
+    );
+    assert!(
+        out_120.status.success(),
+        "AC3 above-threshold --auto --no-quiet failed: {}",
+        String::from_utf8_lossy(&out_120.stderr)
+    );
+    let snap_after_120 = capture_snap(above.repo.path()).await;
+
+    // AC3: all 60 aged objects are no longer loose.
+    for (oid, _) in &above.aged {
+        assert!(
+            !loose_object_path(above.repo.path(), oid).exists(),
+            "AC3: aged object {oid} should no longer exist as loose"
+        );
+    }
+    // AC4: all 60 fresh objects remain loose.
+    for (oid, _) in &above.fresh {
+        assert!(
+            loose_object_path(above.repo.path(), oid).exists(),
+            "AC4: fresh object {oid} must remain loose"
+        );
+    }
+    // AC5: SNAP component ⑤ (logical object set) is unchanged.
+    assert_snap_objects_eq(&snap_before_120, &snap_after_120);
+    // AC6: every aged object reads back byte-for-byte identical by original OID.
+    for (oid, expected_bytes) in &above.aged {
+        let actual_bytes = read_object_bytes(above.repo.path(), oid).await;
+        assert_eq!(
+            &actual_bytes, expected_bytes,
+            "AC6: packed aged object {oid} content mismatch"
+        );
+    }
+
+    // AC7: `maintenance.loose-objects.auto=0` is ignored (fixed threshold 100).
+    let cfg_copy = build_loose_fixture(&env.root, 120, 60, "ignore-cfg-120").await;
+    let set_cfg = run_isolated(
+        &["config", "maintenance.loose-objects.auto", "0"],
+        cfg_copy.repo.path(),
+        &env.root,
+        &[],
+    );
+    assert!(set_cfg.status.success());
+    let out_cfg = run_isolated(
+        &["maintenance", "run", "--auto"],
+        cfg_copy.repo.path(),
+        &env.root,
+        &[],
+    );
+    assert!(
+        out_cfg.status.success(),
+        "AC7 failed: {}",
+        String::from_utf8_lossy(&out_cfg.stderr)
+    );
+    for (oid, _) in &cfg_copy.aged {
+        assert!(
+            !loose_object_path(cfg_copy.repo.path(), oid).exists(),
+            "AC7: aged object {oid} must still be packed when maintenance.loose-objects.auto=0"
+        );
+    }
+
+    // AC8: `--auto --json` reports `tasks[].task == ["loose-objects"]`.
+    let json_copy = build_loose_fixture(&env.root, 120, 60, "json-120").await;
+    let out_json = run_isolated(
+        &["maintenance", "run", "--auto", "--json"],
+        json_copy.repo.path(),
+        &env.root,
+        &[],
+    );
+    assert!(
+        out_json.status.success(),
+        "AC8 failed: {}",
+        String::from_utf8_lossy(&out_json.stderr)
+    );
+    assert_eq!(
+        json_task_names(&out_json),
+        vec!["loose-objects".to_string()],
+        "AC8: --auto --json tasks[].task must be exactly [\"loose-objects\"]"
+    );
+}
+
+/// CS-25g: `maintenance run --[no-]quiet` output semantics (last-one-wins).
+#[tokio::test]
+async fn maintenance_run_quiet_flags() {
+    use auto_maint_helpers::*;
+
+    let env = IsolatedEnv::new();
+
+    // AC1: `--auto --quiet` runs maintenance silently (no progress line on stdout).
+    let f1 = build_loose_fixture(&env.root, 120, 60, "quiet-1").await;
+    let out1 = run_isolated(
+        &["maintenance", "run", "--auto", "--quiet"],
+        f1.repo.path(),
+        &env.root,
+        &[],
+    );
+    assert!(
+        out1.status.success(),
+        "AC1 failed: {}",
+        String::from_utf8_lossy(&out1.stderr)
+    );
+    for (oid, _) in &f1.aged {
+        assert!(
+            !loose_object_path(f1.repo.path(), oid).exists(),
+            "AC1 execution precondition: aged object {oid} must have been packed"
+        );
+    }
+    let stdout1 = String::from_utf8_lossy(&out1.stdout);
+    assert!(
+        !stdout1.contains("Running maintenance task:"),
+        "AC1: --quiet must suppress progress line, got: {stdout1:?}"
+    );
+
+    // AC2: `--auto --no-quiet` prints progress line on stdout.
+    let f2 = build_loose_fixture(&env.root, 120, 60, "quiet-2").await;
+    let out2 = run_isolated(
+        &["maintenance", "run", "--auto", "--no-quiet"],
+        f2.repo.path(),
+        &env.root,
+        &[],
+    );
+    assert!(
+        out2.status.success(),
+        "AC2 failed: {}",
+        String::from_utf8_lossy(&out2.stderr)
+    );
+    let stdout2 = String::from_utf8_lossy(&out2.stdout);
+    assert!(
+        stdout2.contains("Running maintenance task: loose-objects"),
+        "AC2: --no-quiet must emit task progress line, got: {stdout2:?}"
+    );
+
+    // AC3: `--auto --quiet --no-quiet` -> last flag wins, prints progress line.
+    let f3 = build_loose_fixture(&env.root, 120, 60, "quiet-3").await;
+    let out3 = run_isolated(
+        &["maintenance", "run", "--auto", "--quiet", "--no-quiet"],
+        f3.repo.path(),
+        &env.root,
+        &[],
+    );
+    assert!(
+        out3.status.success(),
+        "AC3 failed: {}",
+        String::from_utf8_lossy(&out3.stderr)
+    );
+    let stdout3 = String::from_utf8_lossy(&out3.stdout);
+    assert!(
+        stdout3.contains("Running maintenance task: loose-objects"),
+        "AC3: --quiet --no-quiet must emit task progress line, got: {stdout3:?}"
+    );
+
+    // AC4: `--auto --no-quiet --quiet` -> last flag wins, runs maintenance silently.
+    let f4 = build_loose_fixture(&env.root, 120, 60, "quiet-4").await;
+    let out4 = run_isolated(
+        &["maintenance", "run", "--auto", "--no-quiet", "--quiet"],
+        f4.repo.path(),
+        &env.root,
+        &[],
+    );
+    assert!(
+        out4.status.success(),
+        "AC4 failed: {}",
+        String::from_utf8_lossy(&out4.stderr)
+    );
+    for (oid, _) in &f4.aged {
+        assert!(
+            !loose_object_path(f4.repo.path(), oid).exists(),
+            "AC4 execution precondition: aged object {oid} must have been packed"
+        );
+    }
+    let stdout4 = String::from_utf8_lossy(&out4.stdout);
+    assert!(
+        !stdout4.contains("Running maintenance task:"),
+        "AC4: --no-quiet --quiet must suppress progress line, got: {stdout4:?}"
+    );
+}
+
+/// CS-25d: `maintenance run --[no-]detach` background detachment semantics.
+#[tokio::test]
+async fn maintenance_run_auto_detach_semantics() {
+    use std::{collections::BTreeSet, time::Duration};
+
+    use auto_maint_helpers::*;
+
+    let env = IsolatedEnv::new();
+    let pause_dir = tempdir().expect("create pause dir");
+
+    // AC1–AC4: Detached `--auto --quiet --detach` vs foreground `--auto --no-detach`.
+    let detached = build_loose_fixture(&env.root, 120, 60, "detach-same-seed").await;
+    let foreground = build_loose_fixture(&env.root, 120, 60, "detach-same-seed").await;
+    let snap_before_detached = capture_snap(detached.repo.path()).await;
+
+    let guard1 = PauseGuard::new(pause_dir.path(), "pause-ac1");
+    let pause1_str = guard1.pause_path.to_string_lossy().into_owned();
+    let out1 = run_isolated(
+        &["maintenance", "run", "--auto", "--quiet", "--detach"],
+        detached.repo.path(),
+        &env.root,
+        &[("LIBRA_TEST_MAINTENANCE_PAUSE_FILE", &pause1_str)],
+    );
+    assert!(
+        out1.status.success(),
+        "AC1: --auto --quiet --detach must exit 0, stderr: {}",
+        String::from_utf8_lossy(&out1.stderr)
+    );
+    let pid1 = wait_for_pid_file(&guard1.pid_path, Duration::from_secs(30));
+
+    // AC1: parent returned while detached child is still paused -> all 60 aged objects still loose.
+    for (oid, _) in &detached.aged {
+        assert!(
+            loose_object_path(detached.repo.path(), oid).exists(),
+            "AC1: aged object {oid} must still be loose when detached parent returns"
+        );
+    }
+
+    // Unblock detached child and wait for it to finish.
+    guard1.release();
+    wait_for_pid_exit(pid1, Duration::from_secs(30));
+
+    // Foreground control run on identical fixture.
+    let out_fg = run_isolated(
+        &["maintenance", "run", "--auto", "--no-detach"],
+        foreground.repo.path(),
+        &env.root,
+        &[],
+    );
+    assert!(
+        out_fg.status.success(),
+        "foreground control failed: {}",
+        String::from_utf8_lossy(&out_fg.stderr)
+    );
+
+    // AC2: resulting loose object sets match foreground execution.
+    let loose_detached: BTreeSet<String> = list_loose_object_map(detached.repo.path())
+        .into_keys()
+        .collect();
+    let loose_foreground: BTreeSet<String> = list_loose_object_map(foreground.repo.path())
+        .into_keys()
+        .collect();
+    assert_eq!(
+        loose_detached, loose_foreground,
+        "AC2: detached run loose object set must match foreground run"
+    );
+    for (oid, _) in &detached.aged {
+        assert!(
+            !loose_object_path(detached.repo.path(), oid).exists(),
+            "AC2: aged object {oid} must be packed after detached worker exits"
+        );
+    }
+
+    // AC3: SNAP component ⑤ unchanged.
+    let snap_after_detached = capture_snap(detached.repo.path()).await;
+    assert_snap_objects_eq(&snap_before_detached, &snap_after_detached);
+
+    // AC4: every aged object reads back byte-for-byte identical by original OID.
+    for (oid, expected_bytes) in &detached.aged {
+        let actual = read_object_bytes(detached.repo.path(), oid).await;
+        assert_eq!(
+            &actual, expected_bytes,
+            "AC4: aged object {oid} content mismatch after detached packing"
+        );
+    }
+
+    // AC5: `--auto --detach --no-detach` -> last wins, runs in foreground synchronously.
+    let fg_override = build_loose_fixture(&env.root, 120, 60, "detach-ac5").await;
+    let out5 = run_isolated(
+        &["maintenance", "run", "--auto", "--detach", "--no-detach"],
+        fg_override.repo.path(),
+        &env.root,
+        &[],
+    );
+    assert!(
+        out5.status.success(),
+        "AC5 failed: {}",
+        String::from_utf8_lossy(&out5.stderr)
+    );
+    for (oid, _) in &fg_override.aged {
+        assert!(
+            !loose_object_path(fg_override.repo.path(), oid).exists(),
+            "AC5: aged object {oid} must already be packed when foreground command returns"
+        );
+    }
+
+    // AC6: `--auto --no-detach --detach` -> last wins, detaches before packing completes.
+    let detach_override = build_loose_fixture(&env.root, 120, 60, "detach-ac6").await;
+    let guard6 = PauseGuard::new(pause_dir.path(), "pause-ac6");
+    let pause6_str = guard6.pause_path.to_string_lossy().into_owned();
+    let out6 = run_isolated(
+        &["maintenance", "run", "--auto", "--no-detach", "--detach"],
+        detach_override.repo.path(),
+        &env.root,
+        &[("LIBRA_TEST_MAINTENANCE_PAUSE_FILE", &pause6_str)],
+    );
+    assert!(
+        out6.status.success(),
+        "AC6 failed: {}",
+        String::from_utf8_lossy(&out6.stderr)
+    );
+    let pid6 = wait_for_pid_file(&guard6.pid_path, Duration::from_secs(30));
+    for (oid, _) in &detach_override.aged {
+        assert!(
+            loose_object_path(detach_override.repo.path(), oid).exists(),
+            "AC6: aged object {oid} must still be loose when --no-detach --detach returns"
+        );
+    }
+    guard6.release();
+    wait_for_pid_exit(pid6, Duration::from_secs(30));
+
+    // AC7–AC8: Non-auto `maintenance run --task loose-objects --detach`.
+    let non_auto = build_loose_fixture(&env.root, 120, 60, "detach-ac7").await;
+    let guard7 = PauseGuard::new(pause_dir.path(), "pause-ac7");
+    let pause7_str = guard7.pause_path.to_string_lossy().into_owned();
+    let out7 = run_isolated(
+        &["maintenance", "run", "--task", "loose-objects", "--detach"],
+        non_auto.repo.path(),
+        &env.root,
+        &[("LIBRA_TEST_MAINTENANCE_PAUSE_FILE", &pause7_str)],
+    );
+    assert!(
+        out7.status.success(),
+        "AC7 failed: {}",
+        String::from_utf8_lossy(&out7.stderr)
+    );
+    let pid7 = wait_for_pid_file(&guard7.pid_path, Duration::from_secs(30));
+    // AC7: all 60 aged objects still loose on parent return.
+    for (oid, _) in &non_auto.aged {
+        assert!(
+            loose_object_path(non_auto.repo.path(), oid).exists(),
+            "AC7: aged object {oid} must still be loose when non-auto --detach returns"
+        );
+    }
+    // AC8: after releasing pause and waiting for detached child exit, all 60 aged objects are packed.
+    guard7.release();
+    wait_for_pid_exit(pid7, Duration::from_secs(30));
+    for (oid, _) in &non_auto.aged {
+        assert!(
+            !loose_object_path(non_auto.repo.path(), oid).exists(),
+            "AC8: aged object {oid} must be packed after non-auto detached worker exits"
+        );
+    }
+}
+
+/// CS-25c: `maintenance run --auto` incremental-repack auto condition (pack count >= 5).
+#[tokio::test]
+async fn maintenance_run_auto_incremental_repack_condition() {
+    use auto_maint_helpers::*;
+
+    let env = IsolatedEnv::new();
+
+    // AC1–AC2: 5 packs -> incremental-repack triggers, consolidates to < 5 packs, SNAP ⑤ equal.
+    let repo5 = build_pack_fixture(&env.root, 5);
+    let snap_before_5 = capture_snap(repo5.path()).await;
+    let out5 = run_isolated(
+        &["maintenance", "run", "--auto"],
+        repo5.path(),
+        &env.root,
+        &[],
+    );
+    assert!(
+        out5.status.success(),
+        "AC1 failed: {}",
+        String::from_utf8_lossy(&out5.stderr)
+    );
+    let snap_after_5 = capture_snap(repo5.path()).await;
+    assert!(
+        count_pack_files(repo5.path()) < 5,
+        "AC1: pack count must drop below 5 after incremental-repack, got {}",
+        count_pack_files(repo5.path())
+    );
+    assert_snap_objects_eq(&snap_before_5, &snap_after_5);
+
+    // AC3–AC4: 4 packs -> incremental-repack does NOT trigger, not in `--json` tasks[], SNAP-EQ.
+    let repo4 = build_pack_fixture(&env.root, 4);
+    let snap_before_4 = capture_snap(repo4.path()).await;
+    let out4 = run_isolated(
+        &["maintenance", "run", "--auto", "--json"],
+        repo4.path(),
+        &env.root,
+        &[],
+    );
+    assert!(
+        out4.status.success(),
+        "AC3 failed: {}",
+        String::from_utf8_lossy(&out4.stderr)
+    );
+    let tasks4 = json_task_names(&out4);
+    assert!(
+        !tasks4.iter().any(|t| t == "incremental-repack"),
+        "AC3: 4 packs must not include incremental-repack in tasks[], got {tasks4:?}"
+    );
+    let snap_after_4 = capture_snap(repo4.path()).await;
+    assert_maint_snap_eq(&snap_before_4, &snap_after_4);
+}
+
+/// CS-25h: `maintenance run --auto` gc task auto condition (`gc.auto`).
+#[tokio::test]
+async fn maintenance_run_auto_gc_condition() {
+    use auto_maint_helpers::*;
+
+    let env = IsolatedEnv::new();
+
+    // AC1–AC2: `gc.auto=1` -> gc runs and removes only the 2 aged unreachable loose objects.
+    let (repo_1, orphans_1) = build_gc_auto_fixture(&env.root, "1").await;
+    let snap_before_1 = capture_snap(repo_1.path()).await;
+    let out_1 = run_isolated(
+        &["maintenance", "run", "--auto"],
+        repo_1.path(),
+        &env.root,
+        &[],
+    );
+    assert!(
+        out_1.status.success(),
+        "AC1 failed: {}",
+        String::from_utf8_lossy(&out_1.stderr)
+    );
+    for oid in &orphans_1 {
+        assert!(
+            !loose_object_path(repo_1.path(), oid).exists(),
+            "AC1: unreachable loose object {oid} must be deleted when gc.auto=1"
+        );
+    }
+    let snap_after_1 = capture_snap(repo_1.path()).await;
+    assert_snap_delta_only_removed_loose(&snap_before_1, &snap_after_1, &orphans_1);
+
+    // AC3–AC4: `gc.auto=10` (above loose count) -> gc does not run, SNAP-EQ.
+    let (repo_10, _) = build_gc_auto_fixture(&env.root, "10").await;
+    let snap_before_10 = capture_snap(repo_10.path()).await;
+    let out_10 = run_isolated(
+        &["maintenance", "run", "--auto", "--json"],
+        repo_10.path(),
+        &env.root,
+        &[],
+    );
+    assert!(
+        out_10.status.success(),
+        "AC3 failed: {}",
+        String::from_utf8_lossy(&out_10.stderr)
+    );
+    let tasks_10 = json_task_names(&out_10);
+    assert!(
+        !tasks_10.iter().any(|t| t == "gc"),
+        "AC3: gc.auto=10 must not run gc, got {tasks_10:?}"
+    );
+    let snap_after_10 = capture_snap(repo_10.path()).await;
+    assert_maint_snap_eq(&snap_before_10, &snap_after_10);
+
+    // AC5–AC6: `gc.auto=0` -> gc disabled, SNAP-EQ.
+    let (repo_0, _) = build_gc_auto_fixture(&env.root, "0").await;
+    let snap_before_0 = capture_snap(repo_0.path()).await;
+    let out_0 = run_isolated(
+        &["maintenance", "run", "--auto", "--json"],
+        repo_0.path(),
+        &env.root,
+        &[],
+    );
+    assert!(
+        out_0.status.success(),
+        "AC5 failed: {}",
+        String::from_utf8_lossy(&out_0.stderr)
+    );
+    let tasks_0 = json_task_names(&out_0);
+    assert!(
+        !tasks_0.iter().any(|t| t == "gc"),
+        "AC5: gc.auto=0 must not run gc, got {tasks_0:?}"
+    );
+    let snap_after_0 = capture_snap(repo_0.path()).await;
+    assert_maint_snap_eq(&snap_before_0, &snap_after_0);
+
+    // AC7: `gc.auto=0` does NOT disable `loose-objects` on a 120-loose-object repo.
+    let above_0 = build_loose_fixture(&env.root, 120, 60, "gc-auto-0-loose-120").await;
+    let cfg = run_isolated(
+        &["config", "gc.auto", "0"],
+        above_0.repo.path(),
+        &env.root,
+        &[],
+    );
+    assert!(cfg.status.success());
+    let out_above = run_isolated(
+        &["maintenance", "run", "--auto"],
+        above_0.repo.path(),
+        &env.root,
+        &[],
+    );
+    assert!(
+        out_above.status.success(),
+        "AC7 failed: {}",
+        String::from_utf8_lossy(&out_above.stderr)
+    );
+    for (oid, _) in &above_0.aged {
+        assert!(
+            !loose_object_path(above_0.repo.path(), oid).exists(),
+            "AC7: loose-objects must still pack aged object {oid} when gc.auto=0"
+        );
+    }
+}
+
+/// CS-25f: `maintenance run --auto` bounded waiting on `MaintenanceLock::exclusive`.
+#[tokio::test]
+async fn maintenance_run_auto_lock_wait() {
+    use std::time::{Duration, Instant};
+
+    use auto_maint_helpers::*;
+    use libra::internal::maintenance_lock::MaintenanceLock;
+
+    let env = IsolatedEnv::new();
+    let mark_dir = tempdir().expect("create mark dir");
+
+    // Scenario 1 (AC1–AC4): Contended timeout with test override 2000ms.
+    {
+        let fixture = build_loose_fixture(&env.root, 120, 60, "lock-timeout").await;
+        let snap_before = capture_snap(fixture.repo.path()).await;
+        let lock = MaintenanceLock::shared(&fixture.repo.path().join(".libra"))
+            .expect("hold shared maintenance lock for timeout scenario");
+        let mark_path = mark_dir.path().join("mark-timeout");
+        let mark_str = mark_path.to_string_lossy().into_owned();
+
+        let started = Instant::now();
+        let out = run_isolated(
+            &["maintenance", "run", "--auto", "--no-detach"],
+            fixture.repo.path(),
+            &env.root,
+            &[
+                ("LIBRA_TEST_MAINTENANCE_LOCK_WAIT_MS", "2000"),
+                ("LIBRA_TEST_MAINTENANCE_LOCK_WAIT_MARK", &mark_str),
+            ],
+        );
+        let elapsed = started.elapsed();
+        drop(lock);
+
+        assert!(
+            mark_path.exists(),
+            "lock-wait mark file must be created on first contention"
+        );
+        // AC1: elapsed >= 2000ms.
+        assert!(
+            elapsed >= Duration::from_millis(2000),
+            "AC1: expected elapsed >= 2000ms, got {elapsed:?}"
+        );
+        // AC2: elapsed <= 4000ms.
+        assert!(
+            elapsed <= Duration::from_millis(4000),
+            "AC2: expected elapsed <= 4000ms, got {elapsed:?}"
+        );
+        // AC3: exit code 0.
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "AC3: contended timeout must exit 0, stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        // AC4: SNAP-EQ (zero maintenance writes occurred).
+        let snap_after = capture_snap(fixture.repo.path()).await;
+        assert_maint_snap_eq(&snap_before, &snap_after);
+    }
+
+    // Scenarios 2 (AC5–AC7: release after 5s under production 30s bound) and
+    // 3 (AC8: production 30s upper bound never released) run concurrently on
+    // independent repositories to keep total wall-clock time ~31s.
+    let release_fixture = build_loose_fixture(&env.root, 120, 60, "lock-release").await;
+    let default_fixture = build_loose_fixture(&env.root, 120, 60, "lock-default-bound").await;
+
+    let env_root_release = env.root.clone();
+    let mark_release = mark_dir.path().join("mark-release");
+    let release_fut = async move {
+        let snap_before = capture_snap(release_fixture.repo.path()).await;
+        let lock = MaintenanceLock::shared(&release_fixture.repo.path().join(".libra"))
+            .expect("hold shared maintenance lock for release scenario");
+        let mark_str = mark_release.to_string_lossy().into_owned();
+
+        // Production default bound (LIBRA_TEST_MAINTENANCE_LOCK_WAIT_MS intentionally unset).
+        let mut child = spawn_isolated(
+            &["maintenance", "run", "--auto", "--no-detach"],
+            release_fixture.repo.path(),
+            &env_root_release,
+            &[("LIBRA_TEST_MAINTENANCE_LOCK_WAIT_MARK", &mark_str)],
+        );
+
+        wait_for_file(&mark_release, Duration::from_secs(10));
+        tokio::time::sleep(Duration::from_secs(5)).await;
+
+        // AC5: child has NOT exited 5 seconds after entering wait (still holding lock).
+        let status_mid = child.try_wait().expect("poll child status");
+        assert!(
+            status_mid.is_none(),
+            "AC5: child exited prematurely before lock release: {status_mid:?}"
+        );
+
+        // AC6: strict SNAP-EQ at that moment (before releasing lock).
+        let snap_mid = capture_snap(release_fixture.repo.path()).await;
+        assert_strict_snap_eq(&snap_before, &snap_mid);
+
+        // Release lock and wait for child to complete maintenance.
+        drop(lock);
+        let out = tokio::task::spawn_blocking(move || {
+            child
+                .wait_with_output()
+                .expect("wait for release-scenario child")
+        })
+        .await
+        .expect("join wait_with_output");
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "release scenario child must exit 0, stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        // AC7: all 60 aged objects are no longer loose.
+        for (oid, _) in &release_fixture.aged {
+            assert!(
+                !loose_object_path(release_fixture.repo.path(), oid).exists(),
+                "AC7: aged object {oid} must be packed after lock release"
+            );
+        }
+    };
+
+    let env_root_default = env.root.clone();
+    let mark_default = mark_dir.path().join("mark-default");
+    let default_fut = async move {
+        let repo_path = default_fixture.repo.path().to_path_buf();
+        let lock = MaintenanceLock::shared(&repo_path.join(".libra"))
+            .expect("hold shared maintenance lock for default-bound scenario");
+        let mark_str = mark_default.to_string_lossy().into_owned();
+
+        let (out, elapsed) = tokio::task::spawn_blocking(move || {
+            let started = Instant::now();
+            // Production default bound (LIBRA_TEST_MAINTENANCE_LOCK_WAIT_MS intentionally unset).
+            let out = run_isolated(
+                &["maintenance", "run", "--auto", "--no-detach"],
+                &repo_path,
+                &env_root_default,
+                &[("LIBRA_TEST_MAINTENANCE_LOCK_WAIT_MARK", &mark_str)],
+            );
+            let elapsed = started.elapsed();
+            (out, elapsed)
+        })
+        .await
+        .expect("join default-bound scenario");
+        drop(lock);
+
+        assert!(
+            mark_default.exists(),
+            "AC8: default-bound scenario must have observed contention"
+        );
+        // AC8: exits 0 within <= 35000ms (30s production default bound + scheduling margin).
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "AC8 execution precondition: default-bound timeout must exit 0, stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            elapsed <= Duration::from_millis(35_000),
+            "AC8: expected elapsed <= 35000ms under default 30s bound, got {elapsed:?}"
+        );
+    };
+
+    tokio::join!(release_fut, default_fut);
+}
+
+/// Detached maintenance must forward CLI `--git-dir` / `--work-tree` / `--bare`
+/// overrides (normalizing relative overrides before `-C` changes cwd) so running
+/// detached maintenance from outside the repository or with `-C` still resolves
+/// and packs the target repository.
+#[tokio::test]
+async fn maintenance_run_detach_forwards_git_dir_override_outside_repo() {
+    use std::time::{Duration, SystemTime};
+
+    use auto_maint_helpers::*;
+    use git_internal::{
+        hash::{HashKind, ObjectHash},
+        internal::object::types::ObjectType,
+    };
+    use libra::utils::storage::{Storage, local::LocalStorage};
+
+    #[cfg(target_os = "linux")]
+    fn read_linux_proc_cmdline(pid: u32) -> Vec<String> {
+        let bytes = std::fs::read(format!("/proc/{pid}/cmdline"))
+            .unwrap_or_else(|e| panic!("failed to read /proc/{pid}/cmdline: {e}"));
+        bytes
+            .split(|&b| b == 0)
+            .filter(|s| !s.is_empty())
+            .map(|s| String::from_utf8_lossy(s).into_owned())
+            .collect()
+    }
+
+    let env = IsolatedEnv::new();
+    let pause_dir = tempdir().expect("create pause dir");
+    let outside_dir = tempdir().expect("create outside cwd");
+
+    // 1. Absolute `--git-dir` from outside any repository.
+    {
+        let fixture = build_loose_fixture(&env.root, 120, 60, "detach-git-dir").await;
+        let git_dir = fixture.repo.path().join(".libra");
+        let git_dir_str = git_dir.to_string_lossy().into_owned();
+
+        let guard = PauseGuard::new(pause_dir.path(), "pause-git-dir");
+        let pause_str = guard.pause_path.to_string_lossy().into_owned();
+
+        let out = run_isolated(
+            &[
+                "--git-dir",
+                &git_dir_str,
+                "maintenance",
+                "run",
+                "--auto",
+                "--quiet",
+                "--detach",
+            ],
+            outside_dir.path(),
+            &env.root,
+            &[("LIBRA_TEST_MAINTENANCE_PAUSE_FILE", &pause_str)],
+        );
+        assert!(
+            out.status.success(),
+            "detached maintenance with --git-dir outside repo must exit 0, stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let pid = wait_for_pid_file(&guard.pid_path, Duration::from_secs(30));
+        #[cfg(target_os = "linux")]
+        {
+            let cmdline = read_linux_proc_cmdline(pid);
+            assert!(
+                cmdline
+                    .windows(2)
+                    .any(|w| w[0] == "--git-dir" && w[1] == git_dir_str),
+                "detached worker must receive forwarded --git-dir, got {cmdline:?}"
+            );
+        }
+        guard.release();
+        wait_for_pid_exit(pid, Duration::from_secs(30));
+
+        for (oid, _) in &fixture.aged {
+            assert!(
+                !loose_object_path(fixture.repo.path(), oid).exists(),
+                "aged object {oid} must be packed by detached worker invoked via --git-dir"
+            );
+        }
+        for (oid, expected_bytes) in &fixture.aged {
+            let actual = read_object_bytes(fixture.repo.path(), oid).await;
+            assert_eq!(
+                &actual, expected_bytes,
+                "packed aged object {oid} content mismatch"
+            );
+        }
+    }
+
+    // 2. Relative `--git-dir` + relative `--work-tree` combined with `-C <decoy_repo>`:
+    //    both relative paths must be normalized against the pre-`-C` cwd and forwarded
+    //    to the detached worker so it packs `target` rather than failing or packing `decoy`.
+    {
+        let parent_dir = tempdir().expect("create parent dir for relative overrides");
+        let target_dir = parent_dir.path().join("target-repo");
+        let decoy_dir = parent_dir.path().join("decoy-repo");
+        let wt_dir = parent_dir.path().join("explicit-wt");
+        std::fs::create_dir_all(&target_dir).expect("mkdir target");
+        std::fs::create_dir_all(&decoy_dir).expect("mkdir decoy");
+        std::fs::create_dir_all(&wt_dir).expect("mkdir worktree");
+
+        for dir in [&target_dir, &decoy_dir] {
+            let init = run_isolated(&["init"], dir, &env.root, &[]);
+            assert!(
+                init.status.success(),
+                "init failed in {}: {}",
+                dir.display(),
+                String::from_utf8_lossy(&init.stderr)
+            );
+        }
+
+        let aged_mtime = SystemTime::now() - Duration::from_secs(TWO_WEEKS_PLUS_SECS);
+        let seed_loose = |repo_root: &Path, tag: &str| {
+            let repo_root = repo_root.to_path_buf();
+            let tag = tag.to_string();
+            async move {
+                let existing = list_loose_object_map(&repo_root).len();
+                let to_create = 120 - existing;
+                let storage = LocalStorage::try_new(repo_root.join(".libra/objects"))
+                    .expect("open LocalStorage");
+                let mut aged = Vec::with_capacity(60);
+                for idx in 0..to_create {
+                    let payload = format!("rel-override-{tag}-{idx:04}\n").into_bytes();
+                    let oid = ObjectHash::from_type_and_data_for_kind(
+                        HashKind::Sha1,
+                        ObjectType::Blob,
+                        &payload,
+                    )
+                    .expect("hash blob");
+                    let oid_hex = oid.to_string();
+                    storage
+                        .put(&oid, &payload, ObjectType::Blob)
+                        .await
+                        .expect("put loose object");
+                    let obj_path = loose_object_path(&repo_root, &oid_hex);
+                    if idx < 60 {
+                        set_file_mtime(&obj_path, aged_mtime);
+                        aged.push((oid_hex, payload));
+                    }
+                }
+                aged
+            }
+        };
+        let target_aged = seed_loose(&target_dir, "target").await;
+        let decoy_aged = seed_loose(&decoy_dir, "decoy").await;
+
+        let guard = PauseGuard::new(pause_dir.path(), "pause-rel-wt");
+        let pause_str = guard.pause_path.to_string_lossy().into_owned();
+
+        let out = run_isolated(
+            &[
+                "--git-dir",
+                "target-repo/.libra",
+                "--work-tree",
+                "explicit-wt",
+                "-C",
+                "decoy-repo",
+                "maintenance",
+                "run",
+                "--auto",
+                "--quiet",
+                "--detach",
+            ],
+            parent_dir.path(),
+            &env.root,
+            &[("LIBRA_TEST_MAINTENANCE_PAUSE_FILE", &pause_str)],
+        );
+        assert!(
+            out.status.success(),
+            "detached maintenance with relative --git-dir/--work-tree + -C must exit 0, stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let pid = wait_for_pid_file(&guard.pid_path, Duration::from_secs(30));
+        #[cfg(target_os = "linux")]
+        {
+            let cmdline = read_linux_proc_cmdline(pid);
+            let expected_git_dir = target_dir.join(".libra").to_string_lossy().into_owned();
+            let expected_wt = wt_dir.to_string_lossy().into_owned();
+            assert!(
+                cmdline
+                    .windows(2)
+                    .any(|w| w[0] == "--git-dir" && w[1] == expected_git_dir),
+                "detached worker must receive normalized absolute --git-dir before -C, got {cmdline:?}"
+            );
+            assert!(
+                cmdline
+                    .windows(2)
+                    .any(|w| w[0] == "--work-tree" && w[1] == expected_wt),
+                "detached worker must receive normalized absolute --work-tree before -C, got {cmdline:?}"
+            );
+        }
+        guard.release();
+        wait_for_pid_exit(pid, Duration::from_secs(30));
+
+        for (oid, _) in &target_aged {
+            assert!(
+                !loose_object_path(&target_dir, oid).exists(),
+                "target repo aged object {oid} must be packed via normalized relative --git-dir"
+            );
+        }
+        for (oid, expected_bytes) in &target_aged {
+            let actual = read_object_bytes(&target_dir, oid).await;
+            assert_eq!(
+                &actual, expected_bytes,
+                "target packed aged object {oid} content mismatch"
+            );
+        }
+        for (oid, _) in &decoy_aged {
+            assert!(
+                loose_object_path(&decoy_dir, oid).exists(),
+                "decoy repo aged object {oid} must remain untouched when --git-dir overrides -C"
+            );
+        }
+    }
+
+    // 3. `--bare` combined with `--git-dir` on a bare repository from outside the repo.
+    {
+        let bare_dir = tempdir().expect("create bare repo dir");
+        let init = run_isolated(&["init", "--bare"], bare_dir.path(), &env.root, &[]);
+        assert!(
+            init.status.success(),
+            "init --bare failed: {}",
+            String::from_utf8_lossy(&init.stderr)
+        );
+
+        let bare_objects = bare_dir.path().join("objects");
+        let storage = LocalStorage::try_new(bare_objects.clone()).expect("open bare LocalStorage");
+        let aged_mtime = SystemTime::now() - Duration::from_secs(TWO_WEEKS_PLUS_SECS);
+        let mut bare_aged = Vec::with_capacity(60);
+        for idx in 0..120usize {
+            let payload = format!("bare-detach-object-{idx:04}\n").into_bytes();
+            let oid =
+                ObjectHash::from_type_and_data_for_kind(HashKind::Sha1, ObjectType::Blob, &payload)
+                    .expect("hash bare blob");
+            let oid_hex = oid.to_string();
+            storage
+                .put(&oid, &payload, ObjectType::Blob)
+                .await
+                .expect("put bare loose object");
+            let obj_path = bare_objects.join(&oid_hex[..2]).join(&oid_hex[2..]);
+            assert!(obj_path.exists(), "bare loose object must exist on disk");
+            if idx < 60 {
+                set_file_mtime(&obj_path, aged_mtime);
+                bare_aged.push((oid_hex, payload));
+            }
+        }
+
+        let bare_str = bare_dir.path().to_string_lossy().into_owned();
+        let guard = PauseGuard::new(pause_dir.path(), "pause-bare");
+        let pause_str = guard.pause_path.to_string_lossy().into_owned();
+
+        let out = run_isolated(
+            &[
+                "--git-dir",
+                &bare_str,
+                "--bare",
+                "maintenance",
+                "run",
+                "--auto",
+                "--quiet",
+                "--detach",
+            ],
+            outside_dir.path(),
+            &env.root,
+            &[("LIBRA_TEST_MAINTENANCE_PAUSE_FILE", &pause_str)],
+        );
+        assert!(
+            out.status.success(),
+            "detached maintenance with --git-dir + --bare must exit 0, stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let pid = wait_for_pid_file(&guard.pid_path, Duration::from_secs(30));
+        #[cfg(target_os = "linux")]
+        {
+            let cmdline = read_linux_proc_cmdline(pid);
+            assert!(
+                cmdline
+                    .windows(2)
+                    .any(|w| w[0] == "--git-dir" && w[1] == bare_str),
+                "detached bare worker must receive --git-dir, got {cmdline:?}"
+            );
+            assert!(
+                cmdline.iter().any(|arg| arg == "--bare"),
+                "detached bare worker must receive --bare, got {cmdline:?}"
+            );
+        }
+        guard.release();
+        wait_for_pid_exit(pid, Duration::from_secs(30));
+
+        let read_storage = LocalStorage::open_no_create(bare_objects.clone());
+        for (oid_hex, expected_bytes) in &bare_aged {
+            let obj_path = bare_objects.join(&oid_hex[..2]).join(&oid_hex[2..]);
+            assert!(
+                !obj_path.exists(),
+                "bare aged object {oid_hex} must be packed by detached --bare worker"
+            );
+            let oid = ObjectHash::from_bytes(&hex::decode(oid_hex).expect("hex oid"))
+                .expect("valid ObjectHash");
+            let (actual, obj_type) = read_storage
+                .get(&oid)
+                .await
+                .unwrap_or_else(|e| panic!("failed to read packed bare object {oid_hex}: {e}"));
+            assert_eq!(obj_type, ObjectType::Blob);
+            assert_eq!(&actual, expected_bytes);
+        }
+    }
+}

@@ -139,7 +139,7 @@ pub async fn execute_safe(args: CheckIgnoreArgs, output: &OutputConfig) -> CliRe
     }
     if output.quiet && !args.stdin && args.pathspec.len() > 1 {
         return Err(
-            CliError::command_usage("--quiet accepts at most one pathname")
+            CliError::fatal("--quiet is only valid with a single pathname")
                 .with_stable_code(StableErrorCode::CliInvalidArguments)
                 .with_exit_code(128),
         );
@@ -167,9 +167,10 @@ pub async fn execute_safe(args: CheckIgnoreArgs, output: &OutputConfig) -> CliRe
     };
 
     let workdir = util::working_dir();
+    let quote_path = resolve_quote_path().await?;
 
     if args.stdin && !output.is_json() {
-        return stream_stdin(&args, output, &workdir, index.as_ref());
+        return stream_stdin(&args, output, &workdir, index.as_ref(), quote_path);
     }
 
     let paths = if args.stdin {
@@ -188,7 +189,7 @@ pub async fn execute_safe(args: CheckIgnoreArgs, output: &OutputConfig) -> CliRe
     // deciding rule is recorded even though the path is not ignored.
     let any_match = results.iter().any(|entry| entry.source.is_some());
 
-    render(&args, &results, output)?;
+    render(&args, &results, output, quote_path)?;
 
     let matched = if args.verbose && !output.quiet {
         any_match
@@ -298,34 +299,86 @@ fn display_source(source: &Path, workdir: &Path) -> String {
         .into_owned()
 }
 
+async fn resolve_quote_path() -> CliResult<bool> {
+    let Some(raw) = crate::internal::config::read_cascaded_config_value_fail_closed(
+        crate::internal::config::LocalIdentityTarget::CurrentRepo,
+        "core.quotePath",
+    )
+    .await
+    .map_err(|err| {
+        CliError::fatal(format!("failed to read config 'core.quotePath': {err:#}"))
+            .with_stable_code(StableErrorCode::IoReadFailed)
+            .with_exit_code(128)
+    })?
+    else {
+        return Ok(true);
+    };
+    crate::internal::config::parse_git_config_bool(&raw).ok_or_else(|| {
+        CliError::fatal(format!(
+            "bad boolean config value '{raw}' for 'core.quotepath'"
+        ))
+        .with_stable_code(StableErrorCode::CliInvalidArguments)
+        .with_exit_code(128)
+    })
+}
+
 /// Stream `--stdin` records: read one record, classify, write and flush, so a
 /// producer that keeps stdin open sees each answer immediately (Git's
 /// `maybe_flush_or_die` behaviour). `-z` records are NUL-delimited and never
 /// C-(un)quoted; line records starting with `"` are C-unquoted and outputs are
 /// C-quoted only when the path needs it.
+fn read_bounded_stdin_record<R: io::BufRead>(
+    reader: &mut R,
+    delimiter: u8,
+    remaining: &mut u64,
+    limit: u64,
+) -> CliResult<Option<Vec<u8>>> {
+    use std::io::BufRead as _;
+
+    let mut buffer = Vec::new();
+    let cap = (*remaining).saturating_add(1);
+    let read = reader
+        .by_ref()
+        .take(cap)
+        .read_until(delimiter, &mut buffer)
+        .map_err(|error| CliError::io(format!("failed to read stdin: {error}")))?;
+    if read == 0 {
+        return Ok(None);
+    }
+    if (read as u64) > *remaining {
+        return Err(
+            CliError::fatal(format!("--stdin input exceeds the {limit}-byte limit"))
+                .with_exit_code(128)
+                .with_stable_code(StableErrorCode::CliInvalidArguments),
+        );
+    }
+    *remaining -= read as u64;
+    Ok(Some(buffer))
+}
+
+/// Stream records one at a time from stdin, writing and flushing each answer
+/// immediately (matching Git's streaming `--stdin` contract), while enforcing
+/// [`MAX_STDIN_BYTES`] on both individual records and cumulative input.
 fn stream_stdin(
     args: &CheckIgnoreArgs,
     output: &OutputConfig,
     workdir: &Path,
     index: Option<&Index>,
+    quote_path: bool,
 ) -> CliResult<()> {
-    use std::io::{BufRead, Write};
+    use std::io::Write;
 
     let stdin = io::stdin();
     let mut reader = stdin.lock();
     let stdout = io::stdout();
     let mut writer = stdout.lock();
     let mut any_match = false;
+    let mut remaining = MAX_STDIN_BYTES;
+    let delimiter = if args.null { 0u8 } else { b'\n' };
 
-    loop {
-        let mut buffer = Vec::new();
-        let delimiter = if args.null { 0u8 } else { b'\n' };
-        let read = reader
-            .read_until(delimiter, &mut buffer)
-            .map_err(|error| CliError::io(format!("failed to read stdin: {error}")))?;
-        if read == 0 {
-            break;
-        }
+    while let Some(mut buffer) =
+        read_bounded_stdin_record(&mut reader, delimiter, &mut remaining, MAX_STDIN_BYTES)?
+    {
         if buffer.last() == Some(&delimiter) {
             buffer.pop();
         }
@@ -335,7 +388,11 @@ fn stream_stdin(
         if buffer.is_empty() {
             continue;
         }
-        let raw = String::from_utf8_lossy(&buffer).into_owned();
+        let raw = String::from_utf8(buffer).map_err(|_| {
+            CliError::fatal("stdin pathname is not valid UTF-8")
+                .with_exit_code(128)
+                .with_stable_code(StableErrorCode::CliInvalidTarget)
+        })?;
         let path_str = if args.null {
             raw
         } else if raw.starts_with('"') {
@@ -348,7 +405,7 @@ fn stream_stdin(
             any_match = true;
         }
         if !output.quiet {
-            write_entry(&mut writer, args, &entry, args.null)?;
+            write_entry(&mut writer, args, &entry, args.null, quote_path)?;
             writer
                 .flush()
                 .map_err(|error| CliError::io(format!("failed to flush output: {error}")))?;
@@ -372,29 +429,33 @@ fn unquote_c_style(input: &str) -> CliResult<String> {
     let Some((_, '"')) = chars.next() else {
         return Err(bad());
     };
-    let mut out = String::new();
+    let mut out = Vec::with_capacity(input.len());
     while let Some((index, ch)) = chars.next() {
         match ch {
             '"' => {
                 if index + 1 != input.len() {
                     return Err(bad());
                 }
-                return Ok(out);
+                return String::from_utf8(out).map_err(|_| {
+                    CliError::fatal(format!("quoted pathname is not valid UTF-8: {input}"))
+                        .with_exit_code(128)
+                        .with_stable_code(StableErrorCode::CliInvalidTarget)
+                });
             }
             '\\' => {
                 let Some((_, escaped)) = chars.next() else {
                     return Err(bad());
                 };
-                out.push(match escaped {
-                    'a' => '\x07',
-                    'b' => '\x08',
-                    'f' => '\x0c',
-                    'n' => '\n',
-                    'r' => '\r',
-                    't' => '\t',
-                    'v' => '\x0b',
-                    '\\' => '\\',
-                    '"' => '"',
+                match escaped {
+                    'a' => out.push(0x07),
+                    'b' => out.push(0x08),
+                    'f' => out.push(0x0c),
+                    'n' => out.push(b'\n'),
+                    'r' => out.push(b'\r'),
+                    't' => out.push(b'\t'),
+                    'v' => out.push(0x0b),
+                    '\\' => out.push(b'\\'),
+                    '"' => out.push(b'"'),
                     '0'..='7' => {
                         let mut value = escaped.to_digit(8).unwrap_or(0);
                         for _ in 0..2 {
@@ -405,43 +466,56 @@ fn unquote_c_style(input: &str) -> CliResult<String> {
                             chars.next();
                             value = value * 8 + d;
                         }
-                        char::from_u32(value).unwrap_or('\0')
+                        if value > 0xff {
+                            return Err(bad());
+                        }
+                        out.push(value as u8);
                     }
                     _ => return Err(bad()),
-                });
+                }
             }
-            other => out.push(other),
+            other => {
+                let mut buf = [0u8; 4];
+                out.extend_from_slice(other.encode_utf8(&mut buf).as_bytes());
+            }
         }
     }
     Err(bad())
 }
 
 /// Quote a path for terminal output only when needed (Git's `quote_c_style`).
-fn quote_c_style(path: &str) -> String {
-    let needs_quotes = path
-        .chars()
-        .any(|ch| ch <= ' ' || ch == '"' || ch == '\\' || ch == '\x7f');
+/// Ordinary ASCII spaces (`0x20`) are never quoted; control characters
+/// (`< 0x20`, `0x7f`), `"`, `\`, and (when `quote_path` is true) bytes `>= 0x80`
+/// are escaped inside double quotes.
+fn quote_c_style(path: &str, quote_path: bool) -> String {
+    let bytes = path.as_bytes();
+    let needs_quotes = bytes
+        .iter()
+        .any(|&b| b < b' ' || b == b'"' || b == b'\\' || b == 0x7f || (quote_path && b >= 0x80));
     if !needs_quotes {
         return path.to_string();
     }
-    let mut out = String::with_capacity(path.len() + 2);
-    out.push('"');
-    for ch in path.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\x07' => out.push_str("\\a"),
-            '\x08' => out.push_str("\\b"),
-            '\x0c' => out.push_str("\\f"),
-            '\x0b' => out.push_str("\\v"),
+    let mut out = Vec::with_capacity(bytes.len() + 2);
+    out.push(b'"');
+    for &byte in bytes {
+        match byte {
+            b'"' => out.extend_from_slice(b"\\\""),
+            b'\\' => out.extend_from_slice(b"\\\\"),
+            b'\n' => out.extend_from_slice(b"\\n"),
+            b'\r' => out.extend_from_slice(b"\\r"),
+            b'\t' => out.extend_from_slice(b"\\t"),
+            0x07 => out.extend_from_slice(b"\\a"),
+            0x08 => out.extend_from_slice(b"\\b"),
+            0x0c => out.extend_from_slice(b"\\f"),
+            0x0b => out.extend_from_slice(b"\\v"),
+            b if b < b' ' || b == 0x7f || (quote_path && b >= 0x80) => {
+                out.extend_from_slice(format!("\\{b:03o}").as_bytes());
+            }
             other => out.push(other),
         }
     }
-    out.push('"');
-    out
+    out.push(b'"');
+    String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
 }
 
 fn write_entry<W: Write>(
@@ -449,6 +523,7 @@ fn write_entry<W: Write>(
     args: &CheckIgnoreArgs,
     entry: &CheckIgnoreEntry,
     null: bool,
+    quote_path: bool,
 ) -> CliResult<()> {
     let terminator = if null { '\0' } else { '\n' };
     if args.verbose {
@@ -460,7 +535,7 @@ fn write_entry<W: Write>(
             if null {
                 value.to_string()
             } else {
-                quote_c_style(value)
+                quote_c_style(value, quote_path)
             }
         };
         let source = entry.source.as_deref().map(quoted).unwrap_or_default();
@@ -479,7 +554,7 @@ fn write_entry<W: Write>(
         let path = if null {
             entry.path.clone()
         } else {
-            quote_c_style(&entry.path)
+            quote_c_style(&entry.path, quote_path)
         };
         write!(writer, "{path}{terminator}")
             .map_err(|error| CliError::io(format!("failed to write output: {error}")))
@@ -515,29 +590,36 @@ fn read_stdin_paths(null: bool) -> CliResult<Vec<String>> {
         .with_stable_code(StableErrorCode::CliInvalidArguments));
     }
     let text = String::from_utf8(buf).map_err(|_| {
-        CliError::command_usage("--stdin input is not valid UTF-8")
-            .with_stable_code(StableErrorCode::CliInvalidArguments)
+        CliError::fatal("--stdin input is not valid UTF-8")
             .with_exit_code(128)
+            .with_stable_code(StableErrorCode::CliInvalidTarget)
     })?;
     let sep = if null { '\0' } else { '\n' };
-    Ok(text
-        .split(sep)
-        .map(|line| {
-            if null {
-                line
-            } else {
-                line.trim_end_matches('\r')
-            }
-        })
-        .filter(|line| !line.is_empty())
-        .map(str::to_string)
-        .collect())
+    let mut paths = Vec::new();
+    for line in text.split(sep) {
+        let line = if null {
+            line
+        } else {
+            line.trim_end_matches('\r')
+        };
+        if line.is_empty() {
+            continue;
+        }
+        let path_str = if !null && line.starts_with('"') {
+            unquote_c_style(line)?
+        } else {
+            line.to_string()
+        };
+        paths.push(path_str);
+    }
+    Ok(paths)
 }
 
 fn render(
     args: &CheckIgnoreArgs,
     results: &[CheckIgnoreEntry],
     output: &OutputConfig,
+    quote_path: bool,
 ) -> CliResult<()> {
     if output.is_json() {
         return emit_json_data(
@@ -555,7 +637,7 @@ fn render(
     let stdout = io::stdout();
     let mut writer = stdout.lock();
     for entry in results {
-        write_entry(&mut writer, args, entry, args.null)?;
+        write_entry(&mut writer, args, entry, args.null, quote_path)?;
     }
     Ok(())
 }
@@ -567,5 +649,99 @@ fn clone_entry(entry: &CheckIgnoreEntry) -> CheckIgnoreEntry {
         source: entry.source.clone(),
         line: entry.line,
         pattern: entry.pattern.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unquote_c_style_decodes_valid_utf8_and_escapes() {
+        assert_eq!(unquote_c_style("\"caf\\303\\251-1\"").unwrap(), "café-1");
+        assert_eq!(
+            unquote_c_style("\"a/b/one\\\"three\"").unwrap(),
+            "a/b/one\"three"
+        );
+        assert_eq!(
+            unquote_c_style("\"tab\\tnewline\\n\"").unwrap(),
+            "tab\tnewline\n"
+        );
+    }
+
+    #[test]
+    fn unquote_c_style_rejects_invalid_utf8_octal_escapes() {
+        for raw in ["\"\\377\"", "\"bad\\377.log\"", "\"a\\303b\""] {
+            let err = unquote_c_style(raw).expect_err("invalid UTF-8 bytes must fail closed");
+            assert_eq!(err.exit_code(), 128, "exit code for {raw}");
+            assert_eq!(
+                err.stable_code(),
+                StableErrorCode::CliInvalidTarget,
+                "stable code LBR-CLI-003 for {raw}"
+            );
+            assert!(
+                err.message().contains("not valid UTF-8"),
+                "diagnostic for {raw}: {}",
+                err.message()
+            );
+        }
+    }
+
+    #[test]
+    fn unquote_c_style_rejects_malformed_quotes() {
+        let err = unquote_c_style("\"unterminated").expect_err("unterminated quote must fail");
+        assert_eq!(err.stable_code(), StableErrorCode::CliInvalidArguments);
+    }
+
+    #[test]
+    fn read_bounded_stdin_record_enforces_limit_while_streaming() {
+        // Records within the budget stream one at a time until EOF.
+        let mut cursor = io::Cursor::new(b"alpha.log\nbeta.log\n".as_slice());
+        let mut remaining = 20u64;
+        assert_eq!(
+            read_bounded_stdin_record(&mut cursor, b'\n', &mut remaining, 20).unwrap(),
+            Some(b"alpha.log\n".to_vec())
+        );
+        assert_eq!(remaining, 10);
+        assert_eq!(
+            read_bounded_stdin_record(&mut cursor, b'\n', &mut remaining, 20).unwrap(),
+            Some(b"beta.log\n".to_vec())
+        );
+        assert_eq!(remaining, 1);
+        assert_eq!(
+            read_bounded_stdin_record(&mut cursor, b'\n', &mut remaining, 20).unwrap(),
+            None
+        );
+
+        // A single newline-free record exceeding the limit fails closed without reading unbounded bytes.
+        let oversized = vec![b'a'; 1024];
+        let mut big_cursor = io::Cursor::new(oversized.as_slice());
+        let mut small_remaining = 16u64;
+        let err = read_bounded_stdin_record(&mut big_cursor, b'\n', &mut small_remaining, 16)
+            .expect_err("oversized streaming record must fail closed");
+        assert_eq!(err.exit_code(), 128);
+        assert_eq!(err.stable_code(), StableErrorCode::CliInvalidArguments);
+        assert!(err.message().contains("exceeds the 16-byte limit"));
+        assert_eq!(
+            big_cursor.position(),
+            17,
+            "bounded read must stop at remaining + 1 bytes"
+        );
+
+        // Cumulative records exceeding the limit also fail closed.
+        let mut multi_cursor = io::Cursor::new(b"12345\n67890\nabcde\n".as_slice());
+        let mut cum_remaining = 12u64;
+        assert_eq!(
+            read_bounded_stdin_record(&mut multi_cursor, b'\n', &mut cum_remaining, 12).unwrap(),
+            Some(b"12345\n".to_vec())
+        );
+        assert_eq!(
+            read_bounded_stdin_record(&mut multi_cursor, b'\n', &mut cum_remaining, 12).unwrap(),
+            Some(b"67890\n".to_vec())
+        );
+        let err = read_bounded_stdin_record(&mut multi_cursor, b'\n', &mut cum_remaining, 12)
+            .expect_err("cumulative streaming input past limit must fail closed");
+        assert_eq!(err.exit_code(), 128);
+        assert_eq!(err.stable_code(), StableErrorCode::CliInvalidArguments);
     }
 }

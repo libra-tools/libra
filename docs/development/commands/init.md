@@ -46,13 +46,14 @@ flowchart TD
 - 2026-07-10（plan-20260708 P1-05a）：省略 `-b/--initial-branch` 时，`run_init_internal` 通过严格级联读取 local → global → system 的 `init.defaultBranch`（变量名大小写不敏感并保留空值），本地/全局加密值先解密，未设置时才使用 `main`；system scope 读取失败/不支持时跳过。`--from-git-repository` 在转换前不读取默认分支，转换后从实际 `HEAD` 读取并填充 `initial_branch`。空值/非法分支在仓库布局写入前返回 `LBR-CLI-002`，本地/全局配置数据库读取失败返回 `LBR-IO-001`（例外：schema 比二进制新的全局配置库在一次性警告后被跳过，见 `LBR-CONFIG-001`，2026-07-15 P0-12 回归修复）。回归测试 `compat_config_defaults_semantics`、`compat_config_defaults_edge_cases`。
 - 2026-06-07 `99c39206`（`fix(init): close compatibility plan gaps`）：实现修正：close compatibility plan gaps；该节点把边界行为、错误处理或兼容差异纳入当前实现约束。
 - 历史结论：当前文档应以这些提交之后的代码、测试和兼容矩阵为准；更早的迁移式文档只保留为背景，不再作为事实来源。
+- 2026-12-08 Wave AH（`GIC-02`/`GIC-14`）：重初始化支持有界 `-c includeIf.onbranch` 预检，并确保全局 `--bare` 继承与现有仓库 `core.bare` 不可变性。
 
 ## 当前状态
 
 - 公开状态：已公开；模块状态：已导出。
 - 用户文档：`docs/commands/init.md`。
 - Synopsis：`libra init [OPTIONS] [DIRECTORY]`。
-- 公开参数/子命令包括：`[DIRECTORY]`、`--bare`、`-b, --initial-branch <INITIAL_BRANCH>`、`--object-format <format>`（`sha1`/`sha256`/`blake3`；Convert 仅 SHA-1→SHA-1；reinit 禁换算法）、`--from-git-repository <path>`、`--vault <VAULT>`（`CS-02` / `ADR-CS-01`：默认初始化 vault 密钥但不写入 `vault.signing=true`，新仓 `InitOutput.vault_signing=false`、人类输出 `signing: disabled`；提交签名按「最后出现的 CLI 签名标志 > `commit.gpgSign` > 显式 `vault.signing=true` > 默认不签名」决策；既有仓的 `vault.signing=true` 保持不变）、`--template <template-directory>`、`--shared[=<MODE>]`、`--ref-format <REF_FORMAT>`、`-q, --quiet`。新仓库省略 `-b/--initial-branch` 时使用 local → global → system 的 `init.defaultBranch`，否则回退到 `main`；Git 转换使用并报告源仓库 `HEAD` 分支。
+- 公开参数/子命令包括：`[DIRECTORY]`、`--bare`、`-b, --initial-branch <INITIAL_BRANCH>`、`--object-format <format>`（`sha1`/`sha256`/`blake3`；Convert 仅 SHA-1→SHA-1；reinit 禁换算法）、`--from-git-repository <path>`、`--vault <VAULT>`（`CS-02` / `ADR-CS-01`：默认初始化 vault 密钥但不写入 `vault.signing=true`，新仓 `InitOutput.vault_signing=false`、人类输出 `signing: disabled`；提交签名按「最后出现的 CLI 签名标志 > `commit.gpgSign` > 显式 `vault.signing=true` > 默认不签名」决策；既有仓的 `vault.signing=true` 保持不变）、`--template <template-directory>`、`--shared[=<MODE>]`、`--ref-format <REF_FORMAT>`（`files`/`reftable`/`strict`/`filesystem`，配合 `GIT_DEFAULT_REF_FORMAT` 与空值 `--ref-format=` 重置，`R261209-01`）、`--ref-storage-format <format>`（`files`/`reftable`/`sqlite`/`redb`）、`--separate-git-dir <PATH>`（非裸指针布局 + `core.worktree`）、`-q, --quiet`。新仓库省略 `-b/--initial-branch` 时使用 local → global → system 的 `init.defaultBranch`，否则回退到 `main`；Git 转换使用并报告源仓库 `HEAD` 分支。
 
 
 ## 还未实现的功能
@@ -86,3 +87,10 @@ reinit warns with git's ignored initial-branch line.
 Missing or unreadable `--template` paths warn (`warning: templates not found in <path>`) and continue with the empty-template layout.
 
 版本 1 校验 `extensions.objectformat` 取值与 `core.objectformat` 一致，并校验 `extensions.refstorage`：`files` 接受、`reftable` 不支持、其它值非法；`config` 仍豁免以修复。
+- 2026-12-06（Wave AE `GIC-16` / `#948`）：非 sha1（`sha256`/`blake3`）仓库写入 `repositoryformatversion=1` + `extensions.objectformat`；仓库打开预检识别 `extensions.noop`（`TC-1706`）。
+## Wave AF & R261209-01（`GIC-01` / `CFP-07` / `CFP-13` / `#550`）
+
+- `GIC-01` + `R261209-01`（`#550`）：`--ref-format=files|reftable` 与 `GIT_DEFAULT_REF_FORMAT=files|reftable`（含空值 `--ref-format=` 重置）已贯通至对应 `RefStorageFormat`（`extensions.refstorage` + `core.repositoryformatversion=1` + 重初始化不匹配检查），同时保留 `--ref-format=strict|filesystem` 向后兼容（`TC-1708`/`TC-1709`）；`crates/libra-core/src/internal/operation/snapshot.rs` 完成 `DEFER-IN-01` `beneath` 加固与 `DEFER-IN-03` Windows 重解析点（`FILE_FLAG_OPEN_REPARSE_POINT` / `GetFinalPathNameByHandleW` / `beneath` / stat 短路跳过）防逃逸加固。
+- `CFP-07`（`#740`）：交付非裸 `init --separate-git-dir`、`core.worktree` 持久化并移除 `pointer_layout_permits` 写限制。
+- `CFP-13`（`#750`）：新增 `src/internal/ref_storage_format.rs` 支持 `--ref-storage-format=files|reftable|sqlite|redb`、`extensions.refstorage` 与 `core.repositoryformatversion=1` 校验。
+- `D25`（`_compatibility.md`）：仅保留 `init --separate-libra-dir` 与 `init --recurse-submodules` 拒绝；`--separate-git-dir` 与 `--ref-format=files|reftable` 已分别交付。

@@ -419,7 +419,7 @@ Git 或双布局树还包括 `.git/info/exclude`——和 `core.excludesFile`）
 | 交互式选择 | `git add -i` / `--interactive` | N/A | N/A（未实现） |
 | 暂存前编辑 diff | `git add -e` / `--edit` | N/A | N/A |
 | 仅 chmod | `git add --chmod=+x` | `libra add --chmod=+x`（非普通索引条目会被拒绝并以 exit 1 结束） | N/A |
-| Sparse checkout 路径 | `git add --sparse` | N/A | N/A |
+| Sparse checkout 路径 | `git add --sparse` | N/A | `libra add --sparse` |
 | Ignore 文件 | `.gitignore` | N/A（jj 使用 `.gitignore`） | `.gitignore` + `.libraignore` |
 | 结构化 JSON 输出 | N/A | N/A | `--json` / `--machine` |
 | 错误提示 | 最少 | N/A | 每种错误类型都有可操作提示 |
@@ -473,3 +473,11 @@ Git 或双布局树还包括 `.git/info/exclude`——和 `core.excludesFile`）
 > `clone --separate-git-dir` 指针布局：当 `<worktree>/.libra` 是 `gitdir:` 指针文件时，本命令在任何索引、`HEAD` 或 ref 写入之前以 `LBR-UNSUPPORTED-001` 拒绝。该布局下只放行 `status`、`log`、`cat-file`、无参数 `branch` 列表、`alternates list`、`clone`、`upgrade`、`ui`、`login`、`whoami`、`logout` 与 `completions`。
 
 operation snapshot 对任一前导分量为符号链接的已跟踪路径按缺失处理，不沿链接遍历；末级符号链接按链接目标字节计算 blob。
+## Wave AF 补充说明（`GIC-03`）
+
+- **就地哈希与并行批处理（`GIC-03` / `#611`）**：引入 `tiered.rs` / `object.rs` 就地对象哈希、规则提升与并行批写优化大规模 `add` 吞吐。
+- **批量回放统计钩子（`GII-16` AC3）**：debug 构建支持 `LIBRA_TEST_OBJECT_INDEX_REPLAY_STATS_PATH` 验证逐对象入队为 0 与批量回放事务计数。
+
+## Wave AH 补充说明（`CSR2-01`）
+
+- **稀疏检出边界强制校验（`#551`）**：`add`、`add --chmod=+x` 与 `add --renormalize` 在未传 `--sparse` 时拒绝暂存位于 `.libra/info/sparse-checkout` 定义之外的路径并保持索引不变（`t3705#16` / `TC-0034`）。

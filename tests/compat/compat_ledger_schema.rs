@@ -1345,11 +1345,12 @@ fn ledger_anchor_resolution_agrees_with_the_generator() {
             "--numstat",
             true,
         ),
+        // `docs/commands/update-ref.md#comparison-with-git` documents `--stdin`.
         (
             "docs/commands/update-ref.md#comparison-with-git",
             "update-ref",
             "--stdin",
-            false,
+            true,
         ),
         // Resolves, but the cited text never mentions the surface.
         (

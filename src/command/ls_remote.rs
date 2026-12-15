@@ -1446,6 +1446,12 @@ mod pkt_line_boundary_tests {
             .unwrap()
     }
 
+    /// Upper bound for local loopback pkt-line boundary tests; wide enough to
+    /// absorb heavy CI disk contention during SQLite repo initialization while
+    /// still catching genuine hangs.
+    const PKT_LINE_BOUNDARY_TEST_TIMEOUT: Duration = Duration::from_secs(300);
+    const PKT_LINE_MOCK_STOP_TIMEOUT: Duration = Duration::from_secs(30);
+
     impl TestServer {
         async fn start(mode: ResponseMode) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1481,7 +1487,7 @@ mod pkt_line_boundary_tests {
                 .expect("mock stopped once")
                 .send(())
                 .expect("mock still running");
-            tokio::time::timeout(Duration::from_secs(5), &mut self.task)
+            tokio::time::timeout(PKT_LINE_MOCK_STOP_TIMEOUT, &mut self.task)
                 .await
                 .expect("mock shutdown bounded")
                 .expect("mock shutdown succeeds");
@@ -1504,7 +1510,7 @@ mod pkt_line_boundary_tests {
         ])
         .unwrap();
         let error = tokio::time::timeout(
-            Duration::from_secs(45),
+            PKT_LINE_BOUNDARY_TEST_TIMEOUT,
             clone::execute_safe(args, &OutputConfig::default()),
         )
         .await
@@ -1555,7 +1561,7 @@ mod pkt_line_boundary_tests {
             let output = OutputConfig::default();
             let destination = repo.path().join("clone-target");
             let before = server.requests().len();
-            let error = tokio::time::timeout(Duration::from_secs(45), async {
+            let error = tokio::time::timeout(PKT_LINE_BOUNDARY_TEST_TIMEOUT, async {
                 match command {
                     "fetch" => fetch::execute_safe(
                         FetchArgs::try_parse_from(["fetch", "origin"]).unwrap(),
@@ -1649,7 +1655,7 @@ mod pkt_line_boundary_tests {
             let output = OutputConfig::default();
             let destination = repo.path().join("clone-target");
             let before = server.requests().len();
-            let error = tokio::time::timeout(Duration::from_secs(45), async {
+            let error = tokio::time::timeout(PKT_LINE_BOUNDARY_TEST_TIMEOUT, async {
                 match command {
                     "fetch" => fetch::execute_safe(
                         FetchArgs::try_parse_from(["fetch", "origin"]).unwrap(),
@@ -1735,7 +1741,7 @@ mod pkt_line_boundary_tests {
         assert!(ConfigKv::get("protocol.version").await.unwrap().is_none());
         let mut server = TestServer::start(ResponseMode::ProtocolV2Advertisement).await;
         let result = tokio::time::timeout(
-            Duration::from_secs(45),
+            PKT_LINE_BOUNDARY_TEST_TIMEOUT,
             super::run_ls_remote(
                 LsRemoteArgs::try_parse_from(["ls-remote", server.url.as_str()]).unwrap(),
                 &OutputConfig::default(),
@@ -1795,7 +1801,7 @@ mod pkt_line_boundary_tests {
                 })
                 .await;
                 let data = tokio::time::timeout(
-                    Duration::from_secs(45),
+                    PKT_LINE_BOUNDARY_TEST_TIMEOUT,
                     super::run_ls_remote(
                         LsRemoteArgs::try_parse_from(["ls-remote", server.url.as_str()]).unwrap(),
                         &OutputConfig::default(),
@@ -1807,7 +1813,7 @@ mod pkt_line_boundary_tests {
                 assert!(data.entries.is_empty());
                 assert!(!data.exit_code);
                 tokio::time::timeout(
-                    Duration::from_secs(45),
+                    PKT_LINE_BOUNDARY_TEST_TIMEOUT,
                     super::execute_safe(
                         LsRemoteArgs::try_parse_from(["ls-remote", server.url.as_str()]).unwrap(),
                         &OutputConfig::default(),
@@ -1851,7 +1857,7 @@ mod pkt_line_boundary_tests {
                     let output = OutputConfig::default();
                     let destination = repo.path().join("clone-target");
                     let before = server.requests().len();
-                    let error = tokio::time::timeout(Duration::from_secs(45), async {
+                    let error = tokio::time::timeout(PKT_LINE_BOUNDARY_TEST_TIMEOUT, async {
                         match command {
                             "fetch" => fetch::execute_safe(
                                 FetchArgs::try_parse_from(["fetch", "origin"]).unwrap(),

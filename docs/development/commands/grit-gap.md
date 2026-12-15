@@ -28,7 +28,7 @@
 | Git LFS filter / `.gitattributes` smudge-clean 桥接 | **有意差异** | D5；使用 `libra lfs` + `.libra_attributes` |
 | Git hooks bridge（`.git/hooks`、`core.hooksPath`） | **延后/拒绝** | D3 |
 | 跨命令交互式 patch mode（`add -p` 等） | **拒绝** | D15 |
-| 顶层 `sparse-checkout` | **延后** | D10 |
+| 顶层 `sparse-checkout` | **已重开并实现（Wave AH `CSR2-01`）** | 原 D10（已关闭） |
 | 暴露 `send-pack` / `fetch-pack` 为用户命令 | **不做** | push/fetch 已内嵌协议；见阶段 8 |
 
 gitlink（`0o160000`）在 tree/index 中仍可识别；`push` 等对 submodule 的警告可保留或文档化，但不实现 submodule 工作流。

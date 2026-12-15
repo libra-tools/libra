@@ -9144,9 +9144,95 @@ fn git_alias_expansion() {
         "alias shell",
     );
     let shell = run_libra_command(&["shell"], p);
-    assert_ne!(shell.status.code(), Some(0));
-    assert!(String::from_utf8_lossy(&shell.stderr).contains("LBR-CLI-002"));
-    assert!(!String::from_utf8_lossy(&shell.stdout).contains("hi"));
+    assert_cli_success(&shell, "shell alias execution (GIC-15)");
+    assert_eq!(String::from_utf8_lossy(&shell.stdout).trim(), "hi");
+}
+
+/// BAT-02 (#1052): verify landed `#945` alias expansion for the two T-alias rows
+/// tracked in `issues/1052.md`: `alias.rbs = rebase --signoff` (TC-2378) and
+/// `alias.aliasedinit = init` (TC-1697), across both SQLite and pure-Redb.
+#[test]
+fn git_alias_expansion_issue_1052_rbs_and_aliasedinit() {
+    // 1. TC-2378 (`t3428-rebase-signoff.sh#2`): `alias.rbs = rebase --signoff`.
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+    assert_cli_success(
+        &run_libra_command(&["config", "user.name", "Rebase Tester"], p),
+        "set user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "user.email", "rebase@example.com"], p),
+        "set user.email",
+    );
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "topic"], p),
+        "create topic branch",
+    );
+    std::fs::write(p.join("topic.txt"), "topic\n").unwrap();
+    assert_cli_success(&run_libra_command(&["add", "topic.txt"], p), "add topic");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "topic work", "--no-verify"], p),
+        "commit topic",
+    );
+    assert_cli_success(
+        &run_libra_command(&["switch", "main"], p),
+        "switch back to main",
+    );
+    std::fs::write(p.join("main_only.txt"), "main\n").unwrap();
+    assert_cli_success(
+        &run_libra_command(&["add", "main_only.txt"], p),
+        "add main_only",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "main work", "--no-verify"], p),
+        "commit main",
+    );
+    assert_cli_success(
+        &run_libra_command(&["switch", "topic"], p),
+        "switch to topic",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "alias.rbs", "rebase --signoff"], p),
+        "configure alias.rbs",
+    );
+    let rbs = run_libra_command(&["rbs", "main"], p);
+    assert_cli_success(&rbs, "libra rbs main");
+    let show = run_libra_command(&["show", "-s", "--pretty=format:%B", "HEAD"], p);
+    assert_cli_success(&show, "inspect rebased commit message");
+    let msg = String::from_utf8_lossy(&show.stdout);
+    assert!(
+        msg.contains("topic work")
+            && msg.contains("Signed-off-by: Rebase Tester <rebase@example.com>"),
+        "expected signed-off rebased commit, got: {msg:?}"
+    );
+
+    // 2. TC-1697 (`t0001-init.sh`): `alias.aliasedinit = init`.
+    let temp = tempdir().expect("create tempdir");
+    let home = temp.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let target = temp.path().join("fresh-aliased");
+    let env = [
+        ("HOME", home.to_str().unwrap()),
+        ("LIBRA_HOME", home.to_str().unwrap()),
+    ];
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["config", "--global", "alias.aliasedinit", "init"],
+            temp.path(),
+            &env,
+        ),
+        "configure global alias.aliasedinit",
+    );
+    let aliased = run_libra_command_with_env(
+        &["aliasedinit", "--vault=false", target.to_str().unwrap()],
+        temp.path(),
+        &env,
+    );
+    assert_cli_success(&aliased, "libra aliasedinit");
+    assert!(
+        target.join(".libra").is_dir(),
+        "aliasedinit must initialize .libra directory"
+    );
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -14560,64 +14646,99 @@ fn cfg09_get_all() {
         "seed custom.multi09",
     );
 
-    assert_cfg09_rejected(
-        &env.run(&[
-            "-c",
-            "custom.multi09=v2",
-            "config",
-            "get",
-            "--all",
-            "custom.multi09",
-        ]),
-        "-c + config get --all",
-    );
-    assert_cfg09_rejected(
-        &env.run(&[
-            "-c",
-            "custom.multi09=v2",
-            "config",
-            "--get-all",
-            "custom.multi09",
-        ]),
-        "-c + config --get-all",
-    );
+    let modern = env.run(&[
+        "-c",
+        "custom.multi09=v2",
+        "config",
+        "get",
+        "--all",
+        "custom.multi09",
+    ]);
+    assert_cli_success(&modern, "-c + config get --all");
+    assert_eq!(String::from_utf8_lossy(&modern.stdout), "v1\nv2\n");
+
+    let legacy = env.run(&[
+        "-c",
+        "custom.multi09=v2",
+        "config",
+        "--get-all",
+        "custom.multi09",
+    ]);
+    assert_cli_success(&legacy, "-c + config --get-all");
+    assert_eq!(String::from_utf8_lossy(&legacy.stdout), "v1\nv2\n");
 }
 
 #[test]
 fn cfg09_regexp() {
     let env = CgEnv::new_repo();
-    assert_cfg09_rejected(
-        &env.run(&[
-            "-c",
-            "custom.re09=val",
-            "config",
-            "get",
-            "--regexp",
-            "^custom\\.",
-        ]),
-        "-c + config get --regexp",
+    assert_cli_success(
+        &env.run(&["config", "set", "custom.local09", "loc"]),
+        "seed custom.local09",
     );
-    assert_cfg09_rejected(
-        &env.run(&["-c", "custom.re09=val", "config", "--get-regexp", "^custom"]),
-        "-c + config --get-regexp",
+
+    let modern = env.run(&[
+        "-c",
+        "custom.re09=val",
+        "config",
+        "get",
+        "--regexp",
+        "^custom\\.",
+    ]);
+    assert_cli_success(&modern, "-c + config get --regexp");
+    let modern_out = String::from_utf8_lossy(&modern.stdout);
+    assert!(
+        modern_out.contains("custom.local09 loc\n") && modern_out.contains("custom.re09 val\n"),
+        "expected local + -c entries in get --regexp:\n{modern_out}"
+    );
+
+    let legacy = env.run(&["-c", "custom.re09=val", "config", "--get-regexp", "^custom"]);
+    assert_cli_success(&legacy, "-c + config --get-regexp");
+    let legacy_out = String::from_utf8_lossy(&legacy.stdout);
+    assert!(
+        legacy_out.contains("custom.local09 loc\n") && legacy_out.contains("custom.re09 val\n"),
+        "expected local + -c entries in --get-regexp:\n{legacy_out}"
     );
 }
 
 #[test]
 fn cfg09_list() {
     let env = CgEnv::new_repo();
-    assert_cfg09_rejected(
-        &env.run(&["-c", "custom.list09=val", "config", "list"]),
-        "-c + config list",
-    );
-    assert_cfg09_rejected(
-        &env.run(&["-c", "custom.list09=val", "config", "--list"]),
-        "-c + config --list",
-    );
-    assert_cfg09_rejected(
-        &env.run(&["-c", "custom.list09=val", "config", "-l"]),
-        "-c + config -l",
-    );
+    for list_args in [
+        &[
+            "-c",
+            "custom.list09=val",
+            "config",
+            "list",
+            "--show-scope",
+            "--show-origin",
+        ][..],
+        &[
+            "-c",
+            "custom.list09=val",
+            "config",
+            "--list",
+            "--show-scope",
+            "--show-origin",
+        ][..],
+        &[
+            "-c",
+            "custom.list09=val",
+            "config",
+            "-l",
+            "--show-scope",
+            "--show-origin",
+        ][..],
+    ] {
+        let out = env.run(list_args);
+        assert_cli_success(&out, &format!("list {list_args:?}"));
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout
+                .lines()
+                .any(|line| line == "command\tcommand line:\tcustom.list09=val"),
+            "expected command-scope entry in {list_args:?}:\n{stdout}"
+        );
+    }
 }
 
 #[test]
@@ -14627,29 +14748,42 @@ fn cfg09_value_pattern() {
         &env.run(&["config", "set", "custom.pat09", "alpha"]),
         "seed custom.pat09",
     );
-    assert_cfg09_rejected(
-        &env.run(&[
-            "-c",
-            "custom.pat09=beta",
-            "config",
-            "get",
-            "custom.pat09",
-            "--value-pattern",
-            "^al",
-        ]),
-        "-c + config get --value-pattern",
-    );
-    assert_cfg09_rejected(
-        &env.run(&[
-            "-c",
-            "custom.pat09=beta",
-            "config",
-            "--get",
-            "custom.pat09",
-            "^al",
-        ]),
-        "-c + config --get <key> <value-pattern>",
-    );
+
+    // Non-matching `-c` falls through to matching local value (`^al` -> `alpha`).
+    let match_local = env.run(&[
+        "-c",
+        "custom.pat09=beta",
+        "config",
+        "get",
+        "custom.pat09",
+        "--value",
+        "^al",
+    ]);
+    assert_cli_success(&match_local, "-c + config get --value ^al");
+    assert_eq!(String::from_utf8_lossy(&match_local.stdout), "alpha\n");
+
+    let legacy_local = env.run(&[
+        "-c",
+        "custom.pat09=beta",
+        "config",
+        "--get",
+        "custom.pat09",
+        "^al",
+    ]);
+    assert_cli_success(&legacy_local, "-c + config --get <key> ^al");
+    assert_eq!(String::from_utf8_lossy(&legacy_local.stdout), "alpha\n");
+
+    // Matching `-c` wins over local (`^be` -> `beta`).
+    let match_cli = env.run(&[
+        "-c",
+        "custom.pat09=beta",
+        "config",
+        "--get",
+        "custom.pat09",
+        "^be",
+    ]);
+    assert_cli_success(&match_cli, "-c + config --get <key> ^be");
+    assert_eq!(String::from_utf8_lossy(&match_cli.stdout), "beta\n");
 }
 
 #[test]
@@ -14659,82 +14793,80 @@ fn cfg09_file() {
     std::fs::write(&cfg_file, "[custom]\n\tfile09 = from-file\n").expect("write ini");
     let file_str = cfg_file.to_str().expect("utf8 path");
 
-    // Must reject before opening/reading/writing `--file`, even for nonexistent target files.
-    assert_cfg09_rejected(
-        &env.run(&[
-            "-c",
-            "custom.file09=from-cli",
-            "config",
-            "--file",
-            file_str,
-            "--get",
-            "custom.file09",
-        ]),
-        "-c + config --file --get",
-    );
-    let missing_file = env.outside.join("does-not-exist.ini");
-    assert_cfg09_rejected(
-        &env.run(&[
-            "-c",
-            "custom.file09=from-cli",
-            "config",
-            "--file",
-            missing_file.to_str().expect("utf8"),
-            "set",
-            "custom.file09",
-            "written",
-        ]),
-        "-c + config --file set",
-    );
+    // Git parity: `--file` isolates reads to that file and does NOT inject `-c`.
+    let out = env.run(&[
+        "-c",
+        "custom.file09=from-cli",
+        "config",
+        "--file",
+        file_str,
+        "--get",
+        "custom.file09",
+    ]);
+    assert_cli_success(&out, "-c + config --file --get");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "from-file\n");
+
+    // Writing to `--file` with `-c` succeeds and writes only the requested key to `--file`.
+    let target_file = env.outside.join("written.ini");
+    let set_out = env.run(&[
+        "-c",
+        "custom.file09=from-cli",
+        "config",
+        "--file",
+        target_file.to_str().expect("utf8"),
+        "set",
+        "custom.written09",
+        "written",
+    ]);
+    assert_cli_success(&set_out, "-c + config --file set");
+    let content = std::fs::read_to_string(&target_file).expect("read written.ini");
     assert!(
-        !missing_file.exists(),
-        "rejected -c + --file set must not create the file"
+        content.contains("written09 = written") && !content.contains("from-cli"),
+        "unexpected written.ini contents:\n{content}"
     );
 }
 
 #[test]
 fn cfg09_explicit_scope() {
-    let env = CgEnv::new_outside();
-    // Run OUTSIDE any repository AND without global/system DBs to prove the unified
-    // rejection guard fires BEFORE scope/store resolution or command dispatch!
-    for scope_flag in ["--local", "--global", "--system"] {
-        assert_cfg09_rejected(
-            &env.run_outside(&[
-                "-c",
-                "custom.scope09=val",
-                "config",
-                scope_flag,
-                "--get-all",
-                "custom.scope09",
-            ]),
-            &format!("-c + config {scope_flag} --get-all"),
+    let env = CgEnv::new_repo();
+    assert_cli_success(
+        &env.run(&["config", "--local", "set", "custom.scope09", "from-local"]),
+        "seed local scope09",
+    );
+    assert_cli_success(
+        &env.run(&["config", "--global", "set", "custom.scope09", "from-global"]),
+        "seed global scope09",
+    );
+
+    // Explicit `--local` and `--global` ignore `-c` overrides (Git parity).
+    for (scope_flag, expected) in [("--local", "from-local"), ("--global", "from-global")] {
+        let get_all = env.run(&[
+            "-c",
+            "custom.scope09=from-cli",
+            "config",
+            scope_flag,
+            "--get-all",
+            "custom.scope09",
+        ]);
+        assert_cli_success(&get_all, &format!("-c + config {scope_flag} --get-all"));
+        assert_eq!(
+            String::from_utf8_lossy(&get_all.stdout),
+            format!("{expected}\n")
         );
-        assert_cfg09_rejected(
-            &env.run_outside(&[
-                "-c",
-                "custom.scope09=val",
-                "config",
-                scope_flag,
-                "--get-regexp",
-                "^custom",
-            ]),
-            &format!("-c + config {scope_flag} --get-regexp"),
-        );
-        assert_cfg09_rejected(
-            &env.run_outside(&["-c", "custom.scope09=val", "config", scope_flag, "--list"]),
-            &format!("-c + config {scope_flag} --list"),
-        );
-        assert_cfg09_rejected(
-            &env.run_outside(&[
-                "-c",
-                "custom.scope09=val",
-                "config",
-                scope_flag,
-                "--get",
-                "custom.scope09",
-                "^val",
-            ]),
-            &format!("-c + config {scope_flag} --get value-pattern"),
+
+        let list = env.run(&[
+            "-c",
+            "custom.scope09=from-cli",
+            "config",
+            scope_flag,
+            "--list",
+        ]);
+        assert_cli_success(&list, &format!("-c + config {scope_flag} --list"));
+        let list_out = String::from_utf8_lossy(&list.stdout);
+        assert!(
+            list_out.contains(&format!("custom.scope09={expected}"))
+                && !list_out.contains("from-cli"),
+            "{scope_flag} --list must exclude -c overrides:\n{list_out}"
         );
     }
 }
@@ -14886,5 +15018,738 @@ fn cfg21_protected_no_write() {
             .status
             .success(),
         "ordinary -c override must not be persisted"
+    );
+}
+
+/// CS-03f AC8 (#783 pre-req): when `gpg.program` is unset across local, global,
+/// and system scopes, `libra config import-gpg-key --list` falls back to
+/// invoking `gpg` from `$PATH`.
+#[cfg(unix)]
+#[test]
+fn gpg_import_uses_default_program_when_unset() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempdir().expect("create tempdir");
+    let repo = tmp.path().join("repo");
+    let bin_dir = tmp.path().join("bin");
+    let home = tmp.path().join("home");
+    let config_home = home.join(".config");
+    let gnupg_home = tmp.path().join("gnupg");
+    let global_db = tmp.path().join("global-config.db");
+    let system_db = tmp.path().join("system-config.db");
+    let log_file = tmp.path().join("gpg-invocations.log");
+
+    std::fs::create_dir_all(&repo).expect("create repo dir");
+    std::fs::create_dir_all(&bin_dir).expect("create bin dir");
+    std::fs::create_dir_all(&config_home).expect("create config home");
+    std::fs::create_dir_all(&gnupg_home).expect("create gnupg home");
+
+    let fake_gpg = bin_dir.join("gpg");
+    let script = format!(
+        "#!/bin/sh\nprintf '%s %s\\n' \"$0\" \"$*\" >> \"{}\"\nif [ \"$1\" = \"--version\" ]; then\n  printf 'gpg (GnuPG) 2.4.0\\n'\n  exit 0\nfi\nexit 0\n",
+        log_file.display()
+    );
+    std::fs::write(&fake_gpg, script).expect("write fake gpg");
+    std::fs::set_permissions(&fake_gpg, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod fake gpg");
+
+    let path_env = format!("{}:/usr/bin:/bin", bin_dir.display());
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_libra"))
+            .args(args)
+            .current_dir(&repo)
+            .env("PATH", &path_env)
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env("XDG_CONFIG_HOME", &config_home)
+            .env("GNUPGHOME", &gnupg_home)
+            .env("LIBRA_CONFIG_GLOBAL_DB", &global_db)
+            .env("LIBRA_CONFIG_SYSTEM_DB", &system_db)
+            .env_remove("RUST_LOG")
+            .env_remove("LIBRA_LOG")
+            .output()
+            .expect("spawn libra")
+    };
+
+    let init = run(&["init"]);
+    assert_cli_success(&init, "init repo for CS-03f AC8");
+
+    let list = run(&["config", "import-gpg-key", "--list"]);
+    assert_cli_success(&list, "config import-gpg-key --list with default gpg");
+
+    let invocations = std::fs::read_to_string(&log_file).expect("read fake gpg log");
+    assert!(
+        invocations.contains("--version"),
+        "expected default `gpg --version` invocation, got:\n{invocations}"
+    );
+    assert!(
+        invocations.contains("--with-colons --list-secret-keys"),
+        "expected default `gpg --with-colons --list-secret-keys` invocation, got:\n{invocations}"
+    );
+}
+
+/// CS-17 V2 (AC6–AC8): `libra config --type=expiry-date` must preserve its
+/// exact pre-CS-17 acceptance set (measured before modifying `approxidate.rs`):
+/// - `midnight the 12th of october, anno domini 1979` -> rejected `LBR-CLI-002`
+/// - `noon the 12th of october anno domini 1979` -> rejected `LBR-CLI-002`
+/// - `2024-05-01 12:30:00` (TZ=UTC) -> accepted `1714566600`
+#[test]
+fn expiry_date_accepted_set_unchanged() {
+    let tmp = tempdir().expect("create tempdir");
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).expect("create repo");
+    assert_cli_success(
+        &run_libra_command_with_env(&["init", "--vault=false"], &repo, &[("TZ", "UTC")]),
+        "init repo",
+    );
+
+    // AC6 & AC7: t7501 approxidate phrases remain rejected by expiry-date with LBR-CLI-002.
+    for (label, raw) in [
+        (
+            "AC6 midnight t7501",
+            "midnight the 12th of october, anno domini 1979",
+        ),
+        (
+            "AC7 noon t7501",
+            "noon the 12th of october anno domini 1979",
+        ),
+    ] {
+        assert_cli_success(
+            &run_libra_command_with_env(
+                &["config", "set", "gc.pruneExpire", raw],
+                &repo,
+                &[("TZ", "UTC")],
+            ),
+            &format!("{label} store raw"),
+        );
+        let out = run_libra_command_with_env(
+            &["config", "--type=expiry-date", "get", "gc.pruneExpire"],
+            &repo,
+            &[("TZ", "UTC"), ("LIBRA_ERROR_JSON", "1")],
+        );
+        assert!(!out.status.success(), "{label} must remain rejected");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("LBR-CLI-002"),
+            "{label} expected LBR-CLI-002, got:\n{stderr}"
+        );
+    }
+
+    // AC8: `2024-05-01 12:30:00` in TZ=UTC remains accepted as `1714566600`.
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["config", "set", "gc.pruneExpire", "2024-05-01 12:30:00"],
+            &repo,
+            &[("TZ", "UTC")],
+        ),
+        "AC8 store raw",
+    );
+    let ac8 = run_libra_command_with_env(
+        &["config", "--type=expiry-date", "get", "gc.pruneExpire"],
+        &repo,
+        &[("TZ", "UTC")],
+    );
+    assert_cli_success(&ac8, "AC8 read expiry-date");
+    assert_eq!(
+        String::from_utf8_lossy(&ac8.stdout).trim(),
+        "1714566600",
+        "AC8 baseline stdout mismatch"
+    );
+}
+
+/// CS-17a V2 (AC5–AC6): under `TZ=America/New_York`, `libra config --type=expiry-date`
+/// must preserve its exact pre-CS-17a rejection (`LBR-CLI-002`) for both DST boundary
+/// inputs (`2024-03-10 02:30:00` gap and `2024-11-03 01:30:00` fold).
+#[test]
+fn expiry_date_dst_inputs_unchanged() {
+    let tmp = tempdir().expect("create tempdir");
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).expect("create repo");
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["init", "--vault=false"],
+            &repo,
+            &[("TZ", "America/New_York")],
+        ),
+        "init repo",
+    );
+
+    for (label, raw) in [
+        ("AC5 DST gap", "2024-03-10 02:30:00"),
+        ("AC6 DST fold", "2024-11-03 01:30:00"),
+    ] {
+        assert_cli_success(
+            &run_libra_command_with_env(
+                &["config", "set", "gc.pruneExpire", raw],
+                &repo,
+                &[("TZ", "America/New_York")],
+            ),
+            &format!("{label} store raw"),
+        );
+        let out = run_libra_command_with_env(
+            &["config", "--type=expiry-date", "get", "gc.pruneExpire"],
+            &repo,
+            &[("TZ", "America/New_York"), ("LIBRA_ERROR_JSON", "1")],
+        );
+        assert!(!out.status.success(), "{label} must remain rejected");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("LBR-CLI-002"),
+            "{label} expected LBR-CLI-002, got:\n{stderr}"
+        );
+    }
+}
+
+/// GIC-10 (#817 Body & Comments #1–#7): all dash-prefixed config values from
+/// TC-1106, TC-1108, TC-1110, TC-1116, TC-1201, TC-1375/1377, TC-1795, TC-2885,
+/// and TC-2891..2899 persist and round-trip without `--` across SQLite and Redb.
+#[test]
+fn issue_817_config_dash_values_roundtrip_all_comments() {
+    let cases = [
+        ("core.whitespace", "-trailing-space"),
+        ("core.whitespace", "-space-before-tab"),
+        ("core.whitespace", "-indent-with-non-tab"),
+        ("core.whitespace", "-tab-in-indent"),
+        ("core.whitespace", "-blank-at-eol"),
+        ("remote.remote_one.tagopt", "--no-tags"),
+        ("branch.main.mergeoptions", "-n"),
+        ("tag.sort", "-refname"),
+        ("versionsort.prereleaseSuffix", "-rc"),
+    ];
+
+    let repo = tempdir().expect("create tempdir");
+    init_repo_via_cli(repo.path());
+
+    for (key, value) in cases {
+        let set = run_libra_command(&["config", key, value], repo.path());
+        assert_cli_success(&set, &format!("config {key} {value}"));
+        assert!(set.stderr.is_empty());
+
+        let get_flag = run_libra_command(&["config", "--get", key], repo.path());
+        assert_cli_success(&get_flag, &format!("config --get {key}"));
+        assert_eq!(
+            String::from_utf8_lossy(&get_flag.stdout).trim_end_matches('\n'),
+            value,
+            "config --get {key} round-trip mismatch"
+        );
+
+        let get_implicit = run_libra_command(&["config", key], repo.path());
+        assert_cli_success(&get_implicit, &format!("config {key}"));
+        assert_eq!(
+            String::from_utf8_lossy(&get_implicit.stdout).trim_end_matches('\n'),
+            value,
+            "implicit config {key} round-trip mismatch"
+        );
+    }
+}
+
+#[test]
+fn gic16_reject_invalid_extension_writes_across_mutations() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+
+    for args in [
+        vec!["config", "extensions.objectformat", "garbage"],
+        vec!["config", "set", "extensions.objectformat", "garbage"],
+        vec!["config", "--add", "extensions.objectformat", "garbage"],
+        vec![
+            "config",
+            "--replace-all",
+            "extensions.objectformat",
+            "garbage",
+        ],
+    ] {
+        let out = run_libra_command(&args, p);
+        assert_eq!(
+            out.status.code(),
+            Some(128),
+            "expected exit 128 for {args:?}, stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("fatal: invalid value for 'extensions.objectformat': 'garbage'"),
+            "unexpected stderr for {args:?}: {stderr}"
+        );
+    }
+
+    // Store must remain unmodified after rejected writes.
+    let get = run_libra_command(
+        &["config", "--local", "--get", "extensions.objectformat"],
+        p,
+    );
+    assert_ne!(get.status.code(), Some(0));
+
+    // Invalid extensions.refstorage is rejected with exit 128 as well.
+    let bad_ref = run_libra_command(&["config", "extensions.refstorage", "bogus"], p);
+    assert_eq!(bad_ref.status.code(), Some(128));
+    let bad_ref_stderr = String::from_utf8_lossy(&bad_ref.stderr);
+    assert!(
+        bad_ref_stderr.contains("fatal: invalid value for 'extensions.refstorage': 'bogus'"),
+        "unexpected stderr: {bad_ref_stderr}"
+    );
+    let get_ref = run_libra_command(&["config", "--local", "--get", "extensions.refstorage"], p);
+    assert_ne!(get_ref.status.code(), Some(0));
+
+    // Downgrading repositoryformatversion stays allowed.
+    assert_cli_success(
+        &run_libra_command(&["config", "core.repositoryformatversion", "0"], p),
+        "allow setting core.repositoryformatversion=0",
+    );
+}
+
+/// LSD-07 (`#950`): Valueless config keys work across root `-c <key>` without
+/// `=`, `--file` INI parsing, and persisted SQLite / Redb repository config
+/// without turning into empty strings `""`.
+#[tokio::test]
+async fn config_valueless_keys_cli_file_and_db_roundtrip_lsd07() {
+    let repo = tempdir().expect("tempdir");
+    let p = repo.path();
+    assert_cli_success(&run_libra_command(&["init"], p), "init");
+
+    // 1. Root `-c <key>` without `=` behaves as Git's implicit-NULL valueless key.
+    let get_bool = run_libra_command(
+        &[
+            "-c",
+            "custom.flag",
+            "config",
+            "--bool",
+            "--get",
+            "custom.flag",
+        ],
+        p,
+    );
+    assert_cli_success(&get_bool, "-c custom.flag --bool --get");
+    assert_eq!(String::from_utf8_lossy(&get_bool.stdout).trim(), "true");
+
+    let get_bool_or_int = run_libra_command(
+        &[
+            "-c",
+            "custom.flag",
+            "config",
+            "--type=bool-or-int",
+            "--get",
+            "custom.flag",
+        ],
+        p,
+    );
+    assert_cli_success(&get_bool_or_int, "-c custom.flag --type=bool-or-int");
+    assert_eq!(
+        String::from_utf8_lossy(&get_bool_or_int.stdout).trim(),
+        "true"
+    );
+
+    let get_bool_or_str = run_libra_command(
+        &[
+            "-c",
+            "custom.flag",
+            "config",
+            "--type=bool-or-str",
+            "--get",
+            "custom.flag",
+        ],
+        p,
+    );
+    assert_cli_success(&get_bool_or_str, "-c custom.flag --type=bool-or-str");
+    assert_eq!(
+        String::from_utf8_lossy(&get_bool_or_str.stdout).trim(),
+        "true"
+    );
+
+    let get_raw = run_libra_command(&["-c", "custom.flag", "config", "--get", "custom.flag"], p);
+    assert_cli_success(&get_raw, "-c custom.flag --get");
+    assert_eq!(String::from_utf8_lossy(&get_raw.stdout), "\n");
+
+    let get_int = run_libra_command(
+        &[
+            "-c",
+            "custom.flag",
+            "config",
+            "--type=int",
+            "--get",
+            "custom.flag",
+        ],
+        p,
+    );
+    assert!(
+        !get_int.status.success(),
+        "valueless key must fail --type=int"
+    );
+
+    // Explicit empty `-c custom.flag=` remains distinct (`false` under `--bool`).
+    let empty_bool = run_libra_command(
+        &[
+            "-c",
+            "custom.flag=",
+            "config",
+            "--bool",
+            "--get",
+            "custom.flag",
+        ],
+        p,
+    );
+    assert_cli_success(&empty_bool, "-c custom.flag= --bool --get");
+    assert_eq!(String::from_utf8_lossy(&empty_bool.stdout).trim(), "false");
+
+    // Malformed & protected valueless `-c` keys stay rejected.
+    for bad in [
+        "nodot",
+        ".var",
+        "core.",
+        "vault.env.foo",
+        "core.objectformat",
+        "upgrade.mode",
+    ] {
+        let out = run_libra_command(&["-c", bad, "status"], p);
+        assert!(
+            !out.status.success(),
+            "malformed/protected valueless `-c {bad}` must fail"
+        );
+    }
+
+    // 2. `--file` INI preserves valueless keys distinct from empty-string keys.
+    let ini_path = p.join("valueless.gitconfig");
+    std::fs::write(
+        &ini_path,
+        "[log]\n\tdecorate\n\texcludeDecoration\n\tempty =\n",
+    )
+    .expect("write ini");
+    let ini_str = ini_path.to_str().expect("utf8 path");
+
+    let file_list = run_libra_command(&["config", "--file", ini_str, "--list"], p);
+    assert_cli_success(&file_list, "--file --list");
+    assert_eq!(
+        String::from_utf8_lossy(&file_list.stdout),
+        "log.decorate\nlog.excludedecoration\nlog.empty=\n"
+    );
+
+    let file_list_z = run_libra_command(&["config", "--file", ini_str, "--list", "-z"], p);
+    assert_cli_success(&file_list_z, "--file --list -z");
+    assert_eq!(
+        file_list_z.stdout,
+        b"log.decorate\0log.excludedecoration\0log.empty\n\0"
+    );
+
+    let file_bool = run_libra_command(
+        &[
+            "config",
+            "--file",
+            ini_str,
+            "--bool",
+            "--get",
+            "log.decorate",
+        ],
+        p,
+    );
+    assert_cli_success(&file_bool, "--file --bool --get log.decorate");
+    assert_eq!(String::from_utf8_lossy(&file_bool.stdout).trim(), "true");
+
+    let file_empty_bool = run_libra_command(
+        &["config", "--file", ini_str, "--bool", "--get", "log.empty"],
+        p,
+    );
+    assert_cli_success(&file_empty_bool, "--file --bool --get log.empty");
+    assert_eq!(
+        String::from_utf8_lossy(&file_empty_bool.stdout).trim(),
+        "false"
+    );
+
+    // 3. Persisted valueless key in repository store (SQLite OR pure-Redb) roundtrips cleanly.
+    let store = libra::storage::runtime::open_repo_config_store_read_write(&p.join(".libra"))
+        .await
+        .expect("open repo config store");
+    libra::internal::config::ConfigKv::set_valueless_with_store(store.as_ref(), "log.decorate")
+        .await
+        .expect("seed valueless log.decorate");
+    libra::internal::config::ConfigKv::set_with_store(store.as_ref(), "log.empty", "", false)
+        .await
+        .expect("seed empty log.empty");
+    drop(store);
+
+    let db_bool = run_libra_command(&["config", "--local", "--bool", "--get", "log.decorate"], p);
+    assert_cli_success(&db_bool, "--local --bool --get log.decorate");
+    assert_eq!(String::from_utf8_lossy(&db_bool.stdout).trim(), "true");
+
+    let db_raw = run_libra_command(&["config", "--local", "--get", "log.decorate"], p);
+    assert_cli_success(&db_raw, "--local --get log.decorate");
+    assert_eq!(String::from_utf8_lossy(&db_raw.stdout), "\n");
+
+    let db_list = run_libra_command(&["config", "--local", "--list"], p);
+    assert_cli_success(&db_list, "--local --list");
+    let db_list_text = String::from_utf8_lossy(&db_list.stdout);
+    assert!(
+        db_list_text.lines().any(|line| line == "log.decorate"),
+        "valueless key must render without `=` in --list:\n{db_list_text}"
+    );
+    assert!(
+        db_list_text.lines().any(|line| line == "log.empty="),
+        "empty key must render with `=` in --list:\n{db_list_text}"
+    );
+
+    let db_list_z = run_libra_command(&["config", "--local", "--list", "-z"], p);
+    assert_cli_success(&db_list_z, "--local --list -z");
+    assert!(
+        db_list_z
+            .stdout
+            .windows(b"log.decorate\0".len())
+            .any(|w| w == b"log.decorate\0"),
+        "valueless key must omit newline under -z"
+    );
+    assert!(
+        db_list_z
+            .stdout
+            .windows(b"log.empty\n\0".len())
+            .any(|w| w == b"log.empty\n\0"),
+        "empty key must include newline under -z"
+    );
+}
+
+#[test]
+fn gic02_include_path_includeif_onbranch_and_tc1703_reinit() {
+    let env = CgEnv::new_repo();
+    let repo_dir = env.repo.as_path();
+
+    // 1. `include.path` and `includeIf.onbranch:<pat>.path` surface via `config --get` and `--list`.
+    let base_inc = env.outside.join("base.ini");
+    let branch_inc = env.outside.join("branch.ini");
+    let other_inc = env.outside.join("other.ini");
+    std::fs::write(&base_inc, "[demo]\n\tfrombase = yes\n\tpriority = base\n")
+        .expect("write base.ini");
+    std::fs::write(
+        &branch_inc,
+        "[demo]\n\tfrombranch = matched\n\tpriority = branch\n",
+    )
+    .expect("write branch.ini");
+    std::fs::write(&other_inc, "[demo]\n\tfromother = nope\n").expect("write other.ini");
+
+    let current_branch = String::from_utf8_lossy(&env.run(&["branch", "--show-current"]).stdout)
+        .trim()
+        .to_string();
+    assert!(
+        !current_branch.is_empty(),
+        "repo must start on a named branch"
+    );
+
+    let inc_spec = format!("include.path={}", base_inc.display());
+    let onbranch_match = format!(
+        "includeIf.onbranch:{current_branch}.path={}",
+        branch_inc.display()
+    );
+    let onbranch_miss = format!(
+        "includeIf.onbranch:no-such-branch.path={}",
+        other_inc.display()
+    );
+
+    let get_prio = env.run(&[
+        "-c",
+        &inc_spec,
+        "-c",
+        &onbranch_match,
+        "-c",
+        &onbranch_miss,
+        "config",
+        "--get",
+        "demo.priority",
+    ]);
+    assert_cli_success(&get_prio, "get demo.priority via include + includeIf");
+    assert_eq!(String::from_utf8_lossy(&get_prio.stdout).trim(), "branch");
+
+    let get_miss = env.run(&["-c", &onbranch_miss, "config", "--get", "demo.fromother"]);
+    assert_eq!(
+        get_miss.status.code(),
+        Some(1),
+        "non-matching includeIf.onbranch must not load included file"
+    );
+
+    // 2. TC-1703 (t0001#101,#102): re-init evaluates `-c includeIf.onbranch:<branch>.path=<bad>`
+    //    and fails with `fatal: bad config line 1 in file <path>` before writing to the repo.
+    let bad_inc = env.outside.join("bad-include.ini");
+    std::fs::write(&bad_inc, "this is invalid config syntax\n").expect("write bad-include.ini");
+    let bad_match_spec = format!(
+        "includeIf.onbranch:{current_branch}.path={}",
+        bad_inc.display()
+    );
+    let bad_miss_spec = format!(
+        "includeIf.onbranch:unrelated-branch.path={}",
+        bad_inc.display()
+    );
+
+    let reinit_fail = env.run(&[
+        "-c",
+        &bad_match_spec,
+        "init",
+        repo_dir.to_str().expect("utf8 repo dir"),
+    ]);
+    assert_eq!(
+        reinit_fail.status.code(),
+        Some(128),
+        "re-init with matching broken includeIf must fail with exit 128; stderr={}",
+        String::from_utf8_lossy(&reinit_fail.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&reinit_fail.stderr);
+    assert!(
+        stderr.contains(&format!(
+            "fatal: bad config line 1 in file {}",
+            bad_inc.display()
+        )),
+        "expected Git's exact bad config line diagnostic; stderr={stderr}"
+    );
+
+    // Non-matching branch ignores the broken include and re-init succeeds cleanly.
+    let reinit_ok = env.run(&[
+        "-c",
+        &bad_miss_spec,
+        "init",
+        repo_dir.to_str().expect("utf8 repo dir"),
+    ]);
+    assert_cli_success(
+        &reinit_ok,
+        "re-init with non-matching includeIf must succeed",
+    );
+
+    // 3. Cycle guard fails closed with exit 128.
+    let cyc_a = env.outside.join("cyc-a.ini");
+    let cyc_b = env.outside.join("cyc-b.ini");
+    std::fs::write(&cyc_a, format!("[include]\n\tpath = {}\n", cyc_b.display())).expect("cyc_a");
+    std::fs::write(&cyc_b, format!("[include]\n\tpath = {}\n", cyc_a.display())).expect("cyc_b");
+    let cyc_spec = format!("include.path={}", cyc_a.display());
+    let cyc_out = env.run(&["-c", &cyc_spec, "config", "--list"]);
+    assert!(
+        !cyc_out.status.success(),
+        "cyclic include.path must fail closed"
+    );
+    assert!(
+        String::from_utf8_lossy(&cyc_out.stderr).contains("exceeded maximum include depth"),
+        "expected depth/cycle diagnostic; stderr={}",
+        String::from_utf8_lossy(&cyc_out.stderr)
+    );
+}
+
+#[test]
+fn gic02_include_refuses_valid_symlink_and_onbranch_fails_closed_on_corrupt_repo() {
+    let env = CgEnv::new_repo();
+    let repo_dir = env.repo.as_path();
+
+    // 1. Valid symlink include target must be rejected fail-closed (Unix).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        let target_ini = env.outside.join("secret-target.ini");
+        std::fs::write(&target_ini, "[demo]\n\tsymkey = leaked-from-symlink\n")
+            .expect("write secret-target.ini");
+        let link_ini = env.outside.join("link-include.ini");
+        symlink(&target_ini, &link_ini).expect("create symlink");
+        let sym_spec = format!("include.path={}", link_ini.display());
+
+        let sym_out = env.run(&["-c", &sym_spec, "config", "--get", "demo.symkey"]);
+        assert!(
+            !sym_out.status.success(),
+            "symlink include.path must fail closed; stdout={}",
+            String::from_utf8_lossy(&sym_out.stdout)
+        );
+        let sym_stderr = String::from_utf8_lossy(&sym_out.stderr);
+        assert!(
+            sym_stderr.contains("refusing symlink config include"),
+            "expected symlink refusal diagnostic; stderr={sym_stderr}"
+        );
+        assert!(
+            !String::from_utf8_lossy(&sym_out.stdout).contains("leaked-from-symlink"),
+            "symlink target values must never be loaded"
+        );
+    }
+
+    // 2. Detached HEAD cleanly evaluates `includeIf.onbranch:*` to false without error.
+    std::fs::write(repo_dir.join("seed.txt"), "seed\n").expect("write seed");
+    assert_cli_success(&env.run(&["add", "seed.txt"]), "add seed");
+    assert_cli_success(
+        &env.run(&[
+            "-c",
+            "user.name=Test User",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-m",
+            "seed",
+            "--no-verify",
+        ]),
+        "commit seed",
+    );
+    let head_oid = String::from_utf8_lossy(&env.run(&["rev-parse", "HEAD"]).stdout)
+        .trim()
+        .to_string();
+    assert_cli_success(
+        &env.run(&["switch", "--detach", &head_oid]),
+        "detach HEAD for onbranch check",
+    );
+
+    let branch_ini = env.outside.join("onbranch.ini");
+    std::fs::write(&branch_ini, "[demo]\n\tfrombranch = yes\n").expect("write onbranch.ini");
+    let onbranch_spec = format!("includeIf.onbranch:*.path={}", branch_ini.display());
+    let detached_out = env.run(&["-c", &onbranch_spec, "config", "--get", "demo.frombranch"]);
+    assert_eq!(
+        detached_out.status.code(),
+        Some(1),
+        "detached HEAD must cleanly report key-not-found (exit 1); stderr={}",
+        String::from_utf8_lossy(&detached_out.stderr)
+    );
+
+    // 3. Corrupt repository storage (SQLite OR pure-Redb) must fail closed on `includeIf.onbranch:*`
+    //    instead of silently evaluating the condition as false.
+    let storage_dir = repo_dir.join(".libra");
+    let manifest_path = storage_dir.join("storage-format.json");
+    if manifest_path.exists() {
+        // Pure-Redb or manifest-backed repo: corrupt the active git redb file.
+        let redb_dir = storage_dir.join("redb");
+        let mut corrupted = false;
+        if let Ok(entries) = std::fs::read_dir(&redb_dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                if name.to_string_lossy().starts_with("git.") {
+                    std::fs::write(entry.path(), b"corrupt redb payload")
+                        .expect("corrupt redb git db");
+                    corrupted = true;
+                }
+            }
+        }
+        assert!(
+            corrupted,
+            "expected redb git database file under .libra/redb"
+        );
+    } else {
+        // Legacy SQLite repo: corrupt `.libra/libra.db`.
+        std::fs::write(
+            storage_dir.join("libra.db"),
+            b"corrupt sqlite database payload",
+        )
+        .expect("corrupt sqlite libra.db");
+    }
+
+    let corrupt_cascaded = env.run(&["-c", &onbranch_spec, "config", "--get", "demo.frombranch"]);
+    assert!(
+        !corrupt_cascaded.status.success(),
+        "corrupt repo storage must fail closed on includeIf.onbranch:*"
+    );
+    assert_ne!(
+        corrupt_cascaded.status.code(),
+        Some(1),
+        "corrupt repo storage must not silently look like missing key (exit 1); stderr={}",
+        String::from_utf8_lossy(&corrupt_cascaded.stderr)
+    );
+
+    let corrupt_reinit = env.run_outside(&[
+        "-c",
+        &onbranch_spec,
+        "init",
+        repo_dir.to_str().expect("utf8 repo dir"),
+    ]);
+    assert!(
+        !corrupt_reinit.status.success(),
+        "re-init with includeIf.onbranch:* on corrupt repo storage must fail closed"
+    );
+    let corrupt_reinit_stderr = String::from_utf8_lossy(&corrupt_reinit.stderr);
+    assert!(
+        corrupt_reinit_stderr.contains("includeIf.onbranch:*"),
+        "expected includeIf.onbranch failure diagnostic on corrupt repo; stderr={corrupt_reinit_stderr}"
     );
 }

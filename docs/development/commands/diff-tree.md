@@ -32,7 +32,11 @@
 
 | 类别 | 未完成项 | 当前处理 |
 |---|---|---|
-| 明确不支持（`DEFER-DTR-01`） | `--stdin`、`-m`、`--combined-all-paths`、`-c --raw`（含 `-z` 与特殊文件名）、完整 combined（`-c`/`--cc`）合并渲染 | 已在用户文档与 `COMPATIBILITY.md` 分类登记；默认非递归 raw、`-r`、`-t`、单提交、`--root`、`--output`、`--stat`、`-M`、`--format` 均已公开。 |
+| 明确不支持（`DEFER-DTR-01` 剩余） | `--stdin`、`-m` | `-c`/`--cc`、`--combined-all-paths`、`-z` 与 `-C`/`-C -C`/`--find-copies-harder` 已于 Wave AD `DFP-08` 随新命令 [`diff-pairs`](diff-pairs.md) 落地。 |
+
+## Wave AD（2026-12-06，`DFP-08` / `#810`）
+
+- 在 `DiffTreeArgs` 新增并实现 `-c` / `--cc` 合并提交多父 combined diff、`--combined-all-paths`（列出全部父提交原路径）、`-z` / `--null` NUL 终止输出（与新命令 `libra diff-pairs -z` 组成完整 plumbing 管线）以及 `-C[<n>]` / `-C -C` / `--find-copies` / `--find-copies-harder` 拷贝检测。
 
 ## 维护要求
 
@@ -45,3 +49,5 @@
 - 2026-12-01（DTR-02 / #555）：补齐 `DIFF_TREE_EXAMPLES` 的 `libra diff-tree <commit> --no-commit-id` 示例，并补齐迁入共享渲染器后的 `--no-commit-id` 全量回归（单提交 raw/patch 精确字节、`-s` 空输出退出 0、`--quiet` 空输出退出 1、双树输出不变、`--json` Pretty JSON 与 `--machine` NDJSON 快照、以及 raw/`-p` 两条 `--output <file>` 精确写入）。回归：`dtr02_*`（8 门，覆盖 A01–A12）。
 - 2026-12-01（DTR-03 / #555）：转发 `--stat` 并复用 #544 共享渲染器隐藏标记 `--plumbing-stat-with-patch`（单次 `run_diff`，依次输出可选 commit id 头、diffstat、单个空行、patch；`--json`/`--machine` 不拼接文本；porcelain `diff --stat` 保持不变）；同步 `DIFF_TREE_EXAMPLES` 的 `--no-commit-id --stat -p HEAD` 示例并补齐 `--output <file>` 精确字节门 `dtr03_stat_patch_output_file_exact_bytes`。回归：`dtr03_*`（8 门，覆盖 A01–A11）。
 - 2026-12-01（DTR-04 / #555）：在 `DiffTreeArgs` 新增 `--full-index` 并在 `execute_tree_delegated` 定向转发给共享 diff 引擎（`compare.rs` full-index 重写）；raw、`--json`、`--machine` 保持不变；同步 `DIFF_TREE_EXAMPLES`；t4103 setup 与 TC-3096/3097 真实结论待 DTR-05 钉版复跑判定。回归：`dtr04_*`（6 门，覆盖 A01–A12）。
+- 2026-12-06（Wave AE `DFP-21` / `#855`）：新增 `--[no-]indent-heuristic`（后出现优先，覆写 `diff.indentHeuristic`；`t4061`）。
+- 2026-12-08（Wave AG `DFP-03` / `#555` 收口）：交付完整 `DEFER-DTR-05` 选项面（`--stdin` 16 MiB 有界、`-m`、`--first-parent`、`--diff-merges`、`--always`、`--abbrev`/`--no-abbrev`、`--binary`、`--no-prefix`/`--src-prefix`/`--dst-prefix`、`--numstat`/`--shortstat`/`--summary`/`--compact-summary`/`--patch-with-raw`/`--patch-with-stat`、`-U`、`-R`、`--diff-filter`、`--no-ext-diff`、`--no-renames`、`--check`、`-a`/`--text`）并完成 `t4103`/`t4150` 端到端双后端验证。

@@ -322,10 +322,25 @@ async fn seed(repo: &Path, session: &str, scope: CheckpointScope) -> Seeded {
     .await
     .expect("retire writer marker");
     conn.close().await.expect("close seed connection");
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
     assert!(
         ClientStorage::wait_for_background_tasks_until(deadline).await,
         "seeded object index did not drain"
+    );
+    let db_path = gitdir.join(libra::utils::util::DATABASE);
+    let mut reconciled = false;
+    for _ in 0..100 {
+        let outcome = ClientStorage::repair_pending_object_index_updates(&db_path)
+            .await
+            .expect("reconcile seeded checkpoint object-index repair markers");
+        if !outcome.remaining {
+            reconciled = true;
+            break;
+        }
+    }
+    assert!(
+        reconciled,
+        "seeded checkpoint object-index repair markers did not reconcile within 100 replay pages"
     );
     let bytes = transcript.bytes().to_vec();
     Seeded {

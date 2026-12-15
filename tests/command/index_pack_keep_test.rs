@@ -1,11 +1,34 @@
 use std::{
     fs,
+    io::Write,
     path::{Path, PathBuf},
+    process::{Output, Stdio},
 };
 
 use tempfile::tempdir;
 
-use super::{assert_cli_success, init_repo_via_cli, parse_json_stdout, run_libra_command};
+use super::{
+    assert_cli_success, base_libra_command, init_repo_via_cli, parse_json_stdout, run_libra_command,
+};
+
+fn run_libra_command_with_stdin_bytes(args: &[&str], cwd: &Path, stdin_body: &[u8]) -> Output {
+    let mut child = base_libra_command(args, cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("failed to execute libra binary");
+
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(stdin_body)
+            .expect("failed to write stdin to libra process");
+    }
+
+    child
+        .wait_with_output()
+        .expect("failed to collect libra command output")
+}
 
 fn find_pack(prefix: &str) -> PathBuf {
     let packs_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data/packs");
@@ -91,11 +114,9 @@ fn index_pack_keep_without_message_writes_empty_keep_file() {
     );
 }
 
-/// `--fix-thin` is accepted but a no-op: indexing a complete pack with it
-/// produces the exact same index as without it. Libra never produces thin packs
-/// and its pack decoder requires self-contained packs, so a pack that indexes
-/// successfully had no external delta bases to complete — matching Git, where
-/// `--fix-thin` on a complete pack does nothing.
+/// `--fix-thin` with `--stdin` is a no-op on a complete pack: indexing a
+/// complete pack via `index-pack --stdin --fix-thin -o <idx>` produces the
+/// exact same index as `index-pack` without `--fix-thin` (matching Git).
 #[test]
 fn index_pack_fix_thin_is_noop_on_complete_pack() {
     let repo = tempdir().unwrap();
@@ -108,15 +129,22 @@ fn index_pack_fix_thin_is_noop_on_complete_pack() {
     assert_cli_success(&out, "plain index-pack should succeed");
 
     let dir_fix = tempdir().unwrap();
-    let fix_pack = copy_pack_to_dir("small-sha1", dir_fix.path());
-    let fix_idx = fix_pack.with_extension("idx");
-    let out = run_libra_command(
-        &["index-pack", "--fix-thin", fix_pack.to_str().unwrap()],
+    let fix_idx = dir_fix.path().join("fixed.idx");
+    let pack_bytes = fs::read(&plain_pack).expect("plain pack readable");
+    let out = run_libra_command_with_stdin_bytes(
+        &[
+            "index-pack",
+            "--stdin",
+            "--fix-thin",
+            "-o",
+            fix_idx.to_str().unwrap(),
+        ],
         repo.path(),
+        &pack_bytes,
     );
     assert_cli_success(
         &out,
-        "index-pack --fix-thin should succeed (no-op on a complete pack)",
+        "index-pack --stdin --fix-thin should succeed (no-op on a complete pack)",
     );
 
     let plain_bytes = fs::read(&plain_idx).expect("plain idx readable");

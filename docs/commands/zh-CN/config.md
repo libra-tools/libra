@@ -78,9 +78,9 @@ libra -c <section>[.<subsection>].<variable>=<value> <command> [args...]
 
 - **位置、预扫描边界与局部 `-c` 兼容**：根 `-c` 不是 `global` 选项；子命令之后的 `-c` 保持该子命令自身的局部语义（`diff-tree -c`、`grep -c`、`shortlog -c`、`ls-files -c`、`commit -c`、`branch -c`），无局部 `-c` 的子命令（如 `libra status -c ...`）以 `LBR-CLI-002`（exit 129）拒绝。前置 `-c`（分离、拼接、重复形式）与顶层 `--` 之后的预解析 argv 重写（`log -1`、`reflog -1`、`format-patch -1`、`index-pack --progress`、`reset -- <path>`、`show -- <path>`、裸 `stash`）、`status` 参数规范化、telemetry 命令名提取、错误分类、`log` 的选项顺序与冲突规则，以及 legacy `config` 的连字符开头位置值均保持准确识别。启动错误与 tracing 的输出模式扫描（`OutputConfig::resolve_from_argv`）直接在原始 `OsString` token 序列上运行，确保 `-c --machine`、`-c --json`、`-c--machine` 或非 UTF-8 操作数既不会误触发也不会吞掉外部的 `--json`/`--machine`，且子命令局部 `-c` 不会吞掉后续输出旗标。
 - **桌面 `libra ui` 前置拒绝（`CO-31`）**：桌面 `libra ui` 不支持根 `-c` 覆盖。无论通过二进制主线程入口还是库 dispatcher，带根 `-c` 的 `ui` 均在进入 GUI 启动分支前以 `LBR-CLI-002`（exit 129）和不含操作数值的固定提示拒绝；独立的 `--json` 仍控制错误输出格式。不带 `-c` 的 `libra ui` 与 `libra ui --help` 行为保持不变。
-- **token 与 value 边界（必须包含 `=`）**：`-c <key>=<value>` **强制要求 `=`**；与 Git 将无值 `-c <key>` 视作隐式布尔 `true` 不同，Libra 明确拒绝无值／仅键名形式 `-c <key>` 并以 `LBR-CLI-002`（exit 129）退出（见 `issues/557.md` `CO-19`）。每个参数仅在**第一个 `=`** 处切分；value 可为空串（`-c key=`，在严格标量读取中按 present-empty 保留且不回退到持久作用域）、可包含后续 `=`，也可按字面以 `-` 开头（如 `-c core.flag=-v`，不会被当作选项）。缺少参数（`libra -c`）、非 UTF-8 参数以及未声明的长别名（`--c`、`--config`）同样通过既有 `OsString`/CLI 错误路径干净拒绝（`LBR-CLI-002`，exit 129）。
+- **token 与 value 边界（`-c <key>[=<value>]`）**：`-c <key>=<value>` 仅在**第一个 `=`** 处切分；value 可为空串（`-c key=`，在严格标量读取中按 present-empty 保留且不回退到持久作用域）、可包含后续 `=`，也可按字面以 `-` 开头（如 `-c core.flag=-v`，不会被当作选项）。自 Wave AG（`LSD-07` / `#950`）起，无值／仅键名形式 `-c <key>`（以及 `--file`、SQLite 与 Redb 存储中的无值配置键）也按 Git 语义受支持（布尔读取视作隐式 `true`，要求字符串的键如 `log.excludeDecoration` 按缺失值诊断处理）。缺少参数（`libra -c`）、非 UTF-8 参数以及未声明的长别名（`--c`、`--config`）继续通过既有 `OsString`/CLI 错误路径干净拒绝（`LBR-CLI-002`，exit 129）。
 - **key 语法与身份**：`<section>` 与 `<variable>` 必须非空，以 ASCII 字母（`A-Z`/`a-z`）开头，后续仅允许 ASCII 字母、数字或 `-`（拒绝下划线、其他标点、空白/控制字符与非 ASCII 字符），两者均按 ASCII 大小写不敏感比较。可选的 `<subsection>` 必须非空，可包含点号与非 ASCII 字符，但不得包含控制字符，按原样保留且大小写敏感。同一 key 身份重复出现时，最后一次生效。
-- **受保护／保留键与无值诊断（`CO-14`/`CO-27`/`CO-28`/`CO-15`）**：受保护与保留键——`core.objectformat`（`libra init` 时固定）、`upgrade.*`（由 `libra config --global` 与 `libra upgrade` 管理）、`include.*` 与 `includeIf.*`（`-c` 不支持）、`auth.token.*`（由 `libra auth` 管理）、vault 类键（`vault.env.*`、`*.privkey`、`vault.unsealkey`、`vault.roottoken*`、`vault.gpg.seckey_enc`）、`core.askpass`，以及通用敏感变量名（`secret`、`token`、`password`、`credential`、`privatekey`、`accesskey`、`apikey`、`secretkey`，保留既有 `pubkey`/`publickey` 豁免）——在别名展开、clap 解析、通用 key 语法校验以及任何持久配置/仓库文件打开之前即于原始 argv 上完成分类，并以规范 key 的固定错误文案 `LBR-CLI-002`（exit 129）拒绝，在 human stderr、`--json`、`--machine`、warning 与 `LIBRA_LOG` tracing 中均绝不泄露 value。普通非保护键沿用既有诊断行为（包括 history 配置、`config --type` 与非严格读取器对非法明文值的回显）；请勿通过普通键的 `-c` 传递机密值，因为命令行参数会留在 shell 历史与进程列表中。
+- **受保护／保留键与无值诊断（`CO-14`/`CO-27`/`CO-28`/`CO-15`，Wave AH `GIC-02` 更新）**：受保护与保留键——`core.objectformat`（`libra init` 时固定）、`upgrade.*`（由 `libra config --global` 与 `libra upgrade` 管理）、`auth.token.*`（由 `libra auth` 管理）、vault 类键（`vault.env.*`、`*.privkey`、`vault.unsealkey`、`vault.roottoken*`、`vault.gpg.seckey_enc`）、`core.askpass`，以及通用敏感变量名（`secret`、`token`、`password`、`credential`、`privatekey`、`accesskey`、`apikey`、`secretkey`，保留既有 `pubkey`/`publickey` 豁免）——在别名展开、clap 解析、通用 key 语法校验以及任何持久配置/仓库文件打开之前即于原始 argv 上完成分类，并以规范 key 的固定错误文案 `LBR-CLI-002`（exit 129）拒绝，在 human stderr、`--json`、`--machine`、warning 与 `LIBRA_LOG` tracing 中均绝不泄露 value。自 Wave AH（`GIC-02` / `#557`）起，有界 `-c include.path=<file>` 与 `-c includeIf.{onbranch,gitdir,gitdir/i}:<cond>.path=<file>`（最大深度 10、循环检测、1 MiB 文件上限）已在共享级联与 `init` 重新初始化路径中求值，畸形被包含配置在写入仓库前即 fail-closed。普通非保护键沿用既有诊断行为（包括 history 配置、`config --type` 与非严格读取器对非法明文值的回显）；请勿通过普通键的 `-c` 传递机密值，因为命令行参数会留在 shell 历史与进程列表中。
 - **调用级作用域、可撤销 worker 租约与共享读取器（`CO-13`/`CO-20`/`CO-34`/`CO-02`/`CO-30`/`CO-10`/`CO-32`/`CO-33`/`CO-35`/`CO-11`/`CO-03`/`CO-12`）**：解析后的覆盖快照通过严格 Tokio task-local 可撤销租约（`CliConfigOverrideLease`，无进程全局 fallback）绑定到单次 CLI 调用。未绑定的直接库读取器、锁前 capture/upgrade/MCP worker 与未显式传播的 spawned task/线程不会看到其他调用的覆盖；获准的 `tokio::spawn`、`spawn_blocking` 和 `std::thread` worker 必须显式捕获并重绑该租约。在正常返回、报错、help 早退、panic 或 future 取消时租约立即原子撤销，后续读取返回 `None`，等待中的 worker 执行受控退出，保证取消前已复制的字符串不会被输出或持久化。
   - **严格标量级联（`CO-02`）**：`read_cascaded_config_value_strict` 遵守同名最后覆盖优先、保留 present-empty 不回退、不解密被遮蔽的持久密文、未命中逐字委托原级联——覆盖 `init.defaultBranch`（显式 `init -b` 仍优先）、`merge.log`、`status.branch`（仅 short 格式，`--porcelain` 保持既有例外）、`core.quotePath`、`pull.rebase`（`branch.<name>.rebase` 与 CLI 选项仍优先）及 `diff.srcPrefix`/`diff.dstPrefix`。
   - **`switch` 直接读取器（`CO-30`）**：`libra -c checkout.defaultRemote=<remote> switch <branch>` 与 `libra -c checkout.guess=<bool> switch <branch>` 生效并遵守最后覆盖优先（显式 `--no-guess`/`--guess` 仍优先；present-empty `-c checkout.defaultRemote=` 遮蔽持久远端并以歧义退出 128；畸形 `checkout.guess` 保持既有非法配置错误；覆盖不持久化）。普通 `libra checkout <branch>` 未接入远端跟踪猜测，请改用 `libra switch --track <remote>/<branch>`。
@@ -88,7 +88,7 @@ libra -c <section>[.<subsection>].<variable>=<value> <command> [args...]
   - **fresh 读取器与路径缓存（`CO-11`）**：`read_cascaded_config_value_fresh_conn` 与 `optional_cascaded_config_path`（`core.excludesFile`）应用非空覆盖、空值回退、保持本地 `Unusable` 隔离（本地损坏时不回退 global）、在 sync worker 线程显式重绑可撤销租约，并在存在活跃覆盖时旁路 `CONFIG_PATH_CACHE` 读写，避免预热缓存遮蔽覆盖或污染后续无覆盖调用。
   - **内部聚合读取器（`CO-03`/`CO-12`）**：`read_cascaded_config_keys_by_prefix_strict`（`mergetool.*`）保持整个 prefix 的 ASCII 大小写不敏感匹配与原始键 `BTreeSet` 去重，使 `libra mergetool` 对未知覆盖键 fail-closed 并可直接使用受支持的 `merge.tool` / `mergetool.<tool>.cmd` 覆盖且不持久化；`read_cascaded_subsection_values_strict`（`merge.<driver>.driver`）按区分大小写（含点号）的 subsection 取最后覆盖、保留 present-empty、在解密前过滤被遮蔽的持久行，并驱动 `libra merge` 自定义 merge driver。
 - **`libra config` 精确读取、`--default`、来源显示与不支持组合拒绝（`CO-01`/`CO-08`/`CO-09`）**：未指定显式作用域的精确级联读取（`config get`、隐藏 `config --get`、普通裸读 `config <key>` 及普通裸读 `config --default <val> <key>`）按 `command → worktree → local → global → system` 优先级查找（同名最后覆盖生效；present-empty `-c key=` 算命中且不触发 `--default`；`--type`/`--bool`/`--int`/`--path` 类型规范化一致生效）。显式 `--local`/`--global`/`--system`/`--worktree` 不混入 command 作用域；合法 `config set` 仅写目标持久作用域，绝不持久化 `-c` 覆盖。`--show-origin` 输出 `command line:`、`--show-scope` 输出 `command`，`--json`/`--machine` 报告 `"origin": "command line:"`、`"scope": "command"`、`"default_applied": false`。将任意根 `-c` 与 `config get --all`/`--get-all`、`--get-regexp`/`get --regexp`、`config list`/`--list`/`-l`、带 `value-pattern` 的精确 `config get` 或 `config --file` 组合时，均在访问配置库、文件、提示或写入之前以 `LBR-CLI-002`（exit 129）拒绝——即使同时指定了显式作用域也同样拒绝（请改用持久作用域或去掉 `-c`）。带普通 `-c` 时的裸受保护键加 `--default` 仍以 `LBR-CLI-002` 拒绝，不提示、不写入。
-- **本版未接入的直接读取器与延后键（`DEFER-CFG-01`）**：以下键／路径在本版不消费 `-c`，可能继续使用持久配置或默认值：`core.editor`（请改用 `GIT_EDITOR`/`GIT_SEQUENCE_EDITOR` 或持久配置）、`diff.external`（可用 `--no-ext-diff` 或持久配置）、`diff.indentHeuristic`、普通 `checkout <branch>` 远端猜测（请用 `switch --track <remote>/<branch>`）、`advice.amWorkDir`/`advice.mergeConflict`、`core.logallrefupdates`、`trailer.*`、trailer 路径中的 `core.commentchar`、`i18n.commitEncoding`/`i18n.logOutputEncoding`、`core.untrackedCache`、`status.displayCommentPrefix`、`repack.writebitmaps`、`transfer.hideRefs` 与 `format.from`。
+- **Wave AH `-c` 读取器收口（`GIC-02` / `#557` 与 `CSN-04` / `#762`）**：`DEFER-CFG-02` 已闭环（`-c` 在 `config --get-all`、`--get-regexp`、`--list` 中按级联生效）；`trailer.*`、`diff.indentHeuristic`（默认 `true`）、`core.quotePath`（`diff`/`show`/`blame`）、`repack.writeBitmaps`、`status.displayCommentPrefix`、`core.logAllRefUpdates`（`branch --create-reflog`）、`advice.amWorkDir`/`advice.mergeConflict`、`transfer.hideRefs` 与 `i18n.commitEncoding`/`i18n.logOutputEncoding` 均已接入 SQLite/Redb 共享 `-c` 级联。其余窄范围键（`core.editor`、`diff.external`、普通 `checkout` 远端猜测）继续优先使用环境变量、持久配置或显式 CLI 参数。
 
 ## 配置 schema 兼容性
 
@@ -470,6 +470,17 @@ libra config get vault.gpg.pubkey
 | `--replace` | 替换活动 key，先将当前公钥归档到历史 |
 
 **`libra init` 已经生成了一把活动 vault GPG 密钥**（`source: generated`，`vault.signing` 保持未设置，默认不自动签名提交），因此在默认仓库里导入自己的 key **必须带 `--replace`**；否则导入会 fail-closed 报 `LBR-CONFLICT-002`（`an active GPG key already exists; pass --replace`）。被替换的 key 的公钥会先归档，使它此前签出的签名仍可验证。
+
+GnuPG home 发现路径（`import-gpg-key --list` 与 `--key`）及提交 OpenPGP 签名/验签按严格 `-c` → local → global → system 级联读取 `gpg.program`：未配置或空值在 `import-gpg-key` 中默认使用 `"gpg"`（按 `$PATH` 查找），在提交签名/验签中回退内置 vault 密钥；前导 `~/` 按 `$HOME` 展开；local 或 global 配置库不可读时以 `LBR-IO-001` fail-closed，绝不静默回退。
+
+相关签名与验签配置键（均按严格 `-c` → local → global → system 级联读取，路径/程序值展开前导 `~/`）：
+
+- `gpg.format`：严格区分大小写，仅接受精确小写 `openpgp`（默认）、`ssh`、`x509`（`x509` 报 `LBR-UNSUPPORTED-001`，非法大小写或未知值在触发签名时以 `LBR-CLI-002` fail-closed）。
+- `user.signingkey`：省略 `-S<keyid>` 时的默认签名键——外部 `gpg.program` 下为密钥 ID/指纹；`gpg.format=ssh` 下支持字面公钥（`key::<pubkey>` / `ssh-...`，经 `ssh-agent`）、`.pub` 公钥路径（经 `ssh-agent`）或私钥文件路径（无需 agent）。
+- `gpg.ssh.program`：SSH 签名/验签外部程序（默认 `ssh-keygen`）。
+- `gpg.ssh.allowedSignersFile`：OpenSSH allowed-signers 文件，用于 `-----BEGIN SSH SIGNATURE-----` 验签（支持 `namespaces="git"`、`valid-before`/`valid-after` 与多 principal）。
+- `gpg.ssh.revocationFile`：可选 OpenSSH 吊销列表，存在时向 `ssh-keygen -Y verify` 传递 `-r <file>` 拒绝被吊销签名者；配置但文件不存在时在 stderr 输出 `warning: ssh signing revocation file configured but not found: <path>` 并按未配置继续验签。
+- `gpg.minTrustLevel`：大小写不敏感的最低信任级别（`undefined`、`never`、`marginal`、`fully`、`ultimate`），非法值报 `LBR-CLI-002`（`invalid value for 'gpg.mintrustlevel'`）；对 OpenPGP 与 SSH 签名统一生效，并与 `merge --verify-signatures` 默认的 `marginal` 门取更严者。
 
 ```bash
 libra config import-gpg-key --list
@@ -1110,3 +1121,25 @@ legacy and subcommand config entries match.
 explicit system list on a missing store exits 128.
 
 仓库格式校验适用于打开仓库的命令，但 `config` 自身豁免，便于修复 `core.repositoryformatversion` 与 `extensions.*`。
+
+
+## Wave AC 新增配置键
+
+- `advice.checkoutAmbiguousRemoteBranchName`（`CFP-05`）：控制 `checkout`/`switch` 多远端 DWIM 歧义时的 `hint:` 建议输出。
+- `blame.showEmail`（`CSN-01`）：控制 `libra blame` 默认是否显示作者邮箱（可由 `-e`/`--show-email` 与 `--no-show-email` 覆盖）。
+- `core.hooksPath`（`CSN-06`）：沙箱化钩子目录覆写（优先级 `core.hooksPath` → `.libra/hooks` → `.git/hooks`；支持相对/绝对/`~/` 路径；空值禁用钩子且不回退）。
+- `log.showSignature`（`CSN-10`）：控制 `libra log` 与 `libra show` 默认是否输出签名校验（可由 `--show-signature`/`--no-show-signature` 覆盖）。
+- `diff.renames=copies|copy`（`DFP-09`）、`core.whitespace`（`tab-in-indent` 与 `indent-with-non-tab` 冲突退出 128，以及 `incomplete-line`/`-incomplete-line`；`DFP-14`/`16`）、`color.branch.{upstream,plain}` 与 `color.branch` > `color.ui` 级联（`RBT-06`）、`core.pager` 分页器优先级（`LSD-11`）。
+## Wave AE 补充说明（`GIC-16`）
+
+- 在写入配置时校验 `extensions.objectformat`（合法哈希格式及与 `core.objectformat` 一致性）与 `extensions.refstorage`（接受 `files`，拒绝 `reftable` 与非法值），同时保留 `config` 修复损坏仓库扩展键的能力（`TC-1706`）。
+
+## Wave AG 补充说明（`LSD-07`、`LSD-08`）
+
+- **无值配置键支持（`LSD-07` / `#950`、`LSD-08` / `#951`）**：跨根级 `-c <key>`、`--file`、SQLite 与 Redb 双后端支持无值配置键；布尔配置读取（如 `log.decorate` → `short`）按隐式 `true` 解析，要求字符串值的配置键（如 `log.excludeDecoration`）按 Git 同文 `missing value` 诊断处理。
+
+## Wave AH 补充说明（`GIC-02`、`GIC-15`）
+
+- **有界 `-c include.path` 与 `includeIf`（`GIC-02` / `#557`）**：支持 `-c include.path` 与 `includeIf.{onbranch,gitdir,gitdir/i}`（最大深度 10、防环与 1 MiB 文件上限，`TC-1703`）。
+- **`DEFER-CFG-02` 与 `-c` 读取器收口（`GIC-02` / `#557`）**：`-c` 覆盖完整贯通 `config --get-all`/`--get-regexp`/`--list`/`value-pattern`，并接入 `trailer.*`、`diff.indentHeuristic`、`core.quotePath`、`repack.writeBitmaps`、`status.displayCommentPrefix`、`core.logAllRefUpdates`、`advice.amWorkDir`/`advice.mergeConflict` 与 `transfer.hideRefs`。
+- **Shell 别名与只读 Git 布局 `[alias]` 回退（`GIC-15` / `#945`）**：支持 `!` 前缀 shell 别名（仓库根目录执行、`GIT_PREFIX`、参数透传、退出码传播与 `trace: run_command:`），并在 Libra DB 缺失别名时只读回退解析 Git 布局配置（`.git/config`、裸 `config`、`GIT_DIR/config`、`GIT_CONFIG_GLOBAL`、`~/.gitconfig`、XDG 配置）。

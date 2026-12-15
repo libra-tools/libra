@@ -66,3 +66,4 @@ flowchart TD
 - 改进本命令前，必须先阅读并遵循 [docs/development/commands/_general.md](_general.md)；这是命令设计、实现、测试和文档同步的强制要求。
 - 任何行为变更都要先核对实现源码，再同步 `COMPATIBILITY.md`、`docs/commands/<cmd>.md` 和相关测试。
 - 新增 Git 兼容参数时必须明确 tier、错误码、JSON/机器输出契约和回归测试。
+- 2026-12-06（Wave AE `PLM-01` / `#479`）：实现 `--stdin --fix-thin` 外部 `REF_DELTA` 基对象补全（从本地对象库递归解析并追加基对象、重算头计数与尾部校验和后建 `.idx`）。

@@ -2051,11 +2051,19 @@ fn test_rev_list_disk_usage_matrix() {
     assert_cli_success(&raw, "raw");
     let raw_text = String::from_utf8_lossy(&raw.stdout).trim().to_string();
     assert!(raw_text.parse::<u64>().expect("numeric raw bytes") > 0);
-    let human = run_libra_command(&["rev-list", "--disk-usage", "HEAD"], repo.path());
+    let default_raw = run_libra_command(&["rev-list", "--disk-usage", "HEAD"], repo.path());
+    assert_cli_success(&default_raw, "default raw");
+    assert_eq!(
+        String::from_utf8_lossy(&default_raw.stdout).trim(),
+        raw_text,
+        "bare --disk-usage defaults to raw bytes"
+    );
+    let human = run_libra_command(&["rev-list", "--disk-usage=human", "HEAD"], repo.path());
     assert_cli_success(&human, "human");
     let human_text = String::from_utf8_lossy(&human.stdout).trim().to_string();
     assert!(
-        human_text.ends_with(" B")
+        human_text.ends_with(" bytes")
+            || human_text.ends_with(" byte")
             || human_text.ends_with(" KiB")
             || human_text.ends_with(" MiB")
             || human_text.ends_with(" GiB"),
@@ -2133,7 +2141,7 @@ fn snapshot_objects_inventory(
 }
 
 /// PM-33 (t5616#33, #747): `rev-list --objects --missing={print,allow-promisor}`
-/// on a `--bare --filter=sparse:oid=main:only-one` partial clone.
+/// on a `--no-checkout --filter=sparse:oid=main:only-one` partial clone.
 #[test]
 fn rev_list_missing_on_partial_clone_fixture() {
     let root = tempdir().expect("temp root");
@@ -2219,24 +2227,29 @@ fn rev_list_missing_on_partial_clone_fixture() {
         "switch back to main",
     );
 
-    // Bare partial clone D with sparse:oid=main:only-one.
-    let dest = root.path().join("dest.git");
+    // Partial clone D with `--no-checkout --filter=sparse:oid=main:only-one` so
+    // `refs/remotes/origin/*` tracking refs are populated (matching Libra's
+    // promisor attribution rule) without triggering checkout lazy-fetches.
+    let dest = root.path().join("dest");
     let source_url = format!("file://{}", source.display());
     assert_cli_success(
         &run_libra_command(
             &[
                 "clone",
-                "--bare",
+                "--no-checkout",
                 "--filter=sparse:oid=main:only-one",
                 &source_url,
                 dest.to_str().expect("dest utf-8"),
             ],
             root.path(),
         ),
-        "bare sparse:oid partial clone",
+        "no-checkout sparse:oid partial clone",
     );
-    let objects_dir = dest.join("objects");
-    assert!(objects_dir.is_dir(), "bare clone must have objects/");
+    let objects_dir = dest.join(".libra").join("objects");
+    assert!(
+        objects_dir.is_dir(),
+        "no-checkout clone must have .libra/objects/"
+    );
 
     // AC3, AC4, AC5: while S is reachable, neither print nor allow-promisor lazy-fetches.
     let inv_before = snapshot_objects_inventory(&objects_dir);
@@ -3222,4 +3235,248 @@ fn test_rev_list_pathspec_detects_mode_only_chmod_commit() {
         vec![c2, c1],
         "mode-only chmod +x commit must be included by `rev-list -- script.sh`"
     );
+}
+
+#[cfg(feature = "storage-sqlite")]
+#[test]
+fn plm03_rev_list_malformed_generic_ref_fails_closed_sqlite() {
+    use sea_orm::{ConnectionTrait, Database, Statement};
+
+    let repo = tempdir().expect("create tempdir");
+    let p = repo.path();
+    let env = [("LIBRA_STORAGE_BACKEND", "sqlite")];
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["init", "--initial-branch=main", "--vault", "false"],
+            p,
+            &env,
+        ),
+        "init sqlite repo",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["config", "user.name", "Test User"], p, &env),
+        "config user.name",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["config", "user.email", "test@example.com"], p, &env),
+        "config user.email",
+    );
+    std::fs::write(p.join("a.txt"), "hello\n").expect("write a.txt");
+    assert_cli_success(
+        &run_libra_command_with_env(&["add", "a.txt"], p, &env),
+        "add",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["commit", "-m", "init", "--no-verify"], p, &env),
+        "commit",
+    );
+    let head_oid = String::from_utf8_lossy(
+        &run_libra_command_with_env(&["rev-parse", "HEAD"], p, &env).stdout,
+    )
+    .trim()
+    .to_string();
+
+    assert_cli_success(
+        &run_libra_command_with_env(&["update-ref", "refs/custom/bad", &head_oid], p, &env),
+        "create generic ref",
+    );
+
+    let db_path = p.join(".libra/libra.db");
+    let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+    rt.block_on(async {
+        let url = format!("sqlite://{}?mode=rw", db_path.display());
+        let db = Database::connect(&url).await.expect("connect sqlite");
+        let stmt = Statement::from_string(
+            db.get_database_backend(),
+            "UPDATE generic_reference SET target_oid = 'zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz' WHERE name = 'refs/custom/bad'".to_string(),
+        );
+        let res = db.execute_raw(stmt).await.expect("corrupt generic_reference");
+        assert_eq!(res.rows_affected(), 1);
+    });
+
+    let out = run_libra_command_with_env(
+        &["rev-list", "--all"],
+        p,
+        &[
+            ("LIBRA_STORAGE_BACKEND", "sqlite"),
+            ("LIBRA_ERROR_JSON", "1"),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(128));
+    assert!(out.stdout.is_empty());
+    let (stderr, report) = parse_cli_error_stderr(&out.stderr);
+    assert_eq!(report.error_code, "LBR-REPO-002", "stderr={stderr}");
+    assert!(
+        stderr.contains("failed to list generic references") && stderr.contains("refs/custom/bad"),
+        "expected corrupt generic ref error on sqlite, got:\n{stderr}"
+    );
+}
+
+#[cfg(feature = "storage-redb")]
+#[test]
+fn plm03_rev_list_malformed_generic_ref_fails_closed_redb() {
+    use redb::{Database, ReadableTable, TableDefinition};
+
+    const GENERIC_REF_TABLE: TableDefinition<'static, &str, &[u8]> =
+        TableDefinition::new("generic_reference");
+
+    let repo = tempdir().expect("create tempdir");
+    let p = repo.path();
+    let env = [("LIBRA_STORAGE_BACKEND", "redb")];
+    assert_cli_success(
+        &run_libra_command_with_env(
+            &["init", "--initial-branch=main", "--vault", "false"],
+            p,
+            &env,
+        ),
+        "init redb repo",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["config", "user.name", "Test User"], p, &env),
+        "config user.name",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["config", "user.email", "test@example.com"], p, &env),
+        "config user.email",
+    );
+    std::fs::write(p.join("a.txt"), "hello\n").expect("write a.txt");
+    assert_cli_success(
+        &run_libra_command_with_env(&["add", "a.txt"], p, &env),
+        "add",
+    );
+    assert_cli_success(
+        &run_libra_command_with_env(&["commit", "-m", "init", "--no-verify"], p, &env),
+        "commit",
+    );
+    let head_oid = String::from_utf8_lossy(
+        &run_libra_command_with_env(&["rev-parse", "HEAD"], p, &env).stdout,
+    )
+    .trim()
+    .to_string();
+    assert_eq!(head_oid.len(), 40);
+
+    assert_cli_success(
+        &run_libra_command_with_env(&["update-ref", "refs/custom/bad", &head_oid], p, &env),
+        "create generic ref",
+    );
+
+    let redb_path = libra::storage::runtime::resolve_repo_git_redb_path(&p.join(".libra"))
+        .expect("resolve git.redb path");
+    {
+        let db = Database::open(&redb_path).expect("open git.redb");
+        let wtx = db.begin_write().expect("begin write");
+        {
+            let mut table = wtx
+                .open_table(GENERIC_REF_TABLE)
+                .expect("open generic_reference table");
+            let mut raw = table
+                .get("refs/custom/bad")
+                .expect("read generic_reference row")
+                .expect("refs/custom/bad row must exist")
+                .value()
+                .to_vec();
+            let needle = head_oid.as_bytes();
+            let pos = raw
+                .windows(needle.len())
+                .position(|window| window == needle)
+                .expect("stored generic_reference row must contain head oid bytes");
+            raw[pos..pos + needle.len()]
+                .copy_from_slice(b"zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz");
+            table
+                .insert("refs/custom/bad", raw.as_slice())
+                .expect("overwrite corrupt generic_reference row");
+        }
+        wtx.commit()
+            .expect("commit corrupted generic_reference row");
+    }
+
+    let out = run_libra_command_with_env(
+        &["rev-list", "--all"],
+        p,
+        &[("LIBRA_STORAGE_BACKEND", "redb"), ("LIBRA_ERROR_JSON", "1")],
+    );
+    assert_eq!(out.status.code(), Some(128));
+    assert!(out.stdout.is_empty());
+    let (stderr, report) = parse_cli_error_stderr(&out.stderr);
+    assert_eq!(report.error_code, "LBR-REPO-002", "stderr={stderr}");
+    assert!(
+        stderr.contains("failed to list generic references") && stderr.contains("refs/custom/bad"),
+        "expected corrupt generic ref error on redb, got:\n{stderr}"
+    );
+}
+
+#[test]
+fn gaw05_t6102_non_commit_parent_rev_list_objects_diagnostic() {
+    // Upstream t6102-rev-list-unexpected-objects.sh#8-#9 (TC-3498):
+    // test both an unborn repository and a born repository so rev-list never
+    // misreports unborn HEAD when given an explicit broken commit OID.
+    for is_born in [false, true] {
+        let repo = if is_born {
+            create_committed_repo_via_cli()
+        } else {
+            let dir = tempdir().expect("tempdir");
+            init_repo_via_cli(dir.path());
+            configure_identity_via_cli(dir.path());
+            dir
+        };
+        let p = repo.path();
+
+        // Create a blob via hash-object and a tree via mktree (t6102#8 setup).
+        let blob_out =
+            run_libra_command_with_stdin(&["hash-object", "-w", "--stdin"], p, "blob-data\n");
+        assert_cli_success(&blob_out, "hash-object blob");
+        let blob_oid = String::from_utf8_lossy(&blob_out.stdout).trim().to_string();
+
+        let tree_input = format!("100644 blob {blob_oid}\tfile.txt\n");
+        let tree_out = run_libra_command_with_stdin(&["mktree"], p, &tree_input);
+        assert_cli_success(&tree_out, "mktree");
+        let tree_oid = String::from_utf8_lossy(&tree_out.stdout).trim().to_string();
+
+        let tag_body = format!(
+            "object {blob_oid}\ntype blob\ntag badtag\ntagger A <a@example.com> 1700000000 +0000\n\nbad tag\n"
+        );
+        let tag_out = run_libra_command_with_stdin(
+            &["hash-object", "-t", "tag", "-w", "--stdin"],
+            p,
+            &tag_body,
+        );
+        assert_cli_success(&tag_out, "hash-object tag");
+        let tag_oid = String::from_utf8_lossy(&tag_out.stdout).trim().to_string();
+
+        for (kind, bad_parent) in [("blob", &blob_oid), ("tree", &tree_oid), ("tag", &tag_oid)] {
+            let commit_body = format!(
+                "tree {tree_oid}\nparent {bad_parent}\nauthor A <a@example.com> 1700000000 +0000\ncommitter A <a@example.com> 1700000000 +0000\n\nbroken {kind} parent\n"
+            );
+            let commit_out = run_libra_command_with_stdin(
+                &["hash-object", "-t", "commit", "-w", "--stdin"],
+                p,
+                &commit_body,
+            );
+            assert_cli_success(&commit_out, "hash-object broken commit");
+            let broken_commit = String::from_utf8_lossy(&commit_out.stdout)
+                .trim()
+                .to_string();
+
+            for args in [
+                vec!["rev-list", "--objects", broken_commit.as_str()],
+                vec!["rev-list", broken_commit.as_str()],
+            ] {
+                let out = run_libra_command(&args, p);
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                assert_eq!(
+                    out.status.code(),
+                    Some(128),
+                    "expected exit 128 for {args:?} (born={is_born}, parent_kind={kind}), stderr:\n{stderr}"
+                );
+                assert!(
+                    stderr.contains("not a commit") && stderr.contains(bad_parent),
+                    "expected 'not a commit' with parent OID {bad_parent} for {args:?}, got:\n{stderr}"
+                );
+                assert!(
+                    !stderr.contains("unborn"),
+                    "must not misreport unborn HEAD for explicit broken commit:\n{stderr}"
+                );
+            }
+        }
+    }
 }

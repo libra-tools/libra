@@ -84,3 +84,10 @@ each other and with `--is-ancestor`; only `--octopus` composes with `--all`.
 Deferred (not yet exposed): nothing beyond the above. `merge`, `rebase`, `am` and `diff A...B` all
 compute through this shared LCA; only `log A...B` still has its own reachable-set
 implementation, and migrating it is a tracked follow-up.
+
+
+## Multi-Commit & Option Parity (Wave AC `CSR2-10`)
+
+- `-a` / `--all` and 3+-commit `merge-base <commit1> <commit2> <commit3>...` compute the best common ancestor(s) between `<commit1>` and the remaining tips.
+- `--is-ancestor` enforces exact 2-argument arity and Git exit codes (`0` ancestor, `1` not ancestor, `128` usage/missing commit).
+- Single-argument `--fork-point <ref>` defaults `<commit>` to `HEAD`.

@@ -45,6 +45,7 @@ flowchart TD
 - 2026-07-09（plan-20260708 P0-05）：源码核对确认旧 `switch --orphan` 会立即生成 `.librakeep` root commit，且 `checkout --orphan` 已从当前 CLI 参数消失；当前实现改为 unborn branch 语义：`HEAD` 指向尚未生成 ref 的 `refs/heads/<branch>`，index/worktree 保留，首个用户提交无 parent；同名分支和额外 start-point 均 fail-closed。回归守卫：`compat_switch_orphan_root`。
 - 2026-05-23 `28bb0785`（`test(reset+switch): pin traces locked-branch coverage (v0.17.746)`）：测试契约：pin traces locked-branch coverage (v0.17.746)；相关行为已有回归守卫，后续变更需要继续满足。
 - 历史结论：当前文档应以这些提交之后的代码、测试和兼容矩阵为准；更早的迁移式文档只保留为背景，不再作为事实来源。
+- 2026-12-08 Wave AH（`CSR2-01`/`CFP-17`）：解除稀疏守卫并接入 `.libra/info/sparse-checkout` cone/non-cone 物化。
 
 ## 当前状态
 
@@ -84,3 +85,17 @@ flowchart TD
 
 
 **`clone --separate-git-dir` 指针布局（2026-11-20，CL-28）：** `.libra` 为 `gitdir:` 指针文件时，`src/cli.rs::command_preflight` 在分发前以 `LBR-UNSUPPORTED-001` 默认拒绝本命令，因此不会写错目录；放行名单与逐变体判定见 `docs/development/commands/_compatibility.md` 的「指针布局：命令放行清单」。
+
+## CSR-11 / CSR-29 / CSR-14 / CSR-17 / CSR-18 / CSR-20 / CSR-30 / CSR-22（2026-12-04）
+
+- **2-way 切换预检与 `preserve_paths` 贯通（CSR-18 / CSR-20）**：`ensure_switch_clean_or_force_with_plan` 对 `HEAD != target` 的非 `--force` 切换运行 Git 2-way merge 预检，允许未受目标变更影响且无 D/F 碰撞的脏路径随 `preserve_paths` 保留、冲突或未跟踪覆盖以 `LBR-CONFLICT-002` 拒绝；`HEAD == target` 或 unborn 仍走既有 `ensure_clean_status_for_commit`；`--force` 经 `ensure_no_untracked_overwrite_for_force` 保留同名文件覆盖保护并放行 D/F 替换（如 `destdir/`）。
+- **`-f`/`--force` 符号链接安全与 D/F 替换（CSR-11 / CSR-29 / CSR-14 / CSR-30）**：`restore_to_commit_with_options` 把 `force` 与 `preserve_paths` 传入 `restore.rs`，逐组件检查前导符号链接（删除不跟随、写入仅 unlink 符号链接或挡路文件而不触碰外部目标），并在保留非空 submodule gitlink 保护的前提下支持替换含未跟踪文件的非空普通目录 `destdir/`。
+- **多远端 DWIM 歧义文案与共享入口（CSR-17 / CSR-19）**：`find_guess_target` 返回 `LBR-CONFLICT-002` 且文案包含 `'<branch>' matched multiple (<N>) remote tracking branches`（同时保留 `SwitchError::AmbiguousGuessRemote` 变体兼容既有单测）；`resolve_checkout_dwim_remote` 复用于 `checkout`。
+- **unborn `HEAD` 上的 `switch -C <branch>`（CSR-22）**：当 `HEAD` 尚无提交且未显式给 `<start-point>` 时，`switch -C <branch>` 校验分支名、检查重名/D/F 引用冲突与其它 worktree 占用，调用 `switch_head_to_unborn_branch` 将 unborn `HEAD` 指向 `refs/heads/<branch>` 并保留索引与工作树。
+
+- **Wave AC（2026-12-06，`CFP-05` / `CSR2-11`）**：远端 DWIM 歧义接入 `advice.checkoutAmbiguousRemoteBranchName`（输出 `hint:`）；同提交 `switch` / `-c` / `-C` / `--detach` 保留暂存与工作区本地修改。
+
+- **Wave AD（2026-12-06，`CSR2-13` / `#724`）**：支持自定义 `remote.<name>.fetch` DWIM refspec、`--track=direct|inherit`、`--no-track` 及 `branch.autoSetupMerge=inherit`。
+## Wave AF（2026-12-07，`CSR2-06` / `CSR2-07` / `CSR2-08`）
+
+- 复用 `filter_process.rs` 长驻过滤器协议与并行 checkout worker + `GIT_TRACE2_EVENT` `["git", "checkout--worker"]` 追踪。

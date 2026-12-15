@@ -212,6 +212,7 @@ pub struct ServerState {
     pub restore_acquire_count: u64,
     pub restore_range_headers: Vec<String>,
     pub oversized_page_bytes_written: usize,
+    pub stalled_chunk_prefix_flushed: u64,
     pub synthetic_cursor_seq: u64,
     pub next_repo_seq: u64,
     pub next_phys_seq: u64,
@@ -2738,16 +2739,19 @@ fn handle_get_restore<S: Write>(
                 data.len(),
                 uuid::Uuid::new_v4()
             );
-            let _ = stream.write_all(header.as_bytes());
-            if prefix_bytes > 0 {
-                let _ = stream.write_all(&data[..prefix_bytes]);
+            let write_ok = stream.write_all(header.as_bytes()).is_ok()
+                && (prefix_bytes == 0 || stream.write_all(&data[..prefix_bytes]).is_ok())
+                && stream.flush().is_ok();
+            if write_ok && let Ok(mut guard) = state.lock() {
+                guard.stalled_chunk_prefix_flushed += 1;
             }
-            let _ = stream.flush();
-            if delay_ms > 0 {
+            if write_ok && delay_ms > 0 {
                 thread::sleep(std::time::Duration::from_millis(delay_ms));
             }
-            let _ = stream.write_all(&data[prefix_bytes..]);
-            let _ = stream.flush();
+            if write_ok {
+                let _ = stream.write_all(&data[prefix_bytes..]);
+                let _ = stream.flush();
+            }
             false
         }
     }

@@ -464,8 +464,18 @@ pub async fn execute_safe(args: ConfigArgs, output: &OutputConfig) -> CliResult<
 
 /// The exact diagnostic variant, including flag combinations that will be
 /// refused. Refusal must not run a migration or auto-upgrade before validation.
+///
+/// When a legacy action/type flag (e.g. `--get`, `--list`, `--bool`) precedes
+/// `doctor --global-schema`, clap's `trailing_var_arg` `operands` captures
+/// `["doctor", "--global-schema"]` instead of parsing `ConfigCommand::Doctor`.
+/// Because bare `"doctor"` is never a valid dotted config key, recognize that
+/// spelling here so `validate_schema_doctor_args` rejects it with `LBR-CLI-002`
+/// before repository discovery or global DB creation.
 pub fn is_schema_doctor_request(args: &ConfigArgs) -> bool {
     matches!(args.command, Some(ConfigCommand::Doctor { .. }))
+        || (args.command.is_none()
+            && args.operands.first().map(String::as_str) == Some("doctor")
+            && args.operands.iter().any(|op| op == "--global-schema"))
 }
 
 pub fn is_schema_repair_request(args: &ConfigArgs) -> bool {
@@ -790,6 +800,58 @@ fn refuse_local_core_objectformat_key(
 ) -> CliResult<()> {
     if scope == ConfigScope::Local && is_core_objectformat_key(key) {
         return Err(core_objectformat_mutation_error(operation));
+    }
+    Ok(())
+}
+
+fn is_extensions_two_part_key(key: &str, expected_var: &str) -> bool {
+    let key = key.trim();
+    let Some((section, variable)) = key.split_once('.') else {
+        return false;
+    };
+    if variable.contains('.') {
+        return false;
+    }
+    section.eq_ignore_ascii_case("extensions") && variable.eq_ignore_ascii_case(expected_var)
+}
+
+/// Write-time validation for `extensions.objectformat` and `extensions.refstorage`
+/// (GIC-16 / #948). Keeps `Commands::Config` exempted from whole-repo v0+v1-extension
+/// preflight so `config core.repositoryformatversion 0` still succeeds while rejecting
+/// invalid extension values fail-closed before mutating the config store.
+async fn validate_extension_write(scope: ConfigScope, key: &str, value: &str) -> CliResult<()> {
+    if is_extensions_two_part_key(key, "objectformat") {
+        let parsed = crate::internal::object_format::parse_config_value(value).map_err(|_| {
+            CliError::fatal(format!(
+                "invalid value for 'extensions.objectformat': '{value}'"
+            ))
+            .with_stable_code(StableErrorCode::RepoCorrupt)
+        })?;
+        if scope == ConfigScope::Local
+            && let Ok(Some(stored)) =
+                ScopedConfig::get(ConfigScope::Local, "core.objectformat").await
+        {
+            let expected = crate::internal::object_format::as_str(parsed);
+            if !stored.value.eq_ignore_ascii_case(expected) {
+                return Err(CliError::fatal(format!(
+                    "extensions.objectformat '{value}' does not match core.objectformat '{}'",
+                    stored.value
+                ))
+                .with_stable_code(StableErrorCode::RepoCorrupt));
+            }
+        }
+        return Ok(());
+    }
+    if is_extensions_two_part_key(key, "refstorage") {
+        match value {
+            "files" | "reftable" => return Ok(()),
+            _ => {
+                return Err(CliError::fatal(format!(
+                    "invalid value for 'extensions.refstorage': '{value}'"
+                ))
+                .with_stable_code(StableErrorCode::RepoCorrupt));
+            }
+        }
     }
     Ok(())
 }
@@ -2393,6 +2455,10 @@ async fn handle_set(
         None => resolved_value,
     };
 
+    // GIC-16 (#948): reject invalid `extensions.objectformat` /
+    // `extensions.refstorage` writes fail-closed before touching the store.
+    validate_extension_write(scope, key, &resolved_value).await?;
+
     // A protected-input assignment has now resolved a value; perform the same
     // multi-value/scope checks before accessing the vault. Ordinary bare reads
     // returned above and never enter this assignment path.
@@ -2667,6 +2733,33 @@ async fn render_get_value(
     Ok(decrypted)
 }
 
+async fn entry_matches_value_pattern_origin(
+    entry: &ConfigKvEntry,
+    origin: &ResolvedGetOrigin,
+    matcher: &ValueMatcher,
+    use_cascade: bool,
+) -> CliResult<bool> {
+    match origin {
+        ResolvedGetOrigin::Scope(scope) => {
+            entry_matches_value_pattern(entry, *scope, matcher, use_cascade).await
+        }
+        ResolvedGetOrigin::Command(_) => {
+            let value = if entry.is_valueless() {
+                ""
+            } else {
+                entry.value.as_str()
+            };
+            Ok(matcher.matches(value))
+        }
+    }
+}
+
+fn cli_include_read_error(err: anyhow::Error) -> CliError {
+    let raw = format!("{err:#}");
+    let body = raw.strip_prefix("fatal: ").unwrap_or(&raw).to_string();
+    CliError::fatal(body).with_stable_code(StableErrorCode::RepoCorrupt)
+}
+
 /// Match a value-pattern against an entry. Encrypted values match by their
 /// plaintext even though normal rendering keeps them redacted.
 async fn entry_matches_value_pattern(
@@ -2677,6 +2770,8 @@ async fn entry_matches_value_pattern(
 ) -> CliResult<bool> {
     let value = if entry.encrypted {
         render_get_value(entry, true, scope, use_cascade).await?
+    } else if entry.is_valueless() {
+        String::new()
     } else {
         entry.value.clone()
     };
@@ -2747,14 +2842,34 @@ fn parse_value_type_name(name: &str) -> CliResult<ConfigValueType> {
 /// Canonicalize a stored value to the requested type when reading, mirroring
 /// `git config --type`. Errors on values that are not valid for the type.
 fn canonicalize_typed_value(value: &str, ty: ConfigValueType) -> CliResult<String> {
+    if crate::internal::config::is_valueless_config_raw(value) {
+        return match ty {
+            ConfigValueType::Bool | ConfigValueType::BoolOrStr | ConfigValueType::BoolOrInt => {
+                Ok("true".to_string())
+            }
+            ConfigValueType::Int => Err(CliError::command_usage(
+                "error: cannot convert missing value to int",
+            )
+            .with_stable_code(StableErrorCode::CliInvalidArguments)),
+            ConfigValueType::Path => Err(CliError::command_usage(
+                "error: missing value for path config",
+            )
+            .with_stable_code(StableErrorCode::CliInvalidArguments)),
+            ConfigValueType::Color => Err(CliError::fatal("error: missing value for color config")
+                .with_stable_code(StableErrorCode::CliInvalidArguments)),
+            ConfigValueType::ExpiryDate => Err(CliError::fatal(
+                "error: missing value for expiry-date config",
+            )
+            .with_stable_code(StableErrorCode::CliInvalidArguments)),
+        };
+    }
     match ty {
         ConfigValueType::Bool => {
             // git `git_parse_maybe_bool_text`: true/yes/on/1 → true; an explicit
             // empty value and false/no/off/0 → false (`if (!*value) return 0`).
-            // Only a *valueless* key (NULL) is true, but Libra always stores an
-            // explicit string, so empty → false. The comparison is on the raw
-            // value (no trimming), so a padded " true " is not a valid bool →
-            // error, matching Git.
+            // Valueless keys (implicit NULL) are handled above as true. The
+            // comparison is on the raw value (no trimming), so a padded " true "
+            // is not a valid bool → error, matching Git.
             match value.to_ascii_lowercase().as_str() {
                 "true" | "yes" | "on" | "1" => Ok("true".to_string()),
                 "false" | "no" | "off" | "0" | "" => Ok("false".to_string()),
@@ -2859,7 +2974,13 @@ fn canonicalize_typed_value_for_store(value: &str, ty: ConfigValueType) -> CliRe
 fn apply_value_type(value: String, ty: Option<ConfigValueType>) -> CliResult<String> {
     match ty {
         Some(t) => canonicalize_typed_value(&value, t),
-        None => Ok(value),
+        None => {
+            if crate::internal::config::is_valueless_config_raw(&value) {
+                Ok(String::new())
+            } else {
+                Ok(value)
+            }
+        }
     }
 }
 
@@ -3068,8 +3189,8 @@ async fn handle_get(
         let matches_upgrade_channel = key_regex.is_match(UPGRADE_CHANNEL_KEY);
         // Regex search across all keys. The third tuple element carries an
         // optional file origin override for projected `upgrade.channel` entries
-        // backed by `{LIBRA_HOME}/upgrade/settings.json`.
-        let mut entries: Vec<(ConfigKvEntry, ConfigScope, Option<PathBuf>)> = if use_cascade {
+        // backed by `{LIBRA_HOME}/upgrade/settings.json` or included config files.
+        let mut entries: Vec<(ConfigKvEntry, ResolvedGetOrigin, Option<PathBuf>)> = if use_cascade {
             let mut all_entries = Vec::new();
             for s in ConfigScope::SYSTEM_TO_LOCAL_ORDER {
                 let has_db = if s != ConfigScope::Local {
@@ -3094,26 +3215,46 @@ async fn handle_get(
                         if is_upgrade_namespace_key(&e.key) {
                             continue;
                         }
-                        all_entries.push((e, s, None));
+                        all_entries.push((e, ResolvedGetOrigin::Scope(s), None));
                     }
                 }
                 if s == ConfigScope::Global
                     && matches_upgrade_channel
                     && let Some(projected) = upgrade_channel_regexp_entry()?
                 {
-                    all_entries.push(projected);
+                    all_entries.push((
+                        projected.0,
+                        ResolvedGetOrigin::Scope(projected.1),
+                        projected.2,
+                    ));
+                }
+            }
+            let cli_entries = crate::internal::config::current_cli_config_entries_expanded(
+                crate::internal::config::LocalIdentityTarget::CurrentRepo,
+            )
+            .await
+            .map_err(cli_include_read_error)?;
+            for cli_entry in cli_entries {
+                let canonical = cli_entry.identity.canonical_key();
+                if key_regex.is_match(&canonical) || key_regex.is_match(&cli_entry.raw_key) {
+                    let origin_file = cli_entry.origin_file.clone();
+                    all_entries.push((
+                        cli_entry.to_config_kv_entry(),
+                        ResolvedGetOrigin::Command(origin_file.clone()),
+                        origin_file,
+                    ));
                 }
             }
             all_entries
         } else {
             let mut explicit_not_found: Option<String> = None;
-            let mut explicit_entries: Vec<(ConfigKvEntry, ConfigScope, Option<PathBuf>)> =
+            let mut explicit_entries: Vec<(ConfigKvEntry, ResolvedGetOrigin, Option<PathBuf>)> =
                 match ScopedConfig::get_regexp(scope, key).await {
                     Ok(entries) => entries
                         .into_iter()
                         // Reserved namespace: suppress stale DB `upgrade.*` rows.
                         .filter(|e| !is_upgrade_namespace_key(&e.key))
-                        .map(|e| (e, scope, None))
+                        .map(|e| (e, ResolvedGetOrigin::Scope(scope), None))
                         .collect(),
                     Err(err)
                         if scope == ConfigScope::Global
@@ -3139,7 +3280,11 @@ async fn handle_get(
                 };
             if scope == ConfigScope::Global && matches_upgrade_channel {
                 if let Some(projected) = upgrade_channel_regexp_entry()? {
-                    explicit_entries.push(projected);
+                    explicit_entries.push((
+                        projected.0,
+                        ResolvedGetOrigin::Scope(projected.1),
+                        projected.2,
+                    ));
                 } else if let Some(err) = explicit_not_found {
                     return handle_explicit_read_error(
                         err,
@@ -3163,9 +3308,10 @@ async fn handle_get(
         };
         if let Some(matcher) = &value_matcher {
             let mut filtered = Vec::with_capacity(entries.len());
-            for (entry, scope, custom_origin) in entries {
-                if entry_matches_value_pattern(&entry, scope, matcher, use_cascade).await? {
-                    filtered.push((entry, scope, custom_origin));
+            for (entry, origin, custom_origin) in entries {
+                if entry_matches_value_pattern_origin(&entry, &origin, matcher, use_cascade).await?
+                {
+                    filtered.push((entry, origin, custom_origin));
                 }
             }
             entries = filtered;
@@ -3190,12 +3336,13 @@ async fn handle_get(
 
         // Build display values with decryption support
         let mut display_entries = Vec::new();
-        for (e, s, custom_origin) in &entries {
-            let val = apply_value_type(
-                render_get_value(e, reveal, *s, use_cascade).await?,
-                value_type,
-            )?;
-            display_entries.push((e, s, custom_origin.as_deref(), val));
+        for (e, origin, custom_origin) in &entries {
+            let raw = match origin {
+                ResolvedGetOrigin::Command(_) => e.value.clone(),
+                ResolvedGetOrigin::Scope(s) => render_get_value(e, reveal, *s, use_cascade).await?,
+            };
+            let val = apply_value_type(raw, value_type)?;
+            display_entries.push((e, origin, custom_origin.as_deref(), val));
         }
 
         if output.is_json() {
@@ -3205,18 +3352,24 @@ async fn handle_get(
                     "action": "get-regexp",
                     "pattern": key,
                     "scope": if use_cascade { "all" } else { scope_name(scope) },
-                    "entries": display_entries.iter().map(|(e, s, custom_origin, val)| {
-                        let fallback_origin = if custom_origin.is_none() {
-                            scope_origin_path(**s)
-                        } else {
-                            None
+                    "entries": display_entries.iter().map(|(e, origin, custom_origin, val)| {
+                        let origin_label = match origin {
+                            ResolvedGetOrigin::Scope(s) => {
+                                let fallback_origin = if custom_origin.is_none() {
+                                    scope_origin_path(*s)
+                                } else {
+                                    None
+                                };
+                                let origin_path = (*custom_origin).or(fallback_origin.as_deref());
+                                read_record_prefix_with_path(*s, origin_path, true, false, false)
+                            }
+                            ResolvedGetOrigin::Command(_) => origin.origin_label(),
                         };
-                        let origin_path = (*custom_origin).or(fallback_origin.as_deref());
                         serde_json::json!({
                             "key": e.key,
                             "value": val,
-                            "scope": scope_name(**s),
-                            "origin": read_record_prefix_with_path(**s, origin_path, true, false, false),
+                            "scope": origin.scope_label(),
+                            "origin": origin_label,
                             "encrypted": e.encrypted,
                         })
                     }).collect::<Vec<_>>(),
@@ -3224,27 +3377,33 @@ async fn handle_get(
                 output,
             )?;
         } else if !output.quiet {
-            for (e, s, custom_origin, val) in &display_entries {
-                let fallback_origin = if custom_origin.is_none() {
-                    scope_origin_path(**s)
-                } else {
-                    None
+            for (e, origin, custom_origin, val) in &display_entries {
+                let prefix = match origin {
+                    ResolvedGetOrigin::Scope(s) => {
+                        let fallback_origin = if custom_origin.is_none() {
+                            scope_origin_path(*s)
+                        } else {
+                            None
+                        };
+                        let origin_path = (*custom_origin).or(fallback_origin.as_deref());
+                        read_record_prefix_with_path(*s, origin_path, show_origin, show_scope, null)
+                    }
+                    ResolvedGetOrigin::Command(_) => {
+                        origin.record_prefix(show_origin, show_scope, null)
+                    }
                 };
-                let origin_path = (*custom_origin).or(fallback_origin.as_deref());
-                let prefix =
-                    read_record_prefix_with_path(**s, origin_path, show_origin, show_scope, null);
                 if null {
                     // `git config -z --get-regexp`: [prefix\0]key\nvalue\0.
-                    // If name_only: [prefix\0]key\0
+                    // If name_only or valueless without --type: [prefix\0]key\0
                     if !prefix.is_empty() {
                         print!("{prefix}\0");
                     }
-                    if name_only {
+                    if name_only || (e.is_valueless() && value_type.is_none()) {
                         print!("{}\0", e.key);
                     } else {
                         print!("{}\n{val}\0", e.key);
                     }
-                } else if name_only {
+                } else if name_only || (e.is_valueless() && value_type.is_none()) {
                     if !prefix.is_empty() {
                         println!("{prefix}\t{}", e.key);
                     } else {
@@ -3262,11 +3421,31 @@ async fn handle_get(
 
     if all {
         // Get all values for a specific key
-        let entries: Vec<(ConfigKvEntry, ConfigScope)> = if use_cascade {
-            get_all_cascaded(key).await.map_err(config_read_cli_error)?
+        let entries: Vec<(ConfigKvEntry, ResolvedGetOrigin)> = if use_cascade {
+            let mut cascaded: Vec<(ConfigKvEntry, ResolvedGetOrigin)> = get_all_cascaded(key)
+                .await
+                .map_err(config_read_cli_error)?
+                .into_iter()
+                .map(|(e, s)| (e, ResolvedGetOrigin::Scope(s)))
+                .collect();
+            let cli_entries = crate::internal::config::current_cli_config_entries_expanded(
+                crate::internal::config::LocalIdentityTarget::CurrentRepo,
+            )
+            .await
+            .map_err(cli_include_read_error)?;
+            for cli_entry in cli_entries {
+                if cli_entry.identity.matches_key(key) {
+                    let origin = ResolvedGetOrigin::Command(cli_entry.origin_file.clone());
+                    cascaded.push((cli_entry.to_config_kv_entry(), origin));
+                }
+            }
+            cascaded
         } else {
             match ScopedConfig::get_all(scope, key).await {
-                Ok(entries) => entries.into_iter().map(|e| (e, scope)).collect(),
+                Ok(entries) => entries
+                    .into_iter()
+                    .map(|e| (e, ResolvedGetOrigin::Scope(scope)))
+                    .collect(),
                 Err(err) => {
                     return handle_explicit_read_error(
                         err,
@@ -3287,12 +3466,14 @@ async fn handle_get(
             Some(pattern) => Some(compile_value_matcher(pattern, fixed_value)?),
             None => None,
         };
-        let entries: Vec<(ConfigKvEntry, ConfigScope)> = match &value_matcher {
+        let entries: Vec<(ConfigKvEntry, ResolvedGetOrigin)> = match &value_matcher {
             Some(matcher) => {
                 let mut filtered = Vec::with_capacity(entries.len());
-                for (entry, scope) in entries {
-                    if entry_matches_value_pattern(&entry, scope, matcher, use_cascade).await? {
-                        filtered.push((entry, scope));
+                for (entry, origin) in entries {
+                    if entry_matches_value_pattern_origin(&entry, &origin, matcher, use_cascade)
+                        .await?
+                    {
+                        filtered.push((entry, origin));
                     }
                 }
                 filtered
@@ -3322,12 +3503,13 @@ async fn handle_get(
 
         // Build display values with decryption support
         let mut display_entries = Vec::new();
-        for (e, s) in &entries {
-            let val = apply_value_type(
-                render_get_value(e, reveal, *s, use_cascade).await?,
-                value_type,
-            )?;
-            display_entries.push((e, s, val));
+        for (e, origin) in &entries {
+            let raw = match origin {
+                ResolvedGetOrigin::Command(_) => e.value.clone(),
+                ResolvedGetOrigin::Scope(s) => render_get_value(e, reveal, *s, use_cascade).await?,
+            };
+            let val = apply_value_type(raw, value_type)?;
+            display_entries.push((e, origin, val));
         }
 
         if output.is_json() {
@@ -3336,10 +3518,10 @@ async fn handle_get(
                 &serde_json::json!({
                     "action": "get-all",
                     "key": key,
-                    "entries": display_entries.iter().map(|(e, s, val)| serde_json::json!({
+                    "entries": display_entries.iter().map(|(e, origin, val)| serde_json::json!({
                         "value": val,
-                        "origin": read_record_prefix(**s, true, false, false),
-                        "scope": scope_name(**s),
+                        "origin": origin.origin_label(),
+                        "scope": origin.scope_label(),
                         "encrypted": e.encrypted,
                     })).collect::<Vec<_>>(),
                     "default_applied": false,
@@ -3347,8 +3529,8 @@ async fn handle_get(
                 output,
             )?;
         } else if !output.quiet {
-            for (_e, s, val) in &display_entries {
-                let prefix = read_record_prefix(**s, show_origin, show_scope, null);
+            for (_e, origin, val) in &display_entries {
+                let prefix = origin.record_prefix(show_origin, show_scope, null);
                 if null {
                     if !prefix.is_empty() {
                         print!("{prefix}\0");
@@ -3367,11 +3549,31 @@ async fn handle_get(
         let entry: Option<(ConfigKvEntry, ResolvedGetOrigin)> = if let Some(pattern) = value_pattern
         {
             let matcher = compile_value_matcher(pattern, fixed_value)?;
-            let candidates: Vec<(ConfigKvEntry, ConfigScope)> = if use_cascade {
-                get_all_cascaded(key).await.map_err(config_read_cli_error)?
+            let candidates: Vec<(ConfigKvEntry, ResolvedGetOrigin)> = if use_cascade {
+                let mut all_cands: Vec<(ConfigKvEntry, ResolvedGetOrigin)> = get_all_cascaded(key)
+                    .await
+                    .map_err(config_read_cli_error)?
+                    .into_iter()
+                    .map(|(e, s)| (e, ResolvedGetOrigin::Scope(s)))
+                    .collect();
+                let cli_entries = crate::internal::config::current_cli_config_entries_expanded(
+                    crate::internal::config::LocalIdentityTarget::CurrentRepo,
+                )
+                .await
+                .map_err(cli_include_read_error)?;
+                for cli_entry in cli_entries {
+                    if cli_entry.identity.matches_key(key) {
+                        let origin = ResolvedGetOrigin::Command(cli_entry.origin_file.clone());
+                        all_cands.push((cli_entry.to_config_kv_entry(), origin));
+                    }
+                }
+                all_cands
             } else {
                 match ScopedConfig::get_all(scope, key).await {
-                    Ok(entries) => entries.into_iter().map(|e| (e, scope)).collect(),
+                    Ok(entries) => entries
+                        .into_iter()
+                        .map(|e| (e, ResolvedGetOrigin::Scope(scope)))
+                        .collect(),
                     Err(err) => {
                         return handle_explicit_read_error(
                             err,
@@ -3388,25 +3590,29 @@ async fn handle_get(
                 }
             };
             let mut selected = None;
-            for (entry, entry_scope) in candidates.into_iter().rev() {
-                if entry_matches_value_pattern(&entry, entry_scope, &matcher, use_cascade).await? {
-                    selected = Some((entry, ResolvedGetOrigin::Scope(entry_scope)));
+            for (entry, entry_origin) in candidates.into_iter().rev() {
+                if entry_matches_value_pattern_origin(&entry, &entry_origin, &matcher, use_cascade)
+                    .await?
+                {
+                    selected = Some((entry, entry_origin));
                     break;
                 }
             }
             selected
         } else if use_cascade {
-            if let Some(override_entry) =
-                crate::internal::config::current_cli_config_override_last(key)
+            let cli_entries = crate::internal::config::current_cli_config_entries_expanded(
+                crate::internal::config::LocalIdentityTarget::CurrentRepo,
+            )
+            .await
+            .map_err(cli_include_read_error)?;
+            if let Some(override_entry) = cli_entries
+                .into_iter()
+                .rev()
+                .find(|entry| entry.identity.matches_key(key))
             {
-                Some((
-                    ConfigKvEntry {
-                        key: override_entry.identity.canonical_key(),
-                        value: override_entry.value,
-                        encrypted: false,
-                    },
-                    ResolvedGetOrigin::Command,
-                ))
+                let origin = ResolvedGetOrigin::Command(override_entry.origin_file.clone());
+                let kv_entry = override_entry.to_config_kv_entry();
+                Some((kv_entry, origin))
             } else {
                 get_cascaded(key)
                     .await
@@ -3434,10 +3640,10 @@ async fn handle_get(
 
         let (display_value, origin) = match entry {
             Some((ref e, origin)) => {
-                let raw = match origin {
-                    ResolvedGetOrigin::Command => e.value.clone(),
+                let raw = match &origin {
+                    ResolvedGetOrigin::Command(_) => e.value.clone(),
                     ResolvedGetOrigin::Scope(s) => {
-                        render_get_value(e, reveal, s, use_cascade).await?
+                        render_get_value(e, reveal, *s, use_cascade).await?
                     }
                 };
                 let val = apply_value_type(raw, value_type)?;
@@ -3989,7 +4195,14 @@ async fn serve_config_file(
             .collect()
     };
     if let Some(re) = &value_re {
-        matches.retain(|(_, v)| re.is_match(v));
+        matches.retain(|(_, v)| {
+            let effective = if crate::internal::config::is_valueless_config_raw(v) {
+                ""
+            } else {
+                v.as_str()
+            };
+            re.is_match(effective)
+        });
     }
 
     if matches.is_empty() {
@@ -4022,10 +4235,14 @@ async fn serve_config_file(
             .with_exit_code(1));
     }
 
-    let mut typed_matches = Vec::with_capacity(matches.len());
+    let mut typed_matches: Vec<(String, Option<String>)> = Vec::with_capacity(matches.len());
     for (k, v) in matches {
-        let v = apply_value_type(v, value_type)?;
-        typed_matches.push((k, v));
+        if value_type.is_none() && crate::internal::config::is_valueless_config_raw(&v) {
+            typed_matches.push((k, None));
+        } else {
+            let v = apply_value_type(v, value_type)?;
+            typed_matches.push((k, Some(v)));
+        }
     }
     let matches = typed_matches;
 
@@ -4053,78 +4270,88 @@ async fn serve_config_file(
     if list {
         for (k, v) in &matches {
             if null {
-                if name_only {
+                if name_only || v.is_none() {
                     if prefix.is_empty() {
                         print!("{k}\0");
                     } else {
                         print!("{prefix}\0{k}\0");
                     }
-                } else if prefix.is_empty() {
-                    print!("{k}\n{v}\0");
-                } else {
-                    print!("{prefix}\0{k}\n{v}\0");
+                } else if let Some(val) = v {
+                    if prefix.is_empty() {
+                        print!("{k}\n{val}\0");
+                    } else {
+                        print!("{prefix}\0{k}\n{val}\0");
+                    }
                 }
-            } else if name_only {
+            } else if name_only || v.is_none() {
                 if prefix.is_empty() {
                     println!("{k}");
                 } else {
                     println!("{prefix}\t{k}");
                 }
-            } else if prefix.is_empty() {
-                println!("{k}={v}");
-            } else {
-                println!("{prefix}\t{k}={v}");
+            } else if let Some(val) = v {
+                if prefix.is_empty() {
+                    println!("{k}={val}");
+                } else {
+                    println!("{prefix}\t{k}={val}");
+                }
             }
         }
     } else if regexp {
         for (k, v) in &matches {
             if null {
-                if name_only {
+                if name_only || v.is_none() {
                     if prefix.is_empty() {
                         print!("{k}\0");
                     } else {
                         print!("{prefix}\0{k}\0");
                     }
-                } else if prefix.is_empty() {
-                    print!("{k}\n{v}\0");
-                } else {
-                    print!("{prefix}\0{k}\n{v}\0");
+                } else if let Some(val) = v {
+                    if prefix.is_empty() {
+                        print!("{k}\n{val}\0");
+                    } else {
+                        print!("{prefix}\0{k}\n{val}\0");
+                    }
                 }
-            } else if name_only {
+            } else if name_only || v.is_none() {
                 if prefix.is_empty() {
                     println!("{k}");
                 } else {
                     println!("{prefix}\t{k}");
                 }
-            } else if prefix.is_empty() {
-                println!("{k} {v}");
-            } else {
-                println!("{prefix}\t{k} {v}");
+            } else if let Some(val) = v {
+                if prefix.is_empty() {
+                    println!("{k} {val}");
+                } else {
+                    println!("{prefix}\t{k} {val}");
+                }
             }
         }
     } else if all {
         for (_, v) in &matches {
+            let val = v.as_deref().unwrap_or("");
             if null {
                 if !prefix.is_empty() {
                     print!("{prefix}\0");
                 }
-                print!("{v}\0");
+                print!("{val}\0");
             } else if prefix.is_empty() {
-                println!("{v}");
+                println!("{val}");
             } else {
-                println!("{prefix}\t{v}");
+                println!("{prefix}\t{val}");
             }
         }
     } else if let Some((_, value)) = matches.last() {
+        let val = value.as_deref().unwrap_or("");
         if null {
             if !prefix.is_empty() {
                 print!("{prefix}\0");
             }
-            print!("{value}\0");
+            print!("{val}\0");
         } else if prefix.is_empty() {
-            println!("{value}");
+            println!("{val}");
         } else {
-            println!("{prefix}\t{value}");
+            println!("{prefix}\t{val}");
         }
     }
     Ok(())
@@ -4180,16 +4407,16 @@ fn parse_git_config_text(text: &str) -> Vec<(String, String)> {
             continue;
         }
         let (name, value) = match line.split_once('=') {
-            Some((name, value)) => (name.trim(), value.trim()),
-            None => (line, "true"),
+            Some((name, value)) => (name.trim(), unquote_ini_value(value)),
+            None => (
+                line,
+                crate::internal::config::VALUELESS_CONFIG_SENTINEL.to_string(),
+            ),
         };
         if name.is_empty() {
             continue;
         }
-        entries.push((
-            format!("{}.{}", section, name.to_ascii_lowercase()),
-            unquote_ini_value(value),
-        ));
+        entries.push((format!("{}.{}", section, name.to_ascii_lowercase()), value));
     }
     entries
 }
@@ -4655,6 +4882,8 @@ async fn handle_list(
                         None
                     } else if let Some(v) = typed_value {
                         Some(v)
+                    } else if e.is_valueless() {
+                        None
                     } else if e.encrypted {
                         Some("<REDACTED>".to_string())
                     } else {
@@ -4682,6 +4911,52 @@ async fn handle_list(
                 .with_stable_code(StableErrorCode::IoReadFailed));
             }
             entries.extend(upgrade_entries);
+        }
+    }
+
+    // DEFER-CFG-02 (#557): append active root `-c` overrides (and any included
+    // entries from `-c include.path` / `-c includeIf.*.path`) when listing in
+    // cascaded mode (never when an explicit `--local`/`--global`/`--system`
+    // scope was requested, matching Git).
+    if use_cascade {
+        let cli_entries = crate::internal::config::current_cli_config_entries_expanded(
+            crate::internal::config::LocalIdentityTarget::CurrentRepo,
+        )
+        .await
+        .map_err(cli_include_read_error)?;
+        for cli_entry in cli_entries {
+            let kv = cli_entry.to_config_kv_entry();
+            let typed_value = match value_type {
+                Some(ty) => match canonicalize_typed_value(&kv.value, ty) {
+                    Ok(v) => Some(v),
+                    Err(_) => continue,
+                },
+                None => None,
+            };
+            let origin = if show_origin {
+                Some(match &cli_entry.origin_file {
+                    Some(path) => format!("file:{}", quote_origin_path(path)),
+                    None => "command line:".to_string(),
+                })
+            } else {
+                None
+            };
+            let is_valueless = kv.is_valueless();
+            entries.push(ConfigListEntry {
+                key: kv.key,
+                value: if name_only {
+                    None
+                } else if let Some(v) = typed_value {
+                    Some(v)
+                } else if is_valueless {
+                    None
+                } else {
+                    Some(kv.value)
+                },
+                scope: Some("command".to_string()),
+                origin,
+                encrypted: Some(false),
+            });
         }
     }
 
@@ -5275,6 +5550,10 @@ async fn handle_import(scope: ConfigScope, output: &OutputConfig) -> CliResult<(
     let summary = import_git_config(scope).await.map_err(|e| {
         if e.contains("core.objectformat cannot be changed") {
             core_objectformat_mutation_error("config import")
+        } else if e.starts_with("fatal: invalid value for 'extensions.")
+            || e.starts_with("fatal: extensions.objectformat ")
+        {
+            CliError::from_legacy_string(e).with_stable_code(StableErrorCode::RepoCorrupt)
         } else if let Some(err) = map_scoped_set_guard_error(&e, scope_name(scope), None) {
             // The shared writer guard refused to replace an existing encrypted
             // ordinary value with plaintext (or could not roll that refusal
@@ -5502,6 +5781,9 @@ async fn apply_edited_config(
             .or_default()
             .push(entry.value.clone());
         old_encrypted.insert(entry.key.clone(), entry.encrypted);
+    }
+    for (key, value) in edited {
+        validate_extension_write(scope, key, value).await?;
     }
     let mut new_values: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for (key, value) in edited {
@@ -5904,14 +6186,41 @@ fn unix_timestamp_secs() -> String {
         .unwrap_or_default()
 }
 
-async fn resolve_gpg_program(scope: ConfigScope) -> String {
-    ScopedConfig::get(scope, "gpg.program")
-        .await
-        .ok()
-        .flatten()
-        .map(|e| e.value)
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| "gpg".to_string())
+/// Resolve `gpg.program` via strict `-c` → local → global → system cascade
+/// (`CS-03f`).
+///
+/// - Returns `Ok(None)` when unset (or blank) across all scopes.
+/// - Propagates config read/decryption errors instead of silently falling back
+///   to `"gpg"`.
+/// - Expands a leading `~/` against `$HOME`; bare program names without path
+///   separators are returned verbatim so process execution searches `$PATH`.
+pub(crate) async fn resolve_gpg_program() -> anyhow::Result<Option<String>> {
+    let raw = crate::internal::config::read_cascaded_config_value_strict(
+        crate::internal::config::LocalIdentityTarget::CurrentRepo,
+        "gpg.program",
+    )
+    .await?;
+    let Some(value) = raw else {
+        return Ok(None);
+    };
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(expand_home_tilde(trimmed)))
+}
+
+/// Expand a leading `~/` against `$HOME` (if set and non-empty), leaving bare
+/// names and other paths untouched.
+pub(crate) fn expand_home_tilde(value: &str) -> String {
+    if let Some(rest) = value.strip_prefix("~/")
+        && let Ok(home) = std::env::var("HOME")
+        && !home.is_empty()
+    {
+        let home = home.trim_end_matches('/');
+        return format!("{home}/{rest}");
+    }
+    value.to_string()
 }
 
 fn resolve_gnupghome() -> CliResult<Option<std::path::PathBuf>> {
@@ -5999,7 +6308,10 @@ fn acquire_passphrase(
 
 async fn handle_import_gpg_key_list(scope: ConfigScope, output: &OutputConfig) -> CliResult<()> {
     reject_non_local_scope(scope, "import-gpg-key")?;
-    let gpg_program = resolve_gpg_program(scope).await;
+    let gpg_program = resolve_gpg_program()
+        .await
+        .map_err(|e| gpg_io_error(format!("failed to read gpg.program configuration: {e}")))?
+        .unwrap_or_else(|| "gpg".to_string());
     let gnupghome = resolve_gnupghome()?;
     let (version, candidates) = discover_gpg_secret_keys(&gpg_program, gnupghome.as_deref())
         .await
@@ -6064,7 +6376,12 @@ async fn handle_import_gpg_key(
             ))
         })?,
         None => {
-            let gpg_program = resolve_gpg_program(scope).await;
+            let gpg_program = resolve_gpg_program()
+                .await
+                .map_err(|e| {
+                    gpg_io_error(format!("failed to read gpg.program configuration: {e}"))
+                })?
+                .unwrap_or_else(|| "gpg".to_string());
             let gnupghome = resolve_gnupghome()?;
             let (version, candidates) = discover_gpg_secret_keys(&gpg_program, gnupghome.as_deref())
                 .await
@@ -6437,6 +6754,13 @@ async fn import_git_config(scope: ConfigScope) -> Result<ConfigImportSummary, St
         );
     }
 
+    // GIC-16 (#948): validate extension writes before mutating the store.
+    for (key, value) in &all_entries {
+        if let Err(err) = validate_extension_write(scope, key, value).await {
+            return Err(format!("fatal: {}", err.message()));
+        }
+    }
+
     // Process entries
     for (key, value) in &all_entries {
         if is_known_multi_value_key(key) {
@@ -6624,37 +6948,44 @@ fn should_skip_config_scope_read_error(scope: ConfigScope, error: &str) -> bool 
 // Output helpers
 // ─────────────────────────────────────────────────────────────────────────────
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum ResolvedGetOrigin {
-    Command,
+    Command(Option<PathBuf>),
     Scope(ConfigScope),
 }
 
 impl ResolvedGetOrigin {
-    fn scope_label(self) -> &'static str {
+    fn scope_label(&self) -> &'static str {
         match self {
-            Self::Command => "command",
-            Self::Scope(scope) => scope_name(scope),
+            Self::Command(_) => "command",
+            Self::Scope(scope) => scope_name(*scope),
         }
     }
 
-    fn origin_label(self) -> String {
+    fn origin_label(&self) -> String {
         match self {
-            Self::Command => "command line:".to_string(),
-            Self::Scope(scope) => read_record_prefix(scope, true, false, false),
+            Self::Command(Some(path)) => format!("file:{}", quote_origin_path(path)),
+            Self::Command(None) => "command line:".to_string(),
+            Self::Scope(scope) => read_record_prefix(*scope, true, false, false),
         }
     }
 
-    fn record_prefix(self, show_origin: bool, show_scope: bool, null: bool) -> String {
+    fn record_prefix(&self, show_origin: bool, show_scope: bool, null: bool) -> String {
         match self {
-            Self::Command => format_scope_origin_prefix(
-                Some("command"),
-                Some("command line:"),
-                show_scope,
-                show_origin,
-                null,
-            ),
-            Self::Scope(scope) => read_record_prefix(scope, show_origin, show_scope, null),
+            Self::Command(origin_path) => {
+                let origin_owned = match origin_path {
+                    Some(path) => format!("file:{}", quote_origin_path(path)),
+                    None => "command line:".to_string(),
+                };
+                format_scope_origin_prefix(
+                    Some("command"),
+                    Some(origin_owned.as_str()),
+                    show_scope,
+                    show_origin,
+                    null,
+                )
+            }
+            Self::Scope(scope) => read_record_prefix(*scope, show_origin, show_scope, null),
         }
     }
 }
@@ -6664,9 +6995,12 @@ fn has_active_cli_config_overrides() -> bool {
         .is_some_and(|overrides| !overrides.is_empty())
 }
 
-/// Pre-preflight guard rejecting unsupported root `-c` + `config` combinations
-/// before repository discovery, scope resolution, or command dispatch
-/// (ADR-CFG-03, CO-09).
+/// Pre-preflight guard validating `config` CLI syntax before repository
+/// discovery, scope resolution, or command dispatch.
+///
+/// Historically rejected `DEFER-CFG-02` combinations (`-c` with `--file`,
+/// `--get-all`, `--get-regexp`, `value-pattern`, `--list`); those combinations
+/// are now supported directly (`GIC-02` / `#557`).
 pub fn reject_unsupported_cli_config_overrides_preflight(args: &ConfigArgs) -> CliResult<()> {
     if is_schema_doctor_request(args) {
         validate_schema_doctor_args(args)?;
@@ -6676,8 +7010,6 @@ pub fn reject_unsupported_cli_config_overrides_preflight(args: &ConfigArgs) -> C
     reject_unsupported_cli_config_overrides_for_cmd(args, &cmd)
 }
 
-/// Reject unsupported `libra -c <key>=<value> config ...` combinations before
-/// any config DB read, file open, prompt, output, or write (ADR-CFG-03, CO-09).
 fn reject_unsupported_cli_config_overrides(
     args: &ConfigArgs,
     cmd: &ResolvedCommand,
@@ -6689,48 +7021,10 @@ fn reject_unsupported_cli_config_overrides(
 }
 
 fn reject_unsupported_cli_config_overrides_for_cmd(
-    args: &ConfigArgs,
-    cmd: &ResolvedCommand,
+    _args: &ConfigArgs,
+    _cmd: &ResolvedCommand,
 ) -> CliResult<()> {
-    if args.file.is_some() {
-        return Err(CliError::command_usage(
-            "global '-c' overrides cannot be combined with `config --file`",
-        )
-        .with_stable_code(StableErrorCode::CliInvalidArguments)
-        .with_hint(
-            "read or edit the target file without root '-c', or query cascade scopes directly",
-        ));
-    }
-    match cmd {
-        ResolvedCommand::Get { regexp: true, .. } => Err(CliError::command_usage(
-            "global '-c' overrides cannot be combined with `config --get-regexp`",
-        )
-        .with_stable_code(StableErrorCode::CliInvalidArguments)
-        .with_hint("use exact `libra -c <key>=<value> config get <key>` or remove root '-c'")),
-        ResolvedCommand::Get { all: true, .. } => Err(CliError::command_usage(
-            "global '-c' overrides cannot be combined with `config get --all` / `--get-all`",
-        )
-        .with_stable_code(StableErrorCode::CliInvalidArguments)
-        .with_hint("use exact `libra -c <key>=<value> config get <key>` or remove root '-c'")),
-        ResolvedCommand::Get {
-            value_pattern: Some(_),
-            ..
-        } => Err(CliError::command_usage(
-            "global '-c' overrides cannot be combined with `config get` value-pattern filtering",
-        )
-        .with_stable_code(StableErrorCode::CliInvalidArguments)
-        .with_hint(
-            "use exact `libra -c <key>=<value> config get <key>` without a value pattern, or remove root '-c'",
-        )),
-        ResolvedCommand::List { .. } => Err(CliError::command_usage(
-            "global '-c' overrides cannot be combined with `config list` / `--list`",
-        )
-        .with_stable_code(StableErrorCode::CliInvalidArguments)
-        .with_hint(
-            "use exact `libra -c <key>=<value> config get <key>` or run `libra config list` without root '-c'",
-        )),
-        _ => Ok(()),
-    }
+    Ok(())
 }
 
 fn scope_name(scope: ConfigScope) -> &'static str {
@@ -7500,6 +7794,150 @@ mod tests {
                 .expect("system manifest created");
             assert_eq!(sm.backend, StorageBackendKind::Sqlite);
             assert!(sm.finalized);
+        }
+    }
+
+    /// CS-03f AC1–AC7 (#783 pre-req): strict `-c`/local/global/system cascade,
+    /// `~/` expansion via `$HOME`, and fail-closed error propagation on
+    /// unreadable local or global config stores.
+    #[tokio::test]
+    #[serial_test::serial(cwd, env)]
+    async fn resolve_gpg_program_contract() {
+        use crate::{
+            internal::config::{CliConfigOverrides, with_cli_config_overrides},
+            utils::test::{ChangeDirGuard, ScopedEnvVar, setup_with_new_libra_in},
+        };
+
+        let tmp = tempfile::tempdir().expect("create tempdir");
+        let repo_dir = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+        let home_dir = tmp.path().join("home");
+        std::fs::create_dir_all(&home_dir).expect("create home dir");
+        let global_db = tmp.path().join("global").join("config.db");
+        let system_db = tmp.path().join("system").join("config.db");
+
+        let _home = ScopedEnvVar::set("HOME", &home_dir);
+        let _global = ScopedEnvVar::set("LIBRA_CONFIG_GLOBAL_DB", &global_db);
+        let _system = ScopedEnvVar::set("LIBRA_CONFIG_SYSTEM_DB", &system_db);
+
+        setup_with_new_libra_in(&repo_dir).await;
+        let _cwd = ChangeDirGuard::new(&repo_dir);
+
+        // AC1: unset across local/global/system -> Ok(None).
+        assert_eq!(
+            resolve_gpg_program()
+                .await
+                .expect("AC1 unset should succeed"),
+            None,
+            "AC1: unset gpg.program across all scopes must return Ok(None)"
+        );
+
+        // AC4: system-only -> Ok(Some("s-prog")).
+        ScopedConfig::set(ConfigScope::System, "gpg.program", "s-prog", false)
+            .await
+            .expect("set system gpg.program");
+        assert_eq!(
+            resolve_gpg_program()
+                .await
+                .expect("AC4 system should succeed"),
+            Some("s-prog".to_string()),
+            "AC4: system-only gpg.program must resolve to s-prog"
+        );
+
+        // AC3: global overrides system -> Ok(Some("g-prog")).
+        ScopedConfig::set(ConfigScope::Global, "gpg.program", "g-prog", false)
+            .await
+            .expect("set global gpg.program");
+        assert_eq!(
+            resolve_gpg_program()
+                .await
+                .expect("AC3 global should succeed"),
+            Some("g-prog".to_string()),
+            "AC3: global gpg.program must override system"
+        );
+
+        // AC2: local overrides global and system -> Ok(Some("l-prog")).
+        ScopedConfig::set(ConfigScope::Local, "gpg.program", "l-prog", false)
+            .await
+            .expect("set local gpg.program");
+        assert_eq!(
+            resolve_gpg_program()
+                .await
+                .expect("AC2 local should succeed"),
+            Some("l-prog".to_string()),
+            "AC2: local gpg.program must override global and system"
+        );
+
+        // `-c gpg.program=...` overrides local/global/system (#557 strict cascade).
+        let cli_overrides = std::sync::Arc::new(
+            CliConfigOverrides::parse_all(["gpg.program=cli-prog"]).expect("parse cli override"),
+        );
+        let cli_res = with_cli_config_overrides(cli_overrides, resolve_gpg_program())
+            .await
+            .expect("-c override should succeed");
+        assert_eq!(cli_res, Some("cli-prog".to_string()));
+
+        // AC5: leading `~/` expands via `$HOME`.
+        ScopedConfig::set(ConfigScope::Local, "gpg.program", "~/bin/fake-gpg", false)
+            .await
+            .expect("set tilde gpg.program");
+        assert_eq!(
+            resolve_gpg_program()
+                .await
+                .expect("AC5 tilde expansion should succeed"),
+            Some(format!("{}/bin/fake-gpg", home_dir.display())),
+            "AC5: ~/bin/fake-gpg must expand against HOME"
+        );
+
+        // AC7: local unset + unreadable global config store -> Err (no silent fallback to system or "gpg").
+        ScopedConfig::unset_all(ConfigScope::Local, "gpg.program")
+            .await
+            .expect("unset local gpg.program");
+        let bad_global_dir = tmp.path().join("bad-global");
+        std::fs::create_dir_all(&bad_global_dir).expect("create bad-global dir");
+        let bad_global_db = bad_global_dir.join("config.db");
+        std::fs::write(&bad_global_db, b"corrupt-not-a-valid-database")
+            .expect("write corrupt global sqlite");
+        std::fs::write(
+            bad_global_dir.join("config.redb"),
+            b"corrupt-not-a-valid-database",
+        )
+        .expect("write corrupt global redb");
+        std::fs::write(
+            bad_global_dir.join("config-format.json"),
+            b"{corrupt-manifest",
+        )
+        .expect("write corrupt global manifest");
+        {
+            let _bad_global = ScopedEnvVar::set("LIBRA_CONFIG_GLOBAL_DB", &bad_global_db);
+            let err = resolve_gpg_program().await;
+            assert!(
+                err.is_err(),
+                "AC7: unreadable global config store must fail closed (got {err:?})"
+            );
+        }
+
+        // AC6: unreadable local config store -> Err.
+        let bad_local_repo = tmp.path().join("bad-local-repo");
+        let bad_libra_dir = bad_local_repo.join(".libra");
+        std::fs::create_dir_all(&bad_libra_dir).expect("create bad-local .libra");
+        std::fs::write(
+            bad_libra_dir.join("libra.db"),
+            b"corrupt-not-a-valid-database",
+        )
+        .expect("write corrupt local sqlite");
+        std::fs::write(
+            bad_libra_dir.join("storage-format.json"),
+            b"{corrupt-manifest",
+        )
+        .expect("write corrupt local manifest");
+        {
+            let _bad_cwd = ChangeDirGuard::new(&bad_local_repo);
+            let err = resolve_gpg_program().await;
+            assert!(
+                err.is_err(),
+                "AC6: unreadable local config store must fail closed (got {err:?})"
+            );
         }
     }
 }

@@ -641,6 +641,30 @@ fn test_rev_parse_default_used_when_no_spec() {
     );
 }
 
+/// Bare `rev-parse` prints nothing and exits 0, matching Git (#1054).
+#[test]
+fn test_rev_parse_no_args_prints_nothing() {
+    let repo = create_committed_repo_via_cli();
+
+    let output = run_libra_command(&["rev-parse"], repo.path());
+    assert_cli_success(&output, "rev-parse (no args)");
+    assert!(
+        output.stdout.is_empty(),
+        "rev-parse with no arguments must print nothing, got: {:?}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+
+    // `--verify` with no revision still fails 128 ("Needed a single
+    // revision"), so the empty-spec path stays single-revision-aware.
+    let output = run_libra_command(&["rev-parse", "--verify"], repo.path());
+    assert_eq!(
+        output.status.code(),
+        Some(128),
+        "rev-parse --verify with no SPEC must fail with exit 128, got: {:?}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 #[test]
 fn test_rev_parse_is_inside_work_tree_true() {
     let repo = create_committed_repo_via_cli();
@@ -5130,5 +5154,1018 @@ fn push_detached_head() {
     assert_eq!(
         actual, expected,
         "AC2 main@{{push}} on detached HEAD must resolve to origin/main"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// PLM-10 (#947): `rev-parse --show-ref-format` (dual-backend) and
+// `--all`/`--exclude`/`--exclude-hidden`/`--branches`/`--tags`/`--remotes`/
+// `--glob`/`--not` (TC-3457, TC-3458).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn plm10_show_ref_format_and_object_format_from_subdir_and_dash_c() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+    let sub = p.join("nested").join("dir");
+    std::fs::create_dir_all(&sub).expect("mkdir nested/dir");
+
+    let expected_ref_format = if cfg!(feature = "storage-redb") {
+        "redb"
+    } else {
+        "sqlite"
+    };
+
+    for flag in ["--show-ref-format", "--show-ref-storage-format"] {
+        // From repo root
+        let root_out = run_libra_command(&["rev-parse", flag], p);
+        assert_cli_success(&root_out, flag);
+        assert_eq!(
+            String::from_utf8_lossy(&root_out.stdout).trim(),
+            expected_ref_format,
+            "{flag} at repo root must report active backend"
+        );
+
+        // From nested subdir
+        let sub_out = run_libra_command(&["rev-parse", flag], &sub);
+        assert_cli_success(&sub_out, "subdir --show-ref-format");
+        assert_eq!(
+            String::from_utf8_lossy(&sub_out.stdout).trim(),
+            expected_ref_format
+        );
+
+        // Via `-C <repo>` from outside the repo
+        let outside = tempdir().expect("outside dir");
+        let dash_c = run_libra_command(
+            &["-C", p.to_str().unwrap(), "rev-parse", flag],
+            outside.path(),
+        );
+        assert_cli_success(&dash_c, "-C rev-parse --show-ref-format");
+        assert_eq!(
+            String::from_utf8_lossy(&dash_c.stdout).trim(),
+            expected_ref_format
+        );
+
+        // JSON mode
+        let json_out = run_libra_command(&["--json", "rev-parse", flag], p);
+        assert_cli_success(&json_out, "--json --show-ref-format");
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&json_out.stdout).expect("valid JSON");
+        assert_eq!(parsed["data"]["ref_storage_format"], expected_ref_format);
+        assert_eq!(parsed["data"]["ref_format"], expected_ref_format);
+    }
+
+    // `--show-object-format` from subdir and via `-C`
+    let obj_sub = run_libra_command(&["rev-parse", "--show-object-format"], &sub);
+    assert_cli_success(&obj_sub, "subdir --show-object-format");
+    assert_eq!(String::from_utf8_lossy(&obj_sub.stdout).trim(), "sha1");
+
+    let outside = tempdir().expect("outside dir");
+    let obj_c = run_libra_command(
+        &[
+            "-C",
+            p.to_str().unwrap(),
+            "rev-parse",
+            "--show-object-format",
+        ],
+        outside.path(),
+    );
+    assert_cli_success(&obj_c, "-C --show-object-format");
+    assert_eq!(String::from_utf8_lossy(&obj_c.stdout).trim(), "sha1");
+}
+
+#[test]
+fn plm10_tc3457_tc3458_all_exclude_branches_tags_remotes_glob_and_not() {
+    let origin = create_committed_repo_via_cli();
+    let op = origin.path();
+    std::fs::write(op.join("remote.txt"), "remote\n").expect("write remote.txt");
+    assert_cli_success(&run_libra_command(&["add", "remote.txt"], op), "add remote");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "remote commit", "--no-verify"], op),
+        "commit remote",
+    );
+
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+    let head_oid = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+
+    assert_cli_success(&run_libra_command(&["branch", "feat"], p), "branch feat");
+    assert_cli_success(&run_libra_command(&["tag", "v1"], p), "tag v1");
+    assert_cli_success(
+        &run_libra_command(&["remote", "add", "origin", op.to_str().unwrap()], p),
+        "remote add origin",
+    );
+    assert_cli_success(&run_libra_command(&["fetch", "origin"], p), "fetch origin");
+    assert_cli_success(
+        &run_libra_command(&["update-ref", "refs/notes/commits", &head_oid], p),
+        "update-ref refs/notes/commits",
+    );
+
+    let lines = |args: &[&str]| -> Vec<String> {
+        let out = run_libra_command(args, p);
+        assert_cli_success(&out, &format!("rev-parse {args:?}"));
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::to_string)
+            .collect()
+    };
+
+    // `--symbolic-full-name --all` lists all `refs/*` (and never `HEAD`).
+    let all_refs = lines(&["rev-parse", "--symbolic-full-name", "--all"]);
+    assert_eq!(
+        all_refs,
+        vec![
+            "refs/heads/feat",
+            "refs/heads/main",
+            "refs/notes/commits",
+            "refs/remotes/origin/main",
+            "refs/tags/v1",
+        ]
+    );
+
+    // TC-3457/TC-3458: `--exclude=refs/remotes/* --all` drops remote refs only.
+    let no_remotes = lines(&[
+        "rev-parse",
+        "--symbolic-full-name",
+        "--exclude=refs/remotes/*",
+        "--all",
+    ]);
+    assert_eq!(
+        no_remotes,
+        vec![
+            "refs/heads/feat",
+            "refs/heads/main",
+            "refs/notes/commits",
+            "refs/tags/v1",
+        ]
+    );
+
+    // Positional scoping: `--exclude` applies ONLY to the immediately following
+    // `--all`, and resets before `--remotes`.
+    let scoped = lines(&[
+        "rev-parse",
+        "--symbolic-full-name",
+        "--exclude=refs/remotes/*",
+        "--all",
+        "--remotes",
+    ]);
+    assert_eq!(
+        scoped,
+        vec![
+            "refs/heads/feat",
+            "refs/heads/main",
+            "refs/notes/commits",
+            "refs/tags/v1",
+            "refs/remotes/origin/main",
+        ]
+    );
+
+    // `--exclude` matches short branch name under `--branches`.
+    assert_eq!(
+        lines(&[
+            "rev-parse",
+            "--symbolic-full-name",
+            "--exclude=feat",
+            "--branches",
+        ]),
+        vec!["refs/heads/main"]
+    );
+    assert_eq!(
+        lines(&["rev-parse", "--symbolic-full-name", "--branches=m*"]),
+        vec!["refs/heads/main"]
+    );
+    assert_eq!(
+        lines(&["rev-parse", "--symbolic-full-name", "--tags"]),
+        vec!["refs/tags/v1"]
+    );
+    assert_eq!(
+        lines(&["rev-parse", "--symbolic-full-name", "--glob=heads/*"]),
+        vec!["refs/heads/feat", "refs/heads/main"]
+    );
+
+    // `--not` toggles `^` prefix for subsequent entries.
+    assert_eq!(
+        lines(&[
+            "rev-parse",
+            "--not",
+            "--symbolic-full-name",
+            "--branches=m*"
+        ]),
+        vec!["^refs/heads/main"]
+    );
+    assert_eq!(
+        lines(&["rev-parse", "--branches=m*", "--not", "HEAD"]),
+        vec![head_oid.clone(), format!("^{head_oid}")]
+    );
+
+    // `--revs-only --exclude=refs/remotes/* --all` resolves all non-remote OIDs.
+    let revs_only = lines(&[
+        "rev-parse",
+        "--revs-only",
+        "--exclude=refs/remotes/*",
+        "--all",
+    ]);
+    assert_eq!(revs_only.len(), 4);
+    assert!(revs_only.iter().all(|oid| oid == &head_oid));
+
+    // Detached HEAD still does not appear in `--all`.
+    assert_cli_success(
+        &run_libra_command(&["switch", "--detach", &head_oid], p),
+        "detach HEAD",
+    );
+    let detached_all = lines(&["rev-parse", "--symbolic-full-name", "--all"]);
+    assert!(
+        !detached_all.iter().any(|r| r == "HEAD"),
+        "rev-parse --all must not include HEAD even when detached: {detached_all:?}"
+    );
+}
+
+#[test]
+fn plm10_exclude_hidden_sections_negation_and_validation() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+    let head_oid = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+
+    assert_cli_success(
+        &run_libra_command(&["branch", "secret"], p),
+        "branch secret",
+    );
+    assert_cli_success(
+        &run_libra_command(&["update-ref", "refs/notes/commits", &head_oid], p),
+        "update-ref refs/notes/commits",
+    );
+
+    // Configure cascaded transfer.hideRefs + section-specific hideRefs with negation.
+    assert_cli_success(
+        &run_libra_command(&["config", "--add", "transfer.hideRefs", "refs/notes"], p),
+        "set transfer.hideRefs",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["config", "--add", "fetch.hideRefs", "refs/heads/secret"],
+            p,
+        ),
+        "set fetch.hideRefs",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "config",
+                "--add",
+                "uploadpack.hideRefs",
+                "!refs/notes/commits",
+            ],
+            p,
+        ),
+        "set uploadpack.hideRefs negation",
+    );
+
+    let lines = |args: &[&str]| -> Vec<String> {
+        let out = run_libra_command(args, p);
+        assert_cli_success(&out, &format!("rev-parse {args:?}"));
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::to_string)
+            .collect()
+    };
+
+    // fetch hides both refs/notes (from transfer) and refs/heads/secret (from fetch).
+    assert_eq!(
+        lines(&[
+            "rev-parse",
+            "--symbolic-full-name",
+            "--exclude-hidden=fetch",
+            "--all",
+        ]),
+        vec!["refs/heads/main"]
+    );
+
+    // uploadpack inherits transfer.hideRefs=refs/notes, then unhides !refs/notes/commits.
+    assert_eq!(
+        lines(&[
+            "rev-parse",
+            "--symbolic-full-name",
+            "--exclude-hidden=uploadpack",
+            "--all",
+        ]),
+        vec!["refs/heads/main", "refs/heads/secret", "refs/notes/commits"]
+    );
+
+    // receive inherits transfer.hideRefs=refs/notes.
+    assert_eq!(
+        lines(&[
+            "rev-parse",
+            "--symbolic-full-name",
+            "--exclude-hidden=receive",
+            "--all",
+        ]),
+        vec!["refs/heads/main", "refs/heads/secret"]
+    );
+
+    // Invalid section fails with exit 128.
+    let bad = run_libra_command(&["rev-parse", "--exclude-hidden=bogus", "--all"], p);
+    assert_eq!(bad.status.code(), Some(128));
+    assert!(
+        String::from_utf8_lossy(&bad.stderr).contains("unsupported section for hidden refs: bogus")
+    );
+
+    // Duplicate pending `--exclude-hidden=` fails with exit 128.
+    let dup = run_libra_command(
+        &[
+            "rev-parse",
+            "--exclude-hidden=fetch",
+            "--exclude-hidden=receive",
+            "--all",
+        ],
+        p,
+    );
+    assert_eq!(dup.status.code(), Some(128));
+    assert!(
+        String::from_utf8_lossy(&dup.stderr).contains("--exclude-hidden= passed more than once")
+    );
+
+    // `--exclude-hidden` before `--branches` fails with exit 129.
+    let conflict = run_libra_command(&["rev-parse", "--exclude-hidden=fetch", "--branches"], p);
+    assert_eq!(conflict.status.code(), Some(129));
+    assert!(
+        String::from_utf8_lossy(&conflict.stderr)
+            .contains("options '--exclude-hidden' and '--branches' cannot be used together")
+    );
+}
+
+#[test]
+fn plm10_symrefs_in_branches_tags_remotes_all_glob_and_exclude() {
+    let origin = create_committed_repo_via_cli();
+    let op = origin.path();
+    std::fs::write(op.join("remote.txt"), "remote\n").expect("write remote.txt");
+    assert_cli_success(&run_libra_command(&["add", "remote.txt"], op), "add remote");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "remote commit", "--no-verify"], op),
+        "commit remote",
+    );
+    let remote_oid = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], op).stdout)
+        .trim()
+        .to_string();
+
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+    let main_oid = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+
+    assert_cli_success(&run_libra_command(&["tag", "v1"], p), "tag v1");
+    assert_cli_success(
+        &run_libra_command(&["remote", "add", "origin", op.to_str().unwrap()], p),
+        "remote add origin",
+    );
+    assert_cli_success(&run_libra_command(&["fetch", "origin"], p), "fetch origin");
+
+    for (name, target) in [
+        ("refs/heads/b", "refs/heads/main"),
+        ("refs/heads/a", "refs/heads/b"),
+        ("refs/heads/to-remote", "refs/remotes/origin/main"),
+        ("refs/heads/dangling", "refs/heads/missing"),
+        ("refs/heads/cyc1", "refs/heads/cyc2"),
+        ("refs/heads/cyc2", "refs/heads/cyc1"),
+        ("refs/tags/tlink", "refs/tags/v1"),
+        ("refs/remotes/origin/rlink", "refs/remotes/origin/main"),
+    ] {
+        assert_cli_success(
+            &run_libra_command(&["symbolic-ref", name, target], p),
+            &format!("symbolic-ref {name} -> {target}"),
+        );
+    }
+
+    let lines = |args: &[&str]| -> Vec<String> {
+        let out = run_libra_command(args, p);
+        assert_cli_success(&out, &format!("rev-parse {args:?}"));
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::to_string)
+            .collect()
+    };
+
+    // `--branches` includes chained and cross-namespace symrefs, omitting dangling/cyclic.
+    assert_eq!(
+        lines(&["rev-parse", "--branches"]),
+        vec![
+            main_oid.clone(),
+            main_oid.clone(),
+            main_oid.clone(),
+            remote_oid.clone(),
+        ]
+    );
+    assert_eq!(
+        lines(&["rev-parse", "--symbolic-full-name", "--branches"]),
+        vec![
+            "refs/heads/a",
+            "refs/heads/b",
+            "refs/heads/main",
+            "refs/heads/to-remote",
+        ]
+    );
+    assert_eq!(
+        lines(&[
+            "rev-parse",
+            "--symbolic-full-name",
+            "--exclude=a",
+            "--branches"
+        ]),
+        vec!["refs/heads/b", "refs/heads/main", "refs/heads/to-remote"]
+    );
+
+    // `--tags` and `--remotes` include their scoped symbolic refs.
+    assert_eq!(
+        lines(&["rev-parse", "--symbolic-full-name", "--tags"]),
+        vec!["refs/tags/tlink", "refs/tags/v1"]
+    );
+    assert_eq!(
+        lines(&["rev-parse", "--symbolic-full-name", "--remotes"]),
+        vec!["refs/remotes/origin/main", "refs/remotes/origin/rlink"]
+    );
+
+    // `--all` and `--glob=refs/heads/*` include resolved symrefs and honor `--exclude=refs/heads/a`.
+    assert_eq!(
+        lines(&["rev-parse", "--symbolic-full-name", "--all"]),
+        vec![
+            "refs/heads/a",
+            "refs/heads/b",
+            "refs/heads/main",
+            "refs/heads/to-remote",
+            "refs/remotes/origin/main",
+            "refs/remotes/origin/rlink",
+            "refs/tags/tlink",
+            "refs/tags/v1",
+        ]
+    );
+    assert_eq!(
+        lines(&[
+            "rev-parse",
+            "--symbolic-full-name",
+            "--exclude=refs/heads/a",
+            "--all",
+        ]),
+        vec![
+            "refs/heads/b",
+            "refs/heads/main",
+            "refs/heads/to-remote",
+            "refs/remotes/origin/main",
+            "refs/remotes/origin/rlink",
+            "refs/tags/tlink",
+            "refs/tags/v1",
+        ]
+    );
+    assert_eq!(
+        lines(&["rev-parse", "--symbolic-full-name", "--glob=refs/heads/*"]),
+        vec![
+            "refs/heads/a",
+            "refs/heads/b",
+            "refs/heads/main",
+            "refs/heads/to-remote",
+        ]
+    );
+    assert_eq!(
+        lines(&[
+            "rev-parse",
+            "--symbolic-full-name",
+            "--exclude=refs/heads/a",
+            "--glob=refs/heads/*",
+        ]),
+        vec!["refs/heads/b", "refs/heads/main", "refs/heads/to-remote"]
+    );
+
+    // `--exclude-hidden` filters symbolic refs just like direct refs.
+    assert_cli_success(
+        &run_libra_command(&["config", "--add", "fetch.hideRefs", "refs/heads/a"], p),
+        "config fetch.hideRefs",
+    );
+    assert_eq!(
+        lines(&[
+            "rev-parse",
+            "--symbolic-full-name",
+            "--exclude-hidden=fetch",
+            "--glob=refs/heads/*",
+        ]),
+        vec!["refs/heads/b", "refs/heads/main", "refs/heads/to-remote"]
+    );
+}
+
+#[test]
+fn plm04_short_repeatable_clamp_invalid_and_core_abbrev() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+    let full = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+
+    // Repeatable `--short`: last wins.
+    let rep = run_libra_command(&["rev-parse", "--short=5", "--short=10", "HEAD"], p);
+    assert_cli_success(&rep, "repeatable --short=5 --short=10");
+    assert_eq!(String::from_utf8_lossy(&rep.stdout).trim(), &full[..10]);
+
+    // Clamping `<4` to 4 per Git `MINIMUM_ABBREV`.
+    for tiny in ["--short=0", "--short=2", "--short=3"] {
+        let out = run_libra_command(&["rev-parse", tiny, "HEAD"], p);
+        assert_cli_success(&out, tiny);
+        let got = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        assert!(
+            got.len() >= 4 && full.starts_with(&got),
+            "{tiny} must clamp to >=4, got {got:?}"
+        );
+        assert_eq!(got.len(), 4, "{tiny} expected len 4 in single-commit repo");
+    }
+
+    // Invalid `--short` values fail with exit 128 and specific diagnostic (not Needed a single revision).
+    for bad in ["--short=abc", "--short=-1"] {
+        let out = run_libra_command(&["rev-parse", bad, "HEAD"], p);
+        assert_eq!(
+            out.status.code(),
+            Some(128),
+            "{bad} must exit 128, got {:?}: {}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("invalid --short length"),
+            "{bad} diagnostic must mention invalid --short length: {stderr}"
+        );
+    }
+
+    // `core.abbrev` via `-c` and repo config when bare `--short` is passed.
+    let cfg_12 = run_libra_command(&["-c", "core.abbrev=12", "rev-parse", "--short", "HEAD"], p);
+    assert_cli_success(&cfg_12, "-c core.abbrev=12 --short");
+    assert_eq!(String::from_utf8_lossy(&cfg_12.stdout).trim(), &full[..12]);
+
+    // Explicit `--short=6` overrides `core.abbrev=12`, and trailing bare `--short` restores `core.abbrev=12`.
+    let override_then_bare = run_libra_command(
+        &[
+            "-c",
+            "core.abbrev=12",
+            "rev-parse",
+            "--short=6",
+            "--short",
+            "HEAD",
+        ],
+        p,
+    );
+    assert_cli_success(
+        &override_then_bare,
+        "--short=6 --short under core.abbrev=12",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&override_then_bare.stdout).trim(),
+        &full[..12]
+    );
+
+    let cfg_no = run_libra_command(&["-c", "core.abbrev=no", "rev-parse", "--short", "HEAD"], p);
+    assert_cli_success(&cfg_no, "-c core.abbrev=no --short");
+    assert_eq!(String::from_utf8_lossy(&cfg_no.stdout).trim(), full);
+
+    let cfg_auto = run_libra_command(
+        &["-c", "core.abbrev=auto", "rev-parse", "--short", "HEAD"],
+        p,
+    );
+    assert_cli_success(&cfg_auto, "-c core.abbrev=auto --short");
+    assert_eq!(String::from_utf8_lossy(&cfg_auto.stdout).trim(), &full[..7]);
+
+    // Invalid `core.abbrev` values fail closed with exit 128.
+    for bad_cfg in ["core.abbrev=2", "core.abbrev=bogus"] {
+        let out = run_libra_command(&["-c", bad_cfg, "rev-parse", "--short", "HEAD"], p);
+        assert_eq!(
+            out.status.code(),
+            Some(128),
+            "{bad_cfg} must exit 128, got {:?}",
+            out.status.code()
+        );
+    }
+
+    // Repo-local `core.abbrev=11` works on both SQLite and Redb.
+    assert_cli_success(
+        &run_libra_command(&["config", "core.abbrev", "11"], p),
+        "config core.abbrev 11",
+    );
+    let local_11 = run_libra_command(&["rev-parse", "--short", "HEAD"], p);
+    assert_cli_success(&local_11, "repo core.abbrev=11");
+    assert_eq!(
+        String::from_utf8_lossy(&local_11.stdout).trim(),
+        &full[..11]
+    );
+}
+
+#[test]
+fn plm04_abbrev_ref_oid_and_tag_and_sq_trailing_space() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+    let full = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+
+    // Create a tag so `--abbrev-ref` also tests tags.
+    assert_cli_success(&run_libra_command(&["tag", "v1"], p), "create tag v1");
+    let tag_short = run_libra_command(&["rev-parse", "--abbrev-ref", "refs/tags/v1"], p);
+    assert_cli_success(&tag_short, "--abbrev-ref refs/tags/v1");
+    assert_eq!(String::from_utf8_lossy(&tag_short.stdout).trim(), "v1");
+
+    // `--abbrev-ref <oid>` and `--abbrev-ref HEAD~0` succeed with empty stdout (matching Git).
+    for non_sym in [full.as_str(), "HEAD~0", "HEAD^{commit}"] {
+        let out = run_libra_command(&["rev-parse", "--abbrev-ref", non_sym], p);
+        assert_cli_success(&out, non_sym);
+        assert!(
+            out.stdout.is_empty(),
+            "--abbrev-ref {non_sym} must print nothing, got {:?}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+
+    // Unknown revision under `--abbrev-ref` exits 128.
+    let bogus = run_libra_command(&["rev-parse", "--abbrev-ref", "no-such-ref"], p);
+    assert_eq!(bogus.status.code(), Some(128));
+
+    // `--sq` exact Git trailing-space and multi-arg quoting parity.
+    let sq1 = run_libra_command(&["rev-parse", "--sq", "HEAD"], p);
+    assert_cli_success(&sq1, "--sq HEAD");
+    assert_eq!(String::from_utf8_lossy(&sq1.stdout), format!("'{full}' "));
+
+    let sq2 = run_libra_command(&["rev-parse", "--sq", "HEAD", "--", "a b", "c'd"], p);
+    assert_cli_success(&sq2, "--sq HEAD -- paths");
+    assert_eq!(
+        String::from_utf8_lossy(&sq2.stdout),
+        format!("'{full}' '--' 'a b' 'c'\\''d' ")
+    );
+}
+
+#[test]
+fn plm04_tc3170_gitlink_null_sha1_rejected_and_colon_submodule_resolves() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+    let head = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+    let zero = "0".repeat(head.len());
+
+    // TC-3170 part 1: `--cacheinfo` rejects gitlink null sha1 with exit 128.
+    let null_gitlink = run_libra_command(
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{zero},sub"),
+        ],
+        p,
+    );
+    assert_eq!(
+        null_gitlink.status.code(),
+        Some(128),
+        "null gitlink cacheinfo must exit 128: {}",
+        String::from_utf8_lossy(&null_gitlink.stderr)
+    );
+
+    // TC-3170 part 2: valid non-null 160000 gitlink resolves via `rev-parse :sub`
+    // even when the referenced commit does not exist in the superproject store.
+    let synthetic_oid = "1234567890abcdef1234567890abcdef12345678";
+    let add_gitlink = run_libra_command(
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{synthetic_oid},sub"),
+        ],
+        p,
+    );
+    assert_cli_success(&add_gitlink, "stage non-null 160000 gitlink");
+
+    let rev = run_libra_command(&["rev-parse", ":sub"], p);
+    assert_cli_success(&rev, "rev-parse :sub");
+    assert_eq!(String::from_utf8_lossy(&rev.stdout).trim(), synthetic_oid);
+}
+
+#[test]
+fn plm04_corrupt_pack_index_propagates_through_rev_parse_short_prefix() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+    let pack_dir = p.join(".libra/objects/pack");
+    std::fs::create_dir_all(&pack_dir).unwrap();
+    std::fs::write(
+        pack_dir.join("pack-0000000000000000000000000000000000000000.pack"),
+        b"PACK\x00\x00\x00\x02\x00\x00\x00\x00",
+    )
+    .unwrap();
+    std::fs::write(
+        pack_dir.join("pack-0000000000000000000000000000000000000000.idx"),
+        b"corrupt",
+    )
+    .unwrap();
+
+    // Short hex prefix invokes `resolve_hash_atom_typed` -> `ClientStorage::search_result`
+    // -> `search_checked`, which must surface the corrupt pack index error rather than
+    // swallowing it as an unknown revision.
+    let out = run_libra_command(&["rev-parse", "abcdef0"], p);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("LBR-IO-001") || stderr.contains("LBR-REPO-002"),
+        "corrupt pack-index error must propagate as IO/RepoCorrupt, got: {stderr}"
+    );
+}
+
+#[test]
+fn cfp13_rev_parse_show_ref_storage_format_reports_configured_extension() {
+    let root = tempdir().expect("tempdir");
+    let files_repo = root.path().join("files-repo");
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "init",
+                "--ref-storage-format=files",
+                files_repo.to_str().unwrap(),
+            ],
+            root.path(),
+        ),
+        "init --ref-storage-format=files",
+    );
+
+    for flag in ["--show-ref-storage-format", "--show-ref-format"] {
+        let out = run_libra_command(&["rev-parse", flag], &files_repo);
+        assert_cli_success(&out, flag);
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "files");
+
+        let json_out = run_libra_command(&["--json", "rev-parse", flag], &files_repo);
+        assert_cli_success(&json_out, "--json rev-parse");
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&json_out.stdout).expect("valid json");
+        assert_eq!(parsed["data"]["ref_storage_format"], "files");
+        assert_eq!(parsed["data"]["ref_format"], "files");
+    }
+
+    // Without `extensions.refstorage`, `--show-ref-storage-format` reports the
+    // actual repository storage backend (`sqlite` or `redb`).
+    let default_repo = root.path().join("default-repo");
+    init_repo_via_cli(&default_repo);
+    let expected_backend = if default_repo.join(".libra/libra.db").exists() {
+        "sqlite"
+    } else {
+        "redb"
+    };
+    let default_out = run_libra_command(&["rev-parse", "--show-ref-storage-format"], &default_repo);
+    assert_cli_success(&default_out, "rev-parse --show-ref-storage-format default");
+    assert_eq!(
+        String::from_utf8_lossy(&default_out.stdout).trim(),
+        expected_backend
+    );
+}
+
+#[tokio::test]
+#[serial(cwd)]
+async fn cfp13_rev_parse_show_ref_storage_format_fails_closed_on_invalid_value_and_corrupt_db() {
+    use clap::Parser;
+    use libra::{
+        command::rev_parse::{self, RevParseArgs},
+        internal::config::ConfigKv,
+        utils::{error::StableErrorCode, output::OutputConfig, test},
+    };
+
+    let root = tempdir().expect("tempdir");
+
+    // (a) Invalid `extensions.refstorage` config value must fail closed with RepoCorrupt
+    // instead of silently falling back to the backend default.
+    let invalid_repo = root.path().join("invalid-refstorage");
+    init_repo_via_cli(&invalid_repo);
+    {
+        let _guard = test::ChangeDirGuard::new(&invalid_repo);
+        ConfigKv::set("extensions.refstorage", "bogus-format", false)
+            .await
+            .expect("seed invalid extensions.refstorage");
+
+        let args = RevParseArgs::try_parse_from(["rev-parse", "--show-ref-storage-format"])
+            .expect("parse args");
+        let err = rev_parse::execute_safe(args, &OutputConfig::default())
+            .await
+            .expect_err("invalid extensions.refstorage must fail closed");
+        assert_eq!(
+            err.stable_code(),
+            StableErrorCode::RepoCorrupt,
+            "expected RepoCorrupt for invalid extensions.refstorage, got {err:?}"
+        );
+        assert!(
+            err.message().contains("bogus-format"),
+            "error should mention invalid value, got: {}",
+            err.message()
+        );
+    }
+    let invalid_cli = run_libra_command(&["rev-parse", "--show-ref-storage-format"], &invalid_repo);
+    assert!(
+        !invalid_cli.status.success(),
+        "CLI rev-parse --show-ref-storage-format must fail on invalid extensions.refstorage"
+    );
+    assert!(
+        String::from_utf8_lossy(&invalid_cli.stdout)
+            .trim()
+            .is_empty(),
+        "must not print fallback format on stdout, got: {}",
+        String::from_utf8_lossy(&invalid_cli.stdout)
+    );
+
+    // (b) Corrupt local repository DB must fail closed instead of silently reporting
+    // the default storage backend.
+    let corrupt_repo = root.path().join("corrupt-db-repo");
+    init_repo_via_cli(&corrupt_repo);
+    let sqlite_db = corrupt_repo.join(".libra/libra.db");
+    let redb_dir = corrupt_repo.join(".libra/redb");
+    if sqlite_db.exists() {
+        std::fs::write(&sqlite_db, b"not a valid sqlite database file").unwrap();
+    } else if redb_dir.is_dir() {
+        let mut corrupted_any = false;
+        for entry in std::fs::read_dir(&redb_dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|ext| ext == "redb") {
+                std::fs::write(&path, b"not a valid redb database file").unwrap();
+                corrupted_any = true;
+            }
+        }
+        assert!(corrupted_any, "expected at least one .redb file to corrupt");
+    } else {
+        panic!("unexpected repository layout without sqlite or redb db");
+    }
+
+    {
+        let _guard = test::ChangeDirGuard::new(&corrupt_repo);
+        let args = RevParseArgs::try_parse_from(["rev-parse", "--show-ref-storage-format"])
+            .expect("parse args");
+        let err = rev_parse::execute_safe(args, &OutputConfig::default())
+            .await
+            .expect_err("corrupt local repo DB must fail closed");
+        assert!(
+            matches!(
+                err.stable_code(),
+                StableErrorCode::IoReadFailed | StableErrorCode::RepoCorrupt
+            ),
+            "expected IoReadFailed or RepoCorrupt on corrupt DB, got {err:?}"
+        );
+    }
+
+    let corrupt_cli = run_libra_command(&["rev-parse", "--show-ref-storage-format"], &corrupt_repo);
+    assert!(
+        !corrupt_cli.status.success(),
+        "CLI rev-parse --show-ref-storage-format must fail on corrupt local DB"
+    );
+    assert!(
+        String::from_utf8_lossy(&corrupt_cli.stdout)
+            .trim()
+            .is_empty(),
+        "must not print fallback backend on stdout when DB is corrupt, got: {}",
+        String::from_utf8_lossy(&corrupt_cli.stdout)
+    );
+}
+
+/// GIC-17 (#987 / TC-2569): explicit `--work-tree` / `GIT_WORK_TREE` overrides
+/// `core.bare=true` and global `--bare` in `rev-parse` queries across both
+/// SQLite and pure-Redb.
+#[test]
+fn gic17_rev_parse_explicit_work_tree_overrides_core_bare() {
+    let root = tempdir().expect("tempdir");
+    let src = root.path().join("src");
+    init_repo_via_cli(&src);
+    configure_identity_via_cli(&src);
+    std::fs::write(src.join("file.txt"), "hello\n").expect("write file");
+    assert_cli_success(&run_libra_command(&["add", "file.txt"], &src), "add file");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "initial", "--no-verify"], &src),
+        "commit initial",
+    );
+
+    let bare = root.path().join("bare.libra");
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "clone",
+                "--bare",
+                src.to_str().expect("utf-8 src"),
+                bare.to_str().expect("utf-8 bare"),
+            ],
+            root.path(),
+        ),
+        "clone --bare",
+    );
+
+    let wt = root.path().join("worktree");
+    std::fs::create_dir_all(&wt).expect("mkdir worktree");
+    let outside = root.path().join("outside");
+    std::fs::create_dir_all(&outside).expect("mkdir outside");
+
+    // 1. Without an explicit worktree, the bare repo reports bare=true,
+    // inside-work-tree=false, and rejects `--show-toplevel`.
+    let bare_is_bare = run_libra_command(&["rev-parse", "--is-bare-repository"], &bare);
+    assert_cli_success(&bare_is_bare, "bare --is-bare-repository");
+    assert_eq!(String::from_utf8_lossy(&bare_is_bare.stdout).trim(), "true");
+
+    let bare_inside = run_libra_command(&["rev-parse", "--is-inside-work-tree"], &bare);
+    assert_cli_success(&bare_inside, "bare --is-inside-work-tree");
+    assert_eq!(String::from_utf8_lossy(&bare_inside.stdout).trim(), "false");
+
+    let bare_toplevel = run_libra_command_with_env(
+        &["rev-parse", "--show-toplevel"],
+        &outside,
+        &[("GIT_DIR", bare.to_str().expect("utf-8 bare"))],
+    );
+    assert!(!bare_toplevel.status.success());
+    let (stderr, report) = parse_cli_error_stderr(&bare_toplevel.stderr);
+    assert!(
+        stderr.contains("this operation must be run in a work tree"),
+        "stderr={stderr}"
+    );
+    assert_eq!(report.error_code, "LBR-REPO-003");
+
+    // 2. With `GIT_DIR` + `GIT_WORK_TREE` over `core.bare=true`:
+    let env_pair = [
+        ("GIT_DIR", bare.to_str().expect("utf-8 bare")),
+        ("GIT_WORK_TREE", wt.to_str().expect("utf-8 wt")),
+    ];
+    let env_bare =
+        run_libra_command_with_env(&["rev-parse", "--is-bare-repository"], &wt, &env_pair);
+    assert_cli_success(&env_bare, "GIT_WORK_TREE --is-bare-repository");
+    assert_eq!(String::from_utf8_lossy(&env_bare.stdout).trim(), "false");
+
+    let env_inside =
+        run_libra_command_with_env(&["rev-parse", "--is-inside-work-tree"], &wt, &env_pair);
+    assert_cli_success(&env_inside, "GIT_WORK_TREE --is-inside-work-tree inside wt");
+    assert_eq!(String::from_utf8_lossy(&env_inside.stdout).trim(), "true");
+
+    let env_outside =
+        run_libra_command_with_env(&["rev-parse", "--is-inside-work-tree"], &outside, &env_pair);
+    assert_cli_success(
+        &env_outside,
+        "GIT_WORK_TREE --is-inside-work-tree outside wt",
+    );
+    assert_eq!(String::from_utf8_lossy(&env_outside.stdout).trim(), "false");
+
+    let env_toplevel =
+        run_libra_command_with_env(&["rev-parse", "--show-toplevel"], &outside, &env_pair);
+    assert_cli_success(&env_toplevel, "GIT_WORK_TREE --show-toplevel");
+    assert_show_toplevel_stdout_eq(&env_toplevel, &wt);
+
+    // 3. With `--git-dir` + `--work-tree` CLI flags over `core.bare=true`:
+    let cli_bare = run_libra_command(
+        &[
+            "--git-dir",
+            bare.to_str().expect("utf-8 bare"),
+            "--work-tree",
+            wt.to_str().expect("utf-8 wt"),
+            "rev-parse",
+            "--is-bare-repository",
+        ],
+        &wt,
+    );
+    assert_cli_success(&cli_bare, "--work-tree --is-bare-repository");
+    assert_eq!(String::from_utf8_lossy(&cli_bare.stdout).trim(), "false");
+
+    let cli_inside = run_libra_command(
+        &[
+            "--git-dir",
+            bare.to_str().expect("utf-8 bare"),
+            "--work-tree",
+            wt.to_str().expect("utf-8 wt"),
+            "rev-parse",
+            "--is-inside-work-tree",
+        ],
+        &wt,
+    );
+    assert_cli_success(&cli_inside, "--work-tree --is-inside-work-tree");
+    assert_eq!(String::from_utf8_lossy(&cli_inside.stdout).trim(), "true");
+
+    // 4. Precedence: explicit `--work-tree` beats global `--bare`.
+    let storage = src.join(".libra");
+    let bare_only = run_libra_command(&["--bare", "rev-parse", "--is-bare-repository"], &storage);
+    assert_cli_success(&bare_only, "--bare --is-bare-repository");
+    assert_eq!(String::from_utf8_lossy(&bare_only.stdout).trim(), "true");
+
+    let bare_toplevel_err =
+        run_libra_command(&["--bare", "rev-parse", "--show-toplevel"], &storage);
+    assert!(!bare_toplevel_err.status.success());
+    let (stderr, report) = parse_cli_error_stderr(&bare_toplevel_err.stderr);
+    assert!(
+        stderr.contains("this operation must be run in a work tree"),
+        "stderr={stderr}"
+    );
+    assert_eq!(report.error_code, "LBR-REPO-003");
+
+    let wt_beats_bare = run_libra_command(
+        &[
+            "--bare",
+            "--work-tree",
+            src.to_str().expect("utf-8 src"),
+            "rev-parse",
+            "--is-bare-repository",
+        ],
+        &storage,
+    );
+    assert_cli_success(&wt_beats_bare, "--bare --work-tree --is-bare-repository");
+    assert_eq!(
+        String::from_utf8_lossy(&wt_beats_bare.stdout).trim(),
+        "false"
     );
 }

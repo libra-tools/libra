@@ -261,6 +261,57 @@ pub fn read(hash: &ObjectHash) -> io::Result<Option<Vec<u8>>> {
     }
 }
 
+/// Outcome of [`read_bounded`] when an object exists in the preview cache.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BoundedPreviewRead {
+    /// Cached object fit within `max_bytes`.
+    Content(Vec<u8>),
+    /// Cached object exceeded `max_bytes`; `consumed` reports any bytes read
+    /// from disk before rejecting.
+    ExceededBudget { consumed: u64 },
+    /// Reading the cached object failed with an I/O error after consuming
+    /// `consumed` bytes from disk.
+    ReadFailed { consumed: u64 },
+}
+
+fn read_reader_bounded<R: Read>(reader: R, max_bytes: u64) -> BoundedPreviewRead {
+    let mut content = Vec::new();
+    if reader
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut content)
+        .is_err()
+    {
+        return BoundedPreviewRead::ReadFailed {
+            consumed: content.len() as u64,
+        };
+    }
+    let len = content.len() as u64;
+    if len > max_bytes {
+        return BoundedPreviewRead::ExceededBudget { consumed: len };
+    }
+    BoundedPreviewRead::Content(content)
+}
+
+/// Read an object from the preview cache while enforcing `max_bytes` before
+/// and during disk reads. Returns `Ok(None)` when no preview cache is active
+/// or the object is not present in the preview cache.
+pub fn read_bounded(hash: &ObjectHash, max_bytes: u64) -> io::Result<Option<BoundedPreviewRead>> {
+    let path = match PREVIEW_CACHE.try_with(|state| state.borrow().directory.join(hash.to_string()))
+    {
+        Ok(path) => path,
+        Err(_) => return Ok(None),
+    };
+    let file = match fs::File::open(&path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if file.metadata()?.len() > max_bytes {
+        return Ok(Some(BoundedPreviewRead::ExceededBudget { consumed: 0 }));
+    }
+    Ok(Some(read_reader_bounded(file, max_bytes)))
+}
+
 /// Read at most `limit + 1` bytes so a growing file cannot bypass the memory cap.
 pub fn read_file_bounded(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
     let file = fs::File::open(path)?;
@@ -344,5 +395,51 @@ mod tests {
         std::fs::write(&path, b"12345").expect("write bounded-read fixture");
         let error = read_file_bounded(&path, 4).expect_err("oversized file must fail");
         assert!(error.to_string().contains("4 bytes"), "{error}");
+    }
+
+    #[test]
+    fn read_reader_bounded_reports_consumed_bytes_on_partial_io_error() {
+        struct PartialFailReader {
+            payload: &'static [u8],
+            sent: bool,
+        }
+
+        impl std::io::Read for PartialFailReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if !self.sent {
+                    self.sent = true;
+                    let n = self.payload.len().min(buf.len());
+                    buf[..n].copy_from_slice(&self.payload[..n]);
+                    return Ok(n);
+                }
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "simulated mid-stream read error",
+                ))
+            }
+        }
+
+        let outcome = super::read_reader_bounded(
+            PartialFailReader {
+                payload: b"partial-bytes",
+                sent: false,
+            },
+            1024,
+        );
+        assert_eq!(
+            outcome,
+            super::BoundedPreviewRead::ReadFailed {
+                consumed: b"partial-bytes".len() as u64,
+            }
+        );
+
+        let oversized = super::read_reader_bounded(&b"123456"[..], 4);
+        assert_eq!(
+            oversized,
+            super::BoundedPreviewRead::ExceededBudget { consumed: 5 }
+        );
+
+        let ok = super::read_reader_bounded(&b"1234"[..], 4);
+        assert_eq!(ok, super::BoundedPreviewRead::Content(b"1234".to_vec()));
     }
 }

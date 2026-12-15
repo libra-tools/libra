@@ -15,18 +15,14 @@
 //!   merged tree; `--no-commit` additionally records merge state so `merge
 //!   --continue` can finalize the two-parent commit). They MUST appear in
 //!   `pull --help`.
-//! - `--commit` and `--autostash` are implemented and MUST appear:
-//!   `--commit` is the last-one-wins override of `--no-commit`, and
-//!   `--autostash` rides the merge-owned autostash state machine on the merge
-//!   path (lore.md 1.8: held on conflict, applied by --continue/--abort) and
-//!   the legacy push/pop wrap on the rebase path.
-//! - `--no-squash` and `--no-autostash` remain genuinely deferred on `pull`
-//!   (merge exposes `--no-autostash`; pull's config-negation story is a
-//!   follow-up), so they MUST NOT appear. If a future change adds them, this
-//!   guard flips red and forces a `COMPATIBILITY.md` update in the same PR.
-//! - `--unshallow` is genuinely deferred (fetch has no unshallow path), so it
-//!   MUST NOT appear — if a future change adds it, this guard flips red and
-//!   forces a `COMPATIBILITY.md` update in the same PR.
+//! - `--commit`, `--autostash`, and `--no-autostash` are implemented and MUST
+//!   appear: `--commit` is the last-one-wins override of `--no-commit`, and
+//!   `--autostash` / `--no-autostash` ride the merge-owned autostash state
+//!   machine on the merge path (lore.md 1.8) and the rebase-owned held
+//!   autostash on the rebase path (`DEFER-PL-12`).
+//! - `--no-squash` and `--unshallow` remain genuinely deferred on `pull`, so
+//!   they MUST NOT appear. If a future change adds them, this guard flips red
+//!   and forces a `COMPATIBILITY.md` update in the same PR.
 
 use std::process::Command;
 
@@ -95,7 +91,19 @@ fn pull_help_exposes_squash_and_no_commit() {
         String::from_utf8_lossy(&output.stderr)
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
-    for flag in ["--squash", "--no-commit", "--commit", "--autostash"] {
+    for flag in [
+        "--squash",
+        "--no-commit",
+        "--commit",
+        "--autostash",
+        "--no-autostash",
+        "-v",
+        "--verbose",
+        "--log",
+        "--no-log",
+        "--verify-signatures",
+        "--no-verify-signatures",
+    ] {
         assert!(
             stdout.contains(flag),
             "pull --help must expose the implemented `{flag}` flag; stdout: {stdout}"
@@ -115,7 +123,7 @@ fn pull_help_omits_genuinely_deferred_flags() {
     // These depend on merge-engine machinery (force-commit override, the
     // autostash state machine, fetch unshallow) that the current build lacks,
     // so they are deferred (not faked) and must not appear.
-    for flag in ["--no-squash", "--no-autostash", "--unshallow"] {
+    for flag in ["--no-squash", "--unshallow"] {
         assert!(
             !stdout.contains(flag),
             "pull --help must NOT advertise the deferred `{flag}` flag; if it was \

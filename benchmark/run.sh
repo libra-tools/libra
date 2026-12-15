@@ -4,15 +4,17 @@
 # built from the selected Libra revision; fixture construction and builds are
 # deliberately outside the timing boundary.
 set -euo pipefail
+shopt -s inherit_errexit
 
 REPOSITORY_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 readonly REPOSITORY_ROOT
-readonly DEFAULT_SCENARIOS=(status_clean status_dirty log_history rev_list_refs fsck_history)
+readonly DEFAULT_SCENARIOS=(status_clean status_dirty log_history rev_list_refs fsck_history add_all)
 
 revision="HEAD"
 binary_override=""
 control_binary_override="${LIBRA_BENCHMARK_CONTROL_BINARY:-}"
 output=""
+object_format="sha1"
 runs=10
 warmup=3
 file_count=5000
@@ -32,12 +34,14 @@ Options:
   --revision <rev>       Libra revision to benchmark (default: HEAD).
   --binary <path>        Measure an existing binary; skips source export/build.
   --control-binary <p>   Compatible Libra used to resolve/export --revision.
+  --object-format <fmt>  Object hash format for fixtures: sha1, sha256, or blake3
+                         (default: sha1).
   --scenario <name>      Run one scenario (repeatable). Defaults to all.
                          status_clean, status_dirty, log_history,
-                         rev_list_refs, fsck_history
+                         rev_list_refs, fsck_history, add_all
   --runs <n>             Recorded runs per scenario (default: 10).
   --warmup <n>           Unrecorded runs per scenario (default: 3).
-  --file-count <n>       Files in each status fixture (default: 5000).
+  --file-count <n>       Files in each status/add_all fixture (default: 5000).
   --history-count <n>    Commits in history fixtures (default: 1000).
   --ref-count <n>        Refs in the rev-list fixture (default: 10000).
   --output <path>        Result JSON path (default: benchmark/results/...).
@@ -47,6 +51,7 @@ Options:
 Examples:
   benchmark/run.sh
   benchmark/run.sh --revision a0567ce --runs 20 --warmup 5
+  benchmark/run.sh --scenario add_all --object-format blake3
   benchmark/run.sh --scenario log_history --revision v0.18.84
 EOF
 }
@@ -122,9 +127,34 @@ run_setup_in_repository() {
 
 create_base_repository() {
     local repository="$1"
-    "$benchmark_binary" init --quiet --vault false "$repository"
+    (
+        cd "$workspace"
+        "$benchmark_binary" init --quiet --vault false --object-format "$object_format" "$repository"
+    )
     run_setup_in_repository "$repository" config set user.name "Libra Benchmark"
     run_setup_in_repository "$repository" config set user.email "benchmark@libra.local"
+}
+
+create_add_all_fixture() {
+    local repository="$1"
+    create_base_repository "$repository"
+    mkdir -p "$repository/files"
+    perl -e '
+        my ($dir, $count) = @ARGV;
+        my $pad = ("0123456789abcdef" x 639); # ~10 KiB per file
+        for my $i (1..$count) {
+            my $path = sprintf("%s/file-%05d.txt", $dir, $i);
+            open my $fh, ">", $path or die "open $path: $!";
+            printf $fh "add_all fixture %05d\n%s\n", $i, $pad;
+            close $fh or die "close $path: $!";
+        }
+    ' "$repository/files" "$file_count"
+}
+
+reset_add_all_fixture() {
+    local repository="$1"
+    rm -rf "$repository/.libra"
+    create_base_repository "$repository"
 }
 
 create_status_fixture() {
@@ -187,6 +217,7 @@ fixture_for() {
         status_dirty) create_status_fixture "$fixture" dirty ;;
         log_history | fsck_history) create_history_fixture "$fixture" ;;
         rev_list_refs) create_refs_fixture "$fixture" ;;
+        add_all) create_add_all_fixture "$fixture" ;;
         *) die "unknown scenario: $scenario" ;;
     esac
     printf '%s\n' "$fixture"
@@ -198,6 +229,7 @@ scenario_command() {
         log_history) printf '%s\n' 'log --oneline' ;;
         rev_list_refs) printf '%s\n' 'rev-list --all --count' ;;
         fsck_history) printf '%s\n' 'fsck' ;;
+        add_all) printf '%s\n' 'add .' ;;
         *) die "unknown scenario: $1" ;;
     esac
 }
@@ -212,10 +244,24 @@ measure_once() {
     set +e
     (
         cd "$repository"
-        if [[ "$(uname -s)" == "Darwin" ]]; then
-            /usr/bin/time -l "$benchmark_binary" --no-pager "$@" >"$stdout_file" 2>"$stderr_file"
+        if [[ -x /usr/bin/time ]]; then
+            if [[ "$(uname -s)" == "Darwin" ]]; then
+                /usr/bin/time -l "$benchmark_binary" --no-pager "$@" >"$stdout_file" 2>"$stderr_file"
+            else
+                /usr/bin/time -v "$benchmark_binary" --no-pager "$@" >"$stdout_file" 2>"$stderr_file"
+            fi
+        elif command -v python3 >/dev/null 2>&1; then
+            python3 - "$benchmark_binary" "$stdout_file" "$stderr_file" "$@" <<'PY'
+import resource, subprocess, sys
+binary, stdout_path, stderr_path, *args = sys.argv[1:]
+with open(stdout_path, "wb") as out_f, open(stderr_path, "wb") as err_f:
+    proc = subprocess.run([binary, "--no-pager", *args], stdout=out_f, stderr=err_f)
+    rss = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
+    err_f.write(f"\nMaximum resident set size (kbytes): {rss}\n".encode())
+sys.exit(proc.returncode)
+PY
         else
-            /usr/bin/time -v "$benchmark_binary" --no-pager "$@" >"$stdout_file" 2>"$stderr_file"
+            "$benchmark_binary" --no-pager "$@" >"$stdout_file" 2>"$stderr_file"
         fi
     )
     exit_code=$?
@@ -240,6 +286,9 @@ run_scenario() {
 
     printf 'benchmark: %s (%s)\n' "$scenario" "$command" >&2
     for ((sample = 1; sample <= warmup + runs; sample += 1)); do
+        if [[ "$scenario" == "add_all" && "$sample" -gt 1 ]]; then
+            reset_add_all_fixture "$repository"
+        fi
         stdout_file="$workspace/$scenario-$sample.stdout"
         stderr_file="$workspace/$scenario-$sample.stderr"
         IFS=, read -r elapsed rss exit_code < <(measure_once "$repository" "$stdout_file" "$stderr_file" "${command_parts[@]}")
@@ -287,6 +336,14 @@ while (($#)); do
         --control-binary)
             require_value "$1" "${2:-}"
             control_binary_override="$2"
+            shift 2
+            ;;
+        --object-format)
+            require_value "$1" "${2:-}"
+            case "$2" in
+                sha1 | sha256 | blake3) object_format="$2" ;;
+                *) die "--object-format must be one of: sha1, sha256, blake3" ;;
+            esac
             shift 2
             ;;
         --scenario)
@@ -425,6 +482,7 @@ result_tmp="$output.tmp.$$"
     printf '{\n'
     printf '  "schema_version":1,\n'
     printf '  "revision":"%s",\n' "$(printf '%s' "$benchmark_revision" | json_escape)"
+    printf '  "object_format":"%s",\n' "$(printf '%s' "$object_format" | json_escape)"
     printf '  "binary_origin":"%s",\n' "$binary_origin"
     printf '  "control_binary_origin":"%s",\n' "${control_binary_origin:-not-needed}"
     printf '  "control_build_elapsed_ms":%s,\n' "$control_build_elapsed_ms"

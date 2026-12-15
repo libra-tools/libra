@@ -143,6 +143,16 @@ fn blob_writers_route_through_the_primitive_and_merge_submodules_stay_guarded() 
                     relative.display()
                 )),
             }
+        } else if relative == Path::new("src/command/cherry_pick.rs") {
+            // `cherry_pick.rs` uses pinned-FD `PinnedWorktreeRoot` (`openat` /
+            // `RENAME_EXCHANGE` / `F_SETLEASE`) and derives its creation mode
+            // from the shared `worktree_blob::worktree_blob_create_mode` helper.
+            if !source.contains("worktree_blob_create_mode") {
+                problems.push(format!(
+                    "{}: pinned-FD blob writer does not derive mode from utils::worktree_blob::worktree_blob_create_mode",
+                    relative.display()
+                ));
+            }
         } else if !source.contains("write_worktree_blob") {
             problems.push(format!(
                 "{}: blob writer does not use the shared primitive",

@@ -285,11 +285,12 @@ pub fn generate_lfs_server_url(url_str: String) -> String {
 
 /// Generate LFS cache path, in `.libra/lfs/objects`
 pub fn lfs_object_path(oid: &str) -> PathBuf {
-    util::storage_path()
-        .join("lfs/objects")
-        .join(&oid[..2])
-        .join(&oid[2..4])
-        .join(oid)
+    lfs_object_path_in(&util::storage_path().join("lfs/objects"), oid)
+}
+
+/// Generate a content-addressed LFS object path beneath an explicit object root.
+pub(crate) fn lfs_object_path_in(objects_root: &Path, oid: &str) -> PathBuf {
+    objects_root.join(&oid[..2]).join(&oid[2..4]).join(oid)
 }
 
 /// Get LFS file oid by path (through `Index`), NOT re-calculate.

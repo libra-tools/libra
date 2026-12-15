@@ -22,9 +22,7 @@ pub(super) async fn sequence_notice() -> CliResult<Option<String>> {
         Some(ActiveSequenceKind::Known(SequenceKind::CherryPick)) => Some(
             "cherry-pick in progress; run 'libra cherry-pick --continue' or '--abort'".to_string(),
         ),
-        Some(ActiveSequenceKind::Known(SequenceKind::Revert)) => {
-            Some("revert in progress; run 'libra revert --continue' or '--abort'".to_string())
-        }
+        Some(ActiveSequenceKind::Known(SequenceKind::Revert)) => Some(format_revert_notice()),
         Some(ActiveSequenceKind::Known(SequenceKind::Rebase)) => {
             Some("rebase in progress; run 'libra rebase --continue' or '--abort'".to_string())
         }
@@ -47,6 +45,40 @@ pub(super) async fn sequence_notice() -> CliResult<Option<String>> {
         // Merge has its own dedicated rendering below.
         Some(ActiveSequenceKind::Known(SequenceKind::Merge)) | None => None,
     })
+}
+
+/// Format Git's human status advisory for an active `revert` operation,
+/// reading the worktree's `revert-state.json` (shared identically across
+/// SQLite and Redb backends) for the abbreviated reverted commit OID.
+fn format_revert_notice() -> String {
+    let gitdir = crate::internal::worktree_scope::WorktreeScope::request_scope()
+        .map(|ctx| ctx.gitdir)
+        .or_else(|| util::request_worktree_gitdir().ok());
+    let short_oid = gitdir.as_deref().and_then(|dir| {
+        crate::command::revert::revert_state_for_pseudo_refs(dir)
+            .ok()
+            .flatten()
+            .map(|(_orig_head, reverted_commit)| {
+                crate::utils::text::short_display_hash(&reverted_commit).to_string()
+            })
+            .filter(|oid| !oid.is_empty())
+    });
+    let has_unmerged = gitdir
+        .as_deref()
+        .and_then(|dir| Index::load(dir.join("index")).ok())
+        .is_some_and(|index| !unmerged::collect(&index).is_empty());
+    let header = match short_oid {
+        Some(oid) => format!("You are currently reverting commit {oid}."),
+        None => "You are currently reverting a commit.".to_string(),
+    };
+    let next_step = if has_unmerged {
+        "  (fix conflicts and run \"libra revert --continue\")"
+    } else {
+        "  (all conflicts fixed: run \"libra revert --continue\")"
+    };
+    format!(
+        "{header}\n{next_step}\n  (use \"libra revert --skip\" to skip this patch)\n  (use \"libra revert --abort\" to cancel the revert operation)"
+    )
 }
 
 impl StatusData {
@@ -173,6 +205,12 @@ pub(super) async fn collect_status_data_with_budget(
         .iter()
         .map(|entry| entry.path.clone())
         .collect::<HashSet<_>>();
+    // An unresolved conflict has stages 1/2/3 and no stage-0 entry, so naive
+    // HEAD-vs-stage-0 and stage-0-vs-worktree diffs misclassify it as both a
+    // staged deletion and an untracked file. Exclude unmerged paths from both
+    // lists upfront so human, JSON, short, porcelain, and rename detection all
+    // report only the unmerged entry (`GIC-04` / `TC-2773` / `TC-2804`).
+    staged.deleted.retain(|path| !unmerged_paths.contains(path));
     unstaged.new.retain(|path| !unmerged_paths.contains(path));
     let ignored_files = worktree
         .ignored_files
@@ -227,23 +265,6 @@ pub(super) async fn collect_status_data_with_budget(
             rename_limit: extras.rename_limit,
             comparison_budget: Some(status_comparison_budget()),
         };
-        // An unresolved conflict is NOT a staged deletion for rename
-        // pairing: the stage-0-less index classifies it as deleted, and a
-        // same-content staged addition could otherwise consume it as a
-        // rename SOURCE — emitting a `2` record for a path whose only
-        // truthful spelling is the unmerged `u` row. Pull conflicts out
-        // for the detection pass only and restore them after, leaving
-        // every format's classification of the conflict itself untouched
-        // (2026-08-06 R0-5 review).
-        let conflicted_staged_deletes: Vec<PathBuf> = staged
-            .deleted
-            .iter()
-            .filter(|path| unmerged_paths.contains(*path))
-            .cloned()
-            .collect();
-        if !conflicted_staged_deletes.is_empty() {
-            staged.deleted.retain(|path| !unmerged_paths.contains(path));
-        }
         detect_renames_in_changes(
             &mut staged,
             &config,
@@ -253,10 +274,6 @@ pub(super) async fn collect_status_data_with_budget(
             &mut rename_stats,
             &mut rename_budgets,
         );
-        if !conflicted_staged_deletes.is_empty() {
-            staged.deleted.extend(conflicted_staged_deletes);
-            staged.deleted.sort();
-        }
         // §B.3.1 Git default: unstaged "new" entries are untracked paths,
         // which may only be consumed as rename destinations under the
         // `status.renameUntracked` extension. Skipping detection keeps a

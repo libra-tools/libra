@@ -14,6 +14,10 @@ env:
 jobs:
   build-and-upload:
     runs-on: ${{ matrix.target.runner }}
+    env:
+      # Override .cargo/config.toml's 16 GiB [build] jobs = 2 guardrail on
+      # GitHub-hosted release runners so dual-channel builds keep full speed.
+      CARGO_BUILD_JOBS: ${{ vars.LIBRA_CARGO_BUILD_JOBS || '4' }}
     permissions:
       contents: read
       id-token: write # only to obtain short-term upload URLs from the broker
@@ -131,6 +135,25 @@ jobs:
 
           stage_unix_binary "target-stable/${{ matrix.target.rust }}/release/${{ matrix.component }}" "build-stable" "$BINARY_NAME"
           stage_unix_binary "target-beta/${{ matrix.target.rust }}/release/${{ matrix.component }}" "build-beta" "$BINARY_NAME"
+
+      - name: Run Windows pinned-workdir regression test
+        if: matrix.target.os == 'windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          $env:RUSTFLAGS = "-C link-args=/STACK:0x1000000"
+          $env:RUST_MIN_STACK = "16777216"
+          $testName = "utils::util::test::windows_pinned_workdir_nested_repo_pointer_respects_bounds_and_reparse_points"
+          foreach ($features in @("storage-sqlite", "storage-redb,storage-queue")) {
+            Write-Output "Running Windows regression test ($features): $testName"
+            $out = (& cargo test --locked --target ${{ matrix.target.rust }} --no-default-features --features $features -p libra-core --lib $testName -- --exact --nocapture)
+            $out | ForEach-Object { Write-Output $_ }
+            if ($LASTEXITCODE -ne 0) { throw "Windows regression test ($features) failed with exit code $LASTEXITCODE" }
+            if (-not (($out -join "`n") -match 'test result: ok\. 1 passed; 0 failed;')) {
+              throw "Expected 1 passed Windows regression test ($features)"
+            }
+          }
 
       - name: Build Dual-Channel Binaries (Windows)
         if: matrix.target.os == 'windows'

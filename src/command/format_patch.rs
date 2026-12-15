@@ -192,6 +192,11 @@ pub struct FormatPatchArgs {
     #[arg(long = "cover-from-description", value_name = "MODE")]
     pub cover_from_description: Option<String>,
 
+    /// Read the cover-letter description from FILE instead of
+    /// `branch.<name>.description` (`--description-file`).
+    #[arg(long = "description-file", value_name = "FILE")]
+    pub description_file: Option<PathBuf>,
+
     /// Show the difference between REV's tree and the last patch's tree in the
     /// cover letter (`--interdiff`).
     #[arg(long = "interdiff", value_name = "REV")]
@@ -387,9 +392,9 @@ pub struct FormatPatchArgs {
     #[arg(long = "no-relative", overrides_with = "relative")]
     pub no_relative: bool,
 
-    /// Git's revision-set `--all` selector is not implemented here; accepted
-    /// so the refusal names the missing feature.
-    #[arg(long = "all", hide = true)]
+    /// Export commits reachable from all repository refs (branches, remotes,
+    /// tags, and HEAD).
+    #[arg(long = "all")]
     pub all_refs: bool,
 
     /// Do not show the diffstat summary before the diff (Git's `-p` is the
@@ -711,7 +716,7 @@ enum FormatPatchError {
     #[error("invalid ident line: {0}")]
     InvalidFromIdent(String),
 
-    #[error("invalid cover from description mode '{0}'")]
+    #[error("{0}: invalid cover from description mode")]
     InvalidCoverMode(String),
 
     #[error("failed to write patch file '{}': {detail}", .path.display())]
@@ -739,9 +744,9 @@ impl From<FormatPatchError> for CliError {
                 .with_stable_code(StableErrorCode::CliInvalidTarget),
             FormatPatchError::InvalidFromIdent(_) => CliError::failure(err.to_string())
                 .with_stable_code(StableErrorCode::CliInvalidArguments),
-            FormatPatchError::InvalidCoverMode(_) => {
-                CliError::fatal(err.to_string()).with_stable_code(StableErrorCode::CliInvalidTarget)
-            }
+            FormatPatchError::InvalidCoverMode(_) => CliError::fatal(err.to_string())
+                .with_exit_code(128)
+                .with_stable_code(StableErrorCode::CliInvalidTarget),
             FormatPatchError::IdentityMissing(_) | FormatPatchError::IdentityInvalid(_) => {
                 CliError::fatal(err.to_string()).with_stable_code(StableErrorCode::CliInvalidTarget)
             }
@@ -777,7 +782,8 @@ pub(crate) fn validate_cli_args(args: &FormatPatchArgs) -> CliResult<()> {
         && !matches!(mode, "default" | "none" | "message" | "subject" | "auto")
     {
         return Err(
-            CliError::failure(format!("invalid cover from description mode '{mode}'"))
+            CliError::fatal(format!("{mode}: invalid cover from description mode"))
+                .with_exit_code(128)
                 .with_stable_code(StableErrorCode::CliInvalidArguments),
         );
     }
@@ -785,6 +791,7 @@ pub(crate) fn validate_cli_args(args: &FormatPatchArgs) -> CliResult<()> {
     if args.stdout && args.output.is_some() {
         return Err(
             CliError::fatal("options '--stdout' and '--output' cannot be used together")
+                .with_exit_code(128)
                 .with_stable_code(StableErrorCode::CliInvalidArguments),
         );
     }
@@ -793,6 +800,7 @@ pub(crate) fn validate_cli_args(args: &FormatPatchArgs) -> CliResult<()> {
         return Err(CliError::fatal(
             "options '--output' and '--output-directory' cannot be used together",
         )
+        .with_exit_code(128)
         .with_stable_code(StableErrorCode::CliInvalidArguments));
     }
 
@@ -800,6 +808,7 @@ pub(crate) fn validate_cli_args(args: &FormatPatchArgs) -> CliResult<()> {
         return Err(CliError::fatal(
             "options '--stdout' and '--output-directory' cannot be used together",
         )
+        .with_exit_code(128)
         .with_stable_code(StableErrorCode::CliInvalidArguments));
     }
 
@@ -816,9 +825,9 @@ pub(crate) fn validate_cli_args(args: &FormatPatchArgs) -> CliResult<()> {
             None
         };
         if let Some(message) = conflict {
-            return Err(
-                CliError::fatal(message).with_stable_code(StableErrorCode::CliInvalidArguments)
-            );
+            return Err(CliError::fatal(message)
+                .with_exit_code(128)
+                .with_stable_code(StableErrorCode::CliInvalidArguments));
         }
     }
 
@@ -940,12 +949,14 @@ pub async fn execute_safe(mut args: FormatPatchArgs, output: &OutputConfig) -> C
         if args.interdiff.is_some() {
             return Err(
                 CliError::fatal("--interdiff requires --cover-letter or single patch")
+                    .with_exit_code(128)
                     .with_stable_code(StableErrorCode::CliInvalidArguments),
             );
         }
         if args.range_diff.is_some() {
             return Err(
                 CliError::fatal("--range-diff requires --cover-letter or single patch")
+                    .with_exit_code(128)
                     .with_stable_code(StableErrorCode::CliInvalidArguments),
             );
         }
@@ -965,13 +976,6 @@ pub async fn execute_safe(mut args: FormatPatchArgs, output: &OutputConfig) -> C
             commit_list_cli || (args.interdiff.is_some() && commits.len() > 1)
         }
     };
-    if args.all_refs {
-        return Err(CliError::failure(
-            "format-patch --all is not supported: Libra's revision grammar does not expose the all-refs selector",
-        )
-        .with_stable_code(StableErrorCode::Unsupported)
-        .with_hint("name the branches explicitly, for example `libra format-patch main..topic`"));
-    }
 
     // An empty series is not an error: Git exits 0 and prints nothing (only an
     // unresolvable revision or a repository with no commits is fatal), so
@@ -1023,8 +1027,12 @@ pub async fn execute_safe(mut args: FormatPatchArgs, output: &OutputConfig) -> C
     let mut rendered = Vec::with_capacity(total + usize::from(args.cover_letter));
     if args.cover_letter {
         let series_stat = cover_letter_series_stat(&args, &commits).await?;
-        let description = cover_letter_description(&args).await?;
         let description_mode = args.cover_from_description.as_deref().unwrap_or("default");
+        let description = if description_mode == "none" {
+            None
+        } else {
+            cover_letter_description(&args).await?
+        };
         // Git's cover letter defaults `From:` to the execution-time committer
         // identity when no `--from`/`format.from` overrides it; patches keep
         // their author.
@@ -1190,19 +1198,137 @@ struct RenderedPatch {
 // Revision range resolution
 // ---------------------------------------------------------------------------
 
+/// Collect all commit OIDs reachable from repository refs (local branches,
+/// remote-tracking branches, tags peeling to commits, other generic refs
+/// peeling to commits, and `HEAD`) via storage-agnostic ref APIs (SQLite +
+/// Redb).
+async fn collect_all_ref_commit_tips() -> Result<Vec<ObjectHash>, CliError> {
+    use git_internal::internal::object::types::ObjectType;
+
+    use crate::internal::{
+        branch::Branch,
+        head::Head,
+        tag::{self, TagObject},
+    };
+
+    let mut named_refs: Vec<(String, ObjectHash)> = Vec::new();
+    let mut seen_names: HashSet<String> = HashSet::new();
+
+    let branches = Branch::list_branches_result(None).await.map_err(|error| {
+        CliError::fatal(format!("failed to list branches for --all: {error}"))
+            .with_exit_code(128)
+            .with_stable_code(StableErrorCode::IoReadFailed)
+    })?;
+    for branch in branches {
+        let full = if branch.name.starts_with("refs/") {
+            branch.name
+        } else {
+            format!("refs/heads/{}", branch.name)
+        };
+        if seen_names.insert(full.clone()) {
+            named_refs.push((full, branch.commit));
+        }
+    }
+
+    let remote_branches = Branch::list_all_remote_branches_result()
+        .await
+        .map_err(|error| {
+            CliError::fatal(format!("failed to list remote branches for --all: {error}"))
+                .with_exit_code(128)
+                .with_stable_code(StableErrorCode::IoReadFailed)
+        })?;
+    for branch in remote_branches {
+        if let Some(remote) = branch.remote {
+            let short = branch
+                .name
+                .strip_prefix(&format!("refs/remotes/{remote}/"))
+                .unwrap_or(&branch.name);
+            let full = format!("refs/remotes/{remote}/{short}");
+            if seen_names.insert(full.clone()) {
+                named_refs.push((full, branch.commit));
+            }
+        }
+    }
+
+    let generic_refs = Branch::list_generic_refs_result().await.map_err(|error| {
+        CliError::fatal(format!("failed to list generic refs for --all: {error}"))
+            .with_exit_code(128)
+            .with_stable_code(StableErrorCode::IoReadFailed)
+    })?;
+    for (full, oid) in generic_refs {
+        if full.starts_with("refs/heads/")
+            || full.starts_with("refs/remotes/")
+            || full.starts_with("refs/tags/")
+            || full.starts_with("refs/replace/")
+        {
+            continue;
+        }
+        if let Ok((commit_id, ObjectType::Commit)) = util::peel_to_non_tag_typed(oid, &full)
+            && seen_names.insert(full.clone())
+        {
+            named_refs.push((full, commit_id));
+        }
+    }
+
+    let tags = tag::list().await.map_err(|error| {
+        CliError::fatal(format!("failed to list tags for --all: {error}"))
+            .with_exit_code(128)
+            .with_stable_code(StableErrorCode::IoReadFailed)
+    })?;
+    for t in tags {
+        let full = format!("refs/tags/{}", t.name);
+        let commit_id = match t.object {
+            TagObject::Commit(commit) => Some(commit.id),
+            TagObject::Tag(tag_obj) => {
+                match util::peel_to_non_tag_typed(tag_obj.object_hash, &full) {
+                    Ok((id, ObjectType::Commit)) => Some(id),
+                    _ => None,
+                }
+            }
+            TagObject::Tree(_) | TagObject::Blob(_) => None,
+        };
+        if let Some(commit_id) = commit_id
+            && seen_names.insert(full.clone())
+        {
+            named_refs.push((full, commit_id));
+        }
+    }
+
+    named_refs.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut tips: Vec<ObjectHash> = Vec::with_capacity(named_refs.len() + 1);
+    let mut seen_oids: HashSet<ObjectHash> = HashSet::new();
+    for (_, oid) in named_refs {
+        if seen_oids.insert(oid) {
+            tips.push(oid);
+        }
+    }
+
+    if let Some(head_commit) = Head::current_commit_result().await.map_err(|error| {
+        CliError::fatal(format!("failed to resolve HEAD for --all: {error}"))
+            .with_exit_code(128)
+            .with_stable_code(StableErrorCode::IoReadFailed)
+    })? && seen_oids.insert(head_commit)
+    {
+        tips.push(head_commit);
+    }
+
+    Ok(tips)
+}
+
 /// Resolve `A..B` or a single revision into the ordered list of non-merge
 /// commits to export (oldest first).  The excluded side (`A`) is reachable
 /// from the included side (`B`); commits equal to or reachable from `A` are
 /// stripped.
 async fn resolve_range_commits(args: &FormatPatchArgs) -> Result<Vec<Commit>, CliError> {
-    let mut specs: Vec<String> = if args.revisions.is_empty() {
+    let mut specs: Vec<String> = if args.revisions.is_empty() && !args.all_refs {
         vec!["HEAD".to_string()]
     } else {
         args.revisions.clone()
     };
     let mut includes: Vec<String> = Vec::new();
     let mut excludes: Vec<String> = Vec::new();
-    let mut range_mode = false;
+    let mut range_mode = args.all_refs;
     for spec in specs.drain(..) {
         if let Some(rest) = spec.strip_prefix('^') {
             excludes.push(if rest.is_empty() {
@@ -1225,6 +1351,11 @@ async fn resolve_range_commits(args: &FormatPatchArgs) -> Result<Vec<Commit>, Cl
             range_mode = true;
         } else {
             includes.push(spec);
+        }
+    }
+    if args.all_refs {
+        for oid in collect_all_ref_commit_tips().await? {
+            includes.push(oid.to_string());
         }
     }
 
@@ -2043,6 +2174,9 @@ async fn auto_base_commit(
         };
         tips.push(resolve_single_rev(positive).await?);
     }
+    if args.all_refs {
+        tips.extend(collect_all_ref_commit_tips().await?);
+    }
     if tips.is_empty() {
         tips.push(resolve_single_rev("HEAD").await?);
     }
@@ -2122,6 +2256,12 @@ async fn build_base_block(
     } else {
         resolve_single_rev(base_spec).await?
     };
+
+    if commits.iter().any(|c| c.id == base) {
+        return Err(CliError::fatal("base commit shouldn't be in revision list")
+            .with_exit_code(128)
+            .with_stable_code(StableErrorCode::CliInvalidTarget));
+    }
 
     // The series applies on top of the first patch's parent.
     let Some(series_parent) = commits[0].parent_commit_ids.first().copied() else {
@@ -2316,11 +2456,29 @@ fn push_threading_headers(
 // Cover letter
 // ---------------------------------------------------------------------------
 
-/// Read `branch.<name>.description` for the branch Git would use: the current
-/// branch for an empty selector or a single bare revision (which implies
-/// `<rev>..HEAD`), otherwise the unique positive revision's branch.
+/// Read the cover-letter description from `--description-file` when supplied,
+/// otherwise read `branch.<name>.description` for the branch Git would use:
+/// the current branch for an empty selector or a single bare revision (which
+/// implies `<rev>..HEAD`), otherwise the unique positive revision's branch.
 async fn cover_letter_description(args: &FormatPatchArgs) -> Result<Option<String>, CliError> {
     use crate::internal::{branch::Branch, config::ConfigKv, head::Head};
+
+    if let Some(path) = args.description_file.as_deref() {
+        let raw = std::fs::read_to_string(path).map_err(|error| {
+            CliError::fatal(format!(
+                "unable to read branch description file '{}': {error}",
+                path.display()
+            ))
+            .with_exit_code(128)
+            .with_stable_code(StableErrorCode::IoReadFailed)
+        })?;
+        let value = raw.trim_end_matches('\n').to_string();
+        return if value.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(value))
+        };
+    }
 
     let mut positive: Vec<&str> = Vec::new();
     let mut special = false;
@@ -2599,12 +2757,68 @@ async fn cover_letter_series_stat(
     let diff_args = crate::command::diff::DiffArgs::try_parse_from(&argv)
         .map_err(|error| CliError::command_usage(error.to_string()))?;
     let output = crate::command::diff::run_diff_for_service(diff_args).await?;
-    let stat = crate::command::diff::render::format_diff_stat_output(&output);
+    let stat = format_stat_and_summary(&output);
     if stat.is_empty() {
         Ok(None)
     } else {
         Ok(Some(stat))
     }
+}
+
+/// Format diffstat together with `--summary` lines (`rename`, `copy`,
+/// `create mode`, `delete mode`, `mode change`), matching Git's
+/// `DIFF_FORMAT_DIFFSTAT | DIFF_FORMAT_SUMMARY` default for `format-patch`.
+fn format_stat_and_summary(output: &crate::command::diff::DiffOutput) -> String {
+    let mut stat = crate::command::diff::render::format_diff_stat_output(output);
+    let summary = crate::command::diff::render::format_diff_summary(output);
+    if !summary.is_empty() {
+        if !stat.is_empty() {
+            stat.push('\n');
+        }
+        stat.push_str(&summary);
+    }
+    stat
+}
+
+/// Recursively collect repository-relative file paths and octal modes from a
+/// tree object so root-commit `format-patch` output can emit `create mode`
+/// summary lines matching Git.
+fn collect_tree_modes(
+    tree_id: &ObjectHash,
+    prefix: &str,
+    out: &mut std::collections::BTreeMap<String, u32>,
+) -> CliResult<()> {
+    use git_internal::internal::object::tree::{Tree, TreeItemMode};
+
+    let tree = crate::command::load_object::<Tree>(tree_id).map_err(|error| {
+        CliError::fatal(format!(
+            "failed to read tree object {tree_id} while computing format-patch summary: {error}"
+        ))
+        .with_stable_code(StableErrorCode::IoReadFailed)
+    })?;
+    for item in &tree.tree_items {
+        let path = if prefix.is_empty() {
+            item.name.clone()
+        } else {
+            format!("{prefix}/{}", item.name)
+        };
+        match item.mode {
+            TreeItemMode::Tree => collect_tree_modes(&item.id, &path, out)?,
+            TreeItemMode::Blob => {
+                out.insert(path, 0o100644);
+            }
+            TreeItemMode::BlobExecutable => {
+                out.insert(path, 0o100755);
+            }
+            TreeItemMode::Link => {
+                out.insert(path, 0o120000);
+            }
+            TreeItemMode::Commit => {
+                out.insert(path, 0o160000);
+            }
+        }
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -3363,7 +3577,7 @@ async fn diff_engine_patch_parts(
         let diff_args = crate::command::diff::DiffArgs::try_parse_from(&argv)
             .map_err(|error| CliError::command_usage(error.to_string()))?;
         let output = crate::command::diff::run_diff_for_service(diff_args).await?;
-        let stat = crate::command::diff::render::format_diff_stat_output(&output);
+        let stat = format_stat_and_summary(&output);
         let numstat = crate::command::diff::render::format_numstat_output(&output, false);
         let mut patch = crate::command::diff::render::format_unified_diff(&output);
         if !patch.is_empty() && !patch.ends_with('\n') {
@@ -3372,17 +3586,43 @@ async fn diff_engine_patch_parts(
         return Ok((stat, numstat, patch));
     }
     let mut stat = String::new();
+    let rel_prefix = relative_prefix(args)?;
     if let Ok(mut stats) = log::compute_commit_stat(commit, vec![]).await {
-        if let Some(prefix) = relative_prefix(args)? {
-            stats.retain(|record| record.path.starts_with(&prefix));
-            for record in &mut stats {
-                record.path = record.path[prefix.len()..].to_string();
-            }
+        if let Some(prefix) = rel_prefix.as_deref() {
+            stats.retain_mut(|record| {
+                let Some(stripped) = strip_relative_dir_prefix(&record.path, prefix) else {
+                    return false;
+                };
+                record.path = stripped.to_string();
+                true
+            });
         }
         stat = format_diffstat_plain(&stats);
     }
-    let patch =
-        log::generate_diff_with_options(commit, vec![], &commit_diff_options(args)?).await?;
+    let mut root_modes = std::collections::BTreeMap::new();
+    collect_tree_modes(&commit.tree_id, "", &mut root_modes)?;
+    let summary_lines: Vec<String> = root_modes
+        .into_iter()
+        .filter_map(|(path, mode)| {
+            let display_path = if let Some(prefix) = rel_prefix.as_deref() {
+                strip_relative_dir_prefix(&path, prefix)?.to_string()
+            } else {
+                path
+            };
+            Some(format!(" create mode {mode:06o} {display_path}"))
+        })
+        .collect();
+    let stat_trimmed = stat.trim_end_matches('\n');
+    stat = if summary_lines.is_empty() {
+        stat_trimmed.to_string()
+    } else if stat_trimmed.is_empty() {
+        summary_lines.join("\n")
+    } else {
+        format!("{stat_trimmed}\n{}", summary_lines.join("\n"))
+    };
+    let patch = crate::command::diff::canonicalize_hunk_headers(
+        &log::generate_diff_with_options(commit, vec![], &commit_diff_options(args)?).await?,
+    );
     Ok((stat, String::new(), patch))
 }
 
@@ -3390,6 +3630,15 @@ async fn diff_engine_patch_parts(
 /// view never matches a tracked path, so no diff is rendered (Git exits 0 with
 /// an empty patch body).
 const RELATIVE_OUTSIDE: &str = "\u{0}";
+
+/// Strip a normalized directory prefix at a path-component boundary (e.g.
+/// `"foo"` strips `"foo/a.txt"` -> `Some("a.txt")` and rejects `"foobar/a.txt"`).
+fn strip_relative_dir_prefix<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
+    if prefix == RELATIVE_OUTSIDE {
+        return None;
+    }
+    path.strip_prefix(prefix)?.strip_prefix('/')
+}
 
 /// Normalize a repository-root-relative prefix (no leading/trailing slash).
 fn normalize_relative_path(raw: &str) -> Option<String> {
@@ -4037,7 +4286,8 @@ fn encode_rfc2047_header(prefix_cols: usize, value: &str, kind: Rfc2047Kind) -> 
 /// Format a `From:` header line (including trailing `\n`), applying Git's
 /// RFC 2047 address-phrase encoding when `encode_email_headers` is enabled and
 /// folding `<email>` onto a continuation line when the encoded phrase leaves
-/// insufficient room within 78 columns.
+/// insufficient room within 78 columns; otherwise folds plain ASCII or raw
+/// UTF-8 (`--no-encode-email-headers`) values at 78 display columns.
 fn format_from_header(name: &str, email: &str, encode_email_headers: bool) -> String {
     const PREFIX: &str = "From: ";
     const MAX_HEADER_COLS: usize = 78;
@@ -4053,35 +4303,42 @@ fn format_from_header(name: &str, email: &str, encode_email_headers: bool) -> St
         }
         return format!("{PREFIX}{encoded} <{email}>\n");
     }
-    format!("{PREFIX}{name} <{email}>\n")
+    let value = if name.is_empty() {
+        format!("<{email}>")
+    } else {
+        format!("{name} <{email}>")
+    };
+    let mut folded = wrap_mail_header_plain(PREFIX, &value);
+    folded.push('\n');
+    folded
 }
 
-/// Fold a plain (non-RFC-2047) `Subject:` header at 78 display columns on word
-/// boundaries with a single-space continuation indent, matching Git's
-/// `strbuf_add_wrapped_bytes` (`pretty.c:2115-2131`) using Unicode display
-/// widths (`utf8_width`) in a single linear pass.
-fn wrap_subject_plain(prefix: &str, subject: &str) -> String {
+/// Fold a plain (non-RFC-2047) email header (`From:`, `Subject:`, etc.) at 78
+/// display columns on word boundaries with a single-space continuation indent,
+/// matching Git's `strbuf_add_wrapped_bytes` (`pretty.c:2115-2131`) using
+/// Unicode display widths (`utf8_width`) in a single linear pass.
+fn wrap_mail_header_plain(prefix: &str, value: &str) -> String {
     use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-    const MAX_SUBJECT_COLS: usize = 78;
+    const MAX_HEADER_COLS: usize = 78;
 
     #[derive(Clone, Copy)]
     enum PendingBreak {
         /// Break directly after `prefix` (keeping its trailing space) when the
-        /// first word of `subject` overflows line 1; unflushed text starts at
-        /// byte 0 of `subject`.
+        /// first word of `value` overflows line 1; unflushed text starts at
+        /// byte 0 of `value`.
         AfterPrefix,
-        /// Break at the single ASCII space byte at `space_idx` in `subject`
+        /// Break at the single ASCII space byte at `space_idx` in `value`
         /// (replacing it with `"\n "`); unflushed word starts at `space_idx + 1`.
         AfterSpace(usize),
     }
 
-    let mut out = String::with_capacity(prefix.len() + subject.len() + subject.len() / 64 + 16);
+    let mut out = String::with_capacity(prefix.len() + value.len() + value.len() / 64 + 16);
     out.push_str(prefix);
     let mut col = UnicodeWidthStr::width(prefix);
     let mut pending = prefix.ends_with(' ').then_some(PendingBreak::AfterPrefix);
 
-    for (idx, ch) in subject.char_indices() {
+    for (idx, ch) in value.char_indices() {
         let ch_width = UnicodeWidthChar::width(ch).unwrap_or(0);
         let next_idx = idx + ch.len_utf8();
 
@@ -4091,7 +4348,7 @@ fn wrap_subject_plain(prefix: &str, subject: &str) -> String {
                     PendingBreak::AfterPrefix => 0,
                     PendingBreak::AfterSpace(space_idx) => space_idx,
                 };
-                out.push_str(&subject[flush_start..idx]);
+                out.push_str(&value[flush_start..idx]);
             }
             pending = Some(PendingBreak::AfterSpace(idx));
             col += ch_width;
@@ -4102,14 +4359,14 @@ fn wrap_subject_plain(prefix: &str, subject: &str) -> String {
             col += ch_width;
         }
 
-        if col > MAX_SUBJECT_COLS
+        if col > MAX_HEADER_COLS
             && let Some(bp) = pending.take()
         {
             let tail_start = match bp {
                 PendingBreak::AfterPrefix => 0,
                 PendingBreak::AfterSpace(space_idx) => space_idx + 1,
             };
-            let tail = &subject[tail_start..next_idx];
+            let tail = &value[tail_start..next_idx];
             out.push_str("\n ");
             out.push_str(tail);
             col = 1 + UnicodeWidthStr::width(tail);
@@ -4121,7 +4378,7 @@ fn wrap_subject_plain(prefix: &str, subject: &str) -> String {
             PendingBreak::AfterPrefix => 0,
             PendingBreak::AfterSpace(space_idx) => space_idx,
         };
-        out.push_str(&subject[flush_start..]);
+        out.push_str(&value[flush_start..]);
     }
     out
 }
@@ -4135,7 +4392,7 @@ fn format_subject_header(prefix: &str, subject: &str, encode_email_headers: bool
         let encoded = encode_rfc2047_header(prefix_cols, subject, Rfc2047Kind::Subject);
         return format!("{prefix}{encoded}\n");
     }
-    let mut folded = wrap_subject_plain(prefix, subject);
+    let mut folded = wrap_mail_header_plain(prefix, subject);
     folded.push('\n');
     folded
 }
@@ -4289,12 +4546,12 @@ mod tests {
     }
 
     #[test]
-    fn wrap_subject_plain_matches_reference_semantics_and_runs_linear_on_long_subjects() {
+    fn wrap_mail_header_plain_matches_reference_semantics_and_runs_linear_on_long_subjects() {
         use std::time::Instant;
 
         use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-        use super::wrap_subject_plain;
+        use super::{format_from_header, wrap_mail_header_plain};
 
         fn reference_wrap(prefix: &str, subject: &str) -> String {
             const MAX_SUBJECT_COLS: usize = 78;
@@ -4369,11 +4626,36 @@ mod tests {
         ];
         for (prefix, subject) in cases {
             assert_eq!(
-                wrap_subject_plain(prefix, subject),
+                wrap_mail_header_plain(prefix, subject),
                 reference_wrap(prefix, subject),
                 "linear wrap must match reference for prefix={prefix:?}, subject={subject:?}"
             );
         }
+
+        // DFP-24 (#886): long non-ASCII From: header under --no-encode-email-headers
+        // folds at 78 display columns into exact [77, 76, 34] line widths.
+        let long_nonascii_name = std::iter::repeat_n("Foö Bar", 22)
+            .collect::<Vec<_>>()
+            .join(" ");
+        let folded_from = format_from_header(&long_nonascii_name, "a@b", false);
+        let from_lines: Vec<&str> = folded_from.lines().collect();
+        let widths: Vec<usize> = from_lines
+            .iter()
+            .map(|line| UnicodeWidthStr::width(*line))
+            .collect();
+        assert_eq!(widths, vec![77, 76, 34]);
+        assert!(from_lines[1].starts_with(' '));
+        assert!(from_lines[2].starts_with(' '));
+        assert_eq!(
+            folded_from.trim_end_matches('\n').replace("\n ", " "),
+            format!("From: {long_nonascii_name} <a@b>")
+        );
+
+        // Short From: stays on a single line.
+        assert_eq!(
+            format_from_header("Alice", "alice@example.com", false),
+            "From: Alice <alice@example.com>\n"
+        );
 
         // Linear-time regression check: 100k+ char subject with frequent spaces
         // (would be quadratic with mid-string insert/replace + suffix re-scan).
@@ -4384,7 +4666,7 @@ mod tests {
         assert!(long_subject.len() >= 99_999);
 
         let start = Instant::now();
-        let folded = wrap_subject_plain("Subject: [PATCH] ", &long_subject);
+        let folded = wrap_mail_header_plain("Subject: [PATCH] ", &long_subject);
         let elapsed = start.elapsed();
 
         assert!(

@@ -7,14 +7,16 @@
 //! `[schema_ver: u16_le][postcard]` envelopes (`crate::storage::codec`).
 
 use std::{
-    collections::{BTreeSet, BinaryHeap, HashSet},
+    cmp::Reverse,
+    collections::{BTreeMap, BTreeSet, BinaryHeap, HashSet},
     fs, io,
+    ops::Bound,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use async_trait::async_trait;
@@ -40,21 +42,22 @@ use crate::{
             AiThreadRecord, AiValidationReportRecord, ApprovedPermissionRecord,
             AutomationLogRecord, BisectStateRecord, BridgeIndexPublicationRecord,
             ChangeIdentityRecord, ChangePredecessorRecord, ChangeRevisionRecord, GitStateStore,
-            INITIAL_WORKTREE_REGISTRY_CAPABILITIES, LayerPathRecord, LayerRecord,
-            MEMORY_BY_PATH_INDEX_NAME, MemoryEpisodeBundle, MemoryEpisodeEvidenceRecord,
-            MemoryEpisodePathRecord, MemoryEpisodeRecord, MemoryEpisodeSearchDocRecord,
-            MemoryPathRecallMatch, MemoryProjectionReplaceScope, MemoryProjectionStateRecord,
-            MemorySourceKind, OP_HEAD_GENERATION_SENTINEL, OperationHeadCasOutcome,
+            INITIAL_WORKTREE_REGISTRY_CAPABILITIES, LAYER_PATHS_BY_LAYER_INDEX_NAME,
+            LayerPathRecord, LayerRecord, MEMORY_BY_PATH_INDEX_NAME, MemoryEpisodeBundle,
+            MemoryEpisodeEvidenceRecord, MemoryEpisodePathRecord, MemoryEpisodeRecord,
+            MemoryEpisodeSearchDocRecord, MemoryPathRecallMatch, MemoryProjectionReplaceScope,
+            MemoryProjectionStateRecord, MemorySourceKind, OP_HEAD_GENERATION_SENTINEL,
+            OPERATIONS_BY_REPO_TIME_INDEX_NAME, OperationHeadCasOutcome,
             OperationHeadConvergeOutcome, OperationHeadsSnapshot, OperationJournalRecord,
             OperationRecord, RB05_WORKFLOW_STATE_SOURCE_TABLES,
             RB05B_AI_MEMORY_BRIDGE_SOURCE_TABLES, RebaseStateRecord, SequenceStateRecord,
-            SourceCallLogRecord, SparseViewSnapshot, WorkingDirtyEntryRecord,
-            WorkingDirtyMetaRecord, WorkspaceLeaseAcquireOutcome, WorkspaceLeaseMutationOutcome,
-            WorkspaceRecordKind, WorkspaceRecordRow, WorkspaceRecordState, WorktreeIntentRecord,
-            WorktreeIntentWrite, WorktreeLifecycleRecord, invert_ended_at,
-            memory_outcome_rank_weight, memory_recall_directory_prefixes,
-            memory_recall_rank_descendant_ranges, normalize_op_heads,
-            validate_ai_decision_proposal, validate_ai_final_decision,
+            SourceCallLogRecord, SparseViewSnapshot, WORKSPACES_BY_REPO_INDEX_NAME,
+            WORKSPACES_BY_REPO_STATE_INDEX_NAME, WorkingDirtyEntryRecord, WorkingDirtyMetaRecord,
+            WorkspaceLeaseAcquireOutcome, WorkspaceLeaseMutationOutcome, WorkspaceRecordKind,
+            WorkspaceRecordRow, WorkspaceRecordState, WorktreeIntentRecord, WorktreeIntentWrite,
+            WorktreeLifecycleRecord, invert_ended_at, memory_outcome_rank_weight,
+            memory_recall_directory_prefixes, memory_recall_rank_descendant_ranges,
+            normalize_op_heads, validate_ai_decision_proposal, validate_ai_final_decision,
             validate_ai_index_intent_context_frame, validate_ai_index_intent_plan,
             validate_ai_index_intent_task, validate_ai_index_plan_step_task,
             validate_ai_index_run_event, validate_ai_index_run_patchset,
@@ -95,6 +98,10 @@ pub const GIT_STATE_CODEC_VERSION: u16 = 1;
 
 /// Default bounded write-lock timeout for [`RedbGitStateStore`] (`30s`).
 pub const DEFAULT_GIT_STATE_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Fail-closed row scan budget applied ONLY when a pre-existing legacy
+/// read-only `git.redb` lacks the workspace pagination secondary index tables.
+const MAX_UNINDEXED_SCAN_ROWS: usize = 10_000;
 
 const CHANGE_REVISION_BY_COMMIT_INDEX_NAME: &str = "change_revision_by_commit";
 const GIT_STATE_SEQ_TABLE_NAME: &str = "git_state_sequences";
@@ -149,6 +156,46 @@ pub const CHANGE_REVISION_BY_COMMIT_TABLE: TableDefinition<'static, (&str, &str)
     TableDefinition::new(CHANGE_REVISION_BY_COMMIT_INDEX_NAME);
 pub const GIT_STATE_SEQ_TABLE: TableDefinition<'static, &str, &[u8]> =
     TableDefinition::new(GIT_STATE_SEQ_TABLE_NAME);
+/// Same-transaction secondary index for `workspace_record` ordered by
+/// `(repo_id, workspace_id)` ASC for O(limit * log N) repo-scoped pagination.
+pub const WORKSPACES_BY_REPO_TABLE: TableDefinition<'static, (&str, &str), ()> =
+    TableDefinition::new(WORKSPACES_BY_REPO_INDEX_NAME);
+/// Same-transaction secondary index for `workspace_record` ordered by
+/// `(repo_id, state, workspace_id)` ASC for O(k * limit * log N) state-filtered
+/// repo-scoped pagination (`k <= 5` workspace states).
+pub const WORKSPACES_BY_REPO_STATE_TABLE: TableDefinition<'static, (&str, &str, &str), ()> =
+    TableDefinition::new(WORKSPACES_BY_REPO_STATE_INDEX_NAME);
+/// Same-transaction secondary index for `operation` ordered by
+/// `(repo_id, has_end_ts, encode_i64_asc(end_ts), encode_i64_asc(start_ts), op_id)` ASC
+/// so reverse range scans yield canonical `(end_ts DESC, start_ts DESC, op_id DESC)` in
+/// O(limit * log N) without scanning or decoding the full operation table.
+pub const OPERATIONS_BY_REPO_TIME_TABLE: TableDefinition<'static, (&str, u8, u64, u64, &str), ()> =
+    TableDefinition::new(OPERATIONS_BY_REPO_TIME_INDEX_NAME);
+/// Same-transaction secondary index for `layer_path` ordered by
+/// `(worktree_id, layer_name, path)` ASC so distinct materialized layer names jump in
+/// O(distinct_layers * log N).
+pub const LAYER_PATHS_BY_LAYER_TABLE: TableDefinition<'static, (&str, &str, &str), ()> =
+    TableDefinition::new(LAYER_PATHS_BY_LAYER_INDEX_NAME);
+
+#[inline]
+fn encode_i64_asc(v: i64) -> u64 {
+    (v as u64) ^ (1u64 << 63)
+}
+
+#[inline]
+fn encode_op_time_key(op: &OperationRecord) -> (&str, u8, u64, u64, &str) {
+    let (has_end_ts, end_ord) = match op.end_ts {
+        Some(ts) => (1u8, encode_i64_asc(ts)),
+        None => (0u8, encode_i64_asc(i64::MIN)),
+    };
+    (
+        op.repo_id.as_str(),
+        has_end_ts,
+        end_ord,
+        encode_i64_asc(op.start_ts),
+        op.op_id.as_str(),
+    )
+}
 
 // 29 RB-05b source tables (19 `ai_*`, 3 governance/audit, 5 `memory_*`, 2 bridge publication)
 pub const AI_THREAD_TABLE: TableDefinition<'static, &str, &[u8]> =
@@ -317,8 +364,17 @@ pub(crate) fn initialize_rb05_state_tables(wtx: &WriteTransaction) -> StorageRes
         .open_table(WORKSPACE_RECORD_TABLE)
         .map_err(|err| map_redb_table_err(err, "init workspace_record"))?;
     let _ = wtx
+        .open_table(WORKSPACES_BY_REPO_TABLE)
+        .map_err(|err| map_redb_table_err(err, "init workspaces_by_repo"))?;
+    let _ = wtx
+        .open_table(WORKSPACES_BY_REPO_STATE_TABLE)
+        .map_err(|err| map_redb_table_err(err, "init workspaces_by_repo_state"))?;
+    let _ = wtx
         .open_table(OPERATION_TABLE)
         .map_err(|err| map_redb_table_err(err, "init operation"))?;
+    let _ = wtx
+        .open_table(OPERATIONS_BY_REPO_TIME_TABLE)
+        .map_err(|err| map_redb_table_err(err, "init operations_by_repo_time"))?;
     let _ = wtx
         .open_table(OPERATION_PARENT_TABLE)
         .map_err(|err| map_redb_table_err(err, "init operation_parent"))?;
@@ -355,6 +411,9 @@ pub(crate) fn initialize_rb05_state_tables(wtx: &WriteTransaction) -> StorageRes
     let _ = wtx
         .open_table(LAYER_PATH_TABLE)
         .map_err(|err| map_redb_table_err(err, "init layer_path"))?;
+    let _ = wtx
+        .open_table(LAYER_PATHS_BY_LAYER_TABLE)
+        .map_err(|err| map_redb_table_err(err, "init layer_paths_by_layer"))?;
     let _ = wtx
         .open_table(SPARSE_VIEW_TABLE)
         .map_err(|err| map_redb_table_err(err, "init sparse_view"))?;
@@ -537,11 +596,142 @@ fn verify_rb05_tables_write(wtx: &WriteTransaction) -> StorageResult<()> {
     Ok(())
 }
 
+fn has_rb05_secondary_indexes(existing: &[String]) -> (bool, bool, bool, bool) {
+    let has_by_repo = existing.iter().any(|e| e == WORKSPACES_BY_REPO_INDEX_NAME);
+    let has_by_repo_state = existing
+        .iter()
+        .any(|e| e == WORKSPACES_BY_REPO_STATE_INDEX_NAME);
+    let has_ops_by_repo_time = existing
+        .iter()
+        .any(|e| e == OPERATIONS_BY_REPO_TIME_INDEX_NAME);
+    let has_layer_paths_by_layer = existing
+        .iter()
+        .any(|e| e == LAYER_PATHS_BY_LAYER_INDEX_NAME);
+    (
+        has_by_repo,
+        has_by_repo_state,
+        has_ops_by_repo_time,
+        has_layer_paths_by_layer,
+    )
+}
+
+fn backfill_operation_secondary_index(wtx: &WriteTransaction) -> StorageResult<()> {
+    let tbl = wtx
+        .open_table(OPERATION_TABLE)
+        .map_err(|err| map_redb_table_err(err, "open operation for index backfill"))?;
+    let mut idx = wtx
+        .open_table(OPERATIONS_BY_REPO_TIME_TABLE)
+        .map_err(|err| map_redb_table_err(err, "open operations_by_repo_time for backfill"))?;
+    for entry in tbl
+        .iter()
+        .map_err(|err| map_redb_storage_err(err, "iter operation for index backfill"))?
+    {
+        let (_, v) =
+            entry.map_err(|err| map_redb_storage_err(err, "read operation for index backfill"))?;
+        let row: OperationRecord = decode_versioned(v.value(), GIT_STATE_CODEC_VERSION)?;
+        idx.insert(encode_op_time_key(&row), ())
+            .map_err(|err| map_redb_storage_err(err, "backfill operations_by_repo_time"))?;
+    }
+    Ok(())
+}
+
+fn backfill_layer_path_secondary_index(wtx: &WriteTransaction) -> StorageResult<()> {
+    let tbl = wtx
+        .open_table(LAYER_PATH_TABLE)
+        .map_err(|err| map_redb_table_err(err, "open layer_path for index backfill"))?;
+    let mut idx = wtx
+        .open_table(LAYER_PATHS_BY_LAYER_TABLE)
+        .map_err(|err| map_redb_table_err(err, "open layer_paths_by_layer for backfill"))?;
+    for entry in tbl
+        .iter()
+        .map_err(|err| map_redb_storage_err(err, "iter layer_path for index backfill"))?
+    {
+        let (_, v) =
+            entry.map_err(|err| map_redb_storage_err(err, "read layer_path for index backfill"))?;
+        let row: LayerPathRecord = decode_versioned(v.value(), GIT_STATE_CODEC_VERSION)?;
+        idx.insert(
+            (
+                row.worktree_id.as_str(),
+                row.layer_name.as_str(),
+                row.path.as_str(),
+            ),
+            (),
+        )
+        .map_err(|err| map_redb_storage_err(err, "backfill layer_paths_by_layer"))?;
+    }
+    Ok(())
+}
+
+fn backfill_workspace_secondary_indexes(
+    wtx: &WriteTransaction,
+    need_by_repo: bool,
+    need_by_repo_state: bool,
+) -> StorageResult<()> {
+    if !need_by_repo && !need_by_repo_state {
+        return Ok(());
+    }
+    let tbl = wtx
+        .open_table(WORKSPACE_RECORD_TABLE)
+        .map_err(|err| map_redb_table_err(err, "open workspace_record for index backfill"))?;
+    let mut by_repo = if need_by_repo {
+        Some(
+            wtx.open_table(WORKSPACES_BY_REPO_TABLE)
+                .map_err(|err| map_redb_table_err(err, "open workspaces_by_repo for backfill"))?,
+        )
+    } else {
+        None
+    };
+    let mut by_repo_state = if need_by_repo_state {
+        Some(
+            wtx.open_table(WORKSPACES_BY_REPO_STATE_TABLE)
+                .map_err(|err| {
+                    map_redb_table_err(err, "open workspaces_by_repo_state for backfill")
+                })?,
+        )
+    } else {
+        None
+    };
+    for entry in tbl
+        .iter()
+        .map_err(|err| map_redb_storage_err(err, "iter workspace_record for index backfill"))?
+    {
+        let (_, v) = entry
+            .map_err(|err| map_redb_storage_err(err, "read workspace_record for index backfill"))?;
+        let row: WorkspaceRecordRow = decode_versioned(v.value(), GIT_STATE_CODEC_VERSION)?;
+        let repo_id = row.repo_id.as_str();
+        let state_str = row.state.as_str();
+        let ws_id = row.workspace_id.as_str();
+        if let Some(ref mut idx) = by_repo {
+            idx.insert((repo_id, ws_id), ())
+                .map_err(|err| map_redb_storage_err(err, "backfill workspaces_by_repo"))?;
+        }
+        if let Some(ref mut idx) = by_repo_state {
+            idx.insert((repo_id, state_str, ws_id), ())
+                .map_err(|err| map_redb_storage_err(err, "backfill workspaces_by_repo_state"))?;
+        }
+    }
+    Ok(())
+}
+
 fn upgrade_rb05_tables_if_needed(db: &Database, timeout: Duration) -> StorageResult<()> {
     let rtx = begin_checked_read(db, DatabaseRole::Repository)?;
-    let (has_rb05, has_rb05b) = verify_rb05_tables_read(&rtx)?;
+    let existing: Vec<String> = rtx
+        .list_tables()
+        .map_err(|err| map_redb_storage_err(err, "list redb git state tables"))?
+        .map(|h| h.name().to_string())
+        .collect();
+    let has_rb05 = classify_rb05_table_layout(&existing)?;
+    let has_rb05b = classify_rb05b_table_layout(&existing)?;
+    let (has_by_repo, has_by_repo_state, has_ops_by_repo_time, has_layer_paths_by_layer) =
+        has_rb05_secondary_indexes(&existing);
     drop(rtx);
-    if has_rb05 && has_rb05b {
+    if has_rb05
+        && has_rb05b
+        && has_by_repo
+        && has_by_repo_state
+        && has_ops_by_repo_time
+        && has_layer_paths_by_layer
+    {
         return Ok(());
     }
     let wtx = begin_checked_write_blocking(db, DatabaseRole::Repository, timeout)?;
@@ -552,9 +742,27 @@ fn upgrade_rb05_tables_if_needed(db: &Database, timeout: Duration) -> StorageRes
         .collect();
     let cur_rb05 = classify_rb05_table_layout(&existing)?;
     let cur_rb05b = classify_rb05b_table_layout(&existing)?;
-    if !cur_rb05 || !cur_rb05b {
+    let (cur_by_repo, cur_by_repo_state, cur_ops_by_repo_time, cur_layer_paths_by_layer) =
+        has_rb05_secondary_indexes(&existing);
+    if !cur_rb05
+        || !cur_rb05b
+        || !cur_by_repo
+        || !cur_by_repo_state
+        || !cur_ops_by_repo_time
+        || !cur_layer_paths_by_layer
+    {
         if !cur_rb05 {
             initialize_rb05_state_tables(&wtx)?;
+        } else {
+            if !cur_by_repo || !cur_by_repo_state {
+                backfill_workspace_secondary_indexes(&wtx, !cur_by_repo, !cur_by_repo_state)?;
+            }
+            if !cur_ops_by_repo_time {
+                backfill_operation_secondary_index(&wtx)?;
+            }
+            if !cur_layer_paths_by_layer {
+                backfill_layer_path_secondary_index(&wtx)?;
+            }
         }
         if !cur_rb05b {
             initialize_rb05b_state_tables(&wtx)?;
@@ -575,6 +783,71 @@ fn open_opt_table<K: redb::Key + 'static, V: redb::Value + 'static>(
         Err(redb::TableError::TableDoesNotExist(_)) => Ok(None),
         Err(err) => Err(map_redb_table_err(err, ctx)),
     }
+}
+
+fn next_workspace_in_state_partition(
+    iter: &mut redb::Range<'_, (&'static str, &'static str, &'static str), ()>,
+    repo_id: &str,
+    state_str: &str,
+) -> StorageResult<Option<String>> {
+    match iter.next() {
+        Some(entry) => {
+            let (k, _) =
+                entry.map_err(|err| map_redb_storage_err(err, "read workspaces_by_repo_state"))?;
+            let (key_repo, key_state, ws_id) = k.value();
+            if key_repo == repo_id && key_state == state_str {
+                Ok(Some(ws_id.to_string()))
+            } else {
+                Ok(None)
+            }
+        }
+        None => Ok(None),
+    }
+}
+
+fn list_workspace_records_page_legacy_fallback(
+    table: &redb::ReadOnlyTable<&'static str, &'static [u8]>,
+    repo_id: &str,
+    states_filter: Option<&[WorkspaceRecordState]>,
+    cursor: Option<&str>,
+    limit: usize,
+    scan_budget: usize,
+) -> StorageResult<Vec<WorkspaceRecordRow>> {
+    let iter = match cursor {
+        Some(c) => table
+            .range((Bound::Excluded(c), Bound::Unbounded))
+            .map_err(|err| map_redb_storage_err(err, "range workspace_record"))?,
+        None => table
+            .range(..)
+            .map_err(|err| map_redb_storage_err(err, "iter workspace_record"))?,
+    };
+    let mut scanned = 0usize;
+    let mut out = Vec::with_capacity(limit.min(256));
+    for entry in iter {
+        scanned += 1;
+        if scanned > scan_budget {
+            return Err(StorageBackendError::BackendInternal {
+                detail: format!(
+                    "unindexed legacy redb scan on `workspace_record` exceeded safety budget of {scan_budget} rows; reopen read-write to build secondary indexes"
+                ),
+            });
+        }
+        let (_, v) = entry.map_err(|err| map_redb_storage_err(err, "read workspace_record"))?;
+        let row: WorkspaceRecordRow = decode_versioned(v.value(), GIT_STATE_CODEC_VERSION)?;
+        if row.repo_id != repo_id {
+            continue;
+        }
+        if let Some(states) = states_filter
+            && !states.contains(&row.state)
+        {
+            continue;
+        }
+        out.push(row);
+        if out.len() >= limit {
+            break;
+        }
+    }
+    Ok(out)
 }
 
 fn next_worktree_intent_id(wtx: &WriteTransaction) -> StorageResult<i64> {
@@ -686,6 +959,14 @@ fn insert_operation_records_in_wtx(
         .insert(op_owned.op_id.as_str(), op_bytes.as_slice())
         .map_err(|err| map_redb_storage_err(err, "insert operation"))?;
     drop(op_table);
+
+    let mut op_idx_table = wtx
+        .open_table(OPERATIONS_BY_REPO_TIME_TABLE)
+        .map_err(|err| map_redb_table_err(err, "open operations_by_repo_time"))?;
+    op_idx_table
+        .insert(encode_op_time_key(op_owned), ())
+        .map_err(|err| map_redb_storage_err(err, "insert operations_by_repo_time"))?;
+    drop(op_idx_table);
 
     let mut parent_table = wtx
         .open_table(OPERATION_PARENT_TABLE)
@@ -818,6 +1099,42 @@ impl Drop for TempPathGuard {
 enum RedbGitStateHandle {
     ReadWrite(Arc<Database>),
     ReadOnly(Arc<ReadOnlyDatabase>),
+}
+
+/// Eligibility filter pushed into [`RedbGitStateStore::load_operation_history_bounded_sync`]
+/// so mode and prefix filtering execute before capping at `limit` while preserving each
+/// operation's canonical `@{N}` history index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RedbCompletionOpFilter<'a> {
+    /// Any operation in the repository (`op show`).
+    Show,
+    /// Restorable succeeded operations with declared scope matching `worktree_id` (`op restore`).
+    Restore { worktree_id: &'a str },
+    /// Current operation heads with `status == "success"` (`op undo`).
+    Undo,
+    /// Current operation heads with `kind == "undo"` and `status == "success"` (`op redo`).
+    Redo,
+    /// Succeeded operations (`op revert`).
+    Revert,
+    /// Parent-only lookup (`op revert <op_ref> --parent`).
+    RevertParent,
+}
+
+/// Bounded read-only operation history returned for shell completion.
+#[derive(Debug, Default, Clone)]
+pub struct RedbCompletionOpHistory {
+    pub entries: Vec<(usize, OperationRecord)>,
+    pub target_parents: Vec<String>,
+    pub heads: HashSet<String>,
+}
+
+/// Bounded read-only worktree layer summary returned for shell completion.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RedbCompletionLayerRow {
+    pub name: String,
+    pub priority: i64,
+    pub enabled: bool,
+    pub materialized: bool,
 }
 
 /// `redb 5.0` implementation of [`GitStateStore`] (`RB-05`).
@@ -988,6 +1305,619 @@ impl RedbGitStateStore {
                 detail: "cannot mutate a read-only git state store".to_string(),
             }),
         }
+    }
+
+    fn run_checked_read_sync<T>(
+        &self,
+        op: impl FnOnce(&ReadTransaction) -> StorageResult<T>,
+    ) -> StorageResult<T> {
+        let rtx = match &self.handle {
+            RedbGitStateHandle::ReadWrite(db) => {
+                begin_checked_read(db.as_ref(), DatabaseRole::Repository)?
+            }
+            RedbGitStateHandle::ReadOnly(db) => {
+                begin_checked_read(db.as_ref(), DatabaseRole::Repository)?
+            }
+        };
+        let _ = verify_rb05_tables_read(&rtx)?;
+        op(&rtx)
+    }
+
+    /// Synchronously load bounded eligible operation history in canonical newest-first order
+    /// (`end_ts DESC, start_ts DESC, op_id DESC`), applying `filter` and `prefix` BEFORE
+    /// capping at `limit` while preserving each eligible operation's canonical `@{N}` index.
+    ///
+    /// Fetches `OPERATION_PARENT_TABLE` rows ONLY for the single selected `load_parents_for_ref`
+    /// target and checks `deadline` throughout without spawning a blocking worker.
+    /// Uses `OPERATIONS_BY_REPO_TIME_TABLE` when available, falling back on legacy pre-index
+    /// read-only databases with cooperative deadline checks. Returns `Ok(None)` if `deadline`
+    /// expires.
+    pub fn load_operation_history_bounded_sync(
+        &self,
+        repo_id: &str,
+        limit: usize,
+        filter: RedbCompletionOpFilter<'_>,
+        prefix: &str,
+        load_parents_for_ref: Option<&str>,
+        deadline: Instant,
+    ) -> StorageResult<Option<RedbCompletionOpHistory>> {
+        validate_non_empty_identifier(repo_id, "operation repo_id")?;
+        if limit == 0 {
+            return Ok(Some(RedbCompletionOpHistory::default()));
+        }
+        if Instant::now() >= deadline {
+            return Ok(None);
+        }
+
+        fn op_matches_mode(
+            rec: &OperationRecord,
+            heads: &HashSet<String>,
+            filter: RedbCompletionOpFilter<'_>,
+        ) -> bool {
+            match filter {
+                RedbCompletionOpFilter::Show => true,
+                RedbCompletionOpFilter::Restore { worktree_id } => {
+                    rec.restorable
+                        && rec.status == "success"
+                        && rec.scope_provenance.as_str() == "declared"
+                        && rec.worktree_id.as_deref().unwrap_or("main") == worktree_id
+                }
+                RedbCompletionOpFilter::Undo => {
+                    heads.contains(&rec.op_id) && rec.status == "success"
+                }
+                RedbCompletionOpFilter::Redo => {
+                    heads.contains(&rec.op_id) && rec.kind == "undo" && rec.status == "success"
+                }
+                RedbCompletionOpFilter::Revert => rec.status == "success",
+                RedbCompletionOpFilter::RevertParent => false,
+            }
+        }
+
+        fn op_matches_prefix(raw_index: usize, op_id: &str, prefix: &str) -> bool {
+            if prefix.is_empty() || op_id.starts_with(prefix) {
+                return true;
+            }
+            prefix.starts_with('@') && format!("@{{{raw_index}}}").starts_with(prefix)
+        }
+
+        self.run_checked_read_sync(|rtx| {
+            let Some(op_table) = open_opt_table(rtx, OPERATION_TABLE, "open operation")? else {
+                return Ok(Some(RedbCompletionOpHistory::default()));
+            };
+
+            let needs_heads = matches!(
+                filter,
+                RedbCompletionOpFilter::Undo | RedbCompletionOpFilter::Redo
+            );
+            let mut heads = HashSet::new();
+            if needs_heads {
+                let Some(h_table) =
+                    open_opt_table(rtx, OPERATION_HEAD_TABLE, "open operation_head")?
+                else {
+                    return Ok(Some(RedbCompletionOpHistory::default()));
+                };
+                let range = h_table
+                    .range((repo_id, "", "")..)
+                    .map_err(|err| map_redb_storage_err(err, "range operation_head"))?;
+                for entry in range {
+                    if Instant::now() >= deadline {
+                        return Ok(None);
+                    }
+                    let (k, _) =
+                        entry.map_err(|err| map_redb_storage_err(err, "read operation_head"))?;
+                    let (r, _scope, op_id) = k.value();
+                    if r != repo_id {
+                        break;
+                    }
+                    if op_id != OP_HEAD_GENERATION_SENTINEL {
+                        heads.insert(op_id.to_string());
+                    }
+                }
+                if heads.is_empty() {
+                    return Ok(Some(RedbCompletionOpHistory::default()));
+                }
+            }
+
+            // Parent-only mode: resolve the single target `op_ref` directly without loading
+            // unrelated history records.
+            if filter == RedbCompletionOpFilter::RevertParent {
+                let mut target_parents = Vec::new();
+                if let Some(op_ref) = load_parents_for_ref {
+                    let resolved_op_id: Option<String> = if let Some(rest) =
+                        op_ref.strip_prefix("@{")
+                        && let Some(num_str) = rest.strip_suffix('}')
+                        && let Ok(target_idx) = num_str.parse::<usize>()
+                    {
+                        if let Some(by_time) = open_opt_table(
+                            rtx,
+                            OPERATIONS_BY_REPO_TIME_TABLE,
+                            "open operations_by_repo_time",
+                        )? {
+                            let repo_upper = format!("{repo_id}\0");
+                            let iter = by_time
+                                .range(
+                                    (repo_id, 0u8, 0u64, 0u64, "")
+                                        ..(repo_upper.as_str(), 0u8, 0u64, 0u64, ""),
+                                )
+                                .map_err(|err| {
+                                    map_redb_storage_err(err, "range operations_by_repo_time")
+                                })?
+                                .rev();
+                            let mut raw_idx = 0usize;
+                            let mut found = None;
+                            for entry in iter {
+                                if Instant::now() >= deadline {
+                                    return Ok(None);
+                                }
+                                let (k, _) = entry.map_err(|err| {
+                                    map_redb_storage_err(err, "read operations_by_repo_time")
+                                })?;
+                                let op_id = k.value().4;
+                                if op_table
+                                    .get(op_id)
+                                    .map_err(|err| {
+                                        map_redb_storage_err(err, "check operation from index")
+                                    })?
+                                    .is_none()
+                                {
+                                    continue;
+                                }
+                                if raw_idx == target_idx {
+                                    found = Some(op_id.to_string());
+                                    break;
+                                }
+                                raw_idx += 1;
+                            }
+                            found
+                        } else {
+                            let mut keys: Vec<(Option<i64>, i64, String)> = Vec::new();
+                            for entry in op_table.iter().map_err(|err| {
+                                map_redb_storage_err(err, "iter operation fallback")
+                            })? {
+                                if Instant::now() >= deadline {
+                                    return Ok(None);
+                                }
+                                let (_, v) = entry.map_err(|err| {
+                                    map_redb_storage_err(err, "read operation fallback")
+                                })?;
+                                let rec: OperationRecord =
+                                    decode_versioned(v.value(), GIT_STATE_CODEC_VERSION)?;
+                                if rec.repo_id == repo_id {
+                                    keys.push((rec.end_ts, rec.start_ts, rec.op_id));
+                                }
+                            }
+                            keys.sort_by(|a, b| {
+                                b.0.cmp(&a.0)
+                                    .then_with(|| b.1.cmp(&a.1))
+                                    .then_with(|| b.2.cmp(&a.2))
+                            });
+                            keys.into_iter().nth(target_idx).map(|(_, _, id)| id)
+                        }
+                    } else if let Some(raw) = op_table
+                        .get(op_ref)
+                        .map_err(|err| map_redb_storage_err(err, "get target operation"))?
+                    {
+                        let rec: OperationRecord =
+                            decode_versioned(raw.value(), GIT_STATE_CODEC_VERSION)?;
+                        (rec.repo_id == repo_id).then_some(rec.op_id)
+                    } else {
+                        None
+                    };
+
+                    if let Some(target_op_id) = resolved_op_id
+                        && let Some(p_table) =
+                            open_opt_table(rtx, OPERATION_PARENT_TABLE, "open operation_parent")?
+                    {
+                        let range = p_table
+                            .range(
+                                (target_op_id.as_str(), i64::MIN)
+                                    ..=(target_op_id.as_str(), i64::MAX),
+                            )
+                            .map_err(|err| map_redb_storage_err(err, "scan operation_parent"))?;
+                        for entry in range {
+                            if Instant::now() >= deadline {
+                                return Ok(None);
+                            }
+                            let (_, v) = entry.map_err(|err| {
+                                map_redb_storage_err(err, "read operation_parent")
+                            })?;
+                            let sv: StringValue =
+                                decode_versioned(v.value(), GIT_STATE_CODEC_VERSION)?;
+                            if !prefix.is_empty() && !sv.value.starts_with(prefix) {
+                                continue;
+                            }
+                            target_parents.push(sv.value);
+                            if target_parents.len() >= limit {
+                                break;
+                            }
+                        }
+                    }
+                }
+                return Ok(Some(RedbCompletionOpHistory {
+                    entries: Vec::new(),
+                    target_parents,
+                    heads,
+                }));
+            }
+
+            let mut entries: Vec<(usize, OperationRecord)> = Vec::with_capacity(limit.min(64));
+            if let Some(by_time) = open_opt_table(
+                rtx,
+                OPERATIONS_BY_REPO_TIME_TABLE,
+                "open operations_by_repo_time",
+            )? {
+                let repo_upper = format!("{repo_id}\0");
+                let iter = by_time
+                    .range(
+                        (repo_id, 0u8, 0u64, 0u64, "")..(repo_upper.as_str(), 0u8, 0u64, 0u64, ""),
+                    )
+                    .map_err(|err| map_redb_storage_err(err, "range operations_by_repo_time"))?
+                    .rev();
+                let mut raw_history_index = 0usize;
+                let mut remaining_heads = heads.len();
+                for entry in iter {
+                    if Instant::now() >= deadline {
+                        return Ok(None);
+                    }
+                    let (k, _) = entry
+                        .map_err(|err| map_redb_storage_err(err, "read operations_by_repo_time"))?;
+                    let op_id = k.value().4;
+                    let Some(raw) = op_table
+                        .get(op_id)
+                        .map_err(|err| map_redb_storage_err(err, "get operation from index"))?
+                    else {
+                        continue;
+                    };
+                    let current_index = raw_history_index;
+                    raw_history_index += 1;
+
+                    if needs_heads {
+                        if !heads.contains(op_id) {
+                            continue;
+                        }
+                        remaining_heads = remaining_heads.saturating_sub(1);
+                    }
+
+                    if !op_matches_prefix(current_index, op_id, prefix) {
+                        if needs_heads && remaining_heads == 0 {
+                            break;
+                        }
+                        continue;
+                    }
+
+                    let rec: OperationRecord =
+                        decode_versioned(raw.value(), GIT_STATE_CODEC_VERSION)?;
+                    if op_matches_mode(&rec, &heads, filter) {
+                        entries.push((current_index, rec));
+                        if entries.len() >= limit {
+                            break;
+                        }
+                    }
+                    if needs_heads && remaining_heads == 0 {
+                        break;
+                    }
+                }
+            } else {
+                // Legacy pre-index read-only database: compute exact canonical history_index
+                // ordering while dropping full records for mode-ineligible rows immediately,
+                // checking `deadline` cooperatively on every row.
+                let mut ranked: Vec<(Option<i64>, i64, String, Option<OperationRecord>)> =
+                    Vec::new();
+                for entry in op_table
+                    .iter()
+                    .map_err(|err| map_redb_storage_err(err, "iter operation fallback"))?
+                {
+                    if Instant::now() >= deadline {
+                        return Ok(None);
+                    }
+                    let (_, v) = entry
+                        .map_err(|err| map_redb_storage_err(err, "read operation fallback"))?;
+                    let rec: OperationRecord =
+                        decode_versioned(v.value(), GIT_STATE_CODEC_VERSION)?;
+                    if rec.repo_id != repo_id {
+                        continue;
+                    }
+                    let end_ts = rec.end_ts;
+                    let start_ts = rec.start_ts;
+                    let op_id = rec.op_id.clone();
+                    let eligible = op_matches_mode(&rec, &heads, filter).then_some(rec);
+                    ranked.push((end_ts, start_ts, op_id, eligible));
+                }
+                ranked.sort_by(|a, b| {
+                    b.0.cmp(&a.0)
+                        .then_with(|| b.1.cmp(&a.1))
+                        .then_with(|| b.2.cmp(&a.2))
+                });
+                for (raw_idx, (_, _, op_id, maybe_rec)) in ranked.into_iter().enumerate() {
+                    if let Some(rec) = maybe_rec
+                        && op_matches_prefix(raw_idx, &op_id, prefix)
+                    {
+                        entries.push((raw_idx, rec));
+                        if entries.len() >= limit {
+                            break;
+                        }
+                    }
+                }
+            }
+
+            Ok(Some(RedbCompletionOpHistory {
+                entries,
+                target_parents: Vec::new(),
+                heads,
+            }))
+        })
+    }
+
+    /// Synchronously list worktree-scoped layer names (and optionally distinct materialized
+    /// layer names) matching `prefix` using `LAYER_TABLE` and `LAYER_PATHS_BY_LAYER_TABLE`
+    /// jumping in O(distinct_layers * log N) with cooperative deadline checks and zero
+    /// `spawn_blocking`.
+    pub fn list_worktree_layers_bounded_sync(
+        &self,
+        worktree_id: &str,
+        prefix: &str,
+        include_materialized: bool,
+        limit: usize,
+        deadline: Instant,
+    ) -> StorageResult<Option<Vec<RedbCompletionLayerRow>>> {
+        validate_no_nul(worktree_id, "layer worktree_id")?;
+        if limit == 0 {
+            return Ok(Some(Vec::new()));
+        }
+        if Instant::now() >= deadline {
+            return Ok(None);
+        }
+        self.run_checked_read_sync(|rtx| {
+            let mut by_name: BTreeMap<String, RedbCompletionLayerRow> = BTreeMap::new();
+
+            if let Some(layer_table) = open_opt_table(rtx, LAYER_TABLE, "open layer")? {
+                let range = layer_table
+                    .range((worktree_id, prefix)..)
+                    .map_err(|err| map_redb_storage_err(err, "range layer"))?;
+                for entry in range {
+                    if Instant::now() >= deadline {
+                        return Ok(None);
+                    }
+                    let (k, v) = entry.map_err(|err| map_redb_storage_err(err, "read layer"))?;
+                    let (wt, name) = k.value();
+                    if wt != worktree_id || (!prefix.is_empty() && !name.starts_with(prefix)) {
+                        break;
+                    }
+                    let rec: LayerRecord = decode_versioned(v.value(), GIT_STATE_CODEC_VERSION)?;
+                    by_name.insert(
+                        rec.name.clone(),
+                        RedbCompletionLayerRow {
+                            name: rec.name,
+                            priority: rec.priority,
+                            enabled: rec.enabled,
+                            materialized: false,
+                        },
+                    );
+                    if by_name.len() >= limit {
+                        break;
+                    }
+                }
+            }
+
+            if include_materialized {
+                if let Some(lp_idx) =
+                    open_opt_table(rtx, LAYER_PATHS_BY_LAYER_TABLE, "open layer_paths_by_layer")?
+                {
+                    let mut cursor: Option<String> = None;
+                    let mut seen_materialized = 0usize;
+                    while seen_materialized < limit {
+                        if Instant::now() >= deadline {
+                            return Ok(None);
+                        }
+                        let next_layer = match cursor.as_deref() {
+                            None => {
+                                let mut iter =
+                                    lp_idx.range((worktree_id, prefix, "")..).map_err(|err| {
+                                        map_redb_storage_err(err, "range layer_paths_by_layer")
+                                    })?;
+                                match iter.next() {
+                                    Some(entry) => {
+                                        let (k, _) = entry.map_err(|err| {
+                                            map_redb_storage_err(err, "read layer_paths_by_layer")
+                                        })?;
+                                        let (wt, ln, _) = k.value();
+                                        (wt == worktree_id).then(|| ln.to_string())
+                                    }
+                                    None => None,
+                                }
+                            }
+                            Some(prev) => {
+                                let start = format!("{prev}\0");
+                                let mut iter = lp_idx
+                                    .range((worktree_id, start.as_str(), "")..)
+                                    .map_err(|err| {
+                                        map_redb_storage_err(err, "jump layer_paths_by_layer")
+                                    })?;
+                                match iter.next() {
+                                    Some(entry) => {
+                                        let (k, _) = entry.map_err(|err| {
+                                            map_redb_storage_err(
+                                                err,
+                                                "read jumped layer_paths_by_layer",
+                                            )
+                                        })?;
+                                        let (wt, ln, _) = k.value();
+                                        (wt == worktree_id).then(|| ln.to_string())
+                                    }
+                                    None => None,
+                                }
+                            }
+                        };
+                        let Some(layer_name) = next_layer else {
+                            break;
+                        };
+                        if !prefix.is_empty() && !layer_name.starts_with(prefix) {
+                            break;
+                        }
+                        seen_materialized += 1;
+                        by_name
+                            .entry(layer_name.clone())
+                            .and_modify(|e| e.materialized = true)
+                            .or_insert(RedbCompletionLayerRow {
+                                name: layer_name.clone(),
+                                priority: 0,
+                                enabled: false,
+                                materialized: true,
+                            });
+                        cursor = Some(layer_name);
+                    }
+                } else if let Some(lp_table) =
+                    open_opt_table(rtx, LAYER_PATH_TABLE, "open layer_path fallback")?
+                {
+                    let range = lp_table
+                        .range((worktree_id, "")..)
+                        .map_err(|err| map_redb_storage_err(err, "range layer_path fallback"))?;
+                    let mut scanned = 0usize;
+                    let mut distinct = HashSet::new();
+                    for entry in range {
+                        if Instant::now() >= deadline {
+                            return Ok(None);
+                        }
+                        scanned += 1;
+                        if scanned > MAX_UNINDEXED_SCAN_ROWS {
+                            break;
+                        }
+                        let (k, v) = entry
+                            .map_err(|err| map_redb_storage_err(err, "read layer_path fallback"))?;
+                        if k.value().0 != worktree_id {
+                            break;
+                        }
+                        let rec: LayerPathRecord =
+                            decode_versioned(v.value(), GIT_STATE_CODEC_VERSION)?;
+                        if !prefix.is_empty() && !rec.layer_name.starts_with(prefix) {
+                            continue;
+                        }
+                        if distinct.insert(rec.layer_name.clone()) {
+                            by_name
+                                .entry(rec.layer_name.clone())
+                                .and_modify(|e| e.materialized = true)
+                                .or_insert(RedbCompletionLayerRow {
+                                    name: rec.layer_name,
+                                    priority: 0,
+                                    enabled: false,
+                                    materialized: true,
+                                });
+                            if distinct.len() >= limit {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
+            Ok(Some(by_name.into_values().collect()))
+        })
+    }
+
+    /// Synchronously list workspace records matching `prefix`, optional `repo_id`, and optional
+    /// active-lease eligibility (`only_active_lease_now_ms`) inside a single `META_SCHEMA`-checked
+    /// read transaction without spawning a blocking worker.
+    ///
+    /// Evaluates eligibility BEFORE counting toward `limit` so ineligible rows never hide later
+    /// eligible workspaces, and returns `Ok(None)` immediately on `deadline` expiry.
+    pub fn list_workspaces_for_completion_bounded_sync(
+        &self,
+        repo_id: Option<&str>,
+        prefix: &str,
+        only_active_lease_now_ms: Option<i64>,
+        limit: usize,
+        deadline: Instant,
+    ) -> StorageResult<Option<Vec<WorkspaceRecordRow>>> {
+        if let Some(rid) = repo_id {
+            validate_non_empty_identifier(rid, "workspace_record repo_id")?;
+        }
+        if limit == 0 {
+            return Ok(Some(Vec::new()));
+        }
+        if Instant::now() >= deadline {
+            return Ok(None);
+        }
+        let is_eligible = |row: &WorkspaceRecordRow| -> bool {
+            if let Some(now_ms) = only_active_lease_now_ms {
+                row.state.holds_identity()
+                    && row.lease_owner.is_some()
+                    && row.lease_fence > 0
+                    && row.lease_expires_at.is_some_and(|exp| exp > now_ms)
+            } else {
+                true
+            }
+        };
+
+        self.run_checked_read_sync(|rtx| {
+            let Some(table) = open_opt_table(rtx, WORKSPACE_RECORD_TABLE, "open workspace_record")?
+            else {
+                return Ok(Some(Vec::new()));
+            };
+            let mut out = Vec::with_capacity(limit.min(64));
+
+            if let Some(rid) = repo_id
+                && let Some(by_repo) =
+                    open_opt_table(rtx, WORKSPACES_BY_REPO_TABLE, "open workspaces_by_repo")?
+            {
+                let iter = by_repo
+                    .range((rid, prefix)..)
+                    .map_err(|err| map_redb_storage_err(err, "range workspaces_by_repo"))?;
+                for entry in iter {
+                    if Instant::now() >= deadline {
+                        return Ok(None);
+                    }
+                    let (k, _) = entry
+                        .map_err(|err| map_redb_storage_err(err, "read workspaces_by_repo"))?;
+                    let (key_repo, ws_id) = k.value();
+                    if key_repo != rid || (!prefix.is_empty() && !ws_id.starts_with(prefix)) {
+                        break;
+                    }
+                    let Some(raw) = table.get(ws_id).map_err(|err| {
+                        map_redb_storage_err(err, "get workspace_record from repo index")
+                    })?
+                    else {
+                        continue;
+                    };
+                    let row: WorkspaceRecordRow =
+                        decode_versioned(raw.value(), GIT_STATE_CODEC_VERSION)?;
+                    if is_eligible(&row) {
+                        out.push(row);
+                        if out.len() >= limit {
+                            break;
+                        }
+                    }
+                }
+                return Ok(Some(out));
+            }
+
+            let iter = table
+                .range(prefix..)
+                .map_err(|err| map_redb_storage_err(err, "range workspace_record"))?;
+            for entry in iter {
+                if Instant::now() >= deadline {
+                    return Ok(None);
+                }
+                let (k, v) =
+                    entry.map_err(|err| map_redb_storage_err(err, "read workspace_record"))?;
+                let ws_id = k.value();
+                if !prefix.is_empty() && !ws_id.starts_with(prefix) {
+                    break;
+                }
+                let row: WorkspaceRecordRow = decode_versioned(v.value(), GIT_STATE_CODEC_VERSION)?;
+                if let Some(rid) = repo_id
+                    && row.repo_id != rid
+                {
+                    continue;
+                }
+                if is_eligible(&row) {
+                    out.push(row);
+                    if out.len() >= limit {
+                        break;
+                    }
+                }
+            }
+            Ok(Some(out))
+        })
     }
 
     async fn run_read<T, F>(&self, op: F) -> StorageResult<T>
@@ -1698,6 +2628,30 @@ impl GitStateStore for RedbGitStateStore {
             table
                 .insert(rec.workspace_id.as_str(), bytes.as_slice())
                 .map_err(|err| map_redb_storage_err(err, "insert workspace_record"))?;
+            drop(table);
+            {
+                let mut by_repo = wtx
+                    .open_table(WORKSPACES_BY_REPO_TABLE)
+                    .map_err(|err| map_redb_table_err(err, "open workspaces_by_repo"))?;
+                by_repo
+                    .insert((rec.repo_id.as_str(), rec.workspace_id.as_str()), ())
+                    .map_err(|err| map_redb_storage_err(err, "insert workspaces_by_repo"))?;
+            }
+            {
+                let mut by_repo_state = wtx
+                    .open_table(WORKSPACES_BY_REPO_STATE_TABLE)
+                    .map_err(|err| map_redb_table_err(err, "open workspaces_by_repo_state"))?;
+                by_repo_state
+                    .insert(
+                        (
+                            rec.repo_id.as_str(),
+                            rec.state.as_str(),
+                            rec.workspace_id.as_str(),
+                        ),
+                        (),
+                    )
+                    .map_err(|err| map_redb_storage_err(err, "insert workspaces_by_repo_state"))?;
+            }
             Ok((true, WorkspaceLeaseAcquireOutcome::Acquired(Box::new(rec))))
         })
         .await
@@ -1795,12 +2749,30 @@ impl GitStateStore for RedbGitStateStore {
                     },
                 ));
             }
+            let old_state = current.state;
             current.state = new_state;
             current.updated_at = updated_at;
             let bytes = encode_versioned(GIT_STATE_CODEC_VERSION, &current)?;
             table
                 .insert(ws_id.as_str(), bytes.as_slice())
                 .map_err(|err| map_redb_storage_err(err, "transition workspace_record"))?;
+            drop(table);
+            if old_state != new_state {
+                let mut by_repo_state = wtx
+                    .open_table(WORKSPACES_BY_REPO_STATE_TABLE)
+                    .map_err(|err| map_redb_table_err(err, "open workspaces_by_repo_state"))?;
+                by_repo_state
+                    .remove((current.repo_id.as_str(), old_state.as_str(), ws_id.as_str()))
+                    .map_err(|err| {
+                        map_redb_storage_err(err, "prune stale workspaces_by_repo_state")
+                    })?;
+                by_repo_state
+                    .insert(
+                        (current.repo_id.as_str(), new_state.as_str(), ws_id.as_str()),
+                        (),
+                    )
+                    .map_err(|err| map_redb_storage_err(err, "insert workspaces_by_repo_state"))?;
+            }
             Ok((
                 true,
                 WorkspaceLeaseMutationOutcome::Updated(Box::new(current)),
@@ -1847,6 +2819,7 @@ impl GitStateStore for RedbGitStateStore {
                     },
                 ));
             }
+            let old_state = current.state;
             current.lease_fence = current.lease_fence.checked_add(1).ok_or_else(|| {
                 StorageBackendError::BackendInternal {
                     detail: "workspace_record lease_fence overflowed i64".to_string(),
@@ -1860,6 +2833,23 @@ impl GitStateStore for RedbGitStateStore {
             table
                 .insert(ws_id.as_str(), bytes.as_slice())
                 .map_err(|err| map_redb_storage_err(err, "reclaim workspace_record"))?;
+            drop(table);
+            if old_state != new_state {
+                let mut by_repo_state = wtx
+                    .open_table(WORKSPACES_BY_REPO_STATE_TABLE)
+                    .map_err(|err| map_redb_table_err(err, "open workspaces_by_repo_state"))?;
+                by_repo_state
+                    .remove((current.repo_id.as_str(), old_state.as_str(), ws_id.as_str()))
+                    .map_err(|err| {
+                        map_redb_storage_err(err, "prune stale workspaces_by_repo_state")
+                    })?;
+                by_repo_state
+                    .insert(
+                        (current.repo_id.as_str(), new_state.as_str(), ws_id.as_str()),
+                        (),
+                    )
+                    .map_err(|err| map_redb_storage_err(err, "insert workspaces_by_repo_state"))?;
+            }
             Ok((
                 true,
                 WorkspaceLeaseMutationOutcome::Updated(Box::new(current)),
@@ -1921,6 +2911,161 @@ impl GitStateStore for RedbGitStateStore {
                 out.push(row);
             }
             Ok(out)
+        })
+        .await
+    }
+
+    async fn list_workspace_records_page(
+        &self,
+        repo_id: &str,
+        states_filter: Option<&[WorkspaceRecordState]>,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> StorageResult<Vec<WorkspaceRecordRow>> {
+        validate_non_empty_identifier(repo_id, "workspace_record repo_id")?;
+        if limit == 0 || matches!(states_filter, Some([])) {
+            return Ok(Vec::new());
+        }
+        let repo_owned = repo_id.to_string();
+        let states_owned = states_filter.map(|s| s.to_vec());
+        let cursor_owned = cursor.map(ToString::to_string);
+        self.run_read(move |rtx| {
+            let Some(table) = open_opt_table(rtx, WORKSPACE_RECORD_TABLE, "open workspace_record")?
+            else {
+                return Ok(Vec::new());
+            };
+
+            match states_owned {
+                None => {
+                    let Some(by_repo) =
+                        open_opt_table(rtx, WORKSPACES_BY_REPO_TABLE, "open workspaces_by_repo")?
+                    else {
+                        return list_workspace_records_page_legacy_fallback(
+                            &table,
+                            &repo_owned,
+                            None,
+                            cursor_owned.as_deref(),
+                            limit,
+                            MAX_UNINDEXED_SCAN_ROWS,
+                        );
+                    };
+                    let iter = match cursor_owned.as_deref() {
+                        Some(c) => by_repo
+                            .range((Bound::Excluded((repo_owned.as_str(), c)), Bound::Unbounded))
+                            .map_err(|err| map_redb_storage_err(err, "range workspaces_by_repo"))?,
+                        None => by_repo
+                            .range((Bound::Included((repo_owned.as_str(), "")), Bound::Unbounded))
+                            .map_err(|err| map_redb_storage_err(err, "range workspaces_by_repo"))?,
+                    };
+                    let mut out = Vec::with_capacity(limit.min(256));
+                    for entry in iter {
+                        let (k, _) = entry
+                            .map_err(|err| map_redb_storage_err(err, "read workspaces_by_repo"))?;
+                        let (key_repo, ws_id) = k.value();
+                        if key_repo != repo_owned.as_str() {
+                            break;
+                        }
+                        let Some(raw) = table.get(ws_id).map_err(|err| {
+                            map_redb_storage_err(err, "get workspace_record from repo index")
+                        })?
+                        else {
+                            continue;
+                        };
+                        let row: WorkspaceRecordRow =
+                            decode_versioned(raw.value(), GIT_STATE_CODEC_VERSION)?;
+                        out.push(row);
+                        if out.len() >= limit {
+                            break;
+                        }
+                    }
+                    Ok(out)
+                }
+                Some(raw_states) => {
+                    let unique_states: Vec<WorkspaceRecordState> = raw_states
+                        .into_iter()
+                        .collect::<BTreeSet<_>>()
+                        .into_iter()
+                        .collect();
+                    let Some(by_repo_state) = open_opt_table(
+                        rtx,
+                        WORKSPACES_BY_REPO_STATE_TABLE,
+                        "open workspaces_by_repo_state",
+                    )?
+                    else {
+                        return list_workspace_records_page_legacy_fallback(
+                            &table,
+                            &repo_owned,
+                            Some(&unique_states),
+                            cursor_owned.as_deref(),
+                            limit,
+                            MAX_UNINDEXED_SCAN_ROWS,
+                        );
+                    };
+
+                    // Lazy k-way merge (`k <= 5` workspace states) yielding
+                    // strictly ascending `workspace_id` order while touching at
+                    // most `k + limit - 1` index entries and decoding at most
+                    // `limit` primary rows.
+                    let mut streams = Vec::with_capacity(unique_states.len());
+                    for st in &unique_states {
+                        let state_str = st.as_str();
+                        let iter = match cursor_owned.as_deref() {
+                            Some(c) => by_repo_state
+                                .range((
+                                    Bound::Excluded((repo_owned.as_str(), state_str, c)),
+                                    Bound::Unbounded,
+                                ))
+                                .map_err(|err| {
+                                    map_redb_storage_err(err, "range workspaces_by_repo_state")
+                                })?,
+                            None => by_repo_state
+                                .range((
+                                    Bound::Included((repo_owned.as_str(), state_str, "")),
+                                    Bound::Unbounded,
+                                ))
+                                .map_err(|err| {
+                                    map_redb_storage_err(err, "range workspaces_by_repo_state")
+                                })?,
+                        };
+                        streams.push((state_str, iter));
+                    }
+
+                    let mut heap: BinaryHeap<Reverse<(String, usize)>> =
+                        BinaryHeap::with_capacity(streams.len());
+                    for (idx, (state_str, iter)) in streams.iter_mut().enumerate() {
+                        if let Some(ws_id) =
+                            next_workspace_in_state_partition(iter, &repo_owned, state_str)?
+                        {
+                            heap.push(Reverse((ws_id, idx)));
+                        }
+                    }
+
+                    let mut out = Vec::with_capacity(limit.min(256));
+                    let mut last_emitted: Option<String> = None;
+                    while let Some(Reverse((ws_id, stream_idx))) = heap.pop() {
+                        if last_emitted.as_deref() != Some(ws_id.as_str())
+                            && let Some(raw) = table.get(ws_id.as_str()).map_err(|err| {
+                                map_redb_storage_err(err, "get workspace_record from state index")
+                            })?
+                        {
+                            let row: WorkspaceRecordRow =
+                                decode_versioned(raw.value(), GIT_STATE_CODEC_VERSION)?;
+                            out.push(row);
+                            last_emitted = Some(ws_id);
+                            if out.len() >= limit {
+                                break;
+                            }
+                        }
+                        let (state_str, iter) = &mut streams[stream_idx];
+                        if let Some(next_id) =
+                            next_workspace_in_state_partition(iter, &repo_owned, state_str)?
+                        {
+                            heap.push(Reverse((next_id, stream_idx)));
+                        }
+                    }
+                    Ok(out)
+                }
+            }
         })
         .await
     }
@@ -2069,6 +3214,7 @@ impl GitStateStore for RedbGitStateStore {
                     });
                 }
             }
+            let prev_row = row.clone();
             row.status = status_owned;
             if let Some(oid) = post_owned {
                 row.post_view_oid = oid;
@@ -2078,6 +3224,17 @@ impl GitStateStore for RedbGitStateStore {
             op_table
                 .insert(op_owned.as_str(), bytes.as_slice())
                 .map_err(|err| map_redb_storage_err(err, "update operation"))?;
+            drop(op_table);
+
+            let mut op_idx = wtx
+                .open_table(OPERATIONS_BY_REPO_TIME_TABLE)
+                .map_err(|err| map_redb_table_err(err, "open operations_by_repo_time"))?;
+            let _ = op_idx
+                .remove(encode_op_time_key(&prev_row))
+                .map_err(|err| map_redb_storage_err(err, "remove old operations_by_repo_time"))?;
+            op_idx
+                .insert(encode_op_time_key(&row), ())
+                .map_err(|err| map_redb_storage_err(err, "insert new operations_by_repo_time"))?;
             Ok((true, true))
         })
         .await
@@ -2133,18 +3290,22 @@ impl GitStateStore for RedbGitStateStore {
             let mut op_table = wtx
                 .open_table(OPERATION_TABLE)
                 .map_err(|err| map_redb_table_err(err, "open operation"))?;
-            let matches_repo = match op_table
+            let removed_row: Option<OperationRecord> = match op_table
                 .get(op_owned.as_str())
                 .map_err(|err| map_redb_storage_err(err, "read operation"))?
             {
                 Some(g) => {
                     let row: OperationRecord =
                         decode_versioned(g.value(), GIT_STATE_CODEC_VERSION)?;
-                    row.repo_id == repo_owned
+                    if row.repo_id == repo_owned {
+                        Some(row)
+                    } else {
+                        None
+                    }
                 }
-                None => false,
+                None => None,
             };
-            let removed = if matches_repo {
+            let removed = if removed_row.is_some() {
                 op_table
                     .remove(op_owned.as_str())
                     .map_err(|err| map_redb_storage_err(err, "delete operation"))?
@@ -2153,6 +3314,14 @@ impl GitStateStore for RedbGitStateStore {
                 false
             };
             drop(op_table);
+            if let Some(ref old) = removed_row {
+                let mut op_idx = wtx
+                    .open_table(OPERATIONS_BY_REPO_TIME_TABLE)
+                    .map_err(|err| map_redb_table_err(err, "open operations_by_repo_time"))?;
+                let _ = op_idx
+                    .remove(encode_op_time_key(old))
+                    .map_err(|err| map_redb_storage_err(err, "delete operations_by_repo_time"))?;
+            }
 
             let mut p_table = wtx
                 .open_table(OPERATION_PARENT_TABLE)
@@ -3076,12 +4245,22 @@ impl GitStateStore for RedbGitStateStore {
                 }
             }
             let removed_paths = !to_remove.is_empty();
-            for p in to_remove {
+            for p in &to_remove {
                 let _ = lp_table
                     .remove((wt.as_str(), p.as_str()))
                     .map_err(|err| map_redb_storage_err(err, "remove layer_path"))?;
             }
             drop(lp_table);
+
+            let mut lp_idx = wtx
+                .open_table(LAYER_PATHS_BY_LAYER_TABLE)
+                .map_err(|err| map_redb_table_err(err, "open layer_paths_by_layer"))?;
+            for p in &to_remove {
+                let _ = lp_idx
+                    .remove((wt.as_str(), name_owned.as_str(), p.as_str()))
+                    .map_err(|err| map_redb_storage_err(err, "remove layer_paths_by_layer"))?;
+            }
+            drop(lp_idx);
 
             let mut layer_table = wtx
                 .open_table(LAYER_TABLE)
@@ -3102,6 +4281,17 @@ impl GitStateStore for RedbGitStateStore {
             let mut table = wtx
                 .open_table(LAYER_PATH_TABLE)
                 .map_err(|err| map_redb_table_err(err, "open layer_path"))?;
+            let prev_layer: Option<String> = match table
+                .get((rec.worktree_id.as_str(), rec.path.as_str()))
+                .map_err(|err| map_redb_storage_err(err, "read existing layer_path"))?
+            {
+                Some(g) => {
+                    let old: LayerPathRecord =
+                        decode_versioned(g.value(), GIT_STATE_CODEC_VERSION)?;
+                    Some(old.layer_name)
+                }
+                None => None,
+            };
             let bytes = encode_versioned(GIT_STATE_CODEC_VERSION, &rec)?;
             table
                 .insert(
@@ -3109,6 +4299,32 @@ impl GitStateStore for RedbGitStateStore {
                     bytes.as_slice(),
                 )
                 .map_err(|err| map_redb_storage_err(err, "upsert layer_path"))?;
+            drop(table);
+
+            let mut lp_idx = wtx
+                .open_table(LAYER_PATHS_BY_LAYER_TABLE)
+                .map_err(|err| map_redb_table_err(err, "open layer_paths_by_layer"))?;
+            if let Some(old_name) = prev_layer
+                && old_name != rec.layer_name
+            {
+                let _ = lp_idx
+                    .remove((
+                        rec.worktree_id.as_str(),
+                        old_name.as_str(),
+                        rec.path.as_str(),
+                    ))
+                    .map_err(|err| map_redb_storage_err(err, "remove old layer_paths_by_layer"))?;
+            }
+            lp_idx
+                .insert(
+                    (
+                        rec.worktree_id.as_str(),
+                        rec.layer_name.as_str(),
+                        rec.path.as_str(),
+                    ),
+                    (),
+                )
+                .map_err(|err| map_redb_storage_err(err, "upsert layer_paths_by_layer"))?;
             Ok((true, ()))
         })
         .await
@@ -3153,6 +4369,39 @@ impl GitStateStore for RedbGitStateStore {
                 table
                     .insert((wt.as_str(), rec.path.as_str()), bytes.as_slice())
                     .map_err(|err| map_redb_storage_err(err, "insert layer_path"))?;
+            }
+            drop(table);
+
+            let mut lp_idx = wtx
+                .open_table(LAYER_PATHS_BY_LAYER_TABLE)
+                .map_err(|err| map_redb_table_err(err, "open layer_paths_by_layer"))?;
+            let mut existing_idx = Vec::new();
+            {
+                let range = lp_idx
+                    .range((wt.as_str(), "", "")..)
+                    .map_err(|err| map_redb_storage_err(err, "scan layer_paths_by_layer"))?;
+                for entry in range {
+                    let (k, _) = entry
+                        .map_err(|err| map_redb_storage_err(err, "read layer_paths_by_layer"))?;
+                    let (key_wt, key_layer, key_path) = k.value();
+                    if key_wt != wt {
+                        break;
+                    }
+                    existing_idx.push((key_layer.to_string(), key_path.to_string()));
+                }
+            }
+            for (ln, p) in existing_idx {
+                let _ = lp_idx
+                    .remove((wt.as_str(), ln.as_str(), p.as_str()))
+                    .map_err(|err| map_redb_storage_err(err, "clear layer_paths_by_layer"))?;
+            }
+            for rec in &recs {
+                lp_idx
+                    .insert(
+                        (wt.as_str(), rec.layer_name.as_str(), rec.path.as_str()),
+                        (),
+                    )
+                    .map_err(|err| map_redb_storage_err(err, "insert layer_paths_by_layer"))?;
             }
             Ok((true, ()))
         })
@@ -6939,5 +8188,914 @@ mod memory_bounded_recall_tests {
             assert_eq!(hit.evidence.len(), 1);
             assert_eq!(hit.paths.len(), 1);
         }
+    }
+
+    #[tokio::test]
+    async fn bounded_workspace_records_page_never_touches_beyond_limit_rows() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let redb_path = dir.path().join("git.gen-000001.redb");
+        let store = RedbGitStateStore::create(&redb_path).expect("create redb git_state_store");
+
+        let make_ws =
+            |ws_id: &str, repo_id: &str, state: WorkspaceRecordState| WorkspaceRecordRow {
+                workspace_id: ws_id.to_string(),
+                repo_id: repo_id.to_string(),
+                kind: WorkspaceRecordKind::Linked,
+                worktree_id: Some(format!("wt-{ws_id}")),
+                path: format!("/tmp/{ws_id}"),
+                owner_kind: crate::storage::WorkspaceRecordOwnerKind::Agent,
+                owner_id: Some("alice".to_string()),
+                task_id: None,
+                session_id: Some("mcp~alice".to_string()),
+                base_commit: None,
+                branch: None,
+                state,
+                lease_owner: Some("mcp:mcp~alice".to_string()),
+                lease_fence: 1,
+                lease_expires_at: Some(9_999_999),
+                created_at: 1000,
+                updated_at: 1000,
+            };
+
+        for (ws_id, repo_id, state) in [
+            ("ws-01", "repo-a", WorkspaceRecordState::Active),
+            ("ws-02", "repo-other", WorkspaceRecordState::Active),
+            ("ws-03", "repo-a", WorkspaceRecordState::Released),
+            ("ws-04", "repo-a", WorkspaceRecordState::Active),
+            ("ws-05", "repo-a", WorkspaceRecordState::Orphaned),
+            ("ws-99-poison", "repo-a", WorkspaceRecordState::Active),
+        ] {
+            let outcome = store
+                .acquire_workspace_lease(&make_ws(ws_id, repo_id, state))
+                .await
+                .expect("acquire ws");
+            assert!(matches!(outcome, WorkspaceLeaseAcquireOutcome::Acquired(_)));
+        }
+
+        // Poison `ws-99-poison` so an unbounded scan fails.
+        drop(store);
+        {
+            let db = redb::Database::open(&redb_path).expect("open raw redb");
+            let wtx = db.begin_write().expect("begin poison");
+            {
+                let mut tbl = wtx.open_table(WORKSPACE_RECORD_TABLE).expect("open ws tbl");
+                tbl.insert("ws-99-poison", [0xFFu8; 8].as_slice())
+                    .expect("poison ws");
+            }
+            wtx.commit().expect("commit poison");
+        }
+
+        let ro = RedbGitStateStore::open_read_only(&redb_path).expect("reopen ro");
+        assert!(
+            ro.list_workspace_records("repo-a", None).await.is_err(),
+            "full scan must hit poisoned beyond-limit row"
+        );
+
+        // Bounded keyset pagination stops at `limit` without reading `ws-99-poison`.
+        let p1 = ro
+            .list_workspace_records_page("repo-a", None, None, 2)
+            .await
+            .expect("page 1 must never read poisoned row");
+        assert_eq!(
+            p1.iter()
+                .map(|r| r.workspace_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["ws-01", "ws-03"]
+        );
+
+        let p2 = ro
+            .list_workspace_records_page("repo-a", None, Some("ws-03"), 2)
+            .await
+            .expect("page 2 must never read poisoned row");
+        assert_eq!(
+            p2.iter()
+                .map(|r| r.workspace_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["ws-04", "ws-05"]
+        );
+
+        // Multi-state filter (`Active` + `Orphaned`) skipping foreign repo & `Released`.
+        let filtered = ro
+            .list_workspace_records_page(
+                "repo-a",
+                Some(&[WorkspaceRecordState::Active, WorkspaceRecordState::Orphaned]),
+                None,
+                3,
+            )
+            .await
+            .expect("state-filtered page must never read poisoned row");
+        assert_eq!(
+            filtered
+                .iter()
+                .map(|r| r.workspace_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["ws-01", "ws-04", "ws-05"]
+        );
+
+        // Empty state filter or zero limit returns empty without touching table.
+        assert!(
+            ro.list_workspace_records_page("repo-a", Some(&[]), None, 5)
+                .await
+                .expect("empty states")
+                .is_empty()
+        );
+        assert!(
+            ro.list_workspace_records_page("repo-a", None, None, 0)
+                .await
+                .expect("zero limit")
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn filtered_workspace_records_page_never_reads_poisoned_non_matching_or_transitioned_rows()
+     {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let redb_path = dir.path().join("git.gen-000001.redb");
+        let store = RedbGitStateStore::create(&redb_path).expect("create redb git_state_store");
+
+        let make_ws = |ws_id: &str,
+                       repo_id: &str,
+                       state: WorkspaceRecordState,
+                       expires_at: Option<i64>| WorkspaceRecordRow {
+            workspace_id: ws_id.to_string(),
+            repo_id: repo_id.to_string(),
+            kind: WorkspaceRecordKind::Linked,
+            worktree_id: Some(format!("wt-{ws_id}")),
+            path: format!("/tmp/{ws_id}"),
+            owner_kind: crate::storage::WorkspaceRecordOwnerKind::Agent,
+            owner_id: Some("alice".to_string()),
+            task_id: None,
+            session_id: Some("mcp~alice".to_string()),
+            base_commit: None,
+            branch: None,
+            state,
+            lease_owner: Some("mcp:mcp~alice".to_string()),
+            lease_fence: 1,
+            lease_expires_at: expires_at,
+            created_at: 1000,
+            updated_at: 1000,
+        };
+
+        for (ws_id, repo_id, state, expires_at) in [
+            // Foreign repo row sorting BEFORE all `repo-a` rows (will be poisoned).
+            (
+                "ws-00-other-repo-poison",
+                "repo-b",
+                WorkspaceRecordState::Active,
+                Some(9_999_999),
+            ),
+            // Non-matching state row in `repo-a` sorting BEFORE matching rows (will be poisoned).
+            (
+                "ws-01-released-poison",
+                "repo-a",
+                WorkspaceRecordState::Released,
+                Some(9_999_999),
+            ),
+            // Transitioned row: starts `Active` -> transitions to `Released`, then poisoned.
+            (
+                "ws-02-trans-poison",
+                "repo-a",
+                WorkspaceRecordState::Active,
+                Some(9_999_999),
+            ),
+            // Reclaimed row: starts `Active` (expired) -> reclaimed as `Provisioning`, then poisoned.
+            (
+                "ws-03-reclaim-poison",
+                "repo-a",
+                WorkspaceRecordState::Active,
+                Some(500),
+            ),
+            // Clean matching rows in `repo-a`.
+            (
+                "ws-04-active",
+                "repo-a",
+                WorkspaceRecordState::Active,
+                Some(9_999_999),
+            ),
+            (
+                "ws-05-orphaned",
+                "repo-a",
+                WorkspaceRecordState::Orphaned,
+                Some(9_999_999),
+            ),
+            (
+                "ws-06-active",
+                "repo-a",
+                WorkspaceRecordState::Active,
+                Some(9_999_999),
+            ),
+            // Clean transitioned row: starts `Active` -> transitions to `Released`.
+            (
+                "ws-07-trans-to-released",
+                "repo-a",
+                WorkspaceRecordState::Active,
+                Some(9_999_999),
+            ),
+            (
+                "ws-08-orphaned",
+                "repo-a",
+                WorkspaceRecordState::Orphaned,
+                Some(9_999_999),
+            ),
+            // Beyond-limit matching tail row (will be poisoned).
+            (
+                "ws-09-active-tail-poison",
+                "repo-a",
+                WorkspaceRecordState::Active,
+                Some(9_999_999),
+            ),
+        ] {
+            let outcome = store
+                .acquire_workspace_lease(&make_ws(ws_id, repo_id, state, expires_at))
+                .await
+                .expect("acquire ws");
+            assert!(matches!(outcome, WorkspaceLeaseAcquireOutcome::Acquired(_)));
+        }
+
+        // Transition `ws-02-trans-poison` and `ws-07-trans-to-released` from `Active` -> `Released`.
+        for ws_id in ["ws-02-trans-poison", "ws-07-trans-to-released"] {
+            let outcome = store
+                .transition_workspace_lease(
+                    ws_id,
+                    "mcp:mcp~alice",
+                    1,
+                    WorkspaceRecordState::Released,
+                    2000,
+                )
+                .await
+                .expect("transition ws");
+            assert!(matches!(outcome, WorkspaceLeaseMutationOutcome::Updated(_)));
+        }
+
+        // Reclaim expired `ws-03-reclaim-poison` from `Active` -> `Provisioning`.
+        let reclaim = store
+            .reclaim_expired_workspace_lease(
+                "ws-03-reclaim-poison",
+                1000,
+                "mcp:mcp~bob",
+                Some(9_999_999),
+                WorkspaceRecordState::Provisioning,
+                2001,
+            )
+            .await
+            .expect("reclaim expired ws");
+        assert!(matches!(reclaim, WorkspaceLeaseMutationOutcome::Updated(_)));
+
+        // Poison foreign-repo, non-matching, transitioned-away, reclaimed-away, and tail rows.
+        drop(store);
+        {
+            let db = redb::Database::open(&redb_path).expect("open raw redb");
+            let wtx = db.begin_write().expect("begin poison");
+            {
+                let mut tbl = wtx.open_table(WORKSPACE_RECORD_TABLE).expect("open ws tbl");
+                for pid in [
+                    "ws-00-other-repo-poison",
+                    "ws-01-released-poison",
+                    "ws-02-trans-poison",
+                    "ws-03-reclaim-poison",
+                    "ws-09-active-tail-poison",
+                ] {
+                    tbl.insert(pid, [0xFFu8; 8].as_slice()).expect("poison ws");
+                }
+            }
+            wtx.commit().expect("commit poison");
+        }
+
+        let ro = RedbGitStateStore::open_read_only(&redb_path).expect("reopen ro");
+
+        // 1. Unfiltered (`states = None`) with cursor past poisoned prefix rows:
+        //    never touches `ws-00-other-repo-poison` or `ws-09-active-tail-poison`.
+        let all_mid = ro
+            .list_workspace_records_page("repo-a", None, Some("ws-03-reclaim-poison"), 3)
+            .await
+            .expect("unfiltered page must skip other-repo and beyond-limit poisoned rows");
+        assert_eq!(
+            all_mid
+                .iter()
+                .map(|r| r.workspace_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["ws-04-active", "ws-05-orphaned", "ws-06-active"]
+        );
+
+        // 2. Single-state (`Active`) from start: MUST skip `ws-00-other-repo-poison`,
+        //    `ws-01-released-poison`, `ws-02-trans-poison` (old Active key pruned!),
+        //    `ws-03-reclaim-poison` (old Active key pruned!), AND `ws-09-active-tail-poison`!
+        let active_only = ro
+            .list_workspace_records_page("repo-a", Some(&[WorkspaceRecordState::Active]), None, 2)
+            .await
+            .expect("single-state active page must never touch non-matching/transitioned poison");
+        assert_eq!(
+            active_only
+                .iter()
+                .map(|r| r.workspace_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["ws-04-active", "ws-06-active"]
+        );
+
+        // 3. Single-state (`Released`) after poisoned released prefix: finds transitioned row!
+        let released_after = ro
+            .list_workspace_records_page(
+                "repo-a",
+                Some(&[WorkspaceRecordState::Released]),
+                Some("ws-02-trans-poison"),
+                2,
+            )
+            .await
+            .expect("single-state released page must find transitioned row");
+        assert_eq!(
+            released_after
+                .iter()
+                .map(|r| r.workspace_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["ws-07-trans-to-released"]
+        );
+
+        // 4. Multi-state k-way merge (`[Active, Orphaned, Active]` with duplicate state):
+        //    merges in strict ascending `workspace_id` order without touching any poisoned row!
+        let multi_p1 = ro
+            .list_workspace_records_page(
+                "repo-a",
+                Some(&[
+                    WorkspaceRecordState::Active,
+                    WorkspaceRecordState::Orphaned,
+                    WorkspaceRecordState::Active,
+                ]),
+                None,
+                2,
+            )
+            .await
+            .expect("multi-state page 1 must never read poisoned rows");
+        assert_eq!(
+            multi_p1
+                .iter()
+                .map(|r| r.workspace_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["ws-04-active", "ws-05-orphaned"]
+        );
+
+        let multi_p2 = ro
+            .list_workspace_records_page(
+                "repo-a",
+                Some(&[WorkspaceRecordState::Active, WorkspaceRecordState::Orphaned]),
+                Some("ws-05-orphaned"),
+                2,
+            )
+            .await
+            .expect("multi-state page 2 must never read poisoned tail row");
+        assert_eq!(
+            multi_p2
+                .iter()
+                .map(|r| r.workspace_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["ws-06-active", "ws-08-orphaned"]
+        );
+
+        // 5. Existing EMPTY secondary index tables must NEVER fall back to scanning `workspace_record`.
+        let empty_path = dir.path().join("git.empty_idx.redb");
+        let empty_store = RedbGitStateStore::create(&empty_path).expect("create empty store");
+        drop(empty_store);
+        {
+            let db = redb::Database::open(&empty_path).expect("open empty raw");
+            let wtx = db.begin_write().expect("begin raw poison");
+            {
+                let mut tbl = wtx.open_table(WORKSPACE_RECORD_TABLE).expect("open ws");
+                tbl.insert("ws-orphan-poison", [0xFFu8; 8].as_slice())
+                    .expect("insert raw poison");
+            }
+            wtx.commit().expect("commit raw poison");
+        }
+        let empty_ro = RedbGitStateStore::open_read_only(&empty_path).expect("open empty ro");
+        assert!(
+            empty_ro
+                .list_workspace_records_page("repo-a", None, None, 5)
+                .await
+                .expect("empty existing workspaces_by_repo must not fall back")
+                .is_empty()
+        );
+        assert!(
+            empty_ro
+                .list_workspace_records_page(
+                    "repo-a",
+                    Some(&[WorkspaceRecordState::Active]),
+                    None,
+                    5
+                )
+                .await
+                .expect("empty existing workspaces_by_repo_state must not fall back")
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn legacy_git_state_db_readonly_fallback_budget_and_rw_upgrade_backfill() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let redb_path = dir.path().join("git.legacy.redb");
+        let store = RedbGitStateStore::create(&redb_path).expect("create redb git_state_store");
+
+        let make_ws =
+            |ws_id: &str, repo_id: &str, state: WorkspaceRecordState| WorkspaceRecordRow {
+                workspace_id: ws_id.to_string(),
+                repo_id: repo_id.to_string(),
+                kind: WorkspaceRecordKind::Linked,
+                worktree_id: Some(format!("wt-{ws_id}")),
+                path: format!("/tmp/{ws_id}"),
+                owner_kind: crate::storage::WorkspaceRecordOwnerKind::Agent,
+                owner_id: Some("alice".to_string()),
+                task_id: None,
+                session_id: Some("mcp~alice".to_string()),
+                base_commit: None,
+                branch: None,
+                state,
+                lease_owner: Some("mcp:mcp~alice".to_string()),
+                lease_fence: 1,
+                lease_expires_at: Some(9_999_999),
+                created_at: 1000,
+                updated_at: 1000,
+            };
+
+        for (ws_id, repo_id, state) in [
+            ("ws-00-other", "repo-b", WorkspaceRecordState::Active),
+            ("ws-01-rel", "repo-a", WorkspaceRecordState::Released),
+            ("ws-02-act", "repo-a", WorkspaceRecordState::Active),
+            ("ws-03-orp", "repo-a", WorkspaceRecordState::Orphaned),
+            ("ws-04-act", "repo-a", WorkspaceRecordState::Active),
+        ] {
+            let outcome = store
+                .acquire_workspace_lease(&make_ws(ws_id, repo_id, state))
+                .await
+                .expect("acquire ws");
+            assert!(matches!(outcome, WorkspaceLeaseAcquireOutcome::Acquired(_)));
+        }
+        drop(store);
+
+        // Simulate a legacy DB created before `workspaces_by_repo` / `workspaces_by_repo_state`.
+        {
+            let db = redb::Database::open(&redb_path).expect("open raw redb");
+            let wtx = db.begin_write().expect("begin legacy downgrade");
+            assert!(
+                wtx.delete_table(WORKSPACES_BY_REPO_TABLE)
+                    .expect("delete workspaces_by_repo")
+            );
+            assert!(
+                wtx.delete_table(WORKSPACES_BY_REPO_STATE_TABLE)
+                    .expect("delete workspaces_by_repo_state")
+            );
+            wtx.commit().expect("commit legacy downgrade");
+        }
+
+        // 1. Strict read-only open succeeds and paginates via bounded fallback.
+        let ro_legacy = RedbGitStateStore::open_read_only(&redb_path).expect("open legacy ro");
+        let legacy_all = ro_legacy
+            .list_workspace_records_page("repo-a", None, None, 2)
+            .await
+            .expect("legacy ro unfiltered page");
+        assert_eq!(
+            legacy_all
+                .iter()
+                .map(|r| r.workspace_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["ws-01-rel", "ws-02-act"]
+        );
+        let legacy_multi = ro_legacy
+            .list_workspace_records_page(
+                "repo-a",
+                Some(&[WorkspaceRecordState::Active, WorkspaceRecordState::Orphaned]),
+                None,
+                2,
+            )
+            .await
+            .expect("legacy ro multi-state page");
+        assert_eq!(
+            legacy_multi
+                .iter()
+                .map(|r| r.workspace_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["ws-02-act", "ws-03-orp"]
+        );
+
+        // Verify fail-closed scan budget enforcement on the unindexed fallback helper.
+        {
+            let db =
+                open_redb_read_only(&redb_path, DatabaseRole::Repository).expect("open raw ro");
+            let rtx = begin_checked_read(&db, DatabaseRole::Repository).expect("begin rtx");
+            let tbl = rtx.open_table(WORKSPACE_RECORD_TABLE).expect("open ws tbl");
+            let err = list_workspace_records_page_legacy_fallback(
+                &tbl,
+                "repo-a",
+                Some(&[WorkspaceRecordState::Active]),
+                None,
+                2,
+                1,
+            )
+            .expect_err("legacy workspace fallback must fail closed over scan budget");
+            assert!(
+                err.to_string().contains("exceeded safety budget"),
+                "unexpected budget error: {err}"
+            );
+        }
+        drop(ro_legacy);
+
+        // 2. RW open backfills both workspace secondary index tables cleanly!
+        let rw_upgraded =
+            RedbGitStateStore::open_read_write(&redb_path).expect("rw open must backfill indexes");
+        let names = rw_upgraded
+            .list_table_names()
+            .await
+            .expect("list table names");
+        assert!(
+            names.iter().any(|n| n == WORKSPACES_BY_REPO_INDEX_NAME),
+            "RW upgrade must backfill workspaces_by_repo"
+        );
+        assert!(
+            names
+                .iter()
+                .any(|n| n == WORKSPACES_BY_REPO_STATE_INDEX_NAME),
+            "RW upgrade must backfill workspaces_by_repo_state"
+        );
+        drop(rw_upgraded);
+
+        // 3. Poison `ws-00-other` and `ws-01-rel` (which sort BEFORE `ws-02-act`), reopen RO,
+        //    and prove the backfilled indexes skip both poisoned rows completely!
+        {
+            let db = redb::Database::open(&redb_path).expect("open upgraded raw");
+            let wtx = db.begin_write().expect("begin poison");
+            {
+                let mut tbl = wtx.open_table(WORKSPACE_RECORD_TABLE).expect("open ws tbl");
+                tbl.insert("ws-00-other", [0xFFu8; 8].as_slice())
+                    .expect("poison other repo");
+                tbl.insert("ws-01-rel", [0xFFu8; 8].as_slice())
+                    .expect("poison released");
+            }
+            wtx.commit().expect("commit poison");
+        }
+        let ro_upgraded = RedbGitStateStore::open_read_only(&redb_path).expect("open upgraded ro");
+        let backfilled_active = ro_upgraded
+            .list_workspace_records_page("repo-a", Some(&[WorkspaceRecordState::Active]), None, 2)
+            .await
+            .expect("backfilled workspaces_by_repo_state must skip poisoned prefix rows");
+        assert_eq!(
+            backfilled_active
+                .iter()
+                .map(|r| r.workspace_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["ws-02-act", "ws-04-act"]
+        );
+    }
+
+    #[tokio::test]
+    async fn redb_operation_and_layer_secondary_indexes_lifecycle_and_legacy_backfill() {
+        use crate::storage::git_state_store::{OperationScopeKind, OperationScopeProvenance};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let redb_path = dir.path().join("git.redb");
+        let store = RedbGitStateStore::create(&redb_path).expect("create redb git state store");
+        let oid = "0123456789abcdef0123456789abcdef01234567".to_string();
+
+        let make_op =
+            |id: &str, repo_id: &str, start_ts: i64, end_ts: Option<i64>| OperationRecord {
+                op_id: id.to_string(),
+                repo_id: repo_id.to_string(),
+                format_version: 2,
+                kind: "commit".to_string(),
+                status: if end_ts.is_some() {
+                    "success".to_string()
+                } else {
+                    "running".to_string()
+                },
+                command_name: Some("commit".to_string()),
+                description: None,
+                args_digest: None,
+                actor: None,
+                worktree_id: None,
+                scope_kind: OperationScopeKind::Main,
+                scope_provenance: OperationScopeProvenance::Declared,
+                pre_view_oid: oid.clone(),
+                post_view_oid: oid.clone(),
+                restores_op_id: None,
+                reverts_op_id: None,
+                predecessor_map_oid: None,
+                causal_context_id: None,
+                restorable: true,
+                control_slot: None,
+                claim_owner: None,
+                start_ts,
+                end_ts,
+            };
+
+        // 1. Exercise normal API write paths for operations (`append_operation_atomic`,
+        //    `update_operation_status`, `delete_operation`) and verify `OPERATIONS_BY_REPO_TIME_TABLE`.
+        store
+            .append_operation_atomic(&make_op("op-01", "repo-a", 100, Some(105)), &[], None)
+            .await
+            .expect("append op-01");
+        store
+            .append_operation_atomic(
+                &make_op("op-02", "repo-a", 200, None),
+                &["op-01".to_string()],
+                None,
+            )
+            .await
+            .expect("append op-02");
+        store
+            .append_operation_atomic(&make_op("op-03", "repo-a", 150, Some(160)), &[], None)
+            .await
+            .expect("append op-03");
+        store
+            .append_operation_atomic(&make_op("op-other", "repo-b", 999, Some(1000)), &[], None)
+            .await
+            .expect("append op-other");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        // Before updating op-02: end_ts=Some(160) > Some(105) > None.
+        let before_update = store
+            .load_operation_history_bounded_sync(
+                "repo-a",
+                10,
+                RedbCompletionOpFilter::Show,
+                "",
+                None,
+                deadline,
+            )
+            .expect("load ops before update")
+            .expect("within deadline");
+        assert_eq!(
+            before_update
+                .entries
+                .iter()
+                .map(|(_, r)| r.op_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["op-03", "op-01", "op-02"]
+        );
+
+        // Update op-02 to end_ts=Some(300) -> old index entry removed, op-02 moves to @{0}.
+        assert!(
+            store
+                .update_operation_status("repo-a", "op-02", "success", Some(&oid), Some(300))
+                .await
+                .expect("update op-02 status")
+        );
+        let after_update = store
+            .load_operation_history_bounded_sync(
+                "repo-a",
+                10,
+                RedbCompletionOpFilter::Show,
+                "",
+                None,
+                deadline,
+            )
+            .expect("load ops after update")
+            .expect("within deadline");
+        assert_eq!(
+            after_update
+                .entries
+                .iter()
+                .map(|(_, r)| r.op_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["op-02", "op-03", "op-01"]
+        );
+        let after_update_parents = store
+            .load_operation_history_bounded_sync(
+                "repo-a",
+                10,
+                RedbCompletionOpFilter::RevertParent,
+                "",
+                Some("@{0}"),
+                deadline,
+            )
+            .expect("load parents after update")
+            .expect("within deadline");
+        assert_eq!(
+            after_update_parents.target_parents,
+            vec!["op-01".to_string()]
+        );
+
+        // Delete op-03 -> removed from both primary table and secondary index.
+        assert!(
+            store
+                .delete_operation("repo-a", "op-03")
+                .await
+                .expect("delete op-03")
+        );
+        let after_delete = store
+            .load_operation_history_bounded_sync(
+                "repo-a",
+                10,
+                RedbCompletionOpFilter::Show,
+                "",
+                None,
+                deadline,
+            )
+            .expect("load ops after delete")
+            .expect("within deadline");
+        assert_eq!(
+            after_delete
+                .entries
+                .iter()
+                .map(|(_, r)| r.op_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["op-02", "op-01"]
+        );
+
+        // 2. Exercise normal API write paths for layer paths (`upsert_layer_path`, overwrite to
+        //    new layer name, `replace_layer_paths`, `delete_layer`) and verify `LAYER_PATHS_BY_LAYER_TABLE`.
+        let make_lp = |layer: &str, path: &str| LayerPathRecord {
+            worktree_id: String::new(),
+            layer_name: layer.to_string(),
+            path: path.to_string(),
+            content_hash: oid.clone(),
+            materialized_at: "2026-12-05T00:00:00Z".to_string(),
+        };
+        store
+            .upsert_layer_path(&make_lp("layer-old", "a.txt"))
+            .await
+            .expect("upsert a.txt on layer-old");
+        // Overwrite a.txt to `layer-new` -> stale `layer-old` index entry must be removed.
+        store
+            .upsert_layer_path(&make_lp("layer-new", "a.txt"))
+            .await
+            .expect("overwrite a.txt to layer-new");
+        let after_overwrite = store
+            .list_worktree_layers_bounded_sync("", "", true, 10, deadline)
+            .expect("list layers after overwrite")
+            .expect("within deadline");
+        assert_eq!(
+            after_overwrite
+                .iter()
+                .map(|r| r.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["layer-new"]
+        );
+
+        // `replace_layer_paths` clears `layer-new` and indexes `layer-alpha` + `layer-beta`.
+        store
+            .replace_layer_paths(
+                "",
+                &[
+                    make_lp("layer-alpha", "x.txt"),
+                    make_lp("layer-beta", "y.txt"),
+                ],
+            )
+            .await
+            .expect("replace layer paths");
+        let after_replace = store
+            .list_worktree_layers_bounded_sync("", "", true, 10, deadline)
+            .expect("list layers after replace")
+            .expect("within deadline");
+        assert_eq!(
+            after_replace
+                .iter()
+                .map(|r| r.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["layer-alpha", "layer-beta"]
+        );
+
+        // `delete_layer` removes `layer-alpha` from both primary table and secondary index.
+        let _ = store
+            .delete_layer("", "layer-alpha")
+            .await
+            .expect("delete layer-alpha");
+        let after_del_layer = store
+            .list_worktree_layers_bounded_sync("", "", true, 10, deadline)
+            .expect("list layers after delete")
+            .expect("within deadline");
+        assert_eq!(
+            after_del_layer
+                .iter()
+                .map(|r| r.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["layer-beta"]
+        );
+        drop(store);
+
+        // 3. Simulate a legacy DB missing `operations_by_repo_time` and `layer_paths_by_layer`.
+        {
+            let db = redb::Database::open(&redb_path).expect("open raw redb");
+            let wtx = db.begin_write().expect("begin legacy downgrade");
+            assert!(
+                wtx.delete_table(OPERATIONS_BY_REPO_TIME_TABLE)
+                    .expect("delete operations_by_repo_time")
+            );
+            assert!(
+                wtx.delete_table(LAYER_PATHS_BY_LAYER_TABLE)
+                    .expect("delete layer_paths_by_layer")
+            );
+            wtx.commit().expect("commit legacy downgrade");
+        }
+
+        // Strict read-only open succeeds and returns exact results via legacy bounded fallback.
+        let ro_legacy = RedbGitStateStore::open_read_only(&redb_path).expect("open legacy ro");
+        let legacy_ops = ro_legacy
+            .load_operation_history_bounded_sync(
+                "repo-a",
+                10,
+                RedbCompletionOpFilter::Show,
+                "",
+                None,
+                deadline,
+            )
+            .expect("legacy ro ops")
+            .expect("within deadline");
+        assert_eq!(
+            legacy_ops
+                .entries
+                .iter()
+                .map(|(_, r)| r.op_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["op-02", "op-01"]
+        );
+        let legacy_parents = ro_legacy
+            .load_operation_history_bounded_sync(
+                "repo-a",
+                10,
+                RedbCompletionOpFilter::RevertParent,
+                "",
+                Some("@{0}"),
+                deadline,
+            )
+            .expect("legacy ro parents")
+            .expect("within deadline");
+        assert_eq!(legacy_parents.target_parents, vec!["op-01".to_string()]);
+        let legacy_layers = ro_legacy
+            .list_worktree_layers_bounded_sync("", "", true, 10, deadline)
+            .expect("legacy ro layers")
+            .expect("within deadline");
+        assert_eq!(
+            legacy_layers
+                .iter()
+                .map(|r| r.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["layer-beta"]
+        );
+        drop(ro_legacy);
+
+        // 4. RW open automatically backfills BOTH secondary index tables.
+        let rw_upgraded =
+            RedbGitStateStore::open_read_write(&redb_path).expect("rw open must backfill indexes");
+        let names = rw_upgraded
+            .list_table_names()
+            .await
+            .expect("list table names");
+        assert!(
+            names
+                .iter()
+                .any(|n| n == OPERATIONS_BY_REPO_TIME_INDEX_NAME),
+            "RW upgrade must backfill operations_by_repo_time"
+        );
+        assert!(
+            names.iter().any(|n| n == LAYER_PATHS_BY_LAYER_INDEX_NAME),
+            "RW upgrade must backfill layer_paths_by_layer"
+        );
+        drop(rw_upgraded);
+
+        // 5. Poison `op-01` (older than `limit = 1`) and `y.txt` primary `layer_path` row
+        //    (index-only distinct name jump never decodes `LAYER_PATH_TABLE`!), reopen RO, and
+        //    prove both backfilled indexes serve results directly without touching poisoned rows!
+        {
+            let db = redb::Database::open(&redb_path).expect("open upgraded raw");
+            let wtx = db.begin_write().expect("begin poison");
+            {
+                let mut op_tbl = wtx.open_table(OPERATION_TABLE).expect("open op tbl");
+                op_tbl
+                    .insert("op-01", [0xFFu8; 8].as_slice())
+                    .expect("poison older op-01");
+                let mut lp_tbl = wtx.open_table(LAYER_PATH_TABLE).expect("open lp tbl");
+                lp_tbl
+                    .insert(("", "y.txt"), [0xFFu8; 8].as_slice())
+                    .expect("poison primary layer_path");
+            }
+            wtx.commit().expect("commit poison");
+        }
+        let ro_upgraded = RedbGitStateStore::open_read_only(&redb_path).expect("open upgraded ro");
+        let top1_op = ro_upgraded
+            .load_operation_history_bounded_sync(
+                "repo-a",
+                1,
+                RedbCompletionOpFilter::Show,
+                "",
+                None,
+                deadline,
+            )
+            .expect("backfilled operations_by_repo_time must skip poisoned older op")
+            .expect("within deadline");
+        assert_eq!(
+            top1_op
+                .entries
+                .iter()
+                .map(|(_, r)| r.op_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["op-02"]
+        );
+        let indexed_layers = ro_upgraded
+            .list_worktree_layers_bounded_sync("", "", true, 10, deadline)
+            .expect("backfilled layer_paths_by_layer must serve distinct names directly from index")
+            .expect("within deadline");
+        assert_eq!(
+            indexed_layers
+                .iter()
+                .map(|r| r.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["layer-beta"]
+        );
     }
 }

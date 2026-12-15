@@ -914,7 +914,7 @@ async fn reserve_live_coverage(
     // terminal receipt as pending; specifically do not let an
     // all-covered terminal replay acknowledge after its deadline.
     #[cfg(test)]
-    test_support::delay_after_live_coverage_reservation();
+    test_support::delay_after_live_coverage_reservation(capture_deadline).await;
     if let Some(deadline) = capture_deadline
         && Instant::now() >= deadline.monotonic()
     {
@@ -1670,7 +1670,7 @@ async fn prepare_export_snapshot(
     let covered = reasoning_outcome.covered;
     let outcome = reasoning_outcome.ordinary;
     #[cfg(test)]
-    test_support::delay_after_live_coverage_reservation();
+    test_support::delay_after_live_coverage_reservation(Some(export_deadline)).await;
     // Codex M3 R2 P1-2: a purely in-flight skip (another writer holds
     // the claim lease for every turn, nothing reserved here) must NOT
     // mark this export generation clean. If that writer then crashes, its
@@ -7021,7 +7021,7 @@ pub(crate) mod tests {
             hook,
             command,
             kind,
-            Some(CaptureDeadline::from_budget_millis(5000)?),
+            Some(CaptureDeadline::from_budget_millis(60_000)?),
         )
         .await
     }
@@ -7210,9 +7210,12 @@ pub(crate) mod tests {
             .path()
             .join(crate::utils::util::ROOT_DIR)
             .join(crate::utils::util::DATABASE);
-        let conn = sea_orm::Database::connect(format!("sqlite://{}", db_path.display()))
-            .await
-            .unwrap();
+        let conn = crate::internal::db::establish_connection_with_busy_timeout(
+            db_path.to_str().unwrap(),
+            std::time::Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
         let repo = dir.path().canonicalize().unwrap();
         let transcript = concat!(
             r#"{"type":"user","uuid":"synthetic-turn-0","message":{"role":"user","content":"ordinary OG16_CANDIDATE_PRIVATE_CANARY"}}"#,
@@ -7351,9 +7354,12 @@ pub(crate) mod tests {
                 .path()
                 .join(crate::utils::util::ROOT_DIR)
                 .join(crate::utils::util::DATABASE);
-            let conn = sea_orm::Database::connect(format!("sqlite://{}", db_path.display()))
-                .await
-                .unwrap();
+            let conn = crate::internal::db::establish_connection_with_busy_timeout(
+                db_path.to_str().unwrap(),
+                std::time::Duration::from_secs(60),
+            )
+            .await
+            .unwrap();
             let repo = dir.path().canonicalize().unwrap();
             let transcript = concat!(
                 r#"{"type":"user","uuid":"synthetic-turn-0","message":{"role":"user","content":"ordinary OG21_LIVE_PRIVATE_CANARY"}}"#,

@@ -59,7 +59,7 @@ no filesystem scanning.
 
 | Flag | Short | Description |
 |------|-------|-------------|
-| `--heads` | | Show only branches (`refs/heads/`). |
+| `--heads` | | Show only local branches strictly under `refs/heads/*` matching Git (remote-tracking refs under `refs/remotes/*` appear in unfiltered `show-ref`). |
 | `--branches` | | Git-compatible alias for `--heads`. |
 | `--no-branches` | | Reset `--heads` / `--branches` scope filtering. |
 | `--tags` | | Show only tags (`refs/tags/`). |

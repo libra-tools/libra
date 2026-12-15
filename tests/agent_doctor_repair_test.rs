@@ -5451,7 +5451,10 @@ fn opencode_config_path_type_is_visible() {
                 command.arg("--repair");
             }
             let mut child = command.spawn().unwrap();
-            let deadline = Instant::now() + Duration::from_secs(15);
+            // Across the 13 fixture cases (13 `init` + 26 `doctor` subprocess spawns),
+            // saturated CI hosts took up to ~264s total and individual spawns exceeded 15s;
+            // a genuine FIFO hang still stalls past 90s.
+            let deadline = Instant::now() + Duration::from_secs(90);
             loop {
                 if child.try_wait().unwrap().is_some() {
                     break;

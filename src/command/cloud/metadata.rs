@@ -638,7 +638,7 @@ mod tests {
                 .await
                 .unwrap();
         crate::internal::model::reference::ActiveModel {
-            name: Set(Some("refs/heads/main".to_owned())),
+            name: Set(Some("main".to_owned())),
             kind: Set(ConfigKind::Branch),
             commit: Set(Some("a".repeat(40))),
             remote: Set(None),
@@ -662,7 +662,7 @@ mod tests {
         let references = reference::Entity::find().all(&conn).await.unwrap();
         let (_, projected) = serialize_reference_projection(references).unwrap();
         let projection = String::from_utf8(projected).unwrap();
-        assert!(projection.contains("refs/heads/main"));
+        assert!(projection.contains("\"main\""));
         assert!(!projection.contains("private-identity-canary"));
         assert!(!projection.contains("agent_reasoning_identity"));
     }

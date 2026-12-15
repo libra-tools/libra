@@ -67,7 +67,7 @@ libra reset --recover <uuid> [--confirm <path>]
 
 ## 选项
 
-当 `core.sparseCheckout=true` 时本命令以 `LBR-UNSUPPORTED-001` fail-closed：它会物化整个工作区而不是稀疏视图（稀疏 cone 物化尚未实现）。
+当 `core.sparseCheckout=true` 时，`libra reset` 遵循 `.libra/info/sparse-checkout` 规则，仅物化范围内路径并保留范围外条目的 `skip-worktree` 位（Wave AH `CSR2-01` / `CFP-17`）。
 
 | 标志 | 长选项 | 值 | 说明 |
 |------|------|-------|-------------|
@@ -87,6 +87,11 @@ libra reset --recover <uuid> [--confirm <path>]
 | | `--recover` | 可选 `<uuid>` | 检查或恢复被中断的 `reset --hard` 操作（配合 `--list` 或 `<uuid> [--confirm <path>]`） |
 | | `--list` | | 配合 `--recover` 列出恢复清单、状态与剩余备份路径 |
 | | `--confirm` | `<path>` | 配合 `--recover <uuid>` 删除单个显式指定的隔离备份文件 |
+| `-N` | `--intent-to-add` | | 在 mixed reset 中把被移除的路径记录为 intent-to-add 索引条目（`GAW-02`） |
+| `-U` | `--unified` | `<N>` | 为 `-p`/`--patch` 生成含 `<N>` 行上下文的 hunk（要求 `-p`；`GAW-02`） |
+| | `--inter-hunk-context` | `<N>` | 显示 `-p`/`--patch` 相邻 hunk 之间最多 `<N>` 行上下文（要求 `-p`；`GAW-02`） |
+| | `--recurse-submodules` | | reset 时递归更新活动子模块（与 `--no-recurse-submodules` 末次生效；`GAW-02`） |
+| | `--no-recurse-submodules` | | reset 时不递归更新子模块（与 `--recurse-submodules` 末次生效；`GAW-02`） |
 
 ### 标志示例
 
@@ -276,7 +281,7 @@ Mixed 模式是最安全的通用 reset：它取消暂存更改但不丢弃工�
 | `--hard` 与 pathspec 组合（`fatal: Cannot do hard reset with paths.`） | `LBR-CLI-002` | "--hard updates the working tree; omit pathspecs or use --mixed for specific paths."（退出码 128） |
 | `--merge`/`--keep` 与 pathspec 组合（`fatal: Cannot do <merge\|keep> reset with paths.`） | `LBR-CLI-002` | "--merge/--keep operate on the whole tree; omit pathspecs or use --mixed for specific paths."（退出码 128） |
 | `--merge`/`--keep` 会覆盖本地变更 | `LBR-CONFLICT-002` | "commit or stash the local changes, then retry the reset." |
-| Pathspec 不匹配（有意差异：Git 退出 0，见 ADR-RS-12） | `LBR-CLI-003` | "check the path and try again."（退出码 129） |
+| Pathspec 不匹配（对齐 Git 退出 0；Wave AD `GAW-02` 已废止 `ADR-RS-12`） | — | 退出码 `0`（无操作） |
 | `--pathspec-from-file` 与 `--patch` 组合（`fatal: options '--pathspec-from-file' and '--patch' cannot be used together`） | `LBR-CLI-002` | --（退出码 128） |
 | `--pathspec-file-nul` 缺少 `--pathspec-from-file`（`fatal: the option '--pathspec-file-nul' requires '--pathspec-from-file'`） | `LBR-CLI-002` | --（退出码 128） |
 | `--pathspec-from-file` 与命令行 pathspec 组合（`fatal: '--pathspec-from-file' and pathspec arguments cannot be used together`） | `LBR-CLI-002` | "provide pathspecs either on the command line or via --pathspec-from-file, not both."（退出码 128） |
@@ -307,4 +312,13 @@ revert 当前把文本冲突保存为 stage-0 blob。整树 reset 收尾前也�
 
 reset and restore accept the main branch.
 
-operation snapshot 对任一前导分量为符号链接的已跟踪路径按缺失处理，不沿链接遍历；末级符号链接按链接目标字节计算 blob。
+operation snapshot 对任一前导分量为符号链接的已跟踪路径按缺失处理，不沿链接遍历；末级符号链接按链接目标字节计算 blob。`reset --hard` 在工作树存在互指符号链接环时安全处理前导符号链接、不触发 `ELOOP`，且 `reset --hard main` 可干净清理冲突的合并/变基状态（已验证 `t6415#15` 与 `t7512`）。
+## Wave AE 补充说明（`MP2-06`）
+
+- 对齐 reset/quit 流程中 autostash 保留的 stderr 提示输出（`TC-1824`、`TC-1825`）。
+
+## Wave AH 补充说明（`CSR2-01`、`CFP-17`、`CSN-04`、`GIC-14`、`GIC-17`）
+
+- **稀疏检出感知重置（`CSR2-01`、`CFP-17`）**：解除旧 CLI 稀疏守卫，遵循 `.libra/info/sparse-checkout` 并保留 cone 外 `skip-worktree` 位。
+- **显式 `--work-tree` / `GIT_WORK_TREE` 覆盖 `core.bare=true` 与 `--bare`（`GIC-14`、`GIC-17`）**：`GIT_WORK_TREE=<dir> GIT_DIR=<bare> libra reset --hard` 按 Git `setup.c` 优先级填充 `<dir>`（`TC-2569` / `t7103#7`）；`reset --soft` 在裸仓保持可用，其余模式在无工作树时 fail-closed。
+- **提交编码（`CSN-04` / `#762`）**：`HEAD is now at ...` 摘要按 `i18n.logOutputEncoding` 解码输出。

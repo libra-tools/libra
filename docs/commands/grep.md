@@ -20,8 +20,11 @@ Once any effective pattern token is supplied (`-e` values, non-empty lines from 
 
 Arguments before `--` are resolved as revisions from left to right (commits, annotated tags peeled to their target, tree objects, `<rev>:<path>` trees, and blobs):
 - If `--` is present, every argument before `--` must resolve as a revision (`unable to resolve revision: <arg>`), and arguments after `--` are pathspecs without existence checks.
-- Without `--`, an argument that resolves as both a revision and an existing path fails with `ambiguous argument '<arg>': both revision and filename` (separate with `--`). The first non-revision starts the path segment; each unseparated path must exist or look like a glob/magic pathspec, otherwise the first path fails with `ambiguous argument '<arg>': unknown revision or path not in the working tree.` and subsequent paths (or any unseparated path under `--no-index`/`--untracked`) fail with `<arg>: no such path in the working tree.`.
-- Positional revisions cannot be combined with `--cached` (`both --cached and trees are given`), `--tree` (`--tree cannot be used with revision arguments`), or `--no-index`/`--untracked` (`--no-index or --untracked cannot be used with revs`). Expression options (`-e`/`--regexp`/`-f`/`--file`) must come before positional arguments.
+- Without `--`, an argument that resolves as both a revision and an existing path fails with `ambiguous argument '<arg>': both revision and filename` (separate with `--`). The first non-revision starts the path segment; each unseparated path must exist or look like a glob/magic pathspec, otherwise the first path fails with `ambiguous argument '<arg>': unknown revision or path not in the working tree.` and subsequent paths (or any unseparated path under `--no-index`/`--untracked`) fail with `<arg>: no such path in the working tree.` (exit `128` under `--no-index`/`--untracked`, matching Git `verify_filename`).
+- Positional revisions cannot be combined with `--cached` (`both --cached and trees are given`), `--tree` (`--tree cannot be used with revision arguments`), or `--no-index`/`--untracked` (`--no-index or --untracked cannot be used with revs`, exit `128`; any positional argument before `--` under `--no-index`/`--untracked` is rejected immediately). Expression options (`-e`/`--regexp`/`-f`/`--file`) must come before positional arguments.
+- Under `--no-index`, every pathspec must stay within the search tree boundary (the worktree root inside a repository, or the current working directory outside a repository); escaping paths such as `..` or `../tig` fail closed with `'<path>' is outside the directory tree` (`LBR-CLI-002`, exit `128`, empty stdout). Traversal pins directory descriptors (`beneath`) and never follows symbolic links, skips FIFOs/sockets/devices without blocking, and reads regular files with a 512 KiB size bound (note: on non-Unix or residual TOCTOU replacement windows between pre-check and open, see `DEFER-GR-02` / `DEFER-GR-04`).
+- In working-tree mode, tracked entries that have been deleted from disk (`ENOENT` / `NotFound`) are silently skipped without printing a `failed to stat` warning or populating JSON `warnings`; non-`NotFound` read errors (such as permission denied) still emit a stderr warning with the path.
+- Human-readable output applies Git C-quoting to filenames containing special characters (such as `"` or control characters), keeping `<rev>:` outside the quotes, controlled by `core.quotePath` (default `true`). `-z`/`--null` outputs raw unquoted paths separated by NUL bytes.
 
 Multiple patterns can be supplied via `-e` flags or read from files via `-f`. When multiple patterns are active, a file matches if any pattern matches at least one line (OR semantics). With `--all-match`, a file is included only if every pattern matches at least one line in that file (AND semantics across patterns, not across lines).
 
@@ -34,7 +37,7 @@ When stdout is a terminal, output is sent through a pager. In JSON mode, structu
 When stdout is piped and the downstream command exits early, `libra grep` exits quietly without
 printing panic/backtrace or `Broken pipe` diagnostics.
 
-Exit codes follow Git's grep contract: matches exit 0, no selected matches exit 1 without an error diagnostic, and grep command errors (for example invalid regexes, unsupported `-P`, missing pattern files, or invalid `--tree` revisions) exit 2. Repository preflight errors such as running repository mode outside a Libra repository keep the standard Libra fatal exit code.
+Exit codes follow Git's grep contract: matches exit 0, no selected matches exit 1 without an error diagnostic, grep command errors (for example invalid regexes, missing pattern files, or invalid `--tree` revisions) exit 2, and Git-aligned 128 refusal paths (`-O` outside worktree, `--no-index`/`--untracked` with revs or missing/outside-tree paths, boolean pattern expression syntax errors, and invalid `color.grep.<slot>` values) exit 128. Repository preflight errors such as running repository mode outside a Libra repository keep the standard Libra fatal exit code.
 
 ### Pattern expressions
 
@@ -43,7 +46,7 @@ Patterns from `-e`, `-f` (each non-empty line in order), and the positional patt
 - **Precedence:** `--not` (repeatable, e.g. `--not --not`) > `--and` > `--or`. Adjacent operands without an explicit operator are an implicit `--or`; leading or trailing `--or` is ignored, and a lone `--or` without other effective tokens leaves the first positional argument as the pattern.
 - **Line negation (`-v`):** Negates the entire evaluated expression for each line.
 - **File-level `--all-match`:** Collects requirements along the right spine of the top-level right-associative OR tree; every requirement must match at least one line in the file for any line from that file to be emitted. A parenthesized group on the left is one requirement, whereas a sole or rightmost group expands onto the right spine (matching Git).
-- **Syntax errors:** Dangling or misplaced operators (`--and not preceded by pattern expression`, `--and not followed by pattern expression`, `--not not followed by pattern expression`, `--not followed by non pattern expression`, `unmatched ( for expression group`, `incomplete pattern expression group: )`, or an operator after a positional argument `option '<op>' must come before non-option arguments`) fail before searching with `LBR-CLI-002` and exit code 2 (Git: 128).
+- **Syntax errors:** Dangling or misplaced operators (`--and not preceded by pattern expression`, `--and not followed by pattern expression`, `--not not followed by pattern expression`, `--not followed by non pattern expression`, `unmatched ( for expression group`, `incomplete pattern expression group: )`, or an operator after a positional argument `option '<op>' must come before non-option arguments`) fail before searching with `LBR-CLI-002` and exit code `128` (matching Git 2.56.0).
 
 ## Options
 
@@ -61,7 +64,12 @@ Patterns from `-e`, `-f` (each non-empty line in order), and the positional patt
 | Show function | `-p` | `--show-function` | Print the nearest function header before each matching line as `<path>=<header>`. |
 | Function context | `-W` | `--function-context` | Print the whole function containing each match (`=` header, `-` non-matching body lines, `:` matches). |
 | Numeric context | `-<n>` | | Shorthand for `-C <n>` (`-1`..`-9`); the last context flag wins. |
-| Fixed string | `-F` | `--fixed-strings` (alias `--fixed-string`, hidden) | Treat the pattern as a literal string, not a regular expression. |
+| Fixed string | `-F` | `--fixed-strings` (alias `--fixed-string`, hidden) | Treat the pattern as a literal string, not a regular expression. Overrides `-E`/`-G`/`-P` (last wins). |
+| Basic regexp | `-G` | `--basic-regexp` | Use POSIX Basic Regular Expressions (`+`, `?`, `|`, `(`, `)` are literal unless escaped; bracket expressions such as `[\d]` and `[\w]` treat `\` as a literal backslash per POSIX). Overrides `-E`/`-F`/`-P` (last wins); also selectable via `grep.patternType=basic`. |
+| Extended regexp | `-E` | `--extended-regexp` | Use POSIX Extended Regular Expressions (Libra's default when `grep.patternType` and `grep.extendedRegexp` are unset; bracket expressions such as `[\d]` and `[\w]` treat `\` as a literal backslash per POSIX). Overrides `-F`/`-G`/`-P` (last wins). |
+| Perl regexp | `-P` | `--perl-regexp` | Use Perl-compatible regular expressions via `fancy-regex` (supports lookaround, backreferences, and PCRE character classes like `[\d]`). Overrides `-E`/`-F`/`-G` (last wins). |
+| No filename | `-h` | `--no-filename` | Suppress the filename (and `<rev>:`) prefix on matched lines and `--count` output. Overrides `-H`/`--with-filename` (last wins); does not suppress `--heading` filename headers. Use `--help` for command help (`-h` is bound to `--no-filename`). |
+| With filename | `-H` | `--with-filename` | Print the filename prefix for each match (default). Overrides `-h`/`--no-filename` (last wins). |
 | Text (binary) | `-a` | `--text` | Process binary files as text instead of reporting `Binary file <path> matches`. Overrides `-I` (last wins). |
 | Ignore binary | `-I` | | Treat binary files as non-matching silently (no stderr warning). Overrides `-a`/`--text` (last wins). |
 | Ignore case | `-i` | `--ignore-case` | Perform case-insensitive matching. |
@@ -77,7 +85,7 @@ Patterns from `-e`, `-f` (each non-empty line in order), and the positional patt
 | Only matching | `-o` | `--only-matching` | Print only the matched parts of a line, one match per output line (context lines are suppressed). |
 | Pathspec | | positional (trailing) | Restrict search to files matching the given paths. |
 | Tree | | `--tree <REVISION>` | Search in the specified commit tree without a `<rev>:` prefix (Libra extension; mutually exclusive with positional `<rev>` arguments). |
-| Recurse submodules | | `--recurse-submodules` / `--no-recurse-submodules` | Toggle pair (last one given wins). Gitlink (`160000`) entries are silently skipped across working-tree, `--cached`, positional `<rev>`, and `--tree` searches. When `--recurse-submodules` is active, any in-scope populated submodule (`<path>/.git` or `<path>/.libra` present in the working tree) is refused with `LBR-UNSUPPORTED-001` (exit 2) until submodule search lands (#552); unpopulated gitlinks are skipped. Mutually exclusive with `--untracked` (`--untracked not supported with --recurse-submodules`, `LBR-CLI-002`, exit 2; Git: 128); ignored under `--no-index`. |
+| Recurse submodules | | `--recurse-submodules` / `--no-recurse-submodules` | Toggle pair (last one given wins). Without `--recurse-submodules`, gitlink (`160000`) entries are silently skipped across working-tree, `--cached`, positional `<rev>`, and `--tree` searches. When `--recurse-submodules` is active, Libra recursively searches populated `.libra` (SQLite/Redb) and `.git` submodules across working-tree, `--cached`, positional `<rev>`, and `--tree <rev>` modes (using a bounded silent Git index v2/v3/v4 reader for `.git` submodules, enforcing symlink/cycle rejection and depth caps, propagating pattern-type flags, and falling back to index blobs for `SKIP_WORKTREE` entries); unpopulated gitlinks are skipped. Mutually exclusive with `--untracked` (`--untracked not supported with --recurse-submodules`, `LBR-CLI-002`, exit 2; Git: 128); ignored under `--no-index`. |
 | Cached | | `--cached` | Search in the index (staging area) instead of the working tree. Excludes intent-to-add (`libra add -N`) placeholder entries (matching Git; working-tree and `--untracked` searches continue searching their on-disk contents; ignored intent-to-add entries remain searchable under `--untracked`). Cannot be combined with positional `<rev>` arguments. |
 | Untracked | | `--untracked` | In addition to tracked files, also search untracked, non-ignored files in the working tree. With `--no-exclude-standard`, ignored files are included too. Cannot be combined with `--cached`, `--tree`, or positional `<rev>` arguments. |
 | No index | | `--no-index` | Search the filesystem directly (the given pathspecs, or the current directory) without a repository or index. Paths are pathspecs (globs and magic such as `:(literal)`, `:(top)`, `:(icase)`, `:(exclude)`); overlapping roots are searched once, and a missing literal path after `--` matches nothing. Works outside a repository, recurses every file including ignored ones (skipping `.git`/`.libra`), and shows paths relative to the current directory. With `--exclude-standard`, standard ignore rules are applied (see below). Cannot be combined with `--cached`, `--untracked`, `--tree`, or positional `<rev>` arguments. |
@@ -476,14 +484,14 @@ jj does not have a built-in grep command. Users are expected to use external too
 | Full name | `--full-name` | `--full-name` | N/A |
 | Max depth | `--max-depth <DEPTH>`, `--recursive`, `--no-recursive` | `--max-depth <DEPTH>`, `--recursive`, `--no-recursive` | Equivalent: `--recursive` (`-1`), `--no-recursive` (`0`), and `--max-depth` are last-one-wins, and active wildcard pathspecs ignore `--max-depth` for files they match. With no pathspec, both measure from the current directory (Libra scopes a no-pathspec repository search to the current directory) — pass `:/` to search the whole tree. |
 | Threads | Not supported | `--threads` | N/A |
-| Color | `--color` / `--no-color`, `color.grep`, `color.ui`, `color.grep.<slot>` | `--color` | Explicit `--color=auto` cannot override `color.grep=always` because `--color` defaults to `auto` |
+| Color | `--color` / `--no-color`, `color.grep`, `color.ui`, `color.grep.<slot>` | `--color` | Explicit `--color=auto`/`--no-color` overrides `color.grep`/`color.ui`; `color.grep.match*` follows Git declaration order |
 | JSON output | Built-in JSON structure | Not supported | N/A |
 
 Note: jj does not have a built-in grep command. Users rely on external tools like `grep`, `rg`, or `ag` for text search.
 
 ## Color Output
 
-`libra grep` follows Git color precedence: CLI `--color` / `--no-color` (and `NO_COLOR` / `--machine`) > `color.grep` > `color.ui` > terminal detection. JSON output (`--json` / `--machine`) is never colorized.
+`libra grep` follows Git color precedence: explicit CLI `--color[=<when>]` / `--no-color` (including explicit `--color=auto`, overriding `color.grep=always` and `color.ui=always`) > `color.grep` > `color.ui` > terminal detection. JSON output (`--json` / `--machine`) is never colorized.
 
 - `color.grep` and `color.ui` accept `always`, `never`, `auto`, and Git boolean/numeric values (`true`/`yes`/`on`/non-zero integer behave as `auto`; `false`/`no`/`off`/`0`/empty behave as `never`). Invalid values fail before searching with `LBR-CLI-002` (exit 2).
 - Supported `color.grep.<slot>` keys and defaults:
@@ -494,11 +502,11 @@ Note: jj does not have a built-in grep command. Users rely on external tools lik
   - `color.grep.context` (default: none)
   - `color.grep.selected` (default: none)
   - `color.grep.function` (default: none)
-  - `color.grep.match` (alias setting both `color.grep.matchSelected` and `color.grep.matchContext`)
+  - `color.grep.match` (alias setting both `color.grep.matchSelected` and `color.grep.matchContext`; applied in Git cascade and declaration order across system/global/local/`-c` scopes relative to `matchSelected` and `matchContext`)
   - `color.grep.matchSelected` (default: bold red `\e[1;31m`)
   - `color.grep.matchContext` (default: bold red `\e[1;31m`)
-- Color values follow Git's color grammar: attributes (`bold`, `dim`, `italic`, `ul`, `blink`, `reverse`, `strike`, `no-*`) plus optional foreground/background color names, 0–255 ANSI codes, `#rrggbb` / `#rgb`, or `normal`. Escape sequences terminate with `\e[m`.
-- Limitation: because the global `--color` option defaults to `auto`, passing explicit `--color=auto` does not override `color.grep=always`.
+- Color values follow Git's color grammar: attributes (`bold`, `dim`, `italic`, `ul`, `blink`, `reverse`, `strike`, `no-*`) plus optional foreground/background color names, 0–255 ANSI codes, `#rrggbb` / `#rgb`, or `normal`. Escape sequences terminate with `\e[m`. Invalid `color.grep.<slot>` values fail before searching with `LBR-CLI-002` and exit `128`, even when `--color=never` is passed.
+- Known difference: `NO_COLOR` / `TERM=dumb` force `auto` color to `never` per Libra's global output policy.
 
 ## Error Handling
 
@@ -508,18 +516,29 @@ Note: jj does not have a built-in grep command. Users rely on external tools lik
 | No pattern provided (and no `-e` or `-f`) | Clap argument error | 2 |
 | Invalid regex pattern | `LBR-CLI-002` (CliInvalidArguments) | 2 |
 | Revision not found (`--tree` or positional `<rev> --`) | `LBR-CLI-003` (CliInvalidTarget) | 2 (Git: 128) |
-| Ambiguous rev/path, missing unseparated path, option after positional, or rev conflict with `--cached`/`--tree`/`--no-index`/`--untracked` | `LBR-CLI-002` (CliInvalidArguments) | 2 (Git: 128) |
-| Pattern expression syntax error (`--and not preceded by pattern expression`, `--and not followed by pattern expression`, `--not not followed by pattern expression`, `--not followed by non pattern expression`, `unmatched ( for expression group`, `incomplete pattern expression group: )`, `option '<op>' must come before non-option arguments`) | `LBR-CLI-002` (CliInvalidArguments) | 2 (Git: 128) |
+| Ambiguous rev/path, option after positional, or rev conflict with `--cached`/`--tree` | `LBR-CLI-002` (CliInvalidArguments) | 2 (Git: 128) |
+| `--no-index` / `--untracked` with revs before `--` (`--no-index or --untracked cannot be used with revs`) | `LBR-CLI-002` (CliInvalidArguments) | 128 |
+| `--no-index` / `--untracked` missing unseparated path (`<path>: no such path in the working tree.`) | `LBR-CLI-002` (CliInvalidArguments) | 128 |
+| `--no-index` path outside search tree (`'<path>' is outside the directory tree`) | `LBR-CLI-002` (CliInvalidArguments) | 128 |
+| Pattern expression syntax error (`--and not preceded by pattern expression`, `--and not followed by pattern expression`, `--not not followed by pattern expression`, `--not followed by non pattern expression`, `unmatched ( for expression group`, `incomplete pattern expression group: )`, `option '<op>' must come before non-option arguments`) | `LBR-CLI-002` (CliInvalidArguments) | 128 |
 | Repository read failure during revision resolution | `LBR-REPO-002` (RepoCorrupt) | 2 (Git: 128) |
 | No matches found | Status-only signal | 1 |
 | `--[no-]exclude-standard` on tracked contents (default / `--cached` / `--tree`) | `LBR-CLI-002` (CliInvalidArguments) | 2 |
-| Failed to read file (non-fatal) | Warning in output, file skipped | 0 |
+| Failed to read file (non-fatal; missing tracked worktree files are silently skipped) | Warning in output, file skipped | 0 |
 | Failed to read pattern file (`-f`) | Error with file path details | 2 |
 | Invalid `diff.<driver>.xfuncname`/`funcname` regex under `-p` (`Invalid regexp to look for hunk header: <pattern>`) | `LBR-CLI-002` (CliInvalidArguments) | 2 (Git: 128) |
 | Negated last line in `diff.<driver>.xfuncname`/`funcname` under `-p` (`Last expression must not be negated: <line>`) | `LBR-CLI-002` (CliInvalidArguments) | 2 (Git: 128) |
 | Invalid `color.grep` or `color.ui` boolean/when value (`bad boolean config value '<value>' for '<key>'`) | `LBR-CLI-002` (CliInvalidArguments) | 2 (Git: 128) |
-| Invalid `color.grep.<slot>` color specification (`invalid color value '<value>' for 'color.grep.<slot>'`) | `LBR-CLI-002` (CliInvalidArguments) | 2 (Git: 128) |
+| Invalid `color.grep.<slot>` color specification (`invalid color value '<value>' for 'color.grep.<slot>'`) | `LBR-CLI-002` (CliInvalidArguments) | 128 |
 | `-O`/`--open-files-in-pager` with `--cached`, positional `<rev>`, or `--tree` (`--open-files-in-pager only works on the worktree`) | `LBR-CLI-002` (CliInvalidArguments) | 128 |
 | Failed to launch `-O` pager | `LBR-IO-002` (IoWriteFailed) | 128 |
 | `--recurse-submodules` with `--untracked` (`--untracked not supported with --recurse-submodules`) | `LBR-CLI-002` (CliInvalidArguments) | 2 (Git: 128) |
-| `--recurse-submodules` with a populated submodule in scope (`--recurse-submodules cannot search populated submodule '<path>'`) | `LBR-UNSUPPORTED-001` (Unsupported) | 2 |
+
+## Wave AD Notes (`GAW-09`, `PLM-05`)
+
+- `libra grep -L` / `--files-without-match` excludes `intent-to-add` (`add -N`) and `assume-unchanged` (`CE_VALID`) entries matching Git (`GAW-09` / `#918`).
+- Working-tree `grep` honors index `CE_VALID` (`update-index --assume-unchanged`) entries (`PLM-05` / `#540`).
+
+## Wave AG Notes (`GAW-01`)
+
+- `--recurse-submodules` now recursively searches populated `.libra` (SQLite and Redb) and `.git` submodules across working-tree, `--cached`, `<rev>`, and `--tree <rev>` modes (`GAW-01` / `#535`), including a bounded silent Git index v2/v3/v4 parser, symlink/cycle rejection, recursion depth caps, pattern-type propagation (`TC-1640`), and `SKIP_WORKTREE` index-blob fallback (`TC-1589`).

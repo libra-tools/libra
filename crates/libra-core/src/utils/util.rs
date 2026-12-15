@@ -77,8 +77,184 @@ pub fn set_global_git_dir_override(path: std::path::PathBuf) {
     let _ = GLOBAL_GIT_DIR_OVERRIDE.set(path);
 }
 
+pub fn global_git_dir_override() -> Option<&'static std::path::Path> {
+    GLOBAL_GIT_DIR_OVERRIDE
+        .get()
+        .map(std::path::PathBuf::as_path)
+}
+
 pub fn set_global_work_tree_override(path: std::path::PathBuf) {
     let _ = GLOBAL_WORK_TREE_OVERRIDE.set(path);
+}
+
+pub fn global_work_tree_override() -> Option<&'static std::path::Path> {
+    GLOBAL_WORK_TREE_OVERRIDE
+        .get()
+        .map(std::path::PathBuf::as_path)
+}
+
+/// Return `true` when an explicit worktree override (`--work-tree` or a
+/// non-empty `GIT_WORK_TREE` environment variable) is active for this
+/// invocation (`GIC-17` / `GIC-14`).
+pub fn has_explicit_work_tree_override() -> bool {
+    global_work_tree_override().is_some()
+        || env::var_os("GIT_WORK_TREE").is_some_and(|v| !v.is_empty())
+}
+
+fn explicit_work_tree_override_path() -> Option<PathBuf> {
+    if let Some(path) = global_work_tree_override() {
+        return Some(path.to_path_buf());
+    }
+    let raw = env::var_os("GIT_WORK_TREE")?;
+    if raw.is_empty() {
+        return None;
+    }
+    let candidate = PathBuf::from(raw);
+    if candidate.is_absolute() {
+        Some(candidate)
+    } else {
+        Some(cur_dir().join(candidate))
+    }
+}
+
+/// Structured error returned when reading or parsing `core.bare` fails during
+/// effective bare-repository classification (`GIC-17` / `GIC-14`).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum BareClassificationError {
+    /// `core.bare` is present in config but is not a recognized Git boolean.
+    #[error("invalid core.bare value '{0}': expected true/false/yes/no/on/off/1/0")]
+    InvalidCoreBare(String),
+    /// Reading `core.bare` from the repository config store failed.
+    #[error("cannot read core.bare to classify this repository: {0}")]
+    ReadFailed(String),
+}
+
+async fn read_core_bare_config_value() -> Result<Option<String>, String> {
+    if let Some(entry) = crate::internal::config::current_cli_config_override_last("core.bare") {
+        return Ok(Some(entry.value));
+    }
+    match crate::storage::runtime::detect_current_repo_backend().map_err(|err| err.to_string())? {
+        crate::storage::StorageBackendKind::Sqlite => {
+            let db = crate::internal::worktree_scope::request_db()
+                .await
+                .map_err(|err| err.to_string())?;
+            ConfigKv::get_with_conn(&db, "core.bare")
+                .await
+                .map(|opt| opt.map(|entry| entry.value))
+                .map_err(|err| err.to_string())
+        }
+        crate::storage::StorageBackendKind::Redb => {
+            let store = crate::storage::runtime::open_current_repo_config_store_read_only()
+                .await
+                .map_err(|err| err.to_string())?;
+            ConfigKv::get_with_store(store.as_ref(), "core.bare")
+                .await
+                .map(|opt| opt.map(|entry| entry.value))
+                .map_err(|err| err.to_string())
+        }
+    }
+}
+
+fn classify_effective_bare(
+    configured_bare: bool,
+    global_bare: bool,
+    explicit_work_tree: bool,
+) -> bool {
+    if explicit_work_tree {
+        false
+    } else if global_bare {
+        true
+    } else {
+        configured_bare
+    }
+}
+
+/// Classify whether the current repository is effectively bare for this
+/// invocation, following Git's `setup.c` precedence across both SQLite and
+/// Redb:
+///
+/// 1. Explicit `--work-tree` / non-empty `GIT_WORK_TREE` supplies a working
+///    tree and overrides both global `--bare` and `core.bare=true`.
+/// 2. Global `--bare` marks the invocation as bare without mutating
+///    `core.bare`.
+/// 3. Persisted or `-c` `core.bare` boolean config determines bareness
+///    (default `false` when unset; unparseable values fail closed).
+///
+/// `core.bare` is validated whenever present so corrupt configuration fails
+/// closed even when an explicit worktree override is active, matching Git.
+pub async fn is_effective_bare_repository() -> Result<bool, BareClassificationError> {
+    let configured_bare = match read_core_bare_config_value().await {
+        Ok(Some(value)) => crate::internal::config::parse_git_bool(&value)
+            .ok_or(BareClassificationError::InvalidCoreBare(value))?,
+        Ok(None) => false,
+        Err(error) => return Err(BareClassificationError::ReadFailed(error)),
+    };
+
+    Ok(classify_effective_bare(
+        configured_bare,
+        global_bare_context_active(),
+        has_explicit_work_tree_override(),
+    ))
+}
+
+/// Return `true` when the current invocation has an effective working tree
+/// (the logical inverse of [`is_effective_bare_repository`]).
+pub async fn has_effective_work_tree() -> Result<bool, BareClassificationError> {
+    Ok(!is_effective_bare_repository().await?)
+}
+
+pub const NO_LAZY_FETCH_ENV: &str = "GIT_NO_LAZY_FETCH";
+
+tokio::task_local! {
+    static SUPPRESS_LAZY_FETCH: bool;
+}
+
+/// Run `fut` with promisor lazy fetching suppressed on the current task
+/// (Git's global `--no-lazy-fetch` / `GIC-07`).
+pub async fn with_lazy_fetch_suppressed<F, R>(fut: F) -> R
+where
+    F: std::future::Future<Output = R>,
+{
+    SUPPRESS_LAZY_FETCH.scope(true, fut).await
+}
+
+/// Conditionally run `fut` with promisor lazy fetching suppressed on the
+/// current task (Git's global `--no-lazy-fetch` / `GIC-07`).
+pub async fn with_lazy_fetch_suppressed_if<F, R>(suppressed: bool, fut: F) -> R
+where
+    F: std::future::Future<Output = R>,
+{
+    if suppressed {
+        SUPPRESS_LAZY_FETCH.scope(true, fut).await
+    } else {
+        fut.await
+    }
+}
+
+/// Return `true` when promisor lazy fetching is suppressed via
+/// `--no-lazy-fetch`, [`with_lazy_fetch_suppressed`], or `GIT_NO_LAZY_FETCH`.
+///
+/// Mirrors Git's `git_env_bool(NO_LAZY_FETCH_ENVIRONMENT, 0)`: boolean truthy
+/// spellings (`true`/`yes`/`on`/`1`) or any non-zero integer return `true`;
+/// `false`/`no`/`off`/`0`, empty, or unset return `false`.
+pub fn is_lazy_fetch_suppressed() -> bool {
+    if SUPPRESS_LAZY_FETCH
+        .try_with(|suppressed| *suppressed)
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    let Ok(raw) = std::env::var(NO_LAZY_FETCH_ENV) else {
+        return false;
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if let Some(parsed) = crate::internal::config::parse_git_bool(trimmed) {
+        return parsed;
+    }
+    trimmed.parse::<i64>().is_ok_and(|n| n != 0)
 }
 
 pub const GIT_DIR: &str = ".git";
@@ -318,6 +494,130 @@ pub fn resolve_dot_libra_pointer(worktree: &Path) -> Option<PathBuf> {
         return None;
     }
     Some(target)
+}
+
+fn canonicalize_or_normalize_gitdir(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| normalize_lexical_path(path))
+}
+
+/// Resolve any repository reference path to its canonical storage (gitdir)
+/// directory (`CFP-07` / #740).
+///
+/// Accepts:
+/// - A `gitdir:` pointer file itself (e.g. `M/.libra` or `M/.git`),
+/// - A working tree containing `.libra` or `.git` (directory or `gitdir:` pointer),
+/// - A bare Libra or Git repository directory.
+///
+/// Returns the resolved storage directory if it contains a valid Libra or Git
+/// repository store, or `None` otherwise.
+pub fn resolve_repo_gitdir(path: &Path) -> Option<PathBuf> {
+    let meta = fs::metadata(path).ok()?;
+    if meta.is_file() {
+        let base = path.parent().unwrap_or_else(|| Path::new("."));
+        let target = read_gitdir_file(path, base)?;
+        if is_valid_storage_dir(&target) || is_valid_git_storage_dir(&target) {
+            return Some(canonicalize_or_normalize_gitdir(&target));
+        }
+        return None;
+    }
+    if !meta.is_dir() {
+        return None;
+    }
+
+    // 1. Worktree `.libra` (directory or `gitdir:` pointer file).
+    let dot_libra = path.join(ROOT_DIR);
+    if let Ok(libra_meta) = fs::metadata(&dot_libra) {
+        if libra_meta.is_dir() && is_valid_storage_dir(&dot_libra) {
+            return Some(canonicalize_or_normalize_gitdir(&dot_libra));
+        }
+        if libra_meta.is_file()
+            && let Some(target) = read_gitdir_file(&dot_libra, path)
+            && (is_valid_storage_dir(&target) || is_valid_git_storage_dir(&target))
+        {
+            return Some(canonicalize_or_normalize_gitdir(&target));
+        }
+    }
+
+    // 2. Worktree `.git` (directory or `gitdir:` pointer file).
+    let dot_git = path.join(GIT_DIR);
+    if let Ok(git_meta) = fs::metadata(&dot_git) {
+        if git_meta.is_dir() && is_valid_git_storage_dir(&dot_git) {
+            return Some(canonicalize_or_normalize_gitdir(&dot_git));
+        }
+        if git_meta.is_file()
+            && let Some(target) = read_gitdir_file(&dot_git, path)
+            && (is_valid_storage_dir(&target) || is_valid_git_storage_dir(&target))
+        {
+            return Some(canonicalize_or_normalize_gitdir(&target));
+        }
+    }
+
+    // 3. Bare Libra or Git repository directory.
+    if is_valid_storage_dir(path) || is_valid_git_storage_dir(path) {
+        return Some(canonicalize_or_normalize_gitdir(path));
+    }
+    None
+}
+
+fn read_repo_config_value_for_storage_sync(storage_dir: &Path, key: &str) -> Option<String> {
+    let storage_dir = storage_dir.to_path_buf();
+    let key = key.to_string();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .ok()?;
+        runtime.block_on(async move {
+            let backend = crate::storage::runtime::detect_repo_backend(&storage_dir).ok()?;
+            match backend {
+                crate::storage::StorageBackendKind::Sqlite => {
+                    let db_path = storage_dir.join(DATABASE);
+                    let conn =
+                        crate::internal::db::open_database_readonly_without_migrations(&db_path)
+                            .await
+                            .ok()?;
+                    let value = crate::internal::config::ConfigKv::get_with_conn(&conn, &key)
+                        .await
+                        .ok()
+                        .flatten()
+                        .map(|entry| entry.value);
+                    let _ = conn.close().await;
+                    value
+                }
+                crate::storage::StorageBackendKind::Redb => {
+                    let store =
+                        crate::storage::runtime::open_repo_config_store_read_only(&storage_dir)
+                            .await
+                            .ok()?;
+                    crate::internal::config::ConfigKv::get_with_store(store.as_ref(), &key)
+                        .await
+                        .ok()
+                        .flatten()
+                        .map(|entry| entry.value)
+                }
+            }
+        })
+    })
+    .join()
+    .ok()
+    .flatten()
+}
+
+/// Resolve `core.worktree` configured on a repository storage directory.
+/// Relative values resolve against `git_dir`, matching Git's `core.worktree` contract.
+pub fn resolve_configured_worktree(git_dir: &Path) -> Option<PathBuf> {
+    let raw = read_repo_config_value_for_storage_sync(git_dir, "core.worktree")?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let candidate = Path::new(trimmed);
+    let resolved = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        git_dir.join(candidate)
+    };
+    Some(normalize_lexical_path(&resolved))
 }
 
 fn resolve_dot_git_dir(worktree: &Path) -> Option<PathBuf> {
@@ -747,6 +1047,105 @@ fn try_get_paths_full(path: Option<PathBuf>) -> Result<(PathBuf, PathBuf, PathBu
     try_get_paths_full_with_storage_lookup(path, false)
 }
 
+/// Ceiling directories parsed from `GIT_CEILING_DIRECTORIES` (matching Git's
+/// `setup.c:setup_git_directory_gently`). Upward repository discovery stops
+/// before inspecting the longest strict-ancestor ceiling directory of the
+/// starting path.
+#[derive(Debug, Default)]
+pub struct DiscoveryCeiling {
+    canonical_stop: Option<PathBuf>,
+    lexical_stop: Option<PathBuf>,
+}
+
+impl DiscoveryCeiling {
+    /// Build a ceiling matcher for upward discovery starting at `orig`, reading
+    /// `GIT_CEILING_DIRECTORIES` from the environment.
+    pub fn for_start(orig: &Path) -> Self {
+        let physical = canonicalize_deepest_existing(orig).unwrap_or_else(|_| orig.to_path_buf());
+        Self::from_env_for_paths(orig, &physical)
+    }
+
+    fn from_env_for_paths(orig: &Path, physical: &Path) -> Self {
+        let Some(raw) = env::var_os("GIT_CEILING_DIRECTORIES") else {
+            return Self::default();
+        };
+        Self::from_raw_value(&raw, orig, physical)
+    }
+
+    fn from_raw_value(raw: &OsStr, orig: &Path, physical: &Path) -> Self {
+        if raw.is_empty() {
+            return Self::default();
+        }
+        let orig_norm = normalize_lexical_path(orig);
+        let physical_norm = normalize_lexical_path(physical);
+        let mut canonical_stop: Option<PathBuf> = None;
+        let mut lexical_stop: Option<PathBuf> = None;
+        let mut resolve_symlinks = true;
+
+        let update_longest = |slot: &mut Option<PathBuf>, candidate: PathBuf, target: &Path| {
+            if candidate != target && target.starts_with(&candidate) {
+                let candidate_depth = candidate.components().count();
+                let replace = slot
+                    .as_ref()
+                    .is_none_or(|prev| candidate_depth > prev.components().count());
+                if replace {
+                    *slot = Some(candidate);
+                }
+            }
+        };
+
+        for entry in env::split_paths(raw) {
+            if entry.as_os_str().is_empty() {
+                // Git's `GIT_CEILING_DIRECTORIES` empty-entry cutoff: entries
+                // after an empty element are not symlink-resolved.
+                resolve_symlinks = false;
+                continue;
+            }
+            if !entry.is_absolute() {
+                continue;
+            }
+            let normalized = normalize_lexical_path(&entry);
+            if resolve_symlinks {
+                if let Ok(resolved) = canonicalize_deepest_existing(&normalized) {
+                    let resolved = normalize_lexical_path(&resolved);
+                    update_longest(&mut canonical_stop, resolved, &physical_norm);
+                }
+                update_longest(&mut lexical_stop, normalized, &orig_norm);
+            } else {
+                update_longest(&mut lexical_stop, normalized, &orig_norm);
+            }
+        }
+
+        Self {
+            canonical_stop,
+            lexical_stop,
+        }
+    }
+
+    /// Returns `true` when upward traversal has stepped into (or above) a
+    /// strict-ancestor ceiling directory and must stop before inspecting it.
+    pub fn is_reached(&self, candidate: &Path) -> bool {
+        if self.canonical_stop.is_none() && self.lexical_stop.is_none() {
+            return false;
+        }
+        if let Some(stop) = &self.lexical_stop {
+            let norm = normalize_lexical_path(candidate);
+            if norm == *stop || stop.starts_with(&norm) {
+                return true;
+            }
+        }
+        if let Some(stop) = &self.canonical_stop
+            && let Ok(resolved) = canonicalize_deepest_existing(candidate)
+        {
+            let norm = normalize_lexical_path(&resolved);
+            if norm == *stop || stop.starts_with(&norm) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
 /// Only the storage-only API permits an explicitly supplied metadata root.
 /// Discovery for commands must not climb out of an internal workspace into
 /// common storage and accidentally bind to the main worktree.
@@ -894,15 +1293,44 @@ fn discover_repository_paths(
     explicit_storage_lookup: bool,
 ) -> Result<(PathBuf, PathBuf, PathBuf), io::Error> {
     if let Some(git_dir) = GLOBAL_GIT_DIR_OVERRIDE.get() {
-        if git_dir.join("commondir").exists() {
-            check_protected_repository_path(&worktree_common_storage(git_dir)?)?;
+        if !is_valid_storage_dir(git_dir) {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "not a libra repository",
+            ));
         }
-        let work_tree = GLOBAL_WORK_TREE_OVERRIDE
-            .get()
-            .cloned()
-            .or_else(|| git_dir.parent().map(std::path::Path::to_path_buf))
-            .ok_or_else(|| io::Error::other("git-dir has no parent for a work tree"))?;
-        return Ok((git_dir.clone(), work_tree, git_dir.clone()));
+        let common = worktree_common_storage(git_dir)?;
+        check_protected_repository_path(&common)?;
+        let work_tree = explicit_work_tree_override_path()
+            .or_else(|| {
+                if global_bare_context_active() {
+                    None
+                } else {
+                    resolve_configured_worktree(git_dir)
+                        .or_else(|| git_dir.parent().map(std::path::Path::to_path_buf))
+                }
+            })
+            .unwrap_or_else(|| git_dir.clone());
+        return Ok((common, work_tree, git_dir.clone()));
+    }
+    if global_bare_context_active() {
+        // Git's global `--bare` treats the current directory as `GIT_DIR`
+        // when neither `--git-dir` nor `GIT_DIR` was specified, without
+        // mutating `core.bare` or discovering a parent worktree's `.libra`.
+        let mut bare_dir = path.unwrap_or_else(cur_dir);
+        if !bare_dir.is_absolute() {
+            bare_dir = env::current_dir()?.join(bare_dir);
+        }
+        if !is_valid_storage_dir(&bare_dir) {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("{bare_dir:?} is not a libra repository"),
+            ));
+        }
+        let gitdir = fs::canonicalize(&bare_dir).unwrap_or(bare_dir);
+        let common = worktree_common_storage(&gitdir)?;
+        let workdir = explicit_work_tree_override_path().unwrap_or_else(|| gitdir.clone());
+        return Ok((common, workdir, gitdir));
     }
     let mut path = path.unwrap_or_else(cur_dir);
     if !path.is_absolute() {
@@ -917,9 +1345,10 @@ fn discover_repository_paths(
         (ancestor.file_name() == Some(OsStr::new(ROOT_DIR)) && !is_global_libra_home(ancestor))
             || managed_common_ancestor(ancestor).is_some()
     }) {
-        path = physical;
+        path = physical.clone();
     }
     let orig = path.clone();
+    let ceiling = DiscoveryCeiling::from_env_for_paths(&orig, &physical);
     let mut skipped_home = None;
 
     loop {
@@ -943,7 +1372,10 @@ fn discover_repository_paths(
                 // legitimate command cwd values. A normal `.libra` metadata
                 // child still cannot climb to the enclosing main worktree.
                 resolve_managed_workspace_common(&path, &path, &path)?;
-                return Ok((path.clone(), path.clone(), path.clone()));
+                let workdir = explicit_work_tree_override_path()
+                    .or_else(|| resolve_configured_worktree(&path))
+                    .unwrap_or_else(|| path.clone());
+                return Ok((path.clone(), workdir, path.clone()));
             }
             // The exact metadata root is a legitimate storage cwd (including
             // a bare repository named `.libra` and a linked gitdir). Never
@@ -958,7 +1390,9 @@ fn discover_repository_paths(
                 let common = worktree_common_storage(&gitdir)?;
                 if let Some(workdir) = path.parent() {
                     let common = resolve_managed_workspace_common(workdir, &gitdir, &common)?;
-                    return Ok((common, workdir.to_path_buf(), gitdir));
+                    let resolved_workdir =
+                        explicit_work_tree_override_path().unwrap_or_else(|| workdir.to_path_buf());
+                    return Ok((common, resolved_workdir, gitdir));
                 }
             }
             if metadata_boundary
@@ -1002,7 +1436,8 @@ fn discover_repository_paths(
             let gitdir = fs::canonicalize(&standard_repo).unwrap_or(standard_repo);
             let common = worktree_common_storage(&gitdir)?;
             let common = resolve_managed_workspace_common(&path, &gitdir, &common)?;
-            return Ok((common, path.clone(), gitdir));
+            let workdir = explicit_work_tree_override_path().unwrap_or_else(|| path.clone());
+            return Ok((common, workdir, gitdir));
         }
 
         // `clone --separate-git-dir`: `.libra` is a file holding a `gitdir:`
@@ -1013,7 +1448,8 @@ fn discover_repository_paths(
             let gitdir = fs::canonicalize(&pointer_gitdir).unwrap_or(pointer_gitdir);
             let common = worktree_common_storage(&gitdir)?;
             let common = resolve_managed_workspace_common(&path, &gitdir, &common)?;
-            return Ok((common, path.clone(), gitdir));
+            let workdir = explicit_work_tree_override_path().unwrap_or_else(|| path.clone());
+            return Ok((common, workdir, gitdir));
         }
 
         if (path.join(DATABASE).exists()
@@ -1022,10 +1458,13 @@ fn discover_repository_paths(
             && !is_global_libra_home(&path)
         {
             resolve_managed_workspace_common(&path, &path, &path)?;
-            return Ok((path.clone(), path.clone(), path.clone()));
+            let workdir = explicit_work_tree_override_path()
+                .or_else(|| resolve_configured_worktree(&path))
+                .unwrap_or_else(|| path.clone());
+            return Ok((path.clone(), workdir, path.clone()));
         }
 
-        if !path.pop() {
+        if !path.pop() || ceiling.is_reached(&path) {
             return Err(match skipped_home {
                 Some(home) => io::Error::new(
                     io::ErrorKind::NotFound,
@@ -2535,7 +2974,7 @@ fn windows_resolve_gitdir_pointer_beneath(
     marker_name: &str,
 ) -> Option<PathBuf> {
     let bytes =
-        crate::utils::beneath::read_regular_file_beneath(dir_handle, Path::new(marker_name), 4096)
+        crate::utils::beneath::read_file_beneath_bounded(dir_handle, Path::new(marker_name), 4096)
             .ok()?;
     let text = std::str::from_utf8(&bytes).ok()?;
     let first_line = text.lines().next()?;
@@ -3003,7 +3442,8 @@ fn list_files_respecting_libraignore(path: &Path) -> io::Result<Vec<PathBuf>> {
 
             let file_type = entry.file_type()?;
             if file_type.is_dir() {
-                if !check_gitignore(workdir, &entry_path) {
+                if !is_nested_repository_dir(&entry_path) && !check_gitignore(workdir, &entry_path)
+                {
                     visit(workdir, &entry_path, files)?;
                 }
             } else if (file_type.is_file() || file_type.is_symlink())
@@ -3338,8 +3778,10 @@ fn validate_referenced_object_with_tag_limit(
     let actual_type = storage
         .get_object_type_streaming(&object_id, max_tag_bytes)
         .or_else(|error| {
-            // Promisor clones fetch a missing object on demand.
+            // Promisor clones fetch a missing object on demand unless suppressed
+            // via `--no-lazy-fetch` / `GIT_NO_LAZY_FETCH`.
             if matches!(error, GitError::ObjectNotFound(_))
+                && !is_lazy_fetch_suppressed()
                 && crate::internal::object_io::try_lazy_fetch_object(&object_id)
             {
                 storage.get_object_type_streaming(&object_id, max_tag_bytes)
@@ -3481,6 +3923,23 @@ async fn resolve_remote_branch_atom_typed(
             }
         }
     }
+    let generic_full_ref = format!("refs/remotes/{short_name}");
+    if let Some(oid) = Branch::find_generic_ref_result(&generic_full_ref)
+        .await
+        .map_err(|error| {
+            CommitBaseError::from_branch_store_error(
+                format!("failed to resolve ref '{display_name}'"),
+                error,
+            )
+        })?
+    {
+        let storage = objects_storage()?;
+        let object_id = validate_referenced_object(&storage, oid, display_name, None)?;
+        return Ok(Some(ResolvedAtom {
+            object_id,
+            reflog_ref: Some(generic_full_ref),
+        }));
+    }
     Ok(None)
 }
 
@@ -3620,6 +4079,177 @@ async fn resolve_object_atom_typed(name: &str) -> Result<ResolvedAtom, CommitBas
     resolve_object_atom_inner(name, &mut limits).await
 }
 
+async fn load_symbolic_refs_map(
+    display_name: &str,
+) -> Result<std::collections::HashMap<String, String>, CommitBaseError> {
+    let scope = crate::internal::worktree_scope::WorktreeScope::current();
+    let wt_id = scope.worktree_id();
+    let rows = match crate::storage::runtime::detect_current_repo_backend().map_err(|err| {
+        CommitBaseError::ReadFailure(format!(
+            "failed to detect storage backend while resolving '{display_name}': {err}"
+        ))
+    })? {
+        crate::storage::StorageBackendKind::Sqlite => {
+            #[cfg(feature = "storage-sqlite")]
+            {
+                let db = get_db_conn_instance().await;
+                let store = crate::storage::SqliteGitStore::from_connection(db, true);
+                crate::storage::GitStore::list_symbolic_refs(&store, wt_id)
+                    .await
+                    .map_err(|err| {
+                        CommitBaseError::ReadFailure(format!(
+                            "failed to list symbolic refs while resolving '{display_name}': {err}"
+                        ))
+                    })?
+            }
+            #[cfg(not(feature = "storage-sqlite"))]
+            {
+                Vec::new()
+            }
+        }
+        crate::storage::StorageBackendKind::Redb => {
+            let store = crate::storage::runtime::open_current_git_store_read_only()
+                .await
+                .map_err(|err| {
+                    CommitBaseError::ReadFailure(format!(
+                        "failed to open redb git store while resolving '{display_name}': {err}"
+                    ))
+                })?;
+            store.list_symbolic_refs(wt_id).await.map_err(|err| {
+                CommitBaseError::ReadFailure(format!(
+                    "failed to list symbolic refs while resolving '{display_name}': {err}"
+                ))
+            })?
+        }
+    };
+    Ok(rows.into_iter().collect())
+}
+
+async fn resolve_generic_ref_atom_typed(
+    full_ref: &str,
+    display_name: &str,
+    max_tag_bytes: u64,
+) -> Result<Option<ResolvedAtom>, CommitBaseError> {
+    if !full_ref.starts_with("refs/")
+        || full_ref.starts_with("refs/heads/")
+        || full_ref.starts_with("refs/tags/")
+        || full_ref.starts_with("refs/remotes/")
+    {
+        return Ok(None);
+    }
+    if let Some(oid) = Branch::find_generic_ref_result(full_ref)
+        .await
+        .map_err(|err| {
+            CommitBaseError::from_branch_store_error(
+                format!("failed to resolve ref '{display_name}'"),
+                err,
+            )
+        })?
+    {
+        let storage = objects_storage()?;
+        let object_id = validate_referenced_object_with_tag_limit(
+            &storage,
+            oid,
+            display_name,
+            None,
+            max_tag_bytes,
+        )?;
+        return Ok(Some(ResolvedAtom {
+            object_id,
+            reflog_ref: Some(full_ref.to_string()),
+        }));
+    }
+    if let Some(suffix) = full_ref.strip_prefix("refs/replace/")
+        && !suffix.is_empty()
+        && !suffix.contains('/')
+        && let Ok(storage_dir) = try_get_storage_path(None)
+    {
+        let path = storage_dir.join("refs").join("replace").join(suffix);
+        if let Ok(raw) = fs::read_to_string(&path) {
+            let trimmed = raw.trim();
+            if let Ok(oid) = crate::internal::object_format::parse_repo_oid(trimmed) {
+                let storage = objects_storage()?;
+                let object_id = validate_referenced_object_with_tag_limit(
+                    &storage,
+                    oid,
+                    display_name,
+                    None,
+                    max_tag_bytes,
+                )?;
+                return Ok(Some(ResolvedAtom {
+                    object_id,
+                    reflog_ref: Some(full_ref.to_string()),
+                }));
+            }
+        }
+    }
+    Ok(None)
+}
+
+async fn resolve_symbolic_ref_atom_typed(
+    candidate: &str,
+    display_name: &str,
+    max_tag_bytes: u64,
+) -> Result<Option<ResolvedAtom>, CommitBaseError> {
+    let sym_map = load_symbolic_refs_map(display_name).await?;
+    let Some(mut target) = sym_map.get(candidate).cloned() else {
+        return Ok(None);
+    };
+    let mut visited = HashSet::new();
+    visited.insert(candidate.to_string());
+    for _ in 0..32 {
+        if !visited.insert(target.clone()) {
+            return Err(CommitBaseError::CorruptReference(format!(
+                "symbolic reference loop detected while resolving '{display_name}'"
+            )));
+        }
+        if let Some(next) = sym_map.get(&target) {
+            target = next.clone();
+            continue;
+        }
+        if target == "HEAD" {
+            let object_id = match Head::current_commit_result().await {
+                Ok(Some(commit_id)) => commit_id,
+                Ok(None) => return Ok(None),
+                Err(error) => {
+                    return Err(CommitBaseError::from_branch_store_error(
+                        format!("failed to resolve symbolic ref '{display_name}' via HEAD"),
+                        error,
+                    ));
+                }
+            };
+            let storage = objects_storage()?;
+            let object_id = validate_referenced_object_with_tag_limit(
+                &storage,
+                object_id,
+                display_name,
+                Some(ObjectType::Commit),
+                max_tag_bytes,
+            )?;
+            return Ok(Some(ResolvedAtom {
+                object_id,
+                reflog_ref: Some("HEAD".to_string()),
+            }));
+        }
+        if target.starts_with("refs/heads/") {
+            return resolve_local_branch_atom_typed(&target, display_name).await;
+        }
+        if target.starts_with("refs/tags/") {
+            return resolve_tag_atom_typed(&target, display_name, max_tag_bytes).await;
+        }
+        if target.starts_with("refs/remotes/") {
+            return resolve_remote_branch_atom_typed(&target, display_name).await;
+        }
+        if target.starts_with("refs/") {
+            return resolve_generic_ref_atom_typed(&target, display_name, max_tag_bytes).await;
+        }
+        return Ok(None);
+    }
+    Err(CommitBaseError::CorruptReference(format!(
+        "symbolic reference depth exceeded while resolving '{display_name}'"
+    )))
+}
+
 async fn resolve_object_atom_inner(
     name: &str,
     limits: &mut SpecReadLimits,
@@ -3664,10 +4294,53 @@ async fn resolve_object_atom_inner(
         });
     }
 
+    if let Some(pseudo) = crate::internal::pseudo_ref::PseudoRef::parse(name) {
+        match crate::internal::pseudo_ref::WorktreePseudoRefs::for_request()
+            .resolve(pseudo)
+            .await
+        {
+            Ok(Some(resolved)) => {
+                let parsed_oid = crate::internal::object_format::parse_repo_oid(&resolved.oid)
+                    .map_err(|err| {
+                        CommitBaseError::CorruptReference(format!(
+                            "pseudo-ref '{name}' has invalid object id '{}': {err}",
+                            resolved.oid
+                        ))
+                    })?;
+                let storage = objects_storage()?;
+                let object_id = validate_referenced_object_with_tag_limit(
+                    &storage,
+                    parsed_oid,
+                    name,
+                    None,
+                    max_tag_bytes,
+                )?;
+                return Ok(ResolvedAtom {
+                    object_id,
+                    reflog_ref: None,
+                });
+            }
+            Ok(None) => {}
+            Err(error) => {
+                return Err(CommitBaseError::ReadFailure(format!(
+                    "failed to resolve pseudo-ref '{name}': {error}"
+                )));
+            }
+        }
+    }
+
     if name.starts_with("refs/tags/") || name.starts_with("tags/") {
         let canonical = name.strip_prefix("tags/").unwrap_or(name);
         if let Some(tag) = resolve_tag_atom_typed(canonical, name, max_tag_bytes).await? {
             return Ok(tag);
+        }
+        let full_tag = if canonical.starts_with("refs/tags/") {
+            canonical.to_string()
+        } else {
+            format!("refs/tags/{canonical}")
+        };
+        if let Some(sym) = resolve_symbolic_ref_atom_typed(&full_tag, name, max_tag_bytes).await? {
+            return Ok(sym);
         }
         // Git resolves the complete name against the other namespaces before it
         // treats the name as a describe suffix (`ref_rev_parse_rules`).
@@ -3687,6 +4360,14 @@ async fn resolve_object_atom_inner(
         if let Some(branch) = resolve_local_branch_atom_typed(canonical, name).await? {
             return Ok(branch);
         }
+        let full_head = if canonical.starts_with("refs/heads/") {
+            canonical.to_string()
+        } else {
+            format!("refs/heads/{canonical}")
+        };
+        if let Some(sym) = resolve_symbolic_ref_atom_typed(&full_head, name, max_tag_bytes).await? {
+            return Ok(sym);
+        }
         // Complete-name lookups across the other namespaces before the name is
         // treated as a describe suffix (Git's `ref_rev_parse_rules`).
         if let Some(tag) = resolve_tag_atom_typed(name, name, max_tag_bytes).await? {
@@ -3705,6 +4386,16 @@ async fn resolve_object_atom_inner(
         if let Some(branch) = resolve_remote_branch_atom_typed(canonical, name).await? {
             return Ok(branch);
         }
+        let full_remote = if canonical.starts_with("refs/remotes/") {
+            canonical.to_string()
+        } else {
+            format!("refs/remotes/{canonical}")
+        };
+        if let Some(sym) =
+            resolve_symbolic_ref_atom_typed(&full_remote, name, max_tag_bytes).await?
+        {
+            return Ok(sym);
+        }
         // Complete-name lookups across the other namespaces before the name is
         // treated as a describe suffix (Git's `ref_rev_parse_rules`).
         if let Some(tag) = resolve_tag_atom_typed(name, name, max_tag_bytes).await? {
@@ -3717,6 +4408,35 @@ async fn resolve_object_atom_inner(
             return resolve_describe_hash_typed(&hash, name, max_tag_bytes).await;
         }
         return Err(invalid_reference(name));
+    }
+    if name.starts_with("refs/") {
+        if let Some(generic) = resolve_generic_ref_atom_typed(name, name, max_tag_bytes).await? {
+            return Ok(generic);
+        }
+        if let Some(sym) = resolve_symbolic_ref_atom_typed(name, name, max_tag_bytes).await? {
+            return Ok(sym);
+        }
+        if let Some(tag) = resolve_tag_atom_typed(name, name, max_tag_bytes).await? {
+            return Ok(tag);
+        }
+        if let Some(branch) = resolve_local_branch_atom_typed(name, name).await? {
+            return Ok(branch);
+        }
+        return Err(invalid_reference(name));
+    }
+
+    // Root symbolic ref (`CUSTOM_SYM`) and Git's `refs/<name>` rule (e.g. `notes/commits`, `odd/spot`).
+    if let Some(sym) = resolve_symbolic_ref_atom_typed(name, name, max_tag_bytes).await? {
+        return Ok(sym);
+    }
+    let refs_prefixed = format!("refs/{name}");
+    if let Some(generic) =
+        resolve_generic_ref_atom_typed(&refs_prefixed, name, max_tag_bytes).await?
+    {
+        return Ok(generic);
+    }
+    if let Some(sym) = resolve_symbolic_ref_atom_typed(&refs_prefixed, name, max_tag_bytes).await? {
+        return Ok(sym);
     }
 
     // Git's short-ref precedence checks tags before local and remote branches.
@@ -3875,7 +4595,7 @@ impl SpecReadLimits {
             max_tag_bytes: u64::MAX,
             max_commit_bytes: u64::MAX,
             max_tree_bytes: u64::MAX,
-            max_tag_peel_depth: Some(MAX_SPEC_TAG_PEEL_DEPTH),
+            max_tag_peel_depth: None,
             max_total_bytes: None,
             decoded_bytes: 0,
         }
@@ -3973,6 +4693,7 @@ fn load_spec_typed_object<T: git_internal::internal::object::ObjectTrait>(
             .get_typed_with_limit(&resolved, read_limit)
             .or_else(|error| {
                 if matches!(error, GitError::ObjectNotFound(_))
+                    && !is_lazy_fetch_suppressed()
                     && crate::internal::object_io::try_lazy_fetch_object(&resolved)
                 {
                     storage.get_typed_with_limit(&resolved, read_limit)
@@ -9097,6 +9818,206 @@ mod test {
         );
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn windows_pinned_workdir_nested_repo_pointer_respects_bounds_and_reparse_points() {
+        let temp = tempdir().expect("tempdir");
+        let outside = temp.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("secret.txt"), b"outside").unwrap();
+
+        let external_git = temp.path().join("external-git-dir");
+        fs::create_dir_all(external_git.join("objects")).unwrap();
+        fs::create_dir_all(external_git.join("refs")).unwrap();
+        fs::write(external_git.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+
+        let external_libra = temp.path().join("external-libra-dir");
+        fs::create_dir_all(&external_libra).unwrap();
+        fs::write(external_libra.join("libra.db"), b"sqlite-placeholder").unwrap();
+
+        let outside_pointer = temp.path().join("outside-pointer.txt");
+        fs::write(
+            &outside_pointer,
+            format!("gitdir: {}\n", external_git.display()),
+        )
+        .unwrap();
+
+        let worktree = temp.path().join("worktree");
+        let valid_rel = worktree.join("valid-rel");
+        let valid_abs = worktree.join("valid-abs");
+        let oversized = worktree.join("oversized-marker");
+        let junction_marker = worktree.join("junction-marker");
+        let symlink_marker = worktree.join("symlink-file-marker");
+        for dir in [
+            &valid_rel,
+            &valid_abs,
+            &oversized,
+            &junction_marker,
+            &symlink_marker,
+        ] {
+            fs::create_dir_all(dir).unwrap();
+        }
+
+        // 1. Valid relative `gitdir:` pointer in a regular `.git` file.
+        fs::write(valid_rel.join(GIT_DIR), b"gitdir: ../../external-git-dir\n").unwrap();
+        fs::write(valid_rel.join("inner.txt"), b"nested").unwrap();
+
+        // 2. Valid absolute `libradir:` pointer in a regular `.libra` file.
+        fs::write(
+            valid_abs.join(ROOT_DIR),
+            format!("libradir: {}\n", external_libra.display()),
+        )
+        .unwrap();
+        fs::write(valid_abs.join("inner.txt"), b"nested").unwrap();
+
+        // 3. Oversized (4097 bytes > 4096 cap) `.git` pointer file must fail closed.
+        let mut big = format!("gitdir: {}\n", external_git.display()).into_bytes();
+        big.resize(4097, b'#');
+        fs::write(oversized.join(GIT_DIR), big).unwrap();
+        fs::write(oversized.join("probe.txt"), b"probe").unwrap();
+
+        // 4. NTFS directory junction masquerading as `.git` and as a top-level worktree dir.
+        let junction_dot_git = junction_marker.join(GIT_DIR);
+        let mk_dot_git = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junction_dot_git)
+            .arg(&external_git)
+            .status()
+            .expect("invoke cmd mklink /J for .git");
+        assert!(
+            mk_dot_git.success(),
+            "mklink /J for .git junction must succeed"
+        );
+        fs::write(junction_marker.join("probe.txt"), b"probe").unwrap();
+
+        let escape_junction = worktree.join("escape-junction");
+        let mk_escape = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&escape_junction)
+            .arg(&outside)
+            .status()
+            .expect("invoke cmd mklink /J for escape");
+        assert!(
+            mk_escape.success(),
+            "mklink /J for escape junction must succeed"
+        );
+
+        // 5. Optional file symlink `.git` marker when symlink creation is permitted.
+        let created_file_symlink =
+            std::os::windows::fs::symlink_file(&outside_pointer, symlink_marker.join(GIT_DIR))
+                .is_ok();
+        fs::write(symlink_marker.join("probe.txt"), b"probe").unwrap();
+
+        {
+            let wt = PinnedWorkdir::open_root(&worktree).expect("open pinned worktree");
+            let entries = wt.entries().expect("list pinned entries");
+
+            let escape_entry = entries
+                .iter()
+                .find(|entry| entry.name == OsStr::new("escape-junction"))
+                .expect("escape-junction entry");
+            assert_eq!(escape_entry.kind, PinnedEntryKind::Symlink);
+            assert!(
+                wt.open_child_dir(escape_entry)
+                    .expect("open_child_dir on junction")
+                    .is_none(),
+                "PinnedWorkdir must refuse traversing a directory junction"
+            );
+
+            let open_child = |name: &str| {
+                let entry = entries
+                    .iter()
+                    .find(|entry| entry.name == OsStr::new(name))
+                    .unwrap_or_else(|| panic!("missing entry {name}"));
+                wt.open_child_dir(entry)
+                    .unwrap_or_else(|err| panic!("open {name}: {err}"))
+                    .unwrap_or_else(|| panic!("expected directory {name}"))
+            };
+
+            let rel_child = open_child("valid-rel");
+            assert_eq!(
+                windows_resolve_gitdir_pointer_beneath(&rel_child.dir, &valid_rel, GIT_DIR),
+                Some(valid_rel.join("../../external-git-dir"))
+            );
+            assert!(
+                rel_child.is_nested_repository(&valid_rel),
+                "valid relative gitdir pointer must mark nested repository"
+            );
+
+            let abs_child = open_child("valid-abs");
+            assert_eq!(
+                windows_resolve_gitdir_pointer_beneath(&abs_child.dir, &valid_abs, ROOT_DIR),
+                Some(external_libra.clone())
+            );
+            assert!(
+                abs_child.is_nested_repository(&valid_abs),
+                "valid absolute libradir pointer must mark nested repository"
+            );
+
+            let big_child = open_child("oversized-marker");
+            assert_eq!(
+                windows_resolve_gitdir_pointer_beneath(&big_child.dir, &oversized, GIT_DIR),
+                None,
+                "pointer marker > 4096 bytes must fail closed"
+            );
+            assert!(
+                !big_child.is_nested_repository(&oversized),
+                "oversized pointer marker must not be accepted as a nested repository"
+            );
+
+            let junc_child = open_child("junction-marker");
+            assert_eq!(
+                windows_resolve_gitdir_pointer_beneath(&junc_child.dir, &junction_marker, GIT_DIR),
+                None,
+                "directory junction .git must not be read as a pointer file"
+            );
+            assert!(
+                !junc_child.is_nested_repository(&junction_marker),
+                "directory junction .git must not be treated as a valid nested repository"
+            );
+
+            if created_file_symlink {
+                let sym_child = open_child("symlink-file-marker");
+                assert_eq!(
+                    windows_resolve_gitdir_pointer_beneath(
+                        &sym_child.dir,
+                        &symlink_marker,
+                        GIT_DIR
+                    ),
+                    None,
+                    "file symlink .git marker must fail closed"
+                );
+                assert!(
+                    !sym_child.is_nested_repository(&symlink_marker),
+                    "file symlink .git marker must not be followed"
+                );
+            }
+        }
+
+        let mut listed: Vec<String> = list_workdir_files_for_ls_files_others(&worktree, false)
+            .expect("walk pinned worktree on Windows")
+            .into_iter()
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .collect();
+        listed.sort();
+        assert_eq!(
+            listed,
+            vec![
+                "escape-junction",
+                "junction-marker/probe.txt",
+                "oversized-marker/probe.txt",
+                "symlink-file-marker/probe.txt",
+                "valid-abs/",
+                "valid-rel/",
+            ],
+            "Windows pinned walker must bound valid pointer repos and reject oversized/reparse markers"
+        );
+
+        crate::utils::beneath::clear_cached_root();
+        let _ = fs::remove_dir(&junction_dot_git);
+        let _ = fs::remove_dir(&escape_junction);
+    }
+
     #[test]
     fn spec_read_limits_clamp_for_message_search_enforces_defaults_and_remaining_budget() {
         let clamped_unbounded = SpecReadLimits::unbounded().clamp_for_message_search();
@@ -9435,6 +10356,176 @@ mod test {
         .await;
         assert_eq!(final_clean, Some(workdir.join("clean-persisted.ignore")));
     }
+
+    #[test]
+    #[serial_test::serial(cwd, env)]
+    fn git_ceiling_directories_stops_upward_discovery() {
+        struct CeilingGuard(Option<std::ffi::OsString>);
+        impl CeilingGuard {
+            fn set(value: &std::ffi::OsStr) -> Self {
+                let prev = env::var_os("GIT_CEILING_DIRECTORIES");
+                // SAFETY: test holds #[serial_test::serial(cwd, env)].
+                unsafe { env::set_var("GIT_CEILING_DIRECTORIES", value) };
+                Self(prev)
+            }
+        }
+        impl Drop for CeilingGuard {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    // SAFETY: test holds #[serial_test::serial(cwd, env)].
+                    Some(prev) => unsafe { env::set_var("GIT_CEILING_DIRECTORIES", prev) },
+                    None => unsafe { env::remove_var("GIT_CEILING_DIRECTORIES") },
+                }
+            }
+        }
+
+        let tmp = tempfile::tempdir().expect("tmp");
+        let repo = tmp.path().join("repo");
+        let dot_libra = repo.join(ROOT_DIR);
+        fs::create_dir_all(dot_libra.join("objects")).expect("mkdir objects");
+        fs::write(dot_libra.join(DATABASE), b"").expect("seed db marker");
+
+        let ceiling_dir = repo.join("test-outside");
+        let nested = ceiling_dir.join("non/git");
+        fs::create_dir_all(&nested).expect("mkdir nested");
+
+        // Without ceiling, nested directory discovers the parent repo.
+        assert!(
+            try_get_storage_path(Some(nested.clone())).is_ok(),
+            "nested dir should discover parent repo without ceiling"
+        );
+
+        // Strict-ancestor ceiling stops upward discovery before reaching parent `.libra`.
+        {
+            let _guard = CeilingGuard::set(ceiling_dir.as_os_str());
+            let err = try_get_storage_path(Some(nested.clone()))
+                .expect_err("strict-ancestor ceiling must block parent repo discovery");
+            assert_eq!(err.kind(), io::ErrorKind::NotFound);
+
+            // Starting AT the ceiling directory itself does NOT stop discovery (Git parity).
+            assert!(
+                try_get_storage_path(Some(ceiling_dir.clone())).is_ok(),
+                "starting at the ceiling directory itself must still discover parent repo"
+            );
+        }
+
+        // Multiple entries with trailing slash and nonexistent prefix still match.
+        {
+            let mut joined = std::ffi::OsString::from("/nonexistent-ceiling-path");
+            #[cfg(unix)]
+            joined.push(":");
+            #[cfg(windows)]
+            joined.push(";");
+            joined.push(ceiling_dir.as_os_str());
+            joined.push(std::path::MAIN_SEPARATOR_STR);
+            let _guard = CeilingGuard::set(&joined);
+            let err = try_get_storage_path(Some(nested.clone()))
+                .expect_err("multi-entry ceiling with trailing slash must block discovery");
+            assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        }
+
+        // Relative ceiling entries are ignored (matching Git).
+        {
+            let _guard = CeilingGuard::set(OsStr::new("relative/ceiling"));
+            assert!(
+                try_get_storage_path(Some(nested.clone())).is_ok(),
+                "relative ceiling entry must be ignored"
+            );
+        }
+
+        // Symlink ceiling before empty entry is resolved; after empty entry is not.
+        #[cfg(unix)]
+        {
+            let link = tmp.path().join("link-outside");
+            std::os::unix::fs::symlink(&ceiling_dir, &link).expect("symlink ceiling");
+
+            {
+                let _guard = CeilingGuard::set(link.as_os_str());
+                let err = try_get_storage_path(Some(nested.clone()))
+                    .expect_err("symlink ceiling before empty entry must resolve and block");
+                assert_eq!(err.kind(), io::ErrorKind::NotFound);
+            }
+            {
+                let mut raw = std::ffi::OsString::from(":");
+                raw.push(link.as_os_str());
+                let _guard = CeilingGuard::set(&raw);
+                assert!(
+                    try_get_storage_path(Some(nested.clone())).is_ok(),
+                    "symlink ceiling after empty entry must not resolve symlinks"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cfp07_resolve_repo_gitdir_covers_pointers_worktrees_and_bare() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+
+        // 1. Bare Libra repository directory.
+        let bare_libra = tmp.path().join("bare.libra");
+        fs::create_dir_all(bare_libra.join("objects")).expect("mkdir objects");
+        fs::write(bare_libra.join(DATABASE), b"").expect("write libra.db");
+        assert_eq!(
+            resolve_repo_gitdir(&bare_libra),
+            Some(bare_libra.clone()),
+            "bare Libra directory should resolve directly"
+        );
+
+        // 2. Worktree with `.libra` `gitdir:` pointer (relative path).
+        let wt_libra = tmp.path().join("wt-libra");
+        fs::create_dir_all(&wt_libra).expect("mkdir wt-libra");
+        fs::write(wt_libra.join(".libra"), "gitdir: ../bare.libra\n").expect("write .libra");
+        assert_eq!(
+            resolve_repo_gitdir(&wt_libra).and_then(|p| fs::canonicalize(&p).ok()),
+            fs::canonicalize(&bare_libra).ok(),
+            "worktree with relative .libra pointer should resolve target"
+        );
+        // Direct pointer file path (`M/.libra`) must also resolve.
+        assert_eq!(
+            resolve_repo_gitdir(&wt_libra.join(".libra")).and_then(|p| fs::canonicalize(&p).ok()),
+            fs::canonicalize(&bare_libra).ok(),
+            "direct .libra pointer file must resolve target"
+        );
+
+        // 3. Bare Git repository directory and worktree `.git` pointer file.
+        let bare_git = tmp.path().join("bare.git");
+        fs::create_dir_all(bare_git.join("objects")).expect("mkdir git objects");
+        fs::create_dir_all(bare_git.join("refs")).expect("mkdir git refs");
+        fs::write(bare_git.join("HEAD"), b"ref: refs/heads/main\n").expect("write HEAD");
+        fs::write(
+            bare_git.join("config"),
+            b"[core]\n\trepositoryformatversion = 0\n\tbare = true\n",
+        )
+        .expect("write config");
+        assert_eq!(
+            resolve_repo_gitdir(&bare_git),
+            Some(bare_git.clone()),
+            "bare Git directory should resolve directly"
+        );
+
+        let wt_git = tmp.path().join("wt-git");
+        fs::create_dir_all(&wt_git).expect("mkdir wt-git");
+        fs::write(
+            wt_git.join(".git"),
+            format!("gitdir: {}\n", bare_git.display()),
+        )
+        .expect("write .git");
+        assert_eq!(
+            resolve_repo_gitdir(&wt_git),
+            Some(bare_git.clone()),
+            "worktree with .git pointer should resolve target"
+        );
+        assert_eq!(
+            resolve_repo_gitdir(&wt_git.join(".git")),
+            Some(bare_git.clone()),
+            "direct .git pointer file must resolve target"
+        );
+
+        // 4. Plain non-repo directory returns None.
+        let plain = tmp.path().join("plain");
+        fs::create_dir_all(&plain).expect("mkdir plain");
+        assert_eq!(resolve_repo_gitdir(&plain), None);
+    }
 }
 
 #[cfg(all(test, feature = "storage-redb"))]
@@ -9505,6 +10596,59 @@ mod tests {
         assert!(
             res.is_err(),
             "$LIBRA_HOME with redb markers must never be adopted as a repository: {res:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod lazy_fetch_suppression_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn lazy_fetch_suppression_task_local_scope() {
+        assert!(!is_lazy_fetch_suppressed());
+        let inside = with_lazy_fetch_suppressed(async { is_lazy_fetch_suppressed() }).await;
+        assert!(inside);
+        let conditional_false =
+            with_lazy_fetch_suppressed_if(false, async { is_lazy_fetch_suppressed() }).await;
+        assert!(!conditional_false);
+        let conditional_true =
+            with_lazy_fetch_suppressed_if(true, async { is_lazy_fetch_suppressed() }).await;
+        assert!(conditional_true);
+        assert!(!is_lazy_fetch_suppressed());
+    }
+}
+
+#[cfg(test)]
+mod effective_bare_classification_tests {
+    use super::*;
+
+    #[test]
+    fn effective_bare_precedence_matrix() {
+        // Explicit `--work-tree` / `GIT_WORK_TREE` beats both `--bare` and `core.bare=true`.
+        assert!(!classify_effective_bare(true, true, true));
+        assert!(!classify_effective_bare(true, false, true));
+        assert!(!classify_effective_bare(false, true, true));
+        assert!(!classify_effective_bare(false, false, true));
+
+        // Global `--bare` beats `core.bare=false` when no explicit worktree is given.
+        assert!(classify_effective_bare(false, true, false));
+        assert!(classify_effective_bare(true, true, false));
+
+        // Otherwise persisted / `-c` `core.bare` decides.
+        assert!(classify_effective_bare(true, false, false));
+        assert!(!classify_effective_bare(false, false, false));
+    }
+
+    #[test]
+    fn bare_classification_error_messages_match_contract() {
+        assert_eq!(
+            BareClassificationError::InvalidCoreBare("maybe".to_string()).to_string(),
+            "invalid core.bare value 'maybe': expected true/false/yes/no/on/off/1/0"
+        );
+        assert_eq!(
+            BareClassificationError::ReadFailed("boom".to_string()).to_string(),
+            "cannot read core.bare to classify this repository: boom"
         );
     }
 }

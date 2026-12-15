@@ -131,11 +131,14 @@ agent cleanup fail closed while repair remains pending. With
 | `--force-remove` | Drop the positional paths from the index regardless of whether the working-tree file exists; paths the index does not know are a no-op, and every stage of an unmerged path is removed. Wins over `--add`/`--remove`. | `libra update-index --force-remove old.txt` |
 | `--skip-worktree` | Mark tracked paths with the skip-worktree bit (index v3): status/diff ignore the working-tree copy; default add/update-index path updates skip it. `libra add --sparse` can explicitly stage a changed, existing path while preserving the bit. Untracked paths fail with exit 128. | `libra update-index --skip-worktree s.txt` |
 | `--no-skip-worktree` | Clear the skip-worktree bit again; the index returns to v2 when no extended flags remain. | `libra update-index --no-skip-worktree s.txt` |
+| `--assume-unchanged` | Set the assume-unchanged (`CE_VALID`) bit on tracked stage-0 paths so `status`, `diff`, `refresh`, and worktree `grep` treat them as unchanged without inspecting the working tree (`PLM-05`). Untracked paths fail with `Unable to mark file` (exit 128). | `libra update-index --assume-unchanged f.txt` |
+| `--no-assume-unchanged` | Clear the assume-unchanged (`CE_VALID`) bit from tracked stage-0 paths (`PLM-05`). | `libra update-index --no-assume-unchanged f.txt` |
+| `--unresolve` | Restore unmerged conflict stages (1/2/3) for previously resolved paths from the resolve-undo journal or active merge/sequencer state (`PLM-05`). | `libra update-index --unresolve conflict.txt` |
 | `--add --remove` | Both permissions at once: stage what exists, drop what is gone. | `libra update-index --add --remove a.txt gone.txt` |
 | `--cacheinfo <mode>,<object>,<path>` / `--cacheinfo <mode> <object> <path>` | Register an entry from an object id using either the comma form or legacy 3-argument form (repeatable; `--cacheinfo=<value>` is refused with exit 129). | `libra update-index --add --cacheinfo 100644 <oid> dir/f.txt` |
 | `--again [<pathspec>...]` | Re-stage stage-0 index entries to update entries that differ from `HEAD` (or all stage-0 entries when `HEAD` is unborn). Consumes all remaining tokens as pathspecs (defaults to current directory when omitted); `--again=<value>` exits 129; `--remove` drops only missing files; `--chmod` is ignored; `HEAD` reads stay local and fail closed with `LBR-REPO-002`. | `libra update-index --remove --again` |
-| `--refresh` | Re-stat the index against the working tree: stat-only drift is refreshed silently; a modified or missing file prints `<path>: needs update` and exits 1. Unmerged entries print `<path>: needs merge`. Options `-q` (suppress output and the exit code), `--ignore-missing`, and `--unmerged` must precede `--refresh`. | `libra update-index --refresh` |
-| `--really-refresh` | Same as `--refresh` (Libra has no assume-unchanged bit). Both clear a leftover assume-unchanged (`CE_VALID`) bit; see [Legacy assume-unchanged bits](#legacy-assume-unchanged-bits). | `libra update-index --really-refresh` |
+| `--refresh` | Re-stat the index against the working tree: stat-only drift is refreshed silently; entries marked assume-unchanged (`CE_VALID`) are skipped without clearing the bit; a modified or missing file prints `<path>: needs update` and exits 1. Unmerged entries print `<path>: needs merge`. Options `-q` (suppress output and the exit code), `--ignore-missing`, and `--unmerged` must precede `--refresh`. | `libra update-index --refresh` |
+| `--really-refresh` | Like `--refresh`, but re-checks entries marked assume-unchanged (`CE_VALID`) against the working tree, clearing the bit and reporting `needs update` when a file differs (`PLM-05`). | `libra update-index --really-refresh` |
 | `--chmod=(+\|-)-x` | Flip the executable bit on the positional (and `--stdin`) paths that follow it until overridden. The working-tree file is untouched. | `libra update-index --chmod=+x a.sh` |
 | `--info-only` | Record object ids without storing the blobs through the staging path. | `libra update-index --add --info-only new.txt` |
 | `--verbose` | Report each action on stdout: `add '<path>'` (including --cacheinfo entries), `remove '<path>'`, `chmod +x '<path>'` / `chmod -x '<path>'` (suppressed under `--json`, `--machine`, and `-q`). | `libra update-index --add --verbose a.txt` |
@@ -217,9 +220,8 @@ libra update-index --index-file=scratch.idx --force-remove -- file
 | Re-stage entries differing from HEAD | `libra update-index [--remove] --again [<pathspec>...]` | `git update-index [--remove] --again [<pathspec>...]` |
 
 Unsupported / not exposed:
-- `--assume-unchanged` / `--no-assume-unchanged`: not exposed (`DEFER-UX-01`; honoring Git's `CE_VALID` bit requires cross-command support across `status`/`diff`/`add`/`commit`/`grep`/`refresh` and a migration for legacy `CE_VALID` bits written by pre-#637 releases).
-- `--unresolve`: not exposed (`DEFER-UX-02`; Libra does not persist a Git resolve-undo index extension).
-- `-g` (short alias for `--again`): not exposed (`DEFER-UX-03`; use `--again`).
+- `-g` (short alias for `--again`): not exposed (use `--again`).
+- Wave AD (`PLM-05` / `#540`) delivered `--assume-unchanged` / `--no-assume-unchanged` (`CE_VALID` end-to-end across `update-index`, `refresh`, `ls-files`, `grep`, `status`, and `diff`), `--really-refresh`, and `--unresolve` (closing `DEFER-UX-03..09`).
 
 Known differences from Git:
 - Re-staging via positional paths, `--stdin`, or `--info-only` clears the

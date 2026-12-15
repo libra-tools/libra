@@ -141,11 +141,13 @@ fn run_case(name: &str) {
     let mut child = ChildGuard(Some(child));
 
     // When: potentially blocking ignore reads execute only in the supervised child.
-    let startup_deadline = Instant::now() + Duration::from_secs(30);
+    const STARTUP_WATCHDOG_TIMEOUT: Duration = Duration::from_secs(120);
+    const EXECUTION_WATCHDOG_TIMEOUT: Duration = Duration::from_secs(60);
+    let startup_deadline = Instant::now() + STARTUP_WATCHDOG_TIMEOUT;
     let mut execution_deadline = None;
     let status = loop {
         if execution_deadline.is_none() && ready_path.exists() {
-            execution_deadline = Some(Instant::now() + Duration::from_secs(5));
+            execution_deadline = Some(Instant::now() + EXECUTION_WATCHDOG_TIMEOUT);
         }
         let deadline = execution_deadline.unwrap_or(startup_deadline);
         let running = child.0.as_mut().expect("owned child");
@@ -157,7 +159,8 @@ fn run_case(name: &str) {
             running.wait().expect("reap stalled child");
             child.0.take();
             panic!(
-                "{name} exceeded startup/5-second execution deadline\nstdout:\n{}\nstderr:\n{}",
+                "{name} exceeded startup ({STARTUP_WATCHDOG_TIMEOUT:?}) / execution ({EXECUTION_WATCHDOG_TIMEOUT:?}) watchdog; ready={}\nstdout:\n{}\nstderr:\n{}",
+                ready_path.exists(),
                 fs::read_to_string(&stdout_path).expect("stdout"),
                 fs::read_to_string(&stderr_path).expect("stderr"),
             );

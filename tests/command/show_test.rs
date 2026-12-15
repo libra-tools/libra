@@ -308,6 +308,8 @@ async fn test_show_non_quiet_uses_forced_pager() {
     let _guard = ChangeDirGuard::new(repo.path());
     let missing_bin_dir = tempfile::tempdir().expect("failed to create missing-bin dir");
     let _path = ScopedEnvVar::set("PATH", missing_bin_dir.path());
+    let _git_pager = ScopedEnvVar::unset("GIT_PAGER");
+    let _env_pager = ScopedEnvVar::unset("PAGER");
     let _pager = ScopedEnvVar::set(LIBRA_PAGER_ENV, "always");
 
     let args = ShowArgs {
@@ -317,12 +319,15 @@ async fn test_show_non_quiet_uses_forced_pager() {
         color_moved: None,
         no_color_moved: false,
         color_moved_ws: Vec::new(),
+        no_color_moved_ws: false,
+        full_diff: false,
         word_diff: None,
         word_diff_regex: None,
         color_words: None,
         patience: false,
-        anchored: None,
+        anchored: Vec::new(),
         no_abbrev_commit: false,
+        show_signature: false,
         no_show_signature: false,
         no_expand_tabs: false,
         no_notes: false,
@@ -394,12 +399,15 @@ async fn test_show_quiet_still_validates_patch_generation() {
         color_moved: None,
         no_color_moved: false,
         color_moved_ws: Vec::new(),
+        no_color_moved_ws: false,
+        full_diff: false,
         word_diff: None,
         word_diff_regex: None,
         color_words: None,
         patience: false,
-        anchored: None,
+        anchored: Vec::new(),
         no_abbrev_commit: false,
+        show_signature: false,
         no_show_signature: false,
         no_expand_tabs: false,
         no_notes: false,
@@ -472,12 +480,15 @@ async fn test_show_quiet_stat_succeeds_with_missing_blob_like_human_path() {
         color_moved: None,
         no_color_moved: false,
         color_moved_ws: Vec::new(),
+        no_color_moved_ws: false,
+        full_diff: false,
         word_diff: None,
         word_diff_regex: None,
         color_words: None,
         patience: false,
-        anchored: None,
+        anchored: Vec::new(),
         no_abbrev_commit: false,
+        show_signature: false,
         no_show_signature: false,
         no_expand_tabs: false,
         no_notes: false,
@@ -963,12 +974,15 @@ async fn test_show_execute_safe_bad_ref_returns_cli_error() {
         color_moved: None,
         no_color_moved: false,
         color_moved_ws: Vec::new(),
+        no_color_moved_ws: false,
+        full_diff: false,
         word_diff: None,
         word_diff_regex: None,
         color_words: None,
         patience: false,
-        anchored: None,
+        anchored: Vec::new(),
         no_abbrev_commit: false,
+        show_signature: false,
         no_show_signature: false,
         no_expand_tabs: false,
         no_notes: false,
@@ -1031,12 +1045,15 @@ async fn test_show_execute_safe_bad_rev_path_returns_cli_error() {
         color_moved: None,
         no_color_moved: false,
         color_moved_ws: Vec::new(),
+        no_color_moved_ws: false,
+        full_diff: false,
         word_diff: None,
         word_diff_regex: None,
         color_words: None,
         patience: false,
-        anchored: None,
+        anchored: Vec::new(),
         no_abbrev_commit: false,
+        show_signature: false,
         no_show_signature: false,
         no_expand_tabs: false,
         no_notes: false,
@@ -1585,9 +1602,9 @@ fn test_show_stat_matches_git() {
     let out = run_libra_command(&["show", "--stat", "HEAD"], p);
     assert_cli_success(&out, "show --stat");
     let text = String::from_utf8_lossy(&out.stdout);
-    // Git-style bar lines: ` path | N +++-`.
-    assert!(text.contains("tracked.txt |"), "{text}");
-    assert!(text.contains("extra.txt |"), "{text}");
+    // Git-style bar lines: ` path | N +++-` (path column padded to widest entry).
+    assert!(text.contains("tracked.txt | 1 +"), "{text}");
+    assert!(text.contains("extra.txt   | 2 ++"), "{text}");
     assert!(text.contains('+'), "{text}");
     // Shared summary line.
     assert!(
@@ -2552,4 +2569,1190 @@ fn pretty_format_has_no_trailing_newline() {
     let out = run_libra_command(&["show", "-s", "--pretty=format:%s", "HEAD"], repo.path());
     assert_cli_success(&out, "show -s --pretty=format:%s HEAD");
     assert_eq!(out.stdout, b"only subject");
+}
+
+// ============================================================================
+// LSD-04 (#857 / TC-1302 / t4065#7): `show --patience --anchored=<text>`
+// ============================================================================
+
+#[test]
+fn show_patience_anchored_matches_git_tc1302() {
+    let repo = tempfile::tempdir().expect("tempdir");
+    let p = repo.path();
+    super::init_repo_via_cli(p);
+    super::configure_identity_via_cli(p);
+
+    // Commit 1 (root): create `f` with a/b/c and `other` with x/y/z.
+    fs::write(p.join("f"), "a\nb\nc\n").expect("write f v1");
+    fs::write(p.join("other"), "x\ny\nz\n").expect("write other v1");
+    assert_cli_success(&run_libra_command(&["add", "f", "other"], p), "add v1");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "root", "--no-verify"], p),
+        "commit v1",
+    );
+
+    // Commit 2: move `c` before `a/b` (reproducing t/t4065-diff-anchored.sh#7).
+    fs::write(p.join("f"), "c\na\nb\n").expect("write f v2");
+    fs::write(p.join("other"), "z\nx\ny\n").expect("write other v2");
+    assert_cli_success(&run_libra_command(&["add", "f", "other"], p), "add v2");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "move c", "--no-verify"], p),
+        "commit v2",
+    );
+
+    // Plain `show` does NOT anchor on `c`, so `+c` / `-c` is emitted (no `+a`).
+    let plain = run_libra_command(&["show", "--format=", "HEAD", "--", "f"], p);
+    assert_cli_success(&plain, "plain show");
+    let plain_text = String::from_utf8_lossy(&plain.stdout);
+    assert!(
+        plain_text.contains("\n+c\n") && !plain_text.contains("\n+a\n"),
+        "expected plain diff to move c, got:\n{plain_text}"
+    );
+
+    // AC1: `show --patience --anchored=c` anchors on `c`, emitting `-a/-b/ c/+a/+b`.
+    let anchored = run_libra_command(
+        &["show", "--format=", "--patience", "--anchored=c", "HEAD"],
+        p,
+    );
+    assert_cli_success(&anchored, "show --patience --anchored=c");
+    let anchored_text = String::from_utf8_lossy(&anchored.stdout);
+    assert!(
+        anchored_text.contains("\n-a\n-b\n c\n+a\n+b\n"),
+        "TC-1302 expected anchored patience diff containing +a, got:\n{anchored_text}"
+    );
+
+    // AC2: repeatable `--anchored` anchors both `f` (on `c`) and `other` (on `z`).
+    let multi = run_libra_command(
+        &[
+            "show",
+            "--format=",
+            "--patience",
+            "--anchored=c",
+            "--anchored=z",
+            "HEAD",
+        ],
+        p,
+    );
+    assert_cli_success(&multi, "show repeated --anchored");
+    let multi_text = String::from_utf8_lossy(&multi.stdout);
+    assert!(
+        multi_text.contains("\n-a\n-b\n c\n+a\n+b\n"),
+        "repeated --anchored should anchor f on c:\n{multi_text}"
+    );
+    assert!(
+        multi_text.contains("\n-x\n-y\n z\n+x\n+y\n"),
+        "repeated --anchored should anchor other on z:\n{multi_text}"
+    );
+
+    // AC3: pathspec-filtered `show --patience --anchored=c HEAD -- f` filters to `f`
+    // while preserving anchored patience hunks.
+    let pathspec = run_libra_command(
+        &[
+            "show",
+            "--format=",
+            "--patience",
+            "--anchored=c",
+            "HEAD",
+            "--",
+            "f",
+        ],
+        p,
+    );
+    assert_cli_success(&pathspec, "show --patience --anchored=c HEAD -- f");
+    let pathspec_text = String::from_utf8_lossy(&pathspec.stdout);
+    assert!(
+        pathspec_text.contains("\n-a\n-b\n c\n+a\n+b\n"),
+        "pathspec-filtered anchored diff:\n{pathspec_text}"
+    );
+    assert!(
+        !pathspec_text.contains("diff --git a/other b/other"),
+        "pathspec filter must exclude other:\n{pathspec_text}"
+    );
+
+    // AC3: root commit also succeeds with `--patience --anchored=...`.
+    let root = run_libra_command(
+        &["show", "--format=", "--patience", "--anchored=c", "HEAD~1"],
+        p,
+    );
+    assert_cli_success(&root, "root commit show --patience --anchored=c");
+    let root_text = String::from_utf8_lossy(&root.stdout);
+    assert!(
+        root_text.contains("\n+a\n+b\n+c\n"),
+        "root commit patch:\n{root_text}"
+    );
+}
+
+// ============================================================================
+// LSD-05 (#858 / LS-24 / TC-1304 / t4015#119): `--color-moved` validation &
+// inertness under `--word-diff`
+// ============================================================================
+
+#[test]
+fn color_moved_with_word_diff() {
+    let repo = tempfile::tempdir().expect("tempdir");
+    let p = repo.path();
+    super::init_repo_via_cli(p);
+    super::configure_identity_via_cli(p);
+
+    // Root commit with two files.
+    fs::write(
+        p.join("moved.txt"),
+        "alpha_moved_block_0123456789\nbravo_moved_block_9876543210\nkeepA\nkeepB\nkeepC\n",
+    )
+    .expect("write moved v1");
+    fs::write(p.join("other.txt"), "one\ntwo\n").expect("write other v1");
+    assert_cli_success(
+        &run_libra_command(&["add", "moved.txt", "other.txt"], p),
+        "add v1",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "root", "--no-verify"], p),
+        "commit v1",
+    );
+
+    // Second commit swaps two >=20-alnum moved blocks below `keep*` so every
+    // `--color-moved` mode (`default`, `plain`, `blocks`, `zebra`, `dimmed-zebra`)
+    // visibly recolors moved lines when `--word-diff` is NOT active.
+    fs::write(
+        p.join("moved.txt"),
+        "keepA\nkeepB\nkeepC\nbravo_moved_block_9876543210\nalpha_moved_block_0123456789\n",
+    )
+    .expect("write moved v2");
+    fs::write(p.join("other.txt"), "two\none\n").expect("write other v2");
+    assert_cli_success(
+        &run_libra_command(&["add", "moved.txt", "other.txt"], p),
+        "add v2",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "move lines", "--no-verify"], p),
+        "commit v2",
+    );
+
+    // AC1: `show --color-moved --word-diff` == `show --word-diff` byte-for-byte
+    // across normal, root, pathspec-filtered commits, with and without `--color=always`.
+    let cases: &[(&[&str], &[&str], &str)] = &[
+        (
+            &["show", "--color-moved", "--word-diff", "HEAD"],
+            &["show", "--word-diff", "HEAD"],
+            "normal without color",
+        ),
+        (
+            &[
+                "--color=always",
+                "show",
+                "--color-moved",
+                "--word-diff",
+                "HEAD",
+            ],
+            &["--color=always", "show", "--word-diff", "HEAD"],
+            "normal with --color=always",
+        ),
+        (
+            &[
+                "--color=always",
+                "show",
+                "--color-moved=zebra",
+                "--word-diff",
+                "HEAD~1",
+            ],
+            &["--color=always", "show", "--word-diff", "HEAD~1"],
+            "root commit with --color=always",
+        ),
+        (
+            &[
+                "--color=always",
+                "show",
+                "--color-moved",
+                "--word-diff",
+                "HEAD",
+                "--",
+                "moved.txt",
+            ],
+            &[
+                "--color=always",
+                "show",
+                "--word-diff",
+                "HEAD",
+                "--",
+                "moved.txt",
+            ],
+            "pathspec-filtered with --color=always",
+        ),
+        (
+            &[
+                "--color=always",
+                "show",
+                "--color-moved",
+                "--color-words",
+                "HEAD",
+                "--",
+                "moved.txt",
+            ],
+            &[
+                "--color=always",
+                "show",
+                "--color-words",
+                "HEAD",
+                "--",
+                "moved.txt",
+            ],
+            "--color-words with pathspec",
+        ),
+        (
+            &[
+                "--color=always",
+                "show",
+                "--color-moved",
+                "--word-diff-regex=\\w+",
+                "HEAD",
+            ],
+            &["--color=always", "show", "--word-diff-regex=\\w+", "HEAD"],
+            "--word-diff-regex",
+        ),
+    ];
+    for (with_moved, without_moved, label) in cases {
+        let out_with = run_libra_command(with_moved, p);
+        let out_without = run_libra_command(without_moved, p);
+        assert_cli_success(&out_with, label);
+        assert_cli_success(&out_without, label);
+        assert_eq!(
+            out_with.stdout,
+            out_without.stdout,
+            "AC1 mismatch for {label}:\nwith:\n{}\nwithout:\n{}",
+            String::from_utf8_lossy(&out_with.stdout),
+            String::from_utf8_lossy(&out_without.stdout)
+        );
+    }
+
+    // AC2: invalid `--color-moved` and `--color-moved-ws` fail upfront with LBR-CLI-002.
+    for bad_argv in [
+        &["show", "--color-moved=bogus", "HEAD"][..],
+        &["show", "--color-moved-ws=bogus", "HEAD"][..],
+        &["show", "--color-moved=bogus", "--no-patch", "HEAD"][..],
+    ] {
+        let out = run_libra_command(bad_argv, p);
+        assert_eq!(
+            out.status.code(),
+            Some(129),
+            "{bad_argv:?} should exit 129: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.stdout.is_empty(), "{bad_argv:?} must not emit stdout");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("LBR-CLI-002"),
+            "{bad_argv:?} must emit LBR-CLI-002: {stderr}"
+        );
+    }
+
+    // AC3: without `--word-diff`, valid `--color-moved` modes color moved lines,
+    // and `--color-moved=no` / `--no-color-moved` (last-one-wins) disable it.
+    let plain_colored = run_libra_command(&["--color=always", "show", "--format=", "HEAD"], p);
+    assert_cli_success(&plain_colored, "plain colored show");
+
+    for mode in ["default", "plain", "blocks", "zebra", "dimmed-zebra"] {
+        let flag = format!("--color-moved={mode}");
+        let out = run_libra_command(&["--color=always", "show", "--format=", &flag, "HEAD"], p);
+        assert_cli_success(&out, &flag);
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            text.contains("1;36") || text.contains("1;35"),
+            "{flag} should color moved lines: {text:?}"
+        );
+    }
+
+    let disabled_by_flag = run_libra_command(
+        &[
+            "--color=always",
+            "show",
+            "--format=",
+            "--color-moved",
+            "--no-color-moved",
+            "HEAD",
+        ],
+        p,
+    );
+    assert_cli_success(&disabled_by_flag, "--color-moved --no-color-moved");
+    assert_eq!(disabled_by_flag.stdout, plain_colored.stdout);
+
+    let disabled_by_no = run_libra_command(
+        &[
+            "--color=always",
+            "show",
+            "--format=",
+            "--color-moved=no",
+            "HEAD",
+        ],
+        p,
+    );
+    assert_cli_success(&disabled_by_no, "--color-moved=no");
+    assert_eq!(disabled_by_no.stdout, plain_colored.stdout);
+
+    let reenabled = run_libra_command(
+        &[
+            "--color=always",
+            "show",
+            "--format=",
+            "--no-color-moved",
+            "--color-moved",
+            "HEAD",
+        ],
+        p,
+    );
+    assert_cli_success(&reenabled, "--no-color-moved --color-moved");
+    let reenabled_text = String::from_utf8_lossy(&reenabled.stdout);
+    assert!(
+        reenabled_text.contains("1;36") || reenabled_text.contains("1;35"),
+        "last-one-wins --no-color-moved --color-moved should color moved lines: {reenabled_text:?}"
+    );
+}
+
+// ============================================================================
+// SAA-07 (#731 / DEFER-SA-15): show format matrix parity on normal & empty commits
+// ============================================================================
+
+#[test]
+fn show_defer_sa15_format_matrix_matches_git() {
+    use std::process::Command;
+
+    let work = tempfile::tempdir().expect("work dir");
+    let libra_repo = work.path().join("libra_repo");
+    let git_repo = work.path().join("git_repo");
+    let home = work.path().join("home");
+    fs::create_dir_all(&libra_repo).expect("mkdir libra repo");
+    fs::create_dir_all(&git_repo).expect("mkdir git repo");
+    fs::create_dir_all(&home).expect("mkdir home");
+
+    let fixed_date = "1700000000 +0000";
+
+    // Build identical histories with a non-empty commit (`main`) and an
+    // `--empty=keep` empty cherry-pick commit (`HEAD` on detached `fork^0`).
+    super::init_repo_via_cli(&libra_repo);
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "user.name", "A"], &libra_repo),
+        "user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "user.email", "a@a"], &libra_repo),
+        "user.email",
+    );
+    let libra_commit = |msg: &str| {
+        assert_cli_success(
+            &super::run_libra_command_with_env(
+                &["commit", "-m", msg, "--no-verify"],
+                &libra_repo,
+                &[
+                    ("GIT_AUTHOR_DATE", fixed_date),
+                    ("GIT_COMMITTER_DATE", fixed_date),
+                ],
+            ),
+            msg,
+        );
+    };
+    fs::write(libra_repo.join("a.txt"), "base\n").expect("write a");
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], &libra_repo), "add a");
+    libra_commit("base");
+    fs::write(libra_repo.join("a.txt"), "changed\n").expect("write changed");
+    assert_cli_success(
+        &run_libra_command(&["add", "a.txt"], &libra_repo),
+        "add changed",
+    );
+    libra_commit("main change");
+    assert_cli_success(
+        &run_libra_command(&["switch", "-c", "fork", "HEAD~1"], &libra_repo),
+        "switch fork",
+    );
+    fs::write(libra_repo.join("a.txt"), "changed\n").expect("write fork");
+    assert_cli_success(
+        &run_libra_command(&["add", "a.txt"], &libra_repo),
+        "add fork",
+    );
+    libra_commit("fork change");
+    assert_cli_success(
+        &run_libra_command(&["switch", "--detach", "fork"], &libra_repo),
+        "detach fork",
+    );
+    assert_cli_success(
+        &super::run_libra_command_with_env(
+            &["cherry-pick", "--empty=keep", "main"],
+            &libra_repo,
+            &[
+                ("GIT_AUTHOR_DATE", fixed_date),
+                ("GIT_COMMITTER_DATE", fixed_date),
+            ],
+        ),
+        "libra cherry-pick --empty=keep main",
+    );
+
+    let git = |args: &[&str]| {
+        let mut cmd = Command::new("git");
+        cmd.args(args)
+            .current_dir(&git_repo)
+            .env("HOME", &home)
+            .env("LC_ALL", "C")
+            .env("TZ", "UTC")
+            .env("GIT_AUTHOR_NAME", "A")
+            .env("GIT_AUTHOR_EMAIL", "a@a")
+            .env("GIT_COMMITTER_NAME", "A")
+            .env("GIT_COMMITTER_EMAIL", "a@a")
+            .env("GIT_AUTHOR_DATE", fixed_date)
+            .env("GIT_COMMITTER_DATE", fixed_date);
+        let out = cmd.output().expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out
+    };
+    git(&["init", "-q", "-b", "main", "."]);
+    fs::write(git_repo.join("a.txt"), "base\n").expect("write git a");
+    git(&["add", "a.txt"]);
+    git(&["commit", "-q", "-m", "base"]);
+    fs::write(git_repo.join("a.txt"), "changed\n").expect("write git changed");
+    git(&["add", "a.txt"]);
+    git(&["commit", "-q", "-m", "main change"]);
+    git(&["checkout", "-q", "-b", "fork", "HEAD~1"]);
+    fs::write(git_repo.join("a.txt"), "changed\n").expect("write git fork");
+    git(&["add", "a.txt"]);
+    git(&["commit", "-q", "-m", "fork change"]);
+    git(&["checkout", "-q", "fork^0"]);
+    git(&["cherry-pick", "--empty=keep", "main"]);
+
+    let rev_oid = |is_libra: bool, rev: &str| {
+        if is_libra {
+            let out = run_libra_command(&["rev-parse", rev], &libra_repo);
+            assert_cli_success(&out, "libra rev-parse");
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        } else {
+            String::from_utf8_lossy(&git(&["rev-parse", rev]).stdout)
+                .trim()
+                .to_string()
+        }
+    };
+    let libra_main = rev_oid(true, "main");
+    let libra_head = rev_oid(true, "HEAD");
+    let git_main = rev_oid(false, "main");
+    let git_head = rev_oid(false, "HEAD");
+
+    let normalize_oids = |bytes: &[u8], full_main: &str, full_head: &str| {
+        String::from_utf8_lossy(bytes)
+            .replace(full_main, "<MAIN>")
+            .replace(&full_main[..7], "<MAIN7>")
+            .replace(full_head, "<HEAD>")
+            .replace(&full_head[..7], "<HEAD7>")
+    };
+
+    // Byte-for-byte DEFER-SA-15 format matrix across both normal (`main`) and empty (`HEAD`) commits.
+    for (rev, label) in [("main", "non-empty"), ("HEAD", "empty")] {
+        for show_args in [
+            vec!["show", "--no-patch", "--pretty=format:%B", rev],
+            vec!["show", "--no-patch", "--pretty=tformat:%B", rev],
+            vec!["show", "--no-patch", "--format=%B", rev],
+            vec!["show", "--no-patch", "--pretty=medium", rev],
+            vec!["show", "--no-patch", "--oneline", rev],
+            vec!["show", "--pretty=format:%B", "--stat", rev],
+            vec!["show", "--pretty=format:%B", rev],
+            vec!["show", "--pretty=tformat:%B", rev],
+            vec!["show", "--format=%B", rev],
+            vec!["show", "--pretty=format:%s", "--stat", rev],
+            vec!["show", "--pretty=format:%s", rev],
+            vec!["show", "--pretty=medium", rev],
+        ] {
+            let mut libra_argv = vec!["--color=never"];
+            libra_argv.extend_from_slice(&show_args);
+            let l_out = run_libra_command(&libra_argv, &libra_repo);
+            assert_cli_success(&l_out, &format!("libra {label} {show_args:?}"));
+            let g_out = git(&show_args);
+            assert_eq!(
+                normalize_oids(&l_out.stdout, &libra_main, &libra_head),
+                normalize_oids(&g_out.stdout, &git_main, &git_head),
+                "DEFER-SA-15 {label} {show_args:?} must match Git byte-for-byte"
+            );
+        }
+    }
+
+    // Empty commit `--oneline` (no diff block) also matches Git byte-for-byte.
+    let l_oneline_empty =
+        run_libra_command(&["--color=never", "show", "--oneline", "HEAD"], &libra_repo);
+    assert_cli_success(&l_oneline_empty, "libra show --oneline HEAD");
+    let g_oneline_empty = git(&["show", "--oneline", "HEAD"]);
+    assert_eq!(
+        normalize_oids(&l_oneline_empty.stdout, &libra_main, &libra_head),
+        normalize_oids(&g_oneline_empty.stdout, &git_main, &git_head),
+        "DEFER-SA-15 empty --oneline must match Git byte-for-byte"
+    );
+}
+
+/// CSN-10 (#783 / `t/t7510-signed-commit.sh#28` `TC-0914`):
+/// `gpg.program` via absolute path, `~/fake-gpg`, and `$PATH`-resolved `fake-gpg`
+/// creates `sign.file` on `commit -S` and `verify.file` on `show --show-signature`,
+/// displays `gpg:` verification lines, honors `--no-show-signature` & `log.showSignature`,
+/// populates `--json` signature metadata, and propagates failing `gpg.program` stderr.
+#[cfg(unix)]
+#[test]
+fn show_signature_invokes_gpg_program_and_t7510_tc0914() {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::{
+        assert_cli_success, configure_identity_via_cli, init_repo_via_cli, run_libra_command,
+        run_libra_command_with_env,
+    };
+
+    let work = tempfile::tempdir().expect("work dir");
+    let repo = work.path().join("repo");
+    let home = work.path().join("home");
+    let path_bin = work.path().join("bin");
+    fs::create_dir_all(&repo).expect("mkdir repo");
+    fs::create_dir_all(&home).expect("mkdir home");
+    fs::create_dir_all(&path_bin).expect("mkdir bin");
+
+    init_repo_via_cli(&repo);
+    configure_identity_via_cli(&repo);
+
+    let fake_gpg_script = "\
+#!/bin/sh
+case \"$*\" in
+*--verify*)
+    touch verify.file
+    echo '[GNUPG:] NEWSIG'
+    echo '[GNUPG:] GOODSIG 13B6F51ECDDE430D C O Mitter <committer@example.com>'
+    echo '[GNUPG:] VALIDSIG 13B6F51ECDDE430D13B6F51ECDDE430D13B6F51E 2020-01-01 1577836800 0 4 0 1 8 00 13B6F51ECDDE430D13B6F51ECDDE430D13B6F51E'
+    echo '[GNUPG:] TRUST_ULTIMATE 0 pgp'
+    echo 'gpg: Signature made Thu Jan  1 00:00:00 1970 UTC' >&2
+    echo 'gpg: Good signature from \"C O Mitter <committer@example.com>\" [ultimate]' >&2
+    exit 0
+    ;;
+*)
+    touch sign.file
+    echo '[GNUPG:] SIG_CREATED D 1 2 00 1234567890 13B6F51ECDDE430D' >&2
+    echo '-----BEGIN PGP SIGNATURE-----'
+    echo ''
+    echo 'fake-signature-body'
+    echo '-----END PGP SIGNATURE-----'
+    exit 0
+    ;;
+esac
+";
+
+    let abs_gpg = work.path().join("abs-fake-gpg");
+    let tilde_gpg = home.join("fake-gpg");
+    let path_gpg = path_bin.join("fake-gpg");
+    for script_path in [&abs_gpg, &tilde_gpg, &path_gpg] {
+        fs::write(script_path, fake_gpg_script).expect("write fake-gpg");
+        fs::set_permissions(script_path, fs::Permissions::from_mode(0o755))
+            .expect("chmod fake-gpg");
+    }
+
+    let failing_gpg = work.path().join("failing-gpg");
+    fs::write(
+        &failing_gpg,
+        "#!/bin/sh\necho 'zOMG signing failed!' >&2\nexit 1\n",
+    )
+    .expect("write failing-gpg");
+    fs::set_permissions(&failing_gpg, fs::Permissions::from_mode(0o755))
+        .expect("chmod failing-gpg");
+
+    let custom_path = format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", path_bin.display());
+    let home_str = home.to_str().expect("utf8 home").to_string();
+    let base_env = [("HOME", home_str.as_str()), ("PATH", custom_path.as_str())];
+
+    let abs_gpg_str = abs_gpg.to_str().expect("utf8 abs_gpg").to_string();
+    for (label, program_value) in [
+        ("absolute path", abs_gpg_str.as_str()),
+        ("tilde ~/fake-gpg", "~/fake-gpg"),
+        ("PATH-resolved fake-gpg", "fake-gpg"),
+    ] {
+        let _ = fs::remove_file(repo.join("sign.file"));
+        let _ = fs::remove_file(repo.join("verify.file"));
+        assert_cli_success(
+            &run_libra_command(&["config", "set", "gpg.program", program_value], &repo),
+            &format!("set gpg.program ({label})"),
+        );
+
+        let commit_out = run_libra_command_with_env(
+            &[
+                "commit",
+                "-S",
+                "--allow-empty",
+                "--no-verify",
+                "-m",
+                "signed-commit",
+            ],
+            &repo,
+            &base_env,
+        );
+        assert_cli_success(&commit_out, &format!("commit -S ({label})"));
+        assert!(
+            repo.join("sign.file").exists(),
+            "{label}: commit -S must invoke gpg.program and create sign.file"
+        );
+
+        let show_out =
+            run_libra_command_with_env(&["show", "--show-signature", "HEAD"], &repo, &base_env);
+        assert_cli_success(&show_out, &format!("show --show-signature ({label})"));
+        assert!(
+            repo.join("verify.file").exists(),
+            "{label}: show --show-signature must invoke gpg.program and create verify.file"
+        );
+        let stdout = String::from_utf8_lossy(&show_out.stdout);
+        assert!(
+            stdout.contains("gpg: Signature made Thu Jan  1 00:00:00 1970 UTC")
+                && stdout.contains(
+                    "gpg: Good signature from \"C O Mitter <committer@example.com>\" [ultimate]"
+                ),
+            "{label}: show --show-signature must display GPG output, got:\n{stdout}"
+        );
+    }
+
+    // `--no-show-signature` countermands `--show-signature` and `log.showSignature=true`.
+    let _ = fs::remove_file(repo.join("verify.file"));
+    let suppressed = run_libra_command_with_env(
+        &[
+            "-c",
+            "log.showSignature=true",
+            "show",
+            "--show-signature",
+            "--no-show-signature",
+            "HEAD",
+        ],
+        &repo,
+        &base_env,
+    );
+    assert_cli_success(&suppressed, "show --no-show-signature");
+    assert!(
+        !repo.join("verify.file").exists(),
+        "--no-show-signature must not invoke gpg.program"
+    );
+    assert!(
+        !String::from_utf8_lossy(&suppressed.stdout).contains("gpg: Good signature"),
+        "--no-show-signature must omit signature lines"
+    );
+
+    // `log.showSignature=true` enables verification on `show` without flag.
+    let via_cfg = run_libra_command_with_env(
+        &["-c", "log.showSignature=true", "show", "HEAD"],
+        &repo,
+        &base_env,
+    );
+    assert_cli_success(&via_cfg, "show with log.showSignature=true");
+    assert!(
+        String::from_utf8_lossy(&via_cfg.stdout).contains("gpg: Good signature"),
+        "log.showSignature=true must render signature in show"
+    );
+
+    // `--oneline` and `--format=%s` with `--show-signature`.
+    let oneline = run_libra_command_with_env(
+        &[
+            "show",
+            "--show-signature",
+            "--oneline",
+            "--no-patch",
+            "HEAD",
+        ],
+        &repo,
+        &base_env,
+    );
+    assert_cli_success(&oneline, "show --show-signature --oneline");
+    assert!(
+        String::from_utf8_lossy(&oneline.stdout).contains("gpg: Good signature"),
+        "show --show-signature --oneline must include signature"
+    );
+
+    let custom_fmt = run_libra_command_with_env(
+        &[
+            "show",
+            "--show-signature",
+            "--format=%s",
+            "--no-patch",
+            "HEAD",
+        ],
+        &repo,
+        &base_env,
+    );
+    assert_cli_success(&custom_fmt, "show --show-signature --format=%s");
+    assert!(
+        String::from_utf8_lossy(&custom_fmt.stdout).contains("gpg: Good signature"),
+        "show --show-signature --format=%s must include signature"
+    );
+
+    // `--json` emits structured signature metadata when `--show-signature` is active.
+    let json_out = run_libra_command_with_env(
+        &["--json", "show", "--show-signature", "HEAD"],
+        &repo,
+        &base_env,
+    );
+    assert_cli_success(&json_out, "show --json --show-signature");
+    let json: serde_json::Value =
+        serde_json::from_slice(&json_out.stdout).expect("valid JSON output");
+    assert_eq!(json["data"]["signature"]["status"], "good");
+    assert_eq!(
+        json["data"]["signature"]["signer"],
+        "C O Mitter <committer@example.com>"
+    );
+
+    // Invalid `log.showSignature=bogus` fails closed with `LBR-CLI-002`.
+    let bad_cfg = run_libra_command_with_env(
+        &["-c", "log.showSignature=bogus", "show", "HEAD"],
+        &repo,
+        &base_env,
+    );
+    assert!(
+        !bad_cfg.status.success(),
+        "invalid log.showSignature must fail"
+    );
+    assert!(
+        String::from_utf8_lossy(&bad_cfg.stderr).contains("LBR-CLI-002"),
+        "expected LBR-CLI-002 for bad log.showSignature: {}",
+        String::from_utf8_lossy(&bad_cfg.stderr)
+    );
+
+    // Failing `gpg.program` propagates stderr (`zOMG signing failed!`) and leaves HEAD unchanged.
+    let head_before =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], &repo).stdout)
+            .trim()
+            .to_string();
+    let fail_out = run_libra_command_with_env(
+        &[
+            "-c",
+            &format!("gpg.program={}", failing_gpg.display()),
+            "commit",
+            "-S",
+            "--allow-empty",
+            "--no-verify",
+            "-m",
+            "should-fail",
+        ],
+        &repo,
+        &base_env,
+    );
+    assert!(
+        !fail_out.status.success(),
+        "failing gpg.program must abort commit"
+    );
+    assert!(
+        String::from_utf8_lossy(&fail_out.stderr).contains("zOMG signing failed!"),
+        "failing gpg.program stderr must be propagated, got: {}",
+        String::from_utf8_lossy(&fail_out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], &repo).stdout).trim(),
+        head_before,
+        "HEAD must be unchanged after failed signing"
+    );
+}
+
+/// LSD-06 (TC-1332 / TC-1333 / t4030#12,#13): `show --textconv <rev>:<path>`
+/// invokes `diff.<driver>.textconv` on blobs, while `show --no-textconv` and
+/// plain `show <rev>:<path>` emit the exact raw binary blob bytes verbatim.
+#[cfg(unix)]
+#[test]
+fn show_textconv_and_no_textconv_blob_tc1332_tc1333() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let work = tempfile::tempdir().expect("work dir");
+    let repo = work.path().join("repo");
+    std::fs::create_dir_all(&repo).expect("mkdir repo");
+    assert_cli_success(&run_libra_command(&["init"], &repo), "init");
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "user.name", "Test"], &repo),
+        "user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "user.email", "test@example.com"], &repo),
+        "user.email",
+    );
+
+    let conv = work.path().join("conv.sh");
+    std::fs::write(&conv, "#!/bin/sh\ntr '\\000\\001' '01' < \"$1\"\n").expect("write conv.sh");
+    let mut perms = std::fs::metadata(&conv).expect("meta").permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&conv, perms).expect("chmod conv.sh");
+
+    let override_conv = work.path().join("override-conv.sh");
+    std::fs::write(&override_conv, "#!/bin/sh\necho overridden\n").expect("write override");
+    let mut perms2 = std::fs::metadata(&override_conv)
+        .expect("meta2")
+        .permissions();
+    perms2.set_mode(0o755);
+    std::fs::set_permissions(&override_conv, perms2).expect("chmod override");
+
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "config",
+                "set",
+                "diff.test.textconv",
+                conv.to_str().expect("conv path"),
+            ],
+            &repo,
+        ),
+        "config diff.test.textconv",
+    );
+
+    std::fs::write(
+        repo.join(".gitattributes"),
+        "file diff=test\nbin2 diff=test\n",
+    )
+    .expect("write .gitattributes");
+    let raw_file: &[u8] = b"\x00\n\x01\n";
+    let raw_non_utf8: &[u8] = b"\x80\xff\x00\n";
+    std::fs::write(repo.join("file"), raw_file).expect("write file");
+    std::fs::write(repo.join("bin2"), raw_non_utf8).expect("write bin2");
+    assert_cli_success(
+        &run_libra_command(&["add", ".gitattributes", "file", "bin2"], &repo),
+        "add",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c1", "--no-verify"], &repo),
+        "commit c1",
+    );
+
+    // AC1 (TC-1332 / t4030#12): explicit `--textconv` runs textconv on `<rev>:<path>`.
+    let tc = run_libra_command(&["show", "--textconv", "HEAD:file"], &repo);
+    assert_cli_success(&tc, "show --textconv HEAD:file");
+    assert_eq!(tc.stdout, b"0\n1\n");
+
+    // AC2 (TC-1333 / t4030#13): `--no-textconv` emits raw bytes verbatim.
+    let no_tc = run_libra_command(&["show", "--no-textconv", "HEAD:file"], &repo);
+    assert_cli_success(&no_tc, "show --no-textconv HEAD:file");
+    assert_eq!(no_tc.stdout, raw_file);
+
+    // AC2 non-UTF-8 binary blob: raw bytes preserved with zero UTF-8 lossy or summary text.
+    let no_tc_bin = run_libra_command(&["show", "--no-textconv", "HEAD:bin2"], &repo);
+    assert_cli_success(&no_tc_bin, "show --no-textconv HEAD:bin2");
+    assert_eq!(no_tc_bin.stdout, raw_non_utf8);
+
+    // AC3: plain `show HEAD:file` / `show HEAD:bin2` does NOT run textconv and outputs raw bytes.
+    let plain = run_libra_command(&["show", "HEAD:file"], &repo);
+    assert_cli_success(&plain, "show HEAD:file");
+    assert_eq!(plain.stdout, raw_file);
+    let plain_bin = run_libra_command(&["show", "HEAD:bin2"], &repo);
+    assert_cli_success(&plain_bin, "show HEAD:bin2");
+    assert_eq!(plain_bin.stdout, raw_non_utf8);
+
+    // AC4: last-one-wins precedence for `--textconv` / `--no-textconv`.
+    let tc_then_no =
+        run_libra_command(&["show", "--textconv", "--no-textconv", "HEAD:file"], &repo);
+    assert_cli_success(&tc_then_no, "show --textconv --no-textconv HEAD:file");
+    assert_eq!(tc_then_no.stdout, raw_file);
+
+    let no_then_tc =
+        run_libra_command(&["show", "--no-textconv", "--textconv", "HEAD:file"], &repo);
+    assert_cli_success(&no_then_tc, "show --no-textconv --textconv HEAD:file");
+    assert_eq!(no_then_tc.stdout, b"0\n1\n");
+
+    // Index blob `:<path>` also supports `--textconv`.
+    let idx_tc = run_libra_command(&["show", "--textconv", ":file"], &repo);
+    assert_cli_success(&idx_tc, "show --textconv :file");
+    assert_eq!(idx_tc.stdout, b"0\n1\n");
+
+    // Cascaded `-c diff.<driver>.textconv=...` override applies to blob `--textconv`.
+    let cli_override = run_libra_command(
+        &[
+            "-c",
+            &format!("diff.test.textconv={}", override_conv.display()),
+            "show",
+            "--textconv",
+            "HEAD:file",
+        ],
+        &repo,
+    );
+    assert_cli_success(
+        &cli_override,
+        "-c diff.test.textconv show --textconv HEAD:file",
+    );
+    assert_eq!(cli_override.stdout, b"overridden\n");
+
+    // Commit patch (`show HEAD`) still enables textconv by default unless `--no-textconv`.
+    let commit_default = run_libra_command(&["show", "HEAD", "--", "file"], &repo);
+    assert_cli_success(&commit_default, "show HEAD -- file");
+    let commit_default_str = String::from_utf8_lossy(&commit_default.stdout);
+    assert!(
+        commit_default_str.contains("+0\n+1\n"),
+        "default commit show should apply textconv: {commit_default_str}"
+    );
+    let commit_no_tc = run_libra_command(&["show", "--no-textconv", "HEAD", "--", "file"], &repo);
+    assert_cli_success(&commit_no_tc, "show --no-textconv HEAD -- file");
+    let commit_no_tc_str = String::from_utf8_lossy(&commit_no_tc.stdout);
+    assert!(
+        commit_no_tc_str.contains("Binary files"),
+        "--no-textconv commit show should skip textconv: {commit_no_tc_str}"
+    );
+}
+
+/// DFP-28 (#913): `libra show` honors per-driver `diff.<driver>.xfuncname` and
+/// `diff.<driver>.funcname` (including `-c` overrides) while keeping default
+/// `utils::funcname` heuristic when no custom driver matches.
+#[test]
+fn dfp28_show_custom_driver_xfuncname_and_funcname() {
+    let work = tempfile::tempdir().expect("tempdir");
+    let repo = work.path();
+    assert_cli_success(&run_libra_command(&["init", "."], repo), "init");
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "user.name", "Show Func"], repo),
+        "user.name",
+    );
+    assert_cli_success(
+        &run_libra_command(&["config", "set", "user.email", "show@example.com"], repo),
+        "user.email",
+    );
+
+    fs::write(repo.join(".gitattributes"), "*.custom diff=mycustom\n")
+        .expect("write .gitattributes");
+    fs::write(
+        repo.join("demo.custom"),
+        "top_default\n  == FUNC Main ==\nl1\nl2\nl3\nl4\nl5\n",
+    )
+    .expect("write base demo.custom");
+    fs::write(repo.join("plain.txt"), "DefaultFn\n 1\n 2\n 3\n 4\n 5\n")
+        .expect("write base plain.txt");
+    assert_cli_success(
+        &run_libra_command(&["add", ".gitattributes", "demo.custom", "plain.txt"], repo),
+        "add base",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "base", "--no-verify"], repo),
+        "commit base",
+    );
+
+    fs::write(
+        repo.join("demo.custom"),
+        "top_default\n  == FUNC Main ==\nl1\nl2\nl3\nl4\nl5_mod\n",
+    )
+    .expect("edit demo.custom");
+    fs::write(
+        repo.join("plain.txt"),
+        "DefaultFn\n 1\n 2\n 3\n 4\n 5_mod\n",
+    )
+    .expect("edit plain.txt");
+    assert_cli_success(
+        &run_libra_command(&["add", "demo.custom", "plain.txt"], repo),
+        "add edit",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "edit", "--no-verify"], repo),
+        "commit edit",
+    );
+
+    // 1. `diff.mycustom.xfuncname` in repo config.
+    assert_cli_success(
+        &run_libra_command(
+            &["config", "set", "diff.mycustom.xfuncname", "^  == .* ==$"],
+            repo,
+        ),
+        "set xfuncname",
+    );
+    let show_x = run_libra_command(&["show", "HEAD"], repo);
+    assert_cli_success(&show_x, "show HEAD with xfuncname");
+    let show_x_str = String::from_utf8_lossy(&show_x.stdout);
+    assert!(
+        show_x_str.contains("@@   == FUNC Main ==\n"),
+        "show must emit custom xfuncname header:\n{show_x_str}"
+    );
+    assert!(
+        show_x_str.contains("@@ DefaultFn\n"),
+        "show must keep default funcname for plain.txt:\n{show_x_str}"
+    );
+
+    // 2. Fallback to `diff.mycustom.funcname`.
+    assert_cli_success(
+        &run_libra_command(&["config", "unset", "diff.mycustom.xfuncname"], repo),
+        "unset xfuncname",
+    );
+    assert_cli_success(
+        &run_libra_command(
+            &["config", "set", "diff.mycustom.funcname", "^  == .* ==$"],
+            repo,
+        ),
+        "set funcname",
+    );
+    let show_f = run_libra_command(&["show", "HEAD"], repo);
+    assert_cli_success(&show_f, "show HEAD with funcname");
+    assert!(
+        String::from_utf8_lossy(&show_f.stdout).contains("@@   == FUNC Main ==\n"),
+        "show must honor funcname fallback:\n{}",
+        String::from_utf8_lossy(&show_f.stdout)
+    );
+
+    // 3. `-c diff.mycustom.xfuncname=...` override.
+    assert_cli_success(
+        &run_libra_command(&["config", "unset", "diff.mycustom.funcname"], repo),
+        "unset funcname",
+    );
+    let show_cli = run_libra_command(
+        &["-c", "diff.mycustom.xfuncname=^  == .* ==$", "show", "HEAD"],
+        repo,
+    );
+    assert_cli_success(&show_cli, "show HEAD with -c xfuncname");
+    assert!(
+        String::from_utf8_lossy(&show_cli.stdout).contains("@@   == FUNC Main ==\n"),
+        "show must honor -c xfuncname:\n{}",
+        String::from_utf8_lossy(&show_cli.stdout)
+    );
+}
+
+#[test]
+fn show_full_diff_ignores_pathspec_for_patch() {
+    let work = tempfile::tempdir().expect("work dir");
+    let repo = work.path().join("r");
+    std::fs::create_dir_all(&repo).expect("mkdir repo");
+    assert_cli_success(&run_libra_command(&["init"], &repo), "init");
+    run_libra_command(&["config", "set", "user.name", "t"], &repo);
+    run_libra_command(&["config", "set", "user.email", "t@t"], &repo);
+
+    std::fs::write(repo.join("a.txt"), "a1\n").expect("write a1");
+    std::fs::write(repo.join("b.txt"), "b1\n").expect("write b1");
+    std::fs::write(repo.join("untouched.txt"), "u1\n").expect("write u1");
+    assert_cli_success(&run_libra_command(&["add", "."], &repo), "add c1");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c1", "--no-verify"], &repo),
+        "commit c1",
+    );
+
+    std::fs::write(repo.join("a.txt"), "a2\n").expect("write a2");
+    std::fs::write(repo.join("b.txt"), "b2\n").expect("write b2");
+    assert_cli_success(
+        &run_libra_command(&["add", "a.txt", "b.txt"], &repo),
+        "add c2",
+    );
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "c2", "--no-verify"], &repo),
+        "commit c2",
+    );
+
+    // Without `--full-diff`, pathspec limits patch to `a.txt`.
+    let scoped = run_libra_command(&["show", "--format=%s", "HEAD", "--", "a.txt"], &repo);
+    assert_cli_success(&scoped, "show scoped");
+    let scoped_out = String::from_utf8_lossy(&scoped.stdout);
+    assert!(scoped_out.contains("diff --git a/a.txt b/a.txt"));
+    assert!(!scoped_out.contains("diff --git a/b.txt b/b.txt"));
+
+    // With `--full-diff`, pathspec matches HEAD and renders ALL changed files.
+    let full = run_libra_command(
+        &["show", "--full-diff", "--format=%s", "HEAD", "--", "a.txt"],
+        &repo,
+    );
+    assert_cli_success(&full, "show --full-diff matching pathspec");
+    let full_out = String::from_utf8_lossy(&full.stdout);
+    assert!(
+        full_out.contains("diff --git a/a.txt b/a.txt")
+            && full_out.contains("diff --git a/b.txt b/b.txt"),
+        "--full-diff must include all commit files:\n{full_out}"
+    );
+
+    // With `--full-diff` and a non-matching pathspec, show emits nothing.
+    let miss = run_libra_command(
+        &[
+            "show",
+            "--full-diff",
+            "--format=%s",
+            "HEAD",
+            "--",
+            "untouched.txt",
+        ],
+        &repo,
+    );
+    assert_cli_success(&miss, "show --full-diff non-matching pathspec");
+    assert!(
+        miss.stdout.is_empty(),
+        "expected empty output when pathspec does not match commit, got:\n{}",
+        String::from_utf8_lossy(&miss.stdout)
+    );
+}
+
+#[test]
+fn show_diff_filter_root_commit_and_hyphen_value() {
+    let work = tempfile::tempdir().expect("work dir");
+    let repo = work.path().join("r");
+    std::fs::create_dir_all(&repo).expect("mkdir repo");
+    assert_cli_success(&run_libra_command(&["init"], &repo), "init");
+    run_libra_command(&["config", "set", "user.name", "t"], &repo);
+    run_libra_command(&["config", "set", "user.email", "t@t"], &repo);
+
+    std::fs::write(repo.join("a.txt"), "a1\n").expect("write a1");
+    std::fs::write(repo.join("b.txt"), "b1\n").expect("write b1");
+    assert_cli_success(&run_libra_command(&["add", "."], &repo), "add root");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "root", "--no-verify"], &repo),
+        "commit root",
+    );
+    let root = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], &repo).stdout)
+        .trim()
+        .to_string();
+
+    // Root commit only adds files (`A`): `--diff-filter=M` exits 0 with empty output.
+    let root_m = run_libra_command(&["show", "--diff-filter=M", &root], &repo);
+    assert_cli_success(&root_m, "show --diff-filter=M root");
+    assert!(
+        root_m.stdout.is_empty(),
+        "show --diff-filter=M on root must emit empty stdout, got:\n{}",
+        String::from_utf8_lossy(&root_m.stdout)
+    );
+
+    // Root commit matches `--diff-filter=A`.
+    let root_a = run_libra_command(&["show", "--diff-filter=A", &root], &repo);
+    assert_cli_success(&root_a, "show --diff-filter=A root");
+    let root_a_out = String::from_utf8_lossy(&root_a.stdout);
+    assert!(
+        root_a_out.contains("root") && root_a_out.contains("a.txt"),
+        "show --diff-filter=A on root must show root commit:\n{root_a_out}"
+    );
+
+    // Second commit modifies `a.txt` and deletes `b.txt`: per-file filtering
+    // applies across `--name-only`, `--name-status`, `--stat`, `--raw`, and `-p`.
+    std::fs::write(repo.join("a.txt"), "a2\n").expect("write a2");
+    assert_cli_success(&run_libra_command(&["rm", "b.txt"], &repo), "rm b");
+    assert_cli_success(&run_libra_command(&["add", "a.txt"], &repo), "add a2");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "mixed", "--no-verify"], &repo),
+        "commit mixed",
+    );
+
+    for format_flag in ["--name-only", "--name-status", "--stat", "--raw"] {
+        let out = run_libra_command(&["show", "--diff-filter=M", format_flag, "HEAD"], &repo);
+        assert_cli_success(&out, &format!("show --diff-filter=M {format_flag}"));
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            text.contains("a.txt"),
+            "{format_flag} missing a.txt:\n{text}"
+        );
+        assert!(
+            !text.contains("b.txt"),
+            "{format_flag} leaked deleted b.txt:\n{text}"
+        );
+    }
+
+    // Invalid `--diff-filter=bogus` and separate-token hyphen value `--diff-filter --format=%s`.
+    let bogus = run_libra_command(&["show", "--diff-filter=bogus", "HEAD"], &repo);
+    assert_eq!(bogus.status.code(), Some(129));
+    let bogus_err = String::from_utf8_lossy(&bogus.stderr);
+    assert!(bogus_err.contains("LBR-CLI-002"), "{bogus_err}");
+    assert!(
+        bogus_err.contains("unknown change class 'o' in --diff-filter=bogus"),
+        "expected Git diagnostic, got: {bogus_err}"
+    );
+
+    let hyphen = run_libra_command(&["show", "--diff-filter", "--format=%s", "HEAD"], &repo);
+    assert_eq!(hyphen.status.code(), Some(129));
+    let hyphen_err = String::from_utf8_lossy(&hyphen.stderr);
+    assert!(hyphen_err.contains("LBR-CLI-002"), "{hyphen_err}");
+    assert!(
+        hyphen_err.contains("unknown change class '-' in --diff-filter=--format=%s"),
+        "expected Git hyphen diagnostic, got: {hyphen_err}"
+    );
+
+    // `--no-color-moved-ws` is accepted with last-one-wins semantics on `show` (LSD-25).
+    let no_ws = run_libra_command(
+        &[
+            "show",
+            "--color=always",
+            "--color-moved=zebra",
+            "--color-moved-ws=ignore-all-space",
+            "--no-color-moved-ws",
+            "HEAD",
+        ],
+        &repo,
+    );
+    assert_cli_success(&no_ws, "show --no-color-moved-ws");
 }

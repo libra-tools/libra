@@ -1007,9 +1007,10 @@ fn error_add_outside_repo() {
 #[test]
 fn error_add_invalid_ref() {
     let repo = create_committed_repo_via_cli();
-    let output = run_libra_command(
-        &["notes", "--ref", "refs/heads/wrong", "add", "-m", "Test"],
+    let output = run_libra_command_with_env(
+        &["notes", "add", "-m", "Test"],
         repo.path(),
+        &[("GIT_NOTES_REF", "refs/heads/wrong")],
     );
     let (stderr, report) = parse_cli_error_stderr(&output.stderr);
 
@@ -1024,12 +1025,25 @@ fn error_add_invalid_ref() {
         "expected hint about refs/notes/, got: {:?}",
         report.hints
     );
+
+    // Invalid refname syntax passed via `--ref` is also rejected.
+    let bad_syntax = run_libra_command(
+        &["notes", "--ref", "bad..name", "add", "-m", "Test"],
+        repo.path(),
+    );
+    let (_stderr2, report2) = parse_cli_error_stderr(&bad_syntax.stderr);
+    assert_eq!(bad_syntax.status.code(), Some(129));
+    assert_eq!(report2.error_code, "LBR-CLI-002");
 }
 
 #[test]
 fn error_list_invalid_ref() {
     let repo = create_committed_repo_via_cli();
-    let output = run_libra_command(&["notes", "--ref", "refs/tags/bad", "list"], repo.path());
+    let output = run_libra_command_with_env(
+        &["notes", "list"],
+        repo.path(),
+        &[("GIT_NOTES_REF", "refs/tags/bad")],
+    );
     let (stderr, report) = parse_cli_error_stderr(&output.stderr);
 
     assert_eq!(output.status.code(), Some(129));
@@ -1043,7 +1057,11 @@ fn error_list_invalid_ref() {
 #[test]
 fn error_show_invalid_ref() {
     let repo = create_committed_repo_via_cli();
-    let output = run_libra_command(&["notes", "--ref", "refs/heads/main", "show"], repo.path());
+    let output = run_libra_command_with_env(
+        &["notes", "show"],
+        repo.path(),
+        &[("GIT_NOTES_REF", "refs/heads/main")],
+    );
     let (_stderr, report) = parse_cli_error_stderr(&output.stderr);
 
     assert_eq!(output.status.code(), Some(129));
@@ -1053,9 +1071,10 @@ fn error_show_invalid_ref() {
 #[test]
 fn error_remove_invalid_ref() {
     let repo = create_committed_repo_via_cli();
-    let output = run_libra_command(
-        &["notes", "--ref", "refs/blobs/x", "remove", "HEAD"],
+    let output = run_libra_command_with_env(
+        &["notes", "remove", "HEAD"],
         repo.path(),
+        &[("GIT_NOTES_REF", "refs/blobs/x")],
     );
     let (_stderr, report) = parse_cli_error_stderr(&output.stderr);
 
@@ -3173,4 +3192,396 @@ fn test_notes_merge_prune_get_ref_regression() {
     assert_cli_success(&prune, "notes prune -n");
     let show_c2_after = run_libra_command(&["notes", "show", &c2], p);
     assert_cli_success(&show_c2_after, "live note preserved after prune -n");
+}
+
+// ===========================================================================
+// CSN-14 (#988 / DEFER-PM-08): --ref expansion, for-each-ref visibility,
+// tree-ish/reflog resolution, binary -C notes, and update-ref refs/notes/* sync
+// ===========================================================================
+
+#[test]
+fn csn14_ref_expansion_tc2062() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+    let head_oid = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+
+    // TC-2062 (`t/t3301-notes.sh#120`): `--ref=refs/heads/main` expands to `refs/notes/refs/heads/main`.
+    for (input, expected) in [
+        ("refs/heads/main", "refs/notes/refs/heads/main"),
+        ("notes/review", "refs/notes/review"),
+        ("custom", "refs/notes/custom"),
+        ("refs/notes/already", "refs/notes/already"),
+    ] {
+        let out = run_libra_command(&["notes", "--ref", input, "get-ref"], p);
+        assert_cli_success(&out, &format!("get-ref {input}"));
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            expected,
+            "expand_notes_ref({input})"
+        );
+    }
+
+    // Adding a note with `--ref=refs/heads/main` writes under `refs/notes/refs/heads/main`
+    // without touching the actual branch `refs/heads/main`.
+    assert_cli_success(
+        &run_libra_command(
+            &[
+                "notes",
+                "--ref=refs/heads/main",
+                "add",
+                "-m",
+                "expanded note",
+            ],
+            p,
+        ),
+        "notes --ref=refs/heads/main add",
+    );
+    let main_after =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "refs/heads/main"], p).stdout)
+            .trim()
+            .to_string();
+    assert_eq!(main_after, head_oid, "refs/heads/main must remain intact");
+
+    let shown = run_libra_command(&["notes", "--ref=refs/heads/main", "show"], p);
+    assert_cli_success(&shown, "notes --ref=refs/heads/main show");
+    assert_eq!(String::from_utf8_lossy(&shown.stdout), "expanded note");
+
+    let fer = run_libra_command(&["for-each-ref", "--format=%(refname)"], p);
+    assert_cli_success(&fer, "for-each-ref after expanded notes add");
+    let refs: Vec<String> = String::from_utf8_lossy(&fer.stdout)
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert!(
+        refs.contains(&"refs/notes/refs/heads/main".to_string()),
+        "expected refs/notes/refs/heads/main in for-each-ref, got: {refs:?}"
+    );
+}
+
+#[test]
+fn csn14_for_each_ref_notes_visibility_and_verify_notes_xyz() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+    let c1 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+
+    for (ns, msg) in [("x", "note-x"), ("y", "note-y"), ("z", "note-z")] {
+        assert_cli_success(
+            &run_libra_command(&["notes", "--ref", ns, "add", "-m", msg, &c1], p),
+            &format!("notes add {ns}"),
+        );
+    }
+
+    // Body Expected #4: `for-each-ref --format=%(refname)` exposes `refs/notes/{x,y,z}`.
+    let fer_all = run_libra_command(&["for-each-ref", "--format=%(refname)"], p);
+    assert_cli_success(&fer_all, "for-each-ref all");
+    let all_refs: Vec<String> = String::from_utf8_lossy(&fer_all.stdout)
+        .lines()
+        .map(str::to_string)
+        .collect();
+    for expected in ["refs/notes/x", "refs/notes/y", "refs/notes/z"] {
+        assert!(
+            all_refs.contains(&expected.to_string()),
+            "expected {expected} in for-each-ref, got: {all_refs:?}"
+        );
+    }
+
+    // Scoped `for-each-ref refs/notes/` lists only notes refs with real commit objects.
+    let fer_notes = run_libra_command(
+        &[
+            "for-each-ref",
+            "--format=%(objecttype) %(refname)",
+            "refs/notes/",
+        ],
+        p,
+    );
+    assert_cli_success(&fer_notes, "for-each-ref refs/notes/");
+    let notes_lines: Vec<String> = String::from_utf8_lossy(&fer_notes.stdout)
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(
+        notes_lines,
+        vec![
+            "commit refs/notes/x",
+            "commit refs/notes/y",
+            "commit refs/notes/z",
+        ]
+    );
+
+    // `-c core.notesRef=refs/notes/<ns> notes list` + `log --notes=refs/notes/<ns>` (t3310 verify_notes x|y|z).
+    for (ns, expected_msg) in [("x", "note-x"), ("y", "note-y"), ("z", "note-z")] {
+        let cfg = format!("core.notesRef=refs/notes/{ns}");
+        let listed = run_libra_command(&["-c", &cfg, "notes", "list"], p);
+        assert_cli_success(&listed, &format!("-c {cfg} notes list"));
+        let list_out = String::from_utf8_lossy(&listed.stdout);
+        assert!(
+            list_out.contains(&c1),
+            "expected commit {c1} in {ns} list: {list_out}"
+        );
+
+        let log_out = run_libra_command(&["log", "-1", &format!("--notes=refs/notes/{ns}")], p);
+        assert_cli_success(&log_out, &format!("log --notes=refs/notes/{ns}"));
+        let log_text = String::from_utf8_lossy(&log_out.stdout);
+        assert!(
+            log_text.contains(expected_msg),
+            "expected {expected_msg} in log output: {log_text}"
+        );
+    }
+}
+
+#[test]
+fn csn14_treeish_and_reflog_notes_resolution_tc2059() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+
+    // Build history on refs/notes/commits: v1 -> v2 -> removed (empty tree commit).
+    assert_cli_success(
+        &run_libra_command(&["notes", "add", "-m", "v1 note"], p),
+        "notes add v1",
+    );
+    assert_cli_success(
+        &run_libra_command(&["notes", "add", "-f", "-m", "v2 note"], p),
+        "notes add -f v2",
+    );
+
+    // `commits^{tree}` reads current notes tree snapshot (`TC-2059`).
+    let tree_show = run_libra_command(&["notes", "--ref", "commits^{tree}", "show"], p);
+    assert_cli_success(&tree_show, "notes --ref commits^{tree} show");
+    assert_eq!(String::from_utf8_lossy(&tree_show.stdout), "v2 note");
+
+    let tree_list = run_libra_command(&["notes", "--ref", "commits^{tree}", "list"], p);
+    assert_cli_success(&tree_list, "notes --ref commits^{tree} list");
+    assert!(!String::from_utf8_lossy(&tree_list.stdout).trim().is_empty());
+
+    // `commits@{1}` reads the previous note snapshot (`v1 note`).
+    let prev_show = run_libra_command(&["notes", "--ref", "commits@{1}", "show"], p);
+    assert_cli_success(&prev_show, "notes --ref commits@{1} show");
+    assert_eq!(String::from_utf8_lossy(&prev_show.stdout), "v1 note");
+
+    let prev_tree = run_libra_command(&["notes", "--ref", "commits@{1}^{tree}", "show"], p);
+    assert_cli_success(&prev_tree, "notes --ref commits@{1}^{tree} show");
+    assert_eq!(String::from_utf8_lossy(&prev_tree.stdout), "v1 note");
+
+    // Removing the last note commits an empty tree so `commits@{1}` still resolves `v2 note`
+    // and `commits@{2}` still resolves `v1 note`.
+    assert_cli_success(&run_libra_command(&["notes", "remove"], p), "notes remove");
+    let empty_tree_list = run_libra_command(&["notes", "--ref", "commits^{tree}", "list"], p);
+    assert_cli_success(
+        &empty_tree_list,
+        "notes --ref commits^{tree} list after remove",
+    );
+    assert!(
+        String::from_utf8_lossy(&empty_tree_list.stdout)
+            .trim()
+            .is_empty(),
+        "empty tree after removing last note"
+    );
+    let after_rm_1 = run_libra_command(&["notes", "--ref", "commits@{1}", "show"], p);
+    assert_cli_success(&after_rm_1, "commits@{1} after remove");
+    assert_eq!(String::from_utf8_lossy(&after_rm_1.stdout), "v2 note");
+    let after_rm_2 = run_libra_command(&["notes", "--ref", "commits@{2}", "show"], p);
+    assert_cli_success(&after_rm_2, "commits@{2} after remove");
+    assert_eq!(String::from_utf8_lossy(&after_rm_2.stdout), "v1 note");
+
+    // Writes to a non-ref tree-ish must be rejected cleanly.
+    let bad_write = run_libra_command(
+        &["notes", "--ref", "commits^{tree}", "add", "-m", "nope"],
+        p,
+    );
+    assert!(
+        !bad_write.status.success(),
+        "write to tree-ish notes ref must fail"
+    );
+}
+
+#[test]
+fn csn14_binary_notes_reuse_copy_show_tc2063() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+    let c1 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+
+    std::fs::write(p.join("next.txt"), "next\n").expect("write next.txt");
+    assert_cli_success(&run_libra_command(&["add", "next.txt"], p), "add next.txt");
+    assert_cli_success(
+        &run_libra_command(&["commit", "-m", "second", "--no-verify"], p),
+        "commit second",
+    );
+    let c2 = String::from_utf8_lossy(&run_libra_command(&["rev-parse", "HEAD"], p).stdout)
+        .trim()
+        .to_string();
+
+    // Raw binary PNG-like payload with NUL bytes, non-UTF-8 bytes, and NO trailing newline.
+    let binary_payload: Vec<u8> = vec![
+        0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, b'I', b'H', b'D',
+        b'R', 0xff, 0xfe, 0x80, 0x01, 0x00, 0x42,
+    ];
+    let logo_path = p.join("logo.png");
+    std::fs::write(&logo_path, &binary_payload).expect("write logo.png");
+
+    let blob_out = run_libra_command(&["hash-object", "-w", "logo.png"], p);
+    assert_cli_success(&blob_out, "hash-object -w logo.png");
+    let blob_oid = String::from_utf8_lossy(&blob_out.stdout).trim().to_string();
+
+    // TC-2063 (`t/t3307-notes-man.sh#3`): `notes --ref=logo add -C <blob>` + `show` + `copy`.
+    assert_cli_success(
+        &run_libra_command(&["notes", "--ref=logo", "add", "-C", &blob_oid, &c1], p),
+        "notes --ref=logo add -C",
+    );
+    let show_c1 = run_libra_command(&["notes", "--ref=logo", "show", &c1], p);
+    assert_cli_success(&show_c1, "notes --ref=logo show c1");
+    assert_eq!(
+        show_c1.stdout, binary_payload,
+        "binary note bytes must be preserved without UTF-8 lossy replacement or added newline"
+    );
+
+    assert_cli_success(
+        &run_libra_command(&["notes", "--ref=logo", "copy", &c1, &c2], p),
+        "notes --ref=logo copy",
+    );
+    let show_c2 = run_libra_command(&["notes", "--ref=logo", "show", &c2], p);
+    assert_cli_success(&show_c2, "notes --ref=logo show c2");
+    assert_eq!(
+        show_c2.stdout, binary_payload,
+        "copied binary note bytes must match exactly"
+    );
+
+    // `-F <binary-file>` also preserves exact raw bytes.
+    assert_cli_success(
+        &run_libra_command(
+            &["notes", "--ref=logofile", "add", "-F", "logo.png", &c1],
+            p,
+        ),
+        "notes --ref=logofile add -F",
+    );
+    let show_f = run_libra_command(&["notes", "--ref=logofile", "show", &c1], p);
+    assert_cli_success(&show_f, "notes --ref=logofile show");
+    assert_eq!(show_f.stdout, binary_payload);
+}
+
+#[test]
+fn csn14_update_ref_syncs_notes_namespace() {
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+
+    assert_cli_success(
+        &run_libra_command(
+            &["notes", "--ref=src", "add", "-m", "synced via update-ref"],
+            p,
+        ),
+        "notes add src",
+    );
+    let src_oid =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "refs/notes/src"], p).stdout)
+            .trim()
+            .to_string();
+    assert_eq!(src_oid.len(), 40);
+
+    // Copy the notes ref via `update-ref refs/notes/dst <src_oid>` and verify `notes` sees it.
+    assert_cli_success(
+        &run_libra_command(&["update-ref", "refs/notes/dst", &src_oid], p),
+        "update-ref refs/notes/dst",
+    );
+    let show_dst = run_libra_command(&["notes", "--ref=dst", "show"], p);
+    assert_cli_success(&show_dst, "notes --ref=dst show");
+    assert_eq!(
+        String::from_utf8_lossy(&show_dst.stdout),
+        "synced via update-ref"
+    );
+
+    // Deleting `refs/notes/dst` via `update-ref -d` removes the notes entries too.
+    assert_cli_success(
+        &run_libra_command(&["update-ref", "-d", "refs/notes/dst"], p),
+        "update-ref -d refs/notes/dst",
+    );
+    let list_dst = run_libra_command(&["notes", "--ref=dst", "list"], p);
+    assert_cli_success(&list_dst, "notes --ref=dst list after delete");
+    assert!(String::from_utf8_lossy(&list_dst.stdout).trim().is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn csn14_notes_object_persistence_failure_preserves_sync() {
+    use std::os::unix::fs::PermissionsExt;
+
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+
+    let repo = create_committed_repo_via_cli();
+    let p = repo.path();
+
+    assert_cli_success(
+        &run_libra_command(&["notes", "add", "-m", "v1"], p),
+        "seed initial note",
+    );
+    let initial_ref =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "refs/notes/commits"], p).stdout)
+            .trim()
+            .to_string();
+    assert_eq!(initial_ref.len(), 40);
+
+    // Lock `.libra/objects` and all existing fanout directories read-only so writing
+    // new notes Tree / Commit objects MUST fail.
+    let objects_dir = p.join(".libra/objects");
+    let mut locked_dirs = vec![objects_dir.clone()];
+    for entry in std::fs::read_dir(&objects_dir).expect("read .libra/objects") {
+        let path = entry.expect("dir entry").path();
+        if path.is_dir() {
+            locked_dirs.push(path);
+        }
+    }
+    for dir in &locked_dirs {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o555))
+            .expect("chmod 0555 objects dir");
+    }
+
+    // `notes remove` writes no new blob — only the new empty Tree + Commit!
+    // It MUST fail (not swallow the error) and leave BOTH the notes table and
+    // `refs/notes/commits` untouched.
+    let fail_rm = run_libra_command(&["notes", "remove"], p);
+    let fail_add = run_libra_command(&["notes", "add", "-f", "-m", "v2"], p);
+
+    // Restore permissions before asserting so tempdir cleanup always succeeds.
+    for dir in locked_dirs.iter().rev() {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755))
+            .expect("restore 0755 objects dir");
+    }
+
+    assert!(
+        !fail_rm.status.success(),
+        "notes remove must surface object persistence failure instead of swallowing it"
+    );
+    assert!(
+        !fail_add.status.success(),
+        "notes add -f must surface object persistence failure instead of swallowing it"
+    );
+
+    // Both the `notes` table and `refs/notes/commits` MUST remain unchanged and in sync!
+    let shown = run_libra_command(&["notes", "show"], p);
+    assert_cli_success(&shown, "notes show after failed writes");
+    assert_eq!(String::from_utf8_lossy(&shown.stdout), "v1");
+
+    let ref_after =
+        String::from_utf8_lossy(&run_libra_command(&["rev-parse", "refs/notes/commits"], p).stdout)
+            .trim()
+            .to_string();
+    assert_eq!(
+        ref_after, initial_ref,
+        "refs/notes/commits must stay in sync with notes table on persistence failure"
+    );
+
+    // Once writable again, `notes add -f` and `notes remove` succeed cleanly.
+    assert_cli_success(
+        &run_libra_command(&["notes", "add", "-f", "-m", "v2"], p),
+        "retry notes add -f after restoring permissions",
+    );
+    let shown_v2 = run_libra_command(&["notes", "show"], p);
+    assert_cli_success(&shown_v2, "notes show v2");
+    assert_eq!(String::from_utf8_lossy(&shown_v2.stdout), "v2");
 }

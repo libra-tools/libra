@@ -694,6 +694,10 @@ pub fn warning_was_emitted() -> bool {
 /// warnings only through `data.warnings[]`" contract exact.
 static STRUCTURED_OUTPUT: AtomicBool = AtomicBool::new(false);
 
+/// Whether `--color[=<when>]` or `--no-color` was explicitly passed on the CLI
+/// for the current invocation.
+static EXPLICIT_COLOR_FLAG: AtomicBool = AtomicBool::new(false);
+
 /// Resolved progress mode for the current invocation, so deep helpers (such as
 /// a promisor lazy fetch) can honour the global `--progress` setting without
 /// threading an [`OutputConfig`] through every object read.
@@ -728,10 +732,23 @@ pub fn structured_output_active() -> bool {
     STRUCTURED_OUTPUT.load(Ordering::Relaxed)
 }
 
+/// Record whether `--color[=<when>]` or `--no-color` was explicitly supplied
+/// on the CLI for the current invocation.
+pub fn set_explicit_color(explicit: bool) {
+    EXPLICIT_COLOR_FLAG.store(explicit, Ordering::Relaxed);
+}
+
+/// Whether `--color[=<when>]` or `--no-color` was explicitly supplied on the
+/// CLI for the current invocation.
+pub fn explicit_color_active() -> bool {
+    EXPLICIT_COLOR_FLAG.load(Ordering::Relaxed)
+}
+
 /// Reset the warning tracker before each top-level CLI invocation.
 pub fn reset_warning_tracker() {
     WARNING_EMITTED.store(false, Ordering::Relaxed);
     STRUCTURED_OUTPUT.store(false, Ordering::Relaxed);
+    EXPLICIT_COLOR_FLAG.store(false, Ordering::Relaxed);
     PENDING_WARNINGS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())

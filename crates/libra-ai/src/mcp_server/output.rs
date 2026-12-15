@@ -52,40 +52,40 @@ where
     }
     let id = message.get("id").cloned().unwrap_or(Value::Null);
     let is_error = result.get("isError").and_then(Value::as_bool) == Some(true);
+    let is_modern = result.get("resultType").is_some();
+    let wrap_tool_error = |err_result: Value| {
+        let decorated = if is_modern {
+            super::modern::decorate_modern_result(err_result)
+        } else {
+            err_result
+        };
+        protocol::jsonrpc_result(id.clone(), decorated)
+    };
     let (mut finished, redacted) = match redact_tool_result(&result) {
         Ok((clean, redacted)) => {
             let mut message = message;
             let Some(object) = message.as_object_mut() else {
-                return protocol::jsonrpc_result(
-                    id,
-                    protocol::tool_error_result(
-                        "LBR-AGENT-034",
-                        "tool result could not be replaced; the original result was discarded",
-                        false,
-                    ),
-                );
+                return wrap_tool_error(protocol::tool_error_result(
+                    "LBR-AGENT-034",
+                    "tool result could not be replaced; the original result was discarded",
+                    false,
+                ));
             };
             object.insert("result".to_string(), clean);
             (message, redacted)
         }
         Err(reason) => {
-            return protocol::jsonrpc_result(
-                id,
-                protocol::tool_error_result("LBR-AGENT-034", &reason, false),
-            );
+            return wrap_tool_error(protocol::tool_error_result("LBR-AGENT-034", &reason, false));
         }
     };
     let mut truncated = false;
     if response_exceeds_limit(&finished) {
         if !truncate_diff_patches_to_fit(&mut finished) {
-            return protocol::jsonrpc_result(
-                id,
-                protocol::tool_error_result(
-                    "LBR-AGENT-028",
-                    "MCP tool result exceeds 256 KiB",
-                    false,
-                ),
-            );
+            return wrap_tool_error(protocol::tool_error_result(
+                "LBR-AGENT-028",
+                "MCP tool result exceeds 256 KiB",
+                false,
+            ));
         }
         truncated = true;
     }
@@ -98,25 +98,19 @@ where
             .get_mut("result")
             .and_then(|r| r.get_mut("structuredContent"))
         else {
-            return protocol::jsonrpc_result(
-                id,
-                protocol::tool_error_result(
-                    "LBR-AGENT-034",
-                    "tool result is missing structuredContent; the original result was discarded",
-                    false,
-                ),
-            );
+            return wrap_tool_error(protocol::tool_error_result(
+                "LBR-AGENT-034",
+                "tool result is missing structuredContent; the original result was discarded",
+                false,
+            ));
         };
         finalize(outcome, structured);
         let Ok(text) = serde_json::to_string(structured) else {
-            return protocol::jsonrpc_result(
-                id,
-                protocol::tool_error_result(
-                    "LBR-AGENT-034",
-                    "tool result could not be serialized after finalize; the original result was discarded",
-                    false,
-                ),
-            );
+            return wrap_tool_error(protocol::tool_error_result(
+                "LBR-AGENT-034",
+                "tool result could not be serialized after finalize; the original result was discarded",
+                false,
+            ));
         };
         if let Some(result_obj) = finished.get_mut("result").and_then(Value::as_object_mut) {
             result_obj.insert(
@@ -125,14 +119,11 @@ where
             );
         }
         if response_exceeds_limit(&finished) {
-            return protocol::jsonrpc_result(
-                id,
-                protocol::tool_error_result(
-                    "LBR-AGENT-028",
-                    "MCP tool result exceeds 256 KiB",
-                    false,
-                ),
-            );
+            return wrap_tool_error(protocol::tool_error_result(
+                "LBR-AGENT-028",
+                "MCP tool result exceeds 256 KiB",
+                false,
+            ));
         }
     }
     finished

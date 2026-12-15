@@ -109,6 +109,10 @@ fn algorithm_selectors_execute_real_backends_and_obey_precedence() {
     fs::write(repo.join("code.c"), old).expect("write algorithm base");
     fixture.commit_all(&repo, "algorithm base");
     fs::write(repo.join("code.c"), new).expect("reorder functions");
+    // Disable Git 2.11+'s default `diff.indentHeuristic=true` (enabled by
+    // GIC-02) for this backend-anchor comparison so raw Myers and Patience
+    // anchor placement differences are isolated from indent compaction.
+    fixture.success(&repo, &["config", "set", "diff.indentHeuristic", "false"]);
 
     let default = stdout(&fixture.success(&repo, &["diff", "--", "code.c"]));
     let myers = stdout(&fixture.success(&repo, &["diff", "--algorithm=myers", "--", "code.c"]));
@@ -347,8 +351,18 @@ fn raw_records_cover_add_delete_modify_rename_and_nul_mode() {
     assert!(raw.lines().all(|line| line.starts_with(':')), "{raw}");
 
     let compact = stdout(&fixture.success(&repo, &["diff", "--cached", "--compact-summary"]));
-    assert!(compact.contains("added.txt (new) |"), "{compact}");
-    assert!(compact.contains("deleted.txt (gone) |"), "{compact}");
+    assert!(
+        compact
+            .lines()
+            .any(|line| line.starts_with(" added.txt (new) ") && line.contains("| 1 +")),
+        "{compact}"
+    );
+    assert!(
+        compact
+            .lines()
+            .any(|line| line.starts_with(" deleted.txt (gone) ") && line.contains("| 1 -")),
+        "{compact}"
+    );
 
     let nul = fixture.success(&repo, &["diff", "--cached", "--raw", "-z"]);
     assert!(!nul.stdout.ends_with(b"\n"), "NUL output gained a newline");
