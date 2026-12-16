@@ -8271,6 +8271,7 @@ async fn parse_async_scoped_inner(
             }
             Ok(())
         };
+        let raw_command_future = Box::pin(raw_command_future);
         let raw_command_future = async move {
             match eol_config {
                 Some(config) => {
