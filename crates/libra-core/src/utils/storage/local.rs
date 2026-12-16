@@ -2699,12 +2699,28 @@ impl Storage for LocalStorage {
             }
             let path = self_clone.get_obj_path(&hash);
 
+            let header = format!("{} {}\0", obj_type, data.len());
+            let full_content = [header.as_bytes(), data.as_slice()].concat();
+
             // Loose objects are content-addressed and immutable. If the object
-            // already exists, leave it untouched: Git's hash-object/add path
-            // treats this as success, and read-only 0444 objects must not be
-            // replaced (which Windows rejects even for identical bytes).
-            match std::fs::symlink_metadata(&path) {
-                Ok(metadata) if metadata.is_file() => {}
+            // already exists with matching content, leave it untouched: Git's
+            // hash-object/add path treats this as success, and read-only 0444
+            // objects must not be replaced (which Windows rejects even for
+            // identical bytes). Corrupt or mismatched files (e.g. during
+            // `TieredStorage::heal`) must still be replaced atomically.
+            let already_valid = match std::fs::symlink_metadata(&path) {
+                Ok(metadata) if metadata.is_file() => std::fs::File::open(&path)
+                    .ok()
+                    .and_then(|file| {
+                        let mut decoder = flate2::read::ZlibDecoder::new(io::BufReader::new(file));
+                        let mut existing = Vec::with_capacity(full_content.len());
+                        let limit = (full_content.len() as u64).saturating_add(1);
+                        io::Read::take(&mut decoder, limit)
+                            .read_to_end(&mut existing)
+                            .ok()
+                            .map(|_| existing == full_content)
+                    })
+                    .unwrap_or(false),
                 Ok(_) => {
                     return Err(GitError::IOError(std::io::Error::new(
                         std::io::ErrorKind::AlreadyExists,
@@ -2714,22 +2730,27 @@ impl Storage for LocalStorage {
                         ),
                     )));
                 }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    let header = format!("{} {}\0", obj_type, data.len());
-                    let full_content = [header.as_bytes().to_vec(), data].concat();
-
-                    // Atomic loose-object write (lore.md §7.7): a crash mid-write must
-                    // never leave a half-written object at the final path (which fsck /
-                    // reconcile would then read as corrupt). fsync only when
-                    // `--sync-data` is requested (§0.5) — the default keeps object writes
-                    // fast while still crash-atomic.
-                    crate::utils::atomic_write::write_atomic(
-                        &path,
-                        &Self::compress_zlib(&full_content)?,
-                        crate::utils::atomic_write::sync_data_enabled(),
-                    )?;
-                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
                 Err(error) => return Err(GitError::IOError(error)),
+            };
+            if !already_valid {
+                #[cfg(windows)]
+                if std::fs::symlink_metadata(&path)
+                    .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().readonly())
+                {
+                    crate::utils::windows_fs::clear_path_readonly(&path)?;
+                }
+
+                // Atomic loose-object write (lore.md §7.7): a crash mid-write must
+                // never leave a half-written object at the final path (which fsck /
+                // reconcile would then read as corrupt). fsync only when
+                // `--sync-data` is requested (§0.5) — the default keeps object writes
+                // fast while still crash-atomic.
+                crate::utils::atomic_write::write_atomic(
+                    &path,
+                    &Self::compress_zlib(&full_content)?,
+                    crate::utils::atomic_write::sync_data_enabled(),
+                )?;
             }
             path.to_str().map(str::to_owned).ok_or_else(|| {
                 GitError::InvalidArgument(format!(
