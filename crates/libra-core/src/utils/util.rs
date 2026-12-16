@@ -7107,7 +7107,8 @@ pub fn check_gitignore_with_layers_as_dir(
     layers: &crate::internal::layer::ExclusionSnapshot,
     is_dir: bool,
 ) -> bool {
-    let Some((workdir_cmp, target_cmp, _)) = normalized_ignore_paths(work_dir, target_file) else {
+    let Some((workdir_cmp, target_cmp, ancestors)) = normalized_ignore_paths(work_dir, target_file)
+    else {
         return false;
     };
 
@@ -7137,16 +7138,34 @@ pub fn check_gitignore_with_layers_as_dir(
         return true;
     }
 
-    let matchers: Vec<Arc<Gitignore>> = ignore_sources_for_target(work_dir, target_file)
-        .into_iter()
-        .map(|source| {
-            source
-                .preloaded
-                .unwrap_or_else(|| cached_ignore_file(&source.path, &source.base))
-        })
-        .collect();
-    ignore_verdict_across_matchers_as_dir(&matchers, &workdir_cmp, &target_cmp, is_dir)
-        .unwrap_or(false)
+    // Resolve sources lazily in precedence order so a high-precedence match
+    // never opens lower-precedence ignore files (which may block or fail).
+    let mut sources = ignore_sources_for_target(work_dir, target_file);
+    // Git cannot re-include a path beneath an excluded parent directory, so
+    // strict ancestors are judged top-down before the leaf. A source rooted at
+    // or below an ancestor cannot decide that ancestor or any parent of it.
+    for ancestor in &ancestors {
+        for source in &mut sources {
+            if !source.base_is_strict_ancestor_of(ancestor) {
+                continue;
+            }
+            match source.matcher().matched(ancestor, true) {
+                Match::Ignore(_) => return true,
+                // The highest-precedence source that matches this ancestor
+                // decides it; a whitelist clears this level.
+                Match::Whitelist(_) => break,
+                Match::None => {}
+            }
+        }
+    }
+    for source in &mut sources {
+        match source.matcher().matched(&target_cmp, is_dir) {
+            Match::Ignore(_) => return true,
+            Match::Whitelist(_) => return false,
+            Match::None => {}
+        }
+    }
+    false
 }
 
 /// The deciding ignore pattern for a path, produced by
@@ -7175,7 +7194,7 @@ pub struct IgnoreMatchInfo {
 /// [`check_gitignore`] exactly (nearest per-directory ignore source first, last
 /// matching pattern within a file wins), so the two never disagree on the verdict.
 pub fn check_gitignore_match(work_dir: &Path, target_file: &Path) -> Option<IgnoreMatchInfo> {
-    let (workdir_cmp, target_cmp, _) = normalized_ignore_paths(work_dir, target_file)?;
+    let (workdir_cmp, target_cmp, ancestors) = normalized_ignore_paths(work_dir, target_file)?;
 
     if path_has_git_dir_component(&workdir_cmp, &target_cmp) {
         return Some(IgnoreMatchInfo {
@@ -7186,28 +7205,67 @@ pub fn check_gitignore_match(work_dir: &Path, target_file: &Path) -> Option<Igno
         });
     }
 
-    let matchers: Vec<Arc<Gitignore>> = ignore_sources_for_target(work_dir, target_file)
-        .into_iter()
-        .map(|source| {
-            source
-                .preloaded
-                .unwrap_or_else(|| cached_ignore_file(&source.path, &source.base))
-        })
-        .collect();
-    ignore_match_info_across_matchers_as_dir(
-        &matchers,
-        &workdir_cmp,
-        &target_cmp,
-        target_file.is_dir(),
-    )
+    let mut sources = ignore_sources_for_target(work_dir, target_file);
+    for ancestor in &ancestors {
+        for source in &mut sources {
+            if !source.base_is_strict_ancestor_of(ancestor) {
+                continue;
+            }
+            match source.matcher().matched(ancestor, true) {
+                matched @ Match::Ignore(_) => return glob_match_info(matched),
+                // The highest-precedence source that matches this ancestor
+                // decides it; a whitelist clears this level.
+                Match::Whitelist(_) => break,
+                Match::None => {}
+            }
+        }
+    }
+    let is_dir = target_file.is_dir();
+    for source in &mut sources {
+        if let Some(info) = glob_match_info(source.matcher().matched(&target_cmp, is_dir)) {
+            return Some(info);
+        }
+    }
+    None
 }
 
 struct IgnoreSource {
     path: PathBuf,
     base: PathBuf,
+    /// Comparison-normalized `base`, computed once per source. A source can
+    /// only decide strict descendants of its base.
+    normalized_base: PathBuf,
     /// When set, the matcher was loaded via fd/beneath and must not be
     /// re-read through a pathname (which could follow a swap).
     preloaded: Option<Arc<Gitignore>>,
+}
+
+impl IgnoreSource {
+    fn new(path: PathBuf, base: PathBuf, preloaded: Option<Arc<Gitignore>>) -> Self {
+        let normalized_base = normalize_path_for_comparison(&base);
+        Self {
+            path,
+            base,
+            normalized_base,
+            preloaded,
+        }
+    }
+
+    /// Load this source's matcher on first use. Preloaded matchers came from
+    /// fd/beneath and must never be re-read through a pathname.
+    fn matcher(&mut self) -> &Gitignore {
+        let matcher = self
+            .preloaded
+            .get_or_insert_with(|| cached_ignore_file(&self.path, &self.base));
+        Arc::as_ref(matcher)
+    }
+
+    /// A per-directory ignore file applies to descendants of its directory,
+    /// never to that directory itself or any ancestor of it.
+    fn base_is_strict_ancestor_of(&self, ancestor: &Path) -> bool {
+        ancestor != self.normalized_base.as_path()
+            && ancestor.starts_with(self.normalized_base.as_path())
+    }
 }
 
 fn ignore_sources_for_target(work_dir: &Path, target_file: &Path) -> Vec<IgnoreSource> {
@@ -7372,11 +7430,11 @@ fn push_ignore_source_beneath(
     let epoch = ignore_walk_op_epoch();
     if let Some(cached) = lookup_walk_ignore_matcher(epoch, &path) {
         if let Some(matcher) = cached {
-            sources.push(IgnoreSource {
+            sources.push(IgnoreSource::new(
                 path,
-                base: dir_abs.to_path_buf(),
-                preloaded: Some(matcher),
-            });
+                dir_abs.to_path_buf(),
+                Some(matcher),
+            ));
         }
         return;
     }
@@ -7388,11 +7446,11 @@ fn push_ignore_source_beneath(
         Ok(bytes) => {
             let matcher = cached_ignore_file_from_bytes(&path, dir_abs, &bytes);
             store_walk_ignore_matcher(epoch, path.clone(), Some(Arc::clone(&matcher)));
-            sources.push(IgnoreSource {
+            sources.push(IgnoreSource::new(
                 path,
-                base: dir_abs.to_path_buf(),
-                preloaded: Some(matcher),
-            });
+                dir_abs.to_path_buf(),
+                Some(matcher),
+            ));
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             store_walk_ignore_matcher(epoch, path, None);
@@ -7405,11 +7463,7 @@ fn push_ignore_source_beneath(
 
 fn push_ignore_source(sources: &mut Vec<IgnoreSource>, path: PathBuf, base: PathBuf) {
     if path.exists() {
-        sources.push(IgnoreSource {
-            path,
-            base,
-            preloaded: None,
-        });
+        sources.push(IgnoreSource::new(path, base, None));
     }
 }
 
@@ -7498,55 +7552,6 @@ fn ignore_verdict_across_matchers_as_dir(
         many => {
             let refs: Vec<&Gitignore> = many.iter().map(Arc::as_ref).collect();
             ignore_verdict_for_matchers_as_dir(&refs, work_dir, target_file, is_dir)
-        }
-    }
-}
-
-fn ignore_match_info_as_dir(
-    ignore: &Gitignore,
-    work_dir: &Path,
-    target_file: &Path,
-    is_dir: bool,
-) -> Option<IgnoreMatchInfo> {
-    ignore_match_info_for_matchers_as_dir(&[ignore], work_dir, target_file, is_dir)
-}
-
-fn ignore_match_info_for_matchers_as_dir(
-    matchers: &[&Gitignore],
-    work_dir: &Path,
-    target_file: &Path,
-    is_dir: bool,
-) -> Option<IgnoreMatchInfo> {
-    let (_, target_file, ancestors) = normalized_ignore_paths(work_dir, target_file)?;
-    for ancestor in &ancestors {
-        for ignore in matchers {
-            match ignore.matched(ancestor, true) {
-                matched @ Match::Ignore(_) => return glob_match_info(matched),
-                Match::Whitelist(_) => break,
-                Match::None => {}
-            }
-        }
-    }
-    for ignore in matchers {
-        if let Some(info) = glob_match_info(ignore.matched(&target_file, is_dir)) {
-            return Some(info);
-        }
-    }
-    None
-}
-
-fn ignore_match_info_across_matchers_as_dir(
-    matchers: &[Arc<Gitignore>],
-    work_dir: &Path,
-    target_file: &Path,
-    is_dir: bool,
-) -> Option<IgnoreMatchInfo> {
-    match matchers {
-        [] => None,
-        [only] => ignore_match_info_as_dir(only, work_dir, target_file, is_dir),
-        many => {
-            let refs: Vec<&Gitignore> = many.iter().map(Arc::as_ref).collect();
-            ignore_match_info_for_matchers_as_dir(&refs, work_dir, target_file, is_dir)
         }
     }
 }
@@ -8693,13 +8698,71 @@ mod test {
     fn parent_directory_ignore_dominates_deeper_negation() {
         let temp = tempdir().unwrap();
         let workdir = temp.path().to_path_buf();
-        fs::write(workdir.join(LIBRAIGNORE_FILE), "build/\n!build/keep.txt\n").unwrap();
+        let root_ignore = workdir.join(LIBRAIGNORE_FILE);
+        fs::write(&root_ignore, "build/\n!build/keep.txt\n").unwrap();
+        let build = workdir.join("build");
+        fs::create_dir_all(&build).unwrap();
+        fs::write(build.join(LIBRAIGNORE_FILE), "!keep.txt\n").unwrap();
+        fs::write(build.join(GITIGNORE_FILE), "!keep.txt\n").unwrap();
 
-        let keep = workdir.join("build").join("keep.txt");
+        let keep = build.join("keep.txt");
         assert!(check_gitignore(&workdir, &keep));
         let info = check_gitignore_match(&workdir, &keep).expect("parent ignore should decide");
         assert!(info.ignored);
         assert_eq!(info.pattern, "build/");
+        assert_eq!(info.source.as_deref(), Some(root_ignore.as_path()));
+    }
+
+    #[tokio::test]
+    async fn lower_precedence_excludes_file_is_not_loaded_after_gitignore_decides() {
+        use std::sync::Arc;
+
+        use crate::internal::config::{CliConfigOverrides, with_cli_config_overrides};
+
+        let temp = tempdir().unwrap();
+        let workdir = temp.path().to_path_buf();
+        let gitignore = workdir.join(GITIGNORE_FILE);
+        fs::write(&gitignore, "ordinary.txt\n").unwrap();
+        // Invalid UTF-8 in an existing file fails deterministically when the
+        // lower-precedence ignore source is actually loaded on any platform.
+        let blocked_excludes = workdir.join("blocked-excludes");
+        fs::write(&blocked_excludes, [0xff, b'\n']).unwrap();
+
+        let overrides = Arc::new(
+            CliConfigOverrides::parse_all(["core.excludesFile=blocked-excludes"])
+                .expect("parse excludesFile override"),
+        );
+        with_cli_config_overrides(overrides, async {
+            assert_eq!(
+                optional_cascaded_config_path(CORE_EXCLUDES_FILE_KEY, &workdir),
+                Some(blocked_excludes.clone()),
+                "the lower-precedence configured source must be present to test laziness"
+            );
+            let _walk = begin_secure_ignore_walk();
+            let target = workdir.join("ordinary.txt");
+
+            assert!(check_gitignore_with_layers_as_dir(
+                &workdir,
+                &target,
+                &crate::internal::layer::ExclusionSnapshot::default(),
+                false,
+            ));
+            assert!(
+                !ignore_read_failed(),
+                "higher-precedence .gitignore must not eagerly load core.excludesFile"
+            );
+
+            let info = check_gitignore_match(&workdir, &target)
+                .expect("higher-precedence .gitignore should decide the target");
+            assert!(info.ignored);
+            assert_eq!(info.source.as_deref(), Some(gitignore.as_path()));
+            assert_eq!(info.pattern, "ordinary.txt");
+            assert!(
+                !ignore_read_failed(),
+                "check_gitignore_match must not eagerly load core.excludesFile"
+            );
+        })
+        .await;
     }
 
     #[test]
