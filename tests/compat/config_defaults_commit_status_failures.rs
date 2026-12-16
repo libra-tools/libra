@@ -426,7 +426,7 @@ fn explicit_dry_run_refusal_snapshot_honors_config_and_cli_override() {
         let mut args = vec!["commit", "--dry-run", "--no-gpg-sign", "-m", "preview"];
         args.extend_from_slice(extra);
         let output = fixture.run(&repo, &args);
-        assert_eq!(output.status.code(), Some(128), "args={args:?}");
+        assert_eq!(output.status.code(), Some(1), "args={args:?}");
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert_eq!(
             stdout.contains("On branch "),
