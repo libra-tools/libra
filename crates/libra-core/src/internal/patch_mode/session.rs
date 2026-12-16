@@ -1124,7 +1124,12 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(files[0].hunks[0].use_decision, HunkUse::Use);
+        assert_eq!(
+            files[0].hunks[0].use_decision,
+            HunkUse::Use,
+            "session output: {}",
+            String::from_utf8_lossy(&output)
+        );
 
         let mut gone = dummy_file("gone.txt", 1);
         gone.deleted = true;

@@ -400,11 +400,15 @@ const MAX_REPLACE_LOOSE_REF_BYTES: usize = 4096;
 /// symlinked parent directories (`refs`, `refs/replace`, or custom
 /// `GIT_REPLACE_REF_BASE` segments) fail closed and subsequent leaf reads,
 /// atomic writes, staging, publication, unlinks, and listings never
-/// re-traverse pathnames. On non-Unix platforms without directory-FD pinning,
-/// [`PinnedReplaceDir::open`] fails closed with [`std::io::ErrorKind::Unsupported`].
+/// re-traverse pathnames. On Windows the same invariants are enforced with
+/// handle-pinned `NtCreateFile` operations from `utils::windows_fs`; other
+/// platforms without handle-pinned directory operations fail closed with
+/// [`std::io::ErrorKind::Unsupported`].
 pub(crate) struct PinnedReplaceDir {
     #[cfg(unix)]
     dir_fd: std::os::fd::OwnedFd,
+    #[cfg(windows)]
+    dir: std::fs::File,
 }
 
 fn validate_single_leaf_name(leaf: &str, label: &str) -> std::io::Result<()> {
@@ -421,6 +425,23 @@ fn validate_single_leaf_name(leaf: &str, label: &str) -> std::io::Result<()> {
         ));
     }
     Ok(())
+}
+
+#[cfg(windows)]
+fn map_windows_replace_segment_error(segment: &str, error: std::io::Error) -> std::io::Error {
+    if matches!(
+        error.kind(),
+        std::io::ErrorKind::InvalidData | std::io::ErrorKind::NotADirectory
+    ) {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "refusing to traverse symlinked or non-directory replace ref path segment '{segment}'"
+            ),
+        )
+    } else {
+        error
+    }
 }
 
 #[cfg(unix)]
@@ -572,21 +593,66 @@ impl PinnedReplaceDir {
             Ok(Some(Self { dir_fd: cur_fd }))
         }
 
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            use std::ffi::OsStr;
+
+            let mut current = match libra_core::utils::beneath::open_root(storage_dir) {
+                Ok(root) => root,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    if !create {
+                        return Ok(None);
+                    }
+                    return Err(error);
+                }
+                Err(error) => return Err(error),
+            };
+            for segment in base.split('/') {
+                validate_single_leaf_name(segment, "replace base segment")?;
+                let name = OsStr::new(segment);
+                match libra_core::utils::windows_fs::open_mutable_at(&current, name) {
+                    Ok(next) => current = next,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        if !create {
+                            return Ok(None);
+                        }
+                        // Keep the created handle pinned while reopening it with
+                        // write sharing: handle-relative child renames/unlinks
+                        // fail with ERROR_SHARING_VIOLATION while the parent
+                        // directory handle was opened read-only-sharing.
+                        let created =
+                            libra_core::utils::windows_fs::ensure_directory_at(&current, name)
+                                .map_err(|error| {
+                                    map_windows_replace_segment_error(segment, error)
+                                })?;
+                        let mutable =
+                            libra_core::utils::windows_fs::open_mutable_at(&current, name)
+                                .map_err(|error| {
+                                    map_windows_replace_segment_error(segment, error)
+                                })?;
+                        drop(created);
+                        current = mutable;
+                    }
+                    Err(error) => {
+                        return Err(map_windows_replace_segment_error(segment, error));
+                    }
+                }
+            }
+            Ok(Some(Self { dir: current }))
+        }
+
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = (storage_dir, base, create);
-            Err(std::io::Error::new(
-                std::io::ErrorKind::Unsupported,
-                "race-resistant pinned replace-ref directory operations require Unix openat/O_NOFOLLOW support",
-            ))
+            Self::unsupported_platform()
         }
     }
 
-    #[cfg(not(unix))]
-    fn unsupported_non_unix<T>() -> std::io::Result<T> {
+    #[cfg(not(any(unix, windows)))]
+    fn unsupported_platform<T>() -> std::io::Result<T> {
         Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
-            "race-resistant pinned replace-ref directory operations require Unix openat/O_NOFOLLOW support",
+            "race-resistant pinned replace-ref directory operations require Unix openat/O_NOFOLLOW or Windows handle-relative operations",
         ))
     }
 
@@ -630,8 +696,38 @@ impl PinnedReplaceDir {
             unsafe { std::fs::File::from_raw_fd(fd) }
         };
 
-        #[cfg(not(unix))]
-        let file: std::fs::File = Self::unsupported_non_unix()?;
+        #[cfg(windows)]
+        let file: std::fs::File = {
+            use std::ffi::OsStr;
+
+            let name = OsStr::new(leaf);
+            match libra_core::utils::windows_fs::open_at(&self.dir, name, false) {
+                Ok(file) => file,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(error) => {
+                    if let Ok(entry) =
+                        libra_core::utils::windows_fs::inspect_entry_at(&self.dir, name)
+                    {
+                        if entry.reparse_point {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidInput,
+                                format!("refusing to follow symlink replace ref '{leaf}'"),
+                            ));
+                        }
+                        if entry.directory {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidInput,
+                                format!("replace ref '{leaf}' is not a regular file"),
+                            ));
+                        }
+                    }
+                    return Err(error);
+                }
+            }
+        };
+
+        #[cfg(not(any(unix, windows)))]
+        let file: std::fs::File = Self::unsupported_platform()?;
 
         let meta = file.metadata()?;
         if !meta.file_type().is_file() {
@@ -718,10 +814,26 @@ impl PinnedReplaceDir {
             Ok(())
         }
 
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            use std::ffi::OsStr;
+
+            let mut file = libra_core::utils::windows_fs::create_new_file_at(
+                &self.dir,
+                OsStr::new(stage_name),
+            )?;
+            let result = file.write_all(bytes).and_then(|()| file.sync_all());
+            drop(file);
+            if result.is_err() {
+                let _ = self.unlink_leaf(stage_name);
+            }
+            result
+        }
+
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = bytes;
-            Self::unsupported_non_unix()
+            Self::unsupported_platform()
         }
     }
 
@@ -792,8 +904,47 @@ impl PinnedReplaceDir {
             Ok(())
         }
 
-        #[cfg(not(unix))]
-        Self::unsupported_non_unix()
+        #[cfg(windows)]
+        {
+            use std::ffi::OsStr;
+
+            let stage = OsStr::new(stage_name);
+            let target = OsStr::new(target_leaf);
+            let stage_entry = libra_core::utils::windows_fs::inspect_entry_at(&self.dir, stage)?;
+            if stage_entry.directory || stage_entry.reparse_point {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("refusing to publish non-regular staged replace ref '{stage_name}'"),
+                ));
+            }
+            match libra_core::utils::windows_fs::inspect_entry_at(&self.dir, target) {
+                Ok(entry) if entry.reparse_point => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("refusing to replace symlink replace ref '{target_leaf}'"),
+                    ));
+                }
+                Ok(entry) if entry.directory => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("replace ref '{target_leaf}' is not a regular file"),
+                    ));
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+            libra_core::utils::windows_fs::rename_file_at_replacing(
+                &self.dir,
+                stage,
+                stage_entry.identity,
+                &self.dir,
+                target,
+            )
+        }
+
+        #[cfg(not(any(unix, windows)))]
+        Self::unsupported_platform()
     }
 
     pub(crate) fn probe_writable(&self, probe_name: &str) -> std::io::Result<()> {
@@ -830,31 +981,41 @@ impl PinnedReplaceDir {
             Ok(())
         }
 
-        #[cfg(not(unix))]
-        Self::unsupported_non_unix()
+        #[cfg(windows)]
+        {
+            use std::ffi::OsStr;
+
+            let name = OsStr::new(probe_name);
+            let file = libra_core::utils::windows_fs::create_new_file_at(&self.dir, name)?;
+            drop(file);
+            match libra_core::utils::windows_fs::inspect_entry_at(&self.dir, name) {
+                Ok(entry) => libra_core::utils::windows_fs::remove_entry_at(
+                    &self.dir,
+                    name,
+                    entry.identity,
+                    false,
+                ),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(error),
+            }
+        }
+
+        #[cfg(not(any(unix, windows)))]
+        Self::unsupported_platform()
     }
 
     pub(crate) fn write_leaf_atomic(&self, leaf: &str, bytes: &[u8]) -> std::io::Result<()> {
         validate_single_leaf_name(leaf, "replace ref")?;
 
-        #[cfg(unix)]
-        {
-            let pid = std::process::id();
-            let seq = REPLACE_STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
-            let tmp_name = format!(".replace-tmp.{pid}.{seq}");
-            self.create_stage_leaf(&tmp_name, bytes)?;
-            if let Err(err) = self.publish_stage_leaf(&tmp_name, leaf) {
-                let _ = self.unlink_leaf(&tmp_name);
-                return Err(err);
-            }
-            Ok(())
+        let pid = std::process::id();
+        let seq = REPLACE_STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_name = format!(".replace-tmp.{pid}.{seq}");
+        self.create_stage_leaf(&tmp_name, bytes)?;
+        if let Err(err) = self.publish_stage_leaf(&tmp_name, leaf) {
+            let _ = self.unlink_leaf(&tmp_name);
+            return Err(err);
         }
-
-        #[cfg(not(unix))]
-        {
-            let _ = bytes;
-            Self::unsupported_non_unix()
-        }
+        Ok(())
     }
 
     pub(crate) fn unlink_leaf(&self, leaf: &str) -> std::io::Result<bool> {
@@ -904,8 +1065,36 @@ impl PinnedReplaceDir {
             Ok(true)
         }
 
-        #[cfg(not(unix))]
-        Self::unsupported_non_unix()
+        #[cfg(windows)]
+        {
+            use std::ffi::OsStr;
+
+            let name = OsStr::new(leaf);
+            let entry = match libra_core::utils::windows_fs::inspect_entry_at(&self.dir, name) {
+                Ok(entry) => entry,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+                Err(error) => return Err(error),
+            };
+            if entry.directory || entry.reparse_point {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("refusing to unlink non-regular replace ref '{leaf}'"),
+                ));
+            }
+            match libra_core::utils::windows_fs::remove_entry_at(
+                &self.dir,
+                name,
+                entry.identity,
+                false,
+            ) {
+                Ok(()) => Ok(true),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                Err(error) => Err(error),
+            }
+        }
+
+        #[cfg(not(any(unix, windows)))]
+        Self::unsupported_platform()
     }
 
     /// Snapshot all valid `<oid> -> <target_oid>` entries from this pinned
@@ -956,8 +1145,21 @@ impl PinnedReplaceDir {
             }
         }
 
-        #[cfg(not(unix))]
-        return Self::unsupported_non_unix();
+        #[cfg(windows)]
+        {
+            let entries =
+                libra_core::utils::windows_fs::read_directory_names_bounded(&self.dir, 1_000_000)?;
+            for name in entries {
+                if let Some(text) = name.to_str()
+                    && parse_repo_oid(text).is_ok()
+                {
+                    names.push(text.to_string());
+                }
+            }
+        }
+
+        #[cfg(not(any(unix, windows)))]
+        return Self::unsupported_platform();
 
         names.sort();
         let mut out = Vec::with_capacity(names.len());
@@ -984,8 +1186,9 @@ pub(crate) fn is_replace_namespace_base(sanitized_base: &str) -> bool {
 
 /// Discover all loose replace directories under `<storage_dir>/refs/` matching
 /// `refs/replace*` (including nested subdirectories, bounded in depth and count)
-/// plus the active validated `GIT_REPLACE_REF_BASE`, strictly using
-/// `openat(..., O_DIRECTORY | O_NOFOLLOW)` so symlinks are never traversed.
+/// plus the active validated `GIT_REPLACE_REF_BASE`, using pinned no-follow
+/// directory handles (`openat` on Unix, `NtCreateFile` on Windows) so symlinks
+/// and junctions are never traversed.
 pub(crate) fn list_loose_replace_namespaces_no_follow(
     storage_dir: &Path,
 ) -> std::io::Result<Vec<String>> {
@@ -1107,7 +1310,93 @@ pub(crate) fn list_loose_replace_namespaces_no_follow(
         }
     }
 
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use std::ffi::OsStr;
+
+        fn read_dir_names(dir: &std::fs::File) -> Option<Vec<String>> {
+            let entries =
+                libra_core::utils::windows_fs::read_directory_names_bounded(dir, 65_536).ok()?;
+            let mut names = Vec::new();
+            for entry in entries {
+                if let Some(name) = entry.to_str()
+                    && name != "."
+                    && name != ".."
+                    && !name.starts_with('.')
+                {
+                    names.push(name.to_string());
+                }
+            }
+            names.sort();
+            Some(names)
+        }
+
+        if let Ok(root) = libra_core::utils::beneath::open_root(storage_dir)
+            && let Ok(refs) =
+                libra_core::utils::windows_fs::open_at(&root, OsStr::new("refs"), true)
+            && let Some(top_names) = read_dir_names(&refs)
+        {
+            let mut stack: Vec<(std::fs::File, String, usize)> = Vec::new();
+            for name in top_names {
+                if !name.starts_with("replace")
+                    || validate_single_leaf_name(&name, "replace namespace").is_err()
+                {
+                    continue;
+                }
+                let base = format!("refs/{name}");
+                if libra_core::internal::replace::sanitize_replace_ref_base(&base).is_err() {
+                    continue;
+                }
+                if let Ok(sub) =
+                    libra_core::utils::windows_fs::open_at(&refs, OsStr::new(&name), true)
+                {
+                    if seen.insert(base.clone()) {
+                        namespaces.push(base.clone());
+                    }
+                    if namespaces.len() >= MAX_REPLACE_NAMESPACE_DIRS {
+                        break;
+                    }
+                    stack.push((sub, base, 1));
+                }
+            }
+
+            while let Some((dir, prefix, depth)) = stack.pop() {
+                if depth >= MAX_REPLACE_NAMESPACE_DEPTH
+                    || namespaces.len() >= MAX_REPLACE_NAMESPACE_DIRS
+                {
+                    continue;
+                }
+                let Some(children) = read_dir_names(&dir) else {
+                    continue;
+                };
+                for child in children {
+                    if validate_single_leaf_name(&child, "replace namespace").is_err()
+                        || parse_repo_oid(&child).is_ok()
+                    {
+                        continue;
+                    }
+                    let next_base = format!("{prefix}/{child}");
+                    if libra_core::internal::replace::sanitize_replace_ref_base(&next_base).is_err()
+                    {
+                        continue;
+                    }
+                    if let Ok(sub) =
+                        libra_core::utils::windows_fs::open_at(&dir, OsStr::new(&child), true)
+                    {
+                        if seen.insert(next_base.clone()) {
+                            namespaces.push(next_base.clone());
+                        }
+                        if namespaces.len() >= MAX_REPLACE_NAMESPACE_DIRS {
+                            break;
+                        }
+                        stack.push((sub, next_base, depth + 1));
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = storage_dir;
     }

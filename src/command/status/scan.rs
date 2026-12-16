@@ -179,12 +179,14 @@ pub(super) async fn collect_status_data_with_budget(
     // ADR-FM-05 (FM-04): mode-only worktree changes are reported only when
     // core.fileMode is enabled.
     let file_mode = crate::internal::config::core_file_mode().await?;
+    let symlinks_enabled = crate::internal::config::core_symlinks().await?;
     let worktree = status_untracked::collect_status_worktree_changes_with_snapshot_bounded(
         &index_snapshot,
         args.untracked_files.unwrap_or(UntrackedFiles::Normal),
         args.ignored,
         ignore_case,
         file_mode,
+        symlinks_enabled,
         budget,
     )
     .map_err(CliError::from)?;

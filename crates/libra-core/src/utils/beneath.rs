@@ -610,8 +610,10 @@ pub fn write_regular_file_atomic_beneath_from_reader(
 /// component.
 ///
 /// Missing parent directories are created strictly relative to `root`. An
-/// existing directory at the leaf fails closed. On non-Unix platforms this
-/// returns [`io::ErrorKind::Unsupported`].
+/// existing directory at the leaf fails closed. On Windows the target bytes
+/// are materialized as a regular file, matching Git's `core.symlinks=false`
+/// checkout representation; other non-Unix platforms return
+/// [`io::ErrorKind::Unsupported`].
 pub fn create_symlink_beneath(root: &fs::File, rel: &Path, target: &[u8]) -> io::Result<()> {
     let (parents, leaf) = split_beneath_components(rel)?;
     create_symlink_beneath_platform(root, &parents, &leaf, target)
@@ -1498,7 +1500,17 @@ fn write_regular_file_atomic_beneath_platform(
     write_regular_file_atomic_beneath_windows_with(root, parents, leaf, write_content)
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn create_symlink_beneath_platform(
+    root: &fs::File,
+    parents: &[std::ffi::OsString],
+    leaf: &std::ffi::OsStr,
+    target: &[u8],
+) -> io::Result<()> {
+    write_regular_file_atomic_beneath_windows(root, parents, leaf, target)
+}
+
+#[cfg(not(any(unix, windows)))]
 fn create_symlink_beneath_platform(
     root: &fs::File,
     parents: &[std::ffi::OsString],
@@ -4214,6 +4226,25 @@ mod tests {
         assert_eq!(
             fs::read(outside.path().join("victim.txt")).unwrap(),
             b"original\n"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn create_symlink_beneath_materializes_link_target_as_regular_file() {
+        let root_dir = tempfile::tempdir().expect("root");
+        let root = open_root(root_dir.path()).expect("open root");
+
+        create_symlink_beneath(&root, Path::new("dir/link.txt"), b"../target with space")
+            .expect("materialize link target");
+
+        let path = root_dir.path().join("dir/link.txt");
+        let metadata = fs::symlink_metadata(&path).expect("link metadata");
+        assert!(metadata.is_file());
+        assert!(!metadata.file_type().is_symlink());
+        assert_eq!(
+            fs::read(&path).expect("read target bytes"),
+            b"../target with space"
         );
     }
 

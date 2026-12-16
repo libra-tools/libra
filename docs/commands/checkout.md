@@ -46,9 +46,12 @@ Path restoration works with **or** without the `--` separator, like Git:
   exists — that is what the separator is for. The pathspecs after `--` use the same shared Git-style matcher as `libra restore`: plain prefixes, wildcard pathspecs, and `:(top)`/`:/`/`:(glob)`/`:(literal)`/`:(icase)`/`:(exclude)`/`:!`/`:^` magic are honored. Wildcard-looking pathspecs also match an exact path or directory prefix with the same literal text.
 
 When path restoration materializes a tracked symlink, Libra writes a real
-symlink on Unix using the stored link target bytes. Platforms without symlink
-support return an explicit unsupported-symlink diagnostic instead of silently
-writing a regular file that contains the target path.
+symlink on Unix using the stored link target bytes. When `core.symlinks=false`
+(the default on Windows), a Git `120000` entry is instead materialized as a
+regular file containing the raw link target bytes, matching Git's disabled
+symlink checkout representation. Replacing or removing a Windows directory
+symlink or NTFS junction unlinks the reparse point itself without touching its
+target.
 
 After a state-changing checkout, advisory `.libra/hooks/post-checkout` receives
 `<old-oid> <new-oid> <flag>`; the flag is `1` for branch/detached checkout and `0`

@@ -3217,32 +3217,22 @@ fn apply_eol_smudge(
     convert_lf_to_crlf(data)
 }
 
-fn shell_single_quote(value: &str) -> String {
-    let mut out = String::with_capacity(value.len() + 2);
-    out.push('\'');
-    for ch in value.chars() {
-        if ch == '\'' {
-            out.push_str("'\\''");
-        } else {
-            out.push(ch);
-        }
-    }
-    out.push('\'');
-    out
-}
-
 fn run_smudge_filter(command: &str, filter_path: &str, content: &[u8]) -> CliResult<Vec<u8>> {
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
 
-    let expanded = command.replace("%f", &shell_single_quote(filter_path));
     let fail = |detail: String| {
         CliError::fatal(format!("smudge filter '{command}' failed: {detail}"))
             .with_stable_code(StableErrorCode::IoWriteFailed)
             .with_exit_code(128)
     };
-    let mut child = Command::new("sh")
-        .arg("-c")
-        .arg(&expanded)
+    let expanded = libra_core::utils::shell_cmd::expand_shell_placeholder(
+        command,
+        "%f",
+        std::ffi::OsStr::new(filter_path),
+    )
+    .map_err(|e| fail(format!("could not prepare command: {e}")))?;
+    let mut child = libra_core::utils::shell_cmd::build_shell_script(&expanded)
+        .map_err(|e| fail(format!("could not prepare command: {e}")))?
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -3318,7 +3308,7 @@ fn run_smudge_filter(command: &str, filter_path: &str, content: &[u8]) -> CliRes
 }
 
 fn run_textconv_filter(command: &str, filter_path: &str, content: &[u8]) -> CliResult<Vec<u8>> {
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
 
     let fail = |detail: String| {
         CliError::fatal(format!("textconv filter '{command}' failed: {detail}"))
@@ -3339,13 +3329,12 @@ fn run_textconv_filter(command: &str, filter_path: &str, content: &[u8]) -> CliR
     let tmp_file_path = tmp_dir.path().join(safe_basename);
     std::fs::write(&tmp_file_path, content)
         .map_err(|e| fail(format!("could not write temp file: {e}")))?;
-    let tmp_path_str = tmp_file_path.to_string_lossy().into_owned();
-
-    let mut child = Command::new("sh")
-        .arg("-c")
-        .arg(format!("{command} \"$@\""))
-        .arg(command)
-        .arg(&tmp_path_str)
+    let mut process = libra_core::utils::shell_cmd::build_shell_command(
+        command,
+        &[tmp_file_path.as_os_str().to_os_string()],
+    )
+    .map_err(|e| fail(format!("could not prepare command: {e}")))?;
+    let mut child = process
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

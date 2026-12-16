@@ -110,7 +110,7 @@ Add a `Signed-off-by: <name> <email>` trailer (from the configured `user.name`/`
 
 ### `-e`, `--edit`
 
-Open an editor on the assembled commit message before committing. The editor is resolved from `core.editor`, then `$VISUAL`, then `$EDITOR`. In machine/JSON mode or without an interactive TTY, `-e` degrades to the assembled message without launching an editor (so it never blocks automation).
+Open an editor on the assembled commit message before committing. The editor is resolved from `$GIT_EDITOR`, then `core.editor`, then `$VISUAL`, then `$EDITOR`. In machine/JSON mode or without an interactive TTY, `-e` degrades to the assembled message without launching an editor (so it never blocks automation). When an editor is selected but fails to launch or exits non-zero, the cherry-pick aborts instead of silently committing the unedited message.
 
 ### `-m <n>`, `--mainline <n>`
 

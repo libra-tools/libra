@@ -425,6 +425,7 @@ fn cached_entry_modified(
     path: &str,
     abs: &Path,
     file_mode: bool,
+    symlinks_enabled: bool,
     conversion: &crate::command::status_io_worker::ConversionScan,
 ) -> io::Result<bool> {
     let stat = crate::command::status_io_worker::deadline_stat(abs).map_err(|_| {
@@ -435,8 +436,13 @@ fn cached_entry_modified(
     })??;
     let key = crate::utils::index_path::normalize(path);
     if index.get(key.as_ref(), 0).is_none_or(|entry| {
-        (entry.mode & 0o170000 == 0o120000) != stat.is_symlink
-            || stat.is_dir
+        let index_is_link = entry.mode & 0o170000 == 0o120000;
+        let type_changed = if index_is_link && !symlinks_enabled {
+            stat.is_symlink || stat.is_dir || !stat.is_file
+        } else {
+            index_is_link != stat.is_symlink || stat.is_dir
+        };
+        type_changed
             || (file_mode && stat.is_file && (entry.mode & 0o111 != 0) != (stat.mode & 0o111 != 0))
     }) {
         return Ok(true);
@@ -484,6 +490,7 @@ fn classify_manual_mark(
     workdir: &std::path::Path,
     stored: &str,
     file_mode: bool,
+    symlinks_enabled: bool,
     conversion: &crate::command::status_io_worker::ConversionScan,
 ) -> ManualMarkClass {
     use crate::internal::dirty;
@@ -508,7 +515,14 @@ fn classify_manual_mark(
         (true, true) => {
             // Content confirm (no stat shortcut: manual marks are few, and a
             // wrong stat shortcut here would silently drop a real edit).
-            match cached_entry_modified(index, path_str, &abs, file_mode, conversion) {
+            match cached_entry_modified(
+                index,
+                path_str,
+                &abs,
+                file_mode,
+                symlinks_enabled,
+                conversion,
+            ) {
                 Ok(false) => ManualMarkClass::Clean,
                 Ok(true) => ManualMarkClass::Dirty(dirty::KIND_MODIFIED),
                 // Readable metadata but an unreadable body: still "cannot
@@ -661,6 +675,7 @@ pub(super) async fn run_status_cache_mode(
             })
         })?;
     let file_mode = crate::internal::config::core_file_mode().await?;
+    let symlinks_enabled = crate::internal::config::core_symlinks().await?;
 
     // Build the raw sets from the cache (staged snapshot + unstaged rows +
     // classified manual marks), optionally re-verifying (--check-dirty).
@@ -752,6 +767,7 @@ pub(super) async fn run_status_cache_mode(
                             path_str,
                             &abs,
                             file_mode,
+                            symlinks_enabled,
                             &conversion,
                         ) {
                             Ok(modified) => modified,
@@ -813,7 +829,14 @@ pub(super) async fn run_status_cache_mode(
                     unstaged.modified.push(native);
                     continue;
                 }
-                match classify_manual_mark(&index, &workdir, &row.path, file_mode, &conversion) {
+                match classify_manual_mark(
+                    &index,
+                    &workdir,
+                    &row.path,
+                    file_mode,
+                    symlinks_enabled,
+                    &conversion,
+                ) {
                     ManualMarkClass::Dirty(dirty::KIND_NEW) => unstaged.new.push(native),
                     ManualMarkClass::Dirty(dirty::KIND_DELETED) => unstaged.deleted.push(native),
                     ManualMarkClass::Dirty(_) => unstaged.modified.push(native),

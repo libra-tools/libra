@@ -364,6 +364,7 @@ pub async fn execute_safe(args: CheckoutIndexArgs, output: &OutputConfig) -> Cli
         }
     }
     let cwd = util::cur_dir();
+    let symlinks_enabled = crate::internal::config::core_symlinks().await?;
 
     if !opts.all && !opts.stdin && opts.files.is_empty() {
         if output.is_json() {
@@ -437,6 +438,7 @@ pub async fn execute_safe(args: CheckoutIndexArgs, output: &OutputConfig) -> Cli
         &candidates,
         &storage,
         &workdir,
+        symlinks_enabled,
         CheckoutIo {
             suppress_stderr,
             stderr_writer: &mut stderr,
@@ -574,6 +576,7 @@ fn execute_checkout_plan<W: Write>(
     candidates: &[TargetCandidate],
     storage: &ClientStorage,
     workdir: &Path,
+    symlinks_enabled: bool,
     io: CheckoutIo<'_, W>,
 ) -> CliResult<CheckoutPlanOutcome> {
     let CheckoutIo {
@@ -723,6 +726,7 @@ fn execute_checkout_plan<W: Write>(
                     prefix_target.as_ref(),
                     &mut pinned_root,
                     umask,
+                    symlinks_enabled,
                     temp_stdout.as_deref_mut().map(|w| w as &mut dyn Write),
                     &mut checked_out,
                     &mut temp_entries,
@@ -756,6 +760,7 @@ fn execute_checkout_plan<W: Write>(
                     prefix_target.as_ref(),
                     &mut pinned_root,
                     umask,
+                    symlinks_enabled,
                     temp_stdout.as_deref_mut().map(|w| w as &mut dyn Write),
                     &mut checked_out,
                     &mut temp_entries,
@@ -790,6 +795,7 @@ fn checkout_single_entry(
     prefix_target: Option<&PrefixTarget>,
     pinned_root: &mut Option<fs::File>,
     umask: u32,
+    symlinks_enabled: bool,
     temp_stdout: Option<&mut dyn Write>,
     checked_out: &mut Vec<String>,
     temp_entries: &mut Vec<TempCheckoutRecord>,
@@ -829,6 +835,7 @@ fn checkout_single_entry(
         opts.no_create,
         storage,
         umask,
+        symlinks_enabled,
     )? {
         MaterializeOutcome::Written { refresh_stat } => {
             checked_out.push(display_path.to_string());
@@ -1555,6 +1562,7 @@ fn materialize_entry_beneath(
     no_create: bool,
     storage: &ClientStorage,
     umask: u32,
+    symlinks_enabled: bool,
 ) -> CliResult<MaterializeOutcome> {
     let kind = entry.mode & 0o170000;
     let is_gitlink = kind == 0o160000;
@@ -1637,12 +1645,40 @@ fn materialize_entry_beneath(
     if is_symlink {
         let target_bytes =
             load_blob_bytes(storage, &entry.hash, MAX_SYMLINK_TARGET_BYTES, &entry.name)?;
-        beneath::create_symlink_beneath(root_fd, rel, &target_bytes).map_err(|err| {
-            map_beneath_io_err(
-                &format!("failed to create symlink '{}': {err}", rel.display()),
-                &err,
+        if symlinks_enabled {
+            #[cfg(windows)]
+            {
+                return Err(CliError::fatal(format!(
+                    "symbolic links are unsupported on this platform for '{}'",
+                    rel.display()
+                ))
+                .with_stable_code(StableErrorCode::Unsupported));
+            }
+            #[cfg(not(windows))]
+            {
+                beneath::create_symlink_beneath(root_fd, rel, &target_bytes).map_err(|err| {
+                    map_beneath_io_err(
+                        &format!("failed to create symlink '{}': {err}", rel.display()),
+                        &err,
+                    )
+                })?;
+            }
+        } else {
+            let mut cursor = io::Cursor::new(target_bytes);
+            let unix_mode = 0o666 & !umask;
+            beneath::write_regular_file_atomic_beneath_from_reader(
+                root_fd,
+                rel,
+                &mut cursor,
+                Some(unix_mode),
             )
-        })?;
+            .map_err(|err| {
+                map_beneath_io_err(
+                    &format!("failed to write link target '{}': {err}", rel.display()),
+                    &err,
+                )
+            })?;
+        }
         return Ok(MaterializeOutcome::Written { refresh_stat: true });
     }
 
@@ -2071,6 +2107,7 @@ mod tests {
             None,
             &mut pinned_root,
             0o022,
+            false,
             Some(&mut writer),
             &mut checked_out,
             &mut temp_entries,

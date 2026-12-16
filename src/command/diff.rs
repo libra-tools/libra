@@ -7825,12 +7825,18 @@ fn run_textconv(command: &str, content: &[u8]) -> Result<Vec<u8>, DiffError> {
         NamedTempFile::new().map_err(|e| fail(format!("could not create temp file: {e}")))?;
     tmp.write_all(content)
         .map_err(|e| fail(format!("could not write temp file: {e}")))?;
-    let path = tmp.path().to_string_lossy().into_owned();
-    let output = std::process::Command::new("sh")
-        .arg("-c")
-        .arg(format!("{command} \"$@\""))
-        .arg(command)
-        .arg(&path)
+    tmp.flush()
+        .map_err(|e| fail(format!("could not flush temp file: {e}")))?;
+    // Close the write handle before the external helper opens the file. On
+    // Windows an open NamedTempFile handle prevents editors/tools from
+    // replacing the temp file atomically.
+    let temp_path = tmp.into_temp_path();
+    let mut process = libra_core::utils::shell_cmd::build_shell_command(
+        command,
+        &[temp_path.as_os_str().to_os_string()],
+    )
+    .map_err(|e| fail(format!("could not prepare command: {e}")))?;
+    let output = process
         .output()
         .map_err(|e| fail(format!("could not run command: {e}")))?;
     if output.status.success() {
@@ -8480,63 +8486,70 @@ fn apply_external_diff(
 
     // Materialize one side for `GIT_EXTERNAL_DIFF` (matching Git's
     // `diff.c:prepare_temp_file`):
-    // - Missing side -> `/dev/null`, `.`, `.`
+    // - Missing side -> platform null device (`/dev/null` or `NUL`), `.`, `.`
     // - Live working-tree regular file (NOT a symlink) -> pass the live
     //   repo-relative worktree path directly (`$5`, or `$2` under `-R`) with
     //   all-zero hex and on-disk mode, avoiding an unnecessary temp file copy.
     // - Working-tree symlinks (`120000`) and repository/index blobs -> write
-    //   the content (symlink target text or blob bytes) to a `NamedTempFile`
-    //   whose handle is kept alive for the child invocation.
-    let materialize = |hash: Option<&ObjectHash>,
-                       is_worktree: bool,
-                       wt_path: &Path,
-                       mode: &str|
-     -> Result<(String, String, String, Option<NamedTempFile>), DiffError> {
-        let Some(hash) = hash else {
-            return Ok((
-                "/dev/null".to_string(),
-                ".".to_string(),
-                ".".to_string(),
-                None,
-            ));
-        };
-        let mode = if is_worktree {
-            worktree_file_mode(wt_path)
-        } else {
-            mode.to_string()
-        };
-        // An uncommitted working-tree side has no object id yet: Git reports an
-        // all-zero hash (of the active hash kind's hex width).
-        let hex = if is_worktree {
-            "0".repeat(hash.to_string().len())
-        } else {
-            hash.to_string()
-        };
-        if is_worktree {
-            let absolute = util::workdir_to_absolute(wt_path);
-            if let Ok(meta) = std::fs::symlink_metadata(&absolute)
-                && meta.file_type().is_file()
-            {
-                let arg = wt_path.to_string_lossy().replace('\\', "/");
-                return Ok((arg, hex, mode, None));
+    //   the content (symlink target text or blob bytes) to a `TempPath`
+    //   whose file handle is closed before the child invocation while the
+    //   path itself remains alive for cleanup after the child exits.
+    let materialize =
+        |hash: Option<&ObjectHash>,
+         is_worktree: bool,
+         wt_path: &Path,
+         mode: &str|
+         -> Result<(String, String, String, Option<tempfile::TempPath>), DiffError> {
+            let Some(hash) = hash else {
+                return Ok((
+                    libra_core::utils::shell_cmd::null_device_path().to_string(),
+                    ".".to_string(),
+                    ".".to_string(),
+                    None,
+                ));
+            };
+            let mode = if is_worktree {
+                worktree_file_mode(wt_path)
+            } else {
+                mode.to_string()
+            };
+            // An uncommitted working-tree side has no object id yet: Git reports an
+            // all-zero hash (of the active hash kind's hex width).
+            let hex = if is_worktree {
+                "0".repeat(hash.to_string().len())
+            } else {
+                hash.to_string()
+            };
+            if is_worktree {
+                let absolute = util::workdir_to_absolute(wt_path);
+                if let Ok(meta) = std::fs::symlink_metadata(&absolute)
+                    && meta.file_type().is_file()
+                {
+                    let arg = wt_path.to_string_lossy().replace('\\', "/");
+                    return Ok((arg, hex, mode, None));
+                }
             }
-        }
-        let content = if is_worktree {
-            read_worktree_blob_content(&wt_path.to_path_buf())?
-        } else {
-            load_repo_blob_content(hash)?
+            let content = if is_worktree {
+                read_worktree_blob_content(&wt_path.to_path_buf())?
+            } else {
+                load_repo_blob_content(hash)?
+            };
+            let mut tmp = NamedTempFile::new().map_err(|e| DiffError::FileRead {
+                path: wt_path.display().to_string(),
+                detail: format!("failed to create external-diff temp file: {e}"),
+            })?;
+            tmp.write_all(&content).map_err(|e| DiffError::FileRead {
+                path: wt_path.display().to_string(),
+                detail: format!("failed to write external-diff temp file: {e}"),
+            })?;
+            tmp.flush().map_err(|e| DiffError::FileRead {
+                path: wt_path.display().to_string(),
+                detail: format!("failed to flush external-diff temp file: {e}"),
+            })?;
+            let arg = tmp.path().to_string_lossy().into_owned();
+            let temp_path = tmp.into_temp_path();
+            Ok((arg, hex, mode, Some(temp_path)))
         };
-        let mut tmp = NamedTempFile::new().map_err(|e| DiffError::FileRead {
-            path: wt_path.display().to_string(),
-            detail: format!("failed to create external-diff temp file: {e}"),
-        })?;
-        tmp.write_all(&content).map_err(|e| DiffError::FileRead {
-            path: wt_path.display().to_string(),
-            detail: format!("failed to write external-diff temp file: {e}"),
-        })?;
-        let arg = tmp.path().to_string_lossy().into_owned();
-        Ok((arg, hex, mode, Some(tmp)))
-    };
 
     let workdir = util::working_dir();
     let total = files.len();
@@ -8572,18 +8585,22 @@ fn apply_external_diff(
             .and_then(|strip| file.path.strip_prefix(strip))
             .unwrap_or(&file.path);
 
-        let result = std::process::Command::new("sh")
+        let command_args = vec![
+            std::ffi::OsString::from(arg_path),
+            std::ffi::OsString::from(&old_file),
+            std::ffi::OsString::from(&old_hex),
+            std::ffi::OsString::from(&old_mode_arg),
+            std::ffi::OsString::from(&new_file),
+            std::ffi::OsString::from(&new_hex),
+            std::ffi::OsString::from(&new_mode_arg),
+        ];
+        let mut process = libra_core::utils::shell_cmd::build_shell_command(command, &command_args)
+            .map_err(|e| DiffError::FileRead {
+                path: file.path.clone(),
+                detail: format!("failed to prepare external diff driver '{command}': {e}"),
+            })?;
+        let result = process
             .current_dir(&workdir)
-            .arg("-c")
-            .arg(format!("{command} \"$@\""))
-            .arg(command)
-            .arg(arg_path)
-            .arg(&old_file)
-            .arg(&old_hex)
-            .arg(&old_mode_arg)
-            .arg(&new_file)
-            .arg(&new_hex)
-            .arg(&new_mode_arg)
             // Git exports the per-path counters so drivers can show progress.
             .env("GIT_DIFF_PATH_COUNTER", (index + 1).to_string())
             .env("GIT_DIFF_PATH_TOTAL", total.to_string())

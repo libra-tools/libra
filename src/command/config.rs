@@ -4025,14 +4025,18 @@ async fn serve_config_file(
             .or_else(|| std::env::var("VISUAL").ok().filter(|v| !v.is_empty()))
             .or_else(|| std::env::var("EDITOR").ok().filter(|v| !v.is_empty()))
             .unwrap_or_else(|| "vi".to_string());
-        let status = Command::new("sh")
-            .arg("-c")
-            .arg(format!("{} {}", editor, shell_quote(path)))
-            .status()
-            .map_err(|error| {
-                CliError::fatal(format!("failed to launch editor '{editor}': {error}"))
-                    .with_stable_code(StableErrorCode::IoWriteFailed)
-            })?;
+        let mut command = libra_core::utils::shell_cmd::build_shell_command(
+            &editor,
+            &[std::ffi::OsString::from(path)],
+        )
+        .map_err(|error| {
+            CliError::fatal(format!("failed to launch editor '{editor}': {error}"))
+                .with_stable_code(StableErrorCode::IoWriteFailed)
+        })?;
+        let status = command.status().map_err(|error| {
+            CliError::fatal(format!("failed to launch editor '{editor}': {error}"))
+                .with_stable_code(StableErrorCode::IoWriteFailed)
+        })?;
         if !status.success() {
             return Err(
                 CliError::fatal(format!("editor '{editor}' exited with status {status}"))
@@ -5590,7 +5594,7 @@ async fn handle_import(scope: ConfigScope, output: &OutputConfig) -> CliResult<(
 /// Render, edit, validate, and apply a scope's config through `$GIT_EDITOR`
 /// (falling back to `core.editor`, `$VISUAL`, `$EDITOR`, then `vi`).
 async fn handle_edit(scope: ConfigScope, _output: &OutputConfig) -> CliResult<()> {
-    use std::{io::Write as _, process::Command};
+    use std::io::Write as _;
 
     let entries = match ScopedConfig::list_all(scope).await {
         Ok(entries) => entries,
@@ -5633,29 +5637,41 @@ async fn handle_edit(scope: ConfigScope, _output: &OutputConfig) -> CliResult<()
             .with_stable_code(StableErrorCode::IoWriteFailed)
     })?;
 
-    let path = temp.path().to_path_buf();
-    let editor = ScopedConfig::get(scope, "core.editor")
-        .await
-        .ok()
-        .flatten()
-        .map(|entry| entry.value)
-        .filter(|value| !value.trim().is_empty())
-        .or_else(|| std::env::var("GIT_EDITOR").ok().filter(|v| !v.is_empty()))
-        .or_else(|| std::env::var("VISUAL").ok().filter(|v| !v.is_empty()))
-        .or_else(|| std::env::var("EDITOR").ok().filter(|v| !v.is_empty()))
-        .unwrap_or_else(|| "vi".to_string());
-    let status = Command::new("sh")
-        .arg("-c")
-        .arg(format!(
-            "{} {}",
-            editor,
-            shell_quote(&path.to_string_lossy())
-        ))
-        .status()
-        .map_err(|error| {
-            CliError::fatal(format!("failed to launch editor '{editor}': {error}"))
-                .with_stable_code(StableErrorCode::IoWriteFailed)
-        })?;
+    // Close the temporary file handle before launching the editor: Windows
+    // editors that save by replacing/renaming the buffer need the handle open
+    // without delete sharing to be gone first.
+    let path = temp.into_temp_path();
+    let editor = if let Ok(value) = std::env::var("GIT_EDITOR")
+        && !value.trim().is_empty()
+    {
+        value
+    } else if let Ok(Some(entry)) = ScopedConfig::get(scope, "core.editor").await
+        && !entry.value.trim().is_empty()
+    {
+        entry.value
+    } else if let Ok(value) = std::env::var("VISUAL")
+        && !value.trim().is_empty()
+    {
+        value
+    } else if let Ok(value) = std::env::var("EDITOR")
+        && !value.trim().is_empty()
+    {
+        value
+    } else {
+        "vi".to_string()
+    };
+    let mut command = libra_core::utils::shell_cmd::build_shell_command(
+        &editor,
+        &[path.as_os_str().to_os_string()],
+    )
+    .map_err(|error| {
+        CliError::fatal(format!("failed to launch editor '{editor}': {error}"))
+            .with_stable_code(StableErrorCode::IoWriteFailed)
+    })?;
+    let status = command.status().map_err(|error| {
+        CliError::fatal(format!("failed to launch editor '{editor}': {error}"))
+            .with_stable_code(StableErrorCode::IoWriteFailed)
+    })?;
     if !status.success() {
         return Err(
             CliError::fatal(format!("editor '{editor}' exited with status {status}"))
@@ -5678,7 +5694,7 @@ async fn handle_edit(scope: ConfigScope, _output: &OutputConfig) -> CliResult<()
         Ok(parsed) => parsed,
         Err(error) => {
             // Keep the temp file so the user's edits are not lost.
-            let (_file, kept_path) = temp.keep().map_err(|keep_error| {
+            let kept_path = path.keep().map_err(|keep_error| {
                 CliError::fatal(format!(
                     "failed to preserve temporary config file: {}",
                     keep_error.error
@@ -5695,7 +5711,6 @@ async fn handle_edit(scope: ConfigScope, _output: &OutputConfig) -> CliResult<()
     };
 
     apply_edited_config(scope, &entries, &parsed).await?;
-    drop(temp);
     Ok(())
 }
 
@@ -5823,11 +5838,6 @@ async fn apply_edited_config(
     }
     Ok(())
 }
-
-fn shell_quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "'\\''"))
-}
-
 async fn handle_path(scope: ConfigScope, output: &OutputConfig) -> CliResult<()> {
     let path = match scope {
         ConfigScope::Local => {

@@ -1226,9 +1226,15 @@ async fn run_patch_staging_in_memory(
     no_auto_advance: bool,
     sparse: bool,
 ) -> CliResult<AddOutput> {
+    let file_mode = crate::internal::config::core_file_mode().await?;
+    let symlinks_enabled = crate::internal::config::core_symlinks().await?;
     let (visible_changes, _ignored_changes) =
-        status::changes_to_be_staged_split_safe_with_ignore_case(pathspec_ctx.ignore_case)
-            .map_err(|source| AddError::Status { source })?;
+        status::changes_to_be_staged_split_safe_with_ignore_case_and_file_mode(
+            pathspec_ctx.ignore_case,
+            file_mode,
+            symlinks_enabled,
+        )
+        .map_err(|source| AddError::Status { source })?;
     let validated = validate_pathspecs(
         raw_pathspecs,
         pathspec_ctx,
@@ -2150,9 +2156,15 @@ pub(crate) async fn run_commit_interactive_staging(
                 }
             }
             Some(4) => {
+                let file_mode = crate::internal::config::core_file_mode().await?;
+                let symlinks_enabled = crate::internal::config::core_symlinks().await?;
                 let (visible_changes, _ignored) =
-                    status::changes_to_be_staged_split_safe_with_ignore_case(ignore_case)
-                        .map_err(|source| AddError::Status { source })?;
+                    status::changes_to_be_staged_split_safe_with_ignore_case_and_file_mode(
+                        ignore_case,
+                        file_mode,
+                        symlinks_enabled,
+                    )
+                    .map_err(|source| AddError::Status { source })?;
                 let mut untracked: Vec<String> = visible_changes
                     .new
                     .into_iter()
@@ -2615,17 +2627,20 @@ async fn run_add_intent_to_add(
     pathspec_ctx: PathspecMatchContext<'_>,
     mut index: Index,
     file_mode: bool,
+    symlinks_enabled: bool,
 ) -> CliResult<AddOutput> {
     let (visible_changes, ignored_changes) = if args.force {
         status::changes_to_be_staged_split_force_with_ignore_case_and_file_mode(
             pathspec_ctx.ignore_case,
             file_mode,
+            symlinks_enabled,
         )
         .map_err(|source| AddError::Status { source })?
     } else {
         status::changes_to_be_staged_split_safe_with_ignore_case_and_file_mode(
             pathspec_ctx.ignore_case,
             file_mode,
+            symlinks_enabled,
         )
         .map_err(|source| AddError::Status { source })?
     };
@@ -2835,6 +2850,7 @@ async fn run_add_with_invocation(
     // and makes new paths plain 100644. Resolved once per invocation; an
     // invalid value fails closed before any staging.
     let file_mode = crate::internal::config::core_file_mode().await?;
+    let symlinks_enabled = crate::internal::config::core_symlinks().await?;
     // lore.md 2.4: load the layer-overlay exclusion snapshot so the sync
     // ignore resolver skips layer-owned paths (a no-op with no layers).
     // W1 §C.4.1.1: the scope is derived from the CAPTURED workdir (not the
@@ -2938,6 +2954,7 @@ async fn run_add_with_invocation(
             pathspec_ctx,
             index,
             file_mode,
+            symlinks_enabled,
         )
         .await;
     }
@@ -2950,11 +2967,18 @@ async fn run_add_with_invocation(
         status::changes_to_be_staged_split_force_with_ignore_case_and_file_mode(
             ignore_case,
             file_mode,
+            symlinks_enabled,
         )
         .map_err(|source| AddError::Status { source })?
     } else {
-        status::changes_to_be_staged_split_with_index(&workdir, &index, ignore_case, file_mode)
-            .map_err(|source| AddError::Status { source })?
+        status::changes_to_be_staged_split_with_index(
+            &workdir,
+            &index,
+            ignore_case,
+            file_mode,
+            symlinks_enabled,
+        )
+        .map_err(|source| AddError::Status { source })?
     };
     if args.force {
         visible_changes.extend(ignored_changes.clone());

@@ -3424,10 +3424,9 @@ fn linked_cherry_pick_edit_message_isolated() {
         "back to main",
     );
 
-    // `cherry-pick -e` resolves `core.editor` → `$VISUAL` → `$EDITOR`; it does
-    // NOT honour `$GIT_EDITOR` (it has its own `resolve_editor`, unlike the
-    // shared `editor::resolve_editor` — a Git-precedence divergence reported
-    // separately). Config is repository-wide, so both worktrees see it.
+    // `cherry-pick -e` uses shared editor resolution with Git precedence:
+    // `$GIT_EDITOR` -> `core.editor` -> `$VISUAL` -> `$EDITOR`. Config is
+    // repository-wide, so both worktrees see the core.editor below.
     assert_cli_success(
         &run_libra_command(&["config", "core.editor", recorder.to_str().unwrap()], main),
         "configure the recording editor",

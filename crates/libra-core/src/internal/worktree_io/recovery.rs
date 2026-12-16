@@ -308,7 +308,49 @@ pub fn atomic_rename_noreplace(src: &Path, dst: &Path) -> io::Result<()> {
         }
     }
 
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt as _;
+
+        use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
+
+        fn wide_nul(path: &Path) -> io::Result<Vec<u16>> {
+            if path.as_os_str().encode_wide().any(|unit| unit == 0) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "interior NUL in rename path",
+                ));
+            }
+            Ok(path
+                .as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect())
+        }
+
+        let src_wide = wide_nul(src)?;
+        let dst_wide = wide_nul(dst)?;
+        // SAFETY: both buffers are valid NUL-terminated UTF-16 paths that
+        // remain live for the synchronous MoveFileExW call. Omitting
+        // MOVEFILE_REPLACE_EXISTING preserves atomic no-clobber semantics;
+        // MOVEFILE_WRITE_THROUGH flushes the rename durably on NTFS.
+        let moved =
+            unsafe { MoveFileExW(src_wide.as_ptr(), dst_wide.as_ptr(), MOVEFILE_WRITE_THROUGH) };
+        if moved != 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        match error.raw_os_error() {
+            // ERROR_FILE_EXISTS / ERROR_ALREADY_EXISTS
+            Some(80 | 183) => Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("destination '{}' already exists", dst.display()),
+            )),
+            _ => Err(error),
+        }
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         let _ = (src, dst);
         Err(io::Error::new(
@@ -694,7 +736,7 @@ pub fn capture_physical_identity(
     root: &Path,
     rel_path: &Path,
 ) -> io::Result<Option<FilePhysicalIdentity>> {
-    let root_file = File::open(root)?;
+    let root_file = crate::utils::beneath::open_root(root)?;
     let beneath_id = match entry_identity_beneath(&root_file, rel_path) {
         Ok(id) => id,
         Err(err)

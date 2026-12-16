@@ -2521,6 +2521,49 @@ pub fn resolve_core_file_mode(raw: Option<&str>) -> Result<bool, String> {
     }
 }
 
+/// Platform default for `core.symlinks`: enabled on Unix, disabled on Windows
+/// and other non-Unix targets unless explicitly configured.
+pub const fn default_core_symlinks() -> bool {
+    cfg!(unix)
+}
+
+/// Resolve `core.symlinks`, honoring CLI `-c` overrides and repository/global
+/// cascading config. Invalid boolean values fail closed.
+pub async fn core_symlinks() -> crate::utils::error::CliResult<bool> {
+    use crate::utils::error::{CliError, StableErrorCode};
+
+    if let Some(entry) = current_cli_config_override_last("core.symlinks") {
+        if entry.is_valueless {
+            return Ok(true);
+        }
+        if let Some(value) = trim_non_empty_config_value(entry.value) {
+            return resolve_core_symlinks(Some(&value)).map_err(CliError::command_usage);
+        }
+    }
+
+    let raw =
+        match read_cascaded_config_value(LocalIdentityTarget::CurrentRepo, "core.symlinks").await {
+            Ok(value) => value,
+            Err(error) => {
+                return Err(
+                    CliError::fatal(format!("failed to read core.symlinks: {error}"))
+                        .with_stable_code(StableErrorCode::RepoStateInvalid),
+                );
+            }
+        };
+    resolve_core_symlinks(raw.as_deref()).map_err(CliError::command_usage)
+}
+
+/// Pure core of [`core_symlinks`], separated for unit testing without a
+/// repository.
+pub fn resolve_core_symlinks(raw: Option<&str>) -> Result<bool, String> {
+    match raw {
+        Some(value) => parse_git_bool(value)
+            .ok_or_else(|| format!("bad boolean config value '{value}' for 'core.symlinks'")),
+        None => Ok(default_core_symlinks()),
+    }
+}
+
 /// Parse a Git-compatible boolean config value (`git_config_bool` semantics):
 /// `true`/`yes`/`on` (case-insensitive) and any non-zero integer — with an
 /// optional `k`/`m`/`g` unit suffix, as Git's int parser accepts — are true;
@@ -7439,107 +7482,13 @@ pub fn compute_git_prefix(worktree_root: &Path, cwd: &Path) -> String {
     }
 }
 
-fn needs_windows_cmd_escaping(arg: &str) -> bool {
-    arg.is_empty()
-        || arg.chars().any(|ch| {
-            matches!(
-                ch,
-                ' ' | '\t'
-                    | '^'
-                    | '&'
-                    | '|'
-                    | '<'
-                    | '>'
-                    | '('
-                    | ')'
-                    | '"'
-                    | '%'
-                    | '!'
-                    | ';'
-                    | ','
-                    | '='
-            )
-        })
-}
-
 /// Escape a single forwarded argument for safe appending to a Windows
-/// `cmd.exe /C` command line.
-///
-/// Compiled unconditionally on all platforms so Windows command-injection
-/// defenses are continuously unit-tested on Linux/macOS CI as well as Windows.
-///
-/// Rules:
-/// 1. Rejects `\0`, `\r`, and `\n` with `Err` because `cmd.exe` cannot safely
-///    quote NUL bytes or command-terminating line breaks.
-/// 2. Empty arguments become `""`.
-/// 3. Non-empty arguments containing no `cmd.exe` metacharacters or whitespace
-///    pass through unchanged.
-/// 4. All other arguments are encoded as double-quoted chunks (`"..."`) so
-///    `cmd.exe` treats `& | < > ( ) ^ ; , =`, spaces, and tabs as literal text
-///    while MSVCRT `CommandLineToArgvW` preserves single-argument boundaries,
-///    breaking outside double quotes around characters that remain active
-///    inside `cmd.exe` quotes:
-///    - `"` -> `\^"` (escaped for both `cmd.exe` and MSVCRT without toggling
-///      `cmd.exe` quote state),
-///    - `%` -> `^%` (prevents `%VAR%` environment expansion, which `cmd.exe`
-///      still evaluates inside double quotes), and
-///    - `!` -> `^!` (prevents `!VAR!` delayed expansion).
-/// 5. Trailing backslashes immediately preceding any closing `"` are doubled
-///    per MSVCRT `CommandLineToArgvW` quoting rules.
-pub fn escape_windows_cmd_arg(arg: &str) -> Result<String> {
-    if arg.contains(['\0', '\r', '\n']) {
-        return Err(anyhow!(
-            "shell alias argument contains unsupported control character (NUL, CR, or LF)"
-        ));
-    }
-    if arg.is_empty() {
-        return Ok("\"\"".to_string());
-    }
-    if !needs_windows_cmd_escaping(arg) {
-        return Ok(arg.to_string());
-    }
-
-    let mut out = String::with_capacity(arg.len() + 4);
-    let mut chunk = String::new();
-
-    let flush_chunk = |out: &mut String, chunk: &mut String| {
-        if chunk.is_empty() {
-            return;
-        }
-        out.push('"');
-        out.push_str(chunk);
-        let trailing_bs = chunk.chars().rev().take_while(|&c| c == '\\').count();
-        for _ in 0..trailing_bs {
-            out.push('\\');
-        }
-        out.push('"');
-        chunk.clear();
-    };
-
-    for ch in arg.chars() {
-        match ch {
-            '"' => {
-                flush_chunk(&mut out, &mut chunk);
-                out.push_str("\\^\"");
-            }
-            '%' => {
-                flush_chunk(&mut out, &mut chunk);
-                out.push_str("^%");
-            }
-            '!' => {
-                flush_chunk(&mut out, &mut chunk);
-                out.push_str("^!");
-            }
-            other => chunk.push(other),
-        }
-    }
-    flush_chunk(&mut out, &mut chunk);
-
-    Ok(out)
-}
+/// `cmd.exe /C` command line. Kept as a public re-export for shell-alias
+/// callers and tests that imported it from this module.
+pub use crate::utils::shell_cmd::escape_windows_cmd_arg;
 
 /// Build the Windows `cmd.exe /C` command string for a shell alias by escaping
-/// every forwarded argument with [`escape_windows_cmd_arg`].
+/// every forwarded argument for `cmd.exe` and MSVCRT argv parsing.
 ///
 /// Compiled unconditionally on all platforms so Windows command-injection
 /// defenses are tested on every target.
@@ -7547,66 +7496,15 @@ pub fn format_windows_shell_alias_command(
     shell_body: &str,
     extra_args: &[std::ffi::OsString],
 ) -> Result<String> {
-    if shell_body.contains('\0') {
-        return Err(anyhow!("shell alias body contains NUL byte"));
-    }
-    let mut full = shell_body.to_string();
-    for raw in extra_args {
-        let Some(arg) = raw.to_str() else {
-            return Err(anyhow!(
-                "shell alias argument contains invalid UTF-8 and cannot be safely quoted for cmd.exe"
-            ));
-        };
-        let escaped = escape_windows_cmd_arg(arg)?;
-        full.push(' ');
-        full.push_str(&escaped);
-    }
-    Ok(full)
+    crate::utils::shell_cmd::format_windows_shell_command(shell_body, extra_args)
 }
 
 /// Build the `std::process::Command` for executing a [`ShellAliasInvocation`]
-/// using `/bin/sh -c '<body_without_bang> "$@"' _ <extra_args...>` on Unix
-/// (or `cmd /V:OFF /S /C` with [`format_windows_shell_alias_command`] on
-/// Windows), setting `GIT_PREFIX` and worktree cwd cleanly.
+/// using `/bin/sh -c '<body_without_bang> "$@"' sh <extra_args...>` on Unix
+/// (or `cmd.exe /V:OFF /S /C` on Windows), setting `GIT_PREFIX` and worktree
+/// cwd cleanly.
 pub fn build_shell_alias_command(inv: &ShellAliasInvocation) -> Result<std::process::Command> {
-    if inv.shell_body.contains('\0') {
-        return Err(anyhow!("shell alias body contains NUL byte"));
-    }
-    #[cfg(unix)]
-    let mut cmd = {
-        use std::os::unix::ffi::OsStrExt;
-        for arg in &inv.extra_args {
-            if arg.as_bytes().contains(&0) {
-                return Err(anyhow!(
-                    "shell alias argument contains unsupported NUL control character"
-                ));
-            }
-        }
-        let mut c = std::process::Command::new("/bin/sh");
-        if inv.extra_args.is_empty() {
-            c.arg("-c").arg(&inv.shell_body);
-        } else {
-            c.arg("-c")
-                .arg(format!("{} \"$@\"", inv.shell_body))
-                .arg("_")
-                .args(&inv.extra_args);
-        }
-        c
-    };
-    #[cfg(windows)]
-    let mut cmd = {
-        use std::os::windows::process::CommandExt;
-        let full = format_windows_shell_alias_command(&inv.shell_body, &inv.extra_args)?;
-        let mut c = std::process::Command::new("cmd");
-        // `/V:OFF` disables delayed `!VAR!` expansion; `/S` deterministically
-        // strips only the single outer quote pair around `full` so `cmd.exe`
-        // parses `full` without MSVCRT `\"` mangling.
-        c.arg("/V:OFF")
-            .arg("/S")
-            .arg("/C")
-            .raw_arg(format!("\"{full}\""));
-        c
-    };
+    let mut cmd = crate::utils::shell_cmd::build_shell_command(&inv.shell_body, &inv.extra_args)?;
     if let Some(root) = &inv.worktree_root {
         cmd.current_dir(root);
     }
@@ -9496,6 +9394,29 @@ mod tests {
         assert_eq!(
             super::resolve_core_file_mode(Some("notabool")),
             Err("bad boolean config value 'notabool' for 'core.filemode'".to_string())
+        );
+    }
+
+    #[test]
+    fn resolve_core_symlinks_default_case_and_invalid() {
+        assert_eq!(super::resolve_core_symlinks(None), Ok(cfg!(unix)));
+        for value in ["true", "TRUE", "Yes", "on", "1"] {
+            assert_eq!(
+                super::resolve_core_symlinks(Some(value)),
+                Ok(true),
+                "{value}"
+            );
+        }
+        for value in ["false", "FALSE", "No", "off", "0"] {
+            assert_eq!(
+                super::resolve_core_symlinks(Some(value)),
+                Ok(false),
+                "{value}"
+            );
+        }
+        assert_eq!(
+            super::resolve_core_symlinks(Some("notabool")),
+            Err("bad boolean config value 'notabool' for 'core.symlinks'".to_string())
         );
     }
 

@@ -169,6 +169,8 @@ checks only; their existence grants neither native provenance nor a new model ru
 | `compat_pseudo_ref_surface` | 1 | the pseudo-ref surface is declared, not implied | `src/command/rev_parse.rs` |
 | `compat_pull_strategy_flags_surface` | 1 | surface contract for the `pull` strategy flags | `src/command/pull.rs` |
 | `compat_worktree_docs_v2_layout` | 1 | named regression `worktree_docs_match_v2_layout` | `docs/commands/worktree.md`, `src/command/worktree.rs` |
+| `windows_editors_symlinks_replace_test` | 1 | Windows editor command execution, `core.symlinks=false` regular-file materialization, untracked junction status, and pinned replace-ref create/list/delete coverage | `src/command/{editor,config,commit,diff,show,cat_file,merge,mergetool,replace,update_ref,restore,reset,checkout_index}.rs`, `crates/libra-core/src/utils/{shell_cmd,worktree_blob,windows_fs,beneath}.rs` |
+
 ## Wave 2 — Code UI & local automation
 
 RC-23/RC-30 removed the `libra code` Web harness, its deterministic

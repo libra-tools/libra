@@ -842,10 +842,18 @@ async fn run_push_pathspec(options: StashPushOptions) -> Result<StashOutput, Sta
                 "cannot read file-mode policy before stashing: {error}"
             ))
         })?;
-    let worktree_changes =
-        status::changes_to_be_staged_with_file_mode(file_mode).map_err(|error| {
-            StashError::ReadObject(format!("cannot inspect selected worktree changes: {error}"))
+    let symlinks_enabled = crate::internal::config::core_symlinks()
+        .await
+        .map_err(|error| {
+            StashError::ReadObject(format!(
+                "cannot read symlink policy before stashing: {error}"
+            ))
         })?;
+    let worktree_changes =
+        status::changes_to_be_staged_with_file_mode_and_symlinks(file_mode, symlinks_enabled)
+            .map_err(|error| {
+                StashError::ReadObject(format!("cannot inspect selected worktree changes: {error}"))
+            })?;
     let selected_change = staged_changes
         .new
         .iter()
@@ -2427,11 +2435,20 @@ async fn has_changes() -> Result<bool, StashError> {
                 "cannot read file-mode policy before stashing: {error}"
             ))
         })?;
-    let unstaged = status::changes_to_be_staged_with_file_mode(file_mode).map_err(|error| {
-        StashError::ReadObject(format!(
-            "cannot inspect worktree changes before stashing: {error}"
-        ))
-    })?;
+    let symlinks_enabled = crate::internal::config::core_symlinks()
+        .await
+        .map_err(|error| {
+            StashError::ReadObject(format!(
+                "cannot read symlink policy before stashing: {error}"
+            ))
+        })?;
+    let unstaged =
+        status::changes_to_be_staged_with_file_mode_and_symlinks(file_mode, symlinks_enabled)
+            .map_err(|error| {
+                StashError::ReadObject(format!(
+                    "cannot inspect worktree changes before stashing: {error}"
+                ))
+            })?;
     Ok(!staged.new.is_empty()
         || !staged.modified.is_empty()
         || !staged.deleted.is_empty()

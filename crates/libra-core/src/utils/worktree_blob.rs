@@ -16,10 +16,8 @@
 //! implementation; `util::write_file` stays in use for non-blob files (config,
 //! sidecars).
 
-#[cfg(any(unix, test))]
-use std::fs;
 use std::{
-    fs::Permissions,
+    fs::{self, Permissions},
     io::{self, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
@@ -173,15 +171,65 @@ pub fn write_worktree_symlink(path: &Path, target: &[u8]) -> io::Result<()> {
     }
 }
 
-/// Non-Unix platforms do not get a regular-file fallback: the previous restore
-/// implementation reported symlinks as unsupported and callers surface that as
-/// a dedicated error.
+/// Materialize a Git `120000` link entry according to `core.symlinks`.
+///
+/// When links are enabled this creates a symbolic link on Unix. When links
+/// are disabled (the default on Windows) it writes a regular file containing
+/// the raw link target bytes, matching Git's `core.symlinks=false` checkout
+/// representation.
+pub fn materialize_worktree_link(
+    path: &Path,
+    target: &[u8],
+    symlinks_enabled: bool,
+) -> io::Result<()> {
+    if symlinks_enabled {
+        write_worktree_symlink(path, target)
+    } else {
+        write_worktree_blob(path, target, false)
+    }
+}
+
+/// Whether `metadata` describes a Windows directory symlink or junction
+/// (a directory entry carrying both `FILE_ATTRIBUTE_DIRECTORY` and
+/// `FILE_ATTRIBUTE_REPARSE_POINT`). Such entries must be removed with
+/// `remove_dir`, never `remove_file`.
+pub fn metadata_is_directory_reparse(metadata: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0010;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        let attributes = metadata.file_attributes();
+        attributes & FILE_ATTRIBUTE_DIRECTORY != 0 && attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = metadata;
+        false
+    }
+}
+
+/// Remove a worktree entry without following symlinks or reparse points.
+///
+/// Windows directory symlinks and NTFS junctions report `is_dir() == false`
+/// from `symlink_metadata`, but must be unlinked with `remove_dir`; using
+/// `remove_file` fails with `Access is denied` (os error 5).
+pub fn remove_worktree_entry(path: &Path) -> io::Result<()> {
+    let metadata = fs::symlink_metadata(path)?;
+    if (metadata.is_dir() && !metadata.file_type().is_symlink())
+        || metadata_is_directory_reparse(&metadata)
+    {
+        fs::remove_dir(path)
+    } else {
+        fs::remove_file(path)
+    }
+}
+
+/// Non-Unix platforms materialize Git `120000` entries as regular files
+/// containing the raw target bytes, matching Git's Windows checkout behavior.
 #[cfg(not(unix))]
-pub fn write_worktree_symlink(_path: &Path, _target: &[u8]) -> io::Result<()> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "symbolic links are not supported on this platform",
-    ))
+pub fn write_worktree_symlink(path: &Path, target: &[u8]) -> io::Result<()> {
+    write_worktree_blob(path, target, false)
 }
 
 #[cfg(test)]
@@ -311,5 +359,53 @@ mod tests {
         let metadata = fs::symlink_metadata(&path).unwrap();
         assert!(metadata.file_type().is_symlink());
         assert_eq!(fs::read_link(&path).unwrap(), PathBuf::from("target"));
+    }
+
+    #[test]
+    fn materialize_link_without_symlinks_writes_regular_target_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("link.txt");
+        materialize_worktree_link(&path, b"../target with space", false).unwrap();
+        let metadata = fs::symlink_metadata(&path).unwrap();
+        assert!(metadata.is_file());
+        assert!(!metadata.file_type().is_symlink());
+        assert_eq!(fs::read(&path).unwrap(), b"../target with space");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn materialize_link_with_symlinks_enabled_creates_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("link");
+        materialize_worktree_link(&path, b"target", true).unwrap();
+        let metadata = fs::symlink_metadata(&path).unwrap();
+        assert!(metadata.file_type().is_symlink());
+        assert_eq!(fs::read_link(&path).unwrap(), PathBuf::from("target"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn remove_worktree_entry_unlinks_directory_junction_without_touching_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target-dir");
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("keep.txt"), b"keep").unwrap();
+        let junction = dir.path().join("junction-dir");
+        let status = std::process::Command::new("cmd")
+            .arg("/C")
+            .arg("mklink")
+            .arg("/J")
+            .arg(&junction)
+            .arg(&target)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mklink /J failed: {status}");
+        let metadata = fs::symlink_metadata(&junction).unwrap();
+        assert!(metadata_is_directory_reparse(&metadata));
+
+        remove_worktree_entry(&junction).unwrap();
+
+        assert!(fs::symlink_metadata(&junction).is_err());
+        assert_eq!(fs::read(target.join("keep.txt")).unwrap(), b"keep");
     }
 }
