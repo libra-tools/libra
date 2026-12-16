@@ -6368,6 +6368,7 @@ fn read_regular_file_bounded(
     Ok(buf)
 }
 
+#[derive(Debug)]
 struct BoundedProcessOutput {
     status: std::process::ExitStatus,
     stdout: Vec<u8>,
@@ -12191,7 +12192,7 @@ mod tests {
             },
         };
 
-        let dir = tempdir().expect("create tempdir");
+        let dir = tempfile::tempdir().expect("create tempdir");
         let tmp_pid_file = dir.path().join("descendant.pid.tmp");
         let pid_file = dir.path().join("descendant.pid");
         let tmp_pid_path = tmp_pid_file.to_string_lossy().replace('\'', "''");

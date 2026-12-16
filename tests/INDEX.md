@@ -169,6 +169,8 @@ checks only; their existence grants neither native provenance nor a new model ru
 | `compat_pseudo_ref_surface` | 1 | the pseudo-ref surface is declared, not implied | `src/command/rev_parse.rs` |
 | `compat_pull_strategy_flags_surface` | 1 | surface contract for the `pull` strategy flags | `src/command/pull.rs` |
 | `compat_worktree_docs_v2_layout` | 1 | named regression `worktree_docs_match_v2_layout` | `docs/commands/worktree.md`, `src/command/worktree.rs` |
+| `windows_config_vault_auth_test` | 1 | Windows global config/vault HOME isolation (default-vault init, LIBRA_CONFIG_GLOBAL_DB colocation without profile legacy fallback), `config --replace-all` encrypted writes and reveal, IPv6 loopback auth scope round-trip, and push/clone output/error/reflog credential redaction | `crates/libra-core/src/{utils/util.rs,utils/redact.rs,internal/{config,vault,scoped_config,auth}.rs}`, `src/command/{config,push,clone,init}.rs`, `src/internal/protocol/{lfs_client,https_client}.rs` |
+
 ## Wave 2 — Code UI & local automation
 
 RC-23/RC-30 removed the `libra code` Web harness, its deterministic

@@ -528,6 +528,9 @@ libra clone --depth 1 git@github.com:user/repo.git
 ## Human Output
 
 Default human mode writes staged progress to `stderr` and the final summary to `stdout`.
+Human output and the JSON `remote_url` field show a credential-redacted URL, and
+the durable clone reflog entry (`ReflogAction::Clone`) stores the redacted URL;
+the configured `remote.<name>.url` keeps the real URL for transport.
 
 Phases:
 

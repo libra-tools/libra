@@ -48,7 +48,7 @@ fn vault_home_dir() -> Option<PathBuf> {
         return Some(PathBuf::from(path));
     }
 
-    dirs::home_dir()
+    crate::utils::util::home_dir()
 }
 
 // ── Encryption helpers for root token ──
@@ -1009,7 +1009,20 @@ pub(crate) const GLOBAL_UNSEAL_KEY_FILE: &str = "vault-unseal-key";
 /// key, never an invitation to generate a new one.
 const UNSEAL_KEY_LEN: usize = 32;
 
-/// The directory holding the global unseal key: the same user configuration
+/// Explicit `LIBRA_CONFIG_GLOBAL_DB` override, unless a unit-test home
+/// override (`LIBRA_TEST_HOME`) is pinning the legacy migration layout.
+fn explicit_global_config_db_override() -> Option<PathBuf> {
+    #[cfg(test)]
+    if std::env::var_os("LIBRA_TEST_HOME").is_some() {
+        return None;
+    }
+    std::env::var_os("LIBRA_CONFIG_GLOBAL_DB")
+        .filter(|raw| !raw.is_empty())
+        .map(PathBuf::from)
+}
+
+/// The directory holding the global unseal key: beside an explicit
+/// `LIBRA_CONFIG_GLOBAL_DB` when set, otherwise the same user configuration
 /// directory the global config database lives in (ADR-GCX-04), so the key and
 /// the values it protects share one domain.
 pub(crate) fn global_unseal_key_path() -> Option<PathBuf> {
@@ -1021,6 +1034,13 @@ pub(crate) fn global_unseal_key_path() -> Option<PathBuf> {
                 .join("libra")
                 .join(GLOBAL_UNSEAL_KEY_FILE),
         );
+    }
+    if let Some(db_path) = explicit_global_config_db_override() {
+        let dir = db_path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        return Some(dir.join(GLOBAL_UNSEAL_KEY_FILE));
     }
     crate::internal::config::global_config_dir().map(|dir| dir.join(GLOBAL_UNSEAL_KEY_FILE))
 }
@@ -1041,10 +1061,34 @@ pub(crate) fn active_global_unseal_key_path() -> Option<PathBuf> {
         .or(new_path)
 }
 
-/// The pre-XDG location. Still read (and copied forward) so no existing key —
-/// and therefore no existing ciphertext — is ever lost.
+/// The pre-XDG location. Still read (and copied forward) so no existing key
+/// and therefore no existing ciphertext is ever lost when no explicit
+/// `LIBRA_CONFIG_GLOBAL_DB` override is active. An explicit override is a
+/// hard isolation boundary and disables this legacy fallback entirely.
 pub(crate) fn legacy_global_unseal_key_path() -> Option<PathBuf> {
+    if explicit_global_config_db_override().is_some() {
+        return None;
+    }
     vault_home_dir().map(|home| home.join(".libra").join(GLOBAL_UNSEAL_KEY_FILE))
+}
+
+/// The global unseal key locations in read precedence order, without reading,
+/// migrating, or writing anything.
+///
+/// The first candidate is the authoritative key location (`<config
+/// dir>/vault-unseal-key`, or beside an explicit `LIBRA_CONFIG_GLOBAL_DB`).
+/// The legacy `<home>/.libra/vault-unseal-key` is only appended when no
+/// explicit global database override is active, mirroring
+/// [`load_global_unseal_key`]'s isolation boundary.
+pub fn global_unseal_key_candidates() -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(path) = global_unseal_key_path() {
+        candidates.push(path);
+    }
+    if let Some(path) = legacy_global_unseal_key_path() {
+        candidates.push(path);
+    }
+    candidates
 }
 
 /// Read one hex-encoded key file.
@@ -2986,6 +3030,79 @@ mod tests {
                     & 0o777;
                 assert_eq!(dir_mode, 0o700);
             }
+        }
+
+        /// `LIBRA_CONFIG_GLOBAL_DB` is an explicit sandbox/test boundary: the
+        /// key is colocated with that database and the real profile's legacy
+        /// `~/.libra/vault-unseal-key` is neither read nor migrated.
+        #[tokio::test]
+        #[serial_test::serial(env)]
+        async fn explicit_global_config_db_colocates_key_and_ignores_legacy_profile_key() {
+            let root = tempfile::tempdir().expect("tempdir");
+            let home = root.path().join("home");
+            let global_dir = root.path().join("isolated-global");
+            std::fs::create_dir_all(&home).expect("create home");
+            std::fs::create_dir_all(&global_dir).expect("create global dir");
+            let global_db = global_dir.join("config.db");
+
+            let _test_home = ScopedEnvVar::unset("LIBRA_TEST_HOME");
+            let _home = ScopedEnvVar::set("HOME", &home);
+            let _profile = ScopedEnvVar::set("USERPROFILE", &home);
+            let _xdg = ScopedEnvVar::unset("XDG_CONFIG_HOME");
+            let _override = ScopedEnvVar::set("LIBRA_CONFIG_GLOBAL_DB", &global_db);
+
+            let expected_isolated = global_dir.join("vault-unseal-key");
+            assert_eq!(
+                global_unseal_key_path(),
+                Some(expected_isolated.clone()),
+                "the key must live beside the explicit global config database"
+            );
+            assert_eq!(
+                legacy_global_unseal_key_path(),
+                None,
+                "an explicit override must disable the profile legacy fallback"
+            );
+
+            // A relative override with no parent is still colocated under `.`.
+            let _relative = ScopedEnvVar::set("LIBRA_CONFIG_GLOBAL_DB", "config.db");
+            assert_eq!(
+                global_unseal_key_path(),
+                Some(Path::new(".").join("vault-unseal-key"))
+            );
+            let _override_abs = ScopedEnvVar::set("LIBRA_CONFIG_GLOBAL_DB", &global_db);
+
+            let legacy_path = home.join(".libra").join("vault-unseal-key");
+            write_key(&legacy_path, &key(0x22));
+            let legacy_bytes = std::fs::read(&legacy_path).expect("read planted legacy key");
+
+            assert_eq!(
+                load_unseal_key_for_scope("global").await,
+                None,
+                "the real-profile-shaped legacy key must never be read under an override"
+            );
+            let generated = lazy_init_vault_for_scope("global")
+                .await
+                .expect("generate an isolated global key");
+            assert_eq!(generated.len(), UNSEAL_KEY_LEN);
+            assert_ne!(
+                generated,
+                key(0x22),
+                "the legacy key must not seed the override"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&expected_isolated).expect("read isolated key"),
+                hex::encode(&generated)
+            );
+            assert_eq!(
+                std::fs::read(&legacy_path).expect("read untouched legacy key"),
+                legacy_bytes,
+                "the disabled legacy fallback must remain untouched"
+            );
+            assert_eq!(
+                load_unseal_key_for_scope("global").await,
+                Some(generated),
+                "subsequent loads must use the colocated key"
+            );
         }
 
         /// The configuration-directory key wins and the legacy file is ignored.
