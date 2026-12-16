@@ -132,22 +132,25 @@ pub(crate) async fn write_worktree_entry(
         }
     }
 
-    let tmp_download = create_private_lfs_download_path()?;
-    let tmp_download_path: &Path = tmp_download.as_ref();
-    let client = LFSClient::get().await.map_err(|error| {
-        format!(
-            "failed to initialize LFS client while materializing '{}': {error:#}",
-            dest_abs.display()
-        )
-    })?;
-    client
-        .download_object(&oid, size, tmp_download_path, None)
-        .await
-        .map_err(|error| {
+    Box::pin(async move {
+        let tmp_download = create_private_lfs_download_path()?;
+        let tmp_download_path: &Path = tmp_download.as_ref();
+        let client = LFSClient::get().await.map_err(|error| {
             format!(
-                "failed to download LFS object {oid} for '{}': {error:#}",
+                "failed to initialize LFS client while materializing '{}': {error:#}",
                 dest_abs.display()
             )
         })?;
-    copy_regular_file_to_worktree(tmp_download_path, dest_abs, executable)
+        client
+            .download_object(&oid, size, tmp_download_path, None)
+            .await
+            .map_err(|error| {
+                format!(
+                    "failed to download LFS object {oid} for '{}': {error:#}",
+                    dest_abs.display()
+                )
+            })?;
+        copy_regular_file_to_worktree(tmp_download_path, dest_abs, executable)
+    })
+    .await
 }
