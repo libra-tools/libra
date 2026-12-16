@@ -4023,14 +4023,7 @@ async fn execute_external_remote_archive(
     }
 
     // 2. Local path or `file://` URL.
-    let local_str = if let Some(rest) = resolved_target.strip_prefix("file://localhost/") {
-        format!("/{rest}")
-    } else if let Some(rest) = resolved_target.strip_prefix("file://") {
-        rest.to_string()
-    } else {
-        resolved_target.clone()
-    };
-    let local_path = PathBuf::from(&local_str);
+    let local_path = resolve_local_archive_path(&resolved_target)?;
 
     // Explicit `--exec=<cmd>` invokes the supplied upload-archive helper over
     // Git's pkt-line protocol directly (matching Git `builtin/archive.c`).
@@ -4148,14 +4141,25 @@ async fn execute_external_remote_archive(
 
     // 2b. Local Git repository: delegate to `git-upload-archive` over pkt-line.
     if is_local_git_repo(&local_path) {
-        let mut cmd = Command::new("git-upload-archive");
-        cmd.arg(&local_path);
-        return invoke_pkt_line_upload_archive_command(
-            cmd,
-            "git-upload-archive",
-            &forwarded_args,
-            output_path,
-        );
+        // Git for Windows commonly installs `git-upload-archive.exe` under
+        // libexec rather than on PATH. Prefer the direct helper when present,
+        // then fall back to Git's `upload-archive` subcommand.
+        let (cmd, label) = if let Some(helper) =
+            crate::utils::path::find_executable_on_path(Path::new("git-upload-archive"))
+        {
+            let mut command = Command::new(&helper);
+            command.arg(&local_path);
+            (command, "git-upload-archive")
+        } else if let Some(git) = crate::utils::path::find_executable_on_path(Path::new("git")) {
+            let mut command = Command::new(&git);
+            command.arg("upload-archive").arg(&local_path);
+            (command, "git upload-archive")
+        } else {
+            let mut command = Command::new("git-upload-archive");
+            command.arg(&local_path);
+            (command, "git-upload-archive")
+        };
+        return invoke_pkt_line_upload_archive_command(cmd, label, &forwarded_args, output_path);
     }
 
     Err(CliError::fatal(format!(
@@ -4163,6 +4167,30 @@ async fn execute_external_remote_archive(
     ))
     .with_exit_code(128)
     .with_stable_code(StableErrorCode::CliInvalidTarget))
+}
+
+/// Resolve a local archive target, decoding `file://` URLs with the same
+/// platform path rules as standard URL handling (so `file:///D:/repo` becomes
+/// `D:\repo` on Windows instead of the invalid POSIX-like `/D:/repo`).
+fn resolve_local_archive_path(target: &str) -> CliResult<PathBuf> {
+    let is_file_url = target
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file:"));
+    if !is_file_url {
+        return Ok(PathBuf::from(target));
+    }
+    let url = url::Url::parse(target).map_err(|error| {
+        CliError::fatal(format!("invalid file URL '{target}': {error}"))
+            .with_exit_code(128)
+            .with_stable_code(StableErrorCode::CliInvalidTarget)
+    })?;
+    url.to_file_path().map_err(|()| {
+        CliError::fatal(format!(
+            "file URL '{target}' does not identify a local filesystem path"
+        ))
+        .with_exit_code(128)
+        .with_stable_code(StableErrorCode::CliInvalidTarget)
+    })
 }
 
 /// Maximum number of `argument <arg>` pkt-lines accepted by `upload-archive`.
@@ -6106,6 +6134,32 @@ mod tests {
         let loaded =
             load_blob_content_bounded(&blob.id, 256).expect("blob within max_bytes must succeed");
         assert_eq!(loaded, payload);
+    }
+
+    #[test]
+    fn resolve_local_archive_path_parses_file_urls_with_platform_rules() {
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                resolve_local_archive_path("file:///D:/repo").expect("Windows file URL"),
+                PathBuf::from(r"D:\repo")
+            );
+            assert_eq!(
+                resolve_local_archive_path("file:///D:/My%20Repo").expect("percent-decoded URL"),
+                PathBuf::from(r"D:\My Repo")
+            );
+        }
+        #[cfg(not(windows))]
+        {
+            assert_eq!(
+                resolve_local_archive_path("file:///tmp/repo").expect("POSIX file URL"),
+                PathBuf::from("/tmp/repo")
+            );
+        }
+        assert_eq!(
+            resolve_local_archive_path("C:/windows/repo").expect("plain local path"),
+            PathBuf::from("C:/windows/repo")
+        );
     }
 
     #[test]

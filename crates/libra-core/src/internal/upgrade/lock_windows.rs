@@ -243,6 +243,15 @@ mod tests {
     fn owned_dir() -> (tempfile::TempDir, InstallDir) {
         let temp = tempfile::tempdir().expect("tempdir");
         let path = temp.path().canonicalize().expect("canonical path");
+        #[cfg(windows)]
+        {
+            // `%TEMP%` may inherit writable ACEs for local groups (for example
+            // sandbox service accounts). Recreate the test directory with an
+            // explicit protected owner-only DACL so the production validation
+            // sees the same shape as a real user-owned install directory.
+            fs::remove_dir(&path).expect("remove inherited temp directory");
+            windows_fs::create_private_directory(&path).expect("create owner-only temp directory");
+        }
         let dir = InstallDir::open_validated(&path).expect("validated install directory");
         (temp, dir)
     }

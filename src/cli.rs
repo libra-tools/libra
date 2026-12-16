@@ -3985,6 +3985,10 @@ fn command_preflight(command: &Commands, structured_output: bool) -> CliResult<C
             }
         }
         Commands::Archive(args) if args.list => Ok(CommandPreflight::none()),
+        // `mergetool --tool-help` only probes PATH for built-in merge tools and
+        // its handler returns before repository discovery, so it works outside a
+        // repository like Git.
+        Commands::Mergetool(args) if args.tool_help => Ok(CommandPreflight::none()),
         #[cfg(unix)]
         Commands::Worktree(command::worktree::WorktreeArgs {
             command: command::worktree::WorktreeSubcommand::Umount { .. },
@@ -7866,6 +7870,11 @@ async fn parse_async_scoped_inner(
         let auto_maintenance_slot = std::sync::Arc::new(std::sync::Mutex::new(None));
         let no_replace_objects = args.no_replace_objects;
         let no_lazy_fetch = args.no_lazy_fetch;
+        let eol_config = if command_uses_worktree_eol_config(&args.command) {
+            Some(command::conversion_eol_config().await?)
+        } else {
+            None
+        };
         let raw_command_future = async {
             match args.command {
                 Commands::Init(cmd_args) => {
@@ -8262,6 +8271,15 @@ async fn parse_async_scoped_inner(
             }
             Ok(())
         };
+        let raw_command_future = async move {
+            match eol_config {
+                Some(config) => {
+                    crate::utils::worktree_conversion::with_eol_config(config, raw_command_future)
+                        .await
+                }
+                None => raw_command_future.await,
+            }
+        };
         let command_future = Box::pin(libra_core::utils::util::with_lazy_fetch_suppressed_if(
             no_lazy_fetch,
             libra_core::internal::replace::with_peel_suppressed_if(
@@ -8341,6 +8359,42 @@ async fn parse_async_scoped_inner(
         )
         .await
     }
+}
+
+/// Commands whose worktree reads or writes can invoke EOL conversion.
+fn command_uses_worktree_eol_config(command: &Commands) -> bool {
+    matches!(
+        command,
+        Commands::Clone(_)
+            | Commands::Status(_)
+            | Commands::Add(_)
+            | Commands::Rm(_)
+            | Commands::Mv(_)
+            | Commands::Restore(_)
+            | Commands::Stash(_)
+            | Commands::Lfs(_)
+            | Commands::Worktree(_)
+            | Commands::Hydrate(_)
+            | Commands::SparseCheckout(_)
+            | Commands::Am(_)
+            | Commands::Diff(_)
+            | Commands::DiffIndex(_)
+            | Commands::DiffFiles(_)
+            | Commands::ReadTree(_)
+            | Commands::CheckoutIndex(_)
+            | Commands::UpdateIndex(_)
+            | Commands::Commit(_)
+            | Commands::Switch(_)
+            | Commands::Checkout(_)
+            | Commands::Merge(_)
+            | Commands::Mergetool(_)
+            | Commands::Apply(_)
+            | Commands::Rebase(_)
+            | Commands::Reset(_)
+            | Commands::CherryPick(_)
+            | Commands::Pull(_)
+            | Commands::Revert(_)
+    )
 }
 
 const TEST_ENV_SENTINEL: &str = "LIBRA_TEST";

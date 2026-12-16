@@ -132,6 +132,259 @@ pub(crate) fn explicit_policy(attributes: &BTreeMap<String, AttributeState>) -> 
     }
 }
 
+/// `core.autocrlf` mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AutoCrlf {
+    #[default]
+    False,
+    True,
+    Input,
+}
+
+/// `core.eol` convention. `Native` resolves to CRLF on Windows and LF elsewhere.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CoreEol {
+    Crlf,
+    Lf,
+    #[default]
+    Native,
+}
+
+/// EOL conversion settings that affect both clean and smudge operations.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct EolConfig {
+    #[serde(default)]
+    autocrlf: AutoCrlf,
+    #[serde(default)]
+    core_eol: CoreEol,
+}
+
+impl EolConfig {
+    /// Parse `core.autocrlf` and `core.eol` values using Git-compatible names.
+    pub fn from_values(core_autocrlf: Option<&str>, core_eol: Option<&str>) -> Self {
+        let autocrlf = match core_autocrlf.map(str::trim) {
+            Some(value) if value.eq_ignore_ascii_case("input") => AutoCrlf::Input,
+            Some(value)
+                if value.eq_ignore_ascii_case("true")
+                    || value.eq_ignore_ascii_case("yes")
+                    || value.eq_ignore_ascii_case("on")
+                    || value == "1" =>
+            {
+                AutoCrlf::True
+            }
+            _ => AutoCrlf::False,
+        };
+        let core_eol = match core_eol.map(str::trim) {
+            Some(value) if value.eq_ignore_ascii_case("crlf") => CoreEol::Crlf,
+            Some(value) if value.eq_ignore_ascii_case("lf") => CoreEol::Lf,
+            _ => CoreEol::Native,
+        };
+        Self { autocrlf, core_eol }
+    }
+
+    fn target_crlf(self) -> bool {
+        match self.autocrlf {
+            AutoCrlf::True => true,
+            AutoCrlf::Input => false,
+            AutoCrlf::False => match self.core_eol {
+                CoreEol::Crlf => true,
+                CoreEol::Lf => false,
+                CoreEol::Native => cfg!(windows),
+            },
+        }
+    }
+
+    pub(crate) fn fingerprint(self) -> String {
+        format!("{:?}:{:?}", self.autocrlf, self.core_eol)
+    }
+}
+
+tokio::task_local! {
+    static CONVERSION_EOL_CONFIG: EolConfig;
+}
+
+/// Scope `core.autocrlf`/`core.eol` settings for worktree conversion calls made
+/// by one command invocation.
+pub async fn with_eol_config<T>(
+    config: EolConfig,
+    future: impl std::future::Future<Output = T>,
+) -> T {
+    CONVERSION_EOL_CONFIG.scope(config, future).await
+}
+
+/// Current command-scoped EOL configuration, or Git's portable defaults
+/// (`core.autocrlf=false`, `core.eol=native`) outside a CLI invocation.
+pub fn current_eol_config() -> EolConfig {
+    CONVERSION_EOL_CONFIG
+        .try_with(|config| *config)
+        .unwrap_or_default()
+}
+
+/// Effective clean policy, adding `core.autocrlf` fallback after explicit
+/// attributes. `-text` always wins over configured automatic conversion.
+pub(crate) fn effective_clean_policy(
+    attributes: &BTreeMap<String, AttributeState>,
+    config: EolConfig,
+) -> CleanPolicy {
+    let explicit = explicit_policy(attributes);
+    if explicit != CleanPolicy::Preserve {
+        return explicit;
+    }
+    if matches!(attributes.get("text"), Some(AttributeState::Unset))
+        || matches!(attributes.get("crlf"), Some(AttributeState::Unset))
+    {
+        return CleanPolicy::Preserve;
+    }
+    match config.autocrlf {
+        AutoCrlf::True | AutoCrlf::Input => CleanPolicy::Auto,
+        AutoCrlf::False => CleanPolicy::Preserve,
+    }
+}
+
+/// Checkout conversion target derived from attributes and repository config.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SmudgePolicy {
+    Preserve,
+    /// Materialize bare LF as CRLF. `auto_detect` keeps NUL/binary payloads
+    /// untouched for `text=auto` and `core.autocrlf=true`.
+    Crlf {
+        auto_detect: bool,
+    },
+}
+
+fn eol_attribute(attributes: &BTreeMap<String, AttributeState>) -> Option<bool> {
+    match attributes.get("eol") {
+        Some(AttributeState::Value(value)) if value == "crlf" => Some(true),
+        Some(AttributeState::Value(value)) if value == "lf" => Some(false),
+        _ => None,
+    }
+}
+
+/// Resolve checkout EOL behavior from `.gitattributes` plus `core.autocrlf` /
+/// `core.eol`, following Git's precedence: `-text` disables conversion, an
+/// explicit `eol` overrides configuration, otherwise explicit `text`/legacy
+/// `crlf` and `core.autocrlf` select the representation. As in Git, LF-target
+/// checkout leaves already-committed bytes untouched rather than stripping CR.
+pub fn resolve_smudge_policy(
+    attributes: &BTreeMap<String, AttributeState>,
+    config: EolConfig,
+) -> SmudgePolicy {
+    let text = attributes.get("text");
+    if matches!(text, Some(AttributeState::Unset)) {
+        return SmudgePolicy::Preserve;
+    }
+    let auto_detect = matches!(
+        text,
+        Some(AttributeState::Value(value)) if value == "auto"
+    );
+    let legacy_crlf = attributes.get("crlf");
+    if text.is_none()
+        && matches!(
+            legacy_crlf,
+            Some(AttributeState::Value(value)) if value == "input"
+        )
+    {
+        return SmudgePolicy::Preserve;
+    }
+    if let Some(crlf) = eol_attribute(attributes) {
+        return if crlf {
+            SmudgePolicy::Crlf { auto_detect }
+        } else {
+            SmudgePolicy::Preserve
+        };
+    }
+    let explicit_text = match text {
+        Some(AttributeState::Set) => Some(false),
+        Some(AttributeState::Value(value)) if value == "auto" => Some(true),
+        Some(AttributeState::Value(_)) => None,
+        Some(AttributeState::Unspecified) | None => match legacy_crlf {
+            Some(AttributeState::Set) => Some(false),
+            _ => None,
+        },
+        Some(AttributeState::Unset) => None,
+    };
+    let Some(auto_detect_for_text) = explicit_text else {
+        return match config.autocrlf {
+            AutoCrlf::True => SmudgePolicy::Crlf { auto_detect: true },
+            AutoCrlf::Input | AutoCrlf::False => SmudgePolicy::Preserve,
+        };
+    };
+    if config.target_crlf() {
+        SmudgePolicy::Crlf {
+            auto_detect: auto_detect_for_text,
+        }
+    } else {
+        SmudgePolicy::Preserve
+    }
+}
+
+/// Convert stored blob bytes to the worktree representation selected by
+/// attributes and `core.autocrlf`/`core.eol`.
+pub fn smudge_bytes(
+    bytes: Vec<u8>,
+    attributes: &BTreeMap<String, AttributeState>,
+    config: EolConfig,
+) -> Vec<u8> {
+    match resolve_smudge_policy(attributes, config) {
+        SmudgePolicy::Preserve => bytes,
+        SmudgePolicy::Crlf { auto_detect } => {
+            if auto_detect && TextStats::from_bytes(&bytes).is_binary() {
+                return bytes;
+            }
+            add_cr_before_bare_lf(bytes)
+        }
+    }
+}
+
+fn add_cr_before_bare_lf(bytes: Vec<u8>) -> Vec<u8> {
+    let mut bare_lfs = 0usize;
+    let mut previous = None;
+    for &byte in &bytes {
+        if byte == b'\n' && previous != Some(b'\r') {
+            bare_lfs += 1;
+        }
+        previous = Some(byte);
+    }
+    if bare_lfs == 0 {
+        return bytes;
+    }
+    let mut converted = Vec::with_capacity(bytes.len() + bare_lfs);
+    let mut previous = None;
+    for byte in bytes {
+        if byte == b'\n' && previous != Some(b'\r') {
+            converted.push(b'\r');
+        }
+        converted.push(byte);
+        previous = Some(byte);
+    }
+    converted
+}
+
+/// Resolve the checkout smudge policy for a path under `workdir`.
+pub fn worktree_smudge_policy(
+    workdir: &Path,
+    relative: &Path,
+    config: EolConfig,
+) -> io::Result<SmudgePolicy> {
+    let root = beneath::open_root(workdir)?;
+    let attributes = attributes::try_all_attribute_states_beneath(workdir, &root, relative)?;
+    Ok(resolve_smudge_policy(&attributes, config))
+}
+
+/// Smudge already-materialized blob bytes for a path beneath `workdir`.
+pub fn smudge_worktree_bytes(
+    workdir: &Path,
+    relative: &Path,
+    bytes: Vec<u8>,
+    config: EolConfig,
+) -> io::Result<Vec<u8>> {
+    let root = beneath::open_root(workdir)?;
+    let attributes = attributes::try_all_attribute_states_beneath(workdir, &root, relative)?;
+    Ok(smudge_bytes(bytes, &attributes, config))
+}
+
 /// Compact in place so converting an add input does not allocate a second copy.
 /// A lone CR and the final-newline state remain unchanged.
 fn clean_bytes(mut bytes: Vec<u8>, policy: ResolvedPolicy) -> Vec<u8> {
@@ -181,7 +434,7 @@ pub fn clean_captured_bytes(
         }
         _ => {}
     }
-    let policy = explicit_policy(&attributes);
+    let policy = effective_clean_policy(&attributes, current_eol_config());
     let stats = if policy == CleanPolicy::Auto {
         TextStats::from_bytes(&bytes)
     } else {
@@ -395,7 +648,7 @@ fn read_clean_blob_bytes_inner(
             consumed,
         });
     }
-    let policy = explicit_policy(&attributes);
+    let policy = effective_clean_policy(&attributes, current_eol_config());
     let stats = if policy == CleanPolicy::Auto {
         TextStats::from_bytes(&bytes)
     } else {
@@ -570,7 +823,42 @@ pub(crate) fn hash_clean_blob_beneath(
         let pointer = lfs::format_pointer_string(&hex::encode(hash.finish().as_ref()), before.len);
         return Ok(git_internal::internal::object::blob::Blob::from_content(&pointer).id);
     }
-    hash_clean_file_handle(file, explicit_policy(&states), index_has_text_crlf)
+    hash_clean_file_handle(
+        file,
+        effective_clean_policy(&states, context.eol),
+        index_has_text_crlf,
+    )
+}
+
+/// Hash the clean (index-format) representation of a worktree file beneath the
+/// current worktree without buffering the payload in memory. Symlink targets
+/// and LFS payloads hash as their staged blob representation.
+pub fn hash_clean_worktree_blob(
+    path: &Path,
+    index_has_text_crlf: impl FnOnce() -> io::Result<bool>,
+) -> io::Result<git_internal::hash::ObjectHash> {
+    let workdir = util::try_working_dir()?;
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        workdir.join(path)
+    };
+    let relative = absolute.strip_prefix(&workdir).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "blob path is outside the worktree",
+        )
+    })?;
+    let root = beneath::open_root(&workdir)?;
+    let context = attributes::ConversionAttributeContext::capture(&workdir)?;
+    hash_clean_blob_beneath(
+        &workdir,
+        &root,
+        relative,
+        &context,
+        None,
+        index_has_text_crlf,
+    )
 }
 
 /// One fixed-size advisory certificate per index directory. Only a complete
@@ -775,6 +1063,7 @@ mod tests {
         let context = attributes::ConversionAttributeContext {
             configured: None,
             info: vec![],
+            eol: EolConfig::default(),
         };
         for (path, expected) in [
             ("probe", b"inside\n".as_slice()),
@@ -804,6 +1093,7 @@ mod tests {
         let context = attributes::ConversionAttributeContext {
             configured: None,
             info: vec![],
+            eol: EolConfig::default(),
         };
         let key = "a".repeat(64);
         let dirs = [std::path::PathBuf::new()];
@@ -867,6 +1157,7 @@ mod tests {
         let context = attributes::ConversionAttributeContext {
             configured: Some(global.clone()),
             info: vec![info],
+            eol: EolConfig::default(),
         };
         let root = beneath::open_root(&workdir).unwrap();
         let raw = b"one\r\ntwo\r\n";
@@ -1029,5 +1320,238 @@ mod tests {
                 assert_eq!(actual, Blob::from_content_bytes(raw).id);
             }
         }
+    }
+
+    fn test_attributes(
+        text: Option<AttributeState>,
+        eol: Option<&str>,
+    ) -> BTreeMap<String, AttributeState> {
+        let mut attributes = BTreeMap::new();
+        if let Some(text) = text {
+            attributes.insert("text".to_string(), text);
+        }
+        if let Some(eol) = eol {
+            attributes.insert("eol".to_string(), AttributeState::Value(eol.to_string()));
+        }
+        attributes
+    }
+
+    fn clean_for_test(
+        bytes: &[u8],
+        attributes: &BTreeMap<String, AttributeState>,
+        config: EolConfig,
+    ) -> Vec<u8> {
+        let policy = effective_clean_policy(attributes, config);
+        let resolved = resolve_policy(
+            policy,
+            &TextStats::from_bytes(bytes),
+            CleanMode::Normal,
+            || Ok(false),
+        )
+        .unwrap();
+        clean_bytes(bytes.to_vec(), resolved)
+    }
+
+    #[test]
+    fn eol_config_parses_git_values_with_safe_defaults() {
+        assert_eq!(
+            EolConfig::from_values(Some("true"), Some("crlf")),
+            EolConfig {
+                autocrlf: AutoCrlf::True,
+                core_eol: CoreEol::Crlf,
+            }
+        );
+        assert_eq!(
+            EolConfig::from_values(Some("INPUT"), Some("LF")),
+            EolConfig {
+                autocrlf: AutoCrlf::Input,
+                core_eol: CoreEol::Lf,
+            }
+        );
+        assert_eq!(
+            EolConfig::from_values(Some("false"), Some("native")),
+            EolConfig {
+                autocrlf: AutoCrlf::False,
+                core_eol: CoreEol::Native,
+            }
+        );
+        assert_eq!(
+            EolConfig::from_values(Some("unexpected"), Some("unexpected")),
+            EolConfig::default()
+        );
+    }
+
+    #[test]
+    fn attribute_eol_smudge_and_clean_round_trip() {
+        let crlf = test_attributes(Some(AttributeState::Set), Some("crlf"));
+        let lf = test_attributes(Some(AttributeState::Set), Some("lf"));
+        let config = EolConfig::from_values(Some("false"), Some("lf"));
+
+        for input in [b"one\ntwo\n".as_slice(), b"one\r\ntwo\r\n".as_slice()] {
+            let cleaned = clean_for_test(input, &crlf, config);
+            assert_eq!(cleaned, b"one\ntwo\n");
+            let smudged = smudge_bytes(cleaned.clone(), &crlf, config);
+            assert_eq!(smudged, b"one\r\ntwo\r\n");
+            assert_eq!(clean_for_test(&smudged, &crlf, config), cleaned);
+        }
+
+        let cleaned = clean_for_test(b"one\r\ntwo\r\n", &lf, config);
+        assert_eq!(cleaned, b"one\ntwo\n");
+        let smudged = smudge_bytes(cleaned.clone(), &lf, config);
+        assert_eq!(smudged, b"one\ntwo\n");
+        // Git's LF smudge target leaves already-committed CRLF bytes untouched.
+        assert_eq!(
+            smudge_bytes(b"one\r\ntwo\r\n".to_vec(), &lf, config),
+            b"one\r\ntwo\r\n"
+        );
+        assert_eq!(clean_for_test(&smudged, &lf, config), cleaned);
+    }
+
+    #[test]
+    fn core_autocrlf_true_input_and_false_round_trip() {
+        let attributes = BTreeMap::new();
+        let crlf_input = b"one\r\ntwo\r\n".as_slice();
+        let lf_blob = b"one\ntwo\n".as_slice();
+
+        let auto_true = EolConfig::from_values(Some("true"), None);
+        let cleaned = clean_for_test(crlf_input, &attributes, auto_true);
+        assert_eq!(cleaned, lf_blob);
+        let smudged = smudge_bytes(cleaned.clone(), &attributes, auto_true);
+        assert_eq!(smudged, b"one\r\ntwo\r\n");
+        assert_eq!(clean_for_test(&smudged, &attributes, auto_true), cleaned);
+
+        let auto_input = EolConfig::from_values(Some("input"), None);
+        let cleaned = clean_for_test(crlf_input, &attributes, auto_input);
+        assert_eq!(cleaned, lf_blob);
+        let smudged = smudge_bytes(cleaned.clone(), &attributes, auto_input);
+        assert_eq!(smudged, lf_blob);
+        assert_eq!(clean_for_test(&smudged, &attributes, auto_input), cleaned);
+
+        let auto_false = EolConfig::from_values(Some("false"), None);
+        let cleaned = clean_for_test(crlf_input, &attributes, auto_false);
+        assert_eq!(cleaned, crlf_input);
+        let smudged = smudge_bytes(lf_blob.to_vec(), &attributes, auto_false);
+        assert_eq!(smudged, lf_blob);
+    }
+
+    #[test]
+    fn core_eol_controls_explicit_text_empty_attributes() {
+        let attributes = test_attributes(Some(AttributeState::Set), None);
+        let input = b"line\n".to_vec();
+        assert_eq!(
+            smudge_bytes(
+                input.clone(),
+                &attributes,
+                EolConfig::from_values(Some("false"), Some("crlf"))
+            ),
+            b"line\r\n"
+        );
+        assert_eq!(
+            smudge_bytes(
+                input.clone(),
+                &attributes,
+                EolConfig::from_values(Some("false"), Some("lf"))
+            ),
+            b"line\n"
+        );
+        let native: &[u8] = if cfg!(windows) {
+            b"line\r\n"
+        } else {
+            b"line\n"
+        };
+        assert_eq!(
+            smudge_bytes(
+                input.clone(),
+                &attributes,
+                EolConfig::from_values(Some("false"), Some("native"))
+            ),
+            native
+        );
+
+        let no_attributes = BTreeMap::new();
+        assert_eq!(
+            smudge_bytes(
+                input,
+                &no_attributes,
+                EolConfig::from_values(Some("false"), Some("crlf"))
+            ),
+            b"line\n"
+        );
+    }
+
+    #[test]
+    fn smudge_preserves_binary_and_honors_text_auto_vs_explicit_text() {
+        let binary = b"header\0line\n".to_vec();
+        let auto = test_attributes(Some(AttributeState::Value("auto".into())), Some("crlf"));
+        let config = EolConfig::from_values(Some("false"), None);
+        assert_eq!(smudge_bytes(binary.clone(), &auto, config), binary);
+        assert_eq!(binary, clean_for_test(&binary, &auto, config));
+
+        let no_attributes = BTreeMap::new();
+        assert_eq!(
+            smudge_bytes(
+                binary.clone(),
+                &no_attributes,
+                EolConfig::from_values(Some("true"), None)
+            ),
+            binary
+        );
+
+        let explicit_text = test_attributes(Some(AttributeState::Set), Some("crlf"));
+        assert_eq!(
+            smudge_bytes(binary, &explicit_text, config),
+            b"header\0line\r\n"
+        );
+    }
+
+    #[test]
+    fn parsed_binary_macro_and_eol_rules_round_trip() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            temp.path().join(".gitattributes"),
+            "*.bin binary\n*.bat text eol=crlf\n",
+        )
+        .unwrap();
+        let root = beneath::open_root(temp.path()).unwrap();
+        let config = EolConfig::from_values(Some("true"), None);
+
+        let binary_attributes =
+            attributes::try_all_attribute_states_beneath(temp.path(), &root, Path::new("tool.bin"))
+                .unwrap();
+        assert_eq!(
+            resolve_smudge_policy(&binary_attributes, config),
+            SmudgePolicy::Preserve
+        );
+        assert_eq!(
+            smudge_bytes(b"one\ntwo\n".to_vec(), &binary_attributes, config),
+            b"one\ntwo\n"
+        );
+        assert_eq!(
+            clean_for_test(b"one\r\ntwo\r\n", &binary_attributes, config),
+            b"one\r\ntwo\r\n"
+        );
+
+        let bat_attributes =
+            attributes::try_all_attribute_states_beneath(temp.path(), &root, Path::new("run.bat"))
+                .unwrap();
+        let cleaned = clean_for_test(b"echo hi\r\necho bye\r\n", &bat_attributes, config);
+        assert_eq!(cleaned, b"echo hi\necho bye\n");
+        let smudged = smudge_bytes(cleaned.clone(), &bat_attributes, config);
+        assert_eq!(smudged, b"echo hi\r\necho bye\r\n");
+        assert_eq!(clean_for_test(&smudged, &bat_attributes, config), cleaned);
+    }
+
+    #[test]
+    fn smudge_adds_only_missing_carry_returns_and_preserves_final_state() {
+        let attributes = test_attributes(Some(AttributeState::Set), Some("crlf"));
+        let config = EolConfig::default();
+        assert_eq!(
+            smudge_bytes(
+                b"one\r\ntwo\nthree\r\r\nend\nlast\r".to_vec(),
+                &attributes,
+                config
+            ),
+            b"one\r\ntwo\r\nthree\r\r\nend\r\nlast\r"
+        );
     }
 }

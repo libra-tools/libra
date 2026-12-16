@@ -21,9 +21,9 @@
 
 `text=auto`（可搭配 eol）与显式策略共用 worktree_conversion；流式统计 CRLF、孤立 CR、NUL、可打印/非打印字节，跨块保留 CR，并按固定 Git 规则忽略末尾 SUB。普通模式仅在非二进制 CRLF 输入上惰性检查 index stage 0、缺失时 stage 2 的实际 blob；历史非二进制 CRLF 阻止转换。`--renormalize` 跳过历史保护，仍保留二进制探测。
 
-只读比较和暂存传递同一已加载 index 上下文；对象只在现有 killable helper 内使用 local-only typed bounded reader，单对象证据限 32 MiB，不 hydrate、不创建对象目录、不缓存正文。缺失/损坏/超额报错，不映射成工作区删除。库调用沿用调用线程后备读取，不占用不可终止 dispatcher slot。conversion-v2 属性源指纹同时使旧 stat 证书和 dirty cache 失效；有效 warm stat 路径不新增对象读取。
+只读比较和暂存传递同一已加载 index 上下文；对象只在现有 killable helper 内使用 local-only typed bounded reader，单对象证据限 32 MiB，不 hydrate、不创建对象目录、不缓存正文。缺失/损坏/超额报错，不映射成工作区删除。库调用沿用调用线程后备读取，不占用不可终止 dispatcher slot。conversion-v3 属性/EOL 配置指纹同时使旧 stat 证书和 dirty cache 失效；有效 warm stat 路径不新增对象读取。
 
-新增 `i861_auto_` / `i861_failure_`、共享消费者与 TC-1324 两轨验证。无属性 autocrlf、safecrlf、自定义过滤器和 checkout smudge 仍不在支持范围。
+新增 `i861_auto_` / `i861_failure_`、共享消费者与 TC-1324 两轨验证。`core.autocrlf`/`core.eol` 与显式 text/eol 的 checkout smudge 已支持；`core.safecrlf`、自定义 clean/smudge 过滤器仍不在支持范围。
 
 ## 对比 Git 与兼容性
 

@@ -1,6 +1,11 @@
 //! Path builders for repository storage: index, objects, database, hooks, and attributes locations relative to the working directory.
 
-use std::{future::Future, io, path::PathBuf};
+use std::{
+    env,
+    future::Future,
+    io,
+    path::{Path, PathBuf},
+};
 
 use crate::utils::util;
 
@@ -91,6 +96,87 @@ pub fn hooks() -> PathBuf {
 
 pub fn attributes() -> PathBuf {
     util::working_dir().join(util::ATTRIBUTES)
+}
+
+/// Locate an executable on `PATH`.
+///
+/// On Windows an extensionless command such as `code` probes the extensions
+/// listed in `PATHEXT` (falling back to `.exe`, `.cmd`, `.bat`, `.com`) so
+/// command shims such as VS Code's `code.cmd` are found. Other platforms keep
+/// exact-name lookup behavior.
+pub fn find_executable_on_path(executable: &Path) -> Option<PathBuf> {
+    if executable.as_os_str().is_empty() {
+        return None;
+    }
+    let has_path_component = executable.is_absolute() || executable.components().count() > 1;
+    let path_var = env::var_os("PATH");
+    let extensions = windows_executable_extensions();
+    if has_path_component {
+        return find_executable_candidate(executable, &extensions);
+    }
+    let path_var = path_var?;
+    env::split_paths(&path_var)
+        .find_map(|directory| find_executable_candidate(&directory.join(executable), &extensions))
+}
+
+fn find_executable_candidate(candidate: &Path, extensions: &[String]) -> Option<PathBuf> {
+    if candidate.is_file() {
+        return Some(candidate.to_path_buf());
+    }
+    #[cfg(windows)]
+    if candidate.extension().is_none() {
+        let base = candidate.as_os_str().to_os_string();
+        for extension in extensions {
+            let mut with_extension = base.clone();
+            with_extension.push(extension);
+            let path = PathBuf::from(with_extension);
+            if path.is_file() {
+                return Some(path);
+            }
+        }
+    }
+    let _ = extensions;
+    None
+}
+
+#[cfg(windows)]
+fn windows_executable_extensions() -> Vec<String> {
+    const FALLBACKS: &[&str] = &[".exe", ".cmd", ".bat", ".com"];
+
+    let mut extensions = Vec::new();
+    if let Some(raw) = env::var_os("PATHEXT") {
+        for entry in raw.to_string_lossy().split(';') {
+            let entry = entry.trim();
+            if entry.is_empty() {
+                continue;
+            }
+            let normalized = if entry.starts_with('.') {
+                entry.to_string()
+            } else {
+                format!(".{entry}")
+            };
+            if !extensions
+                .iter()
+                .any(|existing: &String| existing.eq_ignore_ascii_case(&normalized))
+            {
+                extensions.push(normalized);
+            }
+        }
+    }
+    for fallback in FALLBACKS {
+        if !extensions
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(fallback))
+        {
+            extensions.push((*fallback).to_string());
+        }
+    }
+    extensions
+}
+
+#[cfg(not(windows))]
+fn windows_executable_extensions() -> Vec<String> {
+    Vec::new()
 }
 
 #[cfg(test)]

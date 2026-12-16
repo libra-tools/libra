@@ -1647,6 +1647,23 @@ fn materialize_entry_beneath(
     }
 
     let bytes = load_blob_bytes(storage, &entry.hash, MAX_CHECKOUT_BLOB_BYTES, &entry.name)?;
+    let workdir = util::try_working_dir().map_err(|err| {
+        CliError::fatal(format!("failed to resolve working tree: {err}"))
+            .with_stable_code(StableErrorCode::IoReadFailed)
+    })?;
+    let bytes = crate::utils::worktree_conversion::smudge_worktree_bytes(
+        &workdir,
+        Path::new(&entry.name),
+        bytes,
+        crate::utils::worktree_conversion::current_eol_config(),
+    )
+    .map_err(|err| {
+        CliError::fatal(format!(
+            "failed to convert line endings for '{}': {err}",
+            entry.name
+        ))
+        .with_stable_code(StableErrorCode::IoWriteFailed)
+    })?;
     let executable = (entry.mode & 0o111) != 0;
     let unix_mode = (if executable { 0o777 } else { 0o666 }) & !umask;
     let mut cursor = io::Cursor::new(bytes);

@@ -174,12 +174,7 @@ pub(crate) fn parse_merge_strategy_cli(name: &str) -> Result<RequestedMergeStrat
         return Err(format!("invalid merge strategy name '{name}'"));
     }
     let executable = format!("git-merge-{name}");
-    let found = std::env::var_os("PATH").is_some_and(|path| {
-        std::env::split_paths(&path).any(|dir| {
-            let candidate = dir.join(&executable);
-            candidate.is_file()
-        })
-    });
+    let found = crate::utils::path::find_executable_on_path(Path::new(&executable)).is_some();
     if !found {
         Err(format!("Could not find merge strategy '{name}'."))
     } else {
@@ -2084,7 +2079,10 @@ async fn attempt_external_merge_strategy(
         prepare_merge_autostash(options, output).await?;
     }
 
-    let mut command = std::process::Command::new(format!("git-merge-{name}"));
+    let executable = format!("git-merge-{name}");
+    let resolved = crate::utils::path::find_executable_on_path(Path::new(&executable))
+        .unwrap_or_else(|| PathBuf::from(&executable));
+    let mut command = Command::new(&resolved);
     for option in strategy_options {
         command.arg(external_strategy_option_name(*option));
     }
@@ -14413,6 +14411,40 @@ mod refine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    #[serial_test::serial(env)]
+    fn windows_merge_strategy_pathext_probe_finds_cmd_bat_and_exe() {
+        let bin = tempfile::tempdir().expect("tempdir bin");
+        for (name, ext) in [("cmdtool", "cmd"), ("battool", "bat"), ("extool", "exe")] {
+            fs::write(bin.path().join(format!("git-merge-{name}.{ext}")), b"MZ")
+                .expect("write strategy shim");
+        }
+
+        let _path = crate::utils::test::ScopedEnvVar::set("PATH", bin.path());
+        let _pathext = crate::utils::test::ScopedEnvVar::set("PATHEXT", ".EXE;.BAT;.CMD");
+
+        for (name, ext) in [("cmdtool", "cmd"), ("battool", "bat"), ("extool", "exe")] {
+            assert_eq!(
+                parse_merge_strategy_cli(name),
+                Ok(RequestedMergeStrategy::External(name.to_string()))
+            );
+            let found = crate::utils::path::find_executable_on_path(Path::new(&format!(
+                "git-merge-{name}"
+            )))
+            .expect("strategy shim must resolve");
+            let expected = format!("git-merge-{name}.{ext}");
+            let found_name = found
+                .file_name()
+                .and_then(|value| value.to_str())
+                .expect("resolved strategy name must be valid UTF-8");
+            assert!(
+                found_name.eq_ignore_ascii_case(&expected),
+                "expected {expected}, resolved {found_name}"
+            );
+        }
+    }
 
     #[test]
     fn conflict_cli_hints_preserve_both_resolution_and_abort_choices() {

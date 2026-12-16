@@ -16,6 +16,8 @@ libra restore --ignore-unmerged [--source <tree-ish>] <pathspec>...
 
 `libra restore` 从给定来源恢复工作树或索引中的文件。默认情况下（未指定 `--staged` 或 `--worktree` 时），它会从索引恢复工作树中的文件，实际效果是丢弃未暂存更改。使用 `--staged` 时，它从 HEAD（或指定的 `--source`）恢复索引，也就是取消暂存文件。同时使用 `-S` 和 `-W` 时，它会同时恢复索引和工作树。
 
+恢复工作树时，写回文件会应用共享 smudge 转换，遵循 `text`/`eol` 属性及 `core.autocrlf`/`core.eol`（`text=auto`/`autocrlf=true` 保留二进制内容）；`status` 使用对应的 clean 规则比较转换后的工作区，因此规范化后的文件报告为干净。
+
 对于新工作流，请直接使用 `libra restore`。`libra checkout -- <path>` 和 `libra checkout <tree-ish> -- <path>` 仅作为此路径恢复行为的 Git 兼容别名被接受。
 
 `--staged` 恢复在来源中缺失该路径时会移除 intent-to-add 条目（`libra add -N`），而不是保留空 blob

@@ -68,8 +68,10 @@ Reading files or attribute sources can also fail; without `--ignore-errors`,
 `add` does not save a partially updated index.
 
 `-text` disables conversion. LFS pointers and symlink targets retain their own
-representation. Configuration fallback through `core.autocrlf`, `core.safecrlf`,
-custom clean/smudge filters and CRLF checkout conversion remain unsupported.
+representation. `core.autocrlf=true|input|false`, `core.eol=crlf|lf|native`, and
+checkout/restore smudge conversion for `text`/`eol` attributes are supported;
+`core.safecrlf`, custom clean/smudge filters and `working-tree-encoding` remain
+unsupported.
 
 ## Options
 

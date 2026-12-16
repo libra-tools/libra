@@ -45,9 +45,9 @@ const WRITE_BACKOFF_MAX_MS: u64 = 25;
 const READ_ONLY_HANDOVER_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Byte offset of `redb 5.0`'s `WRITER_BYTE` (`1 << 62`); `SHARED_WRITER_BYTE`
 /// is immediately adjacent at `WRITER_BYTE + 1`.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 const REDB_WRITER_LOCK_START: u64 = 1u64 << 62;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 const REDB_WRITER_LOCK_LEN: u64 = 2;
 
 /// Complete set of cache and concurrency profiles for opening a `.redb` file.
@@ -253,7 +253,39 @@ fn has_live_redb_writer_lock(path: &Path) -> bool {
     i64::from(lock.l_type) != i64::from(libc::F_UNLCK)
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn has_live_redb_writer_lock(path: &Path) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+
+    // Redb holds a shared LockFileEx lock on SHARED_WRITER_BYTE while a
+    // MultiWriter handle is open. Open a separate handle with compatible
+    // sharing, then probe the WRITER_BYTE/SHARED_WRITER_BYTE pair with a
+    // non-blocking exclusive range lock: a conflict means a live writer exists.
+    let file = match fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) => {
+            let code = error.raw_os_error();
+            return code == Some(32) || code == Some(33);
+        }
+    };
+    crate::utils::windows_fs::byte_range_lock_conflicts(
+        &file,
+        REDB_WRITER_LOCK_START,
+        REDB_WRITER_LOCK_LEN,
+    )
+    .unwrap_or(false)
+}
+
+#[cfg(not(any(unix, windows)))]
 fn has_live_redb_writer_lock(_path: &Path) -> bool {
     false
 }
@@ -1816,7 +1848,6 @@ mod tests {
         assert_eq!(table.get("after_repair").unwrap().unwrap().value(), "ok");
     }
 
-    #[cfg(unix)]
     #[test]
     fn live_writer_lock_probe_distinguishes_active_writer_from_idle_db() {
         let dir = tempdir().expect("tempdir");

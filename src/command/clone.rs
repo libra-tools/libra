@@ -851,14 +851,14 @@ fn materialize_cone_entries() -> Result<(), CloneError> {
                 })?;
             }
         } else {
-            std::fs::write(path, &blob.data).map_err(|source| CloneError::SetupFailed {
+            crate::utils::worktree_blob::write_worktree_blob(
+                path,
+                &blob.data,
+                entry.mode == 0o100755,
+            )
+            .map_err(|source| CloneError::SetupFailed {
                 message: format!("failed to write '{}': {source}", entry.name),
             })?;
-            #[cfg(unix)]
-            if entry.mode == 0o100755 {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755));
-            }
         }
     }
     Ok(())

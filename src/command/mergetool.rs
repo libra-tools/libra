@@ -10,7 +10,7 @@
 
 use std::{
     collections::BTreeSet,
-    env, fs,
+    fs,
     io::{self, IsTerminal, Write},
     path::{Path, PathBuf},
     process::Command,
@@ -218,18 +218,31 @@ async fn select_tool(explicit: Option<String>) -> CliResult<ToolSelection> {
         // trusted command string.
         None
     } else {
-        let executable = configured_path.unwrap_or_else(|| PathBuf::from(&name));
-        if !executable_is_available(&executable) {
+        let (requested, resolved) = match configured_path {
+            Some(path) => {
+                let resolved = crate::utils::path::find_executable_on_path(&path);
+                (path, resolved)
+            }
+            None => {
+                let candidates = builtin_executable_names(&name);
+                let requested = PathBuf::from(candidates.first().copied().unwrap_or(name.as_str()));
+                let resolved = candidates.iter().find_map(|candidate| {
+                    crate::utils::path::find_executable_on_path(Path::new(candidate))
+                });
+                (requested, resolved)
+            }
+        };
+        let Some(resolved) = resolved else {
             return Err(CliError::failure(format!(
                 "merge tool '{name}' is not available as '{}'",
-                executable.display()
+                requested.display()
             ))
             .with_stable_code(StableErrorCode::CliInvalidTarget)
             .with_hint(format!(
                 "install it on PATH or configure '{path_key}' with its executable path"
             )));
-        }
-        Some(executable)
+        };
+        Some(resolved)
     };
 
     Ok(ToolSelection {
@@ -300,7 +313,9 @@ fn render_tool_help() -> CliResult<()> {
     let mut out = io::stdout().lock();
     writeln!(out, "Built-in merge tools:").map_err(write_error)?;
     for tool in BUILTIN_TOOLS {
-        let available = executable_is_available(Path::new(tool));
+        let available = builtin_executable_names(tool).iter().any(|executable| {
+            crate::utils::path::find_executable_on_path(Path::new(executable)).is_some()
+        });
         writeln!(
             out,
             "  {tool:<8} {}",
@@ -320,14 +335,12 @@ fn write_error(error: io::Error) -> CliError {
         .with_stable_code(StableErrorCode::IoWriteFailed)
 }
 
-fn executable_is_available(executable: &Path) -> bool {
-    if executable.components().count() > 1 || executable.is_absolute() {
-        return executable.is_file();
+fn builtin_executable_names(tool: &str) -> Vec<&str> {
+    match tool {
+        // VS Code's CLI is `code`/`code.cmd`, not `vscode`.
+        "vscode" => vec!["code", "vscode"],
+        other => vec![other],
     }
-    let Some(path) = env::var_os("PATH") else {
-        return false;
-    };
-    env::split_paths(&path).any(|directory| directory.join(executable).is_file())
 }
 
 fn conflict_stages(index: &Index, conflict: &str) -> CliResult<ConflictStages> {
@@ -749,6 +762,38 @@ mod tests {
                 & 0o777,
             0o700
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[serial_test::serial(env)]
+    fn windows_pathext_probe_finds_cmd_bat_and_exe_tools() {
+        let bin = tempfile::tempdir().expect("tempdir bin");
+        fs::write(bin.path().join("tool-cmd.cmd"), b"@echo off\r\n").expect("write cmd");
+        fs::write(bin.path().join("tool-bat.bat"), b"@echo off\r\n").expect("write bat");
+        fs::write(bin.path().join("tool-exe.exe"), b"MZ").expect("write exe");
+        fs::write(bin.path().join("tool-custom.ps1"), b"Write-Output ok").expect("write ps1");
+
+        let _path = crate::utils::test::ScopedEnvVar::set("PATH", bin.path());
+        let _pathext = crate::utils::test::ScopedEnvVar::set("PATHEXT", ".CMD;.EXE;.PS1");
+
+        for (command, expected) in [
+            ("tool-cmd", "tool-cmd.cmd"),
+            ("tool-bat", "tool-bat.bat"),
+            ("tool-exe", "tool-exe.exe"),
+            ("tool-custom", "tool-custom.ps1"),
+        ] {
+            let found = crate::utils::path::find_executable_on_path(Path::new(command))
+                .unwrap_or_else(|| panic!("missing {expected}"));
+            let found_name = found
+                .file_name()
+                .and_then(|name| name.to_str())
+                .expect("resolved tool name must be valid UTF-8");
+            assert!(
+                found_name.eq_ignore_ascii_case(expected),
+                "expected {expected}, resolved {found_name}"
+            );
+        }
     }
 
     #[test]

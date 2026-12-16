@@ -18,6 +18,7 @@
 //! - `--ai-list-types`:      list all AI object types present in history
 
 use std::{
+    collections::BTreeMap,
     io::{BufRead, BufWriter, Read, Write},
     path::Path,
     sync::Arc,
@@ -3133,88 +3134,15 @@ fn find_attr_value<'a>(attrs: &'a [(String, AttributeState)], name: &str) -> Opt
     })
 }
 
-fn is_binary_bytes(bytes: &[u8]) -> bool {
-    let mut printable = 0u64;
-    let mut nonprintable = 0u64;
-    let mut pending_cr = false;
-    let mut final_sub = false;
-    for &byte in bytes {
-        if pending_cr && byte != b'\n' {
-            return true;
-        }
-        pending_cr = byte == b'\r';
-        final_sub = byte == 0x1a;
-        match byte {
-            b'\r' | b'\n' => {}
-            0 => return true,
-            8 | 9 | 12 | 27 => printable += 1,
-            1..=31 | 127 => nonprintable += 1,
-            _ => printable += 1,
-        }
-    }
-    pending_cr || (printable >> 7) < nonprintable.saturating_sub(u64::from(final_sub))
-}
-
-fn convert_lf_to_crlf(data: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(data.len());
-    let mut prev_cr = false;
-    for &byte in data {
-        if byte == b'\n' && !prev_cr {
-            out.push(b'\r');
-        }
-        out.push(byte);
-        prev_cr = byte == b'\r';
-    }
-    out
-}
-
 fn apply_eol_smudge(
     data: &[u8],
     attrs: &[(String, AttributeState)],
     core_autocrlf: Option<&str>,
     core_eol: Option<&str>,
 ) -> Vec<u8> {
-    let find = |key: &str| attrs.iter().find(|(k, _)| k == key).map(|(_, state)| state);
-    let mut is_auto = false;
-    let is_text = match find("text") {
-        Some(AttributeState::Unset) => return data.to_vec(),
-        Some(AttributeState::Set) => true,
-        Some(AttributeState::Value(v)) if v == "auto" => {
-            is_auto = true;
-            true
-        }
-        _ => match find("crlf") {
-            Some(AttributeState::Unset) => return data.to_vec(),
-            Some(AttributeState::Set) => true,
-            Some(AttributeState::Value(v)) if v == "input" => return data.to_vec(),
-            _ => false,
-        },
-    };
-
-    let want_crlf = match find("eol") {
-        Some(AttributeState::Value(v)) if v == "crlf" => true,
-        Some(AttributeState::Value(v)) if v == "lf" => false,
-        _ => {
-            let auto_true = core_autocrlf.is_some_and(|v| v.eq_ignore_ascii_case("true"));
-            let eol_crlf = core_eol.is_some_and(|v| v.eq_ignore_ascii_case("crlf"));
-            if is_text {
-                auto_true || eol_crlf
-            } else if auto_true {
-                is_auto = true;
-                true
-            } else {
-                false
-            }
-        }
-    };
-
-    if !want_crlf {
-        return data.to_vec();
-    }
-    if is_auto && is_binary_bytes(data) {
-        return data.to_vec();
-    }
-    convert_lf_to_crlf(data)
+    let attributes: BTreeMap<_, _> = attrs.iter().cloned().collect();
+    let config = crate::utils::worktree_conversion::EolConfig::from_values(core_autocrlf, core_eol);
+    crate::utils::worktree_conversion::smudge_bytes(data.to_vec(), &attributes, config)
 }
 
 fn shell_single_quote(value: &str) -> String {

@@ -41,7 +41,7 @@ TAR 与 ZIP 归档均按需发出显式目录条目（`0755`，末尾带 `/`）�
 | `--add-file=<file>` | | 将未跟踪的工作树普通文件按其相对路径加入归档（位于前方最近 `--prefix` 下）。可重复；不受 `[PATH]...` 过滤；拒绝符号链接、非常规文件、绝对路径与 `..`。 | 无 |
 | `--add-virtual-file=<path>:<content>` | | 添加内联文件，内容直接来自命令行而不读取工作树。支持 Git C 风格引号路径（如 `"a:b":content`）；可重复；拒绝空名、缺冒号、未闭引号、绝对路径、`..` 与 `.libra`。 | 无 |
 | `--worktree-attributes` | | 使用工作树根属性文件而不是归档树计算 `export-ignore`。 | false |
-| `--remote=<repo>` | | 从远端仓库归档（支持当前仓库 `.`、其他本地路径/URL 或已配置远端）；与 `--add-file`/`--add-virtual-file` 互斥；默认拒绝不可达对象 OID（除非配置 `uploadarchive.allowUnreachable=true`）（`GAW-03`）。 | 无 |
+| `--remote=<repo>` | | 从远端仓库归档（支持当前仓库 `.`、其他本地路径/URL 或已配置远端）；与 `--add-file`/`--add-virtual-file` 互斥；默认拒绝不可达对象 OID（除非配置 `uploadarchive.allowUnreachable=true`）（`GAW-03`）。本地 `file://` URL 按平台路径规则解析（Windows 下 `file:///D:/repo` 解析为 `D:\repo`）；本地 Git 仓库优先调用 `PATH` 上的 `git-upload-archive`，否则回退到 `git upload-archive`。 | 无 |
 | `--exec=<cmd>` | | 配合 `--remote=<repo>` 指定远端 `upload-archive` 可执行程序路径（`GAW-03`）。 | 默认 upload-archive |
 | `-0`..`-9` / `--compression-level <0-9>` | | `tar.gz`/`tar.bz2`/`zip` 的压缩级别（普通 `tar` 忽略）。`-0`..`-9` 与 `--compression-level` 混用时按命令行顺序最后值生效。ZIP 级别 0 使用 Stored、1–9 使用 Deflated；bzip2 将 0 映射为 1。 | 格式默认值 |
 | `--mtime <time>` | | 设置所有归档条目的修改时间，支持 `YYYY-MM-DD`、`YYYY-MM-DD HH:MM:SS ±HHMM`、RFC 3339、ISO 8601 basic 数字偏移（`YYYY-MM-DDTHH:MM:SS±HHMM`）、相对时间或 Unix 时间戳。 | 提交 committer time / 树当前时间 |
