@@ -993,9 +993,18 @@ pub fn raw_path_base64(path: &Path) -> Option<String> {
 /// display forms. Undecodable bytes become `\ooo` octal escapes rather than
 /// `U+FFFD`, so distinct filenames stay distinct in the payload. The quoting
 /// wrapper is stripped: JSON supplies its own quoting.
-fn json_path_string(path: &Path, quote_path: bool) -> String {
+pub(super) fn json_path_string(path: &Path, quote_path: bool) -> String {
     match path.to_str() {
-        Some(text) => text.to_string(),
+        Some(text) => {
+            #[cfg(windows)]
+            {
+                crate::utils::index_path::normalize(text).into_owned()
+            }
+            #[cfg(not(windows))]
+            {
+                text.to_string()
+            }
+        }
         None => {
             let quoted = quote_pathname(path, quote_path);
             quoted
@@ -1550,12 +1559,11 @@ fn write_rename_porcelain_v2(
     } else {
         &old_workdir
     };
-    let index_str = index_key
-        .to_str()
+    let index_str = crate::utils::index_path::key_from_path(index_key)
         .ok_or_else(|| missing("index (non-UTF-8 path)", index_key))?;
     let (mode_index, hash_index) = metadata
         .index
-        .get(index_str, 0)
+        .get(&index_str, 0)
         .map(|entry| (entry.mode, entry.hash.to_string()))
         .ok_or_else(|| missing("index", index_key))?;
     let (mode_head, hash_head) = if staged_rename || head_from_tree {
@@ -1775,7 +1783,9 @@ fn output_porcelain_v2(
         // a subdirectory and fall back to fabricated `100644`/zero-hash
         // metadata (2026-08-06 R0-5 review).
         let workdir_path = file.clone();
-        let file_str = workdir_path.to_str().unwrap_or_default();
+        let file_str = workdir_path.to_string_lossy();
+        let file_key = crate::utils::index_path::key_from_path(&workdir_path)
+            .unwrap_or_else(|| crate::utils::index_path::normalize(file_str.as_ref()).into_owned());
 
         // WT-06: Git treats an intent-to-add entry as ABSENT on the index
         // side of a porcelain v2 record (`1 .A N... 000000 000000 100644
@@ -1784,7 +1794,7 @@ fn output_porcelain_v2(
         let is_intent_to_add = intent_to_add.iter().any(|path| path == &file);
         let (mode_index, hash_index) = if is_intent_to_add {
             (0, zero_hash.clone())
-        } else if let Some(entry) = metadata.index.get(file_str, 0) {
+        } else if let Some(entry) = metadata.index.get(&file_key, 0) {
             (entry.mode, entry.hash.to_string())
         } else if staged_status == 'D' {
             // Semantically absent: the deletion is staged, so stage 0 has
@@ -2287,7 +2297,13 @@ fn write_raw_path(writer: &mut impl Write, path: &Path) -> io::Result<()> {
         use std::os::unix::ffi::OsStrExt;
         writer.write_all(path.as_os_str().as_bytes())
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        let display = path.to_string_lossy();
+        let normalized = crate::utils::index_path::normalize(display.as_ref());
+        writer.write_all(normalized.as_bytes())
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         write!(writer, "{}", path.display())
     }

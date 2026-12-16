@@ -488,10 +488,10 @@ fn classify_manual_mark(
 ) -> ManualMarkClass {
     use crate::internal::dirty;
     let native = dirty::stored_path_to_native(stored);
-    let Some(path_str) = native.to_str() else {
+    let Some(path_key) = crate::utils::index_path::key_from_path(&native) else {
         return ManualMarkClass::Dirty(dirty::KIND_NEW); // undecodable: over-report
     };
-    let tracked = index.tracked(path_str, 0);
+    let tracked = index.tracked(&path_key, 0);
     let abs = workdir.join(&native);
     // Tri-state stat (§B.6.0.1): EACCES must not masquerade as absence, or a
     // tracked-but-unreadable path is reported deleted and a manual mark on
@@ -508,7 +508,7 @@ fn classify_manual_mark(
         (true, true) => {
             // Content confirm (no stat shortcut: manual marks are few, and a
             // wrong stat shortcut here would silently drop a real edit).
-            match cached_entry_modified(index, path_str, &abs, file_mode, conversion) {
+            match cached_entry_modified(index, &path_key, &abs, file_mode, conversion) {
                 Ok(false) => ManualMarkClass::Clean,
                 Ok(true) => ManualMarkClass::Dirty(dirty::KIND_MODIFIED),
                 // Readable metadata but an unreadable body: still "cannot
@@ -684,7 +684,7 @@ pub(super) async fn run_status_cache_mode(
             dirty::KIND_NEW => {
                 // An undecodable stored path cannot be re-verified — keep it
                 // (the cache must never under-report a recorded fact).
-                let Some(path_str) = native.to_str() else {
+                let Some(path_key) = crate::utils::index_path::key_from_path(&native) else {
                     unstaged.new.push(native);
                     continue;
                 };
@@ -709,7 +709,7 @@ pub(super) async fn run_status_cache_mode(
                     continue;
                 }
                 let still = !verify
-                    || (matches!(state, CachedPathState::Exists) && !index.tracked(path_str, 0));
+                    || (matches!(state, CachedPathState::Exists) && !index.tracked(&path_key, 0));
                 if still {
                     unstaged.new.push(native);
                     if verify {
@@ -720,7 +720,7 @@ pub(super) async fn run_status_cache_mode(
                 }
             }
             dirty::KIND_MODIFIED => {
-                let Some(path_str) = native.to_str() else {
+                let Some(path_key) = crate::utils::index_path::key_from_path(&native) else {
                     unstaged.modified.push(native);
                     continue;
                 };
@@ -745,11 +745,11 @@ pub(super) async fn run_status_cache_mode(
                 // that demonstrably could not inspect the file.
                 let mut still = !verify;
                 if verify {
-                    still = index.tracked(path_str, 0)
+                    still = index.tracked(&path_key, 0)
                         && matches!(state, CachedPathState::Exists)
                         && match cached_entry_modified(
                             &index,
-                            path_str,
+                            &path_key,
                             &abs,
                             file_mode,
                             &conversion,
@@ -771,7 +771,7 @@ pub(super) async fn run_status_cache_mode(
                 }
             }
             dirty::KIND_DELETED => {
-                let Some(path_str) = native.to_str() else {
+                let Some(path_key) = crate::utils::index_path::key_from_path(&native) else {
                     unstaged.deleted.push(native);
                     continue;
                 };
@@ -792,7 +792,7 @@ pub(super) async fn run_status_cache_mode(
                     continue;
                 }
                 let still = !verify
-                    || (index.tracked(path_str, 0) && matches!(state, CachedPathState::Gone));
+                    || (index.tracked(&path_key, 0) && matches!(state, CachedPathState::Gone));
                 if still {
                     unstaged.deleted.push(native);
                     if verify {

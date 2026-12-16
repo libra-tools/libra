@@ -32,7 +32,7 @@ use crate::{
         error::{CliError, CliResult, StableErrorCode},
         object_ext::TreeExt,
         output::{OutputConfig, emit_json_data},
-        path,
+        path, path_case,
         text::levenshtein,
         util,
         util::get_commit_base,
@@ -1304,7 +1304,9 @@ fn target_index_for_commit(commit_id: &ObjectHash) -> Result<Index, SwitchError>
     })?;
     let mut index = Index::new();
     for (rel_path, hash, mode) in items {
-        let name = util::path_to_string(&rel_path);
+        let name = crate::utils::index_path::key_from_path(&rel_path).unwrap_or_else(|| {
+            crate::utils::index_path::normalize(&util::path_to_string(&rel_path)).into_owned()
+        });
         let mut entry = git_internal::internal::index::IndexEntry::new_from_blob(name, hash, 0);
         entry.mode = match mode {
             TreeItemMode::Blob => 0o100644,
@@ -1424,6 +1426,9 @@ async fn plan_two_way_switch(
         None => HashMap::new(),
     };
     let target_tree = commit_tree_entry_map(&target_commit)?;
+    let ignore_case = path_case::effective_ignore_case()
+        .await
+        .map_err(|error| SwitchError::StatusCheck(error.to_string()))?;
 
     let unstaged_dirty: HashSet<PathBuf> = unstaged
         .modified
@@ -1463,7 +1468,8 @@ async fn plan_two_way_switch(
         let head_entry = head_tree.get(&dirty);
         let target_entry = target_tree.get(&dirty);
         let df_collision = target_tree.keys().any(|target_path| {
-            target_path != &dirty && worktree::paths_conflict(&dirty, target_path)
+            target_path != &dirty
+                && worktree::paths_conflict_with_ignore_case(&dirty, target_path, ignore_case)
         });
         if head_entry == target_entry && !df_collision {
             preserve_paths.insert(dirty);
@@ -1475,9 +1481,8 @@ async fn plan_two_way_switch(
         // the working tree has an unstaged edit on that matching entry, add it
         // to `preserve_paths` so the worktree modification survives untouched.
         if !df_collision {
-            let index_entry = dirty
-                .to_str()
-                .and_then(|s| current_index.get(s, 0))
+            let index_entry = crate::utils::index_path::key_from_path(&dirty)
+                .and_then(|key| current_index.get(&key, 0))
                 .filter(|entry| !entry.flags.intent_to_add)
                 .map(|entry| (entry.hash, entry.mode));
             let target_normalized = target_entry.map(|(hash, mode)| {
@@ -1557,6 +1562,14 @@ pub(crate) fn ensure_no_untracked_overwrite(target_commit: ObjectHash) -> Result
     ensure_no_untracked_overwrite_with_preserve(target_commit, &empty_preserve)
 }
 
+fn effective_ignore_case_for_switch() -> Result<bool, SwitchError> {
+    let workdir = util::try_working_dir().map_err(|error| {
+        SwitchError::StatusCheck(format!("failed to locate working tree: {error}"))
+    })?;
+    path_case::effective_ignore_case_for_dir_sync(&workdir)
+        .map_err(|error| SwitchError::StatusCheck(error.to_string()))
+}
+
 fn ensure_no_untracked_overwrite_with_preserve(
     target_commit: ObjectHash,
     preserve_paths: &HashSet<PathBuf>,
@@ -1567,12 +1580,17 @@ fn ensure_no_untracked_overwrite_with_preserve(
         worktree::untracked_workdir_paths(&current_index).map_err(SwitchError::StatusCheck)?;
     let mut target_index = target_index_for_commit(&target_commit)?;
     for path in preserve_paths {
-        if let Some(path_str) = path.to_str() {
-            target_index.remove(path_str, 0);
+        if let Some(path_key) = crate::utils::index_path::key_from_path(path) {
+            target_index.remove(&path_key, 0);
         }
     }
 
-    if let Some(conflict) = worktree::untracked_overwrite_path(&untracked_paths, &target_index) {
+    let ignore_case = effective_ignore_case_for_switch()?;
+    if let Some(conflict) = worktree::untracked_overwrite_path_with_ignore_case(
+        &untracked_paths,
+        &target_index,
+        ignore_case,
+    ) {
         return Err(SwitchError::UntrackedOverwrite(
             conflict.display().to_string(),
         ));
@@ -1594,13 +1612,17 @@ pub(crate) fn ensure_no_untracked_overwrite_for_force(
     let untracked_paths =
         worktree::untracked_workdir_paths(&current_index).map_err(SwitchError::StatusCheck)?;
     let target_index = target_index_for_commit(&target_commit)?;
-    let target_tracked: HashSet<PathBuf> = target_index
+    let target_tracked: Vec<PathBuf> = target_index
         .tracked_entries(0)
         .into_iter()
         .map(|entry| PathBuf::from(&entry.name))
         .collect();
+    let ignore_case = effective_ignore_case_for_switch()?;
     for untracked in untracked_paths {
-        if target_tracked.contains(&untracked) {
+        if target_tracked
+            .iter()
+            .any(|target| worktree::paths_equal_with_ignore_case(&untracked, target, ignore_case))
+        {
             return Err(SwitchError::UntrackedOverwrite(
                 untracked.display().to_string(),
             ));

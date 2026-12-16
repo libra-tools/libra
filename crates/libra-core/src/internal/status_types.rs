@@ -43,15 +43,18 @@ impl Changes {
         [&mut change.new, &mut change.modified, &mut change.deleted]
             .into_iter()
             .for_each(|paths| {
-                *paths = paths.iter().map(util::workdir_to_current).collect();
+                *paths = paths
+                    .iter()
+                    .map(|path| normalize_status_path(util::workdir_to_current(path)))
+                    .collect();
             });
         change.renamed = change
             .renamed
             .into_iter()
             .map(|(old, new)| {
                 (
-                    util::workdir_to_current(&old),
-                    util::workdir_to_current(&new),
+                    normalize_status_path(util::workdir_to_current(&old)),
+                    normalize_status_path(util::workdir_to_current(&new)),
                 )
             })
             .collect();
@@ -71,6 +74,20 @@ impl Changes {
         self.modified.extend(other.modified);
         self.deleted.extend(other.deleted);
         self.renamed.extend(other.renamed);
+    }
+}
+
+/// Convert native relative separators to the `/` form used by status output.
+fn normalize_status_path(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        PathBuf::from(
+            crate::utils::index_path::normalize(path.to_string_lossy().as_ref()).into_owned(),
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        path
     }
 }
 
@@ -253,9 +270,16 @@ pub fn quote_pathname_bytes(path: &Path, quote_path: bool) -> Vec<u8> {
         use std::os::unix::ffi::OsStrExt;
         path.as_os_str().as_bytes()
     };
-    #[cfg(not(unix))]
+    // Windows worktree paths arrive with native `\` separators, but status
+    // output follows Git's repository-relative `/` spelling before C-quoting.
+    #[cfg(windows)]
+    let normalized =
+        crate::utils::index_path::normalize(path.to_string_lossy().as_ref()).into_owned();
+    #[cfg(windows)]
+    let bytes: &[u8] = normalized.as_bytes();
+    #[cfg(not(any(unix, windows)))]
     let display = path.display().to_string();
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     let bytes: &[u8] = display.as_bytes();
     let needs_escape =
         |b: u8| b < 0x20 || b == 0x7f || b == b'"' || b == b'\\' || (quote_path && b >= 0x80);
@@ -279,4 +303,37 @@ pub fn quote_pathname_bytes(path: &Path, quote_path: bool) -> Vec<u8> {
     }
     out.push(b'"');
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn quote_pathname_bytes_normalizes_windows_separators() {
+        let path = Path::new(r"sub\dir\a.txt");
+        assert_eq!(quote_pathname_bytes(path, false), b"sub/dir/a.txt");
+        assert_eq!(quote_pathname(path, true), "sub/dir/a.txt");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn relative_status_paths_use_forward_slashes() {
+        assert_eq!(
+            normalize_status_path(PathBuf::from(r"sub\dir\a.txt")).to_string_lossy(),
+            "sub/dir/a.txt"
+        );
+        assert_eq!(
+            normalize_status_path(PathBuf::from(r"sub\dir\")).to_string_lossy(),
+            "sub/dir/"
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn quote_pathname_bytes_keeps_literal_backslash_outside_windows() {
+        let path = Path::new(r"sub\dir\a.txt");
+        assert_eq!(quote_pathname_bytes(path, false), br#""sub\\dir\\a.txt""#);
+    }
 }

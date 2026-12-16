@@ -478,17 +478,7 @@ fn effective_bounded_max_paths(configured: usize) -> usize {
 }
 
 fn bounded_json_path_string(path: &Path, quote_path: bool) -> String {
-    match path.to_str() {
-        Some(text) => text.to_string(),
-        None => {
-            let quoted = quote_pathname(path, quote_path);
-            quoted
-                .strip_prefix('"')
-                .and_then(|rest| rest.strip_suffix('"'))
-                .map(str::to_string)
-                .unwrap_or(quoted)
-        }
-    }
+    output::json_path_string(path, quote_path)
 }
 
 /// Build the `data` JSON object for `libra status --json`, capping every
@@ -1897,8 +1887,8 @@ fn reconcile_enotdir_replaced_blocked_paths(
                 "cannot inspect '{}': io_error",
                 quote_pathname(&event.path, data.quote_path)
             ));
-            let path_key = util::path_to_string(&event.path);
-            if let Some(entry) = index.get(&path_key, 0)
+            if let Some(path_key) = crate::utils::index_path::key_from_path(&event.path)
+                && let Some(entry) = index.get(&path_key, 0)
                 && !entry.flags.skip_worktree
                 && !entry.flags.assume_valid
                 && entry.mode & 0o170000 != 0o160000
@@ -2777,19 +2767,15 @@ fn changes_to_be_staged_split_force_with_index(
     // never run. It cannot be a tracked-lookup key, so it is simply treated
     // as untracked — which is what it is.
     for file in files {
-        let untracked = match file.to_str() {
-            Some(file_str) => !index.tracked(file_str, 0),
-            None => true,
-        };
+        let untracked = crate::utils::index_path::key_from_path(&file)
+            .is_none_or(|key| !index.tracked(&key, 0));
         if untracked && !is_same_file_tracked_alias(workdir, &file, &tracked_fold) {
             visible.new.push(file);
         }
     }
     for file in ignored_files {
-        let untracked = match file.to_str() {
-            Some(file_str) => !index.tracked(file_str, 0),
-            None => true,
-        };
+        let untracked = crate::utils::index_path::key_from_path(&file)
+            .is_none_or(|key| !index.tracked(&key, 0));
         if untracked && !is_same_file_tracked_alias(workdir, &file, &tracked_fold) {
             ignored.new.push(file);
         }
@@ -3325,14 +3311,16 @@ fn changes_to_be_staged_split_with_index_inner(
     // §B.6.1: an undecodable name is untracked, not a fatal error — it can
     // never be an index key, so the lookup is simply skipped.
     for file in files {
-        let untracked = file.to_str().is_none_or(|name| !index.tracked(name, 0));
+        let untracked = crate::utils::index_path::key_from_path(&file)
+            .is_none_or(|key| !index.tracked(&key, 0));
         if untracked && !is_same_file_tracked_alias(workdir, &file, &tracked_fold) {
             capture_changed_stamp(&mut stamps, stamp_root, changed_budget, &file);
             visible.new.push(file);
         }
     }
     for file in ignored_files {
-        let untracked = file.to_str().is_none_or(|name| !index.tracked(name, 0));
+        let untracked = crate::utils::index_path::key_from_path(&file)
+            .is_none_or(|key| !index.tracked(&key, 0));
         if untracked && !is_same_file_tracked_alias(workdir, &file, &tracked_fold) {
             ignored.new.push(file);
         }
