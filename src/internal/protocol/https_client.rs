@@ -1206,13 +1206,12 @@ mod tests {
         let builder =
             apply_http_transport_config_to_builder(reqwest::Client::builder(), &url, &config);
         let debug = format!("{builder:?}");
+        let has_proxies = debug.contains("proxies");
+        let has_danger_flag = debug.contains("tls_danger_accept_invalid_certs");
+        assert!(has_proxies, "http.proxy must configure reqwest proxy state");
         assert!(
-            debug.contains("proxies"),
-            "http.proxy must configure reqwest proxy state: {debug}"
-        );
-        assert!(
-            debug.contains("tls_danger_accept_invalid_certs"),
-            "http.sslVerify=false must disable certificate verification: {debug}"
+            has_danger_flag,
+            "http.sslVerify=false must disable certificate verification"
         );
         builder
             .build()
