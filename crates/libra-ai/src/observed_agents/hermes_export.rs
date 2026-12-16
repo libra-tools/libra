@@ -36,6 +36,25 @@ pub const HERMES_LIVE_DEADLINE: Duration = Duration::from_secs(20);
 
 const EXPORT_ARGV: [&str; 5] = ["sessions", "export", "--format", "jsonl", "--session-id"];
 
+/// Windows OS plumbing variables forwarded to the trusted Hermes exporter so
+/// WinSock/TLS, temp files, and Win32 shims can initialize after `env_clear`.
+#[cfg(windows)]
+const WINDOWS_HERMES_ENV_ALLOWLIST: &[&str] = &[
+    "PATH",
+    "SystemRoot",
+    "WINDIR",
+    "COMSPEC",
+    "SYSTEMDRIVE",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "TEMP",
+    "TMP",
+    "PATHEXT",
+    "ProgramData",
+    "NUMBER_OF_PROCESSORS",
+];
+
 /// Executable trust loaded for the Hermes exporter slug only.
 #[derive(Debug, Clone)]
 pub struct HermesExporterTrust {
@@ -471,8 +490,15 @@ async fn spawn_and_read_hermes_export(
         .arg(&output)
         .current_dir(&request.cwd)
         .env_clear()
-        .env("PWD", &request.cwd)
-        .env("PATH", "/usr/bin:/bin");
+        .env("PWD", &request.cwd);
+    #[cfg(not(windows))]
+    child.env("PATH", "/usr/bin:/bin");
+    #[cfg(windows)]
+    for name in WINDOWS_HERMES_ENV_ALLOWLIST {
+        if let Some(value) = std::env::var_os(name) {
+            child.env(name, value);
+        }
+    }
     // The account default profile is a different database. Forward only an
     // absolute HERMES_HOME so an isolated profile is the one that is read.
     if let Some(home) = forwarded_hermes_home() {

@@ -344,6 +344,47 @@ fn is_executable_hook(path: &Path) -> bool {
     }
 }
 
+/// Resolve the hook file for the target repository. Windows repositories may
+/// ship Git-shaped extensionless hooks or platform-shell suffixed hooks;
+/// extensionless scripts with `#!` shebangs are dispatched by the shared
+/// Windows hook planner after selection.
+fn target_hook_path(hooks_dir: &Path, hook_name: &str) -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        let candidates = [
+            hooks_dir.join(hook_name),
+            hooks_dir.join(format!("{hook_name}.ps1")),
+            hooks_dir.join(format!("{hook_name}.exe")),
+            hooks_dir.join(format!("{hook_name}.cmd")),
+            hooks_dir.join(format!("{hook_name}.bat")),
+        ];
+        candidates
+            .into_iter()
+            .find(|candidate| is_executable_hook(candidate))
+    }
+    #[cfg(not(windows))]
+    {
+        let candidate = hooks_dir.join(hook_name);
+        is_executable_hook(&candidate).then_some(candidate)
+    }
+}
+
+fn hook_command(hook: &Path, args: &[String]) -> Result<Command, String> {
+    #[cfg(windows)]
+    {
+        let plan = crate::internal::repo_hooks::windows_hook_command(hook, args)?;
+        let mut command = Command::new(&plan.program);
+        plan.configure_std_command(&mut command);
+        Ok(command)
+    }
+    #[cfg(not(windows))]
+    {
+        let mut command = Command::new(hook);
+        command.args(args);
+        Ok(command)
+    }
+}
+
 pub(crate) fn resolve_target_hooks_dir(
     storage_dir: &Path,
     configured_hooks_path: Option<&str>,
@@ -374,11 +415,15 @@ pub(crate) fn run_pre_receive_hook(
     lines: &[(String, String, String)],
     cert_env: Option<&PushCertHookEnv>,
 ) -> Result<(), String> {
-    let hook = hooks_dir.join("pre-receive");
-    if !is_executable_hook(&hook) {
+    let Some(hook) = target_hook_path(hooks_dir, "pre-receive") else {
         return Ok(());
-    }
-    let mut cmd = Command::new(&hook);
+    };
+    let mut cmd = hook_command(&hook, &[]).map_err(|error| {
+        format!(
+            "failed to run pre-receive hook '{}': {error}",
+            hook.display()
+        )
+    })?;
     cmd.current_dir(storage_dir)
         .env("GIT_DIR", storage_dir)
         .stdin(Stdio::piped())
@@ -424,14 +469,18 @@ pub(crate) fn run_update_hook(
     new_oid: &str,
     cert_env: Option<&PushCertHookEnv>,
 ) -> Result<(), String> {
-    let hook = hooks_dir.join("update");
-    if !is_executable_hook(&hook) {
+    let Some(hook) = target_hook_path(hooks_dir, "update") else {
         return Ok(());
-    }
-    let mut cmd = Command::new(&hook);
+    };
+    let hook_args = [
+        refname.to_string(),
+        old_oid.to_string(),
+        new_oid.to_string(),
+    ];
+    let mut cmd = hook_command(&hook, &hook_args)
+        .map_err(|error| format!("failed to run update hook '{}': {error}", hook.display()))?;
     cmd.current_dir(storage_dir)
         .env("GIT_DIR", storage_dir)
-        .args([refname, old_oid, new_oid])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -461,11 +510,22 @@ pub(crate) fn run_post_receive_hook(
     lines: &[(String, String, String)],
     cert_env: Option<&PushCertHookEnv>,
 ) {
-    let hook = hooks_dir.join("post-receive");
-    if lines.is_empty() || !is_executable_hook(&hook) {
+    if lines.is_empty() {
         return;
     }
-    let mut cmd = Command::new(&hook);
+    let Some(hook) = target_hook_path(hooks_dir, "post-receive") else {
+        return;
+    };
+    let mut cmd = match hook_command(&hook, &[]) {
+        Ok(command) => command,
+        Err(error) => {
+            crate::utils::error::emit_warning(format!(
+                "failed to prepare post-receive hook '{}': {error}",
+                hook.display()
+            ));
+            return;
+        }
+    };
     cmd.current_dir(storage_dir)
         .env("GIT_DIR", storage_dir)
         .stdin(Stdio::piped())
@@ -474,15 +534,51 @@ pub(crate) fn run_post_receive_hook(
     if let Some(env) = cert_env {
         env.apply_to_command(&mut cmd);
     }
-    if let Ok(mut child) = cmd.spawn() {
-        if let Some(mut stdin) = child.stdin.take() {
-            for (old_oid, new_oid, refname) in lines {
-                let _ = writeln!(stdin, "{old_oid} {new_oid} {refname}");
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            crate::utils::error::emit_warning(format!(
+                "failed to run post-receive hook '{}': {error}",
+                hook.display()
+            ));
+            return;
+        }
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        for (old_oid, new_oid, refname) in lines {
+            if let Err(error) = writeln!(stdin, "{old_oid} {new_oid} {refname}") {
+                if error.kind() == std::io::ErrorKind::BrokenPipe {
+                    break;
+                }
+                crate::utils::error::emit_warning(format!(
+                    "failed to feed post-receive hook '{}': {error}",
+                    hook.display()
+                ));
+                break;
             }
         }
-        if let Ok(output) = child.wait_with_output() {
-            forward_hook_output(&output.stdout, &output.stderr);
+    }
+    let output = match child.wait_with_output() {
+        Ok(output) => output,
+        Err(error) => {
+            crate::utils::error::emit_warning(format!(
+                "failed to wait on post-receive hook '{}': {error}",
+                hook.display()
+            ));
+            return;
         }
+    };
+    forward_hook_output(&output.stdout, &output.stderr);
+    if !output.status.success() {
+        let status = output
+            .status
+            .code()
+            .map(|code| format!("exit code {code}"))
+            .unwrap_or_else(|| "termination by signal".to_string());
+        crate::utils::error::emit_warning(format!(
+            "post-receive hook '{}' failed ({status})",
+            hook.display()
+        ));
     }
 }
 
@@ -2349,5 +2445,124 @@ mod receive_config_store_tests {
                 .expect("read redb receive config");
             assert_eq!(redb_cfg.deny_current_branch, expected_deny);
         }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_hook_dispatch_tests {
+    use super::*;
+    use crate::internal::repo_hooks::{
+        parse_windows_shebang, windows_hook_command, windows_hook_command_with_resolver,
+    };
+
+    #[test]
+    fn target_hook_path_resolves_supported_windows_extensions() {
+        for suffix in ["ps1", "exe", "cmd", "bat"] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let hook = dir.path().join(format!("pre-receive.{suffix}"));
+            std::fs::write(&hook, b"placeholder").expect("write hook");
+            assert_eq!(target_hook_path(dir.path(), "pre-receive"), Some(hook));
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let exact = dir.path().join("pre-receive");
+        std::fs::write(&exact, b"#!/bin/sh\nexit 0\n").expect("write exact hook");
+        std::fs::write(dir.path().join("pre-receive.ps1"), b"exit 0").expect("write ps1 hook");
+        assert_eq!(
+            target_hook_path(dir.path(), "pre-receive"),
+            Some(exact),
+            "extensionless Git-shaped hook must keep precedence"
+        );
+    }
+
+    #[test]
+    fn windows_hook_command_dispatches_ps1_cmd_bat_and_strips_verbatim_prefix() {
+        let ps1 = Path::new(r"\\?\C:\Temp\My Hooks\pre-commit.ps1");
+        let plan = windows_hook_command(ps1, &[r"\\?\C:\Temp\msg.txt".to_string()])
+            .expect("ps1 hook plan");
+        assert!(
+            plan.program
+                .to_ascii_lowercase()
+                .ends_with("powershell.exe"),
+            "unexpected PowerShell program: {}",
+            plan.program
+        );
+        assert!(plan.args.iter().any(|arg| arg == "-File"));
+        assert!(
+            plan.args
+                .iter()
+                .any(|arg| arg == r"C:\Temp\My Hooks\pre-commit.ps1")
+        );
+        assert!(plan.args.iter().any(|arg| arg == r"C:\Temp\msg.txt"));
+        assert!(
+            plan.args.iter().all(|arg| !arg.contains(r"\\?\")),
+            "verbatim prefix leaked into PowerShell args: {:?}",
+            plan.args
+        );
+
+        for suffix in ["cmd", "bat"] {
+            let hook = format!(r"\\?\C:\Temp\My Hooks\pre-receive.{suffix}");
+            let plan = windows_hook_command(Path::new(&hook), &["arg one".to_string()])
+                .expect("batch hook plan");
+            let program_name = Path::new(&plan.program)
+                .file_name()
+                .and_then(|name| name.to_str())
+                .expect("cmd program name");
+            assert!(
+                program_name.eq_ignore_ascii_case("cmd.exe"),
+                "unexpected batch host: {}",
+                plan.program
+            );
+            assert_eq!(plan.args[0], "/V:OFF");
+            assert_eq!(plan.args[1], "/S");
+            assert_eq!(plan.args[2], "/C");
+            let payload = &plan.args[3];
+            assert!(
+                !payload.contains(r"\\?\"),
+                "verbatim prefix leaked into cmd payload: {payload}"
+            );
+            assert!(
+                payload.contains(format!(r"C:\Temp\My Hooks\pre-receive.{suffix}").as_str()),
+                "batch payload lost hook path: {payload}"
+            );
+            assert!(
+                payload.contains("\"arg one\""),
+                "batch payload lost argument: {payload}"
+            );
+        }
+    }
+
+    #[test]
+    fn extensionless_shebang_dispatches_through_resolved_interpreter() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let hook = dir.path().join("pre-receive");
+        std::fs::write(&hook, b"#!/usr/bin/env bash -e\necho ok\n").expect("write hook");
+        let hook_text = hook.to_string_lossy().replace('\\', "/");
+
+        let plan = windows_hook_command_with_resolver(&hook, &["argument".to_string()], |name| {
+            (name == "bash").then(|| PathBuf::from(r"C:\fake\Git\bin\bash.exe"))
+        })
+        .expect("shebang hook plan");
+        assert_eq!(plan.program, r"C:\fake\Git\bin\bash.exe");
+        assert_eq!(
+            plan.args,
+            vec!["-e".to_string(), hook_text, "argument".to_string()]
+        );
+    }
+
+    #[test]
+    fn parse_windows_shebang_handles_direct_and_env_forms() {
+        let direct = parse_windows_shebang(b"#!/bin/sh\r\nexit 0\n").expect("direct shebang");
+        assert_eq!(direct.interpreter, "sh");
+        assert!(direct.args.is_empty());
+
+        let env = parse_windows_shebang(b"#!/usr/bin/env python3\n").expect("env shebang");
+        assert_eq!(env.interpreter, "python3");
+        assert!(env.args.is_empty());
+
+        let split =
+            parse_windows_shebang(b"#!/usr/bin/env -S FOO=bar bash -e\n").expect("env -S shebang");
+        assert_eq!(split.interpreter, "bash");
+        assert_eq!(split.args, vec!["-e".to_string()]);
     }
 }

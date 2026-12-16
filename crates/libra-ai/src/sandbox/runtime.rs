@@ -106,6 +106,10 @@ impl CommandSpec {
         Ok(self)
     }
 
+    /// Build a shell invocation for `command`. On Windows this is
+    /// `cmd.exe /V:OFF /S /C` (using `COMSPEC`, with `LIBRA_TEST_SHELL`
+    /// honored under `cfg(test)`), and the working directory is carried by the
+    /// spawned process; Unix keeps the configured shell with `-c`.
     pub fn shell(
         command: impl Into<String>,
         cwd: PathBuf,
@@ -137,13 +141,23 @@ impl CommandSpec {
     ) -> Self {
         let shell = default_shell();
         let command = command.into();
-        let command = command_for_shell_cwd(command, &cwd);
         let mut env = HashMap::new();
         apply_task_worktree_env_overrides(&cwd, &mut env);
         apply_fuse_workspace_env_overrides(&cwd, &mut env, ambient_cargo_target_dir_is_set);
+
+        #[cfg(target_os = "windows")]
+        let args = vec![
+            "/V:OFF".to_string(),
+            "/S".to_string(),
+            "/C".to_string(),
+            command,
+        ];
+        #[cfg(not(target_os = "windows"))]
+        let args = vec!["-c".to_string(), command_for_shell_cwd(command, &cwd)];
+
         Self {
             program: shell,
-            args: vec!["-c".to_string(), command],
+            args,
             cwd,
             env,
             clear_env: false,
@@ -155,6 +169,7 @@ impl CommandSpec {
     }
 }
 
+#[cfg(not(target_os = "windows"))]
 fn command_for_shell_cwd(command: String, cwd: &Path) -> String {
     #[cfg(test)]
     {
@@ -171,7 +186,7 @@ fn command_for_shell_cwd(command: String, cwd: &Path) -> String {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_os = "windows")))]
 fn shell_quote(value: &str) -> String {
     if value.is_empty() {
         return "''".to_string();
@@ -180,6 +195,34 @@ fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\"'\"'"))
 }
 
+#[cfg(target_os = "windows")]
+fn default_shell() -> String {
+    #[cfg(test)]
+    if let Ok(shell) = std::env::var("LIBRA_TEST_SHELL")
+        && !shell.trim().is_empty()
+    {
+        return shell;
+    }
+    windows_cmd_shell()
+}
+
+#[cfg(target_os = "windows")]
+fn windows_cmd_shell() -> String {
+    if let Ok(comspec) = std::env::var("COMSPEC")
+        && !comspec.trim().is_empty()
+    {
+        return comspec;
+    }
+    if let Ok(root) = std::env::var("SystemRoot") {
+        let candidate = Path::new(&root).join("System32").join("cmd.exe");
+        if candidate.is_file() {
+            return candidate.to_string_lossy().into_owned();
+        }
+    }
+    "cmd.exe".to_string()
+}
+
+#[cfg(not(target_os = "windows"))]
 fn default_shell() -> String {
     #[cfg(test)]
     {
@@ -190,6 +233,25 @@ fn default_shell() -> String {
     {
         std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string())
     }
+}
+
+#[cfg(target_os = "windows")]
+fn windows_cmd_payload_arg_index(program: &str, args: &[String]) -> Option<usize> {
+    let is_cmd = Path::new(program)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| {
+            name.eq_ignore_ascii_case("cmd") || name.eq_ignore_ascii_case("cmd.exe")
+        });
+    if !is_cmd {
+        return None;
+    }
+    args.iter()
+        .enumerate()
+        .find_map(|(index, arg)| {
+            (arg.eq_ignore_ascii_case("/C") || arg.eq_ignore_ascii_case("/K")).then_some(index + 1)
+        })
+        .filter(|index| *index < args.len())
 }
 
 fn apply_task_worktree_env_overrides(cwd: &Path, env: &mut HashMap<String, String>) {
@@ -347,7 +409,22 @@ impl ExecEnv {
             .split_first()
             .ok_or_else(|| "missing command program".to_string())?;
 
+        if self.sandbox == SandboxType::WindowsRestrictedToken {
+            return Err(
+                "refusing to run a Windows restricted-token sandbox command through the unsandboxed process API"
+                    .to_string(),
+            );
+        }
+
         let mut command = Command::new(program);
+        #[cfg(target_os = "windows")]
+        if let Some(payload_index) = windows_cmd_payload_arg_index(program, args) {
+            command.args(&args[..payload_index]);
+            command.raw_arg(format!("\"{}\"", args[payload_index]));
+        } else {
+            command.args(args);
+        }
+        #[cfg(not(target_os = "windows"))]
         command.args(args);
         let canonical_cwd = self
             .spawn_cwd
@@ -471,6 +548,800 @@ fn configure_new_session(command: &mut Command) {
     command.creation_flags(0x0800_0000 | 0x0000_0200);
 }
 
+/// Native Windows sandbox backend using a restricted primary token and a
+/// kill-on-close JobObject.
+///
+/// `CreateRestrictedToken(DISABLE_MAX_PRIVILEGE)` strips administrative
+/// privileges and groups, producing a non-elevated token. The child is created
+/// suspended via `CreateProcessAsUserW` with an explicit Unicode environment
+/// block, working directory, and redirected stdin/stdout/stderr pipes. It is
+/// assigned to a `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` job before the primary
+/// thread is resumed, so timeout, normal exit, cancellation, or a failed setup
+/// step tears down the whole process tree and all owned Win32 handles.
+///
+/// This enforces privilege stripping, non-elevated execution, clean environment
+/// isolation, and process-tree teardown. It is not a kernel network namespace:
+/// kernel-level network isolation requires AppContainer/WFP and is not implied
+/// by this backend.
+#[cfg(target_os = "windows")]
+pub(crate) mod windows_sandbox {
+    use std::{
+        collections::BTreeMap,
+        ffi::{OsStr, OsString, c_void},
+        fs::File,
+        io,
+        mem::size_of,
+        os::windows::{
+            ffi::OsStrExt,
+            io::{AsRawHandle, FromRawHandle, OwnedHandle},
+        },
+        path::{Path, PathBuf},
+        ptr::{null, null_mut},
+        time::Duration,
+    };
+
+    use windows_sys::Win32::{
+        Foundation::{
+            CloseHandle, HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation, WAIT_FAILED,
+            WAIT_OBJECT_0,
+        },
+        Security::{
+            CreateRestrictedToken, DISABLE_MAX_PRIVILEGE, SECURITY_ATTRIBUTES,
+            TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_SESSIONID, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE,
+            TOKEN_QUERY,
+        },
+        System::{
+            JobObjects::{
+                AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+                JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+                SetInformationJobObject, TerminateJobObject,
+            },
+            Pipes::CreatePipe,
+            Threading::{
+                CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT,
+                CreateProcessAsUserW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
+                GetCurrentProcess, GetExitCodeProcess, InitializeProcThreadAttributeList,
+                OpenProcessToken, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION,
+                ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess,
+                UpdateProcThreadAttribute, WaitForSingleObject,
+            },
+        },
+    };
+
+    use super::{ExecEnv, windows_cmd_payload_arg_index};
+
+    const SANDBOX_TIMEOUT_EXIT_CODE: u32 = 124;
+
+    /// Owned handle to the sandbox leader process. Until `mark_running` is
+    /// called the child is still suspended, so a setup failure terminates it
+    /// instead of leaking a suspended process.
+    struct WindowsProcessHandle {
+        handle: OwnedHandle,
+        terminate_on_drop: bool,
+    }
+
+    impl WindowsProcessHandle {
+        fn new(handle: OwnedHandle) -> Self {
+            Self {
+                handle,
+                terminate_on_drop: true,
+            }
+        }
+
+        fn raw(&self) -> HANDLE {
+            self.handle.as_raw_handle()
+        }
+
+        fn mark_running(&mut self) {
+            self.terminate_on_drop = false;
+        }
+    }
+
+    impl Drop for WindowsProcessHandle {
+        fn drop(&mut self) {
+            if self.terminate_on_drop {
+                // SAFETY: `handle` is an owned process handle returned by
+                // CreateProcessAsUserW; terminating a never-resumed child on
+                // setup failure prevents a suspended-process leak.
+                unsafe {
+                    TerminateProcess(self.handle.as_raw_handle(), 1);
+                }
+            }
+        }
+    }
+
+    /// Attribute list buffer that removes itself from the process heap on drop.
+    struct ProcThreadAttributeList {
+        storage: Vec<usize>,
+        initialized: bool,
+    }
+
+    impl ProcThreadAttributeList {
+        fn new(handles: &[HANDLE]) -> io::Result<Self> {
+            let mut size = 0usize;
+            // SAFETY: the first call intentionally passes a null list to query
+            // the required allocation size; `size` is a valid out pointer.
+            unsafe {
+                InitializeProcThreadAttributeList(null_mut(), 1, 0, &mut size);
+            }
+            if size == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let words = size.div_ceil(size_of::<usize>());
+            let mut storage = vec![0usize; words];
+            let pointer = storage.as_mut_ptr().cast::<c_void>();
+            // SAFETY: `storage` is aligned for the attribute list and has at
+            // least `size` bytes as requested by the first call.
+            if unsafe { InitializeProcThreadAttributeList(pointer, 1, 0, &mut size) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let mut list = Self {
+                storage,
+                initialized: true,
+            };
+            // SAFETY: `list` was initialized above, `handles` remains live
+            // through CreateProcessAsUserW, and the attribute id/size match
+            // PROC_THREAD_ATTRIBUTE_HANDLE_LIST's HANDLE-array contract.
+            let updated = unsafe {
+                UpdateProcThreadAttribute(
+                    list.as_mut_ptr(),
+                    0,
+                    PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
+                    handles.as_ptr().cast(),
+                    size_of_val(handles),
+                    null_mut(),
+                    null(),
+                )
+            };
+            if updated == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(list)
+        }
+
+        fn as_mut_ptr(&mut self) -> *mut c_void {
+            self.storage.as_mut_ptr().cast()
+        }
+    }
+
+    impl Drop for ProcThreadAttributeList {
+        fn drop(&mut self) {
+            if self.initialized {
+                // SAFETY: `initialized` is true only after the Win32 API
+                // accepted `storage`, and Delete is its matching teardown.
+                unsafe {
+                    DeleteProcThreadAttributeList(self.as_mut_ptr());
+                }
+            }
+        }
+    }
+
+    /// Handle surface for one launched restricted-token command.
+    pub(crate) struct WindowsSandboxChild {
+        process: WindowsProcessHandle,
+        job: Option<OwnedHandle>,
+        stdin: Option<File>,
+        stdout: Option<File>,
+        stderr: Option<File>,
+    }
+
+    impl WindowsSandboxChild {
+        pub(crate) fn take_stdio(&mut self) -> Option<(File, File, File)> {
+            Some((self.stdin.take()?, self.stdout.take()?, self.stderr.take()?))
+        }
+
+        pub(crate) fn try_wait(&mut self) -> io::Result<Option<i32>> {
+            // SAFETY: `process` is an owned process handle and a zero timeout
+            // only queries whether it has entered the signaled state.
+            let status = unsafe { WaitForSingleObject(self.process.raw(), 0) };
+            if status == WAIT_OBJECT_0 {
+                let code = self.exit_code()?;
+                self.close_job();
+                return Ok(Some(code));
+            }
+            if status == WAIT_FAILED {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(None)
+        }
+
+        fn exit_code(&self) -> io::Result<i32> {
+            let mut code = 0u32;
+            // SAFETY: `process` is a live owned handle and `code` is an
+            // initialized out pointer for GetExitCodeProcess.
+            if unsafe { GetExitCodeProcess(self.process.raw(), &mut code) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(code as i32)
+        }
+
+        pub(crate) fn terminate(&mut self) {
+            let mut terminated = false;
+            if let Some(job) = self.job.as_ref() {
+                // SAFETY: `job` is the live JobObject that owns this process
+                // tree; TerminateJobObject kills every member.
+                if unsafe { TerminateJobObject(job.as_raw_handle(), SANDBOX_TIMEOUT_EXIT_CODE) }
+                    != 0
+                {
+                    terminated = true;
+                }
+            }
+            if !terminated {
+                // SAFETY: `process` remains owned and valid until this sandbox
+                // child is dropped.
+                unsafe {
+                    TerminateProcess(self.process.raw(), SANDBOX_TIMEOUT_EXIT_CODE);
+                }
+            }
+            self.close_job();
+        }
+
+        /// Terminate any descendants left in the job and close the job handle.
+        /// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` is the final kernel backstop.
+        pub(crate) fn close_job(&mut self) {
+            if let Some(job) = self.job.take() {
+                // SAFETY: `job` is an owned JobObject handle. Killing its
+                // residual members before closing guarantees descendants
+                // cannot keep inherited stdio pipes open.
+                unsafe {
+                    TerminateJobObject(job.as_raw_handle(), 1);
+                }
+                drop(job);
+            }
+        }
+
+        pub(crate) async fn wait(&mut self) -> io::Result<i32> {
+            loop {
+                if let Some(code) = self.try_wait()? {
+                    return Ok(code);
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+    }
+
+    struct WindowsEnvironment {
+        entries: BTreeMap<String, (OsString, OsString)>,
+    }
+
+    impl WindowsEnvironment {
+        fn collect(exec_env: &ExecEnv) -> io::Result<Self> {
+            let mut entries = BTreeMap::new();
+            if !exec_env.clear_env {
+                for (key, value) in std::env::vars_os() {
+                    let key_text = key.to_string_lossy();
+                    // Skip the CRT's hidden `=C:` drive-cwd variables and any
+                    // malformed ambient entry instead of failing the launch.
+                    if key_text.is_empty() || key_text.starts_with('=') || key_text.contains('\0') {
+                        continue;
+                    }
+                    entries.insert(key_text.to_uppercase(), (key, value));
+                }
+            }
+            for (key, value) in &exec_env.env {
+                if key.is_empty() || key.contains(['=', '\0']) || value.contains('\0') {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("invalid Windows environment entry '{key}'"),
+                    ));
+                }
+                entries.insert(
+                    key.to_uppercase(),
+                    (OsString::from(key), OsString::from(value)),
+                );
+            }
+            Ok(Self { entries })
+        }
+
+        fn get(&self, name: &str) -> Option<&OsStr> {
+            self.entries
+                .get(&name.to_uppercase())
+                .map(|(_, value)| value.as_os_str())
+        }
+
+        fn to_block(&self) -> io::Result<Vec<u16>> {
+            let mut block = Vec::new();
+            for (key, value) in self.entries.values() {
+                let key_units: Vec<u16> = key.encode_wide().collect();
+                let value_units: Vec<u16> = value.encode_wide().collect();
+                if key_units.contains(&0) || value_units.contains(&0) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "Windows environment entry contains an embedded NUL",
+                    ));
+                }
+                block.extend(key_units);
+                block.push(u16::from(b'='));
+                block.extend(value_units);
+                block.push(0);
+            }
+            // The block ends with an extra NUL after the final string. An
+            // empty block therefore still needs two NULs so it is a
+            // well-formed (zero-entry) Unicode environment block.
+            if block.is_empty() {
+                block.push(0);
+            }
+            block.push(0);
+            Ok(block)
+        }
+    }
+
+    fn own_handle(handle: HANDLE) -> io::Result<OwnedHandle> {
+        if handle.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: callers obtained `handle` from a successful Win32 creation
+        // call and transfer sole ownership to the returned RAII guard.
+        Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
+    }
+
+    fn close_raw_handle(handle: HANDLE) {
+        if !handle.is_null() {
+            // SAFETY: `handle` was returned by a Win32 creation call and is
+            // not wrapped elsewhere on this error-only cleanup path.
+            unsafe {
+                CloseHandle(handle);
+            }
+        }
+    }
+
+    fn create_pipe() -> io::Result<(OwnedHandle, OwnedHandle)> {
+        let attributes = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: null_mut(),
+            bInheritHandle: 1,
+        };
+        let mut read: HANDLE = null_mut();
+        let mut write: HANDLE = null_mut();
+        // SAFETY: `attributes` is initialized and both out pointers are valid;
+        // bInheritHandle makes the child ends inheritable for CreateProcess.
+        if unsafe { CreatePipe(&mut read, &mut write, &attributes, 0) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if read.is_null() || write.is_null() {
+            close_raw_handle(read);
+            close_raw_handle(write);
+            return Err(io::Error::other(
+                "CreatePipe succeeded without returning both handles",
+            ));
+        }
+        // SAFETY: CreatePipe returned two valid, independently owned handles.
+        let read = unsafe { OwnedHandle::from_raw_handle(read) };
+        // SAFETY: same as above for the write end.
+        let write = unsafe { OwnedHandle::from_raw_handle(write) };
+        Ok((read, write))
+    }
+
+    fn set_non_inheritable(handle: &OwnedHandle) -> io::Result<()> {
+        // SAFETY: `handle` is a live owned pipe handle; clearing only the
+        // inheritance bit does not affect its validity.
+        if unsafe { SetHandleInformation(handle.as_raw_handle(), HANDLE_FLAG_INHERIT, 0) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
+        let rendered = path.to_string_lossy();
+        if let Some(rest) = rendered.strip_prefix(r"\\?\UNC\") {
+            PathBuf::from(format!(r"\\{rest}"))
+        } else if let Some(rest) = rendered.strip_prefix(r"\\?\") {
+            PathBuf::from(rest)
+        } else {
+            path.to_path_buf()
+        }
+    }
+
+    fn canonical_cwd(exec_env: &ExecEnv) -> io::Result<PathBuf> {
+        let cwd = exec_env
+            .spawn_cwd
+            .canonicalize()
+            .unwrap_or_else(|_| exec_env.spawn_cwd.clone());
+        let cwd = strip_windows_verbatim_prefix(&cwd);
+        let absolute = if cwd.is_absolute() {
+            cwd
+        } else {
+            std::env::current_dir()?.join(cwd)
+        };
+        if !absolute.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "Windows sandbox working directory '{}' does not exist",
+                    absolute.display()
+                ),
+            ));
+        }
+        Ok(absolute)
+    }
+
+    fn resolve_windows_program(
+        program: &str,
+        cwd: &Path,
+        environment: &WindowsEnvironment,
+    ) -> io::Result<PathBuf> {
+        let candidate = strip_windows_verbatim_prefix(Path::new(program));
+        if candidate.is_absolute() || program.contains(['\\', '/']) || program.contains(':') {
+            let path = if candidate.is_absolute() {
+                candidate
+            } else {
+                cwd.join(candidate)
+            };
+            if path.is_file() {
+                return Ok(absolute_program_path(path)?);
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "Windows sandbox program '{}' was not found at '{}'",
+                    program,
+                    path.display()
+                ),
+            ));
+        }
+
+        let mut directories = Vec::new();
+        // Prefer Windows' own system directories before PATH, matching the
+        // safe part of CreateProcess search order and preventing a PATH shim
+        // from shadowing cmd.exe/OS helpers.
+        if let Some(root) = environment
+            .get("SystemRoot")
+            .or_else(|| environment.get("WINDIR"))
+        {
+            let root = PathBuf::from(root);
+            directories.push(root.join("System32"));
+            directories.push(root);
+        }
+        // A clean environment may omit SystemRoot/PATH. Executable lookup in
+        // the host's standard OS directories does not leak secrets into the
+        // child environment block.
+        if let Some(root) = std::env::var_os("SystemRoot")
+            .or_else(|| std::env::var_os("WINDIR"))
+            .filter(|value| !value.is_empty())
+        {
+            let root = PathBuf::from(root);
+            directories.push(root.join("System32"));
+            directories.push(root);
+        }
+        if let Some(path_value) = environment.get("PATH") {
+            directories.extend(std::env::split_paths(path_value));
+        }
+
+        let path_ext = environment
+            .get("PATHEXT")
+            .map(|value| value.to_string_lossy().into_owned())
+            .unwrap_or_else(|| ".COM;.EXE;.BAT;.CMD".to_string());
+        let extensions: Vec<String> = path_ext
+            .split(';')
+            .filter(|extension| !extension.is_empty())
+            .map(str::to_string)
+            .collect();
+        let has_extension = Path::new(program).extension().is_some();
+
+        for directory in directories {
+            let direct = directory.join(program);
+            if direct.is_file() {
+                return absolute_program_path(direct);
+            }
+            if !has_extension {
+                for extension in &extensions {
+                    let candidate = directory.join(format!("{program}{extension}"));
+                    if candidate.is_file() {
+                        return absolute_program_path(candidate);
+                    }
+                }
+            }
+        }
+
+        Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("Windows sandbox program '{program}' was not found on PATH"),
+        ))
+    }
+
+    fn absolute_program_path(path: PathBuf) -> io::Result<PathBuf> {
+        let path = if path.is_absolute() {
+            path
+        } else {
+            std::env::current_dir()?.join(path)
+        };
+        let path = path.canonicalize().unwrap_or(path);
+        Ok(strip_windows_verbatim_prefix(&path))
+    }
+
+    fn wide_nul(value: &OsStr) -> io::Result<Vec<u16>> {
+        let mut units: Vec<u16> = value.encode_wide().collect();
+        if units.contains(&0) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Windows sandbox path contains an embedded NUL",
+            ));
+        }
+        units.push(0);
+        Ok(units)
+    }
+
+    fn push_quoted_arg(output: &mut Vec<u16>, arg: &OsStr) {
+        let units: Vec<u16> = arg.encode_wide().collect();
+        let needs_quotes =
+            units.is_empty() || units.iter().any(|unit| matches!(*unit, 0x20 | 0x09 | 0x22));
+        if !needs_quotes {
+            output.extend_from_slice(&units);
+            return;
+        }
+
+        output.push(u16::from(b'"'));
+        let mut backslashes = 0usize;
+        for unit in units {
+            if unit == u16::from(b'\\') {
+                backslashes += 1;
+            } else if unit == u16::from(b'"') {
+                for _ in 0..(backslashes * 2 + 1) {
+                    output.push(u16::from(b'\\'));
+                }
+                output.push(unit);
+                backslashes = 0;
+            } else {
+                for _ in 0..backslashes {
+                    output.push(u16::from(b'\\'));
+                }
+                output.push(unit);
+                backslashes = 0;
+            }
+        }
+        for _ in 0..(backslashes * 2) {
+            output.push(u16::from(b'\\'));
+        }
+        output.push(u16::from(b'"'));
+    }
+
+    fn build_windows_command_line(program: &Path, args: &[String]) -> io::Result<Vec<u16>> {
+        let mut line = Vec::new();
+        push_quoted_arg(&mut line, program.as_os_str());
+        let program_text = program.to_string_lossy();
+        let raw_cmd_payload = windows_cmd_payload_arg_index(&program_text, args);
+        for (index, arg) in args.iter().enumerate() {
+            if arg.contains('\0') {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Windows sandbox argument contains an embedded NUL",
+                ));
+            }
+            line.push(u16::from(b' '));
+            if raw_cmd_payload == Some(index) {
+                // cmd.exe does not use CommandLineToArgvW quoting. `/S`
+                // strips one outer quote pair around the `/C` payload, so
+                // append the payload raw without MSVCRT backslash escaping.
+                line.push(u16::from(b'"'));
+                line.extend(arg.encode_utf16());
+                line.push(u16::from(b'"'));
+            } else {
+                push_quoted_arg(&mut line, OsStr::new(arg));
+            }
+        }
+        line.push(0);
+        Ok(line)
+    }
+
+    /// Launch one command in a restricted-token, kill-on-close JobObject
+    /// sandbox. Every setup failure returns an error before an unsandboxed
+    /// launch can occur.
+    pub(crate) fn spawn_windows_restricted_sandbox(
+        exec_env: &ExecEnv,
+    ) -> io::Result<WindowsSandboxChild> {
+        let (program, args) = exec_env.command.split_first().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "missing command program")
+        })?;
+        let environment = WindowsEnvironment::collect(exec_env)?;
+        let cwd = canonical_cwd(exec_env)?;
+        let resolved_program = resolve_windows_program(program, &cwd, &environment)?;
+        let mut command_line = build_windows_command_line(&resolved_program, args)?;
+        let application_name = wide_nul(resolved_program.as_os_str())?;
+        let current_directory = wide_nul(cwd.as_os_str())?;
+        let environment_block = environment.to_block()?;
+
+        // SAFETY: GetCurrentProcess returns a valid pseudo-handle that must not
+        // be closed; OpenProcessToken writes a real token handle on success.
+        let current_process = unsafe { GetCurrentProcess() };
+        let mut raw_token: HANDLE = null_mut();
+        // SAFETY: `current_process` is the current process pseudo-handle,
+        // `raw_token` is a valid out pointer, and the requested access is what
+        // CreateProcessAsUser needs to derive a restricted primary token.
+        if unsafe {
+            OpenProcessToken(
+                current_process,
+                TOKEN_ASSIGN_PRIMARY
+                    | TOKEN_DUPLICATE
+                    | TOKEN_QUERY
+                    | TOKEN_ADJUST_DEFAULT
+                    | TOKEN_ADJUST_SESSIONID,
+                &mut raw_token,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let current_token = own_handle(raw_token)?;
+
+        let mut raw_restricted: HANDLE = null_mut();
+        // SAFETY: `current_token` is a live primary token; all optional arrays
+        // are empty and `raw_restricted` is a valid out pointer.
+        if unsafe {
+            CreateRestrictedToken(
+                current_token.as_raw_handle(),
+                DISABLE_MAX_PRIVILEGE,
+                0,
+                null(),
+                0,
+                null(),
+                0,
+                null(),
+                &mut raw_restricted,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let restricted_token = own_handle(raw_restricted)?;
+
+        // SAFETY: null attributes/name create an anonymous JobObject and return
+        // a new owned handle (or null on failure).
+        let job = own_handle(unsafe { CreateJobObjectW(null(), null()) })?;
+        let job_limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
+            BasicLimitInformation:
+                windows_sys::Win32::System::JobObjects::JOBOBJECT_BASIC_LIMIT_INFORMATION {
+                    LimitFlags: JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+                    ..Default::default()
+                },
+            ..Default::default()
+        };
+        // SAFETY: `job` is live and `job_limits` is fully initialized for the
+        // JobObjectExtendedLimitInformation class.
+        if unsafe {
+            SetInformationJobObject(
+                job.as_raw_handle(),
+                JobObjectExtendedLimitInformation,
+                std::ptr::addr_of!(job_limits).cast(),
+                size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+
+        let (stdin_child, stdin_parent) = create_pipe()?;
+        set_non_inheritable(&stdin_parent)?;
+        let (stdout_parent, stdout_child) = create_pipe()?;
+        set_non_inheritable(&stdout_parent)?;
+        let (stderr_parent, stderr_child) = create_pipe()?;
+        set_non_inheritable(&stderr_parent)?;
+
+        let inheritable_handles = [
+            stdin_child.as_raw_handle(),
+            stdout_child.as_raw_handle(),
+            stderr_child.as_raw_handle(),
+        ];
+        let mut attributes = ProcThreadAttributeList::new(&inheritable_handles)?;
+        let startup = STARTUPINFOEXW {
+            StartupInfo: windows_sys::Win32::System::Threading::STARTUPINFOW {
+                cb: size_of::<STARTUPINFOEXW>() as u32,
+                dwFlags: STARTF_USESTDHANDLES,
+                hStdInput: stdin_child.as_raw_handle(),
+                hStdOutput: stdout_child.as_raw_handle(),
+                hStdError: stderr_child.as_raw_handle(),
+                ..Default::default()
+            },
+            lpAttributeList: attributes.as_mut_ptr(),
+        };
+
+        let mut process_info = PROCESS_INFORMATION::default();
+        // SAFETY: all pointers refer to live, NUL-terminated buffers for the
+        // duration of the call; the handle-list attribute and its referenced
+        // HANDLE array stay alive until CreateProcessAsUserW returns.
+        let created = unsafe {
+            CreateProcessAsUserW(
+                restricted_token.as_raw_handle(),
+                application_name.as_ptr(),
+                command_line.as_mut_ptr(),
+                null(),
+                null(),
+                1,
+                CREATE_SUSPENDED
+                    | CREATE_NO_WINDOW
+                    | CREATE_UNICODE_ENVIRONMENT
+                    | EXTENDED_STARTUPINFO_PRESENT,
+                environment_block.as_ptr().cast(),
+                current_directory.as_ptr(),
+                std::ptr::addr_of!(startup.StartupInfo),
+                &mut process_info,
+            )
+        };
+        if created == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if process_info.hProcess.is_null() || process_info.hThread.is_null() {
+            close_raw_handle(process_info.hProcess);
+            close_raw_handle(process_info.hThread);
+            return Err(io::Error::other(
+                "CreateProcessAsUserW succeeded without returning process and thread handles",
+            ));
+        }
+        // SAFETY: CreateProcessAsUserW succeeded and transferred ownership of
+        // both handles to this function.
+        let mut process = WindowsProcessHandle::new(unsafe {
+            OwnedHandle::from_raw_handle(process_info.hProcess)
+        });
+        // SAFETY: same as above for the primary thread handle.
+        let thread = unsafe { OwnedHandle::from_raw_handle(process_info.hThread) };
+
+        // The child has already inherited these handles; close our copies so
+        // parent-side pipe EOF follows child/process-tree exit.
+        drop(attributes);
+        drop(stdin_child);
+        drop(stdout_child);
+        drop(stderr_child);
+        drop(restricted_token);
+        drop(current_token);
+
+        // SAFETY: `process` is suspended and both process/job handles are live.
+        // Assignment before ResumeThread closes the fork-before-assign escape.
+        if unsafe { AssignProcessToJobObject(job.as_raw_handle(), process.raw()) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `thread` is the owned primary thread handle of the suspended
+        // child; ResumeThread returns the previous suspend count or u32::MAX.
+        if unsafe { ResumeThread(thread.as_raw_handle()) } == u32::MAX {
+            return Err(io::Error::last_os_error());
+        }
+        process.mark_running();
+        drop(thread);
+
+        Ok(WindowsSandboxChild {
+            process,
+            job: Some(job),
+            stdin: Some(File::from(stdin_parent)),
+            stdout: Some(File::from(stdout_parent)),
+            stderr: Some(File::from(stderr_parent)),
+        })
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn render(program: &str, args: &[&str]) -> String {
+            let args: Vec<String> = args.iter().map(|arg| (*arg).to_string()).collect();
+            let line = build_windows_command_line(Path::new(program), &args)
+                .expect("build Windows command line");
+            let mut line = line;
+            line.pop();
+            String::from_utf16(&line).expect("UTF-16 command line")
+        }
+
+        #[test]
+        fn win32_command_line_quotes_backslashes_and_quotes() {
+            assert_eq!(
+                render(
+                    r"C:\Program Files\libra.exe",
+                    &["a b", "plain", "quote\"x", "tail\\"],
+                ),
+                r#""C:\Program Files\libra.exe" "a b" plain "quote\"x" tail\"#
+            );
+        }
+
+        #[test]
+        fn cmd_payload_is_appended_raw_after_c_slash() {
+            assert_eq!(
+                render(
+                    r"C:\Windows\System32\cmd.exe",
+                    &["/V:OFF", "/S", "/C", r#"echo "hello world""#],
+                ),
+                r#"C:\Windows\System32\cmd.exe /V:OFF /S /C "echo "hello world"""#
+            );
+        }
+    }
+}
+
 /// Extra writable bind for export-style FD-pinned mounts (`source` may
 /// differ from `destination`, e.g. `/proc/self/fd/N` → store).
 /// The caller retains any `OwnedFd`; this type is paths only so
@@ -519,6 +1390,9 @@ pub enum SandboxTransformError {
     LinuxPolicySerialize(#[from] serde_json::Error),
     #[error("missing linux sandbox executable path")]
     MissingLinuxSandboxExecutable,
+    /// Legacy compatibility variant retained for callers that match the
+    /// error exhaustively. Windows transforms now select the native
+    /// restricted-token + JobObject backend instead of returning this.
     #[error("windows restricted sandbox is not implemented yet")]
     WindowsSandboxNotImplemented,
     #[error("sandboxed command execution is not supported on this platform")]
@@ -872,7 +1746,12 @@ impl SandboxManager {
             SandboxType::WindowsRestrictedToken => {
                 #[cfg(target_os = "windows")]
                 {
-                    return Err(SandboxTransformError::WindowsSandboxNotImplemented);
+                    // The restricted-token + JobObject backend spawns the
+                    // command itself; it does not rewrite argv through a
+                    // helper executable. Failures during token/job/process
+                    // setup are propagated by the spawn path below, never
+                    // degraded to an unsandboxed launch.
+                    (command, None, SandboxType::WindowsRestrictedToken)
                 }
                 #[cfg(not(target_os = "windows"))]
                 {
@@ -1507,6 +2386,8 @@ fn macos_dir_params() -> Vec<(String, PathBuf)> {
 #[cfg(test)]
 mod tests {
     use super::{super::NetworkAccess, *};
+    #[cfg(target_os = "windows")]
+    use crate::sandbox::{SandboxRuntimeConfig, ToolSandboxContext};
 
     #[cfg(target_os = "linux")]
     struct EnvVarGuard {
@@ -2554,11 +3435,171 @@ mod tests {
         );
 
         assert_eq!(spec.cwd, cwd);
-        assert_eq!(spec.args[0], "-c");
-        assert!(spec.args[1].contains("echo ok"));
         assert!(!spec.program.is_empty());
+        #[cfg(target_os = "windows")]
+        {
+            assert!(
+                Path::new(&spec.program)
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.eq_ignore_ascii_case("cmd.exe")),
+                "Windows shell must resolve cmd.exe/COMSPEC, got {}",
+                spec.program
+            );
+            assert_eq!(spec.args[0], "/V:OFF");
+            assert_eq!(spec.args[1], "/S");
+            assert_eq!(spec.args[2], "/C");
+            assert!(spec.args[3].contains("echo ok"));
+            assert!(
+                !spec.args[3].contains("cd '"),
+                "Windows shell must rely on process cwd instead of POSIX cd: {:?}",
+                spec.args
+            );
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            assert_eq!(spec.args[0], "-c");
+            assert!(spec.args[1].contains("echo ok"));
+        }
     }
 
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_transform_selects_restricted_token_backend_without_shell_rewrite() {
+        let cwd = tempfile::tempdir().expect("tempdir");
+        let policy = SandboxPolicy::WorkspaceWrite {
+            writable_roots: vec![cwd.path().to_path_buf()],
+            network_access: NetworkAccess::Denied,
+            exclude_tmpdir_env_var: false,
+            exclude_slash_tmp: false,
+            allow_metadata_writes: false,
+        };
+        let request = SandboxTransformRequest {
+            spec: CommandSpec::shell(
+                "cd",
+                cwd.path().to_path_buf(),
+                Some(10_000),
+                SandboxPermissions::UseDefault,
+                None,
+            ),
+            policy: Some(&policy),
+            sandbox_policy_cwd: cwd.path(),
+            linux_sandbox_exe: None,
+            use_linux_sandbox_bwrap: false,
+            enforcement: SandboxEnforcement::Required,
+            deny_read_paths: &[],
+            extra_ro_bind_paths: &[],
+            writable_binds: &[],
+            trusted_bwrap_exe: None,
+            seccomp_policy_path: None,
+        };
+        let transformed = SandboxManager::new()
+            .transform(request)
+            .expect("Windows sandbox transform should select the native backend");
+        assert_eq!(transformed.sandbox, SandboxType::WindowsRestrictedToken);
+        assert!(transformed.command.iter().any(|arg| arg == "/S"));
+        assert!(
+            !transformed.command.iter().any(|arg| arg == "/bin/sh"),
+            "Windows shell command must not hardcode /bin/sh: {:?}",
+            transformed.command
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[tokio::test]
+    async fn windows_restricted_sandbox_executes_with_process_cwd() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let cwd = temp.path().canonicalize().expect("canonical cwd");
+        let policy = SandboxPolicy::WorkspaceWrite {
+            writable_roots: vec![cwd.clone()],
+            network_access: NetworkAccess::Denied,
+            exclude_tmpdir_env_var: true,
+            exclude_slash_tmp: true,
+            allow_metadata_writes: false,
+        };
+        let sandbox = ToolSandboxContext {
+            policy,
+            permissions: SandboxPermissions::UseDefault,
+        };
+        let runtime = SandboxRuntimeConfig {
+            enforcement: SandboxEnforcement::Required,
+            ..SandboxRuntimeConfig::default()
+        };
+        let output = crate::sandbox::run_command_spec(
+            CommandSpec::shell(
+                "cd",
+                cwd.clone(),
+                Some(10_000),
+                SandboxPermissions::UseDefault,
+                None,
+            ),
+            64 * 1024,
+            Some(sandbox),
+            Some(&runtime),
+            None,
+            None,
+        )
+        .await
+        .expect("restricted-token sandbox command should launch");
+
+        assert_eq!(output.exit_code, 0, "stderr: {}", output.stderr);
+        let expected = cwd
+            .to_string_lossy()
+            .trim_start_matches(r"\\?\")
+            .to_ascii_lowercase();
+        assert_eq!(
+            output.stdout.trim().to_ascii_lowercase(),
+            expected,
+            "sandbox must honor lpCurrentDirectory; stdout={:?} stderr={:?}",
+            output.stdout,
+            output.stderr
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[tokio::test]
+    async fn windows_restricted_sandbox_timeout_terminates_process_tree() {
+        let cwd = tempfile::tempdir().expect("tempdir");
+        let policy = SandboxPolicy::WorkspaceWrite {
+            writable_roots: vec![cwd.path().to_path_buf()],
+            network_access: NetworkAccess::Denied,
+            exclude_tmpdir_env_var: true,
+            exclude_slash_tmp: true,
+            allow_metadata_writes: false,
+        };
+        let sandbox = ToolSandboxContext {
+            policy,
+            permissions: SandboxPermissions::UseDefault,
+        };
+        let runtime = SandboxRuntimeConfig {
+            enforcement: SandboxEnforcement::Required,
+            ..SandboxRuntimeConfig::default()
+        };
+        let output = crate::sandbox::run_command_spec(
+            CommandSpec::shell(
+                "ping -n 6 127.0.0.1 >nul",
+                cwd.path().to_path_buf(),
+                Some(400),
+                SandboxPermissions::UseDefault,
+                None,
+            ),
+            64 * 1024,
+            Some(sandbox),
+            Some(&runtime),
+            None,
+            None,
+        )
+        .await
+        .expect("slow sandboxed command should still return a timeout result");
+
+        assert!(
+            output.timed_out,
+            "command should have timed out: {output:?}"
+        );
+        assert_eq!(output.exit_code, 124);
+    }
+
+    #[cfg(unix)]
     #[test]
     #[serial_test::serial(cwd, env)]
     fn apply_fuse_workspace_env_overrides_sets_cargo_target_dir_inside_fuse_worktree() {
@@ -2752,12 +3793,15 @@ mod tests {
             false,
         );
         let root = descriptor.attempt_root();
-        let root = root.to_string_lossy();
-        let home = format!("{root}/home");
-        let cargo_home = format!("{root}/cargo-home");
-        let log_file = format!("{root}/logs/libra.log");
-        let xdg_config_home = format!("{root}/xdg-config");
-        let xdg_cache_home = format!("{root}/xdg-cache");
+        let home = root.join("home").to_string_lossy().into_owned();
+        let cargo_home = root.join("cargo-home").to_string_lossy().into_owned();
+        let log_file = root
+            .join("logs")
+            .join("libra.log")
+            .to_string_lossy()
+            .into_owned();
+        let xdg_config_home = root.join("xdg-config").to_string_lossy().into_owned();
+        let xdg_cache_home = root.join("xdg-cache").to_string_lossy().into_owned();
         assert_eq!(
             spec.env.get(HOME_ENV_VAR).map(String::as_str),
             Some(home.as_str())
@@ -2900,6 +3944,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     #[serial_test::serial(cwd)]
     fn shell_command_spec_injects_cargo_target_dir_inside_fuse_workspace() {
@@ -2929,6 +3974,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     #[serial_test::serial(cwd)]
     fn shell_command_spec_skips_injection_when_ambient_env_has_target_dir() {
@@ -3295,7 +4341,7 @@ mod tests {
             let _ = sentinel;
             let env_none = manager
                 .transform(seam_readonly_request(&policy, cwd.path(), &[], &[], None))
-                .expect("macos seatbelt");
+                .expect("non-linux sandbox");
             let env_some = manager
                 .transform(seam_readonly_request(
                     &policy,
@@ -3304,15 +4350,18 @@ mod tests {
                     &[],
                     Some(Path::new("/usr/bin/true")),
                 ))
-                .expect("trusted_bwrap_exe ignored on seatbelt");
+                .expect("trusted_bwrap_exe ignored on non-linux sandbox");
             assert_eq!(
                 env_none.command, env_some.command,
-                "trusted_bwrap_exe must not change macOS seatbelt argv"
+                "trusted_bwrap_exe must not change non-linux sandbox argv"
             );
+            #[cfg(target_os = "macos")]
             assert_eq!(
                 env_none.command.first().map(String::as_str),
                 Some("/usr/bin/sandbox-exec")
             );
+            #[cfg(target_os = "windows")]
+            assert_eq!(env_none.sandbox, SandboxType::WindowsRestrictedToken);
         }
     }
 

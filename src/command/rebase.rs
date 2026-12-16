@@ -4664,8 +4664,8 @@ async fn run_sandboxed_rebase_exec(
     command: &str,
 ) -> Result<crate::internal::ai::sandbox::SandboxExecOutput, String> {
     use crate::internal::ai::sandbox::{
-        NetworkAccess, SandboxEnforcement, SandboxPermissions, SandboxPolicy, SandboxRuntimeConfig,
-        ToolSandboxContext, run_shell_command,
+        CommandSpec, NetworkAccess, SandboxEnforcement, SandboxPermissions, SandboxPolicy,
+        SandboxRuntimeConfig, ToolSandboxContext, run_command_spec,
     };
 
     let cwd = util::request_working_dir();
@@ -4689,21 +4689,23 @@ async fn run_sandboxed_rebase_exec(
     };
     // Rebase --exec may invoke Libra again inside this operation. Its parent
     // still owns the operation boundary leases, so descendants inherit these
-    // markers and avoid waiting on leases held by their own parent.
-    let command = format!(
-        "export {}=1; export {}=1; {command}",
-        crate::internal::operation::middleware::REPOSITORY_REF_LEASE_HELD_ENV,
-        crate::internal::operation::middleware::OPERATION_SCOPE_LEASE_HELD_ENV,
-    );
-    run_shell_command(
-        &command,
-        &cwd,
+    // markers through the process environment rather than shell-specific syntax.
+    let mut spec = CommandSpec::shell(
+        command,
+        cwd,
         Some(15 * 60 * 1000),
-        1024 * 1024,
-        Some(sandbox),
-        Some(&runtime),
-    )
-    .await
+        SandboxPermissions::UseDefault,
+        None,
+    );
+    spec.env.insert(
+        crate::internal::operation::middleware::REPOSITORY_REF_LEASE_HELD_ENV.to_string(),
+        "1".to_string(),
+    );
+    spec.env.insert(
+        crate::internal::operation::middleware::OPERATION_SCOPE_LEASE_HELD_ENV.to_string(),
+        "1".to_string(),
+    );
+    run_command_spec(spec, 1024 * 1024, Some(sandbox), Some(&runtime), None, None).await
 }
 
 async fn run_pending_rebase_exec(state: &mut RebaseState) -> Result<(), RebaseError> {

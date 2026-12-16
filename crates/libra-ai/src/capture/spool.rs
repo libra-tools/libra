@@ -11,7 +11,9 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use anyhow::{Context as _, Result, anyhow};
+#[cfg(unix)]
+use anyhow::Context as _;
+use anyhow::{Result, anyhow};
 use uuid::Uuid;
 
 /// Hidden child argv. The parent recognizes it before ordinary startup.
@@ -269,6 +271,24 @@ const CONSUMER_ENV_ALLOWLIST: &[&str] = &[
     "LIBRA_TEST_HOME",
 ];
 
+/// Additional Windows OS plumbing variables that the consumer needs for
+/// WinSock/TLS initialization, temp files, and Win32 subprocess lookup.
+#[cfg(windows)]
+const WINDOWS_CONSUMER_ENV_ALLOWLIST: &[&str] = &[
+    "SystemRoot",
+    "WINDIR",
+    "COMSPEC",
+    "SYSTEMDRIVE",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "PATHEXT",
+    "ProgramData",
+    "NUMBER_OF_PROCESSORS",
+];
+
+#[cfg(not(windows))]
+const WINDOWS_CONSUMER_ENV_ALLOWLIST: &[&str] = &[];
+
 /// Start one detached consumer: payload-free argv, the hook's verified
 /// worktree as cwd, an allowlisted environment, null stdio and its own
 /// session. Failure to spawn does not remove `ready/`.
@@ -292,7 +312,10 @@ fn spawn_detached_consumer_arg(repo_root: &Path, arg: &str) -> io::Result<()> {
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
-    for name in CONSUMER_ENV_ALLOWLIST {
+    for name in CONSUMER_ENV_ALLOWLIST
+        .iter()
+        .chain(WINDOWS_CONSUMER_ENV_ALLOWLIST.iter())
+    {
         if let Some(value) = std::env::var_os(name) {
             command.env(name, value);
         }

@@ -466,9 +466,10 @@ fn resolve_runnable_hook_with_config(
 /// Run one repository hook if its canonical file exists.
 ///
 /// Resolution is deterministic: the extensionless Git-shaped name wins, then
-/// the platform compatibility suffix (`.sh` on Unix, `.ps1` on Windows). Only
-/// one file runs. A present but unsafe higher-precedence candidate is an error;
-/// it never silently falls through to a different script.
+/// platform compatibility suffixes (`.sh` on Unix; `.ps1`, `.exe`, `.cmd`, and
+/// `.bat` on Windows, in that order). Only one file runs. A present but unsafe
+/// higher-precedence candidate is an error; it never silently falls through to
+/// a different script.
 pub async fn run_repo_hook(
     hook: RepoHook,
     args: &[String],
@@ -521,10 +522,9 @@ pub async fn run_repo_hook_with_io_and_env(
     if hook == RepoHook::PreCommit && is_shipped_noop_pre_commit(&execution_path)? {
         // `libra init` has historically installed an inert pre-commit example.
         // Treat the exact shipped bytes as an absent hook: this avoids paying
-        // sandbox startup cost for a no-op and, importantly, keeps initialized
-        // Windows repositories usable until the restricted-token backend lands.
-        // Any customization changes the bytes and therefore remains subject to
-        // required, fail-closed sandbox enforcement.
+        // sandbox startup cost for a no-op on every platform. Any customization
+        // changes the bytes and therefore remains subject to required,
+        // fail-closed sandbox enforcement.
         return Ok(None);
     }
     let hook_program = execution_path
@@ -653,19 +653,16 @@ pub async fn run_repo_hook_with_io_and_env(
     }
 
     #[cfg(target_os = "windows")]
-    let (program, command_args) =
-        if execution_path.extension().and_then(|ext| ext.to_str()) == Some("ps1") {
-            let mut command_args = vec![
-                "-NoProfile".to_string(),
-                "-NonInteractive".to_string(),
-                "-File".to_string(),
-                hook_program.to_string(),
-            ];
-            command_args.extend_from_slice(&staged_args);
-            ("powershell".to_string(), command_args)
-        } else {
-            (hook_program.to_string(), staged_args)
-        };
+    let (program, command_args) = {
+        let command =
+            windows_hook_command(Path::new(hook_program), &staged_args).map_err(|detail| {
+                RepoHookError::Sandbox {
+                    path: hook_path.clone(),
+                    detail,
+                }
+            })?;
+        (command.program, command.args)
+    };
     #[cfg(not(target_os = "windows"))]
     let (program, command_args) = (hook_program.to_string(), staged_args);
 
@@ -789,8 +786,9 @@ fn read_bounded_regular_file(path: &Path) -> Result<Vec<u8>, RepoHookError> {
 
 /// Repository content controls hook code, so never pass through arbitrary
 /// caller variables such as API tokens or cloud credentials. Keep only the
-/// small process/locale surface needed to locate system tools and render text;
-/// command-private temp variables are injected by the sandbox runner.
+/// small process/locale surface needed to locate system tools, initialize
+/// Windows WinSock/TLS and PowerShell/cmd, and render text; command-private
+/// temp variables are then overlaid by the sandbox runner.
 fn inherited_hook_environment() -> HashMap<String, String> {
     const ALLOWED: &[&str] = &[
         "PATH",
@@ -801,12 +799,27 @@ fn inherited_hook_environment() -> HashMap<String, String> {
         "LC_CTYPE",
         "TERM",
         "TZ",
+    ];
+    #[cfg(target_os = "windows")]
+    const WINDOWS_ALLOWED: &[&str] = &[
         "SYSTEMROOT",
+        "WINDIR",
+        "SYSTEMDRIVE",
         "COMSPEC",
         "PATHEXT",
+        "TEMP",
+        "TMP",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "PROGRAMDATA",
+        "NUMBER_OF_PROCESSORS",
     ];
+    #[cfg(not(target_os = "windows"))]
+    const WINDOWS_ALLOWED: &[&str] = &[];
+
     ALLOWED
         .iter()
+        .chain(WINDOWS_ALLOWED.iter())
         .filter_map(|key| {
             std::env::var(key)
                 .ok()
@@ -1066,7 +1079,9 @@ fn resolve_hook_path(
     #[cfg(unix)]
     candidates.push(hooks_dir.join(format!("{}.sh", hook.as_str())));
     #[cfg(target_os = "windows")]
-    candidates.push(hooks_dir.join(format!("{}.ps1", hook.as_str())));
+    for suffix in ["ps1", "exe", "cmd", "bat"] {
+        candidates.push(hooks_dir.join(format!("{}.{suffix}", hook.as_str())));
+    }
 
     for candidate in candidates {
         let metadata = match fs::symlink_metadata(&candidate) {
@@ -1095,6 +1110,399 @@ fn resolve_hook_path(
         return Ok(Some(candidate));
     }
     Ok(None)
+}
+
+/// Windows hook invocation plan. `args` may end with a `cmd.exe /C` payload
+/// that callers must append raw rather than via MSVCRT argument quoting.
+#[cfg(target_os = "windows")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WindowsHookCommand {
+    pub(crate) program: String,
+    pub(crate) args: Vec<String>,
+}
+
+#[cfg(target_os = "windows")]
+impl WindowsHookCommand {
+    /// Apply this plan to a `std::process::Command`, using `raw_arg` for a
+    /// `cmd.exe /C` payload so inner quotes survive cmd's own parser.
+    pub(crate) fn configure_std_command(&self, command: &mut std::process::Command) {
+        use std::os::windows::process::CommandExt as _;
+
+        if let Some(index) = windows_cmd_payload_arg_index(&self.program, &self.args) {
+            command.args(&self.args[..index]);
+            command.raw_arg(format!("\"{}\"", self.args[index]));
+        } else {
+            command.args(&self.args);
+        }
+    }
+}
+
+/// Build the Windows command used to execute a repository hook copy.
+///
+/// Supported forms are PowerShell scripts (`.ps1`), batch files (`.cmd` /
+/// `.bat`), native binaries (`.exe`), and scripts with a `#!` shebang. Verbatim
+/// `\\?\` path prefixes are removed before paths are handed to Windows shells.
+#[cfg(target_os = "windows")]
+pub(crate) fn windows_hook_command(
+    hook_path: &Path,
+    extra_args: &[String],
+) -> Result<WindowsHookCommand, String> {
+    windows_hook_command_with_resolver(hook_path, extra_args, resolve_windows_interpreter)
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn windows_hook_command_with_resolver<R>(
+    hook_path: &Path,
+    extra_args: &[String],
+    resolve_interpreter: R,
+) -> Result<WindowsHookCommand, String>
+where
+    R: Fn(&str) -> Option<PathBuf>,
+{
+    let normalized_hook = strip_windows_verbatim_prefix_path(hook_path);
+    let hook_program = normalized_hook
+        .to_str()
+        .ok_or_else(|| {
+            format!(
+                "hook path '{}' is not valid UTF-8",
+                normalized_hook.display()
+            )
+        })?
+        .to_string();
+    let normalized_args: Vec<String> = extra_args
+        .iter()
+        .map(|arg| normalize_windows_dispatch_arg(arg))
+        .collect();
+    let extension = normalized_hook
+        .extension()
+        .and_then(|value| value.to_str())
+        .map(|value| value.to_ascii_lowercase());
+
+    match extension.as_deref() {
+        Some("ps1") => {
+            // Repository hooks are user-authorized local code. Bypass keeps
+            // Windows' default Restricted policy from blocking Libra's own
+            // installed pre-commit.ps1 hook.
+            let mut args = vec![
+                "-NoProfile".to_string(),
+                "-NonInteractive".to_string(),
+                "-ExecutionPolicy".to_string(),
+                "Bypass".to_string(),
+                "-File".to_string(),
+                hook_program,
+            ];
+            args.extend(normalized_args);
+            Ok(WindowsHookCommand {
+                program: windows_powershell_program(),
+                args,
+            })
+        }
+        Some("cmd" | "bat") => {
+            let batch_command = build_windows_cmd_batch_command(&hook_program, &normalized_args)?;
+            Ok(WindowsHookCommand {
+                program: windows_cmd_program(),
+                args: vec![
+                    "/V:OFF".to_string(),
+                    "/S".to_string(),
+                    "/C".to_string(),
+                    batch_command,
+                ],
+            })
+        }
+        Some("exe") => Ok(WindowsHookCommand {
+            program: hook_program,
+            args: normalized_args,
+        }),
+        _ => {
+            if let Some(shebang) = read_windows_shebang(&normalized_hook) {
+                let interpreter = resolve_interpreter(&shebang.interpreter).ok_or_else(|| {
+                    format!(
+                        "Windows hook '{}' requires shebang interpreter '{}', which was not found on PATH or in Git for Windows",
+                        normalized_hook.display(),
+                        shebang.interpreter
+                    )
+                })?;
+                let mut args = shebang.args;
+                let hook_program = if is_posix_shell_interpreter(&shebang.interpreter) {
+                    hook_program.replace('\\', "/")
+                } else {
+                    hook_program
+                };
+                args.push(hook_program);
+                args.extend(normalized_args);
+                return Ok(WindowsHookCommand {
+                    program: interpreter.to_string_lossy().into_owned(),
+                    args,
+                });
+            }
+            Ok(WindowsHookCommand {
+                program: hook_program,
+                args: normalized_args,
+            })
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn is_posix_shell_interpreter(interpreter: &str) -> bool {
+    let lower = interpreter.to_ascii_lowercase();
+    matches!(
+        lower.strip_suffix(".exe").unwrap_or(lower.as_str()),
+        "sh" | "bash" | "dash" | "zsh" | "ash" | "ksh"
+    )
+}
+
+#[cfg(target_os = "windows")]
+fn strip_windows_verbatim_prefix_path(path: &Path) -> PathBuf {
+    let rendered = path.to_string_lossy();
+    if let Some(rest) = rendered.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = rendered.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn normalize_windows_dispatch_arg(arg: &str) -> String {
+    if let Some(rest) = arg.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = arg.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        arg.to_string()
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn windows_system_root() -> Option<PathBuf> {
+    std::env::var_os("SystemRoot")
+        .or_else(|| std::env::var_os("WINDIR"))
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
+#[cfg(target_os = "windows")]
+fn windows_powershell_program() -> String {
+    if let Some(root) = windows_system_root() {
+        let candidate = root
+            .join("System32")
+            .join("WindowsPowerShell")
+            .join("v1.0")
+            .join("powershell.exe");
+        if candidate.is_file() {
+            return candidate.to_string_lossy().into_owned();
+        }
+    }
+    "powershell.exe".to_string()
+}
+
+#[cfg(target_os = "windows")]
+fn windows_cmd_program() -> String {
+    if let Some(comspec) = std::env::var_os("COMSPEC").filter(|value| !value.is_empty()) {
+        return PathBuf::from(comspec).to_string_lossy().into_owned();
+    }
+    if let Some(root) = windows_system_root() {
+        let candidate = root.join("System32").join("cmd.exe");
+        if candidate.is_file() {
+            return candidate.to_string_lossy().into_owned();
+        }
+    }
+    "cmd.exe".to_string()
+}
+
+#[cfg(target_os = "windows")]
+fn build_windows_cmd_batch_command(
+    hook_program: &str,
+    extra_args: &[String],
+) -> Result<String, String> {
+    let mut parts = Vec::with_capacity(1 + extra_args.len());
+    parts.push(quote_windows_cmd_token(hook_program)?);
+    for arg in extra_args {
+        parts.push(quote_windows_cmd_token(arg)?);
+    }
+    Ok(parts.join(" "))
+}
+
+#[cfg(target_os = "windows")]
+fn quote_windows_cmd_token(value: &str) -> Result<String, String> {
+    crate::internal::config::escape_windows_cmd_arg(value)
+        .map_err(|error| format!("failed to quote Windows hook argument: {error}"))
+}
+
+#[cfg(target_os = "windows")]
+fn windows_cmd_payload_arg_index(program: &str, args: &[String]) -> Option<usize> {
+    let is_cmd = Path::new(program)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| {
+            name.eq_ignore_ascii_case("cmd") || name.eq_ignore_ascii_case("cmd.exe")
+        });
+    if !is_cmd {
+        return None;
+    }
+    args.iter()
+        .enumerate()
+        .find_map(|(index, arg)| {
+            (arg.eq_ignore_ascii_case("/C") || arg.eq_ignore_ascii_case("/K")).then_some(index + 1)
+        })
+        .filter(|index| *index < args.len())
+}
+
+#[cfg(target_os = "windows")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WindowsShebang {
+    pub(crate) interpreter: String,
+    pub(crate) args: Vec<String>,
+}
+
+#[cfg(target_os = "windows")]
+fn read_windows_shebang(path: &Path) -> Option<WindowsShebang> {
+    let mut file = File::open(path).ok()?;
+    let mut buffer = [0u8; 512];
+    let read = file.read(&mut buffer).ok()?;
+    parse_windows_shebang(&buffer[..read])
+}
+
+/// Parse the first line of a script into its interpreter basename and optional
+/// interpreter arguments. Supports direct shebangs (`#!/bin/sh`) and
+/// `/usr/bin/env` forms, including `env -S` and leading `NAME=VALUE` entries.
+#[cfg(target_os = "windows")]
+pub(crate) fn parse_windows_shebang(bytes: &[u8]) -> Option<WindowsShebang> {
+    let first_line = bytes.split(|byte| *byte == b'\n').next()?;
+    let first_line = first_line.strip_suffix(b"\r").unwrap_or(first_line);
+    let interpreter_line = first_line.strip_prefix(b"#!")?;
+    let text = String::from_utf8_lossy(interpreter_line);
+    let mut tokens = text.split_whitespace();
+    let interpreter_path = tokens.next()?;
+    let mut args: Vec<String> = tokens.map(str::to_string).collect();
+    let mut interpreter = Path::new(interpreter_path)
+        .file_name()?
+        .to_string_lossy()
+        .into_owned();
+
+    if interpreter.eq_ignore_ascii_case("env") {
+        let mut env_tokens = args.into_iter();
+        let mut target = None;
+        let mut target_args = Vec::new();
+        while let Some(token) = env_tokens.next() {
+            if token == "-S" || token == "--" || token.starts_with('-') || token.contains('=') {
+                continue;
+            }
+            target = Some(token);
+            break;
+        }
+        let target = target?;
+        target_args.extend(env_tokens);
+        interpreter = Path::new(&target)
+            .file_name()?
+            .to_string_lossy()
+            .into_owned();
+        args = target_args;
+    }
+
+    Some(WindowsShebang { interpreter, args })
+}
+
+#[cfg(target_os = "windows")]
+fn resolve_windows_interpreter(name: &str) -> Option<PathBuf> {
+    let lower = name.to_ascii_lowercase();
+    let aliases: &[&str] = match lower.as_str() {
+        "sh" | "sh.exe" => &["sh.exe", "sh"],
+        "bash" | "bash.exe" => &["bash.exe", "bash"],
+        "python3" | "python3.exe" => &["python.exe", "python3.exe", "python", "python3"],
+        "python" | "python.exe" => &["python.exe", "python3.exe", "python", "python3"],
+        _ => &[],
+    };
+
+    if matches!(lower.as_str(), "sh" | "sh.exe")
+        && let Some(git_sh) = find_git_for_windows_script_host("sh.exe")
+    {
+        return Some(git_sh);
+    }
+    if matches!(lower.as_str(), "bash" | "bash.exe")
+        && let Some(git_bash) = find_git_for_windows_script_host("bash.exe")
+    {
+        return Some(git_bash);
+    }
+
+    if !aliases.is_empty() {
+        for alias in aliases {
+            if let Some(found) = find_windows_program_on_path(alias) {
+                return Some(found);
+            }
+        }
+        return None;
+    }
+
+    find_windows_program_on_path(name)
+}
+
+#[cfg(target_os = "windows")]
+fn find_windows_program_on_path(program: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    let path_ext = std::env::var_os("PATHEXT")
+        .map(|value| value.to_string_lossy().into_owned())
+        .unwrap_or_else(|| ".COM;.EXE;.BAT;.CMD".to_string());
+    let extensions: Vec<String> = path_ext
+        .split(';')
+        .filter(|extension| !extension.is_empty())
+        .map(str::to_string)
+        .collect();
+
+    for directory in std::env::split_paths(&path_var) {
+        let direct = directory.join(program);
+        if direct.is_file() {
+            return Some(direct);
+        }
+        if Path::new(program).extension().is_none() {
+            for extension in &extensions {
+                let candidate = directory.join(format!("{program}{extension}"));
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "windows")]
+fn find_git_for_windows_script_host(executable_name: &str) -> Option<PathBuf> {
+    let mut roots = Vec::new();
+    for variable in ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"] {
+        if let Some(root) = std::env::var_os(variable).filter(|value| !value.is_empty()) {
+            roots.push(PathBuf::from(root).join("Git"));
+        }
+    }
+    if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|value| !value.is_empty()) {
+        roots.push(PathBuf::from(local).join("Programs").join("Git"));
+    }
+    if let Some(git) =
+        find_windows_program_on_path("git.exe").or_else(|| find_windows_program_on_path("git"))
+    {
+        if let Some(cmd_dir) = git.parent()
+            && cmd_dir
+                .file_name()
+                .is_some_and(|name| name.eq_ignore_ascii_case("cmd"))
+            && let Some(root) = cmd_dir.parent()
+        {
+            roots.push(root.to_path_buf());
+        }
+    }
+    roots.push(PathBuf::from(r"C:\Program Files\Git"));
+    roots.push(PathBuf::from(r"C:\Program Files (x86)\Git"));
+
+    for root in roots {
+        for relative in ["bin", "usr/bin"] {
+            let candidate = root.join(relative).join(executable_name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]

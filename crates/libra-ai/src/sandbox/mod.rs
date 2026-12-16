@@ -20,6 +20,8 @@ use serde::Deserialize;
 const DEFAULT_APPROVAL_SCOPE: &str = "interactive";
 pub const DEFAULT_APPROVAL_TTL: Duration = Duration::from_secs(300);
 
+#[cfg(target_os = "windows")]
+use tokio::io::AsyncWriteExt;
 use tokio::{
     io::AsyncReadExt,
     sync::{Mutex, mpsc::UnboundedSender, oneshot},
@@ -1317,20 +1319,41 @@ async fn run_built_command(
     let proxy_evidence_sink = evidence_sink
         .clone()
         .or_else(|| sandbox_runtime.and_then(|cfg| cfg.evidence_sink.clone()));
-    let mut allowlist_proxy = start_allowlist_proxy_if_needed(
-        &mut built.command,
-        built.allowlist_proxy_services,
-        proxy_evidence_sink,
-    )
-    .await?;
-    #[cfg(test)]
-    if let Some(proxy) = allowlist_proxy.as_ref() {
-        // The test-only std::process fallback must execute the same command
-        // environment as the Tokio path, including the allowlist proxy.
-        inject_allowlist_proxy_env_into_exec_env(&mut built.exec_env, proxy);
+    let mut allowlist_proxy =
+        start_allowlist_proxy_if_needed(built.allowlist_proxy_services.take(), proxy_evidence_sink)
+            .await?;
+
+    #[cfg(target_os = "windows")]
+    if built.exec_env.sandbox == SandboxType::WindowsRestrictedToken {
+        if let Some(proxy) = allowlist_proxy.as_ref() {
+            inject_allowlist_proxy_env_into_exec_env(&mut built.exec_env, proxy);
+        }
+        let output = run_windows_restricted_command(&built, max_output_bytes).await;
+        if let Some(proxy) = allowlist_proxy.take() {
+            proxy.shutdown().await;
+        }
+        return output;
     }
+
     let timeout_override = built.timeout_ms;
-    let mut cmd = built.command;
+    let (mut cmd, _) = match built.exec_env.clone().into_command() {
+        Ok(command) => command,
+        Err(error) => {
+            if let Some(proxy) = allowlist_proxy.take() {
+                proxy.shutdown().await;
+            }
+            return Err(error);
+        }
+    };
+    if let Some(proxy) = allowlist_proxy.as_ref() {
+        inject_allowlist_proxy_env(&mut cmd, proxy);
+        #[cfg(test)]
+        {
+            // The test-only std::process fallback must execute the same command
+            // environment as the Tokio path, including the allowlist proxy.
+            inject_allowlist_proxy_env_into_exec_env(&mut built.exec_env, proxy);
+        }
+    }
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     // In tests, probing/repairing the process cwd and spawning must be one
     // transaction. A test can deliberately remove its cwd to exercise the
@@ -1452,6 +1475,104 @@ async fn run_built_command(
 
     if let Some(proxy) = allowlist_proxy.take() {
         proxy.shutdown().await;
+    }
+
+    Ok(SandboxExecOutput {
+        exit_code,
+        stdout,
+        stderr,
+        timed_out,
+    })
+}
+
+#[cfg(target_os = "windows")]
+async fn run_windows_restricted_command(
+    built: &BuiltCommand,
+    max_output_bytes: usize,
+) -> Result<SandboxExecOutput, String> {
+    let spawn_program = built.spawn_program.clone();
+    let spawn_cwd = built.spawn_cwd.clone();
+    let timeout_override = built.timeout_ms;
+    let mut child = runtime::windows_sandbox::spawn_windows_restricted_sandbox(&built.exec_env)
+        .map_err(|error| {
+            format!(
+                "failed to start Windows restricted-token sandbox for `{spawn_program}` in `{}` (spawn cwd exists: {}): {error}",
+                spawn_cwd.display(),
+                spawn_cwd.exists()
+            )
+        })?;
+    let Some((stdin_file, stdout_file, stderr_file)) = child.take_stdio() else {
+        return Err("Windows sandbox child stdio handles were already taken".to_string());
+    };
+    if let Some(input) = &built.exec_env.stdin {
+        let bytes = input.clone();
+        tokio::spawn(async move {
+            let mut stdin = tokio::fs::File::from_std(stdin_file);
+            let _ = stdin.write_all(&bytes).await;
+        });
+    } else {
+        // Closing the write end gives the child an immediate EOF on stdin.
+        drop(stdin_file);
+    }
+
+    let stdout_state = Arc::new(Mutex::new(StreamState::default()));
+    let stderr_state = Arc::new(Mutex::new(StreamState::default()));
+    let stdout_task = tokio::spawn(drain_reader(
+        tokio::fs::File::from_std(stdout_file),
+        max_output_bytes,
+        Arc::clone(&stdout_state),
+    ));
+    let stderr_task = tokio::spawn(drain_reader(
+        tokio::fs::File::from_std(stderr_file),
+        max_output_bytes,
+        Arc::clone(&stderr_state),
+    ));
+
+    let timeout_dur = Duration::from_millis(timeout_override.unwrap_or(DEFAULT_TIMEOUT_MS));
+    let deadline = tokio::time::Instant::now() + timeout_dur;
+    let mut timed_out = false;
+    let exit_code = loop {
+        if let Some(code) = child.try_wait().map_err(|error| {
+            format!("wait failed for Windows sandboxed command `{spawn_program}`: {error}")
+        })? {
+            break code;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            timed_out = true;
+            child.terminate();
+            match tokio::time::timeout(Duration::from_secs(5), child.wait()).await {
+                Ok(Ok(_)) => break TIMEOUT_EXIT_CODE,
+                Ok(Err(error)) => {
+                    return Err(format!(
+                        "wait failed after timing out Windows sandboxed command `{spawn_program}`: {error}"
+                    ));
+                }
+                Err(_) => break TIMEOUT_EXIT_CODE,
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    // On normal exit try_wait already killed residual job members; this closes
+    // the job again after the timeout fallback so no descendant holds a pipe.
+    child.close_job();
+    drop(child);
+
+    let (mut stdout, stdout_truncated, stdout_incomplete) =
+        collect_stream(stdout_task, stdout_state).await;
+    let (mut stderr, stderr_truncated, stderr_incomplete) =
+        collect_stream(stderr_task, stderr_state).await;
+
+    if stdout_truncated {
+        stdout.push_str("\n[stdout truncated]");
+    }
+    if stderr_truncated {
+        stderr.push_str("\n[stderr truncated]");
+    }
+    if stdout_incomplete {
+        stdout.push_str("\n[stdout stream incomplete]");
+    }
+    if stderr_incomplete {
+        stderr.push_str("\n[stderr stream incomplete]");
     }
 
     Ok(SandboxExecOutput {
@@ -1643,18 +1764,14 @@ fn build_command_from_spec(
     let protected_mount_cleanup_paths = exec_env.protected_mount_cleanup_paths.clone();
     let spawn_cwd = exec_env.cwd.clone();
     let process_cwd = exec_env.spawn_cwd.clone();
-    #[cfg(test)]
-    let fallback_exec_env = exec_env.clone();
-    let (command, timeout_ms) = exec_env.into_command()?;
+    let timeout_ms = exec_env.timeout_ms;
     Ok(BuiltCommand {
-        command,
+        exec_env,
         timeout_ms,
         allowlist_proxy_services,
         protected_mount_cleanup_paths,
         spawn_cwd,
         process_cwd,
-        #[cfg(test)]
-        exec_env: fallback_exec_env,
         spawn_program,
     })
 }
@@ -1982,14 +2099,12 @@ impl PreparedProtectedMountpoints {
 }
 
 struct BuiltCommand {
-    command: tokio::process::Command,
+    exec_env: ExecEnv,
     timeout_ms: Option<u64>,
     allowlist_proxy_services: Option<Vec<NetworkService>>,
     protected_mount_cleanup_paths: Vec<PathBuf>,
     spawn_cwd: PathBuf,
     process_cwd: PathBuf,
-    #[cfg(test)]
-    exec_env: ExecEnv,
     spawn_program: String,
 }
 
@@ -2021,7 +2136,6 @@ fn restore_process_cwd(fallback: &Path) -> std::io::Result<()> {
 }
 
 async fn start_allowlist_proxy_if_needed(
-    command: &mut tokio::process::Command,
     services: Option<Vec<NetworkService>>,
     evidence_sink: Option<std::sync::Arc<dyn evidence::SandboxEvidenceSink>>,
 ) -> Result<Option<proxy_runtime::RunningAllowlistProxy>, String> {
@@ -2033,7 +2147,6 @@ async fn start_allowlist_proxy_if_needed(
     } else {
         proxy_runtime::spawn_allowlist_http_proxy(services).await?
     };
-    inject_allowlist_proxy_env(command, &proxy);
     Ok(Some(proxy))
 }
 
@@ -2046,7 +2159,7 @@ fn inject_allowlist_proxy_env(
     });
 }
 
-#[cfg(test)]
+#[cfg(any(test, target_os = "windows"))]
 fn inject_allowlist_proxy_env_into_exec_env(
     exec_env: &mut ExecEnv,
     proxy: &proxy_runtime::RunningAllowlistProxy,
@@ -3164,6 +3277,9 @@ mod tests {
     #[serial_test::serial]
     fn seccomp_policy_path_falls_back_to_default_and_obeys_explicit_disable() {
         let temp = tempfile::tempdir().expect("tempdir for default seccomp path test");
+        // `dirs::home_dir()` honors HOME on Unix; Windows resolves FOLDERID_Profile
+        // independently, so only the env-override half runs there.
+        #[cfg(unix)]
         let _home = ScopedEnvVar::set("HOME", temp.path());
         let policy_path = temp.path().join(".libra").join("seccomp.bpf");
         let _ = std::fs::create_dir_all(policy_path.parent().expect("policy parent dir exists"));
@@ -3192,6 +3308,7 @@ mod tests {
             key: SANDBOX_SECCOMP_POLICY_ENV,
             value: prior,
         };
+        #[cfg(unix)]
         assert_eq!(
             resolve_seccomp_policy_path().as_deref(),
             Some(policy_path.as_path()),
@@ -3255,7 +3372,10 @@ mod tests {
             paths,
             vec![
                 temp.path().join("relative/secrets"),
-                PathBuf::from("/var/secret-token"),
+                // A leading slash is root-relative on Windows (it resolves
+                // against the current drive), so express the expected value
+                // with the same PathBuf join semantics on every platform.
+                temp.path().join("/var/secret-token"),
             ]
         );
     }
@@ -3271,7 +3391,7 @@ mod tests {
         let paths = resolve_deny_read_paths(temp.path(), Some(&config))
             .expect("runtime config paths should resolve");
 
-        assert_eq!(paths, vec![PathBuf::from("/runtime/secret")]);
+        assert_eq!(paths, vec![temp.path().join("/runtime/secret")]);
     }
 
     #[test]
@@ -4573,10 +4693,14 @@ mod tests {
             cache_policy: ApprovalCachePolicy::default(),
         };
         let temp = tempfile::tempdir().expect("tempdir for allow-all shell test");
+        #[cfg(target_os = "windows")]
+        let dangerous_command = "if exist libra-approval-test-nonexistent-file.txt (del /f /q libra-approval-test-nonexistent-file.txt) else exit /b 0";
+        #[cfg(not(target_os = "windows"))]
+        let dangerous_command = "rm -f libra-approval-test-nonexistent-file.txt";
 
         let output = run_shell_command_with_approval(ShellCommandRequest {
             call_id: "call-allow-all-shell".to_string(),
-            command: "rm -f libra-approval-test-nonexistent-file.txt".to_string(),
+            command: dangerous_command.to_string(),
             cwd: temp.path().to_path_buf(),
             timeout_ms: Some(5_000),
             max_output_bytes: 16 * 1024,

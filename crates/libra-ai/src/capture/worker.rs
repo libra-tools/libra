@@ -17,6 +17,24 @@ const LOCK_NAME: &str = "agent-capture-recovery-worker.lock";
 #[cfg(debug_assertions)]
 const TEST_HOLD_ENV: &str = "LIBRA_TEST_CAPTURE_WORKER_HOLD_PATH";
 
+/// Windows OS variables needed even by the deliberately empty-environment
+/// detached recovery worker so WinSock/TLS and temp-file APIs can initialize.
+#[cfg(windows)]
+const WINDOWS_WORKER_ENV_ALLOWLIST: &[&str] = &[
+    "SystemRoot",
+    "WINDIR",
+    "COMSPEC",
+    "SYSTEMDRIVE",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "TEMP",
+    "TMP",
+    "PATHEXT",
+    "ProgramData",
+    "NUMBER_OF_PROCESSORS",
+];
+
 /// Best-effort parent-side exclusion avoids launching duplicate children in
 /// the common case. The child independently acquires the same OS advisory
 /// lock, so a crash between spawn and handoff cannot create two active workers.
@@ -43,6 +61,12 @@ fn detached_command(executable: &Path, repo_root: &Path) -> Command {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    #[cfg(windows)]
+    for name in WINDOWS_WORKER_ENV_ALLOWLIST {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
+    }
     #[cfg(debug_assertions)]
     forward_test_hold(&mut command);
     #[cfg(unix)]
@@ -532,5 +556,35 @@ done
             thread::sleep(Duration::from_millis(10));
         };
         assert!(status.success(), "stand-in worker exited with {status}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn detached_command_preserves_windows_process_essentials() {
+        use std::{collections::HashMap, ffi::OsStr};
+
+        let command =
+            super::detached_command(std::path::Path::new("libra.exe"), std::path::Path::new("."));
+        let envs: HashMap<&OsStr, Option<&OsStr>> = command.get_envs().collect();
+        for required in [
+            "SystemRoot",
+            "WINDIR",
+            "COMSPEC",
+            "TEMP",
+            "TMP",
+            "PATHEXT",
+            "USERPROFILE",
+        ] {
+            if std::env::var_os(required).is_some() {
+                assert!(
+                    envs.contains_key(OsStr::new(required)),
+                    "detached worker dropped required Windows environment variable {required}"
+                );
+            }
+        }
+        assert!(
+            !envs.contains_key(OsStr::new("LIBRA_STORAGE_SECRET_KEY")),
+            "detached worker must keep dropping unrelated secret variables"
+        );
     }
 }
