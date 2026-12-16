@@ -1,6 +1,10 @@
 //! LFS protocol client that negotiates batch/lock/verify endpoints, uploads or downloads objects in chunks with hashing, and caches auth endpoints.
 
-use std::{collections::HashSet, path::Path};
+use std::{
+    collections::HashSet,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use anyhow::{Context as _, anyhow};
 use futures_util::StreamExt;
@@ -22,7 +26,7 @@ use crate::{
     },
     lfs_structs::{
         Action, BatchRequest, ChunkDownloadObject, FetchchunkResponse, LockList, LockListQuery,
-        LockRequest, ObjectError, Operation, Ref, RequestObject, ResponseObject, UnlockRequest,
+        LockRequest, Operation, Ref, RequestObject, ResponseObject, UnlockRequest,
         VerifiableLockList, VerifiableLockRequest,
     },
     utils::{lfs, util},
@@ -74,6 +78,201 @@ pub enum LockListError {
 }
 
 static LFS_CLIENT: OnceCell<LFSClient> = OnceCell::const_new();
+
+const LFS_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+const LFS_READ_TIMEOUT: Duration = Duration::from_secs(300);
+const BATCH_ERROR_BODY_LIMIT: usize = 512;
+
+fn batch_http_error_message(operation: &str, status: StatusCode, body: &str) -> String {
+    let status_detail = match status.canonical_reason() {
+        Some(reason) if !reason.is_empty() => {
+            format!("HTTP status {} {reason}", status.as_u16())
+        }
+        _ => format!("HTTP status {}", status.as_u16()),
+    };
+    let summary = match status {
+        StatusCode::UNAUTHORIZED => "authentication required",
+        StatusCode::FORBIDDEN => "permission denied (insufficient access)",
+        _ => "request failed",
+    };
+    let body = body.trim();
+    let suffix = if body.is_empty() {
+        String::new()
+    } else {
+        let mut clipped: String = body.chars().take(BATCH_ERROR_BODY_LIMIT).collect();
+        if body.chars().count() > BATCH_ERROR_BODY_LIMIT {
+            clipped.push_str("...");
+        }
+        format!(": {clipped}")
+    };
+    format!("LFS {operation} batch {summary} ({status_detail}){suffix}")
+}
+
+fn destination_parent(path: &Path) -> &Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+
+fn create_staging_temp_path(parent: &Path, prefix: &str) -> std::io::Result<tempfile::TempPath> {
+    std::fs::create_dir_all(parent)?;
+    let named = tempfile::Builder::new()
+        .prefix(prefix)
+        .tempfile_in(parent)?;
+    Ok(named.into_temp_path())
+}
+
+fn absolute_normalized_path(path: &Path) -> Option<PathBuf> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().ok()?.join(path)
+    };
+    Some(util::normalize_abs_path(&absolute))
+}
+
+fn paths_refer_to_same_location(left: &Path, right: &Path) -> bool {
+    let (Some(left), Some(right)) = (
+        absolute_normalized_path(left),
+        absolute_normalized_path(right),
+    ) else {
+        return false;
+    };
+    #[cfg(windows)]
+    {
+        left.to_string_lossy()
+            .eq_ignore_ascii_case(&right.to_string_lossy())
+    }
+    #[cfg(not(windows))]
+    {
+        left == right
+    }
+}
+
+fn link_has_header(link: &crate::lfs_structs::Link, name: &str) -> bool {
+    link.header
+        .keys()
+        .any(|header_name| header_name.eq_ignore_ascii_case(name))
+}
+
+async fn file_matches_lfs_object(path: &Path, oid: &str, size: u64) -> bool {
+    let Ok(metadata) = tokio::fs::symlink_metadata(path).await else {
+        return false;
+    };
+    if !metadata.file_type().is_file() || metadata.len() != size {
+        return false;
+    }
+    let Ok(mut file) = tokio::fs::File::open(path).await else {
+        return false;
+    };
+    let mut checksum = Context::new(&SHA256);
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        match file.read(&mut buffer).await {
+            Ok(0) => break,
+            Ok(read) => checksum.update(&buffer[..read]),
+            Err(_) => return false,
+        }
+    }
+    hex::encode(checksum.finish().as_ref()) == oid
+}
+
+async fn write_pointer_fallback_atomic(path: &Path, oid: &str, size: u64) -> anyhow::Result<()> {
+    let parent = destination_parent(path);
+    let staged = create_staging_temp_path(parent, ".libra-lfs-pointer-").with_context(|| {
+        format!(
+            "failed to create staging file for LFS pointer fallback at {}",
+            path.display()
+        )
+    })?;
+    let staged_path: &Path = staged.as_ref();
+    {
+        let mut file = tokio::fs::File::create(staged_path)
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to create staged LFS pointer fallback at {}",
+                    staged_path.display()
+                )
+            })?;
+        file.write_all(lfs::format_pointer_string(oid, size).as_bytes())
+            .await
+            .context("failed to write LFS pointer fallback")?;
+        file.flush()
+            .await
+            .context("failed to flush LFS pointer fallback")?;
+    }
+    staged.persist(path).map_err(|error| {
+        anyhow!(
+            "failed to publish LFS pointer fallback to {}: {error}",
+            path.display()
+        )
+    })?;
+    Ok(())
+}
+
+async fn persist_verified_cache(
+    source: &Path,
+    requested_destination: &Path,
+    oid: &str,
+    size: u64,
+) -> anyhow::Result<()> {
+    if util::try_get_storage_path(None).is_err() {
+        return Ok(());
+    }
+    let cache_path = lfs::lfs_object_path(oid);
+    if paths_refer_to_same_location(requested_destination, &cache_path) {
+        return Ok(());
+    }
+    if let Ok(metadata) = tokio::fs::metadata(&cache_path).await
+        && metadata.is_file()
+        && metadata.len() == size
+    {
+        return Ok(());
+    }
+    let cache_parent = cache_path.parent().ok_or_else(|| {
+        anyhow!(
+            "LFS cache object path '{}' has no parent directory",
+            cache_path.display()
+        )
+    })?;
+    let staged = create_staging_temp_path(cache_parent, ".libra-lfs-cache-")
+        .with_context(|| format!("failed to create LFS cache staging file for oid {oid}"))?;
+    let staged_path: &Path = staged.as_ref();
+    let mut source_file = tokio::fs::File::open(source)
+        .await
+        .with_context(|| format!("failed to open verified LFS object at {}", source.display()))?;
+    let mut cache_file = tokio::fs::File::create(staged_path)
+        .await
+        .with_context(|| format!("failed to create staged LFS cache object for oid {oid}"))?;
+    let copied = tokio::io::copy(&mut source_file, &mut cache_file)
+        .await
+        .with_context(|| format!("failed to copy verified LFS object {oid} into cache staging"))?;
+    if copied != size {
+        return Err(anyhow!(
+            "verified LFS object {oid} has {copied} bytes, expected {size}"
+        ));
+    }
+    cache_file
+        .flush()
+        .await
+        .context("failed to flush staged LFS cache object")?;
+    cache_file
+        .sync_all()
+        .await
+        .context("failed to sync staged LFS cache object")?;
+    drop(cache_file);
+    drop(source_file);
+    staged.persist(&cache_path).map_err(|error| {
+        anyhow!(
+            "failed to publish verified LFS object {oid} to {}: {error}",
+            cache_path.display()
+        )
+    })?;
+    tracing::debug!(oid = %oid, path = %cache_path.display(), "persisted verified LFS object in cache");
+    Ok(())
+}
+
 impl LFSClient {
     #[cfg(feature = "fastcdc")]
     async fn media_client(
@@ -169,16 +368,22 @@ impl ProtocolClient for LFSClient {
 impl LFSClient {
     /// Construct LFSClient from current remote URL.
     pub async fn new() -> anyhow::Result<Self> {
-        let url = ConfigKv::get_current_remote_url()
-            .await
-            .ok()
-            .flatten()
-            .ok_or_else(|| {
-                anyhow!(
-                    "no remote set for current branch, use \
-                     `libra branch --set-upstream-to <remote>/<branch>`"
-                )
-            })?;
+        let current_branch_url = ConfigKv::get_current_remote_url().await.ok().flatten();
+        let origin_url = if current_branch_url.is_none() {
+            ConfigKv::get("remote.origin.url")
+                .await
+                .ok()
+                .flatten()
+                .map(|entry| entry.value)
+        } else {
+            None
+        };
+        let url = current_branch_url.or(origin_url).ok_or_else(|| {
+            anyhow!(
+                "no remote set for current branch and no `remote.origin.url` configured; use \
+                 `libra branch --set-upstream-to <remote>/<branch>`"
+            )
+        })?;
         Self::from_remote_url(&url)
     }
 
@@ -203,6 +408,8 @@ impl LFSClient {
         // re-enables reqwest `system-proxy`, which breaks localhost mock LFS.
         let mut builder = Client::builder()
             .redirect(super::https_client::no_downgrade_redirect_policy())
+            .connect_timeout(LFS_CONNECT_TIMEOUT)
+            .read_timeout(LFS_READ_TIMEOUT)
             .default_headers(lfs::LFS_HEADERS.clone());
         if super::https_client::url_is_loopback(&lfs_server) {
             builder = builder.no_proxy();
@@ -357,6 +564,18 @@ impl LFSClient {
             detail: format!("failed to request LFS batch upload: {e}"),
         })?;
 
+        let status = response.status();
+        if !status.is_success() {
+            let body = response
+                .text()
+                .await
+                .unwrap_or_else(|error| format!("failed to read response body: {error}"));
+            return Err(LfsPushError {
+                path: None,
+                oid: None,
+                detail: batch_http_error_message("upload", status, &body),
+            });
+        }
         let resp = response
             .json::<LfsBatchResponse>()
             .await
@@ -415,6 +634,18 @@ impl LFSClient {
             detail: format!("failed to request LFS batch upload: {e}"),
         })?;
 
+        let status = response.status();
+        if !status.is_success() {
+            let body = response
+                .text()
+                .await
+                .unwrap_or_else(|error| format!("failed to read response body: {error}"));
+            return Err(LfsPushError {
+                path: Some(file.display().to_string()),
+                oid: Some(oid.to_string()),
+                detail: batch_http_error_message("upload", status, &body),
+            });
+        }
         let resp = response
             .json::<LfsBatchResponse>()
             .await
@@ -437,14 +668,15 @@ impl LFSClient {
                 ),
             });
         }
-        // INVARIANT: `resp.objects.len() != 1` was checked above and rejected
-        // before reaching this branch, so `into_iter().next()` always yields
-        // exactly one ResponseObject.
         let obj = resp
             .objects
             .into_iter()
             .next()
-            .expect("LFS batch response had exactly one object (checked above)");
+            .ok_or_else(|| LfsPushError {
+                path: Some(file.display().to_string()),
+                oid: Some(oid.to_string()),
+                detail: "LFS batch upload returned no objects, expected exactly 1".to_string(),
+            })?;
         let uploaded = self.upload_object(obj, file).await?;
         println!("LFS objects push completed.");
         Ok(uploaded)
@@ -488,30 +720,60 @@ impl LFSClient {
                     detail: format!("failed to read local LFS object metadata: {e}"),
                 })?
                 .len();
+            let has_content_length =
+                link_has_header(link, reqwest::header::CONTENT_LENGTH.as_str());
+            let content_length_header = if has_content_length {
+                None
+            } else {
+                Some(
+                    reqwest::header::HeaderValue::from_str(&content_len.to_string()).map_err(
+                        |error| LfsPushError {
+                            path: Some(file.display().to_string()),
+                            oid: Some(object.oid.clone()),
+                            detail: format!("failed to encode LFS upload Content-Length: {error}"),
+                        },
+                    )?,
+                )
+            };
 
             let resp = BasicAuth::send(|| async {
-                let mut request = self.client.put(&link.href);
-                for (k, v) in &link.header {
+                let link_href = link.href.clone();
+                let link_header = link.header.clone();
+                let content_length_header = content_length_header.clone();
+                let upload_path = file.to_path_buf();
+                let mut request = self.client.put(&link_href);
+                for (k, v) in &link_header {
                     request = request.header(k, v);
                 }
+                if let Some(value) = content_length_header {
+                    request = request.header(reqwest::header::CONTENT_LENGTH, value);
+                }
 
-                // INVARIANT: metadata was validated before entering the retry loop.
-                // A subsequent failure here indicates the file disappeared mid-upload
-                // (TOCTOU race with another process); panicking is the only recovery
-                // because BasicAuth::send's closure return type is reqwest::RequestBuilder.
-                let content = tokio::fs::File::open(file)
-                    .await
-                    .expect("LFS upload file disappeared between metadata check and File::open");
-                let progress_bar = util::default_progress_bar(content_len);
-
-                let stream = tokio_util::io::ReaderStream::new(content);
-                let progress_stream = stream.map(move |chunk| {
-                    if let Ok(ref data) = chunk {
-                        progress_bar.inc(data.len() as u64);
-                    }
-                    chunk
-                });
-                request.body(reqwest::Body::wrap_stream(progress_stream))
+                // Open lazily inside the stream so BasicAuth can recreate the
+                // request body for an interactive 401 retry without panicking on
+                // a transient file-open failure.
+                let content_stream =
+                    futures_util::stream::once(
+                        async move { tokio::fs::File::open(upload_path).await },
+                    )
+                    .flat_map(move |open_result| match open_result {
+                        Ok(content) => {
+                            let progress_bar = util::default_progress_bar(content_len);
+                            tokio_util::io::ReaderStream::new(content)
+                                .map(move |chunk| {
+                                    if let Ok(ref data) = chunk {
+                                        progress_bar.inc(data.len() as u64);
+                                    }
+                                    chunk
+                                })
+                                .boxed()
+                        }
+                        Err(error) => futures_util::stream::once(async move {
+                            Err::<bytes::Bytes, std::io::Error>(error)
+                        })
+                        .boxed(),
+                    });
+                request.body(reqwest::Body::wrap_stream(content_stream))
             })
             .await
             .map_err(|e| LfsPushError {
@@ -596,6 +858,7 @@ impl LFSClient {
         })
         .await?;
 
+        let status = response.status();
         let text = response.text().await?;
         // Pre-fix this debug! macro called `serde_json::from_str::<Value>(&text)?`
         // inline so the response was parsed twice (once for the pretty
@@ -606,46 +869,54 @@ impl LFSClient {
         // value" serde error even when `RUST_LOG` was at info or above.
         // Log the raw text instead; the typed parse below is the real
         // source of truth and surfaces its own error.
-        tracing::debug!("LFS download response: {}", text);
-        let resp = serde_json::from_str::<LfsBatchResponse>(&text)?;
+        tracing::debug!("LFS download response: status={status}, body={text}");
+        if !status.is_success() {
+            return Err(anyhow!(batch_http_error_message("download", status, &text)));
+        }
+        let resp = serde_json::from_str::<LfsBatchResponse>(&text).with_context(|| {
+            format!("failed to decode LFS batch download response for oid {oid}")
+        })?;
         let obj = resp.objects.first().ok_or_else(|| {
             anyhow!(
                 "LFS batch download response contained no objects for oid {oid}; \
                  the remote returned an empty `objects` array"
             )
         })?;
-        if obj.error.is_some() || obj.actions.is_none() {
-            let unknown_err = ObjectError {
-                code: 0,
-                message: "Unknown error".to_string(),
-            };
-            let err = obj.error.as_ref().unwrap_or(&unknown_err);
+        if let Some(err) = obj.error.as_ref() {
             // 404 means the object doesn't exist on the LFS server.
             // Gracefully fall back to writing a pointer file, matching git behavior.
             if err.code == 404 {
-                eprintln!(
-                    "warning: LFS object {oid} not found on server, keeping pointer file. \
-                     Run `libra lfs pull` to retry."
-                );
+                let cache_target = util::try_get_storage_path(None)
+                    .ok()
+                    .map(|_| lfs::lfs_object_path(oid));
+                let is_cache_target = cache_target.as_deref().is_some_and(|cache_path| {
+                    paths_refer_to_same_location(path.as_ref(), cache_path)
+                });
+                if is_cache_target {
+                    return Err(anyhow!(
+                        "LFS object {oid} was not found on the server (HTTP 404); refusing to \
+                         write a pointer fallback into the LFS object cache at {}",
+                        path.as_ref().display()
+                    ));
+                }
+                crate::utils::error::emit_warning(format!(
+                    "LFS object {oid} not found on server, keeping pointer file. \
+                     Run `libra restore` to retry once the object is available on the server."
+                ));
                 tracing::warn!("LFS object {oid} not found on server (404), keeping pointer file.");
-                let pointer = lfs::format_pointer_string(oid, size);
-                tokio::fs::write(path.as_ref(), pointer.as_bytes()).await?;
+                write_pointer_fallback_atomic(path.as_ref(), oid, size).await?;
                 return Ok(());
             }
-            eprintln!(
-                "fatal: LFS download failed (BatchRequest). Code: {}, Message: {}",
-                err.code, err.message
-            );
-            return Err(anyhow!("LFS download failed."));
+            return Err(anyhow!(
+                "LFS download failed with batch error {}: {}",
+                err.code,
+                err.message
+            ));
         }
 
-        // INVARIANT: actions.is_none() already returned above, so as_ref().unwrap()
-        // here is safe. The Download action, however, can legitimately be absent
-        // (e.g. server only returns Upload), so handle that case explicitly.
-        let actions = obj
-            .actions
-            .as_ref()
-            .expect("actions.is_none() checked above");
+        let actions = obj.actions.as_ref().ok_or_else(|| {
+            anyhow!("LFS batch download response missing 'download' action for oid {oid}")
+        })?;
         let link = actions.get(&Action::Download).ok_or_else(|| {
             anyhow!("LFS batch download response missing 'download' action for oid {oid}")
         })?;
@@ -659,6 +930,9 @@ impl LFSClient {
             // Chunks land in the algorithm namespace, not the legacy v1 cache.
             let store = crate::utils::media::chunk_store::MediaChunkStore::open();
             if media.download(oid, size, path.as_ref(), &store).await? {
+                if file_matches_lfs_object(path.as_ref(), oid, size).await {
+                    persist_verified_cache(path.as_ref(), path.as_ref(), oid, size).await?;
+                }
                 if let Some((report, _)) = reporter.as_mut() {
                     report(100.0)?;
                 }
@@ -669,29 +943,44 @@ impl LFSClient {
         let mut is_chunked = false;
         // Chunk API — infer that all chunks share the same size, falling back to the
         // total object size when the server reports a single-chunk download.
-        let chunk_size: i64;
-        let links = match self.fetch_chunks(&link.href).await {
-            Ok(chunks) if !chunks.is_empty() => {
-                is_chunked = true;
-                // INVARIANT: matched the `!chunks.is_empty()` guard above.
-                chunk_size = chunks
-                    .first()
-                    .expect("LFS chunk list was non-empty (checked above)")
-                    .size;
-                tracing::info!("LFS Chunk API supported.");
-                chunks.into_iter().map(|c| c.link).collect()
-            }
-            _ => {
-                chunk_size = size as i64;
-                vec![link.clone()]
-            }
+        let (chunk_size, links) = match self.fetch_chunks(&link.href).await {
+            Ok(chunks) => match chunks.first() {
+                Some(first) => {
+                    is_chunked = true;
+                    let chunk_size = first.size;
+                    tracing::info!("LFS Chunk API supported.");
+                    (
+                        chunk_size,
+                        chunks.into_iter().map(|chunk| chunk.link).collect(),
+                    )
+                }
+                None => (size as i64, vec![link.clone()]),
+            },
+            Err(()) => (size as i64, vec![link.clone()]),
+        };
+
+        let stage_fresh_download = links.len() <= 1 || lfs::parse_pointer_file(&path).is_ok();
+        let staging = if stage_fresh_download {
+            Some(
+                create_staging_temp_path(destination_parent(path.as_ref()), ".libra-lfs-download-")
+                    .with_context(|| {
+                        format!(
+                            "failed to create LFS download staging file for {}",
+                            path.as_ref().display()
+                        )
+                    })?,
+            )
+        } else {
+            None
         };
 
         let mut checksum = Context::new(&SHA256);
         let mut got_parts = 0;
-        let mut file = if links.len() <= 1 || lfs::parse_pointer_file(&path).is_ok() {
-            // pointer file or Not Chunks, truncate
-            tokio::fs::File::create(path).await?
+        let mut file = if let Some(staging) = staging.as_ref() {
+            let staging_path: &Path = staging.as_ref();
+            tokio::fs::File::create(staging_path)
+                .await
+                .context("failed to create staged LFS download file")?
         } else {
             // for Chunks, calc offset to resume download
             let mut file = tokio::fs::File::options()
@@ -741,13 +1030,13 @@ impl LFSClient {
                 request
             })
             .await?;
-            if !response.status().is_success() {
-                eprintln!(
-                    "fatal: LFS download failed. Status: {}, Message: {}",
-                    response.status(),
-                    response.text().await?
-                );
-                return Err(anyhow!("LFS download failed."));
+            let status = response.status();
+            if !status.is_success() {
+                let body = response.text().await.unwrap_or_default();
+                return Err(anyhow!(
+                    "LFS download failed with HTTP status {}: {body}",
+                    status.as_u16()
+                ));
             }
 
             let cur_chunk_size = if (got_parts as usize) < parts {
@@ -784,22 +1073,42 @@ impl LFSClient {
         file.flush()
             .await
             .context("failed to finish writing downloaded LFS object")?;
+        drop(file);
         let checksum = hex::encode(checksum.finish().as_ref());
         if checksum == oid {
+            if let Some(staging) = staging {
+                persist_verified_cache(staging.as_ref(), path.as_ref(), oid, size).await?;
+                staging.persist(path.as_ref()).map_err(|error| {
+                    anyhow!(
+                        "failed to publish verified LFS object to {}: {error}",
+                        path.as_ref().display()
+                    )
+                })?;
+            } else {
+                persist_verified_cache(path.as_ref(), path.as_ref(), oid, size).await?;
+            }
             println!("Downloaded.");
             Ok(())
         } else {
-            eprintln!(
-                "fatal: LFS download failed. Checksum mismatch: {checksum} != {oid}. Fallback to pointer file."
+            drop(staging);
+            let mismatch = format!(
+                "LFS download checksum mismatch for oid {oid}: got {checksum}, expected {oid}"
             );
-            let pointer = lfs::format_pointer_string(oid, size);
-            file.set_len(0).await?; // clear
-            file.seek(tokio::io::SeekFrom::Start(0)).await?; // ensure
-            file.write_all(pointer.as_bytes()).await?;
-            file.flush()
-                .await
-                .context("failed to finish writing LFS fallback pointer")?;
-            Err(anyhow!("Checksum mismatch, fallback to pointer file."))
+            if file_matches_lfs_object(path.as_ref(), oid, size).await {
+                return Err(anyhow!(
+                    "{mismatch}; existing verified destination was preserved"
+                ));
+            }
+            let cache_target = util::try_get_storage_path(None)
+                .ok()
+                .map(|_| lfs::lfs_object_path(oid));
+            let is_cache_target = cache_target
+                .as_deref()
+                .is_some_and(|cache_path| paths_refer_to_same_location(path.as_ref(), cache_path));
+            if !is_cache_target {
+                write_pointer_fallback_atomic(path.as_ref(), oid, size).await?;
+            }
+            Err(anyhow!("{mismatch}; fallback to pointer file"))
         }
     }
 
@@ -1198,12 +1507,359 @@ mod tests {
         let contents = tokio::fs::read_to_string(&out_path).await.unwrap();
         let expected = lfs::format_pointer_string(test_oid, test_size);
         assert_eq!(contents, expected, "file should contain the LFS pointer");
+        let warnings = crate::utils::output::pending_warning_messages();
+        assert!(
+            warnings.iter().any(|warning| warning.contains(test_oid)
+                && warning.contains("libra restore")
+                && !warning.contains("libra lfs pull")),
+            "404 fallback must record an actionable warning, got: {warnings:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial(cwd)]
+    async fn test_download_object_404_refuses_pointer_fallback_in_lfs_cache() {
+        use std::io::ErrorKind;
+
+        use axum::{Router, routing::post};
+
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(repo.path().join(".libra")).unwrap();
+        std::fs::write(repo.path().join(".libra").join(util::DATABASE), b"").unwrap();
+        let _guard = crate::utils::test::ChangeDirGuard::new(repo.path());
+
+        let test_oid = "abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890";
+        let cache_path = lfs::lfs_object_path(test_oid);
+        let listener = match tokio::net::TcpListener::bind("127.0.0.1:0").await {
+            Ok(listener) => listener,
+            Err(err) if err.kind() == ErrorKind::PermissionDenied => return,
+            Err(err) => panic!("failed to bind local LFS test server: {err}"),
+        };
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new().route(
+            "/objects/batch",
+            post(|| async {
+                r#"{"objects":[{"oid":"abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890","size":1024,"error":{"code":404,"message":"Object does not exist on the server"}}]}"#
+            }),
+        );
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let client = test_lfs_client(&format!("http://{addr}/"));
+
+        let error = client
+            .download_object(test_oid, 1024, &cache_path, None)
+            .await
+            .expect_err("404 targeting the object cache must not report success");
+        assert!(
+            error.to_string().contains("404"),
+            "unexpected error: {error:#}"
+        );
+        assert!(
+            !cache_path.exists(),
+            "404 pointer fallback must never be written into .libra/lfs/objects"
+        );
+        handle.abort();
     }
 
     fn test_lfs_client(base_url: &str) -> LFSClient {
         let mut client = LFSClient::from_remote_url(base_url).unwrap();
         client.client = Client::builder().no_proxy().build().unwrap();
         client
+    }
+
+    async fn spawn_single_object_lfs_server(
+        oid: &str,
+        payload: Vec<u8>,
+    ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+        use axum::{
+            Json, Router,
+            extract::Path,
+            response::IntoResponse,
+            routing::{get, post},
+        };
+        use serde_json::json;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        let batch_oid = oid.to_string();
+        let batch_href = format!("{base_url}/blobs/{oid}");
+        let batch_size = payload.len() as i64;
+        let get_oid = oid.to_string();
+        let get_payload = payload;
+        let app = Router::new()
+            .route(
+                "/objects/batch",
+                post(move || {
+                    let oid = batch_oid.clone();
+                    let href = batch_href.clone();
+                    async move {
+                        Json(json!({
+                            "transfer": "basic",
+                            "hash_algo": "sha256",
+                            "objects": [{
+                                "oid": oid,
+                                "size": batch_size,
+                                "actions": {
+                                    "download": {
+                                        "href": href,
+                                        "header": {},
+                                        "expires_at": "2099-01-01T00:00:00Z"
+                                    }
+                                }
+                            }]
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/blobs/{oid}",
+                get(move |Path(requested): Path<String>| {
+                    let expected = get_oid.clone();
+                    let payload = get_payload.clone();
+                    async move {
+                        if requested == expected {
+                            (StatusCode::OK, payload).into_response()
+                        } else {
+                            StatusCode::NOT_FOUND.into_response()
+                        }
+                    }
+                }),
+            );
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (addr, handle)
+    }
+
+    #[test]
+    fn link_header_content_length_detection_is_case_insensitive() {
+        let mut header = std::collections::HashMap::new();
+        header.insert("CoNtEnT-LeNgTh".to_string(), "42".to_string());
+        let link = crate::lfs_structs::Link {
+            href: "http://example.invalid/upload".to_string(),
+            header,
+            expires_at: "2099-01-01T00:00:00Z".to_string(),
+        };
+        assert!(link_has_header(
+            &link,
+            reqwest::header::CONTENT_LENGTH.as_str()
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn batch_status_errors_classify_authz_before_json_decoding() {
+        use axum::{Router, routing::post};
+
+        for (status, expected_classification) in [
+            (StatusCode::UNAUTHORIZED, "authentication required"),
+            (
+                StatusCode::FORBIDDEN,
+                "permission denied (insufficient access)",
+            ),
+        ] {
+            let listener = match tokio::net::TcpListener::bind("127.0.0.1:0").await {
+                Ok(listener) => listener,
+                Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => return,
+                Err(error) => panic!("failed to bind mock LFS listener: {error}"),
+            };
+            let addr = listener.local_addr().unwrap();
+            let app = Router::new().route(
+                "/objects/batch",
+                post(move || async move { (status, "plain-text error body") }),
+            );
+            let handle = tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+
+            let client = test_lfs_client(&format!("http://{addr}/"));
+            let tmp = tempfile::tempdir().unwrap();
+            let download_path = tmp.path().join("download.bin");
+            let error = client
+                .download_object(
+                    "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
+                    4,
+                    &download_path,
+                    None,
+                )
+                .await
+                .expect_err("non-2xx batch status must not be decoded as JSON");
+            let status_code = status.as_u16().to_string();
+            let message = error.to_string();
+            assert!(message.contains(&status_code), "missing status: {message}");
+            assert!(
+                message.contains(expected_classification),
+                "missing classification: {message}"
+            );
+            assert!(
+                !message.contains("decode") && !message.contains("expected value"),
+                "status error was misclassified as decode error: {message}"
+            );
+
+            let upload_path = tmp.path().join("upload.bin");
+            tokio::fs::write(&upload_path, b"hello").await.unwrap();
+            let push_error = client
+                .push_object(
+                    "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
+                    &upload_path,
+                )
+                .await
+                .expect_err("push batch non-2xx status must be returned directly");
+            assert!(push_error.detail.contains(&status_code));
+            assert!(push_error.detail.contains(expected_classification));
+            assert!(!push_error.detail.contains("decode"));
+            handle.abort();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn upload_object_sends_content_length_for_streaming_put() {
+        use std::sync::{Arc, Mutex};
+
+        use axum::{
+            Router,
+            body::Bytes,
+            extract::State,
+            http::{HeaderMap, StatusCode},
+            routing::put,
+        };
+
+        type Captured = Arc<Mutex<Option<(Option<u64>, Vec<u8>)>>>;
+        let captured: Captured = Arc::new(Mutex::new(None));
+        let handler = move |State(captured): State<Captured>, headers: HeaderMap, body: Bytes| async move {
+            let content_length = headers
+                .get(reqwest::header::CONTENT_LENGTH)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.parse::<u64>().ok());
+            *captured.lock().unwrap() = Some((content_length, body.to_vec()));
+            StatusCode::OK
+        };
+        let app = Router::new()
+            .route("/upload", put(handler))
+            .with_state(captured.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("payload.bin");
+        let payload: Vec<u8> = (0..80_000).map(|index| (index % 251) as u8).collect();
+        tokio::fs::write(&file, &payload).await.unwrap();
+        let oid = lfs::calc_lfs_file_hash(&file).unwrap();
+        let client = test_lfs_client(&format!("http://{addr}/"));
+        let link = crate::lfs_structs::Link {
+            href: format!("http://{addr}/upload"),
+            header: std::collections::HashMap::new(),
+            expires_at: "2099-01-01T00:00:00Z".to_string(),
+        };
+        let object = ResponseObject {
+            oid,
+            size: payload.len() as i64,
+            authenticated: None,
+            actions: Some(std::collections::HashMap::from([(Action::Upload, link)])),
+            error: None,
+        };
+        assert!(client.upload_object(object, &file).await.unwrap());
+        let (sent_length, received) = captured
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("upload handler must receive the streaming PUT");
+        assert_eq!(sent_length, Some(payload.len() as u64));
+        assert_eq!(received, payload);
+        handle.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial(cwd)]
+    async fn download_object_persists_verified_object_in_lfs_cache() {
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(repo.path().join(".libra")).unwrap();
+        std::fs::write(repo.path().join(".libra").join(util::DATABASE), b"").unwrap();
+        let source = repo.path().join("source.bin");
+        let payload: Vec<u8> = (0..4096).map(|index| (index % 239) as u8).collect();
+        std::fs::write(&source, &payload).unwrap();
+        let oid = lfs::calc_lfs_file_hash(&source).unwrap();
+        let _guard = crate::utils::test::ChangeDirGuard::new(repo.path());
+
+        let (addr, handle) = spawn_single_object_lfs_server(&oid, payload.clone()).await;
+        let client = test_lfs_client(&format!("http://{addr}/"));
+        let destination = repo.path().join("downloaded.bin");
+        client
+            .download_object(&oid, payload.len() as u64, &destination, None)
+            .await
+            .unwrap();
+
+        assert_eq!(std::fs::read(&destination).unwrap(), payload);
+        let cache_path = repo
+            .path()
+            .join(".libra")
+            .join("lfs")
+            .join("objects")
+            .join(&oid[..2])
+            .join(&oid[2..4])
+            .join(&oid);
+        assert_eq!(std::fs::read(&cache_path).unwrap(), payload);
+        handle.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial(cwd)]
+    async fn download_object_checksum_mismatch_preserves_verified_target_and_never_caches() {
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(repo.path().join(".libra")).unwrap();
+        std::fs::write(repo.path().join(".libra").join(util::DATABASE), b"").unwrap();
+        let expected_payload = vec![0x31u8; 2048];
+        let wrong_payload = vec![0x72u8; 2048];
+        let source = repo.path().join("expected-source.bin");
+        std::fs::write(&source, &expected_payload).unwrap();
+        let oid = lfs::calc_lfs_file_hash(&source).unwrap();
+        let _guard = crate::utils::test::ChangeDirGuard::new(repo.path());
+
+        let (addr, handle) = spawn_single_object_lfs_server(&oid, wrong_payload).await;
+        let client = test_lfs_client(&format!("http://{addr}/"));
+        let destination = repo.path().join("existing.bin");
+        std::fs::write(&destination, &expected_payload).unwrap();
+        let error = client
+            .download_object(&oid, expected_payload.len() as u64, &destination, None)
+            .await
+            .expect_err("checksum mismatch must return an error");
+        assert!(
+            error.to_string().contains("checksum mismatch"),
+            "unexpected error: {error:#}"
+        );
+        assert_eq!(std::fs::read(&destination).unwrap(), expected_payload);
+        let cache_path = repo
+            .path()
+            .join(".libra")
+            .join("lfs")
+            .join("objects")
+            .join(&oid[..2])
+            .join(&oid[2..4])
+            .join(&oid);
+        assert!(!cache_path.exists(), "wrong bytes must never enter cache");
+
+        std::fs::remove_file(&destination).unwrap();
+        let error = client
+            .download_object(&oid, expected_payload.len() as u64, &destination, None)
+            .await
+            .expect_err("checksum mismatch must still return an error");
+        assert!(
+            error.to_string().contains("fallback to pointer file"),
+            "unexpected error: {error:#}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&destination).unwrap(),
+            lfs::format_pointer_string(&oid, expected_payload.len() as u64)
+        );
+        assert!(
+            !cache_path.exists(),
+            "pointer fallback must never enter cache"
+        );
+        handle.abort();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

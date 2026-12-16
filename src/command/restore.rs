@@ -4048,7 +4048,7 @@ impl Drop for PinnedWorktreeFileWriter<'_> {
 /// `0o700` directory mode on Unix) for external LFS downloads, so
 /// `LFSClient::download_object` never writes through a worktree path that could
 /// be swapped to a symlink while network I/O is in flight.
-fn create_private_lfs_download_tempfile() -> io::Result<tempfile::NamedTempFile> {
+fn create_private_lfs_download_tempfile() -> io::Result<tempfile::TempPath> {
     let base_dir = match util::try_get_storage_path(None) {
         Ok(storage_dir) => {
             let tmp_dir = storage_dir.join("tmp");
@@ -4092,7 +4092,7 @@ fn create_private_lfs_download_tempfile() -> io::Result<tempfile::NamedTempFile>
         use std::os::unix::fs::PermissionsExt;
         builder.permissions(fs::Permissions::from_mode(0o600));
     }
-    builder.tempfile_in(&base_dir)
+    Ok(builder.tempfile_in(&base_dir)?.into_temp_path())
 }
 
 #[cfg(unix)]
@@ -4252,15 +4252,16 @@ async fn restore_target_to_file_typed(
             } else {
                 let tmp_download = create_private_lfs_download_tempfile()
                     .map_err(|_| RestoreError::WriteWorktree)?;
+                let tmp_download_path: &Path = tmp_download.as_ref();
                 LFSClient::get()
                     .await
                     .map_err(|_| RestoreError::LfsDownload)?
-                    .download_object(&oid, size, tmp_download.path(), None)
+                    .download_object(&oid, size, tmp_download_path, None)
                     .await
                     .map_err(|_| RestoreError::LfsDownload)?;
                 #[cfg(unix)]
                 {
-                    let mut source = open_downloaded_temp_regular_file(tmp_download.path())
+                    let mut source = open_downloaded_temp_regular_file(tmp_download_path)
                         .map_err(|_| RestoreError::WriteWorktree)?;
                     let mut writer = PinnedWorktreeFileWriter::create(&pinned, executable)
                         .map_err(|_| RestoreError::WriteWorktree)?;
@@ -4269,7 +4270,7 @@ async fn restore_target_to_file_typed(
                 }
                 #[cfg(not(unix))]
                 {
-                    let mut source = fs::File::open(tmp_download.path())
+                    let mut source = fs::File::open(tmp_download_path)
                         .map_err(|_| RestoreError::WriteWorktree)?;
                     let mut writer = WorktreeFileWriter::create(&path_abs, executable)
                         .map_err(|_| RestoreError::WriteWorktree)?;
@@ -4807,6 +4808,7 @@ fn prepare_worktree_ancestors_for_write(
 /// not exist or any leading component was missing, non-directory, or a
 /// symbolic link (matching Git's `check_leading_path` + `unlink_entry`).
 fn remove_worktree_path_nofollow(workdir: &Path, rel_path: &Path) -> Result<bool, RestoreError> {
+    #[cfg(unix)]
     let (parents, leaf) = parse_worktree_rel_components(rel_path)?;
 
     #[cfg(unix)]
@@ -5266,16 +5268,17 @@ pub async fn restore_to_file(hash: &ObjectHash, path: &PathBuf) -> io::Result<()
                     writer.finish()?;
                 } else {
                     let tmp_download = create_private_lfs_download_tempfile()?;
+                    let tmp_download_path: &Path = tmp_download.as_ref();
                     let client = LFSClient::get()
                         .await
                         .map_err(|e| io::Error::other(e.to_string()))?;
                     if let Err(e) = client
-                        .download_object(&oid, size, tmp_download.path(), None)
+                        .download_object(&oid, size, tmp_download_path, None)
                         .await
                     {
                         return Err(io::Error::other(e.to_string()));
                     }
-                    let mut source = open_downloaded_temp_regular_file(tmp_download.path())?;
+                    let mut source = open_downloaded_temp_regular_file(tmp_download_path)?;
                     let mut writer = PinnedWorktreeFileWriter::create(&pinned, executable)?;
                     io::copy(&mut source, &mut writer)?;
                     writer.finish()?;
@@ -5306,16 +5309,17 @@ pub async fn restore_to_file(hash: &ObjectHash, path: &PathBuf) -> io::Result<()
                     writer.finish()?;
                 } else {
                     let tmp_download = create_private_lfs_download_tempfile()?;
+                    let tmp_download_path: &Path = tmp_download.as_ref();
                     let client = LFSClient::get()
                         .await
                         .map_err(|e| io::Error::other(e.to_string()))?;
                     if let Err(e) = client
-                        .download_object(&oid, size, tmp_download.path(), None)
+                        .download_object(&oid, size, tmp_download_path, None)
                         .await
                     {
                         return Err(io::Error::other(e.to_string()));
                     }
-                    let mut source = fs::File::open(tmp_download.path())?;
+                    let mut source = fs::File::open(tmp_download_path)?;
                     let mut writer = WorktreeFileWriter::create(&path_abs, executable)?;
                     io::copy(&mut source, &mut writer)?;
                     writer.finish()?;

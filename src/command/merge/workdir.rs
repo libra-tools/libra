@@ -73,7 +73,7 @@ use crate::{
     },
 };
 
-pub(crate) fn write_workdir_entry(
+pub(crate) async fn write_workdir_entry(
     workdir: &Path,
     relative: &Path,
     mode: TreeItemMode,
@@ -82,12 +82,12 @@ pub(crate) fn write_workdir_entry(
     if mode == TreeItemMode::Link {
         return write_workdir_symlink(workdir, relative, content);
     }
-    write_workdir_file_with_mode(
-        workdir,
-        relative,
-        content,
-        mode == TreeItemMode::BlobExecutable,
-    )
+    let executable = mode == TreeItemMode::BlobExecutable;
+    if crate::utils::lfs::parse_pointer_data(content).is_none() {
+        return write_workdir_file_with_mode(workdir, relative, content, executable);
+    }
+    let file_path = prepare_workdir_file_target(workdir, relative)?;
+    crate::utils::lfs_smudge::write_worktree_entry(&file_path, content, executable).await
 }
 
 pub(crate) fn write_workdir_symlink(
@@ -183,6 +183,12 @@ pub(crate) fn write_workdir_file_with_mode(
     content: &[u8],
     executable: bool,
 ) -> Result<(), String> {
+    let file_path = prepare_workdir_file_target(workdir, relative)?;
+    crate::utils::worktree_blob::write_worktree_blob(&file_path, content, executable)
+        .map_err(|error| format!("failed to write {}: {error}", file_path.display()))
+}
+
+fn prepare_workdir_file_target(workdir: &Path, relative: &Path) -> Result<PathBuf, String> {
     let file_path = workdir.join(relative);
     if let Some(parent) = file_path.parent() {
         clear_ancestor_files(workdir, relative)?;
@@ -191,8 +197,7 @@ pub(crate) fn write_workdir_file_with_mode(
     }
     refuse_symlink_components(workdir, relative)?;
     clear_write_target(&file_path)?;
-    crate::utils::worktree_blob::write_worktree_blob(&file_path, content, executable)
-        .map_err(|error| format!("failed to write {}: {error}", file_path.display()))
+    Ok(file_path)
 }
 
 pub(crate) fn clear_ancestor_files(workdir: &Path, relative: &Path) -> Result<(), String> {
@@ -387,7 +392,7 @@ pub(crate) fn prune_empty_parents(workdir: &Path, relative: &Path) {
     }
 }
 
-pub(crate) fn reset_workdir_tracked_only(
+pub(crate) async fn reset_workdir_tracked_only(
     current_index: &Index,
     new_index: &Index,
 ) -> Result<(), PullMergeError> {
@@ -479,6 +484,7 @@ pub(crate) fn reset_workdir_tracked_only(
                 index_mode_to_tree_item_mode(entry.mode)?,
                 &blob.data,
             )
+            .await
             .map_err(PullMergeError::WorkdirReset)?;
         }
     }

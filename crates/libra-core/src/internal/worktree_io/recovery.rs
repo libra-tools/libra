@@ -308,7 +308,42 @@ pub fn atomic_rename_noreplace(src: &Path, dst: &Path) -> io::Result<()> {
         }
     }
 
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+
+        use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
+
+        fn encode_wide_nul(path: &Path) -> Vec<u16> {
+            path.as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect()
+        }
+
+        let src_wide = encode_wide_nul(src);
+        let dst_wide = encode_wide_nul(dst);
+        // Intentionally omit MOVEFILE_REPLACE_EXISTING: a pre-existing
+        // destination must fail closed. MOVEFILE_WRITE_THROUGH flushes the
+        // rename metadata before returning on NTFS.
+        // SAFETY: both buffers are NUL-terminated UTF-16 and live for the call.
+        let moved =
+            unsafe { MoveFileExW(src_wide.as_ptr(), dst_wide.as_ptr(), MOVEFILE_WRITE_THROUGH) };
+        if moved == 0 {
+            let err = io::Error::last_os_error();
+            // ERROR_FILE_EXISTS (80) / ERROR_ALREADY_EXISTS (183).
+            if matches!(err.raw_os_error(), Some(80 | 183)) {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!("destination '{}' already exists", dst.display()),
+                ));
+            }
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         let _ = (src, dst);
         Err(io::Error::new(
@@ -694,7 +729,10 @@ pub fn capture_physical_identity(
     root: &Path,
     rel_path: &Path,
 ) -> io::Result<Option<FilePhysicalIdentity>> {
-    let root_file = File::open(root)?;
+    // Open the root directory through the shared beneath helper: Windows
+    // requires `FILE_FLAG_BACKUP_SEMANTICS` to obtain a directory handle, and
+    // plain `File::open` fails with access denied there.
+    let root_file = crate::utils::beneath::open_root(root)?;
     let beneath_id = match entry_identity_beneath(&root_file, rel_path) {
         Ok(id) => id,
         Err(err)
@@ -1125,4 +1163,27 @@ pub async fn converge_outer_operation_status(
         .await
         .map_err(|err| ResetRecoveryError::Storage(err.to_string()))?;
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::atomic_rename_noreplace;
+
+    #[test]
+    fn atomic_rename_noreplace_moves_fresh_target_and_refuses_existing() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("source");
+        let dst = dir.path().join("destination");
+        std::fs::write(&src, b"source-bytes").unwrap();
+
+        atomic_rename_noreplace(&src, &dst).unwrap();
+        assert!(!src.exists());
+        assert_eq!(std::fs::read(&dst).unwrap(), b"source-bytes");
+
+        std::fs::write(&src, b"replacement").unwrap();
+        let error = atomic_rename_noreplace(&src, &dst).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&dst).unwrap(), b"source-bytes");
+        assert_eq!(std::fs::read(&src).unwrap(), b"replacement");
+    }
 }
