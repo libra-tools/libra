@@ -62,11 +62,7 @@ fn detached_command(executable: &Path, repo_root: &Path) -> Command {
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     #[cfg(windows)]
-    for name in WINDOWS_WORKER_ENV_ALLOWLIST {
-        if let Some(value) = std::env::var_os(name) {
-            command.env(name, value);
-        }
-    }
+    forward_windows_process_essentials(&mut command);
     #[cfg(debug_assertions)]
     forward_test_hold(&mut command);
     #[cfg(unix)]
@@ -103,6 +99,15 @@ fn forward_test_hold(command: &mut Command) {
         command
             .env(crate::utils::pager::LIBRA_TEST_ENV, "1")
             .env(TEST_HOLD_ENV, path);
+    }
+}
+
+#[cfg(windows)]
+fn forward_windows_process_essentials(command: &mut Command) {
+    for name in WINDOWS_WORKER_ENV_ALLOWLIST {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
     }
 }
 
