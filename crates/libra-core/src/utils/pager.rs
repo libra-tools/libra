@@ -4,7 +4,7 @@
 //! spawning `less` directly. That keeps test runs non-interactive by default
 //! while still allowing explicit pager-path coverage via `LIBRA_PAGER=always`.
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use std::process::{Child, Command, Stdio};
 use std::{
     env,
@@ -57,7 +57,7 @@ impl PagerMode {
 #[derive(Debug)]
 enum OutputTarget {
     Stdout(io::Stdout),
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     Pager(Child),
     Finished,
 }
@@ -287,6 +287,16 @@ fn pager_needs_shell(command_str: &str) -> bool {
     })
 }
 
+#[cfg(any(unix, windows))]
+fn apply_pager_environment(cmd: &mut Command) {
+    if env::var_os("LESS").is_none() {
+        cmd.env("LESS", DEFAULT_LESS_ENV);
+    }
+    if env::var_os("LV").is_none() {
+        cmd.env("LV", DEFAULT_LV_ENV);
+    }
+}
+
 #[cfg(unix)]
 fn build_pager_command(command_str: &str) -> Command {
     let mut cmd = if pager_needs_shell(command_str) {
@@ -296,13 +306,34 @@ fn build_pager_command(command_str: &str) -> Command {
     } else {
         Command::new(command_str)
     };
-    if env::var_os("LESS").is_none() {
-        cmd.env("LESS", DEFAULT_LESS_ENV);
-    }
-    if env::var_os("LV").is_none() {
-        cmd.env("LV", DEFAULT_LV_ENV);
-    }
+    apply_pager_environment(&mut cmd);
     cmd
+}
+
+/// Build a Windows pager command without involving `sh` or `cmd.exe`.
+/// The configured command line is split with MSVCRT/`CommandLineToArgvW`
+/// rules, then the executable is resolved through `PATH` and `PATHEXT`.
+#[cfg(windows)]
+fn build_pager_command(command_str: &str) -> CliResult<Command> {
+    let parts = crate::utils::command_line::split_windows_command_line(command_str)
+        .map_err(|error| pager_spawn_error(io::Error::new(io::ErrorKind::InvalidInput, error)))?;
+    let Some((program, args)) = parts.split_first() else {
+        return Err(pager_spawn_error(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "pager command is empty",
+        )));
+    };
+    let resolved =
+        crate::utils::command_line::resolve_windows_executable(program).ok_or_else(|| {
+            pager_spawn_error(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("pager executable '{program}' was not found on PATH (PATHEXT)"),
+            ))
+        })?;
+    let mut cmd = Command::new(resolved);
+    cmd.args(args);
+    apply_pager_environment(&mut cmd);
+    Ok(cmd)
 }
 
 /// Writer that targets either stdout or a pager process.
@@ -367,7 +398,39 @@ impl Pager {
         })
     }
 
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    fn spawn_pager_resolved(resolved: &str) -> CliResult<Self> {
+        let command = resolved.trim();
+        if command.is_empty() || command.eq_ignore_ascii_case("cat") {
+            return Ok(Self::stdout());
+        }
+        let mut cmd = match build_pager_command(command) {
+            Ok(cmd) => cmd,
+            Err(error) => {
+                tracing::debug!(
+                    error = %error.message(),
+                    "Windows pager is unavailable; writing directly to stdout"
+                );
+                return Ok(Self::stdout());
+            }
+        };
+        cmd.stdin(Stdio::piped()).stdout(Stdio::inherit());
+        match cmd.spawn() {
+            Ok(child) => Ok(Self {
+                target: OutputTarget::Pager(child),
+                closed: false,
+            }),
+            Err(error) => {
+                tracing::debug!(
+                    error = %error,
+                    "failed to spawn Windows pager; writing directly to stdout"
+                );
+                Ok(Self::stdout())
+            }
+        }
+    }
+
+    #[cfg(not(any(unix, windows)))]
     fn spawn_pager_resolved(_resolved: &str) -> CliResult<Self> {
         Ok(Self::stdout())
     }
@@ -389,7 +452,7 @@ impl Pager {
         let target = std::mem::replace(&mut self.target, OutputTarget::Finished);
 
         if self.closed {
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             if let OutputTarget::Pager(mut child) = target {
                 let _ = child.stdin.take();
                 let _ = child.wait();
@@ -403,7 +466,7 @@ impl Pager {
                 Err(err) if err.kind() == io::ErrorKind::BrokenPipe => Ok(()),
                 Err(err) => Err(pager_io_error("flush stdout", err)),
             },
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             OutputTarget::Pager(mut child) => {
                 let _ = child.stdin.take();
                 child
@@ -422,7 +485,7 @@ impl Pager {
 
         let result = match &mut self.target {
             OutputTarget::Stdout(stdout) => stdout.write_all(bytes),
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             OutputTarget::Pager(child) => {
                 let stdin = child
                     .stdin
@@ -451,7 +514,7 @@ fn should_use_pager() -> bool {
     io::stdout().is_terminal() && env::var_os(LIBRA_TEST_ENV).is_none()
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn pager_spawn_error(err: io::Error) -> CliError {
     CliError::fatal(format!("failed to execute pager: {err}"))
         .with_stable_code(StableErrorCode::IoWriteFailed)
@@ -464,7 +527,7 @@ fn pager_io_error(action: &str, err: io::Error) -> CliError {
 
 impl Drop for Pager {
     fn drop(&mut self) {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         if let OutputTarget::Pager(child) = &mut self.target {
             let _ = child.stdin.take();
             let _ = child.wait();
@@ -478,9 +541,11 @@ mod tests {
 
     use serial_test::serial;
 
+    #[cfg(unix)]
+    use super::{DEFAULT_LESS_ENV, DEFAULT_LV_ENV};
     use super::{
-        DEFAULT_LESS_ENV, DEFAULT_LV_ENV, DEFAULT_PAGER, LIBRA_PAGER_ENV, LIBRA_TEST_ENV,
-        PagerMode, resolve_pager_command_sync, should_use_pager,
+        DEFAULT_PAGER, LIBRA_PAGER_ENV, LIBRA_TEST_ENV, PagerMode, resolve_pager_command_sync,
+        should_use_pager,
     };
 
     struct EnvGuard {
@@ -754,5 +819,40 @@ mod tests {
                 err.message()
             );
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[serial(env)]
+    fn windows_missing_pager_and_piped_auto_mode_fall_back_to_stdout() {
+        use super::{OutputTarget, Pager};
+
+        let empty_dir = tempfile::tempdir().expect("tempdir");
+        let _path = EnvGuard::set("PATH", empty_dir.path().to_str().expect("utf8 path"));
+        let _git_pager = EnvGuard::set("GIT_PAGER", "missing-libra-pager --flag");
+        let _pager = EnvGuard::set("PAGER", "missing-libra-pager");
+
+        // Even an explicit request to page must not fail or hang when the
+        // configured pager cannot be resolved through PATH/PATHEXT.
+        let _always = EnvGuard::set(LIBRA_PAGER_ENV, "always");
+        let mut pager = Pager::new().expect("missing pager should fall back to stdout");
+        assert!(
+            matches!(pager.target, OutputTarget::Stdout(_)),
+            "missing Windows pager must fall back to direct stdout"
+        );
+        pager
+            .write_line("direct stdout")
+            .expect("write fallback output");
+        pager.finish().expect("finish fallback pager");
+
+        // Auto mode with captured (non-TTY) stdout must likewise write
+        // directly without attempting to launch a pager.
+        let _auto = EnvGuard::set(LIBRA_PAGER_ENV, "auto");
+        let pager = Pager::new().expect("non-TTY auto pager must not fail");
+        assert!(
+            matches!(pager.target, OutputTarget::Stdout(_)),
+            "non-TTY auto mode must use stdout"
+        );
+        pager.finish().expect("finish non-TTY output");
     }
 }

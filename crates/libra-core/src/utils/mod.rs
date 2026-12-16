@@ -15,6 +15,8 @@ pub mod backoff;
 pub mod beneath;
 pub mod client_storage;
 #[doc(hidden)]
+pub mod command_line;
+#[doc(hidden)]
 pub mod commit_msg;
 pub mod config_color;
 pub mod d1_client;

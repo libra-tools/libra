@@ -2602,6 +2602,21 @@ pub async fn read_cascaded_config_value_tolerant_outer(
 ) -> Result<Option<String>> {
     read_cascaded_config_value_inner(local_target, key, true).await
 }
+/// Like [`read_cascaded_config_value_tolerant_outer`], but opens a fresh
+/// standalone read-only repository connection instead of borrowing the
+/// process-wide cached pool. Use from helper threads spawned inside synchronous
+/// callers that may be invoked from a single-threaded Tokio runtime.
+pub async fn read_cascaded_config_value_tolerant_outer_standalone(
+    local_target: LocalIdentityTarget<'_>,
+    key: &str,
+) -> Result<Option<String>> {
+    USE_STANDALONE_REPO_READER
+        .scope(
+            true,
+            read_cascaded_config_value_tolerant_outer(local_target, key),
+        )
+        .await
+}
 
 async fn read_cascaded_config_value_inner(
     local_target: LocalIdentityTarget<'_>,
@@ -5820,15 +5835,23 @@ fn cli_overrides_contain_includes(overrides: &CliConfigOverrides) -> bool {
 }
 
 fn expand_tilde_path(raw: &str) -> PathBuf {
-    if raw == "~"
-        && let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty())
-    {
-        return PathBuf::from(home);
+    let home = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
+        .map(PathBuf::from)
+        .or_else(dirs::home_dir);
+    let Some(home) = home else {
+        return PathBuf::from(raw);
+    };
+    if raw == "~" {
+        return home;
     }
-    if let Some(rest) = raw.strip_prefix("~/")
-        && let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty())
-    {
-        return PathBuf::from(home).join(rest);
+    if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
+        return if rest.is_empty() {
+            home
+        } else {
+            home.join(rest)
+        };
     }
     PathBuf::from(raw)
 }
@@ -8312,6 +8335,21 @@ mod tests {
     use sea_orm::Statement;
 
     use super::*;
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn expand_tilde_path_falls_back_to_userprofile_and_accepts_windows_separator() {
+        use crate::utils::test::ScopedEnvVar;
+
+        let _home = ScopedEnvVar::unset("HOME");
+        let profile = std::path::PathBuf::from(r"C:\Users\Jane Doe");
+        let _profile = ScopedEnvVar::set("USERPROFILE", &profile);
+
+        assert_eq!(expand_tilde_path("~/key"), profile.join("key"));
+        assert_eq!(expand_tilde_path("~\\key"), profile.join("key"));
+        assert_eq!(expand_tilde_path("~"), profile);
+        assert_eq!(expand_tilde_path("~user/key"), PathBuf::from("~user/key"));
+    }
 
     mod env_restore_tests {
         include!("config/env_restore_tests.rs");

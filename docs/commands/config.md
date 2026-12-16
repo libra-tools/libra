@@ -995,7 +995,25 @@ Git exits with code 1 when a key is not found, which is indistinguishable from o
 - Old repositories may still contain legacy `vault.gpg_pubkey` entries; new writes use
   `vault.gpg.pubkey`.
 
+## HTTP proxy and TLS configuration
+
+HTTPS and LFS requests honor three Git-compatible transport keys from the normal
+config cascade (`-c` override > worktree > local > global > system):
+`http.proxy` (HTTP proxy URL; empty disables proxying; loopback hosts always
+bypass), `http.sslVerify=false` (disable TLS certificate verification), and
+`http.sslCAInfo` (PEM bundle of additional trusted root certificates, with
+`~`/`~/`/`~\` expanded through `HOME`, `USERPROFILE`, and the platform home).
+Invalid or unreadable values emit a warning and fall back to the default
+transport. See [fetch — HTTP proxy and TLS configuration](fetch.md#http-proxy-and-tls-configuration).
+
 ## SSH authentication and captured diagnostics
+
+SSH transport uses `GIT_SSH_COMMAND` (command plus arguments) when set, then
+`GIT_SSH` (executable path only), then `ssh` from `PATH`; the Libra-specific
+`LIBRA_SSH_COMMAND` override takes precedence over all three. Commands are split
+with host command-line rules and executed without an intermediate shell. Tilde
+paths (`~`, `~/`, `~\`) expand through `HOME`, then `USERPROFILE`, then the
+platform home directory on Windows.
 
 Libra invokes SSH with `BatchMode=yes` for non-interactive, non-TTY, JSON and
 machine callers. In a human terminal with an effective `ask` policy

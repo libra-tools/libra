@@ -1,6 +1,12 @@
 //! HTTPS smart protocol client that discovers refs, negotiates upload-pack/receive-pack, streams pack data, and supports basic authentication.
 
-use std::{io::Error as IoError, ops::Deref, sync::Mutex, time::Duration};
+use std::{
+    io::Error as IoError,
+    ops::Deref,
+    path::{Path, PathBuf},
+    sync::Mutex,
+    time::Duration,
+};
 
 use futures_util::{StreamExt, TryStreamExt};
 use git_internal::{errors::GitError, hash::HashKind};
@@ -15,10 +21,18 @@ use super::{
 use crate::{
     command::ask_basic_auth,
     git_protocol::ServiceType,
+    internal::{
+        config::{
+            LocalIdentityTarget, capture_cli_config_override_lease,
+            read_cascaded_config_value_tolerant_outer_standalone, with_cli_config_override_lease,
+        },
+        worktree_scope::WorktreeScope,
+    },
     utils::{
         backoff::{RetryOutcome, RetryPolicy, parse_retry_after, retry_idempotent},
         error::emit_warning,
         redact::redact_url_credentials,
+        util::try_get_storage_path,
     },
 };
 
@@ -32,6 +46,7 @@ pub(crate) fn ordinary_code_transport_allows(url: &str) -> Result<(), String> {
 pub struct HttpsClient {
     pub(crate) url: Url,
     pub(crate) client: reqwest::Client,
+    http_config: HttpTransportConfig,
 }
 
 /// Default connection timeout for initial TCP+TLS handshake.
@@ -290,8 +305,13 @@ impl HttpsClient {
         read_timeout: Duration,
     ) -> Result<Self, String> {
         let url = normalize_url(url);
-        let client = build_client(connect_timeout, read_timeout, url_is_loopback(&url))?;
-        Ok(Self { url, client })
+        let http_config = load_http_transport_config_best_effort();
+        let client = build_client(connect_timeout, read_timeout, &url, &http_config)?;
+        Ok(Self {
+            url,
+            client,
+            http_config,
+        })
     }
 
     pub fn with_timeouts(
@@ -299,7 +319,8 @@ impl HttpsClient {
         connect_timeout: Duration,
         read_timeout: Duration,
     ) -> Result<Self, String> {
-        self.client = build_client(connect_timeout, read_timeout, url_is_loopback(&self.url))?;
+        let client = build_client(connect_timeout, read_timeout, &self.url, &self.http_config)?;
+        self.client = client;
         Ok(self)
     }
 
@@ -850,22 +871,272 @@ pub(crate) fn url_is_loopback(url: &Url) -> bool {
     }
 }
 
-fn build_client(
+const HTTP_PROXY_CONFIG_KEY: &str = "http.proxy";
+const HTTP_SSL_VERIFY_CONFIG_KEY: &str = "http.sslVerify";
+const HTTP_SSL_CA_INFO_CONFIG_KEY: &str = "http.sslCAInfo";
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct HttpTransportConfig {
+    proxy: Option<String>,
+    ssl_verify: Option<String>,
+    ssl_ca_info: Option<String>,
+}
+
+impl HttpTransportConfig {
+    fn from_raw(
+        proxy: Option<String>,
+        ssl_verify: Option<String>,
+        ssl_ca_info: Option<String>,
+    ) -> Self {
+        Self {
+            proxy: proxy.map(|value| value.trim().to_string()),
+            ssl_verify: ssl_verify.map(|value| value.trim().to_string()),
+            ssl_ca_info: ssl_ca_info
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty()),
+        }
+    }
+}
+
+fn load_http_transport_config_values() -> Result<[Option<String>; 3], String> {
+    let override_lease = capture_cli_config_override_lease();
+    let request_scope = WorktreeScope::request_scope();
+    let worker = std::thread::Builder::new()
+        .name("libra-http-config".to_string())
+        .spawn(move || -> Result<[Option<String>; 3], String> {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|error| format!("failed to initialize config reader: {error}"))?;
+            runtime.block_on(async move {
+                let read = async move {
+                    let local_target = if try_get_storage_path(None).is_ok() {
+                        LocalIdentityTarget::CurrentRepo
+                    } else {
+                        LocalIdentityTarget::None
+                    };
+                    let proxy = match read_cascaded_config_value_tolerant_outer_standalone(
+                        local_target,
+                        HTTP_PROXY_CONFIG_KEY,
+                    )
+                    .await
+                    {
+                        Ok(value) => value,
+                        Err(error) => {
+                            tracing::debug!(
+                                key = HTTP_PROXY_CONFIG_KEY,
+                                %error,
+                                "could not read HTTP transport configuration key"
+                            );
+                            None
+                        }
+                    };
+                    let ssl_verify = match read_cascaded_config_value_tolerant_outer_standalone(
+                        local_target,
+                        HTTP_SSL_VERIFY_CONFIG_KEY,
+                    )
+                    .await
+                    {
+                        Ok(value) => value,
+                        Err(error) => {
+                            tracing::debug!(
+                                key = HTTP_SSL_VERIFY_CONFIG_KEY,
+                                %error,
+                                "could not read HTTP transport configuration key"
+                            );
+                            None
+                        }
+                    };
+                    let ssl_ca_info = match read_cascaded_config_value_tolerant_outer_standalone(
+                        local_target,
+                        HTTP_SSL_CA_INFO_CONFIG_KEY,
+                    )
+                    .await
+                    {
+                        Ok(value) => value,
+                        Err(error) => {
+                            tracing::debug!(
+                                key = HTTP_SSL_CA_INFO_CONFIG_KEY,
+                                %error,
+                                "could not read HTTP transport configuration key"
+                            );
+                            None
+                        }
+                    };
+                    Ok([proxy, ssl_verify, ssl_ca_info])
+                };
+                with_cli_config_override_lease(override_lease, async move {
+                    match request_scope {
+                        Some(scope) => {
+                            crate::internal::worktree_scope::with_request_scope(Some(scope), read)
+                                .await
+                        }
+                        None => read.await,
+                    }
+                })
+                .await
+            })
+        })
+        .map_err(|error| format!("failed to start HTTP config reader: {error}"))?;
+    worker
+        .join()
+        .map_err(|_| "HTTP config reader thread panicked".to_string())?
+}
+
+fn load_http_transport_config_best_effort() -> HttpTransportConfig {
+    match load_http_transport_config_values() {
+        Ok([proxy, ssl_verify, ssl_ca_info]) => {
+            HttpTransportConfig::from_raw(proxy, ssl_verify, ssl_ca_info)
+        }
+        Err(error) => {
+            tracing::debug!(
+                error = %error,
+                "could not read HTTP transport configuration; using defaults"
+            );
+            HttpTransportConfig::default()
+        }
+    }
+}
+
+fn normalize_http_proxy_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.contains("://") {
+        trimmed.to_string()
+    } else {
+        format!("http://{trimmed}")
+    }
+}
+
+fn expand_http_config_path(raw: &str) -> PathBuf {
+    let home = std::env::var_os("HOME")
+        .filter(|value| !value.is_empty())
+        .or_else(|| std::env::var_os("USERPROFILE").filter(|value| !value.is_empty()))
+        .map(PathBuf::from)
+        .or_else(dirs::home_dir);
+    let Some(home) = home else {
+        return PathBuf::from(raw);
+    };
+    if raw == "~" {
+        return home;
+    }
+    if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
+        return if rest.is_empty() {
+            home
+        } else {
+            home.join(rest)
+        };
+    }
+    PathBuf::from(raw)
+}
+
+fn load_http_ca_certificates(path: &Path) -> Result<Vec<reqwest::Certificate>, String> {
+    let pem = std::fs::read(path)
+        .map_err(|error| format!("failed to read PEM certificate bundle: {error}"))?;
+    let certificates = reqwest::Certificate::from_pem_bundle(&pem)
+        .map_err(|error| format!("invalid PEM certificate bundle: {error}"))?;
+    if certificates.is_empty() {
+        return Err("PEM certificate bundle contains no certificates".to_string());
+    }
+    Ok(certificates)
+}
+
+pub(crate) fn apply_http_config_to_builder(
+    builder: reqwest::ClientBuilder,
+    url: &Url,
+) -> reqwest::ClientBuilder {
+    let config = load_http_transport_config_best_effort();
+    apply_http_transport_config_to_builder(builder, url, &config)
+}
+
+fn apply_http_transport_config_to_builder(
+    mut builder: reqwest::ClientBuilder,
+    url: &Url,
+    config: &HttpTransportConfig,
+) -> reqwest::ClientBuilder {
+    if url_is_loopback(url) {
+        builder = builder.no_proxy();
+    } else if let Some(raw_proxy) = config.proxy.as_deref() {
+        let trimmed = raw_proxy.trim();
+        if trimmed.is_empty() {
+            // Git treats an explicitly empty http.proxy as disabling proxies.
+            builder = builder.no_proxy();
+        } else {
+            let proxy_url = normalize_http_proxy_url(trimmed);
+            match reqwest::Proxy::all(&proxy_url) {
+                Ok(proxy) => builder = builder.proxy(proxy),
+                Err(error) => emit_warning(format!(
+                    "ignoring invalid http.proxy configuration: {}",
+                    redact_url_credentials(&error.to_string())
+                )),
+            }
+        }
+    }
+
+    if let Some(raw_verify) = config.ssl_verify.as_deref() {
+        match crate::internal::config::parse_git_config_bool(raw_verify) {
+            Some(false) => builder = builder.tls_danger_accept_invalid_certs(true),
+            Some(true) => {}
+            None => emit_warning(format!(
+                "invalid boolean value '{raw_verify}' for 'http.sslVerify'; keeping TLS certificate verification enabled"
+            )),
+        }
+    }
+
+    if let Some(raw_ca_path) = config.ssl_ca_info.as_deref() {
+        let ca_path = expand_http_config_path(raw_ca_path);
+        match load_http_ca_certificates(&ca_path) {
+            Ok(certificates) => {
+                for certificate in certificates {
+                    builder = builder.add_root_certificate(certificate);
+                }
+            }
+            Err(error) => emit_warning(format!(
+                "ignoring http.sslCAInfo '{}': {error}",
+                ca_path.display()
+            )),
+        }
+    }
+
+    builder
+}
+
+fn base_client_builder(
     connect_timeout: Duration,
     read_timeout: Duration,
-    bypass_proxy: bool,
-) -> Result<reqwest::Client, String> {
-    let mut builder = reqwest::Client::builder()
+) -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
         .http1_only()
         .redirect(no_downgrade_redirect_policy())
         .connect_timeout(connect_timeout)
-        .read_timeout(read_timeout);
-    if bypass_proxy {
-        builder = builder.no_proxy();
+        .read_timeout(read_timeout)
+}
+
+fn build_client(
+    connect_timeout: Duration,
+    read_timeout: Duration,
+    url: &Url,
+    http_config: &HttpTransportConfig,
+) -> Result<reqwest::Client, String> {
+    let configured = apply_http_transport_config_to_builder(
+        base_client_builder(connect_timeout, read_timeout),
+        url,
+        http_config,
+    );
+    match configured.build() {
+        Ok(client) => Ok(client),
+        Err(error) if http_config != &HttpTransportConfig::default() => {
+            // A syntactically valid but unusable CA/proxy setting (for example
+            // a certificate rejected by the TLS root store) must not turn the
+            // infallible legacy ProtocolClient constructor into a panic.
+            emit_warning(format!(
+                "failed to apply HTTP transport configuration ({error}); retrying with system defaults"
+            ));
+            base_client_builder(connect_timeout, read_timeout)
+                .build()
+                .map_err(|fallback| format!("failed to build HTTPS client: {fallback}"))
+        }
+        Err(error) => Err(format!("failed to build HTTPS client: {error}")),
     }
-    builder
-        .build()
-        .map_err(|e| format!("failed to build HTTPS client: {e}"))
 }
 
 #[cfg(test)]
@@ -888,6 +1159,99 @@ mod tests {
         git_protocol::{add_delim_pkt, add_flush_pkt, add_pkt_line_string},
         utils::test::{ChangeDirGuard, ConfigDbFixture},
     };
+
+    const TEST_CA_PEM_BUNDLE: &str = concat!(
+        "-----BEGIN CERTIFICATE-----\n",
+        "MIIBtjCCAVugAwIBAgITBmyf1XSXNmY/Owua2eiedgPySjAKBggqhkjOPQQDAjA5\n",
+        "MQswCQYDVQQGEwJVUzEPMA0GA1UEChMGQW1hem9uMRkwFwYDVQQDExBBbWF6b24g\n",
+        "Um9vdCBDQSAzMB4XDTE1MDUyNjAwMDAwMFoXDTQwMDUyNjAwMDAwMFowOTELMAkG\n",
+        "A1UEBhMCVVMxDzANBgNVBAoTBkFtYXpvbjEZMBcGA1UEAxMQQW1hem9uIFJvb3Qg\n",
+        "Q0EgMzBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABCmXp8ZBf8ANm+gBG1bG8lKl\n",
+        "ui2yEujSLtf6ycXYqm0fc4E7O5hrOXwzpcVOho6AF2hiRVd9RFgdszflZwjrZt6j\n",
+        "QjBAMA8GA1UdEwEB/wQFMAMBAf8wDgYDVR0PAQH/BAQDAgGGMB0GA1UdDgQWBBSr\n",
+        "ttvXBp43rDCGB5Fwx5zEGbF4wDAKBggqhkjOPQQDAgNJADBGAiEA4IWSoxe3jfkr\n",
+        "BqWTrBqYaGFy+uGh0PsceGCmQ5nFuMQCIQCcAu/xlJyzlvnrxir4tiz+OpAUFteM\n",
+        "YyRIHN8wfdVoOw==\n",
+        "-----END CERTIFICATE-----\n",
+        "-----BEGIN CERTIFICATE-----\n",
+        "MIIB8jCCAXigAwIBAgITBmyf18G7EEwpQ+Vxe3ssyBrBDjAKBggqhkjOPQQDAzA5\n",
+        "MQswCQYDVQQGEwJVUzEPMA0GA1UEChMGQW1hem9uMRkwFwYDVQQDExBBbWF6b24g\n",
+        "Um9vdCBDQSA0MB4XDTE1MDUyNjAwMDAwMFoXDTQwMDUyNjAwMDAwMFowOTELMAkG\n",
+        "A1UEBhMCVVMxDzANBgNVBAoTBkFtYXpvbjEZMBcGA1UEAxMQQW1hem9uIFJvb3Qg\n",
+        "Q0EgNDB2MBAGByqGSM49AgEGBSuBBAAiA2IABNKrijdPo1MN/sGKe0uoe0ZLY7Bi\n",
+        "9i0b2whxIdIA6GO9mif78DluXeo9pcmBqqNbIJhFXRbb/egQbeOc4OO9X4Ri83Bk\n",
+        "M6DLJC9wuoihKqB1+IGuYgbEgds5bimwHvouXKNCMEAwDwYDVR0TAQH/BAUwAwEB\n",
+        "/zAOBgNVHQ8BAf8EBAMCAYYwHQYDVR0OBBYEFNPsxzplbszh2naaVvuc84ZtV+WB\n",
+        "MAoGCCqGSM49BAMDA2gAMGUCMDqLIfG9fhGt0O9Yli/W651+kI0rz2ZVwyzjKKlw\n",
+        "CkcO8DdZEv8tmZQoTipPNU0zWgIxAOp1AE47xDqUEpHJWEadIRNyp4iciuRMStuW\n",
+        "1KyLa2tJElMzrdfkviT8tQp21KW8EA==\n",
+        "-----END CERTIFICATE-----\n",
+    );
+
+    #[test]
+    fn http_transport_config_applies_proxy_tls_verification_and_ca_bundle() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ca_path = dir.path().join("corp-ca.pem");
+        std::fs::write(&ca_path, TEST_CA_PEM_BUNDLE).expect("write CA bundle");
+
+        let certificates = load_http_ca_certificates(&ca_path).expect("parse CA bundle");
+        assert_eq!(certificates.len(), 2, "each PEM certificate must be loaded");
+
+        let config = HttpTransportConfig {
+            proxy: Some("http://127.0.0.1:3128".to_string()),
+            ssl_verify: Some("false".to_string()),
+            ssl_ca_info: Some(ca_path.to_string_lossy().into_owned()),
+        };
+        let url = Url::parse("https://example.com/org/repo.git").expect("valid URL");
+        let builder =
+            apply_http_transport_config_to_builder(reqwest::Client::builder(), &url, &config);
+        let debug = format!("{builder:?}");
+        assert!(
+            debug.contains("proxies"),
+            "http.proxy must configure reqwest proxy state: {debug}"
+        );
+        assert!(
+            debug.contains("tls_danger_accept_invalid_certs"),
+            "http.sslVerify=false must disable certificate verification: {debug}"
+        );
+        builder
+            .build()
+            .expect("configured client builder must build");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(cwd, env)]
+    async fn http_transport_config_reads_scoped_git_settings() {
+        let _config = ConfigDbFixture::new().expect("isolated config");
+        let repo = tempfile::tempdir().expect("tempdir");
+        crate::utils::test::setup_with_new_libra_in(repo.path()).await;
+        let _cwd = ChangeDirGuard::new(repo.path());
+        let ca_path = repo.path().join("corp-ca.pem");
+        std::fs::write(&ca_path, TEST_CA_PEM_BUNDLE).expect("write CA bundle");
+        let ca_path = ca_path.to_string_lossy().into_owned();
+
+        crate::internal::config::ConfigKv::set(
+            "http.proxy",
+            "http://proxy.corp.example:8080",
+            false,
+        )
+        .await
+        .expect("set http.proxy");
+        crate::internal::config::ConfigKv::set("http.sslVerify", "false", false)
+            .await
+            .expect("set http.sslVerify");
+        crate::internal::config::ConfigKv::set("http.sslCAInfo", &ca_path, false)
+            .await
+            .expect("set http.sslCAInfo");
+
+        let loaded = load_http_transport_config_best_effort();
+        assert_eq!(
+            loaded.proxy.as_deref(),
+            Some("http://proxy.corp.example:8080")
+        );
+        assert_eq!(loaded.ssl_verify.as_deref(), Some("false"));
+        assert_eq!(loaded.ssl_ca_info.as_deref(), Some(ca_path.as_str()));
+    }
 
     /// Records the `Git-Protocol` request header of every inbound request.
     #[derive(Clone, Default)]

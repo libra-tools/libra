@@ -1264,6 +1264,7 @@ flag only affects the human rendering layer.
 ## Pager Precedence (Wave AC `LSD-11`)
 
 - Interactive paging follows Git precedence `GIT_PAGER` > `core.pager` > `PAGER` > default `less`, setting `LESS=FRX` and `LV=-c` when unset and bypassing paging when resolved to `""` or `"cat"`.
+- On Windows the resolved pager command is split with Windows command-line rules and the executable is resolved through `PATH`/`PATHEXT` without invoking `sh` or `cmd.exe`. A pager that cannot be resolved or spawned falls back to writing directly to stdout, and auto mode never pages when stdout is not a TTY, so piped output and missing pager binaries cannot hang.
 
 ## Wave AD Notes (`DFP-15`, `LSD-09`, `LSD-10`, `LSD-14`, `LSD-16`)
 

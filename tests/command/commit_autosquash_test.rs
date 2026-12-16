@@ -194,12 +194,12 @@ fn dry_run_exit_code_matches_committability() {
     write_and_add(&repo, "a.txt", "x\n");
     commit(&repo, "base");
 
-    // Nothing staged → 128 (nothing to commit).
+    // Nothing staged -> 1 (nothing to commit).
     let clean = run_libra(&["commit", "--dry-run", "-m", "preview"], &repo);
     assert_eq!(
         clean.status.code(),
-        Some(128),
-        "dry-run with nothing to commit should exit 128"
+        Some(1),
+        "dry-run with nothing to commit should exit 1"
     );
 
     // Staged change → 0.
@@ -283,8 +283,8 @@ fn dry_run_all_excludes_untracked_from_would_commit() {
     let out = run_libra(&["commit", "--dry-run", "-a", "-m", "preview"], &repo);
     assert_eq!(
         out.status.code(),
-        Some(128),
-        "untracked-only with --dry-run -a should be nothing to commit (128): {}",
+        Some(1),
+        "untracked-only with --dry-run -a should be nothing to commit (1): {}",
         String::from_utf8_lossy(&out.stderr)
     );
     // The long status snapshot still reports advisory untracked files. The

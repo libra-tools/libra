@@ -199,14 +199,12 @@ impl LFSClient {
         lfs_server.set_path(&format!("{}/", lfs_server.path().trim_end_matches('/')));
         let mut batch_url = lfs_server.clone();
         batch_url.set_path(&format!("{}objects/batch", lfs_server.path()));
-        // Same loopback/system-proxy guard as HttpsClient: feature unification
-        // re-enables reqwest `system-proxy`, which breaks localhost mock LFS.
-        let mut builder = Client::builder()
+        // Share Git/Libra HTTP transport config (proxy, TLS verification and
+        // custom CA bundle) and the loopback/system-proxy guard with HttpsClient.
+        let builder = Client::builder()
             .redirect(super::https_client::no_downgrade_redirect_policy())
             .default_headers(lfs::LFS_HEADERS.clone());
-        if super::https_client::url_is_loopback(&lfs_server) {
-            builder = builder.no_proxy();
-        }
+        let builder = super::https_client::apply_http_config_to_builder(builder, &lfs_server);
         let client = builder.build()?;
         Ok(Self {
             batch_url,

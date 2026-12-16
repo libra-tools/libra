@@ -296,8 +296,7 @@ fn libra_deletes_last_tracked_file_via_add_all_and_commit() {
 
 /// A genuinely clean repository (with HEAD content and no staged, unstaged or
 /// untracked changes) must still refuse to commit with Git's exact
-/// classification, `LBR-REPO-003`, and the documented exit-code contract
-/// (128 by default, repo-category code 3 under `LIBRA_FINE_EXIT_CODES=1`).
+/// classification, `LBR-REPO-003`, and Git's exit-code contract (1).
 #[test]
 fn libra_clean_repo_still_reports_nothing_to_commit() {
     let fixture = CliFixture::new();
@@ -314,8 +313,8 @@ fn libra_clean_repo_still_reports_nothing_to_commit() {
     assert_failure(&["commit (clean)"], &output);
     assert_eq!(
         output.status.code(),
-        Some(128),
-        "clean commit must exit 128 by default"
+        Some(1),
+        "clean commit must exit 1 like Git"
     );
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
@@ -327,7 +326,8 @@ fn libra_clean_repo_still_reports_nothing_to_commit() {
         "clean commit failure must carry the stable error code: {stderr}"
     );
 
-    // Fine-grained exit codes: the repo category code replaces 128.
+    // Git-compatible explicit exit codes take precedence over fine-grained
+    // category codes so scripts see the same status as Git.
     let fine = fixture
         .command(&fixture.repo, &["commit", "--no-verify", "-m", "nothing"])
         .env("LIBRA_FINE_EXIT_CODES", "1")
@@ -336,8 +336,8 @@ fn libra_clean_repo_still_reports_nothing_to_commit() {
     assert_failure(&["commit (clean, fine exit codes)"], &fine);
     assert_eq!(
         fine.status.code(),
-        Some(3),
-        "clean commit must exit with the repo category code under LIBRA_FINE_EXIT_CODES=1"
+        Some(1),
+        "clean commit must retain Git's exit code under LIBRA_FINE_EXIT_CODES=1"
     );
 }
 
@@ -360,8 +360,8 @@ fn libra_unstaged_deletion_is_refused_by_plain_commit() {
     assert_failure(&["commit (unstaged deletion)"], &output);
     assert_eq!(
         output.status.code(),
-        Some(128),
-        "unstaged deletion must be refused with exit 128"
+        Some(1),
+        "unstaged deletion must be refused with exit 1 like Git"
     );
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(

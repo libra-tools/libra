@@ -338,6 +338,25 @@ timeouts. `git://` connections are now bounded by all three timeouts (previously
 they had none). An unparseable env/config value is ignored rather than applied,
 so a typo never leaves a fetch with a zero or nonsensical timeout.
 
+## HTTP proxy and TLS configuration
+
+HTTPS transport (`fetch`, `pull`, `clone`, `ls-remote`, `push`, and LFS uploads)
+honors three Git/Libra configuration keys from the cascaded config store
+(`-c` override > worktree > local > global > system):
+
+| Config key | Effect |
+|------------|--------|
+| `http.proxy` | HTTP proxy URL used for non-loopback HTTPS requests, for example `http://proxy.corp.example:8080` (a bare `host:port` is treated as `http://`). An explicitly empty value disables proxy use. Loopback URLs (`localhost`, `127.0.0.0/8`, `::1`) always bypass the proxy. |
+| `http.sslVerify` | Set to `false` to disable TLS certificate verification. Leave enabled (the default) unless a trusted corporate interception setup requires it. |
+| `http.sslCAInfo` | Path to a PEM certificate bundle that may contain one or more certificates, trusted in addition to the platform root store. A leading `~`, `~/`, or `~\` expands to the user home directory (`HOME`, then `USERPROFILE`, then the platform home on Windows). |
+
+The settings apply to both read and write connections (including LFS batch
+requests) and are best-effort outside a repository, where only the global and
+system scopes are available. Invalid or unreadable values (a malformed proxy
+URL, a non-boolean `http.sslVerify`, or a missing/unparseable PEM bundle) emit
+a warning and fall back to the default transport behavior instead of failing
+the command.
+
 ## Shallow Fetch Integrity
 
 `--depth <N>` is accepted only when the selected transport can return shallow
@@ -729,6 +748,17 @@ The `git://` discovery and object-fetch paths preserve the listed frame errors a
 with fixed protocol reasons. HTTP(S) discovery/advertisement framing is unchanged.
 
 ## SSH authentication and captured diagnostics
+
+SSH transport selects the client the way Git does: `LIBRA_SSH_COMMAND`
+(Libra-specific override) wins, then `GIT_SSH_COMMAND` (command and arguments),
+then `GIT_SSH` (executable path without arguments), and finally `ssh` from
+`PATH`. On Windows `GIT_SSH_COMMAND` is split with the MSVCRT/`CommandLineToArgvW`
+rules (so `"C:\Program Files\OpenSSH\ssh.exe" -v` works and unquoted
+backslashes in paths are preserved); elsewhere POSIX shell quoting rules apply.
+The parsed program is executed directly without an intermediate shell, and
+unterminated quotes or control characters fail closed before spawning. Tilde
+paths in SSH configuration values (`~`, `~/`, `~\`) expand against `HOME`,
+then `USERPROFILE`, then the platform home directory on Windows.
 
 Libra **always** invokes SSH transport with `BatchMode=yes`. Interactive
 host-key confirmation is a separate Libra prompt enabled **only** in human

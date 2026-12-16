@@ -218,10 +218,15 @@ fn open_browser(url: &str) -> std::io::Result<bool> {
 
     #[cfg(target_os = "windows")]
     {
-        let quoted_url = quote_windows_cmd_arg(url);
-        Command::new("cmd")
-            .args(["/C", "start", "", &quoted_url])
-            .spawn()?;
+        use std::os::windows::process::CommandExt as _;
+
+        let url_arg = windows_start_url_argument(url)?;
+        let mut cmd = Command::new("cmd");
+        // `start` treats the first quoted argument as the window title, hence
+        // the explicit empty title. Pass the already-escaped URL via raw_arg
+        // so std does not wrap the quotes a second time on Windows.
+        cmd.arg("/C").arg("start").arg("").raw_arg(url_arg);
+        cmd.spawn()?;
     }
     #[cfg(target_os = "macos")]
     {
@@ -235,10 +240,12 @@ fn open_browser(url: &str) -> std::io::Result<bool> {
 }
 
 #[cfg(any(target_os = "windows", test))]
-fn quote_windows_cmd_arg(url: &str) -> String {
-    // `is_safe_url()` relies on `url::Url::parse`, which rejects embedded
-    // double quotes. That makes wrapping sufficient for the current validation.
-    format!("\"{url}\"")
+fn windows_start_url_argument(url: &str) -> std::io::Result<String> {
+    // Use the shared cmd.exe escaper so URLs without shell metacharacters are
+    // passed verbatim, while query strings such as `?a=1&b=2` are safely
+    // wrapped once instead of being double-quoted by std's argument encoder.
+    crate::internal::config::escape_windows_cmd_arg(url)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error.to_string()))
 }
 
 fn is_safe_url(url: &str) -> bool {
@@ -346,9 +353,14 @@ mod tests {
     }
 
     #[test]
-    fn test_quote_windows_cmd_arg_wraps_url() {
+    fn windows_start_url_argument_does_not_double_quote_urls() {
         assert_eq!(
-            quote_windows_cmd_arg("https://evil.example/repo&calc.exe"),
+            windows_start_url_argument("https://github.com/libra-tools/libra").expect("simple URL"),
+            "https://github.com/libra-tools/libra"
+        );
+        assert_eq!(
+            windows_start_url_argument("https://evil.example/repo&calc.exe")
+                .expect("cmd metacharacters are escaped once"),
             "\"https://evil.example/repo&calc.exe\""
         );
     }

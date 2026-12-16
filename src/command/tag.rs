@@ -2227,6 +2227,7 @@ async fn ssh_sign_tag_payload(payload: &[u8], keyid: Option<&str>) -> Result<Str
         SshKeySource::LiteralPublicKey(_) => true,
         SshKeySource::FilePath { use_agent, .. } => *use_agent,
     };
+    #[cfg(not(windows))]
     if use_agent
         && std::env::var_os("SSH_AUTH_SOCK")
             .filter(|v| !v.is_empty())
@@ -2237,6 +2238,8 @@ async fn ssh_sign_tag_payload(payload: &[u8], keyid: Option<&str>) -> Result<Str
                 .to_string(),
         ));
     }
+    // Windows' built-in OpenSSH agent uses the named pipe
+    // `\\.\pipe\openssh-ssh-agent` without setting SSH_AUTH_SOCK.
 
     let temp_dir = tempfile::tempdir().map_err(|e| {
         TagError::VaultSign(format!(

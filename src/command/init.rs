@@ -3666,7 +3666,7 @@ async fn init_config(
 
 #[cfg(target_os = "windows")]
 fn set_dir_hidden(dir: &Path) -> io::Result<()> {
-    use std::process::Command;
+    use std::{os::windows::process::CommandExt as _, process::Command};
 
     let dir = dir.to_str().ok_or_else(|| {
         io::Error::new(
@@ -3674,7 +3674,12 @@ fn set_dir_hidden(dir: &Path) -> io::Result<()> {
             format!("path '{}' is not valid UTF-8", dir.display()),
         )
     })?;
-    Command::new("attrib").arg("+H").arg(dir).spawn()?.wait()?;
+    Command::new("attrib")
+        .arg("+H")
+        .arg(dir)
+        .creation_flags(crate::utils::windows_process::CREATE_NO_WINDOW)
+        .spawn()?
+        .wait()?;
     Ok(())
 }
 
