@@ -5367,6 +5367,12 @@ impl WorktreeRestoreSnapshot {
             }
         }
 
+        let sparse_rules = crate::internal::sparse_checkout::load_active_rules()
+            .await
+            .map_err(|_| {
+                CheckoutError::DelegatedCli(CliError::from(restore::RestoreError::ReadWorktree))
+            })?;
+
         // Phase (a): pre-verify every target blob that will be materialized or
         // indexed, and check LFS client readiness for any uncached LFS pointer,
         // BEFORE mutating a single file in the working tree.
@@ -5379,6 +5385,14 @@ impl WorktreeRestoreSnapshot {
                 continue;
             };
             if matches!(target_mode, TreeItemMode::Commit) {
+                continue;
+            }
+            // Out-of-cone sparse-checkout entries are written to the index
+            // with `skip_worktree` without materializing or lazy-fetching
+            // their blobs (CFP-17 AC1).
+            if sparse_rules.as_ref().is_some_and(|rules| {
+                !rules.matches_path(&crate::utils::util::path_to_string(rel_path))
+            }) {
                 continue;
             }
             #[cfg(unix)]
