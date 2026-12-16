@@ -412,7 +412,7 @@ pub fn is_global_libra_home(path: &Path) -> bool {
     .any(|config_dir| path == config_dir || path.starts_with(&config_dir))
 }
 
-fn is_valid_storage_dir(path: &Path) -> bool {
+pub fn is_valid_storage_dir(path: &Path) -> bool {
     // The Libra home must be refused before the `libra.db` check: adopting it
     // made repository discovery read global-side files as repo-local config,
     // failing commands with `no such table: config` on home DBs that lack the
@@ -1271,10 +1271,13 @@ pub fn check_protected_repository_path(path: &Path) -> io::Result<()> {
                 })
         });
         let same_sqlite_file = !inside_storage
-            && [storage.join(DATABASE), storage.join("private/capture.db")]
-                .into_iter()
-                .filter_map(|db| db.canonicalize().ok())
-                .any(|db| crate::utils::path_case::same_file_entry(&resolved, &db));
+            && [
+                storage.join(DATABASE),
+                storage.join("private").join("capture.db"),
+            ]
+            .into_iter()
+            .filter_map(|db| db.canonicalize().ok())
+            .any(|db| crate::utils::path_case::same_file_entry(&resolved, &db));
         if inside_storage || same_sqlite_file {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,

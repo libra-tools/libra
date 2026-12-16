@@ -897,6 +897,13 @@ fn refuse_bare_symlink_conversion_marker(
 /// the CLI preflight, exactly like the in-command path does for a target the
 /// operation layer can still open (ADR-IG-03 item 2). Returns the aside path
 /// when a residue was moved.
+pub(crate) fn existing_reinit_target(args: &InitArgs) -> Option<PathBuf> {
+    let current_dir = cur_dir();
+    let target_dir = resolve_init_target(&current_dir, &args.repo_directory).ok()?;
+    let root_dir = storage_root(&target_dir, args.bare);
+    crate::utils::util::is_valid_storage_dir(&root_dir).then_some(target_dir)
+}
+
 pub fn preflight_conversion_retry(args: &InitArgs) -> Result<Option<PathBuf>, InitError> {
     let Some(raw_source) = args.from_git_repository.as_deref() else {
         return Ok(None);

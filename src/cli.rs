@@ -5674,9 +5674,11 @@ fn command_uses_ambient_repository(command: &Commands) -> bool {
     )
 }
 
-fn pin_invocation_scope() -> CliResult<crate::internal::worktree_scope::ScopeOverrideGuard> {
+fn pin_invocation_scope_for(
+    workdir: std::path::PathBuf,
+) -> CliResult<crate::internal::worktree_scope::ScopeOverrideGuard> {
     use crate::internal::worktree_scope::WorktreeScope;
-    WorktreeScope::pin_request_scope_with_protection(utils::util::cur_dir())
+    WorktreeScope::pin_request_scope_with_protection(workdir)
         .map_err(|error| repo_resolution_error(error, None))
 }
 
@@ -7643,7 +7645,11 @@ async fn parse_async_scoped_inner(
             };
         }
         let _invocation_scope = if command_uses_ambient_repository(&args.command) {
-            Some(pin_invocation_scope()?)
+            Some(pin_invocation_scope_for(utils::util::cur_dir())?)
+        } else if let Commands::Init(init_args) = &args.command
+            && let Some(reinit_target) = command::init::existing_reinit_target(init_args)
+        {
+            Some(pin_invocation_scope_for(reinit_target)?)
         } else {
             None
         };
