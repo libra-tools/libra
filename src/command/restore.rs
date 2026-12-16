@@ -1785,6 +1785,7 @@ fn write_filtered_bytes_to_worktree(
     executable: bool,
     force: bool,
 ) -> Result<(), RestoreError> {
+    let pinned = prepare_worktree_ancestors_for_write(workdir, path_wd, force)?;
     let smudged = crate::utils::worktree_conversion::smudge_worktree_bytes(
         workdir,
         path_wd,
@@ -1792,7 +1793,6 @@ fn write_filtered_bytes_to_worktree(
         crate::utils::worktree_conversion::current_eol_config(),
     )
     .map_err(|_| RestoreError::WriteWorktree)?;
-    let pinned = prepare_worktree_ancestors_for_write(workdir, path_wd, force)?;
     #[cfg(unix)]
     {
         remove_existing_directory_for_restore_pinned(&pinned, force)?;
@@ -1921,7 +1921,7 @@ async fn restore_worktree_tracked(
     struct RawParallelCandidate {
         path_wd: PathBuf,
         path_abs: PathBuf,
-        expected_disk_hash: ObjectHash,
+        target_hash: ObjectHash,
         executable: bool,
         data: Vec<u8>,
     }
@@ -2033,14 +2033,12 @@ async fn restore_worktree_tracked(
             continue;
         }
 
-        let (data, expected_disk_hash) =
-            prepare_restore_content(&workdir, path_wd, blob.data, target.hash)?;
         parallel_candidates.push(RawParallelCandidate {
             path_wd: path_wd.clone(),
             path_abs,
-            expected_disk_hash,
+            target_hash: target.hash,
             executable,
-            data,
+            data: blob.data,
         });
     }
 
@@ -2052,12 +2050,14 @@ async fn restore_worktree_tracked(
         Vec::with_capacity(parallel_candidates.len());
     for cand in parallel_candidates {
         let pinned = prepare_worktree_ancestors_for_write(&workdir, &cand.path_wd, force)?;
+        let (data, expected_disk_hash) =
+            prepare_restore_content(&workdir, &cand.path_wd, cand.data, cand.target_hash)?;
         prepared_parallel.push(PreparedParallelBlob {
             path_wd: cand.path_wd,
             path_abs: cand.path_abs,
-            expected_disk_hash: cand.expected_disk_hash,
+            expected_disk_hash,
             executable: cand.executable,
-            data: cand.data,
+            data,
             pinned,
         });
     }
@@ -2540,6 +2540,17 @@ fn restore_index_entry(
 fn restored_worktree_blob_hash(path: &Path, index_hash: ObjectHash) -> io::Result<ObjectHash> {
     #[cfg(test)]
     run_restore_race_hook("fallback-hash", path);
+    let inside_workdir = util::try_working_dir().ok().is_some_and(|workdir| {
+        let absolute = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            workdir.join(path)
+        };
+        absolute.strip_prefix(&workdir).is_ok()
+    });
+    if !inside_workdir {
+        return crate::command::calc_file_blob_hash(path);
+    }
     crate::utils::worktree_conversion::hash_clean_worktree_blob(path, || {
         crate::command::status_io_worker::index_has_text_crlf(Some(index_hash))
     })

@@ -377,24 +377,20 @@ pub fn ask_basic_auth() -> BasicAuth {
 /// command invocation.
 pub(crate) async fn conversion_eol_config()
 -> crate::utils::error::CliResult<utils::worktree_conversion::EolConfig> {
-    use crate::{
-        internal::config::{LocalIdentityTarget, read_cascaded_config_value_strict},
-        utils::error::{CliError, StableErrorCode},
-    };
+    use crate::internal::config::{LocalIdentityTarget, read_cascaded_config_value_tolerant_outer};
 
-    let core_autocrlf =
-        read_cascaded_config_value_strict(LocalIdentityTarget::CurrentRepo, "core.autocrlf")
+    let core_autocrlf = read_cascaded_config_value_tolerant_outer(
+        LocalIdentityTarget::CurrentRepo,
+        "core.autocrlf",
+    )
+    .await
+    .ok()
+    .flatten();
+    let core_eol =
+        read_cascaded_config_value_tolerant_outer(LocalIdentityTarget::CurrentRepo, "core.eol")
             .await
-            .map_err(|error| {
-                CliError::fatal(format!("failed to read config 'core.autocrlf': {error}"))
-                    .with_stable_code(StableErrorCode::IoReadFailed)
-            })?;
-    let core_eol = read_cascaded_config_value_strict(LocalIdentityTarget::CurrentRepo, "core.eol")
-        .await
-        .map_err(|error| {
-            CliError::fatal(format!("failed to read config 'core.eol': {error}"))
-                .with_stable_code(StableErrorCode::IoReadFailed)
-        })?;
+            .ok()
+            .flatten();
     Ok(utils::worktree_conversion::EolConfig::from_values(
         core_autocrlf.as_deref(),
         core_eol.as_deref(),
