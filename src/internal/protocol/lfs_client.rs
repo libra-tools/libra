@@ -1733,8 +1733,8 @@ mod tests {
         use crate::internal::protocol::https_client::BasicAuthTestGuard;
 
         let upload_seen: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
-        let download_seen: Arc<Mutex<Vec<(String, Option<String>)>>> =
-            Arc::new(Mutex::new(Vec::new()));
+        type RecordedDownloads = Arc<Mutex<Vec<(String, Option<String>)>>>;
+        let download_seen: RecordedDownloads = Arc::new(Mutex::new(Vec::new()));
         let storage_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind storage mock");
@@ -1864,31 +1864,32 @@ mod tests {
                 .expect("same-origin upload")
         );
 
-        let uploads = upload_seen.lock().expect("upload recorder lock");
-        assert_eq!(
-            uploads.len(),
-            3,
-            "two cross-origin and one same-origin upload"
-        );
-        assert_eq!(
-            uploads[0].as_deref(),
-            Some("Bearer presigned-tok"),
-            "link.header Authorization must be preserved verbatim"
-        );
-        assert!(
-            uploads[1].is_none(),
-            "a cross-origin presigned upload must not receive Git BasicAuth"
-        );
         let expected_basic = format!(
             "Basic {}",
             base64::engine::general_purpose::STANDARD.encode("git-user:git-secret")
         );
-        assert_eq!(
-            uploads[2].as_deref(),
-            Some(expected_basic.as_str()),
-            "a same-origin LFS link may use the interactive Git credential"
-        );
-        drop(uploads);
+        {
+            let uploads = upload_seen.lock().expect("upload recorder lock");
+            assert_eq!(
+                uploads.len(),
+                3,
+                "two cross-origin and one same-origin upload"
+            );
+            assert_eq!(
+                uploads[0].as_deref(),
+                Some("Bearer presigned-tok"),
+                "link.header Authorization must be preserved verbatim"
+            );
+            assert!(
+                uploads[1].is_none(),
+                "a cross-origin presigned upload must not receive Git BasicAuth"
+            );
+            assert_eq!(
+                uploads[2].as_deref(),
+                Some(expected_basic.as_str()),
+                "a same-origin LFS link may use the interactive Git credential"
+            );
+        }
 
         let oid = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
         let batch_listener = tokio::net::TcpListener::bind("127.0.0.1:0")

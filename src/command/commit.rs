@@ -12021,8 +12021,7 @@ mod tests {
             std::time::Duration::from_millis(200),
         )
         .await
-        .err()
-        .expect("stalled signing helper must time out");
+        .expect_err("stalled signing helper must time out");
         let elapsed = start.elapsed();
 
         assert!(
@@ -12063,8 +12062,7 @@ mod tests {
             std::time::Duration::from_millis(250),
         )
         .await
-        .err()
-        .expect("grandchild holding pipes open must time out");
+        .expect_err("grandchild holding pipes open must time out");
         let elapsed = start.elapsed();
 
         assert!(
@@ -12108,8 +12106,7 @@ mod tests {
             std::time::Duration::from_millis(200),
         )
         .await
-        .err()
-        .expect("child stalling after closing pipes must time out");
+        .expect_err("child stalling after closing pipes must time out");
         let elapsed = start.elapsed();
 
         assert!(
