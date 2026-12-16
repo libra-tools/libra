@@ -544,6 +544,14 @@ pub async fn setup_with_new_libra_in_with_object_format(
 
     let _ = ConfigKv::set("user.name", "Libra Test User", false).await;
     let _ = ConfigKv::set("user.email", "libra-test@example.com", false).await;
+    // ConfigKv::set may have populated the process-wide SQLite cache. Leave the
+    // freshly-created fixture with no held handles so Windows tests can replace
+    // or remove the repository database immediately after setup.
+    if let Err(error) =
+        crate::internal::db::close_cached_db_conn_instances_under_dir(&root_dir).await
+    {
+        tracing::debug!(%error, "failed to close test repository database cache after setup");
+    }
 }
 /// change the log level to reduce verbose output.
 pub fn init_debug_logger() {

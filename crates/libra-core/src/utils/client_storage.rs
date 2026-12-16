@@ -493,6 +493,8 @@ fn open_index_repair_lock_file(path: &Path) -> io::Result<fs::File> {
 fn open_index_repair_lock_file(path: &Path) -> io::Result<fs::File> {
     use std::os::windows::fs::OpenOptionsExt;
 
+    use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -501,9 +503,11 @@ fn open_index_repair_lock_file(path: &Path) -> io::Result<fs::File> {
         .truncate(false)
         .read(true)
         .write(true)
-        // A zero share mode is released by the kernel on process death and is
-        // Windows' equivalent of the Unix advisory lock used below.
-        .share_mode(0)
+        // Sharing READ lets timeout diagnostics inspect the holder metadata
+        // through a read-only open, while withholding WRITE and DELETE sharing
+        // keeps every competing writer out. The kernel releases the handle on
+        // process death, matching the Unix advisory lock used below.
+        .share_mode(FILE_SHARE_READ)
         .open(path)
 }
 
@@ -9022,8 +9026,12 @@ mod tests {
         storage_dir.join(crate::utils::util::DATABASE)
     }
 
-    fn break_repository_database(repo: &std::path::Path) {
+    async fn break_repository_database(repo: &std::path::Path) {
         let db = active_repository_database_path(repo);
+        let storage = repo.join(".libra");
+        db::close_cached_db_conn_instances_under_dir(&storage)
+            .await
+            .expect("close cached repository database handles before replacing the file");
         if db.exists() {
             fs::remove_file(&db).expect("remove repository database");
         }
@@ -9095,7 +9103,7 @@ mod tests {
         let _env = isolate_storage_env();
         let repo = tempdir().expect("temp");
         setup_with_new_libra_in(repo.path()).await;
-        break_repository_database(repo.path());
+        break_repository_database(repo.path()).await;
         let _cwd = ChangeDirGuard::new(repo.path());
         let _type = ScopedEnvVar::set("LIBRA_STORAGE_TYPE", "s3");
         let _global = ScopedEnvVar::set(
@@ -9144,7 +9152,7 @@ mod tests {
         let _env = isolate_storage_env();
         let repo = tempdir().expect("temp");
         setup_with_new_libra_in(repo.path()).await;
-        break_repository_database(repo.path());
+        break_repository_database(repo.path()).await;
         let _cwd = ChangeDirGuard::new(repo.path());
         let _global = ScopedEnvVar::set(
             "LIBRA_CONFIG_GLOBAL_DB",
@@ -9205,6 +9213,9 @@ mod tests {
         setup_with_new_libra_in(root.path()).await;
         let storage_dir = root.path().join(".libra");
         let db = active_repository_database_path(root.path());
+        db::close_cached_db_conn_instances_under_dir(&storage_dir)
+            .await
+            .expect("close cached repository database handles");
         fs::remove_file(&db).expect("remove database");
         let manifest = storage_dir.join(crate::storage::manifest::STORAGE_FORMAT_MANIFEST_FILE);
         if manifest.exists() {
@@ -9234,7 +9245,7 @@ mod tests {
         let _env = isolate_storage_env();
         let repo = tempdir().expect("temp");
         setup_with_new_libra_in(repo.path()).await;
-        break_repository_database(repo.path());
+        break_repository_database(repo.path()).await;
         let _cwd = ChangeDirGuard::new(repo.path());
         let _global = ScopedEnvVar::set(
             "LIBRA_CONFIG_GLOBAL_DB",
@@ -9961,7 +9972,7 @@ mod tests {
         setup_with_new_libra_in(repo.path()).await;
         let database = active_repository_database_path(repo.path());
         let saved = fs::read(&database).expect("save repository database");
-        break_repository_database(repo.path());
+        break_repository_database(repo.path()).await;
         let _cwd = ChangeDirGuard::new(repo.path());
         let _global = ScopedEnvVar::set(
             "LIBRA_CONFIG_GLOBAL_DB",
@@ -10549,7 +10560,7 @@ mod tests {
         let _env = isolate_storage_env();
         let repo = tempdir().expect("temp");
         setup_with_new_libra_in(repo.path()).await;
-        break_repository_database(repo.path());
+        break_repository_database(repo.path()).await;
         let _cwd = ChangeDirGuard::new(repo.path());
         let _global = ScopedEnvVar::set(
             "LIBRA_CONFIG_GLOBAL_DB",
@@ -10602,7 +10613,7 @@ mod tests {
         let _env = isolate_storage_env();
         let repo = tempdir().expect("temp");
         setup_with_new_libra_in(repo.path()).await;
-        break_repository_database(repo.path());
+        break_repository_database(repo.path()).await;
         let output = spawn_unresolved_probe(repo.path());
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(

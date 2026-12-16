@@ -638,7 +638,7 @@ async fn prune_unreachable_loose(
 
     let mut removed = 0usize;
     for obj_path in &final_paths {
-        match std::fs::remove_file(obj_path) {
+        match crate::utils::atomic_write::remove_file_allow_readonly(obj_path) {
             Ok(()) => removed += 1,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => {

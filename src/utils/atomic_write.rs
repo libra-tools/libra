@@ -3,7 +3,8 @@
 use std::{io, path::Path};
 
 pub use libra_core::utils::atomic_write::{
-    init_sync_data_from_env, remove_durably, set_sync_data, sync_data_enabled,
+    init_sync_data_from_env, remove_durably, remove_file_allow_readonly, set_sync_data,
+    sync_data_enabled,
 };
 
 #[cfg(debug_assertions)]

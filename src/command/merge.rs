@@ -6348,12 +6348,14 @@ async fn write_conflicted_merge_state(input: MergeConflictInput) -> Result<(), P
         let full_path = workdir.join(path);
         // `symlink_metadata` so a DANGLING tracked link is removed too.
         if fs::symlink_metadata(&full_path).is_ok_and(|meta| !meta.is_dir()) {
-            fs::remove_file(&full_path).map_err(|error| {
-                PullMergeError::WorkdirReset(format!(
-                    "failed to remove {}: {error}",
-                    path.display()
-                ))
-            })?;
+            crate::utils::atomic_write::remove_file_allow_readonly(&full_path).map_err(
+                |error| {
+                    PullMergeError::WorkdirReset(format!(
+                        "failed to remove {}: {error}",
+                        path.display()
+                    ))
+                },
+            )?;
             prune_empty_parents(&workdir, path);
         }
     }
@@ -6741,7 +6743,7 @@ async fn restore_pre_merge_state(
         // at a directory) would be left behind, and the restored index does
         // not track it, so nothing else would ever remove it.
         if fs::symlink_metadata(&full).is_ok_and(|meta| !meta.is_dir()) {
-            fs::remove_file(&full).map_err(|error| {
+            crate::utils::atomic_write::remove_file_allow_readonly(&full).map_err(|error| {
                 MergeError::WorkdirReset(format!(
                     "failed to remove the moved conflict file {}: {error}",
                     relative.display()

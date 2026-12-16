@@ -20,10 +20,11 @@
 //! - Trailing file checksum (`20` bytes for SHA-1, `32` bytes for SHA-256) over
 //!   all preceding bytes.
 
+#[cfg(not(windows))]
+use std::io::Write;
 use std::{
     collections::{BTreeSet, HashMap, HashSet, VecDeque},
-    fs,
-    io::{self, Write},
+    fs, io,
     path::{Path, PathBuf},
 };
 
@@ -1023,6 +1024,16 @@ fn parse_idx_entries_and_checksum(
     Ok((entries, pack_checksum))
 }
 
+#[cfg(windows)]
+pub(crate) fn write_sidecar_atomic(target_path: &Path, bytes: &[u8]) -> io::Result<bool> {
+    // `write_atomic` flushes the staged file through its writable handle and
+    // publishes with MoveFileExW(MOVEFILE_WRITE_THROUGH); avoid reopening the
+    // final (possibly read-only) pack sidecar with a read-only handle to fsync.
+    crate::utils::atomic_write::write_atomic(target_path, bytes, true)?;
+    Ok(true)
+}
+
+#[cfg(not(windows))]
 pub(crate) fn write_sidecar_atomic(target_path: &Path, bytes: &[u8]) -> io::Result<bool> {
     let parent = target_path.parent().ok_or_else(|| {
         io::Error::new(
@@ -1049,6 +1060,7 @@ pub(crate) fn write_sidecar_atomic(target_path: &Path, bytes: &[u8]) -> io::Resu
     fsync_dir_best_effort(parent)
 }
 
+#[cfg(not(windows))]
 fn fsync_dir_best_effort(dir: &Path) -> io::Result<bool> {
     match fs::File::open(dir) {
         Ok(handle) => match handle.sync_all() {

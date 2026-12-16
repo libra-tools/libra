@@ -27,7 +27,7 @@ use crate::{
     internal::{
         branch::{self, Branch},
         config::{ConfigKeyIdentity, ConfigKv, LocalIdentityTarget, RemoteConfig},
-        db::get_db_conn_instance,
+        db::{self, get_db_conn_instance},
         head::Head,
         protocol::{DiscoveryResult, ObjectFilter},
         reflog::{ReflogAction, ReflogContext, with_reflog},
@@ -2249,6 +2249,40 @@ fn contains_initialized_repo(metadata_root: &Path) -> bool {
         .any(|marker| metadata_root.join(marker).exists())
 }
 
+/// Initialize the vault for a Windows `--separate-git-dir` clone after the
+/// metadata directory has been relocated. libvault's expiry worker keeps
+/// `vault.db` open for the rest of the process, so it must not exist until
+/// after `.libra` has been renamed.
+#[cfg(windows)]
+async fn initialize_deferred_vault(
+    worktree: &Path,
+    git_dir: &Path,
+    original_dir: &Path,
+) -> Result<(), CloneError> {
+    let canonical_git_dir = git_dir
+        .canonicalize()
+        .unwrap_or_else(|_| git_dir.to_path_buf());
+    // Vault credential writes resolve the repository from the worktree, whose
+    // `.libra` is now a `gitdir:` pointer, so run from the destination and
+    // restore the caller's directory on every path.
+    env::set_current_dir(worktree).map_err(|source| CloneError::ChangeDirectory {
+        path: worktree.to_path_buf(),
+        source,
+    })?;
+    let database_path = canonical_git_dir.join(util::DATABASE);
+    let vault_result = command::init::init_vault_for_repo(&canonical_git_dir, &database_path).await;
+    let restore_result =
+        env::set_current_dir(original_dir).map_err(|source| CloneError::RestoreDirectory {
+            path: original_dir.to_path_buf(),
+            source,
+        });
+    match (vault_result, restore_result) {
+        (Err(source), _) => Err(CloneError::InitializeRepository { source }),
+        (Ok(()), Err(error)) => Err(error),
+        (Ok(()), Ok(())) => Ok(()),
+    }
+}
+
 /// Move a freshly cloned `.libra` storage directory to `git_dir` and leave a
 /// `gitdir:` pointer file in its place (`git clone --separate-git-dir`).
 ///
@@ -2286,6 +2320,18 @@ async fn relocate_libra_dir(worktree: &Path, git_dir: &Path) -> Result<(), Strin
             .map_err(|error| format!("could not create '{}': {error}", parent.display()))?;
     }
 
+    db::close_cached_db_conn_instances_under_dir(&storage)
+        .await
+        .map_err(|error| {
+            format!(
+                "could not close cached database handles in '{}' before relocating metadata: {error}",
+                storage.display()
+            )
+        })?;
+    // The in-process beneath cache may pin `.libra` itself (index reads open
+    // its parent directory), and that pin deliberately omits delete sharing.
+    crate::utils::beneath::clear_cached_root();
+
     match fs::rename(&storage, git_dir) {
         Ok(()) => {}
         Err(rename_error) => {
@@ -2296,6 +2342,7 @@ async fn relocate_libra_dir(worktree: &Path, git_dir: &Path) -> Result<(), Strin
                     git_dir.display()
                 )
             })?;
+            crate::utils::beneath::clear_cached_root();
             fs::remove_dir_all(&storage).map_err(|error| {
                 format!(
                     "copied metadata to '{}' but could not remove '{}': {error}",
@@ -2312,7 +2359,17 @@ async fn relocate_libra_dir(worktree: &Path, git_dir: &Path) -> Result<(), Strin
     let pointer = format!("gitdir: {}\n", canonical_git_dir.display());
     if let Err(error) = fs::write(&storage, pointer) {
         // Put the metadata back so a failed clone is not left half-relocated.
-        let _ = fs::rename(git_dir, &storage);
+        let _ = db::close_cached_db_conn_instances_under_dir(git_dir).await;
+        crate::utils::beneath::clear_cached_root();
+        let _ = crate::utils::atomic_write::remove_file_allow_readonly(&storage);
+        if let Err(restore_error) = fs::rename(git_dir, &storage) {
+            return Err(format!(
+                "could not write the '{}' pointer file: {error}; additionally could not restore metadata from '{}' to '{}': {restore_error}",
+                storage.display(),
+                git_dir.display(),
+                storage.display()
+            ));
+        }
         return Err(format!(
             "could not write the '{}' pointer file: {error}",
             storage.display()
@@ -2325,13 +2382,31 @@ async fn relocate_libra_dir(worktree: &Path, git_dir: &Path) -> Result<(), Strin
     let canonical_worktree = worktree
         .canonicalize()
         .unwrap_or_else(|_| worktree.to_path_buf());
-    crate::internal::gitmodules::set_storage_config(
+    if let Err(error) = crate::internal::gitmodules::set_storage_config(
         &canonical_git_dir,
         "core.worktree",
         &canonical_worktree.to_string_lossy(),
     )
     .await
-    .map_err(|error| format!("could not record core.worktree in relocated config: {error}"))?;
+    {
+        // set_storage_config may have cached a relocated SQLite pool. Close it
+        // and put the metadata back so the failed clone leaves no half-moved
+        // repository behind.
+        let _ = db::close_cached_db_conn_instances_under_dir(git_dir).await;
+        crate::utils::beneath::clear_cached_root();
+        let _ = crate::utils::atomic_write::remove_file_allow_readonly(&storage);
+        let restore = fs::rename(git_dir, &storage).map_err(|restore_error| {
+            format!(
+                "could not record core.worktree in relocated config: {error}; additionally could not restore metadata from '{}' to '{}': {restore_error}",
+                git_dir.display(),
+                storage.display()
+            )
+        });
+        restore?;
+        return Err(format!(
+            "could not record core.worktree in relocated config: {error}"
+        ));
+    }
     Ok(())
 }
 
@@ -2571,20 +2646,39 @@ fn is_valid_remote_ref_format(name: &str) -> bool {
     })
 }
 
-fn cleanup_failed_clone(local_path: &Path, created_by_clone: bool) -> Option<String> {
+async fn cleanup_failed_clone(local_path: &Path, created_by_clone: bool) -> Option<String> {
+    let close_error = db::close_cached_db_conn_instances_under_dir(local_path)
+        .await
+        .err();
+    crate::utils::beneath::clear_cached_root();
     let cleanup_result = if created_by_clone {
         fs::remove_dir_all(local_path)
     } else {
         clear_directory_contents(local_path)
     };
 
-    match cleanup_result {
-        Ok(()) => None,
-        Err(error) => {
+    match (cleanup_result, close_error) {
+        (Ok(()), None) => None,
+        (Ok(()), Some(close_error)) => {
             let warning = format!(
-                "warning: failed to clean up '{}': {}",
+                "warning: cached SQLite handles beneath '{}' could not be closed during clone cleanup: {}",
                 local_path.display(),
-                error
+                close_error
+            );
+            tracing::error!("{}", warning);
+            Some(warning)
+        }
+        (Err(error), close_error) => {
+            let close_detail = close_error
+                .map(|close_error| {
+                    format!("; cached SQLite handles could not be closed: {close_error}")
+                })
+                .unwrap_or_default();
+            let warning = format!(
+                "warning: failed to clean up '{}': {}{}",
+                local_path.display(),
+                error,
+                close_detail
             );
             tracing::error!("{}", warning);
             Some(warning)
@@ -3077,7 +3171,7 @@ async fn execute_clone_inner(
             resolve_clone_branch_arg(&discovery, branch).is_some()
         };
         if !found {
-            let cleanup_warning = cleanup_failed_clone(&local_path, created_by_clone);
+            let cleanup_warning = cleanup_failed_clone(&local_path, created_by_clone).await;
             return Err((
                 CloneError::RemoteBranchNotFound {
                     branch: branch.clone(),
@@ -3091,7 +3185,7 @@ async fn execute_clone_inner(
     // --- Step 4–7: clone into destination ---
     let remote_url = fetch::normalize_remote_url(&remote_repo, &remote_client);
 
-    clone_into_destination(
+    match clone_into_destination(
         args,
         &remote_url,
         &remote_client,
@@ -3104,15 +3198,18 @@ async fn execute_clone_inner(
         &resolved_reference_objects,
     )
     .await
-    .map_err(|error| {
-        if env::current_dir().ok().as_deref() != Some(original_dir) {
-            #[cfg(test)]
-            let _cwd_lock = crate::utils::test::cwd_lock_guard();
-            let _ = env::set_current_dir(original_dir);
+    {
+        Ok(clone_output) => Ok(clone_output),
+        Err(error) => {
+            if env::current_dir().ok().as_deref() != Some(original_dir) {
+                #[cfg(test)]
+                let _cwd_lock = crate::utils::test::cwd_lock_guard();
+                let _ = env::set_current_dir(original_dir);
+            }
+            let cleanup_warning = cleanup_failed_clone(&local_path, created_by_clone).await;
+            Err((error, cleanup_warning))
         }
-        let cleanup_warning = cleanup_failed_clone(&local_path, created_by_clone);
-        (error, cleanup_warning)
-    })
+    }
 }
 
 fn clone_config_local_target() -> LocalIdentityTarget<'static> {
@@ -3285,6 +3382,15 @@ async fn clone_into_destination(
         }
     });
 
+    // libvault's lease-expiry worker keeps its SQLite pool open until process
+    // exit. Windows cannot rename a directory that contains an open handle, so
+    // a `--separate-git-dir` clone defers vault initialization until after the
+    // metadata directory has been moved into place.
+    #[cfg(windows)]
+    let defer_vault = separate_git_dir.is_some();
+    #[cfg(not(windows))]
+    let defer_vault = false;
+
     // lore.md 2.11: resolve the effective `--shared`, `clone.filterSubmodules`,
     // and `transfer.bundleURI` decisions BEFORE cwd changes into the new (empty)
     // clone — a per-repo or global config in the caller context should count.
@@ -3361,12 +3467,22 @@ async fn clone_into_destination(
             separate_libra_dir: None,
             recurse_submodules: false,
             from_git_repository: None,
-            vault: true,
+            vault: !defer_vault,
         }
         .with_ref_storage_format(args.ref_storage_format.clone()),
     )
     .await
     .map_err(|source| CloneError::InitializeRepository { source })?;
+
+    if defer_vault {
+        // `init --vault false` records `vault.signing=false`; a clone leaves
+        // the key unset so signing stays opt-in, matching `vault: true`.
+        ConfigKv::unset("vault.signing")
+            .await
+            .map_err(|source| CloneError::SetupFailed {
+                message: format!("failed to clear clone vault signing default: {source}"),
+            })?;
+    }
 
     // Resolve remote name and default fetch refspec BEFORE applying `-c`
     // overrides so `-c remote.<name>.fetch=<refspec>` appends onto the clone's
@@ -4199,6 +4315,11 @@ async fn clone_into_destination(
         && let Err(message) = relocate_libra_dir(local_path, git_dir).await
     {
         return Err(CloneError::SeparateGitDirFailed { message });
+    }
+
+    #[cfg(windows)]
+    if defer_vault && let Some(git_dir) = &separate_git_dir {
+        initialize_deferred_vault(local_path, git_dir, original_dir).await?;
     }
 
     // Build CloneOutput.

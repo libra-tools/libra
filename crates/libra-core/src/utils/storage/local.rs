@@ -2699,19 +2699,38 @@ impl Storage for LocalStorage {
             }
             let path = self_clone.get_obj_path(&hash);
 
-            let header = format!("{} {}\0", obj_type, data.len());
-            let full_content = [header.as_bytes().to_vec(), data].concat();
+            // Loose objects are content-addressed and immutable. If the object
+            // already exists, leave it untouched: Git's hash-object/add path
+            // treats this as success, and read-only 0444 objects must not be
+            // replaced (which Windows rejects even for identical bytes).
+            match std::fs::symlink_metadata(&path) {
+                Ok(metadata) if metadata.is_file() => {}
+                Ok(_) => {
+                    return Err(GitError::IOError(std::io::Error::new(
+                        std::io::ErrorKind::AlreadyExists,
+                        format!(
+                            "loose object path '{}' exists but is not a regular file",
+                            path.display()
+                        ),
+                    )));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    let header = format!("{} {}\0", obj_type, data.len());
+                    let full_content = [header.as_bytes().to_vec(), data].concat();
 
-            // Atomic loose-object write (lore.md §7.7): a crash mid-write must
-            // never leave a half-written object at the final path (which fsck /
-            // reconcile would then read as corrupt). fsync only when
-            // `--sync-data` is requested (§0.5) — the default keeps object writes
-            // fast while still crash-atomic.
-            crate::utils::atomic_write::write_atomic(
-                &path,
-                &Self::compress_zlib(&full_content)?,
-                crate::utils::atomic_write::sync_data_enabled(),
-            )?;
+                    // Atomic loose-object write (lore.md §7.7): a crash mid-write must
+                    // never leave a half-written object at the final path (which fsck /
+                    // reconcile would then read as corrupt). fsync only when
+                    // `--sync-data` is requested (§0.5) — the default keeps object writes
+                    // fast while still crash-atomic.
+                    crate::utils::atomic_write::write_atomic(
+                        &path,
+                        &Self::compress_zlib(&full_content)?,
+                        crate::utils::atomic_write::sync_data_enabled(),
+                    )?;
+                }
+                Err(error) => return Err(GitError::IOError(error)),
+            }
             path.to_str().map(str::to_owned).ok_or_else(|| {
                 GitError::InvalidArgument(format!(
                     "loose object path is not valid UTF-8: {}",

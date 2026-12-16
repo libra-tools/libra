@@ -46,11 +46,16 @@ use windows_sys::{
         },
         Storage::FileSystem::{
             BY_HANDLE_FILE_INFORMATION, CreateDirectoryW, CreateFileW, DELETE,
-            FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
-            FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
-            FILE_SHARE_WRITE, FILE_TYPE_DISK, GetFileInformationByHandle, GetFileType,
-            GetFinalPathNameByHandleW, LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY,
-            LockFileEx, OPEN_EXISTING, SYNCHRONIZE,
+            FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY,
+            FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO, FILE_DISPOSITION_FLAG_DELETE,
+            FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE, FILE_DISPOSITION_INFO,
+            FILE_DISPOSITION_INFO_EX, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+            FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+            FILE_TYPE_DISK, FILE_WRITE_ATTRIBUTES, FileBasicInfo, FileDispositionInfo,
+            FileDispositionInfoEx, GetFileInformationByHandle, GetFileInformationByHandleEx,
+            GetFileType, GetFinalPathNameByHandleW, LOCKFILE_EXCLUSIVE_LOCK,
+            LOCKFILE_FAIL_IMMEDIATELY, LockFileEx, OPEN_EXISTING, SYNCHRONIZE,
+            SetFileInformationByHandle,
         },
         System::{
             IO::{IO_STATUS_BLOCK, OVERLAPPED},
@@ -124,6 +129,130 @@ pub fn identity(file: &File) -> io::Result<(u64, u64)> {
         info.dwVolumeSerialNumber as u64,
         ((info.nFileIndexHigh as u64) << 32) | info.nFileIndexLow as u64,
     ))
+}
+
+/// Clear `FILE_ATTRIBUTE_READONLY` on the exact entry identified by `file`.
+/// The caller must have opened the handle with `FILE_WRITE_ATTRIBUTES` and
+/// without traversing a reparse point; timestamps are preserved.
+pub(crate) fn clear_readonly_attribute(file: &File) -> io::Result<()> {
+    let info = information(file)?;
+    if info.dwFileAttributes & FILE_ATTRIBUTE_READONLY == 0 {
+        return Ok(());
+    }
+    let mut basic = std::mem::MaybeUninit::<FILE_BASIC_INFO>::zeroed();
+    // SAFETY: `file` is a live handle and `basic` is correctly sized output storage.
+    if unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileBasicInfo,
+            basic.as_mut_ptr().cast(),
+            std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the successful query above initialized every field.
+    let mut basic = unsafe { basic.assume_init() };
+    // Zero timestamps mean "leave unchanged" to SetFileInformationByHandle.
+    basic.CreationTime = 0;
+    basic.LastAccessTime = 0;
+    basic.LastWriteTime = 0;
+    basic.ChangeTime = 0;
+    let cleared = basic.FileAttributes & !FILE_ATTRIBUTE_READONLY;
+    basic.FileAttributes = if cleared == 0 {
+        FILE_ATTRIBUTE_NORMAL
+    } else {
+        cleared
+    };
+    // SAFETY: `file` has FILE_WRITE_ATTRIBUTES and `basic` is a valid descriptor.
+    if unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileBasicInfo,
+            (&basic as *const FILE_BASIC_INFO).cast(),
+            std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Clear the read-only attribute on `path` itself without following a symbolic
+/// link or reparse point at the final component.
+pub(crate) fn clear_path_readonly(path: &Path) -> io::Result<()> {
+    let wide = wide(path.as_os_str())?;
+    // SAFETY: `wide` is NUL-terminated and all output/handle ownership is local.
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: CreateFileW returned a newly owned valid handle.
+    let owned = unsafe { OwnedHandle::from_raw_handle(handle as _) };
+    let file = File::from(owned);
+    clear_readonly_attribute(&file)
+}
+
+/// Mark an open regular file or symlink handle for deletion, ignoring its
+/// read-only attribute on filesystems that support `FileDispositionInfoEx`.
+/// Older filesystems fall back to clearing `FILE_ATTRIBUTE_READONLY` on the
+/// same no-follow handle before using legacy `FileDispositionInfo`.
+pub(crate) fn delete_file_handle_ignoring_readonly(file: &File) -> io::Result<()> {
+    const ERROR_INVALID_FUNCTION: i32 = 1;
+    const ERROR_NOT_SUPPORTED: i32 = 50;
+    const ERROR_INVALID_PARAMETER: i32 = 87;
+
+    let disposition = FILE_DISPOSITION_INFO_EX {
+        Flags: FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
+    };
+    // SAFETY: `file` is a live DELETE-capable handle and the structure is initialized.
+    let set_ok = unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileDispositionInfoEx,
+            (&disposition as *const FILE_DISPOSITION_INFO_EX).cast(),
+            std::mem::size_of::<FILE_DISPOSITION_INFO_EX>() as u32,
+        )
+    };
+    if set_ok != 0 {
+        return Ok(());
+    }
+    let error = io::Error::last_os_error();
+    if error.kind() != io::ErrorKind::PermissionDenied
+        && !matches!(
+            error.raw_os_error(),
+            Some(ERROR_INVALID_FUNCTION | ERROR_NOT_SUPPORTED | ERROR_INVALID_PARAMETER)
+        )
+    {
+        return Err(error);
+    }
+    clear_readonly_attribute(file)?;
+    let legacy = FILE_DISPOSITION_INFO { DeleteFile: true };
+    // SAFETY: `file` holds DELETE access and the fallback structure is initialized.
+    if unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileDispositionInfo,
+            (&legacy as *const FILE_DISPOSITION_INFO).cast(),
+            std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 pub fn handle_path(file: &File) -> io::Result<PathBuf> {

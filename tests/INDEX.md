@@ -169,6 +169,8 @@ checks only; their existence grants neither native provenance nor a new model ru
 | `compat_pseudo_ref_surface` | 1 | the pseudo-ref surface is declared, not implied | `src/command/rev_parse.rs` |
 | `compat_pull_strategy_flags_surface` | 1 | surface contract for the `pull` strategy flags | `src/command/pull.rs` |
 | `compat_worktree_docs_v2_layout` | 1 | named regression `worktree_docs_match_v2_layout` | `docs/commands/worktree.md`, `src/command/worktree.rs` |
+| `windows_file_primitives_test` | 1 | Windows file-primitive regressions: read-only replace/unlink and loose-object immutability, locked-switch HEAD/index/worktree rollback, `reset --hard` atomic no-replace rename, durable pack/bitmap publication and Windows dir fsync, `--sync-data switch --orphan`, SQLite-handle teardown during `clone --separate-git-dir`, and `maintenance start` without HOME polluting the worktree | `crates/libra-core/src/utils/{atomic_stream,atomic_write,beneath,windows_fs,storage/local}.rs`, `crates/libra-core/src/internal/{worktree_io/recovery,pack_writer,pack_bitmap,db,config/global_migration}.rs`, `src/command/{switch,clone,init,gc,repack,clean,restore,merge,maintenance}.rs` |
+
 ## Wave 2 — Code UI & local automation
 
 RC-23/RC-30 removed the `libra code` Web harness, its deterministic

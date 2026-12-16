@@ -55,6 +55,8 @@ fn run_case(name: &str, hold_external_lock: bool) {
     let stdout_path = root.join("stdout");
     let stderr_path = root.join("stderr");
     let ready_path = root.join("ready");
+    let child_temp = root.join("tmp");
+    fs::create_dir_all(&child_temp).expect("child temp directory");
     let mut command = Command::new(std::env::current_exe().expect("libtest executable"));
     command
         .args(["--exact", CHILD_TEST, "--nocapture", "--test-threads=1"])
@@ -66,6 +68,9 @@ fn run_case(name: &str, hold_external_lock: bool) {
         .env("XDG_CONFIG_HOME", root.join("home/.config"))
         .env("LIBRA_CONFIG_GLOBAL_DB", root.join("home/global.db"))
         .env("LIBRA_CONFIG_SYSTEM_DB", root.join("home/system.db"))
+        .env("TEMP", &child_temp)
+        .env("TMP", &child_temp)
+        .env("TMPDIR", &child_temp)
         .env("LIBRA_TEST", "1")
         .env("RUST_MIN_STACK", "16777216")
         .env("LANG", "C")

@@ -739,7 +739,52 @@ fn current_process_start_time() -> Option<u64> {
         .map(|(_, _, starttime)| starttime)
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
+fn windows_process_creation_time(pid: u32) -> Option<u64> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+
+    use windows_sys::Win32::{
+        Foundation::{FILETIME, HANDLE},
+        System::Threading::{GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
+    };
+
+    // SAFETY: OpenProcess returns either null or a newly owned query-only
+    // handle; OwnedHandle closes it on every return path.
+    let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if raw.is_null() {
+        return None;
+    }
+    // SAFETY: `raw` is a non-null handle just returned by OpenProcess.
+    let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
+    let mut creation = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let mut exit_time = creation;
+    let mut kernel_time = creation;
+    let mut user_time = creation;
+    // SAFETY: `handle` is live and all four FILETIME outputs are writable.
+    let queried = unsafe {
+        GetProcessTimes(
+            handle.as_raw_handle() as HANDLE,
+            &mut creation,
+            &mut exit_time,
+            &mut kernel_time,
+            &mut user_time,
+        )
+    };
+    if queried == 0 {
+        return None;
+    }
+    Some(((creation.dwHighDateTime as u64) << 32) | creation.dwLowDateTime as u64)
+}
+
+#[cfg(windows)]
+fn current_process_start_time() -> Option<u64> {
+    windows_process_creation_time(std::process::id())
+}
+
+#[cfg(all(not(target_os = "linux"), not(windows)))]
 fn current_process_start_time() -> Option<u64> {
     None
 }
@@ -785,7 +830,77 @@ pub fn inspect_process_identity(id: &ReentryProcessIdentity) -> ProcessLiveness 
             ProcessLiveness::Uncertain
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+
+        use windows_sys::Win32::{
+            Foundation::{FILETIME, HANDLE, STILL_ACTIVE},
+            System::Threading::{
+                GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+            },
+        };
+
+        const ERROR_INVALID_PARAMETER: i32 = 87;
+
+        let Some(expected_start_time) = id.start_time else {
+            return ProcessLiveness::Uncertain;
+        };
+        // SAFETY: OpenProcess returns either null or a newly owned query-only
+        // handle; OwnedHandle closes it unconditionally.
+        let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, id.pid) };
+        if raw.is_null() {
+            let error = io::Error::last_os_error();
+            return if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER) {
+                ProcessLiveness::Exited
+            } else {
+                ProcessLiveness::Uncertain
+            };
+        }
+        // SAFETY: `raw` is a non-null handle just returned by OpenProcess.
+        let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
+        let zero = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        let mut creation = zero;
+        let mut exit_time = zero;
+        let mut kernel_time = zero;
+        let mut user_time = zero;
+        // SAFETY: `handle` is live and all FILETIME outputs are writable.
+        let times_ok = unsafe {
+            GetProcessTimes(
+                handle.as_raw_handle() as HANDLE,
+                &mut creation,
+                &mut exit_time,
+                &mut kernel_time,
+                &mut user_time,
+            )
+        };
+        if times_ok == 0 {
+            return ProcessLiveness::Uncertain;
+        }
+        let mut exit_code = 0u32;
+        // SAFETY: `handle` is live and `exit_code` is writable.
+        let exit_ok =
+            unsafe { GetExitCodeProcess(handle.as_raw_handle() as HANDLE, &mut exit_code) };
+        if exit_ok == 0 {
+            return ProcessLiveness::Uncertain;
+        }
+        let exit_time_ticks =
+            ((exit_time.dwHighDateTime as u64) << 32) | exit_time.dwLowDateTime as u64;
+        if exit_code != STILL_ACTIVE as u32 || exit_time_ticks != 0 {
+            return ProcessLiveness::Exited;
+        }
+        let actual_start_time =
+            ((creation.dwHighDateTime as u64) << 32) | creation.dwLowDateTime as u64;
+        if actual_start_time != expected_start_time {
+            ProcessLiveness::PidReused
+        } else {
+            ProcessLiveness::AliveMatch
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = id;
         ProcessLiveness::Uncertain
@@ -1827,6 +1942,46 @@ mod reentry_unit_tests {
             inspect_process_identity(&mismatched),
             ProcessLiveness::PidReused
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn process_identity_detects_self_and_start_time_mismatch() {
+        let me = current_process_identity("c1".to_string());
+        assert!(
+            me.start_time.is_some(),
+            "Windows liveness must persist process creation time"
+        );
+        assert_eq!(inspect_process_identity(&me), ProcessLiveness::AliveMatch);
+
+        let mismatched = ReentryProcessIdentity {
+            pid: me.pid,
+            start_time: me.start_time.map(|time| time.wrapping_add(1)),
+            claim_id: "c2".to_string(),
+        };
+        assert_eq!(
+            inspect_process_identity(&mismatched),
+            ProcessLiveness::PidReused
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn exited_windows_process_is_not_reported_alive() {
+        let mut child = std::process::Command::new("cmd.exe")
+            .args(["/C", "exit", "0"])
+            .spawn()
+            .expect("spawn short-lived Windows process");
+        let pid = child.id();
+        let start_time =
+            windows_process_creation_time(pid).expect("capture child process creation time");
+        child.wait().expect("reap short-lived Windows process");
+        let identity = ReentryProcessIdentity {
+            pid,
+            start_time: Some(start_time),
+            claim_id: "exited".to_string(),
+        };
+        assert_eq!(inspect_process_identity(&identity), ProcessLiveness::Exited);
     }
 
     #[cfg(unix)]
