@@ -10317,6 +10317,40 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "storage-sqlite")]
+    #[tokio::test]
+    #[serial_test::serial(cwd, env)]
+    async fn clean_nested_tracked_file_classifies_as_nothing_to_commit() {
+        use clap::Parser;
+
+        let repo = tempfile::tempdir().expect("tempdir");
+        crate::utils::test::setup_with_new_libra_in(repo.path()).await;
+        let _cwd = ChangeDirGuard::new(repo.path());
+
+        std::fs::create_dir_all(repo.path().join("drawings")).expect("mkdir drawings");
+        std::fs::write(repo.path().join("drawings").join("pic.png"), b"png")
+            .expect("write nested tracked file");
+        crate::command::add::execute_safe(
+            crate::command::add::AddArgs::try_parse_from(["add", "-A"]).expect("parse add -A"),
+            &OutputConfig::default(),
+        )
+        .await
+        .expect("stage nested file");
+        execute_safe(
+            CommitArgs::try_parse_from(["commit", "--no-gpg-sign", "-m", "initial"])
+                .expect("parse commit"),
+            &OutputConfig::default(),
+        )
+        .await
+        .expect("initial commit");
+
+        let classification = classify_nothing_to_commit().expect("classify clean tree");
+        assert!(
+            matches!(classification, CommitError::NothingToCommit),
+            "tracked nested paths must not be reported as untracked: {classification:?}"
+        );
+    }
+
     #[cfg(all(feature = "storage-redb", not(feature = "storage-sqlite")))]
     #[tokio::test]
     #[serial_test::serial(cwd, env)]
@@ -12333,11 +12367,9 @@ mod tests {
             "failed to open live signing descendant {descendant} before timeout"
         );
 
-        let err = task
-            .await
-            .expect("signing subprocess task join")
-            .err()
-            .expect("stalled Windows signing subprocess must time out");
+        let Err(err) = task.await.expect("signing subprocess task join") else {
+            panic!("stalled Windows signing subprocess must time out");
+        };
         assert!(
             err.to_string().contains("timed out"),
             "expected timeout error, got: {err}"

@@ -2777,19 +2777,13 @@ fn changes_to_be_staged_split_force_with_index(
     // never run. It cannot be a tracked-lookup key, so it is simply treated
     // as untracked — which is what it is.
     for file in files {
-        let untracked = match file.to_str() {
-            Some(file_str) => !index.tracked(file_str, 0),
-            None => true,
-        };
+        let untracked = !is_index_tracked_path(index, &file);
         if untracked && !is_same_file_tracked_alias(workdir, &file, &tracked_fold) {
             visible.new.push(file);
         }
     }
     for file in ignored_files {
-        let untracked = match file.to_str() {
-            Some(file_str) => !index.tracked(file_str, 0),
-            None => true,
-        };
+        let untracked = !is_index_tracked_path(index, &file);
         if untracked && !is_same_file_tracked_alias(workdir, &file, &tracked_fold) {
             ignored.new.push(file);
         }
@@ -3325,19 +3319,26 @@ fn changes_to_be_staged_split_with_index_inner(
     // §B.6.1: an undecodable name is untracked, not a fatal error — it can
     // never be an index key, so the lookup is simply skipped.
     for file in files {
-        let untracked = file.to_str().is_none_or(|name| !index.tracked(name, 0));
+        let untracked = !is_index_tracked_path(index, &file);
         if untracked && !is_same_file_tracked_alias(workdir, &file, &tracked_fold) {
             capture_changed_stamp(&mut stamps, stamp_root, changed_budget, &file);
             visible.new.push(file);
         }
     }
     for file in ignored_files {
-        let untracked = file.to_str().is_none_or(|name| !index.tracked(name, 0));
+        let untracked = !is_index_tracked_path(index, &file);
         if untracked && !is_same_file_tracked_alias(workdir, &file, &tracked_fold) {
             ignored.new.push(file);
         }
     }
     Ok((visible, ignored))
+}
+
+/// Index entries always use `/`-separated keys, while worktree walks produce
+/// native paths. Normalize before lookup so nested tracked files on Windows are
+/// not reclassified as untracked by the legacy status scan.
+fn is_index_tracked_path(index: &Index, file: &Path) -> bool {
+    crate::utils::index_path::key_from_path(file).is_some_and(|key| index.tracked(&key, 0))
 }
 
 fn tracked_files_by_fold(tracked_files: &[PathBuf], ignore_case: bool) -> HashMap<String, PathBuf> {
@@ -3866,6 +3867,25 @@ mod test {
         assert!(ignored.contains(&PathBuf::from("ignored-dir")));
         assert!(!visible.contains(&PathBuf::from("ignored-dir/nested/file.txt")));
         assert!(!ignored.contains(&PathBuf::from("ignored-dir/nested/file.txt")));
+    }
+
+    #[test]
+    fn index_lookup_normalizes_nested_native_worktree_paths() {
+        use git_internal::internal::index::IndexEntry;
+
+        let mut index = Index::new();
+        let hash = ObjectHash::new_for_kind(git_internal::hash::get_hash_kind(), &[0u8; 20]);
+        index.add(IndexEntry::new_from_blob(
+            "drawings/pic.png".to_string(),
+            hash,
+            0,
+        ));
+        let native_path = crate::utils::index_path::native_path(Path::new("drawings/pic.png"));
+
+        assert!(
+            is_index_tracked_path(&index, &native_path),
+            "index lookups must normalize native worktree separators"
+        );
     }
 
     #[cfg(feature = "storage-sqlite")]
