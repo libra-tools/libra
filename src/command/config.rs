@@ -5641,14 +5641,14 @@ async fn handle_edit(scope: ConfigScope, _output: &OutputConfig) -> CliResult<()
     // editors that save by replacing/renaming the buffer need the handle open
     // without delete sharing to be gone first.
     let path = temp.into_temp_path();
-    let editor = if let Ok(value) = std::env::var("GIT_EDITOR")
-        && !value.trim().is_empty()
-    {
-        value
-    } else if let Ok(Some(entry)) = ScopedConfig::get(scope, "core.editor").await
+    let editor = if let Ok(Some(entry)) = ScopedConfig::get(scope, "core.editor").await
         && !entry.value.trim().is_empty()
     {
         entry.value
+    } else if let Ok(value) = std::env::var("GIT_EDITOR")
+        && !value.trim().is_empty()
+    {
+        value
     } else if let Ok(value) = std::env::var("VISUAL")
         && !value.trim().is_empty()
     {

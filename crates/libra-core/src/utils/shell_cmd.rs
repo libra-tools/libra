@@ -269,7 +269,7 @@ pub fn build_shell_command(command: &str, args: &[OsString]) -> Result<Command> 
                 ));
             }
         }
-        let mut process = Command::new("/bin/sh");
+        let mut process = Command::new("sh");
         if args.is_empty() {
             process.arg("-c").arg(command);
         } else {
@@ -323,7 +323,7 @@ pub fn build_shell_script(script: &OsStr) -> io::Result<Command> {
                 "shell script contains an interior NUL byte",
             ));
         }
-        let mut process = Command::new("/bin/sh");
+        let mut process = Command::new("sh");
         process.arg("-c").arg(script);
         Ok(process)
     }
