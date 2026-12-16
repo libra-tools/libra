@@ -4203,7 +4203,34 @@ async fn restore_target_to_file_typed(
     // across all subsequent publication operations. Under `--force`, replace
     // blocking regular files (`CSR-29`) or leading directory symlinks (`CSR-14`)
     // without touching any symlink target.
+    enum PreparedRegularPayload {
+        Lfs {
+            oid: String,
+            size: u64,
+        },
+        Blob {
+            content: Vec<u8>,
+            expected_disk_hash: ObjectHash,
+        },
+    }
+
     let pinned = prepare_worktree_ancestors_for_write(&workdir, path, force)?;
+    let prepared_regular = if matches!(target.mode, Some(TreeItemMode::Commit | TreeItemMode::Link))
+    {
+        None
+    } else {
+        let blob = load_object::<Blob>(&target.hash).map_err(|_| RestoreError::ReadObject)?;
+        if let Some((oid, size)) = lfs::parse_pointer_data(&blob.data) {
+            Some(PreparedRegularPayload::Lfs { oid, size })
+        } else {
+            let (content, expected_disk_hash) =
+                prepare_restore_content(&workdir, path, blob.data, target.hash)?;
+            Some(PreparedRegularPayload::Blob {
+                content,
+                expected_disk_hash,
+            })
+        }
+    };
     #[cfg(test)]
     run_restore_race_hook("after-ancestor-prepare", &path_abs);
 
@@ -4264,14 +4291,18 @@ async fn restore_target_to_file_typed(
         }
     }
 
-    let blob = load_object::<Blob>(&target.hash).map_err(|_| RestoreError::ReadObject)?;
+    let link_blob = if matches!(target.mode, Some(TreeItemMode::Link)) {
+        Some(load_object::<Blob>(&target.hash).map_err(|_| RestoreError::ReadObject)?)
+    } else {
+        None
+    };
 
     #[cfg(unix)]
     remove_existing_directory_for_restore_pinned(&pinned, force)?;
     #[cfg(not(unix))]
     remove_existing_directory_for_restore(&workdir, path, force)?;
 
-    if matches!(target.mode, Some(TreeItemMode::Link)) {
+    if let Some(blob) = link_blob {
         #[cfg(unix)]
         write_restore_symlink_pinned(&pinned, &blob.data)?;
         #[cfg(not(unix))]
@@ -4281,8 +4312,8 @@ async fn restore_target_to_file_typed(
 
     let executable = matches!(target.mode, Some(TreeItemMode::BlobExecutable));
 
-    match lfs::parse_pointer_data(&blob.data) {
-        Some((oid, size)) => {
+    match prepared_regular.ok_or(RestoreError::ReadObject)? {
+        PreparedRegularPayload::Lfs { oid, size } => {
             let lfs_obj_path = lfs::lfs_object_path(&oid);
             if lfs_obj_path.exists() {
                 let mut source =
@@ -4332,9 +4363,10 @@ async fn restore_target_to_file_typed(
             // LFS payloads are external to the Git blob and must be re-hashed
             // against the pointer before their worktree stat can be trusted.
         }
-        None => {
-            let (content, expected_disk_hash) =
-                prepare_restore_content(&workdir, path, blob.data, target.hash)?;
+        PreparedRegularPayload::Blob {
+            content,
+            expected_disk_hash,
+        } => {
             #[cfg(unix)]
             {
                 let mut writer = PinnedWorktreeFileWriter::create(&pinned, executable)
