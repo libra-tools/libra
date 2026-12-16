@@ -898,6 +898,9 @@ fn refuse_bare_symlink_conversion_marker(
 /// operation layer can still open (ADR-IG-03 item 2). Returns the aside path
 /// when a residue was moved.
 pub(crate) fn existing_reinit_target(args: &InitArgs) -> Option<PathBuf> {
+    if args.separate_git_dir.is_some() || args.separate_libra_dir.is_some() {
+        return None;
+    }
     let current_dir = cur_dir();
     let target_dir = resolve_init_target(&current_dir, &args.repo_directory).ok()?;
     let root_dir = storage_root(&target_dir, args.bare);
