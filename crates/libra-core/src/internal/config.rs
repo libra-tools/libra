@@ -2554,6 +2554,68 @@ pub async fn core_symlinks() -> crate::utils::error::CliResult<bool> {
     resolve_core_symlinks(raw.as_deref()).map_err(CliError::command_usage)
 }
 
+/// Like [`core_file_mode`], except unreadable outer global/system config stores
+/// are skipped while `-c` overrides and local repository config remain strict.
+pub async fn core_file_mode_tolerant_outer() -> crate::utils::error::CliResult<bool> {
+    use crate::utils::error::{CliError, StableErrorCode};
+
+    if let Some(entry) = current_cli_config_override_last("core.fileMode") {
+        if entry.is_valueless {
+            return Ok(true);
+        }
+        if let Some(value) = trim_non_empty_config_value(entry.value) {
+            return resolve_core_file_mode(Some(&value)).map_err(CliError::command_usage);
+        }
+    }
+
+    let raw = match read_cascaded_config_value_tolerant_outer(
+        LocalIdentityTarget::CurrentRepo,
+        "core.fileMode",
+    )
+    .await
+    {
+        Ok(value) => value,
+        Err(error) => {
+            return Err(
+                CliError::fatal(format!("failed to read core.fileMode: {error}"))
+                    .with_stable_code(StableErrorCode::RepoStateInvalid),
+            );
+        }
+    };
+    resolve_core_file_mode(raw.as_deref()).map_err(CliError::command_usage)
+}
+
+/// Like [`core_symlinks`], except unreadable outer global/system config stores
+/// are skipped while `-c` overrides and local repository config remain strict.
+pub async fn core_symlinks_tolerant_outer() -> crate::utils::error::CliResult<bool> {
+    use crate::utils::error::{CliError, StableErrorCode};
+
+    if let Some(entry) = current_cli_config_override_last("core.symlinks") {
+        if entry.is_valueless {
+            return Ok(true);
+        }
+        if let Some(value) = trim_non_empty_config_value(entry.value) {
+            return resolve_core_symlinks(Some(&value)).map_err(CliError::command_usage);
+        }
+    }
+
+    let raw = match read_cascaded_config_value_tolerant_outer(
+        LocalIdentityTarget::CurrentRepo,
+        "core.symlinks",
+    )
+    .await
+    {
+        Ok(value) => value,
+        Err(error) => {
+            return Err(
+                CliError::fatal(format!("failed to read core.symlinks: {error}"))
+                    .with_stable_code(StableErrorCode::RepoStateInvalid),
+            );
+        }
+    };
+    resolve_core_symlinks(raw.as_deref()).map_err(CliError::command_usage)
+}
+
 /// Pure core of [`core_symlinks`], separated for unit testing without a
 /// repository.
 pub fn resolve_core_symlinks(raw: Option<&str>) -> Result<bool, String> {

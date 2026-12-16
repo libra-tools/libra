@@ -6253,10 +6253,10 @@ async fn gather_commit_porcelain(
         .await
         .map(|c| c.to_relative())
         .map_err(|e| to_err(e.to_string()))?;
-    let file_mode = crate::internal::config::core_file_mode()
+    let file_mode = crate::internal::config::core_file_mode_tolerant_outer()
         .await
         .map_err(|error| CommitError::InvalidConfig(error.to_string()))?;
-    let symlinks_enabled = crate::internal::config::core_symlinks()
+    let symlinks_enabled = crate::internal::config::core_symlinks_tolerant_outer()
         .await
         .map_err(|error| CommitError::InvalidConfig(error.to_string()))?;
     let mut unstaged =
