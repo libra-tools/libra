@@ -126,12 +126,13 @@ fn combined_output(output: &Output) -> String {
     )
 }
 
-fn assert_no_secrets(output: &Output, secrets: &[&str], context: &str) {
+fn assert_no_secrets(output: &Output, forbidden: &[&str], context: &str) {
     let combined = combined_output(output);
-    for secret in secrets {
+    for (index, marker) in forbidden.iter().copied().enumerate() {
+        let leaked = combined.contains(marker);
         assert!(
-            !combined.contains(secret),
-            "{context}: leaked `{secret}` in combined output:\n{combined}"
+            !leaked,
+            "{context}: combined output unexpectedly contained forbidden marker #{index}"
         );
     }
 }
