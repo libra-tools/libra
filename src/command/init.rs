@@ -902,7 +902,11 @@ pub(crate) fn existing_reinit_target(args: &InitArgs) -> Option<PathBuf> {
         return None;
     }
     let current_dir = cur_dir();
+    let resolved_current_dir = resolve_template_target_path(&current_dir).ok()?;
     let target_dir = resolve_init_target(&current_dir, &args.repo_directory).ok()?;
+    if target_dir != resolved_current_dir {
+        return None;
+    }
     let root_dir = storage_root(&target_dir, args.bare);
     crate::utils::util::is_valid_storage_dir(&root_dir).then_some(target_dir)
 }
