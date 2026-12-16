@@ -3355,6 +3355,7 @@ mod tests {
         assert!(paths.is_empty());
     }
 
+    #[allow(clippy::join_absolute_paths)]
     #[test]
     fn sandbox_config_deny_read_paths_resolve_relative_and_absolute_entries() {
         let temp = tempfile::tempdir().expect("tempdir for sandbox config");
@@ -3380,6 +3381,7 @@ mod tests {
         );
     }
 
+    #[allow(clippy::join_absolute_paths)]
     #[test]
     fn sandbox_runtime_config_appends_deny_read_paths() {
         let temp = tempfile::tempdir().expect("tempdir for sandbox config");
