@@ -51,6 +51,7 @@ use crate::{
         error::{CliError, CliResult, StableErrorCode, emit_warning},
         object_ext::{BlobExt, CommitExt, TreeExt},
         output::{OutputConfig, ProgressMode, ProgressReporter, emit_json_data},
+        redact::redact_url_credentials,
         text::levenshtein,
     },
 };
@@ -280,148 +281,310 @@ impl PushArgs {
 // Structured error types
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug)]
 pub enum PushError {
-    #[error("HEAD is detached; cannot determine what to push")]
     DetachedHead,
 
-    #[error("no configured push destination")]
     NoRemoteConfigured,
 
-    #[error("remote '{name}' not found")]
     RemoteNotFound {
         name: String,
         suggestion: Option<String>,
     },
 
-    #[error(
-        "cannot push: branch '{branch}' tracks a local upstream; \
-         network commands do not operate on local upstreams (issues/480 HP-16)"
-    )]
-    LocalUpstream { branch: String },
+    LocalUpstream {
+        branch: String,
+    },
 
-    #[error("invalid refspec '{0}'")]
     InvalidRefspec(String),
 
-    #[error("{0}")]
     InvalidArguments(String),
 
-    #[error("{0}")]
     IncompatibleOptions(String),
 
-    #[error("source ref '{0}' not found")]
     SourceRefNotFound(String),
 
-    #[error("unable to delete '{name}': remote ref does not exist")]
-    DeleteRefNotFound { name: String },
+    DeleteRefNotFound {
+        name: String,
+    },
 
-    #[error("dst refspec '{0}' matches more than one remote ref")]
     AmbiguousDeleteRef(String),
 
-    #[error("pushing to local file repositories is not supported")]
     UnsupportedLocalFileRemote,
 
-    #[error("local push failed: {0}")]
     LocalPush(String),
 
-    #[error("invalid remote URL '{url}': {detail}")]
-    InvalidRemoteUrl { url: String, detail: String },
+    InvalidRemoteUrl {
+        url: String,
+        detail: String,
+    },
 
-    #[error("{0}")]
-    SshHostKeyPolicy(#[from] crate::command::fetch::SshHostKeyPolicyError),
+    SshHostKeyPolicy(crate::command::fetch::SshHostKeyPolicyError),
 
-    #[error("authentication failed for '{url}'")]
-    AuthenticationFailed { url: String },
+    AuthenticationFailed {
+        url: String,
+    },
 
-    #[error("SSH public-key authentication failed: Permission denied (publickey)")]
     SshPublicKeyAuthenticationFailed,
 
-    #[error("{0}")]
     SshConnectionFailed(crate::internal::protocol::ssh_client::SshConnectionFailed),
 
-    #[error("failed to discover references from '{url}': {detail}")]
-    DiscoveryFailed { url: String, detail: String },
+    DiscoveryFailed {
+        url: String,
+        detail: String,
+    },
 
-    #[error("network timeout during {phase} after {seconds}s")]
-    Timeout { phase: String, seconds: u64 },
+    Timeout {
+        phase: String,
+        seconds: u64,
+    },
 
-    #[error(
-        "updates were rejected for '{remote_ref}': the remote-tracking tip {tracking_oid} has \
-         not been integrated locally (remote ref updated since checkout)"
-    )]
     ForceIfIncludesRejected {
         remote_ref: String,
         tracking_oid: String,
     },
 
-    #[error("cannot push to '{remote_ref}': non-fast-forward update")]
     NonFastForward {
         local_ref: String,
         remote_ref: String,
     },
 
-    #[error("failed to push some refs to '{url}'")]
-    PartialPushRejected { url: String, count: usize },
+    PartialPushRejected {
+        url: String,
+        count: usize,
+    },
 
-    #[error(
-        "cannot push to '{remote_ref}': non-fast-forward update (stale info — the lease \
-         expects {expected}, but the remote ref is {found})"
-    )]
     StaleLease {
         remote_ref: String,
         expected: String,
         found: String,
     },
 
-    #[error("remote object format '{remote}' does not match local '{local}'")]
-    HashKindMismatch { remote: String, local: String },
+    HashKindMismatch {
+        remote: String,
+        local: String,
+    },
 
-    #[error("failed to collect objects for push: {0}")]
     ObjectCollection(String),
 
-    #[error("pack encoding failed: {0}")]
     PackEncoding(String),
 
-    #[error("remote rejected push: unpack failed")]
     RemoteUnpackFailed,
 
-    #[error("remote rejected ref update for '{refname}': {reason}")]
-    RemoteRefUpdateFailed { refname: String, reason: String },
+    RemoteRefUpdateFailed {
+        refname: String,
+        reason: String,
+    },
 
     /// A pkt-line failure whose detail starts with the shared protocol marker.
-    #[error("{detail}")]
-    Protocol { detail: String },
+    Protocol {
+        detail: String,
+    },
 
-    #[error("network error: {0}")]
     Network(String),
 
-    #[error("LFS upload failed for '{path}': {detail}")]
     LfsUploadFailed {
         path: String,
         oid: String,
         detail: String,
     },
 
-    #[error("failed to update local tracking ref: {0}")]
     TrackingRefUpdate(String),
 
-    #[error("failed to read repository state: {0}")]
     RepoState(String),
 
-    #[error("the receiving end does not support --atomic push")]
     AtomicUnsupported,
 
-    #[error("the receiving end does not support push options")]
     PushOptionsUnsupported,
 
-    #[error("the receiving end does not support signed push")]
     PushSignUnsupported,
 
-    #[error("--signed requires a configured signing key, but none was found")]
     PushSignNoKey,
 
-    #[error("failed to create push certificate signature: {0}")]
     PushSignFailed(String),
+}
+
+impl std::fmt::Display for PushError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Every dynamic field is redacted at the Display boundary so a future
+        // constructor cannot re-introduce a credential leak through stderr or JSON.
+        match self {
+            Self::DetachedHead => f.write_str("HEAD is detached; cannot determine what to push"),
+            Self::NoRemoteConfigured => f.write_str("no configured push destination"),
+            Self::RemoteNotFound { name, .. } => {
+                write!(f, "remote '{}' not found", redact_url_credentials(name))
+            }
+            Self::LocalUpstream { branch } => write!(
+                f,
+                "cannot push: branch '{}' tracks a local upstream; network commands do not operate on local upstreams (issues/480 HP-16)",
+                redact_url_credentials(branch)
+            ),
+            Self::InvalidRefspec(refspec) => {
+                write!(f, "invalid refspec '{}'", redact_url_credentials(refspec))
+            }
+            Self::InvalidArguments(message) | Self::IncompatibleOptions(message) => {
+                f.write_str(&redact_url_credentials(message))
+            }
+            Self::SourceRefNotFound(source) => {
+                write!(
+                    f,
+                    "source ref '{}' not found",
+                    redact_url_credentials(source)
+                )
+            }
+            Self::DeleteRefNotFound { name } => write!(
+                f,
+                "unable to delete '{}': remote ref does not exist",
+                redact_url_credentials(name)
+            ),
+            Self::AmbiguousDeleteRef(name) => write!(
+                f,
+                "dst refspec '{}' matches more than one remote ref",
+                redact_url_credentials(name)
+            ),
+            Self::UnsupportedLocalFileRemote => {
+                f.write_str("pushing to local file repositories is not supported")
+            }
+            Self::LocalPush(detail) => {
+                write!(f, "local push failed: {}", redact_url_credentials(detail))
+            }
+            Self::InvalidRemoteUrl { url, detail } => write!(
+                f,
+                "invalid remote URL '{}': {}",
+                redact_url_credentials(url),
+                redact_url_credentials(detail)
+            ),
+            Self::SshHostKeyPolicy(error) => {
+                f.write_str(&redact_url_credentials(&error.to_string()))
+            }
+            Self::AuthenticationFailed { url } => write!(
+                f,
+                "authentication failed for '{}'",
+                redact_url_credentials(url)
+            ),
+            Self::SshPublicKeyAuthenticationFailed => f.write_str(
+                crate::internal::protocol::ssh_client::SSH_PUBLIC_KEY_AUTHENTICATION_MESSAGE,
+            ),
+            Self::SshConnectionFailed(failure) => {
+                f.write_str(&redact_url_credentials(&failure.to_string()))
+            }
+            Self::DiscoveryFailed { url, detail } => write!(
+                f,
+                "failed to discover references from '{}': {}",
+                redact_url_credentials(url),
+                redact_url_credentials(detail)
+            ),
+            Self::Timeout { phase, seconds } => write!(
+                f,
+                "network timeout during {} after {seconds}s",
+                redact_url_credentials(phase)
+            ),
+            Self::ForceIfIncludesRejected {
+                remote_ref,
+                tracking_oid,
+            } => write!(
+                f,
+                "updates were rejected for '{}': the remote-tracking tip {} has not been integrated locally (remote ref updated since checkout)",
+                redact_url_credentials(remote_ref),
+                redact_url_credentials(tracking_oid)
+            ),
+            Self::NonFastForward { remote_ref, .. } => write!(
+                f,
+                "cannot push to '{}': non-fast-forward update",
+                redact_url_credentials(remote_ref)
+            ),
+            Self::PartialPushRejected { url, .. } => write!(
+                f,
+                "failed to push some refs to '{}'",
+                redact_url_credentials(url)
+            ),
+            Self::StaleLease {
+                remote_ref,
+                expected,
+                found,
+            } => write!(
+                f,
+                "cannot push to '{}': non-fast-forward update (stale info \u{2014} the lease expects {}, but the remote ref is {})",
+                redact_url_credentials(remote_ref),
+                redact_url_credentials(expected),
+                redact_url_credentials(found)
+            ),
+            Self::HashKindMismatch { remote, local } => write!(
+                f,
+                "remote object format '{}' does not match local '{}'",
+                redact_url_credentials(remote),
+                redact_url_credentials(local)
+            ),
+            Self::ObjectCollection(detail) => write!(
+                f,
+                "failed to collect objects for push: {}",
+                redact_url_credentials(detail)
+            ),
+            Self::PackEncoding(detail) => write!(
+                f,
+                "pack encoding failed: {}",
+                redact_url_credentials(detail)
+            ),
+            Self::RemoteUnpackFailed => f.write_str("remote rejected push: unpack failed"),
+            Self::RemoteRefUpdateFailed { refname, reason } => write!(
+                f,
+                "remote rejected ref update for '{}': {}",
+                redact_url_credentials(refname),
+                redact_url_credentials(reason)
+            ),
+            Self::Protocol { detail } => f.write_str(&redact_url_credentials(detail)),
+            Self::Network(detail) => write!(f, "network error: {}", redact_url_credentials(detail)),
+            Self::LfsUploadFailed { path, detail, .. } => write!(
+                f,
+                "LFS upload failed for '{}': {}",
+                redact_url_credentials(path),
+                redact_url_credentials(detail)
+            ),
+            Self::TrackingRefUpdate(detail) => write!(
+                f,
+                "failed to update local tracking ref: {}",
+                redact_url_credentials(detail)
+            ),
+            Self::RepoState(detail) => write!(
+                f,
+                "failed to read repository state: {}",
+                redact_url_credentials(detail)
+            ),
+            Self::AtomicUnsupported => {
+                f.write_str("the receiving end does not support --atomic push")
+            }
+            Self::PushOptionsUnsupported => {
+                f.write_str("the receiving end does not support push options")
+            }
+            Self::PushSignUnsupported => {
+                f.write_str("the receiving end does not support signed push")
+            }
+            Self::PushSignNoKey => {
+                f.write_str("--signed requires a configured signing key, but none was found")
+            }
+            Self::PushSignFailed(detail) => write!(
+                f,
+                "failed to create push certificate signature: {}",
+                redact_url_credentials(detail)
+            ),
+        }
+    }
+}
+
+impl std::error::Error for PushError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::SshHostKeyPolicy(error) => Some(error),
+            Self::SshConnectionFailed(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl From<crate::command::fetch::SshHostKeyPolicyError> for PushError {
+    fn from(error: crate::command::fetch::SshHostKeyPolicyError) -> Self {
+        Self::SshHostKeyPolicy(error)
+    }
 }
 
 impl From<PktLineError> for PushError {
@@ -433,10 +596,9 @@ impl From<PktLineError> for PushError {
 }
 
 fn map_push_discovery_error(repo_url: &str, error: GitError) -> PushError {
+    let redacted_url = redact_url_credentials(repo_url);
     match error {
-        GitError::UnAuthorized(_) => PushError::AuthenticationFailed {
-            url: repo_url.to_string(),
-        },
+        GitError::UnAuthorized(_) => PushError::AuthenticationFailed { url: redacted_url },
         GitError::IOError(error)
             if crate::internal::protocol::ssh_client::is_ssh_public_key_authentication_failed(
                 &error,
@@ -451,12 +613,16 @@ fn map_push_discovery_error(repo_url: &str, error: GitError) -> PushError {
             PushError::SshConnectionFailed(failure)
         }
         GitError::NetworkError(detail) if detail.starts_with(PKT_LINE_PROTOCOL_ERROR_PREFIX) => {
-            PushError::Protocol { detail }
+            PushError::Protocol {
+                detail: redact_url_credentials(&detail),
+            }
         }
         GitError::NetworkError(detail)
             if crate::internal::protocol::is_protocol_v2_unsupported(&detail) =>
         {
-            PushError::Protocol { detail }
+            PushError::Protocol {
+                detail: redact_url_credentials(&detail),
+            }
         }
         GitError::NetworkError(detail) => {
             let lower = detail.to_lowercase();
@@ -467,14 +633,14 @@ fn map_push_discovery_error(repo_url: &str, error: GitError) -> PushError {
                 }
             } else {
                 PushError::DiscoveryFailed {
-                    url: repo_url.to_string(),
-                    detail,
+                    url: redacted_url,
+                    detail: redact_url_credentials(&detail),
                 }
             }
         }
         other => PushError::DiscoveryFailed {
-            url: repo_url.to_string(),
-            detail: other.to_string(),
+            url: redacted_url,
+            detail: redact_url_credentials(&other.to_string()),
         },
     }
 }
@@ -526,10 +692,8 @@ impl From<PushError> for CliError {
                 .with_hint(
                     "push to a local Libra repository is supported; a local Git target is tracked as issues/480 HP-08",
                 ),
-            PushError::LocalPush(detail) => {
-                CliError::fatal(format!("local push failed: {detail}"))
-                    .with_stable_code(StableErrorCode::RepoStateInvalid)
-            }
+            PushError::LocalPush(..) => CliError::fatal(error.to_string())
+                .with_stable_code(StableErrorCode::RepoStateInvalid),
             PushError::InvalidRemoteUrl { .. } => CliError::command_usage(error.to_string())
                 .with_stable_code(StableErrorCode::CliInvalidArguments)
                 .with_hint("check the remote URL with 'libra remote get-url <name>'"),
@@ -541,7 +705,7 @@ impl From<PushError> for CliError {
             PushError::SshPublicKeyAuthenticationFailed => CliError::fatal(error.to_string())
                 .with_stable_code(StableErrorCode::AuthPermissionDenied)
                 .with_hint(crate::internal::protocol::ssh_client::SSH_PUBLIC_KEY_AUTHENTICATION_HINT),
-            PushError::SshConnectionFailed(failure) => CliError::fatal(failure.to_string())
+            PushError::SshConnectionFailed(failure) => CliError::fatal(error.to_string())
                 .with_stable_code(StableErrorCode::NetworkUnavailable)
                 .with_hint(failure.hint()),
             PushError::DiscoveryFailed { .. } => CliError::fatal(error.to_string())
@@ -944,7 +1108,7 @@ pub struct PushRefRejection {
 pub struct PushOutput {
     /// Push target remote name
     pub remote: String,
-    /// Push target URL
+    /// Credential-redacted push target URL
     pub url: String,
     /// Ref updates performed
     pub updates: Vec<PushRefUpdate>,
@@ -2167,6 +2331,10 @@ pub async fn run_push(args: PushArgs, output: &OutputConfig) -> Result<PushOutpu
             }
         }
     };
+    // Keep the real URL for transport/auth, but never copy credentials into
+    // structured output or errors derived from it.
+    let display_repository = redact_url_credentials(&repository);
+    let display_repo_url = redact_url_credentials(&repo_url);
 
     // Load `remote.<repository>.push` when no explicit refspecs or selectors
     // were provided (covers bare `libra push` as well as `libra push <remote>`).
@@ -2217,8 +2385,8 @@ pub async fn run_push(args: PushArgs, output: &OutputConfig) -> Result<PushOutpu
         }
         crate::command::fetch::RemoteClientInitError::InvalidSpec(detail) => {
             PushError::InvalidRemoteUrl {
-                url: repo_url.clone(),
-                detail,
+                url: display_repo_url.clone(),
+                detail: redact_url_credentials(&detail),
             }
         }
     })?;
@@ -2230,7 +2398,11 @@ pub async fn run_push(args: PushArgs, output: &OutputConfig) -> Result<PushOutpu
     };
     let remote_client = remote_client
         .with_network_timeouts(PUSH_CONNECT_TIMEOUT, PUSH_IDLE_TIMEOUT)
-        .map_err(|e| PushError::Network(format!("failed to configure remote transport: {e}")))?;
+        .map_err(|e| {
+            PushError::Network(redact_url_credentials(&format!(
+                "failed to configure remote transport: {e}"
+            )))
+        })?;
 
     // Determine whether a local target should run over an external receive-pack
     // subprocess (explicit `--receive-pack`/`--exec`/`remote.<name>.receivepack`,
@@ -2581,8 +2753,8 @@ pub async fn run_push(args: PushArgs, output: &OutputConfig) -> Result<PushOutpu
                 });
             }
             return Ok(PushOutput {
-                remote: repository,
-                url: repo_url,
+                remote: display_repository.clone(),
+                url: display_repo_url.clone(),
                 updates: vec![],
                 rejected,
                 objects_pushed: 0,
@@ -2605,8 +2777,8 @@ pub async fn run_push(args: PushArgs, output: &OutputConfig) -> Result<PushOutpu
         )
         .await?;
         return Ok(PushOutput {
-            remote: repository.clone(),
-            url: repo_url,
+            remote: display_repository.clone(),
+            url: display_repo_url.clone(),
             updates: vec![],
             rejected: Vec::new(),
             objects_pushed: 0,
@@ -2664,8 +2836,8 @@ pub async fn run_push(args: PushArgs, output: &OutputConfig) -> Result<PushOutpu
             child.close_without_push().await;
         }
         return Ok(PushOutput {
-            remote: repository.clone(),
-            url: repo_url,
+            remote: display_repository.clone(),
+            url: display_repo_url.clone(),
             updates: plans.iter().map(|plan| plan.update.clone()).collect(),
             rejected,
             objects_pushed: obj_count,
@@ -2778,8 +2950,8 @@ pub async fn run_push(args: PushArgs, output: &OutputConfig) -> Result<PushOutpu
     let mut lfs_files_uploaded = 0;
     if matches!(&remote_client, RemoteClient::Http(_)) && !objs.is_empty() {
         let url = Url::parse(&repo_url).map_err(|e| PushError::InvalidRemoteUrl {
-            url: repo_url.clone(),
-            detail: e.to_string(),
+            url: display_repo_url.clone(),
+            detail: redact_url_credentials(&e.to_string()),
         })?;
         let lfs_client = LFSClient::from_url(&url);
         lfs_files_uploaded =
@@ -2789,7 +2961,7 @@ pub async fn run_push(args: PushArgs, output: &OutputConfig) -> Result<PushOutpu
                 .map_err(|error| PushError::LfsUploadFailed {
                     path: error.path.unwrap_or_else(|| "(unknown)".to_string()),
                     oid: error.oid.unwrap_or_else(|| "(unknown)".to_string()),
-                    detail: error.detail,
+                    detail: redact_url_credentials(&error.detail),
                 })?;
     }
 
@@ -3045,8 +3217,8 @@ pub async fn run_push(args: PushArgs, output: &OutputConfig) -> Result<PushOutpu
     .await?;
 
     Ok(PushOutput {
-        remote: repository,
-        url: repo_url,
+        remote: display_repository,
+        url: display_repo_url,
         updates: plans.iter().map(|plan| plan.update.clone()).collect(),
         rejected,
         objects_pushed: obj_count,
@@ -4774,10 +4946,10 @@ fn classify_transport_error(phase: &str, e: std::io::Error) -> PushError {
     }
     if crate::command::fetch::is_pkt_line_io_error(&e) {
         return PushError::Protocol {
-            detail: e.to_string(),
+            detail: redact_url_credentials(&e.to_string()),
         };
     }
-    let detail = e.to_string();
+    let detail = redact_url_credentials(&e.to_string());
     let lower = detail.to_lowercase();
     if lower.contains("timed out") || lower.contains("timeout") {
         PushError::Timeout {
@@ -7060,6 +7232,48 @@ mod test {
             .to_string(),
             "LFS upload failed for 'src/big.bin': remote did not provide an upload action",
         );
+    }
+
+    #[test]
+    fn push_errors_redact_url_credentials_in_display_and_cli_conversion() {
+        let credentialed =
+            "https://alice:secret_tok@example.com/repo.git?access_token=query_secret";
+        let errors = vec![
+            PushError::InvalidRemoteUrl {
+                url: credentialed.to_string(),
+                detail: format!("could not use {credentialed}"),
+            },
+            PushError::AuthenticationFailed {
+                url: credentialed.to_string(),
+            },
+            PushError::DiscoveryFailed {
+                url: credentialed.to_string(),
+                detail: format!("request failed for {credentialed}"),
+            },
+            PushError::PartialPushRejected {
+                url: credentialed.to_string(),
+                count: 1,
+            },
+            PushError::Network(format!("request failed for {credentialed}")),
+        ];
+        for error in errors {
+            let rendered = error.to_string();
+            assert!(!rendered.contains("secret_tok"), "{rendered}");
+            assert!(!rendered.contains("query_secret"), "{rendered}");
+            assert!(rendered.contains("<REDACTED>"), "{rendered}");
+            let cli: CliError = error.into();
+            assert!(!cli.message().contains("secret_tok"), "{}", cli.message());
+            assert!(!cli.message().contains("query_secret"), "{}", cli.message());
+        }
+
+        let mapped = map_push_discovery_error(
+            credentialed,
+            GitError::NetworkError(format!("connection failed for {credentialed}")),
+        );
+        let rendered = mapped.to_string();
+        assert!(!rendered.contains("secret_tok"), "{rendered}");
+        assert!(!rendered.contains("query_secret"), "{rendered}");
+        assert!(rendered.contains("<REDACTED>"), "{rendered}");
     }
 
     #[test]

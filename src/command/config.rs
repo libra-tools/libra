@@ -2307,7 +2307,13 @@ async fn handle_set(
     let existing_entries = if assignment_selection {
         ScopedConfig::get_set_replacement_entries(scope, key).await
     } else {
-        ScopedConfig::get_all(scope, key).await
+        match ScopedConfig::get_all(scope, key).await {
+            Ok(entries) => Ok(entries),
+            // A missing global/system/worktree store has no existing values;
+            // the write below creates and initializes it. Reads stay strict.
+            Err(error) if error.starts_with("NOT_FOUND:") => Ok(Vec::new()),
+            Err(error) => Err(error),
+        }
     }
     .map_err(|e| {
         if assignment_selection
@@ -2552,7 +2558,7 @@ async fn handle_set(
         emit_set_ack("add", scope, key, should_encrypt, output)?;
     } else if replace_all && value_pattern.is_none() {
         // Git `--replace-all`: every existing value is replaced by this one.
-        ScopedConfig::replace_all(scope, key, &store_value)
+        ScopedConfig::replace_all(scope, key, &store_value, should_encrypt)
             .await
             .map_err(|e| {
                 if e.contains("core.objectformat cannot be changed") {
@@ -2914,12 +2920,12 @@ fn canonicalize_typed_value(value: &str, ty: ConfigValueType) -> CliResult<Strin
             // git --path: expand a leading `~`/`~/` to the home directory.
             // `~user` expansion is not supported (returned unchanged).
             if value == "~"
-                && let Some(home) = dirs::home_dir()
+                && let Some(home) = crate::utils::util::home_dir()
             {
                 return Ok(home.to_string_lossy().into_owned());
             }
             if let Some(rest) = value.strip_prefix("~/")
-                && let Some(home) = dirs::home_dir()
+                && let Some(home) = crate::utils::util::home_dir()
             {
                 return Ok(home.join(rest).to_string_lossy().into_owned());
             }

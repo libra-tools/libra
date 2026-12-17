@@ -778,7 +778,7 @@ fn render_init_result(result: &InitOutput, output: &OutputConfig) -> CliResult<(
 }
 
 fn display_home_relative(path: &str) -> String {
-    let Some(home) = dirs::home_dir() else {
+    let Some(home) = crate::utils::util::home_dir() else {
         return path.to_string();
     };
     let home = home.to_string_lossy().to_string();
@@ -2433,7 +2433,7 @@ async fn resolve_template_from_sources() -> Result<Option<PathBuf>, InitError> {
 
 fn expand_home(raw: &str) -> String {
     if let Some(rest) = raw.strip_prefix("~/")
-        && let Some(home) = dirs::home_dir()
+        && let Some(home) = crate::utils::util::home_dir()
     {
         return home.join(rest).to_string_lossy().into_owned();
     }
@@ -3828,7 +3828,7 @@ async fn rollback_failed_vault_init(root_dir: &Path) {
 }
 
 fn detect_system_ssh_key() -> Option<String> {
-    let home = dirs::home_dir()?;
+    let home = crate::utils::util::home_dir()?;
     let ssh_dir = home.join(".ssh");
     for name in ["id_ed25519", "id_ecdsa", "id_rsa"] {
         let path = ssh_dir.join(name);

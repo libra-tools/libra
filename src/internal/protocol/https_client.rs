@@ -10,7 +10,10 @@ use std::{
 
 use futures_util::{StreamExt, TryStreamExt};
 use git_internal::{errors::GitError, hash::HashKind};
-use reqwest::{RequestBuilder, Response, StatusCode, header::CONTENT_TYPE};
+use reqwest::{
+    RequestBuilder, Response, StatusCode,
+    header::{AUTHORIZATION, CONTENT_TYPE},
+};
 use url::Url;
 
 use super::{
@@ -99,48 +102,29 @@ impl BasicAuth {
         let mut try_cnt = 0;
         let mut prompted = false;
         loop {
-            let mut request = request_builder().await; // RequestBuilder can't be cloned
-            // Poison-tolerant: the guarded data is a plain Option swap, so a
-            // panicked writer cannot leave it inconsistent — never crash the
-            // network hot path over a poisoned mutex.
-            let interactive = AUTH
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner())
-                .deref()
-                .clone();
-            if let Some(auth) = interactive {
-                request = request.basic_auth(auth.username.clone(), Some(auth.password.clone()));
-                res = request.send().await?;
-            } else {
-                // Stored-token attach (lore.md 1.6): split the builder so the
-                // request URL is known, then attach the host-scoped token —
-                // ONLY when the scope matches and no Authorization header is
-                // already present. Builder errors propagate exactly as
-                // .send() would have surfaced them.
-                let (client, built) = request.build_split();
-                let mut built = built?;
-                if built
-                    .headers()
-                    .get(reqwest::header::AUTHORIZATION)
-                    .is_none()
-                    && let Some(scope) =
-                        crate::internal::auth::HostScope::from_request_url(built.url())
+            let request = request_builder().await; // RequestBuilder can't be cloned
+            // Build before attaching auth so an explicit Authorization header
+            // (for example a presigned bearer token) always wins.
+            let (client, built) = request.build_split();
+            let mut built = built?;
+            if built.headers().get(AUTHORIZATION).is_none() {
+                // Poison-tolerant: the guarded data is a plain Option swap, so a
+                // panicked writer cannot leave it inconsistent - never crash the
+                // network hot path over a poisoned mutex.
+                let interactive = AUTH
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .clone();
+                if let Some(auth) = interactive {
+                    insert_basic_auth_header(&mut built, &auth.username, &auth.password);
+                } else if let Some(scope) =
+                    crate::internal::auth::HostScope::from_request_url(built.url())
                 {
+                    // Stored-token attach (lore.md 1.6): host-scoped and only
+                    // when no Authorization header is already present.
                     match crate::internal::auth::lookup(&scope).await {
                         crate::internal::auth::Lookup::Valid { username, token } => {
-                            use base64::Engine;
-                            let value = format!(
-                                "Basic {}",
-                                base64::engine::general_purpose::STANDARD
-                                    .encode(format!("{username}:{token}"))
-                            );
-                            if let Ok(header) = reqwest::header::HeaderValue::from_str(&value) {
-                                let mut header = header;
-                                header.set_sensitive(true);
-                                built
-                                    .headers_mut()
-                                    .insert(reqwest::header::AUTHORIZATION, header);
-                            }
+                            insert_basic_auth_header(&mut built, &username, &token);
                         }
                         crate::internal::auth::Lookup::Expired { .. } => {
                             emit_warning(format!(
@@ -160,11 +144,11 @@ impl BasicAuth {
                         crate::internal::auth::Lookup::Miss => {}
                     }
                 }
-                res = client.execute(built).await?;
             }
+            res = client.execute(built).await?;
             if res.status() == StatusCode::FORBIDDEN {
                 // 403: no access, no need to retry. The caller receives the
-                // response and decides how to handle it — some callers (e.g.
+                // response and decides how to handle it - some callers (e.g.
                 // LFS Chunks API) expect 403 as a normal "not supported" signal,
                 // so do not print an alarming message here.
                 tracing::warn!("HTTP 403 Forbidden from server; caller will decide how to handle");
@@ -179,7 +163,7 @@ impl BasicAuth {
             }
             // 401 auto-guidance (lore.md 2.7): a non-TTY caller must never
             // hit the interactive prompt (it would consume piped protocol
-            // data) — fail fast with the auth-login hint instead.
+            // data) - fail fast with the auth-login hint instead.
             if !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
                 let scope = crate::internal::auth::HostScope::from_request_url(res.url());
                 let hint = scope
@@ -208,7 +192,7 @@ impl BasicAuth {
             try_cnt += 1;
         }
         // Persist-on-success offer (lore.md 2.7): after a PROMPTED attempt
-        // genuinely succeeds (2xx — a 403 may be rate-limiting with WRONG
+        // genuinely succeeds (2xx - a 403 may be rate-limiting with WRONG
         // credentials, never an identity proof), offer ONCE per scope per
         // process to store the credential through the auth machinery.
         // Consent-based: default No; `auth.saveOnPrompt` = ask|always|never.
@@ -216,6 +200,43 @@ impl BasicAuth {
             maybe_offer_persist(res.url()).await;
         }
         Ok(res)
+    }
+}
+
+fn insert_basic_auth_header(request: &mut reqwest::Request, username: &str, password: &str) {
+    use base64::Engine;
+
+    let value = format!(
+        "Basic {}",
+        base64::engine::general_purpose::STANDARD.encode(format!("{username}:{password}"))
+    );
+    if let Ok(mut header) = reqwest::header::HeaderValue::from_str(&value) {
+        header.set_sensitive(true);
+        request.headers_mut().insert(AUTHORIZATION, header);
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct BasicAuthTestGuard {
+    previous: Option<BasicAuth>,
+}
+
+#[cfg(test)]
+impl BasicAuthTestGuard {
+    pub(crate) fn install(auth: BasicAuth) -> Self {
+        let previous = AUTH
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .replace(auth);
+        Self { previous }
+    }
+}
+
+#[cfg(test)]
+impl Drop for BasicAuthTestGuard {
+    fn drop(&mut self) {
+        let mut slot = AUTH.lock().unwrap_or_else(|poison| poison.into_inner());
+        *slot = self.previous.clone();
     }
 }
 
@@ -862,6 +883,16 @@ pub(crate) use libra_core::utils::http_policy::no_downgrade_redirect_policy;
 /// unification with other crates re-enables `system-proxy`. Without this
 /// guard, macOS system proxies (e.g. Clash/mihomo on `127.0.0.1:7897`)
 /// intercept mock-server tests and return `502 Bad Gateway`.
+/// Compare two HTTP(S) origins using scheme, normalized host, and effective port.
+pub(crate) fn same_origin(left: &Url, right: &Url) -> bool {
+    let (Some(left_host), Some(right_host)) = (left.host(), right.host()) else {
+        return false;
+    };
+    left.scheme().eq_ignore_ascii_case(right.scheme())
+        && left_host == right_host
+        && left.port_or_known_default() == right.port_or_known_default()
+}
+
 pub(crate) fn url_is_loopback(url: &Url) -> bool {
     match url.host() {
         Some(url::Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
@@ -1585,6 +1616,120 @@ mod tests {
         assert_eq!(
             preferred_protocol_version(ServiceType::ReceivePack).await,
             ProtocolVersion::V0
+        );
+    }
+    #[test]
+    fn same_origin_matches_scheme_host_and_effective_port() {
+        let base = Url::parse("http://127.0.0.1:80/repo").expect("base URL");
+        assert!(same_origin(
+            &base,
+            &Url::parse("http://127.0.0.1/other").expect("same-origin URL")
+        ));
+        assert!(!same_origin(
+            &base,
+            &Url::parse("http://127.0.0.1:81/other").expect("different port URL")
+        ));
+        assert!(!same_origin(
+            &base,
+            &Url::parse("https://127.0.0.1/other").expect("different scheme URL")
+        ));
+        assert!(!same_origin(
+            &base,
+            &Url::parse("http://localhost/other").expect("different host URL")
+        ));
+
+        let v6 = Url::parse("http://[::1]:8080/a").expect("IPv6 URL");
+        assert!(same_origin(
+            &v6,
+            &Url::parse("http://[0:0:0:0:0:0:0:1]:8080/b").expect("canonical IPv6 URL")
+        ));
+        assert!(!same_origin(
+            &v6,
+            &Url::parse("http://[::1]:8081/b").expect("different IPv6 port URL")
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial(auth)]
+    async fn basic_auth_send_preserves_explicit_authorization_header() {
+        use std::sync::Mutex;
+
+        use axum::{Router, http::StatusCode, routing::get};
+        use base64::Engine as _;
+
+        let seen = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+        let seen_route = Arc::clone(&seen);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind basic-auth mock");
+        let addr = listener.local_addr().expect("basic-auth mock addr");
+        let app = Router::new().route(
+            "/",
+            get(move |headers: HeaderMap| {
+                let seen = Arc::clone(&seen_route);
+                async move {
+                    let auth = headers
+                        .get(AUTHORIZATION)
+                        .and_then(|value| value.to_str().ok())
+                        .map(str::to_owned);
+                    seen.lock().expect("auth recorder lock").push(auth);
+                    StatusCode::OK
+                }
+            }),
+        );
+        tokio::spawn(async move {
+            axum::serve(listener, app)
+                .await
+                .expect("serve basic-auth mock");
+        });
+
+        let _auth = BasicAuthTestGuard::install(BasicAuth {
+            username: "git-user".to_string(),
+            password: "git-secret".to_string(),
+        });
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("reqwest client");
+        let url = format!("http://{addr}/");
+
+        let explicit = BasicAuth::send(|| {
+            let client = client.clone();
+            let url = url.clone();
+            async move {
+                client
+                    .get(url)
+                    .header(AUTHORIZATION, "Bearer presigned-tok")
+            }
+        })
+        .await
+        .expect("explicit-auth request");
+        assert!(explicit.status().is_success());
+
+        let interactive = BasicAuth::send(|| {
+            let client = client.clone();
+            let url = url.clone();
+            async move { client.get(url) }
+        })
+        .await
+        .expect("interactive-auth request");
+        assert!(interactive.status().is_success());
+
+        let seen = seen.lock().expect("auth recorder lock");
+        assert_eq!(seen.len(), 2);
+        assert_eq!(
+            seen[0].as_deref(),
+            Some("Bearer presigned-tok"),
+            "an explicit Authorization header must never be overwritten"
+        );
+        let expected = format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode("git-user:git-secret")
+        );
+        assert_eq!(
+            seen[1].as_deref(),
+            Some(expected.as_str()),
+            "interactive BasicAuth still applies when no Authorization header is set"
         );
     }
 }

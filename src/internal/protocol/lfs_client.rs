@@ -3,6 +3,7 @@
 use std::{collections::HashSet, path::Path};
 
 use anyhow::{Context as _, anyhow};
+use bytes::Bytes;
 use futures_util::StreamExt;
 use git_internal::internal::{object::types::ObjectType, pack::entry::Entry};
 use reqwest::{Client, StatusCode};
@@ -21,11 +22,11 @@ use crate::{
         protocol::{ProtocolClient, https_client::BasicAuth},
     },
     lfs_structs::{
-        Action, BatchRequest, ChunkDownloadObject, FetchchunkResponse, LockList, LockListQuery,
-        LockRequest, ObjectError, Operation, Ref, RequestObject, ResponseObject, UnlockRequest,
-        VerifiableLockList, VerifiableLockRequest,
+        Action, BatchRequest, ChunkDownloadObject, FetchchunkResponse, Link, LockList,
+        LockListQuery, LockRequest, ObjectError, Operation, Ref, RequestObject, ResponseObject,
+        UnlockRequest, VerifiableLockList, VerifiableLockRequest,
     },
-    utils::{lfs, util},
+    utils::{lfs, redact::redact_url_credentials, util},
 };
 
 /// Failure surface for the LFS push pipeline.
@@ -52,7 +53,22 @@ impl std::fmt::Display for LfsPushError {
         if let Some(oid) = &self.oid {
             write!(f, " (oid {oid})")?;
         }
-        write!(f, ": {}", self.detail)
+        write!(f, ": {}", redact_url_credentials(&self.detail))
+    }
+}
+
+/// Sanitized transport failure for LFS lock endpoints.
+#[derive(Debug, thiserror::Error)]
+#[error("{message}")]
+pub struct LfsRequestError {
+    message: String,
+}
+
+impl LfsRequestError {
+    fn from_reqwest(error: &reqwest::Error) -> Self {
+        Self {
+            message: redact_url_credentials(&error.to_string()),
+        }
     }
 }
 
@@ -213,6 +229,39 @@ impl LFSClient {
         })
     }
 
+    /// Only attach Git/LFS-server credentials when the action URL is
+    /// same-origin and does not already carry its own Authorization header.
+    fn use_basic_auth_for_link(&self, link: &Link) -> bool {
+        if link
+            .header
+            .keys()
+            .any(|name| name.eq_ignore_ascii_case("authorization"))
+        {
+            return false;
+        }
+        Url::parse(&link.href)
+            .is_ok_and(|target| super::https_client::same_origin(&self.lfs_url, &target))
+    }
+
+    /// Send an object-action request. Third-party presigned URLs and links
+    /// with an explicit Authorization header bypass BasicAuth entirely so
+    /// Git credentials are neither attached nor allowed to overwrite them.
+    async fn send_link_request<F, Fut>(
+        &self,
+        link: &Link,
+        request_builder: F,
+    ) -> Result<reqwest::Response, reqwest::Error>
+    where
+        F: Fn() -> Fut,
+        Fut: std::future::Future<Output = reqwest::RequestBuilder>,
+    {
+        if self.use_basic_auth_for_link(link) {
+            BasicAuth::send(request_builder).await
+        } else {
+            request_builder().await.send().await
+        }
+    }
+
     /// push LFS objects to remote server
     pub async fn push_objects<'a, I>(&self, objs: I) -> Result<usize, LfsPushError>
     where
@@ -276,7 +325,10 @@ impl LFSClient {
                 .map_err(|e| LfsPushError {
                     path: None,
                     oid: None,
-                    detail: format!("LFS verify locks request failed: {e}"),
+                    detail: format!(
+                        "LFS verify locks request failed: {}",
+                        redact_url_credentials(&e.to_string())
+                    ),
                 })?;
 
             if code == StatusCode::FORBIDDEN {
@@ -352,7 +404,10 @@ impl LFSClient {
         .map_err(|e| LfsPushError {
             path: None,
             oid: None,
-            detail: format!("failed to request LFS batch upload: {e}"),
+            detail: format!(
+                "failed to request LFS batch upload: {}",
+                redact_url_credentials(&e.to_string())
+            ),
         })?;
 
         let resp = response
@@ -361,11 +416,19 @@ impl LFSClient {
             .map_err(|e| LfsPushError {
                 path: None,
                 oid: None,
-                detail: format!("failed to decode LFS batch upload response: {e}"),
+                detail: format!(
+                    "failed to decode LFS batch upload response: {}",
+                    redact_url_credentials(&e.to_string())
+                ),
             })?;
         tracing::debug!(
-            "LFS push response:\n {:#?}",
-            serde_json::to_value(&resp).unwrap_or_default()
+            objects = resp.objects.len(),
+            errors = resp
+                .objects
+                .iter()
+                .filter(|object| object.error.is_some())
+                .count(),
+            "LFS push response"
         );
 
         // TODO: parallel upload
@@ -410,7 +473,10 @@ impl LFSClient {
         .map_err(|e| LfsPushError {
             path: Some(file.display().to_string()),
             oid: Some(oid.to_string()),
-            detail: format!("failed to request LFS batch upload: {e}"),
+            detail: format!(
+                "failed to request LFS batch upload: {}",
+                redact_url_credentials(&e.to_string())
+            ),
         })?;
 
         let resp = response
@@ -419,11 +485,19 @@ impl LFSClient {
             .map_err(|e| LfsPushError {
                 path: Some(file.display().to_string()),
                 oid: Some(oid.to_string()),
-                detail: format!("failed to decode LFS batch upload response: {e}"),
+                detail: format!(
+                    "failed to decode LFS batch upload response: {}",
+                    redact_url_credentials(&e.to_string())
+                ),
             })?;
         tracing::debug!(
-            "LFS push response:\n {:#?}",
-            serde_json::to_value(&resp).unwrap_or_default()
+            objects = resp.objects.len(),
+            errors = resp
+                .objects
+                .iter()
+                .filter(|object| object.error.is_some())
+                .count(),
+            "LFS push response"
         );
         if resp.objects.len() != 1 {
             return Err(LfsPushError {
@@ -435,14 +509,13 @@ impl LFSClient {
                 ),
             });
         }
-        // INVARIANT: `resp.objects.len() != 1` was checked above and rejected
-        // before reaching this branch, so `into_iter().next()` always yields
-        // exactly one ResponseObject.
-        let obj = resp
-            .objects
-            .into_iter()
-            .next()
-            .expect("LFS batch response had exactly one object (checked above)");
+        let Some(obj) = resp.objects.into_iter().next() else {
+            return Err(LfsPushError {
+                path: Some(file.display().to_string()),
+                oid: Some(oid.to_string()),
+                detail: "LFS batch upload returned no objects".to_string(),
+            });
+        };
         let uploaded = self.upload_object(obj, file).await?;
         println!("LFS objects push completed.");
         Ok(uploaded)
@@ -459,7 +532,11 @@ impl LFSClient {
             return Err(LfsPushError {
                 path: Some(file.display().to_string()),
                 oid: Some(oid),
-                detail: format!("remote reported error {}: {}", err.code, err.message),
+                detail: format!(
+                    "remote reported error {}: {}",
+                    err.code,
+                    redact_url_credentials(&err.message)
+                ),
             });
         }
 
@@ -487,19 +564,24 @@ impl LFSClient {
                 })?
                 .len();
 
-            let resp = BasicAuth::send(|| async {
+            let build_request = || async {
                 let mut request = self.client.put(&link.href);
                 for (k, v) in &link.header {
                     request = request.header(k, v);
                 }
 
-                // INVARIANT: metadata was validated before entering the retry loop.
-                // A subsequent failure here indicates the file disappeared mid-upload
-                // (TOCTOU race with another process); panicking is the only recovery
-                // because BasicAuth::send's closure return type is reqwest::RequestBuilder.
-                let content = tokio::fs::File::open(file)
-                    .await
-                    .expect("LFS upload file disappeared between metadata check and File::open");
+                // The retry closure must return a RequestBuilder, so a TOCTOU
+                // file-open failure is surfaced through a one-item error body
+                // instead of panicking or silently sending an empty upload.
+                let content = match tokio::fs::File::open(file).await {
+                    Ok(content) => content,
+                    Err(error) => {
+                        let failed = futures_util::stream::once(async move {
+                            Err::<Bytes, std::io::Error>(error)
+                        });
+                        return request.body(reqwest::Body::wrap_stream(failed));
+                    }
+                };
                 let progress_bar = util::default_progress_bar(content_len);
 
                 let stream = tokio_util::io::ReaderStream::new(content);
@@ -510,24 +592,35 @@ impl LFSClient {
                     chunk
                 });
                 request.body(reqwest::Body::wrap_stream(progress_stream))
-            })
-            .await
-            .map_err(|e| LfsPushError {
-                path: Some(file.display().to_string()),
-                oid: Some(object.oid.clone()),
-                detail: format!("failed to send LFS upload request: {e}"),
-            })?;
+            };
+            let resp = self
+                .send_link_request(link, build_request)
+                .await
+                .map_err(|e| LfsPushError {
+                    path: Some(file.display().to_string()),
+                    oid: Some(object.oid.clone()),
+                    detail: format!(
+                        "failed to send LFS upload request: {}",
+                        redact_url_credentials(&e.to_string())
+                    ),
+                })?;
 
             if !resp.status().is_success() {
                 let status = resp.status();
                 let message = resp
                     .text()
                     .await
-                    .unwrap_or_else(|_| "<unavailable>".to_string());
+                    .map(|text| redact_url_credentials(&text))
+                    .unwrap_or_else(|e| {
+                        format!("<unavailable: {}>", redact_url_credentials(&e.to_string()))
+                    });
                 return Err(LfsPushError {
                     path: Some(file.display().to_string()),
                     oid: Some(object.oid.clone()),
-                    detail: format!("upload request failed with status {status}: {message}"),
+                    detail: format!(
+                        "upload request failed with status {status}: {}",
+                        redact_url_credentials(&message)
+                    ),
                 });
             }
             println!("Uploaded.");
@@ -592,20 +685,23 @@ impl LFSClient {
                 .json(&batch_request)
                 .headers(lfs::LFS_HEADERS.clone())
         })
-        .await?;
+        .await
+        .map_err(|e| anyhow!("{}", redact_url_credentials(&e.to_string())))?;
 
-        let text = response.text().await?;
-        // Pre-fix this debug! macro called `serde_json::from_str::<Value>(&text)?`
-        // inline so the response was parsed twice (once for the pretty
-        // debug snapshot, once for the typed `LfsBatchResponse` two
-        // lines below). Worse, `?` inside a `debug!` macro is NOT
-        // gated by log-level — the closure is always evaluated, so a
-        // non-JSON body would fail the entire download with a "expected
-        // value" serde error even when `RUST_LOG` was at info or above.
-        // Log the raw text instead; the typed parse below is the real
-        // source of truth and surfaces its own error.
-        tracing::debug!("LFS download response: {}", text);
+        let text = response
+            .text()
+            .await
+            .map_err(|e| anyhow!("{}", redact_url_credentials(&e.to_string())))?;
         let resp = serde_json::from_str::<LfsBatchResponse>(&text)?;
+        tracing::debug!(
+            objects = resp.objects.len(),
+            errors = resp
+                .objects
+                .iter()
+                .filter(|object| object.error.is_some())
+                .count(),
+            "LFS download response"
+        );
         let obj = resp.objects.first().ok_or_else(|| {
             anyhow!(
                 "LFS batch download response contained no objects for oid {oid}; \
@@ -632,18 +728,18 @@ impl LFSClient {
             }
             eprintln!(
                 "fatal: LFS download failed (BatchRequest). Code: {}, Message: {}",
-                err.code, err.message
+                err.code,
+                redact_url_credentials(&err.message)
             );
             return Err(anyhow!("LFS download failed."));
         }
 
-        // INVARIANT: actions.is_none() already returned above, so as_ref().unwrap()
-        // here is safe. The Download action, however, can legitimately be absent
-        // (e.g. server only returns Upload), so handle that case explicitly.
+        // The Download action can legitimately be absent (e.g. server only
+        // returns Upload), so handle that case explicitly.
         let actions = obj
             .actions
             .as_ref()
-            .expect("actions.is_none() checked above");
+            .ok_or_else(|| anyhow!("LFS batch download response missing actions for oid {oid}"))?;
         let link = actions.get(&Action::Download).ok_or_else(|| {
             anyhow!("LFS batch download response missing 'download' action for oid {oid}")
         })?;
@@ -668,18 +764,19 @@ impl LFSClient {
         // Chunk API — infer that all chunks share the same size, falling back to the
         // total object size when the server reports a single-chunk download.
         let chunk_size: i64;
-        let links = match self.fetch_chunks(&link.href).await {
-            Ok(chunks) if !chunks.is_empty() => {
-                is_chunked = true;
-                // INVARIANT: matched the `!chunks.is_empty()` guard above.
-                chunk_size = chunks
-                    .first()
-                    .expect("LFS chunk list was non-empty (checked above)")
-                    .size;
-                tracing::info!("LFS Chunk API supported.");
-                chunks.into_iter().map(|c| c.link).collect()
+        let links = match self.fetch_chunks(link).await {
+            Ok(chunks) => {
+                if let Some(first) = chunks.first() {
+                    is_chunked = true;
+                    chunk_size = first.size;
+                    tracing::info!("LFS Chunk API supported.");
+                    chunks.into_iter().map(|c| c.link).collect()
+                } else {
+                    chunk_size = size as i64;
+                    vec![link.clone()]
+                }
             }
-            _ => {
+            Err(()) => {
                 chunk_size = size as i64;
                 vec![link.clone()]
             }
@@ -731,20 +828,25 @@ impl LFSClient {
                 println!("- part: {got_parts}/{parts}");
             }
 
-            let response = BasicAuth::send(|| async {
+            let build_request = || async {
                 let mut request = self.client.get(&link.href);
                 for (k, v) in &link.header {
                     request = request.header(k, v);
                 }
                 request
-            })
-            .await?;
-            if !response.status().is_success() {
-                eprintln!(
-                    "fatal: LFS download failed. Status: {}, Message: {}",
-                    response.status(),
-                    response.text().await?
-                );
+            };
+            let response = self
+                .send_link_request(link, build_request)
+                .await
+                .map_err(|e| anyhow!("{}", redact_url_credentials(&e.to_string())))?;
+            let status = response.status();
+            if !status.is_success() {
+                let message = response
+                    .text()
+                    .await
+                    .map(|body| redact_url_credentials(&body))
+                    .map_err(|e| anyhow!("{}", redact_url_credentials(&e.to_string())))?;
+                eprintln!("fatal: LFS download failed. Status: {status}, Message: {message}");
                 return Err(anyhow!("LFS download failed."));
             }
 
@@ -758,7 +860,8 @@ impl LFSClient {
             let mut stream = response.bytes_stream();
             while let Some(chunk) = stream.next().await {
                 // TODO: progress bar TODO: multi-thread or async
-                let chunk = chunk?;
+                let chunk =
+                    chunk.map_err(|e| anyhow!("{}", redact_url_credentials(&e.to_string())))?;
                 file.write_all(&chunk).await?;
                 checksum.update(&chunk);
 
@@ -808,8 +911,8 @@ impl LFSClient {
     /// non-success status, or undecodable JSON body. The caller already treats this
     /// as a fallback to the non-chunked download path, so we just log and bail
     /// instead of panicking.
-    async fn fetch_chunks(&self, obj_link: &str) -> Result<Vec<ChunkDownloadObject>, ()> {
-        let mut url = match Url::parse(obj_link) {
+    async fn fetch_chunks(&self, link: &Link) -> Result<Vec<ChunkDownloadObject>, ()> {
+        let mut url = match Url::parse(&link.href) {
             Ok(u) => u,
             Err(err) => {
                 tracing::warn!(
@@ -822,11 +925,18 @@ impl LFSClient {
         let path = url.path().trim_end_matches('/');
         url.set_path(&(path.to_owned() + "/chunks")); // reserve query params (for GitHub link)
 
-        let resp = match BasicAuth::send(|| async { self.client.get(url.clone()) }).await {
+        let build_request = || async {
+            let mut request = self.client.get(url.clone());
+            for (k, v) in &link.header {
+                request = request.header(k, v);
+            }
+            request
+        };
+        let resp = match self.send_link_request(link, build_request).await {
             Ok(resp) => resp,
             Err(err) => {
                 tracing::warn!(
-                    error = %err,
+                    error = %redact_url_credentials(&err.to_string()),
                     "LFS chunks request failed, falling back to non-chunked download"
                 );
                 return Err(());
@@ -838,11 +948,16 @@ impl LFSClient {
             tracing::info!("Remote LFS Server not support Chunks API, or forbidden.");
             return Err(());
         } else if !code.is_success() {
-            let body = resp.text().await.unwrap_or_default();
+            let body = resp.text().await.unwrap_or_else(|err| {
+                format!(
+                    "<unavailable: {}>",
+                    redact_url_credentials(&err.to_string())
+                )
+            });
             tracing::debug!(
                 "fatal: LFS get chunk hrefs failed. Status: {}, Message: {}",
                 code,
-                body
+                redact_url_credentials(&body)
             );
             return Err(());
         }
@@ -850,7 +965,7 @@ impl LFSClient {
             Ok(res) => res,
             Err(err) => {
                 tracing::warn!(
-                    error = %err,
+                    error = %redact_url_credentials(&err.to_string()),
                     "failed to decode LFS chunks response, falling back to non-chunked download"
                 );
                 return Err(());
@@ -865,13 +980,12 @@ impl LFSClient {
 // LFS locks API
 impl LFSClient {
     pub async fn get_locks(&self, query: LockListQuery) -> Result<LockList, LockListError> {
-        // INVARIANT: `self.lfs_url` was parsed by `Url::parse` during client
-        // construction; joining a static relative URL onto a valid base URL
-        // cannot fail.
-        let url = self
-            .lfs_url
-            .join("locks")
-            .expect("'locks' is a valid relative URL");
+        let url = self.lfs_url.join("locks").map_err(|err| {
+            LockListError::Request(format!(
+                "failed to build LFS locks URL: {}",
+                redact_url_credentials(&err.to_string())
+            ))
+        })?;
         let query = [
             ("id", query.id),
             ("path", query.path),
@@ -881,32 +995,37 @@ impl LFSClient {
         ];
         let response = BasicAuth::send(|| async { self.client.get(url.clone()).query(&query) })
             .await
-            .map_err(|err| LockListError::Request(err.to_string()))?;
+            .map_err(|err| LockListError::Request(redact_url_credentials(&err.to_string())))?;
         if !response.status().is_success() {
             let status = response.status();
             let message = response
                 .text()
                 .await
-                .unwrap_or_else(|err| format!("failed to read response body: {err}"));
+                .map(|text| redact_url_credentials(&text))
+                .unwrap_or_else(|err| {
+                    format!(
+                        "failed to read response body: {}",
+                        redact_url_credentials(&err.to_string())
+                    )
+                });
             return Err(LockListError::Http { status, message });
         }
 
         response
             .json::<LockList>()
             .await
-            .map_err(|err| LockListError::Decode(err.to_string()))
+            .map_err(|err| LockListError::Decode(redact_url_credentials(&err.to_string())))
     }
 
     /// lock an LFS file
     /// - `refspec` is must in Mega Server, but optional in Git Doc
-    pub async fn lock(&self, path: String, refspec: String) -> Result<StatusCode, reqwest::Error> {
-        // INVARIANT: `self.lfs_url` was parsed by `Url::parse` during client
-        // construction; joining a static relative URL onto a valid base URL
-        // cannot fail.
-        let url = self
-            .lfs_url
-            .join("locks")
-            .expect("'locks' is a valid relative URL");
+    pub async fn lock(&self, path: String, refspec: String) -> Result<StatusCode, LfsRequestError> {
+        let url = self.lfs_url.join("locks").map_err(|err| LfsRequestError {
+            message: format!(
+                "failed to build LFS lock URL: {}",
+                redact_url_credentials(&err.to_string())
+            ),
+        })?;
         let resp = BasicAuth::send(|| async {
             self.client.post(url.clone()).json(&LockRequest {
                 path: path.clone(),
@@ -915,10 +1034,20 @@ impl LFSClient {
                 },
             })
         })
-        .await?;
+        .await
+        .map_err(|err| LfsRequestError::from_reqwest(&err))?;
         let code = resp.status();
         if !resp.status().is_success() && code != StatusCode::FORBIDDEN {
-            let body = resp.text().await.unwrap_or_default();
+            let body = resp
+                .text()
+                .await
+                .map(|text| redact_url_credentials(&text))
+                .unwrap_or_else(|err| {
+                    format!(
+                        "<unavailable: {}>",
+                        redact_url_credentials(&err.to_string())
+                    )
+                });
             tracing::warn!(status = %code, body = %body, "LFS lock failed");
         }
         Ok(code)
@@ -929,16 +1058,16 @@ impl LFSClient {
         id: String,
         refspec: String,
         force: bool,
-    ) -> Result<StatusCode, reqwest::Error> {
-        // INVARIANT: `id` comes from a prior `get_locks` response or
-        // user-supplied `--id` argument and is treated as a single path
-        // segment; if it contains URL-special characters, `Url::join`
-        // percent-encodes them via the relative-URL parser. The .expect()
-        // names the dynamic-id contract.
+    ) -> Result<StatusCode, LfsRequestError> {
         let url = self
             .lfs_url
             .join(&format!("locks/{id}/unlock"))
-            .expect("LFS lock id failed to compose a valid relative URL segment");
+            .map_err(|err| LfsRequestError {
+                message: format!(
+                    "failed to build LFS unlock URL: {}",
+                    redact_url_credentials(&err.to_string())
+                ),
+            })?;
         let resp = BasicAuth::send(|| async {
             self.client.post(url.clone()).json(&UnlockRequest {
                 force: Some(force),
@@ -947,10 +1076,20 @@ impl LFSClient {
                 },
             })
         })
-        .await?;
+        .await
+        .map_err(|err| LfsRequestError::from_reqwest(&err))?;
         let code = resp.status();
         if !resp.status().is_success() && code != StatusCode::FORBIDDEN {
-            let body = resp.text().await.unwrap_or_default();
+            let body = resp
+                .text()
+                .await
+                .map(|text| redact_url_credentials(&text))
+                .unwrap_or_else(|err| {
+                    format!(
+                        "<unavailable: {}>",
+                        redact_url_credentials(&err.to_string())
+                    )
+                });
             tracing::warn!(status = %code, body = %body, "LFS unlock failed");
         }
         Ok(code)
@@ -960,32 +1099,41 @@ impl LFSClient {
     pub async fn verify_locks(
         &self,
         query: VerifiableLockRequest,
-    ) -> Result<(StatusCode, VerifiableLockList), reqwest::Error> {
-        // INVARIANT: `self.lfs_url` was parsed by `Url::parse` during client
-        // construction; joining a static relative URL onto a valid base URL
-        // cannot fail.
+    ) -> Result<(StatusCode, VerifiableLockList), LfsRequestError> {
         let url = self
             .lfs_url
             .join("locks/verify")
-            .expect("'locks/verify' is a valid relative URL");
-        let resp = BasicAuth::send(|| async { self.client.post(url.clone()).json(&query) }).await?;
+            .map_err(|err| LfsRequestError {
+                message: format!(
+                    "failed to build LFS verify-locks URL: {}",
+                    redact_url_credentials(&err.to_string())
+                ),
+            })?;
+        let resp = BasicAuth::send(|| async { self.client.post(url.clone()).json(&query) })
+            .await
+            .map_err(|err| LfsRequestError::from_reqwest(&err))?;
         let code = resp.status();
-        // Only a 2xx response carries a lock list. Any non-success status —
+        // Only a 2xx response carries a lock list. Any non-success status -
         // 404 (server implements no locking endpoints; by default this must
-        // NOT halt pushes), 403 (no push access), 5xx — is returned WITHOUT
+        // NOT halt pushes), 403 (no push access), 5xx - is returned WITHOUT
         // decoding the body: a 404's body is typically empty or a plain
         // error object, so `resp.json::<VerifiableLockList>()` would fail and
-        // (pre-fix) turn a benign no-locking-API 404 into a hard error,
-        // bypassing the caller's explicit 404/403 handling. A genuinely
-        // unexpected non-2xx (not 404/403) still prints a fatal note; the
+        // turn a benign no-locking-API 404 into a hard error. A genuinely
+        // unexpected non-2xx (not 404/403) still prints a sanitized note; the
         // caller decides whether an empty list on that status is acceptable.
         if !code.is_success() {
             if code != StatusCode::NOT_FOUND && code != StatusCode::FORBIDDEN {
-                eprintln!(
-                    "fatal: LFS verify locks failed. Status: {}, Message: {}",
-                    code,
-                    resp.text().await.unwrap_or_default()
-                );
+                let message = resp
+                    .text()
+                    .await
+                    .map(|text| redact_url_credentials(&text))
+                    .unwrap_or_else(|err| {
+                        format!(
+                            "<unavailable: {}>",
+                            redact_url_credentials(&err.to_string())
+                        )
+                    });
+                eprintln!("fatal: LFS verify locks failed. Status: {code}, Message: {message}");
             }
             return Ok((
                 code,
@@ -996,7 +1144,10 @@ impl LFSClient {
                 },
             ));
         }
-        let list = resp.json::<VerifiableLockList>().await?;
+        let list = resp
+            .json::<VerifiableLockList>()
+            .await
+            .map_err(|err| LfsRequestError::from_reqwest(&err))?;
         Ok((code, list))
     }
 }
@@ -1560,5 +1711,406 @@ mod tests {
             err.detail
         );
         assert_eq!(err.oid.as_deref(), Some(test_oid));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial(auth)]
+    async fn cross_origin_presigned_links_never_receive_git_basic_auth() {
+        use std::{
+            collections::HashMap,
+            sync::{Arc, Mutex},
+        };
+
+        use axum::{
+            Router,
+            http::{HeaderMap, StatusCode},
+            routing::{get, post, put},
+        };
+        use base64::Engine as _;
+
+        use crate::internal::protocol::https_client::BasicAuthTestGuard;
+
+        let upload_seen: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+        type RecordedDownloads = Arc<Mutex<Vec<(String, Option<String>)>>>;
+        let download_seen: RecordedDownloads = Arc::new(Mutex::new(Vec::new()));
+        let storage_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind storage mock");
+        let storage_addr = storage_listener.local_addr().expect("storage mock addr");
+
+        let upload_route_seen = Arc::clone(&upload_seen);
+        let chunks_route_seen = Arc::clone(&download_seen);
+        let download_route_seen = Arc::clone(&download_seen);
+        let storage_app = Router::new()
+            .route(
+                "/upload",
+                put(move |headers: HeaderMap| {
+                    let seen = Arc::clone(&upload_route_seen);
+                    async move {
+                        let auth = headers
+                            .get(reqwest::header::AUTHORIZATION)
+                            .and_then(|value| value.to_str().ok())
+                            .map(str::to_owned);
+                        seen.lock().expect("upload recorder lock").push(auth);
+                        StatusCode::OK
+                    }
+                }),
+            )
+            .route(
+                "/download/chunks",
+                get(move |headers: HeaderMap| {
+                    let seen = Arc::clone(&chunks_route_seen);
+                    async move {
+                        let auth = headers
+                            .get(reqwest::header::AUTHORIZATION)
+                            .and_then(|value| value.to_str().ok())
+                            .map(str::to_owned);
+                        seen.lock()
+                            .expect("download recorder lock")
+                            .push(("chunks".to_string(), auth));
+                        StatusCode::NOT_FOUND
+                    }
+                }),
+            )
+            .route(
+                "/download",
+                get(move |headers: HeaderMap| {
+                    let seen = Arc::clone(&download_route_seen);
+                    async move {
+                        let auth = headers
+                            .get(reqwest::header::AUTHORIZATION)
+                            .and_then(|value| value.to_str().ok())
+                            .map(str::to_owned);
+                        seen.lock()
+                            .expect("download recorder lock")
+                            .push(("download".to_string(), auth));
+                        (StatusCode::OK, b"hello".to_vec())
+                    }
+                }),
+            );
+        tokio::spawn(async move {
+            axum::serve(storage_listener, storage_app)
+                .await
+                .expect("serve storage mock");
+        });
+
+        let _auth = BasicAuthTestGuard::install(BasicAuth {
+            username: "git-user".to_string(),
+            password: "git-secret".to_string(),
+        });
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let upload_file = temp.path().join("payload.bin");
+        tokio::fs::write(&upload_file, b"hello")
+            .await
+            .expect("write upload payload");
+
+        let make_upload_object = |authorization: Option<&str>| {
+            let mut header = HashMap::new();
+            if let Some(value) = authorization {
+                header.insert("Authorization".to_string(), value.to_string());
+            }
+            ResponseObject {
+                oid: "upload-oid".to_string(),
+                size: 5,
+                authenticated: None,
+                actions: Some(HashMap::from([(
+                    Action::Upload,
+                    Link {
+                        href: format!("http://{storage_addr}/upload?X-Amz-Signature=upload-secret"),
+                        header,
+                        expires_at: "2099-01-01T00:00:00Z".to_string(),
+                    },
+                )])),
+                error: None,
+            }
+        };
+
+        let cross_origin = LFSClient {
+            batch_url: Url::parse("http://127.0.0.1:9/repo/info/lfs/objects/batch")
+                .expect("parse batch url"),
+            lfs_url: Url::parse("http://127.0.0.1:9/repo/info/lfs/").expect("parse lfs url"),
+            client: Client::builder().no_proxy().build().expect("http client"),
+        };
+        assert!(
+            cross_origin
+                .upload_object(
+                    make_upload_object(Some("Bearer presigned-tok")),
+                    &upload_file
+                )
+                .await
+                .expect("presigned upload")
+        );
+        assert!(
+            cross_origin
+                .upload_object(make_upload_object(None), &upload_file)
+                .await
+                .expect("cross-origin upload without link auth")
+        );
+
+        let same_origin = LFSClient {
+            batch_url: Url::parse(&format!("http://{storage_addr}/objects/batch"))
+                .expect("parse same-origin batch url"),
+            lfs_url: Url::parse(&format!("http://{storage_addr}/"))
+                .expect("parse same-origin lfs url"),
+            client: Client::builder().no_proxy().build().expect("http client"),
+        };
+        assert!(
+            same_origin
+                .upload_object(make_upload_object(None), &upload_file)
+                .await
+                .expect("same-origin upload")
+        );
+
+        let expected_basic = format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode("git-user:git-secret")
+        );
+        {
+            let uploads = upload_seen.lock().expect("upload recorder lock");
+            assert_eq!(
+                uploads.len(),
+                3,
+                "two cross-origin and one same-origin upload"
+            );
+            assert_eq!(
+                uploads[0].as_deref(),
+                Some("Bearer presigned-tok"),
+                "link.header Authorization must be preserved verbatim"
+            );
+            assert!(
+                uploads[1].is_none(),
+                "a cross-origin presigned upload must not receive Git BasicAuth"
+            );
+            assert_eq!(
+                uploads[2].as_deref(),
+                Some(expected_basic.as_str()),
+                "a same-origin LFS link may use the interactive Git credential"
+            );
+        }
+
+        let oid = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
+        let batch_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind batch mock");
+        let batch_addr = batch_listener.local_addr().expect("batch mock addr");
+        let batch_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let batch_auth_seen: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+        let batch_calls_route = Arc::clone(&batch_calls);
+        let batch_auth_route = Arc::clone(&batch_auth_seen);
+        let batch_app = Router::new().route(
+            "/objects/batch",
+            post(move |headers: HeaderMap| {
+                let calls = Arc::clone(&batch_calls_route);
+                let seen = Arc::clone(&batch_auth_route);
+                async move {
+                    let auth = headers
+                        .get(reqwest::header::AUTHORIZATION)
+                        .and_then(|value| value.to_str().ok())
+                        .map(str::to_owned);
+                    seen.lock().expect("batch auth recorder lock").push(auth);
+                    let call = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let mut header = serde_json::Map::new();
+                    if call == 0 {
+                        header.insert(
+                            "Authorization".to_string(),
+                            serde_json::Value::String("Bearer presigned-tok".to_string()),
+                        );
+                    }
+                    let body = serde_json::json!({
+                        "transfer": "basic",
+                        "hash_algo": "sha256",
+                        "objects": [{
+                            "oid": oid,
+                            "size": 5,
+                            "actions": {
+                                "download": {
+                                    "href": format!("http://{storage_addr}/download?X-Amz-Signature=download-secret"),
+                                    "header": serde_json::Value::Object(header),
+                                    "expires_at": "2099-01-01T00:00:00Z"
+                                }
+                            }
+                        }]
+                    });
+                    (StatusCode::OK, axum::Json(body))
+                }
+            }),
+        );
+        tokio::spawn(async move {
+            axum::serve(batch_listener, batch_app)
+                .await
+                .expect("serve batch mock");
+        });
+
+        let download_client = LFSClient {
+            batch_url: Url::parse(&format!("http://{batch_addr}/objects/batch"))
+                .expect("parse download batch url"),
+            lfs_url: Url::parse(&format!("http://{batch_addr}/repo/info/lfs/"))
+                .expect("parse download lfs url"),
+            client: Client::builder().no_proxy().build().expect("http client"),
+        };
+        let bearer_out = temp.path().join("bearer.bin");
+        download_client
+            .download_object(oid, 5, &bearer_out, None)
+            .await
+            .expect("presigned download");
+        assert_eq!(
+            tokio::fs::read(&bearer_out)
+                .await
+                .expect("read downloaded bearer payload"),
+            b"hello"
+        );
+        let plain_out = temp.path().join("plain.bin");
+        download_client
+            .download_object(oid, 5, &plain_out, None)
+            .await
+            .expect("cross-origin download without link auth");
+        assert_eq!(
+            tokio::fs::read(&plain_out)
+                .await
+                .expect("read downloaded plain payload"),
+            b"hello"
+        );
+
+        let batch_auth = batch_auth_seen.lock().expect("batch auth recorder lock");
+        assert_eq!(batch_auth.len(), 2, "two batch requests");
+        for auth in batch_auth.iter() {
+            assert_eq!(
+                auth.as_deref(),
+                Some(expected_basic.as_str()),
+                "the same-origin LFS batch endpoint still receives Git BasicAuth"
+            );
+        }
+        drop(batch_auth);
+
+        let downloads = download_seen.lock().expect("download recorder lock");
+        assert_eq!(downloads.len(), 4, "chunks probe + object GET per download");
+        assert_eq!(
+            downloads[0],
+            (
+                "chunks".to_string(),
+                Some("Bearer presigned-tok".to_string())
+            )
+        );
+        assert_eq!(
+            downloads[1],
+            (
+                "download".to_string(),
+                Some("Bearer presigned-tok".to_string())
+            )
+        );
+        assert_eq!(
+            downloads[2],
+            ("chunks".to_string(), None),
+            "the cross-origin chunks probe must not receive Git BasicAuth"
+        );
+        assert_eq!(
+            downloads[3],
+            ("download".to_string(), None),
+            "the cross-origin download must not receive Git BasicAuth"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn lfs_errors_redact_credentials_and_query_tokens() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind closed port reserve");
+        let addr = listener.local_addr().expect("reserved addr");
+        drop(listener);
+
+        let password = "lfs-password-secret";
+        let query_secret = "query-token-secret";
+        let remote = format!(
+            "http://lfs-user:{password}@127.0.0.1:{}/repo.git?access_token={query_secret}",
+            addr.port()
+        );
+        let mut client = LFSClient::from_remote_url(&remote).expect("build LFS client");
+        client.client = Client::builder().no_proxy().build().expect("http client");
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let upload_file = temp.path().join("payload.bin");
+        tokio::fs::write(&upload_file, b"hello")
+            .await
+            .expect("write upload payload");
+
+        let push_error = client
+            .push_object("deadbeef", &upload_file)
+            .await
+            .expect_err("closed port must fail push_object");
+        let rendered = push_error.to_string();
+        assert!(
+            !rendered.contains(password),
+            "push error leaked password: {rendered}"
+        );
+        assert!(
+            !rendered.contains(query_secret),
+            "push error leaked query token: {rendered}"
+        );
+        assert!(
+            rendered.contains("<REDACTED>"),
+            "expected redacted query value: {rendered}"
+        );
+
+        let output = temp.path().join("download.bin");
+        let download_error = client
+            .download_object("deadbeef", 5, &output, None)
+            .await
+            .expect_err("closed port must fail download_object");
+        let rendered = format!("{download_error:#}");
+        assert!(
+            !rendered.contains(password),
+            "download error leaked password: {rendered}"
+        );
+        assert!(
+            !rendered.contains(query_secret),
+            "download error leaked query token: {rendered}"
+        );
+        assert!(
+            rendered.contains("<REDACTED>"),
+            "expected redacted query value: {rendered}"
+        );
+
+        let lock_error = client
+            .lock("tracked.txt".to_string(), "refs/heads/main".to_string())
+            .await
+            .expect_err("closed port must fail lock");
+        let rendered = lock_error.to_string();
+        assert!(
+            !rendered.contains(password),
+            "lock error leaked password: {rendered}"
+        );
+
+        let verify_error = client
+            .verify_locks(VerifiableLockRequest {
+                refs: Ref {
+                    name: "refs/heads/main".to_string(),
+                },
+                ..Default::default()
+            })
+            .await
+            .expect_err("closed port must fail verify_locks");
+        let rendered = verify_error.to_string();
+        assert!(
+            !rendered.contains(password),
+            "verify_locks error leaked password: {rendered}"
+        );
+
+        let synthetic = LfsPushError {
+            path: None,
+            oid: None,
+            detail: format!(
+                "request failed for http://user:{password}@host.example/repo?access_token={query_secret}"
+            ),
+        };
+        let rendered = synthetic.to_string();
+        assert!(
+            !rendered.contains(password),
+            "LfsPushError Display leaked password: {rendered}"
+        );
+        assert!(
+            !rendered.contains(query_secret),
+            "LfsPushError Display leaked query token: {rendered}"
+        );
     }
 }
