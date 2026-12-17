@@ -308,7 +308,38 @@ pub fn atomic_rename_noreplace(src: &Path, dst: &Path) -> io::Result<()> {
         }
     }
 
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
+
+        let src_wide = crate::utils::windows_fs::wide(src.as_os_str())?;
+        let dst_wide = crate::utils::windows_fs::wide(dst.as_os_str())?;
+        // Omit MOVEFILE_REPLACE_EXISTING so an existing destination fails closed;
+        // MOVEFILE_WRITE_THROUGH flushes the rename metadata before returning.
+        // SAFETY: both buffers are NUL-terminated and live for the call.
+        let moved =
+            unsafe { MoveFileExW(src_wide.as_ptr(), dst_wide.as_ptr(), MOVEFILE_WRITE_THROUGH) };
+        if moved != 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        match err.raw_os_error() {
+            Some(183 | 80) => Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("destination '{}' already exists", dst.display()),
+            )),
+            // MoveFileExW reports ACCESS_DENIED rather than ALREADY_EXISTS for
+            // some existing destinations (for example a read-only file or an
+            // existing directory). Preserve the documented no-replace contract.
+            Some(5) if fs::symlink_metadata(dst).is_ok() => Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("destination '{}' already exists", dst.display()),
+            )),
+            _ => Err(err),
+        }
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         let _ = (src, dst);
         Err(io::Error::new(
@@ -321,25 +352,35 @@ pub fn atomic_rename_noreplace(src: &Path, dst: &Path) -> io::Result<()> {
 /// Probe `dir` to verify the platform and filesystem support atomic no-replace
 /// rename before mutating any worktree state.
 pub fn check_atomic_noreplace_supported(dir: &Path) -> Result<(), ResetRecoveryError> {
-    fs::create_dir_all(dir)
-        .map_err(|e| ResetRecoveryError::Io(format!("create {}: {e}", dir.display())))?;
-    let probe_id = uuid::Uuid::new_v4();
-    let src = dir.join(format!(".noreplace-probe-src-{probe_id}"));
-    let dst = dir.join(format!(".noreplace-probe-dst-{probe_id}"));
-    File::create(&src)
-        .map_err(|e| ResetRecoveryError::Io(format!("create probe {}: {e}", src.display())))?;
-    let result = atomic_rename_noreplace(&src, &dst);
-    let _ = fs::remove_file(&src);
-    let _ = fs::remove_file(&dst);
-    match result {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == io::ErrorKind::Unsupported => {
-            Err(ResetRecoveryError::Unsupported(err.to_string()))
+    #[cfg(windows)]
+    {
+        // MoveFileExW without MOVEFILE_REPLACE_EXISTING has a mandatory
+        // no-replace contract on Windows; no filesystem-specific probe is needed.
+        let _ = dir;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        fs::create_dir_all(dir)
+            .map_err(|e| ResetRecoveryError::Io(format!("create {}: {e}", dir.display())))?;
+        let probe_id = uuid::Uuid::new_v4();
+        let src = dir.join(format!(".noreplace-probe-src-{probe_id}"));
+        let dst = dir.join(format!(".noreplace-probe-dst-{probe_id}"));
+        File::create(&src)
+            .map_err(|e| ResetRecoveryError::Io(format!("create probe {}: {e}", src.display())))?;
+        let result = atomic_rename_noreplace(&src, &dst);
+        let _ = fs::remove_file(&src);
+        let _ = fs::remove_file(&dst);
+        match result {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::Unsupported => {
+                Err(ResetRecoveryError::Unsupported(err.to_string()))
+            }
+            Err(err) => Err(ResetRecoveryError::Io(format!(
+                "atomic no-replace probe failed in {}: {err}",
+                dir.display()
+            ))),
         }
-        Err(err) => Err(ResetRecoveryError::Io(format!(
-            "atomic no-replace probe failed in {}: {err}",
-            dir.display()
-        ))),
     }
 }
 
@@ -687,6 +728,31 @@ fn identity_from_metadata(
     })
 }
 
+/// Open the directory that anchors `entry_identity_beneath`. Unix accepts
+/// `File::open` on a directory; Windows needs `FILE_FLAG_BACKUP_SEMANTICS`
+/// and returns access denied from a plain `File::open`.
+fn open_identity_root(root: &Path) -> io::Result<File> {
+    #[cfg(not(windows))]
+    {
+        File::open(root)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
+            FILE_SHARE_READ, FILE_SHARE_WRITE,
+        };
+
+        fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(root)
+    }
+}
+
 /// Capture physical identity (`dev`/`ino`/`nlink`/`mode`/kind/SHA-256) of a
 /// worktree-relative path without following symlinks, reusing
 /// `entry_identity_beneath`.
@@ -694,7 +760,7 @@ pub fn capture_physical_identity(
     root: &Path,
     rel_path: &Path,
 ) -> io::Result<Option<FilePhysicalIdentity>> {
-    let root_file = File::open(root)?;
+    let root_file = open_identity_root(root)?;
     let beneath_id = match entry_identity_beneath(&root_file, rel_path) {
         Ok(id) => id,
         Err(err)
@@ -1125,4 +1191,81 @@ pub async fn converge_outer_operation_status(
         .await
         .map_err(|err| ResetRecoveryError::Storage(err.to_string()))?;
     Ok(true)
+}
+
+#[cfg(all(test, windows))]
+mod windows_atomic_rename_tests {
+    use super::*;
+
+    #[test]
+    fn atomic_rename_noreplace_moves_to_missing_destination() {
+        let dir = tempfile::tempdir().expect("create rename test directory");
+        let src = dir.path().join("src");
+        let dst = dir.path().join("dst");
+        fs::write(&src, b"payload").expect("write rename source");
+
+        atomic_rename_noreplace(&src, &dst).expect("move to a missing destination");
+        assert!(!src.exists());
+        assert_eq!(fs::read(&dst).expect("read moved file"), b"payload");
+    }
+
+    #[test]
+    fn atomic_rename_noreplace_rejects_existing_destination_without_clobber() {
+        let dir = tempfile::tempdir().expect("create rename test directory");
+        let src = dir.path().join("src");
+        let dst = dir.path().join("dst");
+        fs::write(&src, b"new").expect("write rename source");
+        fs::write(&dst, b"old").expect("write existing destination");
+
+        let error =
+            atomic_rename_noreplace(&src, &dst).expect_err("existing destination must be rejected");
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&src).expect("read retained source"), b"new");
+        assert_eq!(fs::read(&dst).expect("read untouched destination"), b"old");
+        check_atomic_noreplace_supported(dir.path())
+            .expect("Windows no-replace rename is supported");
+    }
+
+    #[test]
+    fn atomic_rename_noreplace_rejects_readonly_destination() {
+        let dir = tempfile::tempdir().expect("create rename test directory");
+        let src = dir.path().join("src");
+        let dst = dir.path().join("dst");
+        fs::write(&src, b"new").expect("write rename source");
+        fs::write(&dst, b"old").expect("write existing destination");
+        let mut permissions = fs::metadata(&dst)
+            .expect("stat existing destination")
+            .permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&dst, permissions).expect("mark destination read-only");
+
+        let error = atomic_rename_noreplace(&src, &dst)
+            .expect_err("read-only destination must be rejected");
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&src).expect("read retained source"), b"new");
+        assert_eq!(fs::read(&dst).expect("read untouched destination"), b"old");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::atomic_rename_noreplace;
+
+    #[test]
+    fn atomic_rename_noreplace_moves_fresh_target_and_refuses_existing() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("source");
+        let dst = dir.path().join("destination");
+        std::fs::write(&src, b"source-bytes").unwrap();
+
+        atomic_rename_noreplace(&src, &dst).unwrap();
+        assert!(!src.exists());
+        assert_eq!(std::fs::read(&dst).unwrap(), b"source-bytes");
+
+        std::fs::write(&src, b"replacement").unwrap();
+        let error = atomic_rename_noreplace(&src, &dst).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&dst).unwrap(), b"source-bytes");
+        assert_eq!(std::fs::read(&src).unwrap(), b"replacement");
+    }
 }

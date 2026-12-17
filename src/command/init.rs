@@ -1195,7 +1195,7 @@ async fn run_init_internal(
                     .ok()
                     .is_some_and(|canon_prev| canon_prev == *new_sep);
                 if !same_storage {
-                    relocate_existing_storage_for_init(&target_dir, &prev, new_sep)?;
+                    relocate_existing_storage_for_init(&target_dir, &prev, new_sep).await?;
                 }
             } else if !target_dir.join(ROOT_DIR).exists() {
                 fs::create_dir_all(&target_dir)?;
@@ -1467,6 +1467,8 @@ async fn run_init_internal(
                 let _ = guard.rollback();
             }
         } else if root_created {
+            let _ = db::close_cached_db_conn_instances_under_dir(&root_dir).await;
+            crate::utils::beneath::clear_cached_root();
             let _ = fs::remove_dir_all(&root_dir);
         } else if let Some(snapshot) = bare_snapshot.as_ref()
             && let Err(cleanup) = rollback_bare_layout(&root_dir, snapshot)
@@ -1755,11 +1757,11 @@ async fn run_init_internal(
             })?,
         );
 
-        let path = root_dir
-            .canonicalize()
-            .unwrap_or_else(|_| root_dir.clone())
-            .to_string_lossy()
-            .to_string();
+        let path = crate::utils::util::normalize_canonical_path(
+            root_dir.canonicalize().unwrap_or_else(|_| root_dir.clone()),
+        )
+        .to_string_lossy()
+        .into_owned();
         Ok(InitOutput {
             path,
             storage_path: root_dir.clone(),
@@ -1835,6 +1837,14 @@ async fn run_init_internal(
                     });
                 }
             }
+            if let Err(close_error) = db::close_cached_db_conn_instances_under_dir(&root_dir).await
+            {
+                return Err(InitError::Io(io::Error::other(format!(
+                    "{error}; cannot close cached repository database handles in '{}' before rollback cleanup: {close_error}",
+                    root_dir.display()
+                ))));
+            }
+            crate::utils::beneath::clear_cached_root();
             if let Some(mut guard) = conversion_guard.take() {
                 let failures = guard.rollback();
                 if !failures.is_empty() {
@@ -1863,6 +1873,7 @@ fn cleanup_failed_conversion_begin(
     target_dir_existed: bool,
     root_created: bool,
 ) {
+    crate::utils::beneath::clear_cached_root();
     if !target_dir_existed && root_created {
         let _ = fs::remove_dir_all(target_guard_path);
     } else if root_created {
@@ -2210,11 +2221,13 @@ async fn reinitialize_existing(
         warnings.push(format!("re-init: ignored --initial-branch={requested}"));
     }
 
-    let path = root_dir
-        .canonicalize()
-        .unwrap_or_else(|_| root_dir.to_path_buf())
-        .to_string_lossy()
-        .to_string();
+    let path = crate::utils::util::normalize_canonical_path(
+        root_dir
+            .canonicalize()
+            .unwrap_or_else(|_| root_dir.to_path_buf()),
+    )
+    .to_string_lossy()
+    .into_owned();
     Ok(InitOutput {
         path,
         storage_path: root_dir.to_path_buf(),
@@ -2751,13 +2764,22 @@ fn copy_dir_recursive_for_init_inner(src: &Path, dst: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn relocate_existing_storage_for_init(
+async fn relocate_existing_storage_for_init(
     worktree: &Path,
     old_storage: &Path,
     new_storage: &Path,
 ) -> Result<(), InitError> {
     ensure_disjoint_relocation_paths(old_storage, new_storage)
         .map_err(|error| invalid_argument(error.to_string(), None))?;
+    db::close_cached_db_conn_instances_under_dir(old_storage)
+        .await
+        .map_err(|error| {
+            InitError::Io(io::Error::other(format!(
+                "cannot close cached database handles in '{}' before relocating repository metadata: {error}",
+                old_storage.display()
+            )))
+        })?;
+    crate::utils::beneath::clear_cached_root();
     if new_storage.exists() {
         if !new_storage.is_dir() || !crate::utils::util::is_empty_dir(new_storage) {
             return Err(InitError::Io(io::Error::new(
@@ -3693,26 +3715,7 @@ async fn init_config(
 
 #[cfg(target_os = "windows")]
 fn set_dir_hidden(dir: &Path) -> io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-
-    use windows_sys::Win32::Storage::FileSystem::{
-        FILE_ATTRIBUTE_HIDDEN, GetFileAttributesW, INVALID_FILE_ATTRIBUTES, SetFileAttributesW,
-    };
-
-    // The Win32 attribute API (unlike `attrib.exe`) accepts the verbatim
-    // `\\?\` paths produced by `canonicalize`, and never spawns a child that
-    // could write to the CLI's stdout and corrupt `--json`/`--machine` output.
-    let mut wide: Vec<u16> = dir.as_os_str().encode_wide().collect();
-    wide.push(0);
-    // SAFETY: `wide` is NUL-terminated and stays alive for the whole call.
-    let attributes = unsafe { GetFileAttributesW(wide.as_ptr()) };
-    if attributes == INVALID_FILE_ATTRIBUTES {
-        return Err(io::Error::last_os_error());
-    }
-    if unsafe { SetFileAttributesW(wide.as_ptr(), attributes | FILE_ATTRIBUTE_HIDDEN) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
+    crate::utils::windows_fs::set_dir_hidden(dir)
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -3720,7 +3723,10 @@ fn set_dir_hidden(_dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-async fn init_vault_for_repo(root_dir: &Path, database_path: &Path) -> Result<(), InitError> {
+pub(crate) async fn init_vault_for_repo(
+    root_dir: &Path,
+    database_path: &Path,
+) -> Result<(), InitError> {
     use crate::internal::vault;
 
     let backend = crate::storage::runtime::detect_repo_backend(root_dir).map_err(|error| {

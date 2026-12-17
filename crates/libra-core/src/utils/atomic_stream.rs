@@ -181,38 +181,85 @@ fn persist_temporary(temporary: NamedTempFile, target: &Path, _sync: bool) -> io
 #[cfg(windows)]
 fn persist_temporary(temporary: NamedTempFile, target: &Path, sync: bool) -> io::Result<()> {
     if !sync {
-        temporary.persist(target).map_err(|error| error.error)?;
-        return Ok(());
+        match temporary.persist(target) {
+            Ok(_) => return Ok(()),
+            Err(error) => {
+                let first_error = error.error;
+                if !should_retry_readonly_replace(target, &first_error) {
+                    return Err(first_error);
+                }
+                match crate::utils::windows_fs::clear_path_readonly(target) {
+                    Ok(()) => {}
+                    Err(clear_error) if clear_error.kind() == io::ErrorKind::NotFound => {}
+                    Err(_) => return Err(first_error),
+                }
+                return error
+                    .file
+                    .persist(target)
+                    .map(|_| ())
+                    .map_err(|retry_error| retry_error.error);
+            }
+        }
     }
-
-    use std::os::windows::ffi::OsStrExt;
 
     use windows_sys::Win32::Storage::FileSystem::{
-        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+        FILE_ATTRIBUTE_NORMAL, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+        SetFileAttributesW,
     };
 
-    let temporary = temporary.into_temp_path();
-    let source: Vec<u16> = temporary
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    let destination: Vec<u16> = target
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    let moved = unsafe {
-        MoveFileExW(
-            source.as_ptr(),
-            destination.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-    };
-    if moved == 0 {
+    // NamedTempFile sets FILE_ATTRIBUTE_TEMPORARY. Clear it on the private
+    // staging path before the write-through move publishes the final file.
+    let source_path = temporary.path().to_path_buf();
+    let source_wide = crate::utils::windows_fs::wide(source_path.as_os_str())?;
+    // SAFETY: `source_wide` is NUL-terminated and names our private staging file.
+    if unsafe { SetFileAttributesW(source_wide.as_ptr(), FILE_ATTRIBUTE_NORMAL) } == 0 {
         return Err(io::Error::last_os_error());
     }
-    Ok(())
+    let temporary = temporary.into_temp_path();
+    let move_replace = || -> io::Result<()> {
+        let source = crate::utils::windows_fs::wide(temporary.as_os_str())?;
+        let destination = crate::utils::windows_fs::wide(target.as_os_str())?;
+        // SAFETY: both buffers are NUL-terminated and live for the synchronous call.
+        let moved = unsafe {
+            MoveFileExW(
+                source.as_ptr(),
+                destination.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if moved == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    };
+    match move_replace() {
+        Ok(()) => Ok(()),
+        Err(first_error) => {
+            if !should_retry_readonly_replace(target, &first_error) {
+                return Err(first_error);
+            }
+            match crate::utils::windows_fs::clear_path_readonly(target) {
+                Ok(()) => {}
+                Err(clear_error) if clear_error.kind() == io::ErrorKind::NotFound => {}
+                Err(_) => return Err(first_error),
+            }
+            move_replace()
+        }
+    }
+}
+
+#[cfg(windows)]
+fn should_retry_readonly_replace(target: &Path, error: &io::Error) -> bool {
+    use std::os::windows::fs::MetadataExt;
+
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_READONLY;
+
+    if error.kind() != io::ErrorKind::PermissionDenied && error.raw_os_error() != Some(5) {
+        return false;
+    }
+    fs::symlink_metadata(target)
+        .map(|metadata| metadata.file_attributes() & FILE_ATTRIBUTE_READONLY != 0)
+        .unwrap_or(false)
 }
 
 impl Write for StreamingAtomicFile {
@@ -230,6 +277,32 @@ mod tests {
     use std::io::Write;
 
     use super::StreamingAtomicFile;
+
+    #[cfg(windows)]
+    #[test]
+    fn streaming_replace_replaces_read_only_target() {
+        for sync in [false, true] {
+            let temp = tempfile::tempdir().expect("create readonly test directory");
+            let target = temp.path().join("readonly.txt");
+            std::fs::write(&target, b"old").expect("seed readonly target");
+            let mut permissions = std::fs::metadata(&target)
+                .expect("stat readonly target")
+                .permissions();
+            permissions.set_readonly(true);
+            std::fs::set_permissions(&target, permissions).expect("mark target read-only");
+
+            let mut writer = StreamingAtomicFile::new_in(temp.path(), sync)
+                .expect("create streaming atomic writer");
+            writer.write_all(b"new").expect("write replacement payload");
+            writer
+                .persist(&target)
+                .expect("replace read-only target atomically");
+            assert_eq!(
+                std::fs::read(&target).expect("read replaced target"),
+                b"new"
+            );
+        }
+    }
 
     #[test]
     fn streaming_replace_creates_nested_parents_and_replaces_full_contents() {

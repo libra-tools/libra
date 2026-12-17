@@ -1034,6 +1034,12 @@ impl PreparedIndexWrite {
     }
 }
 
+fn staged_path_name(path: &Path) -> String {
+    // `Changes` holds native worktree paths. The bridge authorizes canonical
+    // Git index keys, which use `/` on every platform.
+    crate::utils::index_path::normalize(&path.to_string_lossy()).into_owned()
+}
+
 fn staged_path_names(staged: &crate::internal::status_types::Changes) -> BTreeSet<String> {
     let mut paths = BTreeSet::new();
     for path in staged
@@ -1044,10 +1050,10 @@ fn staged_path_names(staged: &crate::internal::status_types::Changes) -> BTreeSe
     {
         // Each index change remains a separate authorization entry, even when
         // the worktree filesystem resolves two spellings to the same file.
-        paths.insert(path.display().to_string());
+        paths.insert(staged_path_name(path));
     }
     for (_old, new) in &staged.renamed {
-        paths.insert(new.display().to_string());
+        paths.insert(staged_path_name(new));
     }
     paths
 }
@@ -2969,6 +2975,19 @@ mod fence_tests {
         let error = require_exact_commit_scope(&staged, &requested)
             .expect_err("both index names require authorization");
         assert!(error.message.contains("do not match the staged set"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn commit_scope_normalizes_native_windows_paths_to_index_keys() {
+        let changes = crate::internal::status_types::Changes {
+            new: vec![PathBuf::from(r"sub\nested.txt")],
+            ..Default::default()
+        };
+        let staged = staged_path_names(&changes);
+        let requested = BTreeSet::from(["sub/nested.txt".to_string()]);
+        require_exact_commit_scope(&staged, &requested)
+            .expect("native Windows separators must match the canonical index key");
     }
 
     #[cfg(not(all(feature = "test-bridge-hooks", debug_assertions)))]

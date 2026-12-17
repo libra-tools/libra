@@ -1461,12 +1461,12 @@ fn run_blob_textconv(command: &str, content: &[u8]) -> CliResult<Vec<u8>> {
     // Close the write handle before spawning the textconv filter while keeping
     // automatic temp-file cleanup on drop.
     let tmp_path = tmp.into_temp_path();
-    let tmp_path_str = tmp_path.to_string_lossy().into_owned();
-    let output = std::process::Command::new("sh")
-        .arg("-c")
-        .arg(format!("{command} \"$@\""))
-        .arg(command)
-        .arg(&tmp_path_str)
+    let mut process = libra_core::utils::shell_cmd::build_shell_command(
+        command,
+        &[tmp_path.as_os_str().to_os_string()],
+    )
+    .map_err(|e| fail(format!("could not prepare command: {e}")))?;
+    let output = process
         .output()
         .map_err(|e| fail(format!("could not run command: {e}")))?;
     if output.status.success() {

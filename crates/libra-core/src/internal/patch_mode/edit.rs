@@ -186,21 +186,20 @@ pub fn edited_hunk_applies_with_mode(
 /// Write `initial`, run `editor` on `path`, and return the file contents.
 pub fn run_editor(editor: &str, path: &Path, initial: &str) -> Result<String, std::io::Error> {
     std::fs::write(path, initial)?;
-    let quoted = shell_single_quote(&path.display().to_string());
-    let status = std::process::Command::new("sh")
-        .arg("-c")
-        .arg(format!("{editor} {quoted}"))
-        .status()?;
+    let mut command =
+        crate::utils::shell_cmd::build_shell_command(editor, &[path.as_os_str().to_os_string()])
+            .map_err(|error| {
+                std::io::Error::other(format!(
+                    "failed to prepare editor command '{editor}': {error}"
+                ))
+            })?;
+    let status = command.status()?;
     if !status.success() {
         return Err(std::io::Error::other(format!(
             "editor '{editor}' exited abnormally"
         )));
     }
     std::fs::read_to_string(path)
-}
-
-fn shell_single_quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "'\\''"))
 }
 
 fn parse_header_line(line: &str) -> Result<Hunk, ParseError> {

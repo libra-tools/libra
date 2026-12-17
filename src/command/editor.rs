@@ -19,16 +19,10 @@ pub(crate) enum EditorError {
     WriteBuffer { path: String, detail: String },
     #[error("failed to read the edited buffer: {detail}")]
     ReadBuffer { detail: String },
+    #[error("failed to launch editor '{editor}': {detail}")]
+    Launch { editor: String, detail: String },
     #[error("editor '{editor}' exited abnormally; edit aborted")]
     Aborted { editor: String },
-}
-
-/// Wrap `value` in single quotes for safe inclusion in a `sh -c` command line,
-/// escaping any embedded single quotes (`'` → `'\''`). Used to pass the scratch
-/// file path so a repository/storage path containing shell metacharacters
-/// (`$()`, backticks, quotes, spaces) cannot be expanded or break out.
-fn shell_single_quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "'\\''"))
 }
 
 /// Resolve an *explicitly configured* editor command, mirroring Git precedence:
@@ -155,11 +149,14 @@ pub(crate) async fn edit_message_with_options(
         path: path.display().to_string(),
         detail: error.to_string(),
     })?;
-    let mut cmd = std::process::Command::new("sh");
-    cmd.arg("-c").arg(format!(
-        "{editor} {}",
-        shell_single_quote(&path.display().to_string())
-    ));
+    let mut cmd = libra_core::utils::shell_cmd::build_shell_command(
+        editor,
+        &[path.as_os_str().to_os_string()],
+    )
+    .map_err(|error| EditorError::Launch {
+        editor: editor.to_string(),
+        detail: error.to_string(),
+    })?;
     if options.suppress_output {
         cmd.stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
@@ -167,13 +164,16 @@ pub(crate) async fn edit_message_with_options(
     for (key, value) in &options.extra_env {
         cmd.env(key, value);
     }
-    let status = cmd.status();
-    match status {
+    match cmd.status() {
         Ok(code) if code.success() => {
             std::fs::read_to_string(path).map_err(|error| EditorError::ReadBuffer {
                 detail: error.to_string(),
             })
         }
+        Err(error) if abort_on_failure => Err(EditorError::Launch {
+            editor: editor.to_string(),
+            detail: error.to_string(),
+        }),
         _ if abort_on_failure => Err(EditorError::Aborted {
             editor: editor.to_string(),
         }),
@@ -183,7 +183,7 @@ pub(crate) async fn edit_message_with_options(
 
 #[cfg(test)]
 mod tests {
-    use super::{pick_sequence_editor, shell_single_quote};
+    use super::pick_sequence_editor;
 
     #[test]
     fn sequence_editor_precedence() {
@@ -252,22 +252,5 @@ mod tests {
             pick_sequence_editor(None, None, None, None, None, None),
             None
         );
-    }
-
-    #[test]
-    fn shell_single_quote_neutralizes_metacharacters() {
-        // Ordinary paths are simply wrapped.
-        assert_eq!(
-            shell_single_quote("/tmp/x/COMMIT_EDITMSG"),
-            "'/tmp/x/COMMIT_EDITMSG'"
-        );
-        // Command-substitution / backticks / spaces are inert inside single quotes.
-        assert_eq!(
-            shell_single_quote("/tmp/$(touch pwned)/f"),
-            "'/tmp/$(touch pwned)/f'"
-        );
-        // An embedded single quote is escaped via the '\'' idiom, so the quoting
-        // cannot be broken out of.
-        assert_eq!(shell_single_quote("a'b"), "'a'\\''b'");
     }
 }

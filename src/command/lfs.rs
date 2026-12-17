@@ -4,7 +4,7 @@ use std::{
     fs::{File, OpenOptions},
     io,
     io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
-    path::Path,
+    path::{Component, Path, PathBuf},
 };
 
 use clap::Subcommand;
@@ -26,9 +26,7 @@ use crate::{
         error::{CliError, CliResult, StableErrorCode},
         lfs,
         output::{OutputConfig, emit_json_data},
-        path,
-        path_ext::PathExt,
-        util,
+        path, util,
     },
 };
 
@@ -86,8 +84,9 @@ pub enum LfsCmds {
     },
     /// Remove "locked" setting for a file on the Libra LFS server
     Unlock {
-        /// Repository-relative path of the file to unlock
-        path: String,
+        /// Repository-relative path of the file to unlock (optional with --id)
+        #[clap(required_unless_present = "id")]
+        path: Option<String>,
         /// Force-release a lock you do not own (requires server-side permission)
         #[clap(long, short)]
         force: bool,
@@ -131,13 +130,19 @@ pub async fn execute_safe(cmd: LfsCmds, output: &OutputConfig) -> CliResult<()> 
 
 async fn run_lfs(cmd: LfsCmds) -> CliResult<LfsOutput> {
     // TODO: attributes file should be created in current dir, NOT root dir
-    let attr_path = path::attributes().to_string_or_panic();
+    let attributes_path = path::attributes();
+    let attr_path = attributes_path.to_str().ok_or_else(|| {
+        CliError::io(format!(
+            "LFS attributes path '{}' is not valid UTF-8",
+            attributes_path.display()
+        ))
+    })?;
     match cmd {
         LfsCmds::Track { pattern } => {
             match pattern {
                 Some(pattern) => {
                     let pattern = convert_patterns_to_workdir(pattern); //
-                    let patterns = add_lfs_patterns(&attr_path, pattern).map_err(|e| {
+                    let patterns = add_lfs_patterns(attr_path, pattern).map_err(|e| {
                         CliError::io(format!("failed to update '{attr_path}': {e}"))
                     })?;
                     Ok(LfsOutput {
@@ -147,7 +152,7 @@ async fn run_lfs(cmd: LfsCmds) -> CliResult<LfsOutput> {
                     })
                 }
                 None => {
-                    let lfs_patterns = lfs::extract_lfs_patterns(&attr_path)
+                    let lfs_patterns = lfs::extract_lfs_patterns(attr_path)
                         .map_err(|e| CliError::io(format!("failed to read '{attr_path}': {e}")))?;
                     Ok(LfsOutput {
                         action: "track-list".to_string(),
@@ -160,7 +165,7 @@ async fn run_lfs(cmd: LfsCmds) -> CliResult<LfsOutput> {
         LfsCmds::Untrack { path } => {
             // only remove totally same pattern with path ?
             let path = convert_patterns_to_workdir(path); //
-            let patterns = untrack_lfs_patterns(&attr_path, path)
+            let patterns = untrack_lfs_patterns(attr_path, path)
                 .map_err(|e| CliError::io(format!("failed to update '{attr_path}': {e}")))?;
             Ok(LfsOutput {
                 action: "untrack".to_string(),
@@ -171,9 +176,14 @@ async fn run_lfs(cmd: LfsCmds) -> CliResult<LfsOutput> {
         LfsCmds::Locks { id, path, limit } => {
             let refspec = current_refspec_or_err().await?;
             tracing::debug!("refspec: {}", refspec);
+            let path = path
+                .as_deref()
+                .map(normalize_lfs_query_path)
+                .transpose()?
+                .unwrap_or_default();
             let query = LockListQuery {
                 id: id.unwrap_or_default(),
-                path: path.unwrap_or_default(),
+                path,
                 limit: limit.map(|l| l.to_string()).unwrap_or_default(),
                 cursor: "".to_string(),
                 refspec: refspec.clone(),
@@ -196,13 +206,7 @@ async fn run_lfs(cmd: LfsCmds) -> CliResult<LfsOutput> {
             })
         }
         LfsCmds::Lock { path } => {
-            // Only check existence
-            if !Path::new(&path).exists() {
-                return Err(
-                    CliError::fatal(format!("pathspec '{path}' did not match any files"))
-                        .with_stable_code(StableErrorCode::CliInvalidTarget),
-                );
-            }
+            let normalized_path = normalize_existing_lfs_path(&path)?;
 
             let refspec = current_refspec_or_err().await?;
             let code = LFSClient::get()
@@ -211,7 +215,7 @@ async fn run_lfs(cmd: LfsCmds) -> CliResult<LfsOutput> {
                     CliError::fatal(e.to_string())
                         .with_stable_code(StableErrorCode::NetworkUnavailable)
                 })?
-                .lock(path.clone(), refspec.clone())
+                .lock(normalized_path.clone(), refspec.clone())
                 .await
                 .map_err(|e| {
                     CliError::network(format!("LFS lock request failed: {e}"))
@@ -234,34 +238,40 @@ async fn run_lfs(cmd: LfsCmds) -> CliResult<LfsOutput> {
             }
             Ok(LfsOutput {
                 action: "lock".to_string(),
-                path: Some(path),
+                path: Some(normalized_path),
                 refspec: Some(refspec),
                 ..LfsOutput::default()
             })
         }
         LfsCmds::Unlock { path, force, id } => {
-            // When `--id` is provided the lock is looked up by id on the
-            // server (see the `Some(id) => id` branch below); `path` is
-            // only kept as a label for the audit output. Skipping the
-            // path-existence and clean-tree checks in that case avoids
-            // friction when unlocking a file that has been deleted
-            // locally but still holds a server-side lock.
-            if !force && id.is_none() {
-                if !Path::new(&path).exists() {
-                    return Err(CliError::fatal(format!(
-                        "pathspec '{path}' did not match any files"
-                    ))
-                    .with_stable_code(StableErrorCode::CliInvalidTarget));
+            let normalized_path = match path.as_deref() {
+                Some(raw_path) if !force && id.is_none() => {
+                    let normalized = normalize_existing_lfs_path(raw_path)?;
+                    if !status::is_clean_from_status_scan().await {
+                        return Err(CliError::conflict("working tree not clean")
+                            .with_stable_code(StableErrorCode::ConflictOperationBlocked));
+                    }
+                    Some(normalized)
                 }
-                if !status::is_clean_from_status_scan().await {
-                    return Err(CliError::conflict("working tree not clean")
-                        .with_stable_code(StableErrorCode::ConflictOperationBlocked));
-                }
+                Some(raw_path) => Some(normalize_lfs_query_path(raw_path)?),
+                None => None,
+            };
+            if id.is_none() && normalized_path.is_none() {
+                return Err(CliError::command_usage(
+                    "lfs unlock requires <PATH> unless --id is provided",
+                )
+                .with_stable_code(StableErrorCode::CliInvalidArguments));
             }
             let refspec = current_refspec_or_err().await?;
             let id = match id {
                 None => {
                     // get id by path
+                    let path = normalized_path.as_deref().ok_or_else(|| {
+                        CliError::command_usage(
+                            "lfs unlock requires <PATH> unless --id is provided",
+                        )
+                        .with_stable_code(StableErrorCode::CliInvalidArguments)
+                    })?;
                     let locks = LFSClient::get()
                         .await
                         .map_err(|e| {
@@ -270,7 +280,7 @@ async fn run_lfs(cmd: LfsCmds) -> CliResult<LfsOutput> {
                         })?
                         .get_locks(LockListQuery {
                             refspec: refspec.clone(),
-                            path: path.clone(),
+                            path: path.to_string(),
                             id: "".to_string(),
                             cursor: "".to_string(),
                             limit: "".to_string(),
@@ -310,7 +320,7 @@ async fn run_lfs(cmd: LfsCmds) -> CliResult<LfsOutput> {
             }
             Ok(LfsOutput {
                 action: "unlock".to_string(),
-                path: Some(path),
+                path: normalized_path,
                 id: Some(id),
                 refspec: Some(refspec),
                 ..LfsOutput::default()
@@ -789,11 +799,128 @@ fn map_lock_list_error(error: LockListError) -> CliError {
     }
 }
 
-/// temp
+fn normalize_pattern_separators(pattern: &str) -> String {
+    pattern.replace('\\', "/")
+}
+
+fn component_path_to_forward_slash(path: &Path) -> Option<String> {
+    let mut parts = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::Normal(part) => parts.push(part.to_str()?.to_string()),
+            Component::CurDir => {}
+            _ => return None,
+        }
+    }
+    if parts.is_empty() {
+        Some(".".to_string())
+    } else {
+        Some(parts.join("/"))
+    }
+}
+
+fn lfs_path_not_found(raw_path: &str) -> CliError {
+    CliError::fatal(format!("pathspec '{raw_path}' did not match any files"))
+        .with_stable_code(StableErrorCode::CliInvalidTarget)
+}
+
+fn normalize_existing_lfs_path(raw_path: &str) -> CliResult<String> {
+    if raw_path.is_empty() {
+        return Err(lfs_path_not_found(raw_path));
+    }
+    let workdir = util::try_working_dir().map_err(|_| CliError::repo_not_found())?;
+    let workdir_norm = util::normalize_abs_path(&workdir);
+    let normalized = normalize_pattern_separators(raw_path);
+    let input = PathBuf::from(&normalized);
+    let found = if input.is_absolute() {
+        input.exists().then(|| util::normalize_abs_path(&input))
+    } else {
+        let cwd = std::env::current_dir().map_err(|error| {
+            CliError::io(format!("failed to determine current directory: {error}"))
+        })?;
+        let from_cwd = util::normalize_abs_path(&cwd.join(&input));
+        let from_repo = util::normalize_abs_path(&workdir_norm.join(&input));
+        if from_cwd.exists() {
+            Some(from_cwd)
+        } else if from_repo.exists() {
+            Some(from_repo)
+        } else {
+            None
+        }
+    };
+    let found = found.ok_or_else(|| lfs_path_not_found(raw_path))?;
+    let relative = found
+        .strip_prefix(&workdir_norm)
+        .map_err(|_| lfs_path_not_found(raw_path))?;
+    component_path_to_forward_slash(relative).ok_or_else(|| lfs_path_not_found(raw_path))
+}
+
+fn normalize_lfs_query_path(raw_path: &str) -> CliResult<String> {
+    if raw_path.is_empty() {
+        return Ok(String::new());
+    }
+    let workdir = util::try_working_dir().map_err(|_| CliError::repo_not_found())?;
+    let workdir_norm = util::normalize_abs_path(&workdir);
+    let normalized = normalize_pattern_separators(raw_path);
+    let input = PathBuf::from(&normalized);
+
+    if input.is_absolute() {
+        let absolute = util::normalize_abs_path(&input);
+        if let Ok(relative) = absolute.strip_prefix(&workdir_norm)
+            && let Some(relative) = component_path_to_forward_slash(relative)
+        {
+            return Ok(relative);
+        }
+        return Ok(normalized);
+    }
+
+    let cwd = std::env::current_dir()
+        .map_err(|error| CliError::io(format!("failed to determine current directory: {error}")))?;
+    let cwd_norm = util::normalize_abs_path(&cwd);
+    let from_cwd = util::normalize_abs_path(&cwd_norm.join(&input));
+    let from_repo = util::normalize_abs_path(&workdir_norm.join(&input));
+    if from_cwd.exists()
+        && let Ok(relative) = from_cwd.strip_prefix(&workdir_norm)
+        && let Some(relative) = component_path_to_forward_slash(relative)
+    {
+        return Ok(relative);
+    }
+    if from_repo.exists()
+        && let Ok(relative) = from_repo.strip_prefix(&workdir_norm)
+        && let Some(relative) = component_path_to_forward_slash(relative)
+    {
+        return Ok(relative);
+    }
+
+    if let Ok(cwd_relative) = cwd_norm.strip_prefix(&workdir_norm)
+        && let Some(cwd_relative) = component_path_to_forward_slash(cwd_relative)
+    {
+        let candidate = if cwd_relative == "."
+            || normalized == cwd_relative
+            || normalized.starts_with(&format!("{cwd_relative}/"))
+        {
+            normalized
+        } else {
+            format!("{cwd_relative}/{normalized}")
+        };
+        return Ok(component_path_to_forward_slash(Path::new(&candidate)).unwrap_or(candidate));
+    }
+
+    Ok(component_path_to_forward_slash(&input).unwrap_or(normalized))
+}
+
 fn convert_patterns_to_workdir(patterns: Vec<String>) -> Vec<String> {
     patterns
         .into_iter()
-        .map(|p| util::to_workdir_path(&p).to_string_or_panic())
+        .map(|pattern| {
+            let normalized = normalize_pattern_separators(&pattern);
+            let workdir_path = util::to_workdir_path(&normalized);
+            crate::utils::index_path::key_from_path(&workdir_path)
+                .map(|key| normalize_pattern_separators(&key))
+                .unwrap_or_else(|| {
+                    normalize_pattern_separators(&util::path_to_string(&workdir_path))
+                })
+        })
         .collect()
 }
 
@@ -817,8 +944,13 @@ fn add_lfs_patterns(file_path: &str, patterns: Vec<String>) -> io::Result<Vec<St
     }
 
     let lfs_patterns = lfs::extract_lfs_patterns(file_path)?;
+    let lfs_patterns: Vec<String> = lfs_patterns
+        .into_iter()
+        .map(|pattern| normalize_pattern_separators(&pattern))
+        .collect();
     let mut added: Vec<String> = Vec::new();
     for pattern in patterns {
+        let pattern = normalize_pattern_separators(&pattern);
         if lfs_patterns.contains(&pattern) || added.contains(&pattern) {
             continue;
         }
@@ -839,22 +971,30 @@ fn untrack_lfs_patterns(file_path: &str, patterns: Vec<String>) -> io::Result<Ve
     }
     let file = File::open(file_path)?;
     let reader = BufReader::new(file);
+    let requested: Vec<String> = patterns
+        .iter()
+        .map(|pattern| normalize_pattern_separators(pattern))
+        .collect();
 
     let mut lines: Vec<String> = Vec::new();
     let mut removed = Vec::new();
-    for line in reader.lines() {
-        let line = line?;
+    for (line_index, line) in reader.lines().enumerate() {
+        let mut line = line?;
+        if line_index == 0
+            && let Some(stripped) = line.strip_prefix('\u{feff}')
+        {
+            line = stripped.to_string();
+        }
         let mut matched_pattern = None;
-        // delete the specified lfs patterns. We compare against the
-        // on-disk (escaped-space) form, but record the *original* input
-        // pattern in `removed` so the return value is symmetric with
-        // `add_lfs_patterns` (both surface the un-escaped user-facing
-        // form).
-        for pattern in &patterns {
-            let escaped = pattern.replace(" ", r"\ ");
-            if line.trim_start().starts_with(&escaped) && line.contains("filter=lfs") {
-                matched_pattern = Some(pattern.clone());
-                break;
+        if line.contains("filter=lfs")
+            && let Some(on_disk_pattern) = lfs::extract_lfs_pattern_from_line(&line)
+        {
+            let on_disk_pattern = normalize_pattern_separators(&on_disk_pattern);
+            if let Some(index) = requested
+                .iter()
+                .position(|pattern| pattern == &on_disk_pattern)
+            {
+                matched_pattern = Some(requested[index].clone());
             }
         }
         match matched_pattern {
@@ -879,6 +1019,8 @@ fn untrack_lfs_patterns(file_path: &str, patterns: Vec<String>) -> io::Result<Ve
 
 #[cfg(test)]
 mod tests {
+    use clap::Parser;
+
     use super::*;
 
     #[test]
@@ -950,5 +1092,89 @@ mod tests {
 
         let on_disk = lfs::extract_lfs_patterns(&path).expect("extract");
         assert!(on_disk.is_empty(), "expected empty, got {on_disk:?}");
+    }
+
+    #[test]
+    #[serial_test::serial(cwd)]
+    fn convert_patterns_to_workdir_normalizes_subdirectory_and_backslashes() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let storage = temp.path().join(util::ROOT_DIR);
+        std::fs::create_dir_all(&storage).expect("create storage");
+        std::fs::write(storage.join(util::DATABASE), b"").expect("seed storage marker");
+        let assets = temp.path().join("assets");
+        std::fs::create_dir_all(&assets).expect("create assets dir");
+        let _guard = crate::utils::test::ChangeDirGuard::new(&assets);
+
+        let converted =
+            convert_patterns_to_workdir(vec!["*.bin".to_string(), r"nested\*.dat".to_string()]);
+        assert_eq!(
+            converted,
+            vec![
+                "assets/*.bin".to_string(),
+                "assets/nested/*.dat".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn untrack_lfs_patterns_matches_exact_tokens_and_normalizes_backslashes() {
+        let tmp = tempfile::NamedTempFile::new().expect("tempfile");
+        let path = tmp.path().to_string_lossy().into_owned();
+        let initial = "\u{feff}*.bin filter=lfs diff=lfs merge=lfs -text\n\
+*.binary filter=lfs diff=lfs merge=lfs -text\n\
+assets\\*.bin filter=lfs diff=lfs merge=lfs -text\n";
+        std::fs::write(&path, initial).expect("write attributes");
+
+        let removed =
+            untrack_lfs_patterns(&path, vec!["*.bin".to_string()]).expect("untrack exact pattern");
+        assert_eq!(removed, vec!["*.bin".to_string()]);
+        let remaining = std::fs::read_to_string(&path).expect("read remaining attributes");
+        assert!(remaining.contains("*.binary filter=lfs"));
+        assert!(remaining.contains("assets\\*.bin filter=lfs"));
+        assert!(!remaining.contains("\n*.bin filter=lfs"));
+
+        let removed = untrack_lfs_patterns(&path, vec![r"assets\*.bin".to_string()])
+            .expect("untrack normalized backslash pattern");
+        assert_eq!(removed, vec!["assets/*.bin".to_string()]);
+        let remaining = std::fs::read_to_string(&path).expect("read final attributes");
+        assert!(remaining.contains("*.binary filter=lfs"));
+        assert!(!remaining.contains("assets"));
+    }
+
+    #[derive(Parser)]
+    struct LfsCommandParser {
+        #[command(subcommand)]
+        command: LfsCmds,
+    }
+
+    #[test]
+    fn clap_parses_unlock_with_id_and_no_path() {
+        let parsed = LfsCommandParser::try_parse_from(["lfs", "unlock", "--id", "lock-123"])
+            .expect("unlock --id must not require <PATH>");
+        match parsed.command {
+            LfsCmds::Unlock { path, force, id } => {
+                assert!(path.is_none());
+                assert!(!force);
+                assert_eq!(id.as_deref(), Some("lock-123"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let parsed =
+            LfsCommandParser::try_parse_from(["lfs", "unlock", "--force", "--id", "lock-123"])
+                .expect("unlock --force --id must not require <PATH>");
+        match parsed.command {
+            LfsCmds::Unlock { path, force, id } => {
+                assert!(path.is_none());
+                assert!(force);
+                assert_eq!(id.as_deref(), Some("lock-123"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        assert!(
+            LfsCommandParser::try_parse_from(["lfs", "unlock"]).is_err(),
+            "unlock without <PATH> or --id must remain a usage error"
+        );
     }
 }

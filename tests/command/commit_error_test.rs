@@ -59,7 +59,7 @@ fn make_initial_commit(repo: &Path) {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn nothing_to_commit_returns_exit_128() {
+fn nothing_to_commit_returns_exit_1() {
     let temp = tempdir().unwrap();
     let repo = temp.path().join("repo");
     init_repo(&repo);
@@ -68,7 +68,7 @@ fn nothing_to_commit_returns_exit_128() {
 
     // No changes staged → nothing to commit
     let output = run_libra(&["commit", "-m", "empty", "--no-verify"], &repo);
-    assert_eq!(output.status.code(), Some(128));
+    assert_eq!(output.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         stderr.contains("nothing to commit"),
@@ -78,7 +78,7 @@ fn nothing_to_commit_returns_exit_128() {
 }
 
 #[test]
-fn nothing_to_commit_no_tracked_returns_exit_128() {
+fn nothing_to_commit_no_tracked_returns_exit_1() {
     let temp = tempdir().unwrap();
     let repo = temp.path().join("repo");
     init_repo(&repo);
@@ -86,7 +86,7 @@ fn nothing_to_commit_no_tracked_returns_exit_128() {
 
     // Empty index, no files ever staged
     let output = run_libra(&["commit", "-m", "empty", "--no-verify"], &repo);
-    assert_eq!(output.status.code(), Some(128));
+    assert_eq!(output.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         stderr.contains("nothing to commit"),
@@ -286,7 +286,7 @@ fn assert_commit_refused(repo: &Path, extra: &[&str], expected: &str) {
     let output = run_libra(&args, repo);
     assert_eq!(
         output.status.code(),
-        Some(128),
+        Some(1),
         "exit for {extra:?}: {}",
         String::from_utf8_lossy(&output.stderr)
     );
@@ -305,7 +305,7 @@ fn assert_commit_refused(repo: &Path, extra: &[&str], expected: &str) {
     let json = run_libra(&json_args, repo);
     assert_eq!(
         json.status.code(),
-        Some(128),
+        Some(1),
         "json exit for {extra:?}: {}",
         String::from_utf8_lossy(&json.stderr)
     );

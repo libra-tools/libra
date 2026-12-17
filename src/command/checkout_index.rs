@@ -364,6 +364,7 @@ pub async fn execute_safe(args: CheckoutIndexArgs, output: &OutputConfig) -> Cli
         }
     }
     let cwd = util::cur_dir();
+    let symlinks_enabled = crate::internal::config::core_symlinks().await?;
 
     if !opts.all && !opts.stdin && opts.files.is_empty() {
         if output.is_json() {
@@ -437,6 +438,7 @@ pub async fn execute_safe(args: CheckoutIndexArgs, output: &OutputConfig) -> Cli
         &candidates,
         &storage,
         &workdir,
+        symlinks_enabled,
         CheckoutIo {
             suppress_stderr,
             stderr_writer: &mut stderr,
@@ -574,6 +576,7 @@ fn execute_checkout_plan<W: Write>(
     candidates: &[TargetCandidate],
     storage: &ClientStorage,
     workdir: &Path,
+    symlinks_enabled: bool,
     io: CheckoutIo<'_, W>,
 ) -> CliResult<CheckoutPlanOutcome> {
     let CheckoutIo {
@@ -723,6 +726,7 @@ fn execute_checkout_plan<W: Write>(
                     prefix_target.as_ref(),
                     &mut pinned_root,
                     umask,
+                    symlinks_enabled,
                     temp_stdout.as_deref_mut().map(|w| w as &mut dyn Write),
                     &mut checked_out,
                     &mut temp_entries,
@@ -756,6 +760,7 @@ fn execute_checkout_plan<W: Write>(
                     prefix_target.as_ref(),
                     &mut pinned_root,
                     umask,
+                    symlinks_enabled,
                     temp_stdout.as_deref_mut().map(|w| w as &mut dyn Write),
                     &mut checked_out,
                     &mut temp_entries,
@@ -790,6 +795,7 @@ fn checkout_single_entry(
     prefix_target: Option<&PrefixTarget>,
     pinned_root: &mut Option<fs::File>,
     umask: u32,
+    symlinks_enabled: bool,
     temp_stdout: Option<&mut dyn Write>,
     checked_out: &mut Vec<String>,
     temp_entries: &mut Vec<TempCheckoutRecord>,
@@ -829,6 +835,7 @@ fn checkout_single_entry(
         opts.no_create,
         storage,
         umask,
+        symlinks_enabled,
     )? {
         MaterializeOutcome::Written { refresh_stat } => {
             checked_out.push(display_path.to_string());
@@ -1020,8 +1027,8 @@ fn lexical_normalize(path: &Path) -> PathBuf {
 }
 
 fn lexical_rel_to_workdir(cwd: &Path, workdir: &Path) -> Option<String> {
-    let norm_cwd = lexical_normalize(cwd);
-    let norm_work = lexical_normalize(workdir);
+    let norm_cwd = util::normalize_path_for_comparison(&lexical_normalize(cwd));
+    let norm_work = util::normalize_path_for_comparison(&lexical_normalize(workdir));
     let rel = norm_cwd.strip_prefix(&norm_work).ok()?;
     let key = index_path::key_from_path(rel)?;
     if key.is_empty() || key == "." {
@@ -1035,12 +1042,12 @@ fn resolve_user_path_to_index_key(raw: &str, cwd: &Path, workdir: &Path) -> Opti
     if raw.is_empty() || raw.contains('\0') {
         return None;
     }
-    let norm_work = lexical_normalize(workdir);
+    let norm_work = util::normalize_path_for_comparison(&lexical_normalize(workdir));
     let candidate = Path::new(raw);
     let abs = if candidate.is_absolute() {
-        lexical_normalize(candidate)
+        util::normalize_path_for_comparison(&lexical_normalize(candidate))
     } else {
-        lexical_normalize(&cwd.join(candidate))
+        util::normalize_path_for_comparison(&lexical_normalize(&cwd.join(candidate)))
     };
     let rel = abs.strip_prefix(&norm_work).ok()?;
     let key = index_path::key_from_path(rel)?;
@@ -1303,22 +1310,27 @@ fn finalize_absolute_prefix_anchor(
         }
     }
 
-    let canon_existing = fs::canonicalize(&existing).map_err(|err| {
-        CliError::fatal(format!(
-            "failed to resolve --prefix anchor '{}': {err}",
-            existing.display()
-        ))
-        .with_stable_code(StableErrorCode::IoWriteFailed)
-        .with_exit_code(128)
-    })?;
-    let canon_work = fs::canonicalize(workdir).unwrap_or(norm_work);
-    let canon_storage =
-        fs::canonicalize(storage_dir).unwrap_or_else(|_| lexical_normalize(storage_dir));
+    let canon_existing =
+        util::normalize_canonical_path(fs::canonicalize(&existing).map_err(|err| {
+            CliError::fatal(format!(
+                "failed to resolve --prefix anchor '{}': {err}",
+                existing.display()
+            ))
+            .with_stable_code(StableErrorCode::IoWriteFailed)
+            .with_exit_code(128)
+        })?);
+    let canon_work = util::normalize_canonical_path(fs::canonicalize(workdir).unwrap_or(norm_work));
+    let canon_storage = util::normalize_canonical_path(
+        fs::canonicalize(storage_dir).unwrap_or_else(|_| lexical_normalize(storage_dir)),
+    );
+    let cmp_existing = util::normalize_path_for_comparison(&canon_existing);
+    let cmp_work = util::normalize_path_for_comparison(&canon_work);
+    let cmp_storage = util::normalize_path_for_comparison(&canon_storage);
 
-    if canon_existing == canon_storage
-        || canon_existing.starts_with(&canon_storage)
-        || canon_existing.starts_with(canon_work.join(".libra"))
-        || canon_existing.starts_with(canon_work.join(".git"))
+    if cmp_existing == cmp_storage
+        || cmp_existing.starts_with(&cmp_storage)
+        || cmp_existing.starts_with(cmp_work.join(".libra"))
+        || cmp_existing.starts_with(cmp_work.join(".git"))
     {
         return Err(CliError::fatal(format!(
             "refusing repository metadata target '{}' in --prefix",
@@ -1328,8 +1340,8 @@ fn finalize_absolute_prefix_anchor(
         .with_exit_code(128));
     }
 
-    let cw_comps: Vec<Component<'_>> = canon_work.components().collect();
-    let ce_comps: Vec<Component<'_>> = canon_existing.components().collect();
+    let cw_comps: Vec<Component<'_>> = cmp_work.components().collect();
+    let ce_comps: Vec<Component<'_>> = cmp_existing.components().collect();
     let common_canon = common_component_prefix_len(&cw_comps, &ce_comps);
     if ce_comps[common_canon..].iter().any(
         |comp| matches!(comp, Component::Normal(name) if is_protected_metadata_component(name)),
@@ -1555,6 +1567,7 @@ fn materialize_entry_beneath(
     no_create: bool,
     storage: &ClientStorage,
     umask: u32,
+    symlinks_enabled: bool,
 ) -> CliResult<MaterializeOutcome> {
     let kind = entry.mode & 0o170000;
     let is_gitlink = kind == 0o160000;
@@ -1637,16 +1650,61 @@ fn materialize_entry_beneath(
     if is_symlink {
         let target_bytes =
             load_blob_bytes(storage, &entry.hash, MAX_SYMLINK_TARGET_BYTES, &entry.name)?;
-        beneath::create_symlink_beneath(root_fd, rel, &target_bytes).map_err(|err| {
-            map_beneath_io_err(
-                &format!("failed to create symlink '{}': {err}", rel.display()),
-                &err,
+        if symlinks_enabled {
+            #[cfg(windows)]
+            {
+                return Err(CliError::fatal(format!(
+                    "symbolic links are unsupported on this platform for '{}'",
+                    rel.display()
+                ))
+                .with_stable_code(StableErrorCode::Unsupported));
+            }
+            #[cfg(not(windows))]
+            {
+                beneath::create_symlink_beneath(root_fd, rel, &target_bytes).map_err(|err| {
+                    map_beneath_io_err(
+                        &format!("failed to create symlink '{}': {err}", rel.display()),
+                        &err,
+                    )
+                })?;
+            }
+        } else {
+            let mut cursor = io::Cursor::new(target_bytes);
+            let unix_mode = 0o666 & !umask;
+            beneath::write_regular_file_atomic_beneath_from_reader(
+                root_fd,
+                rel,
+                &mut cursor,
+                Some(unix_mode),
             )
-        })?;
+            .map_err(|err| {
+                map_beneath_io_err(
+                    &format!("failed to write link target '{}': {err}", rel.display()),
+                    &err,
+                )
+            })?;
+        }
         return Ok(MaterializeOutcome::Written { refresh_stat: true });
     }
 
     let bytes = load_blob_bytes(storage, &entry.hash, MAX_CHECKOUT_BLOB_BYTES, &entry.name)?;
+    let workdir = util::try_working_dir().map_err(|err| {
+        CliError::fatal(format!("failed to resolve working tree: {err}"))
+            .with_stable_code(StableErrorCode::IoReadFailed)
+    })?;
+    let bytes = crate::utils::worktree_conversion::smudge_worktree_bytes(
+        &workdir,
+        Path::new(&entry.name),
+        bytes,
+        crate::utils::worktree_conversion::current_eol_config(),
+    )
+    .map_err(|err| {
+        CliError::fatal(format!(
+            "failed to convert line endings for '{}': {err}",
+            entry.name
+        ))
+        .with_stable_code(StableErrorCode::IoWriteFailed)
+    })?;
     let executable = (entry.mode & 0o111) != 0;
     let unix_mode = (if executable { 0o777 } else { 0o666 }) & !umask;
     let mut cursor = io::Cursor::new(bytes);
@@ -2071,6 +2129,7 @@ mod tests {
             None,
             &mut pinned_root,
             0o022,
+            false,
             Some(&mut writer),
             &mut checked_out,
             &mut temp_entries,

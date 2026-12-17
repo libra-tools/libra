@@ -409,15 +409,18 @@ fn grok_updates_oversized_source_is_refused() {
 #[test]
 fn grok_updates_symlink_directory_and_outside_path_are_refused() {
     let session = tempfile::tempdir().expect("session dir");
-    let real = write_jsonl(session.path(), &[thought_line("e", "p", "inside", "t")]);
-    let link = session.path().join("link.jsonl");
-    std::os::unix::fs::symlink(&real, &link).expect("symlink");
-    let link_error = read_grok_updates(session.path(), &link, &GrokReadCursor::default())
-        .expect_err("symlink is refused");
-    assert!(
-        matches!(link_error, GrokUpdatesError::Refused { ref reason, .. } if reason.contains("symlink")),
-        "got {link_error}"
-    );
+    #[cfg(unix)]
+    {
+        let real = write_jsonl(session.path(), &[thought_line("e", "p", "inside", "t")]);
+        let link = session.path().join("link.jsonl");
+        std::os::unix::fs::symlink(&real, &link).expect("symlink");
+        let link_error = read_grok_updates(session.path(), &link, &GrokReadCursor::default())
+            .expect_err("symlink is refused");
+        assert!(
+            matches!(link_error, GrokUpdatesError::Refused { ref reason, .. } if reason.contains("symlink")),
+            "got {link_error}"
+        );
+    }
 
     let directory = session.path().join("not-a-file");
     fs::create_dir(&directory).expect("dir");
@@ -888,7 +891,16 @@ fn grok_hook_does_not_spawn_grok() {
     let cwd_text = cwd.to_string_lossy().to_string();
     let encoded = encode_grok_cwd(&cwd_text);
     assert!(encoded.len() <= 255);
-    assert!(encoded.contains("%2F") || encoded.contains('-'));
+    #[cfg(windows)]
+    assert!(
+        encoded.contains("%5C") || encoded.contains('-'),
+        "encoded cwd must escape Windows separators or hash long paths: {encoded}"
+    );
+    #[cfg(not(windows))]
+    assert!(
+        encoded.contains("%2F") || encoded.contains('-'),
+        "encoded cwd must escape path separators or hash long paths: {encoded}"
+    );
     let updates = write_session_updates(
         sessions.path(),
         &cwd_text,
@@ -910,16 +922,21 @@ fn grok_hook_does_not_spawn_grok() {
     assert!(!outcome.stdout.contains("block"));
     assert!(outcome.complete);
     assert_eq!(stored_thoughts(state.path(), "sess-1"), ["alpha"]);
-    let link = updates.with_file_name("link.jsonl");
-    std::os::unix::fs::symlink(&updates, &link).expect("symlink");
-    let via_link = observe_grok_hook(
-        sessions.path(),
-        state.path(),
-        &hook_event("Stop", "sess-1", &cwd_text, Some(&link.to_string_lossy())),
-        None,
-    );
-    assert!(via_link.refused);
-    assert_eq!(stored_thoughts(state.path(), "sess-1"), ["alpha"]);
+    #[cfg(not(unix))]
+    let _ = updates;
+    #[cfg(unix)]
+    {
+        let link = updates.with_file_name("link.jsonl");
+        std::os::unix::fs::symlink(&updates, &link).expect("symlink");
+        let via_link = observe_grok_hook(
+            sessions.path(),
+            state.path(),
+            &hook_event("Stop", "sess-1", &cwd_text, Some(&link.to_string_lossy())),
+            None,
+        );
+        assert!(via_link.refused);
+        assert_eq!(stored_thoughts(state.path(), "sess-1"), ["alpha"]);
+    }
     let outside = tempfile::tempdir().expect("outside");
     let outside_file = outside.path().join("updates.jsonl");
     fs::write(&outside_file, "{}\n").expect("outside");

@@ -762,7 +762,7 @@ mod tests {
 
         fn probe(root: &std::path::Path) -> Option<bool> {
             let request = super::IoRequest::MarkerProbe {
-                dir: b"nested".to_vec(),
+                dir: super::path_to_bytes(std::path::Path::new("nested")),
                 root: super::path_to_bytes(root),
             };
             let mut wire = Vec::new();
@@ -1132,6 +1132,7 @@ mod tests {
             crate::utils::attributes::ConversionAttributeContext {
                 configured: None,
                 info: vec![],
+                eol: crate::utils::worktree_conversion::EolConfig::default(),
             },
             Some(super::ConversionIndex {
                 oid,

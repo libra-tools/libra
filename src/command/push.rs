@@ -716,15 +716,18 @@ impl From<PushError> for CliError {
                 .with_hint("check network connectivity and retry"),
             PushError::ForceIfIncludesRejected { .. } => CliError::fatal(error.to_string())
                 .with_stable_code(StableErrorCode::ConflictOperationBlocked)
+                .with_exit_code(1)
                 .with_hint("integrate the remote update first: 'libra pull' (or fetch + rebase)")
                 .with_hint(
                     "drop --force-if-includes only if discarding the remote update is intended",
                 ),
             PushError::StaleLease { .. } => CliError::failure(error.to_string())
                 .with_stable_code(StableErrorCode::ConflictOperationBlocked)
+                .with_exit_code(1)
                 .with_hint("fetch first, or pass --force to overwrite intentionally"),
             PushError::NonFastForward { .. } => CliError::fatal(error.to_string())
                 .with_stable_code(StableErrorCode::ConflictOperationBlocked)
+                .with_exit_code(1)
                 .with_hint("pull and integrate remote changes first: 'libra pull'")
                 .with_hint("or use --force to overwrite (data loss risk)"),
             PushError::PartialPushRejected { count, .. } => CliError::failure(error.to_string())
@@ -2003,28 +2006,79 @@ struct LocalReceivePackChild {
     stderr: Option<tokio::process::ChildStderr>,
 }
 
+fn build_local_receive_pack_command(
+    program: &str,
+    target_path: &Path,
+) -> Result<tokio::process::Command, PushError> {
+    #[cfg(unix)]
+    {
+        let mut c = tokio::process::Command::new("sh");
+        c.arg("-c")
+            .arg(format!("{program} \"$1\""))
+            .arg("sh")
+            .arg(target_path);
+        Ok(c)
+    }
+    #[cfg(not(unix))]
+    {
+        // Unlike cmd.exe or raw CreateProcess, the shared Windows tokenizer
+        // preserves native backslashes in both quoted and unquoted executable
+        // paths while still splitting a multi-word receive-pack command into
+        // argv without invoking a shell. Append the repository path as the
+        // final argument, matching Git's local receive-pack invocation.
+        let (envs, executable, args) = parse_local_receive_pack_command(program)?;
+        let mut c = tokio::process::Command::new(executable);
+        c.envs(envs).args(args).arg(target_path);
+        Ok(c)
+    }
+}
+
+#[cfg(not(unix))]
+fn parse_local_receive_pack_command(
+    program: &str,
+) -> Result<(Vec<(String, String)>, String, Vec<String>), PushError> {
+    let parts =
+        crate::utils::command_line::split_windows_command_line(program).map_err(|error| {
+            PushError::LocalPush(format!("invalid receive-pack command '{program}': {error}"))
+        })?;
+    let mut parts = parts.into_iter().peekable();
+    let mut envs = Vec::new();
+    while let Some(token) = parts.peek() {
+        let Some((key, value)) = token.split_once('=') else {
+            break;
+        };
+        let mut bytes = key.bytes();
+        let valid_name = bytes.next().is_some_and(|first| {
+            (first.is_ascii_alphabetic() || first == b'_')
+                && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+        });
+        if !valid_name {
+            break;
+        }
+        let key = key.to_string();
+        let value = value.to_string();
+        parts.next();
+        envs.push((key, value));
+    }
+    let Some(executable) = parts.next() else {
+        return Err(PushError::LocalPush(format!(
+            "invalid receive-pack command '{program}': missing executable"
+        )));
+    };
+    if executable.is_empty() {
+        return Err(PushError::LocalPush(format!(
+            "invalid receive-pack command '{program}': executable cannot be empty"
+        )));
+    }
+    Ok((envs, executable, parts.collect()))
+}
+
 impl LocalReceivePackChild {
     async fn spawn_and_discover(
         program: &str,
         target_path: &Path,
     ) -> Result<(Self, crate::internal::protocol::DiscoveryResult), PushError> {
-        let mut cmd = {
-            #[cfg(unix)]
-            {
-                let mut c = tokio::process::Command::new("sh");
-                c.arg("-c")
-                    .arg(format!("{program} \"$1\""))
-                    .arg("sh")
-                    .arg(target_path);
-                c
-            }
-            #[cfg(not(unix))]
-            {
-                let mut c = tokio::process::Command::new(program);
-                c.arg(target_path);
-                c
-            }
-        };
+        let mut cmd = build_local_receive_pack_command(program, target_path)?;
         cmd.stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
@@ -8040,7 +8094,34 @@ old1 new1 refs/heads/main\n"
         }
         .into();
         assert_eq!(err.stable_code(), StableErrorCode::ConflictOperationBlocked);
-        assert_eq!(err.exit_code(), 128);
+        assert_eq!(err.exit_code(), 1);
+    }
+
+    #[test]
+    fn test_push_error_to_cli_error_refusals_exit_one() {
+        for err in [
+            PushError::NonFastForward {
+                local_ref: "main".to_string(),
+                remote_ref: "refs/heads/main".to_string(),
+            },
+            PushError::ForceIfIncludesRejected {
+                remote_ref: "refs/heads/main".to_string(),
+                tracking_oid: "0".repeat(40),
+            },
+            PushError::StaleLease {
+                remote_ref: "refs/heads/main".to_string(),
+                expected: "0".repeat(40),
+                found: "1".repeat(40),
+            },
+            PushError::PartialPushRejected {
+                url: "https://example.com/repo.git".to_string(),
+                count: 2,
+            },
+        ] {
+            let cli: CliError = err.into();
+            assert_eq!(cli.stable_code(), StableErrorCode::ConflictOperationBlocked);
+            assert_eq!(cli.exit_code(), 1);
+        }
     }
 
     #[test]
@@ -8060,6 +8141,67 @@ old1 new1 refs/heads/main\n"
         }
         .into();
         assert_eq!(err.stable_code(), StableErrorCode::NetworkUnavailable);
+    }
+
+    #[test]
+    fn multi_word_receive_pack_command_preserves_windows_paths_and_arguments() {
+        let parts = crate::utils::command_line::split_windows_command_line(
+            r#""C:\Program Files\Git\git-receive-pack.exe" --stateless-rpc"#,
+        )
+        .expect("quoted multi-word receive-pack command must parse");
+        assert_eq!(
+            parts,
+            vec![
+                r"C:\Program Files\Git\git-receive-pack.exe",
+                "--stateless-rpc"
+            ]
+        );
+        let unquoted = crate::utils::command_line::split_windows_command_line(
+            r#"C:\Git\bin\git-receive-pack.exe --stateless-rpc"#,
+        )
+        .expect("unquoted native receive-pack path must preserve backslashes");
+        assert_eq!(
+            unquoted,
+            vec![r"C:\Git\bin\git-receive-pack.exe", "--stateless-rpc"]
+        );
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn windows_local_receive_pack_command_uses_parsed_program_and_arguments() {
+        for (raw, expected_program) in [
+            (
+                r#""C:\Program Files\Git\git-receive-pack.exe" --stateless-rpc"#,
+                r"C:\Program Files\Git\git-receive-pack.exe",
+            ),
+            (
+                r#"C:\Git\bin\git-receive-pack.exe --stateless-rpc"#,
+                r"C:\Git\bin\git-receive-pack.exe",
+            ),
+        ] {
+            let command = build_local_receive_pack_command(raw, Path::new(r"D:\repo.git"))
+                .expect("receive-pack command should build");
+            let command = command.as_std();
+            assert_eq!(
+                command.get_program(),
+                std::ffi::OsStr::new(expected_program)
+            );
+            let args: Vec<_> = command.get_args().collect();
+            assert_eq!(
+                args,
+                vec![
+                    std::ffi::OsStr::new("--stateless-rpc"),
+                    std::ffi::OsStr::new(r"D:\repo.git"),
+                ]
+            );
+        }
+        let (envs, executable, args) = parse_local_receive_pack_command(
+            r#"GIT_TRACE=1 "C:\Program Files\Git\git-receive-pack.exe" --stateless-rpc"#,
+        )
+        .expect("receive-pack environment assignments should parse");
+        assert_eq!(envs, vec![("GIT_TRACE".to_string(), "1".to_string())]);
+        assert_eq!(executable, r"C:\Program Files\Git\git-receive-pack.exe");
+        assert_eq!(args, vec!["--stateless-rpc".to_string()]);
     }
 
     #[test]

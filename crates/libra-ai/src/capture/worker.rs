@@ -17,6 +17,24 @@ const LOCK_NAME: &str = "agent-capture-recovery-worker.lock";
 #[cfg(debug_assertions)]
 const TEST_HOLD_ENV: &str = "LIBRA_TEST_CAPTURE_WORKER_HOLD_PATH";
 
+/// Windows OS variables needed even by the deliberately empty-environment
+/// detached recovery worker so WinSock/TLS and temp-file APIs can initialize.
+#[cfg(windows)]
+const WINDOWS_WORKER_ENV_ALLOWLIST: &[&str] = &[
+    "SystemRoot",
+    "WINDIR",
+    "COMSPEC",
+    "SYSTEMDRIVE",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "TEMP",
+    "TMP",
+    "PATHEXT",
+    "ProgramData",
+    "NUMBER_OF_PROCESSORS",
+];
+
 /// Best-effort parent-side exclusion avoids launching duplicate children in
 /// the common case. The child independently acquires the same OS advisory
 /// lock, so a crash between spawn and handoff cannot create two active workers.
@@ -43,6 +61,8 @@ fn detached_command(executable: &Path, repo_root: &Path) -> Command {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    #[cfg(windows)]
+    forward_windows_process_essentials(&mut command);
     #[cfg(debug_assertions)]
     forward_test_hold(&mut command);
     #[cfg(unix)]
@@ -79,6 +99,15 @@ fn forward_test_hold(command: &mut Command) {
         command
             .env(crate::utils::pager::LIBRA_TEST_ENV, "1")
             .env(TEST_HOLD_ENV, path);
+    }
+}
+
+#[cfg(windows)]
+fn forward_windows_process_essentials(command: &mut Command) {
+    for name in WINDOWS_WORKER_ENV_ALLOWLIST {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
     }
 }
 
@@ -231,7 +260,6 @@ fn create_private_directory(path: &Path) -> io::Result<()> {
 mod tests {
     use std::{
         fs,
-        path::PathBuf,
         process::{Command, Stdio},
         sync::{Arc, Barrier},
         thread,
@@ -355,42 +383,98 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
+    fn create_directory_reparse(target: &std::path::Path, link: &std::path::Path) {
+        match std::os::windows::fs::symlink_dir(target, link) {
+            Ok(()) => {}
+            Err(error) if error.raw_os_error() == Some(1314) => {
+                let status = Command::new("cmd")
+                    .args(["/C", "mklink", "/J"])
+                    .arg(link)
+                    .arg(target)
+                    .status()
+                    .expect("create directory junction");
+                assert!(status.success(), "create directory junction");
+            }
+            Err(error) => panic!("create directory symlink: {error}"),
+        }
+    }
+
     #[test]
     fn lock_rejects_symlinked_private_directory_or_lock_file() {
         let root = tempfile::tempdir().expect("create worker-lock fixture");
         let target = tempfile::tempdir().expect("create external lock target");
+        let private_link = root.path().join("private");
         #[cfg(unix)]
-        std::os::unix::fs::symlink(target.path(), root.path().join("private"))
-            .expect("create private symlink");
+        {
+            std::os::unix::fs::symlink(target.path(), &private_link)
+                .expect("create private symlink");
+        }
         #[cfg(windows)]
-        std::os::windows::fs::symlink_dir(target.path(), root.path().join("private"))
-            .expect("create private symlink");
+        create_directory_reparse(target.path(), &private_link);
+        #[cfg(not(any(unix, windows)))]
+        return;
         assert!(try_lock(root.path()).is_err());
 
         let second = tempfile::tempdir().expect("create second lock fixture");
-        fs::create_dir(second.path().join("private")).expect("create private directory");
+        #[cfg(unix)]
+        let lock_root = second.path().to_path_buf();
+        #[cfg(windows)]
+        let lock_root = {
+            let lock_root = second.path().join("lock-fixture");
+            fs::create_dir(&lock_root).expect("create lock fixture root");
+            crate::utils::windows_fs::create_private_directory(&lock_root.join("private"))
+                .expect("create protected private directory");
+            lock_root
+        };
+        #[cfg(not(any(unix, windows)))]
+        let lock_root = second.path().to_path_buf();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
-            fs::set_permissions(
-                second.path().join("private"),
-                fs::Permissions::from_mode(0o700),
-            )
-            .expect("secure private directory");
+            let private = lock_root.join("private");
+            fs::create_dir(&private).expect("create private directory");
+            fs::set_permissions(&private, fs::Permissions::from_mode(0o700))
+                .expect("secure private directory");
         }
+        let lock_link = lock_root.join("private").join(LOCK_NAME);
+        let lock_target = target.path().join("lock");
         #[cfg(unix)]
-        std::os::unix::fs::symlink(
-            PathBuf::from(target.path()).join("lock"),
-            second.path().join("private").join(LOCK_NAME),
-        )
-        .expect("create lock symlink");
+        {
+            std::os::unix::fs::symlink(&lock_target, &lock_link).expect("create lock symlink");
+            assert!(try_lock(&lock_root).is_err());
+        }
         #[cfg(windows)]
-        std::os::windows::fs::symlink_file(
-            PathBuf::from(target.path()).join("lock"),
-            second.path().join("private").join(LOCK_NAME),
-        )
-        .expect("create lock symlink");
-        assert!(try_lock(second.path()).is_err());
+        match std::os::windows::fs::symlink_file(&lock_target, &lock_link) {
+            Ok(()) => assert!(try_lock(&lock_root).is_err()),
+            Err(error) if error.raw_os_error() == Some(1314) => {
+                // SeCreateSymbolicLinkPrivilege is commonly unavailable. A
+                // hard link still exercises the lock-file alias rejection path
+                // without skipping the assertion.
+                let private_target = target.path().join("private-target");
+                crate::utils::windows_fs::create_private_directory(&private_target)
+                    .expect("create protected lock target directory");
+                let parent = crate::utils::windows_fs::open_tree(&private_target)
+                    .expect("open protected lock target directory");
+                let file = crate::utils::windows_fs::create_private_file_at(
+                    &parent,
+                    std::ffi::OsStr::new("lock"),
+                )
+                .expect("create protected lock target file");
+                drop(file);
+                drop(parent);
+                fs::hard_link(private_target.join("lock"), &lock_link)
+                    .expect("create hard-linked lock alias");
+                let error =
+                    try_lock(&lock_root).expect_err("a hard-linked lock alias must be rejected");
+                assert!(error.to_string().contains("hard links"), "{error}");
+            }
+            Err(error) => panic!("create lock symlink: {error}"),
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (&lock_link, &lock_target);
+        }
     }
 
     #[test]
@@ -532,5 +616,35 @@ done
             thread::sleep(Duration::from_millis(10));
         };
         assert!(status.success(), "stand-in worker exited with {status}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn detached_command_preserves_windows_process_essentials() {
+        use std::{collections::HashMap, ffi::OsStr};
+
+        let command =
+            super::detached_command(std::path::Path::new("libra.exe"), std::path::Path::new("."));
+        let envs: HashMap<&OsStr, Option<&OsStr>> = command.get_envs().collect();
+        for required in [
+            "SystemRoot",
+            "WINDIR",
+            "COMSPEC",
+            "TEMP",
+            "TMP",
+            "PATHEXT",
+            "USERPROFILE",
+        ] {
+            if std::env::var_os(required).is_some() {
+                assert!(
+                    envs.contains_key(OsStr::new(required)),
+                    "detached worker dropped required Windows environment variable {required}"
+                );
+            }
+        }
+        assert!(
+            !envs.contains_key(OsStr::new("LIBRA_STORAGE_SECRET_KEY")),
+            "detached worker must keep dropping unrelated secret variables"
+        );
     }
 }

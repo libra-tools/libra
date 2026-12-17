@@ -443,7 +443,7 @@ stderr (see Error Handling) rather than a partial-success porcelain report.
   `<expect>` OID (which may be abbreviated).
 
 A lease mismatch is reported as a non-fast-forward rejection (`LBR-CONFLICT-002`, exit
-`128`) before any object is collected, packed, or sent. `--force` and `--force-with-lease`
+`1`) before any object is collected, packed, or sent. `--force` and `--force-with-lease`
 are mutually exclusive (clap rejects the combination, exit `2`).
 
 ## Refspec Semantics
@@ -501,9 +501,10 @@ reducing the expressiveness of the command for scripted or agent-driven workflow
 
 Note on `--all`/`--branches` differences from Git: Libra validates all branch updates before
 sending (pre-send all-or-nothing: any non-fast-forward branch rejects the entire push with
-`LBR-CONFLICT-002` and exit 128 without writing other branches, whereas Git pushes fast-forward
-branches and exits 1). If a failure occurs *after* sending starts (for example, mid-way through
-committing refs on a local Git target), already-committed target refs are not rolled back —
+`LBR-CONFLICT-002` and exit 1 without writing other branches, whereas Git pushes fast-forward
+branches in the same invocation; both exit 1). If a failure occurs *after* sending starts
+(for example, mid-way through committing refs on a local Git target), already-committed
+target refs are not rolled back —
 re-running `libra push --all` converges the target refs, and for a configured remote you can
 refresh local tracking refs with `libra fetch <remote> +refs/heads/<branch>:refs/remotes/<remote>/<branch>`.
 Additionally, `libra push --all` still refuses a detached `HEAD` (`LBR-REPO-003`), unlike Git.
@@ -580,7 +581,8 @@ trigger a fuzzy match suggestion via edit distance.
 | SSH public-key rejection during discovery | `LBR-AUTH-002` | 128 | Check the selected key, SSH agent and repository access; see the [SSH setup guide](https://libra.tools/en/docs/getting-started/ssh) |
 | Discovery failed | `LBR-NET-001` | 128 | "check the remote URL and network connectivity" |
 | Network timeout | `LBR-NET-001` | 128 | "check network connectivity and retry" |
-| Non-fast-forward | `LBR-CONFLICT-002` | 128 | "pull first, or use --force (data loss risk)" |
+| Non-fast-forward / stale lease / `--force-if-includes` refusal | `LBR-CONFLICT-002` | 1 | "pull first, or use --force (data loss risk)" |
+| Partial multi-ref rejection | `LBR-CONFLICT-002` | 1 | "pull first, or use --force (data loss risk)" |
 | Object collection failed | `LBR-INTERNAL-001` | 128 | Issues URL |
 | Pack encoding failed | `LBR-INTERNAL-001` | 128 | Issues URL |
 | Remote unpack failed | `LBR-NET-002` | 128 | "retry or check server logs" |

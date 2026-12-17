@@ -457,7 +457,9 @@ pub fn write_regular_file_beneath(
 /// descriptor. On Windows, the leaf handle is opened with
 /// `FILE_FLAG_OPEN_REPARSE_POINT`, verified to be a non-reparse regular file
 /// beneath `root` via `assert_handle_beneath`, and unlinked via
-/// `SetFileInformationByHandle(FileDispositionInfo)` on that exact handle.
+/// `SetFileInformationByHandle(FileDispositionInfoEx)` on that exact handle,
+/// ignoring a read-only attribute without clearing it on hard-linked aliases
+/// when the filesystem supports it.
 pub fn remove_regular_file_beneath(root: &fs::File, rel: &Path) -> io::Result<()> {
     if rel.is_absolute() || is_root_rel(rel) {
         return Err(io::Error::new(
@@ -610,8 +612,10 @@ pub fn write_regular_file_atomic_beneath_from_reader(
 /// component.
 ///
 /// Missing parent directories are created strictly relative to `root`. An
-/// existing directory at the leaf fails closed. On non-Unix platforms this
-/// returns [`io::ErrorKind::Unsupported`].
+/// existing directory at the leaf fails closed. On Windows the target bytes
+/// are materialized as a regular file, matching Git's `core.symlinks=false`
+/// checkout representation; other non-Unix platforms return
+/// [`io::ErrorKind::Unsupported`].
 pub fn create_symlink_beneath(root: &fs::File, rel: &Path, target: &[u8]) -> io::Result<()> {
     let (parents, leaf) = split_beneath_components(rel)?;
     create_symlink_beneath_platform(root, &parents, &leaf, target)
@@ -1498,7 +1502,17 @@ fn write_regular_file_atomic_beneath_platform(
     write_regular_file_atomic_beneath_windows_with(root, parents, leaf, write_content)
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn create_symlink_beneath_platform(
+    root: &fs::File,
+    parents: &[std::ffi::OsString],
+    leaf: &std::ffi::OsStr,
+    target: &[u8],
+) -> io::Result<()> {
+    write_regular_file_atomic_beneath_windows(root, parents, leaf, target)
+}
+
+#[cfg(not(any(unix, windows)))]
 fn create_symlink_beneath_platform(
     root: &fs::File,
     parents: &[std::ffi::OsString],
@@ -2594,11 +2608,20 @@ fn open_windows_nofollow(
         // symlink_metadata and must keep working under beneath.
         FILE_READ_ATTRIBUTES | SYNCHRONIZE
     };
+    // Directory pins omit FILE_SHARE_DELETE so the cached root or a traversed
+    // ancestor cannot be renamed/removed while it is held. Keep write sharing
+    // so normal child create/delete/rename operations still work. Leaf handles
+    // retain full sharing and may be replaced by atomic writers.
+    let share_access = if require_dir && !allow_reparse_leaf && !read_data {
+        FILE_SHARE_READ | FILE_SHARE_WRITE
+    } else {
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
+    };
     let handle = unsafe {
         CreateFileW(
             wide.as_ptr(),
             desired_access,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            share_access,
             ptr::null(),
             OPEN_EXISTING,
             FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
@@ -2706,7 +2729,6 @@ fn remove_regular_file_beneath_platform(
     allow_symlink: bool,
 ) -> io::Result<()> {
     use std::{
-        mem::size_of,
         os::windows::io::{AsRawHandle, FromRawHandle},
         ptr,
     };
@@ -2715,9 +2737,9 @@ fn remove_regular_file_beneath_platform(
         Foundation::{HANDLE, INVALID_HANDLE_VALUE},
         Storage::FileSystem::{
             BY_HANDLE_FILE_INFORMATION, CreateFileW, DELETE, FILE_ATTRIBUTE_REPARSE_POINT,
-            FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-            FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FileDispositionInfo, GetFileInformationByHandle,
-            OPEN_EXISTING, SYNCHRONIZE, SetFileInformationByHandle,
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ, FILE_WRITE_ATTRIBUTES, GetFileInformationByHandle, OPEN_EXISTING,
+            SYNCHRONIZE,
         },
     };
 
@@ -2741,7 +2763,7 @@ fn remove_regular_file_beneath_platform(
     let handle = unsafe {
         CreateFileW(
             wide.as_ptr(),
-            DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            DELETE | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | SYNCHRONIZE,
             FILE_SHARE_READ,
             ptr::null(),
             OPEN_EXISTING,
@@ -2775,19 +2797,7 @@ fn remove_regular_file_beneath_platform(
     }
     let file = fs::File::from(owned);
     assert_handle_beneath(&file, &root_path)?;
-    let disp = FILE_DISPOSITION_INFO { DeleteFile: true };
-    let set_ok = unsafe {
-        SetFileInformationByHandle(
-            file.as_raw_handle() as HANDLE,
-            FileDispositionInfo,
-            (&disp as *const FILE_DISPOSITION_INFO).cast(),
-            size_of::<FILE_DISPOSITION_INFO>() as u32,
-        )
-    };
-    if set_ok == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
+    crate::utils::windows_fs::delete_file_handle_ignoring_readonly(&file)
 }
 
 #[cfg(windows)]
@@ -3719,7 +3729,31 @@ fn nofollow_identity(root: &fs::File, rel: &Path) -> io::Result<(u64, u64)> {
         let stat = stat_nofollow(root, rel)?;
         Ok((stat.st_dev as u64, stat.st_ino as u64))
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+
+        use windows_sys::Win32::Foundation::HANDLE;
+
+        let parent = rel.parent().filter(|parent| !is_root_rel(parent));
+        let name = rel.file_name().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "beneath identity missing file name",
+            )
+        })?;
+        let dir = match parent {
+            Some(parent) => open_beneath_platform(root, parent)?,
+            None => dup_file(root)?,
+        };
+        let root_path = final_path_name(root.as_raw_handle() as HANDLE)?;
+        let dir_path = final_path_name(dir.as_raw_handle() as HANDLE)?;
+        let file = open_windows_nofollow(&dir_path.join(name), false, false, false)?;
+        assert_handle_beneath(&file, &root_path)?;
+        drop(dir);
+        crate::utils::windows_fs::identity(&file)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = (root, rel);
         Err(io::Error::new(
@@ -4214,6 +4248,25 @@ mod tests {
         assert_eq!(
             fs::read(outside.path().join("victim.txt")).unwrap(),
             b"original\n"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn create_symlink_beneath_materializes_link_target_as_regular_file() {
+        let root_dir = tempfile::tempdir().expect("root");
+        let root = open_root(root_dir.path()).expect("open root");
+
+        create_symlink_beneath(&root, Path::new("dir/link.txt"), b"../target with space")
+            .expect("materialize link target");
+
+        let path = root_dir.path().join("dir/link.txt");
+        let metadata = fs::symlink_metadata(&path).expect("link metadata");
+        assert!(metadata.is_file());
+        assert!(!metadata.file_type().is_symlink());
+        assert_eq!(
+            fs::read(&path).expect("read target bytes"),
+            b"../target with space"
         );
     }
 

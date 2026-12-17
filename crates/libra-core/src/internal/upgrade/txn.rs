@@ -1473,6 +1473,20 @@ mod tests {
 }
 
 #[cfg(all(test, windows))]
+fn owned_install_dir_fixture() -> (tempfile::TempDir, InstallDir) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let path = temp.path().canonicalize().expect("canonical path");
+    // `%TEMP%` may inherit writable ACEs for local groups (for example sandbox
+    // service accounts). Give these validation tests a protected owner-only
+    // directory, matching a real user-owned install directory.
+    std::fs::remove_dir(&path).expect("remove inherited temp directory");
+    crate::utils::windows_fs::create_private_directory(&path)
+        .expect("create owner-only temp directory");
+    let dir = InstallDir::open_validated(&path).expect("validated install dir");
+    (temp, dir)
+}
+
+#[cfg(all(test, windows))]
 mod windows_tests {
     use std::{fs::File, os::windows::io::FromRawHandle, ptr::null_mut};
 
@@ -1489,10 +1503,7 @@ mod windows_tests {
     }
 
     fn install_dir() -> (tempfile::TempDir, InstallDir) {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let path = temp.path().canonicalize().expect("canonical path");
-        let dir = InstallDir::open_validated(&path).expect("validated install dir");
-        (temp, dir)
+        super::owned_install_dir_fixture()
     }
 
     #[test]
@@ -1572,9 +1583,7 @@ mod windows_rollback_tests {
 
     #[test]
     fn rollback_replaces_the_installed_candidate_atomically() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let path = temp.path().canonicalize().expect("canonical path");
-        let dir = InstallDir::open_validated(&path).expect("validated install dir");
+        let (_temp, dir) = super::owned_install_dir_fixture();
         let old = b"OLD";
         let new = b"NEW";
         dir.write_file_atomic(TARGET_BINARY_NAME, new, 0o755)

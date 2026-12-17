@@ -684,8 +684,8 @@ fn should_ignore_with_matcher<E>(
 }
 
 fn path_is_tracked_or_unknown_encoding(path: &Path, index: &Index) -> bool {
-    match path.to_str() {
-        Some(path_str) => index.tracked(path_str, 0),
+    match crate::utils::index_path::key_from_path(path) {
+        Some(key) => index.tracked(&key, 0),
         // The current index API is UTF-8 keyed. Preserve visibility for paths we cannot
         // look up instead of silently treating a possibly tracked path as untracked.
         None => true,
@@ -840,6 +840,44 @@ mod tests {
                 &Default::default(),
             ),
             "unknown-encoding paths should be excluded from OnlyIgnored like tracked entries"
+        );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    #[serial_test::serial(cwd, env)]
+    async fn should_ignore_resolves_tracked_subdir_path_with_native_separators() {
+        use git_internal::{hash::ObjectHash, internal::index::IndexEntry};
+
+        let repo = tempdir().unwrap();
+        crate::utils::test::setup_with_new_libra_in(repo.path()).await;
+        let _guard = crate::utils::test::ChangeDirGuard::new(repo.path());
+        fs::write(repo.path().join(".libraignore"), "sub/\n").unwrap();
+
+        let mut index = Index::new();
+        index.add(IndexEntry::new_from_blob(
+            "sub/tracked.txt".to_string(),
+            ObjectHash::default(),
+            0,
+        ));
+        assert!(index.tracked("sub/tracked.txt", 0));
+
+        let tracked_native = PathBuf::from(r"sub\tracked.txt");
+        assert!(
+            !should_ignore(&tracked_native, IgnorePolicy::Respect, &index),
+            "a tracked subdirectory file must remain visible despite the ignore rule"
+        );
+        assert!(
+            should_ignore(
+                &PathBuf::from(r"sub\untracked.txt"),
+                IgnorePolicy::Respect,
+                &index
+            ),
+            "an untracked sibling must still be ignored"
+        );
+        assert!(
+            should_ignore(&tracked_native, IgnorePolicy::OnlyIgnored, &index),
+            "OnlyIgnored keeps its existing tracked-entry semantics"
         );
     }
 }

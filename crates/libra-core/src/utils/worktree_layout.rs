@@ -113,12 +113,17 @@ fn absolute(path: &Path) -> io::Result<PathBuf> {
 /// entire destination first would hide an escaping symlink from no-follow checks.
 fn managed_relative(common: &Path, path: &Path) -> io::Result<(PathBuf, PathBuf)> {
     let common_absolute = absolute(common)?;
-    let canonical = fs::canonicalize(&common_absolute)
-        .map_err(|error| context("resolve common worktree storage", common, error))?;
+    let canonical = util::normalize_canonical_path(
+        fs::canonicalize(&common_absolute)
+            .map_err(|error| context("resolve common worktree storage", common, error))?,
+    );
     let absolute = absolute(path)?;
-    let relative = absolute
-        .strip_prefix(&common_absolute)
-        .or_else(|_| absolute.strip_prefix(&canonical))
+    let common_cmp = util::normalize_path_for_comparison(&common_absolute);
+    let canonical_cmp = util::normalize_path_for_comparison(&canonical);
+    let absolute_cmp = util::normalize_path_for_comparison(&absolute);
+    let relative = absolute_cmp
+        .strip_prefix(&common_cmp)
+        .or_else(|_| absolute_cmp.strip_prefix(&canonical_cmp))
         .map_err(|_| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -306,12 +311,17 @@ pub fn validate_linked_destination_reviewed(
     destination: &Path,
 ) -> io::Result<()> {
     let expected = linked_root_reviewed(common, name);
-    let canonical_common = fs::canonicalize(common)
-        .map_err(|error| context("resolve common worktree storage", common, error))?;
+    let canonical_common = util::normalize_canonical_path(
+        fs::canonicalize(common)
+            .map_err(|error| context("resolve common worktree storage", common, error))?,
+    );
     let target = util::canonicalize_deepest_existing(destination)?;
     let expected = util::canonicalize_deepest_existing(expected)?;
-    if target.starts_with(&canonical_common) {
-        if target != expected {
+    let target_cmp = util::normalize_path_for_comparison(&target);
+    let expected_cmp = util::normalize_path_for_comparison(&expected);
+    let common_cmp = util::normalize_path_for_comparison(&canonical_common);
+    if target_cmp.starts_with(&common_cmp) {
+        if target_cmp != expected_cmp {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!(
@@ -321,7 +331,7 @@ pub fn validate_linked_destination_reviewed(
             ));
         }
         validate_managed_path(common, destination)?;
-    } else if canonical_common.starts_with(&target) {
+    } else if common_cmp.starts_with(&target_cmp) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!(
@@ -329,7 +339,9 @@ pub fn validate_linked_destination_reviewed(
                 destination.display()
             ),
         ));
-    } else if absolute(destination)?.starts_with(absolute(common)?) {
+    } else if util::normalize_path_for_comparison(&absolute(destination)?)
+        .starts_with(util::normalize_path_for_comparison(&absolute(common)?))
+    {
         // A syntactically internal path may resolve outside through a symlink.
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -529,7 +541,7 @@ mod tests {
         with_request_scope_sync(Some(scope), || {
             assert_eq!(
                 current_common_storage().unwrap(),
-                common.canonicalize().unwrap()
+                util::normalize_canonical_path(common.canonicalize().unwrap())
             );
         });
     }

@@ -1,5 +1,3 @@
-#![cfg_attr(windows, feature(windows_by_handle))]
-
 //! Binary entry point for the `libra` CLI.
 //!
 //! Responsibilities, in order:
@@ -768,7 +766,7 @@ fn panic_payload_is_stdout_broken_pipe(payload: &(dyn Any + Send)) -> bool {
 fn message_is_stdout_broken_pipe(message: &str) -> bool {
     let lower = message.to_ascii_lowercase();
     lower.contains("failed printing to stdout")
-        && (lower.contains("broken pipe") || lower.contains("os error 32"))
+        && libra::utils::error::message_indicates_broken_pipe(message)
 }
 
 /// Flush OTLP telemetry (feature-gated). MUST be called explicitly before

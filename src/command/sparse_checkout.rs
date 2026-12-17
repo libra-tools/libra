@@ -963,7 +963,7 @@ pub(crate) async fn apply_sparse_rules_to_index_and_worktree(
                     }
                 }
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                    materialize_entry_beneath(&workdir_root, rel, entry)?;
+                    materialize_entry_beneath(&workdir, &workdir_root, rel, entry)?;
                     crate::utils::index_ext::set_skip_worktree(&mut index, &entry.name, false);
                     index_changed = true;
                     summary.materialized += 1;
@@ -1166,10 +1166,15 @@ pub(crate) fn materialize_entry_nofollow(
         ))
         .with_stable_code(StableErrorCode::IoReadFailed)
     })?;
-    materialize_entry_beneath(&workdir_root, rel, entry)
+    materialize_entry_beneath(workdir, &workdir_root, rel, entry)
 }
 
-fn materialize_entry_beneath(workdir_root: &File, rel: &Path, entry: &IndexEntry) -> CliResult<()> {
+fn materialize_entry_beneath(
+    workdir: &Path,
+    workdir_root: &File,
+    rel: &Path,
+    entry: &IndexEntry,
+) -> CliResult<()> {
     validate_rel_path_safe(rel)?;
 
     let entry_kind = entry.mode & 0o170000;
@@ -1203,12 +1208,19 @@ fn materialize_entry_beneath(workdir_root: &File, rel: &Path, entry: &IndexEntry
         return Ok(());
     }
 
+    let bytes = crate::utils::worktree_conversion::smudge_worktree_bytes(
+        workdir,
+        rel,
+        blob.data,
+        crate::utils::worktree_conversion::current_eol_config(),
+    )
+    .map_err(|e| map_worktree_io_error("convert line endings", rel, e, true))?;
     let unix_mode = if entry.mode == 0o100755 {
         Some(0o755)
     } else {
         Some(0o644)
     };
-    beneath::write_regular_file_atomic_beneath(workdir_root, rel, &blob.data, unix_mode)
+    beneath::write_regular_file_atomic_beneath(workdir_root, rel, &bytes, unix_mode)
         .map_err(|e| map_worktree_io_error("materialize", rel, e, true))?;
     Ok(())
 }

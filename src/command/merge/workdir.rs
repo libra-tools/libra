@@ -67,13 +67,14 @@ use crate::{
     utils::{
         attributes::{self, AttributeState},
         error::{CliError, CliResult, StableErrorCode},
+        index_path,
         object_ext::TreeExt,
         output::{OutputConfig, emit_json_data},
-        path, util, worktree,
+        path, path_case, util, worktree,
     },
 };
 
-pub(crate) fn write_workdir_entry(
+pub(crate) async fn write_workdir_entry(
     workdir: &Path,
     relative: &Path,
     mode: TreeItemMode,
@@ -82,12 +83,12 @@ pub(crate) fn write_workdir_entry(
     if mode == TreeItemMode::Link {
         return write_workdir_symlink(workdir, relative, content);
     }
-    write_workdir_file_with_mode(
-        workdir,
-        relative,
-        content,
-        mode == TreeItemMode::BlobExecutable,
-    )
+    let executable = mode == TreeItemMode::BlobExecutable;
+    if crate::utils::lfs::parse_pointer_data(content).is_none() {
+        return write_workdir_file_with_mode(workdir, relative, content, executable);
+    }
+    let file_path = prepare_workdir_file_target(workdir, relative)?;
+    crate::utils::lfs_smudge::write_worktree_entry(&file_path, content, executable).await
 }
 
 pub(crate) fn write_workdir_symlink(
@@ -139,14 +140,24 @@ pub(crate) fn ensure_no_untracked_conflicts(
 ) -> Result<(), PullMergeError> {
     let untracked_paths =
         worktree::untracked_workdir_paths(current_index).map_err(PullMergeError::IndexLoad)?;
+    let workdir = util::try_working_dir()
+        .map_err(|error| PullMergeError::WorktreeCheck(error.to_string()))?;
+    let ignore_case = path_case::effective_ignore_case_for_dir_sync(&workdir)
+        .map_err(|error| PullMergeError::WorktreeCheck(error.to_string()))?;
     for untracked in &untracked_paths {
         for path in paths {
-            if untracked != path && untracked.starts_with(path) {
+            let same = worktree::paths_equal_with_ignore_case(untracked, path, ignore_case);
+            let nested = if ignore_case {
+                !same && path_case::path_starts_with_casefold(untracked, path)
+            } else {
+                untracked != path && untracked.starts_with(path)
+            };
+            if nested {
                 return Err(PullMergeError::UntrackedDirectoryOverwrite {
                     dir: path.display().to_string(),
                 });
             }
-            if worktree::paths_conflict(untracked, path) {
+            if worktree::paths_conflict_with_ignore_case(untracked, path, ignore_case) {
                 return Err(PullMergeError::UntrackedOverwrite {
                     path: untracked.display().to_string(),
                 });
@@ -158,7 +169,7 @@ pub(crate) fn ensure_no_untracked_conflicts(
         // sitting exactly there WOULD be replaced by the directory placeholder
         // `restore` creates for a `160000` entry (ADR-MG-01).
         for path in gitlink_paths {
-            if untracked == path {
+            if worktree::paths_equal_with_ignore_case(untracked, path, ignore_case) {
                 return Err(PullMergeError::UntrackedOverwrite {
                     path: untracked.display().to_string(),
                 });
@@ -183,6 +194,12 @@ pub(crate) fn write_workdir_file_with_mode(
     content: &[u8],
     executable: bool,
 ) -> Result<(), String> {
+    let file_path = prepare_workdir_file_target(workdir, relative)?;
+    crate::utils::worktree_blob::write_worktree_blob(&file_path, content, executable)
+        .map_err(|error| format!("failed to write {}: {error}", file_path.display()))
+}
+
+fn prepare_workdir_file_target(workdir: &Path, relative: &Path) -> Result<PathBuf, String> {
     let file_path = workdir.join(relative);
     if let Some(parent) = file_path.parent() {
         clear_ancestor_files(workdir, relative)?;
@@ -191,8 +208,7 @@ pub(crate) fn write_workdir_file_with_mode(
     }
     refuse_symlink_components(workdir, relative)?;
     clear_write_target(&file_path)?;
-    crate::utils::worktree_blob::write_worktree_blob(&file_path, content, executable)
-        .map_err(|error| format!("failed to write {}: {error}", file_path.display()))
+    Ok(file_path)
 }
 
 pub(crate) fn clear_ancestor_files(workdir: &Path, relative: &Path) -> Result<(), String> {
@@ -204,8 +220,12 @@ pub(crate) fn clear_ancestor_files(workdir: &Path, relative: &Path) -> Result<()
         }
         let full = workdir.join(ancestor);
         match fs::symlink_metadata(&full) {
-            Ok(meta) if !meta.is_dir() && !meta.file_type().is_symlink() => {
-                fs::remove_file(&full).map_err(|error| {
+            Ok(meta)
+                if !meta.is_dir()
+                    && !meta.file_type().is_symlink()
+                    && !crate::utils::worktree_blob::metadata_is_directory_reparse(&meta) =>
+            {
+                crate::utils::worktree_blob::remove_worktree_entry(&full).map_err(|error| {
                     format!(
                         "failed to replace the file {} with a directory: {error}",
                         ancestor.display()
@@ -222,8 +242,10 @@ pub(crate) fn clear_write_target(full: &Path) -> Result<(), String> {
     let Ok(meta) = fs::symlink_metadata(full) else {
         return Ok(());
     };
-    if meta.file_type().is_symlink() {
-        return fs::remove_file(full).map_err(|error| {
+    if meta.file_type().is_symlink()
+        || crate::utils::worktree_blob::metadata_is_directory_reparse(&meta)
+    {
+        return crate::utils::worktree_blob::remove_worktree_entry(full).map_err(|error| {
             format!(
                 "failed to replace symbolic link {}: {error}",
                 full.display()
@@ -243,7 +265,8 @@ pub(crate) fn clear_write_target(full: &Path) -> Result<(), String> {
     // its inode changes and a hard-linked alias elsewhere keeps the old
     // content and mode), so writing through the old inode would corrupt such
     // an alias and keep stale permissions.
-    fs::remove_file(full).map_err(|error| format!("failed to replace {}: {error}", full.display()))
+    crate::utils::atomic_write::remove_file_allow_readonly(full)
+        .map_err(|error| format!("failed to replace {}: {error}", full.display()))
 }
 
 pub(crate) fn refuse_symlink_components(workdir: &Path, relative: &Path) -> Result<(), String> {
@@ -252,7 +275,10 @@ pub(crate) fn refuse_symlink_components(workdir: &Path, relative: &Path) -> Resu
         if dir.as_os_str().is_empty() {
             break;
         }
-        if fs::symlink_metadata(workdir.join(dir)).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        if fs::symlink_metadata(workdir.join(dir)).is_ok_and(|meta| {
+            meta.file_type().is_symlink()
+                || crate::utils::worktree_blob::metadata_is_directory_reparse(&meta)
+        }) {
             return Err(format!(
                 "refusing to write '{}' through the symbolic link '{}'",
                 relative.display(),
@@ -278,8 +304,10 @@ pub(crate) fn refuse_symlink_traversal(
                 break;
             }
             if !removed.contains(&dir.to_path_buf())
-                && fs::symlink_metadata(workdir.join(dir))
-                    .is_ok_and(|meta| meta.file_type().is_symlink())
+                && fs::symlink_metadata(workdir.join(dir)).is_ok_and(|meta| {
+                    meta.file_type().is_symlink()
+                        || crate::utils::worktree_blob::metadata_is_directory_reparse(&meta)
+                })
             {
                 return Err(PullMergeError::WorkdirReset(format!(
                     "refusing to touch '{}' through the symbolic link '{}'",
@@ -337,7 +365,10 @@ pub(crate) fn directory_content_outside(
                     entry.path().display()
                 ))
             })?;
-            if file_type.is_dir() && !file_type.is_symlink() {
+            let is_directory_reparse = fs::symlink_metadata(entry.path()).is_ok_and(|meta| {
+                crate::utils::worktree_blob::metadata_is_directory_reparse(&meta)
+            });
+            if file_type.is_dir() && !file_type.is_symlink() && !is_directory_reparse {
                 stack.push(entry.path());
                 continue;
             }
@@ -355,7 +386,10 @@ pub(crate) fn directory_content_outside(
 }
 
 pub(crate) fn remove_empty_dir_tree(dir: &Path) -> std::io::Result<()> {
-    if fs::symlink_metadata(dir)?.file_type().is_symlink() {
+    let meta = fs::symlink_metadata(dir)?;
+    if meta.file_type().is_symlink()
+        || crate::utils::worktree_blob::metadata_is_directory_reparse(&meta)
+    {
         return Err(std::io::Error::other(format!(
             "{} is a symbolic link",
             dir.display()
@@ -364,7 +398,9 @@ pub(crate) fn remove_empty_dir_tree(dir: &Path) -> std::io::Result<()> {
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let file_type = entry.file_type()?;
-        if file_type.is_dir() && !file_type.is_symlink() {
+        let is_directory_reparse = fs::symlink_metadata(entry.path())
+            .is_ok_and(|meta| crate::utils::worktree_blob::metadata_is_directory_reparse(&meta));
+        if file_type.is_dir() && !file_type.is_symlink() && !is_directory_reparse {
             remove_empty_dir_tree(&entry.path())?;
         } else {
             return Err(std::io::Error::other(format!(
@@ -387,26 +423,38 @@ pub(crate) fn prune_empty_parents(workdir: &Path, relative: &Path) {
     }
 }
 
-pub(crate) fn reset_workdir_tracked_only(
+pub(crate) async fn reset_workdir_tracked_only(
     current_index: &Index,
     new_index: &Index,
 ) -> Result<(), PullMergeError> {
     let workdir = util::working_dir();
     let untracked_paths =
         worktree::untracked_workdir_paths(current_index).map_err(PullMergeError::IndexLoad)?;
+    let ignore_case = path_case::effective_ignore_case_for_dir_sync(&workdir)
+        .map_err(|error| PullMergeError::WorktreeCheck(error.to_string()))?;
     for untracked in &untracked_paths {
         for target_path in new_index.tracked_files() {
             if is_gitlink_index_path(new_index, &target_path).unwrap_or(false) {
                 continue;
             }
-            if untracked != &target_path && untracked.starts_with(&target_path) {
+            let same = worktree::paths_equal_with_ignore_case(untracked, &target_path, ignore_case);
+            let nested = if ignore_case {
+                !same && path_case::path_starts_with_casefold(untracked, &target_path)
+            } else {
+                untracked != &target_path && untracked.starts_with(&target_path)
+            };
+            if nested {
                 return Err(PullMergeError::UntrackedDirectoryOverwrite {
                     dir: target_path.display().to_string(),
                 });
             }
         }
     }
-    if let Some(conflict) = worktree::untracked_overwrite_path(&untracked_paths, new_index) {
+    if let Some(conflict) = worktree::untracked_overwrite_path_with_ignore_case(
+        &untracked_paths,
+        new_index,
+        ignore_case,
+    ) {
         return Err(PullMergeError::UntrackedOverwrite {
             path: conflict.display().to_string(),
         });
@@ -438,29 +486,24 @@ pub(crate) fn reset_workdir_tracked_only(
         // `exists()` FOLLOWS symlinks, so a dangling tracked link would
         // survive and then block the write of a path beneath it (MG-04: a
         // tracked symlink `foo` giving way to the directory `foo/`).
-        if let Ok(meta) = fs::symlink_metadata(&full_path) {
-            if meta.file_type().is_dir() {
-                fs::remove_dir(&full_path).map_err(|error| {
-                    PullMergeError::WorkdirReset(format!("failed to remove directory: {error}"))
-                })?;
-            } else {
-                fs::remove_file(&full_path).map_err(|error| {
-                    PullMergeError::WorkdirReset(format!("failed to remove file: {error}"))
-                })?;
-            }
+        if fs::symlink_metadata(&full_path).is_ok() {
+            crate::utils::worktree_blob::remove_worktree_entry(&full_path).map_err(|error| {
+                PullMergeError::WorkdirReset(format!("failed to remove entry: {error}"))
+            })?;
             prune_empty_parents(&workdir, path_buf);
         }
     }
 
     for path_buf in new_index.tracked_files() {
-        if let Some(entry) = new_index.get(path_to_index_key(&path_buf)?, 0) {
+        let path_key = index_path::normalize(path_to_index_key(&path_buf)?);
+        if let Some(entry) = new_index.get(path_key.as_ref(), 0) {
             // Pass-through gitlink: nothing to materialize in the working tree.
             if entry.mode & 0o170000 == 0o160000 {
                 continue;
             }
             // A path whose result already matches HEAD need not be rewritten;
             // preserving its mtime also preserves unrelated working-tree edits.
-            if let Some(current) = current_index.get(path_to_index_key(&path_buf)?, 0)
+            if let Some(current) = current_index.get(path_key.as_ref(), 0)
                 && current.hash == entry.hash
                 && current.mode == entry.mode
             {
@@ -479,6 +522,7 @@ pub(crate) fn reset_workdir_tracked_only(
                 index_mode_to_tree_item_mode(entry.mode)?,
                 &blob.data,
             )
+            .await
             .map_err(PullMergeError::WorkdirReset)?;
         }
     }

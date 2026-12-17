@@ -1112,6 +1112,10 @@ impl InvestigateRunStore {
                 "run cleanup reached its deadline; keep the run and inspect its bounded input before retrying",
             ));
         }
+        // The bounded root handle deliberately omits Windows delete sharing so
+        // ancestors stay pinned during cleanup. Release it before unlinking the
+        // finished run directory itself.
+        drop(root);
         fs::remove_dir_all(&dir).map_err(|error| {
             io::Error::new(
                 error.kind(),

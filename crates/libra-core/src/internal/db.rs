@@ -829,14 +829,14 @@ pub async fn close_cached_db_conn_instance_for_path(db_path: &Path) -> io::Resul
     let mut connections = TEST_DB_CONNECTIONS.lock().await;
     // Callers may have opened the same file through a `..` or symlink alias.
     // Close every matching pool before removing the file on Windows.
-    let canonical = db_path.canonicalize().ok();
+    let canonical = canonicalize_cached_db_path(db_path);
     let matching = connections
         .keys()
         .filter(|candidate| {
             candidate.as_path() == db_path
-                || canonical
-                    .as_ref()
-                    .is_some_and(|path| candidate.canonicalize().ok().as_ref() == Some(path))
+                || canonical.as_ref().is_some_and(|path| {
+                    canonicalize_cached_db_path(candidate).as_ref() == Some(path)
+                })
         })
         .cloned()
         .collect::<Vec<_>>();
@@ -845,7 +845,60 @@ pub async fn close_cached_db_conn_instance_for_path(db_path: &Path) -> io::Resul
         .filter_map(|path| connections.remove(&path).map(|conn| (path, conn)))
         .collect::<Vec<_>>();
     drop(connections);
+    close_removed_db_connections(removed).await
+}
 
+/// Close every cached shared SQLite pool whose normalized canonical file path
+/// lies beneath `dir`, including repository databases and capture catalogs in
+/// nested private directories.
+///
+/// Directory-moving and recursive-delete workflows must await this before
+/// touching the tree: SQLite connections kept open by the process-wide cache
+/// otherwise make Windows rename/delete operations fail with a sharing
+/// violation.
+pub async fn close_cached_db_conn_instances_under_dir(dir: &Path) -> io::Result<()> {
+    let canonical_dir = std::fs::canonicalize(dir)
+        .or_else(|_| std::path::absolute(dir))
+        .map_err(|error| {
+            IOError::other(format!(
+                "cannot resolve cached database root '{}': {error}",
+                dir.display()
+            ))
+        })?;
+
+    let mut connections = TEST_DB_CONNECTIONS.lock().await;
+    let matching = connections
+        .keys()
+        .filter(|candidate| {
+            canonicalize_cached_db_path(candidate)
+                .or_else(|| std::path::absolute(candidate).ok())
+                .is_some_and(|path| path.starts_with(&canonical_dir))
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    let removed = matching
+        .into_iter()
+        .filter_map(|path| connections.remove(&path).map(|conn| (path, conn)))
+        .collect::<Vec<_>>();
+    drop(connections);
+    close_removed_db_connections(removed).await
+}
+
+/// Canonicalize a cached database key, tolerating a deleted leaf file by
+/// canonicalizing its parent and appending the file name. This keeps path
+/// aliases with `..` comparable before and after cleanup starts.
+fn canonicalize_cached_db_path(path: &Path) -> Option<PathBuf> {
+    if let Ok(canonical) = std::fs::canonicalize(path) {
+        return Some(canonical);
+    }
+    let parent = path.parent()?;
+    let name = path.file_name()?;
+    std::fs::canonicalize(parent)
+        .ok()
+        .map(|parent| parent.join(name))
+}
+
+async fn close_removed_db_connections(removed: Vec<(PathBuf, DbConn)>) -> io::Result<()> {
     let mut first_error = None;
     for (path, conn) in removed {
         if let Err(error) = conn.close().await
@@ -2156,6 +2209,62 @@ mod tests {
 
         let connections = TEST_DB_CONNECTIONS.lock().await;
         assert!(!connections.contains_key(&db_path));
+    }
+
+    #[tokio::test]
+    async fn closes_every_cached_database_under_directory_before_removal() {
+        let temp = tempfile::tempdir().unwrap();
+        let storage = temp.path().join("repo").join(".libra");
+        fs::create_dir_all(&storage).unwrap();
+        let db_path = storage.join("libra.db");
+        let outside_path = temp.path().join("outside.db");
+        for path in [&db_path, &outside_path] {
+            let conn = create_database(path.to_str().unwrap()).await.unwrap();
+            conn.close().await.unwrap();
+        }
+
+        let alias_dir = temp.path().join("repo").join("alias");
+        fs::create_dir_all(&alias_dir).unwrap();
+        let alias = alias_dir.join("..").join(".libra").join("libra.db");
+        let under_conn = get_db_conn_instance_for_path(&alias).await.unwrap();
+        let outside_conn = get_db_conn_instance_for_path(&outside_path).await.unwrap();
+        {
+            let connections = TEST_DB_CONNECTIONS.lock().await;
+            assert!(connections.keys().any(|path| path.ends_with("libra.db")));
+            assert!(connections.contains_key(&outside_path));
+        }
+
+        close_cached_db_conn_instances_under_dir(&storage)
+            .await
+            .unwrap();
+        {
+            let connections = TEST_DB_CONNECTIONS.lock().await;
+            assert!(
+                !connections
+                    .keys()
+                    .any(
+                        |path| canonicalize_cached_db_path(path)
+                            .is_some_and(|canonical| canonical
+                                .starts_with(fs::canonicalize(&storage).unwrap()))
+                    ),
+                "every cached pool beneath the storage directory must be closed"
+            );
+            assert!(
+                connections.contains_key(&outside_path),
+                "unrelated cached pools must remain open"
+            );
+        }
+        under_conn
+            .execute_unprepared("SELECT 1")
+            .await
+            .expect_err("closed repository pool must reject further queries");
+        assert!(
+            outside_conn.execute_unprepared("SELECT 1").await.is_ok(),
+            "outside pool must still be usable"
+        );
+        close_cached_db_conn_instance_for_path(&outside_path)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

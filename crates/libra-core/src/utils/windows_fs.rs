@@ -46,11 +46,17 @@ use windows_sys::{
         },
         Storage::FileSystem::{
             BY_HANDLE_FILE_INFORMATION, CreateDirectoryW, CreateFileW, DELETE,
-            FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+            FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL,
+            FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO,
+            FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
+            FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX, FILE_FLAG_BACKUP_SEMANTICS,
             FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
-            FILE_SHARE_WRITE, FILE_TYPE_DISK, GetFileInformationByHandle, GetFileType,
-            GetFinalPathNameByHandleW, LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY,
-            LockFileEx, OPEN_EXISTING, SYNCHRONIZE,
+            FILE_SHARE_WRITE, FILE_TYPE_DISK, FILE_WRITE_ATTRIBUTES, FileBasicInfo,
+            FileDispositionInfo, FileDispositionInfoEx, GetFileAttributesW,
+            GetFileInformationByHandle, GetFileInformationByHandleEx, GetFileType,
+            GetFinalPathNameByHandleW, INVALID_FILE_ATTRIBUTES, LOCKFILE_EXCLUSIVE_LOCK,
+            LOCKFILE_FAIL_IMMEDIATELY, LockFileEx, OPEN_EXISTING, SYNCHRONIZE, SetFileAttributesW,
+            SetFileInformationByHandle, UnlockFileEx,
         },
         System::{
             IO::{IO_STATUS_BLOCK, OVERLAPPED},
@@ -107,6 +113,28 @@ pub fn validate_component(name: &OsStr) -> io::Result<()> {
     Ok(())
 }
 
+/// Mark a directory hidden using the native Win32 attribute APIs.
+///
+/// Unlike spawning `attrib.exe`, this avoids a console window and never emits
+/// helper-process diagnostics for extended-length paths.
+pub fn set_dir_hidden(dir: &Path) -> io::Result<()> {
+    let path = wide(dir.as_os_str())?;
+    // SAFETY: `path` is NUL-terminated and stays live for both Win32 calls.
+    let attributes = unsafe { GetFileAttributesW(path.as_ptr()) };
+    if attributes == INVALID_FILE_ATTRIBUTES {
+        return Err(io::Error::last_os_error());
+    }
+    if attributes & FILE_ATTRIBUTE_HIDDEN != 0 {
+        return Ok(());
+    }
+    // SAFETY: `path` is the same live NUL-terminated buffer and `attributes`
+    // came from a successful GetFileAttributesW call for this path.
+    if unsafe { SetFileAttributesW(path.as_ptr(), attributes | FILE_ATTRIBUTE_HIDDEN) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 pub fn information(file: &File) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
     // SAFETY: the output is initialized by the successful call, and the handle is live.
     unsafe {
@@ -124,6 +152,130 @@ pub fn identity(file: &File) -> io::Result<(u64, u64)> {
         info.dwVolumeSerialNumber as u64,
         ((info.nFileIndexHigh as u64) << 32) | info.nFileIndexLow as u64,
     ))
+}
+
+/// Clear `FILE_ATTRIBUTE_READONLY` on the exact entry identified by `file`.
+/// The caller must have opened the handle with `FILE_WRITE_ATTRIBUTES` and
+/// without traversing a reparse point; timestamps are preserved.
+pub(crate) fn clear_readonly_attribute(file: &File) -> io::Result<()> {
+    let info = information(file)?;
+    if info.dwFileAttributes & FILE_ATTRIBUTE_READONLY == 0 {
+        return Ok(());
+    }
+    let mut basic = std::mem::MaybeUninit::<FILE_BASIC_INFO>::zeroed();
+    // SAFETY: `file` is a live handle and `basic` is correctly sized output storage.
+    if unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileBasicInfo,
+            basic.as_mut_ptr().cast(),
+            std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the successful query above initialized every field.
+    let mut basic = unsafe { basic.assume_init() };
+    // Zero timestamps mean "leave unchanged" to SetFileInformationByHandle.
+    basic.CreationTime = 0;
+    basic.LastAccessTime = 0;
+    basic.LastWriteTime = 0;
+    basic.ChangeTime = 0;
+    let cleared = basic.FileAttributes & !FILE_ATTRIBUTE_READONLY;
+    basic.FileAttributes = if cleared == 0 {
+        FILE_ATTRIBUTE_NORMAL
+    } else {
+        cleared
+    };
+    // SAFETY: `file` has FILE_WRITE_ATTRIBUTES and `basic` is a valid descriptor.
+    if unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileBasicInfo,
+            (&basic as *const FILE_BASIC_INFO).cast(),
+            std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Clear the read-only attribute on `path` itself without following a symbolic
+/// link or reparse point at the final component.
+pub(crate) fn clear_path_readonly(path: &Path) -> io::Result<()> {
+    let wide = wide(path.as_os_str())?;
+    // SAFETY: `wide` is NUL-terminated and all output/handle ownership is local.
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: CreateFileW returned a newly owned valid handle.
+    let owned = unsafe { OwnedHandle::from_raw_handle(handle as _) };
+    let file = File::from(owned);
+    clear_readonly_attribute(&file)
+}
+
+/// Mark an open regular file or symlink handle for deletion, ignoring its
+/// read-only attribute on filesystems that support `FileDispositionInfoEx`.
+/// Older filesystems fall back to clearing `FILE_ATTRIBUTE_READONLY` on the
+/// same no-follow handle before using legacy `FileDispositionInfo`.
+pub(crate) fn delete_file_handle_ignoring_readonly(file: &File) -> io::Result<()> {
+    const ERROR_INVALID_FUNCTION: i32 = 1;
+    const ERROR_NOT_SUPPORTED: i32 = 50;
+    const ERROR_INVALID_PARAMETER: i32 = 87;
+
+    let disposition = FILE_DISPOSITION_INFO_EX {
+        Flags: FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
+    };
+    // SAFETY: `file` is a live DELETE-capable handle and the structure is initialized.
+    let set_ok = unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileDispositionInfoEx,
+            (&disposition as *const FILE_DISPOSITION_INFO_EX).cast(),
+            std::mem::size_of::<FILE_DISPOSITION_INFO_EX>() as u32,
+        )
+    };
+    if set_ok != 0 {
+        return Ok(());
+    }
+    let error = io::Error::last_os_error();
+    if error.kind() != io::ErrorKind::PermissionDenied
+        && !matches!(
+            error.raw_os_error(),
+            Some(ERROR_INVALID_FUNCTION | ERROR_NOT_SUPPORTED | ERROR_INVALID_PARAMETER)
+        )
+    {
+        return Err(error);
+    }
+    clear_readonly_attribute(file)?;
+    let legacy = FILE_DISPOSITION_INFO { DeleteFile: true };
+    // SAFETY: `file` holds DELETE access and the fallback structure is initialized.
+    if unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileDispositionInfo,
+            (&legacy as *const FILE_DISPOSITION_INFO).cast(),
+            std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 pub fn handle_path(file: &File) -> io::Result<PathBuf> {
@@ -313,6 +465,23 @@ pub fn open_at(parent: &File, name: &OsStr, directory: bool) -> io::Result<File>
         FILE_OPEN,
         FILE_SHARE_READ,
         null(),
+    )
+}
+
+/// Exclusively create a new regular file beneath an already-pinned ordinary
+/// directory without resolving any ancestor pathname. The caller owns the
+/// returned write handle and is responsible for syncing and closing it.
+pub fn create_new_file_at(parent: &File, name: &OsStr) -> io::Result<File> {
+    validate_component(name)?;
+    open_relative_handle(
+        parent,
+        name,
+        GENERIC_WRITE | FILE_READ_ATTRIBUTES,
+        FILE_CREATE,
+        FILE_SHARE_READ,
+        null(),
+        FILE_NON_DIRECTORY_FILE,
+        true,
     )
 }
 
@@ -703,7 +872,7 @@ pub fn rename_file_at(
 }
 
 /// Publish a verified file over an existing entry, replacing it atomically.
-pub(crate) fn rename_file_at_replacing(
+pub fn rename_file_at_replacing(
     source_parent: &File,
     source_name: &OsStr,
     expected_identity: (u64, u64),
@@ -1324,6 +1493,53 @@ pub fn try_lock(file: &File) -> io::Result<bool> {
     Err(error)
 }
 
+/// Return `true` when a live exclusive lock over the requested byte range
+/// conflicts with an existing lock held by another process. A successful probe
+/// immediately unlocks before returning `false`.
+pub fn byte_range_lock_conflicts(file: &File, offset: u64, length: u64) -> io::Result<bool> {
+    let length_low = length as u32;
+    let length_high = (length >> 32) as u32;
+    // SAFETY: `OVERLAPPED` is zero-initialized and owned on this stack for the
+    // duration of both synchronous LockFileEx/UnlockFileEx calls.
+    let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
+    // The zeroed OVERLAPPED is valid, and these assignments initialize the
+    // offset-bearing arm of its union before LockFileEx/UnlockFileEx.
+    overlapped.Anonymous.Anonymous.Offset = offset as u32;
+    overlapped.Anonymous.Anonymous.OffsetHigh = (offset >> 32) as u32;
+    let acquired = unsafe {
+        LockFileEx(
+            file.as_raw_handle(),
+            LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+            0,
+            length_low,
+            length_high,
+            &mut overlapped,
+        )
+    };
+    if acquired != 0 {
+        // SAFETY: `overlapped` still identifies the range just acquired.
+        if unsafe {
+            UnlockFileEx(
+                file.as_raw_handle(),
+                0,
+                length_low,
+                length_high,
+                &mut overlapped,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        return Ok(false);
+    }
+    let error = io::Error::last_os_error();
+    if error.raw_os_error() == Some(ERROR_LOCK_VIOLATION as i32) {
+        Ok(true)
+    } else {
+        Err(error)
+    }
+}
+
 /// Acquire a blocking exclusive LockFileEx lock on byte zero.
 pub(crate) fn lock_blocking(file: &File) -> io::Result<()> {
     // SAFETY: OVERLAPPED is zeroed for byte zero; synchronous disk handle stays live.
@@ -1374,6 +1590,12 @@ pub fn ensure_directory_not_publicly_writable(path: &Path) -> io::Result<()> {
             ));
         }
         for_each_allowed_ace(acl, |allowed| {
+            // An inherit-only ACE applies to children, not to this directory's
+            // own write/delete rights.
+            const INHERIT_ONLY_ACE: u8 = 0x08;
+            if allowed.Header.AceFlags & INHERIT_ONLY_ACE != 0 {
+                return Ok(());
+            }
             let sid = std::ptr::addr_of!(allowed.SidStart).cast_mut().cast();
             const WRITE_RIGHTS: u32 = 0x4000_0000 | 0x1000_0000 | 0x000D_0046;
             if allowed.Mask & WRITE_RIGHTS != 0
@@ -1453,6 +1675,26 @@ pub fn directory_entries_private(directory: &File) -> io::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn set_dir_hidden_marks_directory_hidden() {
+        use std::os::windows::fs::MetadataExt;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let dir = temp.path().join("hidden-dir");
+        std::fs::create_dir(&dir).expect("create directory");
+
+        set_dir_hidden(&dir).expect("hide directory");
+
+        let attributes = std::fs::metadata(&dir)
+            .expect("stat directory")
+            .file_attributes();
+        assert_ne!(
+            attributes & FILE_ATTRIBUTE_HIDDEN,
+            0,
+            "SetFileAttributesW must set FILE_ATTRIBUTE_HIDDEN"
+        );
+    }
 
     #[test]
     fn acl_iteration_rejects_missing_and_truncated_entries() {

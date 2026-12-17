@@ -13,7 +13,7 @@ use git_internal::{
     },
 };
 
-use crate::utils::object;
+use crate::utils::{index_path, object};
 
 /// Creates a `Tree` object from the entries in an `Index`.
 pub fn create_tree_from_index(index: &Index) -> Result<Tree, GitError> {
@@ -84,10 +84,10 @@ pub fn get_tree_files_recursive(
     let mut files = HashMap::new();
     for item in &tree.tree_items {
         let item_path = current_path.join(&item.name);
-        let item_path_str = item_path
-            .to_str()
-            .ok_or_else(|| format!("Invalid path: {:?}", item_path))?
-            .to_string();
+        // Index keys are repository-relative and `/`-separated on every
+        // platform; a native `Path::join` uses `\` on Windows.
+        let item_path_str = index_path::key_from_path(&item_path)
+            .ok_or_else(|| format!("Invalid path: {:?}", item_path))?;
 
         if item.mode == TreeItemMode::Tree {
             let subtree_data =
@@ -193,6 +193,41 @@ mod tests {
         assert!(
             matches!(err, GitError::InvalidTreeItem(_)),
             "expected InvalidTreeItem, got {err:?}",
+        );
+    }
+
+    #[test]
+    fn get_tree_files_recursive_returns_canonical_index_keys() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let blob_hash = ObjectHash::new_for_kind(git_internal::hash::get_hash_kind(), &[1; 20]);
+        let subtree = Tree::from_tree_items(vec![TreeItem::new(
+            TreeItemMode::Blob,
+            blob_hash,
+            "nested.txt".to_string(),
+        )])
+        .expect("subtree");
+        let subtree_data = subtree.to_data().expect("encode subtree");
+        let subtree_hash = object::write_git_object(dir.path(), "tree", &subtree_data)
+            .expect("write subtree object");
+        let root = Tree::from_tree_items(vec![TreeItem::new(
+            TreeItemMode::Tree,
+            subtree_hash,
+            "sub".to_string(),
+        )])
+        .expect("root tree");
+
+        let files =
+            get_tree_files_recursive(&root, dir.path(), Path::new("")).expect("walk nested tree");
+
+        assert!(
+            files.contains_key("sub/nested.txt"),
+            "expected canonical index key, got {:?}",
+            files.keys().collect::<Vec<_>>()
+        );
+        assert!(
+            files.keys().all(|key| !key.contains('\\')),
+            "tree paths leaked a native separator: {:?}",
+            files.keys().collect::<Vec<_>>()
         );
     }
 }

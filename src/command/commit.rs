@@ -921,16 +921,20 @@ impl From<CommitError> for CliError {
                 .with_hint("to stage deleted conflicts, use 'libra commit -a' only when all tracked changes are intended for this commit"),
             CommitError::NothingToCommit => CliError::failure(error.to_string())
                 .with_stable_code(StableErrorCode::RepoStateInvalid)
+                .with_exit_code(1)
                 .with_hint("use 'libra add' to stage changes")
                 .with_hint("use 'libra status' to see what changed"),
             CommitError::NothingAddedUntracked => CliError::failure(error.to_string())
                 .with_stable_code(StableErrorCode::RepoStateInvalid)
+                .with_exit_code(1)
                 .with_hint("use 'libra add' to track files"),
             CommitError::NoChangesAdded => CliError::failure(error.to_string())
                 .with_stable_code(StableErrorCode::RepoStateInvalid)
+                .with_exit_code(1)
                 .with_hint("use 'libra add' and/or 'libra commit -a'"),
             CommitError::NothingToCommitNoTracked => CliError::failure(error.to_string())
                 .with_stable_code(StableErrorCode::RepoStateInvalid)
+                .with_exit_code(1)
                 .with_hint("create/copy files and use 'libra add' to track"),
             CommitError::IdentityMissing(..) => CliError::fatal(error.to_string())
                 .with_stable_code(StableErrorCode::AuthMissingCredentials)
@@ -2927,7 +2931,15 @@ async fn run_commit_with_index(
             let file_mode = crate::internal::config::core_file_mode()
                 .await
                 .map_err(|error| CommitError::InvalidConfig(error.to_string()))?;
-            auto_stage_tracked_changes(!dry_run, dry_run && message_settings.verbose, file_mode)?
+            let symlinks_enabled = crate::internal::config::core_symlinks()
+                .await
+                .map_err(|error| CommitError::InvalidConfig(error.to_string()))?;
+            auto_stage_tracked_changes(
+                !dry_run,
+                dry_run && message_settings.verbose,
+                file_mode,
+                symlinks_enabled,
+            )?
         } else {
             false
         };
@@ -4254,8 +4266,10 @@ fn amend_fixup_body_is_empty(message: &str, mode: CleanupMode) -> bool {
 
 /// Resolve the commit message template: the `-t`/`--template` file when given,
 /// otherwise the `commit.template` config (a file path), otherwise `None`. A
-/// leading `~/` is expanded to `$HOME`. The caller only invokes this when no
-/// explicit message source was supplied, so a `-t` path is never read when a
+/// leading `~`, `~/`, or `~\` is expanded against the user home directory
+/// (`HOME`, then `USERPROFILE`, then the platform home on Windows). The caller
+/// only invokes this when no explicit message source was supplied, so a `-t`
+/// path is never read when a
 /// message source (e.g. `-m`) wins — matching Git, which then ignores `-t`.
 async fn resolve_commit_template(args: &CommitArgs) -> Result<Option<String>, CommitError> {
     let path = match &args.template {
@@ -4279,13 +4293,8 @@ async fn resolve_commit_template(args: &CommitArgs) -> Result<Option<String>, Co
         Some(rest) => (true, rest),
         None => (false, path.as_str()),
     };
-    let expanded = match raw_target.strip_prefix("~/") {
-        Some(rest) => match std::env::var("HOME") {
-            Ok(home) => format!("{home}/{rest}"),
-            Err(_) => raw_target.to_string(),
-        },
-        None => raw_target.to_string(),
-    };
+    let expanded = crate::command::config::expand_home_tilde(raw_target);
+
     let content = match tokio::fs::read_to_string(&expanded).await {
         Ok(content) => content,
         Err(e) if optional && e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -5130,19 +5139,14 @@ pub(crate) async fn edit_message_file_encoded(
         detail: error.to_string(),
     })?;
 
-    let quoted_path = format!("'{}'", path.display().to_string().replace('\'', "'\\''"));
-    #[cfg(windows)]
-    let mut cmd = {
-        let mut c = std::process::Command::new("cmd");
-        c.arg("/C").arg(format!("{editor_cmd} {quoted_path}"));
-        c
-    };
-    #[cfg(not(windows))]
-    let mut cmd = {
-        let mut c = std::process::Command::new("sh");
-        c.arg("-c").arg(format!("{editor_cmd} {quoted_path}"));
-        c
-    };
+    let mut cmd = libra_core::utils::shell_cmd::build_shell_command(
+        editor_cmd,
+        &[path.as_os_str().to_os_string()],
+    )
+    .map_err(|error| editor::EditorError::Launch {
+        editor: editor_cmd.to_string(),
+        detail: error.to_string(),
+    })?;
     if options.suppress_output {
         cmd.stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
@@ -5165,7 +5169,11 @@ pub(crate) async fn edit_message_file_encoded(
                 Ok(ensure_commit_message_utf8(&raw_bytes))
             }
         }
-        _ => Err(editor::EditorError::Aborted {
+        Err(error) => Err(editor::EditorError::Launch {
+            editor: editor_cmd.to_string(),
+            detail: error.to_string(),
+        }),
+        Ok(_) => Err(editor::EditorError::Aborted {
             editor: editor_cmd.to_string(),
         }),
     }
@@ -6246,9 +6254,16 @@ async fn gather_commit_porcelain(
         .await
         .map(|c| c.to_relative())
         .map_err(|e| to_err(e.to_string()))?;
-    let mut unstaged = status::changes_to_be_staged()
-        .map(|c| c.to_relative())
-        .map_err(|e| to_err(e.to_string()))?;
+    let file_mode = crate::internal::config::core_file_mode_tolerant_outer()
+        .await
+        .map_err(|error| CommitError::InvalidConfig(error.to_string()))?;
+    let symlinks_enabled = crate::internal::config::core_symlinks_tolerant_outer()
+        .await
+        .map_err(|error| CommitError::InvalidConfig(error.to_string()))?;
+    let mut unstaged =
+        status::changes_to_be_staged_with_file_mode_and_symlinks(file_mode, symlinks_enabled)
+            .map(|c| c.to_relative())
+            .map_err(|e| to_err(e.to_string()))?;
     match untracked_files {
         status::UntrackedFiles::No => unstaged.new.clear(),
         status::UntrackedFiles::Normal => {
@@ -6499,12 +6514,54 @@ async fn run_signing_subprocess(
     .await
 }
 
+/// Run `gpg` without trapping daemonized descendants in the kill-on-close job.
+///
+/// On Windows, `gpg.exe` starts `gpg-agent.exe` and may exit immediately while
+/// the agent keeps serving future invocations. The signing helper itself is
+/// still placed in a job so timeout/cancellation kills it, but the job allows
+/// child processes to silently break away so the persistent agent survives.
+async fn run_gpg_signing_subprocess(
+    program: &str,
+    args: &[std::ffi::OsString],
+    stdin_bytes: Option<&[u8]>,
+    max_output_bytes: usize,
+) -> Result<BoundedProcessOutput, CommitError> {
+    run_signing_subprocess_with_timeout_and_policy(
+        program,
+        args,
+        stdin_bytes,
+        max_output_bytes,
+        signing_process_timeout(),
+        true,
+    )
+    .await
+}
+
 async fn run_signing_subprocess_with_timeout(
     program: &str,
     args: &[std::ffi::OsString],
     stdin_bytes: Option<&[u8]>,
     max_output_bytes: usize,
     deadline: std::time::Duration,
+) -> Result<BoundedProcessOutput, CommitError> {
+    run_signing_subprocess_with_timeout_and_policy(
+        program,
+        args,
+        stdin_bytes,
+        max_output_bytes,
+        deadline,
+        false,
+    )
+    .await
+}
+
+async fn run_signing_subprocess_with_timeout_and_policy(
+    program: &str,
+    args: &[std::ffi::OsString],
+    stdin_bytes: Option<&[u8]>,
+    max_output_bytes: usize,
+    deadline: std::time::Duration,
+    _allow_child_breakaway: bool,
 ) -> Result<BoundedProcessOutput, CommitError> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -6535,7 +6592,13 @@ async fn run_signing_subprocess_with_timeout(
         let attach_result = child
             .id()
             .ok_or_else(|| std::io::Error::other("signing program has no process id"))
-            .and_then(crate::utils::windows_process::CaptureJob::attach_and_resume);
+            .and_then(|pid| {
+                if _allow_child_breakaway {
+                    crate::utils::windows_process::CaptureJob::attach_and_resume_with_child_breakaway(pid)
+                } else {
+                    crate::utils::windows_process::CaptureJob::attach_and_resume(pid)
+                }
+            });
         match attach_result {
             Ok(job) => SigningProcessTreeGuard::new_windows(job),
             Err(e) => {
@@ -6709,7 +6772,7 @@ async fn external_gpg_sign_commit_payload(
         std::ffi::OsString::from("-bsau"),
         std::ffi::OsString::from(&signing_key),
     ];
-    let output = run_signing_subprocess(
+    let output = run_gpg_signing_subprocess(
         program,
         &args,
         Some(content),
@@ -6779,6 +6842,30 @@ async fn external_gpg_sign_commit_payload(
     format_armored_gpgsig(trimmed)
 }
 
+#[cfg(not(windows))]
+fn ensure_ssh_agent_available(use_agent: bool) -> Result<(), CommitError> {
+    if use_agent
+        && std::env::var_os("SSH_AUTH_SOCK")
+            .filter(|v| !v.is_empty())
+            .is_none()
+    {
+        return Err(CommitError::VaultSign(
+            "SSH signing with a public key requires ssh-agent (SSH_AUTH_SOCK is not set)"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn ensure_ssh_agent_available(_use_agent: bool) -> Result<(), CommitError> {
+    // Windows' built-in OpenSSH agent listens on the well-known named pipe
+    // `\\.\pipe\openssh-ssh-agent` and does not require SSH_AUTH_SOCK.
+    // Let ssh-keygen contact that agent directly; if neither the service nor
+    // an env-selected agent is available, ssh-keygen reports the failure.
+    Ok(())
+}
+
 async fn ssh_sign_commit_payload(
     content: &[u8],
     keyid: Option<&str>,
@@ -6833,16 +6920,7 @@ async fn ssh_sign_commit_payload(
         SshKeySource::LiteralPublicKey(_) => true,
         SshKeySource::FilePath { use_agent, .. } => *use_agent,
     };
-    if use_agent
-        && std::env::var_os("SSH_AUTH_SOCK")
-            .filter(|v| !v.is_empty())
-            .is_none()
-    {
-        return Err(CommitError::VaultSign(
-            "SSH signing with a public key requires ssh-agent (SSH_AUTH_SOCK is not set)"
-                .to_string(),
-        ));
-    }
+    ensure_ssh_agent_available(use_agent)?;
 
     let temp_dir = tempfile::tempdir().map_err(|e| {
         CommitError::VaultSign(format!(
@@ -6883,7 +6961,14 @@ async fn ssh_sign_commit_payload(
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         drop(temp_dir);
         let agent_note = if use_agent {
-            " (verify ssh-agent / SSH_AUTH_SOCK)"
+            #[cfg(windows)]
+            {
+                " (verify the Windows OpenSSH Authentication Agent service or SSH_AUTH_SOCK)"
+            }
+            #[cfg(not(windows))]
+            {
+                " (verify ssh-agent / SSH_AUTH_SOCK)"
+            }
         } else {
             ""
         };
@@ -8083,10 +8168,13 @@ fn auto_stage_tracked_changes(
     persist_objects: bool,
     cache_preview_objects: bool,
     file_mode: bool,
+    symlinks_enabled: bool,
 ) -> Result<bool, CommitError> {
-    let mut pending = status::changes_to_be_staged_with_file_mode(file_mode).map_err(|e| {
-        CommitError::AutoStage(format!("failed to determine working tree status: {e}"))
-    })?;
+    let mut pending =
+        status::changes_to_be_staged_with_file_mode_and_symlinks(file_mode, symlinks_enabled)
+            .map_err(|e| {
+                CommitError::AutoStage(format!("failed to determine working tree status: {e}"))
+            })?;
     let index_path = path::index();
     let mut index = Index::load(&index_path)
         .map_err(|e| CommitError::IndexLoad(format!("failed to load index: {}", e)))?;
@@ -9370,7 +9458,7 @@ mod test {
     #[test]
     fn test_commit_error_nothing_to_commit_maps_to_repo_state() {
         let err: CliError = CommitError::NothingToCommit.into();
-        assert_eq!(err.exit_code(), 128);
+        assert_eq!(err.exit_code(), 1);
         assert_eq!(err.stable_code().as_str(), "LBR-REPO-003");
         assert!(err.message().contains("nothing to commit"));
     }
@@ -9528,21 +9616,21 @@ mod test {
     #[test]
     fn test_commit_error_nothing_to_commit_no_tracked_maps_to_repo_state() {
         let err: CliError = CommitError::NothingToCommitNoTracked.into();
-        assert_eq!(err.exit_code(), 128);
+        assert_eq!(err.exit_code(), 1);
         assert_eq!(err.stable_code().as_str(), "LBR-REPO-003");
     }
 
     #[test]
     fn test_commit_error_nothing_added_untracked_maps_to_repo_state() {
         let err: CliError = CommitError::NothingAddedUntracked.into();
-        assert_eq!(err.exit_code(), 128);
+        assert_eq!(err.exit_code(), 1);
         assert_eq!(err.stable_code().as_str(), "LBR-REPO-003");
     }
 
     #[test]
     fn test_commit_error_no_changes_added_maps_to_repo_state() {
         let err: CliError = CommitError::NoChangesAdded.into();
-        assert_eq!(err.exit_code(), 128);
+        assert_eq!(err.exit_code(), 1);
         assert_eq!(err.stable_code().as_str(), "LBR-REPO-003");
     }
 
@@ -12020,6 +12108,16 @@ mod tests {
             parse_signing_process_timeout(Some("1"), Some(" 200 ")),
             std::time::Duration::from_millis(200)
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[serial_test::serial(env)]
+    fn windows_ssh_agent_signing_does_not_require_ssh_auth_sock() {
+        use crate::utils::test::ScopedEnvVar;
+
+        let _sock = ScopedEnvVar::unset("SSH_AUTH_SOCK");
+        assert!(ensure_ssh_agent_available(true).is_ok());
     }
 
     #[cfg(unix)]

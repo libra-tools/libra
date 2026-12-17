@@ -36,6 +36,11 @@
 //!     `LIBRA_D1_*` and the rest of the parent environment never reach
 //!     the reviewer. The first line of defense against exfiltration is
 //!     that the isolated workspace contains no gitignored secret files.
+//!   - On Windows only, the process-essential OS variables in
+//!     `WINDOWS_REVIEWER_ENV_ALLOWLIST` (`SystemRoot`, `WINDIR`, `COMSPEC`,
+//!     `USERPROFILE`, `APPDATA`, `LOCALAPPDATA`, `TEMP`, `TMP`, `PATHEXT`,
+//!     `ProgramData`, `NUMBER_OF_PROCESSORS`, and `SYSTEMDRIVE`) are also
+//!     forwarded so WinSock/TLS, temp files, and `.cmd` shims can initialize.
 //! - stdin/stdout/stderr are all piped (stdin is dropped immediately —
 //!   reviewers get EOF; stdout/stderr feed the bounded sink).
 //! - bounded ETXTBSY retry on spawn (parallel-fork mitigation).
@@ -74,10 +79,32 @@ pub const DEFAULT_REVIEWER_TIMEOUT: Duration = Duration::from_secs(300);
 /// §0.3.2 — one review turn currently costs ≈ $0.13).
 pub const DEFAULT_CLAUDE_REVIEW_MAX_BUDGET_USD: &str = "0.50";
 
-/// Environment variables copied from the parent into a reviewer child.
-/// Every entry must be documented in the module docs above; adding one
-/// is a security-surface change.
+/// Cross-platform environment variables copied from the parent into a
+/// reviewer child. Every entry must be documented in the module docs above;
+/// adding one is a security-surface change.
 pub const REVIEWER_ENV_ALLOWLIST: &[&str] = &["PATH", "HOME"];
+
+/// Windows-only OS variables required for WinSock/TLS initialization, temp
+/// files, and Win32 subprocess lookup. These are OS plumbing rather than
+/// credentials and are never forwarded on Unix.
+#[cfg(windows)]
+const WINDOWS_REVIEWER_ENV_ALLOWLIST: &[&str] = &[
+    "SystemRoot",
+    "WINDIR",
+    "COMSPEC",
+    "SYSTEMDRIVE",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "TEMP",
+    "TMP",
+    "PATHEXT",
+    "ProgramData",
+    "NUMBER_OF_PROCESSORS",
+];
+
+#[cfg(not(windows))]
+const WINDOWS_REVIEWER_ENV_ALLOWLIST: &[&str] = &[];
 
 /// Flags that must NEVER appear in a produced reviewer argv (§0.3.2).
 pub const FORBIDDEN_REVIEWER_FLAGS: &[&str] = &[
@@ -245,11 +272,13 @@ pub fn unsupported_reviewer_error(slug: &str) -> ReviewerLaunchError {
     }
 }
 
-/// Snapshot the allowlisted environment ([`REVIEWER_ENV_ALLOWLIST`])
-/// from the parent process. Unset variables are simply omitted.
+/// Snapshot the allowlisted environment ([`REVIEWER_ENV_ALLOWLIST`] plus
+/// `WINDOWS_REVIEWER_ENV_ALLOWLIST` on Windows) from the parent process.
+/// Unset variables are simply omitted.
 pub fn reviewer_env_allowlist() -> Vec<(String, String)> {
     REVIEWER_ENV_ALLOWLIST
         .iter()
+        .chain(WINDOWS_REVIEWER_ENV_ALLOWLIST.iter())
         .filter_map(|key| {
             std::env::var(key)
                 .ok()
@@ -432,21 +461,28 @@ mod tests {
 
     #[test]
     fn codex_argv_matches_section_0_3_2_exactly() {
-        let cmd = build_reviewer_command("codex", &plan()).expect("codex is launchable");
+        let plan = plan();
+        let workspace = plan.workspace_root.display().to_string();
+        let last_message = plan
+            .scratch_dir
+            .join(CODEX_LAST_MESSAGE_FILE)
+            .display()
+            .to_string();
+        let cmd = build_reviewer_command("codex", &plan).expect("codex is launchable");
         assert_eq!(cmd.program, PathBuf::from("codex"));
         assert_eq!(
             cmd.args,
             vec![
-                "exec",
-                "-C",
-                "/ws/root",
-                "--skip-git-repo-check",
-                "--sandbox",
-                "read-only",
-                "--json",
-                "-o",
-                "/runs/r1/reviewers/codex.last-message.raw.tmp",
-                "review the diff",
+                "exec".to_string(),
+                "-C".to_string(),
+                workspace,
+                "--skip-git-repo-check".to_string(),
+                "--sandbox".to_string(),
+                "read-only".to_string(),
+                "--json".to_string(),
+                "-o".to_string(),
+                last_message,
+                "review the diff".to_string(),
             ]
         );
     }
@@ -596,7 +632,8 @@ mod tests {
         let cmd = build_reviewer_command("codex", &plan()).expect("codex launchable");
         for (key, _) in &cmd.env {
             assert!(
-                REVIEWER_ENV_ALLOWLIST.contains(&key.as_str()),
+                REVIEWER_ENV_ALLOWLIST.contains(&key.as_str())
+                    || WINDOWS_REVIEWER_ENV_ALLOWLIST.contains(&key.as_str()),
                 "env var {key} is not in the reviewer allowlist"
             );
         }
@@ -611,5 +648,28 @@ mod tests {
         keys.sort_unstable();
         keys.dedup();
         assert_eq!(keys.len(), cmd.env.len());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_reviewer_allowlist_covers_process_essentials() {
+        for required in [
+            "SystemRoot",
+            "WINDIR",
+            "COMSPEC",
+            "USERPROFILE",
+            "APPDATA",
+            "LOCALAPPDATA",
+            "TEMP",
+            "TMP",
+            "PATHEXT",
+            "ProgramData",
+            "NUMBER_OF_PROCESSORS",
+        ] {
+            assert!(
+                WINDOWS_REVIEWER_ENV_ALLOWLIST.contains(&required),
+                "missing Windows reviewer environment variable {required}"
+            );
+        }
     }
 }

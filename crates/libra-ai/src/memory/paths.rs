@@ -6,9 +6,10 @@
 //! `code_path` (GC-DM-02) and formats human / `paths_text` output through
 //! [`crate::internal::status_types::quote_pathname_bytes`].
 
+#[cfg(unix)]
+use std::path::Path;
 use std::{
     collections::{BTreeMap, HashSet},
-    path::Path,
     sync::atomic::{AtomicUsize, Ordering},
 };
 
@@ -20,11 +21,12 @@ use git_internal::{
 };
 
 use super::{episode::PathRow, error::MemoryError};
+#[cfg(unix)]
+use crate::internal::status_types::quote_pathname_bytes;
 use crate::{
     internal::{
         object_format::parse_repo_oid,
         object_io::load_object,
-        status_types::quote_pathname_bytes,
         tree_plumbing::{MAX_TREE_DEPTH, TreeObjectReader},
     },
     utils::{client_storage::ClientStorage, path as libra_path},
@@ -686,7 +688,7 @@ pub fn diff_commit_paths(commit_oid: &str, ended_at: i64) -> Result<Vec<PathRow>
 }
 
 /// Quote raw `code_path` bytes for human output and `memory_episode_search_doc.paths_text`
-/// via [`quote_pathname_bytes`] with `quote_path = true` (GC-DM-02).
+/// via [`crate::internal::status_types::quote_pathname_bytes`] with `quote_path = true` (GC-DM-02).
 ///
 /// Always returns pure ASCII (control characters and non-UTF-8 bytes >= `0x80`
 /// are escaped, preventing terminal ESC/OSC/newline injection).
@@ -701,11 +703,41 @@ pub fn quote_code_path(code_path: &[u8]) -> String {
     }
     #[cfg(not(unix))]
     {
-        let display = String::from_utf8_lossy(code_path);
-        let quoted = quote_pathname_bytes(Path::new(display.as_ref()), true);
-        String::from_utf8(quoted)
-            .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned())
+        // Git tree paths are raw bytes on every platform. Do not round-trip
+        // through a native Path before quoting: on Windows that would replace
+        // invalid UTF-8 bytes with U+FFFD instead of octal-escaping them.
+        quote_raw_code_path_bytes(code_path)
     }
+}
+
+#[cfg(not(unix))]
+fn quote_raw_code_path_bytes(bytes: &[u8]) -> String {
+    let needs_escape =
+        |byte: u8| byte < 0x20 || byte == 0x7f || byte == b'"' || byte == b'\\' || byte >= 0x80;
+    if !bytes.iter().copied().any(needs_escape) {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+    let octal = b"01234567";
+    let mut out = String::with_capacity(bytes.len() + 8);
+    out.push('"');
+    for &byte in bytes {
+        match byte {
+            b'\t' => out.push_str("\\t"),
+            b'\n' => out.push_str("\\n"),
+            b'\r' => out.push_str("\\r"),
+            b'"' => out.push_str("\\\""),
+            b'\\' => out.push_str("\\\\"),
+            _ if byte < 0x20 || byte == 0x7f || byte >= 0x80 => {
+                out.push('\\');
+                out.push(char::from(octal[usize::from(byte >> 6)]));
+                out.push(char::from(octal[usize::from((byte >> 3) & 0x07)]));
+                out.push(char::from(octal[usize::from(byte & 0x07)]));
+            }
+            _ => out.push(char::from(byte)),
+        }
+    }
+    out.push('"');
+    out
 }
 
 /// Standard base64 encoding of raw `code_path` bytes (`code_path_b64`, GC-DM-02).

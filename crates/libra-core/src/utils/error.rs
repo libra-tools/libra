@@ -784,6 +784,9 @@ pub struct CliError {
     kind: CliErrorKind,
     stable_code: StableErrorCode,
     message: String,
+    /// Preserves an underlying `io::ErrorKind::BrokenPipe`/Windows pipe code
+    /// even when the localized message cannot be classified by substring.
+    io_broken_pipe: bool,
     hints: Vec<Hint>,
     usage: Option<String>,
     details: BTreeMap<String, Value>,
@@ -814,6 +817,7 @@ impl CliError {
             kind,
             stable_code,
             message,
+            io_broken_pipe: false,
             hints: Vec::new(),
             usage: None,
             details: BTreeMap::new(),
@@ -842,6 +846,7 @@ impl CliError {
             kind: CliErrorKind::Failure,
             stable_code: StableErrorCode::InternalInvariant,
             message: String::new(),
+            io_broken_pipe: false,
             hints: Vec::new(),
             usage: None,
             details: BTreeMap::new(),
@@ -1195,14 +1200,15 @@ impl CliError {
         }
     }
 
-    /// True when this error is the normal Unix "downstream closed stdout"
-    /// condition rather than a user-visible failure.
+    /// True when this error is the normal "downstream closed stdout" condition
+    /// rather than a user-visible failure.
     pub fn is_stdout_broken_pipe(&self) -> bool {
         if self.silent {
             return false;
         }
+        let broken_pipe =
+            self.io_broken_pipe || message_indicates_broken_pipe(self.message.as_str());
         let lower = self.message.to_ascii_lowercase();
-        let broken_pipe = lower.contains("broken pipe") || lower.contains("os error 32");
         let stdout_write = lower.contains("failed printing to stdout")
             || lower.contains("failed to write output")
             || lower.contains("failed to write json output")
@@ -1890,8 +1896,82 @@ fn is_internal_reportable(message: &str) -> bool {
 impl From<std::io::Error> for CliError {
     fn from(error: std::io::Error) -> Self {
         // The I/O error already names the storage path and the failed call.
-        CliError::io(error.to_string())
+        let io_broken_pipe = is_broken_pipe_io_error(&error);
+        let mut cli_error = CliError::io(error.to_string());
+        cli_error.io_broken_pipe = io_broken_pipe;
+        cli_error
     }
+}
+
+/// Whether an OS I/O error represents a closed downstream pipe.
+///
+/// Windows uses `ERROR_BROKEN_PIPE` (109) and `ERROR_NO_DATA` (232), whereas
+/// error 32 is `ERROR_SHARING_VIOLATION` and must never be treated as a pipe
+/// closure. Unix keeps `EPIPE` (32).
+pub fn is_broken_pipe_io_error(error: &io::Error) -> bool {
+    #[cfg(windows)]
+    if error.raw_os_error() == Some(32) {
+        // ERROR_SHARING_VIOLATION is never a closed downstream pipe.
+        return false;
+    }
+    if error.kind() == io::ErrorKind::BrokenPipe {
+        return true;
+    }
+    error
+        .raw_os_error()
+        .is_some_and(os_error_code_is_broken_pipe)
+}
+
+#[cfg(windows)]
+fn os_error_code_is_broken_pipe(code: i32) -> bool {
+    matches!(code, 109 | 232)
+}
+
+#[cfg(unix)]
+fn os_error_code_is_broken_pipe(code: i32) -> bool {
+    code == libc::EPIPE
+}
+
+#[cfg(not(any(unix, windows)))]
+fn os_error_code_is_broken_pipe(_code: i32) -> bool {
+    false
+}
+
+/// Fallback classification for string-only error paths such as Rust's
+/// `println!` panic payload. Numeric OS codes are authoritative on Windows;
+/// localized message fragments are only a fallback.
+pub fn message_indicates_broken_pipe(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    #[cfg(windows)]
+    {
+        // ERROR_SHARING_VIOLATION is a file-locking error, not a closed pipe.
+        if message_contains_os_error(&lower, 32) {
+            return false;
+        }
+        message_contains_os_error(&lower, 109)
+            || message_contains_os_error(&lower, 232)
+            || lower.contains("broken pipe")
+            || lower.contains("pipe has been ended")
+            || lower.contains("pipe is being closed")
+    }
+    #[cfg(unix)]
+    {
+        lower.contains("broken pipe") || message_contains_os_error(&lower, libc::EPIPE)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        lower.contains("broken pipe")
+    }
+}
+
+fn message_contains_os_error(lower: &str, code: i32) -> bool {
+    let needle = format!("os error {code}");
+    lower.match_indices(&needle).any(|(index, _)| {
+        lower[index + needle.len()..]
+            .chars()
+            .next()
+            .is_none_or(|next| !next.is_ascii_digit())
+    })
 }
 
 #[cfg(test)]
@@ -2578,5 +2658,51 @@ mod tests {
             !desc.to_ascii_lowercase().contains("auth"),
             "description must not frame missing cloud config as an auth error: {desc}"
         );
+    }
+
+    #[test]
+    fn broken_pipe_error_kind_is_recognized_on_every_platform() {
+        let error = std::io::Error::new(std::io::ErrorKind::BrokenPipe, "custom closed pipe");
+        assert!(super::is_broken_pipe_io_error(&error));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_broken_pipe_codes_do_not_classify_sharing_violation() {
+        for code in [109, 232] {
+            let error = std::io::Error::from_raw_os_error(code);
+            assert!(
+                super::is_broken_pipe_io_error(&error),
+                "Windows pipe code {code} must be recognized"
+            );
+            let message = format!("failed printing to stdout: {error}");
+            assert!(super::message_indicates_broken_pipe(&message));
+            assert!(CliError::fatal(message).is_stdout_broken_pipe());
+        }
+
+        let sharing_violation = std::io::Error::from_raw_os_error(32);
+        assert!(!super::is_broken_pipe_io_error(&sharing_violation));
+        let message = format!("failed to write output: {sharing_violation}");
+        assert!(!super::message_indicates_broken_pipe(&message));
+        assert!(!CliError::fatal(message).is_stdout_broken_pipe());
+
+        for localized in [
+            "failed printing to stdout: Die Pipe wurde beendet. (os error 109)",
+            "failed printing to stdout: The pipe is being closed. (os error 232)",
+            "failed printing to stdout: pipe has been ended",
+        ] {
+            assert!(super::message_indicates_broken_pipe(localized));
+            assert!(CliError::fatal(localized).is_stdout_broken_pipe());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_broken_pipe_codes_and_messages_are_recognized() {
+        let error = std::io::Error::from_raw_os_error(libc::EPIPE);
+        assert!(super::is_broken_pipe_io_error(&error));
+        let message = format!("failed printing to stdout: {error}");
+        assert!(super::message_indicates_broken_pipe(&message));
+        assert!(CliError::fatal(message).is_stdout_broken_pipe());
     }
 }

@@ -96,7 +96,7 @@ pub enum SandboxType {
 
 - macOS 臂（`runtime.rs:581-601`）：`[/usr/bin/sandbox-exec, -p, <SBPL>, -D<K>=<v>…, --, <cmd…>]`，`MACOS_PATH_TO_SEATBELT_EXECUTABLE` 见 `runtime.rs:33`。
 - Linux 臂（`runtime.rs:602-676`）：外部 helper（`LIBRA_LINUX_SANDBOX_EXE`）或内建 `bwrap`（`create_bwrap_command_args_with_seccomp`）。
-- Windows 臂：返回 `WindowsSandboxNotImplemented`。
+- Windows 臂：不重写 argv，保持 `SandboxType::WindowsRestrictedToken`；由 `sandbox/mod.rs` 的 `run_windows_restricted_command` 通过 `CreateRestrictedToken(DISABLE_MAX_PRIVILEGE)` + kill-on-close `JobObject` 原生启动。启动/令牌/JobObject 设置失败时 fail-closed；该 backend 仅强制权限剥离、非提升执行、干净环境和进程树回收，不提供内核级文件系统/网络隔离（后者需要 AppContainer/WFP）。
 
 **强制闭合门**在 match 之前：若 `select_initial` 返回 `None`、但 `enforcement.requires_effective_sandbox()`（即 `Required`）且 `internal_sandbox_required(policy, perms)`（`ReadOnly`/`WorkspaceWrite`），则直接 `EnforcementFailed`（`runtime.rs:570-577`，`internal_sandbox_required` 见 `runtime.rs:708-720`）。
 

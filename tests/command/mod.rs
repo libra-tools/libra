@@ -1,17 +1,17 @@
 //! Shared test utilities and re-exports for the command integration test suite.
 
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::{
     collections::BTreeMap,
     ffi::OsStr,
     fs,
     io::{self, Write},
     ops::{Deref, DerefMut},
-    path::Path,
+    path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Output, Stdio},
     sync::{Condvar, LazyLock, Mutex},
 };
-#[cfg(unix)]
-use std::{os::unix::fs::PermissionsExt, path::PathBuf};
 
 use git_internal::{
     hash::{HashKind, ObjectHash, set_hash_kind_for_test},

@@ -10,7 +10,6 @@ use std::{
 
 use git_internal::internal::index::Index;
 use lazy_static::lazy_static;
-use regex::Regex;
 use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderValue};
 use ring::digest::{Context, SHA256};
 use url::Url;
@@ -462,6 +461,36 @@ pub fn parse_pointer_file(path: impl AsRef<Path>) -> io::Result<(String, u64)> {
     ))
 }
 
+/// Extract the single pattern token from one attributes line.
+///
+/// This mirrors the attributes tokenization used by [`extract_lfs_patterns`]:
+/// leading whitespace is ignored, an escaped space (`\ `) is unescaped, and an
+/// unescaped `#` or whitespace ends the pattern token. Backslashes before other
+/// characters are preserved so legacy Windows-separator patterns remain
+/// parseable and can be normalized by callers.
+pub fn extract_lfs_pattern_from_line(line: &str) -> Option<String> {
+    let mut chars = line.trim_start().chars();
+    let mut pattern = String::new();
+    while let Some(ch) = chars.next() {
+        if ch.is_whitespace() || ch == '#' {
+            break;
+        }
+        if ch == '\\' {
+            match chars.next() {
+                Some(' ') => pattern.push(' '),
+                Some(other) => {
+                    pattern.push('\\');
+                    pattern.push(other);
+                }
+                None => pattern.push('\\'),
+            }
+            continue;
+        }
+        pattern.push(ch);
+    }
+    (!pattern.is_empty()).then_some(pattern)
+}
+
 /// Extract LFS patterns from `.libra_attributes` file
 pub fn extract_lfs_patterns(file_path: &str) -> io::Result<Vec<String>> {
     let path = Path::new(file_path);
@@ -470,25 +499,19 @@ pub fn extract_lfs_patterns(file_path: &str) -> io::Result<Vec<String>> {
     }
     let file = File::open(path)?;
     let reader = BufReader::new(file);
-
-    // ' ' needs '\' before it to be escaped
-    // INVARIANT: this regex is a compile-time literal; `Regex::new` only
-    // returns Err for syntactically invalid patterns, which is caught by
-    // unit tests.
-    let re = Regex::new(r"^\s*(([^\s#\\]|\\ )+)")
-        .expect("LFS attributes regex is a valid hardcoded pattern");
-
     let mut patterns = Vec::new();
 
-    for line in reader.lines() {
-        let line = line?;
+    for (line_index, line) in reader.lines().enumerate() {
+        let mut line = line?;
+        if line_index == 0
+            && let Some(stripped) = line.strip_prefix('\u{feff}')
+        {
+            line = stripped.to_string();
+        }
         if !line.contains("filter=lfs") {
             continue;
         }
-        if let Some(cap) = re.captures(&line)
-            && let Some(pattern) = cap.get(1)
-        {
-            let pattern = pattern.as_str().replace(r"\ ", " ");
+        if let Some(pattern) = extract_lfs_pattern_from_line(&line) {
             patterns.push(pattern);
         }
     }
@@ -721,5 +744,28 @@ size 10
             parse_pointer_data(&ok).expect("all-hex 'a' oid should parse as a valid pointer");
         assert_eq!(oid.len(), LFS_OID_LEN);
         assert_eq!(size, 10);
+    }
+
+    #[test]
+    fn extract_lfs_patterns_strips_first_line_bom_and_unescapes_spaces() {
+        let dir = tempfile::tempdir().unwrap();
+        let attr_path = dir.path().join(".libra_attributes");
+        std::fs::write(
+            &attr_path,
+            "\u{feff}*.bin filter=lfs diff=lfs merge=lfs -text\n\
+             my\\ dir/*.png filter=lfs diff=lfs merge=lfs -text\n\
+             *.binary filter=lfs diff=lfs merge=lfs -text\n",
+        )
+        .unwrap();
+        let path = attr_path.to_str().unwrap();
+        let patterns = extract_lfs_patterns(path).unwrap();
+        assert_eq!(
+            patterns,
+            vec![
+                "*.bin".to_string(),
+                "my dir/*.png".to_string(),
+                "*.binary".to_string()
+            ]
+        );
     }
 }

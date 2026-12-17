@@ -22,9 +22,14 @@ hook 进程不会继承任意调用方环境变量。Libra 会先清空环境，
 下列 hook 变量和命令私有临时目录变量。API token、云凭据、agent socket 等
 调用方专属变量不会进入仓库可控代码。
 
-当前尚未实现 Windows restricted-token backend。Libra 会跳过原样内置的空操作
-PowerShell 模板，因此普通已初始化仓库仍可使用；自定义 Windows 仓库 hook
-会 fail-closed，直到该 backend 可用。只有评估过策略影响后才应使用下文逃逸阀。
+Windows 上由原生 restricted-token + kill-on-close JobObject backend 执行仓库
+hook：`.ps1` 通过 PowerShell（`-NoProfile -NonInteractive -ExecutionPolicy Bypass -File`），
+`.cmd` / `.bat` 通过 `cmd.exe /V:OFF /S /C`，`.exe` 直接执行，带 `#!` 的无扩展名脚本
+通过解析到的解释器（包括 Git for Windows 的 `sh.exe` / `bash.exe`）执行；传给
+`powershell` / `cmd.exe` 的路径会去掉 `\\?\` verbatim 前缀。该 backend 会剥离管理权限、
+以非提升令牌和干净环境运行，并在退出或超时后回收进程树，但不提供内核级文件系统或网络隔离
+（需要 AppContainer/WFP）。Libra 仍会跳过原样内置的空操作模板；自定义 Windows hook 在解释器
+或 sandbox 启动失败时 fail-closed。只有评估过策略影响后才应使用下文逃逸阀。
 
 每个 hook 都会收到 `LIBRA_HOOK_NAME`、`LIBRA_DIR`（worktree 私有元数据
 目录）、`LIBRA_COMMON_DIR`（共享仓库元数据）、`LIBRA_HOOK_SOURCE`（原始

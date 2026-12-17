@@ -89,10 +89,17 @@ fn open_window(cx: &mut App) -> anyhow::Result<()> {
     Theme::set_palette(Mode::Dark, Some(theme::dark_palette()), cx);
     Theme::set_mode_now(Mode::Dark, cx);
     cx.on_action(|_: &Quit, cx| cx.quit());
-    cx.bind_keys([
+    #[cfg(target_os = "macos")]
+    let bindings = [
         KeyBinding::new("cmd-q", Quit, None),
         KeyBinding::new("cmd-w", Quit, None),
-    ]);
+    ];
+    #[cfg(not(target_os = "macos"))]
+    let bindings = [
+        KeyBinding::new("ctrl-q", Quit, None),
+        KeyBinding::new("ctrl-w", Quit, None),
+    ];
+    cx.bind_keys(bindings);
     cx.set_menus([Menu::new("Libra").items([MenuItem::action("Quit Libra", Quit)])]);
     cx.on_window_closed(|cx, _| {
         if cx.windows().is_empty() {

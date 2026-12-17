@@ -2814,7 +2814,26 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
+    const BINARY: &str = r"C:\opt\libra.exe";
+    #[cfg(not(windows))]
     const BINARY: &str = "/opt/libra";
+
+    fn test_binary(name: &str) -> String {
+        #[cfg(windows)]
+        {
+            format!(r"C:\opt\{name}.exe")
+        }
+        #[cfg(not(windows))]
+        {
+            format!("/opt/{name}")
+        }
+    }
+
+    #[cfg(windows)]
+    const RENAMED_BINARY: &str = r#""C:\opt\Libra Install\capture-hook-custom-name.exe""#;
+    #[cfg(not(windows))]
+    const RENAMED_BINARY: &str = r#"'/opt/Libra Install/capture-hook-custom-name'"#;
 
     fn hooks_path_of(codex_home: &Path) -> PathBuf {
         codex_home.join(CODEX_HOOKS_FILE)
@@ -2925,7 +2944,7 @@ mod tests {
 
     #[test]
     fn renamed_binary_install_is_idempotent_and_uninstallable() {
-        let binary = "'/opt/Libra Install/capture-hook-custom-name'";
+        let binary = RENAMED_BINARY;
         let mut file = CodexHooksFile::default();
 
         assert!(
@@ -2957,25 +2976,36 @@ mod tests {
 
     #[test]
     fn custom_command_path_parser_accepts_only_installer_quoting() {
+        #[cfg(windows)]
+        let escaped_apostrophe = r#""C:\opt\Libra's\capture-hook.exe""#;
+        #[cfg(not(windows))]
         let escaped_apostrophe = r#"'/opt/Libra'\''s/capture-hook'"#;
+        #[cfg(windows)]
+        let expected = r"C:\opt\Libra's\capture-hook.exe";
+        #[cfg(not(windows))]
+        let expected = "/opt/Libra's/capture-hook";
         assert_eq!(
             unquote_direct_command_path(escaped_apostrophe).as_deref(),
-            Some("/opt/Libra's/capture-hook")
+            Some(expected)
         );
         assert!(is_direct_absolute_command_executable(escaped_apostrophe).is_some());
-        assert!(is_direct_absolute_command_executable("/opt/$(not-a-binary)").is_none());
-        assert!(is_direct_absolute_command_executable("sh -c /opt/libra").is_none());
+        assert!(
+            is_direct_absolute_command_executable(&format!("{} $(not-a-binary)", BINARY)).is_none()
+        );
+        assert!(is_direct_absolute_command_executable(&format!("sh -c {BINARY}")).is_none());
 
+        #[cfg(windows)]
+        assert!(is_direct_absolute_command_executable(r#"'C:\opt\libra.exe'"#).is_none());
         #[cfg(not(windows))]
         assert!(is_direct_absolute_command_executable("\"/opt/$(not-a-binary)\"").is_none());
     }
 
     #[test]
     fn install_migrates_only_the_exact_unmarked_renamed_binary() {
-        let binary = "/opt/capture-hook-custom-name";
+        let binary = test_binary("capture-hook-custom-name");
         let old = CodexHookHandler {
             handler_type: "command".to_string(),
-            command: codex_hook_command(binary, "session-start", 29_000),
+            command: codex_hook_command(&binary, "session-start", 29_000),
             timeout: Some(30),
             status_message: None,
             extra: BTreeMap::new(),
@@ -2991,10 +3021,10 @@ mod tests {
         );
 
         assert!(
-            upsert_codex_hooks(&mut file, binary, 30, 29_000).expect("migrate renamed Codex hook")
+            upsert_codex_hooks(&mut file, &binary, 30, 29_000).expect("migrate renamed Codex hook")
         );
         assert!(
-            !upsert_codex_hooks(&mut file, binary, 30, 29_000)
+            !upsert_codex_hooks(&mut file, &binary, 30, 29_000)
                 .expect("refresh migrated renamed Codex hook")
         );
         let session_start = &file.hooks["SessionStart"];
@@ -3058,14 +3088,21 @@ mod tests {
             "libra hooks codex session-start --capture-budget-ms 29000",
             Some(30),
         );
-        let other_legacy = handler("/other/libra agent hooks codex session-start", Some(30));
-        let other_canonical = handler(
-            "/other/libra hooks codex session-start --capture-budget-ms 29000",
+        let other_binary = test_binary("other");
+        let other_legacy = handler(
+            &format!("{other_binary} agent hooks codex session-start"),
             Some(30),
         );
-        let exact_legacy = handler("/opt/libra agent hooks codex session-start", Some(30));
+        let other_canonical = handler(
+            &format!("{other_binary} hooks codex session-start --capture-budget-ms 29000"),
+            Some(30),
+        );
+        let exact_legacy = handler(
+            &format!("{BINARY} agent hooks codex session-start"),
+            Some(30),
+        );
         let exact_canonical = handler(
-            "/opt/libra hooks codex stop --capture-budget-ms 29000",
+            &format!("{BINARY} hooks codex stop --capture-budget-ms 29000"),
             Some(30),
         );
         let mut file = CodexHooksFile::default();
@@ -3134,7 +3171,8 @@ mod tests {
         assert!(
             !session_start
                 .iter()
-                .any(|handler| handler.command == "/opt/libra agent hooks codex session-start")
+                .any(|handler| handler.command
+                    == format!("{BINARY} agent hooks codex session-start"))
         );
         let stop = file
             .hooks
@@ -3201,9 +3239,10 @@ mod tests {
                     matcher: None,
                     hooks: vec![CodexHookHandler {
                         handler_type: "command".to_string(),
-                        command:
-                            "/old/path/libra hooks codex session-start --capture-budget-ms 9000"
-                                .to_string(),
+                        command: format!(
+                            "{} hooks codex session-start --capture-budget-ms 9000",
+                            test_binary("old-path-libra")
+                        ),
                         timeout: Some(10),
                         status_message: Some(LIBRA_CODEX_STATUS_MESSAGE.to_string()),
                         extra: BTreeMap::new(),
@@ -3239,27 +3278,36 @@ mod tests {
 
     #[test]
     fn codex_command_parser_requires_exact_direct_path_grammar() {
-        for command in [
-            "/old/path/libra agent hooks codex session-start",
-            "/opt/libra hooks codex session-start",
-            "'/opt/Libra Install/libra' hooks codex stop --capture-budget-ms 29000",
-            "/opt/libra.exe hooks codex subagent-end --capture-budget-ms 500",
-            "/usr/local/bin/user-wrapper hooks codex session-start",
-        ] {
+        let positive = [
+            format!(
+                "{} agent hooks codex session-start",
+                test_binary("old-path-libra")
+            ),
+            codex_hook_command(BINARY, "session-start", 29_000),
+            format!("{RENAMED_BINARY} hooks codex stop --capture-budget-ms 29000"),
+            codex_hook_command(&test_binary("libra"), "subagent-end", 500),
+            format!("{} hooks codex session-start", test_binary("user-wrapper")),
+        ];
+        for command in &positive {
             assert!(
                 parse_managed_codex_command(command).is_some(),
                 "should parse: {command}"
             );
         }
 
-        for command in [
-            "echo hooks codex session-start",
-            "/opt/libra hooks codex unknown-event",
-            "/opt/libra hooks codex session-start --capture-budget-ms 1",
-            "/opt/libra hooks codex session-start --extra",
-            "sh -c '/opt/libra hooks codex session-start'",
-            "\" hooks codex session-start",
-        ] {
+        let negative = [
+            "echo hooks codex session-start".to_string(),
+            format!("{BINARY} hooks codex unknown-event"),
+            format!("{BINARY} hooks codex session-start --capture-budget-ms 1"),
+            format!("{BINARY} hooks codex session-start --extra"),
+            format!("sh -c '{BINARY} hooks codex session-start'"),
+            "\" hooks codex session-start".to_string(),
+            format!(
+                "{} hooks codex session-start",
+                test_binary("$(not-a-binary)")
+            ),
+        ];
+        for command in &negative {
             assert!(
                 parse_managed_codex_command(command).is_none(),
                 "must reject unsupported command grammar: {command}"
@@ -3269,8 +3317,7 @@ mod tests {
         assert!(!is_managed_codex_hook_for_verb(
             &CodexHookHandler {
                 handler_type: "prompt".to_string(),
-                command: "/opt/libra hooks codex session-start --capture-budget-ms 29000"
-                    .to_string(),
+                command: format!("{BINARY} hooks codex session-start --capture-budget-ms 29000"),
                 timeout: Some(30),
                 status_message: Some(LIBRA_CODEX_STATUS_MESSAGE.to_string()),
                 extra: BTreeMap::new(),
@@ -3280,7 +3327,7 @@ mod tests {
         assert!(!is_managed_codex_hook_for_verb(
             &CodexHookHandler {
                 handler_type: "command".to_string(),
-                command: "/usr/local/bin/user-wrapper hooks codex session-start".to_string(),
+                command: format!("{} hooks codex session-start", test_binary("user-wrapper")),
                 timeout: Some(30),
                 status_message: None,
                 extra: BTreeMap::new(),
@@ -3290,7 +3337,7 @@ mod tests {
         assert!(!is_managed_codex_hook_for_verb(
             &CodexHookHandler {
                 handler_type: "command".to_string(),
-                command: "/opt/libra hooks codex session-start --capture-budget-ms 500".to_string(),
+                command: format!("{BINARY} hooks codex session-start --capture-budget-ms 500"),
                 timeout: Some(30),
                 status_message: Some(LIBRA_CODEX_STATUS_MESSAGE.to_string()),
                 extra: BTreeMap::new(),
@@ -3302,8 +3349,7 @@ mod tests {
         assert!(!is_managed_codex_hook_for_verb(
             &CodexHookHandler {
                 handler_type: "command".to_string(),
-                command: "/opt/libra hooks codex session-start --capture-budget-ms 29000"
-                    .to_string(),
+                command: format!("{BINARY} hooks codex session-start --capture-budget-ms 29000"),
                 timeout: Some(30),
                 status_message: None,
                 extra: BTreeMap::new(),
@@ -3313,8 +3359,10 @@ mod tests {
         assert!(is_managed_codex_hook_for_verb(
             &CodexHookHandler {
                 handler_type: "command".to_string(),
-                command: "/opt/capture-hook-custom-name hooks codex session-start --capture-budget-ms 29000"
-                    .to_string(),
+                command: format!(
+                    "{} hooks codex session-start --capture-budget-ms 29000",
+                    test_binary("capture-hook-custom-name")
+                ),
                 timeout: Some(30),
                 status_message: Some(LIBRA_CODEX_STATUS_MESSAGE.to_string()),
                 extra: BTreeMap::new(),
@@ -3324,8 +3372,10 @@ mod tests {
         assert!(!is_managed_codex_hook_for_verb(
             &CodexHookHandler {
                 handler_type: "command".to_string(),
-                command: "/opt/capture-hook-custom-name hooks codex session-start --capture-budget-ms 29000"
-                    .to_string(),
+                command: format!(
+                    "{} hooks codex session-start --capture-budget-ms 29000",
+                    test_binary("capture-hook-custom-name")
+                ),
                 timeout: Some(30),
                 status_message: None,
                 extra: BTreeMap::new(),
@@ -3336,11 +3386,13 @@ mod tests {
 
     #[test]
     fn install_and_uninstall_preserve_user_command_with_codex_substring() {
-        let user_command = "/usr/local/bin/user-wrapper hooks codex session-start";
+        let user_command = format!("{} hooks codex session-start", test_binary("user-wrapper"));
         let mismatched_budget_command =
-            "/opt/libra hooks codex session-start --capture-budget-ms 500";
-        let unmarked_canonical_command =
-            "/opt/custom-capture-command hooks codex session-start --capture-budget-ms 29000";
+            format!("{BINARY} hooks codex session-start --capture-budget-ms 500");
+        let unmarked_canonical_command = format!(
+            "{} hooks codex session-start --capture-budget-ms 29000",
+            test_binary("custom-capture-command")
+        );
         let mut file = CodexHooksFile::default();
         file.hooks.insert(
             "SessionStart".to_string(),
@@ -3378,9 +3430,9 @@ mod tests {
                 .expect("install alongside user Codex commands")
         );
         for expected in [
-            user_command,
-            mismatched_budget_command,
-            unmarked_canonical_command,
+            &user_command,
+            &mismatched_budget_command,
+            &unmarked_canonical_command,
         ] {
             assert!(
                 file.hooks
@@ -3388,7 +3440,7 @@ mod tests {
                     .expect("SessionStart groups")
                     .iter()
                     .flat_map(|group| &group.hooks)
-                    .any(|hook| hook.command == expected),
+                    .any(|hook| hook.command == *expected),
                 "install must retain user command {expected:?}"
             );
         }
@@ -3407,9 +3459,9 @@ mod tests {
                 .flat_map(|group| &group.hooks)
                 .map(|hook| hook.command.as_str())
                 .eq([
-                    user_command,
-                    mismatched_budget_command,
-                    unmarked_canonical_command,
+                    user_command.as_str(),
+                    mismatched_budget_command.as_str(),
+                    unmarked_canonical_command.as_str(),
                 ]),
             "uninstall must not delete user commands that merely resemble Libra hooks"
         );
@@ -3580,9 +3632,10 @@ mod tests {
             status_message: Some(LIBRA_CODEX_STATUS_MESSAGE.to_string()),
             extra: BTreeMap::new(),
         };
+        let old_binary = test_binary("old-libra");
         let wrong_event_legacy_hook = CodexHookHandler {
             handler_type: "command".to_string(),
-            command: "/old/libra hooks codex session-start".to_string(),
+            command: format!("{old_binary} hooks codex session-start"),
             timeout: None,
             status_message: None,
             extra: BTreeMap::new(),
@@ -3590,7 +3643,7 @@ mod tests {
         let unknown_event_legacy_hook = wrong_event_legacy_hook.clone();
         let known_event_legacy_hook = CodexHookHandler {
             handler_type: "command".to_string(),
-            command: "/old/libra hooks codex session-end".to_string(),
+            command: format!("{old_binary} hooks codex session-end"),
             timeout: None,
             status_message: None,
             extra: BTreeMap::new(),
@@ -3676,7 +3729,7 @@ mod tests {
                 .into_iter()
                 .flatten()
                 .flat_map(|group| &group.hooks)
-                .any(|hook| hook.command == "/old/libra hooks codex session-end"),
+                .any(|hook| hook.command == format!("{old_binary} hooks codex session-end")),
             "unmarked legacy command must remain user-owned after uninstall: {file:?}"
         );
     }
@@ -3739,9 +3792,12 @@ mod tests {
             config_after.starts_with(user_config),
             "user config bytes must be preserved as an exact prefix; got:\n{config_after}",
         );
+        #[cfg(unix)]
         let trusted_hooks_path = fs::canonicalize(&codex_home)
             .expect("canonical Codex home")
             .join(CODEX_HOOKS_FILE);
+        #[cfg(not(unix))]
+        let trusted_hooks_path = codex_home.join(CODEX_HOOKS_FILE);
         let session_start_key = format!("{}:session_start:1:0", trusted_hooks_path.display());
         assert!(
             config_after.contains(&format!(
@@ -4115,10 +4171,11 @@ mod tests {
 
         install_codex_hooks_at(&codex_home, BINARY, 30).expect("install");
         let old_key = format!("{}:session_start:1:0", hooks_path.display());
+        let old_header = format!("[hooks.state.\"{}\"]", escape_toml_basic_string(&old_key));
         assert!(
             fs::read_to_string(&config_path)
                 .expect("read")
-                .contains(&old_key)
+                .contains(&old_header)
         );
 
         // The user deletes their group: our group is now index 0.
@@ -4136,12 +4193,13 @@ mod tests {
         install_codex_hooks_at(&codex_home, BINARY, 30).expect("re-install");
         let config = fs::read_to_string(&config_path).expect("read");
         let new_key = format!("{}:session_start:0:0", hooks_path.display());
+        let new_header = format!("[hooks.state.\"{}\"]", escape_toml_basic_string(&new_key));
         assert!(
-            config.contains(&new_key),
+            config.contains(&new_header),
             "recomputed key missing:\n{config}"
         );
         assert!(
-            !config.contains(&old_key),
+            !config.contains(&old_header),
             "stale positional key must be removed:\n{config}"
         );
         assert_eq!(codex_hook_trust_gaps_at(&codex_home).expect("gaps"), 0);

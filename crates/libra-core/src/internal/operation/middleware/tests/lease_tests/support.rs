@@ -22,7 +22,10 @@ pub(super) struct Fixture {
 
 impl Fixture {
     pub async fn open(persistent: bool) -> Self {
-        let root = std::env::current_dir().expect("isolated child worktree");
+        let root = std::env::current_dir()
+            .expect("isolated child worktree")
+            .canonicalize()
+            .expect("canonicalize isolated child worktree");
         let storage = root.join(".libra");
         fs::create_dir_all(storage.join("objects")).expect("object directory");
         fs::write(storage.join("HEAD"), b"ref: refs/heads/main\n").expect("HEAD");

@@ -174,12 +174,7 @@ pub(crate) fn parse_merge_strategy_cli(name: &str) -> Result<RequestedMergeStrat
         return Err(format!("invalid merge strategy name '{name}'"));
     }
     let executable = format!("git-merge-{name}");
-    let found = std::env::var_os("PATH").is_some_and(|path| {
-        std::env::split_paths(&path).any(|dir| {
-            let candidate = dir.join(&executable);
-            candidate.is_file()
-        })
-    });
+    let found = crate::utils::path::find_executable_on_path(Path::new(&executable)).is_some();
     if !found {
         Err(format!("Could not find merge strategy '{name}'."))
     } else {
@@ -2084,7 +2079,10 @@ async fn attempt_external_merge_strategy(
         prepare_merge_autostash(options, output).await?;
     }
 
-    let mut command = std::process::Command::new(format!("git-merge-{name}"));
+    let executable = format!("git-merge-{name}");
+    let resolved = crate::utils::path::find_executable_on_path(Path::new(&executable))
+        .unwrap_or_else(|| PathBuf::from(&executable));
+    let mut command = Command::new(&resolved);
     for option in strategy_options {
         command.arg(external_strategy_option_name(*option));
     }
@@ -6348,12 +6346,14 @@ async fn write_conflicted_merge_state(input: MergeConflictInput) -> Result<(), P
         let full_path = workdir.join(path);
         // `symlink_metadata` so a DANGLING tracked link is removed too.
         if fs::symlink_metadata(&full_path).is_ok_and(|meta| !meta.is_dir()) {
-            fs::remove_file(&full_path).map_err(|error| {
-                PullMergeError::WorkdirReset(format!(
-                    "failed to remove {}: {error}",
-                    path.display()
-                ))
-            })?;
+            crate::utils::atomic_write::remove_file_allow_readonly(&full_path).map_err(
+                |error| {
+                    PullMergeError::WorkdirReset(format!(
+                        "failed to remove {}: {error}",
+                        path.display()
+                    ))
+                },
+            )?;
             prune_empty_parents(&workdir, path);
         }
     }
@@ -6387,6 +6387,7 @@ async fn write_conflicted_merge_state(input: MergeConflictInput) -> Result<(), P
             ))
         })?;
         write_workdir_entry(&workdir, path, entry.mode, &blob.data)
+            .await
             .map_err(PullMergeError::WorkdirReset)?;
     }
 
@@ -6408,6 +6409,7 @@ async fn write_conflicted_merge_state(input: MergeConflictInput) -> Result<(), P
                 ))
             })?;
             write_workdir_entry(&workdir, path, entry.mode, &blob.data)
+                .await
                 .map_err(PullMergeError::WorkdirReset)?;
             continue;
         }
@@ -6416,6 +6418,7 @@ async fn write_conflicted_merge_state(input: MergeConflictInput) -> Result<(), P
             .get(path)
             .unwrap_or(&input.marker_labels);
         write_conflict_markers(&workdir, path, labels, *kind, input.conflict_style)
+            .await
             .map_err(PullMergeError::WorkdirReset)?;
     }
     if let Some((ours, theirs)) = squash_pair {
@@ -6741,7 +6744,7 @@ async fn restore_pre_merge_state(
         // at a directory) would be left behind, and the restored index does
         // not track it, so nothing else would ever remove it.
         if fs::symlink_metadata(&full).is_ok_and(|meta| !meta.is_dir()) {
-            fs::remove_file(&full).map_err(|error| {
+            crate::utils::atomic_write::remove_file_allow_readonly(&full).map_err(|error| {
                 MergeError::WorkdirReset(format!(
                     "failed to remove the moved conflict file {}: {error}",
                     relative.display()
@@ -7470,9 +7473,9 @@ async fn apply_fast_forward_merge(
                     materialized_new.add(clone_index_entry(entry));
                 }
             }
-            reset_workdir_tracked_only(&empty_index, &materialized_new)?;
+            reset_workdir_tracked_only(&empty_index, &materialized_new).await?;
         } else {
-            reset_workdir_tracked_only(&empty_index, &rebuilt_index)?;
+            reset_workdir_tracked_only(&empty_index, &rebuilt_index).await?;
         }
         let mut merged_index = Index::new();
         for entry in rebuilt_index.tracked_entries(0) {
@@ -8713,9 +8716,9 @@ struct ExternalMergeInput<'a> {
 
 struct ExternalMergeTempFiles {
     _directory: tempfile::TempDir,
-    base: tempfile::NamedTempFile,
-    ours: tempfile::NamedTempFile,
-    theirs: tempfile::NamedTempFile,
+    base: tempfile::TempPath,
+    ours: tempfile::TempPath,
+    theirs: tempfile::TempPath,
 }
 
 impl ExternalMergeTempFiles {
@@ -8750,7 +8753,10 @@ impl ExternalMergeTempFiles {
                 .map_err(|error| format!("failed to write merge-driver input: {error}"))?;
             file.flush()
                 .map_err(|error| format!("failed to flush merge-driver input: {error}"))?;
-            Ok::<_, String>(file)
+            // Close the write handle before the external driver runs. On
+            // Windows a live NamedTempFile handle blocks tools that replace
+            // %A atomically while keeping TempPath ownership for cleanup.
+            Ok::<_, String>(file.into_temp_path())
         };
         let base = create_file("base-", input.base)?;
         let ours = create_file("ours-", input.ours)?;
@@ -8764,63 +8770,26 @@ impl ExternalMergeTempFiles {
     }
 }
 
-#[cfg(unix)]
-fn sq_quote_external_merge_value(value: &OsStr) -> OsString {
-    use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
-
-    let mut quoted = Vec::with_capacity(value.as_bytes().len() + 2);
-    quoted.push(b'\'');
-    for byte in value.as_bytes() {
-        if *byte == b'\'' {
-            quoted.extend_from_slice(b"'\\''");
-        } else {
-            quoted.push(*byte);
-        }
-    }
-    quoted.push(b'\'');
-    OsString::from_vec(quoted)
+fn quote_external_merge_value(value: &OsStr) -> Result<OsString, String> {
+    libra_core::utils::shell_cmd::quote_shell_argument(value).map_err(|error| error.to_string())
 }
 
-#[cfg(windows)]
-fn sq_quote_external_merge_value(value: &OsStr) -> OsString {
-    use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
-
-    let mut quoted = Vec::new();
-    quoted.push(b'\'' as u16);
-    for unit in value.encode_wide() {
-        if unit == b'\'' as u16 {
-            quoted.extend("'\\''".encode_utf16());
-        } else {
-            quoted.push(unit);
-        }
-    }
-    quoted.push(b'\'' as u16);
-    OsString::from_wide(&quoted)
-}
-
-#[cfg(not(any(unix, windows)))]
-fn sq_quote_external_merge_value(value: &OsStr) -> OsString {
-    OsString::from(format!(
-        "'{}'",
-        value.to_string_lossy().replace('\'', "'\\''")
-    ))
-}
-
-fn expand_external_merge_path(path: &Path) -> OsString {
+fn expand_external_merge_path(path: &Path) -> Result<OsString, String> {
     let value = path.as_os_str();
     if value.to_str().is_some_and(|value| {
         value
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'.' | b'_' | b'-'))
     }) {
-        value.to_os_string()
+        Ok(value.to_os_string())
     } else {
         // Git can insert `%O/%A/%B` verbatim because its temporary basename is
         // shell-safe. Libra's files are worktree-local absolute paths, so an
         // unsafe worktree directory would otherwise turn trusted global driver
         // config into code injection merely by checking out a repository under
-        // a hostile name. Safe paths retain Git's unquoted expansion.
-        sq_quote_external_merge_value(value)
+        // a hostile name. Safe paths retain Git's unquoted expansion; unsafe
+        // paths use the active platform's shell quoting.
+        quote_external_merge_value(value)
     }
 }
 
@@ -8828,22 +8797,20 @@ fn expand_external_merge_command(
     command: &str,
     files: &ExternalMergeTempFiles,
     input: &ExternalMergeInput<'_>,
-) -> OsString {
-    let replacements = |token| match token {
-        'O' => Some(expand_external_merge_path(files.base.path())),
-        'A' => Some(expand_external_merge_path(files.ours.path())),
-        'B' => Some(expand_external_merge_path(files.theirs.path())),
-        'L' => Some(OsString::from(input.marker_length.to_string())),
-        'P' => Some(sq_quote_external_merge_value(input.path.as_os_str())),
-        'S' => Some(sq_quote_external_merge_value(OsStr::new(
-            input.labels.ancestor,
-        ))),
-        'X' => Some(sq_quote_external_merge_value(OsStr::new(input.labels.ours))),
-        'Y' => Some(sq_quote_external_merge_value(OsStr::new(
-            input.labels.theirs,
-        ))),
-        '%' => Some(OsString::from("%")),
-        _ => None,
+) -> Result<OsString, String> {
+    let replacements = |token| -> Result<Option<OsString>, String> {
+        match token {
+            'O' => expand_external_merge_path(&files.base).map(Some),
+            'A' => expand_external_merge_path(&files.ours).map(Some),
+            'B' => expand_external_merge_path(&files.theirs).map(Some),
+            'L' => Ok(Some(OsString::from(input.marker_length.to_string()))),
+            'P' => quote_external_merge_value(input.path.as_os_str()).map(Some),
+            'S' => quote_external_merge_value(OsStr::new(input.labels.ancestor)).map(Some),
+            'X' => quote_external_merge_value(OsStr::new(input.labels.ours)).map(Some),
+            'Y' => quote_external_merge_value(OsStr::new(input.labels.theirs)).map(Some),
+            '%' => Ok(Some(OsString::from("%"))),
+            _ => Ok(None),
+        }
     };
     let mut expanded = OsString::new();
     let mut literal = String::with_capacity(command.len());
@@ -8859,7 +8826,7 @@ fn expand_external_merge_command(
             literal.push('%');
             break;
         };
-        match replacements(token) {
+        match replacements(token)? {
             Some(value) => expanded.push(value),
             None => {
                 literal.push('%');
@@ -8867,14 +8834,8 @@ fn expand_external_merge_command(
             }
         }
     }
-    expanded.push(literal);
-    expanded
-}
-
-fn external_driver_shell(command: &OsStr) -> Command {
-    let mut process = Command::new("sh");
-    process.arg("-c").arg(command);
-    process
+    expanded.push(&literal);
+    Ok(expanded)
 }
 
 fn run_external_merge_driver(
@@ -8904,14 +8865,17 @@ fn run_external_merge_driver(
     }
 
     let files = ExternalMergeTempFiles::create(&input)?;
-    let expanded = expand_external_merge_command(&driver.command, &files, &input);
+    let expanded = expand_external_merge_command(&driver.command, &files, &input)?;
     // The driver protocol communicates only through `%A`. Discarding the
     // child's streams prevents an untrusted amount of output from being held
     // in memory and keeps command/output details out of Libra diagnostics.
-    let status = external_driver_shell(&expanded)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
+    let status = libra_core::utils::shell_cmd::build_shell_script(&expanded)
+        .and_then(|mut command| {
+            command
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+        })
         .map_err(|error| {
             format!(
                 "external merge driver '{}' could not start for '{}': {error}; check merge.{}.driver and its executable",
@@ -8935,7 +8899,7 @@ fn run_external_merge_driver(
             driver.name
         ));
     }
-    let merged = fs::read(files.ours.path()).map_err(|error| {
+    let merged = fs::read(&files.ours).map_err(|error| {
         format!(
             "external merge driver '{}' did not leave a readable %A result for '{}': {error}",
             driver.name,
@@ -13555,9 +13519,9 @@ async fn reset_index_and_workdir_to_tree(tree_id: &ObjectHash) -> Result<(), Pul
                 materialized_new.add(clone_index_entry(entry));
             }
         }
-        reset_workdir_tracked_only(&materialized_current, &materialized_new)?;
+        reset_workdir_tracked_only(&materialized_current, &materialized_new).await?;
     } else {
-        reset_workdir_tracked_only(&current_index, &rebuilt_index)?;
+        reset_workdir_tracked_only(&current_index, &rebuilt_index).await?;
     }
     // MP2-19 (#1026): carry over stage-0 stat cache entries from `current_index`
     // for every unchanged `(hash, mode)` path so skipped-rewrite files keep
@@ -14144,12 +14108,13 @@ mod ext_driver {
             "driver %O %A %B %L %P %S %X %Y %% %Q",
             &files,
             &merge_input,
-        );
+        )
+        .expect("expand merge command");
         let expanded = expanded.to_string_lossy();
 
-        assert!(expanded.contains(files.base.path().to_string_lossy().as_ref()));
-        assert!(expanded.contains(files.ours.path().to_string_lossy().as_ref()));
-        assert!(expanded.contains(files.theirs.path().to_string_lossy().as_ref()));
+        assert!(expanded.contains(files.base.to_path_buf().to_string_lossy().as_ref()));
+        assert!(expanded.contains(files.ours.to_path_buf().to_string_lossy().as_ref()));
+        assert!(expanded.contains(files.theirs.to_path_buf().to_string_lossy().as_ref()));
         assert!(expanded.contains(" 9 "));
         assert!(expanded.contains("'dir/odd '\\'' $(touch PWNED).txt'"));
         assert!(expanded.contains("'merged common ancestors'"));
@@ -14174,7 +14139,8 @@ mod ext_driver {
         );
         let files = ExternalMergeTempFiles::create_in(worktree.path(), &merge_input)
             .expect("create protected inputs");
-        let expanded = expand_external_merge_command("driver %P", &files, &merge_input);
+        let expanded = expand_external_merge_command("driver %P", &files, &merge_input)
+            .expect("expand merge command");
         let expanded = expanded.as_os_str().as_bytes();
 
         assert!(
@@ -14185,7 +14151,8 @@ mod ext_driver {
         );
 
         let raw_temp_path = b"/tmp/worktree-\xff/ours-file";
-        let quoted_temp = expand_external_merge_path(Path::new(OsStr::from_bytes(raw_temp_path)));
+        let quoted_temp = expand_external_merge_path(Path::new(OsStr::from_bytes(raw_temp_path)))
+            .expect("quote temp path");
         assert!(
             quoted_temp
                 .as_os_str()
@@ -14222,7 +14189,7 @@ mod ext_driver {
         let names: HashSet<_> = [&files.base, &files.ours, &files.theirs]
             .into_iter()
             .map(|file| {
-                file.path()
+                file.to_path_buf()
                     .file_name()
                     .expect("random file name")
                     .to_owned()
@@ -14230,9 +14197,10 @@ mod ext_driver {
             .collect();
         assert_eq!(names.len(), 3);
         for file in [&files.base, &files.ours, &files.theirs] {
-            assert!(file.path().is_absolute());
+            let path = file.to_path_buf();
+            assert!(path.is_absolute());
             assert_eq!(
-                fs::metadata(file.path())
+                fs::metadata(&path)
                     .expect("input metadata")
                     .permissions()
                     .mode()
@@ -14413,6 +14381,40 @@ mod refine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    #[serial_test::serial(env)]
+    fn windows_merge_strategy_pathext_probe_finds_cmd_bat_and_exe() {
+        let bin = tempfile::tempdir().expect("tempdir bin");
+        for (name, ext) in [("cmdtool", "cmd"), ("battool", "bat"), ("extool", "exe")] {
+            fs::write(bin.path().join(format!("git-merge-{name}.{ext}")), b"MZ")
+                .expect("write strategy shim");
+        }
+
+        let _path = crate::utils::test::ScopedEnvVar::set("PATH", bin.path());
+        let _pathext = crate::utils::test::ScopedEnvVar::set("PATHEXT", ".EXE;.BAT;.CMD");
+
+        for (name, ext) in [("cmdtool", "cmd"), ("battool", "bat"), ("extool", "exe")] {
+            assert_eq!(
+                parse_merge_strategy_cli(name),
+                Ok(RequestedMergeStrategy::External(name.to_string()))
+            );
+            let found = crate::utils::path::find_executable_on_path(Path::new(&format!(
+                "git-merge-{name}"
+            )))
+            .expect("strategy shim must resolve");
+            let expected = format!("git-merge-{name}.{ext}");
+            let found_name = found
+                .file_name()
+                .and_then(|value| value.to_str())
+                .expect("resolved strategy name must be valid UTF-8");
+            assert!(
+                found_name.eq_ignore_ascii_case(&expected),
+                "expected {expected}, resolved {found_name}"
+            );
+        }
+    }
 
     #[test]
     fn conflict_cli_hints_preserve_both_resolution_and_abort_choices() {

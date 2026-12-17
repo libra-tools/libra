@@ -26,7 +26,6 @@ use serde::Serialize;
 use crate::utils::worktree_blob::{WorktreeFileWriter, write_worktree_blob};
 use crate::{
     command::{
-        calc_file_blob_hash,
         diff::{DiffAlgorithm, compute_unified_hunks},
         load_object,
     },
@@ -749,14 +748,14 @@ async fn run_restore_patch(args: RestoreArgs) -> CliResult<()> {
             .map_err(CliError::from)?;
         let target_map: HashMap<String, RestoreTarget> = target_blobs
             .into_iter()
-            .filter_map(|(p, t)| p.to_str().map(|s| (s.to_string(), t)))
+            .filter_map(|(p, t)| crate::utils::index_path::key_from_path(&p).map(|name| (name, t)))
             .collect();
         let mut names: BTreeSet<String> = BTreeSet::new();
         for p in index.tracked_files() {
-            if let Some(name) = p.to_str()
-                && (pathspecs.is_empty() || pathspecs.matches_path(&p))
+            if let Some(name) = crate::utils::index_path::key_from_path(&p)
+                && (pathspecs.is_empty() || pathspecs.matches_path(Path::new(&name)))
             {
-                names.insert(name.to_string());
+                names.insert(name);
             }
         }
         for name in target_map.keys() {
@@ -846,8 +845,8 @@ async fn run_restore_patch(args: RestoreArgs) -> CliResult<()> {
         let target_map: HashMap<String, RestoreTarget> = target_blobs
             .into_iter()
             .filter_map(|(p, t)| {
-                let name = p.to_str()?.to_string();
-                if pathspecs.is_empty() || pathspecs.matches_path(&p) {
+                let name = crate::utils::index_path::key_from_path(&p)?;
+                if pathspecs.is_empty() || pathspecs.matches_path(Path::new(&name)) {
                     names.insert(name.clone());
                 }
                 Some((name, t))
@@ -948,7 +947,7 @@ async fn run_restore_patch(args: RestoreArgs) -> CliResult<()> {
             CliError::fatal(format!("failed to read patch-mode input: {source}"))
                 .with_stable_code(StableErrorCode::IoReadFailed)
         })?;
-        let _ = fs::remove_file(&edit_path);
+        let _ = crate::utils::atomic_write::remove_file_allow_readonly(&edit_path);
     }
 
     let mut pending = Vec::new();
@@ -974,10 +973,12 @@ async fn run_restore_patch(args: RestoreArgs) -> CliResult<()> {
     }
 
     for (rel_path, applied) in pending {
+        let rel_key = crate::utils::index_path::key_from_path(Path::new(&rel_path))
+            .unwrap_or_else(|| crate::utils::index_path::normalize(&rel_path).into_owned());
         if staged {
             match &applied.bytes {
                 None => {
-                    index.remove(&rel_path, 0);
+                    index.remove(&rel_key, 0);
                 }
                 Some(bytes) => {
                     let blob = Blob::from_content_bytes(bytes.clone());
@@ -985,11 +986,8 @@ async fn run_restore_patch(args: RestoreArgs) -> CliResult<()> {
                         CliError::fatal(format!("failed to save blob for '{rel_path}': {source}"))
                             .with_stable_code(StableErrorCode::IoWriteFailed)
                     })?;
-                    let mut entry = IndexEntry::new_from_blob(
-                        rel_path.clone(),
-                        blob.id,
-                        blob.data.len() as u32,
-                    );
+                    let mut entry =
+                        IndexEntry::new_from_blob(rel_key.clone(), blob.id, blob.data.len() as u32);
                     if let Some(mode) = applied.mode {
                         entry.mode = mode;
                     }
@@ -1002,7 +1000,7 @@ async fn run_restore_patch(args: RestoreArgs) -> CliResult<()> {
             match &applied.bytes {
                 None => {
                     if abs.exists() {
-                        fs::remove_file(&abs)
+                        crate::utils::atomic_write::remove_file_allow_readonly(&abs)
                             .map_err(|_| CliError::from(RestoreError::WriteWorktree))?;
                     }
                 }
@@ -1569,8 +1567,33 @@ pub(crate) async fn restore_to_commit_with_options_and_progress(
     preserve_paths: &HashSet<PathBuf>,
     progress_mode: RestoreProgressMode,
 ) -> Result<RestoreOutput, RestoreError> {
+    restore_to_commit_inner(commit_id, force, preserve_paths, progress_mode, true).await
+}
+
+/// Switch/checkout materialization entry point. The caller has already
+/// validated the target branch and publishes HEAD only after materialization
+/// succeeds, so the AI-managed branch guard must be evaluated by the caller
+/// rather than against the still-old HEAD here.
+pub(crate) async fn restore_to_commit_for_switch_with_options_and_progress(
+    commit_id: ObjectHash,
+    force: bool,
+    preserve_paths: &HashSet<PathBuf>,
+    progress_mode: RestoreProgressMode,
+) -> Result<RestoreOutput, RestoreError> {
+    restore_to_commit_inner(commit_id, force, preserve_paths, progress_mode, false).await
+}
+
+async fn restore_to_commit_inner(
+    commit_id: ObjectHash,
+    force: bool,
+    preserve_paths: &HashSet<PathBuf>,
+    progress_mode: RestoreProgressMode,
+    enforce_ai_managed_guard: bool,
+) -> Result<RestoreOutput, RestoreError> {
     util::require_repo().map_err(|_| RestoreError::ReadWorktree)?;
-    reject_restore_on_ai_managed_current_branch().await?;
+    if enforce_ai_managed_guard {
+        reject_restore_on_ai_managed_current_branch().await?;
+    }
 
     let pathspecs = compile_restore_pathspecs(&[util::working_dir_string()]).await?;
     let source_str = commit_id.to_string();
@@ -1669,7 +1692,7 @@ pub(crate) async fn restore_to_commit_with_options_and_progress(
 struct PreparedParallelBlob {
     path_wd: PathBuf,
     path_abs: PathBuf,
-    target_hash: ObjectHash,
+    expected_disk_hash: ObjectHash,
     executable: bool,
     data: Vec<u8>,
     pinned: PinnedRestoreParent,
@@ -1720,7 +1743,7 @@ fn write_regular_blob_prepared(
         #[cfg(test)]
         run_restore_race_hook("published", &item.path_abs);
         let stable = snapshot.and_then(|before| {
-            stable_published_snapshot_pinned(&before, &item.pinned, item.target_hash)
+            stable_published_snapshot_pinned(&before, &item.pinned, item.expected_disk_hash)
         });
         let display = item.path_wd.display().to_string();
         Ok((item.path_wd, display, stable))
@@ -1739,11 +1762,44 @@ fn write_regular_blob_prepared(
         #[cfg(test)]
         run_restore_race_hook("published", &item.path_abs);
         let stable = snapshot.and_then(|before| {
-            stable_published_snapshot(&before, &item.path_abs, item.target_hash)
+            stable_published_snapshot(&before, &item.path_abs, item.expected_disk_hash)
         });
         let display = item.path_wd.display().to_string();
         Ok((item.path_wd, display, stable))
     }
+}
+
+fn blob_hash_bytes(bytes: &[u8]) -> Result<ObjectHash, RestoreError> {
+    let kind = git_internal::hash::get_hash_kind();
+    let mut hash = git_internal::utils::HashAlgorithm::new_for_kind(kind);
+    hash.update(format!("blob {}\0", bytes.len()).as_bytes());
+    hash.update(bytes);
+    ObjectHash::from_bytes_for_kind(kind, &hash.finalize()).map_err(|_| RestoreError::WriteWorktree)
+}
+
+/// Convert stored blob bytes to the worktree representation before writing.
+/// Returns the hash used to verify the published on-disk bytes in the race
+/// snapshot check; it differs from the blob OID only when CRLF was inserted.
+fn prepare_restore_content(
+    workdir: &Path,
+    relative: &Path,
+    bytes: Vec<u8>,
+    target_hash: ObjectHash,
+) -> Result<(Vec<u8>, ObjectHash), RestoreError> {
+    let original_len = bytes.len();
+    let smudged = crate::utils::worktree_conversion::smudge_worktree_bytes(
+        workdir,
+        relative,
+        bytes,
+        crate::utils::worktree_conversion::current_eol_config(),
+    )
+    .map_err(|_| RestoreError::WriteWorktree)?;
+    let expected_disk_hash = if smudged.len() == original_len {
+        target_hash
+    } else {
+        blob_hash_bytes(&smudged)?
+    };
+    Ok((smudged, expected_disk_hash))
 }
 
 fn write_filtered_bytes_to_worktree(
@@ -1754,13 +1810,20 @@ fn write_filtered_bytes_to_worktree(
     force: bool,
 ) -> Result<(), RestoreError> {
     let pinned = prepare_worktree_ancestors_for_write(workdir, path_wd, force)?;
+    let smudged = crate::utils::worktree_conversion::smudge_worktree_bytes(
+        workdir,
+        path_wd,
+        data.to_vec(),
+        crate::utils::worktree_conversion::current_eol_config(),
+    )
+    .map_err(|_| RestoreError::WriteWorktree)?;
     #[cfg(unix)]
     {
         remove_existing_directory_for_restore_pinned(&pinned, force)?;
         let mut writer = PinnedWorktreeFileWriter::create(&pinned, executable)
             .map_err(|_| RestoreError::WriteWorktree)?;
         writer
-            .write_all(data)
+            .write_all(&smudged)
             .map_err(|_| RestoreError::WriteWorktree)?;
         writer.flush().map_err(|_| RestoreError::WriteWorktree)?;
         writer.finish().map_err(|_| RestoreError::WriteWorktree)?;
@@ -1774,7 +1837,7 @@ fn write_filtered_bytes_to_worktree(
         let mut writer = WorktreeFileWriter::create(&path_abs, executable)
             .map_err(|_| RestoreError::WriteWorktree)?;
         writer
-            .write_all(data)
+            .write_all(&smudged)
             .map_err(|_| RestoreError::WriteWorktree)?;
         writer.flush().map_err(|_| RestoreError::WriteWorktree)?;
         writer.finish().map_err(|_| RestoreError::WriteWorktree)?;
@@ -1794,6 +1857,9 @@ async fn restore_worktree_tracked(
     progress_mode: RestoreProgressMode,
 ) -> Result<(Vec<String>, Vec<String>, HashMap<PathBuf, fs::Metadata>), RestoreError> {
     let target_map = preprocess_blobs(target_blobs);
+    let symlinks_enabled = crate::internal::config::core_symlinks()
+        .await
+        .map_err(|error| RestoreError::Storage(format!("failed to read core.symlinks: {error}")))?;
     let index = Index::load(path::index()).map_err(|_| RestoreError::ReadIndex)?;
     let mut file_paths =
         collect_restore_worktree_paths(pathspecs, &target_map, &index, allowed_unmatched)?;
@@ -1837,9 +1903,9 @@ async fn restore_worktree_tracked(
         if preserve_paths.contains(path_wd) || target_map.contains_key(path_wd) {
             continue;
         }
-        let path_wd_str = path_to_utf8_typed(path_wd)?;
-        let tracked = index.tracked(path_wd_str, 0)
-            || (force && (1u8..=3).any(|stage| index.tracked(path_wd_str, stage)));
+        let path_wd_key = index_key_typed(path_wd)?;
+        let tracked = index.tracked(&path_wd_key, 0)
+            || (force && (1u8..=3).any(|stage| index.tracked(&path_wd_key, stage)));
         if !tracked {
             return Err(pathspec_not_matched(path_wd));
         }
@@ -1908,7 +1974,7 @@ async fn restore_worktree_tracked(
         let needs_write = if !exists_under_real_dirs {
             true
         } else {
-            let mode_matches = worktree_mode_matches(&path_abs, target.mode)?;
+            let mode_matches = worktree_mode_matches(&path_abs, target.mode, symlinks_enabled)?;
             let content_matches = if matches!(target.mode, Some(TreeItemMode::Commit)) {
                 // Gitlink commits live in the nested repository, so there is no
                 // parent-repository blob to hash or load here.
@@ -1918,7 +1984,7 @@ async fn restore_worktree_tracked(
             } else {
                 let pre_hash =
                     fs::symlink_metadata(&path_abs).map_err(|_| RestoreError::ReadWorktree)?;
-                let matches = calc_file_blob_hash(&path_abs)
+                let matches = restored_worktree_blob_hash(&path_abs, target.hash)
                     .map_err(|_| RestoreError::ReadObject)?
                     == target.hash;
                 #[cfg(test)]
@@ -2011,12 +2077,14 @@ async fn restore_worktree_tracked(
         Vec::with_capacity(parallel_candidates.len());
     for cand in parallel_candidates {
         let pinned = prepare_worktree_ancestors_for_write(&workdir, &cand.path_wd, force)?;
+        let (data, expected_disk_hash) =
+            prepare_restore_content(&workdir, &cand.path_wd, cand.data, cand.target_hash)?;
         prepared_parallel.push(PreparedParallelBlob {
             path_wd: cand.path_wd,
             path_abs: cand.path_abs,
-            target_hash: cand.target_hash,
+            expected_disk_hash,
             executable: cand.executable,
-            data: cand.data,
+            data,
             pinned,
         });
     }
@@ -2260,9 +2328,9 @@ fn restore_index_tracked(
             if preserve_paths.contains(&unmerged) {
                 continue;
             }
-            let path_str = path_to_utf8_typed(&unmerged)?;
+            let path_key = index_key_typed(&unmerged)?;
             for stage in 1u8..=3 {
-                index.remove(path_str, stage);
+                index.remove(&path_key, stage);
             }
         }
     }
@@ -2316,20 +2384,20 @@ fn restore_index_tracked(
         let mut needed: Vec<ObjectHash> = Vec::new();
         let mut seen: HashSet<ObjectHash> = HashSet::new();
         for path in &file_paths {
-            let path_str = path_to_utf8_typed(path)?;
+            let path_key = index_key_typed(path)?;
             let Some(target) = target_map.get(path) else {
                 continue;
             };
             if verified_entries.contains_key(path)
                 || matches!(target.mode, Some(TreeItemMode::Commit))
-                || sparse_rules.is_some_and(|rules| !rules.matches_path(path_str))
+                || sparse_rules.is_some_and(|rules| !rules.matches_path(&path_key))
             {
                 continue;
             }
-            let needs_size = match index.get(path_str, 0) {
+            let needs_size = match index.get(&path_key, 0) {
                 None => true,
                 Some(entry) => {
-                    !index.verify_hash(path_str, 0, &target.hash)
+                    !index.verify_hash(&path_key, 0, &target.hash)
                         || entry.mode != target.index_mode()
                         || entry.flags.intent_to_add
                         || materialized_worktree
@@ -2364,21 +2432,21 @@ fn restore_index_tracked(
     let mut deleted = Vec::new();
 
     for path in &file_paths {
-        let path_str = path_to_utf8_typed(path)?;
-        let out_of_sparse_cone = sparse_rules.is_some_and(|rules| !rules.matches_path(path_str));
-        if !index.tracked(path_str, 0) {
+        let path_key = index_key_typed(path)?;
+        let out_of_sparse_cone = sparse_rules.is_some_and(|rules| !rules.matches_path(&path_key));
+        if !index.tracked(&path_key, 0) {
             if let Some(target) = target_map.get(path) {
                 let entry = if out_of_sparse_cone {
                     let size = size_cache
                         .as_ref()
                         .and_then(|cache| cache.get(&target.hash).copied())
                         .unwrap_or(0);
-                    index_entry_from_target(path_str.to_string(), *target, size)
+                    index_entry_from_target(path_key.clone(), *target, size)
                 } else if let Some(entry) = verified_entries.remove(path) {
                     entry
                 } else {
                     index_entry_from_target(
-                        path_str.to_string(),
+                        path_key.clone(),
                         *target,
                         restore_target_index_size(*target, size_cache.as_mut())?,
                     )
@@ -2387,7 +2455,7 @@ fn restore_index_tracked(
                 if sparse_rules.is_some() {
                     crate::utils::index_ext::set_skip_worktree(
                         &mut index,
-                        path_str,
+                        &path_key,
                         out_of_sparse_cone,
                     );
                 }
@@ -2396,7 +2464,7 @@ fn restore_index_tracked(
                 return Err(pathspec_not_matched(path));
             }
         } else if let Some(target) = target_map.get(path) {
-            let existing = index.get(path_str, 0);
+            let existing = index.get(&path_key, 0);
             let mode_matches = existing
                 .map(|entry| entry.mode == target.index_mode())
                 .unwrap_or(false);
@@ -2407,7 +2475,7 @@ fn restore_index_tracked(
                 && existing
                     .map(|entry| entry.flags.skip_worktree != out_of_sparse_cone)
                     .unwrap_or(false);
-            let index_changed = !index.verify_hash(path_str, 0, &target.hash)
+            let index_changed = !index.verify_hash(&path_key, 0, &target.hash)
                 || !mode_matches
                 || was_intent_to_add
                 || skip_mismatch;
@@ -2421,12 +2489,12 @@ fn restore_index_tracked(
                         .as_ref()
                         .and_then(|cache| cache.get(&target.hash).copied())
                         .unwrap_or(0);
-                    index_entry_from_target(path_str.to_string(), *target, size)
+                    index_entry_from_target(path_key.clone(), *target, size)
                 } else if let Some(entry) = verified_entries.remove(path) {
                     entry
                 } else {
                     index_entry_from_target(
-                        path_str.to_string(),
+                        path_key.clone(),
                         *target,
                         restore_target_index_size(*target, size_cache.as_mut())?,
                     )
@@ -2439,7 +2507,7 @@ fn restore_index_tracked(
                 if sparse_rules.is_some() {
                     crate::utils::index_ext::set_skip_worktree(
                         &mut index,
-                        path_str,
+                        &path_key,
                         out_of_sparse_cone,
                     );
                 }
@@ -2449,7 +2517,7 @@ fn restore_index_tracked(
                 }
             }
         } else if !overlay {
-            index.remove(path_str, 0);
+            index.remove(&path_key, 0);
             deleted.push(path.display().to_string());
         }
     }
@@ -2479,7 +2547,8 @@ fn restore_index_entry(
         &owned_snapshot
     };
     if before_hash.len() > u64::from(u32::MAX)
-        || (pre_hash.is_none() && restored_worktree_blob_hash(&absolute).ok() != Some(target.hash))
+        || (pre_hash.is_none()
+            && restored_worktree_blob_hash(&absolute, target.hash).ok() != Some(target.hash))
     {
         return None;
     }
@@ -2495,20 +2564,23 @@ fn restore_index_entry(
     Some(entry)
 }
 
-fn restored_worktree_blob_hash(path: &Path) -> io::Result<ObjectHash> {
+fn restored_worktree_blob_hash(path: &Path, index_hash: ObjectHash) -> io::Result<ObjectHash> {
     #[cfg(test)]
     run_restore_race_hook("fallback-hash", path);
-    let metadata = fs::symlink_metadata(path)?;
-    if metadata.file_type().is_symlink() {
-        return Ok(Blob::from_content_bytes(crate::command::read_symlink_blob_bytes(path)?).id);
+    let inside_workdir = util::try_working_dir().ok().is_some_and(|workdir| {
+        let absolute = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            workdir.join(path)
+        };
+        absolute.strip_prefix(&workdir).is_ok()
+    });
+    if !inside_workdir {
+        return crate::command::calc_file_blob_hash(path);
     }
-    if lfs::is_lfs_tracked(path) {
-        let (pointer, _) = lfs::generate_pointer_file_result(path)?;
-        return Ok(Blob::from_content(&pointer).id);
-    }
-    crate::command::stream_file_blob_hash_bounded(path, u64::from(u32::MAX))?
-        .0
-        .ok_or_else(|| io::Error::other("worktree file changed while hashing"))
+    crate::utils::worktree_conversion::hash_clean_worktree_blob(path, || {
+        crate::command::status_io_worker::index_has_text_crlf(Some(index_hash))
+    })
 }
 
 // ── Legacy public API (used by worktree.rs and checkout) ─────────────
@@ -3085,14 +3157,24 @@ fn worktree_path_exists(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok()
 }
 
-fn worktree_mode_matches(path: &Path, mode: Option<TreeItemMode>) -> Result<bool, RestoreError> {
+fn worktree_mode_matches(
+    path: &Path,
+    mode: Option<TreeItemMode>,
+    symlinks_enabled: bool,
+) -> Result<bool, RestoreError> {
     let Some(mode) = mode else {
         return Ok(true);
     };
     let metadata = fs::symlink_metadata(path).map_err(|_| RestoreError::ReadWorktree)?;
     let file_type = metadata.file_type();
     Ok(match mode {
-        TreeItemMode::Link => file_type.is_symlink(),
+        TreeItemMode::Link => {
+            if symlinks_enabled {
+                file_type.is_symlink()
+            } else {
+                file_type.is_file() && !file_type.is_symlink()
+            }
+        }
         TreeItemMode::Blob => file_type.is_file() && blob_exec_matches(&metadata, false),
         TreeItemMode::BlobExecutable => file_type.is_file() && blob_exec_matches(&metadata, true),
         // A gitlink is represented by a directory in the working tree. Its
@@ -3119,17 +3201,21 @@ fn blob_exec_matches(metadata: &fs::Metadata, want_executable: bool) -> bool {
     }
 }
 
-fn path_to_utf8(path: &Path) -> io::Result<&str> {
-    path.to_str().ok_or_else(|| {
+fn path_to_utf8_typed(path: &Path) -> Result<&str, RestoreError> {
+    path.to_str().ok_or(RestoreError::InvalidPathEncoding)
+}
+
+fn index_key_typed(path: &Path) -> Result<String, RestoreError> {
+    crate::utils::index_path::key_from_path(path).ok_or(RestoreError::InvalidPathEncoding)
+}
+
+fn index_key_io(path: &Path) -> io::Result<String> {
+    crate::utils::index_path::key_from_path(path).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidData,
             format!("non-UTF8 path: {}", path.display()),
         )
     })
-}
-
-fn path_to_utf8_typed(path: &Path) -> Result<&str, RestoreError> {
-    path.to_str().ok_or(RestoreError::InvalidPathEncoding)
 }
 
 fn pathspec_not_matched(path: &Path) -> RestoreError {
@@ -3322,7 +3408,8 @@ async fn restore_conflict_merge(
             if record.head != current_head {
                 continue;
             }
-            let Some(stage0) = index.get(path_str, 0) else {
+            let index_key = crate::utils::index_path::normalize(path_str);
+            let Some(stage0) = index.get(index_key.as_ref(), 0) else {
                 continue;
             };
             if stage0.mode != record.stage0_mode || stage0.hash.to_string() != record.stage0_hash {
@@ -3377,8 +3464,8 @@ async fn restore_conflict_merge(
     let mut all_matched = matched_unmerged.clone();
     let mut consumed_undo_keys: HashSet<String> = HashSet::new();
     for path in &matched_undo {
-        let path_str = path_to_utf8_typed(path)?;
-        consumed_undo_keys.insert(path_str.to_string());
+        let path_key = index_key_typed(path)?;
+        consumed_undo_keys.insert(path_key);
         all_matched.push(path.clone());
     }
 
@@ -3394,8 +3481,9 @@ async fn restore_conflict_merge(
     // blobs) before any index or worktree mutation.
     for path in &matched_unmerged {
         let path_str = path_to_utf8_typed(path)?;
+        let path_key = index_key_typed(path)?;
         for stage_num in [1u8, 2u8, 3u8] {
-            if let Some(entry) = index.get(path_str, stage_num) {
+            if let Some(entry) = index.get(&path_key, stage_num) {
                 if entry.mode == 0o160000 {
                     return Err(RestoreError::InvalidPathspec(format!(
                         "cannot rebuild conflict markers for gitlink '{path_str}'"
@@ -3422,7 +3510,8 @@ async fn restore_conflict_merge(
         let mut parsed_stages: Vec<ParsedResolveUndo> = Vec::with_capacity(matched_undo.len());
         for path in &matched_undo {
             let path_str = path_to_utf8_typed(path)?;
-            let Some(record) = journal.records.get(path_str) else {
+            let path_key = index_key_typed(path)?;
+            let Some(record) = journal.records.get(&path_key) else {
                 return Err(RestoreError::ReadIndex);
             };
             if record.stage0_mode == 0o160000 {
@@ -3451,7 +3540,7 @@ async fn restore_conflict_merge(
                 }
             }
             parsed_stages.push(ParsedResolveUndo {
-                path: path_str.to_string(),
+                path: path_key,
                 stages,
             });
         }
@@ -3463,9 +3552,10 @@ async fn restore_conflict_merge(
             stages,
         } in parsed_stages
         {
-            index.remove(&path_str, 0);
+            let path_key = index_key_typed(Path::new(&path_str))?;
+            index.remove(&path_key, 0);
             for (stage_num, mode, oid) in stages {
-                let mut entry = IndexEntry::new_from_blob(path_str.clone(), oid, 0);
+                let mut entry = IndexEntry::new_from_blob(path_key.clone(), oid, 0);
                 entry.mode = mode;
                 entry.flags.stage = stage_num;
                 index.add(entry);
@@ -3513,7 +3603,7 @@ async fn restore_conflict_merge(
                     "LIBRA_TEST_RESTORE_JOURNAL_UNLINK_FAIL failpoint",
                 ))
             } else {
-                fs::remove_file(&journal_file)
+                crate::utils::atomic_write::remove_file_allow_readonly(&journal_file)
             };
             if let Err(err) = unlink_result
                 && err.kind() != io::ErrorKind::NotFound
@@ -3644,6 +3734,14 @@ fn write_worktree_blob_beneath(
     executable: bool,
 ) -> Result<(), RestoreError> {
     let (parents, leaf) = parse_worktree_rel_components(rel_path)?;
+    let smudged = crate::utils::worktree_conversion::smudge_worktree_bytes(
+        workdir,
+        rel_path,
+        content.to_vec(),
+        crate::utils::worktree_conversion::current_eol_config(),
+    )
+    .map_err(|_| RestoreError::WriteWorktree)?;
+    let content = smudged.as_slice();
 
     #[cfg(unix)]
     {
@@ -3676,7 +3774,6 @@ fn write_worktree_blob_beneath(
             }
         }
 
-        let _ = workdir;
         let mut current_dir = crate::utils::beneath::open_beneath(workdir_root, Path::new("."))
             .map_err(|_| RestoreError::ReadWorktree)?;
 
@@ -4048,7 +4145,7 @@ impl Drop for PinnedWorktreeFileWriter<'_> {
 /// `0o700` directory mode on Unix) for external LFS downloads, so
 /// `LFSClient::download_object` never writes through a worktree path that could
 /// be swapped to a symlink while network I/O is in flight.
-fn create_private_lfs_download_tempfile() -> io::Result<tempfile::NamedTempFile> {
+fn create_private_lfs_download_tempfile() -> io::Result<tempfile::TempPath> {
     let base_dir = match util::try_get_storage_path(None) {
         Ok(storage_dir) => {
             let tmp_dir = storage_dir.join("tmp");
@@ -4092,7 +4189,7 @@ fn create_private_lfs_download_tempfile() -> io::Result<tempfile::NamedTempFile>
         use std::os::unix::fs::PermissionsExt;
         builder.permissions(fs::Permissions::from_mode(0o600));
     }
-    builder.tempfile_in(&base_dir)
+    Ok(builder.tempfile_in(&base_dir)?.into_temp_path())
 }
 
 #[cfg(unix)]
@@ -4124,6 +4221,57 @@ fn open_downloaded_temp_regular_file(path: &Path) -> io::Result<fs::File> {
     Ok(file)
 }
 
+#[cfg(unix)]
+struct RestoreRegularWriteTarget<'a> {
+    parent: &'a PinnedRestoreParent,
+    #[cfg(test)]
+    path_abs: &'a Path,
+}
+
+#[cfg(not(unix))]
+struct RestoreRegularWriteTarget<'a> {
+    path_abs: &'a Path,
+}
+
+fn write_restore_regular_bytes(
+    target: &RestoreRegularWriteTarget<'_>,
+    bytes: &[u8],
+    executable: bool,
+    expected_hash: ObjectHash,
+) -> Result<Option<fs::Metadata>, RestoreError> {
+    #[cfg(unix)]
+    {
+        let mut writer = PinnedWorktreeFileWriter::create(target.parent, executable)
+            .map_err(|_| RestoreError::WriteWorktree)?;
+        writer
+            .write_all(bytes)
+            .map_err(|_| RestoreError::WriteWorktree)?;
+        writer.flush().map_err(|_| RestoreError::WriteWorktree)?;
+        let snapshot = writer.metadata().ok();
+        writer.finish().map_err(|_| RestoreError::WriteWorktree)?;
+        #[cfg(test)]
+        run_restore_race_hook("published", target.path_abs);
+        Ok(snapshot.and_then(|before| {
+            stable_published_snapshot_pinned(&before, target.parent, expected_hash)
+        }))
+    }
+    #[cfg(not(unix))]
+    {
+        let mut writer = WorktreeFileWriter::create(target.path_abs, executable)
+            .map_err(|_| RestoreError::WriteWorktree)?;
+        writer
+            .write_all(bytes)
+            .map_err(|_| RestoreError::WriteWorktree)?;
+        writer.flush().map_err(|_| RestoreError::WriteWorktree)?;
+        let snapshot = fs::symlink_metadata(writer.temp_path()).ok();
+        writer.finish().map_err(|_| RestoreError::WriteWorktree)?;
+        #[cfg(test)]
+        run_restore_race_hook("published", target.path_abs);
+        Ok(snapshot
+            .and_then(|before| stable_published_snapshot(&before, target.path_abs, expected_hash)))
+    }
+}
+
 async fn restore_target_to_file_typed(
     target: RestoreTarget,
     path: &Path,
@@ -4151,7 +4299,37 @@ async fn restore_target_to_file_typed(
     // across all subsequent publication operations. Under `--force`, replace
     // blocking regular files (`CSR-29`) or leading directory symlinks (`CSR-14`)
     // without touching any symlink target.
+    enum PreparedRegularPayload {
+        Lfs {
+            oid: String,
+            size: u64,
+        },
+        Blob {
+            content: Vec<u8>,
+            expected_disk_hash: ObjectHash,
+        },
+    }
+
+    #[cfg(unix)]
     let pinned = prepare_worktree_ancestors_for_write(&workdir, path, force)?;
+    #[cfg(not(unix))]
+    prepare_worktree_ancestors_for_write(&workdir, path, force)?;
+    let prepared_regular = if matches!(target.mode, Some(TreeItemMode::Commit | TreeItemMode::Link))
+    {
+        None
+    } else {
+        let blob = load_object::<Blob>(&target.hash).map_err(|_| RestoreError::ReadObject)?;
+        if let Some((oid, size)) = lfs::parse_pointer_data(&blob.data) {
+            Some(PreparedRegularPayload::Lfs { oid, size })
+        } else {
+            let (content, expected_disk_hash) =
+                prepare_restore_content(&workdir, path, blob.data, target.hash)?;
+            Some(PreparedRegularPayload::Blob {
+                content,
+                expected_disk_hash,
+            })
+        }
+    };
     #[cfg(test)]
     run_restore_race_hook("after-ancestor-prepare", &path_abs);
 
@@ -4203,7 +4381,8 @@ async fn restore_target_to_file_typed(
                 Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
                     return Ok(None);
                 }
-                Ok(_) => fs::remove_file(&path_abs).map_err(|_| RestoreError::WriteWorktree)?,
+                Ok(_) => crate::utils::worktree_blob::remove_worktree_entry(&path_abs)
+                    .map_err(|_| RestoreError::WriteWorktree)?,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(_) => return Err(RestoreError::ReadWorktree),
             }
@@ -4212,25 +4391,50 @@ async fn restore_target_to_file_typed(
         }
     }
 
-    let blob = load_object::<Blob>(&target.hash).map_err(|_| RestoreError::ReadObject)?;
+    let link_blob = if matches!(target.mode, Some(TreeItemMode::Link)) {
+        Some(load_object::<Blob>(&target.hash).map_err(|_| RestoreError::ReadObject)?)
+    } else {
+        None
+    };
 
     #[cfg(unix)]
     remove_existing_directory_for_restore_pinned(&pinned, force)?;
     #[cfg(not(unix))]
     remove_existing_directory_for_restore(&workdir, path, force)?;
 
-    if matches!(target.mode, Some(TreeItemMode::Link)) {
-        #[cfg(unix)]
-        write_restore_symlink_pinned(&pinned, &blob.data)?;
-        #[cfg(not(unix))]
-        write_restore_symlink(&path_abs, &blob.data)?;
-        return Ok(None);
+    #[cfg(unix)]
+    let regular_write_target = RestoreRegularWriteTarget {
+        parent: &pinned,
+        #[cfg(test)]
+        path_abs: &path_abs,
+    };
+    #[cfg(not(unix))]
+    let regular_write_target = RestoreRegularWriteTarget {
+        path_abs: &path_abs,
+    };
+
+    if let Some(blob) = link_blob {
+        let symlinks_enabled = crate::internal::config::core_symlinks()
+            .await
+            .map_err(|error| {
+                RestoreError::Storage(format!("failed to read core.symlinks: {error}"))
+            })?;
+        if symlinks_enabled {
+            #[cfg(unix)]
+            write_restore_symlink_pinned(&pinned, &blob.data)?;
+            #[cfg(not(unix))]
+            write_restore_symlink(&path_abs, &blob.data)?;
+            return Ok(None);
+        }
+        // `core.symlinks=false` (the Windows default, also honored on Unix):
+        // materialize the link target bytes as a regular worktree file, matching Git.
+        return write_restore_regular_bytes(&regular_write_target, &blob.data, false, target.hash);
     }
 
     let executable = matches!(target.mode, Some(TreeItemMode::BlobExecutable));
 
-    match lfs::parse_pointer_data(&blob.data) {
-        Some((oid, size)) => {
+    match prepared_regular.ok_or(RestoreError::ReadObject)? {
+        PreparedRegularPayload::Lfs { oid, size } => {
             let lfs_obj_path = lfs::lfs_object_path(&oid);
             if lfs_obj_path.exists() {
                 let mut source =
@@ -4252,15 +4456,16 @@ async fn restore_target_to_file_typed(
             } else {
                 let tmp_download = create_private_lfs_download_tempfile()
                     .map_err(|_| RestoreError::WriteWorktree)?;
+                let tmp_download_path: &Path = tmp_download.as_ref();
                 LFSClient::get()
                     .await
                     .map_err(|_| RestoreError::LfsDownload)?
-                    .download_object(&oid, size, tmp_download.path(), None)
+                    .download_object(&oid, size, tmp_download_path, None)
                     .await
                     .map_err(|_| RestoreError::LfsDownload)?;
                 #[cfg(unix)]
                 {
-                    let mut source = open_downloaded_temp_regular_file(tmp_download.path())
+                    let mut source = open_downloaded_temp_regular_file(tmp_download_path)
                         .map_err(|_| RestoreError::WriteWorktree)?;
                     let mut writer = PinnedWorktreeFileWriter::create(&pinned, executable)
                         .map_err(|_| RestoreError::WriteWorktree)?;
@@ -4269,7 +4474,7 @@ async fn restore_target_to_file_typed(
                 }
                 #[cfg(not(unix))]
                 {
-                    let mut source = fs::File::open(tmp_download.path())
+                    let mut source = fs::File::open(tmp_download_path)
                         .map_err(|_| RestoreError::WriteWorktree)?;
                     let mut writer = WorktreeFileWriter::create(&path_abs, executable)
                         .map_err(|_| RestoreError::WriteWorktree)?;
@@ -4280,40 +4485,16 @@ async fn restore_target_to_file_typed(
             // LFS payloads are external to the Git blob and must be re-hashed
             // against the pointer before their worktree stat can be trusted.
         }
-        None => {
-            #[cfg(unix)]
-            {
-                let mut writer = PinnedWorktreeFileWriter::create(&pinned, executable)
-                    .map_err(|_| RestoreError::WriteWorktree)?;
-                writer
-                    .write_all(&blob.data)
-                    .map_err(|_| RestoreError::WriteWorktree)?;
-                writer.flush().map_err(|_| RestoreError::WriteWorktree)?;
-                let snapshot = writer.metadata().ok();
-                writer.finish().map_err(|_| RestoreError::WriteWorktree)?;
-                #[cfg(test)]
-                run_restore_race_hook("published", &path_abs);
-                return Ok(snapshot.and_then(|before| {
-                    stable_published_snapshot_pinned(&before, &pinned, target.hash)
-                }));
-            }
-            #[cfg(not(unix))]
-            {
-                let _ = pinned;
-                let mut writer = WorktreeFileWriter::create(&path_abs, executable)
-                    .map_err(|_| RestoreError::WriteWorktree)?;
-                writer
-                    .write_all(&blob.data)
-                    .map_err(|_| RestoreError::WriteWorktree)?;
-                writer.flush().map_err(|_| RestoreError::WriteWorktree)?;
-                let snapshot = fs::symlink_metadata(writer.temp_path()).ok();
-                writer.finish().map_err(|_| RestoreError::WriteWorktree)?;
-                #[cfg(test)]
-                run_restore_race_hook("published", &path_abs);
-                return Ok(snapshot.and_then(|before| {
-                    stable_published_snapshot(&before, &path_abs, target.hash)
-                }));
-            }
+        PreparedRegularPayload::Blob {
+            content,
+            expected_disk_hash,
+        } => {
+            return write_restore_regular_bytes(
+                &regular_write_target,
+                &content,
+                executable,
+                expected_disk_hash,
+            );
         }
     }
 
@@ -4525,9 +4706,9 @@ fn preflight_worktree_directory_transitions(
             if preserve_paths.contains(path) || targets.contains_key(path) {
                 continue;
             }
-            let path_str = path_to_utf8_typed(path)?;
-            let tracked = index.tracked(path_str, 0)
-                || (force && (1u8..=3).any(|stage| index.tracked(path_str, stage)));
+            let path_key = index_key_typed(path)?;
+            let tracked = index.tracked(&path_key, 0)
+                || (force && (1u8..=3).any(|stage| index.tracked(&path_key, stage)));
             if tracked {
                 planned_deletions.insert(path.clone());
             }
@@ -4573,9 +4754,9 @@ fn preflight_worktree_directory_transitions(
         let target_is_gitlink = targets
             .get(path)
             .is_some_and(|target| matches!(target.mode, Some(TreeItemMode::Commit)));
-        let path_str = path_to_utf8_typed(path)?;
+        let path_key = index_key_typed(path)?;
         let index_is_gitlink = index
-            .get(path_str, 0)
+            .get(&path_key, 0)
             .is_some_and(|entry| entry.mode & 0o170000 == 0o160000);
         // Either direction across a submodule path: materializing a pointer
         // here, or replacing/dropping one the index already records. `--overlay`
@@ -4590,7 +4771,7 @@ fn preflight_worktree_directory_transitions(
         if !is_directory {
             continue;
         }
-        let will_replace = targets.contains_key(path) || (!overlay && index.tracked(path_str, 0));
+        let will_replace = targets.contains_key(path) || (!overlay && index.tracked(&path_key, 0));
         if will_replace
             && fs::read_dir(&absolute)
                 .map_err(|_| RestoreError::ReadWorktree)?
@@ -4637,8 +4818,9 @@ fn ensure_submodule_path_is_replaceable(
     if metadata.is_dir() && !metadata.file_type().is_symlink() {
         return Ok(());
     }
+    let path_key = index_key_typed(path)?;
     let recoverable = index
-        .get(path_to_utf8_typed(path)?, 0)
+        .get(&path_key, 0)
         .is_some_and(|entry| entry.mode & 0o170000 != 0o160000);
     if recoverable {
         return Ok(());
@@ -4786,7 +4968,8 @@ fn prepare_worktree_ancestors_for_write(
             match fs::symlink_metadata(&cursor) {
                 Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}
                 Ok(_) if force => {
-                    fs::remove_file(&cursor).map_err(|_| RestoreError::WriteWorktree)?;
+                    crate::utils::worktree_blob::remove_worktree_entry(&cursor)
+                        .map_err(|_| RestoreError::WriteWorktree)?;
                     fs::create_dir(&cursor).map_err(|_| RestoreError::WriteWorktree)?;
                 }
                 Ok(_) => return Err(RestoreError::WriteWorktree),
@@ -4807,7 +4990,10 @@ fn prepare_worktree_ancestors_for_write(
 /// not exist or any leading component was missing, non-directory, or a
 /// symbolic link (matching Git's `check_leading_path` + `unlink_entry`).
 fn remove_worktree_path_nofollow(workdir: &Path, rel_path: &Path) -> Result<bool, RestoreError> {
+    #[cfg(unix)]
     let (parents, leaf) = parse_worktree_rel_components(rel_path)?;
+    #[cfg(not(unix))]
+    let _ = parse_worktree_rel_components(rel_path)?;
 
     #[cfg(unix)]
     {
@@ -4868,16 +5054,13 @@ fn remove_worktree_path_nofollow(workdir: &Path, rel_path: &Path) -> Result<bool
             }
         }
         let abs = workdir.join(rel_path);
-        let metadata = match fs::symlink_metadata(&abs) {
+        let _metadata = match fs::symlink_metadata(&abs) {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
             Err(_) => return Err(RestoreError::ReadWorktree),
         };
-        if metadata.is_dir() && !metadata.file_type().is_symlink() {
-            fs::remove_dir(&abs).map_err(|_| RestoreError::WriteWorktree)?;
-        } else {
-            fs::remove_file(&abs).map_err(|_| RestoreError::WriteWorktree)?;
-        }
+        crate::utils::worktree_blob::remove_worktree_entry(&abs)
+            .map_err(|_| RestoreError::WriteWorktree)?;
         Ok(true)
     }
 }
@@ -5010,8 +5193,11 @@ fn remove_existing_directory_for_restore(
 ) -> Result<(), RestoreError> {
     let abs = workdir.join(rel_path);
     match fs::symlink_metadata(&abs) {
-        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
-            if force {
+        Ok(metadata)
+            if (metadata.is_dir() && !metadata.file_type().is_symlink())
+                || crate::utils::worktree_blob::metadata_is_directory_reparse(&metadata) =>
+        {
+            if force && !crate::utils::worktree_blob::metadata_is_directory_reparse(&metadata) {
                 remove_dir_all_nofollow(workdir, rel_path)
             } else {
                 fs::remove_dir(&abs).map_err(|_| RestoreError::WriteWorktree)
@@ -5036,10 +5222,14 @@ fn remove_dir_all_nofollow(workdir: &Path, rel_path: &Path) -> Result<(), Restor
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
                 Err(_) => return Err(RestoreError::ReadWorktree),
             };
-            if meta.is_dir() && !meta.file_type().is_symlink() {
+            if meta.is_dir()
+                && !meta.file_type().is_symlink()
+                && !crate::utils::worktree_blob::metadata_is_directory_reparse(&meta)
+            {
                 remove_dir_recursive_nofollow(&child)?;
             } else {
-                fs::remove_file(&child).map_err(|_| RestoreError::WriteWorktree)?;
+                crate::utils::worktree_blob::remove_worktree_entry(&child)
+                    .map_err(|_| RestoreError::WriteWorktree)?;
             }
         }
         fs::remove_dir(dir).map_err(|_| RestoreError::WriteWorktree)
@@ -5048,7 +5238,11 @@ fn remove_dir_all_nofollow(workdir: &Path, rel_path: &Path) -> Result<(), Restor
     let _ = parse_worktree_rel_components(rel_path)?;
     let abs = workdir.join(rel_path);
     match fs::symlink_metadata(&abs) {
-        Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {
+        Ok(meta)
+            if meta.is_dir()
+                && !meta.file_type().is_symlink()
+                && !crate::utils::worktree_blob::metadata_is_directory_reparse(&meta) =>
+        {
             remove_dir_recursive_nofollow(&abs)
         }
         Ok(_) => Ok(()),
@@ -5117,7 +5311,10 @@ fn directory_only_contains_planned_deletions(
                 let child_rel = cur_rel.join(entry.file_name());
                 let meta =
                     fs::symlink_metadata(entry.path()).map_err(|_| RestoreError::ReadWorktree)?;
-                if meta.is_dir() && !meta.file_type().is_symlink() {
+                if meta.is_dir()
+                    && !meta.file_type().is_symlink()
+                    && !crate::utils::worktree_blob::metadata_is_directory_reparse(&meta)
+                {
                     stack.push(child_rel);
                 } else if !planned_deletions.contains(&child_rel) {
                     return Ok(false);
@@ -5266,24 +5463,40 @@ pub async fn restore_to_file(hash: &ObjectHash, path: &PathBuf) -> io::Result<()
                     writer.finish()?;
                 } else {
                     let tmp_download = create_private_lfs_download_tempfile()?;
+                    let tmp_download_path: &Path = tmp_download.as_ref();
                     let client = LFSClient::get()
                         .await
                         .map_err(|e| io::Error::other(e.to_string()))?;
                     if let Err(e) = client
-                        .download_object(&oid, size, tmp_download.path(), None)
+                        .download_object(&oid, size, tmp_download_path, None)
                         .await
                     {
                         return Err(io::Error::other(e.to_string()));
                     }
-                    let mut source = open_downloaded_temp_regular_file(tmp_download.path())?;
+                    let mut source = open_downloaded_temp_regular_file(tmp_download_path)?;
                     let mut writer = PinnedWorktreeFileWriter::create(&pinned, executable)?;
                     io::copy(&mut source, &mut writer)?;
                     writer.finish()?;
                 }
             }
             None => {
+                let content = crate::utils::worktree_conversion::smudge_worktree_bytes(
+                    &workdir,
+                    rel_path,
+                    blob.data.clone(),
+                    crate::utils::worktree_conversion::current_eol_config(),
+                )
+                .map_err(|error| {
+                    io::Error::new(
+                        error.kind(),
+                        format!(
+                            "failed to convert line endings for '{}': {error}",
+                            rel_path.display()
+                        ),
+                    )
+                })?;
                 let mut writer = PinnedWorktreeFileWriter::create(&pinned, executable)?;
-                writer.write_all(&blob.data)?;
+                writer.write_all(&content)?;
                 writer.finish()?;
             }
         }
@@ -5306,16 +5519,17 @@ pub async fn restore_to_file(hash: &ObjectHash, path: &PathBuf) -> io::Result<()
                     writer.finish()?;
                 } else {
                     let tmp_download = create_private_lfs_download_tempfile()?;
+                    let tmp_download_path: &Path = tmp_download.as_ref();
                     let client = LFSClient::get()
                         .await
                         .map_err(|e| io::Error::other(e.to_string()))?;
                     if let Err(e) = client
-                        .download_object(&oid, size, tmp_download.path(), None)
+                        .download_object(&oid, size, tmp_download_path, None)
                         .await
                     {
                         return Err(io::Error::other(e.to_string()));
                     }
-                    let mut source = fs::File::open(tmp_download.path())?;
+                    let mut source = fs::File::open(tmp_download_path)?;
                     let mut writer = WorktreeFileWriter::create(&path_abs, executable)?;
                     io::copy(&mut source, &mut writer)?;
                     writer.finish()?;
@@ -5348,10 +5562,13 @@ pub async fn restore_worktree(
     let file_paths = collect_restore_worktree_paths(&pathspecs, &target_blobs, &index, &[])
         .map_err(|error| io::Error::other(error.to_string()))?;
     let workdir = util::try_working_dir().map_err(|e| io::Error::other(e.to_string()))?;
+    let symlinks_enabled = crate::internal::config::core_symlinks()
+        .await
+        .map_err(|error| io::Error::other(format!("failed to read core.symlinks: {error}")))?;
     for path_wd in &file_paths {
         let path_abs = util::workdir_to_absolute(path_wd);
-        let path_wd_str = path_to_utf8(path_wd)?;
-        let tracked = index.tracked(path_wd_str, 0);
+        let path_wd_key = index_key_io(path_wd)?;
+        let tracked = index.tracked(&path_wd_key, 0);
         if !worktree_path_exists(&path_abs) {
             if let Some(target) = target_blobs.get(path_wd) {
                 restore_target_to_file_typed(*target, path_wd, None, false)
@@ -5364,9 +5581,9 @@ pub async fn restore_worktree(
                 )));
             }
         } else if let Some(target) = target_blobs.get(path_wd) {
-            let hash =
-                calc_file_blob_hash(&path_abs).map_err(|e| io::Error::other(e.to_string()))?;
-            let mode_matches = worktree_mode_matches(&path_abs, target.mode)
+            let hash = restored_worktree_blob_hash(&path_abs, target.hash)
+                .map_err(|e| io::Error::other(e.to_string()))?;
+            let mode_matches = worktree_mode_matches(&path_abs, target.mode, symlinks_enabled)
                 .map_err(|error| io::Error::other(error.to_string()))?;
             if hash != target.hash || !mode_matches {
                 restore_target_to_file_typed(*target, path_wd, None, false)
@@ -5396,13 +5613,13 @@ pub fn restore_index(filter: &[PathBuf], target_blobs: &[(PathBuf, ObjectHash)])
     file_paths.extend(deleted_files_index);
 
     for path in &file_paths {
-        let path_str = path_to_utf8(path)?;
-        if !index.tracked(path_str, 0) {
+        let path_key = index_key_io(path)?;
+        if !index.tracked(&path_key, 0) {
             if let Some(target) = target_blobs.get(path) {
                 let blob = Blob::load(&target.hash)?;
                 crate::utils::index_ext::update_preserving_flags(
                     &mut index,
-                    index_entry_from_target(path_str.to_string(), *target, blob.data.len() as u32),
+                    index_entry_from_target(path_key.clone(), *target, blob.data.len() as u32),
                 );
             } else {
                 return Err(io::Error::other(format!(
@@ -5411,15 +5628,15 @@ pub fn restore_index(filter: &[PathBuf], target_blobs: &[(PathBuf, ObjectHash)])
                 )));
             }
         } else if let Some(target) = target_blobs.get(path) {
-            if !index.verify_hash(path_str, 0, &target.hash) {
+            if !index.verify_hash(&path_key, 0, &target.hash) {
                 let blob = Blob::load(&target.hash)?;
                 crate::utils::index_ext::update_preserving_flags(
                     &mut index,
-                    index_entry_from_target(path_str.to_string(), *target, blob.data.len() as u32),
+                    index_entry_from_target(path_key.clone(), *target, blob.data.len() as u32),
                 );
             }
         } else {
-            index.remove(path_str, 0);
+            index.remove(&path_key, 0);
         }
     }
     crate::utils::index_tx::publish(&index, &idx_file)
@@ -5434,9 +5651,9 @@ fn get_index_deleted_files_in_filters(
 ) -> io::Result<HashSet<PathBuf>> {
     let mut deleted = HashSet::new();
     for path_wd in target_blobs.keys() {
-        let path_wd_str = path_to_utf8(path_wd)?;
+        let path_wd_key = index_key_io(path_wd)?;
         let path_abs = util::workdir_to_absolute(path_wd);
-        if !index.tracked(path_wd_str, 0) && util::is_sub_of_paths(path_abs, filters) {
+        if !index.tracked(&path_wd_key, 0) && util::is_sub_of_paths(path_abs, filters) {
             deleted.insert(path_wd.clone());
         }
     }
@@ -5450,8 +5667,8 @@ fn get_index_deleted_files_in_filters_typed(
 ) -> Result<HashSet<PathBuf>, RestoreError> {
     let mut deleted = HashSet::new();
     for path_wd in target_blobs.keys() {
-        let path_wd_str = path_to_utf8_typed(path_wd)?;
-        if !index.tracked(path_wd_str, 0) && pathspecs.matches_path(path_wd) {
+        let path_wd_key = index_key_typed(path_wd)?;
+        if !index.tracked(&path_wd_key, 0) && pathspecs.matches_path(path_wd) {
             deleted.insert(path_wd.clone());
         }
     }

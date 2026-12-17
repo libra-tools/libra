@@ -13,6 +13,7 @@ use serde::Serialize;
 use crate::utils::{
     error::{CliError, CliResult, StableErrorCode},
     ignore::IgnorePolicy,
+    index_path,
     output::{OutputConfig, emit_json_data},
     path,
     pathspec::PathspecSet,
@@ -256,7 +257,13 @@ async fn run_clean(
     // never traverse sibling directories outside `cwd`.
     let cwd = std::env::current_dir().unwrap_or_else(|_| workdir_root.clone());
     let scan_root = if pathspecs.is_none() {
-        match pathdiff::diff_paths(&cwd, &workdir_root) {
+        // A canonicalized managed-worktree root may carry `\\?\` on Windows,
+        // while the process cwd is spelled `D:\...`. Relativize normalized
+        // forms so invoking `clean` in a subdirectory never falls back to the
+        // entire repository root.
+        let cwd_cmp = util::normalize_path_for_comparison(&cwd);
+        let workdir_cmp = util::normalize_path_for_comparison(&workdir_root);
+        match pathdiff::diff_paths(&cwd_cmp, &workdir_cmp) {
             Some(rel)
                 if !rel.as_os_str().is_empty()
                     && !rel
@@ -809,7 +816,7 @@ fn remove_clean_candidate_non_unix(
         return Ok(true);
     }
 
-    match fs::remove_file(&leaf_path) {
+    match crate::utils::atomic_write::remove_file_allow_readonly(&leaf_path) {
         Ok(()) => Ok(true),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(err) => Err(CleanError::RemoveFile {
@@ -821,7 +828,7 @@ fn remove_clean_candidate_non_unix(
 
 #[cfg(not(unix))]
 fn remove_symlink_non_unix(path: &Path, display_path: &Path) -> Result<(), CleanError> {
-    match fs::remove_file(path) {
+    match crate::utils::atomic_write::remove_file_allow_readonly(path) {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(file_err) => match fs::remove_dir(path) {
@@ -868,7 +875,7 @@ fn remove_dir_all_nofollow_non_unix(dir: &Path) -> Result<(), CleanError> {
         } else if meta.is_dir() {
             remove_dir_all_nofollow_non_unix(&child_path)?;
         } else {
-            match fs::remove_file(&child_path) {
+            match crate::utils::atomic_write::remove_file_allow_readonly(&child_path) {
                 Ok(()) => {}
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
                 Err(err) => {
@@ -916,7 +923,8 @@ fn is_entry_ignored_at_level(
     layers: &crate::internal::layer::ExclusionSnapshot,
 ) -> bool {
     if let Some(matcher) = exclude_matcher {
-        match matcher.matched(abs_path, is_dir) {
+        let candidate = util::normalize_path_for_comparison(abs_path);
+        match matcher.matched(&candidate, is_dir) {
             ignore::Match::Ignore(_) => return true,
             ignore::Match::Whitelist(_) => return false,
             ignore::Match::None => {}
@@ -1032,9 +1040,8 @@ fn scan_clean_candidates(
 
             if is_dir {
                 // Tracked gitlink directories are always protected.
-                if relative
-                    .to_str()
-                    .is_some_and(|s| worktree::index_has_any_stage(index, s))
+                if let Some(relative_key) = index_path::key_from_path(relative)
+                    && worktree::index_has_any_stage(index, &relative_key)
                 {
                     has_protected = true;
                     continue;
@@ -1081,10 +1088,10 @@ fn scan_clean_candidates(
                     has_protected = true;
                     continue;
                 }
-                let path_str = relative.to_str().ok_or_else(|| {
+                let relative_key = index_path::key_from_path(relative).ok_or_else(|| {
                     CleanError::ScanUntracked(format!("path {:?} is not valid UTF-8", relative))
                 })?;
-                if worktree::index_has_any_stage(index, path_str) {
+                if worktree::index_has_any_stage(index, &relative_key) {
                     has_protected = true;
                     continue;
                 }

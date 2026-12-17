@@ -960,14 +960,15 @@ fn resolve_body(
     } else {
         base.join(body_path)
     };
-    let normalized_abs = normalize_lexical(&absolute);
-    if !util::is_sub_path(&normalized_abs, workdir) {
+    let normalized_abs = util::normalize_path_for_comparison(&normalize_lexical(&absolute));
+    let normalized_workdir = util::normalize_path_for_comparison(&normalize_lexical(workdir));
+    if !util::is_sub_path(&normalized_abs, &normalized_workdir) {
         return Err(PathspecError::OutsideRepository {
             spec: raw.to_string(),
             workdir: workdir.to_path_buf(),
         });
     }
-    let relative = pathdiff::diff_paths(&normalized_abs, workdir).ok_or_else(|| {
+    let relative = pathdiff::diff_paths(&normalized_abs, &normalized_workdir).ok_or_else(|| {
         PathspecError::InvalidPattern {
             spec: raw.to_string(),
             detail: "failed to relativize pathspec to repository root".to_string(),
@@ -978,10 +979,9 @@ fn resolve_body(
     let lit_components = if top || body_path.is_absolute() {
         0
     } else {
-        let cwd_norm = normalize_lexical(current_dir);
-        let workdir_norm = normalize_lexical(workdir);
-        if util::is_sub_path(&cwd_norm, &workdir_norm) {
-            let cwd_rel = pathdiff::diff_paths(&cwd_norm, &workdir_norm)
+        let cwd_norm = util::normalize_path_for_comparison(&normalize_lexical(current_dir));
+        if util::is_sub_path(&cwd_norm, &normalized_workdir) {
+            let cwd_rel = pathdiff::diff_paths(&cwd_norm, &normalized_workdir)
                 .map(normalize_pattern)
                 .unwrap_or_default();
             let initial_len = slash_component_count(&cwd_rel);

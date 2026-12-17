@@ -987,15 +987,34 @@ fn pump_stderr_capped(
     }
 }
 
+#[cfg(windows)]
+fn rpc_executable_slug(name: &str) -> Option<&str> {
+    let stem_len = name.len().checked_sub(4)?;
+    if !name
+        .as_bytes()
+        .get(stem_len..)?
+        .eq_ignore_ascii_case(b".exe")
+    {
+        return None;
+    }
+    name[..stem_len].strip_prefix(RPC_BINARY_PREFIX)
+}
+
+#[cfg(not(windows))]
+fn rpc_executable_slug(name: &str) -> Option<&str> {
+    name.strip_prefix(RPC_BINARY_PREFIX)
+}
+
 /// Discover every `libra-agent-*` executable on `$PATH`. The slug is
 /// the substring after the prefix; duplicates from later PATH entries
 /// are skipped (the first match wins, matching shell `which`
-/// behaviour).
+/// behaviour). On Windows only regular `.exe` files count, and the
+/// `.exe` suffix is stripped case-insensitively before slug validation.
 ///
 /// Built-in slug impersonation guard (E2 / `LBR-AGENT-006` semantics):
 /// a binary whose slug collides with a built-in `AgentKind` CLI slug
-/// (e.g. `libra-agent-claude-code`) is skipped-and-logged — it can never
-/// shadow or override a built-in adapter.
+/// (e.g. `libra-agent-claude-code` or `libra-agent-claude-code.exe`) is
+/// skipped-and-logged so it can never shadow or override a built-in adapter.
 ///
 /// Returns an empty vec when `$PATH` is unset or no binaries match.
 pub fn discover_rpc_agents() -> Vec<RpcAgentBinary> {
@@ -1018,7 +1037,7 @@ pub fn discover_rpc_agents() -> Vec<RpcAgentBinary> {
             let Some(name) = name_os.to_str() else {
                 continue;
             };
-            let Some(slug) = name.strip_prefix(RPC_BINARY_PREFIX) else {
+            let Some(slug) = rpc_executable_slug(name) else {
                 continue;
             };
             if slug.is_empty() {
@@ -1026,7 +1045,8 @@ pub fn discover_rpc_agents() -> Vec<RpcAgentBinary> {
             }
             if super::adapter::AgentKind::from_cli_slug(slug).is_some() {
                 // Skip-and-log: never register a PATH binary that
-                // impersonates a built-in agent slug.
+                // impersonates a built-in agent slug. Stripping `.exe`
+                // before this check is security-critical on Windows.
                 tracing::warn!(
                     target: "agent.rpc.discover",
                     slug,
@@ -1049,6 +1069,18 @@ pub fn discover_rpc_agents() -> Vec<RpcAgentBinary> {
                     continue;
                 }
                 if meta.permissions().mode() & 0o111 == 0 {
+                    continue;
+                }
+            }
+            // Windows executables are discovered only from regular `.exe`
+            // files; directories and bare files are not launchable via
+            // CreateProcess without an interpreter and are skipped.
+            #[cfg(windows)]
+            {
+                let Ok(file_type) = entry.file_type() else {
+                    continue;
+                };
+                if !file_type.is_file() {
                     continue;
                 }
             }
@@ -1077,6 +1109,36 @@ mod tests {
 
     use super::*;
 
+    fn rpc_test_fixture_name(slug: &str) -> String {
+        #[cfg(windows)]
+        {
+            format!("{RPC_BINARY_PREFIX}{slug}.exe")
+        }
+        #[cfg(not(windows))]
+        {
+            format!("{RPC_BINARY_PREFIX}{slug}")
+        }
+    }
+
+    #[cfg(windows)]
+    fn with_rpc_path<T>(dir: &std::path::Path, run: impl FnOnce() -> T) -> T {
+        let original = std::env::var_os("PATH");
+        // SAFETY: every caller is serialized by `#[serial(rpc_path_env, env)]`
+        // and restores PATH before returning.
+        unsafe {
+            std::env::set_var("PATH", dir);
+        }
+        let result = run();
+        // SAFETY: same serialized test; restore the process environment.
+        unsafe {
+            match original {
+                Some(prev) => std::env::set_var("PATH", prev),
+                None => std::env::remove_var("PATH"),
+            }
+        }
+        result
+    }
+
     #[test]
     #[serial(rpc_path_env, env)]
     fn discover_returns_empty_when_no_binaries_match() {
@@ -1103,9 +1165,9 @@ mod tests {
     #[serial(rpc_path_env, env)]
     fn discover_picks_up_libra_agent_prefix() {
         let dir = tempfile::tempdir().unwrap();
-        // Plant a file named `libra-agent-test-fixture` and chmod it
-        // executable. Discovery should find it.
-        let path = dir.path().join("libra-agent-test-fixture");
+        // Plant a platform-native `libra-agent-test-fixture` executable and
+        // chmod it when needed. Discovery should find it.
+        let path = dir.path().join(rpc_test_fixture_name("test-fixture"));
         std::fs::write(&path, b"#!/bin/sh\nexit 0\n").unwrap();
         #[cfg(unix)]
         {
@@ -1134,7 +1196,12 @@ mod tests {
     #[serial(rpc_path_env, env)]
     fn discover_skips_files_without_executable_bit() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("libra-agent-no-exec");
+        // Windows requires a `.exe` regular file; Unix requires the executable bit.
+        #[cfg(windows)]
+        let fixture_name = "libra-agent-no-exec".to_string();
+        #[cfg(not(windows))]
+        let fixture_name = rpc_test_fixture_name("no-exec");
+        let path = dir.path().join(fixture_name);
         std::fs::write(&path, b"plain file\n").unwrap();
         #[cfg(unix)]
         {
@@ -1163,9 +1230,9 @@ mod tests {
     #[test]
     #[serial(rpc_path_env, env)]
     fn discover_skips_files_with_empty_slug() {
-        // `libra-agent-` (no slug) must NOT match.
+        // `libra-agent-` (with any Windows `.exe` suffix stripped) must NOT match.
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("libra-agent-");
+        let path = dir.path().join(rpc_test_fixture_name(""));
         std::fs::write(&path, b"#!/bin/sh\nexit 0\n").unwrap();
         #[cfg(unix)]
         {
@@ -1197,7 +1264,7 @@ mod tests {
         let dir_a = tempfile::tempdir().unwrap();
         let dir_b = tempfile::tempdir().unwrap();
         for dir in [dir_a.path(), dir_b.path()] {
-            let path = dir.join("libra-agent-dup");
+            let path = dir.join(rpc_test_fixture_name("dup"));
             std::fs::write(&path, b"#!/bin/sh\nexit 0\n").unwrap();
             #[cfg(unix)]
             {
@@ -1223,6 +1290,42 @@ mod tests {
         assert_eq!(agents[0].slug, "dup");
         // First match must be from the first PATH entry.
         assert!(agents[0].binary_path.starts_with(dir_a.path()));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[serial(rpc_path_env, env)]
+    fn discover_rejects_builtin_slug_with_exe_suffix() {
+        let dir = tempfile::tempdir().unwrap();
+        for filename in [
+            "libra-agent-claude-code.exe",
+            "libra-agent-codex.EXE",
+            "libra-agent-opencode.ExE",
+        ] {
+            std::fs::write(dir.path().join(filename), b"spoof").unwrap();
+        }
+
+        let agents = with_rpc_path(dir.path(), discover_rpc_agents);
+        assert!(
+            agents.is_empty(),
+            "Windows .exe suffix must be stripped before the built-in slug check: {agents:?}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[serial(rpc_path_env, env)]
+    fn discover_skips_windows_directories_and_non_exe_files() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("libra-agent-directory.exe")).unwrap();
+        std::fs::write(dir.path().join("libra-agent-not-exe.txt"), b"plain").unwrap();
+        std::fs::write(dir.path().join("libra-agent-extensionless"), b"plain").unwrap();
+
+        let agents = with_rpc_path(dir.path(), discover_rpc_agents);
+        assert!(
+            agents.is_empty(),
+            "Windows discovery must admit only regular `.exe` files: {agents:?}"
+        );
     }
 
     // ── RpcAgent subprocess tests ──

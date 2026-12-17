@@ -240,16 +240,19 @@ impl InstallDir {
 mod tests {
     use super::*;
 
-    fn owned_dir() -> (tempfile::TempDir, InstallDir) {
+    fn owned_dir() -> (tempfile::TempDir, std::path::PathBuf, InstallDir) {
         let temp = tempfile::tempdir().expect("tempdir");
-        let path = temp.path().canonicalize().expect("canonical path");
+        let install = temp.path().join("install");
+        windows_fs::create_private_directory(&install)
+            .expect("create owner-only install directory");
+        let path = install.canonicalize().expect("canonical path");
         let dir = InstallDir::open_validated(&path).expect("validated install directory");
-        (temp, dir)
+        (temp, path, dir)
     }
 
     #[test]
     fn atomic_replace_round_trips_and_removes() {
-        let (_temp, dir) = owned_dir();
+        let (_temp, _path, dir) = owned_dir();
         dir.write_file_atomic("libra.exe", b"old", 0o600)
             .expect("write old");
         dir.write_file_atomic("libra.exe", b"new", 0o600)
@@ -265,8 +268,7 @@ mod tests {
 
     #[test]
     fn lock_is_exclusive_and_released_on_drop() {
-        let (temp, first) = owned_dir();
-        let path = temp.path().canonicalize().expect("canonical path");
+        let (_temp, path, first) = owned_dir();
         let second = InstallDir::open_validated(&path).expect("second install directory");
         let held = first.try_lock().expect("try lock").expect("first lock");
         assert!(second.try_lock().expect("second try").is_none());

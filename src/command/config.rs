@@ -4031,14 +4031,18 @@ async fn serve_config_file(
             .or_else(|| std::env::var("VISUAL").ok().filter(|v| !v.is_empty()))
             .or_else(|| std::env::var("EDITOR").ok().filter(|v| !v.is_empty()))
             .unwrap_or_else(|| "vi".to_string());
-        let status = Command::new("sh")
-            .arg("-c")
-            .arg(format!("{} {}", editor, shell_quote(path)))
-            .status()
-            .map_err(|error| {
-                CliError::fatal(format!("failed to launch editor '{editor}': {error}"))
-                    .with_stable_code(StableErrorCode::IoWriteFailed)
-            })?;
+        let mut command = libra_core::utils::shell_cmd::build_shell_command(
+            &editor,
+            &[std::ffi::OsString::from(path)],
+        )
+        .map_err(|error| {
+            CliError::fatal(format!("failed to launch editor '{editor}': {error}"))
+                .with_stable_code(StableErrorCode::IoWriteFailed)
+        })?;
+        let status = command.status().map_err(|error| {
+            CliError::fatal(format!("failed to launch editor '{editor}': {error}"))
+                .with_stable_code(StableErrorCode::IoWriteFailed)
+        })?;
         if !status.success() {
             return Err(
                 CliError::fatal(format!("editor '{editor}' exited with status {status}"))
@@ -5596,7 +5600,7 @@ async fn handle_import(scope: ConfigScope, output: &OutputConfig) -> CliResult<(
 /// Render, edit, validate, and apply a scope's config through `$GIT_EDITOR`
 /// (falling back to `core.editor`, `$VISUAL`, `$EDITOR`, then `vi`).
 async fn handle_edit(scope: ConfigScope, _output: &OutputConfig) -> CliResult<()> {
-    use std::{io::Write as _, process::Command};
+    use std::io::Write as _;
 
     let entries = match ScopedConfig::list_all(scope).await {
         Ok(entries) => entries,
@@ -5639,29 +5643,41 @@ async fn handle_edit(scope: ConfigScope, _output: &OutputConfig) -> CliResult<()
             .with_stable_code(StableErrorCode::IoWriteFailed)
     })?;
 
-    let path = temp.path().to_path_buf();
-    let editor = ScopedConfig::get(scope, "core.editor")
-        .await
-        .ok()
-        .flatten()
-        .map(|entry| entry.value)
-        .filter(|value| !value.trim().is_empty())
-        .or_else(|| std::env::var("GIT_EDITOR").ok().filter(|v| !v.is_empty()))
-        .or_else(|| std::env::var("VISUAL").ok().filter(|v| !v.is_empty()))
-        .or_else(|| std::env::var("EDITOR").ok().filter(|v| !v.is_empty()))
-        .unwrap_or_else(|| "vi".to_string());
-    let status = Command::new("sh")
-        .arg("-c")
-        .arg(format!(
-            "{} {}",
-            editor,
-            shell_quote(&path.to_string_lossy())
-        ))
-        .status()
-        .map_err(|error| {
-            CliError::fatal(format!("failed to launch editor '{editor}': {error}"))
-                .with_stable_code(StableErrorCode::IoWriteFailed)
-        })?;
+    // Close the temporary file handle before launching the editor: Windows
+    // editors that save by replacing/renaming the buffer need the handle open
+    // without delete sharing to be gone first.
+    let path = temp.into_temp_path();
+    let editor = if let Ok(Some(entry)) = ScopedConfig::get(scope, "core.editor").await
+        && !entry.value.trim().is_empty()
+    {
+        entry.value
+    } else if let Ok(value) = std::env::var("GIT_EDITOR")
+        && !value.trim().is_empty()
+    {
+        value
+    } else if let Ok(value) = std::env::var("VISUAL")
+        && !value.trim().is_empty()
+    {
+        value
+    } else if let Ok(value) = std::env::var("EDITOR")
+        && !value.trim().is_empty()
+    {
+        value
+    } else {
+        "vi".to_string()
+    };
+    let mut command = libra_core::utils::shell_cmd::build_shell_command(
+        &editor,
+        &[path.as_os_str().to_os_string()],
+    )
+    .map_err(|error| {
+        CliError::fatal(format!("failed to launch editor '{editor}': {error}"))
+            .with_stable_code(StableErrorCode::IoWriteFailed)
+    })?;
+    let status = command.status().map_err(|error| {
+        CliError::fatal(format!("failed to launch editor '{editor}': {error}"))
+            .with_stable_code(StableErrorCode::IoWriteFailed)
+    })?;
     if !status.success() {
         return Err(
             CliError::fatal(format!("editor '{editor}' exited with status {status}"))
@@ -5684,7 +5700,7 @@ async fn handle_edit(scope: ConfigScope, _output: &OutputConfig) -> CliResult<()
         Ok(parsed) => parsed,
         Err(error) => {
             // Keep the temp file so the user's edits are not lost.
-            let (_file, kept_path) = temp.keep().map_err(|keep_error| {
+            let kept_path = path.keep().map_err(|keep_error| {
                 CliError::fatal(format!(
                     "failed to preserve temporary config file: {}",
                     keep_error.error
@@ -5701,7 +5717,6 @@ async fn handle_edit(scope: ConfigScope, _output: &OutputConfig) -> CliResult<()
     };
 
     apply_edited_config(scope, &entries, &parsed).await?;
-    drop(temp);
     Ok(())
 }
 
@@ -5829,11 +5844,6 @@ async fn apply_edited_config(
     }
     Ok(())
 }
-
-fn shell_quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "'\\''"))
-}
-
 async fn handle_path(scope: ConfigScope, output: &OutputConfig) -> CliResult<()> {
     let path = match scope {
         ConfigScope::Local => {
@@ -6198,8 +6208,9 @@ fn unix_timestamp_secs() -> String {
 /// - Returns `Ok(None)` when unset (or blank) across all scopes.
 /// - Propagates config read/decryption errors instead of silently falling back
 ///   to `"gpg"`.
-/// - Expands a leading `~/` against `$HOME`; bare program names without path
-///   separators are returned verbatim so process execution searches `$PATH`.
+/// - Expands a leading `~`, `~/`, or `~\` against the user home directory;
+///   bare program names without path separators are returned verbatim so
+///   process execution searches `$PATH`.
 pub(crate) async fn resolve_gpg_program() -> anyhow::Result<Option<String>> {
     let raw = crate::internal::config::read_cascaded_config_value_strict(
         crate::internal::config::LocalIdentityTarget::CurrentRepo,
@@ -6216,17 +6227,55 @@ pub(crate) async fn resolve_gpg_program() -> anyhow::Result<Option<String>> {
     Ok(Some(expand_home_tilde(trimmed)))
 }
 
-/// Expand a leading `~/` against `$HOME` (if set and non-empty), leaving bare
-/// names and other paths untouched.
-pub(crate) fn expand_home_tilde(value: &str) -> String {
-    if let Some(rest) = value.strip_prefix("~/")
-        && let Ok(home) = std::env::var("HOME")
-        && !home.is_empty()
-    {
-        let home = home.trim_end_matches('/');
-        return format!("{home}/{rest}");
+/// Resolve the user home directory for tilde expansion.
+///
+/// On Windows, `HOME` is frequently unset for native shells while
+/// `USERPROFILE` is always available. Keep `HOME` first for Git-for-Windows
+/// compatibility, then fall back to `USERPROFILE` and finally the platform
+/// home lookup.
+fn tilde_home_dir() -> Option<std::path::PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|value| !value.is_empty())
+        .or_else(|| std::env::var_os("USERPROFILE").filter(|value| !value.is_empty()))
+        .map(std::path::PathBuf::from)
+        .or_else(dirs::home_dir)
+}
+
+fn join_tilde_home(home: &str, separator: char, rest: &str) -> String {
+    let trimmed = home.trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() {
+        if home.is_empty() {
+            rest.to_string()
+        } else {
+            format!("{separator}{rest}")
+        }
+    } else {
+        format!("{trimmed}{separator}{rest}")
+    }
+}
+
+fn expand_home_tilde_with_home(value: &str, home: Option<&std::path::Path>) -> String {
+    let Some(home) = home else {
+        return value.to_string();
+    };
+    let home = home.to_string_lossy();
+    if value == "~" {
+        return home.into_owned();
+    }
+    if let Some(rest) = value.strip_prefix("~/") {
+        return join_tilde_home(&home, '/', rest);
+    }
+    if let Some(rest) = value.strip_prefix("~\\") {
+        return join_tilde_home(&home, '\\', rest);
     }
     value.to_string()
+}
+
+/// Expand a leading `~`, `~/`, or `~\` against the user home directory,
+/// leaving bare names and other paths untouched.
+pub(crate) fn expand_home_tilde(value: &str) -> String {
+    let home = tilde_home_dir();
+    expand_home_tilde_with_home(value, home.as_deref())
 }
 
 fn resolve_gnupghome() -> CliResult<Option<std::path::PathBuf>> {
@@ -7801,6 +7850,29 @@ mod tests {
             assert_eq!(sm.backend, StorageBackendKind::Sqlite);
             assert!(sm.finalized);
         }
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn expand_home_tilde_uses_userprofile_and_handles_windows_separators() {
+        use crate::utils::test::ScopedEnvVar;
+
+        let _home = ScopedEnvVar::unset("HOME");
+        let profile_path = std::path::PathBuf::from(r"C:\Users\Jane Doe");
+        let _profile = ScopedEnvVar::set("USERPROFILE", &profile_path);
+        let profile = profile_path.to_string_lossy();
+
+        assert_eq!(expand_home_tilde("~/key"), format!("{profile}/key"));
+        assert_eq!(expand_home_tilde("~\\key"), format!("{profile}\\key"));
+        assert_eq!(expand_home_tilde("~"), profile.to_string());
+        assert_eq!(expand_home_tilde("~user/key"), "~user/key");
+
+        let explicit_home = std::path::PathBuf::from(r"D:\Alternate Home");
+        let _explicit_home = ScopedEnvVar::set("HOME", &explicit_home);
+        assert_eq!(
+            expand_home_tilde("~/key"),
+            format!("{}/key", explicit_home.display())
+        );
     }
 
     /// CS-03f AC1–AC7 (#783 pre-req): strict `-c`/local/global/system cascade,

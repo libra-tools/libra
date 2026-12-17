@@ -848,6 +848,21 @@ libra config set core.filemode false
 libra config get core.filemode
 ```
 
+## The `core.symlinks` Key
+
+`core.symlinks` controls how Git `120000` (symlink) tree entries are
+materialized in the working tree. Unset, it defaults to `true` on Unix and
+`false` on Windows and other non-Unix platforms. When `false`, checkout,
+restore, and reset write the raw link target bytes as a regular file instead of
+failing with an unsupported-symlink error, matching Git's
+`core.symlinks=false` behavior. Invalid boolean values fail those commands
+closed before they mutate the index or working tree.
+
+```bash
+libra config set core.symlinks false
+libra config get core.symlinks
+```
+
 ## The `protocol.version` Key
 
 `protocol.version` selects the Git wire protocol version Libra negotiates over
@@ -1003,7 +1018,25 @@ Git exits with code 1 when a key is not found, which is indistinguishable from o
 - Old repositories may still contain legacy `vault.gpg_pubkey` entries; new writes use
   `vault.gpg.pubkey`.
 
+## HTTP proxy and TLS configuration
+
+HTTPS and LFS requests honor three Git-compatible transport keys from the normal
+config cascade (`-c` override > worktree > local > global > system):
+`http.proxy` (HTTP proxy URL; empty disables proxying; loopback hosts always
+bypass), `http.sslVerify=false` (disable TLS certificate verification), and
+`http.sslCAInfo` (PEM bundle of additional trusted root certificates, with
+`~`/`~/`/`~\` expanded through `HOME`, `USERPROFILE`, and the platform home).
+Invalid or unreadable values emit a warning and fall back to the default
+transport. See [fetch — HTTP proxy and TLS configuration](fetch.md#http-proxy-and-tls-configuration).
+
 ## SSH authentication and captured diagnostics
+
+SSH transport uses `GIT_SSH_COMMAND` (command plus arguments) when set, then
+`GIT_SSH` (executable path only), then `ssh` from `PATH`; the Libra-specific
+`LIBRA_SSH_COMMAND` override takes precedence over all three. Commands are split
+with host command-line rules and executed without an intermediate shell. Tilde
+paths (`~`, `~/`, `~\`) expand through `HOME`, then `USERPROFILE`, then the
+platform home directory on Windows.
 
 Libra invokes SSH with `BatchMode=yes` for non-interactive, non-TTY, JSON and
 machine callers. In a human terminal with an effective `ask` policy

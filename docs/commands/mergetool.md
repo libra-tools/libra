@@ -28,7 +28,7 @@ Symlink, mode, and modify/delete conflicts are not sent to a tool. Libra names t
 
 `--tool <tool>` wins over `merge.tool`; without either, Libra tries `vimdiff`.
 
-Built-in descriptions are available for `vimdiff`, `nvimdiff`, `meld`, `vscode`, and `opendiff`. Their default executables are looked up on `PATH`; `mergetool.<tool>.path` has priority over that lookup.
+Built-in descriptions are available for `vimdiff`, `nvimdiff`, `meld`, `vscode`, and `opendiff`. Their default executables are looked up on `PATH` (`vscode` probes `code`/`vscode`); on Windows the lookup honors `$env:PATHEXT` (falling back to `.exe`, `.cmd`, `.bat`, and `.com`), so shims such as `code.cmd` are found. `mergetool.<tool>.path` has priority over that lookup. `--tool-help` only probes `PATH` and works outside a repository.
 
 For another tool, configure `mergetool.<tool>.cmd`. It is intentionally evaluated by `sh -c`, matching Git, with `BASE`, `LOCAL`, `REMOTE`, and `MERGED` exported as environment variables. The command is trusted local configuration: do not copy it from an untrusted repository or issue tracker. Libra never substitutes a conflict-derived pathname into that command string.
 

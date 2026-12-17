@@ -425,6 +425,7 @@ fn cached_entry_modified(
     path: &str,
     abs: &Path,
     file_mode: bool,
+    symlinks_enabled: bool,
     conversion: &crate::command::status_io_worker::ConversionScan,
 ) -> io::Result<bool> {
     let stat = crate::command::status_io_worker::deadline_stat(abs).map_err(|_| {
@@ -435,8 +436,13 @@ fn cached_entry_modified(
     })??;
     let key = crate::utils::index_path::normalize(path);
     if index.get(key.as_ref(), 0).is_none_or(|entry| {
-        (entry.mode & 0o170000 == 0o120000) != stat.is_symlink
-            || stat.is_dir
+        let index_is_link = entry.mode & 0o170000 == 0o120000;
+        let type_changed = if index_is_link && !symlinks_enabled {
+            stat.is_symlink || stat.is_dir || !stat.is_file
+        } else {
+            index_is_link != stat.is_symlink || stat.is_dir
+        };
+        type_changed
             || (file_mode && stat.is_file && (entry.mode & 0o111 != 0) != (stat.mode & 0o111 != 0))
     }) {
         return Ok(true);
@@ -484,14 +490,15 @@ fn classify_manual_mark(
     workdir: &std::path::Path,
     stored: &str,
     file_mode: bool,
+    symlinks_enabled: bool,
     conversion: &crate::command::status_io_worker::ConversionScan,
 ) -> ManualMarkClass {
     use crate::internal::dirty;
     let native = dirty::stored_path_to_native(stored);
-    let Some(path_str) = native.to_str() else {
+    let Some(path_key) = crate::utils::index_path::key_from_path(&native) else {
         return ManualMarkClass::Dirty(dirty::KIND_NEW); // undecodable: over-report
     };
-    let tracked = index.tracked(path_str, 0);
+    let tracked = index.tracked(&path_key, 0);
     let abs = workdir.join(&native);
     // Tri-state stat (§B.6.0.1): EACCES must not masquerade as absence, or a
     // tracked-but-unreadable path is reported deleted and a manual mark on
@@ -508,7 +515,14 @@ fn classify_manual_mark(
         (true, true) => {
             // Content confirm (no stat shortcut: manual marks are few, and a
             // wrong stat shortcut here would silently drop a real edit).
-            match cached_entry_modified(index, path_str, &abs, file_mode, conversion) {
+            match cached_entry_modified(
+                index,
+                &path_key,
+                &abs,
+                file_mode,
+                symlinks_enabled,
+                conversion,
+            ) {
                 Ok(false) => ManualMarkClass::Clean,
                 Ok(true) => ManualMarkClass::Dirty(dirty::KIND_MODIFIED),
                 // Readable metadata but an unreadable body: still "cannot
@@ -661,6 +675,7 @@ pub(super) async fn run_status_cache_mode(
             })
         })?;
     let file_mode = crate::internal::config::core_file_mode().await?;
+    let symlinks_enabled = crate::internal::config::core_symlinks().await?;
 
     // Build the raw sets from the cache (staged snapshot + unstaged rows +
     // classified manual marks), optionally re-verifying (--check-dirty).
@@ -684,7 +699,7 @@ pub(super) async fn run_status_cache_mode(
             dirty::KIND_NEW => {
                 // An undecodable stored path cannot be re-verified — keep it
                 // (the cache must never under-report a recorded fact).
-                let Some(path_str) = native.to_str() else {
+                let Some(path_key) = crate::utils::index_path::key_from_path(&native) else {
                     unstaged.new.push(native);
                     continue;
                 };
@@ -709,7 +724,7 @@ pub(super) async fn run_status_cache_mode(
                     continue;
                 }
                 let still = !verify
-                    || (matches!(state, CachedPathState::Exists) && !index.tracked(path_str, 0));
+                    || (matches!(state, CachedPathState::Exists) && !index.tracked(&path_key, 0));
                 if still {
                     unstaged.new.push(native);
                     if verify {
@@ -720,7 +735,7 @@ pub(super) async fn run_status_cache_mode(
                 }
             }
             dirty::KIND_MODIFIED => {
-                let Some(path_str) = native.to_str() else {
+                let Some(path_key) = crate::utils::index_path::key_from_path(&native) else {
                     unstaged.modified.push(native);
                     continue;
                 };
@@ -745,13 +760,14 @@ pub(super) async fn run_status_cache_mode(
                 // that demonstrably could not inspect the file.
                 let mut still = !verify;
                 if verify {
-                    still = index.tracked(path_str, 0)
+                    still = index.tracked(&path_key, 0)
                         && matches!(state, CachedPathState::Exists)
                         && match cached_entry_modified(
                             &index,
-                            path_str,
+                            &path_key,
                             &abs,
                             file_mode,
+                            symlinks_enabled,
                             &conversion,
                         ) {
                             Ok(modified) => modified,
@@ -771,7 +787,7 @@ pub(super) async fn run_status_cache_mode(
                 }
             }
             dirty::KIND_DELETED => {
-                let Some(path_str) = native.to_str() else {
+                let Some(path_key) = crate::utils::index_path::key_from_path(&native) else {
                     unstaged.deleted.push(native);
                     continue;
                 };
@@ -792,7 +808,7 @@ pub(super) async fn run_status_cache_mode(
                     continue;
                 }
                 let still = !verify
-                    || (index.tracked(path_str, 0) && matches!(state, CachedPathState::Gone));
+                    || (index.tracked(&path_key, 0) && matches!(state, CachedPathState::Gone));
                 if still {
                     unstaged.deleted.push(native);
                     if verify {
@@ -813,7 +829,14 @@ pub(super) async fn run_status_cache_mode(
                     unstaged.modified.push(native);
                     continue;
                 }
-                match classify_manual_mark(&index, &workdir, &row.path, file_mode, &conversion) {
+                match classify_manual_mark(
+                    &index,
+                    &workdir,
+                    &row.path,
+                    file_mode,
+                    symlinks_enabled,
+                    &conversion,
+                ) {
                     ManualMarkClass::Dirty(dirty::KIND_NEW) => unstaged.new.push(native),
                     ManualMarkClass::Dirty(dirty::KIND_DELETED) => unstaged.deleted.push(native),
                     ManualMarkClass::Dirty(_) => unstaged.modified.push(native),

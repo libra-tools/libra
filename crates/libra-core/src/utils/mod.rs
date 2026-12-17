@@ -15,6 +15,8 @@ pub mod backoff;
 pub mod beneath;
 pub mod client_storage;
 #[doc(hidden)]
+pub mod command_line;
+#[doc(hidden)]
 pub mod commit_msg;
 pub mod config_color;
 pub mod d1_client;
@@ -46,6 +48,7 @@ pub mod read_policy;
 pub mod redact;
 pub mod resource_limits;
 pub mod shared_perm;
+pub mod shell_cmd;
 pub mod stat_diff;
 pub mod storage;
 pub mod storage_ext;

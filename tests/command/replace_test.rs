@@ -483,6 +483,7 @@ fn replace_delete_continues_and_reports_errors() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn replace_edit_and_convert_graft_file_matrix() {
     use std::os::unix::fs::PermissionsExt;

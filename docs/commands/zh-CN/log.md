@@ -904,6 +904,7 @@ libra log --format=format:
 ## 分页器优先级（Wave AC `LSD-11`）
 
 - 交互分页遵循 Git 优先级 `GIT_PAGER` > `core.pager` > `PAGER` > 默认 `less`，未设置时默认注入 `LESS=FRX` 与 `LV=-c`，解析为 `""` 或 `"cat"` 时绕过分页器。
+- 在 Windows 上，解析后的分页器命令按 Windows 命令行规则拆分，并通过 `PATH`/`PATHEXT` 解析可执行文件，不经过 `sh` 或 `cmd.exe`。无法解析或启动分页器时回退为直接写入 stdout；stdout 非 TTY 时 auto 模式不会分页，因此管道输出或缺失的分页器二进制不会挂起。
 
 ## Wave AD 补充说明（`DFP-15`、`LSD-09`、`LSD-10`、`LSD-14`、`LSD-16`）
 

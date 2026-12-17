@@ -20,7 +20,7 @@ libra checkout -p [<tree-ish>] [--] [<pathspec>...]
 
 ## Description
 
-Branch checkout uses explicit `text`/`eol` clean comparison for its clean-worktree preflight. Equivalent CRLF/LF content does not cause a false dirty rejection. This changes the preflight comparison only; it does not add CRLF checkout/smudge conversion or weaken protection of real edits. `text=auto` uses the same comparison with binary detection and protection for historical CRLF index content. See [add](add.md) for `--renormalize`, bounded index evidence reads and remaining configuration limits.
+Branch checkout uses explicit `text`/`eol` clean comparison for its clean-worktree preflight. Equivalent CRLF/LF content does not cause a false dirty rejection. Worktree materialization also applies the shared smudge conversion for `text`/`eol` attributes and `core.autocrlf`/`core.eol` (preserving binary payloads for `text=auto`/`autocrlf=true`); real edits remain protected. `text=auto` uses the same comparison with binary detection and protection for historical CRLF index content. See [add](add.md) for `--renormalize`, bounded index evidence reads and remaining configuration limits.
 
 `libra checkout` is a Git-compatibility surface that delegates to `switch` and `restore` internally. It supports the most common `git checkout` patterns: showing the current branch, switching to an existing branch, returning to the previous checkout target with `-`, creating a new branch with `-b` from HEAD or an explicit start-point, force-creating or resetting a branch with `-B` from HEAD or an explicit start-point, creating an unborn orphan branch with `--orphan`, checking out a commit to enter detached HEAD, auto-tracking remote branches, and restoring paths when an explicit `--` separator is present.
 
@@ -46,9 +46,12 @@ Path restoration works with **or** without the `--` separator, like Git:
   exists — that is what the separator is for. The pathspecs after `--` use the same shared Git-style matcher as `libra restore`: plain prefixes, wildcard pathspecs, and `:(top)`/`:/`/`:(glob)`/`:(literal)`/`:(icase)`/`:(exclude)`/`:!`/`:^` magic are honored. Wildcard-looking pathspecs also match an exact path or directory prefix with the same literal text.
 
 When path restoration materializes a tracked symlink, Libra writes a real
-symlink on Unix using the stored link target bytes. Platforms without symlink
-support return an explicit unsupported-symlink diagnostic instead of silently
-writing a regular file that contains the target path.
+symlink on Unix using the stored link target bytes. When `core.symlinks=false`
+(the default on Windows), a Git `120000` entry is instead materialized as a
+regular file containing the raw link target bytes, matching Git's disabled
+symlink checkout representation. Replacing or removing a Windows directory
+symlink or NTFS junction unlinks the reparse point itself without touching its
+target.
 
 After a state-changing checkout, advisory `.libra/hooks/post-checkout` receives
 `<old-oid> <new-oid> <flag>`; the flag is `1` for branch/detached checkout and `0`

@@ -28,7 +28,7 @@ libra mergetool --tool-help
 
 `--tool <tool>` 优先于 `merge.tool`；两者都未设置时默认尝试 `vimdiff`。
 
-内建描述包括 `vimdiff`、`nvimdiff`、`meld`、`vscode` 与 `opendiff`。默认可执行文件从 `PATH` 查找；`mergetool.<tool>.path` 优先于该查找。
+内建描述包括 `vimdiff`、`nvimdiff`、`meld`、`vscode` 与 `opendiff`。默认可执行文件从 `PATH` 查找（`vscode` 依次探测 `code`/`vscode`）；Windows 下遵循 `$env:PATHEXT`（并回退探测 `.exe`、`.cmd`、`.bat`、`.com`），因此可发现 `code.cmd` 等 shim。`mergetool.<tool>.path` 优先于该查找。`--tool-help` 只探测 `PATH`，可在仓库外运行。
 
 其它工具可配置 `mergetool.<tool>.cmd`。它会像 Git 一样由 `sh -c` 求值，并导出 `BASE`、`LOCAL`、`REMOTE`、`MERGED` 环境变量。该命令属于受信任的本地配置；不要从不受信任的仓库或工单复制。Libra 不会把来自冲突路径的内容拼接进命令字符串。
 

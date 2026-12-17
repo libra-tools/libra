@@ -205,9 +205,11 @@ async fn symlink_and_repository_identity_are_rejected() {
     )
     .await
     .expect("open session under spoofed repo");
+    let ws_path = std::env::temp_dir().join("ws-dir");
+    let encoded_path =
+        serde_json::to_string(&ws_path.to_string_lossy()).expect("encode workspace path");
     let abs = format!(
-        r#"{{"jsonrpc":"2.0","method":"workspace.claim","params":{{"session_id":"s2","path":"{}","lease_ttl_ms":1000}},"id":4}}"#,
-        std::env::temp_dir().join("ws-dir").display()
+        r#"{{"jsonrpc":"2.0","method":"workspace.claim","params":{{"session_id":"s2","path":{encoded_path},"lease_ttl_ms":1000}},"id":4}}"#
     );
     let outcome = ws_dispatch(&spoofed, &parse_request_line(&abs).expect("parse")).await;
     assert!(

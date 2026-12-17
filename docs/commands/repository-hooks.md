@@ -11,24 +11,32 @@ remains an inert ordinary config key.
 ## Discovery and trust boundary
 
 For each lifecycle name, Libra looks for the extensionless filename first,
-then `<name>.sh` on Unix or `<name>.ps1` on Windows. Only one file runs. A
-present but unsafe higher-priority candidate fails closed instead of falling
-through. The hooks directory and hook file must be real paths, not symbolic
-links; the file must be regular and, on Unix, executable. The exact inert
-`pre-commit` templates installed by `libra init` are treated as examples rather
-than executable policy. A hook file larger than 16 MiB is rejected before it is
-copied or executed.
+then `<name>.sh` on Unix. On Windows the fallback order is `<name>.ps1`,
+`<name>.exe`, `<name>.cmd`, and `<name>.bat`; extensionless Windows scripts with
+a `#!` shebang are dispatched through the resolved interpreter, including Git
+for Windows `sh.exe` or `bash.exe` when present on `PATH` or in the standard Git
+install locations. Only one file runs. A present but unsafe higher-priority
+candidate fails closed instead of falling through. The hooks directory and hook
+file must be real paths, not symbolic links; the file must be regular and, on
+Unix, executable. The exact inert `pre-commit` templates installed by
+`libra init` are treated as examples rather than executable policy. A hook file
+larger than 16 MiB is rejected before it is copied or executed.
 
 Hooks are arbitrary code, so Libra copies the selected file into a private,
 read-only execution location and launches it with structured arguments inside
-the required repository sandbox. The hook may write ordinary files within the
-current worktree, but `.git`, `.libra`, `.codex`, and `.agents` are protected.
-Only `prepare-commit-msg` and `commit-msg` receive write access to the staged
-message file passed as `$1` (published atomically back to `.libra/COMMIT_EDITMSG`
-or `.libra/MERGE_MSG`). Writes outside the worktree and network
-access are denied. Runtime is limited to 15 minutes and captured output to 1
-MiB. If the required sandbox backend is unavailable, a customized hook fails
-closed rather than running unsandboxed.
+the required repository sandbox. On Unix and macOS, the sandbox restricts
+writes to the current worktree and denies network access; `.git`, `.libra`,
+`.codex`, and `.agents` are protected, and only `prepare-commit-msg` and
+`commit-msg` receive write access to the staged message file passed as `$1`
+(published atomically back to `.libra/COMMIT_EDITMSG` or `.libra/MERGE_MSG`).
+On Windows, the sandbox is a native restricted-token + kill-on-close JobObject
+backend: it strips administrative privileges, runs non-elevated with a clean
+environment, and tears down the process tree on exit or timeout, but it does
+not enforce kernel filesystem or network namespace isolation (AppContainer/WFP
+would be required), so hook code retains the filesystem and network reach of
+the restricted user token. Runtime is limited to 15 minutes and captured output
+to 1 MiB. If the required sandbox backend or its interpreter is unavailable, a
+customized hook fails closed rather than running unsandboxed.
 
 Hook processes do not inherit arbitrary caller environment variables. Libra
 clears the environment, then passes only present `PATH`, home/profile, locale,
@@ -37,11 +45,16 @@ the hook variables below and command-private temp variables. API tokens, cloud
 credentials, agent sockets, and other caller-specific variables are not
 forwarded to repository-controlled code.
 
-The current Windows restricted-token backend is not implemented. Libra skips
-its exact shipped no-op PowerShell template, so ordinary initialized
-repositories continue to work; a customized Windows repository hook fails
-closed until that backend is available. Use an escape valve below only after
-reviewing the policy impact.
+On Windows, `.ps1` hooks run through PowerShell (`-NoProfile -NonInteractive
+-ExecutionPolicy Bypass -File`), `.cmd` and `.bat` hooks through `cmd.exe
+/V:OFF /S /C`, `.exe` hooks directly, and shebang scripts through the resolved
+interpreter. Verbatim `\\?\` path prefixes are stripped before paths are handed to
+`powershell` or `cmd.exe`. Libra skips its exact shipped no-op PowerShell
+template; any customized Windows repository hook runs in the restricted-token +
+JobObject sandbox and fails closed if the interpreter or sandbox setup fails.
+Because this backend does not isolate the filesystem or network at the kernel
+level, only run trusted repository hooks on Windows. Use an escape valve below
+only after reviewing the policy impact.
 
 Each hook receives `LIBRA_HOOK_NAME`, `LIBRA_DIR` (the worktree-private
 metadata directory), `LIBRA_COMMON_DIR` (shared repository metadata),

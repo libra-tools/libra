@@ -1016,8 +1016,20 @@ fn normalize_path_lexically(path: &Path) -> PathBuf {
     normalized
 }
 
+fn is_filesystem_root_path(path: &Path) -> bool {
+    let mut has_root = false;
+    for component in path.components() {
+        match component {
+            Component::Prefix(_) => {}
+            Component::RootDir => has_root = true,
+            _ => return false,
+        }
+    }
+    has_root
+}
+
 fn dangerous_writable_root_reason(path: &Path) -> Option<&'static str> {
-    if path == Path::new("/") {
+    if is_filesystem_root_path(path) {
         return Some("it would make the whole host filesystem writable from the sandbox");
     }
     for sensitive_root in ["/proc", "/sys", "/dev"] {
@@ -1457,6 +1469,27 @@ mod tests {
             assert!(
                 policy
                     .validate_writable_roots_with_cwd(Path::new("/tmp/workspace"))
+                    .is_err(),
+                "{root} must not be accepted as a writable sandbox root",
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_drive_roots_are_rejected_as_writable_roots() {
+        for root in [r"C:\", r"\\?\C:\"] {
+            let policy = SandboxPolicy::WorkspaceWrite {
+                writable_roots: vec![PathBuf::from(root)],
+                network_access: NetworkAccess::Denied,
+                exclude_tmpdir_env_var: true,
+                exclude_slash_tmp: true,
+                allow_metadata_writes: false,
+            };
+
+            assert!(
+                policy
+                    .validate_writable_roots_with_cwd(Path::new(r"C:\workspace"))
                     .is_err(),
                 "{root} must not be accepted as a writable sandbox root",
             );

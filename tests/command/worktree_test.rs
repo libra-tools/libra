@@ -2256,10 +2256,8 @@ fn worktree_repair_index_paths_rewrites_legacy_windows_keys() {
     let index_path = root.join(".libra/index");
     let mut index = Index::load_with_hash_kind(HashKind::Sha1, &index_path).expect("load index");
     let mut entry = index
-        .get("alpha/beta/file.txt", 0)
-        .expect("canonical entry")
-        .clone();
-    index.remove("alpha/beta/file.txt", 0);
+        .remove("alpha/beta/file.txt", 0)
+        .expect("canonical entry");
     entry.name = r"alpha\beta\file.txt".to_string();
     entry.flags.name_length = entry.name.len() as u16;
     index.add(entry);

@@ -4391,18 +4391,23 @@ impl HistoryManager {
         let child_output = output
             .try_clone()
             .context("clone rejected-cleanup index helper output file")?;
-        let child = Command::new(&program)
+        let mut command = Command::new(&program);
+        command
             .arg(REJECTED_CLEANUP_INDEX_HELPER_ARG)
             .stdin(Stdio::piped())
             .stdout(Stdio::from(child_output))
-            .stderr(Stdio::null())
-            .spawn()
-            .with_context(|| {
-                format!(
-                    "start rejected-cleanup index helper '{}'",
-                    program.display()
-                )
-            })?;
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt as _;
+            command.creation_flags(crate::utils::windows_process::CREATE_NO_WINDOW);
+        }
+        let child = command.spawn().with_context(|| {
+            format!(
+                "start rejected-cleanup index helper '{}'",
+                program.display()
+            )
+        })?;
         let mut child = CleanupHelperChild::new(child, reaper);
         let mut stdin = child
             .child_mut()
@@ -9533,12 +9538,12 @@ mod tests {
         })
         .await;
         let error = result.expect_err("an embedded host must not spawn its current executable");
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         assert_eq!(
             error.to_string(),
             "checkpoint object-I/O helper is unavailable in this host"
         );
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         assert_eq!(
             error.to_string(),
             "checkpoint object-I/O helper is unavailable on this platform"
@@ -9973,6 +9978,7 @@ mod tests {
         assert!(format!("{error:#}").contains("without following symlinks"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn cleanup_index_snapshot_rejects_growth_after_held_descriptor_metadata() {
         let dir = tempdir().unwrap();
@@ -9990,6 +9996,41 @@ mod tests {
             })
             .expect_err("post-metadata growth must fail closed");
         assert!(format!("{error:#}").contains("grew beyond"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cleanup_index_snapshot_refuses_a_concurrent_writer_while_descriptor_is_held() {
+        use std::sync::{Arc, Mutex};
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("growing-index");
+        std::fs::write(&path, b"1234").unwrap();
+        let path_for_hook = path.clone();
+        let writer_error = Arc::new(Mutex::new(None));
+        let captured = Arc::clone(&writer_error);
+        let result = read_cleanup_regular_file_inner(
+            &path,
+            4,
+            4,
+            "test concurrent cleanup index writer",
+            move || match std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path_for_hook)
+            {
+                Ok(_) => panic!("Windows cleanup read descriptor must deny write access"),
+                Err(error) => {
+                    *captured.lock().unwrap() = error.raw_os_error();
+                }
+            },
+        )
+        .expect("a writer denied by the held descriptor cannot grow the file");
+        assert_eq!(result.as_deref(), Some(b"1234".as_slice()));
+        assert_eq!(
+            *writer_error.lock().unwrap(),
+            Some(32),
+            "Windows must reject the concurrent writer with ERROR_SHARING_VIOLATION"
+        );
     }
 
     #[test]

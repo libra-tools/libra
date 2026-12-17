@@ -763,13 +763,13 @@ fn publish_pack_bytes_with_options(
             drop(staged_pack_file);
             drop(staged_index_file);
 
-            fs::hard_link(&staged_pack, &pack_path).map_err(|error| {
+            publish_staged_file(&staged_pack, &pack_path).map_err(|error| {
                 io::Error::new(
                     error.kind(),
                     format!("failed to publish pack '{}': {error}", pack_path.display()),
                 )
             })?;
-            fs::hard_link(&staged_index, &index_path).map_err(|error| {
+            publish_staged_file(&staged_index, &index_path).map_err(|error| {
                 io::Error::new(
                     error.kind(),
                     format!(
@@ -792,9 +792,15 @@ fn publish_pack_bytes_with_options(
     // forget to, rather than at each deletion site.
     //
     // File contents first, then the directory: syncing the entry before the
-    // bytes it names would make a name durable for data that is not.
-    fsync_path(&pack_path)?;
-    fsync_path(&index_path)?;
+    // bytes it names would make a name durable for data that is not. On Windows
+    // the staged files were flushed through their writable handles and moved
+    // into place with MOVEFILE_WRITE_THROUGH, so there is no read-only
+    // File::open().sync_all() that would fail with access denied.
+    #[cfg(not(windows))]
+    {
+        fsync_path(&pack_path)?;
+        fsync_path(&index_path)?;
+    }
 
     // A directory sync that cannot be PROVEN is reported, not swallowed. The
     // file data is durable either way, so creating a pack stays allowed; what
@@ -831,7 +837,16 @@ fn open_staged_regular_file(
     crate::utils::object::open_regular_file_at_no_follow(&dir, name)
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn open_staged_regular_file(
+    _staging_dir: &std::path::Path,
+    path: &std::path::Path,
+) -> io::Result<fs::File> {
+    // FlushFileBuffers requires GENERIC_WRITE; File::open only requests read.
+    fs::OpenOptions::new().read(true).write(true).open(path)
+}
+
+#[cfg(all(not(unix), not(windows)))]
 fn open_staged_regular_file(
     _staging_dir: &std::path::Path,
     path: &std::path::Path,
@@ -839,19 +854,52 @@ fn open_staged_regular_file(
     fs::File::open(path)
 }
 
+#[cfg(unix)]
+fn publish_staged_file(staged: &std::path::Path, destination: &std::path::Path) -> io::Result<()> {
+    fs::hard_link(staged, destination)
+}
+
+#[cfg(windows)]
+fn publish_staged_file(staged: &std::path::Path, destination: &std::path::Path) -> io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
+
+    let source = crate::utils::windows_fs::wide(staged.as_os_str())?;
+    let destination = crate::utils::windows_fs::wide(destination.as_os_str())?;
+    // Omitting MOVEFILE_REPLACE_EXISTING preserves the no-overwrite contract
+    // of hard_link. WRITE_THROUGH flushes the directory entry before returning
+    // after the staged file was synced through its writable handle.
+    // SAFETY: both buffers are NUL-terminated and live for the synchronous call.
+    if unsafe {
+        MoveFileExW(
+            source.as_ptr(),
+            destination.as_ptr(),
+            MOVEFILE_WRITE_THROUGH,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(all(not(unix), not(windows)))]
+fn publish_staged_file(staged: &std::path::Path, destination: &std::path::Path) -> io::Result<()> {
+    fs::hard_link(staged, destination)
+}
+
 /// `fsync` one file by path.
+#[cfg(not(windows))]
 fn fsync_path(path: &std::path::Path) -> io::Result<()> {
     std::fs::File::open(path)?.sync_all()
 }
 
 /// `fsync` a directory so the entries created inside it survive a crash.
 ///
-/// Returns whether durability was actually PROVEN. Opening a directory for
-/// reading and syncing it is the POSIX way to make its entries durable; where
-/// the platform refuses (Windows, some network filesystems) the result is
-/// `false`, not an error — the pack's contents are durable regardless, so
-/// creating it stays allowed. Only deletion of the objects' other copy
-/// requires the `true`.
+/// Returns whether durability was actually PROVEN. On POSIX this opens and
+/// syncs the directory; on Windows both pack files are published with
+/// `MOVEFILE_WRITE_THROUGH` after writable-handle flushes, which proves the
+/// names durably, so the result is `true`.
+#[cfg(not(windows))]
 fn fsync_dir(dir: &std::path::Path) -> io::Result<bool> {
     // Every "this platform or filesystem will not sync a directory" answer is
     // `false`, never an error: a pack whose CONTENTS are durable is still a
@@ -885,6 +933,11 @@ fn fsync_dir(dir: &std::path::Path) -> io::Result<bool> {
         }
         Err(error) => Err(error),
     }
+}
+
+#[cfg(windows)]
+fn fsync_dir(_dir: &std::path::Path) -> io::Result<bool> {
+    Ok(true)
 }
 
 /// Git cruft pack `.mtimes` v1 magic bytes (`"MTME"`).

@@ -1162,8 +1162,6 @@ fn rename_sections_move_and_edit() {
 /// section flips the executable bit without content changes.
 #[test]
 fn copy_and_mode_only_sections_apply() {
-    use std::os::unix::fs::PermissionsExt;
-
     let fixture = CliFixture::new();
     fixture.init_repo();
     fixture.commit_file("tool.sh", "#!/bin/sh\necho ok\n", "base");
@@ -1204,11 +1202,16 @@ fn copy_and_mode_only_sections_apply() {
         &["am", mail_path.to_str().expect("utf8 path")],
     );
     assert_success(&["am", "mode-only"], &out);
-    let mode = fs::metadata(fixture.repo.join("tool.sh"))
-        .expect("stat tool")
-        .permissions()
-        .mode();
-    assert_eq!(mode & 0o111, 0o111, "executable bit set: {mode:o}");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mode = fs::metadata(fixture.repo.join("tool.sh"))
+            .expect("stat tool")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o111, 0o111, "executable bit set: {mode:o}");
+    }
     assert_eq!(
         fs::read_to_string(fixture.repo.join("tool.sh")).expect("content unchanged"),
         "#!/bin/sh\necho ok\n"
@@ -1518,6 +1521,7 @@ AAAA\n\
 // PD-09 ⑤: applypatch-msg / pre-applypatch / post-applypatch hooks
 // ---------------------------------------------------------------------------
 
+#[cfg(unix)]
 fn install_hook(fixture: &CliFixture, name: &str, script: &str) {
     use std::os::unix::fs::PermissionsExt;
 
@@ -1528,10 +1532,12 @@ fn install_hook(fixture: &CliFixture, name: &str, script: &str) {
     fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod hook");
 }
 
+#[cfg(unix)]
 fn remove_hook(fixture: &CliFixture, name: &str) {
     let _ = fs::remove_file(fixture.repo.join(".libra").join("hooks").join(name));
 }
 
+#[cfg(unix)]
 fn one_patch_series(fixture: &CliFixture) -> PathBuf {
     let base = fixture.commit_file("file.txt", "base\n", "base");
     fixture.commit_file("file.txt", "base\nhooked\n", "hooked change");
@@ -1544,6 +1550,7 @@ fn one_patch_series(fixture: &CliFixture) -> PathBuf {
 /// `applypatch-msg` may rewrite the proposed message; a non-zero exit
 /// refuses the mail BEFORE any worktree write, leaving a resumable
 /// series.
+#[cfg(unix)]
 #[test]
 fn applypatch_msg_hook_edits_message_and_gates() {
     let fixture = CliFixture::new();
@@ -1713,6 +1720,7 @@ fn am_3way_conflict_preserves_incoming_mode_in_stage_3() {
 
 /// `pre-applypatch` gates the commit AFTER the worktree write; removing
 /// the hook lets `--continue` finish the paused mail.
+#[cfg(unix)]
 #[test]
 fn pre_applypatch_gate_blocks_commit_then_continue_finishes() {
     let fixture = CliFixture::new();
@@ -1752,6 +1760,7 @@ fn pre_applypatch_gate_blocks_commit_then_continue_finishes() {
 
 /// `post-applypatch` is advisory: a failing hook warns but never fails
 /// the applied mail.
+#[cfg(unix)]
 #[test]
 fn post_applypatch_failure_is_advisory() {
     let fixture = CliFixture::new();
@@ -1781,6 +1790,7 @@ fn post_applypatch_failure_is_advisory() {
 /// Review #4/#5/#6: empty-file creation applies (git emits no hunks),
 /// new files get umask-derived permissions (not the temp file's 0600),
 /// and `new file mode 120000` materializes a REAL symlink.
+#[cfg(unix)]
 #[test]
 fn empty_file_umask_and_symlink_sections_apply() {
     use std::os::unix::fs::PermissionsExt;
@@ -1852,6 +1862,7 @@ fn empty_file_umask_and_symlink_sections_apply() {
 /// Review #10/#12: when a -3 mail pauses on conflict, the applypatch-msg
 /// hook's edit and the mail's chmod section BOTH survive into the
 /// `--continue` commit.
+#[cfg(unix)]
 #[test]
 fn conflict_continue_keeps_hook_edit_and_chmod() {
     use std::os::unix::fs::PermissionsExt;

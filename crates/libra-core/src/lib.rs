@@ -1,4 +1,3 @@
-#![cfg_attr(windows, feature(windows_by_handle))]
 #![allow(unknown_lints, clippy::large_unopt_stack_frames)]
 
 //! Core storage, repository metadata, object I/O, and shared utilities for Libra.

@@ -9046,6 +9046,22 @@ fn recovery_entry_is_hidden_and_content_free() {
             "{seam} must be compiled only into debug builds"
         );
     }
+    let windows_only = |attrs: &[syn::Attribute]| {
+        attrs.iter().any(|attr| {
+            attr.path().is_ident("cfg")
+                && matches!(&attr.meta, syn::Meta::List(list)
+                    if list.tokens.to_string().trim() == "windows")
+        })
+    };
+    assert!(
+        builder_source
+            .contains("#[cfg(windows)]\n    forward_windows_process_essentials(&mut command);"),
+        "Windows process-essential env forwarding must be compiled only on Windows"
+    );
+    assert!(
+        windows_only(&top_level_function(&worker_ast, "forward_windows_process_essentials").attrs),
+        "forward_windows_process_essentials must be compiled only on Windows"
+    );
 
     let cli_source =
         fs::read_to_string(repo_root().join("src/cli.rs")).expect("read CLI worker dispatch");

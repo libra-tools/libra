@@ -173,6 +173,14 @@ pub(super) fn decode_owned<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
     serde_json::from_slice(bytes).map_err(|_| NativeOriginError::Descriptor.into())
 }
 
+/// A persisted registry can retain a producer path recorded on another
+/// platform (for example a POSIX record read by a Windows checkout). Runtime
+/// binding still requires the exact measured canonical path; this check only
+/// rejects relative or malformed serialized spellings.
+fn is_absolute_registry_path(path: &str) -> bool {
+    Path::new(path).is_absolute() || path.starts_with('/')
+}
+
 pub(super) fn lower_hex(value: &str, bytes: usize) -> Result<Vec<u8>> {
     if value.len() != bytes * 2
         || !value
@@ -199,7 +207,7 @@ impl Registry {
             if record.issuer != hex::encode(Sha256::digest(&key))
                 || !seen.insert(&record.issuer)
                 || record.key_generation == 0
-                || !Path::new(&record.producer_path).is_absolute()
+                || !is_absolute_registry_path(&record.producer_path)
                 || record.producer_path.len() > 4096
                 || record.producer_path.chars().any(char::is_control)
             {
@@ -729,6 +737,28 @@ mod tests {
 
     use super::*;
 
+    fn synthetic_producer_path(name: &str) -> String {
+        #[cfg(windows)]
+        {
+            format!(r"C:\synthetic\producer\{name}")
+        }
+        #[cfg(not(windows))]
+        {
+            format!("/synthetic/producer/{name}")
+        }
+    }
+
+    fn synthetic_trusted_dir() -> String {
+        #[cfg(windows)]
+        {
+            r"C:\synthetic\producer".to_string()
+        }
+        #[cfg(not(windows))]
+        {
+            "/synthetic/producer".to_string()
+        }
+    }
+
     async fn storage(url: &str) -> DatabaseConnection {
         let conn = Database::connect(url).await.unwrap();
         conn.execute_unprepared("PRAGMA busy_timeout=2000")
@@ -753,9 +783,10 @@ mod tests {
         let policy = build
             .installation_policy(path, rendered.as_bytes())
             .unwrap();
+        let producer_path = synthetic_producer_path("opencode");
         attest::PreparedRegistration {
             exporter_trust: trust::TrustRecord {
-                path: "/synthetic/producer/opencode".into(),
+                path: producer_path.clone().into(),
                 sha256: "547c36eb928da163ef61d019bad669860d519f2da0b67737c9a3920e831c9196".into(),
                 device: 1,
                 inode: 1,
@@ -769,7 +800,7 @@ mod tests {
                 producer_version: codec::PRODUCER_VERSION.into(),
                 producer_binary_digest:
                     "547c36eb928da163ef61d019bad669860d519f2da0b67737c9a3920e831c9196".into(),
-                producer_path: "/synthetic/producer/opencode".into(),
+                producer_path: producer_path.clone(),
                 policy_digest: hex::encode(Sha256::digest(codec::policy_bytes(&policy).unwrap())),
                 policy_descriptor: policy,
                 state: IssuerState::Active,
@@ -790,7 +821,8 @@ mod tests {
         ConfigKv::set_with_conn(
             conn,
             trust::TRUSTED_DIRS_KEY,
-            r#"["/synthetic/producer"]"#,
+            &serde_json::to_string(&vec![synthetic_trusted_dir()])
+                .expect("serialize synthetic trusted directory"),
             false,
         )
         .await
@@ -816,7 +848,7 @@ mod tests {
         )
         .unwrap();
         let mut next = prepared();
-        next.exporter_trust.path = "/synthetic/producer/opencode-anthropic".into();
+        next.exporter_trust.path = synthetic_producer_path("opencode-anthropic").into();
         next.exporter_trust.sha256 = build.identity().binary_sha256.into();
         next.record.producer_path = next.exporter_trust.path.to_str().unwrap().into();
         next.record.producer_binary_digest = build.identity().binary_sha256.into();

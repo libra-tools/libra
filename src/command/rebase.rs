@@ -1461,7 +1461,9 @@ async fn run_rebase_edit_todo(output: &OutputConfig) -> CliResult<()> {
                 aux.save().map_err(CliError::from)?;
             }
             if state.stopped_sha.is_some() {
-                restore_current_head_tree(&state).map_err(CliError::from)?;
+                restore_current_head_tree(&state)
+                    .await
+                    .map_err(CliError::from)?;
             }
             state.todo.clear();
             state.todo_actions.clear();
@@ -1483,7 +1485,7 @@ async fn run_rebase_edit_todo(output: &OutputConfig) -> CliResult<()> {
     }
 }
 
-fn restore_current_head_tree(state: &RebaseState) -> Result<(), RebaseError> {
+async fn restore_current_head_tree(state: &RebaseState) -> Result<(), RebaseError> {
     let current_commit: Commit = libra_core::utils::i18n::load_commit_decoded(&state.current_head)
         .map_err(|error| RebaseError::CommitLoad {
             commit: state.current_head.to_string(),
@@ -1504,6 +1506,7 @@ fn restore_current_head_tree(state: &RebaseState) -> Result<(), RebaseError> {
     crate::utils::index_tx::publish(&index, &index_file)
         .map_err(|error| RebaseError::IndexSave(error.to_string()))?;
     reset_workdir_tracked_only(&current_index, &index)
+        .await
         .map_err(|error| RebaseError::WorkdirReset(error.to_string()))
 }
 
@@ -1514,6 +1517,9 @@ fn editor_error_to_cli(error: editor::EditorError) -> CliError {
         }
         editor::EditorError::ReadBuffer { .. } => {
             CliError::fatal(error.to_string()).with_stable_code(StableErrorCode::IoReadFailed)
+        }
+        editor::EditorError::Launch { .. } => {
+            CliError::fatal(error.to_string()).with_stable_code(StableErrorCode::IoWriteFailed)
         }
         editor::EditorError::Aborted { .. } => CliError::failure(error.to_string())
             .with_stable_code(StableErrorCode::RepoStateInvalid)
@@ -2253,7 +2259,7 @@ async fn run_interactive_reset(state: &mut RebaseState, label: &str) -> Result<(
     let previous_tip = state.current_head;
     state.current_head = target;
     update_detached_head_with_reflog(previous_tip, target, "reset", label.to_string()).await?;
-    restore_current_head_tree(state)?;
+    restore_current_head_tree(state).await?;
     state.save().await.map_err(RebaseError::StateSave)
 }
 
@@ -2350,7 +2356,7 @@ async fn run_interactive_merge(
         state.current_head = orig.id;
         state.done.push(orig.id);
         update_detached_head_with_reflog(previous_tip, orig.id, "merge", subject.clone()).await?;
-        restore_current_head_tree(state)?;
+        restore_current_head_tree(state).await?;
         state.save().await.map_err(RebaseError::StateSave)?;
         record_rebase_rewrite(orig.id, previous_tip, orig.id, false)?;
         consume_front_interactive_instruction()?;
@@ -2501,7 +2507,7 @@ async fn run_interactive_merge(
             let current_index = git_internal::internal::index::Index::load(&index_file)
                 .map_err(|error| RebaseError::IndexLoad(error.to_string()))?;
             if let Err(ReplayResult::Internal { kind, detail: err }) =
-                restore_replay_index_and_workdir(&current_index, &index_file, &merged_tree_id)
+                restore_replay_index_and_workdir(&current_index, &index_file, &merged_tree_id).await
             {
                 return Err(RebaseError::ReplayInternal {
                     commit: stopped_ref.to_string(),
@@ -2539,7 +2545,7 @@ async fn run_interactive_merge(
     let current_index = git_internal::internal::index::Index::load(&index_file)
         .map_err(|error| RebaseError::IndexLoad(error.to_string()))?;
     if let Err(ReplayResult::Internal { kind, detail }) =
-        restore_replay_index_and_workdir(&current_index, &index_file, &merged_tree_id)
+        restore_replay_index_and_workdir(&current_index, &index_file, &merged_tree_id).await
     {
         return Err(RebaseError::ReplayInternal {
             commit: stopped_ref.to_string(),
@@ -3107,7 +3113,9 @@ async fn claim_interactive_onto(
     let current_index = git_internal::internal::index::Index::load(&index_file)
         .map_err(|e| RebaseError::IndexLoad(e.to_string()))?;
     crate::utils::index_ext::preserve_skip_worktree_from(&current_index, &mut guard_index);
-    reset_workdir_tracked_only(&current_index, &guard_index).map_err(RebaseError::WorkdirReset)?;
+    reset_workdir_tracked_only(&current_index, &guard_index)
+        .await
+        .map_err(RebaseError::WorkdirReset)?;
     crate::utils::index_tx::publish(&guard_index, &index_file)
         .map_err(|e| RebaseError::IndexSave(e.to_string()))?;
     Ok(state)
@@ -4664,8 +4672,8 @@ async fn run_sandboxed_rebase_exec(
     command: &str,
 ) -> Result<crate::internal::ai::sandbox::SandboxExecOutput, String> {
     use crate::internal::ai::sandbox::{
-        NetworkAccess, SandboxEnforcement, SandboxPermissions, SandboxPolicy, SandboxRuntimeConfig,
-        ToolSandboxContext, run_shell_command,
+        CommandSpec, NetworkAccess, SandboxEnforcement, SandboxPermissions, SandboxPolicy,
+        SandboxRuntimeConfig, ToolSandboxContext, run_command_spec,
     };
 
     let cwd = util::request_working_dir();
@@ -4689,21 +4697,23 @@ async fn run_sandboxed_rebase_exec(
     };
     // Rebase --exec may invoke Libra again inside this operation. Its parent
     // still owns the operation boundary leases, so descendants inherit these
-    // markers and avoid waiting on leases held by their own parent.
-    let command = format!(
-        "export {}=1; export {}=1; {command}",
-        crate::internal::operation::middleware::REPOSITORY_REF_LEASE_HELD_ENV,
-        crate::internal::operation::middleware::OPERATION_SCOPE_LEASE_HELD_ENV,
-    );
-    run_shell_command(
-        &command,
-        &cwd,
+    // markers through the process environment rather than shell-specific syntax.
+    let mut spec = CommandSpec::shell(
+        command,
+        cwd,
         Some(15 * 60 * 1000),
-        1024 * 1024,
-        Some(sandbox),
-        Some(&runtime),
-    )
-    .await
+        SandboxPermissions::UseDefault,
+        None,
+    );
+    spec.env.insert(
+        crate::internal::operation::middleware::REPOSITORY_REF_LEASE_HELD_ENV.to_string(),
+        "1".to_string(),
+    );
+    spec.env.insert(
+        crate::internal::operation::middleware::OPERATION_SCOPE_LEASE_HELD_ENV.to_string(),
+        "1".to_string(),
+    );
+    run_command_spec(spec, 1024 * 1024, Some(sandbox), Some(&runtime), None, None).await
 }
 
 async fn run_pending_rebase_exec(state: &mut RebaseState) -> Result<(), RebaseError> {
@@ -5361,7 +5371,9 @@ async fn run_rebase_start(
 
         crate::utils::index_tx::publish(&index, &index_file)
             .map_err(|e| RebaseError::IndexSave(e.to_string()))?;
-        reset_workdir_tracked_only(&current_index, &index).map_err(RebaseError::WorkdirReset)?;
+        reset_workdir_tracked_only(&current_index, &index)
+            .await
+            .map_err(RebaseError::WorkdirReset)?;
         run_advisory_repo_hook(
             RepoHook::PostCheckout,
             &[
@@ -5549,7 +5561,9 @@ async fn run_rebase_start(
     let current_index = git_internal::internal::index::Index::load(&index_file)
         .map_err(|e| RebaseError::IndexLoad(e.to_string()))?;
     crate::utils::index_ext::preserve_skip_worktree_from(&current_index, &mut guard_index);
-    reset_workdir_tracked_only(&current_index, &guard_index).map_err(RebaseError::WorkdirReset)?;
+    reset_workdir_tracked_only(&current_index, &guard_index)
+        .await
+        .map_err(RebaseError::WorkdirReset)?;
     crate::utils::index_tx::publish(&guard_index, &index_file)
         .map_err(|e| RebaseError::IndexSave(e.to_string()))?;
     run_advisory_repo_hook(
@@ -5903,6 +5917,7 @@ async fn continue_replay(
                                 &index_file,
                                 &new_tree_id,
                             )
+                            .await
                         {
                             return Err(RebaseError::ReplayInternal {
                                 commit: commit_id.to_string(),
@@ -5946,6 +5961,7 @@ async fn continue_replay(
                     .map_err(|error| RebaseError::IndexLoad(error.to_string()))?;
                 if let Err(ReplayResult::Internal { kind, detail }) =
                     restore_replay_index_and_workdir(&current_index, &index_file, &new_tree_id)
+                        .await
                 {
                     return Err(RebaseError::ReplayInternal {
                         commit: commit_id.to_string(),
@@ -6162,6 +6178,7 @@ async fn finalize_rebase(
         .context("failed to rebuild index from final tree")?;
     crate::utils::index_ext::preserve_skip_worktree_from(&current_index, &mut index);
     reset_workdir_tracked_only(&current_index, &index)
+        .await
         .map_err(|error| anyhow::anyhow!(error))
         .context("failed to reset working directory after rebase")?;
     crate::utils::index_tx::publish(&index, &index_file)
@@ -7071,7 +7088,9 @@ async fn run_rebase_abort() -> Result<RebaseOutput, RebaseError> {
     let mut index = git_internal::internal::index::Index::new();
     rebuild_index_from_tree(&orig_tree, &mut index, "").map_err(RebaseError::IndexRebuild)?;
     crate::utils::index_ext::preserve_skip_worktree_from(&current_index, &mut index);
-    reset_workdir_tracked_only(&current_index, &index).map_err(RebaseError::WorkdirReset)?;
+    reset_workdir_tracked_only(&current_index, &index)
+        .await
+        .map_err(RebaseError::WorkdirReset)?;
     crate::utils::index_tx::publish(&index, &index_file)
         .map_err(|error| RebaseError::IndexSave(error.to_string()))?;
 
@@ -7383,7 +7402,7 @@ async fn run_rebase_skip(output: &OutputConfig) -> Result<RebaseOutput, RebaseEr
         state.stopped_sha = None;
         state.save().await.map_err(RebaseError::StateSave)?;
         consume_applied_interactive_instruction()?;
-        restore_current_head_tree(&state)?;
+        restore_current_head_tree(&state).await?;
         return finish_replay_or_drive(
             &mut state,
             &branch,
@@ -7407,7 +7426,7 @@ async fn run_rebase_skip(output: &OutputConfig) -> Result<RebaseOutput, RebaseEr
             aux.save()?;
             state.stopped_sha = None;
             state.save().await.map_err(RebaseError::StateSave)?;
-            restore_current_head_tree(&state)?;
+            restore_current_head_tree(&state).await?;
             return finish_replay_or_drive(
                 &mut state,
                 &branch,
@@ -7443,7 +7462,7 @@ async fn run_rebase_skip(output: &OutputConfig) -> Result<RebaseOutput, RebaseEr
         if rebase_aux_is_interactive() {
             consume_applied_interactive_instruction()?;
         }
-        restore_current_head_tree(&state)?;
+        restore_current_head_tree(&state).await?;
         return finish_replay_or_drive(
             &mut state,
             &branch,
@@ -7466,7 +7485,7 @@ async fn run_rebase_skip(output: &OutputConfig) -> Result<RebaseOutput, RebaseEr
         && state.stopped_sha.is_none()
     {
         clear_interactive_stop()?;
-        restore_current_head_tree(&state)?;
+        restore_current_head_tree(&state).await?;
         return finish_replay_or_drive(
             &mut state,
             &branch,
@@ -7527,6 +7546,7 @@ async fn run_rebase_skip(output: &OutputConfig) -> Result<RebaseOutput, RebaseEr
     crate::utils::index_tx::publish(&index, &index_file)
         .map_err(|e| RebaseError::IndexSave(e.to_string()))?;
     reset_workdir_tracked_only(&current_index, &index)
+        .await
         .map_err(|e| RebaseError::WorkdirReset(e.to_string()))?;
 
     finish_replay_or_drive(
@@ -7603,7 +7623,7 @@ fn write_workdir_file(workdir: &Path, path: &Path, content: &[u8]) -> Result<(),
         .map_err(|e| format!("failed to write {}: {}", file_path.display(), e))
 }
 
-fn write_rebase_workdir_entry(
+async fn write_rebase_workdir_entry(
     workdir: &Path,
     path: &Path,
     entry: merge::MergeTreeEntry,
@@ -7620,7 +7640,7 @@ fn write_rebase_workdir_entry(
             path.display()
         )
     })?;
-    write_workdir_blob(workdir, path, entry.mode, &blob.data)
+    write_workdir_blob(workdir, path, entry.mode, &blob.data).await
 }
 
 fn emit_rebase_conflict_diagnostics(
@@ -7684,7 +7704,7 @@ fn prepare_rebase_workdir_target(workdir: &Path, path: &Path) -> Result<PathBuf,
     Ok(file_path)
 }
 
-fn write_workdir_blob(
+async fn write_workdir_blob(
     workdir: &Path,
     path: &Path,
     mode: TreeItemMode,
@@ -7693,11 +7713,12 @@ fn write_workdir_blob(
     match mode {
         TreeItemMode::Blob | TreeItemMode::BlobExecutable => {
             let file_path = prepare_rebase_workdir_target(workdir, path)?;
-            crate::utils::worktree_blob::write_worktree_blob(
+            crate::utils::lfs_smudge::write_worktree_entry(
                 &file_path,
                 content,
                 mode == TreeItemMode::BlobExecutable,
             )
+            .await
             .map_err(|error| format!("failed to write {}: {error}", file_path.display()))
         }
         TreeItemMode::Link => write_workdir_symlink(workdir, path, content),
@@ -8373,8 +8394,8 @@ Once you are satisfied with your changes, run\n\
     }
 
     #[cfg(unix)]
-    #[test]
-    fn write_workdir_blob_replaces_existing_symlink() {
+    #[tokio::test]
+    async fn write_workdir_blob_replaces_existing_symlink() {
         let repo = tempdir().expect("temp repo");
         let target = repo.path().join("outside-target.txt");
         std::fs::write(&target, "outside\n").expect("write target");
@@ -8387,6 +8408,7 @@ Once you are satisfied with your changes, run\n\
             TreeItemMode::Blob,
             b"regular\n",
         )
+        .await
         .expect("write regular blob");
 
         assert!(
@@ -8832,6 +8854,7 @@ async fn replay_commit_with_unified_merge(
     {
         if let Err(error) =
             restore_replay_index_and_workdir(&current_index, &index_file, &commit_to_replay.tree_id)
+                .await
         {
             return error;
         }
@@ -8895,7 +8918,7 @@ async fn replay_commit_with_unified_merge(
     if empty_mode == RebaseEmptyMode::Drop && new_tree_id == our_commit.tree_id && !originally_empty
     {
         if let Err(error) =
-            restore_replay_index_and_workdir(&current_index, &index_file, &new_tree_id)
+            restore_replay_index_and_workdir(&current_index, &index_file, &new_tree_id).await
         {
             return error;
         }
@@ -8926,7 +8949,7 @@ async fn replay_commit_with_unified_merge(
             // `stopped_sha`, so `--continue` signs this step's patch without
             // losing changes and `--abort` cleanly restores the pre-rebase tree.
             if let Err(error) =
-                restore_replay_index_and_workdir(&current_index, &index_file, &new_tree_id)
+                restore_replay_index_and_workdir(&current_index, &index_file, &new_tree_id).await
             {
                 return error;
             }
@@ -8950,7 +8973,8 @@ async fn replay_commit_with_unified_merge(
         return ReplayResult::internal(ReplayErrorKind::CommitSave, error.to_string());
     }
 
-    if let Err(error) = restore_replay_index_and_workdir(&current_index, &index_file, &new_tree_id)
+    if let Err(error) =
+        restore_replay_index_and_workdir(&current_index, &index_file, &new_tree_id).await
     {
         return error;
     }
@@ -8958,7 +8982,7 @@ async fn replay_commit_with_unified_merge(
     ReplayResult::Success(new_commit.id)
 }
 
-fn restore_replay_index_and_workdir(
+async fn restore_replay_index_and_workdir(
     current_index: &git_internal::internal::index::Index,
     index_file: &std::path::Path,
     tree_id: &ObjectHash,
@@ -8986,7 +9010,7 @@ fn restore_replay_index_and_workdir(
             e.to_string(),
         ));
     }
-    if let Err(e) = reset_workdir_tracked_only(current_index, &index) {
+    if let Err(e) = reset_workdir_tracked_only(current_index, &index).await {
         return Err(ReplayResult::internal(
             ReplayErrorKind::WorkdirReset,
             e.to_string(),
@@ -9337,7 +9361,7 @@ pub(crate) async fn stopped_sha_for_scope(
 }
 
 /// Reset the working directory to match the new index state without overwriting untracked files.
-fn reset_workdir_tracked_only(
+async fn reset_workdir_tracked_only(
     current_index: &git_internal::internal::index::Index,
     new_index: &git_internal::internal::index::Index,
 ) -> Result<(), String> {
@@ -9413,7 +9437,8 @@ fn reset_workdir_tracked_only(
                     hash: entry.hash,
                     mode,
                 },
-            )?;
+            )
+            .await?;
         }
     }
 

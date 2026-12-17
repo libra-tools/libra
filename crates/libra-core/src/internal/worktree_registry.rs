@@ -982,7 +982,7 @@ pub fn write_state(state: &WorktreeState) -> WorktreeResult<()> {
 /// workspace/lease store (§C.8) MUST agree on what "the same directory" means,
 /// so there is exactly one implementation.
 pub fn canonicalize<P: AsRef<Path>>(path: P) -> io::Result<PathBuf> {
-    util::canonicalize_deepest_existing(path)
+    util::canonicalize_deepest_existing(path).map(util::normalize_canonical_path)
 }
 
 /// Ensure the registry designates EXACTLY ONE main entry. In the standard
@@ -1123,6 +1123,7 @@ pub fn resolve_worktree_id(target: &Path) -> Option<String> {
     }
     fs::canonicalize(target)
         .ok()
+        .map(util::normalize_canonical_path)
         .map(|c| util::worktree_instance_id(&c))
         .or_else(|| Some(util::worktree_instance_id(target)))
 }

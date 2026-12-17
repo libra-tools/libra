@@ -641,14 +641,14 @@ pub async fn run_read_worker() -> CliResult<()> {
             return Ok(());
         }
     };
-    // Alloc and status-pause fixtures only need the in-process executor. Opening
+    // Repository-independent fixtures only need the in-process executor. Opening
     // the repository database here races the parent server's pool and returns
     // EAGAIN. Schema checks stay on every other read tool.
     let skip_database = cfg!(debug_assertions)
         && std::env::var("LIBRA_TEST").ok().as_deref() == Some("1")
         && matches!(
             name.as_str(),
-            "libra_test_alloc" | "libra_test_sleep" | "libra_test_status"
+            "libra_test_alloc" | "libra_test_echo" | "libra_test_sleep" | "libra_test_status"
         );
     if !skip_database {
         let storage = crate::utils::util::try_get_storage_path(None)

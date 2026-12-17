@@ -2077,6 +2077,12 @@ struct StartCleanStatus {
     preexisting_untracked: Vec<String>,
 }
 
+fn matches_patch_path(expected: &HashSet<&str>, path: &std::path::Path) -> bool {
+    let rendered = path.to_string_lossy();
+    let key = crate::utils::index_path::normalize(&rendered);
+    expected.contains(key.as_ref())
+}
+
 async fn check_clean_start(
     patches: &[MailPatch],
     is_unborn: bool,
@@ -2096,7 +2102,7 @@ async fn check_clean_start(
         .modified
         .iter()
         .chain(&unstaged.deleted)
-        .any(|p| all_targets.contains(p.to_string_lossy().as_ref()));
+        .any(|p| matches_patch_path(&all_targets, p));
     if has_target_unstaged {
         return Err(CliError::conflict(
             "cannot start am with staged or tracked working-tree changes",
@@ -2194,7 +2200,7 @@ async fn ensure_applied_targets_staged(targets: &[String]) -> CliResult<()> {
     let has_target_unstaged = unstaged
         .polymerization()
         .iter()
-        .any(|path| expected.contains(path.to_string_lossy().as_ref()));
+        .any(|path| matches_patch_path(&expected, path));
     if has_target_unstaged {
         return Err(am_resolution_error(
             "the current am patch has changes that are not staged",
@@ -2211,7 +2217,7 @@ async fn ensure_applied_targets_staged(targets: &[String]) -> CliResult<()> {
     let unexpected = staged
         .polymerization()
         .into_iter()
-        .find(|path| !expected.contains(path.to_string_lossy().as_ref()));
+        .find(|path| !matches_patch_path(&expected, path));
     if let Some(path) = unexpected {
         return Err(am_resolution_error(&format!(
             "staged path '{}' is outside the current am patch",
@@ -2271,7 +2277,7 @@ async fn ensure_resolution_staged(targets: &[String]) -> CliResult<()> {
     let has_target_unstaged = unstaged
         .polymerization()
         .iter()
-        .any(|path| expected.contains(path.to_string_lossy().as_ref()));
+        .any(|path| matches_patch_path(&expected, path));
     if has_target_unstaged {
         return Err(am_resolution_error(
             "the current am patch has changes that are not staged",
@@ -2281,15 +2287,14 @@ async fn ensure_resolution_staged(targets: &[String]) -> CliResult<()> {
         .modified
         .iter()
         .chain(&unstaged.deleted)
-        .find(|path| !expected.contains(path.to_string_lossy().as_ref()))
+        .find(|path| !matches_patch_path(&expected, path))
         .cloned()
         .or_else(|| {
             unstaged
                 .renamed
                 .iter()
                 .find(|(old, new)| {
-                    !expected.contains(old.to_string_lossy().as_ref())
-                        || !expected.contains(new.to_string_lossy().as_ref())
+                    !matches_patch_path(&expected, old) || !matches_patch_path(&expected, new)
                 })
                 .map(|(_, new)| new.clone())
         });
@@ -2311,7 +2316,7 @@ async fn ensure_resolution_staged(targets: &[String]) -> CliResult<()> {
     let unexpected = staged
         .polymerization()
         .into_iter()
-        .find(|path| !expected.contains(path.to_string_lossy().as_ref()));
+        .find(|path| !matches_patch_path(&expected, path));
     if let Some(path) = unexpected {
         return Err(am_resolution_error(&format!(
             "staged path '{}' is outside the current am patch",
@@ -2349,7 +2354,7 @@ async fn recovery_state_is_pristine(targets: &[String]) -> CliResult<bool> {
     if unstaged
         .new
         .iter()
-        .any(|path| expected.contains(path.to_string_lossy().as_ref()))
+        .any(|path| matches_patch_path(&expected, path))
     {
         return Ok(false);
     }

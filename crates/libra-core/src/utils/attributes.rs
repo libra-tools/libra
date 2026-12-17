@@ -394,19 +394,17 @@ thread_local! {
 }
 
 fn is_absent_beneath_attribute_source(error: &io::Error) -> bool {
-    if matches!(
+    let absent = matches!(
         error.kind(),
         io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-    ) {
-        return true;
-    }
+    );
     #[cfg(unix)]
     {
-        error.raw_os_error() == Some(libc::ELOOP)
+        absent || error.raw_os_error() == Some(libc::ELOOP)
     }
     #[cfg(not(unix))]
     {
-        false
+        absent
     }
 }
 
@@ -1121,6 +1119,8 @@ pub(crate) fn try_all_attribute_states_beneath(
 pub struct ConversionAttributeContext {
     pub configured: Option<PathBuf>,
     pub info: Vec<PathBuf>,
+    #[serde(default)]
+    pub eol: crate::utils::worktree_conversion::EolConfig,
 }
 
 impl ConversionAttributeContext {
@@ -1160,6 +1160,7 @@ impl ConversionAttributeContext {
         Ok(Self {
             configured: global_attributes_path(workdir),
             info,
+            eol: crate::utils::worktree_conversion::current_eol_config(),
         })
     }
 }
@@ -1211,6 +1212,14 @@ pub(crate) fn attribute_states_beneath_with_context(
         }
         let cache = slot.as_mut().ok_or_else(|| io::Error::other("conversion attribute cache unavailable"))?;
         let mut states = BTreeMap::new();
+        let apply = |states: &mut BTreeMap<String, AttributeState>,
+                     assignment: &AttributeAssignment| {
+            if assignment.state == AttributeState::Unspecified {
+                states.remove(&assignment.name);
+            } else {
+                states.insert(assignment.name.clone(), assignment.state.clone());
+            }
+        };
         for source in sources {
             let rules = if let Ok(relative) = source.path.strip_prefix(workdir) {
                 strict_source_rules(root, relative, &source.base, cache, killable)
@@ -1232,10 +1241,11 @@ pub(crate) fn attribute_states_beneath_with_context(
             for rule in rules.iter() {
                 if !attribute_rule_matches_file(rule, &absolute) { continue; }
                 for assignment in &rule.assignments {
-                    if assignment.state == AttributeState::Unspecified {
-                        states.remove(&assignment.name);
-                    } else {
-                        states.insert(assignment.name.clone(), assignment.state.clone());
+                    apply(&mut states, assignment);
+                    if assignment.name == "binary" && assignment.state == AttributeState::Set {
+                        for macro_assignment in builtin_binary_macro() {
+                            apply(&mut states, &macro_assignment);
+                        }
                     }
                 }
             }
@@ -1254,7 +1264,8 @@ pub(crate) fn conversion_sources_fingerprint(
     context: &ConversionAttributeContext,
 ) -> io::Result<String> {
     let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
-    hash.update(format!("conversion-v2:{:?}", beneath_root_identity(workdir, root)?).as_bytes());
+    hash.update(format!("conversion-v3:{:?}", beneath_root_identity(workdir, root)?).as_bytes());
+    hash.update(context.eol.fingerprint().as_bytes());
     let mut sources = Vec::new();
     sources.extend(context.configured.iter().cloned());
     for directory in directories {
@@ -1838,6 +1849,10 @@ fn parse_attribute_file(path: &Path, base: &Path) -> Vec<AttributeRule> {
 }
 
 fn parse_attribute_contents(contents: &str, base: &Path) -> Vec<AttributeRule> {
+    // PowerShell 5.1 writes UTF-8 with a leading U+FEFF. Strip it once at the
+    // start of the file so the first pattern is not corrupted; embedded U+FEFF
+    // characters remain literal.
+    let contents = util::strip_utf8_bom_str(contents);
     let mut rules = Vec::new();
     for line in contents.lines() {
         if rules.len() >= MAX_ATTRIBUTE_RULES_PER_FILE {
@@ -1977,6 +1992,45 @@ mod tests {
                 .map(|cache| cache.probe_count)
                 .unwrap_or(0)
         })
+    }
+
+    #[test]
+    fn attribute_parser_strips_leading_utf8_bom_and_preserves_embedded_bom() -> io::Result<()> {
+        let root_dir = tempfile::tempdir()?;
+        let base = root_dir.path();
+        let mut bytes = vec![0xEF, 0xBB, 0xBF];
+        bytes.extend_from_slice(b"*.txt text eol=lf\n");
+        let attr_path = base.join(GIT_ATTRIBUTES_FILE);
+        fs::write(&attr_path, &bytes)?;
+
+        let file_rules = parse_attribute_file(&attr_path, base);
+        assert_eq!(file_rules.len(), 1);
+        assert!(attribute_rule_matches_file(
+            &file_rules[0],
+            &base.join("notes.txt")
+        ));
+
+        let rules = parse_attribute_contents("\u{feff}*.txt text eol=lf\n", base);
+        assert_eq!(rules.len(), 1);
+        assert!(attribute_rule_matches_file(
+            &rules[0],
+            &base.join("notes.txt")
+        ));
+        assert_eq!(rules[0].assignments.len(), 2);
+        assert_eq!(rules[0].assignments[0].name, "text");
+        assert_eq!(rules[0].assignments[0].state, AttributeState::Set);
+
+        let embedded = parse_attribute_contents("*.txt\u{feff} text\n", base);
+        assert_eq!(embedded.len(), 1);
+        assert!(!attribute_rule_matches_file(
+            &embedded[0],
+            &base.join("notes.txt")
+        ));
+        assert!(attribute_rule_matches_file(
+            &embedded[0],
+            &base.join("notes.txt\u{feff}")
+        ));
+        Ok(())
     }
 
     #[test]

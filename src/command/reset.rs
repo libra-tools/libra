@@ -1447,6 +1447,7 @@ pub(crate) async fn validate_core_bare_preflight(args: &ResetArgs) -> CliResult<
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 async fn get_request_scoped_config(key: &str) -> Result<Option<String>, String> {
     if let Some(entry) = crate::internal::config::current_cli_config_override_last(key) {
         return Ok(Some(entry.value));
@@ -2449,11 +2450,53 @@ fn worktree_entry_matches_beneath(
     rel_path: &Path,
     mode: TreeItemMode,
     expected: &[u8],
+    symlinks_enabled: bool,
 ) -> Result<bool, ResetError> {
     if blocking_worktree_ancestor_rel(workdir, rel_path)?.is_some() {
         return Ok(false);
     }
-    worktree_entry_matches(&workdir.join(rel_path), mode, expected)
+    worktree_entry_matches(&workdir.join(rel_path), mode, expected, symlinks_enabled)
+}
+
+/// Whether `path` is a regular file containing the exact raw LFS pointer text
+/// from `expected`. Hard reset uses this to re-run smudging even though a raw
+/// pointer also compares equal as a fallback content form for `--merge`/`--keep`.
+fn worktree_file_is_raw_lfs_pointer(path: &Path, expected: &[u8]) -> Result<bool, ResetError> {
+    if crate::utils::lfs::parse_pointer_data(expected).is_none() {
+        return Ok(false);
+    }
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Ok(false);
+        }
+        Err(error) => {
+            return Err(ResetError::WorktreeRead(format!(
+                "failed to inspect file {}: {}",
+                path.display(),
+                error
+            )));
+        }
+    };
+    if !metadata.file_type().is_file() {
+        return Ok(false);
+    }
+    let mut file = fs::File::open(path).map_err(|error| {
+        ResetError::WorktreeRead(format!("failed to read file {}: {}", path.display(), error))
+    })?;
+    let mut existing = Vec::new();
+    (&mut file)
+        .take((expected.len() as u64).saturating_add(1))
+        .read_to_end(&mut existing)
+        .map_err(|error| {
+            ResetError::WorktreeRead(format!("failed to read file {}: {}", path.display(), error))
+        })?;
+    Ok(existing == expected)
 }
 
 fn index_for_commit(commit_id: &ObjectHash) -> Result<Index, ResetError> {
@@ -2506,6 +2549,7 @@ fn index_mode_to_tree_mode(mode: u32) -> Result<TreeItemMode, ResetError> {
 fn worktree_matches_value(
     relative_path: &Path,
     value: Option<ResetIndexValue>,
+    symlinks_enabled: bool,
 ) -> Result<bool, ResetError> {
     if blocking_worktree_ancestor(relative_path)?.is_some() {
         return Ok(value.is_none());
@@ -2537,7 +2581,12 @@ fn worktree_matches_value(
     }
     let blob: git_internal::internal::object::blob::Blob = load_object(&value.hash)
         .map_err(|error| object_load_error("blob", value.hash.to_string(), error.to_string()))?;
-    worktree_entry_matches(&full_path, index_mode_to_tree_mode(value.mode)?, &blob.data)
+    worktree_entry_matches(
+        &full_path,
+        index_mode_to_tree_mode(value.mode)?,
+        &blob.data,
+        symlinks_enabled,
+    )
 }
 
 fn unmerged_paths(index: &Index) -> HashSet<PathBuf> {
@@ -2554,7 +2603,14 @@ fn build_guarded_reset_plan(
     head_index: &Index,
     target_index: Index,
 ) -> Result<GuardedResetPlan, ResetError> {
-    build_guarded_reset_plan_with_recurse(mode, current_index, head_index, target_index, false)
+    build_guarded_reset_plan_with_recurse(
+        mode,
+        current_index,
+        head_index,
+        target_index,
+        false,
+        crate::internal::config::default_core_symlinks(),
+    )
 }
 
 fn build_guarded_reset_plan_with_recurse(
@@ -2563,6 +2619,7 @@ fn build_guarded_reset_plan_with_recurse(
     head_index: &Index,
     target_index: Index,
     recurse_submodules: bool,
+    symlinks_enabled: bool,
 ) -> Result<GuardedResetPlan, ResetError> {
     let current = stage_zero_values(current_index)?;
     let head = stage_zero_values(head_index)?;
@@ -2642,7 +2699,7 @@ fn build_guarded_reset_plan_with_recurse(
             let blocker_current = current.get(blocker_path).copied();
             let tracked_blocker_is_safely_removed = blocker_current.is_some()
                 && !target.contains_key(blocker_path)
-                && worktree_matches_value(blocker_path, blocker_current)?;
+                && worktree_matches_value(blocker_path, blocker_current, symlinks_enabled)?;
             if !tracked_blocker_is_safely_removed {
                 return Err(ResetError::LocalChangesWouldBeOverwritten {
                     mode: mode.as_str(),
@@ -2650,7 +2707,8 @@ fn build_guarded_reset_plan_with_recurse(
                 });
             }
         }
-        let worktree_matches_index = worktree_matches_value(&path, current_value)?;
+        let worktree_matches_index =
+            worktree_matches_value(&path, current_value, symlinks_enabled)?;
         let target_changes_head = target_value != head_value;
         let should_update = match mode {
             ResetMode::Merge => {
@@ -2756,8 +2814,14 @@ fn capture_worktree_snapshot(
 fn remove_worktree_path(relative_path: &Path) -> Result<(), ResetError> {
     let full_path = util::request_working_dir().join(relative_path);
     match fs::symlink_metadata(&full_path) {
-        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => Ok(()),
-        Ok(_) => fs::remove_file(&full_path).map_err(|error| {
+        Ok(metadata)
+            if metadata.is_dir()
+                && !metadata.file_type().is_symlink()
+                && !crate::utils::worktree_blob::metadata_is_directory_reparse(&metadata) =>
+        {
+            Ok(())
+        }
+        Ok(_) => crate::utils::worktree_blob::remove_worktree_entry(&full_path).map_err(|error| {
             ResetError::WorktreeRestore(format!(
                 "failed to remove {}: {error}",
                 full_path.display()
@@ -2771,9 +2835,10 @@ fn remove_worktree_path(relative_path: &Path) -> Result<(), ResetError> {
     }
 }
 
-fn write_guarded_worktree_value(
+async fn write_guarded_worktree_value(
     relative_path: &Path,
     value: ResetIndexValue,
+    symlinks_enabled: bool,
 ) -> Result<(), ResetError> {
     if let Some(blocker) = blocking_worktree_ancestor(relative_path)? {
         return Err(ResetError::WorktreeRestore(format!(
@@ -2794,8 +2859,11 @@ fn write_guarded_worktree_value(
         })?;
     }
     match fs::symlink_metadata(&full_path) {
-        Ok(metadata) if metadata.file_type().is_symlink() => {
-            fs::remove_file(&full_path).map_err(|error| {
+        Ok(metadata)
+            if metadata.file_type().is_symlink()
+                || crate::utils::worktree_blob::metadata_is_directory_reparse(&metadata) =>
+        {
+            crate::utils::worktree_blob::remove_worktree_entry(&full_path).map_err(|error| {
                 ResetError::WorktreeRestore(format!(
                     "failed to replace symlink {}: {error}",
                     full_path.display()
@@ -2816,12 +2884,13 @@ fn write_guarded_worktree_value(
         }
     }
     let mode = index_mode_to_tree_mode(value.mode)?;
-    write_worktree_entry(&full_path, mode, &blob.data)
+    write_worktree_entry(&full_path, mode, &blob.data, symlinks_enabled).await
 }
 
-fn apply_guarded_worktree_updates_with_snapshot(
+async fn apply_guarded_worktree_updates_with_snapshot(
     updates: &[(PathBuf, Option<ResetIndexValue>)],
     snapshot: Option<&mut HardWorktreeSnapshot>,
+    symlinks_enabled: bool,
 ) -> Result<ResetStats, ResetError> {
     let mut deletions: Vec<_> = updates
         .iter()
@@ -2840,7 +2909,7 @@ fn apply_guarded_worktree_updates_with_snapshot(
         .collect();
     writes.sort_by_key(|(path, _)| path.components().count());
     for (path, value) in writes {
-        write_guarded_worktree_value(path, value)?;
+        write_guarded_worktree_value(path, value, symlinks_enabled).await?;
     }
     Ok(ResetStats {
         files_restored: updates.len(),
@@ -2930,7 +2999,10 @@ fn restore_index_snapshot(snapshot: &IndexSnapshot) -> Result<(), ResetError> {
 }
 
 #[cfg(test)]
-fn restore_worktree_snapshots(snapshots: &[WorktreePathSnapshot]) -> Result<(), ResetError> {
+async fn restore_worktree_snapshots(
+    snapshots: &[WorktreePathSnapshot],
+    symlinks_enabled: bool,
+) -> Result<(), ResetError> {
     let mut ordered: Vec<_> = snapshots.iter().collect();
     ordered.sort_by_key(|snapshot| std::cmp::Reverse(snapshot.path.components().count()));
     for snapshot in &ordered {
@@ -3005,7 +3077,7 @@ fn restore_worktree_snapshots(snapshots: &[WorktreePathSnapshot]) -> Result<(), 
                         object_load_error("blob", value.hash.to_string(), error.to_string())
                     })?;
                 let mode = index_mode_to_tree_mode(value.mode)?;
-                write_worktree_entry(&full_path, mode, &blob.data)?;
+                write_worktree_entry(&full_path, mode, &blob.data, symlinks_enabled).await?;
             }
         }
     }
@@ -3121,12 +3193,16 @@ where
     let current_index = load_existing_index_or_empty(&path::index())?;
     let head_index = index_for_commit(&old_oid)?;
     let target_index = index_for_commit(&target_commit_id)?;
+    let symlinks_enabled = crate::internal::config::core_symlinks()
+        .await
+        .map_err(ResetError::Config)?;
     let mut plan = build_guarded_reset_plan_with_recurse(
         ResetMode::Merge,
         &current_index,
         &head_index,
         target_index,
         recurse_submodules,
+        symlinks_enabled,
     )?;
     let index_snapshot = capture_index_snapshot()?;
     let index_file_mtime = index_file_mtime_nofollow(&path::index());
@@ -3139,11 +3215,13 @@ where
     preflight_git_index_lock(&index_path)?;
 
     let mut index_written = false;
-    let apply_result = (|| {
+    let apply_result = async {
         let stats = apply_guarded_worktree_updates_with_snapshot(
             &plan.worktree_updates,
             Some(&mut worktree_snapshot),
-        )?;
+            symlinks_enabled,
+        )
+        .await?;
         refresh_reset_index_stat(
             &mut plan.target_index,
             &util::working_dir(),
@@ -3154,7 +3232,8 @@ where
         post_worktree_check()?;
         publish_index_tracking_replace(&plan.target_index, &index_path, &mut index_written)?;
         Ok(stats)
-    })();
+    }
+    .await;
     let stats = match apply_result {
         Ok(stats) => stats,
         Err(error) => {
@@ -3224,12 +3303,16 @@ where
     let current_index = load_existing_index_or_empty(&path::index())?;
     let head_index = index_for_commit(&old_oid)?;
     let target_index = index_for_commit(&target_commit_id)?;
+    let symlinks_enabled = crate::internal::config::core_symlinks()
+        .await
+        .map_err(ResetError::Config)?;
     let mut plan = build_guarded_reset_plan_with_recurse(
         ResetMode::Keep,
         &current_index,
         &head_index,
         target_index,
         recurse_submodules,
+        symlinks_enabled,
     )?;
     let index_snapshot = capture_index_snapshot()?;
     let index_file_mtime = index_file_mtime_nofollow(&path::index());
@@ -3242,11 +3325,13 @@ where
     preflight_git_index_lock(&index_path)?;
 
     let mut index_written = false;
-    let apply_result = (|| {
+    let apply_result = async {
         let stats = apply_guarded_worktree_updates_with_snapshot(
             &plan.worktree_updates,
             Some(&mut worktree_snapshot),
-        )?;
+            symlinks_enabled,
+        )
+        .await?;
         refresh_reset_index_stat(
             &mut plan.target_index,
             &util::working_dir(),
@@ -3256,7 +3341,8 @@ where
         post_worktree_check()?;
         publish_index_tracking_replace(&plan.target_index, &index_path, &mut index_written)?;
         Ok(stats)
-    })();
+    }
+    .await;
     let stats = match apply_result {
         Ok(stats) => stats,
         Err(error) => {
@@ -3888,12 +3974,14 @@ impl HardWorktreeSnapshot {
             let full_path = workdir.join(&entry.path);
             match fs::symlink_metadata(&full_path) {
                 Ok(metadata) if !metadata.is_dir() || metadata.file_type().is_symlink() => {
-                    fs::remove_file(&full_path).map_err(|error| {
-                        ResetError::WorktreeRestore(format!(
-                            "failed to clear {} during rollback: {error}",
-                            entry.path.display()
-                        ))
-                    })?;
+                    crate::utils::worktree_blob::remove_worktree_entry(&full_path).map_err(
+                        |error| {
+                            ResetError::WorktreeRestore(format!(
+                                "failed to clear {} during rollback: {error}",
+                                entry.path.display()
+                            ))
+                        },
+                    )?;
                 }
                 Ok(_) => {}
                 Err(error)
@@ -6016,12 +6104,21 @@ fn preflight_submodules_for_reset<'a>(
                                     index_for_commit(&sub_target_oid).map_err(|err| {
                                         map_submodule_inner_error(&display_rel_inner, err)
                                     })?;
+                                let symlinks_enabled = crate::internal::config::core_symlinks()
+                                    .await
+                                    .map_err(|err| {
+                                        map_submodule_inner_error(
+                                            &display_rel_inner,
+                                            ResetError::Config(err),
+                                        )
+                                    })?;
                                 let _ = build_guarded_reset_plan_with_recurse(
                                     mode,
                                     &current_index,
                                     &head_index,
                                     target_index,
                                     true,
+                                    symlinks_enabled,
                                 )
                                 .map_err(|err| map_submodule_inner_error(&display_rel_inner, err))?;
                             }
@@ -6213,12 +6310,16 @@ async fn apply_active_submodule_reset(
             };
             let target_index = index_for_commit(&sub_target_oid)
                 .map_err(|err| map_submodule_inner_error(display_rel, err))?;
+            let symlinks_enabled = crate::internal::config::core_symlinks()
+                .await
+                .map_err(|err| map_submodule_inner_error(display_rel, ResetError::Config(err)))?;
             let mut plan = build_guarded_reset_plan_with_recurse(
                 mode,
                 &current_index,
                 &head_index,
                 target_index,
                 true,
+                symlinks_enabled,
             )
             .map_err(|err| map_submodule_inner_error(display_rel, err))?;
             let index_snapshot = pinned
@@ -6236,12 +6337,14 @@ async fn apply_active_submodule_reset(
                 .map_err(|err| map_submodule_inner_error(display_rel, err))?;
 
             let mut index_written = false;
-            let apply_res: Result<ResetStats, ResetError> = (|| {
+            let apply_res: Result<ResetStats, ResetError> = async {
                 pinned.verify_pinned_libra_unchanged(display_rel)?;
                 let stats = apply_guarded_worktree_updates_with_snapshot(
                     &plan.worktree_updates,
                     Some(&mut worktree_snapshot),
-                )?;
+                    symlinks_enabled,
+                )
+                .await?;
                 refresh_reset_index_stat(
                     &mut plan.target_index,
                     &util::request_working_dir(),
@@ -6255,7 +6358,8 @@ async fn apply_active_submodule_reset(
                     &mut index_written,
                 )?;
                 Ok(stats)
-            })();
+            }
+            .await;
             let stats = match apply_res {
                 Ok(stats) => stats,
                 Err(error) => {
@@ -6940,12 +7044,13 @@ fn map_recovery_err(err: crate::internal::worktree_io::recovery::ResetRecoveryEr
     }
 }
 
-fn install_target_entry_noreplace(
+async fn install_target_entry_noreplace(
     workdir: &Path,
     full_path: &Path,
     rel_path: &Path,
     blob_oid: &ObjectHash,
     target_mode: u32,
+    symlinks_enabled: bool,
     created_parent_dirs: &mut Vec<String>,
 ) -> Result<(), ResetError> {
     use crate::internal::worktree_io::recovery;
@@ -7000,7 +7105,7 @@ fn install_target_entry_noreplace(
         let mut discarded = Vec::new();
         remove_empty_dir_tree_recording_nofollow(workdir, rel_path, &mut discarded)?;
     }
-    if target_mode == 0o120000 {
+    if target_mode == 0o120000 && symlinks_enabled {
         #[cfg(unix)]
         {
             use std::{
@@ -7032,12 +7137,43 @@ fn install_target_entry_noreplace(
             )));
         }
     }
+    let executable = target_mode == 0o100755;
+    if target_mode != 0o120000 && crate::utils::lfs::parse_pointer_data(&blob.data).is_some() {
+        let parent = full_path.parent().ok_or_else(|| {
+            ResetError::WorktreeRestore(format!(
+                "target path '{}' has no parent directory",
+                full_path.display()
+            ))
+        })?;
+        let staged = tempfile::Builder::new()
+            .prefix(".libra-reset-lfs-")
+            .tempfile_in(parent)
+            .map_err(|error| {
+                ResetError::WorktreeRestore(format!(
+                    "failed to create staged LFS worktree entry for {}: {error}",
+                    rel_path.display()
+                ))
+            })?
+            .into_temp_path();
+        crate::utils::lfs_smudge::write_worktree_entry(staged.as_ref(), &blob.data, executable)
+            .await
+            .map_err(ResetError::WorktreeRestore)?;
+        recovery::copy_file_noreplace_fsync(staged.as_ref(), full_path).map_err(|error| {
+            if error.kind() == io::ErrorKind::Unsupported {
+                ResetError::UnsupportedAtomicNoReplace(error.to_string())
+            } else {
+                ResetError::WorktreeRestore(format!(
+                    "failed to install {}: {error}",
+                    rel_path.display()
+                ))
+            }
+        })?;
+        return Ok(());
+    }
     recovery::install_bytes_noreplace_fsync(
         full_path,
         &blob.data,
-        recovery::InstallFileMode::Umask {
-            executable: target_mode == 0o100755,
-        },
+        recovery::InstallFileMode::Umask { executable },
     )
     .map_err(|err| {
         if err.kind() == io::ErrorKind::Unsupported {
@@ -7094,7 +7230,7 @@ fn restore_resource_from_backup(
                 })?;
             }
             Ok(_) => {
-                fs::remove_file(&full_path).map_err(|e| {
+                crate::utils::worktree_blob::remove_worktree_entry(&full_path).map_err(|e| {
                     ResetError::WorktreeRestore(format!(
                         "remove installed file {} during rollback: {e}",
                         res.path
@@ -7715,6 +7851,9 @@ async fn perform_hard_reset_durable(
             target_map.insert(rel, (oid, mode));
         }
     }
+    let symlinks_enabled = crate::internal::config::core_symlinks()
+        .await
+        .map_err(ResetError::Config)?;
 
     let previously_tracked = tracked_paths_for_hard_reset(&old_oid)?;
     let unmerged_set = unmerged_paths(&load_existing_index_or_empty(&path::index())?);
@@ -7749,8 +7888,12 @@ async fn perform_hard_reset_durable(
         }
         let blob: git_internal::internal::object::blob::Blob = load_object(oid)
             .map_err(|e| object_load_error("blob", oid.to_string(), e.to_string()))?;
-        let matches = worktree_entry_matches_beneath(&workdir, rel, *mode, &blob.data)?;
-        if !matches || unmerged_set.contains(rel) {
+        let matches =
+            worktree_entry_matches_beneath(&workdir, rel, *mode, &blob.data, symlinks_enabled)?;
+        let raw_pointer = matches
+            && *mode != TreeItemMode::Link
+            && worktree_file_is_raw_lfs_pointer(&workdir.join(rel), &blob.data)?;
+        if !matches || raw_pointer || unmerged_set.contains(rel) {
             candidate_paths.insert(rel.clone());
         }
     }
@@ -8046,12 +8189,14 @@ async fn perform_hard_reset_durable(
                     }
                 }
                 Some(_) => {
-                    fs::remove_file(&full_path).map_err(|e| {
-                        ResetError::WorktreeRestore(format!(
-                            "remove {} after backup: {e}",
-                            rel_path.display()
-                        ))
-                    })?;
+                    crate::utils::worktree_blob::remove_worktree_entry(&full_path).map_err(
+                        |e| {
+                            ResetError::WorktreeRestore(format!(
+                                "remove {} after backup: {e}",
+                                rel_path.display()
+                            ))
+                        },
+                    )?;
                     if let Some(parent) = full_path.parent() {
                         let _ = recovery::fsync_dir(parent);
                     }
@@ -8108,8 +8253,11 @@ async fn perform_hard_reset_durable(
             &rel_path,
             &blob_oid,
             target_mode,
+            symlinks_enabled,
             &mut manifest.resources[idx].created_parent_dirs,
-        ) {
+        )
+        .await
+        {
             let _ = rollback_hard_reset_from_manifest(&workdir, &gitdir, &mut manifest);
             return Err(err);
         }
@@ -8549,6 +8697,7 @@ pub async fn recover_reset_hard_operation(
         let workdir = &scope_clone.worktree_root;
         let gitdir = &scope_clone.gitdir;
         let bdir = recovery::backups_dir(gitdir, &op_uuid_owned);
+        let symlinks_enabled = crate::internal::config::core_symlinks().await?;
 
         let count_backups = || -> usize {
             fs::read_dir(&bdir)
@@ -8665,8 +8814,10 @@ pub async fn recover_reset_hard_operation(
                             rel_path,
                             &blob_oid,
                             res.target_mode.unwrap_or(0o100644),
+                            symlinks_enabled,
                             &mut res.created_parent_dirs,
                         )
+                        .await
                         .map_err(CliError::from)?;
                         res.installed_identity =
                             recovery::capture_physical_identity(workdir, rel_path).map_err(|e| {
@@ -8804,6 +8955,9 @@ async fn reset_working_directory_to_commit(
         .map_err(|e| object_load_error("tree", commit.tree_id.to_string(), e.to_string()))?;
 
     let workdir = util::request_working_dir();
+    let symlinks_enabled = crate::internal::config::core_symlinks()
+        .await
+        .map_err(ResetError::Config)?;
     // `get_plain_items` omits `160000` gitlinks, so the target set must be
     // taken with modes: otherwise a submodule the target tree still declares
     // would look "removed" and the loop below would try to `remove_file` the
@@ -8861,13 +9015,15 @@ async fn reset_working_directory_to_commit(
             let full_path = workdir.join(file_path);
             match fs::symlink_metadata(&full_path) {
                 Ok(_) => {
-                    fs::remove_file(&full_path).map_err(|e| {
-                        ResetError::WorktreeRestore(format!(
-                            "failed to remove file {}: {}",
-                            file_path.display(),
-                            e
-                        ))
-                    })?;
+                    crate::utils::worktree_blob::remove_worktree_entry(&full_path).map_err(
+                        |e| {
+                            ResetError::WorktreeRestore(format!(
+                                "failed to remove file {}: {}",
+                                file_path.display(),
+                                e
+                            ))
+                        },
+                    )?;
                     files_restored += 1;
                 }
                 Err(e)
@@ -8899,7 +9055,9 @@ async fn reset_working_directory_to_commit(
         &workdir,
         "",
         sparse_rules.as_ref(),
-    )?;
+        symlinks_enabled,
+    )
+    .await?;
 
     Ok(ResetStats {
         files_restored,
@@ -9335,29 +9493,38 @@ fn tree_item_mode_to_index_mode(mode: TreeItemMode) -> Result<u32, ResetError> {
 
 /// Restore the working directory from a tree structure.
 /// Recursively creates directories and writes files from the tree's blob objects.
-pub(crate) fn restore_working_directory_from_tree(
+pub(crate) async fn restore_working_directory_from_tree(
     tree: &Tree,
     workdir: &Path,
     prefix: &str,
 ) -> Result<(), String> {
     restore_working_directory_from_tree_counted_typed(tree, workdir, prefix)
+        .await
         .map(|_| ())
         .map_err(|e| e.to_string())
 }
 
-fn restore_working_directory_from_tree_counted_typed(
+async fn restore_working_directory_from_tree_counted_typed(
     tree: &Tree,
     workdir: &Path,
     prefix: &str,
 ) -> Result<usize, ResetError> {
-    restore_working_directory_from_tree_counted_typed_with_sparse(tree, workdir, prefix, None)
+    restore_working_directory_from_tree_counted_typed_with_sparse(
+        tree,
+        workdir,
+        prefix,
+        None,
+        crate::internal::config::default_core_symlinks(),
+    )
+    .await
 }
 
-fn restore_working_directory_from_tree_counted_typed_with_sparse(
+async fn restore_working_directory_from_tree_counted_typed_with_sparse(
     tree: &Tree,
     workdir: &Path,
     prefix: &str,
     sparse_rules: Option<&crate::internal::sparse_checkout::SparseCheckoutRules>,
+    symlinks_enabled: bool,
 ) -> Result<usize, ResetError> {
     let mut files_restored = 0;
     for item in &tree.tree_items {
@@ -9377,13 +9544,15 @@ fn restore_working_directory_from_tree_counted_typed_with_sparse(
                     if let Ok(meta) = fs::symlink_metadata(&file_path)
                         && (meta.file_type().is_symlink() || !meta.is_dir())
                     {
-                        fs::remove_file(&file_path).map_err(|e| {
-                            ResetError::WorktreeRestore(format!(
-                                "failed to replace non-directory {} with directory: {}",
-                                file_path.display(),
-                                e
-                            ))
-                        })?;
+                        crate::utils::worktree_blob::remove_worktree_entry(&file_path).map_err(
+                            |e| {
+                                ResetError::WorktreeRestore(format!(
+                                    "failed to replace non-directory {} with directory: {}",
+                                    file_path.display(),
+                                    e
+                                ))
+                            },
+                        )?;
                     }
                     fs::create_dir_all(&file_path).map_err(|e| {
                         ResetError::WorktreeRestore(format!(
@@ -9393,12 +9562,16 @@ fn restore_working_directory_from_tree_counted_typed_with_sparse(
                         ))
                     })?;
                 }
-                files_restored += restore_working_directory_from_tree_counted_typed_with_sparse(
-                    &subtree,
-                    workdir,
-                    &full_path,
-                    sparse_rules,
-                )?;
+                files_restored += Box::pin(
+                    restore_working_directory_from_tree_counted_typed_with_sparse(
+                        &subtree,
+                        workdir,
+                        &full_path,
+                        sparse_rules,
+                        symlinks_enabled,
+                    ),
+                )
+                .await?;
             }
             TreeItemMode::Commit => {}
             _ => {
@@ -9411,13 +9584,15 @@ fn restore_working_directory_from_tree_counted_typed_with_sparse(
                 let rel_item = Path::new(&full_path);
                 if let Some(blocker) = blocking_worktree_ancestor_rel(workdir, rel_item)? {
                     let blocker_abs = workdir.join(&blocker);
-                    fs::remove_file(&blocker_abs).map_err(|e| {
-                        ResetError::WorktreeRestore(format!(
-                            "failed to replace non-directory {} with directory: {}",
-                            blocker_abs.display(),
-                            e
-                        ))
-                    })?;
+                    crate::utils::worktree_blob::remove_worktree_entry(&blocker_abs).map_err(
+                        |e| {
+                            ResetError::WorktreeRestore(format!(
+                                "failed to replace non-directory {} with directory: {}",
+                                blocker_abs.display(),
+                                e
+                            ))
+                        },
+                    )?;
                 }
 
                 // Create parent directory if needed
@@ -9431,11 +9606,18 @@ fn restore_working_directory_from_tree_counted_typed_with_sparse(
                     })?;
                 }
 
-                let needs_write =
-                    !worktree_entry_matches_beneath(workdir, rel_item, item.mode, &blob.data)?;
+                let needs_write = !worktree_entry_matches_beneath(
+                    workdir,
+                    rel_item,
+                    item.mode,
+                    &blob.data,
+                    symlinks_enabled,
+                )? || (item.mode != TreeItemMode::Link
+                    && worktree_file_is_raw_lfs_pointer(&file_path, &blob.data)?);
 
                 if needs_write {
-                    write_worktree_entry(&file_path, item.mode, &blob.data)?;
+                    write_worktree_entry(&file_path, item.mode, &blob.data, symlinks_enabled)
+                        .await?;
                     files_restored += 1;
                 }
             }
@@ -9448,6 +9630,7 @@ fn worktree_entry_matches(
     path: &Path,
     mode: TreeItemMode,
     expected: &[u8],
+    symlinks_enabled: bool,
 ) -> Result<bool, ResetError> {
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
@@ -9469,7 +9652,7 @@ fn worktree_entry_matches(
     };
 
     if metadata.file_type().is_symlink() {
-        if mode != TreeItemMode::Link {
+        if mode != TreeItemMode::Link || !symlinks_enabled {
             return Ok(false);
         }
         let target = fs::read_link(path).map_err(|error| {
@@ -9483,14 +9666,14 @@ fn worktree_entry_matches(
     }
 
     if mode == TreeItemMode::Link {
+        if symlinks_enabled || metadata.is_dir() || !metadata.is_file() {
+            return Ok(false);
+        }
+        // `core.symlinks=false`: a regular file containing the target bytes is
+        // the expected worktree representation of a `120000` entry.
+    } else if metadata.is_dir() {
         return Ok(false);
-    }
-
-    if metadata.is_dir() {
-        return Ok(false);
-    }
-
-    if !metadata.is_file() {
+    } else if !metadata.is_file() {
         return Err(ResetError::WorktreeRead(format!(
             "refusing to read non-regular file {}",
             path.display()
@@ -9534,7 +9717,8 @@ fn worktree_entry_matches(
         }
     }
 
-    if crate::utils::lfs::is_lfs_tracked(path)
+    if mode != TreeItemMode::Link
+        && crate::utils::lfs::is_lfs_tracked(path)
         && crate::utils::lfs::parse_pointer_data(expected).is_some()
     {
         let (pointer, _) =
@@ -9564,25 +9748,103 @@ fn worktree_entry_matches(
     Ok(existing == expected)
 }
 
-fn write_worktree_entry(path: &Path, mode: TreeItemMode, content: &[u8]) -> Result<(), ResetError> {
+fn remove_existing_directory_for_regular_link_write(path: &Path) -> Result<(), ResetError> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(ResetError::WorktreeRead(format!(
+                "failed to inspect file {}: {}",
+                path.display(),
+                error
+            )));
+        }
+    };
+    let directory_reparse = crate::utils::worktree_blob::metadata_is_directory_reparse(&metadata);
+    if metadata.is_dir() && !metadata.file_type().is_symlink() && !directory_reparse {
+        let workdir = util::request_working_dir();
+        if let Ok(relative) = path.strip_prefix(&workdir) {
+            return remove_non_submodule_dir_nofollow(&workdir, relative);
+        }
+        return fs::remove_dir(path).map_err(|error| {
+            ResetError::WorktreeRestore(format!(
+                "failed to replace directory {}: {}",
+                path.display(),
+                error
+            ))
+        });
+    }
+    if directory_reparse {
+        crate::utils::worktree_blob::remove_worktree_entry(path).map_err(|error| {
+            ResetError::WorktreeRestore(format!(
+                "failed to remove directory reparse point {}: {}",
+                path.display(),
+                error
+            ))
+        })?;
+    }
+    Ok(())
+}
+
+async fn write_worktree_entry(
+    path: &Path,
+    mode: TreeItemMode,
+    content: &[u8],
+    symlinks_enabled: bool,
+) -> Result<(), ResetError> {
     if mode == TreeItemMode::Link {
-        return write_worktree_symlink(path, content);
+        if symlinks_enabled {
+            return write_worktree_symlink(path, content);
+        }
+        remove_existing_directory_for_regular_link_write(path)?;
+        return crate::utils::worktree_blob::write_worktree_blob(path, content, false).map_err(
+            |error| {
+                ResetError::WorktreeRestore(format!(
+                    "failed to write link target file {}: {}",
+                    path.display(),
+                    error
+                ))
+            },
+        );
     }
 
-    // Replace atomically with the entry-mode permissions (ADR-FM-02/03); the
-    // rename also replaces a symlink sitting at the path.
-    crate::utils::worktree_blob::write_worktree_blob(
-        path,
-        content,
-        mode == TreeItemMode::BlobExecutable,
-    )
-    .map_err(|error| {
-        ResetError::WorktreeRestore(format!(
-            "failed to write file {}: {}",
-            path.display(),
-            error
-        ))
-    })
+    // Windows cannot atomically rename a regular file over a directory
+    // symlink or junction; unlink only the reparse point first.
+    if fs::symlink_metadata(path)
+        .is_ok_and(|metadata| crate::utils::worktree_blob::metadata_is_directory_reparse(&metadata))
+    {
+        crate::utils::worktree_blob::remove_worktree_entry(path).map_err(|error| {
+            ResetError::WorktreeRestore(format!(
+                "failed to replace directory reparse point {}: {}",
+                path.display(),
+                error
+            ))
+        })?;
+    }
+
+    let executable = mode == TreeItemMode::BlobExecutable;
+    if crate::utils::lfs::parse_pointer_data(content).is_none() {
+        // Replace atomically with the entry-mode permissions (ADR-FM-02/03).
+        return crate::utils::worktree_blob::write_worktree_blob(path, content, executable)
+            .map_err(|error| {
+                ResetError::WorktreeRestore(format!(
+                    "failed to write file {}: {}",
+                    path.display(),
+                    error
+                ))
+            });
+    }
+
+    // The shared helper smudges LFS pointers and replaces a symlink leaf.
+    crate::utils::lfs_smudge::write_worktree_entry(path, content, executable)
+        .await
+        .map_err(|error| {
+            ResetError::WorktreeRestore(format!(
+                "failed to write file {}: {}",
+                path.display(),
+                error
+            ))
+        })
 }
 
 /// Enumerate every non-directory descendant inside a real worktree directory
@@ -9672,7 +9934,10 @@ fn collect_blocking_dir_descendants_nofollow(
                 let meta = fs::symlink_metadata(entry.path()).map_err(|e| {
                     ResetError::WorktreeRead(format!("inspect {}: {e}", child_rel.display()))
                 })?;
-                if meta.is_dir() && !meta.file_type().is_symlink() {
+                if meta.is_dir()
+                    && !meta.file_type().is_symlink()
+                    && !crate::utils::worktree_blob::metadata_is_directory_reparse(&meta)
+                {
                     stack.push(child_rel);
                 } else {
                     descendants.push(child_rel);
@@ -9697,7 +9962,10 @@ fn remove_empty_dir_tree_recording_nofollow(
     validate_guarded_relative_path(dir_rel)?;
     let full = workdir.join(dir_rel);
     match fs::symlink_metadata(&full) {
-        Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}
+        Ok(meta)
+            if meta.is_dir()
+                && !meta.file_type().is_symlink()
+                && !crate::utils::worktree_blob::metadata_is_directory_reparse(&meta) => {}
         Ok(_) => return Ok(()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(e) => {
@@ -9725,7 +9993,10 @@ fn remove_empty_dir_tree_recording_nofollow(
                 )));
             }
         };
-        if !meta.is_dir() || meta.file_type().is_symlink() {
+        if !meta.is_dir()
+            || meta.file_type().is_symlink()
+            || crate::utils::worktree_blob::metadata_is_directory_reparse(&meta)
+        {
             return Err(ResetError::WorktreeRestore(format!(
                 "unexpected non-directory '{}' inside blocking directory '{}'",
                 cur_rel.display(),
@@ -9794,8 +10065,12 @@ fn remove_non_submodule_dir_nofollow(workdir: &Path, dir_rel: &Path) -> Result<(
     for rel in descendants {
         let abs = workdir.join(&rel);
         match fs::symlink_metadata(&abs) {
-            Ok(meta) if !meta.is_dir() || meta.file_type().is_symlink() => {
-                fs::remove_file(&abs).map_err(|e| {
+            Ok(meta)
+                if !meta.is_dir()
+                    || meta.file_type().is_symlink()
+                    || crate::utils::worktree_blob::metadata_is_directory_reparse(&meta) =>
+            {
+                crate::utils::worktree_blob::remove_worktree_entry(&abs).map_err(|e| {
                     ResetError::WorktreeRestore(format!("failed to remove {}: {e}", rel.display()))
                 })?;
             }
@@ -10197,7 +10472,12 @@ mod tests {
         fs::remove_file("node").expect("remove file-form source");
         fs::create_dir("node").expect("create replacement directory");
         fs::write("node/child", "replacement\n").expect("write replacement child");
-        restore_worktree_snapshots(&file_snapshots).expect("roll back directory to file");
+        restore_worktree_snapshots(
+            &file_snapshots,
+            crate::internal::config::default_core_symlinks(),
+        )
+        .await
+        .expect("roll back directory to file");
         assert_eq!(fs::read("node").expect("read restored file"), file_data);
 
         let child_data = b"original child\n".to_vec();
@@ -10221,7 +10501,12 @@ mod tests {
         fs::remove_file("node/child").expect("remove child-form source");
         fs::remove_dir("node").expect("remove source directory");
         fs::write("node", "replacement file\n").expect("write replacement file");
-        restore_worktree_snapshots(&directory_snapshots).expect("roll back file to directory");
+        restore_worktree_snapshots(
+            &directory_snapshots,
+            crate::internal::config::default_core_symlinks(),
+        )
+        .await
+        .expect("roll back file to directory");
         assert!(Path::new("node").is_dir());
         assert_eq!(
             fs::read("node/child").expect("read restored child"),
@@ -12313,17 +12598,17 @@ mod tests {
         // Sanity-check descriptor-based LFS matching on regular files before swapping to FIFO.
         fs::write(&asset_path, payload_v1).expect("write smudged v1");
         assert!(
-            worktree_entry_matches(&asset_path, TreeItemMode::Blob, &pointer_blob.data)
+            worktree_entry_matches(&asset_path, TreeItemMode::Blob, &pointer_blob.data, false)
                 .expect("smudged v1 matches pointer")
         );
         fs::write(&asset_path, &pointer_blob.data).expect("write literal pointer v1");
         assert!(
-            worktree_entry_matches(&asset_path, TreeItemMode::Blob, &pointer_blob.data)
+            worktree_entry_matches(&asset_path, TreeItemMode::Blob, &pointer_blob.data, false)
                 .expect("literal pointer matches pointer")
         );
         fs::write(&asset_path, payload_v2).expect("restore v2");
         assert!(
-            !worktree_entry_matches(&asset_path, TreeItemMode::Blob, &pointer_blob.data)
+            !worktree_entry_matches(&asset_path, TreeItemMode::Blob, &pointer_blob.data, false)
                 .expect("smudged v2 differs from v1 pointer")
         );
 
@@ -12337,8 +12622,11 @@ mod tests {
         let pre_index = fs::read(path::index()).expect("read pre-mutation index");
 
         // Direct `worktree_entry_matches` check must reject the LFS FIFO without blocking.
-        let match_err = worktree_entry_matches(&asset_path, TreeItemMode::Blob, &pointer_blob.data)
-            .expect_err("worktree_entry_matches must reject an LFS-tracked FIFO without blocking");
+        let match_err =
+            worktree_entry_matches(&asset_path, TreeItemMode::Blob, &pointer_blob.data, false)
+                .expect_err(
+                    "worktree_entry_matches must reject an LFS-tracked FIFO without blocking",
+                );
         assert!(matches!(match_err, ResetError::WorktreeRead(_)));
 
         // Full `reset --hard` must fail closed in <1s without blocking or mutating HEAD/index.
@@ -12454,8 +12742,10 @@ mod tests {
                 &rel,
                 &blob_oid,
                 0o100644,
+                crate::internal::config::default_core_symlinks(),
                 &mut res.created_parent_dirs,
             )
+            .await
             .expect("install target entry");
             res.installed_identity =
                 crate::internal::worktree_io::recovery::capture_physical_identity(&workdir, &rel)

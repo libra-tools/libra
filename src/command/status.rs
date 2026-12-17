@@ -478,17 +478,7 @@ fn effective_bounded_max_paths(configured: usize) -> usize {
 }
 
 fn bounded_json_path_string(path: &Path, quote_path: bool) -> String {
-    match path.to_str() {
-        Some(text) => text.to_string(),
-        None => {
-            let quoted = quote_pathname(path, quote_path);
-            quoted
-                .strip_prefix('"')
-                .and_then(|rest| rest.strip_suffix('"'))
-                .map(str::to_string)
-                .unwrap_or(quoted)
-        }
-    }
+    output::json_path_string(path, quote_path)
 }
 
 /// Build the `data` JSON object for `libra status --json`, capping every
@@ -1897,8 +1887,8 @@ fn reconcile_enotdir_replaced_blocked_paths(
                 "cannot inspect '{}': io_error",
                 quote_pathname(&event.path, data.quote_path)
             ));
-            let path_key = util::path_to_string(&event.path);
-            if let Some(entry) = index.get(&path_key, 0)
+            if let Some(path_key) = crate::utils::index_path::key_from_path(&event.path)
+                && let Some(entry) = index.get(&path_key, 0)
                 && !entry.flags.skip_worktree
                 && !entry.flags.assume_valid
                 && entry.mode & 0o170000 != 0o160000
@@ -2488,6 +2478,7 @@ fn changes_to_be_staged_with_policy_and_ignore_case(
         snapshot.mtime,
         ignore_case,
         default_core_file_mode(),
+        default_core_symlinks(),
     )?;
     match policy {
         IgnorePolicy::Respect => Ok(visible),
@@ -2511,14 +2502,16 @@ pub(crate) fn changes_to_be_staged_split_safe_with_ignore_case(
     changes_to_be_staged_split_safe_with_ignore_case_and_file_mode(
         ignore_case,
         default_core_file_mode(),
+        default_core_symlinks(),
     )
 }
 
-/// [`changes_to_be_staged_split_safe_with_ignore_case`] with an explicit
-/// `core.fileMode` value (FM-04): the callers already resolved the config.
+/// [`changes_to_be_staged_split_safe_with_ignore_case`] with explicit
+/// `core.fileMode` and `core.symlinks` values resolved by the caller.
 pub(crate) fn changes_to_be_staged_split_safe_with_ignore_case_and_file_mode(
     ignore_case: bool,
     file_mode: bool,
+    symlinks_enabled: bool,
 ) -> Result<(Changes, Changes), StatusError> {
     let workdir = util::try_working_dir().map_err(|source| StatusError::Workdir { source })?;
     let snapshot = load_status_index_snapshot()?;
@@ -2528,11 +2521,16 @@ pub(crate) fn changes_to_be_staged_split_safe_with_ignore_case_and_file_mode(
         snapshot.mtime,
         ignore_case,
         file_mode,
+        symlinks_enabled,
     )
 }
 
-/// `changes_to_be_staged` with an explicit `core.fileMode` value (FM-04).
-pub fn changes_to_be_staged_with_file_mode(file_mode: bool) -> Result<Changes, StatusError> {
+/// `changes_to_be_staged` with explicit `core.fileMode` and `core.symlinks`
+/// values resolved by the caller.
+pub fn changes_to_be_staged_with_file_mode_and_symlinks(
+    file_mode: bool,
+    symlinks_enabled: bool,
+) -> Result<Changes, StatusError> {
     let workdir = util::try_working_dir().map_err(|source| StatusError::Workdir { source })?;
     let ignore_case = effective_ignore_case_for_workdir(&workdir)?;
     let snapshot = load_status_index_snapshot()?;
@@ -2542,14 +2540,26 @@ pub fn changes_to_be_staged_with_file_mode(file_mode: bool) -> Result<Changes, S
         snapshot.mtime,
         ignore_case,
         file_mode,
+        symlinks_enabled,
     )?;
     Ok(visible)
+}
+
+/// `changes_to_be_staged` with an explicit `core.fileMode` value (FM-04).
+pub fn changes_to_be_staged_with_file_mode(file_mode: bool) -> Result<Changes, StatusError> {
+    changes_to_be_staged_with_file_mode_and_symlinks(file_mode, default_core_symlinks())
 }
 
 /// Platform default for `core.fileMode` when the config value is not resolved
 /// by a command entry: Unix enables mode comparison, other platforms do not.
 pub(crate) fn default_core_file_mode() -> bool {
     cfg!(unix)
+}
+
+/// Platform default for `core.symlinks` when the config value is not resolved
+/// by a command entry: Unix enables symlinks, other platforms disable them.
+pub(crate) fn default_core_symlinks() -> bool {
+    crate::internal::config::default_core_symlinks()
 }
 
 /// Owner-execute bit of a worktree file (false on platforms without POSIX
@@ -2608,14 +2618,16 @@ pub(crate) fn changes_to_be_staged_split_force_with_ignore_case(
     changes_to_be_staged_split_force_with_ignore_case_and_file_mode(
         ignore_case,
         default_core_file_mode(),
+        default_core_symlinks(),
     )
 }
 
-/// [`changes_to_be_staged_split_force_with_ignore_case`] with an explicit
-/// `core.fileMode` value (FM-04).
+/// [`changes_to_be_staged_split_force_with_ignore_case`] with explicit
+/// `core.fileMode` and `core.symlinks` values resolved by the caller.
 pub(crate) fn changes_to_be_staged_split_force_with_ignore_case_and_file_mode(
     ignore_case: bool,
     file_mode: bool,
+    symlinks_enabled: bool,
 ) -> Result<(Changes, Changes), StatusError> {
     let workdir = util::try_working_dir().map_err(|source| StatusError::Workdir { source })?;
     let snapshot = load_status_index_snapshot()?;
@@ -2625,6 +2637,7 @@ pub(crate) fn changes_to_be_staged_split_force_with_ignore_case_and_file_mode(
         snapshot.mtime,
         ignore_case,
         file_mode,
+        symlinks_enabled,
     )
 }
 
@@ -2634,6 +2647,7 @@ fn changes_to_be_staged_split_force_with_index(
     index_file_mtime: Option<std::time::SystemTime>,
     ignore_case: bool,
     file_mode: bool,
+    symlinks_enabled: bool,
 ) -> Result<(Changes, Changes), StatusError> {
     let mut visible = Changes::default();
     let mut ignored = Changes::default();
@@ -2712,8 +2726,14 @@ fn changes_to_be_staged_split_force_with_index(
                             && (entry.mode & 0o111 != 0) != worktree_exec_bit(&metadata)
                     });
                 let type_change = stage0_entry.is_some_and(|entry| {
-                    (entry.mode & 0o170000 == 0o120000) != metadata.file_type().is_symlink()
-                        || metadata.is_dir()
+                    let index_is_link = entry.mode & 0o170000 == 0o120000;
+                    if index_is_link && !symlinks_enabled {
+                        metadata.file_type().is_symlink()
+                            || metadata.is_dir()
+                            || !metadata.is_file()
+                    } else {
+                        index_is_link != metadata.file_type().is_symlink() || metadata.is_dir()
+                    }
                 });
                 if mode_only_change || type_change {
                     visible.modified.push(file.clone());
@@ -2944,6 +2964,7 @@ pub(crate) fn changes_to_be_staged_split_with_index_observation(
                 None,
                 ignore_case,
                 file_mode,
+                default_core_symlinks(),
                 None,
                 None,
                 &mut unobserved_budget,
@@ -2988,6 +3009,7 @@ pub(crate) fn changes_to_be_staged_split_with_index_observation(
         None,
         ignore_case,
         file_mode,
+        default_core_symlinks(),
         Some(&mut stamps),
         stamp_root.as_ref(),
         &mut changed_budget,
@@ -3000,6 +3022,7 @@ pub(crate) fn changes_to_be_staged_split_with_index(
     index: &Index,
     ignore_case: bool,
     file_mode: bool,
+    symlinks_enabled: bool,
 ) -> Result<(Changes, Changes), StatusError> {
     let fallback_mtime = path::try_index()
         .ok()
@@ -3011,6 +3034,7 @@ pub(crate) fn changes_to_be_staged_split_with_index(
         fallback_mtime,
         ignore_case,
         file_mode,
+        symlinks_enabled,
     )
 }
 
@@ -3020,6 +3044,7 @@ pub(crate) fn changes_to_be_staged_split_with_index_mtime(
     index_file_mtime: Option<std::time::SystemTime>,
     ignore_case: bool,
     file_mode: bool,
+    symlinks_enabled: bool,
 ) -> Result<(Changes, Changes), StatusError> {
     let mut changed_budget = STATUS_CHANGED_CAPTURE_BUDGET;
     changes_to_be_staged_split_with_index_inner(
@@ -3028,6 +3053,7 @@ pub(crate) fn changes_to_be_staged_split_with_index_mtime(
         index_file_mtime,
         ignore_case,
         file_mode,
+        symlinks_enabled,
         None,
         None,
         &mut changed_budget,
@@ -3041,6 +3067,7 @@ fn changes_to_be_staged_split_with_index_inner(
     index_file_mtime: Option<std::time::SystemTime>,
     ignore_case: bool,
     file_mode: bool,
+    symlinks_enabled: bool,
     mut stamps: Option<&mut WorktreeStamps>,
     stamp_root: Option<&std::fs::File>,
     changed_budget: &mut u64,
@@ -3188,8 +3215,14 @@ fn changes_to_be_staged_split_with_index_inner(
                             && (entry.mode & 0o111 != 0) != worktree_exec_bit(&metadata)
                     });
                 let type_change = stage0_entry.is_some_and(|entry| {
-                    (entry.mode & 0o170000 == 0o120000) != metadata.file_type().is_symlink()
-                        || metadata.is_dir()
+                    let index_is_link = entry.mode & 0o170000 == 0o120000;
+                    if index_is_link && !symlinks_enabled {
+                        metadata.file_type().is_symlink()
+                            || metadata.is_dir()
+                            || !metadata.is_file()
+                    } else {
+                        index_is_link != metadata.file_type().is_symlink() || metadata.is_dir()
+                    }
                 });
                 if mode_only_change || type_change {
                     visible.modified.push(file.clone());

@@ -118,6 +118,8 @@ async fn run_probe(program: &Path, args: &[&str], timeout: Duration) -> ProbeOut
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .kill_on_drop(true);
+    #[cfg(windows)]
+    command.creation_flags(crate::utils::windows_process::CREATE_NO_WINDOW);
     #[cfg(unix)]
     {
         // Own process group so a hung probe cannot leave orphaned children.

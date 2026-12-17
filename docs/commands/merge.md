@@ -650,7 +650,7 @@ A binary rename/rename(1to2) whose content cannot be merged warns `Cannot merge 
 
 Automatic octopus messages pluralize all-branch merges (`Merge branches 'a' and 'b'`, `Merge branches 'a', 'b' and 'c'`) and decorate mixed/tag/commit targets by kind (`Merge branch 'a', tag 't'`, `Merge branch 'a', commit '<full-oid>'`), honor `--into-name`, and apply the same destination suffix rules.
 
-`-s` names are validated against Git's `[A-Za-z0-9_.-]+` whitelist (not `.`/`..`); a missing external `git-merge-<name>` reports `Could not find merge strategy '<name>'.` (exit 1), while an executable external strategy is still refused with `LBR-UNSUPPORTED-001` in this release.
+`-s` names are validated against Git's `[A-Za-z0-9_.-]+` whitelist (not `.`/`..`); a missing external `git-merge-<name>` reports `Could not find merge strategy '<name>'.` (exit 1), while an executable external strategy is still refused with `LBR-UNSUPPORTED-001` in this release. On Windows the `git-merge-<name>` PATH probe honors `PATHEXT`, so `.exe`, `.cmd`, `.bat`, and `.com` shims are discovered.
 
 A non-built-in strategy cannot be combined with any other `-s` value: after the name whitelist and PATH probe, the combination is rejected with `LBR-UNSUPPORTED-001` and `external merge strategy '<name>' cannot be combined with other strategies` before target resolution.
 

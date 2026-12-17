@@ -665,7 +665,11 @@ fn spawn_detached_maintenance_run(
         use std::os::windows::process::CommandExt as _;
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
         const DETACHED_PROCESS: u32 = 0x0000_0008;
-        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS);
+        cmd.creation_flags(
+            CREATE_NEW_PROCESS_GROUP
+                | DETACHED_PROCESS
+                | crate::utils::windows_process::CREATE_NO_WINDOW,
+        );
     }
 
     let _child = cmd.spawn().map_err(|e| {
@@ -1585,7 +1589,7 @@ async fn run_gc(
         // The catalogue no longer claims these objects, so unlinking them can
         // only make the store MORE honest, never less.
         for (hash_str, obj_path) in &final_targets {
-            if let Err(e) = fs::remove_file(obj_path) {
+            if let Err(e) = crate::utils::atomic_write::remove_file_allow_readonly(obj_path) {
                 // A concurrent cache eviction may have removed it first —
                 // the goal state (file gone) is reached either way.
                 if e.kind() != std::io::ErrorKind::NotFound {
@@ -1848,7 +1852,7 @@ async fn run_loose_objects(
 
     // Remove the loose objects now that they live in the pack.
     for (hash_str, obj_path) in &old_loose {
-        if let Err(e) = fs::remove_file(obj_path) {
+        if let Err(e) = crate::utils::atomic_write::remove_file_allow_readonly(obj_path) {
             // Tolerate a concurrent eviction (the object is already packed).
             if e.kind() != std::io::ErrorKind::NotFound {
                 return Err(CliError::fatal(format!(
@@ -2135,13 +2139,13 @@ where
         Ok(())
     })();
     if let Err(e) = write_res {
-        let _ = fs::remove_file(&lock_path);
+        let _ = crate::utils::atomic_write::remove_file_allow_readonly(&lock_path);
         return Err(CliError::fatal(format!("failed to write packed-refs: {e}"))
             .with_stable_code(StableErrorCode::IoWriteFailed));
     }
     drop(lock_file);
     if let Err(e) = fs::rename(&lock_path, &packed_refs_path) {
-        let _ = fs::remove_file(&lock_path);
+        let _ = crate::utils::atomic_write::remove_file_allow_readonly(&lock_path);
         return Err(
             CliError::fatal(format!("failed to publish packed-refs: {e}"))
                 .with_stable_code(StableErrorCode::IoWriteFailed),
@@ -2564,7 +2568,7 @@ fn prune_loose_ref_if_unchanged_non_unix(
     impl Drop for PathLockGuard {
         fn drop(&mut self) {
             self.file.take();
-            let _ = fs::remove_file(&self.path);
+            let _ = crate::utils::atomic_write::remove_file_allow_readonly(&self.path);
         }
     }
 
@@ -2641,7 +2645,7 @@ fn prune_loose_ref_if_unchanged_non_unix(
         return Ok(false);
     }
 
-    match fs::remove_file(abs_path) {
+    match crate::utils::atomic_write::remove_file_allow_readonly(abs_path) {
         Ok(()) => {
             drop(lock_guard);
             Ok(true)
@@ -3047,9 +3051,9 @@ async fn run_incremental_repack(
         if !aged_out {
             continue;
         }
-        let _ = fs::remove_file(old_pack);
+        let _ = crate::utils::atomic_write::remove_file_allow_readonly(old_pack);
         let idx_path = old_pack.with_extension("idx");
-        let _ = fs::remove_file(idx_path);
+        let _ = crate::utils::atomic_write::remove_file_allow_readonly(&idx_path);
     }
     // `_repack_deletion_lock` closes the exclusion window when this function
     // returns — after the last unlink above, and on the early-return and
@@ -3541,21 +3545,76 @@ async fn status(output: &OutputConfig) -> CliResult<()> {
 /// a temp dir so `start`/`stop` never touch the real launchd/cron locations.
 const MAINTENANCE_AGENT_DIR_ENV: &str = "LIBRA_MAINTENANCE_AGENT_DIR";
 
-/// Resolve where the OS scheduler entry lives: the override env var, else the
-/// per-user LaunchAgents dir on macOS, else `~/.config/libra/scheduler`.
-fn scheduler_agent_dir() -> PathBuf {
-    if let Ok(dir) = std::env::var(MAINTENANCE_AGENT_DIR_ENV) {
-        return PathBuf::from(dir);
+fn absolute_env_path(name: &str) -> Option<PathBuf> {
+    let raw = std::env::var_os(name)?;
+    if raw.is_empty() {
+        return None;
     }
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-    if cfg!(target_os = "macos") {
-        PathBuf::from(home).join("Library").join("LaunchAgents")
-    } else {
-        PathBuf::from(home)
-            .join(".config")
-            .join("libra")
-            .join("scheduler")
+    let path = PathBuf::from(raw);
+    path.is_absolute().then_some(path)
+}
+
+/// Resolve where the OS scheduler entry lives without ever falling back to a
+/// relative path in the repository working tree.
+fn scheduler_agent_dir() -> Result<PathBuf, String> {
+    if let Some(raw) = std::env::var_os(MAINTENANCE_AGENT_DIR_ENV)
+        && !raw.is_empty()
+    {
+        let path = PathBuf::from(raw);
+        if !path.is_absolute() {
+            return Err(format!(
+                "{MAINTENANCE_AGENT_DIR_ENV} must be an absolute path, got '{}'",
+                path.display()
+            ));
+        }
+        return Ok(path);
     }
+
+    let home = absolute_env_path("HOME")
+        .or_else(|| absolute_env_path("USERPROFILE"))
+        .or_else(|| dirs::home_dir().filter(|path| path.is_absolute()));
+
+    #[cfg(target_os = "macos")]
+    {
+        let home = home.ok_or_else(|| {
+            "cannot resolve the user home directory for the maintenance scheduler; \
+             set HOME to an absolute path"
+                .to_string()
+        })?;
+        Ok(home.join("Library").join("LaunchAgents"))
+    }
+
+    #[cfg(windows)]
+    {
+        if let Some(home) = home {
+            return Ok(home.join(".config").join("libra").join("scheduler"));
+        }
+        if let Some(local_app_data) = absolute_env_path("LOCALAPPDATA") {
+            return Ok(local_app_data.join("libra").join("scheduler"));
+        }
+        Err(
+            "cannot resolve a user config directory for the maintenance scheduler; \
+             set USERPROFILE or LOCALAPPDATA to an absolute path"
+                .to_string(),
+        )
+    }
+
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        let home = home.ok_or_else(|| {
+            "cannot resolve the user home directory for the maintenance scheduler; \
+             set HOME to an absolute path"
+                .to_string()
+        })?;
+        Ok(home.join(".config").join("libra").join("scheduler"))
+    }
+}
+
+fn scheduler_dir_or_error() -> CliResult<PathBuf> {
+    scheduler_agent_dir().map_err(|message| {
+        CliError::fatal(message)
+            .with_hint("set HOME, USERPROFILE, or LOCALAPPDATA to an absolute per-user directory")
+    })
 }
 
 /// Deterministic per-repository label/filename stem (sha1 of the repo path).
@@ -3632,7 +3691,7 @@ fn remove_scheduler_entry(dir: &Path, label: &str) -> std::io::Result<bool> {
     for ext in ["plist", "cron"] {
         let path = dir.join(format!("{label}.{ext}"));
         if path.exists() {
-            fs::remove_file(&path)?;
+            crate::utils::atomic_write::remove_file_allow_readonly(&path)?;
             removed = true;
         }
     }
@@ -3642,6 +3701,15 @@ fn remove_scheduler_entry(dir: &Path, label: &str) -> std::io::Result<bool> {
 async fn start(schedule: &str, output: &OutputConfig) -> CliResult<()> {
     try_get_storage_path(None).map_err(|e| CliError::repo_not_found().with_hint(e.to_string()))?;
 
+    // Resolve the user-scoped destination before touching config so an
+    // unresolvable environment fails without registering a scheduler that does
+    // not exist or writing a relative `.config/` directory into the worktree.
+    let dir = scheduler_dir_or_error()?;
+    let repo = std::env::current_dir()
+        .map_err(|e| CliError::fatal(format!("failed to resolve repository directory: {e}")))?;
+    let exe = std::env::current_exe()
+        .map_err(|e| CliError::fatal(format!("failed to resolve libra executable: {e}")))?;
+
     ConfigKv::set(MAINTENANCE_ENABLED_KEY, "true", false)
         .await
         .map_err(|e| CliError::fatal(format!("failed to set maintenance config: {e}")))?;
@@ -3649,11 +3717,6 @@ async fn start(schedule: &str, output: &OutputConfig) -> CliResult<()> {
         .await
         .map_err(|e| CliError::fatal(format!("failed to set maintenance schedule: {e}")))?;
 
-    let repo = std::env::current_dir()
-        .map_err(|e| CliError::fatal(format!("failed to resolve repository directory: {e}")))?;
-    let exe = std::env::current_exe()
-        .map_err(|e| CliError::fatal(format!("failed to resolve libra executable: {e}")))?;
-    let dir = scheduler_agent_dir();
     let label = scheduler_label(&repo);
     let entry = write_scheduler_entry(&dir, &label, &exe, &repo, schedule)
         .map_err(|e| CliError::fatal(format!("failed to write scheduler entry: {e}")))?;
@@ -3682,13 +3745,14 @@ async fn start(schedule: &str, output: &OutputConfig) -> CliResult<()> {
 async fn stop(output: &OutputConfig) -> CliResult<()> {
     try_get_storage_path(None).map_err(|e| CliError::repo_not_found().with_hint(e.to_string()))?;
 
+    let dir = scheduler_dir_or_error()?;
+    let repo = std::env::current_dir()
+        .map_err(|e| CliError::fatal(format!("failed to resolve repository directory: {e}")))?;
+
     ConfigKv::set(MAINTENANCE_ENABLED_KEY, "false", false)
         .await
         .map_err(|e| CliError::fatal(format!("failed to unset maintenance config: {e}")))?;
 
-    let repo = std::env::current_dir()
-        .map_err(|e| CliError::fatal(format!("failed to resolve repository directory: {e}")))?;
-    let dir = scheduler_agent_dir();
     let label = scheduler_label(&repo);
     let removed = remove_scheduler_entry(&dir, &label)
         .map_err(|e| CliError::fatal(format!("failed to remove scheduler entry: {e}")))?;

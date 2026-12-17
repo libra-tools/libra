@@ -23,6 +23,18 @@ available, and unsupported or unconfigured hosts report warnings instead of
 claiming isolation. Set `LIBRA_SANDBOX_ENFORCEMENT=required` to fail commands
 that request Libra's internal sandbox when no supported backend can be applied.
 
+On Windows, requested internal sandbox policies use the native restricted-token
+backend (`windows-restricted-token` in `libra sandbox status`). The child runs
+non-elevated under `CreateRestrictedToken(DISABLE_MAX_PRIVILEGE)` with an
+explicit environment block, working directory, and redirected stdio, and is
+assigned to a kill-on-close `JobObject` before its primary thread is resumed so
+timeout, normal exit, or cancellation tears down the process tree. This backend
+enforces privilege stripping, non-elevated execution, environment isolation, and
+process-tree teardown; it does not provide kernel filesystem or network
+namespace isolation, which requires AppContainer/WFP. Windows shell commands run
+through `cmd.exe /V:OFF /S /C` with the working directory set on the child
+process, never through POSIX `/bin/sh` or `cd '...' &&` wrappers.
+
 On macOS, the default Seatbelt policy keeps project files readable but denies
 common credential, token, and browser profile paths. The built-in deny list
 includes `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.netrc`, `.azure`, `.docker`,

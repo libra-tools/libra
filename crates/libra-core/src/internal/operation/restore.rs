@@ -2787,6 +2787,13 @@ fn restore_working_copy(
 /// entry. Existing files must all be snapshot-managed entries that the restore
 /// will move to its transaction backup. Empty directories and special files
 /// remain untouched by refusing the replacement.
+/// Managed tree maps are keyed by Git's slash-separated path spelling.
+/// Native `Path` joins use `\` on Windows, so normalize before set lookup.
+fn managed_path_key(path: &Path) -> String {
+    path.to_string_lossy()
+        .replace(std::path::MAIN_SEPARATOR, "/")
+}
+
 fn directory_contains_only_changed_managed_files(
     root: &Path,
     relative: &Path,
@@ -2814,8 +2821,8 @@ fn directory_contains_only_changed_managed_files(
         if !(metadata.is_file() || metadata.file_type().is_symlink()) {
             return Ok(false);
         }
-        let key = child_relative.to_string_lossy();
-        if !current_managed.contains(key.as_ref()) || !changed.contains(key.as_ref()) {
+        let key = managed_path_key(&child_relative);
+        if !current_managed.contains(&key) || !changed.contains(&key) {
             return Ok(false);
         }
     }
@@ -2835,8 +2842,8 @@ fn validate_restore_parent_paths(
         let full_path = root.join(&parent);
         match fs::symlink_metadata(&full_path) {
             Ok(metadata) if metadata.file_type().is_symlink() => {
-                let key = parent.to_string_lossy();
-                if !current_managed.contains(key.as_ref()) || !changed.contains(key.as_ref()) {
+                let key = managed_path_key(&parent);
+                if !current_managed.contains(&key) || !changed.contains(&key) {
                     return Err(RestoreError::Storage(format!(
                         "restore target passes through unmanaged symlink {}",
                         full_path.display()
@@ -2844,8 +2851,8 @@ fn validate_restore_parent_paths(
                 }
             }
             Ok(metadata) if !metadata.is_dir() => {
-                let key = parent.to_string_lossy();
-                if !current_managed.contains(key.as_ref()) || !changed.contains(key.as_ref()) {
+                let key = managed_path_key(&parent);
+                if !current_managed.contains(&key) || !changed.contains(&key) {
                     return Err(RestoreError::Storage(format!(
                         "restore target passes through unmanaged file {}",
                         full_path.display()

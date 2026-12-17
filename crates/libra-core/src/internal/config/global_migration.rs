@@ -658,6 +658,15 @@ fn try_acquire_migration_lock(path: &Path) -> Result<Option<MigrationLock>, Stri
 }
 
 #[cfg(windows)]
+fn is_windows_migration_contention(error: &io::Error) -> bool {
+    // ERROR_SHARING_VIOLATION (32) and ERROR_LOCK_VIOLATION (33) are what a
+    // zero-share-mode OpenOptions reports when another migration owns the lock.
+    // Rust versions differ in how they map these raw codes, so match both the
+    // raw values and PermissionDenied explicitly.
+    matches!(error.raw_os_error(), Some(32 | 33)) || error.kind() == io::ErrorKind::PermissionDenied
+}
+
+#[cfg(windows)]
 fn try_acquire_migration_lock(path: &Path) -> Result<Option<MigrationLock>, String> {
     use std::os::windows::fs::OpenOptionsExt;
 
@@ -672,7 +681,7 @@ fn try_acquire_migration_lock(path: &Path) -> Result<Option<MigrationLock>, Stri
         .open(path)
     {
         Ok(file) => Ok(Some(MigrationLock { file })),
-        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => Ok(None),
+        Err(error) if is_windows_migration_contention(&error) => Ok(None),
         Err(error) => Err(lock_open_error(path, error)),
     }
 }
@@ -767,6 +776,56 @@ mod tests {
 
     /// The happy path: the copy carries the legacy receipts and entries, and
     /// the legacy file is byte-for-byte untouched (GC-GCX-02).
+    #[cfg(windows)]
+    #[test]
+    fn windows_lock_sharing_and_lock_violations_are_contention() {
+        assert!(is_windows_migration_contention(
+            &io::Error::from_raw_os_error(32)
+        ));
+        assert!(is_windows_migration_contention(
+            &io::Error::from_raw_os_error(33)
+        ));
+        // PermissionDenied remains a contention fallback for Rust versions
+        // that map sharing/lock violations to that kind, while unrelated
+        // errors such as a missing lock directory still fail immediately.
+        assert!(is_windows_migration_contention(&io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "sharing violation mapped to PermissionDenied"
+        )));
+        assert!(!is_windows_migration_contention(
+            &io::Error::from_raw_os_error(2)
+        ));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn migration_lock_waits_for_release_instead_of_failing_permission_denied() {
+        let dir = tempfile::tempdir().expect("create migration lock directory");
+        let lock_path = dir.path().join(LOCK_FILE_NAME);
+        let target = dir.path().join("config.db");
+        let first = try_acquire_migration_lock(&lock_path)
+            .expect("probe migration lock")
+            .expect("first migration lock must be acquired");
+
+        let waiter_dir = dir.path().to_path_buf();
+        let waiter_target = target.clone();
+        let waiter =
+            tokio::spawn(async move { acquire_migration_lock(&waiter_dir, &waiter_target).await });
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(
+            !waiter.is_finished(),
+            "a sharing-violation error must wait rather than fail immediately"
+        );
+        drop(first);
+        let acquired = tokio::time::timeout(Duration::from_secs(2), waiter)
+            .await
+            .expect("waiter must finish after lock release")
+            .expect("waiter task must not panic")
+            .expect("waiter must not return an error")
+            .expect("waiter must acquire the released lock");
+        drop(acquired);
+    }
+
     #[tokio::test]
     async fn migration_copies_the_legacy_database_and_never_touches_it() {
         let root = tempfile::tempdir().expect("tempdir");

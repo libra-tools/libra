@@ -537,9 +537,9 @@ pub async fn sqlite_table_exists_strict(
 /// Read configured process and provider deadlines.
 ///
 /// Production binaries always enforce [`PROCESS_DEADLINE`] (250 ms) and [`PROVIDER_DEADLINE`]
-/// (100 ms). Debug test binaries with `LIBRA_TEST=1` may tighten the deadline via
+/// (100 ms). Debug test binaries with `LIBRA_TEST=1` may override both budgets via
 /// `LIBRA_TEST_COMPLETION_DEADLINE_MS` to verify deadline-expiry fail-closed behavior
-/// deterministically.
+/// deterministically or to avoid host-load-sensitive functional tests.
 pub fn configured_deadlines() -> (Duration, Duration) {
     #[cfg(debug_assertions)]
     if std::env::var("LIBRA_TEST").ok().as_deref() == Some("1")
@@ -547,9 +547,8 @@ pub fn configured_deadlines() -> (Duration, Duration) {
             .ok()
             .and_then(|raw| raw.parse::<u64>().ok())
     {
-        let proc_budget = Duration::from_millis(ms);
-        let prov_budget = proc_budget.min(PROVIDER_DEADLINE);
-        return (proc_budget, prov_budget);
+        let budget = Duration::from_millis(ms);
+        return (budget, budget);
     }
     (PROCESS_DEADLINE, PROVIDER_DEADLINE)
 }

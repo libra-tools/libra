@@ -343,7 +343,7 @@ Dry-run：
 
 Git 允许 `git push origin`（将当前分支推送到同名远程分支），并把 `repository` 与 `refspec` 视为相互独立的可选参数，带有复杂默认规则（`push.default`、`remote.pushDefault`、分支跟踪配置）。这种灵活性是意外推送到错误分支的知名来源。Libra 有意采取更受限的立场：命名远程时也必须命名 ref，除非显式给出集合选择器（`--all`/`--branches`、`--tags` 或 `--mirror`）或配置了 `remote.<name>.push`。裸 `libra push` 形式（无参数）和省略仓库的 `libra push --all` 使用当前分支的跟踪配置，语义明确。这在不降低脚本化或 agent 驱动工作流表达力的前提下，消除了整类“我不小心推到了生产分支”的错误。
 
-关于 `--all`/`--branches` 与 Git 的差异：发送前校验为全有或全无（任一分支非快进即以 `LBR-CONFLICT-002`、退出码 128 整次拒绝，不写入其它分支；Git 逐 ref 推送并退出 1）；发送后若中途失败（如本地 Git 目标逐 ref 写入中途出错），已提交的远端 ref 不会回滚，重跑 `libra push --all` 可使目标收敛，已配置远端可通过 `libra fetch <remote> +refs/heads/<branch>:refs/remotes/<remote>/<branch>` 恢复本地跟踪引用；此外分离 HEAD 下 `libra push --all` 仍报 `LBR-REPO-003`（Git 允许）。
+关于 `--all`/`--branches` 与 Git 的差异：发送前校验为全有或全无（任一分支非快进即以 `LBR-CONFLICT-002`、退出码 1 整次拒绝，不写入其它分支；Git 逐 ref 推送并退出 1）；发送后若中途失败（如本地 Git 目标逐 ref 写入中途出错），已提交的远端 ref 不会回滚，重跑 `libra push --all` 可使目标收敛，已配置远端可通过 `libra fetch <remote> +refs/heads/<branch>:refs/remotes/<remote>/<branch>` 恢复本地跟踪引用；此外分离 HEAD 下 `libra push --all` 仍报 `LBR-REPO-003`（Git 允许）。
 
 ### 为什么继续拒绝本地文件远程？
 
@@ -394,7 +394,7 @@ Git LFS 需要单独的二进制（`git-lfs`）和 post-push hook 来上传大�
 | discovery 期间 SSH 公钥拒绝 | `LBR-AUTH-002` | 128 | 检查实际选择的密钥、SSH agent 与仓库权限；参阅 [SSH 设置指南](https://libra.tools/en/docs/getting-started/ssh) |
 | Discovery 失败 | `LBR-NET-001` | 128 | "check the remote URL and network connectivity" |
 | 网络超时 | `LBR-NET-001` | 128 | "check network connectivity and retry" |
-| 非快进 | `LBR-CONFLICT-002` | 128 | "pull first, or use --force (data loss risk)" |
+| 非快进 | `LBR-CONFLICT-002` | 1 | "pull first, or use --force (data loss risk)" |
 | 对象收集失败 | `LBR-INTERNAL-001` | 128 | Issues URL |
 | Pack 编码失败 | `LBR-INTERNAL-001` | 128 | Issues URL |
 | 远程 unpack 失败 | `LBR-NET-002` | 128 | "retry or check server logs" |

@@ -27,10 +27,13 @@ libra reset --recover <uuid> [--confirm <path>]
 Both preserving modes perform a complete preflight before writing. Their exact original index bytes and affected worktree entries (including conflicted regular files, executable bits, symlinks, and missing paths) are snapshotted without following symlinks; a worktree or final ref-update failure restores both snapshots, so a failed reset does not partially move or rewrite the repository. Worktree traversal never follows a symlink ancestor (including an ignored symlink): unsafe writes fail and rollback without touching the link target. Corrupt index/tree paths that escape the worktree or target `.libra` metadata are rejected.
 
 When `--hard` restores a tree entry whose mode is `120000`, Libra creates a
-real symlink on Unix from the stored link target bytes. If a regular file
-currently occupies that path, it is replaced by the symlink; if a symlink
-currently occupies a path that should become a regular file, the link itself is
-removed before writing. Platforms without symlink support report an explicit
+real symlink on Unix from the stored link target bytes. When
+`core.symlinks=false` (the default on Windows), the link target bytes are
+written as a regular worktree file instead, matching Git. If a regular file
+currently occupies that path, it is replaced; if a symlink or Windows directory
+reparse point currently occupies a path that should become a regular file, the
+link itself is removed before writing without touching its target. Explicit
+`core.symlinks=true` on platforms that cannot create symlinks reports an
 unsupported diagnostic.
 
 A path-scoped reset removes an intent-to-add entry (`libra add -N`) from the

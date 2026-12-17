@@ -1904,7 +1904,9 @@ fn run_dynamic_complete_callback(
         .env_remove("LIBRA_LOG")
         .env_remove("RUST_LOG")
         .env_remove("LIBRA_TEST_COMPLETION_DELAY_MS")
-        .env_remove("LIBRA_TEST_COMPLETION_DEADLINE_MS");
+        .env_remove("LIBRA_TEST_COMPLETION_DEADLINE_MS")
+        .env("LIBRA_TEST", "1")
+        .env("LIBRA_TEST_COMPLETION_DEADLINE_MS", "5000");
     for (k, v) in extra_env {
         cmd.env(k, v);
     }

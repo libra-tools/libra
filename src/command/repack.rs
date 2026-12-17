@@ -395,7 +395,7 @@ pub async fn execute_safe(args: RepackArgs, output: &OutputConfig) -> CliResult<
             if let Some(hash) = parse_object_hash(hash_str)
                 && removable_loose.contains(&hash)
             {
-                match std::fs::remove_file(obj_path) {
+                match crate::utils::atomic_write::remove_file_allow_readonly(obj_path) {
                     Ok(()) => loose_removed += 1,
                     // Already gone. Two `repack -d` runs can each snapshot the
                     // same loose set under their shared holds; whichever
@@ -635,8 +635,8 @@ fn delete_covered_packs_multi(
         if !idx_entries_fully_covered(&idx_bytes, &covered, hash_kind) {
             continue;
         }
-        let _ = std::fs::remove_file(&old_pack);
-        let _ = std::fs::remove_file(&idx_path);
+        let _ = crate::utils::atomic_write::remove_file_allow_readonly(&old_pack);
+        let _ = crate::utils::atomic_write::remove_file_allow_readonly(&idx_path);
         remove_pack_sidecars(&old_pack);
         removed += 1;
     }
@@ -648,7 +648,7 @@ fn delete_covered_packs_multi(
 fn remove_pack_sidecars(pack_path: &Path) {
     for ext in ["mtimes", "bitmap", "rev"] {
         let sidecar = pack_path.with_extension(ext);
-        match std::fs::remove_file(&sidecar) {
+        match crate::utils::atomic_write::remove_file_allow_readonly(&sidecar) {
             Ok(()) => {}
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(_) => {}
@@ -956,14 +956,14 @@ async fn delete_packs_loosening_unreachable(
             write_loose_object_durable(&objects_dir, &hash, obj_type, &payload)?;
         }
 
-        if let Err(e) = std::fs::remove_file(&old_pack) {
+        if let Err(e) = crate::utils::atomic_write::remove_file_allow_readonly(&old_pack) {
             return Err(CliError::fatal(format!(
                 "failed to remove old pack {}: {e}",
                 old_pack.display()
             ))
             .with_stable_code(StableErrorCode::IoWriteFailed));
         }
-        if let Err(e) = std::fs::remove_file(&idx_path) {
+        if let Err(e) = crate::utils::atomic_write::remove_file_allow_readonly(&idx_path) {
             return Err(CliError::fatal(format!(
                 "failed to remove old pack index {}: {e}",
                 idx_path.display()

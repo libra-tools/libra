@@ -6666,6 +6666,24 @@ pub async fn load_existing_session_ownership_in_scope_with_capture(
         }))
 }
 
+#[cfg(all(test, feature = "storage-sqlite"))]
+fn sqlite_test_url(path: &Path) -> String {
+    #[cfg(windows)]
+    {
+        let normalized = path.to_string_lossy().replace('\\', "/");
+        let normalized = normalized
+            .strip_prefix("//?/UNC/")
+            .map(|rest| format!("//{rest}"))
+            .or_else(|| normalized.strip_prefix("//?/").map(str::to_owned))
+            .unwrap_or(normalized);
+        format!("sqlite://{normalized}")
+    }
+    #[cfg(not(windows))]
+    {
+        format!("sqlite://{}", path.display())
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -6677,12 +6695,9 @@ pub(crate) mod tests {
         crate::utils::test::setup_with_new_libra_in(tmp.path()).await;
         let root = tmp.path().canonicalize().unwrap();
         let storage = root.join(util::ROOT_DIR);
-        let conn = sea_orm::Database::connect(format!(
-            "sqlite://{}",
-            storage.join(util::DATABASE).display()
-        ))
-        .await
-        .unwrap();
+        let conn = sea_orm::Database::connect(sqlite_test_url(&storage.join(util::DATABASE)))
+            .await
+            .unwrap();
         let scope = CaptureScope::main_for_connection(&conn).await.unwrap();
         (tmp, conn, root, scope)
     }
@@ -8675,12 +8690,9 @@ pub(crate) mod tests {
             .join(util::ROOT_DIR)
             .canonicalize()
             .expect("canonicalize native import storage");
-        let conn = sea_orm::Database::connect(format!(
-            "sqlite://{}",
-            storage.join(util::DATABASE).display()
-        ))
-        .await
-        .expect("connect native import database");
+        let conn = sea_orm::Database::connect(sqlite_test_url(&storage.join(util::DATABASE)))
+            .await
+            .expect("connect native import database");
         let scope = CaptureScope::main_for_connection(&conn)
             .await
             .expect("resolve native import capture scope");
@@ -14924,12 +14936,9 @@ mod reasoning_transport_tests {
             .join(util::ROOT_DIR)
             .canonicalize()
             .expect("canonicalize native import storage");
-        let conn = sea_orm::Database::connect(format!(
-            "sqlite://{}",
-            storage.join(util::DATABASE).display()
-        ))
-        .await
-        .expect("connect native import database");
+        let conn = sea_orm::Database::connect(sqlite_test_url(&storage.join(util::DATABASE)))
+            .await
+            .expect("connect native import database");
         let scope = CaptureScope::main_for_connection(&conn)
             .await
             .expect("resolve native import capture scope");

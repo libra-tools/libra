@@ -36,7 +36,7 @@ CRLF 转成 LF。未设置 `text` 时，单独的 `eol` 也会启用该转换。
 
 需要的历史索引证据只从本地读取，受超时和单对象 32 MiB 额度限制。缺失、损坏、不可读或超额均报错，不会猜测干净。可恢复可读的本地对象；若明确要替换索引表示，可使用 `add --renormalize`。文件或属性来源读取失败同样报错；未指定 `--ignore-errors` 时，不保存部分更新的索引。
 
-`-text` 禁用转换。LFS 指针和符号链接目标保留各自语义。`core.autocrlf` 配置回退、`core.safecrlf`、自定义 clean/smudge 过滤器和 checkout 的 CRLF 写回仍不支持。
+`-text` 禁用转换。LFS 指针和符号链接目标保留各自语义。`core.autocrlf=true|input|false`、`core.eol=crlf|lf|native` 以及 `text`/`eol` 属性的 checkout/restore CRLF 写回已支持；`core.safecrlf`、自定义 clean/smudge 过滤器和 `working-tree-encoding` 仍不支持。
 
 ## 选项
 
