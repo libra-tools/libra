@@ -736,38 +736,33 @@ fn execute_trailer_command(
     cmd: Option<&str>,
     arg_value: &str,
 ) -> Result<String, TrailerConfigError> {
-    let shell_script = if let Some(cmd_str) = cmd {
-        if arg_value.is_empty() {
-            cmd_str.to_string()
+    let map_launch_error = |error: String| TrailerConfigError::CommandFailed {
+        token: token.to_string(),
+        detail: error,
+    };
+    let mut proc = if let Some(cmd_str) = cmd {
+        let args = if arg_value.is_empty() {
+            Vec::new()
         } else {
-            let quoted = format!("'{}'", arg_value.replace('\'', "'\\''"));
-            format!("{cmd_str} {quoted}")
-        }
+            vec![std::ffi::OsString::from(arg_value)]
+        };
+        crate::utils::shell_cmd::build_shell_command(cmd_str, &args)
+            .map_err(|error| map_launch_error(error.to_string()))?
     } else if let Some(command_str) = command {
-        command_str.replace("$ARG", arg_value)
+        let script = crate::utils::shell_cmd::expand_shell_placeholder(
+            command_str,
+            "$ARG",
+            std::ffi::OsStr::new(arg_value),
+        )
+        .map_err(|error| map_launch_error(error.to_string()))?;
+        crate::utils::shell_cmd::build_shell_script(&script)
+            .map_err(|error| map_launch_error(error.to_string()))?
     } else {
         return Ok(arg_value.to_string());
     };
-
-    #[cfg(unix)]
-    let output = {
-        let mut proc = std::process::Command::new("/bin/sh");
-        proc.arg("-c").arg(&shell_script);
-        if cmd.is_some() && !arg_value.is_empty() {
-            proc.arg("_").arg(arg_value);
-        }
-        proc.output()
-    };
-    #[cfg(windows)]
-    let output = std::process::Command::new("cmd")
-        .arg("/C")
-        .arg(&shell_script)
-        .output();
-
-    let output = output.map_err(|err| TrailerConfigError::CommandFailed {
-        token: token.to_string(),
-        detail: err.to_string(),
-    })?;
+    let output = proc
+        .output()
+        .map_err(|error| map_launch_error(error.to_string()))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         return Err(TrailerConfigError::CommandFailed {

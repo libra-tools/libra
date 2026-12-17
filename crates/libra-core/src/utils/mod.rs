@@ -48,6 +48,7 @@ pub mod read_policy;
 pub mod redact;
 pub mod resource_limits;
 pub mod shared_perm;
+pub mod shell_cmd;
 pub mod stat_diff;
 pub mod storage;
 pub mod storage_ext;

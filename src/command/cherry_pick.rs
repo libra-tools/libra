@@ -38,7 +38,6 @@ use crate::{
     internal::{
         branch::Branch,
         change::{RelationKind, record_current_repo_commit_revision_for_active_operation},
-        config::ConfigKv,
         head::Head,
         reflog::{ReflogAction, ReflogContext, with_reflog},
         sequencer::{self, SequenceKind, SequenceState},
@@ -3123,24 +3122,6 @@ async fn resolve_signoff_identity() -> (String, String) {
     (committer.name, committer.email)
 }
 
-/// Resolve the editor for `-e`, mirroring Git's precedence:
-/// `core.editor` config → `$VISUAL` → `$EDITOR`. Returns `None` when none is set.
-async fn resolve_editor() -> Option<String> {
-    if let Ok(Some(entry)) = ConfigKv::get("core.editor").await
-        && !entry.value.trim().is_empty()
-    {
-        return Some(entry.value);
-    }
-    for var in ["VISUAL", "EDITOR"] {
-        if let Ok(value) = std::env::var(var)
-            && !value.trim().is_empty()
-        {
-            return Some(value);
-        }
-    }
-    None
-}
-
 /// Assemble the cherry-pick commit message, honoring `-x` (append source line),
 /// `-s` (Signed-off-by trailer, in that order), and `-e` (interactive edit).
 async fn build_cherry_pick_message(
@@ -3152,7 +3133,7 @@ async fn build_cherry_pick_message(
     // never in machine/JSON mode, and only if one is configured. Whether it
     // actually opens governs the `default`/`scissors` cleanup fallback.
     let editor = if args.edit && !output.is_json() && std::io::stdin().is_terminal() {
-        resolve_editor().await
+        crate::command::editor::resolve_editor().await
     } else {
         None
     };
@@ -3330,10 +3311,8 @@ async fn append_cherry_pick_trailers(
 }
 
 /// Launch the resolved editor on a scratch message file via the shared editor
-/// helper. A missing or failing editor leaves the message intact
-/// (`abort_on_failure = false`). Cherry-pick keeps its own editor precedence
-/// (`core.editor` → `$VISUAL` → `$EDITOR`, no `$GIT_EDITOR`) via `resolve_editor`
-/// above and passes the resolved command to the shared launcher.
+/// helper. A missing or failing editor aborts the cherry-pick instead of
+/// silently committing the unedited message.
 async fn edit_cherry_pick_message(
     message: &str,
     editor: &str,
@@ -3345,7 +3324,7 @@ async fn edit_cherry_pick_message(
     let path = util::request_worktree_gitdir()
         .map(|gitdir| gitdir.join("CHERRY_PICK_MSG"))
         .map_err(|error| CherryPickSingleError::SaveFailed(error.to_string()))?;
-    crate::command::editor::edit_message(&path, message, editor, false)
+    crate::command::editor::edit_message(&path, message, editor, true)
         .await
         .map_err(|e| CherryPickSingleError::SaveFailed(e.to_string()))
 }

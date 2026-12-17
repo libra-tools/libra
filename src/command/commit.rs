@@ -2931,7 +2931,15 @@ async fn run_commit_with_index(
             let file_mode = crate::internal::config::core_file_mode()
                 .await
                 .map_err(|error| CommitError::InvalidConfig(error.to_string()))?;
-            auto_stage_tracked_changes(!dry_run, dry_run && message_settings.verbose, file_mode)?
+            let symlinks_enabled = crate::internal::config::core_symlinks()
+                .await
+                .map_err(|error| CommitError::InvalidConfig(error.to_string()))?;
+            auto_stage_tracked_changes(
+                !dry_run,
+                dry_run && message_settings.verbose,
+                file_mode,
+                symlinks_enabled,
+            )?
         } else {
             false
         };
@@ -5131,19 +5139,14 @@ pub(crate) async fn edit_message_file_encoded(
         detail: error.to_string(),
     })?;
 
-    let quoted_path = format!("'{}'", path.display().to_string().replace('\'', "'\\''"));
-    #[cfg(windows)]
-    let mut cmd = {
-        let mut c = std::process::Command::new("cmd");
-        c.arg("/C").arg(format!("{editor_cmd} {quoted_path}"));
-        c
-    };
-    #[cfg(not(windows))]
-    let mut cmd = {
-        let mut c = std::process::Command::new("sh");
-        c.arg("-c").arg(format!("{editor_cmd} {quoted_path}"));
-        c
-    };
+    let mut cmd = libra_core::utils::shell_cmd::build_shell_command(
+        editor_cmd,
+        &[path.as_os_str().to_os_string()],
+    )
+    .map_err(|error| editor::EditorError::Launch {
+        editor: editor_cmd.to_string(),
+        detail: error.to_string(),
+    })?;
     if options.suppress_output {
         cmd.stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
@@ -5166,7 +5169,11 @@ pub(crate) async fn edit_message_file_encoded(
                 Ok(ensure_commit_message_utf8(&raw_bytes))
             }
         }
-        _ => Err(editor::EditorError::Aborted {
+        Err(error) => Err(editor::EditorError::Launch {
+            editor: editor_cmd.to_string(),
+            detail: error.to_string(),
+        }),
+        Ok(_) => Err(editor::EditorError::Aborted {
             editor: editor_cmd.to_string(),
         }),
     }
@@ -6247,9 +6254,16 @@ async fn gather_commit_porcelain(
         .await
         .map(|c| c.to_relative())
         .map_err(|e| to_err(e.to_string()))?;
-    let mut unstaged = status::changes_to_be_staged()
-        .map(|c| c.to_relative())
-        .map_err(|e| to_err(e.to_string()))?;
+    let file_mode = crate::internal::config::core_file_mode_tolerant_outer()
+        .await
+        .map_err(|error| CommitError::InvalidConfig(error.to_string()))?;
+    let symlinks_enabled = crate::internal::config::core_symlinks_tolerant_outer()
+        .await
+        .map_err(|error| CommitError::InvalidConfig(error.to_string()))?;
+    let mut unstaged =
+        status::changes_to_be_staged_with_file_mode_and_symlinks(file_mode, symlinks_enabled)
+            .map(|c| c.to_relative())
+            .map_err(|e| to_err(e.to_string()))?;
     match untracked_files {
         status::UntrackedFiles::No => unstaged.new.clear(),
         status::UntrackedFiles::Normal => {
@@ -8154,10 +8168,13 @@ fn auto_stage_tracked_changes(
     persist_objects: bool,
     cache_preview_objects: bool,
     file_mode: bool,
+    symlinks_enabled: bool,
 ) -> Result<bool, CommitError> {
-    let mut pending = status::changes_to_be_staged_with_file_mode(file_mode).map_err(|e| {
-        CommitError::AutoStage(format!("failed to determine working tree status: {e}"))
-    })?;
+    let mut pending =
+        status::changes_to_be_staged_with_file_mode_and_symlinks(file_mode, symlinks_enabled)
+            .map_err(|e| {
+                CommitError::AutoStage(format!("failed to determine working tree status: {e}"))
+            })?;
     let index_path = path::index();
     let mut index = Index::load(&index_path)
         .map_err(|e| CommitError::IndexLoad(format!("failed to load index: {}", e)))?;

@@ -65,11 +65,14 @@ LFS-managed files are automatically downloaded from the LFS server when restorin
 Tracked symlinks are restored as symlinks on Unix for source tree, index, and
 conflict-stage restores. The stored blob bytes are used directly as the link
 target and are not interpreted as a path to open during restore, which avoids
-writing through a link that points outside the worktree. `--merge` conflict
-marker rebuilds also replace an existing worktree symlink before writing the
-regular marker file. Platforms that cannot create symlinks return an explicit
-unsupported diagnostic instead of materializing a regular file containing the
-target text.
+writing through a link that points outside the worktree. When
+`core.symlinks=false` (the default on Windows), a `120000` entry is restored as
+a regular file containing the raw target bytes instead, matching Git; status
+comparison treats that regular-file representation as clean. `--merge`
+conflict marker rebuilds also replace an existing worktree symlink before
+writing the regular marker file. With `core.symlinks=true`, platforms that
+cannot create symlinks (including Windows) report an unsupported diagnostic
+instead of silently writing a regular file.
 
 Restored files carry the source entry's permission bits: `100755` is created executable (`0777` before the process `umask`), `100644` plain (`0666` before `umask`), so `umask 077` yields `700`/`600`. Replacing an existing file goes through a same-directory temp file and rename, which also clears a stale execute bit (plan issues/470 FM-01).
 

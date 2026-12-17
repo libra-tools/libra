@@ -4940,6 +4940,7 @@ fn worktree_entry_matches_target_nofollow(
     rel_path: &std::path::Path,
     target_hash: ObjectHash,
     target_mode: git_internal::internal::object::tree::TreeItemMode,
+    symlinks_enabled: bool,
 ) -> bool {
     use std::os::fd::AsRawFd;
 
@@ -4950,11 +4951,34 @@ fn worktree_entry_matches_target_nofollow(
     else {
         return false;
     };
+
+    let regular_file_matches = |expected_executable: Option<bool>| {
+        let Ok((mut file, st)) = open_regular_file_nofollow_at(parent_fd.as_raw_fd(), &c_leaf)
+        else {
+            return false;
+        };
+        if let Some(want_exec) = expected_executable {
+            let actual_exec = (stat_mode_u32(st.st_mode) & 0o111) != 0;
+            if actual_exec != want_exec {
+                return false;
+            }
+        }
+        let actual_hash = crate::command::calc_regular_file_blob_hash_from_file(
+            &mut file,
+            workdir,
+            workdir_root,
+            rel_path,
+        )
+        .ok()
+        .flatten();
+        actual_hash == Some(target_hash)
+    };
+
     match target_mode {
         TreeItemMode::Tree => true,
         TreeItemMode::Commit => fstatat_nofollow(parent_fd.as_raw_fd(), &c_leaf)
             .is_ok_and(|st| (st.st_mode & libc::S_IFMT) == libc::S_IFDIR),
-        TreeItemMode::Link => {
+        TreeItemMode::Link if symlinks_enabled => {
             let Ok(st) = fstatat_nofollow(parent_fd.as_raw_fd(), &c_leaf) else {
                 return false;
             };
@@ -4967,25 +4991,11 @@ fn worktree_entry_matches_target_nofollow(
             };
             Blob::from_content_bytes(target_bytes).id == target_hash
         }
-        TreeItemMode::Blob | TreeItemMode::BlobExecutable => {
-            let Ok((mut file, st)) = open_regular_file_nofollow_at(parent_fd.as_raw_fd(), &c_leaf)
-            else {
-                return false;
-            };
-            let want_exec = matches!(target_mode, TreeItemMode::BlobExecutable);
-            if ((stat_mode_u32(st.st_mode) & 0o111) != 0) != want_exec {
-                return false;
-            }
-            crate::command::calc_regular_file_blob_hash_from_file(
-                &mut file,
-                workdir,
-                workdir_root,
-                rel_path,
-            )
-            .ok()
-            .flatten()
-                == Some(target_hash)
-        }
+        // With `core.symlinks=false` (also supported on Unix), link entries are
+        // materialized as regular files containing the link target bytes.
+        TreeItemMode::Link => regular_file_matches(None),
+        TreeItemMode::Blob => regular_file_matches(Some(false)),
+        TreeItemMode::BlobExecutable => regular_file_matches(Some(true)),
     }
 }
 
@@ -5139,11 +5149,18 @@ fn worktree_entry_matches_target_with_meta(
     meta: &std::fs::Metadata,
     target_hash: ObjectHash,
     target_mode: git_internal::internal::object::tree::TreeItemMode,
+    symlinks_enabled: bool,
 ) -> bool {
     use git_internal::internal::object::tree::TreeItemMode;
     let file_type = meta.file_type();
     let mode_matches = match target_mode {
-        TreeItemMode::Link => file_type.is_symlink(),
+        TreeItemMode::Link => {
+            if symlinks_enabled {
+                file_type.is_symlink()
+            } else {
+                file_type.is_file() && !file_type.is_symlink()
+            }
+        }
         TreeItemMode::Blob => file_type.is_file() && checkout_blob_exec_matches(meta, false),
         TreeItemMode::BlobExecutable => {
             file_type.is_file() && checkout_blob_exec_matches(meta, true)
@@ -5276,6 +5293,9 @@ impl WorktreeRestoreSnapshot {
                     .with_stable_code(StableErrorCode::IoReadFailed),
             )
         })?;
+        let symlinks_enabled = crate::internal::config::core_symlinks()
+            .await
+            .map_err(CheckoutError::DelegatedCli)?;
         let storage_dir = crate::utils::util::try_get_storage_path(None)
             .map_err(|_| CheckoutError::DelegatedCli(CliError::repo_not_found()))?;
         let index_path = crate::utils::path::try_index().map_err(|err| {
@@ -5401,6 +5421,7 @@ impl WorktreeRestoreSnapshot {
                 rel_path,
                 target_hash,
                 target_mode,
+                symlinks_enabled,
             );
             #[cfg(not(unix))]
             let worktree_matches = {
@@ -5412,6 +5433,7 @@ impl WorktreeRestoreSnapshot {
                             &meta,
                             target_hash,
                             target_mode,
+                            symlinks_enabled,
                         )
                     })
             };
@@ -5555,6 +5577,7 @@ impl WorktreeRestoreSnapshot {
                         rel_path,
                         target_hash,
                         target_mode,
+                        symlinks_enabled,
                     ) {
                         continue;
                     }
@@ -5700,6 +5723,7 @@ impl WorktreeRestoreSnapshot {
                                 &meta,
                                 target_hash,
                                 target_mode,
+                                symlinks_enabled,
                             ) {
                                 continue;
                             }
@@ -5847,12 +5871,8 @@ impl WorktreeRestoreSnapshot {
                         ));
                         continue;
                     }
-                    Ok(meta) => {
-                        let remove_res = if meta.is_dir() && !meta.file_type().is_symlink() {
-                            fs::remove_dir(&abs)
-                        } else {
-                            crate::utils::atomic_write::remove_file_allow_readonly(&abs)
-                        };
+                    Ok(_) => {
+                        let remove_res = crate::utils::worktree_blob::remove_worktree_entry(&abs);
                         if let Err(err) = remove_res
                             && err.kind() != io::ErrorKind::NotFound
                         {
@@ -5921,8 +5941,7 @@ impl WorktreeRestoreSnapshot {
                     }
                     if let Ok(meta) = fs::symlink_metadata(&abs)
                         && !(meta.is_dir() && !meta.file_type().is_symlink())
-                        && let Err(err) =
-                            crate::utils::atomic_write::remove_file_allow_readonly(&abs)
+                        && let Err(err) = crate::utils::worktree_blob::remove_worktree_entry(&abs)
                     {
                         conflicts.push(format!(
                             "failed to clear '{}' before restoring directory during worktree rollback: {err}",
@@ -6008,12 +6027,9 @@ impl WorktreeRestoreSnapshot {
                             ));
                             continue;
                         }
-                        if let Ok(meta) = fs::symlink_metadata(&abs) {
-                            let clear_res = if meta.is_dir() && !meta.file_type().is_symlink() {
-                                fs::remove_dir(&abs)
-                            } else {
-                                crate::utils::atomic_write::remove_file_allow_readonly(&abs)
-                            };
+                        if fs::symlink_metadata(&abs).is_ok() {
+                            let clear_res =
+                                crate::utils::worktree_blob::remove_worktree_entry(&abs);
                             if let Err(err) = clear_res
                                 && err.kind() != io::ErrorKind::NotFound
                             {
@@ -6109,12 +6125,9 @@ impl WorktreeRestoreSnapshot {
                             ));
                             continue;
                         }
-                        if let Ok(meta) = fs::symlink_metadata(&abs) {
-                            let clear_res = if meta.is_dir() && !meta.file_type().is_symlink() {
-                                fs::remove_dir(&abs)
-                            } else {
-                                crate::utils::atomic_write::remove_file_allow_readonly(&abs)
-                            };
+                        if fs::symlink_metadata(&abs).is_ok() {
+                            let clear_res =
+                                crate::utils::worktree_blob::remove_worktree_entry(&abs);
                             if let Err(err) = clear_res
                                 && err.kind() != io::ErrorKind::NotFound
                             {
@@ -7599,6 +7612,9 @@ async fn checkout_merge_to_target(
                 .with_stable_code(StableErrorCode::IoReadFailed),
         )
     })?;
+    let symlinks_enabled = crate::internal::config::core_symlinks()
+        .await
+        .map_err(CheckoutError::DelegatedCli)?;
     let storage_dir = crate::utils::util::try_get_storage_path(None)
         .map_err(|_| CheckoutError::DelegatedCli(CliError::repo_not_found()))?;
     let storage = crate::utils::util::try_objects_storage().map_err(|err| {
@@ -7750,7 +7766,7 @@ async fn checkout_merge_to_target(
                                 IndexEntry::new_from_blob(path_key.clone(), t_hash, size as u32);
                             entry.mode = checkout_tree_mode_to_index_mode(t_mode);
                             crate::utils::index_ext::update_preserving_flags(&mut new_index, entry);
-                            if matches!(t_mode, TreeItemMode::Link) {
+                            if matches!(t_mode, TreeItemMode::Link) && symlinks_enabled {
                                 wt_actions.push(PendingWorktreeAction::WriteSymlink {
                                     rel_path: rel_path.clone(),
                                     target: payload,

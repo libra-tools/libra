@@ -1,0 +1,507 @@
+//! Cross-platform shell command construction for user-configured editors,
+//! filters, textconv helpers, and other external tools.
+//!
+//! On Unix the configured command is evaluated by `/bin/sh -c` and appended
+//! arguments are passed positionally through `"$@"`, so file names never need
+//! to be interpolated into shell source. On Windows the command runs through
+//! `cmd.exe /V:OFF /S /C` with a single raw command line whose arguments are
+//! escaped for both `cmd.exe` and the MSVCRT argv parser.
+
+use std::{
+    ffi::{OsStr, OsString},
+    io,
+    process::Command,
+};
+
+use anyhow::{Result, anyhow};
+
+/// The null device name expected by external tools on this platform.
+pub fn null_device_path() -> &'static str {
+    if cfg!(windows) { "NUL" } else { "/dev/null" }
+}
+
+fn needs_windows_cmd_escaping(arg: &str) -> bool {
+    arg.is_empty()
+        || arg.chars().any(|ch| {
+            matches!(
+                ch,
+                ' ' | '\t'
+                    | '^'
+                    | '&'
+                    | '|'
+                    | '<'
+                    | '>'
+                    | '('
+                    | ')'
+                    | '"'
+                    | '%'
+                    | '!'
+                    | ';'
+                    | ','
+                    | '='
+            )
+        })
+}
+
+/// Escape a single forwarded argument for safe appending to a Windows
+/// `cmd.exe /C` command line.
+///
+/// Compiled unconditionally on all platforms so Windows command-injection
+/// defenses are continuously unit-tested on Linux/macOS CI as well as Windows.
+///
+/// Rules:
+/// 1. Rejects `\0`, `\r`, and `\n` with `Err` because `cmd.exe` cannot safely
+///    quote NUL bytes or command-terminating line breaks.
+/// 2. Empty arguments become `""`.
+/// 3. Non-empty arguments containing no `cmd.exe` metacharacters or whitespace
+///    pass through unchanged.
+/// 4. All other arguments are encoded as double-quoted chunks (`"..."`) so
+///    `cmd.exe` treats `& | < > ( ) ^ ; , =`, spaces, and tabs as literal text
+///    while MSVCRT `CommandLineToArgvW` preserves single-argument boundaries,
+///    breaking outside double quotes around characters that remain active
+///    inside `cmd.exe` quotes:
+///    - `"` -> `\^"` (escaped for both `cmd.exe` and MSVCRT without toggling
+///      `cmd.exe` quote state),
+///    - `%` -> `^%` (prevents `%VAR%` environment expansion, which `cmd.exe`
+///      still evaluates inside double quotes), and
+///    - `!` -> `^!` (prevents `!VAR!` delayed expansion).
+/// 5. Trailing backslashes immediately preceding any closing `"` are doubled
+///    per MSVCRT `CommandLineToArgvW` quoting rules.
+pub fn escape_windows_cmd_arg(arg: &str) -> Result<String> {
+    if arg.contains(['\0', '\r', '\n']) {
+        return Err(anyhow!(
+            "shell command argument contains unsupported control character (NUL, CR, or LF)"
+        ));
+    }
+    if arg.is_empty() {
+        return Ok("\"\"".to_string());
+    }
+    if !needs_windows_cmd_escaping(arg) {
+        return Ok(arg.to_string());
+    }
+
+    let mut out = String::with_capacity(arg.len() + 4);
+    let mut chunk = String::new();
+
+    let flush_chunk = |out: &mut String, chunk: &mut String| {
+        if chunk.is_empty() {
+            return;
+        }
+        out.push('"');
+        out.push_str(chunk);
+        let trailing_bs = chunk.chars().rev().take_while(|&c| c == '\\').count();
+        for _ in 0..trailing_bs {
+            out.push('\\');
+        }
+        out.push('"');
+        chunk.clear();
+    };
+
+    for ch in arg.chars() {
+        match ch {
+            '"' => {
+                flush_chunk(&mut out, &mut chunk);
+                out.push_str("\\^\"");
+            }
+            '%' => {
+                flush_chunk(&mut out, &mut chunk);
+                out.push_str("^%");
+            }
+            '!' => {
+                flush_chunk(&mut out, &mut chunk);
+                out.push_str("^!");
+            }
+            other => chunk.push(other),
+        }
+    }
+    flush_chunk(&mut out, &mut chunk);
+
+    Ok(out)
+}
+
+/// Strip a Win32 verbatim path prefix (`\\?\`) before passing a path to an
+/// external program. `\\?\UNC\server\share` becomes `\\server\share`.
+pub fn strip_windows_verbatim_prefix(value: &str) -> String {
+    let Some(rest) = value.strip_prefix(r"\\?\") else {
+        return value.to_string();
+    };
+    if rest
+        .get(..4)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("UNC\\"))
+    {
+        format!(r"\\{}", &rest[4..])
+    } else {
+        rest.to_string()
+    }
+}
+
+#[cfg(windows)]
+fn normalize_windows_command_text(command: &str) -> String {
+    let mut out = String::with_capacity(command.len());
+    let mut rest = command;
+    while let Some(index) = rest.find(r"\\?\") {
+        out.push_str(&rest[..index]);
+        let after = &rest[index + 4..];
+        if after
+            .get(..4)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("UNC\\"))
+        {
+            out.push_str(r"\\");
+            rest = &after[4..];
+        } else {
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn normalize_windows_argument(arg: &OsStr) -> Result<String> {
+    let Some(text) = arg.to_str() else {
+        return Err(anyhow!(
+            "shell command argument contains invalid UTF-8 and cannot be safely quoted for cmd.exe"
+        ));
+    };
+    Ok(strip_windows_verbatim_prefix(text))
+}
+
+/// Build the Windows `cmd.exe /C` command body for a configured command and
+/// its forwarded arguments. Compiled unconditionally so escaping behavior is
+/// covered by unit tests on every platform.
+pub fn format_windows_shell_command(command: &str, args: &[OsString]) -> Result<String> {
+    if command.contains('\0') {
+        return Err(anyhow!("shell command contains NUL byte"));
+    }
+    let mut full = command.to_string();
+    for raw in args {
+        let normalized = normalize_windows_argument(raw)?;
+        let escaped = escape_windows_cmd_arg(&normalized)?;
+        full.push(' ');
+        full.push_str(&escaped);
+    }
+    Ok(full)
+}
+
+#[cfg(windows)]
+fn windows_cmd_for_full_line(full: &str) -> Command {
+    use std::os::windows::process::CommandExt as _;
+
+    let mut command = Command::new("cmd.exe");
+    // `/V:OFF` disables delayed `!VAR!` expansion; `/S` deterministically
+    // strips only the single outer quote pair around `full` so `cmd.exe`
+    // parses `full` without MSVCRT `\"` mangling.
+    command
+        .arg("/V:OFF")
+        .arg("/S")
+        .arg("/C")
+        .raw_arg(format!("\"{full}\""));
+    command
+}
+
+#[cfg(windows)]
+fn windows_noop_command(command: &str) -> Option<Command> {
+    let code = match command.trim() {
+        ":" | "true" | "true.exe" => 0,
+        "false" | "false.exe" => 1,
+        _ => return None,
+    };
+    Some(windows_cmd_for_full_line(&format!("exit /B {code}")))
+}
+
+#[cfg(windows)]
+fn split_direct_windows_command(command: &str) -> Option<(&str, &str)> {
+    let lower = command.to_ascii_lowercase();
+    for extension in [".exe", ".cmd", ".bat", ".com"] {
+        let mut search_from = 0usize;
+        while let Some(relative) = lower[search_from..].find(extension) {
+            let end = search_from + relative + extension.len();
+            if end < command.len() && command.as_bytes()[end].is_ascii_whitespace() {
+                let candidate = &command[..end];
+                if std::path::Path::new(candidate).is_file() {
+                    return Some((candidate, &command[end..]));
+                }
+            }
+            search_from = end;
+            if search_from >= lower.len() {
+                break;
+            }
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn prepare_windows_command_body(command: &str) -> Result<String> {
+    if command.contains('\0') {
+        return Err(anyhow!("shell command contains NUL byte"));
+    }
+    let normalized = normalize_windows_command_text(command);
+    let trimmed = normalized.trim();
+    if trimmed.is_empty() {
+        return Err(anyhow!("shell command is empty"));
+    }
+    if !trimmed.starts_with('"') {
+        if std::path::Path::new(trimmed).is_file() {
+            return escape_windows_cmd_arg(trimmed);
+        }
+        if let Some((executable, rest)) = split_direct_windows_command(trimmed) {
+            return Ok(format!("{}{rest}", escape_windows_cmd_arg(executable)?));
+        }
+    }
+    Ok(normalized)
+}
+
+/// Build a `Command` that runs `command` through the platform shell and
+/// appends `args` without interpolating them into shell source.
+pub fn build_shell_command(command: &str, args: &[OsString]) -> Result<Command> {
+    if command.contains('\0') {
+        return Err(anyhow!("shell command contains NUL byte"));
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        for arg in args {
+            if arg.as_bytes().contains(&0) {
+                return Err(anyhow!(
+                    "shell command argument contains unsupported NUL control character"
+                ));
+            }
+        }
+        let mut process = Command::new("sh");
+        if args.is_empty() {
+            process.arg("-c").arg(command);
+        } else {
+            process
+                .arg("-c")
+                .arg(format!("{command} \"$@\""))
+                .arg("sh")
+                .args(args);
+        }
+        Ok(process)
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt as _;
+
+        for arg in args {
+            if arg.encode_wide().any(|unit| unit == 0) {
+                return Err(anyhow!(
+                    "shell command argument contains unsupported NUL control character"
+                ));
+            }
+        }
+        if let Some(noop) = windows_noop_command(command) {
+            return Ok(noop);
+        }
+        let body = prepare_windows_command_body(command)?;
+        let full = format_windows_shell_command(&body, args)?;
+        Ok(windows_cmd_for_full_line(&full))
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = args;
+        Err(anyhow!(
+            "shell command execution is unsupported on this platform"
+        ))
+    }
+}
+
+/// Build a `Command` that executes an already-formatted shell script with no
+/// additional positional arguments.
+pub fn build_shell_script(script: &OsStr) -> io::Result<Command> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        if script.as_bytes().contains(&0) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "shell script contains an interior NUL byte",
+            ));
+        }
+        let mut process = Command::new("sh");
+        process.arg("-c").arg(script);
+        Ok(process)
+    }
+
+    #[cfg(windows)]
+    {
+        let Some(text) = script.to_str() else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Windows shell script is not valid UTF-8",
+            ));
+        };
+        if text.contains('\0') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "shell script contains an interior NUL byte",
+            ));
+        }
+        let normalized = normalize_windows_command_text(text);
+        Ok(windows_cmd_for_full_line(&normalized))
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = script;
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "shell command execution is unsupported on this platform",
+        ))
+    }
+}
+
+/// Quote one argument for interpolation into a platform shell script. Unix
+/// preserves arbitrary non-UTF-8 path bytes inside single quotes; Windows uses
+/// `cmd.exe` double-quote escaping and removes any `\\?\` prefix first.
+pub fn quote_shell_argument(value: &OsStr) -> Result<OsString> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
+
+        let bytes = value.as_bytes();
+        if bytes.contains(&0) {
+            return Err(anyhow!("shell argument contains an interior NUL byte"));
+        }
+        let mut quoted = Vec::with_capacity(bytes.len() + 2);
+        quoted.push(b'\'');
+        for byte in bytes {
+            if *byte == b'\'' {
+                quoted.extend_from_slice(b"'\\''");
+            } else {
+                quoted.push(*byte);
+            }
+        }
+        quoted.push(b'\'');
+        Ok(OsString::from_vec(quoted))
+    }
+
+    #[cfg(windows)]
+    {
+        let normalized = normalize_windows_argument(value)?;
+        Ok(OsString::from(escape_windows_cmd_arg(&normalized)?))
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = value;
+        Err(anyhow!(
+            "shell argument quoting is unsupported on this platform"
+        ))
+    }
+}
+
+/// Replace every occurrence of `placeholder` in `command` with a
+/// platform-quoted representation of `value`.
+pub fn expand_shell_placeholder(
+    command: &str,
+    placeholder: &str,
+    value: &OsStr,
+) -> Result<OsString> {
+    if placeholder.is_empty() {
+        return Err(anyhow!("shell placeholder must not be empty"));
+    }
+    let quoted = quote_shell_argument(value)?;
+    let mut out = OsString::new();
+    let mut rest = command;
+    while let Some(index) = rest.find(placeholder) {
+        out.push(&rest[..index]);
+        out.push(&quoted);
+        rest = &rest[index + placeholder.len()..];
+    }
+    out.push(rest);
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_command_builder_uses_double_quotes_without_posix_single_quotes() {
+        let formatted = format_windows_shell_command(
+            "notepad.exe",
+            &[OsString::from(r"\\?\C:\Users\Test User\COMMIT EDITMSG")],
+        )
+        .expect("format windows command");
+        assert_eq!(
+            formatted,
+            r#"notepad.exe "C:\Users\Test User\COMMIT EDITMSG""#
+        );
+        assert!(
+            !formatted.contains('\''),
+            "POSIX single quotes leak into cmd: {formatted}"
+        );
+    }
+
+    #[test]
+    fn windows_command_builder_escapes_metacharacters_and_preserves_apostrophes() {
+        let formatted = format_windows_shell_command(
+            "tool.cmd",
+            &[OsString::from(r"C:\tmp\it's & %TEMP%!.txt")],
+        )
+        .expect("format windows command");
+        assert!(formatted.contains("it's"), "{formatted}");
+        assert!(formatted.contains("^%"), "{formatted}");
+        assert!(formatted.contains("^!"), "{formatted}");
+        assert!(formatted.contains('"'), "{formatted}");
+        assert!(!formatted.contains("'C:"), "{formatted}");
+    }
+
+    #[test]
+    fn windows_verbatim_prefixes_are_stripped_before_execution() {
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"\\?\C:\temp with spaces\message.txt"),
+            r"C:\temp with spaces\message.txt"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"\\?\UNC\server\share\dir\message.txt"),
+            r"\\server\share\dir\message.txt"
+        );
+        assert_eq!(
+            format_windows_shell_command(
+                "editor.exe",
+                &[OsString::from(r"\\?\C:\a b\message.txt")]
+            )
+            .expect("format path"),
+            r#"editor.exe "C:\a b\message.txt""#
+        );
+    }
+
+    #[test]
+    fn null_device_matches_platform() {
+        assert_eq!(
+            null_device_path(),
+            if cfg!(windows) { "NUL" } else { "/dev/null" }
+        );
+    }
+
+    #[test]
+    fn shell_command_arguments_round_trip_spaces_and_quotes() {
+        let mut command = build_shell_command("echo", &[OsString::from("a path with spaces")])
+            .expect("build shell command");
+        let output = command.output().expect("execute shell command");
+        assert!(
+            output.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(
+            stdout.trim_end_matches(['\r', '\n']).trim_matches('"'),
+            "a path with spaces"
+        );
+    }
+
+    #[test]
+    fn command_and_arguments_reject_nul() {
+        assert!(build_shell_command("echo\0bad", &[]).is_err());
+        assert!(build_shell_command("echo", &[OsString::from("bad\0arg")]).is_err());
+        assert!(format_windows_shell_command("echo", &[OsString::from("bad\0arg")]).is_err());
+    }
+}

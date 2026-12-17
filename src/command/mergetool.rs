@@ -488,9 +488,16 @@ fn run_tool(tool: &ToolSelection, files: &TemporaryFiles) -> CliResult<bool> {
     let status = if let Some(command) = &tool.command {
         // Do not substitute file paths into `command`: Git evaluates this
         // trusted config through a shell and exposes paths only as variables.
-        Command::new("sh")
-            .arg("-c")
-            .arg(command)
+        let mut process =
+            libra_core::utils::shell_cmd::build_shell_script(std::ffi::OsStr::new(command))
+                .map_err(|error| {
+                    CliError::failure(format!(
+                        "failed to start merge tool '{}': {error}",
+                        tool.name
+                    ))
+                    .with_stable_code(StableErrorCode::IoReadFailed)
+                })?;
+        process
             .env("BASE", &files.base)
             .env("LOCAL", &files.local)
             .env("REMOTE", &files.remote)

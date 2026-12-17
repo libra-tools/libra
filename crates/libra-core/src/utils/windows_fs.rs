@@ -468,6 +468,23 @@ pub fn open_at(parent: &File, name: &OsStr, directory: bool) -> io::Result<File>
     )
 }
 
+/// Exclusively create a new regular file beneath an already-pinned ordinary
+/// directory without resolving any ancestor pathname. The caller owns the
+/// returned write handle and is responsible for syncing and closing it.
+pub fn create_new_file_at(parent: &File, name: &OsStr) -> io::Result<File> {
+    validate_component(name)?;
+    open_relative_handle(
+        parent,
+        name,
+        GENERIC_WRITE | FILE_READ_ATTRIBUTES,
+        FILE_CREATE,
+        FILE_SHARE_READ,
+        null(),
+        FILE_NON_DIRECTORY_FILE,
+        true,
+    )
+}
+
 pub fn open_mutable_at(parent: &File, name: &OsStr) -> io::Result<File> {
     open_relative(
         parent,
@@ -855,7 +872,7 @@ pub fn rename_file_at(
 }
 
 /// Publish a verified file over an existing entry, replacing it atomically.
-pub(crate) fn rename_file_at_replacing(
+pub fn rename_file_at_replacing(
     source_parent: &File,
     source_name: &OsStr,
     expected_identity: (u64, u64),

@@ -1518,6 +1518,9 @@ fn editor_error_to_cli(error: editor::EditorError) -> CliError {
         editor::EditorError::ReadBuffer { .. } => {
             CliError::fatal(error.to_string()).with_stable_code(StableErrorCode::IoReadFailed)
         }
+        editor::EditorError::Launch { .. } => {
+            CliError::fatal(error.to_string()).with_stable_code(StableErrorCode::IoWriteFailed)
+        }
         editor::EditorError::Aborted { .. } => CliError::failure(error.to_string())
             .with_stable_code(StableErrorCode::RepoStateInvalid)
             .with_hint("the sequence editor exited without saving a todo list"),

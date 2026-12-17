@@ -220,8 +220,12 @@ pub(crate) fn clear_ancestor_files(workdir: &Path, relative: &Path) -> Result<()
         }
         let full = workdir.join(ancestor);
         match fs::symlink_metadata(&full) {
-            Ok(meta) if !meta.is_dir() && !meta.file_type().is_symlink() => {
-                crate::utils::atomic_write::remove_file_allow_readonly(&full).map_err(|error| {
+            Ok(meta)
+                if !meta.is_dir()
+                    && !meta.file_type().is_symlink()
+                    && !crate::utils::worktree_blob::metadata_is_directory_reparse(&meta) =>
+            {
+                crate::utils::worktree_blob::remove_worktree_entry(&full).map_err(|error| {
                     format!(
                         "failed to replace the file {} with a directory: {error}",
                         ancestor.display()
@@ -238,8 +242,10 @@ pub(crate) fn clear_write_target(full: &Path) -> Result<(), String> {
     let Ok(meta) = fs::symlink_metadata(full) else {
         return Ok(());
     };
-    if meta.file_type().is_symlink() {
-        return crate::utils::atomic_write::remove_file_allow_readonly(full).map_err(|error| {
+    if meta.file_type().is_symlink()
+        || crate::utils::worktree_blob::metadata_is_directory_reparse(&meta)
+    {
+        return crate::utils::worktree_blob::remove_worktree_entry(full).map_err(|error| {
             format!(
                 "failed to replace symbolic link {}: {error}",
                 full.display()
@@ -269,7 +275,10 @@ pub(crate) fn refuse_symlink_components(workdir: &Path, relative: &Path) -> Resu
         if dir.as_os_str().is_empty() {
             break;
         }
-        if fs::symlink_metadata(workdir.join(dir)).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        if fs::symlink_metadata(workdir.join(dir)).is_ok_and(|meta| {
+            meta.file_type().is_symlink()
+                || crate::utils::worktree_blob::metadata_is_directory_reparse(&meta)
+        }) {
             return Err(format!(
                 "refusing to write '{}' through the symbolic link '{}'",
                 relative.display(),
@@ -295,8 +304,10 @@ pub(crate) fn refuse_symlink_traversal(
                 break;
             }
             if !removed.contains(&dir.to_path_buf())
-                && fs::symlink_metadata(workdir.join(dir))
-                    .is_ok_and(|meta| meta.file_type().is_symlink())
+                && fs::symlink_metadata(workdir.join(dir)).is_ok_and(|meta| {
+                    meta.file_type().is_symlink()
+                        || crate::utils::worktree_blob::metadata_is_directory_reparse(&meta)
+                })
             {
                 return Err(PullMergeError::WorkdirReset(format!(
                     "refusing to touch '{}' through the symbolic link '{}'",
@@ -354,7 +365,10 @@ pub(crate) fn directory_content_outside(
                     entry.path().display()
                 ))
             })?;
-            if file_type.is_dir() && !file_type.is_symlink() {
+            let is_directory_reparse = fs::symlink_metadata(entry.path()).is_ok_and(|meta| {
+                crate::utils::worktree_blob::metadata_is_directory_reparse(&meta)
+            });
+            if file_type.is_dir() && !file_type.is_symlink() && !is_directory_reparse {
                 stack.push(entry.path());
                 continue;
             }
@@ -372,7 +386,10 @@ pub(crate) fn directory_content_outside(
 }
 
 pub(crate) fn remove_empty_dir_tree(dir: &Path) -> std::io::Result<()> {
-    if fs::symlink_metadata(dir)?.file_type().is_symlink() {
+    let meta = fs::symlink_metadata(dir)?;
+    if meta.file_type().is_symlink()
+        || crate::utils::worktree_blob::metadata_is_directory_reparse(&meta)
+    {
         return Err(std::io::Error::other(format!(
             "{} is a symbolic link",
             dir.display()
@@ -381,7 +398,9 @@ pub(crate) fn remove_empty_dir_tree(dir: &Path) -> std::io::Result<()> {
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let file_type = entry.file_type()?;
-        if file_type.is_dir() && !file_type.is_symlink() {
+        let is_directory_reparse = fs::symlink_metadata(entry.path())
+            .is_ok_and(|meta| crate::utils::worktree_blob::metadata_is_directory_reparse(&meta));
+        if file_type.is_dir() && !file_type.is_symlink() && !is_directory_reparse {
             remove_empty_dir_tree(&entry.path())?;
         } else {
             return Err(std::io::Error::other(format!(
@@ -467,16 +486,10 @@ pub(crate) async fn reset_workdir_tracked_only(
         // `exists()` FOLLOWS symlinks, so a dangling tracked link would
         // survive and then block the write of a path beneath it (MG-04: a
         // tracked symlink `foo` giving way to the directory `foo/`).
-        if let Ok(meta) = fs::symlink_metadata(&full_path) {
-            if meta.file_type().is_dir() {
-                fs::remove_dir(&full_path).map_err(|error| {
-                    PullMergeError::WorkdirReset(format!("failed to remove directory: {error}"))
-                })?;
-            } else {
-                crate::utils::atomic_write::remove_file_allow_readonly(&full_path).map_err(
-                    |error| PullMergeError::WorkdirReset(format!("failed to remove file: {error}")),
-                )?;
-            }
+        if fs::symlink_metadata(&full_path).is_ok() {
+            crate::utils::worktree_blob::remove_worktree_entry(&full_path).map_err(|error| {
+                PullMergeError::WorkdirReset(format!("failed to remove entry: {error}"))
+            })?;
             prune_empty_parents(&workdir, path_buf);
         }
     }

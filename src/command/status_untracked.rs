@@ -202,6 +202,7 @@ pub(crate) fn collect_status_worktree_changes_with_snapshot(
         include_ignored,
         ignore_case,
         file_mode,
+        crate::internal::config::default_core_symlinks(),
         &mut budget,
     )
 }
@@ -212,6 +213,7 @@ pub(crate) fn collect_status_worktree_changes_with_snapshot_bounded(
     include_ignored: bool,
     ignore_case: bool,
     file_mode: bool,
+    symlinks_enabled: bool,
     budget: &mut ScanPathBudget,
 ) -> Result<StatusWorktreeChanges, StatusError> {
     let workdir = util::try_working_dir().map_err(|source| StatusError::Workdir { source })?;
@@ -229,6 +231,7 @@ pub(crate) fn collect_status_worktree_changes_with_snapshot_bounded(
         &mut io_blocked,
         index_file_mtime,
         file_mode,
+        symlinks_enabled,
         &mut mode_fix_candidates,
         budget,
     )?;
@@ -365,6 +368,7 @@ fn collect_tracked_worktree_changes(
     io_blocked: &mut Vec<crate::command::status_probe::IoBlockedEvent>,
     index_file_mtime: Option<std::time::SystemTime>,
     file_mode: bool,
+    symlinks_enabled: bool,
     mode_fix_candidates: &mut Vec<PathBuf>,
     budget: &mut ScanPathBudget,
 ) -> Result<(Changes, Vec<PathBuf>), StatusError> {
@@ -475,7 +479,15 @@ fn collect_tracked_worktree_changes(
             continue;
         }
         if stage0_entry.is_some_and(|entry| {
-            (entry.mode & 0o170000 == 0o120000) != metadata.is_symlink || metadata.is_dir
+            let index_is_link = entry.mode & 0o170000 == 0o120000;
+            if index_is_link && !symlinks_enabled {
+                // With core.symlinks=false a 120000 entry is expected to be a
+                // regular file containing the target bytes. Compare its
+                // content below instead of reporting a spurious mode change.
+                metadata.is_symlink || metadata.is_dir || !metadata.is_file
+            } else {
+                index_is_link != metadata.is_symlink || metadata.is_dir
+            }
         }) {
             if !budget.try_take() {
                 break;

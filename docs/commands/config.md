@@ -848,6 +848,21 @@ libra config set core.filemode false
 libra config get core.filemode
 ```
 
+## The `core.symlinks` Key
+
+`core.symlinks` controls how Git `120000` (symlink) tree entries are
+materialized in the working tree. Unset, it defaults to `true` on Unix and
+`false` on Windows and other non-Unix platforms. When `false`, checkout,
+restore, and reset write the raw link target bytes as a regular file instead of
+failing with an unsupported-symlink error, matching Git's
+`core.symlinks=false` behavior. Invalid boolean values fail those commands
+closed before they mutate the index or working tree.
+
+```bash
+libra config set core.symlinks false
+libra config get core.symlinks
+```
+
 ## The `protocol.version` Key
 
 `protocol.version` selects the Git wire protocol version Libra negotiates over
