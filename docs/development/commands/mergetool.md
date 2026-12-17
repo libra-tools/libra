@@ -2,7 +2,7 @@
 
 ## Surface
 
-`Commands::Mergetool` dispatches to `command::mergetool::execute_safe`. It is a worktree mutation: successful paths change the worktree and the current worktree's index, but never refs or merge state. `--tool-help` renders the five built-in descriptions (`vimdiff`, `nvimdiff`, `meld`, `vscode`, `opendiff`) and their default PATH availability.
+`Commands::Mergetool` dispatches to `command::mergetool::execute_safe`. It is a worktree mutation: successful paths change the worktree and the current worktree's index, but never refs or merge state. `--tool-help` renders the five built-in descriptions (`vimdiff`, `nvimdiff`, `meld`, `vscode`, `opendiff`) and their default PATH availability via `utils::path::find_executable_on_path` (`builtin_executable_names` maps `vscode` to `code`/`vscode`; Windows probes `$env:PATHEXT` plus `.exe`/`.cmd`/`.bat`/`.com`). It is handled before repository discovery and bypasses the repository preflight, matching Git outside a repository.
 
 ## Resolution protocol
 

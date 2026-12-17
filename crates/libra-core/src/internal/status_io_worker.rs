@@ -1132,6 +1132,7 @@ mod tests {
             crate::utils::attributes::ConversionAttributeContext {
                 configured: None,
                 info: vec![],
+                eol: crate::utils::worktree_conversion::EolConfig::default(),
             },
             Some(super::ConversionIndex {
                 oid,

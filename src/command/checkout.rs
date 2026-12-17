@@ -1,6 +1,8 @@
 //! Handles checkout-style flows to show the current branch, switch to existing branches, or create and switch to a new one using restore utilities.
 
 use std::{collections::HashSet, path::PathBuf};
+#[cfg(unix)]
+use std::{io, path::Path};
 
 use clap::Parser;
 use git_internal::{hash::ObjectHash, internal::object::commit::Commit};
@@ -7520,6 +7522,32 @@ fn precheck_checkout_merge_worktree_paths_unix(
     Ok(())
 }
 
+#[cfg(unix)]
+fn checkout_smudge_error(rel_path: &Path, error: io::Error) -> CheckoutError {
+    CheckoutError::DelegatedCli(
+        CliError::fatal(format!(
+            "failed to convert line endings for '{}': {error}",
+            rel_path.display()
+        ))
+        .with_stable_code(StableErrorCode::IoWriteFailed),
+    )
+}
+
+#[cfg(unix)]
+fn prepare_checkout_write_bytes(
+    workdir: &Path,
+    rel_path: &Path,
+    bytes: Vec<u8>,
+) -> Result<Vec<u8>, CheckoutError> {
+    crate::utils::worktree_conversion::smudge_worktree_bytes(
+        workdir,
+        rel_path,
+        bytes,
+        crate::utils::worktree_conversion::current_eol_config(),
+    )
+    .map_err(|error| checkout_smudge_error(rel_path, error))
+}
+
 /// `checkout -m/--merge <branch|commit>` (`CSR-12`, #713): three-way merges
 /// local modifications between current `HEAD` and `target_commit`, writing
 /// cleanly merged results or conflict markers + index stages 1/2/3, with
@@ -8174,7 +8202,12 @@ async fn checkout_merge_to_target(
 
                         match payload {
                             PendingPayload::Inline(bytes) => {
-                                let mut cursor = Cursor::new(bytes.as_slice());
+                                let smudged = prepare_checkout_write_bytes(
+                                    &workdir,
+                                    rel_path,
+                                    bytes.clone(),
+                                )?;
+                                let mut cursor = Cursor::new(smudged.as_slice());
                                 write_worktree_file_atomic_nofollow_reader(
                                     workdir_root.as_raw_fd(),
                                     rel_path,
@@ -8187,25 +8220,63 @@ async fn checkout_merge_to_target(
                                 .map_err(CheckoutError::DelegatedCli)?;
                             }
                             PendingPayload::SpoolFile { path, .. } => {
-                                let mut spool_file = fs::File::open(path).map_err(|err| {
-                                    CheckoutError::DelegatedCli(
-                                        CliError::fatal(format!(
-                                            "failed to open spooled file for '{}': {err}",
-                                            rel_path.display()
-                                        ))
-                                        .with_stable_code(StableErrorCode::IoReadFailed),
+                                let config =
+                                    crate::utils::worktree_conversion::current_eol_config();
+                                let policy =
+                                    crate::utils::worktree_conversion::worktree_smudge_policy(
+                                        &workdir, rel_path, config,
                                     )
-                                })?;
-                                write_worktree_file_atomic_nofollow_reader(
-                                    workdir_root.as_raw_fd(),
-                                    rel_path,
-                                    &mut spool_file,
-                                    *executable,
-                                    None,
-                                    None,
-                                    *allow_replace_symlink,
-                                )
-                                .map_err(CheckoutError::DelegatedCli)?;
+                                    .map_err(|error| checkout_smudge_error(rel_path, error))?;
+                                if matches!(
+                                    policy,
+                                    crate::utils::worktree_conversion::SmudgePolicy::Preserve
+                                ) {
+                                    let mut spool_file = fs::File::open(path).map_err(|err| {
+                                        CheckoutError::DelegatedCli(
+                                            CliError::fatal(format!(
+                                                "failed to open spooled file for '{}': {err}",
+                                                rel_path.display()
+                                            ))
+                                            .with_stable_code(StableErrorCode::IoReadFailed),
+                                        )
+                                    })?;
+                                    write_worktree_file_atomic_nofollow_reader(
+                                        workdir_root.as_raw_fd(),
+                                        rel_path,
+                                        &mut spool_file,
+                                        *executable,
+                                        None,
+                                        None,
+                                        *allow_replace_symlink,
+                                    )
+                                    .map_err(CheckoutError::DelegatedCli)?;
+                                } else {
+                                    let bytes = fs::read(path).map_err(|err| {
+                                        CheckoutError::DelegatedCli(
+                                            CliError::fatal(format!(
+                                                "failed to read spooled file for '{}': {err}",
+                                                rel_path.display()
+                                            ))
+                                            .with_stable_code(StableErrorCode::IoReadFailed),
+                                        )
+                                    })?;
+                                    let smudged =
+                                        crate::utils::worktree_conversion::smudge_worktree_bytes(
+                                            &workdir, rel_path, bytes, config,
+                                        )
+                                        .map_err(|error| checkout_smudge_error(rel_path, error))?;
+                                    let mut cursor = Cursor::new(smudged.as_slice());
+                                    write_worktree_file_atomic_nofollow_reader(
+                                        workdir_root.as_raw_fd(),
+                                        rel_path,
+                                        &mut cursor,
+                                        *executable,
+                                        None,
+                                        None,
+                                        *allow_replace_symlink,
+                                    )
+                                    .map_err(CheckoutError::DelegatedCli)?;
+                                }
                             }
                             PendingPayload::BlobRef { hash, expected_len } => {
                                 let bytes = load_blob_bytes_with_limit(
@@ -8215,7 +8286,9 @@ async fn checkout_merge_to_target(
                                     rel_path,
                                     "target blob",
                                 )?;
-                                let mut cursor = Cursor::new(bytes.as_slice());
+                                let smudged =
+                                    prepare_checkout_write_bytes(&workdir, rel_path, bytes)?;
+                                let mut cursor = Cursor::new(smudged.as_slice());
                                 write_worktree_file_atomic_nofollow_reader(
                                     workdir_root.as_raw_fd(),
                                     rel_path,

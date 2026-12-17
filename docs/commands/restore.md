@@ -17,6 +17,8 @@ libra restore --pathspec-from-file <FILE> [OPTIONS]
 
 `libra restore` restores files in the working tree or index from a given source. By default (when neither `--staged` nor `--worktree` is specified), it restores files in the working tree from the index -- effectively discarding unstaged changes. With `--staged`, it restores the index from HEAD (or the specified `--source`), which unstages files. With both `-S` and `-W`, it restores both the index and working tree simultaneously.
 
+Worktree writes apply the shared smudge conversion for `text`/`eol` attributes and `core.autocrlf`/`core.eol` (preserving binary payloads for `text=auto`/`autocrlf=true`), and `status` compares the converted worktree using the matching clean rules so a normalized file reports clean.
+
 For new workflows, use `libra restore` directly. `libra checkout -- <path>` and `libra checkout <tree-ish> -- <path>` are accepted only as Git-compatible aliases for this path-restore behavior.
 
 A staged restore (`--staged`) removes an intent-to-add entry (`libra add -N`)

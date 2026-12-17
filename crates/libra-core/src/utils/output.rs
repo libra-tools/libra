@@ -17,7 +17,7 @@ use indicatif::{ProgressBar, ProgressStyle};
 use serde::Serialize;
 
 use crate::utils::{
-    error::{CliError, CliResult, StableErrorCode},
+    error::{CliError, CliResult, StableErrorCode, is_broken_pipe_io_error},
     json::normalize_json_value,
 };
 
@@ -122,7 +122,7 @@ fn write_json_command_envelope<W: Write, T: Serialize>(
 /// Convert stdout write failures into CLI errors. BrokenPipe is not an error for
 /// Unix pipelines: it means the downstream consumer intentionally stopped early.
 pub fn stdout_write_error(action: &str, error: io::Error) -> CliError {
-    if error.kind() == io::ErrorKind::BrokenPipe {
+    if is_broken_pipe_io_error(&error) {
         return CliError::silent_exit(0);
     }
     CliError::fatal(format!("failed to {action}: {error}"))
@@ -130,7 +130,9 @@ pub fn stdout_write_error(action: &str, error: io::Error) -> CliError {
 }
 
 fn stdout_json_error(action: &str, error: serde_json::Error) -> CliError {
-    if error.io_error_kind() == Some(io::ErrorKind::BrokenPipe) {
+    if error.io_error_kind() == Some(io::ErrorKind::BrokenPipe)
+        || crate::utils::error::message_indicates_broken_pipe(&error.to_string())
+    {
         return CliError::silent_exit(0);
     }
     CliError::internal(format!("failed to {action}: {error}"))

@@ -1876,7 +1876,7 @@ pub(crate) async fn migrate_one_worktree(
         // cannot prove the entry durable, abort with the backup removed and
         // the legacy link untouched.
         if let Err(error) = fsync_parent_strict(&backup) {
-            let _ = fs::remove_file(&backup);
+            let _ = remove_legacy_directory_link(&backup);
             return Err(WorktreeError::IoWrite(format!(
                 "cannot durably record the backup link ({error}); migration aborted with \
                   the legacy link untouched"
@@ -1931,7 +1931,7 @@ pub(crate) async fn migrate_one_worktree(
                 && fs::canonicalize(&backup).ok().as_deref()
                     == Some(canonical_storage.as_path()) =>
         {
-            fs::remove_file(&backup).map_err(|error| {
+            remove_legacy_directory_link(&backup).map_err(|error| {
                 WorktreeError::IoWrite(format!(
                     "migrated, but the legacy backup '{}' could not be removed: {error}; \
                       remove it and rerun `worktree repair --confirm`",
@@ -3178,7 +3178,7 @@ pub(crate) async fn recover_pending_intents(
                     match fs::symlink_metadata(&prepared) {
                         Err(error) if error.kind() == io::ErrorKind::NotFound => {
                             if is_legacy_link(&backup)
-                                && let Err(remove_error) = fs::remove_file(&backup)
+                                && let Err(remove_error) = remove_legacy_directory_link(&backup)
                             {
                                 resolve_row = false;
                                 notes.push(format!(
@@ -3197,7 +3197,7 @@ pub(crate) async fn recover_pending_intents(
                         Ok(meta) if meta.is_dir() && is_our_marker(&prepared) => {
                             let mut backup_leaked = false;
                             if is_legacy_link(&backup)
-                                && let Err(remove_error) = fs::remove_file(&backup)
+                                && let Err(remove_error) = remove_legacy_directory_link(&backup)
                             {
                                 backup_leaked = true;
                                 resolve_row = false;
@@ -3236,7 +3236,7 @@ pub(crate) async fn recover_pending_intents(
                             // marker was already removed. Both roll back.
                             let mut backup_leaked = false;
                             if is_legacy_link(&backup)
-                                && let Err(remove_error) = fs::remove_file(&backup)
+                                && let Err(remove_error) = remove_legacy_directory_link(&backup)
                             {
                                 backup_leaked = true;
                                 resolve_row = false;
@@ -3418,6 +3418,22 @@ pub(crate) async fn recover_pending_intents(
     Ok(recovered)
 }
 
+/// Remove a legacy `.libra` link while respecting Windows reparse-point type:
+/// directory symlinks and junctions must be removed with `remove_dir`.
+fn remove_legacy_directory_link(path: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+
+        const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+        let metadata = fs::symlink_metadata(path)?;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_DIRECTORY != 0 {
+            return fs::remove_dir(path);
+        }
+    }
+    fs::remove_file(path)
+}
+
 pub(crate) async fn finish_migration_recovery(
     target: &Path,
     backup: &Path,
@@ -3445,7 +3461,8 @@ pub(crate) async fn finish_migration_recovery(
                     backup.display()
                 ));
             }
-            fs::remove_file(backup).map_err(|e| format!("cannot remove the backup: {e}"))?;
+            remove_legacy_directory_link(backup)
+                .map_err(|e| format!("cannot remove the backup: {e}"))?;
         }
         Ok(_) => {
             return Err(format!(

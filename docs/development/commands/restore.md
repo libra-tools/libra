@@ -73,6 +73,7 @@ restore --merge checks every matched path before it writes the index or the work
 - overlay 模式（`--overlay`/`--no-overlay`，`overrides_with` 切换、`args.overlay` 取最后生效值）：`run_restore` 把 `overlay` 透传给 `restore_worktree_tracked` / `restore_index_tracked`。⚠️ 两个发现集（`get_worktree_deleted_files_in_filters` / `get_index_deleted_files_in_filters_typed`）发现的是「source 中存在但目标缺失」需要**重建/新增**的路径（命名虽叫 "deleted"），两种模式都必须计算，否则 overlay 无法重建本地已删除的 source 文件。overlay 语义**仅**通过门控真正的删除分支实现：worktree 的 `else if !overlay && index.tracked(.., 0) { fs::remove_file }` 与 index 的 `else if !overlay { index.remove }`。故 overlay 仍创建/更新 source 提供的所有路径，只是不移除 source 中缺失的已跟踪路径；overlay=false（默认）保持原有「移除 source 中缺失的已跟踪路径」语义。10+ 个 `RestoreArgs` 构造点新增 `overlay: false` 字段。
 - Symlink restore：source/index/conflict-stage target 中 mode `120000` 的条目不会被当作普通 blob 文件写入，而是按 blob 字节创建 symlink；匹配判断使用 `symlink_metadata` 与 `calc_file_blob_hash`，dangling symlink 不会被误判为缺失。恢复普通文件以及 `--merge` 冲突标记文件前会移除现有 symlink，避免跟随 symlink 覆盖外部目标。
 
+- checkout/restore smudge 写回（#1151 / WIN-P2-02）：`worktree_conversion::smudge_bytes` 与 clean 转换对称，按 `.gitattributes`（`text`、`text=auto`、`eol=lf|crlf`、`-text`、`binary`）及 `core.autocrlf=true|input|false`、`core.eol=crlf|lf|native` 决定写回行尾；`text=auto` 与 `autocrlf=true` 对含 NUL 的内容保持原样。`restore`（普通、filtered、冲突标记与 legacy 路径）、`checkout`、`checkout-index`、`clone`、`sparse-checkout` 和 `write_worktree_blob` 统一走共享 smudge，`status`/`restore` 比较使用对应 clean 规则；回归见 `tests/windows_p2_polish_test.rs` 与 `worktree_conversion` 单测。
 
 ## 还未实现的功能
 

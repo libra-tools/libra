@@ -1119,6 +1119,8 @@ pub(crate) fn try_all_attribute_states_beneath(
 pub struct ConversionAttributeContext {
     pub configured: Option<PathBuf>,
     pub info: Vec<PathBuf>,
+    #[serde(default)]
+    pub eol: crate::utils::worktree_conversion::EolConfig,
 }
 
 impl ConversionAttributeContext {
@@ -1158,6 +1160,7 @@ impl ConversionAttributeContext {
         Ok(Self {
             configured: global_attributes_path(workdir),
             info,
+            eol: crate::utils::worktree_conversion::current_eol_config(),
         })
     }
 }
@@ -1209,6 +1212,14 @@ pub(crate) fn attribute_states_beneath_with_context(
         }
         let cache = slot.as_mut().ok_or_else(|| io::Error::other("conversion attribute cache unavailable"))?;
         let mut states = BTreeMap::new();
+        let apply = |states: &mut BTreeMap<String, AttributeState>,
+                     assignment: &AttributeAssignment| {
+            if assignment.state == AttributeState::Unspecified {
+                states.remove(&assignment.name);
+            } else {
+                states.insert(assignment.name.clone(), assignment.state.clone());
+            }
+        };
         for source in sources {
             let rules = if let Ok(relative) = source.path.strip_prefix(workdir) {
                 strict_source_rules(root, relative, &source.base, cache, killable)
@@ -1230,10 +1241,11 @@ pub(crate) fn attribute_states_beneath_with_context(
             for rule in rules.iter() {
                 if !attribute_rule_matches_file(rule, &absolute) { continue; }
                 for assignment in &rule.assignments {
-                    if assignment.state == AttributeState::Unspecified {
-                        states.remove(&assignment.name);
-                    } else {
-                        states.insert(assignment.name.clone(), assignment.state.clone());
+                    apply(&mut states, assignment);
+                    if assignment.name == "binary" && assignment.state == AttributeState::Set {
+                        for macro_assignment in builtin_binary_macro() {
+                            apply(&mut states, &macro_assignment);
+                        }
                     }
                 }
             }
@@ -1252,7 +1264,8 @@ pub(crate) fn conversion_sources_fingerprint(
     context: &ConversionAttributeContext,
 ) -> io::Result<String> {
     let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
-    hash.update(format!("conversion-v2:{:?}", beneath_root_identity(workdir, root)?).as_bytes());
+    hash.update(format!("conversion-v3:{:?}", beneath_root_identity(workdir, root)?).as_bytes());
+    hash.update(context.eol.fingerprint().as_bytes());
     let mut sources = Vec::new();
     sources.extend(context.configured.iter().cloned());
     for directory in directories {

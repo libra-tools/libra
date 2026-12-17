@@ -50,13 +50,13 @@ use windows_sys::{
             FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO,
             FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
             FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX, FILE_FLAG_BACKUP_SEMANTICS,
-            FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
-            FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK, FILE_WRITE_ATTRIBUTES,
-            FileBasicInfo, FileDispositionInfo, FileDispositionInfoEx, GetFileAttributesW,
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+            FILE_SHARE_WRITE, FILE_TYPE_DISK, FILE_WRITE_ATTRIBUTES, FileBasicInfo,
+            FileDispositionInfo, FileDispositionInfoEx, GetFileAttributesW,
             GetFileInformationByHandle, GetFileInformationByHandleEx, GetFileType,
             GetFinalPathNameByHandleW, INVALID_FILE_ATTRIBUTES, LOCKFILE_EXCLUSIVE_LOCK,
-            LOCKFILE_FAIL_IMMEDIATELY, LockFileEx, OPEN_EXISTING, SYNCHRONIZE,
-            SetFileAttributesW, SetFileInformationByHandle,
+            LOCKFILE_FAIL_IMMEDIATELY, LockFileEx, OPEN_EXISTING, SYNCHRONIZE, SetFileAttributesW,
+            SetFileInformationByHandle, UnlockFileEx,
         },
         System::{
             IO::{IO_STATUS_BLOCK, OVERLAPPED},
@@ -1493,6 +1493,53 @@ pub fn try_lock(file: &File) -> io::Result<bool> {
     Err(error)
 }
 
+/// Return `true` when a live exclusive lock over the requested byte range
+/// conflicts with an existing lock held by another process. A successful probe
+/// immediately unlocks before returning `false`.
+pub fn byte_range_lock_conflicts(file: &File, offset: u64, length: u64) -> io::Result<bool> {
+    let length_low = length as u32;
+    let length_high = (length >> 32) as u32;
+    // SAFETY: `OVERLAPPED` is zero-initialized and owned on this stack for the
+    // duration of both synchronous LockFileEx/UnlockFileEx calls.
+    let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
+    // The zeroed OVERLAPPED is valid, and these assignments initialize the
+    // offset-bearing arm of its union before LockFileEx/UnlockFileEx.
+    overlapped.Anonymous.Anonymous.Offset = offset as u32;
+    overlapped.Anonymous.Anonymous.OffsetHigh = (offset >> 32) as u32;
+    let acquired = unsafe {
+        LockFileEx(
+            file.as_raw_handle(),
+            LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+            0,
+            length_low,
+            length_high,
+            &mut overlapped,
+        )
+    };
+    if acquired != 0 {
+        // SAFETY: `overlapped` still identifies the range just acquired.
+        if unsafe {
+            UnlockFileEx(
+                file.as_raw_handle(),
+                0,
+                length_low,
+                length_high,
+                &mut overlapped,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        return Ok(false);
+    }
+    let error = io::Error::last_os_error();
+    if error.raw_os_error() == Some(ERROR_LOCK_VIOLATION as i32) {
+        Ok(true)
+    } else {
+        Err(error)
+    }
+}
+
 /// Acquire a blocking exclusive LockFileEx lock on byte zero.
 pub(crate) fn lock_blocking(file: &File) -> io::Result<()> {
     // SAFETY: OVERLAPPED is zeroed for byte zero; synchronous disk handle stays live.
@@ -1543,6 +1590,12 @@ pub fn ensure_directory_not_publicly_writable(path: &Path) -> io::Result<()> {
             ));
         }
         for_each_allowed_ace(acl, |allowed| {
+            // An inherit-only ACE applies to children, not to this directory's
+            // own write/delete rights.
+            const INHERIT_ONLY_ACE: u8 = 0x08;
+            if allowed.Header.AceFlags & INHERIT_ONLY_ACE != 0 {
+                return Ok(());
+            }
             let sid = std::ptr::addr_of!(allowed.SidStart).cast_mut().cast();
             const WRITE_RIGHTS: u32 = 0x4000_0000 | 0x1000_0000 | 0x000D_0046;
             if allowed.Mask & WRITE_RIGHTS != 0

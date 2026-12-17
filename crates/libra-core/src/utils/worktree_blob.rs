@@ -23,7 +23,9 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use crate::utils::atomic_stream::StreamingAtomicFile;
+use crate::utils::{
+    atomic_stream::StreamingAtomicFile, attributes, beneath, util, worktree_conversion,
+};
 
 /// POSIX creation permission bits for one tracked blob entry mode (`100755` ->
 /// `0o777`, `100644` -> `0o666`), letting the kernel apply the process `umask`.
@@ -131,11 +133,50 @@ impl Write for WorktreeFileWriter {
     }
 }
 
+fn smudged_worktree_content(path: &Path, content: &[u8]) -> io::Result<Option<Vec<u8>>> {
+    let Ok(workdir) = util::try_working_dir() else {
+        return Ok(None);
+    };
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        workdir.join(path)
+    };
+    let Ok(relative) = absolute.strip_prefix(&workdir) else {
+        return Ok(None);
+    };
+    if relative.as_os_str().is_empty()
+        || relative
+            .components()
+            .any(|component| !matches!(component, std::path::Component::Normal(_)))
+    {
+        return Ok(None);
+    }
+    let root = beneath::open_root(&workdir)?;
+    let attributes = attributes::try_all_attribute_states_beneath(&workdir, &root, relative)?;
+    let config = worktree_conversion::current_eol_config();
+    let policy = worktree_conversion::resolve_smudge_policy(&attributes, config);
+    if matches!(policy, worktree_conversion::SmudgePolicy::Preserve) {
+        return Ok(None);
+    }
+    Ok(Some(worktree_conversion::smudge_bytes(
+        content.to_vec(),
+        &attributes,
+        config,
+    )))
+}
+
 /// Write `content` to `path` as a regular file with the entry-mode permissions
-/// (see [`WorktreeFileWriter`]).
+/// (see [`WorktreeFileWriter`]), applying checkout EOL conversion selected by
+/// `.gitattributes` and `core.autocrlf`/`core.eol` when `path` is inside the
+/// current worktree.
 pub fn write_worktree_blob(path: &Path, content: &[u8], executable: bool) -> io::Result<()> {
+    let smudged = smudged_worktree_content(path, content)?;
     let mut writer = WorktreeFileWriter::create(path, executable)?;
-    writer.write_all(content)?;
+    match smudged {
+        Some(smudged) => writer.write_all(&smudged)?,
+        None => writer.write_all(content)?,
+    }
     writer.finish()
 }
 
