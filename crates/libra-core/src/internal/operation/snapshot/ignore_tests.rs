@@ -73,6 +73,8 @@ impl Fixture {
 fn run_case(name: &str) {
     // Given: setup happens before the child deadline and never changes parent CWD/env.
     let directory = tempfile::tempdir().expect("isolated child directory");
+    let child_temp = directory.path().join("temp");
+    fs::create_dir_all(&child_temp).expect("isolated child temp directory");
     let root = directory
         .path()
         .canonicalize()
@@ -116,7 +118,8 @@ fn run_case(name: &str) {
     let stdout = fs::File::create(&stdout_path).expect("stdout log");
     let stderr = fs::File::create(&stderr_path).expect("stderr log");
     let executable = std::env::current_exe().expect("libtest executable");
-    let child = Command::new(executable)
+    let mut command = Command::new(executable);
+    command
         .arg("--exact")
         .arg(CHILD_TEST)
         .arg("--nocapture")
@@ -124,20 +127,44 @@ fn run_case(name: &str) {
         .env_clear()
         .env(CHILD_ENV, name)
         .env(READY_ENV, &ready_path)
-        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
         .env("LIBRA_HOME", root.join("libra-home"))
         .env("XDG_CONFIG_HOME", home.join(".config"))
         .env("LIBRA_CONFIG_GLOBAL_DB", home.join("global.db"))
         .env("LIBRA_CONFIG_SYSTEM_DB", home.join("system.db"))
         .env("LIBRA_TEST", "1")
-        .env("LANG", "C")
-        .env("LC_ALL", "C")
         .current_dir(&repo)
         .stdin(Stdio::null())
         .stdout(stdout)
-        .stderr(stderr)
-        .spawn()
-        .expect("spawn exact child test");
+        .stderr(stderr);
+    #[cfg(windows)]
+    command
+        .env(
+            "SystemRoot",
+            std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into()),
+        )
+        .env(
+            "WINDIR",
+            std::env::var_os("WINDIR").unwrap_or_else(|| "C:\\Windows".into()),
+        )
+        .env(
+            "COMSPEC",
+            std::env::var_os("COMSPEC").unwrap_or_else(|| "C:\\Windows\\System32\\cmd.exe".into()),
+        )
+        .env(
+            "PATHEXT",
+            std::env::var_os("PATHEXT").unwrap_or_else(|| ".COM;.EXE;.BAT;.CMD".into()),
+        )
+        .env("TEMP", &child_temp)
+        .env("TMP", &child_temp)
+        .env("USERPROFILE", &home)
+        .env("HOME", &home)
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default());
+    #[cfg(not(windows))]
+    command
+        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+        .env("LANG", "C")
+        .env("LC_ALL", "C");
+    let child = command.spawn().expect("spawn exact child test");
     let mut child = ChildGuard(Some(child));
 
     // When: potentially blocking ignore reads execute only in the supervised child.

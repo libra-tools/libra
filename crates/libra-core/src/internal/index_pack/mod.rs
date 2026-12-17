@@ -79,6 +79,9 @@ pub fn complete_thin_pack_file_with_limits(
         })?;
         pack_bytes.extend_from_slice(&buf[..n]);
     }
+    // Windows cannot replace the pack file while this read handle is still
+    // open, even though the completed bytes are already in memory.
+    drop(reader);
 
     let completed = complete_thin_pack_bytes_with_limits_and_budget(
         &pack_bytes,

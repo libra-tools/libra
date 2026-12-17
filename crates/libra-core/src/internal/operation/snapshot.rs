@@ -1301,6 +1301,11 @@ const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 struct NofollowStat {
     raw: crate::utils::beneath::RawLstat,
     is_reparse_point: bool,
+    /// Windows NTFS change time. Unlike creation time, it advances on content
+    /// or metadata edits, so a same-size edit with restored mtime still fails
+    /// the stat short-circuit.
+    #[cfg(windows)]
+    change_time: Option<SystemTime>,
 }
 
 fn is_symlink_or_reparse_metadata(metadata: &fs::Metadata) -> bool {
@@ -1379,6 +1384,50 @@ fn strip_windows_nt_prefix(path: &Path) -> PathBuf {
     } else {
         path.to_path_buf()
     }
+}
+
+#[cfg(windows)]
+fn windows_file_change_time(file: &fs::File) -> io::Result<SystemTime> {
+    use std::os::windows::io::AsRawHandle;
+
+    use windows_sys::Win32::{
+        Foundation::HANDLE,
+        Storage::FileSystem::{FILE_BASIC_INFO, FileBasicInfo, GetFileInformationByHandleEx},
+    };
+
+    let mut basic = std::mem::MaybeUninit::<FILE_BASIC_INFO>::zeroed();
+    // SAFETY: `file` is live and `basic` is correctly sized writable storage.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle() as HANDLE,
+            FileBasicInfo,
+            basic.as_mut_ptr().cast(),
+            std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the successful query initialized the whole FILE_BASIC_INFO.
+    let change_time = unsafe { basic.assume_init() }.ChangeTime;
+    if change_time < 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "negative Windows file change time",
+        ));
+    }
+    let ticks = change_time as u64;
+    const WINDOWS_TO_UNIX_EPOCH_SECONDS: u64 = 11_644_473_600;
+    let seconds = (ticks / 10_000_000)
+        .checked_sub(WINDOWS_TO_UNIX_EPOCH_SECONDS)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Windows file change time predates the Unix epoch",
+            )
+        })?;
+    let nanos = ((ticks % 10_000_000) * 100) as u32;
+    Ok(UNIX_EPOCH + Duration::new(seconds, nanos))
 }
 
 #[cfg(windows)]
@@ -1476,9 +1525,11 @@ fn lstat_with_reparse_beneath(root_dir: &fs::File, relative: &Path) -> io::Resul
         let meta = file.metadata()?;
         let is_reparse_point = is_symlink_or_reparse_metadata(&meta);
         let raw = crate::utils::beneath::RawLstat::from_metadata(&meta)?;
+        let change_time = windows_file_change_time(&file).ok();
         Ok(NofollowStat {
             raw,
             is_reparse_point,
+            change_time,
         })
     }
 }
@@ -1650,6 +1701,14 @@ fn try_reuse_index_oid_with_stat(
     let (ctime, mtime) = raw_lstat_stat_times(&stat.raw);
     if stat_diff::index_entry_stat_differs(entry, ctime, mtime, stat.raw.len, ctx.index_file_mtime)
     {
+        return Ok(None);
+    }
+    #[cfg(windows)]
+    if let (Some(index_mtime), Some(change_time)) = (ctx.index_file_mtime, stat.change_time) {
+        if change_time >= index_mtime {
+            return Ok(None);
+        }
+    } else {
         return Ok(None);
     }
     if path_has_content_conversion(relative, ctx.worktree_root, ctx.autocrlf) {
@@ -2154,6 +2213,8 @@ mod tests {
         let stat = NofollowStat {
             raw: crate::utils::beneath::RawLstat::from_metadata(&metadata).expect("raw lstat"),
             is_reparse_point: is_symlink_or_reparse_metadata(&metadata),
+            #[cfg(windows)]
+            change_time: Some(UNIX_EPOCH),
         };
         let error = try_reuse_index_oid_with_stat(
             &ShortCircuitCtx {
@@ -3689,6 +3750,8 @@ mod tests {
         let clean_stat = NofollowStat {
             raw: raw.clone(),
             is_reparse_point: false,
+            #[cfg(windows)]
+            change_time: Some(UNIX_EPOCH),
         };
         assert_eq!(
             try_reuse_index_oid_with_stat(&ctx, "reparse.txt", relative, &clean_stat)
@@ -3702,6 +3765,8 @@ mod tests {
         let reparse_stat = NofollowStat {
             raw,
             is_reparse_point: true,
+            #[cfg(windows)]
+            change_time: Some(UNIX_EPOCH),
         };
         let reused = try_reuse_index_oid_with_stat(&ctx, "reparse.txt", relative, &reparse_stat)
             .expect("reparse stat guard must not error");

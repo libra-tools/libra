@@ -12666,7 +12666,7 @@ mod include_and_alias_gic_tests {
         CliConfigOverrides, ConfigIncludeContext, LocalIdentityTarget, MAX_CONFIG_INCLUDE_DEPTH,
         build_shell_alias_command, compute_git_prefix, current_cli_config_entries_expanded,
         escape_windows_cmd_arg, expand_cli_config_overrides_with_includes,
-        format_windows_shell_alias_command, parse_git_ini_text_strict,
+        format_windows_shell_alias_command, normalize_slashes, parse_git_ini_text_strict,
         prepare_shell_alias_invocation, read_branch_name_for_storage,
         resolve_alias_value_with_git_fallback, with_cli_config_overrides,
     };
@@ -12708,6 +12708,7 @@ mod include_and_alias_gic_tests {
         let repo_gitdir = tmp.path().join("work").join(".libra");
         fs::create_dir_all(&repo_gitdir).expect("mkdir gitdir");
 
+        let gitdir_pattern = normalize_slashes(&tmp.path().join("work"));
         let overrides = CliConfigOverrides::parse_all(&[
             format!("include.path={}", inc1.display()),
             format!("includeIf.onbranch:feat/**.path={}", inc2.display()),
@@ -12715,11 +12716,7 @@ mod include_and_alias_gic_tests {
                 "includeIf.onbranch:other.path={}",
                 tmp.path().join("bad.ini").display()
             ),
-            format!(
-                "includeIf.gitdir:{}/.path={}",
-                tmp.path().join("work").display(),
-                inc3.display()
-            ),
+            format!("includeIf.gitdir:{gitdir_pattern}/.path={}", inc3.display()),
         ])
         .expect("parse overrides");
         fs::write(tmp.path().join("bad.ini"), "BROKEN LINE\n").expect("write bad");
@@ -12764,8 +12761,16 @@ mod include_and_alias_gic_tests {
         // 1. Cycle detection
         let a = tmp.path().join("a.ini");
         let b = tmp.path().join("b.ini");
-        fs::write(&a, format!("[include]\n\tpath = {}\n", b.display())).expect("write a");
-        fs::write(&b, format!("[include]\n\tpath = {}\n", a.display())).expect("write b");
+        fs::write(
+            &a,
+            format!("[include]\n\tpath = {}\n", normalize_slashes(&b)),
+        )
+        .expect("write a");
+        fs::write(
+            &b,
+            format!("[include]\n\tpath = {}\n", normalize_slashes(&a)),
+        )
+        .expect("write b");
         let ov_cycle = CliConfigOverrides::parse_all(&[format!("include.path={}", a.display())])
             .expect("parse cycle");
         let err =
@@ -12780,7 +12785,11 @@ mod include_and_alias_gic_tests {
         for i in 0..=(MAX_CONFIG_INCLUDE_DEPTH + 1) {
             let cur = tmp.path().join(format!("d{i}.ini"));
             let next = tmp.path().join(format!("d{}.ini", i + 1));
-            fs::write(&cur, format!("[include]\n\tpath = {}\n", next.display())).expect("write d");
+            fs::write(
+                &cur,
+                format!("[include]\n\tpath = {}\n", normalize_slashes(&next)),
+            )
+            .expect("write d");
         }
         let ov_depth = CliConfigOverrides::parse_all(&[format!(
             "include.path={}",
@@ -12881,21 +12890,27 @@ mod include_and_alias_gic_tests {
         assert_eq!(compute_git_prefix(root, root), "");
         assert_eq!(compute_git_prefix(root, &nested), "sub/dir/");
 
-        let inv = prepare_shell_alias_invocation(
-            "!f() { printf '%s|%s' \"$1\" \"$2\"; }; f",
-            vec!["alpha".into(), "beta".into()],
-        );
-        assert_eq!(inv.shell_body, "f() { printf '%s|%s' \"$1\" \"$2\"; }; f");
-        let mut cmd = build_shell_alias_command(&inv).expect("build shell alias command");
-        let out = cmd.output().expect("run shell alias command");
-        assert!(out.status.success());
-        assert_eq!(String::from_utf8_lossy(&out.stdout), "alpha|beta");
+        #[cfg(unix)]
+        {
+            let inv = prepare_shell_alias_invocation(
+                "!f() { printf '%s|%s' \"$1\" \"$2\"; }; f",
+                vec!["alpha".into(), "beta".into()],
+            );
+            assert_eq!(inv.shell_body, "f() { printf '%s|%s' \"$1\" \"$2\"; }; f");
+            let mut cmd = build_shell_alias_command(&inv).expect("build shell alias command");
+            let out = cmd.output().expect("run shell alias command");
+            assert!(out.status.success());
+            assert_eq!(String::from_utf8_lossy(&out.stdout), "alpha|beta");
+        }
 
         let echo_inv = prepare_shell_alias_invocation("!echo hi", vec!["foo".into(), "bar".into()]);
         let mut echo_cmd = build_shell_alias_command(&echo_inv).expect("build echo shell alias");
         let echo_out = echo_cmd.output().expect("run echo shell alias");
         assert!(echo_out.status.success());
-        assert_eq!(String::from_utf8_lossy(&echo_out.stdout), "hi foo bar\n");
+        assert_eq!(
+            String::from_utf8_lossy(&echo_out.stdout).trim_end_matches(['\r', '\n']),
+            "hi foo bar"
+        );
 
         // NUL bytes in forwarded args must be rejected on every platform.
         let nul_inv = prepare_shell_alias_invocation("!echo", vec!["bad\0arg".into()]);

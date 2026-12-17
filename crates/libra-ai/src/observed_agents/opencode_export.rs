@@ -99,7 +99,7 @@ pub const EXPORT_DEADLINE: Duration = Duration::from_secs(30);
 /// Fixed exporter-private paths below the bwrap-provided tmpfs. Ambient HOME
 /// and XDG spelling must never be inherited into this namespace: the only
 /// host state OpenCode may receive is the separately pinned store descriptor.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 const OPENCODE_SANDBOX_ROOT: &str = "/tmp/libra-opencode";
 #[cfg(any(target_os = "linux", test))]
 const OPENCODE_SANDBOX_HOME: &str = "/tmp/libra-opencode/home";
@@ -107,11 +107,11 @@ const OPENCODE_SANDBOX_HOME: &str = "/tmp/libra-opencode/home";
 const OPENCODE_SANDBOX_DATA_HOME: &str = "/tmp/libra-opencode/data";
 #[cfg(any(target_os = "linux", test))]
 const OPENCODE_SANDBOX_CONFIG_HOME: &str = "/tmp/libra-opencode/config";
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 const OPENCODE_SANDBOX_BIN_DIR: &str = "/tmp/libra-opencode/bin";
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 const OPENCODE_SANDBOX_EXPORTER: &str = "/tmp/libra-opencode/bin/opencode";
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 const OPENCODE_SANDBOX_STORE: &str = "/tmp/libra-opencode/data/opencode";
 /// The host-side bwrap process must not inherit an arbitrary repository cwd.
 /// The bwrap argv has its own fixed private filesystem layout; `/usr` is the
@@ -2571,7 +2571,7 @@ fn assemble_sandboxed_export(
 /// in particular, the PID namespace, network isolation, parent-death controls,
 /// mount-option arities, writable FD bind, and exact exporter tail must remain
 /// canonical before the bwrap command delimiter.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 fn remove_opencode_bwrap_new_session(
     command: &mut Vec<String>,
     expected_exporter_fd: i32,
@@ -2864,7 +2864,7 @@ fn insert_opencode_private_sandbox_args(command: &mut Vec<String>, exporter_fd: 
 /// escape the fixed mount target. `--bind-fd` makes bwrap consume the known
 /// setup FD; the feature probe in [`resolve_trusted_bwrap`] verifies that the
 /// payload cannot retain or traverse it before this production path is usable.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 fn replace_opencode_path_fd_binds(
     command: &mut [String],
     expected_writable_binds: &[(i32, PathBuf)],
@@ -2926,7 +2926,7 @@ fn replace_opencode_path_fd_binds(
 /// Fixed, empty paths within the private bwrap tmpfs. Keep this list ordered:
 /// the bwrap `--dir` operands form a parent-before-child chain and the argv
 /// grammar below requires this exact sequence.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 fn opencode_sandbox_private_dirs() -> Vec<PathBuf> {
     [
         OPENCODE_SANDBOX_ROOT,
@@ -6049,6 +6049,7 @@ printf 'tty=detached'"#,
     /// profile grammar, removes exactly one startup-racy session flag, and
     /// fails closed on a drifted or capability-widened profile rather than
     /// guessing which flag to remove.
+    #[cfg(target_os = "linux")]
     #[test]
     fn opencode_bwrap_argv_requires_canonical_containment_grammar() {
         let exporter = 8_i32;

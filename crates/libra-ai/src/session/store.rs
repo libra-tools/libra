@@ -988,8 +988,8 @@ mod tests {
                 .expect_err("unsafe id must be rejected");
             assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
             assert!(
-                !tmp.path().join("sessions").join(unsafe_id).exists(),
-                "unsafe id must not create a session path: {unsafe_id}"
+                !tmp.path().join("sessions").exists(),
+                "unsafe id must not create the sessions directory or a session path: {unsafe_id}"
             );
         }
     }

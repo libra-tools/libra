@@ -461,21 +461,28 @@ mod tests {
 
     #[test]
     fn codex_argv_matches_section_0_3_2_exactly() {
-        let cmd = build_reviewer_command("codex", &plan()).expect("codex is launchable");
+        let plan = plan();
+        let workspace = plan.workspace_root.display().to_string();
+        let last_message = plan
+            .scratch_dir
+            .join(CODEX_LAST_MESSAGE_FILE)
+            .display()
+            .to_string();
+        let cmd = build_reviewer_command("codex", &plan).expect("codex is launchable");
         assert_eq!(cmd.program, PathBuf::from("codex"));
         assert_eq!(
             cmd.args,
             vec![
-                "exec",
-                "-C",
-                "/ws/root",
-                "--skip-git-repo-check",
-                "--sandbox",
-                "read-only",
-                "--json",
-                "-o",
-                "/runs/r1/reviewers/codex.last-message.raw.tmp",
-                "review the diff",
+                "exec".to_string(),
+                "-C".to_string(),
+                workspace,
+                "--skip-git-repo-check".to_string(),
+                "--sandbox".to_string(),
+                "read-only".to_string(),
+                "--json".to_string(),
+                "-o".to_string(),
+                last_message,
+                "review the diff".to_string(),
             ]
         );
     }

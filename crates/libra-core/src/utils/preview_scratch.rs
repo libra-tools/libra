@@ -196,7 +196,9 @@ mod tests {
         fs::create_dir_all(&stale).expect("create stale run");
         let reservation = stale.join("reservation");
         fs::write(&reservation, b"").expect("create reservation");
-        fs::File::open(&reservation)
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&reservation)
             .expect("open reservation")
             .set_times(
                 FileTimes::new()

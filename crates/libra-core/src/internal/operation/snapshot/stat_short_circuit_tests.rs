@@ -4,7 +4,6 @@
 use std::{
     fs,
     path::{Path, PathBuf},
-    process::Command,
     time::Duration,
 };
 
@@ -124,13 +123,16 @@ fn put_blob(storage: &ClientStorage, bytes: &[u8]) -> ObjectHash {
 }
 
 fn touch_mtime_reference(target: &Path, reference: &Path) {
-    let status = Command::new("touch")
-        .arg("-r")
-        .arg(reference)
-        .arg(target)
-        .status()
-        .expect("spawn touch");
-    assert!(status.success(), "touch -r failed");
+    let reference_time = fs::metadata(reference)
+        .expect("stat mtime reference")
+        .modified()
+        .expect("read mtime reference");
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .open(target)
+        .expect("open mtime target");
+    file.set_times(fs::FileTimes::new().set_modified(reference_time))
+        .expect("set target mtime from reference");
 }
 
 /// Write files, store blobs, then save one index whose mtime is strictly newer.
