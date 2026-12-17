@@ -62,8 +62,29 @@ pub(super) fn resolve_hook_binary_path(input: Option<&str>) -> Result<String> {
 
     let canonical = fs::canonicalize(&path)
         .with_context(|| format!("failed to resolve Libra binary path '{}'", path.display()))?;
+    let canonical = strip_windows_verbatim_prefix(canonical);
 
     Ok(quote_command_path(&canonical))
+}
+
+/// `std::fs::canonicalize` returns `\\?\C:\...` on Windows, which `cmd.exe`
+/// cannot execute as a command path. Rewrite verbatim disk and UNC prefixes to
+/// their ordinary Win32 spelling before persisting the path in hook settings.
+#[cfg(windows)]
+fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
+    let rendered = path.to_string_lossy();
+    if let Some(rest) = rendered.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = rendered.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path
+    }
+}
+
+#[cfg(not(windows))]
+fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
+    path
 }
 
 /// Quote a path for safe inclusion in a shell command stored on disk.
@@ -363,6 +384,34 @@ mod tests {
     /// `write_json_settings` overwrites an existing file atomically:
     /// reading the file after the write yields the new content
     /// (never a partial-write intermediate state).
+    #[cfg(windows)]
+    #[test]
+    fn resolve_hook_binary_path_strips_windows_verbatim_prefix() {
+        let tmp = TempDir::new().expect("tmp dir");
+        let binary = tmp.path().join("libra.exe");
+        fs::write(&binary, b"placeholder").expect("write placeholder binary");
+
+        let canonical = fs::canonicalize(&binary).expect("canonicalize binary");
+        assert!(
+            canonical.to_string_lossy().starts_with(r"\\?\"),
+            "Windows canonicalize should produce a verbatim path: {}",
+            canonical.display()
+        );
+
+        let resolved = resolve_hook_binary_path(Some(
+            binary.to_str().expect("temporary binary path is UTF-8"),
+        ))
+        .expect("resolve hook binary path");
+        assert!(
+            !resolved.contains(r"\\?\"),
+            "hook command path must not contain a verbatim prefix: {resolved}"
+        );
+        assert!(
+            resolved.to_ascii_lowercase().contains("libra.exe"),
+            "resolved command must still point at the binary: {resolved}"
+        );
+    }
+
     #[test]
     fn write_json_settings_overwrites_existing_file() {
         #[derive(Serialize, Default, Debug, PartialEq, Deserialize)]

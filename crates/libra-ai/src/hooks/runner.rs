@@ -1,13 +1,14 @@
 //! Hook runner: spawns hook commands, feeds them JSON, and interprets exit codes.
 //!
 //! The runner is the bridge between Libra's internal lifecycle events and the user's
-//! external scripts. It spawns each matching hook in a `sh -c` subshell, writes the
-//! [`HookInput`] JSON payload to stdin, and translates the resulting exit code into
-//! a [`HookAction`]:
+//! external scripts. It spawns each matching hook in the platform shell (`sh -c` on
+//! Unix, `cmd.exe /V:OFF /S /C` on Windows), writes the [`HookInput`] JSON payload to
+//! stdin, and translates the resulting exit code into a [`HookAction`]:
 //! - `0` - allow.
 //! - `129` - block (PreToolUse only); the rejection reason is read from stdout,
 //!   falling back to `"Blocked by hook"`.
-//! - Any other exit code - error, logged at `warn` level but never blocks.
+//! - Any other exit code, spawn failure, or timeout - for `PreToolUse` this fails
+//!   closed and returns [`HookAction::Block`]; advisory hook kinds only log a warning.
 //!
 //! Hooks are isolated per invocation: the runner uses `kill_on_drop(true)` so a
 //! hook that overruns its `timeout_ms` is terminated together with the pending
@@ -78,9 +79,9 @@ impl HookRunner {
     /// chain and the runner returns the corresponding [`HookAction::Block`].
     ///
     /// Boundary conditions:
-    /// - Hook errors and timeouts are logged but do **not** block. This is a
-    ///   conscious safety/availability trade-off — a misconfigured hook should
-    ///   not strand the user.
+    /// - `PreToolUse` is a security gate: hook errors, spawn failures, timeouts,
+    ///   and non-129 failures all fail closed as [`HookAction::Block`]. A
+    ///   misconfigured or unavailable gate must not silently allow tool use.
     /// - When no hooks match, `HookAction::Allow` is returned without spawning a
     ///   subshell.
     ///
@@ -110,9 +111,15 @@ impl HookRunner {
                 HookResult::Allow => continue,
                 HookResult::Block(reason) => return HookAction::Block(reason),
                 HookResult::Error(err) => {
-                    tracing::warn!("PreToolUse hook '{}' failed: {}", hook.description, err);
-                    // Errors in hooks don't block by default
-                    continue;
+                    tracing::warn!(
+                        "PreToolUse hook '{}' failed closed: {}",
+                        hook.description,
+                        err
+                    );
+                    return HookAction::Block(format!(
+                        "PreToolUse hook '{}' failed closed: {err}",
+                        hook.description
+                    ));
                 }
             }
         }
@@ -183,15 +190,16 @@ impl HookRunner {
         }
     }
 
-    /// Spawn `sh -c <hook.command>`, write the input JSON to stdin, and translate
-    /// the resulting `Output` into a [`HookResult`].
+    /// Spawn the platform hook shell (`sh -c` on Unix, `cmd.exe /V:OFF /S /C`
+    /// on Windows), write the input JSON to stdin, and translate the resulting
+    /// `Output` into a [`HookResult`].
     ///
     /// Boundary conditions:
     /// - Stdin closure (`BrokenPipe`) is treated as benign: a hook that intentionally
     ///   closes stdin still gets to influence outcome via its exit code.
     /// - Other I/O errors propagate up as [`HookResult::Error`].
     /// - The whole future is wrapped in `tokio::time::timeout(timeout_ms)`; on
-    ///   timeout the result is reported as an error rather than a block.
+    ///   timeout the result is reported as an error so `PreToolUse` can fail closed.
     async fn execute_hook(&self, hook: &HookDefinition, input: &HookInput) -> HookResult {
         let input_json = match serde_json::to_string(input) {
             Ok(json) => json,
@@ -201,15 +209,14 @@ impl HookRunner {
         let timeout = Duration::from_millis(hook.timeout_ms);
 
         let result = tokio::time::timeout(timeout, async {
-            let mut child = Command::new("sh")
-                .arg("-c")
-                .arg(&hook.command)
+            let mut command = hook_shell_command(&hook.command);
+            command
                 .current_dir(&self.working_dir)
                 .stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped())
-                .kill_on_drop(true)
-                .spawn()?;
+                .kill_on_drop(true);
+            let mut child = command.spawn()?;
 
             if let Some(mut stdin) = child.stdin.take() {
                 // Hooks receive JSON on stdin, but some hooks intentionally ignore it and
@@ -264,11 +271,36 @@ impl HookRunner {
     }
 }
 
+#[cfg(target_os = "windows")]
+fn hook_shell_command(script: &str) -> Command {
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let shell = std::env::var_os("COMSPEC")
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| std::ffi::OsString::from("cmd.exe"));
+    let mut command = Command::new(shell);
+    // `cmd.exe` does not use CommandLineToArgvW quoting. `/S` strips one outer
+    // quote pair, so append the script raw as `"<script>"` after `/C`.
+    command
+        .arg("/V:OFF")
+        .arg("/S")
+        .arg("/C")
+        .raw_arg(format!("\"{script}\""))
+        .creation_flags(CREATE_NO_WINDOW);
+    command
+}
+
+#[cfg(not(target_os = "windows"))]
+fn hook_shell_command(script: &str) -> Command {
+    let mut command = Command::new("sh");
+    command.arg("-c").arg(script);
+    command
+}
+
 /// Internal result of executing a hook.
 ///
-/// Distinct from [`HookAction`] in that it carries a third `Error` variant —
-/// callers translate `Error` into "log and continue" so misconfigured hooks
-/// cannot wedge the agent.
+/// Distinct from [`HookAction`] in that it carries a third `Error` variant.
+/// `run_pre_tool_use` translates `Error` into a fail-closed [`HookAction::Block`];
+/// advisory hook kinds log it without changing command control flow.
 enum HookResult {
     Allow,
     Block(String),
@@ -314,11 +346,11 @@ mod tests {
     // Scenario: a hook exiting 129 with a JSON message blocks with that reason.
     #[tokio::test]
     async fn test_pre_tool_use_block() {
-        let (runner, _tmp) = make_runner(vec![make_hook(
-            HookEvent::PreToolUse,
-            "shell",
-            r#"exec 0<&-; sleep 0.05; echo "{\"message\":\"dangerous command blocked\"}"; exit 129"#,
-        )]);
+        #[cfg(windows)]
+        let command = r#"echo {"message":"dangerous command blocked"} & exit /b 129"#;
+        #[cfg(not(windows))]
+        let command = r#"exec 0<&-; sleep 0.05; echo "{\"message\":\"dangerous command blocked\"}"; exit 129"#;
+        let (runner, _tmp) = make_runner(vec![make_hook(HookEvent::PreToolUse, "shell", command)]);
 
         let action = runner
             .run_pre_tool_use("shell", serde_json::json!({"command": "rm -rf /"}))
@@ -341,14 +373,18 @@ mod tests {
         assert_eq!(action, HookAction::Allow);
     }
 
-    // Scenario: a hook that exceeds its timeout is killed and treated as Allow,
-    // matching the "errors don't block" rule.
+    // Scenario: a PreToolUse hook that exceeds its timeout is killed and fails
+    // closed so a hung security gate cannot silently allow tool execution.
     #[tokio::test]
     async fn test_pre_tool_use_timeout() {
+        #[cfg(windows)]
+        let command = "ping -n 2 127.0.0.1 >nul";
+        #[cfg(not(windows))]
+        let command = "sleep 10";
         let (runner, _tmp) = make_runner(vec![HookDefinition {
             event: HookEvent::PreToolUse,
             matcher: "*".to_string(),
-            command: "sleep 10".to_string(),
+            command: command.to_string(),
             description: "slow hook".to_string(),
             timeout_ms: 100, // 100ms timeout
             enabled: true,
@@ -357,8 +393,39 @@ mod tests {
         let action = runner
             .run_pre_tool_use("read_file", serde_json::json!({}))
             .await;
-        // Timeout results in error, which doesn't block
-        assert_eq!(action, HookAction::Allow);
+        assert!(action.is_blocked(), "timeout must fail closed: {action:?}");
+        if let HookAction::Block(reason) = action {
+            assert!(reason.contains("timed out"), "unexpected reason: {reason}");
+        }
+    }
+
+    // Scenario: a missing hook binary or non-zero exit returns HookResult::Error
+    // and PreToolUse must deny instead of falling through to Allow.
+    #[tokio::test]
+    async fn test_pre_tool_use_execution_error_is_fail_closed() {
+        #[cfg(windows)]
+        let command = "exit /b 7";
+        #[cfg(not(windows))]
+        let command = "exit 7";
+        let (runner, _tmp) = make_runner(vec![make_hook(HookEvent::PreToolUse, "shell", command)]);
+
+        let action = runner
+            .run_pre_tool_use("shell", serde_json::json!({"command": "echo ok"}))
+            .await;
+        assert!(
+            action.is_blocked(),
+            "PreToolUse execution error must fail closed: {action:?}"
+        );
+        if let HookAction::Block(reason) = action {
+            assert!(
+                reason.contains("failed closed"),
+                "reason should identify fail-closed behavior: {reason}"
+            );
+            assert!(
+                reason.contains("code 7") || reason.contains("failed to run hook"),
+                "reason should preserve the hook failure: {reason}"
+            );
+        }
     }
 
     // Scenario: hooks whose `enabled` flag is false are skipped without spawning.

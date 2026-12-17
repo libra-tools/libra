@@ -174,10 +174,10 @@ fn build_status_report() -> CliResult<SandboxStatusOutput> {
         }
         "windows" => {
             warnings.push(
-                "Windows restricted-token sandbox is not implemented in the current runtime"
+                "Windows restricted-token sandbox strips administrative privileges and tears down the process tree, but does not provide filesystem or kernel-level network isolation (AppContainer/WFP is required for kernel network isolation)"
                     .to_string(),
             );
-            "windows-restricted-token-unimplemented"
+            "windows-restricted-token"
         }
         _ => {
             warnings.push(format!(
