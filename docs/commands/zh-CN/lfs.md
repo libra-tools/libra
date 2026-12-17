@@ -9,7 +9,7 @@ libra lfs track [<pattern>...]
 libra lfs untrack <path>...
 libra lfs locks [--id <ID>] [--path <PATH>] [--limit <N>]
 libra lfs lock <path>
-libra lfs unlock <path> [--force] [--id <ID>]
+libra lfs unlock [<path>] [--force] [--id <ID>]
 libra lfs ls-files [--long] [--size] [--name-only]
 ```
 
@@ -54,7 +54,7 @@ Listing tracked patterns
     *.psd (.libra_attributes)
 ```
 
-带模式调用时，会将它们追加到根 `.libra_attributes` 文件；如果文件不存在则创建。
+带模式调用时，会将它们追加到根 `.libra_attributes` 文件；如果文件不存在则创建。从子目录提供模式时，会记录为相对仓库根并使用 `/` 分隔的路径。
 
 ### `untrack`
 
@@ -68,7 +68,7 @@ libra lfs untrack "*.png"
 |----------|-------------|
 | `<path>...` | 要从 `.libra_attributes` 中移除的一个或多个模式。 |
 
-从 attributes 文件中移除指定模式的精确匹配。已经作为 LFS 指针提交的文件会保持指针状态，直到正常重新添加。
+从 attributes 文件中移除完全匹配的模式 token，因此 `*.bin` 不会移除 `*.binary`。已经作为 LFS 指针提交的文件会保持指针状态，直到正常重新添加。
 
 ### `locks`
 
@@ -111,7 +111,7 @@ libra lfs lock assets/logo.png
 
 | 参数 | 说明 |
 |----------|-------------|
-| `<path>` | 要锁定的文件路径，相对于仓库根。 |
+| `<path>` | 要锁定的文件路径，可相对于当前目录或仓库根；发送给服务器前会规范为相对仓库根并使用 `/` 分隔的路径。 |
 
 文件必须存在于工作树中。成功时打印 `Locked <path>`。锁定需要对仓库有 push 访问权限。
 
@@ -127,7 +127,7 @@ libra lfs unlock assets/logo.png
 libra lfs unlock assets/logo.png --force
 
 # 按 ID 解锁
-libra lfs unlock assets/logo.png --id 12345
+libra lfs unlock --id 12345
 ```
 
 | 标志 | 短选项 | 长选项 | 说明 |
@@ -135,7 +135,7 @@ libra lfs unlock assets/logo.png --id 12345
 | Force | `-f` | `--force` | 跳过文件存在性和工作树干净性检查。 |
 | ID | `-i` | `--id` | 按 lock ID 解锁，而不是从路径查找 ID。 |
 
-没有 `--force` 时，命令会在解锁前验证文件存在且工作树干净。使用 `--force` 时，这些检查会被绕过，适合解锁已删除文件或工作树有意为脏的情况。
+未提供 `--id` 时 `<path>` 为必填项；使用 `--id` 且省略路径时，将直接按 ID 解锁而不检查本地文件。没有 `--force` 时，按路径解锁会验证文件存在且工作树干净。使用 `--force` 时，这些检查会被绕过，适合解锁已删除文件或工作树有意为脏的情况。
 
 ### `ls-files`
 

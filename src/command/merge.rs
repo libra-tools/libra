@@ -6389,6 +6389,7 @@ async fn write_conflicted_merge_state(input: MergeConflictInput) -> Result<(), P
             ))
         })?;
         write_workdir_entry(&workdir, path, entry.mode, &blob.data)
+            .await
             .map_err(PullMergeError::WorkdirReset)?;
     }
 
@@ -6410,6 +6411,7 @@ async fn write_conflicted_merge_state(input: MergeConflictInput) -> Result<(), P
                 ))
             })?;
             write_workdir_entry(&workdir, path, entry.mode, &blob.data)
+                .await
                 .map_err(PullMergeError::WorkdirReset)?;
             continue;
         }
@@ -6418,6 +6420,7 @@ async fn write_conflicted_merge_state(input: MergeConflictInput) -> Result<(), P
             .get(path)
             .unwrap_or(&input.marker_labels);
         write_conflict_markers(&workdir, path, labels, *kind, input.conflict_style)
+            .await
             .map_err(PullMergeError::WorkdirReset)?;
     }
     if let Some((ours, theirs)) = squash_pair {
@@ -7472,9 +7475,9 @@ async fn apply_fast_forward_merge(
                     materialized_new.add(clone_index_entry(entry));
                 }
             }
-            reset_workdir_tracked_only(&empty_index, &materialized_new)?;
+            reset_workdir_tracked_only(&empty_index, &materialized_new).await?;
         } else {
-            reset_workdir_tracked_only(&empty_index, &rebuilt_index)?;
+            reset_workdir_tracked_only(&empty_index, &rebuilt_index).await?;
         }
         let mut merged_index = Index::new();
         for entry in rebuilt_index.tracked_entries(0) {
@@ -13557,9 +13560,9 @@ async fn reset_index_and_workdir_to_tree(tree_id: &ObjectHash) -> Result<(), Pul
                 materialized_new.add(clone_index_entry(entry));
             }
         }
-        reset_workdir_tracked_only(&materialized_current, &materialized_new)?;
+        reset_workdir_tracked_only(&materialized_current, &materialized_new).await?;
     } else {
-        reset_workdir_tracked_only(&current_index, &rebuilt_index)?;
+        reset_workdir_tracked_only(&current_index, &rebuilt_index).await?;
     }
     // MP2-19 (#1026): carry over stage-0 stat cache entries from `current_index`
     // for every unchanged `(hash, mode)` path so skipped-rewrite files keep

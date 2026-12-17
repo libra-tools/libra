@@ -1447,6 +1447,7 @@ pub(crate) async fn validate_core_bare_preflight(args: &ResetArgs) -> CliResult<
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 async fn get_request_scoped_config(key: &str) -> Result<Option<String>, String> {
     if let Some(entry) = crate::internal::config::current_cli_config_override_last(key) {
         return Ok(Some(entry.value));
@@ -2456,6 +2457,47 @@ fn worktree_entry_matches_beneath(
     worktree_entry_matches(&workdir.join(rel_path), mode, expected)
 }
 
+/// Whether `path` is a regular file containing the exact raw LFS pointer text
+/// from `expected`. Hard reset uses this to re-run smudging even though a raw
+/// pointer also compares equal as a fallback content form for `--merge`/`--keep`.
+fn worktree_file_is_raw_lfs_pointer(path: &Path, expected: &[u8]) -> Result<bool, ResetError> {
+    if crate::utils::lfs::parse_pointer_data(expected).is_none() {
+        return Ok(false);
+    }
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Ok(false);
+        }
+        Err(error) => {
+            return Err(ResetError::WorktreeRead(format!(
+                "failed to inspect file {}: {}",
+                path.display(),
+                error
+            )));
+        }
+    };
+    if !metadata.file_type().is_file() {
+        return Ok(false);
+    }
+    let mut file = fs::File::open(path).map_err(|error| {
+        ResetError::WorktreeRead(format!("failed to read file {}: {}", path.display(), error))
+    })?;
+    let mut existing = Vec::new();
+    (&mut file)
+        .take((expected.len() as u64).saturating_add(1))
+        .read_to_end(&mut existing)
+        .map_err(|error| {
+            ResetError::WorktreeRead(format!("failed to read file {}: {}", path.display(), error))
+        })?;
+    Ok(existing == expected)
+}
+
 fn index_for_commit(commit_id: &ObjectHash) -> Result<Index, ResetError> {
     let commit: Commit = load_object(commit_id)
         .map_err(|error| object_load_error("commit", commit_id.to_string(), error.to_string()))?;
@@ -2771,7 +2813,7 @@ fn remove_worktree_path(relative_path: &Path) -> Result<(), ResetError> {
     }
 }
 
-fn write_guarded_worktree_value(
+async fn write_guarded_worktree_value(
     relative_path: &Path,
     value: ResetIndexValue,
 ) -> Result<(), ResetError> {
@@ -2816,10 +2858,10 @@ fn write_guarded_worktree_value(
         }
     }
     let mode = index_mode_to_tree_mode(value.mode)?;
-    write_worktree_entry(&full_path, mode, &blob.data)
+    write_worktree_entry(&full_path, mode, &blob.data).await
 }
 
-fn apply_guarded_worktree_updates_with_snapshot(
+async fn apply_guarded_worktree_updates_with_snapshot(
     updates: &[(PathBuf, Option<ResetIndexValue>)],
     snapshot: Option<&mut HardWorktreeSnapshot>,
 ) -> Result<ResetStats, ResetError> {
@@ -2840,7 +2882,7 @@ fn apply_guarded_worktree_updates_with_snapshot(
         .collect();
     writes.sort_by_key(|(path, _)| path.components().count());
     for (path, value) in writes {
-        write_guarded_worktree_value(path, value)?;
+        write_guarded_worktree_value(path, value).await?;
     }
     Ok(ResetStats {
         files_restored: updates.len(),
@@ -2930,7 +2972,7 @@ fn restore_index_snapshot(snapshot: &IndexSnapshot) -> Result<(), ResetError> {
 }
 
 #[cfg(test)]
-fn restore_worktree_snapshots(snapshots: &[WorktreePathSnapshot]) -> Result<(), ResetError> {
+async fn restore_worktree_snapshots(snapshots: &[WorktreePathSnapshot]) -> Result<(), ResetError> {
     let mut ordered: Vec<_> = snapshots.iter().collect();
     ordered.sort_by_key(|snapshot| std::cmp::Reverse(snapshot.path.components().count()));
     for snapshot in &ordered {
@@ -3005,7 +3047,7 @@ fn restore_worktree_snapshots(snapshots: &[WorktreePathSnapshot]) -> Result<(), 
                         object_load_error("blob", value.hash.to_string(), error.to_string())
                     })?;
                 let mode = index_mode_to_tree_mode(value.mode)?;
-                write_worktree_entry(&full_path, mode, &blob.data)?;
+                write_worktree_entry(&full_path, mode, &blob.data).await?;
             }
         }
     }
@@ -3139,11 +3181,12 @@ where
     preflight_git_index_lock(&index_path)?;
 
     let mut index_written = false;
-    let apply_result = (|| {
+    let apply_result = async {
         let stats = apply_guarded_worktree_updates_with_snapshot(
             &plan.worktree_updates,
             Some(&mut worktree_snapshot),
-        )?;
+        )
+        .await?;
         refresh_reset_index_stat(
             &mut plan.target_index,
             &util::working_dir(),
@@ -3154,7 +3197,8 @@ where
         post_worktree_check()?;
         publish_index_tracking_replace(&plan.target_index, &index_path, &mut index_written)?;
         Ok(stats)
-    })();
+    }
+    .await;
     let stats = match apply_result {
         Ok(stats) => stats,
         Err(error) => {
@@ -3242,11 +3286,12 @@ where
     preflight_git_index_lock(&index_path)?;
 
     let mut index_written = false;
-    let apply_result = (|| {
+    let apply_result = async {
         let stats = apply_guarded_worktree_updates_with_snapshot(
             &plan.worktree_updates,
             Some(&mut worktree_snapshot),
-        )?;
+        )
+        .await?;
         refresh_reset_index_stat(
             &mut plan.target_index,
             &util::working_dir(),
@@ -3256,7 +3301,8 @@ where
         post_worktree_check()?;
         publish_index_tracking_replace(&plan.target_index, &index_path, &mut index_written)?;
         Ok(stats)
-    })();
+    }
+    .await;
     let stats = match apply_result {
         Ok(stats) => stats,
         Err(error) => {
@@ -6236,12 +6282,13 @@ async fn apply_active_submodule_reset(
                 .map_err(|err| map_submodule_inner_error(display_rel, err))?;
 
             let mut index_written = false;
-            let apply_res: Result<ResetStats, ResetError> = (|| {
+            let apply_res: Result<ResetStats, ResetError> = async {
                 pinned.verify_pinned_libra_unchanged(display_rel)?;
                 let stats = apply_guarded_worktree_updates_with_snapshot(
                     &plan.worktree_updates,
                     Some(&mut worktree_snapshot),
-                )?;
+                )
+                .await?;
                 refresh_reset_index_stat(
                     &mut plan.target_index,
                     &util::request_working_dir(),
@@ -6255,7 +6302,8 @@ async fn apply_active_submodule_reset(
                     &mut index_written,
                 )?;
                 Ok(stats)
-            })();
+            }
+            .await;
             let stats = match apply_res {
                 Ok(stats) => stats,
                 Err(error) => {
@@ -6940,7 +6988,7 @@ fn map_recovery_err(err: crate::internal::worktree_io::recovery::ResetRecoveryEr
     }
 }
 
-fn install_target_entry_noreplace(
+async fn install_target_entry_noreplace(
     workdir: &Path,
     full_path: &Path,
     rel_path: &Path,
@@ -7032,12 +7080,43 @@ fn install_target_entry_noreplace(
             )));
         }
     }
+    let executable = target_mode == 0o100755;
+    if crate::utils::lfs::parse_pointer_data(&blob.data).is_some() {
+        let parent = full_path.parent().ok_or_else(|| {
+            ResetError::WorktreeRestore(format!(
+                "target path '{}' has no parent directory",
+                full_path.display()
+            ))
+        })?;
+        let staged = tempfile::Builder::new()
+            .prefix(".libra-reset-lfs-")
+            .tempfile_in(parent)
+            .map_err(|error| {
+                ResetError::WorktreeRestore(format!(
+                    "failed to create staged LFS worktree entry for {}: {error}",
+                    rel_path.display()
+                ))
+            })?
+            .into_temp_path();
+        crate::utils::lfs_smudge::write_worktree_entry(staged.as_ref(), &blob.data, executable)
+            .await
+            .map_err(ResetError::WorktreeRestore)?;
+        recovery::copy_file_noreplace_fsync(staged.as_ref(), full_path).map_err(|error| {
+            if error.kind() == io::ErrorKind::Unsupported {
+                ResetError::UnsupportedAtomicNoReplace(error.to_string())
+            } else {
+                ResetError::WorktreeRestore(format!(
+                    "failed to install {}: {error}",
+                    rel_path.display()
+                ))
+            }
+        })?;
+        return Ok(());
+    }
     recovery::install_bytes_noreplace_fsync(
         full_path,
         &blob.data,
-        recovery::InstallFileMode::Umask {
-            executable: target_mode == 0o100755,
-        },
+        recovery::InstallFileMode::Umask { executable },
     )
     .map_err(|err| {
         if err.kind() == io::ErrorKind::Unsupported {
@@ -7750,7 +7829,9 @@ async fn perform_hard_reset_durable(
         let blob: git_internal::internal::object::blob::Blob = load_object(oid)
             .map_err(|e| object_load_error("blob", oid.to_string(), e.to_string()))?;
         let matches = worktree_entry_matches_beneath(&workdir, rel, *mode, &blob.data)?;
-        if !matches || unmerged_set.contains(rel) {
+        let raw_pointer =
+            matches && worktree_file_is_raw_lfs_pointer(&workdir.join(rel), &blob.data)?;
+        if !matches || raw_pointer || unmerged_set.contains(rel) {
             candidate_paths.insert(rel.clone());
         }
     }
@@ -8109,7 +8190,9 @@ async fn perform_hard_reset_durable(
             &blob_oid,
             target_mode,
             &mut manifest.resources[idx].created_parent_dirs,
-        ) {
+        )
+        .await
+        {
             let _ = rollback_hard_reset_from_manifest(&workdir, &gitdir, &mut manifest);
             return Err(err);
         }
@@ -8667,6 +8750,7 @@ pub async fn recover_reset_hard_operation(
                             res.target_mode.unwrap_or(0o100644),
                             &mut res.created_parent_dirs,
                         )
+                        .await
                         .map_err(CliError::from)?;
                         res.installed_identity =
                             recovery::capture_physical_identity(workdir, rel_path).map_err(|e| {
@@ -8899,7 +8983,8 @@ async fn reset_working_directory_to_commit(
         &workdir,
         "",
         sparse_rules.as_ref(),
-    )?;
+    )
+    .await?;
 
     Ok(ResetStats {
         files_restored,
@@ -9335,25 +9420,26 @@ fn tree_item_mode_to_index_mode(mode: TreeItemMode) -> Result<u32, ResetError> {
 
 /// Restore the working directory from a tree structure.
 /// Recursively creates directories and writes files from the tree's blob objects.
-pub(crate) fn restore_working_directory_from_tree(
+pub(crate) async fn restore_working_directory_from_tree(
     tree: &Tree,
     workdir: &Path,
     prefix: &str,
 ) -> Result<(), String> {
     restore_working_directory_from_tree_counted_typed(tree, workdir, prefix)
+        .await
         .map(|_| ())
         .map_err(|e| e.to_string())
 }
 
-fn restore_working_directory_from_tree_counted_typed(
+async fn restore_working_directory_from_tree_counted_typed(
     tree: &Tree,
     workdir: &Path,
     prefix: &str,
 ) -> Result<usize, ResetError> {
-    restore_working_directory_from_tree_counted_typed_with_sparse(tree, workdir, prefix, None)
+    restore_working_directory_from_tree_counted_typed_with_sparse(tree, workdir, prefix, None).await
 }
 
-fn restore_working_directory_from_tree_counted_typed_with_sparse(
+async fn restore_working_directory_from_tree_counted_typed_with_sparse(
     tree: &Tree,
     workdir: &Path,
     prefix: &str,
@@ -9393,12 +9479,15 @@ fn restore_working_directory_from_tree_counted_typed_with_sparse(
                         ))
                     })?;
                 }
-                files_restored += restore_working_directory_from_tree_counted_typed_with_sparse(
-                    &subtree,
-                    workdir,
-                    &full_path,
-                    sparse_rules,
-                )?;
+                files_restored += Box::pin(
+                    restore_working_directory_from_tree_counted_typed_with_sparse(
+                        &subtree,
+                        workdir,
+                        &full_path,
+                        sparse_rules,
+                    ),
+                )
+                .await?;
             }
             TreeItemMode::Commit => {}
             _ => {
@@ -9432,10 +9521,11 @@ fn restore_working_directory_from_tree_counted_typed_with_sparse(
                 }
 
                 let needs_write =
-                    !worktree_entry_matches_beneath(workdir, rel_item, item.mode, &blob.data)?;
+                    !worktree_entry_matches_beneath(workdir, rel_item, item.mode, &blob.data)?
+                        || worktree_file_is_raw_lfs_pointer(&file_path, &blob.data)?;
 
                 if needs_write {
-                    write_worktree_entry(&file_path, item.mode, &blob.data)?;
+                    write_worktree_entry(&file_path, item.mode, &blob.data).await?;
                     files_restored += 1;
                 }
             }
@@ -9564,25 +9654,38 @@ fn worktree_entry_matches(
     Ok(existing == expected)
 }
 
-fn write_worktree_entry(path: &Path, mode: TreeItemMode, content: &[u8]) -> Result<(), ResetError> {
+async fn write_worktree_entry(
+    path: &Path,
+    mode: TreeItemMode,
+    content: &[u8],
+) -> Result<(), ResetError> {
     if mode == TreeItemMode::Link {
         return write_worktree_symlink(path, content);
     }
 
-    // Replace atomically with the entry-mode permissions (ADR-FM-02/03); the
-    // rename also replaces a symlink sitting at the path.
-    crate::utils::worktree_blob::write_worktree_blob(
-        path,
-        content,
-        mode == TreeItemMode::BlobExecutable,
-    )
-    .map_err(|error| {
-        ResetError::WorktreeRestore(format!(
-            "failed to write file {}: {}",
-            path.display(),
-            error
-        ))
-    })
+    let executable = mode == TreeItemMode::BlobExecutable;
+    if crate::utils::lfs::parse_pointer_data(content).is_none() {
+        // Replace atomically with the entry-mode permissions (ADR-FM-02/03).
+        return crate::utils::worktree_blob::write_worktree_blob(path, content, executable)
+            .map_err(|error| {
+                ResetError::WorktreeRestore(format!(
+                    "failed to write file {}: {}",
+                    path.display(),
+                    error
+                ))
+            });
+    }
+
+    // The shared helper smudges LFS pointers and replaces a symlink leaf.
+    crate::utils::lfs_smudge::write_worktree_entry(path, content, executable)
+        .await
+        .map_err(|error| {
+            ResetError::WorktreeRestore(format!(
+                "failed to write file {}: {}",
+                path.display(),
+                error
+            ))
+        })
 }
 
 /// Enumerate every non-directory descendant inside a real worktree directory
@@ -10197,7 +10300,9 @@ mod tests {
         fs::remove_file("node").expect("remove file-form source");
         fs::create_dir("node").expect("create replacement directory");
         fs::write("node/child", "replacement\n").expect("write replacement child");
-        restore_worktree_snapshots(&file_snapshots).expect("roll back directory to file");
+        restore_worktree_snapshots(&file_snapshots)
+            .await
+            .expect("roll back directory to file");
         assert_eq!(fs::read("node").expect("read restored file"), file_data);
 
         let child_data = b"original child\n".to_vec();
@@ -10221,7 +10326,9 @@ mod tests {
         fs::remove_file("node/child").expect("remove child-form source");
         fs::remove_dir("node").expect("remove source directory");
         fs::write("node", "replacement file\n").expect("write replacement file");
-        restore_worktree_snapshots(&directory_snapshots).expect("roll back file to directory");
+        restore_worktree_snapshots(&directory_snapshots)
+            .await
+            .expect("roll back file to directory");
         assert!(Path::new("node").is_dir());
         assert_eq!(
             fs::read("node/child").expect("read restored child"),
@@ -12456,6 +12563,7 @@ mod tests {
                 0o100644,
                 &mut res.created_parent_dirs,
             )
+            .await
             .expect("install target entry");
             res.installed_identity =
                 crate::internal::worktree_io::recovery::capture_physical_identity(&workdir, &rel)

@@ -310,14 +310,15 @@ pub fn atomic_rename_noreplace(src: &Path, dst: &Path) -> io::Result<()> {
 
     #[cfg(windows)]
     {
-        use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+        use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
 
         let src_wide = crate::utils::windows_fs::wide(src.as_os_str())?;
         let dst_wide = crate::utils::windows_fs::wide(dst.as_os_str())?;
-        // SAFETY: both buffers are NUL-terminated and live for the call. Passing
-        // flags = 0 omits MOVEFILE_REPLACE_EXISTING and MOVEFILE_COPY_ALLOWED,
-        // so this is an atomic same-volume rename that fails when `dst` exists.
-        let moved = unsafe { MoveFileExW(src_wide.as_ptr(), dst_wide.as_ptr(), 0) };
+        // Omit MOVEFILE_REPLACE_EXISTING so an existing destination fails closed;
+        // MOVEFILE_WRITE_THROUGH flushes the rename metadata before returning.
+        // SAFETY: both buffers are NUL-terminated and live for the call.
+        let moved =
+            unsafe { MoveFileExW(src_wide.as_ptr(), dst_wide.as_ptr(), MOVEFILE_WRITE_THROUGH) };
         if moved != 0 {
             return Ok(());
         }
@@ -1243,5 +1244,28 @@ mod windows_atomic_rename_tests {
         assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(fs::read(&src).expect("read retained source"), b"new");
         assert_eq!(fs::read(&dst).expect("read untouched destination"), b"old");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::atomic_rename_noreplace;
+
+    #[test]
+    fn atomic_rename_noreplace_moves_fresh_target_and_refuses_existing() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("source");
+        let dst = dir.path().join("destination");
+        std::fs::write(&src, b"source-bytes").unwrap();
+
+        atomic_rename_noreplace(&src, &dst).unwrap();
+        assert!(!src.exists());
+        assert_eq!(std::fs::read(&dst).unwrap(), b"source-bytes");
+
+        std::fs::write(&src, b"replacement").unwrap();
+        let error = atomic_rename_noreplace(&src, &dst).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&dst).unwrap(), b"source-bytes");
+        assert_eq!(std::fs::read(&src).unwrap(), b"replacement");
     }
 }

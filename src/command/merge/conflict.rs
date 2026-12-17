@@ -361,7 +361,7 @@ pub(crate) fn conflict_payload(content: &[u8]) -> Cow<'_, str> {
     }
 }
 
-pub(crate) fn write_conflict_markers(
+pub(crate) async fn write_conflict_markers(
     workdir: &Path,
     path: &Path,
     labels: &GitConflictLabels,
@@ -377,17 +377,13 @@ pub(crate) fn write_conflict_markers(
             rendered,
         } => {
             if let Some(rendered) = rendered {
-                return load_object::<Blob>(&rendered.hash)
-                    .map(|blob| blob.data)
-                    .map_err(|error| error.to_string())
-                    .and_then(|content| {
-                        write_workdir_file_with_mode(
-                            workdir,
-                            path,
-                            &content,
-                            worktree_conflict_executable(path),
-                        )
-                    });
+                let blob: Blob = load_object(&rendered.hash).map_err(|error| error.to_string())?;
+                let mode = if worktree_conflict_executable(path) {
+                    TreeItemMode::BlobExecutable
+                } else {
+                    TreeItemMode::Blob
+                };
+                return write_workdir_entry(workdir, path, mode, &blob.data).await;
             }
             let ours_blob: Blob = load_object(&ours).map_err(|error| error.to_string())?;
             let theirs_blob: Blob = load_object(&theirs).map_err(|error| error.to_string())?;
@@ -486,7 +482,7 @@ pub(crate) fn write_conflict_markers(
                     )?,
                 }
             };
-            return write_workdir_entry(workdir, path, merged_mode, &bytes);
+            return write_workdir_entry(workdir, path, merged_mode, &bytes).await;
         }
         ConflictKind::FileDirectory { file, .. } => {
             let blob: Blob = load_object(&file.hash).map_err(|error| error.to_string())?;
@@ -498,18 +494,23 @@ pub(crate) fn write_conflict_markers(
         // twice.
         ConflictKind::RenameMerged { content, .. } => {
             let blob: Blob = load_object(&content.hash).map_err(|error| error.to_string())?;
-            return write_workdir_entry(workdir, path, content.mode, &blob.data);
+            return write_workdir_entry(workdir, path, content.mode, &blob.data).await;
         }
         ConflictKind::DirectorySplit { content } => {
             let blob: Blob = load_object(&content.hash).map_err(|error| error.to_string())?;
-            return write_workdir_entry(workdir, path, content.mode, &blob.data);
+            return write_workdir_entry(workdir, path, content.mode, &blob.data).await;
         }
         ConflictKind::RenameSourceOnly { entry } => {
             let blob: Blob = load_object(&entry.hash).map_err(|error| error.to_string())?;
-            return write_workdir_entry(workdir, path, entry.mode, &blob.data);
+            return write_workdir_entry(workdir, path, entry.mode, &blob.data).await;
         }
     };
-    write_workdir_file_with_mode(workdir, path, &content, worktree_conflict_executable(path))
+    let mode = if worktree_conflict_executable(path) {
+        TreeItemMode::BlobExecutable
+    } else {
+        TreeItemMode::Blob
+    };
+    write_workdir_entry(workdir, path, mode, &content).await
 }
 
 pub(crate) fn both_changed_conflict_content(

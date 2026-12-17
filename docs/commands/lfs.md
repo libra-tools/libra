@@ -9,7 +9,7 @@ libra lfs track [<pattern>...]
 libra lfs untrack <path>...
 libra lfs locks [--id <ID>] [--path <PATH>] [--limit <N>]
 libra lfs lock <path>
-libra lfs unlock <path> [--force] [--id <ID>]
+libra lfs unlock [<path>] [--force] [--id <ID>]
 libra lfs ls-files [--long] [--size] [--name-only]
 ```
 
@@ -83,7 +83,7 @@ Listing tracked patterns
     *.psd (.libra_attributes)
 ```
 
-When called with patterns, appends them to the root `.libra_attributes` file, creating the file if it does not exist.
+When called with patterns, appends them to the root `.libra_attributes` file, creating the file if it does not exist. Patterns supplied from a subdirectory are recorded repository-root-relative with `/` separators.
 
 ### `untrack`
 
@@ -97,7 +97,7 @@ libra lfs untrack "*.png"
 |----------|-------------|
 | `<path>...` | One or more patterns to remove from `.libra_attributes`. |
 
-Removes exact matches of the specified patterns from the attributes file. Files already committed as LFS pointers remain as pointers until re-added normally.
+Removes exact pattern-token matches from the attributes file, so `*.bin` does not remove `*.binary`. Files already committed as LFS pointers remain as pointers until re-added normally.
 
 ### `locks`
 
@@ -140,7 +140,7 @@ libra lfs lock assets/logo.png
 
 | Argument | Description |
 |----------|-------------|
-| `<path>` | Path to the file to lock, relative to the repository root. |
+| `<path>` | Path to the file to lock, relative to the current directory or repository root. The server always receives a repository-root-relative `/`-separated path. |
 
 The file must exist in the working tree. On success, prints `Locked <path>`. Locking requires push access to the repository.
 
@@ -156,7 +156,7 @@ libra lfs unlock assets/logo.png
 libra lfs unlock assets/logo.png --force
 
 # Unlock by ID
-libra lfs unlock assets/logo.png --id 12345
+libra lfs unlock --id 12345
 ```
 
 | Flag | Short | Long | Description |
@@ -164,7 +164,7 @@ libra lfs unlock assets/logo.png --id 12345
 | Force | `-f` | `--force` | Skip file existence and working-tree cleanliness checks. |
 | ID | `-i` | `--id` | Unlock by lock ID instead of looking up the ID from the path. |
 
-Without `--force`, the command verifies that the file exists and the working tree is clean before unlocking. With `--force`, these checks are bypassed -- useful for unlocking files that have been deleted or when the working tree is intentionally dirty.
+`<path>` is required unless `--id` is supplied. When `--id` is used without a path, the lock is released by ID without a local existence check. Without `--force`, path-based unlocks verify that the file exists and the working tree is clean before unlocking. With `--force`, these checks are bypassed -- useful for unlocking files that have been deleted or when the working tree is intentionally dirty.
 
 ### `ls-files`
 

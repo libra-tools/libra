@@ -615,6 +615,7 @@ async fn run_push(options: StashPushOptions) -> Result<StashOutput, StashError> 
         .map_err(StashError::ResetFailed)?;
     if options.keep_index {
         restore_worktree_to_index(&index, &head_commit_hash, workdir, &git_dir)
+            .await
             .map_err(StashError::ResetFailed)?;
         crate::utils::index_tx::publish(&index, &index_path)
             .map_err(|e| StashError::IndexSave(e.to_string()))?;
@@ -1931,9 +1932,11 @@ async fn apply_stash_commit_inner(
     }
 
     restore_working_directory_from_tree(&merged_tree, workdir, "")
+        .await
         .map_err(StashError::WriteObject)?;
     if let Some(untracked_tree) = untracked_tree.as_ref() {
         restore_working_directory_from_tree(untracked_tree, workdir, "")
+            .await
             .map_err(StashError::WriteObject)?;
     }
 
@@ -2795,7 +2798,7 @@ async fn perform_hard_reset(target_commit_id: &ObjectHash) -> Result<(), String>
         }
     }
 
-    restore_working_directory_from_tree(&target_tree, workdir, "")?;
+    restore_working_directory_from_tree(&target_tree, workdir, "").await?;
     remove_empty_directories(workdir)?;
 
     Ok(())
@@ -3207,7 +3210,7 @@ fn tree_item_mode_from_metadata(metadata: &fs::Metadata) -> TreeItemMode {
 /// Restores the working tree to the staged index state after a `--keep-index`
 /// push. Files present at HEAD but absent from the index are removed, then the
 /// index tree is materialised on disk so staged content survives the stash.
-fn restore_worktree_to_index(
+async fn restore_worktree_to_index(
     index: &Index,
     head_commit_hash: &ObjectHash,
     workdir: &Path,
@@ -3232,7 +3235,7 @@ fn restore_worktree_to_index(
     }
 
     let index_tree = tree::create_tree_from_index(index).map_err(|error| error.to_string())?;
-    restore_working_directory_from_tree(&index_tree, workdir, "")?;
+    restore_working_directory_from_tree(&index_tree, workdir, "").await?;
     remove_empty_directories(workdir)?;
     Ok(())
 }
