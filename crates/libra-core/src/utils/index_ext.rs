@@ -91,7 +91,8 @@ pub fn update_preserving_file_mode_except_intent(
 /// Returns `false` when no stage-0 entry exists, so the caller can surface
 /// git's `fatal: Unable to mark file <path>` (exit 128).
 pub fn set_skip_worktree(index: &mut Index, path: &str, marked: bool) -> bool {
-    let Some(existing) = index.get(path, 0) else {
+    let key = index_path::normalize(path);
+    let Some(existing) = index.get(key.as_ref(), 0) else {
         return false;
     };
     // `IndexEntry` is not `Clone`, so mirror every field explicitly. All stat
@@ -292,6 +293,27 @@ mod tests {
             cleared.flags.extended,
             cleared.flags.extended_word().is_some(),
             "extended must track the extended word"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn set_skip_worktree_normalizes_windows_separators() {
+        let _guard = set_hash_kind_for_test(HashKind::Sha1);
+        let mut index = Index::new();
+        index.add(entry("alpha/beta/file.txt", 0x11));
+
+        assert!(set_skip_worktree(&mut index, r"alpha\beta\file.txt", true));
+        let marked = index.get("alpha/beta/file.txt", 0).expect("entry");
+        assert!(marked.flags.skip_worktree);
+
+        assert!(set_skip_worktree(&mut index, r"alpha\beta\file.txt", false));
+        assert!(
+            !index
+                .get("alpha/beta/file.txt", 0)
+                .expect("entry")
+                .flags
+                .skip_worktree
         );
     }
 

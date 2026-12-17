@@ -478,17 +478,7 @@ fn effective_bounded_max_paths(configured: usize) -> usize {
 }
 
 fn bounded_json_path_string(path: &Path, quote_path: bool) -> String {
-    match path.to_str() {
-        Some(text) => text.to_string(),
-        None => {
-            let quoted = quote_pathname(path, quote_path);
-            quoted
-                .strip_prefix('"')
-                .and_then(|rest| rest.strip_suffix('"'))
-                .map(str::to_string)
-                .unwrap_or(quoted)
-        }
-    }
+    output::json_path_string(path, quote_path)
 }
 
 /// Build the `data` JSON object for `libra status --json`, capping every
@@ -1897,8 +1887,8 @@ fn reconcile_enotdir_replaced_blocked_paths(
                 "cannot inspect '{}': io_error",
                 quote_pathname(&event.path, data.quote_path)
             ));
-            let path_key = util::path_to_string(&event.path);
-            if let Some(entry) = index.get(&path_key, 0)
+            if let Some(path_key) = crate::utils::index_path::key_from_path(&event.path)
+                && let Some(entry) = index.get(&path_key, 0)
                 && !entry.flags.skip_worktree
                 && !entry.flags.assume_valid
                 && entry.mode & 0o170000 != 0o160000

@@ -13,6 +13,7 @@ use serde::Serialize;
 use crate::utils::{
     error::{CliError, CliResult, StableErrorCode},
     ignore::IgnorePolicy,
+    index_path,
     output::{OutputConfig, emit_json_data},
     path,
     pathspec::PathspecSet,
@@ -1039,9 +1040,8 @@ fn scan_clean_candidates(
 
             if is_dir {
                 // Tracked gitlink directories are always protected.
-                if relative
-                    .to_str()
-                    .is_some_and(|s| worktree::index_has_any_stage(index, s))
+                if let Some(relative_key) = index_path::key_from_path(relative)
+                    && worktree::index_has_any_stage(index, &relative_key)
                 {
                     has_protected = true;
                     continue;
@@ -1088,10 +1088,10 @@ fn scan_clean_candidates(
                     has_protected = true;
                     continue;
                 }
-                let path_str = relative.to_str().ok_or_else(|| {
+                let relative_key = index_path::key_from_path(relative).ok_or_else(|| {
                     CleanError::ScanUntracked(format!("path {:?} is not valid UTF-8", relative))
                 })?;
-                if worktree::index_has_any_stage(index, path_str) {
+                if worktree::index_has_any_stage(index, &relative_key) {
                     has_protected = true;
                     continue;
                 }

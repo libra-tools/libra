@@ -2473,7 +2473,7 @@ async fn run_checkout_patch(
                 .with_stable_code(StableErrorCode::RepoCorrupt)
         })?;
         for (rel_path, hash, mode) in items {
-            let Some(name) = rel_path.to_str().map(str::to_string) else {
+            let Some(name) = crate::utils::index_path::key_from_path(&rel_path) else {
                 continue;
             };
             if pathspecs.is_empty() || pathspecs.matches_path(Path::new(&name)) {
@@ -2651,10 +2651,12 @@ async fn run_checkout_patch(
     }
 
     for (rel_path, _abs, wt_applied, idx_applied) in validated_targets {
+        let rel_key = crate::utils::index_path::key_from_path(Path::new(&rel_path))
+            .unwrap_or_else(|| crate::utils::index_path::normalize(&rel_path).into_owned());
         if let Some(applied) = idx_applied {
             match &applied.bytes {
                 None => {
-                    index.remove(&rel_path, 0);
+                    index.remove(&rel_key, 0);
                 }
                 Some(bytes) => {
                     let blob = Blob::from_content_bytes(bytes.clone());
@@ -2662,11 +2664,8 @@ async fn run_checkout_patch(
                         CliError::fatal(format!("failed to save blob for '{rel_path}': {source}"))
                             .with_stable_code(StableErrorCode::IoWriteFailed)
                     })?;
-                    let mut entry = IndexEntry::new_from_blob(
-                        rel_path.clone(),
-                        blob.id,
-                        blob.data.len() as u32,
-                    );
+                    let mut entry =
+                        IndexEntry::new_from_blob(rel_key.clone(), blob.id, blob.data.len() as u32);
                     if let Some(mode) = applied.mode {
                         entry.mode = mode;
                     }
@@ -5399,13 +5398,15 @@ impl WorktreeRestoreSnapshot {
                         )
                     })
             };
-            let index_matches = rel_path.to_str().is_some_and(|path_str| {
-                index.get(path_str, 0).is_some_and(|entry| {
-                    entry.hash == target_hash
-                        && entry.mode == checkout_tree_mode_to_index_mode(target_mode)
-                        && !entry.flags.intent_to_add
-                })
-            });
+            let index_matches = crate::utils::index_path::key_from_path(rel_path).is_some_and(
+                |path_key| {
+                    index.get(&path_key, 0).is_some_and(|entry| {
+                        entry.hash == target_hash
+                            && entry.mode == checkout_tree_mode_to_index_mode(target_mode)
+                            && !entry.flags.intent_to_add
+                    })
+                },
+            );
             if !worktree_matches || !index_matches {
                 let blob = load_object_async::<Blob>(&target_hash).await.map_err(|_| {
                     CheckoutError::DelegatedCli(CliError::from(restore::RestoreError::ReadObject))
@@ -5459,9 +5460,13 @@ impl WorktreeRestoreSnapshot {
                 ancestor = dir.parent();
             }
 
-            let tracked = rel_path.to_str().is_some_and(|s| {
-                index.tracked(s, 0) || (force && (1u8..=3).any(|stage| index.tracked(s, stage)))
-            });
+            let tracked = crate::utils::index_path::key_from_path(rel_path).is_some_and(
+                |path_key| {
+                    index.tracked(&path_key, 0)
+                        || (force
+                            && (1u8..=3).any(|stage| index.tracked(&path_key, stage)))
+                },
+            );
             let target = target_map.get(rel_path).copied();
 
             #[cfg(unix)]
@@ -7650,11 +7655,14 @@ async fn checkout_merge_to_target(
     let mut wt_actions: Vec<PendingWorktreeAction> = Vec::new();
 
     for rel_path in all_paths {
-        let path_str = crate::utils::util::path_to_string(&rel_path);
+        let path_key = crate::utils::index_path::key_from_path(&rel_path).unwrap_or_else(|| {
+            crate::utils::index_path::normalize(&crate::utils::util::path_to_string(&rel_path))
+                .into_owned()
+        });
         let head_item = head_tree.get(&rel_path).copied();
         let target_item = target_tree.get(&rel_path).copied();
         let idx_meta = current_index
-            .get(&path_str, 0)
+            .get(&path_key, 0)
             .map(|entry| (entry.hash, entry.mode));
         let is_staged = staged_set.contains(&rel_path);
         let is_unstaged = unstaged_set.contains(&rel_path);
@@ -7666,7 +7674,7 @@ async fn checkout_merge_to_target(
                 Some((t_hash, t_mode)) => {
                     if head_item != target_item || idx_meta.is_none() {
                         if matches!(t_mode, TreeItemMode::Commit) {
-                            let mut entry = IndexEntry::new_from_blob(path_str.clone(), t_hash, 0);
+                            let mut entry = IndexEntry::new_from_blob(path_key.clone(), t_hash, 0);
                             entry.mode = checkout_tree_mode_to_index_mode(t_mode);
                             crate::utils::index_ext::update_preserving_flags(&mut new_index, entry);
                         } else {
@@ -7700,7 +7708,7 @@ async fn checkout_merge_to_target(
                                 }
                             };
                             let mut entry =
-                                IndexEntry::new_from_blob(path_str.clone(), t_hash, size as u32);
+                                IndexEntry::new_from_blob(path_key.clone(), t_hash, size as u32);
                             entry.mode = checkout_tree_mode_to_index_mode(t_mode);
                             crate::utils::index_ext::update_preserving_flags(&mut new_index, entry);
                             if matches!(t_mode, TreeItemMode::Link) {
@@ -7723,7 +7731,7 @@ async fn checkout_merge_to_target(
                     }
                 }
                 None => {
-                    new_index.remove(&path_str, 0);
+                    new_index.remove(&path_key, 0);
                     if head_item.is_some() {
                         wt_actions.push(PendingWorktreeAction::Delete(rel_path.clone()));
                     }
@@ -7868,7 +7876,7 @@ async fn checkout_merge_to_target(
                 match target_item {
                     Some((t_hash, t_mode)) => {
                         let mut entry = IndexEntry::new_from_blob(
-                            path_str.clone(),
+                            path_key.clone(),
                             t_hash,
                             ours_bytes.len() as u32,
                         );
@@ -7876,7 +7884,7 @@ async fn checkout_merge_to_target(
                         crate::utils::index_ext::update_preserving_flags(&mut new_index, entry);
                     }
                     None => {
-                        new_index.remove(&path_str, 0);
+                        new_index.remove(&path_key, 0);
                     }
                 }
             } else {
@@ -7907,7 +7915,7 @@ async fn checkout_merge_to_target(
                         rel_path: rel_path.clone(),
                         payload: shared_payload,
                     });
-                    let mut entry = IndexEntry::new_from_blob(path_str.clone(), blob_id, blob_len);
+                    let mut entry = IndexEntry::new_from_blob(path_key.clone(), blob_id, blob_len);
                     entry.mode = target_mode;
                     crate::utils::index_ext::update_preserving_flags(&mut new_index, entry);
                 } else {
@@ -7943,7 +7951,7 @@ async fn checkout_merge_to_target(
                             payload,
                         });
                         let mut entry =
-                            IndexEntry::new_from_blob(path_str.clone(), blob_id, blob_len);
+                            IndexEntry::new_from_blob(path_key.clone(), blob_id, blob_len);
                         entry.mode = target_mode;
                         crate::utils::index_ext::update_preserving_flags(&mut new_index, entry);
                     } else {
@@ -7952,7 +7960,7 @@ async fn checkout_merge_to_target(
                             &rel_path,
                             "staged conflict snapshot",
                         )?;
-                        new_index.remove(&path_str, 0);
+                        new_index.remove(&path_key, 0);
                         let theirs_blob = Blob::from_content_bytes(idx_bytes);
                         let theirs_id = theirs_blob.id;
                         let theirs_len = theirs_blob.data.len() as u32;
@@ -7964,7 +7972,7 @@ async fn checkout_merge_to_target(
                         });
                         if let Some((b_hash, b_mode)) = head_item {
                             let mut e1 = IndexEntry::new_from_blob(
-                                path_str.clone(),
+                                path_key.clone(),
                                 b_hash,
                                 base_bytes.len() as u32,
                             );
@@ -7974,7 +7982,7 @@ async fn checkout_merge_to_target(
                         }
                         if let Some((o_hash, o_mode)) = target_item {
                             let mut e2 = IndexEntry::new_from_blob(
-                                path_str.clone(),
+                                path_key.clone(),
                                 o_hash,
                                 ours_bytes.len() as u32,
                             );
@@ -7983,7 +7991,7 @@ async fn checkout_merge_to_target(
                             new_index.add(e2);
                         }
                         let mut e3 =
-                            IndexEntry::new_from_blob(path_str.clone(), theirs_id, theirs_len);
+                            IndexEntry::new_from_blob(path_key.clone(), theirs_id, theirs_len);
                         e3.mode = target_mode;
                         e3.flags.stage = 3;
                         new_index.add(e3);
@@ -7998,7 +8006,7 @@ async fn checkout_merge_to_target(
                 &rel_path,
                 "conflict worktree output",
             )?;
-            new_index.remove(&path_str, 0);
+            new_index.remove(&path_key, 0);
             let theirs_blob = Blob::from_content_bytes(local_bytes);
             let theirs_id = theirs_blob.id;
             let theirs_len = theirs_blob.data.len() as u32;
@@ -8011,19 +8019,19 @@ async fn checkout_merge_to_target(
 
             if let Some((b_hash, b_mode)) = head_item {
                 let mut e1 =
-                    IndexEntry::new_from_blob(path_str.clone(), b_hash, base_bytes.len() as u32);
+                    IndexEntry::new_from_blob(path_key.clone(), b_hash, base_bytes.len() as u32);
                 e1.mode = checkout_tree_mode_to_index_mode(b_mode);
                 e1.flags.stage = 1;
                 new_index.add(e1);
             }
             if let Some((o_hash, o_mode)) = target_item {
                 let mut e2 =
-                    IndexEntry::new_from_blob(path_str.clone(), o_hash, ours_bytes.len() as u32);
+                    IndexEntry::new_from_blob(path_key.clone(), o_hash, ours_bytes.len() as u32);
                 e2.mode = checkout_tree_mode_to_index_mode(o_mode);
                 e2.flags.stage = 2;
                 new_index.add(e2);
             }
-            let mut e3 = IndexEntry::new_from_blob(path_str.clone(), theirs_id, theirs_len);
+            let mut e3 = IndexEntry::new_from_blob(path_key.clone(), theirs_id, theirs_len);
             e3.mode = target_mode;
             e3.flags.stage = 3;
             new_index.add(e3);

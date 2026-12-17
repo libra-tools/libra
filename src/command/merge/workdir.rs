@@ -67,9 +67,10 @@ use crate::{
     utils::{
         attributes::{self, AttributeState},
         error::{CliError, CliResult, StableErrorCode},
+        index_path,
         object_ext::TreeExt,
         output::{OutputConfig, emit_json_data},
-        path, util, worktree,
+        path, path_case, util, worktree,
     },
 };
 
@@ -139,14 +140,24 @@ pub(crate) fn ensure_no_untracked_conflicts(
 ) -> Result<(), PullMergeError> {
     let untracked_paths =
         worktree::untracked_workdir_paths(current_index).map_err(PullMergeError::IndexLoad)?;
+    let workdir = util::try_working_dir()
+        .map_err(|error| PullMergeError::WorktreeCheck(error.to_string()))?;
+    let ignore_case = path_case::effective_ignore_case_for_dir_sync(&workdir)
+        .map_err(|error| PullMergeError::WorktreeCheck(error.to_string()))?;
     for untracked in &untracked_paths {
         for path in paths {
-            if untracked != path && untracked.starts_with(path) {
+            let same = worktree::paths_equal_with_ignore_case(untracked, path, ignore_case);
+            let nested = if ignore_case {
+                !same && path_case::path_starts_with_casefold(untracked, path)
+            } else {
+                untracked != path && untracked.starts_with(path)
+            };
+            if nested {
                 return Err(PullMergeError::UntrackedDirectoryOverwrite {
                     dir: path.display().to_string(),
                 });
             }
-            if worktree::paths_conflict(untracked, path) {
+            if worktree::paths_conflict_with_ignore_case(untracked, path, ignore_case) {
                 return Err(PullMergeError::UntrackedOverwrite {
                     path: untracked.display().to_string(),
                 });
@@ -158,7 +169,7 @@ pub(crate) fn ensure_no_untracked_conflicts(
         // sitting exactly there WOULD be replaced by the directory placeholder
         // `restore` creates for a `160000` entry (ADR-MG-01).
         for path in gitlink_paths {
-            if untracked == path {
+            if worktree::paths_equal_with_ignore_case(untracked, path, ignore_case) {
                 return Err(PullMergeError::UntrackedOverwrite {
                     path: untracked.display().to_string(),
                 });
@@ -394,19 +405,31 @@ pub(crate) fn reset_workdir_tracked_only(
     let workdir = util::working_dir();
     let untracked_paths =
         worktree::untracked_workdir_paths(current_index).map_err(PullMergeError::IndexLoad)?;
+    let ignore_case = path_case::effective_ignore_case_for_dir_sync(&workdir)
+        .map_err(|error| PullMergeError::WorktreeCheck(error.to_string()))?;
     for untracked in &untracked_paths {
         for target_path in new_index.tracked_files() {
             if is_gitlink_index_path(new_index, &target_path).unwrap_or(false) {
                 continue;
             }
-            if untracked != &target_path && untracked.starts_with(&target_path) {
+            let same = worktree::paths_equal_with_ignore_case(untracked, &target_path, ignore_case);
+            let nested = if ignore_case {
+                !same && path_case::path_starts_with_casefold(untracked, &target_path)
+            } else {
+                untracked != &target_path && untracked.starts_with(&target_path)
+            };
+            if nested {
                 return Err(PullMergeError::UntrackedDirectoryOverwrite {
                     dir: target_path.display().to_string(),
                 });
             }
         }
     }
-    if let Some(conflict) = worktree::untracked_overwrite_path(&untracked_paths, new_index) {
+    if let Some(conflict) = worktree::untracked_overwrite_path_with_ignore_case(
+        &untracked_paths,
+        new_index,
+        ignore_case,
+    ) {
         return Err(PullMergeError::UntrackedOverwrite {
             path: conflict.display().to_string(),
         });
@@ -453,14 +476,15 @@ pub(crate) fn reset_workdir_tracked_only(
     }
 
     for path_buf in new_index.tracked_files() {
-        if let Some(entry) = new_index.get(path_to_index_key(&path_buf)?, 0) {
+        let path_key = index_path::normalize(path_to_index_key(&path_buf)?);
+        if let Some(entry) = new_index.get(path_key.as_ref(), 0) {
             // Pass-through gitlink: nothing to materialize in the working tree.
             if entry.mode & 0o170000 == 0o160000 {
                 continue;
             }
             // A path whose result already matches HEAD need not be rewritten;
             // preserving its mtime also preserves unrelated working-tree edits.
-            if let Some(current) = current_index.get(path_to_index_key(&path_buf)?, 0)
+            if let Some(current) = current_index.get(path_key.as_ref(), 0)
                 && current.hash == entry.hash
                 && current.mode == entry.mode
             {

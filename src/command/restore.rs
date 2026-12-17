@@ -749,14 +749,14 @@ async fn run_restore_patch(args: RestoreArgs) -> CliResult<()> {
             .map_err(CliError::from)?;
         let target_map: HashMap<String, RestoreTarget> = target_blobs
             .into_iter()
-            .filter_map(|(p, t)| p.to_str().map(|s| (s.to_string(), t)))
+            .filter_map(|(p, t)| crate::utils::index_path::key_from_path(&p).map(|name| (name, t)))
             .collect();
         let mut names: BTreeSet<String> = BTreeSet::new();
         for p in index.tracked_files() {
-            if let Some(name) = p.to_str()
-                && (pathspecs.is_empty() || pathspecs.matches_path(&p))
+            if let Some(name) = crate::utils::index_path::key_from_path(&p)
+                && (pathspecs.is_empty() || pathspecs.matches_path(Path::new(&name)))
             {
-                names.insert(name.to_string());
+                names.insert(name);
             }
         }
         for name in target_map.keys() {
@@ -846,8 +846,8 @@ async fn run_restore_patch(args: RestoreArgs) -> CliResult<()> {
         let target_map: HashMap<String, RestoreTarget> = target_blobs
             .into_iter()
             .filter_map(|(p, t)| {
-                let name = p.to_str()?.to_string();
-                if pathspecs.is_empty() || pathspecs.matches_path(&p) {
+                let name = crate::utils::index_path::key_from_path(&p)?;
+                if pathspecs.is_empty() || pathspecs.matches_path(Path::new(&name)) {
                     names.insert(name.clone());
                 }
                 Some((name, t))
@@ -974,10 +974,12 @@ async fn run_restore_patch(args: RestoreArgs) -> CliResult<()> {
     }
 
     for (rel_path, applied) in pending {
+        let rel_key = crate::utils::index_path::key_from_path(Path::new(&rel_path))
+            .unwrap_or_else(|| crate::utils::index_path::normalize(&rel_path).into_owned());
         if staged {
             match &applied.bytes {
                 None => {
-                    index.remove(&rel_path, 0);
+                    index.remove(&rel_key, 0);
                 }
                 Some(bytes) => {
                     let blob = Blob::from_content_bytes(bytes.clone());
@@ -985,11 +987,8 @@ async fn run_restore_patch(args: RestoreArgs) -> CliResult<()> {
                         CliError::fatal(format!("failed to save blob for '{rel_path}': {source}"))
                             .with_stable_code(StableErrorCode::IoWriteFailed)
                     })?;
-                    let mut entry = IndexEntry::new_from_blob(
-                        rel_path.clone(),
-                        blob.id,
-                        blob.data.len() as u32,
-                    );
+                    let mut entry =
+                        IndexEntry::new_from_blob(rel_key.clone(), blob.id, blob.data.len() as u32);
                     if let Some(mode) = applied.mode {
                         entry.mode = mode;
                     }
@@ -1837,9 +1836,9 @@ async fn restore_worktree_tracked(
         if preserve_paths.contains(path_wd) || target_map.contains_key(path_wd) {
             continue;
         }
-        let path_wd_str = path_to_utf8_typed(path_wd)?;
-        let tracked = index.tracked(path_wd_str, 0)
-            || (force && (1u8..=3).any(|stage| index.tracked(path_wd_str, stage)));
+        let path_wd_key = index_key_typed(path_wd)?;
+        let tracked = index.tracked(&path_wd_key, 0)
+            || (force && (1u8..=3).any(|stage| index.tracked(&path_wd_key, stage)));
         if !tracked {
             return Err(pathspec_not_matched(path_wd));
         }
@@ -2260,9 +2259,9 @@ fn restore_index_tracked(
             if preserve_paths.contains(&unmerged) {
                 continue;
             }
-            let path_str = path_to_utf8_typed(&unmerged)?;
+            let path_key = index_key_typed(&unmerged)?;
             for stage in 1u8..=3 {
-                index.remove(path_str, stage);
+                index.remove(&path_key, stage);
             }
         }
     }
@@ -2316,20 +2315,20 @@ fn restore_index_tracked(
         let mut needed: Vec<ObjectHash> = Vec::new();
         let mut seen: HashSet<ObjectHash> = HashSet::new();
         for path in &file_paths {
-            let path_str = path_to_utf8_typed(path)?;
+            let path_key = index_key_typed(path)?;
             let Some(target) = target_map.get(path) else {
                 continue;
             };
             if verified_entries.contains_key(path)
                 || matches!(target.mode, Some(TreeItemMode::Commit))
-                || sparse_rules.is_some_and(|rules| !rules.matches_path(path_str))
+                || sparse_rules.is_some_and(|rules| !rules.matches_path(&path_key))
             {
                 continue;
             }
-            let needs_size = match index.get(path_str, 0) {
+            let needs_size = match index.get(&path_key, 0) {
                 None => true,
                 Some(entry) => {
-                    !index.verify_hash(path_str, 0, &target.hash)
+                    !index.verify_hash(&path_key, 0, &target.hash)
                         || entry.mode != target.index_mode()
                         || entry.flags.intent_to_add
                         || materialized_worktree
@@ -2364,21 +2363,21 @@ fn restore_index_tracked(
     let mut deleted = Vec::new();
 
     for path in &file_paths {
-        let path_str = path_to_utf8_typed(path)?;
-        let out_of_sparse_cone = sparse_rules.is_some_and(|rules| !rules.matches_path(path_str));
-        if !index.tracked(path_str, 0) {
+        let path_key = index_key_typed(path)?;
+        let out_of_sparse_cone = sparse_rules.is_some_and(|rules| !rules.matches_path(&path_key));
+        if !index.tracked(&path_key, 0) {
             if let Some(target) = target_map.get(path) {
                 let entry = if out_of_sparse_cone {
                     let size = size_cache
                         .as_ref()
                         .and_then(|cache| cache.get(&target.hash).copied())
                         .unwrap_or(0);
-                    index_entry_from_target(path_str.to_string(), *target, size)
+                    index_entry_from_target(path_key.clone(), *target, size)
                 } else if let Some(entry) = verified_entries.remove(path) {
                     entry
                 } else {
                     index_entry_from_target(
-                        path_str.to_string(),
+                        path_key.clone(),
                         *target,
                         restore_target_index_size(*target, size_cache.as_mut())?,
                     )
@@ -2387,7 +2386,7 @@ fn restore_index_tracked(
                 if sparse_rules.is_some() {
                     crate::utils::index_ext::set_skip_worktree(
                         &mut index,
-                        path_str,
+                        &path_key,
                         out_of_sparse_cone,
                     );
                 }
@@ -2396,7 +2395,7 @@ fn restore_index_tracked(
                 return Err(pathspec_not_matched(path));
             }
         } else if let Some(target) = target_map.get(path) {
-            let existing = index.get(path_str, 0);
+            let existing = index.get(&path_key, 0);
             let mode_matches = existing
                 .map(|entry| entry.mode == target.index_mode())
                 .unwrap_or(false);
@@ -2407,7 +2406,7 @@ fn restore_index_tracked(
                 && existing
                     .map(|entry| entry.flags.skip_worktree != out_of_sparse_cone)
                     .unwrap_or(false);
-            let index_changed = !index.verify_hash(path_str, 0, &target.hash)
+            let index_changed = !index.verify_hash(&path_key, 0, &target.hash)
                 || !mode_matches
                 || was_intent_to_add
                 || skip_mismatch;
@@ -2421,12 +2420,12 @@ fn restore_index_tracked(
                         .as_ref()
                         .and_then(|cache| cache.get(&target.hash).copied())
                         .unwrap_or(0);
-                    index_entry_from_target(path_str.to_string(), *target, size)
+                    index_entry_from_target(path_key.clone(), *target, size)
                 } else if let Some(entry) = verified_entries.remove(path) {
                     entry
                 } else {
                     index_entry_from_target(
-                        path_str.to_string(),
+                        path_key.clone(),
                         *target,
                         restore_target_index_size(*target, size_cache.as_mut())?,
                     )
@@ -2439,7 +2438,7 @@ fn restore_index_tracked(
                 if sparse_rules.is_some() {
                     crate::utils::index_ext::set_skip_worktree(
                         &mut index,
-                        path_str,
+                        &path_key,
                         out_of_sparse_cone,
                     );
                 }
@@ -2449,7 +2448,7 @@ fn restore_index_tracked(
                 }
             }
         } else if !overlay {
-            index.remove(path_str, 0);
+            index.remove(&path_key, 0);
             deleted.push(path.display().to_string());
         }
     }
@@ -3119,17 +3118,21 @@ fn blob_exec_matches(metadata: &fs::Metadata, want_executable: bool) -> bool {
     }
 }
 
-fn path_to_utf8(path: &Path) -> io::Result<&str> {
-    path.to_str().ok_or_else(|| {
+fn path_to_utf8_typed(path: &Path) -> Result<&str, RestoreError> {
+    path.to_str().ok_or(RestoreError::InvalidPathEncoding)
+}
+
+fn index_key_typed(path: &Path) -> Result<String, RestoreError> {
+    crate::utils::index_path::key_from_path(path).ok_or(RestoreError::InvalidPathEncoding)
+}
+
+fn index_key_io(path: &Path) -> io::Result<String> {
+    crate::utils::index_path::key_from_path(path).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidData,
             format!("non-UTF8 path: {}", path.display()),
         )
     })
-}
-
-fn path_to_utf8_typed(path: &Path) -> Result<&str, RestoreError> {
-    path.to_str().ok_or(RestoreError::InvalidPathEncoding)
 }
 
 fn pathspec_not_matched(path: &Path) -> RestoreError {
@@ -3322,7 +3325,8 @@ async fn restore_conflict_merge(
             if record.head != current_head {
                 continue;
             }
-            let Some(stage0) = index.get(path_str, 0) else {
+            let index_key = crate::utils::index_path::normalize(path_str);
+            let Some(stage0) = index.get(index_key.as_ref(), 0) else {
                 continue;
             };
             if stage0.mode != record.stage0_mode || stage0.hash.to_string() != record.stage0_hash {
@@ -3377,8 +3381,8 @@ async fn restore_conflict_merge(
     let mut all_matched = matched_unmerged.clone();
     let mut consumed_undo_keys: HashSet<String> = HashSet::new();
     for path in &matched_undo {
-        let path_str = path_to_utf8_typed(path)?;
-        consumed_undo_keys.insert(path_str.to_string());
+        let path_key = index_key_typed(path)?;
+        consumed_undo_keys.insert(path_key);
         all_matched.push(path.clone());
     }
 
@@ -3394,8 +3398,9 @@ async fn restore_conflict_merge(
     // blobs) before any index or worktree mutation.
     for path in &matched_unmerged {
         let path_str = path_to_utf8_typed(path)?;
+        let path_key = index_key_typed(path)?;
         for stage_num in [1u8, 2u8, 3u8] {
-            if let Some(entry) = index.get(path_str, stage_num) {
+            if let Some(entry) = index.get(&path_key, stage_num) {
                 if entry.mode == 0o160000 {
                     return Err(RestoreError::InvalidPathspec(format!(
                         "cannot rebuild conflict markers for gitlink '{path_str}'"
@@ -3422,7 +3427,8 @@ async fn restore_conflict_merge(
         let mut parsed_stages: Vec<ParsedResolveUndo> = Vec::with_capacity(matched_undo.len());
         for path in &matched_undo {
             let path_str = path_to_utf8_typed(path)?;
-            let Some(record) = journal.records.get(path_str) else {
+            let path_key = index_key_typed(path)?;
+            let Some(record) = journal.records.get(&path_key) else {
                 return Err(RestoreError::ReadIndex);
             };
             if record.stage0_mode == 0o160000 {
@@ -3451,7 +3457,7 @@ async fn restore_conflict_merge(
                 }
             }
             parsed_stages.push(ParsedResolveUndo {
-                path: path_str.to_string(),
+                path: path_key,
                 stages,
             });
         }
@@ -3463,9 +3469,10 @@ async fn restore_conflict_merge(
             stages,
         } in parsed_stages
         {
-            index.remove(&path_str, 0);
+            let path_key = index_key_typed(Path::new(&path_str))?;
+            index.remove(&path_key, 0);
             for (stage_num, mode, oid) in stages {
-                let mut entry = IndexEntry::new_from_blob(path_str.clone(), oid, 0);
+                let mut entry = IndexEntry::new_from_blob(path_key.clone(), oid, 0);
                 entry.mode = mode;
                 entry.flags.stage = stage_num;
                 index.add(entry);
@@ -4525,9 +4532,9 @@ fn preflight_worktree_directory_transitions(
             if preserve_paths.contains(path) || targets.contains_key(path) {
                 continue;
             }
-            let path_str = path_to_utf8_typed(path)?;
-            let tracked = index.tracked(path_str, 0)
-                || (force && (1u8..=3).any(|stage| index.tracked(path_str, stage)));
+            let path_key = index_key_typed(path)?;
+            let tracked = index.tracked(&path_key, 0)
+                || (force && (1u8..=3).any(|stage| index.tracked(&path_key, stage)));
             if tracked {
                 planned_deletions.insert(path.clone());
             }
@@ -4573,9 +4580,9 @@ fn preflight_worktree_directory_transitions(
         let target_is_gitlink = targets
             .get(path)
             .is_some_and(|target| matches!(target.mode, Some(TreeItemMode::Commit)));
-        let path_str = path_to_utf8_typed(path)?;
+        let path_key = index_key_typed(path)?;
         let index_is_gitlink = index
-            .get(path_str, 0)
+            .get(&path_key, 0)
             .is_some_and(|entry| entry.mode & 0o170000 == 0o160000);
         // Either direction across a submodule path: materializing a pointer
         // here, or replacing/dropping one the index already records. `--overlay`
@@ -4590,7 +4597,7 @@ fn preflight_worktree_directory_transitions(
         if !is_directory {
             continue;
         }
-        let will_replace = targets.contains_key(path) || (!overlay && index.tracked(path_str, 0));
+        let will_replace = targets.contains_key(path) || (!overlay && index.tracked(&path_key, 0));
         if will_replace
             && fs::read_dir(&absolute)
                 .map_err(|_| RestoreError::ReadWorktree)?
@@ -4637,8 +4644,9 @@ fn ensure_submodule_path_is_replaceable(
     if metadata.is_dir() && !metadata.file_type().is_symlink() {
         return Ok(());
     }
+    let path_key = index_key_typed(path)?;
     let recoverable = index
-        .get(path_to_utf8_typed(path)?, 0)
+        .get(&path_key, 0)
         .is_some_and(|entry| entry.mode & 0o170000 != 0o160000);
     if recoverable {
         return Ok(());
@@ -5350,8 +5358,8 @@ pub async fn restore_worktree(
     let workdir = util::try_working_dir().map_err(|e| io::Error::other(e.to_string()))?;
     for path_wd in &file_paths {
         let path_abs = util::workdir_to_absolute(path_wd);
-        let path_wd_str = path_to_utf8(path_wd)?;
-        let tracked = index.tracked(path_wd_str, 0);
+        let path_wd_key = index_key_io(path_wd)?;
+        let tracked = index.tracked(&path_wd_key, 0);
         if !worktree_path_exists(&path_abs) {
             if let Some(target) = target_blobs.get(path_wd) {
                 restore_target_to_file_typed(*target, path_wd, None, false)
@@ -5396,13 +5404,13 @@ pub fn restore_index(filter: &[PathBuf], target_blobs: &[(PathBuf, ObjectHash)])
     file_paths.extend(deleted_files_index);
 
     for path in &file_paths {
-        let path_str = path_to_utf8(path)?;
-        if !index.tracked(path_str, 0) {
+        let path_key = index_key_io(path)?;
+        if !index.tracked(&path_key, 0) {
             if let Some(target) = target_blobs.get(path) {
                 let blob = Blob::load(&target.hash)?;
                 crate::utils::index_ext::update_preserving_flags(
                     &mut index,
-                    index_entry_from_target(path_str.to_string(), *target, blob.data.len() as u32),
+                    index_entry_from_target(path_key.clone(), *target, blob.data.len() as u32),
                 );
             } else {
                 return Err(io::Error::other(format!(
@@ -5411,15 +5419,15 @@ pub fn restore_index(filter: &[PathBuf], target_blobs: &[(PathBuf, ObjectHash)])
                 )));
             }
         } else if let Some(target) = target_blobs.get(path) {
-            if !index.verify_hash(path_str, 0, &target.hash) {
+            if !index.verify_hash(&path_key, 0, &target.hash) {
                 let blob = Blob::load(&target.hash)?;
                 crate::utils::index_ext::update_preserving_flags(
                     &mut index,
-                    index_entry_from_target(path_str.to_string(), *target, blob.data.len() as u32),
+                    index_entry_from_target(path_key.clone(), *target, blob.data.len() as u32),
                 );
             }
         } else {
-            index.remove(path_str, 0);
+            index.remove(&path_key, 0);
         }
     }
     crate::utils::index_tx::publish(&index, &idx_file)
@@ -5434,9 +5442,9 @@ fn get_index_deleted_files_in_filters(
 ) -> io::Result<HashSet<PathBuf>> {
     let mut deleted = HashSet::new();
     for path_wd in target_blobs.keys() {
-        let path_wd_str = path_to_utf8(path_wd)?;
+        let path_wd_key = index_key_io(path_wd)?;
         let path_abs = util::workdir_to_absolute(path_wd);
-        if !index.tracked(path_wd_str, 0) && util::is_sub_of_paths(path_abs, filters) {
+        if !index.tracked(&path_wd_key, 0) && util::is_sub_of_paths(path_abs, filters) {
             deleted.insert(path_wd.clone());
         }
     }
@@ -5450,8 +5458,8 @@ fn get_index_deleted_files_in_filters_typed(
 ) -> Result<HashSet<PathBuf>, RestoreError> {
     let mut deleted = HashSet::new();
     for path_wd in target_blobs.keys() {
-        let path_wd_str = path_to_utf8_typed(path_wd)?;
-        if !index.tracked(path_wd_str, 0) && pathspecs.matches_path(path_wd) {
+        let path_wd_key = index_key_typed(path_wd)?;
+        if !index.tracked(&path_wd_key, 0) && pathspecs.matches_path(path_wd) {
             deleted.insert(path_wd.clone());
         }
     }

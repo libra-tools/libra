@@ -886,8 +886,9 @@ async fn run_push_pathspec(options: StashPushOptions) -> Result<StashOutput, Sta
         } else {
             None
         };
+        let index_key = crate::utils::index_path::normalize(path);
         let index_entry = index
-            .get(path, 0)
+            .get(index_key.as_ref(), 0)
             .map(|e| MergeTreeEntry::new(e.hash, index_mode_to_tree_mode(e.mode)));
 
         let effective = if worktree_entry != head_entry {
@@ -910,7 +911,8 @@ async fn run_push_pathspec(options: StashPushOptions) -> Result<StashOutput, Sta
     let mut index_map = head_map.clone();
     for path in &matched {
         let rel = PathBuf::from(path);
-        if let Some(entry) = index.get(path, 0) {
+        let index_key = crate::utils::index_path::normalize(path);
+        if let Some(entry) = index.get(index_key.as_ref(), 0) {
             index_map.insert(
                 rel,
                 MergeTreeEntry::new(entry.hash, index_mode_to_tree_mode(entry.mode)),
@@ -999,7 +1001,8 @@ fn reset_pathspec_to_head(
     for path in matched {
         let rel = PathBuf::from(path);
         let full = workdir.join(&rel);
-        index.remove(path, 0);
+        let index_key = crate::utils::index_path::normalize(path);
+        index.remove(index_key.as_ref(), 0);
         match head_map.get(&rel) {
             Some(entry) => {
                 let blob: Blob =
@@ -1968,12 +1971,17 @@ fn stage_new_index_paths(
         if base_files.contains_key(&path) {
             continue;
         }
-        if index.tracked(&path, 0) {
+        let index_key = crate::utils::index_path::normalize(&path);
+        if index.tracked(index_key.as_ref(), 0) {
             continue;
         }
-        let mut new_entry =
-            crate::command::verified_index_entry(Path::new(&path), item.id, workdir, None)
-                .map_err(|e| StashError::IndexSave(e.to_string()))?;
+        let mut new_entry = crate::command::verified_index_entry(
+            Path::new(index_key.as_ref()),
+            item.id,
+            workdir,
+            None,
+        )
+        .map_err(|e| StashError::IndexSave(e.to_string()))?;
         new_entry.mode = match item.mode {
             TreeItemMode::BlobExecutable => 0o100755,
             TreeItemMode::Link => 0o120000,
@@ -2815,7 +2823,9 @@ fn create_tree_from_workdir(workdir: &Path, git_dir: &Path, index: &Index) -> Re
 
             // Skip only Libra's metadata directory. User-managed dotfiles such
             // as `.gitignore`, `.env`, or `.config/*` must remain stashed.
-            if path == git_dir {
+            // The component-name check also catches a `\\?\`-prefixed git_dir
+            // that string/Path equality will not match against `entry.path()`.
+            if path == git_dir || path.file_name() == Some(std::ffi::OsStr::new(util::ROOT_DIR)) {
                 continue;
             }
 
@@ -2837,14 +2847,13 @@ fn create_tree_from_workdir(workdir: &Path, git_dir: &Path, index: &Index) -> Re
                         path.display()
                     )
                 })?;
-                let relative_path_str = relative_path
-                    .to_str()
+                let relative_key = crate::utils::index_path::key_from_path(relative_path)
                     .ok_or_else(|| format!("invalid path encoding: {}", relative_path.display()))?;
 
                 // Skip files that are not tracked in the index. Untracked files
                 // are only captured when `-u`/`--include-untracked` requests it,
                 // via the stash's dedicated third (untracked) parent commit.
-                let Some(entry) = index.get(relative_path_str, 0) else {
+                let Some(entry) = index.get(&relative_key, 0) else {
                     continue;
                 };
 
@@ -3211,7 +3220,8 @@ fn restore_worktree_to_index(
     let head_files = tree::get_tree_files_recursive(&target_tree, git_dir, &PathBuf::new())?;
 
     for path in head_files.keys() {
-        if index.get(path, 0).is_none() {
+        let index_key = crate::utils::index_path::normalize(path);
+        if index.get(index_key.as_ref(), 0).is_none() {
             let full_path = workdir.join(path);
             if full_path.exists() {
                 fs::remove_file(&full_path).map_err(|error| {
