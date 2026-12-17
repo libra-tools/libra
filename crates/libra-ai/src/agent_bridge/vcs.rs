@@ -577,7 +577,10 @@ pub(crate) fn sanitize_diff_failure(error: &BridgeDiffError) -> SanitizedDiffFai
         BridgeDiffError::NotInRepo => SanitizedDiffFailure::NotInRepo,
         other => {
             let text = other.to_string();
-            if text.contains("symbolic link") || text.contains("Not a directory") {
+            if text.contains("symbolic link")
+                || text.contains("Not a directory")
+                || text.contains("reparse point")
+            {
                 SanitizedDiffFailure::SymlinkParent
             } else {
                 SanitizedDiffFailure::Other("diff service failed; details withheld".to_string())
@@ -1709,6 +1712,15 @@ mod tests {
         assert_eq!(
             sanitized.message,
             "diff.get: diff service failed; details withheld"
+        );
+
+        let error = BridgeDiffError::Other(
+            r"failed to read C:\Users\Alice\secret.txt: beneath open hit a reparse point"
+                .to_string(),
+        );
+        assert_eq!(
+            map_diff_error(error).message,
+            "diff.get refuses a path whose parent is a symlink or not a directory"
         );
     }
 

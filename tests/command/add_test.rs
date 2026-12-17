@@ -5678,6 +5678,7 @@ fn sparse_chmod_fixture() -> tempfile::TempDir {
     repo
 }
 
+#[cfg(unix)]
 fn file_mode(path: &std::path::Path) -> u32 {
     use std::os::unix::fs::PermissionsExt;
     std::fs::metadata(path).unwrap().permissions().mode() & 0o777
@@ -5693,6 +5694,7 @@ fn test_add_chmod_sparse_rejection_is_atomic_tc0052() {
         String::from_utf8_lossy(&run_libra_command(&["ls-files", "-s"], p).stdout).to_string();
     let before_verbose =
         String::from_utf8_lossy(&run_libra_command(&["ls-files", "-v"], p).stdout).to_string();
+    #[cfg(unix)]
     let before_mode = file_mode(&p.join("sparse_entry"));
 
     let out = run_libra_command(&["add", "--chmod=+x", "sparse_entry"], p);
@@ -5721,6 +5723,7 @@ fn test_add_chmod_sparse_rejection_is_atomic_tc0052() {
         before_verbose,
         "AC6 skip-worktree stays S"
     );
+    #[cfg(unix)]
     assert_eq!(
         file_mode(&p.join("sparse_entry")),
         before_mode,

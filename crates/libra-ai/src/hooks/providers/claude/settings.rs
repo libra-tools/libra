@@ -720,6 +720,32 @@ fn parse_managed_capture_budget_tail(tail: &str) -> Option<ManagedCaptureBudgetT
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
+    const TEST_BINARY: &str = r"C:\opt\libra.exe";
+    #[cfg(not(windows))]
+    const TEST_BINARY: &str = "/opt/libra";
+
+    #[cfg(windows)]
+    const LEGACY_BINARY: &str = r"C:\tmp\libra.exe";
+    #[cfg(not(windows))]
+    const LEGACY_BINARY: &str = "/tmp/libra";
+
+    fn test_binary(name: &str) -> String {
+        #[cfg(windows)]
+        {
+            format!(r"C:\opt\{name}.exe")
+        }
+        #[cfg(not(windows))]
+        {
+            format!("/opt/{name}")
+        }
+    }
+
+    #[cfg(windows)]
+    const RENAMED_BINARY: &str = r#""C:\opt\Libra Install\capture-hook-custom-name.exe""#;
+    #[cfg(not(windows))]
+    const RENAMED_BINARY: &str = r#"'/opt/Libra Install/capture-hook-custom-name'"#;
+
     #[test]
     fn claude_install_targets_cover_safe_events_and_hold_control_sensitive() {
         let targets = claude_install_targets();
@@ -753,14 +779,19 @@ mod tests {
     #[test]
     fn upsert_claude_hooks_is_idempotent() {
         let mut settings = ClaudeSettings::default();
-        assert!(upsert_claude_hooks(&mut settings, "/tmp/libra", 10, 9_000));
-        assert!(!upsert_claude_hooks(&mut settings, "/tmp/libra", 10, 9_000));
-        assert!(all_claude_specs_installed(&settings, "/tmp/libra"));
+        assert!(upsert_claude_hooks(&mut settings, LEGACY_BINARY, 10, 9_000));
+        assert!(!upsert_claude_hooks(
+            &mut settings,
+            LEGACY_BINARY,
+            10,
+            9_000
+        ));
+        assert!(all_claude_specs_installed(&settings, LEGACY_BINARY));
     }
 
     #[test]
     fn renamed_binary_install_is_idempotent_and_uninstallable() {
-        let binary = "'/opt/Libra Install/capture-hook-custom-name'";
+        let binary = RENAMED_BINARY;
         let mut settings = ClaudeSettings::default();
 
         assert!(upsert_claude_hooks(&mut settings, binary, 10, 9_000));
@@ -781,25 +812,37 @@ mod tests {
 
     #[test]
     fn custom_command_path_parser_accepts_only_installer_quoting() {
+        #[cfg(windows)]
+        let escaped_apostrophe = r#""C:\opt\Libra's\capture-hook.exe""#;
+        #[cfg(not(windows))]
         let escaped_apostrophe = r#"'/opt/Libra'\''s/capture-hook'"#;
+        #[cfg(windows)]
+        let expected = r"C:\opt\Libra's\capture-hook.exe";
+        #[cfg(not(windows))]
+        let expected = "/opt/Libra's/capture-hook";
         assert_eq!(
             unquote_direct_command_path(escaped_apostrophe).as_deref(),
-            Some("/opt/Libra's/capture-hook")
+            Some(expected)
         );
         assert!(is_direct_absolute_command_executable(escaped_apostrophe).is_some());
-        assert!(is_direct_absolute_command_executable("/opt/$(not-a-binary)").is_none());
-        assert!(is_direct_absolute_command_executable("sh -c /opt/libra").is_none());
+        assert!(
+            is_direct_absolute_command_executable(&format!("{} $(not-a-binary)", TEST_BINARY))
+                .is_none()
+        );
+        assert!(is_direct_absolute_command_executable(&format!("sh -c {TEST_BINARY}")).is_none());
 
+        #[cfg(windows)]
+        assert!(is_direct_absolute_command_executable(r#"'C:\opt\libra.exe'"#).is_none());
         #[cfg(not(windows))]
         assert!(is_direct_absolute_command_executable("\"/opt/$(not-a-binary)\"").is_none());
     }
 
     #[test]
     fn install_migrates_only_the_exact_unmarked_renamed_binary() {
-        let binary = "/opt/capture-hook-custom-name";
+        let binary = test_binary("capture-hook-custom-name");
         let old = ClaudeHookEntry {
             entry_type: "command".to_string(),
-            command: claude_hook_command(binary, "session-start", 9_000),
+            command: claude_hook_command(&binary, "session-start", 9_000),
             timeout: Some(10),
             status_message: None,
             extra: BTreeMap::new(),
@@ -814,8 +857,8 @@ mod tests {
             }],
         );
 
-        assert!(upsert_claude_hooks(&mut settings, binary, 10, 9_000));
-        assert!(!upsert_claude_hooks(&mut settings, binary, 10, 9_000));
+        assert!(upsert_claude_hooks(&mut settings, &binary, 10, 9_000));
+        assert!(!upsert_claude_hooks(&mut settings, &binary, 10, 9_000));
         let session_start = settings.hooks.get("SessionStart").expect("SessionStart");
         assert_eq!(session_start.len(), 1);
         assert_eq!(session_start[0].hooks.len(), 1);
@@ -831,7 +874,7 @@ mod tests {
     fn unmarked_standard_canonical_hook_migrates_and_uninstalls() {
         let old = ClaudeHookEntry {
             entry_type: "command".to_string(),
-            command: claude_hook_command("/opt/libra", "session-start", 9_000),
+            command: claude_hook_command(TEST_BINARY, "session-start", 9_000),
             timeout: Some(10),
             status_message: None,
             extra: BTreeMap::new(),
@@ -846,8 +889,8 @@ mod tests {
             }],
         );
 
-        assert!(upsert_claude_hooks(&mut settings, "/opt/libra", 10, 9_000));
-        assert!(!upsert_claude_hooks(&mut settings, "/opt/libra", 10, 9_000));
+        assert!(upsert_claude_hooks(&mut settings, TEST_BINARY, 10, 9_000));
+        assert!(!upsert_claude_hooks(&mut settings, TEST_BINARY, 10, 9_000));
         assert_eq!(
             settings.hooks["SessionStart"][0].hooks[0]
                 .status_message
@@ -860,7 +903,7 @@ mod tests {
 
     #[test]
     fn explicit_enable_adopts_only_exact_current_unmarked_claude_handlers() {
-        let current_binary = "/current/libra";
+        let current_binary = test_binary("current");
         let hook = |command: &str, timeout: Option<u64>| ClaudeHookEntry {
             entry_type: "command".to_string(),
             command: command.to_string(),
@@ -873,14 +916,21 @@ mod tests {
             "libra hooks claude session-start --capture-budget-ms 9000",
             Some(10),
         );
-        let other_legacy = hook("/other/libra hooks claude session-start", Some(10));
-        let other_canonical = hook(
-            "/other/libra hooks claude session-start --capture-budget-ms 9000",
+        let other_binary = test_binary("other");
+        let other_legacy = hook(
+            &format!("{other_binary} hooks claude session-start"),
             Some(10),
         );
-        let exact_legacy = hook("/current/libra hooks claude session-start", Some(10));
+        let other_canonical = hook(
+            &format!("{other_binary} hooks claude session-start --capture-budget-ms 9000"),
+            Some(10),
+        );
+        let exact_legacy = hook(
+            &format!("{current_binary} hooks claude session-start"),
+            Some(10),
+        );
         let exact_canonical = hook(
-            "/current/libra hooks claude stop --capture-budget-ms 9000",
+            &format!("{current_binary} hooks claude stop --capture-budget-ms 9000"),
             Some(10),
         );
         let mut settings = ClaudeSettings::default();
@@ -913,11 +963,11 @@ mod tests {
         );
         assert!(upsert_claude_hooks(
             &mut settings,
-            current_binary,
+            &current_binary,
             DEFAULT_HOOK_TIMEOUT_SECS,
             29_000
         ));
-        assert!(all_claude_specs_installed(&settings, current_binary));
+        assert!(all_claude_specs_installed(&settings, &current_binary));
 
         let session_start = settings
             .hooks
@@ -939,13 +989,13 @@ mod tests {
         }
         assert!(session_start.iter().any(|entry| {
             entry.status_message.as_deref() == Some(LIBRA_CLAUDE_STATUS_MESSAGE)
-                && entry.command == claude_hook_command(current_binary, "session-start", 29_000)
+                && entry.command == claude_hook_command(&current_binary, "session-start", 29_000)
                 && entry.timeout == Some(DEFAULT_HOOK_TIMEOUT_SECS)
         }));
         assert!(
-            !session_start
-                .iter()
-                .any(|entry| entry.command == "/current/libra hooks claude session-start")
+            !session_start.iter().any(
+                |entry| entry.command == format!("{current_binary} hooks claude session-start")
+            )
         );
         let stop = settings
             .hooks
@@ -957,7 +1007,7 @@ mod tests {
         assert_eq!(stop.len(), 1);
         assert_eq!(
             stop[0].command,
-            claude_hook_command(current_binary, "stop", 29_000)
+            claude_hook_command(&current_binary, "stop", 29_000)
         );
         assert_eq!(
             stop[0].status_message.as_deref(),
@@ -996,7 +1046,7 @@ mod tests {
             let tmp = tempfile::tempdir().expect("create temporary Claude settings directory");
             let settings_path = tmp.path().join(".claude/settings.json");
 
-            install_claude_hooks_at(&settings_path, "/opt/libra", timeout_secs)
+            install_claude_hooks_at(&settings_path, TEST_BINARY, timeout_secs)
                 .expect("install Claude hooks");
 
             let settings = load_claude_settings(&settings_path).expect("read installed settings");
@@ -1006,8 +1056,7 @@ mod tests {
                 } else {
                     (None, 9_000)
                 };
-                let expected =
-                    claude_hook_command("/opt/libra", target.subcommand, expected_budget);
+                let expected = claude_hook_command(TEST_BINARY, target.subcommand, expected_budget);
                 let installed = settings.hooks.get(target.event).is_some_and(|matchers| {
                     matchers.iter().any(|matcher| {
                         matcher.matcher.is_none()
@@ -1049,7 +1098,7 @@ mod tests {
         assert_eq!(DEFAULT_HOOK_TIMEOUT_SECS, 30);
         let tmp = tempfile::tempdir().expect("create temporary Claude settings directory");
         let settings_path = tmp.path().join(".claude/settings.json");
-        install_claude_hooks_at(&settings_path, "/opt/libra", DEFAULT_HOOK_TIMEOUT_SECS)
+        install_claude_hooks_at(&settings_path, TEST_BINARY, DEFAULT_HOOK_TIMEOUT_SECS)
             .expect("install Claude hooks");
 
         let settings = load_claude_settings(&settings_path).expect("read installed settings");
@@ -1064,18 +1113,18 @@ mod tests {
             assert_eq!(owned[0].timeout, timeout, "{} timeout", target.event);
             assert_eq!(
                 owned[0].command,
-                claude_hook_command("/opt/libra", target.subcommand, budget),
+                claude_hook_command(TEST_BINARY, target.subcommand, budget),
                 "{} command",
                 target.event
             );
         }
         assert_eq!(
             owned_entries(&settings, "Stop")[0].command,
-            "/opt/libra hooks claude stop --capture-budget-ms 29000"
+            claude_hook_command(TEST_BINARY, "stop", 29_000)
         );
         assert_eq!(
             owned_entries(&settings, "SessionEnd")[0].command,
-            "/opt/libra hooks claude session-end --capture-budget-ms 9000"
+            claude_hook_command(TEST_BINARY, "session-end", 9_000)
         );
     }
 
@@ -1086,19 +1135,19 @@ mod tests {
     fn reenable_replaces_previous_timeout_install_without_duplicates() {
         let tmp = tempfile::tempdir().expect("create temporary Claude settings directory");
         let settings_path = tmp.path().join(".claude/settings.json");
-        install_claude_hooks_at(&settings_path, "/opt/libra", 10).expect("install 10s hooks");
+        install_claude_hooks_at(&settings_path, TEST_BINARY, 10).expect("install 10s hooks");
         let previous = load_claude_settings(&settings_path).expect("read 10s settings");
-        assert!(all_claude_specs_installed(&previous, "/opt/libra"));
+        assert!(all_claude_specs_installed(&previous, TEST_BINARY));
         assert_eq!(
             owned_entries(&previous, "Stop")[0].command,
-            "/opt/libra hooks claude stop --capture-budget-ms 9000"
+            claude_hook_command(TEST_BINARY, "stop", 9_000)
         );
 
         for (timeout, budget) in [(DEFAULT_HOOK_TIMEOUT_SECS, 29_000), (45, 44_000)] {
-            install_claude_hooks_at(&settings_path, "/opt/libra", timeout)
+            install_claude_hooks_at(&settings_path, TEST_BINARY, timeout)
                 .expect("re-install Claude hooks");
             let settings = load_claude_settings(&settings_path).expect("read settings");
-            assert!(all_claude_specs_installed(&settings, "/opt/libra"));
+            assert!(all_claude_specs_installed(&settings, TEST_BINARY));
             for target in claude_install_targets() {
                 let owned = owned_entries(&settings, target.event);
                 assert_eq!(
@@ -1111,13 +1160,13 @@ mod tests {
                     assert_eq!(owned[0].timeout, Some(timeout));
                     assert_eq!(
                         owned[0].command,
-                        claude_hook_command("/opt/libra", target.subcommand, budget)
+                        claude_hook_command(TEST_BINARY, target.subcommand, budget)
                     );
                 } else {
                     assert_eq!(owned[0].timeout, None);
                     assert_eq!(
                         owned[0].command,
-                        claude_hook_command("/opt/libra", target.subcommand, 9_000)
+                        claude_hook_command(TEST_BINARY, target.subcommand, 9_000)
                     );
                 }
             }
@@ -1139,7 +1188,7 @@ mod tests {
             matcher: None,
             hooks: vec![ClaudeHookEntry {
                 entry_type: "command".to_string(),
-                command: format!("/tmp/libra hooks claude {verb}"),
+                command: format!("{LEGACY_BINARY} hooks claude {verb}"),
                 timeout: Some(10),
                 status_message: None,
                 extra: BTreeMap::new(),
@@ -1183,8 +1232,8 @@ mod tests {
         );
 
         // Upgrade: the missing Libra PreToolUse forward is added (change == true).
-        assert!(upsert_claude_hooks(&mut settings, "/tmp/libra", 10, 9_000));
-        assert!(all_claude_specs_installed(&settings, "/tmp/libra"));
+        assert!(upsert_claude_hooks(&mut settings, LEGACY_BINARY, 10, 9_000));
+        assert!(all_claude_specs_installed(&settings, LEGACY_BINARY));
         let pre = settings.hooks.get("PreToolUse").expect("PreToolUse");
         assert!(
             pre.iter().any(|m| m.matcher.as_deref() == Some("Bash")
@@ -1195,13 +1244,17 @@ mod tests {
             pre.iter().any(|m| m.matcher.is_none()
                 && m.hooks
                     .iter()
-                    .any(|h| h.command
-                        == "/tmp/libra hooks claude tool-use --capture-budget-ms 9000")),
+                    .any(|h| h.command == claude_hook_command(LEGACY_BINARY, "tool-use", 9_000))),
             "Libra PreToolUse forward must be installed: {settings:?}"
         );
 
         // Idempotent: a second upsert reports no change.
-        assert!(!upsert_claude_hooks(&mut settings, "/tmp/libra", 10, 9_000));
+        assert!(!upsert_claude_hooks(
+            &mut settings,
+            LEGACY_BINARY,
+            10,
+            9_000
+        ));
 
         // Uninstall drops only Libra-managed hooks; the user hook survives.
         assert!(remove_libra_claude_hooks(&mut settings));
@@ -1298,7 +1351,7 @@ mod tests {
 
     #[test]
     fn claude_ownership_requires_a_command_handler_and_matching_budget() {
-        let canonical = "/opt/libra hooks claude session-start --capture-budget-ms 9000";
+        let canonical = claude_hook_command(TEST_BINARY, "session-start", 9_000);
         assert!(is_managed_claude_hook_for_subcommand(
             &ClaudeHookEntry {
                 entry_type: "command".to_string(),
@@ -1332,7 +1385,7 @@ mod tests {
         assert!(!is_managed_claude_hook_for_subcommand(
             &ClaudeHookEntry {
                 entry_type: "command".to_string(),
-                command: "/old/libra hooks claude session-start".to_string(),
+                command: format!("{} hooks claude session-start", test_binary("old-libra")),
                 timeout: None,
                 status_message: None,
                 extra: BTreeMap::new(),
@@ -1342,8 +1395,11 @@ mod tests {
         assert!(is_managed_claude_hook_for_subcommand(
             &ClaudeHookEntry {
                 entry_type: "command".to_string(),
-                command: "/opt/capture-hook-custom-name hooks claude session-start --capture-budget-ms 9000"
-                    .to_string(),
+                command: claude_hook_command(
+                    &test_binary("capture-hook-custom-name"),
+                    "session-start",
+                    9_000,
+                ),
                 timeout: Some(10),
                 status_message: Some(LIBRA_CLAUDE_STATUS_MESSAGE.to_string()),
                 extra: BTreeMap::new(),
@@ -1353,8 +1409,11 @@ mod tests {
         assert!(!is_managed_claude_hook_for_subcommand(
             &ClaudeHookEntry {
                 entry_type: "command".to_string(),
-                command: "/opt/capture-hook-custom-name hooks claude session-start --capture-budget-ms 9000"
-                    .to_string(),
+                command: claude_hook_command(
+                    &test_binary("capture-hook-custom-name"),
+                    "session-start",
+                    9_000,
+                ),
                 timeout: Some(10),
                 status_message: None,
                 extra: BTreeMap::new(),
@@ -1367,14 +1426,14 @@ mod tests {
     fn install_and_uninstall_preserve_mismatched_user_claude_hooks() {
         let user_mismatched_budget = ClaudeHookEntry {
             entry_type: "command".to_string(),
-            command: "/opt/libra hooks claude session-start --capture-budget-ms 500".to_string(),
+            command: claude_hook_command(TEST_BINARY, "session-start", 500),
             timeout: Some(30),
             status_message: None,
             extra: BTreeMap::new(),
         };
         let user_non_command_handler = ClaudeHookEntry {
             entry_type: "prompt".to_string(),
-            command: "/opt/libra hooks claude session-start --capture-budget-ms 9000".to_string(),
+            command: claude_hook_command(TEST_BINARY, "session-start", 9_000),
             timeout: Some(10),
             status_message: None,
             extra: BTreeMap::new(),
@@ -1392,7 +1451,7 @@ mod tests {
             }],
         );
 
-        assert!(upsert_claude_hooks(&mut settings, "/opt/libra", 10, 9_000));
+        assert!(upsert_claude_hooks(&mut settings, TEST_BINARY, 10, 9_000));
         let commands_after_install = settings
             .hooks
             .get("SessionStart")
@@ -1404,7 +1463,7 @@ mod tests {
         assert!(commands_after_install.contains(&&user_non_command_handler));
         assert!(commands_after_install.iter().any(|hook| {
             hook.entry_type == "command"
-                && hook.command == "/opt/libra hooks claude session-start --capture-budget-ms 9000"
+                && hook.command == claude_hook_command(TEST_BINARY, "session-start", 9_000)
                 && hook.timeout == Some(10)
         }));
 
@@ -1419,7 +1478,7 @@ mod tests {
         assert!(commands_after_uninstall.contains(&&user_mismatched_budget));
         assert!(commands_after_uninstall.contains(&&user_non_command_handler));
         assert!(!commands_after_uninstall.iter().any(|hook| {
-            hook.command == "/opt/libra hooks claude session-start --capture-budget-ms 9000"
+            hook.command == claude_hook_command(TEST_BINARY, "session-start", 9_000)
                 && hook.entry_type == "command"
                 && hook.timeout == Some(10)
         }));
@@ -1427,7 +1486,7 @@ mod tests {
 
     #[test]
     fn install_and_uninstall_preserve_scoped_wrong_and_unknown_event_commands() {
-        let canonical = "/opt/libra hooks claude session-start --capture-budget-ms 9000";
+        let canonical = claude_hook_command(TEST_BINARY, "session-start", 9_000);
         let scoped_user_hook = ClaudeHookEntry {
             entry_type: "command".to_string(),
             command: canonical.to_string(),
@@ -1437,7 +1496,7 @@ mod tests {
         };
         let wrong_event_user_hook = ClaudeHookEntry {
             entry_type: "command".to_string(),
-            command: "/old/libra hooks claude session-start".to_string(),
+            command: format!("{} hooks claude session-start", test_binary("old-libra")),
             timeout: None,
             status_message: None,
             extra: BTreeMap::new(),
@@ -1445,7 +1504,7 @@ mod tests {
         let unknown_event_user_hook = wrong_event_user_hook.clone();
         let legacy_session_end = ClaudeHookEntry {
             entry_type: "command".to_string(),
-            command: "/old/libra hooks claude session-end".to_string(),
+            command: format!("{} hooks claude session-end", test_binary("old-libra")),
             timeout: None,
             status_message: None,
             extra: BTreeMap::new(),
@@ -1484,7 +1543,7 @@ mod tests {
             }],
         );
 
-        assert!(upsert_claude_hooks(&mut settings, "/opt/libra", 10, 9_000));
+        assert!(upsert_claude_hooks(&mut settings, TEST_BINARY, 10, 9_000));
         for (event, expected) in [
             ("SessionStart", &scoped_user_hook),
             ("Stop", &wrong_event_user_hook),
@@ -1526,7 +1585,8 @@ mod tests {
                 .into_iter()
                 .flatten()
                 .flat_map(|matcher| &matcher.hooks)
-                .any(|hook| hook.command == "/old/libra hooks claude session-end"),
+                .any(|hook| hook.command
+                    == format!("{} hooks claude session-end", test_binary("old-libra"))),
             "unmarked legacy command must remain user-owned after uninstall: {settings:?}"
         );
     }

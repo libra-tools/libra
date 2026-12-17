@@ -11,7 +11,9 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use anyhow::{Context as _, Result, anyhow};
+#[cfg(unix)]
+use anyhow::Context as _;
+use anyhow::{Result, anyhow};
 use uuid::Uuid;
 
 /// Hidden child argv. The parent recognizes it before ordinary startup.
@@ -634,6 +636,11 @@ fn create_private_dir(path: &Path) -> Result<()> {
                     .context("make the capture queue directory private")?;
             }
         }
+        #[cfg(windows)]
+        anyhow::Context::context(
+            crate::utils::windows_fs::open_private_directory(path),
+            "capture queue directory is not a private directory",
+        )?;
         return Ok(());
     }
     #[cfg(unix)]
@@ -643,7 +650,9 @@ fn create_private_dir(path: &Path) -> Result<()> {
         builder.mode(0o700);
         builder.create(path)
     };
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    let created = crate::utils::windows_fs::create_private_directory(path);
+    #[cfg(not(any(unix, windows)))]
     let created = fs::create_dir(path);
     match created {
         Ok(()) => Ok(()),
@@ -651,7 +660,14 @@ fn create_private_dir(path: &Path) -> Result<()> {
         // directory, not a link planted in between.
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
             match fs::symlink_metadata(path) {
-                Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => Ok(()),
+                Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
+                    #[cfg(windows)]
+                    anyhow::Context::context(
+                        crate::utils::windows_fs::open_private_directory(path),
+                        "capture queue directory is not a private directory",
+                    )?;
+                    Ok(())
+                }
                 _ => Err(anyhow!(
                     "capture queue directory is not a private directory"
                 )),

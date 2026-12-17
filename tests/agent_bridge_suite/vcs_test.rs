@@ -62,6 +62,38 @@ async fn bridge_ctx() -> BridgeContext {
     }
 }
 
+/// Create a directory symlink for the test. Windows falls back to an
+/// unprivileged directory junction when the symbolic-link privilege (error
+/// 1314) is unavailable; both are reparse points and must be refused.
+fn symlink_dir_or_junction(target: impl AsRef<Path>, link: impl AsRef<Path>) {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link).expect("create directory symlink");
+    }
+    #[cfg(windows)]
+    {
+        let target = target.as_ref();
+        let link = link.as_ref();
+        match std::os::windows::fs::symlink_dir(target, link) {
+            Ok(()) => {}
+            Err(error) if error.raw_os_error() == Some(1314) => {
+                let status = std::process::Command::new("cmd")
+                    .args(["/C", "mklink", "/J"])
+                    .arg(link)
+                    .arg(target)
+                    .status()
+                    .expect("create directory junction");
+                assert!(status.success(), "create directory junction");
+            }
+            Err(error) => panic!("create directory symlink: {error}"),
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (target, link);
+    }
+}
+
 fn request(line: &str) -> BridgeRequest {
     parse_request_line(line).expect("valid request frame")
 }
@@ -1685,8 +1717,10 @@ async fn review_run_refuses_unlaunchable_reviewers_without_residue() {
 // ---------------------------------------------------------------------------
 
 /// Kill a spawned child when the test leaves, however it leaves.
+#[cfg(unix)]
 struct ChildGuard(std::process::Child);
 
+#[cfg(unix)]
 impl Drop for ChildGuard {
     fn drop(&mut self) {
         let _ = self.0.kill();
@@ -2476,6 +2510,7 @@ async fn vcs_stage_rejects_a_file_replaced_during_preparation() {
 }
 
 /// Staging an executable regular file keeps mode 100755.
+#[cfg(unix)]
 #[tokio::test]
 #[serial(cwd, env, hash_kind)]
 async fn vcs_stage_preserves_the_executable_bit() {
@@ -3510,6 +3545,7 @@ async fn vcs_unstage_of_a_case_colliding_rename_needs_both_entries() {
 }
 
 /// A literal backslash in a repository path is not a path separator.
+#[cfg(unix)]
 #[tokio::test]
 #[serial(cwd, env, hash_kind)]
 async fn vcs_unstage_keeps_a_literal_backslash_path_apart() {
@@ -3590,6 +3626,7 @@ async fn vcs_write_refuses_a_path_selector_with_a_backslash() {
 }
 
 /// The commit scope compares exact repository entry names.
+#[cfg(unix)]
 #[tokio::test]
 #[serial(cwd, env, hash_kind)]
 async fn vcs_commit_scope_keeps_distinct_entry_names_apart() {
@@ -3673,6 +3710,7 @@ async fn vcs_commit_refuses_two_case_colliding_index_entries_as_one_path() {
 }
 
 /// The worktree fence hashes the exact repository-relative path.
+#[cfg(unix)]
 #[tokio::test]
 #[serial(cwd, env, hash_kind)]
 async fn vcs_fence_hashes_a_literal_backslash_path() {
@@ -3696,12 +3734,11 @@ async fn vcs_fence_hashes_a_literal_backslash_path() {
 #[tokio::test]
 #[serial(cwd, env, hash_kind)]
 async fn vcs_stage_rejects_a_path_through_a_symlink_directory() {
-    use std::os::unix::fs::symlink;
     let dir = tempfile::tempdir().expect("tempdir");
     let _guard = repo_with_initial_commit(dir.path()).await;
     let outside = tempfile::tempdir().expect("outside");
     write_file(outside.path(), "secret.txt", "SECRET\n");
-    symlink(outside.path(), dir.path().join("escape")).expect("symlink dir");
+    symlink_dir_or_junction(outside.path(), dir.path().join("escape"));
     let ctx = bridge_ctx().await;
     open_session(&ctx, "s1").await;
     let fence = libra::internal::ai::agent_bridge::vcs_write::current_write_fence()
@@ -7379,6 +7416,7 @@ async fn a_stale_refusal_never_commits_twice() {
 }
 
 /// A full review budget refuses the request but keeps the id retryable.
+#[cfg(unix)]
 #[tokio::test]
 #[serial(cwd, env, hash_kind)]
 async fn a_full_review_budget_keeps_the_operation_id_retryable() {
@@ -7925,7 +7963,7 @@ async fn vcs_stage_rejects_a_directory() {
 
 /// Replacing a symlink during stage preparation invalidates the worktree fence.
 #[tokio::test]
-#[cfg(all(feature = "test-bridge-hooks", debug_assertions))]
+#[cfg(all(unix, feature = "test-bridge-hooks", debug_assertions))]
 #[serial(cwd, env, hash_kind)]
 async fn vcs_stage_rejects_a_symlink_replaced_during_preparation() {
     use std::os::unix::fs::symlink;
@@ -7966,6 +8004,7 @@ async fn vcs_stage_rejects_a_symlink_replaced_during_preparation() {
 }
 
 /// Staging a symlink records the link text, not the target file's bytes.
+#[cfg(unix)]
 #[tokio::test]
 #[serial(cwd, env, hash_kind)]
 async fn vcs_stage_records_symlink_text_without_following_it() {
@@ -8375,12 +8414,11 @@ async fn in_process_commit_waits_while_publish_gate_is_held() {
 #[tokio::test]
 #[serial(cwd, env, hash_kind)]
 async fn vcs_fence_ignores_files_reached_through_a_symlink_directory() {
-    use std::os::unix::fs::symlink;
     let dir = tempfile::tempdir().expect("tempdir");
     let _guard = repo_with_initial_commit(dir.path()).await;
     let outside = tempfile::tempdir().expect("outside");
     write_file(outside.path(), "secret.txt", "SECRET\n");
-    symlink(outside.path(), dir.path().join("escape")).expect("symlink dir");
+    symlink_dir_or_junction(outside.path(), dir.path().join("escape"));
     let first = libra::internal::ai::agent_bridge::vcs_write::current_write_fence().await;
     write_file(outside.path(), "secret.txt", "OTHER\n");
     let second = libra::internal::ai::agent_bridge::vcs_write::current_write_fence().await;
@@ -8573,7 +8611,6 @@ async fn vcs_commit_refuses_unselected_staged_paths() {
 #[tokio::test]
 #[serial(cwd, env, hash_kind)]
 async fn restore_fence_hides_the_host_path_behind_a_symlink_directory() {
-    use std::os::unix::fs::symlink;
     let dir = tempfile::tempdir().expect("tempdir");
     let _guard = repo_with_initial_commit(dir.path()).await;
     let ctx = bridge_ctx().await;
@@ -8589,7 +8626,7 @@ async fn restore_fence_hides_the_host_path_behind_a_symlink_directory() {
     std::fs::remove_dir_all(dir.path().join("sub")).expect("remove tracked dir");
     let outside = tempfile::tempdir().expect("outside");
     write_file(outside.path(), "nested.txt", "SECRET-DIFF\n");
-    symlink(outside.path(), dir.path().join("sub")).expect("replace with symlink");
+    symlink_dir_or_junction(outside.path(), dir.path().join("sub"));
     let frame = format!(
         r#"{{"jsonrpc":"2.0","method":"checkpoint.restore","params":{{"operation_id":"op-symlink-fence","session_id":"s1","checkpoint_id":"cp-symlink","expected_head":"{head}","approval":{{"decision":"approved","approver":"reviewer-1"}}}},"id":1}}"#
     );
@@ -8623,7 +8660,6 @@ async fn restore_fence_hides_the_host_path_behind_a_symlink_directory() {
 #[tokio::test]
 #[serial(cwd, env, hash_kind)]
 async fn diff_get_rejects_a_tracked_path_replaced_by_a_symlink_directory() {
-    use std::os::unix::fs::symlink;
     let dir = tempfile::tempdir().expect("tempdir");
     let _guard = repo_with_initial_commit(dir.path()).await;
     std::fs::create_dir(dir.path().join("sub")).expect("sub");
@@ -8633,7 +8669,7 @@ async fn diff_get_rejects_a_tracked_path_replaced_by_a_symlink_directory() {
     std::fs::remove_dir_all(dir.path().join("sub")).expect("remove tracked dir");
     let outside = tempfile::tempdir().expect("outside");
     write_file(outside.path(), "nested.txt", "SECRET-DIFF\n");
-    symlink(outside.path(), dir.path().join("sub")).expect("replace with symlink");
+    symlink_dir_or_junction(outside.path(), dir.path().join("sub"));
     let ctx = bridge_ctx().await;
     open_session(&ctx, "s1").await;
     let error = read_dispatch(
@@ -8666,7 +8702,6 @@ async fn diff_get_rejects_a_tracked_path_replaced_by_a_symlink_directory() {
 #[tokio::test]
 #[serial(cwd, env, hash_kind)]
 async fn vcs_diff_omits_tracked_paths_replaced_by_a_symlink_directory() {
-    use std::os::unix::fs::symlink;
     let dir = tempfile::tempdir().expect("tempdir");
     let _guard = repo_with_initial_commit(dir.path()).await;
     std::fs::create_dir(dir.path().join("sub")).expect("sub");
@@ -8676,7 +8711,7 @@ async fn vcs_diff_omits_tracked_paths_replaced_by_a_symlink_directory() {
     std::fs::remove_dir_all(dir.path().join("sub")).expect("remove tracked dir");
     let outside = tempfile::tempdir().expect("outside");
     write_file(outside.path(), "nested.txt", "SECRET-DIFF\n");
-    symlink(outside.path(), dir.path().join("sub")).expect("replace with symlink");
+    symlink_dir_or_junction(outside.path(), dir.path().join("sub"));
     let ctx = bridge_ctx().await;
     open_session(&ctx, "s1").await;
     let error = read_dispatch(
@@ -8743,12 +8778,11 @@ async fn vcs_diff_does_not_read_through_a_leaf_symlink() {
 #[tokio::test]
 #[serial(cwd, env, hash_kind)]
 async fn vcs_diff_rejects_a_path_through_a_symlink_directory() {
-    use std::os::unix::fs::symlink;
     let dir = tempfile::tempdir().expect("tempdir");
     let _guard = repo_with_initial_commit(dir.path()).await;
     let outside = tempfile::tempdir().expect("outside");
     write_file(outside.path(), "secret.txt", "SECRET-DIFF\n");
-    symlink(outside.path(), dir.path().join("escape")).expect("symlink dir");
+    symlink_dir_or_junction(outside.path(), dir.path().join("escape"));
     let ctx = bridge_ctx().await;
     open_session(&ctx, "s1").await;
     let error = read_dispatch(

@@ -8,9 +8,10 @@
 #[path = "helpers/workspace_sources.rs"]
 mod workspace_sources;
 
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::{
     ffi::OsStr,
-    os::unix::fs::PermissionsExt,
     panic::AssertUnwindSafe,
     path::{Path, PathBuf},
     process::Command,
@@ -7803,19 +7804,22 @@ async fn capture_db_new_repository_creates_private_capture_database() {
     )
     .await;
     let capture = store::open(&storage, Duration::from_secs(5)).await.unwrap();
-    let private_dir = storage.join("private");
-    let mode = std::fs::metadata(&private_dir)
-        .unwrap()
-        .permissions()
-        .mode()
-        & 0o777;
-    assert_eq!(mode, 0o700);
-    let file_mode = std::fs::metadata(private_dir.join("capture.db"))
-        .unwrap()
-        .permissions()
-        .mode()
-        & 0o777;
-    assert_eq!(file_mode, 0o600);
+    #[cfg(unix)]
+    {
+        let private_dir = storage.join("private");
+        let mode = std::fs::metadata(&private_dir)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700);
+        let file_mode = std::fs::metadata(private_dir.join("capture.db"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(file_mode, 0o600);
+    }
     assert_eq!(
         db::schema::current_schema_version_for_role(&capture, DatabaseRole::Capture)
             .await

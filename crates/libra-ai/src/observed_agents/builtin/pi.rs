@@ -3222,6 +3222,25 @@ fn is_encoded_cwd_dir(name: &std::ffi::OsStr) -> bool {
 mod tests {
     use super::*;
 
+    /// Create a test home whose directories are not inherited from a
+    /// multi-user Windows temp root. The production privacy check rejects any
+    /// foreign writable ACE, so fixtures for private Pi homes must own their ACL.
+    fn private_pi_home() -> (tempfile::TempDir, std::path::PathBuf) {
+        let holder = tempfile::tempdir().expect("pi temp root");
+        #[cfg(windows)]
+        {
+            let home = holder.path().join("home");
+            crate::utils::windows_fs::create_private_directory(&home)
+                .expect("create protected pi home");
+            (holder, home)
+        }
+        #[cfg(not(windows))]
+        {
+            let home = holder.path().to_path_buf();
+            (holder, home)
+        }
+    }
+
     /// PI-02 AC4: a session file replaced by a FIFO after its directory entry
     /// was read as a regular file is closed unread, without blocking.
     #[cfg(unix)]
@@ -3428,9 +3447,9 @@ mod tests {
     #[test]
     #[serial_test::serial(env)]
     fn pi_discovery_refuses_a_directory_others_can_write_on_windows() {
-        let home = tempfile::tempdir().expect("pi home");
-        let _home = crate::utils::test::ScopedEnvVar::set("LIBRA_TEST_HOME", home.path());
-        let sessions = home.path().join(".pi").join("agent").join("sessions");
+        let (_home_guard, home) = private_pi_home();
+        let _home = crate::utils::test::ScopedEnvVar::set("LIBRA_TEST_HOME", &home);
+        let sessions = home.join(".pi").join("agent").join("sessions");
         let private_dir = sessions.join("--work--");
         let shared_dir = sessions.join("--shared--");
         for dir in [&private_dir, &shared_dir] {
@@ -3586,9 +3605,9 @@ mod tests {
     fn pi_discovery_counts_an_entry_vanishing_before_type_lookup() {
         use super::super::super::transcript_source::type_lookup_hook;
 
-        let home = tempfile::tempdir().expect("pi home");
-        let _home = crate::utils::test::ScopedEnvVar::set("LIBRA_TEST_HOME", home.path());
-        let sessions = home.path().join(".pi").join("agent").join("sessions");
+        let (_home_guard, home) = private_pi_home();
+        let _home = crate::utils::test::ScopedEnvVar::set("LIBRA_TEST_HOME", &home);
+        let sessions = home.join(".pi").join("agent").join("sessions");
         let cwd_dir = sessions.join("--work--");
         std::fs::create_dir_all(&cwd_dir).expect("session dir");
         for name in ["kept.jsonl", "gone.jsonl"] {

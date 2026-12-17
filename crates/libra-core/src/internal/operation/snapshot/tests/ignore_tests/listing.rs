@@ -6,7 +6,9 @@ use git_internal::{hash::ObjectHash, internal::object::types::ObjectType};
 
 use crate::internal::worktree_io::{
     handler::handle_request_to_buffer,
-    protocol::{Dirent, IoEvent, IoRequest, ReadDirListing, bytes_to_path, write_frame},
+    protocol::{
+        Dirent, IoEvent, IoRequest, ReadDirListing, bytes_to_path, path_to_bytes, write_frame,
+    },
 };
 
 thread_local! {
@@ -43,7 +45,7 @@ pub(super) fn ordered_listing(request: IoRequest, output: &mut Vec<u8>) -> io::R
             write_frame(
                 output,
                 &IoEvent::RecordDirent(Dirent {
-                    name: name.as_bytes().to_vec(),
+                    name: path_to_bytes(Path::new(name)),
                     is_dir: *is_dir,
                     is_file: !*is_dir,
                     is_symlink: false,

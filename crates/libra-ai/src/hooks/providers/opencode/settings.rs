@@ -962,11 +962,38 @@ mod tests {
         fs::write(libra_dir.join("libra.db"), b"").expect("seed libra.db");
     }
 
+    #[cfg(windows)]
+    fn platform_plugin_command(binary: &str) -> String {
+        format!("\"{binary}\"")
+    }
+
+    #[cfg(not(windows))]
+    fn platform_plugin_command(binary: &str) -> String {
+        format!("'{binary}'")
+    }
+
+    fn embedded_plugin_command(content: &str) -> String {
+        let prefix = "const LIBRA_COMMAND = ";
+        let line = content
+            .lines()
+            .find_map(|line| line.trim().strip_prefix(prefix))
+            .expect("plugin embeds LIBRA_COMMAND");
+        let literal = line
+            .trim_end()
+            .strip_suffix(';')
+            .expect("LIBRA_COMMAND literal is terminated");
+        serde_json::from_str(literal).expect("LIBRA_COMMAND must be a valid JSON string literal")
+    }
+
     /// Installed plugins derive both timeout budgets from the Rust deadline.
     /// Reinstalling refreshes older plugin files without a second JS constant.
     #[test]
     fn plugin_timeout_matches_deadline_constant() {
-        let rendered = render_opencode_plugin("'/tmp/dir with spaces/libra'").expect("render");
+        #[cfg(windows)]
+        let binary = r"C:\tmp\dir with spaces\libra.exe";
+        #[cfg(not(windows))]
+        let binary = "/tmp/dir with spaces/libra";
+        let rendered = render_opencode_plugin(&platform_plugin_command(binary)).expect("render");
         let expected_ms =
             crate::internal::ai::observed_agents::opencode_export::EXPORT_DEADLINE.as_millis();
         assert_eq!(expected_ms, 30_000);
@@ -1028,14 +1055,19 @@ mod tests {
         seed_libra_repo(tmp.path());
         let canonical_binary = seed_fake_binary(tmp.path());
         let _guard = ChangeDirGuard::new(tmp.path());
+        #[cfg(windows)]
+        let root = tmp.path().to_path_buf();
+        #[cfg(not(windows))]
         let root = fs::canonicalize(tmp.path()).expect("canonicalize root");
         let plugin_path = root.join(".opencode/plugin/libra-hooks.js");
 
         install_opencode_hooks(&install_options(&canonical_binary)).expect("install");
         let content = fs::read_to_string(&plugin_path).expect("plugin written");
         assert!(content.starts_with(LIBRA_MANAGED_MARKER));
-        assert!(
-            content.contains(&canonical_binary.display().to_string()),
+        let embedded = embedded_plugin_command(&content);
+        assert_eq!(
+            fs::canonicalize(&embedded).expect("canonicalize embedded binary"),
+            canonical_binary,
             "plugin must embed the canonical binary path; got: {content}",
         );
         assert!(content.contains("agent hooks opencode"));
@@ -1190,8 +1222,17 @@ mod tests {
     /// even when the shell-quoted path contains quotes.
     #[test]
     fn render_embeds_command_as_json_literal() {
-        let rendered = render_opencode_plugin("'/tmp/dir with spaces/libra'").expect("render");
-        assert!(rendered.contains(r#"const LIBRA_COMMAND = "/tmp/dir with spaces/libra";"#));
+        #[cfg(windows)]
+        let binary = r"C:\tmp\dir with spaces\libra.exe";
+        #[cfg(not(windows))]
+        let binary = "/tmp/dir with spaces/libra";
+        let rendered = render_opencode_plugin(&platform_plugin_command(binary)).expect("render");
+        let expected = serde_json::to_string(binary).expect("serialize command literal");
+        assert!(
+            rendered.contains(&format!("const LIBRA_COMMAND = {expected};")),
+            "rendered plugin must embed a valid JSON literal: {rendered}"
+        );
+        assert_eq!(embedded_plugin_command(&rendered), binary);
     }
 
     #[cfg(unix)]

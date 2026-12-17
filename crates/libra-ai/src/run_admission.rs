@@ -512,6 +512,7 @@ mod tests {
         assert_eq!(decide(1, 0, 0, 10), AdmissionDecision::Queue);
     }
 
+    #[cfg(unix)]
     #[test]
     fn try_admit_admits_queues_then_rejects() {
         let dir = tempfile::tempdir().unwrap();
@@ -575,6 +576,7 @@ mod tests {
         assert_eq!(decide(0, 3, 2, 10), AdmissionDecision::Queue);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn queue_ticket_promotes_when_slot_frees() {
         let dir = tempfile::tempdir().unwrap();

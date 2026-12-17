@@ -701,6 +701,23 @@ mod tests {
         oid
     }
 
+    fn sqlite_test_url(path: &Path, query: &str) -> String {
+        #[cfg(windows)]
+        {
+            let normalized = path.to_string_lossy().replace('\\', "/");
+            let normalized = normalized
+                .strip_prefix("//?/UNC/")
+                .map(|rest| format!("//{rest}"))
+                .or_else(|| normalized.strip_prefix("//?/").map(str::to_owned))
+                .unwrap_or(normalized);
+            format!("sqlite://{normalized}{query}")
+        }
+        #[cfg(not(windows))]
+        {
+            format!("sqlite://{}{query}", path.display())
+        }
+    }
+
     fn seed_catalog(storage: &Path, checkpoint_id: &str, files: &[CheckpointInputFile]) {
         let tree_oid = catalog_root_for(storage, checkpoint_id, files);
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -709,7 +726,7 @@ mod tests {
             .expect("catalog runtime");
         runtime.block_on(async {
             let db_path = storage.join("libra.db");
-            let url = format!("sqlite://{}?mode=rwc", db_path.display());
+            let url = sqlite_test_url(&db_path, "?mode=rwc");
             let mut options = ConnectOptions::new(url);
             options.max_connections(1);
             options.sqlx_logging(false);
@@ -3980,18 +3997,52 @@ mod scoped_io {
             }
         }
 
-        fn file_link(target: &Path, link: &Path) {
+        fn file_link(target: &Path, link: &Path) -> bool {
             #[cfg(unix)]
-            std::os::unix::fs::symlink(target, link).unwrap();
+            {
+                std::os::unix::fs::symlink(target, link).expect("create file symlink");
+                true
+            }
             #[cfg(windows)]
-            std::os::windows::fs::symlink_file(target, link).unwrap();
+            {
+                match std::os::windows::fs::symlink_file(target, link) {
+                    Ok(()) => true,
+                    Err(error) if error.raw_os_error() == Some(1314) => false,
+                    Err(error) => panic!("create file symlink: {error}"),
+                }
+            }
+            #[cfg(not(any(unix, windows)))]
+            {
+                let _ = (target, link);
+                false
+            }
         }
 
         fn directory_link(target: &Path, link: &Path) {
             #[cfg(unix)]
-            std::os::unix::fs::symlink(target, link).unwrap();
+            {
+                std::os::unix::fs::symlink(target, link).expect("create directory symlink");
+            }
             #[cfg(windows)]
-            std::os::windows::fs::symlink_dir(target, link).unwrap();
+            {
+                match std::os::windows::fs::symlink_dir(target, link) {
+                    Ok(()) => {}
+                    Err(error) if error.raw_os_error() == Some(1314) => {
+                        let status = std::process::Command::new("cmd")
+                            .args(["/C", "mklink", "/J"])
+                            .arg(link)
+                            .arg(target)
+                            .status()
+                            .expect("create directory junction");
+                        assert!(status.success(), "create directory junction");
+                    }
+                    Err(error) => panic!("create directory symlink: {error}"),
+                }
+            }
+            #[cfg(not(any(unix, windows)))]
+            {
+                let _ = (target, link);
+            }
         }
 
         struct DeniedMetadataAccess {
@@ -4174,7 +4225,7 @@ mod scoped_io {
             .unwrap();
             seal(&fixture.input.join("sub/payload"), false);
             seal(&fixture.input.join("sub"), true);
-            file_link(&sentinel, &fixture.input.join("outside-file-link"));
+            let _ = file_link(&sentinel, &fixture.input.join("outside-file-link"));
             directory_link(&outside, &fixture.input.join("outside-directory-link"));
             seal(&sentinel, false);
             seal(&outside, true);
@@ -4404,16 +4455,36 @@ mod scoped_io {
             }
             fs::remove_file(fixture.run.join("state.json")).unwrap();
             fs::write(fixture.run.join("manifest.json"), b"manifest").unwrap();
-            file_link(
+            let linked_state = file_link(
                 &fixture.run.join("manifest.json"),
                 &fixture.run.join("state.json"),
             );
-            assert!(matches!(
-                read_run_metadata(&root, &budget),
-                Err(CheckpointInputIoError::Refused { .. })
-            ));
+            if linked_state {
+                assert!(matches!(
+                    read_run_metadata(&root, &budget),
+                    Err(CheckpointInputIoError::Refused { .. })
+                ));
+            }
+            #[cfg(windows)]
+            if !linked_state {
+                // File-symlink creation needs SeCreateSymbolicLinkPrivilege;
+                // an unprivileged directory junction still exercises the
+                // no-follow reparse-point refusal at the metadata leaf.
+                let outside_dir = tempfile::tempdir().unwrap();
+                directory_link(outside_dir.path(), &fixture.run.join("state.json"));
+                assert!(matches!(
+                    read_run_metadata(&root, &budget),
+                    Err(CheckpointInputIoError::Refused { .. })
+                ));
+            }
             drop(root);
-            fs::remove_file(fixture.run.join("state.json")).unwrap();
+            if linked_state {
+                fs::remove_file(fixture.run.join("state.json")).unwrap();
+            }
+            #[cfg(windows)]
+            if !linked_state {
+                fs::remove_dir(fixture.run.join("state.json")).unwrap();
+            }
             fs::write(fixture.run.join("state.json"), b"access-denial sentinel").unwrap();
             let io_root = fixture.root(&budget);
             let denial = DeniedMetadataAccess::new(&fixture.run.join("state.json"));

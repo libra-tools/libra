@@ -1388,6 +1388,34 @@ mod tests {
 
     use super::*;
     use crate::internal::ai::capture::key::CAPTURE_DEDUP_SECRET_BYTES;
+
+    fn test_verified_cwd() -> String {
+        #[cfg(windows)]
+        {
+            r"C:\tmp\libra-verified".to_string()
+        }
+        #[cfg(not(windows))]
+        {
+            "/tmp/libra-verified".to_string()
+        }
+    }
+
+    fn test_runtime_scope() -> CaptureRuntimeScope {
+        #[cfg(windows)]
+        {
+            CaptureRuntimeScope::new(
+                PathBuf::from(r"C:\tmp\libra-storage"),
+                PathBuf::from(r"C:\tmp\libra-root"),
+            )
+        }
+        #[cfg(not(windows))]
+        {
+            CaptureRuntimeScope::new(
+                PathBuf::from("/tmp/libra-storage"),
+                PathBuf::from("/tmp/libra-root"),
+            )
+        }
+    }
     #[cfg(not(any(unix, windows)))]
     use crate::internal::ai::{
         capture::key::{CAPTURE_UNSUPPORTED_PLATFORM_REMEDY, load_capture_dedup_secret},
@@ -1658,12 +1686,9 @@ mod tests {
         fn response() -> ScopeBindingHelperResponse {
             scope_binding_response_from_binding(
                 CaptureIngressBinding::new(
-                    "/tmp/libra-verified".to_string(),
+                    test_verified_cwd(),
                     [42_u8; CAPTURE_DEDUP_SECRET_BYTES],
-                    CaptureRuntimeScope::new(
-                        PathBuf::from("/tmp/libra-storage"),
-                        PathBuf::from("/tmp/libra-root"),
-                    ),
+                    test_runtime_scope(),
                 ),
                 [6_u8; crate::internal::ai::capture::ingress::CAPTURE_DEDUP_PREIMAGE_BYTES],
                 Some([7_u8; crate::internal::ai::capture::ingress::CAPTURE_DEDUP_PREIMAGE_BYTES]),
@@ -1683,12 +1708,9 @@ mod tests {
     fn scope_binding_helper_fallback_action_identity_is_opaque_without_a_receipt() {
         let response = scope_binding_response_from_binding(
             CaptureIngressBinding::new(
-                "/tmp/libra-verified".to_string(),
+                test_verified_cwd(),
                 [42_u8; CAPTURE_DEDUP_SECRET_BYTES],
-                CaptureRuntimeScope::new(
-                    PathBuf::from("/tmp/libra-storage"),
-                    PathBuf::from("/tmp/libra-root"),
-                ),
+                test_runtime_scope(),
             ),
             [9_u8; crate::internal::ai::capture::ingress::CAPTURE_DEDUP_PREIMAGE_BYTES],
             None,

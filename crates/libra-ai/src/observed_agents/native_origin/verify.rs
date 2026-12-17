@@ -334,8 +334,9 @@ mod tests {
         // Pure SYNTHETIC predicate input, not enrolled provenance or native GO.
         let (_, mut receipt) = fixture();
         let build = approved_build::lookup(codec::PRODUCER_VERSION, NONCE, BINARY_SHA).unwrap();
-        let path = std::env::current_exe().unwrap().canonicalize().unwrap();
-        let command = path.to_str().unwrap();
+        // The approved observer template embeds a POSIX command path even when
+        // the verification predicates are exercised on Windows.
+        let command = "/Applications/Libra.app/Contents/MacOS/libra";
         let rendered = build.render_observer(command).unwrap();
         let policy = build
             .installation_policy(command, rendered.as_bytes())
@@ -649,7 +650,18 @@ mod tests {
             VerificationError::Runtime
         );
         let temp = tempfile::tempdir().unwrap();
-        let exe = temp.path().join("libra");
+        // On Windows the parent directory must carry an explicit private
+        // DACL; the system temp root is inherited and may grant write access
+        // to other principals, which the trust boundary rejects.
+        #[cfg(windows)]
+        let fixture = {
+            let fixture = temp.path().join("fixture");
+            crate::utils::windows_fs::create_private_directory(&fixture).unwrap();
+            fixture
+        };
+        #[cfg(not(windows))]
+        let fixture = temp.path().to_path_buf();
+        let exe = fixture.join("libra");
         fs::write(&exe, b"synthetic observer executable v1").unwrap();
         #[cfg(unix)]
         {
@@ -657,7 +669,7 @@ mod tests {
             fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
         }
         let build = approved_build::lookup(codec::PRODUCER_VERSION, NONCE, BINARY_SHA).unwrap();
-        let p = exe.to_str().unwrap();
+        let p = "/Applications/Libra.app/Contents/MacOS/libra";
         let bytes = build.render_observer(p).unwrap();
         let before = build.installation_policy(p, bytes.as_bytes()).unwrap();
         checked_executable(&exe).unwrap();
@@ -667,7 +679,7 @@ mod tests {
             before,
             build.installation_policy(p, bytes.as_bytes()).unwrap()
         );
-        let plugin = temp.path().join("libra-hooks.js");
+        let plugin = fixture.join("libra-hooks.js");
         fs::write(&plugin, &bytes).unwrap();
         // umask 0002 creates this file group-writable (0664). read_observer
         // rejects mode bits 0o022, so the success case must clear them.
@@ -685,9 +697,9 @@ mod tests {
             fs::remove_file(&plugin).unwrap();
             symlink(&exe, &plugin).unwrap();
             assert!(read_observer(&plugin).is_err());
-            fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o777)).unwrap();
+            fs::set_permissions(&fixture, fs::Permissions::from_mode(0o777)).unwrap();
             assert!(checked_executable(&exe).is_err());
-            fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+            fs::set_permissions(&fixture, fs::Permissions::from_mode(0o700)).unwrap();
         }
     }
 

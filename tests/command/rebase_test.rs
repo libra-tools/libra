@@ -8122,6 +8122,7 @@ fn rebase_pick_commit_config_wins_over_vault() {
     assert!(!rebased_has_gpgsig(p, &env), "AC7 unsigned");
 }
 
+#[cfg(unix)]
 fn signing_action_repo(
     env: &[(String, String)],
     fold: Option<&str>,
@@ -8180,6 +8181,7 @@ fn signing_action_repo(
     (repo, "main".to_string())
 }
 
+#[cfg(unix)]
 fn run_replay_action(
     repo: &std::path::Path,
     action: &str,
@@ -8239,6 +8241,7 @@ fn assert_signed_tip(repo: &std::path::Path, upstream: &str, env: &[(String, Str
 }
 
 /// SA-08b AC1/AC2: unsigned `reword`/`edit` replays drop stale signatures.
+#[cfg(unix)]
 #[test]
 fn rebase_replay_reword_edit_unsigned_strip_stale_gpgsig() {
     let home = tempdir().expect("home");
@@ -8256,6 +8259,7 @@ fn rebase_replay_reword_edit_unsigned_strip_stale_gpgsig() {
 }
 
 /// SA-08b AC3/AC4: unsigned `fixup`/`squash` folds drop stale signatures.
+#[cfg(unix)]
 #[test]
 fn rebase_replay_fixup_squash_unsigned_strip_stale_gpgsig() {
     let home = tempdir().expect("home");
@@ -8273,6 +8277,7 @@ fn rebase_replay_fixup_squash_unsigned_strip_stale_gpgsig() {
 }
 
 /// SA-08b AC5/AC6: signed `reword`/`edit` replays carry a valid signature.
+#[cfg(unix)]
 #[test]
 fn rebase_replay_reword_edit_signs_openpgp() {
     let home = tempdir().expect("home");
@@ -8291,6 +8296,7 @@ fn rebase_replay_reword_edit_signs_openpgp() {
 }
 
 /// SA-08b AC7/AC8: signed `fixup`/`squash` folds carry a valid signature.
+#[cfg(unix)]
 #[test]
 fn rebase_replay_fixup_squash_signs_openpgp() {
     let home = tempdir().expect("home");
@@ -8310,6 +8316,7 @@ fn rebase_replay_fixup_squash_signs_openpgp() {
 
 /// SA-08m AC1–AC3: unsigned `amend!`/`fixup -C`/`fixup -c` folds drop stale
 /// signatures.
+#[cfg(unix)]
 #[test]
 fn rebase_replay_amend_fixup_keep_unsigned_strip_stale_gpgsig() {
     let home = tempdir().expect("home");
@@ -8332,6 +8339,7 @@ fn rebase_replay_amend_fixup_keep_unsigned_strip_stale_gpgsig() {
 
 /// SA-08m AC4–AC6: signed `amend!`/`fixup -C`/`fixup -c` folds carry a valid
 /// signature.
+#[cfg(unix)]
 #[test]
 fn rebase_replay_amend_fixup_keep_signs_openpgp() {
     let home = tempdir().expect("home");

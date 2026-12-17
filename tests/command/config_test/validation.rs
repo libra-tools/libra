@@ -1,14 +1,10 @@
 //! CF-07 (M-SYS Y1..Y7): Explicit scope missing or unreadable store tests.
 
-#[cfg(unix)]
 use std::fs;
 
-#[cfg(unix)]
 use serial_test::serial;
-#[cfg(unix)]
 use tempfile::tempdir;
 
-#[cfg(unix)]
 use crate::command::{assert_cli_success, run_libra_command, run_libra_command_with_env};
 
 /// CF-07 (M-SYS Y1..Y7): Test that explicit scope read operations correctly handle
@@ -239,6 +235,7 @@ fn test_cf_26_predicates() {
     assert!(out.stdout.is_empty(), "no-match stdout must be empty");
 }
 
+#[cfg(unix)]
 #[test]
 #[serial(cwd, env)]
 fn test_cf_59_predicates() {
@@ -413,6 +410,7 @@ fn test_cf_57_predicates() {
     assert!(stderr.contains("LBR-IO-001"), "{stderr}");
 }
 
+#[cfg(unix)]
 #[test]
 #[serial(cwd, env)]
 fn test_cf_58_predicates() {

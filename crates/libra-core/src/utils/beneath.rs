@@ -3719,7 +3719,31 @@ fn nofollow_identity(root: &fs::File, rel: &Path) -> io::Result<(u64, u64)> {
         let stat = stat_nofollow(root, rel)?;
         Ok((stat.st_dev as u64, stat.st_ino as u64))
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+
+        use windows_sys::Win32::Foundation::HANDLE;
+
+        let parent = rel.parent().filter(|parent| !is_root_rel(parent));
+        let name = rel.file_name().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "beneath identity missing file name",
+            )
+        })?;
+        let dir = match parent {
+            Some(parent) => open_beneath_platform(root, parent)?,
+            None => dup_file(root)?,
+        };
+        let root_path = final_path_name(root.as_raw_handle() as HANDLE)?;
+        let dir_path = final_path_name(dir.as_raw_handle() as HANDLE)?;
+        let file = open_windows_nofollow(&dir_path.join(name), false, false, false)?;
+        assert_handle_beneath(&file, &root_path)?;
+        drop(dir);
+        crate::utils::windows_fs::identity(&file)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = (root, rel);
         Err(io::Error::new(
