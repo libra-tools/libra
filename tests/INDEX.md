@@ -171,6 +171,8 @@ checks only; their existence grants neither native provenance nor a new model ru
 | `compat_pull_strategy_flags_surface` | 1 | surface contract for the `pull` strategy flags | `src/command/pull.rs` |
 | `compat_worktree_docs_v2_layout` | 1 | named regression `worktree_docs_match_v2_layout` | `docs/commands/worktree.md`, `src/command/worktree.rs` |
 | `windows_index_normalization_test` | 1 | Windows index-key normalization end-to-end regressions for `clean`, `stash`, `switch`, `rm`, `mv` (including NTFS case-only renames and casefold collision guards), `add`, `restore`, and status porcelain/-z/JSON path output | `src/command/{clean,stash,switch,rm,mv,add,restore,status}.rs`, `src/command/merge/workdir.rs`, `crates/libra-core/src/utils/{index_path,path_case,worktree}.rs` |
+| `windows_net_exit_ux_test` | 1 | Windows proxy/TLS/OpenSSH/GPG configuration, Git-parity commit/push exit codes, and non-TTY/Windows pager fallback through the real CLI (isolated local fixtures; #1147/#1154/#1155) | `src/command/{commit,push,open,maintenance,init}.rs`, `src/internal/protocol/{https_client,lfs_client,ssh_client}.rs`, `crates/libra-core/src/utils/{pager,command_line,windows_process}.rs`, `crates/libra-gui/src/lib.rs`, `src/cli.rs` |
+
 ## Wave 2 — Code UI & local automation
 
 RC-23/RC-30 removed the `libra code` Web harness, its deterministic

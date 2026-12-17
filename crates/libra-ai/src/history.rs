@@ -4391,18 +4391,23 @@ impl HistoryManager {
         let child_output = output
             .try_clone()
             .context("clone rejected-cleanup index helper output file")?;
-        let child = Command::new(&program)
+        let mut command = Command::new(&program);
+        command
             .arg(REJECTED_CLEANUP_INDEX_HELPER_ARG)
             .stdin(Stdio::piped())
             .stdout(Stdio::from(child_output))
-            .stderr(Stdio::null())
-            .spawn()
-            .with_context(|| {
-                format!(
-                    "start rejected-cleanup index helper '{}'",
-                    program.display()
-                )
-            })?;
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt as _;
+            command.creation_flags(crate::utils::windows_process::CREATE_NO_WINDOW);
+        }
+        let child = command.spawn().with_context(|| {
+            format!(
+                "start rejected-cleanup index helper '{}'",
+                program.display()
+            )
+        })?;
         let mut child = CleanupHelperChild::new(child, reaper);
         let mut stdin = child
             .child_mut()

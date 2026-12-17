@@ -1158,10 +1158,10 @@ candidate OIDs while holding that fence through the prune transaction. With
 | Index corrupted | `LBR-REPO-002` | 128 | "the index file may be corrupted; try 'libra status' to verify" |
 | Index object missing or wrong type | `LBR-REPO-002` | 128 | "run 'libra fsck' to inspect missing or mistyped objects" |
 | Failed to save index | `LBR-IO-002` | 128 | -- |
-| Nothing to commit (clean) | `LBR-REPO-003` | 128 | "use 'libra add' to stage changes" |
-| Nothing added (untracked only) | `LBR-REPO-003` | 128 | "use 'libra add' to track files" |
-| No changes added (unstaged tracked) | `LBR-REPO-003` | 128 | "use 'libra add' and/or 'libra commit -a'" |
-| Nothing to commit (no tracked) | `LBR-REPO-003` | 128 | "create/copy files and use 'libra add' to track" |
+| Nothing to commit (clean) | `LBR-REPO-003` | 1 | "use 'libra add' to stage changes" |
+| Nothing added (untracked only) | `LBR-REPO-003` | 1 | "use 'libra add' to track files" |
+| No changes added (unstaged tracked) | `LBR-REPO-003` | 1 | "use 'libra add' and/or 'libra commit -a'" |
+| Nothing to commit (no tracked) | `LBR-REPO-003` | 1 | "create/copy files and use 'libra add' to track" |
 | Author identity missing | `LBR-AUTH-001` | 128 | "run 'libra config user.name ...' and 'libra config user.email ...'" |
 | No commit to amend | `LBR-REPO-003` | 128 | "create a commit before using --amend" |
 | Amend merge commit | `LBR-REPO-003` | 128 | "create a new commit instead of amending a merge commit" |

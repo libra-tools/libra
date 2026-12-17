@@ -532,10 +532,10 @@ cleanup 在该 fence 下重新核验精确候选 OID，并一直持有到 prune 
 | 索引存在未解决冲突 | `LBR-CONFLICT-001` | 128 | 用 `libra add` 暂存文件；删除冲突仅在所有 tracked 变更都应提交时用 `commit -a` |
 | index 对象缺失或类型不匹配 | `LBR-REPO-002` | 128 | "run 'libra fsck' to inspect missing or mistyped objects" |
 | 无法保存索引 | `LBR-IO-002` | 128 | -- |
-| 无内容可提交（干净） | `LBR-REPO-003` | 128 | "use 'libra add' to stage changes" |
-| 未跟踪文件未加入提交 | `LBR-REPO-003` | 128 | "use 'libra add' to track files" |
-| 已跟踪改动未暂存 | `LBR-REPO-003` | 128 | "use 'libra add' and/or 'libra commit -a'" |
-| 无内容可提交（无已跟踪文件） | `LBR-REPO-003` | 128 | "create/copy files and use 'libra add' to track" |
+| 无内容可提交（干净） | `LBR-REPO-003` | 1 | "use 'libra add' to stage changes" |
+| 未跟踪文件未加入提交 | `LBR-REPO-003` | 1 | "use 'libra add' to track files" |
+| 已跟踪改动未暂存 | `LBR-REPO-003` | 1 | "use 'libra add' and/or 'libra commit -a'" |
+| 无内容可提交（无已跟踪文件） | `LBR-REPO-003` | 1 | "create/copy files and use 'libra add' to track" |
 | 缺少 author 身份 | `LBR-AUTH-001` | 128 | "run 'libra config user.name ...' and 'libra config user.email ...'" |
 | 没有可 amend 的提交 | `LBR-REPO-003` | 128 | "create a commit before using --amend" |
 | Amend merge commit | `LBR-REPO-003` | 128 | "create a new commit instead of amending a merge commit" |

@@ -6768,7 +6768,7 @@ fn ps02_non_ff_json() -> serde_json::Value {
         "ok": false,
         "error_code": "LBR-CONFLICT-002",
         "category": "conflict",
-        "exit_code": 128,
+        "exit_code": 1,
         "severity": "fatal",
         "message": PS02_NON_FF_MSG,
         "hints": [
@@ -6814,7 +6814,7 @@ fn ps02_all_non_ff__exit() {
     let out = fx.run_libra(&["push", "--atomic", "--all", "../clean2"], &fx.src, &[]);
     assert_eq!(
         out.status.code(),
-        Some(128),
+        Some(1),
         "stderr={:?}",
         ps01_stderr_lines(&out)
     );

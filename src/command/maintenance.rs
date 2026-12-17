@@ -665,7 +665,11 @@ fn spawn_detached_maintenance_run(
         use std::os::windows::process::CommandExt as _;
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
         const DETACHED_PROCESS: u32 = 0x0000_0008;
-        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS);
+        cmd.creation_flags(
+            CREATE_NEW_PROCESS_GROUP
+                | DETACHED_PROCESS
+                | crate::utils::windows_process::CREATE_NO_WINDOW,
+        );
     }
 
     let _child = cmd.spawn().map_err(|e| {

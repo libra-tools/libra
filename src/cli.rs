@@ -8570,6 +8570,11 @@ async fn run_post_commit_auto_maintenance(request: command::commit::AutoMaintena
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        cmd.creation_flags(crate::utils::windows_process::CREATE_NO_WINDOW);
+    }
 
     if let Err(err) = utils::trace2::run_traced_git_child(&mut cmd, &git_args) {
         tracing::debug!(

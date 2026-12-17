@@ -690,21 +690,97 @@ pub(crate) fn default_known_hosts_path() -> std::path::PathBuf {
     home_ssh_known_hosts()
 }
 
-fn home_ssh_known_hosts() -> std::path::PathBuf {
-    let home = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
+fn home_directory() -> Option<std::path::PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|value| !value.is_empty())
+        .or_else(|| std::env::var_os("USERPROFILE").filter(|value| !value.is_empty()))
         .map(std::path::PathBuf::from)
-        .unwrap_or_default();
-    home.join(".ssh").join("known_hosts")
+        .or_else(dirs::home_dir)
+}
+
+fn home_ssh_known_hosts() -> std::path::PathBuf {
+    home_directory()
+        .unwrap_or_default()
+        .join(".ssh")
+        .join("known_hosts")
+}
+
+/// Extract the first path token from an OpenSSH configuration value.
+///
+/// OpenSSH's `-G` output prints values such as
+/// `userknownhostsfile C:\Users\Jane Doe/.ssh/known_hosts C:\Users\Jane Doe/.ssh/known_hosts2`
+/// without quoting the first path. Splitting naively on whitespace truncates
+/// any path containing spaces. Honor explicit quotes when present, and for
+/// unquoted multi-path output split only where the next token starts another
+/// path (an absolute/drive/UNC path or a tilde path).
+fn first_ssh_config_path_value(value: &str) -> String {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let mut chars = trimmed.chars();
+    let Some(first) = chars.next() else {
+        return String::new();
+    };
+    if first == '"' || first == '\'' {
+        let quote = first;
+        let mut out = String::new();
+        let mut escaped = false;
+        for ch in chars {
+            if escaped {
+                if ch == quote || ch == '\\' {
+                    out.push(ch);
+                } else {
+                    out.push('\\');
+                    out.push(ch);
+                }
+                escaped = false;
+                continue;
+            }
+            if ch == '\\' && quote == '"' {
+                escaped = true;
+                continue;
+            }
+            if ch == quote {
+                return out;
+            }
+            out.push(ch);
+        }
+        if escaped {
+            out.push('\\');
+        }
+        return out;
+    }
+
+    fn looks_like_path_start(value: &str) -> bool {
+        let value = value.trim_start();
+        let bytes = value.as_bytes();
+        value.starts_with('/')
+            || value.starts_with('\\')
+            || value.starts_with("~/")
+            || value.starts_with("~\\")
+            || value == "~"
+            || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+    }
+
+    let mut end = trimmed.len();
+    for (index, ch) in trimmed.char_indices() {
+        if ch == ' ' || ch == '\t' {
+            let rest = &trimmed[index + ch.len_utf8()..];
+            if looks_like_path_start(rest) {
+                end = index;
+                break;
+            }
+        }
+    }
+    trimmed[..end].trim_end_matches([' ', '\t']).to_string()
 }
 
 /// Scan `~/.ssh/config` for the first `UserKnownHostsFile` option, relative
-/// paths expanded against `~/.ssh`. Returns `None` when absent or unreadable.
+/// paths expanded against the user home directory. Returns `None` when absent
+/// or unreadable.
 fn user_known_hosts_file_from_ssh_config() -> Option<std::path::PathBuf> {
-    let home = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(std::path::PathBuf::from)
-        .unwrap_or_default();
+    let home = home_directory().unwrap_or_default();
     let config = home.join(".ssh").join("config");
     let text = std::fs::read_to_string(&config).ok()?;
     let mut in_matching_host = true;
@@ -719,13 +795,21 @@ fn user_known_hosts_file_from_ssh_config() -> Option<std::path::PathBuf> {
         {
             let patterns = value.trim();
             in_matching_host = !patterns.is_empty();
-        } else if in_matching_host && line.to_ascii_lowercase().starts_with("userknownhostsfile") {
-            let value = line
-                .split_once(char::is_whitespace)
-                .map(|(_, rest)| rest.trim())
-                .unwrap_or("");
+        } else if in_matching_host
+            && line
+                .get(.."userknownhostsfile".len())
+                .is_some_and(|keyword| keyword.eq_ignore_ascii_case("userknownhostsfile"))
+        {
+            let value = line["userknownhostsfile".len()..].trim_start();
+            let value = value
+                .strip_prefix('=')
+                .map(str::trim_start)
+                .unwrap_or(value);
             if !value.is_empty() {
-                return Some(expand_tilde(value, &home));
+                let first = first_ssh_config_path_value(value);
+                if !first.is_empty() {
+                    return Some(expand_tilde(&first, &home));
+                }
             }
         }
     }
@@ -736,10 +820,76 @@ fn expand_tilde(value: &str, home: &std::path::Path) -> std::path::PathBuf {
     if value == "~" {
         return home.to_path_buf();
     }
-    if let Some(rest) = value.strip_prefix("~/") {
-        return home.join(rest);
+    if let Some(rest) = value
+        .strip_prefix("~/")
+        .or_else(|| value.strip_prefix("~\\"))
+    {
+        return if rest.is_empty() {
+            home.to_path_buf()
+        } else {
+            home.join(rest)
+        };
     }
     std::path::PathBuf::from(value)
+}
+
+/// Parsed SSH command invocation: executable plus any leading arguments.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SshCommandInvocation {
+    pub(crate) program: std::ffi::OsString,
+    pub(crate) args: Vec<std::ffi::OsString>,
+}
+
+fn env_non_empty_os(name: &str) -> Option<std::ffi::OsString> {
+    std::env::var_os(name).filter(|value| !value.is_empty())
+}
+
+#[cfg(windows)]
+fn split_ssh_command_line(input: &str) -> Result<Vec<String>, String> {
+    crate::utils::command_line::split_windows_command_line(input)
+}
+
+#[cfg(not(windows))]
+fn split_ssh_command_line(input: &str) -> Result<Vec<String>, String> {
+    if input.contains(['\0', '\r', '\n']) {
+        return Err("command line contains an unsupported control character".to_string());
+    }
+    shlex::split(input).ok_or_else(|| "unterminated quote or escape".to_string())
+}
+
+/// Resolve `GIT_SSH_COMMAND` (shell-style command plus args) or `GIT_SSH`
+/// (executable path only) using Git's precedence. Missing/blank variables
+/// return `Ok(None)` so callers can fall back to `ssh`.
+pub(crate) fn configured_git_ssh_invocation() -> io::Result<Option<SshCommandInvocation>> {
+    if let Some(raw) = env_non_empty_os("GIT_SSH_COMMAND") {
+        let raw = raw.to_string_lossy();
+        if !raw.trim().is_empty() {
+            let parts = split_ssh_command_line(&raw).map_err(|error| {
+                IoError::new(
+                    ErrorKind::InvalidInput,
+                    format!("invalid GIT_SSH_COMMAND: {error}"),
+                )
+            })?;
+            let mut parts = parts.into_iter();
+            let Some(program) = parts.next() else {
+                return Ok(None);
+            };
+            let args = parts.map(std::ffi::OsString::from).collect();
+            return Ok(Some(SshCommandInvocation {
+                program: std::ffi::OsString::from(program),
+                args,
+            }));
+        }
+    }
+    if let Some(program) = env_non_empty_os("GIT_SSH")
+        && !program.to_string_lossy().trim().is_empty()
+    {
+        return Ok(Some(SshCommandInvocation {
+            program,
+            args: Vec::new(),
+        }));
+    }
+    Ok(None)
 }
 
 /// Pure truth-table check for interactive host-key confirmation eligibility
@@ -968,17 +1118,12 @@ fn parse_ssh_g_output(output: &str, fallback_port: u16) -> Option<ResolvedSshTar
             }
             "userknownhostsfile" if !known_hosts_seen => {
                 known_hosts_seen = true;
-                if let Some(first_raw) = value.split_whitespace().next() {
-                    let first = strip_matching_quotes(first_raw);
-                    if first.eq_ignore_ascii_case("none") || first == "/dev/null" {
-                        known_hosts = KnownHostsDestination::Disabled;
-                    } else {
-                        let home = std::env::var_os("HOME")
-                            .or_else(|| std::env::var_os("USERPROFILE"))
-                            .map(std::path::PathBuf::from)
-                            .unwrap_or_default();
-                        known_hosts = KnownHostsDestination::Path(expand_tilde(first, &home));
-                    }
+                let first = first_ssh_config_path_value(value);
+                if first.eq_ignore_ascii_case("none") || first == "/dev/null" {
+                    known_hosts = KnownHostsDestination::Disabled;
+                } else if !first.is_empty() {
+                    let home = home_directory().unwrap_or_default();
+                    known_hosts = KnownHostsDestination::Path(expand_tilde(&first, &home));
                 }
             }
             "proxycommand" if !proxy_command_seen => {
@@ -1446,11 +1591,26 @@ impl SshClient {
         self
     }
 
-    fn ssh_binary(&self) -> String {
+    fn ssh_invocation(&self) -> io::Result<SshCommandInvocation> {
         if let Some(ref path) = self.ssh_command_override {
-            return path.to_string_lossy().to_string();
+            return Ok(SshCommandInvocation {
+                program: path.as_os_str().to_os_string(),
+                args: Vec::new(),
+            });
         }
-        std::env::var("LIBRA_SSH_COMMAND").unwrap_or_else(|_| "ssh".to_string())
+        if let Some(program) = env_non_empty_os("LIBRA_SSH_COMMAND") {
+            return Ok(SshCommandInvocation {
+                program,
+                args: Vec::new(),
+            });
+        }
+        if let Some(invocation) = configured_git_ssh_invocation()? {
+            return Ok(invocation);
+        }
+        Ok(SshCommandInvocation {
+            program: std::ffi::OsString::from("ssh"),
+            args: Vec::new(),
+        })
     }
 
     /// Build the SSH options shared identically by real transport invocations
@@ -1596,8 +1756,10 @@ impl SshClient {
         };
         let remote_command =
             format_ssh_remote_command(service, custom_service_cmd, &self.repo_path)?;
-        // Build: ssh [opts] user@host "git-upload-pack '/repo/path'"
-        let mut cmd = tokio::process::Command::new(self.ssh_binary());
+        // Build: ssh [configured args] [opts] user@host "git-upload-pack '/repo/path'"
+        let invocation = self.ssh_invocation()?;
+        let mut cmd = tokio::process::Command::new(&invocation.program);
+        cmd.args(&invocation.args);
         cmd.args(self.build_transport_ssh_options());
         cmd.arg(format!("{}@{}", self.user, self.host));
         cmd.arg(remote_command);
@@ -2305,7 +2467,9 @@ impl SshClient {
     /// failure, non-zero exit, timeout, stream overflow, or unparsable output
     /// returns `None` (fail-closed, ADR-SHK-01, GC-SHK-07).
     async fn run_ssh_g(&self) -> Option<ResolvedSshTarget> {
-        let mut cmd = tokio::process::Command::new(self.ssh_binary());
+        let invocation = self.ssh_invocation().ok()?;
+        let mut cmd = tokio::process::Command::new(&invocation.program);
+        cmd.args(&invocation.args);
         cmd.args(self.build_ssh_g_args());
         let stdout_bytes = run_bounded_command(cmd, self.idle_timeout, SSH_STDERR_LIMIT).await?;
         let text = String::from_utf8_lossy(&stdout_bytes);
@@ -5723,6 +5887,132 @@ identityfile ~/.ssh/id_ed25519
         );
         assert!(target.allows_interactive_host_key_confirmation());
         assert_eq!(target.known_hosts_token(), "[ssh.github.com]:443");
+    }
+
+    #[test]
+    fn expand_tilde_handles_windows_separator_and_unknown_hosts_paths_with_spaces() {
+        let home = std::path::PathBuf::from(r"C:\Users\Jane Doe");
+        assert_eq!(expand_tilde("~\\key", &home), home.join("key"));
+        assert_eq!(expand_tilde("~/key", &home), home.join("key"));
+
+        assert_eq!(
+            first_ssh_config_path_value(
+                r#""C:\Users\Jane Doe\.ssh\known_hosts" "C:\Users\Public\known_hosts""#
+            ),
+            r"C:\Users\Jane Doe\.ssh\known_hosts"
+        );
+        assert_eq!(
+            first_ssh_config_path_value(
+                r"C:\Users\Jane Doe\.ssh\known_hosts C:\Users\Jane Doe\.ssh\known_hosts2"
+            ),
+            r"C:\Users\Jane Doe\.ssh\known_hosts"
+        );
+        let target = parse_ssh_g_output(
+            "hostname example.com\nport 22\nstricthostkeychecking ask\nuserknownhostsfile C:\\Users\\Jane Doe\\.ssh\\known_hosts C:\\Users\\Jane Doe\\.ssh\\known_hosts2\n",
+            22,
+        )
+        .expect("hostname must parse");
+        assert_eq!(
+            target.known_hosts,
+            KnownHostsDestination::Path(std::path::PathBuf::from(
+                r"C:\Users\Jane Doe\.ssh\known_hosts"
+            ))
+        );
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn home_directory_falls_back_to_userprofile_when_home_is_unset() {
+        use crate::utils::test::ScopedEnvVar;
+
+        let _home = ScopedEnvVar::unset("HOME");
+        let profile = std::path::PathBuf::from(r"C:\Users\Jane Doe");
+        let _profile = ScopedEnvVar::set("USERPROFILE", &profile);
+        assert_eq!(home_directory().as_deref(), Some(profile.as_path()));
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn user_known_hosts_file_from_ssh_config_handles_userprofile_and_spaces() {
+        use crate::utils::test::ScopedEnvVar;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let home = temp.path().join("Jane Doe");
+        let ssh_dir = home.join(".ssh");
+        std::fs::create_dir_all(&ssh_dir).expect("create .ssh");
+        std::fs::write(
+            ssh_dir.join("config"),
+            "Host *\n  UserKnownHostsFile=~\\my known hosts\n",
+        )
+        .expect("write ssh config");
+        let _home = ScopedEnvVar::unset("HOME");
+        let _profile = ScopedEnvVar::set("USERPROFILE", &home);
+        assert_eq!(
+            user_known_hosts_file_from_ssh_config(),
+            Some(home.join("my known hosts"))
+        );
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn git_ssh_command_env_splits_program_and_quoted_arguments() {
+        use crate::utils::test::ScopedEnvVar;
+
+        let _libra_ssh = ScopedEnvVar::unset("LIBRA_SSH_COMMAND");
+        let _git_ssh = ScopedEnvVar::unset("GIT_SSH");
+        let _git_ssh_command = ScopedEnvVar::set(
+            "GIT_SSH_COMMAND",
+            r#""C:\Program Files\OpenSSH\ssh.exe" -v -o "UserKnownHostsFile=C:\Users\Jane Doe\.ssh\known_hosts""#,
+        );
+        let invocation = configured_git_ssh_invocation()
+            .expect("GIT_SSH_COMMAND should parse")
+            .expect("GIT_SSH_COMMAND should be configured");
+        let client =
+            SshClient::from_ssh_spec("ssh://git@example.com/org/repo.git").expect("valid SSH spec");
+        assert_eq!(
+            client
+                .ssh_invocation()
+                .expect("SshClient must parse GIT_SSH_COMMAND"),
+            invocation
+        );
+        assert_eq!(
+            invocation.program,
+            std::ffi::OsString::from(r"C:\Program Files\OpenSSH\ssh.exe")
+        );
+        assert_eq!(
+            invocation.args,
+            vec![
+                std::ffi::OsString::from("-v"),
+                std::ffi::OsString::from("-o"),
+                std::ffi::OsString::from(r"UserKnownHostsFile=C:\Users\Jane Doe\.ssh\known_hosts"),
+            ]
+        );
+
+        let _git_ssh_fallback = ScopedEnvVar::set("GIT_SSH", r"C:\OpenSSH\ssh.exe");
+        assert_eq!(
+            configured_git_ssh_invocation()
+                .expect("configured command should win")
+                .expect("configured command should be present")
+                .program,
+            std::ffi::OsString::from(r"C:\Program Files\OpenSSH\ssh.exe")
+        );
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn git_ssh_env_is_used_when_git_ssh_command_is_unset() {
+        use crate::utils::test::ScopedEnvVar;
+
+        let _git_ssh_command = ScopedEnvVar::unset("GIT_SSH_COMMAND");
+        let _git_ssh = ScopedEnvVar::set("GIT_SSH", r"C:\OpenSSH\ssh.exe");
+        let invocation = configured_git_ssh_invocation()
+            .expect("GIT_SSH should resolve")
+            .expect("GIT_SSH should be configured");
+        assert_eq!(
+            invocation.program,
+            std::ffi::OsString::from(r"C:\OpenSSH\ssh.exe")
+        );
+        assert!(invocation.args.is_empty());
     }
 
     #[test]

@@ -3988,25 +3988,16 @@ async fn execute_external_remote_archive(
     if let Some((user_host, port, remote_path)) = parse_ssh_remote_endpoint(&resolved_target) {
         let upload_cmd = exec.unwrap_or("git-upload-archive");
         let remote_shell_cmd = format!("{upload_cmd} {}", shell_single_quote(&remote_path));
-        let mut cmd = if let Ok(ssh_cmd) = std::env::var("GIT_SSH_COMMAND")
-            && !ssh_cmd.trim().is_empty()
-        {
-            #[cfg(unix)]
-            {
-                let mut c = Command::new("/bin/sh");
-                c.arg("-c").arg(format!("{ssh_cmd} \"$@\"")).arg("_");
-                c
-            }
-            #[cfg(not(unix))]
-            {
-                let mut c = Command::new("cmd");
-                c.arg("/C").arg(&ssh_cmd);
-                c
-            }
-        } else if let Ok(ssh_bin) = std::env::var("GIT_SSH")
-            && !ssh_bin.trim().is_empty()
-        {
-            Command::new(ssh_bin)
+        let configured_ssh = crate::internal::protocol::ssh_client::configured_git_ssh_invocation()
+            .map_err(|error| {
+                CliError::fatal(format!("invalid SSH command configuration: {error}"))
+                    .with_exit_code(128)
+                    .with_stable_code(StableErrorCode::CliInvalidTarget)
+            })?;
+        let mut cmd = if let Some(invocation) = configured_ssh {
+            let mut c = Command::new(&invocation.program);
+            c.args(&invocation.args);
+            c
         } else {
             Command::new("ssh")
         };

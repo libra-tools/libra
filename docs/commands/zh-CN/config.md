@@ -858,7 +858,13 @@ Git 在 key 未找到时以代码 1 退出，这在脚本中与其他错误难�
 - `libra config edit` / `-e` / `--edit` 将作用域导出为 Git 配置格式临时文件，校验后只写回变化条目。
 - 旧仓库可能仍包含遗留的 `vault.gpg_pubkey` 条目；新写入使用 `vault.gpg.pubkey`。
 
+## HTTP 代理与 TLS 配置
+
+HTTPS 与 LFS 请求遵循普通配置级联（`-c` 覆盖 > worktree > local > global > system）中的三个 Git 兼容传输键：`http.proxy`（HTTP 代理 URL；空值禁用代理；回环主机始终绕过代理）、`http.sslVerify=false`（关闭 TLS 证书校验）以及 `http.sslCAInfo`（额外受信任根证书的 PEM 包，其中 `~`/`~/`/`~\` 依次通过 `HOME`、`USERPROFILE` 与平台主目录展开）。无效或不可读的值会发出警告并回退到默认传输行为。
+
 ## SSH 认证与捕获诊断
+
+SSH 传输在设置了 `GIT_SSH_COMMAND`（命令及参数）时优先使用它，其次为 `GIT_SSH`（仅可执行文件路径），最后使用 `PATH` 中的 `ssh`；Libra 特有的 `LIBRA_SSH_COMMAND` 覆盖优先于以上全部。命令按宿主平台命令行规则拆分并直接执行，不经过中间 shell。波浪号路径（`~`、`~/`、`~\`）依次通过 `HOME`、`USERPROFILE` 与 Windows 平台主目录展开。
 
 Libra 以 `BatchMode=yes` 启动 SSH（用于非交互、非 TTY、JSON 与 machine 调用方）。
 在人类终端且有效政策为 `ask`（`ssh.strictHostKeyChecking` 未设或为 `ask`）时，

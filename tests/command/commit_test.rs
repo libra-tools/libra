@@ -3658,7 +3658,7 @@ fn test_commit_intent_to_add_matrix() {
     let refused = run_libra_command(&["commit", "-m", "nope", "--no-verify"], root);
     assert_eq!(
         refused.status.code(),
-        Some(128),
+        Some(1),
         "W2 exit: {}",
         String::from_utf8_lossy(&refused.stderr)
     );
