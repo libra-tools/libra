@@ -4103,13 +4103,21 @@ mod tests {
 
         let root = open_root(&workdir).expect("open root");
 
-        // Concurrently rename the worktree root and put a junction to `outside`
-        // at the original pathname. Because `open_root` permits delete sharing,
-        // any pathname-based write would escape into `outside`.
-        fs::rename(&workdir, &renamed_workdir).expect("rename worktree root");
-        create_windows_test_reparse(&workdir, &outside).expect("replace root with junction");
+        // `open_root` intentionally omits FILE_SHARE_DELETE on Windows, so the
+        // pinned root cannot be renamed away or replaced with a junction while
+        // the handle is held. This test originally exercised the handle-relative
+        // writer while delete sharing was allowed; assert the stronger pin
+        // directly and keep the writer coverage below.
+        let rename_error = fs::rename(&workdir, &renamed_workdir)
+            .expect_err("pinned Windows root must reject rename with ERROR_SHARING_VIOLATION");
+        assert_eq!(
+            rename_error.raw_os_error(),
+            Some(32),
+            "expected ERROR_SHARING_VIOLATION (32) while root is pinned: {rename_error:?}"
+        );
+        assert!(!renamed_workdir.exists());
 
-        // Writing at the root itself must land in `renamed_workdir`, never `outside`.
+        // Writing at the root itself must land in the pinned `workdir`, never `outside`.
         write_regular_file_atomic_beneath_windows(
             &root,
             &[],
@@ -4118,7 +4126,7 @@ mod tests {
         )
         .expect("handle-relative root write");
         assert_eq!(
-            fs::read(renamed_workdir.join("root-file.txt")).unwrap(),
+            fs::read(workdir.join("root-file.txt")).unwrap(),
             b"inside-root\n"
         );
         assert_eq!(
@@ -4127,7 +4135,7 @@ mod tests {
         );
 
         // Creating nested parent directories and writing a nested file must also
-        // stay strictly inside `renamed_workdir`, never `outside`.
+        // stay strictly inside the pinned `workdir`, never `outside`.
         write_regular_file_atomic_beneath_windows(
             &root,
             &[
@@ -4139,13 +4147,13 @@ mod tests {
         )
         .expect("handle-relative nested write");
         assert_eq!(
-            fs::read(renamed_workdir.join("nested").join("sub").join("leaf.txt")).unwrap(),
+            fs::read(workdir.join("nested").join("sub").join("leaf.txt")).unwrap(),
             b"inside-nested\n"
         );
         assert!(!outside.join("nested").exists());
 
         // A junction parent inside the original worktree must fail closed.
-        create_windows_test_reparse(&renamed_workdir.join("link-parent"), &outside)
+        create_windows_test_reparse(&workdir.join("link-parent"), &outside)
             .expect("create junction parent");
         let err = write_regular_file_atomic_beneath_windows(
             &root,
@@ -4162,7 +4170,7 @@ mod tests {
 
         // A non-empty leaf directory must return DirectoryNotEmpty, while an
         // empty leaf directory is replaced cleanly.
-        let nonempty = renamed_workdir.join("nonempty");
+        let nonempty = workdir.join("nonempty");
         fs::create_dir(&nonempty).unwrap();
         fs::write(nonempty.join("keep.txt"), b"keep\n").unwrap();
         let dir_err = write_regular_file_atomic_beneath_windows(
@@ -4174,7 +4182,7 @@ mod tests {
         .expect_err("non-empty directory must fail");
         assert_eq!(dir_err.kind(), io::ErrorKind::DirectoryNotEmpty);
 
-        let empty_dir = renamed_workdir.join("empty-dir");
+        let empty_dir = workdir.join("empty-dir");
         fs::create_dir(&empty_dir).unwrap();
         write_regular_file_atomic_beneath_windows(
             &root,
@@ -4184,6 +4192,9 @@ mod tests {
         )
         .expect("empty dir should be replaced");
         assert_eq!(fs::read(&empty_dir).unwrap(), b"now-a-file\n");
+
+        drop(root);
+        clear_cached_root();
     }
 
     #[cfg(unix)]

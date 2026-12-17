@@ -18,9 +18,10 @@ use crate::{
 async fn linked_fixture() -> ScopeFixture {
     let repository = fixture(true).await;
     let linked = repository.scope.workdir.join("linked");
+    fs::create_dir_all(linked.join(".libra")).expect("linked gitdir");
+    let linked =
+        util::normalize_canonical_path(linked.canonicalize().expect("canonical linked root"));
     let gitdir = linked.join(".libra");
-    fs::create_dir_all(&gitdir).expect("linked gitdir");
-    let linked = linked.canonicalize().expect("canonical linked root");
     let worktree_id = util::worktree_instance_id(&linked);
     fs::write(gitdir.join("worktree_id"), &worktree_id).expect("linked identity");
     fs::write(

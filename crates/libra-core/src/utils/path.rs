@@ -208,7 +208,9 @@ mod tests {
 
         assert_eq!(
             try_preview_scratch_storage().expect("resolve shared preview scratch"),
-            common.canonicalize().expect("canonicalize shared storage")
+            util::normalize_canonical_path(
+                common.canonicalize().expect("canonicalize shared storage"),
+            )
         );
     }
 }
