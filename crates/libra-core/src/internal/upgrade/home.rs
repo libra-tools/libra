@@ -72,7 +72,7 @@ pub fn resolve_libra_home() -> Result<PathBuf, LibraHomeError> {
     let home = std::env::var_os("HOME")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
-        .or_else(dirs::home_dir);
+        .or_else(crate::utils::util::home_dir);
     match home {
         Some(dir) => Ok(dir.join(".libra")),
         None => Err(LibraHomeError::Unresolvable),

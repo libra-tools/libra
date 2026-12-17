@@ -4863,7 +4863,7 @@ impl ReadOnlyStorageConfigResolver {
             .map_err(|err| format!("failed to decode encrypted config value: {err}"))?;
         // 1. Check `~/.libra/vault-keys/<repo-id>` read-only if `libra.repoid` exists.
         if let Some(repo_id) = self.read_repo_id().await
-            && let Some(home) = dirs::home_dir()
+            && let Some(home) = crate::utils::util::home_dir()
         {
             let key_path = home.join(".libra").join("vault-keys").join(&repo_id);
             if let Ok(raw_hex) = tokio::fs::read_to_string(&key_path).await
@@ -4888,14 +4888,7 @@ impl ReadOnlyStorageConfigResolver {
     async fn decrypt_global_value(hex_ciphertext: &str) -> Result<String, String> {
         let ciphertext = hex::decode(hex_ciphertext)
             .map_err(|err| format!("failed to decode encrypted global config value: {err}"))?;
-        let mut candidates = Vec::new();
-        if let Some(dir) = crate::internal::config::global_config_dir() {
-            candidates.push(dir.join("vault-unseal-key"));
-        }
-        if let Some(home) = dirs::home_dir() {
-            candidates.push(home.join(".libra").join("vault-unseal-key"));
-        }
-        for path in candidates {
+        for path in crate::internal::vault::global_unseal_key_candidates() {
             if let Ok(raw_hex) = tokio::fs::read_to_string(&path).await
                 && let Ok(key) = hex::decode(raw_hex.trim())
             {

@@ -1445,7 +1445,7 @@ pub struct CloneOutput {
     /// Repository absolute path (worktree root for non-bare, `.libra` dir for bare).
     pub path: String,
     pub bare: bool,
-    /// Normalized remote URL.
+    /// Normalized, credential-redacted remote URL.
     pub remote_url: String,
     /// Name of the configured remote (`origin` by default, or the `-o`/`--origin`
     /// value for standard clones).
@@ -2518,7 +2518,7 @@ fn validate_depth(s: &str) -> Result<usize, String> {
 }
 
 fn display_home_relative(path: &str) -> String {
-    let Some(home) = dirs::home_dir() else {
+    let Some(home) = crate::utils::util::home_dir() else {
         return path.to_string();
     };
     let home = home.to_string_lossy().to_string();
@@ -2986,7 +2986,10 @@ async fn execute_clone_inner(
 
     // --- Step 2: Remote discovery ---
     if !output.quiet && !output.is_json() {
-        eprintln!("Connecting to {} ...", args.remote_repo);
+        eprintln!(
+            "Connecting to {} ...",
+            crate::utils::redact::redact_url_credentials(&args.remote_repo)
+        );
     }
 
     if let Some(raw_up) = args.upload_pack.as_deref()
@@ -3515,10 +3518,10 @@ async fn clone_into_destination(
                 ),
                 Ok(_) => None,
                 Err(error) => {
-                    bundle_warnings.push(format!(
+                    bundle_warnings.push(crate::utils::redact::redact_url_credentials(&format!(
                         "failed to fetch server bundle-uri list from '{}': {error}",
-                        crate::utils::redact::redact_url_credentials(remote_url)
-                    ));
+                        remote_url
+                    )));
                     None
                 }
             }
@@ -3921,7 +3924,7 @@ async fn clone_into_destination(
         return Ok(CloneOutput {
             path: local_path.to_string_lossy().into_owned(),
             bare: args.bare,
-            remote_url: remote_url.to_string(),
+            remote_url: crate::utils::redact::redact_url_credentials(remote_url),
             remote_name: remote_name.clone(),
             branch: None,
             object_format,
@@ -4217,7 +4220,7 @@ async fn clone_into_destination(
     Ok(CloneOutput {
         path: local_path.to_string_lossy().into_owned(),
         bare: args.bare,
-        remote_url: remote_url.to_string(),
+        remote_url: crate::utils::redact::redact_url_credentials(remote_url),
         remote_name: remote_name.clone(),
         branch: setup_result.branch_name,
         object_format,
@@ -4338,6 +4341,9 @@ async fn setup_bare_repository(
     discovery: &DiscoveryResult,
     start_point: CloneStartPoint,
 ) -> Result<SetupResult, CloneError> {
+    // The remote configuration keeps the real URL for transport/auth; reflog
+    // entries are user-visible durable history and must never store credentials.
+    let reflog_from = crate::utils::redact::redact_url_credentials(&remote_config.url);
     let backend = crate::storage::runtime::detect_current_repo_backend().map_err(|error| {
         CloneError::SetupFailed {
             message: format!("failed to detect repository backend: {error}"),
@@ -4489,7 +4495,7 @@ async fn setup_bare_repository(
                     old_oid: ObjectHash::zero_str(git_internal::hash::get_hash_kind()).to_string(),
                     new_oid,
                     action: ReflogAction::Clone {
-                        from: remote_config.url.clone(),
+                        from: reflog_from.clone(),
                     },
                 };
                 let head_reflog = crate::internal::reflog::Reflog::build_reflog_write_with_store(
@@ -4627,7 +4633,7 @@ async fn setup_bare_repository(
                     old_oid: ObjectHash::zero_str(git_internal::hash::get_hash_kind()).to_string(),
                     new_oid,
                     action: ReflogAction::Clone {
-                        from: remote_url_owned.clone(),
+                        from: reflog_from.clone(),
                     },
                 };
                 with_reflog(
@@ -4802,6 +4808,9 @@ pub(crate) async fn setup_repository(
     advertised_head: bool,
     detached_source: bool,
 ) -> Result<SetupResult, CloneError> {
+    // The remote configuration keeps the real URL for transport/auth; reflog
+    // entries are user-visible durable history and must never store credentials.
+    let reflog_from = crate::utils::redact::redact_url_credentials(&remote_config.url);
     let backend = crate::storage::runtime::detect_current_repo_backend().map_err(|error| {
         CloneError::SetupFailed {
             message: format!("failed to detect repository backend: {error}"),
@@ -4837,7 +4846,7 @@ pub(crate) async fn setup_repository(
                     old_oid: ObjectHash::zero_str(git_internal::hash::get_hash_kind()).to_string(),
                     new_oid: commit_oid.to_string(),
                     action: ReflogAction::Clone {
-                        from: remote_config.url.clone(),
+                        from: reflog_from.clone(),
                     },
                 };
                 let head_reflog = crate::internal::reflog::Reflog::build_reflog_write_with_store(
@@ -4979,7 +4988,7 @@ pub(crate) async fn setup_repository(
                 })?;
 
                 let action = ReflogAction::Clone {
-                    from: remote_config.url.clone(),
+                    from: reflog_from.clone(),
                 };
                 let context = ReflogContext {
                     old_oid: ObjectHash::zero_str(git_internal::hash::get_hash_kind()).to_string(),
@@ -5153,7 +5162,7 @@ pub(crate) async fn setup_repository(
                     old_oid: ObjectHash::zero_str(git_internal::hash::get_hash_kind()).to_string(),
                     new_oid: commit_oid.to_string(),
                     action: ReflogAction::Clone {
-                        from: remote_config.url.clone(),
+                        from: reflog_from.clone(),
                     },
                 };
                 with_reflog(
@@ -5265,7 +5274,7 @@ pub(crate) async fn setup_repository(
                 })?;
 
                 let action = ReflogAction::Clone {
-                    from: remote_config.url.clone(),
+                    from: reflog_from.clone(),
                 };
                 let context = ReflogContext {
                     old_oid: ObjectHash::zero_str(git_internal::hash::get_hash_kind()).to_string(),

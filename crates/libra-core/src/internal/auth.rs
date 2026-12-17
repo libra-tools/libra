@@ -54,8 +54,10 @@ impl HostScope {
         } else {
             format!("https://{text}")
         };
-        let url = url::Url::parse(&with_scheme)
-            .map_err(|error| anyhow!("cannot parse host '{text}': {error}"))?;
+        let url = url::Url::parse(&with_scheme).map_err(|error| {
+            let redacted = crate::utils::redact::redact_url_credentials(text);
+            anyhow!("cannot parse host '{redacted}': {error}")
+        })?;
         Self::from_url(&url)
     }
 
@@ -89,14 +91,15 @@ impl HostScope {
     /// carries its own userinfo is answering for itself, and must not have a
     /// stored token attached on top.
     fn scope_of(url: &url::Url) -> Result<HostScope> {
-        let host = url
-            .host_str()
-            .ok_or_else(|| anyhow!("host is missing"))?
-            .to_ascii_lowercase();
-        let loopback = host == "localhost"
-            || host
-                .parse::<std::net::IpAddr>()
-                .is_ok_and(|ip| ip.is_loopback());
+        let (host, loopback) = match url.host() {
+            Some(url::Host::Domain(domain)) => (
+                domain.to_ascii_lowercase(),
+                domain.eq_ignore_ascii_case("localhost"),
+            ),
+            Some(url::Host::Ipv4(ip)) => (ip.to_string(), ip.is_loopback()),
+            Some(url::Host::Ipv6(ip)) => (format!("[{ip}]"), ip.is_loopback()),
+            None => bail!("host is missing"),
+        };
         match url.scheme() {
             "https" => {}
             "http" if loopback => {}
@@ -834,6 +837,45 @@ mod tests {
         ] {
             assert!(HostScope::parse(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn ipv6_loopback_host_scope_round_trips_and_gates_scheme() {
+        let parsed = HostScope::parse("http://[::1]:8080").expect("IPv6 loopback HTTP");
+        assert_eq!(
+            parsed,
+            HostScope {
+                host: "[::1]".to_string(),
+                port: 8080,
+            }
+        );
+        assert_eq!(parsed.display(), "[::1]:8080");
+        assert_eq!(
+            HostScope::parse(&parsed.display()).expect("display must round-trip"),
+            parsed
+        );
+        assert_eq!(
+            HostScope::parse("[::1]:8080").expect("bare bracketed IPv6 host"),
+            parsed
+        );
+
+        let request =
+            url::Url::parse("http://[::1]:8080/repo.git").expect("parse IPv6 request URL");
+        let from_request =
+            HostScope::from_request_url(&request).expect("IPv6 request must have a scope");
+        assert_eq!(from_request, parsed);
+        assert_eq!(
+            from_request.storage_key(),
+            parsed.storage_key(),
+            "login/status/logout must address the same stored row"
+        );
+
+        assert!(
+            HostScope::parse("http://[2001:db8::1]:8080").is_err(),
+            "cleartext non-loopback IPv6 must be refused"
+        );
+        let secure = HostScope::parse("https://[::1]:8443").expect("HTTPS IPv6");
+        assert_eq!(secure.display(), "[::1]:8443");
     }
 
     /// A stored token is worthless if the scope of a live REQUEST cannot be

@@ -76,7 +76,9 @@ SSO authorization. See GitHub's PAT documentation:
 Tokens are AES-256-GCM-encrypted with the global vault key
 (`<XDG_CONFIG_HOME or ~/.config>/libra/vault-unseal-key`, 0600; a pre-XDG
 `~/.libra/vault-unseal-key` is copied there on first use and kept as an
-untouched backup) and stored as ciphertext in the global
+untouched backup; when `LIBRA_CONFIG_GLOBAL_DB` is set, the key is colocated
+beside that database and the legacy profile fallback is disabled) and stored
+as ciphertext in the global
 config DB — `libra config get/list/unset` can neither dump nor forge nor
 delete `auth.token.*` entries (the auth surface is the only door). One token
 per host:port scope; re-login overwrites. The **OS-keyring backend** (lore.md
@@ -110,7 +112,9 @@ libra auth migrate --to file
 only on requests whose normalized host:port matches, over **https** (http
 only for loopback hosts — note a token stored without an explicit port
 normalizes to 443, so log in with the explicit port for non-443 loopback
-remotes). Cross-host requests never see it. Redirects that would downgrade
+remotes). Bracketed IPv6 loopback hosts such as `http://[::1]:8080` are
+accepted by `--host` and round-trip through `auth status`/`logout`. Cross-host
+requests never see it. Redirects that would downgrade
 https→http are refused outright (reqwest only strips credentials on
 host/port changes, not scheme changes). The interactive 401 prompt remains
 the process-wide fallback and takes precedence. The `credential fill` helper
