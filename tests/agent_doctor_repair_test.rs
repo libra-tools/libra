@@ -1012,7 +1012,7 @@ impl DoctorRepo {
                 .map(|entries| entries.count())
                 .unwrap_or(0);
             if pending == 0 {
-                return;
+                break;
             }
             assert!(
                 std::time::Instant::now() < deadline,
@@ -1020,6 +1020,50 @@ impl DoctorRepo {
             );
             let _ = self.run_env_no_drain(&["__capture-spool-drain"], None, envs);
             std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        // Under the Redb dual-lane queue backend, realtime hooks enqueue into
+        // `.libra/private/capture-queue/` and spawn a detached
+        // `libra __capture-queue-drain` worker instead of writing to
+        // `capture-spool/ready`. Wait for that worker to finish and run a
+        // synchronous pass so read-only `doctor` commands observe the event.
+        #[cfg(all(feature = "storage-redb", feature = "storage-queue"))]
+        {
+            let storage = self.repo.join(".libra");
+            let queue_dir = storage.join("private/capture-queue");
+            if queue_dir.is_dir() {
+                let drain_pending = queue_dir.join("drain.pending");
+                let mut saw_busy = false;
+                loop {
+                    let busy_before =
+                        libra::storage::queue::is_writer_active(&storage).unwrap_or(false);
+                    let out = self.run_env_no_drain(&["__capture-queue-drain"], None, envs);
+                    let busy_after =
+                        libra::storage::queue::is_writer_active(&storage).unwrap_or(false);
+                    let busy = busy_before || busy_after;
+                    if busy {
+                        saw_busy = true;
+                    }
+                    if out.status.success() && !drain_pending.exists() && !busy {
+                        if saw_busy {
+                            // One uncontended final pass closes the race where
+                            // the detached consumer dropped `writer.lock` just
+                            // after our previous call exited on lock contention.
+                            saw_busy = false;
+                            continue;
+                        }
+                        break;
+                    }
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "capture queue did not finish draining after 90s (status={}, pending={}, busy={}): {}",
+                        out.status,
+                        drain_pending.exists(),
+                        busy,
+                        describe(&out)
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+            }
         }
     }
 

@@ -4368,13 +4368,52 @@ mod scoped_io {
             let failed_write = Arc::new(std::sync::Mutex::new(None));
             let failed_writer = failed_write.clone();
             let state_path = fixture.run.join("state.json");
+            #[cfg(unix)]
+            let initial_stamp = {
+                use std::os::unix::fs::MetadataExt;
+                let meta = fs::metadata(&state_path).unwrap();
+                (
+                    meta.ctime(),
+                    meta.ctime_nsec(),
+                    meta.mtime(),
+                    meta.mtime_nsec(),
+                )
+            };
             let changing_budget = ScopedIoBudget {
                 deadline: budget.deadline,
                 cancelled: Arc::new(move || {
                     if read_counter.fetch_add(1, Ordering::SeqCst) == trigger {
                         attempted_write.store(true, Ordering::SeqCst);
                         match fs::write(&state_path, vec![2_u8; 64 * 1024]) {
-                            Ok(()) => successful_write.store(true, Ordering::SeqCst),
+                            Ok(()) => {
+                                // On Unix kernels without multigrain timestamps (e.g. Linux < 6.13),
+                                // a same-inode, same-length overwrite within one coarse clock tick
+                                // keeps identical (ctime, mtime). Poll until the filesystem stamp
+                                // advances so the write is observable through snapshot metadata.
+                                #[cfg(unix)]
+                                {
+                                    use std::os::unix::fs::MetadataExt;
+                                    let wait_deadline =
+                                        std::time::Instant::now() + Duration::from_millis(200);
+                                    while std::time::Instant::now() < wait_deadline {
+                                        let Ok(meta) = fs::metadata(&state_path) else {
+                                            break;
+                                        };
+                                        let stamp = (
+                                            meta.ctime(),
+                                            meta.ctime_nsec(),
+                                            meta.mtime(),
+                                            meta.mtime_nsec(),
+                                        );
+                                        if stamp != initial_stamp {
+                                            break;
+                                        }
+                                        thread::sleep(Duration::from_millis(1));
+                                        let _ = fs::write(&state_path, vec![2_u8; 64 * 1024]);
+                                    }
+                                }
+                                successful_write.store(true, Ordering::SeqCst);
+                            }
                             Err(error) => *failed_writer.lock().unwrap() = error.raw_os_error(),
                         }
                     }
