@@ -1159,13 +1159,22 @@ fn build_client(
             // a certificate rejected by the TLS root store) must not turn the
             // infallible legacy ProtocolClient constructor into a panic.
             emit_warning(format!(
-                "failed to apply HTTP transport configuration ({error}); retrying with system defaults"
+                "failed to apply HTTP transport configuration ({}); retrying with system defaults",
+                redact_url_credentials(&error.to_string())
             ));
             base_client_builder(connect_timeout, read_timeout)
                 .build()
-                .map_err(|fallback| format!("failed to build HTTPS client: {fallback}"))
+                .map_err(|fallback| {
+                    format!(
+                        "failed to build HTTPS client: {}",
+                        redact_url_credentials(&fallback.to_string())
+                    )
+                })
         }
-        Err(error) => Err(format!("failed to build HTTPS client: {error}")),
+        Err(error) => Err(format!(
+            "failed to build HTTPS client: {}",
+            redact_url_credentials(&error.to_string())
+        )),
     }
 }
 
