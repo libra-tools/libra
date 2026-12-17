@@ -366,91 +366,94 @@ impl WorkspaceSnapshotter {
         }
         let mut complete =
             index_valid && !index_len_mismatch && listing_complete && Instant::now() <= deadline;
-        for relative in all_files {
-            if Instant::now() > deadline {
-                complete = false;
-                break;
-            }
-            if tracked.len() + untracked.len() >= self.max_files {
-                complete = false;
-                break;
-            }
-            let relative = relative_worktree_path(
-                &path_to_bytes(&self.scope.worktree_root),
-                &relative,
-                false,
-            )?;
-            let key = relative.to_string_lossy().replace('\\', "/");
-            if path_has_symlink_leading_component(&self.scope.worktree_root, &relative) {
-                // Git's `has_symlink_leading_path`: the path is absent from the
-                // logical worktree; never follow the link or reparse point.
-                complete = false;
-                continue;
-            }
-            let Some(root_dir) = root_dir.as_ref() else {
-                complete = false;
-                continue;
-            };
-            let stat = match lstat_with_reparse_beneath(root_dir, &relative) {
-                Ok(stat) => stat,
-                Err(error) if is_raced_or_symlink_rejection(&error) => {
+        {
+            let mut lstat_cache = root_dir.as_ref().map(LstatDirCache::new);
+            for relative in all_files {
+                if Instant::now() > deadline {
+                    complete = false;
+                    break;
+                }
+                if tracked.len() + untracked.len() >= self.max_files {
+                    complete = false;
+                    break;
+                }
+                let relative = relative_worktree_path(
+                    &path_to_bytes(&self.scope.worktree_root),
+                    &relative,
+                    false,
+                )?;
+                let key = relative.to_string_lossy().replace('\\', "/");
+                if path_has_symlink_leading_component(&self.scope.worktree_root, &relative) {
+                    // Git's `has_symlink_leading_path`: the path is absent from the
+                    // logical worktree; never follow the link or reparse point.
                     complete = false;
                     continue;
                 }
-                Err(error) => return Err(ScanError::Io(error)),
-            };
-            let content_len = stat.raw.len;
-            let short_circuit_oid = if self.stat_short_circuit && tracked_names.contains(&key) {
-                try_reuse_index_oid_with_stat(
-                    &ShortCircuitCtx {
-                        index: &index,
-                        index_file_mtime,
-                        autocrlf,
-                        worktree_root: &self.scope.worktree_root,
-                        storage: &storage,
-                    },
-                    &key,
-                    &relative,
-                    &stat,
-                )?
-            } else {
-                None
-            };
-            let (oid, reused) = if let Some(oid) = short_circuit_oid {
-                (oid, true)
-            } else {
-                self.scan_hash_submissions.fetch_add(1, Ordering::Relaxed);
-                let oid = match self.hash_file(&relative, deadline) {
-                    Ok(oid) => oid,
-                    Err(ScanError::Unstable(_)) => {
-                        complete = false;
-                        continue;
-                    }
-                    Err(ScanError::Io(error)) if is_raced_or_symlink_rejection(&error) => {
-                        // The directory listing and the hash are a bounded
-                        // snapshot attempt, not a filesystem freeze.  A path
-                        // disappearing or turning into a symlink/reparse point
-                        // between them makes the capture partial rather than a
-                        // fatal I/O error.
-                        complete = false;
-                        continue;
-                    }
-                    Err(error) => return Err(error),
+                let Some(cache) = lstat_cache.as_mut() else {
+                    complete = false;
+                    continue;
                 };
-                (oid, false)
-            };
-            bytes = bytes.saturating_add(content_len);
-            if bytes > self.max_bytes {
-                complete = false;
-                break;
-            }
-            if tracked_names.contains(&key) {
-                if reused {
-                    reused_index_oid.insert(key.clone());
+                let stat = match cache.lstat(&relative) {
+                    Ok(stat) => stat,
+                    Err(error) if is_raced_or_symlink_rejection(&error) => {
+                        complete = false;
+                        continue;
+                    }
+                    Err(error) => return Err(ScanError::Io(error)),
+                };
+                let content_len = stat.raw.len;
+                let short_circuit_oid = if self.stat_short_circuit && tracked_names.contains(&key) {
+                    try_reuse_index_oid_with_stat(
+                        &ShortCircuitCtx {
+                            index: &index,
+                            index_file_mtime,
+                            autocrlf,
+                            worktree_root: &self.scope.worktree_root,
+                            storage: &storage,
+                        },
+                        &key,
+                        &relative,
+                        &stat,
+                    )?
+                } else {
+                    None
+                };
+                let (oid, reused) = if let Some(oid) = short_circuit_oid {
+                    (oid, true)
+                } else {
+                    self.scan_hash_submissions.fetch_add(1, Ordering::Relaxed);
+                    let oid = match self.hash_file(&relative, deadline) {
+                        Ok(oid) => oid,
+                        Err(ScanError::Unstable(_)) => {
+                            complete = false;
+                            continue;
+                        }
+                        Err(ScanError::Io(error)) if is_raced_or_symlink_rejection(&error) => {
+                            // The directory listing and the hash are a bounded
+                            // snapshot attempt, not a filesystem freeze.  A path
+                            // disappearing or turning into a symlink/reparse point
+                            // between them makes the capture partial rather than a
+                            // fatal I/O error.
+                            complete = false;
+                            continue;
+                        }
+                        Err(error) => return Err(error),
+                    };
+                    (oid, false)
+                };
+                bytes = bytes.saturating_add(content_len);
+                if bytes > self.max_bytes {
+                    complete = false;
+                    break;
                 }
-                tracked.insert(key, oid);
-            } else if matches!(self.capture_policy, CapturePolicy::TrackedAndUntracked) {
-                untracked.insert(key, oid);
+                if tracked_names.contains(&key) {
+                    if reused {
+                        reused_index_oid.insert(key.clone());
+                    }
+                    tracked.insert(key, oid);
+                } else if matches!(self.capture_policy, CapturePolicy::TrackedAndUntracked) {
+                    untracked.insert(key, oid);
+                }
             }
         }
 
@@ -1465,6 +1468,56 @@ fn assert_windows_handle_beneath(child: &fs::File, root_path: &Path) -> io::Resu
     Ok(())
 }
 
+#[cfg(windows)]
+const MAX_CACHED_PARENT_DIRS: usize = 256;
+
+struct LstatDirCache<'a> {
+    // Borrowing the root ties `root_path` and cached parents to this exact handle.
+    root_dir: &'a fs::File,
+    #[cfg(windows)]
+    root_path: Option<PathBuf>,
+    // Directory pins omit FILE_SHARE_DELETE and reject reparse points, so a cached
+    // parent cannot be renamed, deleted, or swapped while the cache is alive.
+    #[cfg(windows)]
+    parents: std::collections::HashMap<PathBuf, (fs::File, PathBuf)>,
+    #[cfg(windows)]
+    max_cached_parent_dirs: usize,
+}
+
+impl<'a> LstatDirCache<'a> {
+    fn new(root_dir: &'a fs::File) -> Self {
+        Self {
+            root_dir,
+            #[cfg(windows)]
+            root_path: None,
+            #[cfg(windows)]
+            parents: std::collections::HashMap::new(),
+            #[cfg(windows)]
+            max_cached_parent_dirs: MAX_CACHED_PARENT_DIRS,
+        }
+    }
+
+    #[cfg(all(windows, test))]
+    fn with_capacity(root_dir: &'a fs::File, max_cached_parent_dirs: usize) -> Self {
+        Self {
+            root_dir,
+            root_path: None,
+            parents: std::collections::HashMap::new(),
+            max_cached_parent_dirs,
+        }
+    }
+
+    #[cfg(windows)]
+    fn lstat(&mut self, relative: &Path) -> io::Result<NofollowStat> {
+        lstat_windows_with_reparse_beneath(self.root_dir, relative, Some(self))
+    }
+
+    #[cfg(not(windows))]
+    fn lstat(&self, relative: &Path) -> io::Result<NofollowStat> {
+        lstat_with_reparse_beneath(self.root_dir, relative)
+    }
+}
+
 fn lstat_with_reparse_beneath(root_dir: &fs::File, relative: &Path) -> io::Result<NofollowStat> {
     #[cfg(not(windows))]
     {
@@ -1477,61 +1530,146 @@ fn lstat_with_reparse_beneath(root_dir: &fs::File, relative: &Path) -> io::Resul
     }
     #[cfg(windows)]
     {
-        use std::{os::windows::fs::OpenOptionsExt, path::Component};
+        lstat_windows_with_reparse_beneath(root_dir, relative, None)
+    }
+}
 
-        use windows_sys::Win32::Storage::FileSystem::{
-            FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, SYNCHRONIZE,
-        };
+#[cfg(windows)]
+fn windows_lstat_parts(relative: &Path) -> io::Result<(Option<&Path>, &std::ffi::OsStr)> {
+    use std::path::Component;
 
-        if relative.is_absolute() || relative.as_os_str().is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "beneath path must be worktree-relative",
-            ));
-        }
-        for component in relative.components() {
-            match component {
-                Component::CurDir | Component::Normal(_) => {}
-                Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "beneath path must not contain '..' or a prefix",
-                    ));
-                }
+    if relative.is_absolute() || relative.as_os_str().is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "beneath path must be worktree-relative",
+        ));
+    }
+    for component in relative.components() {
+        match component {
+            Component::CurDir | Component::Normal(_) => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "beneath path must not contain '..' or a prefix",
+                ));
             }
         }
-        let parent = relative
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty() && *p != Path::new("."));
-        let name = relative.file_name().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "beneath lstat missing file name",
-            )
-        })?;
-        let dir = match parent {
-            Some(parent) => crate::utils::beneath::open_beneath(root_dir, parent)?,
-            None => root_dir.try_clone()?,
-        };
-        let root_path = windows_final_path_name(root_dir)?;
-        let dir_path = windows_final_path_name(&dir)?;
-        let file = fs::OpenOptions::new()
-            .access_mode(FILE_READ_ATTRIBUTES | SYNCHRONIZE)
-            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
-            .open(dir_path.join(name))?;
-        assert_windows_handle_beneath(&file, &root_path)?;
-        drop(dir);
-        let meta = file.metadata()?;
-        let is_reparse_point = is_symlink_or_reparse_metadata(&meta);
-        let raw = crate::utils::beneath::RawLstat::from_metadata(&meta)?;
-        let change_time = windows_file_change_time(&file).ok();
-        Ok(NofollowStat {
-            raw,
-            is_reparse_point,
-            change_time,
-        })
     }
+    let parent = relative
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty() && *p != Path::new("."));
+    let name = relative.file_name().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "beneath lstat missing file name",
+        )
+    })?;
+    Ok((parent, name))
+}
+
+#[cfg(windows)]
+fn windows_parent_cache_key(parent: &Path) -> PathBuf {
+    use std::path::Component;
+
+    // `relative` was validated to contain only CurDir/Normal components;
+    // rebuilding from Normal components canonicalizes `.` and separator
+    // spellings into one cache key.
+    let mut key = PathBuf::new();
+    for component in parent.components() {
+        if let Component::Normal(part) = component {
+            key.push(part);
+        }
+    }
+    key
+}
+
+#[cfg(windows)]
+fn open_windows_lstat_leaf(leaf_path: &Path, root_path: &Path) -> io::Result<fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, SYNCHRONIZE,
+    };
+
+    let file = fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES | SYNCHRONIZE)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+        .open(leaf_path)?;
+    assert_windows_handle_beneath(&file, root_path)?;
+    Ok(file)
+}
+
+#[cfg(windows)]
+fn windows_nofollow_stat_from_file(file: &fs::File) -> io::Result<NofollowStat> {
+    let meta = file.metadata()?;
+    let is_reparse_point = is_symlink_or_reparse_metadata(&meta);
+    let raw = crate::utils::beneath::RawLstat::from_metadata(&meta)?;
+    let change_time = windows_file_change_time(file).ok();
+    Ok(NofollowStat {
+        raw,
+        is_reparse_point,
+        change_time,
+    })
+}
+
+#[cfg(windows)]
+fn lstat_windows_with_reparse_beneath(
+    root_dir: &fs::File,
+    relative: &Path,
+    cache: Option<&mut LstatDirCache<'_>>,
+) -> io::Result<NofollowStat> {
+    let (parent, name) = windows_lstat_parts(relative)?;
+
+    if let Some(cache) = cache {
+        if cache.root_path.is_none() {
+            cache.root_path = Some(windows_final_path_name(cache.root_dir)?);
+        }
+        let leaf_path = match parent {
+            None => cache
+                .root_path
+                .as_deref()
+                .ok_or_else(|| io::Error::other("cached Windows root path is unavailable"))?
+                .join(name),
+            Some(parent) => {
+                let key = windows_parent_cache_key(parent);
+                if let Some((_, dir_path)) = cache.parents.get(&key) {
+                    dir_path.join(name)
+                } else {
+                    let dir = crate::utils::beneath::open_beneath(cache.root_dir, parent)?;
+                    let dir_path = windows_final_path_name(&dir)?;
+                    let leaf_path = dir_path.join(name);
+                    if cache.parents.len() >= cache.max_cached_parent_dirs {
+                        cache.parents.clear();
+                    }
+                    cache.parents.insert(key, (dir, dir_path));
+                    leaf_path
+                }
+            }
+        };
+        let root_path = cache
+            .root_path
+            .as_deref()
+            .ok_or_else(|| io::Error::other("cached Windows root path is unavailable"))?;
+        let file = open_windows_lstat_leaf(&leaf_path, root_path)?;
+        return windows_nofollow_stat_from_file(&file);
+    }
+
+    let root_path = windows_final_path_name(root_dir)?;
+    let mut dir = None;
+    let leaf_path = match parent {
+        None => root_path.join(name),
+        Some(parent) => {
+            let opened = crate::utils::beneath::open_beneath(root_dir, parent)?;
+            let dir_path = windows_final_path_name(&opened)?;
+            let leaf_path = dir_path.join(name);
+            dir = Some(opened);
+            leaf_path
+        }
+    };
+    let file = open_windows_lstat_leaf(&leaf_path, &root_path)?;
+    drop(dir);
+    windows_nofollow_stat_from_file(&file)
 }
 
 fn open_index_file_nofollow(index_path: &Path) -> Result<Option<fs::File>, IndexReadError> {
@@ -1926,19 +2064,23 @@ fn tree_from_working_copy(
             .unwrap_or(TreeItemMode::Blob);
         insert_tree_path(&mut root, name, mode, *oid)?;
     }
-    for (name, oid) in untracked {
-        let mode = untracked_modes
-            .get(name)
-            .copied()
-            .or_else(|| {
-                pinned_root
-                    .as_ref()
-                    .and_then(|dir| lstat_with_reparse_beneath(dir, Path::new(name)).ok())
-                    .map(|stat| tree_item_mode_from_stat(&stat))
-            })
-            .unwrap_or(TreeItemMode::Blob);
-        insert_tree_path(&mut root, name, mode, *oid)?;
+    {
+        let mut lstat_cache = pinned_root.as_ref().map(LstatDirCache::new);
+        for (name, oid) in untracked {
+            let mode = untracked_modes
+                .get(name)
+                .copied()
+                .or_else(|| {
+                    lstat_cache
+                        .as_mut()
+                        .and_then(|cache| cache.lstat(Path::new(name)).ok())
+                        .map(|stat| tree_item_mode_from_stat(&stat))
+                })
+                .unwrap_or(TreeItemMode::Blob);
+            insert_tree_path(&mut root, name, mode, *oid)?;
+        }
     }
+    drop(pinned_root);
     write_tree_node(storage, root)
 }
 
@@ -3706,6 +3848,111 @@ mod tests {
             .expect("capture Windows reparse points");
         assert_eq!(outcome.snapshot.completeness, Completeness::Full);
         assert!(!storage.exist(&secret_oid));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn lstat_dir_cache_matches_uncached_rejects_junction_and_releases_handles() {
+        let dir = tempfile::tempdir().expect("create lstat cache tempdir");
+        let root = dir
+            .path()
+            .canonicalize()
+            .expect("canonicalize lstat cache root");
+        let outside = tempfile::tempdir().expect("create junction target");
+
+        fs::write(root.join("root.txt"), b"root").expect("write root.txt");
+        fs::write(root.join("other.txt"), b"other").expect("write other.txt");
+        fs::create_dir_all(root.join("sub").join("deep")).expect("create nested dirs");
+        fs::write(root.join("sub").join("one.txt"), b"one").expect("write sub/one.txt");
+        fs::write(root.join("sub").join("two.txt"), b"two").expect("write sub/two.txt");
+        fs::write(root.join("sub").join("deep").join("three.txt"), b"three")
+            .expect("write sub/deep/three.txt");
+        create_dir_link_or_junction(&root.join("junction"), outside.path())
+            .expect("create junction in root");
+
+        let root_dir = crate::utils::beneath::open_root(&root).expect("open pinned root");
+        let mut cache = LstatDirCache::new(&root_dir);
+
+        for relative in [
+            "root.txt",
+            "other.txt",
+            "./sub/one.txt",
+            "sub/one.txt",
+            "sub/two.txt",
+            "sub/deep/three.txt",
+        ] {
+            let relative = Path::new(relative);
+            let cached = cache
+                .lstat(relative)
+                .unwrap_or_else(|error| panic!("cached lstat failed for {relative:?}: {error}"));
+            let uncached = lstat_with_reparse_beneath(&root_dir, relative)
+                .unwrap_or_else(|error| panic!("uncached lstat failed for {relative:?}: {error}"));
+            assert_eq!(
+                cached.raw, uncached.raw,
+                "metadata mismatch for {relative:?}"
+            );
+            assert_eq!(
+                cached.is_reparse_point, uncached.is_reparse_point,
+                "reparse flag mismatch for {relative:?}"
+            );
+            assert_eq!(
+                cached.change_time, uncached.change_time,
+                "change time mismatch for {relative:?}"
+            );
+        }
+        assert_eq!(
+            cache.parents.len(),
+            2,
+            "root files must not add parent entries and shared parents must be cached once"
+        );
+
+        let before_junction = cache.parents.len();
+        let junction_err = cache
+            .lstat(Path::new("junction/file.txt"))
+            .err()
+            .expect("lstat through a directory junction must fail closed");
+        assert!(
+            is_raced_or_symlink_rejection(&junction_err),
+            "expected no-follow rejection through junction, got: {junction_err:?}"
+        );
+        assert_eq!(cache.parents.len(), before_junction);
+        assert!(
+            !cache.parents.contains_key(Path::new("junction")),
+            "failed junction parent must not enter the cache"
+        );
+
+        {
+            let mut bounded = LstatDirCache::with_capacity(&root_dir, 2);
+            for index in 0..3usize {
+                let dir_name = format!("bounded-{index}");
+                let subdir = root.join(&dir_name);
+                fs::create_dir(&subdir).expect("create bounded subdir");
+                fs::write(subdir.join("file.txt"), b"bounded").expect("write bounded file");
+                let relative = PathBuf::from(&dir_name).join("file.txt");
+                bounded
+                    .lstat(&relative)
+                    .expect("bounded cache lstat must succeed");
+                let expected_len = if index < 2 { index + 1 } else { 1 };
+                assert_eq!(
+                    bounded.parents.len(),
+                    expected_len,
+                    "cache must clear and keep parent handles bounded"
+                );
+            }
+            assert!(bounded.parents.len() <= MAX_CACHED_PARENT_DIRS);
+        }
+
+        drop(cache);
+        drop(root_dir);
+        crate::utils::beneath::clear_cached_root();
+
+        fs::rename(
+            root.join("sub").join("deep"),
+            root.join("sub").join("deep-renamed"),
+        )
+        .expect("nested cached directory handle must be released before rename");
+        fs::rename(root.join("sub"), root.join("sub-renamed"))
+            .expect("cached parent directory handle must be released before rename");
     }
 
     #[tokio::test]
