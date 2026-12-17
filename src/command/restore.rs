@@ -948,7 +948,7 @@ async fn run_restore_patch(args: RestoreArgs) -> CliResult<()> {
             CliError::fatal(format!("failed to read patch-mode input: {source}"))
                 .with_stable_code(StableErrorCode::IoReadFailed)
         })?;
-        let _ = fs::remove_file(&edit_path);
+        let _ = crate::utils::atomic_write::remove_file_allow_readonly(&edit_path);
     }
 
     let mut pending = Vec::new();
@@ -1001,7 +1001,7 @@ async fn run_restore_patch(args: RestoreArgs) -> CliResult<()> {
             match &applied.bytes {
                 None => {
                     if abs.exists() {
-                        fs::remove_file(&abs)
+                        crate::utils::atomic_write::remove_file_allow_readonly(&abs)
                             .map_err(|_| CliError::from(RestoreError::WriteWorktree))?;
                     }
                 }
@@ -1568,8 +1568,33 @@ pub(crate) async fn restore_to_commit_with_options_and_progress(
     preserve_paths: &HashSet<PathBuf>,
     progress_mode: RestoreProgressMode,
 ) -> Result<RestoreOutput, RestoreError> {
+    restore_to_commit_inner(commit_id, force, preserve_paths, progress_mode, true).await
+}
+
+/// Switch/checkout materialization entry point. The caller has already
+/// validated the target branch and publishes HEAD only after materialization
+/// succeeds, so the AI-managed branch guard must be evaluated by the caller
+/// rather than against the still-old HEAD here.
+pub(crate) async fn restore_to_commit_for_switch_with_options_and_progress(
+    commit_id: ObjectHash,
+    force: bool,
+    preserve_paths: &HashSet<PathBuf>,
+    progress_mode: RestoreProgressMode,
+) -> Result<RestoreOutput, RestoreError> {
+    restore_to_commit_inner(commit_id, force, preserve_paths, progress_mode, false).await
+}
+
+async fn restore_to_commit_inner(
+    commit_id: ObjectHash,
+    force: bool,
+    preserve_paths: &HashSet<PathBuf>,
+    progress_mode: RestoreProgressMode,
+    enforce_ai_managed_guard: bool,
+) -> Result<RestoreOutput, RestoreError> {
     util::require_repo().map_err(|_| RestoreError::ReadWorktree)?;
-    reject_restore_on_ai_managed_current_branch().await?;
+    if enforce_ai_managed_guard {
+        reject_restore_on_ai_managed_current_branch().await?;
+    }
 
     let pathspecs = compile_restore_pathspecs(&[util::working_dir_string()]).await?;
     let source_str = commit_id.to_string();
@@ -3520,7 +3545,7 @@ async fn restore_conflict_merge(
                     "LIBRA_TEST_RESTORE_JOURNAL_UNLINK_FAIL failpoint",
                 ))
             } else {
-                fs::remove_file(&journal_file)
+                crate::utils::atomic_write::remove_file_allow_readonly(&journal_file)
             };
             if let Err(err) = unlink_result
                 && err.kind() != io::ErrorKind::NotFound
@@ -4210,7 +4235,8 @@ async fn restore_target_to_file_typed(
                 Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
                     return Ok(None);
                 }
-                Ok(_) => fs::remove_file(&path_abs).map_err(|_| RestoreError::WriteWorktree)?,
+                Ok(_) => crate::utils::atomic_write::remove_file_allow_readonly(&path_abs)
+                    .map_err(|_| RestoreError::WriteWorktree)?,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(_) => return Err(RestoreError::ReadWorktree),
             }
@@ -4794,7 +4820,8 @@ fn prepare_worktree_ancestors_for_write(
             match fs::symlink_metadata(&cursor) {
                 Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}
                 Ok(_) if force => {
-                    fs::remove_file(&cursor).map_err(|_| RestoreError::WriteWorktree)?;
+                    crate::utils::atomic_write::remove_file_allow_readonly(&cursor)
+                        .map_err(|_| RestoreError::WriteWorktree)?;
                     fs::create_dir(&cursor).map_err(|_| RestoreError::WriteWorktree)?;
                 }
                 Ok(_) => return Err(RestoreError::WriteWorktree),
@@ -4815,7 +4842,10 @@ fn prepare_worktree_ancestors_for_write(
 /// not exist or any leading component was missing, non-directory, or a
 /// symbolic link (matching Git's `check_leading_path` + `unlink_entry`).
 fn remove_worktree_path_nofollow(workdir: &Path, rel_path: &Path) -> Result<bool, RestoreError> {
+    #[cfg(unix)]
     let (parents, leaf) = parse_worktree_rel_components(rel_path)?;
+    #[cfg(not(unix))]
+    let _ = parse_worktree_rel_components(rel_path)?;
 
     #[cfg(unix)]
     {
@@ -4884,7 +4914,8 @@ fn remove_worktree_path_nofollow(workdir: &Path, rel_path: &Path) -> Result<bool
         if metadata.is_dir() && !metadata.file_type().is_symlink() {
             fs::remove_dir(&abs).map_err(|_| RestoreError::WriteWorktree)?;
         } else {
-            fs::remove_file(&abs).map_err(|_| RestoreError::WriteWorktree)?;
+            crate::utils::atomic_write::remove_file_allow_readonly(&abs)
+                .map_err(|_| RestoreError::WriteWorktree)?;
         }
         Ok(true)
     }
@@ -5047,7 +5078,8 @@ fn remove_dir_all_nofollow(workdir: &Path, rel_path: &Path) -> Result<(), Restor
             if meta.is_dir() && !meta.file_type().is_symlink() {
                 remove_dir_recursive_nofollow(&child)?;
             } else {
-                fs::remove_file(&child).map_err(|_| RestoreError::WriteWorktree)?;
+                crate::utils::atomic_write::remove_file_allow_readonly(&child)
+                    .map_err(|_| RestoreError::WriteWorktree)?;
             }
         }
         fs::remove_dir(dir).map_err(|_| RestoreError::WriteWorktree)

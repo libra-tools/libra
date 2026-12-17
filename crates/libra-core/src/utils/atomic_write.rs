@@ -127,6 +127,44 @@ where
     Ok(())
 }
 
+/// Remove `path`, tolerating a read-only regular file on Windows.
+///
+/// `remove_file` fails with access denied for files carrying
+/// `FILE_ATTRIBUTE_READONLY`. Only upon that error, clear the attribute on the
+/// exact path entry without following a reparse point and retry once. Other
+/// failures (including sharing violations while a file is locked) propagate so
+/// callers never mistake a live lock for removable content.
+#[cfg(windows)]
+pub fn remove_file_allow_readonly(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error)
+            if error.kind() == io::ErrorKind::PermissionDenied
+                || error.raw_os_error() == Some(5) =>
+        {
+            let metadata = match fs::symlink_metadata(path) {
+                Ok(metadata) => metadata,
+                Err(metadata_error) if metadata_error.kind() == io::ErrorKind::NotFound => {
+                    return Err(error);
+                }
+                Err(metadata_error) => return Err(metadata_error),
+            };
+            if metadata.is_dir() || !metadata.permissions().readonly() {
+                return Err(error);
+            }
+            crate::utils::windows_fs::clear_path_readonly(path)?;
+            fs::remove_file(path)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Remove `path`; POSIX unlink already ignores the DOS read-only attribute bit.
+#[cfg(not(windows))]
+pub fn remove_file_allow_readonly(path: &Path) -> io::Result<()> {
+    fs::remove_file(path)
+}
+
 /// Create `dir` and any missing ancestors, fsyncing each newly-created
 /// directory's parent (under `fsync`) so the directory entry itself is durable.
 ///
@@ -272,6 +310,22 @@ mod tests {
         let path = dir.path().join("ab").join("cd").join("ef01234");
         write_atomic(&path, b"loose object", true).unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"loose object");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn removes_read_only_regular_file() {
+        let dir = tempfile::tempdir().expect("create readonly test directory");
+        let path = dir.path().join("readonly.txt");
+        fs::write(&path, b"payload").expect("write readonly fixture");
+        let mut permissions = fs::metadata(&path)
+            .expect("stat readonly fixture")
+            .permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&path, permissions).expect("mark fixture read-only");
+
+        remove_file_allow_readonly(&path).expect("read-only regular file must be removable");
+        assert!(!path.exists());
     }
 
     #[test]

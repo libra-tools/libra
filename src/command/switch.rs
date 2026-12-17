@@ -13,7 +13,7 @@ use git_internal::{
 use serde::Serialize;
 
 use super::{
-    branch,
+    branch, checkout,
     restore::{self},
     status,
 };
@@ -3492,6 +3492,15 @@ fn collect_orphan_delete_targets(
 
 fn sync_file_if_enabled(path: &std::path::Path) -> std::io::Result<()> {
     if crate::utils::atomic_write::sync_data_enabled() {
+        // On Windows FlushFileBuffers requires GENERIC_WRITE; File::open only
+        // requests GENERIC_READ and fails with access denied. The caller syncs
+        // a freshly created temporary index, which is writable.
+        #[cfg(windows)]
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)?;
+        #[cfg(not(windows))]
         let file = std::fs::File::open(path)?;
         file.sync_data()?;
     }
@@ -5615,7 +5624,7 @@ async fn execute_orphan_clear_and_head_publish<F, Fut>(
     delete_targets: &[String],
     orig_index_bytes: Option<&[u8]>,
     mut clean_staging: Option<CleanOrphanRollbackStaging>,
-    mut recovery_record: Option<OrphanRecoveryRecord>,
+    #[allow(unused_mut)] mut recovery_record: Option<OrphanRecoveryRecord>,
     publish_head: F,
 ) -> Result<(), SwitchError>
 where
@@ -5758,8 +5767,6 @@ where
 
         #[cfg(not(unix))]
         let remove_outcome: OrphanRemoveOutcome = {
-            use std::fs;
-
             match check_no_symlink_ancestor(workdir, rel_path) {
                 Err(err) => Err(OrphanRemoveError {
                     message: err.to_string(),
@@ -5772,7 +5779,7 @@ where
                     {
                         staging.stage_remove(idx, rel_path, &abs)
                     } else {
-                        match fs::remove_file(&abs) {
+                        match crate::utils::atomic_write::remove_file_allow_readonly(&abs) {
                             Ok(()) => Ok(true),
                             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
                             Err(err) => Err(err),
@@ -6333,6 +6340,108 @@ fn detached_reflog_target(target_label: Option<&str>, commit_hash: ObjectHash) -
     raw.to_string()
 }
 
+async fn capture_switch_restore_snapshot(
+    target_commit: ObjectHash,
+    force: bool,
+    preserve_paths: &HashSet<PathBuf>,
+) -> Result<checkout::WorktreeRestoreSnapshot, SwitchError> {
+    checkout::WorktreeRestoreSnapshot::capture_and_preflight_with_options(
+        target_commit,
+        force,
+        preserve_paths,
+    )
+    .await
+    .map_err(|error| SwitchError::DelegatedCli(CliError::from(error)))
+}
+
+fn rollback_switch_restore(
+    snapshot: &mut checkout::WorktreeRestoreSnapshot,
+    primary: SwitchError,
+) -> SwitchError {
+    let conflicts = snapshot.rollback();
+    if conflicts.is_empty() {
+        return primary;
+    }
+    SwitchError::DelegatedCli(
+        CliError::fatal(format!(
+            "{primary}; failed to roll back switch worktree/index: {}",
+            conflicts.join("; ")
+        ))
+        .with_stable_code(StableErrorCode::IoWriteFailed),
+    )
+}
+
+async fn restore_worktree_for_switch(
+    commit_id: ObjectHash,
+    force: bool,
+    preserve_paths: &HashSet<PathBuf>,
+    output: &OutputConfig,
+) -> Result<(), SwitchError> {
+    let progress_mode = restore::RestoreProgressMode::from_output_and_flags(false, output);
+    restore::restore_to_commit_for_switch_with_options_and_progress(
+        commit_id,
+        force,
+        preserve_paths,
+        progress_mode,
+    )
+    .await
+    .map_err(|error| SwitchError::DelegatedCli(CliError::from(error)))?;
+    Ok(())
+}
+
+async fn ensure_branch_tip_unchanged(
+    branch_name: &str,
+    expected_commit: ObjectHash,
+) -> Result<(), SwitchError> {
+    match Branch::find_branch_result(branch_name, None)
+        .await
+        .map_err(map_branch_store_error)?
+    {
+        Some(branch) if branch.commit == expected_commit => Ok(()),
+        Some(branch) => Err(SwitchError::HeadUpdate(format!(
+            "branch '{branch_name}' moved from {} to {} while the working tree was being updated; retry the switch",
+            expected_commit, branch.commit
+        ))),
+        None => Err(SwitchError::BranchNotFound {
+            name: branch_name.to_string(),
+            similar: Vec::new(),
+        }),
+    }
+}
+
+async fn ensure_branch_available_for_switch(
+    branch_name: &str,
+    ignore_other_worktrees: bool,
+) -> Result<(), SwitchError> {
+    let other_scope = Head::branch_checked_out_anywhere_result(branch_name)
+        .await
+        .map_err(|error| {
+            SwitchError::HeadUpdate(format!(
+                "cannot verify whether branch '{branch_name}' is checked out: {error}"
+            ))
+        })?;
+    if let Some(other) = other_scope {
+        let hint = if ignore_other_worktrees {
+            concat!(
+                "Libra does not honor --ignore-other-worktrees (it never allows the same branch ",
+                "checked out in two worktrees): switch to a different branch, or use --detach to ",
+                "share its tip; if the recorded owner looks stale, inspect it with `libra ",
+                "worktree doctor` and settle the registry with `libra worktree repair --confirm`"
+            )
+        } else {
+            "switch to a different branch, or use --detach to share its tip"
+        };
+        return Err(SwitchError::WorktreeConflict(
+            CliError::fatal(format!(
+                "branch '{branch_name}' is already checked out at worktree '{other}'"
+            ))
+            .with_stable_code(StableErrorCode::ConflictOperationBlocked)
+            .with_hint(hint),
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) async fn checkout_to_commit_with_options(
     commit_hash: ObjectHash,
     output: &OutputConfig,
@@ -6361,15 +6470,20 @@ async fn move_to_commit_with_options(
 ) -> Result<ObjectHash, SwitchError> {
     let (old_oid, from_ref_name) = current_navigation_state_auto().await?;
 
-    // Case-collision preflight BEFORE any mutation — refusing after the
-    // HEAD update would strand HEAD on the target with an unrestored tree.
+    // Case-collision preflight BEFORE any mutation.
     guard_target_tree_case(&commit_hash)
         .await
         .map_err(SwitchError::CaseCollision)?;
-    // Restore runs after publishing HEAD, so reject directory transitions now.
     restore::preflight_worktree_restore_to_commit_with_options(&commit_hash, force, preserve_paths)
         .await
         .map_err(CliError::from)?;
+
+    let mut snapshot = capture_switch_restore_snapshot(commit_hash, force, preserve_paths).await?;
+    if let Err(error) =
+        restore_worktree_for_switch(commit_hash, force, preserve_paths, output).await
+    {
+        return Err(rollback_switch_restore(&mut snapshot, error));
+    }
 
     let action = navigation_reflog_action(
         navigation_command,
@@ -6381,11 +6495,12 @@ async fn move_to_commit_with_options(
         new_oid: commit_hash.to_string(),
         action,
     };
-
-    update_head_with_reflog_auto(Head::Detached(commit_hash), context).await?;
-
-    // Only restore the working directory *after* HEAD has been successfully updated.
-    restore_to_commit_with_options(commit_hash, force, preserve_paths, output).await?;
+    // Publish HEAD only after the worktree and index are complete. A failed
+    // materialization therefore never exposes a moved HEAD, and a failed HEAD
+    // publication rolls the materialized tree/index back from the snapshot.
+    if let Err(error) = update_head_with_reflog_auto(Head::Detached(commit_hash), context).await {
+        return Err(rollback_switch_restore(&mut snapshot, error));
+    }
     Ok(commit_hash)
 }
 
@@ -6535,6 +6650,9 @@ async fn move_to_resolved_branch_with_options(
         commit: target_commit_id,
     } = target_branch;
     let (old_oid, from_ref_name) = current_navigation_state_auto().await?;
+    if is_internal_switch_target(&branch_name) {
+        return Err(SwitchError::InternalBranchBlocked(branch_name));
+    }
 
     if !force && from_ref_name == branch_name {
         // No-op: already on the target branch. The "Already on" message is
@@ -6557,53 +6675,28 @@ async fn move_to_resolved_branch_with_options(
         )
         .await
         .map_err(CliError::from)?;
-        restore_to_commit_with_options(target_commit_id, true, preserve_paths, output).await?;
+        let mut snapshot =
+            capture_switch_restore_snapshot(target_commit_id, true, preserve_paths).await?;
+        if let Err(error) =
+            restore_worktree_for_switch(target_commit_id, true, preserve_paths, output).await
+        {
+            return Err(rollback_switch_restore(&mut snapshot, error));
+        }
         return Ok(target_commit_id);
     }
 
     // Part C W0 (§C.11): branches are SHARED across worktrees, so refuse
-    // switching to a branch already checked out in another worktree (both would
-    // move the same pointer). Unlike Git, `--ignore-other-worktrees` does NOT
-    // bypass this in a multi-worktree repo (intentionally-different): Libra
-    // never allows the same branch checked out twice. Detach instead to share
-    // the tip read-only. Single-worktree repos never hit this (no collision).
-    // W3-s2 (§C.7): the check and the HEAD publication below hold the
-    // repository-wide branch-attach lock, closing the race with a
-    // concurrent `worktree add <path> <branch>` (which holds it across ITS
-    // final check + seed).
-    let _attach_lock = crate::utils::util::acquire_branch_attach_lock().map_err(|error| {
-        SwitchError::HeadUpdate(format!("cannot acquire the branch-attach lock: {error}"))
-    })?;
-    // Fail-closed probe (W3-s2): a query failure refuses the switch — it
-    // must never read as "the branch is free". Covers every scope; the
-    // current scope cannot appear here (the already-on case returned
-    // earlier).
-    let other_scope = Head::branch_checked_out_anywhere_result(&branch_name)
-        .await
-        .map_err(|error| {
-            SwitchError::HeadUpdate(format!(
-                "cannot verify whether branch '{branch_name}' is checked out: {error}"
-            ))
+    // switching to a branch already checked out in another worktree. Hold the
+    // repository-wide branch-attach lock for the preflight check; it is
+    // reacquired around the final HEAD publication below so the potentially
+    // slow worktree materialization does not block other worktree operations.
+    {
+        let _attach_lock = crate::utils::util::acquire_branch_attach_lock().map_err(|error| {
+            SwitchError::HeadUpdate(format!("cannot acquire the branch-attach lock: {error}"))
         })?;
-    if let Some(other) = other_scope {
-        let hint = if ignore_other_worktrees {
-            "Libra does not honor --ignore-other-worktrees (it never allows the same branch \
-             checked out in two worktrees): switch to a different branch, or use --detach to \
-             share its tip; if the recorded owner looks stale, inspect it with `libra \
-             worktree doctor` and settle the registry with `libra worktree repair --confirm`"
-        } else {
-            "switch to a different branch, or use --detach to share its tip"
-        };
-        return Err(SwitchError::WorktreeConflict(
-            CliError::fatal(format!(
-                "branch '{branch_name}' is already checked out at worktree '{other}'"
-            ))
-            .with_stable_code(StableErrorCode::ConflictOperationBlocked)
-            .with_hint(hint),
-        ));
+        ensure_branch_available_for_switch(&branch_name, ignore_other_worktrees).await?;
     }
 
-    let action = navigation_reflog_action(navigation_command, from_ref_name, branch_name.clone());
     // Case-collision preflight BEFORE any mutation (see the detached flow).
     guard_target_tree_case(&target_commit_id)
         .await
@@ -6615,6 +6708,37 @@ async fn move_to_resolved_branch_with_options(
     )
     .await
     .map_err(CliError::from)?;
+
+    let mut snapshot =
+        capture_switch_restore_snapshot(target_commit_id, force, preserve_paths).await?;
+    if let Err(error) =
+        restore_worktree_for_switch(target_commit_id, force, preserve_paths, output).await
+    {
+        return Err(rollback_switch_restore(&mut snapshot, error));
+    }
+
+    // Re-acquire the attach lock only for the final ownership recheck and HEAD
+    // publication. If another worktree claimed the branch while materializing,
+    // roll the worktree/index back instead of publishing a conflicting HEAD.
+    let _attach_lock = match crate::utils::util::acquire_branch_attach_lock() {
+        Ok(lock) => lock,
+        Err(error) => {
+            return Err(rollback_switch_restore(
+                &mut snapshot,
+                SwitchError::HeadUpdate(format!("cannot acquire the branch-attach lock: {error}")),
+            ));
+        }
+    };
+    if let Err(error) =
+        ensure_branch_available_for_switch(&branch_name, ignore_other_worktrees).await
+    {
+        return Err(rollback_switch_restore(&mut snapshot, error));
+    }
+    if let Err(error) = ensure_branch_tip_unchanged(&branch_name, target_commit_id).await {
+        return Err(rollback_switch_restore(&mut snapshot, error));
+    }
+
+    let action = navigation_reflog_action(navigation_command, from_ref_name, branch_name.clone());
     let context = ReflogContext {
         old_oid,
         new_oid: target_commit_id.to_string(),
@@ -6622,10 +6746,12 @@ async fn move_to_resolved_branch_with_options(
     };
 
     // `log_for_branch` is `false`. This is the key insight for `switch`/`checkout`.
-    update_head_with_reflog_auto(Head::Branch(branch_name.clone()), context).await?;
+    if let Err(error) =
+        update_head_with_reflog_auto(Head::Branch(branch_name.clone()), context).await
+    {
+        return Err(rollback_switch_restore(&mut snapshot, error));
+    }
     drop(_attach_lock);
-
-    restore_to_commit_with_options(target_commit_id, force, preserve_paths, output).await?;
     Ok(target_commit_id)
 }
 

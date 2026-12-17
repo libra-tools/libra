@@ -216,7 +216,7 @@ pub(crate) fn clear_ancestor_files(workdir: &Path, relative: &Path) -> Result<()
         let full = workdir.join(ancestor);
         match fs::symlink_metadata(&full) {
             Ok(meta) if !meta.is_dir() && !meta.file_type().is_symlink() => {
-                fs::remove_file(&full).map_err(|error| {
+                crate::utils::atomic_write::remove_file_allow_readonly(&full).map_err(|error| {
                     format!(
                         "failed to replace the file {} with a directory: {error}",
                         ancestor.display()
@@ -234,7 +234,7 @@ pub(crate) fn clear_write_target(full: &Path) -> Result<(), String> {
         return Ok(());
     };
     if meta.file_type().is_symlink() {
-        return fs::remove_file(full).map_err(|error| {
+        return crate::utils::atomic_write::remove_file_allow_readonly(full).map_err(|error| {
             format!(
                 "failed to replace symbolic link {}: {error}",
                 full.display()
@@ -254,7 +254,8 @@ pub(crate) fn clear_write_target(full: &Path) -> Result<(), String> {
     // its inode changes and a hard-linked alias elsewhere keeps the old
     // content and mode), so writing through the old inode would corrupt such
     // an alias and keep stale permissions.
-    fs::remove_file(full).map_err(|error| format!("failed to replace {}: {error}", full.display()))
+    crate::utils::atomic_write::remove_file_allow_readonly(full)
+        .map_err(|error| format!("failed to replace {}: {error}", full.display()))
 }
 
 pub(crate) fn refuse_symlink_components(workdir: &Path, relative: &Path) -> Result<(), String> {
@@ -467,9 +468,9 @@ pub(crate) fn reset_workdir_tracked_only(
                     PullMergeError::WorkdirReset(format!("failed to remove directory: {error}"))
                 })?;
             } else {
-                fs::remove_file(&full_path).map_err(|error| {
-                    PullMergeError::WorkdirReset(format!("failed to remove file: {error}"))
-                })?;
+                crate::utils::atomic_write::remove_file_allow_readonly(&full_path).map_err(
+                    |error| PullMergeError::WorkdirReset(format!("failed to remove file: {error}")),
+                )?;
             }
             prune_empty_parents(&workdir, path_buf);
         }

@@ -816,7 +816,7 @@ fn remove_clean_candidate_non_unix(
         return Ok(true);
     }
 
-    match fs::remove_file(&leaf_path) {
+    match crate::utils::atomic_write::remove_file_allow_readonly(&leaf_path) {
         Ok(()) => Ok(true),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(err) => Err(CleanError::RemoveFile {
@@ -828,7 +828,7 @@ fn remove_clean_candidate_non_unix(
 
 #[cfg(not(unix))]
 fn remove_symlink_non_unix(path: &Path, display_path: &Path) -> Result<(), CleanError> {
-    match fs::remove_file(path) {
+    match crate::utils::atomic_write::remove_file_allow_readonly(path) {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(file_err) => match fs::remove_dir(path) {
@@ -875,7 +875,7 @@ fn remove_dir_all_nofollow_non_unix(dir: &Path) -> Result<(), CleanError> {
         } else if meta.is_dir() {
             remove_dir_all_nofollow_non_unix(&child_path)?;
         } else {
-            match fs::remove_file(&child_path) {
+            match crate::utils::atomic_write::remove_file_allow_readonly(&child_path) {
                 Ok(()) => {}
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
                 Err(err) => {

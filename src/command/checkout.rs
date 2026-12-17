@@ -348,7 +348,7 @@ struct CheckoutTrackingOutput {
 }
 
 #[derive(Debug, thiserror::Error)]
-enum CheckoutError {
+pub(crate) enum CheckoutError {
     #[error("checking out '{0}' branch is not allowed")]
     CheckingOutBranchBlocked(String),
 
@@ -2874,7 +2874,7 @@ fn remove_checkout_patch_file_nofollow(workdir: &std::path::Path, rel_path: &str
     #[cfg(windows)]
     {
         use std::{
-            fs::{self, OpenOptions},
+            fs::OpenOptions,
             io,
             os::windows::fs::{MetadataExt, OpenOptionsExt},
         };
@@ -2907,7 +2907,7 @@ fn remove_checkout_patch_file_nofollow(workdir: &std::path::Path, rel_path: &str
             );
         }
         drop(handle);
-        match fs::remove_file(&abs) {
+        match crate::utils::atomic_write::remove_file_allow_readonly(&abs) {
             Ok(()) => Ok(()),
             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(_) => Err(CliError::fatal(format!("failed to remove '{rel_path}'"))
@@ -4065,6 +4065,7 @@ fn create_private_tmp_dir(
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         let dir = base_tmp.join(format!("{prefix}-{pid}-{seq}-{nanos}"));
+        #[allow(unused_mut)]
         let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
         {
@@ -5074,6 +5075,8 @@ enum WorktreeBackupEntry {
         backup_file: std::path::PathBuf,
         #[cfg(unix)]
         mode: u32,
+        #[cfg(not(unix))]
+        readonly: bool,
         modified: Option<std::time::SystemTime>,
     },
     Symlink {
@@ -5089,7 +5092,7 @@ enum WorktreeBackupEntry {
     },
 }
 
-struct WorktreeRestoreSnapshot {
+pub(crate) struct WorktreeRestoreSnapshot {
     #[cfg_attr(unix, allow(dead_code))]
     workdir: std::path::PathBuf,
     #[cfg(unix)]
@@ -5247,7 +5250,7 @@ where
 }
 
 impl WorktreeRestoreSnapshot {
-    async fn capture_and_preflight_with_options(
+    pub(crate) async fn capture_and_preflight_with_options(
         target_commit: ObjectHash,
         force: bool,
         preserve_paths: &HashSet<PathBuf>,
@@ -5363,6 +5366,12 @@ impl WorktreeRestoreSnapshot {
             }
         }
 
+        let sparse_rules = crate::internal::sparse_checkout::load_active_rules()
+            .await
+            .map_err(|_| {
+                CheckoutError::DelegatedCli(CliError::from(restore::RestoreError::ReadWorktree))
+            })?;
+
         // Phase (a): pre-verify every target blob that will be materialized or
         // indexed, and check LFS client readiness for any uncached LFS pointer,
         // BEFORE mutating a single file in the working tree.
@@ -5375,6 +5384,14 @@ impl WorktreeRestoreSnapshot {
                 continue;
             };
             if matches!(target_mode, TreeItemMode::Commit) {
+                continue;
+            }
+            // Out-of-cone sparse-checkout entries are written to the index
+            // with `skip_worktree` without materializing or lazy-fetching
+            // their blobs (CFP-17 AC1).
+            if sparse_rules.as_ref().is_some_and(|rules| {
+                !rules.matches_path(&crate::utils::util::path_to_string(rel_path))
+            }) {
                 continue;
             }
             #[cfg(unix)]
@@ -5752,6 +5769,7 @@ impl WorktreeRestoreSnapshot {
                             snapshot.entries.push(WorktreeBackupEntry::File {
                                 rel_path: rel_path.clone(),
                                 backup_file,
+                                readonly: meta.permissions().readonly(),
                                 modified,
                             });
                         } else {
@@ -5774,7 +5792,7 @@ impl WorktreeRestoreSnapshot {
     }
 
     #[inline(never)]
-    fn rollback(&mut self) -> Vec<String> {
+    pub(crate) fn rollback(&mut self) -> Vec<String> {
         use std::{fs, io};
 
         let mut conflicts = Vec::new();
@@ -5833,7 +5851,7 @@ impl WorktreeRestoreSnapshot {
                         let remove_res = if meta.is_dir() && !meta.file_type().is_symlink() {
                             fs::remove_dir(&abs)
                         } else {
-                            fs::remove_file(&abs)
+                            crate::utils::atomic_write::remove_file_allow_readonly(&abs)
                         };
                         if let Err(err) = remove_res
                             && err.kind() != io::ErrorKind::NotFound
@@ -5903,7 +5921,8 @@ impl WorktreeRestoreSnapshot {
                     }
                     if let Ok(meta) = fs::symlink_metadata(&abs)
                         && !(meta.is_dir() && !meta.file_type().is_symlink())
-                        && let Err(err) = fs::remove_file(&abs)
+                        && let Err(err) =
+                            crate::utils::atomic_write::remove_file_allow_readonly(&abs)
                     {
                         conflicts.push(format!(
                             "failed to clear '{}' before restoring directory during worktree rollback: {err}",
@@ -5932,6 +5951,8 @@ impl WorktreeRestoreSnapshot {
                     backup_file,
                     #[cfg(unix)]
                     mode,
+                    #[cfg(not(unix))]
+                    readonly,
                     modified,
                 } => {
                     #[cfg(unix)]
@@ -5991,7 +6012,7 @@ impl WorktreeRestoreSnapshot {
                             let clear_res = if meta.is_dir() && !meta.file_type().is_symlink() {
                                 fs::remove_dir(&abs)
                             } else {
-                                fs::remove_file(&abs)
+                                crate::utils::atomic_write::remove_file_allow_readonly(&abs)
                             };
                             if let Err(err) = clear_res
                                 && err.kind() != io::ErrorKind::NotFound
@@ -6021,6 +6042,22 @@ impl WorktreeRestoreSnapshot {
                             && let Ok(file) = fs::OpenOptions::new().write(true).open(&abs)
                         {
                             let _ = file.set_modified(*mtime);
+                        }
+                        match fs::metadata(&abs) {
+                            Ok(metadata) => {
+                                let mut permissions = metadata.permissions();
+                                permissions.set_readonly(*readonly);
+                                if let Err(err) = fs::set_permissions(&abs, permissions) {
+                                    conflicts.push(format!(
+                                        "failed to restore permissions for '{}' during worktree rollback: {err}",
+                                        rel_path.display()
+                                    ));
+                                }
+                            }
+                            Err(err) => conflicts.push(format!(
+                                "failed to inspect restored file '{}' during worktree rollback: {err}",
+                                rel_path.display()
+                            )),
                         }
                     }
                 }
@@ -6076,7 +6113,7 @@ impl WorktreeRestoreSnapshot {
                             let clear_res = if meta.is_dir() && !meta.file_type().is_symlink() {
                                 fs::remove_dir(&abs)
                             } else {
-                                fs::remove_file(&abs)
+                                crate::utils::atomic_write::remove_file_allow_readonly(&abs)
                             };
                             if let Err(err) = clear_res
                                 && err.kind() != io::ErrorKind::NotFound
@@ -6124,11 +6161,13 @@ impl WorktreeRestoreSnapshot {
                     bytes,
                     crate::utils::atomic_write::sync_data_enabled(),
                 ),
-                None => match fs::remove_file(&self.index_path) {
-                    Ok(()) => Ok(()),
-                    Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
-                    Err(err) => Err(err),
-                },
+                None => {
+                    match crate::utils::atomic_write::remove_file_allow_readonly(&self.index_path) {
+                        Ok(()) => Ok(()),
+                        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+                        Err(err) => Err(err),
+                    }
+                }
             };
             if let Err(err) = idx_res {
                 conflicts.push(format!(
