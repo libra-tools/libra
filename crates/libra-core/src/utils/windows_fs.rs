@@ -135,6 +135,32 @@ pub fn set_dir_hidden(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Rename `src` to `dst`, replacing an existing destination and waiting for the
+/// move metadata to reach stable storage.
+///
+/// This deliberately omits `MOVEFILE_COPY_ALLOWED`: cross-volume moves must
+/// fail instead of becoming a copy that could exhaust the destination volume.
+pub fn rename_write_through(src: &Path, dst: &Path) -> io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    };
+
+    let src = wide(src.as_os_str())?;
+    let dst = wide(dst.as_os_str())?;
+    // SAFETY: both paths are NUL-terminated and live for the synchronous call.
+    let renamed = unsafe {
+        MoveFileExW(
+            src.as_ptr(),
+            dst.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if renamed == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 pub fn information(file: &File) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
     // SAFETY: the output is initialized by the successful call, and the handle is live.
     unsafe {

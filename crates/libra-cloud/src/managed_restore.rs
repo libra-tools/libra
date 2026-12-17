@@ -7457,7 +7457,35 @@ fn sync_dir(dir: &Path) -> ManagedResult<()> {
         })?;
         Ok(())
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+
+        // Match Unix `O_NOFOLLOW | O_DIRECTORY`: the directory must already
+        // exist and neither the final component nor its metadata may be a
+        // symlink/junction (reparse point).
+        let metadata = fs::symlink_metadata(dir).map_err(|error| {
+            ManagedCloudError::Generic(format!(
+                "stat directory '{}' for sync: {error}",
+                dir.display()
+            ))
+        })?;
+        if !metadata.is_dir() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(ManagedCloudError::Generic(format!(
+                "sync path '{}' is not an existing ordinary directory",
+                dir.display()
+            )));
+        }
+        // Windows does not expose FlushFileBuffers on a directory handle
+        // without GENERIC_WRITE (and directory handles are opened read-only for
+        // metadata enumeration). Durability is provided instead by the
+        // write-through `MoveFileExW` used by `rename_durable` below; removal
+        // paths rely on those write-through renames for their ordering.
+        Ok(())
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         Err(ManagedCloudError::SourceUnsupported(format!(
             "durable directory sync required for atomic quarantine activation is unsupported on this platform for '{}'",
@@ -7466,8 +7494,10 @@ fn sync_dir(dir: &Path) -> ManagedResult<()> {
     }
 }
 
-/// Move `src` to `dst` using pure zero-block `fs::rename` ONLY (NO cross-device copy fallback;
-/// 100% ENOSPC-safe), then fsync BOTH `dst.parent()` AND `src.parent()`.
+/// Move `src` to `dst` using a pure zero-block rename only (Unix `fs::rename`;
+/// Windows `MoveFileExW` with `MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH`
+/// and no `MOVEFILE_COPY_ALLOWED`; cross-device moves fail instead of copying, so
+/// this is ENOSPC-safe), then sync BOTH `dst.parent()` AND `src.parent()`.
 fn rename_durable(src: &Path, dst: &Path) -> ManagedResult<()> {
     let src_parent = src.parent().ok_or_else(|| {
         ManagedCloudError::Generic(format!("source '{}' has no parent dir", src.display()))
@@ -7475,7 +7505,11 @@ fn rename_durable(src: &Path, dst: &Path) -> ManagedResult<()> {
     let dst_parent = dst.parent().ok_or_else(|| {
         ManagedCloudError::Generic(format!("destination '{}' has no parent dir", dst.display()))
     })?;
-    fs::rename(src, dst).map_err(|err| {
+    #[cfg(windows)]
+    let rename_result = libra_core::utils::windows_fs::rename_write_through(src, dst);
+    #[cfg(not(windows))]
+    let rename_result = fs::rename(src, dst);
+    rename_result.map_err(|err| {
         ManagedCloudError::Generic(format!(
             "rename '{}' to '{}': {err}",
             src.display(),
@@ -7565,7 +7599,7 @@ fn write_journal_manifest_atomic(
         }
         return Err(err);
     }
-    if let Err(err) = fs::rename(&tmp_path, &manifest_path) {
+    if let Err(err) = rename_durable(&tmp_path, &manifest_path) {
         let mut msg = format!(
             "atomically commit activation journal manifest '{}': {err}",
             manifest_path.display()
@@ -10186,5 +10220,59 @@ mod tests {
             LEASE_RELEASE_MAX_ATTEMPTS + 1,
             "expected inline retries plus Drop final cleanup attempt"
         );
+    }
+
+    #[test]
+    fn sync_dir_requires_existing_ordinary_directory() {
+        let dir = tempfile::tempdir().expect("create sync fixture");
+        sync_dir(dir.path()).expect("existing directory must sync");
+
+        let file = dir.path().join("not-a-directory");
+        fs::write(&file, b"file").expect("write regular file");
+        assert!(
+            matches!(sync_dir(&file), Err(ManagedCloudError::Generic(_))),
+            "regular file must be rejected by sync_dir"
+        );
+        assert!(
+            matches!(
+                sync_dir(&dir.path().join("missing")),
+                Err(ManagedCloudError::Generic(_))
+            ),
+            "missing path must be rejected by sync_dir"
+        );
+
+        #[cfg(windows)]
+        {
+            let target = tempfile::tempdir().expect("junction target");
+            let junction = dir.path().join("junction");
+            let status = std::process::Command::new("cmd.exe")
+                .args(["/C", "mklink", "/J"])
+                .arg(&junction)
+                .arg(target.path())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .expect("spawn mklink /J");
+            assert!(status.success(), "create directory junction fixture");
+            assert!(
+                matches!(sync_dir(&junction), Err(ManagedCloudError::Generic(_))),
+                "reparse-point directory must be rejected by sync_dir"
+            );
+            fs::remove_dir(&junction).expect("remove junction");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rename_durable_replaces_existing_file_with_write_through_move() {
+        let dir = tempfile::tempdir().expect("create rename fixture");
+        let src = dir.path().join("source.tmp");
+        let dst = dir.path().join("destination.txt");
+        fs::write(&src, b"replacement").expect("write source");
+        fs::write(&dst, b"original").expect("write destination");
+
+        rename_durable(&src, &dst).expect("write-through rename must replace destination");
+        assert!(!src.exists(), "source must be moved");
+        assert_eq!(fs::read(&dst).expect("read destination"), b"replacement");
     }
 }
