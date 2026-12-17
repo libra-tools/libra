@@ -6862,6 +6862,10 @@ mod create_guard_tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
+            // Keep an open descriptor on the original inode across rollback so the
+            // filesystem cannot immediately recycle the freed inode number for the
+            // replacement file below.
+            let _pin_original_inode = fs::File::open(&tmp).expect("pin original inode");
             let meta = fs::symlink_metadata(&tmp).expect("stat tmp");
             let inode = (meta.dev() as libc::dev_t, meta.ino() as libc::ino_t);
             {
