@@ -60,6 +60,9 @@ cargo build
 # Run the full local suite and fail if the checkout's SQLite schema changes.
 python3 tests/check_repository_schema.py -- cargo test --all
 
+# Pre-PR affected-test runner (auto-detects libra/git diff, maps tests/INDEX.md + static guards via cargo nextest)
+python3 -B tests/run_affected_tests.py
+
 # Local accelerated full suite. Every `cargo blaze` test command, focused or
 # full, must export both variables. ra-jit starts the test binary itself after
 # `cargo test --no-run` and does not apply `.cargo/config.toml` `[env]`.

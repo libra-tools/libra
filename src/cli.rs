@@ -5645,8 +5645,7 @@ fn command_uses_ambient_repository(command: &Commands) -> bool {
     }
     !matches!(
         command,
-        Commands::Init(_)
-            | Commands::Clone(_)
+        Commands::Clone(_)
             | Commands::UploadPack(_)
             | Commands::Completions(_)
             | Commands::Logfile(_)

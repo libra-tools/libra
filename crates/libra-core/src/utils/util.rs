@@ -1271,10 +1271,13 @@ pub fn check_protected_repository_path(path: &Path) -> io::Result<()> {
                 })
         });
         let same_sqlite_file = !inside_storage
-            && [storage.join(DATABASE), storage.join("private/capture.db")]
-                .into_iter()
-                .filter_map(|db| db.canonicalize().ok())
-                .any(|db| crate::utils::path_case::same_file_entry(&resolved, &db));
+            && [
+                storage.join(DATABASE),
+                storage.join("private").join("capture.db"),
+            ]
+            .into_iter()
+            .filter_map(|db| db.canonicalize().ok())
+            .any(|db| crate::utils::path_case::same_file_entry(&resolved, &db));
         if inside_storage || same_sqlite_file {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
