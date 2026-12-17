@@ -2451,14 +2451,10 @@ fn sandbox_config_path(cwd: &Path) -> Result<PathBuf, String> {
 
 fn resolve_deny_read_path(cwd: &Path, path: PathBuf) -> PathBuf {
     let path_text = path.to_string_lossy();
-    if path_text == "~" {
-        if let Some(home) = dirs::home_dir() {
-            return home;
-        }
-    } else if let Some(rest) = path_text.strip_prefix("~/")
-        && let Some(home) = dirs::home_dir()
+    if (path_text == "~" || path_text.starts_with("~/") || path_text.starts_with("~\\"))
+        && let Some(home) = crate::utils::util::home_dir()
     {
-        return home.join(rest);
+        return crate::utils::util::expand_tilde_with_home(&path_text, Some(&home));
     }
 
     if path.is_absolute() {
@@ -2635,7 +2631,8 @@ fn resolve_seccomp_policy_path() -> Option<PathBuf> {
         return resolve_seccomp_policy_env();
     }
 
-    let default_path = dirs::home_dir().map(|home| home.join(DEFAULT_SECCOMP_POLICY_PATH))?;
+    let default_path =
+        crate::utils::util::home_dir().map(|home| home.join(DEFAULT_SECCOMP_POLICY_PATH))?;
 
     #[cfg(target_os = "linux")]
     {
@@ -3277,9 +3274,8 @@ mod tests {
     #[serial_test::serial]
     fn seccomp_policy_path_falls_back_to_default_and_obeys_explicit_disable() {
         let temp = tempfile::tempdir().expect("tempdir for default seccomp path test");
-        // `dirs::home_dir()` honors HOME on Unix; Windows resolves FOLDERID_Profile
-        // independently, so only the env-override half runs there.
-        #[cfg(unix)]
+        // `util::home_dir()` honors HOME on every platform, keeping this test
+        // isolated from the real user profile.
         let _home = ScopedEnvVar::set("HOME", temp.path());
         let policy_path = temp.path().join(".libra").join("seccomp.bpf");
         let _ = std::fs::create_dir_all(policy_path.parent().expect("policy parent dir exists"));
@@ -3308,7 +3304,6 @@ mod tests {
             key: SANDBOX_SECCOMP_POLICY_ENV,
             value: prior,
         };
-        #[cfg(unix)]
         assert_eq!(
             resolve_seccomp_policy_path().as_deref(),
             Some(policy_path.as_path()),

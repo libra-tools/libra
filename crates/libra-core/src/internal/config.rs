@@ -5975,21 +5975,8 @@ fn expand_tilde_path(raw: &str) -> PathBuf {
         .filter(|v| !v.is_empty())
         .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
         .map(PathBuf::from)
-        .or_else(dirs::home_dir);
-    let Some(home) = home else {
-        return PathBuf::from(raw);
-    };
-    if raw == "~" {
-        return home;
-    }
-    if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
-        return if rest.is_empty() {
-            home
-        } else {
-            home.join(rest)
-        };
-    }
-    PathBuf::from(raw)
+        .or_else(crate::utils::util::home_dir);
+    crate::utils::util::expand_tilde_with_home(raw, home.as_deref())
 }
 
 fn normalize_slashes(path: &Path) -> String {

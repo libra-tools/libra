@@ -55,7 +55,7 @@ pub const TRUSTED_DIRS_KEY: &str = "agent.external_agents.trusted_dirs";
 pub const ENV_ALLOWLIST_EXTRA_KEY: &str = "agent.external_agents.env_allowlist_extra";
 
 /// A0-08: the default trusted directory when the operator has registered none.
-/// `~` is expanded against `$HOME` at read time.
+/// `~` is expanded against the shared home directory at read time.
 pub const DEFAULT_TRUSTED_DIRS: &[&str] = &["~/.libra/agents"];
 
 /// One recorded trust decision for an external binary.
@@ -232,31 +232,6 @@ pub fn ensure_dir_not_world_writable(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Expand a single leading `~` against `$HOME` (best-effort; returns the path
-/// unchanged when there is no HOME or no leading `~`).
-fn expand_tilde(raw: &str) -> PathBuf {
-    #[cfg(windows)]
-    if let Some(home) = dirs::home_dir() {
-        if raw == "~" {
-            return home;
-        }
-        if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
-            return home.join(rest);
-        }
-    }
-    if let Some(rest) = raw.strip_prefix("~/")
-        && let Some(home) = std::env::var_os("HOME")
-    {
-        return Path::new(&home).join(rest);
-    }
-    if raw == "~"
-        && let Some(home) = std::env::var_os("HOME")
-    {
-        return PathBuf::from(home);
-    }
-    PathBuf::from(raw)
-}
-
 /// A0-08: the operator-configured trusted directory allowlist, tilde-expanded.
 /// Absent config yields [`DEFAULT_TRUSTED_DIRS`]; a corrupt value fails closed
 /// to the default rather than trusting everything.
@@ -273,7 +248,9 @@ fn decode_trusted_dirs(value: Option<String>) -> Vec<PathBuf> {
             .unwrap_or_else(|_| DEFAULT_TRUSTED_DIRS.iter().map(|s| s.to_string()).collect()),
         None => DEFAULT_TRUSTED_DIRS.iter().map(|s| s.to_string()).collect(),
     };
-    raw.iter().map(|s| expand_tilde(s)).collect()
+    raw.iter()
+        .map(|s| crate::utils::util::expand_tilde(s))
+        .collect()
 }
 
 /// Read on the caller's connection, including inside a writer transaction.
@@ -314,7 +291,10 @@ pub async fn add_trusted_dir_with_store(
         None => DEFAULT_TRUSTED_DIRS.iter().map(|s| s.to_string()).collect(),
     };
     let canonical_str = canonical.to_string_lossy().to_string();
-    if !raw.iter().any(|d| expand_tilde(d) == canonical) {
+    if !raw
+        .iter()
+        .any(|d| crate::utils::util::expand_tilde(d) == canonical)
+    {
         raw.push(canonical_str);
         let value = serde_json::to_string(&raw).context("serialize trusted_dirs")?;
         ConfigKv::set_with_store(store, TRUSTED_DIRS_KEY, &value, false)
@@ -344,7 +324,10 @@ pub async fn add_trusted_dir(path: &Path) -> Result<PathBuf> {
         None => DEFAULT_TRUSTED_DIRS.iter().map(|s| s.to_string()).collect(),
     };
     let canonical_str = canonical.to_string_lossy().to_string();
-    if !raw.iter().any(|d| expand_tilde(d) == canonical) {
+    if !raw
+        .iter()
+        .any(|d| crate::utils::util::expand_tilde(d) == canonical)
+    {
         raw.push(canonical_str);
         let value = serde_json::to_string(&raw).context("serialize trusted_dirs")?;
         ConfigKv::set(TRUSTED_DIRS_KEY, &value, false)

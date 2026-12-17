@@ -640,7 +640,7 @@ pub fn claude_project_slug(cwd: &Path) -> String {
 fn claude_home() -> Option<PathBuf> {
     std::env::var_os("LIBRA_TEST_HOME")
         .map(PathBuf::from)
-        .or_else(dirs::home_dir)
+        .or_else(crate::utils::util::home_dir)
 }
 
 /// `~/.claude/projects/<slug>` for `cwd` (DR-02 `session_dir`).

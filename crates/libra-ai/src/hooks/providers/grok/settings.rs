@@ -29,7 +29,7 @@ pub enum GrokHookSettingsError {
 pub fn grok_user_hooks_dir() -> Option<PathBuf> {
     let home = std::env::var_os("GROK_HOME")
         .map(PathBuf::from)
-        .or_else(|| dirs::home_dir().map(|path| path.join(".grok")))?;
+        .or_else(|| crate::utils::util::home_dir().map(|path| path.join(".grok")))?;
     Some(home.join("hooks"))
 }
 

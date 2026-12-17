@@ -352,7 +352,7 @@ pub(crate) fn normalize_macos_system_directory_alias(path: &Path) -> PathBuf {
 fn provider_root_containing(adapter: &dyn ObservedAgent, canonical_path: &Path) -> Option<PathBuf> {
     let home = std::env::var_os("LIBRA_TEST_HOME")
         .map(PathBuf::from)
-        .or_else(dirs::home_dir)?;
+        .or_else(crate::utils::util::home_dir)?;
     adapter.protected_dirs().iter().find_map(|dir| {
         let root = if *dir == ".codex" {
             match std::env::var_os("CODEX_HOME").map(PathBuf::from) {
@@ -374,7 +374,7 @@ fn provider_root_containing(adapter: &dyn ObservedAgent, canonical_path: &Path) 
 pub(crate) fn configured_provider_root_spellings(adapter: &dyn ObservedAgent) -> Vec<PathBuf> {
     let home = std::env::var_os("LIBRA_TEST_HOME")
         .map(PathBuf::from)
-        .or_else(dirs::home_dir);
+        .or_else(crate::utils::util::home_dir);
     adapter
         .protected_dirs()
         .iter()

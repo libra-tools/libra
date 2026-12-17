@@ -2436,7 +2436,8 @@ fn resolve_template_path(base: &Path, raw: &str) -> Result<PathBuf, InitError> {
 }
 
 /// ADR-IN-03 item 3: `--template` > `GIT_TEMPLATE_DIR` > `init.templateDir`
-/// (strict local→global→system cascade) > built-in defaults. `~` expands to HOME.
+/// (strict local→global→system cascade) > built-in defaults. `~`, `~/`, and
+/// `~\` expand to the user home directory.
 /// Only reached when no `--template` was given; an empty `--template=` never
 /// falls through to these sources.
 async fn resolve_template_from_sources() -> Result<Option<PathBuf>, InitError> {
@@ -2459,12 +2460,9 @@ async fn resolve_template_from_sources() -> Result<Option<PathBuf>, InitError> {
 }
 
 fn expand_home(raw: &str) -> String {
-    if let Some(rest) = raw.strip_prefix("~/")
-        && let Some(home) = crate::utils::util::home_dir()
-    {
-        return home.join(rest).to_string_lossy().into_owned();
-    }
-    raw.to_string()
+    crate::utils::util::expand_tilde(raw)
+        .to_string_lossy()
+        .into_owned()
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -3881,8 +3879,30 @@ mod tests {
 
     #[cfg(unix)]
     use super::set_shared_path_permissions;
-    use super::{DEFAULT_BRANCH, InitArgs, InitError, run_init};
+    use super::{DEFAULT_BRANCH, InitArgs, InitError, expand_home, run_init};
     use crate::utils::test::{self, ChangeDirGuard};
+
+    #[test]
+    #[serial(env)]
+    fn expand_home_supports_tilde_forms() {
+        use crate::utils::test::ScopedEnvVar;
+
+        let home = tempdir().expect("home dir");
+        let _home = ScopedEnvVar::set("HOME", home.path());
+        let home = home.path();
+
+        assert_eq!(expand_home("~"), home.to_string_lossy().into_owned());
+        assert_eq!(
+            expand_home("~/foo"),
+            home.join("foo").to_string_lossy().into_owned()
+        );
+        assert_eq!(expand_home("plain"), "plain");
+        #[cfg(windows)]
+        assert_eq!(
+            expand_home("~\\foo"),
+            home.join("foo").to_string_lossy().into_owned()
+        );
+    }
 
     #[cfg(unix)]
     #[test]

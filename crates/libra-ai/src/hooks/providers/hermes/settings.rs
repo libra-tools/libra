@@ -160,7 +160,7 @@ fn hermes_home_dir() -> Option<PathBuf> {
         let path = PathBuf::from(value);
         return path.is_absolute().then_some(path);
     }
-    dirs::home_dir().map(|home| home.join(".hermes"))
+    crate::utils::util::home_dir().map(|home| home.join(".hermes"))
 }
 
 fn canonical_plugin_files(binary: &str) -> Result<Vec<(String, Vec<u8>)>> {

@@ -1072,21 +1072,8 @@ fn expand_http_config_path(raw: &str) -> PathBuf {
         .filter(|value| !value.is_empty())
         .or_else(|| std::env::var_os("USERPROFILE").filter(|value| !value.is_empty()))
         .map(PathBuf::from)
-        .or_else(dirs::home_dir);
-    let Some(home) = home else {
-        return PathBuf::from(raw);
-    };
-    if raw == "~" {
-        return home;
-    }
-    if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
-        return if rest.is_empty() {
-            home
-        } else {
-            home.join(rest)
-        };
-    }
-    PathBuf::from(raw)
+        .or_else(libra_core::utils::util::home_dir);
+    libra_core::utils::util::expand_tilde_with_home(raw, home.as_deref())
 }
 
 fn load_http_ca_certificates(path: &Path) -> Result<Vec<reqwest::Certificate>, String> {

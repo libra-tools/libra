@@ -101,7 +101,7 @@ impl CommandSpec {
             &attempt,
             &mut self.env,
             std::env::var_os(RUSTUP_HOME_ENV_VAR).is_some(),
-            dirs::home_dir().as_deref(),
+            crate::utils::util::home_dir().as_deref(),
         );
         Ok(self)
     }
@@ -259,7 +259,7 @@ fn apply_task_worktree_env_overrides(cwd: &Path, env: &mut HashMap<String, Strin
         cwd,
         env,
         std::env::var_os(RUSTUP_HOME_ENV_VAR).is_some(),
-        dirs::home_dir().as_deref(),
+        crate::utils::util::home_dir().as_deref(),
     );
 }
 
