@@ -6667,21 +6667,32 @@ fn get_files_blobs_stat_only(
             }
             if let Some(entry) =
                 crate::utils::index_path::key_from_path(p).and_then(|name| index.get(&name, 0))
-                && entry.flags.intent_to_add
             {
                 let absolute = util::workdir_to_absolute(p);
-                let data = crate::utils::worktree_conversion::read_clean_blob_bytes(
-                    &absolute,
-                    crate::utils::worktree_conversion::CleanMode::Normal,
-                    || crate::command::status_io_worker::index_has_text_crlf(Some(entry.hash)),
-                )
-                .map_err(|e| DiffError::FileRead {
-                    path: absolute.display().to_string(),
-                    detail: e.to_string(),
-                })?;
-                return Ok((p.to_owned(), calculate_object_hash(ObjectType::Blob, &data)));
+                if entry.flags.intent_to_add {
+                    let data = crate::utils::worktree_conversion::read_clean_blob_bytes(
+                        &absolute,
+                        crate::utils::worktree_conversion::CleanMode::Normal,
+                        || crate::command::status_io_worker::index_has_text_crlf(Some(entry.hash)),
+                    )
+                    .map_err(|e| DiffError::FileRead {
+                        path: absolute.display().to_string(),
+                        detail: e.to_string(),
+                    })?;
+                    return Ok((p.to_owned(), calculate_object_hash(ObjectType::Blob, &data)));
+                }
+                if let Ok(metadata) = std::fs::symlink_metadata(&absolute)
+                    && racily_clean_entry_matches_content(
+                        entry,
+                        &metadata,
+                        &absolute,
+                        index_file_mtime,
+                    )
+                {
+                    return Ok((p.to_owned(), entry.hash));
+                }
             }
-            // Stat differs: report the all-zero worktree sha without hashing.
+            // Stat differs (or racily-clean content changed): report the all-zero worktree sha.
             Ok((p.to_owned(), zero))
         })
         .collect()
@@ -6699,11 +6710,7 @@ fn index_hash_if_worktree_stat_matches(
     index_entry_matches_worktree_stat(entry, &metadata, index_file_mtime).then_some(entry.hash)
 }
 
-fn index_entry_matches_worktree_stat(
-    entry: &IndexEntry,
-    metadata: &std::fs::Metadata,
-    index_file_mtime: Option<std::time::SystemTime>,
-) -> bool {
+fn index_entry_stat_fields_match(entry: &IndexEntry, metadata: &std::fs::Metadata) -> bool {
     let Ok(size) = u32::try_from(metadata.len()) else {
         return false;
     };
@@ -6718,12 +6725,38 @@ fn index_entry_matches_worktree_stat(
         && entry.uid == index_uid_from_metadata(metadata)
         && entry.gid == index_gid_from_metadata(metadata)
         && entry.mode == index_mode_from_metadata(metadata)
+}
+
+fn index_entry_matches_worktree_stat(
+    entry: &IndexEntry,
+    metadata: &std::fs::Metadata,
+    index_file_mtime: Option<std::time::SystemTime>,
+) -> bool {
+    index_entry_stat_fields_match(entry, metadata)
         // Racily-clean guard (Git parity): the shortcut is only earned by
         // files strictly OLDER than the index snapshot — an entry written
         // in the same instant the file changed can pair a post-edit stat
         // with a pre-edit hash (2026-08-06 R0-8 review; same guard as
         // status's index_stat_differs).
         && index_file_mtime.is_some_and(|snapshot| index_mtime(metadata) < snapshot)
+}
+
+/// Git parity (`ie_match_stat` / `ce_modified_check_fs`): when every cached
+/// stat field matches the index entry and only the mtime fails the strictly-
+/// older guard (common on coarse-timestamp filesystems such as Linux 6.8
+/// `tmpfs` when a command writes a file and publishes the index within one
+/// tick), verify the worktree content so unchanged entries stay clean while
+/// modified or stat-dirty entries still emit the all-zero worktree sha.
+fn racily_clean_entry_matches_content(
+    entry: &IndexEntry,
+    metadata: &std::fs::Metadata,
+    absolute: &Path,
+    index_file_mtime: Option<std::time::SystemTime>,
+) -> bool {
+    index_file_mtime.is_some()
+        && index_entry_stat_fields_match(entry, metadata)
+        && (metadata.is_file() || metadata.file_type().is_symlink())
+        && matches!(crate::command::calc_file_blob_hash(absolute), Ok(actual) if actual == entry.hash)
 }
 
 #[cfg(unix)]
