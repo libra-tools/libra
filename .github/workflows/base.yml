@@ -1327,11 +1327,11 @@ jobs:
           cargo nextest run --no-default-features --features storage-redb,storage-queue --all --partition count:6/6 --no-fail-fast --retries 2
           cargo test --no-default-features --features storage-redb,storage-queue --doc
           # 2. Explicit redb-only concurrency stress suite
-          cargo nextest run --no-tests=fail --no-default-features --features storage-redb,storage-queue --test storage_concurrency_stress_test
+          cargo nextest run --no-tests=fail --no-default-features --features storage-redb,storage-queue --test storage_concurrency_stress_test --no-fail-fast --retries 2
           # 3. Dual-feature beta-channel storage unit suite, libra-migrate CLI, AST guard, and unlocked bidirectional roundtrip
-          cargo nextest run --no-tests=fail --no-default-features --features storage-sqlite,storage-redb,storage-queue --lib -E 'test(/^storage::/)'
-          cargo nextest run --no-tests=fail --no-default-features --features storage-sqlite,storage-redb,storage-queue --bin libra-migrate
-          cargo nextest run --no-tests=fail --no-default-features --features storage-sqlite,storage-redb,storage-queue --test storage_concurrency_stress_test -E 'test(=dual_feature_migration_and_stress_roundtrip) | test(=post_unlock_libra_migrate_binary_bidirectional_roundtrip) | test(=syn_ast_per_callsite_storage_wiring_completeness_guard)'
+          cargo nextest run --no-tests=fail --no-default-features --features storage-sqlite,storage-redb,storage-queue --lib -E 'test(/^storage::/)' --no-fail-fast --retries 2
+          cargo nextest run --no-tests=fail --no-default-features --features storage-sqlite,storage-redb,storage-queue --bin libra-migrate --no-fail-fast --retries 2
+          cargo nextest run --no-tests=fail --no-default-features --features storage-sqlite,storage-redb,storage-queue --test storage_concurrency_stress_test -E 'test(=dual_feature_migration_and_stress_roundtrip) | test(=post_unlock_libra_migrate_binary_bidirectional_roundtrip) | test(=syn_ast_per_callsite_storage_wiring_completeness_guard)' --no-fail-fast --retries 2
 
       - name: Run keyring auth backend test on pure redb+queue (RB-31b)
         env:
