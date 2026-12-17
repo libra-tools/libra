@@ -46,3 +46,11 @@ RUST_TEST_THREADS = "4"
 # `force`d), and builds outside this repository keep SQLite's default.
 # `internal::db::tests::bundled_sqlite_keeps_memory_statistics_off` guards it.
 LIBSQLITE3_FLAGS = "-DSQLITE_DEFAULT_MEMSTATUS=0"
+
+# MSVC main-thread stack: RUST_MIN_STACK above only covers spawned threads,
+# while MSVC defaults the main thread to 1 MiB. Debug/test binaries on Windows
+# need 16 MiB (0x1000000) to avoid STATUS_STACK_OVERFLOW without manually
+# exporting RUSTFLAGS. As usual in Cargo, setting RUSTFLAGS in the environment
+# overrides this target entry.
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "link-args=/STACK:0x1000000"]
