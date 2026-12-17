@@ -178,6 +178,9 @@ libra push --json
 ## Human Output
 
 Default human mode writes progress to `stderr` and the push summary to `stdout`.
+The `To <url>` line, JSON `remote`/`url` fields, and push errors redact embedded
+URL credentials (userinfo and token/signature query parameters); the real URL
+still drives the network transport.
 
 Normal push:
 
