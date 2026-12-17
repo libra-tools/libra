@@ -778,7 +778,7 @@ fn render_init_result(result: &InitOutput, output: &OutputConfig) -> CliResult<(
 }
 
 fn display_home_relative(path: &str) -> String {
-    let Some(home) = dirs::home_dir() else {
+    let Some(home) = crate::utils::util::home_dir() else {
         return path.to_string();
     };
     let home = home.to_string_lossy().to_string();
@@ -2420,7 +2420,7 @@ async fn resolve_template_from_sources() -> Result<Option<PathBuf>, InitError> {
 
 fn expand_home(raw: &str) -> String {
     if let Some(rest) = raw.strip_prefix("~/")
-        && let Some(home) = dirs::home_dir()
+        && let Some(home) = crate::utils::util::home_dir()
     {
         return home.join(rest).to_string_lossy().into_owned();
     }
@@ -3666,20 +3666,25 @@ async fn init_config(
 
 #[cfg(target_os = "windows")]
 fn set_dir_hidden(dir: &Path) -> io::Result<()> {
-    use std::{os::windows::process::CommandExt as _, process::Command};
+    use std::os::windows::ffi::OsStrExt;
 
-    let dir = dir.to_str().ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("path '{}' is not valid UTF-8", dir.display()),
-        )
-    })?;
-    Command::new("attrib")
-        .arg("+H")
-        .arg(dir)
-        .creation_flags(crate::utils::windows_process::CREATE_NO_WINDOW)
-        .spawn()?
-        .wait()?;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_HIDDEN, GetFileAttributesW, INVALID_FILE_ATTRIBUTES, SetFileAttributesW,
+    };
+
+    // The Win32 attribute API (unlike `attrib.exe`) accepts the verbatim
+    // `\\?\` paths produced by `canonicalize`, and never spawns a child that
+    // could write to the CLI's stdout and corrupt `--json`/`--machine` output.
+    let mut wide: Vec<u16> = dir.as_os_str().encode_wide().collect();
+    wide.push(0);
+    // SAFETY: `wide` is NUL-terminated and stays alive for the whole call.
+    let attributes = unsafe { GetFileAttributesW(wide.as_ptr()) };
+    if attributes == INVALID_FILE_ATTRIBUTES {
+        return Err(io::Error::last_os_error());
+    }
+    if unsafe { SetFileAttributesW(wide.as_ptr(), attributes | FILE_ATTRIBUTE_HIDDEN) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
     Ok(())
 }
 
@@ -3817,7 +3822,7 @@ async fn rollback_failed_vault_init(root_dir: &Path) {
 }
 
 fn detect_system_ssh_key() -> Option<String> {
-    let home = dirs::home_dir()?;
+    let home = crate::utils::util::home_dir()?;
     let ssh_dir = home.join(".ssh");
     for name in ["id_ed25519", "id_ecdsa", "id_rsa"] {
         let path = ssh_dir.join(name);

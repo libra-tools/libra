@@ -2124,7 +2124,7 @@ pub struct GlobalConfigResolution {
 /// A relative `XDG_CONFIG_HOME` is ignored per the XDG basedir spec.
 fn global_config_dir_with_source() -> Option<(std::path::PathBuf, GlobalConfigPathSource)> {
     config_dir_from(
-        dirs::home_dir(),
+        crate::utils::util::home_dir(),
         std::env::var_os("XDG_CONFIG_HOME").as_deref(),
     )
 }
@@ -2160,7 +2160,7 @@ pub fn global_config_dir() -> Option<std::path::PathBuf> {
 
 /// The legacy per-home database (`<home>/.libra/config.db`).
 pub fn legacy_global_config_path() -> Option<std::path::PathBuf> {
-    dirs::home_dir().map(|home| home.join(".libra").join("config.db"))
+    crate::utils::util::home_dir().map(|home| home.join(".libra").join("config.db"))
 }
 
 /// Resolve the global config database plus its provenance.
@@ -2173,6 +2173,8 @@ pub fn legacy_global_config_path() -> Option<std::path::PathBuf> {
 /// - A new-layout path that is missing while `<home>/.libra/config.db` exists
 ///   falls back to the legacy file (read and write stay on one file) and flags
 ///   `migration_pending`.
+/// - A new-layout path whose ancestor is uninspectable fails closed on the new
+///   path instead of reviving the legacy downgrade backup.
 /// - Returns `None` when no config directory can be discovered.
 pub fn global_config_resolution() -> Option<GlobalConfigResolution> {
     let legacy_path = legacy_global_config_path();
@@ -2197,7 +2199,9 @@ pub fn global_config_resolution() -> Option<GlobalConfigResolution> {
 
     let (dir, dir_source) = global_config_dir_with_source()?;
     let new_path = dir.join("config.db");
-    let new_exists = new_path.exists();
+    // An uninspectable new layout must not silently revive the legacy file;
+    // let a later access fail closed on the authoritative new path instead.
+    let new_exists = inspect_database_path(&new_path).unwrap_or(true);
 
     if !new_exists && legacy_exists {
         let path = legacy_path.clone()?;
@@ -2246,6 +2250,36 @@ pub(crate) fn global_config_path() -> Option<std::path::PathBuf> {
     global_config_resolution().map(|resolution| resolution.path)
 }
 
+/// Inspect whether a database path exists without collapsing an uninspectable
+/// ancestor into "absent". Windows reports a child below a regular file as
+/// `NotFound`, unlike Unix's `ENOTDIR`; walking existing ancestors preserves
+/// the fail-closed distinction on both platforms.
+fn inspect_database_path(path: &Path) -> Result<bool> {
+    for ancestor in path.ancestors().skip(1) {
+        if ancestor.as_os_str().is_empty() {
+            continue;
+        }
+        match std::fs::metadata(ancestor) {
+            Ok(metadata) if !metadata.is_dir() => {
+                anyhow::bail!(
+                    "failed to inspect config database '{}': ancestor '{}' is not a directory",
+                    path.display(),
+                    ancestor.display()
+                );
+            }
+            Ok(_) => break,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("failed to inspect config database '{}'", path.display())
+                });
+            }
+        }
+    }
+    path.try_exists()
+        .with_context(|| format!("failed to inspect config database '{}'", path.display()))
+}
+
 /// Resolve a global configuration database for a non-mutating probe.
 ///
 /// This deliberately does not run the legacy migration. Unlike
@@ -2267,10 +2301,7 @@ pub(crate) fn global_config_path_without_creation() -> Result<Option<std::path::
         return Ok(None);
     };
     let new_path = dir.join("config.db");
-    match new_path
-        .try_exists()
-        .with_context(|| format!("failed to inspect config database '{}'", new_path.display()))?
-    {
+    match inspect_database_path(&new_path)? {
         true => Ok(Some(new_path)),
         false => {
             let Some(legacy_path) = legacy_global_config_path() else {
@@ -9324,18 +9355,23 @@ mod tests {
         );
         assert_eq!(read_cascaded_fresh_conn_at(None, None, key).await, None);
 
-        // (8) A local path whose existence cannot even be DETERMINED
-        // (metadata error — here ENOTDIR from a file used as a directory)
-        // is Unusable, not Absent: global must not answer for it (Codex
-        // r13: `exists()` would have swallowed this into false/Absent).
-        let not_a_dir = temp.path().join("plain-file");
-        std::fs::write(&not_a_dir, b"just a file").expect("write plain file");
-        let unreachable_db = not_a_dir.join("config.db");
-        assert_eq!(
-            read_cascaded_fresh_conn_at(Some(&unreachable_db), Some(&global_db), key).await,
-            None,
-            "a metadata error on the local store must not fall through to global"
-        );
+        // Windows maps a file used as a parent component to NotFound, so the
+        // ENOTDIR metadata-error distinction is covered on Unix only.
+        #[cfg(unix)]
+        {
+            // (8) A local path whose existence cannot even be DETERMINED
+            // (metadata error: ENOTDIR from a file used as a directory) is
+            // Unusable, not Absent: global must not answer for it (Codex r13:
+            // `exists()` would have swallowed this into false/Absent).
+            let not_a_dir = temp.path().join("plain-file");
+            std::fs::write(&not_a_dir, b"just a file").expect("write plain file");
+            let unreachable_db = not_a_dir.join("config.db");
+            assert_eq!(
+                read_cascaded_fresh_conn_at(Some(&unreachable_db), Some(&global_db), key).await,
+                None,
+                "a metadata error on the local store must not fall through to global"
+            );
+        }
     }
 
     /// W5-09 / Codex r12: the fresh-conn reader must not apply pending
@@ -9387,10 +9423,15 @@ mod tests {
         use std::{ffi::OsStr, path::PathBuf};
 
         assert_eq!(config_dir_from(None, None), None);
+        let absolute_xdg = if cfg!(windows) {
+            PathBuf::from(r"C:\xdg")
+        } else {
+            PathBuf::from("/xdg")
+        };
         assert_eq!(
-            config_dir_from(None, Some(OsStr::new("/xdg"))),
+            config_dir_from(None, Some(absolute_xdg.as_os_str())),
             Some((
-                PathBuf::from("/xdg/libra"),
+                absolute_xdg.join("libra"),
                 GlobalConfigPathSource::XdgConfigHome,
             ))
         );
@@ -9483,6 +9524,42 @@ mod tests {
         assert_eq!(overridden.path, override_path);
         assert_eq!(overridden.source, GlobalConfigPathSource::EnvOverride);
         assert!(!overridden.migration_pending);
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn global_config_resolution_does_not_fall_back_to_legacy_when_new_path_is_uninspectable() {
+        use crate::utils::test::ScopedEnvVar;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home = tmp.path().join("home");
+        let config_parent = home.join(".config");
+        std::fs::create_dir_all(&config_parent).expect("create config parent");
+        // A file where the `libra` config directory belongs makes the new
+        // database path uninspectable (ENOTDIR on Unix, NotFound on Windows).
+        std::fs::write(config_parent.join("libra"), b"blocking file")
+            .expect("write blocking config parent");
+        let legacy = home.join(".libra").join("config.db");
+        std::fs::create_dir_all(legacy.parent().expect("legacy parent"))
+            .expect("create legacy dir");
+        std::fs::write(&legacy, b"legacy").expect("write legacy config");
+
+        let _env = ScopedEnvVar::unset("LIBRA_CONFIG_GLOBAL_DB");
+        let _home = ScopedEnvVar::set("HOME", &home);
+        let _profile = ScopedEnvVar::set("USERPROFILE", &home);
+        let _xdg = ScopedEnvVar::unset("XDG_CONFIG_HOME");
+
+        let resolution = global_config_resolution().expect("global config resolution");
+        assert_eq!(
+            resolution.path,
+            home.join(".config").join("libra").join("config.db"),
+            "an uninspectable new layout must fail closed on the new path"
+        );
+        assert_eq!(resolution.source, GlobalConfigPathSource::HomeConfig);
+        assert!(
+            !resolution.migration_pending,
+            "the legacy downgrade backup must not be revived"
+        );
     }
 
     #[test]

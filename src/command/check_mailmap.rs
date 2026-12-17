@@ -194,9 +194,9 @@ pub(crate) async fn load_mailmap_for_repo(
 
 fn expand_mailmap_path(raw: &str, workdir: &Path) -> PathBuf {
     let expanded = if raw == "~" {
-        dirs::home_dir().unwrap_or_else(|| PathBuf::from(raw))
+        crate::utils::util::home_dir().unwrap_or_else(|| PathBuf::from(raw))
     } else if let Some(rest) = raw.strip_prefix("~/") {
-        dirs::home_dir()
+        crate::utils::util::home_dir()
             .map(|home| home.join(rest))
             .unwrap_or_else(|| PathBuf::from(raw))
     } else {
