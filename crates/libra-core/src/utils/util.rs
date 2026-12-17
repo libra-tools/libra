@@ -1991,21 +1991,41 @@ pub fn try_working_dir() -> io::Result<PathBuf> {
     Ok(workdir)
 }
 
-/// Read a path-valued config key from local-then-global config and expand it
-/// relative to `workdir`. This is best-effort for optional Git compatibility
-/// sources such as `core.excludesFile`: unreadable or absent config is treated
-/// as no configured path so hot-path commands do not fail because an optional
-/// global config DB is unavailable.
+/// Resolve the current user's home directory.
+///
+/// On Windows, `dirs::home_dir()` consults the OS profile API and ignores
+/// `HOME`/`USERPROFILE` overrides. Honor those variables first so isolated
+/// config, vault, and tests never fall back to the real user profile;
+/// otherwise delegate to the platform lookup (preserving Unix behavior).
+pub fn home_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        for key in ["HOME", "USERPROFILE"] {
+            if let Some(value) = env::var_os(key)
+                && !value.is_empty()
+            {
+                return Some(PathBuf::from(value));
+            }
+        }
+    }
+    dirs::home_dir()
+}
+
 /// Git's per-user config file under the XDG config home: an absolute non-empty
 /// `XDG_CONFIG_HOME` wins (`$XDG_CONFIG_HOME/git/<file>`), otherwise
 /// `$HOME/.config/git/<file>`; with neither set there is no global file.
 pub fn xdg_config_home(file: &str) -> Option<PathBuf> {
     match std::env::var_os("XDG_CONFIG_HOME") {
         Some(value) if !value.is_empty() => Some(PathBuf::from(value).join("git").join(file)),
-        _ => dirs::home_dir().map(|home| home.join(".config").join("git").join(file)),
+        _ => home_dir().map(|home| home.join(".config").join("git").join(file)),
     }
 }
 
+/// Read a path-valued config key from local-then-global config and expand it
+/// relative to `workdir`. This is best-effort for optional Git compatibility
+/// sources such as `core.excludesFile`: unreadable or absent config is treated
+/// as no configured path so hot-path commands do not fail because an optional
+/// global config DB is unavailable.
 pub fn optional_cascaded_config_path(key: &str, workdir: &Path) -> Option<PathBuf> {
     if crate::internal::config::current_cli_config_overrides()
         .is_some_and(|overrides| !overrides.is_empty())
@@ -2067,9 +2087,9 @@ fn read_cascaded_config_value_sync(key: &str) -> Option<String> {
 
 fn expand_config_path(raw: &str, workdir: &Path) -> PathBuf {
     let expanded = if raw == "~" {
-        dirs::home_dir().unwrap_or_else(|| PathBuf::from(raw))
+        home_dir().unwrap_or_else(|| PathBuf::from(raw))
     } else if let Some(rest) = raw.strip_prefix("~/") {
-        dirs::home_dir()
+        home_dir()
             .map(|home| home.join(rest))
             .unwrap_or_else(|| PathBuf::from(raw))
     } else {
