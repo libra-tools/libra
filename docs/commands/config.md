@@ -187,6 +187,11 @@ directory). A pre-XDG `~/.libra/vault-unseal-key` is copied there on first use
 and then kept, unmodified, as a backup; the key content never changes, so every
 value encrypted before the move still decrypts after it.
 
+When `LIBRA_CONFIG_GLOBAL_DB` is set, `vault-unseal-key` is colocated in that
+database's parent directory instead, and the legacy `~/.libra/vault-unseal-key`
+fallback is disabled so an isolated database never reads, compares, or migrates
+the real profile's key.
+
 The key is never rotated to work around a problem:
 
 - if both files exist with **different** contents, Libra fails closed and names
@@ -375,6 +380,9 @@ subcommands, matching the legacy `--rename-section` / `--remove-section` flags.
 
 When `set` replaces an ordinary encrypted key, it keeps the value encrypted using
 the vault for the selected local or global scope, including ASCII case fallback.
+`set --all` (`--replace-all`) stores the replacement with the same encryption
+flag it was prepared with, so a `vault.*`/sensitive key or an explicit
+`--encrypt` value remains encrypted and `get --reveal` returns the plaintext.
 An exact key takes precedence over other spellings; multiple exact values still
 require `unset-all` before a single-value assignment. `--plaintext` cannot replace
 an existing encrypted value and fails with `LBR-REPO-003` (exit 128), leaving its

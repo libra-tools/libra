@@ -508,7 +508,7 @@ fn default_global_attributes_path() -> Option<std::path::PathBuf> {
             return Some(path.join("git").join("attributes"));
         }
     }
-    dirs::home_dir().map(|home| home.join(".config").join("git").join("attributes"))
+    crate::utils::util::home_dir().map(|home| home.join(".config").join("git").join("attributes"))
 }
 
 /// `GIT_EDITOR`: `GIT_EDITOR` > `core.editor` > `VISUAL` > `EDITOR`, then Git's

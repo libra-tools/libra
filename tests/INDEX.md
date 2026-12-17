@@ -169,6 +169,7 @@ checks only; their existence grants neither native provenance nor a new model ru
 | `compat_pseudo_ref_surface` | 1 | the pseudo-ref surface is declared, not implied | `src/command/rev_parse.rs` |
 | `compat_pull_strategy_flags_surface` | 1 | surface contract for the `pull` strategy flags | `src/command/pull.rs` |
 | `compat_worktree_docs_v2_layout` | 1 | named regression `worktree_docs_match_v2_layout` | `docs/commands/worktree.md`, `src/command/worktree.rs` |
+| `windows_config_vault_auth_test` | 1 | Windows global config/vault HOME isolation (default-vault init, LIBRA_CONFIG_GLOBAL_DB colocation without profile legacy fallback), `config --replace-all` encrypted writes and reveal, IPv6 loopback auth scope round-trip, and push/clone output/error/reflog credential redaction | `crates/libra-core/src/{utils/util.rs,utils/redact.rs,internal/{config,vault,scoped_config,auth}.rs}`, `src/command/{config,push,clone,init}.rs`, `src/internal/protocol/{lfs_client,https_client}.rs` |
 | `windows_editors_symlinks_replace_test` | 1 | Windows editor command execution, `core.symlinks=false` regular-file materialization, untracked junction status, and pinned replace-ref create/list/delete coverage | `src/command/{editor,config,commit,diff,show,cat_file,merge,mergetool,replace,update_ref,restore,reset,checkout_index}.rs`, `crates/libra-core/src/utils/{shell_cmd,worktree_blob,windows_fs,beneath}.rs` |
 
 ## Wave 2 — Code UI & local automation
